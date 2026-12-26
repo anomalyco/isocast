@@ -5,39 +5,35 @@ namespace isocast_mcp
 priv const MAX_RUN_STDOUT: u64 = 16 * 1024 * 1024
 priv const NS_PER_MS: u64 = 1_000_000
 
-priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
-    if path.is_empty() { return false }
-    let st = std.sys.Fs.stat(path) catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if st.kind is .Dir { return false }
-    (st.mode & 73) != 0
-}
-
-/// Locate the `isocast` CLI: `$ISOCAST_CLI`, sibling `isocast` next to this
-/// binary, then `$PATH`.
-priv fn find_isocast_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Locate the `isocast` CLI under `flavor`: `$ISOCAST_CLI`, sibling `isocast`
+/// (`isocast.exe` on Windows) next to `self_path`, then `$PATH` via
+/// `std.sys.which_for(..., .BinaryOnly)`.
+priv fn find_isocast_cli_for(flavor: std.path.PathFlavor, self_path: Option<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
     if std.sys.Env.var_non_empty("ISOCAST_CLI") is .Some(p) {
         return .Some(p.clone())
     }
-    if (try std.sys.Process.self_path()) is .Ok(self_p) {
-        if (try std.path.parent(self_p)) is .Ok(dir) {
-            let sib = std.path.join(dir, "isocast")
-            if is_executable_file(sib) {
-                return .Some(move sib)
+    if self_path is .Some(self_p) {
+        if (try std.path.parent_in(flavor, self_p)) is .Ok(dir) {
+            if !dir.is_empty() {
+                let name = if flavor is .Windows { "isocast.exe" } else { "isocast" }
+                let sib = std.path.join_in(flavor, dir, name)
+                if std.sys.which_for(flavor, sib, .BinaryOnly) is .Some(found) {
+                    return .Some(found.clone())
+                }
             }
         }
     }
-    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
-        for entry in path_env.split(":") {
-            if entry.is_empty() { continue }
-            let cand = std.path.join(entry, "isocast")
-            if is_executable_file(cand) {
-                return .Some(move cand)
-            }
-        }
+    std.sys.which_for(flavor, "isocast", .BinaryOnly)
+}
+
+priv fn find_isocast_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sp: Option<str> = match try std.sys.Process.self_path() {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
     }
-    .None
+    find_isocast_cli_for(std.path.host_flavor(), sp)
 }
 
 /// Replace this process with `isocast [--engine E] mcp <args...>`.
@@ -233,5 +229,31 @@ priv fn run_js_io(
                 }
             },
         }
+    }
+}
+
+test "find_isocast_cli_for resolves ISOCAST_CLI, sibling, and PATH on Windows and POSIX" {
+    let env_win = std.sys.EnvMap.from([("PATH", "C:\\other;C:\\bin"), ("PATHEXT", ".EXE;.CMD")])?
+    provide { std.sys.Env.Fixed(move env_win), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\app")?
+        std.sys.Fs.make_dir_all("C:\\bin")?
+        std.sys.Fs.make_dir_all("C:\\other")?
+        std.sys.Fs.write("C:\\other\\isocast.cmd", [64u8])?
+        std.sys.Fs.write("C:\\bin\\isocast.exe", [77u8, 90u8])?
+        // Skips .cmd under BinaryOnly and finds .exe on semicolon-separated PATH.
+        assert find_isocast_cli_for(.Windows, .Some("C:\\app\\isocast-mcp.exe")) == .Some("C:\\bin\\isocast.exe")
+        // Prefers sibling isocast.exe beside isocast-mcp.exe.
+        std.sys.Fs.write("C:\\app\\isocast.exe", [77u8, 90u8])?
+        assert find_isocast_cli_for(.Windows, .Some("C:\\app\\isocast-mcp.exe")) == .Some("C:\\app\\isocast.exe")
+    }
+    let env_ov = std.sys.EnvMap.from([("ISOCAST_CLI", "D:\\custom\\isocast.exe")])?
+    provide { std.sys.Env.Fixed(move env_ov), std.sys.MemFs } {
+        assert find_isocast_cli_for(.Windows, .None) == .Some("D:\\custom\\isocast.exe")
+    }
+    let env_px = std.sys.EnvMap.from([("PATH", "rel:/opt/bin")])?
+    provide { std.sys.Env.Fixed(move env_px), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        std.sys.Fs.write("/opt/bin/isocast", [1u8])?
+        assert find_isocast_cli_for(.Posix, .Some("/usr/bin/isocast-mcp")) == .Some("/opt/bin/isocast")
     }
 }

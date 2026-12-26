@@ -112,7 +112,7 @@ See `isoflac.h` for the full contract and constants.
 | Other Apple arm64 slices (iOS, etc.) | Supported by compiler | Untested here |
 | Linux ELF (`x86_64`, `aarch64`, glibc/musl) | Supported by compiler | Per `compiler/drive/build/targets.blood:273` and `blood guide ffi` (not Android); untested here |
 | macOS x86-64 (`x86_64-apple-darwin`) | Refused (`rc=1`) | arm64 Apple slices only |
-| Windows (`x86_64-pc-windows-msvc`) | Refused (`rc=1`) | `v0.0.21` ships a Windows compiler ZIP, but still has no `.lib` staticlib writer (only `--emit cdylib` `.dll`) |
+| Windows (`x86_64-pc-windows-msvc`) | Refused (`rc=1`) | No staticlib writer in `v0.0.21`; `build.sh` (Git Bash) and `../build-windows.ps1` emit `isoflac.dll` (+ `isoflac.lib` import library) via `--emit cdylib`, plus `isocast-flac.exe` and `isocast-audio-qa.exe` |
 
 ## `crates/isocast-mux/src/mp4.rs` Integration Hook (Future Opt-In)
 

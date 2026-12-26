@@ -179,8 +179,79 @@ priv fn has_nul(s: str) -> bool {
     false
 }
 
-/// Reject empty, NUL, absolute, backslash, Windows-drive, `.` or `..` paths.
-priv fn validate_rel_path(p: str) -> Option<str> {
+priv fn eq_ascii_ci_at(s: str, start: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    for i in 0u64..len {
+        if std.text.ascii_lower(s.byte(start + i)) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `s[start..end]` is a Windows DOS reserved device name (`CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9`, or
+/// `COM`/`LPT` plus UTF-8 superscript `U+00B9`/`U+00B2`/`U+00B3`). Checks the
+/// stem before the first `.` with trailing spaces trimmed so `NUL.mp4` and
+/// `CON .mp4` are also caught.
+priv fn is_win_reserved_device(s: str, start: u64, end: u64) -> bool {
+    let stem_end = start
+    while stem_end < end && s.byte(stem_end) != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > start && s.byte(stem_end - 1u64) == ' ' {
+        stem_end -= 1u64
+    }
+    let len = stem_end - start
+    if len == 3u64 {
+        return eq_ascii_ci_at(s, start, 3u64, "con")
+            || eq_ascii_ci_at(s, start, 3u64, "prn")
+            || eq_ascii_ci_at(s, start, 3u64, "aux")
+            || eq_ascii_ci_at(s, start, 3u64, "nul")
+    }
+    if len == 4u64 {
+        let d = s.byte(start + 3u64)
+        if d >= '0' && d <= '9' {
+            return eq_ascii_ci_at(s, start, 3u64, "com")
+                || eq_ascii_ci_at(s, start, 3u64, "lpt")
+        }
+        return false
+    }
+    if len == 5u64 {
+        let b3 = s.byte(start + 3u64)
+        let b4 = s.byte(start + 4u64)
+        if b3 == 0xc2u8 && (b4 == 0xb2u8 || b4 == 0xb3u8 || b4 == 0xb9u8) {
+            return eq_ascii_ci_at(s, start, 3u64, "com")
+                || eq_ascii_ci_at(s, start, 3u64, "lpt")
+        }
+        return false
+    }
+    if len == 6u64 {
+        return eq_ascii_ci_at(s, start, 6u64, "conin$$")
+    }
+    if len == 7u64 {
+        return eq_ascii_ci_at(s, start, 7u64, "conout$$")
+    }
+    false
+}
+
+/// Reject Windows-unsafe non-empty segments (other than `.` and `..`): trailing
+/// `.` or `' '`, and DOS reserved device names.
+priv fn validate_win_segment(s: str, start: u64, end: u64) -> Option<str> {
+    if end <= start { return .None }
+    let last = s.byte(end - 1u64)
+    if last == '.' || last == ' ' {
+        return .Some("path segment must not end in '.' or space on Windows")
+    }
+    if is_win_reserved_device(s, start, end) {
+        return .Some("path segment is a reserved Windows device name")
+    }
+    .None
+}
+
+/// Reject empty, NUL, absolute, backslash, Windows-drive, `.` or `..` paths
+/// (and `:`, trailing `.`/space, and DOS reserved device names on Windows).
+priv fn validate_rel_path_in(flavor: std.path.PathFlavor, p: str) -> Option<str> {
     let n = p.len()
     if n == 0u64 { return .Some("path is empty") }
     if has_nul(p) { return .Some("path contains NUL byte") }
@@ -194,6 +265,9 @@ priv fn validate_rel_path(p: str) -> Option<str> {
         if !at_end && b == '\\' {
             return .Some("path must not contain backslash")
         }
+        if !at_end && (flavor is .Windows) && b == ':' {
+            return .Some("path must not contain ':' on Windows")
+        }
         if at_end || b == '/' {
             let slen = i - seg_start
             if slen == 0u64 {
@@ -205,11 +279,20 @@ priv fn validate_rel_path(p: str) -> Option<str> {
             if slen == 2u64 && p.byte(seg_start) == '.' && p.byte(seg_start + 1u64) == '.' {
                 return .Some("path contains '..' parent traversal")
             }
+            if flavor is .Windows {
+                if validate_win_segment(p, seg_start, i) is .Some(why) {
+                    return .Some(why)
+                }
+            }
             seg_start = i + 1u64
         }
         i += 1u64
     }
     .None
+}
+
+priv fn validate_rel_path(p: str) -> Option<str> {
+    validate_rel_path_in(std.path.host_flavor(), p)
 }
 
 priv fn has_dotdot_segment(p: str) -> bool {
@@ -230,19 +313,34 @@ priv fn has_dotdot_segment(p: str) -> bool {
     false
 }
 
-priv fn path_parent_or_dot(p: str) -> str {
-    std.path.parent(p) ?? "."
+priv fn path_parent_or_dot_in(flavor: std.path.PathFlavor, p: str) -> str {
+    let par = std.path.parent_in(flavor, p) ?? "."
+    if par.is_empty() { "." } else { par }
 }
 
-priv fn path_basename(p: str) -> str {
+priv fn path_parent_or_dot(p: str) -> str {
+    path_parent_or_dot_in(std.path.host_flavor(), p)
+}
+
+priv fn path_basename_in(flavor: std.path.PathFlavor, p: str) -> str {
     let n = p.len()
     let i = n
     while i > 0u64 {
         let b = p.byte(i - 1u64)
-        if b == '/' { break }
+        if std.path.is_sep_in(flavor, b) { break }
         i -= 1u64
     }
     p[i..n].clone()
+}
+
+/// Join a validated `/`-separated relative child onto a host directory path.
+priv fn join_host_rel(base_dir: str, rel: str) -> str {
+    let flavor = std.path.host_flavor()
+    if flavor is .Windows {
+        let child = rel.replace("/", "\\")
+        return std.path.join_in(flavor, base_dir, child)
+    }
+    std.path.join_in(flavor, base_dir, rel)
 }
 
 priv fn ends_with_ci(s: str, suffix: str) -> bool {

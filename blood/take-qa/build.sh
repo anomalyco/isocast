@@ -15,9 +15,15 @@ BLOOD="${BLOOD:-blood}"
 OUT_DIR="${OUT_DIR:-$ROOT/out}"
 OPT="${BLOOD_OPT:-z}"
 LTO="${BLOOD_LTO:-full}"
-BIN="$OUT_DIR/isocast-take-qa"
+OS="$(uname -s)"
+IS_WIN=0
+EXE=""
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) IS_WIN=1; EXE=".exe" ;;
+esac
+BIN="$OUT_DIR/isocast-take-qa$EXE"
 
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$OS" = "Darwin" ]; then
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 fi
 
@@ -29,11 +35,11 @@ if [ "${BLOOD_SKIP_LOAD:-0}" != "1" ]; then
   "$BLOOD" load .
 fi
 
-echo "==> building isocast-take-qa (opt=$OPT, lto=$LTO)"
+echo "==> building isocast-take-qa$EXE (opt=$OPT, lto=$LTO)"
 "$BLOOD" build --release --opt "$OPT" --lto "$LTO" \
   isocast_take_qa.main -o "$BIN"
 
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$OS" = "Darwin" ]; then
   strip "$BIN"
   codesign --force --sign - "$BIN"
   codesign --verify --strict "$BIN"
@@ -49,7 +55,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "error: expected only /usr/lib/libSystem.B.dylib, got: $dylibs" >&2
     exit 1
   }
-else
+elif [ "$IS_WIN" -eq 0 ]; then
   strip --strip-unneeded "$BIN" || true
 fi
 
