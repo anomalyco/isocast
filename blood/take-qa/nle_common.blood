@@ -124,6 +124,43 @@ priv fn is_win_unsafe_prefix(p: str) -> bool {
     wp.kind is .Unc | .VerbatimUnc | .Verbatim | .Device | .VerbatimDrive | .DriveRel
 }
 
+/// Check `is_win_unsafe_prefix` on both `p` and its Windows-normalized form so
+/// forms such as `/./??/UNC/...` or `./C:rel` are rejected before I/O.
+priv fn is_win_unsafe_prefix_or_norm(p: str) -> bool {
+    if is_win_unsafe_prefix(p) { return true }
+    let norm = std.path.normalize_in(.Windows, p)
+    is_win_unsafe_prefix(norm)
+}
+
+/// Whether `p` contains any `:` (NTFS alternate data stream), trailing `.` or
+/// `' '`, or DOS reserved device-name segment past its Windows root prefix.
+priv fn has_win_unsafe_components(p: str) -> bool {
+    let wp = std.path.parse_win_prefix(p)
+    let n = p.len()
+    let seg_start = wp.root_end
+    let i = wp.root_end
+    while i <= n {
+        let at_end = i == n
+        let b = if at_end { 0u8 } else { p.byte(i) }
+        if !at_end && b == ':' {
+            return true
+        }
+        if at_end || is_any_sep(b) {
+            let slen = i - seg_start
+            let is_dot = slen == 1u64 && p.byte(seg_start) == '.'
+            let is_dotdot = slen == 2u64 && p.byte(seg_start) == '.' && p.byte(seg_start + 1u64) == '.'
+            if slen > 0u64 && !is_dot && !is_dotdot {
+                if validate_win_segment(p, seg_start, i).is_some() {
+                    return true
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Decode `file://localhost/...`, `file:///...`, or plain path (OTIO).
 priv fn decode_media_url_in(
     flavor: std.path.PathFlavor, raw: str, allow_plain: bool,
@@ -139,7 +176,7 @@ priv fn decode_media_url_in(
     } else if allow_plain {
         if has_nul(raw) { return .Err("media path contains NUL") }
         if has_dotdot_segment(raw) { return .Err("media path contains '..'") }
-        if (flavor is .Windows) && is_win_unsafe_prefix(raw) {
+        if (flavor is .Windows) && is_win_unsafe_prefix_or_norm(raw) {
             return .Err("unsupported UNC, device, or drive-relative media path")
         }
         return .Ok(raw.clone())
@@ -163,7 +200,7 @@ priv fn decode_media_url_in(
         if s.len() >= 3u64 && s.byte(0u64) == '/' && is_ascii_alpha(s.byte(1u64)) && s.byte(2u64) == ':' {
             s = s[1u64..s.len()].clone()
         }
-        if is_win_unsafe_prefix(s) {
+        if is_win_unsafe_prefix_or_norm(s) {
             return .Err("unsupported UNC, device, or drive-relative media URL")
         }
     }
@@ -274,12 +311,17 @@ priv fn confine_nle_media_in(
         return if validate_rel_path_in(flavor, mp).is_none() { .Some(mp.clone()) } else { .None }
     }
     let dn = std.path.normalize_in(flavor, mp)
+    if (flavor is .Windows) && (is_win_unsafe_prefix(dn) || has_win_unsafe_components(dn)) {
+        return .None
+    }
     if strip_dir_prefix_in(flavor, dn, take_norm) is .Some(r) { return .Some(r) }
     if strip_dir_prefix_in(flavor, dn, take_real) is .Some(r) { return .Some(r) }
     // Handle symlinked ancestor such as /tmp -> /private/tmp without opening target.
     let par = path_parent_or_dot_in(flavor, dn)
     let base = path_basename_in(flavor, dn)
-    if validate_rel_path_in(flavor, base).is_none() && !((flavor is .Windows) && is_win_unsafe_prefix(par)) {
+    let par_ok = !(flavor is .Windows)
+        || (!is_win_unsafe_prefix(par) && !has_win_unsafe_components(par))
+    if validate_rel_path_in(flavor, base).is_none() && par_ok {
         if (try std.sys.Fs.resolve(par)) is .Ok(pr) {
             if paths_eq_in(flavor, pr, take_real) { return .Some(base) }
             if strip_dir_prefix_in(flavor, pr, take_real) is .Some(sub) {

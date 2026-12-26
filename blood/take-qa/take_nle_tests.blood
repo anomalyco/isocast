@@ -111,15 +111,52 @@ test "Windows path helpers, file URLs, and NLE confinement stay strict" {
     assert path_basename_in(.Windows, "C:\\rec\\take\\clip.mp4") == "clip.mp4"
     assert path_basename_in(.Posix, "/rec/take/a\\b.mp4") == "a\\b.mp4"
 
-    assert validate_rel_path_in(.Windows, "clip.mp4:ads").is_some()
-    assert validate_rel_path_in(.Windows, "sub/ok.mp4").is_none()
+    assert "CONIN$$".len() == 6u64 && "CONIN$$".byte(5u64) == 0x24u8
+    for bad_rel in [
+        "clip.mp4:ads",
+        "NUL",
+        "NUL.mp4",
+        "NUL .mp4",
+        "con .mp4",
+        "PRN.txt",
+        "aux",
+        "COM0",
+        "COM1.mp4",
+        "com9 .mp4",
+        "LPT0.mp4",
+        "lpt9",
+        "COM\u{00B9}.mp4",
+        "com\u{00B2}",
+        "LPT\u{00B3} .mp4",
+        "CONIN$$",
+        "conin$$.mp4",
+        "CONOUT$$",
+        "conout$$ .mp4",
+        "sub/NUL/ok.mp4",
+        "a.mp4.",
+        "a.mp4 ",
+        "sub./ok.mp4",
+        "sub /ok.mp4",
+        "...",
+    ] {
+        assert validate_rel_path_in(.Windows, bad_rel).is_some()
+    }
+    for ok_rel in ["sub/ok.mp4", "console.mp4", "null.mp4", "com10.mp4", "lpt10.mp4", ".hidden", "my clip.mp4"] {
+        assert validate_rel_path_in(.Windows, ok_rel).is_none()
+    }
+    // POSIX rules remain unchanged.
+    assert validate_rel_path_in(.Posix, "NUL.mp4").is_none()
+    assert validate_rel_path_in(.Posix, "a.mp4.").is_none()
+    assert validate_rel_path_in(.Posix, "a.mp4 ").is_none()
 
     assert decode_media_url_in(.Windows, "file:///C:/rec/my%20clip.mp4", false) == .Ok("C:/rec/my clip.mp4")
     assert decode_media_url_in(.Windows, "file://localhost/C%3A/rec/a.mp4", false) == .Ok("C:/rec/a.mp4")
     assert decode_media_url_in(.Windows, "C:\\rec\\a.mp4", true) == .Ok("C:\\rec\\a.mp4")
     assert decode_media_url_in(.Posix, "file:///C:/rec/a.mp4", false) == .Ok("/C:/rec/a.mp4")
+    assert decode_media_url_in(.Posix, "file:///./??/UNC/server/share/a.mp4", false) == .Ok("/./??/UNC/server/share/a.mp4")
 
-    // Reject UNC, device, verbatim, NT-namespace (/??/ and \??\), and drive-relative paths.
+    // Reject UNC, device, verbatim, NT-namespace (/??/ and \??\), and drive-relative paths,
+    // including dot-segment forms that only expose the prefix after normalization.
     for bad in [
         "\\\\server\\share\\a.mp4",
         "//server/share/a.mp4",
@@ -128,9 +165,12 @@ test "Windows path helpers, file URLs, and NLE confinement stay strict" {
         "\\??\\UNC\\server\\share\\a.mp4",
         "/??/UNC/server/share/a.mp4",
         "/??\\UNC\\server\\share\\a.mp4",
+        "/./??/UNC/server/share/a.mp4",
+        "\\.\\??\\UNC\\server\\share\\a.mp4",
         "\\\\.\\pipe\\x",
         "\\\\?\\C:\\rec\\a.mp4",
         "C:rel.mp4",
+        "./C:rel.mp4",
     ] {
         assert decode_media_url_in(.Windows, bad, true).is_err()
     }
@@ -139,20 +179,47 @@ test "Windows path helpers, file URLs, and NLE confinement stay strict" {
         "file:///%5Cserver/share/a.mp4",
         "file:///??/UNC/server/share/a.mp4",
         "file:///%3F%3F/UNC/server/share/a.mp4",
+        "file:///./??/UNC/server/share/a.mp4",
+        "file:///%2e/%3F%3F/UNC/server/share/a.mp4",
         "file:///C:rel.mp4",
     ] {
         assert decode_media_url_in(.Windows, bad_url, false).is_err()
     }
 
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let root = "C:\\Rec\\Take"
+        std.sys.Fs.make_dir_all("C:/Rec/Take")?
+        // Plant symlinks back to root so any unintended Fs.resolve(par) probe would succeed and fail the test.
+        std.sys.Fs.symlink(".", "C:/Rec/Take/sub:ads")?
+        std.sys.Fs.symlink("Take", "C:/Rec/Take:$$I30:$$INDEX_ALLOCATION")?
+        std.sys.Fs.symlink(".", "C:/Rec/Take/NUL")?
+        std.sys.Fs.symlink(".", "C:/Rec/Take/sub.")?
+        std.sys.Fs.symlink(".", "C:/Rec/Take/sub ")?
+        assert std.sys.Fs.resolve("C:\\Rec\\Take\\NUL")? == "C:/Rec/Take"
+        assert std.sys.Fs.resolve("C:\\Rec\\Take:$$I30:$$INDEX_ALLOCATION")? == "C:/Rec/Take"
+
         assert confine_nle_media_in(.Windows, "c:/rec/take/sub/a.mp4", root, root) == .Some("sub/a.mp4")
         assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\a.mp4", "C:\\Rec\\Take\\", root) == .Some("a.mp4")
         assert confine_nle_media_in(.Windows, "C:\\a.mp4", "C:\\", "C:\\") == .Some("a.mp4")
         assert confine_nle_media_in(.Windows, "C:\\Rec\\Take2\\a.mp4", root, root).is_none()
         assert confine_nle_media_in(.Windows, "D:\\Rec\\Take\\a.mp4", root, root).is_none()
         assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\a.mp4:ads", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\sub:ads\\a.mp4", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "C:\\Rec\\Take:$$I30:$$INDEX_ALLOCATION\\a.mp4", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\NUL\\a.mp4", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\sub.\\a.mp4", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "C:\\Rec\\Take\\sub \\a.mp4", root, root).is_none()
         assert confine_nle_media_in(.Windows, "\\\\server\\share\\a.mp4", root, root).is_none()
         assert confine_nle_media_in(.Windows, "/??/UNC/server/share/a.mp4", root, root).is_none()
+        assert confine_nle_media_in(.Windows, "/./??/UNC/server/share/a.mp4", root, root).is_none()
+
+        if std.os.target() is .Windows {
+            for u in ["file:///./??/UNC/server/share/a.mp4", "/./??/UNC/server/share/a.mp4"] {
+                let ot = "{\"OTIO_SCHEMA\":\"Timeline.1\",\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"children\":[{\"OTIO_SCHEMA\":\"Track.1\",\"kind\":\"Audio\",\"children\":[{\"OTIO_SCHEMA\":\"Clip.1\",\"source_range\":{\"start_time\":{\"rate\":30,\"value\":0},\"duration\":{\"rate\":30,\"value\":30}},\"media_reference\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"$u\"}}]}]}}"
+                write_s("/nt.otio", ot)?
+                let rep = check_nle_path("/nt.otio", .None, false)?
+                assert !rep.ok && rep.issues.len() == 1u64 && rep.issues[0u64].code == "bad_media_url"
+            }
+        }
     }
 }
