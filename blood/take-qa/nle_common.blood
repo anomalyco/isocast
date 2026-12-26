@@ -99,8 +99,35 @@ priv fn parse_fcp_time(raw: str, allow_neg: bool) -> Option<f64> {
     }
 }
 
+priv fn is_any_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Reject UNC, device, verbatim, NT-namespace (`\??\` and `/??/`), and
+/// drive-relative Windows paths before touching the filesystem so untrusted NLE
+/// entries cannot trigger outbound SMB/NTLM probes.
+priv fn is_win_unsafe_prefix(p: str) -> bool {
+    let n = p.len()
+    if n >= 2u64 && is_any_sep(p.byte(0u64)) && is_any_sep(p.byte(1u64)) {
+        return true
+    }
+    if n >= 3u64 && is_any_sep(p.byte(0u64)) && p.byte(1u64) == '?' && p.byte(2u64) == '?'
+        && (n == 3u64 || is_any_sep(p.byte(3u64)))
+    {
+        return true
+    }
+    let wp = std.path.parse_win_prefix(p)
+    wp.kind is .Unc | .VerbatimUnc | .Verbatim | .Device | .VerbatimDrive | .DriveRel
+}
+
 /// Decode `file://localhost/...`, `file:///...`, or plain path (OTIO).
-priv fn decode_media_url(raw: str, allow_plain: bool) -> std.Result<str, str> {
+priv fn decode_media_url_in(
+    flavor: std.path.PathFlavor, raw: str, allow_plain: bool,
+) -> std.Result<str, str> {
     if raw.is_empty() { return .Err("empty media URL") }
     let is_file_url = raw.starts_with("file://")
     let rest = if raw.starts_with("file://localhost/") {
@@ -112,6 +139,9 @@ priv fn decode_media_url(raw: str, allow_plain: bool) -> std.Result<str, str> {
     } else if allow_plain {
         if has_nul(raw) { return .Err("media path contains NUL") }
         if has_dotdot_segment(raw) { return .Err("media path contains '..'") }
+        if (flavor is .Windows) && is_win_unsafe_prefix(raw) {
+            return .Err("unsupported UNC, device, or drive-relative media path")
+        }
         return .Ok(raw.clone())
     } else {
         return .Err("expected file:// URL")
@@ -129,7 +159,19 @@ priv fn decode_media_url(raw: str, allow_plain: bool) -> std.Result<str, str> {
     }
     if has_nul(s) { return .Err("decoded media URL contains NUL") }
     if has_dotdot_segment(s) { return .Err("decoded media URL contains '..'") }
+    if flavor is .Windows {
+        if s.len() >= 3u64 && s.byte(0u64) == '/' && is_ascii_alpha(s.byte(1u64)) && s.byte(2u64) == ':' {
+            s = s[1u64..s.len()].clone()
+        }
+        if is_win_unsafe_prefix(s) {
+            return .Err("unsupported UNC, device, or drive-relative media URL")
+        }
+    }
     .Ok(s)
+}
+
+priv fn decode_media_url(raw: str, allow_plain: bool) -> std.Result<str, str> {
+    decode_media_url_in(std.path.host_flavor(), raw, allow_plain)
 }
 
 priv fn cmp_f64(a: f64, b: f64) -> Ordering {
@@ -163,7 +205,51 @@ priv fn check_spans_no_overlap(
     hits
 }
 
-priv fn strip_dir_prefix(path: str, dir: str) -> Option<str> {
+priv fn win_path_byte_eq(a: u8, b: u8) -> bool {
+    if is_any_sep(a) && is_any_sep(b) { return true }
+    std.text.ascii_lower(a) == std.text.ascii_lower(b)
+}
+
+priv fn win_trim_dir_len(dir: str) -> u64 {
+    let wp = std.path.parse_win_prefix(dir)
+    let floor = wp.root_end
+    let n = dir.len()
+    while n > floor && is_any_sep(dir.byte(n - 1u64)) {
+        n -= 1u64
+    }
+    n
+}
+
+priv fn paths_eq_in(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    if !(flavor is .Windows) { return a == b }
+    let al = win_trim_dir_len(a)
+    let bl = win_trim_dir_len(b)
+    if al != bl { return false }
+    for i in 0u64..al {
+        if !win_path_byte_eq(a.byte(i), b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn strip_dir_prefix_in(flavor: std.path.PathFlavor, path: str, dir: str) -> Option<str> {
+    if flavor is .Windows {
+        let dlen = win_trim_dir_len(dir)
+        if dlen == 0u64 || path.len() <= dlen { return .None }
+        for i in 0u64..dlen {
+            if !win_path_byte_eq(path.byte(i), dir.byte(i)) { return .None }
+        }
+        let start = if is_any_sep(dir.byte(dlen - 1u64)) {
+            dlen
+        } else {
+            if !is_any_sep(path.byte(dlen)) { return .None }
+            dlen + 1u64
+        }
+        if start >= path.len() { return .None }
+        let tail = path[start..path.len()].clone()
+        let rel = tail.replace("\\", "/")
+        if validate_rel_path_in(.Windows, rel).is_some() { return .None }
+        return .Some(move rel)
+    }
     let d = if dir.len() > 1u64 && dir.byte(dir.len() - 1u64) == '/' {
         dir[0u64..dir.len() - 1u64].clone()
     } else { dir.clone() }
@@ -179,28 +265,35 @@ priv fn strip_dir_prefix(path: str, dir: str) -> Option<str> {
     .None
 }
 
-priv fn confine_nle_media(mp: str, take_norm: str, take_real: str) -> Option<str>
-    needs { std.sys.Fs }
-{
+priv fn confine_nle_media_in(
+    flavor: std.path.PathFlavor, mp: str, take_norm: str, take_real: str,
+) -> Option<str> needs { std.sys.Fs } {
     if mp.is_empty() || has_nul(mp) || has_dotdot_segment(mp) { return .None }
-    if mp.byte(0u64) != '/' && !std.path.has_win_prefix(mp) {
-        return if validate_rel_path(mp).is_none() { .Some(mp.clone()) } else { .None }
+    if (flavor is .Windows) && is_win_unsafe_prefix(mp) { return .None }
+    if !std.path.is_sep_in(flavor, mp.byte(0u64)) && !std.path.has_win_prefix(mp) {
+        return if validate_rel_path_in(flavor, mp).is_none() { .Some(mp.clone()) } else { .None }
     }
-    let dn = std.path.normalize(mp)
-    if strip_dir_prefix(dn, take_norm) is .Some(r) { return .Some(r) }
-    if strip_dir_prefix(dn, take_real) is .Some(r) { return .Some(r) }
+    let dn = std.path.normalize_in(flavor, mp)
+    if strip_dir_prefix_in(flavor, dn, take_norm) is .Some(r) { return .Some(r) }
+    if strip_dir_prefix_in(flavor, dn, take_real) is .Some(r) { return .Some(r) }
     // Handle symlinked ancestor such as /tmp -> /private/tmp without opening target.
-    let par = path_parent_or_dot(dn)
-    let base = path_basename(dn)
-    if !base.is_empty() {
+    let par = path_parent_or_dot_in(flavor, dn)
+    let base = path_basename_in(flavor, dn)
+    if validate_rel_path_in(flavor, base).is_none() && !((flavor is .Windows) && is_win_unsafe_prefix(par)) {
         if (try std.sys.Fs.resolve(par)) is .Ok(pr) {
-            if pr == take_real { return .Some(base) }
-            if strip_dir_prefix(pr, take_real) is .Some(sub) {
+            if paths_eq_in(flavor, pr, take_real) { return .Some(base) }
+            if strip_dir_prefix_in(flavor, pr, take_real) is .Some(sub) {
                 return .Some(std.path.join(sub, base))
             }
         }
     }
     .None
+}
+
+priv fn confine_nle_media(mp: str, take_norm: str, take_real: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    confine_nle_media_in(std.path.host_flavor(), mp, take_norm, take_real)
 }
 
 priv struct TakeRoot {
@@ -213,7 +306,7 @@ priv fn verify_nle_media(
     take_dir: str, clips: [NleClipRef], sip: std.crypto.SipKey,
     mut rep: NleReport, mut log: IssueLog,
 ) needs { std.sys.Fs } {
-    let norm = std.path.normalize(take_dir)
+    let norm = std.path.normalize_in(std.path.host_flavor(), take_dir)
     let real = std.sys.Fs.resolve(take_dir) ?? norm.clone()
     let tr = TakeRoot { dir: take_dir.clone(), norm: move norm, real: move real }
     let cache_idx = std.SecureMap.with_key<str, u64>(sip)

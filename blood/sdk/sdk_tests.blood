@@ -193,14 +193,62 @@ test "TallyState enforces monotonic cover.revision and tracks multi-destination 
     assert t.cover_on && t.cover_revision == 1 && !t.recording
 }
 
-test "WatchStream and AsyncRpc work over a non-blocking Unix socket pair" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        let (a, b) = std.sys.Unix.pair_nonblocking()?
+/// Create a connected non-blocking stream pair: `Unix.pair_nonblocking` on
+/// POSIX, and a `127.0.0.1` loopback TCP pair on Windows (where `std.sys.Unix`
+/// returns `ENOSYS`).
+priv fn test_socket_pair() -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    if std.os.target() is .Windows {
+        let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let server = try {
+            std.sys.Net.accept_nonblocking(listener)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                fail e
+            },
+        }
+        if (try std.sys.Net.set_nonblocking(client, true)) is .Err(e) {
+            std.sys.Net.close_quiet(move client)
+            std.sys.Net.close_quiet(move server)
+            fail e
+        }
+        return (move client, move server)
+    }
+    std.sys.Unix.pair_nonblocking()?
+}
+
+priv fn wait_readable_if_windows(raw_fd: i32) -> bool needs { std.sys.Poll } {
+    if std.os.target() is .Windows {
+        let .Ok(p) = try std.sys.Poll.open() else { return false }
+        let reg = try std.sys.Poll.register(mut p, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+        let ok = if reg is .Ok(_) {
+            let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            (try std.sys.Poll.wait(mut p, mut out, .Some(2_000_000_000))) is .Ok(_)
+        } else {
+            false
+        }
+        std.sys.Poll.close(mut p) ?? ()
+        return ok
+    }
+    true
+}
+
+test "WatchStream and AsyncRpc work over a non-blocking socket pair" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let (a, b) = test_socket_pair()?
         let w = WatchStream.new("", 4096)
         w.raw_fd = std.os.into_raw(move a)
         assert w.poll_frame() is .NeedMore
         let s1 = try std.sys.Net.send(b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"watching\":true}}\n{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"started\"}}\n")
         assert s1 is .Ok(_)
+        assert wait_readable_if_windows(w.raw_fd)
         assert w.poll_frame() is .Subscribed
         let f2 = w.poll_frame()
         if f2 is .Event(ev) {
@@ -210,14 +258,16 @@ test "WatchStream and AsyncRpc work over a non-blocking Unix socket pair" {
         }
         assert w.poll_frame() is .NeedMore
         std.sys.Net.close_quiet(move b)
+        assert wait_readable_if_windows(w.raw_fd)
         assert w.poll_frame() is .Closed(_)
         w.close()
 
-        let (c, d) = std.sys.Unix.pair_nonblocking()?
+        let (c, d) = test_socket_pair()?
         let ar = AsyncRpc.new("", 4096, true)
         ar.raw_fd = std.os.into_raw(move c)
         let .Ok(id) = ar.start("chat_read", "{\"limit\":10}") else { assert false; std.sys.Net.close_quiet(move d); return }
         assert id == 1 && ar.in_flight()
+        assert wait_readable_if_windows(d.borrow().raw_fd())
         let req = std.bytes.Bytes.new()
         let rr = try std.sys.Net.recv_upto(d, mut req, 1024)
         assert rr is .Ok(_)
@@ -225,10 +275,28 @@ test "WatchStream and AsyncRpc work over a non-blocking Unix socket pair" {
         assert s2 is .Ok(_)
         std.sys.Net.close_quiet(move d)
         assert req.to_str()?.contains("\"method\":\"chat_read\"")
+        assert wait_readable_if_windows(ar.raw_fd)
         match ar.on_readable() {
             .Reply(rep) => assert rep.ok && rep.result_json.to_str()?.contains("42"),
             _ => assert false,
         }
         ar.close()
+    }
+}
+
+test "resolve_socket_path honors ISOCAST_SOCKET and Windows LOCALAPPDATA" {
+    let ov = std.sys.EnvMap.from([("ISOCAST_SOCKET", "custom.sock")])?
+    provide { std.sys.Env.Fixed(move ov), std.sys.MemFs } {
+        assert resolve_socket_path() == "custom.sock"
+    }
+    if std.os.target() is .Windows {
+        let m1 = std.sys.EnvMap.from([("LOCALAPPDATA", "C:\\Data\\Local"), ("USERPROFILE", "C:\\Users\\Alice")])?
+        provide { std.sys.Env.Fixed(move m1), std.sys.MemFs } {
+            assert resolve_socket_path() == "C:\\Data\\Local\\Isocast\\isocastd.sock"
+        }
+        let m2 = std.sys.EnvMap.from([("USERPROFILE", "C:\\Users\\Alice")])?
+        provide { std.sys.Env.Fixed(move m2), std.sys.MemFs } {
+            assert resolve_socket_path() == "C:\\Users\\Alice\\AppData\\Local\\Isocast\\isocastd.sock"
+        }
     }
 }

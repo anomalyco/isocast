@@ -54,6 +54,15 @@ if [ -n "$FROM" ]; then
   done < "$SUMS"
 else
   # Build a single curl config so HTTP/2 reuses one TLS connection across files.
+  # On Git Bash/MSYS2, native curl.exe does not translate POSIX paths inside -K.
+  CURL_TMP="$TMP"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        CURL_TMP="$(cygpath -m "$TMP")"
+      fi
+      ;;
+  esac
   CFG="$TMP/.curl.cfg"
   : > "$CFG"
   while read -r _hash file; do
@@ -64,7 +73,7 @@ else
     else
       url="https://raw.githubusercontent.com/anomalyco/blood/$REV/pkg/$file"
     fi
-    printf 'url = "%s"\noutput = "%s"\n' "$url" "$TMP/$file" >> "$CFG"
+    printf 'url = "%s"\noutput = "%s"\n' "$url" "$CURL_TMP/$file" >> "$CFG"
   done < "$SUMS"
   curl -fsSL --parallel --parallel-max 8 --retry 2 -m 30 -K "$CFG"
   rm -f "$CFG"
