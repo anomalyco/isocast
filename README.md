@@ -110,6 +110,9 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   a countdown ends, and a log of every show with chapters to copy.
 - **Leave out of Twitch VOD:** play music live and keep it out of the
   recording Twitch saves.
+- **Read Twitch chat (early):** `isocast chat` and MCP can read a public
+  Twitch channel without signing in ([guide](docs/chat.md)); sending and an
+  in-app panel come later.
 - Scenes and sources: screens, windows, cameras, microphones, desktop
   audio, one app's audio or everything but some apps (macOS 14.2+),
   pictures, videos (including WebM and MKV), text, countdowns, Twitch chat
