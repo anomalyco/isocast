@@ -285,7 +285,11 @@ fn main() -> ExitCode {
     // 256 macOS starts with runs out under many clients and plugins (#92).
     let (files_before, files_now) = isocast_diagnostics::fds::raise();
     let _logs = isocast_diagnostics::init("isocastd", false);
-    isocast_diagnostics::diagnostic!("isocastd: open-file limit {files_now} (was {files_before})");
+    if files_now > 0 || files_before > 0 {
+        isocast_diagnostics::diagnostic!(
+            "isocastd: open-file limit {files_now} (was {files_before})"
+        );
+    }
     let socket = socket_path();
     match hold_instance_lock().and_then(|lock| Ok((lock, listen(&socket)?))) {
         // The lock is held until the process exits.
@@ -5724,11 +5728,81 @@ impl Daemon {
                         by: by.clone(),
                     });
                 };
-                let reported = Mutex::new(Vec::<(u64, u64)>::new());
+                let reported = Mutex::new((
+                    Vec::<(diagnostics::DropWarnGate, diagnostics::DropWarnGate)>::new(),
+                    false,
+                ));
                 let overload = Mutex::new(OverloadWatch::default());
                 let on_status = |status: &LiveStatus| {
                     *live.lock() = Some(status.clone());
-                    for message in status.new_drops(&mut reported.lock()) {
+                    let warnings = {
+                        let mut guard = reported.lock();
+                        let (gates, was_disk_behind) = &mut *guard;
+                        let disk_behind = status.disk.as_ref().is_some_and(|d| d.behind());
+                        let newly_behind = disk_behind && !*was_disk_behind;
+                        *was_disk_behind = disk_behind;
+                        let cause = match &status.disk {
+                            Some(disk) if disk_behind => format!(
+                                ": the disk can't keep up (a test write takes {:.0} ms, {:.1} ms \
+                                 when the take started; the files reach it at {:.0} MB/s); record \
+                                 to a faster disk, or use a lighter codec or quality",
+                                disk.latency_ms.unwrap_or_default(),
+                                disk.latency_at_start_ms.unwrap_or_default(),
+                                disk.write_bytes_per_second / 1e6
+                            ),
+                            _ => String::new(),
+                        };
+                        let now = std::time::Instant::now();
+                        gates.resize(status.files.len(), Default::default());
+                        let mut out = Vec::new();
+                        for (file, (frames, audio)) in status.files.iter().zip(gates.iter_mut()) {
+                            if newly_behind {
+                                frames.clear_cooldown();
+                                audio.clear_cooldown();
+                            }
+                            let (delta, warn) =
+                                frames.observe(file.dropped_frames, now, disk_behind);
+                            if let Some(count) = warn {
+                                out.push(format!(
+                                    "{} dropped {} at {:.0} s ({} so far){cause}",
+                                    file.source,
+                                    isocast_protocol::counted(count, "frame"),
+                                    status.elapsed_seconds,
+                                    file.dropped_frames
+                                ));
+                            } else if delta > 0 {
+                                isocast_diagnostics::diagnostic!(
+                                    "warn";
+                                    "{} dropped {} at {:.0} s ({} so far){cause}",
+                                    file.source,
+                                    isocast_protocol::counted(delta, "frame"),
+                                    status.elapsed_seconds,
+                                    file.dropped_frames
+                                );
+                            }
+                            let (delta, warn) = audio.observe(file.audio_dropouts, now, true);
+                            if let Some(count) = warn {
+                                out.push(format!(
+                                    "{} had {} at {:.0} s ({} so far){cause}",
+                                    file.source,
+                                    isocast_protocol::counted(count, "audio dropout"),
+                                    status.elapsed_seconds,
+                                    file.audio_dropouts
+                                ));
+                            } else if delta > 0 {
+                                isocast_diagnostics::diagnostic!(
+                                    "warn";
+                                    "{} had {} at {:.0} s ({} so far){cause}",
+                                    file.source,
+                                    isocast_protocol::counted(delta, "audio dropout"),
+                                    status.elapsed_seconds,
+                                    file.audio_dropouts
+                                );
+                            }
+                        }
+                        out
+                    };
+                    for message in warnings {
                         daemon.publish(Event::Warning { message });
                     }
                     daemon.note_overload(&overload, take.load(Ordering::SeqCst), status);
@@ -5854,17 +5928,19 @@ impl Daemon {
                             .into(),
                     );
                 }
-                let not_yet_on_disk: Vec<String> = files
-                    .iter()
-                    .filter(|p| !p.exists())
-                    .map(|p| p.display().to_string())
-                    .collect();
-                if !not_yet_on_disk.is_empty() {
-                    notes.push(format!(
-                        "Planned (not written yet; finalized when frames arrive and the recording \
-                         stops): {}",
-                        not_yet_on_disk.join(", ")
-                    ));
+                if agent::caller_is_mcp() {
+                    let not_yet_on_disk: Vec<String> = files
+                        .iter()
+                        .filter(|p| !p.exists())
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    if !not_yet_on_disk.is_empty() {
+                        notes.push(format!(
+                            "Planned (not written yet; finalized when frames arrive and the \
+                             recording stops): {}",
+                            not_yet_on_disk.join(", ")
+                        ));
+                    }
                 }
                 Ok(Started {
                     files,

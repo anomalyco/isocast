@@ -265,6 +265,98 @@ impl Drop for PeerClosed {
     }
 }
 
+/// Minimum new video frames dropped within [`DROP_WARN_WINDOW`] before
+/// publishing a user-facing `Event::Warning` (single stray drops stay in live
+/// counters, the manifest, and diagnostics logs).
+pub(crate) const DROP_WARN_BURST: u64 = 10;
+/// Window over which dropped frames accumulate toward [`DROP_WARN_BURST`].
+pub(crate) const DROP_WARN_WINDOW: Duration = Duration::from_secs(10);
+/// Minimum interval between `Event::Warning` popups for the same output.
+pub(crate) const DROP_WARN_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Coalesces live frame-drop and audio-dropout `Event::Warning` events while
+/// still returning every newly observed delta for diagnostics logging.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DropWarnGate {
+    seen_total: u64,
+    warned_total: u64,
+    window_start: Option<Instant>,
+    window_drops: u64,
+    last_warned: Option<Instant>,
+}
+
+impl DropWarnGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            seen_total: 0,
+            warned_total: 0,
+            window_start: None,
+            window_drops: 0,
+            last_warned: None,
+        }
+    }
+
+    /// Start tracking from an existing baseline (e.g. after a stream reconnect).
+    pub(crate) fn from_total(total: u64) -> Self {
+        Self {
+            seen_total: total,
+            warned_total: total,
+            ..Self::new()
+        }
+    }
+
+    /// Allow the next qualifying drop to warn at once (e.g. when a new cause
+    /// such as a slow disk first appears).
+    pub(crate) fn clear_cooldown(&mut self) {
+        self.last_warned = None;
+    }
+
+    /// Observe the monotonic `total` count at `now`. Returns
+    /// `(new_since_last_seen, warn_delta_since_last_warning)`.
+    ///
+    /// When `immediate` is true (audio dropouts or a slow disk), even a single
+    /// new loss warns once the cooldown has elapsed. Otherwise a burst of at
+    /// least [`DROP_WARN_BURST`] within [`DROP_WARN_WINDOW`] is required.
+    pub(crate) fn observe(
+        &mut self,
+        total: u64,
+        now: Instant,
+        immediate: bool,
+    ) -> (u64, Option<u64>) {
+        if total < self.seen_total {
+            // Counter reset (for example a new take after a split).
+            *self = Self::new();
+        }
+        if total == self.seen_total {
+            return (0, None);
+        }
+        let delta = total - self.seen_total;
+        self.seen_total = total;
+        if self
+            .window_start
+            .is_some_and(|start| now.saturating_duration_since(start) <= DROP_WARN_WINDOW)
+        {
+            self.window_drops = self.window_drops.saturating_add(delta);
+        } else {
+            self.window_start = Some(now);
+            self.window_drops = delta;
+        }
+        let cooled = self
+            .last_warned
+            .is_none_or(|at| now.saturating_duration_since(at) >= DROP_WARN_COOLDOWN);
+        if cooled && (immediate || self.window_drops >= DROP_WARN_BURST) {
+            let warned = total.saturating_sub(self.warned_total);
+            self.warned_total = total;
+            self.last_warned = Some(now);
+            self.window_start = None;
+            self.window_drops = 0;
+            (delta, Some(warned))
+        } else {
+            (delta, None)
+        }
+    }
+}
+
 pub fn event(event: &Event) {
     if matches!(event, Event::Levels { .. } | Event::ChatChanged { .. }) {
         return;
@@ -341,7 +433,21 @@ pub fn event(event: &Event) {
         );
         return;
     }
-    let fields = serde_json::to_value(event).unwrap_or_default();
+    let mut fields = serde_json::to_value(event).unwrap_or_default();
+    if matches!(event, Event::Status { .. })
+        && let Some(files) = fields
+            .get_mut("live")
+            .and_then(|live| live.get_mut("files"))
+            .and_then(Value::as_array_mut)
+    {
+        // The static encoder admission plan is already logged once when the
+        // take opens and saved in `.session.json`; don't repeat it every 10 s.
+        for file in files {
+            if let Some(obj) = file.as_object_mut() {
+                obj.remove("encoder");
+            }
+        }
+    }
     let failed = fields["error"].is_string()
         || fields["status"]["error"].is_string()
         || fields["stream"]["state"] == "failed"
@@ -1164,5 +1270,39 @@ mod tests {
         // State transition emits immediately.
         pulse.recording = false;
         assert!(cadence.should_emit(22, pulse));
+    }
+
+    #[test]
+    fn drop_warn_gate_quiets_stray_drops_and_coalesces_bursts() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut gate = DropWarnGate::new();
+
+        // Stray 1-3 frame drops (matching 6 drops over 131 s) are logged, not toasted.
+        assert_eq!(gate.observe(1, at(16), false), (1, None));
+        assert_eq!(gate.observe(2, at(18), false), (1, None));
+        assert_eq!(gate.observe(2, at(20), false), (0, None));
+        assert_eq!(gate.observe(3, at(90), false), (1, None));
+        assert_eq!(gate.observe(6, at(121), false), (3, None));
+
+        // A burst of 10+ within 10 s warns once with accumulated unwarned drops.
+        assert_eq!(gate.observe(10, at(125), false), (4, None));
+        assert_eq!(gate.observe(13, at(129), false), (3, Some(13)));
+
+        // Further drops inside the 30 s cooldown stay log-only.
+        assert_eq!(gate.observe(33, at(140), false), (20, None));
+        // Once cooled, a new burst reports everything since the last warning.
+        assert_eq!(gate.observe(45, at(160), false), (12, Some(32)));
+
+        // Immediate mode (audio dropouts / slow disk) warns on a single loss,
+        // still respecting cooldown unless cleared for a new cause.
+        let mut audio = DropWarnGate::new();
+        assert_eq!(audio.observe(1, at(1), true), (1, Some(1)));
+        assert_eq!(audio.observe(2, at(5), true), (1, None));
+        audio.clear_cooldown();
+        assert_eq!(audio.observe(3, at(6), true), (1, Some(2)));
+
+        // Counter reset (e.g. take split) starts fresh.
+        assert_eq!(gate.observe(10, at(200), false), (10, Some(10)));
     }
 }

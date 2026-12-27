@@ -773,14 +773,15 @@ fn resolve(query: &str) -> Result<Identity> {
         .map(|identity| format!("{} ({})", identity.device.name, identity.device.id))
         .collect::<Vec<_>>()
         .join(", ");
-    bail!(
-        "camera.device: {query:?} matched {} cameras; use an exact symbolic link, exact name or unambiguous name substring; valid choices: {}",
-        matches.len(),
+    if matches.is_empty() {
         if choices.is_empty() {
-            "(none)"
-        } else {
-            &choices
+            bail!("camera.device: {query:?} not found (no cameras connected)");
         }
+        bail!("camera.device: {query:?} not found; valid choices: {choices}");
+    }
+    bail!(
+        "camera.device: {query:?} matched {} cameras; use an exact symbolic link, exact name or unambiguous name substring; valid choices: {choices}",
+        matches.len(),
     );
 }
 

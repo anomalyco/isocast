@@ -58,8 +58,8 @@ static NO_SLOT: ReplaySlot = ReplaySlot {
     stop_gen: 0,
     buffer: None,
     starting: false,
-    drops_reported: 0,
-    program_misses_reported: 0,
+    drops_reported: crate::diagnostics::DropWarnGate::new(),
+    program_misses_reported: crate::diagnostics::DropWarnGate::new(),
 };
 
 /// One canvas's replay buffer: the running one, or the last (kept for its
@@ -77,9 +77,9 @@ pub(super) struct ReplaySlot {
     /// A start is getting the engine or encoder ready (outside the state lock).
     pub(super) starting: bool,
     /// Losses already warned about.
-    pub(super) drops_reported: u64,
+    pub(super) drops_reported: crate::diagnostics::DropWarnGate,
     /// Missed program ticks already warned about.
-    pub(super) program_misses_reported: u64,
+    pub(super) program_misses_reported: crate::diagnostics::DropWarnGate,
 }
 
 impl ReplaySlot {
@@ -451,8 +451,8 @@ impl Daemon {
             let slot = state.replay.slot_mut(canvas);
             slot.generation += 1;
             let previous = slot.buffer.replace(buffer.clone());
-            slot.drops_reported = 0;
-            slot.program_misses_reported = 0;
+            slot.drops_reported = crate::diagnostics::DropWarnGate::new();
+            slot.program_misses_reported = crate::diagnostics::DropWarnGate::new();
             previous
         };
         // Dropping an ended buffer may join its encoder thread; keep it unlocked.
@@ -620,14 +620,33 @@ impl Daemon {
                 if status.state != ReplayState::Running {
                     continue;
                 }
-                let dropped = status.dropped_frames.saturating_sub(slot.drops_reported);
-                let missed = status
-                    .program_missed_frames
-                    .saturating_sub(slot.program_misses_reported);
-                slot.drops_reported = slot.drops_reported.max(status.dropped_frames);
-                slot.program_misses_reported = slot
-                    .program_misses_reported
-                    .max(status.program_missed_frames);
+                let now = std::time::Instant::now();
+                let (drop_delta, drop_warn) =
+                    slot.drops_reported
+                        .observe(status.dropped_frames, now, false);
+                let (miss_delta, miss_warn) =
+                    slot.program_misses_reported
+                        .observe(status.program_missed_frames, now, false);
+                if drop_warn.is_none() && drop_delta > 0 {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "{} missed {} ({} so far)",
+                        what(canvas),
+                        counted(drop_delta, "frame"),
+                        status.dropped_frames
+                    );
+                }
+                if miss_warn.is_none() && miss_delta > 0 {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "{} program missed {} ({} so far)",
+                        what(canvas),
+                        counted(miss_delta, "frame"),
+                        status.program_missed_frames
+                    );
+                }
+                let dropped = drop_warn.unwrap_or(0);
+                let missed = miss_warn.unwrap_or(0);
                 if dropped > 0 || missed > 0 {
                     losses.push((
                         canvas,
