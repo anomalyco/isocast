@@ -105,12 +105,13 @@ Where things go
 
 Known gaps in this preview
 --------------------------
-- Recording and streaming use software encoding (OpenH264, H.264 only) and
-  AAC; previews are decoded in software. Hardware encoding (VA-API, NVENC)
-  comes later.
-- Not on Linux yet: the virtual camera. Media files and images may be
-  missing too.
-- Open and save dialogs use Isocast's own file browser.
+- Recording and streaming use NVIDIA NVENC (H.264) when available and fall
+  back to software encoding (OpenH264, H.264 only) with AAC; previews are
+  decoded in software. VA-API hardware encoding (AMD/Intel) is not supported
+  yet.
+- The virtual camera needs a v4l2loopback device you set up yourself; Isocast
+  never loads the module or asks for root.
+- Updates are manual (install a newer release tarball or .deb).
 
 Licences: MIT or Apache-2.0 (LICENSE-MIT, LICENSE-APACHE); third-party
 notices in THIRD_PARTY_NOTICES. OpenH264 is downloaded from Cisco, under

@@ -40,16 +40,37 @@ autostart = true
 ```
 
 - It may call only the methods in `permissions.methods`; anything else is
-  refused. Four methods can't be granted at all: `plugin_add` and
-  `plugin_set_enabled`, because with them a plugin could install or enable
-  plugins with more than it has itself; `websocket_enable`, because the
-  obs-websocket server answers its clients with every method, outside any
-  plugin's grant, so a plugin that could turn it on, or change its address
-  or password, could call anything; and `websocket_disable`, because the
-  server's settings are the user's. A manifest that asks for one of them
-  is refused, and a grant saved by an older version is ignored for them.
-  (Any local program that reaches an obs-websocket server already turned
-  on without a password has the same full access; keep a password on it.)
+  refused. Twenty-one methods can't be granted at all (defined in
+  `UNGRANTABLE` in `crates/isocast-protocol/src/plugin.rs`):
+  - **Plugins:** `plugin_add`, `plugin_set_enabled` (could install or enable
+    plugins with broader grants) and `plugin_remove`.
+  - **obs-websocket:** `websocket_enable` and `websocket_disable`. The
+    obs-websocket server acts outside any plugin's grant: it answers a fixed
+    list of supported obs-websocket requests and treats clients as network
+    callers (local-only machine methods are refused, paths are limited to
+    the shared folders in `isocast roots`, and screenshots and frames are
+    refused while Cover is on). A plugin still must not turn it on, change
+    its address or password, or turn off the server your OBS tools use.
+    (Any local program that reaches an obs-websocket server already turned
+    on without a password gets that same show-control access; keep a
+    password on it.)
+  - **Remote control and shared folders:** `remote_enable`, `remote_disable`,
+    `remote_pair_begin`, `remote_pair_finish`, `remote_revoke` and
+    `folder_roots_set`.
+  - **Stream keys:** `stream_key_set` and `stream_key_clear`.
+  - **Virtual camera:** `virtual_camera_install` and
+    `virtual_camera_remove`.
+  - **OS prompts and sharing picker:** `request_permissions`,
+    `open_permission_settings` and `screen_pick`.
+  - **Diagnostics and calibration:** `debug_set`, `machine_calibrate` and
+    `machine_cancel`.
+
+  A manifest that asks for any of these is refused, and a grant saved by an
+  older version is ignored for them. Even when listed in a grant, the engine
+  also refuses `shutdown` (unconditional stop) and four options reserved for
+  a local user at call time: `bug_report` with `submit`,
+  `library_import_obs` with `stream_key`, `speed_test` with `allow_live`,
+  and `take_export_nle` with `replace`.
 - It runs in a macOS sandbox: it can write only to its own data folder, has
   no network unless granted, cannot open cameras or microphones, and
   cannot read recordings unless granted (below).

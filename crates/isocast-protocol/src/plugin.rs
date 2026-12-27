@@ -83,11 +83,14 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
         "machine_calibrate" | "machine_cancel" => {
             Some("encoder calibration is started and stopped by the local user")
         }
-        // The obs-websocket server answers its clients with every method,
-        // outside any plugin's grant (#103).
+        // The obs-websocket server acts outside any plugin's grant (#103):
+        // clients are treated as network callers and limited to its supported
+        // request types and shared folders, not every engine method.
         "websocket_enable" => Some(
-            "the obs-websocket server answers its clients with every method, so a plugin that \
-             could turn it on, or set its address or password, could call anything",
+            "the obs-websocket server acts outside any plugin's grant (clients can run its \
+             supported show-control requests as a network caller, without local-only methods and \
+             limited to shared folders), so a plugin must not turn it on or change its address or \
+             password",
         ),
         "websocket_disable" => Some(
             "the obs-websocket server's settings are the user's: with this a plugin could turn \
@@ -1858,6 +1861,13 @@ params.ratio = { type = "f32", default = 10.0, min = 1.0, max = 32.0 }
             "stream_key_clear",
         ] {
             assert!(UNGRANTABLE.contains(&required), "{required}");
+        }
+        let docs = include_str!("../../../docs/plugins.md");
+        for &name in UNGRANTABLE {
+            assert!(
+                docs.contains(&format!("`{name}`")),
+                "docs/plugins.md is missing ungrantable method `{name}`"
+            );
         }
     }
 
