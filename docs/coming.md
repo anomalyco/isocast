@@ -10,6 +10,8 @@ be on the API, the CLI and MCP, as well as in the app.
   camera DLLs until the installer is signed.
 - **Linux automatic updates.** Today a Linux update is a manual install of
   the newer `.deb`.
+- **Linux VA-API encoding** for AMD and Intel GPUs. Today Linux hardware
+  encoding supports NVENC H.264, with OpenH264 as the software fallback.
 - **Faster.** More rounds of [benchmarks against OBS](benchmarks.md) and
   the fixes they point to.
 - **More remote control.** Live video and sound for remote monitors (today the
@@ -29,6 +31,7 @@ be on the API, the CLI and MCP, as well as in the app.
   [plugins](plugins.md) (standalone `kind = "shader"` filters already ship).
 - Later: SRT and WHIP streaming, NDI, Syphon, Audio Unit plugins.
 
+In 0.0.18: quieter recording alerts and logs, OBS imports by display name, a portable Windows zip, and Scoop installs.
 In 0.0.17: steadier frames on a busy Mac, a smaller and lighter Mac app, and early Twitch chat reading.
 In 0.0.16: zoom to the mouse, masks edited on the picture, and a lighter app.
 In 0.0.15: hiding apps from a screen, and recordings that carry on when one
