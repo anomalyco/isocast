@@ -159,7 +159,10 @@ $metadata = [ordered]@{
 }
 $metadata | ConvertTo-Json -Depth 4 | Set-Content "$payload\package.json" -Encoding UTF8
 # Ship the exact same signed-or-unsigned payload loose and in the installer.
-Compress-Archive -Path "$payload\*" -DestinationPath "$OutputDir\Isocast-$Version-windows-x64-portable.zip"
+$portable = "$OutputDir\Isocast-$Version-windows-x64-portable.zip"
+Compress-Archive -Path "$payload\*" -DestinationPath $portable
+$portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$portable.sha256", "$portableHash  $([IO.Path]::GetFileName($portable))`n", [Text.Encoding]::ASCII)
 $arguments = @("/DAppVersion=$Version", "/DPayloadDir=$payload", "/DOutputDir=$OutputDir", "/DIconFile=$repo\crates\isocast-rune\windows\isocast.ico")
 if ($sign) {
     # Inno's $q/$f placeholders quote both executable and signing input. It
@@ -172,6 +175,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
 $setup = "$OutputDir\Isocast-$Version-windows-x64-setup.exe"
 if ($sign) { Assert-Signature $setup }
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  $([IO.Path]::GetFileName($setup))" | Set-Content "$setup.sha256" -Encoding ascii
+[IO.File]::WriteAllText("$setup.sha256", "$hash  $([IO.Path]::GetFileName($setup))`n", [Text.Encoding]::ASCII)
 Write-Output "Installer (Authenticode signed: $sign; test-only updater: $($info.test_only)): $setup"
 Write-Output "SHA-256: $hash"

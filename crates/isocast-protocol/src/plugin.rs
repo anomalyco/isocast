@@ -50,6 +50,7 @@ pub const UNGRANTABLE: &[&str] = &[
     "screen_pick",
     "machine_calibrate",
     "machine_cancel",
+    "shutdown",
     "websocket_enable",
     "websocket_disable",
 ];
@@ -83,6 +84,7 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
         "machine_calibrate" | "machine_cancel" => {
             Some("encoder calibration is started and stopped by the local user")
         }
+        "shutdown" => Some("stopping the engine unconditionally belongs to the local user"),
         // The obs-websocket server acts outside any plugin's grant (#103):
         // clients are treated as network callers and limited to its supported
         // request types and shared folders, not every engine method.
@@ -1579,7 +1581,8 @@ autostart = true
         assert!(
             found.iter().any(|m| m
                 .starts_with("permissions.methods[1]: \"shutdwn\" isn't a method; methods: ")
-                && m.contains("shutdown")
+                && m.contains("shutdown_if_idle")
+                && !m.contains("shutdown,")
                 && !m.contains("plugin_add,")),
             "{found:?}"
         );
@@ -1859,6 +1862,7 @@ params.ratio = { type = "f32", default = 10.0, min = 1.0, max = 32.0 }
             "debug_set",
             "stream_key_set",
             "stream_key_clear",
+            "shutdown",
         ] {
             assert!(UNGRANTABLE.contains(&required), "{required}");
         }

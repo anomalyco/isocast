@@ -40,7 +40,7 @@ autostart = true
 ```
 
 - It may call only the methods in `permissions.methods`; anything else is
-  refused. Twenty-one methods can't be granted at all (defined in
+  refused. Twenty-two methods can't be granted at all (defined in
   `UNGRANTABLE` in `crates/isocast-protocol/src/plugin.rs`):
   - **Plugins:** `plugin_add`, `plugin_set_enabled` (could install or enable
     plugins with broader grants) and `plugin_remove`.
@@ -62,13 +62,12 @@ autostart = true
     `virtual_camera_remove`.
   - **OS prompts and sharing picker:** `request_permissions`,
     `open_permission_settings` and `screen_pick`.
-  - **Diagnostics and calibration:** `debug_set`, `machine_calibrate` and
-    `machine_cancel`.
+  - **Engine, diagnostics and calibration:** `shutdown` (unconditional
+    stop), `debug_set`, `machine_calibrate` and `machine_cancel`.
 
   A manifest that asks for any of these is refused, and a grant saved by an
   older version is ignored for them. Even when listed in a grant, the engine
-  also refuses `shutdown` (unconditional stop) and four options reserved for
-  a local user at call time: `bug_report` with `submit`,
+  also refuses four options reserved for a local user at call time: `bug_report` with `submit`,
   `library_import_obs` with `stream_key`, `speed_test` with `allow_live`,
   and `take_export_nle` with `replace`.
 - It runs in a macOS sandbox: it can write only to its own data folder, has

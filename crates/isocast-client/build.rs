@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ISOCAST_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=ISOCAST_BUILD_VERSION");
     println!("cargo:rerun-if-env-changed=ISOCAST_WINDOWS_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=ISOCAST_RELEASE_BUILD");
     let commit = std::env::var("ISOCAST_BUILD_COMMIT")
         .ok()
         .or_else(|| {
@@ -32,7 +33,10 @@ fn main() {
         Ok("windows") => "ISOCAST_WINDOWS_BUILD_VERSION",
         _ => "",
     };
-    let provenance = if std::env::var(marker).is_ok_and(|value| !value.trim().is_empty()) {
+    let set = |name: &str| {
+        !name.is_empty() && std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+    };
+    let provenance = if set("ISOCAST_RELEASE_BUILD") || set(marker) {
         "release"
     } else {
         "dev"

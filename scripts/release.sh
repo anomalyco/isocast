@@ -536,6 +536,13 @@ run "$py" scripts/vcam-package.py release-entitlements "$entitlements" \
 if [ "$ad_hoc" = 0 ]; then
     run cp "$camera_profile" "$extension/Contents/embedded.provisionprofile"
     run cp "$engine_profile" "$engine/Contents/embedded.provisionprofile"
+    # Browser-downloaded profiles can carry com.apple.quarantine; keep it off
+    # the bundle copies without touching the source files.
+    if [ "$dry_run" = 0 ]; then
+        xattr -d com.apple.quarantine \
+            "$extension/Contents/embedded.provisionprofile" \
+            "$engine/Contents/embedded.provisionprofile" 2>/dev/null || true
+    fi
 fi
 sign "${sign_args[@]}" --entitlements "$output/work/camera.entitlements" "$extension"
 sign "${sign_args[@]}" --entitlements "$output/work/engine.entitlements" "$engine"

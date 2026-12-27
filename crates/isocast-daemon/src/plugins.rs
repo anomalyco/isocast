@@ -2564,8 +2564,13 @@ mod tests {
         );
         assert_eq!(scope.refusal(&Method::Get(None)), None);
         assert_eq!(
-            scope.refusal(&Method::Shutdown).as_deref(),
-            Some("methods.shutdown: deck may call: get, watch")
+            scope.refusal(&Method::ShutdownIfIdle).as_deref(),
+            Some("methods.shutdown_if_idle: deck may call: get, watch")
+        );
+        assert!(
+            scope
+                .refusal(&Method::Shutdown)
+                .is_some_and(|m| m.starts_with("methods.shutdown: deck can't call shutdown:"))
         );
         let marker = Method::Marker {
             label: "x".into(),
@@ -2628,6 +2633,7 @@ mod tests {
                     "plugin_remove".into(),
                     "virtual_camera_remove".into(),
                     "debug_set".into(),
+                    "shutdown".into(),
                     "bug_report".into(),
                 ],
                 ..Default::default()
@@ -2640,6 +2646,7 @@ mod tests {
             "debug_set",
             "stream_key_set",
             "stream_key_clear",
+            "shutdown",
         ] {
             assert!(scope.method_refusal(method).is_some(), "{method}");
         }

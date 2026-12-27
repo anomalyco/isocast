@@ -47,12 +47,18 @@ fn main() {
     // workflow ISOCAST_WINDOWS_BUILD_VERSION (docs/remote-engines.md,
     // decision 7).
     println!("cargo:rerun-if-env-changed=ISOCAST_WINDOWS_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=ISOCAST_RELEASE_BUILD");
     let given = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-    let release = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("macos") => given("ISOCAST_BUILD_VERSION"),
-        Ok("windows") => given("ISOCAST_WINDOWS_BUILD_VERSION"),
-        _ => None,
-    };
+    // Production Windows releases forbid ISOCAST_WINDOWS_BUILD_VERSION (it is
+    // a test-updater override), so release.yml and Linux release builds set
+    // ISOCAST_RELEASE_BUILD=1 instead.
+    let release = given("ISOCAST_RELEASE_BUILD").or_else(|| {
+        match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+            Ok("macos") => given("ISOCAST_BUILD_VERSION"),
+            Ok("windows") => given("ISOCAST_WINDOWS_BUILD_VERSION"),
+            _ => None,
+        }
+    });
     println!(
         "cargo:rustc-env=ISOCAST_BUILD_PROVENANCE={}",
         if release.is_some() { "release" } else { "dev" }
