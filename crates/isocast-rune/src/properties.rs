@@ -188,13 +188,23 @@ pub fn open(s: &mut App, source_id: &str) {
     }
 }
 
-/// Included alongside the monitor targets in the window's shared feed pool.
-pub fn target(s: &App) -> Option<(String, u32, u32, u32)> {
-    (s.dialog == "properties"
+fn shows_preview(s: &App) -> bool {
+    s.dialog == "properties"
         && s.properties.video
         && s.properties.tab != Tab::Transform
-        && !s.arg.is_empty())
-    .then(|| (s.arg.clone(), 960, 540, 30))
+        && !s.arg.is_empty()
+}
+
+/// Included alongside the monitor targets in the window's shared feed pool.
+/// Skips sources already known to be failed or awaiting a picker so opening
+/// Properties doesn't trigger failing `shared_frames`/`snapshot` retries.
+pub fn target(s: &App) -> Option<(String, u32, u32, u32)> {
+    let unavailable = s
+        .session
+        .running
+        .get(&s.arg)
+        .is_some_and(|r| r.needs_pick || r.state == SourceRun::Failed);
+    (shows_preview(s) && !unavailable).then(|| (s.arg.clone(), 960, 540, 30))
 }
 
 /// Sparse object edits. Sending the whole typed object would materialize
@@ -583,13 +593,14 @@ fn preview(s: &App) -> El {
     let p = &s.properties;
     let status = s.session.running.get(&s.arg);
     let mut view = col().w_full().fill(kit::stage());
-    if let Some((target, ..)) = target(s) {
+    if shows_preview(s) {
+        let target = s.arg.as_str();
         let note = match status {
             Some(r) if r.needs_pick => Some("Choose a screen or window to start capture."),
             Some(r) if r.state == SourceRun::Failed => Some("Source unavailable"),
-            _ if s.feeds.has_picture(&target) => None,
-            _ => (s.feeds.error(&target))
-                .or_else(|| s.feeds.is_late(&target).then_some("Waiting for video…")),
+            _ if s.feeds.has_picture(target) => None,
+            _ => (s.feeds.error(target))
+                .or_else(|| s.feeds.is_late(target).then_some("Waiting for video…")),
         };
         let height = (s.height * 0.23).clamp(90., 200.);
         let picture = match note {
@@ -599,11 +610,9 @@ fn preview(s: &App) -> El {
                 .center()
                 .child(kit::muted(message).wrap()),
             None => {
-                let [w, h] = picture_size(s, &target)
-                    .unwrap_or([16, 9])
-                    .map(|v| v as f32);
+                let [w, h] = picture_size(s, target).unwrap_or([16, 9]).map(|v| v as f32);
                 let scale = ((width(s) - 58.) / w).min((height - 16.) / h);
-                s.feeds.picture(&target).size(w * scale, h * scale)
+                s.feeds.picture(target).size(w * scale, h * scale)
             }
         };
         view = view.child(col().h(height).w_full().center().padding(8.).child(picture));

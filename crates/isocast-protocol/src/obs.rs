@@ -1792,18 +1792,50 @@ fn collection_path(
             return Ok(named);
         }
     }
-    let available = match (obs, real_obs.as_deref()) {
-        (Some(obs), Some(real_obs)) => {
-            let scenes = obs.join("basic/scenes");
-            if contained_path(real_obs, &scenes).is_ok() {
-                names_in(&scenes, "json")
-            } else {
-                Vec::new()
-            }
-        }
+    let found = match (obs, real_obs.as_deref()) {
+        (Some(obs), Some(real_obs)) => scene_collections(obs, real_obs),
         _ => Vec::new(),
     };
     let has_sep = collection.contains(['/', '\\']);
+    // OBS sanitizes display names in file names (for example "My Scenes" is
+    // saved as `My_Scenes.json`), so match the JSON `name` of contained files
+    // when no file stem matched. `collection` is never joined into a path here.
+    if !path.is_absolute()
+        && !has_sep
+        && !collection.is_empty()
+        && !collection.contains('\0')
+        && !matches!(collection, "." | "..")
+    {
+        let mut matched = found
+            .iter()
+            .filter(|(_, _, name)| name == collection)
+            .map(|(file, stem, _)| (file, stem.as_str()));
+        if let Some((first, first_stem)) = matched.next() {
+            let mut stems = vec![first_stem];
+            stems.extend(matched.map(|(_, stem)| stem));
+            if stems.len() == 1 {
+                return Ok(first.clone());
+            }
+            return Err(format!(
+                "{collection:?} matches {} OBS scene collections ({}); give one of those file \
+                 names or a .json path",
+                stems.len(),
+                stems.join(", ")
+            ));
+        }
+    }
+    let mut available: Vec<String> = found
+        .iter()
+        .map(|(_, stem, name)| {
+            let duplicate = found.iter().filter(|(_, _, other)| other == name).count() > 1;
+            if duplicate {
+                format!("{name} ({stem})")
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    available.sort();
     let problem = if path.is_absolute() && path.is_dir() {
         format!(
             "{collection:?} is a folder; give a scene collection's .json file or a \
@@ -1831,18 +1863,41 @@ fn collection_path(
     ))
 }
 
-/// The stems of the files with `extension` in `folder`, sorted.
-fn names_in(folder: &Path, extension: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(folder)
+/// Every contained `.json` scene collection in `obs/basic/scenes`, sorted by
+/// path, as `(path, file_stem, display_name)`.
+fn scene_collections(obs: &Path, real_obs: &Path) -> Vec<(PathBuf, String, String)> {
+    let scenes = obs.join("basic/scenes");
+    if contained_path(real_obs, &scenes).is_err() {
+        return Vec::new();
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&scenes)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(extension))
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect();
-    names.sort();
-    names
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let real = contained_path(real_obs, &file).ok()?;
+            if !real.is_file() {
+                return None;
+            }
+            let stem = file.file_stem()?.to_str()?.to_string();
+            let name = read_text_bounded(&real, MAX_COLLECTION_BYTES)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|json| {
+                    text(&json, "name")
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| stem.clone());
+            Some((file, stem, name))
+        })
+        .collect()
 }
 
 fn expand(path: &str, home: Option<&Path>) -> PathBuf {
@@ -6600,6 +6655,55 @@ OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
             );
         }
 
+        // Display names with spaces or punctuation resolve to OBS's sanitized
+        // file name while keeping stem and absolute-path lookup working (#455).
+        let spaced = scenes.join("My_Scenes.json");
+        std::fs::write(&spaced, r#"{"name":"My Scenes","sources":[]}"#).unwrap();
+        let colon = scenes.join("Show_Live.json");
+        std::fs::write(&colon, r#"{"name":"Show: Live","sources":[]}"#).unwrap();
+        assert_eq!(
+            collection_path("My Scenes", None, Some(&obs)).unwrap(),
+            spaced
+        );
+        assert_eq!(
+            collection_path("My_Scenes", None, Some(&obs)).unwrap(),
+            spaced
+        );
+        assert_eq!(
+            collection_path(spaced.to_str().unwrap(), None, Some(&obs)).unwrap(),
+            spaced
+        );
+        assert_eq!(
+            collection_path("Show: Live", None, Some(&obs)).unwrap(),
+            colon
+        );
+        let missing = collection_path("No Such", None, Some(&obs)).unwrap_err();
+        assert!(
+            missing.contains("OBS has: Main, My Scenes, Show: Live"),
+            "{missing}"
+        );
+
+        // Duplicate display names refuse to guess; file stems still select each.
+        let dup = scenes.join("My_Scenes_2.json");
+        std::fs::write(&dup, r#"{"name":"My Scenes","sources":[]}"#).unwrap();
+        let ambiguous = collection_path("My Scenes", None, Some(&obs)).unwrap_err();
+        assert!(
+            ambiguous.contains("My_Scenes, My_Scenes_2"),
+            "expected matching stems in {ambiguous:?}"
+        );
+        assert_eq!(
+            collection_path("My_Scenes_2", None, Some(&obs)).unwrap(),
+            dup
+        );
+        let missing_dup = collection_path("No Such", None, Some(&obs)).unwrap_err();
+        assert!(
+            missing_dup.contains("My Scenes (My_Scenes), My Scenes (My_Scenes_2)"),
+            "{missing_dup}"
+        );
+        std::fs::remove_file(&dup).unwrap();
+        std::fs::remove_file(&spaced).unwrap();
+        std::fs::remove_file(&colon).unwrap();
+
         // Bounded regular-file reader.
         let small = base.join("small.txt");
         std::fs::write(&small, "12345").unwrap();
@@ -6639,9 +6743,15 @@ OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
 
             // Escaping scene and profile symlinks are blocked in discover/collection_path.
             let ext_scene = outside.join("Escape.json");
-            std::fs::write(&ext_scene, r#"{"name":"Escape","sources":[]}"#).unwrap();
+            std::fs::write(&ext_scene, r#"{"name":"Escape Name","sources":[]}"#).unwrap();
             symlink(&ext_scene, scenes.join("Escape.json")).unwrap();
             assert!(collection_path("Escape", None, Some(&obs)).is_err());
+            let esc_err = collection_path("Escape Name", None, Some(&obs)).unwrap_err();
+            let listed = esc_err.split("OBS has:").nth(1).unwrap_or_default();
+            assert!(
+                !listed.contains("Escape"),
+                "leaked escaping symlink: {esc_err}"
+            );
 
             let ext_prof = outside.join("EscapeProf");
             std::fs::create_dir_all(&ext_prof).unwrap();
@@ -6649,7 +6759,12 @@ OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
             symlink(&ext_prof, obs.join("basic/profiles/EscapeProf")).unwrap();
 
             let found = discover(&obs);
-            assert!(found.collections.iter().all(|c| c.name != "Escape"));
+            assert!(
+                found
+                    .collections
+                    .iter()
+                    .all(|c| c.name != "Escape" && c.name != "Escape Name")
+            );
             assert!(found.profiles.iter().all(|p| p.name != "EscapeProf"));
             assert_eq!(found.collections.len(), 1);
             assert_eq!(found.profiles.len(), 1);

@@ -762,7 +762,25 @@ impl App {
                 // Another take may have started already. Ask instead of assuming idle.
                 self.read_status(true);
                 if let Some(error) = error {
-                    self.error(format!("Recording stopped: {error}"));
+                    // A refused `start` emits `Stopped { report: None, by_itself: false }`
+                    // alongside the RPC error that `controls.rs` reports as
+                    // "Couldn’t start recording: …".
+                    let was_recording = self
+                        .session
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.state == EngineState::Recording || s.finalizing);
+                    let start_error = !by_itself
+                        && report.is_none()
+                        && !was_recording
+                        && (self.session.busy_record
+                            || self
+                                .notice
+                                .as_ref()
+                                .is_some_and(|n| n.error && n.message.ends_with(&error)));
+                    if !start_error {
+                        self.error(format!("Recording stopped: {error}"));
+                    }
                 } else if let Some(report) = report {
                     self.recording_finished(&report);
                 }

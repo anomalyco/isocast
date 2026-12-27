@@ -1602,12 +1602,17 @@ impl Controller {
         if !sample.active || !settings.enabled {
             next.bottleneck = None;
         }
+        // Keep `state.status.bottleneck` live for `status` callers, but avoid
+        // emitting a `governor_changed` pair for a brief single-tick blip
+        // while nothing is being limited or pinned.
+        let limiting = limits != Limits::full() || held || pinned;
         let changed = next.steps != state.status.steps
             || next.reason != state.status.reason
             || next.enabled != state.status.enabled
-            || next.bottleneck != state.status.bottleneck
-            || next.stream_bitrate_percent != state.status.stream_bitrate_percent;
-        let changed = changed || next.error != state.status.error;
+            || next.limited_by_pins != state.status.limited_by_pins
+            || (limiting && next.bottleneck != state.status.bottleneck)
+            || next.stream_bitrate_percent != state.status.stream_bitrate_percent
+            || next.error != state.status.error;
         state.status = next.clone();
         self.recovering = settings.enabled
             && sample.active

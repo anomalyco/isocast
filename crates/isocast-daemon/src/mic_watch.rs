@@ -30,6 +30,11 @@ const TALKING_WINDOW: Duration = Duration::from_secs(3);
 /// Accumulated qualifying speech duration within [`TALKING_WINDOW`] needed to
 /// raise `talking_while_muted`.
 const TALKING_ACTIVE_REQUIRED: Duration = Duration::from_millis(1500);
+/// Shorter speech duration on an unmuted companion microphone (within
+/// [`TALKING_WINDOW`]) that counts as already capturing the speaker, so a
+/// slightly delayed duplicate or main mic still suppresses a false
+/// `talking_while_muted` alert on a muted spare mic.
+const LIVE_MIC_SPEECH_REQUIRED: Duration = Duration::from_millis(500);
 /// Minimum 50 ms frame RMS (dBFS) to count as talking.
 const TALKING_RMS_DB: f64 = -40.0;
 /// Speech must also sit this far above a steady background noise floor once
@@ -481,6 +486,7 @@ struct SourceSnapshot {
     muted: bool,
     held_muted: bool,
     in_program_audio: bool,
+    in_iso_audio: bool,
     routed: bool,
     on_air: bool,
     on_break_scene: bool,
@@ -630,6 +636,7 @@ impl Context {
                     muted,
                     held_muted,
                     in_program_audio,
+                    in_iso_audio: sends_out && in_iso_audio,
                     routed: sends_out && (in_program_audio || in_iso_audio),
                     on_air: global || shown.is_some(),
                     on_break_scene: if global {
@@ -679,6 +686,15 @@ impl Context {
             && mic.routed
             && mic.on_air
             && !mic.has_ptt
+            && !mic.on_break_scene
+    }
+
+    fn is_live_mic(&self, mic: &SourceSnapshot) -> bool {
+        self.settings.talking_while_muted
+            && mic.is_mic
+            && !mic.muted
+            && mic.routed
+            && mic.on_air
             && !mic.on_break_scene
     }
 }
@@ -748,9 +764,17 @@ impl MicTracker {
     /// (above -40 dBFS average, above the ambient floor, non-impulsive,
     /// syllable-length runs summing >= 1.5 s, and non-steady).
     fn is_talking_while_muted(&self) -> bool {
-        let Some(now) = self.samples.back().map(|s| s.at) else {
+        self.has_speech(TALKING_ACTIVE_REQUIRED, None)
+    }
+
+    fn has_speech(&self, required: Duration, ref_now: Option<Time>) -> bool {
+        let Some(last) = self.samples.back().map(|s| s.at) else {
             return false;
         };
+        if ref_now.is_some_and(|at| at.saturating_since(last) >= TALKING_WINDOW) {
+            return false;
+        }
+        let now = ref_now.map_or(last, |at| if at > last { at } else { last });
         let mut threshold = TALKING_RMS_DB;
         if let Some(oldest) = self.samples.front()
             && now.saturating_since(oldest.at) >= NOISE_FLOOR_MIN_SPAN
@@ -833,7 +857,7 @@ impl MicTracker {
             flush_run(&mut run_duration, &mut run_rms);
         }
 
-        if active_duration < TALKING_ACTIVE_REQUIRED {
+        if active_duration < required {
             return false;
         }
         active_rms.sort_by(f64::total_cmp);
@@ -880,6 +904,10 @@ struct Detector {
     health_seeded: bool,
     engine_gen: u64,
     mics: HashMap<String, MicTracker>,
+    /// Speech windows for unmuted routed mics, populated only while at least
+    /// one muted mic is being watched (kept separate from `mics` so pre-mute
+    /// speech never triggers `talking_while_muted` after muting).
+    live_mics: HashMap<String, MicTracker>,
     program_silent_since: Option<Silence>,
     active: BTreeMap<AlertKey, ActiveAlert>,
     cooldown_until: HashMap<AlertKey, Instant>,
@@ -939,6 +967,7 @@ impl Detector {
         let mut events = Vec::new();
         if status.state != SourceRun::Running {
             self.mics.remove(&status.source);
+            self.live_mics.remove(&status.source);
             self.clear_alert(
                 AudioAlertKind::TalkingWhileMuted,
                 &status.source,
@@ -981,6 +1010,7 @@ impl Detector {
             });
         }
         self.mics.clear();
+        self.live_mics.clear();
         self.program_silent_since = None;
         self.cooldown_until.clear();
         self.ever_active = false;
@@ -1001,6 +1031,7 @@ impl Detector {
             });
         }
         self.mics.clear();
+        self.live_mics.clear();
         self.program_silent_since = None;
         self.cooldown_until.clear();
         self.ever_active = false;
@@ -1037,6 +1068,16 @@ impl Detector {
             }
             true
         });
+        let any_watched = known_mics.values().any(|mic| ctx.watch_speech(mic));
+        if any_watched {
+            self.live_mics.retain(|id, _| {
+                known_mics
+                    .get(id.as_str())
+                    .is_some_and(|mic| ctx.is_live_mic(mic))
+            });
+        } else {
+            self.live_mics.clear();
+        }
 
         let keys: Vec<AlertKey> = self.active.keys().cloned().collect();
         for (kind, source) in keys {
@@ -1121,6 +1162,28 @@ impl Detector {
         let level_map: HashMap<&str, &AudioLevel> =
             levels.iter().map(|l| (l.source.as_str(), l)).collect();
 
+        // 0. Update unmuted companion microphones first (only when a muted mic
+        //    is watched) so source order cannot let a muted duplicate/spare
+        //    mic raise `talking_while_muted` while a live mic already hears
+        //    the speaker.
+        let any_watched = ctx.sources.iter().any(|s| s.is_mic && ctx.watch_speech(s));
+        if any_watched {
+            for src in ctx.sources.iter().filter(|s| ctx.is_live_mic(s)) {
+                if !self.mic_is_running(&src.id) || self.mic_is_late(&src.id) {
+                    self.live_mics.remove(&src.id);
+                    continue;
+                }
+                let tracker = self.live_mics.entry(src.id.clone()).or_default();
+                let since = *tracker.speech_since.get_or_insert(ctx.at);
+                for (_, frame) in mic_frames.iter().filter(|(id, _)| id == &src.id) {
+                    if frame.at.saturating_since(since) < NOMINAL_TICK {
+                        continue;
+                    }
+                    tracker.push(*frame);
+                }
+            }
+        }
+
         // 1. Per-microphone checks (desktop audio, app audio, media, browser
         //    and tone sources are never treated as mics).
         for src in ctx.sources.iter().filter(|s| s.is_mic) {
@@ -1128,6 +1191,7 @@ impl Detector {
             let late = self.mic_is_late(&src.id);
             if !running {
                 self.mics.remove(&src.id);
+                self.live_mics.remove(&src.id);
                 self.clear_alert(
                     AudioAlertKind::TalkingWhileMuted,
                     &src.id,
@@ -1161,7 +1225,30 @@ impl Detector {
                         talking = tracker.is_talking_while_muted();
                     }
                 }
-                if talking {
+                let latest_at = tracker.samples.back().map(|s| s.at);
+                let is_active = self
+                    .active
+                    .contains_key(&(AudioAlertKind::TalkingWhileMuted, src.id.clone()));
+                let covered_by_live = (talking || is_active)
+                    && ctx.sources.iter().any(|other| {
+                        other.id != src.id
+                            && ctx.is_live_mic(other)
+                            && (!src.in_program_audio || other.in_program_audio)
+                            && (!src.in_iso_audio || other.in_iso_audio)
+                            && self.live_mics.get(&other.id).is_some_and(|live| {
+                                live.has_speech(LIVE_MIC_SPEECH_REQUIRED, latest_at)
+                            })
+                    });
+                if covered_by_live {
+                    if is_active {
+                        self.clear_alert(
+                            AudioAlertKind::TalkingWhileMuted,
+                            &src.id,
+                            Some(now),
+                            &mut events,
+                        );
+                    }
+                } else if talking {
                     self.raise_alert(
                         AudioAlertKind::TalkingWhileMuted,
                         &src.id,
@@ -1489,6 +1576,7 @@ mod tests {
                 muted,
                 held_muted: false,
                 in_program_audio: true,
+                in_iso_audio: false,
                 routed: true,
                 on_air: true,
                 on_break_scene: false,
@@ -1777,6 +1865,7 @@ mod tests {
                     muted: true,
                     held_muted: false,
                     in_program_audio: true,
+                    in_iso_audio: false,
                     routed: true,
                     on_air: true,
                     on_break_scene: false,
@@ -1788,6 +1877,7 @@ mod tests {
                     muted: false,
                     held_muted: false,
                     in_program_audio: true,
+                    in_iso_audio: false,
                     routed: true,
                     on_air: true,
                     on_break_scene: false,
@@ -3118,5 +3208,150 @@ mod tests {
         daemon.cover.gate.off(Time::from_nanos(2));
         daemon.mic_watch_on_levels(&[], &[]);
         assert!(!daemon.mic_watch.may_be_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn talking_while_muted_is_suppressed_when_another_live_mic_hears_speech() {
+        let t0 = Instant::now();
+        let wall0 = Utc::now();
+        let make_ctx = |spare_iso: bool, live_muted: bool| Context {
+            at: Time::from_nanos(0),
+            settings: AudioAlertsSettings::default(),
+            programs: vec![CanvasId::Main],
+            extra_peaks: Vec::new(),
+            // Put the muted mic first to verify source order doesn't matter.
+            sources: vec![
+                SourceSnapshot {
+                    id: "spare".into(),
+                    is_mic: true,
+                    muted: true,
+                    held_muted: false,
+                    in_program_audio: !spare_iso,
+                    in_iso_audio: spare_iso,
+                    routed: true,
+                    on_air: true,
+                    on_break_scene: false,
+                    has_ptt: false,
+                },
+                SourceSnapshot {
+                    id: "mic".into(),
+                    is_mic: true,
+                    muted: live_muted,
+                    held_muted: false,
+                    in_program_audio: true,
+                    in_iso_audio: false,
+                    routed: true,
+                    on_air: true,
+                    on_break_scene: false,
+                    has_ptt: false,
+                },
+            ],
+        };
+
+        // Both mics hear the same voice (even with the live mic 2 ticks behind):
+        // no false alert on the muted duplicate.
+        let mut det = Detector::default();
+        let ctx = make_ctx(false, false);
+        for tick in 0..80 {
+            let now = t0 + NOMINAL_TICK * tick as u32;
+            let wall = wall0 + chrono::Duration::milliseconds(50 * tick as i64);
+            let spare_frame = meter_pcm(tick, &synth_speech_bursts(tick));
+            let live_pcm = if tick >= 2 {
+                synth_speech_bursts(tick - 2)
+            } else {
+                vec![0.0; FRAME_SAMPLES]
+            };
+            let live_frame = meter_pcm(tick, &live_pcm);
+            let events = det.observe_levels(
+                now,
+                wall,
+                &[
+                    level("spare", spare_frame.peak_db, spare_frame.rms_db),
+                    level("mic", live_frame.peak_db, live_frame.rms_db),
+                    level(PROGRAM, live_frame.peak_db, live_frame.rms_db),
+                ],
+                &[("spare".into(), spare_frame), ("mic".into(), live_frame)],
+                &ctx,
+            );
+            assert!(events.is_empty(), "tick {tick}: {events:?}");
+        }
+
+        // If the unmuted mic is silent, talking into the muted mic still alerts.
+        let mut silent_live = Detector::default();
+        let mut raised = false;
+        for tick in 0..80 {
+            let now = t0 + NOMINAL_TICK * tick as u32;
+            let wall = wall0 + chrono::Duration::milliseconds(50 * tick as i64);
+            let spare_frame = meter_pcm(tick, &synth_speech_bursts(tick));
+            let quiet_frame = meter_pcm(tick, &[0.0; FRAME_SAMPLES]);
+            let events = silent_live.observe_levels(
+                now,
+                wall,
+                &[
+                    level("spare", spare_frame.peak_db, spare_frame.rms_db),
+                    level("mic", -60.0, -65.0),
+                    level(PROGRAM, -60.0, -65.0),
+                ],
+                &[("spare".into(), spare_frame), ("mic".into(), quiet_frame)],
+                &ctx,
+            );
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::AudioAlert {
+                        kind: AudioAlertKind::TalkingWhileMuted,
+                        source,
+                        state: AudioAlertState::Raised,
+                        ..
+                    } if source == "spare"
+                )
+            }) {
+                raised = true;
+                break;
+            }
+        }
+        assert!(
+            raised,
+            "silent live mic must not suppress muted speech alert"
+        );
+
+        // An unmuted program-only mic does not suppress a muted ISO-only mic.
+        let mut iso_det = Detector::default();
+        let iso_ctx = make_ctx(true, false);
+        let mut iso_raised = false;
+        for tick in 0..80 {
+            let now = t0 + NOMINAL_TICK * tick as u32;
+            let wall = wall0 + chrono::Duration::milliseconds(50 * tick as i64);
+            let frame = meter_pcm(tick, &synth_speech_bursts(tick));
+            let events = iso_det.observe_levels(
+                now,
+                wall,
+                &[
+                    level("spare", frame.peak_db, frame.rms_db),
+                    level("mic", frame.peak_db, frame.rms_db),
+                    level(PROGRAM, frame.peak_db, frame.rms_db),
+                ],
+                &[("spare".into(), frame), ("mic".into(), frame)],
+                &iso_ctx,
+            );
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::AudioAlert {
+                        kind: AudioAlertKind::TalkingWhileMuted,
+                        source,
+                        state: AudioAlertState::Raised,
+                        ..
+                    } if source == "spare"
+                )
+            }) {
+                iso_raised = true;
+                break;
+            }
+        }
+        assert!(
+            iso_raised,
+            "program-only live mic must not hide muted ISO-only mic"
+        );
     }
 }

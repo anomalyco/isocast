@@ -769,3 +769,61 @@ fn disconnect_keeps_offline_bug_report_and_levels_redraw_only_on_peak_change() {
         assert!(s.event(pkt(-11.5)));
     });
 }
+
+#[test]
+fn failed_source_skips_properties_feed_and_failed_start_does_not_double_toast() {
+    use isocast_protocol::api::{Event, SourceRun, SourceStatus};
+
+    let mut desk = Desk::new();
+    desk.rt.update(|s, _| {
+        let id = s
+            .session
+            .setup
+            .as_ref()
+            .unwrap()
+            .sources
+            .iter()
+            .find(|src| src.kind.has_video())
+            .expect("a video source in Desk::new()")
+            .id
+            .clone();
+        crate::properties::open(s, &id);
+        assert_eq!(
+            crate::properties::target(s),
+            Some((id.clone(), 960, 540, 30))
+        );
+        let failed: SourceStatus = serde_json::from_value(json!({
+            "source": id,
+            "state": SourceRun::Failed,
+            "error": "camera.device: \"Cam\" not found (no cameras connected)"
+        }))
+        .unwrap();
+        s.session.running.insert(id, failed);
+        assert_eq!(crate::properties::target(s), None);
+
+        // A refused Start emits Stopped(report=None, by_itself=false) alongside
+        // the RPC error; keep "Couldn’t start recording" without a duplicate.
+        let why = "camera.device: \"Cam\" not found (no cameras connected)";
+        s.session.busy_record = true;
+        let stopped: Event = serde_json::from_value(json!({
+            "type": "stopped",
+            "error": why,
+            "report": null,
+            "by_itself": false
+        }))
+        .unwrap();
+        s.event(stopped.clone());
+        assert!(s.notice.is_none());
+
+        s.session.busy_record = false;
+        s.error(format!("Couldn’t start recording: {why}"));
+        s.event(stopped);
+        assert!(
+            s.notice
+                .as_ref()
+                .is_some_and(|n| n.message.starts_with("Couldn’t start recording:")),
+            "{:?}",
+            s.notice.as_ref().map(|n| &n.message)
+        );
+    });
+}

@@ -220,8 +220,8 @@ pub(crate) fn vod_notes(state: &State, setup: &isocast_protocol::Setup, notes: &
 /// Losses already warned about, per destination.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Reported {
-    frames: u64,
-    audio: u64,
+    frames: crate::diagnostics::DropWarnGate,
+    audio: crate::diagnostics::DropWarnGate,
     bitrate: bool,
     reconnects: u32,
     /// Back since the last look, and maybe still waiting for a keyframe.
@@ -1596,17 +1596,17 @@ impl Daemon {
             let back = status.reconnects != reported.reconnects;
             if status.state != StreamState::Live || back || reported.recovering {
                 *reported = Reported {
-                    frames: status.dropped_frames,
-                    audio: status.audio_dropouts,
+                    frames: crate::diagnostics::DropWarnGate::from_total(status.dropped_frames),
+                    audio: crate::diagnostics::DropWarnGate::from_total(status.audio_dropouts),
                     bitrate: false,
                     reconnects: status.reconnects,
                     recovering: back,
                 };
                 continue;
             }
-            if status.dropped_frames > reported.frames {
-                let new = status.dropped_frames - reported.frames;
-                reported.frames = status.dropped_frames;
+            let now = Instant::now();
+            let (delta, warn) = reported.frames.observe(status.dropped_frames, now, false);
+            if let Some(new) = warn {
                 warnings.push(format!(
                     "{what} dropped {} ({} so far, congestion {:.0}%); the program and \
                      recordings are unaffected",
@@ -1614,16 +1614,30 @@ impl Daemon {
                     status.dropped_frames,
                     status.congestion * 100.0
                 ));
+            } else if delta > 0 {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "{what} dropped {} ({} so far, congestion {:.0}%)",
+                    counted(delta, "frame"),
+                    status.dropped_frames,
+                    status.congestion * 100.0
+                );
             }
-            if status.audio_dropouts > reported.audio {
-                let new = status.audio_dropouts - reported.audio;
-                reported.audio = status.audio_dropouts;
+            let (delta, warn) = reported.audio.observe(status.audio_dropouts, now, true);
+            if let Some(new) = warn {
                 warnings.push(format!(
                     "{what} dropped {} ({} so far); the stream encoder or connection could not \
                      keep up",
                     counted(new, "audio chunk"),
                     status.audio_dropouts,
                 ));
+            } else if delta > 0 {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "{what} dropped {} ({} so far)",
+                    counted(delta, "audio chunk"),
+                    status.audio_dropouts
+                );
             }
             if let Some(warning) = &status.bitrate_warning
                 && !reported.bitrate

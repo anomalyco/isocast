@@ -1782,7 +1782,9 @@ fn create_writers<P: Platform>(
             &summary,
             serde_json::to_value(admission).unwrap_or_default(),
         );
-        notes.push(summary);
+        if let Some(note) = admission_user_note(admission) {
+            notes.push(note);
+        }
         for plan in plans {
             let output = admission
                 .outputs
@@ -1873,6 +1875,26 @@ fn admission_note(admission: &crate::EncoderAdmission) -> String {
         note.push_str(&format!("; {reason}"));
     }
     note
+}
+
+/// A short user-facing note only when an output could not keep its planned
+/// encoder or preset. Routine admission details stay in diagnostics, live
+/// status (`files[].encoder`), and the take's `.session.json`.
+fn admission_user_note(admission: &crate::EncoderAdmission) -> Option<String> {
+    let changed: Vec<String> = admission
+        .outputs
+        .iter()
+        .filter(|o| o.planned_preset.is_some() && o.applied_preset != o.planned_preset)
+        .map(|o| match o.applied_preset {
+            Some(preset) => format!("{} using {} P{preset}", o.output, o.backend),
+            None => format!("{} fell back to {}", o.output, o.backend),
+        })
+        .collect();
+    if !changed.is_empty() {
+        return Some(format!("Encoder adjusted: {}.", changed.join(", ")));
+    }
+    (admission.mode == "replanned")
+        .then(|| "Encoder plan changed to a fallback encoder.".to_string())
 }
 
 /// Whether `plan` writes a canvas's program (not an ISO source).
@@ -3288,12 +3310,14 @@ pub fn recover_interrupted<P: Platform>(
             recovery.sessions
         }
         Err(error) => {
-            // A live recording owns a shared lease; leave it alone. All other
-            // failures remain visible, rather than pretending repair succeeded.
-            if !error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
-            {
+            // A live recording owns a shared lease, and a deleted remembered
+            // folder has nothing left to repair (matching macOS below). All
+            // other failures remain visible.
+            let busy = error.chain().any(|e| {
+                e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+            });
+            if !busy && !is_not_found(&error) {
                 isocast_diagnostics::diagnostic!("warn"; "recording recovery: {}: {error:#}", folder.display());
             }
             Vec::new()
@@ -3301,7 +3325,6 @@ pub fn recover_interrupted<P: Platform>(
     }
 }
 
-#[cfg(unix)]
 fn is_not_found(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
         e.downcast_ref::<std::io::Error>()
@@ -4332,6 +4355,44 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(
             manifest_sort_key(Path::new("2026-12-23 10-00-00 2.session.json"))
                 < manifest_sort_key(Path::new("2026-12-23 10-00-00 10.session.json"))
+        );
+    }
+
+    #[test]
+    fn admission_user_note_stays_quiet_for_routine_planned_takes() {
+        let mut admission = crate::EncoderAdmission {
+            mode: "planned",
+            reason: Some("no calibration cache; using reference estimates, not measurements".into()),
+            source: Some("reference"),
+            calibrated: false,
+            key: Some("10de:2f04".into()),
+            cache: None,
+            cache_status: Some("missing".into()),
+            estimated_load: Some(0.12),
+            accounted_load: Some(0.0),
+            accounted_sessions: 0,
+            handed_over_sessions: 0,
+            outputs: vec![crate::EncoderAdmissionOutput {
+                take: 1,
+                output: "program/program".into(),
+                path: PathBuf::from("take.mov"),
+                planned_preset: Some(5),
+                applied_preset: Some(5),
+                backend: "Nvenc".into(),
+                fallback: Some(
+                    "program/program: pixel check skipped: no synchronous Media Foundation HEVC decoder installed; recording with NVENC".into(),
+                ),
+            }],
+        };
+        assert_eq!(admission_user_note(&admission), None);
+        assert!(admission_note(&admission).contains("pixel check skipped"));
+
+        admission.mode = "replanned";
+        admission.outputs[0].applied_preset = None;
+        admission.outputs[0].backend = "MediaFoundation".into();
+        assert_eq!(
+            admission_user_note(&admission).as_deref(),
+            Some("Encoder adjusted: program/program fell back to MediaFoundation.")
         );
     }
 }
