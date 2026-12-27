@@ -195,7 +195,8 @@ Notes:
   `pkg/verify` (20 files, `430,813 B`, MIT) unless `--with-verify` is passed or
   `blood/verify/pkg/verify` is already present.
 - `chat-hud` and `projector` are skipped cleanly on non-Darwin hosts; `flac` is
-  skipped on non-`arm64` macOS.
+  skipped on non-`arm64` macOS. On Windows, `ctl`, `log-relay`, and `deck` are
+  also skipped cleanly (see [Windows x64](#windows-x64)).
 - On macOS, `build-all.sh` defaults `MACOSX_DEPLOYMENT_TARGET=14.0`, strips and
   ad-hoc-signs every executable, verifies `codesign --verify --strict` and
   `LC_BUILD_VERSION` `minos`, checks `libSystem.B.dylib`-only linkage (or
@@ -205,6 +206,40 @@ Notes:
   root and warns while checking the previous root if you switch directories
   without reloading. `build-all.sh` runs `blood --all-errors load .` on every
   root switch and invokes `BLOOD` sequentially (safe for locking wrappers).
+
+### Windows x64
+
+Requires the official `blood-0.0.21-windows-x86_64.zip` release, LLVM/Clang 16+
+(with `lld-link.exe`, plus `wasm-ld.exe` for `gain-wasm`), MSVC C++ Build Tools,
+and the Windows SDK. `blood/build-windows.ps1` works in Windows PowerShell 5.1
+and PowerShell 7+, keeps `--db` and `BLOOD_CACHE_DIR` outside the checkout by
+default, and verifies `pkg/{flac,audio}` and `pkg/verify` against their pinned
+SHA-256 manifests (`./blood/build-all.sh` also works from Git Bash):
+
+```powershell
+# Build, check, and test all Windows-supported tracks (including verify).
+.\blood\build-windows.ps1 -OutDir .\dist-blood -WithVerify -Check -Test
+
+# Run one track with an explicit compiler and offline anomalyco/blood checkout.
+.\blood\build-windows.ps1 -Blood C:\path\to\blood.exe -BloodSrc C:\path\to\blood-src -Only flac -Check -Test
+```
+
+- **Supported on Windows x64:** `take-qa` (`isocast-take-qa.exe`), `flac`
+  (`isoflac.dll` + `isoflac.lib` import library via `--emit cdylib`, `isoflac.h`,
+  `isocast-flac.exe`, `isocast-audio-qa.exe`), `gain-wasm` (`gain-blood.wasm`),
+  `verify` (formal models), `sdk` (pure helpers, `resolve_socket_path`, and
+  framing tests over `127.0.0.1` loopback), and `mcp` (`isocast-mcp.exe` for
+  offline `search`/resources and delegation to `isocast.exe`).
+- **Windows IPC and platform limits:** `isocastd` listens on owner-only,
+  SID-verified Windows named pipes (`crates/isocast-ipc`), while Blood's
+  `std.sys.Unix` returns `ENOSYS` on Windows. `isocast-mcp.exe` and `sdk`
+  therefore cannot connect directly to a local Windows `isocastd` yet (run
+  `isocast mcp` for daemon-backed tools). `ctl` (POSIX `signal`/`execve` + Unix
+  socket), `log-relay` (POSIX `signal`/`fcntl`/`poll`; Rust hook is
+  `#[cfg(unix)]`), and `deck` (`getppid` + Unix socket; `isocastd` refuses
+  process plugins on Windows) are skipped, along with macOS-only `chat-hud` and
+  `projector`. Blood `v0.0.21` links the dynamic CRT (`/MD`), so shipped
+  Windows binaries require `vcruntime140.dll`.
 
 ## Why there is no root `blood/workspace.blood`
 

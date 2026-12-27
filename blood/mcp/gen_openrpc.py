@@ -1117,7 +1117,8 @@ def main() -> int:
             return 1
         print("ok:", json.dumps(stats, sort_keys=True))
         return 0
-    out_path.write_text(text, "utf-8")
+    with out_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
     print(f"wrote {out_path.name} ({len(text.encode('utf-8'))} bytes):", json.dumps(stats, sort_keys=True))
     return 0
 

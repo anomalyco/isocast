@@ -13,7 +13,9 @@ if [ -z "${BLOOD_WASM_LD:-}" ]; then
     export BLOOD_WASM_LD="$(command -v wasm-ld)"
   else
     for cand in "$HOME"/.rustup/toolchains/stable-*/lib/rustlib/*/bin/gcc-ld/wasm-ld \
-                "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/wasm-ld; do
+                "$HOME"/.rustup/toolchains/stable-*/lib/rustlib/*/bin/gcc-ld/wasm-ld.exe \
+                "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/wasm-ld \
+                "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/wasm-ld.exe; do
       if [ -x "$cand" ]; then export BLOOD_WASM_LD="$cand"; break; fi
     done
   fi

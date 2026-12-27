@@ -14,6 +14,11 @@ WITH_VERIFY=0
 ONLY_TRACKS=""
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+IS_WIN=0
+EXE=""
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) IS_WIN=1; EXE=".exe" ;;
+esac
 
 VALID_NAMES="sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
 DEFAULT_TRACKS="sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
@@ -157,7 +162,7 @@ finalize_bin() {
     strip "$bin"
     codesign --force --sign - "$bin"
     verify_darwin_bin "$bin" "$kind"
-  else
+  elif [ "$IS_WIN" -eq 0 ]; then
     strip --strip-unneeded "$bin" || true
   fi
 }
@@ -233,7 +238,7 @@ run_simple_bin() {
 }
 
 run_track() {
-  local track="$1" dir stage
+  local track="$1" dir stage py
   case "$track" in
     sdk)
       echo "==> [sdk]"
@@ -259,6 +264,10 @@ run_track() {
       note_ran chat-hud
       ;;
     ctl)
+      if [ "$IS_WIN" -eq 1 ]; then
+        note_skip ctl "Unix-only (POSIX signal/execve and Unix socket IPC)"
+        return 0
+      fi
       run_simple_bin ctl "$BLOOD_DIR/ctl" isocast_ctl.main isocast-ctl z libsystem
       ;;
     flac)
@@ -291,24 +300,43 @@ run_track() {
       verify_darwin_bin "$stage/isocast-flac" libsystem
       verify_darwin_bin "$stage/isocast-audio-qa" libsystem
       if [ -n "$OUT_DIR" ]; then
-        install_file "$stage/libisoflac.a" 0644 "$OUT_DIR"
+        if [ "$IS_WIN" -eq 1 ]; then
+          install_file "$stage/isoflac.dll" 0755 "$OUT_DIR"
+          if [ -f "$stage/isoflac.lib" ]; then
+            install_file "$stage/isoflac.lib" 0644 "$OUT_DIR"
+          fi
+        else
+          install_file "$stage/libisoflac.a" 0644 "$OUT_DIR"
+        fi
         install_file "$stage/isoflac.h" 0644 "$OUT_DIR"
-        install_file "$stage/isocast-flac" 0755 "$OUT_DIR"
-        install_file "$stage/isocast-audio-qa" 0755 "$OUT_DIR"
+        install_file "$stage/isocast-flac$EXE" 0755 "$OUT_DIR"
+        install_file "$stage/isocast-audio-qa$EXE" 0755 "$OUT_DIR"
       fi
       note_ran flac
       ;;
     log-relay)
+      if [ "$IS_WIN" -eq 1 ]; then
+        note_skip log-relay "Unix-only (POSIX signal/fcntl/poll; Rust hook is cfg(unix))"
+        return 0
+      fi
       run_simple_bin log-relay "$BLOOD_DIR/log-relay" isocast_log_relay.main isocast-log-relay z libsystem
       ;;
     mcp)
       if [ "$DO_CHECK" -eq 1 ]; then
         echo "==> [mcp] checking gen_index.blood"
-        python3 "$BLOOD_DIR/mcp/gen_openrpc.py" --check
+        py="${PYTHON:-python3}"
+        if [ "$IS_WIN" -eq 1 ] && [ -z "${PYTHON:-}" ] && ! python3 --version >/dev/null 2>&1; then
+          py="python"
+        fi
+        "$py" "$BLOOD_DIR/mcp/gen_openrpc.py" --check
       fi
-      run_simple_bin mcp "$BLOOD_DIR/mcp" isocast_mcp.main isocast-mcp z libsystem
+      run_simple_bin mcp "$BLOOD_DIR/mcp" isocast_mcp.main "isocast-mcp$EXE" z libsystem
       ;;
     deck)
+      if [ "$IS_WIN" -eq 1 ]; then
+        note_skip deck "Unix-only (getppid/Unix socket; process plugins unsupported on Windows)"
+        return 0
+      fi
       echo "==> [deck]"
       dir="$BLOOD_DIR/plugins/deck"
       stage="$(stage_dir deck "$dir/out")"
@@ -354,7 +382,7 @@ run_track() {
       )
       stage="$(stage_dir take-qa "$dir/out")"
       BLOOD_SKIP_LOAD=1 OUT_DIR="$stage" "$dir/build.sh"
-      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-take-qa" 0755 "$OUT_DIR"; fi
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-take-qa$EXE" 0755 "$OUT_DIR"; fi
       note_ran take-qa
       ;;
     verify)

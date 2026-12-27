@@ -78,3 +78,10 @@ isocast-mcp [--tools compact|chat|all] [--engine NAME]
   remains required for `snapshot` `hidden_apps`/cover, `apply`
   `recording.folder` and `stream.server`, `history_restore`, and
   `hotkeys_input`.
+- On Windows x64, `isocast-mcp.exe` builds and serves offline `search`,
+  `resources/*`, and delegation to `isocast.exe` (`ISOCAST_CLI`, sibling, or
+  `PATH` via `std.sys.which_for(..., .BinaryOnly)`), and resolves the default
+  endpoint path under `%LOCALAPPDATA%\Isocast\isocastd.sock`. Direct local
+  daemon IPC is not supported on Windows yet because `isocastd` uses
+  authenticated named pipes rather than Unix sockets; run `isocast mcp` for
+  daemon-backed tools.
