@@ -246,10 +246,15 @@ fn unique_name<'a>(
         .find(|pair| label(*pair) == base)
         .map(|(i, _)| i);
     if first == Some(id) {
-        base
-    } else {
-        format!("{base} [{id}]")
+        return base;
     }
+    // Another entry may be named exactly like the suffixed name (`Cam [b]`);
+    // suffix again until no entry's own name matches, so names stay unique.
+    let mut name = format!("{base} [{id}]");
+    while all.clone().any(|pair| label(pair) == name) {
+        name = format!("{name} [{id}]");
+    }
+    name
 }
 
 /// A uuid for `id` of `kind` (`scene`, `input`, `item`).
@@ -384,5 +389,23 @@ mod tests {
         assert_eq!(&u[14..15], "8");
         assert_eq!(unversioned("color_source_v3"), "color_source");
         assert_eq!(unversioned("image_source"), "image_source");
+    }
+
+    #[test]
+    fn a_name_that_looks_like_a_suffix_does_not_collide() {
+        // "Cam [b]" is both b's disambiguated name and c's own name.
+        let all = [
+            ("a", Some("Cam")),
+            ("b", Some("Cam")),
+            ("c", Some("Cam [b]")),
+        ];
+        let names: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|id| unique_name(all.iter().copied(), id))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 3, "OBS names must stay unique: {names:?}");
     }
 }

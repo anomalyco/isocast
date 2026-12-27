@@ -734,7 +734,13 @@ fn nal_kind(nal: &[u8], codec: VideoCodec) -> u8 {
 }
 
 fn validate_nal(nal: &[u8], codec: VideoCodec) -> Result<()> {
-    if nal.len() < 2 || nal[0] & 0x80 != 0 || (codec == VideoCodec::Hevc && nal[1] & 7 == 0) {
+    // H.264 headers are one byte (end of sequence/stream NALs are only that
+    // header); HEVC headers are two.
+    let header = match codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::Hevc => 2,
+    };
+    if nal.len() < header || nal[0] & 0x80 != 0 || (codec == VideoCodec::Hevc && nal[1] & 7 == 0) {
         bail!("invalid encoded NAL header");
     }
     Ok(())
@@ -838,4 +844,32 @@ fn access_unit(
         out.extend_from_slice(nal);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h264_end_of_sequence_and_stream_nals_are_one_byte() {
+        // H.264 7.3.2.5/7.3.2.6: end_of_seq_rbsp() and end_of_stream_rbsp()
+        // are empty, so these NAL units are only their one-byte header.
+        for eos in [0x0a, 0x0b] {
+            let annex_b = vec![0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, eos];
+            let out = access_unit(annex_b, Framing::AnnexB, VideoCodec::H264, &[])
+                .expect("a picture followed by an end-of-sequence NAL is a valid access unit");
+            assert_eq!(out, [0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 1, eos]);
+            let prefixed = vec![0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 1, eos];
+            assert_eq!(
+                access_unit(
+                    prefixed.clone(),
+                    Framing::LengthPrefixed,
+                    VideoCodec::H264,
+                    &[]
+                )
+                .unwrap(),
+                prefixed
+            );
+        }
+    }
 }

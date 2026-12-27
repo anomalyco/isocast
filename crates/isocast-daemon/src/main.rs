@@ -6986,7 +6986,12 @@ fn engine_info(state: &State) -> Option<EngineInfo> {
 /// own folder, not the client's, so a relative folder would land somewhere
 /// unexpected.
 fn relative_folder(folder: &str) -> Option<String> {
-    (!Path::new(folder).is_absolute() && !folder.starts_with('~')).then(|| {
+    // Only `~` alone or followed by a separator is expanded (`expand_home`):
+    // `~Movies` or `~user/Movies` would stay relative.
+    let home = folder.strip_prefix('~').is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
+    });
+    (!Path::new(folder).is_absolute() && !home).then(|| {
         format!(
             "{folder:?} is relative, but isocastd doesn't run in your folder; give an absolute \
              path (or one starting with ~/)"
@@ -9156,6 +9161,18 @@ fn to_json(value: impl serde::Serialize) -> Result<serde_json::Value, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tilde_folder_that_expand_home_keeps_relative_is_refused() {
+        for folder in ["~Movies", "~user/Movies", "Movies", "./Movies"] {
+            assert!(relative_folder(folder).is_some(), "{folder:?} accepted");
+        }
+        for folder in ["~", "~/Movies/Isocast"] {
+            assert!(relative_folder(folder).is_none(), "{folder:?} refused");
+        }
+        #[cfg(unix)]
+        assert!(relative_folder("/Volumes/Media").is_none());
+    }
 
     #[test]
     fn only_a_temporary_legacy_read_failure_expires() {

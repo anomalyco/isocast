@@ -231,6 +231,8 @@ struct Session<'a> {
     stats: Stats,
     tracker: Option<Tracker>,
     watching: Option<Watching>,
+    /// Events still queued on a watch that `Reidentify` replaced.
+    carried: Vec<Arc<[u8]>>,
     custom: Option<CustomInbox>,
 }
 
@@ -317,6 +319,7 @@ pub fn run(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>, unauth: Un
         stats: Stats::default(),
         tracker: None,
         watching: None,
+        carried: Vec::new(),
         custom: None,
     };
     let ended = session.serve(&mut ws, connected);
@@ -539,6 +542,12 @@ impl Session<'_> {
     fn pump(&mut self, ws: &mut WebSocket<Conn>) -> Result<(), End> {
         let mut queued = Vec::new();
         let mut lost = false;
+        for bytes in std::mem::take(&mut self.carried) {
+            if let Ok(note) = serde_json::from_slice::<isocast_protocol::api::Notification>(&bytes)
+            {
+                queued.push(note.params);
+            }
+        }
         if let Some(watching) = &self.watching {
             while queued.len() < PUMP_BATCH {
                 match watching.events.try_recv() {
@@ -641,7 +650,13 @@ impl Session<'_> {
 
     fn watch(&mut self) {
         let meters = self.subscriptions & sub::INPUT_VOLUME_METERS != 0;
-        self.watching = Some(self.shared.engine.watch(events::kinds(meters)));
+        // Watch again before letting the old watch go, and keep what was
+        // still queued on it: a change made just before a `Reidentify`
+        // must not be lost.
+        let new = self.shared.engine.watch(events::kinds(meters));
+        if let Some(old) = self.watching.replace(new) {
+            self.carried.extend(old.events.try_iter());
+        }
     }
 
     /// Handle the pre-authentication `Identify` message (decoded into a typed
