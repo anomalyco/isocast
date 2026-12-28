@@ -1,6 +1,6 @@
 # Developer mode
 
-For testing a build on your own Mac (GitHub #47): verbose logs of
+For testing a build on your own machine (GitHub #47): verbose logs of
 everything the engine does, timing traces while recording, a live stats
 overlay and a Developer menu. Off by default; while off it costs a single
 atomic load where it would log or trace.
@@ -24,8 +24,9 @@ turning it on again does. Changing it never touches a running recording.
 
 ## What it writes
 
-Everything goes to the logs folder (`~/Library/Logs/Isocast`, or
-`<socket>.logs` for an isolated engine) in segments of its own,
+Everything goes to the logs folder (`~/Library/Logs/Isocast` on macOS,
+`%LOCALAPPDATA%\Isocast\logs` on Windows, `$XDG_DATA_HOME/isocast/logs` on
+Linux, or `<socket>.logs` for an isolated engine) in segments of its own,
 `<launch>-developer-NNNN.jsonl`, with their own 200 MiB budget, so the
 ordinary 40 MB history is never evicted by them. The usual redaction
 applies (stream keys, tokens, passwords). `isocast logs` reads them with

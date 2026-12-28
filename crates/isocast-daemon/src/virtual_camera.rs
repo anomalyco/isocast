@@ -85,7 +85,9 @@ impl CameraOutput {
             && let Some(setup) = setup
         {
             status.settings = setup.virtual_camera.clone();
-            (status.width, status.height) = setup.virtual_camera.size(setup);
+            (status.width, status.height) = setup
+                .virtual_camera
+                .output_size(setup, crate::platform::NativePlatform::CAMERA_IS_MONITOR);
             status.fps = setup.virtual_camera.fps(setup);
         }
         if status.transport.is_empty() {

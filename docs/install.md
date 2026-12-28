@@ -1,5 +1,9 @@
 # Install Isocast on macOS
 
+This page covers macOS. For Linux and Windows, see
+[Getting started](getting-started.md#install) and
+[Download](../README.md#download).
+
 Isocast requires an Apple-silicon Mac and macOS 14 or later.
 
 1. Open the signed Isocast DMG and drag **Isocast** onto **Applications**.
