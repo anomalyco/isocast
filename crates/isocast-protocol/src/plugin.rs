@@ -50,6 +50,7 @@ pub const UNGRANTABLE: &[&str] = &[
     "screen_pick",
     "machine_calibrate",
     "machine_cancel",
+    "shutdown",
     "websocket_enable",
     "websocket_disable",
 ];
@@ -83,6 +84,7 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
         "machine_calibrate" | "machine_cancel" => {
             Some("encoder calibration is started and stopped by the local user")
         }
+        "shutdown" => Some("stopping the engine unconditionally belongs to the local user"),
         // The obs-websocket server acts outside any plugin's grant (#103):
         // clients are treated as network callers and limited to its supported
         // request types and shared folders, not every engine method.
@@ -1282,8 +1284,40 @@ impl Ord for Version {
                 // A pre-release comes before its release.
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_pre(a, b),
             })
+    }
+}
+
+/// SemVer 11.4: dot-separated identifiers left to right; numeric ones
+/// compare as numbers and before alphanumeric ones; more identifiers win
+/// when all before are equal.
+fn compare_pre(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            // Only leading zeros differ: keep Ord consistent with Eq.
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (numeric(x), numeric(y)) {
+                    (true, true) => {
+                        let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                        x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => x.cmp(y),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
     }
 }
 
@@ -1579,7 +1613,8 @@ autostart = true
         assert!(
             found.iter().any(|m| m
                 .starts_with("permissions.methods[1]: \"shutdwn\" isn't a method; methods: ")
-                && m.contains("shutdown")
+                && m.contains("shutdown_if_idle")
+                && !m.contains("shutdown,")
                 && !m.contains("plugin_add,")),
             "{found:?}"
         );
@@ -1691,6 +1726,10 @@ component = "effect.so"
         let v = |text| Version::parse(text).unwrap();
         assert!(v("0.3.1") < v("0.10.0"));
         assert!(v("1.0.0-beta") < v("1.0.0"));
+        // SemVer 11.4: numeric identifiers compare as numbers.
+        assert!(v("1.0.0-beta.2") < v("1.0.0-beta.10"), "beta.2 < beta.10");
+        assert!(v("1.0.0-alpha") < v("1.0.0-alpha.1"));
+        assert!(v("1.0.0-1") < v("1.0.0-alpha"));
         assert_eq!(v("1.2.3+build.5"), v("1.2.3"));
         for bad in ["1.0", "1.0.0.0", "01.0.0", "1.0.0-", "a.b.c"] {
             assert_eq!(Version::parse(bad), None, "{bad}");
@@ -1859,6 +1898,7 @@ params.ratio = { type = "f32", default = 10.0, min = 1.0, max = 32.0 }
             "debug_set",
             "stream_key_set",
             "stream_key_clear",
+            "shutdown",
         ] {
             assert!(UNGRANTABLE.contains(&required), "{required}");
         }

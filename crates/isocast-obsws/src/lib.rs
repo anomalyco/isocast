@@ -944,4 +944,105 @@ mod tests {
         drop(authed);
         assert!(started.elapsed() < Duration::from_secs(1));
     }
+
+    /// An engine whose second watch finds one event still queued on the
+    /// first (an event that arrived just before the client's Reidentify).
+    struct RacingEngine {
+        setup: isocast_protocol::Setup,
+        senders: Mutex<Vec<mpsc::Sender<Arc<[u8]>>>>,
+    }
+
+    impl Engine for RacingEngine {
+        fn call(&self, method: Method, _: SocketAddr) -> Result<Value, RpcError> {
+            match method {
+                Method::Get(_) => Ok(serde_json::json!({ "revision": 1, "setup": self.setup })),
+                Method::Status => Ok(serde_json::json!({ "state": "idle" })),
+                _ => Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "unsupported".into(),
+                }),
+            }
+        }
+
+        fn watch(&self, _: EventKinds) -> Watching {
+            let mut senders = lock(&self.senders);
+            if let Some(previous) = senders.last() {
+                let note = isocast_protocol::api::Notification::event(
+                    isocast_protocol::api::Event::SceneChanged {
+                        scene: "intro".into(),
+                        take: None,
+                        time_seconds: None,
+                        transition: None,
+                    },
+                );
+                let line: Arc<[u8]> = serde_json::to_vec(&note).unwrap().into();
+                let _ = previous.send(line);
+            }
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            Watching {
+                events: rx,
+                guard: Box::new(()),
+            }
+        }
+
+        fn log(&self, _: &str) {}
+    }
+
+    #[test]
+    fn reidentify_keeps_events_queued_on_the_old_watch() {
+        let engine = Arc::new(RacingEngine {
+            setup: isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap(),
+            senders: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            password: None,
+            isocast_version: "test".into(),
+        };
+        let server = Server::start(config, engine).unwrap();
+        let mut ws = connect(&server, None).unwrap();
+        let _hello = ws.read().unwrap();
+        let scenes = events::sub::SCENES;
+        ws.send(tungstenite::Message::text(format!(
+            r#"{{"op":1,"d":{{"rpcVersion":1,"eventSubscriptions":{scenes}}}}}"#
+        )))
+        .unwrap();
+        let reply: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(reply["op"], 2);
+        // Turning meters on watches again; the scene change already queued
+        // must still reach the client.
+        let meters = scenes | events::sub::INPUT_VOLUME_METERS;
+        ws.send(tungstenite::Message::text(format!(
+            r#"{{"op":3,"d":{{"eventSubscriptions":{meters}}}}}"#
+        )))
+        .unwrap();
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match ws.read() {
+                Ok(tungstenite::Message::Text(text)) => {
+                    let message: Value = serde_json::from_str(text.as_str()).unwrap();
+                    seen.push(message["d"]["eventType"].as_str().unwrap_or("").to_string());
+                    if seen.iter().any(|kind| kind == "CurrentProgramSceneChanged") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(
+            seen.iter().any(|kind| kind == "CurrentProgramSceneChanged"),
+            "the scene change queued before Reidentify was lost: {seen:?}"
+        );
+    }
 }

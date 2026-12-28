@@ -18,13 +18,19 @@ BLOOD="${BLOOD:-blood}"
 OUT_DIR="${OUT_DIR:-$ROOT/out}"
 OPT="${BLOOD_OPT:-3}"
 LTO="${BLOOD_LTO:-full}"
-if [ "$(uname -s)" = "Darwin" ]; then
+OS="$(uname -s)"
+IS_WIN=0
+EXE=""
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) IS_WIN=1; EXE=".exe" ;;
+esac
+if [ "$OS" = "Darwin" ]; then
   LIB_LTO="${BLOOD_LIB_LTO:-thin}"
 else
   LIB_LTO="${BLOOD_LIB_LTO:-off}"
 fi
 
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$OS" = "Darwin" ]; then
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 fi
 
@@ -36,22 +42,31 @@ fi
 mkdir -p "$OUT_DIR"
 cd "$ROOT"
 
-echo "==> building libisoflac.a (opt=$OPT, lto=$LIB_LTO)"
+if [ "$IS_WIN" -eq 1 ]; then
+  # Blood v0.0.21 has no Windows staticlib writer; emit a C-ABI DLL (+ import .lib).
+  LIB_NAME="isoflac.dll"
+  LIB_EMIT="cdylib"
+else
+  LIB_NAME="libisoflac.a"
+  LIB_EMIT="staticlib"
+fi
+
+echo "==> building $LIB_NAME (emit=$LIB_EMIT, opt=$OPT, lto=$LIB_LTO)"
 "$BLOOD" build --release --opt "$OPT" --lto "$LIB_LTO" \
-  --emit staticlib --rt-prefix isoflac \
+  --emit "$LIB_EMIT" --rt-prefix isoflac \
   --emit-header "$OUT_DIR/isoflac.generated.h" \
-  isoflac -o "$OUT_DIR/libisoflac.a"
+  isoflac -o "$OUT_DIR/$LIB_NAME"
 cp "$ROOT/isoflac.h" "$OUT_DIR/isoflac.h"
 
-echo "==> building isocast-flac (opt=$OPT, lto=$LTO)"
+echo "==> building isocast-flac$EXE (opt=$OPT, lto=$LTO)"
 "$BLOOD" build --release --opt "$OPT" --lto "$LTO" \
-  isocast_flac.main -o "$OUT_DIR/isocast-flac"
+  isocast_flac.main -o "$OUT_DIR/isocast-flac$EXE"
 
-echo "==> building isocast-audio-qa (opt=$OPT, lto=$LTO)"
+echo "==> building isocast-audio-qa$EXE (opt=$OPT, lto=$LTO)"
 "$BLOOD" build --release --opt "$OPT" --lto "$LTO" \
-  isocast_audio_qa.main -o "$OUT_DIR/isocast-audio-qa"
+  isocast_audio_qa.main -o "$OUT_DIR/isocast-audio-qa$EXE"
 
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$OS" = "Darwin" ]; then
   strip -S -x "$OUT_DIR/libisoflac.a"
   ranlib "$OUT_DIR/libisoflac.a"
   strip "$OUT_DIR/isocast-flac" "$OUT_DIR/isocast-audio-qa" 2>/dev/null || strip "$OUT_DIR/isocast-flac" "$OUT_DIR/isocast-audio-qa"
@@ -70,14 +85,15 @@ if [ "$(uname -s)" = "Darwin" ]; then
     f && /minos/ { print "  " cur " minos=" $2; if ($2 != want) bad=1; f=0; seen=1 }
     END { if (cur != "" && !seen) { print "  " cur " minos=MISSING"; bad=1 } if (bad) exit 1 }
   '
-else
+elif [ "$IS_WIN" -eq 0 ]; then
   strip --strip-unneeded "$OUT_DIR/isocast-flac" "$OUT_DIR/isocast-audio-qa" || true
 fi
 
-if command -v "${CC:-clang}" >/dev/null 2>&1; then
+HDR_CC="${CC:-${BLOOD_CC:-clang}}"
+if command -v "$HDR_CC" >/dev/null 2>&1; then
   printf '#include "isoflac.generated.h"\n#include "isoflac.h"\n' \
-    | "${CC:-clang}" -x c -std=c11 -Wall -Wextra -Werror -Wpedantic -fsyntax-only -I"$OUT_DIR" -
+    | "$HDR_CC" -x c -std=c11 -Wall -Wextra -Werror -Wpedantic -fsyntax-only -I"$OUT_DIR" -
   echo "==> header check: isoflac.h matches isoflac.generated.h (C11 -Werror)"
 fi
 
-ls -lh "$OUT_DIR/libisoflac.a" "$OUT_DIR/isoflac.h" "$OUT_DIR/isocast-flac" "$OUT_DIR/isocast-audio-qa"
+ls -lh "$OUT_DIR/$LIB_NAME" "$OUT_DIR/isoflac.h" "$OUT_DIR/isocast-flac$EXE" "$OUT_DIR/isocast-audio-qa$EXE"

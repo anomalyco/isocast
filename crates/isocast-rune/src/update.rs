@@ -275,7 +275,7 @@ mod mac {
             /// the installation: start the engine again.
             #[unsafe(method(updater:didAbortWithError:))]
             fn aborted(&self, _updater: &AnyObject, error: &AnyObject) {
-                if is_deferral(error) {
+                if is_deferral(error) || is_no_update(error) {
                     isocast_diagnostics::diagnostic!("info"; "updates: {}", describe(error));
                     return;
                 }
@@ -293,7 +293,7 @@ mod mac {
                 if let Some(error) = NonNull::new(error) {
                     // SAFETY: a valid NSError for the call's duration.
                     let error = unsafe { error.as_ref() };
-                    if !is_deferral(error) {
+                    if !is_deferral(error) && !is_no_update(error) {
                         recover_engine("the update cycle ended with an error");
                     }
                 }
@@ -344,6 +344,18 @@ mod mac {
         unsafe {
             let domain: Option<Retained<AnyObject>> = msg_send![error, domain];
             domain.is_some_and(|d| rust_string(&d) == "dev.isocast.update")
+        }
+    }
+
+    /// Sparkle's `SUNoUpdateError` (1001): already on the latest release.
+    fn is_no_update(error: &AnyObject) -> bool {
+        const SU_NO_UPDATE_ERROR: isize = 1001;
+        // SAFETY: NSError's domain (NSString) and code (NSInteger).
+        unsafe {
+            let domain: Option<Retained<AnyObject>> = msg_send![error, domain];
+            let code: isize = msg_send![error, code];
+            code == SU_NO_UPDATE_ERROR
+                && domain.is_some_and(|d| rust_string(&d) == "SUSparkleErrorDomain")
         }
     }
 

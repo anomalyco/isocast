@@ -634,22 +634,26 @@ def stage_windows(output, version):
     src = os.environ.get('ISOCAST_WINDOWS_ARTIFACTS')
     require(src, 'Windows attachment requires ISOCAST_WINDOWS_ARTIFACTS')
     installer = f'Isocast-{version}-windows-x64-setup.exe'
-    checksum = installer + '.sha256'
-    expected = {installer, checksum}
+    portable = f'Isocast-{version}-windows-x64-portable.zip'
+    pairs = ((installer, installer + '.sha256'), (portable, portable + '.sha256'))
+    expected = {name for pair in pairs for name in pair}
     root = Path(src)
     actual = {str(p.relative_to(root)) for p in root.rglob('*') if not p.is_dir()}
     require(actual == expected, f'incomplete or unexpected Windows artifacts for {version}: {sorted(actual)}')
     dest = output / 'windows'
     dest.mkdir(parents=True, exist_ok=True)
     files = []
-    for name in (installer, checksum):
-        path = root / name
-        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'empty or invalid {path}')
-        files.append(Path(shutil.copyfile(path, dest / name)))
-    digest = sha(files[0])
-    recorded = files[1].read_text(encoding='ascii').strip()
-    require(recorded == f'{digest}  {installer}',
-            f'{checksum} does not match {installer} ({recorded!r} != {digest!r})')
+    for archive, checksum in pairs:
+        staged = []
+        for name in (archive, checksum):
+            path = root / name
+            require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'empty or invalid {path}')
+            staged.append(Path(shutil.copyfile(path, dest / name)))
+        digest = sha(staged[0])
+        recorded = staged[1].read_text(encoding='ascii').strip()
+        require(recorded == f'{digest}  {archive}',
+                f'{checksum} does not match {archive} ({recorded!r} != {digest!r})')
+        files.extend(staged)
     return files
 
 
@@ -658,9 +662,11 @@ def windows_body(body, version):
     if heading in body:
         return body
     installer = f'Isocast-{version}-windows-x64-setup.exe'
+    portable = f'Isocast-{version}-windows-x64-portable.zip'
     notes = (f'{heading}\n\nDownload `{installer}` and `{installer}.sha256` into the same folder, '
              f'verify the SHA-256 (`Get-FileHash {installer} -Algorithm SHA256`), then run the setup '
-             'executable. This Windows installer is unsigned until Authenticode signing (#121) is added, '
+             f'executable (or unpack `{portable}`, with `{portable}.sha256`, for a portable copy or Scoop). '
+             'This Windows build is unsigned until Authenticode signing (#121) is added, '
              'so Windows SmartScreen will show a warning (**More info -> Run anyway**). The optional '
              'Windows virtual camera DLLs are omitted until signing is in place.')
     before, marker, after = body.partition(CHANGELOG)
@@ -716,7 +722,7 @@ def attach_windows(output, version, dry_run=False):
     body = windows_body(current.get('body') or '', version)
     if body != current.get('body'):
         command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'tag_name=' + tag, '-f', 'body=' + body, capture=True)
-    print(f'{tag}: verified both unsigned Windows assets; other asset IDs, sizes and digests unchanged. Draft only.')
+    print(f'{tag}: verified all {len(files)} unsigned Windows assets; other asset IDs, sizes and digests unchanged. Draft only.')
 
 
 def attach_linux(output, version, dry_run=False):
@@ -878,9 +884,18 @@ def draft_release(output, metadata, files, replace=False, verify_tag=False):
     print("Verified draft:", release["html_url"], flush=True)
 
 
-def windows_unsigned_asset_names(version):
+def windows_portable_asset_names(version):
+    portable = f"Isocast-{version}-windows-x64-portable.zip"
+    return {portable, portable + ".sha256"}
+
+
+def windows_legacy_unsigned_asset_names(version):
     installer = f"Isocast-{version}-windows-x64-setup.exe"
     return {installer, installer + ".sha256"}
+
+
+def windows_unsigned_asset_names(version):
+    return windows_legacy_unsigned_asset_names(version) | windows_portable_asset_names(version)
 
 
 def windows_asset_names(version):
@@ -888,8 +903,13 @@ def windows_asset_names(version):
     return {installer, installer + ".sha256", installer + ".ed25519", "appcast-windows.xml"}
 
 
-def windows_asset_sets(version):
-    return (windows_unsigned_asset_names(version), windows_asset_names(version))
+def windows_asset_sets(version, include_legacy=False):
+    signed = windows_asset_names(version)
+    sets = [windows_unsigned_asset_names(version), signed, signed | windows_portable_asset_names(version)]
+    if include_legacy:
+        # Releases v0.0.11 through v0.0.17 shipped the installer without the portable zip.
+        sets.append(windows_legacy_unsigned_asset_names(version))
+    return tuple(sets)
 
 
 def published_release(tag, names, allow_windows=False):
@@ -905,7 +925,7 @@ def published_release(tag, names, allow_windows=False):
     allowed = [names]
     if allow_windows:
         version = tag.removeprefix("v")
-        for win in windows_asset_sets(version):
+        for win in windows_asset_sets(version, include_legacy=True):
             allowed.append(names | win)
         linux = {'SHA256SUMS', *linux_packages(version)}
         allowed += [s | linux for s in allowed]

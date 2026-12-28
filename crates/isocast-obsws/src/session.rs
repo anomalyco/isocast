@@ -2,6 +2,7 @@
 //! SHA-256 challenge, Identified, Reidentify), requests, request batches
 //! and events, as obs-websocket's protocol describes them.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -231,6 +232,9 @@ struct Session<'a> {
     stats: Stats,
     tracker: Option<Tracker>,
     watching: Option<Watching>,
+    /// Events still queued on a watch that `Reidentify` replaced (bounded to
+    /// [`PUMP_BATCH`] so repeated `Reidentify` calls cannot grow memory).
+    carried: VecDeque<Arc<[u8]>>,
     custom: Option<CustomInbox>,
 }
 
@@ -317,6 +321,7 @@ pub fn run(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>, unauth: Un
         stats: Stats::default(),
         tracker: None,
         watching: None,
+        carried: VecDeque::new(),
         custom: None,
     };
     let ended = session.serve(&mut ws, connected);
@@ -539,6 +544,15 @@ impl Session<'_> {
     fn pump(&mut self, ws: &mut WebSocket<Conn>) -> Result<(), End> {
         let mut queued = Vec::new();
         let mut lost = false;
+        while queued.len() < PUMP_BATCH {
+            let Some(bytes) = self.carried.pop_front() else {
+                break;
+            };
+            if let Ok(note) = serde_json::from_slice::<isocast_protocol::api::Notification>(&bytes)
+            {
+                queued.push(note.params);
+            }
+        }
         if let Some(watching) = &self.watching {
             while queued.len() < PUMP_BATCH {
                 match watching.events.try_recv() {
@@ -641,7 +655,18 @@ impl Session<'_> {
 
     fn watch(&mut self) {
         let meters = self.subscriptions & sub::INPUT_VOLUME_METERS != 0;
-        self.watching = Some(self.shared.engine.watch(events::kinds(meters)));
+        // Watch again before letting the old watch go, and keep what was
+        // still queued on it: a change made just before a `Reidentify`
+        // must not be lost.
+        let new = self.shared.engine.watch(events::kinds(meters));
+        if let Some(old) = self.watching.replace(new) {
+            for bytes in old.events.try_iter() {
+                if self.carried.len() >= PUMP_BATCH {
+                    self.carried.pop_front();
+                }
+                self.carried.push_back(bytes);
+            }
+        }
     }
 
     /// Handle the pre-authentication `Identify` message (decoded into a typed

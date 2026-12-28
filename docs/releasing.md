@@ -173,18 +173,21 @@ overrides (production update key and feed, workspace version `X.Y.Z`), all five
 programs in one command that prints its peak memory, omits
 the optional DirectShow/Media Foundation virtual camera DLLs (which require
 signed x86/x64 binaries), verifies silent install/launch/uninstall, and
-attaches `Isocast-X.Y.Z-windows-x64-setup.exe` and its `.sha256` checksum to
-the unpublished draft via `scripts/release-finalize.py --attach-windows` (along
-with a draft note documenting the Windows SmartScreen prompt, "More info ->
-Run anyway"). `package.ps1` keeps its existing Authenticode signing parameters
-so adding a certificate later needs no packaging refactor.
+attaches `Isocast-X.Y.Z-windows-x64-setup.exe`,
+`Isocast-X.Y.Z-windows-x64-portable.zip`, and their LF-terminated `.sha256`
+checksums to the unpublished draft via
+`scripts/release-finalize.py --attach-windows` (along with a draft note
+documenting the Windows SmartScreen prompt, "More info -> Run anyway").
+`package.ps1` keeps its existing Authenticode signing parameters so adding a
+certificate later needs no packaging refactor.
 
 Finish/verify the Mac draft **first**, then attach the Linux and Windows
-assets (unsigned two-file set until #121, or the signed four-file set with
-`.ed25519` and `appcast-windows.xml` once Authenticode is in place) to that
-same unpublished version. A Mac-only draft replacement refuses to delete any
-attached Windows assets. Published Mac-note refresh accepts either the
-two-file unsigned or four-file signed Windows set, verifies and preserves
+assets (unsigned four-file set until #121, or the signed set with `.ed25519`
+and `appcast-windows.xml` once Authenticode is in place, with or without the
+portable zip pair) to that same unpublished version. A Mac-only draft
+replacement refuses to delete any attached Windows assets. Published Mac-note
+refresh accepts the four-file unsigned set, the legacy two-file unsigned set
+from v0.0.11–v0.0.17, or either signed Windows set, verifies and preserves
 every asset digest, and still replaces only the Mac `appcast.xml`. No
 Windows-only latest release should strand Mac users without their feed.
 Signing, release approval and publishing remain the delegator/Ryan's. Actual package/update lifecycle qualification is

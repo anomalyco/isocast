@@ -10,7 +10,9 @@ import hashlib, os, tempfile
 mac = {"Isocast-1.2.3-arm64.dmg", "Isocast-1.2.3-arm64.dmg.sha256", "appcast.xml"}
 windows = release.windows_asset_names("1.2.3")
 win_unsigned = release.windows_unsigned_asset_names("1.2.3")
+win_legacy = release.windows_legacy_unsigned_asset_names("1.2.3")
 win_exe = "Isocast-1.2.3-windows-x64-setup.exe"
+win_zip = "Isocast-1.2.3-windows-x64-portable.zip"
 linux = {"SHA256SUMS", *release.linux_packages("1.2.3")}
 current = {}
 def read_only(*args, **kwargs):
@@ -20,6 +22,8 @@ release.command = read_only
 for names, accepted in [(mac, True), (mac | windows, True), (mac | win_unsigned, True),
                         (mac | linux, True), (mac | linux | windows, True),
                         (mac | linux | win_unsigned, True),
+                        (mac | linux | win_legacy, True),
+                        (mac | win_legacy | {win_zip}, False),
                         (mac | (linux - {"SHA256SUMS"}), False),
                         (mac | {"SHA256SUMS"}, False),
                         (mac | {win_exe}, False),
@@ -55,9 +59,27 @@ with tempfile.TemporaryDirectory() as tmp:
     art.mkdir()
     exe_bytes = b"fake-unsigned-windows-installer"
     digest = hashlib.sha256(exe_bytes).hexdigest()
+    zip_bytes = b"fake-unsigned-windows-portable"
+    zip_digest = hashlib.sha256(zip_bytes).hexdigest()
     (art / win_exe).write_bytes(exe_bytes)
-    (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\r\n", encoding="ascii")
+    (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\n", encoding="ascii")
     os.environ["ISOCAST_WINDOWS_ARTIFACTS"] = str(art)
+    # Missing portable zip must be rejected before any GitHub call.
+    try:
+        release.attach_windows(out, "1.2.3", dry_run=True)
+    except ValueError as error:
+        assert "incomplete" in str(error)
+    else:
+        raise AssertionError("attach_windows accepted missing portable zip")
+    (art / win_zip).write_bytes(zip_bytes)
+    (art / (win_zip + ".sha256")).write_text("0" * 64 + f"  {win_zip}\n", encoding="ascii")
+    try:
+        release.attach_windows(out, "1.2.3", dry_run=True)
+    except ValueError as error:
+        assert "does not match" in str(error)
+    else:
+        raise AssertionError("attach_windows accepted a bad portable checksum")
+    (art / (win_zip + ".sha256")).write_text(f"{zip_digest}  {win_zip}\n", encoding="ascii")
     release.attach_windows(out, "1.2.3", dry_run=True)
     # Corrupt checksum must be rejected before any GitHub call.
     (art / (win_exe + ".sha256")).write_text("0" * 64 + f"  {win_exe}\n", encoding="ascii")
@@ -158,6 +180,7 @@ release.all_releases = lambda: [held]
 for names, sha, draft, why in [(mac | linux | win_unsigned, "b" * 40, True, "not the checked"),
                                (mac | linux | win_unsigned, commit, False, "missing or published"),
                                (mac | win_unsigned, commit, True, "incomplete"), (mac | linux, commit, True, "incomplete"),
+                               (mac | linux | win_legacy, commit, True, "incomplete"),
                                (mac | linux | win_unsigned | {"stray.exe"}, commit, True, "incomplete")]:
     held.update(draft=draft, assets=[{"name": name} for name in names])
     try:

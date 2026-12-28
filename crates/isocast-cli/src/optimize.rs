@@ -80,10 +80,12 @@ pub fn discover(folder: Option<PathBuf>, json: bool) -> Result<ExitCode> {
         println!("couldn't read {}: {}", e.file, e.message);
     }
     if let Some(c) = found.collections.first() {
-        println!(
-            "Import with: isocast collection import --obs {:?} --switch",
-            c.name
-        );
+        let arg = if c.name.contains(['/', '\\']) {
+            &c.file
+        } else {
+            &c.name
+        };
+        println!("Import with: isocast collection import --obs {arg:?} --switch");
     }
     Ok(ExitCode::SUCCESS)
 }
