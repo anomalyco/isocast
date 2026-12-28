@@ -418,9 +418,9 @@ synthetic takes or RTMP.
    screen recording, camera and microphone access; macOS may ask you to
    reopen Isocast after granting screen recording. On Linux, your desktop
    asks which screen or window to share when you add one.
-2. **Pick a start.** *Start with this Mac* (*this computer* on Linux) builds ready-made scenes from
-   your screen, camera and microphone. *Import from OBS* brings an OBS
-   scene collection over.
+2. **Pick a start.** *Start with this Mac* (*this computer* on Linux,
+   *this PC* on Windows) builds ready-made scenes from your screen, camera
+   and microphone. *Import from OBS* brings an OBS scene collection over.
 3. **Record.** Press **Start Recording**, then **Stop**. **File › Show
    Recordings** opens the folder.
 
@@ -465,8 +465,9 @@ Yes: Twitch, YouTube, Kick, Facebook or any RTMP/RTMPS server, or
 several at once, while recording if you like. See [Streaming](docs/streaming.md).
 
 **Where do my recordings go?**
-To `~/Movies/Isocast` on a Mac and `~/Videos/Isocast` on Linux, unless
-you choose another folder in Settings › Recording, one folder per recording. Each take holds the program video, one
+To `~/Movies/Isocast` on a Mac and `~/Videos/Isocast` on Linux and Windows,
+unless you choose another folder in Settings › Recording, one folder per
+recording. Each take holds the program video, one
 file per ISO source (`SCREEN-…`, `CAMERA-…`) and a `.session.json`.
 Files are committed every half second, so a crash loses about the last
 0.5 s, and Isocast repairs the files on its next launch (a power cut can

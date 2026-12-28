@@ -47,8 +47,8 @@ when that section is empty.
 - **Recording and streaming changes** need the real `isocast` commands you
   ran and the `ffprobe` output of the files: codec, size, frame rate,
   duration, and audio and video in step.
-- **Performance claims** need `scripts/bench.py` numbers before and after,
-  from alternating runs on the same Mac.
+- **Performance claims** need before-and-after numbers from alternating
+  runs on the same machine; on macOS, use `scripts/bench.py`.
 - **Everything** passes `cargo fmt`, `cargo clippy --all-targets -- -D
   warnings` and `cargo test`.
 
@@ -69,8 +69,19 @@ when that section is empty.
 
 ## Build and check
 
-You need a Mac with Apple silicon, macOS 14 or later, Rust stable and the
-Xcode command line tools.
+You need a Rust stable toolchain and the prerequisites for your platform.
+The platform workflows are the complete, tested reference for native
+dependencies and extra checks:
+
+- **macOS:** [`ci.yml`](workflows/ci.yml)
+- **Linux:** [`linux-app.yml`](workflows/linux-app.yml), plus the `linux` and
+  `linux-capture` jobs in [`windows.yml`](workflows/windows.yml)
+- **Windows:** [`windows.yml`](workflows/windows.yml)
+
+### macOS
+
+You need an Apple-silicon Mac, macOS 14 or later, and the Xcode command-line
+tools.
 
 ```sh
 cargo build --release
@@ -88,9 +99,43 @@ grants survive rebuilds as long as you sign again. After rebuilding the
 engine, run `scripts/sign-dev.sh target/release/isocastd` and then
 `target/release/isocast restart`.
 
-To test without touching your real setup, give the engine a folder of its
-own: `ISOCAST_SOCKET=/tmp/try/engine.sock`. Its setup and plugins then live
-beside that socket. Synthetic sources need no permissions:
+### Linux
+
+Install the packages from the `Linux build dependencies` step of
+`linux-app.yml` (on Ubuntu 24.04: `sudo apt-get install build-essential
+pkg-config libssl-dev libvulkan1 mesa-vulkan-drivers nasm cmake clang
+libclang-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev
+libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+libgl1-mesa-dev libegl1-mesa-dev libpipewire-0.3-dev libgstreamer1.0-dev
+libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev`), then
+build and check the app and engine:
+
+```sh
+cargo build --release --locked -p isocast-rune -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media
+cargo clippy --release --locked --all-targets -p isocast-rune -p isocast-protocol -p isocast-diagnostics -p isocast-browser -- -D warnings
+cargo test --release --locked -p isocast-rune -p isocast-protocol -p isocast-diagnostics -p isocast-browser
+```
+
+`linux-app.yml` runs the app checks, native capture, media and snapshot
+checks. The `linux` and `linux-capture` jobs in `windows.yml` run the daemon,
+CLI, platform and end-to-end suites, and `ci.yml` runs formatting and the
+portable crates. None needs a Mac.
+
+### Windows
+
+Use the stable MSVC Rust toolchain. `windows.yml` has the runner's full
+dependency and package lists; it builds the native services and the app and
+runs their clippy and tests. The portable crates
+(`isocast-protocol`, `isocast-diagnostics`, `isocast-obsws`, `isocast-mux`,
+`isocast-chat` and `isocast-remote`) also build and test on Linux and
+Windows.
+
+### Every platform
+
+To test without touching your real setup, give the engine a socket of its
+own, for example `ISOCAST_SOCKET=/tmp/try/engine.sock` on macOS or Linux.
+Its setup and plugins then live beside that socket. Synthetic sources need
+no permissions:
 `isocast start --source test-pattern --source tone --seconds 5`.
 
 If you change the CLI, the setup format or the MCP tools, regenerate the

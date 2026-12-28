@@ -21,8 +21,10 @@ instead of covered in badges and glows. `--no-skill` leaves it out. Change the
 skill file and it is yours: Isocast never overwrites or removes it.
 `isocast mcp uninstall opencode` takes both out again.
 
-On a Mac, the command is inside the app:
-`/Applications/Isocast.app/Contents/MacOS/isocast`.
+On macOS, the command is inside the app:
+`/Applications/Isocast.app/Contents/MacOS/isocast`. On Linux, the `.deb`
+installs it at `/usr/bin/isocast`; the portable installer links it into
+`~/.local/bin/isocast`.
 
 ## Things to ask
 
