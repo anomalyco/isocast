@@ -71,9 +71,11 @@ autostart = true
   a local user at call time: `bug_report` with `submit`,
   `library_import_obs` with `stream_key`, `speed_test` with `allow_live`,
   and `take_export_nle` with `replace`.
-- It runs in a macOS sandbox: it can write only to its own data folder, has
-  no network unless granted, cannot open cameras or microphones, and
-  cannot read recordings unless granted (below).
+- Process plugins run on macOS only today. There Isocast runs them in a
+  sandbox: they can write only to their own data folder, have no network
+  unless granted, cannot open cameras or microphones, and cannot read
+  recordings unless granted (below). Linux and Windows refuse a plugin with
+  a `[process]` section; use a plugin without a process on those platforms.
 - If it exits five times in five minutes, it is turned off until you enable
   it again.
 
@@ -143,8 +145,9 @@ aren't checked. A hotkey a plugin fires with `hotkeys_input` counts as the
 plugin's request too. Anything else is refused with
 `-32002` (not permitted), and the error lists the folders it may use. The
 paths are compared as written, not resolved, so a link the plugin made in
-its own folder doesn't count as a recordings folder. `~/Movies/Isocast`,
-the default, is always allowed. The CLI, the app and MCP can still record
+its own folder doesn't count as a recordings folder. `~/Movies/Isocast`
+(`~/Videos/Isocast` on Linux and Windows), the default, is always allowed.
+The CLI, the app and MCP can still record
 anywhere, and a folder they use becomes a recordings folder for the
 plugins too. A plugin may still switch to a profile the user made
 (`library_switch`), whatever folder that profile records to.

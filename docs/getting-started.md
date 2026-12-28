@@ -5,19 +5,35 @@ microphones, pictures, text and web pages, and also saves every source as
 a file of its own (ISO recording) on one clock. The app, the `isocast`
 command and AI agents over MCP all drive the same engine, `isocastd`.
 
-macOS on Apple silicon only, for now.
+Isocast runs on macOS 14 or later on Apple silicon, on Linux (Ubuntu 24.04
+and Debian 12, plus a portable tarball for other glibc distributions), and
+as an early preview on Windows x64. See [Download](../README.md#download)
+for the packages and supported versions.
 
 ## Install
 
-Download the latest `Isocast.dmg` from
-[Releases](https://github.com/anomalyco/isocast/releases), open it and drag
-Isocast to Applications. You need macOS 14 or later on Apple silicon.
+Choose your platform; [Download](../README.md#download) has the checksums
+and exact commands.
+
+- **macOS:** download the signed `Isocast.dmg`, open it and drag Isocast
+  to Applications. You need macOS 14 or later on Apple silicon. See
+  [Install Isocast on macOS](install.md).
+- **Linux:** install the Ubuntu 24.04 or Debian 12 `.deb` from
+  [Linux](../README.md#linux), or use the portable
+  `isocast-linux-<arch>.tar.gz` for other glibc distributions. The `.deb`
+  is the simplest option and includes the browser helper; the portable
+  archive has its own install script and runtime-library list.
+- **Windows:** download `Isocast-…-windows-x64-setup.exe` from
+  [Windows (preview)](../README.md#windows-preview) and run it. The
+  installer is unsigned for now, so SmartScreen shows a warning: choose
+  **More info**, then **Run anyway**. You need 64-bit Windows 11 or 10.
 
 The first time you record, macOS asks for screen recording, camera and
-microphone access. Allow them in System Settings → Privacy & Security; after
-granting screen recording, quit and reopen Isocast (or run
-`isocast restart`). `isocast permissions` shows what is granted and what to
-do about the rest.
+microphone access. Allow them in System Settings → Privacy & Security;
+after granting screen recording, quit and reopen Isocast (or run
+`isocast restart`). On Linux, your desktop asks which screen or window to
+share when you add one. `isocast doctor` checks permissions, encoders,
+devices and the recording disk on every platform.
 
 Building from source instead? See
 [CONTRIBUTING.md](../.github/CONTRIBUTING.md).
@@ -26,19 +42,23 @@ Building from source instead? See
 
 With no setup yet, the app offers three starts:
 
-- **Start with this Mac** builds scenes from your devices: "Screen +
-  Camera" (the camera in a corner), "Camera" and "Screen", recording the
-  program and an ISO file of the screen and the camera, with your
-  microphone and desktop audio in the mix.
+- **Start with this Mac** (macOS), **Start with this computer** (Linux) or
+  **Start with this PC** (Windows) builds scenes from your devices:
+  "Screen + Camera", "Camera" and "Screen", recording the program and an
+  ISO file of the screen and the camera, with your microphone and desktop
+  audio in the mix.
 - **Import from OBS** reads an OBS scene collection (Scene Collection →
-  Export, or the files in `~/Library/Application Support/obs-studio/basic/scenes`)
-  and lists anything that couldn't come over.
+  Export, or the files in OBS's scenes folder: `~/Library/Application Support/obs-studio/basic/scenes`
+  on macOS, `~/.config/obs-studio/basic/scenes` on Linux, or
+  `%APPDATA%\obs-studio\basic\scenes` on Windows) and lists anything that
+  couldn't come over.
 - **Open a setup** loads an Isocast setup file (`.toml` or `.json`).
 
 The same from the command line:
 
 ```sh
 isocast permissions                       # what's granted, and what to do if not
+isocast doctor                            # permissions, encoders, devices and disk
 isocast devices                           # displays, windows, cameras, mics, outputs
 isocast setup init --apply                # or --camera NAME --microphone NAME --layout side_by_side ...
 isocast setup import-obs "My Scenes" -o my.toml && isocast apply --revision 0 my.toml
@@ -46,19 +66,24 @@ isocast setup import-obs "My Scenes" -o my.toml && isocast apply --revision 0 my
 
 The live setup is kept as a **scene collection** (scenes, sources,
 transitions, canvas size) and a **profile** (frame rate, recording, stream,
-audio), as in OBS, in `~/Library/Application Support/Isocast/setup/`
-(each with its previous version as `.bak`), so it is there next time. Keep
-several and swap them from the **Profile** and **Scene Collection** menus
-(New, Duplicate, Rename and Remove act on the one in use; Import adds an
-exported one, a whole setup file or OBS's; Export writes the one in use;
-the list below switches), or from the command line:
+audio), as in OBS, under `setup/` in Isocast's data folder:
+
+- macOS: `~/Library/Application Support/Isocast`
+- Windows: `%LOCALAPPDATA%\Isocast`
+- Linux: `$XDG_DATA_HOME/isocast` (normally `~/.local/share/isocast`)
+
+Each collection and profile keeps its previous version as `.bak`, so it is
+there next time. Keep several and swap them from the **Profile** and **Scene
+Collection** menus (New, Duplicate, Rename and Remove act on the one in
+use; Import adds an exported one, a whole setup file or OBS's; Export
+writes the one in use; the list below switches), or from the command line:
 
 ```sh
 isocast collection list                   # and `isocast profile list`
 isocast collection new "Gaming" --switch  # one empty scene; or `duplicate ID NAME`
 isocast profile switch streaming          # refused while recording or streaming
 isocast collection import --obs "My Scenes" --obs-profile "My Profile"
-isocast profile export default -o studio.toml   # `import` adds it on another Mac
+isocast profile export default -o studio.toml   # `import` adds it on another computer
 ```
 
 A `setup.toml` from an earlier version is taken in once as the "default"
@@ -68,9 +93,10 @@ collection and profile (a copy goes to `setup/backups/`) and left as it was.
 
 Press **Record** (or `isocast start`, and `isocast stop`). Each recording
 gets its own project folder in the setup's recordings folder
-(`~/Movies/Isocast` for a setup made by "Start with this Mac"), named
-`2026-10-12 09-30-00 Untitled`, holding every take of that recording (a
-`split` adds a take to the same folder):
+(`~/Movies/Isocast` on macOS and `~/Videos/Isocast` on Linux and Windows
+for a setup made by the start wizard), named `2026-10-12 09-30-00 Untitled`,
+holding every take of that recording (a `split` adds a take to the same
+folder):
 
 - `2026-10-12 09-30-00.mov`: the program, what the scenes show;
 - `SCREEN-….mov`, `CAMERA-….mov`: each ISO source at its own resolution,
@@ -161,8 +187,10 @@ See [recording encoders](recording.md) for settings and measured tradeoffs.
 ## Streaming
 
 Streaming sends the program to Twitch, YouTube, Facebook, Kick or any RTMP
-or RTMPS server. The stream key stays in the macOS Keychain; it is never
-written into a setup or shown anywhere.
+or RTMPS server. The stream key stays in your system's credential store
+(macOS Keychain, Windows Credential Manager, or the desktop keyring on
+Linux); it is never written into a setup or shown anywhere. See
+[Streaming](streaming.md) for how each platform stores it.
 
 ```sh
 isocast stream key set                    # paste the key, then Enter
@@ -182,9 +210,9 @@ for services, bitrates and how it behaves on a bad connection.
 
 Number keys switch scenes. **Studio** shows a preview next to the program:
 edit the preview, then **Take** it on air with the chosen transition.
-Drag sources on the canvas to move them (a corner keeps their shape and
-Shift frees it, Option crops, ⌘ ignores snapping); the inspector on the right has their exact
-position, fit, crop, blending, filters and settings.
+Drag sources on the canvas to move them (a corner keeps their shape, Shift
+frees it, Alt/Option crops, Ctrl/⌘ ignores snapping); the inspector on the
+right has their exact position, fit, crop, blending, filters and settings.
 
 ## Agents
 
@@ -209,7 +237,9 @@ Every command also takes `--json`, for scripts.
 - `isocast doctor` checks permissions, encoders, devices and the disk.
 - `isocast status` shows the live engine, each source's state and any
   error; `isocast watch` prints events as they happen.
-- The engine's log is `~/Library/Application Support/Isocast/isocastd.log`.
-- Reading pictures or videos in Downloads, Documents or Desktop makes macOS
-  ask Isocast for access to that folder; allow it, or keep media
-  elsewhere.
+- `isocast logs` reads the engine log. The logs folder is
+  `~/Library/Logs/Isocast` on macOS, `%LOCALAPPDATA%\Isocast\logs` on
+  Windows, and `$XDG_DATA_HOME/isocast/logs` on Linux.
+- On macOS, reading pictures or videos in Downloads, Documents or Desktop
+  makes macOS ask Isocast for access to that folder; allow it, or keep
+  media elsewhere.

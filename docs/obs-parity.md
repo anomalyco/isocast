@@ -1,15 +1,16 @@
 # OBS parity
 
-Isocast aims to offer everything a first-time user expects from OBS Studio
-on a Mac: the same kinds of sources, filters, transitions and scene item
-controls, under familiar names. This page maps each OBS feature (from the
-public OBS knowledge base, not its source code) to Isocast and the plan
-task that brings it. Game Capture is Windows-only in OBS and has no Mac
+Isocast aims to offer everything a first-time user expects from OBS Studio:
+the same kinds of sources, filters, transitions and scene item controls,
+under familiar names. This page maps each OBS feature (from the public OBS
+knowledge base, not its source code) to Isocast and the plan task that
+brings it. Game Capture is Windows-only in OBS and has no Isocast
 counterpart.
 
-The source table describes macOS on Apple silicon. Linux and Windows use
-their own capture backends. Browser sources use WebKit on macOS, WebView2
-on Windows and sandboxed WebKitGTK 6 on Linux. Virtual camera output
+The source table uses OBS's macOS names and describes macOS on Apple
+silicon. Linux and Windows use their own capture backends. Browser sources
+use WebKit on macOS, WebView2 on Windows and sandboxed WebKitGTK 6 on Linux.
+Virtual camera output
 requires the macOS extension, a writable v4l2loopback device on Linux,
 or the optional signed DirectShow component on Windows. The Windows
 publisher alone does not register a camera.

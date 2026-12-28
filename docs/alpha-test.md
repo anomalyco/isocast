@@ -1,5 +1,8 @@
 # Alpha test: the daily-driver checklist
 
+> This is the original macOS alpha run sheet. For current platform support,
+> see [Getting started](getting-started.md).
+
 PLAN A.7. The alpha is done when Isocast survives a real session on your
 own Mac with real devices. This is the run sheet: about two and a half
 hours, most of it the recording running on its own.
