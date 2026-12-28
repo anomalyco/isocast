@@ -39,8 +39,8 @@ int ic_nvenc_probe(int *err_kind, char *error, size_t error_cap);
 /* Single caller at a time, but calls may move between threads. Live sessions
  * share one refcounted floating CUDA context on device 0; it need not match
  * the compositor GPU because input is a CPU copy, not an imported GPU resource.
- * Bitstream locks poll with doNotWait under a bounded deadline; other native
- * driver calls still have no OS-level cancellation guarantee.
+ * Normal bitstream locks wait for completion like other synchronous driver
+ * calls, without an OS-level timeout. Only the close drain polls with a deadline.
  *
  * Dimensions must be even, >=16, and fit 3840x2160 or 2160x3840; fps is 1..60.
  * gop is in frames (UINT32_MAX means infinite). qp=UINT32_MAX selects bitrate

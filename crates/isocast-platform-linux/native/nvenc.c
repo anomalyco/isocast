@@ -44,7 +44,6 @@ enum {
 };
 
 enum {
-    ENCODE_LOCK_TIMEOUT_MS = 5000,
     CLOSE_LOCK_TIMEOUT_MS = 500,
 };
 
@@ -904,7 +903,6 @@ int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr,
     NV_ENC_PIC_PARAMS pic = {0};
     NV_ENC_LOCK_BITSTREAM lock = {0};
     NVENCSTATUS status;
-    int timed_out = 0;
     int result = -1;
 
     clear_error(error, error_cap);
@@ -957,16 +955,16 @@ int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr,
     if (nv_check(e, status, "nvEncEncodePicture (synchronous, no frame buffering)",
                  error, error_cap) < 0)
         goto done;
-    status = lock_bitstream_bounded(e, &lock, ENCODE_LOCK_TIMEOUT_MS, &timed_out);
+    /* Synchronous output needs a completed picture. With doNotWait set,
+     * Linux drivers can return success with an empty buffer before the
+     * frame is ready. Only the best-effort close drain polls for a lock.
+     */
+    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+    lock.outputBitstream = e->bitstream;
+    status = e->api.nvEncLockBitstream(e->session, &lock);
     if (status != NV_ENC_SUCCESS) {
         e->lock_failed = 1;
-        if (timed_out) {
-            e->lock_timed_out = 1;
-            fail(error, error_cap, "nvEncLockBitstream: timed out after %u ms",
-                 (unsigned int)ENCODE_LOCK_TIMEOUT_MS);
-        } else {
-            nv_check(e, status, "nvEncLockBitstream", error, error_cap);
-        }
+        nv_check(e, status, "nvEncLockBitstream", error, error_cap);
         goto done;
     }
     e->locked = 1;
