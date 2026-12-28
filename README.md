@@ -370,15 +370,6 @@ and recordings stay in place.
 2. Run it. The build isn't signed yet, so SmartScreen shows a warning:
    choose **More info**, then **Run anyway**.
 
-Or install the portable build with Scoop (adds `isocast` and `isocast-ui`
-shims; settings and recordings stay in `%LOCALAPPDATA%\Isocast` and your
-recordings folder):
-
-```powershell
-scoop bucket add anomalyco https://github.com/anomalyco/scoop-bucket
-scoop install anomalyco/isocast
-```
-
 You need 64-bit Windows 11 or 10 (build 19045 or later).
 
 Isocast is in alpha: expect rough edges, and keep a backup recorder for
