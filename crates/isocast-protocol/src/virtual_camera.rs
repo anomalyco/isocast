@@ -54,6 +54,26 @@ pub const SIZES: [(u32, u32); 6] = [
     (720, 1280),
 ];
 
+/// The advertised mode that best fits a `(width, height)` canvas without
+/// upscaling when letterboxed (same orientation; square uses landscape), or
+/// the smallest mode of that orientation when the canvas is smaller than
+/// every advertised mode.
+pub fn advertised_size(width: u32, height: u32) -> (u32, u32) {
+    if SIZES.contains(&(width, height)) {
+        return (width, height);
+    }
+    let portrait = height > width;
+    let same = || SIZES.into_iter().filter(|&(w, h)| (h > w) == portrait);
+    let area = |&(w, h): &(u32, u32)| u64::from(w) * u64::from(h);
+    // Letterboxing scales by min(sw / width, sh / height), which is <= 1
+    // whenever sw <= width or sh <= height.
+    same()
+        .filter(|&(w, h)| w <= width || h <= height)
+        .max_by_key(area)
+        .or_else(|| same().min_by_key(area))
+        .unwrap_or(SIZES[0])
+}
+
 impl VirtualCameraSettings {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
@@ -90,6 +110,20 @@ impl VirtualCameraSettings {
             self.width.unwrap_or(canvas.width),
             self.height.unwrap_or(canvas.height),
         )
+    }
+
+    /// The output dimensions the camera starts with. When `width` and `height`
+    /// are omitted and `flexible_canvas` is false (macOS's fixed-mode camera
+    /// extension), a non-advertised canvas maps to [`advertised_size`] and is
+    /// letterboxed instead of failing to start. Explicit dimensions stay as
+    /// given so [`Self::issues`] still rejects unsupported ones.
+    pub fn output_size(&self, setup: &Setup, flexible_canvas: bool) -> (u32, u32) {
+        let (w, h) = self.size(setup);
+        if flexible_canvas || self.width.is_some() || self.height.is_some() {
+            (w, h)
+        } else {
+            advertised_size(w, h)
+        }
     }
 
     /// The output's frame rate: its canvas's.
@@ -221,7 +255,7 @@ impl VirtualCameraSettings {
                 .collect::<Vec<_>>()
                 .join("; "));
         }
-        if !flexible_canvas && !SIZES.contains(&self.size(setup)) {
+        if !flexible_canvas && !SIZES.contains(&self.output_size(setup, flexible_canvas)) {
             return Err(format!(
                 "virtual_camera.width: {}; set virtual_camera.width and height",
                 size_error()
@@ -294,4 +328,48 @@ pub struct VirtualCameraRemoval {
     pub restart_needed: bool,
     /// What happened, in words for the user.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_size_fits_non_advertised_canvas_without_upscaling() {
+        for size in SIZES {
+            assert_eq!(advertised_size(size.0, size.1), size);
+        }
+        // 16:10 / MacBook Pro, ultrawide, square, small, and portrait canvases.
+        assert_eq!(advertised_size(1920, 1248), (1920, 1080));
+        assert_eq!(advertised_size(1920, 1200), (1920, 1080));
+        assert_eq!(advertised_size(1728, 1117), (1920, 1080));
+        assert_eq!(advertised_size(1512, 982), (1280, 720));
+        assert_eq!(advertised_size(1440, 900), (1280, 720));
+        assert_eq!(advertised_size(3440, 1440), (2560, 1440));
+        assert_eq!(advertised_size(3456, 2234), (3840, 2160));
+        assert_eq!(advertised_size(5120, 2880), (3840, 2160));
+        assert_eq!(advertised_size(1080, 1080), (1920, 1080));
+        assert_eq!(advertised_size(640, 360), (1280, 720));
+        assert_eq!(advertised_size(1200, 1920), (1080, 1920));
+        assert_eq!(advertised_size(800, 1280), (720, 1280));
+        assert_eq!(advertised_size(360, 640), (720, 1280));
+
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.canvas.width = 1920;
+        setup.canvas.height = 1248;
+        let default = VirtualCameraSettings::default();
+        assert_eq!(default.output_size(&setup, false), (1920, 1080));
+        assert_eq!(default.output_size(&setup, true), (1920, 1248));
+        assert_eq!(default.check_start(&setup, false), Ok(()));
+        assert_eq!(default.check_start(&setup, true), Ok(()));
+
+        // Explicit unadvertised dimensions are still refused.
+        let explicit = VirtualCameraSettings {
+            width: Some(1920),
+            height: Some(1248),
+            ..Default::default()
+        };
+        assert!(explicit.check_start(&setup, false).is_err());
+        assert!(explicit.check_start(&setup, true).is_err());
+    }
 }

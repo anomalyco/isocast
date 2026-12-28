@@ -107,8 +107,12 @@ camera with the reason; bring the vertical canvas back (off and on, or
 an engine restart), then start again.
 The default (program, main canvas) is unchanged.
 The extension advertises 1920×1080, 1280×720, 2560×1440, 3840×2160,
-1080×1920 and 720×1280. For other canvases, configure an advertised output
-size; mismatched aspect ratios are letterboxed. Invalid settings name the
+1080×1920 and 720×1280. When `width` and `height` are omitted on macOS for
+another canvas size (such as 1920×1248), Isocast picks the largest advertised
+mode of the same orientation that fits without upscaling (or the smallest
+mode when the canvas is smaller than all of them) and letterboxes into it.
+Explicit `width` and `height` must still be an advertised mode; mismatched
+aspect ratios are letterboxed. Invalid settings name the
 field and valid choices. Preview requires a staged scene.
 
 Stop the camera before changing its settings/canvas or switching collections

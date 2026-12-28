@@ -2434,7 +2434,7 @@ impl<P: Platform> Engine<P> {
         settings
             .check_start(&setup, P::CAMERA_IS_MONITOR)
             .map_err(anyhow::Error::msg)?;
-        let (width, height) = settings.size(&setup);
+        let (width, height) = settings.output_size(&setup, P::CAMERA_IS_MONITOR);
         let fps = settings.fps(&setup);
         if settings.target == Target::Preview && self.inner.main.preview_scene.lock().is_none() {
             bail!(

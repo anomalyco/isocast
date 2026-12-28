@@ -410,8 +410,14 @@ fn settings(s: &App, v: &VirtualCameraSettings) -> El {
         height: None,
         ..v.clone()
     };
-    let (w, h) = canvas.size(setup);
-    let mut sizes = vec![(String::new(), format!("Canvas · {w} × {h}"))];
+    let (cw, ch) = canvas.size(setup);
+    let (w, h) = canvas.output_size(setup, engine::os() != EngineOs::Macos);
+    let auto = if (w, h) == (cw, ch) {
+        format!("Canvas · {w} × {h}")
+    } else {
+        format!("Auto · {w} × {h}")
+    };
+    let mut sizes = vec![(String::new(), auto)];
     sizes.extend(
         SIZES
             .iter()
@@ -441,7 +447,7 @@ pub(super) fn dialog(s: &App) -> El {
         let (w, h, fps) = match camera {
             Some(x) if on(s) && x.width > 0 => (x.width, x.height, x.fps),
             _ => {
-                let (w, h) = v.size(setup);
+                let (w, h) = v.output_size(setup, engine::os() != EngineOs::Macos);
                 (w, h, v.fps(setup))
             }
         };
