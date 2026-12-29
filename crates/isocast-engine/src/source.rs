@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -72,6 +72,11 @@ const AUDIO_QUEUE: usize = 1000;
 /// How long a browser source with `shutdown_when_hidden` stays loaded after
 /// every consumer stops showing it, so quick scene flips don't stutter.
 const BROWSER_IDLE_GRACE: Duration = Duration::from_secs(3);
+
+/// How early a looping media playlist starts opening its next file (or the
+/// next pass of one file) so the new decoder has its first sample ready
+/// when the current file ends. Short files prefetch from halfway through.
+const MEDIA_PREFETCH_LEAD: Duration = Duration::from_secs(2);
 
 /// A non-program consumer that keeps sources active (for example, so a browser
 /// source with `shutdown_when_hidden` stays loaded while shown there).
@@ -3688,6 +3693,40 @@ impl Playlist {
         }
     }
 
+    fn has_part(&self, index: usize, part: MediaPart) -> bool {
+        let Some((_, info)) = self.files.get(index) else {
+            return false;
+        };
+        match part {
+            MediaPart::Video => info.video.is_some(),
+            MediaPart::Audio => info.audio,
+        }
+    }
+
+    /// The next file with `part` in this playlist and how long after this
+    /// file's start it begins, including any files skipped on the way and
+    /// wrapping to the first when the playlist loops. `None` when this is
+    /// the last file with `part` and the playlist does not loop.
+    fn next_part_offset(&self, index: usize, part: MediaPart) -> Option<(usize, Duration)> {
+        let mut at = index;
+        let mut offset = Duration::ZERO;
+        for _ in 0..self.files.len() {
+            let (_, info) = self.files.get(at)?;
+            offset = offset.saturating_add(self.step_for(info.duration));
+            at += 1;
+            if at == self.files.len() {
+                if !self.can_repeat() {
+                    return None;
+                }
+                at = 0;
+            }
+            if self.has_part(at, part) {
+                return Some((at, offset));
+            }
+        }
+        None
+    }
+
     /// The first file's `part` opened and its first sample read, if it
     /// has that part.
     fn cue<P: Platform>(&self, platform: &P, part: MediaPart) -> Option<Cued<P::Media>> {
@@ -3699,23 +3738,36 @@ impl Playlist {
         if !has {
             return None;
         }
+        Self::open_at(platform, file, part).ok()
+    }
+
+    /// Open `file`'s `part` and read its first sample so it is ready to
+    /// yield when playback reaches it.
+    fn open_at<P: Platform>(
+        platform: &P,
+        file: &std::path::Path,
+        part: MediaPart,
+    ) -> Result<Cued<P::Media>> {
         let mut cued = Cued {
-            reader: platform.open_media(file, part).ok()?,
+            reader: platform.open_media(file, part)?,
             video: None,
             audio: None,
             yielded: 0,
         };
         match part {
-            MediaPart::Video => cued.video = cued.reader.next_video().ok()?,
-            MediaPart::Audio => cued.audio = cued.reader.next_audio().ok()?,
+            MediaPart::Video => cued.video = cued.reader.next_video()?,
+            MediaPart::Audio => cued.audio = cued.reader.next_audio()?,
         }
-        Some(cued)
+        Ok(cued)
     }
 
     /// Open each file's `part` in turn on the timeline from `start` (the
     /// first file `cued` if given), and let `read` play it from its start
     /// time; `read` returns false to stop. Files without that part only
-    /// take up their time. An error if a file can't be opened or read.
+    /// take up their time. A looping file opens its next pass while the
+    /// current one is still playing, so decoder startup does not hold the
+    /// last picture or skip the first frames at the wrap. An error if a
+    /// file can't be opened or read.
     fn play<P: Platform>(
         &self,
         platform: &P,
@@ -3727,30 +3779,61 @@ impl Playlist {
     ) -> Result<()> {
         let min_pass = self.min_pass();
         let mut base = start;
+        let mut prefetcher: Option<Prefetcher<P::Media>> = None;
+        let mut prefetch: Option<PendingPrefetch<P::Media>> = None;
         loop {
             let pass_start = base;
             let mut pass_yielded = 0u64;
-            for (file, info) in &self.files {
+            for (index, (file, info)) in self.files.iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let has = match part {
-                    MediaPart::Video => info.video.is_some(),
-                    MediaPart::Audio => info.audio,
-                };
-                if has {
+                if self.has_part(index, part) {
                     let mut reader = match cued.take() {
                         Some(cued) => cued,
-                        None => Cued {
-                            reader: platform.open_media(file, part)?,
-                            video: None,
-                            audio: None,
-                            yielded: 0,
+                        None => match prefetch.take() {
+                            Some(ready) if ready.target == index => match ready.take()? {
+                                Some(cued) => cued,
+                                None => Self::open_at(platform, file, part)?,
+                            },
+                            Some(ready) => {
+                                drop(ready);
+                                Self::open_at(platform, file, part)?
+                            }
+                            None => Self::open_at(platform, file, part)?,
                         },
                     };
-                    let keep = read(&mut reader, base)?;
-                    pass_yielded = pass_yielded.saturating_add(reader.yielded);
-                    if !keep {
+                    // Start the next file's reader while this one has time left
+                    // to play, so its first sample is ready at the handoff.
+                    if let Some((next_index, offset)) = self.next_part_offset(index, part) {
+                        let target_ns = i128::from(base.as_nanos()) + offset.as_nanos() as i128;
+                        // Playback stops before a file starting past Time::MAX, so
+                        // there is nothing to prefetch, and this also bounds the
+                        // delay below.
+                        if target_ns <= i128::from(i64::MAX) {
+                            let lead = MEDIA_PREFETCH_LEAD.min(offset / 2);
+                            let now_ns = i128::from(platform.now().as_nanos());
+                            let delay_ns = (target_ns - now_ns - lead.as_nanos() as i128)
+                                .clamp(0, i128::from(u64::MAX));
+                            let delay = Duration::from_nanos(delay_ns as u64);
+                            let next_file = self.files[next_index].0.clone();
+                            let platform = platform.clone();
+                            if prefetcher.is_none() {
+                                prefetcher = Prefetcher::spawn();
+                            }
+                            if let Some(worker) = prefetcher.as_ref() {
+                                prefetch = Some(worker.start(next_index, delay, move || {
+                                    Self::open_at(&platform, &next_file, part)
+                                }));
+                            }
+                        }
+                    }
+                    let read_result = read(&mut reader, base);
+                    if read_result.is_ok() {
+                        pass_yielded = pass_yielded.saturating_add(reader.yielded);
+                    }
+                    retire_reader(prefetcher.as_ref().and_then(|w| w.retire.as_ref()), reader);
+                    if !read_result? {
                         return Ok(());
                     }
                 }
@@ -3774,6 +3857,167 @@ impl Playlist {
             {
                 return Ok(());
             }
+        }
+    }
+}
+
+enum PrefetchWake {
+    Now,
+    Cancel,
+}
+
+/// Opens one prefetched reader (normally on the prefetch worker thread) and
+/// delivers its primed first sample to the playlist.
+type PrefetchOpen<M> = Box<dyn FnOnce() -> Result<Cued<M>> + Send + 'static>;
+
+struct PrefetchJob<M: MediaReader> {
+    delay: Duration,
+    wake: Receiver<PrefetchWake>,
+    reply: mpsc::Sender<Result<Cued<M>>>,
+    open: PrefetchOpen<M>,
+}
+
+/// One long-lived worker per playback, so decoder helpers it starts keep the
+/// same parent thread while a prefetched reader is handed to the generator
+/// and used (Linux helpers set a thread-scoped parent-death signal). One
+/// queued job at a time bounds the worker's memory and work; if the thread
+/// cannot be started or queued, playback opens files directly as before.
+struct Prefetcher<M: MediaReader> {
+    jobs: Option<mpsc::SyncSender<PrefetchJob<M>>>,
+    /// Readers are killed and reaped off the playback thread: a helper's
+    /// teardown can take longer than the gap between a file's last frame and
+    /// the next pass's first presentation.
+    retire: Option<mpsc::SyncSender<Cued<M>>>,
+}
+
+impl<M: MediaReader + 'static> Prefetcher<M>
+where
+    M::Frame: Send,
+{
+    fn spawn() -> Option<Self> {
+        let (jobs, queue) = mpsc::sync_channel::<PrefetchJob<M>>(1);
+        thread::Builder::new()
+            .name("media-prefetch".into())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let ready = if job.delay.is_zero() {
+                        !matches!(
+                            job.wake.try_recv(),
+                            Ok(PrefetchWake::Cancel) | Err(mpsc::TryRecvError::Disconnected)
+                        )
+                    } else {
+                        match job.wake.recv_timeout(job.delay) {
+                            Ok(PrefetchWake::Now) => true,
+                            Ok(PrefetchWake::Cancel) | Err(RecvTimeoutError::Disconnected) => false,
+                            Err(RecvTimeoutError::Timeout) => {
+                                !matches!(job.wake.try_recv(), Ok(PrefetchWake::Cancel))
+                            }
+                        }
+                    };
+                    if !ready {
+                        continue;
+                    }
+                    let result = (job.open)();
+                    let _ = job.reply.send(result);
+                }
+            })
+            .ok()?;
+        let (retire, retired) = mpsc::sync_channel::<Cued<M>>(2);
+        let retire = thread::Builder::new()
+            .name("media-retire".into())
+            .spawn(move || {
+                while let Ok(reader) = retired.recv() {
+                    drop(reader);
+                }
+            })
+            .ok()
+            .map(|_handle| retire);
+        Some(Self {
+            jobs: Some(jobs),
+            retire,
+        })
+    }
+
+    fn start<F>(&self, target: usize, delay: Duration, open: F) -> PendingPrefetch<M>
+    where
+        F: FnOnce() -> Result<Cued<M>> + Send + 'static,
+    {
+        let (wake, waking) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let job = PrefetchJob {
+            delay,
+            wake: waking,
+            reply,
+            open: Box::new(open),
+        };
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.try_send(job);
+        } else {
+            drop(job);
+        }
+        PendingPrefetch {
+            target,
+            wake: Some(wake),
+            reply: result,
+            retire: self.retire.clone(),
+        }
+    }
+}
+
+/// Hand a used or prefetched reader to the retire thread. If that thread is
+/// absent or its small queue is full, drop it here rather than leaking it.
+fn retire_reader<M: MediaReader>(retire: Option<&mpsc::SyncSender<Cued<M>>>, reader: Cued<M>) {
+    let Some(retire) = retire else {
+        drop(reader);
+        return;
+    };
+    match retire.try_send(reader) {
+        Ok(()) => {}
+        Err(TrySendError::Full(reader)) => drop(reader),
+        Err(TrySendError::Disconnected(reader)) => drop(reader),
+    }
+}
+
+impl<M: MediaReader> Drop for Prefetcher<M> {
+    fn drop(&mut self) {
+        // Close the queues so the workers exit once no job is being opened
+        // or reader retired. Work already in progress is detached so stopping
+        // the source does not wait for it.
+        self.jobs.take();
+        self.retire.take();
+    }
+}
+
+/// A requested prefetch not yet taken by the playlist.
+struct PendingPrefetch<M: MediaReader> {
+    target: usize,
+    wake: Option<mpsc::Sender<PrefetchWake>>,
+    reply: Receiver<Result<Cued<M>>>,
+    retire: Option<mpsc::SyncSender<Cued<M>>>,
+}
+
+impl<M: MediaReader> PendingPrefetch<M> {
+    fn take(mut self) -> Result<Option<Cued<M>>> {
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.send(PrefetchWake::Now);
+        }
+        match self.reply.recv() {
+            Ok(result) => result.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+impl<M: MediaReader> Drop for PendingPrefetch<M> {
+    fn drop(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.send(PrefetchWake::Cancel);
+        }
+        // A worker that already opened this reader sent it into the reply
+        // channel; retire it off the playback thread too. If the worker is
+        // still opening, its next send fails and drops the reader there.
+        while let Ok(Ok(cued)) = self.reply.try_recv() {
+            retire_reader(self.retire.as_ref(), cued);
         }
     }
 }
@@ -4459,6 +4703,219 @@ mod tests {
         assert!(!make(Duration::from_secs(1), 1.0, false, 60).can_repeat());
         assert!(make(Duration::from_millis(20), 1.0, true, 60).can_repeat());
         assert!(make(Duration::from_secs(1), 1.0, true, 60).can_repeat());
+    }
+    #[test]
+    fn playlist_next_part_offset_counts_skipped_files_and_wrap() {
+        let info = |video: bool, audio: bool, duration| MediaInfo {
+            video: video.then_some((64, 64)),
+            audio,
+            duration,
+        };
+        let make = |repeat| Playlist {
+            id: "mix".into(),
+            files: vec![
+                (
+                    "picture.mp4".into(),
+                    info(true, false, Duration::from_secs(1)),
+                ),
+                (
+                    "music.wav".into(),
+                    info(false, true, Duration::from_secs(10)),
+                ),
+                (
+                    "other.mp4".into(),
+                    info(true, false, Duration::from_secs(2)),
+                ),
+            ],
+            speed: 1.0,
+            repeat,
+            restart: false,
+            stinger: None,
+            opened_at: Time::from_nanos(0),
+            fps: 30,
+        };
+        let looping = make(true);
+        assert_eq!(
+            looping.next_part_offset(0, MediaPart::Video),
+            Some((2, Duration::from_secs(11)))
+        );
+        assert_eq!(
+            looping.next_part_offset(0, MediaPart::Audio),
+            Some((1, Duration::from_secs(1)))
+        );
+        assert_eq!(
+            looping.next_part_offset(1, MediaPart::Audio),
+            Some((1, Duration::from_secs(13)))
+        );
+        assert_eq!(
+            looping.next_part_offset(1, MediaPart::Video),
+            Some((2, Duration::from_secs(10)))
+        );
+        assert_eq!(
+            looping.next_part_offset(2, MediaPart::Video),
+            Some((0, Duration::from_secs(2)))
+        );
+        assert_eq!(
+            looping.next_part_offset(2, MediaPart::Audio),
+            Some((1, Duration::from_secs(3)))
+        );
+        let once = make(false);
+        assert_eq!(
+            once.next_part_offset(0, MediaPart::Video),
+            Some((2, Duration::from_secs(11)))
+        );
+        assert_eq!(
+            once.next_part_offset(0, MediaPart::Audio),
+            Some((1, Duration::from_secs(1)))
+        );
+        assert_eq!(once.next_part_offset(2, MediaPart::Video), None);
+        assert_eq!(once.next_part_offset(2, MediaPart::Audio), None);
+    }
+
+    #[test]
+    fn media_prefetch_opens_after_its_delay_and_cancels_when_dropped() {
+        struct Fake(u32);
+        impl MediaReader for Fake {
+            type Frame = u32;
+            fn next_video(&mut self) -> Result<Option<(u32, Duration)>> {
+                Ok(Some((self.0, Duration::ZERO)))
+            }
+            fn next_audio(&mut self) -> Result<Option<(Vec<f32>, Duration)>> {
+                Ok(Some((vec![0.0, 0.0], Duration::ZERO)))
+            }
+        }
+        let worker = Prefetcher::<Fake>::spawn().expect("prefetch worker");
+        let opens = Arc::new(AtomicU64::new(0));
+        let count = opens.clone();
+        let waiting = worker.start(3, Duration::from_secs(30), move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            Ok(Cued {
+                reader: Fake(n as u32),
+                video: None,
+                audio: None,
+                yielded: 0,
+            })
+        });
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        let mut cued = waiting.take().unwrap().expect("prefetch woke and opened");
+        assert_eq!(cued.next_video().unwrap().unwrap().0, 0);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        let delayed = Arc::new(AtomicU64::new(0));
+        let count = delayed.clone();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let began = Instant::now();
+        let waiting = worker.start(2, Duration::from_millis(150), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            Ok(Cued {
+                reader: Fake(2),
+                video: None,
+                audio: None,
+                yielded: 0,
+            })
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("delayed prefetch opens after its delay");
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert_eq!(delayed.load(Ordering::SeqCst), 1);
+        let _ = waiting.take().unwrap().unwrap();
+
+        let cancelled = Arc::new(AtomicU64::new(0));
+        let count = cancelled.clone();
+        let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+        let waiting = worker.start(0, Duration::from_secs(30), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(dropped_tx);
+            Ok(Cued {
+                reader: Fake(0),
+                video: None,
+                audio: None,
+                yielded: 0,
+            })
+        });
+        drop(waiting);
+        assert!(
+            matches!(
+                dropped_rx.recv_timeout(Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "cancelled prefetch releases its open promptly"
+        );
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+        drop(worker);
+    }
+
+    #[test]
+    fn media_retire_drops_readers_off_the_playback_thread() {
+        struct SlowDrop(Option<mpsc::Sender<()>>);
+        impl MediaReader for SlowDrop {
+            type Frame = u32;
+            fn next_video(&mut self) -> Result<Option<(u32, Duration)>> {
+                Ok(None)
+            }
+            fn next_audio(&mut self) -> Result<Option<(Vec<f32>, Duration)>> {
+                Ok(None)
+            }
+        }
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                thread::sleep(Duration::from_millis(100));
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let worker = Prefetcher::<SlowDrop>::spawn().expect("prefetch workers");
+        let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+        let began = Instant::now();
+        retire_reader(
+            worker.retire.as_ref(),
+            Cued {
+                reader: SlowDrop(Some(dropped_tx)),
+                video: None,
+                audio: None,
+                yielded: 0,
+            },
+        );
+        assert!(
+            began.elapsed() < Duration::from_millis(50),
+            "retiring a reader blocked the playback thread"
+        );
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retired reader dropped");
+
+        // A reader already opened and waiting in a dropped pending prefetch
+        // (stop or air change) is also retired off the playback thread.
+        let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+        let (wake, _waking) = mpsc::channel::<PrefetchWake>();
+        let (reply_tx, reply) = mpsc::channel::<Result<Cued<SlowDrop>>>();
+        reply_tx
+            .send(Ok(Cued {
+                reader: SlowDrop(Some(dropped_tx)),
+                video: None,
+                audio: None,
+                yielded: 0,
+            }))
+            .expect("ready prefetch result");
+        let pending = PendingPrefetch {
+            target: 0,
+            wake: Some(wake),
+            reply,
+            retire: worker.retire.clone(),
+        };
+        let began = Instant::now();
+        drop(pending);
+        assert!(
+            began.elapsed() < Duration::from_millis(50),
+            "dropping a ready pending prefetch blocked the playback thread"
+        );
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pending reader dropped");
+        drop(worker);
     }
 
     #[test]
