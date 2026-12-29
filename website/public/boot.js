@@ -1,4 +1,5 @@
 import { bootRune, selectGpuVariant } from '/loader.js';
+import { revealFailure } from '/recovery.js';
 
 const BUILD = '6da9c507';
 const RAW_WASM = { webgpu: 14667409, webgl: 16416265 };
@@ -145,6 +146,15 @@ function finish() {
   pill.hidden = true;
 }
 
+// A panic or device fallback can arrive after isocast:ready set `done`.
+// Restore the poster and a visible Retry control instead of a blank page.
+function showFailure(onRetry = () => location.reload()) {
+  booted = false;
+  done = false;
+  clearTimeout(stallTimer);
+  revealFailure({ poster, progress, pill, pillText, pillBtn }, onRetry);
+}
+
 document.addEventListener('isocast:ready', finish, { once: true });
 
 // Wrap fetch solely to report decompressed streaming progress for *_bg.wasm
@@ -205,22 +215,19 @@ async function startApp() {
     });
   } catch (err) {
     console.error(err);
-    booted = false;
-    setPrompt('Preview unavailable', 'Retry', startApp);
+    showFailure(startApp);
   }
 }
 
 window.addEventListener('runepanic', (e) => {
   e?.preventDefault?.();
-  booted = false;
-  setPrompt('Preview unavailable', 'Retry', () => location.reload());
+  showFailure();
 });
 window.addEventListener('runegpufallback', (e) => {
   // Defer a microtask so loader.js's one-shot WebGL2 reload can call preventDefault first.
   queueMicrotask(() => {
-    if (e?.defaultPrevented || done) return;
-    booted = false;
-    setPrompt('Preview unavailable', 'Retry', () => location.reload());
+    if (e?.defaultPrevented) return;
+    showFailure();
   });
 });
 

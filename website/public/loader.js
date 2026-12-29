@@ -92,7 +92,7 @@ function parseRendererOverride(search) {
  *
  * Precedence:
  * 1. Explicit `?renderer=webgl` / `?renderer=webgl2` / `?renderer=webgpu` query override.
- * 2. One-shot `sessionStorage` fallback marker written after a `runegpufallback` (`init`) reload.
+ * 2. One-shot `sessionStorage` fallback marker written after a `runegpufallback` reload.
  * 3. Runtime WebGPU probe (`navigator.gpu && await navigator.gpu.requestAdapter()`).
  */
 export async function selectGpuVariant(options = {}) {
@@ -150,8 +150,8 @@ export function variantPaths(variant, { baseUrl = '.', cacheBust } = {}) {
 }
 
 /**
- * Listens for a bubbling `runegpufallback` event at the `init` stage and performs a one-shot
- * reload into the WebGL2 variant so a page whose WebGPU adapter was rejected at startup
+ * Listens for a bubbling `runegpufallback` event at startup or after device loss and performs a one-shot
+ * reload into the WebGL2 variant so a page whose WebGPU device failed
  * (for example a software adapter or device-creation failure) can recover onto hardware WebGL2
  * without risking a reload loop.
  */
@@ -166,7 +166,8 @@ export function attachInitFallbackReload(options = {}) {
     }
 
     const onFallback = (event) => {
-        if (event?.detail?.stage !== 'init') return;
+        const stage = event?.detail?.stage;
+        if (stage !== 'init' && stage !== 'device_lost') return;
         if (!storage || typeof loc?.reload !== 'function') return;
         try {
             if (storage.getItem(FALLBACK_ATTEMPTED_KEY) === '1') return;
