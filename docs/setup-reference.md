@@ -1567,7 +1567,7 @@ An app a display source leaves out of its picture.
 
 ## WindowSource
 
-One window (OBS's macOS Screen Capture, window mode), matched by its app and optionally its title; the largest match wins. It keeps its size if the window is resized, scaling the window to fit. On Linux the desktop's sharing dialog chooses the window instead, with `isocast screen pick` (method `screen_pick`); until then the source waits (`needs_pick` in `status`). It reopens the window by its id; `app` and `title` only name it there. On Hyprland, xdg-desktop-portal-hyprland 1.4.1 does not report a closed window. Its source keeps the last picture until the take stops.
+One window (OBS's macOS Screen Capture, window mode), matched by its app and optionally its title; the largest match wins. It keeps its size if the window is resized, scaling the window to fit. On Linux the desktop's sharing dialog chooses the window instead, with `isocast screen pick` (method `screen_pick`); until then the source waits (`needs_pick` in `status`). It reopens the window by its id; `app` and `title` only name it there. On Hyprland, xdg-desktop-portal-hyprland 1.4.1 and 1.5.0 do not report a closed window. Its source keeps the last picture until the take stops; a stalled picture is not treated as closure, since a static window can legitimately stop producing frames. Pick the window again, or choose a different one, after closing it.
 
 | Field | Type | Description |
 |---|---|---|
