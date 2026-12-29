@@ -424,7 +424,9 @@ fn a_long_destination_keeps_iso_count_and_warnings_in_the_status_bar() {
 #[test]
 fn a_long_destination_fits_in_full_at_wide_width() {
     let path = "/tmp/isocast-virtual-4CvJNg/home/Videos/Isocast-qa-status-bar-recording-destination-with-a-long-synthetic-folder-name/level-two-test-directory";
-    let mut desk = Desk::sized((1280., 800.));
+    // Desk uses the host fallback font (not main.rs's bundled Mona Sans);
+    // 1920 px leaves room for the 142-char path even in wider DejaVu Sans.
+    let mut desk = Desk::sized((1920., 800.));
     desk.setup["recording"]["folder"] = json!(path);
     desk.setup["recording"]["iso"]["enabled"] = json!(true);
     desk.setup["recording"]["iso"]["sources"] = json!(["camera"]);
