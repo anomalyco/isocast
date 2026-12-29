@@ -2462,8 +2462,12 @@ pub(crate) struct AudioStopped {
     /// the files' tracks lose it).
     pub at: Time,
     pub reason: String,
-    /// The start of the first audio it delivered once reopened.
+    /// The start of the first audio it delivered once reopened, for the
+    /// program mix.
     pub resumed: Option<Time>,
+    /// The same start through the retained source routes used by ISO files
+    /// (only when the reopened capture kept their channel layout).
+    pub resumed_routes: Option<Time>,
 }
 
 /// How an audio stop's reason starts in a take that began after it.
@@ -2494,11 +2498,14 @@ fn file_audio_stops(
             if !program && *id != stop.source {
                 continue;
             }
-            // Only the program mix takes a reopened source back: the ISO
-            // files' routes are fixed for the recording. Once an ISO track
-            // has lost a source, later stops of its reopened capture cannot
-            // affect that already-ended ISO track again.
-            let resumed = stop.resumed.filter(|_| program);
+            // The program mix reconnects to a fresh route table when the
+            // reopened capture's channel layout changes; ISO/file routes
+            // only recover when the retained table was kept.
+            let resumed = if program {
+                stop.resumed
+            } else {
+                stop.resumed_routes
+            };
             if !program
                 && out.iter().any(|prior: &AudioStop| {
                     prior.track == track as u32
@@ -4060,7 +4067,7 @@ rect = { x = 0, y = 0, width = 1920, height = 1080 }
     }
 
     #[test]
-    fn file_audio_stops_resumes_program_only_and_does_not_duplicate_ended_iso_stops() {
+    fn file_audio_stops_reports_recovery_for_program_and_iso_files() {
         let setup = Setup::from_toml(
             r##"
 version = 1
@@ -4110,12 +4117,14 @@ encoder = { codec = "hevc", quality = 70 }
                 at: epoch + Duration::from_secs(5),
                 reason: "first disconnect".into(),
                 resumed: Some(epoch + Duration::from_secs(9)),
+                resumed_routes: Some(epoch + Duration::from_secs(9)),
             },
             AudioStopped {
                 source: "cam".into(),
                 at: epoch + Duration::from_secs(15),
                 reason: "second disconnect".into(),
                 resumed: Some(epoch + Duration::from_secs(19)),
+                resumed_routes: Some(epoch + Duration::from_secs(19)),
             },
         ];
 
@@ -4130,17 +4139,14 @@ encoder = { codec = "hevc", quality = 70 }
         assert_eq!(pgm_stops[1].resumed_seconds, Some(19.0));
 
         let iso_stops = file_audio_stops(&setup, &take, iso_plan, &stops, |t| t);
-        assert_eq!(iso_stops.len(), 1, "{iso_stops:?}");
+        assert_eq!(iso_stops.len(), 2, "{iso_stops:?}");
         assert_eq!(iso_stops[0].time_seconds, 5.0);
-        assert_eq!(iso_stops[0].resumed_seconds, None);
+        assert_eq!(iso_stops[0].resumed_seconds, Some(9.0));
+        assert_eq!(iso_stops[1].time_seconds, 15.0);
+        assert_eq!(iso_stops[1].resumed_seconds, Some(19.0));
 
         let errors = audio_stop_errors(&setup, &take, &stops, None);
-        assert_eq!(errors.len(), 3, "{errors:?}");
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("from there: first disconnect"))
-        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(
             errors
                 .iter()
@@ -4150,6 +4156,187 @@ encoder = { codec = "hevc", quality = 70 }
             errors
                 .iter()
                 .any(|e| e.contains("from there until 19.000 s: second disconnect"))
+        );
+        let iso_name = iso_plan
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let program_name = program_plan
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.contains(&iso_name) && e.contains(&program_name)),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn file_audio_stops_separates_program_recovery_from_ended_iso_routes() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+[[sources]]
+id = "cam"
+kind = "tone"
+[[scenes]]
+id = "main"
+items = [{ source = "bars", rect = { x = 0, y = 0, width = 64, height = 64 } }]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["cam"]
+encoder = { codec = "hevc", quality = 70 }
+[recording.iso]
+enabled = true
+sources = ["bars"]
+audio = ["cam"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let formats = Formats {
+            video: BTreeMap::from([("bars".into(), (64, 64, 30))]),
+            audio: BTreeMap::from([("cam".into(), 2)]),
+            stinger_audio: false,
+            cameras: BTreeMap::new(),
+            recording: 1,
+        };
+        let planned = plan_take(&setup, &formats, Path::new("/tmp/test-stops"), 1).unwrap();
+        let epoch = Time::from_nanos(10_000_000_000);
+        let mut take = Take::begin(planned, epoch, Local::now());
+        take.end = Some(epoch + Duration::from_secs(25));
+        let stops = vec![
+            AudioStopped {
+                source: "cam".into(),
+                at: epoch + Duration::from_secs(5),
+                reason: "channel layout changed".into(),
+                resumed: Some(epoch + Duration::from_secs(9)),
+                resumed_routes: None,
+            },
+            AudioStopped {
+                source: "cam".into(),
+                at: epoch + Duration::from_secs(15),
+                reason: "second disconnect".into(),
+                resumed: Some(epoch + Duration::from_secs(19)),
+                resumed_routes: Some(epoch + Duration::from_secs(19)),
+            },
+        ];
+        let program_plan = take.plans.iter().find(|p| p.source == PROGRAM).unwrap();
+        let iso_plan = take.plans.iter().find(|p| p.source == "bars").unwrap();
+        let program_stops = file_audio_stops(&setup, &take, program_plan, &stops, |t| t);
+        assert_eq!(program_stops.len(), 2, "{program_stops:?}");
+        assert_eq!(program_stops[0].time_seconds, 5.0);
+        assert_eq!(program_stops[0].resumed_seconds, Some(9.0));
+        assert_eq!(program_stops[1].time_seconds, 15.0);
+        assert_eq!(program_stops[1].resumed_seconds, Some(19.0));
+        let iso_stops = file_audio_stops(&setup, &take, iso_plan, &stops, |t| t);
+        assert_eq!(iso_stops.len(), 1, "{iso_stops:?}");
+        assert_eq!(iso_stops[0].time_seconds, 5.0);
+        assert_eq!(iso_stops[0].resumed_seconds, None);
+
+        let iso_name = iso_plan
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let program_name = program_plan
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let errors = audio_stop_errors(&setup, &take, &stops, None);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        let iso_error = errors
+            .iter()
+            .find(|e| e.contains(&iso_name))
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        assert!(
+            !iso_error.contains("until") && iso_error.contains("from there:"),
+            "{iso_error}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains(&program_name)
+                && !e.contains(&iso_name)
+                && e.contains("until 9.000 s")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains(&program_name)
+                && !e.contains(&iso_name)
+                && e.contains("until 19.000 s")),
+            "{errors:?}"
+        );
+
+        // A split's fresh take shares the ended ISO route, which never
+        // resumes; the program file reports only the loss inside that take.
+        let epoch2 = epoch + Duration::from_secs(12);
+        let planned = plan_take(&setup, &formats, Path::new("/tmp/test-stops"), 2).unwrap();
+        let mut take2 = Take::begin(planned, epoch2, Local::now());
+        take2.end = Some(epoch2 + Duration::from_secs(10));
+        let program_plan2 = take2.plans.iter().find(|p| p.source == PROGRAM).unwrap();
+        let iso_plan2 = take2.plans.iter().find(|p| p.source == "bars").unwrap();
+        let program_stops = file_audio_stops(&setup, &take2, program_plan2, &stops, |t| t);
+        assert_eq!(program_stops.len(), 1, "{program_stops:?}");
+        assert_eq!(program_stops[0].time_seconds, 3.0);
+        assert_eq!(program_stops[0].resumed_seconds, Some(7.0));
+        let iso_stops = file_audio_stops(&setup, &take2, iso_plan2, &stops, |t| t);
+        assert_eq!(iso_stops.len(), 1, "{iso_stops:?}");
+        assert_eq!(iso_stops[0].time_seconds, 0.0);
+        assert_eq!(iso_stops[0].resumed_seconds, None);
+        assert!(
+            iso_stops[0]
+                .reason
+                .starts_with("it stopped before this take began: "),
+            "{iso_stops:?}"
+        );
+        let iso_name2 = iso_plan2
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let program_name2 = program_plan2
+            .spec
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let errors = audio_stop_errors(&setup, &take2, &stops, None);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains(&iso_name2)
+                && e.contains("stopped before this take began")
+                && !e.contains("until")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains(&program_name2)
+                && !e.contains(&iso_name2)
+                && e.contains("until 7.000 s")),
+            "{errors:?}"
         );
     }
 
