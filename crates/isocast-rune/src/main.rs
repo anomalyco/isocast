@@ -152,7 +152,7 @@ fn main() -> Result<()> {
             .ok()
             .is_some_and(|path| own.canonicalize().is_ok_and(|own| path == own));
         if !engine::is_local()
-            || std::env::var_os("ISOCAST_SOCKET").is_none()
+            || isocast_protocol::api::path_env("ISOCAST_SOCKET").is_none()
             || socket == own
             || same_socket
             || (socket.file_name() == own.file_name()

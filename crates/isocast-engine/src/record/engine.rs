@@ -6932,7 +6932,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             epoch: inner.epoch().expect("the engine clock has started"),
             stage: None,
             outputs: Vec::new(),
-            test_timeout: std::env::var_os("ISOCAST_SOCKET").is_some()
+            test_timeout: isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some()
                 && std::env::var("ISOCAST_TEST_ISO_TIMEOUT").as_deref() == Ok(id)
                 && setup
                     .source(id)
@@ -9077,6 +9077,7 @@ iso = {iso}
             pub screen: Option<HideHook>,
             pub hides: bool,
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
+            pub identity_calls: Arc<std::sync::atomic::AtomicU64>,
             pub now_calls: Arc<std::sync::atomic::AtomicU64>,
         }
 
@@ -9216,12 +9217,16 @@ iso = {iso}
                 bail!("inert")
             }
             fn camera_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.identity_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.cameras.clone().ok_or_else(|| anyhow::anyhow!("inert"))
             }
             fn default_microphone(&self) -> Option<(String, String)> {
                 self.default_mic.as_ref().and_then(|d| d.lock().clone())
             }
             fn microphone_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.identity_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.microphones
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("inert"))
@@ -11330,6 +11335,20 @@ encoder = { codec = "hevc", quality = 70 }
     }
 
     #[test]
+    fn doctor_skips_device_enumeration_for_synthetic_recordings() {
+        let setup = Setup::quick(&["test-pattern".into(), "tone".into()]).unwrap();
+        let platform = inert::Inert::default();
+        let report = crate::doctor::doctor_writing(&platform, Some(&setup), None, &|_| false);
+        assert!(report.checks.iter().any(|c| c.detail == "synthetic"));
+        assert_eq!(
+            platform
+                .identity_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
     fn doctor_tells_a_sleeping_display_from_a_missing_one() {
         use isocast_protocol::api::{CheckStatus, DISPLAY_ASLEEP};
 
@@ -11381,6 +11400,88 @@ encoder = { codec = "hevc", quality = 70 }
         let gone = check("source: gone");
         assert!(gone.detail.contains("shows nothing"), "{gone:?}");
         assert!(gone.fix.as_ref().unwrap().contains("connect"), "{gone:?}");
+    }
+
+    #[test]
+    fn doctor_flags_screen_sources_that_need_a_pick() {
+        use isocast_protocol::api::CheckStatus;
+
+        let setup = Setup::from_toml(
+            r#"
+version = 1
+name = "screens"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "terminal"
+kind = "window"
+app = "foot"
+[[sources]]
+id = "desk"
+kind = "display"
+display = "main"
+[[scenes]]
+id = "main"
+items = [
+  { source = "terminal", rect = { x = 0, y = 0, width = 64, height = 64 } },
+]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "h264" }
+[recording.iso]
+enabled = true
+sources = ["desk"]
+encoder = { codec = "h264" }
+"#,
+        )
+        .unwrap();
+        let platform = inert::Inert {
+            probe: Some(Arc::new(|id, _kind, _canvas| {
+                let what = match id {
+                    "terminal" => "window",
+                    _ => "screen",
+                };
+                Err(crate::NotChosen { what }.into())
+            })),
+            ..inert::Inert::default()
+        };
+        let report = crate::doctor::doctor(&platform, Some(&setup), None);
+        let check = |name: &str| report.checks.iter().find(|c| c.name == name).unwrap();
+        let window = check("source: terminal");
+        assert_eq!(window.status, CheckStatus::Warning, "{window:?}");
+        assert!(
+            window
+                .detail
+                .contains("no window is chosen for it yet; the program shows nothing in its place"),
+            "{window:?}"
+        );
+        assert!(
+            window
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("isocast screen pick terminal"),
+            "{window:?}"
+        );
+        let display = check("source: desk");
+        assert_eq!(display.status, CheckStatus::Problem, "{display:?}");
+        assert!(
+            display
+                .detail
+                .contains("no screen is chosen for it yet; the recording needs it"),
+            "{display:?}"
+        );
+        assert!(
+            display
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("isocast screen pick desk"),
+            "{display:?}"
+        );
     }
 
     /// A camera whose OS permission is `NotDetermined` must stay in

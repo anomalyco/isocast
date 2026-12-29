@@ -31,6 +31,40 @@ pub struct Devices {
     pub notes: Vec<String>,
 }
 
+impl Devices {
+    /// Whether a microphone is really an iPhone or iPad screen's sound: the
+    /// same device is listed as a camera.
+    pub fn is_device_screen(&self, id: &str) -> bool {
+        self.cameras
+            .iter()
+            .any(|c| c.kind == CameraKind::DeviceScreen && c.id == id)
+    }
+
+    /// The microphones, without iPhone and iPad screens.
+    pub fn voice_microphones(&self) -> impl Iterator<Item = &Microphone> {
+        self.microphones
+            .iter()
+            .filter(|m| !self.is_device_screen(&m.id))
+    }
+
+    /// The microphone `query` names, as capture finds it: by id, name or
+    /// part of a name, but an iPhone or iPad screen only by id or name, and
+    /// after every microphone.
+    pub fn find_microphone(&self, query: &str) -> Option<&Microphone> {
+        let voice: Vec<&Microphone> = self.voice_microphones().collect();
+        let lower = query.to_lowercase();
+        self.microphones
+            .iter()
+            .find(|m| m.id == query)
+            .or_else(|| crate::init::find(&voice, query, |m| (&m.id, &m.name)).copied())
+            .or_else(|| {
+                self.microphones
+                    .iter()
+                    .find(|m| m.name.to_lowercase() == lower)
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Display {
     /// Stable across reboots and reconnects.

@@ -210,10 +210,10 @@ impl VideoWriter {
         #[cfg(debug_assertions)]
         let mut recipe = recipe;
         #[cfg(debug_assertions)]
-        if std::env::var_os("ISOCAST_SOCKET").is_some()
+        if isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some()
             && let Ok(value) = std::env::var("ISOCAST_TEST_ENCODER_FAILURE")
-            && let Some(setup) = std::env::var_os("ISOCAST_SETUP")
-            && std::path::Path::new(&setup)
+            && let Some(setup) = isocast_protocol::api::path_env("ISOCAST_SETUP")
+            && setup
                 .parent()
                 .is_some_and(|root| root.is_absolute() && self.spec.path.starts_with(root))
         {

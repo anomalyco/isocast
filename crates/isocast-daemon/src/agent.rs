@@ -29,8 +29,7 @@ use isocast_protocol::api::{
 };
 use isocast_protocol::change::{Change, merge_patch, missing_removals};
 use isocast_protocol::devices::{
-    Camera, Devices, Display, Microphone, Permission, PermissionKind, Permissions,
-    PermissionsReport,
+    Camera, Devices, Display, Permission, PermissionKind, Permissions, PermissionsReport,
 };
 use isocast_protocol::stream::{StreamState, StreamStatus};
 use isocast_protocol::{
@@ -2285,12 +2284,9 @@ fn check_source_device(
         }
         SourceKind::Microphone(mic) => {
             let matched = if mic.device.eq_ignore_ascii_case("default") {
-                !devs.microphones.is_empty()
+                devs.voice_microphones().next().is_some()
             } else {
-                match_named(&devs.microphones, &mic.device, |m: &Microphone| {
-                    (&m.id, &m.name)
-                })
-                .is_some()
+                (!mic.device.is_empty() && devs.find_microphone(&mic.device).is_some())
                     || running
                     || devs
                         .microphones
@@ -2299,7 +2295,7 @@ fn check_source_device(
             };
             if !matched {
                 let connected = format_device_list(&devs.microphones, |m| (&m.id, &m.name));
-                let first = devs.microphones.first().map(|m| m.name.as_str());
+                let first = devs.voice_microphones().next().map(|m| m.name.as_str());
                 return Some(Problem {
                     severity: ProblemSeverity::Error,
                     location: loc,
@@ -2985,7 +2981,7 @@ fn scene_references_any(scene: &Scene, targets: &HashSet<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isocast_protocol::devices::{AudioOutput, CameraKind};
+    use isocast_protocol::devices::{AudioOutput, CameraKind, Microphone};
     use isocast_protocol::stream::StreamService;
 
     fn sample_devices() -> Devices {

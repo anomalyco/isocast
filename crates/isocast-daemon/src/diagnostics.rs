@@ -500,7 +500,7 @@ pub fn start(daemon: &Arc<Daemon>) {
     // quality policy; never create a second LoadMonitor for the governor.
     crate::governor::start(daemon);
     // Explicit isolated, debug-only fault injection, never a public method.
-    if (cfg!(debug_assertions) || std::env::var_os("ISOCAST_SOCKET").is_some())
+    if (cfg!(debug_assertions) || isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some())
         && let Ok(seconds) = std::env::var("ISOCAST_DEBUG_PANIC_AFTER")
             .unwrap_or_default()
             .parse::<u64>()

@@ -41,6 +41,17 @@ struct Registered {
     config: hotkeys::Config,
     warnings: Vec<String>,
     pending: bool,
+    /// The last attempt failed transiently, so an explicit identical
+    /// resubmission may retry it. Denials and completed/partial bindings stay
+    /// false, and routine refreshes never retry on their own.
+    retryable: bool,
+}
+
+/// Only a settled transient failure is retried, and only when a caller
+/// explicitly resubmits the same configuration. Pending work is never
+/// duplicated; denials and successful/partial bindings are not retryable.
+fn identical_retry_due(registered: &Registered) -> bool {
+    registered.retryable && !registered.pending
 }
 
 #[derive(Default)]
@@ -474,6 +485,18 @@ impl Daemon {
     }
 
     pub(crate) fn refresh_hotkeys(&self) {
+        self.refresh_hotkeys_inner(false);
+    }
+
+    /// Retry a settled transient registration failure when the person
+    /// explicitly submits the same configuration again. A pending attempt, a
+    /// denial, and a successful or partial binding are left alone, so an
+    /// identical submit never stacks prompts or replaces a live session.
+    pub(crate) fn retry_failed_hotkeys(&self) {
+        self.refresh_hotkeys_inner(true);
+    }
+
+    fn refresh_hotkeys_inner(&self, explicit_retry: bool) {
         if self.hotkeys.sender.get().is_none() {
             return;
         }
@@ -494,7 +517,10 @@ impl Daemon {
                     .unwrap_or_default(),
             )
         };
-        if registered.identity == identity && registered.config == config {
+        if registered.identity == identity
+            && registered.config == config
+            && !(explicit_retry && identical_retry_due(&registered))
+        {
             return;
         }
         let (bindings, issues) = config.usable();
@@ -600,7 +626,7 @@ impl Daemon {
                 })
                 .collect();
             let _ = on_key;
-            self.settle_hotkeys(generation, registrations, warnings, 0);
+            self.settle_hotkeys(generation, registrations, warnings, 0, false);
             return;
         }
         #[cfg(any(target_os = "macos", windows))]
@@ -621,9 +647,15 @@ impl Daemon {
                 keys,
                 generation,
                 on_key,
-                Box::new(move |registrations| {
+                Box::new(move |result| {
                     if let Some(daemon) = daemon.upgrade() {
-                        daemon.settle_hotkeys(generation, registrations, settle, announced);
+                        daemon.settle_hotkeys(
+                            generation,
+                            result.registrations,
+                            settle,
+                            announced,
+                            result.retryable,
+                        );
                     }
                 }),
             );
@@ -649,7 +681,7 @@ impl Daemon {
                 warning: Some("global registration is not implemented on this platform; use focused input".into()) }).collect()
         };
         #[cfg(not(target_os = "linux"))]
-        self.settle_hotkeys(generation, registrations, warnings, 0);
+        self.settle_hotkeys(generation, registrations, warnings, 0, false);
     }
 
     fn settle_hotkeys(
@@ -658,6 +690,7 @@ impl Daemon {
         registrations: Vec<Registration>,
         mut warnings: Vec<String>,
         announced: usize,
+        retryable: bool,
     ) {
         // A global binding's warning is a note kept on its registration
         // (Linux: the desktop doesn't say which keys it uses); it isn't
@@ -674,6 +707,7 @@ impl Daemon {
         registered.registrations = registrations;
         registered.warnings = warnings.clone();
         registered.pending = false;
+        registered.retryable = retryable;
         drop(registered);
         for message in warnings.into_iter().skip(announced) {
             eprintln!("isocastd: {message}");
@@ -773,6 +807,9 @@ impl Daemon {
             change: Change::Setup(Box::new(setup)),
             live: false,
         })?;
+        // An identical hotkeys_set is a normal no-op for the setup, but it is
+        // also the explicit retry for a previous transient portal failure.
+        self.retry_failed_hotkeys();
         if !stale.is_empty() {
             self.publish(Event::Warning {
                 message: format!(
@@ -1580,8 +1617,58 @@ mod tests {
     fn a_late_answer_for_a_replaced_generation_is_dropped() {
         let daemon = crate::Daemon::default();
         daemon.hotkeys.registered.lock().generation = 2;
-        daemon.settle_hotkeys(1, vec![registration("old", None)], Vec::new(), 0);
+        daemon.settle_hotkeys(1, vec![registration("old", None)], Vec::new(), 0, false);
         assert!(daemon.hotkeys.registered.lock().registrations.is_empty());
+    }
+
+    #[test]
+    fn identical_resubmission_retries_only_settled_transient_failures() {
+        let mut registered = Registered {
+            retryable: true,
+            ..Default::default()
+        };
+        assert!(identical_retry_due(&registered));
+
+        // An attempt still in flight must not be duplicated.
+        registered.pending = true;
+        assert!(!identical_retry_due(&registered));
+
+        // Denials, completed bindings and partial bindings are not retryable.
+        registered.pending = false;
+        registered.retryable = false;
+        assert!(!identical_retry_due(&registered));
+    }
+
+    #[test]
+    fn settle_records_transient_failures_until_the_next_attempt_settles() {
+        let daemon = crate::Daemon::default();
+        {
+            let mut registered = daemon.hotkeys.registered.lock();
+            registered.generation = 5;
+            registered.pending = true;
+        }
+        daemon.settle_hotkeys(
+            5,
+            vec![registration("studio", Some("portal unavailable"))],
+            Vec::new(),
+            0,
+            true,
+        );
+        {
+            let registered = daemon.hotkeys.registered.lock();
+            assert!(registered.retryable);
+            assert!(!registered.pending);
+        }
+
+        {
+            let mut registered = daemon.hotkeys.registered.lock();
+            registered.generation = 6;
+            registered.pending = true;
+        }
+        daemon.settle_hotkeys(6, vec![registration("studio", None)], Vec::new(), 0, false);
+        let registered = daemon.hotkeys.registered.lock();
+        assert!(!registered.retryable);
+        assert!(registered.registrations[0].global);
     }
 
     #[test]
@@ -1600,6 +1687,7 @@ mod tests {
             ],
             vec!["configuration issue".into()],
             1,
+            false,
         );
         let registered = daemon.hotkeys.registered.lock();
         assert!(!registered.pending);
@@ -1630,6 +1718,7 @@ mod tests {
             vec![noted.clone(), registration("b", Some("not bound"))],
             Vec::new(),
             0,
+            false,
         );
         let registered = daemon.hotkeys.registered.lock();
         assert_eq!(registered.registrations[0], noted);

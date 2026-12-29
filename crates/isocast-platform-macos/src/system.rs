@@ -215,6 +215,7 @@ fn probe_inner(source: &SourceKind, canvas: &Canvas) -> Result<Option<Probe>> {
         }
         SourceKind::Microphone(settings) => {
             let microphone = find_microphone(&settings.device)?;
+            crate::audio::check_screen_permission(&microphone)?;
             Some(Probe {
                 device: unsafe { microphone.localizedName() }.to_string(),
                 video: None,

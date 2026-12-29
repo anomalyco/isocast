@@ -269,8 +269,8 @@ impl Daemon {
             Ok("off") => false,
             Ok("on") => true,
             _ => {
-                std::env::var_os("ISOCAST_SOCKET").is_none()
-                    && std::env::var_os("ISOCAST_SETUP").is_none()
+                isocast_protocol::api::path_env("ISOCAST_SOCKET").is_none()
+                    && isocast_protocol::api::path_env("ISOCAST_SETUP").is_none()
             }
         };
         let failed = calibration.failed_this_build();

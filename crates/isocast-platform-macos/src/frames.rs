@@ -89,7 +89,7 @@ pub(crate) fn stall_consumer(target: &str) {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !isocast_diagnostics::developer()
-        || std::env::var_os("ISOCAST_SOCKET").is_none()
+        || isocast_protocol::api::path_env("ISOCAST_SOCKET").is_none()
         || std::env::var("ISOCAST_FRAME_STALL").ok().as_deref() != Some(target)
         || BEGAN.get_or_init(Instant::now).elapsed() < Duration::from_secs(2)
         || FIRED.swap(true, Ordering::AcqRel)

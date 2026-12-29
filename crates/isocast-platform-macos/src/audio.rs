@@ -60,6 +60,10 @@ use crate::writer::catch;
 /// 2-input device's own signal, or a larger interface's inputs 1 + 2
 /// (unless the source's `channels` picks inputs).
 const MAX_CHANNELS: u32 = 2;
+/// A muxed iPhone or iPad screen (a `device_screen` camera) lists no audio
+/// formats, but delivers stereo 48 kHz PCM when an audio output is attached.
+pub(crate) const DEVICE_SCREEN_CHANNELS: u32 = 2;
+pub(crate) const DEVICE_SCREEN_SAMPLE_RATE: f64 = 48_000.0;
 /// How long starting or stopping a stream may take.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -101,6 +105,27 @@ pub fn capture_microphone(
     autoreleasepool(|_| capture_microphone_inner(query, channels, sink))
 }
 
+/// An iPhone or iPad's sound comes from the same muxed device as its picture,
+/// which macOS only opens with Camera access.
+pub(crate) fn check_screen_permission(device: &AVCaptureDevice) -> Result<()> {
+    if crate::devices::is_device_screen(device)
+        && let Ok(perms) = crate::devices::permissions()
+        && !matches!(
+            perms.camera,
+            isocast_protocol::devices::Permission::Granted
+                | isocast_protocol::devices::Permission::Unknown
+        )
+    {
+        bail!(
+            "camera permission is {} (an iPhone or iPad's sound is captured with its camera \
+             access: run `isocast permissions --request camera` or allow Camera access in \
+             System Settings → Privacy & Security → Camera)",
+            perms.camera.label()
+        );
+    }
+    Ok(())
+}
+
 fn capture_microphone_inner(
     query: &str,
     channels: Option<&[u32]>,
@@ -123,6 +148,8 @@ fn capture_microphone_inner(
         );
     }
     let device = find_microphone(query)?;
+    let device_screen = crate::devices::is_device_screen(&device);
+    check_screen_permission(&device)?;
     let device_id = unsafe { device.uniqueID() }.to_string();
     let name = unsafe { device.localizedName() }.to_string();
     let format = microphone_format(&device, channels)?;
@@ -130,9 +157,14 @@ fn capture_microphone_inner(
 
     let input =
         unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(&device) }.map_err(|err| {
+            let permission = if device_screen {
+                "camera and microphone permission: System Settings → Privacy & Security → Camera \
+                 and Microphone"
+            } else {
+                "microphone permission: System Settings → Privacy & Security → Microphone"
+            };
             anyhow!(
-                "could not open {name:?}: {} (microphone permission: System Settings → \
-                 Privacy & Security → Microphone)",
+                "could not open {name:?}: {} ({permission})",
                 err.localizedDescription()
             )
         })?;
@@ -328,7 +360,7 @@ fn pick_channels(samples: &[f32], channels: usize, pick: &[usize]) -> Vec<f32> {
 
 /// The most input channels any of the device's formats has.
 fn device_channels(device: &AVCaptureDevice) -> u32 {
-    unsafe { device.formats() }
+    let most = unsafe { device.formats() }
         .iter()
         .filter_map(|format| {
             let description = unsafe { format.formatDescription() };
@@ -336,7 +368,22 @@ fn device_channels(device: &AVCaptureDevice) -> u32 {
             unsafe { asbd.as_ref() }.map(|asbd| asbd.mChannelsPerFrame)
         })
         .max()
-        .unwrap_or(1)
+        .unwrap_or(0);
+    default_channels(most, crate::devices::is_device_screen(device))
+}
+
+/// A device's input channels from the highest channel count among its audio
+/// formats (`0` when none has an audio format description). A muxed iPhone
+/// or iPad screen lists none and carries stereo sound; other devices
+/// without one keep the 1-input default.
+fn default_channels(most: u32, device_screen: bool) -> u32 {
+    if most > 0 {
+        most
+    } else if device_screen {
+        DEVICE_SCREEN_CHANNELS
+    } else {
+        1
+    }
 }
 
 pub(crate) fn pcm_settings(channels: u32) -> Retained<NSDictionary<NSString, AnyObject>> {
@@ -1286,6 +1333,17 @@ mod tests {
             pick_channels(&samples, 4, &[3, 0]),
             [3.0, 0.0, 13.0, 10.0, 23.0, 20.0]
         );
+    }
+
+    #[test]
+    fn device_screens_without_audio_formats_default_to_stereo() {
+        // Formats that report channels keep their count, screen or not.
+        assert_eq!(default_channels(1, false), 1);
+        assert_eq!(default_channels(2, false), 2);
+        assert_eq!(default_channels(2, true), 2);
+        // None reported: only a muxed device screen is stereo.
+        assert_eq!(default_channels(0, true), DEVICE_SCREEN_CHANNELS);
+        assert_eq!(default_channels(0, false), 1);
     }
 
     #[test]

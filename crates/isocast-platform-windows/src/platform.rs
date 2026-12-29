@@ -299,8 +299,8 @@ struct TakeGpu {
 
 #[cfg(debug_assertions)]
 fn test_socket() -> Option<PathBuf> {
-    let setup = PathBuf::from(std::env::var_os("ISOCAST_SETUP")?);
-    let socket = PathBuf::from(std::env::var_os("ISOCAST_SOCKET")?);
+    let setup = isocast_protocol::api::path_env("ISOCAST_SETUP")?;
+    let socket = isocast_protocol::api::path_env("ISOCAST_SOCKET")?;
     (setup.is_absolute() && socket == setup.with_file_name("d.sock")).then_some(socket)
 }
 
@@ -435,12 +435,11 @@ fn inject_idle_removal<G>(
     if !isocast_diagnostics::developer() || !matches!(mode.as_str(), "remove" | "leak") {
         return Ok(None);
     }
-    let Some(setup) = std::env::var_os("ISOCAST_SETUP").map(PathBuf::from) else {
+    let Some(setup) = isocast_protocol::api::path_env("ISOCAST_SETUP") else {
         return Ok(None);
     };
     if !setup.is_absolute()
-        || std::env::var_os("ISOCAST_SOCKET").map(PathBuf::from)
-            != Some(setup.with_file_name("d.sock"))
+        || isocast_protocol::api::path_env("ISOCAST_SOCKET") != Some(setup.with_file_name("d.sock"))
     {
         return Ok(None);
     }

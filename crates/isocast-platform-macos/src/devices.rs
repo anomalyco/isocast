@@ -608,15 +608,22 @@ fn match_device(
     devices: &[Retained<AVCaptureDevice>],
     query: &str,
 ) -> Option<Retained<AVCaptureDevice>> {
-    let lower = query.to_lowercase();
-    let named: Vec<(String, String)> = devices
+    match_name(&ids_and_names(devices), query).map(|i| devices[i].clone())
+}
+
+fn ids_and_names(devices: &[Retained<AVCaptureDevice>]) -> Vec<(String, String)> {
+    devices
         .iter()
         .map(|d| {
             let (id, name, ..) = identity(d);
             (id, name)
         })
-        .collect();
-    let index = named
+        .collect()
+}
+
+fn match_name(named: &[(String, String)], query: &str) -> Option<usize> {
+    let lower = query.to_lowercase();
+    named
         .iter()
         .position(|(id, name)| id == query || name == query)
         .or_else(|| {
@@ -631,8 +638,28 @@ fn match_device(
                 .filter(|(_, (_, name))| name.to_lowercase().contains(&lower))
                 .min_by_key(|(_, (_, name))| name.len())
                 .map(|(i, _)| i)
-        })?;
-    Some(devices[index].clone())
+        })
+}
+
+/// Which of `microphones` followed by `screens` `query` names. A screen is
+/// matched only by its id or whole name, and after every microphone, so
+/// "iPhone" stays the phone's microphone when its screen is connected too.
+fn match_microphone(
+    microphones: &[(String, String)],
+    screens: &[(String, String)],
+    query: &str,
+) -> Option<usize> {
+    let screen = |found: Option<usize>| found.map(|i| microphones.len() + i);
+    screen(screens.iter().position(|(id, _)| id == query))
+        .or_else(|| match_name(microphones, query))
+        .or_else(|| {
+            let lower = query.to_lowercase();
+            screen(
+                screens
+                    .iter()
+                    .position(|(_, name)| name.to_lowercase() == lower),
+            )
+        })
 }
 
 fn cameras() -> Result<Vec<Camera>> {
@@ -751,7 +778,17 @@ fn microphone_devices() -> Vec<Retained<AVCaptureDevice>> {
     .collect()
 }
 
-/// Find a microphone by "default", id, name, or part of a name.
+/// iPhone and iPad screens, whose muxed device carries sound with the
+/// picture.
+fn screen_devices() -> Vec<Retained<AVCaptureDevice>> {
+    camera_devices()
+        .into_iter()
+        .filter(|d| is_device_screen(d))
+        .collect()
+}
+
+/// Find a microphone by "default", id, name, or part of a name, or an iPhone
+/// or iPad screen by id or name.
 pub(crate) fn find_microphone(query: &str) -> Result<Retained<AVCaptureDevice>> {
     autoreleasepool(|_| find_microphone_inner(query))
 }
@@ -762,25 +799,46 @@ fn find_microphone_inner(query: &str) -> Result<Retained<AVCaptureDevice>> {
         return unsafe { AVCaptureDevice::defaultDeviceWithMediaType(audio) }
             .context("this Mac has no default microphone");
     }
-    let devices = microphone_devices();
-    match_device(&devices, query).ok_or_else(|| {
-        let names: Vec<String> = devices
-            .iter()
-            .map(|d| {
-                let (id, name, ..) = identity(d);
-                format!("{name:?} (id {id})")
-            })
-            .collect();
-        anyhow::anyhow!(
-            "no microphone matches {query:?}; valid: \"default\", {}",
-            names.join(", ")
-        )
-    })
+    // USB iPhone and iPad screens appear a moment after they are allowed, so
+    // a microphone lookup waits out the same initial window as `find_camera`;
+    // later lookups for a missing microphone fail immediately instead of
+    // stalling.
+    let deadline = allow_device_screens_at() + DEVICE_WAIT;
+    loop {
+        let found = autoreleasepool(|_| -> Result<Option<Retained<AVCaptureDevice>>> {
+            let mut devices = microphone_devices();
+            let screens = screen_devices();
+            let found = match_microphone(&ids_and_names(&devices), &ids_and_names(&screens), query);
+            devices.extend(screens);
+            if let Some(i) = found {
+                return Ok(Some(devices[i].clone()));
+            }
+            if Instant::now() >= deadline {
+                let names: Vec<String> = devices
+                    .iter()
+                    .map(|d| {
+                        let (id, name, ..) = identity(d);
+                        format!("{name:?} (id {id})")
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "no microphone matches {query:?}; valid: \"default\", {}",
+                    names.join(", ")
+                );
+            }
+            Ok(None)
+        })?;
+        if let Some(device) = found {
+            return Ok(device);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn microphones() -> Result<Vec<Microphone>> {
     let audio = unsafe { AVMediaTypeAudio };
-    let devices = microphone_devices();
+    let mut devices = microphone_devices();
+    devices.extend(screen_devices());
     let default_id = audio
         .and_then(|audio| unsafe { AVCaptureDevice::defaultDeviceWithMediaType(audio) })
         .map(|d| unsafe { d.uniqueID() }.to_string());
@@ -801,6 +859,14 @@ fn microphones() -> Result<Vec<Microphone>> {
                 }
             }
             sample_rates.sort_by(f64::total_cmp);
+            // A muxed device (iPhone or iPad screen) has no audio formats
+            // listed: it delivers stereo 48 kHz PCM when asked.
+            if is_device_screen(device) && channels == 0 {
+                channels = crate::audio::DEVICE_SCREEN_CHANNELS;
+                if sample_rates.is_empty() {
+                    sample_rates.push(crate::audio::DEVICE_SCREEN_SAMPLE_RATE);
+                }
+            }
             let (id, name, model, manufacturer) = identity(device);
             let channel_names = crate::output::input_channel_names(&id);
             // The inputs it has now (what `channels` is checked against),
@@ -852,6 +918,8 @@ pub(crate) fn camera_identities() -> Vec<isocast_engine::DeviceIdentity> {
     })
 }
 
+/// Without iPhone and iPad screens: the engine matches part of a name against
+/// these, and `find_microphone` matches screens more strictly.
 pub(crate) fn microphone_identities() -> Vec<isocast_engine::DeviceIdentity> {
     autoreleasepool(|_| {
         microphone_devices()
@@ -882,5 +950,29 @@ fn fourcc(code: u32) -> String {
         String::from_utf8_lossy(&bytes).into_owned()
     } else {
         format!("{code:#010x}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_microphone;
+
+    #[test]
+    fn a_device_screen_never_takes_a_microphones_place() {
+        let named = |id: &str, name: &str| (id.to_string(), name.to_string());
+        let mics = [
+            named("mac", "MacBook Mic"),
+            named("mic", "Ryan iPhone Microphone"),
+        ];
+        let screens = [named("screen", "Ryan iPhone")];
+        let find = |query| match_microphone(&mics, &screens, query);
+        assert_eq!(find("iPhone"), Some(1));
+        assert_eq!(find("Ryan iPhone"), Some(1));
+        assert_eq!(find("screen"), Some(2));
+        // Without the phone's microphone, only the screen's whole name is it.
+        let find = |query| match_microphone(&mics[..1], &screens, query);
+        assert_eq!(find("iPhone"), None);
+        assert_eq!(find("ryan iphone"), Some(1));
+        assert_eq!(find("screen"), Some(1));
     }
 }
