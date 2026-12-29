@@ -338,17 +338,17 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
             .find(|m| m.default)
             .map(|m| (m, "default".to_string())),
         Some(query) => {
-            let found =
-                find(&devices.microphones, query, |m| (&m.id, &m.name)).ok_or_else(|| {
-                    format!(
-                        "microphone {query:?} matches no microphone; microphones: {}, \
+            let found = devices.find_microphone(query).ok_or_else(|| {
+                format!(
+                    "microphone {query:?} matches no microphone; microphones: {}, \
                          \"default\" or \"none\"",
-                        list(devices.microphones.iter().map(|m| (&m.name, &m.id)))
-                    )
-                })?;
+                    list(devices.microphones.iter().map(|m| (&m.name, &m.id)))
+                )
+            })?;
             let names = devices.microphones.iter();
             let device = match names.filter(|m| m.name == found.name).count() {
-                1 => found.name.clone(),
+                // A screen's name could be found in its phone's microphone.
+                1 if !devices.is_device_screen(&found.id) => found.name.clone(),
                 _ => found.id.clone(),
             };
             Some((found, device))
@@ -889,6 +889,47 @@ mod tests {
         for words in others {
             assert!(!notes.contains(words), "{words:?} in {notes}");
         }
+    }
+
+    #[test]
+    fn a_device_screen_is_a_microphone_only_by_id_or_whole_name() {
+        let mut devices = devices(
+            vec![camera("Ryan iPhone", CameraKind::DeviceScreen, false)],
+            Permission::Granted,
+        );
+        let mic = |id: &str, name: &str| Microphone {
+            id: id.into(),
+            name: name.into(),
+            default: false,
+            ..devices.microphones[0].clone()
+        };
+        let screen = mic("id-Ryan iPhone", "Ryan iPhone");
+        let voice = mic("M2", "Ryan iPhone Microphone");
+        devices.microphones = vec![voice, screen.clone()];
+        let found = |d: &Devices, query: &str| d.find_microphone(query).map(|m| m.id.clone());
+        assert_eq!(found(&devices, "iPhone").as_deref(), Some("M2"));
+        assert_eq!(found(&devices, "Ryan iPhone").as_deref(), Some("M2"));
+        assert_eq!(found(&devices, &screen.id), Some(screen.id.clone()));
+        let saved = |query: &str| {
+            let options = InitOptions {
+                microphone: Some(query.into()),
+                ..InitOptions::default()
+            };
+            let made = init(&devices, &options).unwrap();
+            let sources = made.setup.sources.iter();
+            sources
+                .filter_map(|s| match &s.kind {
+                    SourceKind::Microphone(mic) => Some(mic.device.clone()),
+                    _ => None,
+                })
+                .next()
+        };
+        assert_eq!(saved("iPhone").as_deref(), Some("Ryan iPhone Microphone"));
+        assert_eq!(saved(&screen.id), Some(screen.id.clone()));
+        devices.microphones = vec![screen.clone()];
+        assert_eq!(found(&devices, "iPhone"), None);
+        assert_eq!(found(&devices, "Ryan iPhone"), Some(screen.id));
+        assert!(devices.voice_microphones().next().is_none());
     }
 
     #[test]

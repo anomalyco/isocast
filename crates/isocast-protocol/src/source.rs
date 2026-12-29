@@ -306,6 +306,8 @@ impl Kind for CameraSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MicrophoneSource {
     /// "default", or an id, name or part of a name from `isocast devices`.
+    /// An iPhone or iPad connected over USB (its screen's sound) goes by its
+    /// id or whole name.
     #[serde(default = "default")]
     pub device: String,
     /// Remembered display name of the microphone, used as a fallback if its

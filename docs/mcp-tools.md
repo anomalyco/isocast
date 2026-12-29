@@ -484,7 +484,7 @@ The scene collections (scenes, sources, transitions and the canvas size) and pro
 
 ## list_devices
 
-Displays, windows, cameras (capture cards, Continuity Camera, iPhone screens over USB), microphones with their ids and formats, audio outputs (for audio.monitoring_device), and the screen/camera/microphone permissions.
+Displays, windows, cameras (capture cards, Continuity Camera, iPhone screens over USB), microphones (and the sound of those screens) with their ids and formats, audio outputs (for audio.monitoring_device), and the screen/camera/microphone permissions.
 
 ## list_encoder_options
 
