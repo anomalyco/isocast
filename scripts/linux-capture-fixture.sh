@@ -247,6 +247,8 @@ dmabuf() (
     wait_for 10 'DMA-BUF source node' grep -Eq '^[0-9]+$' "$dir/dmabuf-node"
     ISOCAST_DMABUF_NODE="$(cat "$dir/dmabuf-node")" cargo test --release --locked \
         -p isocast-platform-linux --lib linear_dmabuf_only_pixels -- --ignored --nocapture
+    cargo test --release --locked \
+        -p isocast-platform-linux --lib dmabuf_offer_with_memfd_only_buffers_retries_shm -- --ignored --nocapture
 )
 
 case "${1:-}" in
