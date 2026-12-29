@@ -162,6 +162,7 @@ pub(super) fn linux_checks(s: &mut App) {
         if !current(s, run) { return; }
         let a = &mut s.wizard.access;
         a.hints.clear();
+        a.x11 = false;
         #[cfg(target_os = "linux")]
         { a.offer_codec = false; }
         let Ok(report) = reply.map_err(|e| e.message)
@@ -464,4 +465,30 @@ pub(super) fn view(s: &App, from: From) -> (El, El) {
         )),
     };
     (body, footer)
+}
+
+#[test]
+fn failed_refresh_clears_previous_x11_picker_guidance() {
+    use serde_json::json;
+    let mut desk = crate::desk::Desk::new();
+    desk.calls.clear();
+    desk.rt.update(|s, _| {
+        go(s, Page::Welcome);
+        linux_checks(s);
+    });
+    desk.settle();
+    let (id, _) = desk.asks("doctor");
+    desk.answer(
+        id,
+        json!({
+            "machine": {"chip":"test","memory_gb":8,"cores":4,"os":"Linux","hardware_encoders":[]},
+            "checks":[{"name":"ScreenCast portal","status":"ok","detail":"X11 capture"}]
+        }),
+    );
+    assert!(desk.rt.state.wizard.access.x11);
+    desk.rt.update(|s, _| linux_checks(s));
+    desk.settle();
+    let (id, _) = desk.asks("doctor");
+    desk.refuse(id, -1, "unavailable");
+    assert!(!desk.rt.state.wizard.access.x11);
 }

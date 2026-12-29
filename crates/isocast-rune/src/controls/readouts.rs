@@ -531,28 +531,63 @@ fn folder(s: &App) -> String {
     format!("{path} · {n} ISO file{}", if n == 1 { "" } else { "s" })
 }
 
-fn summary(s: &App) -> (String, bool) {
+/// One part of the status message. A destination keeps its path separate so a
+/// long folder shrinks in the middle instead of hiding the leaf or what follows.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    Text(String),
+    Destination { lead: &'static str, path: String },
+}
+
+impl Piece {
+    fn text(&self) -> String {
+        match self {
+            Piece::Text(text) => text.clone(),
+            Piece::Destination { lead, path } => format!("{lead} {path}"),
+        }
+    }
+}
+
+fn push_destination(s: &App, lead: &'static str, parts: &mut Vec<Piece>) {
+    let Some(setup) = s.session.setup.as_deref() else {
+        return;
+    };
+    parts.push(Piece::Destination {
+        lead,
+        path: setup.recording.folder.clone(),
+    });
+    let iso = &setup.recording.iso;
+    if iso.enabled && !iso.sources.is_empty() {
+        let n = iso.sources.len();
+        parts.push(Piece::Text(format!(
+            "{n} ISO file{}",
+            if n == 1 { "" } else { "s" }
+        )));
+    }
+}
+
+fn summary(s: &App) -> (Vec<Piece>, bool) {
     let session = &s.session;
     let status = session.status.as_ref();
     let mut warn = false;
     let mut parts = Vec::new();
     if !s.connected() {
-        return (session.link_error.clone(), true);
+        return (vec![Piece::Text(session.link_error.clone())], true);
     } else if session.finalizing() {
-        parts.push("Finishing recording files".to_string());
+        parts.push(Piece::Text("Finishing recording files".into()));
         if let Some(why) = pending(s).next() {
-            parts.push(why.to_owned());
+            parts.push(Piece::Text(why.to_owned()));
             warn = true;
         }
     } else if paused(s) {
-        parts.push(format!(
+        parts.push(Piece::Text(format!(
             "Recording paused · {} excluded",
             clock(live(s).map_or(0., |l| l.paused_seconds))
-        ));
+        )));
     } else if recording(s) {
-        parts.push(format!("Recording to {}", folder(s)));
+        push_destination(s, "Recording to", &mut parts);
     } else if starting(s) {
-        parts.push("Starting recording…".into());
+        parts.push(Piece::Text("Starting recording…".into()));
     }
     if let Some(x) = live_stream(s) {
         let n = all_streams(s)
@@ -567,24 +602,24 @@ fn summary(s: &App) -> (String, bool) {
             String::new()
         };
         if x.state == StreamState::Live {
-            parts.push(format!(
+            parts.push(Piece::Text(format!(
                 "Streaming{target} for {}",
                 clock(x.elapsed_seconds)
-            ));
+            )));
         }
         let outage = stream_totals(s).outage;
         if outage > 0 {
-            parts.push(format!(
+            parts.push(Piece::Text(format!(
                 "{} {} lost to outages",
                 count(outage),
                 plural(outage, "frame")
-            ));
+            )));
         }
     } else if stream_on(s) || (s.session.busy_stream && s.controls.starting_stream) {
-        parts.push("Connecting the stream…".into());
+        parts.push(Piece::Text("Connecting the stream…".into()));
     }
     if let Some((x, vod)) = live_on_twitch(s).find_map(|x| Some((x, x.vod_warning.as_ref()?))) {
-        parts.insert(0, format!("{} · {vod}", x.id));
+        parts.insert(0, Piece::Text(format!("{} · {vod}", x.id)));
         warn = true;
     }
     let issue = session
@@ -613,11 +648,11 @@ fn summary(s: &App) -> (String, bool) {
         };
         parts.insert(
             0,
-            if others {
+            Piece::Text(if others {
                 format!("{who} · {said}")
             } else {
                 said
-            },
+            }),
         );
         warn = true;
     }
@@ -633,44 +668,54 @@ fn summary(s: &App) -> (String, bool) {
             }
             many => format!("{} recording files ended early", many.len()),
         };
-        parts.insert(0, label);
+        parts.insert(0, Piece::Text(label));
         warn = true;
     }
     if let Some(cut) = status.and_then(|x| x.interrupted_streams.first()) {
         let at = chrono::DateTime::parse_from_rfc3339(&cut.cut_off_at)
             .map_or_else(|_| String::new(), |t| format!(" at {}", t.format("%H:%M")));
-        parts.insert(0, format!("The stream was cut off{at}. Start it again"));
+        parts.insert(
+            0,
+            Piece::Text(format!("The stream was cut off{at}. Start it again")),
+        );
         warn = true;
     }
     if let Some(cover) = crate::cover::line(s) {
-        parts.insert(0, cover);
+        parts.insert(0, Piece::Text(cover));
         warn = true;
     }
     if parts.is_empty() {
-        parts.push(if session.setup.is_some() {
-            format!("Records to {}", folder(s))
+        if session.setup.is_some() {
+            push_destination(s, "Records to", &mut parts);
         } else {
-            "No setup loaded".into()
-        });
+            parts.push(Piece::Text("No setup loaded".into()));
+        }
     }
     for (id, streams) in extra_streams(s) {
         if let Some(x) = streams.iter().find(|x| x.is_active()) {
-            parts.push(format!("{} · {}", session.canvas_label(id), health(x)));
+            parts.push(Piece::Text(format!(
+                "{} · {}",
+                session.canvas_label(id),
+                health(x)
+            )));
         }
     }
     if let Some(engine) = status.and_then(|x| x.engine.as_ref()) {
         for canvas in engine.canvases.iter().filter(|x| x.stopped.is_some()) {
             warn = true;
-            parts.push(format!("{} stopped", session.canvas_label(canvas.id)));
+            parts.push(Piece::Text(format!(
+                "{} stopped",
+                session.canvas_label(canvas.id)
+            )));
         }
     }
     if let Some(warning) = status.and_then(|x| x.load_warning.as_ref()) {
-        parts.push(warning.message.clone());
+        parts.push(Piece::Text(warning.message.clone()));
         warn = true;
     }
     if let Some(g) = status.and_then(|x| x.governor.as_ref()) {
         if let Some(e) = &g.error {
-            parts.push(e.clone());
+            parts.push(Piece::Text(e.clone()));
             warn = true;
         } else if g.enabled
             && (g.limited_by_pins
@@ -679,11 +724,45 @@ fn summary(s: &App) -> (String, bool) {
                 || g.vertical_percent < 100
                 || g.stream_bitrate_percent < 100)
         {
-            parts.push(format!("Automatic Quality · {}", g.reason));
+            parts.push(Piece::Text(format!("Automatic Quality · {}", g.reason)));
             warn |= g.limited_by_pins;
         }
     }
-    (parts.join(" · "), warn)
+    (parts, warn)
+}
+
+fn summary_view(parts: &[Piece], message: &str, warn: bool) -> El {
+    let ink = if warn { warning() } else { kit::dim() };
+    let mut line = row()
+        .key("status-summary")
+        .role("text")
+        .label(message)
+        .a11y_value(message)
+        .help(message)
+        .grow(1.)
+        .min_w(0.)
+        .clip_soft(0.)
+        .items_center();
+    for (i, piece) in parts.iter().enumerate() {
+        let sep = if i == 0 { "" } else { " · " };
+        match piece {
+            Piece::Text(text) => {
+                line.push_child(kit::muted(format!("{sep}{text}")).color(ink).a11y_hidden());
+            }
+            Piece::Destination { lead, path } => {
+                line.push_child(kit::muted(format!("{sep}{lead} ")).color(ink).a11y_hidden());
+                line.push_child(
+                    kit::muted(path)
+                        .key("status-summary-path")
+                        .color(ink)
+                        .truncate_middle()
+                        .shrink_by(20.)
+                        .a11y_hidden(),
+                );
+            }
+        }
+    }
+    line
 }
 
 fn badge(key: &str, label: &str, color: Color, action: fn(&mut App)) -> El {
@@ -791,15 +870,13 @@ pub fn status(s: &App) -> El {
             .help("OpenH264 needs attention"),
         );
     }
-    let (message, warn) = summary(s);
-    line.push_child(
-        kit::muted(&message)
-            .color(if warn { warning() } else { kit::dim() })
-            .grow(1.)
-            .min_w(0.)
-            .truncate()
-            .help(message),
-    );
+    let (parts, warn) = summary(s);
+    let message = parts
+        .iter()
+        .map(Piece::text)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    line.push_child(summary_view(&parts, &message, warn));
     let (drop_text, drop_help, drop_info): (String, &str, fn(&mut App)) =
         if rec_on && stream.is_some() && drops > 0 {
             (
@@ -908,10 +985,13 @@ fn issue(msg: impl Into<String>) -> El {
 
 fn path_row(path: &Path) -> El {
     let name = path.to_string_lossy().into_owned();
-    let mut item = row()
-        .items_center()
-        .gap(6.)
-        .child(kit::muted(&name).grow(1.).min_w(0.).truncate().help(&name));
+    let mut item = row().items_center().gap(6.).child(
+        kit::muted(&name)
+            .grow(1.)
+            .min_w(0.)
+            .truncate_middle()
+            .help(&name),
+    );
     if engine::is_local() {
         let path = path.to_path_buf();
         item.push_child(

@@ -37,18 +37,38 @@ fn unsupported(what: &str) -> anyhow::Error {
     anyhow::anyhow!("{what}: not supported by the Linux backend")
 }
 
-/// A screen or window as `probe` reports it: the size the portal last
-/// shared it at, if it was shared before.
-fn screen_probe(device: String, target: ScreenTarget<'_>, canvas: &Canvas) -> Probe {
-    Probe {
+/// A screen or window as `probe` reports it: the size of a live share or
+/// remembered grant; without either, it still needs `screen_pick`.
+fn screen_probe(
+    device: String,
+    target: ScreenTarget<'_>,
+    cursor: bool,
+    canvas: &Canvas,
+) -> Result<Probe> {
+    screen_probe_choice(device, portal::selection(&target, cursor)?, canvas)
+}
+
+fn screen_probe_choice(
+    device: String,
+    choice: portal::ScreenChoice,
+    canvas: &Canvas,
+) -> Result<Probe> {
+    let (width, height) = match choice {
+        portal::ScreenChoice::Live { width, height }
+        | portal::ScreenChoice::Remembered { width, height } => (width, height),
+        portal::ScreenChoice::NeedsPick(what) => {
+            return Err(isocast_engine::NotChosen { what }.into());
+        }
+    };
+    Ok(Probe {
         device,
-        video: portal::saved_size(&target).map(|(width, height)| CaptureFormat {
-            width,
-            height,
+        video: (width > 0 && height > 0).then(|| CaptureFormat {
+            width: crate::pipewire_video::even(width),
+            height: crate::pipewire_video::even(height),
             fps: canvas.fps,
         }),
         channels: None,
-    }
+    })
 }
 
 impl Platform for LinuxPlatform {
@@ -332,24 +352,28 @@ impl Platform for LinuxPlatform {
                 canvas,
             )
             .map(Some),
-            SourceKind::Display(display) => Ok(Some(screen_probe(
+            SourceKind::Display(display) => screen_probe(
                 display.display.clone(),
                 ScreenTarget::Display {
                     display: &display.display,
                     source: id,
                     hidden: &[],
                 },
+                display.cursor,
                 canvas,
-            ))),
-            SourceKind::Window(window) => Ok(Some(screen_probe(
+            )
+            .map(Some),
+            SourceKind::Window(window) => screen_probe(
                 window.app.clone(),
                 ScreenTarget::Window {
                     app: &window.app,
                     title: window.title.as_deref(),
                     source: id,
                 },
+                window.cursor,
                 canvas,
-            ))),
+            )
+            .map(Some),
             SourceKind::Microphone(mic) => {
                 let devices = pipewire_audio::microphones()?;
                 let device = if matches!(mic.device.as_str(), "default" | "main") {
@@ -635,5 +659,87 @@ impl Platform for LinuxPlatform {
     }
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool> {
         isocast_platform_credentials::delete_secret(service, account)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_probes_require_a_live_or_remembered_selection() {
+        let canvas = Canvas {
+            width: 1280,
+            height: 720,
+            fps: 30,
+        };
+        for (what, choice) in [
+            ("screen", portal::ScreenChoice::NeedsPick("screen")),
+            ("window", portal::ScreenChoice::NeedsPick("window")),
+        ] {
+            let err = screen_probe_choice("main".into(), choice, &canvas).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<isocast_engine::NotChosen>()
+                    .unwrap()
+                    .what,
+                what
+            );
+        }
+        let remembered = screen_probe_choice(
+            "main".into(),
+            portal::ScreenChoice::Remembered {
+                width: 1920,
+                height: 1080,
+            },
+            &canvas,
+        )
+        .unwrap();
+        assert_eq!(remembered.device, "main");
+        assert_eq!(
+            remembered.video,
+            Some(CaptureFormat {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            })
+        );
+        let live = screen_probe_choice(
+            "terminal".into(),
+            portal::ScreenChoice::Live {
+                width: 801,
+                height: 601,
+            },
+            &canvas,
+        )
+        .unwrap();
+        assert_eq!(
+            live.video,
+            Some(CaptureFormat {
+                width: 800,
+                height: 600,
+                fps: 30,
+            })
+        );
+        let unknown_size = screen_probe_choice(
+            "main".into(),
+            portal::ScreenChoice::Live {
+                width: 0,
+                height: 0,
+            },
+            &canvas,
+        )
+        .unwrap();
+        assert_eq!(unknown_size.video, None);
+        assert_eq!(unknown_size.channels, None);
+        let remembered_unknown = screen_probe_choice(
+            "main".into(),
+            portal::ScreenChoice::Remembered {
+                width: 0,
+                height: 0,
+            },
+            &canvas,
+        )
+        .unwrap();
+        assert_eq!(remembered_unknown.video, None);
     }
 }

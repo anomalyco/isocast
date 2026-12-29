@@ -7,7 +7,7 @@ use isocast_protocol::devices::{Permission, PermissionKind};
 use isocast_protocol::{Codec, FilterKind, Setup, SourceKind, TransitionKind};
 
 use crate::record::{any_recording, expand_home, interrupted_note, interrupted_sessions};
-use crate::{AudioTrackSpec, Platform, VideoTrackSpec, WriterSpec, space};
+use crate::{AudioTrackSpec, NotChosen, Platform, VideoTrackSpec, WriterSpec, space};
 
 /// Recording time a disk should hold before it gets a warning.
 const COMFORTABLE_HOURS: f64 = 1.0;
@@ -301,8 +301,10 @@ pub fn doctor_writing<P: Platform>(
     }
     let mut checked: Vec<&str> = Vec::new();
     let mut formats: Vec<Delivers> = Vec::new();
-    let camera_ids = platform.camera_identities().ok();
-    let mic_ids = platform.microphone_identities().ok();
+    // Device discovery may open a registry connection. Only enumerate the
+    // classes used by the checked outputs, once per class even on failure.
+    let camera_ids = std::cell::LazyCell::new(|| platform.camera_identities().ok());
+    let mic_ids = std::cell::LazyCell::new(|| platform.microphone_identities().ok());
     let mut device_claims = crate::device_match::DeviceClaims::default();
     for (id, required) in needed
         .iter()
@@ -339,7 +341,7 @@ pub fn doctor_writing<P: Platform>(
             _ => continue,
         }
         let resolved: anyhow::Result<(Option<SourceKind>, Option<String>)> = match &source.kind {
-            SourceKind::Camera(cam) => match &camera_ids {
+            SourceKind::Camera(cam) => match &*camera_ids {
                 Some(candidates) => crate::device_match::resolve(
                     crate::device_match::DeviceKind::Camera,
                     &source.id,
@@ -369,7 +371,7 @@ pub fn doctor_writing<P: Platform>(
                 }),
                 None => Ok((None, None)),
             },
-            SourceKind::Microphone(mic) => match &mic_ids {
+            SourceKind::Microphone(mic) => match &*mic_ids {
                 Some(candidates) => crate::device_match::resolve(
                     crate::device_match::DeviceKind::Microphone,
                     &source.id,
@@ -467,6 +469,25 @@ pub fn doctor_writing<P: Platform>(
                 }
             }
             Ok((None, _)) => {}
+            Err(err) if err.is::<NotChosen>() => {
+                let what = err
+                    .downcast_ref::<NotChosen>()
+                    .map_or("screen or window", |not_chosen| not_chosen.what);
+                let (status, more) = match required {
+                    true => (
+                        CheckStatus::Problem,
+                        "; the recording needs it, so it won't start",
+                    ),
+                    false => (
+                        CheckStatus::Warning,
+                        "; the program shows nothing in its place",
+                    ),
+                };
+                let fix = format!(
+                    "choose a {what} with `isocast screen pick {id}` (method `screen_pick`)"
+                );
+                checks.push(check(&name, status, format!("{err:#}{more}"), Some(&fix)));
+            }
             Err(err) if display_asleep(platform, &source.kind) => {
                 let (status, more) = match required {
                     true => (

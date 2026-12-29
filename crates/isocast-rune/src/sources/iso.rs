@@ -288,3 +288,25 @@ pub(super) fn form(s: &App) -> El {
         kit::primary("source:iso:done", "Done", App::close_dialog),
     )
 }
+
+#[test]
+fn start_waits_for_iso_capacity_and_edit_but_stop_stays_available() {
+    let mut desk = crate::desk::Desk::new();
+    desk.calls.clear();
+    assert!(desk.enabled("controls-record"));
+    desk.rt.update(|s, _| toggle(s, "brb-art"));
+    desk.settle();
+    let (request, _) = desk.asks("estimate_capacity");
+    assert!(!desk.enabled("controls-record"));
+    desk.rt.update(|s, _| crate::controls::record(s));
+    desk.settle();
+    assert!(desk.calls.is_empty());
+    desk.refuse(request, RpcError::UNSUPPORTED, "unsupported");
+    assert!(desk.rt.state.session.editing());
+    assert!(!desk.enabled("controls-record"));
+    desk.rt.update(|s, _| {
+        s.session.status.as_mut().unwrap().state = isocast_protocol::api::EngineState::Recording;
+    });
+    desk.settle();
+    assert!(desk.enabled("controls-record"));
+}

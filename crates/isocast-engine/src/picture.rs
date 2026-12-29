@@ -337,7 +337,7 @@ fn debug_picture_hold() {
     static HOLD: OnceLock<Option<PathBuf>> = OnceLock::new();
     let Some(flag) = HOLD
         .get_or_init(|| {
-            std::env::var_os("ISOCAST_SOCKET")?;
+            isocast_protocol::api::path_env("ISOCAST_SOCKET")?;
             std::env::var_os("ISOCAST_DEBUG_PICTURE_HOLD")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)

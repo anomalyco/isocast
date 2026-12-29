@@ -76,7 +76,40 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-pub type OnRegistered = Box<dyn FnOnce(Vec<Registration>) + Send>;
+/// The result of one registration attempt: what each binding got, and whether
+/// an explicit identical resubmission may try again. Only transport/timeout
+/// failures are retryable; a declined or ended dialog and a completed
+/// (successful or partial) binding are not, so resubmitting the same chords
+/// never stacks prompts or replaces a live session.
+pub struct RegisteredShortcuts {
+    pub registrations: Vec<Registration>,
+    pub retryable: bool,
+}
+
+impl RegisteredShortcuts {
+    fn completed(registrations: Vec<Registration>) -> Self {
+        Self {
+            registrations,
+            retryable: false,
+        }
+    }
+
+    fn transient(keys: &[Key], error: &anyhow::Error) -> Self {
+        Self {
+            registrations: unavailable(keys, error),
+            retryable: true,
+        }
+    }
+
+    fn dialog(keys: &[Key], dialog: Dialog) -> Self {
+        Self {
+            registrations: focused(keys, dialog.warning()),
+            retryable: false,
+        }
+    }
+}
+
+pub type OnRegistered = Box<dyn FnOnce(RegisteredShortcuts) + Send>;
 
 /// Dropping it stops the listener, which drops the session's connection, so
 /// the portal ends the session even if it was never closed.
@@ -286,7 +319,7 @@ impl LinuxHotkeys {
     pub fn replace(&self, keys: Vec<Key>, generation: u64, on_key: OnKey, done: OnRegistered) {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
-            Err(error) => return done(unavailable(&keys, &error)),
+            Err(error) => return done(RegisteredShortcuts::transient(&keys, &error)),
         };
         let mut state = lock(&self.state);
         state.turn += 1;
@@ -306,7 +339,7 @@ impl LinuxHotkeys {
                 return;
             }
             if keys.is_empty() {
-                return done(Vec::new());
+                return done(RegisteredShortcuts::completed(Vec::new()));
             }
             let shortcuts: Vec<NewShortcut> = keys
                 .iter()
@@ -343,7 +376,9 @@ impl LinuxHotkeys {
                         }
                     };
                     match install {
-                        Install::Ok => registrations(keys, &assigned),
+                        Install::Ok => {
+                            RegisteredShortcuts::completed(registrations(keys, &assigned))
+                        }
                         Install::Replaced(running) => {
                             running.close().await;
                             return;
@@ -353,7 +388,7 @@ impl LinuxHotkeys {
                             if lock(&shared).turn != turn {
                                 return;
                             }
-                            unavailable(
+                            RegisteredShortcuts::transient(
                                 &keys,
                                 &anyhow::anyhow!("portal closed the shortcut session"),
                             )
@@ -366,8 +401,8 @@ impl LinuxHotkeys {
                         return;
                     }
                     match error.downcast_ref::<Dialog>() {
-                        Some(dialog) => focused(&keys, dialog.warning()),
-                        None => unavailable(&keys, &error),
+                        Some(dialog) => RegisteredShortcuts::dialog(&keys, *dialog),
+                        None => RegisteredShortcuts::transient(&keys, &error),
                     }
                 }
             };
@@ -781,6 +816,55 @@ mod tests {
                 .iter()
                 .all(|r| !r.global && r.warning.as_deref() == Some(WAITING))
         );
+    }
+
+    #[test]
+    fn only_transient_registration_failures_are_retryable() {
+        let keys = vec![key("a"), key("b")];
+        let transient = RegisteredShortcuts::transient(&keys, &anyhow::anyhow!("timed out"));
+        assert!(transient.retryable);
+        assert!(
+            transient
+                .registrations
+                .iter()
+                .all(|registration| !registration.global)
+        );
+
+        for dialog in [Dialog::Declined, Dialog::Ended] {
+            let refused = RegisteredShortcuts::dialog(&keys, dialog);
+            assert!(!refused.retryable, "{dialog}");
+            assert!(
+                refused
+                    .registrations
+                    .iter()
+                    .all(|registration| !registration.global)
+            );
+        }
+
+        let complete = RegisteredShortcuts::completed(registrations(
+            keys.clone(),
+            &[
+                ("a".into(), "Ctrl+F13".into()),
+                ("b".into(), "Ctrl+F14".into()),
+            ],
+        ));
+        assert!(!complete.retryable);
+        assert!(
+            complete
+                .registrations
+                .iter()
+                .all(|registration| registration.global)
+        );
+
+        // A desktop that assigned only some shortcuts answered normally; an
+        // identical resubmission must not replace it or prompt again.
+        let partial =
+            RegisteredShortcuts::completed(registrations(keys, &[("a".into(), "Ctrl+F13".into())]));
+        assert!(!partial.retryable);
+        assert!(partial.registrations[0].global);
+        assert!(!partial.registrations[1].global);
+
+        assert!(!RegisteredShortcuts::completed(Vec::new()).retryable);
     }
 
     #[test]

@@ -54,6 +54,15 @@ struct Saved {
     height: u32,
 }
 
+impl Saved {
+    /// Whether this saved choice can reopen silently with its portal restore
+    /// token in the current session. X11 picks are live-only, but keep any
+    /// earlier portal grant for a portal session.
+    fn remembered(&self, x11: bool) -> bool {
+        self.token.is_some() && !(self.x11 && x11)
+    }
+}
+
 /// Identifies one saved portal grant so an older share closing cannot erase a
 /// newer pick's restore token under the same key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +350,69 @@ fn portal_runtime() -> Result<&'static PortalRuntime> {
         .map_err(|error| anyhow::anyhow!("portal runtime: {error}"))
 }
 
+/// A screen or window choice that is live right now: waiting in `HANDOFF`
+/// for its source, or backing a running capture. Portals without persistent
+/// grants and X11 picks keep no restore token, but can start while the live
+/// share exists.
+struct LiveChoice {
+    key: String,
+    cursor: bool,
+    x11: bool,
+    width: u32,
+    height: u32,
+    closed: Option<Arc<AtomicBool>>,
+}
+
+static LIVE: Mutex<Vec<Arc<LiveChoice>>> = Mutex::new(Vec::new());
+
+/// Keeps a live share counted until it drops, whether it is waiting in
+/// `HANDOFF` or inside a running capture.
+pub(super) struct LiveGuard(Arc<LiveChoice>);
+
+impl LiveGuard {
+    fn new(
+        key: String,
+        cursor: bool,
+        x11: bool,
+        width: u32,
+        height: u32,
+        closed: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let choice = Arc::new(LiveChoice {
+            key,
+            cursor,
+            x11,
+            width,
+            height,
+            closed,
+        });
+        LIVE.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(choice.clone());
+        Self(choice)
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|choice| !Arc::ptr_eq(choice, &self.0));
+    }
+}
+
+/// How a screen or window source can start now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenChoice {
+    /// A live share (a `screen_pick` handoff or a running capture) can be
+    /// used without another dialog.
+    Live { width: u32, height: u32 },
+    /// A saved portal restore token can reopen the last choice.
+    Remembered { width: u32, height: u32 },
+    /// Nothing is chosen: the source waits for `screen_pick`.
+    NeedsPick(&'static str),
+}
+
 /// One open portal share: its PipeWire remote and what was chosen, and
 /// the task on [`portal_runtime`] that keeps its session open until the
 /// share is dropped or the portal closes it.
@@ -358,6 +430,7 @@ struct Share {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: Option<mpsc::Receiver<()>>,
     runtime_thread: Option<ThreadId>,
+    _live: LiveGuard,
 }
 
 impl Drop for Share {
@@ -549,18 +622,50 @@ fn check_shared(kind: Kind, shared: Option<SourceType>, asked: Asked) -> Result<
     }
 }
 
-/// The size `target` records at, from the size the portal last gave it,
-/// if it was shared before.
-pub fn saved_size(target: &ScreenTarget<'_>) -> Option<(u32, u32)> {
-    let (key, _) = target_key(target).ok()?;
-    let _lock = SETTINGS_LOCK.lock();
-    let saved = load(&settings()).ok()?.remove(&key)?;
-    (saved.width > 0 && saved.height > 0).then(|| {
-        (
-            pipewire_video::even(saved.width),
-            pipewire_video::even(saved.height),
-        )
-    })
+/// Whether `target` has a live share or a remembered portal grant it can
+/// start from, or still needs `screen_pick`.
+pub fn selection(target: &ScreenTarget<'_>, cursor: bool) -> Result<ScreenChoice> {
+    selection_at(&settings(), target, cursor, x11_session())
+}
+
+fn selection_at(
+    path: &Path,
+    target: &ScreenTarget<'_>,
+    cursor: bool,
+    x11: bool,
+) -> Result<ScreenChoice> {
+    let (key, kind) = target_key(target)?;
+    let live = {
+        let choices = LIVE.lock().unwrap_or_else(|error| error.into_inner());
+        choices.iter().find_map(|choice| {
+            (choice.key == key
+                && choice.cursor == cursor
+                && (!choice.x11 || x11)
+                && choice
+                    .closed
+                    .as_ref()
+                    .is_none_or(|closed| !closed.load(Ordering::Acquire)))
+            .then_some((choice.width, choice.height))
+        })
+    };
+    if let Some((width, height)) = live {
+        return Ok(ScreenChoice::Live { width, height });
+    }
+    let saved = {
+        let _lock = SETTINGS_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
+        load(path)?.remove(&key)
+    };
+    if let Some(saved) = saved
+        && saved.remembered(x11)
+    {
+        return Ok(ScreenChoice::Remembered {
+            width: saved.width,
+            height: saved.height,
+        });
+    }
+    Ok(ScreenChoice::NeedsPick(kind.noun()))
 }
 
 type Session = ashpd::desktop::Session<Screencast>;
@@ -697,8 +802,7 @@ async fn begin_dialog(
         Asked::Start => {
             let saved = all
                 .remove(key)
-                .filter(|saved| !saved.x11 || !x11_session())
-                .filter(|saved| saved.token.is_some())
+                .filter(|saved| saved.remembered(x11_session()))
                 .ok_or(NotChosen { what: kind.noun() })?;
             Some(Grant {
                 generation: saved.generation,
@@ -739,6 +843,7 @@ fn open(key: String, kind: Kind, asked: Asked, cursor: bool) -> Result<Share> {
     let (send, receive) = mpsc::sync_channel(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let live_key = key.clone();
     let task = runtime.handle.spawn(async move {
         let _done = done_tx;
         let result: Result<()> = async {
@@ -864,6 +969,14 @@ fn open(key: String, kind: Kind, asked: Asked, cursor: bool) -> Result<Share> {
             });
         }
     };
+    let live = LiveGuard::new(
+        live_key,
+        cursor,
+        false,
+        selected.width,
+        selected.height,
+        Some(closed.clone()),
+    );
     Ok(Share {
         remote: Some(remote),
         selected,
@@ -874,6 +987,7 @@ fn open(key: String, kind: Kind, asked: Asked, cursor: bool) -> Result<Share> {
         stop: Some(stop),
         done: Some(done_rx),
         runtime_thread: Some(runtime.thread_id),
+        _live: live,
     })
 }
 
@@ -961,7 +1075,7 @@ pub fn pick(target: &ScreenTarget<'_>, cursor: bool) -> Result<PickedScreen> {
                 .try_lock()
                 .context("another sharing dialog is open")?;
             let why = format!("{e:#}");
-            let share = x11::Share::pick(kind == Kind::Window, cursor, why.clone())
+            let mut share = x11::Share::pick(kind == Kind::Window, cursor, why.clone())
                 .with_context(|| format!("ScreenCast unavailable ({why}); X11 picker"))?;
             let (width, height) = share.size();
             save(
@@ -974,6 +1088,14 @@ pub fn pick(target: &ScreenTarget<'_>, cursor: bool) -> Result<PickedScreen> {
                     height,
                 },
             )?;
+            share.track(LiveGuard::new(
+                key.clone(),
+                cursor,
+                true,
+                width,
+                height,
+                None,
+            ));
             (
                 Choice::X11(share),
                 PickedScreen {
@@ -1250,6 +1372,138 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selection_tells_live_shares_remembered_grants_and_needs_pick() {
+        let path = saved_choices();
+        write(&path, &BTreeMap::new()).unwrap();
+        let screen = display("main");
+        let window = window("terminal");
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        assert_eq!(
+            selection_at(&path, &window, false, false).unwrap(),
+            ScreenChoice::NeedsPick("window")
+        );
+
+        // A saved size without a restore token (an X11 pick or a portal that
+        // did not persist) is not a remembered grant.
+        save_at(
+            &path,
+            "main",
+            Saved {
+                token: None,
+                x11: true,
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        assert_eq!(
+            selection_at(&path, &screen, true, true).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+
+        // A restore token remembers the choice without a live share.
+        save_at(
+            &path,
+            "main",
+            Saved {
+                token: Some("token".into()),
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::Remembered {
+                width: 1920,
+                height: 1080,
+            }
+        );
+        assert_eq!(
+            selection_at(&path, &screen, true, true).unwrap(),
+            ScreenChoice::Remembered {
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        // An X11 saved flag is only usable by a portal session, like
+        // Asked::Start.
+        save_at(
+            &path,
+            "main",
+            Saved {
+                token: Some("token".into()),
+                x11: true,
+                width: 800,
+                height: 600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selection_at(&path, &screen, true, true).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::Remembered {
+                width: 800,
+                height: 600,
+            }
+        );
+
+        // A live portal share works without any saved grant, for its cursor
+        // setting only, and stops counting when closed or dropped.
+        write(&path, &BTreeMap::new()).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let live = LiveGuard::new("main".into(), true, false, 1280, 720, Some(closed.clone()));
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::Live {
+                width: 1280,
+                height: 720,
+            }
+        );
+        assert_eq!(
+            selection_at(&path, &screen, false, false).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        closed.store(true, Ordering::Release);
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        drop(live);
+
+        // A live X11 share only counts in an X11 session.
+        let live = LiveGuard::new("main".into(), true, true, 801, 601, None);
+        assert_eq!(
+            selection_at(&path, &screen, true, false).unwrap(),
+            ScreenChoice::NeedsPick("screen")
+        );
+        assert_eq!(
+            selection_at(&path, &screen, true, true).unwrap(),
+            ScreenChoice::Live {
+                width: 801,
+                height: 601,
+            }
+        );
+        drop(live);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     fn saved_choices() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "isocast-portal-{}-{}",
@@ -1355,6 +1609,7 @@ mod tests {
                 stop: None,
                 done: None,
                 runtime_thread: None,
+                _live: LiveGuard::new("test".into(), false, false, 0, 0, None),
             })
         };
         {

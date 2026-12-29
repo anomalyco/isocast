@@ -73,8 +73,8 @@ struct Writer {
 }
 
 pub(crate) fn isolated() -> bool {
-    std::env::var_os("ISOCAST_SOCKET").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ISOCAST_LOG_DIR").is_some_and(|v| !v.is_empty())
+    isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some()
+        || isocast_protocol::api::path_env("ISOCAST_LOG_DIR").is_some()
 }
 
 pub(crate) fn resolve_logs_folder(
@@ -83,11 +83,11 @@ pub(crate) fn resolve_logs_folder(
 ) -> PathBuf {
     // `ISOCAST_SOCKET` takes precedence because isolated-engine harnesses
     // (including `scripts/e2e.py`) set both and read `<socket>.logs`.
-    if let Some(socket) = socket.filter(|v| !v.is_empty()) {
-        return PathBuf::from(socket).with_extension("logs");
+    if let Some(socket) = isocast_protocol::api::path_env_value(socket) {
+        return socket.with_extension("logs");
     }
-    if let Some(dir) = log_dir.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+    if let Some(dir) = isocast_protocol::api::path_env_value(log_dir) {
+        return dir;
     }
     let home = isocast_protocol::api::home_folder();
     if cfg!(target_os = "macos") {
@@ -841,7 +841,7 @@ fn budget_write_delay(component: &str, message: &str) {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !developer()
-        || std::env::var_os("ISOCAST_SOCKET").is_none()
+        || isocast_protocol::api::path_env("ISOCAST_SOCKET").is_none()
         || component != "isocast_platform_macos::frames"
         || !message.starts_with("frame budget")
     {

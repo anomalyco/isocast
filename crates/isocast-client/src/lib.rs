@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use isocast_protocol::api::{
     Event, FrameStream, FramesParams, Live, Method, Notification, Request, Response, RpcError,
-    WatchParams, lock_path, socket_path,
+    WatchParams, lock_path, path_env, socket_path,
 };
 use isocast_protocol::hello::{BuildIdentity, Hello};
 use serde::Serialize;
@@ -268,6 +268,7 @@ fn local_handoff(
 mod handoff_tests {
     use super::*;
     use isocast_protocol::hello::Provenance;
+    use std::process::Command;
 
     #[cfg(unix)]
     #[test]
@@ -281,6 +282,59 @@ mod handoff_tests {
         hang_up.now();
         assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(true));
         drop(hanging);
+    }
+
+    #[test]
+    fn empty_daemon_override_counts_as_unset_in_a_fresh_process() {
+        let exe = std::env::current_exe().unwrap();
+        let probe = |mode: &str, daemon: Option<&str>| {
+            let mut command = Command::new(&exe);
+            command
+                .arg("--exact")
+                .arg("handoff_tests::daemon_override_child")
+                .arg("--nocapture")
+                .env_clear()
+                .env("ISOCAST_QA_DAEMON_CHILD", mode);
+            if let Some(daemon) = daemon {
+                command.env("ISOCAST_DAEMON", daemon);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "child {mode} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        probe("empty", Some(""));
+        probe("set", Some("/tmp/isocast-custom-daemon"));
+    }
+
+    #[test]
+    fn daemon_override_child() {
+        let Some(mode) = std::env::var_os("ISOCAST_QA_DAEMON_CHILD") else {
+            return;
+        };
+        match mode.to_str().unwrap() {
+            "empty" => match daemon_path() {
+                Ok(path) => {
+                    let name = path.file_name().and_then(|name| name.to_str());
+                    assert!(
+                        matches!(name, Some("isocastd" | "isocastd.exe")),
+                        "empty override resolved to {path:?}"
+                    );
+                }
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    assert!(text.contains("isocastd"), "unexpected error: {text}");
+                }
+            },
+            "set" => assert_eq!(
+                daemon_path().unwrap(),
+                PathBuf::from("/tmp/isocast-custom-daemon")
+            ),
+            other => panic!("unknown mode {other}"),
+        }
     }
 
     #[test]
@@ -935,8 +989,8 @@ impl Client {
 
     fn reconcile_installed_engine(mut self, allow_launch: bool) -> Result<Self> {
         if self.is_remote()
-            || std::env::var_os("ISOCAST_SOCKET").is_some()
-            || std::env::var_os("ISOCAST_DAEMON").is_some()
+            || path_env("ISOCAST_SOCKET").is_some()
+            || path_env("ISOCAST_DAEMON").is_some()
         {
             return Ok(self);
         }
@@ -2195,8 +2249,8 @@ fn spawn_daemon(daemon: &Path, log: &Path) -> std::io::Result<()> {
 /// helper; else the signed development app from `scripts/sign-dev.sh`, which
 /// keeps its privacy permissions across rebuilds; else the adjacent build.
 fn daemon_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("ISOCAST_DAEMON") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = path_env("ISOCAST_DAEMON") {
+        return Ok(path);
     }
     let exe = std::env::current_exe().context("could not find the isocast binary")?;
     // Resolve a CLI symlink installed on PATH. A distribution must use its own
@@ -2295,7 +2349,7 @@ pub fn stale_engine(daemon: Option<&isocast_protocol::api::DaemonBuild>) -> Opti
 /// The build (`CFBundleVersion`) of the engine this distribution bundles
 /// and launches; `None` for a development client or `$ISOCAST_DAEMON`.
 pub fn bundled_build() -> Option<String> {
-    if std::env::var_os("ISOCAST_DAEMON").is_some() {
+    if path_env("ISOCAST_DAEMON").is_some() {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
