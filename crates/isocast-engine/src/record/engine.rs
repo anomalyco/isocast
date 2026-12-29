@@ -9077,6 +9077,7 @@ iso = {iso}
             pub screen: Option<HideHook>,
             pub hides: bool,
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
+            pub identity_calls: Arc<std::sync::atomic::AtomicU64>,
             pub now_calls: Arc<std::sync::atomic::AtomicU64>,
         }
 
@@ -9216,12 +9217,16 @@ iso = {iso}
                 bail!("inert")
             }
             fn camera_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.identity_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.cameras.clone().ok_or_else(|| anyhow::anyhow!("inert"))
             }
             fn default_microphone(&self) -> Option<(String, String)> {
                 self.default_mic.as_ref().and_then(|d| d.lock().clone())
             }
             fn microphone_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.identity_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.microphones
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("inert"))
@@ -11327,6 +11332,20 @@ encoder = { codec = "hevc", quality = 70 }
             app: "Isocast".into(),
             details,
         }
+    }
+
+    #[test]
+    fn doctor_skips_device_enumeration_for_synthetic_recordings() {
+        let setup = Setup::quick(&["test-pattern".into(), "tone".into()]).unwrap();
+        let platform = inert::Inert::default();
+        let report = crate::doctor::doctor_writing(&platform, Some(&setup), None, &|_| false);
+        assert!(report.checks.iter().any(|c| c.detail == "synthetic"));
+        assert_eq!(
+            platform
+                .identity_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

@@ -301,8 +301,10 @@ pub fn doctor_writing<P: Platform>(
     }
     let mut checked: Vec<&str> = Vec::new();
     let mut formats: Vec<Delivers> = Vec::new();
-    let camera_ids = platform.camera_identities().ok();
-    let mic_ids = platform.microphone_identities().ok();
+    // Device discovery may open a registry connection. Only enumerate the
+    // classes used by the checked outputs, once per class even on failure.
+    let camera_ids = std::cell::LazyCell::new(|| platform.camera_identities().ok());
+    let mic_ids = std::cell::LazyCell::new(|| platform.microphone_identities().ok());
     let mut device_claims = crate::device_match::DeviceClaims::default();
     for (id, required) in needed
         .iter()
@@ -339,7 +341,7 @@ pub fn doctor_writing<P: Platform>(
             _ => continue,
         }
         let resolved: anyhow::Result<(Option<SourceKind>, Option<String>)> = match &source.kind {
-            SourceKind::Camera(cam) => match &camera_ids {
+            SourceKind::Camera(cam) => match &*camera_ids {
                 Some(candidates) => crate::device_match::resolve(
                     crate::device_match::DeviceKind::Camera,
                     &source.id,
@@ -369,7 +371,7 @@ pub fn doctor_writing<P: Platform>(
                 }),
                 None => Ok((None, None)),
             },
-            SourceKind::Microphone(mic) => match &mic_ids {
+            SourceKind::Microphone(mic) => match &*mic_ids {
                 Some(candidates) => crate::device_match::resolve(
                     crate::device_match::DeviceKind::Microphone,
                     &source.id,
