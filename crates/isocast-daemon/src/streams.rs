@@ -2119,6 +2119,32 @@ fn choose(
     Ok(chosen)
 }
 
+/// Missing-key errors avoid the prose "key is ..." so the diagnostic
+/// credential scrubber (which redacts `key is <value>`) keeps them readable.
+fn missing_key_main(label: &str) -> String {
+    format!(
+        "{label} has no stream key; run `isocast stream key set` (it reads the key from stdin), \
+         or MCP's set_stream_key"
+    )
+}
+
+fn missing_key_destination(id: &str, service: StreamService) -> String {
+    format!(
+        "destination {id} ({}) has no stream key; run `isocast stream key set --destination \
+         {id}`, or MCP's set_stream_key with destination",
+        service.id()
+    )
+}
+
+fn missing_key_canvas(canvas: CanvasId, id: &str, service: StreamService, flag: &str) -> String {
+    format!(
+        "the {canvas} canvas's destination {id} ({}) has no stream key; its keys are its own, \
+         not the main canvas's. Run `isocast stream key set{flag} --destination {id}`, or MCP's \
+         set_stream_key with canvas \"{canvas}\"",
+        service.id()
+    )
+}
+
 /// The key `destination` streams with: `ISOCAST_STREAM_KEY` (local
 /// testing), else its Keychain item. Says what to do when there is none.
 /// Resolved under the state lock (`state`), as [`crate::stream_key`] needs.
@@ -2138,26 +2164,18 @@ fn destination_key(
     KEY_STATUS_CACHE.lock().entries.remove(account);
     match resolved {
         Ok(Some(key)) => Ok(key),
-        Ok(None) if destination.id == MAIN_DESTINATION && canvas.is_main() => Err(format!(
-            "no stream key is set for {}; run `isocast stream key set` (it reads the key from \
-             stdin), or MCP's set_stream_key",
-            key_label(destination.settings.service, account)
+        Ok(None) if destination.id == MAIN_DESTINATION && canvas.is_main() => Err(
+            missing_key_main(&key_label(destination.settings.service, account)),
+        ),
+        Ok(None) if canvas.is_main() => Err(missing_key_destination(
+            &destination.id,
+            destination.settings.service,
         )),
-        Ok(None) if canvas.is_main() => Err(format!(
-            "no stream key is set for destination {} ({}); run `isocast stream key set \
-             --destination {}`, or MCP's set_stream_key with destination",
-            destination.id,
-            destination.settings.service.id(),
-            destination.id
-        )),
-        Ok(None) => Err(format!(
-            "no stream key is set for the {} canvas's destination {} ({}; its keys are \
-             its own, not the main canvas's); run `isocast stream key set{flag} --destination \
-             {}`, or MCP's set_stream_key with canvas \"{canvas}\"",
+        Ok(None) => Err(missing_key_canvas(
             canvas,
-            destination.id,
-            destination.settings.service.id(),
-            destination.id
+            &destination.id,
+            destination.settings.service,
+            &flag,
         )),
         Err(err) => Err(format!("{err:#}")),
     }
@@ -3325,6 +3343,38 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_key_messages_survive_diagnostic_redaction() {
+        let main = missing_key_main(&crate::key_label(
+            StreamService::Custom,
+            "rtmp://127.0.0.1:1935/live",
+        ));
+        let destination = missing_key_destination("backup", StreamService::Custom);
+        let canvas = missing_key_canvas(
+            CanvasId::Vertical,
+            "backup",
+            StreamService::Twitch,
+            " --canvas vertical",
+        );
+        for message in [main, destination, canvas] {
+            let mut redactor = isocast_diagnostics::redact::Redactor::default();
+            let shown = redactor.text(&message);
+            assert!(shown.contains("has no stream key"), "{shown}");
+            assert!(shown.contains("isocast stream key set"), "{shown}");
+            assert!(!shown.contains("key is [redacted]"), "{shown}");
+        }
+        let mut redactor = isocast_diagnostics::redact::Redactor::default();
+        let shown = redactor.text(&missing_key_main(&crate::key_label(
+            StreamService::Custom,
+            "rtmp://127.0.0.1:1935/live",
+        )));
+        assert!(
+            shown.contains("custom server \"rtmp://127.0.0.1:1935/[redacted]\""),
+            "{shown}"
+        );
+        assert!(!shown.contains("/live"), "{shown}");
+    }
 
     fn status_of(source: &str, state: SourceRun, error: Option<&str>) -> SourceStatus {
         serde_json::from_value(serde_json::json!({

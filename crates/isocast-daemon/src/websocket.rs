@@ -67,6 +67,18 @@ fn env_password() -> Option<String> {
     std::env::var(PASSWORD_ENV).ok().filter(|p| !p.is_empty())
 }
 
+fn unreadable_password_message() -> String {
+    if cfg!(target_os = "macos") {
+        "could not read the obs-websocket password from the Keychain (another build of \
+         Isocast may have saved it); set it again with `isocast websocket enable --password`"
+            .into()
+    } else {
+        "Could not read the saved obs-websocket password. Check access to the engine’s \
+         credential store or set the password again with `isocast websocket enable --password`."
+            .into()
+    }
+}
+
 /// The password clients must give, if any; an error if one should exist
 /// but can't be read (the server then stays off).
 fn password(settings: &WebsocketSettings) -> Result<Option<String>, String> {
@@ -87,12 +99,7 @@ fn password(settings: &WebsocketSettings) -> Result<Option<String>, String> {
         Err(err) => {
             // The platform's message is about stream keys; say it plainly.
             isocast_diagnostics::diagnostic!("warn"; "isocastd: obs-websocket password: {err:#}");
-            Err(
-                "could not read the obs-websocket password from the Keychain (another build of \
-                 Isocast may have saved it); set it again with `isocast websocket enable \
-                 --password`"
-                    .into(),
-            )
+            Err(unreadable_password_message())
         }
     }
 }
@@ -439,5 +446,22 @@ impl Engine for Bridge {
             events: rx,
             guard: Box::new(Leave(self.0.clone(), key)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    const EXPECTED_READ_ERROR: &str = "could not read the obs-websocket password from the Keychain (another build of Isocast may have saved it); set it again with `isocast websocket enable --password`";
+    #[cfg(not(target_os = "macos"))]
+    const EXPECTED_READ_ERROR: &str = "Could not read the saved obs-websocket password. Check access to the engine’s credential store or set the password again with `isocast websocket enable --password`.";
+
+    #[test]
+    fn unreadable_password_error_matches_the_platform_store() {
+        assert_eq!(unreadable_password_message(), EXPECTED_READ_ERROR);
+        #[cfg(not(target_os = "macos"))]
+        assert!(!unreadable_password_message().contains("Keychain"));
     }
 }
