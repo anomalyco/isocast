@@ -1,4 +1,5 @@
 use isocast_protocol::stream::StreamStatus;
+use rune::ElementInfo;
 use serde_json::json;
 
 use crate::desk::Desk;
@@ -272,4 +273,221 @@ fn a_stream_can_be_stopped_while_another_service_is_still_being_reached() {
     desk.wait(1.);
     desk.hides("Couldn’t start streaming");
     desk.shows("Start Streaming");
+}
+
+fn element<'a>(
+    elements: &'a [ElementInfo],
+    what: &str,
+    find: impl Fn(&ElementInfo) -> bool,
+) -> &'a ElementInfo {
+    elements
+        .iter()
+        .find(|e| find(e))
+        .unwrap_or_else(|| panic!("missing {what}"))
+}
+
+fn inside(inner: &ElementInfo, outer: [f32; 4]) {
+    let [x, y, w, h] = inner.rect;
+    assert!(w > 0. && h > 0., "empty rect {:?}", inner.rect);
+    assert!(
+        x >= outer[0] - 0.5,
+        "{:?} outside left {:?}",
+        inner.rect,
+        outer
+    );
+    assert!(
+        x + w <= outer[0] + outer[2] + 0.5,
+        "{:?} outside right {:?}",
+        inner.rect,
+        outer
+    );
+    assert!(
+        y >= outer[1] - 0.5,
+        "{:?} outside top {:?}",
+        inner.rect,
+        outer
+    );
+    assert!(
+        y + h <= outer[1] + outer[3] + 0.5,
+        "{:?} outside bottom {:?}",
+        inner.rect,
+        outer
+    );
+}
+
+#[test]
+fn a_long_destination_keeps_iso_count_and_warnings_in_the_status_bar() {
+    let path = "/tmp/isocast-virtual-4CvJNg/home/Videos/Isocast-qa-status-bar-recording-destination-with-a-long-synthetic-folder-name/level-two-test-directory";
+    let warning = "Automatic Quality · Preview at 30 fps";
+    for sized in [(960., 620.), (1280., 800.)] {
+        let mut desk = Desk::sized(sized);
+        desk.setup["recording"]["folder"] = json!(path);
+        desk.setup["recording"]["iso"]["enabled"] = json!(true);
+        desk.setup["recording"]["iso"]["sources"] = json!(["camera"]);
+        desk.status["load_warning"] = json!({
+            "cause": "encoder_contention",
+            "message": warning,
+            "encode_latency_ms": 12.0,
+            "pending_frames": 1,
+            "system_cpu_percent": null,
+            "thermal_state": 0
+        });
+        desk.changed("a long destination");
+        desk.wait(4.);
+
+        let full = format!("Records to {path} · 1 ISO file · {warning}");
+        desk.shows(&full);
+        let elements = desk.rt.elements();
+        let row = desk.rt.presented("output-status").unwrap().0;
+        let summary = element(&elements, "status summary", |e| {
+            e.key.as_deref() == Some("status-summary")
+        });
+        assert_eq!(summary.help.as_deref(), Some(full.as_str()));
+        assert_eq!(summary.label.as_deref(), Some(full.as_str()));
+        assert_eq!(summary.text.as_deref(), Some(full.as_str()));
+        assert_eq!(summary.accessible_name.as_deref(), Some(full.as_str()));
+        // AccessKit/AT-SPI names a Label from its value, not its label property.
+        let tree = desk.rt.accessibility_tree();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("status-summary"))
+            .expect("status-summary node");
+        assert_eq!(node.role(), rune::accesskit::Role::Label);
+        assert_eq!(node.value(), Some(full.as_str()));
+        let path_at = element(&elements, "destination path", |e| {
+            e.key.as_deref() == Some("status-summary-path")
+        });
+        assert_eq!(path_at.text.as_deref(), Some(path));
+        assert!(path_at.truncate);
+        let iso = element(&elements, "ISO count", |e| {
+            e.key.as_deref() != Some("status-summary")
+                && e.text.as_deref().is_some_and(|t| t.contains("1 ISO file"))
+        });
+        let warn = element(&elements, "warning", |e| {
+            e.key.as_deref() != Some("status-summary")
+                && e.text.as_deref().is_some_and(|t| t.contains(warning))
+        });
+        assert!(!iso.text_cut, "ISO count is cut: {iso:?}");
+        assert!(!warn.text_cut, "warning is cut: {warn:?}");
+        for part in [path_at, iso, warn] {
+            inside(part, row);
+        }
+        assert!(
+            iso.rect[0] >= path_at.rect[0] + path_at.rect[2] - 0.5,
+            "path {:?} iso {:?} warn {:?} row {row:?} summary {:?}",
+            path_at.rect,
+            iso.rect,
+            warn.rect,
+            summary.rect
+        );
+        assert!(
+            warn.rect[0] >= iso.rect[0] + iso.rect[2] - 0.5,
+            "iso {:?} warn {:?}",
+            iso.rect,
+            warn.rect
+        );
+        let drops = desk.rt.presented("status-drops").unwrap().0;
+        assert!(
+            warn.rect[0] + warn.rect[2] <= drops[0] + 0.5,
+            "warning overlaps dropped frames: {:?} vs {drops:?}",
+            warn.rect
+        );
+        if sized.0 < 1000. {
+            assert!(
+                path_at.text_cut,
+                "path should middle-truncate at compact width"
+            );
+            assert!(
+                path_at.rect[2] < desk.rt.presented("status-summary").unwrap().0[2],
+                "path should shrink instead of the ISO count or warning"
+            );
+            // A recording take uses the same destination treatment.
+            desk.status["state"] = json!("recording");
+            desk.wait(4.);
+            let recording = format!("Recording to {path} · 1 ISO file · {warning}");
+            desk.shows(&recording);
+            let elements = desk.rt.elements();
+            let path_at = element(&elements, "recording path", |e| {
+                e.key.as_deref() == Some("status-summary-path")
+            });
+            assert!(path_at.text_cut);
+            let warn = element(&elements, "recording warning", |e| {
+                e.key.as_deref() != Some("status-summary")
+                    && e.text.as_deref().is_some_and(|t| t.contains(warning))
+            });
+            assert!(!warn.text_cut);
+        }
+    }
+}
+
+#[test]
+fn a_long_destination_fits_in_full_at_wide_width() {
+    let path = "/tmp/isocast-virtual-4CvJNg/home/Videos/Isocast-qa-status-bar-recording-destination-with-a-long-synthetic-folder-name/level-two-test-directory";
+    let mut desk = Desk::sized((1280., 800.));
+    desk.setup["recording"]["folder"] = json!(path);
+    desk.setup["recording"]["iso"]["enabled"] = json!(true);
+    desk.setup["recording"]["iso"]["sources"] = json!(["camera"]);
+    desk.changed("a long destination");
+    desk.wait(4.);
+    let full = format!("Records to {path} · 1 ISO file");
+    desk.shows(&full);
+    let elements = desk.rt.elements();
+    let path_at = element(&elements, "destination path", |e| {
+        e.key.as_deref() == Some("status-summary-path")
+    });
+    assert!(!path_at.text_cut, "wide path should fit whole: {path_at:?}");
+    let iso = element(&elements, "ISO count", |e| {
+        e.key.as_deref() != Some("status-summary")
+            && e.text.as_deref().is_some_and(|t| t.contains("1 ISO file"))
+    });
+    assert!(!iso.text_cut);
+}
+
+#[test]
+fn a_unicode_destination_keeps_its_leaf_count_and_warning_visible() {
+    let path =
+        "/tmp/isocast-qa-録画/ホーム/ビデオ/日本語のフォルダー名-с-кириллицей-café-🎬-final-目录";
+    let warning = "Automatic Quality · Preview at 30 fps";
+    let mut desk = Desk::sized((960., 620.));
+    desk.setup["recording"]["folder"] = json!(path);
+    desk.setup["recording"]["iso"]["enabled"] = json!(true);
+    desk.setup["recording"]["iso"]["sources"] = json!(["camera"]);
+    desk.status["load_warning"] = json!({
+        "cause": "encoder_contention",
+        "message": warning,
+        "encode_latency_ms": 12.0,
+        "pending_frames": 1,
+        "system_cpu_percent": null,
+        "thermal_state": 0
+    });
+    desk.changed("a Unicode destination");
+    desk.wait(4.);
+    let full = format!("Records to {path} · 1 ISO file · {warning}");
+    desk.shows(&full);
+    let elements = desk.rt.elements();
+    let summary = element(&elements, "status summary", |e| {
+        e.key.as_deref() == Some("status-summary")
+    });
+    assert_eq!(summary.help.as_deref(), Some(full.as_str()));
+    assert_eq!(summary.accessible_name.as_deref(), Some(full.as_str()));
+    let path_at = element(&elements, "Unicode destination", |e| {
+        e.key.as_deref() == Some("status-summary-path")
+    });
+    assert_eq!(path_at.text.as_deref(), Some(path));
+    assert!(path_at.text_cut);
+    let iso = element(&elements, "ISO count", |e| {
+        e.key.as_deref() != Some("status-summary")
+            && e.text.as_deref().is_some_and(|t| t.contains("1 ISO file"))
+    });
+    let warn = element(&elements, "warning", |e| {
+        e.key.as_deref() != Some("status-summary")
+            && e.text.as_deref().is_some_and(|t| t.contains(warning))
+    });
+    assert!(!iso.text_cut);
+    assert!(!warn.text_cut);
+    let row = desk.rt.presented("output-status").unwrap().0;
+    for part in [path_at, iso, warn] {
+        inside(part, row);
+    }
 }
