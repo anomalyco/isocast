@@ -102,10 +102,11 @@ pub(crate) fn recording(s: &App) -> bool {
 fn can_record(s: &App) -> bool {
     s.connected()
         && !s.session.record_busy()
-        && s.session
-            .status
-            .as_ref()
-            .is_some_and(|x| x.state != EngineState::Idle || s.session.setup.is_some())
+        && s.session.status.as_ref().is_some_and(|x| {
+            // Stop and cancel must remain available even during edits.
+            x.state != EngineState::Idle
+                || (s.session.setup.is_some() && !crate::sources::iso_pending(s))
+        })
 }
 
 fn record_label(s: &App) -> &'static str {

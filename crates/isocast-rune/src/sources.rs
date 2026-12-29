@@ -37,6 +37,17 @@ pub struct State {
     estimating: Option<String>,
 }
 
+/// An ISO toggle first waits for capacity, then for the setup edit to land.
+pub(crate) fn iso_pending(s: &App) -> bool {
+    s.sources.estimating.is_some()
+        || (s.session.editing()
+            && s.session
+                .setup
+                .as_ref()
+                .zip(s.session.confirmed_setup())
+                .is_some_and(|(shown, saved)| shown.recording.iso != saved.recording.iso))
+}
+
 fn current(s: &App) -> Option<(&Setup, &Scene)> {
     let setup = s.session.edited_setup()?;
     let id = s.session.editing_scene()?;
