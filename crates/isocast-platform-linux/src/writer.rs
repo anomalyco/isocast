@@ -16,7 +16,7 @@ use isocast_engine::record::pressure::PRIORITY_PRESSURE;
 use isocast_engine::{FileWriter, Finished, Kept, RepairedFile, Time, VideoEncoder, WriterSpec};
 use isocast_mux::file::kept::Keeper;
 use isocast_mux::{Config, Framing, Progress, VideoCodec, VideoConfig, VideoPacket, mp4};
-use isocast_protocol::{CanvasId, Codec, Container};
+use isocast_protocol::CanvasId;
 
 use crate::audio::{AudioTrack, BLOCK, MAX_BATCH, Packet, RATE};
 use crate::frames::Frame;
@@ -306,13 +306,11 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(spec: &WriterSpec) -> Result<Self> {
-        if !matches!(spec.container, Container::Mov | Container::Mp4) {
-            bail!("container: Linux recording supports mov, mp4");
-        }
-        if spec.video.encoder.codec != Codec::H264 || spec.video.encoder.effective_bit_depth() != 8
-        {
-            bail!("video.encoder: Linux recording supports h264 with bit_depth = 8 only");
-        }
+        crate::format::check_output(
+            spec.container,
+            &spec.video.encoder,
+            Some((spec.video.width, spec.video.height, spec.video.fps)),
+        )?;
         if spec.audio.len() > 16 {
             bail!("audio: at most 16 mono/stereo AAC tracks are supported");
         }
@@ -898,6 +896,7 @@ impl FileWriter for Writer {
 mod tests {
     use super::*;
     use isocast_engine::{AudioTrackSpec, FramePool as _, VideoTrackSpec};
+    use isocast_protocol::{Codec, Container};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
 

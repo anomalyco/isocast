@@ -388,16 +388,11 @@ impl Encoder {
 
     fn configured(spec: &LiveVideoSpec, qp: Option<u32>) -> Result<Self> {
         ensure!(
-            spec.width >= 16
-                && spec.height >= 16
-                && spec.width.is_multiple_of(2)
-                && spec.height.is_multiple_of(2)
-                && spec.width.max(spec.height) <= 3840
-                && spec.width.min(spec.height) <= 2160,
+            crate::format::dimensions_supported(spec.width, spec.height),
             "video.width/height: NVENC requires even dimensions from 16 up to 3840x2160 (or portrait)"
         );
         ensure!(
-            (1..=60).contains(&spec.fps)
+            crate::format::fps_supported(spec.fps)
                 && (1..=100_000).contains(&spec.bitrate_kbps)
                 && spec.keyframe_interval > 0,
             "video: fps must be 1..=60, bitrate_kbps 1..=100000 and keyframe_interval positive"

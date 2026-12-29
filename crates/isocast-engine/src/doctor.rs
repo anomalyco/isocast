@@ -22,6 +22,20 @@ pub fn doctor<P: Platform>(platform: &P, setup: Option<&Setup>, folder: Option<&
     doctor_writing(platform, setup, folder, &|_| true)
 }
 
+/// The video format of source `id` for its ISO file: probed when known, and
+/// resized by filters when ISO files record them filtered.
+fn source_format(setup: &Setup, formats: &[Delivers<'_>], id: &str) -> Option<(u32, u32, u32)> {
+    let (width, height, fps) = formats
+        .iter()
+        .find(|(source, ..)| *source == id)
+        .and_then(|(_, video, _)| *video)?;
+    let (width, height) = match setup.source(id).filter(|_| setup.recording.iso.filtered) {
+        Some(source) => crate::filter::output_size(&source.filters, (width, height)),
+        None => (width, height),
+    };
+    Some((width, height, fps))
+}
+
 /// [`doctor`], with the disk write test only where `may_write` allows (the
 /// folder it writes in is the nearest one that exists): an engine skips it
 /// for a client on another computer outside the folders it may use.
@@ -255,20 +269,6 @@ pub fn doctor_writing<P: Platform>(
                 "allow access when macOS asks (System Settings → Privacy & Security → Files \
                  and Folders), or keep the files in another folder",
             ),
-        ));
-    }
-    let codec = setup.recording.iso.encoder.codec;
-    let hardware = match codec {
-        Codec::Hevc => has("HEVC"),
-        Codec::H264 => has("H.264"),
-        _ => has("ProRes"),
-    };
-    if !hardware {
-        checks.push(check(
-            "encoder",
-            CheckStatus::Warning,
-            format!("{codec:?} has no hardware encoder here, so it uses the CPU"),
-            Some("pick a codec listed under hardware encoders"),
         ));
     }
     // The daemon adds encoder capacity from the same profile-aware method
@@ -515,6 +515,29 @@ pub fn doctor_writing<P: Platform>(
                 format!("{err:#}; the program shows nothing in its place"),
                 Some("connect the device, or change the source's device in the setup"),
             )),
+        }
+    }
+
+    // Recording-format checks run after source probing so ISO outputs use the
+    // format each source will actually deliver; unknown sizes check format.
+    if let Some(format_checks) =
+        platform.recording_format_checks(setup, &|id| source_format(setup, &formats, id))
+    {
+        checks.extend(format_checks);
+    } else {
+        let codec = setup.recording.iso.encoder.codec;
+        let hardware = match codec {
+            Codec::Hevc => has("HEVC"),
+            Codec::H264 => has("H.264"),
+            _ => has("ProRes"),
+        };
+        if !hardware {
+            checks.push(check(
+                "encoder",
+                CheckStatus::Warning,
+                format!("{codec:?} has no hardware encoder here, so it uses the CPU"),
+                Some("pick a codec listed under hardware encoders"),
+            ));
         }
     }
 
@@ -808,4 +831,54 @@ fn nearest_existing(folder: &Path) -> PathBuf {
         .find(|path| path.exists())
         .unwrap_or(Path::new("/"))
         .to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_source_format_applies_filters_only_when_requested() {
+        let mut setup = Setup::from_toml(
+            r#"
+version = 1
+name = "filtered"
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+width = 1920
+height = 1080
+fps = 60
+filters = [{ kind = "scaling", width = 4096, height = 2160 }]
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/unused"
+[recording.program]
+enabled = false
+encoder = { codec = "h264" }
+[recording.iso]
+enabled = true
+sources = ["bars"]
+encoder = { codec = "h264" }
+"#,
+        )
+        .unwrap();
+        let formats = [("bars", Some((1920, 1080, 60)), None)];
+        assert_eq!(
+            source_format(&setup, &formats, "bars"),
+            Some((1920, 1080, 60))
+        );
+        setup.recording.iso.filtered = true;
+        assert_eq!(
+            source_format(&setup, &formats, "bars"),
+            Some((4096, 2160, 60))
+        );
+        assert_eq!(source_format(&setup, &formats, "missing"), None);
+    }
 }
