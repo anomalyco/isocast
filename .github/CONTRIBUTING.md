@@ -1,39 +1,21 @@
 # Contributing to Isocast
 
-Thanks for helping. We want contributions that are easy to review and
-clearly work, so this page is short, and its rules are firm. CI checks most
-of them for you.
-
-## Coding agents are encouraged
-
-Isocast is built by coding agents, and we expect most contributions to be
-written with one. Please do.
-
-- **Use the latest state-of-the-art model, at its highest reasoning
-  setting.** Older or smaller models make more mistakes. Agents are very
-  good at this work when they're the best available.
-- **Point your agent at this guide.** Follow the [project rules](#rules-of-the-project)
-  and [build and check](#build-and-check) instructions below.
-- **The evidence is the agent's job.** Have it run the real commands, take
-  the screenshots, read the `ffprobe` output and measure before and after,
-  then paste the results into the pull request.
-- **You are responsible for what you submit.** Read it, and make sure the
-  evidence is real. Pull requests with unverified machine output are
-  closed.
-- **No attribution needed.** Don't add AI co-author trailers or "generated
-  with" lines to commits.
+Thanks for helping. Pull requests are limited to collaborators, so we are
+not accepting external pull requests. Issues remain open to everyone.
 
 ## What to send, and where
 
-- **Small bug fixes and docs:** open a pull request directly.
-- **Anything bigger** (features, new dependencies, refactors, UI changes
-  beyond a fix): open an issue first and wait for a maintainer to add the
-  `accepted` label. Bigger pull requests without an accepted issue are
-  closed, so nobody's work goes to waste on something that won't land.
+- **Bug reports, doc fixes and feature requests:** open a
+  [GitHub issue](https://github.com/anomalyco/isocast/issues) with what
+  happened, steps to reproduce, and any relevant logs, screenshots or
+  `ffprobe` output.
 - **Questions and ideas:** use
   [Discussions](https://github.com/anomalyco/isocast/discussions).
 - **Security problems:** report them privately, see
   [SECURITY.md](SECURITY.md).
+
+The sections below cover building from source and the rules for
+collaborator pull requests (CI checks most of them).
 
 ## Evidence is required
 
@@ -164,10 +146,9 @@ request.
 
 ## How pull requests land
 
-Until the alpha ends, Isocast's history is published as snapshots. An
-accepted pull request is applied to the upstream branch with you kept as
-the author. It appears in the next snapshot commit, and the pull request is
-closed with a link to it.
+Until the alpha ends, Isocast's history is published as snapshots. A
+collaborator pull request is merged into the upstream branch, published in
+the next snapshot commit, and closed with a link to it.
 
 ## More
 
