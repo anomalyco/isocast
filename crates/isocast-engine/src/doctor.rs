@@ -1,12 +1,10 @@
-//! `doctor`: whether this computer can record a setup, and what to fix.
+//! `doctor`: whether this Mac can record a setup, and what to fix.
 
 use std::path::{Path, PathBuf};
 
 use isocast_protocol::api::{Check, CheckStatus, Doctor};
 use isocast_protocol::devices::{Permission, PermissionKind};
-use isocast_protocol::{Codec, Setup, SourceKind};
-#[cfg(target_os = "macos")]
-use isocast_protocol::{FilterKind, TransitionKind};
+use isocast_protocol::{Codec, FilterKind, Setup, SourceKind, TransitionKind};
 
 use crate::record::{any_recording, expand_home, interrupted_note, interrupted_sessions};
 use crate::{AudioTrackSpec, Platform, VideoTrackSpec, WriterSpec, space};
@@ -256,25 +254,22 @@ pub fn doctor_writing<P: Platform>(
         }
     }
     // Files in folders macOS guards: reading them waits for its prompt.
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let guarded = guarded_files(setup, &home);
-        if !guarded.is_empty() {
-            checks.push(check(
-                "folder access",
-                CheckStatus::Warning,
-                format!(
-                    "the setup reads files in folders macOS guards, so their sources wait for its \
-                     permission prompt the first time: {}",
-                    guarded.join(", ")
-                ),
-                Some(
-                    "allow access when macOS asks (System Settings → Privacy & Security → Files \
-                     and Folders), or keep the files in another folder",
-                ),
-            ));
-        }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let guarded = guarded_files(setup, &home);
+    if !cfg!(windows) && !guarded.is_empty() {
+        checks.push(check(
+            "folder access",
+            CheckStatus::Warning,
+            format!(
+                "the setup reads files in folders macOS guards, so their sources wait for its \
+                 permission prompt the first time: {}",
+                guarded.join(", ")
+            ),
+            Some(
+                "allow access when macOS asks (System Settings → Privacy & Security → Files \
+                 and Folders), or keep the files in another folder",
+            ),
+        ));
     }
     // The daemon adds encoder capacity from the same profile-aware method
     // as `capacity` and `setup check` (the profile belongs to the daemon).
@@ -714,7 +709,6 @@ pub fn doctor_writing<P: Platform>(
 /// The setup's files (images, media, slide shows, text, pages, masks,
 /// LUTs, stingers) in the Desktop, Documents or Downloads folder, where
 /// macOS asks before letting an app read them.
-#[cfg(target_os = "macos")]
 fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
     let mut files: Vec<&str> = Vec::new();
     for source in &setup.sources {

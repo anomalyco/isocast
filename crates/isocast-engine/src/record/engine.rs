@@ -11390,41 +11390,6 @@ encoder = { codec = "hevc", quality = 70 }
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn doctor_omits_macos_folder_permission_warning_on_linux() {
-        let setup = Setup::from_toml(
-            r#"
-version = 1
-name = "folder access"
-[canvas]
-width = 64
-height = 64
-fps = 30
-[[sources]]
-id = "photo"
-kind = "image"
-path = "~/Downloads/photo.png"
-[[scenes]]
-id = "main"
-items = []
-[recording]
-folder = "/nonexistent/isocast-engine-test"
-[recording.program]
-encoder = { codec = "h264" }
-"#,
-        )
-        .unwrap();
-        let report =
-            crate::doctor::doctor_writing(&inert::Inert::default(), Some(&setup), None, &|_| false);
-        assert!(
-            !report
-                .checks
-                .iter()
-                .any(|check| check.name == "folder access")
-        );
-    }
-
     #[test]
     fn doctor_tells_a_sleeping_display_from_a_missing_one() {
         use isocast_protocol::api::{CheckStatus, DISPLAY_ASLEEP};
