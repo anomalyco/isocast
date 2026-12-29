@@ -268,7 +268,7 @@ pub(super) fn write_files<W: FileWriter>(
     // long as it receives a split, as one backlogged past the split's lead.
     let split_stall = (!super::is_program(&plan)
         && isocast_diagnostics::developer()
-        && std::env::var_os("ISOCAST_SOCKET").is_some())
+        && isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some())
     .then(|| {
         std::env::var("ISOCAST_DEBUG_SPLIT_STALL_MS")
             .ok()?

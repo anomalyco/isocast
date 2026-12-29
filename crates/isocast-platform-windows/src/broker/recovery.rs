@@ -526,8 +526,8 @@ pub(crate) fn open(
 /// Only isolated debug daemons with a fixture window and their adjacent helper.
 #[cfg(debug_assertions)]
 pub(crate) fn fixture_mode() -> Option<String> {
-    let setup = std::path::PathBuf::from(std::env::var_os("ISOCAST_SETUP")?);
-    let socket = std::path::PathBuf::from(std::env::var_os("ISOCAST_SOCKET")?);
+    let setup = isocast_protocol::api::path_env("ISOCAST_SETUP")?;
+    let socket = isocast_protocol::api::path_env("ISOCAST_SOCKET")?;
     if !setup.is_absolute()
         || setup.parent() != socket.parent()
         || !matches!(socket.file_name()?.to_str()?, "d.sock")

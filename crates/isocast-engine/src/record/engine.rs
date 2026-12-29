@@ -6932,7 +6932,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             epoch: inner.epoch().expect("the engine clock has started"),
             stage: None,
             outputs: Vec::new(),
-            test_timeout: std::env::var_os("ISOCAST_SOCKET").is_some()
+            test_timeout: isocast_protocol::api::path_env("ISOCAST_SOCKET").is_some()
                 && std::env::var("ISOCAST_TEST_ISO_TIMEOUT").as_deref() == Ok(id)
                 && setup
                     .source(id)

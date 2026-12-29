@@ -1573,10 +1573,9 @@ fn open_native<P: Platform>(
             #[cfg(all(windows, debug_assertions))]
             if camera.device == "isocast-e2e-camera"
                 && std::env::var("ISOCAST_TEST_TAKE_GPU").as_deref() == Ok("developer-off")
-                && let Some(setup_path) =
-                    std::env::var_os("ISOCAST_SETUP").map(std::path::PathBuf::from)
+                && let Some(setup_path) = isocast_protocol::api::path_env("ISOCAST_SETUP")
                 && setup_path.is_absolute()
-                && std::env::var_os("ISOCAST_SOCKET").map(std::path::PathBuf::from)
+                && isocast_protocol::api::path_env("ISOCAST_SOCKET")
                     == Some(setup_path.with_file_name("d.sock"))
             {
                 return test_pattern(
