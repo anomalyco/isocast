@@ -7,7 +7,7 @@ use isocast_protocol::devices::{Permission, PermissionKind};
 use isocast_protocol::{Codec, FilterKind, Setup, SourceKind, TransitionKind};
 
 use crate::record::{any_recording, expand_home, interrupted_note, interrupted_sessions};
-use crate::{AudioTrackSpec, Platform, VideoTrackSpec, WriterSpec, space};
+use crate::{AudioTrackSpec, NotChosen, Platform, VideoTrackSpec, WriterSpec, space};
 
 /// Recording time a disk should hold before it gets a warning.
 const COMFORTABLE_HOURS: f64 = 1.0;
@@ -467,6 +467,25 @@ pub fn doctor_writing<P: Platform>(
                 }
             }
             Ok((None, _)) => {}
+            Err(err) if err.is::<NotChosen>() => {
+                let what = err
+                    .downcast_ref::<NotChosen>()
+                    .map_or("screen or window", |not_chosen| not_chosen.what);
+                let (status, more) = match required {
+                    true => (
+                        CheckStatus::Problem,
+                        "; the recording needs it, so it won't start",
+                    ),
+                    false => (
+                        CheckStatus::Warning,
+                        "; the program shows nothing in its place",
+                    ),
+                };
+                let fix = format!(
+                    "choose a {what} with `isocast screen pick {id}` (method `screen_pick`)"
+                );
+                checks.push(check(&name, status, format!("{err:#}{more}"), Some(&fix)));
+            }
             Err(err) if display_asleep(platform, &source.kind) => {
                 let (status, more) = match required {
                     true => (

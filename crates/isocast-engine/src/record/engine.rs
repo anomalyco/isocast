@@ -11383,6 +11383,88 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(gone.fix.as_ref().unwrap().contains("connect"), "{gone:?}");
     }
 
+    #[test]
+    fn doctor_flags_screen_sources_that_need_a_pick() {
+        use isocast_protocol::api::CheckStatus;
+
+        let setup = Setup::from_toml(
+            r#"
+version = 1
+name = "screens"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "terminal"
+kind = "window"
+app = "foot"
+[[sources]]
+id = "desk"
+kind = "display"
+display = "main"
+[[scenes]]
+id = "main"
+items = [
+  { source = "terminal", rect = { x = 0, y = 0, width = 64, height = 64 } },
+]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "h264" }
+[recording.iso]
+enabled = true
+sources = ["desk"]
+encoder = { codec = "h264" }
+"#,
+        )
+        .unwrap();
+        let platform = inert::Inert {
+            probe: Some(Arc::new(|id, _kind, _canvas| {
+                let what = match id {
+                    "terminal" => "window",
+                    _ => "screen",
+                };
+                Err(crate::NotChosen { what }.into())
+            })),
+            ..inert::Inert::default()
+        };
+        let report = crate::doctor::doctor(&platform, Some(&setup), None);
+        let check = |name: &str| report.checks.iter().find(|c| c.name == name).unwrap();
+        let window = check("source: terminal");
+        assert_eq!(window.status, CheckStatus::Warning, "{window:?}");
+        assert!(
+            window
+                .detail
+                .contains("no window is chosen for it yet; the program shows nothing in its place"),
+            "{window:?}"
+        );
+        assert!(
+            window
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("isocast screen pick terminal"),
+            "{window:?}"
+        );
+        let display = check("source: desk");
+        assert_eq!(display.status, CheckStatus::Problem, "{display:?}");
+        assert!(
+            display
+                .detail
+                .contains("no screen is chosen for it yet; the recording needs it"),
+            "{display:?}"
+        );
+        assert!(
+            display
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("isocast screen pick desk"),
+            "{display:?}"
+        );
+    }
+
     /// A camera whose OS permission is `NotDetermined` must stay in
     /// `waiting_for_permission` (never falsely reporting `running` with 0 fps)
     /// until permission is granted, and `doctor` must flag it instead of ok.

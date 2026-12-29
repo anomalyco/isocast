@@ -59,6 +59,8 @@ pub(super) struct Share {
     cursor_dirty: bool,
     geometry_dirty: bool,
     reason: String,
+    /// Keeps a picked X11 choice counted as live until this share drops.
+    _live: Option<crate::portal::LiveGuard>,
 }
 
 fn monitors(c: &RustConnection, root: Window) -> Result<Vec<x11rb::protocol::randr::MonitorInfo>> {
@@ -261,6 +263,10 @@ fn choose(heading: &str, choices: &[(Target, String)]) -> Result<Target> {
 }
 
 impl Share {
+    pub(super) fn track(&mut self, live: crate::portal::LiveGuard) {
+        self._live = Some(live);
+    }
+
     pub fn pick(window: bool, cursor: bool, reason: String) -> Result<Self> {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots[screen].root;
@@ -357,6 +363,7 @@ impl Share {
             cursor_dirty: true,
             geometry_dirty: true,
             reason,
+            _live: None,
         };
         share.refresh(true)?;
         Ok(share)
