@@ -6,14 +6,14 @@ use isocast_engine::gpu::Gpu;
 use isocast_engine::{
     AudioRender, AudioSink, AwakeGuard, BrowserControl, BrowserPage, CameraRequest, CaptureFormat,
     DeviceIdentity, EncoderFrameFormat, LiveAudioSpec, LiveVideoSpec, MediaInfo, MediaPart,
-    Platform, Probe, ScreenTarget, Time, VideoSink, Volume, WriterSpec,
+    Platform, Probe, ScreenTarget, SourceFormatLookup, Time, VideoSink, Volume, WriterSpec,
 };
-use isocast_protocol::api::Machine;
+use isocast_protocol::api::{Check, CheckStatus, Machine};
 use isocast_protocol::devices::{
     Devices, Permission, PermissionAction, PermissionDetail, PermissionKind, Permissions,
     PermissionsReport,
 };
-use isocast_protocol::{Canvas, SourceKind};
+use isocast_protocol::{Canvas, Encoder as EncoderSettings, Setup, SourceKind};
 
 use crate::frames::{Frame, FramePool, Importer};
 use crate::system;
@@ -261,7 +261,6 @@ impl Platform for LinuxPlatform {
         crate::media::open_media(path, part)
     }
     fn doctor_checks(&self) -> Vec<isocast_protocol::api::Check> {
-        use isocast_protocol::api::{Check, CheckStatus};
         let codec = match isocast_openh264::check() {
             Ok(detail) => Check {
                 name: "codec: OpenH264".into(),
@@ -313,6 +312,65 @@ impl Platform for LinuxPlatform {
         });
         checks
     }
+    fn recording_format_checks(
+        &self,
+        setup: &Setup,
+        source_format: SourceFormatLookup<'_>,
+    ) -> Option<Vec<Check>> {
+        let mut checks = Vec::new();
+        let mut check =
+            |output: String, encoder: &EncoderSettings, size: Option<(u32, u32, u32)>| {
+                if let Err(error) = crate::format::check_output(encoder.container, encoder, size) {
+                    checks.push(Check {
+                        name: format!("recording format: {output}"),
+                        status: CheckStatus::Problem,
+                        detail: format!("{error:#}"),
+                        fix: Some(
+                            "Use 8-bit H.264 in MOV or MP4 within 3840×2160 (or portrait) at \
+                         16–60 fps for this recording."
+                                .into(),
+                        ),
+                    });
+                }
+            };
+        let program = &setup.recording.program;
+        if program.enabled {
+            let (width, height) = program.size(&setup.canvas);
+            check(
+                "program".to_string(),
+                &program.encoder,
+                Some((width, height, setup.canvas.fps)),
+            );
+        }
+        let iso = &setup.recording.iso;
+        if iso.enabled {
+            for id in &iso.sources {
+                if let Some(source) = setup.source(id) {
+                    let encoder = iso.encoder_for(source);
+                    check(format!("ISO {id}"), &encoder, source_format(id));
+                }
+            }
+        }
+        for canvas in setup.extra_canvas_ids() {
+            if let Some(extra) = setup.extra_canvas(canvas)
+                && let Some(recording) = extra.recording.as_ref()
+                && recording.enabled
+            {
+                let own = extra.canvas(&setup.canvas);
+                let (width, height) = match (recording.width, recording.height) {
+                    (Some(width), Some(height)) => (width, height),
+                    _ => (own.width, own.height),
+                };
+                check(
+                    format!("canvas {canvas}"),
+                    &recording.encoder,
+                    Some((width, height, own.fps)),
+                );
+            }
+        }
+        Some(checks)
+    }
+
     fn probe(&self, id: &str, source: &SourceKind, canvas: &Canvas) -> Result<Option<Probe>> {
         // These probes can describe a saved or default source without opening
         // it. Don't report it as available if the backend couldn't be loaded.
@@ -635,5 +693,232 @@ impl Platform for LinuxPlatform {
     }
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool> {
         isocast_platform_credentials::delete_secret(service, account)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isocast_protocol::{Codec, VerticalCanvas, VerticalRecording};
+
+    #[test]
+    fn recording_format_checks_cover_enabled_program_iso_and_extra_canvases() {
+        let mut setup = Setup::from_toml(
+            r#"
+version = 1
+name = "formats"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+width = 64
+height = 64
+fps = 30
+encoder.bit_depth = 10
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/unused"
+[recording.program]
+encoder = { codec = "hevc" }
+[recording.iso]
+enabled = true
+sources = ["bars"]
+encoder = { codec = "h264" }
+[vertical.recording]
+encoder = { codec = "hevc" }
+[[canvases]]
+id = "extra"
+recording = { encoder = { codec = "hevc" } }
+"#,
+        )
+        .unwrap();
+        let problems = |setup: &Setup, source_format: SourceFormatLookup<'_>| {
+            let checks = LinuxPlatform
+                .recording_format_checks(setup, source_format)
+                .unwrap();
+            assert!(
+                checks
+                    .iter()
+                    .all(|check| check.status == CheckStatus::Problem)
+            );
+            checks
+                .into_iter()
+                .map(|check| check.name)
+                .collect::<Vec<_>>()
+        };
+        let known = |id: &str| (id == "bars").then_some((64, 64, 30));
+        assert_eq!(
+            problems(&setup, &known),
+            [
+                "recording format: program",
+                "recording format: ISO bars",
+                "recording format: canvas vertical",
+                "recording format: canvas extra"
+            ]
+        );
+
+        setup.recording.program.encoder.codec = Codec::H264;
+        setup.sources[0].encoder.bit_depth = Some(8);
+        setup
+            .vertical
+            .as_mut()
+            .unwrap()
+            .recording
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        setup.canvases[0].recording.as_mut().unwrap().encoder.codec = Codec::H264;
+        assert!(problems(&setup, &known).is_empty());
+
+        setup.recording.iso.enabled = false;
+        setup.recording.iso.encoder.codec = Codec::Hevc;
+        assert!(problems(&setup, &known).is_empty());
+    }
+
+    #[test]
+    fn recording_format_checks_cover_video_limits_and_known_iso_formats() {
+        let mut setup = Setup::from_toml(
+            r#"
+version = 1
+name = "limits"
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/unused"
+[recording.program]
+encoder = { codec = "h264" }
+[recording.iso]
+enabled = false
+encoder = { codec = "h264" }
+"#,
+        )
+        .unwrap();
+        let checks = |setup: &Setup, source_format: SourceFormatLookup<'_>| {
+            let checks = LinuxPlatform
+                .recording_format_checks(setup, source_format)
+                .unwrap();
+            assert!(
+                checks
+                    .iter()
+                    .all(|check| check.status == CheckStatus::Problem)
+            );
+            checks
+                .into_iter()
+                .map(|check| (check.name, check.detail))
+                .collect::<Vec<_>>()
+        };
+        // Supported 1080p60 and maximum 4K60/portrait outputs pass.
+        assert!(checks(&setup, &|_| None).is_empty());
+        for (width, height, fps) in [(3840, 2160, 60), (2160, 3840, 60), (1920, 1080, 60)] {
+            setup.canvas.width = width;
+            setup.canvas.height = height;
+            setup.canvas.fps = fps;
+            assert!(
+                checks(&setup, &|_| None).is_empty(),
+                "{width}x{height}@{fps}"
+            );
+        }
+        // The program output size, not a larger canvas, decides its limits.
+        setup.canvas.width = 4096;
+        setup.canvas.height = 2160;
+        assert_eq!(checks(&setup, &|_| None)[0].0, "recording format: program");
+        setup.recording.program.width = Some(1920);
+        setup.recording.program.height = Some(1080);
+        assert!(checks(&setup, &|_| None).is_empty());
+        setup.recording.program.width = None;
+        setup.recording.program.height = None;
+
+        // fps over 60 and width over 3840 are Problems with the rule's text.
+        setup.canvas.width = 1920;
+        setup.canvas.height = 1080;
+        setup.canvas.fps = 120;
+        let found = checks(&setup, &|_| None);
+        assert_eq!(found[0].0, "recording format: program");
+        assert!(found[0].1.contains("video.fps"), "{found:?}");
+        setup.canvas.width = 4096;
+        setup.canvas.height = 2160;
+        setup.canvas.fps = 30;
+        let found = checks(&setup, &|_| None);
+        assert_eq!(found[0].0, "recording format: program");
+        assert!(found[0].1.contains("video.width/height"), "{found:?}");
+
+        // Known ISO dimensions are checked; unknown ones still check format.
+        setup.canvas.width = 1920;
+        setup.canvas.height = 1080;
+        setup.sources.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "bars",
+                "kind": "test_pattern",
+                "width": 1920,
+                "height": 1080,
+                "fps": 60
+            }))
+            .unwrap(),
+        );
+        setup.recording.iso.enabled = true;
+        setup.recording.iso.sources = vec!["bars".into()];
+        assert!(checks(&setup, &|id| (id == "bars").then_some((3840, 2160, 60))).is_empty());
+        assert!(checks(&setup, &|_| None).is_empty());
+        let found = checks(&setup, &|id| (id == "bars").then_some((4096, 2160, 30)));
+        assert_eq!(found[0].0, "recording format: ISO bars");
+        assert!(found[0].1.contains("video.width/height"), "{found:?}");
+        let found = checks(&setup, &|id| (id == "bars").then_some((1920, 1080, 120)));
+        assert_eq!(found[0].0, "recording format: ISO bars");
+        assert!(found[0].1.contains("video.fps"), "{found:?}");
+
+        // Format problems need no source size.
+        setup.recording.iso.encoder.codec = Codec::Hevc;
+        let found = checks(&setup, &|_| None);
+        assert_eq!(found[0].0, "recording format: ISO bars");
+        assert!(
+            found[0].1.contains("h264 with bit_depth = 8 only"),
+            "{found:?}"
+        );
+
+        // Extra canvases use their own frame rate and scaled/portrait output size.
+        setup.recording.iso.enabled = false;
+        setup.vertical = Some(VerticalCanvas {
+            width: 4096,
+            height: 2160,
+            recording: Some(VerticalRecording {
+                encoder: isocast_protocol::Encoder {
+                    codec: Codec::H264,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let found = checks(&setup, &|_| None);
+        assert_eq!(found[0].0, "recording format: canvas vertical");
+        assert!(found[0].1.contains("video.width/height"), "{found:?}");
+        let recording = setup.vertical.as_mut().unwrap().recording.as_mut().unwrap();
+        recording.width = Some(1920);
+        recording.height = Some(1080);
+        assert!(checks(&setup, &|_| None).is_empty());
+        {
+            let vertical = setup.vertical.as_mut().unwrap();
+            vertical.width = 2160;
+            vertical.height = 3840;
+            vertical.fps = Some(60);
+            let recording = vertical.recording.as_mut().unwrap();
+            recording.width = None;
+            recording.height = None;
+        }
+        assert!(checks(&setup, &|_| None).is_empty());
+        setup.vertical.as_mut().unwrap().fps = Some(120);
+        let found = checks(&setup, &|_| None);
+        assert_eq!(found[0].0, "recording format: canvas vertical");
+        assert!(found[0].1.contains("video.fps"), "{found:?}");
     }
 }

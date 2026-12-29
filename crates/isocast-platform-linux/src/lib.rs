@@ -5,6 +5,7 @@ mod audio;
 mod browser;
 mod camera;
 mod encoder;
+mod format;
 pub mod frames;
 pub mod hotkeys;
 mod media;

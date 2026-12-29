@@ -1725,6 +1725,24 @@ type WriterInputs<F> = BTreeMap<String, Arc<FrameSlot<F>>>;
 /// Waits for an input's first frame, when the platform asks for it.
 type FirstFrame<'a, F> = Box<dyn Fn() -> Result<F> + 'a>;
 
+/// Refuse a take whose outputs this platform cannot write before any disk
+/// estimate or writer open.
+fn check_recording_formats<P: Platform>(
+    platform: &P,
+    setup: &Setup,
+    formats: &Formats,
+) -> Result<()> {
+    if let Some(checks) =
+        platform.recording_format_checks(setup, &|id| formats.video.get(id).copied())
+        && let Some(problem) = checks
+            .iter()
+            .find(|check| check.status == isocast_protocol::api::CheckStatus::Problem)
+    {
+        bail!("{}: {}", problem.name, problem.detail);
+    }
+    Ok(())
+}
+
 /// A writer for each file, or none if any can't be created, and notes on
 /// how the platform admitted them. A file whose source is in `inputs` waits
 /// briefly for that source's first frame.

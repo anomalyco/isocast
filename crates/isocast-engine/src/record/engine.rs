@@ -51,9 +51,9 @@ use super::{
     MONITOR_FPS, NoPicture, OnAir, Output, PROGRAM_WARM_TIMEOUT, Packet, RecordOptions, Report,
     SPACE_CHECK_INTERVAL, SPEED_MARGIN, SPLIT_LEAD, STALL_AFTER, START_DELAY, STATUS_INTERVAL,
     SessionControl, Shared, Slots, SourceFilters, SplitRefused, SplitTake, Take, WriterInputs,
-    create_writers, expand_home, interrupted_note, interrupted_sessions, is_program, live_status,
-    next_recording, plan_take, sidechain_sources, take_manifest, wait_for_first_picture,
-    wait_for_frame,
+    check_recording_formats, create_writers, expand_home, interrupted_note, interrupted_sessions,
+    is_program, live_status, next_recording, plan_take, sidechain_sources, take_manifest,
+    wait_for_first_picture, wait_for_frame,
 };
 use super::{AudioStopped, audio_stop_errors, file_audio_stops};
 use crate::audio_clock::AudioClock;
@@ -6686,6 +6686,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     }
     let first = plan_take(setup, &formats, &folder, 1)?;
     let plans = &first.plans;
+    // Check output formats and encoder limits before estimating disk space,
+    // so an unsupported format is never reported as a disk-space problem.
+    check_recording_formats(platform, setup, &formats)?;
     // Keep every ISO video and audio target (and masks of filtered ISO video
     // sources) active across the whole take, even for ISO-only recordings where
     // the source is never shown on any program canvas.
@@ -9046,8 +9049,8 @@ iso = {iso}
         use crate::{
             AudioEncoder, AudioRender, AudioSink, BrowserControl, BrowserPage, CameraRequest,
             CaptureFormat, EncodedVideo, FileWriter, Finished, FramePool, LiveAudioSpec,
-            LiveVideoSpec, MediaInfo, MediaPart, MediaReader, Platform, Probe, ScreenTarget, Time,
-            VideoEncoder, VideoSink, Volume, WriterSpec,
+            LiveVideoSpec, MediaInfo, MediaPart, MediaReader, Platform, Probe, ScreenTarget,
+            SourceFormatLookup, Time, VideoEncoder, VideoSink, Volume, WriterSpec,
         };
 
         type CameraHook = Arc<dyn Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync>;
@@ -9078,6 +9081,7 @@ iso = {iso}
             pub hides: bool,
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
             pub now_calls: Arc<std::sync::atomic::AtomicU64>,
+            pub recording_problem: Option<String>,
         }
 
         impl Inert {
@@ -9315,6 +9319,20 @@ iso = {iso}
                 _quality: f32,
             ) -> Result<(Vec<u8>, u32, u32)> {
                 bail!("inert")
+            }
+            fn recording_format_checks(
+                &self,
+                _setup: &isocast_protocol::Setup,
+                _source_format: SourceFormatLookup<'_>,
+            ) -> Option<Vec<isocast_protocol::api::Check>> {
+                self.recording_problem.as_ref().map(|detail| {
+                    vec![isocast_protocol::api::Check {
+                        name: "recording format: program".into(),
+                        status: isocast_protocol::api::CheckStatus::Problem,
+                        detail: detail.clone(),
+                        fix: None,
+                    }]
+                })
             }
             fn create_writer(&self, _spec: &WriterSpec) -> Result<Never> {
                 bail!("inert")
@@ -10887,6 +10905,49 @@ encoder = { codec = "hevc", quality = 70 }
         engine.stop();
     }
 
+    #[test]
+    fn recording_format_problem_is_refused_before_writers() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 320
+height = 180
+fps = 60
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "h264", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let formats = Formats {
+            video: BTreeMap::new(),
+            audio: Default::default(),
+            stinger_audio: false,
+            cameras: Default::default(),
+            recording: 1,
+        };
+        let platform = inert::Inert {
+            recording_problem: Some(
+                "video.encoder: Linux recording supports h264 with bit_depth = 8 only".into(),
+            ),
+            ..Default::default()
+        };
+        let err = check_recording_formats(&platform, &setup, &formats).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("recording format: program"), "{message}");
+        assert!(
+            message.contains("video.encoder: Linux recording supports"),
+            "{message}"
+        );
+        check_recording_formats(&inert::Inert::default(), &setup, &formats).unwrap();
+    }
+
     /// Recording acquires `Platform::keep_awake("Isocast is recording")` and
     /// releases the guard even when startup fails.
     #[test]
@@ -11327,6 +11388,41 @@ encoder = { codec = "hevc", quality = 70 }
             app: "Isocast".into(),
             details,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_omits_macos_folder_permission_warning_on_linux() {
+        let setup = Setup::from_toml(
+            r#"
+version = 1
+name = "folder access"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "photo"
+kind = "image"
+path = "~/Downloads/photo.png"
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "h264" }
+"#,
+        )
+        .unwrap();
+        let report =
+            crate::doctor::doctor_writing(&inert::Inert::default(), Some(&setup), None, &|_| false);
+        assert!(
+            !report
+                .checks
+                .iter()
+                .any(|check| check.name == "folder access")
+        );
     }
 
     #[test]

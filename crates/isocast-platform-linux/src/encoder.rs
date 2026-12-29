@@ -328,18 +328,12 @@ impl Encoder {
     }
 
     fn configured(spec: &LiveVideoSpec, qp: Option<u8>) -> Result<Self> {
-        if spec.width < 16
-            || spec.height < 16
-            || !spec.width.is_multiple_of(2)
-            || !spec.height.is_multiple_of(2)
-            || spec.width.max(spec.height) > 3840
-            || spec.width.min(spec.height) > 2160
-        {
+        if !crate::format::dimensions_supported(spec.width, spec.height) {
             bail!(
                 "video.width/height: OpenH264 requires even dimensions from 16 up to 3840x2160 (or portrait)"
             );
         }
-        if !(1..=60).contains(&spec.fps) {
+        if !crate::format::fps_supported(spec.fps) {
             bail!("video.fps: Linux software H.264 supports 1..=60");
         }
         if !(1..=MAX_KBPS).contains(&spec.bitrate_kbps) || spec.keyframe_interval == 0 {
