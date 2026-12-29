@@ -37,7 +37,7 @@ Production deploys run automatically through
 `.github/workflows/deploy-website.yml` or
 `.github/release/cloudflare-token.sh`, and on manual `workflow_dispatch` from
 `main` (in the `production` environment, on `ubuntu-24.04` with Node 24).
-Before minting any credential, the job runs `npm ci` and
+Before minting any credential, the job runs `npm ci`, `npm test` and
 `npx cf deploy --dry-run`. It then assumes
 `arn:aws:iam::604439173067:role/github/isocast-production` via OIDC
 (`output-env-credentials: false`), mints a short-lived, step-scoped Cloudflare
@@ -50,6 +50,7 @@ To dry-run asset packaging locally from `website/`:
 
 ```sh
 npm ci            # once, and after package-lock.json changes
+npm test          # loader and recovery regression tests (Node only)
 npm run check     # cf deploy --dry-run --profile work: builds, uploads nothing
 ```
 
@@ -65,9 +66,10 @@ Everything in `website/public/`:
   `site.webmanifest`, `favicon.ico` and `_headers` (response headers, which
   Cloudflare applies and doesn't serve as a file);
 - `style.css`, `boot.js` (OS-aware download handler, streaming WASM progress,
-  Data Saver / 2G prompt, and `BUILD` / `RAW_WASM` / `WIRE_LABEL`) and
+  Data Saver / 2G prompt, and `BUILD` / `RAW_WASM` / `WIRE_LABEL`),
   `loader.js` (dual-GPU variant selector and WebGL2 fallback loader,
-  originally copied from Rune's `scripts/web-loader.mjs`);
+  originally copied from Rune's `scripts/web-loader.mjs`) and `recovery.js`
+  (restores the static poster and visible Retry after a late GPU failure);
 - `app.js` and `app_bg.wasm` (WebGPU build), `app-webgl.js` and
   `app-webgl_bg.wasm` (WebGL2 fallback build), and `snippets/`
   (`wasm-bindgen` JS helpers in hashed subdirectories);
@@ -105,9 +107,9 @@ Everything in `website/public/`:
 
 Cache rules in `_headers`:
 
-- `/`, `/index.html`, `/404.html`, `/style.css`, `/boot.js`, `/loader.js` and
-  `/llms.txt`: `public, max-age=0, must-revalidate` (`/llms.txt` also sets
-  `Content-Type: text/plain; charset=utf-8`).
+- `/`, `/index.html`, `/404.html`, `/style.css`, `/boot.js`, `/loader.js`,
+  `/recovery.js` and `/llms.txt`: `public, max-age=0, must-revalidate`
+  (`/llms.txt` also sets `Content-Type: text/plain; charset=utf-8`).
 - `/*.wasm`, `/app.js`, `/app-webgl.js` and `/snippets/*`:
   `public, max-age=31536000, immutable`. `snippets/` uses `wasm-bindgen`
   content hashes, while `app*.js` and `*_bg.wasm` rely on `?v=<BUILD>` passed
