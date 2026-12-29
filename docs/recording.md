@@ -439,6 +439,28 @@ on; a change that keeps the picked inputs records on. (Without `channels`
 nothing stops: see above.) In the app: the
 source's Properties (Channels).
 
+## iPhone and iPad sound
+
+An iPhone or iPad connected over USB is listed twice by `isocast devices`:
+as a `device_screen` camera, and under the microphones for the sound it
+plays. Record that sound with a microphone source that has the device's id.
+Its whole name works too, unless a real microphone's name contains it, as
+an iPhone's own microphone can. Part of a name only finds real microphones:
+
+```toml
+[[sources]]
+id = "ipad-audio"
+kind = "microphone"
+device = "My iPad"
+```
+
+macOS needs Camera access as well as Microphone access for it, since the
+sound and picture are one device.
+
+While it is captured, the device's own speaker can go quiet, because its sound
+goes to the Mac instead. Some apps pause what they are playing when capture
+starts.
+
 ## An audio source that stops while recording
 
 A microphone unplugged, a picked input gone or an app's audio tap ending

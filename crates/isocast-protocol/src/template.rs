@@ -742,11 +742,11 @@ impl Built {
                 "default".to_string(),
             ),
             Some(query) => {
-                let found = find(microphones, query, |m| (&m.id, &m.name));
+                let found = devices.find_microphone(query);
                 let device = found.map(|found| {
                     let same = microphones.iter().filter(|m| m.name == found.name);
                     match same.count() {
-                        1 => found.name.clone(),
+                        1 if !devices.is_device_screen(&found.id) => found.name.clone(),
                         _ => found.id.clone(),
                     }
                 });
@@ -1612,7 +1612,7 @@ fn same_input(a: &SourceKind, b: &SourceKind, devices: &Devices) -> bool {
     let camera = |query: &str| find(&devices.cameras, query, |c| (&c.id, &c.name));
     let microphone = |query: &str| match query {
         "default" => devices.microphones.iter().find(|m| m.default),
-        query => find(&devices.microphones, query, |m| (&m.id, &m.name)),
+        query => devices.find_microphone(query),
     };
     match (a, b) {
         (Display(a), Display(b)) => {

@@ -1613,7 +1613,7 @@ A microphone or audio interface input.
 | Field | Type | Description |
 |---|---|---|
 | `channels` | list of integer (optional) | Which of the device's input channels to record, numbered from 1 as `isocast devices` lists them: one (`[1]`, a mic on input 1) is recorded as centred mono at full level; two (`[1, 2]`, `[3, 4]`) as left and right. Absent records inputs 1 and 2 as left and right (a 1-input device's input as one channel), on larger interfaces too; pick other inputs here. |
-| `device` | string | "default", or an id, name or part of a name from `isocast devices`. Default `"default"`. |
+| `device` | string | "default", or an id, name or part of a name from `isocast devices`. An iPhone or iPad connected over USB (its screen's sound) goes by its id or whole name. Default `"default"`. |
 | `device_model` | string (optional) | Remembered model id of the microphone, paired with `device_name` when falling back after a port change. |
 | `device_name` | string (optional) | Remembered display name of the microphone, used as a fallback if its USB port or cable changes and gives it a new id. |
 

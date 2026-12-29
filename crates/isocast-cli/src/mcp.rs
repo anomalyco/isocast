@@ -1696,7 +1696,8 @@ impl Isocast {
 
     #[tool(
         description = "Displays, windows, cameras (capture cards, Continuity Camera, iPhone \
-                       screens over USB), microphones with their ids and formats, audio \
+                       screens over USB), microphones (and the sound of those \
+                       screens) with their ids and formats, audio \
                        outputs (for audio.monitoring_device), and the screen/camera/microphone \
                        permissions.",
         annotations(read_only_hint = true)
