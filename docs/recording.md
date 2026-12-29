@@ -486,9 +486,11 @@ source's own track in an ISO file, or the program mix it was mixed into
 (the program and vertical program files). `time_seconds` is on the take's
 timeline, like markers: the end of the last audio it delivered. A take
 split off after it began holds it from 0, its reason starting "it stopped
-before this take began". The engine opens a failed source again only if
-the recording didn't list it for an ISO file; the program mix then plays
-it again from `resumed_seconds`. The field is absent when nothing
+before this take began". The engine retries a failed source (other than
+an ended screen share); the program mix plays it again from
+`resumed_seconds`, and an ISO track does too when the reopened capture
+keeps the same channel count (otherwise the ISO track stays silent to the
+end of the recording). The field is absent when nothing
 stopped, so other manifests are unchanged. The app shows a notice when
 the recording stops.
 

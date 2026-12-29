@@ -51,9 +51,9 @@ use super::{
     MONITOR_FPS, NoPicture, OnAir, Output, PROGRAM_WARM_TIMEOUT, Packet, RecordOptions, Report,
     SPACE_CHECK_INTERVAL, SPEED_MARGIN, SPLIT_LEAD, STALL_AFTER, START_DELAY, STATUS_INTERVAL,
     SessionControl, Shared, Slots, SourceFilters, SplitRefused, SplitTake, Take, WriterInputs,
-    create_writers, expand_home, interrupted_note, interrupted_sessions, is_program, live_status,
-    next_recording, plan_take, sidechain_sources, take_manifest, wait_for_first_picture,
-    wait_for_frame,
+    check_recording_formats, create_writers, expand_home, interrupted_note, interrupted_sessions,
+    is_program, live_status, next_recording, plan_take, sidechain_sources, take_manifest,
+    wait_for_first_picture, wait_for_frame,
 };
 use super::{AudioStopped, audio_stop_errors, file_audio_stops};
 use crate::audio_clock::AudioClock;
@@ -370,6 +370,11 @@ impl<F: Clone> Routes<F> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.list.read().is_empty()
+    }
+
+    /// Whether any active route feeds a recording file writer.
+    fn has_recording_audio(&self) -> bool {
+        self.list.read().iter().any(|route| route.recording_audio)
     }
 
     /// Drop every output, so their receivers see the producer is gone.
@@ -1033,8 +1038,37 @@ struct State<P: Platform> {
     reopen_after: HashSet<String>,
     /// Bumped on `reopen` so an in-flight open cannot install a stale capture.
     reopen_gen: HashMap<String, u64>,
+    /// Audio routes of a source whose capture is reopening, kept by id so
+    /// the reopened reader delivers to the same outputs (program mix, ISO
+    /// files, monitor) instead of leaving recording tracks silently dead.
+    /// The old channel count guards fixed-layout recording tracks.
+    retained_audio_routes: HashMap<String, RetainedAudioRoutes<P::Frame>>,
     /// The revision of `setup` (the daemon's count of applied changes).
     revision: u64,
+}
+
+/// A source's retained route table and the channel count its recording
+/// tracks were laid out for.
+struct RetainedAudioRoutes<F> {
+    routes: Arc<Routes<F>>,
+    channels: u32,
+}
+
+impl<F> RetainedAudioRoutes<F> {
+    /// Remember `audio`'s route table and its channel layout.
+    fn keep(audio: &AudioRun<F>) -> Self {
+        Self {
+            routes: audio.routes.clone(),
+            channels: audio.channels,
+        }
+    }
+
+    /// Keep the routes only when the reopened capture has the same channel
+    /// layout. Fixed-layout file tracks cannot take a different interleaving,
+    /// and a capture with no audio has nothing to feed them.
+    fn reuse_for(self, channels: Option<u32>) -> Option<Arc<Routes<F>>> {
+        (channels == Some(self.channels)).then_some(self.routes)
+    }
 }
 
 /// One of the engine's sources.
@@ -1215,21 +1249,28 @@ impl<P: Platform> Inner<P> {
                 at,
                 reason: reason.to_string(),
                 resumed: None,
+                resumed_routes: None,
             });
             self.audio_stop_changes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     /// Audio source `id` delivered its first audio, at `at`: if the running
-    /// recording noted it as stopped, it is back from there.
-    fn audio_resumed(&self, id: &str, at: Time) {
+    /// recording noted it as stopped, it is back from there. `routes_reused`
+    /// says whether this reader feeds the retained route table whose file
+    /// tracks still have the matching channel layout.
+    fn audio_resumed(&self, id: &str, at: Time, routes_reused: bool) {
         if let Some(stops) = self.audio_stops.lock().as_mut()
             && let Some(stop) = stops
                 .iter_mut()
                 .rev()
                 .find(|stop| stop.source == id && stop.resumed.is_none())
         {
-            stop.resumed = Some(at.max(stop.at));
+            let at = at.max(stop.at);
+            stop.resumed = Some(at);
+            if routes_reused {
+                stop.resumed_routes = Some(at);
+            }
             self.audio_stop_changes.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1479,6 +1520,7 @@ impl<P: Platform> Engine<P> {
                 ended_screens: HashSet::new(),
                 reopen_after: HashSet::new(),
                 reopen_gen: HashMap::new(),
+                retained_audio_routes: HashMap::new(),
                 revision: 0,
             }),
             wanted: Critical::new(false),
@@ -2049,6 +2091,15 @@ impl<P: Platform> Engine<P> {
                 return false;
             }
             let old = state.sources.remove(id);
+            if let Some(audio) = old
+                .as_ref()
+                .filter(|old| old.run == SourceRun::Failed)
+                .and_then(|old| old.audio.as_ref())
+            {
+                state
+                    .retained_audio_routes
+                    .insert(id.to_string(), RetainedAudioRoutes::keep(audio));
+            }
             if old.is_some() || inner.opening.lock().contains(id) {
                 *state.reopen_gen.entry(id.to_string()).or_default() += 1;
             }
@@ -3265,6 +3316,7 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
             .collect();
         for id in gone {
             closed.extend(state.sources.remove(&id));
+            state.retained_audio_routes.remove(&id);
         }
         let closing = (!closed.is_empty())
             .then(|| publish(inner, &mut state))
@@ -3294,6 +3346,7 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
                     (None, None, None)
                 } else {
                     let open_gen = state.reopen_gen.get(&id).copied().unwrap_or(0);
+                    let mut retained = None;
                     let dead = state.sources.get_mut(&id).and_then(|live| {
                         if timed_retry {
                             live.retry_after = Some(inner.platform.now() + RETRY_INTERVAL);
@@ -3301,9 +3354,13 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
                         let video = live.video.take();
                         let audio = live.audio.take();
                         let opened = live.opened.take();
+                        retained = audio.as_ref().map(RetainedAudioRoutes::keep);
                         (video.is_some() || audio.is_some() || opened.is_some())
                             .then_some((video, audio, opened))
                     });
+                    if let Some(retained) = retained {
+                        state.retained_audio_routes.insert(id.clone(), retained);
+                    }
                     let closing = dead.is_some().then(|| publish(inner, &mut state)).flatten();
                     (dead, closing, Some(open_gen))
                 }
@@ -3338,6 +3395,15 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
                 } else {
                     let open_gen = state.reopen_gen.get(&id).copied().unwrap_or(0);
                     let old = state.sources.insert(id.clone(), pending);
+                    if let Some(audio) = old
+                        .as_ref()
+                        .filter(|old| old.run == SourceRun::Failed)
+                        .and_then(|old| old.audio.as_ref())
+                    {
+                        state
+                            .retained_audio_routes
+                            .insert(id.clone(), RetainedAudioRoutes::keep(audio));
+                    }
                     let closing = publish(inner, &mut state);
                     (old, closing, Some(open_gen))
                 }
@@ -3372,19 +3438,44 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
                 .and_then(|r| r);
             let mut state = inner.state.lock();
             let current = state.setup.clone();
-            let wanted = !inner.stopping.load(Ordering::SeqCst)
+            let still_needed = !inner.stopping.load(Ordering::SeqCst)
+                && (needed_sources(&current).contains(&id)
+                    || inner.camera_source.lock().as_ref() == Some(&id));
+            let wanted = still_needed
                 && state.reopen_gen.get(&id).copied().unwrap_or(0) == open_gen
                 && definition_of(&inner.platform, &current, &id) == definition
                 // It may hold a picture of an app hidden while it opened.
-                && hidden_apps(&current, &id) == hidden_apps(&setup, &id)
-                && (needed_sources(&current).contains(&id)
-                    || inner.camera_source.lock().as_ref() == Some(&id));
+                && hidden_apps(&current, &id) == hidden_apps(&setup, &id);
             let mut replaced = None;
             let mut removed = None;
             let mut closing = None;
             let event = if wanted {
                 let live = match result {
-                    Ok(opened) => Live::running(&inner, &current, &id, definition, opened),
+                    Ok(opened) => {
+                        // Fixed-layout ISO/file tracks may only keep their
+                        // routes when the reopened capture has the same
+                        // interleaved channel count. Otherwise give the new
+                        // reader fresh routes (the program mix reconnects to
+                        // them) and leave the old file track honestly ended.
+                        let routes = state
+                            .retained_audio_routes
+                            .remove(&id)
+                            .and_then(|retained| {
+                                retained
+                                    .reuse_for(opened.audio.as_ref().map(|audio| audio.channels))
+                            });
+                        // Re-pin a recovered source that still feeds an ISO
+                        // audio writer so a later mid-recording edit cannot
+                        // silently drop the track without an audio_stops entry.
+                        // `record()` drops `Unroute` before `release_pins()`
+                        // takes `inner.state`, so the pin cannot outlive it.
+                        if routes.as_deref().is_some_and(Routes::has_recording_audio)
+                            && !state.pins.iter().any(|pin| pin == &id)
+                        {
+                            state.pins.push(id.clone());
+                        }
+                        Live::running(&inner, &current, &id, definition, opened, routes)
+                    }
                     Err(err) if err.is::<crate::NotChosen>() => {
                         Live::waiting_for_pick(definition, &id, err)
                     }
@@ -3455,6 +3546,9 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
                 }
                 if !pinned(&state, &id) {
                     removed = state.sources.remove(&id);
+                    if !still_needed {
+                        state.retained_audio_routes.remove(&id);
+                    }
                 }
                 None
             };
@@ -3571,13 +3665,16 @@ impl<P: Platform> Live<P> {
             || (self.run == SourceRun::Opening && self.opened.is_some())
     }
 
-    /// A source that opened: its audio gets a reader of its own.
+    /// A source that opened: its audio gets a reader of its own, sending
+    /// through `routes` when they were kept from the previous capture so
+    /// recording and live routes survive a reconnect.
     fn running(
         inner: &Arc<Inner<P>>,
         setup: &Setup,
         id: &str,
         definition: serde_json::Value,
         mut opened: source::Opened<P>,
+        routes: Option<Arc<Routes<P::Frame>>>,
     ) -> Self {
         let moved = opened.warning.take();
         let video = opened.video.take();
@@ -3603,7 +3700,7 @@ impl<P: Platform> Live<P> {
             );
             let sparse = super::file::AudioTiming::new(setup.source(id)).sparse;
             let microphone = setup.source(id).is_some_and(|s| s.kind.is_microphone());
-            AudioRun::spawn(inner, id, audio, tap, sparse, microphone)
+            AudioRun::spawn(inner, id, audio, tap, sparse, microphone, routes)
         });
         Self {
             definition,
@@ -3791,8 +3888,10 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
         mut tap: Tap,
         sparse: bool,
         microphone: bool,
+        routes: Option<Arc<Routes<F>>>,
     ) -> Self {
-        let routes: Arc<Routes<F>> = Arc::default();
+        let routes_reused = routes.is_some();
+        let routes: Arc<Routes<F>> = routes.unwrap_or_default();
         let meter: Arc<Lock<SourceMeter>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let channels = audio.channels;
@@ -3901,7 +4000,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
                                 // A source a recording noted as stopped is
                                 // back (the engine opened it again).
                                 if last_end.load(Ordering::Relaxed) == i64::MIN {
-                                    fault_inner.audio_resumed(&id, pts);
+                                    fault_inner.audio_resumed(&id, pts, routes_reused);
                                 }
                                 let frames = (samples.len() / frame_samples) as u64;
                                 last_end.store(
@@ -5665,9 +5764,9 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                         inner.audio_stopped(id, at, &reason);
                     }
                     if !screen_ended {
-                        // Its ISO file or ISO audio route has ended with this
-                        // capture; unpin so the 5 s retry and device changes
-                        // can bring it back for the program and stream.
+                        // Unpin so the 5 s retry and device changes can bring
+                        // it back; a reopened capture with the same audio
+                        // channel count reuses its ISO audio routes and re-pins.
                         let was_pinned = pins.iter().any(|pin| pin == id);
                         pins.retain(|pin| pin != id);
                         reopen_after.remove(id);
@@ -6686,6 +6785,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     }
     let first = plan_take(setup, &formats, &folder, 1)?;
     let plans = &first.plans;
+    // Check output formats and encoder limits before estimating disk space,
+    // so an unsupported format is never reported as a disk-space problem.
+    check_recording_formats(platform, setup, &formats)?;
     // Keep every ISO video and audio target (and masks of filtered ISO video
     // sources) active across the whole take, even for ISO-only recordings where
     // the source is never shown on any program canvas.
@@ -9046,8 +9148,8 @@ iso = {iso}
         use crate::{
             AudioEncoder, AudioRender, AudioSink, BrowserControl, BrowserPage, CameraRequest,
             CaptureFormat, EncodedVideo, FileWriter, Finished, FramePool, LiveAudioSpec,
-            LiveVideoSpec, MediaInfo, MediaPart, MediaReader, Platform, Probe, ScreenTarget, Time,
-            VideoEncoder, VideoSink, Volume, WriterSpec,
+            LiveVideoSpec, MediaInfo, MediaPart, MediaReader, Platform, Probe, ScreenTarget,
+            SourceFormatLookup, Time, VideoEncoder, VideoSink, Volume, WriterSpec,
         };
 
         type CameraHook = Arc<dyn Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync>;
@@ -9079,6 +9181,7 @@ iso = {iso}
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
             pub identity_calls: Arc<std::sync::atomic::AtomicU64>,
             pub now_calls: Arc<std::sync::atomic::AtomicU64>,
+            pub recording_problem: Option<String>,
         }
 
         impl Inert {
@@ -9320,6 +9423,20 @@ iso = {iso}
                 _quality: f32,
             ) -> Result<(Vec<u8>, u32, u32)> {
                 bail!("inert")
+            }
+            fn recording_format_checks(
+                &self,
+                _setup: &isocast_protocol::Setup,
+                _source_format: SourceFormatLookup<'_>,
+            ) -> Option<Vec<isocast_protocol::api::Check>> {
+                self.recording_problem.as_ref().map(|detail| {
+                    vec![isocast_protocol::api::Check {
+                        name: "recording format: program".into(),
+                        status: isocast_protocol::api::CheckStatus::Problem,
+                        detail: detail.clone(),
+                        fix: None,
+                    }]
+                })
             }
             fn create_writer(&self, _spec: &WriterSpec) -> Result<Never> {
                 bail!("inert")
@@ -9840,6 +9957,629 @@ encoder = { codec = "hevc", quality = 70 }
                 }
             }
         }
+    }
+
+    /// A capture that disconnects and reopens keeps its audio routes, so
+    /// recording file tracks (not only the program mix) get audio again.
+    #[test]
+    fn audio_routes_survive_capture_reconnect() {
+        let setup = Setup::from_json(
+            r#"{
+            "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+            "sources": [{"id":"mic","kind":"microphone","device":"fake-mic"}],
+            "scenes": [{"id":"live"}],
+            "recording": {"folder": "/nonexistent/isocast-engine-test",
+                "program": {"encoder": {"codec":"hevc"}, "audio":["mic"]}}
+        }"#,
+        )
+        .unwrap();
+        let (sinks_tx, sinks_rx) = mpsc::channel::<crate::AudioSink>();
+        let opens = Arc::new(AtomicU64::new(0));
+        let mut platform = inert::Inert::default();
+        let hook_clock = platform.clone();
+        let hook_opens = opens.clone();
+        platform.microphone = Some(Arc::new(move |_, sink| {
+            if hook_opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Let Engine::start finish without waiting for its frame timeout.
+                (sink.samples)(&[0.25; 480], hook_clock.now());
+            }
+            sinks_tx.send(sink).unwrap();
+            Ok(1)
+        }));
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(
+            &|| {
+                opens.load(Ordering::SeqCst) == 1
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+            },
+            "mic running",
+        );
+        let routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        // A recording-style raw audio route, as an ISO file would add.
+        let (tx, rx) = sync_channel(8);
+        let missed = Arc::new(AtomicU64::new(0));
+        let key = routes.add_counted(tx.into(), 0, platform.now(), None, Some(missed), true);
+        *engine.inner.audio_stops.lock() = Some(Vec::new());
+
+        let first = sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        (first.samples)(&[0.25; 480], platform.now());
+        let first_packet = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the file route receives audio before the disconnect");
+        let Packet::Audio { samples, .. } = first_packet else {
+            panic!("expected audio on the file route");
+        };
+        assert_eq!(samples[0], 0.25);
+
+        // The capture disconnects; housekeeping reports the loss and retries.
+        (first.stopped)("PipeWire capture: audio stream disconnected".into());
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .iter()
+                    .any(|s| s.source == "mic" && s.state == SourceRun::Failed)
+            },
+            "mic failed",
+        );
+        {
+            let stops = engine.inner.audio_stops.lock();
+            let stops = stops.as_ref().unwrap();
+            assert_eq!(stops.len(), 1, "{stops:?}");
+            assert_eq!(stops[0].resumed, None);
+        }
+        // Jump past the retry interval instead of sleeping five seconds.
+        platform
+            .clock_offset_ns
+            .fetch_add(6_000_000_000, Ordering::Relaxed);
+        wait_for(
+            &|| {
+                opens.load(Ordering::SeqCst) == 2
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+            },
+            "mic reopened",
+        );
+        let reopened = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        assert!(
+            Arc::ptr_eq(&routes, &reopened),
+            "a reopened capture must keep the routes ISO files and the mix use"
+        );
+        assert!(
+            engine.recording_uses("mic"),
+            "a reopened capture still feeding a recording route must be re-pinned"
+        );
+
+        let second = sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        (second.samples)(&[0.5; 480], platform.now());
+        // Drain an already-queued pre-disconnect block if one is left.
+        loop {
+            let packet = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the file route receives audio after the reconnect");
+            if let Packet::Audio { samples, .. } = packet
+                && samples.first() == Some(&0.5)
+            {
+                break;
+            }
+        }
+        wait_for(
+            &|| {
+                engine
+                    .inner
+                    .audio_stops
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .first()
+                    .is_some_and(|stop| stop.resumed.is_some())
+            },
+            "audio stop marked resumed",
+        );
+        assert!(
+            engine
+                .inner
+                .audio_stops
+                .lock()
+                .as_ref()
+                .unwrap()
+                .first()
+                .is_some_and(|stop| stop.resumed_routes.is_some()),
+            "reused routes report the file tracks resumed too"
+        );
+        routes.remove(key);
+        engine.release_pins();
+        assert!(!engine.recording_uses("mic"));
+        engine.stop();
+    }
+
+    #[test]
+    fn retained_routes_reuse_only_matching_channel_counts() {
+        let routes = Arc::new(Routes::<()>::default());
+        let retained = |channels| RetainedAudioRoutes {
+            routes: routes.clone(),
+            channels,
+        };
+        assert!(retained(1).reuse_for(Some(1)).is_some());
+        assert!(retained(1).reuse_for(Some(2)).is_none());
+        assert!(retained(1).reuse_for(None).is_none());
+    }
+
+    /// A reopened capture whose channel count changed must not feed its new
+    /// interleaved layout into the old ISO/file route; program audio still
+    /// recovers through a fresh route and mix input.
+    #[test]
+    fn changed_channel_reconnect_uses_fresh_routes_and_recovers_program() {
+        let setup = Setup::from_json(
+            r#"{
+            "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+            "sources": [{"id":"mic","kind":"microphone","device":"fake-mic"}],
+            "scenes": [{"id":"live"}],
+            "recording": {"folder": "/nonexistent/isocast-engine-test",
+                "program": {"encoder": {"codec":"hevc"}, "audio":["mic"]}}
+        }"#,
+        )
+        .unwrap();
+        let (sinks_tx, sinks_rx) = mpsc::channel::<(
+            crate::SamplesCallback,
+            Box<dyn Fn(String) + Send + Sync>,
+            u32,
+        )>();
+        let opens = Arc::new(AtomicU64::new(0));
+        let mut platform = inert::Inert::default();
+        let hook_clock = platform.clone();
+        let hook_opens = opens.clone();
+        platform.microphone = Some(Arc::new(move |_, sink| {
+            let crate::AudioSink {
+                samples, stopped, ..
+            } = sink;
+            let n = hook_opens.fetch_add(1, Ordering::SeqCst);
+            let channels = if n == 1 { 2 } else { 1 };
+            if n == 0 {
+                samples(&[0.25; 480], hook_clock.now());
+            }
+            sinks_tx.send((samples, stopped, channels)).unwrap();
+            Ok(channels)
+        }));
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(
+            &|| {
+                opens.load(Ordering::SeqCst) == 1
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+            },
+            "mic running",
+        );
+        let old_routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        let (tx, rx) = sync_channel(8);
+        let missed = Arc::new(AtomicU64::new(0));
+        let key = old_routes.add_counted(tx.into(), 0, platform.now(), None, Some(missed), true);
+        let program = engine
+            .program_tap_source()
+            .tap_inner(256, Arc::new(AtomicU64::new(0)), false)
+            .unwrap();
+        *engine.inner.audio_stops.lock() = Some(Vec::new());
+
+        let (first_samples, first_stopped, first_channels) =
+            sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(first_channels, 1);
+        first_samples(&[0.25; 480], platform.now());
+        let Packet::Audio { samples, .. } = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("old route receives audio before reconnect")
+        else {
+            panic!("expected audio on the old route");
+        };
+        assert_eq!(samples.len(), 480);
+
+        first_stopped("PipeWire capture: audio stream disconnected".into());
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .iter()
+                    .any(|s| s.source == "mic" && s.state == SourceRun::Failed)
+            },
+            "mic failed",
+        );
+        // Expire the retry timer without jumping the engine clock.
+        engine
+            .inner
+            .state
+            .lock()
+            .sources
+            .get_mut("mic")
+            .unwrap()
+            .retry_after = Some(platform.now());
+        wait_for(
+            &|| {
+                opens.load(Ordering::SeqCst) == 2
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+            },
+            "mic reopened with changed channels",
+        );
+        let status = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "mic")
+            .unwrap();
+        assert_eq!(status.channels, Some(2));
+        let new_routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&old_routes, &new_routes),
+            "a changed channel count must not reuse the old routes"
+        );
+
+        let (second_samples, second_stopped, second_channels) =
+            sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(second_channels, 2);
+        second_samples(&[0.75; 960], platform.now());
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the old ISO/file route must not receive the reopened stereo layout"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut heard = false;
+        while std::time::Instant::now() < deadline && !heard {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program
+                .packets
+                .recv_timeout(left.min(Duration::from_millis(200)))
+                && samples.iter().any(|s| *s > 0.6)
+            {
+                heard = true;
+            }
+        }
+        assert!(heard, "program mix must recover with the new stereo input");
+        {
+            let stops = engine.inner.audio_stops.lock();
+            let stops = stops.as_ref().unwrap();
+            assert_eq!(stops.len(), 1);
+            assert!(
+                stops[0].resumed.is_some(),
+                "program audio must report resumed"
+            );
+            assert_eq!(
+                stops[0].resumed_routes, None,
+                "the old file routes did not resume with changed channels"
+            );
+        }
+
+        // Returning to the original one-channel layout after another loss is
+        // a fresh route table too, never the retired mono or stereo one.
+        second_stopped("second disconnect".into());
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .iter()
+                    .any(|s| s.source == "mic" && s.state == SourceRun::Failed)
+            },
+            "mic failed again",
+        );
+        engine
+            .inner
+            .state
+            .lock()
+            .sources
+            .get_mut("mic")
+            .unwrap()
+            .retry_after = Some(platform.now());
+        wait_for(
+            &|| {
+                opens.load(Ordering::SeqCst) == 3
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+            },
+            "mic reopened back on one channel",
+        );
+        let status = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "mic")
+            .unwrap();
+        assert_eq!(status.channels, Some(1));
+        let restored_routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&old_routes, &restored_routes)
+                && !Arc::ptr_eq(&new_routes, &restored_routes),
+            "returning to one channel must not reuse either old route table"
+        );
+        let (third_samples, _, third_channels) =
+            sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(third_channels, 1);
+        third_samples(&[0.9; 480], platform.now());
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the ended ISO route must stay silent after returning to one channel"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut heard = false;
+        while std::time::Instant::now() < deadline && !heard {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program
+                .packets
+                .recv_timeout(left.min(Duration::from_millis(200)))
+                && samples.iter().any(|s| *s > 0.8)
+            {
+                heard = true;
+            }
+        }
+        assert!(
+            heard,
+            "program mix must recover after returning to one channel"
+        );
+        {
+            let stops = engine.inner.audio_stops.lock();
+            let stops = stops.as_ref().unwrap();
+            assert_eq!(stops.len(), 2);
+            assert!(
+                stops[1].resumed.is_some(),
+                "program audio must report the second resume"
+            );
+            assert_eq!(
+                stops[1].resumed_routes, None,
+                "the ended ISO route stays ended across repeated layout changes"
+            );
+        }
+
+        old_routes.remove(key);
+        engine.stop();
+    }
+
+    /// While healthy, an ISO microphone is pinned against a device/channel
+    /// edit; after the capture fails and unpins, changing it to stereo
+    /// reopens with fresh routes and program recovery, not old ISO routes.
+    #[test]
+    fn failed_pinned_microphone_channel_edit_reopens_with_fresh_routes() {
+        let setup = Setup::from_json(
+            r#"{
+            "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+            "sources": [
+                {"id":"bars","kind":"test_pattern","width":64,"height":64,"fps":30},
+                {"id":"mic","kind":"microphone","device":"fake-mic","channels":[1]}
+            ],
+            "scenes": [{"id":"main","items":[{"source":"bars","rect":{"x":0,"y":0,"width":64,"height":64}}]}],
+            "recording": {"folder": "/nonexistent/isocast-engine-test",
+                "program": {"encoder": {"codec":"hevc"}, "audio":["mic"]},
+                "iso": {"enabled":true,"sources":["bars"],"audio":["mic"],"encoder":{"codec":"hevc"}}}
+        }"#,
+        )
+        .unwrap();
+        type StopFn = Box<dyn Fn(String) + Send + Sync>;
+        let stops: Arc<Lock<HashMap<String, StopFn>>> = Arc::default();
+        let hook_stops = stops.clone();
+        let (sinks_tx, sinks_rx) = mpsc::channel::<(crate::SamplesCallback, u32)>();
+        let opens = Arc::new(AtomicU64::new(0));
+        let warnings: Arc<Lock<Vec<String>>> = Arc::default();
+        let mut platform = inert::Inert::default();
+        let hook_clock = platform.clone();
+        let hook_opens = opens.clone();
+        platform.microphone = Some(Arc::new(move |device, sink| {
+            let crate::AudioSink {
+                samples, stopped, ..
+            } = sink;
+            let n = hook_opens.fetch_add(1, Ordering::SeqCst);
+            let channels = match device {
+                "fake-mic" => 1,
+                "fake-mic-stereo" => 2,
+                other => anyhow::bail!("no microphone matches {other:?}"),
+            };
+            if n == 0 {
+                samples(&[0.25; 480], hook_clock.now());
+            }
+            hook_stops.lock().insert(device.to_string(), stopped);
+            sinks_tx.send((samples, channels)).unwrap();
+            Ok(channels)
+        }));
+        let on_event: OnEngineEvent = Arc::new({
+            let warnings = warnings.clone();
+            move |event| {
+                if let EngineEvent::Warning(message) = event {
+                    warnings.lock().push(message);
+                }
+            }
+        });
+        let engine = Engine::start(&platform, &setup, None, Some(on_event)).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mic_status = || {
+            engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == "mic")
+                .unwrap()
+        };
+        wait_for(
+            &|| opens.load(Ordering::SeqCst) == 1 && mic_status().state == SourceRun::Running,
+            "mic running",
+        );
+        assert_eq!(mic_status().channels, Some(1));
+        engine.inner.state.lock().pins.push("mic".into());
+        assert!(engine.recording_uses("mic"));
+
+        let old_routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        let (tx, rx) = sync_channel(8);
+        let missed = Arc::new(AtomicU64::new(0));
+        let key = old_routes.add_counted(tx.into(), 0, platform.now(), None, Some(missed), true);
+        let program = engine
+            .program_tap_source()
+            .tap_inner(256, Arc::new(AtomicU64::new(0)), false)
+            .unwrap();
+        *engine.inner.audio_stops.lock() = Some(Vec::new());
+        let (first_samples, first_channels) =
+            sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(first_channels, 1);
+        first_samples(&[0.25; 480], platform.now());
+        let Packet::Audio { samples, .. } = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("old route receives audio before edit")
+        else {
+            panic!("expected audio on the old route");
+        };
+        assert_eq!(samples.len(), 480);
+
+        let mut edited = setup.clone();
+        if let SourceKind::Microphone(mic) = &mut edited
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "mic")
+            .unwrap()
+            .kind
+        {
+            mic.device = "fake-mic-stereo".into();
+            mic.channels = Some(vec![1, 2]);
+        }
+        engine.update(&edited, 1).unwrap();
+        wait_for(
+            &|| {
+                warnings
+                    .lock()
+                    .iter()
+                    .any(|w| w.contains("mic: the recording keeps the source as it was"))
+            },
+            "healthy pin warning",
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(mic_status().channels, Some(1));
+
+        let stop = stops.lock().remove("fake-mic").unwrap();
+        stop("device unplugged".into());
+        // The deferred edit applies as soon as the failed source unpins.
+        wait_for(
+            &|| opens.load(Ordering::SeqCst) == 2 && mic_status().state == SourceRun::Running,
+            "queued stereo edit opened after failure",
+        );
+        assert!(!engine.recording_uses("mic"));
+        assert_eq!(mic_status().channels, Some(2));
+        let new_routes = engine.inner.state.read().sources["mic"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&old_routes, &new_routes),
+            "a stereo replacement must not reuse the old mono routes"
+        );
+
+        let (second_samples, second_channels) =
+            sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(second_channels, 2);
+        second_samples(&[0.75; 960], platform.now());
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the old mono ISO/file route must not receive the stereo replacement"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut heard = false;
+        while std::time::Instant::now() < deadline && !heard {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program
+                .packets
+                .recv_timeout(left.min(Duration::from_millis(200)))
+                && samples.iter().any(|s| *s > 0.6)
+            {
+                heard = true;
+            }
+        }
+        assert!(
+            heard,
+            "program mix must recover with the stereo replacement"
+        );
+        let stops = engine.inner.audio_stops.lock();
+        let stops = stops.as_ref().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert!(
+            stops[0].resumed.is_some(),
+            "program audio must report resumed"
+        );
+        assert_eq!(
+            stops[0].resumed_routes, None,
+            "the old mono file route did not resume with the stereo replacement"
+        );
+
+        old_routes.remove(key);
+        engine.stop();
     }
 
     #[test]
@@ -10890,6 +11630,49 @@ encoder = { codec = "hevc", quality = 70 }
         );
 
         engine.stop();
+    }
+
+    #[test]
+    fn recording_format_problem_is_refused_before_writers() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 320
+height = 180
+fps = 60
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "h264", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let formats = Formats {
+            video: BTreeMap::new(),
+            audio: Default::default(),
+            stinger_audio: false,
+            cameras: Default::default(),
+            recording: 1,
+        };
+        let platform = inert::Inert {
+            recording_problem: Some(
+                "video.encoder: Linux recording supports h264 with bit_depth = 8 only".into(),
+            ),
+            ..Default::default()
+        };
+        let err = check_recording_formats(&platform, &setup, &formats).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("recording format: program"), "{message}");
+        assert!(
+            message.contains("video.encoder: Linux recording supports"),
+            "{message}"
+        );
+        check_recording_formats(&inert::Inert::default(), &setup, &formats).unwrap();
     }
 
     /// Recording acquires `Platform::keep_awake("Isocast is recording")` and

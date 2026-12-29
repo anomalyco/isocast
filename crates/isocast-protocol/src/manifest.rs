@@ -482,8 +482,9 @@ pub struct AudioStop {
     /// When its audio stopped, on the take's timeline (like markers); 0 if
     /// it had already stopped when this take began.
     pub time_seconds: f64,
-    /// When it came back in this track, if the engine opened it again (only
-    /// the program mix picks a reopened source up; an ISO track stays
+    /// When it came back in this track, if the engine opened it again (the
+    /// program mix picks up any reopened source; an ISO track resumes when
+    /// the reopened capture keeps the same channel count, and otherwise stays
     /// silent to the end of the recording).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_seconds: Option<f64>,
