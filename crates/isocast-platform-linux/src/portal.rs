@@ -521,14 +521,11 @@ enum Asked {
 
 /// Refuse a stream of the wrong kind. Some desktops' dialogs offer every
 /// kind whatever the source asks for (xdg-desktop-portal-hyprland ignores
-/// the requested types and shows every tab), so the error names the tab to
-/// use there. A portal that doesn't say what it shared is trusted.
-fn check_shared(
-    kind: Kind,
-    shared: Option<SourceType>,
-    asked: Asked,
-    hyprland: bool,
-) -> Result<()> {
+/// the requested types and shows every kind), so the error tells the person
+/// to choose a screen or window again. Keep the wording generic: picker
+/// layouts and tab names vary by desktop and portal version. A portal that
+/// doesn't say what it shared is trusted.
+fn check_shared(kind: Kind, shared: Option<SourceType>, asked: Asked) -> Result<()> {
     let again = match asked {
         Asked::Start => "start the source again and choose",
         Asked::Pick => "choose again and pick",
@@ -538,26 +535,18 @@ fn check_shared(
         (Kind::Screen, Some(SourceType::Monitor | SourceType::Virtual)) => Ok(()),
         (Kind::Window, Some(shared)) => bail!(
             "window source: a {} was chosen in the desktop's sharing dialog, not a window; \
-             {again} a window{}, or use a display source to record a screen",
+             {again} a window, or use a display source to record a screen",
             if shared == SourceType::Virtual {
                 "region or virtual screen"
             } else {
                 "screen"
-            },
-            if hyprland { " in its Windows tab" } else { "" }
+            }
         ),
         (Kind::Screen, Some(_)) => bail!(
             "display source: a window was chosen in the desktop's sharing dialog, not a screen; \
-             {again} a screen{}, or use a window source to record one window",
-            if hyprland { " in its Outputs tab" } else { "" }
+             {again} a screen, or use a window source to record one window"
         ),
     }
-}
-
-/// Whether the desktop is Hyprland, whose dialog shows every kind.
-fn hyprland() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|desktops| desktops.split(':').any(|desktop| desktop == "Hyprland"))
 }
 
 /// The size `target` records at, from the size the portal last gave it,
@@ -656,7 +645,7 @@ async fn select(
         "desktop portal must return exactly one screen per source"
     );
     let stream = &response.streams()[0];
-    if let Err(error) = check_shared(kind, stream.source_type(), asked, hyprland()) {
+    if let Err(error) = check_shared(kind, stream.source_type(), asked) {
         // A start spent the saved token on the wrong kind; forget it so the
         // source waits for a pick. A pick used no token, so the earlier
         // choice stays.
@@ -1445,30 +1434,37 @@ mod tests {
             (Kind::Screen, Some(SourceType::Virtual)),
             (Kind::Screen, None),
         ] {
-            check_shared(kind, shared, Asked::Start, true).unwrap();
+            check_shared(kind, shared, Asked::Start).unwrap();
         }
-        let refused = |kind, shared, asked, hyprland| {
-            check_shared(kind, Some(shared), asked, hyprland)
+        let refused = |kind, shared, asked| {
+            check_shared(kind, Some(shared), asked)
                 .unwrap_err()
                 .to_string()
         };
+        let display = refused(Kind::Screen, SourceType::Window, Asked::Pick);
         assert_eq!(
-            refused(Kind::Screen, SourceType::Window, Asked::Pick, true),
+            display,
             "display source: a window was chosen in the desktop's sharing dialog, not a screen; \
-             choose again and pick a screen in its Outputs tab, or use a window source to record \
-             one window"
+             choose again and pick a screen, or use a window source to record one window"
         );
+        let window = refused(Kind::Window, SourceType::Monitor, Asked::Start);
         assert_eq!(
-            refused(Kind::Window, SourceType::Monitor, Asked::Start, false),
+            window,
             "window source: a screen was chosen in the desktop's sharing dialog, not a window; \
              start the source again and choose a window, or use a display source to record a \
              screen"
         );
-        assert!(
-            refused(Kind::Window, SourceType::Virtual, Asked::Pick, true).starts_with(
-                "window source: a region or virtual screen was chosen in the desktop's sharing \
-                 dialog, not a window; choose again and pick a window in its Windows tab"
-            )
+        let virtual_screen = refused(Kind::Window, SourceType::Virtual, Asked::Pick);
+        assert_eq!(
+            virtual_screen,
+            "window source: a region or virtual screen was chosen in the desktop's sharing \
+             dialog, not a window; choose again and pick a window, or use a display source to \
+             record a screen"
         );
+        // Picker tabs differ between desktops and portal versions (for
+        // example xdg-desktop-portal-hyprland has Monitors, not Outputs).
+        for message in [&display, &window, &virtual_screen] {
+            assert!(!message.contains(" tab"), "{message}");
+        }
     }
 }

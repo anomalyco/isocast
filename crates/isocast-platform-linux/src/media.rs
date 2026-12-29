@@ -24,6 +24,29 @@ const SAMPLE: Duration = Duration::from_secs(10);
 const TIMEOUT_SLICE: Duration = Duration::from_millis(500);
 const FIX: &str = "install the matching isocast-media helper, GStreamer 1.x and its base plugins";
 
+/// A `FAIL` record deliberately reported by the media helper (for example a
+/// missing file, unsupported part or missing codec). The helper's message
+/// already says what is wrong or which package to install, so don't append
+/// the missing-runtime suggestion that is meant for spawn/protocol failures.
+#[derive(Debug)]
+struct HelperReported(String);
+
+impl std::fmt::Display for HelperReported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HelperReported {}
+
+fn helper_failure(what: &str, status: &str, reported: bool) -> String {
+    if reported {
+        format!("isocast-media {what} failed{status}")
+    } else {
+        format!("isocast-media {what} failed{status}; {FIX} if the runtime is missing")
+    }
+}
+
 struct Channel {
     socket: UnixStream,
     until: Instant,
@@ -58,7 +81,8 @@ impl Channel {
     fn reply(&mut self) -> Result<Header> {
         let header = read_header(self)?;
         if let Header::Fail(n) = header {
-            bail!("{}", String::from_utf8_lossy(&self.body(n)?));
+            let body = self.body(n)?;
+            return Err(HelperReported(String::from_utf8_lossy(&body).into_owned()).into());
         }
         Ok(header)
     }
@@ -186,12 +210,8 @@ impl Helper {
                     .try_wait()?
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default();
-                Err(e).with_context(|| {
-                    format!(
-                        "isocast-media {} failed{status}; {FIX} if the runtime is missing",
-                        self.what
-                    )
-                })
+                let reported = e.is::<HelperReported>();
+                Err(e).with_context(|| helper_failure(&self.what, &status, reported))
             }
         }
     }
@@ -335,5 +355,21 @@ impl isocast_engine::MediaReader for Reader {
                 .collect();
             Ok((pcm, Duration::from_nanos(ns)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_reported_failures_do_not_suggest_installing_the_runtime() {
+        let missing = helper_failure("video /tmp/missing.mp4", "", true);
+        assert_eq!(missing, "isocast-media video /tmp/missing.mp4 failed");
+        assert!(!missing.contains("install the matching"));
+
+        let runtime = helper_failure("video /tmp/clip.mp4", " (signal: 9 (SIGKILL))", false);
+        assert!(runtime.contains("install the matching isocast-media helper"));
+        assert!(runtime.contains("if the runtime is missing"));
     }
 }

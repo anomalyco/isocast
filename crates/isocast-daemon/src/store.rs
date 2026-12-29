@@ -140,6 +140,8 @@ struct LoadFailure {
 }
 
 pub struct Store {
+    #[cfg(test)]
+    _test_dir: Option<tempfile::TempDir>,
     /// `setup.toml`: the whole setup, as Isocast kept it before the
     /// library.
     legacy: PathBuf,
@@ -158,7 +160,17 @@ pub struct Store {
 
 impl Default for Store {
     fn default() -> Self {
-        Self::new(isocast_protocol::api::setup_path())
+        #[cfg(not(test))]
+        return Self::new(isocast_protocol::api::setup_path());
+
+        // Daemon::default() can persist changes even without loading a setup.
+        #[cfg(test)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Self::new(dir.path().join("setup.toml"));
+            store._test_dir = Some(dir);
+            store
+        }
     }
 }
 
@@ -167,6 +179,8 @@ impl Store {
     pub fn new(legacy: PathBuf) -> Self {
         let root = library_folder(&legacy);
         Self {
+            #[cfg(test)]
+            _test_dir: None,
             legacy,
             root,
             current: None,
@@ -1108,6 +1122,20 @@ mod tests {
             notes.extend(store.saved(result));
         }
         notes
+    }
+
+    #[test]
+    fn default_test_stores_are_isolated_and_cleaned_up() {
+        let mut first = Store::default();
+        let mut second = Store::default();
+        assert_ne!(first.root(), second.root());
+        assert_ne!(first.legacy, isocast_protocol::api::setup_path());
+        let root = first.root().to_owned();
+        save(&mut first, &setup("fixture"));
+        assert!(root.join("current.toml").exists());
+        assert!(second.load().is_none());
+        drop(first);
+        assert!(!root.exists());
     }
 
     #[test]
