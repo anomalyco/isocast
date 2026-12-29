@@ -10263,27 +10263,36 @@ encoder = { codec = "hevc", quality = 70 }
         let (second_samples, second_stopped, second_channels) =
             sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(second_channels, 2);
-        second_samples(&[0.75; 960], platform.now());
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(300)),
-                Err(RecvTimeoutError::Timeout)
-            ),
-            "the old ISO/file route must not receive the reopened stereo layout"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // Drain queued silence so the bounded 256-block tap cannot drop the
+        // new audio, and repeat 20 ms blocks (past the 5 ms fade-in) every
+        // 50 ms (past AudioClock's 2 ms jump threshold) so one scheduler
+        // stall past MIX_DELAY cannot lose a lone block.
+        while program.packets.recv_timeout(Duration::ZERO).is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut next_send = std::time::Instant::now();
         let mut heard = false;
         while std::time::Instant::now() < deadline && !heard {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Ok(Packet::Audio { samples, .. }) = program
-                .packets
-                .recv_timeout(left.min(Duration::from_millis(200)))
+            if std::time::Instant::now() >= next_send {
+                second_samples(&[0.75; 1920], platform.now());
+                next_send = std::time::Instant::now() + Duration::from_millis(50);
+            }
+            let wait = next_send
+                .min(deadline)
+                .saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program.packets.recv_timeout(wait)
                 && samples.iter().any(|s| *s > 0.6)
             {
                 heard = true;
             }
         }
         assert!(heard, "program mix must recover with the new stereo input");
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the old ISO/file route must not receive the reopened stereo layout"
+        );
         {
             let stops = engine.inner.audio_stops.lock();
             let stops = stops.as_ref().unwrap();
@@ -10348,21 +10357,19 @@ encoder = { codec = "hevc", quality = 70 }
         let (third_samples, _, third_channels) =
             sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(third_channels, 1);
-        third_samples(&[0.9; 480], platform.now());
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(300)),
-                Err(RecvTimeoutError::Timeout)
-            ),
-            "the ended ISO route must stay silent after returning to one channel"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while program.packets.recv_timeout(Duration::ZERO).is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut next_send = std::time::Instant::now();
         let mut heard = false;
         while std::time::Instant::now() < deadline && !heard {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Ok(Packet::Audio { samples, .. }) = program
-                .packets
-                .recv_timeout(left.min(Duration::from_millis(200)))
+            if std::time::Instant::now() >= next_send {
+                third_samples(&[0.9; 960], platform.now());
+                next_send = std::time::Instant::now() + Duration::from_millis(50);
+            }
+            let wait = next_send
+                .min(deadline)
+                .saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program.packets.recv_timeout(wait)
                 && samples.iter().any(|s| *s > 0.8)
             {
                 heard = true;
@@ -10371,6 +10378,13 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(
             heard,
             "program mix must recover after returning to one channel"
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the ended ISO route must stay silent after returning to one channel"
         );
         {
             let stops = engine.inner.audio_stops.lock();
@@ -10542,21 +10556,22 @@ encoder = { codec = "hevc", quality = 70 }
         let (second_samples, second_channels) =
             sinks_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(second_channels, 2);
-        second_samples(&[0.75; 960], platform.now());
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(300)),
-                Err(RecvTimeoutError::Timeout)
-            ),
-            "the old mono ISO/file route must not receive the stereo replacement"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // Drain queued silence and keep feeding 20 ms blocks every 50 ms so
+        // the bounded 256-block tap or a stall past MIX_DELAY cannot drop a
+        // lone block under parallel test load.
+        while program.packets.recv_timeout(Duration::ZERO).is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut next_send = std::time::Instant::now();
         let mut heard = false;
         while std::time::Instant::now() < deadline && !heard {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Ok(Packet::Audio { samples, .. }) = program
-                .packets
-                .recv_timeout(left.min(Duration::from_millis(200)))
+            if std::time::Instant::now() >= next_send {
+                second_samples(&[0.75; 1920], platform.now());
+                next_send = std::time::Instant::now() + Duration::from_millis(50);
+            }
+            let wait = next_send
+                .min(deadline)
+                .saturating_duration_since(std::time::Instant::now());
+            if let Ok(Packet::Audio { samples, .. }) = program.packets.recv_timeout(wait)
                 && samples.iter().any(|s| *s > 0.6)
             {
                 heard = true;
@@ -10565,6 +10580,13 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(
             heard,
             "program mix must recover with the stereo replacement"
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the old mono ISO/file route must not receive the stereo replacement"
         );
         let stops = engine.inner.audio_stops.lock();
         let stops = stops.as_ref().unwrap();
