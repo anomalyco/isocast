@@ -78,6 +78,14 @@ fn no_test_mode(service: StreamService) -> Option<&'static str> {
     }
 }
 
+fn missing_stream_key_reason(service: StreamService, canvas_flag: &str, dest_flag: &str) -> String {
+    format!(
+        "{} has no stream key, so the upload couldn't be tested; set it \
+         (Settings › Stream, or `isocast stream key set{canvas_flag}{dest_flag}`) and test again",
+        service.id()
+    )
+}
+
 fn unmeasured(service: StreamService, url: &ServerUrl, fps: u32, reason: String) -> SpeedTest {
     SpeedTest {
         service,
@@ -596,12 +604,7 @@ impl Daemon {
                 service,
                 &url,
                 fps,
-                format!(
-                    "no stream key is set for {}, so the upload couldn't be tested; set it \
-                     (Settings › Stream, or `isocast stream key set{canvas_flag}{dest_flag}`) and \
-                     test again",
-                    service.id()
-                ),
+                missing_stream_key_reason(service, &canvas_flag, &dest_flag),
             ));
         };
         // Errors never show the key, whichever form the server echoes.
@@ -915,6 +918,25 @@ mod tests {
             has_env_key,
             "host",
         )
+    }
+
+    #[test]
+    fn missing_key_speed_test_reason_survives_diagnostic_redaction() {
+        for service in [
+            StreamService::Twitch,
+            StreamService::Youtube,
+            StreamService::Custom,
+        ] {
+            let message =
+                missing_stream_key_reason(service, " --canvas vertical", " --destination backup");
+            let shown = isocast_diagnostics::redact::Redactor::default().text(&message);
+            assert!(shown.contains("has no stream key"), "{shown}");
+            assert!(
+                shown.contains("isocast stream key set --canvas vertical --destination backup"),
+                "{shown}"
+            );
+            assert!(!shown.contains("key is [redacted]"), "{shown}");
+        }
     }
 
     #[test]

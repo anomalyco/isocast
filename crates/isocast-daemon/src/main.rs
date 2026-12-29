@@ -5162,9 +5162,7 @@ impl Daemon {
     fn stream_key_set(&self, params: StreamKeyParams) -> Result<StreamKey, RpcError> {
         let key = params.key.trim();
         if key.is_empty() {
-            return Err(failed(anyhow::anyhow!(
-                "the stream key is empty; paste the key from the service's dashboard"
-            )));
+            return Err(failed(anyhow::anyhow!(EMPTY_STREAM_KEY_MESSAGE)));
         }
         if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(failed(anyhow::anyhow!(
@@ -7678,10 +7676,10 @@ fn forget_key_problem() {
     *KEY_CHECKED.lock() = None;
 }
 
-/// "twitch", or "custom (rtmp://host/app)".
+/// "twitch", or `custom server "rtmp://host/app"`.
 fn key_label(service: StreamService, account: &str) -> String {
     match service {
-        StreamService::Custom => format!("custom ({account})"),
+        StreamService::Custom => format!("custom server \"{account}\""),
         service => service.id().to_string(),
     }
 }
@@ -9234,9 +9232,22 @@ fn to_json(value: impl serde::Serialize) -> Result<serde_json::Value, RpcError> 
     isocast_protocol::to_json(value).map_err(|err| failed(err.into()))
 }
 
+/// Missing-key validation error avoids prose "key is ..." so the diagnostic
+/// credential scrubber keeps the reason readable.
+const EMPTY_STREAM_KEY_MESSAGE: &str =
+    "the stream key cannot be empty; paste the key from the service's dashboard";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_stream_key_error_survives_diagnostic_redaction() {
+        let shown = isocast_diagnostics::redact::Redactor::default().text(EMPTY_STREAM_KEY_MESSAGE);
+        assert_eq!(shown, EMPTY_STREAM_KEY_MESSAGE);
+        assert!(shown.contains("cannot be empty"), "{shown}");
+        assert!(!shown.contains("[redacted]"), "{shown}");
+    }
 
     #[test]
     fn a_tilde_folder_that_expand_home_keeps_relative_is_refused() {

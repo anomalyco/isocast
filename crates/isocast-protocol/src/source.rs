@@ -141,8 +141,10 @@ pub fn app_names<'a>(apps: impl IntoIterator<Item = &'a HiddenApp>) -> String {
 /// screen pick` (method `screen_pick`); until then the source waits
 /// (`needs_pick` in `status`). It reopens the window by its id; `app` and
 /// `title` only name it there. On Hyprland, xdg-desktop-portal-hyprland
-/// 1.4.1 does not report a closed window. Its source keeps the last
-/// picture until the take stops.
+/// 1.4.1 and 1.5.0 do not report a closed window. Its source keeps the
+/// last picture until the take stops; a stalled picture is not treated as
+/// closure, since a static window can legitimately stop producing frames.
+/// Pick the window again, or choose a different one, after closing it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WindowSource {
     /// The app's name or bundle id, or part of the name. On Linux, a name
