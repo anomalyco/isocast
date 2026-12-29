@@ -205,6 +205,10 @@ struct State {
     fallback: Vec<Vec<u8>>,
     shm_fallback: Vec<Vec<u8>>,
     allow_linear: bool,
+    /// Whether the most recently negotiated format on this stream carried a
+    /// DRM modifier (kept across `Format(None)` so a following buffer
+    /// allocation error still knows DMA-BUF was in play).
+    saw_dma: Rc<Cell<bool>>,
     fallback_deadline: Rc<Cell<Option<Instant>>>,
     /// Keyed by the first spa_data's address, not its recyclable fd number.
     mappings: HashMap<*const spa::sys::spa_data, DmaMapping>,
@@ -535,7 +539,9 @@ fn run(
     let probe_proxies = Rc::new(RefCell::new(BTreeSet::new()));
     let probe_error = Rc::new(Cell::new(false));
     let probe_drain = Rc::new(RefCell::new(None));
+    let draining_retry = Rc::new(Cell::new(false));
     let (error_proxies, query_failed) = (probe_proxies.clone(), probe_error.clone());
+    let draining_error = draining_retry.clone();
     let (drain_proxies, drain_seq) = (probe_proxies.clone(), probe_drain.clone());
     let _core_listener = core
         .add_listener_local()
@@ -544,6 +550,11 @@ fn run(
             // portal that permits linking to a node but refuses EnumFormat.
             if is_probe_error(id, &error_proxies.borrow()) {
                 query_failed.set(true);
+                return;
+            }
+            // Ignore late errors from a torn-down DMA-BUF stream while draining
+            // a core.sync before the SHM-only retry.
+            if draining_error.get() && id != pw::core::PW_ID_CORE {
                 return;
             }
             core_failure
@@ -574,22 +585,7 @@ fn run(
             }
         })
         .register();
-    let stream = mainloop.stream(pw::stream::StreamBox::new(
-        &core,
-        "Isocast screen capture",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-            "node.name" => "isocast-screen-capture",
-            // With DONT_RECONNECT at connect: bind to the portal's node
-            // only, never falling back, moving or relinking to another
-            // source when it goes away.
-            "node.dont-fallback" => "true",
-            "node.dont-move" => "true",
-        },
-    )?);
-    let gpu = tiled::Importer::probe().and_then(|gpu| {
+    let mut gpu = tiled::Importer::probe().and_then(|gpu| {
         let ids = advertised_devices(
             &core,
             &registry,
@@ -639,127 +635,187 @@ fn run(
             }
         }
     }
-    let fallback_deadline = Rc::new(Cell::new(None));
-    let state = State {
-        format: None,
-        stream: (0, 0),
-        pixels: VideoFormat::BGRA,
-        transport: None,
-        gpu,
-        images: HashMap::new(),
-        fallback,
-        shm_fallback,
-        allow_linear: true,
-        fallback_deadline: fallback_deadline.clone(),
-        mappings: HashMap::new(),
-        scale_columns: ScaleColumns::default(),
-        warned_mismatch: false,
-        warned_stride: false,
-        warned_undated: false,
-        drops: DropStats::new(),
-        wait_stats: (std::env::var("ISOCAST_CAPTURE_WAIT_TIMINGS").as_deref() == Ok("1"))
-            .then(WaitStats::default),
-        pool: None,
-        sink,
-        stop: stop.clone(),
-        started: started.clone(),
-        ready,
-        failure: failure.clone(),
-        startup: startup.clone(),
-    };
-    let _listener = stream
-        .add_local_listener_with_user_data(state)
-        .state_changed(|_, state, old, new| {
-            let reason = match new {
-                pw::stream::StreamState::Error(reason) => Some(reason),
-                pw::stream::StreamState::Unconnected
-                    if old != pw::stream::StreamState::Unconnected =>
-                {
-                    Some("screen stream disconnected".into())
+    let mut first_alloc_error: Option<String> = None;
+    for shm_only in [false, true] {
+        let stream = mainloop.stream(pw::stream::StreamBox::new(
+            &core,
+            "Isocast screen capture",
+            properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+                "node.name" => "isocast-screen-capture",
+                // With DONT_RECONNECT at connect: bind to the portal's node
+                // only, never falling back, moving or relinking to another
+                // source when it goes away.
+                "node.dont-fallback" => "true",
+                "node.dont-move" => "true",
+            },
+        )?);
+        let fallback_deadline = Rc::new(Cell::new(None));
+        let saw_dma = Rc::new(Cell::new(false));
+        let state = State {
+            format: None,
+            stream: (0, 0),
+            pixels: VideoFormat::BGRA,
+            transport: None,
+            gpu: if shm_only { None } else { gpu.take() },
+            images: HashMap::new(),
+            fallback: fallback.clone(),
+            shm_fallback: shm_fallback.clone(),
+            allow_linear: !shm_only,
+            saw_dma: saw_dma.clone(),
+            fallback_deadline: fallback_deadline.clone(),
+            mappings: HashMap::new(),
+            scale_columns: ScaleColumns::default(),
+            warned_mismatch: false,
+            warned_stride: false,
+            warned_undated: false,
+            drops: DropStats::new(),
+            wait_stats: (std::env::var("ISOCAST_CAPTURE_WAIT_TIMINGS").as_deref() == Ok("1"))
+                .then(WaitStats::default),
+            pool: None,
+            sink: sink.clone(),
+            stop: stop.clone(),
+            started: started.clone(),
+            ready: ready.clone(),
+            failure: failure.clone(),
+            startup: startup.clone(),
+        };
+        let listener = stream
+            .add_local_listener_with_user_data(state)
+            .state_changed(|_, state, old, new| {
+                let reason = match new {
+                    pw::stream::StreamState::Error(reason) => Some(reason),
+                    pw::stream::StreamState::Unconnected
+                        if old != pw::stream::StreamState::Unconnected =>
+                    {
+                        Some("screen stream disconnected".into())
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    state.failure.borrow_mut().get_or_insert(reason);
                 }
-                _ => None,
+            })
+            .param_changed(move |stream, state, id, param| {
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                state.transport = None;
+                state.mappings.clear();
+                state.images.clear();
+                let Some(param) = param else { return };
+                if let Err(error) = configure(stream, state, param, fps) {
+                    state
+                        .failure
+                        .borrow_mut()
+                        .get_or_insert_with(|| format!("negotiating screen format: {error:#}"));
+                }
+            })
+            .remove_buffer(|_, state, raw| {
+                // SAFETY: PipeWire supplies the live pw_buffer and spa_buffer in
+                // this callback, before it can recycle the plane or close its fd.
+                if let Some(buffer) = unsafe { raw.as_ref().and_then(|p| p.buffer.as_ref()) } {
+                    state.mappings.remove(&buffer.datas.cast_const());
+                    state.images.remove(&buffer.datas.cast_const());
+                }
+            })
+            .process(|stream, state| {
+                if state.stop.is_set() || state.failure.borrow().is_some() {
+                    return;
+                }
+                if let Err(error) = catch_unwind(AssertUnwindSafe(|| process(stream, state)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("screen frame callback panicked")))
+                {
+                    state
+                        .failure
+                        .borrow_mut()
+                        .get_or_insert_with(|| format!("reading screen frame: {error:#}"));
+                }
+            })
+            .register()?;
+        let attempt_offers = if shm_only { &shm_fallback } else { &offers };
+        stream.connect(
+            spa::utils::Direction::Input,
+            Some(node),
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::DONT_RECONNECT,
+            &mut pods(attempt_offers)?,
+        )?;
+        let mut retry_reason = None;
+        while !stop.is_set() {
+            if node_removed.get() {
+                return Ok(End::NodeRemoved);
+            }
+            let is_started = started.load(Ordering::Acquire);
+            ensure!(
+                is_started || Instant::now() < deadline,
+                "no valid screen frame: {}",
+                startup.borrow()
+            );
+            if let Some(reason) = failure.borrow_mut().take() {
+                if should_retry_shm_only(is_started, shm_only, saw_dma.get(), &reason) {
+                    retry_reason = Some(reason);
+                    break;
+                }
+                if let Some(first) = first_alloc_error {
+                    bail!(
+                        "{reason} (SHM-only retry after DMA-BUF buffer allocation failed: {first})"
+                    );
+                }
+                bail!(reason);
+            }
+            let fb_deadline = fallback_deadline.get();
+            ensure!(
+                !fb_deadline.is_some_and(|at| Instant::now() >= at),
+                "producer did not renegotiate a fallback screen format within 5 seconds"
+            );
+            if is_started && stop.take_refresh() {
+                refresh_stream(&stream);
+                if failure.borrow().is_some() {
+                    continue;
+                }
+            }
+            let next_deadline = match ((!is_started).then_some(deadline), fb_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             };
-            if let Some(reason) = reason {
-                state.failure.borrow_mut().get_or_insert(reason);
-            }
-        })
-        .param_changed(move |stream, state, id, param| {
-            if id != spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            state.transport = None;
-            state.mappings.clear();
-            state.images.clear();
-            let Some(param) = param else { return };
-            if let Err(error) = configure(stream, state, param, fps) {
-                state
-                    .failure
-                    .borrow_mut()
-                    .get_or_insert_with(|| format!("negotiating screen format: {error:#}"));
-            }
-        })
-        .remove_buffer(|_, state, raw| {
-            // SAFETY: PipeWire supplies the live pw_buffer and spa_buffer in
-            // this callback, before it can recycle the plane or close its fd.
-            if let Some(buffer) = unsafe { raw.as_ref().and_then(|p| p.buffer.as_ref()) } {
-                state.mappings.remove(&buffer.datas.cast_const());
-                state.images.remove(&buffer.datas.cast_const());
-            }
-        })
-        .process(|stream, state| {
-            if state.stop.is_set() || state.failure.borrow().is_some() {
-                return;
-            }
-            if let Err(error) = catch_unwind(AssertUnwindSafe(|| process(stream, state)))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("screen frame callback panicked")))
-            {
-                state
-                    .failure
-                    .borrow_mut()
-                    .get_or_insert_with(|| format!("reading screen frame: {error:#}"));
-            }
-        })
-        .register()?;
-    stream.connect(
-        spa::utils::Direction::Input,
-        Some(node),
-        pw::stream::StreamFlags::AUTOCONNECT
-            | pw::stream::StreamFlags::MAP_BUFFERS
-            | pw::stream::StreamFlags::DONT_RECONNECT,
-        &mut pods(&offers)?,
-    )?;
-    while !stop.is_set() {
+            iterate_until(&mainloop, next_deadline)?;
+        }
+        let Some(reason) = retry_reason else {
+            // Locals drop in reverse order; the stream disconnects and flushes
+            // its queued callbacks on this thread.
+            return Ok(End::Cancelled);
+        };
+        // Drop the listener before the stream (see WorkerStream), then drain a
+        // core round-trip so late errors from the failed DMA-BUF stream cannot
+        // poison the SHM-only retry.
+        drop(listener);
+        drop(stream);
+        isocast_diagnostics::diagnostic!(
+            "info";
+            "PipeWire DMA-BUF buffer allocation failed ({reason}); retrying with SHM only"
+        );
+        draining_retry.set(true);
+        let drained = sync_until(&core, &mainloop, deadline, &stop, &node_removed);
+        draining_retry.set(false);
+        if stop.is_set() {
+            return Ok(End::Cancelled);
+        }
         if node_removed.get() {
             return Ok(End::NodeRemoved);
         }
-        let is_started = started.load(Ordering::Acquire);
-        ensure!(
-            is_started || Instant::now() < deadline,
-            "no valid screen frame: {}",
-            startup.borrow()
-        );
-        if let Some(reason) = failure.borrow_mut().take() {
-            bail!(reason);
+        drained.context("draining failed PipeWire DMA-BUF stream before SHM retry")?;
+        if let Some(err) = failure.borrow_mut().take()
+            && !is_alloc_buffers_error(&err)
+        {
+            bail!(err);
         }
-        let fb_deadline = fallback_deadline.get();
-        ensure!(
-            !fb_deadline.is_some_and(|at| Instant::now() >= at),
-            "producer did not renegotiate a fallback screen format within 5 seconds"
-        );
-        if is_started && stop.take_refresh() {
-            refresh_stream(&stream);
-            if failure.borrow().is_some() {
-                continue;
-            }
-        }
-        let next_deadline = match ((!is_started).then_some(deadline), fb_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        iterate_until(&mainloop, next_deadline)?;
+        first_alloc_error = Some(reason);
+        *startup.borrow_mut() = "retrying with SHM only; no format or buffers received".into();
     }
-    // Locals drop in reverse order; the stream disconnects and flushes its
-    // queued callbacks on this thread.
     Ok(End::Cancelled)
 }
 
@@ -808,6 +864,7 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
     // The allocating peer may still be choosing a modifier. It publishes a
     // fixed Format before buffers arrive; never interpret an unfixed plane.
     if raw.flags().bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED != 0 {
+        state.saw_dma.set(true);
         return Ok(());
     }
     ensure!(
@@ -839,10 +896,15 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
     ) {
         return Ok(());
     }
+    state.saw_dma.set(dma);
     let transport = match (dma, raw.modifier()) {
-        (false, _) => Transport::Shm,
+        (false, _) => {
+            isocast_diagnostics::diagnostic!("info"; "PipeWire negotiated {:?} {}x{} SHM", raw.format(), size.width, size.height);
+            Transport::Shm
+        }
         (true, DRM_FORMAT_MOD_LINEAR) => {
             ensure!(state.allow_linear, "unexpected LINEAR DMA-BUF format");
+            isocast_diagnostics::diagnostic!("info"; "PipeWire negotiated {:?} {}x{} LINEAR DMA-BUF", raw.format(), size.width, size.height);
             Transport::Linear
         }
         (true, m) => {
@@ -1787,6 +1849,20 @@ fn serialize(object: Object) -> Result<Vec<u8>> {
     .into_inner())
 }
 
+fn is_alloc_buffers_error(reason: &str) -> bool {
+    reason.contains("alloc buffers") || reason.contains("Buffer allocation failed")
+}
+
+/// Some portals (such as xdg-desktop-portal-cosmic, #478) select a
+/// modifier-carrying format even when SHM is listed first, then advertise only
+/// `MemFd` buffers, so PipeWire fails allocation with
+/// `error alloc buffers: Invalid argument`. Retry once before the first frame
+/// with modifier-less SHM offers only (do not accept `MemFd` on a modifier
+/// format: COSMIC delivers black frames there).
+fn should_retry_shm_only(started: bool, shm_only: bool, saw_dma: bool, reason: &str) -> bool {
+    !started && !shm_only && saw_dma && is_alloc_buffers_error(reason)
+}
+
 fn stale_fallback_format(
     dma: bool,
     modifier: u64,
@@ -2662,5 +2738,278 @@ mod tests {
         assert!(stop.take_refresh());
         assert!(!stop.take_refresh());
         stop.drain();
+    }
+
+    #[test]
+    fn dmabuf_alloc_buffers_error_retries_shm_once() {
+        let err = "error alloc buffers: Invalid argument";
+        let remote = "remote error on object 4 (-22): error alloc buffers: Invalid argument";
+        assert!(should_retry_shm_only(false, false, true, err));
+        assert!(should_retry_shm_only(false, false, true, remote));
+        assert!(should_retry_shm_only(
+            false,
+            false,
+            true,
+            "Buffer allocation failed"
+        ));
+        assert!(!should_retry_shm_only(true, false, true, err));
+        assert!(!should_retry_shm_only(false, true, true, err));
+        assert!(!should_retry_shm_only(false, false, false, err));
+        assert!(!should_retry_shm_only(
+            false,
+            false,
+            true,
+            "no more input formats"
+        ));
+        assert!(!should_retry_shm_only(
+            false,
+            false,
+            true,
+            "screen stream disconnected"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn dmabuf_offer_with_memfd_only_buffers_retries_shm() -> Result<()> {
+        // Reproduces xdg-desktop-portal-cosmic (#478): advertise a LINEAR
+        // DMA-BUF BGRA format before a modifier-less SHM RGBA format, always
+        // offer MemFd-only buffers, and fill black if a modifier stayed active.
+        use spa::param::format::{FormatProperties as F, MediaSubtype, MediaType};
+        use spa::pod::{object, property};
+        use spa::utils::{Fraction, Rectangle, SpaTypes};
+        use std::sync::Mutex;
+
+        const W: u32 = 64;
+        const H: u32 = 32;
+        const STRIDE: i32 = (W * 4) as i32;
+        const SIZE: i32 = STRIDE * H as i32;
+
+        let path = std::path::PathBuf::from(
+            std::env::var_os("XDG_RUNTIME_DIR").context("no runtime dir")?,
+        )
+        .join("pipewire-0");
+        let (node_tx, node_rx) = mpsc::sync_channel(1);
+        let done = Arc::new(AtomicBool::new(false));
+        let producer_done = done.clone();
+        let seen = Arc::new(Mutex::new(Vec::<(VideoFormat, bool)>::new()));
+        let producer_seen = seen.clone();
+
+        let producer = thread::spawn(move || -> Result<()> {
+            pw::init();
+            let worker = WorkerLoop::new()?;
+            let context = pw::context::ContextRc::new(worker.main_loop(), None)?;
+            let core = context.connect_rc(None)?;
+            let stream = worker.stream(pw::stream::StreamBox::new(
+                &core,
+                "memfd-only-test",
+                properties! {
+                    "media.class" => "Video/Source",
+                    "node.name" => "isocast.memfd-only-test",
+                },
+            )?);
+            let listener = stream
+                .add_local_listener_with_user_data(false)
+                .state_changed(move |stream, _, old, new| {
+                    eprintln!("memfd-only producer state: {old:?} -> {new:?}");
+                    if old == pw::stream::StreamState::Connecting
+                        && new == pw::stream::StreamState::Paused
+                    {
+                        let _ = node_tx.try_send(stream.node_id());
+                    }
+                })
+                .param_changed(move |stream, current_mod, id, param| {
+                    if id != spa::param::ParamType::Format.as_raw() {
+                        return;
+                    }
+                    let Some(param) = param else { return };
+                    let mut raw = VideoInfoRaw::new();
+                    if raw.parse(param).is_err() {
+                        return;
+                    }
+                    let has_mod = raw.flags().contains(VideoFlags::MODIFIER);
+                    eprintln!(
+                        "memfd-only producer format: {:?} dma={has_mod}",
+                        raw.format()
+                    );
+                    *current_mod = has_mod;
+                    producer_seen.lock().unwrap().push((raw.format(), has_mod));
+                    let memfd: i32 = 1 << spa::sys::SPA_DATA_MemFd;
+                    let buffers = serialize(Object {
+                        type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
+                        id: spa::sys::SPA_PARAM_Buffers,
+                        properties: vec![
+                            Property::new(spa::sys::SPA_PARAM_BUFFERS_buffers, Value::Int(4)),
+                            Property::new(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+                            Property::new(spa::sys::SPA_PARAM_BUFFERS_size, Value::Int(SIZE)),
+                            Property::new(spa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(STRIDE)),
+                            Property::new(spa::sys::SPA_PARAM_BUFFERS_align, Value::Int(16)),
+                            Property::new(
+                                spa::sys::SPA_PARAM_BUFFERS_dataType,
+                                Value::Choice(ChoiceValue::Int(Choice(
+                                    ChoiceFlags::empty(),
+                                    ChoiceEnum::Flags {
+                                        default: memfd,
+                                        flags: vec![memfd],
+                                    },
+                                ))),
+                            ),
+                        ],
+                    })
+                    .unwrap();
+                    let _ = stream.update_params(&mut [Pod::from_bytes(&buffers).unwrap()]);
+                })
+                .process(|stream, current_mod| {
+                    let Some(mut buffer) = stream.dequeue_buffer() else {
+                        return;
+                    };
+                    let Some(first) = buffer.datas_mut().first_mut() else {
+                        return;
+                    };
+                    let Some(bytes) = first.data() else {
+                        return;
+                    };
+                    if bytes.len() < SIZE as usize {
+                        return;
+                    }
+                    if *current_mod {
+                        bytes[..SIZE as usize].fill(0);
+                    } else {
+                        for y in 0..H as usize {
+                            for x in 0..W as usize {
+                                let i = (y * W as usize + x) * 4;
+                                bytes[i..i + 4].copy_from_slice(&[
+                                    x as u8,
+                                    y as u8,
+                                    (x ^ y) as u8,
+                                    255,
+                                ]);
+                            }
+                        }
+                    }
+                    let chunk = first.chunk_mut();
+                    *chunk.offset_mut() = 0;
+                    *chunk.stride_mut() = STRIDE;
+                    *chunk.size_mut() = SIZE as u32;
+                    if size_of_val(chunk) == size_of::<spa::sys::spa_chunk>() {
+                        // SAFETY: `chunk` exclusively borrows a
+                        // `#[repr(transparent)]` `spa_chunk`; zeroing `flags`
+                        // leaves every field valid.
+                        unsafe {
+                            (*std::ptr::from_mut(chunk).cast::<spa::sys::spa_chunk>()).flags = 0;
+                        }
+                    }
+                })
+                .register()?;
+            let make_offer = |fmt: VideoFormat, rate: u32| {
+                object!(
+                    SpaTypes::ObjectParamFormat,
+                    spa::param::ParamType::EnumFormat,
+                    property!(F::MediaType, Id, MediaType::Video),
+                    property!(F::MediaSubtype, Id, MediaSubtype::Raw),
+                    property!(F::VideoFormat, Id, fmt),
+                    property!(
+                        F::VideoSize,
+                        Rectangle,
+                        Rectangle {
+                            width: W,
+                            height: H
+                        }
+                    ),
+                    property!(
+                        F::VideoFramerate,
+                        Fraction,
+                        Fraction {
+                            num: rate,
+                            denom: 1
+                        }
+                    ),
+                    property!(
+                        F::VideoMaxFramerate,
+                        Fraction,
+                        Fraction {
+                            num: rate,
+                            denom: 1
+                        }
+                    ),
+                )
+            };
+            // Put SHM RGBA at 60 fps while starting capture at 30 fps: a
+            // Video/Source driver node lets PipeWire rank the consumer's
+            // offers first (unlike a non-driver portal node such as COSMIC),
+            // so 30 fps LINEAR BGRA matches the capped LINEAR offer ahead of
+            // the uncapped SHM offer and forces the real alloc-buffers retry
+            // on every PipeWire version.
+            let mut linear_bgra = make_offer(VideoFormat::BGRA, 30);
+            linear_bgra
+                .properties
+                .push(modifier_prop(DRM_FORMAT_MOD_LINEAR));
+            let linear_bytes = serialize(linear_bgra)?;
+            let shm_bytes = serialize(make_offer(VideoFormat::RGBA, 60))?;
+            stream.connect(
+                spa::utils::Direction::Output,
+                None,
+                pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut [
+                    Pod::from_bytes(&linear_bytes).unwrap(),
+                    Pod::from_bytes(&shm_bytes).unwrap(),
+                ],
+            )?;
+            let end = Instant::now() + Duration::from_secs(20);
+            while !producer_done.load(Ordering::Acquire) && Instant::now() < end {
+                worker.iterate(Duration::from_millis(10))?;
+            }
+            drop(listener);
+            drop(stream);
+            Ok(())
+        });
+
+        let result = (|| -> Result<()> {
+            let node = node_rx
+                .recv_timeout(Duration::from_secs(5))
+                .context("memfd-only producer did not publish a node id")?;
+            let remote = std::os::unix::net::UnixStream::connect(path)?;
+            let (send, receive) = mpsc::sync_channel(4);
+            let (capture, format) = start(
+                remote.into(),
+                node,
+                30,
+                || "producer disappeared".into(),
+                VideoSink {
+                    frame: Box::new(move |frame, _| {
+                        let _ = send.try_send(frame);
+                    }),
+                    stopped: Box::new(|reason| eprintln!("{reason}")),
+                },
+            )?;
+            assert_eq!((format.width, format.height), (W, H));
+            let expected_bgra: Vec<u8> = (0..H as u8)
+                .flat_map(|y| (0..W as u8).flat_map(move |x| [x ^ y, y, x, 255]))
+                .collect();
+            for _ in 0..3 {
+                let frame = receive.recv_timeout(Duration::from_secs(5))?;
+                assert_eq!(frame.read_bgra()?, expected_bgra);
+            }
+            drop(capture);
+            Ok(())
+        })();
+
+        done.store(true, Ordering::Release);
+        let producer_result = producer.join().expect("producer thread panicked");
+        result?;
+        producer_result?;
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|&(fmt, dma)| fmt == VideoFormat::BGRA && dma),
+            "expected first attempt to negotiate LINEAR BGRA: {seen:?}"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some((VideoFormat::RGBA, false)),
+            "expected SHM-only retry to negotiate modifier-less RGBA: {seen:?}"
+        );
+        eprintln!("SHM-only retry after MemFd-only DMA-BUF mismatch passed: {seen:?}");
+        Ok(())
     }
 }
