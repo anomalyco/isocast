@@ -1,6 +1,6 @@
-# `blood/flac` — Optional Blood `v0.0.21` FLAC & Offline Audio QA
+# `blood/flac` — Optional Blood `v0.0.28` FLAC & Offline Audio QA
 
-Two standalone, optional Blood `v0.0.21` audio components for Isocast. Nothing
+Two standalone, optional Blood `v0.0.28` audio components for Isocast. Nothing
 outside `blood/flac/` is modified; `cargo build` stays 100% Blood-optional.
 
 1. **`libisoflac.a` + `isoflac.h`** (`isoflac/`, `caps: []`, zero `unsafe`):
@@ -29,15 +29,15 @@ outside `blood/flac/` is modified; `cargo build` stays 100% Blood-optional.
 
 ## Staging & Building
 
-`pkg/flac` and `pkg/audio` are not bundled in Blood `0.0.21`'s `std-store`.
-`fetch-pkgs.sh` stages 54 unmodified, SHA-256-pinned files (714,898 B, MIT) from
-`anomalyco/blood` tag `v0.0.21` (`37743b769c9addf5c6ed0357caede6d6e8979992`)
-into gitignored `pkg/` (12 `pkg/flac`, 41 `pkg/audio`, plus `LICENSE`):
+`pkg/flac` and `pkg/audio` are not bundled in Blood `0.0.28`'s `std-store`.
+`fetch-pkgs.sh` stages 50 unmodified, SHA-256-pinned files (654,838 B, MIT) from
+`anomalyco/blood` tag `v0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`)
+into gitignored `pkg/` (12 `pkg/flac`, 37 `pkg/audio`, plus `LICENSE`):
 
 ```sh
 cd blood/flac
 ./fetch-pkgs.sh                    # or: ./fetch-pkgs.sh --from /path/to/blood
-MACOSX_DEPLOYMENT_TARGET=14.0 ./build.sh
+MACOSX_DEPLOYMENT_TARGET=14.4 ./build.sh
 ```
 
 `build.sh` produces `out/libisoflac.a` (`--release --opt 3 --lto thin --emit
@@ -48,21 +48,10 @@ signed on macOS), asserts `LC_BUILD_VERSION` `minos` on every `.o` member and
 binary, and compiles `isoflac.generated.h` + `isoflac.h` together under
 `clang -std=c11 -Wall -Wextra -Werror -Wpedantic -fsyntax-only`.
 
-> **Do not pass `BLOOD_LIB_LTO=full` on macOS with Blood `0.0.21`:** `--emit
-> staticlib --rt-prefix isoflac --lto full` writes an LLVM bitcode wrapper
-> `prelink.o` (no `LC_BUILD_VERSION`) and drops the `ld -r -alias` prefixed
-> runtime hooks (`isoflac_thread_enter`, `isoflac_thread_leave`,
-> `isoflac_last_trap_code`). `--lto thin` (the default on macOS; `off` elsewhere) emits a single native
-> arm64 Mach-O `prelink.o` with `minos 14.0` and all 26 `_isoflac_*` exports.
-
-Note on `pkg/audio` staging: `pkg/audio/verify/qa.blood:134` calls
-`Buffer.seam_delta` in `pkg/audio/score/bounce.blood:12`, pulling in `score/`
-and `dsp/synth/`, and `pkg/audio/package.blood` requires every explicit `Batch`
-glob (`sample/*.blood`, `tests/*.blood`) to match at least one file. To keep
-`pkg/audio/package.blood` unmodified, `pkg.sha256` includes
-`audio/sample/sfz.blood` and `audio/tests/signals.blood` (helper functions
-only; zero `test` blocks). Unused code is excluded from `isocast-audio-qa` by
-reachability and LTO.
+`pkg/audio/verify/qa.blood` calls `Buffer.seam_delta` in `score/bounce.blood`,
+which pulls in the score and synth modules. The manifest stages those
+dependencies without the test helpers or the separate `audio.sfx` package.
+Only the CLI needs filesystem access; the `audio` dependency is pure.
 
 ### Check, Lint & Test
 
@@ -97,22 +86,19 @@ See `isoflac.h` for the full contract and constants.
   `isoflac_stream_push_bound`) → `isoflac_stream_finish` (flushes tail and
   writes the finalized 42 B header with `min_frame`, `max_frame`,
   `total_samples`, and MD5 for the caller to `pwrite` at offset 0).
-- **Real-time & Darwin symbol note:** `libisoflac.a`, `isocast-flac`, and
-  `isocast-audio-qa` link only `/usr/lib/libSystem.B.dylib`, but Blood's
-  runtime directly imports `___ulock_wait`, `___ulock_wake`, `_sched_yield`,
-  and `_dlsym` (visible in `nm -u`). Run `libisoflac.a` on a dedicated encoder
-  worker thread, never on a real-time audio callback thread, and account for
-  `__ulock_*` being private Darwin APIs if targeting the Mac App Store.
+- **Real-time audio:** Run `libisoflac.a` on a dedicated encoder worker.
+  The Blood runtime can block on synchronization even when frame encoding
+  performs no heap allocations.
 
-## Platform Support (Blood `v0.0.21`)
+## Platform Support (Blood `v0.0.28`)
 
 | Target | `--emit staticlib` | Notes |
 |---|---|---|
-| macOS arm64 (`aarch64-apple-darwin`) | Supported (verified) | `minos 14.0` via `MACOSX_DEPLOYMENT_TARGET=14.0` (1/1 `prelink.o` and 41/41 unprefixed `.o`) |
+| macOS arm64 (`aarch64-apple-darwin`) | Supported (verified) | `minos 14.4` via `MACOSX_DEPLOYMENT_TARGET=14.4` |
 | Other Apple arm64 slices (iOS, etc.) | Supported by compiler | Untested here |
-| Linux ELF (`x86_64`, `aarch64`, glibc/musl) | Supported by compiler | Per `compiler/drive/build/targets.blood:273` and `blood guide ffi` (not Android); untested here |
-| macOS x86-64 (`x86_64-apple-darwin`) | Refused (`rc=1`) | arm64 Apple slices only |
-| Windows (`x86_64-pc-windows-msvc`) | Refused (`rc=1`) | No staticlib writer in `v0.0.21`; `build.sh` (Git Bash) and `../build-windows.ps1` emit `isoflac.dll` (+ `isoflac.lib` import library) via `--emit cdylib`, plus `isocast-flac.exe` and `isocast-audio-qa.exe` |
+| Linux ELF (`x86_64`, `aarch64`, glibc/musl) | Supported by compiler | See `blood guide ffi` (excludes Android); native linking untested here |
+| macOS x86-64 (`x86_64-apple-darwin`) | Unsupported | arm64 Apple slices only |
+| Windows (`x86_64-pc-windows-msvc`) | Unsupported | No staticlib writer in `v0.0.28`; `build.sh` (Git Bash) and `../build-windows.ps1` emit `isoflac.dll` (+ `isoflac.lib` import library) via `--emit cdylib`, plus `isocast-flac.exe` and `isocast-audio-qa.exe` |
 
 ## `crates/isocast-mux/src/mp4.rs` Integration Hook (Future Opt-In)
 

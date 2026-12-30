@@ -1,6 +1,6 @@
 # `blood/plugins`
 
-Optional Blood `v0.0.21` plugins for Isocast (nothing in `Cargo.toml` depends
+Optional Blood `v0.0.28` plugins for Isocast (nothing in `Cargo.toml` depends
 on Blood):
 
 - [`deck/`](deck/) — native, single-threaded, Seatbelt-sandboxed `deck-blood`

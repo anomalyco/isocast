@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Stage upstream Blood pkg/flac and the needed non-test pkg/audio files
-# (v0.0.21, MIT) plus LICENSE into ./pkg and verify every file against
+# (v0.0.28, MIT) plus LICENSE into ./pkg and verify every file against
 # pkg.sha256.
 #
 # Usage:
 #   ./fetch-pkgs.sh                          # download from GitHub at pinned commit
-#   ./fetch-pkgs.sh --from /path/to/blood    # copy from a local v0.0.21 checkout
+#   ./fetch-pkgs.sh --from /path/to/blood    # copy from a local v0.0.28 checkout
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-REV="37743b769c9addf5c6ed0357caede6d6e8979992" # tag v0.0.21
+REV="c3b7430d145ebedb7248e0b92a86780d14c8c211" # tag v0.0.28
 DEST="$ROOT/pkg"
 SUMS="$ROOT/pkg.sha256"
 FROM=""
@@ -35,7 +35,7 @@ check_sums() {
 }
 
 if [ -d "$DEST" ] && check_sums "$DEST" 2>/dev/null; then
-  echo "pkg/ already staged and verified (v0.0.21 $REV)"
+  echo "pkg/ already staged and verified (v0.0.28 $REV)"
   exit 0
 fi
 
@@ -82,4 +82,4 @@ fi
 check_sums "$TMP"
 rm -rf "$DEST"
 mv "$TMP" "$DEST"
-echo "staged and verified pkg/{flac,audio} (v0.0.21 $REV)"
+echo "staged and verified pkg/{flac,audio} (v0.0.28 $REV)"

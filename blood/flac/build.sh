@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Build libisoflac.a (+ generated header check), isocast-flac, and
-# isocast-audio-qa with Blood v0.0.21.
+# isocast-audio-qa with Blood v0.0.28.
 #
 # Environment:
 #   BLOOD                     Blood binary or wrapper (default: blood)
 #   OUT_DIR                   Output directory (default: ./out)
-#   MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.0 on Darwin)
+#   MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.4 on Darwin)
 #   BLOOD_OPT                 --opt level (default: 3)
 #   BLOOD_LTO                 --lto mode for executables (default: full)
 #   BLOOD_LIB_LTO             --lto mode for staticlib (default: thin on Darwin,
-#                             off elsewhere; full emits
-#                             LLVM bitcode and drops --rt-prefix hook aliases)
+#                             off elsewhere)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -31,7 +30,7 @@ else
 fi
 
 if [ "$OS" = "Darwin" ]; then
-  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 fi
 
 if [ ! -d "$ROOT/pkg/flac" ] || [ ! -d "$ROOT/pkg/audio" ]; then
@@ -43,7 +42,7 @@ mkdir -p "$OUT_DIR"
 cd "$ROOT"
 
 if [ "$IS_WIN" -eq 1 ]; then
-  # Blood v0.0.21 has no Windows staticlib writer; emit a C-ABI DLL (+ import .lib).
+  # Blood v0.0.28 has no Windows staticlib writer; emit a C-ABI DLL (+ import .lib).
   LIB_NAME="isoflac.dll"
   LIB_EMIT="cdylib"
 else

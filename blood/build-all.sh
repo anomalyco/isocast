@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Build, check, and test the optional Blood v0.0.21 tracks under blood/.
-# Nothing in Cargo depends on this script. Each track is loaded via `load .`
-# before use because Blood v0.0.21 binds a shared --db store to one root.
+# Build, check, and test the optional Blood v0.0.28 tracks under blood/.
+# Load each root before using it: the wrapper shares one --db across tracks.
 set -euo pipefail
 
 BLOOD_DIR="$(cd "$(dirname "$0")" && pwd)"
-BLOOD="${BLOOD:-blood}"
 BLOOD_SRC="${BLOOD_SRC:-}"
 OUT_DIR=""
 DO_TEST=0
@@ -17,7 +15,8 @@ ARCH="$(uname -m)"
 IS_WIN=0
 EXE=""
 case "$OS" in
-  MINGW*|MSYS*|CYGWIN*) IS_WIN=1; EXE=".exe" ;;
+  MINGW*|MSYS*|CYGWIN*) IS_WIN=1; EXE=".exe"; BLOOD="${BLOOD:-blood}" ;;
+  *) BLOOD="${BLOOD:-$BLOOD_DIR/../scripts/b}" ;;
 esac
 
 VALID_NAMES="sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
@@ -27,7 +26,7 @@ usage() {
   cat <<'EOF'
 Usage: blood/build-all.sh [OPTIONS]
 
-Build (and optionally check/test) the optional Blood v0.0.21 tracks in blood/.
+Build (and optionally check/test) the optional Blood v0.0.28 tracks in blood/.
 Without --out, each track writes into its own gitignored out/ directory.
 
 Options:
@@ -42,17 +41,20 @@ Options:
                    projector, take-qa, verify.
   --with-verify    Fetch blood/verify/pkg/verify if not already staged.
                    Otherwise verify is skipped unless pkg/verify exists.
-  --blood-src DIR  Local anomalyco/blood v0.0.21 checkout for offline staging
+  --blood-src DIR  Local anomalyco/blood v0.0.28 checkout for offline staging
                    of flac/pkg and verify/pkg/verify (or set BLOOD_SRC).
   -h, --help       Show this help and exit.
 
 Environment:
-  BLOOD                     Blood binary or wrapper (default: blood).
+  BLOOD                     Compiler or wrapper (default: scripts/b on Unix).
+  BLOOD_BIN                 Pinned local compiler for scripts/b.
+  BLOOD_CPU                 Target CPU (default: generic on x86_64).
+  PYTHON                    Python 3.11+ interpreter for the MCP index check.
   BLOOD_SRC                 Same as --blood-src.
   BLOOD_OPT, BLOOD_LTO      Override per-track --opt / --lto defaults.
   BLOOD_LIB_LTO             Override libisoflac.a --lto (thin on macOS, off else).
   BLOOD_WASM_LD             Path to wasm-ld for gain-wasm (auto-detected if unset).
-  MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.0 on Darwin).
+  MACOSX_DEPLOYMENT_TARGET  macOS minos (default and minimum: 14.4).
 EOF
 }
 
@@ -102,19 +104,31 @@ case "$BLOOD" in
     ;;
 esac
 export BLOOD
+# Resolve local overrides before the per-track builds change directory.
+case "${BLOOD_BIN:-}" in
+  /*) ;;
+  */*) export BLOOD_BIN="$PWD/$BLOOD_BIN" ;;
+esac
 
 if [ -n "$BLOOD_SRC" ]; then
   [ -d "$BLOOD_SRC" ] || die "BLOOD_SRC is not a directory: $BLOOD_SRC"
   BLOOD_SRC="$(cd "$BLOOD_SRC" && pwd)"
 fi
 
+if [ "$OS" = Darwin ]; then
+  # Blood silently falls back to 15.0 for invalid or older targets. Match
+  # otool's spelling for a bare major or an optional zero patch component.
+  MACOSX_DEPLOYMENT_TARGET=$(printf '%s\n' "${MACOSX_DEPLOYMENT_TARGET:-14.4}" | awk -F. '
+    NR != 1 || !/^[0-9]+(\.[0-9]+)?(\.[0-9]+)?$/ || $1 < 14 || ($1 == 14 && $2 + 0 < 4) { exit 1 }
+    { printf "%d.%d", $1, $2; if ($3 + 0 > 0) printf ".%d", $3 }
+  ') || die "MACOSX_DEPLOYMENT_TARGET must be a macOS version >= 14.4"
+  export MACOSX_DEPLOYMENT_TARGET
+fi
+if [ "$ARCH" = x86_64 ]; then export BLOOD_CPU="${BLOOD_CPU:-generic}"; fi
+
 if [ -n "$OUT_DIR" ]; then
   mkdir -p "$OUT_DIR"
   OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-fi
-
-if [ "$OS" = "Darwin" ]; then
-  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 fi
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/iso-blood-all.XXXXXX")"
@@ -136,10 +150,19 @@ check_sums() {
   fi
 }
 
+check_imports() {
+  local imports
+  imports="$(nm -u "$1")"
+  case "$imports" in
+    *___ulock_*) die "$(basename "$1"): imports private __ulock_* symbols" ;;
+  esac
+}
+
 verify_darwin_bin() {
   local bin="$1" kind="$2" minos dylibs
   [ "$OS" = "Darwin" ] || return 0
   codesign --verify --strict "$bin"
+  check_imports "$bin"
   minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
   if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
     echo "error: $(basename "$bin"): minos=${minos:-missing} != $MACOSX_DEPLOYMENT_TARGET" >&2
@@ -272,7 +295,7 @@ run_track() {
       ;;
     flac)
       if [ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ]; then
-        note_skip flac "Blood v0.0.21 staticlib requires arm64 on macOS"
+        note_skip flac "Blood v0.0.28 staticlib requires arm64 on macOS"
         return 0
       fi
       echo "==> [flac]"
@@ -297,6 +320,7 @@ run_track() {
       )
       stage="$(stage_dir flac "$dir/out")"
       OUT_DIR="$stage" "$dir/build.sh"
+      if [ "$OS" = Darwin ]; then check_imports "$stage/libisoflac.a"; fi
       verify_darwin_bin "$stage/isocast-flac" libsystem
       verify_darwin_bin "$stage/isocast-audio-qa" libsystem
       if [ -n "$OUT_DIR" ]; then
@@ -324,9 +348,13 @@ run_track() {
     mcp)
       if [ "$DO_CHECK" -eq 1 ]; then
         echo "==> [mcp] checking gen_index.blood"
-        py="${PYTHON:-python3}"
-        if [ "$IS_WIN" -eq 1 ] && [ -z "${PYTHON:-}" ] && ! python3 --version >/dev/null 2>&1; then
-          py="python"
+        py="${PYTHON:-}"
+        if [ -z "$py" ]; then
+          for py in python3.13 python3.12 python3.11 python3 python; do
+            if command -v "$py" >/dev/null && "$py" -c 'import tomllib' 2>/dev/null; then break; fi
+            py=""
+          done
+          [ -n "$py" ] || die "MCP --check needs Python 3.11+ (set PYTHON)"
         fi
         "$py" "$BLOOD_DIR/mcp/gen_openrpc.py" --check
       fi
@@ -382,6 +410,7 @@ run_track() {
       )
       stage="$(stage_dir take-qa "$dir/out")"
       BLOOD_SKIP_LOAD=1 OUT_DIR="$stage" "$dir/build.sh"
+      verify_darwin_bin "$stage/isocast-take-qa" libsystem
       if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-take-qa$EXE" 0755 "$OUT_DIR"; fi
       note_ran take-qa
       ;;
@@ -415,7 +444,8 @@ run_track() {
   esac
 }
 
-echo "==> blood: $("$BLOOD" --version)"
+blood_version=$("$BLOOD" --version)
+echo "==> blood: $blood_version"
 TRACKS="${ONLY_TRACKS:-$DEFAULT_TRACKS}"
 for t in $TRACKS; do
   run_track "$t"

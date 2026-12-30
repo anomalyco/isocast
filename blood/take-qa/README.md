@@ -4,8 +4,8 @@ Fast, standalone, strictly read-only offline inspector and integrity verifier
 for Isocast recordings (`.mp4`/`.mov`), take manifests (`.session.json`), and
 exported NLE timelines (`.fcpxml`, `.xml` XMEML, `.otio`).
 
-Written in Blood `v0.0.21` using only `std` (zero external dependencies, zero
-FFI, zero `ffmpeg`, `/usr/lib/libSystem.B.dylib` only on macOS, `minos 14.0`).
+Written in Blood `v0.0.28` using only `std` (zero external dependencies, zero
+FFI, zero `ffmpeg`, `/usr/lib/libSystem.B.dylib` only on macOS, `minos 14.4`).
 Untrusted string keys always use SipHash-seeded `std.SecureMap` (never
 `std.Map`, `std.Set`, or `std.OrderedMap`). Every open uses `O_NONBLOCK`
 (`ReadNonBlock` / `ReadNonBlockNoFollow`) plus `fstat` regular-file checks, so
@@ -18,12 +18,12 @@ modifies a take.
 cd blood/take-qa
 ./build.sh                                             # -> ./out/isocast-take-qa (-Oz, --lto full)
 BLOOD_OPT=3 BLOOD_LTO=full ./build.sh                  # optional -O3 build
-blood load . && blood lint --dead
+blood load . && blood lint --dead --entry isocast_take_qa.main
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native .
 ```
 
 Environment overrides for `build.sh`: `BLOOD`, `OUT_DIR`,
-`MACOSX_DEPLOYMENT_TARGET` (default `14.0` on Darwin), `BLOOD_OPT` (default
+`MACOSX_DEPLOYMENT_TARGET` (default `14.4` on Darwin), `BLOOD_OPT` (default
 `z`), `BLOOD_LTO` (default `full`), and `BLOOD_SKIP_LOAD` (default `0`).
 
 ## Commands

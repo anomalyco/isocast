@@ -1,7 +1,7 @@
-# `blood/mcp` — Standalone `isocast-mcp` (Blood v0.0.21)
+# `blood/mcp` — Standalone `isocast-mcp` (Blood v0.0.28)
 
 An optional, standalone, `libSystem.B.dylib`-only sync-stdio MCP server for
-Isocast written in Blood `v0.0.21` using only Blood `std` (zero external
+Isocast written in Blood `v0.0.28` using only Blood `std` (zero external
 packages, zero custom FFI, zero GUI frameworks, zero entitlements). `cargo
 build` does not depend on Blood or anything in this directory.
 
@@ -11,8 +11,8 @@ build` does not depend on Blood or anything in this directory.
 - `gen_openrpc.py` — stdlib-only Python generator reading `docs/openrpc.json`,
   `docs/scene-design.md`, `Cargo.toml`, `crates/isocast-cli/src/mcp/compact.rs`,
   and `crates/isocast-cli/src/mcp.rs`.
-- `gen_index.blood` — generated read-only packed index (131 methods, 77 `Setup`
-  fields, 539 TypeScript types, scene design guide, compact and chat tool
+- `gen_index.blood` — generated read-only packed index (136 methods, 77 `Setup`
+  fields, 549 TypeScript types, scene design guide, compact and chat tool
   schemas, `PERSON_ONLY`, streaming, `by`-strip, and `ChatOnly` tables).
 - `main.blood` — CLI flags and blocking newline-delimited JSON-RPC 2.0 stdio
   loop (4 MiB line cap with drain-and-recover, UTF-8/depth/surrogate checks,
@@ -50,15 +50,15 @@ python3 blood/mcp/gen_openrpc.py
 python3 blood/mcp/gen_openrpc.py --check
 ```
 
-## Build, lint, and test (Blood v0.0.21)
+## Build, lint, and test (Blood v0.0.28)
 
 ```sh
 cd blood/mcp
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> --all-errors load .
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> --all-errors load .
 blood --db <store> lint --dead --entry isocast_mcp.main
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 \
   blood --db <store> test --engine native .
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> build \
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> build \
   --release --opt z --lto full isocast_mcp.main -o out/isocast-mcp
 strip out/isocast-mcp
 codesign --force --sign - out/isocast-mcp

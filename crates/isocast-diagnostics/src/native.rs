@@ -498,14 +498,69 @@ mod unix {
         }
         Ok(())
     }
+    /// Whether `version` (from `kern.osproductversion`, e.g. `"14.4"` or
+    /// `"14.3.1"`) is at least `major.minor`. Fails closed on malformed input.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn version_at_least(version: &str, major: u32, minor: u32) -> bool {
+        let mut parts = version.trim().split('.');
+        let Some(maj) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            return false;
+        };
+        let min = match parts.next() {
+            Some(p) => match p.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            None => 0,
+        };
+        (maj, min) >= (major, minor)
+    }
+    /// Whether the running macOS is at least `major.minor`.
+    ///
+    /// Standalone Blood helpers (0.0.28+) import `os_sync_wait_on_address`,
+    /// which requires macOS 14.4; callers use this to keep the built-in Rust
+    /// fallback on macOS 14.0–14.3 instead of spawning a helper that dies in
+    /// dyld. Fails closed if `kern.osproductversion` cannot be read.
+    #[cfg(target_os = "macos")]
+    pub fn macos_at_least(major: u32, minor: u32) -> bool {
+        let mut buf = [0u8; 64];
+        let mut size = buf.len();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 || size > buf.len() {
+            return false;
+        }
+        let end = buf[..size].iter().position(|&b| b == 0).unwrap_or(size);
+        std::str::from_utf8(&buf[..end])
+            .is_ok_and(|version| version_at_least(version, major, minor))
+    }
+    fn sibling_relay_supported() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_at_least(14, 4)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
     /// Resolve the relay binary to spawn with `--native-log-relay`.
     /// `ISOCAST_LOG_RELAY=self` forces `current`; any other non-empty value is
     /// used verbatim. Otherwise a sibling `isocast-log-relay` is chosen only
-    /// when it is a regular executable file (not a symlink), falling back to
-    /// `current`.
-    fn relay_executable(
+    /// when `allow_sibling` holds (macOS 14.4+ for Blood's
+    /// `os_sync_wait_on_address` floor) and it is a regular executable file
+    /// (not a symlink), falling back to `current`.
+    pub(super) fn relay_executable(
         current: &std::path::Path,
         override_var: Option<&OsStr>,
+        allow_sibling: bool,
     ) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         if let Some(value) = override_var.filter(|value| !value.is_empty()) {
@@ -514,7 +569,9 @@ mod unix {
             }
             return std::path::PathBuf::from(value);
         }
-        if let Some(dir) = current.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        if allow_sibling
+            && let Some(dir) = current.parent().filter(|dir| !dir.as_os_str().is_empty())
+        {
             let candidate = dir.join("isocast-log-relay");
             if let Ok(meta) = std::fs::symlink_metadata(&candidate)
                 && meta.file_type().is_file()
@@ -567,7 +624,11 @@ mod unix {
         let (pending_marker, ready_marker) = marker_pair(&marker);
         let context = json!({"folder":folder,"launch":launch,"process":process,"pid":std::process::id(),"generation":generation,"boot_pending":true,"marker":marker});
         let current = std::env::current_exe()?;
-        let relay = relay_executable(&current, std::env::var_os("ISOCAST_LOG_RELAY").as_deref());
+        let relay = relay_executable(
+            &current,
+            std::env::var_os("ISOCAST_LOG_RELAY").as_deref(),
+            sibling_relay_supported(),
+        );
         let exe = CString::new(relay.as_os_str().as_bytes())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let arg = c"--native-log-relay";
@@ -896,6 +957,8 @@ mod unix {
         open
     }
 }
+#[cfg(target_os = "macos")]
+pub use unix::macos_at_least;
 #[cfg(unix)]
 pub(crate) use unix::shutdown;
 #[cfg(unix)]
@@ -914,3 +977,56 @@ pub fn health() -> serde_json::Value {
 }
 #[cfg(not(unix))]
 pub fn on_warning(_notify: impl Fn(String) + Send + Sync + 'static) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::unix::version_at_least;
+
+    #[test]
+    fn macos_version_floor_comparison() {
+        assert!(!version_at_least("", 14, 4));
+        assert!(!version_at_least("14.x", 14, 4));
+        assert!(!version_at_least("13.7", 14, 4));
+        assert!(!version_at_least("14", 14, 4));
+        assert!(!version_at_least("14.0", 14, 4));
+        assert!(!version_at_least("14.3.1", 14, 4));
+        assert!(version_at_least("14.4", 14, 4));
+        assert!(version_at_least("14.4.1", 14, 4));
+        assert!(version_at_least("15.0", 14, 4));
+        assert!(version_at_least("27.2.1", 14, 4));
+    }
+
+    #[test]
+    fn relay_executable_respects_os_floor_and_overrides() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "isocast-relay-floor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("isocastd");
+        let sibling = dir.join("isocast-log-relay");
+        std::fs::write(&sibling, b"").unwrap();
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            super::unix::relay_executable(&current, None, false),
+            current
+        );
+        assert_eq!(super::unix::relay_executable(&current, None, true), sibling);
+        assert_eq!(
+            super::unix::relay_executable(&current, Some(OsStr::new("self")), true),
+            current
+        );
+        let custom = dir.join("custom-relay");
+        assert_eq!(
+            super::unix::relay_executable(&current, Some(custom.as_os_str()), false),
+            custom
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

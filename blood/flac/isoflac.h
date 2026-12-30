@@ -1,5 +1,5 @@
 /*
- * isoflac.h — C11 ABI for libisoflac.a (Blood v0.0.21, caps: [], zero unsafe).
+ * isoflac.h — C11 ABI for libisoflac.a (Blood v0.0.28, caps: [], zero unsafe).
  *
  * Streaming 16/24-bit lossless FLAC encoder (1–8 channels, 4,096-sample blocks,
  * RFC 9639) wrapping Blood's SIMD pkg/flac, plus ISOBMFF fLaC/dfLa box writers
@@ -27,7 +27,7 @@
  *   - Steady-state encoding (`isoflac_encoder_encode_frame`,
  *     `isoflac_stream_push`, `isoflac_stream_finish`, and all header/box
  *     getters) performs 0 Blood heap allocations after `isoflac_encoder_open`.
- *   - Platform note: Blood v0.0.21 `--emit staticlib` supports arm64 Apple
+ *   - Platform note: Blood v0.0.28 `--emit staticlib` supports arm64 Apple
  *     Mach-O and Linux ELF (x86-64/arm64, glibc/musl); Windows has no `.lib`
  *     staticlib writer (only `--emit cdylib` `.dll`).
  */

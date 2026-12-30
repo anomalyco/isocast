@@ -1,4 +1,4 @@
-# `blood/plugins/deck` — `deck-blood` (Blood v0.0.21)
+# `blood/plugins/deck` — `deck-blood` (Blood v0.0.28)
 
 Native, single-threaded, `libSystem.B.dylib`-only replacement for
 `examples/plugins/deck/deck.py`, built on `blood/sdk` (`isocast_sdk`).

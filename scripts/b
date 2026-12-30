@@ -1,0 +1,95 @@
+#!/bin/sh
+# Keep every writer to a lane's store on one slot, including pruning. Do not
+# wrap this command in another lock. The caller's working directory is the package.
+set -eu
+
+die() { echo "b: $*" >&2; exit 2; }
+root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+export BLOOD_TOOLCHAIN=local
+os=$(uname -s)
+case "$os" in
+    Darwin)
+        export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
+        # Apple Clang lacks the wasm32 backend. Prefer Homebrew's LLVM when installed.
+        for d in /opt/homebrew/opt/llvm/bin /opt/homebrew/opt/llvm@22/bin /opt/homebrew/opt/llvm@21/bin; do
+            if [ -x "$d/clang" ]; then export BLOOD_LLVM_BIN="${BLOOD_LLVM_BIN:-$d}"; break; fi
+        done
+        if [ -n "${BLOOD_LLVM_BIN:-}" ]; then export BLOOD_CC="${BLOOD_CC:-$BLOOD_LLVM_BIN/clang}"; fi
+        for d in /opt/homebrew/opt/lld/bin /opt/homebrew/opt/lld@22/bin /opt/homebrew/opt/lld@21/bin; do
+            if [ -x "$d/wasm-ld" ]; then export BLOOD_WASM_LD="${BLOOD_WASM_LD:-$d/wasm-ld}"; break; fi
+        done
+        ;;
+    Linux) ;;
+    *) die "unsupported host: $os" ;;
+esac
+if [ "$(uname -m)" = x86_64 ]; then export BLOOD_CPU="${BLOOD_CPU:-generic}"; fi
+
+lane=${BLOOD_LANE:-$(printf '%s' "$root" | cksum | awk '{print $1}')}
+case "$lane" in ''|.|..|*[!A-Za-z0-9_.-]*) die "invalid BLOOD_LANE: $lane" ;; esac
+store="${BLOOD_STORE_ROOT:-$HOME/.cache/isocast/blood}/$lane"
+locks=${BLOOD_LOCK_DIR:-$HOME/.cache/isocast/blood-locks}
+db=${BLOOD_DB_DIR:-$store/db}
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$store/cache}"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-2}"
+export BLOOD_JOBS="${BLOOD_JOBS:-6}"
+slots=${BLOOD_SLOTS:-1}
+seconds=${BLOOD_TIMEOUT_SEC:-600}
+floor=${BLOOD_MIN_FREE_GB:-60}
+limit=${BLOOD_MAX_STORE_MB:-2048}
+for n in "$slots" "$seconds" "$limit" "$floor"; do
+    case "$n" in ''|*[!0-9]*) die "expected integer limits, got '$n'" ;; esac
+done
+[ "$slots" -gt 0 ] && [ "$seconds" -gt 0 ] && [ "$limit" -gt 0 ] || die "slots, timeout and store limit must be positive"
+
+# Hash the store, not the process: concurrent invocations in one lane must
+# never get two different slots. Take the lock once and re-enter under nice.
+if [ -z "${_ISOCAST_BLOOD_SLOT:-}" ]; then
+    mkdir -p "$locks"
+    slot=$(printf '%s' "$db" | cksum | awk -v n="$slots" '{print $1 % n + 1}')
+    lock="$locks/slot-$slot.lock"
+    export _ISOCAST_BLOOD_SLOT=1
+    set -- nice -n 19 "$root/scripts/b" "$@"
+    if [ "$os" = Darwin ]; then exec lockf -k -t "$seconds" "$lock" "$@"; fi
+    exec flock -w "$seconds" "$lock" "$@"
+fi
+unset _ISOCAST_BLOOD_SLOT
+# Blood rejects group- or world-writable cache directories (e.g. Ubuntu umask 0002).
+(umask 077 && mkdir -p "$store" "$BLOOD_CACHE_DIR")
+chmod go-w "$BLOOD_CACHE_DIR" 2>/dev/null || true
+free=$(df -Pk "$store" | awk 'END {if ($4 !~ /^[0-9]+$/) exit 1; print int($4 / 1048576)}') ||
+    die "cannot determine free space at $store"
+if [ "$free" -lt "$floor" ]; then
+    echo "b: $free GiB free at $store, below $floor GiB floor" >&2
+    exit 3
+fi
+bin=$("$root/scripts/blood-toolchain.sh" --print-bin)
+run() {
+    perl -e 'alarm shift; exec @ARGV; die "exec $ARGV[0]: $!\n"' "$seconds" "$bin" "$@"
+}
+
+# An explicit database belongs to the caller. Only reset our own disposable
+# db, and only as a whole: deleting individual k2-cache files corrupts it.
+prune() {
+    [ -z "${BLOOD_DB_DIR:-}" ] && [ -d "$db" ] || return 0
+    kb=$(du -sk "$db" | awk '{print $1}')
+    if [ "$kb" -gt "$((limit * 1024))" ] || [ "${1:-}" = --prune ]; then
+        run --db "$db" cache prune --max-gb "$((limit / 1024))"
+        kb=$(du -sk "$db" | awk '{print $1}')
+        if [ "$kb" -gt "$((limit * 2048))" ]; then
+            echo "b: resetting $db ($((kb / 1024)) MiB after cache prune)" >&2
+            rm -rf "$store/db"
+        fi
+    fi
+}
+
+case "${1:-}" in
+    --prune) prune --prune; exit ;;
+    --version|-V|--help|-h|guide|pkg|cache|toolchain) run "$@"; exit ;;
+esac
+for arg in "$@"; do
+    case "$arg" in --db|--db=*) run "$@"; exit ;; esac
+done
+rc=0
+run --db "$db" "$@" || rc=$?
+prune
+exit "$rc"

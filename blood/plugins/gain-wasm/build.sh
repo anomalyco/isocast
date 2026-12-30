@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build gain-blood.wasm (wasm32-unknown-unknown --emit cdylib) with Blood v0.0.21.
+# Build gain-blood.wasm (wasm32-unknown-unknown --emit cdylib) with Blood v0.0.28.
 # Requires a wasm32-capable clang and wasm-ld (auto-detected from PATH or rustup,
 # or set BLOOD_WASM_LD). Optionally runs wasm-opt -Oz when available.
 set -euo pipefail

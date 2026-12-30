@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build (and optionally test/lint) isocast-chat-hud with Blood v0.0.21 (macOS).
+# Build (and optionally test/lint) isocast-chat-hud with Blood v0.0.28 (macOS).
 # Stages a temporary workspace containing ../sdk when no blood/workspace.blood exists.
 set -euo pipefail
 
@@ -16,7 +16,7 @@ case "$MODE" in
   *) echo "usage: $0 [build|test|lint|all]" >&2; exit 2 ;;
 esac
 
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 
 STAGE=""
 cleanup() { [ -n "$STAGE" ] && rm -rf "$STAGE" || true; }

@@ -1,0 +1,205 @@
+name: Blood
+
+# Independent of the three Rust release checks. Internal PRs use gate.sh;
+# forks run here, and ci.sh --full can opt in before a merge.
+on:
+  push:
+    branches: [main, 'ci/full/**']
+    paths:
+      - 'blood/**'
+      - 'scripts/b'
+      - 'scripts/blood-toolchain.sh'
+      - 'docs/openrpc.json'
+      - 'docs/scene-design.md'
+      - 'Cargo.toml'
+      - 'crates/isocast-cli/src/mcp.rs'
+      - 'crates/isocast-cli/src/mcp/compact.rs'
+      - 'crates/isocast-protocol/**'
+      - '.github/workflows/blood.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - 'scripts/b'
+      - 'scripts/blood-toolchain.sh'
+      - 'docs/openrpc.json'
+      - 'docs/scene-design.md'
+      - 'Cargo.toml'
+      - 'crates/isocast-cli/src/mcp.rs'
+      - 'crates/isocast-cli/src/mcp/compact.rs'
+      - 'crates/isocast-protocol/**'
+      - '.github/workflows/blood.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/') }}
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      SOURCE_DATE_EPOCH: '1700000000'
+      BLOOD_CPU: ${{ (matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-2025') && 'generic' || '' }}
+      BLOOD_MIN_FREE_GB: '3'
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - name: Configure LF checkout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw 'git config core.autocrlf failed' }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw 'git config core.eol failed' }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check shell syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files -z 'blood/*.sh' scripts/b scripts/blood-toolchain.sh > "$RUNNER_TEMP/blood-scripts"
+          files=0
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+            sh -n "$script"
+            files=$((files + 1))
+          done < "$RUNNER_TEMP/blood-scripts"
+          echo "checked $files shell scripts"
+          test "$files" -gt 2
+
+      - name: Check ASCII, LF and Windows PowerShell 5.1 syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Expected Windows PowerShell 5.1'
+          }
+          $path = (Resolve-Path 'blood\build-windows.ps1').Path
+          foreach ($byte in [IO.File]::ReadAllBytes($path)) {
+            if ($byte -gt 127 -or $byte -eq 13) { throw "$path must be ASCII with LF line endings" }
+          }
+          $tokens = $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors -join "`n") }
+
+      - name: Check Linux Clang and linkers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=()
+          if ! command -v clang; then packages+=(clang); fi
+          if ! command -v ld.lld || ! command -v wasm-ld; then packages+=(lld); fi
+          if (( ${#packages[@]} )); then .github/scripts/apt-install.sh "${packages[@]}"; fi
+          clang --print-targets | grep wasm32
+          ld.lld --version
+          wasm-ld --version
+
+      - name: Select macOS Clang with wasm32 support and wasm-ld
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          opt="$(brew --prefix)/opt"
+          clang=
+          for exe in "$opt"/llvm{,@*}/bin/clang; do
+            if [[ -x "$exe" ]]; then clang="$exe"; break; fi
+          done
+          if [[ -z "$clang" ]]; then brew install llvm; clang="$opt/llvm/bin/clang"; fi
+          wasm=
+          for exe in "${clang%/*}/wasm-ld" "$opt"/lld{,@*}/bin/wasm-ld; do
+            if [[ -x "$exe" ]]; then wasm="$exe"; break; fi
+          done
+          if [[ -z "$wasm" ]]; then brew install lld; wasm="$opt/lld/bin/wasm-ld"; fi
+          "$clang" --print-targets | grep wasm32
+          "$wasm" --version
+          {
+            echo "BLOOD_CC=$clang"
+            echo "BLOOD_LLVM_BIN=${clang%/*}"
+            echo "BLOOD_WASM_LD=$wasm"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify the Unix archive and build, check and test the companions
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
+          export BLOOD_BIN
+          PYTHON="$(command -v python)" blood/build-all.sh --out "$RUNNER_TEMP/dist-blood" --check --test --with-verify
+
+      - name: Verify the Windows archive and build, check and test the companions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          $version = (Get-Content -Raw -LiteralPath 'blood\.blood-version').Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid .blood-version' }
+          $archive = "blood-$version-windows-x86_64.zip"
+          $pattern = '^[a-f0-9]{64}  ' + [regex]::Escape($archive) + '$'
+          $entries = @(Get-Content -LiteralPath 'blood\toolchain.sha256' | Where-Object { $_ -cmatch $pattern })
+          if ($entries.Count -ne 1) { throw "Expected one SHA-256 for $archive" }
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $dest = Join-Path $env:RUNNER_TEMP 'blood'
+          $url = "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 300 -UseBasicParsing
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $entries[0].Substring(0, 64)) {
+            throw "SHA-256 mismatch for $archive"
+          }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          tar.exe -xf $zip -C $dest
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract $archive" }
+          $exe = Join-Path $dest 'bin\blood.exe'
+          $sysroot = Join-Path $dest 'share\blood\std-store\sysroot.k2'
+          foreach ($path in @($exe, $sysroot)) {
+            if ((Get-Item -LiteralPath $path).Length -le 0) { throw "Empty file: $path" }
+          }
+          .\blood\build-windows.ps1 -Blood $exe -OutDir (Join-Path $env:RUNNER_TEMP 'dist-blood') -WithVerify -Check -Test
+
+      - name: Smoke-test every supported artifact
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+
+          dist = Path(os.environ["RUNNER_TEMP"]) / "dist-blood"
+          flags = {"isocast-mcp": "--version", "isocast-take-qa": "--version",
+                   "isocast-flac": "--help", "isocast-audio-qa": "--help"}
+          files = ["isoflac.h", "gain-blood.wasm"]
+          if sys.platform == "win32":
+              flags = {name + ".exe": flag for name, flag in flags.items()}
+              files += ["isoflac.dll", "isoflac.lib"]
+          else:
+              files.append("libisoflac.a")
+              flags.update({"isocast-ctl": "--version", "isocast-log-relay": "--version", "deck-blood": "--help"})
+              if sys.platform == "darwin":
+                  flags.update({"isocast-chat-hud": "--version", "isocast-projector": "--version"})
+          for name in [*files, *flags]:
+              artifact = dist / name
+              if not artifact.is_file() or not artifact.stat().st_size:
+                  sys.exit(f"Missing or empty: {artifact}")
+          if (dist / "gain-blood.wasm").read_bytes()[:8] != b"\0asm\x01\0\0\0":
+              sys.exit("Invalid gain-blood.wasm header")
+          for name, flag in flags.items():
+              result = subprocess.run([dist / name, flag], capture_output=True, timeout=20)
+              text = (result.stdout + result.stderr).decode(errors="replace").strip()
+              if result.returncode or not text:
+                  sys.exit(f"{name} {flag} (exit {result.returncode}): {text}")
+              print(name, flag, "->", text.splitlines()[0])

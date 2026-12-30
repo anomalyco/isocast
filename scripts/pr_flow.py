@@ -23,7 +23,7 @@ merges them onto main in a scratch worktree (--no-ff, messages built from the
 PRs) and runs the gate on exactly that tree, or reuses the evidence if the
 same tree already passed. A red batch is split in halves and each half is
 landed the same way. Green, it checks that the evidence is for this tree and
-covers every part, writes it into the merge messages, fast-forwards main,
+covers every required part, writes it into the merge messages, fast-forwards main,
 publishes it (publish-snapshot.sh --push), comments with the published commit,
 closes the PRs and deletes their ci/ branches. A gate that couldn't run is no
 verdict: nothing lands, nothing is refused, and the same command goes on.
@@ -531,7 +531,8 @@ def gate_state(main, tip):
         return "-"
     if any(p.get("ok") is not True for p in evidence.get("parts") or []):
         return "red"
-    return "green" if gate.evidence_problem(evidence, tree, gate.names()) is None else "-"
+    wanted = gate.required_names(gate.REPO, main, tree=tree) if hasattr(gate, "required_names") else gate.names()
+    return "green" if gate.evidence_problem(evidence, tree, wanted) is None else "-"
 
 
 def cmd_prs(a):
@@ -686,7 +687,7 @@ def run_gate(train, wt, tree, allow_changes):
     """The gate on the tree checked out in WT: its evidence, or None if it is red.
     No verdict, or evidence that doesn't prove this tree, is Refused."""
     # From this checkout: the candidate's own list could leave out what it changes.
-    changed = git('diff', '--name-only', 'main', 'HEAD', '--', *gate_module().DEFINITION, cwd=wt).splitlines()
+    changed = git('diff', '--no-renames', '--name-only', 'main', 'HEAD', '--', *gate_module().DEFINITION, cwd=wt).splitlines()
     if changed and not allow_changes:
         raise Refused(f"merge: the candidate changes what tests or lands it ({', '.join(changed[:5])}); review that, "
                       "then pass --allow-workflow-changes")
@@ -699,7 +700,8 @@ def run_gate(train, wt, tree, allow_changes):
     if code != gate.GREEN:
         raise Refused(f"merge: the gate gave no verdict on tree {tree[:12]}; nothing landed. Repeat this command")
     evidence = gate.read_evidence(tree)
-    problem = gate.evidence_problem(evidence, tree, gate.names())
+    wanted = gate.required_names(wt, tree=tree) if hasattr(gate, "required_names") else gate.names()
+    problem = gate.evidence_problem(evidence, tree, wanted)
     if problem:
         raise Refused(f"merge: the evidence for tree {tree[:12]} proves nothing: {problem}")
     return evidence

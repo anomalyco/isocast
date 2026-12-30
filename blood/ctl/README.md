@@ -1,8 +1,8 @@
-# `blood/ctl` — Standalone `isocast-ctl` (Blood v0.0.21)
+# `blood/ctl` — Standalone `isocast-ctl` (Blood v0.0.28)
 
 An optional, standalone, `libSystem.B.dylib`-only thin local CLI for Isocast,
 built for hotkeys, Stream Deck / Creator Micro, scripts, and daily control.
-Written in Blood `v0.0.21` using only Blood `std` (zero external packages, zero
+Written in Blood `v0.0.28` using only Blood `std` (zero external packages, zero
 C sources, zero frameworks, zero entitlements, zero log files created). `cargo
 build` does not depend on Blood or this directory.
 
@@ -60,11 +60,11 @@ other commands exit 3. Exit codes: `0` ok, `1` engine/I/O error, `2` usage,
 
 ```sh
 cd blood/ctl
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> --all-errors load .
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> --all-errors load .
 blood --db <store> lint --dead --entry isocast_ctl.main
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 \
   blood --db <store> test --engine native .
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> build \
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> build \
   --release --opt z --lto full isocast_ctl.main -o out/isocast-ctl
 strip out/isocast-ctl
 codesign --force --sign - out/isocast-ctl

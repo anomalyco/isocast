@@ -43,12 +43,17 @@ import urllib.request
 WORKFLOW_FILES = {"CI": "ci.yml", "Engine E2E": "e2e.yml", "Windows": "windows.yml"}
 
 # Each pattern matches a whole path; the first match wins. Tags: all, docs, tooling, ui, render, shared, mac,
-# windows, linux, e2e, contracts, release_tools, report_worker.
+# windows, linux, e2e, contracts, release_tools, report_worker, blood.
 ENGINE_NOT_RENDER = (
     "audio_filter|capacity|critical|data|doctor|encoder_calibration|estimate|governor|hotkeys|"
     "machine_profile|project|time|trace|tune|wasm")
 PATH_RULES = [
     (r"\.github/.*", {"all"}, "workflows and their scripts"),
+    # blood.yml owns these builds separately. Keep the Rust tags for inputs
+    # shared with the generated MCP index and protocol.
+    (r"blood/.*|scripts/(b|blood-toolchain\.sh)", {"blood"}, "Blood companions"),
+    (r"docs/(openrpc\.json|scene-design\.md)", {"docs", "blood"}, "Blood MCP references"),
+    (r"crates/isocast-(protocol/.*|cli/src/mcp(/compact)?\.rs)", {"shared", "blood"}, "MCP and protocol"),
     (r"(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|clippy\.toml|rustfmt\.toml|\.cargo/.*|vendor/.*)",
      {"all"}, "the build itself"),
     (r"crates/isocast-rune/.*", {"ui"}, "the app"),
@@ -78,7 +83,7 @@ PATH_RULES = [
     (r"crates/isocast-browser/Cargo\.toml", {"linux", "windows"}, "browser helper manifest"),
     (r"crates/isocast-browser/.*", {"linux"}, "Linux browser helper"),
     (r"crates/isocast-browser-(protocol|host)/.*", {"mac", "windows"}, "browser helper protocol and host"),
-    (r"crates/isocast-(protocol|daemon|cli|client|chat|ipc|discovery|diagnostics|mux|obsws|remote|"
+    (r"crates/isocast-(daemon|cli|client|chat|ipc|discovery|diagnostics|mux|obsws|remote|"
      r"platform-credentials|platform-stub|openh264)/.*", {"shared"}, "shared crates"),
     (r"crates/isocast-platform-contracts/.*", {"shared", "contracts"}, "platform contracts"),
     (r"(examples|wit)/.*", {"shared"}, "plugins"),

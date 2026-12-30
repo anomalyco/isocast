@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build (and optionally test/lint) deck-blood with Blood v0.0.21.
+# Build (and optionally test/lint) deck-blood with Blood v0.0.28.
 # Stages a temporary workspace containing ../../sdk when no blood/workspace.blood exists.
 set -euo pipefail
 
@@ -21,7 +21,7 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" = "Darwin" ]; then
-  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 fi
 
 STAGE=""
