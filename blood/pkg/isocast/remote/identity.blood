@@ -1,0 +1,97 @@
+/// Pin the authenticated TLS peer, never a digest asserted in an RPC payload.
+/// Use one pin domain throughout a store (normally Ed25519 SPKI SHA-256).
+namespace isocast.remote
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    InvalidPin, InvalidLabel, InvalidRole, InvalidBind, LanDisabled, Disabled,
+    Full, Duplicate, UnknownPeer, InvalidJson, TooLarge, BadFrame, Alpn, Version,
+    InvalidTtl, Busy, Closed, Expired, Locked, Backoff, Rejected
+}
+
+@derive(Copy)
+pub struct Fingerprint { priv digest: [u8; 32] }
+
+pub fn Fingerprint.from_bytes(digest: [u8; 32]) -> Fingerprint { Fingerprint { digest } }
+pub fn Fingerprint.bytes(pin: Fingerprint) -> [u8; 32] { pin.digest }
+pub fn Fingerprint.hex(pin: Fingerprint) -> str { std.enc.hex_str(pin.digest) }
+pub fn Fingerprint.format(pin: Fingerprint) -> str { "sha256:${pin.hex()}" }
+
+pub fn Fingerprint.parse(text: str) -> Fingerprint fails { Error } {
+    if text.len() != 64 && text.len() != 71 { fail .InvalidPin }
+    let raw = text.strip_prefix("sha256:") ?? text.clone()
+    if raw.len() != 64 { fail .InvalidPin }
+    let digest: [u8; 32] = [0; 32]
+    let n = std.enc.hex_decode(raw, mut digest) ?? fail Error.InvalidPin
+    if n != 32 { fail .InvalidPin }
+    Fingerprint.from_bytes(digest)
+}
+
+pub fn Fingerprint.ct_eq(a: Fingerprint, b: Fingerprint) -> bool {
+    std.crypto.ct_eq(a.digest, b.digest)
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Role { Viewer, Operator, Admin }
+
+pub fn Role.name(role: Role) -> str {
+    match role { .Viewer => "viewer", .Operator => "operator", .Admin => "admin" }
+}
+
+pub fn Role.parse(name: str) -> Role fails { Error } {
+    match name {
+        "viewer" => .Viewer, "operator" => .Operator, "admin" => .Admin,
+        _ => fail Error.InvalidRole
+    }
+}
+
+pub struct Peer {
+    pub pin: Fingerprint
+    pub label: str
+    pub role: Role
+}
+
+/// Bound input before scanning. Preserve international names, collapse spaces
+/// and reject control characters, invisible separators and bidi overrides.
+priv fn device_label(raw: str) -> str fails { Error } {
+    if raw.len() > 96 { fail .InvalidLabel }
+    let out = ""
+    let space = false
+    for c in raw.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || std.text.is_term_hazard(c) ||
+           (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+           (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { fail .InvalidLabel }
+        if std.text.is_whitespace(c) {
+            space = !out.is_empty()
+        } else {
+            if space { out.push(" "); space = false }
+            out.push_char(c)
+        }
+    }
+    if out.is_empty() { fail .InvalidLabel }
+    out
+}
+
+test "SHA-256 pins accept bare or tagged hex and format canonically" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let pin = Fingerprint.parse(lower)?
+    assert pin.bytes()[0] == 1 && pin.bytes()[31] == 239
+    assert pin.hex() == lower && pin.format() == "sha256:$lower"
+    assert pin.ct_eq(Fingerprint.parse(pin.format())?)
+    assert pin.ct_eq(Fingerprint.parse(std.text.ascii_upper_str(lower))?)
+    let changed = pin.bytes()
+    changed[31] ^= 1
+    assert !pin.ct_eq(Fingerprint.from_bytes(changed))
+    for bad in ["", "sha256:", "sha512:$lower", "$lower ", "0$lower", std.text.repeat("g", 64)] {
+        assert (try Fingerprint.parse(bad)) is .Err(.InvalidPin)
+    }
+}
+
+test "roles and display labels have a single safe spelling" {
+    for role in [Role.Viewer, Role.Operator, Role.Admin] { assert Role.parse(role.name())? == role }
+    assert (try Role.parse("Admin")) is .Err(.InvalidRole)
+    assert device_label("  Café   東京  ")? == "Café 東京"
+    for bad in ["", "   ", "a\nb", "a\x00b", "\x1b[0m", "a\u{202e}b", std.text.repeat("x", 97)] {
+        assert (try device_label(bad)) is .Err(.InvalidLabel)
+    }
+}

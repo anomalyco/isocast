@@ -250,7 +250,7 @@ priv fn App.sync_tiles(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
         MacHost.set_title(new_title)
         a.title = new_title
     }
-    a.plans = build_tile_plans(a.session, a.cfg.spec, a.cfg.fps_override, a.has_status)
+    a.plans = configured_tiles(a.cfg, a.session, a.has_status)
     let count = a.plans.len()
     for i in 0..MAX_TILES {
         let iu = i.to_u32()
@@ -601,7 +601,7 @@ priv fn App.on_rpc_readable(mut a: App, now_ns: u64) needs { std.os.Libc, std.sy
     if need_sync { a.sync_tiles(now_ns) }
 }
 
-priv fn App.apply_controller(mut a: App, move upd: ControllerUpdate, now_ns: u64) needs { std.os.Libc, MacHost } {
+priv fn App.apply_controller(mut a: App, move upd: ControllerUpdate, now_ns: u64) needs { std.os.Libc, std.sys.Fs, MacHost } {
     let first = !a.has_spec
     let moved = first || a.cfg.spec.placement != upd.spec.placement
     let content_changed = first || !a.cfg.spec.same_content(upd.spec)
@@ -625,11 +625,13 @@ priv fn App.apply_controller(mut a: App, move upd: ControllerUpdate, now_ns: u64
             }
         }
     }
-    if content_changed { a.sync_tiles(now_ns) }
+    // A controller update can carry an unchanged target after a settings edit.
+    let rate_changed = reload_rate(mut a.cfg)
+    if content_changed || rate_changed { a.sync_tiles(now_ns) }
     if need_report { a.place_at_ns = now_ns + PLACE_DEBOUNCE_NS }
 }
 
-priv fn App.on_stdin_readable(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+priv fn App.on_stdin_readable(mut a: App, now_ns: u64) needs { std.os.Libc, std.sys.Fs, MacHost } {
     let latest: Option<ControllerUpdate> = .None
     let reads: u64 = 0
     while reads < 16 {
@@ -808,6 +810,8 @@ priv fn App.handle_event(mut a: App, kind: u64, ea: u64, eb: u64, ec: u64, now_n
             }
         }
     } else if kind == EV_VISIBILITY {
+        // Only suppress visibility-driven suspension; Cover and quit stay live.
+        if a.cfg.keep_running_when_hidden { return }
         if ea == 0 {
             if eb != 0 {
                 a.pause_feeds(a.session.cover_on)
@@ -1005,7 +1009,7 @@ priv fn App.maybe_commit(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost }
     }
 }
 
-priv fn App.run(mut a: App) needs { std.os.Libc, std.sys.Stdio, MacHost } {
+priv fn App.run(mut a: App) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, MacHost } {
     let now_ns = MacHost.now_ns()
     a.coalesce_ns = coalesce_window_ns(MacHost.screen_refresh_hz())
     if !a.cfg.owner_id.is_empty() {
@@ -1121,7 +1125,7 @@ priv fn App.run(mut a: App) needs { std.os.Libc, std.sys.Stdio, MacHost } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, MacHost } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, MacHost } {
         let start_ns = MacHost.now_ns()
         let args = std.os.args()
         let env_sock = std.sys.Env.var("ISOCAST_SOCKET") ?? ""
@@ -1147,6 +1151,12 @@ pub fn main() -> u8 {
         }
 
         let owned = !cfg.owner_id.is_empty()
+        cfg.prefs_path = std.sys.Env.var("ISOCAST_UI_PREFS") ?? if env_home.is_empty() {
+            ""
+        } else {
+            "${env_home}/Library/Application Support/Isocast/isocast-ui.json"
+        }
+        if !owned { let _ = reload_rate(mut cfg) }
         let session = SessionState {}
         let init_title = window_title(session, cfg.spec, cfg.title_override)
         let ok = MacHost.init(
@@ -1194,4 +1204,27 @@ test "coalesce_window_ns tracks quarter refresh within bounds" {
     assert coalesce_window_ns(240) == 2000000
     assert coalesce_window_ns(30) == 4500000
     assert coalesce_window_ns(0) == 4166666
+}
+
+test "visibility pauses by default and leaves hidden presentation running on request" {
+    provide { std.sys.Stdio.Capture, std.os.Libc, MacHost } {
+        let app = App {
+            cfg: Config {}, has_spec: false, session: SessionState {}, plans: [], feeds: [],
+            watch: CtrlConn.new(TAG_WATCH), rpc: CtrlConn.new(TAG_RPC), pending_rpc: [],
+            stdin_buf: std.bytes.Bytes.new(), display_ids: [], stats: Stats {}, stats_buf: std.bytes.Bytes.new(),
+        }
+        app.handle_event(EV_VISIBILITY, 0, 0, 0, 10)
+        assert !app.paused && app.away_at_ns == 10 + AWAY_GRACE_NS
+        app.handle_event(EV_VISIBILITY, 1, 0, 0, 11)
+        assert app.away_at_ns == 0
+        app.handle_event(EV_VISIBILITY, 0, 1, 0, 12)
+        assert app.paused
+        app.handle_event(EV_VISIBILITY, 1, 0, 0, 13)
+        app.cfg.keep_running_when_hidden = true
+        app.handle_event(EV_VISIBILITY, 0, 0, 0, 14)
+        app.handle_event(EV_VISIBILITY, 0, 1, 0, 15)
+        assert !app.paused && app.away_at_ns == 0
+        app.handle_event(EV_QUIT, 0, 0, 0, 16)
+        assert app.quit
+    }
 }

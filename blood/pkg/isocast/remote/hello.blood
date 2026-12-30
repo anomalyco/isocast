@@ -1,0 +1,185 @@
+/// Post-handshake framing for pinned Ed25519 X.509 mTLS. The caller verifies
+/// TLS 1.3 and supplies the negotiated ALPN and authenticated certificate pin.
+/// isocast/1 (raw public keys and SPAKE2) stays on the legacy bridge.
+namespace isocast.remote
+
+pub const ALPN: str = "isocast/2"
+pub const PROTOCOL: u64 = 2
+pub const MAX_HELLO_BYTES: u64 = 1024
+
+@derive(Eq)
+pub struct Hello {
+    priv version: str
+    priv commit: str
+}
+
+priv fn build_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '+' && c != '_' { return false }
+    }
+    true
+}
+
+pub fn Hello.new(version: str, commit: str) -> Hello fails { Error } {
+    if !build_token(version) || !build_token(commit) { fail .Version }
+    Hello { version: version.clone(), commit: commit.clone() }
+}
+
+pub fn Hello.to_frame(h: Hello) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("protocol"); w.u64(PROTOCOL)
+    w.key("version"); w.str(h.version)
+    w.key("commit"); w.str(h.commit)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Accept exactly one LF-terminated object. The transport must also cap its
+/// receive buffer before the delimiter arrives.
+pub fn Hello.from_frame(frame: [u8]) -> Hello fails { Error } {
+    if frame.len() > MAX_HELLO_BYTES { fail .TooLarge }
+    if frame.len() < 3 || frame[frame.len() - 1] != '\n' { fail .BadFrame }
+    let body = frame[0..frame.len() - 1]
+    for b in body { if b == '\r' || b == '\n' { fail .BadFrame } }
+    let opts = std.json.ParseOptions { max_depth: 2, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(body, opts) ?? fail Error.InvalidJson
+    let root = doc.root()
+    if !root.is_object() || root.len() != 3 { fail .InvalidJson }
+    let .Some(protocol) = root.get("protocol") else { fail .InvalidJson }
+    if protocol.as_u64() != .Some(PROTOCOL) { fail .Version }
+    Hello.new(string_field(root, "version")?, string_field(root, "commit")?)?
+}
+
+/// Compare the actual TLS result before decoding any peer-controlled data.
+pub fn Hello.negotiate(local: Hello, alpn: str, frame: [u8]) fails { Error } {
+    if alpn != ALPN { fail .Alpn }
+    if local != Hello.from_frame(frame)? { fail .Version }
+}
+
+/// Bound to one authenticated transport. No role is cached across RPCs.
+@derive(Copy)
+pub struct Connection { priv pin: Fingerprint }
+
+pub fn TrustStore.accept(s: TrustStore, observed: Fingerprint, local: Hello,
+                         alpn: str, frame: [u8]) -> Connection fails { Error } {
+    if !s.is_enabled() { fail .Disabled }
+    if peer_index(s, observed) is .None { fail .UnknownPeer }
+    local.negotiate(alpn, frame)?
+    Connection { pin: observed }
+}
+
+pub fn Connection.may_call(c: Connection, s: TrustStore, method: str, policy: Policy) -> bool {
+    if !s.is_enabled() { return false }
+    let .Some(i) = peer_index(s, c.pin) else { return false }
+    policy.may_call(s.list()[i].role, method)
+}
+
+/// No names, addresses, pins, verifiers or ticket material.
+pub fn TrustStore.remote_status(s: TrustStore, mut p: Pairing, now: u64) -> str {
+    let active = p.expire(now) == .Active && s.is_enabled()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("protocol"); w.u64(PROTOCOL)
+    w.key("enabled"); w.bool(s.is_enabled())
+    w.key("paired"); w.u64(s.list().len())
+    w.key("pairing"); w.bool(active)
+    w.end_object()
+    w.finish()
+}
+
+test "hello requires negotiated ALPN, protocol and matching release and commit" {
+    let h = Hello.new("0.0.18", "a1b2c3")?
+    let frame = h.to_frame()
+    assert Hello.from_frame(frame)? == h
+    h.negotiate(ALPN, frame)?
+    for other in ["", "isocast/1", "isocast/20"] {
+        assert (try h.negotiate(other, frame)) is .Err(.Alpn)
+    }
+    assert (try h.negotiate(ALPN, Hello.new("0.0.19", "a1b2c3")?.to_frame())) is .Err(.Version)
+    assert (try h.negotiate(ALPN, Hello.new("0.0.18", "abcd")?.to_frame())) is .Err(.Version)
+    assert (try Hello.from_frame("{\"protocol\":1,\"version\":\"0.0.18\",\"commit\":\"a1b2c3\"}\n")) is .Err(.Version)
+    assert (try Hello.new("x\ny", "abc")) is .Err(.Version)
+    assert (try Hello.from_frame(std.text.repeat("x", MAX_HELLO_BYTES + 1))) is .Err(.TooLarge)
+    for bad in ["", "{}", "{}\n", "$frame$frame", "{}\r\n", "{} {}\n",
+                "{\"protocol\":2,\"version\":\"x\",\"commit\":\"y\",\"commit\":\"z\"}\n"] {
+        assert (try Hello.from_frame(bad)) is .Err(_)
+    }
+}
+
+test "admission and each dispatch require live trust; status and disk omit tickets" {
+    let h = Hello.new("0.0.18", "a1b2c3")?
+    let frame = h.to_frame()
+    let pin = Fingerprint.from_bytes([8; 32])
+    let ticket = b"one-time-example"
+    let s = TrustStore.new()
+    let p = Pairing.new()
+    defer Pairing.close(move p)
+    assert (try s.accept(pin, h, ALPN, frame)) is .Err(.Disabled)
+    s.enable("127.0.0.1", false)?
+    assert (try s.accept(pin, h, ALPN, frame)) is .Err(.UnknownPeer)
+    p.begin(ticket, pin, "Kit", .Operator, 0, 120)?
+    assert s.remote_status(mut p, 1) == r#"{"protocol":2,"enabled":true,"paired":0,"pairing":true}"#
+    s.pair(mut p, pin, ticket, 2)?
+    assert (try s.pair(mut p, pin, ticket, 3)) is .Err(.Closed)
+    assert !s.to_json().contains("one-time-example")
+    assert s.remote_status(mut p, 4) == r#"{"protocol":2,"enabled":true,"paired":1,"pairing":false}"#
+    assert (try s.accept(pin, h, "isocast/1", frame)) is .Err(.Alpn)
+    let c = s.accept(pin, h, ALPN, frame)?
+    assert c.may_call(s, "start", .MethodOnly)
+    s.set_role(pin, .Viewer)?
+    assert !c.may_call(s, "start", .MethodOnly) && c.may_call(s, "status", .MethodOnly)
+    assert s.revoke(pin) && !c.may_call(s, "status", .MethodOnly)
+    p.begin([2; 16], pin, "Kit", .Admin, 5, 120)?
+    s.disable(mut p)
+    assert p.state() == .Cancelled && !s.is_enabled()
+    assert (try s.pair(mut p, pin, [2; 16], 5)) is .Err(.Disabled)
+}
+
+test "fuzz remote frames, trust records, pins and pairing" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256)
+    let pin = Fingerprint.from_bytes(std.crypto.sha256(raw))
+    let s = TrustStore.new()
+    s.enable("::1", false)?
+    let p = Pairing.new()
+    defer Pairing.close(move p)
+    p.begin([4; 16], pin, "Unit $seed", .Viewer, 0, 120)?
+    let now = t.pick(130)
+    if t.bool() {
+        let _ = try s.pair(mut p, pin, raw, now)
+    } else {
+        let _ = try s.pair(mut p, pin, [4; 16], now)
+    }
+    if now >= 120 { assert p.state() == .Expired && s.list().is_empty() }
+    if p.state() == .Consumed {
+        assert (try s.pair(mut p, pin, [4; 16], now)) is .Err(.Closed)
+        assert s.list().len() == 1 && s.list()[0].pin.ct_eq(pin)
+    }
+    let h = Hello.new("0.0.18", "$seed")?
+    let source = match t.pick(4) {
+        0 => s.to_json()
+        1 => h.to_frame()
+        2 => pin.format()
+        _ => std.text.from_utf8_lossy(raw)
+    }
+    let bytes = source.into_bytes()
+    let candidate = bytes.view_of().to_vec()
+    if !candidate.is_empty() && t.bool() {
+        candidate[t.pick(candidate.len())] = t.pick(256).to_u8()
+    }
+    if (try Hello.from_frame(candidate)) is .Ok(parsed) {
+        assert Hello.from_frame(parsed.to_frame())? == parsed
+        assert (try parsed.negotiate("isocast/1", candidate)) is .Err(.Alpn)
+    }
+    let text = std.text.from_utf8_lossy(candidate)
+    if (try TrustStore.from_json(text)) is .Ok(store) {
+        let saved = store.to_json()
+        assert store.list().len() <= MAX_PEERS && TrustStore.from_json(saved)?.to_json() == saved
+    }
+    if (try Fingerprint.parse(text)) is .Ok(fp) {
+        assert fp.ct_eq(Fingerprint.parse(fp.format())?)
+    }
+}

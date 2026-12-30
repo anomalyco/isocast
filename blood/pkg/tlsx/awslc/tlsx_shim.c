@@ -1,4 +1,4 @@
-// One SSL_CTX per connection. Only the slot directory is shared. Its C11 lock
+// One SSL_CTX per connection. Only the slot directory is shared. Its platform lock
 // protects admission, generation and leases; no lock spans an AWS-LC call.
 // No caller pointers survive a call. All error paths return numeric codes.
 #ifdef _WIN32
@@ -6,10 +6,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <windows.h>
 #else
 #include <sys/time.h>
 #endif
-#include <stdatomic.h>
+#if defined(__APPLE__)
+#include <os/lock.h>
+#elif !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -53,9 +58,19 @@ typedef struct {
 } Conn;
 
 static struct { Conn *ptr; uint32_t gen; } slots[TX_SLOTS];
-static atomic_flag guard = ATOMIC_FLAG_INIT;
-static void lock_slots(void) { while (atomic_flag_test_and_set_explicit(&guard,memory_order_acquire)) {} }
-static void unlock_slots(void) { atomic_flag_clear_explicit(&guard,memory_order_release); }
+#if defined(_WIN32)
+static SRWLOCK guard = SRWLOCK_INIT;
+static void lock_slots(void) { AcquireSRWLockExclusive(&guard); }
+static void unlock_slots(void) { ReleaseSRWLockExclusive(&guard); }
+#elif defined(__APPLE__)
+static os_unfair_lock guard = OS_UNFAIR_LOCK_INIT;
+static void lock_slots(void) { os_unfair_lock_lock(&guard); }
+static void unlock_slots(void) { os_unfair_lock_unlock(&guard); }
+#else
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+static void lock_slots(void) { pthread_mutex_lock(&guard); }
+static void unlock_slots(void) { pthread_mutex_unlock(&guard); }
+#endif
 
 static void destroy(Conn *c) {
     SSL_free(c->ssl);

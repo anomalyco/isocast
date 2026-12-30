@@ -5,8 +5,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <os/lock.h>
+#else
+#include <pthread.h>
 #endif
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -94,9 +98,19 @@ static void destroy(Session *s) {
 // The directory lock never spans a cipher call. Close unlinks immediately;
 // an in-flight operation owns the last reference until it drops its lease.
 static struct { Session *ptr; uint32_t gen; } slots[SLOTS];
-static atomic_flag guard=ATOMIC_FLAG_INIT;
-static void lock(void) { while (atomic_flag_test_and_set_explicit(&guard, memory_order_acquire)) {} }
-static void unlock(void) { atomic_flag_clear_explicit(&guard, memory_order_release); }
+#if defined(_WIN32)
+static SRWLOCK guard = SRWLOCK_INIT;
+static void lock(void) { AcquireSRWLockExclusive(&guard); }
+static void unlock(void) { ReleaseSRWLockExclusive(&guard); }
+#elif defined(__APPLE__)
+static os_unfair_lock guard = OS_UNFAIR_LOCK_INIT;
+static void lock(void) { os_unfair_lock_lock(&guard); }
+static void unlock(void) { os_unfair_lock_unlock(&guard); }
+#else
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+static void lock(void) { pthread_mutex_lock(&guard); }
+static void unlock(void) { pthread_mutex_unlock(&guard); }
+#endif
 static Session *lookup(uint64_t h) {
     uint32_t i=(uint32_t)h;
     return i<SLOTS && slots[i].gen==(h>>32) ? slots[i].ptr : NULL;
