@@ -231,6 +231,11 @@ carries no Isocast-specific coupling.
 | `typeset.dwrite`, `typeset.pango` | `[]` | Windows DirectWrite/D2D1/WIC (no `MSVCP140.dll`) and Linux Pango/Cairo (runtime `dlopen`, no `-dev` headers required) premultiplied BGRA8 text shapers |
 | `secrets.{keychain,wincred,secretservice}` | `[]` | Native OS credential stores: macOS login Keychain (prompt-free), Windows Credential Manager, and Linux Secret Service (runtime `dlopen`) |
 | `srt` | `[]` | Pure sans-I/O SRT v1.5 live-mode (HSv5, TSBPD, ARQ, `TLPKTDROP`), multi-link `Bond`, and SRTLA2 framing (from `draft-sharabayko-srt-01` and `draft-pjeweb-srtla2`; fail-closed on encrypted packets without a `Crypto` provider) |
+| `capture.mf`, `capture.wgc` | `[]` | Windows Media Foundation camera capture (runtime `LoadLibraryExW`) and `Windows.Graphics.Capture` per-window/display capture (no `MSVCP140.dll`) |
+| `display.wayland` | `[]` | Zero-GPU-context Linux Wayland presenter (runtime `dlopen`, `xdg-shell`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback, `OcclusionPolicy`, no `-dev` headers) |
+| `codec.openh264` | `[]` | Cross-platform runtime-`dlopen`/`LoadLibraryExW` Cisco OpenH264 2.5/2.6 software H.264 encoder (BSD-2-Clause C ABI, version-checked, never bundled) |
+| `srt.awslc` | `[]` | SRT `Crypto` provider (PBKDF2-HMAC-SHA1, RFC 3394 AES-KW, AES-128/192/256-CTR, even/odd key rotation) over pinned `anomalyco/awslc` `v5.19.0-1` (unaudited framing glue) |
+| `platform.kick` | `[]` | Sans-I/O Kick public API v1 adapter (OAuth 2.1 PKCE, channels, categories, users, redacted ingest) |
 | `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
 
 `apps/isocastd/` builds the experimental standalone macOS arm64 engine daemon

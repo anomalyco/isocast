@@ -454,7 +454,7 @@ try {
                     'display\calayer', 'typeset\coretext', 'secrets\keychain',
                     'frame\dmabuf', 'codec\nvenc', 'codec\vaapi',
                     'compositor\vulkan', 'audiograph\pipewire', 'capture\v4l2',
-                    'capture\pipewire', 'secrets\secretservice', 'typeset\pango'
+                    'capture\pipewire', 'display\wayland', 'secrets\secretservice', 'typeset\pango'
                 )) {
                     $drop = Join-Path $pkgStage $rel
                     if (Test-Path -LiteralPath $drop) {

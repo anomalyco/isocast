@@ -1,0 +1,309 @@
+/// Projectors, cues, platform accounts and phone ingest: the state behind the
+/// Outputs and Connect sheets, and what their buttons do.
+namespace isocast_ui
+
+pub struct Screen {
+    pub id: str, pub name: str, pub role: display.Role = .Audience, pub width: u32 = 1920, pub height: u32 = 1080,
+    pub fps: u32 = 60, pub key: display.KeyFill = .None, pub mode: display.Mode = .Live,
+}
+pub struct CueRow { pub id: str, pub label: str, pub due_ms: u64 = 0, pub left_ms: u64 = 0, pub local: bool = false }
+pub struct Account { pub provider: platform.Provider, pub connected: bool = false, pub login: str = "", pub chat: bool = false, pub info: platform.StreamInfo = platform.StreamInfo {} }
+pub struct Path { pub name: str, pub rtt_ms: u32, pub loss_permille: u16 }
+pub struct Irl {
+    pub host: str = "192.168.1.20", pub port: u16 = 9000, pub latency: u16 = 120, pub url: str = "",
+    pub bond: srt.Strategy = .Backup, pub audio: str = "own", pub fallback: str = "", pub kbps: u64 = 0, pub paths: Vec<Path> = [],
+}
+
+pub fn demo_screens() -> Vec<Screen> {
+    [Screen { id: "audience", name: "Audience" }, Screen { id: "stage", name: "Stage confidence", role: .Stage },
+     Screen { id: "lyrics", name: "Lyrics key", role: .Aux, key: .KeyAlpha }]
+}
+
+pub fn demo_accounts() -> Vec<Account> {
+    [
+        Account { provider: .Twitch, connected: true, login: "weeklyshow", chat: true,
+            info: platform.StreamInfo { title: "Weekly Show #112", category_name: "Software and Game Development" } },
+        Account { provider: .YouTube, connected: true, login: "Weekly Show", chat: true,
+            info: platform.StreamInfo { title: "Weekly Show #112", category_name: "Science & Technology" } },
+        Account { provider: .Kick },
+    ]
+}
+
+pub fn demo_irl() -> Irl {
+    let irl = Irl { fallback: "brb", kbps: 8400, paths: [Path { name: "Wi-Fi", rtt_ms: 38, loss_permille: 2 }, Path { name: "5G", rtt_ms: 61, loss_permille: 0 }] }
+    irl.url = srt_url(irl)
+    irl
+}
+
+/// Three cues for the sample show: clear the lyrics key, end the show, black out the room.
+pub fn demo_cues(mut m: Model) {
+    m.cue_book = [CueRow { id: "lyrics-clear", label: "Clear Lyrics key" }, CueRow { id: "to-ending", label: "Switch to Ending" },
+        CueRow { id: "audience-black", label: "Blackout Audience" }]
+    let cues: Vec<isocast.cues.Cue> = [
+        isocast.cues.Cue { id: "lyrics-clear", trigger: .AfterMs(252000), action: .SetDisplayMode { output_id: "lyrics", mode: .Clear } },
+        isocast.cues.Cue { id: "to-ending", trigger: .AfterMs(750000), action: .SwitchScene { scene: "ending", canvas: "main" } },
+        isocast.cues.Cue { id: "audience-black", trigger: .AfterMs(900000), action: .SetDisplayMode { output_id: "audience", mode: .Blackout } },
+    ]
+    if (try m.cueq.set(cues, .Replace, false, "isocast-ui", m.now_ms)).is_err() { m.note = "The sample cues didn't load" }
+    sync_cues(mut m)
+}
+
+/// Projectors from a setup's `display_outputs`, sized by their canvases.
+pub fn screens_from(setup: std.json.Value) -> Vec<Screen> {
+    let out: Vec<Screen> = []
+    let canvases = isocast.proto.items(isocast.proto.get(setup, "canvases"))
+    for d in isocast.proto.items(isocast.proto.get(setup, "display_outputs")) {
+        let id = isocast.proto.text(d, "canvas_id", "")
+        let c = (canvases.find { c => isocast.proto.text(c, "id", "") == id }) ?? std.json.Value.Null
+        let keyed = isocast.proto.text(d, "key_fill", "None") == "KeyAlpha"
+        let stage = isocast.proto.flag(d, "confidence", false)
+        out.push(Screen { id: id.clone(), name: match id { "stage" => "Stage confidence", "lyrics" => "Lyrics key", _ => title_case(id) },
+            role: if stage { .Stage } else if keyed { .Aux } else { .Audience }, key: if keyed { .KeyAlpha } else { .None },
+            width: isocast.proto.dimension(c, "width", 1920), height: isocast.proto.dimension(c, "height", 1080), fps: isocast.proto.dimension(c, "fps", 60) })
+    }
+    out
+}
+
+pub fn mode_name(mode: display.Mode) -> str { match mode { .Live => "Live", .Freeze => "Freeze", .Clear => "Clear", .Blackout => "Blackout" } }
+
+pub fn set_screen_mode(mut m: Model, id: str, mode: display.Mode) { for s in mut m.screens { if s.id == id { s.mode = mode } } }
+
+/// What projectors do while their window is hidden (#512).
+pub fn Model.policy(m: Model) -> display.OcclusionPolicy { if m.keep_running { .Run } else { .Pause } }
+
+pub fn keep_running(mut m: Model, mut out: Vec<Cmd>, on: bool) {
+    m.keep_running = on
+    for o in mut m.setup.outputs { if o.kind is .Projector { o.keep_running_when_hidden = on } }
+    refresh_advisor(mut m)
+    if m.screens.is_empty() { return }
+    patch(mut m, mut out, rows_patch(m, "display_outputs", "canvas_id", "", jo([("keep_running_when_hidden", jn(on))])),
+        if on { "Keep projectors running when hidden" } else { "Pause hidden projectors" })
+}
+
+/// Cue rows from the local queue (the sample show; a daemon sends its own).
+pub fn sync_cues(mut m: Model) {
+    if m.mode is .Live { return }
+    m.cues_held = m.cueq.held_since_ms().is_some()
+    m.cues = []
+    for w in m.cueq.list() {
+        let label = if (m.cue_book.find_index { c => c.id == w.cue.id }) is .Some(i) { m.cue_book[i].label.clone() } else { w.cue.id.clone() }
+        let left = w.remaining_ms ?? (w.deadline_ms ?? m.now_ms).saturating_sub(m.now_ms)
+        m.cues.push(CueRow { id: w.cue.id.clone(), label, due_ms: w.deadline_ms ?? 0, left_ms: left, local: true })
+    }
+}
+
+priv fn cue_name(m: Model, id: str) -> str {
+    if (m.cue_book.find_index { c => c.id == id }) is .Some(i) { m.cue_book[i].label.clone() } else { id.clone() }
+}
+
+priv fn run_action(mut m: Model, a: isocast.cues.Action) {
+    match a {
+        .SwitchScene { scene, .. } => { if m.find_scene(scene).is_some() { m.program = scene.clone() } }
+        .SetDisplayMode { output_id, mode } => set_screen_mode(mut m, output_id, match mode { .Blackout => .Blackout, .Clear => .Clear, .Live => .Live })
+        .Cover { on, .. } => m.covered = on
+        .Marker { .. } => m.markers += 1
+        _ => {}
+    }
+}
+
+/// Runs every local cue that is due.
+pub fn tick_cues(mut m: Model) {
+    if m.mode is .Live { return }
+    let fired = m.cueq.on_tick(m.now_ms, m.now_ms)
+    for f in fired {
+        run_action(mut m, f.action)
+        m.note = "Cue: ${cue_name(m, f.id)}"
+    }
+    sync_cues(mut m)
+}
+
+pub fn fire_cue(mut m: Model, id: str) {
+    let .Some(i) = m.cueq.list().find_index { w => w.cue.id == id } else { return }
+    let action = m.cueq.list()[i].cue.action.clone()
+    let _ = m.cueq.cancel(.Id(id.clone()))
+    run_action(mut m, action)
+    m.note = "Cue: ${cue_name(m, id)}"
+    sync_cues(mut m)
+}
+
+pub fn hold_cues(mut m: Model, mut out: Vec<Cmd>) {
+    if m.mode is .Live { call(mut m, mut out, "cue_hold", jo([("on", jn(!m.cues_held))])); return }
+    m.cueq.hold(!m.cues_held, "isocast-ui", m.now_ms)
+    sync_cues(mut m)
+}
+
+pub fn cancel_cue(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.mode is .Live { call(mut m, mut out, "cue_cancel", jo([("id", js(id))])); return }
+    let _ = m.cueq.cancel(.Id(id.clone()))
+    sync_cues(mut m)
+}
+
+/// The next local cue deadline (0 when none is waiting or the queue is held).
+pub fn Model.next_due(m: Model) -> u64 {
+    if m.cues_held || m.mode is .Live { return 0 }
+    let due = 0u64
+    for c in m.cues { if c.local && c.due_ms > 0 && (due == 0 || c.due_ms < due) { due = c.due_ms } }
+    due
+}
+
+/// Time left on a cue row as the sheet shows it.
+pub fn Model.cue_left(m: Model, c: CueRow) -> u64 {
+    if m.cues_held || c.due_ms == 0 { c.left_ms } else { c.due_ms.saturating_sub(m.now_ms) }
+}
+
+pub fn provider_name(p: platform.Provider) -> str {
+    match p { .Twitch => "Twitch", .YouTube => "YouTube", .Kick => "Kick", .X => "X", .Custom(n) => n.clone() }
+}
+
+/// Connects or disconnects a platform. Sign-in itself belongs to the daemon; the
+/// window adds or drops that platform as a stream destination.
+pub fn toggle_account(mut m: Model, mut out: Vec<Cmd>, i: u64) {
+    if i >= m.accounts.len() { return }
+    let on = !m.accounts[i].connected
+    let site = m.accounts[i].provider.site().label()
+    let name = provider_name(m.accounts[i].provider)
+    m.accounts[i].connected = on
+    m.accounts[i].chat = on
+    if on && m.mode is .Demo { m.accounts[i].login = "weeklyshow"; m.accounts[i].info = platform.StreamInfo { title: m.title.clone(), category_name: "Science & Technology" } }
+    if !on { m.accounts[i].login = ""; m.accounts[i].info = platform.StreamInfo {} }
+    let dest = if on { jo([("id", js(site)), ("service", js(site))]) } else { jo([("id", js(site)), ("remove", jn(true))]) }
+    patch(mut m, mut out, jo([("stream", jo([("destinations", ja([dest]))]))]), if on { "Connect $name" } else { "Disconnect $name" })
+}
+
+/// Turns a connected platform's chat feed on or off (a `chat` source in the setup).
+pub fn toggle_chat(mut m: Model, mut out: Vec<Cmd>, i: u64) {
+    if i >= m.accounts.len() || !m.accounts[i].connected { return }
+    let on = !m.accounts[i].chat
+    m.accounts[i].chat = on
+    let site = m.accounts[i].provider.site().label()
+    let row = if on { jo([("id", js("chat-$site")), ("kind", js("chat")), ("name", js("${provider_name(m.accounts[i].provider)} chat")), ("channel", js(m.accounts[i].login))]) }
+        else { jo([("id", js("chat-$site")), ("remove", jn(true))]) }
+    patch(mut m, mut out, jo([("sources", ja([row]))]), "Chat: $site")
+}
+
+pub fn srt_url(irl: Irl) -> str { "srt://${irl.host}:${irl.port}?mode=listener&latency=${irl.latency}" }
+pub fn whip_url(irl: Irl) -> str { "https://${irl.host}:8443/whip/phone" }
+
+/// What `srt.parse_url` makes of the ingest URL: usable or not, and why.
+pub fn srt_check(url: str) -> (bool, str) {
+    match try srt.parse_url(url) {
+        .Ok(u) => {
+            let mode = match u.mode { .Listener => "Listener", .Caller => "Caller", .Rendezvous => "Rendezvous" }
+            let said = "$mode · ${u.latency} ms"
+            let wiped = u
+            wiped.wipe()
+            (true, said)
+        }
+        .Err(_) => (false, "Not a valid SRT URL")
+    }
+}
+
+/// Which bonded paths carry the feed: a bit per path, from `srt.Bond`.
+pub fn active_paths(irl: Irl) -> u8 {
+    if irl.paths.is_empty() { return 0u8 }
+    let b = srt.Bond.new(irl.bond, 2000000) ?? return 1u8
+    for i in 0..std.num.min(irl.paths.len(), 8u64) {
+        let p = irl.paths[i]
+        if (try b.observe(i.to_u8(), 1000, p.rtt_ms * 1000, p.loss_permille)).is_err() { return 1u8 }
+    }
+    b.select(1000)
+}
+
+pub fn cycle(choices: Vec<str>, current: str) -> str {
+    if choices.is_empty() { return current.clone() }
+    let i = (choices.find_index { c => c == current }) ?? (choices.len() - 1)
+    choices[(i + 1) % choices.len()].clone()
+}
+
+pub fn audio_choices(m: Model) -> Vec<str> {
+    let out: Vec<str> = ["own"]
+    for c in m.channels { if c.id != "program" { out.push(c.id.clone()) } }
+    out
+}
+
+pub fn Model.audio_label(m: Model, id: str) -> str {
+    if (m.channels.find_index { c => c.id == id }) is .Some(i) { m.channels[i].name.clone() } else { "Own fader" }
+}
+
+pub fn add_phone(mut m: Model, mut out: Vec<Cmd>) {
+    let (ok, why) = srt_check(m.irl.url)
+    if !ok { m.note = why; return }
+    if m.find_source("phone").is_none() {
+        remember(mut m)
+        m.sources.push(Source { id: "phone", name: "Phone", kind: "SRT" })
+        let src = jo([("id", js("phone")), ("kind", js("srt")), ("name", js("Phone")), ("url", js(m.irl.url))])
+        let rule = jo([("source", js("phone")), ("fallback", js(m.irl.fallback))])
+        patch(mut m, mut out, merge(merge(jo([("sources", ja([src]))]), item_patch(m, "phone", jo([("visible", jn(true))]))), jo([("failover_rules", ja([rule]))])), "Add phone")
+    }
+    m.source_sel = "phone"
+    m.note = "Phone added. On drop: ${m.scene_name(m.irl.fallback)}"
+}
+
+test "cues count down, fire on time, hold, fire early and cancel" {
+    let m = demo_at(1000)
+    assert m.cues.len() == 3 && m.cues[0].label == "Clear Lyrics key" && countdown(m.cue_left(m.cues[0])) == "4:12"
+    m.now_ms = 253000
+    let _ = update(mut m, .Clock)
+    assert m.screens[2].mode == .Clear && m.cues.len() == 2 && m.note == "Cue: Clear Lyrics key"
+    let _ = update(mut m, .CueHold)
+    m.now_ms = 900000
+    let _ = update(mut m, .Clock)
+    assert m.cues_held && m.cues.len() == 2 && countdown(m.cue_left(m.cues[0])) == "8:18"
+    let _ = update(mut m, .CueHold)
+    let _ = update(mut m, .CueFire("to-ending"))
+    assert m.program == "ending" && m.cues.len() == 1
+    let _ = update(mut m, .CueCancel("audience-black"))
+    assert m.cues.is_empty() && m.screens[0].mode == .Live
+}
+
+test "projector modes and the hidden-window policy use the display types" {
+    let m = demo()
+    let _ = update(mut m, .ScreenMode { id: "audience", mode: .Blackout })
+    assert m.screens[0].mode == .Blackout && mode_name(m.screens[0].mode) == "Blackout"
+    assert display.should_present(m.policy(), true, false)
+    let _ = update(mut m, .KeepRunning)
+    assert !m.keep_running && !display.should_present(m.policy(), true, false) && display.should_present(m.policy(), false, false)
+    let venue = demo()
+    let _ = update(mut venue, .UseTemplate("church-venue"))
+    assert venue.screens.len() == 3 && venue.screens[2].key == .KeyAlpha && venue.screens[1].role == .Stage
+    let creator = demo()
+    let _ = update(mut creator, .UseTemplate("creator-4k-vod"))
+    assert creator.screens.is_empty()
+}
+
+test "platforms connect and disconnect as stream destinations, and chat follows them" {
+    let m = demo()
+    let _ = update(mut m, .Account(2))
+    assert m.accounts[2].connected && m.accounts[2].chat && m.accounts[2].info.title == "Weekly Show #112"
+    m.mode = .Live
+    let out = update(mut m, .Account(0))
+    assert !m.accounts[0].connected && out.len() == 1
+    if out[0] is .Call { params, .. } {
+        assert isocast.proto.get(params, "patch").encode() == "{\"stream\":{\"destinations\":[{\"id\":\"twitch\",\"remove\":true}]}}"
+    }
+    assert update(mut m, .AccountChat(0)).is_empty()
+    let chat = update(mut m, .AccountChat(1))
+    assert chat.len() == 1 && !m.accounts[1].chat
+}
+
+test "phone ingest validates its SRT URL, picks bonded paths and adds a source" {
+    let m = demo()
+    assert m.irl.url == "srt://192.168.1.20:9000?mode=listener&latency=120"
+    assert srt_check(m.irl.url).1 == "Listener · 120 ms"
+    let _ = update(mut m, .Latency(250))
+    assert m.irl.url.ends_with("latency=250") && srt_check(m.irl.url).0
+    let _ = update(mut m, .IrlUrl("srt://phone:0?mode=listener"))
+    assert !srt_check(m.irl.url).0
+    let _ = update(mut m, .IrlAdd)
+    assert m.note == "Not a valid SRT URL" && m.find_source("phone").is_none()
+    let _ = update(mut m, .Latency(120))
+    assert active_paths(m.irl) == 1u8
+    let _ = update(mut m, .Bond(.Broadcast))
+    assert active_paths(m.irl) == 3u8
+    let _ = update(mut m, .IrlAudio)
+    assert m.irl.audio == "mic" && m.audio_label(m.irl.audio) == "Microphone"
+    let _ = update(mut m, .Fallback)
+    assert m.irl.fallback == "ending"
+    let _ = update(mut m, .IrlAdd)
+    assert m.find_source("phone").is_some() && m.source_sel == "phone" && m.note == "Phone added. On drop: Ending"
+}

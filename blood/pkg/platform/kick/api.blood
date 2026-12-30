@@ -1,0 +1,456 @@
+/// Kick public API v1. The host owns HTTPS, OAuth state checking, retry timing
+/// and wiping response bytes. Requests never put credentials in a URL.
+namespace platform.kick
+
+pub const AUTHORIZE_URL: str = "https://id.kick.com/oauth/authorize"
+pub const TOKEN_URL: str = "https://id.kick.com/oauth/token"
+pub const READ_USER: str = "user:read"
+pub const READ_CHANNEL: str = "channel:read"
+pub const WRITE_CHANNEL: str = "channel:write"
+pub const READ_STREAM_KEY: str = "streamkey:read"
+pub const CHAT_WRITE: str = "chat:write"
+pub const SUBSCRIBE_EVENTS: str = "events:subscribe"
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRequest, InvalidResponse, TooLarge, Unauthorized, Forbidden, NotFound, RateLimited, Unavailable, Http(u16)
+}
+
+priv fn status_ok(status: u16, expected: u16) fails { Error } {
+    if status == expected { return }
+    match status {
+        400 | 422 => fail .InvalidRequest, 401 => fail .Unauthorized, 403 => fail .Forbidden,
+        404 => fail .NotFound, 429 => fail .RateLimited,
+        500 | 502 | 503 | 504 => fail .Unavailable, _ => fail .Http(status)
+    }
+}
+priv fn visible(bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 16384 { return false }
+    for b in bytes { if b < 33 || b > 126 { return false } }
+    true
+}
+
+pub fn oauth_config(client_id: str, redirect_uri: str, scopes: [str]) -> platform.OAuthConfig {
+    platform.OAuthConfig { authorize_url: AUTHORIZE_URL.clone(), client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(), scopes: scopes.to_vec() }
+}
+/// Generate a fresh state and verifier per login; retain the verifier until exchange.
+pub fn build_authorize_url(config: platform.OAuthConfig, state: str, verifier: [u8]) -> str fails { platform.Error } {
+    if config.authorize_url != AUTHORIZE_URL || config.scopes.is_empty() { fail .InvalidConfig }
+    platform.build_authorize_url(config, state, platform.pkce_challenge_s256(verifier)?)?
+}
+
+pub struct TokenRequest {
+    pub method: str = "POST", pub url: str = TOKEN_URL,
+    pub content_type: str = "application/x-www-form-urlencoded", pub body: secrets.Secret
+}
+pub fn TokenRequest.wipe(mut r: TokenRequest) { r.body.wipe() }
+
+// Encode private fields directly into preallocated, wipeable bytes.
+priv fn form(mut dst: Vec<u8>, bytes: [u8]) {
+    let hex = "0123456789ABCDEF"
+    for b in bytes {
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            dst.push(b)
+        } else {
+            dst.push('%')
+            dst.push(hex.byte((b >> 4).to_u64()))
+            dst.push(hex.byte((b & 15).to_u64()))
+        }
+    }
+}
+priv fn credentials(mut body: Vec<u8>, client: str, secret: secrets.Secret) fails { Error } {
+    if !visible(client) || client.len() > 1024 || !visible(secret.expose()) { fail .InvalidRequest }
+    body.push_str("&client_id=")
+    form(mut body, client)
+    body.push_str("&client_secret=")
+    form(mut body, secret.expose())
+}
+pub fn token_request(config: platform.OAuthConfig, secret: secrets.Secret, code: secrets.Secret,
+    verifier: secrets.Secret) -> TokenRequest fails { Error }
+{
+    if config.authorize_url != AUTHORIZE_URL || config.redirect_uri.len() > 4096 || !visible(code.expose()) ||
+        !visible(secret.expose()) || config.client_id.len() > 1024 { fail .InvalidRequest }
+    let u = std.url.parse_view(config.redirect_uri) ?? fail .InvalidRequest
+    if u.host.is_empty() || u.fragment.is_some() || config.redirect_uri.contains("@") || u.port == .Some(0) ||
+        u.scheme != "https" && !(u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "[::1]")) { fail .InvalidRequest }
+    let _ = platform.pkce_challenge_s256(verifier.expose()) ?? fail .InvalidRequest
+    let body = Vec.with_capacity<u8>(256 + 3*(config.client_id.len()+secret.expose().len()+config.redirect_uri.len()+
+        code.expose().len()+verifier.expose().len()))
+    defer body.zeroize()
+    body.push_str("grant_type=authorization_code")
+    credentials(mut body, config.client_id, secret)?
+    body.push_str("&redirect_uri=")
+    form(mut body, config.redirect_uri)
+    body.push_str("&code=")
+    form(mut body, code.expose())
+    body.push_str("&code_verifier=")
+    form(mut body, verifier.expose())
+    TokenRequest { body: secrets.Secret.new(body) }
+}
+pub fn refresh_request(client_id: str, secret: secrets.Secret, refresh_token: secrets.Secret) -> TokenRequest fails { Error } {
+    if !visible(refresh_token.expose()) || !visible(secret.expose()) || client_id.len() > 1024 { fail .InvalidRequest }
+    let body = Vec.with_capacity<u8>(128 + 3*(client_id.len()+secret.expose().len()+refresh_token.expose().len()))
+    defer body.zeroize()
+    body.push_str("grant_type=refresh_token")
+    credentials(mut body, client_id, secret)?
+    body.push_str("&refresh_token=")
+    form(mut body, refresh_token.expose())
+    TokenRequest { body: secrets.Secret.new(body) }
+}
+pub fn parse_tokens(status: u16, bytes: [u8], now_sec: u64) -> platform.TokenSet fails { Error } {
+    status_ok(status, 200)?
+    if bytes.len() > 65536 { fail .TooLarge }
+    platform.parse_token_response(bytes, now_sec) ?? fail .InvalidResponse
+}
+
+/// Apply Authorization: Bearer and, for PATCH, Content-Type: application/json.
+/// Wipe the owned token copy after dispatch, including on transport failure.
+pub struct HttpRequest { pub method: str, pub url: str, pub bearer: secrets.Secret, pub body: str }
+pub fn HttpRequest.wipe(mut r: HttpRequest) { r.bearer.wipe() }
+priv fn request(token: secrets.Secret, method: str, path: str, body: str) -> HttpRequest fails { Error } {
+    if !visible(token.expose()) { fail .InvalidRequest }
+    HttpRequest { method: method.clone(), url: "https://api.kick.com/public/v1/$path",
+        bearer: secrets.Secret.new(token.expose()), body: body.clone() }
+}
+priv fn valid_id(id: u64) -> bool { id > 0 && id <= 0x7fff_ffff_ffff_ffff }
+priv fn ids_path(base: str, param: str, ids: [u64]) -> str fails { Error } {
+    if ids.len() > 50 { fail .InvalidRequest }
+    let out = base.clone()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !valid_id(id) { fail .InvalidRequest }
+        out.push(if i == 0 { "?" } else { "&" })
+        out.push("$param=$id")
+    }
+    out
+}
+priv fn check_text(value: str, max: u64) fails { Error } {
+    if value.len() > max*4 || value.trim().is_empty() || value.contains("\n") || chat.sanitize(value, max) != value {
+        fail .InvalidRequest
+    }
+}
+/// Empty lists select the authorized user. Kick forbids mixing ids and slugs.
+pub fn get_channels(token: secrets.Secret, ids: [u64], slugs: [str]) -> HttpRequest fails { Error } {
+    if slugs.len() > 50 || !ids.is_empty() && !slugs.is_empty() { fail .InvalidRequest }
+    let path = ids_path("channels", "broadcaster_user_id", ids)?
+    for i in 0..slugs.len() {
+        check_text(slugs[i], 25)?
+        path.push(if i == 0 { "?slug=" } else { "&slug=" })
+        std.url.encode_component(mut path, slugs[i])
+    }
+    request(token, "GET", path, "")?
+}
+pub fn get_users(token: secrets.Secret, ids: [u64]) -> HttpRequest fails { Error } {
+    request(token, "GET", ids_path("users", "id", ids)?, "")?
+}
+pub fn search_categories(token: secrets.Secret, query: str, page: u32) -> HttpRequest fails { Error } {
+    check_text(query, 100)?
+    if page == 0 { fail .InvalidRequest }
+    let path = "categories?q="
+    std.url.encode_component(mut path, query)
+    path.push("&page=$page")
+    request(token, "GET", path, "")?
+}
+
+/// Omit unmodified fields. Some([]) explicitly clears the channel's tags.
+pub struct Update {
+    pub title: Option<str> = .None, pub category_id: Option<u64> = .None, pub custom_tags: Option<Vec<str>> = .None
+}
+pub fn update_channel_info(token: secrets.Secret, change: Update) -> HttpRequest fails { Error } {
+    let fields: Vec<str> = []
+    if change.title is .Some(title) {
+        check_text(title, 140)?
+        fields.push("\"stream_title\":${std.json.encode(title)}")
+    }
+    if change.category_id is .Some(id) {
+        if !valid_id(id) { fail .InvalidRequest }
+        fields.push("\"category_id\":$id")
+    }
+    if change.custom_tags is .Some(tags) {
+        if tags.len() > 10 { fail .InvalidRequest }
+        for tag in tags { check_text(tag, 100)? }
+        fields.push("\"custom_tags\":${std.json.encode(tags)}")
+    }
+    if fields.is_empty() { fail .InvalidRequest }
+    let body = "{${std.text.join(fields, ",")}}"
+    request(token, "PATCH", "channels", body)?
+}
+pub fn parse_update_channel_info(status: u16, bytes: [u8]) fails { Error } {
+    status_ok(status, 204)?
+    if !bytes.is_empty() { fail .InvalidResponse }
+}
+
+priv fn response(status: u16, bytes: [u8]) -> std.json.Doc fails { Error } {
+    status_ok(status, 200)?
+    if bytes.len() > 1048576 { fail .TooLarge }
+    let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 16, surrogates: .Reject }) ?? fail .InvalidResponse
+    if !d.root().is_object() || d.root().get("error").is_some() { fail .InvalidResponse }
+    d
+}
+priv fn field(n: std.json.DocNode, name: str) -> std.json.DocNode from { n } fails { Error } {
+    n.get(name) ?? fail .InvalidResponse
+}
+priv fn rows(n: std.json.DocNode, max: u64) -> std.json.DocNode from { n } fails { Error } {
+    let a = field(n, "data")?
+    if !a.is_array() { fail .InvalidResponse }
+    if a.len() > max { fail .TooLarge }
+    a
+}
+priv fn numeric_id(n: std.json.DocNode, name: str) -> str fails { Error } {
+    let id = field(n, name)?.as_u64() ?? fail .InvalidResponse
+    if !valid_id(id) { fail .InvalidResponse }
+    "$id"
+}
+priv fn label(n: std.json.DocNode, name: str, max: u64) -> str fails { Error } {
+    let v = field(n, name)?
+    if v.len() > max*4 { fail .TooLarge }
+    let text = v.as_str() ?? fail .InvalidResponse
+    chat.sanitize(text, max)
+}
+priv fn required(n: std.json.DocNode, name: str, max: u64) -> str fails { Error } {
+    let text = label(n, name, max)?
+    if text.trim().is_empty() { fail .InvalidResponse }
+    text
+}
+
+pub fn parse_users(status: u16, bytes: [u8]) -> Vec<platform.Account> fails { Error } {
+    let d = response(status, bytes)?
+    let data = rows(d.root(), 50)?
+    let it = data.elems()
+    let out: Vec<platform.Account> = []
+    while it.next(data) is .Some(n) {
+        let name = required(n, "name", 100)?
+        out.push(platform.Account { provider: .Kick, id: numeric_id(n, "user_id")?, login: name.clone(), display_name: name })
+    }
+    out
+}
+pub struct Category { pub id: str, pub name: str, pub thumbnail: str }
+pub fn parse_categories(status: u16, bytes: [u8]) -> Vec<Category> fails { Error } {
+    let d = response(status, bytes)?
+    let data = rows(d.root(), 1000)?
+    let it = data.elems()
+    let out: Vec<Category> = []
+    while it.next(data) is .Some(n) {
+        let image = if n.get("thumbnail").is_some() { label(n, "thumbnail", 2048)? } else { "" }
+        out.push(Category { id: numeric_id(n, "id")?, name: required(n, "name", 200)?, thumbnail: image })
+    }
+    out
+}
+
+pub struct Channel { pub broadcaster_user_id: str, pub slug: str, pub info: platform.StreamInfo }
+priv fn stream_info(n: std.json.DocNode) -> platform.StreamInfo fails { Error } {
+    let info = platform.StreamInfo { title: label(n, "stream_title", 140)? }
+    if n.get("category") is .Some(c) && !c.is_null() {
+        let id = field(c, "id")?.as_u64() ?? fail .InvalidResponse
+        if id != 0 {
+            if !valid_id(id) { fail .InvalidResponse }
+            info.category_id = "$id"
+            info.category_name = required(c, "name", 200)?
+        }
+    }
+    if n.get("stream") is .Some(s) && !s.is_null() {
+        if !s.is_object() { fail .InvalidResponse }
+        if s.get("is_live") is .Some(v) { info.is_live = v.as_bool() ?? fail .InvalidResponse }
+        if s.get("viewer_count") is .Some(v) { info.viewer_count = v.as_u64() ?? fail .InvalidResponse }
+        if s.get("language").is_some() { info.language = label(s, "language", 32)? }
+        if s.get("custom_tags") is .Some(tags) && !tags.is_null() {
+            if !tags.is_array() { fail .InvalidResponse }
+            if tags.len() > 10 { fail .TooLarge }
+            let it = tags.elems()
+            while it.next(tags) is .Some(tag) {
+                if tag.len() > 400 { fail .TooLarge }
+                let text = tag.as_str() ?? fail .InvalidResponse
+                if text.is_empty() || chat.sanitize(text, 100) != text { fail .InvalidResponse }
+                info.tags.push(text)
+            }
+        }
+    }
+    info
+}
+/// Deliberately excludes stream.key and stream.url, even with streamkey:read.
+pub fn parse_channels(status: u16, bytes: [u8]) -> Vec<Channel> fails { Error } {
+    let d = response(status, bytes)?
+    let data = rows(d.root(), 50)?
+    let it = data.elems()
+    let out: Vec<Channel> = []
+    while it.next(data) is .Some(n) {
+        out.push(Channel { broadcaster_user_id: numeric_id(n, "broadcaster_user_id")?,
+            slug: required(n, "slug", 25)?, info: stream_info(n)? })
+    }
+    out
+}
+
+pub struct Ingest { pub endpoint: platform.IngestEndpoint, pub stream_key: secrets.Secret }
+pub fn Ingest.wipe(mut i: Ingest) { i.stream_key.wipe() }
+/// Only parse an authorized single-channel response. Reject URL credentials,
+/// extra path segments and query strings rather than displaying a stream key.
+pub fn parse_ingest(status: u16, bytes: [u8]) -> Ingest fails { Error } {
+    let d = response(status, bytes)?
+    let data = rows(d.root(), 1)?
+    let it = data.elems()
+    let n = it.next(data) ?? fail .InvalidResponse
+    let s = field(n, "stream")?
+    let key = field(s, "key")?.as_str_bytes() ?? fail .InvalidResponse
+    if !visible(key) || key.len() > 1024 { fail .InvalidResponse }
+    let value = field(s, "url")?
+    if value.len() > 2048 { fail .TooLarge }
+    let url = value.as_str() ?? fail .InvalidResponse
+    let u = std.url.parse_view(url) ?? fail .InvalidResponse
+    if u.scheme != "rtmps" || u.host.is_empty() || u.port == .Some(0) || !u.userinfo.is_empty() ||
+        u.fragment.is_some() || u.query.is_some() || url.contains("@") || !visible(url) ||
+        url.contains("%") || url.contains("\\") || (u.path != "/app" && u.path != "/app/") ||
+        std.bytes.find(url, 0, url.len(), key) != url.len() { fail .InvalidResponse }
+    let endpoint = platform.IngestEndpoint { id: "kick", name: "Kick", r#region: "", protocol: .Rtmps, url, recommended: true }
+    Ingest { endpoint, stream_key: secrets.Secret.new(key) }
+}
+
+priv fn channel_page() -> str {
+    let s = r#"{"data":[{"broadcaster_user_id":42,"slug":"river","category":{"id":9,"name":"Music"},"stream_title":"Live","#
+    s.push(r#""stream":{"is_live":true,"language":"en","viewer_count":16,"custom_tags":["piano"],"#)
+    s.push(r#""key":"private-key","url":"rtmps://unit.global-contribute.live-video.net:443/app"}}],"message":"OK"}"#)
+    s
+}
+
+test "Kick PKCE S256, secret form encoding, refresh and redacted OAuth errors" {
+    let v = secrets.Secret.new("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    defer v.wipe()
+    let config = oauth_config("a+b", "http://127.0.0.1/cb", [READ_USER.clone(), READ_CHANNEL.clone(), READ_STREAM_KEY.clone()])
+    let url = build_authorize_url(config, "x& y", v.expose())?
+    assert url.starts_with("https://id.kick.com/oauth/authorize?response_type=code&client_id=a%2Bb")
+    assert url.contains("scope=user%3Aread%20channel%3Aread%20streamkey%3Aread&state=x%26%20y")
+    assert url.ends_with("code_challenge_method=S256&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert (try build_authorize_url(config, "s", "bad")) is .Err(.InvalidVerifier)
+    let secret = secrets.Secret.new("s&e=c")
+    defer secret.wipe()
+    let code = secrets.Secret.new("a+b/")
+    defer code.wipe()
+    let req = token_request(config, secret, code, v)?
+    defer req.wipe()
+    assert req.url == "https://id.kick.com/oauth/token" && req.method == "POST"
+    assert "${req.body}" == "[redacted]"
+    let form_bytes: [u8] = "grant_type=authorization_code&client_id=a%2Bb&client_secret=s%26e%3Dc&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb&code=a%2Bb%2F&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert req.body.expose() == form_bytes
+    let tokens = parse_tokens(200, r#"{"access_token":"a","refresh_token":"r?","expires_in":10,"token_type":"Bearer"}"#, 100)?
+    defer tokens.wipe()
+    assert !tokens.needs_refresh(105, 1) && tokens.needs_refresh(109, 1)
+    let .Some(refresh) = tokens.refresh_token else { fail Error.InvalidResponse }
+    let renewed = refresh_request("a+b", secret, refresh)?
+    defer renewed.wipe()
+    let refresh_bytes: [u8] = "grant_type=refresh_token&client_id=a%2Bb&client_secret=s%26e%3Dc&refresh_token=r%3F"
+    assert renewed.body.expose() == refresh_bytes
+    assert (try parse_tokens(401, "should never appear", 0)) is .Err(.Unauthorized)
+    assert (try parse_tokens(200, r#"{"error":"private","access_token":"x"}"#, 0)) is .Err(.InvalidResponse)
+    config.authorize_url = "https://other.invalid"
+    assert (try build_authorize_url(config, "s", v.expose())) is .Err(.InvalidConfig)
+    assert (try token_request(config, secret, code, v)) is .Err(.InvalidRequest)
+}
+
+test "Kick channels, users and v1 category search; no mixed selectors or bearer in URL" {
+    let token = secrets.Secret.new("private-token")
+    defer token.wipe()
+    let me = get_channels(token, [], [])?
+    defer me.wipe()
+    assert me.url == "https://api.kick.com/public/v1/channels" && me.method == "GET" && me.body.is_empty()
+    assert "${me.bearer}" == "[redacted]" && me.bearer.expose() == token.expose()
+    let names = get_channels(token, [], ["a&b", "c"])?
+    defer names.wipe()
+    assert names.url.ends_with("channels?slug=a%26b&slug=c")
+    let ids = get_channels(token, [2, 3], [])?
+    defer ids.wipe()
+    assert ids.url.ends_with("channels?broadcaster_user_id=2&broadcaster_user_id=3")
+    assert (try get_channels(token, [2], ["x"])) is .Err(.InvalidRequest)
+    assert (try get_channels(token, [], ["x".repeat(26)])) is .Err(.InvalidRequest)
+    assert (try get_channels(token, Vec.filled(51, 2u64), [])) is .Err(.InvalidRequest)
+    let channels = parse_channels(200, channel_page())?
+    let info = channels[0].info
+    assert channels[0].slug == "river" && channels[0].broadcaster_user_id == "42"
+    assert info.title == "Live" && info.is_live && info.viewer_count == 16 && info.language == "en"
+    assert info.category_name == "Music" && info.category_id == "9" && info.tags[0] == "piano"
+    let offline = parse_channels(200, r#"{"data":[{"broadcaster_user_id":3,"slug":"c","category":null,"stream_title":"","stream":null}]}"#)?
+    assert !offline[0].info.is_live && offline[0].info.tags.is_empty()
+    let users = get_users(token, [42, 7])?
+    defer users.wipe()
+    assert users.url.ends_with("/users?id=42&id=7")
+    let accounts = parse_users(200, r#"{"data":[{"user_id":42,"name":"River","email":"ignored"}]}"#)?
+    assert accounts[0].provider == .Kick && accounts[0].display_name == "River" && accounts[0].id == "42"
+    let categories = search_categories(token, "Art & Music", 2)?
+    defer categories.wipe()
+    assert categories.url.ends_with("/public/v1/categories?q=Art%20%26%20Music&page=2")
+    let found = parse_categories(200, r#"{"data":[{"id":9,"name":"Music","thumbnail":"https://example.org/music"}]}"#)?
+    assert found[0].id == "9" && found[0].name == "Music"
+}
+
+test "Kick PATCH preserves omitted fields, clears tags, validates status and limits" {
+    let token = secrets.Secret.new("private-token")
+    defer token.wipe()
+    let edit = Update { title: .Some("A \"live\" set"), category_id: .Some(9), custom_tags: .Some(["piano", "jazz"]) }
+    let req = update_channel_info(token, edit)?
+    defer req.wipe()
+    assert req.method == "PATCH" && req.url == "https://api.kick.com/public/v1/channels"
+    assert req.body == r#"{"stream_title":"A \"live\" set","category_id":9,"custom_tags":["piano","jazz"]}"#
+    let clear = update_channel_info(token, Update { custom_tags: .Some([]) })?
+    defer clear.wipe()
+    assert clear.body == r#"{"custom_tags":[]}"#
+    parse_update_channel_info(204, [])?
+    assert (try parse_update_channel_info(204, "{}")) is .Err(.InvalidResponse)
+    assert (try update_channel_info(token, Update {})) is .Err(.InvalidRequest)
+    assert (try update_channel_info(token, Update { category_id: .Some(0) })) is .Err(.InvalidRequest)
+    assert (try update_channel_info(token, Update { title: .Some("two\nlines") })) is .Err(.InvalidRequest)
+    assert (try update_channel_info(token, Update { custom_tags: .Some(Vec.filled(11, "x")) })) is .Err(.InvalidRequest)
+    let bad = secrets.Secret.new("bad\r\nheader")
+    defer bad.wipe()
+    assert (try get_users(bad, [])) is .Err(.InvalidRequest)
+    for (status, err) in [(400u16, Error.InvalidRequest), (401, .Unauthorized), (403, .Forbidden), (404, .NotFound),
+        (429, .RateLimited), (503, .Unavailable), (302, .Http(302))] {
+        assert (try parse_channels(status, "ignored")) is .Err(e) && e == err
+    }
+}
+
+test "Kick streamkey:read, RTMPS server/key separation, bounds and hostile JSON" {
+    let raw = channel_page()
+    let ingest = parse_ingest(200, raw)?
+    defer ingest.wipe()
+    assert ingest.endpoint.url == "rtmps://unit.global-contribute.live-video.net:443/app"
+    assert ingest.endpoint.protocol == .Rtmps && "${ingest.stream_key}" == "[redacted]"
+    let expected: [u8] = "private-key"
+    assert ingest.stream_key.expose() == expected
+    let url = ingest.endpoint.url
+    for bad in ["rtmp://unit/app", "rtmps://user@unit/app", "rtmps://unit/app/private-key",
+        "rtmps://private-key.example/app", "rtmps://unit/app?key=x", "rtmps://unit/app#x", "rtmps://unit:0/app"] {
+        assert (try parse_ingest(200, raw.replace(url, bad))) is .Err(.InvalidResponse)
+    }
+    assert (try parse_ingest(200, raw.replace("private-key", ""))) is .Err(.InvalidResponse)
+    assert (try parse_ingest(200, raw.replace("private-key", "a\\nb"))) is .Err(.InvalidResponse)
+    assert (try parse_channels(200, raw.replace("16,", "-1,"))) is .Err(.InvalidResponse)
+    assert (try parse_users(200, " ".repeat(1048577))) is .Err(.TooLarge)
+    assert (try parse_channels(200, "{\"data\":${"[".repeat(16)}0${"]".repeat(16)}}")) is .Err(.InvalidResponse)
+    assert (try parse_categories(200, r#"{"data":[{"id":0,"name":"bad"}]}"#)) is .Err(.InvalidResponse)
+    assert (try parse_users(200, r#"{"data":[{"user_id":"42","name":"bad"}]}"#)) is .Err(.InvalidResponse)
+    assert (try parse_channels(200, "{\"data\":[${"{},".repeat(50)}{}]}")) is .Err(.TooLarge)
+}
+
+test "adapter fuzz Kick" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    match t.pick(5) {
+        0 => raw.push_str(channel_page()),
+        1 => raw.push_str(r#"{"data":[{"user_id":42,"name":"River"}]}"#),
+        2 => raw.push_str(r#"{"data":[{"id":9,"name":"Music"}]}"#),
+        3 => raw.push_str(r#"{"access_token":"a","expires_in":3600,"refresh_token":"b"}"#),
+        _ => { for i in 0..t.pick(512) { raw.push(t.pick(256).to_u8()) } }
+    }
+    if !raw.is_empty() {
+        raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+        if t.pick(4) == 0 { raw.truncate(t.pick(raw.len())) }
+    }
+    assert (try parse_channels(429, raw)) is .Err(.RateLimited)
+    let _ = try parse_channels(200, raw)
+    let _ = try parse_categories(200, raw)
+    let _ = try parse_users(200, raw)
+    if (try parse_tokens(200, raw, seed)) is .Ok(tokens) { tokens.wipe() }
+    if (try parse_ingest(200, raw)) is .Ok(value) {
+        let url = value.endpoint.url
+        assert url.starts_with("rtmps://") && std.bytes.find(url, 0, url.len(), value.stream_key.expose()) == url.len()
+        value.wipe()
+    }
+}

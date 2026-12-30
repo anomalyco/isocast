@@ -8,6 +8,7 @@ pub struct App {
     pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     pub width: f32 = 1280.0
     pub height: f32 = 800.0
+    pub cue_at: u64 = 0
 }
 
 priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
@@ -26,7 +27,8 @@ shows a sample show you can click through.
 Environment:
   ISOCAST_SOCKET   Path of the daemon's control socket.
   ISOCAST_FONTS    Folder holding the Mona Sans, Hubot Sans and Martian Mono .ttf files.
-  ISOCAST_METERS   Shared-memory name of the daemon's AGM1 meter block (for example /isocast-meters).
+  ISOCAST_METERS   Meter block to read when the daemon's status names none
+                   (a shared-memory name such as /isocast-meters).
 "
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1000000 }
@@ -36,6 +38,9 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }) } })
     if a.fd >= 0 { sh.fd(a.fd, Msg.Readable) }
     if !a.model.native && a.model.rec is .Recording { sh.every("clock", std.time.millis(1000), Msg.Clock) }
+    let due = a.model.next_due()
+    if a.model.sheet is .Outputs && due > 0 { sh.every("countdown", std.time.millis(1000), Msg.Clock) }
+    if due > 0 && a.cue_at != due { sh.every("cues", std.time.millis(1000), Msg.Clock) }
 }
 
 priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
@@ -105,6 +110,11 @@ priv fn step(mut a: App, mut link: Option<Link>, move msg: Msg, mut cmds: ui.Cmd
         send_all(mut a, mut link, move out)
     }
     if quit { cmds.quit() }
+    let due = a.model.next_due()
+    if due > 0 && due != a.cue_at {
+        a.cue_at = due
+        cmds.after(std.time.millis((due.saturating_sub(a.model.now_ms) + 5).to_i64()), Msg.Clock)
+    }
 }
 
 priv fn fonts(dir: str) -> ui.app.FontSet needs { std.sys.Fs } {
@@ -123,8 +133,7 @@ priv fn tabular(mut w: ui.Window) needs { ui.WindowHost } {
 priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost } {
     let font_dir = std.sys.Env.var("ISOCAST_FONTS") ?? ""
     let socket = if demo_only { "" } else { std.sys.Env.var("ISOCAST_SOCKET") ?? "" }
-    let a = App { model: if socket.is_empty() { demo() } else { Model { mode: .Live, templates: isocast.templates.list() } } }
-    a.model.now_ms = wall_ms()
+    let a = App { model: if socket.is_empty() { demo_at(wall_ms()) } else { Model { mode: .Live, templates: isocast.templates.list(), now_ms: wall_ms() } } }
     let link: Option<Link> = if socket.is_empty() { .None } else {
         match try connect(socket) {
             .Ok(l) => .Some(l)
@@ -142,6 +151,8 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     defer r.close()
     r.set_fonts(fonts(font_dir))
     let attached = false
+    let meters_env = std.sys.Env.var("ISOCAST_METERS") ?? ""
+    let bound = ""
     let placed: Vec<Placement> = []
     let hidden = false
     while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, move msg, mut cmds) }) {
@@ -149,16 +160,12 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             attached = true
             a.model.native = UiSurfaceHost.attach(r.window_handle(ui.app.MAIN), font_dir)
             if !a.model.native { std.sys.Stdio.eprintln("isocast-ui: no native layer host here; monitors and meters are drawn as stills") }
-            let meters = std.sys.Env.var("ISOCAST_METERS") ?? ""
-            if a.model.native && (a.model.mode is .Demo || !meters.is_empty()) {
-                if !UiSurfaceHost.meter_source(if a.model.mode is .Demo { "" } else { meters }) {
-                    a.model.note = "Can't read meters at $meters (needs a /name owned by you, mode 0600)"
-                }
-            }
+            if a.model.native && a.model.mode is .Demo { let _ = UiSurfaceHost.meter_source("") }
             let _ = r.with_window(ui.app.MAIN) { w => tabular(mut w) }
             r.invalidate(ui.app.MAIN)
         }
         if !a.model.native { continue }
+        bind_meters(mut a.model, meters_env, mut bound)
         configure_surfaces(a.model)
         let want_hidden = !(a.model.sheet is .None)
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
@@ -177,6 +184,15 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if a.model.native { UiSurfaceHost.detach() }
     close_link(move link) catch { e => std.sys.Stdio.eprintln("isocast-ui: closing the daemon socket: ${e.message()}") }
     0u8
+}
+
+/// Points the meter layers at the block the daemon's status names, or at
+/// ISOCAST_METERS when it names none; once per name.
+priv fn bind_meters(mut m: Model, env: str, mut bound: str) needs { UiSurfaceHost } {
+    let name = if m.meter_shm.is_empty() { env.clone() } else { m.meter_shm.clone() }
+    if !(m.mode is .Live) || name.is_empty() || name == bound { return }
+    bound = name.clone()
+    if !UiSurfaceHost.meter_source(name) { m.note = "Can't read meters at $name (needs a /name owned by you, mode 0600)" }
 }
 
 priv fn same_places(a: [Placement], b: [Placement]) -> bool {
@@ -223,8 +239,12 @@ pub fn scenarios() -> Vec<(str, Model)> {
     let _ = update(mut venue, .Advisor)
     let pinned = demo()
     let _ = update(mut pinned, .Pin("c5"))
+    let outputs = demo()
+    let _ = update(mut outputs, .Outputs)
+    let connect = demo()
+    let _ = update(mut connect, .Connect)
     [("workspace", demo()), ("studio", studio), ("on-air", onair), ("advisor", advisor), ("advisor-fixed", fixed),
-     ("templates", templates), ("template-applied", venue), ("chat-pinned", pinned)]
+     ("templates", templates), ("template-applied", venue), ("chat-pinned", pinned), ("outputs", outputs), ("connect", connect)]
 }
 
 priv fn snapshots(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
@@ -279,7 +299,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         let i = 0u64
         while i < args.len() {
             match args[i] {
-                "--version" => { std.sys.Stdio.write_out("isocast-ui $VERSION\n") ?? return 1u8; return 0u8 }
+                "--version" => { std.sys.Stdio.write_out("isocast-ui $VERSION (blood)\n") ?? return 1u8; return 0u8 }
                 "--help" | "-h" => { std.sys.Stdio.write_out(USAGE) ?? return 1u8; return 0u8 }
                 "--demo" => demo_only = true
                 "--snapshot" => {
@@ -319,12 +339,12 @@ test "a socket round trip: calls go out as lines and replies update the model" {
         let a = App { model: Model { templates: isocast.templates.list() } }
         let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
         let out = start_live(mut a.model)
-        assert out.len() == 4
+        assert out.len() == 5
         assert !send_all(mut a, mut link, move out)
         let sent = std.bytes.Bytes.new()
         let _ = sent.read_from_fd_upto(far, 65536) ?? 0
         let lines = take_lines(mut sent)
-        assert lines.len() == 4
+        assert lines.len() == 5 && lines[4].contains("\"method\":\"cue_list\"")
         assert lines[0].contains("\"method\":\"hello\"") && lines[3].contains("\"method\":\"watch\"")
         let reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"state\":\"recording\",\"scene\":\"live\",\"cover\":{\"on\":false},\"stream\":{\"state\":\"offline\"}}}\n"
         assert (try std.os.write_all(far, reply)).is_ok()
@@ -339,7 +359,8 @@ test "a socket round trip: calls go out as lines and replies update the model" {
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 8
+    assert s.len() == 10
     assert s[1].1.studio && s[2].1.covered && s[3].1.sheet is .Advisor
     assert s[4].1.findings.is_empty() && s[6].1.template == "church-venue" && s[7].1.pinned == "c5"
+    assert s[8].1.sheet is .Outputs && s[9].1.sheet is .Connect
 }

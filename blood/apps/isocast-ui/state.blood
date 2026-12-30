@@ -2,15 +2,15 @@
 /// returns the daemon calls to make. No I/O here; `main` runs the commands.
 namespace isocast_ui
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.0.18"
 
 @derive(Copy, Eq, Show) pub enum Mode { Demo, Live }
 @derive(Copy, Eq, Show) pub enum Rec { Idle, Recording, Paused }
 @derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed }
-@derive(Copy, Eq, Show) pub enum Sheet { None, Advisor, Templates }
+@derive(Copy, Eq, Show) pub enum Sheet { None, Advisor, Templates, Outputs, Connect }
 
 pub struct Scene { pub id: str, pub name: str }
-pub struct Source { pub id: str, pub name: str, pub kind: str, pub visible: bool = true, pub locked: bool = false }
+pub struct Source { pub id: str, pub name: str, pub kind: str, pub visible: bool = true, pub locked: bool = false, pub opacity: f32 = 1.0 }
 pub struct Channel { pub id: str, pub name: str, pub gain_db: f32 = 0.0, pub muted: bool = false, pub level_db: f32 = -60.0 }
 pub struct ChatLine { pub id: str, pub site: str, pub author: str, pub color: u32, pub text: str }
 pub struct Pending { pub id: u64, pub method: str }
@@ -19,6 +19,12 @@ pub struct Pending { pub id: u64, pub method: str }
 pub struct Stats {
     pub fps: f32 = 60.0, pub cpu: f32 = 0.0, pub dropped: u64 = 0, pub frames: u64 = 0,
     pub kbps: u64 = 0, pub disk_free_gb: u64 = 0, pub disk_minutes: u64 = 0,
+}
+
+/// What Undo puts back in the sample show; a live daemon keeps its own history.
+pub struct Backup {
+    pub collection: str, pub template: str, pub scenes: Vec<Scene>, pub program: str, pub preview: str,
+    pub sources: Vec<Source>, pub channels: Vec<Channel>, pub setup: isocast.advisor.Snapshot, pub screens: Vec<Screen>,
 }
 
 pub struct Model {
@@ -30,6 +36,8 @@ pub struct Model {
     pub preview: str = ""
     pub studio: bool = false
     pub sources: Vec<Source> = []
+    pub source_sel: str = ""
+    pub dragging: str = ""
     pub channels: Vec<Channel> = []
     pub rec: Rec = .Idle
     pub rec_ms: u64 = 0
@@ -39,17 +47,31 @@ pub struct Model {
     pub markers: u64 = 0
     pub splits: u64 = 0
     pub replays: u64 = 0
+    pub added: u64 = 0
     pub stats: Stats = Stats {}
     pub setup: isocast.advisor.Snapshot = isocast.advisor.Snapshot {}
+    pub raw: std.json.Value = std.json.Value.Null
+    pub revision: u64 = 0
     pub findings: Vec<isocast.advisor.Finding> = []
     pub dismissed: Vec<str> = []
     pub sheet: Sheet = .None
     pub note: str = ""
     pub templates: Vec<isocast.templates.TemplateInfo> = []
     pub template: str = ""
+    pub undo: Vec<Backup> = []
     pub hub: chat.Hub = chat.Hub.new(500)
     pub chat: Vec<ChatLine> = []
     pub pinned: str = ""
+    pub screens: Vec<Screen> = []
+    pub keep_running: bool = true
+    pub cueq: isocast.cues.CueQueue = isocast.cues.CueQueue.new()
+    pub cue_book: Vec<CueRow> = []
+    pub cues: Vec<CueRow> = []
+    pub cues_held: bool = false
+    pub title: str = ""
+    pub accounts: Vec<Account> = []
+    pub irl: Irl = Irl {}
+    pub meter_shm: str = ""
     pub connected: bool = false
     pub pending: Vec<Pending> = []
     pub next_id: u64 = 1
@@ -57,17 +79,21 @@ pub struct Model {
 }
 
 pub enum Msg {
-    Studio, Select(str), Take, Cut,
-    Visible(str), Lock(str), Mute(str), Gain { id: str, db: f32 },
-    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay,
-    Advisor, Templates, Close, Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
+    Studio, Select(str), Take, Cut, AddScene,
+    Visible(str), Lock(str), PickSource(str), Opacity { id: str, value: f32, commit: bool }, AddSource, RemoveSource,
+    Mute(str), Gain { id: str, db: f32, commit: bool },
+    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, Undo,
+    Advisor, Templates, Outputs, Connect, Close, Nop, Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
     Chat(chat.Event), Pin(str), Unpin,
+    ScreenMode { id: str, mode: display.Mode }, KeepRunning, CueFire(str), CueHold, CueCancel(str),
+    Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
     Reply(str), Readable, Clock, Quit,
 }
 
 pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Quit }
 
 pub fn Model.find_scene(m: Model, id: str) -> Option<u64> { m.scenes.find_index { s => s.id == id } }
+pub fn Model.find_source(m: Model, id: str) -> Option<u64> { m.sources.find_index { s => s.id == id } }
 
 pub fn Model.scene_name(m: Model, id: str) -> str {
     if m.find_scene(id) is .Some(i) { m.scenes[i].name.clone() } else { "No scene" }
@@ -79,10 +105,13 @@ pub fn Model.elapsed_ms(m: Model) -> u64 {
     if m.rec is .Recording { m.rec_ms + m.now_ms.saturating_sub(m.rec_since_ms) } else { m.rec_ms }
 }
 
-/// The demo show: a five-scene stream with a 5K canvas the advisor flags.
-pub fn demo() -> Model {
+pub fn demo() -> Model { demo_at(0) }
+
+/// The demo show at `now_ms`: a six-scene stream with a 5K canvas the advisor
+/// flags, three projectors with cues waiting, two platforms and a phone feed.
+pub fn demo_at(now_ms: u64) -> Model {
     let m = Model {
-        collection: "Weekly Show",
+        collection: "Weekly Show", now_ms,
         scenes: [
             Scene { id: "starting", name: "Starting soon" }, Scene { id: "live", name: "Live" },
             Scene { id: "camera", name: "Camera" }, Scene { id: "screen", name: "Screen and camera" },
@@ -105,10 +134,12 @@ pub fn demo() -> Model {
         stats: Stats { fps: 60.0, cpu: 7.4, kbps: 6000, disk_free_gb: 412, disk_minutes: 581 },
         setup: demo_setup(),
         templates: isocast.templates.list(),
+        screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(),
     }
     refresh_advisor(mut m)
     for e in demo_chat() { let _ = m.hub.push(e) }
     sync_chat(mut m)
+    demo_cues(mut m)
     m
 }
 
@@ -160,6 +191,7 @@ pub fn refresh_advisor(mut m: Model) {
     let r = isocast.advisor.analyze(m.setup, isocast.advisor.Options {})
     m.findings = [f.clone() for f in r.findings if !m.dismissed.contains(key_of(f))]
 }
+
 pub fn sync_chat(mut m: Model) {
     let page = m.hub.read(chat.Query { include_events: false, limit: 200 })
     m.chat = []
@@ -172,30 +204,6 @@ pub fn sync_chat(mut m: Model) {
     m.pinned = if m.hub.pinned() is .Some(p) { p.id.clone() } else { "" }
 }
 
-priv fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.Value) {
-    if !(m.mode is .Live) { return }
-    let id = m.next_id
-    m.next_id += 1
-    m.pending.push(Pending { id, method: method.clone() })
-    out.push(.Call { id, method: method.clone(), params })
-}
-
-/// The first calls on a new daemon connection: who it is, its setup, its state,
-/// and the events that change that state (progress and telemetry stay out).
-pub fn start_live(mut m: Model) -> Vec<Cmd> {
-    m.mode = .Live
-    let out: Vec<Cmd> = []
-    call(mut m, mut out, "hello", no_params())
-    call(mut m, mut out, "get", no_params())
-    call(mut m, mut out, "status", no_params())
-    call(mut m, mut out, "watch", isocast.proto.object([("except", isocast.proto.array([
-        isocast.proto.string("progress"), isocast.proto.string("telemetry"), isocast.proto.string("tick")]))]))
-    out
-}
-
-priv fn scene_params(id: str) -> std.json.Value { isocast.proto.object([("scene", isocast.proto.string(id))]) }
-priv fn no_params() -> std.json.Value { std.json.Value.Null }
-
 priv fn next_preview(m: Model) -> str {
     for s in m.scenes { if s.id != m.program { return s.id.clone() } }
     m.program.clone()
@@ -206,13 +214,96 @@ priv fn take(mut m: Model, mut out: Vec<Cmd>, transition: str) {
     let old = m.program.clone()
     m.program = m.preview.clone()
     m.preview = old
-    call(mut m, mut out, "take", isocast.proto.object([("transition", isocast.proto.string(transition))]))
+    let ms = if transition == "fade" { 300u64 } else { 0u64 }
+    call(mut m, mut out, "take", jo([("transition", jo([("kind", js(transition)), ("duration_ms", jn(ms))]))]))
 }
 
-priv fn toggle_source(mut m: Model, id: str, lock: bool) {
-    for s in mut m.sources {
-        if s.id == id { if lock { s.locked = !s.locked } else if !s.locked { s.visible = !s.visible } }
+/// Saves the show for Undo, keeping the last twenty edits.
+pub fn remember(mut m: Model) {
+    if m.undo.len() == 20 { let _ = m.undo.remove(0) ?? return }
+    m.undo.push(Backup { collection: m.collection.clone(), template: m.template.clone(), scenes: m.scenes.clone(),
+        program: m.program.clone(), preview: m.preview.clone(), sources: m.sources.clone(), channels: m.channels.clone(),
+        setup: m.setup.clone(), screens: m.screens.clone() })
+}
+
+priv fn undo(mut m: Model, mut out: Vec<Cmd>) {
+    if m.undo.is_empty() { return }
+    let b = m.undo.pop() ?? return
+    if m.mode is .Live {
+        call(mut m, mut out, "history_undo", jo([("steps", jn(1u64))]))
+        return
     }
+    m.collection = b.collection.clone()
+    m.template = b.template.clone()
+    m.scenes = b.scenes.clone()
+    m.program = b.program.clone()
+    m.preview = b.preview.clone()
+    m.sources = b.sources.clone()
+    m.channels = b.channels.clone()
+    m.setup = b.setup.clone()
+    m.screens = b.screens.clone()
+    refresh_advisor(mut m)
+    m.note = "Undone"
+}
+
+priv fn add_scene(mut m: Model, mut out: Vec<Cmd>) {
+    let n = m.scenes.len() + 1
+    let id = "scene-$n"
+    while m.find_scene(id).is_some() { m.added += 1; id = "scene-$n-${m.added}" }
+    remember(mut m)
+    m.scenes.push(Scene { id: id.clone(), name: "Scene $n" })
+    patch(mut m, mut out, jo([("scenes", ja([jo([("id", js(id)), ("name", js("Scene $n")), ("items", ja([]))])]))]), "Add Scene $n")
+}
+
+priv fn add_source(mut m: Model, mut out: Vec<Cmd>) {
+    let kinds: Vec<str> = ["text", "color", "image", "browser"]
+    let kind = kinds[m.added % 4].clone()
+    m.added += 1
+    let id = "$kind-${m.added}"
+    let name = "${title_case(kind)} ${m.added}"
+    remember(mut m)
+    m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
+    m.source_sel = id.clone()
+    let row = jo([("id", js(id)), ("kind", js(kind)), ("name", js(name))])
+    patch(mut m, mut out, isocast.proto.merge_patch(jo([("sources", ja([row]))]), item_patch(m, id, jo([("visible", jn(true))]))), "Add $name")
+}
+
+priv fn remove_source(mut m: Model, mut out: Vec<Cmd>) {
+    let .Some(i) = m.find_source(m.source_sel) else { return }
+    if m.sources[i].locked { m.note = "Unlock ${m.sources[i].name} to remove it"; return }
+    remember(mut m)
+    let s = m.sources.remove(i) ?? Source { id: "", name: "", kind: "" }
+    m.source_sel = ""
+    let scenes: Vec<std.json.Value> = []
+    for sc in isocast.proto.items(isocast.proto.get(m.raw, "scenes")) {
+        if (isocast.proto.items(isocast.proto.get(sc, "items")).any { it => isocast.proto.text(it, "source", "") == s.id }) {
+            scenes.push(jo([("id", js(isocast.proto.text(sc, "id", ""))), ("items", ja([jo([("source", js(s.id)), ("remove", jn(true))])]))]))
+        }
+    }
+    patch(mut m, mut out, jo([("sources", ja([jo([("id", js(s.id)), ("remove", jn(true))])])), ("scenes", ja(scenes))]), "Remove ${s.name}")
+}
+
+priv fn set_source(mut m: Model, mut out: Vec<Cmd>, id: str, visible: Option<bool>, opacity: Option<f32>, commit: bool) {
+    let .Some(i) = m.find_source(id) else { return }
+    if m.sources[i].locked { return }
+    if m.dragging != id { remember(mut m) }
+    m.dragging = if commit { "" } else { id.clone() }
+    if visible is .Some(v) { m.sources[i].visible = v }
+    if opacity is .Some(o) { m.sources[i].opacity = std.num.clamp(o, 0.0, 1.0) }
+    if !commit { return }
+    let fields = if visible is .Some(v) { jo([("visible", jn(v))]) }
+        else { jo([("style", jo([("opacity", jn((m.sources[i].opacity * 100.0).round().to_f64() / 100.0))]))]) }
+    patch(mut m, mut out, item_patch(m, id, fields), "Edit ${m.sources[i].name}")
+}
+
+priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>, mute: bool, commit: bool) {
+    let .Some(i) = m.channels.find_index { c => c.id == id } else { return }
+    if mute { m.channels[i].muted = !m.channels[i].muted }
+    if gain is .Some(db) { m.channels[i].gain_db = std.num.clamp(db, -60.0, 6.0) }
+    if !commit || id == "program" { return }
+    let c = m.channels[i]
+    let audio = if mute { jo([("muted", jn(c.muted))]) } else { jo([("gain_db", jn((c.gain_db * 10.0).round().to_f64() / 10.0))]) }
+    patch(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("audio", audio)])]))]), "Mixer: ${c.name}")
 }
 
 pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
@@ -226,18 +317,26 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.find_scene(id).is_none() { return out }
             if m.studio {
                 m.preview = id.clone()
-                call(mut m, mut out, "preview", scene_params(id))
+                call(mut m, mut out, "preview", jo([("scene", js(id))]))
             } else {
                 m.program = id.clone()
-                call(mut m, mut out, "switch_scene", scene_params(id))
+                call(mut m, mut out, "switch_scene", jo([("scene", js(id))]))
             }
         }
         .Take => take(mut m, mut out, "fade")
         .Cut => take(mut m, mut out, "cut")
-        .Visible(id) => toggle_source(mut m, id, false)
-        .Lock(id) => toggle_source(mut m, id, true)
-        .Mute(id) => { for c in mut m.channels { if c.id == id { c.muted = !c.muted } } }
-        .Gain { id, db } => { for c in mut m.channels { if c.id == id { c.gain_db = std.num.clamp(db, -60.0, 6.0) } } }
+        .AddScene => add_scene(mut m, mut out)
+        .Visible(id) => {
+            let shown = if m.find_source(id) is .Some(i) { m.sources[i].visible } else { return out }
+            set_source(mut m, mut out, id, .Some(!shown), .None, true)
+        }
+        .Lock(id) => { for s in mut m.sources { if s.id == id { s.locked = !s.locked } } }
+        .PickSource(id) => m.source_sel = if m.source_sel == id { "" } else { id.clone() }
+        .Opacity { id, value, commit } => set_source(mut m, mut out, id, .None, .Some(value), commit)
+        .AddSource => add_source(mut m, mut out)
+        .RemoveSource => remove_source(mut m, mut out)
+        .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
+        .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
             if !(m.rec is .Idle) { return out }
             m.rec = .Recording
@@ -279,16 +378,22 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .Cover => {
             m.covered = !m.covered
-            call(mut m, mut out, "cover", isocast.proto.object([("on", isocast.proto.value(m.covered))]))
+            call(mut m, mut out, "cover", jo([("on", jn(m.covered))]))
         }
         .Marker => {
             m.markers += 1
-            call(mut m, mut out, "marker", isocast.proto.object([("label", isocast.proto.string("Marker ${m.markers}"))]))
+            call(mut m, mut out, "marker", jo([("label", js("Marker ${m.markers}"))]))
         }
-        .Replay => { m.replays += 1; m.note = "Replay saved" }
+        .Replay => {
+            if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved" }
+        }
+        .Undo => undo(mut m, mut out)
         .Advisor => m.sheet = if m.sheet is .Advisor { .None } else { .Advisor }
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
+        .Outputs => m.sheet = if m.sheet is .Outputs { .None } else { .Outputs }
+        .Connect => m.sheet = if m.sheet is .Connect { .None } else { .Connect }
         .Close => m.sheet = .None
+        .Nop | .Readable => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
         .Dismiss(key) => {
             if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
@@ -296,15 +401,28 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .UseTemplate(id) => {
             match try isocast.templates.build(id, isocast.templates.Options {}) {
-                .Ok(built) => use_template(mut m, mut out, move built)
+                .Ok(built) => { remember(mut m); use_template(mut m, mut out, move built) }
                 .Err(e) => m.note = e.message.clone()
             }
         }
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
         .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
         .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
+        .ScreenMode { id, mode } => set_screen_mode(mut m, id, mode)
+        .KeepRunning => keep_running(mut m, mut out, !m.keep_running)
+        .CueFire(id) => fire_cue(mut m, id)
+        .CueHold => hold_cues(mut m, mut out)
+        .CueCancel(id) => cancel_cue(mut m, mut out, id)
+        .Account(i) => toggle_account(mut m, mut out, i)
+        .AccountChat(i) => toggle_chat(mut m, mut out, i)
+        .Latency(ms) => { m.irl.latency = ms; m.irl.url = srt_url(m.irl) }
+        .Bond(s) => m.irl.bond = s
+        .IrlAudio => m.irl.audio = cycle(audio_choices(m), m.irl.audio)
+        .Fallback => m.irl.fallback = cycle([s.id.clone() for s in m.scenes], m.irl.fallback)
+        .IrlUrl(text) => m.irl.url = text.clone()
+        .IrlAdd => add_phone(mut m, mut out)
+        .Clock => tick_cues(mut m)
         .Reply(text) => on_reply(mut m, mut out, text)
-        .Readable | .Clock => {}
         .Quit => out.push(.Quit)
     }
     out
@@ -318,28 +436,14 @@ priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
     let .Some(i) = m.findings.find_index { f => key_of(f) == key } else { return }
     if option >= m.findings[i].fixes.len() { return }
     let choice = m.findings[i].fixes[option].clone()
-    if fix_patch(choice.fix) is .Some(patch) {
-        call(mut m, mut out, "apply", isocast.proto.object([("patch", patch), ("message", isocast.proto.string("Advisor: ${choice.label}"))]))
-    }
+    remember(mut m)
+    if fix_patch(m, choice.fix) is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
     m.note = match isocast.advisor.apply(mut m.setup, choice.fix) {
-        .Applied => "Applied: ${choice.label}"
-        .NeedsControl => "${choice.label} needs a change outside Isocast"
+        .Applied => "Applied: ${tidy(choice.label)}"
+        .NeedsControl => "${tidy(choice.label)} needs a change outside Isocast"
         .Stale => "That fix no longer matches the setup"
     }
     refresh_advisor(mut m)
-}
-
-/// The setup patch the daemon's `apply` takes for the fixes it can make itself.
-pub fn fix_patch(f: isocast.advisor.Fix) -> Option<std.json.Value> {
-    match f {
-        .SetCanvasSize { canvas_id, width, height } => .Some(isocast.proto.object([("canvases", isocast.proto.array([
-            isocast.proto.object([("id", isocast.proto.string(canvas_id)), ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))]),
-        ]))]))
-        .SetCanvasFps { canvas_id, num, den } => .Some(isocast.proto.object([("canvases", isocast.proto.array([
-            isocast.proto.object([("id", isocast.proto.string(canvas_id)), ("fps", isocast.proto.value(num / std.num.max(den, 1u32)))]),
-        ]))]))
-        _ => .None
-    }
 }
 
 priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templates.BuiltTemplate) {
@@ -350,18 +454,19 @@ priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templa
     m.preview = next_preview(m)
     let setup = isocast.proto.parse_json(built.setup_json) ?? std.json.Value.Null
     apply_sources(mut m, setup)
+    m.screens = screens_from(setup)
     m.setup = built.advisor_snapshot
     refresh_advisor(mut m)
     m.sheet = .None
     m.note = "Using the ${built.name} template"
-    call(mut m, mut out, "apply", isocast.proto.object([("setup", setup), ("message", isocast.proto.string("Template: ${built.id}"))]))
+    call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("revision", jn(m.revision))]))
 }
 
 priv fn is_audio(kind: str) -> bool {
     kind.contains("audio") || kind.contains("mic") || kind == "music" || kind == "sound"
 }
 
-priv fn title_case(id: str) -> str {
+pub fn title_case(id: str) -> str {
     let parts = [p.clone() for p in id.replace("_", "-").split("-") if !p.is_empty()]
     let out = ""
     for p in parts {
@@ -383,14 +488,17 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     if rows.is_empty() { return }
     m.sources = []
     m.channels = []
+    m.source_sel = ""
+    m.raw = setup.clone()
     for row in rows {
         let id = isocast.proto.text(row, "id", "")
         if id.is_empty() { continue }
         let kind = isocast.proto.text(row, "kind", "source")
         let name = isocast.proto.text(row, "name", title_case(id))
+        let audio = isocast.proto.get(row, "audio")
         if is_audio(kind) {
-            m.channels.push(Channel { id: id.clone(), name: name.clone(), muted: isocast.proto.flag(row, "muted", false),
-                gain_db: (isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32() })
+            m.channels.push(Channel { id: id.clone(), name: name.clone(), muted: isocast.proto.flag(audio, "muted", isocast.proto.flag(row, "muted", false)),
+                gain_db: (isocast.proto.get(audio, "gain_db").as_f64() ?? isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32() })
         } else {
             m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
         }
@@ -398,87 +506,16 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     m.channels.push(Channel { id: "program", name: "Program" })
 }
 
-/// A daemon line: a reply to one of our calls, or a `watch` event.
-priv fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
-    let v = isocast.proto.parse_json(text) catch { isocast.proto.RpcError { message, .. } => { m.note = "Daemon sent bad JSON: $message"; return } }
-    if isocast.proto.text(v, "method", "") == "event" {
-        if !(m.pending.find_index { p => p.method == "status" }).is_some() { call(mut m, mut out, "status", no_params()) }
-        return
-    }
-    let id = isocast.proto.number(v, "id", 0)
-    let .Some(i) = m.pending.find_index { p => p.id == id } else { return }
-    let method = m.pending[i].method.clone()
-    let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
-    let err = isocast.proto.get(v, "error")
-    if !err.is_null() {
-        m.note = "$method: ${isocast.proto.text(err, "message", "failed")}"
-        return
-    }
-    let result = isocast.proto.get(v, "result")
-    match method {
-        "hello" => m.connected = true
-        "status" => apply_status(mut m, result)
-        "get" => {
-            let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result }
-            m.collection = isocast.proto.text(setup, "name", m.collection)
-            let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
-            if !scenes.is_empty() {
-                m.scenes = [Scene { id: isocast.proto.text(s, "id", ""), name: isocast.proto.text(s, "name", isocast.proto.text(s, "id", "")) } for s in scenes]
-            }
-            apply_sources(mut m, setup)
-            m.setup = snapshot_from_setup(setup)
-            refresh_advisor(mut m)
-        }
-        "watch" => {}
-        _ => {
-            if !(m.pending.find_index { p => p.method == "status" }).is_some() { call(mut m, mut out, "status", no_params()) }
-        }
-    }
-}
-
-pub fn apply_status(mut m: Model, v: std.json.Value) {
-    let live = isocast.proto.get(v, "live")
-    let was = m.rec
-    m.rec = if isocast.proto.text(v, "state", "idle") != "recording" { .Idle }
-        else if isocast.proto.flag(live, "paused", false) { .Paused } else { .Recording }
-    if was is .Idle && m.rec is .Recording { m.rec_ms = 0; m.rec_since_ms = m.now_ms }
-    let scene = isocast.proto.text(v, "scene", "")
-    if !scene.is_empty() { m.program = scene }
-    let preview = isocast.proto.text(v, "preview", "")
-    if !preview.is_empty() { m.preview = preview }
-    m.covered = isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false)
-    m.stream = match isocast.proto.text(isocast.proto.get(v, "stream"), "state", "offline") {
-        "live" => .Live, "connecting" => .Connecting, "reconnecting" => .Reconnecting, "failed" => .Failed, _ => .Offline,
-    }
-    m.connected = true
-}
-
-/// Advisor input for a live setup: its canvases plus the recording and stream outputs.
-pub fn snapshot_from_setup(setup: std.json.Value) -> isocast.advisor.Snapshot {
-    let s = isocast.advisor.Snapshot {}
-    let canvas = isocast.proto.get(setup, "canvas")
-    let w = isocast.proto.dimension(canvas, "width", 1920)
-    let h = isocast.proto.dimension(canvas, "height", 1080)
-    s.canvases.push(isocast.advisor.Canvas { id: "main", width: w, height: h })
-    let rec = isocast.proto.get(setup, "recording")
-    if !rec.is_null() {
-        s.outputs.push(isocast.advisor.Output { id: "file", canvas_id: "main", kind: .Recording,
-            video: isocast.advisor.Video { width: isocast.proto.dimension(rec, "width", w), height: isocast.proto.dimension(rec, "height", h),
-                kbps: isocast.proto.number(rec, "bitrate_kbps", 0) } })
-    }
-    let st = isocast.proto.get(setup, "stream")
-    if !st.is_null() {
-        s.outputs.push(isocast.advisor.Output { id: "live", canvas_id: "main", kind: .Stream,
-            video: isocast.advisor.Video { width: isocast.proto.dimension(st, "width", 1920), height: isocast.proto.dimension(st, "height", 1080),
-                kbps: isocast.proto.number(st, "video_bitrate_kbps", 6000) } })
-    }
-    s
-}
-
 /// `00:12:34` for a recording clock.
 pub fn clock_text(ms: u64) -> str {
     let s = ms / 1000
     "${pad2(s / 3600)}:${pad2(s / 60 % 60)}:${pad2(s % 60)}"
+}
+
+/// `4:12` for a cue countdown, `1:04:12` past an hour.
+pub fn countdown(ms: u64) -> str {
+    let s = (ms + 999) / 1000
+    if s >= 3600 { "${s / 3600}:${pad2(s / 60 % 60)}:${pad2(s % 60)}" } else { "${s / 60}:${pad2(s % 60)}" }
 }
 
 priv fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -500,6 +537,55 @@ pub fn fixed1(x: f32) -> str {
     let a = if t < 0 { 0 - t } else { t }
     let sign = if t < 0 { "-" } else { "" }
     "$sign${a / 10}.${a % 10}"
+}
+
+/// A frame rate as people say it: `60`, `59.94`, `23.98`.
+pub fn rate_text(num: u64, den: u64) -> str {
+    if den <= 1 { return "$num" }
+    let hundredths = (num * 100 + den / 2) / den
+    let frac = hundredths % 100
+    if frac == 0 { "${hundredths / 100}" } else if frac % 10 == 0 { "${hundredths / 100}.${frac / 10}" } else { "${hundredths / 100}.${pad2(frac)}" }
+}
+
+priv fn short_count(n: u64) -> str {
+    if n >= 1000000 { "${grouped((n + 500000) / 1000000)}M" } else if n >= 1000 { "${(n + 500) / 1000}K" } else { "$n" }
+}
+
+/// Splits `(760320000` into `(` and the digits after it; empty when the rest isn't digits.
+priv fn split_lead(w: str) -> (str, str) {
+    let start = 0u64
+    while start < w.len() && !std.text.is_ascii_digit(w.byte(start)) { start += 1 }
+    if start == w.len() { return ("", "") }
+    for k in start..w.len() {
+        let b = w.byte(k)
+        if !std.text.is_ascii_digit(b) && b != 47u8 { return ("", "") }
+    }
+    (w[0..start].clone(), w[start..w.len()].clone())
+}
+
+/// Advisor copy as the window shows it: `760M px/s`, `60 fps`, `59.94 fps`, `6,000 kb/s`.
+pub fn tidy(text: str) -> str {
+    let words = text.split(" ")
+    for i in 1..words.len() {
+        let unit = words[i].clone()
+        let (lead, value) = split_lead(words[i - 1])
+        if value.is_empty() { continue }
+        let parts = value.split("/")
+        let n = std.num.parse_u64(parts[0]) ?? continue
+        let (shown, cut) = if unit.starts_with("pixels/s") && parts.len() == 1 { ("${short_count(n)} px/s", 8u64) }
+            else if unit.starts_with("kbps") && parts.len() == 1 { ("${grouped(n)} kb/s", 4u64) }
+            else if unit.starts_with("fps") && parts.len() == 2 { ("${rate_text(n, std.num.parse_u64(parts[1]) ?? 1)} fps", 3u64) }
+            else { continue }
+        words[i - 1] = "$lead$shown${unit[cut..unit.len()]}"
+        words[i] = ""
+    }
+    let out = ""
+    for w in words {
+        if w.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+    }
+    out
 }
 
 test "studio mode picks a preview that is not on air, and Take swaps them" {
@@ -560,6 +646,7 @@ test "the 5K canvases rank 85.9 percent above 43.8 percent and their fixes clear
         assert n.findings.is_empty()
     }
 }
+
 test "a bare 5K canvas streaming 1080p reports 85.9 percent" {
     let m = Model {}
     m.setup = isocast.advisor.Snapshot {
@@ -579,7 +666,8 @@ test "dismiss hides one card without changing the setup" {
     assert m.findings.len() == 1 && m.findings[0].subject_id == "main"
     assert m.setup.canvases[1].width == 5120
 }
-test "templates leave nothing for the advisor to flag" {
+
+test "templates leave nothing for the advisor to flag, and Undo puts the show back" {
     for id in ["church-venue", "creator-4k-vod"] {
         let m = demo()
         let _ = update(mut m, .Templates)
@@ -589,6 +677,9 @@ test "templates leave nothing for the advisor to flag" {
         assert m.findings.is_empty()
         assert m.sheet is .None
         assert m.scenes.len() > 0 && m.find_scene(m.program).is_some()
+        let _ = update(mut m, .Undo)
+        assert m.template.is_empty() && m.collection == "Weekly Show" && m.findings.len() == 2 && m.screens.len() == 3
+        assert m.undo.is_empty() && m.note == "Undone"
     }
     assert demo().templates.len() == 7
 }
@@ -614,56 +705,48 @@ test "chat text is sanitized before it reaches the dock" {
     assert !last.contains("\u{202e}") && !last.contains("\u{0007}")
 }
 
-test "live mode turns actions into daemon calls and replies into state" {
-    let m = demo()
-    m.mode = .Live
-    let cmds = update(mut m, .Select("camera"))
-    assert cmds.len() == 1
-    if cmds[0] is .Call { method, params, .. } {
-        assert method == "switch_scene"
-        assert isocast.proto.text(params, "scene", "") == "camera"
-    }
-    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"))
-    assert m.pending.len() == 1 && m.pending[0].method == "status"
-    let status = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":\"recording\",\"scene\":\"brb\",\"preview\":\"live\",\"cover\":{\"on\":true},\"stream\":{\"state\":\"live\"},\"live\":{\"paused\":false}}}"
-    let _ = update(mut m, .Reply(status))
-    assert m.program == "brb" && m.preview == "live"
-    assert m.rec is .Recording && m.covered && m.stream is .Live
-    assert m.pending.is_empty()
-    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"scene\"}}"))
-    assert m.pending.len() == 1
-    let _ = update(mut m, .Reply("not json"))
-    assert m.note.starts_with("Daemon sent bad JSON")
-}
-
 test "demo mode never produces daemon calls" {
     let m = demo()
-    let msgs: Vec<Msg> = [Msg.Record, Msg.Cover, Msg.Marker, Msg.GoLive, Msg.Select("brb")]
+    let msgs: Vec<Msg> = [Msg.Record, Msg.Cover, Msg.Marker, Msg.GoLive, Msg.Select("brb"), Msg.AddScene, Msg.AddSource,
+        Msg.Gain { id: "mic", db: -3.0, commit: true }, Msg.Replay, Msg.Account(2), Msg.KeepRunning]
     for msg in move msgs {
         assert update(mut m, move msg).is_empty()
     }
 }
 
-test "advisor canvas fixes become setup patches keyed by canvas id" {
-    let p = fix_patch(.SetCanvasSize { canvas_id: "main", width: 3840, height: 2160 }) ?? std.json.Value.Null
-    assert p.encode() == "{\"canvases\":[{\"id\":\"main\",\"width\":3840,\"height\":2160}]}"
-    assert fix_patch(.PreferWired).is_none()
-}
-
-test "a live setup document fills scenes, sources, channels and the advisor" {
+test "sources and scenes add, select, fade, hide and remove, and locked ones stay put" {
     let m = demo()
-    m.mode = .Live
-    m.pending.push(Pending { id: 7, method: "get" })
-    let doc = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"name\":\"Desk\",\"canvas\":{\"width\":5120,\"height\":2880},\"stream\":{\"width\":1920,\"height\":1080,\"video_bitrate_kbps\":6000},\"scenes\":[{\"id\":\"a\",\"name\":\"Alpha\"}],\"sources\":[{\"id\":\"cam\",\"kind\":\"camera\"},{\"id\":\"mic\",\"kind\":\"microphone\",\"gain_db\":-3.0}]}}"
-    let _ = update(mut m, .Reply(doc))
-    assert m.collection == "Desk" && m.scenes.len() == 1 && m.scenes[0].name == "Alpha"
-    assert m.sources.len() == 1 && m.sources[0].name == "Cam"
-    assert m.channels.len() == 2 && m.channels[0].gain_db == -3.0
-    assert m.findings.len() == 1
+    let _ = update(mut m, .AddScene)
+    assert m.scenes.len() == 7 && m.scenes[6].name == "Scene 7"
+    let _ = update(mut m, .AddSource)
+    let id = m.source_sel.clone()
+    assert m.sources.len() == 6 && id == "text-1" && m.sources[5].name == "Text 1"
+    let _ = update(mut m, .Opacity { id: id.clone(), value: 0.4, commit: false })
+    assert m.sources[5].opacity == 0.4 && m.undo.len() == 3
+    let _ = update(mut m, .Visible(id.clone()))
+    assert !m.sources[5].visible
+    let _ = update(mut m, .RemoveSource)
+    assert m.sources.len() == 5 && m.source_sel.is_empty()
+    let _ = update(mut m, .PickSource("logo"))
+    let _ = update(mut m, .RemoveSource)
+    assert m.sources.len() == 5 && m.note.starts_with("Unlock Logo")
+    let _ = update(mut m, .Gain { id: "mic", db: 9.0, commit: true })
+    assert m.channels[0].gain_db == 6.0
+    let _ = update(mut m, .Mute("mic"))
+    assert m.channels[0].muted
 }
 
 test "number formats" {
-    assert clock_text(3723000) == "01:02:03"
+    assert clock_text(3723000) == "01:02:03" && countdown(252000) == "4:12" && countdown(3723000) == "1:02:03" && countdown(1) == "0:01"
     assert grouped(6000) == "6,000" && grouped(55000) == "55,000" && grouped(12) == "12" && grouped(1234567) == "1,234,567"
     assert fixed1(7.44) == "7.4" && fixed1(-14.0) == "-14.0" && fixed1(0.04) == "0.0"
+    assert rate_text(60, 1) == "60" && rate_text(60000, 1001) == "59.94" && rate_text(30000, 1001) == "29.97" && rate_text(24000, 1001) == "23.98"
+}
+
+test "advisor copy reads like a person wrote it" {
+    assert tidy("Matching the sinks saves 85.9% (760320000 pixels/s).") == "Matching the sinks saves 85.9% (760M px/s)."
+    assert tidy("1080p at 60/1 fps, 8-bit recording + 1080p stream at 6000 kbps") == "1080p at 60 fps, 8-bit recording + 1080p stream at 6,000 kb/s"
+    assert tidy("Saves 43.8% (387072000 pixels/s).") == "Saves 43.8% (387M px/s)."
+    assert tidy("Use 60000/1001 fps here") == "Use 59.94 fps here"
+    assert tidy("no figures, 1080p stays") == "no figures, 1080p stays"
 }

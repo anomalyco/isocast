@@ -1,0 +1,264 @@
+/// Wayland xdg-shell projector. Provide Sys and Live. Call pump_events
+/// or poll_event regularly, including when input is paused. Run bypasses
+/// frame callbacks; Pause observes them. All policies respect buffer leases.
+namespace display.wayland
+
+@repr(C)
+pub struct RawScreen {
+    pub id: u32 = 0, pub mirror: u32 = 0, pub width: u32 = 0, pub height: u32 = 0,
+    pub num: u32 = 0, pub den: u32 = 0, pub scale: u32 = 0, pub flags: u32 = 0, pub length: u32 = 0,
+    pub x: i32 = 0, pub y: i32 = 0, pub name: [u8; 256] = [0u8; 256],
+}
+
+@repr(C)
+pub struct RawEvent {
+    pub token: u64 = 0, pub kind: u32 = 0, pub flags: u32 = 0, pub screen: RawScreen = RawScreen {},
+}
+
+pub extern service Sys {
+    fn list_screens(mut screens: [RawScreen]) -> i32 = "blood_wl_list_screens"
+    fn open(target: u32, width: u32, height: u32, flags: u32, policy: u32, minimum: u64,
+            num: u64, den: u64, title: [u8], mut key: u64) -> i32 = "blood_wl_open"
+    fn present(key: u64, token: u64, epoch: u64, width: u32, height: u32, fourcc: u32, color: u32) -> i32 = "blood_wl_present"
+    fn set_mode(key: u64, mode: u32) -> i32 = "blood_wl_set_mode"
+    fn set_occlusion(key: u64, policy: u32) -> i32 = "blood_wl_set_occlusion"
+    fn set_captured(key: u64, captured: u32) -> i32 = "blood_wl_set_captured"
+    fn set_max_rate(key: u64, num: u64, den: u64) -> i32 = "blood_wl_set_max_rate"
+    fn set_min_epoch(key: u64, minimum: u64) -> i32 = "blood_wl_set_min_epoch"
+    fn poll_event(key: u64, mut event: RawEvent) -> i32 = "blood_wl_poll_event"
+    fn pump_events() = "blood_wl_pump_events"
+    fn close(key: u64, mut tokens: [u64]) -> i32 = "blood_wl_close"
+}
+
+pub fn pump_events() needs { Sys } { Sys.pump_events() }
+
+/// Wayland cannot exclude windows from capture or detect external readers.
+/// set_captured only supplies a demand hint for RunWhileCaptured. Drain leases after
+/// Display.close; frames rejected by Display.present always stay with the caller.
+pub service Controls {
+    fn set_captured(mut o: display.Output, captured: bool) fails { display.Error }
+    fn drain_closed() -> Vec<frame.Token>
+}
+
+priv fn checked(rc: i32) fails { display.Error } {
+    match rc {
+        -1 => fail .InvalidOutput, -2 => fail .InvalidConfig, -3 => fail .MissingScreen,
+        -4 => fail .Disabled, -5 => fail .Overflow, _ => if rc < 0 { fail .InvalidEvent },
+    }
+}
+
+priv fn describe(raw: RawScreen) -> display.ScreenInfo fails { display.Error } {
+    if raw.length > 256 || raw.id == 0 { fail .InvalidEvent }
+    let id = "${raw.id}"
+    let name = if raw.length == 0 { "Display $id" } else {
+        std.text.from_utf8_lossy(raw.name[0..raw.length.to_u64()])
+    }
+    let rate = mediatime.Rate.new(raw.num.to_u64(), raw.den.to_u64()) catch { _ => fail .InvalidEvent }
+    display.ScreenInfo { id, name, width: raw.width, height: raw.height, rate, scale_milli: raw.scale,
+        color: frame.ColorInfo.bt709(), is_main: (raw.flags & 1) != 0, is_mirrored: (raw.flags & 2) != 0,
+        mirrored_of: if raw.mirror == 0 { .None } else { .Some("${raw.mirror}") }, is_hdr: (raw.flags & 4) != 0 }
+}
+
+priv fn key(o: display.Output, issuer: display.Output.Issuer) -> u64 fails { display.Error } {
+    let .Some((slot, gen)) = o.parts(issuer) else { fail .InvalidOutput }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn policy_code(policy: display.OcclusionPolicy) -> u32 {
+    match policy { .Pause => 0, .Run => 1, .RunWhileCaptured => 2 }
+}
+
+priv fn rate_parts(rate: Option<mediatime.Rate>) -> (u64, u64) {
+    match rate { .Some(r) => (r.num(), r.den()), .None => (0, 0) }
+}
+
+priv struct Outputs { priv open: Set<u64>, priv closed: Vec<frame.Token> }
+
+priv fn shutdown(move state: Mutex<Outputs>) needs { Sys } {
+    let outputs = Mutex.into_inner(move state)
+    for handle in outputs.open.items_view() {
+        let tokens = [0u64; 64]
+        let _ = Sys.close(handle, mut tokens)
+    }
+}
+
+pub layer Live: display.Display, Controls needs { Sys } {
+    let issuer: display.Output.Issuer = display.Output.Issuer.next()
+    let state: Mutex<Outputs> = Mutex.new(Outputs { open: Set.new(), closed: [] })
+    defer shutdown(move state)
+
+    fn list_screens() -> Vec<display.ScreenInfo> fails { display.Error } {
+        let rows = Vec.filled(64, RawScreen {})
+        let n = Sys.list_screens(mut rows)
+        checked(n)?
+        if n.to_u64() > rows.len() { fail .Overflow }
+        let result: Vec<display.ScreenInfo> = []
+        for i in 0..n.to_u64() { result.push(describe(rows[i])?) }
+        result
+    }
+    fn open(config: display.Config) -> display.Output fails { display.Error } {
+        if !(config.kind is .Window | .Fullscreen) || config.width == 0 || config.height == 0 ||
+           config.width > 16384 || config.height > 16384 { fail .InvalidConfig }
+        config.warp.validate(config.width, config.height)?
+        if config.warp.blend.is_some() || config.warp.keystone.is_some() { fail .InvalidWarp }
+        for edge in config.warp.overscan_px { if edge != 0 { fail .InvalidWarp } }
+        let target = 0u32
+        if config.screen_id is .Some(id) {
+            let number = std.num.parse_u64(id) catch { _ => fail .MissingScreen }
+            if number == 0 || number > 0xffff_ffff { fail .MissingScreen }
+            target = number.to_u32()
+        }
+        let flags = 0u32
+        if config.kind is .Fullscreen { flags |= 1 }
+        if config.always_on_top || !(config.key_fill is .None | .KeyAlpha) { fail .InvalidConfig }
+        if config.key_fill is .KeyAlpha { flags |= 4 }
+        let (num, den) = rate_parts(config.max_rate)
+        let handle = 0u64
+        checked(Sys.open(target, config.width, config.height, flags, policy_code(config.occlusion),
+            config.min_epoch, num, den, config.title, mut handle))?
+        let _ = state.with { mut outputs => outputs.open.insert(handle) }
+        display.Output.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
+    }
+    fn present(mut o: display.Output, surface: frame.SurfaceDesc) -> bool fails { display.Error } {
+        let id = key(o, issuer)?
+        let code = frame.dmabuf.fourcc_for(surface.format) catch { _ => fail .InvalidConfig }
+        let matrix: u32 = match surface.color.matrix { .Bt601 => 2, .Bt2020Ncl => 4, _ => 0 }
+        let color = matrix + (if surface.color.range == .Full { 1u32 } else { 0u32 })
+        let rc = Sys.present(id, surface.token.bits(), surface.epoch, surface.width, surface.height, code, color)
+        checked(rc)?
+        rc == 1
+    }
+    fn set_mode(mut o: display.Output, mode: display.Mode) fails { display.Error } {
+        let code: u32 = match mode { .Live => 0, .Blackout => 1, .Clear => 2, .Freeze => 3 }
+        checked(Sys.set_mode(key(o, issuer)?, code))?
+    }
+    fn set_occlusion(mut o: display.Output, policy: display.OcclusionPolicy) fails { display.Error } {
+        checked(Sys.set_occlusion(key(o, issuer)?, policy_code(policy)))?
+    }
+    fn set_captured(mut o: display.Output, captured: bool) fails { display.Error } {
+        checked(Sys.set_captured(key(o, issuer)?, if captured { 1 } else { 0 }))?
+    }
+    fn set_max_rate(mut o: display.Output, rate: Option<mediatime.Rate>) fails { display.Error } {
+        let (num, den) = rate_parts(rate)
+        checked(Sys.set_max_rate(key(o, issuer)?, num, den))?
+    }
+    fn set_min_epoch(mut o: display.Output, epoch: u64) fails { display.Error } {
+        checked(Sys.set_min_epoch(key(o, issuer)?, epoch))?
+    }
+    fn poll_event(mut o: display.Output) -> Option<display.Event> fails { display.Error } {
+        let raw = RawEvent {}
+        let rc = Sys.poll_event(key(o, issuer)?, mut raw)
+        checked(rc)?
+        if rc == 0 { return .None }
+        match raw.kind {
+            1 => .Some(.ScreenAdded(describe(raw.screen)?)),
+            2 => .Some(.ScreenRemoved("${raw.screen.id}")),
+            3 => .Some(.ScreenChanged(describe(raw.screen)?)),
+            4 => .Some(.Occluded { hidden: (raw.flags & 1) != 0, captured: (raw.flags & 2) != 0 }),
+            5 => .Some(.Closed),
+            6 => .Some(.FrameReleased(frame.Token.from_bits(raw.token))),
+            _ => fail .InvalidEvent,
+        }
+    }
+    fn close(move o: display.Output) {
+        match o.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let tokens = [0u64; 64]
+                let handle = (gen.to_u64() << 32) | slot.to_u64()
+                let n = Sys.close(handle, mut tokens)
+                state.with { mut outputs =>
+                    let _ = outputs.open.remove(handle)
+                    if n > 0 && n <= 64 {
+                        for i in 0..n.to_u64() { outputs.closed.push(frame.Token.from_bits(tokens[i])) }
+                    }
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+    fn drain_closed() -> Vec<frame.Token> {
+        state.with { mut outputs => std.mem.take(mut outputs.closed) }
+    }
+}
+
+@target(os: "linux")
+test "offline discovery and generation checks need no window" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        let tokens = [0u64; 64]
+        assert Sys.set_mode(0, 1) == -1 && Sys.close(0, mut tokens) == -1
+        if std.sys.Env.var("WAYLAND_DISPLAY") is .Some("/nonexistent") {
+            assert (try display.Display.list_screens()) is .Err(.Disabled)
+        }
+        let bad = display.Config { id: "invalid", kind: .Window, role: .Preview,
+            color: frame.ColorInfo.bt709(), width: 0, height: 48 }
+        match try display.Display.open(bad) {
+            .Ok(o) => { display.Display.close(move o); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+    }
+}
+
+@target(os: "linux")
+test "Wayland projector presents memfd frames, fences epochs and returns each lease once" {
+    provide { std.sys.SystemEnv, Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
+        if !(std.sys.Env.var("BLOOD_WAYLAND_WINDOW") is .Some("1")) { return }
+        let screens = display.Display.list_screens()?
+        assert !screens.is_empty() && screens[0].width > 0 && screens[0].height > 0
+        let color = frame.ColorInfo.bt709()
+        frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(4622, 3, 64, 48, .Bgra8, color))?
+        defer { frame.dmabuf.Registry.free_bank(4622) ?? () }
+        let a = frame.Token.new(4622, 0, 1)
+        let b = frame.Token.new(4622, 1, 1)
+        let c = frame.Token.new(4622, 2, 1)
+        let frames: [frame.Token; 3] = [a, b, c]
+        let pixels = Vec.filled(64 * 48 * 4, 255u8)
+        for t in frames {
+            frame.dmabuf.Registry.activate(t)?
+            frame.dmabuf.Registry.write_plane(t, 0, pixels, 256)?
+        }
+        let f = frame.SurfaceDesc { width: 64, height: 48, format: .Bgra8, color, token: a,
+            pts: 0, duration: 4704000, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let cfg = display.Config { id: "window", kind: .Window, role: .Preview, width: 64, height: 48,
+            color, occlusion: .Pause, title: "Wayland check" }
+        let returned: Set<frame.Token> = Set.new()
+        {
+            let o = display.Display.open(cfg)?
+            errdefer display.Display.close(move o)
+            assert display.Display.present(mut o, f)?
+            f.token = b
+            display.Display.set_occlusion(mut o, .Run)?
+            display.Display.set_max_rate(mut o, .Some(mediatime.Rate.new(1, 30)?))?
+            assert display.Display.present(mut o, f)?
+            f.token = c
+            assert !display.Display.present(mut o, f)?
+            display.Display.set_max_rate(mut o, .None)?
+            display.Display.set_mode(mut o, .Freeze)?
+            assert !display.Display.present(mut o, f)?
+            display.Display.set_mode(mut o, .Blackout)?
+            assert !display.Display.present(mut o, f)?
+            display.Display.set_mode(mut o, .Clear)?
+            display.Display.set_mode(mut o, .Live)?
+            display.Display.set_min_epoch(mut o, 2)?
+            assert !display.Display.present(mut o, f)?
+            f.epoch = 2
+            assert display.Display.present(mut o, f)?
+            display.Display.set_occlusion(mut o, .RunWhileCaptured)?
+            Controls.set_captured(mut o, true)?
+            pump_events()
+            while display.Display.poll_event(mut o)? is .Some(event) {
+                if event is .FrameReleased(t) { assert returned.insert(t) }
+            }
+            display.Display.close(move o)
+        }
+        for t in Controls.drain_closed() { assert returned.insert(t) }
+        for t in frames {
+            assert returned.contains(t)
+            frame.dmabuf.Registry.deactivate(t)?
+        }
+        cfg.kind = .Fullscreen
+        cfg.screen_id = .Some(screens[0].id.clone())
+        let full = display.Display.open(cfg)?
+        display.Display.close(move full)
+    }
+}
