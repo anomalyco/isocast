@@ -451,7 +451,8 @@ try {
                     'mediaio\posix', 'ipc\unix', 'reactor\posix',
                     'frame\iosurface', 'compositor\metal', 'audiograph\coreaudio',
                     'codec\vt', 'codec\audiotoolbox', 'capture\sck', 'capture\avf',
-                    'display\calayer'
+                    'display\calayer', 'typeset\coretext',
+                    'frame\dmabuf', 'codec\nvenc', 'codec\vaapi'
                 )) {
                     $drop = Join-Path $pkgStage $rel
                     if (Test-Path -LiteralPath $drop) {

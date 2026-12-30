@@ -1,0 +1,133 @@
+namespace redact
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Level { Trace, Debug, Info, Warn, Error }
+
+/// Caller-supplied monotonic tick and numeric tags keep text off the hot path.
+@derive(Copy)
+pub struct Span {
+    pub tick: i64, pub component: u16, pub code: u16,
+    pub level: Level = .Info,
+    pub a: i64 = 0,
+    pub b: i64 = 0,
+}
+
+@derive(Copy)
+pub struct Record {
+    pub seq: u64,
+    pub tick: i64, pub component: u16, pub code: u16,
+    pub level: Level,
+    pub a: i64,
+    pub b: i64,
+}
+
+pub struct FlightRecorder {
+    priv slots: Vec<Record>,
+    priv limit: u64,
+    priv head: u64 = 0,
+    priv next: u64 = 0,
+    priv dropped: u64 = 0,
+}
+
+/// Zero disables retention. Bound the up-front allocation even for bad config.
+pub fn FlightRecorder.new(capacity: u64) -> FlightRecorder {
+    let limit = std.num.min(capacity, 1048576)
+    FlightRecorder { slots: Vec.with_capacity<Record>(limit), limit }
+}
+
+pub fn FlightRecorder.push(mut r: FlightRecorder, span: Span) {
+    let rec = Record {
+        seq: r.next, tick: span.tick, component: span.component, code: span.code,
+        level: span.level, a: span.a, b: span.b,
+    }
+    r.next = std.u64.checked_add(r.next, 1) ?? 0
+    if r.slots.len() < r.limit {
+        r.slots.push(rec)
+    } else {
+        r.dropped = std.u64.checked_add(r.dropped, 1) ?? std.u64.MAX
+        if r.limit == 0 { return }
+        r.slots[r.head] = rec
+        r.head += 1
+        if r.head == r.limit { r.head = 0 }
+    }
+}
+
+pub fn FlightRecorder.dropped_count(r: FlightRecorder) -> u64 { r.dropped }
+
+pub fn FlightRecorder.snapshot(r: FlightRecorder) -> Vec<Record> {
+    let out = Vec.with_capacity<Record>(r.slots.len())
+    for i in r.head..r.slots.len() { out.push(r.slots[i]) }
+    for i in 0..r.head { out.push(r.slots[i]) }
+    out
+}
+
+pub fn FlightRecorder.to_jsonl(r: FlightRecorder) -> str {
+    let out = ""
+    for rec in r.snapshot() {
+        out.push("{\"seq\":${rec.seq},\"tick\":${rec.tick},\"component\":${rec.component},\"code\":${rec.code},\"level\":\"${rec.level}\",\"a\":${rec.a},\"b\":${rec.b}}\n")
+    }
+    out
+}
+
+@derive(Copy)
+pub struct RateLimiter {
+    priv limit: u64,
+    priv window: i64,
+    priv start: Option<i64> = .None,
+    priv admitted: u64 = 0,
+    priv suppressed: u64 = 0,
+}
+
+pub fn RateLimiter.new(limit: u64, window: i64) -> RateLimiter {
+    RateLimiter { limit, window: std.num.max(window, 1) }
+}
+
+/// Fixed windows anchored at the first event. Clock rollback opens a new window.
+pub fn RateLimiter.allow(mut r: RateLimiter, tick: i64) -> bool {
+    let start = r.start ?? tick
+    if r.start.is_none() || tick < start || (std.i64.checked_sub(tick, start) ?? std.i64.MAX) >= r.window {
+        r.start = .Some(tick)
+        r.admitted = 0
+    }
+    if r.admitted < r.limit {
+        r.admitted += 1
+        return true
+    }
+    r.suppressed = std.u64.checked_add(r.suppressed, 1) ?? std.u64.MAX
+    false
+}
+
+pub fn RateLimiter.suppressed_count(r: RateLimiter) -> u64 { r.suppressed }
+
+pub fn RateLimiter.take_suppressed(mut r: RateLimiter) -> u64 { std.mem.replace(mut r.suppressed, 0) }
+
+@budget(max_heap_allocs: 0)
+priv fn fill_ring(mut r: FlightRecorder) {
+    for i in 0..4096 {
+        r.push(Span { tick: i.to_i64(), component: 2, code: 9, level: .Warn, a: -1, b: 5 })
+    }
+}
+
+test "preallocated pushes retain the latest records in sequence order" {
+    let r = FlightRecorder.new(3)
+    fill_ring(mut r)
+    let snap = r.snapshot()
+    assert snap.len() == 3 && snap[0].seq == 4093 && snap[2].tick == 4095
+    assert r.dropped_count() == 4093
+    let lines = r.to_jsonl().trim().split("\n")
+    assert lines.len() == 3
+    let doc = std.json.Doc.parse(lines[1])?
+    assert (doc.root().get("seq") ?? doc.root()).as_u64() == .Some(4094)
+    let empty = FlightRecorder.new(0)
+    fill_ring(mut empty)
+    assert empty.snapshot().is_empty() && empty.dropped_count() == 4096
+}
+
+test "suppression survives window rollover until reported" {
+    let r = RateLimiter.new(2, 10)
+    assert r.allow(10) && r.allow(11)
+    assert !r.allow(12) && !r.allow(19)
+    assert r.allow(20) && r.suppressed_count() == 2
+    assert r.take_suppressed() == 2 && r.take_suppressed() == 0
+    assert r.allow(std.i64.MIN) && r.allow(std.i64.MAX)
+}

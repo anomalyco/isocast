@@ -1,0 +1,239 @@
+namespace isocast.cues
+
+pub enum Trigger { AfterMs(u64), AtUnixMs(u64), CountdownEnds { source_id: str } }
+@derive(Copy) pub enum DisplayMode { Blackout, Clear, Live }
+pub enum Action {
+    SwitchScene { scene: str, canvas: str }, Take { canvas: str },
+    StartRecord, StopRecord, SplitRecord, PauseRecord, ResumeRecord, StartStream, StopStream,
+    Marker { label: str }, Cover { on: bool, reason: str }, SetMute { source: str, muted: bool },
+    SetDisplayMode { output_id: str, mode: DisplayMode }, SetData { key: str, value_json: str }
+}
+pub struct Cue { pub id: str, pub trigger: Trigger, pub action: Action }
+pub struct WaitingCue {
+    pub cue: Cue, pub by: str, pub deadline_ms: Option<u64> = .None,
+    pub remaining_ms: Option<u64> = .None, priv released_ms: Option<u64> = .None
+}
+pub struct FiredCue { pub id: str, pub action: Action, pub by: str, pub fired_ms: u64, pub late_ms: u64 }
+pub enum Outcome { Fired, Succeeded, Failed(str), Cancelled, Replaced, Missed }
+pub struct FinishedCue { pub id: str, pub outcome: Outcome }
+@derive(Copy) pub enum SetMode { Append, Replace }
+pub enum Cancel { Id(str), All }
+pub struct CueQueue {
+    priv waiting: Vec<WaitingCue> = [], priv finished: Vec<FinishedCue> = [],
+    priv clocks: Option<(u64, u64)> = .None, priv held_since: Option<u64> = .None, priv operator: str = ""
+}
+pub fn CueQueue.new() -> CueQueue { CueQueue {} }
+pub fn CueQueue.list(q: CueQueue) -> [WaitingCue] { q.waiting.view_of() }
+pub fn CueQueue.recent(q: CueQueue) -> [FinishedCue] { q.finished.view_of() }
+pub fn CueQueue.held_since_ms(q: CueQueue) -> Option<u64> { q.held_since }
+pub fn CueQueue.hold_by(q: CueQueue) -> view str { q.operator }
+
+priv fn finish(mut q: CueQueue, id: str, move outcome: Outcome) {
+    if q.finished.len() == 64 { let _ = q.finished.try_remove(0) }
+    q.finished.push(FinishedCue { id: id.clone(), outcome })
+}
+/// Accept only the first completion of a dispatched cue.
+pub fn CueQueue.record_outcome(mut q: CueQueue, id: str, move outcome: Outcome) -> bool {
+    if !(outcome is .Succeeded | .Failed(_)) { return false }
+    for f in mut q.finished {
+        if f.id == id && f.outcome is .Fired { f.outcome = move outcome; return true }
+    }
+    false
+}
+priv fn remove_matching(mut q: CueQueue, which: Cancel, replacement: bool) -> u64 {
+    let before = q.waiting.len()
+    let i = 0u64
+    while i < q.waiting.len() {
+        if which is .Id(id) { if q.waiting[i].cue.id != id { i += 1; continue } }
+        if q.waiting.try_remove(i) is .Some(w) {
+            finish(mut q, w.cue.id, if replacement { .Replaced } else { .Cancelled })
+        }
+    }
+    before - q.waiting.len()
+}
+pub fn CueQueue.cancel(mut q: CueQueue, which: Cancel) -> u64 { remove_matching(mut q, which, false) }
+
+/// Validate the whole batch before changing the queue, including on replacement.
+pub fn CueQueue.set(mut q: CueQueue, cues: [Cue], replace: SetMode, dry_run: bool, by: str, now_ms: u64) fails { Error } {
+    let room = if replace is .Replace { 64u64 } else { 64 - q.waiting.len() }
+    if cues.len() > room { fail .Full }
+    for i in 0..cues.len() {
+        let c = cues[i]
+        if c.id.len() == 0 || c.id.len() > 256 { fail .InvalidId }
+        for j in 0..i { if cues[j].id == c.id { fail .DuplicateId } }
+        for f in q.finished { if f.id == c.id && f.outcome is .Fired { fail .DuplicateId } }
+        if replace is .Append { for w in q.waiting { if w.cue.id == c.id { fail .DuplicateId } } }
+        match c.trigger {
+            .AfterMs(delay) => { if delay > std.u64.MAX - now_ms { fail .TimeOverflow } },
+            .AtUnixMs(_) => (),
+            .CountdownEnds { source_id } => { if source_id.len() == 0 { fail .InvalidTrigger } }
+        }
+        if c.action is .SetData { key, value_json } { let _ = validated(key, value_json)? }
+    }
+    if dry_run { return }
+    if replace is .Replace { let _ = remove_matching(mut q, .All, true) }
+    for c in cues {
+        let w = WaitingCue { cue: c.clone(), by: by.clone() }
+        if c.trigger is .AfterMs(delay) {
+            if q.held_since is .Some(_) { w.remaining_ms = .Some(delay) }
+            else { w.deadline_ms = .Some(now_ms + delay) }
+        }
+        q.waiting.push(move w)
+    }
+}
+
+/// Only relative delays pause. Absolute times and countdown edges during a hold
+/// are missed, including wall deadlines crossed without a tick until release.
+pub fn CueQueue.hold(mut q: CueQueue, on: bool, by: str, now_ms: u64) {
+    if on == (q.held_since is .Some(_)) { return }
+    q.operator = by.clone()
+    q.held_since = if on { .Some(now_ms) } else { .None }
+    if on {
+        for w in mut q.waiting {
+            if w.deadline_ms is .Some(due) {
+                w.remaining_ms = .Some(due.saturating_sub(now_ms))
+                w.deadline_ms = .None
+            }
+        }
+        return
+    }
+    q.clocks = .None
+    let i = 0u64
+    while i < q.waiting.len() {
+        if q.waiting[i].remaining_ms is .Some(left) {
+            // An unrepresentable deadline must never be rounded down and dispatched early.
+            if left > std.u64.MAX - now_ms {
+                let .Some(w) = q.waiting.try_remove(i) else { break }
+                finish(mut q, w.cue.id, .Missed)
+                continue
+            }
+            q.waiting[i].deadline_ms = .Some(now_ms + left)
+            q.waiting[i].remaining_ms = .None
+        }
+        if q.waiting[i].cue.trigger is .AtUnixMs(_) { q.waiting[i].released_ms = .Some(now_ms) }
+        i += 1
+    }
+}
+/// Monotonic deadline. Zero requests an initial clock sample for wall-time cues.
+pub fn CueQueue.next_deadline_ms(q: CueQueue) -> Option<u64> {
+    if q.held_since is .Some(_) { return .None }
+    let next: Option<u64> = .None
+    for w in q.waiting {
+        let due = match w.cue.trigger {
+            .CountdownEnds { .. } => continue,
+            .AfterMs(_) => w.deadline_ms ?? continue,
+            .AtUnixMs(target) => {
+                let .Some((mono, unix)) = q.clocks else { return .Some(0) }
+                mono.saturating_add(target.saturating_sub(unix))
+            }
+        }
+        next = .Some(std.num.min(next ?? due, due))
+    }
+    next
+}
+priv fn collect(mut q: CueQueue, now: u64, event: Option<view str>, unix: u64) -> Vec<FiredCue> {
+    let out: Vec<FiredCue> = []
+    let i = 0u64
+    while i < q.waiting.len() {
+        let w = q.waiting[i]
+        let missed = q.held_since is .Some(_)
+        let late = match (event, w.cue.trigger) {
+            (.None, .AfterMs(_)) => {
+                let .Some(due) = w.deadline_ms else { i += 1; continue }
+                if due > now { i += 1; continue }
+                now - due
+            },
+            (.None, .AtUnixMs(due)) if due <= unix => {
+                if w.released_ms is .Some(at) { if unix - due > now.saturating_sub(at) { missed = true } }
+                unix - due
+            },
+            (.Some(source), .CountdownEnds { source_id }) if source == source_id => 0u64,
+            _ => { i += 1; continue }
+        }
+        let .Some(ready) = q.waiting.try_remove(i) else { break }
+        if missed { finish(mut q, ready.cue.id, .Missed); continue }
+        finish(mut q, ready.cue.id, .Fired)
+        out.push(FiredCue { id: ready.cue.id, by: ready.by, action: ready.cue.action, fired_ms: now, late_ms: late })
+    }
+    out.sort_by { a, b => b.late_ms.cmp(a.late_ms) }
+    out
+}
+pub fn CueQueue.on_tick(mut q: CueQueue, now_ms: u64, now_unix_ms: u64) -> Vec<FiredCue> {
+    q.clocks = .Some((now_ms, now_unix_ms))
+    let fired = collect(mut q, now_ms, .None, now_unix_ms)
+    // Only the first sample establishes which wall deadlines predated release.
+    for w in mut q.waiting { w.released_ms = .None }
+    fired
+}
+pub fn CueQueue.on_countdown_end(mut q: CueQueue, source_id: str, now_ms: u64) -> Vec<FiredCue> {
+    collect(mut q, now_ms, .Some(source_id), 0)
+}
+
+test "mixed clocks, dispatch order, countdown identity and single completion" {
+    let q = CueQueue.new()
+    q.set([Cue { id: "r", trigger: .AfterMs(50), action: .StartRecord },
+        Cue { id: "a", trigger: .AtUnixMs(1040), action: .Take { canvas: "main" } },
+        Cue { id: "c", trigger: .CountdownEnds { source_id: "timer" },
+            action: .SetDisplayMode { output_id: "wall", mode: .Live } }], .Append, false, "desk", 10)?
+    assert q.next_deadline_ms() == .Some(0) && q.on_tick(10, 1000).len() == 0
+    assert q.next_deadline_ms() == .Some(50)
+    let fired = q.on_tick(60, 1050)
+    assert fired.len() == 2 && fired[0].id == "a" && fired[1].late_ms == 0
+    assert q.next_deadline_ms() == .None && q.on_countdown_end("other", 70).len() == 0
+    assert q.on_countdown_end("timer", 80)[0].id == "c" && q.on_countdown_end("timer", 90).len() == 0
+    assert q.record_outcome("c", .Succeeded) && !q.record_outcome("c", .Failed("again"))
+    assert q.recent()[2].outcome is .Succeeded
+}
+test "hold preserves remaining time and misses stale edges even without ticks" {
+    let q = CueQueue.new()
+    q.set([Cue { id: "rel", trigger: .AfterMs(90), action: .SplitRecord },
+        Cue { id: "wall", trigger: .AtUnixMs(1050), action: .StopStream },
+        Cue { id: "end", trigger: .CountdownEnds { source_id: "x" }, action: .PauseRecord }], .Append, false, "a", 100)?
+    q.hold(true, "b", 130)
+    q.hold(true, "b", 140)
+    assert q.next_deadline_ms() == .None && q.list()[0].remaining_ms == .Some(60)
+    q.set([Cue { id: "new", trigger: .AfterMs(1), action: .ResumeRecord }], .Append, false, "a", 300)?
+    assert q.on_countdown_end("x", 400).len() == 0 && q.recent()[0].outcome is .Missed
+    q.hold(false, "c", 500)
+    assert q.on_tick(500, 1400).len() == 0 && q.recent()[1].outcome is .Missed
+    assert q.on_tick(501, 1401)[0].id == "new" && q.next_deadline_ms() == .Some(560)
+    assert q.on_tick(559, 1459).len() == 0 && q.on_tick(560, 1460)[0].id == "rel"
+}
+test "a held tick misses wall events and cannot consume paused delays" {
+    let q = CueQueue.new()
+    q.set([Cue { id: "r", trigger: .AfterMs(20), action: .StartRecord },
+        Cue { id: "old", trigger: .AtUnixMs(110), action: .StartStream },
+        Cue { id: "future", trigger: .AtUnixMs(220), action: .StopStream }], .Append, false, "a", 0)?
+    q.hold(true, "a", 5)
+    assert q.on_tick(100, 150).len() == 0 && q.list().len() == 2 && q.recent()[0].outcome is .Missed
+    q.hold(false, "b", 120)
+    assert q.on_tick(120, 160).len() == 0
+    assert q.on_tick(121, 250)[0].id == "future" && q.next_deadline_ms() == .Some(135)
+    q.hold(true, "b", 130)
+    q.hold(false, "b", std.u64.MAX)
+    assert q.on_tick(std.u64.MAX, 250).len() == 0 && q.recent()[2].outcome is .Missed
+}
+test "replacement validates data and ids before changing waiting or history" {
+    let q = CueQueue.new()
+    let c = Cue { id: "1", trigger: .AfterMs(20), action: .SetData { key: "text", value_json: "null" } }
+    q.set([c.clone()], .Append, false, "a", 0)?
+    q.set([], .Replace, true, "b", 10)?
+    assert (try q.set([c.clone(), c], .Replace, false, "b", 10)) is .Err(.DuplicateId)
+    let bad = Cue { id: "bad", trigger: .AfterMs(20), action: .SetData { key: "text", value_json: "{" } }
+    assert (try q.set([bad], .Replace, false, "b", 10)) is .Err(.InvalidJson)
+    assert q.recent().len() == 0 && q.on_tick(20, 10)[0].id == "1"
+}
+test "bounded waiting and history, replacement, cancellation, dry runs and atomic refusal" {
+    let q = CueQueue.new()
+    let batch: Vec<Cue> = []
+    for i in 0..64 { batch.push(Cue { id: "$i", trigger: .AfterMs(10), action: .StartStream }) }
+    q.set(batch, .Append, true, "a", 0)?
+    assert q.list().len() == 0
+    q.set(batch, .Append, false, "a", 0)?
+    assert (try q.set(batch, .Append, false, "a", 0)) is .Err(.Full)
+    assert (try q.set(batch, .Replace, true, "a", std.u64.MAX)) is .Err(.TimeOverflow)
+    assert q.cancel(.Id("0")) == 1 && q.list().len() == 63
+    q.set([Cue { id: "new", trigger: .AfterMs(0), action: .StopRecord }], .Replace, false, "b", 0)?
+    assert q.recent().len() == 64 && q.recent()[1].outcome is .Replaced
+    assert q.cancel(.All) == 1 && q.recent().len() == 64 && q.recent()[63].id == "new"
+}

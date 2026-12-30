@@ -1,0 +1,566 @@
+/// Owner-thread packet window. Track zero is video, tracks 1..16 are audio.
+/// Each push transfers one lease; return Release and finish_save tokens on
+/// their allocator's thread. The ring never reads or frees payload memory.
+namespace replay
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidConfig, Empty, InvalidDuration, Overflow }
+
+@derive(Copy)
+pub struct Config {
+    pub max_duration_ticks: i64, pub max_bytes: u64, pub max_packets: u64,
+    pub max_gops: u64, pub spill_threshold_bytes: Option<u64>,
+}
+
+@derive(Copy)
+pub enum Action {
+    Release(frame.Token),
+    Spill { token: frame.Token, slot: u64, len: u64 },
+    EvictedGop { start_pts: i64, end_pts: i64, bytes: u64 },
+}
+
+/// Video in decode order, then audio grouped by track. A Config precedes
+/// the first sample needing it and each change. Negative decode/preroll
+/// times are intentional. Trim edit_skip_ticks from the common origin.
+pub struct SavePlan {
+    priv _owner: std.Pinned,
+    pub save_id: u64, pub start_pts: i64, pub end_pts: i64,
+    pub edit_skip_ticks: i64, pub packets: Vec<frame.PacketDesc>,
+}
+
+priv struct Lease {
+    priv packet: frame.PacketDesc, priv refs: u64, priv pins: u64, priv spilled: bool,
+}
+
+@derive(Copy)
+priv struct Sample { priv id: u64, priv pts: i64, priv header: Option<u64>, priv epoch: u64 }
+
+priv struct Gop {
+    priv start: i64, priv end: i64, priv epoch: u64, priv video: Vec<Sample>,
+}
+
+priv struct Pin { priv epoch: u64, priv ids: Vec<u64> }
+
+pub struct Ring {
+    priv _owner: std.Pinned, priv config: Config, priv gate: frame.Epoch, priv lead: i64,
+    priv video: std.VecDeque<Gop>, priv audio: Vec<std.VecDeque<Sample>>,
+    priv headers: Vec<Option<u64>>, priv leases: Map<u64, Lease>, priv saves: Map<u64, Pin>,
+    priv serial: u64, priv save_serial: u64, priv bytes: u64, priv count: u64, priv resident: u64,
+}
+
+pub fn Ring.new(config: Config) -> Ring fails { Error } {
+    if config.max_duration_ticks <= 0 || config.max_bytes == 0 ||
+       config.max_packets == 0 || config.max_gops == 0 { fail .InvalidConfig }
+    let audio: Vec<std.VecDeque<Sample>> = []
+    for _ in 0u64..16 { audio.push(std.VecDeque.new<Sample>()) }
+    Ring { _owner: std.Pinned {}, config, gate: frame.Epoch.new(0), lead: 0,
+           video: std.VecDeque.new<Gop>(), audio: move audio, headers: Vec.filled<Option<u64>>(17, .None),
+           leases: Map.new<u64, Lease>(), saves: Map.new<u64, Pin>(),
+           serial: 0, save_serial: 0, bytes: 0, count: 0, resident: 0 }
+}
+
+/// For example, 2112 samples at 48000 Hz. Round up to retain a full lead-in.
+pub fn Ring.with_priming(config: Config, samples: u32, rate: mediatime.Rate) -> Ring fails { Error } {
+    let r = Ring.new(config)?
+    let clock = mediatime.SlotClock { origin: 0, rate }
+    r.lead = clock.tick(samples.to_i64(), .Ceil) catch { _ => fail .Overflow }
+    r
+}
+
+/// Active budget includes headers once, even when multiple GOPs share them.
+/// Live tokens also include leases held solely by pending saves.
+pub fn Ring.bytes_used(r: Ring) -> u64 { r.bytes }
+pub fn Ring.packets_used(r: Ring) -> u64 { r.count }
+pub fn Ring.gop_count(r: Ring) -> u64 { r.video.len() }
+pub fn Ring.pinned_saves(r: Ring) -> u64 { r.saves.len() }
+pub fn Ring.live_tokens(r: Ring) -> u64 { r.leases.len() }
+pub fn Ring.duration_ticks(r: Ring) -> i64 {
+    let .Some(first) = r.video.front() else { return 0 }
+    let .Some(last) = r.video.back() else { return 0 }
+    last.end.saturating_sub(first.start)
+}
+
+pub fn Ring.head(r: Ring) -> Option<frame.PacketDesc> {
+    let g = r.video.front()?
+    let s = g.video.get_view(0)?
+    let l = r.leases.get_view(s.id)?
+    .Some(l.packet)
+}
+
+priv fn release(mut r: Ring, id: u64, mut out: Vec<Action>) {
+    let .Some(l) = r.leases.get_cloned(id) else { return }
+    l.refs -= 1
+    if l.refs == 0 {
+        r.bytes -= l.packet.len
+        r.count -= 1
+        if !l.spilled { r.resident -= l.packet.len }
+        if l.pins == 0 {
+            let _ = r.leases.remove(id)
+            out.push(.Release(l.packet.token))
+            return
+        }
+    }
+    r.leases.insert(id, move l)
+}
+
+priv fn discard(mut r: Ring, s: Sample, mut out: Vec<Action>) {
+    release(mut r, s.id, mut out)
+    if s.header is .Some(h) { release(mut r, h, mut out) }
+}
+
+priv fn forget_header(mut r: Ring, track: u64, mut out: Vec<Action>) {
+    if r.headers[track] is .Some(h) {
+        r.headers[track] = .None
+        release(mut r, h, mut out)
+    }
+}
+
+priv fn align_audio(mut r: Ring, start: i64, mut out: Vec<Action>) {
+    let from = start.saturating_sub(r.lead)
+    for i in 0..r.audio.len() {
+        while r.audio[i].front() is .Some(a) {
+            if a.pts >= from { break }
+            if r.audio[i].pop_front() is .Some(s) { discard(mut r, s, mut out) }
+        }
+    }
+}
+
+priv fn evict(mut r: Ring, mut out: Vec<Action>) {
+    let .Some(g) = r.video.pop_front() else { return }
+    let before = r.bytes
+    for s in g.video { discard(mut r, s, mut out) }
+    if r.video.front() is .Some(head) {
+        let start = head.start
+        align_audio(mut r, start, mut out)
+    }
+    out.push(.EvictedGop { start_pts: g.start, end_pts: g.end, bytes: before - r.bytes })
+}
+
+/// Drain on shutdown. Outstanding plans still own their pins.
+pub fn Ring.clear(mut r: Ring) -> Vec<Action> {
+    let out: Vec<Action> = []
+    while !r.video.is_empty() { evict(mut r, mut out) }
+    for i in 0..r.audio.len() {
+        while r.audio[i].pop_front() is .Some(s) { discard(mut r, s, mut out) }
+    }
+    for i in 0..r.headers.len() { forget_header(mut r, i, mut out) }
+    out
+}
+
+priv fn over_duration(r: Ring) -> bool {
+    let .Some(first) = r.video.front() else { return false }
+    let .Some(last) = r.video.back() else { return false }
+    last.end > first.start.saturating_add(r.config.max_duration_ticks)
+}
+
+priv fn trim(mut r: Ring, mut out: Vec<Action>) {
+    let c = r.config
+    while r.video.len() > 1 && (r.bytes > c.max_bytes || r.count > c.max_packets ||
+          r.video.len() > c.max_gops || over_duration(r)) {
+        evict(mut r, mut out)
+    }
+    if r.bytes > c.max_bytes || r.count > c.max_packets {
+        out.append_move(r.clear())
+    }
+}
+
+priv fn invalid(r: Ring, p: frame.PacketDesc) -> bool {
+    if p.track > 16 || p.epoch < r.gate.minimum() || p.kind is .Eos { return true }
+    if p.kind is .Config { return false }
+    if p.duration < 0 || p.pts > std.i64.MAX - p.duration { return true }
+    if p.track == 0 {
+        let .Some(last) = r.video.back() else { return !(p.kind is .Key) }
+        if p.kind is .Key { return p.pts < last.end }
+        return p.pts < last.start || p.pts + p.duration > last.start.saturating_add(std.i64.MAX)
+    }
+    if r.video.front() is .Some(g) { return p.pts < g.start.saturating_sub(r.lead) }
+    false
+}
+
+priv fn audio_insert(mut q: std.VecDeque<Sample>, s: Sample) {
+    let tail: Vec<Sample> = []
+    while q.back() is .Some(last) {
+        if last.pts <= s.pts { break }
+        if q.pop_back() is .Some(item) { tail.push(item) }
+    }
+    q.push_back(s)
+    while !tail.is_empty() { q.push_back(tail.pop() ?? s) }
+}
+
+priv fn enqueue(mut r: Ring, p: frame.PacketDesc, id: u64) {
+    let track = p.track.to_u64()
+    if p.kind is .Config { r.headers[track] = .Some(id); return }
+    let header = r.headers[track]
+    // A staged video header takes effect on the next key, never mid-GOP.
+    if track == 0 && !(p.kind is .Key) {
+        if r.video.back() is .Some(g) { header = g.video[0].header }
+    }
+    let epoch = p.epoch
+    if header is .Some(h) {
+        if r.leases.get_cloned(h) is .Some(l) {
+            epoch = std.num.min(epoch, l.packet.epoch)
+            r.leases.insert(h, Lease { refs: l.refs + 1, ..l })
+        }
+    }
+    let s = Sample { id, pts: p.pts, header, epoch }
+    if track > 0 {
+        audio_insert(mut r.audio[track - 1], s)
+    } else if p.kind is .Key {
+        r.video.push_back(Gop { start: p.pts, end: p.pts + p.duration, epoch, video: [s] })
+    } else {
+        let .Some(g) = r.video.pop_back() else { return }
+        g.end = std.num.max(g.end, p.pts + p.duration)
+        g.epoch = std.num.min(g.epoch, epoch)
+        g.video.push(s)
+        r.video.push_back(move g)
+    }
+}
+
+/// Spill requests keep the original lease alive. The owner associates the
+/// token with the indicated backing slot until the corresponding release.
+pub fn Ring.push(mut r: Ring, p: frame.PacketDesc) -> Vec<Action> {
+    if invalid(r, p) || r.serial == std.u64.MAX { return [.Release(p.token)] }
+    let out: Vec<Action> = []
+    if p.kind is .Config { forget_header(mut r, p.track.to_u64(), mut out) }
+    // Avoid even a transient overflowing total. A new key can replace
+    // the last GOP, but must never silently lose its sequence header.
+    while r.bytes > std.u64.MAX - p.len && r.video.len() > 1 { evict(mut r, mut out) }
+    if p.track == 0 && p.kind is .Key {
+        if r.bytes > std.u64.MAX - p.len { evict(mut r, mut out) }
+        if r.video.is_empty() { align_audio(mut r, p.pts, mut out) }
+    }
+    if r.bytes > std.u64.MAX - p.len {
+        out.append_move(r.clear())
+        out.push(.Release(p.token))
+        return out
+    }
+    r.serial += 1
+    let id = r.serial
+    let spilled = r.resident + p.len > (r.config.spill_threshold_bytes ?? std.u64.MAX)
+    r.leases.insert(id, Lease { packet: p, refs: 1, pins: 0, spilled })
+    r.bytes += p.len
+    r.count += 1
+    if !spilled { r.resident += p.len }
+    enqueue(mut r, p, id)
+    trim(mut r, mut out)
+    if spilled && r.leases.contains(id) {
+        out.push(.Spill { token: p.token, slot: id, len: p.len })
+    }
+    out
+}
+
+/// Publish only after this returns false on the owner thread. A forgotten,
+/// finished or pre-barrier save is never safe to publish.
+pub fn Ring.tainted(r: Ring, save_id: u64) -> bool {
+    let .Some(pin) = r.saves.get_view(save_id) else { return true }
+    pin.epoch < r.gate.minimum()
+}
+
+pub fn SavePlan.tainted(plan: SavePlan, r: Ring) -> bool { r.tainted(plan.save_id) }
+
+/// Discard through the last affected GOP, including a mixed-epoch GOP.
+/// A sample inherits the epoch of its decoder configuration.
+pub fn Ring.set_min_epoch(mut r: Ring, epoch: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if !r.gate.advance(epoch) { return out }
+    let drop_count = 0u64
+    for i in 0..r.video.len() {
+        if r.video.get(i) is .Some(g) {
+            if g.epoch < epoch { drop_count = i + 1 }
+        }
+    }
+    for _ in 0..drop_count { evict(mut r, mut out) }
+    for i in 0..r.audio.len() {
+        let n = r.audio[i].len()
+        for _ in 0..n {
+            if r.audio[i].pop_front() is .Some(s) {
+                if s.epoch < epoch { discard(mut r, s, mut out) }
+                else { r.audio[i].push_back(s) }
+            }
+        }
+    }
+    for i in 0..r.headers.len() {
+        if r.headers[i] is .Some(h) {
+            if r.leases.get_view(h) is .Some(l) {
+                if l.packet.epoch < epoch { forget_header(mut r, i, mut out) }
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_sample(r: Ring, s: Sample, mut prev: Option<u64>, mut pin: Pin, mut plan: SavePlan)
+    fails { Error } {
+    let .Some(l) = r.leases.get_view(s.id) else { fail .Empty }
+    let p = l.packet
+    let pts = p.pts.checked_sub(plan.start_pts) catch { _ => fail .Overflow }
+    let dts = p.dts.checked_sub(plan.start_pts) catch { _ => fail .Overflow }
+    if s.header != prev {
+        if s.header is .Some(h) {
+            let .Some(c) = r.leases.get_view(h) else { fail .Empty }
+            plan.packets.push(frame.PacketDesc { pts, dts, duration: 0, ..c.packet })
+            pin.ids.push(h)
+        }
+        prev = s.header
+    }
+    plan.packets.push(frame.PacketDesc { pts, dts, ..p })
+    pin.ids.push(s.id)
+    pin.epoch = std.num.min(pin.epoch, s.epoch)
+}
+
+/// Snap to the last key at or before the requested start. Commit the
+/// pins only after every time conversion has succeeded.
+pub fn Ring.snapshot(mut r: Ring, last_ticks: Option<i64>) -> SavePlan fails { Error } {
+    let .Some(last) = r.video.back() else { fail .Empty }
+    let end = last.end
+    let want = last_ticks ?? std.i64.MAX
+    if want <= 0 { fail .InvalidDuration }
+    if r.save_serial == std.u64.MAX { fail .Overflow }
+    let target = end.saturating_sub(want)
+    let first = 0u64
+    for i in 0..r.video.len() {
+        if r.video.get(i) is .Some(g) {
+            if g.start > target { break }
+            first = i
+        }
+    }
+    let .Some(head) = r.video.get(first) else { fail .Empty }
+    let start = head.start
+    let span = end.checked_sub(start) catch { _ => fail .Overflow }
+    let plan = SavePlan { _owner: std.Pinned {}, save_id: r.save_serial + 1, start_pts: start, end_pts: end,
+                          edit_skip_ticks: std.num.max(0i64, span - want), packets: [] }
+    let pin = Pin { epoch: std.u64.MAX, ids: [] }
+    let prev: Option<u64> = .None
+    for i in first..r.video.len() {
+        if r.video.get(i) is .Some(g) {
+            for s in g.video { collect_sample(r, s, mut prev, mut pin, mut plan)? }
+        }
+    }
+    for q in r.audio {
+        prev = .None
+        for i in 0..q.len() {
+            if q.get(i) is .Some(s) {
+                if s.pts >= end { break }
+                if s.pts >= start.saturating_sub(r.lead) { collect_sample(r, s, mut prev, mut pin, mut plan)? }
+            }
+        }
+    }
+    for id in pin.ids {
+        if r.leases.get_cloned(id) is .Some(l) {
+            r.leases.insert(id, Lease { pins: l.pins + 1, ..l })
+        }
+    }
+    r.save_serial = plan.save_id
+    r.saves.insert(plan.save_id, move pin)
+    plan
+}
+
+/// Idempotent. Only the last save to unpin an evicted packet releases it.
+pub fn Ring.finish_save(mut r: Ring, save_id: u64) -> Vec<frame.Token> {
+    let out: Vec<frame.Token> = []
+    let .Some(pin) = r.saves.remove(save_id) else { return out }
+    for id in pin.ids {
+        if r.leases.get_cloned(id) is .Some(l) {
+            if l.pins == 1 && l.refs == 0 {
+                let _ = r.leases.remove(id)
+                out.push(l.packet.token)
+            } else {
+                r.leases.insert(id, Lease { pins: l.pins - 1, ..l })
+            }
+        }
+    }
+    out
+}
+
+priv fn budget() -> Config {
+    Config { max_duration_ticks: mediatime.TICKS_PER_SEC.to_i64(), max_bytes: 5000,
+             max_packets: 500, max_gops: 32, spill_threshold_bytes: .None }
+}
+
+priv fn packet(id: u64, kind: frame.PacketDesc.Kind, pts: i64) -> frame.PacketDesc {
+    frame.PacketDesc { token: frame.Token.from_bits(id), len: 10, pts, dts: pts,
+                       duration: 10, epoch: 1, kind, track: 0 }
+}
+
+priv fn returned(actions: Vec<Action>) -> u64 {
+    let n = 0u64
+    for a in actions { if a is .Release(_) { n += 1 } }
+    n
+}
+
+test "10000 transfers return each token exactly once across eviction and drain" {
+    let r = Ring.new(Config { max_bytes: 790, max_gops: 4, ..budget() })?
+    let seen = Vec.filled(10000, false)
+    for i in 0u64..10001 {
+        let actions = if i == 10000 { r.clear() } else {
+            let kind: frame.PacketDesc.Kind = if i % 25 == 0 { .Key } else { .Inter }
+            r.push(packet(i, kind, i.to_i64() * 10))
+        }
+        for a in actions {
+            if a is .Release(t) {
+                assert t.bits() < seen.len() && !seen[t.bits()]
+                seen[t.bits()] = true
+            }
+        }
+        assert r.bytes_used() <= 790 && r.gop_count() <= 4
+    }
+    for done in seen { assert done }
+    assert r.live_tokens() == 0 && r.packets_used() == 0 && r.bytes_used() == 0
+}
+
+test "duration, bytes, count and GOP limits preserve a whole window or wait for a key" {
+    let configs = [Config { max_duration_ticks: 20, ..budget() }, Config { max_bytes: 20, ..budget() },
+                   Config { max_packets: 2, ..budget() }, Config { max_gops: 1, ..budget() }]
+    for c in configs {
+        let r = Ring.new(c)?
+        assert returned(r.push(packet(1, .Inter, 0))) == 1
+        assert r.push(packet(2, .Key, 0)).is_empty()
+        assert r.push(packet(3, .Inter, 10)).is_empty()
+        let actions = r.push(packet(4, .Key, 20))
+        assert returned(actions) == 2 && r.duration_ticks() == 10
+        assert actions[2] is .EvictedGop { start_pts: 0, end_pts: 20, bytes: 20 }
+        assert r.gop_count() == 1 && r.head() == .Some(packet(4, .Key, 20))
+        let _ = r.push(packet(5, .Inter, 30))
+        let dropped = r.push(packet(6, .Inter, 40))
+        if c.max_packets == 2 || c.max_bytes == 20 {
+            assert returned(dropped) == 3 && r.head().is_none()
+            assert returned(r.push(packet(7, .Disposable, 50))) == 1
+            assert r.live_tokens() == 0 && (try r.snapshot(.None)).is_err()
+        } else { assert r.duration_ticks() == 30 && dropped.is_empty() }
+    }
+}
+
+test "two saves pin decoder rotations and spilled samples until the final return" {
+    let r = Ring.new(Config { max_gops: 2, spill_threshold_bytes: .Some(10), ..budget() })?
+    let _ = r.push(packet(1, .Config, 0))
+    let spill = r.push(packet(2, .Key, 0))
+    assert spill[0] is .Spill { slot: 2, len: 10, .. }
+    let _ = r.push(packet(3, .Config, 10))
+    let _ = r.push(packet(4, .Inter, 10))
+    let _ = r.push(packet(5, .Key, 20))
+    let a = r.snapshot(.None)?
+    let b = r.snapshot(.None)?
+    assert a.packets.len() == 5 && r.pinned_saves() == 2
+    assert a.packets[0].token.bits() == 1 && a.packets[1].kind is .Key
+    assert a.packets[2].token.bits() == 4 && a.packets[3].token.bits() == 3
+    assert a.packets[4].kind is .Key
+    assert returned(r.push(packet(6, .Key, 30))) == 0
+    assert returned(r.push(packet(7, .Key, 40))) == 0
+    assert r.bytes_used() == 30 && r.live_tokens() == 7
+    assert r.finish_save(b.save_id).is_empty()
+    assert r.finish_save(a.save_id).len() == 4
+    assert r.finish_save(a.save_id).is_empty() && r.pinned_saves() == 0
+    assert returned(r.clear()) == 3 && r.live_tokens() == 0
+}
+
+test "epoch barrier cancels a save even after eviction and revokes stale headers" {
+    let r = Ring.new(Config { max_gops: 1, ..budget() })?
+    let _ = r.push(packet(1, .Config, 0))
+    let _ = r.push(packet(2, .Key, 0))
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(3, .Inter, 0) })
+    let a = r.snapshot(.None)?
+    assert !a.tainted(r)
+    let _ = r.push(packet(4, .Key, 10))
+    assert returned(r.set_min_epoch(2)) == 1
+    assert a.tainted(r) && r.live_tokens() == 3 && r.packets_used() == 0
+    assert returned(r.push(packet(5, .Key, 20))) == 1 && r.set_min_epoch(1).is_empty()
+    assert returned(r.push(frame.PacketDesc { epoch: 2, ..packet(6, .Inter, 30) })) == 1
+    let _ = r.push(frame.PacketDesc { epoch: 2, ..packet(7, .Key, 40) })
+    let b = r.snapshot(.None)?
+    assert !b.tainted(r) && b.packets.len() == 1 && b.packets[0].epoch == 2
+    assert r.finish_save(a.save_id).len() == 3 && r.finish_save(b.save_id).is_empty()
+    assert returned(r.clear()) == 1
+}
+
+test "audio priming across all 16 tracks, exact boundary, B pictures and edit overhang" {
+    let r = Ring.with_priming(budget(), 2112, mediatime.Rate.new(48000, 1)?)?
+    let lead = (mediatime.TICKS_PER_SEC * 2112 / 48000).to_i64()
+    for track in 1u32..17 {
+        let id = track.to_u64() * 10
+        let _ = r.push(frame.PacketDesc { track, ..packet(id, .Config, 0) })
+        let _ = r.push(frame.PacketDesc { track, ..packet(id + 1, .Inter, 99 - lead) })
+        let _ = r.push(frame.PacketDesc { track, ..packet(id + 2, .Inter, 100 - lead) })
+    }
+    assert returned(r.push(packet(200, .Key, 0))) == 0
+    let _ = r.push(frame.PacketDesc { dts: 90, ..packet(201, .Key, 100) })
+    let _ = r.push(frame.PacketDesc { dts: 100, ..packet(202, .Inter, 120) })
+    let _ = r.push(frame.PacketDesc { dts: 110, ..packet(203, .Disposable, 110) })
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(204, .Inter, 130) })
+    let p = r.snapshot(.Some(13))?
+    assert p.start_pts == 100 && p.end_pts == 130 && p.edit_skip_ticks == 17
+    assert p.packets[0].pts == 0 && p.packets[0].dts == -10
+    assert p.packets[1].pts == 20 && p.packets[1].dts == 0 && p.packets[2].pts == 10
+    assert p.packets.len() == 35
+    for i in 0u64..16 {
+        assert p.packets[3 + i * 2].kind is .Config
+        let a = p.packets[4 + i * 2]
+        assert a.pts == -lead && a.track.to_u64() == i + 1
+    }
+    assert r.finish_save(p.save_id).is_empty()
+    assert returned(r.clear()) == 53
+}
+
+test "lease conservation and key head" (seed: u64, mut tape: std.Tape) {
+    let r = Ring.new(Config { max_bytes: 10 + tape.pick(160), max_packets: 1 + tape.pick(24),
+                              max_gops: 1 + seed % 4, max_duration_ticks: 60, ..budget() })?
+    let released = 0u64
+    let saves: Vec<u64> = []
+    let epoch = 1u64
+    for i in 0u64..48 {
+        let kind: frame.PacketDesc.Kind = match tape.pick(6) {
+            0 => .Config, 1 | 2 => .Key, 3 => .Disposable, _ => .Inter,
+        }
+        let track = if tape.pick(3) == 0 { 1u32 } else { 0u32 }
+        let pkt = frame.PacketDesc { epoch, track, len: 1 + tape.pick(16), ..packet(i, kind, i.to_i64() * 10) }
+        released += returned(r.push(pkt))
+        if tape.pick(6) == 0 && r.gop_count() != 0 { saves.push(r.snapshot(.None)?.save_id) }
+        if tape.pick(7) == 0 { epoch += 1; released += returned(r.set_min_epoch(epoch)) }
+        if tape.pick(4) == 0 && !saves.is_empty() { released += r.finish_save(saves.pop()?).len() }
+        assert released <= i + 1 && r.live_tokens() == i + 1 - released
+        assert r.pinned_saves() == saves.len() && r.bytes_used() <= r.config.max_bytes
+        if r.head() is .Some(p) { assert p.kind is .Key && p.epoch >= epoch }
+        else { assert r.gop_count() == 0 }
+    }
+    released += returned(r.clear())
+    for id in saves { released += r.finish_save(id).len() }
+    assert released == 48 && r.live_tokens() == 0
+}
+
+test "a giant key, timestamp overflow and failed snapshots never strand a pin" {
+    let r = Ring.new(budget())?
+    let _ = r.push(packet(1, .Config, 0))
+    let _ = r.push(packet(2, .Key, 0))
+    assert returned(r.push(frame.PacketDesc { len: std.u64.MAX, ..packet(3, .Key, 10) })) == 3
+    assert r.live_tokens() == 0 && r.gop_count() == 0
+    assert returned(r.push(packet(4, .Key, std.i64.MAX))) == 1
+    let _ = r.push(frame.PacketDesc { dts: std.i64.MIN, ..packet(5, .Key, 1) })
+    assert (try r.snapshot(.None)).is_err() && r.pinned_saves() == 0
+    assert returned(r.clear()) == 1
+}
+
+test "audio eviction releases stale packets, retaining the exact head and each needed header" {
+    let r = Ring.new(Config { max_gops: 1, ..budget() })?
+    let _ = r.push(packet(0, .Key, 0))
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(1, .Config, 0) })
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(2, .Inter, 10) })
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(3, .Inter, 9) })
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(4, .Config, 11) })
+    let _ = r.push(frame.PacketDesc { track: 1, ..packet(5, .Inter, 12) })
+    assert returned(r.push(packet(6, .Key, 10))) == 2
+    assert r.bytes_used() == 50 && r.packets_used() == 5
+    let p = r.snapshot(.None)?
+    assert p.packets.len() == 5 && p.packets[1].token.bits() == 1 && p.packets[3].token.bits() == 4
+    assert p.packets[2].pts == 0 && p.packets[4].pts == 2
+    assert returned(r.set_min_epoch(2)) == 0 && p.tainted(r)
+    assert r.finish_save(p.save_id).len() == 5 && r.live_tokens() == 0
+}
+
+test "extreme timestamps and byte totals evict before arithmetic can wrap" {
+    let r = Ring.new(Config { max_bytes: std.u64.MAX, max_duration_ticks: std.i64.MAX, ..budget() })?
+    let _ = r.push(packet(1, .Key, std.i64.MIN))
+    assert returned(r.push(packet(2, .Inter, 0))) == 1 && r.duration_ticks() == 10
+    assert returned(r.push(packet(3, .Key, 1))) == 1 && r.duration_ticks() == 10
+    assert returned(r.push(frame.PacketDesc { len: std.u64.MAX, ..packet(4, .Key, 11) })) == 1
+    assert r.bytes_used() == std.u64.MAX && r.live_tokens() == 1
+    assert returned(r.push(packet(5, .Inter, 21))) == 2 && r.bytes_used() == 0
+}

@@ -19,8 +19,8 @@ case "$OS" in
   *) BLOOD="${BLOOD:-$BLOOD_DIR/../scripts/b}" ;;
 esac
 
-VALID_NAMES="pkg sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
-DEFAULT_TRACKS="pkg sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
+VALID_NAMES="pkg isocastd sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
+DEFAULT_TRACKS="pkg isocastd sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
 
 usage() {
   cat <<'EOF'
@@ -36,7 +36,7 @@ Options:
   --check          Run lint/dead-code checks, mcp/gen_openrpc.py --check, and
                    SHA-256 checks on already-staged upstream pkg/ directories.
   --only NAME      Run one track (repeatable). Valid names:
-                   pkg, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins,
+                   pkg, isocastd, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins,
                    deck (plugins/deck), gain-wasm (plugins/gain-wasm),
                    projector, take-qa, verify.
   --with-verify    Fetch blood/verify/pkg/verify if not already staged.
@@ -70,7 +70,7 @@ add_track() {
 
 select_track() {
   case "$1" in
-    pkg|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
+    pkg|isocastd|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
     deck|plugins/deck) add_track deck ;;
     gain-wasm|plugins/gain-wasm) add_track gain-wasm ;;
     plugins) add_track deck; add_track gain-wasm ;;
@@ -177,6 +177,15 @@ verify_darwin_bin() {
     echo "error: $(basename "$bin"): unexpectedly links Metal.framework" >&2
     exit 1
   fi
+  if [ "$kind" = "headless" ]; then
+    if printf '%s\n' "$dylibs" | grep -qE '(AppKit|WebKit)\.framework'; then
+      echo "error: $(basename "$bin"): unexpectedly links AppKit or WebKit" >&2
+      exit 1
+    fi
+    case "$(nm -u "$bin")" in
+      *___getdirentries64*) die "$(basename "$bin"): imports private __getdirentries64" ;;
+    esac
+  fi
 }
 
 finalize_bin() {
@@ -271,15 +280,27 @@ run_track() {
       # Drop platform-specific leaf packages that cannot link on this host.
       if [ "$IS_WIN" -eq 1 ]; then
         rm -rf "$stage/mediaio/posix" "$stage/ipc/unix" "$stage/reactor/posix"
+      else
+        rm -rf "$stage/mediaio/win" "$stage/ipc/winpipe" "$stage/reactor/iocp"
+      fi
+      if [ "$OS" != "Linux" ]; then
+        rm -rf "$stage/frame/dmabuf" "$stage/codec/nvenc" "$stage/codec/vaapi"
       fi
       if [ "$OS" != "Darwin" ]; then
         rm -rf "$stage/frame/iosurface" "$stage/compositor/metal" \
           "$stage/audiograph/coreaudio" "$stage/codec/vt" \
           "$stage/codec/audiotoolbox" "$stage/capture/sck" \
-          "$stage/capture/avf" "$stage/display/calayer"
+          "$stage/capture/avf" "$stage/display/calayer" \
+          "$stage/typeset/coretext"
       fi
       (
         cd "$stage"
+        # reactor.posix's 128-client test opens >256 descriptors (macOS default soft limit).
+        ulimit -n 4096 2>/dev/null || true
+        if [ "$OS" = "Darwin" ] && [ -x "$stage/compositor/metal/build-shaders.sh" ] && xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+          "$stage/compositor/metal/build-shaders.sh" "$SCRATCH/compositor.metallib"
+          export BLOOD_COMPOSITOR_METALLIB="$SCRATCH/compositor.metallib"
+        fi
         "$BLOOD" --all-errors load .
         "$BLOOD" --all-errors check .
         if [ "$DO_CHECK" -eq 1 ]; then "$BLOOD" lint .; fi
@@ -288,6 +309,47 @@ run_track() {
         fi
       )
       note_ran pkg
+      ;;
+    isocastd)
+      if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
+        note_skip isocastd "macOS arm64 only (Linux/Windows daemon wiring pending)"
+        return 0
+      fi
+      echo "==> [isocastd]"
+      dir="$SCRATCH/isocastd-ws"
+      rm -rf "$dir"
+      mkdir -p "$dir/apps"
+      cp -R "$BLOOD_DIR/pkg" "$dir/pkg"
+      rm -f "$dir/pkg/workspace.blood"
+      rm -rf "$dir/pkg/mediaio/win" "$dir/pkg/ipc/winpipe" "$dir/pkg/reactor/iocp" \
+        "$dir/pkg/frame/dmabuf" "$dir/pkg/codec/nvenc" "$dir/pkg/codec/vaapi"
+      cp -R "$BLOOD_DIR/apps/isocastd" "$dir/apps/isocastd"
+      printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"
+      if [ -f "$BLOOD_DIR/apps/isocastd/package.lock" ]; then
+        cp "$BLOOD_DIR/apps/isocastd/package.lock" "$dir/package.lock"
+      fi
+      stage="$(stage_dir isocastd "$BLOOD_DIR/apps/isocastd/out")"
+      (
+        cd "$dir"
+        if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
+          export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC"
+          export BLOOD_PKG_ALLOW_LOCAL=1
+        fi
+        if [ -f package.lock ]; then
+          "$BLOOD" pkg fetch
+        fi
+        OUT_DIR="$stage" "$dir/apps/isocastd/build.sh"
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" --all-errors check isocastd
+          "$BLOOD" lint isocastd
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocastd
+        fi
+      )
+      verify_darwin_bin "$stage/isocastd-blood" headless
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocastd-blood" 0755 "$OUT_DIR"; fi
+      note_ran isocastd
       ;;
     sdk)
       echo "==> [sdk]"

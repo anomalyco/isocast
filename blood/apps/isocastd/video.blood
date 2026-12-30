@@ -1,0 +1,204 @@
+namespace isocastd
+
+priv const PROGRAM: u64 = 1
+priv const STREAM: u64 = 2
+priv const EXTRA: u64 = 3
+priv const MAX_FILES: u64 = 8
+
+priv struct Router {
+    hub: codec.hub.Hub, audio: Set<frame.Token>, disk: bool = false, live: bool = false,
+    iso: bool = false, lost: u64 = 0, forced: u64 = 0,
+}
+
+priv fn recycle(mut route: Router, token: frame.Token, network: bool)
+    needs { codec.audiotoolbox.Sys } {
+    if route.audio.remove(token) { codec.audiotoolbox.release_packet(token) }
+    else if network { let _ = route.hub.ack(STREAM, token) }
+    else if !route.hub.ack(PROGRAM, token) {
+        for sink in EXTRA..EXTRA+MAX_FILES-1 { if route.hub.ack(sink, token) { break } }
+    }
+}
+
+priv fn returns(b: Bridge, mut route: Router) needs { codec.audiotoolbox.Sys } {
+    while b.sent.try_pop() is .Some(t) { recycle(mut route, t, true) }
+    while b.written.try_pop() is .Some(t) { recycle(mut route, t, false) }
+}
+
+priv fn send_packet(b: Bridge, mut route: Router, sink: u64, p: frame.PacketDesc, audio: bool)
+    needs { Native, reactor.Reactor, codec.audiotoolbox.Sys } fails { Fault } {
+    let item = Sample { token: p.token, len: p.len, pts: p.pts, epoch: p.epoch, key: p.kind is .Key,
+        config: p.kind is .Config, audio, output: sink.saturating_sub(STREAM) }
+    if audio { let _ = route.audio.insert(p.token) }
+    if sink == STREAM {
+        if route.live || item.config {
+            if b.wire.try_send(item).is_ok() {
+                reactor.Reactor.signal(b.wake) ?? ()
+                return
+            }
+            if !item.config && !audio { route.hub.drop_slow(STREAM) ?? () }
+            route.lost += 1
+        }
+    } else if (route.disk && (sink < EXTRA || route.iso)) || item.config {
+        let start = Native.mark()
+        let sent = b.disk.try_send(.Data(item)).is_ok()
+        Native.span(6, start)
+        if sent { return }
+        recycle(mut route, p.token, false)
+        fail fault("recording writer queue full")
+    }
+    recycle(mut route, p.token, sink == STREAM)
+}
+
+priv fn dispatch(b: Bridge, mut route: Router)
+    needs { Native, reactor.Reactor, codec.vt.Sys, codec.audiotoolbox.Sys } fails { Fault } {
+    let overflow = false
+    for cmd in route.hub.drain() {
+        match cmd {
+            .Deliver { sink_id, packet } => {
+                // Every drained delivery needs an acknowledgement, even if
+                // an earlier sink in this batch already hit its hard limit.
+                if (try send_packet(b, mut route, sink_id, packet, false)).is_err() { overflow = true }
+            },
+            .ReleasePacket { token } => codec.vt.release_packet(token),
+            .RequestKeyframe { session } => route.forced = session,
+            _ => {},
+        }
+    }
+    if overflow { fail fault("recording writer queue full") }
+}
+
+priv const SURFACES: u64 = 5
+
+@derive(Copy)
+priv struct Picture { token: frame.Token, duration: i64, epoch: u64, fence: u64, force: bool }
+
+priv linear struct Encoder {
+    pending: Option<Picture> = .None,
+    vt: codec.VideoSession, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
+    next_pts: i64 = 0, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
+}
+
+priv fn program_codec(name: str) -> codec.VideoCodec {
+    match name {
+        "hevc" => .Hevc,
+        "prores" | "prores422" => .ProRes(.Standard),
+        "prores422_proxy" => .ProRes(.Proxy),
+        "prores422_lt" => .ProRes(.Lt),
+        "prores422_hq" => .ProRes(.Hq),
+        "prores4444" => .ProRes(.P4444),
+        _ => .H264,
+    }
+}
+
+priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.Rate) -> codec.VideoConfig {
+    let r = setup.recording
+    let st = setup.stream
+    let c = codec.VideoConfig.h264(r.width, r.height, rate)
+    if stream {
+        c.width = st.width
+        c.height = st.height
+        c.control = .Cbr { kbps: st.video_bitrate_kbps.to_u32() }
+        c.keyint = st.keyint_sec * setup.canvas.fps
+    } else {
+        c.codec = program_codec(r.codec)
+        if c.codec is .ProRes {
+            c.format = if r.bit_depth == 10 { .P010 } else { .Bgra8 }
+            c.control = .Quality { q: 100 }
+            c.profile = 0
+            c.keyint = 1
+            return c
+        }
+        if c.codec is .Hevc {
+            c.profile = 0
+            if r.bit_depth == 10 { c.format = .P010 }
+        }
+        if r.bitrate_kbps > 0 { c.control = .Cbr { kbps: r.bitrate_kbps.to_u32() } }
+        else if c.width > 1920 { c.control = .Cbr { kbps: 35000 } }
+        c.keyint = r.keyint_sec * setup.canvas.fps
+    }
+    c
+}
+
+priv fn subscribe(mut router: Router, config: codec.VideoConfig, sink: u64) -> u64 fails { Fault } {
+    let key = codec.VideoKey { config: config.clone(), source: if sink >= EXTRA { sink } else { PROGRAM },
+        privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
+    router.hub.subscribe(key, sink, 1) ?? fail fault("invalid VideoToolbox output configuration")
+}
+
+priv fn encoder(config: codec.VideoConfig, id: u64, iso: bool, software: bool) -> Encoder
+    needs { codec.vt.Scope, codec.vt.Sys, frame.iosurface.Registry } fails { Fault } {
+    let bank = (17000+id).to_u16()
+    let pool = frame.SlotPool.new(bank, SURFACES) ?? fail fault("surface pool")
+    let spec = frame.iosurface.BankSpec.new(bank, SURFACES.to_u16(), config.width, config.height, config.format, config.color)
+    frame.iosurface.Registry.alloc_bank(spec) ?? fail fault("IOSurface bank")
+    errdefer { frame.iosurface.Registry.free_bank(bank) ?? () }
+    // Advertise the actual surface budget to VT. A larger advertised delay
+    // can force a complete-session drain before it returns our first lease.
+    let vt = codec.vt.open_with(config, codec.vt.Options { allow_software: software, max_inflight: SURFACES.to_u32() }) catch { e => fail fault("VT open: $e") }
+    Encoder { vt, config: config.clone(), session: id, bank, pool, iso, software }
+}
+
+priv fn dispose(move enc: Encoder) needs { codec.VideoEncoder, frame.iosurface.Registry } {
+    let Encoder { vt, bank, .. } = move enc
+    codec.VideoEncoder.close(move vt)
+    frame.iosurface.Registry.free_bank(bank) ?? ()
+}
+
+priv fn collect(b: Bridge, mut r: Router, mut e: Encoder, flush: bool)
+    needs { Native, codec.VideoEncoder, frame.iosurface.Registry, codec.vt.Scope, codec.vt.Sys, codec.audiotoolbox.Sys, reactor.Reactor }
+    fails { Fault } {
+    if flush {
+        let at = Native.mark()
+        codec.VideoEncoder.flush(mut e.vt) ?? fail fault("VT flush")
+        Native.span(11, at)
+    }
+    while codec.vt.released_surface(e.vt) is .Some(token) {
+        if token.bank() == e.bank { frame.iosurface.Registry.deactivate(token) ?? fail fault("release IOSurface") }
+        else { frame.iosurface.Registry.unbind(token) ?? fail fault("unbind capture") }
+        let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? fail fault("release generation")
+    }
+    loop {
+        let next = codec.VideoEncoder.poll(mut e.vt) catch { err => fail fault("VT poll: $err") }
+        let .Some(packet) = next else { break }
+        r.hub.packet(e.session, packet) ?? fail fault("VT packet ownership")
+        dispatch(b, mut r)?
+    }
+}
+
+priv fn target(mut e: Encoder) -> compositor.OutputSpec needs { frame.iosurface.Registry } fails { Fault } {
+    let c = e.config
+    let token = e.pool.acquire() ?? fail fault("VT backpressure: all surfaces in flight")
+    frame.iosurface.Registry.activate(token) ?? fail fault("activate IOSurface")
+    compositor.OutputSpec.new(e.session.to_u32(), c.width, c.height, c.format, c.color, token)
+}
+
+priv fn submit(mut e: Encoder, token: frame.Token, duration: i64, epoch: u64, force: bool)
+    needs { codec.VideoEncoder, codec.vt.Scope, codec.vt.Sys } fails { Fault } {
+    let c = e.config
+    // A parked encoder has no media time. Feeding a wall clock gap after its
+    // warm-up key lets VT spend several seconds of CBR credit on one frame.
+    let pts = e.next_pts
+    e.next_pts += duration
+    let desc = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
+        token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let code = e.inject
+    let synthetic = code != 0
+    e.inject = 0
+    if !synthetic {
+        let result = try codec.VideoEncoder.submit(mut e.vt, desc, codec.SubmitOptions { force_keyframe: force, track: 1 })
+        if result is .Ok(_) { return }
+        code = codec.vt.last_osstatus(e.vt)
+    }
+    // Retry a rejected input once, never an input already accepted by VT.
+    // Replacing the session with older surfaces outstanding would lose the
+    // ownership callbacks for those surfaces. Fail the take in that case.
+    if !codec.vt.needs_restart(code) || e.pool.live() != 1 || e.retried || e.session != 1 {
+        fail fault("VT submit: OSStatus $code")
+    }
+    e.retried = true
+    let next = codec.vt.open_with(e.config, codec.vt.Options { allow_software: e.software, max_inflight: SURFACES.to_u32() }) ?? fail fault("VT restart")
+    codec.VideoEncoder.close(std.mem.replace(mut e.vt, move next))
+    codec.VideoEncoder.submit(mut e.vt, desc, codec.SubmitOptions { force_keyframe: true, track: 1 }) ?? fail fault("VT retry")
+    e.restarted = code
+    e.synthetic = synthetic
+}

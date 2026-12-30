@@ -1,0 +1,253 @@
+namespace isocastd
+
+priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup)
+    needs { Native, std.sys.Fs, std.sys.Stdio, audiograph.coreaudio.Sys, reactor.Reactor, ipc.Shm,
+        compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys } {
+    let issuer = compositor.Engine.Issuer.next()
+    provide { compositor.metal.LiveIssued(issuer), frame.iosurface.Live, codec.vt.Live, codec.audiotoolbox.Live } {
+        let camera = (setup.sources.find_index { src => src.kind == "camera" }).is_some()
+        let result = if camera {
+            provide { capture.avf.Live } { try run_media(b, cfg, setup, issuer) }
+        } else {
+            provide { capture.sck.Live } { try run_media(b, cfg, setup, issuer) }
+        }
+        if result is .Err(e) {
+            std.sys.Stdio.eprintln("media: ${e.message}")
+            notice(b, .Failed)
+        }
+    }
+    b.disk.close()
+    b.ready.close()
+    b.done.store(true, .Release)
+    reactor.Reactor.signal(b.wake) ?? ()
+}
+
+priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
+    needs { Native, std.sys.Fs, mediaio.Storage, audiograph.coreaudio.Sys, reactor.Reactor } fails { Fault } {
+    let .Some(i) = (s.clients.find_index { peer => peer.fd == fd }) else { return }
+    let buf = [0u8; 16384]
+    let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
+    if status is .Eof { s.clients[i].drop = true }
+    let .Bytes(n) = status else { return }
+    for j in 0..n {
+        let end = s.clients[i].line.feed(buf[j]) ?? { s.clients[i].drop = true; return }
+        if !end { continue }
+        let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? ""
+        rpc(mut s, fd, line)?
+        if s.clients[i].drop { return }
+    }
+}
+
+priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor } {
+    let i = 0u64
+    while i < s.clients.len() {
+        let fd = s.clients[i].fd
+        if !s.clients[i].out.is_empty() {
+            let drained = flush_queue(mut io, fd, mut s.clients[i].out) ?? { s.clients[i].drop = true; true }
+            if s.clients[i].pending == drained {
+                let mode = if drained { reactor.Interest.Read } else { reactor.Interest.ReadWrite }
+                reactor.Reactor.set_interest(mut io, fd, mode) ?? { s.clients[i].drop = true }
+                s.clients[i].pending = !drained
+            }
+        }
+        if s.clients[i].drop {
+            if s.starting is .Some(reply) && reply.0 == fd { s.starting = .None }
+            reactor.Reactor.close_handle(mut io, fd) ?? ()
+            let _ = s.clients.swap_remove(i) ?? break
+            let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(fd), ticks(), Native.wall())
+        } else { i += 1 }
+    }
+}
+
+priv fn poll(mut s: Server, mut io: reactor.Loop)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let timeout = -1i32
+    if s.link is .Some(u) && u.publisher.next_deadline_us() is .Some(due) {
+        timeout = std.num.min(10000u64, (due.saturating_sub(micros())+999)/1000).to_i32()
+    }
+    if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 {
+        let left = std.num.min(2147483647u64, s.ctl.debug.until_ms.saturating_sub(Native.wall())).to_i32()
+        if timeout < 0 || left < timeout { timeout = left }
+    }
+    let batch = [reactor.Event.Timeout; 64]
+    // A probe or an overloaded peer can vanish between accept and registration.
+    let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
+        reactor.Error.Reset | reactor.Error.Denied | reactor.Error.Capacity => return,
+        e => fail fault("kqueue wait: $e"),
+    }
+    if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Native.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
+    for i in 0..count {
+        let event = batch[i]
+        let fd = match event {
+            .Connected { conn } | .Readable { conn } | .Writable { conn } | .Closed { conn, .. } => conn,
+            _ => 0u64,
+        }
+        if fd != 0 && s.link is .Some(link) && link.fd == fd {
+            if s.link.take() is .Some(u) {
+                if event is .Connected { .. } { u.connected = true }
+                if event is .Closed { .. } { u.failed = true }
+                s.link = .Some(u)
+            }
+            continue
+        }
+        match event {
+            .Accepted { conn, .. } => {
+                let line = ipc.LineCodec.new(4194304) ?? fail fault("IPC line limit")
+                let out = ipc.Outbox.new(262144) ?? fail fault("IPC outbox limit")
+                s.clients.push(Client { fd: conn, line, out })
+            },
+            .Readable { conn } => receive(mut s, mut io, conn)?,
+            .Closed { conn, .. } => { for peer in mut s.clients { if peer.fd == conn { peer.drop = true } } },
+            _ => {},
+        }
+    }
+}
+
+priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
+    while (try tls.pop_linear()) is .Ok(c) { tlsx.Tls.close(move c) }
+}
+
+priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage }
+    fails { Fault } {
+    if s.demand.broadcast && s.link.is_none() && !s.header.is_empty() {
+        let result = try dial(mut io, mut tls, s.ctl.setup, s.header, s.key)
+        match result {
+            .Ok(u) => s.link = .Some(u),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("stream: ${e.message}")
+                s.demand.broadcast = false
+                notify(mut s, .StreamStateChanged { state: .Failed, stats: s.ctl.stream_stats.clone() })?
+            },
+        }
+    }
+    if s.link.take() is .Some(u) {
+        if !s.demand.broadcast {
+            release_ready(mut u, true)
+            let _ = (try drive(mut io, mut u, mut tls)).is_ok()
+            u.publisher.close()
+        }
+        if (try drive(mut io, mut u, mut tls)) is .Err(e) {
+            u.failed = true
+            std.sys.Stdio.eprintln("stream: ${e.message}")
+        }
+        let state = u.publisher.state()
+        if !s.demand.broadcast || u.failed || state is .Offline {
+            let failed = s.demand.broadcast
+            s.demand.broadcast = false
+            s.demand.live = false
+            close_tls(mut tls)
+            reactor.Reactor.close_handle(mut io, u.fd) ?? ()
+            let next = if failed { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
+            u.stats.elapsed_seconds = Native.wall().saturating_sub(s.ctl.stream_since).to_f64()/1000.0
+            notify(mut s, .StreamStateChanged { state: next, stats: u.stats })?
+        } else {
+            if state is .Live {
+                s.demand.idr = u.idr
+                if !s.demand.live {
+                    s.demand.live = true
+                    notify(mut s, .StreamStateChanged { state: .Live, stats: u.stats.clone() })?
+                }
+                s.ctl.stream_stats = u.stats.clone()
+            }
+            s.link = .Some(u)
+        }
+    } else if s.ctl.stream_state is .Stopping {
+        let stats = s.ctl.stream_stats.clone()
+        notify(mut s, .StreamStateChanged { state: .Idle, stats })?
+    }
+}
+
+priv fn inbox(mut s: Server, b: Bridge)
+    needs { Native, reactor.Reactor, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage, codec.vt.Sys, codec.audiotoolbox.Sys } fails { Fault } {
+    // A VT or GPU pause is not socket backpressure. Packets arriving after
+    // poll must not inherit the timestamp from before poll. Also give the
+    // publisher a chance to write before admitting a whole catch-up burst.
+    let admitted = 0u32
+    while b.wire.try_recv() is .Ok(item) {
+        let bytes = copy_packet(item)
+        if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
+        if item.config { s.header = move bytes }
+        else if s.link.take() is .Some(u) {
+            if admitted == 0 { u.publisher.on_tick(micros()) }
+            if item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
+            s.link = .Some(u)
+            admitted += 1
+            if admitted >= 16 {
+                reactor.Reactor.signal(b.wake) ?? ()
+                break
+            }
+        }
+    }
+    while b.notes.try_recv() is .Ok(msg) { message(mut s, msg)? }
+}
+
+priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, b: Bridge)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
+        ipc.Shm, compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
+    fails { Fault } {
+    let setup = s.ctl.setup.clone()
+    let cfg = s.cfg.clone()
+    let video = program_codec(setup.recording.codec)
+    b.desired.with { mut v => v = s.demand.clone() }
+    let error: Option<Fault> = .None
+    scope {
+        let disk = fork { writer(b, video) }
+        let clock = fork { pace(b) }
+        let media = fork { run_owned(b, cfg, setup) }
+        while !b.done.load(.Acquire) {
+            let result = try {
+                poll(mut s, mut io)?
+                inbox(mut s, b)?
+                network(mut s, mut io, mut tls)?
+                b.desired.with { mut v => v = s.demand.clone() }
+                flush_clients(mut s, mut io)
+            }
+            if result is .Err(e) {
+                error = .Some(e)
+                b.halt.store(true, .Release)
+            }
+        }
+        media.join_ok()
+        clock.join_ok()
+        disk.join_ok()
+    }
+    inbox(mut s, b)?
+    if error is .Some(e) { fail e.clone() }
+    s.header.clear()
+    notify(mut s, .EngineStopped)?
+    flush_clients(mut s, mut io)
+}
+
+priv fn serve(cfg: Settings, setup: isocast.proto.Setup)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
+        ipc.Shm, compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
+    fails { Fault } {
+    let dir = std.path.parent(cfg.socket) ?? fail fault("ISOCAST_SOCKET directory")
+    std.sys.Fs.make_dir_all(dir) ?? fail fault("ISOCAST_SOCKET directory")
+    std.sys.Fs.make_dir_all(cfg.cache) ?? fail fault("ISOCAST_CACHE_DIR directory")
+    std.sys.Fs.make_dir_all(cfg.log) ?? fail fault("ISOCAST_LOG_DIR directory")
+    let io = reactor.Reactor.open(reactor.Config {}) ?? fail fault("kqueue open")
+    defer reactor.Reactor.close(move io)
+    let _ = reactor.Reactor.listen_unix(mut io, cfg.socket, true) catch { e => fail fault("ISOCAST_SOCKET: $e") }
+    if !Native.signals(cfg.socket) { fail fault("signal pipe") }
+    let tls = Vec.new_linear<tlsx.Conn>()
+    defer { Vec.drain_with(move tls) { move c => tlsx.Tls.close(move c) } }
+    let key = secrets.Secret.new(std.sys.Env.var("ISOCAST_STREAM_KEY") ?? "")
+    let s = Server { ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
+    defer { s.key.wipe() }
+    if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
+    if !setup.recording.folder.is_empty() { recover_folder(mut s.ctl, setup.recording.folder, true) }
+    while !s.exit {
+        if s.demand.running {
+            let b = bridge(io.waker())?
+            defer release_bridge(move b)
+            active(mut s, mut io, mut tls, b)?
+        } else {
+            poll(mut s, mut io)?
+            network(mut s, mut io, mut tls)?
+            flush_clients(mut s, mut io)
+        }
+    }
+}

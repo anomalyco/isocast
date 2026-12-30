@@ -1,0 +1,134 @@
+namespace isocast.control
+
+@derive(Copy, Eq) pub enum EngineState { Idle, Starting, Running, Stopping }
+@derive(Copy, Eq) pub enum RecState { Idle, Starting, Recording, Paused, Stopping }
+@derive(Copy, Eq) pub enum StreamState { Idle, Connecting, Live, Reconnecting, Stopping, Failed }
+
+pub struct CoverState { pub on: bool = false, pub epoch: u64 = 0, pub reason: str = "" }
+@derive(Copy)
+pub struct Debug { pub enabled: bool = false, pub auto_off_hours: u64 = 1, pub until_ms: u64 = 0 }
+pub struct StreamStats {
+    pub frames_sent: u64 = 0, pub dropped_frames: u64 = 0, pub audio_dropouts: u64 = 0,
+    pub bytes_sent: u64 = 0, pub outage_frames: u64 = 0, pub reconnects: u64 = 0,
+    pub elapsed_seconds: f64 = 0.0, pub outage_seconds: f64 = 0.0,
+    pub video_kbps: f64 = 0.0, pub audio_kbps: f64 = 0.0, pub congestion: f64 = 0.0,
+}
+pub struct FileStats {
+    pub source: str, pub frames: u64, pub dropped_frames: u64 = 0, pub repeated_frames: u64 = 0,
+    pub audio_dropouts: u64 = 0, pub duration_seconds: f64 = 0.0, pub start_offset_seconds: f64 = 0.0,
+    pub committed_seconds: Option<f64> = .None,
+}
+/// The writer returns actual counts. An absent final count is a failed
+/// output; it must never be reconstructed from the wall clock.
+pub struct Report {
+    pub session: str, pub take: u64, pub files: Vec<FileStats>, pub end_tick: Option<i64> = .None, pub disk: isocast.proto.DiskReport = isocast.proto.DiskReport {},
+    pub errors: Vec<str> = [], pub warnings: Vec<str> = [], pub incidents: Vec<isocast.proto.Incident> = [],
+}
+pub struct Snapshot {
+    pub machine: isocast.advisor.Machine = isocast.advisor.Machine {}, pub storage: isocast.advisor.Storage = isocast.advisor.Storage {},
+    pub net: isocast.advisor.Network = isocast.advisor.Network {}, pub telemetry: isocast.advisor.Telemetry = isocast.advisor.Telemetry {},
+    pub samples: Vec<(mediagraph.Resource, mediagraph.Telemetry)> = [],
+    pub engine: std.json.Value = .Null, pub devices: std.json.Value = .Null, pub machine_info: std.json.Value = .Null,
+}
+
+pub struct Prepared { pub at_tick: i64, pub manifest: isocast.proto.Manifest }
+pub struct Session {
+    pub number: u64, pub manifest: isocast.proto.Manifest, pub origin: i64, pub clock: mediatime.PauseMap,
+    pub deadline: Option<i64> = .None, pub frozen: Option<i64> = .None,
+    pub next: Option<Prepared> = .None, pub stats: Vec<FileStats> = [],
+    pub ledger: mediagraph.FrameLedger = mediagraph.FrameLedger {}, pub completed: Vec<std.json.Value> = [], pub takes: Vec<str> = [],
+}
+pub struct Show {
+    pub id: str, pub started_at: str, pub ended_at: Option<str> = .None, pub name: str,
+    pub duration: f64 = 0.0, pub dropped: u64 = 0, pub audio_dropouts: u64 = 0,
+    pub clocks: Vec<std.json.Value> = [], pub markers: Vec<std.json.Value> = [], pub takes: Vec<str> = [],
+}
+pub struct Watcher { pub client: u64, pub kinds: Vec<str>, pub except: Vec<str> }
+pub struct Waiter { pub token: u64, pub client: u64, pub id: std.json.Value }
+pub struct Controller {
+    pub revision: u64 = 0, pub setup: isocast.proto.Setup, pub engine_state: EngineState = .Idle,
+    pub rec_state: RecState = .Idle, pub stream_state: StreamState = .Idle, pub cover: CoverState = CoverState {},
+    pub session: Option<Session> = .None, pub show: Option<Show> = .None, pub past: Vec<Show> = [],
+    pub debug: Debug = Debug {}, pub watchers: Vec<Watcher> = [], pub governor: mediagraph.Governor,
+    pub failovers: Vec<mediagraph.Failover> = [], pub shutdown_requested: bool = false,
+    pub pending_stop_waiters: Vec<Waiter> = [], pub stream_waiters: Vec<Waiter> = [], pub sequence: u64 = 0, pub next_token: u64 = 0,
+    pub stream_stats: StreamStats = StreamStats {}, pub stream_since: u64 = 0,
+    pub keys: Vec<str> = [], pub last: std.json.Value = .Null, pub last_recovery: isocast.proto.Recovery = isocast.proto.Recovery {},
+    pub interrupted: Vec<std.json.Value> = [], pub snapshot: Snapshot = Snapshot {}, pub scene: str, pub preview: str,
+    pub hello: std.json.Value = .Null,
+}
+
+pub fn Controller.new(setup: isocast.proto.Setup) -> Controller {
+    Controller { setup: setup.clone(), governor: mediagraph.Governor.new(), scene: setup.active_scene.clone(),
+        preview: setup.preview_scene.clone(), failovers: source_failovers(setup) }
+}
+
+/// A reader owns this projection. It cannot observe a partially applied edit or access the secret effect.
+pub struct View {
+    pub revision: u64, pub setup: isocast.proto.Setup, pub cover: CoverState, pub scene: str, pub preview: str,
+    pub engine_state: EngineState, pub rec_state: RecState, pub stream_state: StreamState, pub session: Option<str>,
+}
+pub fn view_of(c: Controller) -> View {
+    let id: Option<str> = if c.session is .Some(s) { .Some(s.manifest.session.clone()) } else { .None }
+    View { revision: c.revision, setup: c.setup.clone(), cover: c.cover.clone(), scene: c.scene.clone(),
+        preview: c.preview.clone(), engine_state: c.engine_state, rec_state: c.rec_state, stream_state: c.stream_state, session: id }
+}
+
+pub enum Reply { Immediate(str), Deferred(u64) }
+pub enum Effect {
+    SaveSetupAtomic { revision: u64, json: str }, ReconfigureEngine(isocast.proto.Setup),
+    StartEngine, StopEngine, SetCover(CoverState), SwitchScene { scene: str, preview: bool, transition: std.json.Value },
+    StartRecording { manifest: isocast.proto.Manifest, origin: i64, deadline: Option<i64> },
+    SaveManifestAtomic(isocast.proto.Manifest), PauseRecording(i64), ResumeRecording(i64), SplitRecording(Prepared),
+    StopRecording, StartStream { only: Vec<str> }, StopStream,
+    StoreSecret { account: str, key: str }, ClearSecret(str), SetDebug(Debug),
+    Failover { id: str, transition: mediagraph.Transition }, Govern(mediagraph.Resource),
+    Respond { waiter: u64, client: u64, json: str }, Exit,
+}
+pub enum Signal {
+    EngineReady, EngineStopped, RecordingStarted(str), RecordingStopped(Report), SplitCompleted(Report),
+    Progress { session: str, take: u64, files: Vec<FileStats>, ledger: mediagraph.FrameLedger },
+    StreamStateChanged { state: StreamState, stats: StreamStats },
+    EncoderIncident { session: str, take: u64, incident: isocast.proto.Incident },
+    Telemetry(Snapshot), SourceHealth { id: str, health: capture.Health },
+    Interrupted { manifest: str, recording: isocast.proto.Manifest }, DiskLow, ClientClosed(u64), Tick,
+}
+
+pub struct WatchEvent { pub kind: str, pub json: str, pub clients: Vec<u64> }
+pub struct Outcome { pub reply: Reply, pub effects: Vec<Effect> = [], pub events: Vec<WatchEvent> = [] }
+
+priv fn outcome() -> Outcome { Outcome { reply: .Immediate("") } }
+priv fn wrong(message: str) -> isocast.proto.RpcError { isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: message.clone() } }
+
+priv fn emit(c: Controller, mut out: Outcome, kind: str, data: std.json.Value) {
+    let clients = [w.client for w in c.watchers if (w.kinds.is_empty() || w.kinds.contains(kind)) && !w.except.contains(kind)]
+    let params = isocast.proto.merge_patch(data, isocast.proto.object([("type", isocast.proto.string(kind))]))
+    let msg = isocast.proto.object([("jsonrpc", isocast.proto.string("2.0")), ("method", isocast.proto.string("event")), ("params", params)])
+    out.events.push(WatchEvent { kind: kind.clone(), json: msg.encode(), clients })
+}
+priv fn started_event(c: Controller, mut out: Outcome, cause: str) {
+    if c.session is .Some(s) {
+        let m = s.manifest
+        emit(c, mut out, "started", isocast.proto.object([("files", isocast.proto.value(isocast.proto.paths(m))), ("begins_at", isocast.proto.string(m.started_at)),
+            ("take", isocast.proto.value(m.take_index)), ("manifest", isocast.proto.string(isocast.proto.manifest_path(m))), ("folder", isocast.proto.string(m.folder)),
+            ("cause", isocast.proto.string(cause)), ("session", isocast.proto.string(m.session))]))
+    }
+}
+
+priv fn finished_event(c: Controller, mut out: Outcome, m: isocast.proto.Manifest) {
+    emit(c, mut out, "take_finished", isocast.proto.object([("files", isocast.proto.value(isocast.proto.paths(m))), ("status", isocast.proto.string(m.status)),
+        ("duration_seconds", isocast.proto.value(m.duration_seconds)), ("errors", isocast.proto.value(m.errors)), ("take", isocast.proto.value(m.take_index)),
+        ("manifest", isocast.proto.string(isocast.proto.manifest_path(m))), ("folder", isocast.proto.string(m.folder))]))
+}
+
+priv fn event_by(caller: isocast.proto.Caller, mut out: Outcome) {
+    let .RemotePeer { name, .. } = caller else { return }
+    for i in 0..out.events.len() {
+        let kind = out.events[i].kind
+        if kind == "stream" || kind == "setup_changed" {
+            let msg = std.json.Value.parse(out.events[i].json) ?? { continue }
+            let patch = isocast.proto.object([("params", isocast.proto.object([("by", isocast.proto.string(name))]))])
+            out.events[i].json = isocast.proto.merge_patch(msg, patch).encode()
+        }
+    }
+}

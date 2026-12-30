@@ -1,0 +1,161 @@
+/// Coordinates are integer pixels from the top left. Colors are straight sRGB
+/// 0xRRGGBBAA; only the output image is premultiplied.
+namespace typeset
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidDocument, InvalidFont, UnknownFont, TooLarge, DoesNotFit, Backend }
+
+@derive(std.Eq, Copy)
+pub enum Horizontal { Left, Center, Right }
+@derive(std.Eq, Copy)
+pub enum Vertical { Top, Middle, Bottom }
+
+/// The caller supplies the texture and a stable id. Its bottom sits on the baseline.
+@derive(std.Eq, Copy)
+pub struct Slot { pub id: u32, pub width: u32, pub height: u32 }
+
+/// Empty family selects the system face. Weight is 1..1000, tracking is
+/// additional advance in pixels. A slot replaces the entire run.
+pub struct Span {
+    pub text: str = "", pub family: str = "", pub size: u32 = 32,
+    pub weight: u32 = 400, pub italic: bool = false, pub color: u32 = 0xffffffff,
+    pub tracking: i32 = 0, pub slot: Option<Slot> = .None,
+}
+
+@derive(Copy)
+pub struct Stroke { pub width: u32 = 0, pub color: u32 = 0x000000ff }
+
+/// Zero width/height extend to the canvas edge. A nonzero wrap_width
+/// further limits line breaking. line_height is a minimum in pixels;
+/// max_lines = 0 fits as many lines as the box allows. Zero stroke width
+/// and a transparent background turn off the corresponding paint.
+pub struct Paragraph {
+    pub spans: Vec<Span>,
+    pub x: u32 = 0, pub y: u32 = 0, pub width: u32 = 0, pub height: u32 = 0,
+    pub wrap_width: u32 = 0, pub max_lines: u32 = 0, pub ellipsis: bool = false,
+    pub horizontal: Horizontal = .Left, pub vertical: Vertical = .Top,
+    pub line_height: u32 = 0, pub background: u32 = 0, pub padding: u32 = 0,
+    pub corner_radius: u32 = 0, pub stroke: Stroke = Stroke {},
+}
+
+/// Later paragraphs paint over earlier ones.
+pub struct Document { pub width: u32, pub height: u32, pub boxes: Vec<Paragraph> }
+
+pub fn Document.single(width: u32, height: u32, move paragraph: Paragraph) -> Document {
+    Document { width, height, boxes: [paragraph] }
+}
+
+@derive(std.Eq, Copy)
+pub struct Rect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+@derive(std.Eq, Copy)
+pub struct Placement { pub id: u32, pub rect: Rect }
+
+/// Typographic extent of the visible lines, excluding padding. A clipped
+/// cluster, hidden line or ellipsis sets truncated.
+@derive(std.Eq, Copy)
+pub struct Metrics { pub width: u32, pub height: u32, pub lines: u32, pub truncated: bool }
+
+@derive(std.Eq)
+pub struct Layout { pub boxes: Vec<Metrics> = [], pub slots: Vec<Placement> = [] }
+
+/// Tightly packed, top-down BGRA8. Blit textures into layout.slots after upload.
+pub struct Bitmap {
+    pub width: u32, pub height: u32, pub stride: u32,
+    pub pixels: Vec<u8>, pub layout: Layout,
+}
+
+pub fn Paragraph.bounds(p: Paragraph, width: u32, height: u32) -> Rect fails { Error } {
+    if p.x >= width || p.y >= height { fail .InvalidDocument }
+    let w = if p.width == 0 { width - p.x } else { p.width }
+    let h = if p.height == 0 { height - p.y } else { p.height }
+    if w > width - p.x || h > height - p.y || p.padding > 16384 || p.stroke.width > 256 ||
+        p.line_height > 16384 || p.corner_radius > 16384 { fail .InvalidDocument }
+    let border = 2 * (p.padding + p.stroke.width)
+    if w <= border || h <= border { fail .InvalidDocument }
+    Rect { x: p.x, y: p.y, width: w, height: h }
+}
+
+/// Bound allocation and native counts before passing any data to a renderer.
+pub fn Document.validate(d: Document) fails { Error } {
+    if d.width == 0 || d.height == 0 { fail .InvalidDocument }
+    if d.width > 16384 || d.height > 16384 || d.width.to_u64() * d.height.to_u64() > 67108864 ||
+        d.boxes.len() > 4096 { fail .TooLarge }
+    let runs = 0u64
+    let bytes = 0u64
+    for p in d.boxes {
+        let _ = p.bounds(d.width, d.height)?
+        runs += p.spans.len()
+        if runs > 16384 { fail .TooLarge }
+        for s in p.spans {
+            if s.size == 0 || s.size > 4096 || s.weight == 0 || s.weight > 1000 ||
+                s.tracking < -4096 || s.tracking > 4096 { fail .InvalidDocument }
+            if s.slot is .Some(slot) {
+                if s.text.len() != 0 || slot.width == 0 || slot.height == 0 ||
+                    slot.width > 16384 || slot.height > 16384 { fail .InvalidDocument }
+            }
+            bytes += s.family.len() + s.text.len()
+            if bytes > 1048576 || s.family.len() > 1024 { fail .TooLarge }
+        }
+    }
+}
+
+priv fn word(mut h: u64, n: u64) { h = std.hash.mix64(h ^ n) }
+
+/// Compute once when editing a source; compare the stored key on frame ticks.
+/// Invalidate separately on font registration changes or a provider switch.
+pub fn Document.dirty_hash(d: Document) -> u64 {
+    let h = std.hash.mix64(d.width.to_u64())
+    word(mut h, d.height.to_u64())
+    word(mut h, d.boxes.len())
+    for p in d.boxes {
+        for n in [p.x, p.y, p.width, p.height, p.wrap_width, p.max_lines, p.line_height,
+                  p.background, p.padding, p.corner_radius, p.stroke.width, p.stroke.color] {
+            word(mut h, n.to_u64())
+        }
+        word(mut h, match p.horizontal { .Left => 1, .Center => 2, .Right => 3 })
+        word(mut h, match p.vertical { .Top => 1, .Middle => 2, .Bottom => 3 })
+        word(mut h, if p.ellipsis { 1 } else { 0 })
+        word(mut h, p.spans.len())
+        for s in p.spans {
+            word(mut h, s.text.len())
+            h = std.hash.fnv1a_from(h, s.text)
+            word(mut h, s.family.len())
+            h = std.hash.fnv1a_from(h, s.family)
+            word(mut h, s.size.to_u64())
+            word(mut h, s.weight.to_u64())
+            word(mut h, if s.italic { 1 } else { 0 })
+            word(mut h, s.color.to_u64())
+            word(mut h, s.tracking.to_u32().to_u64())
+            if s.slot is .Some(slot) {
+                word(mut h, 1)
+                word(mut h, slot.id.to_u64())
+                word(mut h, slot.width.to_u64())
+                word(mut h, slot.height.to_u64())
+            } else { word(mut h, 0) }
+        }
+    }
+    h
+}
+
+test "dirty key includes geometry, exact text boundaries, paint and texture identity" {
+    let d = Document.single(300, 80, Paragraph { spans: [
+        Span { text: "ab", tracking: -1 }, Span { text: "c" },
+        Span { slot: .Some(Slot { id: 7, width: 18, height: 20 }) },
+    ] })
+    let key = d.dirty_hash()
+    assert key == d.dirty_hash()
+    d.boxes[0].spans[0].text = "a"
+    d.boxes[0].spans[1].text = "bc"
+    assert key != d.dirty_hash()
+    let second = d.dirty_hash()
+    d.boxes[0].spans[2].slot = .Some(Slot { id: 8, width: 18, height: 20 })
+    assert second != d.dirty_hash()
+    let third = d.dirty_hash()
+    d.boxes[0].background = 0xff0000ff
+    assert third != d.dirty_hash()
+    let fourth = d.dirty_hash()
+    d.height = 300
+    d.width = 80
+    assert fourth != d.dirty_hash()
+}

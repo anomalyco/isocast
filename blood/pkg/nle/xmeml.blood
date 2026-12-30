@@ -1,0 +1,171 @@
+namespace nle
+
+@derive(Copy)
+priv struct Row { priv lane: u64, priv number: u64, priv channel: u32, priv channels: u32 }
+
+priv fn rows(l: Layout, target: Target) -> Vec<Row> fails { Error } {
+    let out: Vec<Row> = []
+    let video = 0u64
+    let audio = 0u64
+    for i in 0..l.lanes.len() {
+        let lane = l.lanes[i]
+        if lane.kind is .Video {
+            video += 1
+            out.push(Row { lane: i, number: video, channel: 0, channels: 0 })
+        } else {
+            let first = lane.cuts[0]
+            let channels = l.media[first.media].streams[first.stream].channels
+            let count = if target is .Resolve { channels } else { 1u32 }
+            for c in lane.cuts {
+                if l.media[c.media].streams[c.stream].channels != channels { fail .InvalidAudio }
+            }
+            for channel in 0u32..count {
+                audio += 1
+                out.push(Row { lane: i, number: audio, channel, channels })
+            }
+        }
+        if out.len() > 256 { fail .TooManyTracks }
+    }
+    out
+}
+
+priv fn flag(on: bool) -> str { if on { "TRUE" } else { "FALSE" } }
+priv fn media_kind(row: Row) -> str { if row.channels == 0 { "video" } else { "audio" } }
+
+priv fn xrate(rate: mediatime.Rate) -> str fails { Error } {
+    let ntsc = rate.den() == 1001 && rate.num() % 1000 == 0
+    if !ntsc && rate.den() != 1 { fail .InvalidRate }
+    let base = if ntsc { rate.num() / 1000 } else { rate.num() }
+    if base > std.i32.MAX.to_u64() { fail .InvalidRate }
+    "<rate><timebase>$base</timebase><ntsc>${flag(ntsc)}</ntsc></rate>"
+}
+
+priv fn video_format(rate: str, width: u32, height: u32) -> str {
+    let out = "<samplecharacteristics>$rate<width>$width</width><height>$height</height>"
+    out.push("<anamorphic>FALSE</anamorphic><pixelaspectratio>square</pixelaspectratio>")
+    out.push("<fielddominance>none</fielddominance></samplecharacteristics>")
+    out
+}
+
+priv fn audio_format(hz: u32) -> str {
+    "<samplecharacteristics><depth>16</depth><samplerate>$hz</samplerate></samplecharacteristics>"
+}
+
+priv fn xfile(mut out: str, m: Media, index: u64, rate: str, code: str, mut written: Vec<bool>) {
+    if written[index] { out.push("<file id=\"file-$index\"/>"); return }
+    written[index] = true
+    out.push("<file id=\"file-$index\"><name>${xml(m.name)}</name><pathurl>file://localhost${url_path(m.path)}</pathurl>")
+    out.push("$rate<duration>${m.end}</duration>$code<media>")
+    if m.width > 0 { out.push("<video>${video_format(rate, m.width, m.height)}</video>") }
+    for s in m.streams {
+        out.push("<audio>${audio_format(s.hz)}<channelcount>${s.channels}</channelcount></audio>")
+    }
+    out.push("</media></file>\n")
+}
+
+priv fn clip_id(row: Row, place: u64) -> str { "clipitem-${media_kind(row)}-${row.number}-$place" }
+
+priv fn links(mut out: str, l: Layout, emitted: Vec<Row>, cut: Cut) {
+    for row in emitted {
+        let lane = l.lanes[row.lane]
+        if cut_at(lane, cut.start) is .Some(j) {
+            if linked(cut, lane.cuts[j]) {
+                out.push("<link><linkclipref>${clip_id(row, j + 1)}</linkclipref><mediatype>${media_kind(row)}</mediatype>")
+                out.push("<trackindex>${row.number}</trackindex><clipindex>${j + 1}</clipindex>")
+                if row.channels > 0 { out.push("<groupindex>1</groupindex>") }
+                out.push("</link>")
+            }
+        }
+    }
+}
+
+priv fn fit(mut out: str, t: Timeline, m: Media) {
+    let w = t.width.to_u64()
+    let h = t.height.to_u64()
+    let mw = m.width.to_u64()
+    let mh = m.height.to_u64()
+    let (n, d) = if w * mh < h * mw { (w, mw) } else { (h, mh) }
+    if n == d { return }
+    out.push("<filter><effect><name>Basic Motion</name><effectid>basic</effectid><effectcategory>motion</effectcategory>")
+    out.push("<effecttype>motion</effecttype><mediatype>video</mediatype><parameter><parameterid>scale</parameterid>")
+    out.push("<name>Scale</name><valuemin>0</valuemin><valuemax>1000</valuemax><value>${decimal(n * 100, d)}</value>")
+    out.push("</parameter><parameter><parameterid>center</parameterid><name>Center</name><value>")
+    out.push("<horiz>0</horiz><vert>0</vert></value></parameter></effect></filter>")
+}
+
+priv fn pan(mut out: str, channel: u32) {
+    let value = if channel == 0 { "-1" } else { "1" }
+    out.push("<filter><effect><name>Audio Pan</name><effectid>audiopan</effectid><effectcategory>audiopan</effectcategory>")
+    out.push("<effecttype>audiopan</effecttype><mediatype>audio</mediatype><parameter><parameterid>pan</parameterid>")
+    out.push("<name>pan</name><valuemin>-1</valuemin><valuemax>1</valuemax><value>$value</value></parameter></effect></filter>")
+}
+
+/// Premiere selects a stream. Resolve selects a channel across all streams
+/// and fits video to the sequence dimensions before applying motion.
+priv fn source_index(m: Media, row: Row, cut: Cut, target: Target) -> u64 {
+    if row.channels == 0 { return 1 }
+    if target is .Premiere { return cut.stream + 1 }
+    let index = row.channel.to_u64() + 1
+    for k in 0..cut.stream { index += m.streams[k].channels.to_u64() }
+    index
+}
+
+priv fn xtrack(mut out: str, t: Timeline, l: Layout, row: Row, emitted: Vec<Row>,
+               target: Target, rate: str, code: str, mut written: Vec<bool>) {
+    let lane = l.lanes[row.lane]
+    let track = t.tracks[lane.track]
+    let enabled = flag(track.enabled)
+    let stereo = row.channels > 1 && target is .Premiere
+    let label = if stereo { "Stereo" } else { "Mono" }
+    if row.channels > 0 { out.push("<track premiereTrackType=\"$label\">\n") } else { out.push("<track>\n") }
+    for i in 0..lane.cuts.len() {
+        let cut = lane.cuts[i]
+        let m = l.media[cut.media]
+        let c = track.clips[cut.index]
+        out.push("<clipitem id=\"${clip_id(row, i + 1)}\"")
+        if row.channels > 0 && target is .Premiere {
+            let kind = if stereo { "stereo" } else { "mono" }
+            out.push(" premiereChannelType=\"$kind\"")
+        }
+        out.push("><masterclipid>masterclip-${cut.media}</masterclipid><name>${xml(c.name)}</name>")
+        out.push("<enabled>$enabled</enabled><duration>${m.end}</duration>$rate<start>${cut.start}</start><end>${cut.end}</end>")
+        out.push("<in>${cut.source}</in><out>${cut.source + (cut.end - cut.start)}</out>")
+        xfile(mut out, m, cut.media, rate, code, mut written)
+        let index = source_index(m, row, cut, target)
+        out.push("<sourcetrack><mediatype>${media_kind(row)}</mediatype><trackindex>$index</trackindex></sourcetrack>")
+        if row.channels == 0 && target is .Premiere { fit(mut out, t, m) }
+        if row.channels == 2 && target is .Resolve { pan(mut out, row.channel) }
+        links(mut out, l, emitted, cut)
+        out.push("</clipitem>\n")
+    }
+    out.push("<enabled>$enabled</enabled><locked>FALSE</locked></track>\n")
+}
+
+pub fn export_xmeml(t: Timeline, target: Target, options: Options) -> str fails { Error } {
+    let l = layout(t)?
+    let rate = xrate(t.rate)?
+    let emitted = rows(l, target)?
+    let written = Vec.filled(l.media.len(), false)
+    let version = match options.xmeml_version { .V4 => "4", .V5 => "5" }
+    let zero = if t.drop_frame { "00:00:00;00" } else { "00:00:00:00" }
+    let code = "<timecode>$rate<string>$zero</string><frame>0</frame><displayformat>${tc(t)}</displayformat></timecode>"
+    let out = "${XML_HEADER}<!DOCTYPE xmeml>\n<xmeml version=\"$version\"><sequence id=\"sequence-1\">\n"
+    out.push("<name>${xml(t.name)}</name><duration>${l.end}</duration>$rate$code<media>\n")
+    out.push("<video><format>${video_format(rate, t.width, t.height)}</format>\n")
+    for row in emitted {
+        if row.channels == 0 { xtrack(mut out, t, l, row, emitted, target, rate, code, mut written) }
+    }
+    out.push("</video><audio><numOutputChannels>2</numOutputChannels><format>${audio_format(t.audio_rate)}</format>\n")
+    for row in emitted {
+        if row.channels > 0 { xtrack(mut out, t, l, row, emitted, target, rate, code, mut written) }
+    }
+    out.push("</audio></media>\n")
+    for i in 0..l.marks.len() {
+        let (a, b) = l.marks[i]
+        let m = t.markers[i]
+        let end = if a == b { -1i64 } else { b }
+        out.push("<marker><comment>${xml(m.note)}</comment><name>${xml(m.name)}</name><in>$a</in><out>$end</out></marker>\n")
+    }
+    out.push("</sequence></xmeml>\n")
+    out
+}

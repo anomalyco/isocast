@@ -1,0 +1,408 @@
+/// Import a collection and optional profile from caller-owned bytes.
+namespace isocast.obs
+
+@derive(Copy)
+pub struct Options {
+    pub include_stream_key: bool = false,
+    pub service_json: Option<[u8]> = .None,
+    pub basic_ini: Option<[u8]> = .None,
+    pub default_width: u32 = 1920,
+    pub default_height: u32 = 1080,
+    pub default_fps: u32 = 30,
+}
+
+/// Errors never carry input, file names or parser excerpts.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error { SizeLimit, CountLimit, InvalidCollection, InvalidProfile, InvalidService, EmbeddedKey, CyclicScene }
+
+pub struct Warning { pub path: str, pub kind: str, pub message: str }
+pub struct Skipped { pub id: str, pub obs_type: str, pub reason: str }
+
+pub struct ImportResult {
+    pub name: str,
+    pub setup_json: str,
+    pub sources_imported: u32,
+    pub scenes_imported: u32,
+    pub warnings: Vec<Warning>,
+    pub skipped: Vec<Skipped>,
+    /// The caller owns these bytes and should zeroize them after storage.
+    pub stream_key: Option<Vec<u8>>,
+}
+
+priv fn text(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+priv fn number(n: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    if n.get(key) is .Some(v) {
+        let x = v.as_f64() ?? fallback
+        if x >= -1000000.0 && x <= 1000000.0 { return x }
+    }
+    fallback
+}
+
+priv fn flag(n: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if n.get(key) is .Some(v) { return v.as_bool() ?? fallback }
+    fallback
+}
+
+priv fn dimension(n: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    let x = number(n, key, 0.0)
+    if x >= 1.0 && x <= 16384.0 { x.to_u64() } else { fallback }
+}
+
+priv fn obs_type(node: std.json.DocNode) -> str {
+    let raw = text(node, "versioned_id")
+    if raw.is_empty() { raw = text(node, "id") }
+    if raw.len() > 128 { return "unknown" }
+    if (try raw.rsplit_once("_v")) is .Ok(parts) {
+        let version: Option<u64> = try std.num.parse_u64(parts.after)
+        if version.is_some() { return parts.before.clone() }
+    }
+    raw
+}
+
+priv fn source_kind(tag: str, s: std.json.DocNode) -> str {
+    match tag {
+        "screen_capture" if number(s, "type", 0.0) == 1.0 => "window",
+        "screen_capture" | "display_capture" | "monitor_capture" | "xshm_input"
+        | "pipewire-screen-capture-source" | "pipewire-desktop-capture-source" => "display",
+        "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => "window",
+        "macos-avcapture" | "macos-avcapture-fast" | "av_capture_input" | "dshow_input" | "v4l2_input" => "camera",
+        "coreaudio_input_capture" | "wasapi_input_capture" | "pulse_input_capture" | "alsa_input_capture" => "microphone",
+        "coreaudio_output_capture" | "wasapi_output_capture" | "pulse_output_capture" | "sck_audio_capture" => "system_audio",
+        "color_source" => "color",
+        "image_source" => "image",
+        "text_ft2_source" | "text_gdiplus" => "text",
+        "ffmpeg_source" => "media",
+        "browser_source" => "browser",
+        "scene" | "group" => tag.clone(),
+        _ => "",
+    }
+}
+
+priv fn skip(mut report: ImportResult, id: str, tag: str, reason: str) {
+    let vst = std.text.ascii_lower_str(tag).contains("vst")
+    report.skipped.push(Skipped {
+        id: id.clone(), obs_type: tag.clone(),
+        reason: if vst { "VST/VST2/VST3 plugins, paths and saved state cannot be imported" } else { reason.clone() },
+    })
+}
+
+priv struct Entry {
+    priv name: str, priv id: str, priv kind: str,
+    priv width: u64, priv height: u64,
+}
+
+priv struct Catalog {
+    priv entries: Vec<Entry>,
+    priv names: std.BTreeMap<str, u64>,
+    priv uuids: std.BTreeMap<str, u64>,
+}
+
+// The per-stem counter makes even thousands of identical names cheap. All
+// emitted IDs, including suffixed and fallback IDs, share one namespace.
+priv fn unique(mut ids: std.BTreeMap<str, u64>, name: str) -> str {
+    let base = ""
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if std.text.is_ascii_alnum(c) { std.text.push_byte(mut base, c & 127) }
+        else if !base.is_empty() && !base.ends_with("-") { base.push("-") }
+        if base.len() == 48 { break }
+    }
+    if base.ends_with("-") { base = base[0..base.len() - 1].clone() }
+    if base.is_empty() { base = "source" }
+    let count = ids.get_cloned(base) ?? 0
+    let id = base.clone()
+    while ids.contains(id) {
+        count += 1
+        id = "$base-${count + 1}"
+    }
+    ids.insert(base.clone(), count)
+    if id != base { ids.insert(id.clone(), 0) }
+    id
+}
+
+priv fn objects(root: std.json.DocNode, list: std.json.DocNode, groups: std.json.DocNode) -> Vec<std.json.DocNode> from { root, list, groups } fails { Error } {
+    if !list.is_array() { fail .InvalidCollection }
+    let out: Vec<std.json.DocNode> = []
+    let sources = list.elems()
+    while sources.next(list) is .Some(node) {
+        if out.len() >= 4096 { fail .CountLimit }
+        out.push(node)
+    }
+    let it = groups.elems()
+    while it.next(groups) is .Some(node) {
+        if out.len() >= 4096 { fail .CountLimit }
+        out.push(node)
+    }
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        match f.key_str() {
+            "DesktopAudioDevice1" | "DesktopAudioDevice2" | "AuxAudioDevice1" | "AuxAudioDevice2" | "AuxAudioDevice3" | "AuxAudioDevice4" => {
+                if out.len() >= 4096 { fail .CountLimit }
+                if f.value.is_object() { out.push(f.value) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn catalog(nodes: Vec<std.json.DocNode>, globals: u64, p: Profile, mut report: ImportResult) -> Catalog fails { Error } {
+    let c = Catalog { entries: [], names: std.BTreeMap.new<str, u64>(), uuids: std.BTreeMap.new<str, u64>() }
+    let ids = std.BTreeMap.new<str, u64>()
+    for n in nodes {
+        let i = c.entries.len()
+        let s = n.get("settings") ?? n
+        let name = text(n, "name")
+        let uuid = text(n, "uuid")
+        if name.len() > 1024 || uuid.len() > 256 { fail .SizeLimit }
+        let tag = obs_type(n)
+        let kind = source_kind(tag, s)
+        let id = unique(mut ids, name)
+        if kind.is_empty() { skip(mut report, id, tag, "Unsupported source plugin") }
+        if kind == "media" && !flag(s, "is_local_file", true) {
+            skip(mut report, id, tag, "Network media sources are unavailable")
+            kind = ""
+        }
+        if i >= globals && ((!uuid.is_empty() && c.uuids.contains(uuid)) || (uuid.is_empty() && c.names.contains(name))) {
+            kind = ""
+        }
+        if !uuid.is_empty() && !c.uuids.contains(uuid) { c.uuids.insert(uuid.clone(), i) }
+        if !name.is_empty() && !c.names.contains(name) { c.names.insert(name.clone(), i) }
+        c.entries.push(Entry { name, id, kind, width: dimension(s, "width", p.width), height: dimension(s, "height", p.height) })
+    }
+    c
+}
+
+priv fn scene_order(root: std.json.DocNode, c: Catalog) -> Vec<u64> fails { Error } {
+    let order: Vec<u64> = []
+    let seen = Vec.filled<bool>(c.entries.len(), false)
+    if root.get("scene_order") is .Some(array) {
+        let it = array.elems()
+        let count = 0u64
+        while it.next(array) is .Some(row) {
+            count += 1
+            if count > 4096 { fail .CountLimit }
+            if c.names.get_cloned(text(row, "name")) is .Some(i) {
+                if !seen[i] && c.entries[i].kind == "scene" {
+                    order.push(i)
+                    seen[i] = true
+                }
+            }
+        }
+    }
+    for i in 0..c.entries.len() {
+        if !seen[i] && c.entries[i].kind == "scene" { order.push(i) }
+    }
+    order
+}
+
+priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Profile, mut report: ImportResult) fails { Error } {
+    let .Some(list) = root.get("sources") else { fail .InvalidCollection }
+    let groups = root.get("groups") ?? root
+    let nodes = objects(root, list, groups)?
+    let c = catalog(nodes, list.len() + (if groups.is_array() { groups.len() } else { 0 }), p, mut report)?
+    let edges = graph(nodes, c, mut report)?
+    let memo = Vec.filled<u64>(nodes.len(), 0)
+    let count = 0u64
+    w.key("sources")
+    w.begin_array()
+    for i in 0..nodes.len() {
+        let _ = height(edges, i, 0, mut memo)?
+        let e = c.entries[i]
+        if e.kind == "group" {
+            if nodes[i].get("filters") is .Some(array) {
+                let it = array.elems()
+                while it.next(array) is .Some(f) {
+                    count += 1
+                    if count > 10000 { fail .CountLimit }
+                    skip(mut report, "${e.id}-f$count", obs_type(f), "Group filters have no equivalent")
+                }
+            }
+            continue
+        }
+        if e.kind.is_empty() || e.kind == "scene" { continue }
+        w.begin_object()
+        w.field_str("id", e.id)
+        w.field_str("name", e.name)
+        w.field_str("kind", e.kind)
+        settings(mut w, nodes[i], e)
+        filters(mut w, nodes[i], e.id, mut report, mut count)?
+        w.end_object()
+        report.sources_imported += 1
+    }
+    w.end_array()
+    let total = 0u64
+    w.key("scenes")
+    w.begin_array()
+    for index in scene_order(root, c)? {
+        let e = c.entries[index]
+        w.begin_object()
+        w.field_str("id", e.id)
+        w.field_str("name", e.name)
+        w.key("items")
+        write_items(mut w, c, edges, index, mut total)?
+        filters(mut w, nodes[index], e.id, mut report, mut count)?
+        w.end_object()
+        report.scenes_imported += 1
+    }
+    w.end_array()
+    transitions(mut w, root, mut report)?
+}
+
+/// A malformed or over-limit document fails atomically. Only allowlisted
+/// settings cross the boundary, and the key never enters the JSON writer.
+pub fn import_collection(json_bytes: [u8], options: Options) -> ImportResult fails { Error } {
+    if json_bytes.len() > 16777216 { fail .SizeLimit }
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(json_bytes, std.json.ParseOptions { max_depth: 48 }) else { fail .InvalidCollection }
+    let root = doc.root()
+    let p = profile(root, options)?
+    let name = text(root, "name")
+    if name.len() > 1024 { fail .SizeLimit }
+    if name.is_empty() { name = "Imported from OBS" }
+    let report = ImportResult { name, setup_json: "", sources_imported: 0, scenes_imported: 0, warnings: [], skipped: [], stream_key: .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("name", report.name)
+    write_collection(mut w, root, p, mut report)?
+    let key = write_profile(mut w, p, options)?
+    defer std.text.zeroize(mut key)
+    w.end_object()
+    report.setup_json = w.finish()
+    if !key.is_empty() {
+        // A pasted key in a label, URL or other public field is also unsafe.
+        let escaped = std.json.encode(key)
+        defer std.text.zeroize(mut escaped)
+        if report.setup_json.contains(key) || report.setup_json.contains(escaped[1..escaped.len() - 1]) { fail .EmbeddedKey }
+        for item in report.skipped {
+            if item.id.contains(key) || item.obs_type.contains(key) { fail .EmbeddedKey }
+        }
+        if options.include_stream_key { report.stream_key = .Some(std.bytes.of_str(key)) }
+    }
+    report
+}
+
+priv const COLLECTION: str = """
+    {"name":"Demo","sources":[
+      {"name":"Cam!","uuid":"a","id":"av_capture_input","settings":{"device":"USB"}},
+      {"name":"Cam!","uuid":"b","id":"color_source","versioned_id":"color_source_v3","settings":{"width":500,"height":300,"color":4278190335}},
+      {"name":"Cam?","id":"screen_capture"},
+      {"name":"🎙","id":"wasapi_input_capture","volume":0.5,"muted":true,"filters":[
+        {"id":"gain_filter","settings":{"db":2}},{"id":"noise_gate_filter","settings":{"open_threshold":-12}},
+        {"id":"compressor_filter"},{"id":"limiter_filter"},{"id":"expander_filter"},{"id":"basic_eq_filter","settings":{"mid":3}},
+        {"id":"vst_filter","settings":{"path":"/avoid","chunk_data":"never-copy"}},{"id":"vst2_filter"},{"id":"vst3_filter"},{"id":"custom_filter"}]},
+      {"name":"Logo","id":"image_source","settings":{"file":"logo.png"}},
+      {"name":"Title","id":"text_gdiplus","settings":{"text":"On air"}},
+      {"name":"Clip","id":"ffmpeg_source","settings":{"local_file":"clip.mp4"}},
+      {"name":"Web","id":"browser_source","settings":{"url":"https://u:p@example.org/page?key=hidden"}},
+      {"name":"Window","id":"window_capture","settings":{"window":"Editor"}},
+      {"name":"FX","id":"third_party_plugin"},
+      {"name":"Cards","id":"scene","settings":{"items":[{"name":"Group"},{"name":"Logo","group_item_backup":true}]}},
+      {"name":"Live","id":"scene","settings":{"items":[{"name":"Cards"},{"source_uuid":"b","pos":{"x":10,"y":20},
+        "crop_left":20,"scale":{"x":-0.5,"y":2},"visible":false,"rot":90},{"name":"absent"}]}}],
+     "groups":[{"name":"Group","id":"group","settings":{"items":[{"name":"Logo","bounds_type":2,"bounds":{"x":320,"y":200}}]}}],
+     "scene_order":[{"name":"Live"},{"name":"Cards"}],
+     "AuxAudioDevice1":{"name":"🎙","id":"wasapi_input_capture"},
+     "DesktopAudioDevice1":{"name":"Desktop","id":"coreaudio_output_capture"},
+     "current_transition":"Push","transition_duration":550,
+     "transitions":[{"id":"cut_transition","name":"Cut"},{"id":"fade_transition","name":"Fade"},
+       {"id":"slide_transition","name":"Push","settings":{"direction":"up"}},{"id":"swipe_transition","name":"Swipe"}]}
+    """
+
+priv const INI: str = """
+    [Video]
+    BaseCX=2560
+    BaseCY=1440
+    OutputCX=1280
+    OutputCY=720
+    FPSType=2
+    FPSNum=60000
+    FPSDen=1001
+    [SimpleOutput]
+    RecFormat2=fragmented_mp4
+    VBitrate=4500
+    ABitrate=160
+    [Audio]
+    SampleRate=44100
+    """
+
+priv const SERVICE: str = "{\"type\":\"rtmp_common\",\"settings\":{\"service\":\"Twitch\",\"server\":\"rtmps://user:pwd@video.example/app/mock-secret-42?token=other\",\"key\":\"mock-secret-42\"}}"
+
+test "import scenes, transforms, source kinds, filters and profile with gated key" {
+    for opted in [false, true] {
+        let result = import_collection(COLLECTION, Options { include_stream_key: opted, basic_ini: .Some(INI), service_json: .Some(SERVICE) })?
+        assert result.sources_imported == 10 && result.scenes_imported == 2
+        assert result.stream_key.is_some() == opted
+        if result.stream_key is .Some(key) { assert key.to_str()? == "mock-secret-42" }
+        let setup = result.setup_json
+        let doc = std.json.Doc.parse(setup)?
+        let root = doc.root()
+        let ids = std.BTreeSet.new<str>()
+        let sources = root.get("sources") ?? root
+        let it = sources.elems()
+        while it.next(sources) is .Some(src) { assert ids.insert(text(src, "id")) }
+        assert ids.len() == 10 && ids.contains("cam") && ids.contains("cam-2") && ids.contains("cam-3")
+        let canvas = root.get("canvas") ?? root
+        assert number(canvas, "width", 0.0) == 2560.0 && number(canvas, "height", 0.0) == 1440.0
+        assert number(canvas, "fps", 0.0) == 60.0
+        let stream = root.get("stream") ?? root
+        assert text(stream, "service") == "twitch" && text(stream, "server") == "rtmps://video.example/app"
+        assert number(stream, "video_bitrate_kbps", 0.0) == 4500.0 && number(stream, "audio_bitrate_kbps", 0.0) == 160.0
+        assert !setup.contains("mock-secret-42") && !setup.contains("pwd") && !setup.contains("hidden")
+        assert !setup.contains("never-copy") && !setup.contains("/avoid") && !setup.contains("third_party")
+        assert result.skipped.len() == 5
+        let vst = 0u64
+        for item in result.skipped {
+            if item.obs_type.starts_with("vst") {
+                assert item.reason.contains("VST")
+                vst += 1
+            }
+        }
+        assert vst == 3
+        assert result.warnings.len() == 1
+        for warning in result.warnings {
+            assert !warning.message.contains("mock-secret-42") && !warning.path.contains("mock-secret-42") && !warning.kind.contains("mock-secret-42")
+        }
+        for term in ["\"sample_rate\":44100", "\"width\":1280", "\"height\":720", "\"container\":\"mp4\"",
+                     "\"kind\":\"microphone\"", "system_audio", "display", "camera", "image", "window", "browser", "media", "On air", "#ff0000",
+                     "\"scene\":\"cards\"", "\"source\":\"cam-2\"", "\"children\":[{", "\"width\":240", "\"height\":600", "\"left\":20",
+                     "\"visible\":false", "\"rotate\":90", "\"fit\":\"contain\"", "\"flip_horizontal\":true", "\"muted\":true", "\"gain_db\":-6",
+                     "noise_gate", "compressor", "limiter", "expander", "equalizer", "slide", "swipe", "fade", "cut", "\"duration_ms\":550"] {
+            std.r#test.assert_msg(setup.contains(term), term)
+        }
+        assert text(root.get("transition") ?? root, "kind") == "slide"
+    }
+}
+
+test "bad profiles, cycles, limits and duplicate key material fail without input excerpts" {
+    let service = Options { service_json: .Some(SERVICE) }
+    for raw in ["{\"sources\":[],\"name\":\"mock-secret-42\"}", "mock-secret-42", "{\"sources\":{}}",
+                "{\"sources\":[{\"id\":\"scene\",\"name\":\"x\",\"settings\":{\"items\":[{\"name\":\"x\"}]}}]}",
+                "[".repeat(64), "{\"sources\":[${"0,".repeat(4096)}0]}"] {
+        let result = try import_collection(raw, service)
+        assert result.is_err()
+        if result is .Err(e) { assert !"$e".contains("mock-secret-42") }
+    }
+    let bad = try import_collection(COLLECTION, Options { service_json: .Some("mock-secret-42") })
+    assert bad.is_err()
+    let ok = import_collection("{\"sources\":[]}", Options { basic_ini: .Some("[Video]\nFPSType=1\nFPSInt=48\nFPSCommon=30\nFPSDen=0") })?
+    assert ok.setup_json.contains("\"fps\":48")
+}
+
+test "collection fuzz" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..t.pick(64) { bytes.push(t.pick(256).to_u8()) }
+    let raw = try import_collection(bytes, Options { service_json: .Some(SERVICE) })
+    if raw is .Ok(r) { assert r.stream_key.is_none() && !r.setup_json.contains("mock-secret-42") }
+    let name = std.json.encode(std.text.from_utf8_lossy(bytes))
+    let types = ["scene", "group", "image_source", "color_source", "dshow_input", "vst_filter", "other"]
+    let tag = types[t.pick(types.len())]
+    let input = "{\"sources\":[{\"name\":$name,\"id\":\"$tag\"},{\"name\":\"scene-$seed\",\"id\":\"scene\",\"settings\":{\"items\":[{\"name\":$name}]}}]}"
+    let result = import_collection(input, Options { include_stream_key: t.pick(2) == 1, service_json: .Some(SERVICE) })?
+    assert !result.setup_json.contains("mock-secret-42")
+    let _ = std.json.Doc.parse(result.setup_json)?
+}

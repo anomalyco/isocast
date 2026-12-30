@@ -1,0 +1,145 @@
+namespace isocast.obs
+
+priv struct Placement {
+    priv target: u64,
+    priv x: i64, priv y: i64, priv width: u64, priv height: u64,
+    priv crop: [u64; 4],
+    priv fit: str, priv angle: f64, priv flip_x: bool, priv flip_y: bool,
+    priv visible: bool, priv locked: bool,
+}
+
+priv fn place(item: std.json.DocNode, index: u64, e: Entry) -> Placement {
+    let pos = item.get("pos") ?? item
+    let scale = item.get("scale") ?? item
+    let bounds = item.get("bounds") ?? item
+    let sx = number(scale, "x", 1.0)
+    let sy = number(scale, "y", 1.0)
+    let crop = [0u64, 0, 0, 0]
+    let sides = ["crop_left", "crop_top", "crop_right", "crop_bottom"]
+    for i in 0..4 { crop[i] = number(item, sides[i], 0.0).clamp(0.0, 16384.0).to_u64() }
+    let vw = (e.width.to_f64() - (crop[0] + crop[2]).to_f64()).clamp(1.0, 16384.0)
+    let vh = (e.height.to_f64() - (crop[1] + crop[3]).to_f64()).clamp(1.0, 16384.0)
+    let width = vw * sx.abs()
+    let height = vh * sy.abs()
+    let mode = number(item, "bounds_type", 0.0).to_i64()
+    let fit = "stretch"
+    if mode >= 1 && mode <= 6 {
+        width = number(bounds, "x", width)
+        height = number(bounds, "y", height)
+        match mode {
+            2 => fit = "contain",
+            3 => fit = "cover",
+            4 => height = width * vh / vw,
+            5 => width = height * vw / vh,
+            6 => {
+                let factor = (width / vw).clamp(0.0, 1.0)
+                let k = (height / vh).clamp(0.0, factor)
+                width = vw * k
+                height = vh * k
+            },
+            _ => {},
+        }
+    }
+    width = width.clamp(1.0, 65536.0)
+    height = height.clamp(1.0, 65536.0)
+    let align = number(item, "align", 5.0).to_i64()
+    let angle = number(item, "rot", 0.0)
+    let radians = angle * 0.017453292519943295
+    let dx = if align & 1 != 0 { width / 2.0 } else if align & 2 != 0 { -width / 2.0 } else { 0.0 }
+    let dy = if align & 4 != 0 { height / 2.0 } else if align & 8 != 0 { -height / 2.0 } else { 0.0 }
+    let x = number(pos, "x", 0.0) + dx * radians.cos() - dy * radians.sin() - width / 2.0
+    let y = number(pos, "y", 0.0) + dx * radians.sin() + dy * radians.cos() - height / 2.0
+    Placement {
+        target: index, x: x.round().to_i64(), y: y.round().to_i64(), width: width.round().to_u64(), height: height.round().to_u64(),
+        crop, fit, angle, flip_x: sx < 0.0, flip_y: sy < 0.0,
+        visible: flag(item, "visible", true), locked: flag(item, "locked", false),
+    }
+}
+
+priv fn graph(nodes: Vec<std.json.DocNode>, c: Catalog, mut report: ImportResult) -> Vec<Vec<Placement>> fails { Error } {
+    let edges: Vec<Vec<Placement>> = []
+    let total = 0u64
+    for i in 0..nodes.len() {
+        let items: Vec<Placement> = []
+        let e = c.entries[i]
+        if e.kind == "scene" || e.kind == "group" {
+            let s = nodes[i].get("settings") ?? nodes[i]
+            let list = s.get("items") ?? s
+            let it = list.elems()
+            while it.next(list) is .Some(item) {
+                total += 1
+                if total > 10000 { fail .CountLimit }
+                if flag(item, "group_item_backup", false) { continue }
+                let uuid = text(item, "source_uuid")
+                let target = c.uuids.get_cloned(uuid) ?? c.names.get_cloned(text(item, "name")) ?? nodes.len()
+                if target >= nodes.len() || c.entries[target].kind.is_empty() {
+                    report.warnings.push(Warning { path: "items[$total]", kind: "missing_source", message: "Scene item skipped: no matching source" })
+                    continue
+                }
+                items.push(place(item, target, c.entries[target]))
+            }
+        }
+        edges.push(move items)
+    }
+    edges
+}
+
+// Cache subtree heights, not just visited bits: a shared subtree may be
+// reached again by a longer path. Reject cycles before expanding any group.
+priv fn height(edges: Vec<Vec<Placement>>, i: u64, depth: u64, mut memo: Vec<u64>) -> u64 fails { Error } {
+    if depth > 24 { fail .CountLimit }
+    if memo[i] == 1 { fail .CyclicScene }
+    if memo[i] > 1 { return memo[i] - 2 }
+    memo[i] = 1
+    let h = 0u64
+    for item in edges[i] {
+        let child = height(edges, item.target, depth + 1, mut memo)?
+        h = std.num.max(h, child + 1)
+        if h > 24 { fail .CountLimit }
+    }
+    memo[i] = h + 2
+    h
+}
+
+priv fn write_items(mut w: std.json.Writer, c: Catalog, edges: Vec<Vec<Placement>>, parent: u64, mut total: u64) fails { Error } {
+    w.begin_array()
+    for p in edges[parent] {
+        total += 1
+        if total > 10000 { fail .CountLimit }
+        let e = c.entries[p.target]
+        w.begin_object()
+        w.field_str("id", "item-$total")
+        if e.kind == "group" {
+            w.key("children")
+            write_items(mut w, c, edges, p.target, mut total)?
+        } else {
+            w.field_str(if e.kind == "scene" { "scene" } else { "source" }, e.id)
+        }
+        w.field_bool("visible", p.visible)
+        w.field_bool("locked", p.locked)
+        w.field_str("fit", p.fit)
+        w.key("rect")
+        w.begin_object()
+        w.field_i64("x", p.x)
+        w.field_i64("y", p.y)
+        w.field_u64("width", p.width)
+        w.field_u64("height", p.height)
+        w.end_object()
+        w.key("crop")
+        w.begin_object()
+        let names = ["left", "top", "right", "bottom"]
+        for i in 0..4 { w.field_u64(names[i], p.crop[i]) }
+        w.end_object()
+        w.key("style")
+        w.begin_object()
+        w.key("transform")
+        w.begin_object()
+        w.field_f64("rotate", p.angle)
+        w.field_bool("flip_horizontal", p.flip_x)
+        w.field_bool("flip_vertical", p.flip_y)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}

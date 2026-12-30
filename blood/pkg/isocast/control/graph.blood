@@ -1,0 +1,108 @@
+namespace isocast.control
+
+pub const MAIN_CANVAS: u64 = 1
+pub const STREAM_SINK: u64 = 2
+pub const RECORD_SINK: u64 = 3
+pub const FIRST_SOURCE: u64 = 1024
+
+priv fn source_failovers(s: isocast.proto.Setup) -> Vec<mediagraph.Failover> {
+    let out: Vec<mediagraph.Failover> = []
+    for i in 0..s.sources.len() {
+        out.push(mediagraph.Failover.new(mediagraph.Failover.Config {
+            live_id: FIRST_SOURCE + i, fallback_id: 0, min_bitrate_kbps: 0, max_stale_ms: 1500,
+            max_loss_ppm: 100000, trip_hold_ms: 500, recover_hold_ms: 2000, min_dwell_ms: 1000,
+            degraded: .FreezeLast }))
+    }
+    out
+}
+
+priv fn encode(mut g: mediagraph.Graph, input: u64, id: u64, class: mediagraph.SinkClass, name: str) {
+    let engine: codec.Engine = if name == "av1" { .Av1 } else if name.starts_with("prores") { .ProRes } else { .H26x }
+    g.add(id + 10000, .Encoder { input: .Video, engine })
+    g.add(id, .Sink { class, inputs: mediagraph.Ports { compressed: true, audio: true } })
+    g.connect(input, id + 10000, .Video)
+    g.connect(id + 10000, id, .Compressed)
+}
+
+/// Numeric node ids are assigned locally. User strings never become keys in
+/// the graph compiler's internal maps. Dormant sinks make no upstream demand.
+pub fn build_graph(c: Controller) -> mediagraph.CompiledGraph fails { mediagraph.Error } {
+    let g = mediagraph.Graph {}
+    let s = c.setup
+    let a = s.canvas
+    g.add(0, .Source(mediagraph.VIDEO))
+    g.add(MAIN_CANVAS, .Canvas { width: a.width, height: a.height })
+    let iso = isocast.proto.strings(isocast.proto.get(s.recording.iso, "sources"))
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
+        let id = FIRST_SOURCE + i
+        let audio = audio_only(src.kind)
+        g.add(id, .Source(mediagraph.Ports { video: !audio, audio: true }))
+        if audio { continue }
+        let in_scene = s.scenes.is_empty()
+        for sc in s.scenes {
+            if sc.id != c.scene { continue }
+            for item in sc.items { if item.visible && item.source == src.id { in_scene = true } }
+        }
+        if in_scene { g.connect(id, MAIN_CANVAS, .Video) }
+        if src.iso || (isocast.proto.flag(s.recording.iso, "enabled", false) && iso.contains(src.id)) {
+            encode(mut g, id, 2048 + i, .IsoRecord, s.recording.codec)
+            route_audio(mut g, s, isocast.proto.get(s.recording.iso, "audio"), 2048 + i)
+        }
+    }
+    encode(mut g, MAIN_CANVAS, STREAM_SINK, .ProgramStream, "h264")
+    let tracks = isocast.proto.get(isocast.proto.get(isocast.proto.get(s.raw, "recording"), "program"), "audio")
+    route_audio(mut g, s, tracks, STREAM_SINK)
+    if s.recording.enabled {
+        encode(mut g, MAIN_CANVAS, RECORD_SINK, .ProgramRecord, s.recording.codec)
+        route_audio(mut g, s, tracks, RECORD_SINK)
+    }
+    for i in 0..s.canvases.len() {
+        let extra = s.canvases[i]
+        let id = 3072 + i
+        g.add(id, .Canvas { width: extra.width, height: extra.height })
+        wire_extra(mut g, c, extra.id, id)
+        if extra.recording.is_object() { encode(mut g, id, 4096 + i, .ProgramRecord, s.recording.codec) }
+        if extra.stream.is_object() { encode(mut g, id, 5120 + i, .ProgramStream, "h264") }
+    }
+    g.compile()?
+}
+
+pub fn stream_demand(c: Controller) -> mediagraph.SinkDemand fails { mediatime.Error } {
+    let live = c.setup.stream
+    let fps = mediatime.Rate.new(c.setup.canvas.fps.to_u64(), 1)?
+    mediagraph.SinkDemand { id: STREAM_SINK, video: .Some(mediagraph.VideoDemand {
+        width: live.width, height: live.height, max_rate: fps }) }
+}
+priv fn canvas_input(s: isocast.proto.Setup, scene_id: str, extra: str) -> std.json.Value {
+    for sc in isocast.proto.items(isocast.proto.get(s.raw, "scenes")) {
+        if isocast.proto.text(sc, "id", "") != scene_id { continue }
+        if extra == "vertical" && isocast.proto.get(sc, "vertical").is_object() { return isocast.proto.get(sc, "vertical") }
+        return isocast.proto.get(isocast.proto.get(sc, "canvases"), extra)
+    }
+    .Null
+}
+
+/// Explicit layouts can consume a source that the main canvas does not.
+priv fn wire_extra(mut g: mediagraph.Graph, c: Controller, canvas: str, target: u64) {
+    let layout = canvas_input(c.setup, c.scene, canvas)
+    if !layout.is_object() { g.connect(MAIN_CANVAS, target, .Video); return }
+    for it in isocast.proto.items(isocast.proto.get(layout, "items")) {
+        if !isocast.proto.flag(it, "visible", true) { continue }
+        let src = isocast.proto.text(it, "source", "")
+        if (c.setup.sources.find_index { s => s.id == src }) is .Some(i) && !audio_only(c.setup.sources[i].kind) {
+            g.connect(FIRST_SOURCE + i, target, .Video)
+        }
+    }
+}
+
+priv fn audio_only(kind: str) -> bool {
+    kind == "tone" || kind == "mic" || kind == "microphone" || kind == "system_audio" || kind == "application_audio"
+}
+priv fn route_audio(mut g: mediagraph.Graph, setup: isocast.proto.Setup, tracks: std.json.Value, sink: u64) {
+    for id in isocast.proto.strings(tracks) {
+        if (setup.sources.find_index { s => s.id == id }) is .Some(i) {
+            g.connect(FIRST_SOURCE + i, sink, .Audio)
+        }
+    }
+}

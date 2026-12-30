@@ -1,0 +1,164 @@
+namespace ipc
+
+@derive(std.Eq, Copy, Show)
+pub enum Error {
+    Disabled, Invalid, Oversize, Backpressure, NotFound, Exists, Denied, InvalidHandle, Io(i32),
+}
+
+@derive(std.Eq, Copy)
+pub struct PeerCred {
+    pub uid: u32, pub gid: u32, pub pid: Option<u32>, pub is_same_user: bool,
+}
+
+/// The limit excludes LF and includes an optional trailing CR. A true result
+/// lends value() until the next byte. Oversize is reported once, then drained.
+pub struct LineCodec {
+    priv limit: u64, priv data: Vec<u8> = [], priv drain: bool = false, priv done: bool = false,
+}
+
+pub fn LineCodec.new(max_bytes: u32) -> LineCodec fails { Error } {
+    if max_bytes > MAX_BYTES { fail .Invalid }
+    LineCodec { limit: max_bytes.to_u64() }
+}
+
+pub fn LineCodec.feed(mut c: LineCodec, byte: u8) -> bool fails { Error } {
+    if c.drain {
+        if byte == '\n' { c.drain = false }
+        return false
+    }
+    if c.done { c.data.clear(); c.done = false }
+    if byte == '\n' {
+        let n = c.data.len()
+        if n > 0 && c.data[n - 1] == '\r' { c.data.truncate(n - 1) }
+        c.done = true
+        return true
+    }
+    if c.data.len() == c.limit { c.data.clear(); c.drain = true; fail .Oversize }
+    c.data.push(byte)
+    false
+}
+
+pub fn LineCodec.value(c: LineCodec) -> [u8] { c.data.view_of() }
+
+@derive(Copy)
+pub enum Endian { Little, Big }
+
+/// Never reserve the advertised length. Skip rejected frames in constant space.
+pub struct FrameCodec {
+    priv order: Endian, priv limit: u32, priv prefix: [u8; 4] = [0; 4],
+    priv used: u64 = 0, priv left: u32 = 0, priv drain: bool = false, priv data: Vec<u8> = [],
+}
+
+pub fn FrameCodec.new(max_bytes: u32, order: Endian) -> FrameCodec fails { Error } {
+    if max_bytes > MAX_BYTES { fail .Invalid }
+    FrameCodec { order, limit: max_bytes }
+}
+
+pub fn FrameCodec.prefix(c: FrameCodec, len: u64) -> [u8; 4] fails { Error } {
+    if len > c.limit.to_u64() { fail .Oversize }
+    let out = [0u8; 4]
+    match c.order {
+        .Little => std.bytes.store_u32_le_slice(mut out, 0, len.to_u32()),
+        .Big => std.bytes.store_u32_be_slice(mut out, 0, len.to_u32()),
+    }
+    out
+}
+
+pub fn FrameCodec.feed(mut c: FrameCodec, byte: u8) -> bool fails { Error } {
+    if c.left > 0 {
+        c.left -= 1
+        if c.drain { return false }
+        c.data.push(byte)
+        return c.left == 0
+    }
+    if c.used == 0 { c.data.clear() }
+    c.prefix[c.used] = byte
+    c.used += 1
+    if c.used < 4 { return false }
+    c.used = 0
+    c.left = match c.order {
+        .Little => std.bytes.load_u32_le(c.prefix, 0),
+        .Big => std.bytes.load_u32_be(c.prefix, 0),
+    }
+    c.drain = c.left > c.limit
+    if c.drain { fail .Oversize }
+    c.left == 0
+}
+
+pub fn FrameCodec.value(c: FrameCodec) -> [u8] { c.data.view_of() }
+
+pub const MAX_BYTES: u32 = 67_108_864
+
+/// Fixed allocation. Charge the whole message before copying either span.
+/// After a partial send, consume only the accepted bytes and peek again.
+pub struct Outbox {
+    priv buf: Vec<u8>, priv head: u64 = 0, priv count: u64 = 0, priv peak: u64 = 0,
+}
+
+pub fn Outbox.new(cap: u32) -> Outbox fails { Error } {
+    if cap == 0 || cap > MAX_BYTES { fail .Invalid }
+    Outbox { buf: Vec.zeroed_u8(cap.to_u64()) }
+}
+pub fn Outbox.default() -> Outbox { Outbox { buf: Vec.zeroed_u8(1_048_576) } }
+pub fn Outbox.is_empty(q: Outbox) -> bool { q.count == 0 }
+pub fn Outbox.len(q: Outbox) -> u64 { q.count }
+pub fn Outbox.high_water(q: Outbox) -> u64 { q.peak }
+
+@budget(max_heap_allocs: 0)
+pub fn Outbox.try_push(mut q: Outbox, bytes: [u8]) fails { Error } {
+    let cap = q.buf.len()
+    if bytes.len() > cap - q.count { fail .Backpressure }
+    let at = (q.head + q.count) % cap
+    let first = std.num.min(cap - at, bytes.len())
+    q.buf.copy_from_slice(at, bytes, 0, first)
+    q.buf.copy_from_slice(0, bytes, first, bytes.len() - first)
+    q.count += bytes.len()
+    q.peak = std.num.max(q.peak, q.count)
+}
+
+pub fn Outbox.peek(q: Outbox) -> [u8] {
+    q.buf[q.head..std.num.min(q.buf.len(), q.head + q.count)]
+}
+
+pub fn Outbox.consume(mut q: Outbox, n: u64) fails { Error } {
+    if n > q.count { fail .Invalid }
+    q.count -= n
+    q.head = if q.count == 0 { 0 } else { (q.head + n) % q.buf.len() }
+}
+
+test "line overflow drains through LF and preserves the next line" {
+    let c = LineCodec.new(3)?
+    for b in b"abc" { assert !c.feed(b)? }
+    assert (try c.feed('d')) is .Err(.Oversize)
+    for b in b"excess\nok\r" { assert !c.feed(b)? }
+    assert c.feed('\n')? && c.value() == b"ok"
+    assert c.feed('\n')? && c.value().len() == 0
+}
+
+test "frame prefix, zero length, bounded discard and recovery in both orders" {
+    for order in [Endian.Little, Endian.Big] {
+        let c = FrameCodec.new(2, order)?
+        let other = FrameCodec.new(8, order)?
+        let long = other.prefix(3)?
+        for i in 0u64..3 { assert !c.feed(long[i])? }
+        assert (try c.feed(long[3])) is .Err(.Oversize)
+        for b in b"abc" { assert !c.feed(b)? }
+        for b in c.prefix(2)? { assert !c.feed(b)? }
+        assert !c.feed(0)? && c.feed(1)? && c.value() == b"\x00\x01"
+        for i in 0u64..4 { assert c.feed(0)? == (i == 3) }
+    }
+}
+
+test "wrapped outbox rejects whole messages without cursor drift" {
+    let q = Outbox.new(5)?
+    q.try_push(b"abcd")?
+    q.consume(3)?
+    q.try_push(b"efgh")?
+    assert (try q.try_push(b"x")) is .Err(.Backpressure)
+    assert q.peek() == b"de" && q.high_water() == 5
+    q.consume(2)?
+    assert q.peek() == b"fgh"
+    assert (try q.consume(4)) is .Err(.Invalid)
+    q.consume(3)?
+    assert q.is_empty()
+}

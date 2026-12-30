@@ -1,0 +1,273 @@
+namespace layout
+
+@derive(Copy) pub enum Easing {
+    Linear, EaseIn, EaseOut, EaseInOut, CubicBezier(f32, f32, f32, f32),
+    Spring { stiffness: f32, damping: f32, mass: f32 }
+}
+priv fn cubic(a: f32, b: f32, u: f32) -> f32 {
+    let v = 1.0 - u
+    u * (3.0 * v * (v * a + u * b) + u * u)
+}
+// Invert the time curve with bracketed Newton steps, falling back to bisection.
+priv fn bezier(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let x = unit(a)
+    let y = unit(c)
+    let lo = 0.0f32
+    let hi = 1.0f32
+    let u = t
+    for i in 0..24 {
+        let error = cubic(x, y, u) - t
+        if error.abs() < 0.0000001 { break }
+        if error > 0.0 { hi = u } else { lo = u }
+        let v = 1.0 - u
+        let slope = 3.0 * (v * v * x + 2.0 * v * u * (y - x) + u * u * (1.0 - y))
+        let next = if i < 8 && slope > 0.000001 { u - error / slope } else { lo }
+        u = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+    }
+    finite(cubic(finite(b), finite(d), u))
+}
+
+// Unit step, initially at rest. In the overdamped case use the product of
+// the roots to recover the slow pole without subtracting near-equal rates.
+priv fn spring(t: f32, stiffness: f32, damping: f32, mass: f32) -> f32 {
+    if size(stiffness) == 0.0 || size(mass) == 0.0 || !damping.is_finite() || damping < 0.0 { return t }
+    let m = mass.to_f64()
+    let k = stiffness.to_f64() / m
+    let a = damping.to_f64() / (2.0 * m)
+    let s = t.to_f64()
+    let q = k - a * a
+    let remaining = if q.abs() <= k * 0.00000001 {
+        (-a * s).exp() * (1.0 + a * s)
+    } else if q > 0.0 {
+        let w = q.sqrt()
+        let (sn, cs) = (w * s).sin_cos()
+        (-a * s).exp() * (cs + a / w * sn)
+    } else {
+        let fast = a + (-q).sqrt()
+        let slow = k / fast
+        (fast * (-slow * s).exp() - slow * (-fast * s).exp()) / (fast - slow)
+    }
+    finite((1.0 - remaining).to_f32())
+}
+/// One normalized second, with exact endpoints. Overshoot is allowed for geometry.
+pub fn Easing.sample(e: Easing, progress: f32) -> f32 {
+    let t = unit(progress)
+    if t == 0.0 || t == 1.0 { return t }
+    match e {
+        .Linear => t, .EaseIn => t * t, .EaseOut => t * (2.0 - t),
+        .EaseInOut => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * (1.0 - t) * (1.0 - t) },
+        .CubicBezier(a, b, c, d) => bezier(t, a, b, c, d),
+        .Spring { stiffness, damping, mass } => spring(t, stiffness, damping, mass)
+    }
+}
+@derive(Copy, Eq) pub struct Pose {
+    pub rect: Rect = Rect {}, pub opacity: f32 = 1.0, pub rotation_rad: f32 = 0.0,
+    pub corner_radius: f32 = 0.0, pub scale_x: f32 = 1.0, pub scale_y: f32 = 1.0
+}
+@derive(Copy) pub struct Keyframe { pub t: f32, pub pose: Pose, pub easing: Easing = .Linear }
+priv fn normalized(p: Pose) -> Pose {
+    Pose { rect: clean(p.rect), opacity: unit(p.opacity), rotation_rad: finite(p.rotation_rad),
+        corner_radius: size(p.corner_radius), scale_x: finite(p.scale_x), scale_y: finite(p.scale_y) }
+}
+priv fn blend(from: Pose, to: Pose, t: f32) -> Pose {
+    let a = normalized(from)
+    let b = normalized(to)
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    let r = rect(a.rect.x.lerp(b.rect.x, t), a.rect.y.lerp(b.rect.y, t),
+        a.rect.w.lerp(b.rect.w, t), a.rect.h.lerp(b.rect.h, t))
+    normalized(Pose { rect: r, opacity: a.opacity.lerp(b.opacity, t), rotation_rad: a.rotation_rad.lerp(b.rotation_rad, t),
+        corner_radius: a.corner_radius.lerp(b.corner_radius, t), scale_x: a.scale_x.lerp(b.scale_x, t),
+        scale_y: a.scale_y.lerp(b.scale_y, t) })
+}
+/// Unsorted tracks are accepted. Last duplicate wins; easing belongs to the left endpoint.
+pub fn sample_keyframes(kfs: [Keyframe], t: f32) -> Pose {
+    let time = finite(t)
+    let left: Option<Keyframe> = .None
+    let right: Option<Keyframe> = .None
+    for k in kfs {
+        if !k.t.is_finite() { continue }
+        if k.t <= time {
+            if left is .Some(prev) { if k.t < prev.t { continue } }
+            left = .Some(k)
+        } else {
+            if right is .Some(next) { if k.t > next.t { continue } }
+            right = .Some(k)
+        }
+    }
+    match (left, right) {
+        (.Some(a), .Some(b)) => {
+            let x = (time.to_f64() - a.t.to_f64()) / (b.t.to_f64() - a.t.to_f64())
+            blend(a.pose, b.pose, a.easing.sample(x.to_f32()))
+        },
+        (.Some(a), .None) => normalized(a.pose),
+        (.None, .Some(b)) => normalized(b.pose),
+        (.None, .None) => Pose {}
+    }
+}
+
+@derive(Copy) pub enum Dir { Left, Right, Up, Down }
+@derive(Copy) pub enum Transition { Cut, Fade, Slide(Dir), Push(Dir), Wipe(Dir), Zoom, Flip }
+pub struct Item { pub item_id: str = "", pub source_id: str = "", pub pose: Pose }
+pub struct EvaluatedItem {
+    pub item_id: str, pub source_id: str, pub pose: Pose, pub clip: Rect, pub incoming: bool
+}
+priv fn shift(r: Rect, d: Dir, t: f32, b: Rect) -> Rect {
+    match d {
+        .Left => rect(r.x - b.w * t, r.y, r.w, r.h), .Right => rect(r.x + b.w * t, r.y, r.w, r.h),
+        .Up => rect(r.x, r.y - b.h * t, r.w, r.h), .Down => rect(r.x, r.y + b.h * t, r.w, r.h)
+    }
+}
+priv fn wipe(b: Rect, dir: Dir, t: f32) -> Rect {
+    let w = b.w * t
+    let h = b.h * t
+    match dir {
+        .Left => rect(b.x + b.w - w, b.y, w, b.h), .Right => rect(b.x, b.y, w, b.h),
+        .Up => rect(b.x, b.y + b.h - h, b.w, h), .Down => rect(b.x, b.y, b.w, h)
+    }
+}
+priv fn evaluate(item: Item, incoming: bool, kind: Transition, t: f32, b: Rect) -> EvaluatedItem {
+    let p = normalized(item.pose)
+    let clip = b
+    let alpha = if incoming { unit(t) } else { 1.0 - unit(t) }
+    match kind {
+        .Cut => (),
+        .Fade | .Flip => { p.opacity *= alpha },
+        .Slide(d) => { if incoming { p.rect = shift(p.rect, d, t - 1.0, b) } },
+        .Push(d) => { p.rect = shift(p.rect, d, if incoming { t - 1.0 } else { t }, b) },
+        .Wipe(d) => { if incoming { clip = wipe(b, d, unit(t)) } },
+        .Zoom => {
+            let z = if incoming { 0.8 + 0.2 * t } else { 1.0 + 0.2 * t }
+            let cx = b.x + b.w * 0.5
+            let cy = b.y + b.h * 0.5
+            let r = p.rect
+            p.rect = rect(cx + (r.x - cx) * z, cy + (r.y - cy) * z, r.w * z, r.h * z)
+            p.corner_radius *= z
+            p.opacity *= alpha
+        }
+    }
+    EvaluatedItem { item_id: item.item_id.clone(), source_id: item.source_id.clone(),
+        pose: normalized(p), clip, incoming }
+}
+
+/// Back to front. FLIP reserves exact item matches first, then pairs remaining
+/// occurrences by nonempty source id. Every input participates at most once.
+pub fn eval_transition(from_items: [Item], to_items: [Item], kind: Transition, progress: f32,
+    easing: Easing, viewport: Rect) -> Vec<EvaluatedItem> {
+    let b = clean(viewport)
+    let t = easing.sample(progress)
+    let out: Vec<EvaluatedItem> = []
+    if kind is .Cut || unit(progress) == 1.0 || unit(progress) == 0.0 {
+        let incoming = kind is .Cut || unit(progress) == 1.0
+        let items = if incoming { to_items } else { from_items }
+        for item in items { out.push(evaluate(item, incoming, .Cut, t, b)) }
+        return out
+    }
+    let used = Vec.filled(from_items.len(), false)
+    let pairs: Vec<Option<u64>> = Vec.filled(to_items.len(), .None)
+    if kind is .Flip {
+        for exact in [true, false] {
+            for j in 0..to_items.len() {
+                if pairs[j] is .Some(_) { continue }
+                let target = to_items[j]
+                for i in 0..from_items.len() {
+                    if used[i] { continue }
+                    let old = from_items[i]
+                    let same = if exact { target.item_id != "" && target.item_id == old.item_id }
+                        else { target.source_id != "" && target.source_id == old.source_id }
+                    if same { used[i] = true; pairs[j] = .Some(i); break }
+                }
+            }
+        }
+    }
+    for i in 0..from_items.len() {
+        if !used[i] { out.push(evaluate(from_items[i], false, kind, t, b)) }
+    }
+    for j in 0..to_items.len() {
+        let item = evaluate(to_items[j], true, kind, t, b)
+        if pairs[j] is .Some(i) { item.pose = blend(from_items[i].pose, to_items[j].pose, t) }
+        out.push(move item)
+    }
+    out
+}
+
+test "time inversion, flat tangents, spring regimes and unsorted keyframes" {
+    let ease = Easing.CubicBezier(0.25, 0.1, 0.25, 1.0)
+    assert (ease.sample(0.5) - 0.802403).abs() < 0.00001
+    assert (Easing.CubicBezier(1.0, 0.0, 0.0, 1.0).sample(0.5) - 0.5).abs() < 0.00001
+    for d in [8.0f32, 20.0, 30.0] {
+        let e = Easing.Spring { stiffness: 100.0, damping: d, mass: 1.0 }
+        let expected = if d == 8.0 { 1.218883f32 } else if d == 20.0 { 0.908422f32 } else { 0.745938f32 }
+        assert (e.sample(0.4) - expected).abs() < 0.001
+        assert e.sample(0.0) == 0.0 && e.sample(1.0) == 1.0
+    }
+    let a = Pose { opacity: 0.0 }
+    let z = Pose { rect: rect(40.0, 80.0, 10.0, 10.0), rotation_rad: 2.0, corner_radius: 8.0, scale_x: 3.0 }
+    let ks = [Keyframe { t: 3.0, pose: z }, Keyframe { t: 1.0, pose: a, easing: .EaseIn }]
+    let p = sample_keyframes(ks, 2.0)
+    assert p.rect.x == 10.0 && p.opacity == 0.25 && p.scale_x == 1.5 && p.rotation_rad == 0.5
+    assert p.corner_radius == 2.0 && sample_keyframes(ks, -1.0) == a && sample_keyframes(ks, 8.0) == z
+    assert sample_keyframes([], 0.0) == Pose {}
+}
+test "cut, fade, slide, push, directional clip and center zoom" {
+    let b = rect(0.0, 0.0, 200.0, 100.0)
+    let old = [Item { item_id: "old", pose: Pose { rect: b } }]
+    let next = [Item { item_id: "new", pose: Pose { rect: b } }]
+    assert eval_transition(old, next, .Cut, 0.0, .Linear, b)[0].incoming
+    let fade = eval_transition(old, next, .Fade, 0.25, .Linear, b)
+    assert fade[0].pose.opacity == 0.75 && fade[1].pose.opacity == 0.25
+    let slide = eval_transition(old, next, .Slide(.Left), 0.5, .Linear, b)
+    assert slide[0].pose.rect.x == 0.0 && slide[1].pose.rect.x == 100.0
+    let push = eval_transition(old, next, .Push(.Up), 0.5, .Linear, b)
+    assert push[0].pose.rect.y == -50.0 && push[1].pose.rect.y == 50.0
+    let wipe = eval_transition(old, next, .Wipe(.Left), 0.25, .Linear, b)
+    assert wipe[1].clip == rect(150.0, 0.0, 50.0, 100.0)
+    let zoom = eval_transition(old, next, .Zoom, 0.5, .Linear, b)
+    assert (zoom[1].pose.rect.w - 180.0).abs() < 0.001 && zoom[0].pose.rect.w > 200.0
+}
+test "flip reserves exact ids before source fallbacks, fades unmatched layers" {
+    let b = rect(0.0, 0.0, 200.0, 100.0)
+    let a = Pose { rect: b }
+    let z = Pose { rect: Rect { x: 80.0, w: 100.0, h: 50.0 } }
+    let old = [Item { item_id: "pin", source_id: "camera", pose: a },
+        Item { source_id: "camera", pose: z }, Item { pose: a }]
+    let next = [Item { source_id: "camera", pose: z }, Item { item_id: "pin", pose: z }, Item { pose: a }]
+    let items = eval_transition(old, next, .Flip, 0.5, .EaseInOut, b)
+    assert items.len() == 4 && items[1].pose == z && items[2].pose.rect.x == 40.0
+    assert items[0].pose.opacity == 0.5 && items[3].pose.opacity == 0.5
+    assert eval_transition(old, next, .Flip, 1.0, .EaseOut, b).len() == 3
+}
+test "nonfinite keyframes, easing controls and transforms cannot escape" {
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    let p = Pose { rect: Rect { x: inf, y: nan, w: -1.0, h: inf }, scale_x: nan, corner_radius: inf, opacity: nan }
+    let e = Easing.Spring { stiffness: inf, damping: nan, mass: 0.0 }
+    assert e.sample(0.5) == 0.5 && Easing.CubicBezier(nan, inf, nan, inf).sample(0.5).is_finite()
+    let sampled = sample_keyframes([Keyframe { t: nan, pose: Pose {} }, Keyframe { t: 0.0, pose: p }], nan)
+    assert sampled.rect == Rect {} && sampled.opacity == 0.0 && sampled.scale_x == 0.0 && sampled.corner_radius == 0.0
+    let items = eval_transition([], [Item { pose: p }], .Wipe(.Up), 0.5, e, p.rect)
+    assert items[0].clip == Rect {} && items[0].pose == sampled
+}
+
+test "fuzz finite layout and motion" (seed: u64, mut t: std.Tape) {
+    let x = std.f32.from_bits(t.pick_any().to_u32())
+    let y = std.f32.from_bits(t.pick_any().to_u32())
+    let z = std.f32.from_bits(t.pick_any().to_u32())
+    let b = Rect { x, y, w: z, h: x }
+    let f = Flex { gap: x, wrap: t.bool(), direction: if t.bool() { .Row } else { .Column } }
+    let g = Grid { columns: [.Fr(x), .Pct(y)], row_gap: z }
+    let layout = if t.bool() { Layout.Flex(f) } else if t.bool() { Layout.Grid(g) } else { Layout.Absolute }
+    let tree = Tree { nodes: [Node { layout, children: [1, 2] },
+        Node { style: Style { w: .Pct(x), h: .Px(z), aspect_ratio: y, grow: x, min_h: z, max_h: x } }, Node {}] }
+    let boxes = tree.solve(0, t.pick(8193).to_f32(), t.pick(8193).to_f32())?
+    let (dst, uv) = fit_rect(x, y, b, .Cover, .BottomLeft)
+    for r in [boxes[1], boxes[2], dst, uv, snap(b, boxes, b, z).rect] {
+        assert r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+        assert r.w >= 0.0 && r.h >= 0.0
+    }
+    let e = Easing.Spring { stiffness: x, damping: y, mass: z }
+    assert e.sample(0.5).is_finite() && Easing.CubicBezier(x, y, z, x).sample(0.3).is_finite()
+    let items = [Item { item_id: "$seed", pose: Pose { rect: b, opacity: z, scale_x: y } }]
+    let got = eval_transition(items, items, .Flip, 0.5, e, b)
+    assert got[0].pose.opacity.is_finite() && got[0].pose.scale_x.is_finite()
+}

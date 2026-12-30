@@ -1,0 +1,238 @@
+namespace isocast.library
+
+pub const ACTIONS: str = "recording.start, recording.stop, recording.toggle, recording.pause, recording.resume, recording.pause_toggle, recording.split, recording.marker, stream.start, stream.stop, stream.toggle, replay.start, replay.stop, replay.save, scene.switch:<id>, scene.take, cover.on, cover.off, cover.toggle, audio.mute:<id>, audio.unmute:<id>, audio.toggle:<id>, audio.ptt:<id>, display.blackout:<id>, display.clear:<id>, display.live:<id>, vcam.toggle, zoom.toggle:<id>"
+
+pub struct Binding { pub id: str, pub keys: str, pub action: str }
+pub struct Hotkeys { priv bindings: Vec<Binding> = [], priv revision: u64 = 0 }
+
+pub fn Hotkeys.new() -> Hotkeys { Hotkeys {} }
+pub fn Hotkeys.actions() -> Vec<str> { ACTIONS.split(", ") }
+pub fn Hotkeys.revision(h: Hotkeys) -> u64 { h.revision }
+pub fn Hotkeys.list(h: Hotkeys) -> [Binding] { h.bindings.view_of() }
+
+priv fn valid_key(key: str) -> bool {
+    if key.len() == 1 { return std.text.is_ascii_alnum(key.byte(0)) }
+    if key.starts_with("f") {
+        let n = std.num.parse_u64(key.strip_prefix("f") ?? return false) ?? return false
+        return n >= 1 && n <= 20 && key == "f$n"
+    }
+    if key.len() == 8 && key.starts_with("numpad_") { return std.text.is_ascii_digit(key.byte(7)) }
+    match key {
+        "space" | "return" | "tab" | "escape" | "backspace" | "delete" | "left" | "right" |
+        "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "minus" | "equal" |
+        "left_bracket" | "right_bracket" | "backslash" | "semicolon" | "quote" | "comma" |
+        "period" | "slash" | "grave" | "numpad_decimal" | "numpad_multiply" | "numpad_plus" |
+        "numpad_clear" | "numpad_divide" | "numpad_enter" | "numpad_minus" | "numpad_equal" |
+        "media_play_pause" | "media_next" | "media_previous" | "media_volume_up" |
+        "media_volume_down" | "media_mute" => true,
+        _ => false,
+    }
+}
+
+/// Cmd and Super name the same modifier, so they also conflict with each other.
+pub fn normalize_chord(keys: str) -> str fails { Error } {
+    if keys.len() > 128 || has_control(keys) { fail .Invalid("keys: expected a chord such as ctrl+alt+p") }
+    let parts = std.text.ascii_lower_str(keys).split("+")
+    let key = (parts.pop() ?? fail .Invalid("keys")).trim()
+    if !valid_key(key) {
+        fail .Invalid("keys: valid keys include a–z, 0–9, f1–f20, space, return, escape, arrows, numpad and media keys")
+    }
+    let mods: Vec<str> = []
+    for part in parts {
+        let name = part.trim()
+        let m = if name == "cmd" { "super" } else { name.clone() }
+        if m != "ctrl" && m != "alt" && m != "shift" && m != "super" {
+            fail .Invalid("keys: valid modifiers are ctrl, alt, shift, super (cmd)")
+        }
+        if mods.contains(m) { fail .Duplicate("keys: duplicate modifier $m") }
+        mods.push(m)
+    }
+    let result = ""
+    for m in ["ctrl", "alt", "shift", "super"] { if mods.contains(m) { result.push("$m+") } }
+    result.push(key)
+    result
+}
+
+pub fn validate_action(action: str) fails { Error } {
+    if action.len() > 96 { fail .Invalid("action") }
+    let query = if (try action.split_once(":")) is .Ok(pair) {
+        if !valid_id(pair.after, 64) { fail .Invalid("action: expected a target id") }
+        "${pair.before}:<id>"
+    } else { action.clone() }
+    if !Hotkeys.actions().contains(query) { fail .Invalid("action: valid actions are $ACTIONS") }
+}
+
+pub fn Hotkeys.get(h: Hotkeys, id: str) -> Option<Binding> {
+    for b in h.bindings { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+pub fn Hotkeys.set(mut h: Hotkeys, id: str, keys: str, action: str) fails { Error } {
+    if !valid_id(id, 64) { fail .Invalid("bindings.id") }
+    let chord = normalize_chord(keys)?
+    validate_action(action)?
+    let revision = h.revision.checked_add(1) ?? fail .Full("revision")
+    let at = h.bindings.len()
+    for i in 0..h.bindings.len() {
+        let other = h.bindings[i]
+        if other.id == id { at = i }
+        else if other.keys == chord { fail .Conflict("keys: $chord is bound to ${other.id}") }
+    }
+    let b = Binding { id: id.clone(), keys: chord, action: action.clone() }
+    if at < h.bindings.len() { h.bindings[at] = b }
+    else if at < 256 { h.bindings.push(b) }
+    else { fail .Full("bindings") }
+    h.revision = revision
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct WireBinding { keys: str, action: str, args: Option<std.json.Value> }
+
+priv fn target_field(action: str) -> str {
+    if action == "scene.switch" { "scene" }
+    else if action.starts_with("display.") { "output" }
+    else { "source" }
+}
+
+priv fn read_action(b: WireBinding) -> str fails { Error } {
+    if b.args is .Some(args) {
+        if !args.is_object() || args.len() > 1 { fail .Invalid("bindings.args") }
+        if args.len() == 1 {
+            let field = target_field(b.action)
+            let v = args.get(field) ?? fail .Invalid("bindings.args.$field")
+            let target = v.as_str() ?? fail .Invalid("bindings.args.$field")
+            return "${b.action}:$target"
+        }
+    }
+    b.action.clone()
+}
+
+/// A setup stores an id-keyed object. Keep the RPC action and its argument separate on the wire.
+pub fn Hotkeys.to_json(h: Hotkeys) -> str {
+    let out = std.json.object()
+    for b in h.bindings {
+        let body = std.json.object()
+        body.push("keys", .Str { value: b.keys.clone() })
+        if (try b.action.split_once(":")) is .Ok(pair) {
+            let args = std.json.object()
+            args.push(target_field(pair.before), .Str { value: pair.after.clone() })
+            body.push("action", .Str { value: pair.before })
+            body.push("args", args.finish())
+        } else { body.push("action", .Str { value: b.action.clone() }) }
+        out.push(b.id, body.finish())
+    }
+    out.finish().encode()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SetParams {
+    bindings: Option<std.json.Value>, patch: Option<std.json.Value>, revision: Option<u64>,
+}
+
+// Construct the complete next state first so a patch can swap two chords atomically.
+priv fn replace(mut h: Hotkeys, object: std.json.Value, patch: bool) fails { Error } {
+    let .Object { keys, values } = object else { fail .Invalid("bindings: expected an object") }
+    if keys.len() > 256 { fail .Full("bindings") }
+    let next = Hotkeys.new()
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        if !valid_id(id, 64) { fail .Invalid("bindings.id") }
+        if seen.contains(id) { fail .Duplicate("bindings.$id") }
+        seen.push(id.clone())
+        if patch && values.get(i).is_null() { continue }
+        let b = std.json.decode<WireBinding>(values.get(i).encode()) ?? fail .Invalid("bindings.$id")
+        next.set(id, b.keys, read_action(b)?)?
+    }
+    if patch {
+        for b in h.bindings {
+            if !seen.contains(b.id) { next.set(b.id, b.keys, b.action)? }
+        }
+    }
+    next.revision = h.revision.checked_add(1) ?? fail .Full("revision")
+    h = next
+}
+
+pub fn Hotkeys.set_json(mut h: Hotkeys, params: str) fails { Error } {
+    if params.len() > 262144 { fail .Full("bindings") }
+    let p = std.json.decode<SetParams>(params) ?? fail .Invalid("hotkeys_set")
+    if p.revision is .Some(r) && r != h.revision { fail .Conflict("revision") }
+    match (p.bindings, p.patch) {
+        (.Some(b), .None) => replace(mut h, b, false)?,
+        (.None, .Some(b)) => replace(mut h, b, true)?,
+        _ => fail .Invalid("hotkeys_set: expected exactly one of bindings or patch"),
+    }
+}
+
+pub fn Hotkeys.from_json(text: str) -> Hotkeys fails { Error } {
+    if text.len() > 262144 { fail .Full("bindings") }
+    let h = Hotkeys.new()
+    let object = std.json.decode_value_bytes(text, 8) ?? fail .Invalid("bindings")
+    replace(mut h, object, false)?
+    h
+}
+
+test "hotkeys normalize aliases, reject bad keys and explain valid options" {
+    assert normalize_chord("ctrl+alt+p")? == "ctrl+alt+p"
+    assert normalize_chord(" CMD + Shift + F1 ")? == "shift+super+f1"
+    assert normalize_chord("super+1")? == "super+1"
+    assert normalize_chord("shift+super+ALT+Ctrl+P")? == "ctrl+alt+shift+super+p"
+    for bad in ["", " ", "ctrl", "ctrl+alt", "+a", "x+p", "alt+", "f0", "f21", "ctrl++p", "cmd+super+s", "alt+Alt+k"] {
+        assert (try normalize_chord(bad)) is .Err(_)
+    }
+    assert (try normalize_chord("ctrl+oops")) is .Err(.Invalid(message)) && message.contains("valid keys")
+    for a in Hotkeys.actions() { validate_action(a.replace("<id>", "main"))? }
+    for bad in ["scene.switch", "scene.switch:", "audio.mute:../a", "recording.start:main", "stream.spam", "scene.take:x"] {
+        assert (try validate_action(bad)) is .Err(_)
+    }
+}
+
+test "hotkeys_set accepts setup bindings, persists scene args and rejects conflicting edits atomically" {
+    let h = Hotkeys.new()
+    let bindings = r#"{"go":{"keys":"f17","action":"scene.switch","args":{"scene":"main"}}}"#
+    h.set_json("{\"bindings\":$bindings}")?
+    assert h.get("go") is .Some(b) && b.action == "scene.switch:main"
+    assert h.to_json() == bindings
+    h.set("record", "cmd+shift+r", "recording.toggle")?
+    assert (try h.set("clip", "Shift+SUPER+r", "replay.save")) is .Err(.Conflict(_))
+    let saved = h.to_json()
+    assert Hotkeys.from_json(saved)?.to_json() == saved
+    assert (try h.set_json(r#"{"patch":{"next":{"keys":"f17","action":"scene.take"}}}"#)) is .Err(.Conflict(_))
+    assert (try h.set_json(r#"{"patch":{"go":null},"revision":1}"#)) is .Err(.Conflict(_))
+    assert h.to_json() == saved && h.revision() == 2
+    h.set_json(r#"{"patch":{"go":null},"revision":2}"#)?
+    assert h.get("go") is .None && h.list().len() == 1
+    h.set_json(r#"{"bindings":{}}"#)?
+    assert h.list().is_empty()
+}
+
+test "hotkeys reject duplicate decoded ids and allow atomic chord swaps" {
+    let h = Hotkeys.new()
+    h.set("a", "ctrl+p", "audio.ptt:mic")?
+    h.set("b", "alt+f17", "display.live:one")?
+    assert Hotkeys.from_json(h.to_json())?.to_json() == h.to_json()
+    h.set_json(r#"{"patch":{"a":{"keys":"alt+f17","action":"cover.on"},"b":{"keys":"ctrl+p","action":"cover.off"}}}"#)?
+    assert h.get("b") is .Some(b) && b.keys == "ctrl+p"
+    for bad in [r#"{"bindings":{},"patch":{}}"#, r#"{"patch":{"a":null,"\u0061":null}}"#,
+                r#"{"bindings":{"a":{"keys":"f17","action":"scene.switch","args":{"source":"main"}}}}"#,
+                r#"{"bindings":{"a":{"keys":"f17","action":"scene.take"},"b":{"keys":"F17","action":"cover.off"}}}"#] {
+        assert (try h.set_json(bad)) is .Err(_)
+    }
+    assert h.list().len() == 2 && h.revision() == 3
+}
+
+test "fuzz hotkeys parse and canonicalize" (seed: u64, mut t: std.Tape) {
+    let parts = ["ctrl", "cmd", "alt", "shift", "super", "no", "", "R", "é", "f1", "\x00"]
+    let s = ""
+    for _ in 0..t.pick(6) { s.push(parts[t.pick(parts.len())]); s.push("+") }
+    s.push(if seed % 2 == 0 { "f17" } else { parts[t.pick(parts.len())].clone() })
+    if (try normalize_chord(s)) is .Ok(key) {
+        assert normalize_chord(key)? == key
+        let h = Hotkeys.new()
+        h.set("a", s, "scene.switch:main")?
+        assert (try h.set("b", key, "cover.toggle")) is .Err(.Conflict(_))
+    }
+    assert (try Hotkeys.from_json(s)) is .Err(_)
+}

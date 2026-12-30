@@ -1,0 +1,280 @@
+namespace rtsp
+
+@derive(Copy, Eq, Show) pub enum Phase { Options, Describe, Setup, Play, Playing, Keepalive, Teardown, Closed }
+@derive(Copy, Eq) pub enum Delivery { Tcp, Udp { first_port: u16 } }
+@derive(Copy) pub struct Config {
+    pub delivery: Delivery = .Tcp, pub get_parameter: bool = true, pub allow_md5: bool = false,
+}
+
+pub struct Client {
+    priv origin: Url, priv config: Config, priv description: Description, priv phase: Phase = .Options,
+    priv sequence: u32 = 0, priv waiting: bool = false, priv track: u64 = 0,
+    priv session: str = "", priv timeout: u32 = 60, priv deadline: Option<u64> = .None,
+    priv auth: Option<Challenge> = .None, priv nonce_count: u32 = 0, priv info: str = "",
+}
+
+pub fn Client.new(url: str, config: Config) -> Client fails { Error } {
+    let origin = parse_url(url)?
+    let description = Description { aggregate: origin.redacted_url() }
+    Client { origin, config, description }
+}
+pub fn Client.phase(c: Client) -> Phase { c.phase }
+pub fn Client.description(c: Client) -> view Description from { c } { c.description }
+pub fn Client.rtp_info(c: Client) -> view str from { c } { c.info }
+pub fn Client.next_deadline_ms(c: Client) -> Option<u64> { c.deadline }
+
+priv fn proposal(c: Client) -> Transport fails { Error } {
+    if c.track >= c.description.tracks.len() || c.track >= 128 { fail .State }
+    let channel = (c.track * 2).to_u16()
+    if c.config.delivery is .Udp { first_port } {
+        if first_port == 0 || first_port % 2 != 0 || first_port > 65534 - channel { fail .Transport }
+        let a = first_port + channel
+        return Transport { tcp: false, client_port: .Some(Pair { rtp: a, rtcp: a+1 }) }
+    }
+    Transport { tcp: true, interleaved: .Some(Pair { rtp: channel, rtcp: channel+1 }) }
+}
+
+/// One request in flight. Supply user:password bytes and a fresh unpredictable
+/// client nonce for qop=auth. Wipe the returned wire buffer after writing it.
+pub fn Client.request(mut c: Client, identity: [u8], cnonce: str) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    if c.waiting || c.sequence == std.u32.MAX { fail .State }
+    let method = match c.phase {
+        .Options => "OPTIONS", .Describe => "DESCRIBE", .Setup => "SETUP", .Play => "PLAY",
+        .Keepalive => if c.config.get_parameter { "GET_PARAMETER" } else { "OPTIONS" },
+        .Teardown => "TEARDOWN", .Playing | .Closed => fail .State,
+    }
+    let uri = c.description.aggregate.clone()
+    let extra = ""
+    if c.phase is .Describe { extra = "Accept: application/sdp\r\n" }
+    if c.phase is .Setup {
+        let t = proposal(c)?
+        uri = c.description.tracks[c.track].control.clone()
+        if t.interleaved is .Some(p) { extra = "Transport: RTP/AVP/TCP;unicast;interleaved=${p.rtp}-${p.rtcp}\r\n" }
+        if t.client_port is .Some(p) { extra = "Transport: RTP/AVP;unicast;client_port=${p.rtp}-${p.rtcp}\r\n" }
+    }
+    if c.phase is .Keepalive && c.config.get_parameter { extra = "Content-Length: 0\r\n" }
+    let wire = "$method $uri RTSP/1.0\r\nCSeq: ${c.sequence+1}\r\n$extra"
+    if !c.session.is_empty() { wire.push("Session: ${c.session}\r\n") }
+    if c.auth is .Some(a) {
+        authorize(mut wire, a, identity, method, uri, c.nonce_count+1, cnonce, c.config.allow_md5)?
+        c.nonce_count += 1
+    }
+    wire.push("\r\n")
+    c.sequence += 1; c.waiting = true
+    std.crypto.Secret.new(std.text.into_bytes(move wire).into_vec())
+}
+
+priv fn negotiate(mut c: Client, r: Response) fails { Error } {
+    let wanted = proposal(c)?
+    let t = r.transport ?? fail .Transport
+    if t.tcp != wanted.tcp || r.session.is_empty() { fail .Transport }
+    if t.interleaved is .Some(p) {
+        for i in 0..c.track {
+            if c.description.tracks[i].transport is .Some(prev) && prev.interleaved is .Some(pair) &&
+                (pair.rtp == p.rtp || pair.rtcp == p.rtcp || pair.rtp == p.rtcp || pair.rtcp == p.rtp) { fail .Transport }
+        }
+    } else {
+        if t.client_port is .Some(_) && t.client_port != wanted.client_port { fail .Transport }
+        t.client_port = wanted.client_port
+    }
+    c.description.tracks[c.track].transport = .Some(t)
+    c.track += 1
+    if c.track == c.description.tracks.len() { c.phase = .Play }
+}
+
+priv fn advance(mut c: Client, r: Response, now_ms: u64) fails { Error } {
+    if r.status == 401 {
+        if c.auth is .Some(_) || r.challenge is .None { fail .Unauthorized }
+        c.auth = r.challenge.clone(); return
+    }
+    if c.phase is .Keepalive && c.config.get_parameter && (r.status == 405 || r.status == 501) {
+        c.config.get_parameter = false; return
+    }
+    if r.status < 200 || r.status >= 300 { fail .Status(r.status) }
+    if !r.session.is_empty() {
+        if !clean(r.session) || (!c.session.is_empty() && c.session != r.session) { fail .Session }
+        c.session = r.session.clone()
+        c.timeout = r.timeout_sec ?? c.timeout
+    }
+    match c.phase {
+        .Options => c.phase = .Describe,
+        .Describe => {
+            let origin = c.origin.redacted_url()
+            let base = r.content_base.clone()
+            if base.is_empty() {
+                let i = origin.find("?") ?? origin.len()
+                base = origin[..i].clone()
+                if !base.ends_with("/") { base.push("/") }
+            }
+            let body = std.bytes.to_str(r.body) ?? fail .Sdp
+            let sdp = describe(body, base, origin)?
+            if !same_origin(c.origin, parse_url(sdp.aggregate)?) { fail .Origin }
+            for t in sdp.tracks { if !same_origin(c.origin, parse_url(t.control)?) { fail .Origin } }
+            c.description = move sdp; c.phase = .Setup
+        }
+        .Setup => negotiate(mut c, r)?,
+        .Play | .Keepalive => {
+            if c.phase is .Play { c.info = r.rtp_info.clone() }
+            c.phase = .Playing
+            c.deadline = .Some(now_ms.saturating_add(c.timeout.to_u64() * 500))
+        }
+        .Teardown => c.phase = .Closed,
+        .Playing | .Closed => fail .State,
+    }
+}
+
+/// A mismatched CSeq never advances the pipeline. Terminal server errors close it.
+pub fn Client.receive(mut c: Client, r: Response, now_ms: u64) fails { Error } {
+    if !c.waiting || r.cseq != c.sequence { fail .Sequence }
+    if r.status < 200 { return }
+    c.waiting = false
+    errdefer close(mut c)
+    advance(mut c, r, now_ms)?
+}
+priv fn close(mut c: Client) { c.phase = .Closed; c.deadline = .None }
+pub fn Client.poll(mut c: Client, now_ms: u64) -> bool {
+    if c.deadline is .Some(due) && now_ms >= due {
+        c.deadline = .None; c.phase = .Keepalive
+        return true
+    }
+    false
+}
+pub fn Client.teardown(mut c: Client) fails { Error } {
+    if c.waiting || c.session.is_empty() || c.phase is .Closed { fail .State }
+    c.deadline = .None; c.phase = .Teardown
+}
+
+priv fn wire(mut c: Client, identity: [u8]) -> str fails { Error } {
+    let secret = c.request(identity, "12345678")?
+    defer std.crypto.Secret.wipe(move secret)
+    std.bytes.to_str(secret.expose_bytes()) ?? fail .Header
+}
+
+priv fn reply(code: u16, seq: u32, fields: str, body: str) -> str {
+    "RTSP/1.0 $code OK\r\nCSeq: $seq\r\n${fields}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn unpack(text: str) -> Response fails { Error } {
+    let d = Demux.new()
+    let raw: [u8] = text
+    for b in raw { if d.push(b)? is .Some(.Response(r)) { return r.clone() } }
+    fail .Truncated
+}
+
+priv fn loopback(hevc: bool, udp: bool) fails { Error } {
+    let v = if hevc { "H265/90000\r\na=fmtp:96 sprop-vps=QAEB;sprop-sps=QgEB;sprop-pps=RAEB" }
+        else { "H264/90000\r\na=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAHw==,aM4G4g==" }
+    let a = if hevc { "opus/48000/2" } else { "MPEG4-GENERIC/48000/2\r\na=fmtp:97 mode=AAC-hbr;config=1190" }
+    let sdp = "v=0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=control:track1\r\na=rtpmap:96 $v\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 $a\r\na=control:rtsp://cam/audio\r\n"
+    let c = Client.new("rtsp://cam/view", Config { delivery: if udp { .Udp { first_port: 6000 } } else { .Tcp } })?
+    assert wire(mut c, b"")?.starts_with("OPTIONS rtsp://cam/view RTSP/1.0\r\nCSeq: 1\r\n")
+    c.receive(unpack(reply(200,1,"",""))?, 0)?
+    assert wire(mut c, b"")?.contains("Accept: application/sdp")
+    c.receive(unpack(reply(200,2,"Content-Base: rtsp://cam/hq/\r\n",sdp))?, 20)?
+    assert c.description().tracks.len() == 2
+    let tracks = c.description().tracks.clone()
+    assert tracks[0].clock == 90000 && tracks[1].channels == 2 && tracks[1].payload_type == 97
+    if hevc {
+        assert tracks[0].codec is .H265 && tracks[1].codec is .Opus && tracks[0].vps[0][0] == 64
+        assert tracks[0].sps[0][0] == 66 && tracks[0].pps[0][0] == 68
+    } else {
+        assert tracks[0].codec is .H264 && tracks[1].codec is .Aac && tracks[1].config == [17u8,144u8]
+        assert tracks[0].sps[0] == [103u8,66u8,0u8,31u8] && tracks[0].pps[0] == [104u8,206u8,6u8,226u8]
+    }
+    for i in 0u32..2 {
+        let req = wire(mut c,b"")?
+        let path = if i == 0 { "hq/track1" } else { "audio" }
+        let t = if udp { "RTP/AVP;unicast;client_port=${6000+i*2}-${6001+i*2}" }
+            else { "RTP/AVP/TCP;unicast;interleaved=${i*2}-${i*2+1}" }
+        assert req.starts_with("SETUP rtsp://cam/$path ") && req.contains("Transport: $t\r\n")
+        assert (i == 1) == req.contains("Session: cam1")
+        if udp { t.push(";server_port=${9000+i*2}-${9001+i*2}") }
+        c.receive(unpack(reply(200,i+3,"Transport: $t\r\nSession: cam1;timeout=20\r\n",""))?, 50)?
+    }
+    if udp { assert c.description().tracks[1].transport is .Some(t) && t.server_port is .Some(p) && p.rtcp == 9003 }
+    assert wire(mut c,b"")?.starts_with("PLAY rtsp://cam/view ")
+    c.receive(unpack(reply(200,5,"Session: cam1\r\nRTP-Info: url=rtsp://cam/hq/track1;seq=8\r\n",""))?,100)?
+    assert c.rtp_info().ends_with("seq=8") && c.next_deadline_ms() is .Some(10100)
+    assert !c.poll(10099) && c.poll(10100) && wire(mut c,b"")?.starts_with("GET_PARAMETER ")
+    let data = Vec.new<u8>()
+    if !udp {
+        let video = if hevc { "240000108060000800000001000000012601240a" } else { "2400001080600008000000010000000165240d0a" }
+        data.push_bytes(std.enc.hex_decode_vec(video) ?? fail .Header)
+    }
+    data.push_str(reply(200,6,"Session: cam1\r\n",""))
+    if !udp {
+        let audio = if hevc { "2402000f806100090000000200000002f8fffe" } else { "24020012806100090000000200000002001000102110" }
+        data.push_bytes(std.enc.hex_decode_vec(audio) ?? fail .Header)
+        data.push_bytes(std.enc.hex_decode_vec("2403000880c9000100000001") ?? fail .Header)
+    }
+    let d = Demux.new()
+    let frames = 0u32
+    for b in data {
+        if d.push(b)? is .Some(event) {
+            match event {
+                .Response(r) => c.receive(r,10110)?,
+                .Interleaved { channel, data: bytes } => {
+                    if frames == 0 { assert channel == 0 && bytes.len() == 16 && bytes[1] == 96 }
+                    else if frames == 1 { assert channel == 2 && bytes.len() >= 15 && bytes[1] == 97 }
+                    else { assert channel == 3 && bytes.len() == 8 && bytes[1] == 201 }
+                    frames += 1
+                }
+            }
+        }
+    }
+    d.finish()?
+    assert frames == (if udp { 0u32 } else { 3u32 }) && c.next_deadline_ms() is .Some(20110)
+    assert c.poll(20110) && wire(mut c,b"")?.starts_with("GET_PARAMETER ")
+    c.receive(unpack(reply(405,7,"",""))?,20120)?
+    assert wire(mut c,b"")?.starts_with("OPTIONS ")
+    c.receive(unpack(reply(200,8,"",""))?,20130)?
+    c.teardown()?
+    assert wire(mut c,b"")?.starts_with("TEARDOWN ") && c.next_deadline_ms() is .None
+    c.receive(unpack(reply(200,9,"",""))?,20500)?
+    assert c.phase() is .Closed
+}
+
+test "H264 AAC TCP loopback" { loopback(false,false)? }
+test "HEVC Opus TCP loopback" { loopback(true,false)? }
+test "UDP client and server port pairs" { loopback(false,true)? }
+
+test "Basic and Digest challenge, legacy opt-in and single retry" {
+    for kind in ["Basic", "SHA-256", "MD5"] {
+        let c = Client.new("rtsp://camera/live", Config { allow_md5: kind == "MD5" })?
+        assert !wire(mut c,b"viewer:example")?.contains("Authorization")
+        let header = if kind == "Basic" { "Basic realm=\"cam\"" }
+            else { "Digest realm=\"cam\", nonce=\"abcdef\", algorithm=$kind, qop=\"auth,auth-int\",opaque=\"x,y\"" }
+        let fields = "WWW-Authenticate: $header\r\n"
+        c.receive(unpack(reply(401,1,fields,""))?,0)?
+        let second = wire(mut c,b"viewer:example")?
+        assert second.contains("CSeq: 2") && !second.contains("example")
+        if kind == "Basic" { assert second.contains("Authorization: Basic dmlld2VyOmV4YW1wbGU=") }
+        else {
+            let check = if kind == "SHA-256" { "df95220283ea2a2d90c0e7fbef71150545650d4ac72b1b576e9f19bf561c0e1d" }
+                else { "309c897a0f7fc9a813a36bd43c3e6278" }
+            assert second.contains(check) && second.contains("nc=00000001") && second.contains("opaque=\"x,y\"")
+        }
+        assert (try c.receive(unpack(reply(401,2,fields,""))?,0)) is .Err(.Unauthorized)
+        assert c.phase() is .Closed
+    }
+    let legacy = parse_challenge("Digest realm=\"cam\",nonce=\"abcdef\"")?
+    let buf = ""
+    assert (try authorize(mut buf,legacy,b"viewer:example","OPTIONS","rtsp://camera/live",1,"",false)) is .Err(.LegacyDigest)
+    authorize(mut buf,legacy,b"viewer:example","OPTIONS","rtsp://camera/live",1,"",true)?
+    assert buf.contains("843505405cbe2790447350063152607f")
+}
+
+test "CSeq, cross-origin credentials and malformed SDP fail closed" {
+    let c = Client.new("rtsp://cam/live", Config {})?
+    let _ = wire(mut c,b"")?
+    assert (try c.receive(unpack(reply(200,2,"",""))?,0)) is .Err(.Sequence)
+    c.receive(unpack(reply(200,1,"",""))?,0)?
+    let _ = wire(mut c,b"")?
+    let media = "m=video 0 RTP/AVP 100 96\na=rtpmap:100 VP8/90000\na=rtpmap:96 H264/90000\n"
+    let body = "${media}a=control:rtsp://other/track"
+    assert (try c.receive(unpack(reply(200,2,"",body))?,0)) is .Err(.Origin)
+    assert (try parse_sdp("${media}a=control:x\rBad","rtsp://cam/")) is .Err(.Sdp)
+    assert (try parse_sdp("${media}a=fmtp:96 sprop-parameter-sets=!!","rtsp://cam/")) is .Err(.Sdp)
+    let desc = parse_sdp("a=control:../show\n${media}a=control:one", "rtsp://cam/live/")?
+    assert desc.aggregate == "rtsp://cam/show" && desc.tracks[0].control == "rtsp://cam/live/one"
+}

@@ -1,0 +1,123 @@
+namespace rtsp
+
+@derive(Copy, Eq, Show) pub enum Codec { H264, H265, Aac, Opus }
+pub struct Track {
+    pub codec: Codec, pub payload_type: u8, pub clock: u32, pub channels: u8,
+    pub control: str, pub fmtp: str = "", pub config: Vec<u8> = [],
+    pub vps: Vec<Vec<u8>> = [], pub sps: Vec<Vec<u8>> = [], pub pps: Vec<Vec<u8>> = [],
+    pub transport: Option<Transport> = .None,
+}
+pub struct Description { pub aggregate: str, pub tracks: Vec<Track> = [] }
+
+priv fn control(base: str, ref: str) -> str fails { Error } {
+    if ref == "*" || ref.is_empty() { return base.clone() }
+    if !clean(ref) || ref.contains(" ") || ref.len() > 8192 || ref.contains("\\") { fail .Url }
+    let absolute = std.url.resolve(base, ref) ?? fail .Url
+    parse_url(absolute.text)?.redacted_url()
+}
+
+priv fn parameter_sets(s: str) -> Vec<Vec<u8>> fails { Error } {
+    let result: Vec<Vec<u8>> = []
+    for part in s.split_views(",") {
+        if part.is_empty() || result.len() >= 64 { fail .Sdp }
+        let alphabet: std.enc.Base64 = if part.ends_with("=") { .Standard } else { .StandardNoPad }
+        result.push(std.enc.base64_decode_vec(part, alphabet) ?? fail .Sdp)
+    }
+    result
+}
+
+priv fn parameters(mut t: Track) fails { Error } {
+    for field in t.fmtp.split_views(";") {
+        let p = field.split_once("=") ?? { continue }
+        let v = p.after.trim()
+        match p.before.trim().ascii_lower_str() {
+            "sprop-parameter-sets" => {
+                for data in parameter_sets(v)? {
+                    if data.is_empty() { fail .Sdp }
+                    match data[0] & 31 {
+                        7 => t.sps.push(data.clone()), 8 => t.pps.push(data.clone()), _ => fail .Sdp,
+                    }
+                }
+            }
+            "sprop-vps" => t.vps = parameter_sets(v)?,
+            "sprop-sps" => t.sps = parameter_sets(v)?,
+            "sprop-pps" => t.pps = parameter_sets(v)?,
+            "config" => {
+                t.config = std.enc.hex_decode_vec(v) ?? fail .Sdp
+                if t.config.is_empty() { fail .Sdp }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pick one supported payload per media section. Attributes are scoped by both
+/// section and payload number; fmtp and control may precede rtpmap.
+priv fn media(lines: [str], base: str) -> Option<Track> fails { Error } {
+    if lines.is_empty() { return .None }
+    let m = [w.clone() for w in lines[0].split(" ") if !w.is_empty()]
+    if m.len() < 4 || !(m[0] is "m=video" | "m=audio") || !(m[2] is "RTP/AVP" | "RTP/AVP/TCP") { return .None }
+    if m.len() > 131 { fail .Sdp }
+    let selected: Option<Track> = .None
+    let target = ""
+    for line in lines {
+        if line.starts_with("a=control:") { target = line[10..].trim() }
+        if !line.starts_with("a=rtpmap:") || selected is .Some(_) { continue }
+        let map = line[9..].split_once(" ") ?? fail .Sdp
+        let pt = decimal(map.before) ?? fail .Sdp
+        let offered = false
+        for j in 3..m.len() { if m[j] == map.before { offered = true } }
+        if pt > 127 || !offered { continue }
+        let parts = map.after.trim().split("/")
+        if parts.len() < 2 || parts.len() > 3 { fail .Sdp }
+        let codec: Codec = match parts[0].ascii_lower_str() {
+            "h264" => .H264, "h265" | "hevc" => .H265, "mpeg4-generic" => .Aac, "opus" => .Opus,
+            _ => { continue }
+        }
+        let video = codec is .H264 | .H265
+        if video != (m[0] == "m=video") { continue }
+        let clock = decimal(parts[1]) ?? fail .Sdp
+        let count = if parts.len() == 3 { decimal(parts[2]) ?? fail .Sdp } else { 1u32 }
+        if clock == 0 || count == 0 || count > 255 { fail .Sdp }
+        selected = .Some(Track { codec, payload_type: pt.to_u8(), clock,
+            channels: if video { 0 } else { count.to_u8() }, control: "" })
+    }
+    let t = selected ?? { return .None }
+    t.control = control(base, target)?
+    for line in lines {
+        if !line.starts_with("a=fmtp:") { continue }
+        let p = line[7..].split_once(" ") ?? { continue }
+        if p.before == "${t.payload_type}" { t.fmtp = p.after.trim() }
+    }
+    parameters(mut t)?
+    .Some(move t)
+}
+
+pub fn parse_sdp(text: str, base: str) -> Description fails { Error } {
+    describe(text, base, parse_url(base)?.redacted_url())?
+}
+
+priv fn describe(text: str, base: str, aggregate: str) -> Description fails { Error } {
+    if text.len() > 262144 { fail .TooLarge }
+    let root = parse_url(base)?.redacted_url()
+    let sdp = Description { aggregate: aggregate.clone() }
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let first = 0u64
+    for i in 0..lines.len()+1 {
+        if i < lines.len() {
+            if !clean(lines[i]) { fail .Sdp }
+            if first == 0 && !lines[0].starts_with("m=") && lines[i].starts_with("a=control:") {
+                let target = lines[i][10..].trim()
+                if target != "*" { sdp.aggregate = control(root, target)? }
+            }
+            if !lines[i].starts_with("m=") { continue }
+        }
+        if i > first && lines[first].starts_with("m=") {
+            if media(lines[first..i], root)? is .Some(t) { sdp.tracks.push(t.clone()) }
+            if sdp.tracks.len() > 128 { fail .TooLarge }
+        }
+        first = i
+    }
+    if sdp.tracks.is_empty() { fail .Sdp }
+    sdp
+}

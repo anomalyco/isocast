@@ -1,0 +1,166 @@
+/// Software and imported Linux surfaces. Use distinct bank ids, and free a
+/// bank only after its last reader has returned every token to the owner.
+namespace frame.dmabuf
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidArgument, UnsupportedFormat, BankInUse, Stale, AllocFailed, BufferTooSmall, Io }
+
+@repr(C)
+@derive(Copy)
+pub struct PlaneInfo {
+    pub width: u32 = 0, pub height: u32 = 0, pub bytes_per_row: u32 = 0,
+    pub offset: u32 = 0, pub modifier: u64 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Plane {
+    pub fd: i32 = -1, pub offset: u32 = 0, pub stride: u32 = 0, pub modifier: u64 = 0,
+    /// Exact Vulkan allocationSize for an OPAQUE_FD. Leave zero for DRM PRIME.
+    pub opaque_size: u64 = 0,
+}
+
+/// File descriptors are borrowed during import. Set sync_fd to -1 for
+/// implicit synchronization. Layout including auxiliary planes is preserved.
+@repr(C)
+pub struct Import {
+    pub width: u32, pub height: u32, pub fourcc: u32, pub count: u32, pub sync_fd: i32 = -1,
+    pub p0: Plane, pub p1: Plane = Plane {}, pub p2: Plane = Plane {}, pub p3: Plane = Plane {},
+}
+
+@derive(std.Eq, Copy)
+pub struct BankSpec {
+    pub bank: u16, pub slots: u16, pub width: u32, pub height: u32,
+    pub format: frame.PixelFormat, pub color: frame.ColorInfo,
+}
+
+pub fn BankSpec.new(bank: u16, slots: u16, width: u32, height: u32, format: frame.PixelFormat, color: frame.ColorInfo) -> BankSpec {
+    BankSpec { bank, slots, width, height, format, color }
+}
+
+pub fn fourcc_for(format: frame.PixelFormat) -> u32 fails { Error } {
+    match format {
+        .Nv12 => 0x3231564e, .P010 => 0x30313050, .Bgra8 => 0x34325241,
+        .Rgba16Float => 0x48344241, .I420 => 0x32315559,
+        _ => fail .UnsupportedFormat,
+    }
+}
+
+priv fn check(rc: i32) fails { Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidArgument, -2 => fail .BankInUse, -3 => fail .Stale,
+        -4 => fail .AllocFailed, -5 => fail .BufferTooSmall, _ => fail .Io,
+    }
+}
+
+pub shareable extern service Sys {
+    fn alloc_bank(bank: u16, slots: u16, width: u32, height: u32, fourcc: u32) -> i32 = "blood_dmabuf_alloc_bank"
+    fn free_bank(bank: u16) -> i32 = "blood_dmabuf_free_bank"
+    fn activate(token: u64) -> i32 = "blood_dmabuf_activate"
+    fn deactivate(token: u64) -> i32 = "blood_dmabuf_deactivate"
+    fn import_dmabuf(token: u64, image: Import) -> i32 = "blood_dmabuf_import_dmabuf"
+    fn unbind(token: u64) -> i32 = "blood_dmabuf_unbind"
+    fn dup_fd(token: u64, plane: u32) -> i32 = "blood_dmabuf_dup_fd"
+    fn close_fd(fd: i32) -> i32 = "blood_dmabuf_close_fd"
+    fn plane_info(token: u64, plane: u32, mut info: PlaneInfo) -> i32 = "blood_dmabuf_plane_info"
+    fn read_plane(token: u64, plane: u32, mut dst: [u8], mut info: PlaneInfo) -> i32 = "blood_dmabuf_read_plane"
+    fn write_plane(token: u64, plane: u32, src: [u8], stride: u32) -> i32 = "blood_dmabuf_write_plane"
+}
+
+pub service Registry {
+    fn alloc_bank(spec: BankSpec) fails { Error }
+    fn free_bank(bank: u16) fails { Error }
+    fn activate(token: frame.Token) fails { Error }
+    fn deactivate(token: frame.Token) fails { Error }
+    fn import_dmabuf(token: frame.Token, image: Import) fails { Error }
+    fn unbind(token: frame.Token) fails { Error }
+    /// Caller owns the returned CLOEXEC descriptor. Close it exactly once.
+    fn dup_fd(token: frame.Token, plane: u32) -> i32 fails { Error }
+    fn close_fd(fd: i32) fails { Error }
+    fn plane_info(token: frame.Token, plane: u32) -> PlaneInfo fails { Error }
+    fn read_plane(token: frame.Token, plane: u32, mut dst: [u8]) -> PlaneInfo fails { Error }
+    fn write_plane(token: frame.Token, plane: u32, src: [u8], stride: u32) fails { Error }
+}
+
+pub layer Live: Registry needs { Sys } {
+    fn alloc_bank(spec: BankSpec) fails { Error } {
+        check(Sys.alloc_bank(spec.bank, spec.slots, spec.width, spec.height, fourcc_for(spec.format)?))?
+    }
+    fn free_bank(bank: u16) fails { Error } { check(Sys.free_bank(bank))? }
+    fn activate(token: frame.Token) fails { Error } { check(Sys.activate(token.bits()))? }
+    fn deactivate(token: frame.Token) fails { Error } { check(Sys.deactivate(token.bits()))? }
+    fn import_dmabuf(token: frame.Token, image: Import) fails { Error } {
+        check(Sys.import_dmabuf(token.bits(), image))?
+    }
+    fn unbind(token: frame.Token) fails { Error } { check(Sys.unbind(token.bits()))? }
+    fn dup_fd(token: frame.Token, plane: u32) -> i32 fails { Error } {
+        let fd = Sys.dup_fd(token.bits(), plane)
+        if fd < 0 { check(fd)? }
+        fd
+    }
+    fn close_fd(fd: i32) fails { Error } { check(Sys.close_fd(fd))? }
+    fn plane_info(token: frame.Token, plane: u32) -> PlaneInfo fails { Error } {
+        let info = PlaneInfo {}
+        check(Sys.plane_info(token.bits(), plane, mut info))?
+        info
+    }
+    fn read_plane(token: frame.Token, plane: u32, mut dst: [u8]) -> PlaneInfo fails { Error } {
+        let info = PlaneInfo {}
+        check(Sys.read_plane(token.bits(), plane, mut dst, mut info))?
+        info
+    }
+    fn write_plane(token: frame.Token, plane: u32, src: [u8], stride: u32) fails { Error } {
+        check(Sys.write_plane(token.bits(), plane, src, stride))?
+    }
+}
+
+test "software planes preserve rows across generation changes and reject stale tokens" {
+    provide { Sys, Live } {
+        let formats: Vec<frame.PixelFormat> = [.Nv12, .P010, .Bgra8, .Rgba16Float, .I420]
+        for i in 0..formats.len() {
+            let bank = (500u64 + i).to_u16()
+            let spec = BankSpec.new(bank, 2, 48, 32, formats[i], frame.ColorInfo.bt709())
+            Registry.alloc_bank(spec)?
+            defer { Registry.free_bank(bank) ?? () }
+            assert (try Registry.alloc_bank(spec)) is .Err(.BankInUse)
+            let tok = frame.Token.new(bank, 0, 1)
+            Registry.activate(tok)?
+            let p = match formats[i] { .Nv12 | .P010 => 1u32, .I420 => 2u32, _ => 0u32 }
+            let info = Registry.plane_info(tok, p)?
+            let n = (info.height * info.bytes_per_row).to_u64()
+            let src = Vec.filled(n, 0x55u8)
+            assert (try Registry.write_plane(tok, p, src[0..1], info.bytes_per_row)) is .Err(.BufferTooSmall)
+            Registry.write_plane(tok, p, src, info.bytes_per_row)?
+            Registry.deactivate(tok)?
+            assert (try Registry.activate(tok)) is .Err(.Stale)
+            let next = frame.Token.new(bank, 0, 2)
+            Registry.activate(next)?
+            assert (try Registry.deactivate(tok)) is .Err(.Stale)
+            let dst = Vec.filled(n, 0u8)
+            let read = Registry.read_plane(next, p, mut dst)?
+            assert read.height == info.height && dst[0] == 0x55 && dst[n - info.bytes_per_row.to_u64()] == 0x55
+            Registry.deactivate(next)?
+        }
+    }
+}
+
+test "external descriptors are duplicated and survive producer close" {
+    provide { Sys, Live } {
+        Registry.alloc_bank(BankSpec.new(510, 1, 64, 32, .Nv12, frame.ColorInfo.bt709()))?
+        let a = frame.Token.new(510, 0, 1)
+        Registry.activate(a)?
+        let fd = Registry.dup_fd(a, 0)?
+        let b = frame.Token.new(511, 63, 1)
+        let image = Import { width: 64, height: 32, fourcc: fourcc_for(.Nv12)?, count: 2,
+            p0: Plane { fd, stride: 64 }, p1: Plane { fd, offset: 2048, stride: 64 } }
+        Registry.import_dmabuf(b, image)?
+        defer { Registry.free_bank(511) ?? () }
+        Registry.close_fd(fd)?
+        Registry.free_bank(510)?
+        assert Registry.plane_info(b, 1)?.offset == 2048
+        let copy = Registry.dup_fd(b, 1)?
+        Registry.unbind(b)?
+        assert (try Registry.dup_fd(b, 0)) is .Err(.Stale)
+        Registry.close_fd(copy)?
+    }
+}

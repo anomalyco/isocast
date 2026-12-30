@@ -1,0 +1,121 @@
+namespace isocast.cues
+
+@derive(Copy, Eq, std.Show) pub enum Error {
+    InvalidKey, InvalidJson, TooLarge, Full, DuplicateId, InvalidId, InvalidTrigger, TimeOverflow
+}
+pub struct Entry { pub key: str, pub value_json: str }
+/// Insertion order; keys are compared directly. Values stay validated JSON, including large integers.
+pub struct DataStore { priv entries: Vec<Entry> = [] }
+pub fn DataStore.new() -> DataStore { DataStore {} }
+pub fn DataStore.list(s: DataStore) -> [Entry] { s.entries.view_of() }
+priv fn find_key(s: DataStore, key: str) -> Option<u64> {
+    for i in 0..s.entries.len() { if s.entries[i].key == key { return .Some(i) } }
+    .None
+}
+pub fn DataStore.get(s: DataStore, key: str) -> Option<str> {
+    let i = find_key(s, key)?
+    .Some(s.entries[i].value_json.clone())
+}
+pub fn DataStore.delete(mut s: DataStore, key: str) -> bool {
+    let .Some(i) = find_key(s, key) else { return false }
+    s.entries.try_remove(i) is .Some(_)
+}
+priv fn check_size(key: str, bytes: u64) fails { Error } {
+    if key.len() == 0 || key.len() > 128 { fail .InvalidKey }
+    if bytes > 65536 { fail .TooLarge }
+}
+priv fn validated(key: str, value_json: str) -> str fails { Error } {
+    check_size(key, value_json.len())?
+    let parser = std.json.Pull.with_surrogates(value_json, .Reject)
+    let raw = parser.read_raw() catch { std.json.Bad { .. } => fail .InvalidJson }
+    if !parser.at_end() { fail .InvalidJson }
+    // Reserve one level for the enclosing store, so exporting always round-trips.
+    std.json.check_depth_at(raw, 0, 1) catch { std.json.Bad { .. } => fail .InvalidJson }
+    std.text.from_utf8_slice(raw) ?? fail Error.InvalidJson
+}
+pub fn DataStore.set(mut s: DataStore, key: str, value_json: str) fails { Error } {
+    let value = validated(key, value_json)?
+    if find_key(s, key) is .Some(i) {
+        s.entries[i].value_json = value
+    } else {
+        if s.entries.len() == 256 { fail .Full }
+        s.entries.push(Entry { key: key.clone(), value_json: value })
+    }
+}
+pub fn DataStore.to_json(s: DataStore) -> str {
+    let text = "{"
+    for e in s.entries {
+        if text.len() > 1 { text.push(",") }
+        text.push(std.json.encode(e.key))
+        text.push(":")
+        text.push(e.value_json)
+    }
+    text.push("}")
+    text
+}
+/// Decode atomically and reject duplicate decoded keys, trailing tokens and oversized documents.
+pub fn DataStore.from_json(text: str) -> DataStore fails { Error } {
+    if text.len() > 17000000 { fail .TooLarge }
+    let s = DataStore.new()
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    try {
+        p.enter_object()?
+        loop {
+            let .Some(raw_key) = p.next_field_key()? else { break }
+            if raw_key.len() > 768 { fail Error.InvalidKey }
+            let key = std.json.key_str(raw_key)?
+            if s.entries.len() == 256 { fail Error.Full }
+            if find_key(s, key) is .Some(_) { fail Error.InvalidKey }
+            let raw = p.read_raw()?
+            check_size(key, raw.len())?
+            let value_json = std.text.from_utf8_slice(raw) ?? fail Error.InvalidJson
+            s.entries.push(Entry { key, value_json })
+        }
+        if !p.at_end() { fail Error.InvalidJson }
+        s
+    } catch { std.json.Bad { .. } => fail Error.InvalidJson, _ => ? }
+}
+
+test "data preserves nested values and escaped keys, rejects invalid updates atomically" {
+    let s = DataStore.from_json(r#"{"q\"é":{"n":18446744073709551617},"z":null}"#)?
+    let copy = DataStore.from_json(s.to_json())?
+    assert copy.get("q\"é") == .Some(r#"{"n":18446744073709551617}"#)
+    assert (try s.set("z", "[] true")) is .Err(.InvalidJson)
+    assert s.get("z") == .Some("null")
+    assert s.delete("z") && !s.delete("z")
+    assert (try DataStore.from_json(r#"{"a":0,"\u0061":1}"#)) is .Err(.InvalidKey)
+    assert (try DataStore.from_json("{}{}")) is .Err(.InvalidJson)
+    assert (try DataStore.from_json("[]")) is .Err(.InvalidJson)
+}
+test "data byte and cardinality limits" {
+    let s = DataStore.new()
+    let key = "é".repeat(64)
+    s.set(key, "\"${"x".repeat(65534)}\"")?
+    assert (try s.set("${key}a", "1")) is .Err(.InvalidKey)
+    assert (try s.set(key, "0".repeat(65537))) is .Err(.TooLarge)
+    for i in 1..256 { s.set("$i", "true")? }
+    assert (try s.set("more", "0")) is .Err(.Full)
+    s.set(key, " 1 ")?
+    assert s.list().len() == 256 && s.get(key) == .Some("1")
+}
+test "JSON exports keep their depth budget and reject lone surrogate escapes" {
+    let s = DataStore.new()
+    let deep = "${"[".repeat(127)}0${"]".repeat(127)}"
+    s.set("v", deep)?
+    assert DataStore.from_json(s.to_json())?.get("v") == .Some(deep.clone())
+    assert (try s.set("v", "[$deep]")) is .Err(.InvalidJson)
+    assert (try s.set("v", r#""\ud800""#)) is .Err(.InvalidJson)
+    assert (try DataStore.from_json(r#"{"v":"\ud800"}"#)) is .Err(.InvalidJson)
+}
+
+test "fuzz store JSON" (seed: u64, mut t: std.Tape) {
+    let text = ""
+    let alphabet = "{}[]\\\" ,:0129-+eE.ntfrulsab\n\t"
+    for _ in 0..t.pick(80) { text.push_byte(alphabet.byte(t.pick(alphabet.len())) & 127) }
+    if t.bool() { text = "{\"$seed\":${std.json.encode(text)},\"v\":[1,null]}" }
+    if (try DataStore.from_json(text)) is .Ok(s) {
+        let serialized = s.to_json()
+        assert DataStore.from_json(serialized)?.to_json() == serialized
+        assert s.list().len() <= 256
+    }
+}

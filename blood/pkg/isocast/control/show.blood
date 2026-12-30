@@ -1,0 +1,107 @@
+namespace isocast.control
+
+priv fn begin_show(mut c: Controller, id: str, ms: u64) {
+    if c.show.take() is .Some(previous) {
+        c.past.truncate(30)
+        c.past.insert(0, previous.clone()) ?? c.past.push(previous.clone())
+    }
+    c.show = .Some(Show { id: id.clone(), name: c.setup.name.clone(), started_at: isocast.proto.timestamp(ms) })
+}
+
+priv fn stamp(mut c: Controller, label: str, back: f64, tick: i64, mut out: Outcome) -> std.json.Value fails { isocast.proto.RpcError } {
+    if label.is_empty() || label.len() > 1024 { fail isocast.proto.invalid("label: expected 1..1024 bytes") }
+    if back < 0.0 { fail isocast.proto.invalid("back_seconds: expected a nonnegative number") }
+    if c.session.is_none() || c.show.is_none() { fail wrong("marker: start a recording first") }
+    let .Some(s) = c.session.take() else { fail wrong("marker: no recording") }
+    let now = seconds(media_tick(s, tick))
+    let at = std.num.max(0.0, now - back)
+    let take = s.manifest.take_index
+    let mark = isocast.proto.Marker { label: label.clone(), time_seconds: at }
+    let i = s.manifest.markers.find_index { old => old.time_seconds > at }
+    if i is .Some(index) { s.manifest.markers.insert(index, mark.clone()) ?? s.manifest.markers.push(mark.clone()) }
+    else { s.manifest.markers.push(mark.clone()) }
+    out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+    c.session = .Some(s)
+    let .Some(show) = c.show.take() else { fail wrong("marker: no active show") }
+    let row = isocast.proto.object([("label", isocast.proto.string(label)), ("time_seconds", isocast.proto.value(show.duration + at)),
+        ("take", isocast.proto.value(take)), ("take_time_seconds", isocast.proto.value(at)), ("back_seconds", isocast.proto.value(back)),
+        ("clocks", isocast.proto.object([("take-$take", isocast.proto.value(at))]))])
+    let pos = show.markers.find_index { old => (isocast.proto.get(old, "time_seconds").as_f64() ?? 0.0) > show.duration + at }
+    if pos is .Some(index) { show.markers.insert(index, row.clone()) ?? show.markers.push(row.clone()) }
+    else { show.markers.push(row.clone()) }
+    let note = if back > now { isocast.proto.string("clamped to the start of this take") } else { std.json.Value.Null }
+    let result = isocast.proto.object([("label", isocast.proto.string(label)), ("time_seconds", isocast.proto.value(at)), ("take", isocast.proto.value(take)),
+        ("show", isocast.proto.string(show.id)), ("note", note)])
+    c.show = .Some(show)
+    emit(c, mut out, "marker", result)
+    result
+}
+
+priv fn show_clock(m: isocast.proto.Manifest, offset: f64, duration: f64, paused: f64, drops: u64, audio: u64) -> std.json.Value {
+    isocast.proto.object([("id", isocast.proto.string("take-${m.take_index}")), ("kind", isocast.proto.string("take")), ("label", isocast.proto.string("Take ${m.take_index}")),
+        ("start_offset_seconds", isocast.proto.value(offset)), ("duration_seconds", isocast.proto.value(duration)), ("paused_seconds", isocast.proto.value(paused)),
+        ("dropped_frames", isocast.proto.value(drops)), ("audio_dropouts", isocast.proto.value(audio)), ("outage_frames", isocast.proto.value(0u64)),
+        ("outage_seconds", isocast.proto.value(0u64)), ("reconnects", isocast.proto.value(0u64)), ("manifest", isocast.proto.string(isocast.proto.manifest_path(m)))])
+}
+
+priv fn end_take(mut c: Controller, m: isocast.proto.Manifest, ms: u64, final_take: bool) {
+    let .Some(show) = c.show.take() else { return }
+    let drops = 0u64
+    let audio = 0u64
+    let paused = 0.0
+    for cut in m.pauses { paused += (cut.end_seconds ?? cut.start_seconds) - cut.start_seconds }
+    for f in m.files {
+        drops = drops.saturating_add(f.dropped_frames ?? 0)
+        audio = audio.saturating_add(f.audio_dropouts ?? 0)
+    }
+    let length = m.duration_seconds ?? 0.0
+    show.clocks.push(show_clock(m, show.duration, length, paused, drops, audio))
+    show.duration += length
+    show.dropped = show.dropped.saturating_add(drops)
+    show.audio_dropouts = show.audio_dropouts.saturating_add(audio)
+    show.takes.push(isocast.proto.manifest_path(m))
+    if final_take { show.ended_at = .Some(isocast.proto.timestamp(ms)) }
+    c.show = .Some(show)
+}
+
+priv fn summary(c: Controller, show: Show, tick: i64, brief: bool) -> std.json.Value {
+    let clocks = show.clocks.clone()
+    let duration = show.duration
+    if show.ended_at.is_none() && c.session is .Some(s) {
+        let at = seconds(media_tick(s, tick))
+        let paused = std.num.max(0.0, seconds(tick.saturating_sub(s.origin)) - at)
+        clocks.push(show_clock(s.manifest, duration, at, paused, 0, 0))
+        duration += at
+    }
+    let state = if show.ended_at.is_some() { "finished" } else { "live" }
+    let common = isocast.proto.object([("id", isocast.proto.string(show.id)), ("setup", isocast.proto.string(show.name)), ("started_at", isocast.proto.string(show.started_at)),
+        ("ended_at", isocast.proto.value(show.ended_at)), ("status", isocast.proto.string(state)), ("duration_seconds", isocast.proto.value(duration))])
+    if brief {
+        return isocast.proto.merge_patch(common, isocast.proto.object([("destinations", isocast.proto.array([])), ("takes", isocast.proto.value(show.takes)),
+            ("marker_count", isocast.proto.value(show.markers.len())), ("warning_count", isocast.proto.value(0u64)), ("outage_count", isocast.proto.value(0u64)),
+            ("scene_change_count", isocast.proto.value(0u64)), ("dropped_frames", isocast.proto.value(show.dropped))]))
+    }
+    let drops = isocast.proto.object([("recording", isocast.proto.value(show.dropped)), ("stream", isocast.proto.value(0u64)), ("total", isocast.proto.value(show.dropped)),
+        ("by_output", isocast.proto.object([])), ("audio_dropouts", isocast.proto.value(show.audio_dropouts))])
+    isocast.proto.merge_patch(common, isocast.proto.object([("clocks", isocast.proto.array(clocks)), ("markers", isocast.proto.array(show.markers)),
+        ("dropped_frames", drops), ("alerts", isocast.proto.array([])), ("notes", isocast.proto.array([])), ("outages", isocast.proto.array([])),
+        ("replays", isocast.proto.array([])), ("scenes", isocast.proto.array([])), ("warnings", isocast.proto.array([]))]))
+}
+
+priv fn shows(c: Controller, params: std.json.Value, tick: i64, list: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    let id = isocast.proto.text(params, "show", "")
+    let limit = isocast.proto.number(params, "limit", 32)
+    let rows: Vec<std.json.Value> = []
+    let total = c.past.len()
+    if c.show is .Some(show) {
+        total += 1
+        if !list && (id.is_empty() || show.id == id) { return summary(c, show, tick, false) }
+        if list && limit > 0 { rows.push(summary(c, show, tick, true)) }
+    }
+    for show in c.past {
+        if !list && show.id == id { return summary(c, show, tick, false) }
+        if list && rows.len() < limit { rows.push(summary(c, show, tick, true)) }
+    }
+    if !list { fail wrong("show: no matching show; use show_list") }
+    isocast.proto.object([("retention_limit", isocast.proto.value(32u64)), ("total", isocast.proto.value(total)), ("shows", isocast.proto.array(rows))])
+}

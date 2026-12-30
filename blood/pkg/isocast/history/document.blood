@@ -1,0 +1,125 @@
+namespace isocast.history
+
+@derive(Copy, Eq)
+pub enum Op { Add, Remove, Replace }
+@derive(Eq)
+pub struct Change { pub op: Op, pub path: str, pub before_json: str, pub after_json: str }
+pub enum Target { Version(str), Live(str) }
+
+priv fn document(s: str) -> std.json.Value fails { Error } {
+    if s.len() > 8 * 1024 * 1024 { fail .Invalid("setup size") }
+    let v = std.json.decode_value_bytes(s, 48) ?? fail .Invalid("setup_json")
+    if !v.is_object() { fail .Invalid("setup object") }
+    v
+}
+
+priv fn key(v: std.json.Value) -> Option<str> {
+    for k in ["id", "source", "scene", "kind"] {
+        if v.get_view(k) is .Some(field) {
+            if field.is_str() { return field.as_str() }
+        }
+    }
+    .None
+}
+
+priv struct Slot { priv name: str, priv pos: u64 }
+
+// Sort only keys and offsets. The two cursors below walk the value buffers once.
+priv fn slots(values: buf<std.json.Value>, names: buf<str>, array: bool) -> Vec<Slot> {
+    let result: Vec<Slot> = []
+    for i in 0..values.len() {
+        let name = if array { key(values.get(i)) ?? return [] } else { names.get(i).clone() }
+        result.push(Slot { name, pos: i })
+    }
+    result.sort_by { x, y => x.name.cmp(y.name) }
+    if array {
+        for i in 1..result.len() {
+            if result[i - 1].name == result[i].name { return [] }
+        }
+    }
+    result
+}
+
+priv fn path_for(path: str, name: str, array: bool) -> str {
+    if array { "$path[$name]" } else if path.is_empty() { name.clone() } else { "$path.$name" }
+}
+
+priv fn merge(a: buf<std.json.Value>, b: buf<std.json.Value>, left: Vec<Slot>, right: Vec<Slot>,
+              array: bool, path: str, mut changes: Vec<Change>) {
+    let i = 0u64
+    let k = 0u64
+    let old: Vec<Slot> = []
+    let new: Vec<Slot> = []
+    while i < left.len() || k < right.len() {
+        if k == right.len() || (i < left.len() && left[i].name < right[k].name) {
+            changes.push(Change { op: .Remove, path: path_for(path, left[i].name, array),
+                before_json: a.get(left[i].pos).encode(), after_json: "null" })
+            i += 1
+        } else if i == left.len() || right[k].name < left[i].name {
+            changes.push(Change { op: .Add, path: path_for(path, right[k].name, array),
+                before_json: "null", after_json: b.get(right[k].pos).encode() })
+            k += 1
+        } else {
+            walk(a.get(left[i].pos), b.get(right[k].pos), path_for(path, left[i].name, array), mut changes)
+            if array { old.push(left[i].clone()); new.push(right[k].clone()) }
+            i += 1
+            k += 1
+        }
+    }
+    if array {
+        old.sort_by { x, y => x.pos.cmp(y.pos) }
+        new.sort_by { x, y => x.pos.cmp(y.pos) }
+        let before = [v.name.clone() for v in old]
+        let after = [v.name.clone() for v in new]
+        if before != after {
+            changes.push(Change { op: .Replace, path: path.clone(),
+                before_json: std.json.encode(before), after_json: std.json.encode(after) })
+        }
+    }
+}
+
+priv fn walk(a: std.json.Value, b: std.json.Value, path: str, mut changes: Vec<Change>) {
+    if a is .Object { keys: ak, values: av } {
+        if b is .Object { keys: bk, values: bv } {
+            merge(av, bv, slots(av, ak, false), slots(bv, bk, false), false, path, mut changes)
+            return
+        }
+    }
+    if a is .List { items: av } {
+        if b is .List { items: bv } {
+            let blank = std.buf.new<str>()
+            let left = slots(av, blank, true)
+            let right = slots(bv, blank, true)
+            if left.len() == av.len() && right.len() == bv.len() {
+                merge(av, bv, left, right, true, path, mut changes)
+                return
+            }
+            for i in 0..std.num.max(av.len(), bv.len()) {
+                let child = "$path[$i]"
+                if i >= av.len() {
+                    changes.push(Change { op: .Add, path: child, before_json: "null", after_json: bv.get(i).encode() })
+                } else if i >= bv.len() {
+                    changes.push(Change { op: .Remove, path: child, before_json: av.get(i).encode(), after_json: "null" })
+                } else { walk(av.get(i), bv.get(i), child, mut changes) }
+            }
+            return
+        }
+    }
+    if a != b { changes.push(Change { op: .Replace, path: path.clone(), before_json: a.encode(), after_json: b.encode() }) }
+}
+
+priv fn compare(a: std.json.Value, b: std.json.Value) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    walk(a, b, "", mut changes)
+    changes.sort_by { x, y => x.path.cmp(y.path) }
+    changes
+}
+
+pub fn Journal.diff(j: Journal, from_id: str, to: Target) -> Vec<Change> fails { Error } {
+    let from = index(j, from_id)?
+    let after = match to {
+        .Version(id) => document(j.entries[index(j, id)?].setup_json)?,
+        .Live(json) => document(json)?,
+    }
+    compare(document(j.entries[from].setup_json)?, after)
+}

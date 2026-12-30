@@ -1,0 +1,94 @@
+namespace isocast.control
+
+priv fn observe(mut c: Controller, mut out: Outcome, snapshot: Snapshot, ms: u64) {
+    for (resource, sample) in snapshot.samples {
+        if c.governor.observe(ms, resource, sample) { out.effects.push(.Govern(resource)) }
+    }
+    c.snapshot = snapshot.clone()
+}
+
+priv fn timers(mut c: Controller, mut out: Outcome, tick: i64, ms: u64) {
+    if c.debug.enabled && c.debug.until_ms > 0 && ms >= c.debug.until_ms {
+        c.debug.enabled = false
+        c.debug.until_ms = 0
+        out.effects.push(.SetDebug(c.debug))
+    }
+    if c.session is .Some(s) && s.deadline is .Some(end) && tick >= end { request_stop(mut c, mut out) }
+}
+
+/// Only the writer calls this, serially with handle_rpc. Completion signals
+/// from an older take cannot finalize a newer recording or wake its waiters.
+pub fn handle_signal(mut c: Controller, sig: Signal, now_tick: i64, now_ms: u64) -> Outcome {
+    let out = outcome()
+    match sig {
+        .EngineReady => { if c.engine_state is .Starting { c.engine_state = .Running } },
+        .EngineStopped => c.engine_state = .Idle,
+        .RecordingStarted(id) => {
+            if c.rec_state is .Starting && c.session is .Some(s) && s.manifest.session == id {
+                c.rec_state = .Recording
+                c.engine_state = .Running
+                started_event(c, mut out, "start")
+            }
+        },
+        .RecordingStopped(report) => complete(mut c, mut out, report, false, now_tick, now_ms),
+        .SplitCompleted(report) => complete(mut c, mut out, report, true, now_tick, now_ms),
+        .Progress { session, take, files, ledger } => {
+            if c.session.take() is .Some(s) {
+                if matches(s, session, take) {
+                    s.stats = files.clone()
+                    s.ledger = ledger
+                    if !c.watchers.is_empty() { emit(c, mut out, "status", isocast.proto.object([("live", live_status(s, now_tick))])) }
+                }
+                c.session = .Some(s)
+            }
+        },
+        .StreamStateChanged { state, stats } => {
+            if !(c.stream_state is .Stopping) || (state is .Idle | .Failed) {
+                let changed = c.stream_state != state
+                c.stream_state = state
+                c.stream_stats = stats.clone()
+                if changed { emit(c, mut out, "stream", isocast.proto.object([("stream", streaming(c, now_ms))])) }
+                if state is .Idle | .Failed {
+                    for w in c.stream_waiters {
+                        out.effects.push(.Respond { waiter: w.token, client: w.client, json: isocast.proto.success(w.id, streaming(c, now_ms)) })
+                    }
+                    c.stream_waiters = []
+                }
+            }
+        },
+        .EncoderIncident { session, take, incident } => {
+            if c.session.take() is .Some(s) {
+                if matches(s, session, take) {
+                    s.manifest.video_recovery.observe(incident)
+                    out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+                    emit(c, mut out, "status", isocast.proto.object([("live", live_status(s, now_tick))]))
+                }
+                c.session = .Some(s)
+            }
+        },
+        .Telemetry(snapshot) => observe(mut c, mut out, snapshot, now_ms),
+        .SourceHealth { id, health } => {
+            if (c.setup.sources.find_index { src => src.id == id }) is .Some(i) && i < c.failovers.len() {
+                if c.failovers[i].observe(now_ms, health) is .Some(transition) {
+                    out.effects.push(.Failover { id: id.clone(), transition })
+                }
+            }
+        },
+        .Interrupted { manifest, recording } => {
+            c.interrupted.push(isocast.proto.object([("manifest", isocast.proto.string(manifest)), ("newly_detected", isocast.proto.value(true)),
+                ("recording", isocast.proto.value(recording))]))
+        },
+        .DiskLow => {
+            request_stop(mut c, mut out)
+            emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("Recording stopped: low disk space"))]))
+        },
+        .ClientClosed(id) => {
+            c.watchers = [w.clone() for w in c.watchers if w.client != id]
+            c.pending_stop_waiters = [w.clone() for w in c.pending_stop_waiters if w.client != id]
+            c.stream_waiters = [w.clone() for w in c.stream_waiters if w.client != id]
+        },
+        .Tick => {},
+    }
+    timers(mut c, mut out, now_tick, now_ms)
+    out
+}

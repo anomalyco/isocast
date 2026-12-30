@@ -1,0 +1,534 @@
+/// Demand-driven multi-output frame planner: epoch gating, occlusion culling,
+/// zero-GPU passthrough, single-pass tile shading, and render-only pyramid routing.
+namespace compositor
+
+@derive(std.Eq, Copy)
+pub enum ExecutionPath {
+    SkipStatic,
+    Passthrough,
+    TileSinglePass { tile_size: u16 },
+    RenderPyramid,
+}
+
+@derive(std.Eq, Copy)
+pub enum OutputRoute {
+    Passthrough { source_token: frame.Token },
+    DirectCanvas,
+    Render,
+}
+
+pub struct PlannedLayer {
+    pub id: u64,
+    pub content: LayerContent,
+    pub src_uv: Rect,
+    pub dst_rect: Rect,
+    pub corner_radius: f32,
+    pub opacity: f32,
+    pub blend: Blend,
+    pub rotation_rad: f32,
+    pub z: i32,
+    pub filter_tag: u32,
+}
+
+@derive(std.Eq)
+pub struct PlannedOutput {
+    pub spec: OutputSpec,
+    pub route: OutputRoute,
+}
+
+pub struct FramePlan {
+    pub path: ExecutionPath,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub intermediate_format: frame.PixelFormat,
+    pub background: Rgba,
+    pub epoch: u64,
+    pub layers: Vec<PlannedLayer>,
+    pub outputs: Vec<PlannedOutput>,
+    pub direct_output_id: Option<u32>,
+    pub dropped_stale_layers: u32,
+    pub culled_layers: u32,
+    pub digest: u64,
+    pub estimated_dram_bytes: u64,
+}
+
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ (x >> 30)
+}
+
+priv fn f32_canon_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { v.to_bits() }
+}
+
+priv fn mix_f32(h: u64, v: f32) -> u64 { mix_u64(h, f32_canon_bits(v).to_u64()) }
+
+priv fn mix_rgba(h: u64, c: Rgba) -> u64 {
+    mix_f32(mix_f32(mix_f32(mix_f32(h, c.r), c.g), c.b), c.a)
+}
+
+priv fn mix_rect(h: u64, r: Rect) -> u64 {
+    mix_f32(mix_f32(mix_f32(mix_f32(h, r.x), r.y), r.width), r.height)
+}
+
+priv fn format_tag(f: frame.PixelFormat) -> u64 {
+    match f {
+        .Bgra8 => 1, .Rgba8 => 2, .Rgba16Float => 3, .Rgb10A2 => 4,
+        .Nv12 => 5, .P010 => 6, .P210 => 7, .Uyvy => 8, .V210 => 9,
+        .I420 => 10, .I444 => 11, .Gray8 => 12,
+    }
+}
+
+priv fn mix_color(h: u64, c: frame.ColorInfo) -> u64 {
+    let p = match c.primaries { .Bt709 => 1u64, .Bt601 => 2, .DisplayP3 => 3, .Bt2020 => 4 }
+    let t = match c.transfer { .Srgb => 1u64, .Bt709 => 2, .Pq => 3, .Hlg => 4, .Linear => 5 }
+    let m = match c.matrix { .Rgb => 1u64, .Bt709 => 2, .Bt601 => 3, .Bt2020Ncl => 4 }
+    let r = match c.range { .Limited => 1u64, .Full => 2 }
+    let s = match c.chroma_site { .Left => 1u64, .Center => 2, .TopLeft => 3 }
+    let packed = p | (t << 4) | (m << 8) | (r << 12) | (s << 16)
+    mix_u64(h, packed)
+}
+
+priv fn near_eq(a: f32, b: f32) -> bool { (a - b).abs() <= 1.0e-4f32 }
+
+priv fn is_unit_rect(r: Rect) -> bool {
+    near_eq(r.x, 0.0f32) && near_eq(r.y, 0.0f32) &&
+    near_eq(r.width, 1.0f32) && near_eq(r.height, 1.0f32)
+}
+
+priv fn covers_canvas(r: Rect, w: u32, h: u32) -> bool {
+    r.x <= 1.0e-4f32 && r.y <= 1.0e-4f32 &&
+    r.x + r.width >= w.to_f32() - 1.0e-4f32 &&
+    r.y + r.height >= h.to_f32() - 1.0e-4f32
+}
+
+priv fn exact_canvas(r: Rect, w: u32, h: u32) -> bool {
+    near_eq(r.x, 0.0f32) && near_eq(r.y, 0.0f32) &&
+    near_eq(r.width, w.to_f32()) && near_eq(r.height, h.to_f32())
+}
+
+priv fn is_opaque_content(c: LayerContent) -> bool {
+    match c {
+        .Solid(rgba) => rgba.a >= 1.0f32,
+        .Ramp10Bit => true,
+        .TestPattern { .. } => true,
+        .Surface(desc) => !desc.format.has_alpha(),
+    }
+}
+
+priv fn is_fullscreen_occluder(l: PlannedLayer, logical_w: u32, logical_h: u32) -> bool {
+    l.blend is .Normal &&
+    l.opacity >= 1.0f32 &&
+    l.corner_radius <= 0.0f32 &&
+    near_eq(l.rotation_rad, 0.0f32) &&
+    l.filter_tag == 0 &&
+    covers_canvas(l.dst_rect, logical_w, logical_h) &&
+    is_opaque_content(l.content)
+}
+
+priv fn layer_needs_wide(l: PlannedLayer) -> bool {
+    match l.content {
+        .Ramp10Bit => true,
+        .Surface(desc) => desc.format.bit_depth() > 8 || desc.color.needs_wide_precision(),
+        .Solid(_) | .TestPattern { .. } => false,
+    }
+}
+
+priv fn surface_bytes_safe(fmt: frame.PixelFormat, w: u32, h: u32) -> u64 {
+    fmt.bytes_per_frame_packed(w, h) ?? 0u64
+}
+
+priv fn compute_digest(
+    scene: Scene,
+    min_epoch: u64,
+    layers: Vec<PlannedLayer>,
+    outputs: [OutputSpec],
+) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = mix_u64(h, scene.logical_width.to_u64())
+    h = mix_u64(h, scene.logical_height.to_u64())
+    h = mix_rgba(h, scene.background)
+    h = mix_u64(h, scene.epoch)
+    h = mix_u64(h, min_epoch)
+    h = mix_u64(h, layers.len())
+    for l in layers {
+        h = mix_u64(h, l.id)
+        h = mix_u64(h, l.z.to_u64())
+        h = mix_rect(h, l.src_uv)
+        h = mix_rect(h, l.dst_rect)
+        h = mix_f32(h, l.corner_radius)
+        h = mix_f32(h, l.opacity)
+        h = mix_f32(h, l.rotation_rad)
+        h = mix_u64(h, l.filter_tag.to_u64())
+        h = mix_u64(h, match l.blend { .Normal => 1, .Additive => 2, .Multiply => 3 })
+        match l.content {
+            .Surface(d) => {
+                h = mix_u64(h, 0x101u64)
+                h = mix_u64(h, d.token.bits())
+                h = mix_u64(h, d.width.to_u64())
+                h = mix_u64(h, d.height.to_u64())
+                h = mix_u64(h, format_tag(d.format))
+                h = mix_color(h, d.color)
+                h = mix_u64(h, d.epoch)
+            },
+            .Solid(c) => {
+                h = mix_u64(h, 0x202u64)
+                h = mix_rgba(h, c)
+            },
+            .Ramp10Bit => {
+                h = mix_u64(h, 0x303u64)
+            },
+            .TestPattern { frame_index, seed } => {
+                h = mix_u64(h, 0x404u64)
+                h = mix_u64(h, frame_index)
+                h = mix_u64(h, seed.to_u64())
+            },
+        }
+    }
+    h = mix_u64(h, outputs.len())
+    for o in outputs {
+        h = mix_u64(h, o.id.to_u64())
+        h = mix_u64(h, o.width.to_u64())
+        h = mix_u64(h, o.height.to_u64())
+        h = mix_u64(h, format_tag(o.format))
+        h = mix_color(h, o.color)
+        h = mix_u64(h, match o.scale_filter { .Bilinear => 1, .Area => 2, .Lanczos3 => 3 })
+        h = mix_u64(h, match o.key_fill { .None => 1, .Fill => 2, .KeyAlpha => 3 })
+        h = mix_u64(h, o.priority.to_u64())
+    }
+    h
+}
+
+priv fn round_even_clamped(val: u32, max_dim: u32) -> u32 {
+    let clamped = if val < 2 { 2u32 } else if val > max_dim { max_dim } else { val }
+    if (clamped & 1u32) == 0u32 { clamped }
+    else if clamped + 1u32 <= max_dim { clamped + 1u32 }
+    else if clamped > 2u32 { clamped - 1u32 }
+    else { 2u32 }
+}
+
+/// Build an optimal execution plan for `scene` across `outputs`.
+///
+/// Pass `prev_digest: .Some(prev)` to enable zero-GPU static-frame skipping when
+/// the planned content and output specs are unchanged (caller reuses its previous
+/// output buffers). Pass `prev_digest: .None` when rendering into a fresh buffer.
+pub fn plan(
+    scene: Scene,
+    outputs: [OutputSpec],
+    min_epoch: u64,
+    prev_digest: Option<u64>,
+    caps: BackendCaps,
+) -> FramePlan fails { Error } {
+    if scene.logical_width == 0 || scene.logical_height == 0 || !scene.background.is_finite() {
+        fail .InvalidScene
+    }
+    if caps.max_width == 0 || caps.max_height == 0 {
+        fail .InvalidConfig
+    }
+    for i in 0..outputs.len() {
+        let o = outputs[i]
+        if o.width == 0 || o.height == 0 || o.width > caps.max_width || o.height > caps.max_height {
+            fail .InvalidOutput
+        }
+        if (o.format is .Nv12 | .P010) && (((o.width & 1u32) != 0u32) || ((o.height & 1u32) != 0u32)) {
+            fail .InvalidOutput
+        }
+        if (o.format is .P010) && !caps.supports_p010 {
+            fail .UnsupportedFormat
+        }
+        if (o.key_fill is .KeyAlpha) && !caps.supports_key_alpha {
+            fail .UnsupportedFormat
+        }
+        for j in 0..i {
+            if outputs[j].id == o.id { fail .InvalidOutput }
+        }
+    }
+
+    // 1. Validate, filter invisible / stale-epoch layers, and resolve fit geometry.
+    let dropped_stale = 0u32
+    let indexed: Vec<(i32, u64, PlannedLayer)> = []
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        if !l.src_crop.is_finite() || !l.dst_rect.is_finite() ||
+           !l.corner_radius.is_finite() || !l.opacity.is_finite() || !l.rotation_rad.is_finite() ||
+           l.corner_radius < 0.0f32 {
+            fail .InvalidScene
+        }
+        if !l.visible || l.opacity <= 0.0f32 || l.dst_rect.width <= 0.0f32 || l.dst_rect.height <= 0.0f32 {
+            continue
+        }
+        let (eff_dst, eff_uv) = match l.content {
+            .Surface(desc) => {
+                if !frame.is_current(desc.epoch, min_epoch) {
+                    dropped_stale += 1
+                    continue
+                }
+                if desc.width == 0 || desc.height == 0 { fail .InvalidScene }
+                resolve_fit(desc.width, desc.height, l.src_crop, l.dst_rect, l.fit)
+            },
+            .Solid(c) => {
+                if !c.is_finite() { fail .InvalidScene }
+                (l.dst_rect, l.src_crop)
+            },
+            .Ramp10Bit | .TestPattern { .. } => (l.dst_rect, l.src_crop),
+        }
+        let pl = PlannedLayer {
+            id: l.id,
+            content: l.content.clone(),
+            src_uv: eff_uv,
+            dst_rect: eff_dst,
+            corner_radius: l.corner_radius,
+            opacity: l.opacity.clamp(0.0f32, 1.0f32),
+            blend: l.blend,
+            rotation_rad: l.rotation_rad,
+            z: l.z,
+            filter_tag: l.filter_tag,
+        }
+        indexed.push((l.z, i, move pl))
+    }
+
+    // Stable ascending sort by (z, insertion_index) via insertion sort (layer counts are small).
+    for i in 1..indexed.len() {
+        let j = i
+        while j > 0 {
+            let prev = indexed[j - 1]
+            let cur = indexed[j]
+            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) {
+                indexed.swap(j - 1, j)
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+
+    // 2. Occlusion culling: drop layers strictly behind the highest fullscreen opaque occluder.
+    let start_idx = 0u64
+    let idx = indexed.len()
+    while idx > 0 {
+        idx -= 1
+        if is_fullscreen_occluder(indexed[idx].2, scene.logical_width, scene.logical_height) {
+            start_idx = idx
+            break
+        }
+    }
+    let culled = start_idx.to_u32()
+    let layers: Vec<PlannedLayer> = []
+    for i in start_idx..indexed.len() {
+        layers.push(indexed[i].2.clone())
+    }
+
+    // 3. Deterministic content digest & optional static skip.
+    let digest = compute_digest(scene, min_epoch, layers, outputs)
+    if outputs.len() == 0 || prev_digest == .Some(digest) {
+        let planned_outs: Vec<PlannedOutput> = []
+        for i in 0..outputs.len() {
+            planned_outs.push(PlannedOutput { spec: outputs[i].clone(), route: .Render })
+        }
+        return FramePlan {
+            path: .SkipStatic,
+            logical_width: scene.logical_width,
+            logical_height: scene.logical_height,
+            render_width: 0,
+            render_height: 0,
+            intermediate_format: .Bgra8,
+            background: scene.background,
+            epoch: scene.epoch,
+            layers,
+            outputs: planned_outs,
+            direct_output_id: .None,
+            dropped_stale_layers: dropped_stale,
+            culled_layers: culled,
+            digest,
+            estimated_dram_bytes: 0,
+        }
+    }
+
+    // 4. Per-output Path C passthrough check.
+    let passthrough_surface: Option<frame.SurfaceDesc> = if layers.len() == 1 {
+        let only = layers[0]
+        if only.content is .Surface(desc) &&
+           only.blend is .Normal &&
+           only.opacity >= 1.0f32 &&
+           only.corner_radius <= 0.0f32 &&
+           near_eq(only.rotation_rad, 0.0f32) &&
+           only.filter_tag == 0 &&
+           is_unit_rect(only.src_uv) &&
+           exact_canvas(only.dst_rect, scene.logical_width, scene.logical_height) &&
+           (!desc.format.has_alpha() || scene.background.a <= 0.0f32) {
+            .Some(desc)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let planned_outputs: Vec<PlannedOutput> = []
+    let rendered_count = 0u32
+    let max_out_w = 0u32
+    let max_out_h = 0u32
+    let any_yuv420_out = false
+    let needs_wide = false
+    for i in 0..outputs.len() {
+        let o = outputs[i]
+        let can_pass = if passthrough_surface is .Some(desc) {
+            o.key_fill is .None &&
+            desc.width == o.width &&
+            desc.height == o.height &&
+            desc.format == o.format &&
+            desc.color == o.color
+        } else {
+            false
+        }
+        if can_pass && passthrough_surface is .Some(desc) {
+            planned_outputs.push(PlannedOutput {
+                spec: o.clone(),
+                route: .Passthrough { source_token: desc.token },
+            })
+        } else {
+            planned_outputs.push(PlannedOutput { spec: o.clone(), route: .Render })
+            rendered_count += 1
+            if o.width > max_out_w { max_out_w = o.width }
+            if o.height > max_out_h { max_out_h = o.height }
+            if o.format is .Nv12 | .P010 { any_yuv420_out = true }
+            if o.format.bit_depth() > 8 || o.color.needs_wide_precision() {
+                needs_wide = true
+            }
+        }
+    }
+
+    // All outputs passthrough -> 0 GPU work.
+    if rendered_count == 0 {
+        return FramePlan {
+            path: .Passthrough,
+            logical_width: scene.logical_width,
+            logical_height: scene.logical_height,
+            render_width: 0,
+            render_height: 0,
+            intermediate_format: .Bgra8,
+            background: scene.background,
+            epoch: scene.epoch,
+            layers,
+            outputs: planned_outputs,
+            direct_output_id: .None,
+            dropped_stale_layers: dropped_stale,
+            culled_layers: culled,
+            digest,
+            estimated_dram_bytes: 0,
+        }
+    }
+
+    // 5. Demand-driven minimum-sufficient render dimensions (aspect-preserving, capped at logical
+    //    when all rendered outputs fit inside logical; scales up to max_out if outputs exceed logical).
+    let sx = max_out_w.to_f32() / scene.logical_width.to_f32()
+    let sy = max_out_h.to_f32() / scene.logical_height.to_f32()
+    let scale = if sx > sy { sx } else { sy }
+    let raw_rw = (scene.logical_width.to_f32() * scale).round().to_u32_sat()
+    let raw_rh = (scene.logical_height.to_f32() * scale).round().to_u32_sat()
+    let render_w = if raw_rw == 0 { 1u32 } else if raw_rw > caps.max_width { caps.max_width } else { raw_rw }
+    let render_h = if raw_rh == 0 { 1u32 } else if raw_rh > caps.max_height { caps.max_height } else { raw_rh }
+    if any_yuv420_out {
+        render_w = round_even_clamped(render_w, caps.max_width)
+        render_h = round_even_clamped(render_h, caps.max_height)
+    }
+
+    // 6. Intermediate canvas precision.
+    for l in layers {
+        if layer_needs_wide(l) { needs_wide = true }
+    }
+    let intermediate_format = if needs_wide && caps.supports_fp16 {
+        frame.PixelFormat.Rgba16Float
+    } else {
+        frame.PixelFormat.Bgra8
+    }
+
+    // 7. Path A (TileSinglePass) vs Path B-RT (RenderPyramid).
+    let use_tile = false
+    if rendered_count == 1 && caps.supports_tile_shader {
+        for po in planned_outputs {
+            if po.route is .Render {
+                let o = po.spec
+                if (o.format is .Nv12 | .P010) &&
+                   o.color.chroma_site is .Center &&
+                   o.key_fill is .None &&
+                   o.width == render_w &&
+                   o.height == render_h {
+                    use_tile = true
+                }
+            }
+        }
+    }
+
+    let path = if use_tile {
+        let ts = if caps.preferred_tile_size == 32u16 { 32u16 } else { 16u16 }
+        ExecutionPath.TileSinglePass { tile_size: ts }
+    } else {
+        ExecutionPath.RenderPyramid
+    }
+
+    // 8. Direct canvas optimization on RenderPyramid: composite straight into a matching
+    //    Bgra8 / Rgba16Float output slot when one matches (render_w, render_h, intermediate_format).
+    let direct_output_id: Option<u32> = .None
+    if path is .RenderPyramid {
+        for i in 0..planned_outputs.len() {
+            if planned_outputs[i].route is .Render {
+                let o = planned_outputs[i].spec
+                if o.width == render_w && o.height == render_h &&
+                   o.format == intermediate_format &&
+                   (o.format is .Bgra8 | .Rgba16Float) &&
+                   o.key_fill is .None {
+                    planned_outputs[i].route = .DirectCanvas
+                    direct_output_id = .Some(o.id)
+                    break
+                }
+            }
+        }
+    }
+
+    // 9. Estimated DRAM traffic (source reads + intermediate + output writes).
+    let dram = 0u64
+    for l in layers {
+        if l.content is .Surface(d) {
+            dram = dram.saturating_add(surface_bytes_safe(d.format, d.width, d.height))
+        }
+    }
+    if path is .RenderPyramid {
+        let canvas_bytes = surface_bytes_safe(intermediate_format, render_w, render_h)
+        if direct_output_id is .None {
+            // Write private canvas once + read it for output passes.
+            dram = dram.saturating_add(canvas_bytes.saturating_mul(2))
+        } else {
+            // Written directly into output slot; read back only if additional outputs exist.
+            dram = dram.saturating_add(canvas_bytes)
+            if rendered_count > 1 {
+                dram = dram.saturating_add(canvas_bytes)
+            }
+        }
+    }
+    for po in planned_outputs {
+        if po.route is .Render {
+            dram = dram.saturating_add(surface_bytes_safe(po.spec.format, po.spec.width, po.spec.height))
+        }
+    }
+
+    FramePlan {
+        path,
+        logical_width: scene.logical_width,
+        logical_height: scene.logical_height,
+        render_width: render_w,
+        render_height: render_h,
+        intermediate_format,
+        background: scene.background,
+        epoch: scene.epoch,
+        layers,
+        outputs: planned_outputs,
+        direct_output_id,
+        dropped_stale_layers: dropped_stale,
+        culled_layers: culled,
+        digest,
+        estimated_dram_bytes: dram,
+    }
+}

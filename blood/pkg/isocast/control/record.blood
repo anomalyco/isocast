@@ -1,0 +1,156 @@
+namespace isocast.control
+
+priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, h: u32, fps: u32, ext: str, audio: std.json.Value) {
+    let tracks = [isocast.proto.Audio { source: id.clone() } for id in isocast.proto.strings(audio)]
+    let suffix = if ext == "mp4" { "mp4" } else { "mov" }
+    let path = "take-${m.take_index}-${m.files.len()}-$kind.$suffix"
+    m.files.push(isocast.proto.ManifestFile { path, source: source.clone(), kind: kind.clone(), width: w, height: h, fps, audio: tracks })
+}
+
+priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i64, ms: u64) -> Prepared fails { isocast.proto.RpcError } {
+    let host = try { mediatime.rescale(tick, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0)? }
+        catch { _ => fail wrong("recording: host timestamp out of range") }
+    let m = isocast.proto.Manifest { session: id.clone(), take_index: take, folder: folder.clone(), setup: s.name.clone(),
+        started_at: isocast.proto.timestamp(ms), host_time_ns: host }
+    let r = s.recording
+    let program = isocast.proto.get(isocast.proto.get(s.raw, "recording"), "program")
+    if r.enabled { add_file(mut m, "program", "program", r.width, r.height, s.canvas.fps, r.container, isocast.proto.get(program, "audio")) }
+    let ids = isocast.proto.strings(isocast.proto.get(r.iso, "sources"))
+    let ext = isocast.proto.text(isocast.proto.get(r.iso, "encoder"), "container", r.container)
+    for src in s.sources {
+        if src.iso || (isocast.proto.flag(r.iso, "enabled", false) && ids.contains(src.id)) {
+            add_file(mut m, src.id, "iso", src.width, src.height, src.fps, ext, isocast.proto.get(r.iso, "audio"))
+        }
+    }
+    for extra in s.canvases {
+        let v = extra.recording
+        if v.is_object() && isocast.proto.flag(v, "enabled", true) {
+            add_file(mut m, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
+                isocast.proto.dimension(v, "height", extra.height), extra.fps, isocast.proto.text(isocast.proto.get(v, "encoder"), "container", r.container), isocast.proto.get(v, "audio"))
+        }
+    }
+    if m.files.is_empty() { fail isocast.proto.invalid("recording: enable the program or at least one ISO") }
+    Prepared { at_tick: tick, manifest: m }
+}
+
+priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    if c.rec_state is .Stopping { fail wrong("start: wait for the recording to finish") }
+    if c.session is .Some(s) { return isocast.proto.started(s.manifest, [], true) }
+    let input = isocast.proto.get(params, "setup")
+    let setup = if input.is_null() { c.setup.clone() } else { isocast.proto.from_setup(input)? }
+    let problems = isocast.proto.validate(setup)
+    if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
+    let duration = isocast.proto.get(params, "seconds")
+    let deadline: Option<i64> = .None
+    if !duration.is_null() {
+        let secs = duration.as_f64() ?? 0.0
+        if !(secs > 0.0 && secs <= 604800.0) { fail isocast.proto.invalid("seconds: expected (0, 604800]") }
+        deadline = .Some(tick.saturating_add((secs * mediatime.TICKS_PER_SEC.to_f64()).to_i64()))
+    }
+    let root = isocast.proto.text(params, "folder", setup.recording.folder)
+    isocast.proto.authorize_change(caller, c.setup, setup)?
+    if !(caller is .LocalPerson { .. }) && root != setup.recording.folder { fail isocast.proto.denied("folder: use the configured recording folder") }
+    if root.is_empty() { fail isocast.proto.invalid("folder: expected a project parent directory") }
+    if c.sequence == std.u64.MAX { fail wrong("session: no ids available") }
+    let number = c.sequence + 1
+    let id = "session-$ms-$number"
+    let first = prepare(setup, id, "$root/$id", 1, tick, ms)?
+    if !input.is_null() { install(mut c, mut out, setup)? }
+    let notes: Vec<str> = []
+    if !c.interrupted.is_empty() { notes.push("An interrupted take was recovered at startup.") }
+    let result = isocast.proto.started(first.manifest, notes, false)
+    begin_show(mut c, id, ms)
+    c.sequence = number
+    c.rec_state = .Starting
+    if c.engine_state is .Idle { c.engine_state = .Starting }
+    out.effects.push(.StartRecording { manifest: first.manifest.clone(), origin: tick, deadline })
+    c.session = .Some(Session { number, manifest: first.manifest, origin: tick, clock: mediatime.PauseMap.new(tick), deadline })
+    result
+}
+
+priv fn split(mut c: Controller, mut out: Outcome, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    if !(c.rec_state is .Recording) { fail wrong("split: start or resume a recording first") }
+    let .Some(current) = c.session else { fail wrong("split: no recording") }
+    if current.next.is_some() { fail wrong("split: a new take is already scheduled") }
+    let m = current.manifest
+    let rate = c.setup.canvas.fps.to_u64()
+    let wait_ms = 1000 - ms % 1000
+    let next = try {
+        let after = mediatime.rescale(wait_ms.to_i64(), mediatime.TICKS_PER_SEC, 1000, .HalfUp, tick)?
+        let slot = mediatime.rescale(after.saturating_sub(current.origin), rate, mediatime.TICKS_PER_SEC, .Ceil, 0)?
+        mediatime.rescale(slot, mediatime.TICKS_PER_SEC, rate, .HalfUp, current.origin)?
+    } catch { _ => fail wrong("split: invalid frame boundary") }
+    let delta = mediatime.rescale(next.saturating_sub(tick), 1000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    if delta < 0 || m.take_index == std.u64.MAX { fail wrong("split: invalid take boundary") }
+    let plan = prepare(c.setup, m.session, m.folder, m.take_index + 1, next, ms.saturating_add(delta.to_u64()))?
+    let result = isocast.proto.started(plan.manifest, [], false)
+    let .Some(s) = c.session.take() else { fail wrong("split: no recording") }
+    s.next = .Some(plan.clone())
+    c.session = .Some(s)
+    out.effects.push(.SplitRecording(plan))
+    result
+}
+
+priv fn matches(s: Session, id: str, take: u64) -> bool {
+    s.manifest.session == id && s.manifest.take_index == take
+}
+
+priv fn finalize(mut s: Session, report: Report, tick: i64, ms: u64) {
+    if s.frozen.is_some() {
+        if (try resume(mut s, tick)) is .Err(_) { s.manifest.errors.push("invalid end of pause") }
+    }
+    let duration = seconds(media_tick(s, tick))
+    let m = s.manifest.clone()
+    m.duration_seconds = .Some(duration)
+    m.stopped_at = .Some(isocast.proto.timestamp(ms))
+    for reason in report.errors { m.errors.push(reason.clone()) }
+    for warning in report.warnings { m.warnings.push(warning.clone()) }
+    for inc in report.incidents { m.video_recovery.observe(inc) }
+    let failed = false
+    for inc in m.video_recovery.incidents { if inc.state == "ended_early" || inc.state == "stopped" { failed = true } }
+    for i in 0..m.files.len() {
+        let f = m.files[i].clone()
+        for stats in report.files {
+            if f.source != stats.source { continue }
+            f.frames = .Some(stats.frames)
+            f.repeated_frames = .Some(stats.repeated_frames)
+            f.dropped_frames = .Some(stats.dropped_frames)
+            f.audio_dropouts = .Some(stats.audio_dropouts)
+            f.duration_seconds = .Some(stats.duration_seconds)
+            f.start_offset_seconds = .Some(stats.start_offset_seconds)
+        }
+        if f.frames.is_none() { m.errors.push("missing final counts for ${f.source}") }
+        m.files[i] = f
+    }
+    m.status = if failed || !m.errors.is_empty() { "failed" } else { "complete" }
+    s.takes.push(isocast.proto.manifest_path(m))
+    s.manifest = m
+}
+
+priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting: bool, tick: i64, ms: u64) {
+    let .Some(s) = c.session.take() else { return }
+    if !matches(s, report.session, report.take) || (splitting && s.next.is_none()) { c.session = .Some(s); return }
+    let boundary = if splitting && s.next is .Some(plan) { plan.at_tick } else { report.end_tick ?? tick }
+    finalize(mut s, report, boundary, ms)
+    out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+    end_take(mut c, s.manifest, ms, !splitting)
+    c.last_recovery = s.manifest.video_recovery.clone()
+    let part = isocast.proto.stop_report(s.manifest, s.takes, report.disk)
+    for f in isocast.proto.items(isocast.proto.get(part, "files")) { s.completed.push(f.clone()) }
+    let length = if c.show is .Some(show) { show.duration } else { s.manifest.duration_seconds ?? 0.0 }
+    c.last = isocast.proto.merge_patch(part, isocast.proto.object([("files", isocast.proto.array(s.completed)), ("duration_seconds", isocast.proto.value(length))]))
+    finished_event(c, mut out, s.manifest)
+    if splitting && s.next.take() is .Some(plan) {
+        c.session = .Some(Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
+            deadline: s.deadline, manifest: plan.manifest.clone(), takes: s.takes, completed: s.completed })
+        started_event(c, mut out, "split")
+        return
+    }
+    c.rec_state = .Idle
+    for w in c.pending_stop_waiters {
+        out.effects.push(.Respond { waiter: w.token, client: w.client, json: isocast.proto.success(w.id, c.last) })
+    }
+    c.pending_stop_waiters = []
+    emit(c, mut out, "stopped", isocast.proto.object([("report", c.last.clone()), ("session", isocast.proto.string(report.session)), ("error", .Null)]))
+    if c.shutdown_requested { out.effects.push(.Exit) }
+}

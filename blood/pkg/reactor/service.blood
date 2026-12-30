@@ -1,0 +1,115 @@
+namespace reactor
+
+@derive(Copy, std.Eq, Show)
+pub enum Error { Disabled, Invalid, InvalidHandle, Capacity, Denied, InUse, Reset, TooLarge, Io(i32) }
+
+@derive(Copy, std.Eq)
+pub enum Interest { Read, Write, ReadWrite, None }
+
+@derive(Copy)
+pub struct Ready {
+    pub id: u32, pub gen: u32, pub readable: bool, pub writable: bool, pub hup: bool, pub error: bool,
+}
+
+@derive(Copy)
+pub struct Config { pub max_conns: u32 = 512 }
+
+@derive(Copy)
+pub struct SocketOptions {
+    pub tcp_nodelay: bool = true, pub notsent_lowat_bytes: u32 = 0, pub recv_buf: u32 = 0, pub send_buf: u32 = 0,
+}
+
+/// Resolve names off-loop. Parsing IPv4, IPv6 and numeric scopes needs no DNS.
+@derive(std.Eq)
+pub enum Addr { Ip(std.sys.SocketAddr), Unix(str) }
+pub fn Addr.ip(host: str, port: u16) -> Addr fails { Error } {
+    if host == "localhost" { return .Ip(std.sys.SocketAddr.localhost(port)) }
+    .Ip(std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => fail .Invalid })
+}
+pub fn Addr.parse(text: str) -> Addr fails { Error } {
+    if text.starts_with("/") { return .Unix(text.clone()) }
+    .Ip(std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => fail .Invalid })
+}
+pub fn Addr.port(a: Addr) -> u16 fails { Error } {
+    let .Ip(ip) = a else { fail .Invalid }
+    ip.port()
+}
+
+@derive(Copy, std.Eq)
+pub enum IoStatus { Bytes(u64), WouldBlock, Eof }
+
+@derive(Copy, std.Eq)
+pub enum Event {
+    Accepted { listener: u64, conn: u64, peer: Option<ipc.PeerCred> },
+    Connected { conn: u64 }, Readable { conn: u64 }, Writable { conn: u64 },
+    Closed { conn: u64, err: Option<Error> }, Woken, Timeout,
+}
+
+@derive(Copy)
+pub struct Loop.Issuer { priv id: u64 }
+pub fn Loop.Issuer.next() -> Loop.Issuer { Loop.Issuer { id: std.sync.next_unique_id() } }
+pub fn Loop.Issuer.id(i: Loop.Issuer) -> u64 { i.id }
+
+/// Only a Waker may cross threads while its loop is polling.
+@derive(Copy)
+pub struct Waker { priv issuer: u64, priv key: u64 }
+pub fn Waker.key(w: Waker, i: Loop.Issuer) -> u64 fails { Error } {
+    if w.issuer == 0 || w.issuer != i.id { fail .InvalidHandle }
+    w.key
+}
+
+pub linear struct Loop {
+    priv wake: Waker, priv slots: Vec<SimSlot> = [], priv limit: u64 = 0, priv cursor: u64 = 0,
+}
+pub fn Loop.mint(i: Loop.Issuer, key: u64) -> Loop { Loop { wake: Waker { issuer: i.id, key } } }
+pub fn Loop.waker(l: Loop) -> Waker { l.wake }
+pub fn Loop.key(l: Loop, i: Loop.Issuer) -> u64 fails { Error } { l.wake.key(i)? }
+pub fn Loop.abandon(move l: Loop) { let Loop { .. } = move l }
+
+/// One owner, level-triggered. A handle packs generation:slot, high half first.
+/// Await Connected before I/O. Arm Write only while bytes are pending. Drain
+/// Readable through WouldBlock or Eof. Retire even Closed handles explicitly.
+/// Negative timeout means wait indefinitely, zero means a nonblocking poll.
+pub shareable service Reactor {
+    fn open(config: Config) -> Loop fails { Error }
+    fn listen_unix(mut l: Loop, path: str, owner_only: bool) -> u64 fails { Error }
+    fn listen_tcp(mut l: Loop, host: str, port: u16) -> u64 fails { Error }
+    fn connect_tcp(mut l: Loop, host: str, port: u16, options: SocketOptions) -> u64 fails { Error }
+    fn connect_unix(mut l: Loop, path: str) -> u64 fails { Error }
+    fn bind_udp(mut l: Loop, host: str, port: u16) -> u64 fails { Error }
+    fn local_addr(l: Loop, handle: u64) -> Addr fails { Error }
+    fn socket_options(l: Loop, handle: u64) -> SocketOptions fails { Error }
+    fn set_interest(mut l: Loop, handle: u64, interest: Interest) fails { Error }
+    fn read(mut l: Loop, handle: u64, mut dst: [u8]) -> IoStatus fails { Error }
+    fn write(mut l: Loop, handle: u64, data: [u8]) -> IoStatus fails { Error }
+    fn write_2(mut l: Loop, handle: u64, a: [u8], b: [u8]) -> IoStatus fails { Error }
+    fn send_to(mut l: Loop, handle: u64, addr: Addr, data: [u8]) -> IoStatus fails { Error }
+    fn recv_from(mut l: Loop, handle: u64, mut dst: [u8]) -> (IoStatus, Option<Addr>) fails { Error }
+    fn close_handle(mut l: Loop, handle: u64) fails { Error }
+    fn poll(mut l: Loop, timeout_ms: i32, mut out: [Event]) -> u64 fails { Error }
+    fn wake(l: Loop) fails { Error }
+    fn signal(w: Waker) fails { Error }
+    fn close(move l: Loop)
+}
+
+pub layer Reactor.Disabled: Reactor {
+    fn open(_config: Config) -> Loop fails { Error } { fail .Disabled }
+    fn listen_unix(mut _l: Loop, _path: str, _owner_only: bool) -> u64 fails { Error } { fail .Disabled }
+    fn listen_tcp(mut _l: Loop, _host: str, _port: u16) -> u64 fails { Error } { fail .Disabled }
+    fn connect_tcp(mut _l: Loop, _host: str, _port: u16, _options: SocketOptions) -> u64 fails { Error } { fail .Disabled }
+    fn connect_unix(mut _l: Loop, _path: str) -> u64 fails { Error } { fail .Disabled }
+    fn bind_udp(mut _l: Loop, _host: str, _port: u16) -> u64 fails { Error } { fail .Disabled }
+    fn local_addr(_l: Loop, _handle: u64) -> Addr fails { Error } { fail .Disabled }
+    fn socket_options(_l: Loop, _handle: u64) -> SocketOptions fails { Error } { fail .Disabled }
+    fn set_interest(mut _l: Loop, _handle: u64, _interest: Interest) fails { Error } { fail .Disabled }
+    fn read(mut _l: Loop, _handle: u64, mut _dst: [u8]) -> IoStatus fails { Error } { fail .Disabled }
+    fn write(mut _l: Loop, _handle: u64, _data: [u8]) -> IoStatus fails { Error } { fail .Disabled }
+    fn write_2(mut _l: Loop, _handle: u64, _a: [u8], _b: [u8]) -> IoStatus fails { Error } { fail .Disabled }
+    fn send_to(mut _l: Loop, _handle: u64, _addr: Addr, _data: [u8]) -> IoStatus fails { Error } { fail .Disabled }
+    fn recv_from(mut _l: Loop, _handle: u64, mut _dst: [u8]) -> (IoStatus, Option<Addr>) fails { Error } { fail .Disabled }
+    fn close_handle(mut _l: Loop, _handle: u64) fails { Error } { fail .Disabled }
+    fn poll(mut _l: Loop, _timeout_ms: i32, mut _out: [Event]) -> u64 fails { Error } { fail .Disabled }
+    fn wake(_l: Loop) fails { Error } { fail .Disabled }
+    fn signal(_w: Waker) fails { Error } { fail .Disabled }
+    fn close(move l: Loop) { l.abandon() }
+}

@@ -1,0 +1,208 @@
+namespace isocast.proto
+
+@derive(std.Json)
+pub struct Problem { pub path: str, pub severity: str, pub message: str, pub fix: str }
+
+priv fn issue(mut out: Vec<Problem>, path: str, what: str) {
+    if out.len() < 128 {
+        out.push(Problem { path: path.clone(), severity: "error", message: "$path: $what", fix: what.clone() })
+    }
+}
+
+priv fn size(mut out: Vec<Problem>, path: str, w: u32, h: u32, fps: u32, even: bool) {
+    if w == 0 || w > 16384 || (even && w % 2 != 0) { issue(mut out, "$path.width", "expected 1..16384, even for 4:2:0") }
+    if h == 0 || h > 16384 || (even && h % 2 != 0) { issue(mut out, "$path.height", "expected 1..16384, even for 4:2:0") }
+    if fps == 0 || fps > 240 { issue(mut out, "$path.fps", "expected 1..240") }
+}
+
+priv fn encoder(mut out: Vec<Problem>, path: str, codec: str, container: str, depth: u32) {
+    let codecs: Vec<str> = ["h264", "hevc", "av1", "prores", "prores422", "prores422_proxy",
+        "prores422_lt", "prores422_hq", "prores4444"]
+    if !codecs.contains(codec) { issue(mut out, "$path.codec", "expected h264, hevc, av1 or prores") }
+    if container != "mov" && container != "mp4" { issue(mut out, "$path.container", "expected mov or mp4") }
+    if depth != 8 && depth != 10 { issue(mut out, "$path.bit_depth", "expected 8 or 10") }
+}
+
+priv fn unique(mut out: Vec<Problem>, mut ids: Vec<str>, path: str, id: str) {
+    if id.is_empty() || id.len() > 128 || id.contains("/") || id.contains("\\") || id == "." || id == ".." {
+        issue(mut out, "$path.id", "expected a nonempty id without path separators, up to 128 bytes")
+    } else if ids.contains(id) { issue(mut out, "$path.$id.id", "duplicate id; choose a unique id") }
+    else { ids.push(id.clone()) }
+}
+
+pub fn validate(s: Setup) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if s.version != 1 { issue(mut out, "version", "expected 1") }
+    if s.name.is_empty() { issue(mut out, "name", "expected a setup name") }
+    if get(s.raw, "canvas") is .Object { keys, .. } {
+        let fields: Vec<str> = ["width", "height", "fps", "color", "bit_depth", "background", "color_space"]
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !fields.contains(k) { issue(mut out, "canvas.$k", "expected width, height, fps, color, bit_depth or background") }
+        }
+    }
+    for k in ["sources", "scenes", "canvases"] {
+        let xs = get(s.raw, k)
+        if !xs.is_null() && (!xs.is_array() || xs.len() > 512) { issue(mut out, k, "expected an array of up to 512 entries") }
+    }
+    shape(mut out, s.raw)
+    let c = s.canvas
+    let r = s.recording
+    let yuv = !r.codec.starts_with("prores")
+    size(mut out, "canvas", c.width, c.height, c.fps, yuv)
+    if c.bit_depth != 8 && c.bit_depth != 10 && c.bit_depth != 16 { issue(mut out, "canvas.bit_depth", "expected 8, 10 or 16") }
+    if r.folder.is_empty() { issue(mut out, "recording.folder", "expected a recording folder") }
+    encoder(mut out, "recording.program.encoder", r.codec, r.container, r.bit_depth)
+    if r.enabled { size(mut out, "recording.program", r.width, r.height, c.fps, yuv) }
+    let iso = get(r.iso, "encoder")
+    if iso.is_object() {
+        encoder(mut out, "recording.iso.encoder", text(iso, "codec", r.codec), text(iso, "container", r.container),
+            dimension(iso, "bit_depth", r.bit_depth))
+    }
+    let st = s.stream
+    if st.enabled {
+        size(mut out, "stream", st.width, st.height, c.fps, true)
+        let services: Vec<str> = ["custom", "twitch", "youtube", "facebook", "kick"]
+        if !services.contains(st.service) { issue(mut out, "stream.service", "expected twitch, youtube, facebook, kick or custom") }
+        if st.video_bitrate_kbps == 0 || st.audio_bitrate_kbps == 0 { issue(mut out, "stream", "expected positive video and audio bitrates") }
+    }
+    let canvas_ids: Vec<str> = ["main"]
+    for extra in s.canvases {
+        unique(mut out, mut canvas_ids, "canvases", extra.id)
+        size(mut out, "canvases.${extra.id}", extra.width, extra.height, extra.fps, true)
+    }
+    let ids: Vec<str> = []
+    let kinds: Vec<str> = ["display", "window", "application", "application_audio", "camera", "mic", "microphone",
+        "system_audio", "test_pattern", "tone", "color", "solid", "ramp10", "image", "slideshow", "text", "media", "browser", "chat", "srt", "rtmp", "whip"]
+    for src in s.sources {
+        unique(mut out, mut ids, "sources", src.id)
+        let path = "sources.${src.id}"
+        size(mut out, path, src.width, src.height, src.fps, false)
+        if !kinds.contains(src.kind) { issue(mut out, "$path.kind", "expected a display, window, camera, mic, system_audio, test_pattern, tone, media, browser, image, text, color, srt, rtmp or whip source") }
+        if src.pan < -1.0 || src.pan > 1.0 { issue(mut out, "$path.audio.balance", "expected -1..1") }
+    }
+    for id in strings(get(r.iso, "sources")) {
+        if !ids.contains(id) { issue(mut out, "recording.iso.sources", "unknown source $id") }
+    }
+    let scenes: Vec<str> = []
+    for scene in s.scenes { unique(mut out, mut scenes, "scenes", scene.id) }
+    for scene in s.scenes {
+        for it in scene.items {
+            let path = "scenes.${scene.id}.items"
+            if !it.source.is_empty() && !ids.contains(it.source) { issue(mut out, "$path.source", "unknown source ${it.source}") }
+            if !it.scene.is_empty() && !scenes.contains(it.scene) { issue(mut out, "$path.scene", "unknown scene ${it.scene}") }
+            if it.w <= 0.0 || it.h <= 0.0 { issue(mut out, "$path.rect", "expected positive width and height") }
+            if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
+        }
+    }
+    if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
+    if !s.preview_scene.is_empty() && !scenes.contains(s.preview_scene) { issue(mut out, "preview_scene", "unknown scene") }
+    out
+}
+
+test "setup version 1 roundtrip, keyed patch, RFC 7386, path validation and diff" {
+    let cfg = parse_setup("{\"version\":1,\"name\":\"a\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"hevc\"}}},\"sources\":[{\"kind\":\"test_pattern\",\"id\":\"bars\"}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\"}]}],\"extras\":{\"kept\":1}}")?
+    assert validate(cfg).is_empty()
+    assert parse_setup(setup_json(cfg))?.raw == cfg.raw
+    let bad = from_setup(setup_patch(cfg.raw, parse_json("{\"sources\":[{\"id\":\"bars\",\"fps\":0}]}")?))?
+    assert diff(cfg, bad).len() == 1
+    assert validate(bad)[0].path == "sources.bars.fps"
+    let change = parse_json("{\"canvas\":{\"fsp\":60},\"extras\":null,\"sources\":[]}")?
+    let patched = from_setup(merge_patch(cfg.raw, change))?
+    assert patched.sources.is_empty() && get(patched.raw, "extras").is_null()
+    assert validate(patched)[0].path == "canvas.fsp"
+    assert validate(patched).len() == 2
+    assert (try from_setup(merge_patch(cfg.raw, parse_json("{\"stream\":{\"key\":\"bad\"}}")?))) is .Err(_)
+}
+
+priv fn candidate(seed: u64, mut t: std.Tape) -> str {
+    let tokens: Vec<str> = ["{", "}", "[", "]", "true", "null", ":", ",", "0", "1e300", "\"x\"", "\"id\"", "\"\\u0000\"", "💡"]
+    let s = ""
+    for i in 0..(seed % 32 + t.pick(32)) { s.push(tokens[t.pick(tokens.len())]) }
+    s
+}
+test "fuzz wire JSON-RPC" (seed: u64, mut t: std.Tape) {
+    let s = candidate(seed, mut t)
+    if (try parse_request(s)) is .Ok(req) { assert parse_request(request_json(req))?.method == req.method }
+    let _ = try parse_request("{\"jsonrpc\":\"2.0\",\"method\":\"status\",\"id\":$s}")
+    let raw = "{\"jsonrpc\":\"2.0\",\"method\":\"status\",\"id\":${std.json.encode(s)}}"
+    assert parse_request(raw)?.id == string(s)
+}
+test "fuzz wire Setup v1" (seed: u64, mut t: std.Tape) {
+    let s = candidate(seed, mut t)
+    let _ = try parse_setup(s)
+    let _ = try parse_setup("{\"version\":1,\"canvas\":$s}")
+    let v = parse_setup("{\"name\":${std.json.encode(s)},\"version\":1}")?
+    assert !validate(v).is_empty()
+}
+priv fn validate_stream(mut out: Vec<Problem>, s: std.json.Value, path: str) {
+    if s.is_null() { return }
+    if !s.is_object() { issue(mut out, path, "expected a stream settings object"); return }
+    let w = get(s, "width")
+    let h = get(s, "height")
+    if w.is_null() != h.is_null() {
+        issue(mut out, "$path.width", "set both width and height or omit both")
+    } else if !w.is_null() {
+        for field in ["width", "height"] {
+            let n = dimension(s, field, 0)
+            if n < 16 || n > 4096 || n % 2 != 0 { issue(mut out, "$path.$field", "expected an even number in 16..4096") }
+        }
+    }
+    let server = text(s, "server", "")
+    if !get(s, "server").is_null() && !valid_server(server) {
+        issue(mut out, "$path.server", "expected an RTMP or RTMPS server URL without credentials")
+    }
+    let rate = number(s, "video_bitrate_kbps", 6000)
+    if rate < 200 || rate > 50000 { issue(mut out, "$path.video_bitrate_kbps", "expected 200..50000 kbps") }
+}
+
+pub fn valid_server(server: str) -> bool {
+    if server.len() > 4096 || server.contains("@") || server.contains("#") ||
+        (server.contains("?") && !server.ends_with("/live2?backup=1")) { return false }
+    let bytes: [u8] = server
+    for b in bytes { if b <= 32 || b == 127 { return false } }
+    let parts = server.split_once("://") ?? { return false }
+    if parts.before != "rtmp" && parts.before != "rtmps" { return false }
+    let host = (parts.after.split_once("/") ?? std.text.Pair { before: parts.after.clone(), after: "" }).before
+    !host.is_empty() && !host.starts_with(":") && !host.ends_with(":")
+}
+
+priv fn shape(mut out: Vec<Problem>, v: std.json.Value) {
+    let r = get(v, "recording")
+    if !r.is_null() {
+        let program = get(r, "program")
+        if !program.is_object() { issue(mut out, "recording.program", "expected program settings with an encoder") }
+        let enc = get(program, "encoder")
+        if !get(enc, "codec").is_str() { issue(mut out, "recording.program.encoder.codec", "expected h264, hevc, av1 or prores") }
+        if !get(enc, "container").is_null() && !get(enc, "container").is_str() {
+            issue(mut out, "recording.program.encoder.container", "expected mov or mp4")
+        }
+    }
+    for scene in items(get(v, "scenes")) {
+        let id = text(scene, "id", "")
+        let rows = get(scene, "items")
+        if !rows.is_null() && !rows.is_array() { issue(mut out, "scenes.$id.items", "expected an array") }
+        for it in items(rows) {
+            if text(it, "source", "").is_empty() && text(it, "scene", "").is_empty() &&
+                !get(it, "children").is_array() && !get(it, "content").is_object() {
+                issue(mut out, "scenes.$id.items.source", "expected a source, nested scene, children or content")
+            }
+        }
+    }
+    let stream = get(v, "stream")
+    validate_stream(mut out, stream, "stream")
+    let ids: Vec<str> = ["main"]
+    for dest in items(get(stream, "destinations")) {
+        unique(mut out, mut ids, "stream.destinations", text(dest, "id", ""))
+        validate_stream(mut out, dest, "stream.destinations")
+    }
+}
+
+test "validation reports multiple invalid paths, preserves unrelated fields and rejects duplicate ids" {
+    let cfg = parse_setup("{\"version\":1,\"name\":\"test\",\"canvas\":{\"width\":641,\"height\":360,\"fps\":0},\"record\":{\"folder\":\"out\",\"codec\":\"bad\",\"container\":\"avi\"},\"sources\":[{\"id\":\"one\",\"kind\":\"tone\"},{\"id\":\"one\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"a\",\"items\":[{\"source\":\"missing\"}]},{\"id\":\"a\"}],\"active_scene\":\"b\"}")?
+    let paths = [problem.path.clone() for problem in validate(cfg)]
+    for path in ["canvas.width", "canvas.fps", "recording.program.encoder.codec", "recording.program.encoder.container",
+        "sources.one.id", "scenes.a.id", "scenes.a.items.source", "active_scene"] {
+        assert paths.contains(path)
+    }
+}

@@ -1,0 +1,192 @@
+namespace rtsp
+
+@derive(Copy, Eq) pub struct Pair { pub rtp: u16, pub rtcp: u16 }
+@derive(Copy, Eq) pub struct Transport {
+    pub tcp: bool, pub interleaved: Option<Pair> = .None,
+    pub client_port: Option<Pair> = .None, pub server_port: Option<Pair> = .None,
+}
+
+priv fn decimal(s: str) -> u32 fails { Error } {
+    let bytes: [u8] = s
+    if bytes.is_empty() { fail .Header }
+    for b in bytes { if !std.text.is_ascii_digit(b) { fail .Header } }
+    std.num.parse_u32(s) ?? fail .Header
+}
+
+priv fn pair(s: str, tcp: bool) -> Pair fails { Error } {
+    let p = s.split_once("-") ?? fail .Transport
+    let a = decimal(p.before) ?? fail .Transport
+    let b = decimal(p.after) ?? fail .Transport
+    let max = if tcp { 255u32 } else { 65535u32 }
+    if a > max || b > max || a == b || (!tcp && (a == 0 || b == 0)) { fail .Transport }
+    Pair { rtp: a.to_u16(), rtcp: b.to_u16() }
+}
+
+pub fn parse_transport(s: str) -> Transport fails { Error } {
+    if !clean(s) || s.len() > 16384 { fail .Transport }
+    let parts = s.ascii_lower_str().split(";")
+    if parts.is_empty() || !(parts[0] is "rtp/avp" | "rtp/avp/udp" | "rtp/avp/tcp") { fail .Transport }
+    let t = Transport { tcp: parts[0] == "rtp/avp/tcp" }
+    for field in parts {
+        if field.trim() == "multicast" { fail .Transport }
+        let p = field.split_once("=") ?? { continue }
+        let v = p.after.trim()
+        match p.before.trim() {
+            "interleaved" => t.interleaved = .Some(pair(v, true)?),
+            "client_port" => t.client_port = .Some(pair(v, false)?),
+            "server_port" => t.server_port = .Some(pair(v, false)?),
+            _ => {}
+        }
+    }
+    if t.tcp != (t.interleaved is .Some(_)) { fail .Transport }
+    t
+}
+
+pub struct Response {
+    pub status: u16, pub cseq: u32 = 0, pub session: str = "", pub timeout_sec: Option<u32> = .None,
+    pub transport: Option<Transport> = .None, pub challenge: Option<Challenge> = .None,
+    pub content_base: str = "", pub rtp_info: str = "", pub body: Vec<u8> = [],
+    priv length: u32 = 0,
+}
+
+priv fn session(mut r: Response, value: str) fails { Error } {
+    let parts = value.split(";")
+    if !r.session.is_empty() || parts.is_empty() || parts[0].is_empty() || parts[0].contains(" ") { fail .Session }
+    r.session = parts[0].clone()
+    for part in parts {
+        let arg = part.split_once("=") ?? { continue }
+        if arg.before.trim().eq_ignore_ascii_case("timeout") {
+            r.timeout_sec = .Some(decimal(arg.after.trim())?)
+            if r.timeout_sec is .Some(0) { fail .Session }
+        }
+    }
+}
+
+priv fn headers(raw: [u8]) -> Response fails { Error } {
+    let text = std.bytes.to_str(raw) ?? fail .Header
+    let lines = text.split("\r\n")
+    if lines.len() < 4 || !clean(lines[0]) { fail .Header }
+    let first = lines[0].split_views(" ")
+    if first.len() < 2 || first[0] != "RTSP/1.0" || first[1].len() != 3 { fail .Header }
+    let code = decimal(first[1])?
+    if code < 100 { fail .Header }
+    let r = Response { status: code.to_u16() }
+    let (sequence, length) = (false, false)
+    for i in 1..lines.len()-2 {
+        if !clean(lines[i]) { fail .Header }
+        let p = lines[i].split_once(":") ?? fail .Header
+        let key: [u8] = p.before
+        if key.is_empty() { fail .Header }
+        for b in key { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail .Header } }
+        let v = p.after.trim()
+        match p.before.ascii_lower_str() {
+            "cseq" => { if sequence { fail .Header }; sequence = true; r.cseq = decimal(v)? }
+            "content-length" => {
+                if length { fail .Header }
+                length = true
+                r.length = decimal(v)?
+                if r.length > 262144 { fail .TooLarge }
+            }
+            "session" => session(mut r, v)?,
+            "transport" => r.transport = .Some(parse_transport(v)?),
+            "www-authenticate" => {
+                let auth = parse_challenge(v)?
+                if r.challenge is .None || auth is .Digest(_) { r.challenge = .Some(move auth) }
+            }
+            "content-base" => r.content_base = parse_url(v)?.redacted_url(),
+            "rtp-info" => r.rtp_info = move v,
+            "transfer-encoding" => fail .Header,
+            _ => {}
+        }
+    }
+    if !sequence { fail .Header }
+    r
+}
+
+pub enum Event { Response(Response), Interleaved { channel: u8, data: Vec<u8> } }
+pub struct Demux {
+    priv buf: Vec<u8> = [], priv expected: u64 = 0, priv channel: u8 = 0,
+    priv pending: Option<Response> = .None, priv failed: bool = false,
+}
+
+pub fn Demux.new() -> Demux { Demux {} }
+pub fn Demux.finish(d: Demux) fails { Error } {
+    if d.failed || d.expected > 0 || !d.buf.is_empty() { fail .Truncated }
+}
+
+/// At message boundaries only, '$' switches to binary framing. A declared length
+/// consumes exactly that many octets, even if the payload contains CRLF or '$'.
+priv fn consume(mut d: Demux, b: u8) -> Option<Event> fails { Error } {
+    d.buf.push(b)
+    let n = d.buf.len()
+    if d.expected == 0 {
+        if d.buf[0] == '$' {
+            if n < 4 { return .None }
+            d.channel = d.buf[1]
+            d.expected = std.bytes.load_u16_be(d.buf, 2).to_u64()
+            d.buf.clear()
+        } else {
+            if d.buf[0] != 'R' { fail .Header }
+            if n > 16384 { fail .TooLarge }
+            if n < 4 || b != 10 || d.buf[n-2] != 13 || d.buf[n-3] != 10 || d.buf[n-4] != 13 { return .None }
+            let r = headers(d.buf)?
+            d.expected = r.length.to_u64()
+            d.pending = .Some(move r)
+            d.buf.clear()
+        }
+    }
+    if d.buf.len() < d.expected { return .None }
+    d.expected = 0
+    let data = std.mem.replace(mut d.buf, [])
+    let pending = std.mem.replace(mut d.pending, .None)
+    match move pending {
+        .Some(r) => { r.body = move data; .Some(.Response(move r)) }
+        .None => .Some(.Interleaved { channel: d.channel, data }),
+    }
+}
+
+pub fn Demux.push(mut d: Demux, byte: u8) -> Option<Event> fails { Error } {
+    if d.failed { fail .State }
+    d.failed = true
+    let result = consume(mut d, byte)?
+    d.failed = false
+    result
+}
+
+test "bounds and injection" {
+    for header in ["X: 1\nInjected: y", " Bad: value", "Session: r\rX", "CSeq: 4", "Content-Length: 0"] {
+        assert (try unpack(reply(200,1,"$header\r\n",""))) is .Err(_)
+    }
+    assert (try parse_challenge("Basic realm=\"x\r\nBad: y\"")) is .Err(.Challenge)
+    assert (try parse_transport("RTP/AVP;client_port=1-2\r\nX: 1")) is .Err(.Transport)
+    assert (try unpack("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 262145\r\n\r\n")) is .Err(.TooLarge)
+    let d = Demux.new()
+    let _ = d.push('R')?
+    for _ in 1..16384 { let _ = d.push('a')? }
+    assert (try d.push('a')) is .Err(.TooLarge) && (try d.finish()) is .Err(.Truncated)
+}
+
+test "fuzz demux URL SDP and challenge" (seed: u64, mut t: std.Tape) {
+    let data = Vec.new<u8>()
+    for _ in 0..t.pick(100) { data.push(t.pick(256).to_u8()) }
+    let d = Demux.new()
+    for b in data { if (try d.push(b)) is .Err(_) { break } }
+    let _ = try d.finish()
+    let text = data.clone().into_str_lossy()
+    let _ = try parse_url("rtsp://$text")
+    let _ = try parse_sdp("m=video 0 RTP/AVP 96\na=rtpmap:96 $text", "rtsp://cam/")
+    let _ = try parse_challenge("Digest realm=\"test\",nonce=\"$text\"")
+    let _ = try unpack("RTSP/1.0 200 OK\r\nCSeq: 1\r\n$text\r\n\r\n")
+    let framed: Vec<u8> = [36, seed.to_u8(), 0, data.len().to_u8()]
+    framed.append_copy(data)
+    let demux = Demux.new()
+    let count = 0u32
+    for b in framed {
+        if demux.push(b)? is .Some(.Interleaved { channel, data: result }) {
+            assert result == data && channel == seed.to_u8()
+            count += 1
+        }
+    }
+    assert count == 1
+    demux.finish()?
+}

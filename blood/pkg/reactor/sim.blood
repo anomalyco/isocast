@@ -1,0 +1,286 @@
+/// Deterministic in-loop pairs; outbound streams without a listener echo.
+/// Slow consumers stop granting credit at capacity. Reordering swaps each
+/// adjacent pair still queued. Fault counters are per sender, starting at one.
+namespace reactor
+
+@derive(Copy)
+pub struct Faults {
+    pub capacity: u32 = 8192, pub max_write: u32 = 8192, pub block_every: u32 = 0,
+    pub eof_after: Option<u64> = .None, pub reset_after: Option<u64> = .None,
+    pub drop_every: u32 = 0, pub reorder: bool = false,
+}
+
+@derive(Copy, std.Eq)
+priv enum Kind { Listener, Stream, Udp }
+priv struct Packet { priv addr: Addr, priv bytes: Vec<u8> }
+priv struct SimSlot {
+    priv id: u64, priv kind: Kind, priv addr: Addr, priv peer: u64 = 0, priv live: bool = true,
+    priv options: SocketOptions = SocketOptions {}, priv interest: Interest = .Read,
+    priv pending: Option<Event> = .None, priv bytes: Vec<u8> = [], priv packets: Vec<Packet> = [],
+    priv writes: u64 = 0, priv delivered: u64 = 0, priv write_turn: bool = false,
+}
+
+priv fn index(l: Loop, issuer: Loop.Issuer, id: u64) -> u64 fails { Error } {
+    let _ = l.key(issuer)?
+    let i = id & 0xffff_ffff
+    if i >= l.slots.len() || !l.slots[i].live || l.slots[i].id != id { fail .InvalidHandle }
+    i
+}
+
+priv fn insert(mut l: Loop, kind: Kind, addr: Addr) -> u64 fails { Error } {
+    let i = 0u64
+    while i < l.slots.len() && l.slots[i].live { i += 1 }
+    if i == l.limit { fail .Capacity }
+    let gen = if i == l.slots.len() { 1u64 } else { (l.slots[i].id >> 32) + 1 }
+    if gen > 0xffff_ffff { fail .Capacity }
+    let slot = SimSlot { id: (gen << 32) | i, kind, addr: addr.clone() }
+    if i == l.slots.len() { l.slots.push(slot) } else { l.slots[i] = slot }
+    i
+}
+
+priv fn find(l: Loop, kind: Kind, addr: Addr) -> Option<u64> {
+    std.slice.find_index(l.slots.view_of(), |s| s.live && s.kind == kind && s.addr == addr)
+}
+
+priv fn bind(mut l: Loop, issuer: Loop.Issuer, kind: Kind, move addr: Addr) -> u64 fails { Error } {
+    let _ = l.key(issuer)?
+    if addr is .Ip(ip) && ip.port() == 0 {
+        let port = 10000u32
+        while port <= 65535 && find(l, kind, .Ip(ip.with_port(port.to_u16()))).is_some() { port += 1 }
+        if port > 65535 { fail .Capacity }
+        addr = .Ip(ip.with_port(port.to_u16()))
+    }
+    if find(l, kind, addr).is_some() { fail .InUse }
+    let i = insert(mut l, kind, addr)?
+    l.slots[i].id
+}
+
+priv fn connect(mut l: Loop, issuer: Loop.Issuer, addr: Addr, opts: SocketOptions) -> u64 fails { Error } {
+    let _ = l.key(issuer)?
+    let i = insert(mut l, .Stream, addr)?
+    let id = l.slots[i].id
+    l.slots[i].options = opts
+    l.slots[i].pending = .Some(.Connected { conn: id })
+    l.slots[i].peer = id
+    if find(l, .Listener, addr) is .Some(j) {
+        let k = insert(mut l, .Stream, addr) catch { e => { l.slots[i].live = false; fail e } }
+        let peer: Option<ipc.PeerCred> = if addr is .Unix(_) {
+            .Some(ipc.PeerCred { uid: 1, gid: 1, pid: .None, is_same_user: true })
+        } else { .None }
+        let conn = l.slots[k].id
+        let listener = l.slots[j].id
+        l.slots[k].pending = .Some(.Accepted { listener, conn, peer })
+        l.slots[k].peer = id
+        l.slots[i].peer = conn
+    }
+    id
+}
+
+priv fn hit(every: u32, attempt: u64) -> bool { every != 0 && attempt % every.to_u64() == 0 }
+
+priv fn send(mut l: Loop, issuer: Loop.Issuer, f: Faults, id: u64, a: [u8], b: [u8]) -> IoStatus fails { Error } {
+    let i = index(l, issuer, id)?
+    if l.slots[i].kind != .Stream { fail .Invalid }
+    let peer = l.slots[i].peer
+    if peer == 0 { fail .Reset }
+    let j = index(l, issuer, peer)?
+    l.slots[i].writes = l.slots[i].writes.wrapping_add(1)
+    if hit(f.block_every, l.slots[i].writes) { return .WouldBlock }
+    let grant = std.num.min(f.max_write.to_u64(), f.capacity.to_u64() - l.slots[j].bytes.len())
+    if grant == 0 { return .WouldBlock }
+    let n = std.num.min(a.len(), grant)
+    let m = std.num.min(b.len(), grant - n)
+    l.slots[j].bytes.push_bytes(a[0..n])
+    l.slots[j].bytes.push_bytes(b[0..m])
+    .Bytes(n + m)
+}
+
+priv fn next_event(mut l: Loop, f: Faults) -> Event {
+    for _ in 0u64..l.slots.len() {
+        let i = l.cursor
+        l.cursor = (i + 1) % l.slots.len()
+        if !l.slots[i].live { continue }
+        if l.slots[i].pending is .Some(ev) { l.slots[i].pending = .None; return ev }
+        let conn = l.slots[i].id
+        let interest = l.slots[i].interest
+        if interest == .None || l.slots[i].kind == .Listener { continue }
+        let n = l.slots[i].delivered
+        let stream = l.slots[i].kind == .Stream
+        if stream && f.reset_after is .Some(at) && n >= at {
+            l.slots[i].interest = .None
+            return .Closed { conn, err: .Some(.Reset) }
+        }
+        if stream && ((f.eof_after is .Some(end) && n >= end) || (l.slots[i].peer == 0 && l.slots[i].bytes.len() == 0)) {
+            l.slots[i].interest = .None
+            return .Closed { conn, err: .None }
+        }
+        let can_read = interest != .Write && (l.slots[i].bytes.len() > 0 || l.slots[i].packets.len() > 0)
+        let can_write = interest != .Read && (!stream || (l.slots[i].peer != 0 &&
+            l.slots[l.slots[i].peer & 0xffff_ffff].bytes.len() < f.capacity.to_u64()))
+        if can_write && (!can_read || l.slots[i].write_turn) { l.slots[i].write_turn = false; return .Writable { conn } }
+        if can_read { l.slots[i].write_turn = true; return .Readable { conn } }
+    }
+    .Timeout
+}
+
+@derive(Copy)
+priv struct Pulse { priv key: u64, priv pending: bool }
+priv fn signal(wakes: Shared<Mutex<Vec<Pulse>>>, key: u64) fails { Error } {
+    wakes.with_mutex { mut list =>
+        for i in 0u64..list.len() { if list[i].key == key { list[i].pending = true; return } }
+        fail .InvalidHandle
+    }
+}
+
+pub layer Reactor.Sim(f: Faults): Reactor {
+    let issuer: Loop.Issuer = Loop.Issuer.next()
+    let wakes: Shared<Mutex<Vec<Pulse>>> = Shared.new_mutex(Vec.new<Pulse>())
+
+    fn open(config: Config) -> Loop fails { Error } {
+        if config.max_conns == 0 || config.max_conns > 65536 || f.capacity > ipc.MAX_BYTES { fail .Invalid }
+        let key = std.sync.next_unique_id()
+        wakes.with_mutex { mut list => list.push(Pulse { key, pending: false }) }
+        let l = Loop.mint(issuer, key)
+        l.limit = config.max_conns.to_u64()
+        l
+    }
+    fn listen_unix(mut l: Loop, path: str, _owner_only: bool) -> u64 fails { Error } {
+        bind(mut l, issuer, .Listener, .Unix(path.clone()))?
+    }
+    fn listen_tcp(mut l: Loop, host: str, port: u16) -> u64 fails { Error } {
+        bind(mut l, issuer, .Listener, Addr.ip(host, port)?)?
+    }
+    fn connect_tcp(mut l: Loop, host: str, port: u16, options: SocketOptions) -> u64 fails { Error } {
+        connect(mut l, issuer, Addr.ip(host, port)?, options)?
+    }
+    fn connect_unix(mut l: Loop, path: str) -> u64 fails { Error } {
+        connect(mut l, issuer, .Unix(path.clone()), SocketOptions {})?
+    }
+    fn bind_udp(mut l: Loop, host: str, port: u16) -> u64 fails { Error } {
+        bind(mut l, issuer, .Udp, Addr.ip(host, port)?)?
+    }
+    fn local_addr(l: Loop, handle: u64) -> Addr fails { Error } { l.slots[index(l, issuer, handle)?].addr.clone() }
+    fn socket_options(l: Loop, handle: u64) -> SocketOptions fails { Error } { l.slots[index(l, issuer, handle)?].options }
+    fn set_interest(mut l: Loop, handle: u64, interest: Interest) fails { Error } {
+        let i = index(l, issuer, handle)?
+        l.slots[i].interest = interest
+    }
+    fn read(mut l: Loop, handle: u64, mut dst: [u8]) -> IoStatus fails { Error } {
+        let i = index(l, issuer, handle)?
+        if l.slots[i].kind != .Stream { fail .Invalid }
+        let at = l.slots[i].delivered
+        let n = std.num.min(dst.len(), l.slots[i].bytes.len())
+        if f.reset_after is .Some(r) { if at >= r { fail .Reset }; n = std.num.min(n, r - at) }
+        if f.eof_after is .Some(e) { if at >= e { return .Eof }; n = std.num.min(n, e - at) }
+        if dst.len() == 0 { return .Bytes(0) }
+        if n == 0 { return if l.slots[i].peer == 0 { .Eof } else { .WouldBlock } }
+        let _ = std.slice.copy_bytes(mut dst, l.slots[i].bytes[0..n])
+        let rest = l.slots[i].bytes[n..l.slots[i].bytes.len()].to_vec()
+        l.slots[i].bytes = rest
+        l.slots[i].delivered = at.wrapping_add(n)
+        .Bytes(n)
+    }
+    fn write(mut l: Loop, handle: u64, data: [u8]) -> IoStatus fails { Error } { send(mut l, issuer, f, handle, data, [])? }
+    fn write_2(mut l: Loop, handle: u64, a: [u8], b: [u8]) -> IoStatus fails { Error } { send(mut l, issuer, f, handle, a, b)? }
+    fn send_to(mut l: Loop, handle: u64, addr: Addr, data: [u8]) -> IoStatus fails { Error } {
+        let i = index(l, issuer, handle)?
+        if l.slots[i].kind != .Udp || addr is .Unix(_) { fail .Invalid }
+        if data.len() > 65507 { fail .TooLarge }
+        l.slots[i].writes = l.slots[i].writes.wrapping_add(1)
+        let count = l.slots[i].writes
+        if hit(f.block_every, count) { return .WouldBlock }
+        if !hit(f.drop_every, count) && find(l, .Udp, addr) is .Some(j) {
+            let n = l.slots[j].packets.len()
+            if n == 64 { return .WouldBlock }
+            let packet = Packet { addr: l.slots[i].addr.clone(), bytes: data.to_vec() }
+            l.slots[j].packets.push(packet)
+            if f.reorder && n % 2 == 1 { l.slots[j].packets.swap(n - 1, n) }
+        }
+        .Bytes(data.len())
+    }
+    fn recv_from(mut l: Loop, handle: u64, mut dst: [u8]) -> (IoStatus, Option<Addr>) fails { Error } {
+        let i = index(l, issuer, handle)?
+        if l.slots[i].kind != .Udp { fail .Invalid }
+        let .Some(p) = l.slots[i].packets.try_remove(0) else { return (.WouldBlock, .None) }
+        if p.bytes.len() > dst.len() { fail .TooLarge }
+        let n = std.slice.copy_bytes(mut dst, p.bytes.view_of())
+        (.Bytes(n), .Some(move p.addr))
+    }
+    fn close_handle(mut l: Loop, handle: u64) fails { Error } {
+        let i = index(l, issuer, handle)?
+        let peer = l.slots[i].peer
+        if peer != 0 { l.slots[peer & 0xffff_ffff].peer = 0 }
+        l.slots[i].live = false
+        l.slots[i].packets = []
+        l.slots[i].bytes = []
+    }
+    fn poll(mut l: Loop, _timeout_ms: i32, mut out: [Event]) -> u64 fails { Error } {
+        let key = l.key(issuer)?
+        if out.len() == 0 { fail .Invalid }
+        let wake = wakes.with_mutex { mut list =>
+            for i in 0u64..list.len() {
+                if list[i].key == key && list[i].pending { list[i].pending = false; return true }
+            }
+            false
+        }
+        out[0] = if wake { .Woken } else { next_event(mut l, f) }
+        1
+    }
+    fn wake(l: Loop) fails { Error } { signal(wakes, l.key(issuer)?)? }
+    fn signal(w: Waker) fails { Error } { signal(wakes, w.key(issuer)?)? }
+    fn close(move l: Loop) {
+        let key = try l.key(issuer)
+        l.abandon()
+        if key is .Ok(k) {
+            wakes.with_mutex { mut list =>
+                if std.slice.find_index(list.view_of(), |v| v.key == k) is .Some(i) { let _ = list.try_remove(i) }
+            }
+        }
+    }
+}
+
+test "scripted credit, partial vectors, EOF, reset, stale handles and foreign loops" {
+    let faults = Faults { capacity: 3, max_write: 2, block_every: 3, eof_after: .Some(3) }
+    provide { Reactor.Sim(faults) } {
+        let l = Reactor.open(Config { max_conns: 1 })?
+        defer Reactor.close(move l)
+        let id = Reactor.connect_unix(mut l, "/sim")?
+        let out = [Event.Timeout; 1]
+        assert Reactor.poll(mut l, 0, mut out)? == 1 && out[0] == .Connected { conn: id }
+        assert Reactor.write_2(mut l, id, b"a", b"bc")? == .Bytes(2)
+        assert Reactor.write(mut l, id, b"cd")? == .Bytes(1)
+        assert Reactor.write(mut l, id, b"d")? == .WouldBlock
+        assert Reactor.write(mut l, id, b"d")? == .WouldBlock
+        let buf = [0u8; 4]
+        assert Reactor.read(mut l, id, mut buf)? == .Bytes(3) && buf[0..3] == b"abc"
+        assert Reactor.read(mut l, id, mut buf)? == .Eof
+        Reactor.close_handle(mut l, id)?
+        let fresh = Reactor.connect_unix(mut l, "/sim")?
+        assert fresh != id && (try Reactor.close_handle(mut l, id)) is .Err(.InvalidHandle)
+        provide { Reactor.Sim(Faults {}) } { assert (try Reactor.wake(l)) is .Err(.InvalidHandle) }
+    }
+    provide { Reactor.Sim(Faults { reset_after: .Some(0) }) } {
+        let l = Reactor.open(Config {})?
+        defer Reactor.close(move l)
+        let id = Reactor.connect_unix(mut l, "/sim")?
+        let buf = [0u8; 1]
+        assert (try Reactor.read(mut l, id, mut buf)) is .Err(.Reset)
+    }
+}
+
+test "scripted datagrams reorder adjacent pairs and lose every third packet" {
+    provide { Reactor.Sim(Faults { drop_every: 3, reorder: true }) } {
+        let l = Reactor.open(Config {})?
+        defer Reactor.close(move l)
+        let h = Reactor.bind_udp(mut l, "127.0.0.1", 17)?
+        let addr = Addr.parse("127.0.0.1:17")?
+        for i in 1u8..4 { assert Reactor.send_to(mut l, h, addr, [i])? == .Bytes(1) }
+        let buf = [0u8; 1]
+        for i in [2u8, 1] {
+            let (io, src) = Reactor.recv_from(mut l, h, mut buf)?
+            assert io == .Bytes(1) && src is .Some(a) && a == addr && buf[0] == i
+        }
+        let (status, _) = Reactor.recv_from(mut l, h, mut buf)?
+        assert status == .WouldBlock
+    }
+}

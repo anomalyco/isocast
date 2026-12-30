@@ -1,0 +1,392 @@
+namespace redact
+
+priv const MASK: str = "[redacted]"
+priv const IMAGE: str = "[image omitted]"
+
+pub struct Redactor {
+    priv seeds: Vec<str>,
+    pub home_dir: Option<str> = .None,
+}
+
+pub fn Redactor.new() -> Redactor { Redactor { seeds: Vec.with_capacity<str>(256) } }
+
+/// No eviction: a failed registration leaves all existing coverage intact.
+pub fn Redactor.register(mut r: Redactor, secret: str) -> bool {
+    if secret.len() < 4 || secret.len() > 4096 || secret == MASK { return false }
+    if r.seeds.contains(secret) { return true }
+    for slot in mut r.seeds {
+        if slot.is_empty() {
+            slot = secret.clone()
+            return true
+        }
+    }
+    if r.seeds.len() == 256 { return false }
+    r.seeds.push(secret.clone())
+    true
+}
+
+pub fn Redactor.remove(mut r: Redactor, secret: str) -> bool {
+    if secret.is_empty() { return false }
+    for slot in mut r.seeds {
+        if slot == secret {
+            std.text.zeroize(mut slot)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Redactor.clear(mut r: Redactor) {
+    for slot in mut r.seeds { std.text.zeroize(mut slot) }
+    r.seeds.clear()
+}
+
+pub fn is_sensitive_key(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let key = std.text.ascii_lower_str(name)
+    match key {
+        "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey"
+        | "privatekey" | "authtoken" | "sessiontoken" | "bearertoken" | "oauthtoken"
+        | "crashreporterkey" | "ice-pwd" | "ice_pwd" | "auth" | "sig" | "signature" => return true,
+        _ => {},
+    }
+    let start = 0u64
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == '_' || b == '-' || b == '.' { start = i + 1 }
+    }
+    match key[start..key.len()] {
+        "key" | "sdp" | "token" | "password" | "passwd" | "passphrase" | "secret"
+        | "authorization" | "cookie" | "credential" | "streamid" => true,
+        _ => false,
+    }
+}
+
+// Mark ranges on the original UTF-8 bytes. Independent matches can overlap:
+// neither a short seed nor an URL replacement can split another match.
+priv fn hide(mut marks: Vec<u8>, start: u64, end: u64, tag: u8) {
+    for i in start..end { marks[i] = tag }
+}
+
+/// Prefix links allow even overlapping repeated-byte secrets in linear time.
+priv fn exact(mut marks: Vec<u8>, s: str, needle: str, tag: u8) {
+    if needle.is_empty() || needle.len() > s.len() { return }
+    let link = Vec.filled<u64>(needle.len(), 0)
+    let j = 0u64
+    for i in 1..needle.len() {
+        while j > 0 && needle.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if needle.byte(i) == needle.byte(j) { j += 1 }
+        link[i] = j
+    }
+    j = 0
+    let covered = 0u64
+    for i in 0..s.len() {
+        while j > 0 && s.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if s.byte(i) == needle.byte(j) { j += 1 }
+        if j == needle.len() {
+            let next = i + 1
+            if tag != 3 || next == s.len() || stop(s.byte(next)) || s.byte(next) == '/' || s.byte(next) == '\\' {
+                hide(mut marks, std.num.max(covered, next - j), next, tag)
+                covered = next
+            }
+            j = link[j - 1]
+        }
+    }
+}
+
+priv fn stop(b: u8) -> bool {
+    b <= 32 || b == '"' || b == '\'' || b == '<' || b == '>' || b == ',' || b == '}'
+}
+
+priv fn url(mut marks: Vec<u8>, s: str, start: u64, stream: bool) -> u64 {
+    let i = start
+    let credentials = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if stop(b) || b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { credentials = i }
+        i += 1
+    }
+    hide(mut marks, start, credentials, 1)
+    if !stream || i == s.len() || s.byte(i) != '/' { return i }
+    i += 1
+    let path = i
+    let key = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if stop(b) || b == '?' || b == '#' { break }
+        if b == '/' && key == path { key = i + 1 }
+        i += 1
+    }
+    if key == path && (s[path..i] == "live" || s[path..i] == "app") { return i }
+    hide(mut marks, key, i, 1)
+    i
+}
+
+priv fn spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn field(mut marks: Vec<u8>, s: str, key: str, end: u64) -> u64 {
+    let i = end
+    let bearer = key == "bearer"
+    let image = key.ends_with("_base64")
+    if bearer {
+        i = spaces(s, i)
+        if i == end { return end }
+    } else {
+        if !image && key != "oauth" && !is_sensitive_key(key) { return end }
+        if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') { i += 1 }
+        i = spaces(s, i)
+        if i == s.len() || (s.byte(i) != '=' && s.byte(i) != ':') { return end }
+        if key == "key" && s.byte(i) == ':' { return end }
+        i = spaces(s, i + 1)
+    }
+    if i == s.len() { return end }
+    let quoted = s.byte(i) == '"' || s.byte(i) == '\''
+    let quote = s.byte(i)
+    if quoted { i += 1 }
+    let start = i
+    let header = key == "authorization" || key == "cookie"
+    while i < s.len() {
+        let b = s.byte(i)
+        if quoted {
+            if b == quote { break }
+            if b == '\\' && i + 1 < s.len() { i += 1 }
+        } else if b == '&' || b == '\n' || b == '\r' || b == '"' || b == '\'' || (!header && (stop(b) || (b == ';' || b == '#') && key != "streamid")) {
+            break
+        }
+        i += 1
+    }
+    hide(mut marks, start, i, if image { 2 } else { 1 })
+    i
+}
+
+priv fn patterns(mut marks: Vec<u8>, s: str) {
+    let i = 0u64
+    while i < s.len() {
+        let first = i
+        while i < s.len() {
+            let b = s.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { break }
+            i += 1
+        }
+        if first == i {
+            i += 1
+            continue
+        }
+        if i - first >= 16 && s.matches_at(first, "live_") {
+            hide(mut marks, first, i, 1)
+        }
+        if i - first > 128 { continue }
+        let key = std.text.ascii_lower_str(s[first..i].clone())
+        if s.matches_at(i, "://") {
+            match key {
+                "rtmp" | "rtmps" => { i = url(mut marks, s, i + 3, true) },
+                "rtsp" | "rtsps" | "srt" | "http" | "https" => { i = url(mut marks, s, i + 3, false) },
+                _ => {},
+            }
+            continue
+        }
+        i = field(mut marks, s, key, i)
+    }
+}
+
+/// The terminating label must exactly match the private-key header.
+pub struct StreamScrubber {
+    pub redactor: Redactor,
+    priv terminator: str = "",
+}
+
+pub fn StreamScrubber.new() -> StreamScrubber { StreamScrubber { redactor: Redactor.new() } }
+
+priv fn pem(mut marks: Vec<u8>, s: str, mut terminator: str) {
+    let i = 0u64
+    while i < s.len() {
+        let start = i
+        if terminator.is_empty() {
+            start = s.find_from("-----BEGIN ", i) ?? s.len()
+            if start == s.len() { break }
+            i = start + 11
+            let label = i
+            while i < s.len() && i - label < 96 && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == ' ') { i += 1 }
+            if !s.matches_at(i, "-----") || !s[label..i].ends_with("PRIVATE KEY") { continue }
+            terminator = "-----END ${s[label..i]}-----"
+            i += 5
+        }
+        let end = s.find_from(terminator, i) ?? s.len()
+        if end == s.len() {
+            hide(mut marks, start, end, 1)
+            break
+        }
+        i = end + terminator.len()
+        hide(mut marks, start, i, 1)
+        terminator = ""
+    }
+}
+
+priv fn plain(r: Redactor, s: str, mut terminator: str) -> str {
+    let marks = Vec.filled<u8>(s.len(), 0)
+    if r.home_dir is .Some(home) { exact(mut marks, s, home, 3) }
+    patterns(mut marks, s)
+    pem(mut marks, s, mut terminator)
+    for seed in r.seeds { exact(mut marks, s, seed, 1) }
+    let out = std.text.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let start = i
+        let tag = marks[i]
+        while i < s.len() && marks[i] == tag { i += 1 }
+        match tag {
+            1 => out.push(MASK),
+            2 => out.push(IMAGE),
+            3 => out.push("~"),
+            _ => out.push(s[start..i]),
+        }
+    }
+    out
+}
+
+pub fn scrub_line(mut stream: StreamScrubber, line: str) -> str {
+    let rest = line.trim_start_view()
+    if stream.terminator.is_empty() && !line.contains("-----BEGIN ") && (rest.starts_with("{") || rest.starts_with("[")) {
+        return stream.redactor.scrub(line)
+    }
+    plain(stream.redactor, line, mut stream.terminator)
+}
+
+priv fn write_clean(r: Redactor, n: std.json.DocNode, mut w: std.json.Writer, context: bool) fails { std.json.Bad } {
+    if n.is_object() {
+        let kind = (n.get("type") ?? n).as_str() ?? ""
+        let auth = context || kind == "auth" || kind == "stream" || n.get("server").is_some() || n.get("service").is_some()
+        w.begin_object()
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let name = f.key_str()
+            let key = std.text.ascii_lower_str(name)
+            let state = ""
+            w.key(plain(r, name, mut state))
+            if key.ends_with("_base64") {
+                w.str(IMAGE)
+            } else if is_sensitive_key(key) && (key != "key" || auth) {
+                w.str(MASK)
+            } else {
+                write_clean(r, f.value, mut w, auth || key.contains("stream") || key.contains("auth"))?
+            }
+        }
+        w.end_object()
+    } else if n.is_array() {
+        w.begin_array()
+        let it = n.elems()
+        while it.next(n) is .Some(elem) { write_clean(r, elem, mut w, context)? }
+        w.end_array()
+    } else if n.as_str() is .Some(text) {
+        let state = ""
+        w.str(plain(r, text, mut state))
+    } else {
+        let raw = std.text.from_utf8_slice(n.raw_bytes()) ?? "null"
+        let state = ""
+        if !r.seeds.is_empty() && plain(r, raw, mut state) != raw { w.str(MASK) }
+        else { w.raw(raw)? }
+    }
+}
+
+pub fn Redactor.scrub(r: Redactor, text: str) -> str {
+    let trimmed = text.trim_start_view()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let parsed = try std.json.Doc.parse(text)
+        if parsed is .Ok(doc) {
+            let w = std.json.Writer.new()
+            let result = try write_clean(r, doc.root(), mut w, false)
+            if result.is_ok() { return w.finish() }
+            return MASK
+        }
+    }
+    let state = ""
+    plain(r, text, mut state)
+}
+
+pub fn scrub(text: str) -> str { Redactor.new().scrub(text) }
+pub fn scrub_json_line(line: str) -> str { scrub(line) }
+
+test "URL userinfo, publishing paths, and query fields" {
+    for scheme in ["rtmp", "rtmps", "rtsp", "rtsps", "srt", "http", "https"] {
+        let out = scrub("$scheme://someone:private@example.org/live?latency=90&passphrase=hide")
+        assert out == "$scheme://[redacted]@example.org/live?latency=90&passphrase=[redacted]"
+    }
+    assert scrub("RTMPS://host/app/the-key/extra?foo=1") == "RTMPS://host/app/[redacted]?foo=1"
+    assert scrub("rtmp://host/private") == "rtmp://host/[redacted]"
+    assert scrub("srt://h?streamid=#!::secret&n=2") == "srt://h?streamid=[redacted]&n=2"
+    for key in ["key", "token", "access_token", "refresh_token", "secret", "password", "passphrase",
+                "sig", "signature", "api_key", "auth", "stream_key", "streamid", "clientSecret"] {
+        assert scrub("https://h/a?$key=abc%2B&n=2") == "https://h/a?$key=[redacted]&n=2"
+    }
+}
+
+test "headers and broadcast tokens leave ordinary messages readable" {
+    for sample in ["Authorization: Bearer hidden", "authorization: Basic hidden==", "oauth:hidden",
+                   "Bearer hidden", "live_123456789_hidden", "password=\"a hidden word\""] {
+        assert !scrub(sample).contains("hidden")
+    }
+    let line = "🔈 basic live_preview ready: 1280x720, 60 fps (keyboard OK); https://docs.net/index.html?id=2"
+    assert scrub(line) == line
+}
+
+test "private key state crosses lines and resets after the matching footer" {
+    let stream = StreamScrubber.new()
+    let pem_kind = "PRIVATE KEY"
+    assert scrub_line(mut stream, "start -----BEGIN RSA $pem_kind-----") == "start [redacted]"
+    assert scrub_line(mut stream, "private material") == MASK
+    assert scrub_line(mut stream, "-----END RSA PRIVATE KEY----- tail") == "[redacted] tail"
+    assert scrub("-----BEGIN $pem_kind-----\nbody\n-----END $pem_kind-----!") == "[redacted]!"
+}
+
+test "structured fields, escaped keys, and base64 are replaced without invalidating JSON" {
+    let input = "{\"key\":\"left\",\"stream\":{\"key\":\"hide\"},\"pass\\u0077ord\":\"hide\",\"cookie\":[\"hide\"],\"avatar_base64\":\"hide\",\"msg\":\"oauth:hide\"}"
+    let out = scrub_json_line(input)
+    let _ = std.json.Doc.parse(out)?
+    assert out.contains("left") && !out.contains("hide") && out.contains(IMAGE)
+    for name in ["stream_key", "api_key", "access_token", "refresh_token", "secret", "password",
+                 "passphrase", "authorization", "token", "cookie", "credential", "ice-pwd", "sdp"] {
+        assert scrub_json_line("{\"$name\":\"hidden\"}") == "{\"$name\":\"[redacted]\"}"
+    }
+}
+
+test "bounded exact registration wipes removed slots and covers overlaps" {
+    let r = Redactor.new()
+    r.home_dir = .Some("/home/example")
+    assert r.scrub("/home/example2/file") == "/home/example2/file"
+    assert !r.register("123") && !r.register("a".repeat(4097))
+    assert r.register("abcd") && r.register("bcdef") && r.register("abcdef")
+    assert r.scrub("/home/example/é abcdef") == "~/é [redacted]"
+    assert r.remove("abcd") && r.seeds[0].is_empty() && r.scrub("abcd") == "abcd"
+    r.clear()
+    assert r.seeds.is_empty() && r.scrub("abcdef") == "abcdef"
+    for i in 0..256 { assert r.register("secret-$i") }
+    assert !r.register("overflow")
+    r.clear()
+}
+
+@budget(max_steps: 50_000_000)
+priv fn bounded_scan(r: Redactor, line: str) -> str { r.scrub(line) }
+
+test "64 KiB overlapping prefixes and incomplete markers" {
+    let r = Redactor.new()
+    assert r.register("a".repeat(4095))
+    assert bounded_scan(r, "a".repeat(65536)) == MASK
+    let line = "-----BEGIN -----".repeat(4096)
+    assert line.len() == 65536 && bounded_scan(r, line) == line
+}
+
+test "scrub fuzz" (seed: u64, mut t: std.Tape) {
+    let parts = ["?", "=", "a", "/", "\\", " ", "https://", "é", "\"", "token", "-----BEGIN ", "\n", "🔒", ":", "live_", "{", "}"]
+    let line = "$seed "
+    for _ in 0..t.pick(24) { line.push(parts[t.pick(parts.len())]) }
+    let r = Redactor.new()
+    assert r.register("never-visible")
+    assert !r.scrub("$line never-visible").contains("never-visible")
+    let json = "[${std.json.encode(line)}]"
+    let _ = std.json.Doc.parse(r.scrub(json))?
+}

@@ -1,0 +1,207 @@
+namespace mdns
+
+pub const MAX_SERVICES: u64 = 256
+@derive(Eq)
+pub struct Service {
+    pub instance: str, pub service_type: str, pub host: str, pub port: u16,
+    pub ipv4: Vec<[u8; 4]>, pub ipv6: Vec<[u8; 16]>, pub txt: Vec<TxtEntry>, pub expires_ms: u64,
+}
+pub enum Event { Added(Service), Updated(Service), Removed(Service) }
+pub struct Tick { pub events: Vec<Event>, pub query: Option<Vec<u8>> }
+
+// DNS-SD answers can arrive in any order or span multiple datagrams. Keep the
+// PTR/SRV/TXT lifetimes independent, with a shared, bounded host address cache.
+priv struct Peer {
+    priv instance: str, priv full: str, priv ttl: u32 = 0, priv ptr_end: u64 = 0, priv refresh_ms: u64 = 0,
+    priv host: str = "", priv port: u16 = 0, priv srv_end: u64 = 0,
+    priv txt: Vec<TxtEntry> = [], priv txt_end: u64 = 0, priv visible: Option<Service> = .None,
+}
+priv struct Address { priv data: Data, priv end: u64, priv seen: u64 }
+priv struct Host { priv name: str, priv ips: Vec<Address> }
+pub struct Browser {
+    priv name: str, priv peers: Vec<Peer>, priv hosts: Vec<Host>,
+    priv next_ms: u64, priv last_ms: u64, priv period: u64,
+}
+
+pub fn Browser.new(service_type: str) -> Option<Browser> {
+    .Some(Browser { name: service_name(service_type)?, peers: [], hosts: [], next_ms: 0, last_ms: 0, period: 1000 })
+}
+
+pub fn Browser.services(b: Browser) -> Vec<Service> {
+    let result: Vec<Service> = []
+    for p in b.peers { if p.visible is .Some(s) { result.push(s.clone()) } }
+    result
+}
+
+priv fn instance_name(full: str, name: str) -> Option<str> {
+    let suffix = ".$name"
+    if !full.ascii_lower_str().ends_with(suffix) { return .None }
+    let label = full[..full.len() - suffix.len()].clone()
+    let instance = label.replace("\\.", ".").replace("\\\\", "\\")
+    if instance.is_empty() || instance.len() > 63 || escape(instance) != label { return .None }
+    .Some(instance)
+}
+
+priv fn remember_ip(mut hosts: Vec<Host>, row: Record, end: u64, now: u64) {
+    if row.name.is_empty() { return }
+    let i = hosts.find_index { h => h.name.eq_ignore_ascii_case(row.name) } ?? hosts.len()
+    if i == hosts.len() {
+        if row.ttl == 0 || i >= MAX_SERVICES { return }
+        hosts.push(Host { name: row.name.clone(), ips: [] })
+    }
+    if row.ttl == 0 { hosts[i].ips.retain { ip => ip.data != row.data }; return }
+    if row.cache_flush {
+        // RFC 6762 §10.2: another packet may complete the same RRset. Give
+        // older siblings a second to be refreshed and protect recent arrivals.
+        for ip in mut hosts[i].ips {
+            if ip.data.code() == row.data.code() && now.saturating_sub(ip.seen) >= 1000 {
+                ip.end = std.num.min(ip.end, now.saturating_add(1000))
+            }
+        }
+    }
+    for ip in mut hosts[i].ips {
+        if ip.data == row.data { ip.end = end; ip.seen = now; return }
+    }
+    if hosts[i].ips.len() < 16 {
+        hosts[i].ips.push(Address { data: row.data.clone(), end, seen: now })
+    }
+}
+
+priv fn ingest(mut b: Browser, rows: Vec<Record>, now: u64) {
+    for row in rows {
+        if row.class != 1 { continue }
+        let end = now.saturating_add(row.ttl.to_u64() * 1000)
+        let full = match row.data {
+            .Ptr(target) => {
+                if !row.name.eq_ignore_ascii_case(b.name) { continue }
+                target.clone()
+            },
+            .Srv { .. } | .Txt(_) => row.name.clone(),
+            .A(_) | .Aaaa(_) => { remember_ip(mut b.hosts, row, end, now); continue },
+        }
+        let instance = instance_name(full, b.name) ?? continue
+        let i = b.peers.find_index { p => p.full.eq_ignore_ascii_case(full) } ?? b.peers.len()
+        if i == b.peers.len() {
+            if row.ttl == 0 || i >= MAX_SERVICES { continue }
+            b.peers.push(Peer { instance, full })
+        }
+        match row.data {
+            .Ptr(_) => { b.peers[i].ptr_end = end; b.peers[i].ttl = row.ttl },
+            .Srv { port, target, .. } => {
+                b.peers[i].host = target.clone()
+                b.peers[i].port = port
+                b.peers[i].srv_end = end
+            },
+            .Txt(entries) => { b.peers[i].txt = entries.clone(); b.peers[i].txt_end = end },
+            .A(_) | .Aaaa(_) => continue,
+        }
+    }
+}
+
+priv fn resolve(p: Peer, name: str, hosts: Vec<Host>, now: u64) -> Option<Service> {
+    if p.ptr_end <= now || p.srv_end <= now || p.port == 0 { return .None }
+    let i = hosts.find_index { h => h.name.eq_ignore_ascii_case(p.host) }?
+    let ipv4: Vec<[u8; 4]> = []
+    let ipv6: Vec<[u8; 16]> = []
+    let end = std.num.min(p.ptr_end, p.srv_end)
+    if p.txt_end > now { end = std.num.min(end, p.txt_end) }
+    for ip in hosts[i].ips {
+        if ip.end <= now { continue }
+        end = std.num.min(end, ip.end)
+        if ip.data is .A(a) { ipv4.push(a) }
+        if ip.data is .Aaaa(a) { ipv6.push(a) }
+    }
+    if ipv4.is_empty() && ipv6.is_empty() { return .None }
+    .Some(Service { instance: p.instance.clone(), service_type: name.clone(), host: p.host.clone(),
+        port: p.port, ipv4, ipv6, txt: p.txt.clone(), expires_ms: end })
+}
+
+priv fn expire(mut b: Browser, now: u64) {
+    for host in mut b.hosts {
+        host.ips.retain { ip => ip.end > now }
+    }
+    b.hosts.retain { host => !host.ips.is_empty() }
+}
+
+priv fn notify(last: Option<Service>, next: Option<Service>, mut events: Vec<Event>) {
+    if next is .Some(s) {
+        if last is .Some(old) {
+            if old.port != s.port || old.host != s.host || old.ipv4 != s.ipv4 || old.ipv6 != s.ipv6 || old.txt != s.txt {
+                events.push(.Updated(s.clone()))
+            }
+        } else { events.push(.Added(s.clone())) }
+    } else if last is .Some(old) { events.push(.Removed(old.clone())) }
+}
+
+priv fn publish(mut b: Browser, now: u64) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for p in mut b.peers {
+        if p.txt_end <= now { p.txt.clear() }
+        let next = resolve(p, b.name, b.hosts, now)
+        let prior = match p.visible { .Some(s) => s.expires_ms, .None => 0u64 }
+        if next is .Some(service) {
+            if prior != service.expires_ms {
+                p.refresh_ms = now + (service.expires_ms - now) / 5 * 4
+            }
+        } else { p.refresh_ms = 0 }
+        notify(p.visible, next, mut events)
+        p.visible = next
+    }
+    b.peers.retain { p => p.ptr_end > now || p.srv_end > now || p.txt_end > now }
+    events
+}
+
+pub fn Browser.on_packet(mut b: Browser, bytes: [u8], now_ms: u64) -> Vec<Event> {
+    let .Some(packet) = parse(bytes) else { return [] }
+    if (packet.flags & 0xf80f) != 0x8000 { return [] }
+    expire(mut b, now_ms)
+    ingest(mut b, packet.answers, now_ms)
+    ingest(mut b, packet.authorities, now_ms)
+    ingest(mut b, packet.additionals, now_ms)
+    publish(mut b, now_ms)
+}
+
+/// Include known answers only while at least half the advertised TTL remains.
+/// Incomplete services need resolution even if their PTR is still fresh.
+pub fn Browser.build_query(b: Browser, now_ms: u64) -> Option<Vec<u8>> {
+    let questions: Vec<Question> = [Question { name: b.name.clone(), qtype: PTR }]
+    for p in b.peers {
+        if questions.len() >= 13 { break }
+        if p.ptr_end <= now_ms { continue }
+        if p.srv_end <= now_ms { questions.push(Question { name: p.full.clone(), qtype: SRV }) }
+        else if p.visible is .None {
+            questions.push(Question { name: p.host.clone(), qtype: A })
+            questions.push(Question { name: p.host.clone(), qtype: AAAA })
+        }
+        if p.txt_end <= now_ms { questions.push(Question { name: p.full.clone(), qtype: TXT }) }
+    }
+    let bytes = build(.{ questions })?
+    let count = 0u16
+    for p in b.peers {
+        let .Some(s) = p.visible else { continue }
+        let remaining = p.ptr_end.saturating_sub(now_ms) / 1000
+        if now_ms >= p.refresh_ms || s.expires_ms <= now_ms || remaining * 2 < p.ttl.to_u64() { continue }
+        let pos = bytes.len()
+        let rr = Record { name: b.name.clone(), ttl: remaining.to_u32(), data: .Ptr(p.full.clone()) }
+        if put_record(mut bytes, rr) is .None { bytes.truncate(pos); break }
+        count += 1
+    }
+    bytes.put_u16_be(6, count)
+    .Some(bytes)
+}
+
+pub fn Browser.on_tick(mut b: Browser, now_ms: u64) -> Tick {
+    expire(mut b, now_ms)
+    let events = publish(mut b, now_ms)
+    // Refresh a short-lived SRV/address before the browse backoff would let it lapse.
+    let due = for p in b.peers {
+        if p.refresh_ms > b.last_ms && p.refresh_ms <= now_ms { break true }
+    } else { false }
+    let query: Option<Vec<u8>> = if now_ms < b.next_ms && !due { .None } else {
+        b.last_ms = now_ms
+        b.next_ms = now_ms.saturating_add(b.period)
+        b.period = std.num.min(60000, b.period * 2)
+        b.build_query(now_ms)
+    }
+    Tick { events, query }
+}

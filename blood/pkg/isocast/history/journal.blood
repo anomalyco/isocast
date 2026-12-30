@@ -1,0 +1,240 @@
+//! The caller supplies projected, credential-free setup JSON and owns durable appends.
+//! A newline commits one canonical record. Hashes detect damage, not malicious re-signing.
+namespace isocast.history
+
+@derive(Copy, Eq, std.Json)
+pub enum Origin { Edit, Checkpoint, Restore, Undo, Import, Init }
+
+@derive(std.Json)
+pub struct Entry {
+    pub id: str, pub collection: str, pub revision: u64, pub parent: Option<str>,
+    pub origin: Origin, pub name: Option<str>, pub message: str, pub by: str, pub ts_ms: u64,
+    pub setup_sha256: str, pub setup_json: str, pub record_sha256: str, pub pinned: bool,
+    pub restored_from: Option<str>,
+}
+
+pub struct Metadata {
+    pub collection: str, pub revision: u64, pub ts_ms: u64,
+    pub by: str = "engine", pub message: str = "", pub origin: Origin = .Edit,
+}
+
+pub struct Query {
+    pub collection: Option<str> = .None, pub before: Option<str> = .None, pub limit: u64 = 50,
+}
+pub struct Page { pub entries: Vec<Entry>, pub has_more: bool }
+pub struct Journal { priv entries: Vec<Entry> }
+pub struct LoadResult {
+    pub journal: Journal, pub recovered_truncated_tail: bool,
+    pub skipped_corrupt: u64, pub valid_prefix_bytes: u64,
+}
+@derive(Show)
+pub enum Error {
+    Invalid(str), Unknown(str), Conflict(str), WrongCollection(str), Unsaved, NoEarlier, Gap, Preview,
+}
+
+pub fn Journal.new() -> Journal { Journal { entries: [] } }
+pub fn Journal.len(j: Journal) -> u64 { j.entries.len() }
+
+priv fn address(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn printable(s: str, limit: u64) -> bool {
+    if s.char_count() > limit { return false }
+    for c: u32 in s.chars() {
+        if (c < 32 && c != 9 && c != 10) || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn validate(e: Entry) fails { Error } {
+    if e.collection.is_empty() || !printable(e.collection, 256) { fail .Invalid("collection") }
+    if !printable(e.by, 80) { fail .Invalid("by") }
+    if !printable(e.message, 500) { fail .Invalid("message") }
+    if e.pinned != (e.origin == .Checkpoint) || e.pinned != (e.name is .Some(_)) { fail .Invalid("pinned") }
+    if e.name is .Some(s) {
+        if s.trim().is_empty() || !printable(s, 80) { fail .Invalid("name") }
+    }
+    if (e.origin is .Undo | .Restore) != (e.restored_from is .Some(_)) { fail .Invalid("restored_from") }
+    let _ = document(e.setup_json)?
+}
+
+priv fn latest(j: Journal, collection: str) -> Option<u64> {
+    let i = j.len()
+    while i > 0 {
+        i -= 1
+        if j.entries[i].collection == collection { return .Some(i) }
+    }
+    .None
+}
+
+priv fn index(j: Journal, id: str) -> u64 fails { Error } {
+    let i = j.len()
+    while i > 0 {
+        i -= 1
+        if j.entries[i].id == id { return i }
+    }
+    fail .Unknown(id.clone())
+}
+
+pub fn Journal.list(j: Journal, query: Query) -> Page fails { Error } {
+    if query.limit == 0 || query.limit > 2000 { fail .Invalid("limit") }
+    let i = j.len()
+    if query.before is .Some(id) { i = index(j, id)? }
+    let entries: Vec<Entry> = []
+    while i > 0 {
+        i -= 1
+        if query.collection is .Some(c) {
+            if j.entries[i].collection != c { continue }
+        }
+        if entries.len() == query.limit { return Page { entries, has_more: true } }
+        entries.push(j.entries[i].clone())
+    }
+    Page { entries, has_more: false }
+}
+
+// Bind the id to every field including the per-collection parent, then seal the id too.
+priv fn seal(mut e: Entry) {
+    e.record_sha256 = ""
+    e.id = ""
+    let id = address(std.json.encode(e))
+    e.id = id
+    let digest = address(std.json.encode(e))
+    e.record_sha256 = digest
+}
+
+priv fn append(mut j: Journal, meta: Metadata, setup: str, move name: Option<str>,
+               move restored_from: Option<str>) -> Entry fails { Error } {
+    let parent: Option<str> = .None
+    if latest(j, meta.collection) is .Some(i) { parent = .Some(j.entries[i].id.clone()) }
+    let e = Entry {
+        id: "", collection: meta.collection.clone(), revision: meta.revision, parent,
+        origin: meta.origin, name, message: meta.message.clone(), by: meta.by.clone(), ts_ms: meta.ts_ms,
+        setup_sha256: address(setup), setup_json: setup.clone(), record_sha256: "",
+        pinned: meta.origin == .Checkpoint, restored_from,
+    }
+    validate(e)?
+    seal(mut e)
+    j.entries.push(e.clone())
+    e
+}
+
+pub fn Journal.record(mut j: Journal, meta: Metadata, setup_json: str) -> Entry fails { Error } {
+    if meta.origin is .Checkpoint | .Undo | .Restore { fail .Invalid("origin") }
+    append(mut j, meta, setup_json, .None, .None)?
+}
+
+pub fn Journal.checkpoint(mut j: Journal, name: str, note: str, by: str, ts_ms: u64) -> Entry fails { Error } {
+    if j.len() == 0 { fail .NoEarlier }
+    let count = 0u64
+    for e in j.entries { if e.pinned { count += 1 } }
+    if count >= 500 { fail .Invalid("checkpoint limit") }
+    let last = j.len() - 1
+    let meta = Metadata {
+        collection: j.entries[last].collection.clone(), revision: j.entries[last].revision, ts_ms,
+        by: by.clone(), message: note.clone(), origin: .Checkpoint,
+    }
+    let setup = j.entries[last].setup_json.clone()
+    append(mut j, meta, setup, .Some(name.trim()), .None)?
+}
+
+/// Keep the newest max_entries rows plus any older checkpoints. The head always survives.
+pub fn Journal.prune(mut j: Journal, max_entries: u64) {
+    let n = j.len()
+    let keep = std.num.max<u64>(1, max_entries)
+    if n <= keep { return }
+    let i = 0u64
+    j.entries.retain { e =>
+        i += 1
+        i > n - keep || e.pinned
+    }
+}
+
+pub fn encode_line(e: Entry) -> str {
+    let line = std.json.encode(e)
+    line.push("\n")
+    line
+}
+
+/// Compaction image, in append order. Publish atomically before the next append.
+pub fn Journal.encode_ndjson(j: Journal) -> str {
+    let text = ""
+    for e in j.entries { text.push(encode_line(e)) }
+    text
+}
+
+priv fn decode_line(line: [u8]) -> Option<Entry> {
+    if line.len() > 64 * 1024 * 1024 { return .None }
+    let e = std.json.decode_bytes<Entry>(line) ?? return .None
+    if e.setup_sha256 != address(e.setup_json) || (try validate(e)) is .Err(_) { return .None }
+    seal(mut e)
+    if std.bytes.cmp(line, std.json.encode(e)) != .Equal { return .None }
+    .Some(e)
+}
+
+/// For a torn tail alone truncate at valid_prefix_bytes. If skipped_corrupt > 0,
+/// rewrite all recovered rows atomically to retain valid records beyond the gap.
+pub fn load_ndjson(bytes: [u8]) -> LoadResult {
+    let journal = Journal.new()
+    let at = 0u64
+    let skipped = 0u64
+    let prefix = 0u64
+    while at < bytes.len() {
+        let end = bytes.find_byte(at, bytes.len(), '\n')
+        if end == bytes.len() { break }
+        if decode_line(bytes[at..end]) is .Some(e) {
+            journal.entries.push(e)
+            if skipped == 0 { prefix = end + 1 }
+        } else { skipped += 1 }
+        at = end + 1
+    }
+    LoadResult { journal, recovered_truncated_tail: at < bytes.len(),
+                 skipped_corrupt: skipped, valid_prefix_bytes: prefix }
+}
+
+test "list filters before the exclusive cursor and retains named checkpoints" {
+    let j = Journal.new()
+    let first = j.record(.{ collection: "a", revision: 1, ts_ms: 10, origin: .Init }, "{}")?
+    let saved = j.checkpoint(" Before ", "note", "editor", 11)?
+    let _ = j.record(.{ collection: "b", revision: 2, ts_ms: 11 }, "{}")?
+    let head = j.record(.{ collection: "a", revision: 3, ts_ms: 12 }, "{\"x\":1}")?
+    let page = j.list(.{ collection: .Some("a"), before: .Some(head.id.clone()), limit: 1 })?
+    assert page.has_more && page.entries.len() == 1 && page.entries[0].name == .Some("Before")
+    assert j.list(.{ before: .Some(saved.id.clone()) })?.entries[0].id == first.id
+    assert (try j.list(.{ limit: 2001 })) is .Err(_)
+    j.prune(0)
+    assert j.len() == 2 && j.entries[0].pinned && j.entries[1].id == head.id
+    assert load_ndjson(j.encode_ndjson()).journal.len() == 2
+}
+
+test "torn tail, metadata and object damage, recovery past a bad middle row" {
+    let j = Journal.new()
+    let a = encode_line(j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, "{}")?)
+    let b = encode_line(j.record(.{ collection: "a", revision: 2, ts_ms: 2, by: "Ed" }, "{\"x\":1}")?)
+    let c = encode_line(j.record(.{ collection: "a", revision: 3, ts_ms: 3 }, "{\"x\":2}")?)
+    let good = load_ndjson("$a$b{\"torn\":")
+    assert good.journal.len() == 2 && good.recovered_truncated_tail && good.valid_prefix_bytes == a.len() + b.len()
+    assert good.journal.entries[0].setup_sha256 == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    let bad = b.replace("Ed\"", "Ev\"")
+    let r = load_ndjson("$a$bad$c")
+    assert r.skipped_corrupt == 1 && r.valid_prefix_bytes == a.len() && r.journal.len() == 2
+    assert (try r.journal.undo("a", 1, .None, "{\"x\":2}")) is .Err(.Gap)
+    let damaged = j.entries[1].clone()
+    damaged.setup_json = "{}"
+    seal(mut damaged)
+    assert load_ndjson(encode_line(damaged)).skipped_corrupt == 1
+}
+
+test "fuzz journal lines" (seed: u64, mut t: std.Tape) {
+    let j = Journal.new()
+    let e = j.record(.{ collection: "a", revision: seed, ts_ms: 1 }, "{\"x\":1}")?
+    let row: Vec<u8> = []
+    row.push_bytes(encode_line(e))
+    let at = t.pick(row.len() - 1)
+    row[at] = row[at] ^ (1u8 << t.pick(8).to_u8())
+    assert load_ndjson(row).journal.len() == 0
+    let bytes = t.bytes(192)
+    bytes.push('\n')
+    bytes.push_bytes(t.bytes(32))
+    let r = load_ndjson(bytes)
+    assert r.valid_prefix_bytes <= bytes.len()
+    assert r.journal.len() + r.skipped_corrupt == std.bytes.count_byte(bytes, '\n')
+}

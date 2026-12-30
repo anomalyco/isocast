@@ -1,0 +1,83 @@
+namespace audiograph
+
+pub struct Chunk { pub pts: i64, pub duration: i64, pub epoch: u64, pub samples: Vec<f32> }
+
+/// Non-real-time planar repacketizer. Each chunk holds L then R. Compute
+/// endpoints from absolute sample indices, including for fractional tick rates.
+pub struct Framer {
+    priv size: u64, priv rate: mediatime.Rate, priv epoch: frame.Epoch, priv origin: i64,
+    priv index: i64, priv used: u64, priv data: Vec<f32>,
+}
+
+pub fn Framer.new(size: u32, rate: mediatime.Rate, origin: i64, epoch: u64) -> Framer fails { Error } {
+    if size == 0 || size > 1048576 || rate.num() < rate.den() { fail .InvalidConfig }
+    Framer { size: size.to_u64(), rate, origin, epoch: frame.Epoch.new(epoch), index: 0,
+             used: 0, data: Vec.filled(size.to_u64()*2, 0.0f32) }
+}
+
+pub fn Framer.reset(mut f: Framer, origin: i64, epoch: u64) fails { Error } {
+    if epoch < f.epoch.minimum() { fail .Stale }
+    let _ = f.epoch.advance(epoch)
+    f.origin = origin
+    f.used = 0
+    f.index = 0
+    for x in mut f.data { x = 0.0 }
+}
+
+priv fn stamp(f: Framer, i: i64) -> i64 fails { Error } {
+    mediatime.slot_tick(f.origin, i, f.rate) catch { _ => fail .InvalidBlock }
+}
+
+/// start is the first sample's PTS. A gap or an epoch boundary discards
+/// the partial chunk. Call reset explicitly to fence a pending capture.
+pub fn Framer.push(mut f: Framer, epoch: u64, start: i64, b: Block) -> Vec<Chunk> fails { Error } {
+    if epoch < f.epoch.minimum() { fail .Stale }
+    if epoch != f.epoch.minimum() || f.index > std.i64.MAX-128 || stamp(f, f.index)? != start {
+        f.reset(start, epoch)?
+    }
+    let _ = stamp(f, f.index+128)?
+    let result: Vec<Chunk> = []
+    for j in 0u64..128 {
+        f.data[f.used] = b.samples[j]
+        f.data[f.size+f.used] = b.samples[128+j]
+        f.used += 1
+        f.index += 1
+        if f.used == f.size {
+            let pts = stamp(f, f.index-f.size.to_i64())?
+            let duration = stamp(f, f.index)? - pts
+            result.push(Chunk { pts, duration, epoch, samples: f.data.clone() })
+            f.used = 0
+        }
+    }
+    result
+}
+
+test "codec frame boundaries and epochs preserve exact ticks and planes" {
+    let rate = mediatime.Rate.new(48000, 1)?
+    let sizes: [u32; 4] = [480, 1024, 4096, 63]
+    for size in sizes {
+        let f = Framer.new(size, rate, -37, 1)?
+        let first = Block { samples: [0.75; 256] }
+        let _ = f.push(1, -37, first)?
+        let next = 0u64
+        for q in 0u64..96 {
+            let b = Block.silence()
+            for j in 0u64..128 {
+                b.samples[j] = (q*128+j).to_f32()
+                b.samples[j+128] = -b.samples[j]
+            }
+            let chunks = f.push(2, 53+(q*128*2940).to_i64(), b)?
+            for chunk in chunks {
+                assert chunk.pts == 53+(next*2940).to_i64() && chunk.epoch == 2
+                assert chunk.duration == size.to_i64()*2940
+                for j in 0..size.to_u64() {
+                    assert chunk.samples[j] == (next+j).to_f32()
+                    assert chunk.samples[j+size.to_u64()] == -(next+j).to_f32()
+                }
+                next += size.to_u64()
+            }
+        }
+        assert next == 12288/size.to_u64()*size.to_u64()
+        assert (try f.push(1, 53, first)) is .Err(.Stale)
+    }
+}

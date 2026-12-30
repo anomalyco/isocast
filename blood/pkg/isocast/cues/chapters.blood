@@ -1,0 +1,137 @@
+namespace isocast.cues
+
+/// Recording excludes pauses; Take is one-based, ending at the next take or show end.
+@derive(Copy) pub enum Clock { Show, Recording, Take(u64) }
+@derive(Copy) pub struct Options {
+    pub clock: Clock = .Show, pub include_markers: bool = true, pub include_scenes: bool = true, pub min_seconds: u64 = 10
+}
+pub struct Chapter { pub seconds: u64, pub label: str }
+pub struct Chapters { pub entries: Vec<Chapter>, pub text: str, pub notes: Vec<str> }
+priv fn digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn timestamp(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let tail = digits(seconds % 60)
+    if minutes < 60 { "$minutes:$tail" } else { "${minutes / 60}:${digits(minutes % 60)}:$tail" }
+}
+priv fn clean_label(text: str) -> str {
+    let out = ""
+    let space = false
+    let count = 0u64
+    for ch in text.chars() {
+        if std.text.is_whitespace(ch) || ch < 32 || (ch >= 127 && ch < 160) {
+            space = count > 0
+            continue
+        }
+        if space {
+            if count >= 99 { break }
+            out.push(" ")
+            count += 1
+            space = false
+        }
+        out.push_char(ch)
+        count += 1
+        if count == 100 { break }
+    }
+    out
+}
+@derive(Copy) priv struct Window {
+    start: u64 = 0, until: Option<u64> = .None, origin: u64 = 0, length: u64, recording: bool = false
+}
+priv fn window(s: Show, clock: Clock) -> Option<Window> {
+    let total = s.elapsed_ms.saturating_sub(s.paused_ms)
+    match clock {
+        .Show => .Some(Window { length: s.elapsed_ms }),
+        .Recording => .Some(Window { length: total, recording: true }),
+        .Take(n) => {
+            if n == 0 || n > s.takes.len() { return .None }
+            let first = s.takes[n - 1]
+            let w = Window { start: first.offset_ms, origin: first.recording_ms, recording: true,
+                length: total.saturating_sub(first.recording_ms) }
+            if n < s.takes.len() {
+                w.until = .Some(s.takes[n].offset_ms)
+                w.length = s.takes[n].recording_ms.saturating_sub(w.origin)
+            }
+            .Some(w)
+        }
+    }
+}
+priv fn add_points(mut out: Vec<Chapter>, points: [Point], w: Window, scene: bool) {
+    let initial = ""
+    for p in points {
+        if p.offset_ms < w.start {
+            if scene { initial = clean_label(p.label) }
+            continue
+        }
+        if w.until is .Some(end) { if p.offset_ms >= end { continue } }
+        let time = if w.recording { p.recording_ms.saturating_sub(w.origin) } else { p.offset_ms }
+        let label = clean_label(p.label)
+        if label.len() > 0 && time <= w.length { out.push(Chapter { seconds: time / 1000, label }) }
+    }
+    if initial.len() > 0 { out.push(Chapter { seconds: 0, label: initial }) }
+}
+
+/// Stable ordering gives markers priority over scenes at the same second.
+/// A short final chapter merges back only when its end is known.
+pub fn format_chapters(show: Show, options: Options) -> Chapters {
+    let .Some(w) = window(show, options.clock) else {
+        return Chapters { entries: [], text: "", notes: ["Take not found."] }
+    }
+    let candidates: Vec<Chapter> = []
+    if options.include_markers { add_points(mut candidates, show.markers, w, false) }
+    if options.include_scenes { add_points(mut candidates, show.scenes, w, true) }
+    candidates.sort_by { a, b => a.seconds.cmp(b.seconds) }
+    let chapters = Chapters { entries: [], text: "", notes: [] }
+    if candidates.len() == 0 || candidates[0].seconds > 0 {
+        chapters.entries.push(Chapter { seconds: 0, label: "Start" })
+    }
+    let min = std.num.max(1, options.min_seconds)
+    let closed = show.end_ms is .Some(_) || w.until is .Some(_)
+    let merged = 0u64
+    for c in move candidates {
+        let n = chapters.entries.len()
+        if n > 0 {
+            let last = chapters.entries[n - 1]
+            if c.label == last.label || c.seconds.saturating_sub(last.seconds) < min ||
+                (closed && (w.length / 1000).saturating_sub(c.seconds) < min) {
+                merged += 1
+                continue
+            }
+        }
+        chapters.entries.push(move c)
+    }
+    if merged > 0 { chapters.notes.push("Merged $merged duplicate or closely spaced entries.") }
+    if chapters.entries.len() < 3 { chapters.notes.push("YouTube requires at least three chapters.") }
+    if min < 10 || w.length < 10000 { chapters.notes.push("YouTube chapters should last at least 10 seconds.") }
+    for c in chapters.entries {
+        if chapters.text.len() > 0 { chapters.text.push("\n") }
+        chapters.text.push("${timestamp(c.seconds)} ${c.label}")
+    }
+    chapters
+}
+
+test "chapter timestamps, marker priority, label cleanup, deduplication and short tail" {
+    let log = ShowLog.new(1)
+    assert log.start("x", "show", "Lobby", 100)
+    assert log.record(5100, .Marker("too soon")) && log.record(10100, .Scene("Stage"))
+    assert log.record(10100, .Marker("  Part\r\n  one\t")) && log.record(19100, .Marker("close"))
+    assert log.record(30100, .Marker("Part one")) && log.record(3661100, .Marker("Q&A"))
+    assert log.record(3672100, .Marker("tail")) && log.finish(3673100)
+    let .Some(s) = log.get("x") else { assert false; return }
+    let chapters = format_chapters(s, Options {})
+    assert chapters.text == "0:00 Lobby\n0:10 Part one\n1:01:01 Q&A"
+    assert chapters.entries.len() == 3 && chapters.notes.len() == 1
+    assert format_chapters(s, Options { include_scenes: false }).text == "0:00 Start\n0:10 Part one\n1:01:01 Q&A"
+}
+test "pause-adjusted recording, take windows and synthetic start" {
+    let log = ShowLog.new(2)
+    assert log.start("x", "show", "Hall", 0)
+    assert log.record(5000, .Take("a")) && log.record(10000, .Pause(true))
+    assert log.record(20000, .Pause(false)) && log.record(26000, .Marker("Hello"))
+    assert log.record(40000, .Take("b")) && log.record(50000, .Marker("Bye"))
+    let .Some(s) = log.get("x") else { assert false; return }
+    assert format_chapters(s, Options { clock: .Recording }).text == "0:00 Hall\n0:16 Hello\n0:40 Bye"
+    assert format_chapters(s, Options { clock: .Take(1) }).text == "0:00 Hall\n0:11 Hello"
+    assert format_chapters(s, Options { clock: .Take(2) }).text == "0:00 Hall\n0:10 Bye"
+    assert format_chapters(s, Options { clock: .Take(0) }).entries.len() == 0
+    assert format_chapters(s, Options { include_markers: false, include_scenes: false }).text == "0:00 Start"
+}

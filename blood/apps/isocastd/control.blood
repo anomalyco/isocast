@@ -1,0 +1,319 @@
+namespace isocastd
+
+priv struct Client { fd: u64, line: ipc.LineCodec, out: ipc.Outbox, drop: bool = false, pending: bool = false }
+priv struct Server {
+    cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
+    committed: u64 = 0, starting: Option<(u64, str)> = .None,
+    pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
+    link: Option<Uplink> = .None, key: secrets.Secret, incident: Option<isocast.proto.Incident> = .None,
+}
+
+priv fn queue(mut s: Server, client: u64, text: str) {
+    if text.is_empty() { return }
+    for peer in mut s.clients {
+        if peer.fd != client { continue }
+        if (try peer.out.try_push(text)).is_err() || (try peer.out.try_push("\n")).is_err() { peer.drop = true }
+        return
+    }
+}
+
+priv fn save_manifest(m: isocast.proto.Manifest) needs { mediaio.Storage } fails { Fault } {
+    atomic(isocast.proto.manifest_path(m), isocast.proto.manifest_json(m))?
+}
+
+priv fn answer_start(mut s: Server, ok: bool) {
+    if s.starting.take() is .Some(pending) {
+        let (client, text) = pending
+        if ok { queue(mut s, client, text) }
+        else {
+            let obj = isocast.proto.parse_json(text) ?? .Null
+            queue(mut s, client, isocast.proto.failure(isocast.proto.get(obj, "id"),
+                isocast.proto.invalid("start: no complete audio/video fragment")))
+        }
+    }
+}
+
+priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    for effect in out.effects {
+        match effect {
+            .SaveSetupAtomic { json, .. } => {
+                atomic(s.cfg.setup, json)?
+                if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
+            },
+            .StartEngine => s.pinned = true,
+            .StopEngine => s.pinned = false,
+            .StartRecording { manifest, origin, deadline } => {
+                let dir = manifest.folder
+                if dir.len() >= 1024 { fail fault("recording folder too long") }
+                std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail fault("create project folder: $dir")
+                atomic("$dir/.isocast-project.json", isocast.proto.object([("version", isocast.proto.value(1u64)),
+                    ("session", isocast.proto.string(manifest.session))]).encode())?
+                save_manifest(manifest)?
+                s.demand.len = std.slice.copy_bytes(mut s.demand.folder, dir)
+                s.committed = 0
+                // Do not acknowledge a new recording until every output has
+                // published its first recoverable audio/video fragment.
+                if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())) }
+                s.demand.record = true
+                s.demand.paused = false
+                s.demand.session = s.ctl.sequence
+                s.demand.take = 1
+                s.demand.split_at = 0
+                s.demand.limit = 0
+                s.incident = .None
+                if deadline is .Some(end) {
+                    let fps = s.ctl.setup.canvas.fps.to_u64()
+                    let slots = mediatime.rescale(end-origin, fps, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 1
+                    s.demand.limit = std.num.max(1i64, slots).to_u64()
+                    // The worker owns a frame-accurate limit, excluding warmup and pauses.
+                    if s.ctl.session.take() is .Some(session) {
+                        session.deadline = .None
+                        s.ctl.session = .Some(session)
+                    }
+                }
+            },
+            .SplitRecording(plan) => {
+                save_manifest(plan.manifest)?
+                s.demand.split_at = plan.at_tick
+            },
+            .SaveManifestAtomic(m) => save_manifest(m)?,
+            .PauseRecording(_) => s.demand.paused = true,
+            .ResumeRecording(_) => s.demand.paused = false,
+            .StopRecording => s.demand.record = false,
+            .StartStream { .. } => s.demand.broadcast = true,
+            .StopStream => { s.demand.broadcast = false; s.demand.live = false },
+            .SetCover(c) => {
+                s.demand.covered = c.on
+                s.demand.epoch = c.epoch+1
+                if s.link.take() is .Some(u) {
+                    // Retire unsent packets before another socket write. The
+                    // publisher finishes only a chunk already in progress.
+                    u.pending.clear()
+                    u.publisher.set_min_epoch(s.demand.epoch)
+                    s.link = .Some(u)
+                }
+            },
+            .SetDebug(debug) => s.demand.debug = debug.enabled,
+            .StoreSecret { key, .. } => { s.key.wipe(); s.key = secrets.Secret.new(key) },
+            .ClearSecret(_) => s.key.wipe(),
+            .Respond { client: dest, json, .. } => queue(mut s, dest, json),
+            .Exit => { s.pinned = false; s.exit = true },
+            _ => {},
+        }
+    }
+    if out.reply is .Immediate(text) && !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) { queue(mut s, client, text) }
+    for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
+    s.demand.scene = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
+    s.demand.running = s.pinned || s.ctl.session.is_some() || s.demand.broadcast
+}
+
+priv fn notify(mut s: Server, sig: isocast.control.Signal)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let out = isocast.control.handle_signal(mut s.ctl, sig, ticks(), Native.wall())
+    handle(mut s, 0, out)?
+}
+
+priv fn file_counts(s: Server, frames: u64, iso: u64) -> Vec<isocast.control.FileStats> {
+    let rows: Vec<isocast.control.FileStats> = []
+    if s.ctl.session is .Some(session) {
+        for f in session.manifest.files {
+            let n = if f.kind == "iso" { iso } else { frames }
+            rows.push(isocast.control.FileStats { source: f.source.clone(), frames: n,
+                committed_seconds: if s.committed > 0 { .Some(s.committed.to_f64()/48000.0) } else { .None },
+                duration_seconds: n.to_f64()/f.fps.to_f64() })
+        }
+    }
+    rows
+}
+
+priv fn finished(mut s: Server, split: bool, frames: u64, iso: u64, failed: bool)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let .Some(session) = s.ctl.session else { return }
+    let m = session.manifest
+    let files = file_counts(s, frames, iso)
+    let elapsed = mediatime.rescale(frames.to_i64(), mediatime.TICKS_PER_SEC, s.ctl.setup.canvas.fps.to_u64(), .HalfUp, 0) ?? 0
+    let end = if (try session.clock.to_host(elapsed)) is .Ok(pos) { pos.tick } else { ticks() }
+    let report = isocast.control.Report { session: m.session.clone(), take: m.take_index, files, end_tick: .Some(end) }
+    if !split && session.next is .Some(next) {
+        let canceled = next.manifest.clone()
+        canceled.status = "failed"
+        canceled.stopped_at = .Some(isocast.proto.timestamp(Native.wall()))
+        canceled.errors.push("Stopped before the scheduled split")
+        save_manifest(canceled)?
+    }
+    if failed { report.errors.push("media pipeline failed; inspect the daemon log") }
+    if s.incident.take() is .Some(row) {
+        if row.state == "ended_early" { row.end_slot_exclusive = std.num.max(frames, row.first_lost_slot+1) }
+        report.incidents.push(row)
+    }
+    answer_start(mut s, !failed && frames > 0)
+    s.committed = 0
+    s.demand.split_at = 0
+    if split {
+        s.demand.take += 1
+        notify(mut s, .SplitCompleted(report))?
+    } else {
+        s.demand.record = false
+        s.demand.session = 0
+        s.demand.paused = false
+        notify(mut s, .RecordingStopped(report))?
+    }
+}
+
+priv fn message(mut s: Server, msg: Notice)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    match msg {
+        .Committed { take, samples } => {
+            if s.ctl.session is .Some(current) && current.manifest.take_index == take {
+                s.committed = samples
+                answer_start(mut s, true)
+            }
+        },
+        .PausedAt { slot, file_slot, paused } => {
+            // Record the edit actually applied by the media thread, not the
+            // wall-clock instant the RPC happened to arrive between frames.
+            if s.ctl.session.take() is .Some(current) {
+                let n = current.manifest.pauses.len()
+                if n > 0 {
+                    let fps = s.ctl.setup.canvas.fps.to_f64()
+                    if paused {
+                        current.manifest.pauses[n-1].start_seconds = slot.to_f64()/fps
+                        current.manifest.pauses[n-1].time_seconds = file_slot.to_f64()/fps
+                    } else { current.manifest.pauses[n-1].end_seconds = .Some(slot.to_f64()/fps) }
+                }
+                s.ctl.session = .Some(current)
+            }
+        },
+        .Ready => notify(mut s, .EngineReady)?,
+        .Started { origin } => {
+            if s.ctl.session is .Some(session) {
+                let id = session.manifest.session.clone()
+                if s.ctl.session.take() is .Some(current) {
+                    if current.frozen.is_none() && current.manifest.markers.is_empty() && current.next.is_none() {
+                        current.origin = origin
+                        current.clock = mediatime.PauseMap.new(origin)
+                        current.manifest.host_time_ns = mediatime.rescale(origin, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? current.manifest.host_time_ns
+                    }
+                    s.ctl.session = .Some(current)
+                }
+                notify(mut s, .RecordingStarted(id))?
+            }
+        },
+        .Stats(metrics) => {
+            s.metrics = metrics.clone()
+            s.ctl.snapshot.engine = isocast.proto.value(metrics)
+        },
+        .Progress { frames, iso } => {
+            if s.ctl.session is .Some(session) {
+                let m = session.manifest
+                let sig = isocast.control.Signal.Progress { session: m.session.clone(), take: m.take_index,
+                    files: file_counts(s, frames, iso), ledger: mediagraph.FrameLedger {} }
+                notify(mut s, sig)?
+            }
+        },
+        .Incident { frame, iso, status, injected } => {
+            let .Some(session) = s.ctl.session else { return }
+            let m = session.manifest
+            let row = isocast.proto.Incident { incident_id: 1, scope: if iso { "source" } else { "output" },
+                owner_id: if iso && m.files.len() > 1 { m.files[1].source.clone() } else { "program" },
+                fault_kind: if iso { "capture_stopped" } else { "invalid_session" },
+                state: if iso { "ended_early" } else { "resumed" }, fps: s.ctl.setup.canvas.fps,
+                reason: if iso { "injected capture failure" } else if injected { "injected VT $status; recreated session" } else { "VT $status; recreated session" },
+                first_lost_slot: frame, end_slot_exclusive: if iso { frame+1 } else { frame },
+                attempts_started: if iso { 0 } else { 1 } }
+            s.incident = .Some(row.clone())
+            let sig = isocast.control.Signal.EncoderIncident { session: m.session.clone(), take: m.take_index, incident: row }
+            notify(mut s, sig)?
+        },
+        .Finished { split, frames, iso, failed } => finished(mut s, split, frames, iso, failed)?,
+        .Failed => {
+            s.pinned = false
+            s.demand.broadcast = false
+            s.demand.live = false
+            finished(mut s, false, 0, 0, true)?
+            s.demand.running = false
+        },
+    }
+}
+
+priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocast.proto.Caller)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if req.method == "stream_start" {
+        if rtmp.parse_url(s.ctl.setup.stream.server).is_none() { fail fault("stream.server: expected RTMP(S) URL") }
+        if s.key.expose().is_empty() { fail fault("stream key required") }
+    }
+    if req.method == "apply" && (s.demand.running || s.ctl.session.is_some()) { fail fault("stop outputs before changing setup") }
+    if req.method != "start" || s.ctl.session.is_some() { return }
+    if s.demand.running && !isocast.proto.get(req.params, "setup").is_null() { fail fault("stop the engine before replacing its setup") }
+    // Authorize the effective setup and destination before any filesystem change.
+    let preview = s.ctl.clone()
+    let plan = isocast.control.handle_rpc(mut preview, caller, req, ticks(), Native.wall())
+    for e in plan.effects {
+        if e is .StartRecording { manifest, .. } {
+            let r = preview.setup.recording
+            if !r.enabled || manifest.files.len() > MAX_FILES || (r.codec != "hevc" && r.codec != "h264" && !r.codec.starts_with("prores")) {
+                fail fault("recording: expected H.264/HEVC/ProRes program and up to eight files")
+            }
+            if r.codec.starts_with("prores") && r.container != "mov" { fail fault("recording.program.encoder.container: use mov for ProRes") }
+            for c in preview.setup.canvases {
+                if isocast.proto.text(isocast.proto.get(c.recording, "encoder"), "codec", r.codec) != r.codec {
+                    fail fault("recording: use the program codec for each canvas")
+                }
+            }
+            // More than one ISO audio track can share the same encoded AU
+            // only if the input signals are identical.
+            let audio = isocast.proto.strings(isocast.proto.get(r.iso, "audio"))
+            if audio.len() > 1 && isocast.proto.flag(r.iso, "enabled", false) {
+                for src in preview.setup.sources {
+                    if audio.contains(src.id) && (src.kind != "tone" || src.muted || src.gain_db != 0.0 || src.pan != 0.0) {
+                        fail fault("recording.iso.audio: independent mixes are not supported")
+                    }
+                }
+            }
+            if r.codec == "h264" && r.bit_depth != 8 { fail fault("recording.program.encoder.bit_depth: H.264 requires 8") }
+            for f in manifest.files {
+                if f.fps != preview.setup.canvas.fps { fail fault("recording.iso: use the canvas frame rate") }
+            }
+            if manifest.files.len() > 1 {
+                let enc = isocast.proto.get(r.iso, "encoder")
+                if isocast.proto.text(enc, "codec", r.codec) != r.codec {
+                    fail fault("recording.iso.encoder.codec: use the program codec")
+                }
+            }
+            let dir = std.path.parent(manifest.folder) ?? fail fault("invalid recording folder")
+            if manifest.folder.len() > 960 { fail fault("recording folder too long") }
+            preflight(mut s.ctl, preview.setup, dir)?
+        }
+    }
+}
+
+priv fn rpc(mut s: Server, id: u64, line: str)
+    needs { Native, audiograph.coreaudio.Sys, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let req = isocast.proto.parse_request(line) catch { err => {
+        queue(mut s, id, isocast.proto.failure(.Null, err))
+        return
+    } }
+    req.client_id = id
+    let caller = isocast.proto.Caller.LocalPerson { by: "local" }
+    if (try validate_start(mut s, req, caller)) is .Err(err) {
+        queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(err.message)))
+        return
+    }
+    let out = isocast.control.handle_rpc(mut s.ctl, caller, req, ticks(), Native.wall())
+    if out.reply is .Immediate(text) && !text.is_empty() && (req.method == "doctor" || req.method == "status" || req.method == "hello") {
+        let msg = isocast.proto.parse_json(text) ?? .Null
+        let value = isocast.proto.get(msg, "result")
+        if value.is_object() {
+            let patch = match req.method {
+                "status" => isocast.proto.object([("daemon", isocast.proto.object([("pid", isocast.proto.value(Native.pid()))])),
+                    ("metrics", isocast.proto.value(s.metrics)), ("stream_tls", isocast.proto.string(if s.link is .Some(link) { link.tls_version.clone() } else { "" })), ("meter_shm", isocast.proto.string(s.cfg.meter))]),
+                "hello" => isocast.proto.object([("os", isocast.proto.string("macos")),
+                    ("build", isocast.proto.object([("version", isocast.proto.string("0.0.18"))]))]),
+                _ => isocast.proto.object([("advisor", isocast.proto.parse_json(isocast.advisor.to_json(isocast.control.advise(s.ctl))) ?? .Null)]),
+            }
+            out.reply = .Immediate(isocast.proto.success(req.id, isocast.proto.merge_patch(value, patch)))
+        }
+    }
+    handle(mut s, id, out)?
+}

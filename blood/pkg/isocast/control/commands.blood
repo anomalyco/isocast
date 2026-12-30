@@ -1,0 +1,97 @@
+namespace isocast.control
+
+priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { isocast.proto.RpcError } {
+    let rev = isocast.proto.get(params, "revision")
+    if rev.is_null() && !required { return }
+    let .Some(expected) = rev.as_u64() else { fail isocast.proto.invalid("revision: expected a nonnegative integer from get") }
+    if expected != c.revision { fail isocast.proto.conflict(expected, c.revision) }
+}
+
+priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup) fails { isocast.proto.RpcError } {
+    if c.revision == std.u64.MAX { fail wrong("revision: exhausted") }
+    if c.setup.stream.server != setup.stream.server || c.setup.stream.service != setup.stream.service ||
+        c.setup.stream.destinations != setup.stream.destinations { c.keys = [] }
+    c.revision += 1
+    c.scene = setup.active_scene.clone()
+    c.preview = setup.preview_scene.clone()
+    c.failovers = source_failovers(setup)
+    c.setup = setup.clone()
+    out.effects.push(.SaveSetupAtomic { revision: c.revision, json: isocast.proto.setup_json(setup) })
+    out.effects.push(.ReconfigureEngine(setup.clone()))
+    emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
+}
+
+priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, apply: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    if apply { revision(c, params, true)? }
+    let full = isocast.proto.get(params, "setup")
+    let patch = isocast.proto.get(params, "patch")
+    if full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
+    if isocast.proto.text(params, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 characters") }
+    if isocast.proto.text(params, "message", "").len() > 500 { fail isocast.proto.invalid("message: maximum 500 characters") }
+    let doc = if full.is_null() { isocast.proto.setup_patch(c.setup.raw, patch) } else { full.clone() }
+    let next = isocast.proto.from_setup(doc)?
+    let problems = isocast.proto.validate(next)
+    if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
+    let changes = isocast.proto.diff(c.setup, next)
+    if !apply { return isocast.proto.plan_result(next, c.revision, changes, problems) }
+    isocast.proto.authorize_change(caller, c.setup, next)?
+    install(mut c, mut out, next)?
+    isocast.proto.applied(c.revision, changes)
+}
+
+priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.Method, params: std.json.Value, tick: i64) -> std.json.Value fails { isocast.proto.RpcError } {
+    let preview = method is .Preview
+    let id = if method is .Take { c.preview.clone() } else { isocast.proto.text(params, "scene", "") }
+    if (c.setup.scenes.find_index { scene => scene.id == id }) is .None { fail isocast.proto.invalid("scene: expected a scene id from get") }
+    let transition = params.get("transition") ?? c.setup.transition.clone()
+    let take = std.json.Value.Null
+    let time = std.json.Value.Null
+    if preview { c.preview = id.clone() }
+    else {
+        if method is .Take { c.preview = c.scene.clone() }
+        c.scene = id.clone()
+        if c.session.take() is .Some(s) {
+            let at = seconds(media_tick(s, tick))
+            take = isocast.proto.value(s.manifest.take_index)
+            time = isocast.proto.value(at)
+            s.manifest.scenes.push(isocast.proto.SceneChange { scene: id.clone(), time_seconds: at })
+            out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+            c.session = .Some(s)
+        }
+    }
+    out.effects.push(.SwitchScene { scene: id.clone(), preview, transition })
+    let result = isocast.proto.object([("scene", isocast.proto.string(c.scene)), ("preview", isocast.proto.string(c.preview)), ("take", take),
+        ("time_seconds", time), ("covered", isocast.proto.value(c.cover.on))])
+    if preview { emit(c, mut out, "preview_changed", isocast.proto.object([("scene", isocast.proto.string(id))])) }
+    else { emit(c, mut out, "scene_changed", result) }
+    result
+}
+
+priv fn cover(mut c: Controller, mut out: Outcome, params: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    let .Some(on) = isocast.proto.get(params, "on").as_bool() else { fail isocast.proto.invalid("on: expected true or false") }
+    if c.cover.epoch == std.u64.MAX { fail wrong("cover: epoch exhausted") }
+    let changed = c.cover.on != on
+    c.cover = CoverState { on, epoch: c.cover.epoch + 1, reason: isocast.proto.text(params, "reason", "") }
+    out.effects.push(.SetCover(c.cover.clone()))
+    let status = cover_status(c)
+    emit(c, mut out, "cover_changed", isocast.proto.object([("cover", status.clone())]))
+    isocast.proto.object([("changed", isocast.proto.value(changed)), ("cover", status)])
+}
+
+priv fn watch(mut c: Controller, req: isocast.proto.Request) -> std.json.Value fails { isocast.proto.RpcError } {
+    c.watchers = [w.clone() for w in c.watchers if w.client != req.client_id]
+    if c.watchers.len() >= 1024 { fail wrong("watch: subscriber limit reached") }
+    c.watchers.push(Watcher { client: req.client_id, kinds: isocast.proto.strings(isocast.proto.get(req.params, "kinds")), except: isocast.proto.strings(isocast.proto.get(req.params, "except")) })
+    isocast.proto.live_result(c.setup, c.revision)
+}
+
+priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    let enabled = isocast.proto.get(params, "enabled")
+    if !enabled.is_null() && !enabled.is_bool() { fail isocast.proto.invalid("enabled: expected true or false") }
+    let hours = isocast.proto.number(params, "auto_off_hours", c.debug.auto_off_hours)
+    let on = enabled.as_bool() ?? c.debug.enabled
+    c.debug = Debug { enabled: on, auto_off_hours: hours,
+        until_ms: if hours == 0 || !on { 0 } else { ms.saturating_add(hours.saturating_mul(3600000)) } }
+    out.effects.push(.SetDebug(c.debug))
+    debug_status(c)
+}

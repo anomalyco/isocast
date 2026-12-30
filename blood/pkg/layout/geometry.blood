@@ -1,0 +1,165 @@
+namespace layout
+
+@derive(Copy, Eq) pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+@derive(Copy) pub struct Insets { pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0, pub left: f32 = 0.0 }
+/// Pct(50) is half the parent. Fr divides remaining grid space.
+@derive(Copy) pub enum Length { Auto, Px(f32), Pct(f32), Fr(f32) }
+@derive(Copy) pub enum Anchor {
+    TopLeft, TopCenter, TopRight, CenterLeft, Center, CenterRight, BottomLeft, BottomCenter, BottomRight
+}
+@derive(Copy) pub enum Fit { Stretch, Contain, Cover, None }
+
+// Keep intermediate sums and products finite even for malicious coordinates.
+priv const LIMIT: f32 = 1000000000.0
+priv fn finite(x: f32) -> f32 { if x.is_finite() { x.clamp(-LIMIT, LIMIT) } else { 0.0 } }
+priv fn size(x: f32) -> f32 { finite(x).max(0.0) }
+priv fn unit(x: f32) -> f32 { finite(x).clamp(0.0, 1.0) }
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x: finite(x), y: finite(y), w: size(w), h: size(h) }
+}
+priv fn clean(r: Rect) -> Rect { rect(r.x, r.y, r.w, r.h) }
+priv fn inset(r: Rect, p: Insets) -> Rect {
+    let x = size(p.left).min(r.w)
+    let y = size(p.top).min(r.h)
+    rect(r.x + x, r.y + y, r.w - x - size(p.right), r.h - y - size(p.bottom))
+}
+priv fn anchored(r: Rect, w: f32, h: f32, a: Anchor) -> Rect {
+    let x: f32 = match a {
+        .TopLeft | .CenterLeft | .BottomLeft => 0.0,
+        .TopCenter | .Center | .BottomCenter => 0.5,
+        .TopRight | .CenterRight | .BottomRight => 1.0
+    }
+    let y: f32 = match a {
+        .TopLeft | .TopCenter | .TopRight => 0.0,
+        .CenterLeft | .Center | .CenterRight => 0.5,
+        .BottomLeft | .BottomCenter | .BottomRight => 1.0
+    }
+    rect(r.x + (r.w - w) * x, r.y + (r.h - h) * y, w, h)
+}
+
+/// Destination pixels and normalized source crop. Empty dimensions draw nothing.
+pub fn fit_rect(src_w: f32, src_h: f32, bounds: Rect, fit: Fit, anchor: Anchor) -> (Rect, Rect) {
+    let b = clean(bounds)
+    let w = size(src_w)
+    let h = size(src_h)
+    if w == 0.0 || h == 0.0 || b.w == 0.0 || b.h == 0.0 { return (Rect {}, Rect {}) }
+    let uv = Rect { w: 1.0, h: 1.0 }
+    let ratio = b.w.to_f64() * h.to_f64() / (b.h.to_f64() * w.to_f64())
+    let u = ratio.min(1.0).to_f32()
+    let v = (1.0 / ratio).min(1.0).to_f32()
+    match fit {
+        .Stretch => (b, uv),
+        .None => (anchored(b, w, h, anchor), uv),
+        .Contain => (anchored(b, b.w * v, b.h * u, anchor), uv),
+        .Cover => (b, anchored(uv, u, v, anchor))
+    }
+}
+
+pub fn action_safe(w: f32, h: f32) -> Rect { rect(size(w) * 0.05, size(h) * 0.05, w * 0.9, h * 0.9) }
+pub fn title_safe(w: f32, h: f32) -> Rect { rect(size(w) * 0.1, size(h) * 0.1, w * 0.8, h * 0.8) }
+/// Reserve the top 12%, right interaction rail (18%), and bottom 25% for captions.
+pub fn vertical_social_safe(w: f32, h: f32) -> Rect { rect(size(w) * 6.0 / 100.0, size(h) * 12.0 / 100.0, size(w) * 0.76, size(h) * 0.63) }
+pub fn lower_third(w: f32, h: f32, height_pct: f32) -> Rect {
+    let b = title_safe(w, h)
+    anchored(b, b.w, (size(height_pct) * 0.01 * size(h)).min(b.h), .BottomCenter)
+}
+
+@derive(Copy) pub enum Axis { X, Y }
+@derive(Copy) pub enum GuideKind { Edge, Center, Safe, Spacing }
+@derive(Copy) pub struct Guide { pub axis: Axis, pub kind: GuideKind, pub position: f32, pub gap: f32 = 0.0 }
+pub struct SnapResult { pub rect: Rect, pub guides: Vec<Guide> }
+@derive(Copy) priv struct Candidate { axis: Axis, distance: f32, delta: f32 = 0.0, guide: Option<Guide> = .None }
+priv fn consider(mut c: Candidate, point: f32, to: f32, kind: GuideKind, gap: f32) {
+    let delta = to - point
+    if delta.abs() <= c.distance && (c.guide is .None || delta.abs() < c.distance) {
+        c.distance = delta.abs()
+        c.delta = delta
+        c.guide = .Some(Guide { axis: c.axis, kind, position: to, gap })
+    }
+}
+priv fn oriented(r: Rect, swap: bool) -> Rect {
+    if swap { Rect { x: r.y, y: r.x, w: r.h, h: r.w } } else { r }
+}
+priv fn lines(mut c: Candidate, m: Rect, t: Rect, safe: bool) {
+    let kind = if safe { GuideKind.Safe } else { GuideKind.Edge }
+    for x in [m.x, m.x + m.w] {
+        consider(mut c, x, t.x, kind, 0.0)
+        consider(mut c, x, t.x + t.w, kind, 0.0)
+    }
+    if !safe { consider(mut c, m.x + m.w * 0.5, t.x + t.w * 0.5, .Center, 0.0) }
+}
+priv fn snap_axis(moving: Rect, targets: [Rect], canvas: Rect, threshold: f32, axis: Axis) -> Candidate {
+    let swap = axis is .Y
+    let m = oriented(moving, swap)
+    let b = oriented(canvas, swap)
+    let c = Candidate { axis, distance: threshold }
+    lines(mut c, m, b, false)
+    for zone in [action_safe(b.w, b.h), title_safe(b.w, b.h)] {
+        lines(mut c, m, rect(b.x + zone.x, b.y + zone.y, zone.w, zone.h), true)
+    }
+    if canvas.h > canvas.w {
+        let zone = oriented(vertical_social_safe(canvas.w, canvas.h), swap)
+        lines(mut c, m, rect(b.x + zone.x, b.y + zone.y, zone.w, zone.h), true)
+    }
+    let row: Vec<Rect> = []
+    for target in targets {
+        let t = oriented(clean(target), swap)
+        lines(mut c, m, t, false)
+        if t.y < m.y + m.h && m.y < t.y + t.h { row.push(t) }
+    }
+    row.sort_by { a, d => a.x.cmp(d.x) }
+    for i in 1..row.len() {
+        let a = row[i - 1]
+        let d = row[i]
+        let gap = d.x - (a.x + a.w)
+        if gap < 0.0 { continue }
+        consider(mut c, m.x, d.x + d.w + gap, .Spacing, gap)
+        consider(mut c, m.x + m.w, a.x - gap, .Spacing, gap)
+        if gap >= m.w {
+            let half = (gap - m.w) * 0.5
+            consider(mut c, m.x, a.x + a.w + half, .Spacing, half)
+        }
+    }
+    c
+}
+
+/// At most one winning alignment on each axis. Ties keep the first guide.
+pub fn snap(moving: Rect, targets: [Rect], canvas: Rect, threshold: f32) -> SnapResult {
+    let m = clean(moving)
+    let x = snap_axis(m, targets, clean(canvas), size(threshold), .X)
+    let y = snap_axis(m, targets, clean(canvas), size(threshold), .Y)
+    let guides: Vec<Guide> = []
+    if x.guide is .Some(g) { guides.push(g) }
+    if y.guide is .Some(g) { guides.push(g) }
+    SnapResult { rect: rect(m.x + x.delta, m.y + y.delta, m.w, m.h), guides }
+}
+
+test "contain and cover across aspect ratios, original pixels and empty input" {
+    let tall = Rect { w: 1080.0, h: 1920.0 }
+    let four = Rect { w: 1440.0, h: 1080.0 }
+    let (dst, uv) = fit_rect(1920.0, 1080.0, tall, .Contain, .Center)
+    assert dst.h == 607.5 && dst.y == 656.25 && uv.w == 1.0
+    let (full, crop) = fit_rect(1920.0, 1080.0, tall, .Cover, .Center)
+    assert full == tall && crop.w == 0.31640625
+    assert fit_rect(1920.0, 1080.0, four, .Cover, .BottomRight).1.x == 0.25
+    assert fit_rect(1920.0, 1080.0, four, .Contain, .TopLeft).0.h == 810.0
+    assert fit_rect(12.0, 8.0, four, .None, .BottomRight).0.x == 1428.0
+    assert fit_rect(8.0, 8.0, four, .Stretch, .Center).0 == four
+    assert fit_rect(-1.0, std.f32.INFINITY, tall, .Cover, .Center).0 == Rect {}
+}
+
+test "safe areas, lower thirds, nearest edges, centers and equal gaps" {
+    let b = Rect { w: 1000.0, h: 600.0 }
+    assert action_safe(b.w, b.h).w == 900.0 && title_safe(b.w, b.h).h == 480.0
+    assert vertical_social_safe(100.0, 200.0).h == 126.0
+    assert lower_third(b.w, b.h, 20.0).y == 420.0
+    let safe = snap(rect(102.0, 291.0, 30.0, 20.0), [], b, 3.0)
+    assert safe.rect.x == 100.0 && safe.rect.y == 290.0 && safe.guides.len() == 2
+    assert safe.guides[0].kind is .Safe && safe.guides[1].kind is .Center
+    let social = snap(rect(61.0, 241.0, 30.0, 20.0), [], rect(0.0, 0.0, 1000.0, 2000.0), 3.0)
+    assert social.rect.x == 60.0 && social.rect.y == 240.0
+    let ts = [rect(200.0, 42.0, 40.0, 30.0), rect(360.0, 42.0, 40.0, 30.0)]
+    let s = snap(rect(281.0, 44.0, 40.0, 30.0), ts, b, 3.0)
+    assert s.rect.x == 280.0 && s.rect.y == 42.0 && s.guides[0].gap == 40.0
+    assert snap(rect(242.0, 84.0, 30.0, 10.0), ts, b, 3.0).rect.x == 240.0
+}

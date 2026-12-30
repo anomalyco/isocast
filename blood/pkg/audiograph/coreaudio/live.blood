@@ -1,0 +1,140 @@
+/// macOS trust boundary: provide { Sys, Live } only in a host authorized to
+/// open audio hardware and change scheduling. HAL and the C shim run in the
+/// host process. C copies all borrowed buffers before returning. Only open
+/// starts IO; discovery is read-only. Stop streams before changing hardware
+/// formats; reopen to renegotiate the nominal sample rate and channel map.
+namespace audiograph.coreaudio
+
+@repr(C)
+priv struct Row {
+    channels: u32, rate: u32, transport: u32, input: u32, preferred: u32, hfp: u32,
+    uid: [u8; 512], name: [u8; 512],
+}
+
+pub shareable extern service Sys {
+    priv fn list(mut rows: [Row]) -> u64 = "blood_ca_list"
+    priv fn open(uid: [u8], first: u32, stereo: bool, input: bool) -> u64 = "blood_ca_open"
+    priv fn close(handle: u64) = "blood_ca_close"
+    priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_ca_read"
+    priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_ca_write"
+    priv fn stats(handle: u64, mut xruns: u64, mut frames: u64, mut rate: u32, mut hfp: bool) -> bool = "blood_ca_stats"
+    priv fn realtime(period: u32, computation: u32, constraint: u32) -> bool = "blood_ca_realtime"
+    priv fn now() -> u64 = "blood_ca_now"
+    priv fn wait(deadline: u64) -> bool = "blood_ca_wait"
+    priv fn exercise() -> u32 = "blood_ca_ring_test"
+}
+
+priv fn string(data: [u8]) -> str {
+    let n = 0u64
+    while n < data.len() && data[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(data[0..n])
+}
+
+priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    let rows: Vec<Row> = []
+    let count = Sys.list(mut rows)
+    for _ in 0u64..3 {
+        if count > 65536 { fail .Capacity }
+        rows = Vec.filled(count, Row { channels: 0, rate: 0, transport: 0, input: 0,
+                                       preferred: 0, hfp: 0, uid: [0; 512], name: [0; 512] })
+        count = Sys.list(mut rows)
+        if count <= rows.len() {
+            let result = Vec.with_capacity<audiograph.Device>(count)
+            for i in 0..count {
+                let d = rows[i]
+                result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
+                    channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
+                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0 })
+            }
+            return result
+        }
+    }
+    fail .Device
+}
+
+priv fn open(issuer: audiograph.Stream.Issuer, config: audiograph.Open, input: bool)
+    -> audiograph.Stream needs { Sys } fails { audiograph.Error } {
+    let handle = Sys.open(config.uid, config.first_channel, config.stereo, input)
+    if handle == 0 { fail .Device }
+    audiograph.Stream.mint(issuer, handle, input)
+}
+
+priv fn validate(rc: i32) fails { audiograph.Error } {
+    if rc < 0 { fail .Stale }
+    if rc == 0 { fail .WouldBlock }
+}
+
+pub layer Live: audiograph.AudioIo needs { Sys } {
+    let issuer: audiograph.Stream.Issuer = audiograph.Stream.Issuer.next()
+
+    fn list_devices() -> Vec<audiograph.Device> fails { audiograph.Error } { devices()? }
+    fn open_input(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        open(issuer, config, true)?
+    }
+    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        open(issuer, config, false)?
+    }
+    fn read_block(mut s: audiograph.Stream) -> audiograph.TimedBlock fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        let audio = audiograph.Block.silence()
+        let pts = 0i64
+        validate(Sys.read(id, mut audio.samples, mut pts))?
+        audiograph.TimedBlock { pts, audio }
+    }
+    fn write_block(mut s: audiograph.Stream, b: audiograph.Block) fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        validate(Sys.write(id, b.samples))?
+    }
+    fn stats(s: audiograph.Stream) -> audiograph.Stats fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        let xruns = 0u64
+        let frames = 0u64
+        let sample_rate = 0u32
+        let is_bluetooth_hfp = false
+        if !Sys.stats(id, mut xruns, mut frames, mut sample_rate, mut is_bluetooth_hfp) { fail .Stale }
+        audiograph.Stats { xruns, frames, sample_rate, is_bluetooth_hfp }
+    }
+    fn close(move s: audiograph.Stream) {
+        match s.into_parts(issuer) {
+            .Ok(id) => Sys.close(id),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+/// False means the time constraint was rejected; valid requests fall back
+/// to interactive QoS. Call on the owned pacer thread before its first period.
+pub fn set_realtime_thread(period_ns: u32, computation_ns: u32, constraint_ns: u32) -> bool needs { Sys } {
+    Sys.realtime(period_ns, computation_ns, constraint_ns)
+}
+
+pub fn now_ticks() -> u64 needs { Sys } { Sys.now() }
+
+/// Absolute deadline in the same media ticks as captured blocks.
+pub fn mach_wait_until(deadline_ticks: u64) -> bool needs { Sys } { Sys.wait(deadline_ticks) }
+
+test "enumeration and foreign handle rejection without starting devices" {
+    provide { Sys, Live } {
+        let rows = audiograph.AudioIo.list_devices()?
+        for d in rows { assert d.uid.len() > 0 && d.channels > 0 && d.sample_rate > 0 }
+        let s = audiograph.Stream.mint(audiograph.Stream.Issuer.next(), 1, true)
+        let result = try audiograph.AudioIo.read_block(mut s)
+        audiograph.AudioIo.close(move s)
+        assert result is .Err(.Stale)
+    }
+}
+
+test "foreign pthread through HAL callback with silence and bounded full ring" {
+    provide { Sys } { assert Sys.exercise() == 10000 }
+}
+
+test "time constraint policy and absolute media deadline" {
+    provide { Sys } {
+        assert !set_realtime_thread(1, 2, 1)
+        // Hosts may deny the policy; the absolute deadline works with either scheduling class.
+        let _ = set_realtime_thread(2666667, 1333333, 2666667)
+        let start = now_ticks()
+        let end = start + mediatime.TICKS_PER_SEC/1000
+        assert start > 0 && mach_wait_until(end) && now_ticks() >= end
+    }
+}

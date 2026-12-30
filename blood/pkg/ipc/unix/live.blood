@@ -1,0 +1,122 @@
+/// Trust boundary: Sys borrows counted spans only during each call. The native
+/// registry owns mappings; each linear region pins one private slot. Peers
+/// sharing the effective UID must never truncate a published object.
+namespace ipc.unix
+
+pub shareable extern service Sys {
+    priv fn map(owner: u64, name: [u8], cap: u32, mut key: u64) -> i32 = "blood_ipc_map"
+    priv fn unmap(owner: u64, key: u64) = "blood_ipc_unmap"
+    priv fn release(owner: u64) = "blood_ipc_release"
+    priv fn unlink(name: [u8]) -> i32 = "blood_ipc_unlink"
+    priv fn publish(owner: u64, key: u64, epoch: u64, data: [u8]) -> i32 = "blood_ipc_publish"
+    priv fn read(owner: u64, key: u64, mut dst: [u8], mut seq: u64, mut epoch: u64, mut len: u32) -> i32 = "blood_ipc_read"
+}
+
+priv fn check(rc: i32) fails { ipc.Error } {
+    match rc {
+        0 => return, -1 => fail .NotFound, -2 => fail .Exists, -3 => fail .Denied,
+        -4 => fail .Invalid, -5 => fail .Backpressure, -6 => fail .InvalidHandle,
+        -7 => fail .Oversize, _ => fail .Io(rc),
+    }
+}
+
+priv fn release(i: ipc.Region.Issuer) needs { Sys } { Sys.release(i.id()) }
+
+priv fn attach(i: ipc.Region.Issuer, name: str, cap: u32) -> ipc.Region needs { Sys } fails { ipc.Error } {
+    let key = 0u64
+    check(Sys.map(i.id(), name, cap, mut key))?
+    ipc.Region.mint(i, key)
+}
+
+pub layer Live: ipc.Shm needs { Sys } {
+    let issuer: ipc.Region.Issuer = ipc.Region.Issuer.next()
+    defer release(issuer)
+
+    fn create(name: str, cap: u32) -> ipc.Region fails { ipc.Error } {
+        if cap == 0 { fail .Invalid }
+        attach(issuer, name, cap)?
+    }
+    fn open_readonly(name: str) -> ipc.Region fails { ipc.Error } { attach(issuer, name, 0)? }
+    fn publish(mut r: ipc.Region, epoch: u64, bytes: [u8]) fails { ipc.Error } {
+        check(Sys.publish(issuer.id(), r.key(issuer)?, epoch, bytes))?
+    }
+    fn try_read(r: ipc.Region, mut dst: [u8]) -> Option<ipc.SnapshotMeta> fails { ipc.Error } {
+        let seq = 0u64
+        let epoch = 0u64
+        let len = 0u32
+        check(Sys.read(issuer.id(), r.key(issuer)?, mut dst, mut seq, mut epoch, mut len))?
+        if seq == 0 { .None } else { .Some(ipc.SnapshotMeta { seq, epoch, payload_len: len }) }
+    }
+    fn unlink(name: str) fails { ipc.Error } { check(Sys.unlink(name))? }
+    fn close(move r: ipc.Region) {
+        if (try r.key(issuer)) is .Ok(k) { Sys.unmap(issuer.id(), k) }
+        r.abandon()
+    }
+}
+
+test "exclusive creation, independent readonly cursor, short tail, unlink" {
+    provide { Sys, Live } {
+        let name = "/ipc-${std.os.current_pid()}"
+        let w = ipc.Shm.create(name, 9)?
+        defer ipc.Shm.close(move w)
+        let r = ipc.Shm.open_readonly(name)?
+        defer ipc.Shm.close(move r)
+        let duplicate = try ipc.Shm.create(name, 9)
+        match move duplicate {
+            .Ok(extra) => { ipc.Shm.close(move extra); assert false },
+            .Err(e) => assert e is .Exists,
+        }
+        ipc.Shm.unlink(name)?
+        assert (try ipc.Shm.unlink(name)) is .Err(.NotFound)
+        assert (try ipc.Shm.unlink("/bad/path")) is .Err(.Invalid)
+        assert (try ipc.Shm.unlink("/1234567890123456789012345678901")) is .Err(.Invalid)
+        let buf = [0u8; 9]
+        assert (try ipc.Shm.publish(mut r, 1, b"")) is .Err(.Denied)
+        ipc.Shm.publish(mut w, 5, b"123456789")?
+        assert (try ipc.Shm.try_read(r, mut buf[0..8])) is .Err(.Oversize)
+        assert ipc.Shm.try_read(r, mut buf)? is .Some(m) && m.payload_len == 9
+        assert buf[0..9] == b"123456789" && ipc.Shm.try_read(r, mut buf)?.is_none()
+    }
+}
+
+priv fn observe(name: str, ack: Atomic<u64>) -> u64 needs { ipc.Shm } fails { ipc.Error } {
+    defer ack.store(std.u64.MAX, .Release)
+    let r = ipc.Shm.open_readonly(name)?
+    defer ipc.Shm.close(move r)
+    let dst = [0u8; 8192]
+    let before = std.perf.heap_allocs()
+    let count = 0u64
+    loop {
+        let .Some(m) = ipc.Shm.try_read(r, mut dst)? else { continue }
+        assert m.seq == m.epoch * 2 && m.payload_len == 8192
+        for j in 0u64..1024 { assert std.bytes.load_u64_le(dst, j * 8) == m.seq }
+        count += 1
+        ack.store(m.epoch, .Release)
+        if m.epoch == 50000 { break }
+    }
+    assert std.perf.heap_allocs() == before && count >= 50
+    std.perf.thread_id()
+}
+
+test "50000 concurrent 8 KiB snapshots are coherent and allocation free" {
+    provide { Sys, Live, std.tasks.PoolTasks } {
+        let name = "/seq-${std.os.current_pid()}"
+        let w = ipc.Shm.create(name, 8192)?
+        defer ipc.Shm.close(move w)
+        defer ipc.Shm.unlink(name)?
+        let ack = Atomic.new(0u64)
+        let src = [0u8; 8192]
+        assert std.tasks.Tasks.width() > 1
+        scope {
+            let worker = fork { observe(name, ack)? }
+            let before = std.perf.heap_allocs()
+            for i in 1u64..50001 {
+                for j in 0u64..1024 { std.bytes.store_u64_le_slice(mut src, j * 8, i * 2) }
+                assert (try ipc.Shm.publish(mut w, i, src)).is_ok()
+                if i % 1000 == 0 { while ack.load(.Acquire) < i {} }
+            }
+            assert std.perf.heap_allocs() == before
+            assert worker.join()? != std.perf.thread_id()
+        }
+    }
+}

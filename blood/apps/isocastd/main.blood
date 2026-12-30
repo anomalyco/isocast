@@ -1,0 +1,96 @@
+namespace isocastd
+
+priv shareable extern service Native {
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool = "iso_clip_open"
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool = "iso_clip_frame"
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool = "iso_clip_pcm"
+    fn clips_close() = "iso_clips_close"
+    fn timer() -> i32 = "iso_timer"
+    fn timer_close(fd: i32) = "iso_timer_close"
+    fn wait(fd: i32, due: u64) -> bool = "iso_wait"
+    fn begin_times() = "iso_begin_times"
+    fn mark() -> u64 = "iso_mark"
+    fn span(stage: u32, start: u64) = "iso_span"
+    fn wake(slot: u64, us: u64, slept: bool, wait_us: u64, media_us: u64) = "iso_wake"
+    fn policy_default() -> bool = "iso_policy_default"
+    fn activity(start: bool) = "iso_activity"
+    fn gpu(ns: u64) = "iso_gpu"
+    fn quantile(stage: u32, percentile: u32) -> u64 = "iso_quantile"
+    fn embed(dir: [u8], mut path: [u8]) -> u64 = "iso_embed"
+    fn unlink(path: [u8]) = "iso_unlink"
+    fn wall() -> u64 = "iso_wall"
+    fn pid() -> u64 = "iso_pid"
+    fn random(mut dst: [u8]) = "iso_random"
+    fn relay_read(mut dst: [u8]) -> i32 = "iso_relay_read"
+    fn signals(path: [u8]) -> bool = "iso_signals"
+}
+
+priv struct Fault { message: str }
+priv fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+priv fn ticks() -> i64 needs { audiograph.coreaudio.Sys } { audiograph.coreaudio.now_ticks().to_i64() }
+priv fn micros() -> u64 needs { audiograph.coreaudio.Sys } {
+    (mediatime.rescale(ticks(), 1000000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+}
+
+priv struct Settings {
+    socket: str, setup: str, cache: str, meter: str, shader: str, inject: str, log: str, require_hw: bool,
+}
+
+priv fn settings() -> Settings needs { std.sys.Env, Native } fails { Fault } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let socket = std.sys.Env.var("ISOCAST_SOCKET") ?? "$home/Library/Application Support/Isocast/isocastd.sock"
+    let dir = std.path.parent(socket) ?? fail fault("ISOCAST_SOCKET: expected an absolute socket path")
+    let cache = std.sys.Env.var("ISOCAST_CACHE_DIR") ?? dir.clone()
+    let meter = std.sys.Env.var("ISOCAST_METER_SHM") ?? "iso-m-${Native.pid()}"
+    Settings { socket, setup: std.sys.Env.var("ISOCAST_SETUP") ?? "$dir/setup.json", cache,
+        log: std.sys.Env.var("ISOCAST_LOG_DIR") ?? "$dir/logs",
+        meter: if meter.starts_with("/") { meter.clone() } else { "/$meter" },
+        require_hw: (std.sys.Env.var("BLOOD_REQUIRE_HW_VT") ?? "") == "1",
+        shader: std.sys.Env.var("BLOOD_COMPOSITOR_METALLIB") ?? "",
+        inject: std.sys.Env.var("ISOCAST_TEST_PATTERN_FAIL_AFTER") ?? "" }
+}
+
+priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
+    let data = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) ?? fail fault("ISOCAST_SETUP: cannot read $path")
+    } else {
+        r#"{"version":1,"name":"Isocast","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#
+    }
+    if (try isocast.proto.parse_setup(data)) is .Ok(setup) { return setup }
+    let doc = toml.parse(data) ?? fail fault("ISOCAST_SETUP: expected JSON or TOML in $path")
+    isocast.proto.parse_setup(toml.encode_json(doc, false)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots } {
+    provide { Native, std.tasks.PoolTasks, reactor.posix.Sys, reactor.posix.Live, mediaio.posix.Sys, mediaio.posix.Live,
+        ipc.unix.Sys, ipc.unix.Live, audiograph.coreaudio.Sys, frame.iosurface.Sys, compositor.metal.Sys,
+        codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, tlsx.awslc.Sys, tlsx.awslc.Live } {
+        if std.sys.Env.arg(0) is .Some(arg) {
+            if std.sys.Env.arg(1).is_none() {
+                if arg == "-V" || arg == "--version" {
+                    std.sys.Stdio.write_out("isocastd 0.0.18 (blood)\n") ?? return 1
+                    return 0
+                }
+                if arg == "-h" || arg == "--help" {
+                    std.sys.Stdio.write_out("Usage: isocastd [-h|--help|-V|--version|--native-log-relay]\nEnvironment: ISOCAST_SOCKET, ISOCAST_SETUP (JSON or TOML), ISOCAST_LOG_DIR, ISOCAST_STREAM_KEY, ISOCAST_METER_SHM, ISOCAST_CACHE_DIR, ISOCAST_TLS_CA_DER, ISOCAST_NATIVE_RELAY, BLOOD_REQUIRE_HW_VT, BLOOD_COMPOSITOR_METALLIB\n") ?? return 1
+                    return 0
+                }
+                if arg == "--native-log-relay" {
+                    relay() catch { err => { std.sys.Stdio.eprintln("isocastd: ${err.message}"); return 1 } }
+                    return 0
+                }
+            }
+            std.sys.Stdio.eprintln("isocastd: use --help for valid options")
+            return 2
+        }
+        try {
+            let cfg = settings()?
+            let setup = initial(cfg.setup)?
+            serve(cfg, setup)?
+            0u8
+        } catch {
+            Fault { message } => { std.sys.Stdio.eprintln("isocastd: $message"); 1u8 }
+        }
+    }
+}

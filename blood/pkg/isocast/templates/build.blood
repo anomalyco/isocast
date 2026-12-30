@@ -1,0 +1,285 @@
+namespace isocast.templates
+
+priv fn device(ids: Vec<str>, chosen: str, i: u64) -> str {
+    if !chosen.is_empty() { return chosen.clone() }
+    if i < ids.len() { return ids[i].clone() }
+    if i == 0 { "default" } else { "" }
+}
+
+priv fn populate(mut s: Setup, o: Options, id: str, mut notes: Vec<str>) fails { Error } {
+    let starter = id == "stream-starter"
+    let gaming = id == "gaming-low-load"
+    let react = id == "react-studio"
+    let podcast = id == "podcast-iso"
+    let screen_live = starter || gaming || id == "creator-4k-vod"
+    let chat = react || (starter && (o.include_chat || !o.chat.is_empty()))
+    if screen_live { s.sources.push(Source { id: "screen", kind: "display", device: screen(o,!starter && !gaming).id }) }
+    if screen_live || react {
+        s.sources.push(Source { id: "desktop", kind: "system_audio", audio: .Some(Audio { follow_scene: starter }) })
+    }
+    if !o.music.is_empty() && !podcast {
+        s.sources.push(Source { id: "music", kind: "media", files: [o.music.clone()], repeat: if starter { .Some(true) } else { .None },
+            audio: .Some(Audio { follow_scene: starter, leave_out_of_vod: true, gain_db: -12 }) })
+    }
+    if chat {
+        if o.chat.is_empty() { notes.push("Choose a chat channel before going live.") }
+        s.sources.push(Source { id: "chat", kind: "chat", text_size: .Some(32), channel: o.chat.clone() })
+    }
+    if id == "irl-relay" {
+        s.sources.push(Source { id: "phone", kind: if o.whip { "whip" } else { "srt" }, audio: .Some(Audio { follow_scene: true }) })
+        scene(mut s, "live", "Live", ["phone"], false)
+        card(mut s,o,"low-bitrate","Reconnecting",false)?
+        card(mut s,o,"be-right-back","Be right back",false)?
+        card(mut s,o,"offline","Offline",false)?
+        s.failover_rules.push(FailoverSpec {})
+        return
+    }
+    let camera = !gaming && (o.camera != "none" || !starter)
+    let cameras = if podcast { std.num.max(2u64,o.cameras.len()) } else if camera { 1u64 } else { 0u64 }
+    let mics = if podcast { std.num.max(2u64,o.mics.len()) } else if o.microphone == "none" { 0u64 } else { 1u64 }
+    if cameras > 8 || mics > 32 { fail Error { message: "options: supply at most 8 cameras and 32 microphones" } }
+    let shots: Vec<str> = []
+    let camera_id = if podcast { "" } else { o.camera.clone() }
+    let mic_id = if podcast { "" } else { o.microphone.clone() }
+    for i in 0..cameras {
+        let name = if podcast { "camera-${i+1}" } else { "camera" }
+        let dev = device(o.cameras,camera_id,i)
+        let placeholder = dev.is_empty() || dev == "none"
+        if placeholder { notes.push("Assign $name to a camera.") }
+        shots.push(name.clone())
+        s.sources.push(Source { id: move name, kind: "camera", device: move dev, iso: podcast, placeholder: .Some(placeholder) })
+    }
+    for i in 0..mics {
+        let name = if podcast { "mic-${i+1}" } else { "mic" }
+        let dev = device(o.mics,mic_id,i)
+        if dev.is_empty() { notes.push("Assign $name to a microphone.") }
+        if podcast { s.recording.iso.audio.push(IsoAudio { source: name.clone() }) }
+        s.sources.push(Source { id: move name, kind: "mic", placeholder: .Some(dev.is_empty()), device: move dev,
+            audio: .Some(Audio { mono: true, follow_scene: starter }), iso: podcast })
+    }
+    if screen_live {
+        let refs: Vec<str> = ["screen"]
+        if starter {
+            if o.include_countdown && o.countdown_minutes == 0 { notes.push("Set countdown_minutes to start the timer.") }
+            s.active_scene = "starting-soon"
+            card(mut s,o,"starting-soon","Starting soon",true)?
+            if camera { refs.push("camera") }
+            if chat { refs.push("chat") }
+        }
+        scene(mut s,"live","Live",move refs,false)
+        if starter {
+            scene(mut s,"camera","Camera",move shots,false)
+            card(mut s,o,"be-right-back","Be right back",true)?
+            card(mut s,o,"ending","Ending",true)?
+        } else if !gaming { scene(mut s,"camera","Camera",move shots,false) }
+    } else if react {
+        s.sources.push(Source { id: "pin", kind: "chat", text_size: .Some(48), channel: o.chat.clone(), pinned: .Some(true) })
+        s.sources.push(Source { id: "browser", kind: "browser", url: o.browser_url.clone() })
+        s.sources.push(Source { id: "video", kind: "media", files: if o.video.is_empty() { [] } else { [o.video.clone()] } })
+        scene(mut s,"live","Watch",["browser","camera","chat"],false)
+        scene(mut s,"host","React",["camera","browser","chat"],false)
+        scene(mut s,"clip","Video",["video","camera","chat"],false)
+        scene(mut s,"pinned","Pinned message",["camera","pin"],false)
+        scene(mut s,"camera","Camera",["camera"],false)
+    } else if podcast {
+        s.recording.iso.sources = shots.clone()
+        scene(mut s,"live","Conversation",shots.clone(),false)
+        for i in 0..shots.len() { scene(mut s,"angle-${i+1}","Camera ${i+1}",[shots[i].clone()],false) }
+    } else { scene(mut s,"live","Sanctuary",["camera"],false) }
+}
+
+/// Leave an unassigned output unbound. Never put private stage notes on a
+/// mirrored screen, even when the operating system enumerates it separately.
+priv fn venue(mut s: Setup, o: Options, mut a: isocast.advisor.Snapshot, mut notes: Vec<str>) {
+    let screens: Vec<isocast.advisor.Display> = []
+    for i in 0..o.displays.len() {
+        let d = o.displays[i]
+        if (i == 0 && o.displays.len() != 2) || d.id.is_empty() || !d.mirrors_id.is_empty() { continue }
+        if !screens.is_empty() && screens[0].id == d.id { continue }
+        screens.push(d.clone())
+    }
+    for id in ["audience","stage","lyrics"] {
+        let (stage, key) = (id == "stage", id == "lyrics")
+        let pos = if stage { 1u64 } else { 0u64 }
+        let device = ""
+        let c = CanvasSpec { id: id.clone(), width: 1920, height: 1080, fps: s.canvas.fps,
+            background: if key { "#00000000" } else { "#121212" }, follow_main: .Some(false) }
+        if !key && pos < screens.len() {
+            device = screens[pos].id.clone()
+            let p = isocast.advisor.recommend_pipeline(o.machine,.Presentation,screens[pos],0)
+            c.width = p.canvas.width; c.height = p.canvas.height
+        } else if !key { notes.push("Choose an independent display for $id.") }
+        let source = if key { "lyric-text" } else if stage { "stage-notes" } else { "slides" }
+        let name = if key { "Lyrics" } else if stage { "Confidence" } else { "Audience" }
+        s.sources.push(words(source,"",if key { 56 } else { 96 },"#f2f2f2"))
+        s.scenes.push(SceneSpec { id: id.clone(), name, canvas_id: id.clone(), items: place(c,[source],true), background: c.background.clone() })
+        s.display_outputs.push(DisplaySpec { canvas_id: id.clone(), display_id: device.clone(), scene: id.clone(),
+            confidence: stage, captured: key, keep_running_when_hidden: key, key_fill: if key { .KeyAlpha } else { .None } })
+        a.outputs.push(isocast.advisor.Output { id: id.clone(), canvas_id: id.clone(), kind: .Projector, display_id: move device,
+            video: isocast.advisor.Video { width: c.width, height: c.height, fps: isocast.advisor.Rate { num: c.fps } },
+            captured: key, keep_running_when_hidden: key, confidence: stage, intentional_fit: true })
+        s.canvases.push(move c)
+    }
+}
+
+priv fn route(mut s: Setup, mut a: isocast.advisor.Snapshot, o: Options) {
+    let sessions = if s.recording.program.encoder.hardware { 1u64 } else { 0u64 }
+    let limit = o.machine.max_hw_sessions.to_u64()
+    for src in s.sources {
+        let active = !(src.placeholder ?? false)
+        if src.audio is .Some(_) {
+            let kind: isocast.advisor.AudioKind = match src.kind {
+                "mic" => .Mic, "system_audio" => .Desktop, "media" => .Music, _ => .Other,
+            }
+            a.audio_inputs.push(isocast.advisor.AudioInput { id: src.id.clone(), kind, device_id: src.device.clone(),
+                primary: src.id == "mic" || src.id == "mic-1", speech: kind is .Mic, active })
+        }
+        if src.kind is "mic" | "system_audio" || src.id == "music" { continue }
+        let kind: isocast.advisor.SourceKind = match src.kind {
+            "display" => .Display, "camera" => .Camera, "browser" => .Browser, "media" => .Media, _ => .Other,
+        }
+        let canvas = match src.id { "slides" => "audience", "stage-notes" => "stage", "lyric-text" => "lyrics", _ => "main" }
+        let fullscreen = src.id == "phone" || src.kind == "camera" || (src.kind == "display" && s.scenes.len() <= 2)
+        let v = isocast.advisor.Source { id: src.id.clone(), canvas_id: canvas, kind, capture_id: src.device.clone(),
+            active, fullscreen, static_overlay: src.kind is "text" | "chat", fps: isocast.advisor.Rate { num: s.canvas.fps } }
+        if kind is .Display {
+            let d = screen(o, a.intent is .CreatorVodAndStream)
+            v.width = d.width; v.height = d.height
+        }
+        a.sources.push(move v)
+        if src.iso && active {
+            let hardware = s.recording.program.encoder.hardware && (limit == 0 || sessions < limit)
+            if hardware { sessions += 1; s.recording.iso.hardware_sources.push(src.id.clone()) }
+            if !a.outputs.is_empty() {
+                a.outputs.push(isocast.advisor.Output { id: src.id.clone(), canvas_id: "main", kind: .Iso,
+                    video: a.outputs[0].video, hardware, keep_running_when_hidden: false })
+            }
+        }
+    }
+    let buses: Vec<str> = ["program"]
+    if s.stream is .Some(stream) { buses.push("stream"); if stream.split_vod { buses.push("vod") } }
+    if a.intent is .VenueProjection { buses.push("foh"); buses.push("stage") }
+    for id in buses {
+        let inputs: Vec<str> = []
+        for src in s.sources {
+            if src.audio is .Some(audio) && !(id == "vod" && audio.leave_out_of_vod) &&
+                !((id == "foh" || id == "stage") && src.kind != "mic") { inputs.push(src.id.clone()) }
+        }
+        s.audio_buses.push(Bus { id: id.clone(), inputs })
+        a.audio_buses.push(isocast.advisor.AudioBus { id: id.clone(), limiter: true, program: id == "program" || id == "stream" })
+    }
+}
+
+pub fn build(id: str, options: Options) -> BuiltTemplate fails { Error } {
+    let t = find_template(id)?
+    validate(options)?
+    let a = isocast.advisor.Snapshot { intent: t.intent, displays: options.displays.clone(),
+        network: isocast.advisor.Network { upload_kbps: options.upload_kbps } }
+    let s = prepare(t, options, mut a)?
+    let notes: Vec<str> = []
+    populate(mut s, options, id, mut notes)?
+    if t.intent is .VenueProjection { venue(mut s, options, mut a, mut notes) }
+    route(mut s, mut a, options)
+    let canvases: Vec<CanvasSpec> = [s.canvas.clone()]
+    if s.vertical is .Some(v) { canvases.push(v.clone()) }
+    canvases.append_cloned(s.canvases)
+    for c in canvases {
+        a.canvases.push(isocast.advisor.Canvas { id: c.id.clone(), width: c.width, height: c.height,
+            fps: isocast.advisor.Rate { num: c.fps }, precision: if c.bit_depth > 8 { .Fp16 } else { .Rgba8 }, demand_driven: true })
+    }
+    s.canvas.id = ""
+    let setup_json = std.json.encode(s)
+    BuiltTemplate { id: id.clone(), name: t.name.clone(), setup_json, advisor_snapshot: move a,
+        scenes: s.scenes.clone(), canvases, notes, failover_rules: s.failover_rules.clone(), display_outputs: s.display_outputs.clone() }
+}
+
+priv fn workstation() -> Options {
+    Options { machine: isocast.advisor.Machine { h264: true, hevc: true, ten_bit: true, uhd60: true, max_hw_sessions: 2 },
+        displays: [isocast.advisor.Display { id: "panel", width: 5120, height: 2880, refresh: isocast.advisor.Rate { num: 120 } },
+            isocast.advisor.Display { id: "audience", width: 1440, height: 1080 },
+            isocast.advisor.Display { id: "confidence", width: 1920, height: 1200 }],
+        cameras: ["host","guest"], mics: ["one","two"], upload_kbps: 18000, include_vertical: true }
+}
+
+priv fn check_items(items: Vec<Item>, w: u32, h: u32) {
+    for i in 0..items.len() {
+        let r = items[i].rect
+        assert r.x >= 0.0 && r.y >= 0.0 && r.width > 0.0 && r.height > 0.0
+        assert r.x+r.width <= w.to_f32()+0.01 && r.y+r.height <= h.to_f32()+0.01
+        for j in 0..i {
+            let b = items[j].rect
+            assert r.x >= b.x+b.width || b.x >= r.x+r.width || r.y >= b.y+b.height || b.y >= r.y+r.height
+        }
+    }
+}
+
+test "seven clean setups: default, 5K with vertical, constrained uplink" {
+    let options = workstation()
+    let low = workstation()
+    low.upload_kbps = 4000; low.machine.max_hw_sessions = 1
+    let all = list()
+    assert all.len() == 7
+    for t in all {
+        for o in [Options {},options.clone(),low.clone()] {
+            let built = build(t.id,o)?
+            let _ = std.json.Doc.parse(built.setup_json)?
+            let report = isocast.advisor.analyze(built.advisor_snapshot,isocast.advisor.Options {})
+            assert built.advisor_snapshot.dismissed_ids.is_empty() && report.findings.is_empty()
+            assert !built.scenes.is_empty() && !built.advisor_snapshot.outputs.is_empty()
+            for c in built.canvases {
+                assert c.width <= 3840 && c.height <= 2160
+                for row in built.scenes {
+                    if row.canvas_id != c.id { continue }
+                    check_items(row.items,c.width,c.height)
+                    if c.id == "main" && o.include_vertical {
+                        assert row.vertical is .Some(_)
+                        if row.vertical is .Some(v) { check_items(v.items,1080,1920) }
+                    }
+                }
+            }
+            for sink in built.advisor_snapshot.outputs {
+                if sink.kind is .Stream && o.upload_kbps == 4000 {
+                    assert sink.video.height == 720 && sink.video.kbps <= 3000 && sink.video.fps.num == 30
+                }
+            }
+        }
+    }
+}
+
+test "studio recording, passthrough, relay, venue routing and isolated tracks" {
+    let o = workstation()
+    let creator = build("creator-4k-vod",o)?
+    let rec = creator.advisor_snapshot.outputs[0].video
+    let live = creator.advisor_snapshot.outputs[1].video
+    assert rec.width == 3840 && rec.bit_depth == 10 && rec.codec is .Hevc && rec.fps.num == 60
+    assert live.width == 1920 && live.bit_depth == 8 && live.codec is .H264 && live.fps.num == 60 && live.kbps == 6000
+    o.gaming_120 = true
+    let game = build("gaming-low-load",o)?
+    assert game.canvases[0].fps == 120 && game.setup_json.contains("Constrained") && game.setup_json.contains("\"lookahead\":false")
+    assert isocast.advisor.analyze(game.advisor_snapshot,isocast.advisor.Options {}).findings.is_empty()
+    let venue = build("church-venue",o)?
+    assert venue.display_outputs.len() == 3 && venue.display_outputs[2].key_fill is .KeyAlpha
+    assert venue.canvases[2].width == 1440 && venue.canvases[3].width == 1728 && venue.setup_json.contains("\"foh\"")
+    for d in venue.display_outputs { assert d.keep_running_when_hidden == d.captured }
+    o.venue_60 = true
+    o.displays[2].mirrors_id = "audience"
+    let mirrored = build("church-venue",o)?
+    assert mirrored.display_outputs[1].display_id.is_empty() && mirrored.canvases[0].fps == 60
+    assert isocast.advisor.analyze(mirrored.advisor_snapshot,isocast.advisor.Options {}).findings.is_empty()
+    o.whip = true
+    let relay = build("irl-relay",o)?
+    assert relay.failover_rules[0].degraded == "low-bitrate" && relay.setup_json.contains("\"whip\"")
+    let pod = build("podcast-iso",o)?
+    assert pod.setup_json.contains("pre_fx") && pod.setup_json.contains("post_fx") && pod.advisor_snapshot.outputs.len() == 3
+}
+
+test "starter contract, escaping, countdown, separate replay and discovery" {
+    let o = Options { title: "Books & \"tea\"", accent: "#fff", chat: "reader", music: "~/Music/intro.wav", countdown_minutes: 3 }
+    let t = build("stream-starter",o)?
+    assert [s.id.clone() for s in t.scenes] == ["starting-soon","live","camera","be-right-back","ending"]
+    assert t.setup_json.contains("\"countdown_seconds\":180") && t.setup_json.contains("\"split_vod\":true")
+    let _ = std.json.Doc.parse(t.setup_json)?
+    assert isocast.advisor.analyze(t.advisor_snapshot,isocast.advisor.Options {}).findings.is_empty()
+    let bad = try build("unknown",o)
+    if bad is .Err(e) { for entry in list() { assert e.message.contains(entry.id) } } else { assert false }
+}

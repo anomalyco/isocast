@@ -1,0 +1,360 @@
+namespace layout
+
+@derive(Copy) pub enum Direction { Row, Column }
+@derive(Copy) pub enum Justify { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly }
+@derive(Copy) pub enum Align { Start, Center, End, Stretch }
+@derive(Copy) pub struct Flex {
+    pub direction: Direction = .Row, pub gap: f32 = 0.0, pub padding: Insets = Insets {},
+    pub justify: Justify = .Start, pub align: Align = .Stretch, pub wrap: bool = false
+}
+pub struct Grid {
+    pub columns: Vec<Length> = [], pub rows: Vec<Length> = [],
+    pub col_gap: f32 = 0.0, pub row_gap: f32 = 0.0, pub padding: Insets = Insets {}
+}
+pub enum Layout { Absolute, Flex(Flex), Grid(Grid) }
+/// A node's style controls its box in the parent; layout controls its own children.
+/// Offsets are signed from the anchor. Zero aspect ratio means unconstrained.
+pub struct Style {
+    pub w: Length = .Auto, pub h: Length = .Auto, pub aspect_ratio: f32 = 0.0,
+    pub min_w: f32 = 0.0, pub min_h: f32 = 0.0, pub max_w: f32 = LIMIT, pub max_h: f32 = LIMIT,
+    pub anchor: Anchor = .TopLeft, pub x: Length = .Auto, pub y: Length = .Auto,
+    pub align_self: Option<Align> = .None, pub grow: f32 = 0.0, pub shrink: f32 = 1.0,
+    pub basis: Length = .Auto, pub col_span: u64 = 1, pub row_span: u64 = 1
+}
+pub struct Node {
+    pub style: Style = Style {}, pub layout: Layout = .Absolute, pub children: Vec<u64> = []
+}
+pub struct Tree { pub nodes: Vec<Node> = [] }
+@derive(Copy, Show) pub enum Error { InvalidNode, RepeatedNode, TooDeep, InvalidViewport, GridLimit }
+pub fn Tree.new() -> Tree { Tree {} }
+pub fn Tree.add(mut tree: Tree, move node: Node) -> u64 {
+    let id = tree.nodes.len()
+    tree.nodes.push(move node)
+    id
+}
+
+priv fn resolve(l: Length, available: f32, auto: f32) -> f32 {
+    match l {
+        .Px(x) => finite(x), .Pct(x) => finite(finite(x) * available / 100.0),
+        .Auto | .Fr(_) => auto
+    }
+}
+priv fn constrain(x: f32, lo: f32, hi: f32) -> f32 { size(x).min(size(hi)).max(size(lo)) }
+priv fn absolute(s: Style, b: Rect) -> Rect {
+    let w = constrain(resolve(s.w, b.w, b.w), s.min_w, s.max_w)
+    let h = constrain(resolve(s.h, b.h, b.h), s.min_h, s.max_h)
+    let ratio = size(s.aspect_ratio)
+    if ratio > 0.0 {
+        if s.w is .Auto && (!(s.h is .Auto) || w > h * ratio) {
+            w = constrain(h * ratio, s.min_w, s.max_w)
+        } else if s.h is .Auto {
+            h = constrain(w / ratio, s.min_h, s.max_h)
+        }
+    }
+    let r = anchored(b, w, h, s.anchor)
+    rect(r.x + resolve(s.x, b.w, 0.0), r.y + resolve(s.y, b.h, 0.0), w, h)
+}
+
+/// Returns viewport-space rectangles by arena index. Unreachable slots stay empty.
+/// Validate every edge before placement; no recursion or partially returned layouts.
+pub fn Tree.solve(tree: Tree, root: u64, viewport_w: f32, viewport_h: f32) -> Vec<Rect> fails { Error } {
+    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w < 0.0 || viewport_h < 0.0 {
+        fail .InvalidViewport
+    }
+    let n = tree.nodes.len()
+    if root >= n { fail .InvalidNode }
+    let boxes = Vec.filled(n, Rect {})
+    boxes[root] = rect(0.0, 0.0, viewport_w, viewport_h)
+    let depth = Vec.filled(n, 0u64)
+    depth[root] = 1
+    let order: Vec<u64> = [root]
+    let at = 0u64
+    while at < order.len() {
+        let id = order[at]
+        let node = tree.nodes[id]
+        for k in node.children {
+            if k >= n { fail .InvalidNode }
+            if depth[k] > 0 { fail .RepeatedNode }
+            if depth[id] == 32 { fail .TooDeep }
+            depth[k] = depth[id] + 1
+            order.push(k)
+        }
+        at += 1
+    }
+    for id in order {
+        let node = tree.nodes[id]
+        let b = boxes[id]
+        match node.layout {
+            .Absolute => { for k in node.children { boxes[k] = absolute(tree.nodes[k].style, b) } },
+            .Flex(f) => flex(tree, node.children, f, inset(b, f.padding), mut boxes),
+            .Grid(g) => grid(tree, node.children, g, inset(b, g.padding), mut boxes)?
+        }
+    }
+    boxes
+}
+
+@derive(Copy) priv struct Cell { col: u64, row: u64, w: u64, h: u64 }
+priv fn weight(l: Length) -> f32 {
+    match l { .Fr(x) => size(x), .Auto => 1.0, .Px(_) | .Pct(_) => 0.0 }
+}
+// Track starts include one trailing gap, subtracted once from a spanned extent.
+priv fn tracks(spec: [Length], n: u64, total: f32, gap: f32) -> Vec<f32> {
+    let free = total - gap * n.saturating_sub(1).to_f32()
+    let units = (n - spec.len()).to_f32()
+    for l in spec {
+        free -= size(resolve(l, total, 0.0))
+        units += weight(l)
+    }
+    let starts: Vec<f32> = [0.0]
+    let pos = 0.0f32
+    for i in 0..n {
+        let l = if i < spec.len() { spec[i] } else { Length.Auto }
+        pos += size(resolve(l, total, 0.0)) + gap
+        if units > 0.0 { pos += free.max(0.0) * (weight(l) / units) }
+        starts.push(pos)
+    }
+    starts
+}
+
+/// Sparse row-major placement: once a row is passed, only the bottom of each
+/// occupied column matters. Missing rows are implicit, equal-weight tracks.
+priv fn grid(tree: Tree, ids: [u64], g: Grid, b: Rect, mut boxes: Vec<Rect>) fails { Error } {
+    let cols = std.num.max(g.columns.len(), 1)
+    let rows = g.rows.len()
+    if cols > 256 || rows > 256 { fail .GridLimit }
+    let bottom = Vec.filled(cols, 0u64)
+    let cells: Vec<Cell> = []
+    let col = 0u64
+    let row = 0u64
+    for id in ids {
+        let s = tree.nodes[id].style
+        let w = std.num.max(1, s.col_span)
+        let h = std.num.max(1, s.row_span)
+        if w > cols || h > 256 { fail .GridLimit }
+        loop {
+            if col + w > cols { col = 0; row += 1 }
+            if row + h > 256 { fail .GridLimit }
+            let start = col
+            for i in start..start + w { if bottom[i] > row { col = i + 1 } }
+            if col == start { break }
+        }
+        cells.push(Cell { col, row, w, h })
+        for i in col..col + w { bottom[i] = row + h }
+        rows = std.num.max(rows, row + h)
+        col += w
+    }
+    let gx = size(g.col_gap)
+    let gy = size(g.row_gap)
+    let x = tracks(g.columns, cols, b.w, gx)
+    let y = tracks(g.rows, rows, b.h, gy)
+    for i in 0..ids.len() {
+        let c = cells[i]
+        let box = rect(b.x + x[c.col], b.y + y[c.row],
+            x[c.col + c.w] - x[c.col] - gx, y[c.row + c.h] - y[c.row] - gy)
+        boxes[ids[i]] = absolute(tree.nodes[ids[i]].style, box)
+    }
+}
+
+@derive(Copy) priv struct ItemSize {
+    id: u64, main: f32, lo: f32, hi: f32, grow: f32, shrink: f32,
+    cross: Length, low: f32, high: f32, ratio: f32, align: Align, frozen: bool = false
+}
+priv fn measure(id: u64, s: Style, b: Rect, f: Flex) -> ItemSize {
+    let col = f.direction is .Column
+    let main = if col { s.h } else { s.w }
+    let cross = if col { s.w } else { s.h }
+    let lo = if col { s.min_h } else { s.min_w }
+    let hi = if col { s.max_h } else { s.max_w }
+    let low = if col { s.min_w } else { s.min_h }
+    let high = if col { s.max_w } else { s.max_h }
+    let align = s.align_self ?? f.align
+    let a = size(s.aspect_ratio)
+    let ratio = if col && a > 0.0 { size(1.0 / a) } else { a }
+    let natural = if align is .Stretch { b.h } else { 0.0f32 }
+    let auto = constrain(resolve(cross, b.h, natural), low, high) * ratio
+    let basis = size(resolve(s.basis, b.w, resolve(main, b.w, auto)))
+    ItemSize { id, main: constrain(basis, lo, hi), lo, hi, grow: size(s.grow),
+        shrink: size(s.shrink) * basis, cross, low, high, ratio, align }
+}
+priv fn cross_size(m: ItemSize, available: f32, line: f32) -> f32 {
+    let auto = if m.ratio > 0.0 { m.main / m.ratio } else if m.align is .Stretch { line } else { 0.0f32 }
+    constrain(resolve(m.cross, available, auto), m.low, m.high)
+}
+// Redistribute after a bound freezes an item. Each non-final pass freezes at least one.
+priv fn distribute(mut items: Vec<ItemSize>, space: f32) -> f32 {
+    let free = space
+    for m in items { free -= m.main }
+    let grow = free > 0.0
+    for _ in 0..items.len() {
+        let sum = 0.0f32
+        for m in items { if !m.frozen { sum += if grow { m.grow } else { m.shrink } } }
+        if sum == 0.0 || free.abs() < 0.00001 { break }
+        let delta = free
+        let hit = false
+        for m in mut items {
+            if m.frozen { continue }
+            let weight = if grow { m.grow } else { m.shrink }
+            let want = m.main + delta * (weight / sum)
+            let actual = constrain(want, m.lo, m.hi)
+            free -= actual - m.main
+            m.main = actual
+            m.frozen = actual != want
+            if m.frozen { hit = true }
+        }
+        if !hit { break }
+    }
+    free.max(0.0)
+}
+priv fn spacing(j: Justify, free: f32, count: f32) -> (f32, f32) {
+    match j {
+        .Start => (0.0, 0.0), .Center => (free * 0.5, 0.0), .End => (free, 0.0),
+        .SpaceBetween => (0.0, free / (count - 1.0).max(1.0)),
+        .SpaceAround => (free * 0.5 / count, free / count),
+        .SpaceEvenly => (free / (count + 1.0), free / (count + 1.0))
+    }
+}
+priv struct Line { items: Vec<ItemSize>, height: f32, stretch: bool, free: f32 }
+priv fn flex(tree: Tree, ids: [u64], f: Flex, bounds: Rect, mut boxes: Vec<Rect>) {
+    let swap = f.direction is .Column
+    let b = oriented(bounds, swap)
+    let gap = size(f.gap)
+    let i = 0u64
+    let lines: Vec<Line> = []
+    let remaining = b.h
+    let flexible = 0u64
+    while i < ids.len() {
+        let items: Vec<ItemSize> = []
+        let used = 0.0f32
+        while i < ids.len() {
+            let m = measure(ids[i], tree.nodes[ids[i]].style, b, f)
+            if f.wrap && items.len() > 0 && used + m.main > b.w { break }
+            items.push(m)
+            used += m.main + gap
+            i += 1
+        }
+        let gaps = (items.len() - 1).to_f32() * gap
+        let free = distribute(mut items, b.w - gaps)
+        let height = if f.wrap { 0.0f32 } else { b.h }
+        let stretch = false
+        if f.wrap {
+            for m in items {
+                height = height.max(cross_size(m, b.h, 0.0))
+                if m.align is .Stretch && m.cross is .Auto && m.ratio == 0.0 { stretch = true }
+            }
+        }
+        if stretch { flexible += 1 }
+        remaining -= height
+        if lines.len() > 0 { remaining -= gap }
+        lines.push(Line { items, height, stretch, free })
+    }
+    // Auto cross sizes share leftover space even when every line lacks an intrinsic size.
+    let share = if flexible > 0 { remaining.max(0.0) / flexible.to_f32() } else { 0.0f32 }
+    let y = b.y
+    for line in lines {
+        let h = if line.stretch { line.height + share } else { line.height }
+        let (lead, extra) = spacing(f.justify, line.free, line.items.len().to_f32())
+        let x = b.x + lead
+        for m in line.items {
+            let cross = cross_size(m, b.h, h)
+            let offset = match m.align {
+                .Start | .Stretch => 0.0f32, .Center => (h - cross) * 0.5, .End => h - cross
+            }
+            boxes[m.id] = oriented(rect(x, y + offset, m.main, cross), swap)
+            x += m.main + gap + extra
+        }
+        y += h + gap
+    }
+}
+
+test "wrapped stretch, space-around and nested absolute placement" {
+    let t = Tree { nodes: [
+        Node { layout: .Flex(Flex { wrap: true, justify: .SpaceAround }), children: [1, 2, 3] },
+        Node { style: Style { w: .Px(80.0) } }, Node { style: Style { w: .Px(80.0) } },
+        Node { style: Style { w: .Px(80.0) }, children: [4] },
+        Node { style: Style { anchor: .BottomRight, w: .Pct(25.0), h: .Px(10.0) } }
+    ] }
+    let boxes = t.solve(0, 200.0, 120.0)?
+    assert boxes[1] == rect(10.0, 0.0, 80.0, 60.0) && boxes[2].x == 110.0
+    assert boxes[3] == rect(60.0, 60.0, 80.0, 60.0) && boxes[4] == rect(120.0, 110.0, 20.0, 10.0)
+}
+
+test "absolute nine anchors, signed offsets, percent and constrained aspect" {
+    let anchors = [Anchor.TopLeft, .TopCenter, .TopRight, .CenterLeft, .Center, .CenterRight,
+        .BottomLeft, .BottomCenter, .BottomRight]
+    let t = Tree.new()
+    let root = t.add(Node {})
+    for a in anchors {
+        let k = t.add(Node { style: Style { anchor: a, x: .Px(-4.0), y: .Pct(10.0),
+            w: .Pct(50.0), max_w: 80.0, aspect_ratio: 2.0 } })
+        t.nodes[root].children.push(k)
+    }
+    let boxes = t.solve(root, 200.0, 120.0)?
+    for i in 0..9 {
+        assert boxes[i + 1] == rect((i % 3).to_f32() * 60.0 - 4.0, (i / 3).to_f32() * 40.0 + 12.0, 80.0, 40.0)
+    }
+}
+test "flex growth and shrink redistribute around constraints, padding and overrides" {
+    let f = Flex { gap: 10.0, padding: Insets { left: 10.0, right: 10.0, bottom: 8.0 }, align: .Center }
+    let t = Tree { nodes: [
+        Node { layout: .Flex(f), children: [1, 2] },
+        Node { style: Style { basis: .Px(100.0), grow: 1.0, min_w: 90.0, max_w: 120.0, h: .Px(40.0) } },
+        Node { style: Style { w: .Px(100.0), grow: 1.0, align_self: .Some(.End), aspect_ratio: 2.0 } }
+    ] }
+    let big = t.solve(0, 330.0, 108.0)?
+    assert big[1] == rect(10.0, 30.0, 120.0, 40.0) && big[2] == rect(140.0, 10.0, 180.0, 90.0)
+    let small = t.solve(0, 180.0, 108.0)?
+    assert small[1].w == 90.0 && small[2].w == 60.0
+    t.nodes[0].layout = .Flex(Flex { direction: .Column, justify: .SpaceBetween })
+    t.nodes[1].style = Style { h: .Px(20.0) }
+    t.nodes[2].style = Style { h: .Px(40.0), w: .Px(50.0), align_self: .Some(.Center) }
+    let col = t.solve(0, 100.0, 160.0)?
+    assert col[1].w == 100.0 && col[2] == rect(25.0, 120.0, 50.0, 40.0)
+}
+test "line wrapping, gap and justification stay local to each row" {
+    let s = Style { w: .Px(60.0), h: .Px(20.0) }
+    let t = Tree { nodes: [
+        Node { layout: .Flex(Flex { gap: 10.0, wrap: true, justify: .SpaceEvenly }), children: [1, 2, 3] },
+        Node { style: s.clone() }, Node { style: s.clone() }, Node { style: s }
+    ] }
+    let boxes = t.solve(0, 160.0, 100.0)?
+    assert boxes[1].x == 10.0 && boxes[2].x == 90.0 && boxes[3] == rect(50.0, 30.0, 60.0, 20.0)
+}
+test "2x2 and 3x3 grids, auto rows and eight panels around a spanning box" {
+    for n in [2u64, 3u64] {
+        let tracks = Vec.filled(n, Length.Fr(1.0))
+        let t = Tree.new()
+        let root = t.add(Node { layout: .Grid(Grid { columns: tracks.clone(), rows: tracks }) })
+        for _ in 0..n * n {
+            let k = t.add(Node {})
+            t.nodes[root].children.push(k)
+        }
+        let boxes = t.solve(root, 600.0, 360.0)?
+        assert boxes[1].w == 600.0 / n.to_f32() && boxes[n * n].y == 360.0 - 360.0 / n.to_f32()
+    }
+    let g = Grid { columns: [.Px(100.0), .Pct(25.0), .Fr(1.0), .Auto], row_gap: 5.0, col_gap: 4.0 }
+    let t = Tree.new()
+    let root = t.add(Node { layout: .Grid(g) })
+    for i in 0..8 {
+        let span = if i == 0 { 2u64 } else { 1u64 }
+        let k = t.add(Node { style: Style { col_span: span, row_span: span } })
+        t.nodes[root].children.push(k)
+    }
+    let boxes = t.solve(root, 400.0, 310.0)?
+    assert boxes[1] == rect(0.0, 0.0, 204.0, 205.0)
+    assert boxes[4] == rect(208.0, 105.0, 94.0, 100.0) && boxes[8].y == 210.0
+}
+test "invalid arenas and hostile dimensions fail closed" {
+    let t = Tree { nodes: [Node { children: [0] }] }
+    assert (try t.solve(0, 10.0, 10.0)) is .Err(.RepeatedNode)
+    assert (try t.solve(1, 10.0, 10.0)) is .Err(.InvalidNode)
+    assert (try t.solve(0, std.f32.NAN, 10.0)) is .Err(.InvalidViewport)
+    assert (try t.solve(0, 1.0, -1.0)) is .Err(.InvalidViewport)
+    t.nodes[0].children = []
+    for i in 1..32 { let _ = t.add(Node { children: [i - 1] }) }
+    assert t.solve(31, 10.0, 10.0)?.len() == 32
+    let _ = t.add(Node { children: [31] })
+    assert (try t.solve(32, 10.0, 10.0)) is .Err(.TooDeep)
+    t.nodes[1].layout = .Grid(Grid {})
+    t.nodes[0].style.col_span = std.u64.MAX
+    assert (try t.solve(1, 1.0, 1.0)) is .Err(.GridLimit)
+}

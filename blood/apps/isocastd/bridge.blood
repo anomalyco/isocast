@@ -1,0 +1,89 @@
+namespace isocastd
+
+// All inter-thread messages are plain values. The worker owns native leases;
+// each reader returns a token after copying into its own allocation domain.
+priv struct Demand {
+    running: bool = false, record: bool = false, paused: bool = false, broadcast: bool = false,
+    live: bool = false, covered: bool = false, debug: bool = false, epoch: u64 = 1,
+    take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, scene: u64 = 0,
+    idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Sample {
+    token: frame.Token, len: u64, pts: i64, epoch: u64, key: bool, config: bool, audio: bool, output: u64,
+}
+
+@derive(Copy)
+priv enum Write {
+    Begin { take: u64, delay: u32 }, Data(Sample), IsoEnded, End { split: bool, frames: u64, iso_frames: u64 },
+}
+
+@derive(std.Json)
+priv struct Metrics {
+    media_start_p50_us: u64 = 0, media_start_p99_us: u64 = 0, media_start_max_us: u64 = 0, media_start_max_slot: u64 = 0,
+    fence_p99_us: u64 = 0, fence_max_us: u64 = 0, fence_max_slot: u64 = 0,
+    vt_flush_p99_us: u64 = 0, vt_flush_max_us: u64 = 0, vt_flush_max_slot: u64 = 0,
+    warmup_us: u64 = 0, rt_policy_default: u64 = 0, max_late_slot: u64 = 0,
+    sleep_late_p99_us: u64 = 0, sleep_late_max_us: u64 = 0, sleep_late_max_slot: u64 = 0,
+    sleep_p99_us: u64 = 0, sleep_max_us: u64 = 0, sleep_max_slot: u64 = 0,
+    render_p99_us: u64 = 0, render_max_us: u64 = 0, render_max_slot: u64 = 0,
+    vt_submit_p99_us: u64 = 0, vt_submit_max_us: u64 = 0, vt_submit_max_slot: u64 = 0,
+    audio_p99_us: u64 = 0, audio_max_us: u64 = 0, audio_max_slot: u64 = 0,
+    writer_send_p99_us: u64 = 0, writer_send_max_us: u64 = 0, writer_send_max_slot: u64 = 0,
+    drain_p99_us: u64 = 0, drain_max_us: u64 = 0, drain_max_slot: u64 = 0,
+    sessions: u64 = 0, frames: u64 = 0, buffers: u64 = 0, gpu_p50_ns: u64 = 0, gpu_p99_ns: u64 = 0,
+    late_p50_us: u64 = 0, late_p99_us: u64 = 0, max_late_us: u64 = 0, realtime: bool = false,
+    archive: bool = false, pso_ns: u64 = 0, shed: u64 = 0, priming: u32 = 0,
+}
+
+priv enum Notice {
+    PausedAt { slot: u64, file_slot: u64, paused: bool },
+    Committed { take: u64, samples: u64 },
+    Started { origin: i64 }, Ready, Progress { frames: u64, iso: u64 }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
+    Finished { split: bool, frames: u64, iso: u64, failed: bool }, Stats(Metrics), Failed,
+}
+
+priv struct Deadline {
+    slot: i64, due: i64, late: u64, slept: bool, wait_us: u64, rt: bool, reset: bool, state: Demand,
+}
+
+priv struct Bridge {
+    slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
+    desired: std.sync.Mutex<Demand>,
+    disk: std.sync.Channel<Write>, wire: std.sync.Channel<Sample>, notes: std.sync.Channel<Notice>,
+    written: frame.TokenRing, sent: frame.TokenRing, wake: reactor.Waker,
+    halt: Atomic<bool>, done: Atomic<bool>,
+}
+
+priv fn bridge(wake: reactor.Waker) -> Bridge fails { Fault } {
+    let written = frame.TokenRing.new(512) ?? fail fault("writer ring")
+    let sent = frame.TokenRing.new(512) ?? fail fault("network ring")
+    Bridge { slots: std.sync.Channel.new<Deadline>(256), ready: std.sync.Channel.new<u32>(1),
+        desired: std.sync.Mutex.new(Demand {}), disk: std.sync.Channel.new<Write>(96),
+        wire: std.sync.Channel.new<Sample>(48), notes: std.sync.Channel.new<Notice>(128),
+        written, sent, wake, halt: Atomic.new(false), done: Atomic.new(false) }
+}
+
+priv fn release_bridge(move b: Bridge) {
+    let Bridge { desired, disk, wire, notes, slots, ready, .. } = move b
+    std.sync.Channel.release(move slots)
+    std.sync.Channel.release(move ready)
+    let _ = std.sync.Mutex.into_inner(move desired)
+    std.sync.Channel.release(move disk)
+    std.sync.Channel.release(move wire)
+    std.sync.Channel.release(move notes)
+}
+
+priv fn notice(b: Bridge, message: Notice) needs { reactor.Reactor } {
+    if b.notes.try_send(message.clone()) is .Err(_) { b.halt.store(true, .Release) }
+    reactor.Reactor.signal(b.wake) ?? ()
+}
+
+priv fn copy_packet(p: Sample) -> Vec<u8> needs { codec.vt.Sys, codec.audiotoolbox.Sys } {
+    let data = Vec.zeroed_u8(p.len)
+    let n = if p.audio { codec.audiotoolbox.read_packet(p.token, mut data) }
+            else { codec.vt.read_packet(p.token, mut data) }
+    if n != p.len { return [] }
+    data
+}
