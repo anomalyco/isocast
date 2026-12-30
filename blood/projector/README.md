@@ -1,7 +1,7 @@
 # isocast-projector (Blood)
 
 Standalone macOS live-preview, projector, and multiview binary for Isocast,
-written in Blood `v0.0.21` with a minimal Objective-C/C `AppKit` + `CALayer` +
+written in Blood `v0.0.28` with a minimal Objective-C/C `AppKit` + `CALayer` +
 Mach `IOSurface` shim.
 
 It creates **no `MTLDevice` and no `CAMetalLayer`**, presenting `isocastd`'s
@@ -36,15 +36,15 @@ M5 Ultra).
   + `CALayer` tree, `kqueue` + single main-queue `dispatch_source`, and
   `CATransaction` commit tracking.
 
-## Build & test (macOS arm64, Blood v0.0.21)
+## Build & test (macOS arm64, Blood v0.0.28)
 
 ```sh
 cd blood/projector
-MACOSX_DEPLOYMENT_TARGET=14.0 blood load .
+MACOSX_DEPLOYMENT_TARGET=14.4 blood load .
 blood lint --dead --entry projector.main
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.0 blood test --engine native .
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 blood test --engine native .
 mkdir -p out
-MACOSX_DEPLOYMENT_TARGET=14.0 blood build --release --opt 3 --lto full projector.main -o out/isocast-projector
+MACOSX_DEPLOYMENT_TARGET=14.4 blood build --release --opt 3 --lto full projector.main -o out/isocast-projector
 strip out/isocast-projector
 codesign --force --sign - out/isocast-projector
 ```
@@ -116,11 +116,8 @@ Controls:
   previous ring displayed, immediately release any frames from the withdrawn
   generation, and wait for the successor `ring` (reconnecting if none arrives
   within 2 s).
-- **Signing note:** the ObjC/C shim uses only public macOS 14+ APIs. Blood
-  `v0.0.21`'s own runtime still imports `___ulock_wait`, `___ulock_wake`, and
-  `_sched_yield` in `nm -u` (even without `std.sync.Mutex` or `PoolTasks`),
-  which is fine for Developer ID notarization but blocks Mac App Store
-  submission until Blood replaces `__ulock_*`.
+- **Deployment target:** Blood `v0.0.28` uses the public macOS 14.4
+  `os_sync_wait_on_address` API in place of the private `__ulock_*` calls.
 
 ## Drop-in `isocast-rune` integration hook
 

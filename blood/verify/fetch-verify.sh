@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Stage upstream Blood pkg/verify (v0.0.21, MIT, ~430 KB, non-test files only)
+# Stage upstream Blood pkg/verify (v0.0.28, MIT, non-test files only)
 # into ./pkg/verify and verify every file against pkg-verify.sha256.
 #
 # Usage:
 #   ./fetch-verify.sh                  # download from GitHub at pinned commit
-#   ./fetch-verify.sh --from /path/to/blood   # copy from a local v0.0.21 checkout
+#   ./fetch-verify.sh --from /path/to/blood   # copy from a local v0.0.28 checkout
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-REV="37743b769c9addf5c6ed0357caede6d6e8979992" # tag v0.0.21
+REV="c3b7430d145ebedb7248e0b92a86780d14c8c211" # tag v0.0.28
 DEST="$ROOT/pkg/verify"
 SUMS="$ROOT/pkg-verify.sha256"
 FROM=""
@@ -30,7 +30,7 @@ check_sums() {
 }
 
 if [ -d "$DEST" ] && check_sums "$DEST" 2>/dev/null; then
-  echo "pkg/verify already staged and verified (v0.0.21 $REV)"
+  echo "pkg/verify already staged and verified (v0.0.28 $REV)"
   exit 0
 fi
 
@@ -39,6 +39,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 while read -r _hash file; do
   [ -n "$file" ] || continue
+  mkdir -p "$TMP/$(dirname "$file")"
   if [ -n "$FROM" ]; then
     if [ "$file" = "LICENSE" ]; then
       cp "$FROM/LICENSE" "$TMP/$file"
@@ -59,4 +60,4 @@ check_sums "$TMP"
 mkdir -p "$ROOT/pkg"
 rm -rf "$DEST"
 mv "$TMP" "$DEST"
-echo "staged and verified pkg/verify (v0.0.21 $REV)"
+echo "staged and verified pkg/verify (v0.0.28 $REV)"

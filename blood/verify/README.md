@@ -1,6 +1,6 @@
 # Isocast Formal Verification Suite (`blood/verify`)
 
-Standalone, optional [Blood](https://github.com/anomalyco/blood) `v0.0.21`
+Standalone, optional [Blood](https://github.com/anomalyco/blood) `v0.0.28`
 model-checking and deterministic fault-simulation suite for Isocast's core
 state machines. It uses `pkg/verify` (exhaustive BFS safety, SCC fair liveness,
 and `verify.breaks` mutation gates) plus `std.sim` (`SimFs`,
@@ -12,18 +12,18 @@ Isocast binaries. All library modules declare `caps: []`.
 
 ## Run
 
-Requires `blood` `0.0.21` (with its sibling `std-store`) and Clang 16+.
+Requires `blood` `0.0.28` (with its sibling `std-store`) and Clang 16+.
 
 ```sh
 cd blood/verify
-./fetch-verify.sh                                        # stages pkg/verify (~430 KB, SHA-256 pinned)
+./fetch-verify.sh                                        # stages pkg/verify (~361 KB, SHA-256 pinned)
 blood check models
 blood lint models
 blood test --engine native --release --show-output models
 ```
 
-To stage `pkg/verify` offline from a local `anomalyco/blood` `v0.0.21`
-(`37743b769c9addf5c6ed0357caede6d6e8979992`) checkout:
+To stage `pkg/verify` offline from a local `anomalyco/blood` `v0.0.28`
+(`c3b7430d145ebedb7248e0b92a86780d14c8c211`) checkout:
 
 ```sh
 ./fetch-verify.sh --from /path/to/blood
@@ -38,13 +38,12 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release --show-output mode
 
 ### Why `fetch-verify.sh` instead of `blood pkg`
 
-`blood` `0.0.21` bundles `std.sim` in `std-store` but does not bundle
-`pkg/verify`. Using `Dep { name: "verify", source: .Blood }` requires running
-`blood pkg lock`, which rejects the global `--db` flag and creates a bare
-partial clone of the full compiler repository. `fetch-verify.sh` downloads only
-the 19 non-test `pkg/verify/*.blood` files plus `LICENSE` (430,813 bytes total,
-MIT) at commit `37743b769c9addf5c6ed0357caede6d6e8979992` into the gitignored
+Blood `0.0.28` bundles `std.sim` in `std-store` but does not bundle
+`pkg/verify`. The fetch script stages only the 18 non-test Blood sources
+(including `internal/lib.blood`) plus `LICENSE` (361,095 bytes total, MIT)
+at commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` into the gitignored
 `pkg/verify/` folder and verifies every file against `pkg-verify.sha256`.
+It works offline with `--from` and uses the same manifest as the Windows build.
 
 ## Models (against `main` `57417df8`)
 
@@ -89,19 +88,8 @@ violation) and the fixed design (asserted `Proof.Proved`, never `Bounded`).
    on a shared hub in the same tick as `StartStream` can carry `ts == vod_from`
    with `want_vod == false`; `NotReady` prevents latching `EncodeFailed`.
 
-## Blood `0.0.21` Notes
+## Test capabilities
 
-- `blood --db DIR` is rejected by `guide` and `pkg` (neither opens a store),
-  even though `blood --help` lists `--db` under global flags.
-- Providing a user `layer` with `needs { std.sys.Fs }` (such as
-  `std.sim.CutSweepTarget`) requires `.Fs` in `test_caps` even when wired
-  exclusively to in-memory `std.sys.SimFs` (including nested `provide`). Direct
-  `provide { SimDisk, SimFs }` and `SimNet` do not require `.Fs` or `.Net`.
-- A generic parameter bounded by `std.Copy` still triggers `convention_mismatch`
-  when passed to a `move` parameter (`verify.spec`); bound `std.Clone` and pass
-  `m.clone()` instead.
-- `Space.get_cloned` required explicit `<S, A, C>` type arguments on a value
-  returned from a generic helper.
-- `lint[assertless_test]` did not recognize a cross-file helper declaring
-  `needs { std.test.Asserts }` (while accepting the same helper in the same
-  file).
+The models declare `caps: []`. Tests use `.Clock` and `.Stdio` for timings
+and verdicts, and `.Fs` for `CutSweepTarget` layers backed by `std.sys.SimFs`.
+Filesystem and network fault simulations run in memory.

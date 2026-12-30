@@ -1,4 +1,4 @@
-# `blood/plugins/gain-wasm` — Flat-WASM Audio Filter Spike (Blood v0.0.21)
+# `blood/plugins/gain-wasm` — Flat-WASM Audio Filter Spike (Blood v0.0.28)
 
 Experimental `wasm32-unknown-unknown --emit cdylib` audio filter (`caps: []`,
 zero host imports, zero heap allocations in `process`):
@@ -17,9 +17,10 @@ spike targets a flat core-WASM C ABI (`configure`, `process(ptr, len)`,
 with caller-owned `state_floats()` storage) and does not replace `wit/plugin.wit`
 without a host adapter in `isocast-wasm`.
 
-Because Blood `v0.0.21` has no mutable module-level `static`, `state.c` holds a
-single 128-byte zero-initialized BSS slot (`float[32]`) for the 2-arg
-`process(ptr, len)` export (avoiding `std.hot` runtime overhead).
+`state.c` holds a single 128-byte zero-initialized BSS slot (`float[32]`)
+for the 2-arg `process(ptr, len)` export, avoiding `std.hot` runtime overhead.
+If an export traps, discard the instance and create a new one before processing
+more audio.
 
 ## Build
 
@@ -27,6 +28,6 @@ single 128-byte zero-initialized BSS slot (`float[32]`) for the 2-arg
 BLOOD=blood ./blood/plugins/gain-wasm/build.sh
 ```
 
-Blood `v0.0.21` enforces ThinLTO for WebAssembly release builds (`--lto full`
-is rejected) and already exports `memory` without adding `--export-memory` to
-`common.ld_flags` (which would break native `blood test --engine native`).
+Blood `v0.0.28` defaults to ThinLTO for WebAssembly release builds and
+also supports `--lto full`. It exports `memory` without `--export-memory`
+in `common.ld_flags` (which would break native `blood test --engine native`).

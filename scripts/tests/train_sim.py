@@ -6,7 +6,7 @@ from pathlib import Path
 
 cases = ("resume", "single", "guards", "ff", "stale", "bisect", "two", "orphan")
 cases += ("post-push", "later-publication", "closing", "verdicts")
-cases += ("no-verdict", "evidence", "definition", "hosted", "main")
+cases += ("no-verdict", "evidence", "definition", "blood", "hosted", "main")
 if not sys.argv[1:]:
     for case in cases:
         subprocess.run([sys.executable, __file__, case], check=True)
@@ -151,6 +151,8 @@ import gate
 sim, top = Path(os.environ["SIM"]), Path(__file__).parents[1]
 flag = lambda name: (sim / name).exists()
 if sys.argv[1] == "send":
+    if flag("build-only"):
+        sys.exit("unexpected binary transfer")
     sys.exit(0)
 role = re.search(r"--on-host (\\w+)", sys.argv[2])[1]
 only = re.search(r"--only (\\S+)", sys.argv[2])
@@ -166,7 +168,7 @@ gate.emit(host=role, tree="0" * 40 if flag("other-tree") and role == "quiet" els
 bad = flag("red") or (flag("bad-combination") and (top / "file2").exists() and "change 1" in (top / "shared").read_text())
 ok = True
 for part in gate.parts()[role]:
-    if (flag("partial") and part.name == "e2e") or (only and part.name not in only[1]):
+    if (flag("partial") and part.name == "e2e") or (only and part.name not in only[1].split(",")):
         continue
     good = not (bad and part.name == "test")
     extra = {} if good else dict(failure="test fixture ... FAILED", tail="output")
@@ -198,18 +200,20 @@ git("push", "-q", "origin", "main", cwd=pub)
 write("old", "main")
 main = commit("main changed old")
 git("switch", "-qc", "state-notes")
-write("docs/notes", "notes")
+write("docs/STATE.md" if mode == "blood" else "docs/notes", "notes")
 notes = commit("notes")
 prs = {}
 for i in range(1, 11):
     n = str(i)
     git("switch", "-qc", "agent/p" + n, base if n == "4" else main)
-    write(
-        "shared"
-        if n in ("1", "5")
-        else ("old" if n == "4" else ("docs/file" if n in ("9", "10") else "file") + n),
-        "change " + n,
-    )
+    path = "shared" if n in ("1", "5") else ("old" if n == "4" else ("docs/file" if n in ("9", "10") else "file") + n)
+    if mode == "blood":
+        path = {"1": "blood/.blood-version", "2": "blood/toolchain.sha256", "3": "scripts/b",
+                "4": "scripts/blood-toolchain.sh", "5": "crates/isocast-protocol/src/lib.rs",
+                "6": "docs/scene-design.md", "7": "docs/openrpc.json", "8": "Cargo.toml",
+                "9": "crates/isocast-engine/src/time.rs", "10": "blood/sdk/main.blood"}[n]
+        (priv / path).parent.mkdir(parents=True, exist_ok=True)
+    write(path, "change " + n)
     tip = commit("change " + n)
     tree = git("rev-parse", "HEAD^{tree}")
     sha = git(
@@ -332,6 +336,49 @@ elif mode == "definition":
     go(["10", "--allow-workflow-changes"], "allowed", 0)
     assert closed(10) and gates() == 1
     print("PASS: a PR that changes what tests, merges or publishes it needs --allow-workflow-changes")
+elif mode == "blood":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(scripts))
+    import gate
+
+    full = gate.names()
+    rust = [part for part in full if part != "blood"]
+    small = ["scripts", "blood"]
+    assert len(rust) == 11 and len(full) == 12
+    assert gate.required_names(priv, "missing-base", tree="agent/p10") == full
+    for n in range(1, 9):
+        assert gate.required_names(priv, tree=f"agent/p{n}") == full, n
+    assert gate.required_names(priv, tree="agent/p9") == rust
+    assert gate.required_names(priv, tree="agent/p10") == small
+    mixed = git("merge-tree", "--write-tree", "agent/p9", "agent/p10")
+    assert gate.required_names(priv, tree=mixed) == full
+
+    def proof(ref):
+        tree = git("rev-parse", ref + "^{tree}")
+        return json.loads((ci / "gate" / f"{tree}.json").read_text())
+
+    cmd("scripts/gate.sh", "agent/p9")
+    assert proof("agent/p9")["required"] == rust
+    cmd("scripts/gate.sh", "agent/p7")
+    assert proof("agent/p7")["required"] == full
+    (root / "build-only").touch()
+    env["ISOCAST_GATE_QUIET"] = " "  # no quiet host even available to resolve
+    cmd("scripts/gate.sh", "agent/p10")
+    ev = proof("agent/p10")
+    assert ev["base"] == main and ev["required"] == small and set(ev["hosts"]) == {"build"}
+    assert gate.evidence_problem(ev, ev["tree"], small) is None
+    assert gate.evidence_problem(ev, ev["tree"], rust)
+    assert gate.evidence_problem(ev, ev["tree"], full)
+    assert gate.evidence_problem(dict(ev, parts=ev["parts"][:1]), ev["tree"], small)
+    assert gate.evidence_problem(dict(ev, required=rust), ev["tree"], small)
+    assert gate.evidence_problem(dict(ev, hosts=dict(ev["hosts"], quiet={"tree": ev["tree"]})), ev["tree"], small)
+    wrong = [dict(p, role="quiet") for p in ev["parts"]]
+    assert gate.evidence_problem(dict(ev, parts=wrong), ev["tree"], small)
+    row = next(r for r in json.loads(cmd("scripts/prs.sh", "--json")) if r["number"] == 10)
+    assert row["gate"] == "green", row
+    go(["10", "--notes", notes], "blood-and-state", 0)
+    assert proof("main")["required"] == small and closed(10)
+    print("PASS: Blood + STATE uses only the build host; Rust needs 11 parts, shared inputs and gate changes all 12")
 elif mode == "hosted":
     before = git("show-ref", cwd=root / "origin")
     for args, why in ((["--lane", "full"], "is reserved"), (["--lane", "windows"], "is reserved"),

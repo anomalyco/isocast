@@ -1,4 +1,4 @@
-# `blood/chat-hud` — `isocast-chat-hud` (Blood v0.0.21)
+# `blood/chat-hud` — `isocast-chat-hud` (Blood v0.0.28)
 
 Tiny, zero-Metal, floating macOS `chat_read` + `REC` / `LIVE` / `COVER` tally
 window for Isocast, built on `blood/sdk` (`isocast_sdk`) with a minimal ARC
@@ -6,12 +6,10 @@ Objective-C `NSPanel` + CoreGraphics + `kqueue` shim (`native/`).
 
 ## Why flat 2D `NSPanel` instead of `pkg/ui`
 
-In Blood `v0.0.21` (`37743b76`), `pkg/ui` is omitted from `std-store` (280
-non-test files across `pkg/ui` and `pkg/abi`) and its macOS backend
-(`pkg/ui/mac/shell_mac.m`, `pkg/ui/mac/metal_mac.m`) unconditionally backs
-every window — including `OverlayHud` — with a `CAMetalLayer` and
-`MTLCreateSystemDefaultDevice()`, with no 2D CoreGraphics backend. Creating a
-Metal device pulls in Apple's per-process AGX baseline (measured 293.5 MiB
+The macOS `pkg/ui` backend in Blood `v0.0.28` (`pkg/ui/mac/shell_mac.m`,
+`pkg/ui/mac/metal_mac.m`) uses `CAMetalLayer` and
+`MTLCreateSystemDefaultDevice()`. Creating a Metal device pulls in Apple's
+per-process AGX baseline (measured 293.5 MiB
 `phys_footprint` for a bare 420x536 `CAMetalLayer` `NSPanel` after one clear on
 Apple Silicon, vs ~15–20 MiB here). Following `blood/projector`, `isocast-chat-hud` links only `AppKit`,
 `Foundation`, `CoreGraphics`, and `CoreFoundation` — zero `Metal`, zero

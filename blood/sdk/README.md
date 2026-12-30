@@ -1,4 +1,4 @@
-# `blood/sdk` — `isocast_sdk` (Blood v0.0.21)
+# `blood/sdk` — `isocast_sdk` (Blood v0.0.28)
 
 Reusable, `libSystem`-only Blood SDK for Isocast process plugins and local
 companion tools talking JSON-RPC 2.0 over `ISOCAST_SOCKET`. Zero external
@@ -35,15 +35,15 @@ packages, zero custom FFI, zero `std.Unsafe`, and zero polling timers.
 
 ```sh
 cd blood/sdk
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> load .
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> load .
 blood --db <store> lint .
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 \
   blood --db <store> test --engine native .
 ```
 
 ## Using from another package
 
-Blood `v0.0.21` requires local `.Path` / workspace dependencies to share an
+Blood `v0.0.28` requires local `.Path` / workspace dependencies to share an
 enclosing `workspace.blood` at their common ancestor. `blood/plugins/deck` and
 `blood/chat-hud` declare `Dep { name: "isocast_sdk", caps: [.Env, .Fs, .Net, .Random] }`
 and their `build.sh` scripts stage a temporary workspace when no

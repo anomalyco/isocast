@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build isocast-take-qa with Blood v0.0.21 (std-only, zero FFI, libSystem-only).
+# Build isocast-take-qa with Blood v0.0.28 (std-only, zero FFI, libSystem-only).
 #
 # Environment:
 #   BLOOD                     Blood binary or wrapper (default: blood)
 #   OUT_DIR                   Output directory (default: ./out)
-#   MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.0 on Darwin)
+#   MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.4 on Darwin)
 #   BLOOD_OPT                 --opt level (default: z)
 #   BLOOD_LTO                 --lto mode (default: full)
 #   BLOOD_SKIP_LOAD           Set to 1 to skip `blood load .` before build
@@ -24,7 +24,7 @@ esac
 BIN="$OUT_DIR/isocast-take-qa$EXE"
 
 if [ "$OS" = "Darwin" ]; then
-  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 fi
 
 mkdir -p "$OUT_DIR"

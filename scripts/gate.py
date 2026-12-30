@@ -13,7 +13,7 @@ the binaries built there: it waits for a low load first, and a failure on a
 host that got busy meanwhile is no verdict, never a pass. The hosts are in
 scripts/gate-hosts.json (ISOCAST_GATE_BUILD, ISOCAST_GATE_QUIET override it).
 
-A green run of every part writes $ISOCAST_CI_DIR/gate/<tree>.json: the tree's
+A green run of the required parts writes $ISOCAST_CI_DIR/gate/<tree>.json: the tree's
 hash as each host computed it from the files it tested, the parts, hosts and
 times. merge-pr.sh lands nothing without it, and reuses it for the same tree.
 A test part that fails is run once more; a pass then is recorded with the first
@@ -28,6 +28,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -63,6 +64,7 @@ MAY_SKIP = re.compile(r"(win|linux)_.*|oracle_governor")
 DEFINITION = (
     ".github", ":(glob)**/.gitattributes",
     "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh",
+    "scripts/b", "scripts/blood-toolchain.sh", "blood/.blood-version", "blood/toolchain.sha256",
     "scripts/merge-pr.sh", "scripts/pr_flow.py", "scripts/publish-snapshot.sh",
     "scripts/ci.sh", "scripts/pr.sh", "scripts/prs.sh",
     "scripts/windows/typecheck.sh", "scripts/linux/typecheck.sh", "scripts/stand-in-cc.py",
@@ -76,6 +78,27 @@ DEFINITION = (
     "scripts/windows/winsparkle.ps1", "scripts/windows/stage-dxc.ps1",
     "scripts/package-linux.sh", "scripts/package-deb.sh", "scripts/package-rpm.sh",
 )
+
+
+# Files read by blood/mcp/gen_openrpc.py outside blood/. Staging packages
+# writes into the source directory, so run the entire build on a scratch copy.
+BLOOD_INPUTS = (
+    "docs/openrpc.json", "docs/scene-design.md", "Cargo.toml",
+    "crates/isocast-cli/src/mcp.rs", "crates/isocast-cli/src/mcp/compact.rs",
+)
+BLOOD_GATE = """set -euo pipefail
+mkdir "$OUT/blood-src"
+tar -cf - blood scripts/b scripts/blood-toolchain.sh """ + shlex.join(BLOOD_INPUTS) + """ | tar -xf - -C "$OUT/blood-src"
+cd "$OUT/blood-src"
+version=$(<blood/.blood-version)
+toolchain="${ISOCAST_BLOOD_TOOLCHAIN_DIR:-$HOME/isocast-builds/.toolchain/blood-$version}"
+BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$toolchain" --print-bin)
+export BLOOD_BIN BLOOD="$PWD/scripts/b" PYTHON="$PY"
+export BLOOD_STORE_ROOT="$HOME/isocast-builds/.blood-gate" BLOOD_LANE=gate
+export BLOOD_CACHE_DIR="$BLOOD_STORE_ROOT/$BLOOD_LANE/cache"
+export BLOOD_SRC="${ISOCAST_BLOOD_SRC:-${BLOOD_SRC:-}}"
+blood/build-all.sh --check --test --with-verify --out "$OUT/blood-bin"
+"""
 
 
 class Part:
@@ -103,6 +126,7 @@ def parts():
         Part("windows", "scripts", "scripts/windows/typecheck.sh", what="types and lints of the Windows code"),
         Part("linux", "scripts", "scripts/linux/typecheck.sh", what="types and lints of the Linux app"),
         Part("test", "dev", "cargo test --locked --workspace", retry=True, what="every crate's tests"),
+        Part("blood", "blood", BLOOD_GATE, what="Blood companions, MCP index and formal models"),
     ]
     e2e = "$PY scripts/e2e.py --hosted --daemon $TARGET/release/isocastd --work $OUT/e2e"
     quiet = [
@@ -120,6 +144,30 @@ def names():
     return [p.name for role in parts().values() for p in role]
 
 
+def required_names(root, base="main", *, tree="HEAD"):
+    """Compare the actual candidate tree, including both sides of renames.
+    Unknown bases and changes to the gate itself always need every part."""
+    diff = ["git", "diff", "--no-renames"]
+    if not base or subprocess.run([*diff, "--quiet", base, tree, "--", *DEFINITION],
+                                  cwd=root, capture_output=True).returncode:
+        return names()
+    result = subprocess.run([*diff, "--name-only", "-z", base, tree, "--"], cwd=root, capture_output=True)
+    if result.returncode:
+        return names()
+    paths = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    if paths.intersection(BLOOD_INPUTS) or any(p.startswith("crates/isocast-protocol/") for p in paths):
+        return names()
+    blood = {p for p in paths if p.startswith("blood/")}
+    if not blood:
+        return [name for name in names() if name != "blood"]
+    # merge-pr.sh --notes adds STATE.md; it is export-ignored and no reference doc reads it.
+    return ["scripts", "blood"] if paths - blood <= {"docs/STATE.md"} else names()
+
+
+def required_roles(wanted):
+    return {role for role, group in parts().items() if any(p.name in wanted for p in group)}
+
+
 # ------------------------------------------------------------- evidence ----
 
 def evidence_path(tree):
@@ -133,9 +181,19 @@ def evidence_problem(evidence, tree, wanted):
     if evidence.get("tree") != tree:
         return f"it is for tree {str(evidence.get('tree'))[:12]}"
     hosts = evidence.get("hosts") or {}
-    if set(hosts) != {"build", "quiet"} or any(h.get("tree") != tree for h in hosts.values()):
+    if not isinstance(hosts, dict) or set(hosts) != required_roles(wanted):
+        return "it was run on the wrong host roles"
+    if any(not isinstance(h, dict) or h.get("tree") != tree for h in hosts.values()):
         return "a host tested other files"
+    required = evidence.get("required", wanted)  # older Rust evidence only recorded the parts run
+    if not isinstance(required, list) or not all(isinstance(n, str) for n in required) or sorted(required) != sorted(wanted):
+        return "it was for different required parts"
     done = evidence.get("parts") or []
+    roles = {p.name: role for role, group in parts().items() for p in group}
+    if not isinstance(done, list) or any(not isinstance(p, dict) or not isinstance(p.get("name"), str) for p in done):
+        return "invalid gate parts"
+    if any(p.get("role") != roles.get(p["name"]) for p in done):
+        return "a part ran on the wrong host role"
     if evidence.get("partial") or sorted(p.get("name", "") for p in done) != sorted(wanted):
         missing = sorted(set(wanted) - {p.get("name") for p in done})
         return f"it is partial (missing: {', '.join(missing) or 'nothing, but it ran other parts'})"
@@ -426,10 +484,11 @@ def stop(signum, _frame):
 
 
 class Run:
-    """One gate run of the checkout at ROOT: both hosts, and what they said."""
+    """One gate run of the checkout at ROOT: the required hosts and what they said."""
 
-    def __init__(self, root, tree, only):
-        self.root, self.tree, self.only = root, tree, only
+    def __init__(self, root, tree, wanted, base, partial):
+        self.root, self.tree, self.wanted = root, tree, wanted
+        self.base, self.partial = base, partial
         self.said, self.parts, self.trouble = {}, [], []
         self.logs = os.path.join(CI_DIR, "gate", tree)
         self.lock = threading.Lock()
@@ -454,12 +513,19 @@ class Run:
 
     def on(self, role, **env):
         """Run ROLE's parts there, following what it says."""
-        only = f" --only {','.join(self.only)}" if self.only else ""
+        # remote-build.sh forwards only its own settings. These optional paths
+        # name files on the build host, never on the coordinating machine.
+        command = "$(ls /opt/homebrew/bin/python3 2>/dev/null || echo python3) -B scripts/gate.py"
+        if role == "build" and "blood" in self.wanted:
+            for key in ("ISOCAST_BLOOD_TOOLCHAIN_DIR", "ISOCAST_BLOOD_SRC", "BLOOD_BIN", "BLOOD_SRC"):
+                if os.environ.get(key):
+                    command = f"{key}={shlex.quote(os.environ[key])} " + command
+        command += f" --on-host {role} --only {','.join(self.wanted)}"
         try:
             with self.lock:
                 if STOPPING.is_set() or (role == "quiet" and self.red):
                     return
-                p = self.remote(role, "run", f"$(ls /opt/homebrew/bin/python3 2>/dev/null || echo python3) -B scripts/gate.py --on-host {role}{only}", **env)
+                p = self.remote(role, "run", command, **env)
                 if p is None:
                     return
                 if role == "quiet":
@@ -554,12 +620,11 @@ class Run:
         self.on("quiet", ISOCAST_BUILD_QUEUE="0", ISOCAST_BUILD_MIN_FREE_GB="8")
 
     def go(self):
-        self.host = {role: hosts(role)[0] for role in ("build", "quiet")}
+        self.host = {role: hosts(role)[0] for role in required_roles(self.wanted)}
         os.makedirs(self.logs, exist_ok=True)
-        wanted = {role: [p for p in ps if not self.only or p.name in self.only] for role, ps in parts().items()}
         started = time.time()
         threads = [threading.Thread(target=self.on, args=("build",))]
-        if wanted["quiet"]:
+        if "quiet" in self.host:
             threads.append(threading.Thread(target=self.quiet))
         for t in threads:
             t.start()
@@ -580,7 +645,7 @@ class Run:
         for p in red:
             log(f"RED {p['name']}: {p['failure']} (whole output: {self.logs}/{p['role']}.log)")
         evidence = dict(
-            version=1, tree=self.tree, partial=bool(self.only),
+            version=1, tree=self.tree, base=self.base, required=self.wanted, partial=self.partial,
             finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), seconds=round(time.time() - started),
             hosts={role: dict(name=self.host[role], tree=s.get("tree"), rustc=s.get("rustc")) for role, s in self.said.items()},
             parts=self.parts)
@@ -673,9 +738,10 @@ def gate(root, only):
     if git("status", "--porcelain", cwd=root):
         raise NoVerdict(f"{root} has uncommitted changes; commit them")
     tree = git("rev-parse", "HEAD^{tree}", cwd=root)
-    wanted = names()
+    base = git("rev-parse", "--verify", "--quiet", "main^{commit}", cwd=root, check=False) or None
     if set(only) & {p.name for p in parts()["quiet"]}:
         only = sorted({*only, "build", "references"})  # the binaries they test
+    wanted = only or required_names(root, base, tree=tree)
     if not only and green_evidence(tree, wanted):
         log(f"tree {tree[:12]} already passed ({evidence_path(tree)})")
         return GREEN
@@ -685,8 +751,8 @@ def gate(root, only):
         if not only and green_evidence(tree, wanted):  # the run we waited for
             log(f"tree {tree[:12]} already passed ({evidence_path(tree)})")
             return GREEN
-        log(f"testing tree {tree[:12]}")
-        verdict, evidence = Run(root, tree, only).go()
+        log(f"testing tree {tree[:12]}: {', '.join(wanted)}")
+        verdict, evidence = Run(root, tree, wanted, base, partial=bool(only)).go()
         if verdict == GREEN and not only:
             problem = evidence_problem(evidence, tree, wanted)
             if problem:

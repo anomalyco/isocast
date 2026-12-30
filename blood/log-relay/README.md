@@ -1,7 +1,7 @@
-# `blood/log-relay` — Standalone `isocast-log-relay` (Blood v0.0.21)
+# `blood/log-relay` — Standalone `isocast-log-relay` (Blood v0.0.28)
 
 An optional, standalone, `libSystem.B.dylib`-only drop-in replacement for
-`isocastd --native-log-relay`, written in Blood `v0.0.21` using only Blood
+`isocastd --native-log-relay`, written in Blood `v0.0.28` using only Blood
 `std` (zero external packages, zero C sources, zero frameworks, zero
 entitlements). `cargo build` does not depend on Blood or this directory.
 
@@ -53,11 +53,11 @@ entitlements). `cargo build` does not depend on Blood or this directory.
 
 ```sh
 cd blood/log-relay
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> --all-errors load .
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> --all-errors load .
 blood --db <store> lint --dead --entry isocast_log_relay.main
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 \
   blood --db <store> test --engine native .
-MACOSX_DEPLOYMENT_TARGET=14.0 blood --db <store> build \
+MACOSX_DEPLOYMENT_TARGET=14.4 blood --db <store> build \
   --release --opt z --lto full isocast_log_relay.main -o out/isocast-log-relay
 strip out/isocast-log-relay
 codesign --force --sign - out/isocast-log-relay

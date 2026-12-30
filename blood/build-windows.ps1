@@ -1,4 +1,4 @@
-# Build, check, and test the Windows-supported optional Blood v0.0.21 tracks
+# Build, check, and test the Windows-supported optional Blood v0.0.28 tracks
 # under blood/. Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 # Nothing in Cargo depends on this script.
 [CmdletBinding()]
@@ -18,7 +18,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$PinnedRev = '37743b769c9addf5c6ed0357caede6d6e8979992' # anomalyco/blood tag v0.0.21
+$PinnedRev = 'c3b7430d145ebedb7248e0b92a86780d14c8c211' # anomalyco/blood tag v0.0.28
 $BloodDir = $PSScriptRoot
 $DefaultTracks = @('sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
 $ValidNames = 'sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
@@ -77,7 +77,21 @@ function Resolve-FullPath {
 function Resolve-BloodExe {
     param([string]$Requested)
     $cand = $Requested
+    if (-not $cand -and $env:BLOOD_BIN) { $cand = $env:BLOOD_BIN }
     if (-not $cand -and $env:BLOOD) { $cand = $env:BLOOD }
+    if (-not $cand) {
+        # The release zip keeps the sealed std-store under share\blood next
+        # to bin. Leave the layout intact so blood.exe can resolve it.
+        $version = (Get-Content -LiteralPath (Join-Path $BloodDir '.blood-version') -Raw).Trim()
+        $toolchain = Join-Path (Split-Path -Parent $BloodDir) ".toolchain\blood-$version"
+        $localExe = Join-Path $toolchain 'bin\blood.exe'
+        if (Test-Path -LiteralPath $localExe -PathType Leaf) {
+            if (-not (Test-Path -LiteralPath (Join-Path $toolchain 'share\blood\std-store\sysroot.k2') -PathType Leaf)) {
+                throw "Missing sealed std-store in $toolchain"
+            }
+            $cand = $localExe
+        }
+    }
     if (-not $cand) { $cand = 'blood' }
     if ($cand.IndexOfAny([char[]]@('\', '/')) -ge 0) {
         $full = if ([IO.Path]::IsPathRooted($cand)) { [IO.Path]::GetFullPath($cand) } else { Resolve-FullPath $cand }
@@ -251,7 +265,7 @@ function Ensure-StagedPkg {
     )
     $entries = @(Read-ChecksumManifest -SumsPath $SumsPath)
     if (Test-ChecksumDir -Dir $DestDir -Entries $entries) {
-        Write-Host "  $Label already staged and verified (v0.0.21 $PinnedRev)"
+        Write-Host "  $Label already staged and verified (v0.0.28 $PinnedRev)"
         return
     }
     $parent = Split-Path -Parent $DestDir
@@ -297,7 +311,7 @@ function Ensure-StagedPkg {
             Remove-Item -LiteralPath $DestDir -Recurse -Force
         }
         Move-Item -LiteralPath $stage -Destination $DestDir
-        Write-Host "  staged and verified $Label (v0.0.21 $PinnedRev)"
+        Write-Host "  staged and verified $Label (v0.0.28 $PinnedRev)"
     } finally {
         if (Test-Path -LiteralPath $stage) {
             Remove-Item -LiteralPath $stage -Recurse -Force
@@ -352,6 +366,7 @@ $dbRoot = if ($DbDir) {
 New-Item -ItemType Directory -Force -Path $dbRoot | Out-Null
 
 $prevCc = $env:BLOOD_CC
+$prevCpu = $env:BLOOD_CPU
 $prevCache = $env:BLOOD_CACHE_DIR
 $prevPath = $env:PATH
 $prevWasmLd = $env:BLOOD_WASM_LD
@@ -404,11 +419,15 @@ function Invoke-BloodTest {
 }
 
 try {
+    if (-not $env:BLOOD_CPU) { $env:BLOOD_CPU = 'generic' }
     $verRes = Invoke-NativeCapture -Exe $bloodExe -Arguments @('--version')
     if ($verRes.ExitCode -ne 0) {
         throw "failed to run $bloodExe --version (exit $($verRes.ExitCode))"
     }
     $verLine = if ($verRes.Lines.Count -gt 0) { $verRes.Lines[0] } else { 'unknown' }
+    if (-not $verLine.StartsWith('blood 0.0.28 (#905363dd,')) {
+        throw "Expected Blood v0.0.28 (#905363dd), got $verLine"
+    }
     Write-Host "==> blood: $verLine"
     Write-Host "==> clang: $clangExe"
 
@@ -472,7 +491,7 @@ try {
                     if ($Test) {
                         Invoke-BloodTest -Db $db -ExtraArgs @('--release', 'isoflac', 'cli', 'audio_qa') -Label 'flac test'
                     }
-                    # Blood v0.0.21 has no Windows staticlib writer; emit a C-ABI DLL (+ import .lib).
+                    # Blood v0.0.28 has no Windows staticlib writer; emit a C-ABI DLL (+ import .lib).
                     $genHdr = Join-Path $stage 'isoflac.generated.h'
                     $dllOut = Join-Path $stage 'isoflac.dll'
                     Invoke-Native -Exe $bloodExe -Arguments @(
@@ -682,6 +701,7 @@ try {
     }
 } finally {
     $env:BLOOD_CC = $prevCc
+    $env:BLOOD_CPU = $prevCpu
     $env:BLOOD_CACHE_DIR = $prevCache
     $env:PATH = $prevPath
     $env:BLOOD_WASM_LD = $prevWasmLd
