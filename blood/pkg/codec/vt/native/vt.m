@@ -5,6 +5,8 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CMFormatDescriptionBridge.h>
 #include <os/lock.h>
+#include <os/os_sync_wait_on_address.h>
+#include <stdatomic.h>
 #include <pthread.h>
 
 extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t token_bits);
@@ -53,6 +55,7 @@ typedef struct {
     CMFormatDescriptionRef format;
     CFTypeRef record;
     Input inputs[INPUTS];
+    _Atomic uint32_t waiting;
     uint64_t completed[INPUTS];
     Packet *queue[SLOTS];
     unsigned inflight, head, count, first, done;
@@ -241,6 +244,10 @@ static void complete(void *ctx, void *source, OSStatus rc, VTEncodeInfoFlags fla
     s->completed[(s->first + s->done++) % INPUTS] = in->token;
     in->picture = NULL;
     --s->inflight;
+    if (atomic_load_explicit(&s->waiting, memory_order_relaxed)) {
+        atomic_store_explicit(&s->waiting, 0, memory_order_release);
+        os_sync_wake_by_address_any(&s->waiting, sizeof s->waiting, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
     os_unfair_lock_unlock(&bank_lock);
 }
 
@@ -343,6 +350,7 @@ int32_t blood_vt_open(const Settings *c, const uint8_t *mdcv, size_t mlen, const
             if (e->session || e->gen == UINT32_MAX) { pthread_mutex_unlock(&e->owner); continue; }
             Session *s = calloc(1, sizeof(*s));
             if (!s) { pthread_mutex_unlock(&e->owner); return BUSY; }
+            atomic_init(&s->waiting, 0);
             s->settings = *c;
             NSDictionary *spec = c->fallback ?
                 @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES} :
@@ -437,6 +445,29 @@ int32_t blood_vt_poll(uint64_t id, Output *out) {
     os_unfair_lock_unlock(&bank_lock);
     pthread_mutex_unlock(&e->owner);
     return result;
+}
+
+// Hold the generation owner across the wait, never the packet lock. The
+// callback cannot miss a waiter: it either published a completion already
+// or changes the value checked atomically by the kernel before sleeping.
+bool blood_vt_wait_surface(uint64_t id, uint32_t timeout_ms) {
+    Entry *e = acquire(id);
+    if (!e) return false;
+    Session *s = e->session;
+    os_unfair_lock_lock(&bank_lock);
+    if (!s->done && s->inflight && timeout_ms) {
+        atomic_store_explicit(&s->waiting, 1, memory_order_relaxed);
+        os_unfair_lock_unlock(&bank_lock);
+        os_sync_wait_on_address_with_timeout(&s->waiting, 1, sizeof s->waiting,
+            OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME,
+            (uint64_t)timeout_ms * 1000000);
+        os_unfair_lock_lock(&bank_lock);
+        atomic_store_explicit(&s->waiting, 0, memory_order_relaxed);
+    }
+    bool ready = s->done != 0;
+    os_unfair_lock_unlock(&bank_lock);
+    pthread_mutex_unlock(&e->owner);
+    return ready;
 }
 
 bool blood_vt_completed(uint64_t id, uint64_t *token) {

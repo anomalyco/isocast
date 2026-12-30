@@ -1,0 +1,655 @@
+#define _GNU_SOURCE
+#define PACKET_BANK 0x5641
+#define LEAF(name) blood_vaapi_##name
+#include "../../../frame/dmabuf/include/blood_video_queue.h"
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <va/va.h>
+#include <va/va_drm.h>
+#include <va/va_drmcommon.h>
+#include <va/va_enc_h264.h>
+#include <va/va_enc_hevc.h>
+
+/* Keep the installed libva ABI as the only declaration of each function. */
+#define VA_FUNCTIONS(X) \
+    X(Initialize) X(Terminate) X(MaxNumEntrypoints) X(QueryConfigEntrypoints) \
+    X(GetConfigAttributes) X(CreateConfig) X(DestroyConfig) X(CreateContext) X(DestroyContext) \
+    X(CreateSurfaces) X(DestroySurfaces) X(DeriveImage) X(CreateImage) X(DestroyImage) \
+    X(MaxNumImageFormats) X(QueryImageFormats) X(PutImage) X(CreateBuffer) X(DestroyBuffer) \
+    X(MapBuffer) X(UnmapBuffer) X(BeginPicture) X(RenderPicture) X(EndPicture) \
+    X(QuerySurfaceStatus) X(SyncSurface) X(SetErrorCallback) X(SetInfoCallback)
+
+static struct {
+#define DECLARE(f) __typeof__(&va##f) f;
+    VA_FUNCTIONS(DECLARE)
+#undef DECLARE
+    __typeof__(&vaGetDisplayDRM) GetDisplayDRM;
+} va;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static bool available;
+
+static void load(void) {
+    void *lib = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
+    void *drm = dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!lib || !drm) return;
+#define LOAD(f) if (!(va.f = dlsym(lib, "va" #f))) return;
+    VA_FUNCTIONS(LOAD)
+#undef LOAD
+    va.GetDisplayDRM = dlsym(drm, "vaGetDisplayDRM");
+    available = va.GetDisplayDRM != NULL;
+}
+
+enum { RING = 4, RECON = RING + 1, PARAMS = 20 };
+typedef struct {
+    VASurfaceID target;
+    VABufferID coded;
+    VABufferID buffers[PARAMS];
+    unsigned count;
+    bool external;
+    Input in;
+} Job;
+
+typedef struct {
+    int fd;
+    VADisplay display;
+    VAConfigID config;
+    VAContextID context;
+    VAProfile profile;
+    VAEntrypoint entry;
+    unsigned format, packed, frame_num, idr_id, head, ctu_log2, min_cb;
+    bool allocated, retune;
+    VASurfaceID surfaces[RING + RECON];
+    Job jobs[RING];
+} Driver;
+
+static VAProfile profile(const Settings *c) {
+    if (c->codec == HEVC) return c->format == BLOOD_DRM_P010 ? VAProfileHEVCMain10 : VAProfileHEVCMain;
+    if (c->profile == 66) return VAProfileH264ConstrainedBaseline;
+    return c->profile == 77 ? VAProfileH264Main : VAProfileH264High;
+}
+
+static uint32_t attr(Driver *d, VAConfigAttribType type) {
+    VAConfigAttrib a = { .type = type };
+    if (va.GetConfigAttributes(d->display, d->profile, d->entry, &a, 1)) return VA_ATTRIB_NOT_SUPPORTED;
+    return a.value;
+}
+
+static uint32_t rc_mode(const Settings *c) {
+    return c->mode == CQP ? VA_RC_CQP : c->mode == VBR ? VA_RC_VBR : VA_RC_CBR;
+}
+
+/* Choose the first node that can actually encode, then prefer the regular
+ * entrypoint. A device override is exclusive; do not silently switch GPUs. */
+static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h) {
+    pthread_once(&once, load);
+    if (!available) return 0;
+    const char *override = getenv("BLOOD_VAAPI_DEVICE");
+    char path[] = "/dev/dri/renderD128";
+    const VAProfile profiles[] = { VAProfileH264High, VAProfileH264Main, VAProfileH264ConstrainedBaseline,
+                                   VAProfileHEVCMain, VAProfileHEVCMain10 };
+    for (unsigned i = 0; i < (override ? 1u : 8u); ++i) {
+        path[sizeof(path)-3] = '0' + (128 + i) / 10 % 10;
+        path[sizeof(path)-2] = '0' + (128 + i) % 10;
+        int fd = open(override ? override : path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) continue;
+        VADisplay display = va.GetDisplayDRM(fd);
+        if (!display) { close(fd); continue; }
+        va.SetErrorCallback(display, NULL, NULL);
+        va.SetInfoCallback(display, NULL, NULL);
+        int major, minor;
+        if (va.Initialize(display, &major, &minor)) { va.Terminate(display); close(fd); continue; }
+        int limit = va.MaxNumEntrypoints(display);
+        VAEntrypoint *entries = limit > 0 && limit <= 4096 ? calloc(limit, sizeof(*entries)) : NULL;
+        unsigned mask = 0;
+        d->display = display;
+        for (unsigned j = 0; entries && j < sizeof(profiles)/sizeof(profiles[0]); ++j) {
+            if (c && profile(c) != profiles[j]) continue;
+            d->profile = profiles[j];
+            int n = 0;
+            if (va.QueryConfigEntrypoints(display, d->profile, entries, &n) || n < 0 || n > limit) continue;
+            for (unsigned low = 0; low < 2; ++low) {
+                d->entry = low ? VAEntrypointEncSliceLP : VAEntrypointEncSlice;
+                int k = 0;
+                while (k < n && entries[k] != d->entry) ++k;
+                if (k == n) continue;
+                d->format = j == 4 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+                uint32_t rt = attr(d, VAConfigAttribRTFormat), rc = attr(d, VAConfigAttribRateControl);
+                if (rt == VA_ATTRIB_NOT_SUPPORTED || !(rt & d->format) || rc == VA_ATTRIB_NOT_SUPPORTED ||
+                    !(rc & (c ? rc_mode(c) : VA_RC_CBR | VA_RC_VBR | VA_RC_CQP))) continue;
+                uint32_t width = attr(d, VAConfigAttribMaxPictureWidth);
+                uint32_t height = attr(d, VAConfigAttribMaxPictureHeight);
+                if (width == VA_ATTRIB_NOT_SUPPORTED) width = 0;
+                if (height == VA_ATTRIB_NOT_SUPPORTED) height = 0;
+                if (c && ((width && c->width > width) || (height && c->height > height))) continue;
+                if (width > *w) *w = width;
+                if (height > *h) *h = height;
+                mask |= j < 3 ? AVC : HEVC;
+                if (j == 4) mask |= TEN_BIT;
+                if (rc & (VA_RC_CBR | VA_RC_VBR)) mask |= DYNAMIC;
+                break;
+            }
+        }
+        free(entries);
+        if (mask) { d->fd = fd; return mask; }
+        va.Terminate(display);
+        d->display = NULL;
+        close(fd);
+    }
+    return 0;
+}
+
+uint32_t blood_vaapi_probe(uint32_t *width, uint32_t *height) {
+    *width = *height = 0;
+    Driver d = { .fd = -1 };
+    unsigned mask = discover(&d, NULL, width, height);
+    if (mask) { va.Terminate(d.display); close(d.fd); }
+    return mask;
+}
+
+static int start(Session *s) {
+    const Settings *c = &s->c;
+    if (c->num > UINT16_MAX || c->den > UINT16_MAX || c->bframes ||
+        (c->format != BLOOD_DRM_NV12 && !(c->codec == HEVC && c->format == BLOOD_DRM_P010))) return INVALID;
+    Driver *d = s->driver = calloc(1, sizeof(*d));
+    if (!d) return FAULT;
+    d->fd = -1;
+    d->config = d->context = VA_INVALID_ID;
+    for (unsigned i = 0; i < RING; ++i) d->jobs[i].coded = VA_INVALID_ID;
+    uint32_t w = 0, h = 0;
+    if (!discover(d, c, &w, &h)) return DISABLED;
+    uint32_t packed = attr(d, VAConfigAttribEncPackedHeaders);
+    if (c->codec == AVC && packed != VA_ATTRIB_NOT_SUPPORTED)
+        d->packed = packed & (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE);
+    d->ctu_log2 = 6;
+    d->min_cb = 3;
+    if (c->codec == HEVC) {
+        uint32_t raw = attr(d, VAConfigAttribEncHEVCBlockSizes);
+        if (raw != VA_ATTRIB_NOT_SUPPORTED && raw) {
+            VAConfigAttribValEncHEVCBlockSizes sizes = { .value = raw };
+            d->ctu_log2 = 3 + sizes.bits.log2_max_coding_tree_block_size_minus3;
+            d->min_cb = 3 + sizes.bits.log2_min_luma_coding_block_size_minus3;
+            if (d->ctu_log2 < d->min_cb || d->ctu_log2 < 4) return DISABLED;
+        }
+    }
+    VAConfigAttrib attrs[] = { {VAConfigAttribRTFormat, d->format}, {VAConfigAttribRateControl, rc_mode(c)},
+                               {VAConfigAttribEncPackedHeaders, d->packed} };
+    if (va.CreateConfig(d->display, d->profile, d->entry, attrs, packed == VA_ATTRIB_NOT_SUPPORTED ? 2 : 3,
+                        &d->config)) return DISABLED;
+    VASurfaceAttrib pixel = { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+        .value = { .type = VAGenericValueTypeInteger, .value.i = (int)c->format } };
+    if (va.CreateSurfaces(d->display, d->format, c->width, c->height, d->surfaces, RING + RECON, &pixel, 1))
+        return FAULT;
+    d->allocated = true;
+    if (va.CreateContext(d->display, d->config, c->width, c->height, VA_PROGRESSIVE,
+                         d->surfaces, RING + RECON, &d->context)) return FAULT;
+    size_t bytes = (size_t)c->width * c->height * 3 + 65536;
+    if (bytes > MAX_SAMPLE) bytes = MAX_SAMPLE;
+    for (unsigned i = 0; i < RING; ++i) {
+        if (va.CreateBuffer(d->display, d->context, VAEncCodedBufferType, bytes, 1, NULL, &d->jobs[i].coded))
+            return FAULT;
+    }
+    return 0;
+}
+
+static void recycle(Driver *d, Job *j) {
+    while (j->count) va.DestroyBuffer(d->display, j->buffers[--j->count]);
+    if (j->external) { va.DestroySurfaces(d->display, &j->target, 1); j->external = false; }
+}
+
+static void stop(Session *s) {
+    Driver *d = s->driver;
+    if (!d) return;
+    if (d->display) {
+        for (unsigned i = 0; i < RING; ++i) {
+            recycle(d, &d->jobs[i]);
+            if (d->jobs[i].coded != VA_INVALID_ID) va.DestroyBuffer(d->display, d->jobs[i].coded);
+        }
+        if (d->context != VA_INVALID_ID) va.DestroyContext(d->display, d->context);
+        if (d->allocated) va.DestroySurfaces(d->display, d->surfaces, RING + RECON);
+        if (d->config != VA_INVALID_ID) va.DestroyConfig(d->display, d->config);
+        va.Terminate(d->display);
+    }
+    if (d->fd >= 0) close(d->fd);
+    free(d);
+    s->driver = NULL;
+}
+
+/* A composed layer can refer to the same object in multiple planes. Object
+ * identity is independent of the descriptor numbers assigned during import. */
+static VAStatus import_prime(Driver *d, Job *j, const BloodDmaSurface *v) {
+    const BloodDmaImport *im = &v->image;
+    VADRMPRIMESurfaceDescriptor desc = {
+        .fourcc = im->fourcc, .width = im->width, .height = im->height, .num_layers = 1
+    };
+    desc.layers[0].drm_format = im->fourcc;
+    desc.layers[0].num_planes = im->count;
+    struct stat objects[4];
+    for (unsigned i = 0; i < im->count; ++i) {
+        BloodDmaPlane p = im->planes[i];
+        struct stat st;
+        if (p.opaque_size || v->sizes[i] > UINT32_MAX || fstat(p.fd, &st)) return VA_STATUS_ERROR_INVALID_PARAMETER;
+        unsigned k = 0;
+        while (k < desc.num_objects && (objects[k].st_dev != st.st_dev || objects[k].st_ino != st.st_ino)) ++k;
+        if (k == desc.num_objects) {
+            objects[k] = st;
+            desc.objects[k].fd = p.fd;
+            desc.objects[k].size = v->sizes[i];
+            desc.objects[k].drm_format_modifier = p.modifier;
+            ++desc.num_objects;
+        } else if (desc.objects[k].drm_format_modifier != p.modifier) return VA_STATUS_ERROR_INVALID_PARAMETER;
+        desc.layers[0].object_index[i] = k;
+        desc.layers[0].offset[i] = p.offset;
+        desc.layers[0].pitch[i] = p.stride;
+    }
+    VASurfaceAttrib attrs[] = {
+        { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypeInteger, .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } },
+        { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypePointer, .value.p = &desc } }
+    };
+    VASurfaceID target;
+    VAStatus rc = va.CreateSurfaces(d->display, d->format, im->width, im->height, &target, 1, attrs, 2);
+    if (!rc) { j->target = target; j->external = true; }
+    return rc;
+}
+
+static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool derive) {
+    const BloodDmaImport *im = &v->image;
+    VAImage image;
+    VAStatus rc;
+    if (derive) rc = va.DeriveImage(d->display, j->target, &image);
+    else {
+        int max = va.MaxNumImageFormats(d->display), n = 0;
+        if (max <= 0 || max > 4096) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+        VAImageFormat *formats = calloc(max, sizeof(*formats));
+        if (!formats) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        rc = va.QueryImageFormats(d->display, formats, &n);
+        if (!rc) {
+            rc = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+            for (int i = 0; i < n && i < max; ++i) {
+                if (formats[i].fourcc == im->fourcc) {
+                    rc = va.CreateImage(d->display, &formats[i], im->width, im->height, &image);
+                    break;
+                }
+            }
+        }
+        free(formats);
+    }
+    if (rc) return rc;
+    void *ptr = NULL;
+    rc = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+    if (image.format.fourcc != im->fourcc || image.num_planes < 2) goto done;
+    size_t row = im->width * (im->fourcc == BLOOD_DRM_P010 ? 2 : 1);
+    for (unsigned p = 0; p < 2; ++p) {
+        size_t lines = im->height >> p;
+        if (image.pitches[p] < row ||
+            image.offsets[p] + (lines - 1) * image.pitches[p] + row > image.data_size) goto done;
+    }
+    rc = va.MapBuffer(d->display, image.buf, &ptr);
+    if (rc) goto done;
+    for (unsigned p = 0; p < 2; ++p) {
+        BloodDmaPlane src = im->planes[p];
+        for (size_t y = 0; y < (im->height >> p); ++y)
+            memcpy((uint8_t *)ptr + image.offsets[p] + y * image.pitches[p],
+                   v->mapping + src.offset + y * src.stride, row);
+    }
+    rc = va.UnmapBuffer(d->display, image.buf);
+    if (!derive && !rc)
+        rc = va.PutImage(d->display, j->target, image.image_id, 0, 0, im->width, im->height,
+                         0, 0, im->width, im->height);
+done:
+    va.DestroyImage(d->display, image.image_id);
+    return rc;
+}
+
+static VAStatus parameter(Driver *d, Job *j, VABufferType type, void *data, unsigned size) {
+    if (j->count >= PARAMS) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    VAStatus rc = va.CreateBuffer(d->display, d->context, type, size, 1, data, &j->buffers[j->count]);
+    if (!rc) ++j->count;
+    return rc;
+}
+
+#define TRY(expr) do { VAStatus error = (expr); if (error) return error; } while (0)
+#define PARAM(type, obj) TRY(parameter(d, j, type, &(obj), sizeof(obj)))
+
+static VAStatus rate_control(Driver *d, Job *j, const Settings *c) {
+    struct { VAEncMiscParameterType type; VAEncMiscParameterFrameRate value; } fps = {
+        .type = VAEncMiscParameterTypeFrameRate, .value.framerate = (c->den << 16) | c->num
+    };
+    PARAM(VAEncMiscParameterBufferType, fps);
+    if (c->mode == CQP) return VA_STATUS_SUCCESS;
+    struct { VAEncMiscParameterType type; VAEncMiscParameterRateControl value; } rate = {
+        .type = VAEncMiscParameterTypeRateControl,
+        .value = { .bits_per_second = c->peak * 1000, .window_size = 1000, .initial_qp = 26,
+                   .target_percentage = (uint64_t)c->kbps * 100 / c->peak }
+    };
+    rate.value.rc_flags.bits.reset = d->retune;
+    rate.value.rc_flags.bits.disable_frame_skip = 1;
+    PARAM(VAEncMiscParameterBufferType, rate);
+    struct { VAEncMiscParameterType type; VAEncMiscParameterHRD value; } hrd = {
+        .type = VAEncMiscParameterTypeHRD,
+        .value = { .initial_buffer_fullness = c->peak * 500, .buffer_size = c->peak * 1000 }
+    };
+    PARAM(VAEncMiscParameterBufferType, hrd);
+    return VA_STATUS_SUCCESS;
+}
+
+/* H.264 progressive 4:2:0, one short-term reference, POC type 0.
+ * The slice is a bit prefix: libva appends coded data and inserts escapes. */
+typedef struct { uint8_t bytes[256]; unsigned n; } Bits;
+
+static void bits(Bits *b, unsigned n, unsigned v) {
+    for (unsigned i = n; i; --i) {
+        if (b->n < sizeof(b->bytes) * 8)
+            b->bytes[b->n / 8] |= ((v >> (i - 1)) & 1) << (7 - b->n % 8);
+        ++b->n;
+    }
+}
+static void ue(Bits *b, unsigned v) {
+    unsigned n = 0;
+    for (unsigned u = v + 1; u > 1; u >>= 1) ++n;
+    bits(b, n, 0);
+    bits(b, n + 1, v + 1);
+}
+static void se(Bits *b, int v) { ue(b, v > 0 ? 2 * v - 1 : -2 * v); }
+static Bits nal(unsigned header) {
+    Bits b = {0};
+    bits(&b, 32, 1);
+    bits(&b, 8, header);
+    return b;
+}
+static void end_rbsp(Bits *b) {
+    bits(b, 1, 1);
+    while (b->n % 8) bits(b, 1, 0);
+}
+
+static VAStatus packed(Driver *d, Job *j, unsigned type, Bits *b) {
+    if (b->n > sizeof(b->bytes) * 8) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    VAEncPackedHeaderParameterBuffer p = { .type = type, .bit_length = b->n, .has_emulation_bytes = 0 };
+    PARAM(VAEncPackedHeaderParameterBufferType, p);
+    return parameter(d, j, VAEncPackedHeaderDataBufferType, b->bytes, (b->n + 7) / 8);
+}
+
+static VAStatus sps(Driver *d, Job *j, const Settings *c, const VAEncSequenceParameterBufferH264 *seq) {
+    Bits b = nal(0x67);
+    unsigned profile_idc = c->profile ? c->profile : 100;
+    bits(&b, 8, profile_idc);
+    bits(&b, 8, profile_idc == 66 ? 0xc0 : profile_idc == 77 ? 0x40 : 0);
+    bits(&b, 8, seq->level_idc);
+    ue(&b, 0);
+    if (profile_idc == 100) {
+        ue(&b, 1); ue(&b, 0); ue(&b, 0);
+        bits(&b, 2, 0);
+    }
+    ue(&b, 12); ue(&b, 0); ue(&b, 12); /* 16-bit frame_num and POC */
+    ue(&b, 1); bits(&b, 1, 0);
+    ue(&b, seq->picture_width_in_mbs - 1);
+    ue(&b, seq->picture_height_in_mbs - 1);
+    bits(&b, 2, 3); /* frame_mbs_only, direct_8x8_inference */
+    bits(&b, 1, seq->frame_cropping_flag);
+    if (seq->frame_cropping_flag) {
+        ue(&b, 0); ue(&b, seq->frame_crop_right_offset);
+        ue(&b, 0); ue(&b, seq->frame_crop_bottom_offset);
+    }
+    bits(&b, 1, 1); /* VUI */
+    bits(&b, 2, 0); /* no aspect ratio or overscan */
+    bits(&b, 1, 1); bits(&b, 3, 5); bits(&b, 1, c->full); bits(&b, 1, 1);
+    bits(&b, 8, c->primaries); bits(&b, 8, c->transfer); bits(&b, 8, c->matrix);
+    bits(&b, 1, 0); bits(&b, 1, 1);
+    bits(&b, 32, c->den); bits(&b, 32, c->num * 2); bits(&b, 1, 1);
+    bits(&b, 4, 0); /* HRD, pic_struct and bitstream restrictions */
+    end_rbsp(&b);
+    return packed(d, j, VAEncPackedHeaderSequence, &b);
+}
+
+static VAStatus pps(Driver *d, Job *j, bool cabac) {
+    Bits b = nal(0x68);
+    ue(&b, 0); ue(&b, 0);
+    bits(&b, 1, cabac); bits(&b, 1, 0);
+    ue(&b, 0); ue(&b, 0); ue(&b, 0);
+    bits(&b, 3, 0);
+    se(&b, 0); se(&b, 0); se(&b, 0);
+    bits(&b, 3, 4); /* deblocking control present */
+    end_rbsp(&b);
+    return packed(d, j, VAEncPackedHeaderPicture, &b);
+}
+
+static VAStatus slice_header(Driver *d, Job *j, const VAEncSliceParameterBufferH264 *slice, bool cabac) {
+    bool idr = !d->frame_num;
+    Bits b = nal(idr ? 0x65 : 0x41);
+    ue(&b, 0); ue(&b, slice->slice_type); ue(&b, 0);
+    bits(&b, 16, d->frame_num);
+    if (idr) ue(&b, slice->idr_pic_id);
+    bits(&b, 16, slice->pic_order_cnt_lsb);
+    if (!idr) bits(&b, 2, 0); /* use PPS L0 count and default ordering */
+    bits(&b, idr ? 2 : 1, 0); /* reference marking */
+    if (cabac && !idr) ue(&b, 0);
+    se(&b, slice->slice_qp_delta);
+    ue(&b, 0); se(&b, 0); se(&b, 0);
+    return packed(d, j, VAEncPackedHeaderSlice, &b);
+}
+
+static int qp_delta(const Settings *c, bool idr) {
+    if (c->mode != CQP) return 0;
+    return (int)(idr ? c->qp_i : c->qp_p) - 26;
+}
+
+static VAStatus avc_params(Driver *d, Job *j, const Settings *c, unsigned cur, unsigned prev) {
+    bool idr = !d->frame_num, cabac = c->profile != 66;
+    unsigned mw = (c->width + 15) / 16, mh = (c->height + 15) / 16;
+    if (idr) {
+        VAEncSequenceParameterBufferH264 seq = {
+            .level_idc = c->level ? c->level : mw * mh <= 8704 ? 42 : 52,
+            .intra_period = c->keyint, .intra_idr_period = c->keyint, .ip_period = 1,
+            .bits_per_second = c->kbps * 1000, .max_num_ref_frames = 1,
+            .picture_width_in_mbs = mw, .picture_height_in_mbs = mh,
+            .seq_fields.bits = { .chroma_format_idc = 1, .frame_mbs_only_flag = 1,
+                .direct_8x8_inference_flag = 1, .log2_max_frame_num_minus4 = 12,
+                .log2_max_pic_order_cnt_lsb_minus4 = 12 },
+            .frame_cropping_flag = mw * 16 != c->width || mh * 16 != c->height,
+            .frame_crop_right_offset = (mw * 16 - c->width) / 2,
+            .frame_crop_bottom_offset = (mh * 16 - c->height) / 2,
+            .vui_parameters_present_flag = 1, .num_units_in_tick = c->den, .time_scale = 2 * c->num,
+            .vui_fields.bits = { .timing_info_present_flag = 1, .fixed_frame_rate_flag = 1 }
+        };
+        PARAM(VAEncSequenceParameterBufferType, seq);
+        if (d->packed & VA_ENC_PACKED_HEADER_SEQUENCE) TRY(sps(d, j, c, &seq));
+    }
+    if (idr || d->retune) TRY(rate_control(d, j, c));
+    VAPictureH264 invalid = { .picture_id = VA_INVALID_SURFACE, .flags = VA_PICTURE_H264_INVALID };
+    VAEncPictureParameterBufferH264 pic = {
+        .CurrPic = { .picture_id = cur, .frame_idx = d->frame_num, .flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+                     .TopFieldOrderCnt = 2 * d->frame_num, .BottomFieldOrderCnt = 2 * d->frame_num },
+        .coded_buf = j->coded, .frame_num = d->frame_num, .pic_init_qp = 26,
+        .pic_fields.bits = { .idr_pic_flag = idr, .reference_pic_flag = 1, .entropy_coding_mode_flag = cabac,
+                             .deblocking_filter_control_present_flag = 1 }
+    };
+    VAEncSliceParameterBufferH264 slice = {
+        .num_macroblocks = mw * mh, .macroblock_info = VA_INVALID_ID, .slice_type = idr ? 2 : 0,
+        .idr_pic_id = d->idr_id, .pic_order_cnt_lsb = 2 * d->frame_num, .slice_qp_delta = qp_delta(c, idr)
+    };
+    for (unsigned i = 0; i < 16; ++i) pic.ReferenceFrames[i] = invalid;
+    for (unsigned i = 0; i < 32; ++i) slice.RefPicList0[i] = slice.RefPicList1[i] = invalid;
+    if (!idr) {
+        unsigned n = d->frame_num - 1;
+        pic.ReferenceFrames[0] = slice.RefPicList0[0] = (VAPictureH264){
+            .picture_id = prev, .frame_idx = n, .flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+            .TopFieldOrderCnt = 2 * n, .BottomFieldOrderCnt = 2 * n
+        };
+    }
+    PARAM(VAEncPictureParameterBufferType, pic);
+    if (d->packed & VA_ENC_PACKED_HEADER_PICTURE) TRY(pps(d, j, cabac));
+    PARAM(VAEncSliceParameterBufferType, slice);
+    if (d->packed & VA_ENC_PACKED_HEADER_SLICE) TRY(slice_header(d, j, &slice, cabac));
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, unsigned prev) {
+    bool idr = !d->frame_num, ten = c->format == BLOOD_DRM_P010;
+    unsigned ctu = 1u << d->ctu_log2;
+    if (idr) {
+        VAEncSequenceParameterBufferHEVC seq = {
+            .general_profile_idc = ten ? 2 : 1,
+            .general_level_idc = c->level ? c->level : c->width * c->height <= 2228224 ? 123 : 153,
+            .intra_period = c->keyint, .intra_idr_period = c->keyint, .ip_period = 1,
+            .bits_per_second = c->kbps * 1000, .pic_width_in_luma_samples = c->width,
+            .pic_height_in_luma_samples = c->height,
+            .seq_fields.bits = { .chroma_format_idc = 1, .bit_depth_luma_minus8 = ten ? 2 : 0,
+                .bit_depth_chroma_minus8 = ten ? 2 : 0, .strong_intra_smoothing_enabled_flag = 1,
+                .amp_enabled_flag = 1, .low_delay_seq = 1 },
+            .log2_min_luma_coding_block_size_minus3 = d->min_cb - 3,
+            .log2_diff_max_min_luma_coding_block_size = d->ctu_log2 - d->min_cb,
+            .log2_diff_max_min_transform_block_size = d->ctu_log2 >= 5 ? 3 : 2,
+            .max_transform_hierarchy_depth_inter = 2, .max_transform_hierarchy_depth_intra = 2,
+            .vui_parameters_present_flag = 1, .vui_fields.bits.vui_timing_info_present_flag = 1,
+            .vui_num_units_in_tick = c->den, .vui_time_scale = c->num
+        };
+        PARAM(VAEncSequenceParameterBufferType, seq);
+    }
+    if (idr || d->retune) TRY(rate_control(d, j, c));
+    VAPictureHEVC invalid = { .picture_id = VA_INVALID_SURFACE, .flags = VA_PICTURE_HEVC_INVALID };
+    VAEncPictureParameterBufferHEVC pic = {
+        .decoded_curr_pic = { .picture_id = cur, .pic_order_cnt = d->frame_num },
+        .coded_buf = j->coded, .collocated_ref_pic_index = 0xff, .pic_init_qp = 26,
+        .nal_unit_type = idr ? 19 : 1,
+        .pic_fields.bits = { .idr_pic_flag = idr, .coding_type = idr ? 1 : 2, .reference_pic_flag = 1,
+                             .cu_qp_delta_enabled_flag = c->mode != CQP }
+    };
+    VAEncSliceParameterBufferHEVC slice = {
+        .num_ctu_in_slice = ((c->width + ctu - 1) / ctu) * ((c->height + ctu - 1) / ctu),
+        .slice_type = idr ? 2 : 1, .max_num_merge_cand = 5, .slice_qp_delta = qp_delta(c, idr),
+        .slice_fields.bits.last_slice_of_pic_flag = 1
+    };
+    for (unsigned i = 0; i < 15; ++i)
+        pic.reference_frames[i] = slice.ref_pic_list0[i] = slice.ref_pic_list1[i] = invalid;
+    if (!idr) {
+        pic.reference_frames[0] = slice.ref_pic_list0[0] = (VAPictureHEVC){
+            .picture_id = prev, .pic_order_cnt = d->frame_num - 1, .flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
+        };
+    }
+    PARAM(VAEncPictureParameterBufferType, pic);
+    PARAM(VAEncSliceParameterBufferType, slice);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus encode(Driver *d, Job *j, const Settings *c, const BloodDmaSurface *v) {
+    if (!v->mapping) TRY(import_prime(d, j, v));
+    else if (upload_image(d, j, v, true)) TRY(upload_image(d, j, v, false));
+    unsigned idx = (j->in.serial - 1) % RECON;
+    unsigned cur = d->surfaces[RING + idx], prev = d->surfaces[RING + (idx + RECON - 1) % RECON];
+    if (c->codec == AVC) TRY(avc_params(d, j, c, cur, prev));
+    else TRY(hevc_params(d, j, c, cur, prev));
+    TRY(va.BeginPicture(d->display, d->context, j->target));
+    VAStatus rc = va.RenderPicture(d->display, d->context, j->buffers, j->count);
+    VAStatus end = va.EndPicture(d->display, d->context);
+    return rc ? rc : end;
+}
+
+static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list) {
+    size_t n = 0;
+    unsigned count = 0;
+    for (VACodedBufferSegment *p = list; p; p = p->next) {
+        if (++count > 4096 || !p->buf || p->bit_offset || p->size > MAX_SAMPLE - n ||
+            (p->status & (VA_CODED_BUF_STATUS_BAD_BITSTREAM | VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW |
+                          VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK))) return FAULT;
+        n += p->size;
+    }
+    if (!n) return FAULT;
+    if (!list->next) return enqueue(s, j->in.out, list->buf, n);
+    uint8_t *data = malloc(n);
+    if (!data) return FAULT;
+    size_t at = 0;
+    for (VACodedBufferSegment *p = list; p; p = p->next) {
+        memcpy(data + at, p->buf, p->size);
+        at += p->size;
+    }
+    int rc = enqueue(s, j->in.out, data, n);
+    free(data);
+    return rc;
+}
+
+/* A terminal driver error still returns each accepted input exactly once.
+ * Destroy the context before allowing the owner to recycle an in-flight fd. */
+static int failed(Session *s, VAStatus status) {
+    Driver *d = s->driver;
+    s->status = status;
+    s->failed = true;
+    if (d->context != VA_INVALID_ID) {
+        va.DestroyContext(d->display, d->context);
+        d->context = VA_INVALID_ID;
+    }
+    while (s->pending) {
+        Job *j = &d->jobs[d->head++ % RING];
+        complete(s, j->in.surface);
+        cancel(j->in.out.token);
+        --s->pending;
+    }
+    return FAULT;
+}
+
+static int retire(Session *s, bool wait) {
+    Driver *d = s->driver;
+    Job *j = &d->jobs[d->head % RING];
+    VAStatus status;
+    if (wait) status = va.SyncSurface(d->display, j->target);
+    else {
+        VASurfaceStatus state;
+        status = va.QuerySurfaceStatus(d->display, j->target, &state);
+        if (!status && state != VASurfaceReady) return 0;
+    }
+    if (status) return failed(s, status);
+    void *ptr = NULL;
+    status = va.MapBuffer(d->display, j->coded, &ptr);
+    if (status) return failed(s, status);
+    int rc = copy_coded(s, j, ptr);
+    status = va.UnmapBuffer(d->display, j->coded);
+    if (rc) return failed(s, VA_STATUS_ERROR_ENCODING_ERROR);
+    complete(s, j->in.surface);
+    recycle(d, j);
+    ++d->head;
+    --s->pending;
+    if (status) return failed(s, status);
+    return 0;
+}
+
+static int drain(Session *s, bool flush) {
+    while (s->pending) {
+        int rc = retire(s, flush);
+        if (rc || !flush) return rc;
+    }
+    return 0;
+}
+
+static int submit(Session *s, const BloodDmaSurface *v, Input in) {
+    Driver *d = s->driver;
+    if (s->pending == RING) {
+        int rc = retire(s, true);
+        if (rc) return rc;
+    }
+    unsigned i = (d->head + s->pending) % RING;
+    Job *j = &d->jobs[i];
+    j->target = d->surfaces[i];
+    bool idr = in.force || d->frame_num >= s->c.keyint || d->frame_num >= 65535;
+    if (idr) { d->frame_num = 0; d->idr_id ^= 1; }
+    j->in = in;
+    j->in.out.kind = idr ? 0 : 1;
+    VAStatus rc = encode(d, j, &s->c, v);
+    if (rc) return failed(s, rc);
+    ++s->pending;
+    ++d->frame_num;
+    d->retune = false;
+    return 0;
+}
+
+static int change(Session *s, uint32_t op, uint32_t value) {
+    Driver *d = s->driver;
+    if (op == 2) { s->c.constrained = !!value; return 0; }
+    if (op != 1) return INVALID;
+    s->c.kbps = value;
+    if (s->c.mode == CBR || s->c.peak < value) s->c.peak = value;
+    d->retune = true;
+    return 0;
+}

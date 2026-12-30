@@ -1,0 +1,69 @@
+namespace isocastd
+
+@derive(Copy)
+priv struct Level { present: bool = false, peak: f32 = 0.0, rms: f32 = 0.0 }
+
+priv fn levels(m: Mixer, d: Demand) -> [Level; 32] {
+    let outputs = [Level {}; 32]
+    let snap = m.graph.snapshot()
+    for j in 0..m.voices.len() {
+        if !d.sounds[j].active || !m.voices[j].active { continue }
+        let row = snap.meters()[j]
+        outputs[j] = Level { present: true, peak: std.num.max(row.peak_l, row.peak_r), rms: std.num.max(row.rms_l, row.rms_r) }
+    }
+    outputs
+}
+
+priv fn db(value: f32) -> f64 { if value <= 1e-6 { -120.0 } else { 20.0*std.f64.log10(value.to_f64()) } }
+
+priv fn readings(s: Server, all: bool) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let j = 0u64
+    for src in s.ctl.setup.sources {
+        let row = isocast.proto.object([("id", isocast.proto.string(src.id)), ("source", isocast.proto.string(src.id))])
+        let present = false
+        if (src.kind == "tone" || src.kind == "media") && j < s.levels.len() {
+            let m = s.levels[j]
+            j += 1
+            present = m.present
+            if present {
+                row = isocast.proto.merge_patch(row, isocast.proto.object([("peak_db", isocast.proto.value(db(m.peak))),
+                    ("rms_db", isocast.proto.value(db(m.rms)))]))
+            }
+        }
+        if present || all { rows.push(row) }
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn silence_notes(s: Server, value: std.json.Value) -> std.json.Value {
+    let notes = isocast.proto.items(isocast.proto.get(value, "notes"))
+    let j = 0u64
+    for src in s.ctl.setup.sources {
+        if src.kind != "tone" && src.kind != "media" { continue }
+        if j >= s.levels.len() { break }
+        if src.kind == "media" && !src.muted && s.levels[j].present && s.levels[j].peak == 0.0 {
+            notes.push(isocast.proto.string("Source \"${src.id}\" is delivering digital silence."))
+        }
+        j += 1
+    }
+    isocast.proto.merge_patch(value, isocast.proto.object([("notes", isocast.proto.array(notes))]))
+}
+
+// The graph can be replaced at an audio quantum without resetting the AAC
+// framer, the media clock, or a continuing voice's scene-relative cursor.
+priv fn remix(mut m: Mixer, setup: isocast.proto.Setup, clips: Vec<Clip>) fails { Fault } {
+    let next = mixer(setup, clips, m.delay)?
+    for v in mut next.voices {
+        if (m.voices.find_index { row => row.name == v.name }) is .Some(i) {
+            let index = v.clip
+            v = m.voices[i].clone()
+            v.clip = index
+        } else { v.attack = true }
+    }
+    for v in m.voices {
+        if !(next.voices.any { row => row.name == v.name }) { m.tail += v.last }
+    }
+    m.graph = next.graph
+    m.voices = next.voices
+}

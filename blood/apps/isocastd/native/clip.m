@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 extern int32_t blood_iosurf_unbind(uint64_t);
@@ -55,6 +56,8 @@ extern int32_t blood_iosurf_unbind(uint64_t);
     double speed;
     int64_t length;
     BOOL loop;
+    float cache[16384];
+    int64_t cachedFrom, cachedEnd;
 }
 @end
 @implementation IsoClip
@@ -86,7 +89,7 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
     if (i >= MAX_CLIPS || clips[i] || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
     @autoreleasepool {
         NSString *name = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
-        if (!name.isAbsolutePath || ![@[@"mov", @"mp4", @"m4v"] containsObject:name.pathExtension.lowercaseString]) return false;
+        if (!name.isAbsolutePath || ![@[@"mov", @"mp4", @"m4v", @"wav"] containsObject:name.pathExtension.lowercaseString]) return false;
         IsoClip *c = [IsoClip new];
         c->speed = speed;
         c->loop = loop;
@@ -105,9 +108,10 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (id)kCVPixelBufferMetalCompatibilityKey: @YES
         };
-        if (!c->video->track || ![c->video restart]) return false;
+        if (c->video->track) {
+            if (![c->video restart]) return false;
+        } else if (!audio || ![name.pathExtension.lowercaseString isEqual:@"wav"]) return false;
         if (audio) {
-            if (speed != 1) return false;
             c->audio = [IsoTrack new];
             c->audio->track = [c->asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
             c->audio->settings = @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000,
@@ -150,23 +154,31 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
         IsoClip *c = clip(i);
         if (!c || !c->audio) return false;
         IsoTrack *a = c->audio;
-        memset(dst, 0, n*sizeof *dst);
-        while (n) {
-            int64_t pos = c->loop ? (int64_t)(start % c->length) : (int64_t)start;
-            if (pos < a->last && ![a restart]) return false;
-            a->last = pos;
-            if (!a->next) return a->reader.status == AVAssetReaderStatusCompleted;
-            int64_t base = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(a->next), 48000,
-                                             kCMTimeRoundingMethod_Default).value;
-            int64_t end = base + CMSampleBufferGetNumSamples(a->next);
-            if (pos >= end) { [a step]; continue; }
-            size_t count = MIN(n, (size_t)((pos < base ? base : end)-pos));
-            if (c->loop) count = MIN(count, (size_t)(c->length-pos));
-            if (pos >= base) {
-                CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
-                if (!data || CMBlockBufferCopyDataBytes(data, (pos-base)*sizeof *dst, count*sizeof *dst, dst)) return false;
+        // A short decoded window lets simultaneous program, stream and
+        // archive readers share PCM even when their blocks are out of phase.
+        for (size_t j = 0; j < n; ++j) {
+            int64_t pos = (int64_t)((start+j)*c->speed);
+            if (c->loop) pos %= c->length;
+            if (pos < c->cachedFrom || pos >= c->cachedEnd) {
+                if (pos < a->last && ![a restart]) return false;
+                a->last = pos;
+                while (a->next) {
+                    int64_t base = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(a->next), 48000,
+                                                     kCMTimeRoundingMethod_Default).value;
+                    int64_t end = base + CMSampleBufferGetNumSamples(a->next);
+                    if (pos >= end) { [a step]; continue; }
+                    if (pos < base) break;
+                    int64_t from = MAX(base, pos-2048);
+                    int64_t count = MIN(16384, end-from);
+                    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
+                    if (!data || CMBlockBufferCopyDataBytes(data, (from-base)*sizeof(float), count*sizeof(float), c->cache)) return false;
+                    c->cachedFrom = from;
+                    c->cachedEnd = from+count;
+                    break;
+                }
+                if (!a->next && a->reader.status == AVAssetReaderStatusFailed) return false;
             }
-            start += count; dst += count; n -= count;
+            dst[j] = pos >= c->cachedFrom && pos < c->cachedEnd ? c->cache[pos-c->cachedFrom] : 0;
         }
         return true;
     }
@@ -186,5 +198,57 @@ void iso_activity(bool start) {
             [[NSProcessInfo processInfo] endActivity:CFBridgingRelease(activity)];
             activity = NULL;
         }
+    }
+}
+
+#import <ImageIO/ImageIO.h>
+
+// Publish a complete local file without replacing an existing destination.
+bool iso_publish(const char *from, size_t n, const char *to, size_t m) {
+    if (!n || !m || memchr(from, 0, n) || memchr(to, 0, m)) return false;
+    @autoreleasepool {
+        NSString *src = [[NSString alloc] initWithBytes:from length:n encoding:NSUTF8StringEncoding];
+        NSString *dst = [[NSString alloc] initWithBytes:to length:m encoding:NSUTF8StringEncoding];
+        if (!src || !dst || link(src.fileSystemRepresentation, dst.fileSystemRepresentation)) return false;
+        unlink(src.fileSystemRepresentation);
+        return true;
+    }
+}
+
+bool iso_save_png(const char *path, size_t size, const uint8_t *data, size_t count) {
+    @autoreleasepool {
+        if (!size || memchr(path, 0, size)) return false;
+        NSString *name = [[NSString alloc] initWithBytes:path length:size encoding:NSUTF8StringEncoding];
+        if (!name.isAbsolutePath || ![name.pathExtension.lowercaseString isEqual:@"png"]) return false;
+        NSData *png = [[NSData alloc] initWithBase64EncodedData:[NSData dataWithBytes:data length:count] options:0];
+        return png && [png writeToFile:name options:NSDataWritingWithoutOverwriting error:NULL];
+    }
+}
+
+// The input is a borrowed, top-down, premultiplied BGRA bitmap.
+uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool jpeg,
+                 uint8_t *output, size_t capacity) {
+    @autoreleasepool {
+        if (!w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, count, NULL);
+        CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, space,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, provider,
+            NULL, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(space);
+        if (!image) return 0;
+        NSMutableData *data = [NSMutableData data];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)data, jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"), 1, NULL);
+        if (dst) CGImageDestinationAddImage(dst, image, NULL);
+        CGImageRelease(image);
+        bool ok = dst && CGImageDestinationFinalize(dst);
+        if (dst) CFRelease(dst);
+        if (!ok || data.length > capacity) return 0;
+        NSData *encoded = [data base64EncodedDataWithOptions:0];
+        if (encoded.length > capacity) return 0;
+        memcpy(output, encoded.bytes, encoded.length);
+        return encoded.length;
     }
 }

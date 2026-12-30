@@ -1,0 +1,338 @@
+/// Wire fields follow draft-sharabayko-srt-01, sections 3 and 4.
+namespace srt
+
+pub const SEQ_MASK: u32 = 0x7fff_ffff
+pub const MSG_MASK: u32 = 0x03ff_ffff
+pub const LIVE_PAYLOAD: u64 = 1316
+pub const MAX_PAYLOAD: u64 = 1456
+pub const INDUCTION: u32 = 1
+pub const CONCLUSION: u32 = 0xffff_ffff
+pub const MAGIC: u16 = 0x4a17
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Malformed, Limit, Url, Handshake, Cookie, Rejected(u32), EncryptionUnsupported,
+    State, Destination, Window, QueueFull, Timeout, Peer(u32), Unsupported, Clock
+}
+
+pub fn distance(start: u32, end: u32) -> u32 {
+    ((end & SEQ_MASK) + (SEQ_MASK - (start & SEQ_MASK)) + 1) & SEQ_MASK
+}
+pub fn before(a: u32, b: u32) -> bool { distance(a, b) > 0 && distance(a, b) < 0x4000_0000 }
+priv fn next_seq(seq: u32) -> u32 { (seq + 1) & SEQ_MASK }
+/// Section 4.3, Table 7. Preserve unassigned and application-specific codes.
+pub fn rejection(code: u32) -> str {
+    match code {
+        1000 => "unknown", 1001 => "system", 1002 => "peer", 1003 => "resource",
+        1004 => "rogue", 1005 => "backlog", 1006 => "internal", 1007 => "closing",
+        1008 => "version", 1009 => "rendezvous cookie", 1010 => "bad secret",
+        1011 => "encryption policy", 1012 => "message API", 1013 => "congestion",
+        1014 => "filter", 1015 => "group", _ => "unassigned"
+    }
+}
+
+pub struct Data {
+    pub seq: u32, pub message: u32, pub payload: Vec<u8>
+    pub position: u8 = 3, pub ordered: bool = false
+    pub key: u8 = 0, pub retransmitted: bool = false
+}
+@derive(Copy, Eq, Show)
+pub struct Loss { pub first: u32, pub last: u32 }
+@derive(Copy, Eq, Show)
+pub enum AckKind { Light, Small, Full }
+@derive(Copy, Eq, Show)
+pub struct Ack {
+    pub next: u32, pub kind: AckKind = .Full, pub number: u32 = 0
+    pub rtt: u32 = 0, pub variance: u32 = 0, pub buffer: u32 = 0
+    pub rate: u32 = 0, pub capacity: u32 = 0, pub byte_rate: u32 = 0
+}
+@derive(Copy, Eq, Show)
+pub struct Negotiation {
+    pub response: bool, pub version: u32 = 0x010500, pub flags: u32 = 0x3f
+    pub receiver_ms: u16, pub sender_ms: u16
+}
+pub struct Handshake {
+    pub version: u32 = 5, pub phase: u32 = INDUCTION, pub socket: u32, pub cookie: u32 = 0
+    pub initial: u32, pub mtu: u32 = 1500, pub window: u32 = 2048
+    pub address: [u32; 4] = [0; 4], pub encryption: u16 = 0
+    pub negotiation: Option<Negotiation> = .None, pub stream_id: str = ""
+    pub group: Option<GroupMembership> = .None, pub congestion: str = ""
+    pub key_material: Vec<u8> = Vec.new<u8>(), pub key_response: bool = false
+}
+pub enum Body {
+    Data(Data), Handshake(Handshake), Keepalive, Ack(Ack), Nak(Vec<Loss>), Congestion,
+    Shutdown, AckAck(u32), Drop { message: u32, range: Loss }, PeerError(u32)
+}
+pub struct Packet { pub timestamp: u32, pub destination: u32, pub body: Body }
+
+priv fn ext(mut out: Vec<u8>, kind: u16, words: u16) {
+    out.push_u16_be(kind)
+    out.push_u16_be(words)
+}
+priv fn text_ext(mut out: Vec<u8>, kind: u16, value: str) fails { Error } {
+    if value.is_empty() { return }
+    if value.len() > 512 || value.contains("\x00") { fail .Handshake }
+    let n = (value.len() + 3) / 4
+    ext(mut out, kind, n.to_u16())
+    let raw: [u8] = value
+    for i in 0..n {
+        for j in 0u64..4 {
+            let p = i * 4 + 3 - j
+            out.push(if p < raw.len() { raw[p] } else { 0u8 })
+        }
+    }
+}
+priv fn text_value(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() > 512 { fail .Limit }
+    let raw = Vec.new<u8>()
+    let r = std.bytes.Reader.new(bytes)
+    while r.u32_be() is .Some(word) { raw.push_u32_le(word) }
+    let n = raw.view_of().find_byte(0, raw.len(), 0)
+    if n == 0 || raw.len() - n > 3 { fail .Handshake }
+    for b in raw[n..] { if b != 0 { fail .Handshake } }
+    let .Ok(s) = try std.text.from_utf8_slice(raw[..n]) else { fail .Handshake }
+    s
+}
+priv fn flags(h: Handshake) -> u16 fails { Error } {
+    if h.initial > SEQ_MASK { fail .Handshake }
+    let config = !h.stream_id.is_empty() || !h.congestion.is_empty() || h.group.is_some()
+    let keys = !h.key_material.is_empty()
+    if h.phase == CONCLUSION && h.version == 5 {
+        if h.negotiation.is_none() { fail .Handshake }
+        let bits = 1u16
+        if keys { bits |= 2 }
+        if config { bits |= 4 }
+        return bits
+    }
+    if config || keys || h.negotiation.is_some() { fail .Handshake }
+    if h.phase >= 1000 && h.phase < 3000 { return 0 }
+    if h.phase != INDUCTION { fail .Handshake }
+    if h.version == 4 && h.encryption == 0 { return 2 }
+    if h.version != 5 { fail .Handshake }
+    MAGIC
+}
+priv fn write_hs(mut out: Vec<u8>, h: Handshake) fails { Error } {
+    out.push_u32_be(h.version)
+    ext(mut out, h.encryption, flags(h)?)
+    for x in [h.initial, h.mtu, h.window, h.phase, h.socket, h.cookie] { out.push_u32_be(x) }
+    for word in h.address { out.push_u32_be(word) }
+    if h.negotiation is .Some(hs) {
+        ext(mut out, if hs.response { 2u16 } else { 1u16 }, 3)
+        out.push_u32_be(hs.version)
+        out.push_u32_be(hs.flags)
+        ext(mut out, hs.receiver_ms, hs.sender_ms)
+    }
+    if !h.key_material.is_empty() {
+        let n = h.key_material.len()
+        if n > 1024 || n % 4 != 0 { fail .Handshake }
+        ext(mut out, if h.key_response { 4u16 } else { 3u16 }, (n / 4).to_u16())
+        out.push_bytes(h.key_material)
+    }
+    text_ext(mut out, 5, h.stream_id)?
+    text_ext(mut out, 6, h.congestion)?
+    if h.group is .Some(g) {
+        ext(mut out, 8, 2)
+        out.push_u32_be(g.id)
+        out.push_u32_be(g.word()?)
+    }
+}
+priv fn word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+priv fn read_hs(b: [u8]) -> Handshake fails { Error } {
+    if b.len() < 48 { fail .Handshake }
+    let h = Handshake {
+        version: word(b, 0), encryption: std.bytes.load_u16_be(b, 4), initial: word(b, 8),
+        mtu: word(b, 12), window: word(b, 16), phase: word(b, 20), socket: word(b, 24),
+        cookie: word(b, 28), address: [word(b, 32), word(b, 36), word(b, 40), word(b, 44)]
+    }
+    let r = std.bytes.Reader.new(b[48..])
+    while !r.is_empty() {
+        let kind = r.u16_be() ?? fail .Handshake
+        let n = (r.u16_be() ?? fail .Handshake).to_u64() * 4
+        if n == 0 { fail .Handshake }
+        let bytes = r.take(n) ?? fail .Handshake
+        match kind {
+            1 | 2 => {
+                if n != 12 || h.negotiation.is_some() { fail .Handshake }
+                h.negotiation = .Some(Negotiation {
+                    response: kind == 2, version: word(bytes, 0), flags: word(bytes, 4),
+                    receiver_ms: std.bytes.load_u16_be(bytes, 8), sender_ms: std.bytes.load_u16_be(bytes, 10)
+                })
+            },
+            3 | 4 => {
+                if n > 1024 || !h.key_material.is_empty() { fail .Handshake }
+                h.key_response = kind == 4
+                h.key_material = bytes.to_vec()
+            },
+            5 => { if !h.stream_id.is_empty() { fail .Handshake }; h.stream_id = text_value(bytes)? },
+            6 => { if !h.congestion.is_empty() { fail .Handshake }; h.congestion = text_value(bytes)? },
+            8 => {
+                if n != 8 || h.group.is_some() { fail .Handshake }
+                h.group = .Some(GroupMembership.from_words(word(bytes, 0), word(bytes, 4))?)
+            },
+            _ => fail .Unsupported
+        }
+    }
+    if flags(h)? != std.bytes.load_u16_be(b, 6) { fail .Handshake }
+    h
+}
+
+priv fn span(loss: Loss) -> u64 fails { Error } {
+    if loss.first > SEQ_MASK || loss.last > SEQ_MASK { fail .Malformed }
+    let count = distance(loss.first, loss.last).to_u64() + 1
+    if count > 4096 { fail .Limit }
+    count
+}
+priv fn read_ack(b: [u8], number: u32) -> Ack fails { Error } {
+    let size = b.len()
+    if !((size == 4 || size == 16) && number == 0 || (size == 28 || size == 24) && number != 0) {
+        fail .Malformed
+    }
+    let a = Ack { next: word(b, 0), number, kind: .Light }
+    if a.next > SEQ_MASK { fail .Malformed }
+    if size >= 16 {
+        a.kind = .Small
+        a.rtt = word(b, 4); a.variance = word(b, 8); a.buffer = word(b, 12)
+    }
+    if size >= 24 {
+        a.kind = .Full
+        a.rate = word(b, 16); a.capacity = word(b, 20)
+        if size == 28 { a.byte_rate = word(b, 24) }
+    }
+    a
+}
+priv fn read_nak(b: [u8]) -> Vec<Loss> fails { Error } {
+    if b.is_empty() { fail .Malformed }
+    let r = std.bytes.Reader.new(b)
+    let losses = Vec.new<Loss>()
+    let total = 0u64
+    while !r.is_empty() {
+        let x = r.u32_be() ?? fail .Malformed
+        let last = if x > SEQ_MASK { r.u32_be() ?? fail .Malformed } else { x }
+        let range = Loss { first: x & SEQ_MASK, last }
+        total += span(range)?
+        if total > 4096 || losses.len() >= 128 { fail .Limit }
+        losses.push(range)
+    }
+    losses
+}
+pub fn decode(bytes: [u8]) -> Packet fails { Error } {
+    if bytes.len() < 16 { fail .Malformed }
+    if bytes.len() > 16 + MAX_PAYLOAD { fail .Limit }
+    let first = word(bytes, 0)
+    let info = word(bytes, 4)
+    let b = bytes[16..]
+    let p = Packet { timestamp: word(bytes, 8), destination: word(bytes, 12), body: .Keepalive }
+    if first <= SEQ_MASK {
+        p.body = .Data(Data {
+            seq: first, message: info & MSG_MASK, position: (info >> 30).to_u8(),
+            ordered: (info & 0x2000_0000) != 0, key: ((info >> 27) & 3).to_u8(),
+            retransmitted: (info & 0x0400_0000) != 0, payload: b.to_vec()
+        })
+        return p
+    }
+    if (first & 0xffff) != 0 || b.len() % 4 != 0 { fail .Malformed }
+    let kind = (first >> 16) & 0x7fff
+    if kind == 1 || kind == 4 || kind == 5 || kind == 6 || kind == 8 {
+        if !b.is_empty() && (b.len() != 4 || word(b, 0) != 0) { fail .Malformed }
+    }
+    p.body = match kind {
+        0 => Body.Handshake(read_hs(b)?), 1 => .Keepalive, 2 => .Ack(read_ack(b, info)?),
+        3 => .Nak(read_nak(b)?), 4 => .Congestion, 5 => .Shutdown, 6 => .AckAck(info),
+        7 => {
+            if b.len() != 8 || info > MSG_MASK { fail .Malformed }
+            let range = Loss { first: word(b, 0), last: word(b, 4) }
+            let _ = span(range)?
+            Body.Drop { message: info, range }
+        },
+        8 => .PeerError(info), _ => fail .Unsupported
+    }
+    p
+}
+pub fn Packet.encode(p: Packet) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    let first = 0x8000_0000u32
+    let info = 0u32
+    out.push_u32_be(0); out.push_u32_be(0)
+    out.push_u32_be(p.timestamp); out.push_u32_be(p.destination)
+    match p.body {
+        .Data(d) => {
+            if d.seq > SEQ_MASK || d.message > MSG_MASK || d.position > 3 || d.key > 3 { fail .Malformed }
+            if d.payload.len() > MAX_PAYLOAD { fail .Limit }
+            first = d.seq
+            info = (d.position.to_u32() << 30) | (d.key.to_u32() << 27) | d.message
+            if d.ordered { info |= 0x2000_0000 }
+            if d.retransmitted { info |= 0x0400_0000 }
+            out.push_bytes(d.payload)
+        },
+        .Handshake(h) => write_hs(mut out, h)?,
+        .Keepalive => first = 0x8001_0000,
+        .Ack(a) => {
+            if a.next > SEQ_MASK || (a.kind == .Full) != (a.number != 0) { fail .Malformed }
+            first = 0x8002_0000; info = a.number
+            out.push_u32_be(a.next)
+            if a.kind != .Light { for x in [a.rtt, a.variance, a.buffer] { out.push_u32_be(x) } }
+            if a.kind == .Full { for x in [a.rate, a.capacity, a.byte_rate] { out.push_u32_be(x) } }
+        },
+        .Nak(losses) => {
+            first = 0x8003_0000
+            if losses.is_empty() || losses.len() > 128 { fail .Limit }
+            let total = 0u64
+            for loss in losses {
+                total += span(loss)?
+                if total > 4096 { fail .Limit }
+                if loss.first == loss.last { out.push_u32_be(loss.first) }
+                else { out.push_u32_be(loss.first | 0x8000_0000); out.push_u32_be(loss.last) }
+            }
+        },
+        .Congestion => first = 0x8004_0000,
+        .Shutdown => first = 0x8005_0000,
+        .AckAck(n) => { first = 0x8006_0000; info = n },
+        .Drop { message, range } => {
+            if message > MSG_MASK { fail .Malformed }
+            let _ = span(range)?
+            first = 0x8007_0000; info = message
+            out.push_u32_be(range.first); out.push_u32_be(range.last)
+        },
+        .PeerError(n) => { first = 0x8008_0000; info = n }
+    }
+    if out.len() > MAX_PAYLOAD + 16 { fail .Limit }
+    out.put_u32_be(0, first); out.put_u32_be(4, info)
+    out
+}
+test "wire headers, extents and opaque key material" {
+    let p = Packet { timestamp: 0x01020304, destination: 3, body: .Data(Data {
+        seq: SEQ_MASK, position: 2, ordered: true, key: 2, retransmitted: true, message: 9, payload: [7]
+    }) }
+    let raw = p.encode()?
+    assert word(raw, 0) == SEQ_MASK && word(raw, 4) == 0xb4000009 && word(raw, 8) == 0x01020304
+    assert decode(raw)?.encode()? == raw && before(SEQ_MASK, 0) && !before(0, SEQ_MASK)
+    let g = GroupMembership { id: 91, strategy: .Backup, weight: 4, by_message: true }
+    let hs = Handshake { socket: 3, initial: 11, phase: CONCLUSION,
+        negotiation: .Some(Negotiation { response: false, receiver_ms: 100, sender_ms: 50 }),
+        stream_id: "abcde", key_material: [1, 2, 3, 4], group: .Some(g), congestion: "live" }
+    p.body = .Handshake(hs)
+    let h = p.encode()?
+    assert word(h, 20) == 7 && word(h, 88) == 0x00050002
+    assert word(h, 92) == 0x64636261 && word(h, 96) == 0x65 && word(h, h.len()-4) == 0x02010004
+    assert decode(h)?.encode()? == h
+    h.put_u16_be(90, 0xffff)
+    assert (try decode(h)).is_err()
+    let full = Ack { next: 42, number: 7, rate: 100, capacity: 200, rtt: 33, variance: 1, byte_rate: 500, buffer: 20 }
+    let cases: Vec<Body> = [
+        .Keepalive, .Congestion, .Shutdown, .AckAck(3), .PeerError(4000), .Ack(full),
+        .Ack(Ack { next: 3, kind: .Light }), .Ack(Ack { next: 1, kind: .Small, buffer: 5 }),
+        .Drop { message: 12, range: Loss { first: 11, last: 11 } },
+        .Handshake(Handshake { version: 0, phase: 1010, initial: 0, socket: 1 }),
+        .Nak([Loss { first: 5, last: 5 }, Loss { first: SEQ_MASK, last: 1 }])
+    ]
+    for body in move cases {
+        p.body = body
+        let bytes = p.encode()?
+        assert decode(bytes)?.encode()? == bytes
+    }
+    let nak = p.encode()?
+    assert word(nak, 16) == 5 && word(nak, 20) == 0xffff_ffff && word(nak, 24) == 1
+    assert (try decode(nak[..24])).is_err()
+    nak.put_u32_be(24, 0x4000_0000)
+    assert (try decode(nak)) is .Err(.Limit)
+}

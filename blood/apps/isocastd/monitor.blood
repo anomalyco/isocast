@@ -1,0 +1,48 @@
+namespace isocastd
+
+priv const MONITOR: u64 = 34
+
+@derive(Copy)
+priv struct Monitor { peer: u64 = 0, scene: u64 = 0, width: u32 = 0, height: u32 = 0, fps: u32 = 0 }
+
+priv fn watch_scene(mut s: Server, req: isocast.proto.Request) -> std.json.Value
+    needs { audiograph.coreaudio.Sys } fails { isocast.proto.RpcError } {
+    if req.notification || s.demand.monitor.peer != 0 { fail isocast.proto.invalid("frames: one active scene monitor supported") }
+    let p = req.params
+    let target = isocast.proto.text(p, "target", "program")
+    let name = target.strip_prefix("scene:") ?? fail isocast.proto.invalid("frames.target: expected scene:ID")
+    let scene = s.ctl.setup.scenes.find_index { row => row.id == name } ?? fail isocast.proto.invalid("frames.target: unknown scene")
+    let canvas = s.ctl.setup.canvas
+    let maxw = isocast.proto.dimension(p, "max_width", canvas.width)
+    let fps = std.num.min(canvas.fps, isocast.proto.dimension(p, "fps", 30))
+    let w = std.num.min(maxw, canvas.width)/2*2
+    if w < 16 || canvas.width == 0 || fps == 0 || fps > 60 { fail isocast.proto.invalid("frames: expected max_width >= 16, fps 1..60") }
+    let h = ((w.to_u64()*canvas.height.to_u64()+canvas.width.to_u64())/(2*canvas.width.to_u64())*2).to_u32()
+    if h < 16 { fail isocast.proto.invalid("frames: preview too small") }
+    let prior = s.demand.monitor
+    if prior.width != 0 && (prior.width != w || prior.height != h || prior.fps != fps) {
+        fail isocast.proto.invalid("frames: stop the engine before changing the monitor size or rate")
+    }
+    s.demand.monitor = Monitor { peer: req.client_id, scene, width: w, height: h, fps }
+    if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
+    let time = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    isocast.proto.object([("target", isocast.proto.string(target)), ("codec", isocast.proto.string("h264")),
+        ("fps", isocast.proto.value(fps)), ("host_time", isocast.proto.value(time))])
+}
+
+priv fn send_picture(mut s: Server, p: Sample, bytes: [u8]) needs { audiograph.coreaudio.Sys } {
+    let watch = s.demand.monitor
+    if watch.peer == 0 || p.epoch < s.demand.epoch { return }
+    let head: Vec<u8> = []
+    head.push_u32_be(bytes.len().to_u32()+20)
+    head.push(if p.config { 1u8 } else if p.key { 2u8 } else { 3u8 })
+    head.push_u24_be(0)
+    let time = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    head.push_u64_be(if p.config { 0u64 } else { time.to_u64() })
+    head.push_u32_be(watch.width)
+    head.push_u32_be(watch.height)
+    for peer in mut s.clients {
+        if peer.fd != watch.peer { continue }
+        if (try peer.out.try_push(head)).is_err() || (try peer.out.try_push(bytes)).is_err() { peer.drop = true }
+    }
+}

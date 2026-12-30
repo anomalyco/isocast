@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -44,6 +45,15 @@ void iso_unlink(const char *name, size_t len) {
         path[len] = 0;
         unlink(path);
     }
+}
+
+uint64_t iso_inode(const char *name, size_t len) {
+    char path[1024];
+    if (!len || len >= sizeof path || memchr(name, 0, len)) return 0;
+    memcpy(path, name, len);
+    path[len] = 0;
+    struct stat st;
+    return lstat(path, &st) ? 0 : (uint64_t)st.st_ino;
 }
 
 uint64_t iso_wall(void) {
@@ -120,7 +130,7 @@ bool iso_signals(const char *path, size_t len) {
 #include <mach/mach.h>
 #include <pthread.h>
 
-enum { stages = 12, bins = 4096 };
+enum { stages = 13, bins = 4096 };
 typedef struct { uint32_t n, counts[bins]; uint64_t max, at; } Histogram;
 static _Thread_local struct {
     Histogram h[stages];
@@ -165,6 +175,7 @@ void iso_gpu(uint64_t ns) { observe(8, (ns+500)/1000); }
 uint64_t iso_quantile(uint32_t stage, uint32_t pct) {
     if (stage >= stages) return 0;
     const Histogram *h = &timings.h[stage];
+    if (pct == 102) return h->n;
     if (!h->n || pct == 100) return h->max;
     if (pct == 101) return h->at;
     uint64_t target = (uint64_t)h->n * pct / 100;

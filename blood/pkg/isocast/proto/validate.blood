@@ -19,8 +19,27 @@ priv fn encoder(mut out: Vec<Problem>, path: str, codec: str, container: str, de
     let codecs: Vec<str> = ["h264", "hevc", "av1", "prores", "prores422", "prores422_proxy",
         "prores422_lt", "prores422_hq", "prores4444"]
     if !codecs.contains(codec) { issue(mut out, "$path.codec", "expected h264, hevc, av1 or prores") }
-    if container != "mov" && container != "mp4" { issue(mut out, "$path.container", "expected mov or mp4") }
+    if container != "mov" && container != "mp4" && container != "mkv" { issue(mut out, "$path.container", "expected mov, mp4 or mkv") }
+    if container == "mkv" && codec != "hevc" && codec != "h264" { issue(mut out, "$path.codec", "use h264 or hevc for mkv") }
     if depth != 8 && depth != 10 { issue(mut out, "$path.bit_depth", "expected 8 or 10") }
+}
+
+priv fn check_rates(mut out: Vec<Problem>, path: str, enc: std.json.Value) {
+    let mode = rate_mode(enc)
+    if mode != "quality" && mode != "cbr" && mode != "vbr" && mode != "qvbr" {
+        issue(mut out, "$path.rate_control", "expected quality, cbr, vbr or qvbr")
+    }
+    let q = encoder_quality(enc)
+    if q == 0 || q > 100 { issue(mut out, "$path.quality", "expected 1..100 or low, medium, high, very_high, incredible") }
+    for key in ["bitrate_kbps", "target_kbps", "max_bitrate_kbps", "max_kbps"] {
+        if get(enc, key).is_null() { continue }
+        let n = number(enc, key, 0)
+        if n == 0 || n > 4294967295 { issue(mut out, "$path.$key", "expected a positive 32-bit bitrate in kbps") }
+    }
+    let target = number(enc, "bitrate_kbps", number(enc, "target_kbps", 0))
+    if mode == "vbr" && number(enc, "max_bitrate_kbps", number(enc, "max_kbps", target)) < target {
+        issue(mut out, "$path.max_bitrate_kbps", "expected at least the target bitrate")
+    }
 }
 
 priv fn unique(mut out: Vec<Problem>, mut ids: Vec<str>, path: str, id: str) {
@@ -53,9 +72,11 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     if c.bit_depth != 8 && c.bit_depth != 10 && c.bit_depth != 16 { issue(mut out, "canvas.bit_depth", "expected 8, 10 or 16") }
     if r.folder.is_empty() { issue(mut out, "recording.folder", "expected a recording folder") }
     encoder(mut out, "recording.program.encoder", r.codec, r.container, r.bit_depth)
+    check_rates(mut out, "recording.program.encoder", r.encoder)
     if r.enabled { size(mut out, "recording.program", r.width, r.height, c.fps, yuv) }
     let iso = get(r.iso, "encoder")
     if iso.is_object() {
+        check_rates(mut out, "recording.iso.encoder", iso)
         encoder(mut out, "recording.iso.encoder", text(iso, "codec", r.codec), text(iso, "container", r.container),
             dimension(iso, "bit_depth", r.bit_depth))
     }
@@ -68,6 +89,7 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     }
     let canvas_ids: Vec<str> = ["main"]
     for extra in s.canvases {
+        check_rates(mut out, "canvases.${extra.id}.recording.encoder", get(extra.recording, "encoder"))
         unique(mut out, mut canvas_ids, "canvases", extra.id)
         size(mut out, "canvases.${extra.id}", extra.width, extra.height, extra.fps, true)
     }
@@ -93,6 +115,22 @@ pub fn validate(s: Setup) -> Vec<Problem> {
             if !it.scene.is_empty() && !scenes.contains(it.scene) { issue(mut out, "$path.scene", "unknown scene ${it.scene}") }
             if it.w <= 0.0 || it.h <= 0.0 { issue(mut out, "$path.rect", "expected positive width and height") }
             if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
+        }
+    }
+    let safe = text(s.cover, "scene", "")
+    if !safe.is_empty() {
+        if !scenes.contains(safe) { issue(mut out, "cover.scene", "unknown scene $safe") }
+        // Check hidden layers too. A cover must never expose a captured screen.
+        for scene in s.scenes {
+            if scene.id != safe { continue }
+            for it in scene.items {
+                if !it.scene.is_empty() { issue(mut out, "cover.scene", "nested scene ${it.scene} is not a safe cover") }
+                for src in s.sources {
+                    if src.id == it.source && (src.kind == "display" || src.kind == "window" || src.kind == "camera" || src.kind == "application") {
+                        issue(mut out, "cover.scene", "capture source ${src.id} is not a safe cover")
+                    }
+                }
+            }
         }
     }
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
@@ -149,11 +187,30 @@ priv fn validate_stream(mut out: Vec<Problem>, s: std.json.Value, path: str) {
         }
     }
     let server = text(s, "server", "")
-    if !get(s, "server").is_null() && !valid_server(server) {
+    if !get(s, "server").is_null() && !valid_server(server) && !(path == "stream.destinations" && destination_url(server)) {
         issue(mut out, "$path.server", "expected an RTMP or RTMPS server URL without credentials")
     }
     let rate = number(s, "video_bitrate_kbps", 6000)
     if rate < 200 || rate > 50000 { issue(mut out, "$path.video_bitrate_kbps", "expected 200..50000 kbps") }
+}
+
+// A secondary endpoint can carry non-secret routing metadata. Never
+// accept publish credentials, encoded argument names or fragments here.
+priv fn destination_url(server: str) -> bool {
+    let parts = server.split_once("?") ?? return false
+    if server.len() > 4096 || !valid_server(parts.before) || parts.after.is_empty() { return false }
+    for field in parts.after.split("&") {
+        let pair = field.split_once("=") ?? return false
+        let keys: Vec<str> = ["app", "backup", "region", "tag", "vhost"]
+        if !keys.contains(pair.before) || pair.after.is_empty() { return false }
+        let value: [u8] = pair.after
+        for b in value {
+            if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_') {
+                return false
+            }
+        }
+    }
+    true
 }
 
 pub fn valid_server(server: str) -> bool {
@@ -175,7 +232,7 @@ priv fn shape(mut out: Vec<Problem>, v: std.json.Value) {
         let enc = get(program, "encoder")
         if !get(enc, "codec").is_str() { issue(mut out, "recording.program.encoder.codec", "expected h264, hevc, av1 or prores") }
         if !get(enc, "container").is_null() && !get(enc, "container").is_str() {
-            issue(mut out, "recording.program.encoder.container", "expected mov or mp4")
+            issue(mut out, "recording.program.encoder.container", "expected mov, mp4 or mkv")
         }
     }
     for scene in items(get(v, "scenes")) {
@@ -184,7 +241,7 @@ priv fn shape(mut out: Vec<Problem>, v: std.json.Value) {
         if !rows.is_null() && !rows.is_array() { issue(mut out, "scenes.$id.items", "expected an array") }
         for it in items(rows) {
             if text(it, "source", "").is_empty() && text(it, "scene", "").is_empty() &&
-                !get(it, "children").is_array() && !get(it, "content").is_object() {
+                !get(it, "children").is_array() && !get(it, "content").is_object() && text(get(it, "style"), "background", "").is_empty() {
                 issue(mut out, "scenes.$id.items.source", "expected a source, nested scene, children or content")
             }
         }

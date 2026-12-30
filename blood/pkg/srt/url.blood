@@ -1,0 +1,98 @@
+namespace srt
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Caller, Listener, Rendezvous }
+
+/// The input URL remains the caller's responsibility. Wipe the parsed
+/// passphrase when finished. Latency is in ms; maxbw is bytes per second.
+pub struct Url {
+    pub host: str, pub port: u16, pub mode: Mode = .Caller, pub latency: u16 = 120
+    pub stream_id: str = "", pub pbkeylen: u8 = 0, pub maxbw: i64 = -1
+    priv password: Vec<u8> = Vec.new<u8>()
+}
+impl std.Show for Url {
+    fn show(u: Self, mut s: str) { s.push("srt://${u.host}:${u.port}?mode=${u.mode}&passphrase=[redacted]") }
+}
+pub fn Url.passphrase(u: Url) -> [u8] from { u } { u.password.view_of() }
+pub fn Url.wipe(mut u: Url) { u.password.zeroize() }
+
+priv fn clean(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if ch.c < 32 || (ch.c >= 127 && ch.c < 160) { return false }
+        i += ch.len
+    }
+    true
+}
+pub fn parse_url(text: str) -> Url fails { Error } {
+    if text.len() > 4096 || !text.starts_with("srt://") || !clean(text) { fail .Url }
+    let u = std.url.parse_view(text) ?? fail .Url
+    let port = u.port ?? fail .Url
+    let raw: [u8] = text
+    let end = raw.find_byte(6, raw.len(), '?')
+    if u.host.is_empty() || u.host.len() > 255 || port == 0 || u.fragment.is_some() ||
+        !u.path.is_empty() && u.path != "/" || raw.find_byte(6, end, '@') != end ||
+        u.host.contains("%") || u.host.contains(" ") || u.host.contains("\\") { fail .Url }
+    let result = Url { host: u.host.to_owned(), port }
+    errdefer result.wipe()
+    let seen = 0u8
+    if end < raw.len() {
+        let pos = end + 1
+        while pos <= raw.len() {
+            let stop = raw.find_byte(pos, raw.len(), '&')
+            let pair = text[pos..stop]
+            pos = stop + 1
+            let i = pair.find("=") ?? fail .Url
+            let key = pair[..i]
+            let value = std.text.with_capacity(pair.len())
+            defer std.text.zeroize(mut value)
+            std.url.decode_segment(pair[i+1..], mut value) ?? fail .Url
+            if value.is_empty() || !clean(value) { fail .Url }
+            let bit = 0u8
+            if key == "mode" {
+                bit = 1
+                result.mode = match value {
+                    "caller" => .Caller, "listener" => .Listener, "rendezvous" => .Rendezvous, _ => fail .Url
+                }
+            } else if key == "streamid" {
+                bit = 2
+                if value.len() > 512 { fail .Url }
+                result.stream_id = value.clone()
+            } else if key == "passphrase" {
+                bit = 4
+                if value.len() < 10 || value.len() > 79 { fail .Url }
+                let bytes: [u8] = value
+                if (seen & bit) != 0 { fail .Url }
+                result.password = bytes.to_vec()
+            } else {
+                let number = std.num.parse_i64(value) ?? fail .Url
+                if key == "latency" && number >= 0 && number <= 65535 {
+                    bit = 8; result.latency = number.to_u16()
+                } else if key == "pbkeylen" && (number == 16 || number == 24 || number == 32) {
+                    bit = 16; result.pbkeylen = number.to_u8()
+                } else if key == "maxbw" && number >= -1 { bit = 32; result.maxbw = number }
+                else { fail .Url }
+            }
+            if (seen & bit) != 0 { fail .Url }
+            seen |= bit
+        }
+    }
+    result
+}
+
+test "URL options and redaction" {
+    let url = parse_url("srt://[::1]:9000?mode=listener&latency=220&streamid=%23!::r=live&passphrase=long%20phrase&pbkeylen=24&maxbw=800000")?
+    defer url.wipe()
+    assert url.port == 9000 && url.latency == 220 && url.stream_id == "#!::r=live"
+    assert url.mode == .Listener && url.pbkeylen == 24 && url.maxbw == 800000
+    assert std.bytes.eq(url.passphrase(), b"long phrase") && !"$url".contains("phrase=long")
+    assert "$url".contains("[redacted]") && !"$url".contains("long")
+    assert parse_url("srt://host:1?mode=rendezvous")?.mode == .Rendezvous
+    assert parse_url("srt://host:65535")?.mode == .Caller
+    for bad in ["x", "x:0", "x:65536", "user@x:80", "x:1?mode=other", "x:1?latency=65536",
+        "x:1?passphrase=x", "x:1?pbkeylen=8", "x:1?maxbw=-2", "x:1?streamid=%00",
+        "x:1?streamid=a%0D", "x:1?mode=caller&mode=caller", "x:1?streamid=%Xz", "x:1\n"] {
+        assert (try parse_url("srt://$bad")) is .Err(.Url)
+    }
+}

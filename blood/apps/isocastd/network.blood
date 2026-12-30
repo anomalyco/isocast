@@ -6,6 +6,7 @@ priv struct Uplink {
     need_key: bool = false, key_at: u64 = 0,
     audio_bytes: u64 = 0, video_bytes: u64 = 0,
     payloads: Vec<Payload> = [], serial: u64 = 0, stats: isocast.control.StreamStats = isocast.control.StreamStats {},
+    vod: bool = false, main_audio: Vec<Waiting> = [], clean_audio: Vec<Waiting> = [],
     first: Option<i64> = .None, pending: Vec<Waiting> = [],
     audio_origin: Option<i64> = .None, aud: i64 = -1, vid: i64 = -1, idr: u64 = 0, tls_version: str = "", failed: bool = false,
 }
@@ -30,7 +31,7 @@ priv fn client_tls(host: str) -> tlsx.ClientConfig
     move cfg
 }
 
-priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret)
+priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool)
     -> Uplink needs { Native, reactor.Reactor, audiograph.coreaudio.Sys, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
     let st = setup.stream
     let .Some(endpoint) = rtmp.parse_url(st.server) else { fail fault("invalid RTMP server") }
@@ -48,10 +49,11 @@ priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.
     let asc = aac.AudioSpecificConfig { sample_rate: 48000, channel_config: 2 }.build() ?? fail fault("stream ASC")
     let media = rtmp.Config { video_config: header.to_vec(), width: st.width, height: st.height, fps: setup.canvas.fps.to_f64(),
         kbps: st.video_bitrate_kbps.to_u32(), main: rtmp.Track { config: asc, kbps: st.audio_bitrate_kbps.to_u32() } }
+    if vod { media.extra.push(rtmp.Track { id: 1, config: media.main.config.clone(), kbps: media.main.kbps }) }
     // Let a productive socket recover after a pause in media production.
     // This is token credit, not queued data. At the usual rate the pacer
     // refills 3 s of media in 2.5 s. Socket pressure still sheds at 350 ms.
-    let kbps = st.video_bitrate_kbps+st.audio_bitrate_kbps
+    let kbps = st.video_bitrate_kbps+st.audio_bitrate_kbps*(if vod { 2u64 } else { 1u64 })
     let credit = std.num.clamp(kbps*375, 262144u64, 4194304u64)
     let pacing = rtmp.Options { bps: kbps*1200, burst_bytes: credit,
         limits: rtmp.Limits { soft_us: 350000, hard_us: 1500000, bytes: 4194304, packets: 192 } }
@@ -66,7 +68,7 @@ priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.
         let conn = tlsx.Tls.open_client(cfg) ?? fail fault("RTMPS TLS initialization")
         tls.push_linear(move conn)
     }
-    Uplink { fd, publisher, queue, ready: !secure }
+    Uplink { fd, publisher, queue, vod, ready: !secure }
 }
 
 priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
@@ -76,13 +78,13 @@ priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
 priv fn release_ready(mut u: Uplink, flush: bool) {
     while !u.pending.is_empty() {
         let earliest = u.pending[u.pending.len()-1].stamp
-        if !flush && u.pending.len() < 24 && earliest > std.num.min(u.aud, u.vid) { break }
+        if !flush && u.pending.len() < 96 && earliest > std.num.min(u.aud, u.vid) { break }
         let row = u.pending.pop() ?? break
         let p = row.item
         let t = mediatime.rescale(row.stamp, 1000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? continue
         u.serial += 1
         let packet = rtmp.Packet { packet_id: u.serial, len: p.len, dts_us: t, pts_us: t, epoch: p.epoch }
-        let ok = if p.audio { u.publisher.enqueue_audio(packet, 0) }
+        let ok = if p.audio { u.publisher.enqueue_audio(packet, if p.archive { 1u8 } else { 0u8 }) }
             else { u.publisher.enqueue_video(packet, if p.key { rtmp.Picture.Key } else { rtmp.Picture.Reference }) }
         if ok { u.payloads.push(Payload { id: u.serial, audio: p.audio, key: p.key && !p.audio, bytes: row.data }) }
         else if p.audio { u.stats.audio_dropouts += 1 }
@@ -91,6 +93,20 @@ priv fn release_ready(mut u: Uplink, flush: bool) {
 }
 
 priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
+    if !p.audio || !u.vod { enqueue_one(mut u, p, move bytes); return }
+    if u.first.is_none() { return }
+    let row = Waiting { stamp: p.pts, item: p, data: bytes }
+    if p.archive { u.clean_audio.push(row) } else { u.main_audio.push(row) }
+    if u.clean_audio.len() > 32 || u.main_audio.len() > 32 { u.failed = true; return }
+    if u.clean_audio.is_empty() || u.main_audio.is_empty() { return }
+    let live = u.main_audio.try_remove(0) ?? return
+    let clean = u.clean_audio.try_remove(0) ?? return
+    clean.item.pts = live.item.pts
+    enqueue_one(mut u, live.item, move live.data)
+    enqueue_one(mut u, clean.item, move clean.data)
+}
+
+priv fn enqueue_one(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
     if bytes.is_empty() || !(u.publisher.state() is .Live) { return }
     if u.first.is_none() {
         if p.audio || !p.key { return }

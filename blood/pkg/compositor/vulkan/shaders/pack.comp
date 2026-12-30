@@ -1,0 +1,166 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D canvas;
+layout(std430, binding = 1) writeonly buffer Pixels { uint8_t pixels[]; };
+layout(std430, binding = 2) writeonly buffer Chroma { uint8_t chroma[]; };
+layout(push_constant) uniform Pack {
+    uvec2 size;
+    uint format;
+    uint matrix;
+    uint fullRange;
+    uint site;
+    uint transfer;
+    uint filterMode;
+    uint keyFill;
+    uint pitch;
+    uint uvPitch;
+    uint offset;
+    uint uvOffset;
+} p;
+
+vec3 toLinear(vec3 v) {
+    if (p.transfer > 1) return v;
+    v = clamp(v, 0.0, 1.0);
+    if (p.transfer == 0)
+        return mix(pow((v + .055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(.04045)));
+    return mix(pow((v + .099) / 1.099, vec3(1.0 / .45)), v / 4.5, lessThan(v, vec3(.081)));
+}
+
+vec3 fromLinear(vec3 v) {
+    if (p.transfer > 1) return v;
+    v = clamp(v, 0.0, 1.0);
+    if (p.transfer == 0)
+        return mix(1.055 * pow(v, vec3(1.0 / 2.4)) - .055, v * 12.92, lessThanEqual(v, vec3(.0031308)));
+    return mix(1.099 * pow(v, vec3(.45)) - .099, v * 4.5, lessThan(v, vec3(.018)));
+}
+
+vec4 tap(ivec2 q) {
+    vec4 c = texelFetch(canvas, q, 0);
+    return vec4(toLinear(c.rgb), c.a);
+}
+
+// A footprint is in source coordinates. Alpha never passes through the transfer curve.
+vec4 scaled(ivec2 q) {
+    ivec2 src = textureSize(canvas, 0);
+    q = max(q, ivec2(0));
+    if (ivec2(p.size) == src) return texelFetch(canvas, q, 0);
+    vec2 ratio = vec2(src) / vec2(p.size);
+    vec4 result;
+    if (all(equal(ratio, vec2(2)))) {
+        ivec2 a = q * 2;
+        result = (tap(a) + tap(a + ivec2(1, 0)) + tap(a + ivec2(0, 1)) + tap(a + 1)) * .25;
+    } else if (p.filterMode == 0) {
+        vec2 center = (vec2(q) + .5) * ratio - .5;
+        vec2 f = fract(center);
+        ivec2 a = ivec2(floor(center));
+        ivec2 b = min(a + 1, src - 1);
+        a = max(a, ivec2(0));
+        result = mix(mix(tap(a), tap(ivec2(b.x, a.y)), f.x),
+                     mix(tap(ivec2(a.x, b.y)), tap(b), f.x), f.y);
+    } else {
+        vec2 lo = vec2(q) * ratio, hi = vec2(q + 1) * ratio;
+        ivec2 end = min(ivec2(ceil(hi)), src);
+        vec4 sum = vec4(0);
+        float area = 0.0;
+        for (int y = int(lo.y); y < end.y; ++y) {
+            float dy = min(hi.y, y + 1.0) - max(lo.y, float(y));
+            for (int x = int(lo.x); x < end.x; ++x) {
+                float dx = min(hi.x, x + 1.0) - max(lo.x, float(x));
+                sum += tap(ivec2(x, y)) * (dx * dy);
+                area += dx * dy;
+            }
+        }
+        result = sum / max(area, 1e-12);
+    }
+    return vec4(fromLinear(result.rgb), clamp(result.a, 0.0, 1.0));
+}
+
+float luma(vec3 c) {
+    vec3 k = p.matrix == 2 ? vec3(.2990, .5870, .1140)
+           : p.matrix == 3 ? vec3(.2627, .6780, .0593) : vec3(.2126, .7152, .0722);
+    return dot(k, c);
+}
+
+void writeLuma(uint i, vec4 c, bool ten) {
+    float y = clamp(p.keyFill == 2 ? c.a : luma(c.rgb), 0.0, 1.0);
+    float v = p.fullRange != 0 ? y * (ten ? 1023.0 : 255.0) : (16 + 219 * y) * (ten ? 4 : 1);
+    uint code = uint(roundEven(v));
+    if (ten) code <<= 6;
+    pixels[i] = uint8_t(code);
+    if (ten) pixels[i + 1] = uint8_t(code >> 8);
+}
+
+void writeChroma(uint i, vec3 c, bool ten) {
+    vec2 divisor = p.matrix == 2 ? vec2(1.7720, 1.4020)
+                 : p.matrix == 3 ? vec2(1.8814, 1.4746) : vec2(1.8556, 1.5748);
+    vec2 cc = clamp((c.br - luma(c)) / divisor, -.5, .5);
+    float top = ten ? 1023.0 : 255.0;
+    float span = p.fullRange != 0 ? top : (ten ? 896.0 : 224.0);
+    uvec2 code = uvec2(clamp(roundEven((ten ? 512.0 : 128.0) + cc * span), 0.0, top));
+    if (ten) {
+        code <<= 6;
+        chroma[i] = uint8_t(code.x);
+        chroma[i + 1] = uint8_t(code.x >> 8);
+        chroma[i + 2] = uint8_t(code.y);
+        chroma[i + 3] = uint8_t(code.y >> 8);
+    } else {
+        chroma[i] = uint8_t(code.x);
+        chroma[i + 1] = uint8_t(code.y);
+    }
+}
+
+void store32(uint i, uint value) {
+    pixels[i] = uint8_t(value);
+    pixels[i + 1] = uint8_t(value >> 8);
+    pixels[i + 2] = uint8_t(value >> 16);
+    pixels[i + 3] = uint8_t(value >> 24);
+}
+
+void main() {
+    bool rgb = p.format <= 2;
+    uvec2 xy = gl_GlobalInvocationID.xy * (rgb ? 1 : 2);
+    if (any(greaterThanEqual(xy, p.size))) return;
+    ivec2 q = ivec2(xy);
+    uint row = p.offset + p.pitch * xy.y;
+    vec4 a = scaled(q);
+    if (rgb) {
+        if (p.keyFill == 2) a.rgb = a.aaa;
+        if (p.keyFill != 0) a.a = 1;
+        if (p.format == 2) {
+            store32(row + 8 * xy.x, packHalf2x16(a.rg));
+            store32(row + 8 * xy.x + 4, packHalf2x16(a.ba));
+        } else {
+            store32(row + 4 * xy.x, packUnorm4x8(a.bgra));
+        }
+        return;
+    }
+    // One invocation owns a complete 2x2 luma block and its chroma pair.
+    bool ten = p.format == 4;
+    uint stepX = ten ? 2 : 1;
+    uint i = row + stepX * xy.x;
+    vec4 b = scaled(q + ivec2(1, 0));
+    vec4 c = scaled(q + ivec2(0, 1));
+    vec4 d = scaled(q + 1);
+    writeLuma(i, a, ten);
+    writeLuma(i + stepX, b, ten);
+    writeLuma(i + p.pitch, c, ten);
+    writeLuma(i + p.pitch + stepX, d, ten);
+    vec3 avg = vec3(0);
+    if (p.keyFill != 2) {
+        if (p.site == 1) {
+            avg = .25 * (a.rgb + b.rgb + c.rgb + d.rgb);
+        } else {
+            // Use global coordinates across workgroup boundaries, clamping only at the frame edge.
+            vec3 mid = .25 * (scaled(q - ivec2(1, 0)).rgb + 2 * a.rgb + b.rgb);
+            vec3 bot = .25 * (scaled(q + ivec2(-1, 1)).rgb + 2 * c.rgb + d.rgb);
+            avg = .5 * (mid + bot);
+            if (p.site == 2) {
+                vec3 top = .25 * (scaled(q - 1).rgb + 2 * scaled(q - ivec2(0, 1)).rgb
+                                  + scaled(q + ivec2(1, -1)).rgb);
+                avg = .25 * (top + 2 * mid + bot);
+            }
+        }
+    }
+    writeChroma(p.uvOffset + p.uvPitch * (xy.y / 2) + stepX * xy.x, avg, ten);
+}

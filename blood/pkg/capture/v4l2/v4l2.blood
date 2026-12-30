@@ -1,0 +1,250 @@
+/// Nonblocking single-planar V4L2. Reserve frame banks 0xd400..0xd43f for
+/// this layer. Return every token after readers finish, before closing.
+/// Native modes include MJPG for discovery; compressed streams require a
+/// decoder and have no raw output format here.
+namespace capture.v4l2
+
+@repr(C)
+pub struct RawDevice {
+    pub width: u32 = 0, pub height: u32 = 0, pub num: u32 = 0, pub den: u32 = 0,
+    pub fourcc: u32 = 0, pub output: u32 = 0,
+    pub max_width: u32 = 0, pub max_height: u32 = 0, pub step_width: u32 = 0, pub step_height: u32 = 0,
+    pub min_num: u32 = 0, pub min_den: u32 = 0, pub step_num: u32 = 0, pub step_den: u32 = 0,
+    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub uid: [u8; 64] = [0u8; 64], pub name: [u8; 64] = [0u8; 64],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSample {
+    pub token: u64 = 0, pub epoch: u64 = 0, pub pts: i64 = 0, pub duration: i64 = 0,
+    pub width: u32 = 0, pub height: u32 = 0, pub discontinuity: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawHealth {
+    pub captured: u64 = 0, pub dropped: u64 = 0, pub last: i64 = 0,
+    pub stale: u32 = 0, pub offline: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    fn permission_status() -> u32 = "blood_v4l2_permission_status"
+    priv fn conversion_test() -> bool = "blood_v4l2_conversion_test"
+    fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_v4l2_list_devices"
+    fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, fourcc: u32,
+            capacity: u16, epoch: u64, mut key: u64) -> i32 = "blood_v4l2_open"
+    fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_v4l2_poll"
+    fn release(key: u64, token: u64) -> i32 = "blood_v4l2_release"
+    fn health(key: u64, mut out: RawHealth) -> i32 = "blood_v4l2_health"
+    fn set_epoch(key: u64, epoch: u64) -> i32 = "blood_v4l2_set_epoch"
+    fn set_paused(key: u64, paused: u32) -> i32 = "blood_v4l2_set_paused"
+    fn close(key: u64) = "blood_v4l2_close"
+}
+
+@derive(std.Eq, Copy)
+pub enum Permission { NotDetermined, Denied, Granted }
+
+pub fn permission_status() -> Permission needs { Sys } {
+    match Sys.permission_status() { 0 => .NotDetermined, 1 => .Granted, _ => .Denied }
+}
+
+/// Camera access is controlled by device permissions; no interactive prompt.
+pub fn request_permission() needs { Sys } fails { capture.Error } {
+    if permission_status() != .Granted { fail .Disabled }
+}
+
+priv fn checked(rc: i32) fails { capture.Error } {
+    match rc {
+        0 => (), -1 => fail .InvalidSource, -2 => fail .InvalidConfig,
+        -3 => fail .Overflow, _ => fail .Disabled,
+    }
+}
+
+/// One row per native mode/interval. For stepwise sizes the rate range is
+/// sampled at the minimum size. Interval steps are in seconds, rates in Hz.
+pub fn modes() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
+    let rows = Vec.filled(64, RawDevice {})
+    loop {
+        let n = Sys.list_devices(mut rows)
+        if n == -3 && rows.len() < 8192 {
+            rows = Vec.filled(rows.len() * 2, RawDevice {})
+            continue
+        }
+        if n < 0 { checked(n)? }
+        if n.to_u64() > rows.len() { fail .Overflow }
+        rows.truncate(n.to_u64())
+        return rows
+    }
+}
+
+priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
+    if d.id_len == 0 || d.id_len > 64 || d.name_len > 64 { fail .InvalidConfig }
+    let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
+    let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+    let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
+    let formats: Vec<frame.PixelFormat> = []
+    if d.output == 1 { formats.push(.Nv12) }
+    if d.output == 2 { formats.push(.Bgra8) }
+    capture.DeviceInfo { id, name, kind: .Camera, width: d.width, height: d.height, rate,
+        formats, is_default: (d.flags & 1) != 0, is_network: false, is_hdr: false,
+        is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
+}
+
+@derive(Copy)
+priv struct Video { priv format: frame.PixelFormat, priv color: frame.ColorInfo }
+
+priv fn shutdown(move state: Mutex<Map<u64, Video>>) needs { Sys } {
+    let streams = Mutex.into_inner(move state)
+    for key in streams.keys_view() { Sys.close(key) }
+}
+
+priv fn key(s: capture.Source, issuer: capture.Source.Issuer) -> u64 fails { capture.Error } {
+    let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+pub layer Live: capture.Capture needs { Sys } {
+    let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
+    let state: Mutex<Map<u64, Video>> = Mutex.new(Map.new<u64, Video>())
+    defer shutdown(move state)
+
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } {
+        let result: Vec<capture.DeviceInfo> = []
+        for row in modes()? {
+            let d = describe(row)?
+            if result.is_empty() || result[result.len()-1].id != d.id {
+                result.push(d)
+            } else {
+                let last = result.len()-1
+                if result[last].formats.is_empty() && !d.formats.is_empty() {
+                    result[last] = d
+                } else if result[last].width == d.width && result[last].height == d.height &&
+                          result[last].rate == d.rate && !d.formats.is_empty() &&
+                          !result[last].formats.contains(d.formats[0]) {
+                    result[last].formats.push(d.formats[0])
+                }
+            }
+        }
+        result
+    }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        if !(config.kind is .Camera) || !(config.format is .Nv12 | .Bgra8) ||
+           config.device_id.is_empty() || config.width == 0 || config.height == 0 ||
+           config.width > 16384 || config.height > 16384 || config.max_inflight == 0 ||
+           config.max_inflight > 64 || config.rate.num() > 0x7fff_ffff || config.rate.den() > 0xffff_ffff ||
+           (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
+        if config.format.is_yuv() && (config.color.range is .Full ||
+           config.width % 2 != 0 || config.height % 2 != 0) { fail .InvalidConfig }
+        let code = if config.format is .Nv12 { 1u32 } else { 2u32 }
+
+        let handle = 0u64
+        checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
+            config.rate.den().to_u32(), code, config.max_inflight, config.epoch, mut handle))?
+        state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
+        capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
+        let id = key(s, issuer)?
+        let .Some(video) = state.with { mut streams => streams.lookup(id) } else { fail .InvalidSource }
+        let raw = RawSample {}
+        match Sys.poll(id, mut raw) {
+            0 => .None,
+            1 => .Some(.Video(frame.SurfaceDesc { width: raw.width, height: raw.height,
+                format: video.format, color: video.color, token: frame.Token.from_bits(raw.token),
+                pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 } })),
+            2 => .Some(.Disconnected("Camera disconnected")),
+            -3 => fail .Overflow,
+            -4 => fail .Disabled,
+            _ => fail .InvalidSource,
+        }
+    }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } {
+        let rc = Sys.release(key(s, issuer)?, token.bits())
+        if rc == -2 { fail .InvalidToken }
+        checked(rc)?
+    }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } {
+        let raw = RawHealth {}
+        checked(Sys.health(key(s, issuer)?, mut raw))?
+        capture.Health { state: if raw.offline != 0 { .Offline } else { .Healthy },
+            captured_frames: raw.captured, dropped_frames: raw.dropped, last_frame_tick: raw.last, stale_ms: raw.stale }
+    }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
+        checked(Sys.set_epoch(key(s, issuer)?, epoch))?
+    }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
+        checked(Sys.set_paused(key(s, issuer)?, if paused { 1 } else { 0 }))?
+    }
+    fn close(move s: capture.Source) {
+        match s.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let id = (gen.to_u64() << 32) | slot.to_u64()
+                let _ = state.with { mut streams => streams.remove(id) }
+                Sys.close(id)
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "padded YUYV, chroma averaging and packed RGB conversion" {
+    provide { Sys } { assert Sys.conversion_test() }
+}
+
+test "camera discovery, missing devices and stale handles" {
+    provide { Sys, Live } {
+        let status = permission_status()
+        assert status is .Granted | .Denied | .NotDetermined
+        let devices = capture.Capture.list_devices()?
+        if status == .NotDetermined { assert devices.is_empty() }
+        for device in devices {
+            assert device.kind is .Camera
+            assert !device.id.is_empty() && !device.name.is_empty() && device.rate.num() > 0
+        }
+        let other = capture.Source.mint(capture.Source.Issuer.next(), 0, 1)
+        let result = try capture.Capture.poll(mut other)
+        other.abandon()
+        assert result is .Err(.InvalidSource)
+        let sample = RawSample {}
+        assert Sys.poll(0, mut sample) == -1
+        assert Sys.release(1, 1) == -1 && Sys.set_epoch(1, 2) == -1 && Sys.set_paused(1, 1) == -1
+        let cfg = capture.Config { device_id: "/dev/video64", kind: .Camera, width: 640, height: 360,
+            rate: mediatime.Rate.new(30, 1)?, format: .Nv12, color: frame.ColorInfo.bt709() }
+        let refused = try capture.Capture.open(cfg)
+        match move refused {
+            .Err(e) => assert e is .InvalidSource,
+            .Ok(s) => { capture.Capture.close(move s); assert false },
+        }
+    }
+}
+
+test "opt-in loopback camera honors epoch, pause, lease and close" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        let .Some(path) = std.sys.Env.var_non_empty("BLOOD_V4L2_TEST_DEVICE") else {
+            let state = RawHealth {}
+            assert Sys.health(0, mut state) == -1
+            return
+        }
+        let cfg = capture.Config { device_id: path, kind: .Camera, width: 320, height: 240,
+            rate: mediatime.Rate.new(30, 1)?, format: .Nv12, color: frame.ColorInfo.bt709(), epoch: 8 }
+        let camera = capture.Capture.open(cfg)?
+        defer capture.Capture.close(move camera)
+        capture.Capture.set_paused(mut camera, true)?
+        assert (capture.Capture.poll(mut camera)?) is .None
+        capture.Capture.set_epoch(mut camera, 9)?
+        capture.Capture.set_paused(mut camera, false)?
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() - start < 3_000_000_000 {
+            if capture.Capture.poll(mut camera)? is .Some(.Video(v)) {
+                assert v.epoch == 9 && v.pts > 0 && v.duration > 0 && v.width == 320 && v.height == 240
+                capture.Capture.release(mut camera, v.token)?
+                assert (try capture.Capture.release(mut camera, v.token)) is .Err(.InvalidToken)
+                assert (capture.Capture.health(camera)?).captured_frames > 0
+                return
+            }
+        }
+        assert false
+    }
+}

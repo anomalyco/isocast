@@ -1,0 +1,345 @@
+/// Isocast's desktop window. `isocast-ui` talks to the daemon at
+/// `ISOCAST_SOCKET`; `--demo` shows a sample show without one.
+namespace isocast_ui
+
+pub struct App {
+    pub model: Model
+    pub fd: i32 = -1
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub width: f32 = 1280.0
+    pub height: f32 = 800.0
+}
+
+priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
+
+Opens the Isocast window. With ISOCAST_SOCKET set it controls the isocastd
+daemon listening there; it never starts one. Without it, or with --demo, it
+shows a sample show you can click through.
+
+  --demo           Sample show, no daemon.
+  --snapshot DIR   Render the main screens at 1280x800 and 1440x900 to DIR as PNG,
+                   check their layout, list native layer holes in .surfaces
+                   files, then exit (1 if any check fails).
+  --version        Print the version.
+  --help           Print this help.
+
+Environment:
+  ISOCAST_SOCKET   Path of the daemon's control socket.
+  ISOCAST_FONTS    Folder holding the Mona Sans, Hubot Sans and Martian Mono .ttf files.
+  ISOCAST_METERS   Shared-memory name of the daemon's AGM1 meter block (for example /isocast-meters).
+"
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1000000 }
+
+priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }) } })
+    if a.fd >= 0 { sh.fd(a.fd, Msg.Readable) }
+    if !a.model.native && a.model.rec is .Recording { sh.every("clock", std.time.millis(1000), Msg.Clock) }
+}
+
+priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
+
+priv fn drop_link(mut a: App, mut link: Option<Link>, why: str) needs { std.os.Libc } {
+    a.fd = -1
+    match move link.take() {
+        .Some(l) => {
+            let Link { fd, path } = move l
+            a.model.note = "Lost isocastd at $path: $why"
+            if (try std.os.close(move fd)).err() is .Some(e) { a.model.note = "${a.model.note} (close: ${e.message()})" }
+        }
+        .None => {}
+    }
+    a.model.connected = false
+}
+
+priv fn close_link(move link: Option<Link>) needs { std.os.Libc } fails { std.os.Errno } {
+    match move link {
+        .Some(l) => {
+            let Link { fd, .. } = move l
+            std.os.close(move fd)?
+        }
+        .None => {}
+    }
+}
+
+/// Runs the reducer's commands; true when one of them asks to quit.
+pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool needs { std.os.Libc } {
+    let quit = false
+    for c in move out {
+        match move c {
+            .Call { id, method, params } => {
+                let line = request_line(id, method, move params)
+                let failed = if link is .Some(l) { (try std.os.write_all(l.fd, line)).err() } else { Option<std.os.Errno>.None }
+                if failed is .Some(e) { drop_link(mut a, mut link, e.message()) }
+            }
+            .Quit => quit = true
+        }
+    }
+    quit
+}
+
+/// Drains the socket and feeds each complete line to the reducer.
+pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc } {
+    let closed = ""
+    loop {
+        let got: Result<u64, std.os.Errno> = if link is .Some(l) { try a.inbox.read_from_fd_upto(l.fd, 65536) } else { .Ok(0) }
+        match got {
+            .Ok(n) => { if n == 0 { closed = "the daemon closed the connection"; break } }
+            .Err(e) => { if e.name() != "EAGAIN" { closed = e.message() }; break }
+        }
+    }
+    let quit = false
+    for line in move take_lines(mut a.inbox) {
+        let out = update(mut a.model, .Reply(line))
+        quit = send_all(mut a, mut link, move out) || quit
+    }
+    if !closed.is_empty() && link.is_some() { drop_link(mut a, mut link, closed) }
+    quit
+}
+
+priv fn step(mut a: App, mut link: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Clock } {
+    a.model.now_ms = wall_ms()
+    let quit = if msg is .Readable { read_link(mut a, mut link) } else {
+        let out = update(mut a.model, move msg)
+        send_all(mut a, mut link, move out)
+    }
+    if quit { cmds.quit() }
+}
+
+priv fn fonts(dir: str) -> ui.app.FontSet needs { std.sys.Fs } {
+    let set = ui.app.FontSet.new()
+    for f in font_files() {
+        let path = "$dir/${f.file}"
+        set.add(f.face, if !dir.is_empty() && (std.sys.Fs.exists(path) ?? false) { path } else { f.fallback })
+    }
+    set
+}
+
+priv fn tabular(mut w: ui.Window) needs { ui.WindowHost } {
+    for face in [FACE_BODY, FACE_BUTTON, FACE_MEDIUM, FACE_TAG, FACE_HEADING] { let _ = w.font_features(face, "tnum") }
+}
+
+priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost } {
+    let font_dir = std.sys.Env.var("ISOCAST_FONTS") ?? ""
+    let socket = if demo_only { "" } else { std.sys.Env.var("ISOCAST_SOCKET") ?? "" }
+    let a = App { model: if socket.is_empty() { demo() } else { Model { mode: .Live, templates: isocast.templates.list() } } }
+    a.model.now_ms = wall_ms()
+    let link: Option<Link> = if socket.is_empty() { .None } else {
+        match try connect(socket) {
+            .Ok(l) => .Some(l)
+            .Err(e) => { a.model.note = "Can't reach isocastd at $socket: ${e.message()}"; .None }
+        }
+    }
+    if link is .Some(l) {
+        a.fd = l.raw()
+        let out = start_live(mut a.model)
+        let _ = send_all(mut a, mut link, move out)
+    } else if socket.is_empty() {
+        a.model.note = if demo_only { "Sample show" } else { "Sample show. Set ISOCAST_SOCKET to control isocastd." }
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_fonts(fonts(font_dir))
+    let attached = false
+    let placed: Vec<Placement> = []
+    let hidden = false
+    while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, move msg, mut cmds) }) {
+        if !attached && r.is_open(ui.app.MAIN) {
+            attached = true
+            a.model.native = UiSurfaceHost.attach(r.window_handle(ui.app.MAIN), font_dir)
+            if !a.model.native { std.sys.Stdio.eprintln("isocast-ui: no native layer host here; monitors and meters are drawn as stills") }
+            let meters = std.sys.Env.var("ISOCAST_METERS") ?? ""
+            if a.model.native && (a.model.mode is .Demo || !meters.is_empty()) {
+                if !UiSurfaceHost.meter_source(if a.model.mode is .Demo { "" } else { meters }) {
+                    a.model.note = "Can't read meters at $meters (needs a /name owned by you, mode 0600)"
+                }
+            }
+            let _ = r.with_window(ui.app.MAIN) { w => tabular(mut w) }
+            r.invalidate(ui.app.MAIN)
+        }
+        if !a.model.native { continue }
+        configure_surfaces(a.model)
+        let want_hidden = !(a.model.sheet is .None)
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if r.take_slot(ix) is .Some(lw) {
+                let now = [Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible }
+                    for p in lw.session.scene.surfaces()]
+                if !same_places(now, placed) || want_hidden != hidden {
+                    sync_surfaces(lw.session.scene.surfaces(), want_hidden)
+                    placed = move now
+                    hidden = want_hidden
+                }
+                r.restore_slot(ix, move lw)
+            }
+        }
+    }
+    if a.model.native { UiSurfaceHost.detach() }
+    close_link(move link) catch { e => std.sys.Stdio.eprintln("isocast-ui: closing the daemon socket: ${e.message()}") }
+    0u8
+}
+
+priv fn same_places(a: [Placement], b: [Placement]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = b[i]
+        if p.slot != q.slot || p.x != q.x || p.y != q.y || p.w != q.w || p.h != q.h || p.visible != q.visible { return false }
+    }
+    true
+}
+
+/// Studio mode while recording, laid out for a native host: every monitor,
+/// meter and the clock is a hole for a CALayer.
+pub fn native_scenario() -> Model {
+    let m = demo()
+    m.native = true
+    let _ = update(mut m, .Studio)
+    m.now_ms = 1000
+    let _ = update(mut m, .Record)
+    m
+}
+
+/// The screens the snapshot run renders, in order.
+pub fn scenarios() -> Vec<(str, Model)> {
+    let studio = demo()
+    let _ = update(mut studio, .Studio)
+    let onair = demo()
+    onair.now_ms = 1000
+    let _ = update(mut onair, .Record)
+    onair.now_ms = 3723000
+    let _ = update(mut onair, .GoLive)
+    let _ = update(mut onair, .Cover)
+    let advisor = demo()
+    let _ = update(mut advisor, .Advisor)
+    let fixed = demo()
+    let _ = update(mut fixed, .Advisor)
+    let _ = update(mut fixed, .Fix { key: fixed.finding_key(0), option: 0 })
+    let _ = update(mut fixed, .Fix { key: fixed.finding_key(0), option: 0 })
+    let templates = demo()
+    let _ = update(mut templates, .Templates)
+    let venue = demo()
+    let _ = update(mut venue, .UseTemplate("church-venue"))
+    let _ = update(mut venue, .Advisor)
+    let pinned = demo()
+    let _ = update(mut pinned, .Pin("c5"))
+    [("workspace", demo()), ("studio", studio), ("on-air", onair), ("advisor", advisor), ("advisor-fixed", fixed),
+     ("templates", templates), ("template-applied", venue), ("chat-pinned", pinned)]
+}
+
+priv fn snapshots(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let font_dir = std.sys.Env.var("ISOCAST_FONTS") ?? ""
+    std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("isocast-ui: can't create $dir: $e"); return 1u8 } }
+    let failed = 0u64
+    let sizes: Vec<(f32, f32)> = [(1280.0, 800.0), (1440.0, 900.0)]
+    for size in sizes {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts(font_dir))
+        r.set_idle_wait_ms(1)
+        let (w, h) = size
+        let screens = scenarios()
+        screens.push(("native-holes", native_scenario()))
+        for (name, model) in move screens {
+            let a = App { model, width: w, height: h }
+            for _turn in 0u64..4 {
+                if !r.next(mut a, shell, draw, { s, move msg, _c => { let _ = update(mut s.model, move msg) } }) { break }
+                r.invalidate(ui.app.MAIN)
+            }
+            let path = "$dir/${name}-${w.to_u64()}x${h.to_u64()}.png"
+            let found: Vec<ui.LayoutFinding> = []
+            let holes = ""
+            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                if r.take_slot(ix) is .Some(lw) {
+                    found = ui.lint_layout(lw.session.scene, ui.LayoutLintConfig {})
+                    for p in lw.session.scene.surfaces() {
+                        holes = "$holes${p.slot_id} ${p.rect.x} ${p.rect.y} ${p.rect.w} ${p.rect.h} ${p.radii.tl} ${if p.visible { 1u32 } else { 0u32 }}\n"
+                    }
+                    r.restore_slot(ix, move lw)
+                }
+            }
+            if !holes.is_empty() {
+                let list = "$dir/${name}-${w.to_u64()}x${h.to_u64()}.surfaces"
+                std.sys.Fs.write_atomic(list, std.bytes.of_str(holes).view_of()) catch { e => { failed += 1; std.sys.Stdio.eprintln("isocast-ui: can't write $list: $e") } }
+            }
+            for f in found { std.sys.Stdio.eprintln("  layout: ${f.rule.slug()} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}: ${f.detail}") }
+            failed += found.len()
+            let _ = r.with_window(ui.app.MAIN) { win => { let _ = win.screenshot(path) } }
+            if std.sys.Fs.exists(path) ?? false { std.sys.Stdio.eprintln("wrote $path (${found.len()} layout findings)") } else { failed += 1; std.sys.Stdio.eprintln("isocast-ui: no snapshot for $path") }
+        }
+    }
+    if failed == 0 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let snapshot = ""
+    let demo_only = false
+    {
+        let i = 0u64
+        while i < args.len() {
+            match args[i] {
+                "--version" => { std.sys.Stdio.write_out("isocast-ui $VERSION\n") ?? return 1u8; return 0u8 }
+                "--help" | "-h" => { std.sys.Stdio.write_out(USAGE) ?? return 1u8; return 0u8 }
+                "--demo" => demo_only = true
+                "--snapshot" => {
+                    if i + 1 >= args.len() { std.sys.Stdio.eprintln("isocast-ui: --snapshot needs a folder"); return 2u8 }
+                    snapshot = args[i + 1].clone()
+                    i += 1
+                }
+                other => { std.sys.Stdio.eprintln("isocast-ui: unknown option '$other'. Options: --demo, --snapshot DIR, --version, --help"); return 2u8 }
+            }
+            i += 1
+        }
+    }
+    if !snapshot.is_empty() {
+        return provide { ui.WindowHost, UiSurfaceHost.Noop } { snapshots(snapshot) }
+    }
+    provide { std.os.Libc, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac } { run_app(demo_only) }
+}
+
+test "request lines are JSON-RPC 2.0 with an id and one newline" {
+    let line = request_line(7, "switch_scene", isocast.proto.object([("scene", isocast.proto.string("brb"))]))
+    assert line == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"switch_scene\",\"params\":{\"scene\":\"brb\"},\"by\":\"isocast-ui\"}\n"
+}
+
+test "partial lines wait in the inbox for the rest" {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("{\"a\":1}\n{\"b\"")
+    let lines = take_lines(mut inbox)
+    assert lines.len() == 1 && lines[0] == "{\"a\":1}"
+    inbox.push_str(":2}\n\n")
+    let more = take_lines(mut inbox)
+    assert more.len() == 1 && more[0] == "{\"b\":2}" && inbox.is_empty()
+}
+
+test "a socket round trip: calls go out as lines and replies update the model" {
+    provide { std.os.Libc } {
+        let (near, far) = std.os.unix_pair_nonblocking()?
+        let a = App { model: Model { templates: isocast.templates.list() } }
+        let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
+        let out = start_live(mut a.model)
+        assert out.len() == 4
+        assert !send_all(mut a, mut link, move out)
+        let sent = std.bytes.Bytes.new()
+        let _ = sent.read_from_fd_upto(far, 65536) ?? 0
+        let lines = take_lines(mut sent)
+        assert lines.len() == 4
+        assert lines[0].contains("\"method\":\"hello\"") && lines[3].contains("\"method\":\"watch\"")
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"state\":\"recording\",\"scene\":\"live\",\"cover\":{\"on\":false},\"stream\":{\"state\":\"offline\"}}}\n"
+        assert (try std.os.write_all(far, reply)).is_ok()
+        assert !read_link(mut a, mut link)
+        assert a.model.rec is .Recording && a.model.program == "live" && a.model.connected
+        assert (try std.os.close(move far)).is_ok()
+        assert !read_link(mut a, mut link)
+        assert link.is_none() && !a.model.connected && a.model.note.starts_with("Lost isocastd")
+        assert (try close_link(move link)).is_ok()
+    }
+}
+
+test "every snapshot scenario is a distinct screen" {
+    let s = scenarios()
+    assert s.len() == 8
+    assert s[1].1.studio && s[2].1.covered && s[3].1.sheet is .Advisor
+    assert s[4].1.findings.is_empty() && s[6].1.template == "church-venue" && s[7].1.pinned == "c5"
+}

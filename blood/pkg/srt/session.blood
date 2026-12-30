@@ -1,0 +1,645 @@
+/// One session per remote endpoint. Supply monotonic microseconds, call tick
+/// at deadline(), and drain both queues after each call. No wall clock or I/O.
+namespace srt
+
+priv const WINDOW: u64 = 2048
+@derive(Copy, Eq, Show)
+pub enum State { Induction, Conclusion, Connected, Closed }
+pub enum Event { Connected, Message(Data), Closed }
+pub struct Config {
+    pub mode: Mode, pub socket: u32, pub initial: u32
+    /// Listener: fresh unpredictable challenge bound by the host to address,
+    /// port and time bucket. Never share a session across remote endpoints.
+    pub cookie: u32 = 0, pub address: [u32; 4] = [0; 4]
+    pub latency_ms: u16 = 120, pub drop_delay_us: u64 = 30000
+    pub payload: u64 = LIVE_PAYLOAD, pub idle_us: u64 = 5000000
+    pub max_bytes_sec: u64 = 125000000, pub stream_id: str = ""
+    pub group: Option<GroupMembership> = .None
+}
+
+@derive(Show)
+pub struct Stats {
+    pub rtt_us: u64 = 100000, pub variance_us: u64 = 50000, pub drift_us: i64 = 0
+    pub sent: u64 = 0, pub received: u64 = 0, pub retransmitted: u64 = 0
+    pub lost: u64 = 0, pub dropped: u64 = 0, pub duplicates: u64 = 0
+    pub in_flight: u64 = 0, pub buffered: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Exchange { Request, Respond, Confirm }
+pub struct Keys { pub cipher: u16 = 0, pub material: Vec<u8> = Vec.new<u8>() }
+/// Providers own the keys and enforce policy in both directions. Retries
+/// reuse the original sealed payload; they never run seal a second time.
+pub service Crypto default Crypto.Plaintext {
+    fn exchange(stage: Exchange, cipher: u16, peer: [u8]) -> Keys fails { Error }
+    fn seal(seq: u32, mut payload: Vec<u8>) -> u8 fails { Error }
+    fn open(seq: u32, key: u8, mut payload: Vec<u8>) fails { Error }
+}
+pub layer Crypto.Disabled: Crypto {
+    fn exchange(_stage: Exchange, _cipher: u16, _peer: [u8]) -> Keys fails { Error } { fail .EncryptionUnsupported }
+    fn seal(_seq: u32, mut _payload: Vec<u8>) -> u8 fails { Error } { fail .EncryptionUnsupported }
+    fn open(_seq: u32, _key: u8, mut _payload: Vec<u8>) fails { Error } { fail .EncryptionUnsupported }
+}
+pub layer Crypto.Plaintext: Crypto {
+    fn exchange(_stage: Exchange, cipher: u16, peer: [u8]) -> Keys fails { Error } {
+        if cipher != 0 || !peer.is_empty() { fail .EncryptionUnsupported }
+        Keys {}
+    }
+    fn seal(_seq: u32, mut _payload: Vec<u8>) -> u8 { 0 }
+    fn open(_seq: u32, key: u8, mut _payload: Vec<u8>) fails { Error } {
+        if key != 0 { fail .EncryptionUnsupported }
+    }
+}
+
+priv struct Saved { seq: u32, message: u32, born: u64, wire: Vec<u8> }
+priv enum Slot { Empty, Skip, Held { due: u64, data: Data } }
+@derive(Copy)
+priv struct Sample { id: u32 = 0, next: u32 = 0, time: u64 = 0, credit: u32 = 0 }
+
+pub struct Session {
+    priv cfg: Config, priv phase: State = .Induction, priv counters: Stats = Stats {}
+    priv start: u64, priv now: u64, priv read: u64, priv wrote: u64
+    priv remote: u32 = 0, priv challenge: u32 = 0, priv hello: Vec<u8> = Vec.new<u8>()
+    priv sid: str = "", priv membership: Option<GroupMembership> = .None
+    priv latency: u64, priv peer_latency: u64, priv origin: u64 = 0, priv stamp: u32 = 0
+    priv drift_sum: i64 = 0, priv samples: u32 = 0
+    priv events: std.VecDeque<Event> = std.VecDeque.new<Event>()
+    priv out: std.VecDeque<Vec<u8>> = std.VecDeque.new<Vec<u8>>()
+    priv tx: std.VecDeque<Saved> = std.VecDeque.new<Saved>()
+    priv repair: std.VecDeque<u32> = std.VecDeque.new<u32>()
+    priv requested: Vec<bool> = Vec.new<bool>()
+    priv sequence: u32, priv message: u32 = 1, priv window: u64 = WINDOW
+    priv credit_at: u32, priv credit: u64 = WINDOW
+    priv pace: u64 = 0, priv average: u64, priv retry: u64 = 0
+    priv rx: Vec<Slot> = Vec.new<Slot>(), priv head: u32 = 0, priv ack: u32 = 0, priv end: u32 = 0
+    priv ack_at: u64 = 0, priv nak_at: u64 = 0, priv pending: bool = false, priv number: u32 = 0
+    priv history: [Sample; 64] = [Sample {}; 64], priv measured: u64 = 0
+    priv bytes: u64 = 0, priv packets: u64 = 0, priv capacity: u32 = 0
+}
+pub fn Session.state(s: Session) -> State { s.phase }
+pub fn Session.stats(s: Session) -> Stats { s.counters.clone() }
+pub fn Session.stream_id(s: Session) -> str { s.sid.clone() }
+pub fn Session.group(s: Session) -> Option<GroupMembership> { s.membership }
+pub fn Session.latency_us(s: Session) -> u64 { s.latency }
+pub fn Session.next_event(mut s: Session) -> Option<Event> { s.events.pop_front() }
+pub fn Session.next_datagram(mut s: Session) -> Option<Vec<u8>> { s.out.pop_front() }
+pub fn Session.writable_at(s: Session) -> u64 { s.pace }
+priv fn clock(mut s: Session, now: u64) fails { Error } {
+    if now < s.now { fail .Clock }
+    if s.phase == .Closed { fail .State }
+    s.now = now
+}
+priv fn frame(s: Session, move body: Body) -> Vec<u8> fails { Error } {
+    Packet { timestamp: (s.now - s.start).to_u32(), destination: s.remote, body }.encode()?
+}
+priv fn emit(mut s: Session, move bytes: Vec<u8>) fails { Error } {
+    if s.out.len() >= WINDOW { fail .QueueFull }
+    s.out.push_back(move bytes)
+    s.wrote = s.now
+}
+priv fn control(mut s: Session, move body: Body) fails { Error } {
+    let bytes = frame(s, move body)?
+    emit(mut s, move bytes)?
+}
+priv fn hello(mut s: Session, phase: u32, move keys: Keys) fails { Error } {
+    let reply = s.cfg.mode == .Listener
+    let h = Handshake { phase, socket: s.cfg.socket, initial: s.cfg.initial,
+        address: s.cfg.address, cookie: s.challenge, encryption: keys.cipher }
+    if phase == INDUCTION {
+        if !reply { h.version = 4 }
+    } else {
+        h.negotiation = .Some(Negotiation { response: reply,
+            receiver_ms: (s.latency / 1000).to_u16(), sender_ms: (s.peer_latency / 1000).to_u16() })
+        h.key_response = reply
+        h.key_material = std.mem.take(mut keys.material)
+        h.group = s.cfg.group
+        if reply { h.cookie = 0 } else { h.stream_id = s.cfg.stream_id.clone() }
+    }
+    let bytes = frame(s, .Handshake(h))?
+    emit(mut s, bytes.clone())?
+    s.hello = bytes
+}
+pub fn Session.new(config: Config, now: u64) -> Session fails { Error } {
+    if config.mode == .Rendezvous { fail .Unsupported }
+    if config.mode == .Listener && config.cookie == 0 { fail .Cookie }
+    if config.socket == 0 || config.initial > SEQ_MASK || config.idle_us == 0 ||
+        config.payload == 0 || config.payload > MAX_PAYLOAD || config.max_bytes_sec == 0 ||
+        config.stream_id.len() > 512 || config.stream_id.contains("\x00") { fail .Limit }
+    if config.group is .Some(g) { let _ = g.word()? }
+    let latency = config.latency_ms.to_u64() * 1000
+    let s = Session { cfg: config.clone(), start: now, now, read: now, wrote: now, latency,
+        peer_latency: latency, sequence: config.initial, credit_at: config.initial, average: config.payload }
+    if config.mode == .Caller { hello(mut s, INDUCTION, Keys {})? }
+    s
+}
+priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fails { Error } {
+    let listen = s.cfg.mode == .Listener
+    let first = listen && s.phase == .Induction && h.phase == INDUCTION
+    if p.destination != (if first { 0u32 } else { s.cfg.socket }) { fail .Destination }
+    if h.phase >= 1000 && h.phase < 3000 {
+        if s.phase == .Connected { fail .State }
+        s.phase = .Closed
+        fail .Rejected(h.phase)
+    }
+    if h.socket == 0 || h.window == 0 || h.mtu < s.cfg.payload.to_u32() + 44 { fail .Handshake }
+    if first {
+        if h.version != 4 || h.cookie != 0 { fail .Handshake }
+        s.remote = h.socket
+        s.challenge = s.cfg.cookie
+        hello(mut s, INDUCTION, Keys {})?
+        return
+    }
+    if h.version != 5 { fail .Handshake }
+    if !listen && h.phase == INDUCTION && s.phase == .Induction {
+        if h.cookie == 0 { fail .Cookie }
+        let keys = Crypto.exchange(.Request, h.encryption, h.key_material)?
+        s.challenge = h.cookie; s.remote = h.socket
+        hello(mut s, CONCLUSION, move keys)?
+        s.phase = .Conclusion
+        return
+    }
+    if h.phase != CONCLUSION || h.socket != s.remote { fail .Handshake }
+    if listen && (s.challenge == 0 || h.cookie != s.challenge) { fail .Cookie }
+    let .Some(hs) = h.negotiation else { fail .Handshake }
+    // Live message mode needs TSBPD, KK awareness, drop, periodic NAK and REXMIT.
+    if hs.response == listen || hs.version < 0x010300 || (hs.flags & 0x7f) != 0x3f ||
+        (!h.key_material.is_empty() && h.key_response == listen) { fail .Handshake }
+    if s.phase == .Connected {
+        if listen { let cached = s.hello.clone(); emit(mut s, move cached)? }
+        return
+    }
+    if !listen && s.phase != .Conclusion { fail .State }
+    if !h.congestion.is_empty() && h.congestion != "live" { fail .Rejected(1013) }
+    if h.group.is_some() != s.cfg.group.is_some() { fail .Rejected(1015) }
+    if h.group is .Some(peer) && s.cfg.group is .Some(local) &&
+        (peer.strategy != local.strategy || peer.by_message != local.by_message) { fail .Rejected(1015) }
+    let keys = Crypto.exchange(if listen { Exchange.Respond } else { Exchange.Confirm }, h.encryption, h.key_material)?
+    s.latency = std.num.max(s.latency, hs.sender_ms.to_u64() * 1000)
+    s.peer_latency = std.num.max(s.peer_latency, hs.receiver_ms.to_u64() * 1000)
+    if listen { hello(mut s, CONCLUSION, move keys)? }
+    s.sid = if listen { h.stream_id.clone() } else { s.cfg.stream_id.clone() }
+    s.membership = h.group
+    s.window = std.num.min(h.window.to_u64(), WINDOW)
+    s.origin = s.now; s.stamp = p.timestamp
+    s.rx = Vec.filled(WINDOW, Slot.Empty)
+    s.requested = Vec.filled(WINDOW, false)
+    s.head = h.initial; s.ack = h.initial; s.end = h.initial
+    s.measured = s.now; s.ack_at = s.now.saturating_add(10000)
+    s.phase = .Connected
+    s.events.push_back(.Connected)
+}
+priv fn index(seq: u32) -> u64 { seq.to_u64() % WINDOW }
+priv fn advance(seq: u32, n: u32) -> u32 { (seq + n) & SEQ_MASK }
+priv fn rto(s: Session) -> u64 {
+    let estimate = s.counters.rtt_us + 4 * s.counters.variance_us + 20000
+    std.num.max(10000u64, std.num.min(estimate, s.peer_latency / 2))
+}
+priv fn sent(mut s: Session, move wire: Vec<u8>) fails { Error } {
+    let size = wire.len() - 16
+    emit(mut s, move wire)?
+    s.average = (7 * s.average + size) / 8
+    s.pace = s.now.saturating_add((16 + s.average) * 1000000 / s.cfg.max_bytes_sec)
+}
+pub fn Session.send(mut s: Session, now: u64, payload: [u8]) needs { Crypto } fails { Error } {
+    clock(mut s, now)?
+    if s.phase != .Connected { fail .State }
+    if payload.is_empty() || payload.len() > s.cfg.payload { fail .Limit }
+    if s.tx.len() >= std.num.min(s.credit, s.window) || now < s.pace || !s.repair.is_empty() { fail .Window }
+    if s.out.len() >= WINDOW { fail .QueueFull }
+    let data = payload.to_vec()
+    let key = Crypto.seal(s.sequence, mut data)?
+    if key > 2 || data.len() > s.cfg.payload { fail .EncryptionUnsupported }
+    let wire = frame(s, .Data(Data { seq: s.sequence, message: s.message, key, payload: data }))?
+    sent(mut s, wire.clone())?
+    if s.tx.is_empty() { s.retry = now.saturating_add(rto(s)) }
+    s.tx.push_back(Saved { seq: s.sequence, message: s.message, born: now, wire })
+    s.sequence = next_seq(s.sequence)
+    s.message = if s.message == MSG_MASK { 1u32 } else { s.message + 1 }
+    s.counters.sent = s.counters.sent.saturating_add(1)
+    s.counters.in_flight = s.tx.len()
+}
+priv fn request(mut s: Session, seq: u32) {
+    let .Some(front) = s.tx.front() else { return }
+    if distance(front.seq, seq).to_u64() >= s.tx.len() || s.requested[index(seq)] || s.repair.len() >= WINDOW { return }
+    s.requested[index(seq)] = true
+    s.repair.push_back(seq)
+}
+priv fn release(mut s: Session) {
+    if s.tx.pop_front() is .Some(saved) { s.requested[index(saved.seq)] = false }
+    s.counters.in_flight = s.tx.len()
+}
+priv fn expiry(s: Session, born: u64) -> u64 { born.saturating_add(s.peer_latency).saturating_add(s.cfg.drop_delay_us) }
+priv fn retransmit(mut s: Session) fails { Error } {
+    while s.tx.front() is .Some(f) {
+        if s.now < expiry(s, f.born) { break }
+        let loss = Loss { first: f.seq, last: f.seq }
+        let msg = f.message
+        control(mut s, .Drop { message: msg, range: loss })?
+        release(mut s)
+        s.counters.dropped = s.counters.dropped.saturating_add(1)
+    }
+    if s.now >= s.retry && s.tx.front() is .Some(front) {
+        let seq = front.seq
+        request(mut s, seq)
+        s.retry = s.now.saturating_add(rto(s))
+    }
+    if s.now < s.pace || s.out.len() >= WINDOW { return }
+    while s.repair.pop_front() is .Some(seq) {
+        let .Some(first) = s.tx.front() else { continue }
+        let .Some(original) = s.tx.get(distance(first.seq, seq).to_u64()) else { continue }
+        let wire = original.wire.clone()
+        s.requested[index(seq)] = false
+        wire[4] |= 4
+        sent(mut s, move wire)?
+        s.counters.retransmitted = s.counters.retransmitted.saturating_add(1)
+        break
+    }
+}
+priv fn smooth(mut s: Session, sample: u64) {
+    let x = std.num.min(10000000u64, sample)
+    let avg = (s.counters.rtt_us * 7 + x) / 8
+    let diff = std.num.max(avg, x) - std.num.min(avg, x)
+    s.counters.rtt_us = avg
+    s.counters.variance_us = (s.counters.variance_us * 3 + diff) / 4
+}
+priv fn acknowledged(mut s: Session, a: Ack) fails { Error } {
+    if before(s.sequence, a.next) { fail .Window }
+    if a.kind != .Light && !before(a.next, s.credit_at) {
+        s.credit_at = a.next
+        s.credit = std.num.min(WINDOW, a.buffer.to_u64())
+    }
+    if a.kind == .Full {
+        control(mut s, .AckAck(a.number))?
+        smooth(mut s, a.rtt.to_u64())
+    }
+    if s.tx.front() is .Some(front) {
+        let n = distance(front.seq, a.next).to_u64()
+        if n > 0 && n <= s.tx.len() {
+            for _ in 0..n { release(mut s) }
+            s.retry = s.now.saturating_add(rto(s))
+        }
+    }
+}
+/// Modular offset against the projected remote clock, including delayed
+/// pre-wrap retransmissions. The receive horizon is well below half a cycle.
+priv fn offset(s: Session, stamp: u32) -> i64 {
+    let predicted = s.stamp.wrapping_add((s.now - s.origin).to_u32())
+    stamp.wrapping_sub(predicted).to_i32().to_i64()
+}
+priv fn sample_ack(mut s: Session, id: u32, stamp: u32) {
+    let i = (id % 64).to_u64()
+    let sample = s.history[i]
+    if id == 0 || sample.id != id { return }
+    s.history[i].id = 0
+    smooth(mut s, s.now - sample.time)
+    if sample.next == s.ack && s.counters.buffered < WINDOW && sample.credit != 0 { s.pending = false }
+    s.drift_sum += std.num.clamp(-offset(s, stamp), -50000i64, 50000i64)
+    s.samples += 1
+    if s.samples == 64 {
+        s.counters.drift_us += std.num.clamp(s.drift_sum / 64 - s.counters.drift_us, -100i64, 100i64)
+        s.drift_sum = 0; s.samples = 0
+    }
+}
+priv fn contiguous(mut s: Session) {
+    if before(s.ack, s.head) { s.ack = s.head; s.pending = true }
+    while s.ack != s.end && !(s.rx[index(s.ack)] is .Empty) { s.ack = next_seq(s.ack) }
+}
+priv fn report_loss(mut s: Session) fails { Error } {
+    let ranges = Vec.new<Loss>()
+    let seq = s.ack
+    while seq != s.end && ranges.len() < 128 {
+        if s.rx[index(seq)] is .Empty {
+            let first = seq
+            let last = seq
+            while seq != s.end && s.rx[index(seq)] is .Empty { last = seq; seq = next_seq(seq) }
+            ranges.push(Loss { first, last })
+        } else { seq = next_seq(seq) }
+    }
+    if !ranges.is_empty() { control(mut s, .Nak(ranges))? }
+    let interval = std.num.max(20000u64, (s.counters.rtt_us + 4 * s.counters.variance_us) / 2)
+    s.nak_at = s.now.saturating_add(interval)
+}
+priv fn receive(mut s: Session, stamp: u32, d: Data) needs { Crypto } fails { Error } {
+    if d.position != 3 || d.payload.is_empty() || d.payload.len() > s.cfg.payload { fail .Malformed }
+    let data = d.clone()
+    if d.key == 3 { fail .EncryptionUnsupported }
+    Crypto.open(d.seq, d.key, mut data.payload)?
+    let i = index(d.seq)
+    if before(d.seq, s.head) {
+        s.counters.duplicates = s.counters.duplicates.saturating_add(1)
+        s.pending = true
+        return
+    }
+    if distance(s.head, d.seq).to_u64() >= WINDOW { fail .Window }
+    if !(s.rx[i] is .Empty) { s.counters.duplicates = s.counters.duplicates.saturating_add(1); return }
+    let delay = offset(s, stamp) + s.latency.to_i64() + s.counters.drift_us
+    if delay > s.latency.to_i64() + 2000000 { fail .Clock }
+    let gap = before(s.end, d.seq)
+    if gap { s.counters.lost = s.counters.lost.saturating_add(distance(s.end, d.seq).to_u64()) }
+    if gap || d.seq == s.end { s.end = next_seq(d.seq) }
+    if delay < 0 { s.rx[i] = .Skip } else {
+        data.key = 0
+        s.rx[i] = .Held { due: s.now.saturating_add(delay.to_u64()), data }
+        s.counters.buffered += 1
+        s.counters.received = s.counters.received.saturating_add(1)
+    }
+    contiguous(mut s)
+    s.bytes = s.bytes.saturating_add(d.payload.len())
+    s.packets = s.packets.saturating_add(1)
+    s.pending = true
+    if gap { report_loss(mut s)? }
+    if s.packets % 64 == 0 {
+        let next = s.ack
+        control(mut s, .Ack(Ack { next, kind: .Light }))?
+    }
+}
+priv fn skip(mut s: Session, range: Loss) {
+    for n in 0u32..=distance(range.first, range.last) {
+        let seq = advance(range.first, n)
+        if distance(s.head, seq).to_u64() >= WINDOW { continue }
+        if s.rx[index(seq)] is .Empty { s.rx[index(seq)] = .Skip }
+        if seq == s.end || before(s.end, seq) { s.end = next_seq(seq) }
+    }
+    contiguous(mut s)
+    s.pending = true
+}
+priv fn ready(s: Session) -> Option<u64> {
+    let seq = s.head
+    while seq != s.end {
+        if s.rx[index(seq)] is .Held { due, .. } { return .Some(due) }
+        if seq == s.head && s.rx[index(seq)] is .Skip { return .Some(s.now) }
+        seq = next_seq(seq)
+    }
+    .None
+}
+priv fn deliver(mut s: Session) fails { Error } {
+    while ready(s) is .Some(due) && due <= s.now {
+        if s.events.len() >= WINDOW { fail .QueueFull }
+        while s.head != s.end {
+            let slot = std.mem.replace(mut s.rx[index(s.head)], Slot.Empty)
+            s.head = next_seq(s.head)
+            let skip_now = slot is .Skip
+            if move slot is .Held { data, .. } {
+                s.events.push_back(.Message(data))
+                s.counters.buffered -= 1
+                break
+            }
+            s.counters.dropped = s.counters.dropped.saturating_add(1)
+            if skip_now { break }
+        }
+        contiguous(mut s)
+    }
+}
+priv fn ack_tick(mut s: Session) fails { Error } {
+    let dt = std.num.max(1u64, s.now - s.measured)
+    let rate = (std.num.min(s.packets, 0xffff_ffffu64) * 1000000 / dt).to_u32()
+    let byte_rate = (std.num.min(s.bytes, 0xffff_ffffu64) * 1000000 / dt).to_u32()
+    s.capacity = std.num.max(rate, s.capacity)
+    s.number = if s.number == 0xffff_ffff { 1u32 } else { s.number + 1 }
+    let ack = Ack { next: s.ack, number: s.number, rate, byte_rate, capacity: s.capacity,
+        buffer: (WINDOW - s.counters.buffered).to_u32(), rtt: s.counters.rtt_us.to_u32(),
+        variance: s.counters.variance_us.to_u32() }
+    control(mut s, .Ack(ack))?
+    s.history[(s.number % 64).to_u64()] = Sample { id: s.number, time: s.now, next: s.ack, credit: ack.buffer }
+    s.ack_at = s.now.saturating_add(10000); s.measured = s.now; s.bytes = 0; s.packets = 0
+}
+priv fn close(mut s: Session) {
+    s.phase = .Closed
+    s.events.push_back(.Closed)
+}
+pub fn Session.shutdown(mut s: Session, now: u64) fails { Error } {
+    clock(mut s, now)?
+    if s.phase == .Connected { control(mut s, .Shutdown)? }
+    close(mut s)
+}
+pub fn Session.input(mut s: Session, now: u64, datagram: [u8]) needs { Crypto } fails { Error } {
+    clock(mut s, now)?
+    let p = decode(datagram)?
+    if p.body is .Handshake(h) {
+        handshake(mut s, p, h)?
+        s.read = now
+        return
+    }
+    if p.destination != s.cfg.socket { fail .Destination }
+    if s.phase != .Connected { fail .State }
+    match p.body {
+        .Handshake(_) => fail .State, .Keepalive | .Congestion => {},
+        .Shutdown => close(mut s),
+        .PeerError(code) => { close(mut s); fail .Peer(code) },
+        .Data(d) => receive(mut s, p.timestamp, d)?,
+        .Ack(a) => acknowledged(mut s, a)?,
+        .AckAck(number) => sample_ack(mut s, number, p.timestamp),
+        .Drop { range, .. } => skip(mut s, range),
+        .Nak(losses) => {
+            for loss in losses {
+                for i in 0u32..=distance(loss.first, loss.last) { request(mut s, advance(loss.first, i)) }
+            }
+            retransmit(mut s)?
+        }
+    }
+    s.read = now
+}
+pub fn Session.deadline(s: Session) -> Option<u64> {
+    if s.phase == .Closed { return .None }
+    let due = s.read.saturating_add(s.cfg.idle_us)
+    if s.phase != .Connected {
+        if s.cfg.mode == .Caller { due = std.num.min(due, s.wrote.saturating_add(250000)) }
+        return .Some(due)
+    }
+    due = std.num.min(due, s.wrote.saturating_add(1000000))
+    if s.pending { due = std.num.min(due, s.ack_at) }
+    if s.ack != s.end { due = std.num.min(due, s.nak_at) }
+    if ready(s) is .Some(when) { due = std.num.min(due, when) }
+    if s.tx.front() is .Some(f) { due = std.num.min(due, std.num.min(s.retry, expiry(s, f.born))) }
+    if !s.repair.is_empty() { due = std.num.min(due, s.pace) }
+    .Some(std.num.max(due, s.now))
+}
+pub fn Session.tick(mut s: Session, now: u64) fails { Error } {
+    clock(mut s, now)?
+    if now - s.read >= s.cfg.idle_us { close(mut s); fail .Timeout }
+    if s.phase != .Connected {
+        if s.cfg.mode == .Caller && now - s.wrote >= 250000 {
+            let bytes = s.hello.clone()
+            emit(mut s, move bytes)?
+        }
+        return
+    }
+    deliver(mut s)?
+    if s.pending && now >= s.ack_at { ack_tick(mut s)? }
+    if s.ack != s.end && now >= s.nak_at { report_loss(mut s)? }
+    retransmit(mut s)?
+    if now - s.wrote >= 1000000 { control(mut s, .Keepalive)? }
+}
+test "HSv5, SID, latency and 1000 live packets under loss, reordering, duplicates and both wraps" {
+    provide { Crypto.Plaintext } {
+        let start = SEQ_MASK - 499
+        let caller = Config { mode: .Caller, socket: 17, initial: start, stream_id: "#!::r=雪ab", latency_ms: 80, idle_us: 5000000000 }
+        let listener = Config { mode: .Listener, socket: 25, initial: 12, cookie: 0xfedcba98, idle_us: 5000000000 }
+        let c = Session.new(caller, 0)?
+        let l = Session.new(listener, 0)?
+        let first = c.next_datagram() ?? fail Error.State
+        assert first.len() == 64 && word(first, 16) == 4 && word(first, 20) == 2 && word(first, 12) == 0
+        l.input(200, first)?
+        let reply = l.next_datagram() ?? fail Error.State
+        assert word(reply, 20) == 0x4a17 && word(reply, 44) == listener.cookie
+        c.input(400, reply)?
+        let req = c.next_datagram() ?? fail Error.State
+        assert word(req, 64) == 0x00010003 && word(req, 80) == 0x00050003
+        assert word(req, 84) == 0x3a3a2123
+        l.input(600, req)?
+        let rsp = l.next_datagram() ?? fail Error.State
+        assert word(rsp, 64) == 0x00020003
+        c.input(800, rsp)?
+        assert l.next_event() is .Some(.Connected) && c.next_event() is .Some(.Connected)
+        assert l.stream_id() == caller.stream_id && l.latency_us() == 120000 && c.latency_us() == 120000
+        let payload = Vec.filled(LIVE_PAYLOAD, 0x47u8)
+        let expected = payload.clone()
+        let sent_at = 0x100000000u64 - 1000000
+        let held = Vec.new<u8>()
+        let delivered = 0u32
+        let missing = 0u32
+        for i in 0u32..1062 {
+            let now = sent_at + i.to_u64() * 2000
+            if i < 1000 {
+                payload.put_u32_be(1, i)
+                c.send(now, payload)?
+                let wire = c.next_datagram() ?? fail Error.State
+                assert wire.len() == 1332 && word(wire, 8) == now.to_u32()
+                if i % 10 == 3 { missing += 1 }
+                else if i % 10 == 6 { held = wire }
+                else {
+                    l.input(now + 200, wire)?
+                    if i % 10 == 7 { l.input(now + 220, held)? }
+                    if i % 10 == 8 { l.input(now + 230, wire)? }
+                }
+            }
+            c.tick(now)?
+            l.tick(now + 300)?
+            while l.next_datagram() is .Some(bytes) { c.input(now + 500, bytes)? }
+            while c.next_datagram() is .Some(bytes) { l.input(now + 800, bytes)? }
+            while l.next_event() is .Some(e) {
+                let .Message(d) = e else { fail Error.State }
+                assert d.seq == advance(start, delivered) && word(d.payload, 1) == delivered
+                expected.put_u32_be(1, delivered)
+                assert d.payload == expected
+                assert now + 300 >= sent_at + delivered.to_u64() * 2000 + 120000
+                delivered += 1
+            }
+        }
+        assert missing == 100 && delivered == 1000 && l.stats().received == 1000
+        assert l.stats().dropped == 0 && l.stats().buffered == 0 && l.stats().duplicates == 200
+        assert l.stats().lost == 200 && c.stats().sent == 1000 && c.stats().retransmitted == 200
+        assert l.stats().drift_us == 100
+        assert c.stats().in_flight == 0 && l.stats().rtt_us < 1000 && l.stats().variance_us < 1000
+    }
+}
+
+test "cookie gate, encrypted data refusal, tail retry, sender expiry and unblocked delivery" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 1, initial: 42 }, 0)?
+        let l = Session.new(Config { mode: .Listener, socket: 2, initial: 10, cookie: 99 }, 0)?
+        l.input(0, c.next_datagram() ?? fail Error.State)?
+        c.input(0, l.next_datagram() ?? fail Error.State)?
+        let req = c.next_datagram() ?? fail Error.State
+        req.put_u32_be(44, 98)
+        assert (try l.input(0, req)) is .Err(.Cookie) && l.state() == .Induction
+        req.put_u32_be(44, 99)
+        l.input(0, req)?
+        c.input(0, l.next_datagram() ?? fail Error.State)?
+        let _ = l.next_event()
+        c.send(1, [1u8])?
+        let bad = c.next_datagram() ?? fail Error.State
+        bad[4] |= 8
+        assert (try l.input(1, bad)) is .Err(.EncryptionUnsupported) && l.stats().buffered == 0
+        assert (try Crypto.exchange(.Respond, 2, [0u8; 4])) is .Err(.EncryptionUnsupported)
+        c.send(2000, [2u8])?
+        l.input(2000, c.next_datagram() ?? fail Error.State)?
+        let nak = l.next_datagram() ?? fail Error.State
+        assert word(nak, 0) == 0x80030000 && word(nak, 16) == 42
+        c.tick(60001)?
+        let retry = c.next_datagram() ?? fail Error.State
+        assert word(retry, 0) == 42 && (retry[4] & 4) == 4 && word(retry, 8) == 1
+        c.tick(151000)?
+        let drop = c.next_datagram() ?? fail Error.State
+        assert word(drop, 0) == 0x80070000 && c.stats().dropped == 1
+        l.input(151000, drop)?
+        l.tick(151000)?
+        assert l.next_event() is .Some(.Message(d)) && d.seq == 43
+        assert l.stats().dropped == 1 && l.stats().buffered == 0
+        c.shutdown(152000)?
+        while c.next_datagram() is .Some(wire) { l.input(152000, wire)? }
+        assert l.state() == .Closed && l.deadline().is_none()
+    }
+}
+
+test "idle timers and handshake retry" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 1, initial: 1 }, 0)?
+        let l = Session.new(Config { mode: .Listener, socket: 2, initial: 2, cookie: 9 }, 0)?
+        let _ = c.next_datagram()
+        assert c.deadline() == .Some(250000)
+        c.tick(250000)?
+        for _ in 0..2 {
+            l.input(250000, c.next_datagram() ?? fail Error.State)?
+            c.input(250000, l.next_datagram() ?? fail Error.State)?
+        }
+        assert c.deadline() == .Some(1250000)
+        c.tick(1250000)?
+        assert decode(c.next_datagram() ?? fail Error.State)?.body is .Keepalive
+        assert (try c.tick(5250000)) is .Err(.Timeout) && c.state() == .Closed
+    }
+}
+test "receiver deadline skips missing data even without DROPREQ; no duplicate replay" {
+    provide { Crypto.Plaintext } {
+        let group = GroupMembership { id: 9, strategy: .Broadcast }
+        let c = Session.new(Config { mode: .Caller, socket: 10, initial: SEQ_MASK, group: .Some(group) }, 0)?
+        let l = Session.new(Config { mode: .Listener, socket: 20, initial: 2, group: .Some(group), cookie: 91 }, 0)?
+        for _ in 0..2 {
+            l.input(0, c.next_datagram() ?? fail Error.State)?
+            c.input(0, l.next_datagram() ?? fail Error.State)?
+        }
+        assert c.group() == .Some(group) && l.group() == .Some(group)
+        let _ = l.next_event()
+        c.send(1, [0u8])?
+        let late = c.next_datagram() ?? fail Error.State
+        c.send(100, [1u8])?
+        l.input(100, c.next_datagram() ?? fail Error.State)?
+        l.tick(120099)?
+        assert l.next_event().is_none() && l.deadline() == .Some(120100)
+        l.tick(120100)?
+        assert l.next_event() is .Some(.Message(d)) && d.seq == 0
+        l.input(120101, late)?
+        l.tick(130101)?
+        assert l.next_event().is_none() && l.stats().dropped == 1
+        assert l.stats().duplicates == 1 && l.stats().buffered == 0
+        assert (try c.send(101, Vec.filled(1317, 1u8))) is .Err(.Limit)
+    }
+}
+test "fuzz wire, URL and session with random and structured datagrams" (seed: u64, mut t: std.Tape) {
+    provide { Crypto.Plaintext } {
+        let bytes = Vec.new<u8>()
+        for _ in 0..t.pick(160) { bytes.push(t.pick(256).to_u8()) }
+        let _ = try decode(bytes)
+        let _ = try decode_link(bytes)
+        let text = bytes.clone().into_str_lossy()
+        if (try parse_url("srt://host:90?streamid=$text")) is .Ok(url) { url.wipe() }
+        let _ = try parse_url("srt://$text")
+        let l = Session.new(Config { mode: .Listener, socket: 2, initial: 111, cookie: 5 }, 0)?
+        let _ = try l.input(0, bytes)
+        let c = Session.new(Config { mode: .Caller, socket: 1, initial: 0 }, 0)?
+        for _ in 0..2 {
+            let d = c.next_datagram() ?? fail Error.State
+            l.input(0, d)?
+            c.input(0, l.next_datagram() ?? fail Error.State)?
+        }
+        let kind = t.pick(10).to_u32()
+        let first = if kind == 9 { t.pick(64).to_u32() } else { 0x80000000u32 | (kind << 16) }
+        let raw = Vec.new<u8>()
+        raw.push_u32_be(first); raw.push_u32_be(seed.to_u32()); raw.push_u32_be(t.pick(100000).to_u32())
+        raw.push_u32_be(2); raw.push_bytes(bytes)
+        if (try decode(raw)) is .Ok(packet) { let _ = decode(packet.encode()?)? }
+        let _ = try l.input(1, raw)
+        let _ = try l.tick(t.pick(1000000) + 1)
+        assert l.stats().buffered <= WINDOW && l.stats().in_flight <= WINDOW
+    }
+}

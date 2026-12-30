@@ -1,0 +1,110 @@
+namespace srt
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { Broadcast, Backup, Balance }
+
+/// SRT_CMD_GROUP (draft-sharabayko-srt-01 §3.2.1.4).
+@derive(Copy, Eq, Show)
+pub struct GroupMembership {
+    pub id: u32, pub strategy: Strategy, pub by_message: bool = false, pub weight: u16 = 0
+}
+pub fn GroupMembership.word(g: GroupMembership) -> u32 fails { Error } {
+    if g.strategy != .Backup && g.weight != 0 { fail .Handshake }
+    let kind = match g.strategy { .Broadcast => 1u32, .Backup => 2u32, .Balance => 3u32 }
+    (kind << 24) | (if g.by_message { 0x10000u32 } else { 0u32 }) | g.weight.to_u32()
+}
+pub fn GroupMembership.from_words(id: u32, bits: u32) -> GroupMembership fails { Error } {
+    if (bits & 0xfe0000) != 0 { fail .Handshake }
+    let strategy: Strategy = match bits >> 24 {
+        1 => Strategy.Broadcast, 2 => .Backup, 3 => .Balance, _ => fail .Unsupported
+    }
+    let group = GroupMembership { id, strategy, by_message: (bits & 0x10000) != 0, weight: bits.to_u16() }
+    let _ = group.word()?
+    group
+}
+@derive(Copy)
+priv struct Link {
+    up: bool = false, heard: u64 = 0, score: u64 = 0, cost: u64 = 0
+}
+
+/// One mask bit per path. Feed health from the path's own ACKs and heartbeat.
+/// Lower RTT and loss win; Balance uses the score as virtual cost per packet.
+pub struct Bond {
+    priv policy: Strategy, priv silence: u64, priv links: [Link; 8] = [Link {}; 8]
+    priv active: u8 = 8, priv newest: Option<u32> = .None
+    priv seen: Vec<u64> = Vec.filled(2048, 0xffff_ffff_ffff_ffffu64)
+}
+pub fn Bond.new(policy: Strategy, silence_us: u64) -> Bond fails { Error } {
+    if silence_us == 0 { fail .Limit }
+    Bond { policy, silence: silence_us }
+}
+pub fn Bond.observe(mut b: Bond, link: u8, now: u64, rtt_us: u32, loss_permille: u16) fails { Error } {
+    if link >= 8 || loss_permille > 1000 { fail .Limit }
+    let i = link.to_u64()
+    let old = b.links[i]
+    if now < old.heard { fail .Clock }
+    let score = 1000 + rtt_us.to_u64() + loss_permille.to_u64() * 1000
+    b.links[i] = Link { up: loss_permille < 1000, heard: now, score, cost: old.cost }
+}
+pub fn Bond.down(mut b: Bond, link: u8) fails { Error } {
+    if link >= 8 { fail .Limit }
+    b.links[link.to_u64()] = Link {}
+}
+pub fn Bond.select(mut b: Bond, now: u64) -> u8 {
+    let mask = 0u8
+    let best = 8u8
+    let min = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..8 {
+        let path = b.links[i]
+        if !path.up || now < path.heard || now - path.heard >= b.silence { continue }
+        mask |= 1u8 << i.to_u8()
+        let cost = if b.policy == .Balance { path.cost } else { path.score }
+        if cost < min || (cost == min && b.active == i.to_u8()) { min = cost; best = i.to_u8() }
+    }
+    if b.policy == .Broadcast || mask == 0 { return mask }
+    if b.policy == .Balance {
+        for path in mut b.links { path.cost = path.cost.saturating_sub(min) }
+        b.links[best.to_u64()].cost = b.links[best.to_u64()].score
+    }
+    b.active = best
+    1u8 << best
+}
+/// Sliding replay window for single-packet live messages. Forget stale slot
+/// contents on forward jumps, including a complete 31-bit sequence wrap.
+pub fn Bond.accept(mut b: Bond, seq: u32, message: u32) -> bool {
+    if seq > SEQ_MASK || message > MSG_MASK { return false }
+    if b.newest is .Some(high) {
+        if before(high, seq) {
+            for i in 1u32..=std.num.min(2048u32, distance(high, seq)) {
+                b.seen[((high + i) % 2048).to_u64()] = 0xffff_ffff_ffff_ffff
+            }
+            b.newest = .Some(seq)
+        } else if distance(seq, high) >= 2048 { return false }
+    } else { b.newest = .Some(seq) }
+    let key = (seq.to_u64() << 26) | message.to_u64()
+    let slot = (seq % 2048).to_u64()
+    if b.seen[slot] == key { return false }
+    b.seen[slot] = key
+    true
+}
+
+test "broadcast across wrap, immediate and silent backup failure, weighted balance" {
+    let b = Bond.new(.Broadcast, 200000)?
+    b.observe(0, 0, 10000, 0)?
+    b.observe(7, 150000, 25000, 0)?
+    assert b.select(150000) == 129
+    for seq in [SEQ_MASK, 0, 1] { assert b.accept(seq, 2) && !b.accept(seq, 2) }
+    assert !b.accept(SEQ_MASK, 2)
+    b.policy = .Backup
+    assert b.select(150000) == 1 && b.select(200000) == 128
+    b.observe(0, 210000, 9000, 100)?
+    assert b.select(210000) == 128
+    b.down(7)?
+    assert b.select(210000) == 1 && b.select(410000) == 0
+    b.policy = .Balance
+    b.observe(1, 420000, 5000, 0)?
+    b.observe(2, 420000, 11000, 0)?
+    let first = 0u32
+    for _ in 0..30 { if b.select(420000) == 2 { first += 1 } }
+    assert first == 20
+}

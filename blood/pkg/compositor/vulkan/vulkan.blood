@@ -1,0 +1,806 @@
+/// Linux render pyramid. Set shader_library_path to the directory populated
+/// by build-shaders.sh. Cache persistence is optional and best effort.
+namespace compositor.vulkan
+
+@repr(C)
+priv struct RawLayer {
+    kind: u32, blend: u32, matrix: u32, range: u32,
+    width: u32 = 0, height: u32 = 0, token_bits: u64 = 0, frame_index: u64 = 0,
+    dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32,
+    src_u: f32, src_v: f32, src_uw: f32, src_vh: f32,
+    r: f32, g: f32, b: f32, a: f32,
+    corner_radius: f32, opacity: f32, rotation_rad: f32, seed: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RawOutput {
+    width: u32, height: u32, format: u32, matrix: u32, range: u32, chroma_site: u32,
+    transfer: u32, scale_filter: u32, key_fill: u32, pad: u32 = 0, target_token: u64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Header {
+    logical_width: u32, logical_height: u32, render_width: u32, render_height: u32,
+    bg_r: f32, bg_g: f32, bg_b: f32, bg_a: f32,
+}
+
+@repr(C)
+pub struct Stats {
+    pub last_gpu_ns: u64 = 0,
+    pub cmd_buffers_submitted: u64 = 0,
+    pub completed: u64 = 0,
+    pub external_surfaces: u64 = 0,
+    pub staged_surfaces: u64 = 0,
+    pub pso_warm_loaded: u32 = 0,
+    pub gpu_errors: u32 = 0,
+    pub high_requested: u32 = 0,
+    pub high_granted: u32 = 0,
+    pub timestamps: u32 = 0,
+    pub external_fd: u32 = 0,
+    pub dma_buf: u32 = 0,
+    pub pad: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    priv fn probe(mut limit: u32) -> i32 = "blood_vk_probe"
+    priv fn open(depth: u32, shaders: [u8], cache: [u8], mut slot: u32, mut gen: u32) -> i32 = "blood_vk_open"
+    priv fn execute(slot: u32, gen: u32, hdr: Header, layers: [RawLayer], outputs: [RawOutput],
+                    mut fence: u64, mut gpu_ns: u64) -> i32 = "blood_vk_execute"
+    priv fn poll_fence(slot: u32, gen: u32, fence: u64, mut done: u32) -> i32 = "blood_vk_poll_fence"
+    priv fn wait_fence(slot: u32, gen: u32, fence: u64) -> i32 = "blood_vk_wait_fence"
+    priv fn close(slot: u32, gen: u32) -> i32 = "blood_vk_close"
+    priv fn last_stats(slot: u32, gen: u32, mut out: Stats) -> i32 = "blood_vk_stats"
+    priv fn export_surface(slot: u32, gen: u32, token: u64, width: u32, height: u32,
+                           format: u32, prime: u32) -> i32 = "blood_vk_export"
+}
+
+priv fn check_rc(rc: i32) fails { compositor.Error } {
+    if rc == 0 { return }
+    match rc {
+        -1 => fail .InvalidConfig,
+        -2 => fail .Disabled,
+        -3 => fail .MissingShaderLibrary,
+        -4 => fail .InvalidEngine,
+        -5 => fail .BackendFault,
+        -6 => fail .UnsupportedFormat,
+        _ => fail .BackendFault,
+    }
+}
+
+priv fn matrix_code(m: frame.Matrix) -> u32 {
+    match m { .Rgb => 0, .Bt709 => 1, .Bt601 => 2, .Bt2020Ncl => 3 }
+}
+
+priv fn range_code(r: frame.Range) -> u32 {
+    match r { .Limited => 0, .Full => 1 }
+}
+
+priv fn chroma_code(c: frame.ChromaSite) -> u32 {
+    match c { .Left => 0, .Center => 1, .TopLeft => 2 }
+}
+
+priv fn transfer_code(t: frame.Transfer) -> u32 {
+    match t { .Srgb => 0, .Bt709 => 1, .Pq => 2, .Hlg => 3, .Linear => 4 }
+}
+
+priv fn blend_code(b: compositor.Blend) -> u32 {
+    match b { .Normal => 0, .Additive => 1, .Multiply => 2 }
+}
+
+priv fn scale_code(s: compositor.ScaleFilter) -> u32 {
+    match s { .Bilinear => 0, .Area => 1, .Lanczos3 => 2 }
+}
+
+priv fn key_fill_code(k: compositor.KeyFill) -> u32 {
+    match k { .None => 0, .Fill => 1, .KeyAlpha => 2 }
+}
+
+priv fn output_format_code(f: frame.PixelFormat) -> u32 fails { compositor.Error } {
+    match f {
+        .Bgra8 => 0,
+        .Rgba16Float => 2,
+        .Nv12 => 3,
+        .P010 => 4,
+        .Rgba8 | .Gray8 | .Rgb10A2 | .P210 | .Uyvy | .V210 | .I420 | .I444 => fail .UnsupportedFormat,
+    }
+}
+
+priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.Error } {
+    if l.filter_tag != 0 { fail .UnsupportedFormat }
+    let base = RawLayer {
+        kind: 0, blend: blend_code(l.blend), matrix: 0, range: 0,
+        dst_x: l.dst_rect.x, dst_y: l.dst_rect.y, dst_w: l.dst_rect.width, dst_h: l.dst_rect.height,
+        src_u: l.src_uv.x, src_v: l.src_uv.y, src_uw: l.src_uv.width, src_vh: l.src_uv.height,
+        r: 0.0, g: 0.0, b: 0.0, a: 1.0,
+        corner_radius: l.corner_radius, opacity: l.opacity, rotation_rad: l.rotation_rad,
+    }
+    match l.content {
+        .Solid(c) => RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base },
+        .Surface(d) => {
+            let kind = match d.format {
+                .Bgra8 => 1u32,
+                .Rgba16Float => 6u32,
+                .Nv12 => 2u32,
+                .P010 => 3u32,
+                .Rgba8 | .Gray8 | .Rgb10A2 | .P210 | .Uyvy | .V210 | .I420 | .I444 => fail .UnsupportedFormat,
+            }
+            RawLayer {
+                kind, width: d.width, height: d.height,
+                matrix: matrix_code(d.color.matrix),
+                range: range_code(d.color.range),
+                token_bits: d.token.bits(),
+                ..base
+            }
+        },
+        .Ramp10Bit => RawLayer { kind: 4, ..base },
+        .TestPattern { frame_index, seed } => RawLayer { kind: 5, frame_index, seed, ..base },
+    }
+}
+
+@derive(Copy)
+pub enum HandleType { OpaqueFd, DmaBuf }
+
+/// Allocate a linear GPU surface in a fresh external registry slot. Wait for
+/// the producing fence before passing it to another API; after the final
+/// consumer releases it, call frame.dmabuf.Registry.unbind and free the bank.
+pub fn export_surface(mut e: compositor.Engine, issuer: compositor.Engine.Issuer, token: frame.Token,
+                      width: u32, height: u32, format: frame.PixelFormat, kind: HandleType)
+    needs { Sys } fails { compositor.Error } {
+    let .Some((slot, gen)) = e.parts(issuer) else { fail .InvalidEngine }
+    let prime = match kind { .OpaqueFd => 0u32, .DmaBuf => 1u32 }
+    check_rc(Sys.export_surface(slot, gen, token.bits(), width, height, output_format_code(format)?, prime))?
+}
+
+priv fn do_capabilities() -> compositor.BackendCaps needs { Sys } fails { compositor.Error } {
+    let limit = 0u32
+    check_rc(Sys.probe(mut limit))?
+    compositor.BackendCaps {
+        max_width: limit, max_height: limit,
+        supports_tile_shader: false, preferred_tile_size: 0,
+        supports_fp16: true, supports_p010: true,
+        supports_lanczos3: false, supports_key_alpha: true,
+    }
+}
+
+priv fn do_open(config: compositor.Config, issuer: compositor.Engine.Issuer)
+    -> compositor.Engine needs { Sys, std.sys.Fs } fails { compositor.Error } {
+    config.validate()?
+    if config.shader_library_path.len() == 0 { fail .MissingShaderLibrary }
+    let lib_exists = try { std.sys.Fs.exists(config.shader_library_path)? }
+                     catch { std.sys.IoError { .. } => false }
+    if !lib_exists { fail .MissingShaderLibrary }
+    let path = std.bytes.of_str(config.shader_library_path)
+    let cache = std.bytes.of_str(config.pipeline_cache_path)
+    let slot = 0u32
+    let gen = 0u32
+    check_rc(Sys.open(config.max_inflight, path.view_of(), cache.view_of(), mut slot, mut gen))?
+    compositor.Engine.mint(issuer, slot, gen)
+}
+
+/// Submission is asynchronous. FrameResult.gpu_ns is the last retired GPU
+/// duration at submission. Call stats after wait_fence for the current frame.
+priv fn do_execute(mut e: compositor.Engine, plan: compositor.FramePlan, issuer: compositor.Engine.Issuer)
+    -> compositor.FrameResult needs { Sys } fails { compositor.Error } {
+    let .Some((slot, gen)) = e.parts(issuer) else { fail .InvalidEngine }
+    let skip = plan.path is .SkipStatic
+    if plan.path is .TileSinglePass { fail .UnsupportedFormat }
+    let outputs: Vec<RawOutput> = []
+    let pass = 0u32
+    for po in plan.outputs {
+        if po.route is .Passthrough { pass += 1; continue }
+        if skip { continue }
+        let o = po.spec
+        if o.scale_filter is .Lanczos3 { fail .UnsupportedFormat }
+        outputs.push(RawOutput {
+            width: o.width, height: o.height, format: output_format_code(o.format)?,
+            matrix: matrix_code(o.color.matrix), range: range_code(o.color.range),
+            chroma_site: chroma_code(o.color.chroma_site), transfer: transfer_code(o.color.transfer),
+            scale_filter: scale_code(o.scale_filter), key_fill: key_fill_code(o.key_fill),
+            target_token: o.target_token.bits(),
+        })
+    }
+    let fence = 0u64
+    let gpu_ns = 0u64
+    if !outputs.is_empty() {
+        if !(plan.path is .RenderPyramid) { fail .InvalidOutput }
+        let layers: Vec<RawLayer> = []
+        for l in plan.layers { layers.push(encode_layer(l)?) }
+        let hdr = Header {
+            logical_width: plan.logical_width, logical_height: plan.logical_height,
+            render_width: plan.render_width, render_height: plan.render_height,
+            bg_r: plan.background.r, bg_g: plan.background.g, bg_b: plan.background.b, bg_a: plan.background.a,
+        }
+        check_rc(Sys.execute(slot, gen, hdr, layers, outputs, mut fence, mut gpu_ns))?
+    }
+    compositor.FrameResult {
+        gpu_ns, path_used: plan.path, passthrough_count: pass, rendered_count: outputs.len().to_u32(),
+        skipped: skip, fence, digest: plan.digest,
+    }
+}
+
+priv fn do_poll_fence(mut e: compositor.Engine, fence: u64, issuer: compositor.Engine.Issuer)
+    -> bool needs { Sys } fails { compositor.Error } {
+    let .Some((slot, gen)) = e.parts(issuer) else { fail .InvalidEngine }
+    let done = 0u32
+    check_rc(Sys.poll_fence(slot, gen, fence, mut done))?
+    done != 0
+}
+
+priv fn do_wait_fence(mut e: compositor.Engine, fence: u64, issuer: compositor.Engine.Issuer)
+    needs { Sys } fails { compositor.Error } {
+    let .Some((slot, gen)) = e.parts(issuer) else { fail .InvalidEngine }
+    check_rc(Sys.wait_fence(slot, gen, fence))?
+}
+
+priv fn do_close(move e: compositor.Engine, issuer: compositor.Engine.Issuer) needs { Sys } {
+    match e.into_parts(issuer) {
+        .Ok((slot, gen)) => { let _ = Sys.close(slot, gen) },
+        .Err(foreign) => foreign.abandon(),
+    }
+}
+
+/// Read counters for the engine without waiting for GPU work.
+pub fn stats(e: compositor.Engine, issuer: compositor.Engine.Issuer) -> Stats needs { Sys } fails { compositor.Error } {
+    let .Some((slot, gen)) = e.parts(issuer) else { fail .InvalidEngine }
+    let out = Stats {}
+    check_rc(Sys.last_stats(slot, gen, mut out))?
+    out
+}
+
+/// Standard Vulkan 1.3 `compositor.Compositor` layer with a fresh private issuer.
+pub layer Live: compositor.Compositor needs { Sys, std.sys.Fs } {
+    let issuer: compositor.Engine.Issuer = compositor.Engine.Issuer.next()
+    fn capabilities() -> compositor.BackendCaps fails { compositor.Error } { do_capabilities()? }
+    fn open(config: compositor.Config) -> compositor.Engine fails { compositor.Error } { do_open(config, issuer)? }
+    fn execute(mut e: compositor.Engine, plan: compositor.FramePlan) -> compositor.FrameResult fails { compositor.Error } {
+        do_execute(mut e, plan, issuer)?
+    }
+    fn poll_fence(mut e: compositor.Engine, fence: u64) -> bool fails { compositor.Error } {
+        do_poll_fence(mut e, fence, issuer)?
+    }
+    fn wait_fence(mut e: compositor.Engine, fence: u64) fails { compositor.Error } {
+        do_wait_fence(mut e, fence, issuer)?
+    }
+    fn close(move e: compositor.Engine) { do_close(move e, issuer) }
+}
+
+/// Issuer-parameterized Vulkan 1.3 layer allowing callers to query `stats(e, issuer)`.
+pub layer LiveIssued(issuer: compositor.Engine.Issuer): compositor.Compositor needs { Sys, std.sys.Fs } {
+    fn capabilities() -> compositor.BackendCaps fails { compositor.Error } { do_capabilities()? }
+    fn open(config: compositor.Config) -> compositor.Engine fails { compositor.Error } { do_open(config, issuer)? }
+    fn execute(mut e: compositor.Engine, plan: compositor.FramePlan) -> compositor.FrameResult fails { compositor.Error } {
+        do_execute(mut e, plan, issuer)?
+    }
+    fn poll_fence(mut e: compositor.Engine, fence: u64) -> bool fails { compositor.Error } {
+        do_poll_fence(mut e, fence, issuer)?
+    }
+    fn wait_fence(mut e: compositor.Engine, fence: u64) fails { compositor.Error } {
+        do_wait_fence(mut e, fence, issuer)?
+    }
+    fn close(move e: compositor.Engine) { do_close(move e, issuer) }
+}
+
+priv fn test_scratch_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("BLOOD_COMPOSITOR_TMP") ?? std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+}
+
+priv fn test_device() -> bool needs { Sys, std.sys.Env } fails { compositor.Error } {
+    match try do_capabilities() {
+        .Ok(_) => true,
+        .Err(.Disabled) => {
+            if std.sys.Env.var_non_empty("BLOOD_REQUIRE_VK") == .Some("1") { fail .Disabled }
+            false
+        },
+        .Err(e) => fail e,
+    }
+}
+
+// Only the test harness may invoke the offline build. Production opens SPIR-V files.
+priv fn test_shaders() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { compositor.Error } {
+    if std.sys.Env.var_non_empty("BLOOD_VK_SHADERS") is .Some(dir) { return dir }
+    for dir in ["pkg/compositor/vulkan", "compositor/vulkan", "."] {
+        if !(std.sys.Fs.exists("$dir/build-shaders.sh") ?? false) { continue }
+        let out = "$dir/shaders"
+        if !(std.sys.Fs.exists("$out/pack.comp.spv") ?? false) {
+            let cmd = std.sys.Command {
+                program: "/bin/sh", args: ["$dir/build-shaders.sh"], cwd: "", env: .None,
+                stdout: .Capture, stderr: .Capture, timeout_ns: 30_000_000_000, raw_win_args: .None,
+            }
+            let _ = std.sys.Process.run(cmd) catch { _ => fail .MissingShaderLibrary }
+        }
+        return out
+    }
+    fail .MissingShaderLibrary
+}
+
+priv fn read_u16_le(buf: Vec<u8>, off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+test "path C passthrough and skip-static submit zero command buffers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let shaders = test_shaders()?
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            assert caps.supports_p010 && caps.supports_fp16
+            let cfg = compositor.Config { shader_library_path: shaders, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+
+            let c709 = frame.ColorInfo.bt709()
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(30, 1, 1920, 1080, .Nv12, c709))?
+            defer { frame.dmabuf.Registry.free_bank(30) ?? () }
+            let src_tok = frame.Token.new(30, 0, 1)
+            frame.dmabuf.Registry.activate(src_tok)?
+
+            let desc = frame.SurfaceDesc {
+                width: 1920, height: 1080, format: .Nv12, color: c709,
+                token: src_tok, pts: 0, duration: 1, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false },
+            }
+            let scene = compositor.Scene.new(1920, 1080, 1)
+            scene.layers.push(compositor.Layer.surface(1, desc, compositor.Rect.full(1920, 1080), 0))
+            let out = compositor.OutputSpec.new(1, 1920, 1080, .Nv12, c709, frame.Token.new(31, 0, 1))
+
+            let p1 = compositor.plan(scene, [out.clone()], 1, .None, caps)?
+            assert p1.path is .Passthrough
+            let r1 = compositor.Compositor.execute(mut eng, p1)?
+            assert r1.passthrough_count == 1 && r1.rendered_count == 0 && r1.gpu_ns == 0
+            assert compositor.Compositor.poll_fence(mut eng, r1.fence)?
+
+            let p2 = compositor.plan(scene, [out], 1, .Some(r1.digest), caps)?
+            assert p2.path is .SkipStatic
+            let r2 = compositor.Compositor.execute(mut eng, p2)?
+            assert r2.skipped && r2.gpu_ns == 0
+
+            let st = stats(eng, issuer)?
+            assert st.cmd_buffers_submitted == 0 && st.gpu_errors == 0
+        }
+    }
+}
+
+test "simultaneous 4K P010 + 1080p NV12 + 1080p KeyAlpha from one 5K logical scene in one command buffer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let shaders = test_shaders()?
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            let cfg = compositor.Config { shader_library_path: shaders, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+
+            let c709 = frame.ColorInfo.bt709()
+            let crgb = frame.ColorInfo { matrix: .Rgb, ..c709 }
+
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(40, 1, 3840, 2160, .P010, c709))?
+            defer { frame.dmabuf.Registry.free_bank(40) ?? () }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(41, 1, 1920, 1080, .Nv12, c709))?
+            defer { frame.dmabuf.Registry.free_bank(41) ?? () }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(42, 1, 1920, 1080, .Bgra8, crgb))?
+            defer { frame.dmabuf.Registry.free_bank(42) ?? () }
+
+            let tok_4k = frame.Token.new(40, 0, 1)
+            let tok_1080 = frame.Token.new(41, 0, 1)
+            let tok_key = frame.Token.new(42, 0, 1)
+            frame.dmabuf.Registry.activate(tok_4k)?
+            frame.dmabuf.Registry.activate(tok_1080)?
+            frame.dmabuf.Registry.activate(tok_key)?
+
+            // 5K logical scene with transparent background (for KeyAlpha), 3 visible layers + 1 stale-epoch layer
+            let scene = compositor.Scene.new(5120, 2880, 5)
+            scene.background = compositor.Rgba.transparent()
+            // Stale surface (epoch 2 < min_epoch 5) must be dropped!
+            let stale_desc = frame.SurfaceDesc {
+                width: 1920, height: 1080, format: .Nv12, color: c709,
+                token: frame.Token.new(99, 0, 1), pts: 0, duration: 1, epoch: 2,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false },
+            }
+            scene.layers.push(compositor.Layer.surface(99, stale_desc, compositor.Rect.full(5120, 2880), -1))
+            // Layer 1: top half 10-bit analytic neutral ramp
+            scene.layers.push(compositor.Layer.ramp10(1, compositor.Rect.new(0.0, 0.0, 5120.0, 1440.0), 0))
+            // Layer 2: bottom-left deterministic TestPattern
+            scene.layers.push(compositor.Layer.test_pattern(2, 42, 0x1234, compositor.Rect.new(0.0, 1440.0, 2560.0, 1440.0), 1))
+            // Layer 3: bottom-right rounded semi-transparent PiP (alpha = 0.5)
+            let pip = compositor.Layer.solid(3, compositor.Rgba.new(0.2, 0.7, 0.9, 0.5), compositor.Rect.new(2560.0, 1440.0, 2560.0, 1440.0), 2)
+            pip.corner_radius = 128.0
+            scene.layers.push(pip)
+
+            let out_4k = compositor.OutputSpec.new(1, 3840, 2160, .P010, c709, tok_4k)
+            let out_1080 = compositor.OutputSpec { scale_filter: .Area, ..compositor.OutputSpec.new(2, 1920, 1080, .Nv12, c709, tok_1080) }
+            let out_key = compositor.OutputSpec { scale_filter: .Area, key_fill: .KeyAlpha, ..compositor.OutputSpec.new(3, 1920, 1080, .Bgra8, crgb, tok_key) }
+
+            let fp = compositor.plan(scene, [out_4k, out_1080, out_key], 5, .None, caps)?
+            assert fp.dropped_stale_layers == 1
+            assert fp.render_width == 3840 && fp.render_height == 2160
+            assert fp.intermediate_format == .Rgba16Float
+            assert fp.path is .RenderPyramid
+
+            let res = compositor.Compositor.execute(mut eng, fp)?
+            assert res.rendered_count == 3 && res.passthrough_count == 0
+            compositor.Compositor.wait_fence(mut eng, res.fence)?
+
+            let st = stats(eng, issuer)?
+            assert st.cmd_buffers_submitted == 1 && st.gpu_errors == 0
+            assert st.completed == 1 && st.staged_surfaces == 3
+            if st.timestamps != 0 { assert st.last_gpu_ns > 0 }
+
+            // 1. Verify 4K P010 Y plane: 877/877 distinct codes (64..940), 0 nonzero low-6 bits!
+            let info_4k = frame.dmabuf.Registry.plane_info(tok_4k, 0)?
+            let buf_4k = Vec.filled<u8>((info_4k.bytes_per_row * info_4k.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(tok_4k, 0, mut buf_4k.view_of_mut())?
+            let seen = Vec.filled<bool>(1024, false)
+            let bad_low6 = 0u32
+            let min_c = 1024u32
+            let max_c = 0u32
+            let row_off = 200u64 * info_4k.bytes_per_row.to_u64()
+            for x in 0u64..3840u64 {
+                let raw = read_u16_le(buf_4k, row_off + x * 2)
+                if (raw & 0x3fu16) != 0u16 { bad_low6 += 1 }
+                let code = (raw >> 6).to_u32()
+                if code < 1024 { seen[code.to_u64()] = true }
+                if code < min_c { min_c = code }
+                if code > max_c { max_c = code }
+            }
+            let distinct = 0u32
+            for i in 0u64..1024u64 { if seen[i] { distinct += 1 } }
+            assert bad_low6 == 0
+            assert min_c == 64 && max_c == 940 && distinct == 877
+
+            // 2. Verify downsampled 1080p NV12 Y plane: smooth ramp 16..235 across top half
+            let info_1080 = frame.dmabuf.Registry.plane_info(tok_1080, 0)?
+            let buf_1080 = Vec.filled<u8>((info_1080.bytes_per_row * info_1080.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(tok_1080, 0, mut buf_1080.view_of_mut())?
+            let y100 = 100u64 * info_1080.bytes_per_row.to_u64()
+            let left_y = buf_1080[y100]
+            let mid_y = buf_1080[y100 + 960]
+            let right_y = buf_1080[y100 + 1919]
+            assert left_y == 16 && right_y == 235 && mid_y >= 120 && mid_y <= 135
+
+            // 3. Verify 1080p KeyAlpha BGRA8: top opaque (255), bottom-right center (~128), rounded corner (0)
+            let info_key = frame.dmabuf.Registry.plane_info(tok_key, 0)?
+            let buf_key = Vec.filled<u8>((info_key.bytes_per_row * info_key.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(tok_key, 0, mut buf_key.view_of_mut())?
+            let top_px = buf_key[100u64 * info_key.bytes_per_row.to_u64() + 400u64 * 4]
+            let pip_center = buf_key[810u64 * info_key.bytes_per_row.to_u64() + 1440u64 * 4]
+            let pip_corner = buf_key[541u64 * info_key.bytes_per_row.to_u64() + 961u64 * 4]
+            assert top_px == 255
+            assert pip_center >= 126 && pip_center <= 130
+            assert pip_corner == 0
+        }
+    }
+}
+
+test "exact Left chroma (0 tile seams), Center siting, VkPipelineCache warm reload and epoch cut" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let shaders = test_shaders()?
+        let tmp_dir = test_scratch_dir()
+        let now = std.perf.now_ns()
+        let arch_path = "$tmp_dir/blood_vk_${now}.cache"
+        std.sys.Fs.remove(arch_path) ?? ()
+        defer { std.sys.Fs.remove(arch_path) ?? () }
+
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+
+            // 1. Cold open creates and saves VkPipelineCache
+            let cfg = compositor.Config {
+                shader_library_path: shaders.clone(),
+                pipeline_cache_path: arch_path.clone(),
+                ..compositor.Config.default()
+            }
+            {
+                let e_cold = compositor.Compositor.open(cfg)?
+                defer compositor.Compositor.close(move e_cold)
+                let st_cold = stats(e_cold, issuer)?
+                assert st_cold.pso_warm_loaded == 0
+            }
+            assert std.sys.Fs.exists(arch_path)?
+
+            // 2. Warm open reloads from VkPipelineCache
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let st_warm = stats(eng, issuer)?
+            assert st_warm.pso_warm_loaded == 1
+
+            // 3. Saturated seam test pattern via real Solid layers at x = 16, 32, 48, 56, 64
+            let c_left = frame.ColorInfo.bt709()
+            let c_center = frame.ColorInfo { chroma_site: .Center, ..c_left }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(50, 2, 128, 64, .P010, c_left))?
+            defer { frame.dmabuf.Registry.free_bank(50) ?? () }
+            let tok_left = frame.Token.new(50, 0, 1)
+            let tok_center = frame.Token.new(50, 1, 1)
+            frame.dmabuf.Registry.activate(tok_left)?
+            frame.dmabuf.Registry.activate(tok_center)?
+
+            let seam = compositor.Scene.new(128, 64, 1)
+            seam.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(0.0, 0.0, 16.0, 64.0), 0))
+            seam.layers.push(compositor.Layer.solid(2, compositor.Rgba.new(0.0, 1.0, 1.0, 1.0), compositor.Rect.new(16.0, 0.0, 16.0, 64.0), 1))
+            seam.layers.push(compositor.Layer.solid(3, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), compositor.Rect.new(32.0, 0.0, 16.0, 64.0), 2))
+            seam.layers.push(compositor.Layer.solid(4, compositor.Rgba.new(1.0, 1.0, 0.0, 1.0), compositor.Rect.new(48.0, 0.0, 8.0, 64.0), 3))
+            seam.layers.push(compositor.Layer.solid(5, compositor.Rgba.new(1.0, 0.0, 1.0, 1.0), compositor.Rect.new(56.0, 0.0, 8.0, 64.0), 4))
+            seam.layers.push(compositor.Layer.solid(6, compositor.Rgba.new(0.0, 1.0, 0.0, 1.0), compositor.Rect.new(64.0, 0.0, 64.0, 64.0), 5))
+
+            // Left siting -> exact analytic refs at x=16, 32, 56: (563,288), (874,369), (659,827)
+            let pl = compositor.plan(seam, [compositor.OutputSpec.new(1, 128, 64, .P010, c_left, tok_left)], 1, .None, caps)?
+            assert pl.path is .RenderPyramid
+            let rl = compositor.Compositor.execute(mut eng, pl)?
+            compositor.Compositor.wait_fence(mut eng, rl.fence)?
+
+            let uv_info_l = frame.dmabuf.Registry.plane_info(tok_left, 1)?
+            let uv_buf_l = Vec.filled<u8>((uv_info_l.bytes_per_row * uv_info_l.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(tok_left, 1, mut uv_buf_l.view_of_mut())?
+            let uv_row = 16u64 * uv_info_l.bytes_per_row.to_u64()
+            let cb16 = (read_u16_le(uv_buf_l, uv_row + 8 * 4) >> 6).to_u32()
+            let cr16 = (read_u16_le(uv_buf_l, uv_row + 8 * 4 + 2) >> 6).to_u32()
+            let cb32 = (read_u16_le(uv_buf_l, uv_row + 16 * 4) >> 6).to_u32()
+            let cr32 = (read_u16_le(uv_buf_l, uv_row + 16 * 4 + 2) >> 6).to_u32()
+            let cb56 = (read_u16_le(uv_buf_l, uv_row + 28 * 4) >> 6).to_u32()
+            let cr56 = (read_u16_le(uv_buf_l, uv_row + 28 * 4 + 2) >> 6).to_u32()
+            assert cb16 == 563 && cr16 == 288
+            assert cb32 == 874 && cr32 == 369
+            assert cb56 == 659 && cr56 == 827
+
+            // Center siting -> exact analytic refs at x=16, 32, 56: (615,64), (960,471), (857,919)
+            let pc = compositor.plan(seam, [compositor.OutputSpec.new(1, 128, 64, .P010, c_center, tok_center)], 1, .None, caps)?
+            assert pc.path is .RenderPyramid
+            let rc = compositor.Compositor.execute(mut eng, pc)?
+            compositor.Compositor.wait_fence(mut eng, rc.fence)?
+
+            let uv_info_c = frame.dmabuf.Registry.plane_info(tok_center, 1)?
+            let uv_buf_c = Vec.filled<u8>((uv_info_c.bytes_per_row * uv_info_c.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(tok_center, 1, mut uv_buf_c.view_of_mut())?
+            let c_row = 16u64 * uv_info_c.bytes_per_row.to_u64()
+            let c_cb16 = (read_u16_le(uv_buf_c, c_row + 8 * 4) >> 6).to_u32()
+            let c_cr16 = (read_u16_le(uv_buf_c, c_row + 8 * 4 + 2) >> 6).to_u32()
+            let c_cb32 = (read_u16_le(uv_buf_c, c_row + 16 * 4) >> 6).to_u32()
+            let c_cr32 = (read_u16_le(uv_buf_c, c_row + 16 * 4 + 2) >> 6).to_u32()
+            let c_cb56 = (read_u16_le(uv_buf_c, c_row + 28 * 4) >> 6).to_u32()
+            let c_cr56 = (read_u16_le(uv_buf_c, c_row + 28 * 4 + 2) >> 6).to_u32()
+            assert c_cb16 == 615 && c_cr16 == 64
+            assert c_cb32 == 960 && c_cr32 == 471
+            assert c_cb56 == 857 && c_cr56 == 919
+
+            // 4. Epoch cut: real bright NV12 source visible at epoch 1, completely gone at min_epoch 2!
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(51, 2, 64, 64, .Nv12, c_left))?
+            defer { frame.dmabuf.Registry.free_bank(51) ?? () }
+            let src_nv = frame.Token.new(51, 0, 1)
+            let dst_nv = frame.Token.new(51, 1, 1)
+            frame.dmabuf.Registry.activate(src_nv)?
+            frame.dmabuf.Registry.activate(dst_nv)?
+            let bright_y = Vec.filled<u8>(64 * 64, 235u8)
+            let neutral_uv = Vec.filled<u8>(64 * 32, 128u8)
+            frame.dmabuf.Registry.write_plane(src_nv, 0, bright_y.view_of(), 64)?
+            frame.dmabuf.Registry.write_plane(src_nv, 1, neutral_uv.view_of(), 64)?
+
+            let src_desc = frame.SurfaceDesc {
+                width: 64, height: 64, format: .Nv12, color: c_left,
+                token: src_nv, pts: 0, duration: 1, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false },
+            }
+            let cut_scene = compositor.Scene.new(64, 64, 1)
+            // Small corner radius forces GPU composite so output buffer is always written
+            let l_src = compositor.Layer.surface(1, src_desc, compositor.Rect.full(64, 64), 0)
+            l_src.corner_radius = 2.0
+            cut_scene.layers.push(l_src)
+            let dst_out = compositor.OutputSpec.new(1, 64, 64, .Nv12, c_left, dst_nv)
+
+            // Before cut (min_epoch = 1): center pixel is bright (~235)
+            let p_before = compositor.plan(cut_scene, [dst_out.clone()], 1, .None, caps)?
+            let r_before = compositor.Compositor.execute(mut eng, p_before)?
+            compositor.Compositor.wait_fence(mut eng, r_before.fence)?
+            let nv_info = frame.dmabuf.Registry.plane_info(dst_nv, 0)?
+            let nv_buf = Vec.filled<u8>((nv_info.bytes_per_row * nv_info.height).to_u64(), 0u8)
+            let _ = frame.dmabuf.Registry.read_plane(dst_nv, 0, mut nv_buf.view_of_mut())?
+            assert nv_buf[32u64 * nv_info.bytes_per_row.to_u64() + 32] >= 230
+
+            // After cut (min_epoch = 2): stale epoch-1 source excluded -> background black (Y=16)!
+            let p_after = compositor.plan(cut_scene, [dst_out], 2, .None, caps)?
+            assert p_after.dropped_stale_layers == 1
+            let r_after = compositor.Compositor.execute(mut eng, p_after)?
+            compositor.Compositor.wait_fence(mut eng, r_after.fence)?
+            let _ = frame.dmabuf.Registry.read_plane(dst_nv, 0, mut nv_buf.view_of_mut())?
+            assert nv_buf[32u64 * nv_info.bytes_per_row.to_u64() + 32] == 16
+        }
+    }
+}
+
+test "GPU exports and memfd round trips preserve all four pixel formats" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            let cfg = compositor.Config { shader_library_path: test_shaders()?, max_inflight: 2, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let st = stats(eng, issuer)?
+            let formats: Vec<frame.PixelFormat> = [.Bgra8, .Rgba16Float, .Nv12, .P010]
+            let c = frame.ColorInfo.bt709()
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7200, 1, 40, 20, .Bgra8, c))?
+            defer { frame.dmabuf.Registry.free_bank(7200) ?? () }
+            let dst = frame.Token.new(7200, 0, 1)
+            frame.dmabuf.Registry.activate(dst)?
+            let out = compositor.OutputSpec.new(1, 40, 20, .Bgra8, c, dst)
+            let count = 0u64
+            for mode in 0u32..3 {
+                if mode == 1 && st.external_fd == 0 { continue }
+                if mode == 2 && st.dma_buf == 0 { continue }
+                for i in 0..formats.len() {
+                    let fmt = formats[i]
+                    let color = if i == 2 { frame.ColorInfo { matrix: .Bt601, ..c } }
+                                else if i == 3 { frame.ColorInfo { matrix: .Bt2020Ncl, range: .Full, ..c } }
+                                else { c }
+                    let bank = (7300 + i).to_u16()
+                    let token = frame.Token.new(bank, 0, 1)
+                    if mode == 0 {
+                        frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 1, 80, 40, fmt, color))?
+                        frame.dmabuf.Registry.activate(token)?
+                    } else {
+                        let kind = if mode == 1 { HandleType.OpaqueFd } else { HandleType.DmaBuf }
+                        export_surface(mut eng, issuer, token, 80, 40, fmt, kind)?
+                    }
+                    defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
+                    let scene = compositor.Scene.new(80, 40, 1)
+                    scene.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0),
+                        compositor.Rect.new(40.0, 0.0, 40.0, 40.0), 0))
+                    let first = compositor.OutputSpec.new(1, 80, 40, fmt, color, token)
+                    let write = compositor.plan(scene, [first], 1, .None, caps)?
+                    let sent = compositor.Compositor.execute(mut eng, write)?
+                    compositor.Compositor.wait_fence(mut eng, sent.fence)?
+                    let desc = frame.SurfaceDesc {
+                        width: 80, height: 40, format: fmt, color, token, pts: 0, duration: 1, epoch: 1,
+                        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false },
+                    }
+                    let crop = compositor.Scene.new(40, 20, 1)
+                    let layer = compositor.Layer.surface(1, desc, compositor.Rect.full(40, 20), 0)
+                    layer.src_crop = compositor.Rect.new(0.5, 0.0, 0.5, 1.0)
+                    layer.opacity = 0.5
+                    crop.layers.push(layer)
+                    let add = compositor.Layer.solid(2, compositor.Rgba.new(0.0, 0.5, 0.0, 1.0),
+                        compositor.Rect.full(40, 20), 1)
+                    add.blend = .Additive
+                    crop.layers.push(add)
+                    let multiply = compositor.Layer.solid(3, compositor.Rgba.new(1.0, 0.5, 1.0, 1.0),
+                        compositor.Rect.full(40, 20), 2)
+                    multiply.blend = .Multiply
+                    crop.layers.push(multiply)
+                    let read = compositor.plan(crop, [out.clone()], 1, .None, caps)?
+                    let done = compositor.Compositor.execute(mut eng, read)?
+                    if !compositor.Compositor.poll_fence(mut eng, done.fence)? {
+                        compositor.Compositor.wait_fence(mut eng, done.fence)?
+                    }
+                    assert compositor.Compositor.poll_fence(mut eng, done.fence)?
+                    let bytes = Vec.filled(20 * 192, 0u8)
+                    let info = frame.dmabuf.Registry.read_plane(dst, 0, mut bytes)?
+                    let j = info.bytes_per_row.to_u64() * 10 + 20 * 4
+                    assert bytes[j] <= 2 && bytes[j + 1] >= 62 && bytes[j + 1] <= 66
+                    assert bytes[j + 2] >= 125 && bytes[j + 2] <= 130
+                    if mode != 0 { frame.dmabuf.Registry.unbind(token)?; count += 2 }
+                }
+            }
+            let final_stats = stats(eng, issuer)?
+            assert final_stats.external_surfaces == count && final_stats.gpu_errors == 0
+        }
+    }
+}
+
+test "linear light area and bilinear, async ring wrap and stale fence rejection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            let cfg = compositor.Config { shader_library_path: test_shaders()?, max_inflight: 2, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let c = frame.ColorInfo { transfer: .Srgb, matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7400, 4, 8, 8, .Bgra8, c))?
+            defer { frame.dmabuf.Registry.free_bank(7400) ?? () }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7401, 4, 3, 3, .Bgra8, c))?
+            defer { frame.dmabuf.Registry.free_bank(7401) ?? () }
+            let last = 0u64
+            for i in 0u16..4 {
+                let a = frame.Token.new(7400, i, 1)
+                let b = frame.Token.new(7401, i, 1)
+                frame.dmabuf.Registry.activate(a)?
+                frame.dmabuf.Registry.activate(b)?
+                let scene = compositor.Scene.new(8, 8, 1)
+                scene.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0),
+                    compositor.Rect.new(4.0, 0.0, 4.0, 8.0), 1))
+                let full = compositor.OutputSpec.new(1, 8, 8, .Bgra8, c, a)
+                let small = compositor.OutputSpec.new(2, 3, 3, .Bgra8, c, b)
+                if i % 2 == 1 { small.scale_filter = .Bilinear }
+                let plan = compositor.plan(scene, [full, small], 1, .None, caps)?
+                let sent = compositor.Compositor.execute(mut eng, plan)?
+                assert sent.fence > last
+                last = sent.fence
+            }
+            assert (try compositor.Compositor.poll_fence(mut eng, last + 1)).is_err()
+            compositor.Compositor.wait_fence(mut eng, last)?
+            assert stats(eng, issuer)?.completed == 4
+            for i in 0u16..4 {
+                let pixels = Vec.filled(192, 0u8)
+                let info = frame.dmabuf.Registry.read_plane(frame.Token.new(7401, i, 1), 0, mut pixels)?
+                let mid = pixels[info.bytes_per_row.to_u64() + 4]
+                assert mid >= 187 && mid <= 189
+            }
+        }
+    }
+}
+
+test "external fd survives device close and a separately imported memfd receives pixels" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            let cfg = compositor.Config { shader_library_path: test_shaders()?, ..compositor.Config.default() }
+            let color = frame.ColorInfo.bt709()
+            let opaque = frame.Token.new(7500, 0, 1)
+            let prime = frame.Token.new(7500, 1, 1)
+            defer { frame.dmabuf.Registry.free_bank(7500) ?? () }
+            let tokens: Vec<frame.Token> = []
+            {
+                let producer = compositor.Compositor.open(cfg)?
+                defer compositor.Compositor.close(move producer)
+                let support = stats(producer, issuer)?
+                if support.external_fd != 0 {
+                    export_surface(mut producer, issuer, opaque, 64, 32, .Nv12, .OpaqueFd)?
+                    tokens.push(opaque)
+                }
+                if support.dma_buf != 0 {
+                    export_surface(mut producer, issuer, prime, 64, 32, .Nv12, .DmaBuf)?
+                    tokens.push(prime)
+                }
+                if tokens.is_empty() { return }
+                let scene = compositor.Scene.new(64, 32, 1)
+                scene.background = compositor.Rgba.new(1.0, 1.0, 1.0, 1.0)
+                let targets: Vec<compositor.OutputSpec> = []
+                for i in 0..tokens.len() {
+                    targets.push(compositor.OutputSpec.new(i.to_u32(), 64, 32, .Nv12, color, tokens[i]))
+                }
+                let plan = compositor.plan(scene, targets, 1, .None, caps)?
+                let result = compositor.Compositor.execute(mut producer, plan)?
+                compositor.Compositor.wait_fence(mut producer, result.fence)?
+            }
+            let consumer = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move consumer)
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7501, 1, 64, 32, .Nv12, color))?
+            defer { frame.dmabuf.Registry.free_bank(7501) ?? () }
+            let backing = frame.Token.new(7501, 0, 1)
+            frame.dmabuf.Registry.activate(backing)?
+            let fd = frame.dmabuf.Registry.dup_fd(backing, 0)?
+            defer { frame.dmabuf.Registry.close_fd(fd) ?? () }
+            let target = frame.Token.new(7502, 0, 1)
+            let image = frame.dmabuf.Import { width: 64, height: 32, fourcc: frame.dmabuf.fourcc_for(.Nv12)?, count: 2,
+                p0: frame.dmabuf.Plane { fd, stride: 64 }, p1: frame.dmabuf.Plane { fd, stride: 64, offset: 2048 } }
+            frame.dmabuf.Registry.import_dmabuf(target, image)?
+            defer { frame.dmabuf.Registry.free_bank(7502) ?? () }
+            for token in tokens {
+                let scene = compositor.Scene.new(64, 32, 1)
+                let desc = frame.SurfaceDesc { width: 64, height: 32, format: .Nv12, color, token,
+                    pts: 0, duration: 1, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+                let layer = compositor.Layer.surface(1, desc, compositor.Rect.full(64, 32), 1)
+                layer.corner_radius = 4.0
+                scene.layers.push(layer)
+                let spec = compositor.OutputSpec.new(1, 64, 32, .Nv12, color, target)
+                let plan = compositor.plan(scene, [spec], 1, .None, caps)?
+                let sent = compositor.Compositor.execute(mut consumer, plan)?
+                compositor.Compositor.wait_fence(mut consumer, sent.fence)?
+                let y = Vec.filled(2048, 0u8)
+                let _ = frame.dmabuf.Registry.read_plane(backing, 0, mut y)?
+                assert y[0] == 16 && y[1024 + 32] == 235
+            }
+            let counters = stats(consumer, issuer)?
+            assert counters.external_surfaces == tokens.len() && counters.staged_surfaces == tokens.len()
+        }
+    }
+}

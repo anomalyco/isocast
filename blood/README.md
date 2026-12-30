@@ -222,12 +222,21 @@ carries no Isocast-specific coupling.
 | `layout`, `typeset`, `typeset.coretext` | `[]` | Responsive Flex/Grid/anchor/safe-area/snap/FLIP layout engine + pluggable text/lyrics/chat-overlay shaper and macOS CoreText leaf (no `AppKit`/`Metal`) |
 | `redact` | `[]` | Linear-time secret/URL/PEM/JSON scrubber and zero-alloc `FlightRecorder` |
 | `isocast.{proto,control,history,cues,templates,obs,library}` | `[]` | JSON-RPC 2.0 + `Setup` v1 + explicit `Caller` auth, single-writer reducer, SHA-256 history journal, cues/show-log/chapters/`DataStore`, 7 advisor-clean starter templates, clean-room OBS importer, and collections/hotkeys/roots/projects/plugin-manifest policy |
+| `frame.dxgi`, `compositor.d3d11` | `[]` / `[.Fs]` | Windows D3D11 `(bank, slot, gen)` surface registry (NT-handle sharing, WARP split-`P010` fallback) and C11 render-only D3D11 compositor with offline `fxc.exe` SM5 `.cso` shaders (no `wgpu`, DXC, DXIL, or `d3dcompiler_47.dll`) |
+| `compositor.vulkan` | `[.Fs]` | Linux Vulkan 1.3 dynamic-rendering compositor (runtime `dlopen`, offline GLSL -> SPIR-V, `VK_EXT_global_priority`, `VkPipelineCache`, zero-copy `OPAQUE_FD` export + `memfd` fallback) |
+| `codec.vaapi`, `codec.mf` | `[]` | Linux VA-API (runtime `dlopen`, 4-deep async ring; awaiting AMD/Intel hardware qualification) and Windows Media Foundation (runtime `LoadLibraryExW`, AAC-LC + H.264/HEVC/AV1 MFTs) |
+| `audiograph.wasapi`, `audiograph.pipewire` | `[.Scheduler]` | Windows WASAPI (shared-mode + per-process loopback + MMCSS) and Linux PipeWire (runtime `dlopen`, capture/render/monitor/per-app) RT audio leaves |
+| `capture.dxgi`, `capture.v4l2`, `capture.pipewire` | `[]` | Windows DXGI Desktop Duplication, Linux V4L2 camera (`VIDIOC_EXPBUF` + `YUYV -> NV12`), and Linux PipeWire `Video/Raw` capture (DMA-BUF + automatic `MemFd`/SHM fallback) |
+| `display.dcomp` | `[]` | Windows DXGI flip-model / DirectComposition presenter (`OcclusionPolicy`, `Blackout`/`Clear`/`Freeze`, `WDA_EXCLUDEFROMCAPTURE`) |
+| `typeset.dwrite`, `typeset.pango` | `[]` | Windows DirectWrite/D2D1/WIC (no `MSVCP140.dll`) and Linux Pango/Cairo (runtime `dlopen`, no `-dev` headers required) premultiplied BGRA8 text shapers |
+| `secrets.{keychain,wincred,secretservice}` | `[]` | Native OS credential stores: macOS login Keychain (prompt-free), Windows Credential Manager, and Linux Secret Service (runtime `dlopen`) |
+| `srt` | `[]` | Pure sans-I/O SRT v1.5 live-mode (HSv5, TSBPD, ARQ, `TLPKTDROP`), multi-link `Bond`, and SRTLA2 framing (from `draft-sharabayko-srt-01` and `draft-pjeweb-srtla2`; fail-closed on encrypted packets without a `Crypto` provider) |
 | `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
 
 `apps/isocastd/` builds the experimental standalone macOS arm64 engine daemon
 `isocastd-blood` (embedding the offline-compiled `compositor.metallib`, no
 `AppKit` or `WebKit`, not yet bundled or used by default; Rust `isocastd`
-remains the shipping engine).
+remains the shipping engine). `apps/isocast-ui/` builds the experimental macOS arm64 `pkg/ui` desktop shell `isocast-ui-blood` (with native `CALayer` video and SHM-meter slots), and `apps/vaapi-smoke/` builds the standalone Linux `vaapi-smoke` hardware-check CLI.
 
 `build-all.sh` and `build-windows.ps1` copy `pkg/` into a scratch directory,
 omit leaf packages that target other operating systems (such as

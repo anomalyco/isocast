@@ -1,5 +1,27 @@
 namespace isocast.control
 
+priv fn sent_seconds(c: Controller) -> f64 {
+    c.stream_stats.frames_sent.to_f64()/std.num.max(1u32, c.setup.canvas.fps).to_f64()
+}
+
+priv fn remember_scene(mut c: Controller, take: std.json.Value, at: std.json.Value) {
+    let .Some(show) = c.show.take() else { return }
+    if show.ended_at.is_none() {
+        let label = c.scene.clone()
+        for row in c.setup.scenes { if row.id == c.scene && !row.name.is_empty() { label = row.name.clone() } }
+        let stream = if show.stream && is_streaming(c) { isocast.proto.value(sent_seconds(c)) } else { std.json.Value.Null }
+        let absolute = if at.as_f64() is .Some(t) { show.duration+t } else { sent_seconds(c) }
+        show.scenes.push(isocast.proto.object([("scene", isocast.proto.string(c.scene)), ("label", isocast.proto.string(label)), ("take", take.clone()),
+            ("time_seconds", isocast.proto.value(absolute)), ("take_time_seconds", at.clone()), ("main", stream)]))
+    }
+    c.show = .Some(show)
+}
+
+priv fn stream_clock(c: Controller) -> std.json.Value {
+    isocast.proto.object([("id", isocast.proto.string("main")), ("start_offset_seconds", isocast.proto.value(c.stream_offset)), ("kind", isocast.proto.string("stream")), ("frames_sent", isocast.proto.value(c.stream_stats.frames_sent)),
+        ("duration_seconds", isocast.proto.value(sent_seconds(c))), ("dropped_frames", isocast.proto.value(c.stream_stats.dropped_frames))])
+}
+
 priv fn begin_show(mut c: Controller, id: str, ms: u64) {
     if c.show.take() is .Some(previous) {
         c.past.truncate(30)
@@ -11,6 +33,15 @@ priv fn begin_show(mut c: Controller, id: str, ms: u64) {
 priv fn stamp(mut c: Controller, label: str, back: f64, tick: i64, mut out: Outcome) -> std.json.Value fails { isocast.proto.RpcError } {
     if label.is_empty() || label.len() > 1024 { fail isocast.proto.invalid("label: expected 1..1024 bytes") }
     if back < 0.0 { fail isocast.proto.invalid("back_seconds: expected a nonnegative number") }
+    if c.session.is_none() && is_streaming(c) {
+        let .Some(show) = c.show.take() else { fail wrong("marker: no active stream") }
+        let at = std.num.max(0.0, sent_seconds(c)-back)
+        let row = isocast.proto.object([("label", isocast.proto.string(label)), ("time_seconds", isocast.proto.value(at)), ("main", isocast.proto.value(at)), ("show", isocast.proto.string(show.id))])
+        show.markers.push(row.clone())
+        c.show = .Some(show)
+        emit(c, mut out, "marker", row)
+        return row
+    }
     if c.session.is_none() || c.show.is_none() { fail wrong("marker: start a recording first") }
     let .Some(s) = c.session.take() else { fail wrong("marker: no recording") }
     let now = seconds(media_tick(s, tick))
@@ -24,6 +55,7 @@ priv fn stamp(mut c: Controller, label: str, back: f64, tick: i64, mut out: Outc
     c.session = .Some(s)
     let .Some(show) = c.show.take() else { fail wrong("marker: no active show") }
     let row = isocast.proto.object([("label", isocast.proto.string(label)), ("time_seconds", isocast.proto.value(show.duration + at)),
+        ("main", if is_streaming(c) { isocast.proto.value(std.num.max(0.0, sent_seconds(c)-back)) } else { std.json.Value.Null }),
         ("take", isocast.proto.value(take)), ("take_time_seconds", isocast.proto.value(at)), ("back_seconds", isocast.proto.value(back)),
         ("clocks", isocast.proto.object([("take-$take", isocast.proto.value(at))]))])
     let pos = show.markers.find_index { old => (isocast.proto.get(old, "time_seconds").as_f64() ?? 0.0) > show.duration + at }
@@ -31,7 +63,7 @@ priv fn stamp(mut c: Controller, label: str, back: f64, tick: i64, mut out: Outc
     else { show.markers.push(row.clone()) }
     let note = if back > now { isocast.proto.string("clamped to the start of this take") } else { std.json.Value.Null }
     let result = isocast.proto.object([("label", isocast.proto.string(label)), ("time_seconds", isocast.proto.value(at)), ("take", isocast.proto.value(take)),
-        ("show", isocast.proto.string(show.id)), ("note", note)])
+        ("show", isocast.proto.string(show.id)), ("project", isocast.proto.string(show.id)), ("note", note)])
     c.show = .Some(show)
     emit(c, mut out, "marker", result)
     result
@@ -60,12 +92,13 @@ priv fn end_take(mut c: Controller, m: isocast.proto.Manifest, ms: u64, final_ta
     show.dropped = show.dropped.saturating_add(drops)
     show.audio_dropouts = show.audio_dropouts.saturating_add(audio)
     show.takes.push(isocast.proto.manifest_path(m))
-    if final_take { show.ended_at = .Some(isocast.proto.timestamp(ms)) }
+    if final_take && !is_streaming(c) { show.ended_at = .Some(isocast.proto.timestamp(ms)) }
     c.show = .Some(show)
 }
 
 priv fn summary(c: Controller, show: Show, tick: i64, brief: bool) -> std.json.Value {
     let clocks = show.clocks.clone()
+    if show.stream && show.ended_at.is_none() && is_streaming(c) { clocks.push(stream_clock(c)) }
     let duration = show.duration
     if show.ended_at.is_none() && c.session is .Some(s) {
         let at = seconds(media_tick(s, tick))
@@ -78,14 +111,14 @@ priv fn summary(c: Controller, show: Show, tick: i64, brief: bool) -> std.json.V
         ("ended_at", isocast.proto.value(show.ended_at)), ("status", isocast.proto.string(state)), ("duration_seconds", isocast.proto.value(duration))])
     if brief {
         return isocast.proto.merge_patch(common, isocast.proto.object([("destinations", isocast.proto.array([])), ("takes", isocast.proto.value(show.takes)),
-            ("marker_count", isocast.proto.value(show.markers.len())), ("warning_count", isocast.proto.value(0u64)), ("outage_count", isocast.proto.value(0u64)),
-            ("scene_change_count", isocast.proto.value(0u64)), ("dropped_frames", isocast.proto.value(show.dropped))]))
+            ("marker_count", isocast.proto.value(show.markers.len())), ("warning_count", isocast.proto.value(show.warnings.len())), ("outage_count", isocast.proto.value(0u64)),
+            ("scene_change_count", isocast.proto.value(show.scenes.len())), ("dropped_frames", isocast.proto.value(show.dropped))]))
     }
     let drops = isocast.proto.object([("recording", isocast.proto.value(show.dropped)), ("stream", isocast.proto.value(0u64)), ("total", isocast.proto.value(show.dropped)),
         ("by_output", isocast.proto.object([])), ("audio_dropouts", isocast.proto.value(show.audio_dropouts))])
     isocast.proto.merge_patch(common, isocast.proto.object([("clocks", isocast.proto.array(clocks)), ("markers", isocast.proto.array(show.markers)),
         ("dropped_frames", drops), ("alerts", isocast.proto.array([])), ("notes", isocast.proto.array([])), ("outages", isocast.proto.array([])),
-        ("replays", isocast.proto.array([])), ("scenes", isocast.proto.array([])), ("warnings", isocast.proto.array([]))]))
+        ("replays", isocast.proto.array([])), ("scenes", isocast.proto.array(show.scenes)), ("warnings", isocast.proto.array(show.warnings))]))
 }
 
 priv fn shows(c: Controller, params: std.json.Value, tick: i64, list: bool) -> std.json.Value fails { isocast.proto.RpcError } {

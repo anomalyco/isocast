@@ -1,0 +1,194 @@
+namespace isocastd
+
+priv fn toml_field(name: str) -> str {
+    if toml.is_valid_bare_key(name) { name.clone() } else { toml.format_toml_string(name) }
+}
+
+priv fn toml_value(x: std.json.Value) -> str {
+    if x is .Object { keys, values } {
+        let out = "{"
+        for i in 0..keys.len() {
+            if values.get(i).is_null() { continue }
+            if out.len() > 1 { out.push(", ") }
+            out.push("${toml_field(keys.get(i))} = ${toml_value(values.get(i))}")
+        }
+        out.push("}")
+        return out
+    }
+    if x.is_array() {
+        let out = "["
+        for item in isocast.proto.items(x) {
+            if item.is_null() { continue }
+            if out.len() > 1 { out.push(", ") }
+            out.push(toml_value(item))
+        }
+        out.push("]")
+        return out
+    }
+    if x.as_str() is .Some(v) { return toml.format_toml_string(v) }
+    x.encode()
+}
+
+priv fn collection_text(v: std.json.Value) -> str {
+    let text = ""
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !values.get(i).is_null() { text.push("${toml_field(keys.get(i))} = ${toml_value(values.get(i))}\n") }
+        }
+    }
+    text
+}
+
+priv fn current(lib: isocast.library.Library, kind: isocast.library.Kind) -> str {
+    for entry in lib.list(kind) { if entry.current { return entry.id.clone() } }
+    "default"
+}
+
+priv fn save_collection(s: Server) needs { mediaio.Storage } fails { Fault } {
+    let dir = s.book.dir
+    atomic("$dir/collections/${s.book.collection}.toml", collection_text(s.ctl.setup.raw))?
+    atomic("$dir/profiles/${current(s.book.lib, .Profile)}.json", isocast.proto.object([
+        ("recording", isocast.proto.get(s.ctl.setup.raw, "recording")), ("stream", isocast.proto.get(s.ctl.setup.raw, "stream"))]).encode())?
+}
+
+priv fn open_book(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Native } fails { Fault } {
+    let dir = s.book.dir
+    for path in [dir.clone(), "$dir/collections", "$dir/profiles"] {
+        if !private_dir(path) { fail fault("setup: expected private directory $path") }
+    }
+    if std.sys.Fs.exists("$dir/library.json") ?? false {
+        let text = std.sys.Fs.read_text("$dir/library.json") ?? fail fault("setup: cannot read $dir/library.json")
+        s.book.lib = isocast.library.Library.from_json(text) ?? fail fault("library: invalid index")
+        s.book.collection = current(s.book.lib, .Collection)
+    }
+    if std.sys.Fs.exists("$dir/roots.json") ?? false {
+        let text = std.sys.Fs.read_text("$dir/roots.json") ?? fail fault("setup: cannot read $dir/roots.json")
+        let paths = std.json.decode<Vec<str>>(text) ?? fail fault("folder_roots: invalid folders")
+        s.book.roots.set(paths) ?? fail fault("folder_roots: invalid paths")
+    }
+    let path = "$dir/collections/${s.book.collection}.toml"
+    let saved = std.sys.Fs.exists(path) ?? false
+    if saved {
+        let setup = initial(path)?
+        if !isocast.proto.validate(setup).is_empty() { fail fault("collection: invalid setup") }
+        s.ctl = isocast.control.Controller.new(setup)
+    }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    if !read_history(mut s.book) { problem(mut s, mut out); return }
+    let n = s.book.log.len()
+    let changed = saved
+    if n > 0 {
+        let head = s.book.log.at(n-1)
+        s.ctl.revision = head.revision
+        let doc = projected(s)
+        if head.collection == s.book.collection && head.setup_json == doc { changed = false }
+    }
+    if changed {
+        s.ctl.revision += 1
+        let _ = record_edit(mut s, mut out, .Null)
+        atomic(s.cfg.setup, isocast.proto.setup_json(s.ctl.setup))?
+    }
+}
+
+priv fn library_error(err: isocast.library.Error) -> isocast.proto.RpcError {
+    if err is .Locked { return isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "library: stop outputs before switching" } }
+    isocast.proto.invalid("library: $err")
+}
+
+priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let lib = s.book.lib.clone()
+    lib.set_locked(s.demand.running)
+    let dir = s.book.dir
+    if method == "library" {
+        return isocast.proto.object([("collections", isocast.proto.value(lib.list(.Collection))), ("profiles", isocast.proto.value(lib.list(.Profile)))])
+    }
+    let kind = match isocast.proto.text(p, "kind", if isocast.proto.get(p, "profile").is_str() { "profile" } else { "collection" }) {
+        "collection" => isocast.library.Kind.Collection, "profile" => isocast.library.Kind.Profile,
+        _ => fail isocast.proto.invalid("kind: expected collection or profile"),
+    }
+    let id = isocast.proto.text(p, "id", isocast.proto.text(p, if kind == .Collection { "collection" } else { "profile" }, current(lib, kind)))
+    let old = current(lib, kind)
+    if method == "library_get" {
+        let entry = lib.get(kind, id) catch { err => fail library_error(err) }
+        let doc = if kind == .Collection {
+            (initial("$dir/collections/$id.toml") ?? fail isocast.proto.invalid("collection unavailable")).raw
+        } else { std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$id.json") ?? "") ?? .Null }
+        entry.document = doc
+        return isocast.proto.value(entry)
+    }
+    match method {
+        "library_create" => {
+            id = lib.create_json(p.encode()) catch { err => fail library_error(err) }
+            let source = isocast.proto.text(p, "copy_of", old)
+            if kind == .Collection {
+                let doc = if source == old { s.ctl.setup.raw.clone() }
+                    else { (initial("$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection")).raw }
+                let next = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))]))
+                atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
+            } else {
+                let doc = std.sys.Fs.read_text("$dir/profiles/$source.json") ?? "{}"
+                atomic("$dir/profiles/$id.json", doc) ?? fail isocast.proto.invalid("profile: write failed")
+            }
+        },
+        "library_delete" => lib.delete(kind, id) catch { err => fail library_error(err) },
+        "library_rename" => lib.rename(kind, id, isocast.proto.text(p, "name", "")) catch { err => fail library_error(err) },
+        "library_switch" => lib.switch(kind, id) catch { err => fail library_error(err) },
+        _ => fail isocast.proto.invalid("library method"),
+    }
+    let active = current(lib, kind)
+    if active != old || (method == "library_rename" && active == id && kind == .Collection) {
+        let doc = if kind == .Collection {
+            (initial("$dir/collections/$active.toml") ?? fail isocast.proto.invalid("collection unavailable")).raw
+        } else {
+            let profile = std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable")
+            isocast.proto.merge_patch(s.ctl.setup.raw, profile)
+        }
+        if method == "library_rename" { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
+        let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
+    }
+    atomic("$dir/library.json", lib.to_json()) ?? fail isocast.proto.invalid("library: write failed")
+    s.book.lib = lib
+    s.book.collection = current(s.book.lib, .Collection)
+    if method == "library_delete" {
+        let path = if kind == .Collection { "$dir/collections/$id.toml" } else { "$dir/profiles/$id.json" }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
+}
+
+priv fn files(mut s: Server, method: str, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if method == "folder_roots_set" {
+        let dirs: Vec<str> = []
+        if !isocast.proto.get(p, "folders").is_array() { fail isocast.proto.invalid("folders: expected array") }
+        for folder in isocast.proto.strings(isocast.proto.get(p, "folders")) {
+            let dir = std.sys.Fs.resolve(folder) ?? fail isocast.proto.invalid("folders: cannot resolve folder")
+            if !((std.sys.Fs.stat(dir) ?? fail isocast.proto.invalid("folders: not found")).kind is .Dir) { fail isocast.proto.invalid("folders: expected directory") }
+            dirs.push(dir)
+        }
+        let next = isocast.library.Roots.new()
+        next.set(dirs) catch { err => fail library_error(err) }
+        atomic("${s.book.dir}/roots.json", std.json.encode(dirs)) ?? fail isocast.proto.invalid("folders: write failed")
+        s.book.roots = next
+    }
+    let roots = [path.clone() for path in s.book.roots.get()]
+    if method != "files_list" { return isocast.proto.object([("folders", isocast.proto.value(roots)), ("roots", isocast.proto.value(roots))]) }
+    let path = std.sys.Fs.resolve(isocast.proto.text(p, "path", "")) ?? fail isocast.proto.invalid("path: cannot resolve folder")
+    if !s.book.roots.allows(path) { fail isocast.proto.denied("path: outside shared folders") }
+    let all = mediaio.Storage.list_dir(path) ?? fail isocast.proto.invalid("path: cannot list folder")
+    let entries: Vec<isocast.library.FileEntry> = []
+    for item in all {
+        if !(item.kind is .File | .Dir) { continue }
+        let full = "$path/${item.name}"
+        let info = std.sys.Fs.stat(full) ?? continue
+        entries.push(isocast.library.FileEntry { name: item.name.clone(), path: full, folder: item.kind is .Dir, size: .Some(info.len) })
+    }
+    let page = isocast.library.filter_entries(entries, isocast.proto.strings(isocast.proto.get(p, "extensions")), isocast.proto.flag(p, "folders_only", false), isocast.proto.number(p, "limit", 2000))
+    let rows: Vec<std.json.Value> = []
+    for item in page.entries {
+        rows.push(isocast.proto.object([("name", isocast.proto.string(item.name)), ("path", isocast.proto.string(item.path)), ("folder", isocast.proto.value(item.folder)), ("size", isocast.proto.value(item.size))]))
+    }
+    let parent = std.path.parent(path) ?? ""
+    isocast.proto.object([("entries", isocast.proto.array(rows)), ("truncated", isocast.proto.value(page.truncated)), ("path", isocast.proto.string(path)),
+        ("parent", if s.book.roots.allows(parent) { isocast.proto.string(parent) } else { std.json.Value.Null })])
+}

@@ -1,0 +1,70 @@
+namespace isocastd
+
+priv fn developer_log(cfg: Settings, text: str) needs { std.sys.Fs } {
+    let folder = std.path.with_extension(cfg.socket, "logs") ?? return
+    std.sys.Fs.make_dir_all(folder) ?? return
+    let data = Vec.zeroed_u8(text.len())
+    let _ = std.slice.copy_bytes(mut data, text)
+    std.sys.Fs.write("$folder/developer-encoders.log", data) ?? ()
+}
+
+priv fn portrait_stream(setup: isocast.proto.Setup) -> Option<isocast.proto.Stream> {
+    for c in setup.canvases {
+        if c.id == "vertical" && c.stream.is_object() { return .Some(isocast.proto.stream(c.stream, c)) }
+    }
+    .None
+}
+
+priv fn portrait_rpc(mut s: Server, name: str) -> std.json.Value needs { Native } fails { isocast.proto.RpcError } {
+    let on = name == "stream_start"
+    let st = portrait_stream(s.ctl.setup) ?? fail isocast.proto.invalid("vertical.stream: configure a destination first")
+    if on {
+        if !st.enabled || !st.server.starts_with("rtmp://") || rtmp.parse_url(st.server).is_none() {
+            fail isocast.proto.invalid("vertical.stream: expected an enabled RTMP URL")
+        }
+        if s.demand.portrait { fail isocast.proto.invalid("vertical.stream: already active") }
+        if s.key.expose().is_empty() { fail isocast.proto.invalid("vertical.stream: stream key required") }
+        s.portrait_at = Native.wall()
+    }
+    let stats = isocast.control.StreamStats {}
+    if s.portrait is .Some(u) { stats = u.stats.clone() }
+    if !on && s.demand.portrait {
+        if s.ctl.show.take() is .Some(show) {
+            show.clocks.push(isocast.proto.object([("id", isocast.proto.string("vertical:main")), ("kind", isocast.proto.string("stream")),
+                ("start_offset_seconds", isocast.proto.value(s.portrait_offset)), ("frames_sent", isocast.proto.value(stats.frames_sent))]))
+            s.ctl.show = .Some(show)
+        }
+    }
+    s.demand.portrait = on
+    if !on { s.demand.portrait_live = false }
+    isocast.proto.object([("state", isocast.proto.string(if on { "connecting" } else { "offline" })),
+        ("canvas", isocast.proto.string("vertical")), ("frames_sent", isocast.proto.value(stats.frames_sent)),
+        ("elapsed_seconds", isocast.proto.value(Native.wall().saturating_sub(s.portrait_at).to_f64()/1000.0)),
+        ("audio_dropouts", isocast.proto.value(stats.audio_dropouts)), ("dropped_frames", isocast.proto.value(stats.dropped_frames))])
+}
+
+priv fn portrait_network(mut s: Server, mut io: reactor.Loop)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { Fault } {
+    if !s.demand.portrait && s.portrait.is_none() { return }
+    let tls = Vec.new_linear<tlsx.Conn>()
+    defer { Vec.drain_with(move tls) { move conn => tlsx.Tls.close(move conn) } }
+    if s.demand.portrait && s.portrait.is_none() && !s.portrait_header.is_empty() {
+        let setup = s.ctl.setup.clone()
+        setup.stream = portrait_stream(setup) ?? fail fault("vertical stream settings missing")
+        let link = dial(mut io, mut tls, setup, s.portrait_header, s.key, false) ?? { s.demand.portrait = false; return }
+        s.portrait = .Some(link)
+    }
+    if s.portrait.take() is .Some(u) {
+        if !s.demand.portrait { release_ready(mut u, true) }
+        if (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
+        if u.failed || !s.demand.portrait || u.publisher.state() is .Offline {
+            u.publisher.close()
+            reactor.Reactor.close_handle(mut io, u.fd) ?? ()
+            s.demand.portrait = false
+            s.demand.portrait_live = false
+        } else {
+            s.demand.portrait_live = u.publisher.state() is .Live
+            s.portrait = .Some(u)
+        }
+    }
+}

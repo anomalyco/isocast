@@ -1,0 +1,180 @@
+/// PipeWire graph endpoints. UIDs are source:, sink:, monitor: or app:
+/// followed by an object serial (or node name). An empty UID follows policy.
+/// Stream audio is planar Q128 at 48 kHz; PipeWire converts device rates.
+namespace audiograph.pipewire
+
+@repr(C)
+priv struct Row {
+    channels: u32, rate: u32, transport: u32, input: u32, preferred: u32, hfp: u32,
+    uid: [u8; 512], name: [u8; 512],
+}
+
+pub shareable extern service Sys {
+    priv fn list(mut rows: [Row]) -> u64 = "blood_pw_list"
+    priv fn open(uid: [u8], first: u32, stereo: bool, input: bool) -> u64 = "blood_pw_open"
+    priv fn close(handle: u64) = "blood_pw_close"
+    priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_pw_read"
+    priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_pw_write"
+    priv fn stats(handle: u64, mut xruns: u64, mut frames: u64, mut rate: u32, mut hfp: bool) -> i32 = "blood_pw_stats"
+    priv fn realtime(period: u32, computation: u32, constraint: u32) -> bool = "blood_pw_realtime"
+    priv fn now() -> u64 = "blood_pw_now"
+    priv fn wait(deadline: u64) -> bool = "blood_pw_wait"
+    priv fn exercise() -> u32 = "blood_pw_ring_test"
+}
+
+priv fn string(data: [u8]) -> str {
+    let n = 0u64
+    while n < data.len() && data[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(data[0..n])
+}
+
+priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    let rows: Vec<Row> = []
+    let count = Sys.list(mut rows)
+    for _ in 0u64..3 {
+        if count > 65536 { fail .Capacity }
+        rows = Vec.filled(count, Row { channels: 0, rate: 0, transport: 0, input: 0,
+                                       preferred: 0, hfp: 0, uid: [0; 512], name: [0; 512] })
+        count = Sys.list(mut rows)
+        if count <= rows.len() {
+            let result = Vec.with_capacity<audiograph.Device>(count)
+            for i in 0..count {
+                let d = rows[i]
+                result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
+                    channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
+                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0 })
+            }
+            return result
+        }
+    }
+    fail .Device
+}
+
+priv fn open(issuer: audiograph.Stream.Issuer, config: audiograph.Open, input: bool)
+    -> audiograph.Stream needs { Sys } fails { audiograph.Error } {
+    let handle = Sys.open(config.uid, config.first_channel, config.stereo, input)
+    if handle == 0 { fail .Device }
+    audiograph.Stream.mint(issuer, handle, input)
+}
+
+priv fn validate(rc: i32) fails { audiograph.Error } {
+    if rc == -2 { fail .Device }
+    if rc < 0 { fail .Stale }
+    if rc == 0 { fail .WouldBlock }
+}
+
+pub layer Live: audiograph.AudioIo needs { Sys } {
+    let issuer: audiograph.Stream.Issuer = audiograph.Stream.Issuer.next()
+
+    fn list_devices() -> Vec<audiograph.Device> fails { audiograph.Error } { devices()? }
+    fn open_input(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        open(issuer, config, true)?
+    }
+    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        open(issuer, config, false)?
+    }
+    fn read_block(mut s: audiograph.Stream) -> audiograph.TimedBlock fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        let audio = audiograph.Block.silence()
+        let pts = 0i64
+        validate(Sys.read(id, mut audio.samples, mut pts))?
+        audiograph.TimedBlock { pts, audio }
+    }
+    fn write_block(mut s: audiograph.Stream, b: audiograph.Block) fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        validate(Sys.write(id, b.samples))?
+    }
+    fn stats(s: audiograph.Stream) -> audiograph.Stats fails { audiograph.Error } {
+        let .Some(id) = s.parts(issuer) else { fail .Stale }
+        let xruns = 0u64
+        let frames = 0u64
+        let sample_rate = 0u32
+        let is_bluetooth_hfp = false
+        validate(Sys.stats(id, mut xruns, mut frames, mut sample_rate, mut is_bluetooth_hfp))?
+        audiograph.Stats { xruns, frames, sample_rate, is_bluetooth_hfp }
+    }
+    fn close(move s: audiograph.Stream) {
+        match s.into_parts(issuer) {
+            .Ok(id) => Sys.close(id),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+/// Best effort SCHED_FIFO for a dedicated pacer. False leaves the current policy in place.
+pub fn set_realtime_thread(period_ns: u32, computation_ns: u32, constraint_ns: u32) -> bool needs { Sys } {
+    Sys.realtime(period_ns, computation_ns, constraint_ns)
+}
+
+pub fn now_ticks() -> u64 needs { Sys } { Sys.now() }
+
+/// Absolute deadline in the same media ticks as captured blocks.
+pub fn wait_until(deadline_ticks: u64) -> bool needs { Sys } { Sys.wait(deadline_ticks) }
+
+test "enumeration and foreign handle rejection without starting devices" {
+    provide { Sys, Live } {
+        let rows = audiograph.AudioIo.list_devices()?
+        for d in rows { assert d.uid.len() > 0 && d.channels > 0 && d.sample_rate > 0 }
+        let s = audiograph.Stream.mint(audiograph.Stream.Issuer.next(), 1, true)
+        let result = try audiograph.AudioIo.read_block(mut s)
+        audiograph.AudioIo.close(move s)
+        assert result is .Err(.Stale)
+    }
+}
+
+test "foreign pthread through bounded audio ring and split buffer paths" {
+    provide { Sys } { assert Sys.exercise() == 10000 }
+}
+
+test "scheduling policy and absolute media deadline" {
+    provide { Sys } {
+        assert !set_realtime_thread(1, 2, 1)
+        // Hosts may deny the policy; the absolute deadline works with either scheduling class.
+        let _ = set_realtime_thread(2666667, 1333333, 2666667)
+        let start = now_ticks()
+        let end = start + mediatime.TICKS_PER_SEC/1000
+        assert start > 0 && wait_until(end) && now_ticks() >= end
+    }
+}
+
+test "private null sink renders to its monitor with monotonic capture timestamps" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        if std.sys.Env.var_non_empty("BLOOD_REQUIRE_PW") != .Some("1") { return }
+        let sink = ""
+        let monitor = ""
+        for d in audiograph.AudioIo.list_devices()? {
+            if d.name == "BloodNull" {
+                if d.input { monitor = d.uid.clone() } else { sink = d.uid.clone() }
+            }
+        }
+        assert sink != "" && monitor != ""
+        let out = audiograph.AudioIo.open_output(audiograph.Open { uid: sink, ..audiograph.Open.default() })?
+        defer audiograph.AudioIo.close(move out)
+        let input = audiograph.AudioIo.open_input(audiograph.Open { uid: monitor, ..audiograph.Open.default() })?
+        defer audiograph.AudioIo.close(move input)
+        let block = audiograph.Block.silence()
+        for i in 0u64..128 { block.samples[i] = 0.25; block.samples[128+i] = -0.125 }
+        let until = now_ticks() + 3*mediatime.TICKS_PER_SEC
+        let hits = 0u64
+        let last = 0i64
+        while now_ticks() < until && hits < 4 {
+            match try audiograph.AudioIo.write_block(mut out, block) {
+                .Ok(_) | .Err(.WouldBlock) => (),
+                .Err(_) => assert false,
+            }
+            match try audiograph.AudioIo.read_block(mut input) {
+                .Ok(b) => {
+                    assert b.pts > last
+                    last = b.pts
+                    if b.audio.samples[64] > 0.20 && b.audio.samples[192] < -0.10 { hits += 1 }
+                },
+                .Err(.WouldBlock) => (),
+                .Err(_) => assert false,
+            }
+            assert wait_until(now_ticks() + mediatime.TICKS_PER_SEC/1000)
+        }
+        assert hits == 4
+        assert (audiograph.AudioIo.stats(out)?).frames >= 512
+        assert (audiograph.AudioIo.stats(input)?).frames >= 512
+    }
+}

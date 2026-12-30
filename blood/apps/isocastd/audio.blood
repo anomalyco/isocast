@@ -1,30 +1,121 @@
 namespace isocastd
 
-priv struct Mixer {
-    graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
-    clip: Option<u32> = .None, origin: u64 = 0,
-    enabled: bool, delay: u32, bytes: [u8; 256] = [0; 256],
+// A small value copy rides the frame deadline. Source ids are resolved by
+// the controller; scene cuts and privacy changes take effect on one slot.
+@derive(Copy)
+priv struct Sound {
+    gain: f32 = 0.0, vod: bool = true, active: bool = false, offset: i64 = 0,
+    hz: f64 = 0.0, assigned: bool = false,
 }
 
-priv fn mixer(setup: isocast.proto.Setup, delay: u32) -> Mixer fails { Fault } {
-    let config = audiograph.Config { max_inputs: 1, max_buses: 1, max_inserts: 0, filters_per_strip: 1, delay_frames: 4096 }
-    let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
-    let input = audiograph.Input.new(48000, true)
-    let enabled = false
-    for src in setup.sources {
-        if src.kind != "tone" { continue }
-        enabled = !src.muted
-        input.strip.pan = src.pan.to_f32()
-        input.strip.gain = std.f64.pow(10.0, src.gain_db/20.0).to_f32()
-        break
+priv fn sound_controls(mut d: Demand, c: isocast.control.Controller) {
+    let selected = on_air(c)
+    let raw = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
+    let program = isocast.proto.get(isocast.proto.get(c.setup.raw, "recording"), "program")
+    let names = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let iso = isocast.proto.strings(isocast.proto.get(c.setup.recording.iso, "audio"))
+    d.sounds = [Sound {}; 32]
+    let k = 0u64
+    for i in 0..c.setup.sources.len() {
+        let src = c.setup.sources[i]
+        if src.kind != "tone" && src.kind != "media" { continue }
+        if k >= d.sounds.len() { break }
+        let item = raw[i]
+        let offset = isocast.proto.get(isocast.proto.get(item, "audio"), "offset_ms").as_f64() ?? 0.0
+        let gain = std.f64.pow(10.0, std.num.clamp(src.gain_db, -120.0, 24.0)/20.0).to_f32()
+        let active = names.contains(src.id) || (!c.setup.recording.enabled && iso.contains(src.id))
+        if src.kind == "media" {
+            let placed = false
+            let visible = false
+            for sc in c.setup.scenes {
+                for it in sc.items {
+                    if it.source == src.id { placed = true; if sc.id == selected && it.visible { visible = true } }
+                }
+            }
+            // Under Cover, only a visible item in the safe scene can
+            // authorize playback. An unplaced media track is private too.
+            active = active && (visible || (!placed && !c.cover.on))
+        } else if c.cover.on { active = false }
+        d.sounds[k] = Sound { gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
+            offset: (std.num.clamp(offset, -10000.0, 10000.0)*48.0).to_i64(),
+            hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true }
+        k += 1
     }
-    let spec = audiograph.Spec { inputs: [input], buses: [audiograph.Bus.new()],
-        routes: [audiograph.Route { source: .Input(0), bus: 0, gain: 1.0 }] }
+}
+
+priv struct Voice {
+    name: str = "", last: f32 = 0.0, attack: bool = false,
+    clip: Option<u32> = .None, began: u64 = 0, active: bool = false, restart: bool = false,
+}
+
+priv struct Mixer {
+    graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
+    tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
+}
+
+priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer fails { Fault } {
+    let spec = audiograph.Spec { inputs: [], buses: [audiograph.Bus.new()], routes: [] }
+    let voices: Vec<Voice> = []
+    for src in setup.sources {
+        if src.kind != "tone" && src.kind != "media" { continue }
+        if voices.len() >= 32 { fail fault("audio: at most 32 inputs") }
+        let input = audiograph.Input.new(48000, true)
+        input.strip.pan = src.pan.to_f32()
+        let v = Voice { name: src.id.clone() }
+        if src.kind == "media" {
+            if (clips.find_index { row => row.id == src.id }) is .Some(i) {
+                v.clip = .Some(i.to_u32())
+                v.restart = clips[i].sound_only
+            }
+        }
+        spec.routes.push(audiograph.Route { source: .Input(voices.len().to_u16()), bus: 0, gain: 1.0 })
+        spec.inputs.push(input)
+        voices.push(v)
+    }
+    if voices.is_empty() {
+        spec.inputs.push(audiograph.Input.new(48000, true))
+        spec.routes.push(audiograph.Route { source: .Input(0), bus: 0, gain: 1.0 })
+        voices.push(Voice {})
+    }
+    let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: 1, delay_frames: 4096 }
+    let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
     let plan = audiograph.compile(spec) ?? fail fault("audio plan")
     if audiograph.apply_plan(mut graph, move plan) is .Err(_) { fail fault("audio plan capacity") }
     let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
     let frame = audiograph.Framer.new(1024, rate, 0, 1) ?? fail fault("AAC framer")
-    Mixer { graph, frame, enabled, delay }
+    Mixer { graph, frame, voices, delay }
+}
+
+// An offset is a capture-time offset: samples made during a cover must
+// remain inaudible even if an operator moves them beyond the release.
+priv fn audio_floor(d: Demand, due: i64, index: u64, fps: u32) -> i64 {
+    if d.edge == 0 { return -480000 }
+    samples(index, fps).to_i64()+(d.edge-due)/2940
+}
+
+priv fn input_block(mut v: Voice, ctl: Sound, start: u64, running: bool, archive: bool) -> audiograph.Block needs { Native } fails { Fault } {
+    let block = audiograph.Block.silence()
+    if !ctl.active || !running { v.active = false; return block }
+    if !v.active && v.restart { v.began = start }
+    v.active = true
+    if ctl.gain == 0.0 || (archive && !ctl.vod) { return block }
+    let pos = start.saturating_sub(v.began).to_i64()-ctl.offset
+    if v.clip is .Some(id) {
+        if pos < 0 { return block }
+        if !Native.clip_pcm(id, pos.to_u64(), mut block.samples[0..128]) { fail fault("audio decode") }
+    } else {
+        for i in 0u64..128 {
+            let n = (pos+i.to_i64()+480000)%48000
+            if n < 4800 {
+                block.samples[i] = (0.35*std.f64.sin(n.to_f64()*std.f64.PI*ctl.hz/24000.0)).to_f32()
+            }
+        }
+    }
+    for i in 0u64..128 {
+        block.samples[i] *= ctl.gain
+        block.samples[i+128] = block.samples[i]
+    }
+    block
 }
 
 priv fn audio_session(kbps: u64) -> codec.AudioSession
@@ -40,6 +131,11 @@ priv fn audio_out(b: Bridge, mut route: Router, mut a: codec.AudioSession, dest:
         let item = codec.AudioEncoder.poll(mut a) ?? fail fault("AAC poll")
         let .Some(p) = item else { break }
         if p.kind is .Config { codec.audiotoolbox.release_packet(p.token); continue }
+        if (dest == STREAM && route.clean_from != 0 && p.pts < route.clean_from) ||
+            (dest == ARCHIVE && route.archive_from != 0 && p.pts < route.archive_from) {
+            codec.audiotoolbox.release_packet(p.token)
+            continue
+        }
         p.epoch = epoch
         send_packet(b, mut route, dest, p, true)?
     }
@@ -50,21 +146,26 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut a: codec.AudioS
     needs { Native, codec.AudioEncoder, codec.audiotoolbox.Sys, codec.audiotoolbox.Scope, reactor.Reactor, ipc.Shm } fails { Fault } {
     let target = if final { ((end+1023)/1024)*1024 } else { end }
     while m.cursor < target {
-        let block = audiograph.Block.silence()
-        if !d.covered && m.clip is .Some(id) && m.cursor < end {
-            if !Native.clip_pcm(id, m.origin+m.cursor, mut block.samples[0..128]) { fail fault("audio decode") }
-            for i in 0u64..128 { block.samples[i+128] = block.samples[i] }
-        } else if !d.covered && m.enabled && m.cursor < end {
-            for i in 0u64..128 {
-                let n = (m.cursor+i)%48000
-                if n < 480 {
-                    let x = (0.5 * std.f64.sin(n.to_f64()*std.f64.PI/24.0)).to_f32()
-                    block.samples[i] = x
-                    block.samples[i+128] = x
+        for j in 0..m.voices.len() {
+            let start = if m.voices[j].clip.is_none() {
+                (m.tone_base+m.cursor.to_i64()+48000000).to_u64()%48000
+            } else { m.origin+m.cursor }
+            let audible = m.voices[j].clip.is_some() || m.cursor.to_i64()-d.sounds[j].offset >= m.floor
+            let block = input_block(mut m.voices[j], d.sounds[j], start, m.cursor < end && audible, dest == ARCHIVE)?
+            if d.covered { m.tail = 0.0 }
+            if m.voices[j].attack || (j == 0 && m.tail != 0.0) {
+                for i in 0u64..128 {
+                    let t = (i+1).to_f32()/128.0
+                    if m.voices[j].attack { block.samples[i] *= t }
+                    if j == 0 { block.samples[i] += m.tail*(1.0-t) }
+                    block.samples[i+128] = block.samples[i]
                 }
+                if j == 0 { m.tail = 0.0 }
+                m.voices[j].attack = false
             }
+            m.voices[j].last = block.samples[127]
+            m.graph.push_input(j.to_u16(), d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("audio input")
         }
-        m.graph.push_input(0, d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("audio input")
         m.graph.process(d.epoch, 0)
         let mixed = m.graph.bus(0) ?? fail fault("program bus")
         let chunks = m.frame.push(m.generation, (m.cursor*2940).to_i64(), mixed) ?? fail fault("AAC framing")

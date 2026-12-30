@@ -1,0 +1,282 @@
+/// Use Sys and Live on the window thread. Hosts without a Win32 loop
+/// should call pump_events regularly on that same thread.
+namespace display.dcomp
+
+@repr(C)
+pub struct RawScreen {
+    pub id: u32 = 0, pub mirror: u32 = 0, pub width: u32 = 0, pub height: u32 = 0,
+    pub num: u32 = 0, pub den: u32 = 0, pub scale: u32 = 0, pub flags: u32 = 0, pub length: u32 = 0,
+    pub x: i32 = 0, pub y: i32 = 0, pub name: [u8; 256] = [0u8; 256],
+}
+
+@repr(C)
+pub struct RawEvent {
+    pub token: u64 = 0, pub kind: u32 = 0, pub flags: u32 = 0, pub screen: RawScreen = RawScreen {},
+}
+
+pub extern service Sys {
+    fn list_screens(mut screens: [RawScreen]) -> i32 = "blood_dcomp_list_screens"
+    fn open(target: u32, width: u32, height: u32, flags: u32, policy: u32, minimum: u64,
+            num: u64, den: u64, title: [u8], mut key: u64) -> i32 = "blood_dcomp_open"
+    fn present(key: u64, token: u64, epoch: u64, discontinuity: u32, format: u32) -> i32 = "blood_dcomp_present"
+    fn set_mode(key: u64, mode: u32) -> i32 = "blood_dcomp_set_mode"
+    fn set_occlusion(key: u64, policy: u32) -> i32 = "blood_dcomp_set_occlusion"
+    fn set_captured(key: u64, captured: u32) -> i32 = "blood_dcomp_set_captured"
+    fn set_max_rate(key: u64, num: u64, den: u64) -> i32 = "blood_dcomp_set_max_rate"
+    fn set_min_epoch(key: u64, minimum: u64) -> i32 = "blood_dcomp_set_min_epoch"
+    fn poll_event(key: u64, mut event: RawEvent) -> i32 = "blood_dcomp_poll_event"
+    fn pump_events() = "blood_dcomp_pump_events"
+    fn close(key: u64, mut tokens: [u64]) -> i32 = "blood_dcomp_close"
+}
+
+pub fn pump_events() needs { Sys } { Sys.pump_events() }
+
+/// Enable capture for actual reader demand; false requests display affinity
+/// exclusion, which can fail on non-composited stations. Drain final leases after
+/// Display.close; frames rejected by Display.present always stay with the caller.
+pub service Controls {
+    fn set_captured(mut o: display.Output, captured: bool) fails { display.Error }
+    fn drain_closed() -> Vec<frame.Token>
+}
+
+priv fn checked(rc: i32) fails { display.Error } {
+    match rc {
+        -1 => fail .InvalidOutput, -2 => fail .InvalidConfig, -3 => fail .MissingScreen,
+        -4 => fail .Disabled, -5 => fail .Overflow, _ => if rc < 0 { fail .InvalidEvent },
+    }
+}
+
+priv fn describe(raw: RawScreen) -> display.ScreenInfo fails { display.Error } {
+    if raw.length > 256 || raw.id == 0 { fail .InvalidEvent }
+    let id = "${raw.id}"
+    let name = if raw.length == 0 { "Display $id" } else {
+        std.text.from_utf8_lossy(raw.name[0..raw.length.to_u64()])
+    }
+    let rate = mediatime.Rate.new(raw.num.to_u64(), raw.den.to_u64()) catch { _ => fail .InvalidEvent }
+    display.ScreenInfo { id, name, width: raw.width, height: raw.height, rate, scale_milli: raw.scale,
+        color: frame.ColorInfo.bt709(), is_main: (raw.flags & 1) != 0, is_mirrored: (raw.flags & 2) != 0,
+        mirrored_of: if raw.mirror == 0 { .None } else { .Some("${raw.mirror}") }, is_hdr: (raw.flags & 4) != 0 }
+}
+
+priv fn key(o: display.Output, issuer: display.Output.Issuer) -> u64 fails { display.Error } {
+    let .Some((slot, gen)) = o.parts(issuer) else { fail .InvalidOutput }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn policy_code(policy: display.OcclusionPolicy) -> u32 {
+    match policy { .Pause => 0, .Run => 1, .RunWhileCaptured => 2 }
+}
+
+priv fn rate_parts(rate: Option<mediatime.Rate>) -> (u64, u64) {
+    match rate { .Some(r) => (r.num(), r.den()), .None => (0, 0) }
+}
+
+priv struct Outputs { priv open: Set<u64>, priv closed: Vec<frame.Token> }
+
+priv fn shutdown(move state: Mutex<Outputs>) needs { Sys } {
+    let outputs = Mutex.into_inner(move state)
+    for handle in outputs.open.items_view() {
+        let tokens = [0u64; 64]
+        let _ = Sys.close(handle, mut tokens)
+    }
+}
+
+pub layer Live: display.Display, Controls needs { Sys } {
+    let issuer: display.Output.Issuer = display.Output.Issuer.next()
+    let state: Mutex<Outputs> = Mutex.new(Outputs { open: Set.new(), closed: [] })
+    defer shutdown(move state)
+
+    fn list_screens() -> Vec<display.ScreenInfo> fails { display.Error } {
+        let rows = Vec.filled(64, RawScreen {})
+        let n = Sys.list_screens(mut rows)
+        checked(n)?
+        if n.to_u64() > rows.len() { fail .Overflow }
+        let result: Vec<display.ScreenInfo> = []
+        for i in 0..n.to_u64() { result.push(describe(rows[i])?) }
+        result
+    }
+    fn open(config: display.Config) -> display.Output fails { display.Error } {
+        if !(config.kind is .Window | .Fullscreen) || config.width == 0 || config.height == 0 ||
+           config.width > 16384 || config.height > 16384 { fail .InvalidConfig }
+        config.warp.validate(config.width, config.height)?
+        if config.warp.blend.is_some() || config.warp.keystone.is_some() { fail .InvalidWarp }
+        for edge in config.warp.overscan_px { if edge != 0 { fail .InvalidWarp } }
+        let target = 0u32
+        if config.screen_id is .Some(id) {
+            let number = std.num.parse_u64(id) catch { _ => fail .MissingScreen }
+            if number == 0 || number > 0xffff_ffff { fail .MissingScreen }
+            target = number.to_u32()
+        }
+        let flags = 0u32
+        if config.kind is .Fullscreen { flags |= 1 }
+        if config.always_on_top { flags |= 2 }
+        if !(config.key_fill is .None) { fail .InvalidConfig }
+        let (num, den) = rate_parts(config.max_rate)
+        let handle = 0u64
+        checked(Sys.open(target, config.width, config.height, flags, policy_code(config.occlusion),
+            config.min_epoch, num, den, config.title, mut handle))?
+        let _ = state.with { mut outputs => outputs.open.insert(handle) }
+        display.Output.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
+    }
+    fn present(mut o: display.Output, surface: frame.SurfaceDesc) -> bool fails { display.Error } {
+        let id = key(o, issuer)?
+        if !(surface.format is .Bgra8) { fail .InvalidConfig }
+        let code = frame.dxgi.format_code(surface.format) catch { _ => fail .InvalidConfig }
+        let rc = Sys.present(id, surface.token.bits(), surface.epoch,
+            if surface.flags.discontinuity { 1 } else { 0 }, code)
+        checked(rc)?
+        rc == 1
+    }
+    fn set_mode(mut o: display.Output, mode: display.Mode) fails { display.Error } {
+        let code: u32 = match mode { .Live => 0, .Blackout => 1, .Clear => 2, .Freeze => 3 }
+        checked(Sys.set_mode(key(o, issuer)?, code))?
+    }
+    fn set_occlusion(mut o: display.Output, policy: display.OcclusionPolicy) fails { display.Error } {
+        checked(Sys.set_occlusion(key(o, issuer)?, policy_code(policy)))?
+    }
+    fn set_captured(mut o: display.Output, captured: bool) fails { display.Error } {
+        checked(Sys.set_captured(key(o, issuer)?, if captured { 1 } else { 0 }))?
+    }
+    fn set_max_rate(mut o: display.Output, rate: Option<mediatime.Rate>) fails { display.Error } {
+        let (num, den) = rate_parts(rate)
+        checked(Sys.set_max_rate(key(o, issuer)?, num, den))?
+    }
+    fn set_min_epoch(mut o: display.Output, epoch: u64) fails { display.Error } {
+        checked(Sys.set_min_epoch(key(o, issuer)?, epoch))?
+    }
+    fn poll_event(mut o: display.Output) -> Option<display.Event> fails { display.Error } {
+        let raw = RawEvent {}
+        let rc = Sys.poll_event(key(o, issuer)?, mut raw)
+        checked(rc)?
+        if rc == 0 { return .None }
+        match raw.kind {
+            1 => .Some(.ScreenAdded(describe(raw.screen)?)),
+            2 => .Some(.ScreenRemoved("${raw.screen.id}")),
+            3 => .Some(.ScreenChanged(describe(raw.screen)?)),
+            4 => .Some(.Occluded { hidden: (raw.flags & 1) != 0, captured: (raw.flags & 2) != 0 }),
+            5 => .Some(.Closed),
+            6 => .Some(.FrameReleased(frame.Token.from_bits(raw.token))),
+            _ => fail .InvalidEvent,
+        }
+    }
+    fn close(move o: display.Output) {
+        match o.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let tokens = [0u64; 64]
+                let handle = (gen.to_u64() << 32) | slot.to_u64()
+                let n = Sys.close(handle, mut tokens)
+                state.with { mut outputs =>
+                    let _ = outputs.open.remove(handle)
+                    if n > 0 && n <= 64 {
+                        for i in 0..n.to_u64() { outputs.closed.push(frame.Token.from_bits(tokens[i])) }
+                    }
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+    fn drain_closed() -> Vec<frame.Token> {
+        state.with { mut outputs => std.mem.take(mut outputs.closed) }
+    }
+}
+
+@target(os: "windows")
+test "dcomp screen discovery and handle checks do not require a window" {
+    provide { Sys, Live } {
+        for screen in display.Display.list_screens()? {
+            assert !screen.id.is_empty() && screen.width > 0 && screen.height > 0
+            assert screen.scale_milli > 0 && screen.rate.num() > 0
+        }
+        let other = display.Output.mint(display.Output.Issuer.next(), 0, 1)
+        let rc = try display.Display.set_mode(mut other, .Freeze)
+        other.abandon()
+        assert rc is .Err(.InvalidOutput)
+        assert Controls.drain_closed().is_empty()
+        let key = 0u64
+        assert Sys.open(0, 0, 48, 0, 1, 0, 0, 0, "", mut key) == -2
+        assert Sys.set_captured(0, 1) == -1 && Sys.set_max_rate(0, 1, 1) == -1
+        let raw = RawEvent {}
+        assert Sys.poll_event(0, mut raw) == -1 && Sys.present(0, 1, 1, 0, 87) == -1
+    }
+}
+
+@target(os: "windows")
+test "dcomp preserves fractional refresh, HDR and mirror metadata" {
+    let screen = describe(RawScreen { id: 42, mirror: 7, width: 3840, height: 2160,
+        num: 60000, den: 1001, flags: 6, scale: 2000 })?
+    assert screen.rate == mediatime.Rate.new(60000, 1001)?
+    assert screen.is_hdr && screen.is_mirrored && screen.mirrored_of is .Some("7")
+    assert screen.id == "42" && !screen.is_main && screen.scale_milli == 2000
+}
+
+/// Exercise the service boundary only when a host explicitly opts into a window.
+@target(os: "windows")
+test "dcomp window hands back every accepted token" {
+    provide { std.sys.SystemEnv, Sys, Live, frame.dxgi.Sys, frame.dxgi.Live } {
+        if !(std.sys.Env.var("BLOOD_DCOMP_WINDOW") is .Some("1")) { return }
+        let first = frame.Token.new(50, 0, 1)
+        let second = frame.Token.new(51, 0, 1)
+        let color = frame.ColorInfo.bt709()
+        frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(50, 1, 640, 360, .Bgra8, color))?
+        defer { frame.dxgi.Registry.free_bank(50) ?? () }
+        frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(51, 1, 640, 360, .Bgra8, color))?
+        defer { frame.dxgi.Registry.free_bank(51) ?? () }
+        frame.dxgi.Registry.activate(first)?
+        frame.dxgi.Registry.activate(second)?
+        let a = frame.SurfaceDesc { width: 640, height: 360, format: .Bgra8, color, token: first,
+            pts: 0, duration: 4704000, epoch: 1, flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let b = frame.SurfaceDesc { format: .Bgra8, token: second, pts: 4704000, epoch: 2, ..a.clone() }
+        let cfg = display.Config { id: "window", kind: .Window, role: .Preview, width: 640, height: 360,
+            color, occlusion: .Run, title: "Surface check" }
+        let o = display.Display.open(cfg)?
+        errdefer display.Display.close(move o)
+        display.Display.set_occlusion(mut o, .Run)?
+        display.Display.set_max_rate(mut o, .Some(mediatime.Rate.new(60, 1)?))?
+        assert display.Display.present(mut o, a)?
+        display.Display.set_mode(mut o, .Freeze)?
+        assert !display.Display.present(mut o, b)?
+        display.Display.set_min_epoch(mut o, 2)?
+        display.Display.set_mode(mut o, .Live)?
+        assert !display.Display.present(mut o, a)?
+        assert display.Display.present(mut o, b)?
+        pump_events()
+        let freed: Set<frame.Token> = Set.new()
+        while display.Display.poll_event(mut o)? is .Some(event) {
+            if event is .FrameReleased(token) { assert token == first && freed.insert(token) }
+        }
+        display.Display.close(move o)
+        for token in Controls.drain_closed() { assert freed.insert(token) }
+        assert freed.len() == 2 && freed.contains(first) && freed.contains(second)
+    }
+}
+
+@target(os: "windows")
+test "hidden swap chain runs only with demand, paces by QPC and rejects stale keys" {
+    provide { std.sys.SystemEnv, Sys, frame.dxgi.Sys, frame.dxgi.Live } {
+        if !(std.sys.Env.var("BLOOD_DCOMP_WINDOW") is .Some("1")) { return }
+        let a = frame.Token.new(52, 0, 1)
+        let b = frame.Token.new(52, 1, 1)
+        let color = frame.ColorInfo.bt709()
+        frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(52, 2, 64, 48, .Bgra8, color))?
+        defer { frame.dxgi.Registry.free_bank(52) ?? () }
+        frame.dxgi.Registry.activate(a)?
+        frame.dxgi.Registry.activate(b)?
+        let handle = 0u64
+        assert Sys.open(0, 64, 48, 4, 0, 7, 1, 10, "Hidden", mut handle) == 0
+        let tokens = [0u64; 64]
+        errdefer { let _ = Sys.close(handle, mut tokens) }
+        assert Sys.present(handle, a.bits(), 7, 0, 87) == 0
+        assert Sys.set_occlusion(handle, 2) == 0 && Sys.present(handle, a.bits(), 7, 0, 87) == 0
+        assert Sys.set_occlusion(handle, 1) == 0 && Sys.present(handle, a.bits(), 6, 0, 87) == 0
+        assert Sys.present(handle, a.bits(), 7, 0, 87) == 1
+        assert Sys.present(handle, b.bits(), 7, 0, 87) == 0
+        assert Sys.set_max_rate(handle, 0, 0) == 0 && Sys.present(handle, b.bits(), 7, 0, 87) == 1
+        assert Sys.present(handle, a.bits(), 7, 0, 87) == 0
+        assert Sys.set_mode(handle, 1) == 0 && Sys.set_mode(handle, 2) == 0
+        assert Sys.close(handle, mut tokens) == 2 && tokens[0] == a.bits() && tokens[1] == b.bits()
+        let fresh = 0u64
+        assert Sys.open(0, 64, 48, 4, 1, 0, 0, 0, "Reopen", mut fresh) == 0
+        assert fresh != handle && Sys.set_mode(handle, 0) == -1
+        assert Sys.close(fresh, mut tokens) == 0
+    }
+}
