@@ -208,7 +208,11 @@ window only the newest one with its setup `revision`.
   it. A new picture redraws its slot, not the window.
 - **Linux**: the pixels are read from the shared frame on the receiving
   thread. The frame is let go only after the window has drawn its
-  replacement, or a blank.
+  replacement, or a blank. Requested widths snap to a ladder (`480`, `640`,
+  `960`, `1280`, `1920`, `2560`, `3840`) capped by Settings → General →
+  Preview → Maximum width (`"preview_resolution"` in `isocast-ui.json`:
+  `"960"`, `"1280"`, `"1920"` or `"view"`, default `"960"`), shared with
+  projector windows.
 - **Fallback**: after three failed tries, or at once with an engine that
   has no `shared_frames`, `frame` stills, or PNG snapshots from a Windows
   engine. Another computer's engine is always shown this way.

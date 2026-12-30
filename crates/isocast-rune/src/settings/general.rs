@@ -41,20 +41,34 @@ pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
         [(false, "Match canvas"), (true, "Up to 30 fps")],
         |d, limit| d.preview.limit_fps = limit,
     );
-    let mut groups = vec![
-        Group::new("Setup", setup),
-        Group::new(
-            "Preview",
-            [
-                at("general/snapping", snapping),
-                at(
-                    "general/snap-distance",
-                    setting("Snap distance", units(distance, "pt")),
-                ),
-                at("general/preview-rate", setting("Frame rate", rate)),
-            ],
+    let mut preview = vec![
+        at("general/snapping", snapping),
+        at(
+            "general/snap-distance",
+            setting("Snap distance", units(distance, "pt")),
         ),
+        at("general/preview-rate", setting("Frame rate", rate)),
     ];
+    let show_resolution = crate::preview::has_resolution_setting();
+    if show_resolution {
+        let resolution = choices(
+            "preview-resolution",
+            Some(d.preview.resolution),
+            crate::desktop::PreviewResolution::OPTIONS,
+            |d, resolution| d.preview.resolution = resolution,
+        );
+        preview.push(at(
+            "general/preview-resolution",
+            setting("Maximum width", resolution),
+        ));
+    }
+    let mut preview = Group::new("Preview", preview);
+    if show_resolution {
+        preview = preview.hint(
+            "Maximum width also covers projectors, up to 3840 px; higher values use more CPU and memory.",
+        );
+    }
+    let mut groups = vec![Group::new("Setup", setup), preview];
     if crate::update::available() {
         let now = button("settings/check-updates", "Check for Updates…", |_| {
             crate::update::check_now()

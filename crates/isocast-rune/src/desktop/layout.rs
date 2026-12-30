@@ -18,11 +18,61 @@ const WIDTHS: [&str; 5] = [
 ];
 const DOCKS: [&str; 5] = ["scenes", "sources", "mixer", "transitions", "controls"];
 
+/// Upper limit on the width Linux asks for on local shared-memory previews.
+/// Linux copies each frame through a `memfd` rather than sharing a GPU
+/// surface, so 960 px stays the default until the user opts into more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewResolution {
+    #[default]
+    W960,
+    W1280,
+    W1920,
+    View,
+}
+
+impl PreviewResolution {
+    pub const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::W960, "960 px"),
+        (Self::W1280, "1280 px"),
+        (Self::W1920, "1920 px"),
+        (Self::View, "Match view"),
+    ];
+
+    /// Largest width rung requested on Linux's shared-memory ladder.
+    pub const fn max_width(self) -> u32 {
+        match self {
+            Self::W960 => 960,
+            Self::W1280 => 1280,
+            Self::W1920 => 1920,
+            Self::View => 3840,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::W960 => "960",
+            Self::W1280 => "1280",
+            Self::W1920 => "1920",
+            Self::View => "view",
+        }
+    }
+
+    pub fn from_pref(value: &Value) -> Self {
+        match value.as_str() {
+            Some("1280") => Self::W1280,
+            Some("1920") => Self::W1920,
+            Some("view") => Self::View,
+            _ => Self::W960,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PreviewPrefs {
     pub snapping: bool,
     pub distance: i32,
     pub limit_fps: bool,
+    pub resolution: PreviewResolution,
 }
 
 impl Default for PreviewPrefs {
@@ -31,6 +81,7 @@ impl Default for PreviewPrefs {
             snapping: true,
             distance: 8,
             limit_fps: false,
+            resolution: PreviewResolution::default(),
         }
     }
 }
@@ -106,8 +157,12 @@ pub(crate) fn preview_video_layer() -> bool {
 
 impl Layout {
     pub fn load() -> Self {
+        Self::load_from(&path())
+    }
+
+    pub(crate) fn load_from(path: &Path) -> Self {
         let mut l = Self::default();
-        if let Ok(obj) = read_prefs(&path()) {
+        if let Ok(obj) = read_prefs(path) {
             for (i, key) in WIDTHS.iter().enumerate() {
                 if let Some(w) = obj[key].as_f64() {
                     l.widths[i] = w.clamp(0., 8192.) as f32;
@@ -125,13 +180,18 @@ impl Layout {
                 .round()
                 .clamp(1., 40.) as i32;
             l.preview.limit_fps = obj["preview_rate"] == "30";
+            l.preview.resolution = PreviewResolution::from_pref(&obj["preview_resolution"]);
         }
         l
     }
 
     // Preserve unrelated preferences when switching between clients.
     pub fn save(&self) -> std::io::Result<()> {
-        let mut obj = read_prefs(&path())?;
+        self.save_to(&path())
+    }
+
+    pub(crate) fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let mut obj = read_prefs(path)?;
         for (i, key) in WIDTHS.iter().enumerate() {
             if !key.is_empty() {
                 obj[key] = json!(self.widths[i]);
@@ -148,7 +208,15 @@ impl Layout {
         } else {
             "canvas"
         });
-        write_prefs(&path(), obj)
+        // Avoid writing a Linux-only "960" cap into macOS/Windows prefs files
+        // that never had one, while still overwriting an existing value.
+        if cfg!(target_os = "linux")
+            || self.preview.resolution != PreviewResolution::default()
+            || obj.get("preview_resolution").is_some()
+        {
+            obj["preview_resolution"] = json!(self.preview.resolution.as_str());
+        }
+        write_prefs(path, obj)
     }
 
     pub fn reset_docks(&mut self) {

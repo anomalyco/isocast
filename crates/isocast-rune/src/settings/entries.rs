@@ -361,6 +361,25 @@ const ENTRIES: &[Entry] = &[
     ),
     on(
         Page::General,
+        "general/preview-resolution",
+        "Preview resolution",
+        &[
+            "maximum width",
+            "blurry",
+            "sharp",
+            "projector",
+            "960",
+            "1280",
+            "1920",
+            "2560",
+            "1440p",
+            "4k",
+            "scale",
+            "quality",
+        ],
+    ),
+    on(
+        Page::General,
         "general/updates",
         "Check for updates automatically",
         &["update", "version", "upgrade"],
@@ -507,6 +526,7 @@ pub(super) fn page_of(id: &str) -> Page {
 fn offered(s: &App, entry: &Entry) -> bool {
     let setup = s.session.setup.as_deref();
     match entry.id {
+        "general/preview-resolution" => crate::preview::has_resolution_setting(),
         "general/updates" => crate::update::automatic_available(),
         "advanced/calibration" => engine::os() == EngineOs::Macos,
         "screen/hide-apps" => {

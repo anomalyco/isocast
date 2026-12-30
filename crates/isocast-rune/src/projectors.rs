@@ -124,6 +124,19 @@ fn sync(s: &mut App, mut list: Projectors) {
     state.list = list;
 }
 
+/// Nudge open projector windows after saving UI preferences so they reload
+/// the updated preview width limit without reopening.
+pub fn refresh_prefs(s: &App) {
+    if s.headless || active(s) {
+        return;
+    }
+    for p in &s.projectors.list.projectors {
+        if let Some(child) = s.projectors.children.get(&p.id) {
+            child.update(p, &s.projectors.list.displays);
+        }
+    }
+}
+
 fn refresh(s: &mut App) {
     let generation = s.projectors.generation;
     s.projectors.reading = true;

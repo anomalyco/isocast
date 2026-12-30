@@ -135,9 +135,16 @@ impl App {
         };
         state.feeds.set_headless(headless);
         projectors::init(&mut state, projector.map(str::to_owned));
-        if !headless && projector.is_none() {
-            state.layout = desktop::Layout::load();
-            state.palette = palette::State::load();
+        if !headless {
+            if projector.is_none() {
+                state.layout = desktop::Layout::load();
+                state.palette = palette::State::load();
+            } else {
+                // Projectors run in their own process and share the saved
+                // preview width limit; desktop::save skips them so they never
+                // overwrite the main window's layout.
+                state.layout.preview.resolution = desktop::Layout::load().preview.resolution;
+            }
         }
         state
     }
@@ -340,6 +347,7 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         monitors
     };
     let visible = tx.window_visible() || s.headless;
+    s.feeds.set_resolution(s.layout.preview.resolution);
     s.feeds.sync_visible(&targets, visible, now, tx);
     if changed {
         s.palette.changed(true);
