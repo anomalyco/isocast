@@ -1,0 +1,455 @@
+/// The daemon side of the reducer: the first calls on a connection, the setup
+/// patch each edit becomes, and how replies and `watch` events change the model.
+namespace isocast_ui
+
+pub fn jo(pairs: [(str, std.json.Value)]) -> std.json.Value { isocast.proto.object(pairs) }
+pub fn js(s: str) -> std.json.Value { isocast.proto.string(s) }
+pub fn jn<T: std.Json>(v: T) -> std.json.Value { isocast.proto.value(v) }
+pub fn ja(xs: [std.json.Value]) -> std.json.Value { isocast.proto.array(xs) }
+pub fn merge(a: std.json.Value, b: std.json.Value) -> std.json.Value { isocast.proto.merge_patch(a, b) }
+pub fn no_params() -> std.json.Value { std.json.Value.Null }
+
+pub fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.Value) {
+    if !(m.mode is .Live) { return }
+    let id = m.next_id
+    m.next_id += 1
+    m.pending.push(Pending { id, method: method.clone() })
+    out.push(.Call { id, method: method.clone(), params })
+}
+
+/// Asks for `method` unless that question is already in flight.
+priv fn ask(mut m: Model, mut out: Vec<Cmd>, method: str) {
+    if !(m.pending.find_index { p => p.method == method }).is_some() { call(mut m, mut out, method, no_params()) }
+}
+
+/// The first calls on a new daemon connection: who it is, its setup, its state,
+/// its cues, and the events that change them (progress and telemetry stay out).
+pub fn start_live(mut m: Model) -> Vec<Cmd> {
+    m.mode = .Live
+    let out: Vec<Cmd> = []
+    call(mut m, mut out, "hello", no_params())
+    call(mut m, mut out, "get", no_params())
+    call(mut m, mut out, "status", no_params())
+    call(mut m, mut out, "watch", jo([("except", ja([js("progress"), js("telemetry"), js("tick")]))]))
+    call(mut m, mut out, "cue_list", no_params())
+    out
+}
+
+/// One edit as a setup patch against the revision the window last saw.
+pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str) {
+    call(mut m, mut out, "apply", jo([("patch", p), ("revision", jn(m.revision)), ("message", js(message))]))
+}
+
+/// A change to one source's item in the program scene.
+pub fn item_patch(m: Model, source: str, fields: std.json.Value) -> std.json.Value {
+    jo([("scenes", ja([jo([("id", js(m.program)), ("items", ja([merge(jo([("source", js(source))]), fields)]))])]))])
+}
+
+priv fn canvas_patch(id: str, fields: std.json.Value) -> std.json.Value {
+    if id == "main" { jo([("canvas", fields.clone())]) } else { jo([("canvases", ja([merge(jo([("id", js(id))]), fields)]))]) }
+}
+
+priv fn source_patch(id: str, fields: std.json.Value) -> std.json.Value { jo([("sources", ja([merge(jo([("id", js(id))]), fields)]))]) }
+
+/// A whole-array patch for lists the setup patch dialect doesn't key: `fields`
+/// merged into the row whose `key` is `id` (every row when `id` is empty).
+pub fn rows_patch(m: Model, list: str, key: str, id: str, fields: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let found = false
+    for row in isocast.proto.items(isocast.proto.get(m.raw, list)) {
+        if id.is_empty() || isocast.proto.text(row, key, "") == id { found = true; rows.push(merge(row, fields)) } else { rows.push(row.clone()) }
+    }
+    if !found && !id.is_empty() { rows.push(merge(jo([(key.clone(), js(id))]), fields)) }
+    jo([(list.clone(), ja(rows))])
+}
+
+priv fn output_kind(m: Model, id: str) -> isocast.advisor.Destination {
+    if (m.setup.outputs.find_index { o => o.id == id }) is .Some(i) { m.setup.outputs[i].kind } else if id == "main" { .Stream } else { .Recording }
+}
+
+/// Encoder fields live at `stream`, a canvas's own recording, the ISO encoder or the program recording.
+priv fn encoder_patch(m: Model, id: str, fields: std.json.Value) -> std.json.Value {
+    match output_kind(m, id) {
+        .Stream => jo([("stream", fields.clone())])
+        .Iso => jo([("recording", jo([("iso", jo([("encoder", fields.clone())]))]))])
+        _ => if id.ends_with("-program") { canvas_patch(id[0..(id.len() - 8)], jo([("recording", jo([("encoder", fields.clone())]))])) }
+            else { jo([("recording", jo([("program", jo([("encoder", fields.clone())]))]))]) }
+    }
+}
+
+priv fn codec_name(c: isocast.advisor.Codec) -> str { match c { .H264 => "h264", .Hevc => "hevc", .Av1 => "av1", .ProRes => "prores" } }
+priv fn rc_name(r: isocast.advisor.RateControl) -> str { match r { .Cbr => "cbr", .Vbr => "vbr", .Qvbr => "qvbr", .Cqp | .Quality => "quality" } }
+priv fn fps_of(r: isocast.advisor.Rate) -> u32 { (r.num + std.num.max(r.den, 1u32) / 2) / std.num.max(r.den, 1u32) }
+
+priv fn with_hw(fields: std.json.Value, hw: Option<bool>) -> std.json.Value {
+    if hw is .Some(h) { merge(fields, jo([("hardware", jn(h))])) } else { fields.clone() }
+}
+
+priv fn output_video(m: Model, id: str, v: isocast.advisor.Video, hw: Option<bool>) -> std.json.Value {
+    let size = jo([("width", jn(v.width)), ("height", jn(v.height))])
+    let enc = jo([("codec", js(codec_name(v.codec))), ("bit_depth", jn(v.bit_depth)), ("rate_control", js(rc_name(v.rate_control))), ("keyint_sec", jn(v.keyint_sec))])
+    if output_kind(m, id) is .Stream {
+        let more = jo([("fps", jn(fps_of(v.fps))), ("video_bitrate_kbps", jn(v.kbps)), ("b_frames", jn(v.b_frames))])
+        return jo([("stream", with_hw(merge(merge(size, enc), more), hw))])
+    }
+    let rate = if v.rate_control is .Cbr | .Vbr { merge(enc, jo([("bitrate_kbps", jn(v.kbps))])) } else { enc }
+    let program = merge(size, jo([("encoder", with_hw(rate, hw))]))
+    if id.ends_with("-program") { canvas_patch(id[0..(id.len() - 8)], jo([("recording", program)])) }
+    else { jo([("recording", jo([("program", program)]))]) }
+}
+
+priv fn gain_of(m: Model, id: str) -> f64 {
+    if (m.channels.find_index { c => c.id == id }) is .Some(i) { m.channels[i].gain_db.to_f64() } else { 0.0 }
+}
+
+/// The setup patch for an advisor fix the daemon can make itself; `.None` for
+/// the ones that need the operator (cabling, OS settings, a new folder).
+pub fn fix_patch(m: Model, f: isocast.advisor.Fix) -> Option<std.json.Value> {
+    let p = match f {
+        .SetCanvasSize { canvas_id, width, height } => canvas_patch(canvas_id, jo([("width", jn(width)), ("height", jn(height))]))
+        .SetCanvasFps { canvas_id, num, den } => canvas_patch(canvas_id, jo([("fps", jn(fps_of(isocast.advisor.Rate { num, den })))]))
+        .SetPrecision { canvas_id, precision } => canvas_patch(canvas_id, jo([("bit_depth", jn(if precision is .Fp16 { 16u32 } else { 8u32 }))]))
+        .SetOutputVideo { output_id, video } => output_video(m, output_id, video, .None)
+        .DecoupleVodAndStream { canvas_id, rec_output_id, stream_output_id, rec_w, rec_h, rec_bit_depth, rec_codec, rec_rc,
+            stream_w, stream_h, stream_kbps, fps, stream_fps, recording_hardware, stream_hardware } => {
+            let rec = output_video(m, rec_output_id, isocast.advisor.Video { width: rec_w, height: rec_h, bit_depth: rec_bit_depth,
+                codec: rec_codec, rate_control: rec_rc, fps }, .Some(recording_hardware))
+            let live = output_video(m, stream_output_id, isocast.advisor.Video { width: stream_w, height: stream_h, kbps: stream_kbps, fps: stream_fps }, .Some(stream_hardware))
+            merge(merge(canvas_patch(canvas_id, jo([("fps", jn(fps_of(fps)))])), rec), live)
+        }
+        .SetHardware { output_id, enabled } => encoder_patch(m, output_id, jo([("hardware", jn(enabled))]))
+        .ShareEncode { output_id, .. } => encoder_patch(m, output_id, jo([("passthrough", jn(true))]))
+        .SetColorRange { output_id, range } => encoder_patch(m, output_id, jo([("range", js(if range is .Full { "full" } else { "limited" }))]))
+        .EnableToneMap { output_id } => encoder_patch(m, output_id, jo([("tone_map", jn(true))]))
+        .SetMatrix { source_id, matrix } => source_patch(source_id, jo([("matrix", js(match matrix { .Bt601 => "bt601", .Bt709 => "bt709", .Bt2020 => "bt2020", .Auto => "auto" }))]))
+        .SetAudioMono { input_id } => source_patch(input_id, jo([("audio", jo([("mono", jn(true))]))]))
+        .AddLimiter { bus_id, ceiling_tenths } => rows_patch(m, "audio_buses", "id", bus_id, jo([("limiter_dbfs", jn(ceiling_tenths / 10))]))
+        .DisableMonitorLoop { bus_id } => rows_patch(m, "audio_buses", "id", bus_id, jo([("monitor", jn(false))]))
+        .SplitVodTrack { .. } => jo([("stream", jo([("split_vod", jn(true))]))])
+        .SetInputRate { input_id, hz } => source_patch(input_id, jo([("audio", jo([("sample_rate", jn(hz))]))]))
+        .SetInputGainDelta { input_id, tenths } => source_patch(input_id, jo([("audio", jo([("gain_db", jn(gain_of(m, input_id) + tenths.to_f64() / 10.0))]))]))
+        .RouteMic { input_id } => {
+            let bus = (isocast.proto.items(isocast.proto.get(m.raw, "audio_buses")).find { b => isocast.proto.text(b, "id", "") == "program" }) ?? std.json.Value.Null
+            let inputs = isocast.proto.items(isocast.proto.get(bus, "inputs"))
+            if !(inputs.any { i => isocast.proto.string(input_id) == i }) { inputs.push(js(input_id)) }
+            rows_patch(m, "audio_buses", "id", "program", jo([("inputs", ja(inputs))]))
+        }
+        .SetEncoderLoadHint { constrained } => jo([("stream", jo([("gpu_load_hint", js(if constrained { "Constrained" } else { "Normal" }))]))])
+        .DisableLookaheadAq { output_id } => encoder_patch(m, output_id, jo([("lookahead", jn(false)), ("aq", jn(false))]))
+        .SetBrowserSourceFps { source_id, fps } => source_patch(source_id, jo([("fps", jn(fps))]))
+        .UnloadHiddenSource { source_id } => source_patch(source_id, jo([("unload_when_hidden", jn(true))]))
+        .ShareCapture { source_id, with_id } => source_patch(source_id, jo([("share_with", js(with_id))]))
+        .SetProjectorPolicy { output_id, keep_running_when_hidden } =>
+            rows_patch(m, "display_outputs", "canvas_id", output_id, jo([("keep_running_when_hidden", jn(keep_running_when_hidden))]))
+        .FitOutput { output_id } => rows_patch(m, "display_outputs", "canvas_id", output_id, jo([("fit", js("contain"))]))
+        .EnableBackupRecording { .. } => jo([("recording", jo([("backup", jn(true))]))])
+        .InhibitDisplaySleep { .. } => jo([("inhibit_sleep", jn(true))])
+        .SetAutoRollover { bytes } => jo([("recording", jo([("split_bytes", jn(bytes))]))])
+        .SetUploadBudget { total_kbps } => {
+            let audio = isocast.proto.number(isocast.proto.get(m.raw, "stream"), "audio_bitrate_kbps", 160)
+            jo([("stream", jo([("video_bitrate_kbps", jn(std.num.clamp(total_kbps.saturating_sub(audio), 200u64, 50000u64)))]))])
+        }
+        .SetRefresh { .. } | .ExtendDisplay { .. } | .ChangeRecordingFolder { .. } | .PreferWired => return .None
+    }
+    .Some(p)
+}
+
+/// A daemon line: a reply to one of our calls, or a `watch` event.
+pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
+    let v = isocast.proto.parse_json(text) catch { isocast.proto.RpcError { message, .. } => { m.note = "Daemon sent bad JSON: $message"; return } }
+    if isocast.proto.text(v, "method", "") == "event" { on_event(mut m, mut out, isocast.proto.get(v, "params")); return }
+    let id = isocast.proto.number(v, "id", 0)
+    let .Some(i) = m.pending.find_index { p => p.id == id } else { return }
+    let method = m.pending[i].method.clone()
+    let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
+    let err = isocast.proto.get(v, "error")
+    if !err.is_null() {
+        let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
+        m.note = if missing { "This isocastd has no ${method.replace("_", " ")} yet" } else { "$method: ${isocast.proto.text(err, "message", "failed")}" }
+        return
+    }
+    let result = isocast.proto.get(v, "result")
+    m.revision = isocast.proto.number(result, "revision", m.revision)
+    match method {
+        "hello" => m.connected = true
+        "status" => apply_status(mut m, result)
+        "get" => apply_setup(mut m, result)
+        "watch" => {}
+        "cue_list" | "cue_set" | "cue_hold" | "cue_cancel" => apply_cues(mut m, result)
+        "replay_save" => { m.replays += 1; m.note = "Replay saved" }
+        "apply" | "template_apply" | "history_undo" => {
+            if method == "history_undo" { m.note = "Undone" }
+            ask(mut m, mut out, "get")
+        }
+        _ => ask(mut m, mut out, "status")
+    }
+}
+
+priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
+    if chat_event(p) is .Some(e) { let _ = m.hub.push(e); sync_chat(mut m); return }
+    let kind = isocast.proto.text(p, "type", "")
+    if kind == "setup_changed" {
+        m.revision = isocast.proto.number(p, "revision", m.revision)
+        ask(mut m, mut out, "get")
+    } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
+    ask(mut m, mut out, "status")
+}
+
+priv fn site_of(s: str) -> Option<chat.Site> {
+    match s { "twitch" => .Some(.Twitch), "youtube" => .Some(.YouTube), "kick" => .Some(.Kick), "x" => .Some(.X), _ => .None }
+}
+
+/// A chat record from a `watch` event (the chat wire format, type `chat`,
+/// `pin`, `unpin`, `delete` or `clear`, optionally prefixed `chat_`).
+pub fn chat_event(p: std.json.Value) -> Option<chat.Event> {
+    let raw = isocast.proto.text(p, "type", "")
+    let kind = if raw.starts_with("chat_") { raw[5..raw.len()].clone() } else { raw }
+    let .Some(site) = site_of(isocast.proto.text(p, "site", "")) else { return .None }
+    let channel = isocast.proto.text(p, "channel", "")
+    let seq = isocast.proto.number(p, "seq", 0)
+    let ts_ms = isocast.proto.number(p, "ts_ms", 0)
+    let message_id = isocast.proto.text(p, "message_id", "")
+    match kind {
+        "chat" => {
+            let a = isocast.proto.get(p, "author")
+            let color = isocast.proto.get(a, "color_rgb").as_u64()
+            .Some(.Chat(chat.Message { seq, id: isocast.proto.text(p, "id", ""), site, channel, text: isocast.proto.text(p, "text", ""), ts_ms,
+                author: chat.Author { id: isocast.proto.text(a, "id", ""), login: isocast.proto.text(a, "login", ""),
+                    display_name: isocast.proto.text(a, "display_name", isocast.proto.text(a, "login", "")),
+                    color_rgb: if color is .Some(c) { .Some(c.to_u32()) } else { .None } } }))
+        }
+        "pin" => .Some(.Pin { seq, site, channel, message_id, ts_ms })
+        "unpin" => .Some(.Unpin { seq, site, channel, message_id, ts_ms })
+        "delete" => .Some(.Delete { seq, site, channel, message_id, ts_ms })
+        "clear" => .Some(.Clear { seq, site, channel, ts_ms,
+            user_id: if isocast.proto.get(p, "user_id").is_str() { .Some(isocast.proto.text(p, "user_id", "")) } else { .None } })
+        _ => .None
+    }
+}
+
+pub fn apply_status(mut m: Model, v: std.json.Value) {
+    let live = isocast.proto.get(v, "live")
+    let was = m.rec
+    m.rec = if isocast.proto.text(v, "state", "idle") != "recording" { .Idle }
+        else if isocast.proto.flag(live, "paused", false) { .Paused } else { .Recording }
+    if was is .Idle && m.rec is .Recording { m.rec_ms = 0; m.rec_since_ms = m.now_ms }
+    let scene = isocast.proto.text(v, "scene", "")
+    if !scene.is_empty() { m.program = scene }
+    let preview = isocast.proto.text(v, "preview", "")
+    if !preview.is_empty() { m.preview = preview }
+    m.covered = isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false)
+    m.stream = match isocast.proto.text(isocast.proto.get(v, "stream"), "state", "offline") {
+        "live" => .Live, "connecting" => .Connecting, "reconnecting" => .Reconnecting, "failed" => .Failed, _ => .Offline,
+    }
+    m.meter_shm = isocast.proto.text(v, "meter_shm", m.meter_shm)
+    m.connected = true
+}
+
+/// Scenes, sources, projectors and the advisor from a `get` reply.
+pub fn apply_setup(mut m: Model, result: std.json.Value) {
+    let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+    m.collection = isocast.proto.text(setup, "name", m.collection)
+    let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
+    if !scenes.is_empty() {
+        m.scenes = [Scene { id: isocast.proto.text(s, "id", ""), name: isocast.proto.text(s, "name", isocast.proto.text(s, "id", "")) } for s in scenes]
+    }
+    apply_sources(mut m, setup)
+    m.raw = setup.clone()
+    m.screens = screens_from(setup)
+    m.setup = snapshot_from_setup(setup)
+    refresh_advisor(mut m)
+}
+
+priv fn add_canvas(mut s: isocast.advisor.Snapshot, c: isocast.proto.Canvas) {
+    s.canvases.push(isocast.advisor.Canvas { id: c.id.clone(), width: c.width, height: c.height,
+        fps: isocast.advisor.Rate { num: c.fps }, precision: if c.bit_depth > 8 { .Fp16 } else { .Rgba8 } })
+}
+
+/// Advisor input for a live setup, projected the way the daemon projects it:
+/// canvases, sources, audio inputs, the `program` recording, the `main` stream and projectors.
+pub fn snapshot_from_setup(raw: std.json.Value) -> isocast.advisor.Snapshot {
+    let s = isocast.advisor.Snapshot {}
+    let parsed = try isocast.proto.from_setup(raw)
+    let .Ok(p) = parsed else { return s }
+    add_canvas(mut s, p.canvas)
+    for c in p.canvases { add_canvas(mut s, c) }
+    let fps = isocast.advisor.Rate { num: p.canvas.fps }
+    for src in p.sources {
+        if src.kind is "mic" | "microphone" | "system_audio" | "application_audio" {
+            s.audio_inputs.push(isocast.advisor.AudioInput { id: src.id.clone(), kind: if src.kind.contains("audio") { .Desktop } else { .Mic },
+                device_id: src.device.clone(), muted: src.muted, speech: !src.kind.contains("audio"), stereo: !src.mono })
+            continue
+        }
+        let kind: isocast.advisor.SourceKind = match src.kind {
+            "display" => .Display, "window" => .Window, "camera" => .Camera, "browser" => .Browser, "media" => .Media, _ => .Other,
+        }
+        s.sources.push(isocast.advisor.Source { id: src.id.clone(), canvas_id: "main", kind, width: src.width, height: src.height,
+            capture_id: src.device.clone(), fps: isocast.advisor.Rate { num: src.fps }, fullscreen: src.width >= p.canvas.width && src.height >= p.canvas.height })
+    }
+    let r = p.recording
+    if r.enabled {
+        let rc: isocast.advisor.RateControl = match r.rate_control { "cbr" => .Cbr, "vbr" => .Vbr, "qvbr" => .Qvbr, _ => .Quality }
+        let codec: isocast.advisor.Codec = match r.codec { "h264" => .H264, "hevc" => .Hevc, "av1" => .Av1, _ => .ProRes }
+        s.outputs.push(isocast.advisor.Output { id: "program", canvas_id: "main", kind: .Recording, audio_kbps: r.audio_bitrate_kbps,
+            video: isocast.advisor.Video { width: r.width, height: r.height, fps, codec, rate_control: rc, kbps: r.bitrate_kbps, keyint_sec: r.keyint_sec, bit_depth: r.bit_depth } })
+    }
+    let st = p.stream
+    if st.enabled {
+        let service: isocast.advisor.Service = match st.service { "twitch" => .Twitch, "youtube" => .YouTube, "facebook" => .Facebook, "kick" => .Kick, _ => .Custom }
+        s.outputs.push(isocast.advisor.Output { id: "main", canvas_id: "main", kind: .Stream, ingest: isocast.advisor.Ingest { service },
+            video: isocast.advisor.Video { width: st.width, height: st.height, fps, kbps: st.video_bitrate_kbps, keyint_sec: st.keyint_sec },
+            audio_kbps: st.audio_bitrate_kbps })
+    }
+    for d in isocast.proto.items(isocast.proto.get(raw, "display_outputs")) {
+        let id = isocast.proto.text(d, "canvas_id", "")
+        let .Some(c) = (s.canvases.find { c => c.id == id }) else { continue }
+        s.outputs.push(isocast.advisor.Output { id: id.clone(), canvas_id: id.clone(), kind: .Projector, intentional_fit: true,
+            video: isocast.advisor.Video { width: c.width, height: c.height, fps: c.fps },
+            captured: isocast.proto.flag(d, "captured", false), confidence: isocast.proto.flag(d, "confidence", false),
+            keep_running_when_hidden: isocast.proto.flag(d, "keep_running_when_hidden", true) })
+    }
+    s
+}
+
+priv fn cue_label(words: str) -> str {
+    if !words.starts_with("In ") { return words.clone() }
+    let at = std.text.find(words, ", ") catch { NotFound => return words.clone() }
+    let rest = words[(at + 2)..words.len()].clone()
+    if rest.is_empty() { return words.clone() }
+    "${std.text.ascii_upper_str(rest[0..1].clone())}${rest[1..rest.len()]}"
+}
+
+/// The daemon's cue view (`cue_list` and every cue call reply with it).
+pub fn apply_cues(mut m: Model, r: std.json.Value) {
+    m.cues_held = isocast.proto.flag(r, "held", false)
+    m.cues = []
+    for c in isocast.proto.items(isocast.proto.get(r, "cues")) {
+        let left = ((isocast.proto.get(c, "seconds_left").as_f64() ?? 0.0) * 1000.0).round().to_u64()
+        let due = if isocast.proto.text(c, "state", "") == "scheduled" { m.now_ms + left } else { 0u64 }
+        m.cues.push(CueRow { id: isocast.proto.text(c, "id", ""), label: cue_label(isocast.proto.text(c, "words", "")), due_ms: due, left_ms: left })
+    }
+}
+
+test "live mode turns actions into daemon calls and replies into state" {
+    let m = demo()
+    m.mode = .Live
+    let cmds = update(mut m, .Select("camera"))
+    assert cmds.len() == 1
+    if cmds[0] is .Call { method, params, .. } {
+        assert method == "switch_scene"
+        assert isocast.proto.text(params, "scene", "") == "camera"
+    }
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"))
+    assert m.pending.len() == 1 && m.pending[0].method == "status"
+    let status = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":\"recording\",\"scene\":\"brb\",\"preview\":\"live\",\"cover\":{\"on\":true},\"stream\":{\"state\":\"live\"},\"live\":{\"paused\":false},\"meter_shm\":\"/isocast-meters-501\"}}"
+    let _ = update(mut m, .Reply(status))
+    assert m.program == "brb" && m.preview == "live" && m.meter_shm == "/isocast-meters-501"
+    assert m.rec is .Recording && m.covered && m.stream is .Live
+    assert m.pending.is_empty()
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"scene\"}}"))
+    assert m.pending.len() == 1
+    let _ = update(mut m, .Reply("not json"))
+    assert m.note.starts_with("Daemon sent bad JSON")
+}
+
+test "live edits carry the revision, Take sends a transition object, and missing methods read plainly" {
+    let m = demo()
+    m.mode = .Live
+    m.pending.push(Pending { id: 9, method: "get" })
+    m.next_id = 10
+    let doc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"revision\":7,\"setup\":{\"name\":\"Desk\",\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":60},\"scenes\":[{\"id\":\"a\",\"name\":\"Alpha\",\"items\":[{\"source\":\"cam\"}]}],\"sources\":[{\"id\":\"cam\",\"kind\":\"camera\"},{\"id\":\"mic\",\"kind\":\"mic\",\"audio\":{\"gain_db\":-3.0}}]}}}"
+    let _ = update(mut m, .Reply(doc))
+    assert m.revision == 7 && m.collection == "Desk" && m.program == "live"
+    m.program = "a"
+    let calls = update(mut m, .Visible("cam"))
+    assert calls.len() == 1
+    if calls[0] is .Call { method, params, .. } {
+        assert method == "apply" && isocast.proto.number(params, "revision", 0) == 7
+        assert isocast.proto.get(params, "patch").encode() == "{\"scenes\":[{\"id\":\"a\",\"items\":[{\"source\":\"cam\",\"visible\":false}]}]}"
+    }
+    let drag = update(mut m, .Gain { id: "mic", db: -9.0, commit: false })
+    assert drag.is_empty() && m.channels[0].gain_db == -9.0
+    let done = update(mut m, .Gain { id: "mic", db: -9.0, commit: true })
+    assert done.len() == 1
+    m.preview = "x"
+    m.scenes.push(Scene { id: "x", name: "X" })
+    let take = update(mut m, .Take)
+    if take[0] is .Call { params, .. } { assert params.encode() == "{\"transition\":{\"kind\":\"fade\",\"duration_ms\":300}}" }
+    let cases: Vec<(Msg, str)> = [(Msg.Replay, "replay_save"), (Msg.UseTemplate("church-venue"), "template_apply"), (Msg.Undo, "history_undo"),
+        (Msg.CueHold, "cue_hold"), (Msg.CueCancel("a"), "cue_cancel")]
+    for (msg, method) in move cases {
+        let c = update(mut m, move msg)
+        assert c.len() == 1 && (if c[0] is .Call { method: got, .. } { got == method } else { false })
+    }
+    let id = m.next_id - 1
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"method: expected one of hello\"}}"))
+    assert m.note == "This isocastd has no cue cancel yet"
+}
+
+test "chat records from watch events land in the hub, pins and deletes included" {
+    let m = Model { mode: .Live }
+    let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"chat\",\"seq\":4,\"site\":\"twitch\",\"channel\":\"desk\",\"id\":\"m1\",\"text\":\"hello\u{202e}\",\"author\":{\"login\":\"ada\",\"display_name\":\"Ada\",\"color_rgb\":16711680}}}"
+    let _ = update(mut m, .Reply(msg))
+    assert m.chat.len() == 1 && m.chat[0].author == "Ada" && m.chat[0].color == 0xff0000u32 && !m.chat[0].text.contains("\u{202e}")
+    assert m.pending.is_empty()
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"chat_pin\",\"site\":\"twitch\",\"channel\":\"desk\",\"message_id\":\"m1\"}}"))
+    assert m.pinned == "m1"
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"delete\",\"site\":\"twitch\",\"channel\":\"desk\",\"message_id\":\"m1\"}}"))
+    assert m.pinned.is_empty() && m.chat.is_empty()
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":12}}"))
+    assert m.revision == 12 && m.pending.len() == 2 && m.pending[0].method == "get"
+}
+
+test "the daemon's cue view becomes rows with countdowns" {
+    let m = Model { mode: .Live, now_ms: 1000 }
+    apply_cues(mut m, isocast.proto.parse_json("{\"held\":false,\"cues\":[{\"id\":\"end\",\"words\":\"In 90 seconds, switch to \\\"Ending\\\"\",\"state\":\"scheduled\",\"seconds_left\":90.0}]}")?)
+    assert m.cues.len() == 1 && m.cues[0].label == "Switch to \"Ending\"" && m.cues[0].due_ms == 91000 && !m.cues[0].local
+}
+
+test "every advisor fix becomes a setup patch that adds no validation problems, or says it needs the operator" {
+    let built = isocast.templates.build("creator-4k-vod", isocast.templates.Options {})?
+    let base = isocast.proto.parse_json(built.setup_json)?
+    let m = Model { mode: .Live }
+    apply_setup(mut m, base)
+    assert m.setup.outputs.len() >= 2
+    let rows = isocast.proto.items(isocast.proto.get(base, "sources"))
+    let src = isocast.proto.text(rows[0], "id", "")
+    let mic = src.clone()
+    for r in rows { if isocast.proto.text(r, "kind", "") == "mic" { mic = isocast.proto.text(r, "id", "") } }
+    let v = isocast.advisor.Video { width: 1920, height: 1080, kbps: 8000 }
+    let fixes: Vec<isocast.advisor.Fix> = [
+        .SetCanvasSize { canvas_id: "main", width: 2560, height: 1440 }, .SetCanvasFps { canvas_id: "main", num: 60000, den: 1001 },
+        .SetPrecision { canvas_id: "main", precision: .Fp16 }, .SetOutputVideo { output_id: "program", video: v }, .SetOutputVideo { output_id: "main", video: v },
+        .DecoupleVodAndStream { canvas_id: "main", rec_output_id: "program", stream_output_id: "main", rec_w: 3840, rec_h: 2160, rec_bit_depth: 10,
+            rec_codec: .Hevc, rec_rc: .Qvbr, stream_w: 1920, stream_h: 1080, stream_kbps: 6000, fps: isocast.advisor.Rate {}, stream_fps: isocast.advisor.Rate {},
+            recording_hardware: true, stream_hardware: true },
+        .SetHardware { output_id: "main", enabled: true }, .ShareEncode { output_id: "main", with_id: "program" },
+        .SetColorRange { output_id: "program", range: .Limited }, .EnableToneMap { output_id: "main" }, .SetMatrix { source_id: src.clone(), matrix: .Bt709 },
+        .SetAudioMono { input_id: mic.clone() }, .AddLimiter { bus_id: "program", ceiling_tenths: -10 }, .DisableMonitorLoop { bus_id: "program" },
+        .SplitVodTrack { output_id: "main" }, .SetInputRate { input_id: mic.clone(), hz: 48000 }, .SetInputGainDelta { input_id: mic.clone(), tenths: 30 },
+        .RouteMic { input_id: mic.clone() }, .SetEncoderLoadHint { constrained: true }, .DisableLookaheadAq { output_id: "main" },
+        .SetBrowserSourceFps { source_id: src.clone(), fps: 30 }, .UnloadHiddenSource { source_id: src.clone() }, .ShareCapture { source_id: src.clone(), with_id: src.clone() },
+        .SetProjectorPolicy { output_id: "lyrics", keep_running_when_hidden: true }, .FitOutput { output_id: "lyrics" },
+        .EnableBackupRecording { canvas_id: "main" }, .InhibitDisplaySleep { enable_dnd: true }, .SetAutoRollover { bytes: 4000000000 },
+        .SetUploadBudget { total_kbps: 9000 },
+        .SetRefresh { display_id: "screen", refresh: isocast.advisor.Rate {} }, .ExtendDisplay { display_id: "screen" },
+        .ChangeRecordingFolder { min_free_bytes: 1, min_write_kbps: 1 }, .PreferWired,
+    ]
+    let outside = 0u64
+    let bad = ""
+    let known = [x.message.clone() for x in isocast.proto.validate(isocast.proto.from_setup(base)?)]
+    for f in fixes {
+        match fix_patch(m, f) {
+            .Some(p) => {
+                let next = isocast.proto.from_setup(isocast.proto.setup_patch(base, p))?
+                for x in isocast.proto.validate(next) { if !known.contains(x.message) { bad.push("${p.encode()}: ${x.message}\n") } }
+            }
+            .None => outside += 1
+        }
+    }
+    assert bad == "" && outside == 4
+    let size = fix_patch(m, .SetCanvasSize { canvas_id: "clips", width: 1920, height: 1080 }) ?? std.json.Value.Null
+    assert size.encode() == "{\"canvases\":[{\"id\":\"clips\",\"width\":1920,\"height\":1080}]}"
+    let rate = fix_patch(m, .SetOutputVideo { output_id: "main", video: v }) ?? std.json.Value.Null
+    assert isocast.proto.number(isocast.proto.get(rate, "stream"), "video_bitrate_kbps", 0) == 8000
+}

@@ -203,13 +203,14 @@ prune_pkg_leaves() {
     rm -rf "$root/mediaio/win" "$root/ipc/winpipe" "$root/reactor/iocp" \
       "$root/frame/dxgi" "$root/compositor/d3d11" "$root/audiograph/wasapi" \
       "$root/codec/mf" "$root/secrets/wincred" "$root/capture/dxgi" \
+      "$root/capture/mf" "$root/capture/wgc" \
       "$root/display/dcomp" "$root/typeset/dwrite"
   fi
   if [ "$OS" != "Linux" ]; then
     rm -rf "$root/frame/dmabuf" "$root/codec/nvenc" "$root/codec/vaapi" \
       "$root/compositor/vulkan" "$root/audiograph/pipewire" \
       "$root/capture/v4l2" "$root/capture/pipewire" \
-      "$root/secrets/secretservice" "$root/typeset/pango"
+      "$root/display/wayland" "$root/secrets/secretservice" "$root/typeset/pango"
   fi
   if [ "$OS" != "Darwin" ]; then
     rm -rf "$root/frame/iosurface" "$root/compositor/metal" \

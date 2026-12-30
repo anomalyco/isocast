@@ -1,0 +1,365 @@
+/// Synchronous CPU H.264 Constrained Baseline. Supply Cisco's prebuilt
+/// OpenH264 2.5 or 2.6 library separately. Provide Sys and Live together.
+namespace codec.openh264
+
+/// An explicit library path takes precedence over BLOOD_OPENH264_PATH.
+/// Empty paths use the platform loader. A failed override never falls back.
+pub struct Config { pub path: str = "" }
+
+@repr(C)
+priv struct Settings {
+    width: u32, height: u32, format: u32, level: u32, keyint: u32, mode: u32, kbps: u32, peak: u32,
+    quality: u32, preset: u32, primaries: u32, transfer: u32, matrix: u32, full: u32,
+    num: u64, den: u64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Input {
+    token: u64, epoch: u64, pts: i64, duration: i64, track: u32, force: u32,
+    width: u32, height: u32, format: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, duration: i64 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    priv fn probe() -> i32 = "blood_oh264_probe"
+    priv fn alloc_bank(bank: u16, slots: u16, width: u32, height: u32) -> i32 = "blood_oh264_alloc_bank"
+    priv fn free_bank(bank: u16) -> i32 = "blood_oh264_free_bank"
+    priv fn write(bank: u16, slot: u16, format: u32, data: [u8], mut token: u64) -> i32 = "blood_oh264_write"
+    priv fn open(c: Settings, path: [u8], mut id: u64) -> i32 = "blood_oh264_open"
+    priv fn encode(id: u64, input: Input, mut length: u64) -> i32 = "blood_oh264_encode"
+    priv fn annexb(id: u64, mut dst: [u8]) -> i32 = "blood_oh264_annexb"
+    priv fn commit(id: u64, config: [u8], data: [u8]) -> i32 = "blood_oh264_commit"
+    priv fn poll(id: u64, mut out: Output) -> i32 = "blood_oh264_poll"
+    priv fn read(token: u64, mut dst: [u8]) -> u64 = "blood_oh264_read"
+    priv fn config(id: u64, mut dst: [u8]) -> u64 = "blood_oh264_config"
+    priv fn release(token: u64) = "blood_oh264_release"
+    priv fn control(id: u64, op: u32, value: u32) -> i32 = "blood_oh264_control"
+    priv fn close(id: u64) = "blood_oh264_close"
+}
+
+/// The companion operations and the generic encoder share one private issuer.
+pub service Scope { priv fn issuer() -> codec.VideoSession.Issuer }
+pub layer Sessions: Scope {
+    let origin: codec.VideoSession.Issuer = codec.VideoSession.Issuer.next()
+    fn issuer() -> codec.VideoSession.Issuer { origin }
+}
+pub layer Live = { Sessions, Encoder }
+
+priv fn handle(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.issuer()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn check(rc: i32) fails { codec.Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidConfig, -2 => fail .InvalidSession, -3 => fail .Backpressure,
+        -5 => fail .Disabled, -6 => fail .StaleEpoch, -7 => fail .Overflow, _ => fail .Fault,
+    }
+}
+
+/// A stale token or a short destination copies nothing. Release only after the last reader.
+pub fn read_packet(token: frame.Token, mut dst: [u8]) -> u64 needs { Sys } {
+    if dst.len() == 0 { return 0 }
+    Sys.read(token.bits(), mut dst)
+}
+
+pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
+    let empty: Vec<u8> = []
+    Sys.read(token.bits(), mut empty)
+}
+
+pub fn release_packet(token: frame.Token) needs { Sys } { Sys.release(token.bits()) }
+
+/// Allocate up to 64 slots. Choose a unique nonzero bank other than 0x4f48
+/// (reserved for packet leases). Storage is allocated on first write.
+pub fn alloc_bank(bank: u16, slots: u16, width: u32, height: u32) needs { Sys } fails { codec.Error } {
+    check(Sys.alloc_bank(bank, slots, width, height))?
+}
+
+pub fn free_bank(bank: u16) needs { Sys } fails { codec.Error } {
+    check(Sys.free_bank(bank))?
+}
+
+/// Copy tightly packed Y then interleaved UV into owned I420 storage.
+/// A successful overwrite invalidates the previous generation. The caller
+/// may reuse the slot immediately after synchronous submit returns.
+pub fn write_nv12(bank: u16, slot: u16, data: [u8]) -> frame.Token needs { Sys } fails { codec.Error } {
+    let token = 0u64
+    check(Sys.write(bank, slot, 0, data, mut token))?
+    frame.Token.from_bits(token)
+}
+
+/// Same lifetime as write_nv12. Planes are tightly packed Y, U, then V.
+pub fn write_i420(bank: u16, slot: u16, data: [u8]) -> frame.Token needs { Sys } fails { codec.Error } {
+    let token = 0u64
+    check(Sys.write(bank, slot, 1, data, mut token))?
+    frame.Token.from_bits(token)
+}
+
+pub fn last_config_record(s: codec.VideoSession) -> Vec<u8> needs { Sys, Scope } {
+    let id = handle(s) ?? std.u64.MAX
+    let empty: Vec<u8> = []
+    let n = Sys.config(id, mut empty)
+    if n == 0 || n > 65536 { return [] }
+    let bytes = Vec.filled(n, 0u8)
+    if Sys.config(id, mut bytes) != n { return [] }
+    bytes
+}
+
+priv fn pixel_format(f: frame.PixelFormat) -> u32 fails { codec.Error } {
+    match f { .Nv12 => 0, .I420 => 1, _ => fail .InvalidConfig }
+}
+
+/// Profiles 0/66 and the generic H.264 default ceiling (100) all produce
+/// Constrained Baseline. CBR and VBR use bitrate control without skipping;
+/// target rates are best effort. Quality 0..100 selects a fixed quantizer.
+pub fn open_with(c: codec.VideoConfig, options: Config) -> codec.VideoSession
+    needs { Sys, Scope } fails { codec.Error } {
+    c.validate()?
+    if c.codec != .H264 { fail .Disabled }
+    if c.b_frames != 0 || (c.profile != 0 && c.profile != 66 && c.profile != 100) { fail .InvalidConfig }
+    let (mode, kbps, peak, quality) = match c.control {
+        .Cbr { kbps } => (0u32, kbps, kbps, 0u32),
+        .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
+        .Quality { q } => (2u32, 6000u32, 6000u32, q.to_u32()),
+        _ => fail .InvalidConfig,
+    }
+    let color = c.color
+    let settings = Settings {
+        width: c.width, height: c.height, format: pixel_format(c.format)?, level: c.level, keyint: c.keyint,
+        mode, kbps, peak, quality, num: c.rate.num(), den: c.rate.den(),
+        preset: match c.preset { .Speed => 0, .Balanced => 1, .Quality => 2 },
+        primaries: match color.primaries { .Bt709 => 1, .Bt601 => 6, .DisplayP3 => 12, .Bt2020 => 9 },
+        transfer: match color.transfer { .Srgb => 13, .Bt709 => 1, .Pq => 16, .Hlg => 18, .Linear => 8 },
+        matrix: match color.matrix { .Rgb | .Bt709 => 1, .Bt601 => 6, .Bt2020Ncl => 9 },
+        full: if color.range == .Full { 1 } else { 0 },
+    }
+    let id = 0u64
+    check(Sys.open(settings, options.path, mut id))?
+    codec.VideoSession.mint(Scope.issuer(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+}
+
+priv fn convert(src: [u8]) -> (Vec<u8>, Vec<u8>) fails { h264.Error } {
+    let it = h264.annexb(src)
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    while it.next()? is .Some(nal) {
+        let h = h264.Header.parse(nal)?
+        if h.kind == .Sps && sps.is_empty() { sps.push_bytes(nal) }
+        if h.kind == .Pps && pps.is_empty() { pps.push_bytes(nal) }
+    }
+    let config = if sps.is_empty() && pps.is_empty() { [] } else {
+        h264.Avcc.from_parameter_sets(move sps, move pps)?.build()?
+    }
+    let sample = h264.annexb_to_avcc(src, h264.Options { filter_param_sets: true, strip_aud: true })?
+    (move config, move sample)
+}
+
+priv fn send(id: u64, f: frame.SurfaceDesc, opts: codec.SubmitOptions) needs { Sys } fails { codec.Error } {
+    let input = Input { token: f.token.bits(), epoch: f.epoch, pts: f.pts, duration: f.duration,
+        track: opts.track, force: if opts.force_keyframe || f.flags.discontinuity { 1 } else { 0 },
+        width: f.width, height: f.height, format: pixel_format(f.format)? }
+    let n = 0u64
+    check(Sys.encode(id, input, mut n))?
+    errdefer { let _ = Sys.control(id, 4, 0) }
+    if n == 0 || n > 67108864 { fail .Fault }
+    let raw = Vec.filled(n, 0u8)
+    check(Sys.annexb(id, mut raw))?
+    let (config, sample) = convert(raw) catch { _ => fail .Fault }
+    check(Sys.commit(id, config, sample))?
+}
+
+pub layer Encoder: codec.VideoEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } {
+        check(Sys.probe())?
+        codec.Capabilities { video: [.H264], audio: [], engine: .Software, max_width: 4096, max_height: 4096,
+            max_fps: 60, max_sessions: 16, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: true, zero_copy: [] }
+    }
+    fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } { open_with(c, Config {})? }
+    fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        send(handle(s)?, surface, options)?
+    }
+    fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } {
+        let p = Output {}
+        let rc = Sys.poll(handle(s)?, mut p)
+        if rc != 1 { check(rc)?; return .None }
+        let kind: frame.PacketDesc.Kind = match p.kind { 0 => .Key, 1 => .Inter, _ => .Config }
+        .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len: p.length, pts: p.pts,
+            dts: p.pts, duration: p.duration, epoch: p.epoch, kind, track: p.track })
+    }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn request_keyframe(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(handle(s)?, 0, 0))? }
+    fn set_bitrate(mut s: codec.VideoSession, kbps: u32) fails { codec.Error } { check(Sys.control(handle(s)?, 1, kbps))? }
+    fn set_gpu_load_hint(mut s: codec.VideoSession, _hint: codec.GpuLoadHint) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 2, 0))?
+    }
+    fn flush(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(handle(s)?, 3, 0))? }
+    fn close(move s: codec.VideoSession) {
+        match s.into_parts(Scope.issuer()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "CPU slots own writes, reject short planes and retire generations" {
+    provide { Sys } {
+        assert (try alloc_bank(4620, 1, 65, 48)) is .Err(.InvalidConfig)
+        alloc_bank(4620, 1, 64, 48)?
+        defer { free_bank(4620) ?? () }
+        let data = Vec.filled(4608, 128u8)
+        let a = write_nv12(4620, 0, data)?
+        assert (try write_nv12(4620, 0, data[0..4607])) is .Err(.InvalidConfig)
+        let b = write_i420(4620, 0, data)?
+        assert a.bank() == 4620 && b.slot() == 0 && a.gen() < b.gen()
+        assert Sys.control(0, 0, 0) == -2 && packet_len(a) == 0
+    }
+}
+
+test "explicit missing library fails closed even when a provider is installed" {
+    provide { Sys, Live } {
+        let c = codec.VideoConfig.h264(64, 48, mediatime.Rate.new(30, 1)?)
+        match try open_with(c, Config { path: "/nonexistent/blood-openh264" }) {
+            .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
+            .Err(e) => assert e == .Disabled,
+        }
+    }
+}
+
+test "software encoder returns avcC, AVCC, forced IDRs and independently leased packets" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        let required = std.sys.Env.var("BLOOD_REQUIRE_OPENH264") is .Some("1")
+        if std.sys.Env.var("BLOOD_OPENH264_PATH") is .Some("/nonexistent") {
+            assert (try codec.VideoEncoder.capabilities()) is .Err(.Disabled)
+        }
+        if (try codec.VideoEncoder.capabilities()) is .Err(.Disabled) {
+            assert !required
+            let c = codec.VideoConfig.h264(64, 48, mediatime.Rate.new(30, 1)?)
+            match try codec.VideoEncoder.open(c) {
+                .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
+                .Err(e) => assert e == .Disabled,
+            }
+            return
+        }
+        assert codec.VideoEncoder.capabilities()?.engine == .Software
+        alloc_bank(4621, 1, 128, 96)?
+        defer { free_bank(4621) ?? () }
+        let pixels = Vec.filled(18432, 128u8)
+        for pass in 0u32..3 {
+            let c = codec.VideoConfig.h264(128, 96, mediatime.Rate.new(30, 1)?)
+            c.profile = 66
+            c.keyint = 4
+            c.control = match pass {
+                0 => .Cbr { kbps: 500 },
+                1 => .Vbr { target_kbps: 500, max_kbps: 900 },
+                _ => .Quality { q: 80 },
+            }
+            if pass == 1 { c.format = .I420 }
+            let s = codec.VideoEncoder.open(c)?
+            errdefer codec.VideoEncoder.close(move s)
+            let id = handle(s)?
+            let old = write_nv12(4621, 0, pixels)?
+            let token = if pass == 1 { write_i420(4621, 0, pixels)? } else { write_nv12(4621, 0, pixels)? }
+            let f = frame.SurfaceDesc { width: 128, height: 96, format: c.format, color: c.color,
+                token: old, pts: 0, duration: 4704000, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+            let opts = codec.SubmitOptions { force_keyframe: false, track: 7 }
+            assert (try codec.VideoEncoder.submit(mut s, f, opts)) is .Err(.InvalidConfig)
+            f.token = token
+            let lease = frame.Token.from_bits(0)
+            for i in 0i64..8 {
+                f.pts = i * f.duration
+                if i == 2 {
+                    codec.VideoEncoder.request_keyframe(mut s)?
+                    if pass != 2 {
+                        codec.VideoEncoder.set_bitrate(mut s, 600)?
+                        codec.VideoEncoder.set_bitrate(mut s, 450)?
+                    }
+                }
+                if i == 7 { f.epoch = 2 }
+                codec.VideoEncoder.submit(mut s, f, opts)?
+                if i == 0 || i == 7 {
+                    let .Some(cfg) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+                    assert cfg.kind == .Config && cfg.epoch == f.epoch
+                    let record = last_config_record(s)
+                    assert cfg.len == record.len() && record[1] == 66
+                    let _ = h264.Avcc.parse(record)?
+                    codec.VideoEncoder.release_packet(cfg.token)
+                }
+                let .Some(p) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+                assert p.pts == f.pts && p.dts == f.pts && p.track == 7 && p.epoch == f.epoch
+                if i == 0 || i == 2 || i == 6 || i == 7 { assert p.kind == .Key }
+                let bytes = Vec.filled(p.len, 0u8)
+                assert read_packet(p.token, mut bytes) == p.len
+                let it = h264.avcc(bytes, 4)?
+                let idr = false
+                while it.next()? is .Some(nal) {
+                    let h = h264.Header.parse(nal)?
+                    assert !h.is_param_set()
+                    if h.is_idr() { idr = true }
+                }
+                assert idr == (p.kind == .Key)
+                if i == 7 { lease = p.token } else { codec.VideoEncoder.release_packet(p.token) }
+            }
+            f.epoch = 1
+            assert (try codec.VideoEncoder.submit(mut s, f, opts)) is .Err(.StaleEpoch)
+            codec.VideoEncoder.flush(mut s)?
+            assert codec.VideoEncoder.poll(mut s)?.is_none()
+            codec.VideoEncoder.close(move s)
+            assert Sys.control(id, 0, 0) == -2 && packet_len(lease) > 0
+            release_packet(lease)
+            assert packet_len(lease) == 0
+        }
+    }
+}
+
+test "bounded output pressure preserves key requests and old packet leases" {
+    provide { Sys, Live } {
+        if (try codec.VideoEncoder.capabilities()) is .Err(.Disabled) { return }
+        let c = codec.VideoConfig.h264(64, 48, mediatime.Rate.new(30, 1)?)
+        c.control = .Cbr { kbps: 300 }
+        let s = codec.VideoEncoder.open(c)?
+        defer codec.VideoEncoder.close(move s)
+        alloc_bank(4624, 1, 64, 48)?
+        defer { free_bank(4624) ?? () }
+        let token = write_nv12(4624, 0, Vec.filled(4608, 128u8))?
+        let f = frame.SurfaceDesc { width: 64, height: 48, format: .Nv12, color: c.color, token,
+            pts: 0, duration: 4704000, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let opts = codec.SubmitOptions.default()
+        let accepted = 0u64
+        for i in 0i64..70 {
+            f.pts = i * f.duration
+            match try codec.VideoEncoder.submit(mut s, f, opts) {
+                .Ok(_) => accepted += 1,
+                .Err(.Backpressure) => break,
+                .Err(e) => fail e,
+            }
+        }
+        assert accepted > 0 && accepted < 70
+        codec.VideoEncoder.request_keyframe(mut s)?
+        assert (try codec.VideoEncoder.submit(mut s, f, opts)) is .Err(.Backpressure)
+        let .Some(h) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+        assert h.kind == .Config
+        defer release_packet(h.token)
+        let drained = 0u64
+        while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+            assert p.kind != .Config && p.pts == drained.to_i64() * f.duration
+            release_packet(p.token)
+            drained += 1
+        }
+        assert drained == accepted
+        codec.VideoEncoder.submit(mut s, f, opts)?
+        let .Some(key) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+        defer release_packet(key.token)
+        assert key.kind == .Key && key.pts == f.pts && packet_len(h.token) == h.len
+    }
+}

@@ -1,0 +1,350 @@
+/// SRT v1 live, Caller sending media to Listener. Use a separate association
+/// with fresh entropy for the reverse stream: never reuse a key/IV in both
+/// directions. AES-CTR provides no media authentication. Framing is unaudited.
+namespace srt.awslc
+
+pub shareable extern service Sys {
+    priv fn create(sender: bool, size: u8, mask: u8, period: u32, mut pass: [u8],
+        mut seed: [u8], mut h: u64) -> bool = "blood_srtc_create"
+    priv fn close(h: u64) = "blood_srtc_close"
+    priv fn exchange(h: u64, stage: u8, cipher: u16, peer: [u8], mut out: [u8]) -> i32 = "blood_srtc_exchange"
+    priv fn renew(h: u64, mut fresh: [u8], mut out: [u8]) -> i32 = "blood_srtc_renew"
+    priv fn payload(h: u64, rx: bool, seq: u32, flag: u8, mut data: [u8]) -> i32 = "blood_srtc_payload"
+    priv fn vectors(kind: u8, key: [u8], src: [u8], expected: [u8]) -> bool = "blood_srtc_vectors"
+}
+
+@derive(Copy, Eq)
+pub enum Keys { Even, Odd, Both }
+@derive(Copy)
+pub struct Policy {
+    pub key_bytes: u8 = 16, pub keys: Keys = .Even, pub period: u32 = 33554432
+}
+/// Provide Sys then Live(session) for exactly one transport; defer session.close().
+pub linear struct Session { priv handle: u64, priv cipher: u16 }
+
+priv fn create(sender: bool, policy: Policy, move pass: Vec<u8>, move seed: Vec<u8>) -> Session
+    needs { Sys } fails { srt.Error }
+{
+    defer pass.zeroize()
+    defer seed.zeroize()
+    let mask: u8 = if sender { match policy.keys { .Even => 1, .Odd => 2, .Both => 3 } } else { 0 }
+    let h = 0u64
+    if !Sys.create(sender, policy.key_bytes, mask, policy.period, mut pass.view_of_mut(), mut seed.view_of_mut(), mut h) {
+        fail .EncryptionUnsupported
+    }
+    Session { handle: h, cipher: policy.key_bytes.to_u16() / 8 }
+}
+
+/// Consume and wipe passphrase (10..79 bytes inclusive) and host CSPRNG output:
+/// 16 bytes of salt then one 16/24/32-byte SEK, or two distinct SEKs (even, odd).
+/// Both preannounces the first rotation; single-key mode needs renew before period.
+pub fn Session.caller(policy: Policy, move pass: Vec<u8>, move entropy: Vec<u8>) -> Session
+    needs { Sys } fails { srt.Error }
+{
+    create(true, policy, move pass, move entropy)?
+}
+pub fn Session.listener(key_bytes: u8, move pass: Vec<u8>) -> Session needs { Sys } fails { srt.Error } {
+    create(false, Policy { key_bytes }, move pass, Vec.new<u8>())?
+}
+pub fn Session.close(move s: Session) needs { Sys } {
+    let Session { handle, .. } = move s
+    Sys.close(handle)
+}
+
+priv fn extent(rc: i32) -> u64 fails { srt.Error } {
+    if rc < 0 { fail .EncryptionUnsupported }
+    rc.to_u64()
+}
+/// Preannounce one fresh opposite SEK, retaining the active key for repairs.
+/// Send the result via srt.Session.key_update; retry those same bytes if lost.
+/// Schedule after old repairs drain and before period (draft §6.1.6: 4000
+/// packets early). Without confirmation, sealing stops at the period boundary.
+pub fn Session.renew(s: Session, move fresh: Vec<u8>) -> Vec<u8> needs { Sys } fails { srt.Error } {
+    defer fresh.zeroize()
+    let out = Vec.filled(104, 0u8)
+    let n = extent(Sys.renew(s.handle, mut fresh.view_of_mut(), mut out.view_of_mut()))?
+    out.truncate(n)
+    out
+}
+
+pub layer Live(s: Session): srt.Crypto needs { Sys } {
+    fn exchange(stage: srt.Exchange, cipher: u16, peer: [u8]) -> srt.Keys fails { srt.Error } {
+        let code: u8 = match stage { .Request => 0, .Respond => 1, .Confirm => 2 }
+        let material = Vec.filled(104, 0u8)
+        let n = extent(Sys.exchange(s.handle, code, cipher, peer, mut material.view_of_mut()))?
+        material.truncate(n)
+        srt.Keys { cipher: s.cipher, material }
+    }
+    fn seal(seq: u32, mut payload: Vec<u8>) -> u8 fails { srt.Error } {
+        extent(Sys.payload(s.handle, false, seq, 0, mut payload.view_of_mut()))?.to_u8()
+    }
+    fn open(seq: u32, key: u8, mut payload: Vec<u8>) fails { srt.Error } {
+        let _ = extent(Sys.payload(s.handle, true, seq, key, mut payload.view_of_mut()))?
+    }
+}
+
+test "RFC 6070 PBKDF2-HMAC-SHA1, 4096 iterations" {
+    provide { Sys } {
+        assert Sys.vectors(0, "password", "salt", std.enc.hex_decode_vec("4b007901b765489abead49d926f721d065a429c1")?)
+    }
+}
+
+test "RFC 3394 sections 4.1 to 4.6: wrap and unwrap, every key size" {
+    let kek = [i.to_u8() for i in 0u64..32]
+    let data = std.enc.hex_decode_vec("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F")?
+    provide { Sys } {
+        assert Sys.vectors(1, kek.view_of()[..16], data.view_of()[..16],
+            std.enc.hex_decode_vec("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5")?)
+        assert Sys.vectors(1, kek.view_of()[..24], data.view_of()[..16],
+            std.enc.hex_decode_vec("96778B25AE6CA435F92B5B97C050AED2468AB8A17AD84E5D")?)
+        assert Sys.vectors(1, kek.view_of()[..32], data.view_of()[..16],
+            std.enc.hex_decode_vec("64E8C3F9CE0F5BA263E9777905818A2A93C8191E7D6E8AE7")?)
+        assert Sys.vectors(1, kek.view_of()[..24], data.view_of()[..24],
+            std.enc.hex_decode_vec("031D33264E15D33268F24EC260743EDCE1C6C7DDEE725A936BA814915C6762D2")?)
+        assert Sys.vectors(1, kek.view_of()[..32], data.view_of()[..24],
+            std.enc.hex_decode_vec("A8F9BC1612C68B3FF6E6F4FBE30E71E4769C8B80A32CB8958CD5D17D6B254DA1")?)
+        assert Sys.vectors(1, kek.view_of()[..32], data.view_of()[..32],
+            std.enc.hex_decode_vec("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21")?)
+    }
+}
+
+test "NIST SP 800-38A F.5 AES-CTR, four blocks, 128/192/256" {
+    let plain = std.enc.hex_decode_vec("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")?
+    provide { Sys } {
+        assert Sys.vectors(2, std.enc.hex_decode_vec("2b7e151628aed2a6abf7158809cf4f3c")?, plain,
+            std.enc.hex_decode_vec("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee")?)
+        assert Sys.vectors(2, std.enc.hex_decode_vec("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b")?, plain,
+            std.enc.hex_decode_vec("1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e941e36b26bd1ebc670d1bd1d665620abf74f78a7f6d29809585a97daec58c6b050")?)
+        assert Sys.vectors(2, std.enc.hex_decode_vec("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?, plain,
+            std.enc.hex_decode_vec("601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6")?)
+    }
+}
+
+priv fn phrase() -> Vec<u8> {
+    let bytes: [u8] = "test phrase"
+    bytes.to_vec()
+}
+priv fn seed_bytes(n: u64) -> Vec<u8> { [i.to_u8() for i in 0u64..n] }
+
+test "SRT exact KM and counter at 0x12345678, independent wire vectors" {
+    provide { Sys } {
+        for (size, km, wire) in [
+            (16u8, "12202903000000000200020000000404000102030405060708090a0b0c0d0e0fb4eb5c50fc3f1474a8a2dc3f1f8dbaf0d2f9aab36cb9bbdd45e6301536fa2fe838bb82ffd29cfea1",
+                "a357553e3dcb96761912caffddba8ce90ab63360cae612abe790ec6f971260af0c15720164"),
+            (24u8, "12202903000000000200020000000406000102030405060708090a0b0c0d0e0f104dac82c6a1f1216c5a2df2c484f53f2765b61257962ee866955d488b3cb93c4b3071451631bb0203b8fa8585eb8aec447f3f2a5e28e8df",
+                "866b4a6ea46224c73f5d8a4ffbed8fd96fd5470b65fea79abf04782592bffbd662e46f1444"),
+            (32u8, "12202903000000000200020000000408000102030405060708090a0b0c0d0e0f74cd0c9aabea624880da6074f55936e436601256b4f003220091309734c79ddbe0e83a3a3285c608254810917f38f916bf1fc0d556692c52b7a030d82387894622355b4c0b055124",
+                "7dfb013b35ad31e527d6adfc60134fba1643530a29d750e96396c32b10adc4b0d0e791007a"),
+        ] {
+            let a = Session.caller(Policy { key_bytes: size, keys: .Both }, phrase(), seed_bytes(16+2*size.to_u64()))?
+            defer a.close()
+            provide { Live(a) } {
+                let req = srt.Crypto.exchange(.Request, 0, [])?
+                assert req.material == std.enc.hex_decode_vec(km)?
+                let _ = srt.Crypto.exchange(.Confirm, req.cipher, req.material)?
+                let data = Vec.filled(37, 0x47u8)
+                assert srt.Crypto.seal(0x12345678, mut data)? == 1
+                assert data == std.enc.hex_decode_vec(wire)?
+                assert (try srt.Crypto.seal(0x12345678, mut data)) is .Err(.EncryptionUnsupported)
+            }
+        }
+    }
+}
+
+priv fn caller() -> srt.Session fails { srt.Error } {
+    srt.Session.new(srt.Config { mode: .Caller, socket: 17, initial: 0x7fff_ffdf }, 0)?
+}
+priv fn listener() -> srt.Session fails { srt.Error } {
+    srt.Session.new(srt.Config { mode: .Listener, socket: 25, initial: 12, cookie: 1109 }, 0)?
+}
+priv fn request(mut c: srt.Session, mut l: srt.Session, a: Session, b: Session) -> Vec<u8>
+    needs { Sys } fails { srt.Error }
+{
+    let first = c.next_datagram() ?? fail srt.Error.State
+    provide { Live(b) } { l.input(200, first)? }
+    let reply = l.next_datagram() ?? fail srt.Error.State
+    provide { Live(a) } { c.input(400, reply)? }
+    c.next_datagram() ?? fail srt.Error.State
+}
+
+test "HSv5 rejects wrong passphrases, tampered KMREQ, downgrades and a forged KMRSP" {
+    provide { Sys } {
+        let a = Session.caller(Policy {}, phrase(), seed_bytes(32))?
+        defer a.close()
+        let b = Session.listener(16, phrase())?
+        defer b.close()
+        let wrong = Session.listener(16, Vec.filled(11, 99u8))?
+        defer wrong.close()
+        let c = caller()?
+        let l = listener()?
+        let req = request(mut c, mut l, a, b)?
+        provide { Live(wrong) } {
+            assert (try l.input(600, req)) is .Err(.EncryptionUnsupported)
+        }
+        provide { Live(b) } {
+            let start = req.len() - 56
+            assert std.bytes.load_u32_be(req, start - 4) == 0x0003000e
+            for at in [20u64, start, start+1, start+3, start+7, start+8, start+9, start+10, start+11,
+                start+14, start+15, start+24, start+32, req.len()-1] {
+                let bad = req.clone()
+                bad[at] ^= 1
+                assert (try l.input(600, bad)) is .Err(.EncryptionUnsupported)
+                assert l.state() == .Induction && l.next_datagram().is_none()
+            }
+            assert (try srt.Crypto.exchange(.Respond, 0, [])) is .Err(.EncryptionUnsupported)
+            l.input(600, req)?
+        }
+        let rsp = l.next_datagram() ?? fail srt.Error.State
+        let bad = rsp.clone()
+        // RFC 3394 authenticates wrapped keys; the first half of the salt
+        // isn't a PBKDF input. Confirm must compare the *entire* echoed KM.
+        bad[bad.len()-40] ^= 1
+        provide { Live(a) } {
+            assert (try c.input(800, bad)) is .Err(.EncryptionUnsupported)
+            assert c.state() == .Conclusion
+            c.input(800, rsp)?
+        }
+        provide { Live(b) } {
+            let bytes = Vec.filled(7, 0x47u8)
+            for flag in [0u8, 2, 3] {
+                assert (try srt.Crypto.open(17, flag, mut bytes)) is .Err(.EncryptionUnsupported)
+            }
+        }
+    }
+}
+
+test "passphrase and seed extents, stale leases and fail-closed rollover" {
+    provide { Sys } {
+        let h = 0u64
+        for n in [9u64, 10, 79, 80] {
+            let pass = Vec.filled(n, 0x61u8)
+            let seed = seed_bytes(32)
+            assert Sys.create(true, 16, 1, 1, mut pass.view_of_mut(), mut seed.view_of_mut(), mut h) == (n == 10 || n == 79)
+            assert seed == Vec.filled(32, 0u8) && pass == Vec.filled(n, 0u8)
+            Sys.close(h)
+        }
+        let pass = phrase()
+        let short = seed_bytes(31)
+        assert !Sys.create(true, 16, 1, 1, mut pass.view_of_mut(), mut short.view_of_mut(), mut h)
+        let pass2 = phrase()
+        let equal = Vec.filled(48, 1u8)
+        assert !Sys.create(true, 16, 3, 1, mut pass2.view_of_mut(), mut equal.view_of_mut(), mut h)
+        let old = Session.listener(16, phrase())?
+        let stale = old.handle
+        old.close()
+        let a = Session.caller(Policy { keys: .Odd, period: 1 }, phrase(), seed_bytes(32))?
+        defer a.close()
+        Sys.close(stale)
+        let b = Session.listener(16, phrase())?
+        defer b.close()
+        let c = caller()?
+        let l = listener()?
+        let req = request(mut c, mut l, a, b)?
+        assert req[req.len()-53] == 2
+        provide { Live(b) } { l.input(600, req)? }
+        let rsp = l.next_datagram() ?? fail srt.Error.State
+        provide { Live(a) } {
+            c.input(800, rsp)?
+            c.send(1000, [1, 2, 3])?
+        }
+        let wire = c.next_datagram() ?? fail srt.Error.State
+        assert srt.decode(wire)?.body is .Data(d) && d.key == 2
+        provide { Live(b) } { l.input(1200, wire)? }
+        let update = a.renew(Vec.filled(16, 90u8))?
+        c.key_update(update)?
+        let refresh = c.next_datagram() ?? fail srt.Error.State
+        provide { Live(a) } { assert (try c.send(3000, [4, 5, 6])) is .Err(.EncryptionUnsupported) }
+        assert c.next_datagram().is_none()
+        provide { Live(b) } {
+            let forged = refresh.clone()
+            forged[forged.len()-1] ^= 1
+            assert (try l.input(3200, forged)) is .Err(.EncryptionUnsupported)
+            l.input(3200, refresh)?
+        }
+        let confirmed = l.next_datagram() ?? fail srt.Error.State
+        provide { Live(a) } {
+            c.input(3400, confirmed)?
+            c.send(3500, [4, 5, 6])?
+        }
+        let even = c.next_datagram() ?? fail srt.Error.State
+        assert srt.decode(even)?.body is .Data(d) && d.key == 1
+    }
+}
+
+test "encrypted Caller and Listener, three AES sizes, 10 percent loss, repairs across refresh and sequence wrap" {
+    provide { Sys } {
+        for size in [16u8, 24, 32] {
+            let a = Session.caller(Policy { key_bytes: size, period: 50 }, phrase(), seed_bytes(16+size.to_u64()))?
+            defer a.close()
+            let b = Session.listener(size, phrase())?
+            defer b.close()
+            let c = caller()?
+            let l = listener()?
+            let req = request(mut c, mut l, a, b)?
+            assert std.bytes.load_u16_be(req, 20) == size.to_u16() / 8
+            provide { Live(b) } { l.input(600, req)? }
+            let rsp = l.next_datagram() ?? fail srt.Error.State
+            provide { Live(a) } { c.input(800, rsp)? }
+            assert c.next_event() is .Some(.Connected) && l.next_event() is .Some(.Connected)
+            let plain = Vec.filled(srt.LIVE_PAYLOAD, 0x47u8)
+            let marker = Vec.filled(32, 0x47u8)
+            let expected = plain.clone()
+            let missing: Vec<Vec<u8>> = []
+            let lost = 0u32
+            let received = 0u32
+            let repairs = 0u32
+            let confirmations = 0u32
+            let km: Vec<u8> = []
+            for i in 0u32..240 {
+                let now = 10000u64 + i.to_u64() * 2000
+                if i < 150 {
+                    plain.put_u32_be(1, i)
+                    provide { Live(a) } { c.send(now, plain)? }
+                    let wire = c.next_datagram() ?? fail srt.Error.State
+                    let .Data(d) = srt.decode(wire)?.body else { fail srt.Error.State }
+                    assert d.key == (if i >= 50 && i < 100 { 2u8 } else { 1u8 })
+                    assert d.payload.len() == plain.len() && d.payload != plain
+                    assert std.bytes.find(wire, 16, wire.len(), marker) == wire.len()
+                    if i % 10 == 9 { missing.push(d.payload.clone()); lost += 1 }
+                    else { provide { Live(b) } { l.input(now + 200, wire)? } }
+                }
+                if i == 35 || i == 85 {
+                    km = a.renew(Vec.filled(size.to_u64(), (i + 100).to_u8()))?
+                    assert km[3] == 3 && km.len() == 40 + 2*size.to_u64()
+                    c.key_update(km)?
+                }
+                if i == 39 { c.key_update(km)? }
+                c.tick(now)?
+                l.tick(now + 300)?
+                while l.next_datagram() is .Some(bytes) {
+                    if std.bytes.load_u32_be(bytes, 0) == 0xffff_0004 {
+                        confirmations += 1
+                        if confirmations == 1 { continue }
+                    }
+                    provide { Live(a) } { c.input(now + 500, bytes)? }
+                }
+                while c.next_datagram() is .Some(bytes) {
+                    if bytes[0] < 128 {
+                        let .Data(d) = srt.decode(bytes)?.body else { fail srt.Error.State }
+                        assert d.retransmitted && (d.key == 1 || d.key == 2)
+                        assert std.bytes.find(bytes, 16, bytes.len(), marker) == bytes.len()
+                        let index = srt.distance(0x7fff_ffdf, d.seq)
+                        if index % 10 == 9 {
+                            assert d.payload == missing[(index / 10).to_u64()]
+                            repairs += 1
+                        }
+                    }
+                    provide { Live(b) } { l.input(now + 800, bytes)? }
+                }
+                while l.next_event() is .Some(e) {
+                    let .Message(d) = e else { fail srt.Error.State }
+                    expected.put_u32_be(1, received)
+                    assert d.key == 0 && d.payload == expected
+                    received += 1
+                }
+            }
+            assert confirmations == 3 && lost == 15 && repairs >= lost
+            assert c.stats().retransmitted >= 15 && received == 150 && l.stats().dropped == 0
+        }
+    }
+}

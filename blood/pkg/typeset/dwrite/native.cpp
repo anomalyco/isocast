@@ -1,15 +1,23 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#ifndef _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+#define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+#endif
 #include <windows.h>
 #include <d2d1_3.h>
 #include <dwrite_3.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <math.h>
-#include <new>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
+
+// Tagged placement new avoids pulling MSVC's <new> (STL1000 under Clang 20 + MSVC 14.52).
+struct BloodDwPlace {};
+inline void *operator new(size_t, BloodDwPlace, void *p) noexcept { return p; }
+inline void operator delete(void *, BloodDwPlace, void *) noexcept {}
 
 using Microsoft::WRL::ComPtr;
 using U = uint32_t;
@@ -117,7 +125,7 @@ extern "C" int32_t blood_dw_register_font(uint64_t owner, uint64_t token, const 
     if (!bytes || !name || n < 12 || n > 67108864 || cap > INT_MAX || !cap) return -1;
     void *mem = malloc(sizeof(Font));
     if (!mem) return -1;
-    Font *f = new(mem) Font{};
+    Font *f = new (BloodDwPlace{}, mem) Font{};
     char text[1025];
     int len = f->load(bytes, static_cast<U>(n)) ?
         family_name(f->collection.Get(), 0, text, sizeof(text)) : 0;
@@ -413,7 +421,7 @@ struct Text {
         if (r.width && !sign) {
             void *memory = malloc(sizeof(Emote));
             if (!memory) return false;
-            Emote *object = new(memory) Emote(r);
+            Emote *object = new (BloodDwPlace{}, memory) Emote(r);
             HRESULT hr = layout->SetInlineObject(object, part);
             object->Release();
             return SUCCEEDED(hr);
