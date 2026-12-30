@@ -396,6 +396,21 @@ run_track() {
           export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC"
           export BLOOD_PKG_ALLOW_LOCAL=1
         fi
+        # Upstream pkg/ui uses C23 #embed (Clang 19+ / Apple Clang 17+). When
+        # BLOOD_CC points at an older Homebrew LLVM (e.g. llvm@18 on macos-15
+        # chosen for wasm32), pick a #embed-capable compiler for this track.
+        embed_probe="$SCRATCH/embed-probe.bin"
+        printf 'x' > "$embed_probe"
+        if ! printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "${BLOOD_CC:-clang}" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+          for cand in /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm@21/bin/clang /opt/homebrew/opt/llvm@20/bin/clang /opt/homebrew/opt/llvm@19/bin/clang /usr/bin/clang /Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang; do
+            if [ -x "$cand" ] && printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "$cand" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+              export BLOOD_CC="$cand"
+              export BLOOD_LLVM_BIN="${cand%/*}"
+              echo "isocast-ui: using $BLOOD_CC for C23 #embed"
+              break
+            fi
+          done
+        fi
         if [ -f package.lock ]; then
           "$BLOOD" pkg fetch
         fi

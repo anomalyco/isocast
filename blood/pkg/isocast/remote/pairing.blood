@@ -1,0 +1,135 @@
+/// A locally approved, one-use ticket for one authenticated peer. Time is
+/// caller-supplied monotonic seconds. The caller generates 16 fresh random
+/// bytes, transports them out of band and wipes its copy. No code is logged.
+namespace isocast.remote
+
+pub const MAX_TTL_SECONDS: u64 = 120
+pub const MAX_FAILURES: u32 = 5
+
+@derive(Copy, Eq, std.Show)
+pub enum PairState { Idle, Active, Cancelled, Expired, Locked, Consumed }
+
+/// Linear ownership prevents a live window being cloned to fork its attempt budget.
+pub linear struct Pairing {
+    priv state: PairState = .Idle
+    priv pending: Option<Peer> = .None
+    priv verifier: [u8; 32] = [0; 32]
+    priv last: u64 = 0
+    priv deadline: u64 = 0
+    priv retry_at: u64 = 0
+    priv failures: u32 = 0
+}
+
+impl std.Show for Pairing {
+    fn show(_p: Self, mut out: str) { out.push("Pairing([redacted])") }
+}
+
+pub fn Pairing.new() -> Pairing { Pairing {} }
+pub fn Pairing.state(p: Pairing) -> PairState { p.state }
+
+pub fn Pairing.close(move p: Pairing) { let Pairing { .. } = move p }
+
+priv fn close_window(mut p: Pairing, state: PairState) {
+    p.state = state
+    p.verifier = [0; 32]
+    p.pending = .None
+}
+
+pub fn Pairing.cancel(mut p: Pairing) {
+    if p.state() is .Active { close_window(mut p, .Cancelled) }
+}
+
+/// Time reversal closes the window instead of extending the deadline.
+pub fn Pairing.expire(mut p: Pairing, now: u64) -> PairState {
+    if p.state() is .Active {
+        if now < p.last || now >= p.deadline { close_window(mut p, .Expired) }
+        p.last = now
+    }
+    p.state()
+}
+
+pub fn Pairing.begin(mut p: Pairing, ticket: [u8; 16], pin: Fingerprint, label: str,
+                     role: Role, now: u64, ttl: u64) fails { Error } {
+    if p.expire(now) is .Active { fail .Busy }
+    if ttl == 0 || ttl > MAX_TTL_SECONDS || now > std.u64.MAX - ttl { fail .InvalidTtl }
+    let name = device_label(label)?
+    p.pending = .Some(Peer { pin, label: name, role })
+    p.verifier = std.crypto.sha256(ticket)
+    p.last = now
+    p.deadline = now + ttl
+    p.retry_at = now
+    p.failures = 0
+    p.state = .Active
+}
+
+/// The observed pin comes from the authenticated mTLS session. Compare both
+/// proofs before deciding. A rejected length also spends one attempt.
+pub fn Pairing.consume(mut p: Pairing, observed: Fingerprint, ticket: [u8], now: u64) -> Peer fails { Error } {
+    match p.expire(now) {
+        .Expired => fail Error.Expired
+        .Locked => fail Error.Locked
+        .Active => {}
+        _ => fail Error.Closed
+    }
+    if now < p.retry_at { fail .Backoff }
+    let .Some(peer) = p.pending else { fail .Closed }
+    let same_peer = peer.pin.ct_eq(observed)
+    let valid = ticket.len() == 16 && std.crypto.ct_eq(p.verifier, std.crypto.sha256(ticket))
+    if !valid || !same_peer {
+        p.failures += 1
+        if p.failures == MAX_FAILURES {
+            close_window(mut p, .Locked)
+            fail .Locked
+        }
+        p.retry_at = std.u64.saturating_add(now, 1u64 << (p.failures - 1))
+        fail .Rejected
+    }
+    let result = peer.clone()
+    close_window(mut p, .Consumed)
+    result
+}
+
+test "pairing binds the confirmed key, label and local role and consumes just once" {
+    let pin = Fingerprint.from_bytes([3; 32])
+    let ticket = b"one-time-example"
+    let p = Pairing.new()
+    defer Pairing.close(move p)
+    p.begin(ticket, pin, "  Desk   2 ", .Operator, 0, 120)?
+    assert "$p" == "Pairing([redacted])"
+    assert (try p.begin(ticket, pin, "B", .Admin, 0, 10)) is .Err(.Busy)
+    assert (try p.consume(Fingerprint.from_bytes([4; 32]), ticket, 1)) is .Err(.Rejected)
+    assert (try p.consume(pin, ticket, 1)) is .Err(.Backoff)
+    let peer = p.consume(pin, ticket, 2)?
+    assert peer.pin.ct_eq(pin) && peer.label == "Desk 2" && peer.role == .Operator
+    assert p.state() == .Consumed && (try p.consume(pin, ticket, 2)) is .Err(.Closed)
+}
+
+test "five failures lock the window with bounded exponential backoff" {
+    let pin = Fingerprint.from_bytes([1; 32])
+    let p = Pairing.new()
+    defer Pairing.close(move p)
+    p.begin([7; 16], pin, "Kit", .Viewer, 0, 120)?
+    for t in [0u64, 1u64, 3u64, 7u64] {
+        assert (try p.consume(pin, [6; 16], t)) is .Err(.Rejected)
+        assert (try p.consume(pin, [7; 16], t)) is .Err(.Backoff)
+    }
+    assert (try p.consume(pin, [], 15)) is .Err(.Locked)
+    assert (try p.consume(pin, [7; 16], 100)) is .Err(.Locked)
+}
+
+test "pairing expiry, cancellation, overflow and clock rollback fail closed" {
+    let p = Pairing.new()
+    defer Pairing.close(move p)
+    let pin = Fingerprint.from_bytes([1; 32])
+    for ttl in [0u64, 121u64, std.u64.MAX] {
+        assert (try p.begin([7; 16], pin, "Kit", .Viewer, 0, ttl)) is .Err(.InvalidTtl)
+    }
+    assert (try p.begin([7; 16], pin, "Kit", .Viewer, std.u64.MAX, 1)) is .Err(.InvalidTtl)
+    p.begin([7; 16], pin, "Kit", .Viewer, 10, 1)?
+    assert (try p.consume(pin, [7; 16], 11)) is .Err(.Expired)
+    p.begin([8; 16], pin, "Kit", .Viewer, 12, 5)?
+    assert p.expire(14) == .Active && p.expire(13) == .Expired
+    p.begin([9; 16], pin, "Kit", .Viewer, 15, 5)?
+    p.cancel()
+    assert (try p.consume(pin, [9; 16], 16)) is .Err(.Closed)
+}

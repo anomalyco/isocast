@@ -187,6 +187,9 @@ pub struct Config {
     pub fullscreen: bool = false
     pub always_on_top: bool = false
     pub fps_override: u32 = 0 // 0 = follow canvas (60 max, 30 max for multiview scenes)
+    pub prefs_path: str = ""
+    pub rate_cap: u32 = 60
+    pub keep_running_when_hidden: bool = false
     pub slots: u32 = DEFAULT_SLOTS
     pub width_pt: u32 = 0
     pub height_pt: u32 = 0
@@ -196,8 +199,39 @@ pub struct Config {
     pub exit_version: bool = false
 }
 
+/// Match the desktop preference: only the strings "15" and "30" lower the
+/// ceiling. Missing, unreadable, malformed and "canvas" all follow the canvas.
+priv fn saved_rate(path: str) -> u32 needs { std.sys.Fs } {
+    if path.is_empty() { return 60 }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1048576) ?? return 60
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(bytes.view_of(), opts) ?? return 60
+    let .Some(value) = doc.root().get("projector_rate") else { return 60 }
+    match value.as_str() {
+        .Some("15") => 15
+        .Some("30") => 30
+        _ => 60
+    }
+}
+
+priv fn reload_rate(mut cfg: Config) -> bool needs { std.sys.Fs } {
+    if cfg.fps_override != 0 { return false }
+    let cap = saved_rate(cfg.prefs_path)
+    let changed = cfg.rate_cap != cap
+    cfg.rate_cap = cap
+    changed
+}
+
+priv fn configured_tiles(cfg: Config, session: SessionState, has_status: bool) -> Vec<TilePlan> {
+    let plans = build_tile_plans(session, cfg.spec, cfg.fps_override, has_status)
+    if cfg.fps_override == 0 && cfg.rate_cap < 60 {
+        for tile in mut plans { tile.fps = std.num.min(tile.fps, cfg.rate_cap) }
+    }
+    plans
+}
+
 pub fn usage_text() -> str {
-    "Usage: isocast-projector [options]\n  --target, --projector SPEC   program | preview | scene:<id> | source:<id> | multiview[:top-8|3x3|2x2]\n  --multiview [LAYOUT]         Open multiview (top-8, 3x3, or 2x2; default top-8)\n  --layout LAYOUT              Multiview layout: top-8 | 3x3 | 2x2\n  --fullscreen [DISPLAY]       Start fullscreen (optional: main, UUID, display-<id>, name, or index)\n  --display DISPLAY            Place window on DISPLAY\n  --size WxH                   Initial content size in points (e.g. 1280x720)\n  --title TEXT                 Override window title\n  --always-on-top              Float above normal windows\n  --fps N                      Cap frame rate (1..60; default follows canvas)\n  --slots N                    Shared IOSurface ring slots (2..8; default 6)\n  --color-space srgb|p3        Default color space tag for untagged surfaces (default srgb)\n  --socket PATH                isocastd Unix socket (default: ISOCAST_SOCKET or ~/Library/Application Support/Isocast/isocastd.sock)\n  --engine local               Accepted for isocast-rune compatibility (local only)\n  --stats                      Emit JSONL diagnostics on stderr (ready, first_frame, ring, SIGUSR1, exit)\n  -h, --help                   Show this help\n  -V, --version                Show version\n"
+    "Usage: isocast-projector [options]\n  --target, --projector SPEC   program | preview | scene:<id> | source:<id> | multiview[:top-8|3x3|2x2]\n  --multiview [LAYOUT]         Open multiview (top-8, 3x3, or 2x2; default top-8)\n  --layout LAYOUT              Multiview layout: top-8 | 3x3 | 2x2\n  --fullscreen [DISPLAY]       Start fullscreen (optional: main, UUID, display-<id>, name, or index)\n  --display DISPLAY            Place window on DISPLAY\n  --size WxH                   Initial content size in points (e.g. 1280x720)\n  --title TEXT                 Override window title\n  --always-on-top              Float above normal windows\n  --fps N                      Override the projector frame rate (1..60; default: saved rate or canvas)\n  --keep-running-when-hidden   Keep presenting while hidden, minimized, or occluded\n  --slots N                    Shared IOSurface ring slots (2..8; default 6)\n  --color-space srgb|p3        Default color space tag for untagged surfaces (default srgb)\n  --socket PATH                isocastd Unix socket (default: ISOCAST_SOCKET or ~/Library/Application Support/Isocast/isocastd.sock)\n  --engine local               Accepted for isocast-rune compatibility (local only)\n  --stats                      Emit JSONL diagnostics on stderr (ready, first_frame, ring, SIGUSR1, exit)\n  -h, --help                   Show this help\n  -V, --version                Show version\n"
 }
 
 priv fn parse_size(s: str) -> Result<(u32, u32), str> {
@@ -274,6 +308,9 @@ pub fn parse_args(args: [str], env_socket: str, env_home: str, env_owner: str, e
             i += 2
         } else if a == "--always-on-top" {
             cfg.always_on_top = true
+            i += 1
+        } else if a == "--keep-running-when-hidden" {
+            cfg.keep_running_when_hidden = true
             i += 1
         } else if a == "--fps" {
             let v = need_val(args, i, a)?
@@ -370,4 +407,37 @@ test "config parses targets and flags" {
 
     let bad: Vec<str> = ["--engine", "remote-box"]
     assert parse_args(bad, "/tmp/s", "", "", false).is_err()
+}
+
+test "saved projector rate caps each tile, reloads and yields to explicit fps" {
+    provide { std.sys.MemFs } {
+        let path = "/isocast-ui.json"
+        let cfg = Config { prefs_path: path.clone() }
+        let s = SessionState { canvas_fps: 24, scenes: [NamedItem { id: "one" }] }
+        assert !reload_rate(mut cfg)
+        std.sys.write_text(path, r#"{"preview_rate":"15","projector_rate":"30"}"#)?
+        assert reload_rate(mut cfg) && !reload_rate(mut cfg)
+        assert configured_tiles(cfg, s, true)[0].fps == 24
+        s.canvas_fps = 120
+        assert configured_tiles(cfg, s, true)[0].fps == 30
+        cfg.spec.view = .Multiview
+        std.sys.write_text(path, r#"{"projector_rate":"15"}"#)?
+        assert reload_rate(mut cfg)
+        let plans = configured_tiles(cfg, s, true)
+        assert plans[1].fps == 15 && plans[2].fps == 15
+        for text in [r#"{"projector_rate":"canvas"}"#, r#"{"projector_rate":15}"#,
+                     r#"{"projector_rate":"60"}"#, r#"{"preview_rate":"30"}"#, "[]", "{"] {
+            std.sys.write_text(path, text)?
+            assert saved_rate(path) == 60
+        }
+        assert reload_rate(mut cfg)
+        let normal = configured_tiles(cfg, s, true)
+        assert normal[1].fps == 60 && normal[2].fps == 30
+        let .Ok(cli) = parse_args(["--fps", "47", "--keep-running-when-hidden"], "/s", "", "", false) else { assert false; return }
+        std.sys.write_text(path, r#"{"projector_rate":"15"}"#)?
+        cli.prefs_path = path
+        assert !reload_rate(mut cli) && cli.keep_running_when_hidden
+        assert configured_tiles(cli, s, true)[0].fps == 47
+        for bad in ["0", "61", "15.5", "-1"] { assert parse_args(["--fps", bad.clone()], "/s", "", "", false).is_err() }
+    }
 }

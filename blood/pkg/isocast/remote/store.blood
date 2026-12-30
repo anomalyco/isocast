@@ -1,0 +1,217 @@
+/// Only the local owner mutates trust. Keep one Pairing alongside this store;
+/// serialize mutations and persist a successful pairing before admitting RPCs.
+namespace isocast.remote
+
+pub const MAX_PEERS: u64 = 64
+pub const MAX_STORE_BYTES: u64 = 65536
+
+pub struct TrustStore {
+    priv peers: Vec<Peer> = []
+    priv enabled: bool = false
+    priv bind: str = "127.0.0.1"
+    priv allow_lan: bool = false
+}
+
+pub fn TrustStore.new() -> TrustStore { TrustStore {} }
+pub fn TrustStore.is_enabled(s: TrustStore) -> bool { s.enabled }
+pub fn TrustStore.bind_address(s: TrustStore) -> str { s.bind.clone() }
+pub fn TrustStore.list(s: TrustStore) -> [Peer] { s.peers.view_of() }
+
+/// Accept numeric addresses only. A wildcard requires an explicit LAN opt-in;
+/// the transport must separately filter incoming client addresses.
+priv fn ipv4_allowed(b: [u8; 4], allow_lan: bool) -> bool {
+    if b[0] == 127 { return true }
+    allow_lan && (b == [0; 4] || b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+                  (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                  (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127))
+}
+
+priv fn ipv6_allowed(b: [u8; 16], allow_lan: bool) -> bool {
+    let prefix_zero = true
+    for i in 0..10 { if b[i] != 0 { prefix_zero = false } }
+    if prefix_zero && b[10] == 255 && b[11] == 255 {
+        return ipv4_allowed([b[12], b[13], b[14], b[15]], allow_lan)
+    }
+    if b == std.sys.Ipv6Addr.LOCALHOST.octets() { return true }
+    allow_lan && (b == [0; 16] || (b[0] & 254) == 252 || (b[0] == 254 && (b[1] & 192) == 128))
+}
+
+pub fn TrustStore.enable(mut s: TrustStore, address: str, allow_lan: bool) fails { Error } {
+    if address.is_empty() || address.len() > 45 { fail .InvalidBind }
+    let ip = std.sys.IpAddr.parse(address) ?? fail Error.InvalidBind
+    let allowed = match ip {
+        .V4(v) => ipv4_allowed(v.octets(), allow_lan)
+        .V6(v) => ipv6_allowed(v.octets(), allow_lan)
+    }
+    if !allowed {
+        if !allow_lan { fail .LanDisabled }
+        fail .InvalidBind
+    }
+    s.bind = ip.text()
+    s.allow_lan = allow_lan
+    s.enabled = true
+}
+
+/// The transport closes all current connections when disabling a listener.
+pub fn TrustStore.disable(mut s: TrustStore, mut pairing: Pairing) {
+    pairing.cancel()
+    s.enabled = false
+    s.bind = "127.0.0.1"
+    s.allow_lan = false
+}
+
+priv fn peer_index(s: TrustStore, pin: Fingerprint) -> Option<u64> {
+    for i in 0..s.peers.len() {
+        if s.peers[i].pin.ct_eq(pin) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TrustStore.get(s: TrustStore, pin: Fingerprint) -> Option<Peer> {
+    let i = peer_index(s, pin)?
+    .Some(s.peers[i].clone())
+}
+
+pub fn TrustStore.add(mut s: TrustStore, pin: Fingerprint, label: str, role: Role) fails { Error } {
+    if peer_index(s, pin) is .Some(_) { fail .Duplicate }
+    if s.peers.len() >= MAX_PEERS { fail .Full }
+    s.peers.push(Peer { pin, label: device_label(label)?, role })
+}
+
+/// Even a duplicate or full directory consumes a valid ticket.
+pub fn TrustStore.pair(mut s: TrustStore, mut p: Pairing, observed: Fingerprint,
+                       ticket: [u8], now: u64) fails { Error } {
+    if !s.enabled { p.cancel(); fail .Disabled }
+    let peer = p.consume(observed, ticket, now)?
+    s.add(peer.pin, peer.label, peer.role)?
+}
+
+pub fn TrustStore.revoke(mut s: TrustStore, pin: Fingerprint) -> bool {
+    let .Some(i) = peer_index(s, pin) else { return false }
+    s.peers.try_remove(i) is .Some(_)
+}
+
+pub fn TrustStore.rename(mut s: TrustStore, pin: Fingerprint, label: str) fails { Error } {
+    let .Some(i) = peer_index(s, pin) else { fail .UnknownPeer }
+    s.peers[i].label = device_label(label)?
+}
+
+pub fn TrustStore.set_role(mut s: TrustStore, pin: Fingerprint, role: Role) fails { Error } {
+    let .Some(i) = peer_index(s, pin) else { fail .UnknownPeer }
+    s.peers[i].role = role
+}
+
+pub fn TrustStore.to_json(s: TrustStore) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema"); w.u64(1)
+    w.key("enabled"); w.bool(s.enabled)
+    w.key("bind"); w.str(s.bind)
+    w.key("allow_lan"); w.bool(s.allow_lan)
+    w.key("peers"); w.begin_array()
+    for peer in s.peers {
+        w.begin_object()
+        w.key("pin"); w.str(peer.pin.format())
+        w.key("label"); w.str(peer.label)
+        w.key("role"); w.str(peer.role.name())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn string_field(n: std.json.DocNode, key: str) -> str fails { Error } {
+    let .Some(field) = n.get(key) else { fail .InvalidJson }
+    let .Some(value) = field.as_str() else { fail .InvalidJson }
+    value
+}
+
+priv fn bool_field(n: std.json.DocNode, key: str) -> bool fails { Error } {
+    let .Some(field) = n.get(key) else { fail .InvalidJson }
+    let .Some(value) = field.as_bool() else { fail .InvalidJson }
+    value
+}
+
+/// Exact field counts plus mandatory fields reject duplicate keys (including
+/// escaped equivalents) and unknown fields. No partial result escapes on error.
+pub fn TrustStore.from_json(text: str) -> TrustStore fails { Error } {
+    if text.len() > MAX_STORE_BYTES { fail .TooLarge }
+    let options = std.json.ParseOptions { max_depth: 4, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(text, options) ?? fail Error.InvalidJson
+    let root = doc.root()
+    if !root.is_object() || root.len() != 5 { fail .InvalidJson }
+    let .Some(schema) = root.get("schema") else { fail .InvalidJson }
+    if schema.as_u64() != .Some(1) { fail .InvalidJson }
+    let enabled = bool_field(root, "enabled")?
+    let allow_lan = bool_field(root, "allow_lan")?
+    let bind = string_field(root, "bind")?
+    let s = TrustStore.new()
+    if enabled { s.enable(bind, allow_lan)? }
+    else if allow_lan || bind != s.bind { fail .InvalidBind }
+    let .Some(peers) = root.get("peers") else { fail .InvalidJson }
+    if !peers.is_array() { fail .InvalidJson }
+    if peers.len() > MAX_PEERS { fail .Full }
+    let it = peers.elems()
+    while it.next(peers) is .Some(node) {
+        if !node.is_object() || node.len() != 3 { fail .InvalidJson }
+        let pin = Fingerprint.parse(string_field(node, "pin")?)?
+        let role = Role.parse(string_field(node, "role")?)?
+        s.add(pin, string_field(node, "label")?, role)?
+    }
+    s
+}
+
+test "listen is opt-in and the address policy also applies on restore" {
+    let s = TrustStore.new()
+    assert !s.is_enabled()
+    s.enable("::1", false)?
+    assert s.bind_address() == "::1"
+    for host in ["0.0.0.0", "::", "0:0:0:0:0:0:0:0", "192.168.0.1", "100.64.0.1", "fd01::1", "fe80::1"] {
+        assert (try s.enable(host, false)) is .Err(.LanDisabled)
+        s.enable(host, true)?
+        assert TrustStore.from_json(s.to_json())?.is_enabled()
+    }
+    let before = s.to_json()
+    for host in ["", "localhost", "0", "127.0.0.1:443", "127.0.0.1\x00", "8.8.8.8", "2001:db8::1"] {
+        assert (try s.enable(host, true)) is .Err(.InvalidBind)
+    }
+    assert s.to_json() == before
+    assert (try TrustStore.from_json(r#"{"schema":1,"enabled":true,"bind":"::","allow_lan":false,"peers":[]}"#)) is .Err(.LanDisabled)
+}
+
+test "bounded peer directory updates by pin and round trips at capacity" {
+    let s = TrustStore.new()
+    let first = Fingerprint.from_bytes([0; 32])
+    for i in 0..MAX_PEERS {
+        s.add(Fingerprint.from_bytes([i.to_u8(); 32]), std.text.repeat("é", 48), .Viewer)?
+    }
+    assert s.list().len() == MAX_PEERS
+    assert (try s.add(first, "other", .Admin)) is .Err(.Duplicate)
+    assert (try s.add(Fingerprint.from_bytes([99; 32]), "peer", .Admin)) is .Err(.Full)
+    s.rename(first, "Desk \"B\"")?
+    s.set_role(first, .Operator)?
+    let text = s.to_json()
+    let copy = TrustStore.from_json(text)?
+    assert copy.to_json() == text && copy.list().len() == 64
+    let .Some(peer) = copy.get(first) else { assert false; return }
+    assert peer.label == "Desk \"B\"" && peer.role == .Operator
+    assert copy.revoke(first) && !copy.revoke(first)
+    assert (try copy.rename(first, "D")) is .Err(.UnknownPeer)
+    assert (try copy.set_role(first, .Admin)) is .Err(.UnknownPeer)
+    copy.add(first, "back", .Viewer)?
+    assert copy.list()[63].pin.ct_eq(first)
+}
+
+test "persistence rejects ambiguous keys, duplicate pins, unknown roles and trailing input" {
+    let pin = Fingerprint.from_bytes([2; 32]).hex()
+    let peer = "{\"pin\":\"$pin\",\"label\":\"X\",\"role\":\"viewer\"}"
+    let head = r#"{"schema":1,"enabled":true,"bind":"127.0.0.1","allow_lan":false,"peers":["#
+    assert (try TrustStore.from_json("$head$peer,$peer]}")) is .Err(.Duplicate)
+    assert (try TrustStore.from_json("$head$peer]} []")) is .Err(.InvalidJson)
+    let invalid = "{\"pin\":\"$pin\",\"label\":\"X\",\"role\":\"owner\"}"
+    let repeated = "{\"pin\":\"$pin\",\"label\":\"X\",\"role\":\"viewer\",\"\\u0072ole\":\"admin\"}"
+    assert (try TrustStore.from_json("$head$invalid]}")) is .Err(.InvalidRole)
+    assert (try TrustStore.from_json("$head$repeated]}")) is .Err(.InvalidJson)
+    assert (try TrustStore.from_json(std.text.repeat(" ", MAX_STORE_BYTES + 1))) is .Err(.TooLarge)
+}
