@@ -1,0 +1,163 @@
+namespace audiograph
+
+@derive(Copy)
+pub struct Meter {
+    pub peak_l: f32, pub peak_r: f32, pub rms_l: f32, pub rms_r: f32,
+    pub true_peak_l: f32, pub true_peak_r: f32, pub momentary: f32, pub short_term: f32,
+    pub reduction_db: f32, pub clips: u64,
+}
+
+/// Active rows are inputs followed by buses. Loudness is in LUFS, with a
+/// -120 floor. Reduction is positive dB; clips counts frames since reset.
+pub struct MeterSnapshot {
+    pub epoch: u64, pub sequence: u64, priv inputs: u64, priv buses: u64, priv rows: Vec<Meter>,
+}
+
+pub fn MeterSnapshot.inputs(m: MeterSnapshot) -> u64 { m.inputs }
+pub fn MeterSnapshot.buses(m: MeterSnapshot) -> u64 { m.buses }
+pub fn MeterSnapshot.meters(m: MeterSnapshot) -> [Meter] { m.rows[0..(m.inputs+m.buses)] }
+
+priv fn silence_meter() -> Meter {
+    Meter { peak_l: 0.0, peak_r: 0.0, rms_l: 0.0, rms_r: 0.0, true_peak_l: 0.0, true_peak_r: 0.0,
+            momentary: -120.0, short_term: -120.0, reduction_db: 0.0, clips: 0 }
+}
+
+@derive(Copy)
+priv struct Channel { shelf: Memory, high: Memory, a: f32, b: f32, c: f32 }
+priv struct Window { channels: [Channel; 2], moment: f64, short: f64, at: u64, clips: u64 }
+
+priv fn window() -> Window {
+    let ch = Channel { shelf: zero_memory(), high: zero_memory(), a: 0.0, b: 0.0, c: 0.0 }
+    Window { channels: [ch; 2], moment: 0.0, short: 0.0, at: 0, clips: 0 }
+}
+
+// ITU-R BS.1770-4, 48 kHz pre-filter and RLB high pass.
+priv const SHELF: Coeff = Coeff { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285,
+                                   a1: -1.69065929318241, a2: 0.73248077421585 }
+priv const RLB: Coeff = Coeff { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 }
+
+@inline
+priv fn intersample(mut z: Channel, d: f32) -> f32 {
+    // Four-phase cubic FIR approximation, including the preceding quantum's tail.
+    let a = z.a
+    let b = z.b
+    let c = z.c
+    let p = (-9.0f32*a + 111.0f32*b + 29.0f32*c - 3.0f32*d)/128.0
+    let q = (-a + 9.0f32*b + 9.0f32*c - d)/16.0
+    let r = (-3.0f32*a + 29.0f32*b + 111.0f32*c - 9.0f32*d)/128.0
+    z.a = b; z.b = c; z.c = d
+    std.num.max(std.num.max(p.abs(), q.abs()), std.num.max(r.abs(), d.abs()))
+}
+
+priv fn loudness(energy: f64) -> f32 {
+    if energy <= 1e-12 { -120.0 } else { std.num.max(-120.0, -0.691 + 10.0*std.f64.log10(energy)).to_f32() }
+}
+
+priv fn measure(mut w: Window, mut history: [f64], i: u64, b: Block, reduction: f32) -> Meter {
+    let peak: [f32; 2] = [0.0; 2]
+    let rms: [f32; 2] = [0.0; 2]
+    let tp: [f32; 2] = [0.0; 2]
+    let energy = 0.0f64
+    for ch in 0u64..2 {
+        let z = w.channels[ch]
+        for j in 0u64..128 {
+            let x = b.samples[ch*128+j]
+            peak[ch] = std.num.max(peak[ch], x.abs())
+            rms[ch] += x*x
+            tp[ch] = std.num.max(tp[ch], intersample(mut z, x))
+            let high = section(mut z.shelf, SHELF, x)
+            let k = section(mut z.high, RLB, high).to_f64()
+            energy += k*k
+            if ch == 0 && (x.abs() >= 1.0 || b.samples[j+128].abs() >= 1.0) && w.clips < std.u64.MAX { w.clips += 1 }
+        }
+        w.channels[ch] = z
+    }
+    // 400 ms and 3 s are exactly 150 and 1125 Q. Silence pads warm-up.
+    let base = i*1125
+    w.moment += energy - history[base+(w.at+975)%1125]
+    w.short += energy - history[base+w.at]
+    history[base+w.at] = energy
+    w.at = (w.at+1)%1125
+    Meter { peak_l: peak[0], peak_r: peak[1], rms_l: (rms[0]/128.0).sqrt(), rms_r: (rms[1]/128.0).sqrt(),
+            true_peak_l: tp[0], true_peak_r: tp[1], momentary: loudness(w.moment/19200.0),
+            short_term: loudness(w.short/144000.0), reduction_db: reduction, clips: w.clips }
+}
+
+/// Little-endian payload inside a caller-owned seqlock. 32-byte header, 44
+/// bytes per row (192 rows fit in 8.5 KiB). Publish only after success.
+pub fn encode_shm_frame(m: MeterSnapshot, mut dst: [u8]) -> u64 fails { Error } {
+    let count = m.inputs + m.buses
+    let size = 32+count*44
+    if dst.len() < size || count > m.rows.len() { fail .Capacity }
+    std.bytes.store_u32_le_slice(mut dst, 0, 0x314d4741)
+    std.bytes.store_u32_le_slice(mut dst, 4, size.to_u32())
+    std.bytes.store_u64_le_slice(mut dst, 8, m.epoch)
+    std.bytes.store_u64_le_slice(mut dst, 16, m.sequence)
+    std.bytes.store_u32_le_slice(mut dst, 24, m.inputs.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, 28, m.buses.to_u32())
+    for i in 0..count {
+        let row = m.rows[i]
+        let v: [f32; 9] = [row.peak_l, row.peak_r, row.rms_l, row.rms_r, row.true_peak_l, row.true_peak_r,
+                           row.momentary, row.short_term, row.reduction_db]
+        for j in 0u64..9 { std.bytes.store_u32_le_slice(mut dst, 32+i*44+j*4, v[j].to_bits()) }
+        std.bytes.store_u64_le_slice(mut dst, 68+i*44, row.clips)
+    }
+    size
+}
+
+/// Decode a stable copy, after checking the enclosing seqlock.
+pub fn decode_shm_frame(src: [u8]) -> MeterSnapshot fails { Error } {
+    if src.len() < 32 || std.bytes.load_u32_le(src, 0) != 0x314d4741 { fail .InvalidBlock }
+    let inputs = std.bytes.load_u32_le(src, 24).to_u64()
+    let buses = std.bytes.load_u32_le(src, 28).to_u64()
+    let size = 32+(inputs+buses)*44
+    if inputs > 65535 || buses > 65535 || size > src.len() || size != std.bytes.load_u32_le(src, 4).to_u64() {
+        fail .InvalidBlock
+    }
+    let rows = Vec.with_capacity<Meter>(inputs+buses)
+    for i in 0..(inputs+buses) {
+        let v: [f32; 9] = [0.0; 9]
+        for j in 0u64..9 {
+            v[j] = std.f32.from_bits(std.bytes.load_u32_le(src, 32+i*44+j*4))
+            if !v[j].is_finite() { fail .InvalidBlock }
+        }
+        rows.push(Meter { peak_l: v[0], peak_r: v[1], rms_l: v[2], rms_r: v[3], true_peak_l: v[4],
+                          true_peak_r: v[5], momentary: v[6], short_term: v[7], reduction_db: v[8],
+                          clips: std.bytes.load_u64_le(src, 68+i*44) })
+    }
+    MeterSnapshot { epoch: std.bytes.load_u64_le(src, 8), sequence: std.bytes.load_u64_le(src, 16), inputs, buses, rows }
+}
+
+test "K-weighted loudness, mono-left detection and seqlock payload round-trip" {
+    let s = simple()
+    s.inputs[0] = Input.new(48000, true)
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let b = Block.silence()
+    for q in 0u64..1200 {
+        for j in 0u64..128 { b.samples[j] = (0.125*tone(q*128+j, 48000.0)).to_f32() }
+        e.push_input(0, 0, (q*128).to_f64(), b.samples)?
+        e.process(0, 0)
+    }
+    let wire: [u8; 8704] = [0; 8704]
+    let before = std.perf.heap_allocs()
+    let size = encode_shm_frame(e.snapshot(), mut wire)?
+    assert std.perf.heap_allocs() == before && size == 120
+    let m = decode_shm_frame(wire)?
+    assert m.sequence == 1200 && m.inputs == 1 && m.buses == 1 && m.epoch == 0
+    for r in m.meters() {
+        assert r.peak_l == 0.1 && r.peak_r == 0.0 && r.rms_r == 0.0
+        assert r.rms_l > 0.065 && r.rms_l < 0.075 && r.true_peak_l >= r.peak_l
+        assert (r.momentary+23.0).abs() < 0.1 && (r.short_term+23.0).abs() < 0.1
+        assert r.true_peak_r == 0.0 && r.clips == 0 && r.reduction_db == 0.0
+    }
+    assert (try decode_shm_frame(wire[0..119])) is .Err(.InvalidBlock)
+    wire[0] = 0
+    assert (try decode_shm_frame(wire)) is .Err(.InvalidBlock)
+    for j in 0u64..128 { b.samples[j] = if j%4 < 2 { 1.0f32 } else { -1.0f32 } }
+    e.push_input(0, 0, 153600.0, b.samples)?
+    e.process(0, 0)
+    let _ = encode_shm_frame(e.snapshot(), mut wire)?
+    let decoded = decode_shm_frame(wire)?
+    assert decoded.rows[0].clips == 128 && decoded.rows[0].true_peak_l > 1.0
+}

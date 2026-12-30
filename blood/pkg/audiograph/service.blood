@@ -1,0 +1,143 @@
+namespace audiograph
+
+pub struct Device {
+    pub uid: str, pub name: str, pub input: bool, pub channels: u32, pub sample_rate: u32,
+    pub is_default: bool, pub transport: u32, pub is_bluetooth_hfp: bool,
+}
+
+/// Empty UID follows the direction's default at open time.
+pub struct Open { pub uid: str, pub first_channel: u32, pub stereo: bool }
+pub fn Open.default() -> Open { Open { uid: "", first_channel: 0, stereo: true } }
+
+@derive(Copy)
+pub struct Stats { pub xruns: u64, pub frames: u64, pub sample_rate: u32, pub is_bluetooth_hfp: bool }
+pub struct TimedBlock { pub pts: i64, pub audio: Block }
+
+@derive(std.Eq, Copy)
+pub struct Stream.Issuer { priv id: u64 }
+
+pub fn Stream.Issuer.next() -> Stream.Issuer {
+    let id = std.sync.next_unique_id()
+    Stream.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn Stream.Issuer.id(i: Stream.Issuer) -> u64 { i.id }
+
+pub linear struct Stream {
+    priv issuer: u64, priv handle: u64, priv input: bool, priv position: u64,
+}
+
+pub fn Stream.mint(issuer: Stream.Issuer, handle: u64, input: bool) -> Stream {
+    Stream { issuer: issuer.id, handle, input, position: 0 }
+}
+
+pub fn Stream.parts(s: Stream, issuer: Stream.Issuer) -> Option<u64> {
+    if s.issuer == issuer.id && s.issuer != 0 { .Some(s.handle) } else { .None }
+}
+
+pub fn Stream.into_parts(move s: Stream, issuer: Stream.Issuer) -> Result<u64, Stream> {
+    if s.issuer != 0 && s.issuer == issuer.id {
+        let Stream { handle, .. } = move s
+        .Ok(handle)
+    } else { .Err(move s) }
+}
+
+pub fn Stream.abandon(move s: Stream) { let Stream { .. } = move s }
+
+/// Q128 at device rate. read_block and write_block report WouldBlock rather
+/// than waiting. Timestamps are absolute media ticks at the first sample.
+pub service AudioIo {
+    fn list_devices() -> Vec<Device> fails { Error }
+    fn open_input(config: Open) -> Stream fails { Error }
+    fn open_output(config: Open) -> Stream fails { Error }
+    fn read_block(mut s: Stream) -> TimedBlock fails { Error }
+    fn write_block(mut s: Stream, b: Block) fails { Error }
+    fn stats(s: Stream) -> Stats fails { Error }
+    fn close(move s: Stream)
+}
+
+pub layer AudioIo.Disabled: AudioIo {
+    fn list_devices() -> Vec<Device> fails { Error } { fail .Disabled }
+    fn open_input(_config: Open) -> Stream fails { Error } { fail .Disabled }
+    fn open_output(_config: Open) -> Stream fails { Error } { fail .Disabled }
+    fn read_block(mut _s: Stream) -> TimedBlock fails { Error } { fail .Disabled }
+    fn write_block(mut _s: Stream, _b: Block) fails { Error } { fail .Disabled }
+    fn stats(_s: Stream) -> Stats fails { Error } { fail .Disabled }
+    fn close(move s: Stream) { s.abandon() }
+}
+
+@derive(Copy)
+pub struct Tone { pub hz: f64, pub amplitude: f32, pub beep_frames: u32 }
+
+/// A 10 ms burst on every integer second. Set beep_frames to 48000 for a steady tone.
+pub fn Tone.beep() -> Tone { Tone { hz: 1000.0, amplitude: 0.5, beep_frames: 480 } }
+
+priv fn simulated(input: bool) -> Device {
+    Device { uid: "tone", name: "Tone", input, channels: 2, sample_rate: SAMPLE_RATE, is_default: true,
+             transport: 0, is_bluetooth_hfp: false }
+}
+
+priv fn open_sim(issuer: Stream.Issuer, input: bool, config: Open, tone: Tone) -> Stream fails { Error } {
+    if (config.uid != "" && config.uid != "tone") || config.first_channel >= 2 ||
+       (config.first_channel > 0 && config.stereo) || !(tone.hz >= 0.0 && tone.hz <= 24000.0) ||
+       !valid(tone.amplitude, 0.0, 64.0) || tone.beep_frames > SAMPLE_RATE { fail .InvalidConfig }
+    Stream.mint(issuer, std.sync.next_unique_id(), input)
+}
+
+pub layer AudioIo.Sim(tone: Tone): AudioIo {
+    let issuer: Stream.Issuer = Stream.Issuer.next()
+
+    fn list_devices() -> Vec<Device> { [simulated(true), simulated(false)] }
+    fn open_input(config: Open) -> Stream fails { Error } { open_sim(issuer, true, config, tone)? }
+    fn open_output(config: Open) -> Stream fails { Error } { open_sim(issuer, false, config, tone)? }
+    fn read_block(mut s: Stream) -> TimedBlock fails { Error } {
+        if s.parts(issuer).is_none() || !s.input { fail .Stale }
+        if s.position > std.i64.MAX.to_u64()/2940 { fail .Capacity }
+        let pts = (s.position*2940).to_i64()
+        let audio = Block.silence()
+        for j in 0u64..128 {
+            let sample = (s.position+j)%48000
+            if sample < tone.beep_frames.to_u64() {
+                let phase = if tone.beep_frames == SAMPLE_RATE { s.position+j } else { sample }
+                let x = tone.amplitude*std.f64.sin(2.0*std.f64.PI*tone.hz*phase.to_f64()/48000.0).to_f32()
+                audio.samples[j] = x
+                audio.samples[j+128] = x
+            }
+        }
+        s.position += QUANTUM
+        TimedBlock { pts, audio }
+    }
+    fn write_block(mut s: Stream, _b: Block) fails { Error } {
+        if s.parts(issuer).is_none() || s.input { fail .Stale }
+        if s.position > std.u64.MAX-QUANTUM { fail .Capacity }
+        s.position += QUANTUM
+    }
+    fn stats(s: Stream) -> Stats fails { Error } {
+        if s.parts(issuer).is_none() { fail .Stale }
+        Stats { xruns: 0, frames: s.position, sample_rate: SAMPLE_RATE, is_bluetooth_hfp: false }
+    }
+    fn close(move s: Stream) { s.abandon() }
+}
+
+test "issuer checked simulation places one beep at each second" {
+    provide { AudioIo.Disabled } { assert (try AudioIo.list_devices()) is .Err(.Disabled) }
+    provide { AudioIo.Sim(Tone.beep()) } {
+        let input = AudioIo.open_input(Open.default())?
+        defer AudioIo.close(move input)
+        let output = AudioIo.open_output(Open.default())?
+        defer AudioIo.close(move output)
+        let other = Stream.mint(Stream.Issuer.next(), 1, true)
+        let bad = try AudioIo.read_block(mut other)
+        other.abandon()
+        assert bad is .Err(.Stale)
+        for q in 0u64..376 {
+            let b = AudioIo.read_block(mut input)?
+            assert b.pts == (q*128*2940).to_i64()
+            if q == 0 || q == 375 { assert b.audio.samples[12] == 0.5 }
+            if q >= 4 && q < 375 { assert b.audio.samples[12] == 0.0 }
+            AudioIo.write_block(mut output, b.audio)?
+        }
+        assert AudioIo.stats(output)?.frames == 376*128
+        assert AudioIo.stats(input)?.xruns == 0
+    }
+}

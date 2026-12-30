@@ -206,7 +206,28 @@ carries no Isocast-specific coupling.
 | `secrets` | `[]` | Redacted, zeroizing `Secret` wrapper and pluggable `Secrets` service (`Disabled`/`Memory`) |
 | `chat`, `chat.{twitch,youtube,kick}` | `[]` | Sanitized normalized chat/event `Hub` (multi-consumer cursors, dedup, moderation purge incl. quotes/pins, JSON/SSE) + sans-I/O Twitch IRCv3/EventSub, YouTube Live Chat, and Kick Pusher adapters |
 | `platform`, `platform.{twitch,youtube}` | `[]` | Pluggable account/stream-sync service, OAuth 2.0 PKCE S256 & device-code helpers, `rank_ingests`, and sans-I/O Twitch Helix & YouTube Data API v3 Live adapters |
+| `frame.iosurface` / `frame.dmabuf` | `[]` | Shared zero-copy `(bank, slot, gen)` surface registries for macOS (`IOSurface`/`CVPixelBuffer`) and Linux (DMA-BUF + `memfd` fallback) |
+| `compositor`, `compositor.metal` | `[]` / `[.Fs]` | Resolution-independent scene planner (demand sizing, passthrough, occlusion culling, `KeyAlpha`, multi-scale output pyramid) + render-only Metal 3 executor (zero `MTLComputeCommandEncoder`, `MTLBinaryArchive`) |
+| `codec.vt`, `codec.audiotoolbox` | `[]` | macOS VideoToolbox (H.264, HEVC Main/Main10, ProRes, zero-copy `frame.iosurface`) and AudioToolbox AAC-LC (with priming info) |
+| `codec.nvenc` | `[]` | Linux NVENC 13.0 (runtime `dlopen`, H.264/HEVC/Main10, `GpuLoadHint.Constrained`, MIT `nvEncodeAPI.h`, Vulkan `OPAQUE_FD` + `memfd`) |
+| `audiograph`, `audiograph.coreaudio` | `[]` / `[.Scheduler]` | Zero-alloc 128-frame planar SIMD RT audio DAG (256-phase ASRC, EQ/gate/comp/sidechain/limiter, `ExternalInsert`, full-DAG PDC, BS.1770-4 + SHM meters, `Framer`) + CoreAudio leaf |
+| `capture.sck`, `capture.avf` | `[]` | macOS ScreenCaptureKit (bounded borrow + spill, `hidden_apps`) and AVFoundation camera leaves |
+| `display.calayer` | `[]` | Zero-Metal macOS `CALayer` `IOSurface` presenter (`420v`/`x420`/`BGRA`, `OcclusionPolicy`, `Blackout`/`Clear`/`Freeze`, hot-plug) |
+| `mediaio.win` | `[.Fs]` | Windows `mediaio.Storage` leaf (UTF-16, reparse rejection, `>4 GiB` offsets, `FlushFileBuffers`, atomic replace, volume probe) |
+| `ipc`, `ipc.unix`, `ipc.winpipe` | `[]` / `[.Fs, .Net]` | NDJSON/length framing, bounded `Outbox`, zero-syscall SHM seqlock service, POSIX `shm_open` + peer-UID leaf, and Windows protected owner-SID DACL SHM + named-pipe leaf |
+| `reactor`, `reactor.posix`, `reactor.iocp` | `[]` / `[.Fs, .Net, .Clock]` | Non-blocking single-thread reactor service (`Sim`/`Disabled`), macOS `kqueue`/Linux `epoll` leaf (`TCP_NODELAY`, `TCP_NOTSENT_LOWAT`), and Windows IOCP leaf (named pipes + TCP/UDP) |
+| `rtp.awslc`, `webrtc.awslc` | `[]` | RFC 3711/7714 SRTP/SRTCP and STUN HMAC-SHA1 providers over pinned `anomalyco/awslc` `v5.19.0-1` (unaudited framing glue) |
+| `rtsp`, `mdns` | `[]` | Sans-I/O RTSP 1.0 client (TCP interleaved `$`, Basic/Digest, credential isolation) and RFC 6762/6763 mDNS/DNS-SD |
+| `replay`, `nle` | `[]` | Zero-reencode `epoch`-safe compressed-GOP replay buffer and FCPXML/XMEML (Premiere/Resolve)/OTIO timeline exporter |
+| `layout`, `typeset`, `typeset.coretext` | `[]` | Responsive Flex/Grid/anchor/safe-area/snap/FLIP layout engine + pluggable text/lyrics/chat-overlay shaper and macOS CoreText leaf (no `AppKit`/`Metal`) |
+| `redact` | `[]` | Linear-time secret/URL/PEM/JSON scrubber and zero-alloc `FlightRecorder` |
+| `isocast.{proto,control,history,cues,templates,obs,library}` | `[]` | JSON-RPC 2.0 + `Setup` v1 + explicit `Caller` auth, single-writer reducer, SHA-256 history journal, cues/show-log/chapters/`DataStore`, 7 advisor-clean starter templates, clean-room OBS importer, and collections/hotkeys/roots/projects/plugin-manifest policy |
 | `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
+
+`apps/isocastd/` builds the experimental standalone macOS arm64 engine daemon
+`isocastd-blood` (embedding the offline-compiled `compositor.metallib`, no
+`AppKit` or `WebKit`, not yet bundled or used by default; Rust `isocastd`
+remains the shipping engine).
 
 `build-all.sh` and `build-windows.ps1` copy `pkg/` into a scratch directory,
 omit leaf packages that target other operating systems (such as

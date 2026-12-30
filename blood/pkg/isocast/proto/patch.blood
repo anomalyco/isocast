@@ -1,0 +1,97 @@
+namespace isocast.proto
+
+/// Convert a typed wire record to a DOM subtree for composing envelopes.
+pub fn value<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
+
+priv fn identity(path: str) -> str {
+    match path {
+        "sources" | "scenes" | "canvases" | "destinations" => "id",
+        "items" => "source",
+        _ => "",
+    }
+}
+
+priv fn combine(base: std.json.Value, patch: std.json.Value, field: str, keyed: bool) -> std.json.Value {
+    let key = identity(field)
+    if keyed && !key.is_empty() && patch.is_array() && patch.len() > 0 {
+        let rows = items(base)
+        for change in items(patch) {
+            let id = text(change, key, "")
+            if id.is_empty() { return patch.clone() }
+            if (rows.find_index { row => text(row, key, "") == id }) is .Some(i) {
+                if flag(change, "remove", false) { let _ = rows.remove(i) ?? .Null }
+                else {
+                    let next = combine(rows[i], change, "", true)
+                    rows[i] = next
+                }
+            } else if !flag(change, "remove", false) { rows.push(change.clone()) }
+        }
+        return array(rows)
+    }
+    let .Object { keys, values } = patch else { return patch.clone() }
+    let out = std.json.object()
+    if base is .Object { keys: old, values: vals } {
+        for i in 0..old.len() {
+            let k = old.get(i)
+            if patch.get_view(k).is_none() { out.push(k, vals.get(i)) }
+        }
+    }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if !v.is_null() { out.push(k, combine(get(base, k), v, k, keyed)) }
+    }
+    out.finish()
+}
+
+/// Unmodified RFC 7386: null removes a member; arrays replace wholesale.
+pub fn merge_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value { combine(base, patch, "", false) }
+
+/// The Isocast patch dialect additionally addresses scenes/sources by id and
+/// scene items by source. Empty arrays explicitly clear the collection.
+pub fn setup_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value { combine(base, patch, "", true) }
+
+@derive(std.Json)
+pub struct Difference { pub path: str, pub op: str, pub from: std.json.Value, pub to: std.json.Value }
+
+priv fn changed(mut out: Vec<Difference>, path: str, field: str, a: std.json.Value, b: std.json.Value) {
+    if a == b { return }
+    if a is .Object { keys, values } && b is .Object { keys: right, values: vals } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let name = if path.is_empty() { k.clone() } else { "$path.$k" }
+            changed(mut out, name, k, values.get(i), get(b, k))
+        }
+        for i in 0..right.len() {
+            let k = right.get(i)
+            if a.get_view(k).is_none() {
+                let name = if path.is_empty() { k.clone() } else { "$path.$k" }
+                changed(mut out, name, k, .Null, vals.get(i))
+            }
+        }
+        return
+    }
+    if !identity(field).is_empty() && a.is_array() && b.is_array() && a.len() == b.len() {
+        let left = items(a)
+        let right = items(b)
+        let same = for i in 0..left.len() {
+            let id = text(left[i], identity(field), "")
+            if id.is_empty() || id != text(right[i], identity(field), "") { break false }
+        } else { true }
+        if same {
+            for i in 0..left.len() {
+                let id = text(left[i], identity(field), "")
+                changed(mut out, "$path[$id]", "", left[i], right[i])
+            }
+            return
+        }
+    }
+    let op = if a.is_null() { "add" } else if b.is_null() { "remove" } else { "change" }
+    out.push(Difference { path: path.clone(), op, from: a.clone(), to: b.clone() })
+}
+
+pub fn diff(a: Setup, b: Setup) -> Vec<Difference> {
+    let changes: Vec<Difference> = []
+    changed(mut changes, "", "", a.raw, b.raw)
+    changes
+}

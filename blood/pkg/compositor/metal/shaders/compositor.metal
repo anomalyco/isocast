@@ -1,0 +1,492 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct LayerUniforms {
+    float4 dst_px;        // x, y, w, h in render-target pixels
+    float4 src_uv;        // u, v, uw, vh in [0, 1]
+    float4 solid_rgba;    // solid fill color
+    float2 canvas_px;     // render-target width, height
+    float  corner_radius; // pixels in render-target space
+    float  opacity;
+    float  rotation_rad;
+    uint   kind;          // 0=Solid, 1=Rgb, 2=Nv12, 3=P010, 4=Ramp10Bit, 5=TestPattern
+    uint   matrix;        // 0=Rgb, 1=Bt709, 2=Bt601, 3=Bt2020Ncl
+    uint   range;         // 0=Limited, 1=Full
+    uint   frame_lo;
+    uint   frame_hi;
+    uint   seed;
+    uint   filter_tag;
+};
+
+struct PackParams {
+    uint width;
+    uint height;
+    uint matrix;      // 0=Rgb, 1=Bt709, 2=Bt601, 3=Bt2020Ncl
+    uint range;       // 0=Limited, 1=Full
+    uint siting;      // 0=Left, 1=Center, 2=TopLeft
+    uint is_10bit;    // 0=8-bit, 1=10-bit P010 (code << 6)
+    uint key_fill;    // 0=None, 1=Fill, 2=KeyAlpha
+    uint pad0;
+};
+
+struct ScaleParams {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+    uint filter_mode; // 0=Bilinear, 1=Area, 2=Lanczos3
+    uint transfer;    // 0=Srgb, 1=Bt709, 2=Pq, 3=Hlg, 4=Linear
+    uint pad0;
+    uint pad1;
+};
+
+struct VSOut {
+    float4 pos    [[position]];
+    float2 uv;
+    float2 src_uv;
+};
+
+struct FullVSOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VSOut vs_quad(uint vid [[vertex_id]], constant LayerUniforms &u [[buffer(0)]]) {
+    constexpr float2 kCorner[6] = {
+        float2(0.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, 1.0f),
+        float2(1.0f, 0.0f), float2(1.0f, 1.0f), float2(0.0f, 1.0f),
+    };
+    float2 p = kCorner[vid];
+    float2 local_px = (p - 0.5f) * u.dst_px.zw;
+    float c = cos(u.rotation_rad);
+    float s = sin(u.rotation_rad);
+    float2 rot_px = float2(local_px.x * c - local_px.y * s,
+                           local_px.x * s + local_px.y * c);
+    float2 center_px = u.dst_px.xy + u.dst_px.zw * 0.5f;
+    float2 pos_px = center_px + rot_px;
+
+    float2 inv_canvas = 1.0f / max(u.canvas_px, float2(1.0f));
+    float ndc_x = pos_px.x * inv_canvas.x * 2.0f - 1.0f;
+    float ndc_y = 1.0f - pos_px.y * inv_canvas.y * 2.0f;
+
+    VSOut o;
+    o.pos = float4(ndc_x, ndc_y, 0.0f, 1.0f);
+    o.uv = p;
+    o.src_uv = u.src_uv.xy + p * u.src_uv.zw;
+    return o;
+}
+
+vertex FullVSOut vs_fullscreen(uint vid [[vertex_id]]) {
+    constexpr float2 kUv[3] = {
+        float2(0.0f, 0.0f),
+        float2(2.0f, 0.0f),
+        float2(0.0f, 2.0f),
+    };
+    float2 uv = kUv[vid];
+    FullVSOut o;
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    return o;
+}
+
+// --- YCbCr <-> RGB matrices (BT.709, BT.601, BT.2020Ncl) ---
+static inline float3 ycbcr_to_rgb(float y, float cb, float cr, uint matrix) {
+    float r, g, b;
+    if (matrix == 2u) {
+        // BT.601
+        r = y + 1.4020f * cr;
+        g = y - 0.34413629f * cb - 0.71413629f * cr;
+        b = y + 1.7720f * cb;
+    } else if (matrix == 3u) {
+        // BT.2020 NCL
+        r = y + 1.4746f * cr;
+        g = y - 0.16455313f * cb - 0.57135313f * cr;
+        b = y + 1.8814f * cb;
+    } else {
+        // BT.709 (default)
+        r = y + 1.5748f * cr;
+        g = y - 0.18732427f * cb - 0.46812427f * cr;
+        b = y + 1.8556f * cb;
+    }
+    return clamp(float3(r, g, b), 0.0f, 1.0f);
+}
+
+static inline float rgb_to_y(float3 c, uint matrix) {
+    if (matrix == 2u) return 0.2990f * c.r + 0.5870f * c.g + 0.1140f * c.b;
+    if (matrix == 3u) return 0.2627f * c.r + 0.6780f * c.g + 0.0593f * c.b;
+    return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+}
+
+static inline float2 rgb_to_cbcr(float3 c, uint matrix) {
+    float y = rgb_to_y(c, matrix);
+    if (matrix == 2u) return float2((c.b - y) * (1.0f / 1.7720f), (c.r - y) * (1.0f / 1.4020f));
+    if (matrix == 3u) return float2((c.b - y) * (1.0f / 1.8814f), (c.r - y) * (1.0f / 1.4746f));
+    return float2((c.b - y) * (1.0f / 1.8556f), (c.r - y) * (1.0f / 1.5748f));
+}
+
+static inline float pack_y_val(float y, uint is_10bit, uint range) {
+    y = clamp(y, 0.0f, 1.0f);
+    if (is_10bit != 0u) {
+        uint code = (range == 1u)
+            ? uint(clamp(rint(1023.0f * y), 0.0f, 1023.0f))
+            : uint(clamp(rint(64.0f + 876.0f * y), 64.0f, 940.0f));
+        return float(code << 6) * (1.0f / 65535.0f);
+    }
+    if (range == 1u) {
+        return clamp(rint(255.0f * y), 0.0f, 255.0f) * (1.0f / 255.0f);
+    }
+    return clamp(rint(16.0f + 219.0f * y), 16.0f, 235.0f) * (1.0f / 255.0f);
+}
+
+static inline float2 pack_uv_val(float2 cbcr, uint is_10bit, uint range) {
+    cbcr = clamp(cbcr, -0.5f, 0.5f);
+    if (is_10bit != 0u) {
+        uint2 code = (range == 1u)
+            ? uint2(clamp(rint(512.0f + 1023.0f * cbcr), 0.0f, 1023.0f))
+            : uint2(clamp(rint(512.0f + 896.0f * cbcr), 64.0f, 960.0f));
+        return float2(float(code.x << 6), float(code.y << 6)) * (1.0f / 65535.0f);
+    }
+    if (range == 1u) {
+        return clamp(rint(128.0f + 255.0f * cbcr), 0.0f, 255.0f) * (1.0f / 255.0f);
+    }
+    return clamp(rint(128.0f + 224.0f * cbcr), 16.0f, 240.0f) * (1.0f / 255.0f);
+}
+
+// --- Transfer functions for linear-light downscaling ---
+static inline float srgb_to_linear_ch(float v) {
+    v = clamp(v, 0.0f, 1.0f);
+    return (v <= 0.04045f) ? (v / 12.92f) : pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static inline float linear_to_srgb_ch(float v) {
+    v = clamp(v, 0.0f, 1.0f);
+    return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * pow(v, 1.0f / 2.4f) - 0.055f);
+}
+
+static inline float bt709_to_linear_ch(float v) {
+    v = clamp(v, 0.0f, 1.0f);
+    return (v < 0.081f) ? (v / 4.5f) : pow((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+}
+
+static inline float linear_to_bt709_ch(float v) {
+    v = clamp(v, 0.0f, 1.0f);
+    return (v < 0.018f) ? (4.5f * v) : (1.099f * pow(v, 0.45f) - 0.099f);
+}
+
+static inline float3 to_linear(float3 c, uint transfer) {
+    if (transfer == 4u) return c;
+    if (transfer == 0u) return float3(srgb_to_linear_ch(c.r), srgb_to_linear_ch(c.g), srgb_to_linear_ch(c.b));
+    if (transfer == 1u) return float3(bt709_to_linear_ch(c.r), bt709_to_linear_ch(c.g), bt709_to_linear_ch(c.b));
+    // PQ / HLG: preserve signal energy directly when unspecified or nonlinear HDR
+    return c;
+}
+
+static inline float3 from_linear(float3 c, uint transfer) {
+    if (transfer == 4u) return c;
+    if (transfer == 0u) return float3(linear_to_srgb_ch(c.r), linear_to_srgb_ch(c.g), linear_to_srgb_ch(c.b));
+    if (transfer == 1u) return float3(linear_to_bt709_ch(c.r), linear_to_bt709_ch(c.g), linear_to_bt709_ch(c.b));
+    return c;
+}
+
+// --- Deterministic TestPattern generator (8 scrolling color bars + 16x4 binary block code + marker) ---
+static inline float3 eval_test_pattern(float2 uv, uint frame_lo, uint frame_hi, uint seed) {
+    constexpr float3 kBars[8] = {
+        float3(0.75f, 0.75f, 0.75f), // white
+        float3(0.75f, 0.75f, 0.00f), // yellow
+        float3(0.00f, 0.75f, 0.75f), // cyan
+        float3(0.00f, 0.75f, 0.00f), // green
+        float3(0.75f, 0.00f, 0.75f), // magenta
+        float3(0.75f, 0.00f, 0.00f), // red
+        float3(0.00f, 0.00f, 0.75f), // blue
+        float3(0.00f, 0.00f, 0.00f), // black
+    };
+    float shift = float(frame_lo % 240u) * (1.0f / 240.0f);
+    float sx = fract(uv.x + shift);
+    uint bar = min(uint(sx * 8.0f), 7u);
+    float3 col = kBars[bar];
+
+    // Bottom 15%: moving marker on black rail
+    if (uv.y >= 0.85f) {
+        float mx = (float(frame_lo % 60u) + 0.5f) / 60.0f;
+        float on = (abs(uv.x - mx) < (1.0f / 60.0f)) ? 0.91f : 0.09f;
+        return float3(on);
+    }
+
+    // Top-left 16x4 binary block code in [0.04..0.52] x [0.04..0.28]
+    if (uv.x >= 0.04f && uv.x < 0.52f && uv.y >= 0.04f && uv.y < 0.28f) {
+        uint bx = min(uint(((uv.x - 0.04f) / 0.48f) * 16.0f), 15u);
+        uint by = min(uint(((uv.y - 0.04f) / 0.24f) * 4.0f), 3u);
+        uint word = 0u;
+        if (by == 0u)      word = frame_lo & 0xFFFFu;
+        else if (by == 1u) word = (frame_lo >> 16) & 0xFFFFu;
+        else if (by == 2u) word = seed & 0xFFFFu;
+        else               word = ((frame_lo ^ frame_hi ^ seed) & 0xFFu) | (0xA5u << 8);
+        uint bit = (word >> bx) & 1u;
+        float level = (bit != 0u) ? (232.0f / 255.0f) : (24.0f / 255.0f);
+        return float3(level);
+    }
+    return col;
+}
+
+// --- Composite layer fragment shader (Normal / Additive / Multiply blended via PSO) ---
+fragment half4 fs_layer(
+    VSOut in [[stage_in]],
+    constant LayerUniforms &u [[buffer(0)]],
+    texture2d<float> tex0 [[texture(0)]],
+    texture2d<float> tex1 [[texture(1)]])
+{
+    float mask = 1.0f;
+    if (u.corner_radius > 0.0f) {
+        float2 sz = max(u.dst_px.zw, float2(1.0f));
+        float r = min(u.corner_radius, min(sz.x, sz.y) * 0.5f);
+        float2 p = (in.uv - 0.5f) * sz;
+        float2 q = abs(p) - (sz * 0.5f - r);
+        float d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+        mask = 1.0f - smoothstep(-0.75f, 0.75f, d);
+        if (mask <= 0.0005f) discard_fragment();
+    }
+
+    float4 col = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (u.kind == 0u) {
+        col = u.solid_rgba;
+    } else if (u.kind == 1u) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        col = tex0.sample(s, in.src_uv);
+    } else if (u.kind == 2u) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float y_raw = tex0.sample(s, in.src_uv).r * 255.0f;
+        float2 uv_raw = tex1.sample(s, in.src_uv).rg * 255.0f;
+        float y, cb, cr;
+        if (u.range == 1u) {
+            y  = y_raw * (1.0f / 255.0f);
+            cb = (uv_raw.x - 128.0f) * (1.0f / 255.0f);
+            cr = (uv_raw.y - 128.0f) * (1.0f / 255.0f);
+        } else {
+            y  = (y_raw - 16.0f) * (1.0f / 219.0f);
+            cb = (uv_raw.x - 128.0f) * (1.0f / 224.0f);
+            cr = (uv_raw.y - 128.0f) * (1.0f / 224.0f);
+        }
+        col = float4(ycbcr_to_rgb(y, cb, cr, u.matrix), 1.0f);
+    } else if (u.kind == 3u) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float y_code = tex0.sample(s, in.src_uv).r * (65535.0f / 64.0f);
+        float2 uv_code = tex1.sample(s, in.src_uv).rg * (65535.0f / 64.0f);
+        float y, cb, cr;
+        if (u.range == 1u) {
+            y  = y_code * (1.0f / 1023.0f);
+            cb = (uv_code.x - 512.0f) * (1.0f / 1023.0f);
+            cr = (uv_code.y - 512.0f) * (1.0f / 1023.0f);
+        } else {
+            y  = (y_code - 64.0f) * (1.0f / 876.0f);
+            cb = (uv_code.x - 512.0f) * (1.0f / 896.0f);
+            cr = (uv_code.y - 512.0f) * (1.0f / 896.0f);
+        }
+        col = float4(ycbcr_to_rgb(y, cb, cr, u.matrix), 1.0f);
+    } else if (u.kind == 4u) {
+        // Exact analytic 10-bit neutral grey horizontal ramp across pixel centers
+        float v = clamp((in.pos.x - 0.5f) / max(u.canvas_px.x - 1.0f, 1.0f), 0.0f, 1.0f);
+        col = float4(v, v, v, 1.0f);
+    } else {
+        col = float4(eval_test_pattern(in.uv, u.frame_lo, u.frame_hi, u.seed), 1.0f);
+    }
+
+    float out_a = clamp(col.a * u.opacity * mask, 0.0f, 1.0f);
+    return half4(half3(col.rgb), half(out_a));
+}
+
+// --- Path A: TBDR Single-Pass Tile Shader (Memoryless Canvas -> IOSurface Y/UV, Center siting) ---
+struct TileColor {
+    half4 color [[color(0)]];
+};
+
+kernel void tile_pack_yuv(
+    imageblock<TileColor, imageblock_layout_implicit> img,
+    texture2d<float, access::write> outY [[texture(0)]],
+    texture2d<float, access::write> outUV [[texture(1)]],
+    constant PackParams &p [[buffer(0)]],
+    ushort2 tid [[thread_position_in_threadgroup]],
+    ushort2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    float3 c00 = float3(img.read(tid).color.rgb);
+    outY.write(float4(pack_y_val(rgb_to_y(c00, p.matrix), p.is_10bit, p.range), 0.0f, 0.0f, 1.0f), gid);
+
+    if (((tid.x & 1u) == 0u) && ((tid.y & 1u) == 0u)) {
+        ushort tx1 = (gid.x + 1u < p.width) ? (tid.x + 1u) : tid.x;
+        ushort ty1 = (gid.y + 1u < p.height) ? (tid.y + 1u) : tid.y;
+        float3 c10 = float3(img.read(ushort2(tx1, tid.y)).color.rgb);
+        float3 c01 = float3(img.read(ushort2(tid.x, ty1)).color.rgb);
+        float3 c11 = float3(img.read(ushort2(tx1, ty1)).color.rgb);
+        float3 avg = 0.25f * (c00 + c10 + c01 + c11);
+        float2 uv = pack_uv_val(rgb_to_cbcr(avg, p.matrix), p.is_10bit, p.range);
+        outUV.write(float4(uv.x, uv.y, 0.0f, 1.0f), gid >> 1);
+    }
+}
+
+// --- Path B-RT: Render-Pass-Only Multi-Scale Downscaler (Linear-Light Area / Lanczos3 / Bilinear) ---
+static inline float lanczos3_w(float x) {
+    float ax = abs(x);
+    if (ax < 1.0e-5f) return 1.0f;
+    if (ax >= 3.0f) return 0.0f;
+    float pix = 3.14159265f * ax;
+    return (sin(pix) / pix) * (sin(pix / 3.0f) / (pix / 3.0f));
+}
+
+fragment half4 fs_scale(
+    FullVSOut in [[stage_in]],
+    texture2d<half, access::sample> src [[texture(0)]],
+    constant ScaleParams &p [[buffer(0)]])
+{
+    if (p.filter_mode == 0u) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return src.sample(s, in.uv);
+    }
+
+    int2 dst_xy = int2(in.pos.xy);
+    float scale_x = float(p.src_width) / float(max(p.dst_width, 1u));
+    float scale_y = float(p.src_height) / float(max(p.dst_height, 1u));
+    int max_x = int(p.src_width) - 1;
+    int max_y = int(p.src_height) - 1;
+
+    if (p.filter_mode == 1u) {
+        // Exact pixel-footprint Area average in linear light (alpha averaged linearly)
+        float x0 = float(dst_xy.x) * scale_x;
+        float x1 = float(dst_xy.x + 1) * scale_x;
+        float y0 = float(dst_xy.y) * scale_y;
+        float y1 = float(dst_xy.y + 1) * scale_y;
+        int ix0 = clamp(int(floor(x0)), 0, max_x);
+        int ix1 = clamp(int(ceil(x1)) - 1, ix0, min(ix0 + 7, max_x));
+        int iy0 = clamp(int(floor(y0)), 0, max_y);
+        int iy1 = clamp(int(ceil(y1)) - 1, iy0, min(iy0 + 7, max_y));
+
+        float3 rgb_sum = float3(0.0f);
+        float  a_sum = 0.0f;
+        float  w_sum = 0.0f;
+        for (int sy = iy0; sy <= iy1; sy++) {
+            float oy = max(0.0f, min(y1, float(sy + 1)) - max(y0, float(sy)));
+            for (int sx = ix0; sx <= ix1; sx++) {
+                float ox = max(0.0f, min(x1, float(sx + 1)) - max(x0, float(sx)));
+                float w = ox * oy;
+                if (w <= 0.0f) continue;
+                float4 s = float4(src.read(uint2(uint(sx), uint(sy))));
+                rgb_sum += to_linear(s.rgb, p.transfer) * w;
+                a_sum += s.a * w;
+                w_sum += w;
+            }
+        }
+        float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        float3 rgb = from_linear(rgb_sum * inv_w, p.transfer);
+        return half4(half3(clamp(rgb, 0.0f, 1.0f)), half(clamp(a_sum * inv_w, 0.0f, 1.0f)));
+    }
+
+    // Lanczos3 in linear light
+    float cx = (float(dst_xy.x) + 0.5f) * scale_x - 0.5f;
+    float cy = (float(dst_xy.y) + 0.5f) * scale_y - 0.5f;
+    float fx = max(scale_x, 1.0f);
+    float fy = max(scale_y, 1.0f);
+    int rx = min(int(ceil(3.0f * fx)), 6);
+    int ry = min(int(ceil(3.0f * fy)), 6);
+    int icx = int(floor(cx));
+    int icy = int(floor(cy));
+
+    float3 rgb_sum = float3(0.0f);
+    float  a_sum = 0.0f;
+    float  w_sum = 0.0f;
+    for (int dy = -ry; dy <= ry; dy++) {
+        int sy = clamp(icy + dy, 0, max_y);
+        float wy = lanczos3_w((float(icy + dy) - cy) / fy);
+        if (wy == 0.0f) continue;
+        for (int dx = -rx; dx <= rx; dx++) {
+            int sx = clamp(icx + dx, 0, max_x);
+            float wx = lanczos3_w((float(icx + dx) - cx) / fx);
+            float w = wx * wy;
+            if (w == 0.0f) continue;
+            float4 s = float4(src.read(uint2(uint(sx), uint(sy))));
+            rgb_sum += to_linear(s.rgb, p.transfer) * w;
+            a_sum += s.a * w;
+            w_sum += w;
+        }
+    }
+    float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+    float3 rgb = from_linear(rgb_sum * inv_w, p.transfer);
+    return half4(half3(clamp(rgb, 0.0f, 1.0f)), half(clamp(a_sum * inv_w, 0.0f, 1.0f)));
+}
+
+// --- Path B-RT: ColorAttachment-Only Y, UV, and RGB/KeyAlpha Output Passes ---
+fragment float fs_pack_y_rt(
+    FullVSOut in [[stage_in]],
+    texture2d<half, access::read> srcRGB [[texture(0)]],
+    constant PackParams &p [[buffer(0)]])
+{
+    uint2 xy = min(uint2(in.pos.xy), uint2(p.width - 1u, p.height - 1u));
+    float4 c = float4(srcRGB.read(xy));
+    float y = (p.key_fill == 2u) ? c.a : rgb_to_y(c.rgb, p.matrix);
+    return pack_y_val(y, p.is_10bit, p.range);
+}
+
+fragment float2 fs_pack_uv_rt(
+    FullVSOut in [[stage_in]],
+    texture2d<half, access::read> srcRGB [[texture(0)]],
+    constant PackParams &p [[buffer(0)]])
+{
+    if (p.key_fill == 2u) {
+        return pack_uv_val(float2(0.0f, 0.0f), p.is_10bit, p.range);
+    }
+    uint2 uv_xy = uint2(in.pos.xy);
+    uint bx = uv_xy.x * 2u;
+    uint by = uv_xy.y * 2u;
+    uint max_x = p.width - 1u;
+    uint max_y = p.height - 1u;
+    uint x0 = min(bx, max_x);
+    uint x1 = min(bx + 1u, max_x);
+    uint y0 = min(by, max_y);
+    uint y1 = min(by + 1u, max_y);
+
+    float3 c00 = float3(srcRGB.read(uint2(x0, y0)).rgb);
+    float3 c10 = float3(srcRGB.read(uint2(x1, y0)).rgb);
+    float3 c01 = float3(srcRGB.read(uint2(x0, y1)).rgb);
+    float3 c11 = float3(srcRGB.read(uint2(x1, y1)).rgb);
+
+    float3 avg;
+    if (p.siting == 0u) {
+        // Exact cross-tile Left siting: [1, 2, 1]/4 horizontally x [1, 1]/2 vertically
+        uint xm1 = (x0 > 0u) ? (x0 - 1u) : 0u;
+        float3 cm0 = float3(srcRGB.read(uint2(xm1, y0)).rgb);
+        float3 cm1 = float3(srcRGB.read(uint2(xm1, y1)).rgb);
+        avg = 0.125f * (cm0 + cm1) + 0.25f * (c00 + c01) + 0.125f * (c10 + c11);
+    } else if (p.siting == 2u) {
+        // TopLeft cosited: [1, 2, 1]/4 horizontally x [1, 2, 1]/4 vertically
+        uint xm1 = (x0 > 0u) ? (x0 - 1u) : 0u;
+        uint ym1 = (y0 > 0u) ? (y0 - 1u) : 0u;
+        float3 top = 0.25f * float3(srcRGB.read(uint2(xm1, ym1)).rgb)
+                   + 0.50f * float3(srcRGB.read(uint2(x0,  ym1)).rgb)
+                   + 0.25f * float3(srcRGB.read(uint2(x1,  ym1)).rgb);
+        float3 mid = 0.25f * float3(srcRGB.read(uint2(xm1, y0)).rgb)
+                   + 0.50f * c00
+                   + 0.25f * c10;
+        float3 bot = 0.25f * float3(srcRGB.read(uint2(xm1, y1)).rgb)
+                   + 0.50f * c01
+                   + 0.25f * c11;
+        avg = 0.25f * top + 0.50f * mid + 0.25f * bot;
+    } else {
+        // Center siting: exact 2x2 box
+        avg = 0.25f * (c00 + c10 + c01 + c11);
+    }
+    return pack_uv_val(rgb_to_cbcr(avg, p.matrix), p.is_10bit, p.range);
+}
+
+fragment half4 fs_pack_rgb_key(
+    FullVSOut in [[stage_in]],
+    texture2d<half, access::read> srcRGB [[texture(0)]],
+    constant PackParams &p [[buffer(0)]])
+{
+    uint2 xy = min(uint2(in.pos.xy), uint2(p.width - 1u, p.height - 1u));
+    half4 c = srcRGB.read(xy);
+    if (p.key_fill == 2u) {
+        return half4(c.a, c.a, c.a, 1.0h);
+    }
+    if (p.key_fill == 1u) {
+        return half4(c.rgb, 1.0h);
+    }
+    return c;
+}

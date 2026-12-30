@@ -1,0 +1,183 @@
+namespace isocast.library
+
+priv fn has_control(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return true }
+    }
+    false
+}
+
+// Windows recognizes devices even with a file extension or spaces before the dot.
+priv fn device_name(name: str) -> bool {
+    let stem = if (try name.split_once(".")) is .Ok(p) { p.before.trim_end() } else { name.trim_end() }
+    let lower = std.text.ascii_lower_str(stem)
+    match lower {
+        "con" | "prn" | "aux" | "nul" | "conin$$" | "conout$$" => true,
+        _ => {
+            if !lower.starts_with("com") && !lower.starts_with("lpt") { return false }
+            let suffix = lower[3..lower.len()].clone()
+            !suffix.is_empty() && "123456789¹²³".contains(suffix) && suffix.char_count() == 1
+        },
+    }
+}
+
+priv fn invalid_component(name: str) -> bool {
+    if name.is_empty() || name.ends_with(" ") || name.ends_with(".") || device_name(name) { return true }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c == '<' || c == '>' ||
+            c == '"' || c == '|' || c == '?' || c == '*' { return true }
+    }
+    false
+}
+
+/// Lexical checks only. The caller must resolve symlinks in both paths and roots first.
+pub fn normalize_path(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 32768 || has_control(raw) { fail .Invalid("path") }
+    let windows = raw.len() >= 3 && std.text.is_ascii_alpha(raw.byte(0)) &&
+        raw.byte(1) == ':' && (raw.byte(2) == '/' || raw.byte(2) == '\\')
+    if !windows && (!raw.starts_with("/") || raw.starts_with("//") || raw.contains("\\")) {
+        fail .Invalid("path: expected an absolute local path")
+    }
+    let path = if windows { std.text.ascii_lower_str(raw.replace("\\", "/")) } else { raw.clone() }
+    let start = if windows { 3u64 } else { 1u64 }
+    let out = path[0..start].clone()
+    let tail = path[start..path.len()].clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." || (windows && invalid_component(part)) || (!windows && device_name(part)) {
+            fail .Invalid("path: parent traversal or device")
+        }
+        if !out.ends_with("/") { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+pub fn has_traversal(raw: str) -> bool { (try normalize_path(raw)) is .Err(_) }
+
+priv fn under(path: str, root: str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) &&
+        (root.ends_with("/") || path.byte(root.len()) == '/'))
+}
+
+pub fn is_within(resolved_path: str, roots: Vec<str>) -> bool {
+    let .Ok(path) = try normalize_path(resolved_path) else { return false }
+    for raw in roots {
+        if (try normalize_path(raw)) is .Ok(root) && under(path, root) { return true }
+    }
+    false
+}
+
+pub struct Roots { priv folders: Vec<str> = [] }
+pub fn Roots.new() -> Roots { Roots {} }
+pub fn Roots.get(r: Roots) -> [str] { r.folders.view_of() }
+
+/// Validate the entire replacement before changing the policy. Empty denies all.
+pub fn Roots.set(mut r: Roots, folders: Vec<str>) fails { Error } {
+    if folders.len() > 256 { fail .Full("folders") }
+    let next: Vec<str> = []
+    for raw in folders {
+        let path = normalize_path(raw)?
+        if !next.contains(path) { next.push(path) }
+    }
+    r.folders = next
+}
+
+pub fn Roots.allows(r: Roots, resolved_path: str) -> bool {
+    let .Ok(path) = try normalize_path(resolved_path) else { return false }
+    for root in r.folders { if under(path, root) { return true } }
+    false
+}
+
+pub struct FileEntry {
+    pub name: str, pub path: str = "", pub folder: bool = false,
+    pub size: Option<u64> = .None, pub modified: Option<u64> = .None,
+}
+pub struct FilesList { pub entries: Vec<FileEntry>, pub truncated: bool }
+
+priv fn matches_extension(name: str, extensions: Vec<str>) -> bool {
+    if extensions.is_empty() { return true }
+    let .Ok(p) = try name.rsplit_once(".") else { return false }
+    if p.after.is_empty() { return false }
+    extensions.contains(std.text.ascii_lower_str(p.after))
+}
+
+priv struct SortKey { index: u64, folded: str }
+
+/// Entries have already passed the caller's resolved-path check. Sort before limiting.
+pub fn filter_entries(entries: Vec<FileEntry>, extensions: Vec<str>, folders_only: bool, max_entries: u64) -> FilesList {
+    let order: Vec<SortKey> = []
+    let suffixes = [std.text.ascii_lower_str(ext.strip_prefix(".") ?? ext.clone()) for ext in extensions]
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.is_empty() || e.name.starts_with(".") || e.name.contains("/") ||
+            e.name.contains("\\") || has_control(e.name) { continue }
+        if e.folder || (!folders_only && matches_extension(e.name, suffixes)) {
+            order.push(SortKey { index: i, folded: std.text.ascii_lower_str(e.name) })
+        }
+    }
+    order.sort_by { a, b =>
+        let left = entries[a.index]
+        let right = entries[b.index]
+        if left.folder != right.folder { right.folder.cmp(left.folder) }
+        else if a.folded != b.folded { a.folded.cmp(b.folded) }
+        else if left.name != right.name { left.name.cmp(right.name) }
+        else { left.path.cmp(right.path) }
+    }
+    let cap = std.num.min(max_entries, 2000)
+    let truncated = order.len() > cap
+    if truncated { order.truncate(cap) }
+    FilesList { entries: [entries[item.index].clone() for item in order], truncated }
+}
+
+test "roots enforce component boundaries on resolved absolute paths" {
+    let r = Roots.new()
+    assert !r.allows("/Users/a/rec")
+    r.set(["/Users/a/rec//", "/Users/a/./rec", "C:\\Clips\\"])?
+    assert r.get().len() == 2
+    assert r.allows("/Users/a/rec") && r.allows("/Users/a/rec/dir/file")
+    assert !r.allows("/Users/a/rec2") && !r.allows("/Users/A/rec")
+    assert !is_within("/Users/a/rec2/take", ["/Users/a/rec"])
+    assert r.allows("c:/CLIPS/1.mp4") && !r.allows("C:/clips-old")
+    assert is_within("C:\\Videos", ["C:\\"]) && !is_within("D:/", ["C:/"])
+    assert is_within("/clip", ["/"]) && !is_within("c:/clip", ["/"])
+    assert (try r.set(["/tmp", "/../"])) is .Err(_)
+    assert r.get().len() == 2 && !r.allows("/tmp")
+    r.set([])?
+    assert !r.allows("C:/clips")
+}
+
+test "roots reject traversal, UNC, drive-relative and device paths" {
+    for s in ["", ".", "..", "foo", "/foo/../bar", "/tmp/\x00x", "/x\n", "CON", "NUL",
+              "C:", "C:dir", "\\dir", "//host/share", "\\\\host\\dir", "\\\\?\\C:\\clip",
+              "\\\\.\\NUL", "C:\\CON", "D:/Nul.txt", "c:/prn .log", "C:/a/.. /file",
+              "C:/a/../b", "C:\\a\\..\\b", "C:/COM1", "C:/lpt²", "C:/x:stream", "/x\\..\\y"] {
+        assert has_traversal(s)
+    }
+    assert normalize_path("D:\\a\\.\\//b/")? == "d:/a/b"
+    assert !has_traversal("/a/b..txt") && !has_traversal("C:\\")
+}
+
+test "files list hides dotfiles and keeps folders ahead of sorted matching files" {
+    let entries: Vec<FileEntry> = [FileEntry { name: "Z.MOV" }, FileEntry { name: "a.mov" }, FileEntry { name: "b.mp3" },
+        FileEntry { name: ".cache", folder: true }, FileEntry { name: "z", folder: true },
+        FileEntry { name: ".a.mov" }, FileEntry { name: "../a.mov" }]
+    let page = filter_entries(entries, ["MoV"], false, 2)
+    assert page.truncated && page.entries.len() == 2
+    assert page.entries[0].name == "z" && page.entries[1].name == "a.mov"
+    assert filter_entries(entries, [], true, 20).entries.len() == 1
+    assert !filter_entries(entries, [".mov"], false, 3).truncated
+    assert filter_entries(entries, [], false, 0).truncated
+}
+
+test "fuzz roots normalized confinement" (seed: u64, mut t: std.Tape) {
+    let root = if seed % 2 == 0 { "/base" } else { "C:/base" }
+    let parts = ["", "/", "a", "\\", ".", "..", "é", ":", "nul", "\x00", "NUL.txt", "x"]
+    let path = "$root/"
+    for _ in 0..t.pick(14) { path.push(parts[t.pick(parts.len())]) }
+    if (try normalize_path(path)) is .Ok(n) {
+        assert normalize_path(n)? == n && is_within(n, [root.clone()])
+    } else { assert !is_within(path, [root.clone()]) }
+    assert !is_within("$root/../$path", [root.clone()])
+}

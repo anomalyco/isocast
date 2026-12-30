@@ -1,0 +1,264 @@
+namespace isocast.history
+
+pub enum Only { All, Scenes, Sources, Output, Audio, Hotkeys, Ids { scenes: Vec<str>, sources: Vec<str> } }
+
+pub struct RestorePlan {
+    pub setup_json: str, pub changes: Vec<Change>, pub restored_from: str, pub dry_run: bool,
+    priv head: str, priv collection: str, priv origin: Origin,
+}
+
+priv fn select_ids(live: std.json.Value, saved: std.json.Value, field: str, ids: Vec<str>) -> std.json.Value fails { Error } {
+    let .Some(a) = live.get_view(field) else { fail .Invalid(field.clone()) }
+    let .Some(b) = saved.get_view(field) else { fail .Invalid(field.clone()) }
+    let .List { items: before } = a else { fail .Invalid(field.clone()) }
+    let .List { items: after } = b else { fail .Invalid(field.clone()) }
+    let result = std.buf.new<std.json.Value>()
+    let found: Vec<str> = []
+    for i in 0..before.len() {
+        let id = key(before.get(i)) ?? fail .Invalid("id")
+        if !ids.contains(id) { result.push(before.get(i).clone()); continue }
+        found.push(id.clone())
+        for k in 0..after.len() {
+            if key(after.get(k)) == .Some(id.clone()) { result.push(after.get(k).clone()); break }
+        }
+    }
+    for id in ids {
+        if found.contains(id) { continue }
+        for k in 0..after.len() {
+            if key(after.get(k)) == .Some(id.clone()) {
+                result.push(after.get(k).clone())
+                found.push(id.clone())
+                break
+            }
+        }
+        if !found.contains(id) { fail .Invalid("only.$field: $id") }
+    }
+    .List { items: result }
+}
+
+priv fn select(live: std.json.Value, saved: std.json.Value, only: Only) -> std.json.Value fails { Error } {
+    let fields: Vec<str> = match only {
+        .All => return saved.clone(),
+        .Scenes => ["scenes"], .Sources => ["sources"], .Audio => ["audio"], .Hotkeys => ["hotkeys"],
+        .Output => ["output", "recording", "stream"],
+        .Ids { scenes, sources } => {
+            let names: Vec<str> = []
+            if !scenes.is_empty() { names.push("scenes") }
+            if !sources.is_empty() { names.push("sources") }
+            if names.is_empty() { fail .Invalid("only") }
+            names
+        },
+    }
+    let out = std.json.object()
+    if live is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !fields.contains(keys.get(i)) { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    for field in fields {
+        if only is .Ids { scenes, sources } {
+            if field == "sources" { out.push(field, select_ids(live, saved, field, sources)?) }
+            else { out.push(field, select_ids(live, saved, field, scenes)?) }
+        } else if saved.get_view(field) is .Some(v) { out.push(field, v) }
+    }
+    out.finish()
+}
+
+priv fn check_sources(v: std.json.Value) fails { Error } {
+    let .Some(sources) = v.get_view("sources") else { return }
+    let .Some(scenes) = v.get_view("scenes") else { return }
+    let ids: Vec<str> = []
+    for i in 0..sources.len() {
+        if sources.at_view(i) is .Some(source) {
+            if key(source) is .Some(id) { ids.push(id) }
+        }
+    }
+    for i in 0..scenes.len() {
+        let .Some(scene) = scenes.at_view(i) else { continue }
+        let .Some(items) = scene.get_view("items") else { continue }
+        for k in 0..items.len() {
+            let .Some(item) = items.at_view(k) else { continue }
+            let .Some(source) = item.get_view("source") else { continue }
+            if source.as_str() is .Some(id) {
+                if !ids.contains(id) { fail .Invalid("scenes.items.source: $id") }
+            }
+        }
+    }
+}
+
+priv fn check_head(j: Journal, expected: Option<str>) -> u64 fails { Error } {
+    if j.len() == 0 { fail .NoEarlier }
+    let last = j.len() - 1
+    if expected is .Some(id) {
+        if j.entries[last].id != id {
+            let head = j.entries[last]
+            let changes = j.diff(id, .Version(head.id.clone())) ?? []
+            let path = if changes.is_empty() { head.message.clone() } else { changes[0].path.clone() }
+            fail .Conflict("expected $id, newest ${head.id}: ${head.by}: $path")
+        }
+    }
+    last
+}
+
+priv fn plan(j: Journal, head: u64, at: u64, origin: Origin, only: Only, dry_run: bool, live_json: str)
+    -> RestorePlan fails { Error } {
+    let target = j.entries[at]
+    let live = document(live_json)?
+    let saved = document(target.setup_json)?
+    let next = select(live, saved, only)?
+    if !(only is .All) { check_sources(next)? }
+    let json = if only is .All { target.setup_json.clone() } else { next.encode() }
+    RestorePlan { setup_json: json, changes: compare(live, next), restored_from: target.id.clone(),
+                  dry_run, head: j.entries[head].id.clone(), collection: target.collection.clone(), origin }
+}
+
+pub fn Journal.restore(j: Journal, version_id: str, expected_head: Option<str>, only: Only,
+                       dry_run: bool, live_json: str) -> RestorePlan fails { Error } {
+    let head = check_head(j, expected_head)?
+    if expected_head is .Some(_) && j.entries[head].setup_sha256 != address(live_json) { fail .Unsaved }
+    let at = index(j, version_id)?
+    if j.entries[at].collection != j.entries[head].collection { fail .WrongCollection(j.entries[at].collection.clone()) }
+    plan(j, head, at, .Restore, only, dry_run, live_json)?
+}
+
+// Never bridge a missing parent after corruption or compaction. A prior undo
+// points to its logical cursor; an explicit restore remains an undoable edit.
+priv fn previous(j: Journal, at: u64) -> u64 fails { Error } {
+    let row = j.entries[at]
+    let .Some(parent) = row.parent else { fail .NoEarlier }
+    let i = at
+    while i > 0 {
+        i -= 1
+        if j.entries[i].collection == row.collection {
+            if j.entries[i].id != parent { fail .Gap }
+            return i
+        }
+    }
+    fail .Gap
+}
+
+priv fn cursor(j: Journal, start: u64) -> u64 fails { Error } {
+    let i = start
+    while true {
+        if j.entries[i].pinned { i = previous(j, i)?; continue }
+        if j.entries[i].origin != .Undo { break }
+        let .Some(target) = j.entries[i].restored_from else { fail .Gap }
+        i = previous(j, i)?
+        while j.entries[i].id != target { i = previous(j, i)? }
+    }
+    i
+}
+
+pub fn Journal.undo(j: Journal, collection: str, steps: u64, expected_head: Option<str>,
+                    live_json: str) -> RestorePlan fails { Error } {
+    if steps == 0 { fail .Invalid("steps") }
+    let head = check_head(j, expected_head)?
+    let current = latest(j, collection) ?? fail .WrongCollection(collection.clone())
+    if address(live_json) != j.entries[current].setup_sha256 { fail .Unsaved }
+    let i = cursor(j, current)?
+    for _ in 0..steps {
+        let start = i
+        i = cursor(j, previous(j, i)?)?
+        while j.entries[i].setup_sha256 == j.entries[start].setup_sha256 {
+            i = cursor(j, previous(j, i)?)?
+        }
+    }
+    plan(j, head, i, .Undo, .All, false, live_json)?
+}
+
+/// Call after validating and applying the plan, under the same writer lock.
+pub fn Journal.commit(mut j: Journal, p: RestorePlan, revision: u64, by: str, ts_ms: u64) -> Entry fails { Error } {
+    if p.dry_run { fail .Preview }
+    let _ = check_head(j, .Some(p.head.clone()))?
+    let _ = index(j, p.restored_from)?
+    let meta = Metadata { collection: p.collection.clone(), revision, by: by.clone(),
+                          ts_ms, origin: p.origin, message: "Version ${p.restored_from}" }
+    append(mut j, meta, p.setup_json, .None, .Some(p.restored_from.clone()))?
+}
+
+test "stable nested changes, keyed scene items and ordered arrays" {
+    let j = Journal.new()
+    let a = r#"{"z":false,"scenes":[{"id":"main","items":[{"source":"bars","rect":{"x":0}}]}],"a":{"gone":1}}"#
+    let b = r#"{"a":{"new":null},"scenes":[{"id":"main","items":[{"source":"bars","rect":{"x":6}}]}],"z":false}"#
+    let first = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, a)?
+    let second = j.record(.{ collection: "a", revision: 2, ts_ms: 2 }, b)?
+    let diff = j.diff(first.id, .Version(second.id.clone()))?
+    assert diff.len() == 3
+    assert diff[0].path == "a.gone" && diff[0].op == .Remove
+    assert diff[1].path == "a.new" && diff[1].op == .Add
+    assert diff[2].path == "scenes[main].items[bars].rect.x" && diff[2].op == .Replace
+    assert diff[2].before_json == "0" && diff[2].after_json == "6"
+    assert j.diff(first.id, .Live(b))? == diff
+    let reordered = compare(document(r#"{"v":[{"id":"b"},{"id":"a"}]}"#)?, document(r#"{"v":[{"id":"a"},{"id":"b"}]}"#)?)
+    assert reordered.len() == 1 && reordered[0].path == "v"
+    assert compare(document("{\"x\":[0,1]}")?, document("{\"x\":[1]}")?).len() == 2
+}
+
+test "preview, targeted source recovery, conflict and full restore" {
+    let j = Journal.new()
+    let a = r#"{"name":"a","sources":[{"id":"old"}],"scenes":[{"items":[{"source":"old"}]}]}"#
+    let b = r#"{"name":"b","sources":[{"id":"new"}],"scenes":[]}"#
+    let first = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, a)?
+    let last = j.record(.{ collection: "a", revision: 2, ts_ms: 2 }, b)?
+    assert (try j.restore(first.id, .Some(first.id.clone()), .All, false, b)) is .Err(.Conflict(_))
+    assert (try j.restore(first.id, .None, .Scenes, false, b)) is .Err(.Invalid(_))
+    let ids = Only.Ids { scenes: [], sources: ["old"] }
+    let preview = j.restore(first.id, .Some(last.id.clone()), ids, true, b)?
+    assert preview.changes.len() == 1 && preview.changes[0].path == "sources[old]"
+    assert (try j.commit(preview, 3, "editor", 3)) is .Err(.Preview)
+    let actual = j.restore(first.id, .None, ids, false, b)?
+    assert j.len() == 2 && actual.changes == preview.changes
+    let full = j.restore(first.id, .None, .All, false, b)?
+    assert full.setup_json == a
+    let restored = j.commit(full, 3, "editor", 3)?
+    assert restored.origin == .Restore && restored.restored_from == .Some(first.id.clone())
+    assert (try j.commit(actual, 4, "editor", 4)) is .Err(.Conflict(_))
+    assert j.undo("a", 1, .None, a)?.setup_json == b
+}
+
+test "repeated undo follows its saved target, skips checkpoints and refuses an unsaved head" {
+    let j = Journal.new()
+    let a = "{\"x\":1}"
+    let b = "{\"x\":2}"
+    let c = "{\"x\":3}"
+    let initial = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, a)?
+    let _ = j.checkpoint("saved", "", "editor", 2)?
+    let _ = j.record(.{ collection: "a", revision: 2, ts_ms: 3 }, b)?
+    let _ = j.record(.{ collection: "a", revision: 3, ts_ms: 4 }, c)?
+    assert j.undo("a", 2, .None, c)?.restored_from == initial.id
+    assert (try j.undo("a", 1, .None, b)) is .Err(.Unsaved)
+    let one = j.undo("a", 1, .None, c)?
+    assert one.setup_json == b
+    let _ = j.commit(one, 4, "editor", 5)?
+    let two = j.undo("a", 1, .None, b)?
+    assert two.restored_from == initial.id && two.setup_json == a
+    let _ = j.commit(two, 5, "editor", 6)?
+    assert (try j.undo("a", 1, .None, a)) is .Err(.NoEarlier)
+}
+
+test "undo follows the selected collection while expected guards the entire journal" {
+    let j = Journal.new()
+    let a = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, "{}")?
+    let b = j.record(.{ collection: "a", revision: 2, ts_ms: 2 }, "{\"x\":2}")?
+    let c = j.record(.{ collection: "b", revision: 3, ts_ms: 3 }, "{\"x\":3}")?
+    assert (try j.restore(a.id, .None, .All, false, c.setup_json)) is .Err(.WrongCollection(_))
+    assert (try j.undo("a", 1, .Some(b.id.clone()), b.setup_json)) is .Err(.Conflict(_))
+    let p = j.undo("a", 1, .Some(c.id.clone()), b.setup_json)?
+    let committed = j.commit(p, 4, "editor", 4)?
+    assert committed.collection == "a" && committed.parent == .Some(b.id.clone())
+    assert committed.restored_from == .Some(a.id.clone())
+}
+
+test "partial sections preserve unrelated fields and clear deleted settings" {
+    let j = Journal.new()
+    let first = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, r#"{"name":"old","audio":1,"output":1}"#)?
+    let live = r#"{"name":"new","audio":2,"output":2,"hotkeys":{"x":1}}"#
+    let _ = j.record(.{ collection: "a", revision: 2, ts_ms: 2 }, live)?
+    let audio = j.restore(first.id, .None, .Audio, true, live)?
+    let output = j.restore(first.id, .None, .Output, true, live)?
+    let keys = j.restore(first.id, .None, .Hotkeys, true, live)?
+    assert audio.changes.len() == 1 && audio.changes[0].path == "audio"
+    assert output.changes.len() == 1 && output.changes[0].path == "output"
+    assert keys.changes.len() == 1 && keys.changes[0].op == .Remove
+    assert (try j.restore(first.id, .None, .Ids { scenes: [], sources: [] }, true, live)) is .Err(.Invalid(_))
+}

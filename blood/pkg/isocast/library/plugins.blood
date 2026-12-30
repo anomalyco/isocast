@@ -1,0 +1,300 @@
+namespace isocast.library
+
+// Reserved methods in protocol order. Read-only siblings such as plugin_list are grantable.
+pub const UNGRANTABLE: str = "remote_enable, remote_disable, remote_pair_begin, remote_pair_finish, remote_revoke, folder_roots_set, plugin_add, plugin_remove, plugin_set_enabled, vst3_open_editor, vst3_close_editor, virtual_camera_install, virtual_camera_remove, debug_set, stream_key_set, stream_key_clear, request_permissions, open_permission_settings, screen_pick, machine_calibrate, machine_cancel, shutdown, websocket_enable, websocket_disable"
+
+// Closed enumeration of the remaining method table. Unknown methods and wildcards fail closed.
+priv fn grantable(method: str) -> bool {
+    match method {
+        "apply" | "apply_checked" | "bug_report" | "canvas_add" | "canvas_remove" |
+        "canvas_set" | "chat_read" | "clear_canvas_preview" | "clear_preview" | "cover" |
+        "cue_cancel" | "cue_hold" | "cue_list" | "cue_set" | "data_delete" |
+        "data_get" | "data_set" | "debug_status" | "devices" | "doctor" |
+        "encoder_options" | "engine" | "estimate_capacity" | "files_list" | "files_roots" |
+        "folder_roots" | "frame" | "frames" | "get" | "gpu_adapter" |
+        "hello" | "hide_app" | "history_checkpoint" | "history_diff" | "history_list" |
+        "history_restore" | "history_undo" | "hotkeys_actions" | "hotkeys_get" | "hotkeys_input" |
+        "hotkeys_set" | "import_obs" | "init_setup" | "library" | "library_create" |
+        "library_delete" | "library_get" | "library_import" | "library_import_obs" | "library_rename" |
+        "library_switch" | "list_projects" | "logs" | "machine_profile" | "marker" |
+        "mouse_zoom" | "obs_discover" | "optimize" | "overview" | "pause" |
+        "permissions" | "plan" | "plugin_list" | "preview" | "projector_close" |
+        "projector_list" | "projector_open" | "projector_place" | "refresh_browser" | "remote_clients" |
+        "remote_status" | "rename_project" | "replay_save" | "replay_start" | "replay_status" |
+        "replay_stop" | "report_file" | "request_stop" | "resume" | "shared_frames" |
+        "show_chapters" | "show_get" | "show_list" | "shutdown_if_idle" | "snapshot" |
+        "speed_test" | "split" | "start" | "status" | "stop" |
+        "stream_destination_add" | "stream_destination_remove" | "stream_destination_set" | "stream_start" | "stream_stop" |
+        "switch_scene" | "take" | "take_export_nle" | "template_apply" | "template_list" |
+        "tune" | "unhide_app" | "virtual_camera_start" | "virtual_camera_status" | "virtual_camera_stop" |
+        "vst3_list" | "vst3_params" | "vst3_set_param" | "watch" | "websocket_status" |
+        "whep_close" | "whep_offer" => true,
+        _ => false,
+    }
+}
+
+pub fn may_call(granted_scopes: Vec<str>, method: str) -> bool {
+    grantable(method) && granted_scopes.contains(method)
+}
+
+pub fn validate_plugin_id(id: str) fails { Error } {
+    if !valid_id(id, 40) || device_name(id) { fail .Invalid("id: expected 1–40 lowercase letters, digits or dashes") }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Permissions { pub methods: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Process { pub command: Vec<str>, pub autostart: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PluginManifest {
+    pub id: str, pub name: str, pub version: str, pub api: u32,
+    pub description: str = "", pub license: Option<str> = .None,
+    pub permissions: Permissions = Permissions {}, pub process: Option<Process> = .None,
+}
+
+priv fn identifiers(s: str, prerelease: bool) -> bool {
+    for part in s.split(".") {
+        if part.is_empty() { return false }
+        let numeric = true
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+            if !std.text.is_ascii_digit(b) { numeric = false }
+        }
+        if prerelease && numeric && part.len() > 1 && part.starts_with("0") { return false }
+    }
+    true
+}
+
+priv fn valid_version(version: str) -> bool {
+    if version.len() > 128 { return false }
+    let core = version.clone()
+    if (try core.split_once("+")) is .Ok(build) {
+        if !identifiers(build.after, false) { return false }
+        core = build.before.clone()
+    }
+    if (try core.split_once("-")) is .Ok(pre) {
+        if !identifiers(pre.after, true) { return false }
+        core = pre.before.clone()
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return false
+        if "$n" != part { return false }
+    }
+    true
+}
+
+priv fn check_scopes(scopes: Vec<str>) fails { Error } {
+    if scopes.len() > 128 { fail .Full("permissions.methods") }
+    let seen: Vec<str> = []
+    for method in scopes {
+        if !grantable(method) {
+            if UNGRANTABLE.split(", ").contains(method) { fail .Invalid("permissions.methods: $method is reserved") }
+            fail .Invalid("permissions.methods: unknown method")
+        }
+        if seen.contains(method) { fail .Duplicate("permissions.methods: $method") }
+        seen.push(method.clone())
+    }
+}
+
+pub fn PluginManifest.validate(m: PluginManifest) fails { Error } {
+    validate_plugin_id(m.id)?
+    if m.name.trim().is_empty() || m.name.len() > 256 || has_control(m.name) { fail .Invalid("name") }
+    if !valid_version(m.version) { fail .Invalid("version: expected MAJOR.MINOR.PATCH") }
+    if m.api != 1 { fail .Invalid("api: expected 1") }
+    check_scopes(m.permissions.methods)?
+    if m.process is .Some(p) {
+        if p.command.is_empty() || p.command.len() > 64 { fail .Invalid("process.command") }
+        for arg in p.command {
+            if arg.len() > 4096 || has_control(arg) { fail .Invalid("process.command") }
+        }
+        if p.command[0].trim().is_empty() { fail .Invalid("process.command[0]") }
+    }
+}
+
+// A '#' inside a quoted string belongs to the value, including after an escaped quote.
+priv fn uncomment(line: str) -> str {
+    let quoted = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped { escaped = false }
+        else if b == '\\' && quoted { escaped = true }
+        else if b == '"' { quoted = !quoted }
+        else if b == '#' && !quoted { return line[0..i].clone() }
+    }
+    line.clone()
+}
+
+// The supported TOML subset uses single-line JSON-compatible strings and arrays.
+// The typed decoder rejects repeated keys, unknown fields and wrong value types.
+priv fn manifest_toml(text: str) -> str fails { Error } {
+    let root = std.json.object()
+    let permissions = std.json.object()
+    let process = std.json.object()
+    let section = ""
+    let have_permissions = false
+    let have_process = false
+    for raw in text.lines() {
+        let line = uncomment(raw).trim()
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            match line {
+                "[permissions]" if !have_permissions => { have_permissions = true; section = "permissions" },
+                "[process]" if !have_process => { have_process = true; section = "process" },
+                _ => fail .Invalid("manifest: expected a unique [permissions] or [process]"),
+            }
+            continue
+        }
+        let pair = line.split_once("=") ?? fail .Invalid("manifest: expected key = value")
+        let key = pair.before.trim()
+        let value = std.json.decode_value_bytes(pair.after.trim(), 2) ?? fail .Invalid("manifest: invalid value")
+        if value.is_null() || value.is_object() { fail .Invalid("manifest: expected a string, number, boolean or list") }
+        if section == "permissions" { permissions.push(key, value) }
+        else if section == "process" { process.push(key, value) }
+        else { root.push(key, value) }
+    }
+    if have_permissions { root.push("permissions", permissions.finish()) }
+    if have_process { root.push("process", process.finish()) }
+    root.finish().encode()
+}
+
+pub fn PluginManifest.parse(text: str) -> PluginManifest fails { Error } {
+    if text.len() > 65536 { fail .Full("manifest") }
+    let json = if text.trim_start().starts_with("{") { text.clone() } else { manifest_toml(text)? }
+    let m = std.json.decode<PluginManifest>(json) catch { e => fail .Invalid(e.format()) }
+    m.validate()?
+    m
+}
+
+pub struct Plugin { pub manifest: PluginManifest, pub granted: Vec<str>, pub enabled: bool = false }
+pub struct Plugins { priv entries: Vec<Plugin> = [] }
+pub fn Plugins.new() -> Plugins { Plugins {} }
+pub fn Plugins.list(p: Plugins) -> [Plugin] { p.entries.view_of() }
+
+priv fn plugin_index(p: Plugins, id: str) -> u64 fails { Error } {
+    p.entries.find_index { e => e.manifest.id == id } ?? fail .Missing("plugin.id")
+}
+
+/// Grants are explicit and can be narrower than requested. Installation never enables a plugin.
+pub fn Plugins.add(mut p: Plugins, manifest: PluginManifest, granted: Vec<str>) fails { Error } {
+    if p.entries.len() >= 128 { fail .Full("plugins") }
+    manifest.validate()?
+    if (try plugin_index(p, manifest.id)) is .Ok(_) { fail .Duplicate("plugin.id") }
+    check_scopes(granted)?
+    for method in granted {
+        if !manifest.permissions.methods.contains(method) { fail .Invalid("granted: $method was not requested") }
+    }
+    p.entries.push(Plugin { manifest: manifest.clone(), granted: granted.clone() })
+}
+
+pub fn Plugins.remove(mut p: Plugins, id: str) fails { Error } {
+    let i = plugin_index(p, id)?
+    let _ = p.entries.try_remove(i)
+}
+
+pub fn Plugins.set_enabled(mut p: Plugins, id: str, enabled: bool) fails { Error } {
+    let i = plugin_index(p, id)?
+    p.entries[i].enabled = enabled
+}
+
+pub fn Plugins.may_call(p: Plugins, id: str, method: str) -> bool {
+    let i = plugin_index(p, id) ?? return false
+    p.entries[i].enabled && may_call(p.entries[i].granted, method)
+}
+
+test "deck isocast-plugin.toml parses and grants only requested enabled scopes" {
+    let deck = r#"# A Stream Deck-style controller: a page on 127.0.0.1 with a button per
+# scene, Record, Marker and Split, driving isocastd over its method table.
+# Plain Python, standard library only, to show that a plugin can be written
+# in any language. Install it with:
+#
+#   isocast plugin add examples/plugins/deck --allow
+#
+# then open the address it prints in its log (`isocast plugin list` says
+# where the log is).
+id = "deck"
+name = "Deck"
+version = "0.1.0"
+api = 1
+description = "Stream Deck-style buttons for scenes, Record, Marker and Split, on a local page."
+license = "MIT OR Apache-2.0"
+
+[permissions]
+# Exactly what it calls: it reads the setup and what is on air, follows
+# events, and switches scenes, marks, splits, starts and stops.
+methods = ["get", "status", "watch", "switch_scene", "marker", "split", "start", "stop"]
+
+[process]
+command = ["python3", "deck.py"]
+autostart = true
+"#
+    let m = PluginManifest.parse(deck)?
+    assert m.id == "deck" && m.name == "Deck" && m.version == "0.1.0" && m.api == 1
+    assert m.process is .Some(proc) && proc.autostart && proc.command == ["python3", "deck.py"]
+    assert m.permissions.methods.len() == 8 && may_call(m.permissions.methods, "switch_scene")
+    let p = Plugins.new()
+    assert (try p.add(m, ["apply"])) is .Err(_)
+    p.add(m, ["status", "watch"])?
+    assert (try p.add(m, [])) is .Err(.Duplicate(_))
+    assert !p.may_call("deck", "status")
+    p.set_enabled("deck", true)?
+    assert p.may_call("deck", "status") && !p.may_call("deck", "get")
+    assert !p.may_call("deck", "shutdown") && !p.may_call("missing", "watch")
+    assert PluginManifest.parse(std.json.encode(m))?.description == m.description
+    p.remove("deck")?
+    assert p.list().is_empty() && !p.may_call("deck", "status")
+}
+
+test "plugin scopes match the protocol reserved set, including both VST3 editor operations" {
+    let reserved = UNGRANTABLE.split(", ")
+    assert reserved.len() == 24
+    assert reserved.contains("vst3_open_editor") && reserved.contains("vst3_close_editor")
+    for method in reserved {
+        assert !may_call(reserved, method)
+        let text = "id=\"deck\"\nname=\"Demo\"\nversion=\"1.0.0\"\napi=1\n[permissions]\nmethods=[\"$method\"]"
+        assert (try PluginManifest.parse(text)) is .Err(.Invalid(reason)) && reason.contains("reserved")
+    }
+    for method in ["plugin_list", "remote_status", "websocket_status", "vst3_list", "debug_status", "folder_roots"] {
+        assert may_call([method.clone()], method)
+    }
+    assert !may_call(["*"], "*") && !may_call(["unknown"], "unknown")
+}
+
+test "plugin parser rejects invalid ids, duplicate keys, invalid versions and excess grants" {
+    let base = "id=\"a-2\"\nname=\"A #1\" # comment\nversion=\"1.0.0-rc.1+dev\"\napi=1\n"
+    assert PluginManifest.parse(base)?.name == "A #1"
+    for id in ["", "Deck", "a/b", "a..", "con", "x_1", "a\x00", "abcdefghijklmnopqrstuvwxyz0123456789abcde"] {
+        assert (try validate_plugin_id(id)) is .Err(_)
+    }
+    for tail in ["api=2", "id=\"b\"", "[extra]", "[permissions]\nmethods=[\"foo\"]",
+                 "[permissions]\nmethods=[\"get\",\"get\"]", "[process]\ncommand=[]"] {
+        assert (try PluginManifest.parse("$base$tail")) is .Err(_)
+    }
+    assert (try PluginManifest.parse(base.replace("1.0.0-rc.1+dev", "01.2.3"))) is .Err(_)
+    let p = Plugins.new()
+    let m = PluginManifest.parse(base)?
+    for i in 0..128u64 { m.id = "p-$i"; p.add(m, [])? }
+    m.id = "extra"
+    assert (try p.add(m, [])) is .Err(.Full(_))
+    assert p.list().len() == 128
+}
+
+test "fuzz plugins manifest inputs cannot confer reserved scopes" (seed: u64, mut t: std.Tape) {
+    let pieces = ["id", "=", " ", "a", "\n", "\"", "[", "methods", "#", "\x00", "\\", "é", "]"]
+    let s = ""
+    for _ in 0..t.pick(20) { s.push(pieces[t.pick(pieces.len())]) }
+    let reserved = UNGRANTABLE.split(", ")
+    let method = reserved[seed % reserved.len()].clone()
+    let header = "id=\"a\"\nname=\"Name\"\nversion=\"0.1.0\"\napi=1\n[permissions]\n"
+    assert (try PluginManifest.parse("${header}methods=[\"$method\"]\n$s")) is .Err(_)
+    let _ = try PluginManifest.parse(s)
+    if (try PluginManifest.parse("$header$s")) is .Ok(m) { assert !may_call(m.permissions.methods, method) }
+}

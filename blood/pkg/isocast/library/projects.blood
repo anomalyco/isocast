@@ -1,0 +1,171 @@
+namespace isocast.library
+
+// V1 session files may omit identity, location and sizes. The scanner can supply
+// those facts without granting this package filesystem access.
+pub struct SessionInfo {
+    pub id: str = "", pub folder: str = "", pub take_index: Option<u64> = .None,
+    pub file_sizes: Vec<u64> = [],
+}
+
+@derive(Copy, std.Json)
+priv struct MediaFile {
+    @std.Json(alias: "size_bytes")
+    bytes: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct Session {
+    version: u32 = 1, take_index: u64 = 1, folder: str = "",
+    @std.Json(alias: "id")
+    session: str = "",
+    @std.Json(alias: "name")
+    setup: str,
+    @std.Json(alias: "started")
+    started_at: str,
+    @std.Json(alias: "state")
+    status: str,
+    @std.Json(alias: "duration")
+    duration_seconds: Option<f64>,
+    files: Vec<MediaFile>,
+}
+
+pub struct Project {
+    pub id: str, pub name: str, pub folder: str, pub started: str, pub duration: Option<f64>,
+    pub file_count: u64, pub total_bytes: u64, pub sizes_complete: bool, pub state: str,
+    pub take_count: u64 = 1, priv time: std.time.Timestamp,
+}
+
+priv struct Take { number: u64, summary: Project }
+priv struct Group { summary: Project, takes: Vec<Take> }
+pub struct Projects { priv groups: Vec<Group> = [] }
+
+pub fn Projects.new() -> Projects { Projects {} }
+
+priv fn parse_take(bytes: [u8], info: SessionInfo) -> Take fails { Error } {
+    if bytes.len() > 16777216 { fail .Full("session") }
+    let s = std.json.decode_bytes<Session>(bytes) ?? fail .Invalid("session.json")
+    if s.version != 1 { fail .Invalid("version: expected 1") }
+    let number = info.take_index ?? s.take_index
+    if number == 0 { fail .Invalid("take_index") }
+    let id = if info.id.is_empty() { s.session.clone() } else { info.id.clone() }
+    let folder = if info.folder.is_empty() { s.folder.clone() } else { info.folder.clone() }
+    if !valid_id(id, 128) { fail .Invalid("session: expected a stable id") }
+    if folder.is_empty() || folder.len() > 32768 || has_control(folder) { fail .Invalid("folder") }
+    if s.setup.len() > 1024 || s.setup.trim().is_empty() || has_control(s.setup) { fail .Invalid("setup") }
+    let time = std.time.parse_rfc3339(s.started_at) ?? fail .Invalid("started_at: expected RFC 3339")
+    if s.duration_seconds is .Some(d) && (d < 0.0 || !std.f64.is_finite(d)) { fail .Invalid("duration_seconds") }
+    if s.status != "recording" && s.status != "complete" && s.status != "failed" && s.status != "interrupted" {
+        fail .Invalid("status: expected recording, complete, failed or interrupted")
+    }
+    let measured = !info.file_sizes.is_empty()
+    if measured && info.file_sizes.len() != s.files.len() { fail .Invalid("file_sizes") }
+    let total = 0u64
+    let complete = true
+    for i in 0..s.files.len() {
+        let size = if measured { info.file_sizes[i] } else { s.files[i].bytes ?? 0 }
+        if !measured && s.files[i].bytes is .None { complete = false }
+        total = total.checked_add(size) ?? fail .Invalid("total_bytes: overflow")
+    }
+    Take { number, summary: Project { id, folder, name: s.setup, started: s.started_at, time,
+        duration: s.duration_seconds, state: s.status, file_count: s.files.len(), total_bytes: total, sizes_complete: complete } }
+}
+
+/// Read an individual take without adding it to an index.
+pub fn Project.from_session(bytes: [u8], info: SessionInfo) -> Project fails { Error } {
+    let take = parse_take(bytes, info)?
+    take.summary
+}
+
+// Rebuild totals from distinct take numbers. A final manifest replaces its in-progress version.
+priv fn summarize(takes: Vec<Take>, incoming: Take, name: str) -> Project fails { Error } {
+    let result = incoming.summary.clone()
+    result.name = name.clone()
+    for t in takes {
+        if t.number == incoming.number { continue }
+        let s = t.summary
+        result.take_count += 1
+        result.file_count = result.file_count.checked_add(s.file_count) ?? fail .Invalid("file_count")
+        result.total_bytes = result.total_bytes.checked_add(s.total_bytes) ?? fail .Invalid("total_bytes")
+        result.sizes_complete = result.sizes_complete && s.sizes_complete
+        if result.duration is .Some(a) && s.duration is .Some(b) {
+            if !std.f64.is_finite(a + b) { fail .Invalid("duration_seconds") }
+            result.duration = .Some(a + b)
+        } else { result.duration = .None }
+        if s.time < result.time { result.time = s.time; result.started = s.started.clone() }
+        if s.state == "recording" || (result.state != "recording" && s.state == "failed") ||
+            (result.state == "complete" && s.state == "interrupted") { result.state = s.state.clone() }
+    }
+    result
+}
+
+pub fn Projects.index_session(mut p: Projects, bytes: [u8], info: SessionInfo) fails { Error } {
+    let take = parse_take(bytes, info)?
+    for i in 0..p.groups.len() {
+        if p.groups[i].summary.id != take.summary.id { continue }
+        if p.groups[i].summary.folder != take.summary.folder { fail .Conflict("folder") }
+        let summary = summarize(p.groups[i].takes, take, p.groups[i].summary.name)?
+        let at = p.groups[i].takes.find_index { t => t.number == take.number }
+        if at is .Some(j) { p.groups[i].takes[j] = take }
+        else { p.groups[i].takes.push(take) }
+        p.groups[i].summary = summary
+        return
+    }
+    p.groups.push(Group { summary: take.summary.clone(), takes: [take] })
+}
+
+pub fn Projects.list_projects(p: Projects, query: str, limit: u64) -> Vec<Project> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<Project> = []
+    for group in p.groups {
+        let s = group.summary
+        if q.is_empty() || s.id.contains(q) || std.text.ascii_lower_str(s.name).contains(q) ||
+            std.text.ascii_lower_str(s.folder).contains(q) { out.push(s.clone()) }
+    }
+    out.sort_by { a, b => if a.time == b.time { a.id.cmp(b.id) } else { b.time.cmp(a.time) } }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+/// Validate a display-name change. The caller owns any physical folder move.
+pub fn Projects.rename_project(mut p: Projects, id: str, name: str) fails { Error } {
+    check_name(name)?
+    let i = p.groups.find_index { g => g.summary.id == id } ?? fail .Missing("project.id")
+    if p.groups[i].summary.state == "recording" { fail .Locked }
+    p.groups[i].summary.name = name.clone()
+}
+
+test "projects index actual session fields, replace takes, aggregate sizes and compare offsets" {
+    let p = Projects.new()
+    let a = r#"{"version":1,"session":"show","folder":"/takes/a","setup":"Desk","started_at":"2026-05-02T13:00:00+02:00","duration_seconds":1.5,"status":"complete","files":[{"path":"program.mov","bytes":56},{"path":"iso.mov","size_bytes":10}]}"#
+    let b = r#"{"setup":"Other","started_at":"2026-05-02T11:05:00Z","status":"recording","files":[{"path":"take.mov"}]}"#
+    let other = SessionInfo { id: "second", folder: "/takes/b" }
+    p.index_session(a, SessionInfo {})?
+    p.index_session(b, other)?
+    assert p.list_projects("", 1)[0].id == "second"
+    assert !p.list_projects("", 1)[0].sizes_complete
+    assert (try p.rename_project("second", "Live")) is .Err(.Locked)
+    assert p.list_projects("DESK", 1)[0].total_bytes == 66
+    p.rename_project("show", "Interview")?
+    p.index_session(a, SessionInfo { take_index: .Some(2) })?
+    p.index_session(a, SessionInfo { take_index: .Some(2), file_sizes: [1, 2] })?
+    let page = p.list_projects("inter", 5)
+    assert page.len() == 1 && page[0].file_count == 4 && page[0].total_bytes == 69
+    assert page[0].take_count == 2 && page[0].duration == .Some(3.0) && page[0].sizes_complete
+    assert p.list_projects("", 0).is_empty() && p.list_projects("/takes/", 10).len() == 2
+}
+
+test "project rename refuses hidden names, control characters, Windows devices and path tricks" {
+    let p = Projects.new()
+    let raw = r#"{"id":"a","name":"A","folder":"/a","started":"2026-12-01T00:00:00Z","state":"complete","files":[]}"#
+    p.index_session(raw, SessionInfo {})?
+    let long = ""
+    for _ in 0..120u64 { long.push("é") }
+    p.rename_project("a", long)?
+    for bad in ["", " ", ".", ".hidden", "a.", "..", "a..b", "a/b", "a\\b", "a\x00", "x\ny", "bad:", "CON", "nul.txt", "LPT9", "$long!"] {
+        assert (try p.rename_project("a", bad)) is .Err(.Invalid(_))
+    }
+    assert p.list_projects("", 1)[0].name == long
+    assert (try Project.from_session("{}", SessionInfo {})) is .Err(_)
+    let over = raw.replace("[]", r#"[{"bytes":18446744073709551615},{"bytes":1}]"#)
+    assert (try Project.from_session(over, SessionInfo {})) is .Err(.Invalid(_))
+}

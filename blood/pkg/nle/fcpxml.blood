@@ -1,0 +1,170 @@
+namespace nle
+
+priv const XML_HEADER: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
+priv fn seconds(rate: mediatime.Rate, frames: i64) -> str {
+    if frames == 0 { return "0s" }
+    let n = frames.to_u64() * rate.den()
+    let d = rate.num()
+    let a = n
+    let b = d
+    while b != 0 { let rem = a % b; a = b; b = rem }
+    if d == a { "${n / a}s" } else { "${n / a}/${d / a}s" }
+}
+
+priv fn format_tag(mut out: str, id: u64, rate: mediatime.Rate, width: u32, height: u32) {
+    out.push("<format id=\"r$id\" frameDuration=\"${seconds(rate, 1)}\" width=\"$width\" height=\"$height\"")
+    out.push(" colorSpace=\"1-1-1 (Rec. 709)\"/>\n")
+}
+
+priv fn asset_id(m: Media, i: u64, stream: u64) -> str {
+    if m.independent && stream > 0 { "a$i-s$stream" } else { "a$i" }
+}
+
+priv fn fcp_resources(mut out: str, t: Timeline, l: Layout) {
+    out.push("<resources>\n")
+    let formats = std.BTreeMap.new<u64, u64>()
+    formats.insert((t.width.to_u64() << 32) | t.height.to_u64(), 0)
+    format_tag(mut out, 0, t.rate, t.width, t.height)
+    for i in 0..l.media.len() {
+        let m = l.media[i]
+        let key = (m.width.to_u64() << 32) | m.height.to_u64()
+        let f = formats.get_cloned(key) ?? i + 1
+        if m.width != 0 && !formats.contains(key) {
+            formats.insert(key, f)
+            format_tag(mut out, f, t.rate, m.width, m.height)
+        }
+        let attrs = " name=\"${xml(m.name)}\" start=\"0s\" duration=\"${seconds(t.rate, m.end)}\""
+        if m.width > 0 { attrs.push(" hasVideo=\"1\" format=\"r$f\" videoSources=\"1\"") }
+        if !m.streams.is_empty() {
+            let channels = 0u32
+            for s in m.streams { channels = std.num.max(channels, s.channels) }
+            attrs.push(" hasAudio=\"1\" audioSources=\"${m.streams.len()}\" audioChannels=\"$channels\"")
+            attrs.push(" audioRate=\"${m.streams[0].hz}\"")
+        }
+        attrs.push("><media-rep kind=\"original-media\" src=\"file://${url_path(m.path)}\"/></asset>\n")
+        // Independently trimmed streams cannot share a connected clip.
+        let count = if m.independent { m.streams.len() } else { 1u64 }
+        for k in 0..count { out.push("<asset id=\"${asset_id(m, i, k)}\"$attrs") }
+    }
+    out.push("</resources>\n")
+}
+
+/// A file's simultaneous audio streams travel in one connected clip.
+/// Select each channel group separately so muted stems stay muted.
+priv fn audio_selection(t: Timeline, l: Layout, i: u64, cut: Cut) -> Option<(bool, str)> {
+    let streams = l.media[cut.media].streams
+    let enabled = Vec.filled(streams.len(), false)
+    let any = false
+    for j in 0..l.lanes.len() {
+        let lane = l.lanes[j]
+        if lane.kind is .Video { continue }
+        if cut_at(lane, cut.start) is .Some(k) {
+            let b = lane.cuts[k]
+            if linked(cut, b) && (!l.media[cut.media].independent || j == i) {
+                if j < i { return .None }
+                enabled[b.stream] = t.tracks[lane.track].enabled
+                any = any || enabled[b.stream]
+            }
+        }
+    }
+    let out = ""
+    if streams.len() > 1 {
+        let channel = 1u32
+        for j in 0..streams.len() {
+            let flag = if enabled[j] { "1" } else { "0" }
+            out.push("<audio-channel-source srcCh=\"")
+            for k in 0u32..streams[j].channels {
+                if k > 0 { out.push(", ") }
+                out.push("$channel")
+                channel += 1
+            }
+            out.push("\" enabled=\"$flag\"/>")
+        }
+    }
+    .Some((any, move out))
+}
+
+priv fn connected(mut out: str, t: Timeline, l: Layout, i: u64, cut: Cut, at: i64, number: i64) {
+    let lane = l.lanes[i]
+    let track = t.tracks[lane.track]
+    let audio = lane.kind is .Audio
+    let src = if audio { "audio" } else { "video" }
+    let (enabled, selection) = if audio {
+        let .Some(pair) = audio_selection(t, l, i, cut) else { return }
+        move pair
+    } else { (track.enabled, "") }
+    let flag = if enabled { "1" } else { "0" }
+    let offset = seconds(t.rate, cut.start - at)
+    let name = xml(track.clips[cut.index].name)
+    let id = asset_id(l.media[cut.media], cut.media, if audio { cut.stream } else { 0u64 })
+    out.push("<asset-clip ref=\"$id\" lane=\"$number\" name=\"$name\" offset=\"$offset\"")
+    out.push(" start=\"${seconds(t.rate, cut.source)}\" duration=\"${seconds(t.rate, cut.end - cut.start)}\"")
+    out.push(" enabled=\"$flag\" srcEnable=\"$src\" tcFormat=\"${tc(t)}\">$selection</asset-clip>\n")
+}
+
+/// Anchor at every cut on the top enabled picture track. Empty intervals
+/// are actual spine gaps. A connected item can continue past its anchor.
+priv fn spine(mut out: str, t: Timeline, l: Layout) {
+    let primary = 0u64
+    let videos = 0u64
+    for i in 0..l.lanes.len() {
+        if l.lanes[i].kind is .Video {
+            videos += 1
+            if t.tracks[l.lanes[i].track].enabled { primary = i }
+        }
+    }
+    let edges: Vec<i64> = []
+    let cursor = 0i64
+    for c in l.lanes[primary].cuts {
+        if c.start > cursor { edges.push(c.start) }
+        edges.push(c.end)
+        cursor = c.end
+    }
+    if l.end > cursor { edges.push(l.end) }
+    let next = Vec.filled(l.lanes.len(), 0u64)
+    let at = 0i64
+    for end in edges {
+        out.push("<gap offset=\"${seconds(t.rate, at)}\" start=\"0s\" duration=\"${seconds(t.rate, end - at)}\">\n")
+        for i in 0..l.lanes.len() {
+            let lane = l.lanes[i]
+            let number = if i < videos { i.to_i64() + 1 } else { -(i - videos + 1).to_i64() }
+            while next[i] < lane.cuts.len() {
+                let cut = lane.cuts[next[i]]
+                if cut.start >= end { break }
+                connected(mut out, t, l, i, cut, at, number)
+                next[i] += 1
+            }
+        }
+        for j in 0..l.marks.len() {
+            let (a, b) = l.marks[j]
+            if a >= at && a < end {
+                let m = t.markers[j]
+                let duration = seconds(t.rate, std.num.max(1i64, b - a))
+                out.push("<marker start=\"${seconds(t.rate, a - at)}\" duration=\"$duration\"")
+                out.push(" value=\"${xml(m.name)}\" note=\"${xml(m.note)}\"/>\n")
+            }
+        }
+        out.push("</gap>\n")
+        at = end
+    }
+}
+
+pub fn export_fcpxml(t: Timeline, options: Options) -> str fails { Error } {
+    let l = layout(t)?
+    if t.rate.num() > std.u32.MAX.to_u64() { fail .InvalidRate }
+    let version = match options.fcpxml_version { .V1_10 => "1.10", .V1_11 => "1.11" }
+    let hz = match t.audio_rate {
+        32000 => "32k", 44100 => "44.1k", 48000 => "48k", 88200 => "88.2k", 96000 => "96k",
+        176400 => "176.4k", 192000 => "192k", _ => fail .InvalidRate,
+    }
+    let out = "${XML_HEADER}<!DOCTYPE fcpxml>\n<fcpxml version=\"$version\">\n"
+    fcp_resources(mut out, t, l)
+    let name = xml(t.name)
+    out.push("<library><event name=\"$name\"><project name=\"$name\"><sequence format=\"r0\"")
+    out.push(" duration=\"${seconds(t.rate, l.end)}\" tcStart=\"0s\" tcFormat=\"${tc(t)}\"")
+    out.push(" audioLayout=\"stereo\" audioRate=\"$hz\"><spine>\n")
+    spine(mut out, t, l)
+    out.push("</spine></sequence></project></event></library></fcpxml>\n")
+    out
+}

@@ -1,0 +1,86 @@
+namespace isocastd
+
+priv struct Mixer {
+    graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
+    clip: Option<u32> = .None, origin: u64 = 0,
+    enabled: bool, delay: u32, bytes: [u8; 256] = [0; 256],
+}
+
+priv fn mixer(setup: isocast.proto.Setup, delay: u32) -> Mixer fails { Fault } {
+    let config = audiograph.Config { max_inputs: 1, max_buses: 1, max_inserts: 0, filters_per_strip: 1, delay_frames: 4096 }
+    let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
+    let input = audiograph.Input.new(48000, true)
+    let enabled = false
+    for src in setup.sources {
+        if src.kind != "tone" { continue }
+        enabled = !src.muted
+        input.strip.pan = src.pan.to_f32()
+        input.strip.gain = std.f64.pow(10.0, src.gain_db/20.0).to_f32()
+        break
+    }
+    let spec = audiograph.Spec { inputs: [input], buses: [audiograph.Bus.new()],
+        routes: [audiograph.Route { source: .Input(0), bus: 0, gain: 1.0 }] }
+    let plan = audiograph.compile(spec) ?? fail fault("audio plan")
+    if audiograph.apply_plan(mut graph, move plan) is .Err(_) { fail fault("audio plan capacity") }
+    let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
+    let frame = audiograph.Framer.new(1024, rate, 0, 1) ?? fail fault("AAC framer")
+    Mixer { graph, frame, enabled, delay }
+}
+
+priv fn audio_session(kbps: u64) -> codec.AudioSession
+    needs { codec.audiotoolbox.Sys, codec.audiotoolbox.Scope } fails { Fault } {
+    let layout = frame.AudioLayout { channels: 2, sample_rate: 48000, channel_mask: 3 }
+    let cfg = codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024, format: .F32Planar, kbps: kbps.to_u32() }
+    codec.audiotoolbox.open_with(cfg, .Constant) catch { e => fail fault("AudioToolbox: $e") }
+}
+
+priv fn audio_out(b: Bridge, mut route: Router, mut a: codec.AudioSession, dest: u64, epoch: u64)
+    needs { Native, codec.AudioEncoder, reactor.Reactor, codec.audiotoolbox.Sys } fails { Fault } {
+    loop {
+        let item = codec.AudioEncoder.poll(mut a) ?? fail fault("AAC poll")
+        let .Some(p) = item else { break }
+        if p.kind is .Config { codec.audiotoolbox.release_packet(p.token); continue }
+        p.epoch = epoch
+        send_packet(b, mut route, dest, p, true)?
+    }
+}
+
+priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut a: codec.AudioSession, mut shm: ipc.Region,
+    d: Demand, dest: u64, end: u64, final: bool)
+    needs { Native, codec.AudioEncoder, codec.audiotoolbox.Sys, codec.audiotoolbox.Scope, reactor.Reactor, ipc.Shm } fails { Fault } {
+    let target = if final { ((end+1023)/1024)*1024 } else { end }
+    while m.cursor < target {
+        let block = audiograph.Block.silence()
+        if !d.covered && m.clip is .Some(id) && m.cursor < end {
+            if !Native.clip_pcm(id, m.origin+m.cursor, mut block.samples[0..128]) { fail fault("audio decode") }
+            for i in 0u64..128 { block.samples[i+128] = block.samples[i] }
+        } else if !d.covered && m.enabled && m.cursor < end {
+            for i in 0u64..128 {
+                let n = (m.cursor+i)%48000
+                if n < 480 {
+                    let x = (0.5 * std.f64.sin(n.to_f64()*std.f64.PI/24.0)).to_f32()
+                    block.samples[i] = x
+                    block.samples[i+128] = x
+                }
+            }
+        }
+        m.graph.push_input(0, d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("audio input")
+        m.graph.process(d.epoch, 0)
+        let mixed = m.graph.bus(0) ?? fail fault("program bus")
+        let chunks = m.frame.push(m.generation, (m.cursor*2940).to_i64(), mixed) ?? fail fault("AAC framing")
+        m.cursor += 128
+        for chunk in chunks {
+            codec.audiotoolbox.submit_pcm(mut a, chunk.samples, 1024, 2, chunk.pts, m.generation) catch { e => fail fault("AAC submit: $e") }
+            audio_out(b, mut route, mut a, dest, d.epoch)?
+        }
+    }
+    let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
+    ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+    if final {
+        codec.AudioEncoder.flush(mut a) ?? fail fault("AAC drain")
+        audio_out(b, mut route, mut a, dest, d.epoch)?
+        m.generation += 1
+        m.cursor = 0
+        m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
+    }
+}

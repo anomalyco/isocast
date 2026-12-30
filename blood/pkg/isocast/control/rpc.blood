@@ -1,0 +1,324 @@
+namespace isocast.control
+
+priv fn request_stop(mut c: Controller, mut out: Outcome) {
+    if c.rec_state is .Stopping | .Idle { return }
+    c.rec_state = .Stopping
+    out.effects.push(.StopRecording)
+}
+
+priv fn stop(mut c: Controller, mut out: Outcome, req: isocast.proto.Request, method: isocast.proto.Method, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    let shutdown = method is .Shutdown | .ShutdownIfIdle
+    if method is .ShutdownIfIdle && (c.session.is_some() || is_streaming(c)) {
+        fail wrong("shutdown_if_idle: output active; stopped: false")
+    }
+    let target = isocast.proto.get(req.params, "session")
+    if !shutdown && !target.is_null() {
+        let .Some(id) = target.as_str() else { fail isocast.proto.invalid("session: expected the session id from start") }
+        if c.session is .Some(s) && s.manifest.session != id { fail wrong("session: a different recording is active") }
+    }
+    if c.session.is_some() && !(method is .RequestStop) { defer_reply(mut c, mut out, req, false)? }
+    if shutdown {
+        c.shutdown_requested = true
+        if is_streaming(c) || c.session.is_some() { stop_stream(mut c, mut out, ms) }
+    }
+    let .Some(s) = c.session else {
+        if shutdown { out.effects.push(.Exit); return .Null }
+        fail wrong("stop: no recording is active")
+    }
+    let accepted = isocast.proto.object([("session_id", isocast.proto.value(s.number)), ("session", isocast.proto.string(s.manifest.session)),
+        ("files", isocast.proto.value(isocast.proto.paths(s.manifest))), ("finalizing", isocast.proto.value(true))])
+    request_stop(mut c, mut out)
+    if method is .RequestStop || req.notification { return accepted }
+    .Null
+}
+
+priv fn dispatch(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    let method = isocast.proto.parse_method(req.method)?
+    let authority = isocast.proto.attributed(caller, req.by)
+    let params = req.params
+    isocast.proto.authorize(authority, req.method, params)?
+    isocast.proto.check_params(method, params)?
+    if c.shutdown_requested && !(method is .Status | .Stop | .RequestStop | .Get) { fail wrong("shutdown: engine is stopping") }
+    if isocast.proto.text(params, "canvas", "main") != "main" {
+        fail isocast.proto.RpcError { code: isocast.proto.UNSUPPORTED, message: "canvas: this command supports main" }
+    }
+    match method {
+        .Hello => hello(c),
+        .Status => status(c, tick, ms),
+        .Devices => devices(c),
+        .Get => isocast.proto.live_result(c.setup, c.revision),
+        .Plan | .Apply => configure(mut c, mut out, authority, params, method is .Apply)?,
+        .Start => start(mut c, mut out, authority, params, tick, ms)?,
+        .Stop | .RequestStop | .Shutdown | .ShutdownIfIdle => stop(mut c, mut out, req, method, ms)?,
+        .Pause | .Resume => pause_recording(mut c, mut out, tick, method is .Pause)?,
+        .Split => split(mut c, mut out, tick, ms)?,
+        .Marker => {
+            let back = isocast.proto.get(params, "back_seconds")
+            if !back.is_null() && back.as_f64().is_none() { fail isocast.proto.invalid("back_seconds: expected a number") }
+            stamp(mut c, isocast.proto.text(params, "label", ""), back.as_f64() ?? 0.0, tick, mut out)?
+        },
+        .SwitchScene | .Preview | .Take => switch_scene(mut c, mut out, method, params, tick)?,
+        .Cover => cover(mut c, mut out, params)?,
+        .Engine => {
+            let .Some(on) = isocast.proto.get(params, "running").as_bool() else { fail isocast.proto.invalid("running: expected true or false") }
+            if !on && (c.session.is_some() || is_streaming(c)) { fail wrong("engine: stop active outputs first") }
+            if on && c.engine_state is .Idle { c.engine_state = .Starting; out.effects.push(.StartEngine) }
+            if !on && !(c.engine_state is .Idle | .Stopping) { c.engine_state = .Stopping; out.effects.push(.StopEngine) }
+            engine_info(c)
+        },
+        .StreamStart => start_stream(mut c, mut out, params, ms)?,
+        .StreamStop => {
+            let only = isocast.proto.strings(isocast.proto.get(params, "only"))
+            if !only.is_empty() && !(only == ["main"] && c.setup.stream.destinations.is_empty()) { fail isocast.proto.RpcError { code: isocast.proto.UNSUPPORTED, message: "only: omit to stop all destinations" } }
+            if is_streaming(c) { defer_reply(mut c, mut out, req, true)? }
+            stop_stream(mut c, mut out, ms)
+            streaming(c, ms)
+        },
+        .StreamKeySet | .StreamKeyClear => stream_key(mut c, mut out, authority, params, method is .StreamKeySet)?,
+        .ShowGet | .ShowList => shows(c, params, tick, method is .ShowList)?,
+        .Doctor => doctor(c, params)?,
+        .DebugStatus => debug_status(c),
+        .DebugSet => debug_set(mut c, mut out, params, ms)?,
+        .Watch => watch(mut c, req)?,
+    }
+}
+
+/// Effects are ordered. The driver must commit atomic writes before sending
+/// the associated reply and flush all responses before executing Exit.
+/// An empty immediate reply denotes a notification (no response on the wire).
+pub fn handle_rpc(mut c: Controller, caller: isocast.proto.Caller, req: isocast.proto.Request, now_tick: i64, now_ms: u64) -> Outcome {
+    let out = outcome()
+    let answer = try dispatch(mut c, mut out, caller, req, now_tick, now_ms)
+    event_by(caller, mut out)
+    if !req.notification && !(out.reply is .Deferred(_)) {
+        out.reply = .Immediate(match answer {
+            .Ok(v) => isocast.proto.success(req.id, v),
+            .Err(err) => isocast.proto.failure(req.id, err),
+        })
+    }
+    out
+}
+
+priv fn example() -> Controller fails { isocast.proto.RpcError } {
+    Controller.new(isocast.proto.parse_setup("{\"version\":1,\"name\":\"test\",\"canvas\":{\"width\":5120,\"height\":2880,\"fps\":30},\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"hevc\"},\"width\":1920,\"height\":1080}},\"sources\":[{\"id\":\"bars\",\"kind\":\"test_pattern\"}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\"}]}],\"stream\":{\"service\":\"twitch\",\"width\":1920,\"height\":1080}}")?)
+}
+priv fn call(mut c: Controller, name: str, params: std.json.Value, sec: i64) -> Outcome {
+    let req = isocast.proto.Request { method: name.clone(), params: params.clone(), id: isocast.proto.string("rpc"), client_id: 7 }
+    handle_rpc(mut c, .LocalPerson { by: "cli" }, req, sec * 141120000, sec.to_u64() * 1000)
+}
+priv fn result(o: Outcome) -> std.json.Value fails { isocast.proto.RpcError } {
+    let .Immediate(raw) = o.reply else { fail wrong("deferred") }
+    let reply = isocast.proto.parse_json(raw)?
+    if !isocast.proto.get(reply, "error").is_null() { fail wrong(isocast.proto.text(isocast.proto.get(reply, "error"), "message", "")) }
+    isocast.proto.get(reply, "result")
+}
+priv fn begin(mut c: Controller) -> str fails { isocast.proto.RpcError } {
+    let first = result(call(mut c, "start", .Null, 0))?
+    let id = isocast.proto.text(first, "session", "")
+    let _ = handle_signal(mut c, .RecordingStarted(id.clone()), 0, 0)
+    id
+}
+
+test "controller checks revisions, validates atomically and filters watch events" {
+    let c = example()?
+    let _ = result(call(mut c, "watch", isocast.proto.parse_json("{\"kinds\":[\"setup_changed\"]}")?, 0))?
+    let p = isocast.proto.parse_json("{\"revision\":0,\"patch\":{\"name\":\"next\"}}")?
+    let old = view_of(c)
+    let edit = call(mut c, "apply", p, 0)
+    assert isocast.proto.number(result(edit)?, "revision", 0) == 1
+    assert old.setup.name == "test" && c.setup.name == "next"
+    assert edit.effects[0] is .SaveSetupAtomic { .. } && edit.effects[1] is .ReconfigureEngine(_)
+    assert edit.events[0].clients == [7u64]
+    let stale = call(mut c, "apply", p, 0)
+    assert stale.reply is .Immediate(error) && error.contains("-32001") && error.contains("revision 1")
+    let bad = call(mut c, "apply", isocast.proto.parse_json("{\"revision\":1,\"patch\":{\"canvas\":{\"fsp\":1}}}")?, 0)
+    assert bad.reply is .Immediate(error) && error.contains("canvas.fsp")
+    assert bad.effects.is_empty() && c.revision == 1
+    let _ = handle_signal(mut c, .ClientClosed(7), 0, 0)
+    assert c.watchers.is_empty()
+}
+
+test "controller recording markers pause split and stop share the take clock" {
+    let c = example()?
+    let id = begin(mut c)?
+    let first = result(call(mut c, "marker", isocast.proto.parse_json("{\"label\":\"first\"}")?, 1))?
+    assert isocast.proto.get(first, "time_seconds").as_f64() == .Some(1.0)
+    let _ = result(call(mut c, "pause", .Null, 2))?
+    let resume_reply = result(call(mut c, "resume", .Null, 3))?
+    assert isocast.proto.get(resume_reply, "paused_seconds").as_f64() == .Some(1.0)
+    let split_reply = result(call(mut c, "split", .Null, 4))?
+    assert isocast.proto.text(split_reply, "begins_at", "").contains("00:00:05")
+    let report = Report { session: id.clone(), take: 1, files: [FileStats { source: "program", frames: 120, duration_seconds: 4.0 }] }
+    let split_done = handle_signal(mut c, .SplitCompleted(report), 705600000, 5000)
+    assert split_done.effects[0] is .SaveManifestAtomic(m) && m.status == "complete" && m.pauses.len() == 1 && m.duration_seconds == .Some(4.0)
+    let _ = result(call(mut c, "marker", isocast.proto.parse_json("{\"label\":\"second\"}")?, 6))?
+    let moved = result(call(mut c, "marker", isocast.proto.parse_json("{\"label\":\"closed take\",\"back_seconds\":5}")?, 6))?
+    assert isocast.proto.number(moved, "take", 0) == 2 && isocast.proto.get(moved, "time_seconds").as_f64() == .Some(0.0)
+    let stop = call(mut c, "stop", .Null, 7)
+    assert stop.reply is .Deferred(1) && stop.effects[0] is .StopRecording
+    let last = Report { session: id, take: 2, files: [FileStats { source: "program", frames: 60, duration_seconds: 2.0 }] }
+    let stopped = handle_signal(mut c, .RecordingStopped(last), 987840000, 7000)
+    assert stopped.effects[1] is .Respond { waiter: 1, client: 7, .. }
+    assert c.rec_state is .Idle && c.pending_stop_waiters.is_empty()
+    let show = result(call(mut c, "show_get", .Null, 8))?
+    let marks = isocast.proto.items(isocast.proto.get(show, "markers"))
+    assert marks.len() == 3 && isocast.proto.text(marks[1], "label", "") == "closed take"
+    assert isocast.proto.get(isocast.proto.get(marks[1], "clocks"), "take-2").as_f64() == .Some(0.0)
+    let clocks = isocast.proto.items(isocast.proto.get(show, "clocks"))
+    assert clocks.len() == 2 && isocast.proto.get(clocks[0], "paused_seconds").as_f64() == .Some(1.0)
+}
+
+test "shutdown waits for matching finalization, even with a disconnected waiter" {
+    let c = example()?
+    let id = begin(mut c)?
+    let _ = result(call(mut c, "stream_start", .Null, 1))?
+    assert call(mut c, "shutdown_if_idle", .Null, 1).effects.is_empty()
+    assert !c.shutdown_requested
+    let stopping = call(mut c, "shutdown", .Null, 1)
+    assert stopping.effects.len() == 2 && stopping.effects[0] is .StopStream && stopping.effects[1] is .StopRecording
+    assert stopping.reply is .Deferred(_)
+    let _ = handle_signal(mut c, .ClientClosed(7), 0, 0)
+    let stale = Report { session: "old", take: 1, files: [] }
+    assert handle_signal(mut c, .RecordingStopped(stale), 0, 0).effects.is_empty()
+    let done = handle_signal(mut c, .RecordingStopped(Report { session: id, take: 1, files: [] }), 141120000, 1000)
+    assert done.effects.len() == 2 && done.effects[0] is .SaveManifestAtomic(_) && done.effects[1] is .Exit
+}
+
+test "cover epoch advances on every command; MCP can hide but cannot reveal" {
+    let c = example()?
+    let req = isocast.proto.Request { method: "cover", params: isocast.proto.parse_json("{\"on\":true}")?, by: "mcp:client" }
+    let local = isocast.proto.Caller.LocalPerson { by: "cli" }
+    for i in 0..2 { let _ = result(handle_rpc(mut c, local, req, 0, 0))? }
+    let off = isocast.proto.parse_json("{\"on\":false}")?
+    req.params = off.clone()
+    assert handle_rpc(mut c, local, req, 0, 0).effects.is_empty()
+    assert c.cover.on && c.cover.epoch == 2
+    let _ = result(call(mut c, "cover", off, 0))?
+    assert !c.cover.on && c.cover.epoch == 3
+}
+
+test "secret payload appears only in the store effect" {
+    let c = example()?
+    let params = isocast.proto.parse_json("{\"key\":\"sensitive-example\"}")?
+    let out = call(mut c, "stream_key_set", params, 0)
+    assert out.effects[0] is .StoreSecret { key, .. } && key == "sensitive-example"
+    assert out.events.is_empty() && !result(out)?.encode().contains("sensitive-example")
+    for method in ["get", "status"] { assert !result(call(mut c, method, .Null, 0))?.encode().contains("sensitive-example") }
+    let bad = call(mut c, "stream_key_set", isocast.proto.parse_json("{\"key\":\"sensitive-example invalid\"}")?, 0)
+    assert bad.reply is .Immediate(msg) && !msg.contains("sensitive-example") && msg.contains("error")
+    assert !isocast.proto.setup_json(view_of(c).setup).contains("sensitive-example")
+}
+
+test "incident grows from live status into manifest and doctor" {
+    let c = example()?
+    let id = begin(mut c)?
+    let incident = isocast.proto.Incident { incident_id: 1, scope: "source", owner_id: "bars", state: "ended_early",
+        fault_kind: "capture_stopped", reason: "injected capture failure", fps: 30, first_lost_slot: 3, end_slot_exclusive: 8 }
+    let _ = handle_signal(mut c, .EncoderIncident { session: id.clone(), take: 1, incident: incident.clone() }, 40000000, 300)
+    assert status(c, 40000000, 300).encode().contains("capture_stopped")
+    incident.end_slot_exclusive = 30
+    let done = handle_signal(mut c, .RecordingStopped(Report { session: id, take: 1, files: [], incidents: [incident] }), 141120000, 1000)
+    assert done.effects[0] is .SaveManifestAtomic(m) && m.video_recovery.incident_count == 1 &&
+        m.video_recovery.incidents[0].lost_slots == 27 && m.status == "failed"
+    assert result(call(mut c, "doctor", .Null, 1))?.encode().contains("[3, 30)")
+}
+
+test "advisor flags 5K while the compiled stream demands only 1080p" {
+    let c = example()?
+    let report = advise(c)
+    assert (report.findings.find_index { f => f.id == "canvas.oversized" }).is_some()
+    let graph = build_graph(c)?
+    let plan = mediagraph.compute_demand(graph, [stream_demand(c)?])?
+    assert plan.get(MAIN_CANVAS) is .Some(d) && d.video is .Some(v) && v.width == 1920 && v.height == 1080
+    assert plan.get(FIRST_SOURCE) is .Some(d) && d.video is .Some(v) && v.width == 1920
+}
+priv fn defer_reply(mut c: Controller, mut out: Outcome, req: isocast.proto.Request, stream: bool) fails { isocast.proto.RpcError } {
+    if req.notification { return }
+    if c.next_token == std.u64.MAX || c.pending_stop_waiters.len() + c.stream_waiters.len() >= 1024 {
+        fail wrong("stop: too many pending replies")
+    }
+    c.next_token += 1
+    let waiter = Waiter { token: c.next_token, client: req.client_id, id: req.id.clone() }
+    if stream { c.stream_waiters.push(waiter) } else { c.pending_stop_waiters.push(waiter) }
+    out.reply = .Deferred(c.next_token)
+}
+test "stream stop waits for final counters and shutdown_if_idle refuses a live stream" {
+    let c = example()?
+    let _ = result(call(mut c, "stream_start", .Null, 1))?
+    let _ = handle_signal(mut c, .StreamStateChanged { state: .Live, stats: StreamStats {} }, 0, 2000)
+    let busy = call(mut c, "shutdown_if_idle", .Null, 2)
+    assert busy.reply is .Immediate(msg) && msg.contains("-32001") && !c.shutdown_requested
+    let stopping = call(mut c, "stream_stop", .Null, 8)
+    assert stopping.reply is .Deferred(1) && stopping.effects[0] is .StopStream
+    let stats = StreamStats { frames_sent: 210, elapsed_seconds: 7.0 }
+    let done = handle_signal(mut c, .StreamStateChanged { state: .Idle, stats }, 0, 8000)
+    assert done.effects[0] is .Respond { json, .. } && json.contains("\"frames_sent\":210") && json.contains("offline")
+    assert call(mut c, "shutdown_if_idle", .Null, 9).effects[0] is .Exit
+}
+
+test "timed start, low disk and transport retries request one stop; stale sessions cannot stop a new take" {
+    let c = example()?
+    let timed = call(mut c, "start", isocast.proto.parse_json("{\"seconds\":0.5}")?, 0)
+    assert timed.effects[0] is .StartRecording { deadline: .Some(70560000), .. }
+    let stale = call(mut c, "stop", isocast.proto.parse_json("{\"session\":\"old\"}")?, 0)
+    assert stale.effects.is_empty() && c.rec_state is .Starting
+    assert handle_signal(mut c, .Tick, 70560000, 500).effects[0] is .StopRecording
+    assert handle_signal(mut c, .DiskLow, 70560000, 500).effects.is_empty()
+    assert call(mut c, "request_stop", .Null, 1).effects.is_empty()
+}
+
+test "wire unknown method returns the request id and notifications stay silent" {
+    let c = example()?
+    let err = call(mut c, "missing", .Null, 0)
+    assert err.reply is .Immediate(msg) && msg.contains("\"id\":\"rpc\"") && msg.contains("-32601") && msg.contains("stream_start")
+    let req = isocast.proto.parse_request("{\"jsonrpc\":\"2.0\",\"method\":\"status\"}")?
+    assert handle_rpc(mut c, .LocalPerson { by: "cli" }, req, 0, 0).reply is .Immediate("")
+}
+/// A socket driver supplies the trusted client id independently of the
+/// envelope. Ill-formed frames have no attributable JSON-RPC request id.
+pub fn handle_wire(mut c: Controller, caller: isocast.proto.Caller, client_id: u64, line: str, now_tick: i64, now_ms: u64) -> Outcome {
+    let req = try { isocast.proto.parse_request(line)? } catch {
+        err => { return Outcome { reply: .Immediate(isocast.proto.failure(.Null, err)) } }
+    }
+    req.client_id = client_id
+    handle_rpc(mut c, caller, req, now_tick, now_ms)
+}
+
+test "remote setup edits cannot redirect credentials or spoof local authority" {
+    let c = example()?
+    let peer = isocast.proto.Caller.RemotePeer { id: "3", name: "operator" }
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"apply\",\"by\":\"cli\",\"id\":4,\"params\":{\"revision\":0,\"patch\":{\"stream\":{\"server\":\"rtmps://example.org/live\"}}}}"
+    let reply = handle_wire(mut c, peer, 21, line, 0, 0)
+    assert reply.reply is .Immediate(raw) && raw.contains("-32002") && !raw.contains("example.org")
+    assert c.revision == 0 && reply.effects.is_empty()
+    assert handle_wire(mut c, peer, 21, "{", 0, 0).reply is .Immediate(err) && err.contains("-32700")
+}
+test "offline IRL source switches to fallback once after the configured hold" {
+    let c = example()?
+    let lost = Signal.SourceHealth { id: "bars", health: capture.Health { state: .Offline } }
+    let freeze = handle_signal(mut c, lost, 0, 0)
+    assert freeze.effects[0] is .Failover { transition: .FreezeLast, .. }
+    assert handle_signal(mut c, lost, 0, 501).effects.is_empty()
+    let fallback = handle_signal(mut c, lost, 0, 1000)
+    assert fallback.effects[0] is .Failover { transition: .SwitchTo { target_id: 0, .. }, .. }
+    assert build_graph(c)?.node(0).is_some()
+    assert handle_signal(mut c, lost, 0, 1500).effects.is_empty()
+}
+
+test "an invalid setup cannot inject a stream key, and an ungranted plugin cannot clear one" {
+    let c = example()?
+    let patch = isocast.proto.parse_json("{\"revision\":0,\"patch\":{\"stream\":{\"key\":\"sensitive-example\"}}}")?
+    let out = call(mut c, "apply", patch, 0)
+    assert out.effects.is_empty() && c.revision == 0
+    assert out.reply is .Immediate(raw) && raw.contains("stream_key_set") && !raw.contains("sensitive-example")
+    let plugin = isocast.proto.Caller.Plugin { id: "test", scopes: ["get"] }
+    let req = isocast.proto.Request { method: "stream_key_clear" }
+    assert handle_rpc(mut c, plugin, req, 0, 0).effects.is_empty()
+}
+
+test "source-keyed setup patches keep the scene rectangle and unrelated inputs" {
+    let c = example()?
+    let params = isocast.proto.parse_json("{\"revision\":0,\"patch\":{\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\",\"rect\":{\"x\":6}}]}]}}")?
+    let _ = result(call(mut c, "apply", params, 0))?
+    assert c.setup.scenes[0].items[0].x == 6.0 && c.setup.sources[0].id == "bars"
+}

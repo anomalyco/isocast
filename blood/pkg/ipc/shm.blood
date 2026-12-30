@@ -1,0 +1,170 @@
+namespace ipc
+
+pub const MAGIC: u32 = 0x314d4853
+pub const VERSION: u16 = 1
+
+/// Native endian, payload starts at +64. Sequence zero is unpublished. An
+/// even, nonzero sequence must match on both sides of the atomic payload copy.
+@repr(C) @align(64) @derive(Copy)
+pub struct SeqlockHeader {
+    pub magic: u32, pub version: u16, pub reserved: u16, pub payload_cap: u32,
+    pub payload_len: u32, pub seq: u64, pub epoch: u64, pub padding: [u64; 4],
+}
+
+@derive(Copy, std.Eq)
+pub struct SnapshotMeta { pub seq: u64, pub epoch: u64, pub payload_len: u32 }
+
+@derive(Copy)
+pub struct Region.Issuer { priv id: u64 }
+pub fn Region.Issuer.next() -> Region.Issuer { Region.Issuer { id: std.sync.next_unique_id() } }
+pub fn Region.Issuer.id(i: Region.Issuer) -> u64 { i.id }
+
+pub linear struct Region { priv issuer: u64, priv key: u64 }
+pub fn Region.mint(i: Region.Issuer, key: u64) -> Region { Region { issuer: i.id, key } }
+pub fn Region.key(r: Region, i: Region.Issuer) -> u64 fails { Error } {
+    if r.issuer == 0 || r.issuer != i.id { fail .InvalidHandle }
+    r.key
+}
+pub fn Region.abandon(move r: Region) { let Region { .. } = move r }
+
+/// Single writer; each open has an independent cursor. Intermediate samples
+/// may be skipped. Use dst only on Some: a racing copy may have dirtied it.
+pub shareable service Shm {
+    fn create(name: str, cap: u32) -> Region fails { Error }
+    fn open_readonly(name: str) -> Region fails { Error }
+    fn publish(mut r: Region, epoch: u64, bytes: [u8]) fails { Error }
+    fn try_read(r: Region, mut dst: [u8]) -> Option<SnapshotMeta> fails { Error }
+    fn unlink(name: str) fails { Error }
+    fn close(move r: Region)
+}
+
+pub layer Shm.Disabled: Shm {
+    fn create(_name: str, _cap: u32) -> Region fails { Error } { fail .Disabled }
+    fn open_readonly(_name: str) -> Region fails { Error } { fail .Disabled }
+    fn publish(mut _r: Region, _epoch: u64, _bytes: [u8]) fails { Error } { fail .Disabled }
+    fn try_read(_r: Region, mut _dst: [u8]) -> Option<SnapshotMeta> fails { Error } { fail .Disabled }
+    fn unlink(_name: str) fails { Error } { fail .Disabled }
+    fn close(move r: Region) { r.abandon() }
+}
+
+/// Portable POSIX subset including Darwin's short name limit.
+pub fn validate_name(name: str) fails { Error } {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() < 2 || bytes.len() > 31 || bytes[0] != '/' || name == "/." || name == "/.." { fail .Invalid }
+    for i in 1u64..bytes.len() { if bytes[i] == '/' || bytes[i] == 0 { fail .Invalid } }
+}
+
+priv struct Segment {
+    priv name: str, priv cap: u32, priv refs: u64 = 0, priv epoch: u64 = 0,
+    priv seq: u64 = 0, priv data: Vec<u8> = [],
+}
+@derive(Copy)
+priv struct View { priv index: u64, priv writer: bool, priv seen: u64 = 0, priv live: bool = true }
+priv struct Store { priv segments: Vec<Segment> = [], priv views: Vec<View> = [] }
+
+priv fn attach(mut s: Store, name: str, cap: u32) -> u64 fails { Error } {
+    validate_name(name)?
+    let i = 0u64
+    while i < s.segments.len() && s.segments[i].name != name { i += 1 }
+    if cap == 0 {
+        if i == s.segments.len() { fail .NotFound }
+    } else {
+        if i < s.segments.len() { fail .Exists }
+        i = 0
+        while i < s.segments.len() && (s.segments[i].refs > 0 || s.segments[i].name != "") { i += 1 }
+        let segment = Segment { name: name.clone(), cap }
+        if i == s.segments.len() { s.segments.push(segment) } else { s.segments[i] = segment }
+    }
+    s.segments[i].refs += 1
+    let view = View { index: i, writer: cap != 0 }
+    let k = 0u64
+    while k < s.views.len() && s.views[k].live { k += 1 }
+    if k == s.views.len() { s.views.push(view) } else { s.views[k] = view }
+    k
+}
+
+pub layer Shm.Sim: Shm {
+    let issuer: Region.Issuer = Region.Issuer.next()
+    let store: Shared<Mutex<Store>> = Shared.new_mutex(Store {})
+
+    fn create(name: str, cap: u32) -> Region fails { Error } {
+        if cap == 0 || cap > MAX_BYTES { fail .Invalid }
+        Region.mint(issuer, store.with_mutex { mut s => attach(mut s, name, cap)? })
+    }
+    fn open_readonly(name: str) -> Region fails { Error } {
+        Region.mint(issuer, store.with_mutex { mut s => attach(mut s, name, 0)? })
+    }
+    fn publish(mut r: Region, epoch: u64, bytes: [u8]) fails { Error } {
+        let k = r.key(issuer)?
+        store.with_mutex { mut s =>
+            if !s.views[k].writer { fail .Denied }
+            let i = s.views[k].index
+            if bytes.len() > s.segments[i].cap.to_u64() || s.segments[i].seq == std.u64.MAX - 1 { fail .Oversize }
+            s.segments[i].data.clear()
+            s.segments[i].data.push_bytes(bytes)
+            s.segments[i].epoch = epoch
+            s.segments[i].seq += 2
+        }
+    }
+    fn try_read(r: Region, mut dst: [u8]) -> Option<SnapshotMeta> fails { Error } {
+        let k = r.key(issuer)?
+        let want = dst.len()
+        let result: Option<(SnapshotMeta, Vec<u8>)> = store.with_mutex { mut s =>
+            let i = s.views[k].index
+            let seq = s.segments[i].seq
+            if seq == s.views[k].seen { return .None }
+            let n = s.segments[i].data.len()
+            if want < n { fail .Oversize }
+            s.views[k].seen = seq
+            let meta = SnapshotMeta { seq, epoch: s.segments[i].epoch, payload_len: n.to_u32() }
+            .Some((meta, s.segments[i].data.clone()))
+        }
+        let .Some((meta, data)) = move result else { return .None }
+        let _ = std.slice.copy_bytes(mut dst, data.view_of())
+        .Some(meta)
+    }
+    fn unlink(name: str) fails { Error } {
+        validate_name(name)?
+        store.with_mutex { mut s =>
+            for i in 0u64..s.segments.len() {
+                if s.segments[i].name == name {
+                    s.segments[i].name = ""
+                    if s.segments[i].refs == 0 { s.segments[i].data = [] }
+                    return
+                }
+            }
+            fail .NotFound
+        }
+    }
+    fn close(move r: Region) {
+        let key = try r.key(issuer)
+        r.abandon()
+        if key is .Ok(k) {
+            store.with_mutex { mut s =>
+                let i = s.views[k].index
+                s.views[k].live = false
+                s.segments[i].refs -= 1
+                if s.segments[i].refs == 0 && s.segments[i].name == "" { s.segments[i].data = [] }
+            }
+        }
+    }
+}
+
+test "two cursors survive unlink and ignore a different issuer" {
+    assert std.mem.size_of<SeqlockHeader>() == 64 && std.mem.align_of<SeqlockHeader>() == 64
+    provide { Shm.Sim } {
+        let w = Shm.create("/x", 4)?
+        defer Shm.close(move w)
+        let r = Shm.open_readonly("/x")?
+        defer Shm.close(move r)
+        Shm.unlink("/x")?
+        let buf = [0u8; 4]
+        assert (try Shm.publish(mut r, 1, b"")) is .Err(.Denied)
+        assert (try Shm.publish(mut w, 1, b"12345")) is .Err(.Oversize)
+        assert Shm.try_read(r, mut buf)?.is_none()
+        Shm.publish(mut w, 3, b"abcd")?
+        assert Shm.try_read(r, mut buf)? is .Some(m) && m.seq == 2 && m.epoch == 3
+        assert Shm.try_read(r, mut buf)?.is_none() && Shm.try_read(w, mut buf)?.is_some()
+        provide { Shm.Sim } { assert (try Shm.try_read(w, mut buf)) is .Err(.InvalidHandle) }
+    }
+}

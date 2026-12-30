@@ -1,0 +1,424 @@
+namespace audiograph
+
+priv struct Bridge { send: Block, key: Block, wet: Block, active: bool, valid: bool, epoch: u64 }
+
+priv fn bridge() -> Bridge {
+    Bridge { send: Block.silence(), key: Block.silence(), wet: Block.silence(), active: false, valid: false, epoch: 0 }
+}
+
+@derive(Copy)
+priv struct Level { left: f32, right: f32 }
+
+pub struct Engine {
+    priv config: Config, priv plan: Plan, priv epoch: frame.Epoch, priv cursor: u64,
+    priv banks: Vec<f32>, priv pcm: Vec<f32>, priv captures: Vec<Capture>, priv history: Vec<f32>,
+    priv pre: Vec<Block>, priv post: Vec<Block>, priv outputs: Vec<Block>, priv bridges: Vec<Bridge>,
+    priv lines: Vec<f32>, priv states: Vec<Envelope>, priv levels: Vec<Level>,
+    priv meters: MeterSnapshot, priv windows: Vec<Window>, priv energy: Vec<f64>,
+}
+
+pub fn Engine.new(config: Config) -> Engine fails { Error } {
+    let inputs = config.max_inputs.to_u64()
+    let buses = config.max_buses.to_u64()
+    let size = inputs+buses
+    let slots = size*config.filters_per_strip.to_u64()
+    if inputs == 0 || buses == 0 || size > 8192 || slots > 1048576 || config.delay_frames > 16777216 {
+        fail .Capacity
+    }
+    Engine { config, plan: empty_plan(), epoch: frame.Epoch.new(0), cursor: 0,
+             banks: banks(), pcm: Vec.filled(inputs*STRIDE*2, 0.0f32), captures: Vec.filled(inputs, capture()?),
+             history: Vec.filled(inputs*4096, 0.0f32), pre: Vec.filled(inputs, Block.silence()),
+             post: Vec.filled(size, Block.silence()), outputs: Vec.filled(buses, Block.silence()),
+             bridges: Vec.filled(config.max_inserts.to_u64(), bridge()),
+             lines: Vec.filled(2*config.delay_frames.to_u64(), 0.0f32), states: Vec.filled(slots, reset_envelope()),
+             levels: Vec.filled(size, Level { left: 0.0, right: 0.0 }),
+             meters: MeterSnapshot { epoch: 0, sequence: 0, inputs: 0, buses: 0, rows: Vec.filled(size, silence_meter()) },
+             windows: Vec.filled(size, window()), energy: Vec.filled(size*1125, 0.0f64) }
+}
+
+priv fn flush(mut e: Engine) {
+    e.cursor = 0
+    for i in 0..e.plan.ports.len() { e.captures[i].warm = false }
+    for j in 0..(4096*e.plan.ports.len()) { e.history[j] = 0.0 }
+    for j in 0..(2*e.plan.delays) { e.lines[j] = 0.0 }
+    for j in 0..e.plan.steps.len() { e.states[j] = reset_envelope() }
+    for j in 0..e.plan.order.len() {
+        e.windows[j] = window()
+        e.meters.rows[j] = silence_meter()
+    }
+    for j in 0..(1125*e.plan.order.len()) { e.energy[j] = 0.0 }
+    for j in 0..e.plan.slots { e.bridges[j] = bridge() }
+    for f in e.plan.steps {
+        if f.op is .Insert { slot, .. } { e.bridges[slot].active = true }
+    }
+}
+
+// Fader-only changes preserve tails. A changed signal path must not inherit
+// a previous route's samples, filter state or pending wet return.
+priv fn compatible(a: Plan, b: Plan) -> bool {
+    if a.ports.len() != b.ports.len() || a.buses != b.buses || a.delays != b.delays ||
+       a.steps.len() != b.steps.len() || a.sends.len() != b.sends.len() { return false }
+    for i in 0..a.ports.len() {
+        let x = a.ports[i]
+        let y = b.ports[i]
+        if x.layout != y.layout || x.first != y.first || x.stereo != y.stereo || x.bypass != y.bypass { return false }
+    }
+    for i in 0..a.order.len() {
+        let x = a.order[i]
+        let y = b.order[i]
+        if x.index != y.index || x.end != y.end || x.last != y.last || x.finish.frames != y.finish.frames { return false }
+    }
+    for i in 0..a.sends.len() {
+        if a.sends[i].source != b.sends[i].source || a.sends[i].delay.frames != b.sends[i].delay.frames { return false }
+    }
+    for i in 0..a.steps.len() {
+        let x = a.steps[i]
+        let y = b.steps[i]
+        if x.key != y.key || x.main.frames != y.main.frames || x.aux.frames != y.aux.frames ||
+           x.look.frames != y.look.frames || x.op != y.op { return false }
+    }
+    true
+}
+
+/// One render owner. Return the retired plan (or the rejected incoming plan)
+/// through the caller's reclamation queue. Drop either on its allocating thread.
+@budget(max_heap_allocs: 0)
+pub fn apply_plan(mut e: Engine, move next: Plan) -> Result<Plan, Plan> {
+    if next.ports.len() > e.captures.len() || next.buses > e.outputs.len() ||
+       next.depth > e.config.filters_per_strip.to_u64() || next.slots > e.bridges.len() ||
+       next.delays > e.config.delay_frames.to_u64() { return .Err(move next) }
+    let keep = compatible(e.plan, next)
+    let old = std.mem.replace(mut e.plan, move next)
+    if !keep {
+        flush(mut e)
+        for i in 0..e.plan.ports.len() { e.captures[i].count = 0; e.pre[i] = Block.silence() }
+        for i in 0..e.plan.buses { e.outputs[i] = Block.silence() }
+        for n in e.plan.order {
+            e.levels[n.index] = Level { left: n.left, right: n.right }
+            e.post[n.index] = Block.silence()
+        }
+    }
+    e.meters.inputs = e.plan.ports.len()
+    e.meters.buses = e.plan.buses
+    .Ok(move old)
+}
+
+/// Supply contiguous planar device samples for this Q. position is the fractional
+/// device frame at Q start. The first sample is floor(position); the end is the
+/// floor of the next boundary. Never substitute callback arrival time.
+pub fn Engine.push_input(mut e: Engine, input: u16, epoch: u64, position: f64, data: [f32]) fails { Error } {
+    let i = input.to_u64()
+    if i >= e.plan.ports.len() { fail .InvalidRoute }
+    e.captures[i].count = 0
+    if !frame.is_current(epoch, e.epoch.minimum()) { fail .Stale }
+    let p = e.plan.ports[i]
+    let n = data.len()/p.layout.channels.to_u64()
+    let expected = p.layout.sample_rate.to_u64()*128/48000
+    if !(position >= 0.0 && position < 1e15) || n*p.layout.channels.to_u64() != data.len() ||
+       n+1 < expected || n > expected+2 || (p.bypass && n != 128) { fail .InvalidBlock }
+    e.captures[i].position = position
+    e.captures[i].epoch = epoch
+    e.captures[i].count = n
+    for j in 0..n {
+        let x = clean(data[p.first*n+j])
+        e.pcm[i*2*STRIDE+j] = x
+        e.pcm[(i*2+1)*STRIDE+j] = if p.stereo { clean(data[(p.first+1)*n+j]) } else { x }
+    }
+}
+
+/// On success the pooled capture was copied. Return a token to the caller
+/// only if the recycle ring was full. On failure the caller retains the lease.
+pub fn Engine.push_lease(mut e: Engine, input: u16, desc: frame.AudioDesc, position: f64,
+                         data: [f32], recycle: frame.TokenRing) -> Option<frame.Token> fails { Error } {
+    if input.to_u64() >= e.plan.ports.len() || desc.layout != e.plan.ports[input.to_u64()].layout ||
+       desc.format != .F32Planar || desc.samples.to_u64()*desc.layout.channels.to_u64() != data.len() {
+        fail .InvalidBlock
+    }
+    e.push_input(input, desc.epoch, position, data)?
+    if recycle.try_push(desc.token) { .None } else { .Some(desc.token) }
+}
+
+pub fn Engine.bus(e: Engine, i: u16) -> Option<Block> {
+    if i.to_u64() < e.plan.buses { .Some(e.outputs[i.to_u64()].clone()) } else { .None }
+}
+
+pub fn Engine.iso(e: Engine, i: u16, post_fx: bool) -> Option<Block> {
+    if i.to_u64() >= e.plan.ports.len() { return .None }
+    if post_fx { .Some(e.post[i.to_u64()].clone()) } else { .Some(e.pre[i.to_u64()].clone()) }
+}
+
+pub fn Engine.snapshot(e: Engine) -> view MeterSnapshot { e.meters }
+
+/// Send and key are the most recent input to this insert. The adapter must
+/// assemble the exact output interval (including sub-Q latency) before submit.
+pub fn Engine.insert_send(e: Engine, slot: u16) -> Option<(Block, Block)> {
+    let i = slot.to_u64()
+    if i >= e.plan.slots || !e.bridges[i].active { return .None }
+    .Some((e.bridges[i].send.clone(), e.bridges[i].key.clone()))
+}
+
+/// A wet block is usable once, only at its specified render deadline.
+pub fn Engine.submit_wet(mut e: Engine, slot: u16, epoch: u64, due: u64, wet: Block) -> bool {
+    let i = slot.to_u64()
+    if i >= e.plan.slots || !e.bridges[i].active || e.bridges[i].valid ||
+       epoch != e.epoch.minimum() || due != e.meters.sequence.wrapping_add(1) { return false }
+    e.bridges[i].wet = wet.clone()
+    e.bridges[i].epoch = epoch
+    e.bridges[i].valid = true
+    true
+}
+
+priv fn delay(mut lines: [f32], d: Delay, cursor: u64, mut b: Block) {
+    if d.frames == 0 { return }
+    let k = cursor%d.frames
+    for j in 0u64..128 {
+        let pos = (d.base+k)*2
+        let left = lines[pos]
+        let right = lines[pos+1]
+        lines[pos] = b.samples[j]
+        lines[pos+1] = b.samples[128+j]
+        b.samples[j] = left
+        b.samples[128+j] = right
+        k += 1
+        if k == d.frames { k = 0 }
+    }
+}
+
+priv fn add(mut b: Block, x: Block, gain: f32) {
+    let scale = std.simd.f32x8.splat(gain)
+    let j = 0u64
+    while j < 256 {
+        let v = std.simd.f32x8.load_slice(x.samples, j)
+        let acc = std.simd.f32x8.load_slice(b.samples, j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, scale, acc), mut b.samples, j)
+        j += 8
+    }
+}
+
+priv fn ramp(mut b: Block, from: Level, n: Node) {
+    let phase = std.simd.f32x8.from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    for ch in 0u64..2 {
+        let a = if ch == 0 { from.left } else { from.right }
+        let target = if ch == 0 { n.left } else { n.right }
+        let base = std.simd.f32x8.splat(a)
+        let slope = std.simd.f32x8.splat((target-a)/128.0)
+        let j = 0u64
+        while j < 128 {
+            let k = ch*128+j
+            let v = std.simd.f32x8.load_slice(b.samples, k)
+            let t = phase + std.simd.f32x8.splat(j.to_f32())
+            std.simd.f32x8.store_slice(v*std.simd.f32x8.fma(t, slope, base), mut b.samples, k)
+            j += 8
+        }
+    }
+    for v in mut b.samples { v = clean(v) }
+}
+
+priv fn filter_block(mut e: Engine, index: u64, mut b: Block) -> f32 {
+    let f = e.plan.steps[index]
+    delay(mut e.lines, f.main, e.cursor, mut b)
+    let key = if f.key is .Some(k) { e.post[k].clone() } else { b.clone() }
+    delay(mut e.lines, f.aux, e.cursor, mut key)
+    if f.op is .Insert { slot, dry, .. } {
+        e.bridges[slot].send = b.clone()
+        e.bridges[slot].key = key
+        delay(mut e.lines, f.look, e.cursor, mut b)
+        if e.bridges[slot].valid && e.bridges[slot].epoch == e.epoch.minimum() {
+            for j in 0u64..256 { b.samples[j] = clean(e.bridges[slot].wet.samples[j]) }
+        } else if !dry { b = Block.silence() }
+        e.bridges[slot].valid = false
+        return 0.0
+    }
+    let state = e.states[index]
+    let minimum = 1.0f32
+    if f.op is .Eq(c) {
+        for j in 0u64..128 {
+            b.samples[j] = section(mut state.left, c, b.samples[j])
+            b.samples[j+128] = section(mut state.right, c, b.samples[j+128])
+        }
+    } else {
+        delay(mut e.lines, f.look, e.cursor, mut b)
+        for j in 0u64..128 {
+            let peak = std.num.max(key.samples[j].abs(), key.samples[j+128].abs())
+            let (gain, cap) = dynamics(mut state, f.op, peak)
+            minimum = std.num.min(minimum, state.gain)
+            b.samples[j] = clean(b.samples[j]*gain).clamp(-cap, cap)
+            b.samples[j+128] = clean(b.samples[j+128]*gain).clamp(-cap, cap)
+        }
+    }
+    e.states[index] = state
+    if minimum < 1.0 { -decibels(minimum) } else { 0.0 }
+}
+
+priv fn trim(mut b: Block, cut: u64) {
+    for j in cut..128 { b.samples[j] = 0.0; b.samples[j+128] = 0.0 }
+}
+
+/// For an epoch transition at frame k>0, render [0,k) in the old epoch,
+/// silence [k,128) and erase tails. At k=0 accept fresh input immediately.
+/// Previous-epoch captures and helper returns cannot reopen the graph.
+@budget(max_heap_allocs: 0)
+pub fn Engine.process(mut e: Engine, epoch: u64, cut_at_frame: u64) {
+    let old = e.epoch.minimum()
+    let transition = epoch > old
+    let cut = if epoch < old { 0u64 } else if transition && cut_at_frame > 0 {
+        std.num.min(cut_at_frame, QUANTUM)
+    } else { QUANTUM }
+    if transition && cut_at_frame == 0 { let _ = e.epoch.advance(epoch); flush(mut e) }
+    let current = e.epoch.minimum()
+    let count = e.plan.ports.len()
+    for j in 0..e.plan.order.len() {
+        let n = e.plan.order[j].clone()
+        let i = n.index
+        let b = Block.silence()
+        if i < count {
+            convert(mut e.captures[i], e.banks, mut e.history, e.pcm, i, e.plan.ports[i], current, mut b)
+            e.pre[i] = b.clone()
+        } else {
+            for k in n.start..n.end {
+                let send = e.plan.sends[k]
+                let x = e.post[send.source].clone()
+                delay(mut e.lines, send.delay, e.cursor, mut x)
+                add(mut b, x, send.gain)
+            }
+            for v in mut b.samples { v = clean(v) }
+        }
+        let reduction = 0.0f32
+        for k in n.first..n.last { reduction += filter_block(mut e, k, mut b) }
+        ramp(mut b, e.levels[i], n)
+        e.levels[i] = Level { left: n.left, right: n.right }
+        e.post[i] = b.clone()
+        if i >= count {
+            delay(mut e.lines, n.finish, e.cursor, mut b)
+            e.outputs[i-count] = b.clone()
+        }
+        e.meters.rows[i] = measure(mut e.windows[i], mut e.energy, i, b, reduction)
+    }
+    e.cursor = e.cursor.wrapping_add(QUANTUM)
+    if (transition && cut_at_frame > 0) || epoch < old {
+        for i in 0..count { trim(mut e.pre[i], cut); trim(mut e.post[i], cut) }
+        for i in 0..e.plan.buses { trim(mut e.outputs[i], cut); trim(mut e.post[count+i], cut) }
+        let _ = e.epoch.advance(epoch)
+        flush(mut e)
+    }
+    e.meters.sequence = e.meters.sequence.wrapping_add(1)
+    e.meters.epoch = e.epoch.minimum()
+}
+
+test "channel split, sanitization, pooled lease return and click-free strip and bus faders" {
+    let s = simple()
+    s.inputs[0].layout.channels = 4
+    s.inputs[0].first_channel = 2
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let data: [f32; 512] = [0.25; 512]
+    for j in 256u64..384 { data[j] = 1.0 }
+    data[257] = std.f32.from_bits(0x7fc00000)
+    data[258] = std.f32.from_bits(0xff800000)
+    data[259] = std.f32.from_bits(1)
+    let desc = frame.AudioDesc { layout: s.inputs[0].layout, format: .F32Planar, samples: 128,
+        token: frame.Token.new(3, 1, 7), pts: 0, duration: 376320, epoch: 0 }
+    let ring = frame.TokenRing.new(1)?
+    assert e.push_lease(0, desc, 0.0, data, ring)?.is_none()
+    assert ring.try_pop() == .Some(desc.token)
+    e.process(0, 0)
+    assert e.outputs[0].samples[0] == 1.0 && e.outputs[0].samples[128] == 1.0
+    for j in 1u64..4 { assert e.outputs[0].samples[j] == 0.0 }
+    s.inputs[0].strip.pan = 1.0
+    s.buses[0].strip.gain = 0.5
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    e.push_input(0, 0, 128.0, data)?
+    e.process(0, 0)
+    assert e.pre[0].samples[63] == 1.0 && e.post[0].samples[63] == 0.5
+    assert e.outputs[0].samples[63] == 0.375 && e.outputs[0].samples[191] == 0.75
+    assert e.outputs[0].samples[127] == 0.0 && e.outputs[0].samples[255] == 0.5
+    s.inputs[0].strip.mute = true
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    e.push_input(0, 0, 256.0, data)?
+    e.process(0, 0)
+    assert e.outputs[0].samples[191] == 0.25 && e.outputs[0].samples[255] == 0.0
+}
+
+test "wet output is consumed only on deadline and never replayed" {
+    let s = simple()
+    s.inputs[0].strip.filters = [.ExternalInsert { slot: 0, latency_frames: 128, dry_fallback: true }]
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let data: [f32; 128] = [0.25; 128]
+    e.push_input(0, 0, 0.0, data)?
+    e.process(0, 0)
+    let wet = Block { samples: [0.5; 256] }
+    assert !e.submit_wet(0, 0, 1, wet) && e.submit_wet(0, 0, 2, wet)
+    e.push_input(0, 0, 128.0, data)?
+    e.process(0, 0)
+    assert e.outputs[0].samples[0] == 0.5
+    e.process(0, 0)
+    assert e.outputs[0].samples[0] == 0.25
+}
+
+test "privacy fence preserves the prefix then erases FIR, EQ, keys, lookahead, wet and PDC tails" {
+    let s = simple()
+    s.inputs.push(Input.new(44100, false))
+    s.inputs[1].strip.filters = [
+        .Biquad { shape: .Peaking, hz: 100.0, q: 1.0, gain_db: 10.0 },
+        .Gate(Dynamics { threshold: -60.0, ratio: 2.0, attack: 1.0, hold: 10.0, release: 100.0, hysteresis: 3.0 }),
+        key_filter(0),
+        .ExternalInsert { slot: 0, latency_frames: 384, dry_fallback: true },
+        .Limiter { lookahead_frames: 64, ceiling_db: -1.0, release: 50.0 },
+    ]
+    s.routes.push(route(.Input(1), 0))
+    s.buses.push(Bus { low_latency_monitor: true, ..Bus.new() })
+    s.routes.push(route(.Input(0), 1))
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let x: [f32; 128] = [0.25; 128]
+    for q in 0u64..12 {
+        e.push_input(0, 4, (q*128).to_f64(), x)?
+        let pos = (q*128).to_f64()*0.91875
+        let n = (((q+1)*128).to_f64()*0.91875).to_u64()-pos.to_u64()
+        e.push_input(1, 4, pos, x[0..n])?
+        e.process(if q == 11 { 5 } else { 4 }, if q == 0 { 0 } else { 37 })
+    }
+    for j in 0u64..128 {
+        let expected = if j < 37 { 0.25f32 } else { 0.0f32 }
+        assert e.outputs[1].samples[j] == expected
+        if j >= 37 { assert e.outputs[0].samples[j] == 0.0 && e.post[1].samples[j] == 0.0 }
+    }
+    assert (try e.push_input(0, 4, 0.0, x)) is .Err(.Stale)
+    assert !e.submit_wet(0, 4, 13, Block { samples: [1.0; 256] })
+    for v in mut x { v = 0.0 }
+    for q in 0u64..12 {
+        let pos = (q*128).to_f64()*0.91875
+        let n = (((q+1)*128).to_f64()*0.91875).to_u64()-pos.to_u64()
+        e.push_input(1, 5, pos, x[0..n])?
+        let start = std.perf.heap_allocs()
+        e.process(5, 0)
+        assert std.perf.heap_allocs() == start
+        for i in 0u64..2 {
+            for j in 0u64..256 {
+                assert e.outputs[i].samples[j] == 0.0 && e.post[i].samples[j] == 0.0 && e.pre[i].samples[j] == 0.0
+            }
+        }
+    }
+}
+
+
+test "configured capacity exceeds defaults and dense routing stays allocation free" {
+    let s = simple()
+    s.routes = []
+    for _ in 1u64..19 { s.inputs.push(Input.new(48000, false)) }
+    for _ in 1u64..10 { s.buses.push(Bus.new()) }
+    for i in 0u16..19 {
+        for j in 0u16..10 { s.routes.push(route(.Input(i), j)) }
+    }
+    let e = Engine.new(Config { max_inputs: 19, max_buses: 10, ..Config.default() })?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let data: [f32; 128] = [0.03125; 128]
+    let start = std.perf.heap_allocs()
+    for q in 0u64..32 {
+        for i in 0u16..19 { e.push_input(i, 0, (q*128).to_f64(), data)? }
+        e.process(0, 0)
+        for i in 0u64..10 { assert e.outputs[i].samples[255] == 0.59375 }
+    }
+    assert std.perf.heap_allocs()-start == 0
+}

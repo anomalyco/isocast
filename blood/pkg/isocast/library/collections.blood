@@ -1,0 +1,285 @@
+namespace isocast.library
+
+@derive(Show, Eq)
+pub enum Error {
+    Invalid(str), Duplicate(str), Missing(str), Full(str), Locked, LastEntry, Conflict(str)
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Collection, Profile }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Create {
+    pub kind: Kind, pub name: str, pub id: Option<str> = .None,
+    pub copy_of: Option<str> = .None, pub switch: bool = false,
+}
+
+@derive(std.Json)
+pub struct LibraryEntry {
+    pub kind: Kind, pub id: str, pub name: str, pub current: bool, pub document: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct Index { entries: Vec<LibraryEntry> = [] }
+
+/// Each kind has exactly one current entry. The live output lock is never persisted.
+pub struct Library { priv index: Index, priv locked: bool = false, priv used: u64 = 0 }
+
+priv fn valid_id(id: str, limit: u64) -> bool {
+    if id.is_empty() || id.len() > limit { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+pub fn safe_filename(id: str) -> str fails { Error } {
+    if !valid_id(id, 64) || device_name(id) { fail .Invalid("id: use 1–64 lowercase letters, digits or dashes") }
+    "$id.toml"
+}
+
+priv fn check_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 480 || name.char_count() > 120 || name.trim() != name || name.split_whitespace().is_empty() ||
+        name.starts_with(".") || name.contains("..") || has_control(name) || invalid_component(name) {
+        fail .Invalid("name: expected a safe folder name of 1–120 characters")
+    }
+}
+
+priv fn slug(name: str, kind: Kind) -> str {
+    let stem = ""
+    let dash = false
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if !std.text.is_ascii_alnum(c) { dash = !stem.is_empty(); continue }
+        if dash { stem.push("-"); dash = false }
+        stem.push_byte(c & 127)
+        if stem.len() >= 59 { break }
+    }
+    if stem.is_empty() { return if kind == .Collection { "collection" } else { "profile" } }
+    if device_name(stem) { return "item-$stem" }
+    stem
+}
+
+priv fn lookup(lib: Library, kind: Kind, id: str) -> Option<u64> {
+    for i in 0..lib.index.entries.len() {
+        let e = lib.index.entries[i]
+        if e.kind == kind && e.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unique_name(lib: Library, kind: Kind, id: str, name: str) fails { Error } {
+    check_name(name)?
+    let folded = std.text.ascii_lower_str(name)
+    for e in lib.index.entries {
+        if e.kind == kind && e.id != id && std.text.ascii_lower_str(e.name) == folded { fail .Duplicate("name") }
+    }
+}
+
+// The index owns identity. Keep the complete scene/profile payload through copies and renames.
+priv fn named(doc: std.json.Value, name: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", .Str { value: name.clone() })
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key != "name" && key != "id" { out.push(key, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn starter(kind: Kind) -> LibraryEntry {
+    LibraryEntry { kind, id: "default", name: "Default", current: true, document: named(.Null, "Default") }
+}
+
+pub fn Library.new() -> Library {
+    let collection = starter(.Collection)
+    let profile = starter(.Profile)
+    let used = collection.document.encode().len() + profile.document.encode().len()
+    Library { index: Index { entries: [collection, profile] }, used }
+}
+
+pub fn Library.set_locked(mut lib: Library, locked: bool) { lib.locked = locked }
+
+pub fn Library.list(lib: Library, kind: Kind) -> Vec<LibraryEntry> {
+    let result = [e.clone() for e in lib.index.entries if e.kind == kind]
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+pub fn Library.get(lib: Library, kind: Kind, id: str) -> LibraryEntry fails { Error } {
+    let i = lookup(lib, kind, id) ?? fail .Missing("id")
+    lib.index.entries[i].clone()
+}
+
+priv fn select(mut lib: Library, kind: Kind, id: str) {
+    for i in 0..lib.index.entries.len() {
+        if lib.index.entries[i].kind == kind { lib.index.entries[i].current = lib.index.entries[i].id == id }
+    }
+}
+
+pub fn Library.switch(mut lib: Library, kind: Kind, id: str) fails { Error } {
+    let i = lookup(lib, kind, id) ?? fail .Missing("id")
+    if lib.locked && !lib.index.entries[i].current { fail .Locked }
+    select(mut lib, kind, id)
+}
+
+// Leave 1 MiB of the 16 MiB index budget for headers and escaped names.
+// Count copies too: a valid sequence of edits must always produce a reloadable index.
+priv fn projected_size(lib: Library, replacing: u64, document: std.json.Value) -> u64 fails { Error } {
+    let size = lib.used.saturating_sub(replacing) + document.encode().len()
+    if size > 15 * 1024 * 1024 { fail .Full("index") }
+    size
+}
+
+priv fn insert(mut lib: Library, req: Create, doc: std.json.Value) -> str fails { Error } {
+    if lib.locked && req.switch { fail .Locked }
+    unique_name(lib, req.kind, "", req.name)?
+    let count = 0u64
+    for e in lib.index.entries { if e.kind == req.kind { count += 1 } }
+    if count >= 256 { fail .Full("library") }
+    let base = slug(req.name, req.kind)
+    let id = req.id.clone() ?? base.clone()
+    let _ = safe_filename(id)?
+    let suffix = 1u64
+    while lookup(lib, req.kind, id) is .Some(_) {
+        if req.id is .Some(_) { fail .Duplicate("id") }
+        suffix += 1
+        id = "$base-$suffix"
+    }
+    let document = named(doc, req.name)
+    lib.used = projected_size(lib, 0, document)?
+    lib.index.entries.push(LibraryEntry { kind: req.kind, id: id.clone(), name: req.name.clone(), current: req.switch, document })
+    if req.switch { select(mut lib, req.kind, id) }
+    id
+}
+
+pub fn Library.create(mut lib: Library, req: Create) -> str fails { Error } {
+    if req.copy_of is .Some(id) {
+        let source = lib.get(req.kind, id)?
+        return insert(mut lib, req, source.document)?
+    }
+    insert(mut lib, req, .Null)?
+}
+
+pub fn Library.create_json(mut lib: Library, params: str) -> str fails { Error } {
+    if params.len() > 8192 { fail .Full("library_create") }
+    let req = std.json.decode<Create>(params) ?? fail .Invalid("library_create: expected kind, name and optional id, copy_of, switch")
+    lib.create(req)?
+}
+
+pub fn Library.rename(mut lib: Library, kind: Kind, id: str, name: str) fails { Error } {
+    let i = lookup(lib, kind, id) ?? fail .Missing("id")
+    unique_name(lib, kind, id, name)?
+    let doc = named(lib.index.entries[i].document, name)
+    lib.used = projected_size(lib, lib.index.entries[i].document.encode().len(), doc)?
+    lib.index.entries[i].name = name.clone()
+    lib.index.entries[i].document = doc
+}
+
+pub fn Library.delete(mut lib: Library, kind: Kind, id: str) fails { Error } {
+    let i = lookup(lib, kind, id) ?? fail .Missing("id")
+    if lib.index.entries[i].current {
+        if lib.locked { fail .Locked }
+        let next = lib.index.entries.find_index { e => e.kind == kind && e.id != id } ?? fail .LastEntry
+        lib.index.entries[next].current = true
+    }
+    lib.used = lib.used.saturating_sub(lib.index.entries[i].document.encode().len())
+    let _ = lib.index.entries.try_remove(i)
+}
+
+@derive(std.Json)
+priv struct Header { name: str, id: Option<str>, kind: Option<Kind> }
+
+pub fn Library.import_json(mut lib: Library, kind: Kind, text: str, switch: bool) -> str fails { Error } {
+    if text.len() > 1048576 { fail .Full("document") }
+    let header = std.json.decode<Header>(text) ?? fail .Invalid("document.name or id")
+    if header.kind is .Some(k) && k != kind { fail .Invalid("document.kind") }
+    let doc = std.json.decode_value_bytes(text, 48) ?? fail .Invalid("document")
+    insert(mut lib, Create { kind, name: header.name, id: header.id, switch }, doc)?
+}
+
+pub fn Library.to_json(lib: Library) -> str { std.json.encode(lib.index) }
+
+pub fn Library.from_json(text: str) -> Library fails { Error } {
+    if text.len() > 16777216 { fail .Full("index") }
+    let index = std.json.decode<Index>(text) ?? fail .Invalid("index")
+    let lib = Library { index: Index {} }
+    for e in index.entries {
+        if !e.document.is_object() { fail .Invalid("document") }
+        if e.current {
+            for other in lib.index.entries {
+                if other.current && other.kind == e.kind { fail .Duplicate("current") }
+            }
+        }
+        let _ = insert(mut lib, Create { kind: e.kind, id: .Some(e.id.clone()), name: e.name.clone(), switch: e.current }, e.document)?
+    }
+    for kind in [Kind.Collection, Kind.Profile] {
+        if !(lib.index.entries.any { e => e.kind == kind && e.current }) { fail .Missing("current") }
+    }
+    lib
+}
+
+test "library_create switches the setup collection and keeps profiles independent" {
+    let lib = Library.new()
+    let req = r#"{"kind":"collection","id":"alternate","name":"Alternate","switch":true}"#
+    assert lib.create_json(req)? == "alternate"
+    assert lib.get(.Collection, "alternate")?.current && !lib.get(.Collection, "default")?.current
+    assert lib.get(.Profile, "default")?.current
+    assert lib.create(Create { kind: .Profile, name: "Desk  +  Mic" })? == "desk-mic"
+    lib.rename(.Profile, "desk-mic", "Studio")?
+    lib.switch(.Profile, "desk-mic")?
+    let loaded = Library.from_json(lib.to_json())?
+    assert loaded.to_json() == lib.to_json() && loaded.get(.Profile, "desk-mic")?.name == "Studio"
+    assert loaded.list(.Collection)[0].id == "alternate"
+    assert safe_filename("desk-mic")? == "desk-mic.toml"
+}
+
+test "library rejects unsafe and duplicate entries and protects active and last entries" {
+    let lib = Library.new()
+    assert (try lib.delete(.Collection, "default")) is .Err(.LastEntry)
+    assert (try lib.delete(.Profile, "default")) is .Err(.LastEntry)
+    for name in ["", " ", "a..b", "a/b", "a\\b", "a\x00", "x\nb", "NUL", "con.txt", "x\x7f"] {
+        assert (try lib.create(Create { kind: .Collection, name: name.clone() })) is .Err(_)
+        assert (try safe_filename(name)) is .Err(_)
+    }
+    assert (try lib.create(Create { kind: .Collection, name: "DEFAULT" })) is .Err(.Duplicate(_))
+    let id = lib.import_json(.Collection, r#"{"name":"Set 2","scenes":[{"id":"main"}]}"#, false)?
+    assert (try lib.rename(.Collection, id, "Default")) is .Err(.Duplicate(_))
+    lib.set_locked(true)
+    assert (try lib.delete(.Collection, "default")) is .Err(.Locked)
+    assert (try lib.switch(.Collection, id)) is .Err(.Locked)
+    assert (try lib.create(Create { kind: .Profile, name: "New", switch: true })) is .Err(.Locked)
+    lib.set_locked(false)
+    lib.delete(.Collection, "default")?
+    assert lib.get(.Collection, id)?.current && lib.get(.Collection, id)?.document.encode().contains("main")
+    assert (try Library.from_json("{}")) is .Err(_)
+    assert (try lib.import_json(.Profile, r#"{"id":"../bad","name":"Test"}"#, false)) is .Err(_)
+}
+
+test "library import and duplicate keep document fields, reject corrupt current flags and mismatched kinds" {
+    let lib = Library.new()
+    let id = lib.import_json(.Profile, r#"{"name":"Cinema","recording":{"fps":24}}"#, true)?
+    let copy = lib.create(Create { kind: .Profile, name: "Cinema B", copy_of: .Some(id.clone()) })?
+    lib.rename(.Profile, copy, "Night")?
+    let entry = lib.get(.Profile, copy)?
+    assert entry.document.encode() == r#"{"name":"Night","recording":{"fps":24}}"#
+    assert (try lib.import_json(.Profile, r#"{"name":"No","kind":"collection"}"#, true)) is .Err(.Invalid(_))
+    assert (try Library.from_json(lib.to_json().replace("false", "true"))) is .Err(.Duplicate(_))
+    assert (try Library.from_json(lib.to_json().replace("true", "false"))) is .Err(.Missing(_))
+    lib.set_locked(true)
+    lib.delete(.Profile, copy)?
+    assert lib.get(.Profile, id)?.current
+}
+
+test "library bounds collections per kind and checks explicit ids" {
+    let lib = Library.new()
+    assert (try lib.create(Create { kind: .Collection, name: "Other", id: .Some("default") })) is .Err(.Duplicate(_))
+    for i in 1..256u64 { let _ = lib.create(Create { kind: .Collection, name: "Take $i" })? }
+    assert (try lib.create(Create { kind: .Collection, name: "Over" })) is .Err(.Full(_))
+    assert lib.list(.Collection).len() == 256
+}

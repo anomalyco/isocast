@@ -1,0 +1,222 @@
+namespace isocastd
+
+priv struct Clip { id: str, audio: bool, frame: Option<frame.SurfaceDesc> = .None }
+
+priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Native } fails { Fault } {
+    let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
+    let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let clips: Vec<Clip> = []
+    for s in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(s, "kind", "") != "media" { continue }
+        let id = isocast.proto.text(s, "id", "")
+        let files = isocast.proto.strings(isocast.proto.get(s, "files"))
+        let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
+        let sound = audio.contains(id)
+        if files.len() != 1 || clips.len() >= 8 || (sound && audio.len() != 1) {
+            fail fault("sources.$id: expected one clip, up to eight sources and a single program audio input")
+        }
+        if !Native.clip_open(clips.len().to_u32(), files[0], speed, isocast.proto.flag(s, "loop", false), sound) {
+            fail fault("sources.$id: cannot open local media or selected audio")
+        }
+        clips.push(Clip { id, audio: sound })
+    }
+    clips
+}
+
+priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64)
+    needs { Native } fails { Fault } {
+    for i in 0..clips.len() {
+        let token = frame.Token.new(19000, i.to_u16(), (slot%4294967295+1).to_u32())
+        let width = 0u32
+        let height = 0u32
+        if !Native.clip_frame(i.to_u32(), token.bits(), slot, fps, mut width, mut height) {
+            fail fault("sources.${clips[i].id}: decode failed at slot $slot")
+        }
+        clips[i].frame = .Some(frame.SurfaceDesc { width, height, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+    }
+}
+
+priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id {
+            let rgb = chat.parse_hex_color(isocast.proto.text(row, "color", "#000000")) ?? 0
+            return compositor.Rgba.new((rgb >> 16).to_f32()/255.0, ((rgb >> 8)&255).to_f32()/255.0,
+                (rgb&255).to_f32()/255.0, 1.0)
+        }
+    }
+    compositor.Rgba.black()
+}
+
+priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
+    rect: compositor.Rect, index: u64, opacity: f32, radius: f32, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) {
+    let id = scene.layers.len()+1
+    let z = id.to_i32()
+    let layer = match src.kind {
+        "test_pattern" => compositor.Layer.test_pattern(id, index, 42, rect, z),
+        "ramp10" => compositor.Layer.ramp10(id, rect, z),
+        "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
+        "media" => {
+            let .Some(i) = (clips.find_index { v => v.id == src.id }) else { return }
+            let .Some(surface) = clips[i].frame else { return }
+            compositor.Layer.surface(id, surface, rect, z)
+        },
+        "display" | "window" | "camera" => {
+            let .Some(surface) = camera else { return }
+            compositor.Layer.surface(id, surface, rect, z)
+        },
+        _ => return,
+    }
+    layer.opacity = opacity
+    layer.corner_radius = radius
+    scene.layers.push(layer)
+    // One white field per second on the marker rail, aligned with the tone.
+    if src.kind == "test_pattern" && index % setup.canvas.fps.to_u64() == 0 {
+        let stripe = compositor.Rect.new(rect.x, rect.y+rect.height*0.75, rect.width, rect.height*0.25)
+        scene.layers.push(compositor.Layer.solid(id+1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), stripe, z+1))
+    }
+}
+
+priv struct View { width: u32, height: u32, source: str = "", canvas: str = "" }
+
+priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
+    let iso = view.source
+    let scene = compositor.Scene.new(view.width, view.height, d.epoch)
+    if d.covered { return scene }
+    if !iso.is_empty() {
+        for src in setup.sources {
+            if src.id == iso {
+                let rect = compositor.Rect.full(src.width, src.height)
+                add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, camera, clips)
+            }
+        }
+    } else if d.scene < setup.scenes.len() {
+        if !view.canvas.is_empty() {
+            let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+            let layout = isocast.proto.get(scenes[d.scene], view.canvas)
+            if isocast.proto.get(layout, "items") is .List { .. } {
+                for it in isocast.proto.items(isocast.proto.get(layout, "items")) {
+                    if !isocast.proto.flag(it, "visible", true) { continue }
+                    let name = isocast.proto.text(it, "source", "")
+                    let r = isocast.proto.get(it, "rect")
+                    let rect = compositor.Rect.new((isocast.proto.get(r, "x").as_f64() ?? 0.0).to_f32(),
+                        (isocast.proto.get(r, "y").as_f64() ?? 0.0).to_f32(),
+                        (isocast.proto.get(r, "width").as_f64() ?? view.width.to_f64()).to_f32(),
+                        (isocast.proto.get(r, "height").as_f64() ?? view.height.to_f64()).to_f32())
+                    for src in setup.sources {
+                        if src.id == name { add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, camera, clips) }
+                    }
+                }
+                return scene
+            }
+        }
+        let scale = std.num.min(view.width.to_f64()/setup.canvas.width.to_f64(), view.height.to_f64()/setup.canvas.height.to_f64())
+        let dx = (view.width.to_f64()-scale*setup.canvas.width.to_f64())/2.0
+        let dy = (view.height.to_f64()-scale*setup.canvas.height.to_f64())/2.0
+        for item in setup.scenes[d.scene].items {
+            if !item.visible { continue }
+            for src in setup.sources {
+                if src.id != item.source { continue }
+                let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
+                    (scale*item.w).to_f32(), (scale*item.h).to_f32())
+                add_layer(mut scene, setup, src, rect, index, item.opacity.to_f32(), item.corner_radius.to_f32(), camera, clips)
+            }
+        }
+    }
+    scene
+}
+
+priv fn open_capture(setup: isocast.proto.Setup, rate: mediatime.Rate) -> Vec<capture.Source>
+    needs { capture.Capture, capture.sck.Sys, capture.avf.Sys } fails { Fault } {
+    let inputs = Vec.new_linear<capture.Source>()
+    errdefer { Vec.drain_with(move inputs) { move src => capture.Capture.close(move src) } }
+    for src in setup.sources {
+        if src.kind != "display" && src.kind != "window" && src.kind != "camera" { continue }
+        if inputs.len() > 0 { fail fault("only one live video input is supported") }
+        let kind = match src.kind {
+            "camera" => {
+                if !(capture.avf.permission_status() is .Authorized) { fail fault("camera permission required") }
+                capture.Kind.Camera
+            },
+            _ => {
+                if !capture.sck.permission_status() { fail fault("screen recording permission required") }
+                if src.kind == "display" { capture.Kind.Display } else { capture.Kind.Window }
+            },
+        }
+        let cfg = capture.Config { device_id: src.device.clone(), kind, width: src.width, height: src.height,
+            rate, format: .Nv12, color: frame.ColorInfo.bt709(), epoch: 1 }
+        let input = capture.Capture.open(cfg) ?? fail fault("cannot open capture device")
+        inputs.push_linear(move input)
+    }
+    move inputs
+}
+
+priv fn pull(mut feeds: Vec<capture.Source>, mut current: Option<frame.SurfaceDesc>, epoch: u64)
+    needs { capture.Capture } fails { Fault } {
+    for source in mut feeds {
+        if current is .Some(last) && last.epoch != epoch {
+            capture.Capture.release(mut source, last.token) ?? fail fault("release capture")
+            current = .None
+        }
+        capture.Capture.set_epoch(mut source, epoch) ?? fail fault("capture epoch")
+        for _ in 0..3 {
+            let next = capture.Capture.poll(mut source) ?? fail fault("capture poll")
+            let .Some(item) = next else { break }
+            if item is .Video(surface) {
+                if current is .Some(old) { capture.Capture.release(mut source, old.token) ?? fail fault("return capture") }
+                current = .Some(surface.clone())
+            } else if item is .Disconnected(_) { fail fault("capture disconnected") }
+        }
+    }
+}
+
+// Submit a completed surface to VT once, before consuming control changes
+// for the next slot. The GPU can run while audio is mixed and the worker
+// waits for that slot. Boundary frames still complete synchronously.
+priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>)
+    needs { Native, compositor.Compositor, codec.VideoEncoder, codec.vt.Scope, codec.vt.Sys } fails { Fault } {
+    for enc in mut encs {
+        let .Some(p) = enc.pending.take() else { continue }
+        let fence = Native.mark()
+        compositor.Compositor.wait_fence(mut gpu, p.fence) ?? fail fault("Metal fence")
+        Native.span(10, fence)
+        let submission = Native.mark()
+        submit(mut enc, p.token, p.duration, p.epoch, p.force)?
+        Native.span(4, submission)
+    }
+}
+
+priv fn render(mut gpu: compositor.Engine, caps: compositor.BackendCaps, scene: compositor.Scene, outputs: [compositor.OutputSpec],
+    mut encs: Vec<Encoder>, duration: i64, force: bool, forced: u64)
+    needs { Native, compositor.Compositor, frame.iosurface.Registry, codec.VideoEncoder, codec.vt.Scope, codec.vt.Sys } fails { Fault } {
+    if outputs.is_empty() { return }
+    let rendering = Native.mark()
+    let plan = compositor.plan(scene, outputs, scene.epoch, .None, caps)
+        ?? fail fault("invalid render plan")
+    let result = compositor.Compositor.execute(mut gpu, plan) ?? fail fault("Metal submit")
+    if result.fence != 0 && force {
+        let fence = Native.mark()
+        compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("Metal fence")
+        Native.span(10, fence)
+    }
+    Native.span(3, rendering)
+    for out in plan.outputs {
+        for enc in mut encs {
+            if enc.session != out.spec.id.to_u64() { continue }
+            let token = out.spec.target_token
+            if out.route is .Passthrough { source_token } {
+                frame.iosurface.Registry.deactivate(token) ?? fail fault("bypass target")
+                let alias = frame.Token.new(enc.bank+100, token.slot(), token.gen())
+                frame.iosurface.Registry.alias_external(alias, source_token) ?? fail fault("capture passthrough")
+                token = alias
+            }
+            if result.fence != 0 && !force {
+                enc.pending = .Some(Picture { token, duration, epoch: scene.epoch, fence: result.fence, force: forced == enc.session })
+            } else {
+                let submission = Native.mark()
+                submit(mut enc, token, duration, scene.epoch, force || forced == enc.session)?
+                Native.span(4, submission)
+            }
+        }
+    }
+}

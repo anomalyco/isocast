@@ -1,0 +1,100 @@
+namespace isocast.control
+
+priv fn valid_key(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 { return false }
+    let bytes: [u8] = s
+    for ch in bytes { if ch <= 32 || ch == 127 { return false } }
+    true
+}
+
+priv fn stream_key(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, set: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    revision(c, params, false)?
+    let dest = isocast.proto.text(params, "destination", "main")
+    let s = c.setup.stream
+    let service = s.service.clone()
+    let server = s.server.clone()
+    if dest != "main" {
+        let .Some(i) = (s.destinations.find_index { row => isocast.proto.text(row, "id", "") == dest }) else {
+            fail isocast.proto.invalid("destination: expected main or a configured destination id")
+        }
+        service = isocast.proto.text(s.destinations[i], "service", "")
+        server = isocast.proto.text(s.destinations[i], "server", "")
+    }
+    let target = isocast.proto.text(params, "service", service)
+    let url = isocast.proto.text(params, "server", if target == service { server.clone() } else { "" })
+    if !(caller is .LocalPerson { .. }) && (target != service || url != server) {
+        fail isocast.proto.denied("server: use the configured stream service and server")
+    }
+    let services: Vec<str> = ["twitch", "youtube", "facebook", "custom", "kick"]
+    if !services.contains(target) { fail isocast.proto.invalid("service: expected twitch, youtube, facebook, custom or kick") }
+    if (target == "custom" || !url.is_empty()) && !isocast.proto.valid_server(url) {
+        fail isocast.proto.invalid("server: expected an RTMP or RTMPS server URL without credentials")
+    }
+    let account = key_account(target, url)
+    if dest != "main" { account.push(" [$dest]") }
+    if set {
+        let key = isocast.proto.text(params, "key", "").trim()
+        if !valid_key(key) { fail isocast.proto.invalid("key: expected a stream key without spaces or control characters") }
+        out.effects.push(.StoreSecret { account: account.clone(), key })
+        if target == service && url == server && !c.keys.contains(dest) { c.keys.push(dest.clone()) }
+    } else {
+        out.effects.push(.ClearSecret(account.clone()))
+        if target == service && url == server { c.keys = [k.clone() for k in c.keys if k != dest] }
+    }
+    isocast.proto.object([("service", isocast.proto.string(target)), ("account", isocast.proto.string(account)), ("key_set", isocast.proto.value(set))])
+}
+
+priv fn is_streaming(c: Controller) -> bool { !(c.stream_state is .Idle | .Failed) }
+
+priv fn start_stream(mut c: Controller, mut out: Outcome, params: std.json.Value, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
+    if is_streaming(c) { fail wrong("stream_start: a stream is already active") }
+    let s = c.setup.stream
+    if !s.enabled { fail wrong("stream: configure and enable a destination first") }
+    let only = isocast.proto.strings(isocast.proto.get(params, "only"))
+    for id in only {
+        if id != "main" && (s.destinations.find_index { row => isocast.proto.text(row, "id", "") == id }) is .None {
+            fail isocast.proto.invalid("only: expected main or configured destination ids")
+        }
+    }
+    c.stream_state = .Connecting
+    c.stream_stats = StreamStats {}
+    c.stream_since = ms
+    out.effects.push(.StartStream { only })
+    let result = streaming(c, ms)
+    emit(c, mut out, "stream", isocast.proto.object([("stream", result.clone())]))
+    result
+}
+
+priv fn stop_stream(mut c: Controller, mut out: Outcome, ms: u64) {
+    if c.stream_state is .Stopping { return }
+    if c.stream_stats.elapsed_seconds == 0.0 && c.stream_since > 0 {
+        c.stream_stats.elapsed_seconds = ms.saturating_sub(c.stream_since).to_f64() / 1000.0
+    }
+    if is_streaming(c) { c.stream_state = .Stopping }
+    out.effects.push(.StopStream)
+}
+/// Match credential accounts for official secure ingests. An override uses
+/// the full URL as a separate account even when the service name matches.
+priv fn key_account(service: str, server: str) -> str {
+    if server.is_empty() { return service.clone() }
+    let scheme = server.split_once("://") ?? { return "" }
+    let parts = scheme.after.split_once("/") ?? std.text.Pair { before: scheme.after.clone(), after: "" }
+    let host = parts.before.ascii_lower_str()
+    let secure = scheme.before == "rtmps"
+    let default_port = if secure { ":443" } else { ":1935" }
+    if host.ends_with(default_port) { host = host[0..host.len() - default_port.len()].clone() }
+    let app = parts.after.trim_matches("/")
+    if service == "kick" && app.is_empty() { app = "app" }
+    let url = "${scheme.before}://$host/$app"
+    if service == "custom" { return url }
+    let official = match service {
+        "twitch" => app == "app" && (host == "ingest.global-contribute.live-video.net" ||
+            host.ends_with(".contribute.live-video.net") || host.ends_with(".twitch.tv")),
+        "youtube" => (app == "live2" || app == "live2?backup=1") &&
+            (host == "a.rtmps.youtube.com" || host == "b.rtmps.youtube.com" || host.ends_with(".rtmp.youtube.com")),
+        "facebook" => app == "rtmp" && (host.ends_with(".facebook.com") || host.ends_with(".fbcdn.net")),
+        "kick" => app == "app" && host != "ingest.global-contribute.live-video.net" && host.ends_with(".global-contribute.live-video.net"),
+        _ => false,
+    }
+    if secure && official && !host.contains(":") { service.clone() } else { "$service:$url" }
+}

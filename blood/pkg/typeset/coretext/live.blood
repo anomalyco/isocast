@@ -1,0 +1,371 @@
+/// The CoreText layer only accepts bytes. Applications own font acquisition.
+/// Registration participates in process-wide font matching until removed.
+namespace typeset.coretext
+
+@repr(C)
+priv struct BoxInfo {
+    canvas_width: u32, canvas_height: u32,
+    x: u32, y: u32, width: u32, height: u32,
+    wrap: u32, limit: u32, ellipsis: u32, horizontal: u32, vertical: u32,
+    line_height: u32, background: u32, padding: u32, radius: u32,
+    stroke: u32, stroke_color: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Run {
+    family: u32, text: u32, size: u32, weight: u32, italic: u32, color: u32,
+    tracking: i32, id: u32, width: u32, height: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Position { id: u32 = 0, x: u32 = 0, y: u32 = 0, width: u32 = 0, height: u32 = 0 }
+
+@repr(C)
+@derive(Copy)
+priv struct Output { width: u32 = 0, height: u32 = 0, lines: u32 = 0, cut: u32 = 0, count: u32 = 0 }
+
+pub shareable extern service Sys {
+    priv fn layout(box: BoxInfo, runs: [Run], strings: [u8], mut pixels: [u8],
+                   mut slots: [Position], mut out: Output) -> i32 = "blood_ct_layout"
+    priv fn register(owner: u64, token: u64, bytes: [u8], mut name: [u8]) -> i32 = "blood_ct_register_font"
+    priv fn unregister(owner: u64, token: u64) -> i32 = "blood_ct_unregister_font"
+    priv fn clear(owner: u64) = "blood_ct_clear_fonts"
+    priv fn list(mut bytes: [u8]) -> i32 = "blood_ct_list_fonts"
+}
+
+priv fn describe(d: typeset.Document, p: typeset.Paragraph) -> BoxInfo fails { typeset.Error } {
+    let r = p.bounds(d.width, d.height)?
+    BoxInfo {
+        canvas_width: d.width, canvas_height: d.height,
+        x: r.x, y: r.y, width: r.width, height: r.height,
+        wrap: p.wrap_width, limit: p.max_lines, ellipsis: if p.ellipsis { 1 } else { 0 },
+        horizontal: match p.horizontal { .Left => 0, .Center => 1, .Right => 2 },
+        vertical: match p.vertical { .Top => 0, .Middle => 1, .Bottom => 2 },
+        line_height: p.line_height, background: p.background, padding: p.padding, radius: p.corner_radius,
+        stroke: p.stroke.width, stroke_color: p.stroke.color,
+    }
+}
+
+priv fn compose(d: typeset.Document, mut pixels: [u8]) -> typeset.Layout
+    needs { Sys } fails { typeset.Error } {
+    let result = typeset.Layout {}
+    for p in d.boxes {
+        let runs = Vec.with_capacity<Run>(p.spans.len())
+        let strings: Vec<u8> = []
+        let count = 0u64
+        for s in p.spans {
+            let slot = s.slot ?? typeset.Slot { id: 0, width: 0, height: 0 }
+            if s.slot.is_some() { count += 1 }
+            runs.push(Run {
+                family: s.family.len().to_u32(), text: s.text.len().to_u32(),
+                size: s.size, weight: s.weight, italic: if s.italic { 1 } else { 0 },
+                color: s.color, tracking: s.tracking, id: slot.id, width: slot.width, height: slot.height,
+            })
+            strings.push_bytes(s.family)
+            strings.push_bytes(s.text)
+        }
+        let slots = Vec.filled(count, Position {})
+        let m = Output {}
+        let status = Sys.layout(describe(d, p)?, runs, strings, mut pixels, mut slots, mut m)
+        if status != 0 || m.count.to_u64() > slots.len() { fail .Backend }
+        result.boxes.push(typeset.Metrics { width: m.width, height: m.height, lines: m.lines, truncated: m.cut != 0 })
+        for slot in slots[..m.count.to_u64()] {
+            let rect = typeset.Rect { x: slot.x, y: slot.y, width: slot.width, height: slot.height }
+            result.slots.push(typeset.Placement { id: slot.id, rect })
+        }
+    }
+    result
+}
+
+priv fn clear_fonts(issuer: typeset.Font.Issuer) needs { Sys } { Sys.clear(issuer.id()) }
+
+/// Use the PostScript name on the returned registration as Span.family.
+pub fn register_font_bytes(bytes: [u8]) -> typeset.Font needs { typeset.Typeset } fails { typeset.Error } {
+    typeset.Typeset.register_font(bytes)?
+}
+
+pub layer Live: typeset.Typeset needs { Sys } {
+    let issuer: typeset.Font.Issuer = typeset.Font.Issuer.next()
+    defer clear_fonts(issuer)
+
+    fn measure(document: typeset.Document) -> typeset.Layout fails { typeset.Error } {
+        document.validate()?
+        let empty: Vec<u8> = []
+        compose(document, mut empty)?
+    }
+
+    fn rasterize(document: typeset.Document) -> typeset.Bitmap fails { typeset.Error } {
+        document.validate()?
+        let stride = document.width * 4
+        let pixels = Vec.filled(stride.to_u64() * document.height.to_u64(), 0u8)
+        let layout = compose(document, mut pixels)?
+        typeset.Bitmap { width: document.width, height: document.height, stride, pixels, layout }
+    }
+
+    fn register_font(bytes: [u8]) -> typeset.Font fails { typeset.Error } {
+        if bytes.len() < 12 || bytes.len() > 67108864 { fail .InvalidFont }
+        let token = std.sync.next_unique_id()
+        let name = [0u8; 1024]
+        let n = Sys.register(issuer.id(), token, bytes, mut name)
+        if n <= 0 || n > 1024 { fail .InvalidFont }
+        typeset.Font.mint(issuer, token, std.text.from_utf8_lossy(name[..n.to_u64()]))
+    }
+
+    fn unregister_font(font: typeset.Font) fails { typeset.Error } {
+        let .Some(token) = font.token(issuer) else { fail .UnknownFont }
+        let status = Sys.unregister(issuer.id(), token)
+        if status == 0 { fail .UnknownFont }
+        if status < 0 { fail .Backend }
+    }
+
+    fn list_fonts() -> Vec<str> fails { typeset.Error } {
+        let bytes = Vec.filled(65536, 0u8)
+        let n = Sys.list(mut bytes)
+        if n > 16777216 { fail .TooLarge }
+        if n > 65536 {
+            bytes = Vec.filled(n.to_u64(), 0u8)
+            n = Sys.list(mut bytes)
+        }
+        if n < 0 || n.to_u64() > bytes.len() { fail .Backend }
+        let names: Vec<str> = []
+        let start = 0u64
+        for i in 0..n.to_u64() {
+            if bytes[i] == 0 {
+                names.push(std.text.from_utf8_lossy(bytes[start..i]))
+                start = i + 1
+            }
+        }
+        names
+    }
+}
+
+@derive(Copy)
+priv struct Ink {
+    left: u32, top: u32, count: u64 = 0, red: u64 = 0, green: u64 = 0, blue: u64 = 0,
+    premultiplied: bool = true,
+}
+
+priv fn ink(b: typeset.Bitmap) -> Ink {
+    let result = Ink { left: b.width, top: b.height }
+    for i in 0..(b.pixels.len() / 4) {
+        let k = i * 4
+        let alpha = b.pixels[k + 3]
+        let blue = b.pixels[k]
+        let green = b.pixels[k + 1]
+        let red = b.pixels[k + 2]
+        if red > alpha || green > alpha || blue > alpha { result.premultiplied = false }
+        if alpha != 0 {
+            result.count += 1
+            let x = i.to_u32() % b.width
+            let y = i.to_u32() / b.width
+            if x < result.left { result.left = x }
+            if y < result.top { result.top = y }
+            if red > green && red > blue { result.red += 1 }
+            if green > red && green > blue { result.green += 1 }
+            if blue > red && blue > green { result.blue += 1 }
+        }
+    }
+    result
+}
+
+test "ASCII metrics, wrap, hard breaks and visible ellipsis" {
+    provide { Sys, Live } {
+        let d = typeset.Document.single(280, 320, typeset.Paragraph {
+            spans: [typeset.Span { text: "A line\nText wraps across several lines in this box", size: 24 }],
+            wrap_width: 155, line_height: 38,
+        })
+        let measured = typeset.Typeset.measure(d)?
+        let m = measured.boxes[0]
+        assert m.lines >= 4 && m.width <= 155 && m.height == m.lines * 38 && !m.truncated
+        let image = typeset.Typeset.rasterize(d)?
+        assert image.layout == measured && image.stride == 1120 && image.pixels.len() == 358400
+        assert ink(image).count > 100 && ink(image).premultiplied
+        d.boxes[0].max_lines = 1
+        let first = typeset.Typeset.rasterize(d)?
+        assert first.layout.boxes[0].lines == 1 && first.layout.boxes[0].truncated
+        d.boxes[0].ellipsis = true
+        let last = typeset.Typeset.rasterize(d)?
+        assert last.layout.boxes[0].truncated && last.layout.boxes[0].width > first.layout.boxes[0].width
+        assert ink(last).count > ink(first).count && ink(last).premultiplied
+    }
+}
+
+test "left center right and top middle bottom align actual ink" {
+    provide { Sys, Live } {
+        let d = typeset.Document.single(300, 180, typeset.Paragraph {
+            spans: [typeset.Span { text: "Test", size: 26 }], padding: 6,
+        })
+        let a = ink(typeset.Typeset.rasterize(d)?)
+        d.boxes[0].horizontal = .Center
+        d.boxes[0].vertical = .Middle
+        let b = ink(typeset.Typeset.rasterize(d)?)
+        d.boxes[0].horizontal = .Right
+        d.boxes[0].vertical = .Bottom
+        let c = ink(typeset.Typeset.rasterize(d)?)
+        assert a.left < 16 && a.top < 30 && c.left > 220 && c.top > 130
+        assert b.left > 110 && b.left < 140 && b.top > 65 && b.top < 95
+        assert a.premultiplied && b.premultiplied && c.premultiplied
+    }
+}
+
+test "colored runs, tracking, outline and rounded translucent fill use BGRA" {
+    provide { Sys, Live } {
+        let d = typeset.Document.single(360, 110, typeset.Paragraph {
+            spans: [typeset.Span { text: "Bold", size: 46, color: 0xff0000c0, weight: 700 },
+                    typeset.Span { text: " Italic", size: 46, color: 0x00ff00df, italic: true }],
+            padding: 9, corner_radius: 17, background: 0x20202070,
+        })
+        let plain = typeset.Typeset.rasterize(d)?
+        assert plain.pixels[3] == 0 && plain.pixels[4 * 175 + 3] == 112
+        let before = ink(plain)
+        assert before.red > 100 && before.green > 100 && before.blue == 0 && before.premultiplied
+        d.boxes[0].stroke = typeset.Stroke { width: 2, color: 0x0000ffff }
+        d.boxes[0].spans[0].tracking = 3
+        let outlined = typeset.Typeset.rasterize(d)?
+        let after = ink(outlined)
+        assert after.blue > 100 && after.premultiplied
+        assert outlined.layout.boxes[0].width > plain.layout.boxes[0].width
+    }
+}
+
+test "CoreText fallback shapes emoji, CJK and bidirectional Arabic" {
+    provide { Sys, Live } {
+        for text in ["👩🏽‍🚀🌈", "漢字かな한글", "اللغة العربية", "مرحبا 123 — שלום!"] {
+            let d = typeset.Document.single(640, 112, typeset.Paragraph {
+                spans: [typeset.Span { text: text.clone(), family: "Helvetica", size: 42 }],
+            })
+            let b = typeset.Typeset.rasterize(d)?
+            assert b.layout == typeset.Typeset.measure(d)?
+            assert b.layout.boxes[0].width > 20 && !b.layout.boxes[0].truncated
+            let pixels = ink(b)
+            assert pixels.count > 100 && pixels.premultiplied
+            if text == "👩🏽‍🚀🌈" { assert pixels.red + pixels.green + pixels.blue > 100 }
+        }
+    }
+}
+
+test "emote uses an actual transparent run at the aligned baseline" {
+    provide { Sys, Live } {
+        let slot = typeset.Slot { id: 17, width: 38, height: 24 }
+        let d = typeset.Document.single(320, 128, typeset.Paragraph {
+            x: 20, y: 12, width: 280, height: 100, padding: 8, horizontal: .Right,
+            vertical: .Bottom, spans: [typeset.Span { slot: .Some(slot) }],
+        })
+        let blank = typeset.Typeset.rasterize(d)?
+        assert ink(blank).count == 0
+        assert blank.layout.slots.len() == 1 && blank.layout.slots[0].id == 17
+        let rect = blank.layout.slots[0].rect
+        assert rect.x == 254 && rect.width == 38 && rect.height == 24
+        assert rect.y + rect.height <= 104 && rect.y >= 64
+        d.boxes[0].horizontal = .Left
+        d.boxes[0].spans = [typeset.Span { text: "Hi ", size: 24 },
+                            typeset.Span { slot: .Some(slot) }, typeset.Span { text: "!", size: 24 }]
+        let mixed = typeset.Typeset.rasterize(d)?
+        assert mixed.layout == typeset.Typeset.measure(d)? && mixed.layout.slots.len() == 1
+        let gap = mixed.layout.slots[0].rect
+        assert gap.x > 45 && gap.x < 76 && gap.y > 46
+        for y in gap.y.to_u64()..(gap.y + gap.height).to_u64() {
+            for x in gap.x.to_u64()..(gap.x + gap.width).to_u64() {
+                assert mixed.pixels[4 * (y * 320 + x) + 3] == 0
+            }
+        }
+    }
+}
+
+test "lyrics shrink into 1920 by 1080 safe area without losing a line" {
+    provide { Sys, Live } {
+        let verse = typeset.LyricsSlide {
+            text: "A distant bell rings through the morning\nAcross the fields, across the sea\nWe lift our voices now together\nAnd carry home the melody\nA thousand lights along the water\nThe evening sky above the trees",
+            padding: 96, max_size: 240,
+        }
+        let d = verse.fit(1920, 1080)?
+        let size = d.boxes[0].spans[0].size
+        assert size >= 12 && size < 240
+        let m = typeset.Typeset.measure(d)?.boxes[0]
+        assert !m.truncated && m.width <= 1728 && m.height <= 888 && m.lines >= 6
+        d.boxes[0].spans[0].size += 1
+        assert typeset.Typeset.measure(d)?.boxes[0].truncated
+    }
+}
+
+test "pinned chat and ordinary rows composite in separate boxes" {
+    provide { Sys, Live } {
+        let rows = [
+            typeset.ChatOverlay.Row { author: "Ali", color: 0xff4400ff, badge_labels: ["VIP"], text: "👋" },
+            typeset.ChatOverlay.Row { author: "秋", color: 0x55ffbbff, text: "مرحبا", pinned: true },
+        ]
+        let chat = typeset.ChatOverlay { width: 512, height: 226 }
+        let d = chat.layout(rows)?
+        let b = typeset.Typeset.rasterize(d)?
+        assert b.layout.boxes.len() == 2 && b.layout == typeset.Typeset.measure(d)?
+        assert b.pixels[4 * (512 * 90 + 256) + 3] == 0
+        assert b.pixels[4 * (512 * 12 + 12) + 3] == 220
+        assert b.pixels[4 * (512 * 110 + 12) + 3] == 248
+        assert ink(b).premultiplied
+    }
+}
+
+test "font catalog and invalid bytes are independent of filesystem access" {
+    provide { Sys, Live } {
+        assert typeset.Typeset.list_fonts()?.len() > 0
+        assert (try register_font_bytes(b"not a real font")) is .Err(.InvalidFont)
+    }
+}
+
+test "500 layouts release attributed lines, delegates and bitmap contexts" {
+    provide { Sys, Live } {
+        let d = typeset.Document.single(220, 64, typeset.Paragraph {
+            spans: [typeset.Span { text: "Hello 中 ", size: 20 },
+                    typeset.Span { slot: .Some(typeset.Slot { id: 1, width: 24, height: 20 }) },
+                    typeset.Span { text: " 🌟", size: 20 }],
+        })
+        let layout = typeset.Typeset.measure(d)?
+        for _ in 0..500 {
+            let b = typeset.Typeset.rasterize(d)?
+            assert b.layout == layout && b.layout.slots.len() == 1
+        }
+    }
+}
+
+test "RTL slots follow visual order and hidden slots do not escape truncation" {
+    provide { Sys, Live } {
+        let a = typeset.Slot { id: 1, width: 26, height: 22 }
+        let b = typeset.Slot { id: 2, width: 30, height: 22 }
+        let d = typeset.Document.single(480, 128, typeset.Paragraph {
+            spans: [typeset.Span { text: "مرحبا " }, typeset.Span { slot: .Some(a) },
+                    typeset.Span { text: " أهلا " }, typeset.Span { slot: .Some(b) },
+                    typeset.Span { text: " بك" }],
+        })
+        let m = typeset.Typeset.measure(d)?
+        assert m.slots.len() == 2 && m.slots[0].id == 2 && m.slots[1].id == 1
+        assert m.slots[0].rect.x + b.width < m.slots[1].rect.x
+        let image = typeset.Typeset.rasterize(d)?
+        assert image.layout == m && ink(image).premultiplied
+        d.boxes[0].spans[2].text = "\n"
+        d.boxes[0].max_lines = 1
+        d.boxes[0].ellipsis = true
+        let short = typeset.Typeset.rasterize(d)?
+        assert short.layout.boxes[0].truncated && short.layout.slots.len() == 1
+        assert short.layout.slots[0].id == 1 && ink(short).premultiplied
+    }
+}
+
+test "empty paragraphs and trailing blank lines preserve box alignment" {
+    provide { Sys, Live } {
+        let d = typeset.Document.single(240, 128, typeset.Paragraph { spans: [], line_height: 40 })
+        let empty = typeset.Typeset.rasterize(d)?
+        assert empty.layout.boxes[0].lines == 0 && ink(empty).count == 0
+        d.boxes[0].spans.push(typeset.Span { text: "A\n\n", size: 16 })
+        let m = typeset.Typeset.measure(d)?
+        assert m.boxes[0].lines == 3 && m.boxes[0].height == 120 && !m.boxes[0].truncated
+        d.height = 79
+        let short = typeset.Typeset.measure(d)?
+        assert short.boxes[0].lines == 1 && short.boxes[0].truncated
+        d.boxes[0].padding = 40
+        assert (try typeset.Typeset.rasterize(d)) is .Err(.InvalidDocument)
+        d.height = 16385
+        assert (try typeset.Typeset.rasterize(d)) is .Err(.TooLarge)
+    }
+}

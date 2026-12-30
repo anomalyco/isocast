@@ -1,0 +1,1168 @@
+/* Render-only Metal 3 compositor backend (zero compute encoders, zero runtime shader compilation).
+ * Links against pkg/frame/iosurface via blood_iosurf_copy_pixel_buffer / blood_iosurf_bank_version. */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "metal_compositor.h"
+
+/* Linked from pkg/frame/iosurface (include/blood_iosurface.h). */
+extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t token_bits);
+extern uint64_t blood_iosurf_bank_version(void);
+
+enum {
+    MAX_ENGINES     = 8,
+    MAX_INFLIGHT    = 16,
+    TEX_CACHE_CAP   = 128,
+    SCALE_CACHE_CAP = 4,
+    MAX_FRAME_SCALES = 4
+};
+
+/* Shader uniform layouts matching shaders/compositor.metal exactly. */
+typedef struct {
+    float dst_px[4];
+    float src_uv[4];
+    float solid_rgba[4];
+    float canvas_px[2];
+    float corner_radius;
+    float opacity;
+    float rotation_rad;
+    uint32_t kind;
+    uint32_t matrix;
+    uint32_t range;
+    uint32_t frame_lo;
+    uint32_t frame_hi;
+    uint32_t seed;
+    uint32_t filter_tag;
+} ShaderLayerUniforms;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t matrix;
+    uint32_t range;
+    uint32_t siting;
+    uint32_t is_10bit;
+    uint32_t key_fill;
+    uint32_t pad0;
+} ShaderPackParams;
+
+typedef struct {
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t filter_mode;
+    uint32_t transfer;
+    uint32_t pad0;
+    uint32_t pad1;
+} ShaderScaleParams;
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  plane;
+    uint8_t  usage_kind; /* 0=ShaderRead, 1=RenderTarget, 2=ShaderWrite, 3=RenderTarget|ShaderRead */
+    uint8_t  pad0;
+    uint16_t bank;
+    uint16_t slot;
+    uint32_t surface_id;
+    uint32_t mtl_format;
+    uint64_t lru_tick;
+    __strong id<MTLTexture> tex;
+} TexCacheEntry;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t mtl_format;
+    uint32_t pad0;
+    __strong id<MTLTexture> tex;
+} ScaleScratchEntry;
+
+typedef struct {
+    uint64_t fence;
+    __strong id<MTLCommandBuffer> cmd;
+    atomic_uint_fast32_t done;
+    atomic_int_fast32_t  err;
+    atomic_uint_fast64_t gpu_ns;
+} InflightSlot;
+
+typedef struct {
+    os_unfair_lock lock;
+    uint8_t  live;
+    uint32_t gen;
+    uint32_t max_inflight;
+    uint64_t last_bank_version;
+    uint64_t lru_clock;
+
+    __strong id<MTLDevice> dev;
+    __strong id<MTLCommandQueue> queue;
+    __strong id<MTLLibrary> lib;
+
+    /* 2 intermediate formats (0=RGBA16Float, 1=BGRA8Unorm) x 3 blends (Normal, Additive, Multiply) */
+    __strong id<MTLRenderPipelineState> pso_layer[2][3];
+    /* Path A tile pack YUV PSOs for RGBA16Float and BGRA8Unorm */
+    __strong id<MTLRenderPipelineState> pso_tile[2];
+    /* Path B-RT scale pyramid PSOs */
+    __strong id<MTLRenderPipelineState> pso_scale[2];
+    /* Path B-RT ColorAttachment Y/UV pack PSOs (0=8-bit, 1=10-bit) */
+    __strong id<MTLRenderPipelineState> pso_pack_y[2];
+    __strong id<MTLRenderPipelineState> pso_pack_uv[2];
+    /* Path B-RT ColorAttachment RGB/KeyAlpha output PSOs (0=BGRA8, 1=RGBA8, 2=RGBA16F, 3=Gray8) */
+    __strong id<MTLRenderPipelineState> pso_pack_rgb[4];
+
+    /* Lazily allocated intermediate canvas targets (never touched on Path C / SkipStatic!) */
+    __strong id<MTLTexture> canvas_private;
+    uint32_t canvas_private_w;
+    uint32_t canvas_private_h;
+    uint32_t canvas_private_fmt;
+
+    __strong id<MTLTexture> canvas_memoryless;
+    uint32_t canvas_mem_w;
+    uint32_t canvas_mem_h;
+    uint32_t canvas_mem_fmt;
+
+    ScaleScratchEntry scale_scratch[SCALE_CACHE_CAP];
+    TexCacheEntry     tex_cache[TEX_CACHE_CAP];
+    InflightSlot      inflight[MAX_INFLIGHT];
+
+    uint64_t next_fence;
+    uint64_t completed_watermark;
+    atomic_uint_fast64_t last_gpu_ns;
+    atomic_uint_fast32_t gpu_errors;
+    uint64_t cmd_buffers_submitted;
+    uint64_t pso_build_ns;
+    uint64_t pso_archive_save_ns;
+    uint32_t pso_warm_loaded;
+    uint32_t tex_cache_evictions;
+} MetalEngine;
+
+static os_unfair_lock g_table_lock = OS_UNFAIR_LOCK_INIT;
+static MetalEngine    g_engines[MAX_ENGINES];
+static mach_timebase_info_data_t g_tb = {0, 0};
+
+static uint64_t now_ns(void) {
+    if (g_tb.denom == 0) mach_timebase_info(&g_tb);
+    uint64_t t = mach_absolute_time();
+    return (uint64_t)((__uint128_t)t * g_tb.numer / g_tb.denom);
+}
+
+static void read_footprint(uint64_t *out_fp, uint64_t *out_rss) {
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        if (out_fp) *out_fp = ri.ri_phys_footprint;
+        if (out_rss) *out_rss = ri.ri_resident_size;
+    }
+}
+
+static uint32_t detect_apple_family(id<MTLDevice> dev) {
+    if ([dev supportsFamily:(MTLGPUFamily)1010]) return 10u;
+    if ([dev supportsFamily:MTLGPUFamilyApple9]) return 9u;
+    if ([dev supportsFamily:MTLGPUFamilyApple8]) return 8u;
+    if ([dev supportsFamily:MTLGPUFamilyApple7]) return 7u;
+    return 0u;
+}
+
+static MTLPixelFormat intermediate_mtl_fmt(uint32_t fmt_code) {
+    return (fmt_code == 2u) ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+}
+
+static int intermediate_idx(uint32_t fmt_code) {
+    return (fmt_code == 2u) ? 0 : 1;
+}
+
+static MTLRenderPipelineDescriptor *make_layer_desc(id<MTLFunction> vs,
+                                                    id<MTLFunction> fs,
+                                                    MTLPixelFormat color_fmt,
+                                                    uint32_t blend_mode) {
+    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = vs;
+    rd.fragmentFunction = fs;
+    MTLRenderPipelineColorAttachmentDescriptor *att = rd.colorAttachments[0];
+    att.pixelFormat = color_fmt;
+    att.blendingEnabled = YES;
+    if (blend_mode == 1u) {
+        /* Additive */
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        att.destinationRGBBlendFactor = MTLBlendFactorOne;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    } else if (blend_mode == 2u) {
+        /* Multiply */
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        /* Normal straight-alpha over */
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    return rd;
+}
+
+static MTLTileRenderPipelineDescriptor *make_tile_desc(id<MTLFunction> fn, MTLPixelFormat color_fmt) {
+    MTLTileRenderPipelineDescriptor *td = [MTLTileRenderPipelineDescriptor new];
+    td.tileFunction = fn;
+    td.colorAttachments[0].pixelFormat = color_fmt;
+    td.threadgroupSizeMatchesTileSize = YES;
+    td.rasterSampleCount = 1;
+    return td;
+}
+
+static MTLRenderPipelineDescriptor *make_full_desc(id<MTLFunction> vs,
+                                                   id<MTLFunction> fs,
+                                                   MTLPixelFormat out_fmt) {
+    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = vs;
+    rd.fragmentFunction = fs;
+    rd.colorAttachments[0].pixelFormat = out_fmt;
+    return rd;
+}
+
+static bool build_all_psos(MetalEngine *e, id<MTLBinaryArchive> archive, id<MTLBinaryArchive> save_archive) {
+    id<MTLFunction> vs_quad = [e->lib newFunctionWithName:@"vs_quad"];
+    id<MTLFunction> vs_full = [e->lib newFunctionWithName:@"vs_fullscreen"];
+    id<MTLFunction> fs_layer = [e->lib newFunctionWithName:@"fs_layer"];
+    bool tile = detect_apple_family(e->dev) >= 7u;
+    id<MTLFunction> fn_tile = tile ? [e->lib newFunctionWithName:@"tile_pack_yuv"] : nil;
+    id<MTLFunction> fs_scale = [e->lib newFunctionWithName:@"fs_scale"];
+    id<MTLFunction> fs_y = [e->lib newFunctionWithName:@"fs_pack_y_rt"];
+    id<MTLFunction> fs_uv = [e->lib newFunctionWithName:@"fs_pack_uv_rt"];
+    id<MTLFunction> fs_rgb = [e->lib newFunctionWithName:@"fs_pack_rgb_key"];
+    if (!vs_quad || !vs_full || !fs_layer || (tile && !fn_tile) || !fs_scale || !fs_y || !fs_uv || !fs_rgb) {
+        return false;
+    }
+
+    NSArray<id<MTLBinaryArchive>> *archives = archive ? @[archive] : nil;
+    MTLPixelFormat inter_fmts[2] = { MTLPixelFormatRGBA16Float, MTLPixelFormatBGRA8Unorm };
+    NSError *err = nil;
+
+    for (int f = 0; f < 2; f++) {
+        for (uint32_t b = 0; b < 3; b++) {
+            MTLRenderPipelineDescriptor *rd = make_layer_desc(vs_quad, fs_layer, inter_fmts[f], b);
+            rd.binaryArchives = archives;
+            e->pso_layer[f][b] = [e->dev newRenderPipelineStateWithDescriptor:rd error:&err];
+            if (!e->pso_layer[f][b]) return false;
+            if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:rd error:&err];
+        }
+
+        if (tile) {
+            MTLTileRenderPipelineDescriptor *td = make_tile_desc(fn_tile, inter_fmts[f]);
+            td.binaryArchives = archives;
+            e->pso_tile[f] = [e->dev newRenderPipelineStateWithTileDescriptor:td options:0 reflection:nil error:&err];
+            if (!e->pso_tile[f]) return false;
+            if (save_archive) [save_archive addTileRenderPipelineFunctionsWithDescriptor:td error:&err];
+        }
+
+        MTLRenderPipelineDescriptor *sd = make_full_desc(vs_full, fs_scale, inter_fmts[f]);
+        sd.binaryArchives = archives;
+        e->pso_scale[f] = [e->dev newRenderPipelineStateWithDescriptor:sd error:&err];
+        if (!e->pso_scale[f]) return false;
+        if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:sd error:&err];
+    }
+
+    MTLPixelFormat y_fmts[2]  = { MTLPixelFormatR8Unorm,  MTLPixelFormatR16Unorm };
+    MTLPixelFormat uv_fmts[2] = { MTLPixelFormatRG8Unorm, MTLPixelFormatRG16Unorm };
+    for (int b = 0; b < 2; b++) {
+        MTLRenderPipelineDescriptor *yd = make_full_desc(vs_full, fs_y, y_fmts[b]);
+        yd.binaryArchives = archives;
+        e->pso_pack_y[b] = [e->dev newRenderPipelineStateWithDescriptor:yd error:&err];
+        if (!e->pso_pack_y[b]) return false;
+        if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:yd error:&err];
+
+        MTLRenderPipelineDescriptor *ud = make_full_desc(vs_full, fs_uv, uv_fmts[b]);
+        ud.binaryArchives = archives;
+        e->pso_pack_uv[b] = [e->dev newRenderPipelineStateWithDescriptor:ud error:&err];
+        if (!e->pso_pack_uv[b]) return false;
+        if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:ud error:&err];
+    }
+
+    MTLPixelFormat rgb_fmts[4] = {
+        MTLPixelFormatBGRA8Unorm,
+        MTLPixelFormatRGBA8Unorm,
+        MTLPixelFormatRGBA16Float,
+        MTLPixelFormatR8Unorm
+    };
+    for (int k = 0; k < 4; k++) {
+        MTLRenderPipelineDescriptor *kd = make_full_desc(vs_full, fs_rgb, rgb_fmts[k]);
+        kd.binaryArchives = archives;
+        e->pso_pack_rgb[k] = [e->dev newRenderPipelineStateWithDescriptor:kd error:&err];
+        if (!e->pso_pack_rgb[k]) return false;
+        if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:kd error:&err];
+    }
+    return true;
+}
+
+static void clear_tex_cache(MetalEngine *e) {
+    for (size_t i = 0; i < TEX_CACHE_CAP; i++) {
+        e->tex_cache[i].valid = 0;
+        e->tex_cache[i].tex = nil;
+    }
+}
+
+static id<MTLTexture> cached_iosurf_texture(MetalEngine *e,
+                                            uint64_t token_bits,
+                                            IOSurfaceRef surf,
+                                            uint32_t plane,
+                                            MTLPixelFormat mtl_fmt,
+                                            uint8_t usage_kind) {
+    uint16_t bank = (uint16_t)(token_bits >> 48);
+    uint16_t slot = (uint16_t)((token_bits >> 32) & 0xFFFFu);
+    uint32_t sid  = (uint32_t)IOSurfaceGetID(surf);
+    if (sid == 0) return nil;
+
+    e->lru_clock++;
+    int empty_idx = -1;
+    int replace_idx = -1;
+    int lru_idx = 0;
+    uint64_t oldest_tick = UINT64_MAX;
+
+    for (int i = 0; i < TEX_CACHE_CAP; i++) {
+        TexCacheEntry *c = &e->tex_cache[i];
+        if (!c->valid) {
+            if (empty_idx < 0) empty_idx = i;
+            continue;
+        }
+        if (c->bank == bank && c->slot == slot && c->plane == (uint8_t)plane &&
+            c->usage_kind == usage_kind && c->mtl_format == (uint32_t)mtl_fmt) {
+            if (c->surface_id == sid && c->tex != nil) {
+                c->lru_tick = e->lru_clock;
+                return c->tex;
+            }
+            /* Same (bank, slot, plane, usage) but rotated IOSurfaceID: evict stale ref immediately! */
+            replace_idx = i;
+            break;
+        }
+        if (c->lru_tick < oldest_tick) {
+            oldest_tick = c->lru_tick;
+            lru_idx = i;
+        }
+    }
+
+    size_t w = (IOSurfaceGetPlaneCount(surf) == 0) ? IOSurfaceGetWidth(surf) : IOSurfaceGetWidthOfPlane(surf, plane);
+    size_t h = (IOSurfaceGetPlaneCount(surf) == 0) ? IOSurfaceGetHeight(surf) : IOSurfaceGetHeightOfPlane(surf, plane);
+    if (w == 0 || h == 0) return nil;
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    if (usage_kind == 0)      td.usage = MTLTextureUsageShaderRead;
+    else if (usage_kind == 1) td.usage = MTLTextureUsageRenderTarget;
+    else if (usage_kind == 2) td.usage = MTLTextureUsageShaderWrite;
+    else                      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    id<MTLTexture> tex = [e->dev newTextureWithDescriptor:td iosurface:surf plane:plane];
+    if (!tex) return nil;
+
+    int dst = (replace_idx >= 0) ? replace_idx : ((empty_idx >= 0) ? empty_idx : lru_idx);
+    if (e->tex_cache[dst].valid) e->tex_cache_evictions++;
+    e->tex_cache[dst].valid = 1;
+    e->tex_cache[dst].plane = (uint8_t)plane;
+    e->tex_cache[dst].usage_kind = usage_kind;
+    e->tex_cache[dst].bank = bank;
+    e->tex_cache[dst].slot = slot;
+    e->tex_cache[dst].surface_id = sid;
+    e->tex_cache[dst].mtl_format = (uint32_t)mtl_fmt;
+    e->tex_cache[dst].lru_tick = e->lru_clock;
+    e->tex_cache[dst].tex = tex;
+    return tex;
+}
+
+static id<MTLTexture> ensure_private_canvas(MetalEngine *e, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
+    if (e->canvas_private && e->canvas_private_w == w &&
+        e->canvas_private_h == h && e->canvas_private_fmt == (uint32_t)fmt) {
+        return e->canvas_private;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    e->canvas_private = [e->dev newTextureWithDescriptor:td];
+    e->canvas_private_w = w;
+    e->canvas_private_h = h;
+    e->canvas_private_fmt = (uint32_t)fmt;
+    return e->canvas_private;
+}
+
+static id<MTLTexture> ensure_memoryless_canvas(MetalEngine *e, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
+    if (e->canvas_memoryless && e->canvas_mem_w == w &&
+        e->canvas_mem_h == h && e->canvas_mem_fmt == (uint32_t)fmt) {
+        return e->canvas_memoryless;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeMemoryless;
+    td.usage = MTLTextureUsageRenderTarget;
+    e->canvas_memoryless = [e->dev newTextureWithDescriptor:td];
+    e->canvas_mem_w = w;
+    e->canvas_mem_h = h;
+    e->canvas_mem_fmt = (uint32_t)fmt;
+    return e->canvas_memoryless;
+}
+
+static id<MTLTexture> ensure_scale_scratch(MetalEngine *e, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
+    for (int i = 0; i < SCALE_CACHE_CAP; i++) {
+        if (e->scale_scratch[i].tex &&
+            e->scale_scratch[i].width == w &&
+            e->scale_scratch[i].height == h &&
+            e->scale_scratch[i].mtl_format == (uint32_t)fmt) {
+            return e->scale_scratch[i].tex;
+        }
+    }
+    int dst = 0;
+    for (int i = 0; i < SCALE_CACHE_CAP; i++) {
+        if (!e->scale_scratch[i].tex) { dst = i; break; }
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [e->dev newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    e->scale_scratch[dst].width = w;
+    e->scale_scratch[dst].height = h;
+    e->scale_scratch[dst].mtl_format = (uint32_t)fmt;
+    e->scale_scratch[dst].tex = tex;
+    return tex;
+}
+
+static MTLPixelFormat rgb_output_mtl_fmt(uint32_t fmt_code, int *out_pso_idx) {
+    switch (fmt_code) {
+        case 0u: *out_pso_idx = 0; return MTLPixelFormatBGRA8Unorm;
+        case 1u: *out_pso_idx = 1; return MTLPixelFormatRGBA8Unorm;
+        case 2u: *out_pso_idx = 2; return MTLPixelFormatRGBA16Float;
+        case 5u: *out_pso_idx = 3; return MTLPixelFormatR8Unorm;
+        default: *out_pso_idx = -1; return MTLPixelFormatInvalid;
+    }
+}
+
+static MetalEngine *lookup_engine(uint32_t slot, uint32_t gen) {
+    if (slot >= MAX_ENGINES || gen == 0) return NULL;
+    MetalEngine *e = &g_engines[slot];
+    if (!e->live || e->gen != gen) return NULL;
+    return e;
+}
+
+int32_t blood_metal_comp_probe_caps(BloodMetalCaps *out) {
+    if (!out) return BLOOD_METAL_ERR_INVALID;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return BLOOD_METAL_ERR_NO_DEVICE;
+        uint32_t fam = detect_apple_family(dev);
+        memset(out, 0, sizeof(*out));
+        out->max_width = 16384u;
+        out->max_height = 16384u;
+        out->supports_tile_shader = (fam >= 7u) ? 1u : 0u;
+        out->preferred_tile_size = (fam >= 7u) ? 32u : 16u;
+        out->supports_fp16 = 1u;
+        out->supports_p010 = 1u;
+        out->supports_lanczos3 = 1u;
+        out->supports_key_alpha = 1u;
+        out->apple_family = fam;
+        return BLOOD_METAL_OK;
+    }
+}
+
+int32_t blood_metal_comp_open(uint32_t max_inflight,
+                              const uint8_t *metallib_path, size_t metallib_len,
+                              const uint8_t *archive_path,  size_t archive_len,
+                              uint32_t *out_slot, uint32_t *out_gen) {
+    if (!out_slot || !out_gen || max_inflight == 0 || max_inflight > MAX_INFLIGHT) {
+        return BLOOD_METAL_ERR_INVALID;
+    }
+    if (!metallib_path || metallib_len == 0) return BLOOD_METAL_ERR_SHADER;
+
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return BLOOD_METAL_ERR_NO_DEVICE;
+
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) return BLOOD_METAL_ERR_NO_DEVICE;
+
+        NSString *mlStr = [[NSString alloc] initWithBytes:metallib_path
+                                                   length:metallib_len
+                                                 encoding:NSUTF8StringEncoding];
+        if (!mlStr) return BLOOD_METAL_ERR_SHADER;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:mlStr] error:&err];
+        if (!lib) return BLOOD_METAL_ERR_SHADER;
+
+        os_unfair_lock_lock(&g_table_lock);
+        uint32_t slot = MAX_ENGINES;
+        for (uint32_t i = 0; i < MAX_ENGINES; i++) {
+            if (!g_engines[i].live && g_engines[i].gen != UINT32_MAX) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= MAX_ENGINES) {
+            os_unfair_lock_unlock(&g_table_lock);
+            return BLOOD_METAL_ERR_ENGINE;
+        }
+        MetalEngine *e = &g_engines[slot];
+        e->gen++;
+        e->live = 1;
+        e->lock = OS_UNFAIR_LOCK_INIT;
+        e->max_inflight = max_inflight;
+        e->dev = dev;
+        e->queue = queue;
+        e->lib = lib;
+        e->last_bank_version = blood_iosurf_bank_version();
+        e->lru_clock = 0;
+        e->next_fence = 0;
+        e->completed_watermark = 0;
+        e->cmd_buffers_submitted = 0;
+        e->pso_build_ns = 0;
+        e->pso_archive_save_ns = 0;
+        e->pso_warm_loaded = 0;
+        e->tex_cache_evictions = 0;
+        atomic_store(&e->last_gpu_ns, 0);
+        atomic_store(&e->gpu_errors, 0);
+        uint32_t gen = e->gen;
+        os_unfair_lock_unlock(&g_table_lock);
+
+        id<MTLBinaryArchive> loaded_archive = nil;
+        id<MTLBinaryArchive> save_archive = nil;
+        NSURL *archURL = nil;
+
+        if (archive_path && archive_len > 0) {
+            NSString *archStr = [[NSString alloc] initWithBytes:archive_path
+                                                         length:archive_len
+                                                       encoding:NSUTF8StringEncoding];
+            if (archStr) {
+                archURL = [NSURL fileURLWithPath:archStr];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:archStr]) {
+                    MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+                    ad.url = archURL;
+                    loaded_archive = [dev newBinaryArchiveWithDescriptor:ad error:&err];
+                    if (loaded_archive) e->pso_warm_loaded = 1u;
+                }
+                if (!loaded_archive) {
+                    MTLBinaryArchiveDescriptor *sd = [MTLBinaryArchiveDescriptor new];
+                    save_archive = [dev newBinaryArchiveWithDescriptor:sd error:&err];
+                }
+            }
+        }
+
+        uint64_t t0 = now_ns();
+        bool ok = build_all_psos(e, loaded_archive, save_archive);
+        uint64_t t1 = now_ns();
+        e->pso_build_ns = (t1 >= t0) ? (t1 - t0) : 0;
+
+        if (!ok) {
+            blood_metal_comp_close(slot, gen);
+            return BLOOD_METAL_ERR_SHADER;
+        }
+
+        if (save_archive && archURL) {
+            uint64_t ts0 = now_ns();
+            [save_archive serializeToURL:archURL error:&err];
+            uint64_t ts1 = now_ns();
+            e->pso_archive_save_ns = (ts1 >= ts0) ? (ts1 - ts0) : 0;
+        }
+
+        *out_slot = slot;
+        *out_gen = gen;
+        return BLOOD_METAL_OK;
+    }
+}
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t filter;
+    uint32_t transfer;
+    __strong id<MTLTexture> tex;
+} FrameScaleMemo;
+
+static void encode_layers(id<MTLRenderCommandEncoder> enc,
+                          MetalEngine *e,
+                          int inter_idx,
+                          const BloodMetalPlanHeader *hdr,
+                          const BloodMetalLayer *layers,
+                          size_t layer_count,
+                          CVPixelBufferRef *retained_pbs,
+                          size_t *retained_count,
+                          size_t retained_cap) {
+    float sx = (float)hdr->render_width / (float)(hdr->logical_width ? hdr->logical_width : 1u);
+    float sy = (float)hdr->render_height / (float)(hdr->logical_height ? hdr->logical_height : 1u);
+    float sr = (sx < sy) ? sx : sy;
+
+    for (size_t i = 0; i < layer_count; i++) {
+        const BloodMetalLayer *l = &layers[i];
+        uint32_t blend = (l->blend < 3u) ? l->blend : 0u;
+        id<MTLTexture> t0 = nil;
+        id<MTLTexture> t1 = nil;
+
+        if (l->kind == 1u || l->kind == 2u || l->kind == 3u) {
+            CVPixelBufferRef pb = blood_iosurf_copy_pixel_buffer(l->token_bits);
+            if (!pb) continue;
+            if (*retained_count < retained_cap) {
+                retained_pbs[(*retained_count)++] = pb;
+            } else {
+                CVPixelBufferRelease(pb);
+                continue;
+            }
+            IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+            if (!surf) continue;
+
+            if (l->kind == 1u) {
+                OSType cvf = CVPixelBufferGetPixelFormatType(pb);
+                MTLPixelFormat mf = MTLPixelFormatBGRA8Unorm;
+                if (cvf == kCVPixelFormatType_64RGBAHalf) mf = MTLPixelFormatRGBA16Float;
+                else if (cvf == kCVPixelFormatType_32RGBA) mf = MTLPixelFormatRGBA8Unorm;
+                else if (cvf == kCVPixelFormatType_OneComponent8) mf = MTLPixelFormatR8Unorm;
+                t0 = cached_iosurf_texture(e, l->token_bits, surf, 0, mf, 0);
+                if (!t0) continue;
+            } else if (l->kind == 2u) {
+                t0 = cached_iosurf_texture(e, l->token_bits, surf, 0, MTLPixelFormatR8Unorm, 0);
+                t1 = cached_iosurf_texture(e, l->token_bits, surf, 1, MTLPixelFormatRG8Unorm, 0);
+                if (!t0 || !t1) continue;
+            } else {
+                t0 = cached_iosurf_texture(e, l->token_bits, surf, 0, MTLPixelFormatR16Unorm, 0);
+                t1 = cached_iosurf_texture(e, l->token_bits, surf, 1, MTLPixelFormatRG16Unorm, 0);
+                if (!t0 || !t1) continue;
+            }
+        }
+
+        ShaderLayerUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.dst_px[0] = l->dst_x * sx;
+        u.dst_px[1] = l->dst_y * sy;
+        u.dst_px[2] = l->dst_w * sx;
+        u.dst_px[3] = l->dst_h * sy;
+        u.src_uv[0] = l->src_u;
+        u.src_uv[1] = l->src_v;
+        u.src_uv[2] = l->src_uw;
+        u.src_uv[3] = l->src_vh;
+        u.solid_rgba[0] = l->r;
+        u.solid_rgba[1] = l->g;
+        u.solid_rgba[2] = l->b;
+        u.solid_rgba[3] = l->a;
+        u.canvas_px[0] = (float)hdr->render_width;
+        u.canvas_px[1] = (float)hdr->render_height;
+        u.corner_radius = l->corner_radius * sr;
+        u.opacity = l->opacity;
+        u.rotation_rad = l->rotation_rad;
+        u.kind = l->kind;
+        u.matrix = l->matrix;
+        u.range = l->range;
+        u.frame_lo = (uint32_t)(l->frame_index & 0xFFFFFFFFull);
+        u.frame_hi = (uint32_t)(l->frame_index >> 32);
+        u.seed = l->seed;
+        u.filter_tag = l->filter_tag;
+
+        [enc setRenderPipelineState:e->pso_layer[inter_idx][blend]];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        if (t0) [enc setFragmentTexture:t0 atIndex:0];
+        if (t1) [enc setFragmentTexture:t1 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+}
+
+int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
+                                 const BloodMetalPlanHeader *hdr,
+                                 const BloodMetalLayer *layers, size_t layer_count,
+                                 const BloodMetalOutput *outputs, size_t output_count,
+                                 uint64_t *out_fence, uint64_t *out_gpu_ns) {
+    if (!hdr || !out_fence || !out_gpu_ns) return BLOOD_METAL_ERR_INVALID;
+
+    os_unfair_lock_lock(&g_table_lock);
+    MetalEngine *e = lookup_engine(slot, gen);
+    os_unfair_lock_unlock(&g_table_lock);
+    if (!e) return BLOOD_METAL_ERR_ENGINE;
+
+    os_unfair_lock_lock(&e->lock);
+    if (!e->live || e->gen != gen) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_ENGINE;
+    }
+
+    /* Zero-GPU paths (SkipStatic or all-Passthrough): 0 command buffers, no AGX render set! */
+    if (hdr->path == 0u || hdr->path == 1u) {
+        e->next_fence++;
+        uint64_t f = e->next_fence;
+        e->completed_watermark = f;
+        *out_fence = f;
+        *out_gpu_ns = 0;
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_OK;
+    }
+
+    if (hdr->render_width == 0 || hdr->render_height == 0 || output_count == 0 || !outputs) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_INVALID;
+    }
+
+    uint64_t cur_bank_ver = blood_iosurf_bank_version();
+    if (cur_bank_ver != e->last_bank_version) {
+        clear_tex_cache(e);
+        e->last_bank_version = cur_bank_ver;
+    }
+
+    @autoreleasepool {
+        CVPixelBufferRef retained_pbs[64];
+        size_t retained_count = 0;
+        int32_t rc = BLOOD_METAL_OK;
+        id<MTLCommandBuffer> old_cmd = nil;
+
+        MTLPixelFormat inter_fmt = intermediate_mtl_fmt(hdr->intermediate_format);
+        int inter_idx = intermediate_idx(hdr->intermediate_format);
+
+        id<MTLCommandBuffer> cmd = [e->queue commandBuffer];
+        if (!cmd) {
+            os_unfair_lock_unlock(&e->lock);
+            return BLOOD_METAL_ERR_GPU;
+        }
+
+        if (hdr->path == 2u) {
+            if (!e->pso_tile[inter_idx]) { rc = BLOOD_METAL_ERR_FORMAT; goto done_unlock; }
+            /* Path A: TBDR Memoryless Canvas + 32x32 (or 16x16) Tile Shader -> single YUV output */
+            const BloodMetalOutput *target = NULL;
+            for (size_t i = 0; i < output_count; i++) {
+                if (outputs[i].route != 0u) { target = &outputs[i]; break; }
+            }
+            if (!target || (target->format != 3u && target->format != 4u)) {
+                rc = BLOOD_METAL_ERR_FORMAT;
+                goto done_unlock;
+            }
+            CVPixelBufferRef dst_pb = blood_iosurf_copy_pixel_buffer(target->target_token);
+            if (!dst_pb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+            retained_pbs[retained_count++] = dst_pb;
+            IOSurfaceRef dst_surf = CVPixelBufferGetIOSurface(dst_pb);
+            if (!dst_surf) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+            uint32_t is_10bit = (target->format == 4u) ? 1u : 0u;
+            id<MTLTexture> outY  = cached_iosurf_texture(e, target->target_token, dst_surf, 0,
+                                                         is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm, 2);
+            id<MTLTexture> outUV = cached_iosurf_texture(e, target->target_token, dst_surf, 1,
+                                                         is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm, 2);
+            id<MTLTexture> canvas = ensure_memoryless_canvas(e, hdr->render_width, hdr->render_height, inter_fmt);
+            if (!outY || !outUV || !canvas) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+            uint32_t ts = (hdr->tile_size == 32u) ? 32u : 16u;
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = canvas;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(hdr->bg_r, hdr->bg_g, hdr->bg_b, hdr->bg_a);
+            rpd.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+            rpd.tileWidth = ts;
+            rpd.tileHeight = ts;
+            /* Leave imageblockSampleLength = 0 for implicit imageblock layout! */
+
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+            encode_layers(enc, e, inter_idx, hdr, layers, layer_count, retained_pbs, &retained_count, 64);
+
+            ShaderPackParams pp = {
+                hdr->render_width, hdr->render_height,
+                target->matrix, target->range, 1u, is_10bit, target->key_fill, 0u
+            };
+            [enc setRenderPipelineState:e->pso_tile[inter_idx]];
+            [enc setTileTexture:outY atIndex:0];
+            [enc setTileTexture:outUV atIndex:1];
+            [enc setTileBytes:&pp length:sizeof(pp) atIndex:0];
+            [enc dispatchThreadsPerTile:MTLSizeMake(ts, ts, 1)];
+            [enc endEncoding];
+        } else {
+            /* Path B-RT: 100% Render-Pass-Only Multi-Scale Output Pyramid (ZERO compute encoders!) */
+            id<MTLTexture> canvas = nil;
+            if (hdr->direct_output_idx != 0xFFFFFFFFu && hdr->direct_output_idx < output_count) {
+                const BloodMetalOutput *direct_out = &outputs[hdr->direct_output_idx];
+                CVPixelBufferRef dpb = blood_iosurf_copy_pixel_buffer(direct_out->target_token);
+                if (!dpb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+                retained_pbs[retained_count++] = dpb;
+                IOSurfaceRef dsurf = CVPixelBufferGetIOSurface(dpb);
+                if (!dsurf) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+                canvas = cached_iosurf_texture(e, direct_out->target_token, dsurf, 0, inter_fmt, 3);
+            } else {
+                canvas = ensure_private_canvas(e, hdr->render_width, hdr->render_height, inter_fmt);
+            }
+            if (!canvas) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+            /* Pass 0: Composite all layers onto canvas */
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = canvas;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(hdr->bg_r, hdr->bg_g, hdr->bg_b, hdr->bg_a);
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+            encode_layers(enc, e, inter_idx, hdr, layers, layer_count, retained_pbs, &retained_count, 64);
+            [enc endEncoding];
+
+            /* Pyramid scale memo for this command buffer: shared across same-size outputs! */
+            FrameScaleMemo memos[MAX_FRAME_SCALES];
+            size_t memo_count = 0;
+
+            for (size_t i = 0; i < output_count; i++) {
+                const BloodMetalOutput *out = &outputs[i];
+                if (out->route == 0u || out->route == 1u) continue; /* Passthrough or DirectCanvas done */
+
+                id<MTLTexture> src_tex = canvas;
+                if (out->width != hdr->render_width || out->height != hdr->render_height) {
+                    id<MTLTexture> found = nil;
+                    for (size_t m = 0; m < memo_count; m++) {
+                        if (memos[m].width == out->width && memos[m].height == out->height &&
+                            memos[m].filter == out->scale_filter && memos[m].transfer == out->transfer) {
+                            found = memos[m].tex;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        found = ensure_scale_scratch(e, out->width, out->height, inter_fmt);
+                        if (!found) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+                        MTLRenderPassDescriptor *srpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        srpd.colorAttachments[0].texture = found;
+                        srpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        srpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> senc = [cmd renderCommandEncoderWithDescriptor:srpd];
+                        ShaderScaleParams sp = {
+                            hdr->render_width, hdr->render_height,
+                            out->width, out->height,
+                            out->scale_filter, out->transfer, 0u, 0u
+                        };
+                        [senc setRenderPipelineState:e->pso_scale[inter_idx]];
+                        [senc setFragmentTexture:canvas atIndex:0];
+                        [senc setFragmentBytes:&sp length:sizeof(sp) atIndex:0];
+                        [senc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [senc endEncoding];
+                        if (memo_count < MAX_FRAME_SCALES) {
+                            memos[memo_count].width = out->width;
+                            memos[memo_count].height = out->height;
+                            memos[memo_count].filter = out->scale_filter;
+                            memos[memo_count].transfer = out->transfer;
+                            memos[memo_count].tex = found;
+                            memo_count++;
+                        }
+                    }
+                    src_tex = found;
+                }
+
+                CVPixelBufferRef dst_pb = blood_iosurf_copy_pixel_buffer(out->target_token);
+                if (!dst_pb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+                if (retained_count < 64) {
+                    retained_pbs[retained_count++] = dst_pb;
+                } else {
+                    CVPixelBufferRelease(dst_pb);
+                    rc = BLOOD_METAL_ERR_SURFACE;
+                    goto done_unlock;
+                }
+                IOSurfaceRef dst_surf = CVPixelBufferGetIOSurface(dst_pb);
+                if (!dst_surf) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+                if (out->format == 3u || out->format == 4u) {
+                    /* NV12 or P010: two ColorAttachment-only render passes (Y + UV) */
+                    uint32_t is_10bit = (out->format == 4u) ? 1u : 0u;
+                    id<MTLTexture> outY  = cached_iosurf_texture(e, out->target_token, dst_surf, 0,
+                                                                 is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm, 1);
+                    id<MTLTexture> outUV = cached_iosurf_texture(e, out->target_token, dst_surf, 1,
+                                                                 is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm, 1);
+                    if (!outY || !outUV) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+                    ShaderPackParams pp = {
+                        out->width, out->height,
+                        out->matrix, out->range, out->chroma_site,
+                        is_10bit, out->key_fill, 0u
+                    };
+
+                    MTLRenderPassDescriptor *ry = [MTLRenderPassDescriptor renderPassDescriptor];
+                    ry.colorAttachments[0].texture = outY;
+                    ry.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    ry.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> ey = [cmd renderCommandEncoderWithDescriptor:ry];
+                    [ey setRenderPipelineState:e->pso_pack_y[is_10bit]];
+                    [ey setFragmentTexture:src_tex atIndex:0];
+                    [ey setFragmentBytes:&pp length:sizeof(pp) atIndex:0];
+                    [ey drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [ey endEncoding];
+
+                    MTLRenderPassDescriptor *ruv = [MTLRenderPassDescriptor renderPassDescriptor];
+                    ruv.colorAttachments[0].texture = outUV;
+                    ruv.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    ruv.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> euv = [cmd renderCommandEncoderWithDescriptor:ruv];
+                    [euv setRenderPipelineState:e->pso_pack_uv[is_10bit]];
+                    [euv setFragmentTexture:src_tex atIndex:0];
+                    [euv setFragmentBytes:&pp length:sizeof(pp) atIndex:0];
+                    [euv drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [euv endEncoding];
+                } else {
+                    int pso_idx = -1;
+                    MTLPixelFormat mf = rgb_output_mtl_fmt(out->format, &pso_idx);
+                    if (pso_idx < 0) { rc = BLOOD_METAL_ERR_FORMAT; goto done_unlock; }
+                    id<MTLTexture> outTex = cached_iosurf_texture(e, out->target_token, dst_surf, 0, mf, 1);
+                    if (!outTex) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
+
+                    ShaderPackParams pp = {
+                        out->width, out->height,
+                        out->matrix, out->range, out->chroma_site,
+                        0u, out->key_fill, 0u
+                    };
+                    MTLRenderPassDescriptor *rrgb = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rrgb.colorAttachments[0].texture = outTex;
+                    rrgb.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    rrgb.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> ergb = [cmd renderCommandEncoderWithDescriptor:rrgb];
+                    [ergb setRenderPipelineState:e->pso_pack_rgb[pso_idx]];
+                    [ergb setFragmentTexture:src_tex atIndex:0];
+                    [ergb setFragmentBytes:&pp length:sizeof(pp) atIndex:0];
+                    [ergb drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [ergb endEncoding];
+                }
+            }
+        }
+
+        e->next_fence++;
+        uint64_t fence = e->next_fence;
+        uint32_t ring_idx = (uint32_t)(fence % MAX_INFLIGHT);
+        InflightSlot *is = &e->inflight[ring_idx];
+        if (is->cmd && atomic_load(&is->done) == 0) {
+            old_cmd = is->cmd;
+        }
+        if (old_cmd) {
+            os_unfair_lock_unlock(&e->lock);
+            [old_cmd waitUntilCompleted];
+            os_unfair_lock_lock(&e->lock);
+        }
+
+        is->fence = fence;
+        is->cmd = cmd;
+        atomic_store(&is->done, 0);
+        atomic_store(&is->err, 0);
+        atomic_store(&is->gpu_ns, 0);
+
+        /* Transfer retained CVPixelBuffers into completion handler so IOSurfaces stay pinned until GPU finishes! */
+        size_t cap_n = retained_count;
+        CVPixelBufferRef *pb_copy = NULL;
+        if (cap_n > 0) {
+            pb_copy = (CVPixelBufferRef *)malloc(cap_n * sizeof(CVPixelBufferRef));
+            if (pb_copy) {
+                memcpy(pb_copy, retained_pbs, cap_n * sizeof(CVPixelBufferRef));
+                retained_count = 0; /* ownership transferred */
+            }
+        }
+
+        MetalEngine *eng_ptr = e;
+        InflightSlot *slot_ptr = is;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+                atomic_store(&slot_ptr->err, BLOOD_METAL_ERR_GPU);
+                atomic_fetch_add(&eng_ptr->gpu_errors, 1);
+            } else {
+                double dur = cb.GPUEndTime - cb.GPUStartTime;
+                uint64_t gns = (dur > 0.0) ? (uint64_t)(dur * 1e9) : 0ull;
+                atomic_store(&slot_ptr->gpu_ns, gns);
+                atomic_store(&eng_ptr->last_gpu_ns, gns);
+            }
+            atomic_store(&slot_ptr->done, 1);
+            if (pb_copy) {
+                for (size_t k = 0; k < cap_n; k++) {
+                    if (pb_copy[k]) CVPixelBufferRelease(pb_copy[k]);
+                }
+                free(pb_copy);
+            }
+        }];
+
+        e->cmd_buffers_submitted++;
+        [cmd commit];
+
+        *out_fence = fence;
+        *out_gpu_ns = atomic_load(&e->last_gpu_ns);
+
+    done_unlock:
+        for (size_t k = 0; k < retained_count; k++) {
+            if (retained_pbs[k]) CVPixelBufferRelease(retained_pbs[k]);
+        }
+        os_unfair_lock_unlock(&e->lock);
+        return rc;
+    }
+}
+
+int32_t blood_metal_comp_poll_fence(uint32_t slot, uint32_t gen,
+                                    uint64_t fence, uint32_t *out_done) {
+    if (!out_done) return BLOOD_METAL_ERR_INVALID;
+    os_unfair_lock_lock(&g_table_lock);
+    MetalEngine *e = lookup_engine(slot, gen);
+    os_unfair_lock_unlock(&g_table_lock);
+    if (!e) return BLOOD_METAL_ERR_ENGINE;
+
+    os_unfair_lock_lock(&e->lock);
+    if (!e->live || e->gen != gen) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_ENGINE;
+    }
+    if (fence == 0 || fence <= e->completed_watermark) {
+        *out_done = 1u;
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_OK;
+    }
+    if (fence > e->next_fence) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_INVALID;
+    }
+    InflightSlot *is = &e->inflight[fence % MAX_INFLIGHT];
+    if (is->fence != fence) {
+        *out_done = 1u;
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_OK;
+    }
+    bool done = (atomic_load(&is->done) != 0) ||
+                (is->cmd != nil && is->cmd.status >= MTLCommandBufferStatusCompleted);
+    int32_t err = atomic_load(&is->err);
+    if (done) {
+        if (fence > e->completed_watermark) e->completed_watermark = fence;
+        is->cmd = nil;
+    }
+    *out_done = done ? 1u : 0u;
+    os_unfair_lock_unlock(&e->lock);
+    return (done && err != 0) ? err : BLOOD_METAL_OK;
+}
+
+int32_t blood_metal_comp_wait_fence(uint32_t slot, uint32_t gen, uint64_t fence) {
+    os_unfair_lock_lock(&g_table_lock);
+    MetalEngine *e = lookup_engine(slot, gen);
+    os_unfair_lock_unlock(&g_table_lock);
+    if (!e) return BLOOD_METAL_ERR_ENGINE;
+
+    id<MTLCommandBuffer> cmd = nil;
+    os_unfair_lock_lock(&e->lock);
+    if (!e->live || e->gen != gen) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_ENGINE;
+    }
+    if (fence == 0 || fence <= e->completed_watermark) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_OK;
+    }
+    if (fence > e->next_fence) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_INVALID;
+    }
+    InflightSlot *is = &e->inflight[fence % MAX_INFLIGHT];
+    if (is->fence == fence) cmd = is->cmd;
+    os_unfair_lock_unlock(&e->lock);
+
+    if (cmd) {
+        [cmd waitUntilCompleted];
+    }
+
+    os_unfair_lock_lock(&e->lock);
+    int32_t rc = BLOOD_METAL_OK;
+    if (e->live && e->gen == gen) {
+        InflightSlot *is2 = &e->inflight[fence % MAX_INFLIGHT];
+        if (is2->fence == fence) {
+            if (cmd && (cmd.status != MTLCommandBufferStatusCompleted || cmd.error != nil)) {
+                rc = BLOOD_METAL_ERR_GPU;
+            } else if (cmd) {
+                double dur = cmd.GPUEndTime - cmd.GPUStartTime;
+                uint64_t gns = (dur > 0.0) ? (uint64_t)(dur * 1e9) : 0ull;
+                if (gns > 0) atomic_store(&e->last_gpu_ns, gns);
+            }
+            is2->cmd = nil;
+        }
+        if (fence > e->completed_watermark) e->completed_watermark = fence;
+    }
+    os_unfair_lock_unlock(&e->lock);
+    return rc;
+}
+
+int32_t blood_metal_comp_close(uint32_t slot, uint32_t gen) {
+    os_unfair_lock_lock(&g_table_lock);
+    MetalEngine *e = lookup_engine(slot, gen);
+    if (!e) {
+        os_unfair_lock_unlock(&g_table_lock);
+        return BLOOD_METAL_ERR_ENGINE;
+    }
+    os_unfair_lock_lock(&e->lock);
+    e->live = 0;
+    os_unfair_lock_unlock(&g_table_lock);
+
+    @autoreleasepool {
+        for (int i = 0; i < MAX_INFLIGHT; i++) {
+            if (e->inflight[i].cmd) {
+                [e->inflight[i].cmd waitUntilCompleted];
+                e->inflight[i].cmd = nil;
+            }
+        }
+        clear_tex_cache(e);
+        for (int i = 0; i < SCALE_CACHE_CAP; i++) {
+            e->scale_scratch[i].tex = nil;
+            e->scale_scratch[i].width = 0;
+            e->scale_scratch[i].height = 0;
+        }
+        e->canvas_private = nil;
+        e->canvas_memoryless = nil;
+        for (int f = 0; f < 2; f++) {
+            for (int b = 0; b < 3; b++) e->pso_layer[f][b] = nil;
+            e->pso_tile[f] = nil;
+            e->pso_scale[f] = nil;
+            e->pso_pack_y[f] = nil;
+            e->pso_pack_uv[f] = nil;
+        }
+        for (int k = 0; k < 4; k++) e->pso_pack_rgb[k] = nil;
+        e->lib = nil;
+        e->queue = nil;
+        e->dev = nil;
+    }
+    os_unfair_lock_unlock(&e->lock);
+    return BLOOD_METAL_OK;
+}
+
+int32_t blood_metal_comp_last_stats(uint32_t slot, uint32_t gen, BloodMetalStats *out) {
+    if (!out) return BLOOD_METAL_ERR_INVALID;
+    os_unfair_lock_lock(&g_table_lock);
+    MetalEngine *e = lookup_engine(slot, gen);
+    os_unfair_lock_unlock(&g_table_lock);
+    if (!e) return BLOOD_METAL_ERR_ENGINE;
+
+    os_unfair_lock_lock(&e->lock);
+    if (!e->live || e->gen != gen) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_ENGINE;
+    }
+    memset(out, 0, sizeof(*out));
+    out->last_gpu_ns = atomic_load(&e->last_gpu_ns);
+    out->cmd_buffers_submitted = e->cmd_buffers_submitted;
+    out->pso_build_ns = e->pso_build_ns;
+    out->pso_archive_save_ns = e->pso_archive_save_ns;
+    out->pso_warm_loaded = e->pso_warm_loaded;
+    uint32_t used = 0;
+    for (int i = 0; i < TEX_CACHE_CAP; i++) {
+        if (e->tex_cache[i].valid) used++;
+    }
+    out->tex_cache_entries = used;
+    out->tex_cache_evictions = e->tex_cache_evictions;
+    out->gpu_errors = atomic_load(&e->gpu_errors);
+    os_unfair_lock_unlock(&e->lock);
+
+    read_footprint(&out->phys_footprint_bytes, &out->resident_bytes);
+    return BLOOD_METAL_OK;
+}

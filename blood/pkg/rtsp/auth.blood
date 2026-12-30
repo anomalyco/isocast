@@ -1,0 +1,118 @@
+namespace rtsp
+
+@derive(Copy, Eq) pub enum Algorithm { Sha256, Md5 }
+pub struct DigestChallenge {
+    pub realm: str = "", pub nonce: str = "", pub opaque: str = "",
+    pub algorithm: Algorithm = .Md5, pub qop_auth: bool = false,
+}
+pub enum Challenge { Basic { realm: str }, Digest(DigestChallenge) }
+
+priv fn unquote(text: str) -> str fails { Error } {
+    if !text.starts_with("\"") {
+        if text.contains("\"") { fail .Challenge }
+        return text.clone()
+    }
+    if text.len() < 2 || !text.ends_with("\"") { fail .Challenge }
+    text[1..text.len()-1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+pub fn parse_challenge(value: str) -> Challenge fails { Error } {
+    if !clean(value) || value.len() > 16384 { fail .Challenge }
+    let parts = value.split_once(" ") ?? fail .Challenge
+    let basic = parts.before.eq_ignore_ascii_case("basic")
+    if !basic && !parts.before.eq_ignore_ascii_case("digest") { fail .Challenge }
+    let d = DigestChallenge {}
+    let raw: [u8] = parts.after
+    let start = 0u64
+    let (quoted, escape) = (false, false)
+    for i in 0..raw.len()+1 {
+        if i < raw.len() {
+            if escape { escape = false; continue }
+            if quoted && raw[i] == '\\' { escape = true; continue }
+            if raw[i] == '"' { quoted = !quoted; continue }
+            if quoted || raw[i] != ',' { continue }
+        }
+        if quoted { fail .Challenge }
+        let p = parts.after[start..i].split_once("=") ?? fail .Challenge
+        let v = unquote(p.after.trim())?
+        match p.before.trim().ascii_lower_str() {
+            "realm" => d.realm = move v,
+            "nonce" => d.nonce = move v,
+            "opaque" => d.opaque = move v,
+            "algorithm" => d.algorithm = match v.ascii_lower_str() {
+                "sha-256" => .Sha256, "md5" => .Md5, _ => fail .Challenge,
+            },
+            "qop" => {
+                for item in v.split_views(",") { if item.trim().eq_ignore_ascii_case("auth") { d.qop_auth = true } }
+                if !d.qop_auth { fail .Challenge }
+            }
+            _ => {}
+        }
+        start = i + 1
+    }
+    if basic { return .Basic { realm: d.realm.clone() } }
+    if d.nonce.is_empty() || d.realm.is_empty() { fail .Challenge }
+    .Digest(move d)
+}
+
+priv fn hash_hex(algorithm: Algorithm, s: str) -> str {
+    if algorithm is .Sha256 {
+        let h = std.crypto.sha256(s)
+        defer std.mem.volatile_zero(mut h)
+        return std.enc.hex_str(h)
+    }
+    let h = std.crypto.md5(s)
+    defer std.mem.volatile_zero(mut h)
+    std.enc.hex_str(h)
+}
+
+/// RFC 7616 auth or RFC 2617 without qop. HA1 and HA2 are lowercase hex.
+/// MD5 is solely for callers opting into interoperability with legacy cameras.
+pub fn digest_response_with_ha(d: DigestChallenge, ha1: str, ha2: str, count: u32, cnonce: str) -> str fails { Error } {
+    let n = if d.algorithm is .Sha256 { 64u64 } else { 32u64 }
+    if ha1.len() != n || ha2.len() != n || !std.enc.is_lower_hex(ha1) || !std.enc.is_lower_hex(ha2) ||
+        !clean(d.nonce) || !clean(cnonce) || (d.qop_auth && (cnonce.is_empty() || count == 0)) { fail .Credentials }
+    let mid = if d.qop_auth { ":${std.text.fmt_hex_u64(count.to_u64(), 8)}:$cnonce:auth" } else { "" }
+    let input = "$ha1:${d.nonce}$mid:$ha2"
+    defer std.text.zeroize(mut input)
+    hash_hex(d.algorithm, input)
+}
+
+priv fn quote(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+priv fn authorize(mut out: str, challenge: Challenge, auth: [u8], method: str, uri: str,
+    count: u32, cnonce: str, allow_md5: bool) fails { Error } {
+    if auth.len() > 8192 || cnonce.len() > 256 || !clean(cnonce) { fail .Credentials }
+    let identity = std.bytes.to_str(auth) ?? fail .Credentials
+    defer std.text.zeroize(mut identity)
+    let i = identity.find(":") ?? fail .Credentials
+    if i == 0 || !clean(identity) { fail .Credentials }
+    match challenge {
+        .Basic { .. } => {
+            out.push("Authorization: Basic ")
+            std.text.reserve(mut out, std.enc.base64_encoded_len(auth.len(), .Standard) + 4)
+            std.enc.push_base64(mut out, auth, auth.len(), .Standard)
+        }
+        .Digest(d) => {
+            if !clean(d.realm) || !clean(d.nonce) || !clean(d.opaque) { fail .Challenge }
+            if d.algorithm is .Md5 && !allow_md5 { fail .LegacyDigest }
+            let alg = if d.algorithm is .Sha256 { "SHA-256" } else { "MD5" }
+            let user = identity[..i].clone()
+            let a1 = "$user:${d.realm}:${identity[i+1..]}"
+            defer std.text.zeroize(mut a1)
+            let ha1 = hash_hex(d.algorithm, a1)
+            defer std.text.zeroize(mut ha1)
+            let ha2 = hash_hex(d.algorithm, "$method:$uri")
+            let response = digest_response_with_ha(d, ha1, ha2, count, cnonce)?
+            defer std.text.zeroize(mut response)
+            out.push("Authorization: Digest username=\"${quote(user)}\", realm=\"${quote(d.realm)}\", nonce=\"${quote(d.nonce)}\"")
+            out.push(", uri=\"${quote(uri)}\", algorithm=$alg")
+            if !d.opaque.is_empty() { out.push(", opaque=\"${quote(d.opaque)}\"") }
+            if d.qop_auth { out.push(", qop=auth, nc=${std.text.fmt_hex_u64(count.to_u64(),8)}, cnonce=\"${quote(cnonce)}\"") }
+            out.push(", response=\"")
+            out.push(response)
+            out.push("\"")
+        }
+    }
+    out.push("\r\n")
+}

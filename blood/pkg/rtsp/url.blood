@@ -1,0 +1,76 @@
+namespace rtsp
+
+/// No error ever includes peer text, request bytes, or the original URL.
+@derive(Copy, Eq, Show) pub enum Error {
+    Url, Header, TooLarge, Truncated, Transport, Sdp, Credentials, Challenge, Unauthorized,
+    LegacyDigest, Sequence, Session, State, Status(u16), Origin,
+}
+
+pub struct Url {
+    pub secure: bool, pub host: str, pub port: u16, pub path: str, pub query: Option<str>,
+    priv uri: str,
+}
+
+pub fn Url.redacted_url(u: Url) -> str { u.uri.clone() }
+
+priv fn clean(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b < 32 || b == 127 { return false } }
+    true
+}
+
+pub fn parse_url(text: str) -> Url fails { Error } {
+    if text.len() > 8192 || !clean(text) || text.contains("%0a") || text.contains("%0A") ||
+        text.contains("%0D") || text.contains("%0d") { fail .Url }
+    let u = std.url.parse_view(text) ?? fail .Url
+    let secure = u.scheme.eq_ignore_ascii_case("rtsps")
+    if (!secure && !u.scheme.eq_ignore_ascii_case("rtsp")) || u.host.is_empty() || u.fragment is .Some(_) { fail .Url }
+    let port = u.port ?? if secure { 322u16 } else { 554u16 }
+    let start = u.scheme.len() + 3
+    if port == 0 || start >= text.len() || !text[u.scheme.len()..].starts_with("://") { fail .Url }
+    let raw: [u8] = text
+    let end = raw.find_byte(start, raw.find_byte(start, raw.len(), '?'), '/')
+    if text[..end].ends_with(":") { fail .Url }
+    let uri = "${u.scheme}://${u.host}"
+    if u.port is .Some(n) { uri.push(":$n") }
+    uri.push(u.path)
+    let query: Option<str> = .None
+    if u.query is .Some(q) { uri.push("?$q"); query = .Some(q.to_owned()) }
+    let host = u.host.to_owned()
+    if host.starts_with("[") && host.len() >= 4 { host = host[1..host.len()-1].clone() }
+    Url { secure, host, port, path: u.path.to_owned(), query, uri }
+}
+
+/// Only call for URLs with userinfo. Pass expose_bytes() to request, then wipe
+/// this secret and the caller's original URL. No credentials live in Url or Client.
+pub fn credentials(text: str) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let _ = parse_url(text)?
+    let u = std.url.parse_view(text) ?? fail .Url
+    let i = u.userinfo.find(":") ?? fail .Credentials
+    let plain = std.text.with_capacity(u.userinfo.len())
+    defer std.text.zeroize(mut plain)
+    std.url.decode_segment(u.userinfo[..i], mut plain) ?? fail .Credentials
+    if plain.is_empty() || plain.contains(":") { fail .Credentials }
+    plain.push(":")
+    std.url.decode_segment(u.userinfo[i+1..], mut plain) ?? fail .Credentials
+    if !clean(plain) { fail .Credentials }
+    let bytes: [u8] = plain
+    std.crypto.Secret.new(bytes.to_vec())
+}
+
+priv fn same_origin(a: Url, b: Url) -> bool {
+    a.secure == b.secure && a.port == b.port && a.host.eq_ignore_ascii_case(b.host)
+}
+
+test "userinfo is isolated and invalid URLs never surface peer text" {
+    let raw = "rtsps://operator:p%40ss:word@[2001:db8::1]/hq?mode=x"
+    let u = parse_url(raw)?
+    assert u.redacted_url() == "rtsps://[2001:db8::1]/hq?mode=x" && u.host == "2001:db8::1" && u.port == 322
+    let auth = credentials(raw)?
+    defer std.crypto.Secret.wipe(move auth)
+    assert auth.expose_bytes() == b"operator:p@ss:word"
+    assert parse_url("rtsp://cam")?.port == 554 && parse_url("rtsp://127.0.0.1:8554")?.port == 8554
+    for bad in ["rtsp://a:private@cam:0", "rtsp://a:private@host:\r\nX: 1", "rtsp://host:/", "http://host"] {
+        assert (try parse_url(bad)) is .Err(e) && !"$e".contains("private")
+    }
+}

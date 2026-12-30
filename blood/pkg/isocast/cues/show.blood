@@ -1,0 +1,147 @@
+namespace isocast.cues
+
+@derive(std.Json) pub struct SceneTime { pub scene: str, pub duration_ms: u64 = 0 }
+@derive(std.Json) pub struct Point { pub offset_ms: u64, pub recording_ms: u64, pub label: str }
+@derive(std.Json) pub struct Outage { pub destination: str, pub start_ms: u64, pub end_ms: Option<u64> = .None }
+@derive(std.Json) pub struct Show {
+    pub id: str, pub collection: str, pub start_ms: u64, pub end_ms: Option<u64> = .None,
+    pub elapsed_ms: u64 = 0, pub paused: bool = false, pub paused_ms: u64 = 0, pub dropped_frames: u64 = 0,
+    pub scene_times: Vec<SceneTime> = [], pub scenes: Vec<Point> = [], pub markers: Vec<Point> = [],
+    pub replays: Vec<Point> = [], pub takes: Vec<Point> = [], pub destinations: Vec<str> = [],
+    pub outages: Vec<Outage> = [], pub reconnects: u64 = 0, pub warnings: Vec<Point> = [], pub alerts: Vec<Point> = []
+}
+pub enum Event {
+    Tick, Scene(str), Marker(str), Replay(str), Take(str), Destination(str), Outage(str), Reconnect(str),
+    Warning(str), Alert(str), Dropped(u64), Pause(bool)
+}
+pub struct Summary { pub id: str, pub collection: str, pub start_ms: u64, pub end_ms: Option<u64> }
+pub struct ShowLog {
+    priv live: Option<Show> = .None, priv completed: Vec<Show> = [], priv retention: u64 = 32
+}
+pub fn ShowLog.new(retention: u64) -> ShowLog {
+    ShowLog { retention: std.num.clamp(retention, 1, 64) }
+}
+pub fn ShowLog.get(log: ShowLog, id: str) -> Option<view Show> {
+    if log.live is .Some(s) { if s.id == id { return .Some(s) } }
+    for s in log.completed { if s.id == id { return .Some(s) } }
+    .None
+}
+priv fn summary(s: Show) -> Summary {
+    Summary { id: s.id.clone(), collection: s.collection.clone(), start_ms: s.start_ms, end_ms: s.end_ms }
+}
+/// Most recent first; a live show does not evict history until it ends.
+pub fn ShowLog.list(log: ShowLog, limit: u64) -> Vec<Summary> {
+    let out: Vec<Summary> = []
+    if limit == 0 { return out }
+    if log.live is .Some(s) { out.push(summary(s)) }
+    let n = log.completed.len()
+    for i in 0..n {
+        if out.len() == limit { break }
+        out.push(summary(log.completed[n - i - 1]))
+    }
+    out
+}
+pub fn Show.to_json(s: Show) -> str { std.json.encode(s) }
+pub fn ShowLog.to_json(log: ShowLog) -> str {
+    "{\"live\":${std.json.encode(log.live)},\"completed\":${std.json.encode(log.completed)}}"
+}
+priv fn point(s: Show, label: str) -> Point {
+    Point { offset_ms: s.elapsed_ms, recording_ms: s.elapsed_ms.saturating_sub(s.paused_ms), label: label.clone() }
+}
+priv fn switch_scene(mut s: Show, scene: str) {
+    if scene.len() == 0 { return }
+    let n = s.scenes.len()
+    if n > 0 && s.scenes[n - 1].label == scene { return }
+    let p = point(s, scene)
+    s.scenes.push(move p)
+    for entry in s.scene_times { if entry.scene == scene { return } }
+    s.scene_times.push(SceneTime { scene: scene.clone() })
+}
+pub fn ShowLog.start(mut log: ShowLog, id: str, collection: str, scene: str, now_ms: u64) -> bool {
+    if id.len() == 0 || log.live is .Some(_) || log.get(id) is .Some(_) { return false }
+    let s = Show { id: id.clone(), collection: collection.clone(), start_ms: now_ms }
+    switch_scene(mut s, scene)
+    log.live = .Some(move s)
+    true
+}
+priv fn advance(mut s: Show, now: u64) {
+    let next = now.saturating_sub(s.start_ms)
+    if next <= s.elapsed_ms { return }
+    let delta = next - s.elapsed_ms
+    if s.paused { s.paused_ms += delta }
+    let n = s.scenes.len()
+    if n > 0 {
+        for entry in mut s.scene_times {
+            if entry.scene == s.scenes[n - 1].label { entry.duration_ms += delta; break }
+        }
+    }
+    s.elapsed_ms = next
+}
+priv fn connection(mut s: Show, dest: str, reconnect: bool) {
+    if !s.destinations.contains(dest) { s.destinations.push(dest.clone()) }
+    for outage in mut s.outages {
+        if outage.destination == dest && outage.end_ms is .None {
+            if reconnect { outage.end_ms = .Some(s.elapsed_ms); s.reconnects += 1 }
+            return
+        }
+    }
+    if !reconnect { s.outages.push(Outage { destination: dest.clone(), start_ms: s.elapsed_ms }) }
+}
+/// All events are timestamped by the caller's monotonic clock. Out-of-order samples
+/// never subtract time. A Tick also makes an in-progress scene visible in summaries.
+pub fn ShowLog.record(mut log: ShowLog, now_ms: u64, event: Event) -> bool {
+    let .Some(s) = log.live.take() else { return false }
+    advance(mut s, now_ms)
+    match event {
+        .Tick => (),
+        .Scene(scene) => switch_scene(mut s, scene),
+        .Pause(on) => { s.paused = on },
+        .Dropped(count) => { s.dropped_frames = s.dropped_frames.saturating_add(count) },
+        .Outage(dest) => connection(mut s, dest, false),
+        .Reconnect(dest) => connection(mut s, dest, true),
+        .Destination(dest) => { if !s.destinations.contains(dest) { s.destinations.push(dest.clone()) } },
+        .Marker(label) => { let p = point(s, label); s.markers.push(move p) },
+        .Replay(label) => { let p = point(s, label); s.replays.push(move p) },
+        .Take(label) => { let p = point(s, label); s.takes.push(move p) },
+        .Warning(label) => { if s.warnings.len() < 500 { let p = point(s, label); s.warnings.push(move p) } },
+        .Alert(label) => { if s.alerts.len() < 500 { let p = point(s, label); s.alerts.push(move p) } }
+    }
+    log.live = .Some(move s)
+    true
+}
+pub fn ShowLog.finish(mut log: ShowLog, now_ms: u64) -> bool {
+    let .Some(s) = log.live.take() else { return false }
+    advance(mut s, now_ms)
+    s.end_ms = .Some(s.start_ms + s.elapsed_ms)
+    if log.completed.len() >= log.retention { let _ = log.completed.try_remove(0) }
+    log.completed.push(move s)
+    true
+}
+
+test "live and completed show accounting, clock rollback, outages and bounded retention" {
+    let log = ShowLog.new(2)
+    assert log.start("a", "room", "wide", 100)
+    assert !log.start("b", "room", "wide", 110)
+    assert log.record(1100, .Scene("tight"))
+    assert log.record(2100, .Outage("live"))
+    assert log.record(2200, .Outage("live"))
+    assert log.record(2500, .Pause(true))
+    assert log.record(3100, .Scene("wide"))
+    assert log.record(3500, .Pause(false))
+    assert log.record(3000, .Dropped(std.u64.MAX))
+    assert log.record(3500, .Dropped(3))
+    assert log.record(3600, .Reconnect("live"))
+    assert log.record(3700, .Warning("disk")) && log.record(3800, .Alert("audio"))
+    assert log.record(3900, .Replay("clip")) && log.record(4000, .Take("A"))
+    assert log.list(1)[0].end_ms == .None
+    assert log.finish(5100) && !log.record(5200, .Tick)
+    let .Some(s) = log.get("a") else { assert false; return }
+    assert s.scene_times[0].duration_ms == 3000 && s.scene_times[1].duration_ms == 2000
+    assert s.elapsed_ms == 5000 && s.paused_ms == 1000 && s.dropped_frames == std.u64.MAX
+    assert s.outages.len() == 1 && s.outages[0].end_ms == .Some(3500) && s.reconnects == 1
+    assert s.destinations.len() == 1 && s.takes[0].recording_ms == 2900 && s.replays.len() == 1
+    assert std.json.decode<Show>(s.to_json())?.alerts[0].label == "audio"
+    assert std.json.Doc.parse(log.to_json())?.root().is_object()
+    for id in ["b", "c"] { assert log.start(id, "room", "", 6000); assert log.finish(7000) }
+    assert log.get("a") is .None && log.list(99).len() == 2 && log.list(1)[0].id == "c"
+}

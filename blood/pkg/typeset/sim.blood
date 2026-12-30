@@ -1,0 +1,235 @@
+/// Headless layout uses fixed advances per scalar and opaque glyph boxes.
+/// It deliberately has no host fonts, Unicode shaping or clock dependency.
+namespace typeset
+
+priv fn smaller(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn larger(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+@derive(Copy)
+priv struct Cell {
+    advance: u32, height: u32, color: u32, code: u32,
+    slot: Option<Slot> = .None,
+}
+
+priv struct Line { cells: Vec<Cell> = [], width: u32 = 0, height: u32 = 0 }
+
+priv fn over(mut pixels: [u8], at: u64, color: u32) {
+    let alpha = color & 255
+    for channel in 0..4 {
+        let value = if channel == 3 { 255u32 } else { (color >> (8 + channel.to_u32() * 8)) & 255 }
+        let i = at + channel
+        pixels[i] = ((value * alpha + pixels[i].to_u32() * (255 - alpha) + 127) / 255).to_u8()
+    }
+}
+
+priv fn fill(mut pixels: [u8], stride: u64, r: Rect, color: u32, radius: u32) {
+    if pixels.len() == 0 || color & 255 == 0 { return }
+    let rad = smaller(radius, smaller(r.width / 2, r.height / 2))
+    for y in 0..r.height.to_u64() {
+        let dy = rad.saturating_sub(smaller(y.to_u32(), r.height - 1 - y.to_u32()))
+        let row = (r.y.to_u64() + y) * stride + r.x.to_u64() * 4
+        for x in 0..r.width.to_u64() {
+            let dx = rad.saturating_sub(smaller(x.to_u32(), r.width - 1 - x.to_u32()))
+            if dx * dx + dy * dy <= rad * rad { over(mut pixels, row + 4 * x, color) }
+        }
+    }
+}
+
+priv fn make_cell(s: Span, code: u32) -> Cell {
+    if s.slot is .Some(slot) {
+        return Cell { advance: slot.width, height: slot.height, color: 0, code, slot: s.slot }
+    }
+    let advance = ((s.size * 3 + 4) / 5).to_i32() + s.tracking
+    Cell { advance: if advance <= 0 { 1 } else { advance.to_u32() }, height: s.size, color: s.color, code }
+}
+
+priv fn add_cell(mut lines: Vec<Line>, move cell: Cell, width: u32, p: Paragraph) -> bool {
+    let last = lines.len() - 1
+    let newline = cell.code == 10
+    if newline || (lines[last].width != 0 && lines[last].width + cell.advance > width) {
+        if p.max_lines != 0 && lines.len() >= p.max_lines.to_u64() { return false }
+        if newline { lines[last].height = larger(lines[last].height, cell.height) }
+        lines.push(Line { height: if newline { larger(p.line_height, cell.height) } else { p.line_height } })
+        if newline { return true }
+    }
+    if cell.advance > width { return false }
+    let i = lines.len() - 1
+    lines[i].height = larger(lines[i].height, cell.height)
+    lines[i].width += cell.advance
+    lines[i].cells.push(cell)
+    true
+}
+
+priv fn ellipsize(mut line: Line, width: u32) {
+    let advance = smaller(larger(line.height * 3 / 5, 1), width)
+    let color = 0xffffffffu32
+    while line.width + advance > width {
+        let last = line.cells.pop() ?? break
+        line.width -= last.advance
+        if last.slot.is_none() { color = last.color }
+    }
+    line.cells.push(Cell { advance, color, height: line.height, code: 0x2026 })
+    line.width += advance
+}
+
+priv fn draw_cell(mut pixels: [u8], stride: u64, c: Cell, x: u32, y: u32, stroke: Stroke) {
+    if pixels.len() == 0 || std.text.is_whitespace(std.text.Char(c.code)) { return }
+    let w = larger(c.advance * 4 / 5, 1)
+    let h = larger(c.height * 4 / 5, 1)
+    if c.code == 0x2026 {
+        for i in 0..3 {
+            let dx = i.to_u32() * c.advance / 3
+            fill(mut pixels, stride, Rect { x: x + dx, y: y + h - 1, width: 1, height: 1 }, c.color, 0)
+        }
+        return
+    }
+    let s = stroke.width
+    if s != 0 {
+        fill(mut pixels, stride, Rect { x: x - s, y: y - s, width: w + 2 * s, height: h + 2 * s },
+             stroke.color, 0)
+    }
+    fill(mut pixels, stride, Rect { x, y, width: w, height: h }, c.color, 0)
+}
+
+priv fn simulate(d: Document, mut pixels: [u8]) -> Layout fails { Error } {
+    let out = Layout {}
+    let stride = d.width.to_u64() * 4
+    for p in d.boxes {
+        let box = p.bounds(d.width, d.height)?
+        let inset = p.padding + p.stroke.width
+        let inner = box.width - 2 * inset
+        let width = if p.wrap_width == 0 { inner } else { smaller(inner, p.wrap_width) }
+        let height = box.height - 2 * inset
+        fill(mut pixels, stride, box, p.background, p.corner_radius)
+        let lines: Vec<Line> = [Line { height: p.line_height }]
+        let cut = false
+        for s in p.spans {
+            if s.slot.is_some() {
+                cut = !add_cell(mut lines, make_cell(s, 0xfffc), width, p)
+            } else {
+                for ch in s.text.chars() {
+                    if ch == 13 { continue }
+                    if lines.len() > height.to_u64() || !add_cell(mut lines, make_cell(s, ch), width, p) {
+                        cut = true
+                        break
+                    }
+                }
+            }
+            if cut { break }
+        }
+        let used = 0u32
+        let count = 0u64
+        for line in lines {
+            if used + line.height > height { cut = true; break }
+            if line.height > 0 && (lines.len() > 1 || line.cells.len() != 0) {
+                used += line.height
+                count += 1
+            }
+        }
+        if cut && p.ellipsis && count != 0 { ellipsize(mut lines[count - 1], width) }
+        let dy = match p.vertical { .Top => 0u32, .Middle => (height - used) / 2, .Bottom => height - used }
+        let y = box.y + inset + dy
+        let widest = 0u32
+        for line in lines[..count] {
+            widest = larger(widest, line.width)
+            let free = inner - line.width
+            let dx = match p.horizontal { .Left => 0u32, .Center => free / 2, .Right => free }
+            let x = box.x + inset + dx
+            for c in line.cells {
+                let top = y + line.height - c.height
+                if c.slot is .Some(slot) {
+                    let rect = Rect { x, y: top, width: slot.width, height: slot.height }
+                    out.slots.push(Placement { id: slot.id, rect })
+                } else { draw_cell(mut pixels, stride, c, x, top, p.stroke) }
+                x += c.advance
+            }
+            y += line.height
+        }
+        out.boxes.push(Metrics { width: widest, height: used, lines: count.to_u32(), truncated: cut })
+    }
+    out
+}
+
+priv fn sim_remove(mut fonts: Vec<Font>, token: u64, issuer: Font.Issuer) fails { Error } {
+    for i in 0..fonts.len() {
+        if fonts[i].token(issuer) == .Some(token) {
+            let _ = fonts.swap_remove(i) catch { _ => fail .UnknownFont }
+            return
+        }
+    }
+    fail .UnknownFont
+}
+
+pub layer Typeset.Sim: Typeset {
+    let issuer: Font.Issuer = Font.Issuer.next()
+    let fonts: Mutex<Vec<Font>> = Mutex.new(Vec.new<Font>())
+
+    fn measure(document: Document) -> Layout fails { Error } {
+        document.validate()?
+        let empty: Vec<u8> = []
+        simulate(document, mut empty)?
+    }
+
+    fn rasterize(document: Document) -> Bitmap fails { Error } {
+        document.validate()?
+        let stride = document.width * 4
+        let pixels = Vec.filled(stride.to_u64() * document.height.to_u64(), 0u8)
+        let layout = simulate(document, mut pixels)?
+        Bitmap { width: document.width, height: document.height, stride, pixels, layout }
+    }
+
+    fn register_font(bytes: [u8]) -> Font fails { Error } {
+        if bytes.len() == 0 { fail .InvalidFont }
+        let f = Font.mint(issuer, std.sync.next_unique_id(), "Sim-${std.hash.fnv1a(bytes)}")
+        fonts.with { mut entries => entries.push(f.clone()) }
+        f
+    }
+
+    fn unregister_font(font: Font) fails { Error } {
+        let .Some(token) = font.token(issuer) else { fail .UnknownFont }
+        fonts.with { mut entries => sim_remove(mut entries, token, issuer)? }
+    }
+
+    fn list_fonts() -> Vec<str> {
+        let names: Vec<str> = ["Sim"]
+        fonts.with { mut entries =>
+            for f in entries { names.push(f.name.clone()) }
+        }
+        names
+    }
+}
+
+test "simulation measures, clips and paints deterministic premultiplied boxes" {
+    provide { Typeset.Sim } {
+        let d = Document.single(96, 48, Paragraph {
+            spans: [Span { text: "A", size: 16, color: 0xff000080 },
+                    Span { slot: .Some(Slot { id: 19, width: 14, height: 14 }) },
+                    Span { text: "\nsecond line", size: 16 }],
+            padding: 2, background: 0x20406088, corner_radius: 5, horizontal: .Right,
+            vertical: .Bottom, line_height: 20, max_lines: 1,
+        })
+        let a = Typeset.rasterize(d)?
+        assert a.layout == Typeset.measure(d)?
+        assert a.layout.boxes[0].truncated && a.layout.boxes[0].lines == 1
+        assert a.layout.slots[0].rect == Rect { x: 80, y: 32, width: 14, height: 14 }
+        assert a.pixels[3] == 0 && a.pixels[4 * (96 * 32 + 70) + 2] > 100
+        let b = Typeset.rasterize(d)?
+        assert a.pixels == b.pixels
+        for i in 0..(a.pixels.len() / 4) {
+            let k = 4 * i
+            for j in 0..3 { assert a.pixels[k + j] <= a.pixels[k + 3] }
+        }
+        d.boxes[0].x = 96
+        assert (try Typeset.measure(d)) is .Err(.InvalidDocument)
+    }
+}
+
+test "simulation font registrations expire exactly once" {
+    provide { Typeset.Sim } {
+        let font = Typeset.register_font(b"fake")?
+        assert Typeset.list_fonts()?.len() == 2
+        Typeset.unregister_font(font)?
+        assert (try Typeset.unregister_font(font)) is .Err(.UnknownFont)
+        assert Typeset.list_fonts()?.len() == 1
+    }
+}

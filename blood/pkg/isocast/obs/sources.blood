@@ -1,0 +1,164 @@
+namespace isocast.obs
+
+priv fn filters(mut w: std.json.Writer, n: std.json.DocNode, id: str, mut report: ImportResult, mut total: u64) fails { Error } {
+    w.key("audio_filters")
+    w.begin_array()
+    let array = n.get("filters") ?? n
+    let it = array.elems()
+    while it.next(array) is .Some(f) {
+        total += 1
+        if total > 10000 { fail .CountLimit }
+        let tag = obs_type(f)
+        let kind = match tag {
+            "gain_filter" => "gain",
+            "noise_gate_filter" => "noise_gate",
+            "compressor_filter" => "compressor",
+            "limiter_filter" => "limiter",
+            "expander_filter" => "expander",
+            "basic_eq_filter" => "equalizer",
+            _ => "",
+        }
+        let fid = "$id-f$total"
+        if kind.is_empty() {
+            skip(mut report, fid, tag, "Unsupported filter plugin")
+            continue
+        }
+        w.begin_object()
+        w.field_str("id", fid)
+        w.field_str("kind", kind)
+        w.field_bool("enabled", flag(f, "enabled", true))
+        let s = f.get("settings") ?? f
+        for pair in [("db", "gain_db"), ("open_threshold", "open_threshold_db"), ("close_threshold", "close_threshold_db"),
+                     ("attack_time", "attack_ms"), ("hold_time", "hold_ms"), ("release_time", "release_ms"),
+                     ("ratio", "ratio"), ("threshold", "threshold_db"), ("output_gain", "output_gain_db"),
+                     ("low", "low_db"), ("mid", "mid_db"), ("high", "high_db")] {
+            if s.get(pair.0).is_some() { w.field_f64(pair.1, number(s, pair.0, 0.0)) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn color(s: std.json.DocNode) -> str {
+    let raw = (s.get("color") ?? s).as_i64() ?? 4294967295
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le((raw & 4294967295).to_u32())
+    let len = if bytes[3] == 255 { 3u64 } else { 4u64 }
+    "#${std.enc.hex_str(bytes.view_of()[0..len])}"
+}
+
+priv fn settings(mut w: std.json.Writer, n: std.json.DocNode, entry: Entry) {
+    let s = n.get("settings") ?? n
+    match entry.kind {
+        "display" => {
+            w.field_str("display", "main")
+            w.field_bool("cursor", flag(s, "capture_cursor", flag(s, "show_cursor", true)))
+        },
+        "window" => {
+            let title = text(s, "window")
+            w.field_str("title", if title.is_empty() { text(s, "window_name") } else { title.clone() })
+            w.field_bool("cursor", flag(s, "capture_cursor", true))
+        },
+        "camera" | "microphone" => {
+            let device = text(s, "device_id")
+            if device.is_empty() { device = text(s, "video_device_id") }
+            if device.is_empty() { device = text(s, "device") }
+            w.field_str("device", if device.is_empty() { "default" } else { device.clone() })
+        },
+        "color" => w.field_str("color", color(s)),
+        "image" => w.field_str("path", text(s, "file")),
+        "text" => {
+            w.field_str("text", text(s, "text"))
+            if s.get("font") is .Some(font) {
+                w.field_str("font", text(font, "face"))
+                w.field_u64("size", dimension(font, "size", 36))
+            }
+        },
+        "media" => {
+            w.key("files")
+            w.begin_array()
+            w.str(text(s, "local_file"))
+            w.end_array()
+            w.field_bool("repeat", flag(s, "looping", false))
+        },
+        "browser" => {
+            if flag(s, "is_local_file", false) { w.field_str("file", text(s, "local_file")) }
+            else { w.field_str("url", endpoint(text(s, "url"), false)) }
+        },
+        _ => {},
+    }
+    if entry.kind == "color" || entry.kind == "browser" {
+        w.field_u64("width", entry.width)
+        w.field_u64("height", entry.height)
+    }
+    let volume = number(n, "volume", 1.0)
+    let gain = if volume > 0.0 { (20.0 * volume.log10()).clamp(-60.0, 24.0) } else { -60.0 }
+    w.key("audio")
+    w.begin_object()
+    w.field_bool("muted", flag(n, "muted", false) || flag(n, "push-to-talk", false))
+    w.field_f64("gain_db", (gain * 10.0).round() / 10.0)
+    w.end_object()
+}
+
+priv fn transition_kind(tag: str) -> str {
+    match tag {
+        "Cut" | "cut" | "cut_transition" => "cut",
+        "Fade" | "fade" | "fade_transition" => "fade",
+        "Slide" | "slide" | "slide_transition" => "slide",
+        "Swipe" | "swipe" | "swipe_transition" => "swipe",
+        _ => "",
+    }
+}
+
+priv fn transition(mut w: std.json.Writer, kind: str, duration: u64, settings: std.json.DocNode) {
+    w.field_str("kind", kind)
+    if kind != "cut" { w.field_u64("duration_ms", std.num.clamp(duration, 1, 10000)) }
+    if kind == "slide" || kind == "swipe" {
+        let dir = text(settings, "direction")
+        w.field_str("direction", match dir { "up" | "down" | "right" => dir.clone(), _ => "left" })
+        if kind == "swipe" { w.field_bool("swipe_in", flag(settings, "swipe_in", false)) }
+    }
+}
+
+priv fn transitions(mut w: std.json.Writer, root: std.json.DocNode, mut report: ImportResult) fails { Error } {
+    let selected = text(root, "current_transition")
+    let ms = dimension(root, "transition_duration", 300)
+    let array = root.get("transitions") ?? root
+    let it = array.elems()
+    let count = 0u64
+    let active = std.json.Writer.new()
+    w.key("transition_presets")
+    w.begin_array()
+    while it.next(array) is .Some(t) {
+        count += 1
+        if count > 256 { fail .CountLimit }
+        let name = text(t, "name")
+        let tag = obs_type(t)
+        let kind = transition_kind(tag)
+        if kind.is_empty() {
+            skip(mut report, "transition-$count", tag, "Unsupported transition plugin")
+            continue
+        }
+        let s = t.get("settings") ?? t
+        let duration = dimension(t, "duration", dimension(t, "transition_duration", ms))
+        w.begin_object()
+        w.field_str("name", name)
+        transition(mut w, kind, duration, s)
+        w.end_object()
+        if name == selected && active.is_empty() {
+            active.begin_object()
+            transition(mut active, kind, duration, s)
+            active.end_object()
+        }
+    }
+    w.end_array()
+    w.key("transition")
+    if active.is_empty() {
+        let kind = transition_kind(selected)
+        w.begin_object()
+        transition(mut w, if kind.is_empty() { "cut" } else { kind.clone() }, ms, root)
+        w.end_object()
+    } else {
+        w.raw(active.finish()) catch { std.json.Bad { .. } => fail .InvalidCollection }
+    }
+}

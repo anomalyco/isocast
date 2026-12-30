@@ -1,0 +1,94 @@
+namespace isocast.control
+
+priv fn add_canvas(mut result: isocast.advisor.Snapshot, c: isocast.proto.Canvas) {
+    result.canvases.push(isocast.advisor.Canvas { id: c.id.clone(), width: c.width, height: c.height,
+        fps: isocast.advisor.Rate { num: c.fps }, precision: if c.bit_depth > 8 { .Fp16 } else { .Rgba8 } })
+}
+
+priv fn projection(s: isocast.proto.Setup, machine: isocast.advisor.Machine, storage: isocast.advisor.Storage, net: isocast.advisor.Network, telemetry: isocast.advisor.Telemetry) -> isocast.advisor.Snapshot {
+    let snap = isocast.advisor.Snapshot { machine, storage, network: net, telemetry }
+    add_canvas(mut snap, s.canvas)
+    for c in s.canvases {
+        add_canvas(mut snap, c)
+        if c.recording.is_object() {
+            snap.outputs.push(isocast.advisor.Output { id: "${c.id}-program", canvas_id: c.id.clone(), kind: .Recording,
+                video: isocast.advisor.Video { width: c.width, height: c.height, fps: isocast.advisor.Rate { num: c.fps } } })
+        }
+    }
+    for src in s.sources {
+        let audio: isocast.advisor.AudioKind = match src.kind {
+            "mic" | "microphone" => .Mic, "system_audio" | "application_audio" => .Desktop, _ => .Other,
+        }
+        if !(audio is .Other) {
+            snap.audio_inputs.push(isocast.advisor.AudioInput { id: src.id.clone(), kind: audio, device_id: src.device.clone(),
+                muted: src.muted, speech: audio is .Mic, stereo: !src.mono })
+            continue
+        }
+        let kind: isocast.advisor.SourceKind = match src.kind {
+            "display" => .Display, "window" => .Window, "camera" => .Camera, "browser" => .Browser,
+            "media" => .Media, _ => .Other,
+        }
+        snap.sources.push(isocast.advisor.Source { id: src.id.clone(), canvas_id: "main", kind, width: src.width, height: src.height,
+            capture_id: src.device.clone(), fps: isocast.advisor.Rate { num: src.fps }, fullscreen: src.width >= s.canvas.width && src.height >= s.canvas.height })
+    }
+    let r = s.recording
+    let fps = isocast.advisor.Rate { num: s.canvas.fps }
+    let codec_kind: isocast.advisor.Codec = match r.codec { "av1" => .Av1, "h264" => .H264, "hevc" => .Hevc, _ => .ProRes }
+    let rc: isocast.advisor.RateControl = match r.rate_control { "cbr" => .Cbr, "vbr" => .Vbr, "cqp" => .Cqp, "qvbr" => .Qvbr, _ => .Quality }
+    let video = isocast.advisor.Video { width: r.width, height: r.height, fps, codec: codec_kind, rate_control: rc,
+        kbps: r.bitrate_kbps, keyint_sec: r.keyint_sec, bit_depth: r.bit_depth }
+    if r.enabled {
+        snap.outputs.push(isocast.advisor.Output { id: "program", canvas_id: "main", kind: .Recording, video, audio_kbps: r.audio_bitrate_kbps })
+    }
+    if isocast.proto.flag(r.iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(r.iso, "sources")) {
+            snap.outputs.push(isocast.advisor.Output { id: "iso-$id", canvas_id: "main", kind: .Iso, video, audio_kbps: r.audio_bitrate_kbps })
+        }
+    }
+    let live = s.stream
+    if live.enabled {
+        let service: isocast.advisor.Service = match live.service {
+            "twitch" => .Twitch, "youtube" => .YouTube, "facebook" => .Facebook, "kick" => .Kick, _ => .Custom,
+        }
+        snap.outputs.push(isocast.advisor.Output { id: "main", canvas_id: "main", kind: .Stream, ingest: isocast.advisor.Ingest { service, ..machine.ingest },
+            video: isocast.advisor.Video { width: live.width, height: live.height, fps, kbps: live.video_bitrate_kbps, keyint_sec: live.keyint_sec },
+            audio_kbps: live.audio_bitrate_kbps })
+    }
+    snap
+}
+
+pub fn to_advisor_snapshot(c: Controller, machine: isocast.advisor.Machine, storage: isocast.advisor.Storage, net: isocast.advisor.Network, telemetry: isocast.advisor.Telemetry) -> isocast.advisor.Snapshot {
+    projection(c.setup, machine, storage, net, telemetry)
+}
+
+pub fn advise(c: Controller) -> isocast.advisor.Report {
+    let a = c.snapshot
+    isocast.advisor.analyze(to_advisor_snapshot(c, a.machine, a.storage, a.net, a.telemetry), isocast.advisor.Options {})
+}
+
+priv fn doctor(c: Controller, params: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    let a = c.snapshot
+    let report = if isocast.proto.get(params, "setup").is_object() {
+        let s = isocast.proto.from_setup(isocast.proto.get(params, "setup"))?
+        let problems = isocast.proto.validate(s)
+        if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
+        isocast.advisor.analyze(projection(s, a.machine, a.storage, a.net, a.telemetry), isocast.advisor.Options {})
+    } else { advise(c) }
+    let checks: Vec<std.json.Value> = []
+    for f in report.findings {
+        let status = if f.severity is .Critical { "problem" } else { "warning" }
+        checks.push(isocast.proto.object([("name", isocast.proto.string(f.title)), ("status", isocast.proto.string(status)), ("detail", isocast.proto.string(f.why))]))
+    }
+    let detail = ""
+    for inc in c.last_recovery.incidents {
+        detail.push("last finished take: ${inc.scope} ${inc.owner_id} ${inc.state} ${inc.fault_kind} [${inc.first_lost_slot}, ${inc.end_slot_exclusive}) ${inc.reason}; ")
+    }
+    if !detail.is_empty() {
+        checks.push(isocast.proto.object([("name", isocast.proto.string("recording video recovery")), ("status", isocast.proto.string("warning")), ("detail", isocast.proto.string(detail))]))
+    }
+    let machine = if a.machine_info.is_object() { a.machine_info.clone() } else {
+        isocast.proto.object([("chip", isocast.proto.string("unknown")), ("cores", isocast.proto.value(0u64)), ("hardware_encoders", isocast.proto.array([])),
+            ("memory_gb", isocast.proto.value(0u64)), ("os", isocast.proto.string("unknown"))])
+    }
+    isocast.proto.object([("machine", machine), ("checks", isocast.proto.array(checks))])
+}

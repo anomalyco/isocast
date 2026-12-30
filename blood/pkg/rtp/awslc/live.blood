@@ -1,0 +1,188 @@
+namespace rtp.awslc
+
+pub shareable extern service Sys {
+    priv fn open(gcm: bool, client: bool, ck: [u8], sk: [u8], cs: [u8], ss: [u8],
+        mut h: u64) -> i32 = "blood_srtp_open"
+    priv fn close(h: u64) = "blood_srtp_close"
+    priv fn packet(h: u64, rx: bool, control: bool, p: [u8], mut out: [u8]) -> i32 = "blood_srtp_packet"
+    priv fn check_kdf(master: [u8], expected: [u8]) -> bool = "blood_srtp_check_kdf"
+    priv fn check_gcm(control: bool, plain: [u8], wire: [u8]) -> bool = "blood_srtp_check_gcm"
+}
+
+priv fn checked(rc: i32) -> u64 fails { rtp.Error } {
+    if rc >= 0 { return rc.to_u64() }
+    match -rc {
+        1 => fail .Malformed, 2 => fail .Limit, 3 => fail .Replay,
+        4 => fail .Exhausted, 5 => fail .Disabled, _ => fail .Authentication,
+    }
+}
+
+/// One DTLS association, up to 16 SSRCs per direction. Use fresh exporter
+/// material per open, defer session.close(), and retransmit cached ciphertext.
+/// Opening consumes and wipes both master keys and salts, including on failure.
+pub linear struct Session { priv handle: u64 }
+
+pub fn Session.open(profile: rtp.SrtpProfile, client: bool, move keys: rtp.SrtpKeys) -> Session
+    needs { Sys } fails { rtp.Error }
+{
+    defer keys.wipe()
+    let handle = 0u64
+    let _ = checked(Sys.open(profile == .AeadAes128Gcm, client,
+        keys.client_key.expose_bytes(), keys.server_key.expose_bytes(),
+        keys.client_salt.expose_bytes(), keys.server_salt.expose_bytes(), mut handle))?
+    Session { handle }
+}
+pub fn Session.close(move s: Session) needs { Sys } {
+    let Session { handle } = move s
+    Sys.close(handle)
+}
+
+priv fn apply(s: Session, rx: bool, control: bool, p: [u8]) -> Vec<u8> needs { Sys } fails { rtp.Error } {
+    if p.len() > 65535 { fail .Limit }
+    let out = Vec.filled(p.len()+20, 0u8)
+    let size = checked(Sys.packet(s.handle, rx, control, p, mut out.view_of_mut()))?
+    out.truncate(size)
+    out
+}
+
+/// Provide Sys, then Live(session). Re-entering the layer keeps the same
+/// per-SSRC indices and replay windows until the owning session closes.
+pub layer Live(s: Session): rtp.Srtp needs { Sys } {
+    fn protect_rtp(packet: [u8]) -> Vec<u8> fails { rtp.Error } { apply(s, false, false, packet)? }
+    fn unprotect_rtp(packet: [u8]) -> Vec<u8> fails { rtp.Error } { apply(s, true, false, packet)? }
+    fn protect_rtcp(packet: [u8]) -> Vec<u8> fails { rtp.Error } { apply(s, false, true, packet)? }
+    fn unprotect_rtcp(packet: [u8]) -> Vec<u8> fails { rtp.Error } { apply(s, true, true, packet)? }
+}
+
+test "RFC 3711 B.3: cipher key, salt and all 94 PRF octets including the 20-byte auth key" {
+    let master = std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE41390EC675AD498AFEEBB6960B3AABE6")?
+    let expected = std.enc.hex_decode_vec("C61E7A93744F39EE10734AFE3FF7A08730CBBC08863D8C85D49DB34A9AE1")?
+    expected.push_bytes(std.enc.hex_decode_vec("CEBE321F6FF7716B6FD4AB49AF256A156D38BAA48F0A0ACF3C34E2359E6CDBCEE049646C43D9327AD175578EF72270986371C10C9A369AC2F94A8C5FBCDDDC256D6E919A48B610EF17C2041E474035766B68642C59BBFC2F34DB60DBDFB2")?)
+    provide { Sys } { assert Sys.check_kdf(master, expected) }
+}
+
+test "RFC 7714 sections 16.1 and 17.1: exact AES-128-GCM SRTP and SRTCP seal and open" {
+    provide { Sys } {
+        assert Sys.check_gcm(false,
+            std.enc.hex_decode_vec("8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573")?,
+            std.enc.hex_decode_vec("8040f17b8041f8d35501a0b2f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce")?)
+        assert Sys.check_gcm(true,
+            std.enc.hex_decode_vec("81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?,
+            std.enc.hex_decode_vec("81c8000d4d61727363e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32dc676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4")?)
+    }
+}
+
+test "AES-CM full wire including the 80-bit HMAC at ROC zero" {
+    let master = std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139")?
+    let salt = std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6")?
+    let material = master.clone()
+    material.push_bytes([0u8; 16])
+    material.push_bytes(salt)
+    material.push_bytes([0u8; 14])
+    let plain = std.enc.hex_decode_vec("800f1234decafbadcafebabeabababababababababababababababab")?
+    let wire = std.enc.hex_decode_vec("800f1234decafbadcafebabe4e55dc4ce79978d88ca4d215949d2402b78d6acc99ea179b8dbb")?
+    provide { Sys } {
+        let a = Session.open(.Aes128CmSha180, true, rtp.split_dtls_srtp_material(material, .Aes128CmSha180)?)?
+        defer a.close()
+        provide { Live(a) } { assert rtp.Srtp.protect_rtp(plain)? == wire }
+    }
+}
+
+test "SRTP rollover and reordering, extensions, padding and authenticated replay windows for RTP and RTCP" {
+    provide { Sys } {
+        for profile in [rtp.SrtpProfile.Aes128CmSha180, rtp.SrtpProfile.AeadAes128Gcm] {
+            let n = if profile == .Aes128CmSha180 { 60u64 } else { 56u64 }
+            let material = [i.to_u8() for i in 0u64..n]
+            let a = Session.open(profile, true, rtp.split_dtls_srtp_material(material, profile)?)?
+            defer a.close()
+            let b = Session.open(profile, false, rtp.split_dtls_srtp_material(material, profile)?)?
+            defer b.close()
+            let packet = rtp.Packet { payload_type: 102, seq: 65534, timestamp: 6, ssrc: 7,
+                csrc: [1], profile: 0xbede, extensions: [rtp.Extension { id: 1, data: [2] }], padding: 2, payload: [101, 42] }
+            let old: Vec<u8> = []
+            for seq in [65534u16, 65535, 0, 1, 65] {
+                packet.seq = seq
+                let p = packet.serialize()?
+                let wire: Vec<u8> = []
+                provide { Live(a) } {
+                    wire = rtp.Srtp.protect_rtp(p)?
+                    assert (try rtp.Srtp.protect_rtp(p)) is .Err(.Replay)
+                }
+                if seq == 65535 { old = move wire; continue }
+                provide { Live(b) } {
+                    for pos in [4u64, 20, 24, wire.len()-1] {
+                        wire[pos] ^= 1
+                        assert (try rtp.Srtp.unprotect_rtp(wire)) is .Err(.Authentication)
+                        wire[pos] ^= 1
+                    }
+                    assert rtp.Srtp.unprotect_rtp(wire)? == p
+                    assert (try rtp.Srtp.unprotect_rtp(wire)) is .Err(.Replay)
+                    if seq == 0 { assert rtp.parse_rtp(rtp.Srtp.unprotect_rtp(old)?)?.seq == 65535 }
+                    if seq == 65 { assert (try rtp.Srtp.unprotect_rtp(old)) is .Err(.Replay) }
+                }
+            }
+            let pli = std.enc.hex_decode_vec("81ce00020000000700000009")?
+            let first: Vec<u8> = []
+            for i in 0u64..65 {
+                let wire: Vec<u8> = []
+                provide { Live(b) } { wire = rtp.Srtp.protect_rtcp(pli)? }
+                let at = if n == 60 { pli.len() } else { wire.len()-4 }
+                assert std.bytes.load_u32_be(wire, at) == (0x80000000 | i.to_u32())
+                provide { Live(a) } {
+                    if i == 0 {
+                        first = wire.clone()
+                        for pos in [5u64, 8, at+2, pli.len() + 4] {
+                            wire[pos] ^= 1
+                            assert (try rtp.Srtp.unprotect_rtcp(wire)) is .Err(.Authentication)
+                            wire[pos] ^= 1
+                        }
+                        wire[at] ^= 128
+                        assert (try rtp.Srtp.unprotect_rtcp(wire)) is .Err(.Malformed)
+                        continue
+                    }
+                    assert rtp.Srtp.unprotect_rtcp(wire)? == pli
+                    assert (try rtp.Srtp.unprotect_rtcp(wire)) is .Err(.Replay)
+                }
+            }
+            provide { Live(a) } { assert (try rtp.Srtp.unprotect_rtcp(first)) is .Err(.Replay) }
+        }
+    }
+}
+
+test "stale handles cannot retire replacements and invalid headers cannot allocate streams" {
+    let p = rtp.SrtpProfile.AeadAes128Gcm
+    let bytes = [i.to_u8() for i in 0u64..56]
+    provide { Sys } {
+        let a = Session.open(p, true, rtp.split_dtls_srtp_material(bytes, p)?)?
+        let stale = a.handle
+        a.close()
+        let b = Session.open(p, true, rtp.split_dtls_srtp_material(bytes, p)?)?
+        defer b.close()
+        Sys.close(stale)
+        let dst = [0u8; 32]
+        assert Sys.packet(stale, false, false, [0; 12], mut dst) == -5
+        provide { Live(b) } {
+            let packet = [0u8; 12]
+            packet[0] = 144
+            assert (try rtp.Srtp.protect_rtp(packet)) is .Err(.Malformed)
+            packet[0] = 128
+            for i in 0u8..16 {
+                packet[11] = i
+                assert rtp.Srtp.protect_rtp(packet)?.len() == 28
+            }
+            packet[11] = 16
+            assert (try rtp.Srtp.protect_rtp(packet)) is .Err(.Limit)
+            let c = Session.open(p, false, rtp.split_dtls_srtp_material(bytes, p)?)?
+            defer c.close()
+            let forged = [0u8; 28]
+            forged[0] = 128
+            for i in 0u8..17 {
+                forged[11] = i
+                assert (try rtp.Srtp.unprotect_rtp(forged)) is .Err(.Authentication)
+            }
+            let real: Vec<u8> = []
+            provide { Live(c) } { real = rtp.Srtp.protect_rtp(packet)? }
+            assert std.bytes.eq(rtp.Srtp.unprotect_rtp(real)?, packet)
+        }
+    }
+}

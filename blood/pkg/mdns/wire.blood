@@ -1,0 +1,307 @@
+//! DNS names use presentation form without a final dot. Escape literal dots and
+//! backslashes within a label. A failed parse never exposes a partial packet.
+namespace mdns
+
+pub const MAX_PACKET: u64 = 9000
+pub const A: u16 = 1
+pub const PTR: u16 = 12
+pub const TXT: u16 = 16
+pub const AAAA: u16 = 28
+pub const SRV: u16 = 33
+pub const ANY: u16 = 255
+priv const RESPONSE: u16 = 0x8400
+
+@derive(Eq)
+pub struct TxtEntry { pub key: str, pub value: str }
+@derive(Eq)
+pub enum Data {
+    A([u8; 4]), Ptr(str), Txt(Vec<TxtEntry>), Aaaa([u8; 16]),
+    Srv { priority: u16, weight: u16, port: u16, target: str },
+}
+pub fn Data.code(data: Data) -> u16 {
+    match data { .A(_) => A, .Ptr(_) => PTR, .Txt(_) => TXT, .Aaaa(_) => AAAA, .Srv { .. } => SRV }
+}
+pub struct Question { pub name: str, pub qtype: u16, pub qu: bool = false, pub class: u16 = 1 }
+pub struct Record {
+    pub name: str, pub data: Data, pub ttl: u32, pub cache_flush: bool = false, pub class: u16 = 1,
+}
+pub struct Packet {
+    pub id: u16 = 0, pub flags: u16 = 0, pub questions: Vec<Question> = [],
+    pub answers: Vec<Record> = [], pub authorities: Vec<Record> = [], pub additionals: Vec<Record> = [],
+}
+
+priv fn clean(s: str) -> bool {
+    for c: u32 in s.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+priv fn escape(label: str) -> str { label.replace("\\", "\\\\").replace(".", "\\.") }
+
+priv fn read_name(mut r: std.bytes.Reader) -> Option<str> {
+    let (name, end) = scan_name(r)?
+    r.seek(end)?
+    .Some(name)
+}
+
+priv fn scan_name(r: std.bytes.Reader) -> Option<(str, u64)> {
+    let walk = r
+    let end = 0u64
+    let floor = r.pos()
+    let ceiling = floor + r.remaining()
+    let jumps = 0u64
+    let length = 1u64
+    let name = ""
+    while walk.pos() < ceiling {
+        let size = walk.u8()?
+        if size == 0 {
+            if jumps == 0 { end = walk.pos() }
+            return .Some((name, end))
+        }
+        if size >= 192 {
+            let offset = (size.to_u64() - 192) * 256 + walk.u8()?.to_u64()
+            if walk.pos() > ceiling || offset < 12 || offset >= floor || jumps == 16 { return .None }
+            if jumps == 0 { end = walk.pos() }
+            // Also forbid a backwards jump whose label runs into this segment.
+            ceiling = floor
+            floor = offset
+            jumps += 1
+            walk.seek(offset)?
+            continue
+        }
+        length += size.to_u64() + 1
+        if size > 63 || length > 255 || walk.pos() + size.to_u64() > ceiling { return .None }
+        let label = std.bytes.to_str(walk.take(size.to_u64())?) ?? return .None
+        if !clean(label) { return .None }
+        if !name.is_empty() { name.push(".") }
+        name.push(escape(label))
+    }
+    .None
+}
+
+priv fn put_name(mut out: Vec<u8>, name: str) -> Option<()> {
+    if name.is_empty() || name == "." { out.push(0); return .Some(()) }
+    if name.len() > 510 || !clean(name) { return .None }
+    let start = out.len()
+    let i = 0u64
+    while i < name.len() {
+        let pos = out.len()
+        out.push(0)
+        while i < name.len() && name.byte(i) != '.' {
+            if name.byte(i) == '\\' {
+                i += 1
+                if i == name.len() || (name.byte(i) != '.' && name.byte(i) != '\\') { return .None }
+            }
+            out.push(name.byte(i))
+            i += 1
+        }
+        let n = out.len() - pos - 1
+        if n == 0 || n > 63 || out.len() - start > 254 { return .None }
+        out[pos] = n.to_u8()
+        if i < name.len() { i += 1 }
+    }
+    out.push(0)
+    .Some(())
+}
+
+priv fn valid_txt(e: TxtEntry) -> bool {
+    if e.key.is_empty() || e.key.len() > 63 || e.value.len() > 200 || e.key.len() + e.value.len() > 254 { return false }
+    for i in 0..e.key.len() {
+        let c = e.key.byte(i)
+        if c < 32 || c > 126 || c == '=' { return false }
+    }
+    clean(e.value)
+}
+
+priv fn read_txt(bytes: [u8]) -> Option<Data> {
+    if bytes.len() > 1300 { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let entries: Vec<TxtEntry> = []
+    while !r.is_empty() {
+        let n = r.u8()?
+        let s = std.bytes.to_str(r.take(n.to_u64())?) ?? continue
+        if s.is_empty() { continue }
+        let pair = s.split_once("=") ?? std.text.Pair { before: s.clone(), after: "" }
+        let e = TxtEntry { key: pair.before, value: pair.after }
+        if !valid_txt(e) { continue }
+        if (entries.find_index { x => x.key.eq_ignore_ascii_case(e.key) }) is .Some(_) { continue }
+        if entries.len() >= 32 { return .None }
+        entries.push(e)
+    }
+    .Some(.Txt(entries))
+}
+
+priv fn section(mut r: std.bytes.Reader, count: u16) -> Option<Vec<Record>> {
+    let rows: Vec<Record> = []
+    for _ in 0..count.to_u64() {
+        let name = read_name(mut r)?
+        let code = r.u16_be()?
+        let class = r.u16_be()?
+        let ttl = r.u32_be()?
+        let size = r.u16_be()?.to_u64()
+        if size > r.remaining() { return .None }
+        let end = r.pos() + size
+        let data: Data = if code == PTR { .Ptr(read_name(mut r)?) } else if code == SRV {
+            let priority = r.u16_be()?
+            let weight = r.u16_be()?
+            let port = r.u16_be()?
+            .Srv { priority, weight, port, target: read_name(mut r)? }
+        } else {
+            let raw = r.take(size)?
+            if code == A {
+                if size != 4 { return .None }
+                .A([raw[0], raw[1], raw[2], raw[3]])
+            } else if code == AAAA {
+                if size != 16 { return .None }
+                let addr = [0u8; 16]
+                let _ = std.slice.copy_from(mut addr, raw)
+                .Aaaa(addr)
+            } else if code == TXT { read_txt(raw)? }
+            else { continue } // NSEC, OPT and unrecognized RDATA are opaque.
+        }
+        if r.pos() != end { return .None }
+        rows.push(Record { name, data, ttl, cache_flush: class >= 32768, class: class & 32767 })
+    }
+    .Some(rows)
+}
+
+pub fn parse(bytes: [u8]) -> Option<Packet> {
+    if bytes.len() > MAX_PACKET { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let id = r.u16_be()?
+    let flags = r.u16_be()?
+    let qd = r.u16_be()?
+    let an = r.u16_be()?
+    let ns = r.u16_be()?
+    let ar = r.u16_be()?
+    if qd.to_u64() * 5 + (an.to_u64() + ns.to_u64() + ar.to_u64()) * 11 > r.remaining() { return .None }
+    let questions: Vec<Question> = []
+    for _ in 0..qd.to_u64() {
+        let name = read_name(mut r)?
+        let qtype = r.u16_be()?
+        let class = r.u16_be()?
+        questions.push(Question { name, qtype, qu: class >= 32768, class: class & 32767 })
+    }
+    let answers = section(mut r, an)?
+    let authorities = section(mut r, ns)?
+    let additionals = section(mut r, ar)?
+    if !r.is_empty() { return .None }
+    .Some(Packet { id, flags, questions, answers, authorities, additionals })
+}
+
+priv fn put_record(mut out: Vec<u8>, row: Record) -> Option<()> {
+    if row.class > 32767 { return .None }
+    put_name(mut out, row.name)?
+    out.push_u16_be(row.data.code())
+    out.push_u16_be(if row.cache_flush { row.class | 32768 } else { row.class })
+    out.push_u32_be(row.ttl)
+    let offset = out.len()
+    out.push_u16_be(0)
+    match row.data {
+        .A(addr) => out.push_bytes(addr),
+        .Aaaa(addr) => out.push_bytes(addr),
+        .Ptr(instance) => put_name(mut out, instance)?,
+        .Srv { priority, weight, port, target } => {
+            out.push_u16_be(priority)
+            out.push_u16_be(weight)
+            out.push_u16_be(port)
+            put_name(mut out, target)?
+        },
+        .Txt(entries) => {
+            if entries.len() > 32 { return .None }
+            if entries.is_empty() { out.push(0) }
+            for e in entries {
+                if !valid_txt(e) { return .None }
+                out.push((e.key.len() + 1 + e.value.len()).to_u8())
+                out.push_bytes(e.key)
+                out.push('=')
+                out.push_bytes(e.value)
+            }
+            if out.len() - offset - 2 > 1300 { return .None }
+        },
+    }
+    let len = out.len() - offset - 2
+    out.put_u16_be(offset, len.to_u16())
+    if out.len() > MAX_PACKET { return .None }
+    .Some(())
+}
+
+pub fn build(packet: Packet) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    out.push_u16_be(packet.id)
+    out.push_u16_be(packet.flags)
+    for n in [packet.questions.len(), packet.answers.len(), packet.authorities.len(), packet.additionals.len()] {
+        if n > MAX_PACKET { return .None }
+        out.push_u16_be(n.to_u16())
+    }
+    for q in packet.questions {
+        if q.class > 32767 { return .None }
+        put_name(mut out, q.name)?
+        out.push_u16_be(q.qtype)
+        out.push_u16_be(if q.qu { q.class | 32768 } else { q.class })
+        if out.len() > MAX_PACKET { return .None }
+    }
+    for row in packet.answers { put_record(mut out, row)? }
+    for row in packet.authorities { put_record(mut out, row)? }
+    for row in packet.additionals { put_record(mut out, row)? }
+    .Some(out)
+}
+
+test "wire accepts backward compression only and checks expanded bounds" {
+    let bytes: Vec<u8> = [0,0,0,0,0,2,0,0,0,0,0,0, 1,'a',5,'l','o','c','a','l',0,0,1,0,1, 192,12,0,28,128,1]
+    let packet = parse(bytes) ?? fail std.NotFound {}
+    assert packet.questions.len() == 2 && packet.questions[1].name == "a.local" && packet.questions[1].qu
+    bytes[26] = 25
+    assert parse(bytes) is .None
+    bytes[26] = 27
+    assert parse(bytes) is .None
+    bytes[26] = 12
+    bytes[12] = 64
+    assert parse(bytes) is .None
+    let chain: Vec<u8> = [0,0,0,0,0,1,0,0,0,0,0,0, 0,0,1,0,1]
+    let prev = 12u64
+    for i in 0..17 {
+        let pos = chain.len()
+        chain.push_u16_be(49152 + prev.to_u16())
+        chain.push_u32_be(65537)
+        chain[5] += 1
+        assert (parse(chain) is .Some(_)) == (i < 16)
+        prev = pos
+    }
+    let big: Vec<u8> = [0,0,0,0,0,1,0,0,0,0,0,0]
+    for _ in 0..4 { big.push(63); big.push_bytes(['a'; 63]) }
+    big.push(0)
+    big.push_u32_be(65537)
+    assert parse(big) is .None
+    assert parse([0u8; 9001]) is .None
+}
+
+test "record section boundaries, opaque records and text sanitation" {
+    let ptr = Record { name: "_demo._tcp.local", ttl: 42, data: .Ptr("one._demo._tcp.local") }
+    let srv = Record { name: "one._demo._tcp.local", ttl: 17, cache_flush: true,
+        data: .Srv { priority: 7, weight: 9, port: 8000, target: "host.local" } }
+    let bytes = build(.{ flags: RESPONSE, authorities: [ptr], additionals: [srv.clone()] }) ?? fail std.NotFound {}
+    let p = parse(bytes) ?? fail std.NotFound {}
+    assert p.authorities.len() == 1 && p.additionals[0].cache_flush && p.additionals[0].data == srv.data
+    bytes[31] = 47
+    let skipped = parse(bytes) ?? fail std.NotFound {}
+    assert skipped.authorities.is_empty() && skipped.additionals.len() == 1
+    let attrs = read_txt(b"\x03k=v\x03K=x\x03b=\n\x04n=ok") ?? fail std.NotFound {}
+    assert attrs == .Txt([TxtEntry { key: "k", value: "v" }, TxtEntry { key: "n", value: "ok" }])
+    assert read_txt(b"\x04a=x") is .None
+    assert !valid_txt(.{ key: "a=b", value: "x" })
+    assert !valid_txt(.{ key: "a", value: "\n" })
+    bytes.truncate(bytes.len() - 1)
+    assert parse(bytes) is .None
+}
+
+test "fuzz DNS packet parser" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(256)
+    let _ = parse(bytes)
+    let wire: Vec<u8> = [0,0,132,0,0,1,0,1,0,0,0,0, 1,'a',0,0,1,0,1, 192,12,0,1,128,1,0,0,0,5,0,4,1,2,3,4]
+    assert parse(wire) is .Some(_)
+    let offset = t.pick(wire.len())
+    wire[offset] = t.pick(256).to_u8()
+    if t.pick(2) == 0 { wire.truncate(t.pick(wire.len() + 1)); wire.push_bytes(bytes) }
+    if parse(wire) is .Some(p) {
+        if build(p) is .Some(rebuilt) { assert parse(rebuilt) is .Some(_) }
+    }
+}

@@ -1,0 +1,190 @@
+// Local, self-contained file input. The media thread owns every reader.
+// Decode in presentation order, retaining at most one lookahead sample.
+// AVAssetReader has no playback device and never asks for capture access.
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
+extern int32_t blood_iosurf_unbind(uint64_t);
+
+@interface IsoTrack : NSObject {
+@public
+    AVAssetReader *reader;
+    AVAssetReaderTrackOutput *output;
+    CMSampleBufferRef next;
+    AVAssetTrack *track;
+    NSDictionary *settings;
+    int64_t last;
+}
+- (BOOL)restart;
+- (BOOL)step;
+@end
+
+@implementation IsoTrack
+- (BOOL)restart {
+    if (next) { CFRelease(next); next = NULL; }
+    [reader cancelReading];
+    reader = [[AVAssetReader alloc] initWithAsset:track.asset error:NULL];
+    output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:settings];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return NO;
+    [reader addOutput:output];
+    last = -1;
+    return [reader startReading] && [self step];
+}
+- (BOOL)step {
+    if (next) CFRelease(next);
+    next = [output copyNextSampleBuffer];
+    return next != NULL;
+}
+- (void)dealloc {
+    if (next) CFRelease(next);
+    [reader cancelReading];
+}
+@end
+
+@interface IsoClip : NSObject {
+@public
+    AVURLAsset *asset;
+    IsoTrack *video, *audio;
+    CVPixelBufferRef image;
+    uint64_t token;
+    double speed;
+    int64_t length;
+    BOOL loop;
+}
+@end
+@implementation IsoClip
+- (void)dealloc {
+    if (token) blood_iosurf_unbind(token);
+    if (image) CVPixelBufferRelease(image);
+}
+@end
+
+enum { MAX_CLIPS = 8 };
+static _Thread_local void *clips[MAX_CLIPS];
+static IsoClip *clip(uint32_t i) {
+    return i < MAX_CLIPS ? (__bridge IsoClip *)clips[i] : nil;
+}
+
+void iso_clips_close(void) {
+    @autoreleasepool {
+        for (unsigned i = 0; i < MAX_CLIPS; ++i) {
+            if (clips[i]) { (void)CFBridgingRelease(clips[i]); clips[i] = NULL; }
+        }
+    }
+}
+
+// A local URL is opened synchronously on the dedicated media worker.
+// No file access occurs on the control reactor or an AVFoundation callback.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool loop, bool audio) {
+    if (i >= MAX_CLIPS || clips[i] || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
+    @autoreleasepool {
+        NSString *name = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
+        if (!name.isAbsolutePath || ![@[@"mov", @"mp4", @"m4v"] containsObject:name.pathExtension.lowercaseString]) return false;
+        IsoClip *c = [IsoClip new];
+        c->speed = speed;
+        c->loop = loop;
+        c->asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:name] options:@{
+            AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll),
+            AVURLAssetPreferPreciseDurationAndTimingKey: @YES
+        }];
+        CMTime length = c->asset.duration;
+        if (!CMTIME_IS_NUMERIC(length)) return false;
+        c->length = CMTimeConvertScale(length, 48000, kCMTimeRoundingMethod_Default).value;
+        if (c->length <= 0) return false;
+        c->video = [IsoTrack new];
+        c->video->track = [c->asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        c->video->settings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES
+        };
+        if (!c->video->track || ![c->video restart]) return false;
+        if (audio) {
+            if (speed != 1) return false;
+            c->audio = [IsoTrack new];
+            c->audio->track = [c->asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+            c->audio->settings = @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000,
+                AVNumberOfChannelsKey: @1, AVLinearPCMIsFloatKey: @YES, AVLinearPCMBitDepthKey: @32,
+                AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO};
+            if (!c->audio->track || ![c->audio restart]) return false;
+        }
+        clips[i] = (__bridge_retained void *)c;
+        return true;
+    }
+}
+#pragma clang diagnostic pop
+
+bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
+    @autoreleasepool {
+        IsoClip *c = clip(i);
+        if (!c || !fps) return false;
+        IsoTrack *v = c->video;
+        int64_t due = (int64_t)((slot+0.5)*48000.0*c->speed/fps);
+        if (c->loop) due %= c->length;
+        if (due < v->last && ![v restart]) return false;
+        v->last = due;
+        while (v->next && CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(v->next), CMTimeMake(due, 48000)) <= 0) {
+            CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(v->next);
+            if (!pb) return false;
+            if (c->image) CVPixelBufferRelease(c->image);
+            c->image = CVPixelBufferRetain(pb);
+            if (![v step] && v->reader.status == AVAssetReaderStatusFailed) return false;
+        }
+        if (!c->image || blood_iosurf_bind_external(token, c->image)) return false;
+        c->token = token;
+        *w = (uint32_t)CVPixelBufferGetWidth(c->image);
+        *h = (uint32_t)CVPixelBufferGetHeight(c->image);
+        return true;
+    }
+}
+
+bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
+    @autoreleasepool {
+        IsoClip *c = clip(i);
+        if (!c || !c->audio) return false;
+        IsoTrack *a = c->audio;
+        memset(dst, 0, n*sizeof *dst);
+        while (n) {
+            int64_t pos = c->loop ? (int64_t)(start % c->length) : (int64_t)start;
+            if (pos < a->last && ![a restart]) return false;
+            a->last = pos;
+            if (!a->next) return a->reader.status == AVAssetReaderStatusCompleted;
+            int64_t base = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(a->next), 48000,
+                                             kCMTimeRoundingMethod_Default).value;
+            int64_t end = base + CMSampleBufferGetNumSamples(a->next);
+            if (pos >= end) { [a step]; continue; }
+            size_t count = MIN(n, (size_t)((pos < base ? base : end)-pos));
+            if (c->loop) count = MIN(count, (size_t)(c->length-pos));
+            if (pos >= base) {
+                CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
+                if (!data || CMBlockBufferCopyDataBytes(data, (pos-base)*sizeof *dst, count*sizeof *dst, dst)) return false;
+            }
+            start += count; dst += count; n -= count;
+        }
+        return true;
+    }
+}
+
+// Scope latency-sensitive framework work to active recording / streaming.
+// Blocking encoder IPC stays off the realtime deadline thread.
+static _Thread_local void *activity;
+void iso_activity(bool start) {
+    @autoreleasepool {
+        if (start && !activity) {
+            id token = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                reason:@"Real-time video encoding"];
+            activity = (__bridge_retained void *)token;
+        } else if (!start && activity) {
+            [[NSProcessInfo processInfo] endActivity:CFBridgingRelease(activity)];
+            activity = NULL;
+        }
+    }
+}

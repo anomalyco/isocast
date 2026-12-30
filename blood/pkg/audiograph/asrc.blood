@@ -1,0 +1,159 @@
+// Kernel: interpolate two windowed sinc phases with shared stereo SIMD weights.
+// Reference: pkg/audiograph/asrc.blood#tone
+// Test: ASRC tracks device time and preserves a 1 kHz reference
+namespace audiograph
+
+priv const BANK_SIZE: u64 = 32896
+priv const STRIDE: u64 = 258
+
+/// Stereo planar Q128. Left occupies [0,128); right occupies [128,256).
+pub struct Block { pub samples: [f32; 256] }
+pub fn Block.silence() -> Block { Block { samples: [0.0; 256] } }
+
+priv struct Capture {
+    dll: mediatime.Dll, previous: f64, predicted: f64, position: f64,
+    epoch: u64, count: u64, warm: bool,
+}
+
+priv fn capture() -> Capture fails { Error } {
+    // Device positions are observed in nominal media ticks, independent of
+    // callback delivery time. A 1000 ppm acquisition peaks near 22 frames of
+    // phase error at tau=1s. Allow 32; actual capture gaps reanchor separately.
+    let dll = mediatime.Dll.new(QUANTUM * mediatime.TICKS_PER_SEC / 48000,
+                               mediatime.TICKS_PER_SEC, 1000, 94080) catch { _ => fail .InvalidConfig }
+    Capture { dll, previous: 0.0, predicted: 0.0, position: 0.0, epoch: 0, count: 0, warm: false }
+}
+
+// Unit-DC Blackman phases plus the interpolation endpoint. The half-band
+// converter uses a four-term Nuttall window for lower passband ripple.
+priv fn banks() -> Vec<f32> {
+    let h = Vec.filled(2*BANK_SIZE, 0.0f32)
+    for p in 0u64..514 {
+        let cutoff = if p < 257 { 0.94f64 } else { 0.47f64 }
+        let sum = 0.0f64
+        for k in 0u64..128 {
+            let x = std.f64.PI * (k.to_f64() - 63.0 - (p%257).to_f64()/256.0)
+            let w = if p < 257 { 0.42 + 0.5*std.f64.cos(x/64.0) + 0.08*std.f64.cos(x/32.0) }
+                    else { 0.355768 + 0.487396*std.f64.cos(x/64.0) + 0.144232*std.f64.cos(x/32.0) +
+                           0.012604*std.f64.cos(3.0*x/64.0) }
+            let v = if x.abs() < 1e-12 { cutoff } else { w*std.f64.sin(cutoff*x)/x }
+            h[p*128+k] = v.to_f32()
+            sum += v
+        }
+        for k in 0u64..128 { h[p*128+k] /= sum.to_f32() }
+    }
+    h
+}
+
+@inline
+priv fn pair(h: [f32], x: [f32], src: u64, bank: u64, t: f64) -> (f32, f32) {
+    let whole = t.to_u64()
+    let phase = (t - whole.to_f64())*256.0
+    let row = phase.to_u64()
+    let frac = std.simd.f32x8.splat((phase - row.to_f64()).to_f32())
+    let base = src*4096 + ((whole-63) & 1023)
+    let l = std.simd.f32x8.splat(0.0)
+    let r = l
+    let k = 0u64
+    while k < 128 {
+        let a = std.simd.f32x8.load_slice(h, bank+row*128+k)
+        let b = std.simd.f32x8.load_slice(h, bank+row*128+k+128)
+        let c = std.simd.f32x8.fma(frac, b-a, a)
+        l = std.simd.f32x8.fma(c, std.simd.f32x8.load_slice(x, base+k), l)
+        r = std.simd.f32x8.fma(c, std.simd.f32x8.load_slice(x, base+2048+k), r)
+        k += 8
+    }
+    (std.simd.f32x8.reduce_add(l), std.simd.f32x8.reduce_add(r))
+}
+
+priv fn convert(mut s: Capture, h: [f32], mut history: [f32], pcm: [f32], i: u64,
+                port: Port, epoch: u64, mut block: Block) {
+    let n = s.count
+    s.count = 0
+    if n == 0 || s.epoch != epoch {
+        block = Block.silence()
+        s.warm = false
+        return
+    }
+    if port.bypass {
+        for ch in 0u64..2 {
+            for j in 0u64..128 { block.samples[ch*128+j] = pcm[(i*2+ch)*STRIDE+j] }
+        }
+        return
+    }
+    let rate = port.layout.sample_rate.to_f64()
+    let pos = s.position
+    let first = pos.to_u64()
+    let tick = (pos * (mediatime.TICKS_PER_SEC.to_f64()/rate) + 0.5).to_i64()
+    let step = s.dll.observe(tick)
+    if !s.warm || step || s.previous != first.to_f64() {
+        for j in i*4096..(i*4096+4096) { history[j] = 0.0 }
+        s.dll.reset(tick)
+        s.predicted = pos
+        s.warm = true
+    }
+    for ch in i*2..(i*2+2) {
+        for j in 0..n {
+            let k = ch*2048 + ((first+j)&1023)
+            let x = pcm[ch*STRIDE+j]
+            history[k] = x
+            history[k+1024] = x
+        }
+    }
+    let ratio = rate / 48000.0 * (1.0 + s.dll.ppm()*1e-6)
+    // Suppress observation jitter without integrating absolute media time.
+    let error = (s.predicted-pos).clamp(-8.0, 8.0)
+    let delta = ratio - error/2048.0
+    let t = 1024.0 + (first&1023).to_f64() + (pos-first.to_f64()) + error - FIR_DELAY.to_f64()*ratio
+    let bank = if rate > 48000.0 { BANK_SIZE } else { 0u64 }
+    for j in 0u64..128 {
+        let (l, r) = pair(h, history, i, bank, t)
+        block.samples[j] = clean(l)
+        block.samples[128+j] = clean(r)
+        t += delta
+    }
+    s.previous = (first+n).to_f64()
+    s.predicted = pos + error + delta*128.0
+}
+
+priv fn tone(index: u64, rate: f64) -> f64 {
+    0.8 * std.f64.sin(2.0*std.f64.PI*1000.0*index.to_f64()/rate)
+}
+
+priv fn score(rate: u32, ppm: f64) -> f64 fails { Error } {
+    let e = Engine.new(Config.default())?
+    let spec = Spec { inputs: [Input { locked: false, ..Input.new(rate, false) }], buses: [Bus.new()],
+                      routes: [Route { source: .Input(0), bus: 0, gain: 1.0 }] }
+    assert apply_plan(mut e, compile(spec)?).is_ok()
+    let actual = rate.to_f64() * (1.0+ppm*1e-6)
+    let data: [f32; 258] = [0.0; 258]
+    let signal = 0.0f64
+    let noise = 0.0f64
+    let quanta = if ppm == 0.0 { 1500u64 } else if ppm.abs() == 1000.0 { 4500u64 } else { 9000u64 }
+    for q in 0..quanta {
+        let pos = (q*128).to_f64()*actual/48000.0
+        let first = pos.to_u64()
+        let n = (((q+1)*128).to_f64()*actual/48000.0).to_u64() - first
+        for j in 0..n { data[j] = tone(first+j, actual).to_f32() }
+        e.push_input(0, 0, pos, data[0..n])?
+        e.process(0, 0)
+        if q >= quanta-750 {
+            for j in 0u64..128 {
+                let ideal = tone(q*128+j-FIR_DELAY, 48000.0)
+                let diff = e.outputs[0].samples[j].to_f64() - ideal
+                signal += ideal*ideal
+                noise += diff*diff
+            }
+        }
+    }
+    assert (e.captures[0].dll.ppm()-ppm).abs() < 0.01
+    10.0*std.f64.log10(signal/noise)
+}
+
+test "ASRC tracks device time and preserves a 1 kHz reference" {
+    assert score(44100, 0.0)? >= 120.0
+}
+test "ASRC follows a +200 ppm source" { assert score(48000, 200.0)? >= 120.0 }
+test "ASRC downsamples 96 kHz" { assert score(96000, 0.0)? >= 120.0 }
+test "ASRC at the positive tracking limit" { assert score(48000, 1000.0)? >= 120.0 }
+test "ASRC at the negative tracking limit" { assert score(48000, -1000.0)? >= 120.0 }

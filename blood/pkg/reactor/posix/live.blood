@@ -1,0 +1,410 @@
+/// Trust boundary: Sys borrows counted spans, never retaining a pointer.
+/// The native owner alone mutates the slot table. Only signal crosses threads;
+/// its generation-checked wake reference defers queue destruction through close.
+/// Unix connections always require the effective UID, even if owner_only is false.
+namespace reactor.posix
+
+@repr(C) @derive(Default, Copy)
+priv struct Address { priv family: u32, priv port: u32, priv scope_id: u32, priv ip: [u8; 16] }
+@repr(C) @derive(Default, Copy)
+priv struct Options { priv nodelay: u32, priv lowat: u32, priv rcv: u32, priv snd: u32 }
+@repr(C) @derive(Default, Copy)
+priv struct Raw {
+    priv conn: u64, priv listener: u64, priv tag: i32, priv err: i32,
+    priv uid: u32, priv gid: u32, priv pid: u32, priv local: u32,
+}
+
+pub shareable extern service Sys {
+    priv fn open(owner: u64, cap: u32, mut key: u64) -> i32 = "blood_reactor_open"
+    priv fn close(owner: u64, key: u64) = "blood_reactor_close"
+    priv fn wake(key: u64) -> i32 = "blood_reactor_wake"
+    priv fn add(key: u64, kind: i32, addr: Address, path: [u8], opts: Options, mut id: u64) -> i32 = "blood_reactor_add"
+    priv fn info(key: u64, id: u64, mut addr: Address, mut opts: Options, mut path: [u8]) -> i32 = "blood_reactor_info"
+    priv fn remove(key: u64, id: u64) -> i32 = "blood_reactor_remove"
+    priv fn interest(key: u64, id: u64, mask: i32) -> i32 = "blood_reactor_interest"
+    priv fn send(key: u64, id: u64, addr: Address, a: [u8], b: [u8], mut count: u64) -> i32 = "blood_reactor_send"
+    priv fn recv(key: u64, id: u64, udp: i32, mut addr: Address, mut dst: [u8], mut count: u64) -> i32 = "blood_reactor_recv"
+    priv fn wait(key: u64, ms: i32, mut out: [Raw], mut count: u64) -> i32 = "blood_reactor_wait"
+}
+
+priv fn error(rc: i32) -> reactor.Error {
+    match rc {
+        -3 => .InvalidHandle, -4 => .Capacity, -5 => .Invalid, -6 => .Denied,
+        -7 => .Reset, -8 => .InUse, -9 => .TooLarge, _ => .Io(rc),
+    }
+}
+priv fn check(rc: i32) fails { reactor.Error } { if rc != 0 { fail error(rc) } }
+priv fn result(rc: i32, n: u64) -> reactor.IoStatus fails { reactor.Error } {
+    match rc { 0 => .Bytes(n), -1 => .WouldBlock, -2 => .Eof, _ => fail error(rc) }
+}
+
+priv fn encode(addr: reactor.Addr) -> Address fails { reactor.Error } {
+    let .Ip(a) = addr else { fail .Invalid }
+    let x = Address.default()
+    x.port = a.port().to_u32()
+    x.scope_id = a.scope_id()
+    match a.ip() {
+        .V4(ip) => { x.family = 4; let _ = std.slice.copy_bytes(mut x.ip, ip.octets()) },
+        .V6(ip) => { x.family = 6; x.ip = ip.octets() },
+    }
+    x
+}
+
+priv fn decode(a: Address) -> reactor.Addr fails { reactor.Error } {
+    if a.port > 65535 { fail .Invalid }
+    let port = a.port.to_u16()
+    if a.family == 4 {
+        let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(a.ip, 0))
+        return .Ip(std.sys.SocketAddr.v4(ip, port))
+    }
+    if a.family != 6 { fail .Invalid }
+    .Ip(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(a.ip), port, a.scope_id))
+}
+
+priv fn add(key: u64, kind: i32, addr: Address, path: str, o: reactor.SocketOptions)
+    -> u64 needs { Sys } fails { reactor.Error } {
+    let opts = Options { nodelay: if o.tcp_nodelay { 1 } else { 0 }, lowat: o.notsent_lowat_bytes,
+                         rcv: o.recv_buf, snd: o.send_buf }
+    let id = 0u64
+    check(Sys.add(key, kind, addr, path, opts, mut id))?
+    id
+}
+
+priv fn send(key: u64, handle: u64, addr: Address, a: [u8], b: [u8])
+    -> reactor.IoStatus needs { Sys } fails { reactor.Error } {
+    let n = 0u64
+    let rc = Sys.send(key, handle, addr, a, b, mut n)
+    result(rc, n)?
+}
+
+priv fn event(e: Raw) -> reactor.Event {
+    let conn = e.conn
+    match e.tag {
+        1 => {
+            let pid: Option<u32> = if e.pid == 0 { .None } else { .Some(e.pid) }
+            let peer: Option<ipc.PeerCred> = if e.local == 0 { .None } else {
+                .Some(ipc.PeerCred { uid: e.uid, gid: e.gid, pid, is_same_user: true })
+            }
+            .Accepted { listener: e.listener, conn, peer }
+        },
+        2 => .Connected { conn }, 3 => .Readable { conn }, 4 => .Writable { conn },
+        5 => .Closed { conn, err: if e.err == 0 { .None } else { .Some(error(e.err)) } },
+        6 => .Woken, _ => .Timeout,
+    }
+}
+
+priv fn release(issuer: reactor.Loop.Issuer) needs { Sys } { Sys.close(issuer.id(), 0) }
+
+pub layer Live: reactor.Reactor needs { Sys } {
+    let issuer: reactor.Loop.Issuer = reactor.Loop.Issuer.next()
+    defer release(issuer)
+
+    fn open(config: reactor.Config) -> reactor.Loop fails { reactor.Error } {
+        let key = 0u64
+        check(Sys.open(issuer.id(), config.max_conns, mut key))?
+        reactor.Loop.mint(issuer, key)
+    }
+    fn listen_unix(mut l: reactor.Loop, path: str, _owner_only: bool) -> u64 fails { reactor.Error } {
+        add(l.key(issuer)?, 1, Address.default(), path, reactor.SocketOptions {})?
+    }
+    fn connect_unix(mut l: reactor.Loop, path: str) -> u64 fails { reactor.Error } {
+        add(l.key(issuer)?, 2, Address.default(), path, reactor.SocketOptions {})?
+    }
+    fn listen_tcp(mut l: reactor.Loop, host: str, port: u16) -> u64 fails { reactor.Error } {
+        add(l.key(issuer)?, 1, encode(reactor.Addr.ip(host, port)?)?, "", reactor.SocketOptions {})?
+    }
+    fn connect_tcp(mut l: reactor.Loop, host: str, port: u16, options: reactor.SocketOptions) -> u64 fails { reactor.Error } {
+        add(l.key(issuer)?, 2, encode(reactor.Addr.ip(host, port)?)?, "", options)?
+    }
+    fn bind_udp(mut l: reactor.Loop, host: str, port: u16) -> u64 fails { reactor.Error } {
+        add(l.key(issuer)?, 4, encode(reactor.Addr.ip(host, port)?)?, "", reactor.SocketOptions {})?
+    }
+    fn local_addr(l: reactor.Loop, handle: u64) -> reactor.Addr fails { reactor.Error } {
+        let a = Address.default()
+        let o = Options.default()
+        let path = [0u8; 108]
+        check(Sys.info(l.key(issuer)?, handle, mut a, mut o, mut path))?
+        if a.family != 0 { return decode(a)? }
+        if a.port > 108 { fail .Invalid }
+        .Unix(std.text.from_utf8_slice(path[0..a.port.to_u64()]) catch { std.Malformed { .. } => fail .Invalid })
+    }
+    fn socket_options(l: reactor.Loop, handle: u64) -> reactor.SocketOptions fails { reactor.Error } {
+        let a = Address.default()
+        let o = Options.default()
+        let path = [0u8; 108]
+        check(Sys.info(l.key(issuer)?, handle, mut a, mut o, mut path))?
+        reactor.SocketOptions { tcp_nodelay: o.nodelay != 0, notsent_lowat_bytes: o.lowat, recv_buf: o.rcv, send_buf: o.snd }
+    }
+    fn set_interest(mut l: reactor.Loop, handle: u64, interest: reactor.Interest) fails { reactor.Error } {
+        let mask: i32 = match interest { .Read => 1, .Write => 2, .ReadWrite => 3, .None => 0 }
+        check(Sys.interest(l.key(issuer)?, handle, mask))?
+    }
+    fn read(mut l: reactor.Loop, handle: u64, mut dst: [u8]) -> reactor.IoStatus fails { reactor.Error } {
+        let a = Address.default()
+        let n = 0u64
+        let rc = Sys.recv(l.key(issuer)?, handle, 0, mut a, mut dst, mut n)
+        result(rc, n)?
+    }
+    fn write(mut l: reactor.Loop, handle: u64, data: [u8]) -> reactor.IoStatus fails { reactor.Error } {
+        send(l.key(issuer)?, handle, Address.default(), data, [])?
+    }
+    fn write_2(mut l: reactor.Loop, handle: u64, a: [u8], b: [u8]) -> reactor.IoStatus fails { reactor.Error } {
+        send(l.key(issuer)?, handle, Address.default(), a, b)?
+    }
+    fn send_to(mut l: reactor.Loop, handle: u64, addr: reactor.Addr, data: [u8]) -> reactor.IoStatus fails { reactor.Error } {
+        send(l.key(issuer)?, handle, encode(addr)?, data, [])?
+    }
+    fn recv_from(mut l: reactor.Loop, handle: u64, mut dst: [u8]) -> (reactor.IoStatus, Option<reactor.Addr>) fails { reactor.Error } {
+        let a = Address.default()
+        let n = 0u64
+        let rc = Sys.recv(l.key(issuer)?, handle, 1, mut a, mut dst, mut n)
+        let io = result(rc, n)?
+        if rc == 0 { (io, .Some(decode(a)?)) } else { (io, .None) }
+    }
+    fn close_handle(mut l: reactor.Loop, handle: u64) fails { reactor.Error } { check(Sys.remove(l.key(issuer)?, handle))? }
+    fn poll(mut l: reactor.Loop, timeout_ms: i32, mut out: [reactor.Event]) -> u64 fails { reactor.Error } {
+        let batch = [Raw.default(); 64]
+        let cap = std.num.min(out.len(), 64)
+        let n = 0u64
+        check(Sys.wait(l.key(issuer)?, timeout_ms, mut batch[0..cap], mut n))?
+        if n > cap { fail .Invalid }
+        for i in 0u64..n { out[i] = event(batch[i]) }
+        n
+    }
+    fn wake(l: reactor.Loop) fails { reactor.Error } { check(Sys.wake(l.key(issuer)?))? }
+    fn signal(w: reactor.Waker) fails { reactor.Error } { check(Sys.wake(w.key(issuer)?))? }
+    fn close(move l: reactor.Loop) {
+        if (try l.key(issuer)) is .Ok(key) { Sys.close(issuer.id(), key) }
+        l.abandon()
+    }
+}
+
+test "UDP loopback preserves packet boundaries, zero length and source address" {
+    provide { Sys, Live } {
+        let l = reactor.Reactor.open(reactor.Config { max_conns: 2 })?
+        defer reactor.Reactor.close(move l)
+        let a = reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)?
+        let b = reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)?
+        let src = reactor.Reactor.local_addr(l, a)?
+        let dst = reactor.Reactor.local_addr(l, b)?
+        let buf = [0u8; 4]
+        assert reactor.Reactor.send_to(mut l, a, dst, b"ping")? == .Bytes(4)
+        let out = [reactor.Event.Timeout; 1]
+        assert reactor.Reactor.poll(mut l, 200, mut out)? == 1 && out[0] == .Readable { conn: b }
+        let (io, from) = reactor.Reactor.recv_from(mut l, b, mut buf)?
+        assert io == .Bytes(4) && from is .Some(peer) && peer == src && buf[0..4] == b"ping"
+        assert reactor.Reactor.send_to(mut l, a, dst, [])? == .Bytes(0)
+        assert reactor.Reactor.poll(mut l, 200, mut out)? == 1 && out[0] == .Readable { conn: b }
+        let (empty, _) = reactor.Reactor.recv_from(mut l, b, mut buf)?
+        assert empty == .Bytes(0)
+        let (none, _) = reactor.Reactor.recv_from(mut l, b, mut buf)?
+        assert none == .WouldBlock
+        reactor.Reactor.close_handle(mut l, b)?
+        let fresh = reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)?
+        assert fresh != b && (try reactor.Reactor.close_handle(mut l, b)) is .Err(.InvalidHandle)
+    }
+}
+
+test "stale sockets can be reclaimed; a live or unrelated entry survives" {
+    provide { Sys, Live, std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let path = "./stream-${std.os.current_pid()}.sock"
+        let stale = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+        std.sys.Net.close(move stale)?
+        let l = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move l)
+        let id = reactor.Reactor.listen_unix(mut l, path, true)?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let before = std.sys.Fs.stat(path)?.inode
+        assert (try reactor.Reactor.listen_unix(mut l, path, true)) is .Err(.InUse)
+        assert std.sys.Fs.stat(path)?.inode == before
+        reactor.Reactor.close_handle(mut l, id)?
+        assert (try std.sys.Fs.stat(path)).is_err()
+        std.sys.Fs.write(path, b"original")?
+        defer std.sys.Fs.remove(path)?
+        assert (try reactor.Reactor.listen_unix(mut l, path, true)) is .Err(.InUse)
+        assert std.sys.Fs.read(path)?.view_of() == b"original"
+    }
+}
+
+test "wake from another thread, wake before sleep, timeout and stale waker" {
+    provide { Sys, Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let l = reactor.Reactor.open(reactor.Config {})?
+        let owner = std.perf.thread_id()
+        let w = l.waker()
+        let out = [reactor.Event.Timeout; 1]
+        scope {
+            let worker = fork {
+                let sent = try reactor.Reactor.signal(w)
+                sent.is_ok() && std.perf.thread_id() != owner
+            }
+            let r = try reactor.Reactor.poll(mut l, 2000, mut out)
+            assert worker.join_ok() && r is .Ok(1) && out[0] is .Woken
+        }
+        assert (try reactor.Reactor.wake(l)).is_ok()
+        assert (try reactor.Reactor.poll(mut l, 0, mut out)) is .Ok(1) && out[0] is .Woken
+        let start = std.sys.Clock.now()
+        assert (try reactor.Reactor.poll(mut l, 5, mut out)) is .Ok(1) && out[0] is .Timeout
+        assert std.sys.Clock.now() - start >= 4_000_000
+        reactor.Reactor.close(move l)
+        assert (try reactor.Reactor.signal(w)) is .Err(.InvalidHandle)
+    }
+}
+
+test "one loop serves 128 clients with a stalled reader, on Unix and TCP" {
+    provide { Sys, Live, std.os.Libc } {
+        let owner = std.perf.thread_id()
+        for local in [true, false] {
+            let before = 0u64
+            for fd in 0i32..2048 { if (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() { before += 1 } }
+            {
+                let l = reactor.Reactor.open(reactor.Config { max_conns: 257 })?
+                defer reactor.Reactor.close(move l)
+                let path = "./clients-${std.os.current_pid()}.sock"
+                let listener = if local { reactor.Reactor.listen_unix(mut l, path, true)? }
+                               else { reactor.Reactor.listen_tcp(mut l, "127.0.0.1", 0)? }
+                let port = if local { 0u16 } else { reactor.Reactor.local_addr(l, listener)?.port()? }
+                let opts = reactor.SocketOptions { notsent_lowat_bytes: 4096, recv_buf: 8192 }
+                let clients = [0u64; 128]
+                let peers = [0u64; 128]
+                let joined = [false; 257]
+                let answered = [false; 257]
+                let queues = Vec.new<ipc.Outbox>()
+                let lines = Vec.new<ipc.LineCodec>()
+                for _ in 0u64..257 {
+                    queues.push(ipc.Outbox.new(16)?)
+                    lines.push(ipc.LineCodec.new(64)?)
+                }
+                for i in 0u64..128 {
+                    clients[i] = if local { reactor.Reactor.connect_unix(mut l, path)? }
+                                 else { reactor.Reactor.connect_tcp(mut l, "127.0.0.1", port, opts)? }
+                }
+                let events = [reactor.Event.Timeout; 32]
+                let accepted = 0u64
+                let connected = 0u64
+                for _ in 0u64..512 {
+                    let n = reactor.Reactor.poll(mut l, 1000, mut events)?
+                    for i in 0u64..n {
+                        match events[i] {
+                            .Accepted { listener: source, conn, peer } => {
+                                assert source == listener && accepted < 128
+                                if local { assert peer is .Some(p) && p.is_same_user && p.pid == .Some(std.os.current_pid()) }
+                                else { assert peer.is_none() }
+                                peers[accepted] = conn
+                                accepted += 1
+                            },
+                            .Connected { conn } => {
+                                let slot = conn & 0xffff_ffff
+                                assert !joined[slot]
+                                joined[slot] = true
+                                connected += 1
+                                if !local {
+                                    let actual = reactor.Reactor.socket_options(l, conn)?
+                                    assert actual.tcp_nodelay && actual.notsent_lowat_bytes == 4096
+                                }
+                            },
+                            _ => assert false,
+                        }
+                    }
+                    if accepted == 128 && connected == 128 { break }
+                }
+                assert accepted == 128 && connected == 128
+                assert (try reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)) is .Err(.Capacity)
+                let buf = [0u8; 64]
+                assert reactor.Reactor.read(mut l, clients[0], mut buf)? == .WouldBlock
+                reactor.Reactor.set_interest(mut l, clients[0], .None)?
+                assert reactor.Reactor.write_2(mut l, clients[0], b"{\"q\":", b"0}\n")? == .Bytes(8)
+                let blocked = false
+                let replies = 0u64
+                for _ in 0u64..1024 {
+                    let n = reactor.Reactor.poll(mut l, 1000, mut events)?
+                    assert owner == std.perf.thread_id()
+                    for i in 0u64..n {
+                        match events[i] {
+                            .Readable { conn } => {
+                                let slot = conn & 0xffff_ffff
+                                let status = reactor.Reactor.read(mut l, conn, mut buf)?
+                                let .Bytes(size) = status else { assert status == .WouldBlock; continue }
+                                for j in 0u64..size {
+                                    if !lines[slot].feed(buf[j])? { continue }
+                                    let line = lines[slot].value()
+                                    if line == b"{\"q\":0}" {
+                                        let flood = [42u8; 8192]
+                                        for _ in 0u64..4096 {
+                                            if reactor.Reactor.write(mut l, conn, flood)? == .WouldBlock { blocked = true; break }
+                                        }
+                                        assert blocked
+                                        queues[slot].try_push(b"{\"a\":0}\n{\"a\":0}\n")?
+                                        assert (try queues[slot].try_push(b"x")) is .Err(.Backpressure)
+                                        for k in 1u64..128 {
+                                            assert reactor.Reactor.write_2(mut l, clients[k], b"{\"q\":", b"1}\n")? == .Bytes(8)
+                                        }
+                                    } else if line == b"{\"q\":1}" {
+                                        queues[slot].try_push(b"{\"a\":1}\n")?
+                                        reactor.Reactor.set_interest(mut l, conn, .Write)?
+                                    } else {
+                                        assert line == b"{\"a\":1}" && joined[slot] && !answered[slot]
+                                        answered[slot] = true
+                                        replies += 1
+                                    }
+                                }
+                            },
+                            .Writable { conn } => {
+                                let slot = conn & 0xffff_ffff
+                                if reactor.Reactor.write(mut l, conn, queues[slot].peek())? is .Bytes(sent) {
+                                    queues[slot].consume(sent)?
+                                    if queues[slot].is_empty() { reactor.Reactor.set_interest(mut l, conn, .Read)? }
+                                }
+                            },
+                            _ => assert false,
+                        }
+                    }
+                    if replies == 127 { break }
+                }
+                assert blocked && replies == 127
+                for i in 0u64..128 {
+                    reactor.Reactor.close_handle(mut l, peers[i])?
+                    reactor.Reactor.close_handle(mut l, clients[i])?
+                }
+                reactor.Reactor.close_handle(mut l, listener)?
+            }
+            let after = 0u64
+            for fd in 0i32..2048 { if (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() { after += 1 } }
+            assert before == after
+        }
+    }
+}
+
+test "drain queued bytes before close and never signal a recycled loop" {
+    provide { Sys, Live } {
+        let previous = reactor.Reactor.open(reactor.Config {})?
+        let stale = previous.waker()
+        reactor.Reactor.close(move previous)
+        let l = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move l)
+        assert (try reactor.Reactor.signal(stale)) is .Err(.InvalidHandle)
+        let path = "./drain-${std.os.current_pid()}.sock"
+        let server = reactor.Reactor.listen_unix(mut l, path, true)?
+        assert reactor.Reactor.local_addr(l, server)? == .Unix(path.clone())
+        let client = reactor.Reactor.connect_unix(mut l, path)?
+        let out = [reactor.Event.Timeout; 1]
+        let peer = 0u64
+        for _ in 0u64..2 {
+            let _ = reactor.Reactor.poll(mut l, 500, mut out)?
+            match out[0] {
+                .Accepted { conn, .. } => peer = conn,
+                .Connected { conn } => assert conn == client,
+                _ => assert false,
+            }
+        }
+        assert reactor.Reactor.write(mut l, client, b"hi")? == .Bytes(2)
+        reactor.Reactor.close_handle(mut l, client)?
+        let _ = reactor.Reactor.poll(mut l, 500, mut out)?
+        assert out[0] == .Readable { conn: peer }
+        let dst = [0u8; 2]
+        assert reactor.Reactor.read(mut l, peer, mut dst)? == .Bytes(2) && dst[0..2] == b"hi"
+        assert reactor.Reactor.read(mut l, peer, mut dst)? == .Eof
+        let _ = reactor.Reactor.poll(mut l, 500, mut out)?
+        assert out[0] == .Closed { conn: peer, err: .None }
+        assert (try reactor.Reactor.write(mut l, peer, b"x")) is .Err(.Reset)
+    }
+}

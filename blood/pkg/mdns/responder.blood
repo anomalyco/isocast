@@ -1,0 +1,224 @@
+namespace mdns
+
+pub struct ServiceSpec {
+    pub instance: str, pub service_type: str, pub host: str, pub port: u16,
+    pub ipv4: Vec<[u8; 4]> = [], pub ipv6: Vec<[u8; 16]> = [], pub txt: Vec<TxtEntry> = [],
+    pub host_ttl: u32 = 120, pub service_ttl: u32 = 4500,
+}
+pub struct Reply { pub unicast: bool, pub bytes: Vec<u8> }
+pub struct Responder {
+    priv records: Vec<Record>, priv sent: Vec<Option<u64>>, priv burst: u8, priv next_ms: u64,
+}
+
+priv fn local(name: str) -> str {
+    let s = name.strip_suffix(".") ?? name.clone()
+    if s.ascii_lower_str().ends_with(".local") { s } else { "$s.local" }
+}
+
+priv fn service_name(name: str) -> Option<str> {
+    if name.len() > 80 { return .None }
+    let s = local(name).ascii_lower_str()
+    let labels = s.split(".")
+    if labels.len() != 3 || (labels[1] != "_tcp" && labels[1] != "_udp") { return .None }
+    if !labels[0].starts_with("_") || labels[0].len() < 2 || labels[0].len() > 63 { return .None }
+    for i in 1..labels[0].len() {
+        let c = labels[0].byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return .None }
+    }
+    .Some(s)
+}
+
+priv fn host_record(host: str, move data: Data, ttl: u32) -> Record {
+    Record { name: host.clone(), data, ttl, cache_flush: true }
+}
+
+/// Register one already-claimed local name. The caller owns transport and conflict resolution.
+pub fn Responder.new(spec: ServiceSpec) -> Option<Responder> {
+    if spec.instance.is_empty() || spec.instance.len() > 63 || !clean(spec.instance) || spec.port == 0 { return .None }
+    if spec.host.is_empty() || spec.host.len() > 254 || spec.host_ttl == 0 || spec.service_ttl == 0 { return .None }
+    if spec.ipv4.len() + spec.ipv6.len() == 0 || spec.ipv4.len() + spec.ipv6.len() > 16 { return .None }
+    if spec.txt.len() > 32 { return .None }
+    for i in 0..spec.txt.len() {
+        if !valid_txt(spec.txt[i]) { return .None }
+        for k in 0..i { if spec.txt[k].key.eq_ignore_ascii_case(spec.txt[i].key) { return .None } }
+    }
+    let name = service_name(spec.service_type)?
+    let full = "${escape(spec.instance)}.$name"
+    let host = local(spec.host)
+    let data = Data.Srv { priority: 0, weight: 0, port: spec.port, target: host.clone() }
+    let records: Vec<Record> = [
+        Record { name, data: .Ptr(full.clone()), ttl: spec.service_ttl },
+        host_record(full, data, spec.host_ttl),
+        host_record(full, .Txt(spec.txt.clone()), spec.service_ttl),
+    ]
+    for ip in spec.ipv4 { records.push(host_record(host, .A(ip), spec.host_ttl)) }
+    for ip in spec.ipv6 { records.push(host_record(host, .Aaaa(ip), spec.host_ttl)) }
+    let sent: Vec<Option<u64>> = []
+    let check: Vec<u8> = []
+    for row in records { put_record(mut check, row)?; sent.push(.None) }
+    if check.len() + 12 > MAX_PACKET { return .None }
+    .Some(Responder { records, sent, burst: 0, next_ms: 0 })
+}
+
+pub fn Responder.build_announcement(r: Responder) -> Option<Vec<u8>> {
+    build(.{ flags: RESPONSE, answers: r.records.clone() })
+}
+pub fn Responder.build_goodbye(r: Responder) -> Option<Vec<u8>> {
+    let rows = r.records.clone()
+    for row in mut rows { row.ttl = 0 }
+    build(.{ flags: RESPONSE, answers: rows })
+}
+
+pub fn Responder.on_tick(mut r: Responder, now_ms: u64) -> Option<Vec<u8>> {
+    if r.burst >= 2 || now_ms < r.next_ms { return .None }
+    for time in r.sent {
+        if time is .Some(last) { if now_ms.saturating_sub(last) < 1000 { return .None } }
+    }
+    let bytes = r.build_announcement()?
+    r.burst += 1
+    r.next_ms = now_ms.saturating_add(1000)
+    for time in mut r.sent { time = .Some(now_ms) }
+    .Some(bytes)
+}
+
+priv fn known(row: Record, answers: Vec<Record>) -> bool {
+    for a in answers {
+        if a.class != row.class || a.ttl.to_u64() * 2 < row.ttl.to_u64() || !a.name.eq_ignore_ascii_case(row.name) { continue }
+        if a.data == row.data { return true }
+        if a.data is .Srv { priority, weight, port, target } {
+            if row.data is .Srv { priority: pr, weight: w, port: n, target: host } {
+                if priority == pr && weight == w && port == n && target.eq_ignore_ascii_case(host) { return true }
+            }
+        }
+        if a.data is .Ptr(target) {
+            if row.data is .Ptr(want) { if target.eq_ignore_ascii_case(want) { return true } }
+        }
+    }
+    false
+}
+
+priv fn respond(mut r: Responder, query: Packet, unicast: bool, now: u64) -> Option<Reply> {
+    let answers: Vec<Record> = []
+    let extra: Vec<Record> = []
+    let related = 0u16
+    for i in 0..r.records.len() {
+        let row = r.records[i]
+        let code = row.data.code()
+        if !unicast {
+            if r.sent[i] is .Some(last) { if now.saturating_sub(last) < 1000 { continue } }
+        }
+        let direct = for q in query.questions {
+            if q.qu == unicast && (q.class == 1 || q.class == ANY) && (q.qtype == code || q.qtype == ANY)
+                && q.name.eq_ignore_ascii_case(row.name) { break true }
+        } else { false }
+        // Registration order is PTR, SRV, TXT, then addresses.
+        let additional = related == PTR || (related == SRV && (code == A || code == AAAA))
+        if (!direct && !additional) || known(row, query.answers) { continue }
+        if direct {
+            answers.push(row.clone())
+            if code == PTR || (related == 0 && code == SRV) { related = code }
+        } else { extra.push(row.clone()) }
+        if !unicast { r.sent[i] = .Some(now) }
+    }
+    if answers.is_empty() { return .None }
+    let bytes = build(.{ flags: RESPONSE, answers, additionals: extra })?
+    .Some(Reply { unicast, bytes })
+}
+
+pub fn Responder.on_packet(mut r: Responder, bytes: [u8], now_ms: u64) -> Vec<Reply> {
+    let .Some(query) = parse(bytes) else { return [] }
+    if query.flags & 0xf80f != 0 || query.questions.is_empty() { return [] }
+    let replies: Vec<Reply> = []
+    for unicast in [false, true] {
+        if respond(mut r, query, unicast, now_ms) is .Some(reply) { replies.push(reply) }
+    }
+    replies
+}
+
+test "dual-stack announce, update, independent TTL expiry and goodbye" {
+    let spec = ServiceSpec { instance: "Desk.2", host: "node", service_type: "_demo._tcp", port: 8080,
+        ipv4: [[10, 1, 2, 3]], ipv6: [[1u8; 16]], txt: [TxtEntry { key: "proto", value: "1" }], host_ttl: 3 }
+    let r = Responder.new(spec) ?? fail std.NotFound {}
+    let b = Browser.new("_DEMO._tcp.local.") ?? fail std.NotFound {}
+    let first = r.on_tick(0) ?? fail std.NotFound {}
+    assert r.on_tick(999) is .None
+    let events = b.on_packet(first, 0)
+    assert events.len() == 1 && events[0] is .Added(_)
+    let services = b.services()
+    assert services.len() == 1 && services[0].port == 8080 && services[0].instance == "Desk.2"
+    assert services[0].ipv4 == spec.ipv4 && services[0].ipv6 == spec.ipv6 && services[0].txt == spec.txt
+    assert services[0].expires_ms == 3000 && services[0].host == "node.local"
+    assert b.on_packet(r.on_tick(1000) ?? fail std.NotFound {}, 1000).is_empty()
+    assert r.on_tick(2000) is .None
+    spec.port = 9090
+    spec.txt[0].value = "2"
+    let updated = Responder.new(spec) ?? fail std.NotFound {}
+    let announcement = updated.build_announcement() ?? fail std.NotFound {}
+    let changes = b.on_packet(announcement, 2000)
+    assert changes.len() == 1 && changes[0] is .Updated(_)
+    assert b.services()[0].port == 9090 && b.services()[0].txt[0].value == "2"
+    assert b.on_tick(4999).events.is_empty()
+    assert b.on_tick(5000).events[0] is .Removed(_)
+    assert b.services().is_empty()
+    assert b.on_packet(announcement, 5500)[0] is .Added(_)
+    let bye = updated.build_goodbye() ?? fail std.NotFound {}
+    let packet = parse(bye) ?? fail std.NotFound {}
+    for row in packet.answers { assert row.ttl == 0 }
+    assert b.on_packet(bye, 5600)[0] is .Removed(_)
+    assert b.on_packet(bye, 5601).is_empty() && b.services().is_empty()
+}
+
+test "PTR browse, known answers, QU routing and multicast rate limit" {
+    let b = Browser.new("_demo._tcp") ?? fail std.NotFound {}
+    let r = Responder.new(.{ instance: "Unit", host: "box", service_type: "_demo._tcp", port: 9,
+        ipv4: [[10,0,0,1]], ipv6: [[3u8; 16]], service_ttl: 10 }) ?? fail std.NotFound {}
+    let q = b.on_tick(0).query ?? fail std.NotFound {}
+    assert b.on_tick(999).query is .None
+    let replies = r.on_packet(q, 0)
+    assert replies.len() == 1 && !replies[0].unicast
+    assert r.on_packet(q, 999).is_empty()
+    let answer = parse(replies[0].bytes) ?? fail std.NotFound {}
+    assert answer.answers.len() == 1 && answer.additionals.len() == 4
+    assert b.on_packet(replies[0].bytes, 0)[0] is .Added(_)
+    let known_query = b.on_tick(1000).query ?? fail std.NotFound {}
+    assert r.on_packet(known_query, 1000).is_empty()
+    assert r.on_packet(b.build_query(5000) ?? fail std.NotFound {}, 5000).is_empty()
+    assert r.on_packet(b.build_query(5001) ?? fail std.NotFound {}, 5001).len() == 1
+    for row in r.records.clone() {
+        let query = build(.{ questions: [Question { name: row.name.clone(), qtype: row.data.code(), qu: true }] }) ?? fail std.NotFound {}
+        let unicast = r.on_packet(query, 5100)
+        assert unicast.len() == 1 && unicast[0].unicast
+        let packet = parse(unicast[0].bytes) ?? fail std.NotFound {}
+        assert packet.answers[0].data == row.data
+    }
+}
+
+test "split answers can precede their pointer; a flood retains at most 256 services" {
+    let b = Browser.new("_demo._udp") ?? fail std.NotFound {}
+    let host = host_record("box.local", .A([10,0,0,1]), 30)
+    let addr = build(.{ flags: RESPONSE, answers: [host] }) ?? fail std.NotFound {}
+    assert b.on_packet(addr, 0).is_empty()
+    for i in 0..260 {
+        let full = "unit$i._demo._udp.local"
+        let srv = host_record(full, .Srv { priority: 0, weight: 0, port: 90, target: "box.local" }, 30)
+        let ptr = Record { name: "_demo._udp.local", data: .Ptr(full), ttl: 10 }
+        let bytes = build(.{ flags: RESPONSE, answers: [srv, ptr] }) ?? fail std.NotFound {}
+        assert b.on_packet(bytes, 1).len() == (if i < MAX_SERVICES { 1 } else { 0 })
+    }
+    assert b.services().len() == MAX_SERVICES && b.peers.len() == MAX_SERVICES
+    assert b.on_tick(10001).events.len() == MAX_SERVICES
+    assert b.services().is_empty()
+}
+
+test "browse renews the shortest lease before expiry despite a long PTR TTL" {
+    let b = Browser.new("_demo._tcp") ?? fail std.NotFound {}
+    let r = Responder.new(.{ instance: "Unit", host: "box", service_type: "_demo._tcp", port: 9,
+        ipv4: [[10,0,0,1]], host_ttl: 5 }) ?? fail std.NotFound {}
+    let _ = b.on_packet(r.build_announcement() ?? fail std.NotFound {}, 0)
+    for t in [0u64, 1000, 3000] { assert b.on_tick(t).query is .Some(_) }
+    assert b.on_tick(3999).query is .None
+    let q = b.on_tick(4000).query ?? fail std.NotFound {}
+    let reply = r.on_packet(q, 4000)
+    assert reply.len() == 1 && b.on_packet(reply[0].bytes, 4000).is_empty()
+    assert b.on_tick(5000).events.is_empty() && b.services()[0].expires_ms == 9000
+}

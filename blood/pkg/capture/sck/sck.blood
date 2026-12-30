@@ -1,0 +1,197 @@
+/// Screen and window capture. Provide both Sys and Live at the application boundary.
+namespace capture.sck
+
+@repr(C)
+pub struct RawDevice {
+    pub width: u32 = 0, pub height: u32 = 0, pub num: u32 = 0, pub den: u32 = 0,
+    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0, pub bundle_len: u32 = 0,
+    pub uid: [u8; 512] = [0u8; 512], pub name: [u8; 512] = [0u8; 512],
+    pub bundle: [u8; 256] = [0u8; 256],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSample {
+    pub token: u64 = 0, pub epoch: u64 = 0, pub pts: i64 = 0, pub duration: i64 = 0,
+    pub width: u32 = 0, pub height: u32 = 0, pub discontinuity: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawHealth {
+    pub captured: u64 = 0, pub dropped: u64 = 0, pub last: i64 = 0,
+    pub stale: u32 = 0, pub offline: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    fn permission_status() -> u32 = "blood_sck_permission_status"
+    fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_sck_list_devices"
+    fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, fourcc: u32,
+            capacity: u16, epoch: u64, window: u32, exclude_self: u32, cursor: u32,
+            excluded: [u8], mut key: u64) -> i32 = "blood_sck_open"
+    fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_sck_poll"
+    fn release(key: u64, token: u64) -> i32 = "blood_sck_release"
+    fn health(key: u64, mut out: RawHealth) -> i32 = "blood_sck_health"
+    fn set_epoch(key: u64, epoch: u64) -> i32 = "blood_sck_set_epoch"
+    fn set_paused(key: u64, paused: u32) -> i32 = "blood_sck_set_paused"
+    fn close(key: u64) = "blood_sck_close"
+}
+
+/// Preflight only. Discovery never requests screen recording access.
+pub fn permission_status() -> bool needs { Sys } { Sys.permission_status() != 0 }
+
+priv fn checked(rc: i32) fails { capture.Error } {
+    match rc {
+        0 => (), -1 => fail .InvalidSource, -2 => fail .InvalidConfig,
+        -3 => fail .Overflow, _ => fail .Disabled,
+    }
+}
+
+priv fn devices() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
+    let rows = Vec.filled(256, RawDevice {})
+    loop {
+        let n = Sys.list_devices(mut rows)
+        if n == -3 && rows.len() < 8192 {
+            rows = Vec.filled(rows.len() * 2, RawDevice {})
+            continue
+        }
+        if n < 0 { checked(n)? }
+        if n.to_u64() > rows.len() { fail .Overflow }
+        rows.truncate(n.to_u64())
+        return rows
+    }
+}
+
+priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
+    if d.id_len == 0 || d.id_len > 512 || d.name_len > 512 { fail .InvalidConfig }
+    let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
+    let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+    let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
+    capture.DeviceInfo { id, name, kind: if (d.flags & 2) != 0 { .Window } else { .Display }, width: d.width, height: d.height, rate,
+        formats: [.Nv12, .P010, .Bgra8], is_default: (d.flags & 1) != 0, is_network: false, is_hdr: false,
+        is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
+}
+
+/// Window records include the bundle ID to put into Config.excluded_app_ids.
+pub struct Window { pub device: capture.DeviceInfo, pub bundle_id: str }
+
+pub fn list_windows() -> Vec<Window> needs { Sys } fails { capture.Error } {
+    let result: Vec<Window> = []
+    for d in devices()? {
+        if (d.flags & 2) == 0 { continue }
+        if d.bundle_len > 256 { fail .Overflow }
+        result.push(Window { device: describe(d)?,
+            bundle_id: std.text.from_utf8_lossy(d.bundle[0..d.bundle_len.to_u64()]) })
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Video { priv format: frame.PixelFormat, priv color: frame.ColorInfo }
+
+priv fn shutdown(move state: Mutex<Map<u64, Video>>) needs { Sys } {
+    let streams = Mutex.into_inner(move state)
+    for key in streams.keys_view() { Sys.close(key) }
+}
+
+priv fn key(s: capture.Source, issuer: capture.Source.Issuer) -> u64 fails { capture.Error } {
+    let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+pub layer Live: capture.Capture needs { Sys } {
+    let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
+    let state: Mutex<Map<u64, Video>> = Mutex.new(Map.new<u64, Video>())
+    defer shutdown(move state)
+
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } {
+        let result: Vec<capture.DeviceInfo> = []
+        for row in devices()? { result.push(describe(row)?) }
+        result
+    }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        if !(config.kind is .Display | .Window) || !(config.format is .Nv12 | .P010 | .Bgra8) ||
+           config.device_id.is_empty() || config.width == 0 || config.height == 0 ||
+           config.width > 32768 || config.height > 32768 || config.max_inflight == 0 ||
+           config.max_inflight > 64 || config.rate.num() > 0x7fff_ffff || config.rate.den() > 0xffff_ffff ||
+           (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
+        if config.format.is_yuv() && (config.color.range is .Full ||
+           config.width % 2 != 0 || config.height % 2 != 0) { fail .InvalidConfig }
+        let code = frame.iosurface.fourcc_for(config.format, config.color.range) catch { _ => fail .InvalidConfig }
+        for bundle in config.excluded_app_ids {
+            if bundle.is_empty() || bundle.contains("\n") { fail .InvalidConfig }
+        }
+        let excluded = std.text.join(config.excluded_app_ids, "\n")
+        let handle = 0u64
+        checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
+            config.rate.den().to_u32(), code, config.max_inflight, config.epoch,
+            if config.kind is .Window { 1 } else { 0 }, if config.exclude_self { 1 } else { 0 },
+            if config.show_cursor { 1 } else { 0 }, excluded, mut handle))?
+        state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
+        capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
+        let id = key(s, issuer)?
+        let .Some(video) = state.with { mut streams => streams.lookup(id) } else { fail .InvalidSource }
+        let raw = RawSample {}
+        match Sys.poll(id, mut raw) {
+            0 => .None,
+            1 => .Some(.Video(frame.SurfaceDesc { width: raw.width, height: raw.height,
+                format: video.format, color: video.color, token: frame.Token.from_bits(raw.token),
+                pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 } })),
+            2 => .Some(.Disconnected("Screen capture stopped")),
+            _ => fail .InvalidSource,
+        }
+    }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } {
+        let rc = Sys.release(key(s, issuer)?, token.bits())
+        if rc == -2 { fail .InvalidToken }
+        checked(rc)?
+    }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } {
+        let raw = RawHealth {}
+        checked(Sys.health(key(s, issuer)?, mut raw))?
+        capture.Health { state: if raw.offline != 0 { .Offline } else { .Healthy },
+            captured_frames: raw.captured, dropped_frames: raw.dropped, last_frame_tick: raw.last, stale_ms: raw.stale }
+    }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
+        checked(Sys.set_epoch(key(s, issuer)?, epoch))?
+    }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
+        checked(Sys.set_paused(key(s, issuer)?, if paused { 1 } else { 0 }))?
+    }
+    fn close(move s: capture.Source) {
+        match s.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let id = (gen.to_u64() << 32) | slot.to_u64()
+                let _ = state.with { mut streams => streams.remove(id) }
+                Sys.close(id)
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+@target(os: "macos")
+test "sck discovery is passive and rejects invalid capture handles" {
+    provide { Sys, Live } {
+        let granted = permission_status()
+        assert granted == (Sys.permission_status() != 0)
+        for device in capture.Capture.list_devices()? {
+            assert device.kind is .Display | .Window
+            assert !device.id.is_empty() && !device.name.is_empty() && device.rate.num() > 0
+        }
+        let other = capture.Source.mint(capture.Source.Issuer.next(), 0, 1)
+        let result = try capture.Capture.poll(mut other)
+        other.abandon()
+        assert result is .Err(.InvalidSource)
+        let cfg = capture.Config { device_id: "missing", kind: .Display, width: 640, height: 360,
+            rate: mediatime.Rate.new(30, 1)?, format: .Nv12, color: frame.ColorInfo.bt709(), max_inflight: 0 }
+        let refused = try capture.Capture.open(cfg)
+        match move refused {
+            .Err(e) => assert e is .InvalidConfig,
+            .Ok(s) => { capture.Capture.close(move s); assert false },
+        }
+    }
+}

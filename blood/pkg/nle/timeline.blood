@@ -1,0 +1,382 @@
+/// An edit uses one rational picture rate and absolute media ticks.
+/// Track order is bottom to top within each kind; clips are chronological.
+namespace nle
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidRate, InvalidSize, InvalidAudio, InvalidTime, InvalidPath, InvalidText,
+                 Empty, Overlap, ConflictingMedia, TooManyTracks, Overflow }
+
+@derive(std.Eq, Copy)
+pub enum Kind { Video, Audio }
+@derive(Copy)
+pub enum Target { Premiere, Resolve }
+@derive(Copy)
+pub enum FcpxmlVersion { V1_10, V1_11 }
+@derive(Copy)
+pub enum XmemlVersion { V4, V5 }
+
+/// OTIO has no standard selector for a stream within a file. Callers can
+/// choose the metadata namespace their importer associates with audio_track.
+pub struct Options {
+    pub fcpxml_version: FcpxmlVersion, pub xmeml_version: XmemlVersion, pub audio_metadata_key: str,
+}
+
+pub fn Options.default() -> Options {
+    Options { fcpxml_version: .V1_10, xmeml_version: .V5, audio_metadata_key: "nle" }
+}
+
+pub struct Timeline {
+    pub name: str, pub rate: mediatime.Rate, pub width: u32, pub height: u32, pub audio_rate: u32,
+    pub tracks: Vec<Track>, pub markers: Vec<Marker>, pub drop_frame: bool,
+}
+
+pub struct Track {
+    pub id: str, pub name: str, pub kind: Kind, pub enabled: bool, pub clips: Vec<Clip>,
+}
+
+/// Paths are absolute. Audio stream indices are zero-based. On video,
+/// has_audio adds a linked lane unless that stream is edited explicitly.
+pub struct Clip {
+    pub id: str, pub name: str, pub path: str,
+    pub start_tick: i64, pub duration_ticks: i64, pub source_in_tick: i64,
+    pub width: u32, pub height: u32, pub channels: u32, pub sample_rate: u32,
+    pub has_audio: bool, pub audio_track_index: u32,
+}
+
+pub struct Marker { pub name: str, pub note: str, pub tick: i64, pub duration_ticks: i64 }
+
+@derive(Copy)
+priv struct Cut {
+    priv index: u64, priv media: u64, priv start: i64, priv end: i64, priv source: i64, priv stream: u64,
+}
+
+priv struct Lane { priv track: u64, priv kind: Kind, priv cuts: Vec<Cut> }
+@derive(std.Eq, Copy)
+priv struct Stream { priv channels: u32, priv hz: u32 }
+priv struct Media {
+    priv name: str, priv path: str, priv width: u32, priv height: u32, priv end: i64,
+    priv streams: Vec<Stream>, priv independent: bool,
+}
+priv struct Layout {
+    priv lanes: Vec<Lane>, priv media: Vec<Media>, priv marks: Vec<(i64, i64)>, priv end: i64,
+}
+
+priv fn validate_text(s: str) fails { Error } {
+    for c in s.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { fail .InvalidText }
+    }
+}
+
+priv fn validate_path(s: str) fails { Error } {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail .InvalidPath }
+    }
+    let drive = s.len() >= 3 && s.byte(1) == ':' && (s.byte(2) == '/' || s.byte(2) == '\\') &&
+                ((s.byte(0) >= 'A' && s.byte(0) <= 'Z') || (s.byte(0) >= 'a' && s.byte(0) <= 'z'))
+    if !drive && !s.starts_with("/") { fail .InvalidPath }
+    let path = std.text.replace(s, "\\", "/")
+    if path.starts_with("//") || path.contains("/../") || path.ends_with("/..") || path.ends_with("/") {
+        fail .InvalidPath
+    }
+}
+
+priv fn url_path(s: str) -> str {
+    let path = if s.starts_with("/") { s.clone() } else { "/${std.text.replace(s, "\\", "/")}" }
+    let escaped = ""
+    std.enc.push_percent(mut escaped, path, .Component)
+    std.text.replace(escaped, "%2F", "/")
+}
+
+priv fn xml(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        match c {
+            38 => out.push("&amp;"), 60 => out.push("&lt;"), 62 => out.push("&gt;"),
+            34 => out.push("&quot;"), 39 => out.push("&apos;"),
+            9 => out.push("&#9;"), 10 => out.push("&#10;"), 13 => out.push("&#13;"),
+            _ => std.text.push_char(mut out, c),
+        }
+    }
+    out
+}
+
+priv fn tc(t: Timeline) -> str { if t.drop_frame { "DF" } else { "NDF" } }
+
+/// Round absolute boundaries once. Adjacent edits share a boundary even
+/// when a frame is a fractional number of source samples.
+priv fn boundary(rate: mediatime.Rate, tick: i64) -> i64 fails { Error } {
+    if tick < 0 { fail .InvalidTime }
+    let scale = mediatime.TICKS_PER_SEC * rate.den()
+    let v = mediatime.rescale(tick, rate.num(), scale, .HalfUp, 0) catch { _ => fail .Overflow }
+    if v > 9_007_199_254_740_991 || v.to_u64() > std.i64.MAX.to_u64() / rate.den() { fail .Overflow }
+    v
+}
+
+priv fn plus(a: i64, b: i64) -> i64 fails { Error } {
+    if a < 0 || b < 0 { fail .InvalidTime }
+    a.checked_add(b) catch { _ => fail .Overflow }
+}
+
+priv fn register_media(mut media: Vec<Media>, mut ids: std.BTreeMap<str, u64>, c: Clip,
+                       kind: Kind, end: i64) -> u64 fails { Error } {
+    if (c.width == 0) != (c.height == 0) || (kind is .Video && c.width == 0) { fail .InvalidSize }
+    let idx = ids.get_cloned(c.path) ?? media.len()
+    if idx == media.len() {
+        ids.insert(c.path.clone(), idx)
+        media.push(Media { name: c.name.clone(), path: c.path.clone(), width: c.width,
+                           height: c.height, end, streams: [], independent: false })
+    }
+    if c.width > 0 {
+        if media[idx].width != 0 && (media[idx].width != c.width || media[idx].height != c.height) {
+            fail .ConflictingMedia
+        }
+        media[idx].width = c.width
+        media[idx].height = c.height
+    }
+    if media[idx].end < end { media[idx].end = end }
+    if kind is .Audio || c.has_audio {
+        if c.channels == 0 || c.channels > 64 || c.sample_rate == 0 || c.audio_track_index >= 64 {
+            fail .InvalidAudio
+        }
+        let k = c.audio_track_index.to_u64()
+        while media[idx].streams.len() <= k { media[idx].streams.push(Stream { channels: 0, hz: 0 }) }
+        let stream = Stream { channels: c.channels, hz: c.sample_rate }
+        let old = media[idx].streams[k]
+        if old.channels != 0 && old != stream { fail .ConflictingMedia }
+        media[idx].streams[k] = stream
+    }
+    idx
+}
+
+priv fn cut_at(lane: Lane, start: i64) -> Option<u64> {
+    let low = 0u64
+    let high = lane.cuts.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if lane.cuts[mid].start < start { low = mid + 1 } else { high = mid }
+    }
+    if low < lane.cuts.len() && lane.cuts[low].start == start { .Some(low) } else { .None }
+}
+
+priv fn linked(a: Cut, b: Cut) -> bool {
+    a.media == b.media && a.start == b.start && a.end == b.end && a.source == b.source
+}
+
+priv fn explicit_audio(lanes: Vec<Lane>, cut: Cut) -> bool {
+    for lane in lanes {
+        if lane.kind is .Audio {
+            if cut_at(lane, cut.start) is .Some(j) {
+                let b = lane.cuts[j]
+                if linked(cut, b) && b.stream == cut.stream { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve numbers channels across a file, including unselected streams.
+/// For a sparse selection, infer missing earlier layouts from the nearest
+/// declared stream to their right.
+priv fn prepare_audio(mut l: Layout) fails { Error } {
+    for i in 0..l.media.len() {
+        let j = l.media[i].streams.len()
+        while j > 1 {
+            j -= 1
+            if l.media[i].streams[j - 1].channels == 0 {
+                let layout = l.media[i].streams[j]
+                l.media[i].streams[j - 1] = layout
+            }
+        }
+    }
+    let cuts: Vec<Cut> = []
+    for lane in l.lanes {
+        if lane.kind is .Audio { for c in lane.cuts { cuts.push(c) } }
+    }
+    cuts.sort_by { a, b =>
+        if a.media < b.media || (a.media == b.media && a.start < b.start) { .Less }
+        else if a.media == b.media && a.start == b.start { .Equal }
+        else { .Greater }
+    }
+    let ends = Vec.filled(64, 0i64)
+    let previous: Option<Cut> = .None
+    for c in cuts {
+        if previous is .Some(p) {
+            if p.media != c.media { ends = Vec.filled(64, 0i64) }
+            else if c.start < p.end && !linked(c, p) { l.media[c.media].independent = true }
+        }
+        if c.start < ends[c.stream] { fail .Overlap }
+        ends[c.stream] = c.end
+        previous = .Some(c)
+    }
+}
+
+priv fn layout(t: Timeline) -> Layout fails { Error } {
+    if t.width == 0 || t.height == 0 { fail .InvalidSize }
+    let n = t.rate.num()
+    let d = t.rate.den()
+    if t.audio_rate == 0 || n == 0 || d == 0 || d > std.u64.MAX / mediatime.TICKS_PER_SEC ||
+       (t.drop_frame && (d != 1001 || (n != 30000 && n != 60000))) { fail .InvalidRate }
+    validate_text(t.name)?
+    let l = Layout { lanes: [], media: [], marks: [], end: 0 }
+    let ids = std.BTreeMap.new<str, u64>()
+    for kind in [Kind.Video, Kind.Audio] {
+        for i in 0..t.tracks.len() {
+            let track = t.tracks[i]
+            if track.kind != kind { continue }
+            validate_text(track.name)?
+            let lane = Lane { track: i, kind, cuts: [] }
+            let cursor = 0i64
+            for j in 0..track.clips.len() {
+                let c = track.clips[j]
+                validate_text(c.name)?
+                validate_path(c.path)?
+                if c.start_tick < cursor { fail .Overlap }
+                cursor = plus(c.start_tick, c.duration_ticks)?
+                let start = boundary(t.rate, c.start_tick)?
+                let end = boundary(t.rate, cursor)?
+                if end <= start { fail .InvalidTime }
+                let source = boundary(t.rate, c.source_in_tick)?
+                let _ = plus(c.source_in_tick, c.duration_ticks)?
+                let last = plus(source, end - start)?
+                if last > 9_007_199_254_740_991 || last.to_u64() > std.i64.MAX.to_u64() / d { fail .Overflow }
+                let media = register_media(mut l.media, mut ids, c, kind, last)?
+                lane.cuts.push(Cut { index: j, media, start, end, source, stream: c.audio_track_index.to_u64() })
+                l.end = std.num.max(l.end, end)
+            }
+            if !lane.cuts.is_empty() { l.lanes.push(move lane) }
+        }
+    }
+    if l.end == 0 { fail .Empty }
+    let count = l.lanes.len()
+    for i in 0..count {
+        if l.lanes[i].kind is .Audio { break }
+        let track = l.lanes[i].track
+        let audio = Lane { track, kind: .Audio, cuts: [] }
+        for cut in l.lanes[i].cuts {
+            if t.tracks[track].clips[cut.index].has_audio && !explicit_audio(l.lanes, cut) {
+                audio.cuts.push(cut)
+            }
+        }
+        if !audio.cuts.is_empty() { l.lanes.push(move audio) }
+    }
+    prepare_audio(mut l)?
+    for m in t.markers {
+        validate_text(m.name)?
+        validate_text(m.note)?
+        let start = boundary(t.rate, m.tick)?
+        let end = boundary(t.rate, plus(m.tick, m.duration_ticks)?)?
+        if start >= l.end || end > l.end { fail .InvalidTime }
+        l.marks.push((start, end))
+    }
+    l
+}
+
+priv fn example(rate: mediatime.Rate, drop_frame: bool) -> Timeline fails { Error } {
+    let step = mediatime.slot_tick(0, 1, rate) catch { _ => fail .InvalidRate }
+    if step <= 0 || step > std.i64.MAX / 105 { fail .InvalidRate }
+    let special = "A & < > \" ' café 東京 # ? %"
+    let tracks: Vec<Track> = []
+    for i in 0u32..5 {
+        let kind: Kind = if i < 3 { .Video } else { .Audio }
+        let file = if i == 3 { 2u32 } else { i }
+        let w = if i < 2 { 1280u32 } else if i == 2 { 1920u32 } else { 0u32 }
+        let h = if i < 2 { 720u32 } else if i == 2 { 1080u32 } else { 0u32 }
+        let clips: Vec<Clip> = []
+        for j in 0u64..2 {
+            let start = if j == 0 { 0i64 } else { 75i64 }
+            let duration = if j == 0 { 60i64 } else { 30i64 }
+            clips.push(Clip { id: "clip-$i-$j", name: "$special $i.$j", path: "/Media/$special-$file.mov",
+                start_tick: start * step, duration_ticks: duration * step, source_in_tick: (start + 5) * step,
+                width: w, height: h, channels: if i == 3 { 1 } else { 2 }, sample_rate: 48000,
+                has_audio: i >= 2, audio_track_index: if i == 3 { 1 } else { 0 } })
+        }
+        tracks.push(Track { id: "id-$i", name: "Track $i", kind, enabled: i >= 2, clips: move clips })
+    }
+    Timeline { name: move special, rate, width: 1920, height: 1080, audio_rate: 48000, tracks: move tracks,
+               markers: [Marker { name: "cut & roll", note: "line\n\"two\"\\three", tick: step * 80,
+                                   duration_ticks: step * 2 }], drop_frame }
+}
+
+test "integer and fractional boundaries, drop labels, pause gaps and escaped markers" {
+    let opts = Options.default()
+    let rates: Vec<(u64, u64, bool, u64)> = [(60, 1, false, 60), (60000, 1001, true, 60),
+        (30000, 1001, true, 30), (24000, 1001, false, 24), (30, 1, false, 30)]
+    for (n, d, drop, base) in rates {
+        let t = example(mediatime.Rate.new(n, d)?, drop)?
+        let f = export_fcpxml(t, opts)?
+        assert f.contains("frameDuration=\"$d/${n}s\"") && f.contains("enabled=\"0\"")
+        assert f.contains("file:///Media/A%20%26%20%3C%20%3E%20%22%20%27%20caf%C3%A9")
+        assert f.contains("%23%20%3F%20%25-") && f.contains("<marker start=\"${seconds(t.rate, 5)}\"")
+        assert f.contains("<gap offset=\"${seconds(t.rate, 60)}\" start=\"0s\" duration=\"${seconds(t.rate, 15)}\"")
+        let p = export_xmeml(t, .Premiere, opts)?
+        let r = export_xmeml(t, .Resolve, opts)?
+        assert p.contains("<timebase>$base</timebase><ntsc>${flag(d == 1001)}</ntsc>")
+        assert p.contains("<duration>105</duration>") && p.contains("<in>80</in><out>110</out>")
+        assert r.contains("<displayformat>${tc(t)}</displayformat>") && r.contains("<trackindex>3</trackindex>")
+        assert p.contains("Basic Motion") && !r.contains("Basic Motion")
+        assert r.contains("Audio Pan") && !p.contains("Audio Pan")
+        assert p.contains("<enabled>FALSE</enabled>") && p.contains("<linkclipref>")
+        for text in [move f, move p, move r] { assert text.contains("A &amp; &lt; &gt; &quot; &apos; café") }
+        let o = export_otio(t, opts)?
+        assert o.contains("\"Clip.1\"") && o.contains("\"Gap.1\"") && o.contains("\"Marker.2\"")
+        assert o.contains("\"value\":15") && o.contains("\"audio_track\":1") && o.contains("line\\n\\\"two\\\"\\\\three")
+        assert o.contains("\"enabled\":false") && o.contains("\"target_url\":\"/Media/")
+    }
+}
+
+test "version options, linked stream deduplication, drive paths and frame rounding" {
+    let rate = mediatime.Rate.new(60000, 1001)?
+    let t = example(rate, true)?
+    let opts = Options { fcpxml_version: .V1_11, xmeml_version: .V4, audio_metadata_key: "editor" }
+    for j in 0u64..2 {
+        t.tracks[3].clips[j].audio_track_index = 0
+        t.tracks[3].clips[j].channels = 2
+    }
+    assert layout(t)?.lanes.len() == 5
+    assert export_fcpxml(t, opts)?.contains("<fcpxml version=\"1.11\">")
+    assert export_xmeml(t, .Resolve, opts)?.contains("<xmeml version=\"4\">")
+    assert export_otio(t, opts)?.contains("\"editor\":{")
+    assert url_path("D:\\Media\\100% #.mov") == "/D%3A/Media/100%25%20%23.mov"
+    let tick = mediatime.slot_tick(0, 15_536_463, rate)?
+    assert boundary(rate, tick - 1)? == 15_536_463 && boundary(rate, tick + 1)? == 15_536_463
+}
+
+test "invalid edits return typed errors before serialization" {
+    let opts = Options.default()
+    let t = example(mediatime.Rate.new(30, 1)?, false)?
+    for path in ["/bad\u{0}path", "/bad\npath", "/bad\u{7f}", "/../x", "relative.mov", ""] {
+        t.tracks[0].clips[0].path = path.clone()
+        assert (try export_fcpxml(t, opts)).is_err() && (try export_otio(t, opts)).is_err()
+        assert (try export_xmeml(t, .Premiere, opts)).is_err()
+    }
+    t.tracks[0].clips[0].path = "/good.mov"
+    t.tracks[0].clips[0].duration_ticks = -1
+    assert (try layout(t)).is_err()
+    t.tracks[0].clips[0].duration_ticks = std.i64.MAX
+    assert (try layout(t)).is_err()
+    t.tracks[0].clips[0].duration_ticks = mediatime.TICKS_PER_SEC.to_i64()
+    t.width = 0
+    assert (try layout(t)).is_err()
+    t.width = 1920
+    t.audio_rate = 0
+    assert (try layout(t)).is_err()
+    t.audio_rate = 48000
+    t.rate = mediatime.Rate.new(1, std.u64.MAX)?
+    assert (try layout(t)).is_err() && (try mediatime.Rate.new(0, 1)).is_err()
+}
+
+test "staggered stream edits have independent channel selections; duplicate sound is rejected" {
+    let t = example(mediatime.Rate.new(60, 1)?, false)?
+    let opts = Options.default()
+    t.tracks[3].clips[0].start_tick = mediatime.TICKS_PER_SEC.to_i64() / 60
+    let f = export_fcpxml(t, opts)?
+    assert f.contains("ref=\"a2-s1\"") && f.contains("srcCh=\"3\" enabled=\"1\"")
+    assert f.contains("srcCh=\"1, 2\" enabled=\"0\"") && !f.contains("id=\"r2\"")
+    t.tracks[3].clips[0].audio_track_index = 0
+    t.tracks[3].clips[0].channels = 2
+    assert (try layout(t)).is_err()
+    t.tracks[3].clips[0].path = "/stereo.wav"
+    t.tracks[3].clips[0].audio_track_index = 2
+    let l = layout(t)?
+    assert l.media[3].streams[0].channels == 2 && l.media[3].streams[1].hz == 48000
+}

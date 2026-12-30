@@ -1,0 +1,157 @@
+namespace isocast.obs
+
+priv struct Profile {
+    priv width: u64, priv height: u64, priv fps: u64,
+    priv output_x: u64 = 0,
+    priv output_y: u64 = 0,
+    priv sample_rate: u64 = 48000,
+    priv container: str = "mov",
+    priv video: u64 = 0,
+    priv audio: u64 = 0,
+}
+
+priv fn profile(root: std.json.DocNode, options: Options) -> Profile fails { Error } {
+    let p = Profile {
+        width: std.num.clamp(options.default_width.to_u64(), 1, 16384),
+        height: std.num.clamp(options.default_height.to_u64(), 1, 16384),
+        fps: std.num.clamp(options.default_fps.to_u64(), 1, 240),
+    }
+    if options.basic_ini is .Some(bytes) {
+        if bytes.len() > 1048576 { fail .SizeLimit }
+        let .Ok(ini) = try std.text.from_utf8_slice(bytes) else { fail .InvalidProfile }
+        let num = 0u64
+        let den = 0u64
+        let fps_int = 0u64
+        let mode = ""
+        let section = ""
+        for raw in ini.lines() {
+            let line = raw.trim()
+            if line.starts_with("[") {
+                section = std.text.ascii_lower_str(line)
+                continue
+            }
+            let .Ok(pair) = try line.split_once("=") else { continue }
+            let value = pair.after.trim()
+            let key = std.text.ascii_lower_str(pair.before.trim())
+            let v = std.num.parse_u64(value) ?? 0
+            if section == "[video]" || section.is_empty() {
+                match key {
+                    "basecx" if v > 0 && v <= 16384 => p.width = v,
+                    "basecy" if v > 0 && v <= 16384 => p.height = v,
+                    "outputcx" if v > 0 && v <= 16384 => p.output_x = v,
+                    "outputcy" if v > 0 && v <= 16384 => p.output_y = v,
+                    "fpstype" => mode = value.clone(),
+                    "fpsint" if v > 0 && v <= 240 => fps_int = v,
+                    "fpsnum" => num = v,
+                    "fpsden" => den = v,
+                    "fpscommon" => {
+                        let f = std.num.parse_f64(value) ?? 0.0
+                        if f >= 1.0 && f <= 240.0 { p.fps = f.round().to_u64() }
+                    },
+                    _ => {},
+                }
+            }
+            if key == "samplerate" && v >= 8000 && v <= 192000 { p.sample_rate = v }
+            if section == "[simpleoutput]" || section == "[advout]" || section == "[output]" || section.is_empty() {
+                match key {
+                    "recformat2" => {
+                        let format = std.text.ascii_lower_str(value)
+                        if format.ends_with("mp4") { p.container = "mp4" }
+                        if format.ends_with("mov") { p.container = "mov" }
+                        if format == "mkv" { p.container = "mkv" }
+                    },
+                    "vbitrate" if v > 0 => p.video = std.num.clamp(v, 200, 50000),
+                    "abitrate" if v > 0 && v <= 1024 => p.audio = v,
+                    _ => {},
+                }
+            }
+        }
+        if (mode == "1" || mode.is_empty()) && fps_int > 0 { p.fps = fps_int }
+        if (mode == "2" || mode.is_empty()) && num > 0 && den > 0 {
+            let rate = (num.to_f64() / den.to_f64()).round()
+            if rate >= 1.0 && rate <= 240.0 { p.fps = rate.to_u64() }
+        }
+    }
+    if root.get("resolution") is .Some(size) {
+        p.width = dimension(size, "x", p.width)
+        p.height = dimension(size, "y", p.height)
+    }
+    p
+}
+
+// Keep the origin and a known application path only. Drop userinfo, custom
+// path tokens, query and fragment even when no separate key was provided.
+priv fn endpoint(raw: str, stream: bool) -> str {
+    let .Ok(parts) = try raw.split_once("://") else { return "" }
+    let scheme = std.text.ascii_lower_str(parts.before)
+    if stream && scheme != "rtmp" && scheme != "rtmps" { return "" }
+    if !stream && scheme != "http" && scheme != "https" { return "" }
+    let rest = parts.after
+    let end = std.num.min(rest.find("?") ?? rest.len(), rest.find("#") ?? rest.len())
+    let slash = std.num.min(rest.find("/") ?? end, end)
+    let auth = rest[0..slash].clone()
+    let host = if (try auth.rsplit_once("@")) is .Ok(split) { split.after.clone() } else { auth.clone() }
+    if host.is_empty() { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' && c != ':' && c != '[' && c != ']' { return "" }
+    }
+    let path = rest[slash..end].clone()
+    if !stream { return "$scheme://$host$path" }
+    for prefix in ["/app", "/live", "/live2", "/rtmp"] {
+        if path == prefix || path.starts_with("$prefix/") { return "$scheme://$host$prefix" }
+    }
+    "$scheme://$host"
+}
+
+priv fn write_profile(mut w: std.json.Writer, p: Profile, options: Options) -> str fails { Error } {
+    w.key("canvas")
+    w.begin_object()
+    w.field_u64("width", p.width)
+    w.field_u64("height", p.height)
+    w.field_u64("fps", p.fps)
+    w.end_object()
+    w.key("audio")
+    w.begin_object()
+    w.field_u64("sample_rate", p.sample_rate)
+    w.end_object()
+    w.key("recording")
+    w.begin_object()
+    w.field_str("container", p.container)
+    w.key("program")
+    w.begin_object()
+    if p.output_x > 0 && p.output_y > 0 {
+        w.field_u64("width", p.output_x)
+        w.field_u64("height", p.output_y)
+    }
+    w.end_object()
+    w.end_object()
+    w.key("stream")
+    w.begin_object()
+    if p.video > 0 { w.field_u64("video_bitrate_kbps", p.video) }
+    if p.audio > 0 { w.field_u64("audio_bitrate_kbps", p.audio) }
+    let key = ""
+    if options.service_json is .Some(bytes) {
+        if bytes.len() > 1048576 { fail .SizeLimit }
+        let .Ok(doc) = try std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 16 }) else { fail .InvalidService }
+        let s = doc.root().get("settings") ?? doc.root()
+        if !s.is_object() { fail .InvalidService }
+        let server = endpoint(text(s, "server"), true)
+        let service = std.text.ascii_lower_str(text(s, "service"))
+        let preset = match service {
+            "twitch" | "youtube" | "kick" | "facebook" => service.clone(),
+            _ if service.starts_with("youtube ") => "youtube",
+            _ => "custom",
+        }
+        w.field_str("service", preset)
+        if !server.is_empty() { w.field_str("server", server) }
+        if s.get("key") is .Some(k) {
+            let .Some(secret) = k.as_str() else { fail .InvalidService }
+            if secret.len() > 4096 { fail .SizeLimit }
+            key = secret.trim()
+            std.text.zeroize(mut secret)
+        }
+    }
+    w.end_object()
+    key
+}

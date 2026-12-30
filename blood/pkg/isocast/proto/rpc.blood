@@ -1,0 +1,204 @@
+namespace isocast.proto
+
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const FAILED: i64 = -32000
+pub const WRONG_STATE: i64 = -32001
+pub const NOT_PERMITTED: i64 = -32002
+pub const UNSUPPORTED: i64 = -32003
+
+@derive(std.Json, Show)
+pub struct RpcError { pub code: i64, pub message: str }
+
+pub fn invalid(message: str) -> RpcError { RpcError { code: INVALID_PARAMS, message: message.clone() } }
+pub fn denied(message: str) -> RpcError { RpcError { code: NOT_PERMITTED, message: message.clone() } }
+pub fn conflict(expected: u64, current: u64) -> RpcError {
+    RpcError { code: WRONG_STATE, message: "the live setup is at revision $current, not $expected; plan the change again" }
+}
+
+pub struct Request {
+    pub id: std.json.Value = .Null, pub method: str, pub params: std.json.Value = .Null,
+    pub by: str = "", pub notification: bool = false, pub client_id: u64 = 0,
+}
+
+pub fn get(v: std.json.Value, field: str) -> std.json.Value { v.get(field) ?? .Null }
+pub fn text(v: std.json.Value, field: str, fallback: str) -> str { get(v, field).as_str() ?? fallback.clone() }
+pub fn flag(v: std.json.Value, field: str, fallback: bool) -> bool { get(v, field).as_bool() ?? fallback }
+pub fn number(v: std.json.Value, field: str, fallback: u64) -> u64 { get(v, field).as_u64() ?? fallback }
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items: xs } {
+        for i in 0..xs.len() { out.push(xs.get(i).clone()) }
+    }
+    out
+}
+pub fn strings(v: std.json.Value) -> Vec<str> {
+    [s.as_str() ?? "" for s in items(v) if s.is_str()]
+}
+pub fn array(xs: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in xs { out.push(x.clone()) }
+    .List { items: out }
+}
+pub fn string(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn object(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for (k, v) in pairs { out.push(k, v) }
+    out.finish()
+}
+
+/// The DOM keeps original number tokens and decoded member names. Bound each
+/// scan before checking for collisions, including escaped names in nested objects.
+priv fn inspect(v: std.json.Value) fails { RpcError } {
+    if v is .Object { keys, values } {
+        if keys.len() > 256 { fail invalid("object: at most 256 fields") }
+        for i in 0..keys.len() {
+            for j in 0..i {
+                if keys.get(i) == keys.get(j) {
+                    fail RpcError { code: INVALID_REQUEST, message: "duplicate JSON key: supply each field exactly once" }
+                }
+            }
+            inspect(values.get(i))?
+        }
+    } else if v is .List { items: xs } {
+        if xs.len() > 4096 { fail invalid("array: at most 4096 elements") }
+        for i in 0..xs.len() { inspect(xs.get(i))? }
+    }
+}
+
+pub fn parse_json(src: str) -> std.json.Value fails { RpcError } {
+    if src.len() > 4194304 { fail invalid("request: maximum size 4 MiB") }
+    let v = try { std.json.decode_value_bytes(src, 48)? } catch {
+        std.json.Bad { at, .. } => fail RpcError { code: PARSE_ERROR, message: "malformed JSON at byte $at" }
+    }
+    inspect(v)?
+    v
+}
+
+pub fn parse_request(src: str) -> Request fails { RpcError } {
+    let v = parse_json(src)?
+    if !v.is_object() || text(v, "jsonrpc", "") != "2.0" {
+        fail RpcError { code: INVALID_REQUEST, message: "jsonrpc: expected an object with jsonrpc = 2.0" }
+    }
+    let id = get(v, "id")
+    if !id.is_null() && !id.is_str() && id.as_i64().is_none() && id.as_u64().is_none() {
+        fail RpcError { code: INVALID_REQUEST, message: "id: expected an integer, string or null" }
+    }
+    let method = text(v, "method", "")
+    if method.is_empty() { fail RpcError { code: INVALID_REQUEST, message: "method: expected a non-empty string" } }
+    let params = get(v, "params")
+    if !params.is_null() && !params.is_object() { fail invalid("params: expected a named parameter object") }
+    let by = get(v, "by")
+    if !by.is_null() && !by.is_str() { fail invalid("by: expected a client label string") }
+    Request { id, method, params, by: text(v, "by", "").trim(), notification: v.get_view("id").is_none() }
+}
+
+pub fn request_json(req: Request) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", string("2.0"))
+    if !req.notification { o.push("id", req.id) }
+    o.push("method", string(req.method))
+    if !req.params.is_null() { o.push("params", req.params) }
+    if !req.by.is_empty() { o.push("by", string(req.by)) }
+    o.finish().encode()
+}
+
+pub fn success(id: std.json.Value, result: std.json.Value) -> str {
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result.clone())]).encode()
+}
+pub fn failure(id: std.json.Value, error: RpcError) -> str {
+    let detail = object([("code", std.json.Value.from_i64(error.code)), ("message", string(error.message))])
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("error", detail)]).encode()
+}
+
+@derive(Copy, Eq)
+pub enum Method {
+    Hello, Status, Devices, Get, Plan, Apply, Start, Stop, RequestStop, Pause, Resume, Split, Marker, SwitchScene, Preview, Take, Cover, Engine, StreamStart, StreamStop, StreamKeySet, StreamKeyClear, ShowGet, ShowList, Doctor, DebugSet, DebugStatus, Shutdown, ShutdownIfIdle, Watch
+}
+
+pub const METHODS: str = "hello, status, devices, get, plan, apply, start, stop, request_stop, pause, resume, split, marker, switch_scene, preview, take, cover, engine, stream_start, stream_stop, stream_key_set, stream_key_clear, show_get, show_list, doctor, debug_set, debug_status, shutdown, shutdown_if_idle, watch"
+
+pub fn parse_method(name: str) -> Result<Method, RpcError> {
+    match name {
+        "hello" => .Ok(.Hello),
+        "status" => .Ok(.Status),
+        "devices" => .Ok(.Devices),
+        "get" => .Ok(.Get),
+        "plan" => .Ok(.Plan),
+        "apply" => .Ok(.Apply),
+        "start" => .Ok(.Start),
+        "stop" => .Ok(.Stop),
+        "request_stop" => .Ok(.RequestStop),
+        "pause" => .Ok(.Pause),
+        "resume" => .Ok(.Resume),
+        "split" => .Ok(.Split),
+        "marker" => .Ok(.Marker),
+        "switch_scene" => .Ok(.SwitchScene),
+        "preview" => .Ok(.Preview),
+        "take" => .Ok(.Take),
+        "cover" => .Ok(.Cover),
+        "engine" => .Ok(.Engine),
+        "stream_start" => .Ok(.StreamStart),
+        "stream_stop" => .Ok(.StreamStop),
+        "stream_key_set" => .Ok(.StreamKeySet),
+        "stream_key_clear" => .Ok(.StreamKeyClear),
+        "show_get" => .Ok(.ShowGet),
+        "show_list" => .Ok(.ShowList),
+        "doctor" => .Ok(.Doctor),
+        "debug_set" => .Ok(.DebugSet),
+        "debug_status" => .Ok(.DebugStatus),
+        "shutdown" => .Ok(.Shutdown),
+        "shutdown_if_idle" => .Ok(.ShutdownIfIdle),
+        "watch" => .Ok(.Watch),
+        _ => .Err(RpcError { code: METHOD_NOT_FOUND, message: "method: expected one of $METHODS" }),
+    }
+}
+
+test "wire JSON-RPC refuses duplicates, malformed JSON, invalid ids and unknown methods" {
+    for raw in ["{", "[]", "{\"jsonrpc\":\"2.0\",\"method\":\"get\",\"id\":true}",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"get\",\"id\":1.0}",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"apply\",\"params\":{\"a\":1,\"\\u0061\":2}}"] {
+        assert (try parse_request(raw)) is .Err(_)
+    }
+    let req = parse_request("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"nope\",\"by\":\" mcp:test \"}")?
+    assert req.by == "mcp:test"
+    assert parse_request(request_json(req))?.id == req.id
+    assert parse_method(req.method) is .Err(RpcError { code: -32601, .. })
+}
+
+/// Check the named argument surface before dispatch. Unknown argument names
+/// may be pasted credentials, so name the method and list its accepted fields.
+pub fn check_params(method: Method, v: std.json.Value) fails { RpcError } {
+    if v.is_null() { return }
+    let .Object { keys, values } = v else { fail invalid("params: expected an object") }
+    let fields: Vec<str> = match method {
+        .Get => ["canvas", "resolved"], .Plan => ["setup", "patch"],
+        .Apply => ["setup", "patch", "revision", "by", "live", "message"],
+        .Watch => ["kinds", "except"], .Start => ["folder", "seconds", "setup"],
+        .Stop | .RequestStop => ["session"], .Marker => ["label", "back_seconds"],
+        .SwitchScene => ["canvas", "scene", "transition"], .Preview => ["canvas", "scene"],
+        .Take => ["canvas", "transition"], .Cover => ["on", "reason"], .Engine => ["running"],
+        .Doctor => ["folder", "setup"], .DebugSet => ["enabled", "auto_off_hours"],
+        .StreamStart | .StreamStop => ["canvas", "only"],
+        .StreamKeySet => ["canvas", "destination", "key", "revision", "server", "service"],
+        .StreamKeyClear => ["canvas", "destination", "revision", "server", "service"],
+        .ShowGet => ["show"], .ShowList => ["limit"],
+        .Hello | .Status | .Devices | .Pause | .Resume | .Split | .DebugStatus | .Shutdown | .ShutdownIfIdle => [],
+    }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !fields.contains(k) { fail invalid("params: accepted fields ${std.json.encode(fields)}") }
+        let field = values.get(i)
+        if field.is_null() { continue }
+        match k {
+            "setup" | "patch" | "transition" => if !field.is_object() { fail invalid("params.$k: expected an object") },
+            "seconds" | "back_seconds" => if field.as_f64().is_none() { fail invalid("params.$k: expected a finite number") },
+            "revision" | "limit" | "auto_off_hours" => if field.as_u64().is_none() { fail invalid("params.$k: expected a nonnegative integer") },
+            "live" | "resolved" | "on" | "running" | "enabled" => if !field.is_bool() { fail invalid("params.$k: expected true or false") },
+            "kinds" | "except" | "only" => if !field.is_array() || strings(field).len() != field.len() { fail invalid("params.$k: expected a string array") },
+            _ => if !field.is_str() { fail invalid("params.$k: expected a string") },
+        }
+    }
+}

@@ -1,0 +1,148 @@
+namespace isocast.proto
+
+/// Only the transport constructs authority. An envelope may narrow a local
+/// person's privileges to MCP, but can never promote any other caller.
+pub enum Caller {
+    LocalPerson { by: str }, LocalMcp { client: str },
+    RemotePeer { id: str, name: str }, ObsWebsocket { id: str },
+    Plugin { id: str, scopes: Vec<str> },
+}
+
+pub fn attributed(caller: Caller, by: str) -> Caller {
+    if caller is .LocalPerson { by: actor } && (by == "mcp" || by.starts_with("mcp:") || actor == "mcp" || actor.starts_with("mcp:")) {
+        return .LocalMcp { client: by.clone() }
+    }
+    caller.clone()
+}
+
+pub fn local_only_reason(method: str, params: std.json.Value) -> Option<str> {
+    match method {
+        "shutdown" | "shutdown_if_idle" => .Some("quits the engine for everyone"),
+        "websocket_enable" | "websocket_disable" => .Some("changes password-protected network access"),
+        "plugin_add" | "plugin_remove" | "plugin_set_enabled" => .Some("runs programs on this computer"),
+        "vst3_list" => if flag(params, "rescan", false) { .Some("rescans native plugins") } else { .None },
+        "vst3_open_editor" | "vst3_close_editor" => .Some("changes a window on the engine display"),
+        "debug_set" => .Some("enables developer logs and traces"),
+        "bug_report" => if flag(params, "submit", false) { .Some("publishes the report") } else { .None },
+        "machine_calibrate" | "machine_cancel" => .Some("controls encoder calibration"),
+        "folder_roots_set" => .Some("changes which folders are accessible"),
+        "shared_frames" => .Some("shared GPU surfaces are local; use frames"),
+        "virtual_camera_install" | "virtual_camera_remove" => .Some("changes virtual camera registration"),
+        "request_permissions" | "open_permission_settings" | "screen_pick" => .Some("opens a system prompt"),
+        "take_export_nle" => if flag(params, "replace", false) { .Some("overwrites an existing file") } else { .None },
+        "remote_enable" | "remote_disable" | "remote_pair_begin" | "remote_pair_finish" | "remote_revoke" =>
+            .Some("changes who may control this computer"),
+        _ => .None,
+    }
+}
+
+priv fn person_only(method: str, params: std.json.Value) -> bool {
+    match method {
+        "remote_enable" | "remote_disable" | "remote_pair_begin" | "remote_pair_finish" | "remote_revoke" |
+        "websocket_enable" | "websocket_disable" | "folder_roots_set" | "plugin_add" | "plugin_remove" |
+        "plugin_set_enabled" | "virtual_camera_install" | "virtual_camera_remove" | "debug_set" | "shutdown" => true,
+        "bug_report" => flag(params, "submit", false),
+        "library_import_obs" => flag(params, "stream_key", false),
+        "speed_test" => flag(params, "allow_live", false),
+        "take_export_nle" => flag(params, "replace", false),
+        "vst3_list" => flag(params, "rescan", false),
+        _ => false,
+    }
+}
+
+priv fn has_server(v: std.json.Value) -> bool {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if (keys.get(i) == "server" && !values.get(i).is_null()) || has_server(values.get(i)) { return true }
+        }
+    } else if v is .List { items: xs } {
+        for i in 0..xs.len() { if has_server(xs.get(i)) { return true } }
+    }
+    false
+}
+
+/// A plugin needs an explicit grant even for methods a paired operator may call.
+pub fn authorize(caller: Caller, method: str, params: std.json.Value) -> Result<(), RpcError> {
+    if caller is .LocalPerson { .. } { return .Ok(()) }
+    if caller is .RemotePeer { .. } | .ObsWebsocket { .. } {
+        if local_only_reason(method, params) is .Some(reason) {
+            return .Err(denied("$method: only on the engine computer; $reason"))
+        }
+    }
+    if person_only(method, params) { return .Err(denied("$method: requires a local person in Isocast or the CLI")) }
+    if caller is .LocalMcp { .. } && (method == "hotkeys_input" || method == "unhide_app" ||
+        (method == "cover" && !flag(params, "on", false))) {
+        return .Err(denied("$method: MCP clients cannot do this; use Isocast or the CLI"))
+    }
+    if (method == "speed_test" || method == "optimize" || method == "tune" ||
+        method.starts_with("stream_destination_")) && has_server(params) {
+        return .Err(denied("server: use the configured stream destination; omit the server override"))
+    }
+    if caller is .Plugin { scopes, .. } && !scopes.contains(method) {
+        return .Err(denied("$method: plugin needs a grant for this method"))
+    }
+    .Ok(())
+}
+
+test "authority matrix: person, MCP, peer, websocket and granted plugin" {
+    let person = Caller.LocalPerson { by: "cli" }
+    let mcp = attributed(person, "mcp:tool")
+    let remote = Caller.RemotePeer { id: "1", name: "paired" }
+    let obs = Caller.ObsWebsocket { id: "2" }
+    let methods: Vec<str> = ["remote_enable", "remote_disable", "remote_pair_begin", "remote_pair_finish",
+        "remote_revoke", "websocket_enable", "websocket_disable", "folder_roots_set", "plugin_add",
+        "plugin_remove", "plugin_set_enabled", "virtual_camera_install", "virtual_camera_remove", "debug_set",
+        "shutdown", "hotkeys_input", "unhide_app", "cover", "bug_report", "library_import_obs", "speed_test",
+        "take_export_nle", "vst3_list"]
+    let plugin = Caller.Plugin { id: "3", scopes: methods.clone() }
+    let guard = parse_json("{\"on\":false,\"submit\":true,\"stream_key\":true,\"allow_live\":true,\"replace\":true,\"rescan\":true}")?
+    for method in methods {
+        assert authorize(person, method, guard) is .Ok(_)
+        assert authorize(mcp, method, guard) is .Err(_)
+        let allowed = method == "hotkeys_input" || method == "unhide_app" || method == "cover"
+        for other in [remote.clone(), obs.clone(), plugin.clone()] {
+            assert (authorize(other, method, guard) is .Ok(_)) == allowed
+        }
+    }
+    for method in ["bug_report", "library_import_obs", "speed_test", "take_export_nle", "vst3_list", "cover"] {
+        for caller in [person.clone(), mcp.clone(), remote.clone(), obs.clone(), plugin.clone()] {
+            assert authorize(caller, method, parse_json("{\"on\":true}")?) is .Ok(_)
+        }
+    }
+    for method in ["shutdown_if_idle", "machine_calibrate", "machine_cancel", "vst3_open_editor",
+        "vst3_close_editor", "shared_frames", "request_permissions", "open_permission_settings", "screen_pick"] {
+        assert authorize(remote, method, .Null) is .Err(_)
+        assert authorize(obs, method, .Null) is .Err(_)
+        assert authorize(mcp, method, .Null) is .Ok(_)
+    }
+    for method in ["optimize", "speed_test", "stream_destination_add", "stream_destination_set"] {
+        let params = parse_json("{\"server\":\"private-value\"}")?
+        assert authorize(person, method, params) is .Ok(_)
+        assert authorize(remote, method, params) is .Err(_)
+        assert authorize(mcp, method, params) is .Err(_)
+    }
+}
+
+/// Compare effective targets after merging. Clearing a field or replacing an
+/// entire destination array must not bypass the explicit-server guard.
+pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    if get(before.raw, "developer") != get(after.raw, "developer") {
+        fail denied("developer: change developer settings on the engine computer")
+    }
+    if before.recording.folder != after.recording.folder {
+        fail denied("recording.folder: use the configured recording folder")
+    }
+    let a = before.stream
+    let b = after.stream
+    if a.server != b.server || a.service != b.service || a.destinations != b.destinations {
+        fail denied("stream.server: a local person must configure the destination before use")
+    }
+    for canvas in after.canvases {
+        let prior = before.canvases.find_index { old => old.id == canvas.id }
+        if prior is .Some(i) {
+            if before.canvases[i].stream == canvas.stream { continue }
+        } else if canvas.stream.is_null() { continue }
+        fail denied("canvases.stream: a local person must configure the destination before use")
+    }
+}

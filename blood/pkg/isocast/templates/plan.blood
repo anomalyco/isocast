@@ -1,0 +1,101 @@
+namespace isocast.templates
+
+priv fn service_name(x: isocast.advisor.Service) -> str {
+    match x { .Twitch => "twitch", .YouTube => "youtube", .Kick => "kick", .Facebook => "facebook", .Custom => "custom" }
+}
+
+priv fn screen(o: Options, creator: bool) -> isocast.advisor.Display {
+    for d in o.displays { if d.id == o.screen { return d.clone() } }
+    if !o.displays.is_empty() { return o.displays[0].clone() }
+    isocast.advisor.Display { id: o.screen.clone(), width: if creator { 3840 } else { 1920 }, height: if creator { 2160 } else { 1080 } }
+}
+
+priv fn validate(o: Options) fails { Error } {
+    if o.screen != "main" && !o.displays.is_empty() && (o.displays.find_index { d => d.id == o.screen }) is .None {
+        fail Error { message: "options.screen: choose main or an available display id" }
+    }
+    if o.width != 0 || o.height != 0 {
+        for n in [o.width, o.height] {
+            if n < 16 || n > 8192 || n % 2 != 0 { fail Error { message: "options.width and height: give both as even numbers from 16 to 8192" } }
+        }
+    }
+    if o.recording_folder.trim().is_empty() { fail Error { message: "options.recording_folder: choose a local folder" } }
+    if o.countdown_minutes > 600 { fail Error { message: "options.countdown_minutes: expected 1 to 600" } }
+    if o.title.char_count() > 120 || o.handle.char_count() > 50 || o.title.contains("\n") || o.handle.contains("\n") ||
+        o.title.contains("\r") || o.handle.contains("\r") { fail Error { message: "options.title and handle: one line, at most 120 and 50 characters respectively" } }
+    if !o.music.is_empty() && !o.music.starts_with("/") && !o.music.starts_with("~/") && !o.music.contains(":\\") {
+        fail Error { message: "options.music: use an absolute path or ~/..." }
+    }
+}
+
+/// Reserve bandwidth for every audio track, including the separate archive mix.
+/// Keep the local encoder independent even on a slow connection.
+priv fn prepare(t: TemplateInfo, o: Options, mut a: isocast.advisor.Snapshot) -> Setup fails { Error } {
+    let gaming = t.intent is .Gaming
+    let podcast = t.intent is .Podcast
+    let venue = t.intent is .VenueProjection
+    let creator = t.intent is .CreatorVodAndStream
+    let backup = venue || t.id == "irl-relay"
+    let split = !o.music.is_empty() || gaming || creator || t.id == "stream-starter" || t.id == "react-studio"
+    let panel = screen(o, creator)
+    let target = panel.clone()
+    if o.width > 0 { target.width = o.width; target.height = o.height }
+    else if venue || podcast || t.id == "irl-relay" { target.width = 1920; target.height = 1080 }
+    let m = o.machine
+    m.ingest.service = o.primary_service
+    m.mix_hz = 48000
+    let cap: u64 = match o.primary_service { .Twitch => 6000, .Kick => 8000, .Facebook => 9000, .YouTube | .Custom => 12000 }
+    if m.ingest.max_kbps > 0 { m.ingest.max_kbps = std.num.min(cap,m.ingest.max_kbps) }
+    let intent: isocast.advisor.Intent = if venue && o.venue_60 { .General } else { t.intent }
+    let p = isocast.advisor.recommend_pipeline(m,intent,target,o.upload_kbps)
+    let v = p.stream
+    let rec = p.recording
+    if gaming && o.gaming_120 && panel.refresh.num.to_u64() >= 120 * panel.refresh.den.to_u64() && panel.refresh.den != 0 {
+        rec.fps.num = 120
+    }
+    let record = backup || creator || podcast || rec.fps.num == 120
+    rec.kbps = if rec.height > 1080 { 55000 } else if rec.fps.num == 120 { 32000 } else { 16000 }
+    let hw = p.recording_hardware || (podcast && (m.h264 || m.hevc || m.av1))
+    let encoder = Encoder { codec: "${rec.codec}".ascii_lower_str(), bit_depth: rec.bit_depth, hardware: hw,
+        rate_control: if rec.rate_control is .Qvbr { "qvbr" } else { "quality" }, bitrate_kbps: rec.kbps }
+    let program = Program { enabled: record, width: rec.width, height: rec.height, fps: rec.fps.num, encoder }
+    let recording = Recording { program, audio_codec: if podcast { "pcm_s24le" } else { "aac" }, folder: o.recording_folder.clone(), backup, iso: Iso { enabled: podcast } }
+    let canvas = CanvasSpec { id: "main", width: rec.width, height: rec.height, fps: rec.fps.num, bit_depth: rec.bit_depth }
+    if t.id == "stream-starter" && o.width > 0 && o.width <= 3840 && o.height <= 2160 {
+        canvas.width = o.width; canvas.height = o.height
+    }
+    let transition = if t.id == "react-studio" { Transition { kind: "flip", duration_ms: 300 } }
+        else { Transition { kind: if gaming { "cut" } else { "fade" }, duration_ms: if gaming { 0 } else { 300 } } }
+    let s = Setup { name: t.name.clone(), canvas, recording, transition }
+    a.machine = m
+    if record {
+        a.outputs.push(isocast.advisor.Output { id: "program", kind: .Recording, canvas_id: "main", video: rec,
+            hardware: hw, audio_kbps: 320, keep_running_when_hidden: false })
+    }
+    if !podcast {
+        let audio: u64 = if o.upload_kbps > 0 && o.upload_kbps < 6000 { 96 } else { 160 }
+        let total = if split { audio * 2 } else { audio }
+        if o.upload_kbps > 0 {
+            let safe = o.upload_kbps.saturating_mul(4) / 5
+            v.kbps = std.num.min(v.kbps, safe.saturating_sub(total))
+        }
+        if v.kbps < 200 || v.width < 16 || v.height < 16 {
+            fail Error { message: "options.upload_kbps or ingest limit: allow at least 200 kbps of video after audio and headroom" }
+        }
+        while v.width.to_u64() * v.height.to_u64() * v.fps.num.to_u64() * 45 > v.kbps * 1000000 {
+            v.width = v.width / 4 * 2; v.height = v.height / 4 * 2
+        }
+        if !record && o.width == 0 { s.canvas.width = v.width; s.canvas.height = v.height; s.canvas.fps = v.fps.num }
+        s.stream = .Some(Stream { service: service_name(o.primary_service), width: v.width, height: v.height,
+            codec: "${v.codec}".ascii_lower_str(), bit_depth: v.bit_depth, fps: v.fps.num, hardware: p.stream_hardware,
+            video_bitrate_kbps: v.kbps, audio_bitrate_kbps: audio, keyint_sec: v.keyint_sec, b_frames: v.b_frames,
+            split_vod: split, gpu_load_hint: if gaming { .Constrained } else { .Normal },
+            lookahead: !gaming, aq: !gaming, passthrough: gaming })
+        a.outputs.push(isocast.advisor.Output { id: "stream", kind: .Stream, canvas_id: "main", video: v,
+            ingest: m.ingest, hardware: p.stream_hardware, audio_kbps: total, split_vod: split, keep_running_when_hidden: false })
+    }
+    if o.include_vertical {
+        s.vertical = .Some(CanvasSpec { id: "vertical", width: 1080, height: 1920, fps: s.canvas.fps, follow_main: .Some(true) })
+    }
+    s
+}

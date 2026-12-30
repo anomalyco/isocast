@@ -1,0 +1,148 @@
+namespace typeset
+
+@derive(Copy)
+pub enum Countdown { MinutesSeconds, HoursMinutesSeconds, Seconds }
+
+priv fn digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Components never roll over unless the next higher unit is displayed.
+pub fn Countdown.format(style: Countdown, seconds: u64) -> str {
+    match style {
+        .MinutesSeconds => "${digits(seconds / 60)}:${digits(seconds % 60)}",
+        .HoursMinutesSeconds => "${seconds / 3600}:${digits(seconds / 60 % 60)}:${digits(seconds % 60)}",
+        .Seconds => digits(seconds),
+    }
+}
+
+pub struct LyricsSlide {
+    pub text: str, pub family: str = "", pub weight: u32 = 600,
+    pub color: u32 = 0xffffffff, pub stroke: Stroke = Stroke {},
+    pub min_size: u32 = 12, pub max_size: u32 = 180, pub padding: u32 = 0,
+}
+
+/// Pick the largest whole-pixel size that fits the title-safe area, including
+/// explicit line breaks. Never return a silently truncated verse.
+pub fn LyricsSlide.fit(slide: LyricsSlide, width: u32, height: u32) -> Document
+    needs { Typeset } fails { Error } {
+    if slide.min_size == 0 || slide.min_size > slide.max_size || slide.max_size > 4096 {
+        fail .InvalidDocument
+    }
+    let span = Span { text: slide.text.clone(), family: slide.family.clone(),
+                      weight: slide.weight, color: slide.color }
+    let d = Document.single(width, height, Paragraph {
+        spans: [span], horizontal: .Center, vertical: .Middle,
+        padding: slide.padding, stroke: slide.stroke,
+    })
+    let low = slide.min_size
+    let high = slide.max_size
+    while low <= high {
+        let mid = low + (high - low) / 2
+        d.boxes[0].spans[0].size = mid
+        let layout = Typeset.measure(d)?
+        if layout.boxes.len() != 1 { fail .Backend }
+        if layout.boxes[0].truncated { high = mid - 1 } else { low = mid + 1 }
+    }
+    if high < slide.min_size { fail .DoesNotFit }
+    d.boxes[0].spans[0].size = high
+    d
+}
+
+/// Input is sanitized plain text in chronological order. Labels are rendered
+/// literally, with no markup, network fetch, or provider-specific parsing.
+pub struct ChatOverlay.Row {
+    pub author: str, pub color: u32, pub badge_labels: Vec<str> = [], pub text: str,
+    pub highlighted: bool = false, pub pinned: bool = false,
+}
+
+pub struct ChatOverlay {
+    pub width: u32, pub height: u32, pub family: str = "", pub size: u32 = 24,
+    pub row_height: u32 = 88, pub pinned_height: u32 = 132,
+    pub padding: u32 = 10, pub gap: u32 = 6, pub radius: u32 = 8,
+    pub foreground: u32 = 0xffffffff, pub background: u32 = 0x101218dc,
+    pub highlight: u32 = 0x483375f0, pub callout: u32 = 0x173d60f8,
+}
+
+priv fn label(style: ChatOverlay, move text: str, color: u32, weight: u32) -> Span {
+    Span { text, family: style.family.clone(), size: style.size, weight, color }
+}
+
+priv fn row_box(style: ChatOverlay, row: ChatOverlay.Row, y: u32, height: u32) -> Paragraph {
+    let spans: Vec<Span> = []
+    if row.pinned { spans.push(label(style, "Pinned  ", 0x96dcffff, 700)) }
+    for badge in row.badge_labels {
+        spans.push(label(style, "[$badge] ", style.foreground, 500))
+    }
+    spans.push(label(style, "${row.author}: ", row.color, 700))
+    spans.push(label(style, row.text.clone(), style.foreground, 400))
+    let bg = if row.pinned { style.callout } else if row.highlighted { style.highlight } else { style.background }
+    Paragraph { spans, y, height, background: bg, padding: style.padding, corner_radius: style.radius,
+                vertical: .Middle, ellipsis: true }
+}
+
+/// Keep the latest pin at the bottom even after it scrolls out of history.
+/// A single pinned row produces a standalone reaction callout.
+pub fn ChatOverlay.layout(style: ChatOverlay, rows: [ChatOverlay.Row]) -> Document fails { Error } {
+    let d = Document { width: style.width, height: style.height, boxes: [] }
+    d.validate()?
+    if style.row_height == 0 || style.pinned_height == 0 { fail .InvalidDocument }
+    let bottom = style.height
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].pinned {
+            if style.pinned_height > bottom { fail .DoesNotFit }
+            bottom -= style.pinned_height
+            d.boxes.push(row_box(style, rows[i], bottom, style.pinned_height))
+            bottom = bottom.saturating_sub(style.gap)
+            break
+        }
+    }
+    i = rows.len()
+    while i > 0 && bottom >= style.row_height {
+        i -= 1
+        if !rows[i].pinned {
+            if d.boxes.len() == 4096 { fail .TooLarge }
+            bottom -= style.row_height
+            d.boxes.push(row_box(style, rows[i], bottom, style.row_height))
+            bottom = bottom.saturating_sub(style.gap)
+        }
+    }
+    d.boxes.reverse()
+    d.validate()?
+    d
+}
+
+test "countdown preserves total minutes, hours or seconds" {
+    assert Countdown.MinutesSeconds.format(5) == "00:05"
+    assert Countdown.MinutesSeconds.format(3661) == "61:01"
+    assert Countdown.HoursMinutesSeconds.format(3661) == "1:01:01"
+    assert Countdown.Seconds.format(9) == "09"
+    assert Countdown.Seconds.format(180) == "180"
+}
+
+test "fitted lyrics respect the safe area and reject an impossible minimum" {
+    provide { Typeset.Sim } {
+        let verse = LyricsSlide { text: "A very long first line to wrap\nA second line\nAnd a third", max_size: 140 }
+        let d = verse.fit(360, 180)?
+        assert d.boxes[0].spans[0].size < 140 && !Typeset.measure(d)?.boxes[0].truncated
+        assert (try verse.fit(10, 6)) is .Err(.DoesNotFit)
+    }
+}
+
+test "chat retains newest pin and recent highlighted text with literal badges" {
+    let rows = [
+        ChatOverlay.Row { author: "Guest", color: 0xff7766ff, text: "Play this!", pinned: true },
+        ChatOverlay.Row { author: "Older", color: 0xffffffff, text: "Earlier" },
+        ChatOverlay.Row { author: "Bo", color: 0x6dbeffff, badge_labels: ["Mod"],
+                          text: "Hello <all>", highlighted: true },
+    ]
+    let chat = ChatOverlay { width: 420, height: 226 }
+    let d = chat.layout(rows)?
+    assert d.boxes.len() == 2 && d.boxes[0].background == chat.highlight
+    assert d.boxes[0].spans[0].text == "[Mod] " && d.boxes[0].spans[1].color == 0x6dbeffff
+    assert d.boxes[0].spans[2].text == "Hello <all>"
+    assert d.boxes[1].y == 94 && d.boxes[1].background == chat.callout
+    let pin = chat.layout(rows[..1])?
+    assert pin.boxes.len() == 1 && pin.boxes[0].spans[2].text == "Play this!"
+    provide { Typeset.Sim } { assert Typeset.rasterize(pin)?.layout.boxes[0].lines == 1 }
+}

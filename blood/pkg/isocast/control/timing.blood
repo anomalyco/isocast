@@ -1,0 +1,50 @@
+namespace isocast.control
+
+/// The caller supplies media ticks (141120000 Hz) and wall-clock Unix ms.
+/// Pauses remove media time without moving the host clock or split grid.
+priv fn seconds(tick: i64) -> f64 { tick.to_f64() / mediatime.TICKS_PER_SEC.to_f64() }
+
+priv fn media_tick(s: Session, tick: i64) -> i64 {
+    if s.frozen is .Some(at) { return at }
+    let pos = s.clock.to_media(tick) ?? mediatime.Position { tick: 0, discontinuity: false, cut: .None }
+    std.num.max(0i64, pos.tick)
+}
+
+priv fn pause_status(s: Session, tick: i64) -> std.json.Value {
+    let elapsed = seconds(media_tick(s, tick))
+    let paused = std.num.max(0.0, seconds(tick.saturating_sub(s.origin)) - elapsed)
+    isocast.proto.object([("elapsed_seconds", isocast.proto.value(elapsed)), ("paused_seconds", isocast.proto.value(paused)), ("paused", isocast.proto.value(s.frozen.is_some()))])
+}
+
+priv fn resume(mut s: Session, tick: i64) fails { isocast.proto.RpcError } {
+    let cut = try { s.clock.resume(tick)? } catch { mediatime.Error.InvalidCut => fail wrong("resume: invalid pause boundary"),
+        _ => fail wrong("resume: timestamp out of range") }
+    let n = s.manifest.pauses.len()
+    if n > 0 { s.manifest.pauses[n - 1].end_seconds = .Some(seconds(cut.end.saturating_sub(s.origin))) }
+    s.frozen = .None
+}
+
+priv fn pause_recording(mut c: Controller, mut out: Outcome, tick: i64, on: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    if (on && !(c.rec_state is .Recording)) || (!on && !(c.rec_state is .Paused)) {
+        fail wrong("pause requires an active recording; resume requires a paused recording")
+    }
+    let .Some(s) = c.session.take() else { fail wrong("recording: no session") }
+    if s.next.is_some() { c.session = .Some(s); fail wrong("pause: wait for the split boundary") }
+    if on {
+        let at = media_tick(s, tick)
+        if (try s.clock.pause(tick)) is .Err(_) { c.session = .Some(s); fail wrong("pause: invalid time") }
+        s.manifest.pauses.push(isocast.proto.Pause { start_seconds: seconds(tick.saturating_sub(s.origin)), time_seconds: seconds(at) })
+        s.frozen = .Some(at)
+        c.rec_state = .Paused
+        out.effects.push(.PauseRecording(tick))
+    } else {
+        if (try resume(mut s, tick)) is .Err(err) { c.session = .Some(s); fail err.clone() }
+        c.rec_state = .Recording
+        out.effects.push(.ResumeRecording(tick))
+    }
+    let result = pause_status(s, tick)
+    out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+    c.session = .Some(s)
+    emit(c, mut out, "recording_paused", isocast.proto.object([("recording", result.clone())]))
+    result
+}

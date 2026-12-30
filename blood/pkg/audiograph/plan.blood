@@ -1,0 +1,375 @@
+/// A 48 kHz graph. Indices are zero-based within the input or bus list.
+/// Compile on the control thread; publish complete plans only at Q boundaries.
+namespace audiograph
+
+pub const QUANTUM: u64 = 128
+pub const SAMPLE_RATE: u32 = 48000
+priv const FIR_DELAY: u64 = 96
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidConfig, InvalidRoute, Cycle, Capacity, InvalidBlock, Stale, Disabled, Device, WouldBlock }
+
+@derive(Copy)
+pub struct Config {
+    pub max_inputs: u16, pub max_buses: u16, pub filters_per_strip: u16,
+    pub max_inserts: u16, pub delay_frames: u32,
+}
+
+pub fn Config.default() -> Config {
+    Config { max_inputs: 16, max_buses: 8, filters_per_strip: 12, max_inserts: 16, delay_frames: 262144 }
+}
+
+pub struct Strip {
+    pub filters: Vec<Filter>, pub gain: f32, pub pan: f32, pub mute: bool,
+    pub insert_key: Option<u16>,
+}
+
+pub fn Strip.new() -> Strip {
+    Strip { filters: [], gain: 1.0, pan: 0.0, mute: false, insert_key: .None }
+}
+
+/// first_channel addresses discrete planar channels; mono duplicates the selected channel.
+/// locked bypasses conversion only on a synchronous 48 kHz device.
+pub struct Input {
+    pub layout: frame.AudioLayout, pub first_channel: u8, pub stereo: bool,
+    pub locked: bool, pub sync_offset_frames: i32, pub strip: Strip,
+}
+
+pub fn Input.new(rate: u32, stereo: bool) -> Input {
+    Input { layout: frame.AudioLayout { channels: if stereo { 2 } else { 1 }, sample_rate: rate, channel_mask: 0 },
+            first_channel: 0, stereo, locked: rate == SAMPLE_RATE, sync_offset_frames: 0, strip: Strip.new() }
+}
+
+pub struct Bus { pub strip: Strip, pub low_latency_monitor: bool }
+pub fn Bus.new() -> Bus { Bus { strip: Strip.new(), low_latency_monitor: false } }
+
+@derive(Copy)
+pub enum Source { Input(u16), Bus(u16) }
+@derive(Copy)
+pub struct Route { pub source: Source, pub bus: u16, pub gain: f32 }
+pub struct Spec { pub inputs: Vec<Input>, pub buses: Vec<Bus>, pub routes: Vec<Route> }
+
+@derive(Copy)
+priv struct Port { layout: frame.AudioLayout, first: u64, stereo: bool, bypass: bool }
+@derive(Copy)
+priv struct Delay { base: u64, frames: u64 }
+@derive(Copy)
+priv struct Send { source: u64, gain: f32, delay: Delay }
+priv struct Step { op: Op, key: Option<u64>, main: Delay, aux: Delay, look: Delay }
+priv struct Node {
+    index: u64, start: u64, end: u64, first: u64, last: u64,
+    left: f32, right: f32, finish: Delay, latency: u64,
+}
+
+pub struct Plan {
+    priv ports: Vec<Port>, priv buses: u64, priv order: Vec<Node>, priv sends: Vec<Send>,
+    priv steps: Vec<Step>, priv delays: u64, priv slots: u64, priv depth: u64,
+}
+
+priv fn empty_plan() -> Plan {
+    Plan { ports: [], buses: 0, order: [], sends: [], steps: [], delays: 0, slots: 0, depth: 0 }
+}
+
+pub fn Plan.latency(p: Plan, bus: u16) -> Option<u64> {
+    for n in p.order { if n.index == p.ports.len() + bus.to_u64() { return .Some(n.latency) } }
+    .None
+}
+
+pub fn Plan.delay_frames(p: Plan) -> u64 { p.delays }
+
+priv fn reserve(mut p: Plan, frames: u64) -> Delay fails { Error } {
+    if frames > 16777216 || p.delays + frames > 16777216 { fail .Capacity }
+    let base = p.delays
+    p.delays += frames
+    Delay { base, frames }
+}
+
+priv fn source_id(s: Source, count: u64, buses: u64) -> u64 fails { Error } {
+    match s {
+        .Input(i) => { if i.to_u64() >= count { fail .InvalidRoute }; i.to_u64() },
+        .Bus(i) => { if i.to_u64() >= buses { fail .InvalidRoute }; count + i.to_u64() },
+    }
+}
+
+priv fn key_of(f: Filter, insert_key: Option<u16>, count: u64) -> Option<u64> fails { Error } {
+    let id: Option<u16> = match f {
+        .Compressor { sidechain_input, .. } => sidechain_input,
+        .ExternalInsert { .. } => insert_key,
+        _ => .None,
+    }
+    if id is .Some(i) {
+        if i.to_u64() >= count { fail .InvalidRoute }
+        return .Some(i.to_u64())
+    }
+    .None
+}
+
+priv fn depend(mut degree: [u64], mut next: [Vec<u64>], from: u64, to: u64) {
+    degree[to] += 1
+    next[from].push(to)
+}
+
+priv fn keys(mut degree: [u64], mut next: [Vec<u64>], id: u64, strip: Strip, count: u64) fails { Error } {
+    for f in strip.filters {
+        if key_of(f, strip.insert_key, count)? is .Some(k) { depend(mut degree, mut next, k, id) }
+    }
+}
+
+priv fn schedule(mut p: Plan, strip: Strip, id: u64, start: u64, initial: u64,
+                 arrival: [u64], mut slots: [bool]) -> u64 fails { Error } {
+    if !valid(strip.gain, -64.0, 64.0) || !valid(strip.pan, -1.0, 1.0) { fail .InvalidConfig }
+    let first = p.steps.len()
+    let at = initial
+    for f in strip.filters {
+        let key = key_of(f, strip.insert_key, p.ports.len())?
+        let other = if key is .Some(k) { arrival[k] } else { at }
+        let join = std.num.max(at, other)
+        let main = reserve(mut p, join - at)?
+        let aux = reserve(mut p, join - other)?
+        let op = prepare(f)?
+        let latency = match op {
+            .Insert { slot, frames, .. } => {
+                if slots[slot] { fail .InvalidConfig }
+                slots[slot] = true
+                p.slots = std.num.max(p.slots, slot + 1)
+                frames
+            },
+            .Limit { frames, .. } => frames,
+            _ => 0u64,
+        }
+        let look = reserve(mut p, latency)?
+        p.steps.push(Step { op, key, main, aux, look })
+        at = join + latency
+    }
+    p.depth = std.num.max(p.depth, p.steps.len() - first)
+    let gain = if strip.mute { 0.0f32 } else { strip.gain }
+    let left = gain * (1.0f32 - std.num.max(0.0f32, strip.pan))
+    let right = gain * (1.0f32 + std.num.min(0.0f32, strip.pan))
+    p.order.push(Node { index: id, start, end: p.sends.len(), first, last: p.steps.len(),
+                        left, right, finish: Delay { base: 0, frames: 0 }, latency: at })
+    at
+}
+
+/// Signed offsets shift the *virtual* arrival time. A common bias keeps all
+/// path lengths positive. Only the final sinks impose a non-negative horizon.
+/// Bus-to-bus sends tap before sink alignment, including on monitor paths.
+pub fn compile(spec: Spec) -> Plan fails { Error } {
+    let count = spec.inputs.len()
+    let buses = spec.buses.len()
+    let size = count + buses
+    if count == 0 || buses == 0 || count > 65535 || buses > 65535 { fail .InvalidConfig }
+    let p = empty_plan()
+    p.buses = buses
+    let bias = 0i64
+    for input in spec.inputs {
+        let a = input.layout
+        if (try a.validate()).is_err() || (a.sample_rate != 44100 && a.sample_rate != 48000 && a.sample_rate != 96000) ||
+           input.first_channel >= a.channels || (input.stereo && input.first_channel + 1 >= a.channels) { fail .InvalidConfig }
+        p.ports.push(Port { layout: a, first: input.first_channel.to_u64(), stereo: input.stereo,
+                            bypass: input.locked && a.sample_rate == SAMPLE_RATE })
+        bias = std.num.max(bias, input.sync_offset_frames.to_i64())
+    }
+    // Kahn's queue includes sidechain dependencies. Each edge contributes
+    // one increment and one decrement, even for parallel sends from a bus.
+    let degree = Vec.filled(size, 0u64)
+    let next = Vec.filled(size, Vec.new<u64>())
+    let incoming = Vec.filled(buses, Vec.new<u64>())
+    let from = Vec.with_capacity<u64>(spec.routes.len())
+    for i in 0..spec.routes.len() {
+        let r = spec.routes[i]
+        let b = r.bus.to_u64()
+        if b >= buses || !valid(r.gain, -64.0, 64.0) { fail .InvalidRoute }
+        let source = source_id(r.source, count, buses)?
+        from.push(source)
+        incoming[b].push(i)
+        depend(mut degree, mut next, source, count+b)
+    }
+    for i in 0..count { keys(mut degree, mut next, i, spec.inputs[i].strip, count)? }
+    for b in 0..buses { keys(mut degree, mut next, count+b, spec.buses[b].strip, count)? }
+    let slots = Vec.filled(65536, false)
+    let arrival = Vec.filled(size, 0u64)
+    let queue = Vec.with_capacity<u64>(size)
+    for i in 0..size { if degree[i] == 0 { queue.push(i) } }
+    let horizon = bias.to_u64()
+    let head = 0u64
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        let start = p.sends.len()
+        if i < count {
+            let latency = if p.ports[i].bypass { 0u64 } else { FIR_DELAY }
+            let origin = latency + (bias - spec.inputs[i].sync_offset_frames.to_i64()).to_u64()
+            let at = schedule(mut p, spec.inputs[i].strip, i, start, origin, arrival, mut slots)?
+            arrival[i] = at
+        } else {
+            let b = i - count
+            let join = 0u64
+            for j in incoming[b] { join = std.num.max(join, arrival[from[j]]) }
+            for j in incoming[b] {
+                let delay = reserve(mut p, join - arrival[from[j]])?
+                p.sends.push(Send { source: from[j], gain: spec.routes[j].gain, delay })
+            }
+            let at = schedule(mut p, spec.buses[b].strip, i, start, join, arrival, mut slots)?
+            arrival[i] = at
+            if !spec.buses[b].low_latency_monitor { horizon = std.num.max(horizon, at) }
+        }
+        for dependent in next[i] {
+            degree[dependent] -= 1
+            if degree[dependent] == 0 { queue.push(dependent) }
+        }
+    }
+    if head != size { fail .Cycle }
+    for j in 0..size {
+        let i = p.order[j].index
+        if i < count { continue }
+        let end = if spec.buses[i-count].low_latency_monitor { std.num.max(bias.to_u64(), arrival[i]) } else { horizon }
+        let finish = reserve(mut p, end - arrival[i])?
+        p.order[j].finish = finish
+        p.order[j].latency = end - bias.to_u64()
+    }
+    p
+}
+
+priv fn key_filter(index: u16) -> Filter {
+    .Compressor { threshold: -12.0, ratio: 4.0, knee: 3.0, attack: 0.0,
+                  release: 0.0, makeup: 0.0, sidechain_input: .Some(index) }
+}
+
+priv fn route(s: Source, b: u16) -> Route { Route { source: s, bus: b, gain: 1.0 } }
+
+priv fn simple() -> Spec {
+    Spec { inputs: [Input.new(48000, false)], buses: [Bus.new()], routes: [route(.Input(0), 0)] }
+}
+
+test "compiler rejects routing and key cycles, invalid ports, nonfinite controls and capacity overflow" {
+    let s = simple()
+    s.buses.push(Bus.new())
+    s.routes.push(route(.Bus(0), 1))
+    s.routes.push(route(.Bus(1), 0))
+    assert (try compile(s)) is .Err(.Cycle)
+    s.routes = [route(.Input(0), 0)]
+    s.inputs.push(Input.new(48000, false))
+    s.inputs[1].strip.filters.push(key_filter(0))
+    s.inputs[0].strip.filters.push(key_filter(1))
+    assert (try compile(s)) is .Err(.Cycle)
+    s.inputs[0].strip.filters = [key_filter(2)]
+    assert (try compile(s)) is .Err(.InvalidRoute)
+    s.inputs[0].strip.filters = []
+    s.inputs[1].strip.gain = std.f32.from_bits(0x7fc00000)
+    assert (try compile(s)) is .Err(.InvalidConfig)
+    s.inputs[1].strip.gain = 1.0
+    let e = Engine.new(Config { max_inputs: 1, ..Config.default() })?
+    assert apply_plan(mut e, compile(s)?).is_err()
+    s.inputs[0].strip.filters = [.ExternalInsert { slot: 0, latency_frames: std.u32.MAX, dry_fallback: true }]
+    assert (try compile(s)) is .Err(.Capacity)
+}
+
+priv fn graph(delayed: bool) -> Plan fails { Error } {
+    let s = simple()
+    s.inputs.push(Input.new(48000, false))
+    s.inputs.push(Input.new(48000, false))
+    s.inputs[1].strip.filters = [.ExternalInsert { slot: 1, latency_frames: if delayed { 17 } else { 0 }, dry_fallback: true }]
+    s.inputs[0].strip.insert_key = .Some(1)
+    s.inputs[0].strip.filters = [
+        key_filter(1),
+        .ExternalInsert { slot: 2, latency_frames: if delayed { 384 } else { 0 }, dry_fallback: true },
+    ]
+    s.buses.push(Bus.new())
+    s.buses.push(Bus { low_latency_monitor: true, ..Bus.new() })
+    s.buses.push(Bus.new())
+    s.routes.push(route(.Input(2), 0))
+    s.routes.push(route(.Input(2), 1))
+    s.routes.push(route(.Input(2), 2))
+    s.routes.push(route(.Bus(2), 3))
+    s.routes.push(route(.Bus(0), 3))
+    compile(s)?
+}
+
+test "key, missed insert, nested sends and monitor match a shifted zero latency graph bit for bit" {
+    let e = Engine.new(Config.default())?
+    let reference = Engine.new(Config.default())?
+    let plan = graph(true)?
+    assert plan.latency(0) == .Some(401) && plan.latency(1) == .Some(401)
+    assert plan.latency(2) == .Some(0) && plan.latency(3) == .Some(401)
+    let before = std.perf.heap_allocs()
+    let retired = apply_plan(mut e, move plan)
+    assert std.perf.heap_allocs() == before && retired.is_ok()
+    assert apply_plan(mut reference, graph(false)?).is_ok()
+    let past = Vec.filled(4*2*512, 0.0f32)
+    let x: [f32; 128] = [0.0; 128]
+    for q in 0u64..16 {
+        for i in 0u16..3 {
+            for j in 0u64..128 {
+                let t = q*128+j
+                x[j] = if t == 11 { 1.0f32 } else if t > 128 { ((t*37+i.to_u64()*13)%101).to_f32()/128.0 } else { 0.0f32 }
+            }
+            e.push_input(i, 0, (q*128).to_f64(), x)?
+            reference.push_input(i, 0, (q*128).to_f64(), x)?
+        }
+        let start = std.perf.heap_allocs()
+        e.process(0, 0)
+        reference.process(0, 0)
+        assert std.perf.heap_allocs() == start
+        if q == 0 {
+            assert e.outputs[2].samples[11] == 1.0
+            assert e.bridges[2].key.samples[28] == 1.0
+            assert e.bridges[2].send.samples[28] > 0.3 && e.bridges[2].send.samples[28] < 0.4
+        }
+        for bus in 0u64..4 {
+            for ch in 0u64..2 {
+                for j in 0u64..128 {
+                    let t = q*128+j
+                    let base = (2*bus+ch)*512
+                    past[base+t%512] = reference.outputs[bus].samples[ch*128+j]
+                    let offset = if bus == 2 { 0u64 } else { 401u64 }
+                    let expected = past[base+(t+512-offset)%512]
+                    assert e.outputs[bus].samples[ch*128+j].to_bits() == expected.to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "signed offsets and a later sidechain key have independent delay lines" {
+    let s = simple()
+    s.inputs.push(Input.new(48000, false))
+    s.inputs[0].sync_offset_frames = -7
+    s.inputs[1].sync_offset_frames = 11
+    s.inputs[0].strip.insert_key = .Some(1)
+    s.inputs[0].strip.filters = [.ExternalInsert { slot: 0, latency_frames: 0, dry_fallback: true }]
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let x: [f32; 128] = [0.0; 128]
+    x[3] = 1.0
+    e.push_input(0, 0, 0.0, x)?
+    e.push_input(1, 0, 0.0, x)?
+    e.process(0, 0)
+    assert e.bridges[0].send.samples[3] == 1.0 && e.bridges[0].key.samples[21] == 1.0
+}
+
+test "a monitor waits for an insert only when routed through that bus" {
+    let s = simple()
+    s.buses[0].strip.filters = [.ExternalInsert { slot: 3, latency_frames: 960, dry_fallback: true }]
+    s.buses.push(Bus { low_latency_monitor: true, ..Bus.new() })
+    s.buses.push(Bus { low_latency_monitor: true, ..Bus.new() })
+    s.routes.push(route(.Input(0), 1))
+    s.routes.push(route(.Bus(0), 2))
+    let p = compile(s)?
+    assert p.latency(0) == .Some(960) && p.latency(1) == .Some(0) && p.latency(2) == .Some(960)
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, move p).is_ok()
+    assert e.insert_send(2).is_none() && !e.submit_wet(2, 0, 1, Block.silence())
+    let x: [f32; 128] = [0.0; 128]
+    x[7] = 0.75
+    e.push_input(0, 0, 0.0, x)?
+    for q in 0u64..8 {
+        e.process(0, 0)
+        for j in 0u64..128 {
+            let t = q*128+j
+            let direct = if t == 7 { 0.75f32 } else { 0.0f32 }
+            let delayed = if t == 967 { 0.75f32 } else { 0.0f32 }
+            assert e.outputs[1].samples[j] == direct
+            assert e.outputs[0].samples[j] == delayed && e.outputs[2].samples[j] == delayed
+        }
+    }
+}

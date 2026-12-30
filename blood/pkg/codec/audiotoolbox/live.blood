@@ -1,0 +1,291 @@
+/// Apple AAC-LC. Reserve banks 0x4154 (packet) and 0x5043 (PCM). PTS/DTS
+/// include the encoder's leading delay: first AU = first input minus priming.
+/// Map that first AU to media time zero and skip priming frames in the edit.
+namespace codec.audiotoolbox
+
+pub shareable extern service Sys {
+    priv fn open(rate: u32, channels: u32, kbps: u32, vbr: bool, asc: [u8], mut id: u64) -> i32 = "blood_at_open"
+    priv fn info(id: u64, mut asc: [u8]) -> u32 = "blood_at_info"
+    priv fn acquire() -> u64 = "blood_at_acquire"
+    priv fn write(token: u64, data: [f32], frames: u32, channels: u32) -> i32 = "blood_at_write"
+    priv fn cancel(token: u64) = "blood_at_cancel"
+    priv fn submit(id: u64, token: u64, src: [f32], frames: u32, channels: u32, rate: u32,
+                   pts: i64, epoch: u64, track: u32) -> i32 = "blood_at_submit"
+    priv fn poll(id: u64, mut out: Output) -> i32 = "blood_at_poll"
+    priv fn bitrate(id: u64, kbps: u32) -> i32 = "blood_at_bitrate"
+    priv fn flush(id: u64) -> i32 = "blood_at_flush"
+    priv fn occupied(id: u64) -> u32 = "blood_at_occupied"
+    priv fn read(token: u64, mut dst: [u8]) -> u64 = "blood_at_read"
+    priv fn release(token: u64) = "blood_at_release"
+    priv fn close(id: u64) = "blood_at_close"
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, dts: i64 = 0, duration: i64 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0,
+}
+
+/// The companion operations and the generic encoder share one private issuer.
+pub service Scope { priv fn issuer() -> codec.AudioSession.Issuer }
+pub layer Sessions: Scope {
+    let origin: codec.AudioSession.Issuer = codec.AudioSession.Issuer.next()
+    fn issuer() -> codec.AudioSession.Issuer { origin }
+}
+pub layer Live = { Sessions, Encoder }
+
+priv fn handle(s: codec.AudioSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.issuer()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn check(rc: i32) fails { codec.Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidConfig, -2 => fail .InvalidSession, -3 => fail .Backpressure,
+        -5 => fail .Disabled, -6 => fail .StaleEpoch, -7 => fail .Overflow, _ => fail .Fault,
+    }
+}
+
+/// Slots reserved, queued or leased by this session. Zero after draining
+/// and releasing all packets, including cached configuration headers.
+pub fn occupied_slots(s: codec.AudioSession) -> u32 needs { Sys, Scope } {
+    Sys.occupied(handle(s) ?? std.u64.MAX)
+}
+
+/// A stale token or a short destination copies nothing. Release only after the last reader.
+pub fn read_packet(token: frame.Token, mut dst: [u8]) -> u64 needs { Sys } {
+    if dst.len() == 0 { return 0 }
+    Sys.read(token.bits(), mut dst)
+}
+
+pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
+    let empty: Vec<u8> = []
+    Sys.read(token.bits(), mut empty)
+}
+
+pub fn release_packet(token: frame.Token) needs { Sys } { Sys.release(token.bits()) }
+
+priv fn receive(s: codec.AudioSession) -> Option<frame.PacketDesc> needs { Sys, Scope } fails { codec.Error } {
+    let p = Output {}
+    let rc = Sys.poll(handle(s)?, mut p)
+    if rc != 1 { check(rc)?; return .None }
+    let kind: frame.PacketDesc.Kind = match p.kind { 0 => .Key, 1 => .Inter, 2 => .Disposable, _ => .Config }
+    .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len: p.length, pts: p.pts,
+        dts: p.dts, duration: p.duration, epoch: p.epoch, kind, track: p.track })
+}
+
+pub fn priming_frames(s: codec.AudioSession) -> u32 needs { Sys, Scope } {
+    let empty: Vec<u8> = []
+    Sys.info(handle(s) ?? std.u64.MAX, mut empty)
+}
+
+pub fn asc(s: codec.AudioSession) -> Vec<u8> needs { Sys, Scope } {
+    let data = Vec.filled(2, 0u8)
+    let _ = Sys.info(handle(s) ?? std.u64.MAX, mut data)
+    if data[0] == 0 { return [] }
+    data
+}
+
+@derive(Copy)
+pub enum Mode { Constant, LongTermAverage }
+
+/// Build the MPEG-4 ASC from the exact LC stream format sent to AudioConverter.
+/// Accept 64–320 kb/s within the converter's per-channel limits. Unsupported
+/// rates (including 320 kb/s mono) return InvalidConfig without downshifting.
+pub fn open_with(c: codec.AudioConfig, mode: Mode) -> codec.AudioSession needs { Scope, Sys } fails { codec.Error } {
+    c.validate()?
+    if c.codec != .AacLc { fail .Disabled }
+    let rate = c.layout.sample_rate
+    if (rate != 48000 && rate != 44100) || c.layout.channels > 2 || c.frame_samples != 1024 ||
+       c.format != .F32Planar || c.kbps < 64 || c.kbps > 320 { fail .InvalidConfig }
+    let desc = aac.AudioSpecificConfig { sample_rate: rate, channel_config: c.layout.channels }
+    let bytes = desc.build() catch { _ => fail .InvalidConfig }
+    let id = 0u64
+    check(Sys.open(rate, c.layout.channels.to_u32(), c.kbps, mode is .LongTermAverage, bytes, mut id))?
+    codec.AudioSession.mint(Scope.issuer(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+}
+
+/// Reserve, write once, then pass the token to AudioEncoder.submit. A successful
+/// submit recycles it; cancel with release_pcm on failure or abandonment.
+pub fn acquire_pcm() -> frame.Token needs { Sys } fails { codec.Error } {
+    let bits = Sys.acquire()
+    if bits == 0 { fail .Backpressure }
+    frame.Token.from_bits(bits)
+}
+
+pub fn write_pcm(token: frame.Token, planar_f32: [f32], frames: u32, channels: u8) needs { Sys } fails { codec.Error } {
+    check(Sys.write(token.bits(), planar_f32, frames, channels.to_u32()))?
+}
+
+pub fn release_pcm(token: frame.Token) needs { Sys } { Sys.cancel(token.bits()) }
+
+/// One to 1024 contiguous frames (all left samples, then all right samples).
+/// A higher epoch discards pending output and resets the converter before input.
+pub fn submit_pcm(mut s: codec.AudioSession, planar_f32: [f32], frames: u32, channels: u8, pts: i64, epoch: u64)
+    needs { Sys, Scope } fails { codec.Error } {
+    check(Sys.submit(handle(s)?, 0, planar_f32, frames, channels.to_u32(), 0, pts, epoch, 0))?
+}
+
+pub layer Encoder: codec.AudioEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities {
+        codec.Capabilities { video: [], audio: [.AacLc], engine: .Software, max_width: 0, max_height: 0,
+            max_fps: 0, max_sessions: 16, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: true, zero_copy: [] }
+    }
+    fn open(c: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } { open_with(c, .Constant)? }
+    fn submit(mut s: codec.AudioSession, block: frame.AudioDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        if block.format != .F32Planar || (try block.layout.validate()).is_err() { fail .InvalidConfig }
+        check(Sys.submit(handle(s)?, block.token.bits(), [], block.samples, block.layout.channels.to_u32(),
+                         block.layout.sample_rate, block.pts, block.epoch, options.track))?
+    }
+    fn poll(mut s: codec.AudioSession) -> Option<frame.PacketDesc> fails { codec.Error } { receive(s)? }
+    fn set_bitrate(mut s: codec.AudioSession, kbps: u32) fails { codec.Error } { check(Sys.bitrate(handle(s)?, kbps))? }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn flush(mut s: codec.AudioSession) fails { codec.Error } { check(Sys.flush(handle(s)?))? }
+    fn close(move s: codec.AudioSession) {
+        match s.into_parts(Scope.issuer()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "one second of planar 1 kHz, LC stereo 48k and mono 44.1k, direct and descriptor entry" {
+    provide { Sys, Live } {
+        assert codec.AudioEncoder.capabilities()?.audio.contains(.AacLc)
+        for ch in 1u8..3 {
+            let rate = if ch == 2 { 48000u32 } else { 44100u32 }
+            let layout = frame.AudioLayout { sample_rate: rate, channels: ch, channel_mask: 0 }
+            let c = codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024, format: .F32Planar, kbps: 96 }
+            let s = open_with(c, if ch == 2 { .Constant } else { .LongTermAverage })?
+            defer codec.AudioEncoder.close(move s)
+            let config = asc(s)
+            let a = aac.AudioSpecificConfig.parse(config)?
+            assert a.sample_rate == rate && a.channels() == ch && a.audio_object_type == 2 && a.frame_length == 1024
+            let delay = priming_frames(s)
+            assert delay > 0
+            codec.AudioEncoder.set_bitrate(mut s, if ch == 2 { 192 } else { 96 })?
+            let step = (mediatime.TICKS_PER_SEC / rate.to_u64()).to_i64()
+            let start = 0u32
+            while start < rate {
+                let n = if rate-start < 1024 { rate-start } else { 1024u32 }
+                let data = Vec.with_capacity<f32>(n.to_u64()*ch.to_u64())
+                for _ in 0u8..ch {
+                    for j in 0u32..n {
+                        data.push((0.5 * std.f64.sin(2.0*std.f64.PI*1000.0*(start+j).to_f64()/rate.to_f64())).to_f32())
+                    }
+                }
+                let pts = start.to_i64() * step
+                if ch == 2 {
+                    submit_pcm(mut s, data, n, ch, pts, 1)?
+                } else {
+                    let t = acquire_pcm()?
+                    write_pcm(t, data, n, ch)?
+                    let b = frame.AudioDesc { layout, format: .F32Planar, samples: n, token: t,
+                                              pts, duration: n.to_i64()*step, epoch: 1 }
+                    codec.AudioEncoder.submit(mut s, b, codec.SubmitOptions.default())?
+                    assert (try write_pcm(t, data, n, ch)).is_err()
+                }
+                start += n
+            }
+            codec.AudioEncoder.flush(mut s)?
+            codec.AudioEncoder.flush(mut s)?
+            let samples = 0u32
+            let headers = 0u32
+            while codec.AudioEncoder.poll(mut s)? is .Some(p) {
+                assert p.epoch == 1 && p.len > 0 && packet_len(p.token) == p.len
+                let dst = Vec.filled(p.len, 0u8)
+                assert read_packet(p.token, mut dst) == p.len
+                if p.kind == .Config {
+                    assert dst == config && samples == 0
+                    headers += 1
+                } else {
+                    assert headers == 1 && p.duration == 1024*step && p.pts == p.dts
+                    assert p.pts == (samples.to_i64()-delay.to_i64()) * step
+                    samples += 1024
+                }
+                codec.AudioEncoder.release_packet(p.token)
+                assert packet_len(p.token) == 0
+                release_packet(p.token)
+            }
+            assert occupied_slots(s) == 0
+            assert samples >= rate + delay && samples < rate + delay + 1024
+        }
+    }
+}
+
+test "epoch cut forgets queued and overlapping PCM, matching a fresh silent stream" {
+    provide { Sys, Live } {
+        let layout = frame.AudioLayout { sample_rate: 48000, channels: 2, channel_mask: 3 }
+        let c = codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024, format: .F32Planar, kbps: 128 }
+        let s = codec.AudioEncoder.open(c)?
+        defer codec.AudioEncoder.close(move s)
+        let reference = codec.AudioEncoder.open(c)?
+        defer codec.AudioEncoder.close(move reference)
+        let loud = Vec.filled(2048, 0.8f32)
+        let silence = Vec.filled(2048, 0.0f32)
+        for i in 0i64..5 { submit_pcm(mut s, loud, 1024, 2, i*3010560, 1)? }
+        for i in 0i64..4 {
+            submit_pcm(mut s, silence, 1024, 2, i*3010560, 2)?
+            submit_pcm(mut reference, silence, 1024, 2, i*3010560, 2)?
+        }
+        assert (try submit_pcm(mut s, loud, 1024, 2, 0, 1)) is .Err(.StaleEpoch)
+        codec.AudioEncoder.flush(mut s)?
+        codec.AudioEncoder.flush(mut reference)?
+        let seen = 0u32
+        while codec.AudioEncoder.poll(mut s)? is .Some(p) {
+            let .Some(q) = codec.AudioEncoder.poll(mut reference)? else { fail codec.Error.Fault }
+            let x = Vec.filled(p.len, 0u8)
+            let y = Vec.filled(q.len, 0u8)
+            assert read_packet(p.token, mut x) == p.len && read_packet(q.token, mut y) == q.len
+            assert p.epoch == 2 && x == y && p.pts == q.pts
+            release_packet(p.token)
+            release_packet(q.token)
+            seen += 1
+        }
+        assert seen > 4 && codec.AudioEncoder.poll(mut reference)?.is_none()
+        assert occupied_slots(s) == 0 && occupied_slots(reference) == 0
+    }
+}
+test "bounded PCM reservations reject stale generations and preserve input on failed submit" {
+    provide { Sys, Live } {
+        let tokens: Vec<frame.Token> = []
+        for _ in 0u32..32 { tokens.push(acquire_pcm()?) }
+        assert (try acquire_pcm()) is .Err(.Backpressure)
+        for token in tokens { release_pcm(token) }
+        let t = acquire_pcm()?
+        let data = Vec.filled(2048, 0.0f32)
+        assert (try write_pcm(tokens[0], data, 1024, 2)).is_err()
+        write_pcm(t, data, 1024, 2)?
+        let layout = frame.AudioLayout { sample_rate: 48000, channels: 2, channel_mask: 3 }
+        let s = codec.AudioEncoder.open(codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024,
+                                                            format: .F32Planar, kbps: 128 })?
+        defer codec.AudioEncoder.close(move s)
+        let block = frame.AudioDesc { layout, format: .F32Planar, samples: 1023, token: t,
+                                      pts: 0, duration: 3010560, epoch: 5 }
+        assert (try codec.AudioEncoder.submit(mut s, block, codec.SubmitOptions.default())) is .Err(.InvalidConfig)
+        block.samples = 1024
+        codec.AudioEncoder.submit(mut s, block, codec.SubmitOptions.default())?
+        codec.AudioEncoder.flush(mut s)?
+        assert occupied_slots(s) > 1
+        while codec.AudioEncoder.poll(mut s)? is .Some(p) { release_packet(p.token) }
+        assert occupied_slots(s) == 0
+    }
+}
+test "AAC bitrate bounds respect the channel configuration" {
+    provide { Sys, Live } {
+        let layout = frame.AudioLayout { sample_rate: 48000, channels: 2, channel_mask: 0 }
+        let c = codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024, format: .F32Planar, kbps: 320 }
+        let s = codec.AudioEncoder.open(c)?
+        defer codec.AudioEncoder.close(move s)
+        codec.AudioEncoder.set_bitrate(mut s, 64)?
+        assert (try codec.AudioEncoder.set_bitrate(mut s, 321)) is .Err(.InvalidConfig)
+        c.layout.channels = 1
+        // 320 kb/s would require more than 6144 bits/channel per LC frame.
+        match try codec.AudioEncoder.open(c) {
+            .Ok(unexpected) => { codec.AudioEncoder.close(move unexpected); fail codec.Error.Fault },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+    }
+}

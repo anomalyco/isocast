@@ -1,0 +1,227 @@
+namespace isocastd
+
+priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
+priv struct Uplink {
+    fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
+    need_key: bool = false, key_at: u64 = 0,
+    audio_bytes: u64 = 0, video_bytes: u64 = 0,
+    payloads: Vec<Payload> = [], serial: u64 = 0, stats: isocast.control.StreamStats = isocast.control.StreamStats {},
+    first: Option<i64> = .None, pending: Vec<Waiting> = [],
+    audio_origin: Option<i64> = .None, aud: i64 = -1, vid: i64 = -1, idr: u64 = 0, tls_version: str = "", failed: bool = false,
+}
+
+priv fn client_tls(host: str) -> tlsx.ClientConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { Fault } {
+    let cfg = tlsx.ClientConfig { verify_host: .Some(host.clone()), min_version: .Tls12, max_version: .Tls13 }
+    errdefer tlsx.ClientConfig.wipe(move cfg)
+    if (try std.sys.SocketAddr.parse_ip(host, 443)).is_err() { cfg.server_name = .Some(host.clone()) }
+    if std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER") is .Some(path) {
+        cfg.anchors_der = [std.sys.Fs.read(path) ?? fail fault("cannot read RTMPS trust anchor")]
+    } else {
+        let src = std.sys.TlsRoots.system_roots() ?? fail fault("cannot load system TLS roots")
+        if src is .Der { denied, .. } {
+            for der in denied { cfg.denied_sha256.push(std.crypto.sha256(der.view_of())) }
+        }
+        // Apply the platform's CA-only rule before enabling partial chains.
+        let roots = tls.TrustStore.from_source(src) ?? fail fault("invalid system trust store")
+        for ca in roots.anchors() { cfg.anchors_der.push(ca.der.clone()) }
+    }
+    if cfg.anchors_der.is_empty() { fail fault("empty RTMPS trust store") }
+    move cfg
+}
+
+priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret)
+    -> Uplink needs { Native, reactor.Reactor, audiograph.coreaudio.Sys, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
+    let st = setup.stream
+    let .Some(endpoint) = rtmp.parse_url(st.server) else { fail fault("invalid RTMP server") }
+    let host = endpoint.host.clone()
+    let address = host.clone()
+    if (try reactor.Addr.ip(host, endpoint.port)).is_err() {
+        let ips = std.sys.Dns.resolve(host) ?? fail fault("stream host lookup failed")
+        if ips.is_empty() { fail fault("stream host has no addresses") }
+        address = ips[0].clone()
+    }
+    let options = reactor.SocketOptions { tcp_nodelay: true, notsent_lowat_bytes: 16384, send_buf: 131072 }
+    let fd = reactor.Reactor.connect_tcp(mut loop_io, address, endpoint.port, options) ?? fail fault("stream connect")
+    errdefer { reactor.Reactor.close_handle(mut loop_io, fd) ?? () }
+    let secure = endpoint.secure
+    let asc = aac.AudioSpecificConfig { sample_rate: 48000, channel_config: 2 }.build() ?? fail fault("stream ASC")
+    let media = rtmp.Config { video_config: header.to_vec(), width: st.width, height: st.height, fps: setup.canvas.fps.to_f64(),
+        kbps: st.video_bitrate_kbps.to_u32(), main: rtmp.Track { config: asc, kbps: st.audio_bitrate_kbps.to_u32() } }
+    // Let a productive socket recover after a pause in media production.
+    // This is token credit, not queued data. At the usual rate the pacer
+    // refills 3 s of media in 2.5 s. Socket pressure still sheds at 350 ms.
+    let kbps = st.video_bitrate_kbps+st.audio_bitrate_kbps
+    let credit = std.num.clamp(kbps*375, 262144u64, 4194304u64)
+    let pacing = rtmp.Options { bps: kbps*1200, burst_bytes: credit,
+        limits: rtmp.Limits { soft_us: 350000, hard_us: 1500000, bytes: 4194304, packets: 192 } }
+    let .Some(publisher) = rtmp.Publisher.new(move endpoint, move media, pacing) else { fail fault("stream metadata") }
+    let random = [0u8; 1528]
+    Native.random(mut random)
+    if !publisher.start(micros(), random, key.expose()) { fail fault("invalid stream key") }
+    let queue = ipc.Outbox.new(131072) ?? fail fault("stream outbox")
+    if secure {
+        let cfg = client_tls(host)?
+        defer tlsx.ClientConfig.wipe(move cfg)
+        let conn = tlsx.Tls.open_client(cfg) ?? fail fault("RTMPS TLS initialization")
+        tls.push_linear(move conn)
+    }
+    Uplink { fd, publisher, queue, ready: !secure }
+}
+
+priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
+
+// The two hardware codecs complete out of order. Keep one lookahead sample
+// from each clock so the RTMP timeline never has to clamp a late AU.
+priv fn release_ready(mut u: Uplink, flush: bool) {
+    while !u.pending.is_empty() {
+        let earliest = u.pending[u.pending.len()-1].stamp
+        if !flush && u.pending.len() < 24 && earliest > std.num.min(u.aud, u.vid) { break }
+        let row = u.pending.pop() ?? break
+        let p = row.item
+        let t = mediatime.rescale(row.stamp, 1000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? continue
+        u.serial += 1
+        let packet = rtmp.Packet { packet_id: u.serial, len: p.len, dts_us: t, pts_us: t, epoch: p.epoch }
+        let ok = if p.audio { u.publisher.enqueue_audio(packet, 0) }
+            else { u.publisher.enqueue_video(packet, if p.key { rtmp.Picture.Key } else { rtmp.Picture.Reference }) }
+        if ok { u.payloads.push(Payload { id: u.serial, audio: p.audio, key: p.key && !p.audio, bytes: row.data }) }
+        else if p.audio { u.stats.audio_dropouts += 1 }
+        else { u.stats.dropped_frames += 1 }
+    }
+}
+
+priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
+    if bytes.is_empty() || !(u.publisher.state() is .Live) { return }
+    if u.first.is_none() {
+        if p.audio || !p.key { return }
+        u.first = .Some(p.pts)
+    }
+    let stamp = p.pts-(u.first ?? 0)
+    if p.audio {
+        // AudioToolbox's first output precedes its source by the priming delay.
+        if u.audio_origin.is_none() { u.audio_origin = .Some(p.pts) }
+        stamp = p.pts-(u.audio_origin ?? 0)
+        u.aud = stamp
+    } else { u.vid = stamp }
+    if stamp < 0 { return }
+    u.pending.push(Waiting { stamp, item: p, data: bytes })
+    // Pop the video keyframe first when it shares time zero with AAC.
+    u.pending.sort_by_key { row => -2*row.stamp - (if row.item.audio { 1i64 } else { 0i64 }) }
+    release_ready(mut u, false)
+}
+
+priv fn events(mut u: Uplink) needs { audiograph.coreaudio.Sys } {
+    while u.publisher.next_event() is .Some(ev) {
+        match ev {
+            .ReleasePacket(id) => {
+                if (u.payloads.find_index { row => row.id == id }) is .Some(i) {
+                    if u.payloads[i].key { u.need_key = false; u.key_at = micros() }
+                    let bytes = u.payloads[i].bytes.len()
+                    if u.payloads[i].audio { u.audio_bytes += bytes }
+                    else { u.stats.frames_sent += 1; u.video_bytes += bytes }
+                    let _ = u.payloads.swap_remove(i) ?? continue
+                }
+            },
+            .Dropped { packet_id, .. } => {
+                if (u.payloads.find_index { row => row.id == packet_id }) is .Some(i) {
+                    if u.payloads[i].audio { u.stats.audio_dropouts += 1 } else { u.stats.dropped_frames += 1 }
+                    let _ = u.payloads.swap_remove(i) ?? continue
+                }
+            },
+            .RequestIdr => { if u.stats.frames_sent > 0 { u.need_key = true } },
+            .Error(_) => u.failed = true,
+            _ => {},
+        }
+    }
+    u.stats.bytes_sent = u.publisher.stats().sent
+    let elapsed = std.num.max(u.vid, u.aud).to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+    if elapsed > 0.0 {
+        u.stats.audio_kbps = u.audio_bytes.to_f64()*0.008/elapsed
+        u.stats.video_kbps = u.video_bytes.to_f64()*0.008/elapsed
+    }
+}
+
+priv fn flush_queue(mut io: reactor.Loop, fd: u64, mut out: ipc.Outbox) -> bool needs { reactor.Reactor } fails { Fault } {
+    while !out.is_empty() {
+        let r = reactor.Reactor.write(mut io, fd, out.peek()) ?? fail fault("socket write")
+        match r {
+            .Bytes(n) => {
+                if n == 0 { return false }
+                out.consume(n) ?? fail fault("socket write count")
+            },
+            .WouldBlock => return false,
+            .Eof => fail fault("socket closed"),
+        }
+    }
+    true
+}
+
+priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
+    needs { reactor.Reactor, tlsx.Tls, audiograph.coreaudio.Sys } fails { Fault } {
+    if !u.connected { return }
+    u.publisher.on_tick(micros())
+    let buf = [0u8; 16384]
+    for _ in 0..8 {
+        let status = reactor.Reactor.read(mut io, u.fd, mut buf) ?? fail fault("stream read")
+        if status is .Eof { fail fault("stream disconnected") }
+        let .Bytes(n) = status else { break }
+        if tls.is_empty() {
+            if !u.publisher.on_recv(buf[0..n]) { fail fault("RTMP handshake or command refused") }
+        } else { tlsx.Tls.feed_rx(mut tls[0], buf[0..n]) ?? fail fault("TLS input") }
+    }
+    if !tls.is_empty() {
+        if !u.ready {
+            let step = tlsx.Tls.step(mut tls[0]) catch { e => fail fault("TLS handshake: $e") }
+            if step is .Ready {
+                u.ready = true
+                let peer = tlsx.Tls.peer_info(tls[0]) ?? fail fault("TLS peer info")
+                u.tls_version = if peer.version is .Tls13 { "TLS1.3" } else { "TLS1.2" }
+            } else if step is .Closed { fail fault("TLS peer closed") }
+        }
+        if u.ready {
+            for _ in 0..8 {
+                let n = tlsx.Tls.read(mut tls[0], mut buf) ?? fail fault("RTMPS read")
+                if n == 0 { break }
+                if !u.publisher.on_recv(buf[0..n]) { fail fault("RTMPS command refused") }
+            }
+        }
+    }
+    let chunk: Vec<u8> = []
+    let blocked = false
+    for _ in 0..128 {
+        if !flush_queue(mut io, u.fd, mut u.queue)? { blocked = true; break }
+        if !tls.is_empty() {
+            let n = tlsx.Tls.take_tx(mut tls[0], mut buf) ?? fail fault("TLS output")
+            if n > 0 {
+                u.queue.try_push(buf[0..n]) ?? fail fault("TLS outbox")
+                continue
+            }
+        }
+        if !u.ready { break }
+        let .Some(part) = u.publisher.out_slice() else { break }
+        chunk.clear()
+        if part.payload is .Some(ref) {
+            let .Some(i) = (u.payloads.find_index { row => row.id == ref.packet_id }) else { fail fault("stream lease") }
+            let _ = part.copy_into(u.payloads[i].bytes, mut chunk)
+        } else { let _ = part.copy_into([], mut chunk) }
+        if chunk.is_empty() { fail fault("empty RTMP chunk") }
+        let n = if tls.is_empty() {
+            u.queue.try_push(chunk) ?? fail fault("stream outbox")
+            chunk.len()
+        } else { tlsx.Tls.write(mut tls[0], chunk) ?? fail fault("RTMPS write") }
+        if n == 0 || !u.publisher.advance(n) { fail fault("RTMP send count") }
+    }
+    let interest = if blocked || !u.queue.is_empty() { reactor.Interest.ReadWrite } else { reactor.Interest.Read }
+    reactor.Reactor.set_interest(mut io, u.fd, interest) ?? fail fault("stream poll interest")
+    events(mut u)
+    // A slow socket can trigger a request for each discarded reference.
+    // Keep one pending request until the wire drains. A newer natural key
+    // clears the latch in events, including the recording's first IDR.
+    let now = micros()
+    if u.need_key && !blocked && u.queue.is_empty() && u.publisher.state() is .Live
+        && u.publisher.stats().backlog_us < 100000 && now.saturating_sub(u.key_at) >= 1500000 {
+        u.need_key = false
+        u.key_at = now
+        u.idr += 1
+    }
+}

@@ -1,0 +1,369 @@
+/// Linux hardware H.26x. Drain completions and packets after EOS and before
+/// closing. Each packet remains readable until the final reader releases it.
+namespace codec.nvenc
+
+@repr(C)
+priv struct Settings {
+    codec: u32, format: u32, width: u32, height: u32, profile: u32, level: u32, keyint: u32, bframes: u32,
+    mode: u32, kbps: u32, peak: u32, quality: u32, qp_i: u32, qp_p: u32, qp_b: u32,
+    primaries: u32, transfer: u32, matrix: u32, full: u32, constrained: u32, preset: u32, low: u32,
+    num: u64, den: u64,
+}
+
+pub shareable extern service Sys {
+    priv fn probe(mut width: u32, mut height: u32) -> u32 = "blood_nvenc_probe"
+    priv fn open(c: Settings, mut id: u64) -> i32 = "blood_nvenc_open"
+    priv fn submit(id: u64, token: u64, pts: i64, duration: i64, epoch: u64, track: u32, force: bool) -> i32 = "blood_nvenc_submit"
+    priv fn poll(id: u64, mut out: Output) -> i32 = "blood_nvenc_poll"
+    priv fn control(id: u64, op: u32, value: u32) -> i32 = "blood_nvenc_control"
+    priv fn completed(id: u64, mut token: u64) -> bool = "blood_nvenc_completed"
+    priv fn config(id: u64, mut bytes: [u8], mut format: u32) -> u64 = "blood_nvenc_config"
+    priv fn install(id: u64, bytes: [u8]) -> i32 = "blood_nvenc_install"
+    priv fn status(id: u64) -> i32 = "blood_nvenc_status"
+    priv fn occupied(id: u64) -> u32 = "blood_nvenc_occupied"
+    priv fn read(token: u64, mut dst: [u8]) -> u64 = "blood_nvenc_read"
+    priv fn release(token: u64) = "blood_nvenc_release"
+    priv fn close(id: u64) = "blood_nvenc_close"
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, dts: i64 = 0, duration: i64 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0,
+}
+
+/// The companion operations and the generic encoder share one private issuer.
+pub service Scope { priv fn issuer() -> codec.VideoSession.Issuer }
+pub layer Sessions: Scope {
+    let origin: codec.VideoSession.Issuer = codec.VideoSession.Issuer.next()
+    fn issuer() -> codec.VideoSession.Issuer { origin }
+}
+pub layer Live = { Sessions, Encoder }
+
+priv fn handle(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.issuer()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn check(rc: i32) fails { codec.Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidConfig, -2 => fail .InvalidSession, -3 => fail .Backpressure,
+        -5 => fail .Disabled, -6 => fail .StaleEpoch, -7 => fail .Overflow, _ => fail .Fault,
+    }
+}
+
+/// Slots reserved, queued or leased by this session. Zero after draining
+/// and releasing all packets, including configuration leases.
+pub fn occupied_slots(s: codec.VideoSession) -> u32 needs { Sys, Scope } {
+    Sys.occupied(handle(s) ?? std.u64.MAX)
+}
+
+/// A stale token or a short destination copies nothing. Release only after the last reader.
+pub fn read_packet(token: frame.Token, mut dst: [u8]) -> u64 needs { Sys } {
+    if dst.len() == 0 { return 0 }
+    Sys.read(token.bits(), mut dst)
+}
+
+pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
+    let empty: Vec<u8> = []
+    Sys.read(token.bits(), mut empty)
+}
+
+pub fn release_packet(token: frame.Token) needs { Sys } { Sys.release(token.bits()) }
+
+priv fn receive(s: codec.VideoSession) -> Option<frame.PacketDesc> needs { Sys, Scope } fails { codec.Error } {
+    let p = Output {}
+    let id = handle(s)?
+    let rc = Sys.poll(id, mut p)
+    if rc == -8 {
+        if last_config_record(s).is_empty() { fail .Fault }
+        rc = Sys.poll(id, mut p)
+    }
+    if rc != 1 { check(rc)?; return .None }
+    let kind: frame.PacketDesc.Kind = match p.kind { 0 => .Key, 1 => .Inter, 2 => .Disposable, _ => .Config }
+    .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len: p.length, pts: p.pts,
+        dts: p.dts, duration: p.duration, epoch: p.epoch, kind, track: p.track })
+}
+
+pub fn needs_restart(status: i32) -> bool { status == 3 || status == 4 || status == 5 || status == 20 }
+
+pub fn last_status(s: codec.VideoSession) -> i32 needs { Sys, Scope } {
+    Sys.status(handle(s) ?? std.u64.MAX)
+}
+
+/// Return exactly one token per accepted input. Only its owner may recycle it.
+pub fn released_surface(s: codec.VideoSession) -> Option<frame.Token> needs { Sys, Scope } {
+    let bits = 0u64
+    if Sys.completed(handle(s) ?? std.u64.MAX, mut bits) { return .Some(frame.Token.from_bits(bits)) }
+    .None
+}
+
+priv fn avcc(src: [u8]) -> Vec<u8> fails { h264.Error } {
+    let it = h264.annexb(src)
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    while it.next()? is .Some(nal) {
+        let h = h264.Header.parse(nal)?
+        if h.kind == .Sps && sps.is_empty() { sps.push_bytes(nal) }
+        if h.kind == .Pps && pps.is_empty() { pps.push_bytes(nal) }
+    }
+    h264.Avcc.from_parameter_sets(move sps, move pps)?.build()?
+}
+
+priv fn hvcc(src: [u8]) -> Vec<u8> fails { hevc.Error } {
+    let it = hevc.annexb(src)
+    let arrays: Vec<hevc.NalArray> = []
+    let sps: Vec<u8> = []
+    let mask = 0u32
+    while it.next()? is .Some(nal) {
+        let h = hevc.Header.parse(nal)?
+        if !h.is_param_set() { continue }
+        if h.nal_unit_type == 33 { sps.push_bytes(nal); mask |= 2 }
+        if h.nal_unit_type == 32 { mask |= 1 }
+        if h.nal_unit_type == 34 { mask |= 4 }
+        let unit: Vec<u8> = []
+        unit.push_bytes(nal)
+        arrays.push(hevc.NalArray { kind: h.nal_unit_type, units: [move unit] })
+    }
+    if mask != 7 { fail hevc.Error.Malformed }
+    hevc.Hvcc.from_sps(hevc.Sps.parse(sps)?, move arrays)?.build()?
+}
+
+/// The driver provides Annex B headers. Cache the parsed decoder record so
+/// subsequent snapshots and epoch configuration leases use identical bytes.
+pub fn last_config_record(s: codec.VideoSession) -> Vec<u8> needs { Sys, Scope } {
+    let id = handle(s) ?? std.u64.MAX
+    let empty: Vec<u8> = []
+    let format = 0u32
+    let n = Sys.config(id, mut empty, mut format)
+    if n == 0 || n > 65536 { return [] }
+    let bytes = Vec.filled(n, 0u8)
+    if Sys.config(id, mut bytes, mut format) != n { return [] }
+    if format == 0 { return move bytes }
+    let record = if format == 1 { avcc(bytes) ?? [] } else { hvcc(bytes) ?? [] }
+    if record.is_empty() || Sys.install(id, record) != 0 { return [] }
+    record
+}
+
+priv fn probe() -> codec.Capabilities needs { Sys } {
+    let width = 0u32
+    let height = 0u32
+    let mask = Sys.probe(mut width, mut height)
+    let video: Vec<codec.VideoCodec> = []
+    if mask & 1 != 0 { video.push(.H264) }
+    if mask & 2 != 0 { video.push(.Hevc) }
+    if mask & 4 != 0 { video.push(.Av1) }
+    let formats: Vec<frame.PixelFormat> = []
+    // A CUDA upload or device copy is required for the registered input ring.
+    codec.Capabilities { video, audio: [], engine: .H26x,
+        max_width: width, max_height: height, max_fps: 0, max_sessions: if mask == 0 { 0 } else { 16 },
+        ten_bit: mask & 8 != 0, yuv422: false, yuv444: false, alpha: false,
+        b_frames: mask & 16 != 0, dynamic_bitrate: mask & 32 != 0, zero_copy: formats }
+}
+
+priv fn flag(v: bool) -> u32 { if v { 1 } else { 0 } }
+
+priv fn open_session(c: codec.VideoConfig) -> codec.VideoSession needs { Sys, Scope } fails { codec.Error } {
+    c.validate()?
+    let code = match c.codec { .H264 => 1u32, .Hevc => 2u32, _ => fail .Disabled }
+    if c.width > 16384 || c.height > 16384 || (c.width | c.height) & 1 != 0 ||
+       c.rate.num() == 0 || c.rate.den() == 0 || c.b_frames > 4 { fail .InvalidConfig }
+    if code == 1 && ((c.profile != 0 && c.profile != 66 && c.profile != 77 && c.profile != 100) ||
+       (c.profile == 66 && c.b_frames != 0) || c.level > 62) { fail .InvalidConfig }
+    if c.format != .Nv12 && c.format != .Bgra8 && !(c.format == .P010 && code == 2) { fail .InvalidConfig }
+    let format = frame.dmabuf.fourcc_for(c.format) catch { _ => fail .InvalidConfig }
+    let (mode, kbps, peak, quality) = match c.control {
+        .Cbr { kbps } => (0u32, kbps, kbps, 0u32),
+        .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
+        .Cqp { .. } => (2u32, 0u32, 0u32, 0u32),
+        .Qvbr { quality, max_kbps } => (3u32, 0u32, max_kbps, quality.to_u32()),
+        .Quality { q } => (4u32, 0u32, 0u32, q.to_u32()),
+        .Lossless => fail .InvalidConfig,
+    }
+    if quality > 100 { fail .InvalidConfig }
+    let (qi, qp, qb) = match c.control {
+        .Cqp { qp_i, qp_p, qp_b } => (qp_i.to_u32(), qp_p.to_u32(), qp_b.to_u32()),
+        _ => (0u32, 0u32, 0u32),
+    }
+    if qi > 51 || qp > 51 || qb > 51 { fail .InvalidConfig }
+    let color = c.color
+    let settings = Settings {
+        codec: code, format, width: c.width, height: c.height, profile: c.profile, level: c.level,
+        keyint: c.keyint, bframes: c.b_frames.to_u32(), mode, kbps, peak, quality, qp_i: qi, qp_p: qp, qp_b: qb,
+        primaries: match color.primaries { .Bt709 => 1, .Bt601 => 6, .DisplayP3 => 12, .Bt2020 => 9 },
+        transfer: match color.transfer { .Srgb => 13, .Bt709 => 1, .Pq => 16, .Hlg => 18, .Linear => 8 },
+        matrix: match color.matrix { .Rgb | .Bt709 => 1, .Bt601 => 6, .Bt2020Ncl => 9 },
+        full: flag(color.range == .Full), constrained: flag(c.load == .Constrained),
+        preset: match c.preset { .Speed => 0, .Balanced => 1, .Quality => 2 },
+        low: flag(c.latency == .UltraLow || c.latency == .Low), num: c.rate.num(), den: c.rate.den(),
+    }
+    let id = 0u64
+    check(Sys.open(settings, mut id))?
+    codec.VideoSession.mint(Scope.issuer(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+}
+
+pub layer Encoder: codec.VideoEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } { probe() }
+    fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } { open_session(c)? }
+    fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        check(Sys.submit(handle(s)?, surface.token.bits(), surface.pts, surface.duration, surface.epoch,
+                         options.track, options.force_keyframe || surface.flags.discontinuity))?
+    }
+    fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } { receive(s)? }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn request_keyframe(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(handle(s)?, 0, 0))? }
+    fn set_bitrate(mut s: codec.VideoSession, kbps: u32) fails { codec.Error } { check(Sys.control(handle(s)?, 1, kbps))? }
+    fn set_gpu_load_hint(mut s: codec.VideoSession, hint: codec.GpuLoadHint) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 2, flag(hint == .Constrained)))?
+    }
+    fn flush(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(handle(s)?, 3, 0))? }
+    fn close(move s: codec.VideoSession) {
+        match s.into_parts(Scope.issuer()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "device discovery and invalid configuration are safe without a driver" {
+    provide { Sys, Live } {
+        let caps = codec.VideoEncoder.capabilities()?
+        if caps.video.is_empty() {
+            assert caps.max_width == 0 && caps.max_height == 0 && !caps.ten_bit
+        } else {
+            assert caps.engine == .H26x && caps.max_width > 0 && caps.max_height > 0
+        }
+        assert !needs_restart(0)
+        let c = codec.VideoConfig.h264(321, 240, mediatime.Rate.new(30, 1)?)
+        match try codec.VideoEncoder.open(c) {
+            .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+    }
+}
+
+test "hardware frames, configuration, key requests, epoch and packet leases" {
+    provide { Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
+        let caps = codec.VideoEncoder.capabilities()?
+        if !caps.video.is_empty() {
+            for pass in 0u32..7 {
+                if pass == 1 || pass == 2 {
+                    if !caps.video.contains(.Hevc) || (pass == 2 && !caps.ten_bit) { continue }
+                } else if !caps.video.contains(.H264) { continue }
+                let c = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
+                if pass == 1 || pass == 2 { c.codec = .Hevc; c.profile = 0 }
+                if pass == 2 { c.format = .P010; c.load = .Constrained }
+                if pass == 3 { c.format = .Bgra8; c.control = .Cqp { qp_i: 17, qp_p: 20, qp_b: 23 } }
+                if pass == 4 { if !caps.b_frames { continue }; c.b_frames = 2; c.control = .Vbr { target_kbps: 2000, max_kbps: 5000 } }
+                if pass == 5 { c.control = .Qvbr { quality: 70, max_kbps: 4000 } }
+                if pass == 6 { c.control = .Quality { q: 65 } }
+                let bank = (4200 + pass).to_u16()
+                frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 12, c.width, c.height, c.format, c.color))?
+                defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
+                let s = codec.VideoEncoder.open(c)?
+                defer codec.VideoEncoder.close(move s)
+                for i in 0i64..12 {
+                    if i == 6 {
+                        codec.VideoEncoder.request_keyframe(mut s)?
+                        if pass == 0 && caps.dynamic_bitrate { codec.VideoEncoder.set_bitrate(mut s, 3500)? }
+                        codec.VideoEncoder.set_gpu_load_hint(mut s, .Constrained)?
+                    }
+                    let token = frame.Token.new(bank, i.to_u16(), 1)
+                    frame.dmabuf.Registry.activate(token)?
+                    let surface = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
+                        token, pts: i * 2352000, duration: 2352000, epoch: if i < 9 { 1 } else { 2 },
+                        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+                    codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions { force_keyframe: false, track: 7 })?
+                }
+                codec.VideoEncoder.flush(mut s)?
+                assert last_status(s) == 0
+                let count = 0u32
+                while released_surface(s) is .Some(t) {
+                    frame.dmabuf.Registry.deactivate(t)?
+                    count += 1
+                }
+                assert count == 12 && released_surface(s).is_none()
+                let header = last_config_record(s)
+                if c.codec == .H264 {
+                    let record = h264.Avcc.parse(header)?
+                    let sps = h264.Sps.parse(record.sps[0])?
+                    assert sps.width == 640 && sps.height == 360 && record.length_size == 4
+                } else {
+                    let record = hevc.Hvcc.parse(header)?
+                    assert record.length_size == 4 && record.bit_depth_luma == c.format.bit_depth()
+                }
+                let pictures = 0u32
+                let configs = 0u32
+                let forced = false
+                let last = std.i64.MIN
+                while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                    assert p.track == 7 && p.epoch == (if p.pts < 9 * 2352000 { 1u64 } else { 2u64 })
+                    let bytes = Vec.filled(p.len, 0u8)
+                    assert p.len > 0 && read_packet(p.token, mut bytes) == p.len
+                    if p.kind == .Config {
+                        assert bytes == header
+                        configs += 1
+                    } else {
+                        assert configs > 0 && p.duration == 2352000 && p.dts > last && p.dts <= p.pts
+                        last = p.dts
+                        if p.pts == 6 * 2352000 && p.kind == .Key { forced = true }
+                        pictures += 1
+                    }
+                    codec.VideoEncoder.release_packet(p.token)
+                    assert packet_len(p.token) == 0
+                    release_packet(p.token)
+                }
+                assert pictures == 12 && configs == 2 && forced && occupied_slots(s) == 0
+            }
+        }
+    }
+}
+
+test "backpressure preserves 64 completions and a delivered lease survives close" {
+    provide { Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
+        let caps = codec.VideoEncoder.capabilities()?
+        if !caps.video.is_empty() && caps.video.contains(.H264) {
+            let c = codec.VideoConfig.h264(320, 240, mediatime.Rate.new(30, 1)?)
+            let bank = 4277u16
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 64, c.width, c.height, c.format, c.color))?
+            defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
+            let held = {
+                let s = codec.VideoEncoder.open(c)?
+                defer codec.VideoEncoder.close(move s)
+                for i in 0u16..64 {
+                    let token = frame.Token.new(bank, i, 1)
+                    frame.dmabuf.Registry.activate(token)?
+                    let surface = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
+                        token, pts: i.to_i64() * 4704000, duration: 4704000, epoch: 2,
+                        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+                    codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions.default())?
+                    if i == 0 {
+                        surface.epoch = 1
+                        assert (try codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions.default())) is .Err(.StaleEpoch)
+                    }
+                    if i == 63 {
+                        assert (try codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions.default())) is .Err(.Backpressure)
+                    }
+                }
+                codec.VideoEncoder.flush(mut s)?
+                let count = 0u32
+                while released_surface(s) is .Some(t) {
+                    frame.dmabuf.Registry.deactivate(t)?
+                    count += 1
+                }
+                assert count == 64
+                let .Some(config) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+                assert config.kind == .Config
+                release_packet(config.token)
+                let .Some(first) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
+                assert first.kind == .Key
+                first
+            }
+            let dst = Vec.filled(held.len, 0u8)
+            assert read_packet(held.token, mut dst) == held.len
+            release_packet(held.token)
+            assert packet_len(held.token) == 0
+        }
+    }
+}

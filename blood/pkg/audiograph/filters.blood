@@ -1,0 +1,228 @@
+namespace audiograph
+
+@derive(Copy)
+pub enum Shape { LowPass, HighPass, Peaking, LowShelf, HighShelf, Notch }
+
+/// All time constants are in milliseconds. Thresholds and makeup are in dB.
+@derive(Copy)
+pub struct Dynamics {
+    pub threshold: f32, pub ratio: f32, pub attack: f32, pub hold: f32,
+    pub release: f32, pub hysteresis: f32,
+}
+
+@derive(Copy)
+pub enum Filter {
+    Biquad { shape: Shape, hz: f64, q: f64, gain_db: f64 },
+    Gate(Dynamics), Expander(Dynamics),
+    Compressor { threshold: f32, ratio: f32, knee: f32, attack: f32,
+                 release: f32, makeup: f32, sidechain_input: Option<u16> },
+    Limiter { lookahead_frames: u32, ceiling_db: f32, release: f32 },
+    ExternalInsert { slot: u16, latency_frames: u32, dry_fallback: bool },
+}
+
+@derive(std.Eq, Copy)
+priv struct Coeff { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32 }
+@derive(std.Eq, Copy)
+priv enum Op {
+    Eq(Coeff),
+    Down { open: f32, close: f32, slope: f32, attack: f32, hold: u64, release: f32, gate: bool },
+    Compress { threshold: f32, slope: f32, knee: f32, attack: f32, release: f32, makeup: f32 },
+    Limit { frames: u64, ceiling: f32, release: f32 },
+    Insert { slot: u64, frames: u64, dry: bool },
+}
+
+priv fn valid(v: f32, lo: f32, hi: f32) -> bool { v.is_finite() && v >= lo && v <= hi }
+priv fn amplitude(db: f32) -> f32 { std.f32.exp(db * 0.11512925465f32) }
+priv fn decibels(x: f32) -> f32 { 20.0f32 * std.f32.log10(std.num.max(x, 1e-9f32)) }
+
+priv fn pole(ms: f32) -> f32 fails { Error } {
+    if !valid(ms, 0.0, 60000.0) { fail .InvalidConfig }
+    if ms == 0.0 { 1.0 } else { (-std.f64.expm1(-1.0 / (48.0 * ms.to_f64()))).to_f32() }
+}
+
+priv fn normalize(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Coeff {
+    Coeff { b0: (b0/a0).to_f32(), b1: (b1/a0).to_f32(), b2: (b2/a0).to_f32(),
+            a1: (a1/a0).to_f32(), a2: (a2/a0).to_f32() }
+}
+
+// RBJ cookbook sections. For shelves alpha uses Q, so Q=1/sqrt(2) gives slope S=1.
+priv fn design(shape: Shape, hz: f64, q: f64, gain: f64) -> Coeff fails { Error } {
+    if !(hz >= 10.0 && hz <= 23990.0 && q >= 0.05 && q <= 50.0 && gain >= -36.0 && gain <= 36.0) {
+        fail .InvalidConfig
+    }
+    let w = std.f64.PI * hz / 24000.0
+    let c = std.f64.cos(w)
+    let k = std.f64.sin(w) / (2.0*q)
+    let a = std.f64.pow(10.0, gain/40.0)
+    let t = 2.0 * std.f64.sqrt(a) * k
+    let u = a+1.0
+    let v = a-1.0
+    match shape {
+        .LowPass => normalize((1.0-c)/2.0, 1.0-c, (1.0-c)/2.0, 1.0+k, -2.0*c, 1.0-k),
+        .HighPass => normalize((1.0+c)/2.0, -1.0-c, (1.0+c)/2.0, 1.0+k, -2.0*c, 1.0-k),
+        .Notch => normalize(1.0, -2.0*c, 1.0, 1.0+k, -2.0*c, 1.0-k),
+        .Peaking => normalize(1.0+k*a, -2.0*c, 1.0-k*a, 1.0+k/a, -2.0*c, 1.0-k/a),
+        .LowShelf => normalize(a*(u-v*c+t), 2.0*a*(v-u*c), a*(u-v*c-t), u+v*c+t, -2.0*(v+u*c), u+v*c-t),
+        .HighShelf => normalize(a*(u+v*c+t), -2.0*a*(v+u*c), a*(u+v*c-t), u-v*c+t, 2.0*(v-u*c), u-v*c-t),
+    }
+}
+
+priv fn prepare(f: Filter) -> Op fails { Error } {
+    match f {
+        .Biquad { shape, hz, q, gain_db } => .Eq(design(shape, hz, q, gain_db)?),
+        .Gate(d) | .Expander(d) => {
+            if !valid(d.threshold, -120.0, 36.0) || !valid(d.ratio, 1.0, 100.0) ||
+               !valid(d.hold, 0.0, 60000.0) || !valid(d.hysteresis, 0.0, 120.0) { fail .InvalidConfig }
+            .Down { open: amplitude(d.threshold), close: amplitude(d.threshold-d.hysteresis),
+                    slope: d.ratio-1.0, attack: pole(d.attack)?, hold: (d.hold*48.0).to_u64(),
+                    release: pole(d.release)?, gate: f is .Gate(_) }
+        },
+        .Compressor { threshold, ratio, knee, attack, release, makeup, .. } => {
+            if !valid(threshold, -120.0, 36.0) || !valid(ratio, 1.0, 1000.0) ||
+               !valid(knee, 0.0, 96.0) || !valid(makeup, -60.0, 60.0) { fail .InvalidConfig }
+            .Compress { threshold, slope: 1.0 - 1.0/ratio, knee, attack: pole(attack)?,
+                        release: pole(release)?, makeup: amplitude(makeup) }
+        },
+        .Limiter { lookahead_frames, ceiling_db, release } => {
+            if !valid(ceiling_db, -120.0, 0.0) { fail .InvalidConfig }
+            // Round down so a half-ULP conversion cannot cross the advertised ceiling.
+            let exact = std.f64.pow(10.0, ceiling_db.to_f64()/20.0)
+            let near = exact.to_f32()
+            let ceiling = if near.to_f64() > exact { std.f32.from_bits(near.to_bits()-1) } else { near }
+            .Limit { frames: lookahead_frames.to_u64(), ceiling, release: pole(release)? }
+        },
+        .ExternalInsert { slot, latency_frames, dry_fallback } => {
+            .Insert { slot: slot.to_u64(), frames: latency_frames.to_u64(), dry: dry_fallback }
+        },
+    }
+}
+
+@inline
+priv fn clean(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-18 { 0.0 } else { x.clamp(-64.0, 64.0) }
+}
+
+@derive(Copy)
+priv struct Memory { a: f32, b: f32 }
+priv fn zero_memory() -> Memory { Memory { a: 0.0, b: 0.0 } }
+
+@inline
+priv fn section(mut z: Memory, c: Coeff, x: f32) -> f32 {
+    let y = clean(c.b0*x + z.a)
+    z.a = clean(c.b1*x - c.a1*y + z.b)
+    z.b = clean(c.b2*x - c.a2*y)
+    y
+}
+
+@derive(Copy)
+priv struct Envelope {
+    left: Memory, right: Memory, gain: f32, hold: u64, open: bool,
+}
+
+priv fn reset_envelope() -> Envelope {
+    Envelope { left: zero_memory(), right: zero_memory(), gain: 1.0, hold: 0, open: false }
+}
+
+@inline
+priv fn follow(mut state: Envelope, target: f32, rise: f32, fall: f32) {
+    let a = if target > state.gain { rise } else { fall }
+    state.gain = clean(state.gain + a*(target-state.gain))
+}
+
+/// Stereo-linked peak detector. The lookahead line is advanced before this call;
+/// hold prevents recovery until the triggering peak has reached the output.
+priv fn dynamics(mut s: Envelope, op: Op, peak: f32) -> (f32, f32) {
+    match op {
+        .Down { open, close, slope, attack, hold, release, gate } => {
+            if peak >= open || (s.open && peak >= close) { s.open = true; s.hold = hold }
+            else if s.hold > 0 { s.hold -= 1 } else { s.open = false }
+            let target = if s.open { 1.0f32 } else if gate { 0.0f32 }
+                         else { std.f32.pow((peak/open).clamp(0.0, 1.0), slope) }
+            follow(mut s, target, attack, release)
+            (s.gain, 64.0)
+        },
+        .Compress { threshold, slope, knee, attack, release, makeup } => {
+            let over = decibels(peak) - threshold
+            let x = over + knee*0.5
+            let reduction = if x <= 0.0 { 0.0f32 } else if x >= knee { over } else { x*x/(2.0*knee) }
+            follow(mut s, amplitude(-reduction*slope), release, attack)
+            (s.gain*makeup, 64.0)
+        },
+        .Limit { frames, ceiling, release } => {
+            let g = if peak > ceiling { ceiling/peak } else { 1.0f32 }
+            if g <= s.gain { s.gain = g; s.hold = frames }
+            else if s.hold > 0 { s.hold -= 1 }
+            else { follow(mut s, g, release, 1.0) }
+            (s.gain, ceiling)
+        },
+        .Eq(_) | .Insert { .. } => (1.0, 64.0),
+    }
+}
+
+test "RBJ sections reject DC or preserve the designed passband" {
+    let shapes: [Shape; 6] = [.LowPass, .HighPass, .Peaking, .Notch, .LowShelf, .HighShelf]
+    for shape in shapes {
+        let s = simple()
+        s.inputs[0].strip.filters = [.Biquad { shape, hz: 1000.0, q: 0.707, gain_db: 6.0 }]
+        let e = Engine.new(Config.default())?
+        assert apply_plan(mut e, compile(s)?).is_ok()
+        let x: [f32; 128] = [0.25; 128]
+        for i in 0u64..8 {
+            e.push_input(0, 0, (i*128).to_f64(), x)?
+            e.process(0, 0)
+        }
+        let expected = match shape {
+            .HighPass => 0.0f32,
+            .LowShelf => 0.25f32*amplitude(6.0),
+            _ => 0.25f32,
+        }
+        assert (e.outputs[0].samples[127] - expected).abs() < 0.0001
+        for i in 0u64..8 {
+            for j in 0u64..128 { x[j] = tone(i*128+j, 48000.0).to_f32() }
+            e.push_input(0, 0, ((8+i)*128).to_f64(), x)?
+            e.process(0, 0)
+        }
+        let peak = e.meters.rows[1].peak_l
+        if shape is .Notch { assert peak < 0.0001 }
+        if shape is .Peaking { assert (peak - 0.8f32*amplitude(6.0)).abs() < 0.001 }
+    }
+}
+
+test "gate hysteresis, hold and expansion operate on linked channels" {
+    let settings = Dynamics { threshold: -20.0, ratio: 2.0, attack: 0.0, hold: 0.125, release: 0.0, hysteresis: 6.0 }
+    let s = simple()
+    s.inputs[0].strip.filters = [.Gate(settings)]
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    let x: [f32; 128] = [0.01; 128]
+    x[10] = 0.2
+    x[11] = 0.08
+    e.push_input(0, 0, 0.0, x)?
+    e.process(0, 0)
+    let b = e.outputs[0]
+    assert b.samples[0] == 0.0 && b.samples[10] == 0.2 && b.samples[11] == 0.08
+    assert b.samples[17] == 0.01 && b.samples[18] == 0.0 && b.samples[128+18] == 0.0
+    s.inputs[0].strip.filters = [.Expander(settings)]
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    e.push_input(0, 0, 128.0, x)?
+    e.process(0, 0)
+    assert (e.outputs[0].samples[0]-0.001).abs() < 1e-6
+}
+
+test "bus brickwall caps a +6 dBFS burst at -1 dBFS and delays its leading edge exactly" {
+    let s = simple()
+    s.buses[0].strip.filters = [.Limiter { ceiling_db: -1.0, lookahead_frames: 37, release: 30.0 }]
+    let e = Engine.new(Config.default())?
+    assert apply_plan(mut e, compile(s)?).is_ok()
+    assert e.plan.latency(0) == .Some(37)
+    let data: [f32; 128] = [0.0; 128]
+    for j in 11u64..100 { data[j] = amplitude(6.0) }
+    e.push_input(0, 0, 0.0, data)?
+    e.process(0, 0)
+    let peak = e.meters.rows[1].peak_l
+    assert peak.to_f64() <= std.f64.pow(10.0, -0.05) && peak >= 0.89125
+    assert e.meters.rows[1].reduction_db >= 6.999
+    assert e.outputs[0].samples[47] == 0.0 && e.outputs[0].samples[48] == peak
+    e.process(0, 0)
+    assert e.outputs[0].samples[8] <= peak && e.outputs[0].samples[9] == 0.0
+}

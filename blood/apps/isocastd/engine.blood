@@ -1,0 +1,370 @@
+namespace isocastd
+
+priv struct Timing { info: Metrics = Metrics {} }
+
+priv fn report(b: Bridge, timing: Timing, lost: u64) needs { Native, reactor.Reactor } {
+    let result = timing.info.clone()
+    result.shed = lost
+    result.gpu_p50_ns = Native.quantile(8, 50)*1000
+    result.gpu_p99_ns = Native.quantile(8, 99)*1000
+    result.late_p50_us = Native.quantile(0, 50)
+    result.late_p99_us = Native.quantile(0, 99)
+    result.max_late_us = Native.quantile(0, 100)
+    result.max_late_slot = Native.quantile(0, 101)
+    result.media_start_p50_us = Native.quantile(9, 50)
+    result.media_start_p99_us = Native.quantile(9, 99)
+    result.media_start_max_us = Native.quantile(9, 100)
+    result.media_start_max_slot = Native.quantile(9, 101)
+    result.fence_p99_us = Native.quantile(10, 99)
+    result.fence_max_us = Native.quantile(10, 100)
+    result.fence_max_slot = Native.quantile(10, 101)
+    result.vt_flush_p99_us = Native.quantile(11, 99)
+    result.vt_flush_max_us = Native.quantile(11, 100)
+    result.vt_flush_max_slot = Native.quantile(11, 101)
+    result.sleep_late_p99_us = Native.quantile(1, 99)
+    result.sleep_late_max_us = Native.quantile(1, 100)
+    result.sleep_late_max_slot = Native.quantile(1, 101)
+    result.sleep_p99_us = Native.quantile(2, 99)
+    result.sleep_max_us = Native.quantile(2, 100)
+    result.sleep_max_slot = Native.quantile(2, 101)
+    result.render_p99_us = Native.quantile(3, 99)
+    result.render_max_us = Native.quantile(3, 100)
+    result.render_max_slot = Native.quantile(3, 101)
+    result.vt_submit_p99_us = Native.quantile(4, 99)
+    result.vt_submit_max_us = Native.quantile(4, 100)
+    result.vt_submit_max_slot = Native.quantile(4, 101)
+    result.audio_p99_us = Native.quantile(5, 99)
+    result.audio_max_us = Native.quantile(5, 100)
+    result.audio_max_slot = Native.quantile(5, 101)
+    result.writer_send_p99_us = Native.quantile(6, 99)
+    result.writer_send_max_us = Native.quantile(6, 100)
+    result.writer_send_max_slot = Native.quantile(6, 101)
+    result.drain_p99_us = Native.quantile(7, 99)
+    result.drain_max_us = Native.quantile(7, 100)
+    result.drain_max_slot = Native.quantile(7, 101)
+    notice(b, .Stats(result))
+}
+
+priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_hw: bool, mut route: Router, mut encs: Vec<Encoder>)
+    -> Vec<View> needs { codec.VideoEncoder, codec.vt.Scope, codec.vt.Sys, frame.iosurface.Registry } fails { Fault } {
+    let hardware = codec.VideoEncoder.capabilities() ?? fail fault("VT discovery")
+    let software = hardware.video.is_empty() && !require_hw
+    let program = video_config(setup, false, rate)
+    let id = subscribe(mut route, program, PROGRAM)?
+    let stream = video_config(setup, true, rate)
+    let live = if setup.stream.enabled { subscribe(mut route, stream, STREAM)? } else { 0u64 }
+    let first = encoder(program, id, false, software)?
+    encs.push_linear(move first)
+    if live != 0 && live != id {
+        let second = encoder(stream, live, false, software)?
+        encs.push_linear(move second)
+    }
+    let iso = setup.recording.iso
+    let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let extra: Vec<View> = []
+    for src in setup.sources {
+        if src.iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(src.id)) {
+            extra.push(View { width: src.width, height: src.height, source: src.id.clone() })
+        }
+    }
+    for c in setup.canvases {
+        if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { continue }
+        extra.push(View { width: isocast.proto.dimension(c.recording, "width", c.width),
+            height: isocast.proto.dimension(c.recording, "height", c.height), canvas: c.id.clone() })
+    }
+    if extra.len() >= MAX_FILES { fail fault("too many outputs") }
+    for i in 0..extra.len() {
+        let config = program.clone()
+        config.width = extra[i].width
+        config.height = extra[i].height
+        let sid = subscribe(mut route, config, EXTRA+i)?
+        let e = encoder(config, sid, true, software)?
+        encs.push_linear(move e)
+    }
+    let _ = route.hub.drain()
+    extra
+}
+
+priv fn close_outputs(move encs: Vec<Encoder>) needs { codec.VideoEncoder, frame.iosurface.Registry } {
+    Vec.drain_with(move encs) { move enc => dispose(move enc) }
+}
+
+priv fn drain_video(b: Bridge, mut route: Router, mut encs: Vec<Encoder>, flush: bool)
+    needs { Native, codec.VideoEncoder, frame.iosurface.Registry, codec.vt.Scope, codec.vt.Sys, codec.audiotoolbox.Sys, reactor.Reactor }
+    fails { Fault } {
+    for enc in mut encs {
+        // Retire completed leases before considering a synchronous VT flush.
+        collect(b, mut route, mut enc, flush)?
+        if !flush && enc.pool.live() >= SURFACES { collect(b, mut route, mut enc, true)? }
+    }
+}
+
+priv fn drain_leases(b: Bridge, mut route: Router)
+    needs { Native, reactor.Reactor, codec.vt.Sys, codec.audiotoolbox.Sys, audiograph.coreaudio.Sys } {
+    b.disk.close()
+    route.hub.shutdown()
+    loop {
+        returns(b, mut route)
+        dispatch(b, mut route) ?? break
+        if route.audio.is_empty() && route.hub.live_packets() == 0 { break }
+        let _ = audiograph.coreaudio.mach_wait_until(audiograph.coreaudio.now_ticks()+141120)
+    }
+}
+
+// The deadline thread never touches Metal, VT, AudioToolbox or the file system.
+// Publish the exact slot and its control snapshot together. Backlog is bounded:
+// no discarded recording slot and no shifting the origin to hide a late frame.
+priv fn pace(b: Bridge) needs { Native, audiograph.coreaudio.Sys } {
+    defer b.slots.close()
+    let fps = b.ready.recv() ?? return
+    let rate = mediatime.Rate.new(fps.to_u64(), 1) ?? return
+    let period = 1000000000u32/fps
+    Native.begin_times()
+    let timer = Native.timer()
+    defer Native.timer_close(timer)
+    let rt = audiograph.coreaudio.set_realtime_thread(period, std.num.min(period, 1000000u32), period)
+    let clock = mediatime.SlotClock { origin: ticks(), rate }
+    let slot = 0i64
+    while !b.done.load(.Acquire) && !b.halt.load(.Acquire) {
+        let due = clock.tick(slot, .HalfUp) ?? break
+        let before = ticks()
+        let slept = before < due
+        if slept && !Native.wait(timer, due.to_u64()) {
+            let _ = audiograph.coreaudio.mach_wait_until(due.to_u64())
+        }
+        let now = ticks()
+        let late = elapsed_us(now, due)
+        let wait_us = if slept { elapsed_us(now, before) } else { 0u64 }
+        let reset = rt && (slot%60 == 0 || late >= 16000) && Native.policy_default()
+        let state = b.desired.with { mut v => v.clone() }
+        if b.slots.try_send(Deadline { slot, due, late, slept, wait_us, rt, reset, state }).is_err() { break }
+        slot += 1
+    }
+}
+
+priv fn elapsed_us(now: i64, origin: i64) -> u64 {
+    std.num.max(0i64, mediatime.rescale(now.saturating_sub(origin), 1000000,
+        mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+}
+
+priv fn run_media(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, issuer: compositor.Engine.Issuer)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, ipc.Shm, compositor.Compositor,
+        compositor.metal.Sys, frame.iosurface.Registry, codec.VideoEncoder, codec.vt.Sys, codec.vt.Scope,
+        codec.AudioEncoder, codec.audiotoolbox.Sys, codec.audiotoolbox.Scope, capture.Capture, capture.sck.Sys, capture.avf.Sys }
+    fails { Fault } {
+    Native.activity(true)
+    defer Native.activity(false)
+    let fps = setup.canvas.fps
+    let rate = mediatime.Rate.new(fps.to_u64(), 1) ?? fail fault("invalid frame rate")
+    let caps = compositor.Compositor.capabilities() ?? fail fault("Metal unavailable")
+    let tmp = [0u8; 1024]
+    let path = cfg.shader.clone()
+    if path.is_empty() {
+        let n = Native.embed(cfg.cache, mut tmp)
+        if n == 0 { fail fault("cannot extract embedded metallib") }
+        path = std.text.from_utf8_slice(tmp[0..n]) ?? fail fault("shader path")
+    }
+    let config = compositor.Config { shader_library_path: path.clone(), pipeline_cache_path: "${cfg.cache}/metal-pso.bin",
+        ..compositor.Config.default() }
+    let opened = try compositor.Compositor.open(config)
+    if cfg.shader.is_empty() { Native.unlink(path) }
+    let .Ok(gpu) = move opened else { fail fault("Metal initialization") }
+    defer compositor.Compositor.close(move gpu)
+    let shm = ipc.Shm.create(cfg.meter, 4096) ?? fail fault("ISOCAST_METER_SHM: cannot create exclusive region")
+    defer { ipc.Shm.unlink(cfg.meter) ?? () }
+    defer ipc.Shm.close(move shm)
+    let encs = Vec.new_linear<Encoder>()
+    defer close_outputs(move encs)
+    let route = Router { hub: codec.hub.Hub.with_keyframe_interval(fps+fps/2), audio: Set.new() }
+    let views = open_outputs(setup, rate, cfg.require_hw, mut route, mut encs)?
+    defer Native.clips_close()
+    let clips = open_clips(setup)?
+    let feeds = open_capture(setup, rate)?
+    defer { Vec.drain_with(move feeds) { move input => capture.Capture.close(move input) } }
+    let rec = audio_session(setup.recording.audio_bitrate_kbps)?
+    defer codec.AudioEncoder.close(move rec)
+    let cast = audio_session(setup.stream.audio_bitrate_kbps)?
+    defer codec.AudioEncoder.close(move cast)
+    let mix = mixer(setup, codec.audiotoolbox.priming_frames(rec))?
+    let air = mixer(setup, codec.audiotoolbox.priming_frames(cast))?
+    for i in 0..clips.len() {
+        if clips[i].audio { mix.clip = .Some(i.to_u32()); air.clip = mix.clip }
+    }
+    defer drain_leases(b, mut route)
+    let camera: Option<frame.SurfaceDesc> = .None
+    let timing = Timing {}
+    let initial_stats = compositor.metal.stats(gpu, issuer) ?? fail fault("Metal stats")
+    timing.info.sessions = route.hub.sessions()
+    timing.info.archive = initial_stats.pso_warm_loaded != 0
+    timing.info.pso_ns = initial_stats.pso_build_ns
+    timing.info.priming = mix.delay
+    // Prepare the actual Metal and VT paths before declaring time zero.
+    // The warm-up pictures go to no sink. Cached headers survive the drain;
+    // the recording/stream boundary still explicitly requests a fresh key.
+    let warm = Native.mark()
+    Native.begin_times()
+    let step = mediatime.rescale(1, mediatime.TICKS_PER_SEC, fps.to_u64(), .HalfUp, 0) ?? fail fault("warmup rate")
+    let targets: Vec<compositor.OutputSpec> = []
+    for enc in mut encs { targets.push(target(mut enc)?) }
+    let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
+    blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
+    render(mut gpu, caps, blank, targets, mut encs, step, true, 0)?
+    drain_video(b, mut route, mut encs, true)?
+    returns(b, mut route)
+    Native.span(3, warm)
+    timing.info.warmup_us = Native.quantile(3, 100)
+    Native.begin_times()
+    notice(b, .Ready)
+    if b.ready.try_send(fps).is_err() { fail fault("deadline clock unavailable") }
+    let clock = mediatime.SlotClock { origin: 0, rate }
+    let total = 0u64
+    let frame_no = 0u64
+    let iso_frames = 0u64
+    let broadcast_frames = 0u64
+    let active = false
+    let session = 0u64
+    let take_slot = 0i64
+    let take = 1u64
+    let ended = false
+    let injected = false
+    let source_failed = false
+    let previous = Demand {}
+    while !b.halt.load(.Acquire) {
+        let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
+        let slot = frame.slot
+        let due = frame.due
+        if slot == 0 { clock.origin = due }
+        timing.info.realtime = frame.rt
+        if frame.reset { timing.info.rt_policy_default += 1 }
+        Native.wake(slot.to_u64(), frame.late, frame.slept, frame.wait_us, elapsed_us(ticks(), due))
+        finish_pictures(mut gpu, mut encs)?
+        let draining = Native.mark()
+        let d = frame.state
+        let split = active && d.take == take && d.split_at > 0 && due >= d.split_at && d.record
+        let done = active && (!d.record || (d.limit != 0 && total >= d.limit))
+        let start = d.session > 0 && d.session != session
+        let arm = d.debug && !injected && active && frame_no > 0
+        let cut = d.epoch != previous.epoch || d.paused != previous.paused || d.live != previous.live
+        returns(b, mut route)
+        dispatch(b, mut route)?
+        drain_video(b, mut route, mut encs, split || done || cut || start || arm)?
+        Native.span(7, draining)
+        if done || split {
+            audio_to(b, mut route, mut mix, mut rec, mut shm, previous, PROGRAM, samples(frame_no, fps), true)?
+            report(b, timing, route.lost)
+            if b.disk.try_send(.End { split, frames: frame_no, iso_frames }).is_err() { fail fault("finalization queue") }
+            active = false
+            ended = !split
+        }
+        if start || split {
+            if start {
+                total = 0
+                for enc in mut encs { enc.retried = false }
+            }
+            session = d.session
+            take = if split { take+1 } else { 1u64 }
+            take_slot = slot
+            frame_no = 0
+            iso_frames = 0
+            source_failed = false
+            injected = false
+            active = true
+            ended = false
+            if b.disk.try_send(.Begin { take, delay: mix.delay }).is_err() { fail fault("take queue") }
+            if !split { notice(b, .Started { origin: due }) }
+        }
+        if active && d.paused != previous.paused {
+            notice(b, .PausedAt { slot: (slot-take_slot).to_u64(), file_slot: frame_no, paused: d.paused })
+        }
+        if arm && !split && !done && !d.paused {
+            injected = true
+            source_failed = !views.is_empty() && !views[0].source.is_empty() && cfg.inject.starts_with("${views[0].source}=")
+            if source_failed {
+                if b.disk.try_send(.IsoEnded).is_err() { fail fault("ISO end queue") }
+                notice(b, .Incident { frame: frame_no, iso: true, status: 0, injected: true })
+            } else {
+                for enc in mut encs { if enc.session == 1 { enc.inject = -12903 } }
+            }
+        }
+        route.disk = active && !d.paused
+        route.live = d.live
+        route.iso = !source_failed
+        if !d.running && !active { break }
+        if (!route.disk && !d.broadcast && (d.paused || ended)) || done && !d.broadcast {
+            previous = d
+            continue
+        }
+        let next_tick = clock.tick(slot+1, .HalfUp) ?? fail fault("video duration")
+        let pts = due-clock.origin+step
+        let duration = next_tick-due
+        let outputs: Vec<compositor.OutputSpec> = []
+        let extra: Vec<compositor.OutputSpec> = []
+        for enc in mut encs {
+            if enc.iso {
+                if route.disk && !source_failed { extra.push(target(mut enc)?) }
+            } else if enc.session == 1 || d.broadcast { outputs.push(target(mut enc)?) }
+        }
+        pull(mut feeds, mut camera, d.epoch)?
+        advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration)?
+        let index = if route.disk { frame_no } else { slot.to_u64() }
+        let force = start || split || cut || arm
+        if d.idr != previous.idr && d.live { route.hub.drop_slow(STREAM) ?? (); dispatch(b, mut route)? }
+        let scene = compose(setup, d, index, View { width: setup.canvas.width, height: setup.canvas.height }, camera, clips)
+        render(mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
+        for i in 0..extra.len() {
+            let isolated = compose(setup, d, index, views[i], camera, clips)
+            render(mut gpu, caps, isolated, extra[i..i+1], mut encs, duration, force, route.forced)?
+        }
+        if !extra.is_empty() { iso_frames += 1 }
+        for enc in mut encs {
+            if enc.restarted != 0 {
+                if route.disk {
+                    notice(b, .Incident { frame: frame_no, iso: false, status: enc.restarted, injected: enc.synthetic })
+                }
+                enc.restarted = 0
+            }
+        }
+        route.forced = 0
+        let stats = compositor.metal.stats(gpu, issuer) ?? fail fault("Metal counters")
+        timing.info.buffers = stats.cmd_buffers_submitted
+        timing.info.frames += 1
+        Native.gpu(stats.last_gpu_ns)
+        let audio_start = Native.mark()
+        if route.disk {
+            mix.origin = samples(slot.to_u64(), fps).saturating_sub(samples(frame_no, fps))
+            frame_no += 1
+            total += 1
+            audio_to(b, mut route, mut mix, mut rec, mut shm, d, PROGRAM, samples(frame_no, fps), false)?
+            if frame_no%6 == 0 { notice(b, .Progress { frames: frame_no, iso: iso_frames }) }
+        }
+        if d.live {
+            broadcast_frames += 1
+            audio_to(b, mut route, mut air, mut cast, mut shm, d, STREAM, samples(broadcast_frames, fps), false)?
+        }
+        Native.span(5, audio_start)
+        if slot%30 == 0 { report(b, timing, route.lost) }
+        previous = d
+    }
+    finish_pictures(mut gpu, mut encs)?
+    drain_video(b, mut route, mut encs, true)?
+    report(b, timing, route.lost)
+}
+
+test "deadline waits exclude missed slots and retain separate worker maxima" {
+    provide { Native } {
+        Native.begin_times()
+        for slot in 0u64..100 {
+            Native.wake(slot, 17, true, 16000, 33)
+        }
+        // Work ran over its budget. The following slot had no timer wait.
+        Native.wake(100, 38000, false, 0, 453000)
+        assert Native.quantile(0, 99) == 17
+        assert Native.quantile(0, 100) == 38000
+        assert Native.quantile(1, 100) == 17
+        assert Native.quantile(2, 100) == 16000
+        assert Native.quantile(9, 100) == 453000
+        assert Native.quantile(9, 101) == 100
+        Native.begin_times()
+        assert Native.quantile(0, 100) == 0 && Native.quantile(9, 100) == 0
+    }
+}

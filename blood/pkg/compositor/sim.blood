@@ -1,0 +1,316 @@
+/// Deterministic in-memory `Compositor.Sim` layer and pure planner/service tests.
+namespace compositor
+
+@derive(Copy)
+pub struct SimOptions {
+    pub caps: BackendCaps,
+    pub async_fences: bool,
+    pub simulated_gpu_ns: u64,
+    pub fault_at: Option<u64>,
+}
+
+pub fn SimOptions.default() -> SimOptions {
+    SimOptions {
+        caps: BackendCaps.apple_metal(),
+        async_fences: false,
+        simulated_gpu_ns: 250_000,
+        fault_at: .None,
+    }
+}
+
+@derive(Copy)
+priv struct SimEngine {
+    priv gen: u32,
+    priv live: bool,
+    priv next_fence: u64,
+    priv completed_fence: u64,
+    priv attempts: u64,
+}
+
+priv struct SimState {
+    priv options: SimOptions,
+    priv engines: Vec<SimEngine>,
+}
+
+priv fn sim_open(mut st: SimState) -> (u32, u32) fails { Error } {
+    let i = 0u64
+    while i < st.engines.len() && (st.engines[i].live || st.engines[i].gen == std.u32.MAX) {
+        i += 1
+    }
+    if i >= 64 { fail .BackendFault }
+    let gen = if i < st.engines.len() { st.engines[i].gen + 1 } else { 1u32 }
+    let eng = SimEngine { gen, live: true, next_fence: 0, completed_fence: 0, attempts: 0 }
+    if i == st.engines.len() { st.engines.push(eng) } else { st.engines[i] = eng }
+    (i.to_u32(), gen)
+}
+
+priv fn sim_index(st: SimState, parts: Option<(u32, u32)>) -> u64 fails { Error } {
+    let .Some((slot, gen)) = parts else { fail .InvalidEngine }
+    let i = slot.to_u64()
+    if i >= st.engines.len() || !st.engines[i].live || st.engines[i].gen != gen {
+        fail .InvalidEngine
+    }
+    i
+}
+
+priv fn new_sim_store(options: SimOptions) -> Shared<Mutex<SimState>> {
+    Shared.new_mutex(SimState { options, engines: [] })
+}
+
+pub layer Compositor.Sim(options: SimOptions): Compositor {
+    let issuer: Engine.Issuer = Engine.Issuer.next()
+    let store: Shared<Mutex<SimState>> = new_sim_store(options)
+
+    fn capabilities() -> BackendCaps { options.caps }
+
+    fn open(config: Config) -> Engine fails { Error } {
+        config.validate()?
+        let (slot, gen) = store.with_mutex { mut st => sim_open(mut st)? }
+        Engine.mint(issuer, slot, gen)
+    }
+
+    fn execute(mut e: Engine, plan: FramePlan) -> FrameResult fails { Error } {
+        let parts = e.parts(issuer)
+        store.with_mutex { mut st =>
+            let i = sim_index(st, parts)?
+            let attempt = st.engines[i].attempts
+            st.engines[i].attempts += 1
+            if st.options.fault_at == .Some(attempt) { fail .BackendFault }
+            st.engines[i].next_fence += 1
+            let fence = st.engines[i].next_fence
+            let pass_cnt = 0u32
+            let rend_cnt = 0u32
+            for po in plan.outputs {
+                match po.route {
+                    .Passthrough { .. } => pass_cnt += 1,
+                    .DirectCanvas | .Render => rend_cnt += 1,
+                }
+            }
+            let skipped = plan.path is .SkipStatic
+            let gpu_ns = if skipped || plan.path is .Passthrough { 0u64 } else { st.options.simulated_gpu_ns }
+            if !st.options.async_fences || gpu_ns == 0 {
+                st.engines[i].completed_fence = fence
+            }
+            FrameResult {
+                gpu_ns,
+                path_used: plan.path,
+                passthrough_count: pass_cnt,
+                rendered_count: rend_cnt,
+                skipped,
+                fence,
+                digest: plan.digest,
+            }
+        }
+    }
+
+    fn poll_fence(mut e: Engine, fence: u64) -> bool fails { Error } {
+        let parts = e.parts(issuer)
+        store.with_mutex { mut st =>
+            let i = sim_index(st, parts)?
+            if fence == 0 || fence <= st.engines[i].completed_fence { return true }
+            if fence > st.engines[i].next_fence { fail .InvalidConfig }
+            false
+        }
+    }
+
+    fn wait_fence(mut e: Engine, fence: u64) fails { Error } {
+        let parts = e.parts(issuer)
+        store.with_mutex { mut st =>
+            let i = sim_index(st, parts)?
+            if fence > st.engines[i].next_fence { fail .InvalidConfig }
+            if fence > st.engines[i].completed_fence {
+                st.engines[i].completed_fence = fence
+            }
+        }
+    }
+
+    fn close(move e: Engine) {
+        match e.into_parts(issuer) {
+            .Ok(parts) => store.with_mutex { mut st =>
+                if (try sim_index(st, .Some(parts))) is .Ok(i) {
+                    st.engines[i].live = false
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+priv fn mk_surface(w: u32, h: u32, fmt: frame.PixelFormat, color: frame.ColorInfo, tok: u64, epoch: u64) -> frame.SurfaceDesc {
+    frame.SurfaceDesc {
+        width: w, height: h, format: fmt, color,
+        token: frame.Token.from_bits(tok), pts: 0, duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false },
+    }
+}
+
+test "demand-driven sizing: 5K logical -> 1080p renders 1080p Bgra8, 4K P010 + 1080p NV12 renders once at 4K Rgba16Float" {
+    let caps = BackendCaps.apple_metal()
+    let scene = Scene.new(5120, 2880, 1)
+    scene.layers.push(Layer.solid(1, Rgba.new(0.2, 0.4, 0.8, 1.0), Rect.full(5120, 2880), 0))
+    scene.layers.push(Layer.solid(2, Rgba.new(1.0, 0.5, 0.0, 0.8), Rect.new(3000.0, 1600.0, 1600.0, 900.0), 1))
+
+    // 5K logical with only a 1080p 8-bit SDR NV12 (Left) output -> renders at 1920x1080 Bgra8!
+    let out_1080 = OutputSpec.new(1, 1920, 1080, .Nv12, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let p1 = plan(scene, [out_1080.clone()], 1, .None, caps)?
+    assert p1.render_width == 1920 && p1.render_height == 1080
+    assert p1.intermediate_format == .Bgra8
+    assert p1.path is .RenderPyramid
+
+    // 5K logical with 4K P010 VOD + 1080p NV12 stream -> renders ONCE at 3840x2160 Rgba16Float!
+    let out_4k = OutputSpec.new(2, 3840, 2160, .P010, frame.ColorInfo.bt709(), frame.Token.new(2, 0, 1))
+    let p2 = plan(scene, [out_4k, out_1080], 1, .None, caps)?
+    assert p2.render_width == 3840 && p2.render_height == 2160
+    assert p2.intermediate_format == .Rgba16Float
+    assert p2.path is .RenderPyramid
+    assert p2.outputs.len() == 2
+}
+
+test "passthrough matches exact fullscreen opaque surface and rejects crop, radius, alpha, rotation, key_fill and mismatch" {
+    let caps = BackendCaps.apple_metal()
+    let c709 = frame.ColorInfo.bt709()
+    let desc = mk_surface(3840, 2160, .P010, c709, frame.Token.new(3, 0, 1).bits(), 5)
+    let out_4k = OutputSpec.new(1, 3840, 2160, .P010, c709, frame.Token.new(4, 0, 1))
+    let out_1080 = OutputSpec.new(2, 1920, 1080, .Nv12, c709, frame.Token.new(5, 0, 1))
+
+    // Exact match -> Path C Passthrough (0 GPU work, 0 DRAM)
+    let s = Scene.new(3840, 2160, 5)
+    s.layers.push(Layer.surface(10, desc.clone(), Rect.full(3840, 2160), 0))
+    let p_pass = plan(s, [out_4k.clone()], 5, .None, caps)?
+    assert p_pass.path is .Passthrough
+    assert p_pass.render_width == 0 && p_pass.estimated_dram_bytes == 0
+    assert p_pass.outputs[0].route == .Passthrough { source_token: desc.token }
+
+    // Mixed: 4K output passthroughs while 1080p output renders at 1080p (not 4K!)
+    let p_mix = plan(s, [out_4k.clone(), out_1080], 5, .None, caps)?
+    assert p_mix.outputs[0].route == .Passthrough { source_token: desc.token }
+    assert p_mix.outputs[1].route is .Render
+    assert p_mix.render_width == 1920 && p_mix.render_height == 1080
+
+    // Rejected when cropped
+    let s_crop = Scene.new(3840, 2160, 5)
+    let l_crop = Layer.surface(10, desc.clone(), Rect.full(3840, 2160), 0)
+    l_crop.src_crop = Rect.new(0.1, 0.0, 0.8, 1.0)
+    s_crop.layers.push(l_crop)
+    assert plan(s_crop, [out_4k.clone()], 5, .None, caps)?.path is .RenderPyramid
+
+    // Rejected when corner_radius > 0
+    let s_rad = Scene.new(3840, 2160, 5)
+    let l_rad = Layer.surface(10, desc.clone(), Rect.full(3840, 2160), 0)
+    l_rad.corner_radius = 16.0
+    s_rad.layers.push(l_rad)
+    assert plan(s_rad, [out_4k.clone()], 5, .None, caps)?.path is .RenderPyramid
+
+    // Rejected when opacity < 1
+    let s_alpha = Scene.new(3840, 2160, 5)
+    let l_alpha = Layer.surface(10, desc.clone(), Rect.full(3840, 2160), 0)
+    l_alpha.opacity = 0.5
+    s_alpha.layers.push(l_alpha)
+    assert plan(s_alpha, [out_4k.clone()], 5, .None, caps)?.path is .RenderPyramid
+
+    // Rejected when rotated
+    let s_rot = Scene.new(3840, 2160, 5)
+    let l_rot = Layer.surface(10, desc.clone(), Rect.full(3840, 2160), 0)
+    l_rot.rotation_rad = 0.25
+    s_rot.layers.push(l_rot)
+    assert plan(s_rot, [out_4k.clone()], 5, .None, caps)?.path is .RenderPyramid
+
+    // Rejected when color range differs
+    let full_out = OutputSpec { color: frame.ColorInfo { range: .Full, ..c709 }, ..out_4k.clone() }
+    assert plan(s, [full_out], 5, .None, caps)?.path is .RenderPyramid
+
+    // Rejected when KeyAlpha requested
+    let key_out = OutputSpec { key_fill: .KeyAlpha, ..out_4k }
+    assert plan(s, [key_out], 5, .None, caps)?.path is .RenderPyramid
+}
+
+test "tile single-pass vs render pyramid, skip-static, occlusion culling and epoch gate" {
+    let caps = BackendCaps.apple_metal()
+    let c_center = frame.ColorInfo { chroma_site: .Center, ..frame.ColorInfo.bt709() }
+    let c_left = frame.ColorInfo.bt709()
+
+    let s = Scene.new(3840, 2160, 10)
+    // Layer 1 (z=0): stale surface from epoch 8 -> must be filtered out!
+    let stale_desc = mk_surface(3840, 2160, .Nv12, c_left, frame.Token.new(1, 0, 1).bits(), 8)
+    s.layers.push(Layer.surface(1, stale_desc, Rect.full(3840, 2160), 0))
+    // Layer 2 (z=1): occluded background solid -> behind layer 3!
+    s.layers.push(Layer.solid(2, Rgba.new(1.0, 0.0, 0.0, 1.0), Rect.full(3840, 2160), 1))
+    // Layer 3 (z=5): fullscreen opaque ramp10 -> occludes layer 2!
+    s.layers.push(Layer.ramp10(3, Rect.full(3840, 2160), 5))
+    // Layer 4 (z=6): translucent pip above layer 3 -> kept!
+    let pip = Layer.solid(4, Rgba.new(0.0, 1.0, 0.0, 0.5), Rect.new(100.0, 100.0, 400.0, 300.0), 6)
+    pip.corner_radius = 12.0
+    s.layers.push(pip)
+
+    let out_center = OutputSpec.new(1, 3840, 2160, .P010, c_center, frame.Token.new(2, 0, 1))
+    let out_left = OutputSpec.new(1, 3840, 2160, .P010, c_left, frame.Token.new(2, 0, 1))
+
+    // Center chroma + single 1:1 YUV output -> Path A TileSinglePass (32x32)
+    let pt = plan(s, [out_center], 10, .None, caps)?
+    assert pt.dropped_stale_layers == 1
+    assert pt.culled_layers == 1
+    assert pt.layers.len() == 2 && pt.layers[0].id == 3 && pt.layers[1].id == 4
+    assert pt.path == .TileSinglePass { tile_size: 32 }
+    assert pt.intermediate_format == .Rgba16Float
+
+    // Left chroma -> Path B-RT RenderPyramid (never TileSinglePass, avoiding tile seams!)
+    let pl = plan(s, [out_left.clone()], 10, .None, caps)?
+    assert pl.path is .RenderPyramid
+    assert pl.estimated_dram_bytes > pt.estimated_dram_bytes
+
+    // SkipStatic on identical digest
+    let p_skip = plan(s, [out_left], 10, .Some(pl.digest), caps)?
+    assert p_skip.path is .SkipStatic && p_skip.estimated_dram_bytes == 0
+
+    // DirectCanvas optimization when Bgra8 output matches render canvas
+    let s_sdr = Scene.new(1920, 1080, 10)
+    s_sdr.layers.push(Layer.solid(1, Rgba.new(0.1, 0.2, 0.3, 1.0), Rect.full(1920, 1080), 0))
+    let out_bgra = OutputSpec.new(7, 1920, 1080, .Bgra8, frame.ColorInfo { matrix: .Rgb, ..c_left }, frame.Token.new(3, 0, 1))
+    let p_direct = plan(s_sdr, [out_bgra], 10, .None, caps)?
+    assert p_direct.direct_output_id == .Some(7)
+    assert p_direct.outputs[0].route is .DirectCanvas
+}
+
+test "sim service, async fences, disabled fail-closed and cross-issuer rejection" {
+    let caps = BackendCaps.apple_metal()
+    let scene = Scene.new(1920, 1080, 1)
+    scene.layers.push(Layer.test_pattern(1, 42, 7, Rect.full(1920, 1080), 0))
+    let out = OutputSpec.new(1, 1920, 1080, .Nv12, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let fp = plan(scene, [out], 1, .None, caps)?
+
+    let opts = SimOptions { async_fences: true, fault_at: .Some(1), ..SimOptions.default() }
+    provide { Compositor.Sim(opts) } {
+        assert Compositor.capabilities()?.preferred_tile_size == 32
+        let eng = Compositor.open(Config.default())?
+        defer Compositor.close(move eng)
+
+        let res = Compositor.execute(mut eng, fp)?
+        assert !res.skipped && res.rendered_count == 1 && res.passthrough_count == 0
+        assert res.fence == 1 && res.gpu_ns == 250_000
+        assert !Compositor.poll_fence(mut eng, res.fence)?
+        Compositor.wait_fence(mut eng, res.fence)?
+        assert Compositor.poll_fence(mut eng, res.fence)?
+
+        // Injected fault on 2nd attempt
+        assert (try Compositor.execute(mut eng, fp)) is .Err(.BackendFault)
+
+        // Foreign issuer rejected without closing valid engine
+        let foreign = Engine.mint(Engine.Issuer.next(), 0, 1)
+        let bad = try Compositor.poll_fence(mut foreign, 1)
+        foreign.abandon()
+        assert bad is .Err(.InvalidEngine)
+    }
+
+    provide { Compositor.Disabled } {
+        assert (try Compositor.capabilities()) is .Err(.Disabled)
+        let open_disabled = match try Compositor.open(Config.default()) {
+            .Ok(e) => { Compositor.close(move e); false },
+            .Err(err) => err is .Disabled,
+        }
+        assert open_disabled
+        let orphan = Engine.mint(Engine.Issuer.next(), 0, 1)
+        let res = try Compositor.poll_fence(mut orphan, 1)
+        Compositor.close(move orphan)
+        assert res is .Err(.Disabled)
+    }
+}
