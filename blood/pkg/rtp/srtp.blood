@@ -1,0 +1,65 @@
+namespace rtp
+
+@derive(Copy, Eq) pub enum SrtpProfile { Aes128CmSha180, AeadAes128Gcm }
+pub struct SrtpKeys {
+    pub client_key: std.crypto.Secret<Vec<u8>>, pub server_key: std.crypto.Secret<Vec<u8>>,
+    pub client_salt: std.crypto.Secret<Vec<u8>>, pub server_salt: std.crypto.Secret<Vec<u8>>,
+}
+pub fn SrtpKeys.wipe(move keys: SrtpKeys) {
+    let SrtpKeys { client_key, server_key, client_salt, server_salt } = move keys
+    client_key.wipe(); server_key.wipe(); client_salt.wipe(); server_salt.wipe()
+}
+
+/// RFC 5764 EXTRACTOR-dtls_srtp output. Caller retains and wipes its input.
+pub fn split_dtls_srtp_material(material: [u8], profile: SrtpProfile) -> SrtpKeys fails { Error } {
+    let salt = if profile == .Aes128CmSha180 { 14u64 } else { 12u64 }
+    if material.len() != 32 + 2 * salt { fail .Malformed }
+    SrtpKeys { client_key: std.crypto.Secret.new(material[..16].to_vec()),
+        server_key: std.crypto.Secret.new(material[16..32].to_vec()),
+        client_salt: std.crypto.Secret.new(material[32..32+salt].to_vec()),
+        server_salt: std.crypto.Secret.new(material[32+salt..].to_vec()) }
+}
+
+/// One provisioned association. Production implementations own keys, ROC,
+/// SRTCP index and replay state and release plaintext only after verification.
+pub service Srtp default Srtp.Disabled {
+    fn protect_rtp(packet: [u8]) -> Vec<u8> fails { Error }
+    fn unprotect_rtp(packet: [u8]) -> Vec<u8> fails { Error }
+    fn protect_rtcp(packet: [u8]) -> Vec<u8> fails { Error }
+    fn unprotect_rtcp(packet: [u8]) -> Vec<u8> fails { Error }
+}
+pub layer Srtp.Disabled: Srtp {
+    fn protect_rtp(_packet: [u8]) -> Vec<u8> fails { Error } { fail .Disabled }
+    fn unprotect_rtp(_packet: [u8]) -> Vec<u8> fails { Error } { fail .Disabled }
+    fn protect_rtcp(_packet: [u8]) -> Vec<u8> fails { Error } { fail .Disabled }
+    fn unprotect_rtcp(_packet: [u8]) -> Vec<u8> fails { Error } { fail .Disabled }
+}
+/// Tests only: no confidentiality, authentication or replay protection.
+pub layer Srtp.PassthroughSim: Srtp {
+    fn protect_rtp(packet: [u8]) -> Vec<u8> { packet.to_vec() }
+    fn unprotect_rtp(packet: [u8]) -> Vec<u8> { packet.to_vec() }
+    fn protect_rtcp(packet: [u8]) -> Vec<u8> { packet.to_vec() }
+    fn unprotect_rtcp(packet: [u8]) -> Vec<u8> { packet.to_vec() }
+}
+
+test "DTLS-SRTP exporter order and exact lengths" {
+    let bytes = [i.to_u8() for i in 0u64..60]
+    for n in [56u64, 60] {
+        let profile = if n == 60 { SrtpProfile.Aes128CmSha180 } else { SrtpProfile.AeadAes128Gcm }
+        let keys = split_dtls_srtp_material(bytes[..n], profile)?
+        defer keys.wipe()
+        assert keys.client_key.expose_bytes()[0] == 0 && keys.server_key.expose_bytes()[0] == 16
+        assert keys.client_salt.expose_bytes()[0] == 32 && keys.server_salt.expose_bytes()[0] == (n/2+16).to_u8()
+    }
+    provide { Srtp.Disabled } { assert (try Srtp.protect_rtp(bytes)).is_err() }
+    provide { Srtp.PassthroughSim } { assert Srtp.unprotect_rtcp(Srtp.protect_rtcp(bytes)?)? == bytes }
+}
+
+test "DTLS-SRTP rejects crossed profile lengths" {
+    for n in [56u64, 60] {
+        let profile = if n == 60 { SrtpProfile.AeadAes128Gcm } else { SrtpProfile.Aes128CmSha180 }
+        let result = try split_dtls_srtp_material(Vec.filled(n, 0u8), profile)
+        let refused = match move result { .Ok(keys) => { keys.wipe(); false }, .Err(e) => e == .Malformed }
+        assert refused
+    }
+}

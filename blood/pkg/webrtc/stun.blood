@@ -1,0 +1,209 @@
+namespace webrtc
+
+@derive(Copy, Eq, Show) pub enum Error {
+    Malformed, Limit, Unsupported, Integrity, Fingerprint, Credentials, RoleConflict,
+    Expired, MissingMux, Direction, Codec, Closed, PreconditionRequired, Precondition, ContentType,
+}
+
+/// Supply an audited short-term credential MAC in production.
+pub service Mac {
+    fn sign(key: [u8], data: [u8]) -> [u8; 20] fails { Error }
+    fn verify(key: [u8], data: [u8], tag: [u8]) -> bool fails { Error }
+}
+/// Standard-library oracle for simulation and RFC vectors only.
+pub layer Mac.Sim: Mac {
+    fn sign(key: [u8], data: [u8]) -> [u8; 20] { std.crypto.hmac_sha1(key, data) }
+    fn verify(key: [u8], data: [u8], tag: [u8]) -> bool { std.crypto.hmac_sha1_verify(key, data, tag) }
+}
+
+@derive(Copy, Eq) pub enum Binding { Request, Success, Failure }
+pub struct Stun {
+    pub kind: Binding, pub transaction: [u8; 12], pub username: str = "",
+    pub priority: Option<u32> = .None, pub use_candidate: bool = false,
+    pub controlling: Option<u64> = .None, pub controlled: Option<u64> = .None,
+    pub mapped: Option<std.sys.SocketAddr> = .None,
+    pub code: u16 = 0, pub reason: str = "", pub fingerprint: bool = true,
+}
+
+priv fn xor_address(v: [u8], mask: [u8]) -> std.sys.SocketAddr fails { Error } {
+    if v.len() != 8 && v.len() != 20 { fail .Malformed }
+    let port = std.bytes.load_u16_be(v, 2) ^ 0x2112
+    if v[1] == 1 && v.len() == 8 {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(v, 4) ^ 0x2112a442), port)
+    }
+    if v[1] != 2 || v.len() != 20 { fail .Malformed }
+    let octets = [0u8; 16]
+    for i in 0u64..16 { octets[i] = v[i+4] ^ mask[i] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+}
+
+/// Validates framing and the optional CRC, not the MAC. Use authenticate
+/// for ICE: the exact padding bytes covered by the sender must be retained.
+pub fn parse_stun(d: [u8]) -> Stun fails { Error } {
+    let (message, _) = decode_stun(d)?
+    message
+}
+
+priv fn decode_stun(d: [u8]) -> (Stun, u64) fails { Error } {
+    if d.len() < 20 || d.len() > 65535 || d.len() % 4 != 0 || std.bytes.load_u16_be(d, 2).to_u64() != d.len()-20 ||
+        std.bytes.load_u32_be(d, 4) != 0x2112a442 { fail .Malformed }
+    let kind: Binding = match std.bytes.load_u16_be(d, 0) {
+        1 => .Request, 0x101 => .Success, 0x111 => .Failure, _ => fail .Unsupported,
+    }
+    let transaction = [0u8; 12]
+    let _ = std.slice.copy_from(mut transaction, d[8..20])
+    let m = Stun { kind, transaction, fingerprint: false }
+    let integrity_at = 0u64
+    let at = 20u64
+    let count = 0u64
+    while at < d.len() {
+        count += 1
+        if count > 128 { fail .Limit }
+        let id = std.bytes.load_u16_be(d, at)
+        let n = std.bytes.load_u16_be(d, at+2).to_u64()
+        let end = at + 4 + n
+        if end > d.len() || (integrity_at != 0 && id != 0x8028) { fail .Malformed }
+        let v = d[at+4..end]
+        match id {
+            6 => {
+                if n == 0 || n > 763 || !m.username.is_empty() { fail .Malformed }
+                m.username = std.text.from_utf8_slice(v) ?? fail .Malformed
+            },
+            8 => { if n != 20 { fail .Integrity }; integrity_at = at },
+            9 => {
+                if n < 4 || n > 767 || m.code != 0 || (v[2] & 7) < 3 || (v[2] & 7) > 6 || v[3] > 99 { fail .Malformed }
+                m.code = (v[2] & 7).to_u16() * 100 + v[3].to_u16()
+                m.reason = std.text.from_utf8_slice(v[4..]) ?? fail .Malformed
+                if std.text.char_count(m.reason) >= 128 { fail .Malformed }
+            },
+            0x20 => {
+                if m.mapped.is_some() { fail .Malformed }
+                m.mapped = .Some(xor_address(v, d[4..20])?)
+            },
+            0x24 => {
+                if n != 4 || m.priority.is_some() { fail .Malformed }
+                m.priority = .Some(std.bytes.load_u32_be(v, 0))
+            },
+            0x25 => { if n != 0 || m.use_candidate { fail .Malformed }; m.use_candidate = true },
+            0x8029 | 0x802a => {
+                if n != 8 || m.controlled.is_some() || m.controlling.is_some() { fail .Malformed }
+                let tie = std.bytes.load_u64_be(v, 0)
+                if id == 0x8029 { m.controlled = .Some(tie) } else { m.controlling = .Some(tie) }
+            },
+            0x8028 => {
+                if n != 4 || end != d.len() || std.bytes.load_u32_be(v, 0) != (std.hash.crc32(d[..at]) ^ 0x5354554e) { fail .Fingerprint }
+                m.fingerprint = true
+            },
+            _ => { if id < 0x8000 { fail .Unsupported } },
+        }
+        at = (end + 3) & 0xfffffffcu64
+    }
+    if (kind == .Failure) != (m.code != 0) || (kind == .Success) != m.mapped.is_some() { fail .Malformed }
+    (m, integrity_at)
+}
+
+priv fn integrity_input(d: [u8], at: u64) -> Vec<u8> fails { Error } {
+    if at == 0 { fail .Integrity }
+    let prefix = d[..at].to_vec()
+    prefix.put_u16_be(2, (at + 4).to_u16())
+    prefix
+}
+pub fn compute_integrity_input(d: [u8]) -> Vec<u8> fails { Error } {
+    let (_, at) = decode_stun(d)?
+    integrity_input(d, at)?
+}
+pub fn authenticate(d: [u8], key: [u8]) -> Stun needs { Mac } fails { Error } {
+    let (m, at) = decode_stun(d)?
+    let input = integrity_input(d, at)?
+    if key.is_empty() || !Mac.verify(key, input, d[at+4..at+24])? { fail .Integrity }
+    m
+}
+
+priv fn attr(mut d: Vec<u8>, id: u16, value: [u8]) {
+    d.push_u16_be(id); d.push_u16_be(value.len().to_u16()); d.push_bytes(value)
+    while d.len() % 4 != 0 { d.push(0) }
+}
+
+/// A nonempty key signs the message. Empty keys are for unauthenticated
+/// STUN discovery only. A parsed message is always re-signed from scratch.
+pub fn Stun.build(m: Stun, key: [u8]) -> Vec<u8> needs { Mac } fails { Error } {
+    if m.username.len() > 508 || m.reason.len() > 508 || std.text.char_count(m.reason) >= 128 || (m.controlling.is_some() && m.controlled.is_some()) ||
+        (m.kind == .Success) != m.mapped.is_some() || (m.kind == .Failure) != (m.code != 0) { fail .Malformed }
+    let d: Vec<u8> = []
+    d.push_u16_be(match m.kind { .Request => 1, .Success => 0x101, .Failure => 0x111 })
+    d.push_u16_be(0); d.push_u32_be(0x2112a442); d.push_bytes(m.transaction)
+    if !m.username.is_empty() { attr(mut d, 6, m.username) }
+    if m.priority is .Some(n) { d.push_u32_be(0x00240004); d.push_u32_be(n) }
+    if m.use_candidate { d.push_u32_be(0x00250000) }
+    if m.controlling is .Some(n) { d.push_u32_be(0x802a0008); d.push_u64_be(n) }
+    if m.controlled is .Some(n) { d.push_u32_be(0x80290008); d.push_u64_be(n) }
+    if m.mapped is .Some(peer) {
+        let v: Vec<u8> = [0, if peer.is_v4() { 1u8 } else { 2u8 }]
+        v.push_u16_be(peer.port() ^ 0x2112)
+        match peer.ip() {
+            .V4(ip) => v.push_u32_be(ip.bits() ^ 0x2112a442),
+            .V6(ip) => {
+                let octets = ip.octets()
+                for i in 0u64..16 { v.push(octets[i] ^ d[i+4]) }
+            },
+        }
+        attr(mut d, 0x20, v)
+    }
+    if m.code != 0 {
+        if m.code < 300 || m.code > 699 { fail .Malformed }
+        let v: Vec<u8> = [0, 0, (m.code / 100).to_u8(), (m.code % 100).to_u8()]
+        v.push_bytes(m.reason)
+        attr(mut d, 9, v)
+    }
+    if !key.is_empty() {
+        d.put_u16_be(2, (d.len() + 4).to_u16())
+        let tag = Mac.sign(key, d)?
+        attr(mut d, 8, tag)
+    }
+    let extra = if m.fingerprint { 8u64 } else { 0u64 }
+    d.put_u16_be(2, (d.len()-20+extra).to_u16())
+    if m.fingerprint {
+        let crc = std.hash.crc32(d) ^ 0x5354554e
+        d.push_u32_be(0x80280004); d.push_u32_be(crc)
+    }
+    d
+}
+
+test "RFC 5769 sections 2.1-2.3 HMAC, arbitrary padding, IPv4, IPv6 and FINGERPRINT" {
+    let vectors = [
+        "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf",
+        "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96",
+        "010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c",
+    ]
+    let password = "VOkJxbRl1RmTxUk/WvJxBt"
+    provide { Mac.Sim } {
+        for i in 0u64..3 {
+            let d = std.enc.hex_decode_vec(vectors[i])?
+            let m = authenticate(d, password)?
+            assert m.fingerprint && compute_integrity_input(d)?.len() + 32 == d.len()
+            if i == 0 { assert m.username == "evtj:h6vY" && m.controlled.is_some() }
+            else {
+                let ip = if i == 1 { "192.0.2.1" } else { "2001:db8:1234:5678:11:2233:4455:6677" }
+                assert m.mapped == .Some(std.sys.SocketAddr.parse_ip(ip, 32853)?)
+            }
+            assert authenticate(m.build(password)?, password)?.mapped == m.mapped
+            assert (try authenticate(d, "wrong")).is_err()
+            let last = d.len() - 1
+            d[last] ^= 1
+            assert (try parse_stun(d)).is_err()
+        }
+    }
+}
+
+test "fuzz STUN parser" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = [0, 1, 0, 0, 33, 18, 164, 66]
+    d.push_bytes([0u8; 12])
+    let id = [6u16, 8, 9, 32, 36, 37, 0x8028, 0x802a]
+    attr(mut d, id[t.pick(8)], t.bytes(32))
+    d.put_u16_be(2, (d.len()-20).to_u16())
+    if seed % 2 == 0 { d[t.pick(d.len())] = t.pick(256).to_u8() }
+    assert match (try parse_stun(d)) {
+        .Ok(m) => m.transaction[0] == d[8] && m.transaction[11] == d[19],
+        .Err(_) => true,
+    }
+}

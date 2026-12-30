@@ -1,0 +1,171 @@
+namespace chat.twitch
+
+pub enum EventSubFrame {
+    Welcome { session_id: str, keepalive_sec: u64 }, Keepalive, Reconnect { url: str },
+    Revocation { sub_type: str, status: str }, Notification(chat.Event), Ignored(str),
+}
+
+priv fn string(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+priv fn number(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+priv fn actor(n: std.json.DocNode, prefix: str) -> chat.Author {
+    chat.Author { id: string(n, "${prefix}_id"), login: string(n, "${prefix}_login"),
+                  display_name: string(n, "${prefix}_name") }
+}
+
+priv fn chat_message(n: std.json.DocNode, channel: str, ts_ms: u64) -> chat.Event fails { Error } {
+    let id = string(n, "message_id")
+    let a = actor(n, "chatter_user")
+    if !valid_id(id) || !valid_id(a.id) { fail .InvalidFrame }
+    a.color_rgb = chat.parse_hex_color(string(n, "color"))
+    if n.get("badges") is .Some(bs) {
+        let it = bs.elems()
+        while it.next(bs) is .Some(b) && a.badges.len() < 32 {
+            add_badge(mut a, string(b, "set_id"), string(b, "id"))
+        }
+    }
+    let .Some(msg) = n.get("message") else { fail .InvalidFrame }
+    let parts: Vec<chat.Part> = []
+    if msg.get("fragments") is .Some(fs) {
+        let it = fs.elems()
+        while it.next(fs) is .Some(f) && parts.len() < 257 {
+            let value = string(f, "text")
+            let kind = string(f, "type")
+            if kind == "emote" && f.get("emote") is .Some(em) {
+                parts.push(.Emote { id: string(em, "id"), name: value })
+            } else if kind == "mention" { parts.push(.Mention(value)) }
+            else { parts.push(.Text(value)) }
+        }
+    }
+    let reply: Option<chat.Reply> = .None
+    if n.get("reply") is .Some(r) && r.is_object() {
+        reply = .Some(chat.Reply { parent_id: string(r, "parent_message_id"),
+            parent_author: string(r, "parent_user_name"), parent_text: string(r, "parent_message_body") })
+    }
+    .Chat(chat.Message { site: .Twitch, channel: channel.clone(), id, author: a,
+        text: string(msg, "text"), parts, reply, ts_ms,
+        highlighted: string(n, "message_type") == "channel_points_highlighted" })
+}
+
+priv fn notification(kind: str, n: std.json.DocNode, ts_ms: u64) -> Option<chat.Event> fails { Error } {
+    let channel = if kind == "channel.raid" { string(n, "to_broadcaster_user_login") }
+                  else { string(n, "broadcaster_user_login") }
+    let e: chat.Event = match kind {
+        "channel.chat.message" => chat_message(n, channel, ts_ms)?,
+        "channel.follow" => .Follow { seq: 0, site: .Twitch, channel, user: actor(n, "user"), ts_ms },
+        "channel.subscribe" => .Subscribe { seq: 0, site: .Twitch, channel, user: actor(n, "user"),
+            tier: string(n, "tier"), months: 1, message: "", ts_ms,
+            is_gift: n.get("is_gift") is .Some(g) && g.as_bool() == .Some(true) },
+        "channel.raid" => .Raid { seq: 0, site: .Twitch, channel,
+            from_user: actor(n, "from_broadcaster_user"), viewers: number(n, "viewers"), ts_ms },
+        "channel.poll.begin" | "channel.poll.progress" | "channel.poll.end" => {
+            let choices: Vec<chat.PollChoice> = []
+            if n.get("choices") is .Some(cs) {
+                let it = cs.elems()
+                while it.next(cs) is .Some(c) && choices.len() < 32 {
+                    choices.push(chat.PollChoice { id: string(c, "id"), title: string(c, "title"), votes: number(c, "votes") })
+                }
+            }
+            let status = string(n, "status")
+            if status.is_empty() { status = kind.strip_prefix("channel.poll.") ?? "active" }
+            .Poll { seq: 0, site: .Twitch, channel, id: string(n, "id"), title: string(n, "title"), choices, status, ts_ms }
+        },
+        "channel.channel_points_custom_reward_redemption.add" => {
+            let .Some(reward) = n.get("reward") else { fail .InvalidFrame }
+            .Redemption { seq: 0, site: .Twitch, channel, id: string(n, "id"), user: actor(n, "user"),
+                title: string(reward, "title"), input: string(n, "user_input"), cost: number(reward, "cost"), ts_ms }
+        },
+        "channel.chat.message_delete" => {
+            let message_id = string(n, "message_id")
+            if !valid_id(message_id) { fail .InvalidFrame }
+            .Delete { seq: 0, site: .Twitch, channel, message_id, ts_ms }
+        },
+        "channel.chat.clear" | "channel.chat.clear_user_messages" => {
+            let id = string(n, "target_user_id")
+            let user_id: Option<str> = if kind == "channel.chat.clear_user_messages" && valid_id(id) { .Some(id) } else { .None }
+            .Clear { seq: 0, site: .Twitch, channel, user_id, ts_ms }
+        },
+        _ => return .None,
+    }
+    if !valid_id(e.header().channel) { fail .InvalidFrame }
+    .Some(e.sanitized(0))
+}
+
+/// Decode one complete UTF-8 WebSocket message. No payload appears in errors.
+pub fn parse_eventsub(json_bytes: [u8], now_ms: u64) -> EventSubFrame fails { Error } {
+    if json_bytes.len() > 65536 { fail .TooLarge }
+    let doc = std.json.Doc.parse_bytes_with(json_bytes, .{ max_depth: 16, surrogates: .Reject }) ?? fail .InvalidFrame
+    let root = doc.root()
+    let .Some(meta) = root.get("metadata") else { fail .InvalidFrame }
+    let kind = string(meta, "message_type")
+    if kind == "session_keepalive" { return .Keepalive }
+    let .Some(payload) = root.get("payload") else { fail .InvalidFrame }
+    match kind {
+        "session_welcome" | "session_reconnect" => {
+            let .Some(s) = payload.get("session") else { fail .InvalidFrame }
+            if kind == "session_reconnect" {
+                let url = string(s, "reconnect_url")
+                let parsed = std.url.parse_view(url) ?? fail .InvalidFrame
+                if parsed.scheme != "wss" || parsed.host.is_empty() || !parsed.userinfo.is_empty() { fail .InvalidFrame }
+                return .Reconnect { url }
+            }
+            let session_id = string(s, "id")
+            if session_id.is_empty() || session_id.len() > 256 { fail .InvalidFrame }
+            .Welcome { session_id, keepalive_sec: number(s, "keepalive_timeout_seconds") }
+        },
+        "revocation" | "notification" => {
+            let sub_type = string(meta, "subscription_type")
+            let status = ""
+            if payload.get("subscription") is .Some(sub) {
+                if sub_type.is_empty() { sub_type = string(sub, "type") }
+                status = string(sub, "status")
+            }
+            if kind == "revocation" {
+                return .Revocation { sub_type: chat.sanitize(sub_type, 200), status: chat.sanitize(status, 100) }
+            }
+            let .Some(n) = payload.get("event") else { fail .InvalidFrame }
+            if notification(sub_type, n, now_ms)? is .Some(e) { .Notification(e) } else { .Ignored("unsupported subscription") }
+        },
+        _ => .Ignored("unsupported frame"),
+    }
+}
+
+priv fn envelope(kind: str) -> str {
+    "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"$kind\"},\"payload\":{\"event\":{\"broadcaster_user_login\":\"room\",\"to_broadcaster_user_login\":\"room\",\"message_id\":\"m\",\"chatter_user_id\":\"42\",\"message\":{\"text\":\"Hi\",\"fragments\":[{\"type\":\"emote\",\"text\":\"Hi\",\"emote\":{\"id\":\"12\"}}]},\"badges\":[{\"set_id\":\"vip\",\"id\":\"1\"}],\"reward\":{\"cost\":500},\"choices\":[{\"title\":\"A\",\"votes\":7}],\"target_user_id\":\"9\"}}}"
+}
+
+test "EventSub session lifecycle and bounded decode" {
+    assert parse_eventsub("{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"s\",\"keepalive_timeout_seconds\":10}}}", 0)? is .Welcome { keepalive_sec: 10, .. }
+    assert parse_eventsub("{\"metadata\":{\"message_type\":\"session_keepalive\"}}", 0)? is .Keepalive
+    assert parse_eventsub("{\"metadata\":{\"message_type\":\"session_reconnect\"},\"payload\":{\"session\":{\"reconnect_url\":\"wss://example.org/ws\"}}}", 0)? is .Reconnect { .. }
+    assert parse_eventsub("{\"metadata\":{\"message_type\":\"revocation\"},\"payload\":{\"subscription\":{\"type\":\"test\",\"status\":\"revoked\"}}}", 0)? is .Revocation { status, .. } && status == "revoked"
+    assert parse_eventsub(envelope("other"), 0)? is .Ignored(_)
+    assert (try parse_eventsub("[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]", 0)) is .Err(.InvalidFrame)
+    assert (try parse_eventsub(std.bytes.Bytes.zeroed(65537).view_of(), 0)) is .Err(.TooLarge)
+}
+
+test "EventSub chat, follow, subscription, raid, poll, reward and moderation" {
+    let types = ["chat.message", "follow", "subscribe", "raid", "poll.begin", "poll.progress", "poll.end",
+        "channel_points_custom_reward_redemption.add", "chat.message_delete", "chat.clear", "chat.clear_user_messages"]
+    let expected = ["chat", "follow", "subscribe", "raid", "poll", "poll", "poll", "redemption", "delete", "clear", "clear"]
+    for i in 0..types.len() {
+        let .Notification(e) = parse_eventsub(envelope("channel.${types[i]}"), 13)? else { assert false; return }
+        assert e.header().kind == expected[i] && e.header().ts_ms == 13
+        let _ = std.json.Doc.parse(chat.to_json(e))?
+        if e is .Chat(m) { assert m.author.is_vip && m.parts[0] is .Emote { .. } }
+        if e is .Poll { choices, .. } { assert choices[0].votes == 7 }
+        if i == 9 { assert e is .Clear { user_id: .None, .. } }
+        if i == 10 { assert e is .Clear { user_id: .Some(id), .. } && id == "9" }
+    }
+}
+
+test "EventSub fuzz" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    raw.push_str(envelope("channel.chat.message"))
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    let _ = try parse_eventsub(raw, seed)
+    let _ = try parse_eventsub(raw.view_of()[0..t.pick(raw.len())], seed)
+}

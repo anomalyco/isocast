@@ -1,0 +1,160 @@
+namespace chat.youtube
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidResponse, TooLarge, InvalidQuery }
+
+pub struct PollResult {
+    pub events: Vec<chat.Event>, pub next_page_token: Option<str>, pub poll_interval_ms: u64,
+}
+
+priv fn string(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn flag(n: std.json.DocNode, key: str) -> bool {
+    n.get(key) is .Some(v) && v.as_bool() == .Some(true)
+}
+
+priv fn author(item: std.json.DocNode, snippet: std.json.DocNode) -> chat.Author {
+    let a = chat.Author { id: string(snippet, "authorChannelId") }
+    let .Some(n) = item.get("authorDetails") else { return a }
+    if a.id.is_empty() { a.id = string(n, "channelId") }
+    a.display_name = string(n, "displayName")
+    a.is_broadcaster = flag(n, "isChatOwner")
+    a.is_mod = flag(n, "isChatModerator")
+    a.is_sub = flag(n, "isChatSponsor")
+    if a.is_broadcaster { a.badges.push(chat.Badge { id: "owner", label: "Owner" }) }
+    if a.is_mod { a.badges.push(chat.Badge { id: "moderator", label: "Moderator" }) }
+    if a.is_sub { a.badges.push(chat.Badge { id: "member", label: "Member" }) }
+    if flag(n, "isVerified") { a.badges.push(chat.Badge { id: "verified", label: "Verified" }) }
+    a
+}
+
+priv fn event(item: std.json.DocNode, room: str, ts_ms: u64) -> Option<chat.Event> fails { Error } {
+    let .Some(s) = item.get("snippet") else { fail .InvalidResponse }
+    let kind = string(s, "type")
+    let channel = room.clone()
+    if kind == "messageDeletedEvent" {
+        let .Some(d) = s.get("messageDeletedDetails") else { fail .InvalidResponse }
+        let message_id = string(d, "deletedMessageId")
+        if message_id.is_empty() { fail .InvalidResponse }
+        return .Some(.Delete { seq: 0, site: .YouTube, channel, message_id, ts_ms })
+    }
+    if kind == "userBannedEvent" {
+        let .Some(d) = s.get("userBannedDetails") else { fail .InvalidResponse }
+        let .Some(user) = d.get("bannedUserDetails") else { fail .InvalidResponse }
+        let id = string(user, "channelId")
+        if id.is_empty() { fail .InvalidResponse }
+        return .Some(.Clear { seq: 0, site: .YouTube, channel, user_id: .Some(id), ts_ms })
+    }
+    if kind == "newSponsorEvent" || kind == "memberMilestoneChatEvent" {
+        let key = if kind == "newSponsorEvent" { "newSponsorDetails" } else { "memberMilestoneChatDetails" }
+        let tier = ""
+        let months = 1u64
+        let message = string(s, "displayMessage")
+        if s.get(key) is .Some(d) {
+            tier = string(d, "memberLevelName")
+            if d.get("memberMonth") is .Some(m) { months = m.as_u64() ?? 1 }
+            if d.get("userComment") is .Some(t) { message = t.as_str() ?? message }
+        }
+        return .Some(.Subscribe { seq: 0, site: .YouTube, channel, user: author(item, s),
+            tier, months, is_gift: false, message, ts_ms })
+    }
+    let text = string(s, "displayMessage")
+    match kind {
+        "textMessageEvent" => {
+            if s.get("textMessageDetails") is .Some(d) { text = string(d, "messageText") }
+        },
+        "superChatEvent" => {
+            if s.get("superChatDetails") is .Some(d) {
+                let comment = string(d, "userComment")
+                if !comment.is_empty() { text = comment }
+                if text.is_empty() { text = string(d, "amountDisplayString") }
+            }
+        },
+        "superStickerEvent" => {
+            if s.get("superStickerDetails") is .Some(d) && d.get("superStickerMetadata") is .Some(m) {
+                let alt = string(m, "altText")
+                if !alt.is_empty() { text = alt }
+            }
+        },
+        _ => return .None,
+    }
+    let id = string(item, "id")
+    if id.is_empty() { fail .InvalidResponse }
+    .Some(.Chat(chat.Message { site: .YouTube, channel, id, author: author(item, s), text,
+        highlighted: kind != "textMessageEvent", ts_ms }))
+}
+
+/// The host supplies the receive time, keeps the opaque page token and waits the indicated interval.
+pub fn parse_live_chat_response(json_bytes: [u8], channel: str, now_ms: u64) -> PollResult fails { Error } {
+    if json_bytes.len() > 1048576 || channel.len() > 800 { fail .TooLarge }
+    let doc = std.json.Doc.parse_bytes_with(json_bytes, .{ max_depth: 16, surrogates: .Reject }) ?? fail .InvalidResponse
+    let root = doc.root()
+    let .Some(items) = root.get("items") else { fail .InvalidResponse }
+    if !items.is_array() { fail .InvalidResponse }
+    if items.len() > 2000 { fail .TooLarge }
+    let events: Vec<chat.Event> = []
+    let it = items.elems()
+    while it.next(items) is .Some(item) {
+        if event(item, channel, now_ms)? is .Some(e) { events.push(e.sanitized(0)) }
+    }
+    let next_page_token: Option<str> = .None
+    if root.get("nextPageToken") is .Some(v) {
+        let token = v.as_str() ?? fail .InvalidResponse
+        if token.len() > 4096 { fail .TooLarge }
+        if !token.is_empty() { next_page_token = .Some(token) }
+    }
+    let interval = if root.get("pollingIntervalMillis") is .Some(v) { v.as_u64() ?? 5000 } else { 5000u64 }
+    PollResult { events, next_page_token, poll_interval_ms: std.num.clamp(interval, 1000, 60000) }
+}
+
+/// Query string without '?' or credentials. The transport supplies authorization.
+pub fn build_list_query(live_chat_id: str, page_token: Option<str>, max_results: u64) -> str fails { Error } {
+    if live_chat_id.is_empty() || live_chat_id.len() > 4096 { fail .InvalidQuery }
+    let out = "part=id%2Csnippet%2CauthorDetails&liveChatId="
+    std.url.encode_component(mut out, live_chat_id)
+    if page_token is .Some(token) && !token.is_empty() {
+        if token.len() > 4096 { fail .InvalidQuery }
+        out.push("&pageToken=")
+        std.url.encode_component(mut out, token)
+    }
+    out.push("&maxResults=${std.num.clamp(max_results, 200, 2000)}")
+    out
+}
+
+priv fn page() -> str {
+    let s = "{\"items\":[{\"id\":\"m\",\"snippet\":{\"type\":\"textMessageEvent\",\"textMessageDetails\":{\"messageText\":\"Hi\\u202e\"}},"
+    s.push("\"authorDetails\":{\"channelId\":\"a\",\"displayName\":\"Jo\",\"isChatOwner\":true,\"isChatModerator\":true,\"isChatSponsor\":true,\"isVerified\":true}},")
+    s.push("{\"id\":\"s\",\"snippet\":{\"type\":\"superChatEvent\",\"superChatDetails\":{\"userComment\":\"wow\"}}},")
+    s.push("{\"id\":\"p\",\"snippet\":{\"type\":\"superStickerEvent\",\"superStickerDetails\":{\"superStickerMetadata\":{\"altText\":\"yay\"}}}},")
+    s.push("{\"snippet\":{\"type\":\"newSponsorEvent\",\"newSponsorDetails\":{\"memberLevelName\":\"Gold\"}}},")
+    s.push("{\"snippet\":{\"type\":\"memberMilestoneChatEvent\",\"memberMilestoneChatDetails\":{\"memberMonth\":5,\"userComment\":\"Happy\"}}},")
+    s.push("{\"snippet\":{\"type\":\"messageDeletedEvent\",\"messageDeletedDetails\":{\"deletedMessageId\":\"m\"}}},")
+    s.push("{\"snippet\":{\"type\":\"userBannedEvent\",\"userBannedDetails\":{\"bannedUserDetails\":{\"channelId\":\"a\"}}}}],")
+    s.push("\"nextPageToken\":\"p+/=\",\"pollingIntervalMillis\":10}")
+    s
+}
+
+test "live chat, payments, membership, moderation and cursors" {
+    let p = parse_live_chat_response(page(), "room", 44)?
+    assert p.next_page_token == .Some("p+/=") && p.poll_interval_ms == 1000 && p.events.len() == 7
+    assert p.events[0] is .Chat(m) && m.text == "Hi" && m.author.badges.len() == 4 && m.ts_ms == 44
+    assert p.events[1] is .Chat(m) && m.highlighted && m.text == "wow"
+    assert p.events[2] is .Chat(m) && m.highlighted && m.text == "yay"
+    assert p.events[3] is .Subscribe { tier, .. } && tier == "Gold"
+    assert p.events[4] is .Subscribe { months: 5, message, .. } && message == "Happy"
+    assert p.events[5] is .Delete { message_id, .. } && message_id == "m"
+    assert p.events[6] is .Clear { user_id: .Some(id), .. } && id == "a"
+    assert parse_live_chat_response("{\"items\":[],\"pollingIntervalMillis\":90000}", "room", 44)?.poll_interval_ms == 60000
+    let query = build_list_query("id &=🎥", p.next_page_token, 5000)?
+    assert query.ends_with("liveChatId=id%20%26%3D%F0%9F%8E%A5&pageToken=p%2B%2F%3D&maxResults=2000")
+}
+
+test "YouTube fuzz" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    raw.push_str(page())
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    let _ = try parse_live_chat_response(raw, "room", seed)
+    let _ = try parse_live_chat_response(raw.view_of()[0..t.pick(raw.len())], "room", seed)
+}

@@ -1,0 +1,196 @@
+/// A Dispatch exposes just the current request. The reactor can yield while
+/// the engine works, then resume with Session.respond; no callbacks or waits.
+namespace obsws
+
+pub struct Request {
+    pub command: Command
+    pub request_type: str
+    pub data_json: str
+    pub id_json: str
+}
+
+pub struct Reply {
+    pub status: RequestStatus = .Success
+    pub data_json: str = ""
+    pub comment: str = ""
+}
+
+pub fn Reply.success(data_json: str) -> Reply { Reply { data_json: data_json.clone() } }
+pub fn Reply.failure(status: RequestStatus, comment: str) -> Reply { Reply { status, comment: comment.clone() } }
+
+/// Pass only the requests implemented by the engine.
+pub fn Reply.version(platform: str, description: str, available: Vec<str>) -> Reply {
+    let data = "{\"obsVersion\":\"30.2.0\",\"obsWebSocketVersion\":\"$VERSION\",\"rpcVersion\":$RPC_VERSION,"
+    data.push("\"availableRequests\":${std.json.encode(available)},\"supportedImageFormats\":[\"png\"],")
+    data.push("\"platform\":${std.json.encode(platform)},\"platformDescription\":${std.json.encode(description)}}")
+    Reply { data_json: move data }
+}
+
+priv fn valid_object(text: str) -> bool {
+    let doc = std.json.Doc.parse_with(text, surrogates: .Reject) ?? std.json.Doc.new()
+    doc.root().is_object()
+}
+
+priv fn append_result(mut out: str, req: Request, reply: Reply) -> bool {
+    let status = reply.status
+    let data = reply.data_json.len != 0 && reply.data_json != "null"
+    if status is .Success && data && !valid_object(reply.data_json) { status = .RequestProcessingFailed }
+    let ok = status is .Success
+    out.push("{\"requestType\":${std.json.encode(req.request_type)},")
+    if req.id_json.len != 0 { out.push("\"requestId\":${req.id_json},") }
+    out.push("\"requestStatus\":{\"result\":$ok,\"code\":${status.code()}")
+    if !ok && reply.comment.len != 0 { out.push(",\"comment\":${std.json.encode(reply.comment)}") }
+    out.push("}")
+    if ok && data { out.push(",\"responseData\":"); out.push(reply.data_json) }
+    out.push("}")
+    ok
+}
+
+priv const MAX_BATCH_BYTES: u64 = 16777216
+
+priv struct Pending {
+    priv queue: Vec<Request> = []
+    priv at: u64 = 0
+    priv batch: bool = false
+    priv halt: bool = false
+    priv out: str = ""
+}
+
+priv fn request_id(d: std.json.DocNode, optional: bool) -> str fails { Error } {
+    if d.get("requestId") is .Some(id) {
+        if !id.is_str() && !id.is_number() { fail Error { code: 4004 } }
+        return raw_json(id)
+    }
+    if !optional { fail Error { code: 4003 } }
+    ""
+}
+
+priv fn request(d: std.json.DocNode, batch: bool) -> Request fails { Error } {
+    let id_json = request_id(d, batch)?
+    let kind = ""
+    if d.get("requestType") is .Some(name_node) {
+        if !batch && !name_node.is_str() { fail Error { code: 4004 } }
+        kind = name_node.as_str() ?? ""
+    } else if !batch { fail Error { code: 4003 } }
+    let empty = std.json.Doc.new()
+    let data = field(d, "requestData") ?? empty.root()
+    let command = parse_command(kind, data)
+    let data_json = if data.is_object() { raw_json(data) } else { "{}" }
+    Request { command, request_type: move kind, data_json, id_json }
+}
+
+priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
+    if !batch { return Pending { queue: [request(d, false)?], out: "{\"op\":7,\"d\":" } }
+    let id = request_id(d, false)?
+    if field(d, "executionType") is .Some(mode) {
+        let .Some(n) = mode.as_i64() else { fail Error { code: 4004 } }
+        if n < 0 || n > 2 { fail Error { code: 4005 } }
+        if n != 0 { fail Error { code: 4012 } }
+    }
+    if field(d, "variables").is_some() { fail Error { code: 4012 } }
+    let halt = false
+    if field(d, "haltOnFailure") is .Some(h) {
+        let .Some(b) = h.as_bool() else { fail Error { code: 4004 } }
+        halt = b
+    }
+    let .Some(list) = d.get("requests") else { fail Error { code: 4003 } }
+    if !list.is_array() { fail Error { code: 4004 } }
+    if list.len() > 128 { fail Error { code: 4005 } }
+    let p = Pending { batch, halt, out: "{\"op\":9,\"d\":{\"requestId\":$id,\"results\":[" }
+    if p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
+    let cursor = list.elems()
+    let budget = 10000.0f64
+    while cursor.next(list) is .Some(node) {
+        let req = request(node, true)?
+        if req.command is .Sleep(ms) {
+            if ms > budget { req.command = .Invalid(.RequestFieldOutOfRange) }
+            else { budget -= ms }
+        }
+        p.queue.push(move req)
+    }
+    move p
+}
+
+/// Resolve protocol errors in sequence. Later commands never reach the engine
+/// after a failed result in a haltOnFailure batch.
+priv fn advance(mut p: Pending, reply: Option<view Reply>) -> Action fails { Error } {
+    let answered = false
+    while p.at < p.queue.len() {
+        let req = p.queue[p.at]
+        let status: RequestStatus = match req.command {
+            .Unknown(_) => .UnknownRequestType
+            .Invalid(reason) => reason
+            .Sleep(_) if !p.batch => .UnsupportedRequestBatchExecutionType
+            _ => .Success
+        }
+        if status is .Success && (answered || reply.is_none()) { return .Dispatch }
+        if p.at != 0 { p.out.push(",") }
+        let ok = if status is .Success {
+            let .Some(result) = reply else { fail Error { code: 4000 } }
+            if p.batch && result.status is .Success && result.data_json.len > MAX_BATCH_BYTES { fail Error { code: 1009 } }
+            answered = true
+            append_result(mut p.out, req, result)
+        } else { append_result(mut p.out, req, Reply { status }) }
+        if p.batch && p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
+        p.at += 1
+        if !ok && p.halt { break }
+    }
+    p.out.push(if p.batch { "]}}" } else { "}" })
+    let bytes = text_frame(p.out)
+    p = Pending {}
+    .Write(move bytes)
+}
+
+test "RequestResponse preserves escaped ids, validates data and rejects unknown names" {
+    let s = ready()?
+    assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"a\\\"b\"}}")? is .Dispatch
+    let assert .Some(req) = s.request()
+    assert req.command is .GetVersion
+    let assert .Write(bytes) = s.respond(Reply.version("linux", "example", ["GetVersion"]))
+    let text = wire_text(bytes.view_of())?
+    let doc = std.json.Doc.parse(text)?
+    let assert .Some(op) = doc.root().get("op")
+    assert op.as_u64() == .Some(7)
+    assert text.contains("\"requestId\":\"a\\\"b\"") && text.contains("\"result\":true,\"code\":100")
+    assert text.contains("\"availableRequests\":[\"GetVersion\"]")
+    let assert .Write(unknown) = send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"Missing\",\"requestId\":\"n\"}}")?
+    assert wire_text(unknown.view_of())?.contains("\"result\":false,\"code\":204")
+    assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetStats\",\"requestId\":\"s\"}}")? is .Dispatch
+    let assert .Write(bad) = s.respond(Reply.success("{}},\"op\":5"))
+    assert wire_text(bad.view_of())?.contains("\"result\":false,\"code\":702")
+}
+
+test "SerialRealtime halts at engine or protocol errors and retains item ids" {
+    let s = ready()?
+    let header = "{\"op\":8,\"d\":{\"requestId\":\"batch\",\"executionType\":0,\"haltOnFailure\":true,\"requests\":["
+    let body = "{\"requestType\":\"StartRecord\",\"requestId\":\"item\"},{\"requestType\":\"StopRecord\"},{\"requestType\":\"StartStream\"}]}}"
+    assert send(mut s, "$header$body")? is .Dispatch
+    let assert .Some(first) = s.request()
+    assert first.command is .StartRecord
+    assert s.respond(Reply {}) is .Dispatch
+    let assert .Some(second) = s.request()
+    assert second.command is .StopRecord
+    let assert .Write(bytes) = s.respond(Reply.failure(.OutputNotRunning, "no \"output\""))
+    let text = wire_text(bytes.view_of())?
+    assert text.starts_with("{\"op\":9,\"d\":{\"requestId\":\"batch\",\"results\":[")
+    assert text.contains("\"requestId\":\"item\"") && text.contains("\"code\":501") && !text.contains("StartStream")
+    let _ = std.json.Doc.parse(text)?
+    let assert .Write(missing) = send(mut s, "$header{},$body")?
+    assert wire_text(missing.view_of())?.contains("\"code\":203")
+    assert s.request().is_none()
+    let no_halt = "{\"op\":8,\"d\":{\"requestId\":\"id\",\"requests\":[{\"requestType\":\"Missing\"},{\"requestType\":\"GetVersion\"}]}}"
+    assert send(mut s, no_halt)? is .Dispatch
+    let assert .Write(both) = s.respond(Reply {})
+    let results = wire_text(both.view_of())?
+    assert results.contains("\"code\":204") && results.contains("\"code\":100")
+}
+
+test "batch limits are checked before dispatch" {
+    let s = ready()?
+    let text = "{\"op\":8,\"d\":{\"requestId\":\"id\",\"requests\":[{}"
+    for _ in 0..128u64 { text.push(",{}") }
+    text.push("]}}")
+    assert send(mut s, text)? is .Close { code: 4005, .. }
+    let t = ready()?
+    assert send(mut t, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":1,\"requests\":[]}}")? is .Close { code: 4012, .. }
+}

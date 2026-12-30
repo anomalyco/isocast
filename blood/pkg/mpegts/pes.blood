@@ -1,0 +1,131 @@
+namespace mpegts
+
+priv struct Pes {
+    priv pid: u16
+    priv codec: Codec
+    priv data: Vec<u8> = []
+    priv key: bool = false
+    priv cut: bool = false
+}
+
+priv fn discard(mut pes: Pes, mut output: Output) {
+    if !pes.data.is_empty() {
+        output.buffered -= pes.data.len()
+        output.counts.pes_dropped = output.counts.pes_dropped.saturating_add(1)
+        pes.data = []
+    }
+    pes.cut = true
+}
+
+priv fn pes_header(codec: Codec, pts: i64, dts: Option<i64>, size: u64) -> Vec<u8> fails { Error } {
+    let extra = if dts.is_some() { 10u64 } else { 5u64 }
+    let id = if video(codec) { 0xe0u8 } else if codec == .Aac { 0xc0u8 } else { 0xbdu8 }
+    let header: Vec<u8> = [0, 0, 1, id]
+    if video(codec) { header.push_u16_be(0) }
+    else {
+        if size > 65532 - extra { fail .SizeLimit }
+        header.push_u16_be((size + 3 + extra).to_u16())
+    }
+    header.push(0x80)
+    header.push(if dts.is_some() { 0xc0 } else { 0x80 })
+    header.push(extra.to_u8())
+    put_timestamp(mut header, if dts.is_some() { 0x30 } else { 0x20 }, pts)
+    if dts is .Some(t) { put_timestamp(mut header, 0x10, t) }
+    header
+}
+
+@derive(Copy)
+priv struct Timing {
+    priv offset: u64
+    priv pts: Option<i64> = .None
+    priv dts: Option<i64> = .None
+}
+
+priv fn timing(d: [u8], mut clock: ClockUnwrapper) -> Timing fails { Error } {
+    if d.len() < 9 || (d[6] & 0xc0) != 0x80 { fail .Pes }
+    if (d[6] & 0x30) != 0 { fail .Scrambled }
+    let length = std.bytes.load_u16_be(d, 4).to_u64()
+    let offset = 9 + d[8].to_u64()
+    if (length != 0 && length + 6 != d.len()) || offset >= d.len() { fail .Pes }
+    let flags = d[7] & 0xc0
+    if flags == 0 { return Timing { offset } }
+    if flags == 0x40 { fail .Timestamp }
+    if flags == 0x80 {
+        let raw = timestamp(d[9..offset], 0x20)?
+        return Timing { offset, pts: .Some(clock.unwrap(raw, false)) }
+    }
+    // Lift DTS first. PTS is relative to that very DTS, not the previous
+    // presentation time: B pictures can move backwards over the rollover.
+    let pts = timestamp(d[9..offset], 0x30)?
+    let raw = timestamp(d[14..offset], 0x10)?
+    let dts = clock.unwrap(raw, false)
+    Timing { offset, pts: .Some(dts.saturating_add(delta(pts, dts))), dts: .Some(dts) }
+}
+
+priv fn finish_pes(mut pes: Pes, mut output: Output) {
+    if pes.data.is_empty() { return }
+    let t = timing(pes.data, mut output.clock) catch { reason => {
+        corrupt(mut output, reason)
+        discard(mut pes, mut output)
+        return
+    } }
+    output.buffered -= pes.data.len()
+    let data = std.mem.replace(mut pes.data, [])
+    data.consume(t.offset)
+    output.queued += data.len()
+    output.events.push_back(.Packet(.{ pid: pes.pid, codec: pes.codec, pts_90k: t.pts,
+        dts_90k: t.dts, keyframe: pes.key, discontinuity: pes.cut, data }))
+    output.counts.pes_emitted = output.counts.pes_emitted.saturating_add(1)
+    pes.cut = false
+}
+
+// Empty assembly is the drain state: after any fault ignore continuations
+// until a new PUSI. Bound all live assemblies together as well as each PID.
+priv fn append_pes(mut pes: Pes, h: Header, payload: [u8], mut output: Output) fails { Error } {
+    if h.start {
+        finish_pes(mut pes, mut output)
+        pes.key = h.key
+    } else if pes.data.is_empty() { return }
+    if payload.len() + pes.data.len() > output.limit || output.buffered + payload.len() > 67_108_864 {
+        if pes.data.is_empty() { output.counts.pes_dropped = output.counts.pes_dropped.saturating_add(1) }
+        fail .SizeLimit
+    }
+    output.buffered += payload.len()
+    pes.data.push_bytes(payload)
+    if pes.data.len() < 6 { return }
+    let d = pes.data.view_of()
+    if !std.bytes.eq(d[..3], b"\x00\x00\x01") { fail .Pes }
+    let length = std.bytes.load_u16_be(d, 4).to_u64()
+    if length == 0 {
+        if !video(pes.codec) && (!(pes.codec is .Other) || (d[3] & 0xf0) != 0xe0) { fail .Pes }
+        return
+    }
+    if length + 6 > output.limit { fail .SizeLimit }
+    if d.len() > length + 6 { fail .Pes }
+    if d.len() == length + 6 { finish_pes(mut pes, mut output) }
+}
+
+
+test "a split bounded PES header reassembles and a prematurely restarted PES is dropped" {
+    let wire: Vec<u8> = []
+    let pat = Writer { pid: 0 }
+    let pmt = Writer { pid: 4096 }
+    let w = Writer { pid: 256 }
+    let table = make_pmt(256, [Stream { pid: 256, codec: .Aac }], 0)?
+    packetize(mut pat, false, .None, [0u8], make_pat(4096), mut wire)
+    packetize(mut pmt, false, .None, [0u8], table, mut wire)
+    let prefix = pes_header(.Aac, 9000, .None, 3)?
+    let _ = emit(mut w, true, false, .None, prefix, b"ab", mut wire)
+    let _ = emit(mut w, true, false, .None, b"", prefix.view_of()[..5], mut wire)
+    let _ = emit(mut w, false, false, .None, prefix.view_of()[5..], b"xyz", mut wire)
+    let d = Demuxer.new(.{ max_pes_bytes: 17 })
+    d.feed(wire)
+    d.flush()
+    assert d.stats().pes_emitted == 1 && d.stats().pes_dropped == 1
+    while d.poll() is .Some(event) {
+        if event is .Packet(unit) {
+            assert unit.pts_90k == .Some(9000) && unit.discontinuity
+            assert std.bytes.eq(unit.data, b"xyz")
+        }
+    }
+}

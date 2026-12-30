@@ -1,0 +1,164 @@
+/// RFC 9725 HTTP metadata and conditional resource operations. The caller
+/// owns routing, bearer issuance, generation of strong tags and all I/O.
+namespace webrtc
+
+pub const TRICKLE: str = "application/trickle-ice-sdpfrag"
+pub struct IceServer { pub uri: str, pub username: str = "", pub credential: str = "" }
+pub struct Request {
+    pub resource_url: str, pub authorization: str, pub if_match: str = "", pub content_type: str = "",
+}
+pub struct Response {
+    pub status: u16, pub location: str = "", pub etag: str = "", pub links: Vec<str> = [],
+    pub accept_patch: str = "", pub content_type: str = "", pub body: str = "",
+}
+pub struct Restart { pub etag: str, pub answer: str }
+pub struct Patch { pub fragment: Description, pub response: Response }
+pub struct Session {
+    priv resource_url: str, priv authorization: str, priv etag: str, priv sdp: str,
+    priv kind: Kind, priv mids: Vec<str>, priv ufrag: str, priv pwd: str, priv closed: bool = false,
+}
+
+priv fn header_text(value: str) -> bool { plain(value) && std.text.is_ascii(value) && !value.contains("\"") && !value.contains("\\") }
+
+pub fn IceServer.link(server: IceServer) -> str fails { Error } {
+    let uri = server.uri
+    if !header_text(uri) || uri.contains("<") || uri.contains(">") || uri.contains(" ") { fail .Malformed }
+    let pair = std.text.split_once(uri, ":") ?? fail .Malformed
+    let turn = pair.before == "turn" || pair.before == "turns"
+    if pair.after.is_empty() || (!turn && pair.before != "stun" && pair.before != "stuns") { fail .Malformed }
+    let link = "<$uri>; rel=\"ice-server\""
+    if !server.username.is_empty() || !server.credential.is_empty() {
+        if !turn || !header_text(server.username) || !header_text(server.credential) { fail .Malformed }
+        link.push("; username=\"${server.username}\"; credential=\"${server.credential}\"")
+    }
+    link
+}
+
+priv fn strong_tag(tag: str) -> str fails { Error } {
+    if !header_text(tag) || tag.contains(" ") || tag.len() > 256 { fail .Malformed }
+    "\"$tag\""
+}
+
+/// Pass a raw token and an unquoted opaque ETag. Requests carry complete
+/// Authorization and If-Match field values, including scheme and quotes.
+pub fn Session.new(resource_url: str, token: str, etag: str, answer: Answer) -> Session fails { Error } {
+    if !header_text(resource_url) || resource_url.contains(" ") || resource_url.contains("#") { fail .Malformed }
+    if resource_url.starts_with("https://") {
+        let url = std.url.parse(resource_url) ?? fail .Malformed
+        if !url.userinfo.is_empty() || url.host.is_empty() { fail .Malformed }
+    } else if !resource_url.starts_with("/") || resource_url.starts_with("//") { fail .Malformed }
+    if !header_text(token) || token.contains(" ") { fail .Credentials }
+    let s = parse_sdp(answer.sdp)?
+    if s.bundle.is_empty() { fail .Malformed }
+    let kind = Kind.Audio
+    let found = false
+    for m in s.media {
+        if m.mid == s.bundle[0] { kind = m.kind; found = true }
+    }
+    if !found { fail .Malformed }
+    Session { kind, resource_url: resource_url.clone(), authorization: "Bearer $token", etag: strong_tag(etag)?,
+        sdp: answer.sdp.clone(), mids: s.bundle.clone(), ufrag: answer.peer_ufrag.clone(), pwd: answer.peer_pwd.clone() }
+}
+
+pub fn Session.created(s: Session, servers: [IceServer]) -> Response fails { Error } {
+    if s.closed { fail .Closed }
+    if servers.len() > 16 { fail .Limit }
+    let links = [server.link()? for server in servers]
+    Response { status: 201, location: s.resource_url.clone(), etag: s.etag.clone(), links,
+        accept_patch: TRICKLE, content_type: "application/sdp", body: s.sdp.clone() }
+}
+
+priv fn authorize(s: Session, req: Request) fails { Error } {
+    if !std.crypto.ct_eq(s.authorization, req.authorization) { fail .Credentials }
+    if s.closed || s.resource_url != req.resource_url { fail .Closed }
+}
+
+/// Regular trickle produces 204 without an ETag. For If-Match: * supply
+/// fresh local ICE credentials in a prebuilt answer fragment and a new tag.
+/// Commit the generation only after validating both fragments.
+pub fn Session.patch(mut s: Session, req: Request, body: str, restart: Option<Restart>) -> Patch fails { Error } {
+    authorize(s, req)?
+    if !std.text.eq_ignore_ascii_case(req.content_type, TRICKLE) { fail .ContentType }
+    if req.if_match.is_empty() { fail .PreconditionRequired }
+    let replace = req.if_match == "*"
+    if !replace && req.if_match != s.etag { fail .Precondition }
+    let fragment = parse_sdpfrag(body)?
+    if fragment.media.len() != 1 || s.mids.is_empty() || fragment.media[0].mid != s.mids[0] { fail .Malformed }
+    if !fragment.bundle.is_empty() && fragment.bundle != s.mids { fail .Malformed }
+    let m = fragment.media[0]
+    if m.kind != s.kind { fail .Malformed }
+    if (m.transport.ufrag.is_empty() != m.transport.pwd.is_empty()) ||
+        (!m.transport.ufrag.is_empty() && (!fragment.transport.ufrag.is_empty() || !fragment.transport.pwd.is_empty())) { fail .Credentials }
+    let remote = credentials(m.transport, fragment.transport)?
+    for c in m.candidates { if !c.ufrag.is_empty() && c.ufrag != remote.ufrag { fail .Credentials } }
+    if !replace {
+        if remote.ufrag != s.ufrag || remote.pwd != s.pwd || restart.is_some() { fail .Precondition }
+        return Patch { fragment, response: Response { status: 204 } }
+    }
+    let .Some(next) = restart else { fail .Unsupported }
+    let tag = strong_tag(next.etag)?
+    if tag == s.etag || remote.ufrag == s.ufrag || remote.pwd == s.pwd { fail .Precondition }
+    let local = parse_sdpfrag(next.answer)?
+    if local.media.len() != 1 || local.media[0].mid != s.mids[0] { fail .Malformed }
+    let fresh = credentials(local.media[0].transport, local.transport)?
+    let current = parse_sdp(s.sdp)?
+    if current.transport.ufrag == fresh.ufrag || current.transport.pwd == fresh.pwd { fail .Precondition }
+    current.transport.ufrag = fresh.ufrag.clone(); current.transport.pwd = fresh.pwd.clone()
+    for i in 0..current.media.len() {
+        if current.media[i].mid == m.mid {
+            if current.media[i].kind != m.kind || local.media[0].kind != m.kind { fail .Malformed }
+            current.media[i].candidates = local.media[0].candidates.clone()
+            current.media[i].complete = local.media[0].complete
+        }
+    }
+    let updated = build_sdp(current)?
+    s.ufrag = remote.ufrag.clone(); s.pwd = remote.pwd.clone()
+    s.etag = tag.clone(); s.sdp = move updated
+    Patch { fragment, response: Response { status: 200, etag: tag, content_type: TRICKLE, body: next.answer.clone() } }
+}
+
+/// DELETE ignores If-Match. A second call sees an absent resource.
+pub fn Session.delete(mut s: Session, req: Request) -> Response fails { Error } {
+    authorize(s, req)?
+    s.closed = true
+    Response { status: 200 }
+}
+
+pub fn http_status(error: Error) -> u16 {
+    match error {
+        .Closed => 404, .PreconditionRequired => 428, .Precondition => 412, .ContentType => 415,
+        .Credentials | .Integrity => 401, .Direction | .Codec | .MissingMux | .Unsupported => 422,
+        .Malformed | .Limit | .RoleConflict | .Expired | .Fingerprint => 400,
+    }
+}
+
+test "WHIP resource, Link, trickle fragment, conditional PATCH, ICE restart and DELETE" {
+    let peer = Config { ufrag: "EsAw", pwd: "P2uYro0UCOQ4zxjKXaWCBui1", fingerprint: [8; 32] }
+    let cfg = Config { ufrag: "demo", pwd: "v0123456789012345678901", fingerprint: [9; 32] }
+    let a = answer_whip_offer(build_whip_offer(peer)?, cfg)?
+    let s = Session.new("/session/42", "example", "v1", a)?
+    let created = s.created([IceServer { uri: "stun:stun.example.org" },
+        IceServer { uri: "turn:turn.example.org?transport=udp", username: "user", credential: "password" }])?
+    assert created.status == 201 && created.links[0] == "<stun:stun.example.org>; rel=\"ice-server\""
+    let req = Request { resource_url: created.location.clone(), authorization: "Bearer example", content_type: TRICKLE }
+    let frag = "a=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ice-ufrag:EsAw\r\na=ice-pwd:P2uYro0UCOQ4zxjKXaWCBui1\r\n"
+    frag.push("a=candidate:1 1 UDP 2122260223 192.0.2.1 61764 typ host\r\na=end-of-candidates\r\n")
+    assert build_sdpfrag(parse_sdpfrag(frag)?)? == frag
+    assert (try s.patch(req, frag, .None)) is .Err(.PreconditionRequired)
+    req.if_match = "\"stale\""
+    assert (try s.patch(req, frag, .None)) is .Err(.Precondition)
+    req.if_match = created.etag.clone()
+    let ok = s.patch(req, frag, .None)?
+    assert ok.response.status == 204 && ok.response.etag.is_empty() && ok.fragment.media[0].complete
+    req.if_match = "*"
+    let update = frag.replace("EsAw", "next").replace("P2uY", "Z2uY")
+    let local = frag.replace("EsAw", "newL").replace("P2uY", "W2uY")
+    let result = s.patch(req, update, .Some(Restart { etag: "v2", answer: local }))?
+    assert result.response.status == 200 && result.response.etag == "\"v2\""
+    req.if_match = created.etag.clone()
+    assert (try s.patch(req, frag, .None)) is .Err(.Precondition)
+    req.authorization = "Bearer wrong"
+    assert (try s.delete(req)) is .Err(.Credentials)
+    req.authorization = "Bearer example"
+    assert s.delete(req)?.status == 200 && (try s.delete(req)) is .Err(.Closed)
+}

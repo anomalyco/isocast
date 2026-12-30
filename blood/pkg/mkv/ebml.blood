@@ -1,0 +1,181 @@
+/// EBML VINTs (RFC 8794, as updated by RFC 9559). IDs include the marker;
+/// sizes exclude it. Only size VINTs have an unknown value.
+namespace mkv
+
+@derive(Eq, Show)
+pub struct Error { pub field: str, pub reason: str }
+
+priv fn bad(field: str, reason: str) -> Error {
+    Error { field: field.clone(), reason: reason.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Id, Size }
+
+@derive(Copy, Eq, Show)
+pub struct Vint { pub width: u64, pub value: u64, pub unknown: bool }
+
+priv const MARKER8: u64 = 0x0100_0000_0000_0000
+priv const LIVE: u64 = 0x01ff_ffff_ffff_ffff
+
+priv fn width(first: u8) -> u64 fails { Error } {
+    if first == 0 { fail bad("vint", "missing marker") }
+    let n = 1u64
+    while (first.to_u64() & (256u64 >> n)) == 0 { n += 1 }
+    n
+}
+
+priv fn check_id(id: u64, n: u64) fails { Error } {
+    let marker = 1u64 << (7 * n)
+    let minimum = if n == 1 { 0u64 } else { (marker >> 7) - 1 }
+    if id < marker + minimum || id >= marker * 2 - 1 {
+        fail bad("id", "reserved or noncanonical element id")
+    }
+}
+
+pub fn read_uint(data: [u8]) -> u64 fails { Error } {
+    if data.len() > 8 { fail bad("integer", "more than eight bytes") }
+    let x = 0u64
+    for byte in data { x = (x << 8) | byte.to_u64() }
+    x
+}
+
+pub fn read_int(data: [u8]) -> i64 fails { Error } {
+    let x = read_uint(data)?
+    if data.len() == 0 || data.len() == 8 || data[0] < 128 { return x.to_i64() }
+    (x | (std.u64.MAX << (8 * data.len()))).to_i64()
+}
+
+pub fn read_float(data: [u8]) -> f64 fails { Error } {
+    match data.len() {
+        0 => 0.0,
+        4 => std.f32.from_bits(std.bytes.load_u32_be(data, 0)).to_f64(),
+        8 => std.f64.from_bits(std.bytes.load_u64_be(data, 0)),
+        _ => fail bad("float", "expected zero, four or eight bytes"),
+    }
+}
+
+pub fn read_vint(data: [u8], kind: Kind) -> Vint fails { Error } {
+    if data.len() == 0 { fail bad("vint", "missing first byte") }
+    let n = width(data[0])?
+    if data.len() < n { fail bad("vint", "truncated") }
+    let raw = read_uint(data[0..n])?
+    if kind == .Id {
+        check_id(raw, n)?
+        return Vint { width: n, value: raw, unknown: false }
+    }
+    let marker = 1u64 << (7 * n)
+    Vint { width: n, value: raw - marker, unknown: raw == marker * 2 - 1 }
+}
+
+priv fn octets(x: u64) -> u64 {
+    let n = 1u64
+    while n < 8 && x >> (8 * n) != 0 { n += 1 }
+    n
+}
+
+priv fn raw(mut v: Vec<u8>, x: u64, n: u64) {
+    for i in 0..n { v.push((x >> (8 * (n - 1 - i))).to_u8()) }
+}
+
+pub fn push_id(mut v: Vec<u8>, id: u64) fails { Error } {
+    let n = octets(id)
+    check_id(id, n)?
+    raw(mut v, id, n)
+}
+
+// Internal lengths are bounded before writing. All-ones is always reserved.
+priv fn size(mut v: Vec<u8>, len: u64) {
+    let n = 1u64
+    while n < 8 && len >= (1u64 << (7 * n)) - 1 { n += 1 }
+    raw(mut v, len | (1u64 << (7 * n)), n)
+}
+
+/// None encodes unknown size. Fixed-width slots can be rewritten in place.
+pub fn push_size(mut v: Vec<u8>, len: Option<u64>, fixed: bool) fails { Error } {
+    let .Some(n) = len else { v.push_u64_be(LIVE); return }
+    if n >= MARKER8 - 1 { fail bad("size", "exceeds known 56-bit size") }
+    if fixed { v.push_u64_be(MARKER8 | n) } else { size(mut v, n) }
+}
+
+priv fn header(mut v: Vec<u8>, id: u64, len: u64) {
+    raw(mut v, id, octets(id)); size(mut v, len)
+}
+
+priv fn uint(mut v: Vec<u8>, id: u64, x: u64) {
+    let n = octets(x)
+    header(mut v, id, n); raw(mut v, x, n)
+}
+
+priv fn integer(mut v: Vec<u8>, id: u64, x: i64) {
+    let n = octets((if x < 0 { (-1 - x).to_u64() } else { x.to_u64() }) << 1)
+    header(mut v, id, n); raw(mut v, x.to_u64(), n)
+}
+
+priv fn float(mut v: Vec<u8>, id: u64, x: f64) {
+    header(mut v, id, 8); v.push_u64_be(x.to_bits())
+}
+
+priv fn binary(mut v: Vec<u8>, id: u64, data: [u8]) {
+    header(mut v, id, data.len()); v.push_bytes(data)
+}
+
+priv fn text(mut v: Vec<u8>, id: u64, s: str) {
+    header(mut v, id, s.len()); v.push_str(s)
+}
+
+// Positions come only from opening a master in this same append-only vector.
+// extra describes bytes that follow by lease, outside the metadata buffer.
+priv fn master(mut v: Vec<u8>, id: u64) -> u64 {
+    raw(mut v, id, octets(id))
+    let at = v.len()
+    v.push_u64_be(LIVE)
+    at
+}
+
+priv fn close(mut v: Vec<u8>, at: u64, extra: u64) {
+    let len = v.len() - at - 8 + extra
+    v.put_u64_be(at, MARKER8 | len)
+}
+
+// Both slots and the remainder of the SeekHead reservation fit in two size bytes.
+priv fn reserve(mut v: Vec<u8>, len: u64) {
+    let end = v.len() + len
+    v.push(0xec)
+    if len <= 128 { v.push((128 + len - 2).to_u8()) }
+    else { v.push_u16_be((0x4000 + len - 3).to_u16()) }
+    v.resize_u8(end, 0)
+}
+
+test "size boundaries, unknown and fixed VINTs, reserved and canonical ids" {
+    for n in 1u64..=8u64 {
+        let marker = 1u64 << (7 * n)
+        let v: Vec<u8> = []
+        push_size(mut v, .Some(marker - 2), false)?
+        assert v.len() == n && read_vint(v, .Size)?.value == marker - 2
+        v[n - 1] = 255
+        assert read_vint(v, .Size)?.unknown
+        assert (try read_vint(v, .Id)).is_err()
+        v.clear()
+        push_id(mut v, marker * 2 - 2)?
+        assert read_vint(v, .Id)?.value == marker * 2 - 2
+        if n < 8 {
+            v.clear(); push_size(mut v, .Some(marker - 1), false)?
+            assert v.len() == n + 1
+        }
+    }
+    let v: Vec<u8> = []
+    push_size(mut v, .None, true)?
+    assert read_uint(v)? == LIVE
+    v.clear(); push_size(mut v, .Some(0), true)?
+    assert read_uint(v)? == MARKER8
+    assert (try push_size(mut v, .Some(MARKER8 - 1), false)).is_err()
+    assert (try push_id(mut v, 0x407e)).is_err()
+    assert read_vint([128u8], .Id)?.value == 128
+    assert (try read_vint([0u8], .Size)).is_err()
+    assert (try read_vint([1u8], .Size)).is_err()
+    for x in [std.i64.MIN, -129, -128, -1, 0, 127, 128, std.i64.MAX] {
+        v.clear(); integer(mut v, 0xfb, x)
+        assert read_int(v.view_of()[2..v.len()])? == x
+    }
+}

@@ -1,0 +1,348 @@
+/// Incremental structural inspector. Unknown elements, codec records and
+/// packet bodies are skipped by length, never searched for sync patterns.
+/// Only complete blocks, entries and markers contribute to the report.
+namespace mkv
+
+pub struct TrackInfo {
+    pub number: u64 = 0, pub kind: u64 = 0, pub codec_id: str = ""
+    pub name: str = "", pub language: str = "eng"
+    pub codec_delay_ns: u64 = 0, pub seek_pre_roll_ns: u64 = 0
+    pub width: u64 = 0, pub height: u64 = 0
+    pub sample_rate: f64 = 8000.0, pub channels: u64 = 1, pub bit_depth: u64 = 0
+}
+
+@derive(Copy)
+pub struct Seek { pub id: u64 = 0, pub position: u64 = 0 }
+
+pub struct Inspection {
+    pub profile: Option<Profile> = .None
+    pub version: u64 = 1
+    pub timestamp_scale_ns: u64 = 1_000_000
+    pub duration_ticks: Option<f64> = .None
+    pub segment_uuid: Vec<u8> = []
+    pub muxing_app: str = "", pub writing_app: str = ""
+    pub segment_offset: u64 = 0
+    pub tracks: Vec<TrackInfo> = []
+    pub clusters: u64 = 0, pub last_cluster_ticks: u64 = 0
+    pub simple_blocks: u64 = 0, pub block_groups: u64 = 0
+    pub keyframes: u64 = 0, pub discardable: u64 = 0
+    pub last_relative_ticks: i64 = 0, pub last_block_duration: Option<u64> = .None
+    pub last_discard_padding_ns: i64 = 0
+    pub cues: u64 = 0, pub last_cue_ticks: u64 = 0, pub last_cue_position: u64 = 0
+    pub seeks: Vec<Seek> = [], pub chapters: Vec<Chapter> = []
+    pub complete: bool = false, pub truncated_live: bool = true
+}
+
+@derive(Copy)
+priv struct Level { priv id: u64, priv end: u64, priv unknown: bool }
+
+pub struct Scanner {
+    priv result: Inspection = Inspection {}
+    priv stack: Vec<Level> = []
+    priv at: u64 = 0
+    priv head: Vec<u8> = []
+    priv id_len: u64 = 0, priv needed: u64 = 0
+    priv leaf: u64 = 0, priv left: u64 = 0, priv keep: u64 = 0
+    priv prefix: Vec<u8> = []
+    priv track: TrackInfo = TrackInfo {}
+    priv seek: Seek = Seek {}
+    priv chapter: Chapter = Chapter { ts_ns: 0, title: "" }
+    priv timestamp: bool = false, priv block: bool = false, priv reference: bool = false
+    priv group_delta: i64 = 0, priv group_duration: Option<u64> = .None, priv padding: i64 = 0
+    priv info: bool = false, priv failed: bool = false
+}
+
+pub fn Scanner.new() -> Scanner { Scanner {} }
+
+priv fn parent(s: Scanner) -> Level {
+    if s.stack.len() == 0 { return Level { id: 0, end: std.i64.MAX.to_u64(), unknown: false } }
+    s.stack[s.stack.len() - 1]
+}
+
+priv fn container(outer: u64, id: u64) -> bool {
+    match outer {
+        0 => id == EBML || id == SEGMENT,
+        0x18538067 => id == INFO || id == TRACKS || id == CLUSTER || id == CUES || id == CHAPTERS || id == SEEK_HEAD,
+        0x114d9b74 => id == 0x4dbb,
+        0x1654ae6b => id == 0xae,
+        0xae => id == 0xe0 || id == 0xe1,
+        0x1f43b675 => id == 0xa0,
+        0x1c53bb6b => id == 0xbb,
+        0xbb => id == 0xb7,
+        0x1043a770 => id == 0x45b9,
+        0x45b9 => id == 0xb6,
+        0xb6 => id == 0x80,
+        _ => false,
+    }
+}
+
+priv fn leave(mut s: Scanner) fails { Error } {
+    let .Some(level) = s.stack.try_pop() else { fail bad("master", "missing parent") }
+    match level.id {
+        0x1a45dfa3 => if s.result.profile.is_none() { fail bad("DocType", "missing") },
+        0x18538067 => {
+            if !s.info { fail bad("Info", "missing") }
+            s.result.complete = true; s.result.truncated_live = false
+        },
+        0x1549a966 => s.info = true,
+        0x1f43b675 => if !s.timestamp { fail bad("Cluster.Timestamp", "missing") },
+        0xae => {
+            if s.track.number == 0 || s.track.codec_id.is_empty() { fail bad("TrackEntry", "missing number or codec") }
+            for t in s.result.tracks {
+                if t.number == s.track.number { fail bad("TrackNumber", "duplicate") }
+            }
+            s.result.tracks.push(std.mem.replace(mut s.track, TrackInfo {}))
+        },
+        0xa0 => {
+            if !s.block { fail bad("BlockGroup", "missing Block") }
+            s.result.last_relative_ticks = s.group_delta
+            s.result.last_block_duration = s.group_duration
+            s.result.last_discard_padding_ns = s.padding
+            s.result.block_groups += 1
+            if !s.reference { s.result.keyframes += 1 }
+        },
+        0x4dbb => s.result.seeks.push(s.seek),
+        0xbb => s.result.cues += 1,
+        0xb6 => s.result.chapters.push(std.mem.replace(mut s.chapter, Chapter { ts_ns: 0, title: "" })),
+        _ => (),
+    }
+}
+
+priv fn read_text(data: [u8]) -> str fails { Error } {
+    let end = 0u64
+    while end < data.len() && data[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(data[0..end]) catch { _ => fail bad("text", "invalid UTF-8") }
+}
+
+priv fn read_block(mut s: Scanner, data: [u8], simple: bool) fails { Error } {
+    let number = read_vint(data, .Size)?
+    let n = number.width
+    if number.value == 0 || data.len() < n + 3 { fail bad("block", "invalid track or short header") }
+    let flags = data[n + 2]
+    if flags & 0x70 != 0 { fail bad("block.flags", "reserved bits set") }
+    let delta = read_int(data[n..n + 2])?
+    if simple {
+        s.result.last_relative_ticks = delta
+        s.result.last_discard_padding_ns = 0
+        s.result.simple_blocks += 1
+        s.result.last_block_duration = .None
+        if flags & 0x80 != 0 { s.result.keyframes += 1 }
+        if flags & 1 != 0 { s.result.discardable += 1 }
+    } else {
+        if s.block || flags & 0x81 != 0 { fail bad("Block", "duplicate or invalid flags") }
+        s.group_delta = delta; s.block = true
+    }
+}
+
+priv fn field(mut s: Scanner, outer: u64, id: u64, data: [u8]) fails { Error } {
+    match outer {
+        0x1a45dfa3 => {
+            if id == 0x4282 {
+                let name = read_text(data)?
+                s.result.profile = match name {
+                    "matroska" => .Some(.Matroska), "webm" => .Some(.WebM),
+                    _ => fail bad("DocType", "expected matroska or webm"),
+                }
+            } else if id == 0x4287 { s.result.version = read_uint(data)? }
+        },
+        0x1549a966 => match id {
+            0x2ad7b1 => {
+                let scale = read_uint(data)?
+                if scale == 0 { fail bad("TimestampScale", "zero") }
+                s.result.timestamp_scale_ns = scale
+            },
+            0x4489 => {
+                let t = read_float(data)?
+                if !t.is_finite() || t <= 0.0 { fail bad("Duration", "expected positive finite ticks") }
+                s.result.duration_ticks = .Some(t)
+            },
+            0x73a4 => {
+                if data.len() != 16 { fail bad("SegmentUUID", "expected 16 bytes") }
+                s.result.segment_uuid = data.to_vec()
+            },
+            0x4d80 => s.result.muxing_app = read_text(data)?,
+            0x5741 => s.result.writing_app = read_text(data)?,
+            _ => (),
+        },
+        0xae => match id {
+            0xd7 => s.track.number = read_uint(data)?,
+            0x83 => s.track.kind = read_uint(data)?,
+            0x86 => s.track.codec_id = read_text(data)?,
+            0x536e => s.track.name = read_text(data)?,
+            0x22b59c => s.track.language = read_text(data)?,
+            0x56aa => s.track.codec_delay_ns = read_uint(data)?,
+            0x56bb => s.track.seek_pre_roll_ns = read_uint(data)?,
+            _ => (),
+        },
+        0xe0 => {
+            if id == 0xb0 { s.track.width = read_uint(data)? }
+            if id == 0xba { s.track.height = read_uint(data)? }
+        },
+        0xe1 => {
+            if id == 0xb5 { s.track.sample_rate = read_float(data)? }
+            if id == 0x9f { s.track.channels = read_uint(data)? }
+            if id == 0x6264 { s.track.bit_depth = read_uint(data)? }
+        },
+        0x1f43b675 => {
+            if id == 0xe7 {
+                if s.timestamp { fail bad("Cluster.Timestamp", "duplicate") }
+                s.result.last_cluster_ticks = read_uint(data)?
+                s.result.clusters += 1; s.timestamp = true
+            } else if id == 0xa3 { read_block(mut s, data, true)? }
+        },
+        0xa0 => {
+            if id == 0xa1 { read_block(mut s, data, false)? }
+            if id == 0x9b { s.group_duration = .Some(read_uint(data)?) }
+            if id == 0x75a2 { s.padding = read_int(data)? }
+            if id == 0xfb { let _ = read_int(data)?; s.reference = true }
+        },
+        0x4dbb => {
+            if id == 0x53ab { s.seek.id = read_uint(data)? }
+            if id == 0x53ac { s.seek.position = read_uint(data)? }
+        },
+        0xbb => if id == 0xb3 { s.result.last_cue_ticks = read_uint(data)? },
+        0xb7 => if id == 0xf1 { s.result.last_cue_position = read_uint(data)? },
+        0xb6 => if id == 0x91 { s.chapter.ts_ns = read_uint(data)? },
+        0x80 => if id == 0x85 { s.chapter.title = read_text(data)? },
+        _ => (),
+    }
+}
+
+// A block needs only TrackNumber, timestamp and flags. Unknown or opaque
+// elements can span gigabytes; never reserve a buffer from a declared size.
+priv fn prefix_len(id: u64, len: u64) -> u64 fails { Error } {
+    match id {
+        0xa1 | 0xa3 => std.num.min(len, 11u64),
+        0x4282 | 0x4d80 | 0x5741 | 0x86 | 0x536e | 0x22b59c | 0x85 => {
+            if len > MAX_TEXT { fail bad("text", "exceeds 4096 bytes") }
+            len
+        },
+        0x4287 | 0x2ad7b1 | 0x4489 | 0x73a4 | 0xd7 | 0x83 | 0x56aa | 0x56bb | 0xb0 | 0xba |
+        0xb5 | 0x9f | 0x6264 | 0xe7 | 0x9b | 0x75a2 | 0xfb | 0x53ab | 0x53ac | 0xb3 | 0xf1 | 0x91 => {
+            if len > 16 { fail bad("scalar", "excessive length") }
+            len
+        },
+        _ => 0,
+    }
+}
+
+priv fn enter(mut s: Scanner, id: u64, size: Vint) fails { Error } {
+    let level = parent(s)
+    // A new level-one element terminates an open live Cluster. Global
+    // elements (Void, CRC-32) are legal at either level and do not end it.
+    if level.id == CLUSTER && level.unknown && id >= 0x10000000 {
+        leave(mut s)?; level = parent(s)
+    }
+    if level.id == 0 {
+        let expected = if s.result.profile.is_none() { EBML } else { SEGMENT }
+        if id != expected { fail bad("root", "expected EBML followed by Segment") }
+    }
+    if size.unknown && !(id == SEGMENT && level.id == 0 || id == CLUSTER && level.id == SEGMENT) {
+        fail bad("size", "only Segment and Cluster may have unknown size")
+    }
+    if s.at > level.end || (!size.unknown && size.value > level.end - s.at) {
+        fail bad("size", "element exceeds parent")
+    }
+    if !container(level.id, id) {
+        s.leaf = id; s.left = size.value; s.keep = prefix_len(id, s.left)?
+        if s.left == 0 { field(mut s, level.id, id, [])? }
+        return
+    }
+    if s.stack.len() >= 8 { fail bad("master", "nesting limit") }
+    if id == SEGMENT { s.result.segment_offset = s.at }
+    if id == CLUSTER { s.timestamp = false }
+    if id == 0xa0 { s.block = false; s.reference = false; s.group_duration = .None; s.padding = 0 }
+    if id == 0xae && s.result.tracks.len() >= MAX_TRACKS { fail bad("tracks", "more than 64 tracks") }
+    if id == 0xb6 && s.result.chapters.len() >= MAX_CHAPTERS { fail bad("chapters", "more than 4096 markers") }
+    if id == 0x4dbb {
+        if s.result.seeks.len() >= 128 { fail bad("SeekHead", "too many entries") }
+        s.seek = Seek {}
+    }
+    let end = if size.unknown { level.end } else { s.at + size.value }
+    s.stack.push(Level { id, end, unknown: size.unknown })
+}
+
+priv fn scan(mut s: Scanner, bytes: [u8]) fails { Error } {
+    if bytes.len() > std.i64.MAX.to_u64() - s.at { fail bad("extent", "exceeds signed file offsets") }
+    let i = 0u64
+    while i < bytes.len() {
+        if s.result.complete { fail bad("segment", "trailing data") }
+        if s.left != 0 {
+            let n = std.num.min(bytes.len() - i, s.left)
+            let keep = std.num.min(n, s.keep - s.prefix.len())
+            if keep > 0 { s.prefix.push_bytes(bytes[i..i + keep]) }
+            i += n; s.at += n; s.left -= n
+            if s.left > 0 { continue }
+            let data = std.mem.replace(mut s.prefix, [])
+            let level = parent(s)
+            let id = s.leaf
+            field(mut s, level.id, id, data)?
+        } else {
+            let b = bytes[i]
+            if s.head.is_empty() {
+                s.id_len = width(b)?
+                if s.id_len > 4 { fail bad("id", "Matroska ids are at most four bytes") }
+                s.needed = s.id_len + 1
+            } else if s.head.len() == s.id_len { s.needed = s.id_len + width(b)? }
+            s.head.push(b); i += 1; s.at += 1
+            if s.head.len() < s.needed {
+                if s.at >= parent(s).end { fail bad("header", "crosses parent boundary") }
+                continue
+            }
+            let id = read_vint(s.head, .Id)?.value
+            let n = read_vint(s.head.view_of()[s.id_len..s.needed], .Size)?
+            s.head.clear()
+            enter(mut s, id, n)?
+        }
+        while !s.stack.is_empty() && parent(s).end == s.at { leave(mut s)? }
+    }
+}
+
+/// Feed any chunking, including one byte at a time. Discard after an error.
+pub fn Scanner.push(mut s: Scanner, bytes: [u8]) fails { Error } {
+    if s.failed { fail bad("scanner", "previous error") }
+    s.failed = true
+    scan(mut s, bytes)?
+    s.failed = false
+}
+
+/// Borrow accumulated metadata and counts between chunks.
+pub fn Scanner.report(s: Scanner) -> view Inspection from { s } { s.result }
+
+/// Unknown Segment size and any missing suffix are both truncated_live.
+/// complete means the declared Segment was fully consumed, not media validation.
+pub fn Scanner.finish(move s: Scanner) -> Inspection fails { Error } {
+    if s.failed { fail bad("scanner", "previous error") }
+    move s.result
+}
+
+pub fn inspect(bytes: [u8]) -> Inspection fails { Error } {
+    let s = Scanner.new()
+    s.push(bytes)?
+    s.finish()?
+}
+
+test "streaming reports commit padded blocks only at group boundaries and reject corrupt lengths" {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { streaming: true }, [test_track()], mut ops)?
+    assert (try w.add_chapter(0, "Live")).is_err()
+    let s = sample(0, 0, true)
+    s.discard_padding_ns = 701_000
+    w.push_sample(s, mut ops)?
+    w.finalize(mut ops)?
+    let bytes: Vec<u8> = []
+    for op in ops { apply(mut bytes, op)? }
+    let scanner = Scanner.new()
+    let end = bytes.len() - 1
+    scanner.push(bytes.view_of()[0..end])?
+    assert scanner.report().block_groups == 0 && scanner.report().last_discard_padding_ns == 0
+    scanner.push(bytes.view_of()[end..bytes.len()])?
+    let r = scanner.finish()?
+    assert r.last_discard_padding_ns == 701_000 && r.block_groups == 1 && r.keyframes == 1
+    let invalid: Vec<Vec<u8>> = [[0], [0x1a,0x45,0xdf,0xa3,0xff], [0x1a,0x45,0xdf,0xa3,0x82,0x81,0x88]]
+    for data in invalid {
+        let broken = Scanner.new()
+        assert (try broken.push(data)).is_err()
+        assert (try broken.push(bytes)).is_err()
+    }
+}

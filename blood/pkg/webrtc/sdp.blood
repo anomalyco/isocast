@@ -1,0 +1,400 @@
+/// Bounded WebRTC subset of RFC 8866 and RFC 8840.
+namespace webrtc
+
+@derive(Copy, Eq) pub enum Setup { Actpass, Active, Passive }
+@derive(Copy, Eq) pub enum Direction { SendOnly, RecvOnly, SendRecv, Inactive }
+@derive(Copy, Eq) pub enum Kind { Audio, Video }
+@derive(Copy, Eq) pub enum CandidateKind { Host, Srflx }
+
+pub struct Candidate {
+    pub foundation: str, pub component: u8 = 1, pub priority: u32,
+    pub address: std.sys.SocketAddr, pub kind: CandidateKind = .Host,
+    pub related: Option<std.sys.SocketAddr> = .None, pub ufrag: str = "",
+}
+pub struct Transport {
+    pub ufrag: str = "", pub pwd: str = "", pub fingerprint: Option<[u8; 32]> = .None,
+    pub setup: Option<Setup> = .None,
+}
+pub struct Format {
+    pub pt: u8, pub rtpmap: str = "", pub fmtp: str = "", pub feedback: Vec<str> = [],
+}
+pub struct Ssrc { pub id: u32, pub attribute: str }
+pub struct Media {
+    pub kind: Kind, pub port: u16 = 9, pub mid: str = "", pub bundle_only: bool = false,
+    pub transport: Transport = Transport {}, pub direction: Option<Direction> = .None,
+    pub mux_only: bool = false, pub msid: str = "", pub extensions: Vec<str> = [],
+    pub rtcp_mux: bool = false, pub formats: Vec<Format> = [], pub feedback: Vec<str> = [],
+    pub sources: Vec<Ssrc> = [], pub candidates: Vec<Candidate> = [], pub complete: bool = false,
+}
+pub struct Description {
+    pub origin: str = "- 1 1 IN IP4 0.0.0.0", pub name: str = "-", pub timing: str = "0 0",
+    pub bundle: Vec<str> = [], pub ice_lite: bool = false, pub trickle: bool = false,
+    pub transport: Transport = Transport {}, pub direction: Option<Direction> = .None,
+    pub media: Vec<Media> = [],
+}
+
+priv fn number(s: str, max: u64) -> u64 fails { Error } {
+    if s.is_empty() || s.len() > 20 { fail .Malformed }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { fail .Malformed } }
+    let n = std.num.parse_u64(s) ?? fail .Malformed
+    if n > max { fail .Malformed }
+    n
+}
+priv fn plain(s: str) -> bool {
+    if s.is_empty() || s.len() > 2048 { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+priv fn token(s: str) -> bool { plain(s) && s.len() <= 256 && std.text.is_ascii(s) && !s.contains(" ") }
+
+pub fn parse_fingerprint(s: str) -> [u8; 32] fails { Error } {
+    if s.len() != 95 { fail .Fingerprint }
+    let bytes = [0u8; 32]
+    for i in 0u64..32 {
+        let at = i * 3
+        if i > 0 && s.byte(at-1) != ':' { fail .Fingerprint }
+        let hi = std.enc.hex_nibble(s.byte(at)) ?? fail .Fingerprint
+        let lo = std.enc.hex_nibble(s.byte(at+1)) ?? fail .Fingerprint
+        bytes[i] = (hi << 4) | lo
+    }
+    bytes
+}
+
+pub fn format_fingerprint(bytes: [u8; 32]) -> str {
+    let hex = std.enc.hex_str_in(bytes, .Upper)
+    std.text.join([hex[i*2..i*2+2].clone() for i in 0u64..32], ":")
+}
+
+pub fn parse_candidate(value: str) -> Candidate fails { Error } {
+    if !plain(value) { fail .Malformed }
+    let w = std.text.split_whitespace(value)
+    if w.len() < 8 || w.len() % 2 != 0 || w[6] != "typ" || !ice_token(w[0], 1) || w[0].len() > 32 { fail .Malformed }
+    if !std.text.eq_ignore_ascii_case(w[2], "udp") { fail .Unsupported }
+    let kind: CandidateKind = match w[7] { "host" => .Host, "srflx" => .Srflx, _ => fail .Unsupported }
+    let component = number(w[1], 2)?.to_u8()
+    let priority = number(w[3], 2147483647)?.to_u32()
+    let port = number(w[5], 65535)?.to_u16()
+    if component == 0 || port == 0 || priority == 0 { fail .Malformed }
+    if w[4].ends_with(".local") { fail .Unsupported }
+    let address = std.sys.SocketAddr.parse_ip(w[4], port) ?? fail .Malformed
+    let ip: Option<std.sys.IpAddr> = .None
+    let related_port: Option<u16> = .None
+    let ufrag = ""
+    let i = 8u64
+    while i < w.len() {
+        match w[i] {
+            "raddr" => { ip = .Some(std.sys.IpAddr.parse(w[i+1]) ?? fail .Malformed) },
+            "rport" => { related_port = .Some(number(w[i+1], 65535)?.to_u16()) },
+            "ufrag" => {
+                if !ice_token(w[i+1], 4) { fail .Credentials }
+                ufrag = w[i+1].clone()
+            },
+            _ => {},
+        }
+        i += 2
+    }
+    if ip.is_some() != related_port.is_some() || (kind == .Host && ip.is_some()) { fail .Malformed }
+    let related: Option<std.sys.SocketAddr> = if ip is .Some(addr) { .Some(std.sys.SocketAddr.from_ip(addr, related_port ?? 0)) } else { .None }
+    Candidate { foundation: w[0].clone(), component, priority, address, kind, related, ufrag }
+}
+
+pub fn Candidate.serialize(c: Candidate) -> str fails { Error } {
+    let kind = if c.kind == .Host { "host" } else { "srflx" }
+    if !token(c.foundation) || (!c.ufrag.is_empty() && !ice_token(c.ufrag, 4)) { fail .Malformed }
+    let s = "${c.foundation} ${c.component} UDP ${c.priority} ${c.address.ip().text()} ${c.address.port()} typ $kind"
+    if c.related is .Some(addr) { s.push(" raddr ${addr.ip().text()} rport ${addr.port()}") }
+    if !c.ufrag.is_empty() { s.push(" ufrag ${c.ufrag}") }
+    let _ = parse_candidate(s)?
+    s
+}
+
+priv fn media_line(line: str) -> Media fails { Error } {
+    let w = std.text.split_whitespace(line)
+    if w.len() < 4 || w.len() > 67 || w[2] != "UDP/TLS/RTP/SAVPF" { fail .Unsupported }
+    let kind: Kind = match w[0] { "audio" => .Audio, "video" => .Video, _ => fail .Unsupported }
+    let m = Media { kind, port: number(w[1], 65535)?.to_u16() }
+    for id in w[3..] {
+        let pt = number(id, 127)?.to_u8()
+        for f in m.formats { if pt == f.pt { fail .Malformed } }
+        m.formats.push(Format { pt })
+    }
+    m
+}
+
+priv fn transport_attr(mut tr: Transport, field: str, value: str) fails { Error } {
+    match field {
+        "ice-ufrag" => {
+            if !tr.ufrag.is_empty() || !ice_token(value, 4) { fail .Credentials }
+            tr.ufrag = value.clone()
+        },
+        "ice-pwd" => {
+            if !tr.pwd.is_empty() || !ice_token(value, 22) { fail .Credentials }
+            tr.pwd = value.clone()
+        },
+        "setup" => {
+            if tr.setup.is_some() { fail .Malformed }
+            tr.setup = .Some(match value { "actpass" => .Actpass, "active" => .Active, "passive" => .Passive, _ => fail .Unsupported })
+        },
+        "fingerprint" => {
+            let w = std.text.split_whitespace(value)
+            if tr.fingerprint.is_some() || w.len() != 2 || !std.text.eq_ignore_ascii_case(w[0], "sha-256") { fail .Fingerprint }
+            tr.fingerprint = .Some(parse_fingerprint(w[1])?)
+        },
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn format_attr(mut m: Media, field: str, value: str) fails { Error } {
+    let pair = std.text.split_once(value, " ") ?? fail .Malformed
+    if !plain(pair.after) { fail .Malformed }
+    if field == "rtcp-fb" && pair.before == "*" { m.feedback.push(pair.after.clone()); return }
+    let pt = number(pair.before, 127)?.to_u8()
+    for i in 0..m.formats.len() {
+        if m.formats[i].pt != pt { continue }
+        if field == "rtcp-fb" { m.formats[i].feedback.push(pair.after.clone()) }
+        else if field == "rtpmap" {
+            if !m.formats[i].rtpmap.is_empty() || !token(pair.after) { fail .Malformed }
+            m.formats[i].rtpmap = pair.after.clone()
+        } else {
+            if !m.formats[i].fmtp.is_empty() { fail .Malformed }
+            m.formats[i].fmtp = pair.after.clone()
+        }
+        return
+    }
+    fail .Malformed
+}
+
+priv fn attribute(mut s: Description, line: str, fragment: bool) fails { Error } {
+    let attrs = std.text.splitn(line, ":", 2)
+    if attrs.is_empty() { fail .Malformed }
+    let field = attrs[0]
+    let value = if attrs.len() == 2 { attrs[1].clone() } else { "" }
+    let n = s.media.len()
+    match field {
+        "group" => {
+            if n != 0 || !s.bundle.is_empty() || !value.starts_with("BUNDLE ") { fail .Malformed }
+            s.bundle = std.text.split_whitespace(value[7..])
+            if s.bundle.is_empty() || s.bundle.len() > 16 { fail .Limit }
+            for i in 0..s.bundle.len() {
+                if !token(s.bundle[i]) { fail .Malformed }
+                for j in 0..i { if s.bundle[j] == s.bundle[i] { fail .Malformed } }
+            }
+        },
+        "ice-lite" => { if n != 0 || attrs.len() != 1 { fail .Malformed }; s.ice_lite = true },
+        "ice-options" => { if std.text.split_whitespace(value).contains("trickle") { s.trickle = true } },
+        "ice-ufrag" | "ice-pwd" | "setup" | "fingerprint" => {
+            if fragment && (field == "setup" || field == "fingerprint") { fail .Malformed }
+            if n == 0 { transport_attr(mut s.transport, field, value)? }
+            else { transport_attr(mut s.media[n-1].transport, field, value)? }
+        },
+        "sendonly" | "recvonly" | "sendrecv" | "inactive" => {
+            if fragment || attrs.len() != 1 { fail .Malformed }
+            let dir: Direction = match field { "sendonly" => .SendOnly, "recvonly" => .RecvOnly, "inactive" => .Inactive, _ => .SendRecv }
+            if n == 0 {
+                if s.direction.is_some() { fail .Direction }
+                s.direction = .Some(dir)
+            } else {
+                if s.media[n-1].direction.is_some() { fail .Direction }
+                s.media[n-1].direction = .Some(dir)
+            }
+        },
+        "mid" | "msid" | "extmap" | "rtcp-mux-only" | "rtcp-mux" | "bundle-only" | "rtpmap" | "fmtp" | "rtcp-fb" | "ssrc" | "candidate" | "end-of-candidates" => {
+            if n == 0 { fail .Malformed }
+            let i = n - 1
+            if fragment && field != "mid" && field != "candidate" && field != "end-of-candidates" { fail .Malformed }
+            match field {
+                "mid" => {
+                    if !token(value) || !s.media[i].mid.is_empty() { fail .Malformed }
+                    s.media[i].mid = value.clone()
+                },
+                "rtcp-mux" => { if attrs.len() != 1 { fail .Malformed }; s.media[i].rtcp_mux = true },
+                "rtcp-mux-only" => { if attrs.len() != 1 { fail .Malformed }; s.media[i].mux_only = true },
+                "msid" => {
+                    let w = std.text.split_whitespace(value)
+                    if w.is_empty() || w.len() > 2 || !token(w[0]) || !s.media[i].msid.is_empty() { fail .Malformed }
+                    s.media[i].msid = value.clone()
+                },
+                "extmap" => {
+                    let w = std.text.split_whitespace(value)
+                    if w.len() < 2 { fail .Malformed }
+                    if w[1] == "urn:ietf:params:rtp-hdrext:sdes:mid" || w[1] == "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01" {
+                        if !w[0].contains("/") {
+                            let id = number(w[0], 255)?
+                            if id == 0 || s.media[i].extensions.len() >= 2 { fail .Malformed }
+                            s.media[i].extensions.push("$id ${w[1]}")
+                        }
+                    }
+                },
+                "bundle-only" => { s.media[i].bundle_only = true },
+                "end-of-candidates" => { s.media[i].complete = true },
+                "candidate" => {
+                    if s.media[i].complete || s.media[i].candidates.len() >= 64 { fail .Limit }
+                    let c = parse_candidate(value) catch { Error.Unsupported => return, _ => ? }
+                    s.media[i].candidates.push(c)
+                },
+                "ssrc" => {
+                    let pair = std.text.split_once(value, " ") ?? fail .Malformed
+                    if !plain(pair.after) || s.media[i].sources.len() >= 128 { fail .Limit }
+                    let id = number(pair.before, 0xffffffff)?.to_u32()
+                    s.media[i].sources.push(Ssrc { id, attribute: pair.after.clone() })
+                },
+                _ => format_attr(mut s.media[i], field, value)?,
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn parse_description(text: str, fragment: bool) -> Description fails { Error } {
+    if text.is_empty() || text.len() > 65536 || std.bytes.count_byte(text, 10) > 1024 { fail .Limit }
+    let s = Description {}
+    let phase = if fragment { 4u8 } else { 0u8 }
+    let lines = text.lines()
+    if lines.len() > 1024 { fail .Limit }
+    for line in lines {
+        if line.is_empty() { continue }
+        if !plain(line) || line.len() < 3 || line.byte(1) != '=' || !std.text.is_ascii_lower(line.byte(0)) { fail .Malformed }
+        let value = line[2..].clone()
+        match line.byte(0) {
+            'v' => { if phase != 0 || value != "0" { fail .Malformed }; phase = 1 },
+            'o' => {
+                let w = std.text.split_whitespace(value)
+                if phase != 1 || w.len() != 6 || w[3] != "IN" || (w[4] != "IP4" && w[4] != "IP6") { fail .Malformed }
+                let _ = number(w[1], std.u64.MAX)?
+                let _ = number(w[2], std.u64.MAX)?
+                s.origin = move value; phase = 2
+            },
+            's' => { if phase != 2 { fail .Malformed }; s.name = move value; phase = 3 },
+            't' => {
+                let w = std.text.split_whitespace(value)
+                if phase != 3 || w.len() != 2 { fail .Malformed }
+                for t in w { let _ = number(t, std.u64.MAX)? }
+                s.timing = move value; phase = 4
+            },
+            'a' => { if phase != 4 { fail .Malformed }; attribute(mut s, value, fragment)? },
+            'm' => {
+                if phase != 4 || s.media.len() >= 16 { fail .Limit }
+                s.media.push(media_line(value)?)
+            },
+            'i' | 'u' | 'e' | 'p' | 'c' | 'b' | 'r' | 'z' | 'k' => { if fragment || phase < 3 { fail .Malformed } },
+            _ => fail .Malformed,
+        }
+    }
+    if phase != 4 || s.media.is_empty() { fail .Malformed }
+    for i in 0..s.media.len() {
+        if s.media[i].mid.is_empty() { fail .Malformed }
+        for j in 0..i { if s.media[j].mid == s.media[i].mid { fail .Malformed } }
+    }
+    s
+}
+
+pub fn parse_sdp(text: str) -> Description fails { Error } { parse_description(text, false)? }
+pub fn parse_sdpfrag(text: str) -> Description fails { Error } { parse_description(text, true)? }
+
+priv fn emit(mut text: str, line: str) fails { Error } {
+    if !plain(line) || text.len() + line.len() + 2 > 65536 { fail .Limit }
+    text.push(line); text.push("\r\n")
+}
+
+priv fn write_transport(mut text: str, tr: Transport, dir: Option<Direction>) fails { Error } {
+    if !tr.ufrag.is_empty() {
+        if !ice_token(tr.ufrag, 4) { fail .Credentials }
+        emit(mut text, "a=ice-ufrag:${tr.ufrag}")?
+    }
+    if !tr.pwd.is_empty() {
+        if !ice_token(tr.pwd, 22) { fail .Credentials }
+        emit(mut text, "a=ice-pwd:${tr.pwd}")?
+    }
+    if tr.fingerprint is .Some(fp) { emit(mut text, "a=fingerprint:sha-256 ${format_fingerprint(fp)}")? }
+    if tr.setup is .Some(role) {
+        let setup = match role { .Actpass => "actpass", .Active => "active", .Passive => "passive" }
+        emit(mut text, "a=setup:$setup")?
+    }
+    if dir is .Some(value) {
+        let direction = match value { .SendOnly => "sendonly", .RecvOnly => "recvonly", .SendRecv => "sendrecv", .Inactive => "inactive" }
+        emit(mut text, "a=$direction")?
+    }
+}
+
+priv fn write_description(s: Description, fragment: bool) -> str fails { Error } {
+    let text = ""
+    if s.media.is_empty() || s.media.len() > 16 || s.bundle.len() > 16 { fail .Limit }
+    if !fragment {
+        if !plain(s.origin) || !plain(s.name) || !plain(s.timing) { fail .Malformed }
+        emit(mut text, "v=0")?; emit(mut text, "o=${s.origin}")?
+        emit(mut text, "s=${s.name}")?; emit(mut text, "t=${s.timing}")?
+    }
+    if !s.bundle.is_empty() {
+        for mid in s.bundle { if !token(mid) { fail .Malformed } }
+        emit(mut text, "a=group:BUNDLE ${std.text.join(s.bundle, " ")}")?
+    }
+    if s.ice_lite { emit(mut text, "a=ice-lite")? }
+    if s.trickle { emit(mut text, "a=ice-options:trickle")? }
+    write_transport(mut text, s.transport, s.direction)?
+    for m in s.media {
+        if !token(m.mid) || m.formats.is_empty() || m.formats.len() > 64 || m.candidates.len() > 64 { fail .Limit }
+        let kind = if m.kind == .Audio { "audio" } else { "video" }
+        let line = "m=$kind ${m.port} UDP/TLS/RTP/SAVPF"
+        for f in m.formats { line.push(" ${f.pt}") }
+        emit(mut text, line)?
+        if !fragment { emit(mut text, "c=IN IP4 0.0.0.0")? }
+        emit(mut text, "a=mid:${m.mid}")?
+        write_transport(mut text, m.transport, m.direction)?
+        if !fragment {
+            if m.bundle_only { emit(mut text, "a=bundle-only")? }
+            if m.rtcp_mux { emit(mut text, "a=rtcp-mux")? }
+            if m.mux_only { emit(mut text, "a=rtcp-mux-only")? }
+            if !m.msid.is_empty() {
+                if !plain(m.msid) { fail .Malformed }
+                emit(mut text, "a=msid:${m.msid}")?
+            }
+            for ext in m.extensions { if !plain(ext) { fail .Malformed }; emit(mut text, "a=extmap:$ext")? }
+            for f in m.formats {
+                if f.rtpmap.len() > 256 || f.fmtp.len() > 2048 { fail .Limit }
+                if !f.rtpmap.is_empty() { emit(mut text, "a=rtpmap:${f.pt} ${f.rtpmap}")? }
+                if !f.fmtp.is_empty() { emit(mut text, "a=fmtp:${f.pt} ${f.fmtp}")? }
+                for fb in f.feedback { if !plain(fb) { fail .Malformed }; emit(mut text, "a=rtcp-fb:${f.pt} $fb")? }
+            }
+            for fb in m.feedback { if !plain(fb) { fail .Malformed }; emit(mut text, "a=rtcp-fb:* $fb")? }
+            for src in m.sources {
+                if !plain(src.attribute) { fail .Malformed }
+                emit(mut text, "a=ssrc:${src.id} ${src.attribute}")?
+            }
+        }
+        for c in m.candidates { emit(mut text, "a=candidate:${c.serialize()?}")? }
+        if m.complete { emit(mut text, "a=end-of-candidates")? }
+    }
+    let _ = parse_description(text, fragment)?
+    text
+}
+
+pub fn build_sdp(s: Description) -> str fails { Error } { write_description(s, false)? }
+pub fn build_sdpfrag(s: Description) -> str fails { Error } { write_description(s, true)? }
+
+test "SDP transport, candidates, fingerprint, bounds and CRLF" {
+    let fp = parse_fingerprint("DA:7B:57:DC:28:CE:04:4F:31:79:85:C4:31:67:EB:27:58:29:ED:77:2A:0D:24:AE:ED:AD:30:BC:BD:F1:9C:02")?
+    assert parse_fingerprint(format_fingerprint(fp))? == fp
+    assert (try parse_fingerprint("DA:7B")).is_err()
+    let s = Description { transport: Transport { fingerprint: .Some(fp), setup: .Some(.Passive) }, ice_lite: true,
+        bundle: ["camera"], media: [Media { kind: .Video, mid: "camera", direction: .Some(.SendRecv),
+            formats: [Format { pt: 102, rtpmap: "H264/90000" }], rtcp_mux: true,
+            sources: [Ssrc { id: 999, attribute: "cname:camera" }], candidates: [
+                parse_candidate("1 1 UDP 2122260223 2001:db8::1 61764 typ host")?,
+                parse_candidate("2 1 udp 2122194687 198.51.100.2 61765 typ srflx raddr 192.0.2.1 rport 1234")?] }] }
+    let wire = build_sdp(s)?
+    let round = parse_sdp(wire)?
+    assert wire.ends_with("\r\n") && build_sdp(round)? == wire
+    assert round.media[0].candidates[1].related.is_some() && round.media[0].sources[0].id == 999
+    s.media[0].mid = "mid\r\na=inactive"
+    assert (try build_sdp(s)).is_err()
+}
+
+test "fuzz SDP parser" (seed: u64, mut t: std.Tape) {
+    let prefix = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na="
+    let fields = ["fmtp:111 ", "candidate:", "ice-pwd:", "setup:", "fingerprint:sha-256 ", "ssrc:", "rtpmap:111 ", "unknown:"]
+    let d = std.bytes.of_str("$prefix${fields[t.pick(8)]}")
+    d.push_bytes(t.bytes(64))
+    if seed % 2 == 0 { d[t.pick(d.len())] = t.pick(256).to_u8() }
+    let text = std.text.from_utf8_lossy(d)
+    assert match (try parse_sdp(text)) { .Ok(s) => !s.media.is_empty(), .Err(_) => true }
+}

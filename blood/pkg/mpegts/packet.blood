@@ -1,0 +1,179 @@
+/// Single-program ISO/IEC 13818-1 transport streams. All packet data stays
+/// in transport form (Annex B, ADTS or private-stream framing).
+namespace mpegts
+
+pub const PACKET_SIZE: u64 = 188
+priv const WRAP: u64 = 0x2_0000_0000
+priv const MASK: u64 = 0x1_ffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Hevc, Aac, Opus, Av1, Other(u8) }
+
+@derive(Eq, Show)
+pub struct Stream {
+    pub pid: u16
+    pub codec: Codec
+    /// ISO 639-2 three-letter language code.
+    pub language: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidPid, InvalidInterval, InvalidLanguage, InvalidStream, UnknownPid
+    Sync, Transport, Scrambled, Adaptation, Section, Crc, Pes, Timestamp, SizeLimit, QueueFull
+}
+
+priv fn video(codec: Codec) -> bool { codec is .H264 | .Hevc | .Av1 }
+
+priv fn valid_pid(pid: u16) -> bool { pid >= 16 && pid < 0x1fff }
+
+/// CRC-32/MPEG-2. A complete, valid PSI section including its CRC yields zero.
+pub fn crc32(bytes: [u8]) -> u32 {
+    let crc = 0xffff_ffffu32
+    for b in bytes {
+        crc = crc ^ (b.to_u32() << 24)
+        for _ in 0..8u64 {
+            let high = (crc & 0x8000_0000) != 0
+            crc = crc << 1
+            if high { crc = crc ^ 0x04c1_1db7 }
+        }
+    }
+    crc
+}
+
+@derive(Copy)
+pub struct ClockUnwrapper {
+    priv last: Option<i64> = .None
+}
+
+pub fn ClockUnwrapper.new() -> ClockUnwrapper { ClockUnwrapper {} }
+
+// The nearest signed displacement on the 33-bit clock. Mask before
+// subtraction so even arbitrary i64 reference times are safe.
+priv fn delta(raw: u64, reference: i64) -> i64 {
+    let distance = ((raw & MASK) + WRAP - (reference.to_u64() & MASK)) & MASK
+    if distance >= WRAP / 2 { distance.to_i64() - WRAP.to_i64() } else { distance.to_i64() }
+}
+
+/// Extend a 90 kHz base (for PCR pass pcr_27m / 300). Feed in decode order,
+/// less than half a wrap apart. A signalled cut starts a fresh time origin.
+pub fn ClockUnwrapper.unwrap(mut c: ClockUnwrapper, raw: u64, discontinuity: bool) -> i64 {
+    let value = (raw & MASK).to_i64()
+    if !discontinuity && c.last is .Some(last) {
+        value = last.saturating_add(delta(raw, last))
+    }
+    c.last = .Some(value)
+    value
+}
+
+priv fn put_timestamp(mut v: Vec<u8>, prefix: u8, ticks: i64) {
+    let t = ticks.to_u64() & MASK
+    v.push(prefix | ((t >> 29).to_u8() & 14) | 1)
+    v.push_u16_be(((t >> 14).to_u16() & 0xfffe) | 1)
+    v.push_u16_be((t.to_u16() << 1) | 1)
+}
+
+priv fn timestamp(d: [u8], prefix: u8) -> u64 fails { Error } {
+    if d.len() < 5 || (d[0] & 0xf1) != (prefix | 1) || (d[2] & d[4] & 1) == 0 {
+        fail .Timestamp
+    }
+    ((d[0] & 14).to_u64() << 29) | ((std.bytes.load_u16_be(d, 1) >> 1).to_u64() << 15)
+        | (std.bytes.load_u16_be(d, 3) >> 1).to_u64()
+}
+
+priv fn put_pcr(mut v: Vec<u8>, pcr: u64) {
+    let base = pcr / 300
+    v.push_u32_be((base >> 1).to_u32())
+    v.push_u16_be(((base & 1) << 15).to_u16() | 0x7e00 | (pcr % 300).to_u16())
+}
+
+priv fn read_pcr(d: [u8]) -> u64 fails { Error } {
+    if d.len() < 6 { fail .Adaptation }
+    let tail = std.bytes.load_u16_be(d, 4)
+    let ext = tail & 0x01ff
+    if ext >= 300 || (tail & 0x7e00) != 0x7e00 { fail .Adaptation }
+    let base = (std.bytes.load_u32_be(d, 0).to_u64() << 1) | (tail >> 15).to_u64()
+    base * 300 + ext.to_u64()
+}
+
+@derive(Copy)
+priv struct Header {
+    priv pid: u16
+    priv start: bool
+    priv cc: u8
+    priv offset: u64 = 4
+    priv cut: bool = false
+    priv key: bool = false
+    priv pcr: Option<u64> = .None
+}
+
+// Framing guarantees exactly 188 bytes. Adaptation-only packets fill all
+// 184 bytes; when payload is advertised at least one byte must remain.
+priv fn header(packet: [u8], pid: u16) -> Header fails { Error } {
+    if (packet[1] & 0x80) != 0 { fail .Transport }
+    if (packet[3] & 0xc0) != 0 { fail .Scrambled }
+    let h = Header { pid, start: (packet[1] & 0x40) != 0, cc: packet[3] & 15 }
+    let mode = packet[3] & 0x30
+    if mode == 0 { fail .Adaptation }
+    if mode == 0x10 { return h }
+    h.offset = packet[4].to_u64() + 5
+    if (mode == 0x20 && h.offset != PACKET_SIZE) || (mode == 0x30 && h.offset >= PACKET_SIZE) {
+        fail .Adaptation
+    }
+    if h.offset == 5 { return h }
+    let flags = packet[5]
+    h.cut = (flags & 0x80) != 0
+    h.key = (flags & 0x40) != 0
+    let pos = 6u64
+    if (flags & 16) != 0 {
+        h.pcr = .Some(read_pcr(packet[pos..h.offset])?)
+        pos += 6
+    }
+    if (flags & 8) != 0 {
+        let _ = read_pcr(packet[pos..h.offset])?
+        pos += 6
+    }
+    if (flags & 4) != 0 { pos += 1 }
+    for flag in [2u8, 1] {
+        if (flags & flag) != 0 {
+            if pos >= h.offset { fail .Adaptation }
+            pos += 1 + packet[pos].to_u64()
+        }
+    }
+    if pos > h.offset { fail .Adaptation }
+    h
+}
+
+test "MPEG-2 check value, timestamp marker bits and full PCR precision" {
+    assert crc32(b"123456789") == 0x0376_e6e7
+    let v: Vec<u8> = []
+    put_pcr(mut v, MASK * 300 + 299)
+    assert read_pcr(v)? == MASK * 300 + 299
+    v.clear()
+    put_timestamp(mut v, 0x30, -1)
+    assert timestamp(v, 0x30)? == MASK
+    v[2] = 0
+    assert (try timestamp(v, 0x30)).is_err()
+}
+
+test "short adaptation fields, illegal PCR extensions and invalid stuffing lengths are refused" {
+    let p = Vec.filled(188, 0xffu8)
+    p[1] = 0
+    p[3] = 0x30
+    p[4] = 6
+    p[5] = 0x10
+    assert (try header(p, 10)).is_err()
+    p[4] = 7
+    assert (try header(p, 10)).is_err()
+    p[10] = 0x7e
+    assert header(p, 10)?.offset == 12
+    p[4] = 183
+    assert (try header(p, 10)).is_err()
+    p[3] = 0x20
+    p[4] = 182
+    assert (try header(p, 10)).is_err()
+    p[3] = 0x30
+    p[4] = 2
+    p[5] = 2
+    assert (try header(p, 10)).is_err()
+}

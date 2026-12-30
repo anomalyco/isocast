@@ -1,0 +1,276 @@
+namespace chat.kick
+
+pub enum Frame {
+    Connected { socket_id: str, activity_timeout_sec: u64 }, Ping, Pong, Subscribed,
+    Event(chat.Event), Error { code: u64, message: str }, Ignored(str),
+}
+
+pub fn build_subscribe(chatroom_id: u64) -> str {
+    "{\"event\":\"pusher:subscribe\",\"data\":{\"channel\":\"chatrooms.$chatroom_id.v2\"}}"
+}
+
+pub fn build_pong() -> str { r#"{"event":"pusher:pong","data":{}}"# }
+
+priv fn invalid() -> Frame { .Error { code: 0, message: "Invalid chat frame" } }
+
+priv fn text(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn number(n: std.json.DocNode, key: str) -> Option<u64> {
+    let v = n.get(key)?
+    if v.as_u64() is .Some(x) { return .Some(x) }
+    let s = v.as_str()?
+    .Some(std.num.parse_u64(s) ?? return .None)
+}
+
+// Never let an invalid moderation target turn into a room-wide clear.
+priv fn id(n: std.json.DocNode, key: str) -> Option<str> {
+    let v = n.get(key)?
+    if v.as_u64() is .Some(x) { return .Some("$x") }
+    let s = v.as_str()?
+    if s.is_empty() || s.len() > 200 || s != chat.sanitize(s, 200) { return .None }
+    .Some(s)
+}
+
+priv fn sender(n: std.json.DocNode) -> Option<chat.Author> {
+    let name = text(n, "username")
+    if chat.sanitize(name, 50).is_empty() { return .None }
+    let a = chat.Author { id: id(n, "id")?, login: name.clone(), display_name: name }
+    if n.get("identity") is .Some(identity) {
+        a.color_rgb = chat.parse_hex_color(text(identity, "color"))
+        if identity.get("badges") is .Some(bs) {
+            if !bs.is_array() || bs.len() > 32 { return .None }
+            let it = bs.elems()
+            while it.next(bs) is .Some(b) {
+                let kind = id(b, "type")?
+                if kind == "moderator" { a.is_mod = true }
+                if kind == "subscriber" || kind == "founder" { a.is_sub = true }
+                if kind == "vip" { a.is_vip = true }
+                if kind == "broadcaster" { a.is_broadcaster = true }
+                a.badges.push(chat.Badge { id: kind, version: id(b, "count") ?? "", label: text(b, "text") })
+            }
+        }
+    }
+    .Some(a)
+}
+
+// Only slice on ASCII delimiters. Lookahead is bounded even for nested, unterminated tokens.
+priv fn emote(s: str, at: u64) -> Option<(str, str, u64)> {
+    if !s[at..s.len()].starts_with("[emote:") { return .None }
+    let start = at + 7
+    let i = start
+    while i < s.len() && i - start < 20 && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == start || i == s.len() || s.byte(i) != ':' { return .None }
+    let key = s[start..i].clone()
+    i += 1
+    let begin = i
+    while i < s.len() && i - begin <= 200 {
+        let b = s.byte(i)
+        if b == ']' {
+            let name = s[begin..i].clone()
+            if name.is_empty() || chat.sanitize(name, 50) != name { return .None }
+            return .Some((key, name, i + 1))
+        }
+        if b == '[' || b == ':' { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn parts(raw: str) -> (str, Vec<chat.Part>) {
+    let s = chat.sanitize(raw, chat.MAX_CHAT_TEXT_CHARS)
+    let out: Vec<chat.Part> = []
+    let body = ""
+    let start = 0u64
+    let i = 0u64
+    let count = 0u64
+    while i < s.len() && count < 128 {
+        if s.byte(i) == '[' && emote(s, i) is .Some((key, name, end)) {
+            if start < i { body.push(s[start..i]); out.push(.Text(s[start..i].clone())) }
+            body.push(name)
+            out.push(.Emote { id: key, name })
+            count += 1
+            i = end
+            start = end
+        } else { i += 1 }
+    }
+    if start < s.len() { body.push(s[start..s.len()]); out.push(.Text(s[start..s.len()].clone())) }
+    (body, out)
+}
+
+priv fn reply(n: std.json.DocNode) -> Option<chat.Reply> {
+    let meta = n.get("metadata")?
+    let original = meta.get("original_message")?
+    let user = meta.get("original_sender") ?? original.get("sender") ?? original
+    let (parent_text, _) = parts(text(original, "content"))
+    .Some(chat.Reply { parent_id: id(original, "id")?, parent_author: text(user, "username"), parent_text })
+}
+
+priv fn target(n: std.json.DocNode) -> Option<str> {
+    if n.get("message") is .Some(m) { return id(m, "id") }
+    if n.get("pinned_message") is .Some(m) { return id(m, "id") }
+    if n.get("message_id").is_some() { return id(n, "message_id") }
+    if n.get("pinned_message_id").is_some() { return id(n, "pinned_message_id") }
+    id(n, "id")
+}
+
+priv fn event(kind: str, n: std.json.DocNode, room: str, ts_ms: u64) -> Option<chat.Event> {
+    let channel = room.clone()
+    match kind {
+        "ChatMessageEvent" => {
+            let author = sender(n.get("sender")?)?
+            let content = n.get("content")?.as_str()?
+            if content.is_empty() || content.len() > 16384 { return .None }
+            let (body, fragments) = parts(content)
+            .Some(.Chat(chat.Message { site: .Kick, channel, id: id(n, "id")?, author,
+                text: body, parts: fragments, reply: reply(n), ts_ms }))
+        },
+        "MessageDeletedEvent" => .Some(.Delete { seq: 0, site: .Kick, channel, message_id: target(n)?, ts_ms }),
+        "PinnedMessageCreatedEvent" => .Some(.Pin { seq: 0, site: .Kick, channel, message_id: target(n)?, ts_ms }),
+        "PinnedMessageDeletedEvent" => .Some(.Unpin { seq: 0, site: .Kick, channel, message_id: target(n)?, ts_ms }),
+        "ChatroomClearEvent" => .Some(.Clear { seq: 0, site: .Kick, channel, user_id: .None, ts_ms }),
+        "UserBannedEvent" => {
+            let uid = if n.get("user") is .Some(u) { id(u, "id")? } else { id(n, "user_id")? }
+            .Some(.Clear { seq: 0, site: .Kick, channel, user_id: .Some(uid), ts_ms })
+        },
+        "SubscriptionEvent" | "GiftedSubscriptionsEvent" => {
+            let is_gift = kind == "GiftedSubscriptionsEvent"
+            let name = if is_gift { text(n, "gifter_username") } else { text(n, "username") }
+            if name.is_empty() { name = text(n, "username") }
+            if name.is_empty() { return .None }
+            let user = chat.Author { login: name.clone(), display_name: name }
+            .Some(.Subscribe { seq: 0, site: .Kick, channel, user, tier: "", months: number(n, "months") ?? 1,
+                is_gift, message: text(n, "message"), ts_ms })
+        },
+        "StreamHostEvent" => {
+            let name = text(n, "host_username")
+            if name.is_empty() { name = text(n, "host_slug") }
+            if name.is_empty() { return .None }
+            let from_user = chat.Author { login: name.clone(), display_name: name }
+            let viewers = number(n, "number_viewers") ?? number(n, "viewers")?
+            .Some(.Raid { seq: 0, site: .Kick, channel, from_user, viewers, ts_ms })
+        },
+        _ => .None,
+    }
+}
+
+priv fn payload(kind: str, n: std.json.DocNode, channel: str, now_ms: u64) -> Frame {
+    if !n.is_object() { return invalid() }
+    match kind {
+        "pusher:connection_established" => {
+            let .Some(socket_id) = id(n, "socket_id") else { return invalid() }
+            let activity_timeout_sec = number(n, "activity_timeout") ?? 0
+            if activity_timeout_sec == 0 || activity_timeout_sec > 86400 { return invalid() }
+            return .Connected { socket_id, activity_timeout_sec }
+        },
+        "pusher:error" => {
+            // An upstream error may quote a request. Only expose the numeric code.
+            return .Error { code: number(n, "code") ?? 0, message: "Pusher error" }
+        },
+        _ => {},
+    }
+    let name = kind.strip_prefix("App\\Events\\") ?? return .Ignored("unsupported frame")
+    match name {
+        "ChatMessageEvent" | "MessageDeletedEvent" | "ChatroomClearEvent" | "UserBannedEvent"
+        | "SubscriptionEvent" | "GiftedSubscriptionsEvent" | "StreamHostEvent"
+        | "PinnedMessageCreatedEvent" | "PinnedMessageDeletedEvent" => {
+            if channel.is_empty() || channel != chat.sanitize(channel, chat.MAX_CHAT_META_CHARS) { return invalid() }
+            let .Some(e) = event(name, n, channel, now_ms) else { return invalid() }
+            .Event(e.sanitized(0))
+        },
+        _ => .Ignored("unsupported event"),
+    }
+}
+
+/// Decode one complete Pusher frame. Pass the channel associated with this subscription.
+pub fn parse_frame(json_bytes: [u8], channel: str, now_ms: u64) -> Frame {
+    if json_bytes.len() > 65536 || channel.len() > 800 { return invalid() }
+    let doc = std.json.Doc.parse_bytes_with(json_bytes, .{ max_depth: 16, surrogates: .Reject }) ?? return invalid()
+    let n = doc.root()
+    let kind = text(n, "event")
+    if kind.is_empty() || kind.len() > 256 { return invalid() }
+    if n.get("channel") is .Some(v) {
+        let wire = v.as_str() ?? return invalid()
+        if wire.len() > 256 { return invalid() }
+        if channel.starts_with("chatrooms.") && channel != wire { return .Ignored("different channel") }
+    }
+    match kind {
+        "pusher:ping" => return .Ping,
+        "pusher:pong" => return .Pong,
+        "pusher_internal:subscription_succeeded" | "pusher:subscription_succeeded" => return .Subscribed,
+        _ => {},
+    }
+    let .Some(data) = n.get("data") else { return invalid() }
+    if data.as_str_bytes() is .Some(bytes) {
+        let inner = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 16, surrogates: .Reject }) ?? return invalid()
+        return payload(kind, inner.root(), channel, now_ms)
+    }
+    payload(kind, data, channel, now_ms)
+}
+
+priv fn frame(kind: str, data: str) -> str {
+    "{\"event\":\"App\\\\Events\\\\$kind\",\"channel\":\"chatrooms.9.v2\",\"data\":${std.json.encode(data)}}"
+}
+
+priv fn sample() -> str {
+    let s = r##"{"id":"m","content":"Hi\u202e [emote:123:Kappa] 🎥","sender":{"id":42,"username":"Pat\u2066","identity":{"color":"#12aBcD","badges":[{"type":"moderator","text":"Mod"},{"type":"subscriber","count":8}]}}, "##
+    s.push(r#""metadata":{"original_message":{"id":"p","content":"hey\u202e"},"original_sender":{"username":"Jo"}}}"#)
+    frame("ChatMessageEvent", s)
+}
+
+test "Pusher handshake, keepalive, errors and double encoding" {
+    assert build_subscribe(9) == r#"{"event":"pusher:subscribe","data":{"channel":"chatrooms.9.v2"}}"#
+    assert parse_frame(build_pong(), "", 0) is .Pong
+    assert parse_frame(r#"{"event":"pusher:ping","data":{}}"#, "", 0) is .Ping
+    assert parse_frame(r#"{"event":"pusher_internal:subscription_succeeded","data":"{}"}"#, "room", 0) is .Subscribed
+    let c = parse_frame(r#"{"event":"pusher:connection_established","data":"{\"socket_id\":\"12.3\",\"activity_timeout\":120}"}"#, "", 0)
+    assert c is .Connected { socket_id, activity_timeout_sec: 120 } && socket_id == "12.3"
+    let err = parse_frame(r#"{"event":"pusher:error","data":{"code":4001,"message":"private"}}"#, "", 0)
+    assert err is .Error { code: 4001, message } && !message.contains("private")
+    assert parse_frame(frame("Other", "{}"), "room", 0) is .Ignored(_)
+}
+
+test "Kick emotes, badges, reply and moderation through Hub" {
+    let h = chat.Hub.new(8)
+    let .Event(e) = parse_frame(sample(), "room", 7) else { assert false; return }
+    assert h.push(e) == .Some(1)
+    let page = h.read(chat.Query { include_parts: true })
+    let .Chat(m) = page.entries[0] else { assert false; return }
+    assert m.site == .Kick && m.ts_ms == 7 && m.untrusted && m.text == "Hi Kappa 🎥" && m.parts.len() == 3
+    assert m.parts[1] is .Emote { id: key, name } && key == "123" && name == "Kappa"
+    assert m.author.display_name == "Pat" && m.author.color_rgb == .Some(0x12abcd) && m.author.is_mod && m.author.is_sub
+    assert m.reply is .Some(r) && r.parent_id == "p" && r.parent_author == "Jo" && r.parent_text == "hey"
+    for kind in ["PinnedMessageCreatedEvent", "PinnedMessageDeletedEvent", "MessageDeletedEvent"] {
+        let .Event(action) = parse_frame(frame(kind, r#"{"message":{"id":"m"}}"#), "room", 8) else { assert false; return }
+        assert h.push(action).is_some()
+        assert h.pinned().is_some() == (kind == "PinnedMessageCreatedEvent")
+    }
+    assert h.read(chat.Query { include_events: false }).entries.is_empty()
+    assert parse_frame(frame("UserBannedEvent", r#"{"user":{"id":42}}"#), "room", 9) is .Event(.Clear { user_id: .Some(u), .. }) && u == "42"
+    assert parse_frame(frame("ChatroomClearEvent", "{}"), "room", 10) is .Event(.Clear { user_id: .None, .. })
+}
+
+test "Kick subscriptions, hosts, rejected frames and bounded emote scanning" {
+    assert parse_frame(frame("SubscriptionEvent", r#"{"username":"Jo","months":3}"#), "r", 1) is .Event(.Subscribe { months: 3, is_gift: false, .. })
+    assert parse_frame(frame("GiftedSubscriptionsEvent", r#"{"gifter_username":"Jo","gifted_usernames":["A"]}"#), "r", 1) is .Event(.Subscribe { is_gift: true, .. })
+    assert parse_frame(frame("StreamHostEvent", r#"{"host_username":"Jo","number_viewers":25}"#), "r", 1) is .Event(.Raid { viewers: 25, .. })
+    assert parse_frame(sample(), "chatrooms.10.v2", 1) is .Ignored(_)
+    assert parse_frame(frame("PinnedMessageDeletedEvent", r#"{"message_id":"m"}"#), "room", 1) is .Event(.Unpin { message_id, .. }) && message_id == "m"
+    assert parse_frame(frame("UserBannedEvent", r#"{"user":{}}"#), "room", 1) is .Error { .. }
+    assert parse_frame(r#"{"event":"App\\Events\\MessageDeletedEvent","data":{"message":{"id":42}}}"#, "room", 1) is .Event(.Delete { message_id, .. }) && message_id == "42"
+    let (literal, _) = parts("🎥[emote::a][emote:1:][emote:2:é")
+    assert literal == "🎥[emote::a][emote:1:][emote:2:é"
+    for bad in ["{", frame("ChatMessageEvent", "{"), frame("UserBannedEvent", r#"{"user":{"id":"\u202e"}}"#),
+        frame("ChatroomClearEvent", "{\"a\":${"[".repeat(18)}0${"]".repeat(18)}}"), " ".repeat(65537)] {
+        assert parse_frame(bad, "r", 1) is .Error { .. }
+    }
+}
+
+test "adapter fuzz Kick" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    raw.push_str(sample())
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    let _ = parse_frame(raw, "room", seed)
+    let _ = parse_frame(raw.view_of()[0..t.pick(raw.len())], "room", seed)
+}

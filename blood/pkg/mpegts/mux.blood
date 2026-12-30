@@ -1,0 +1,306 @@
+namespace mpegts
+
+pub struct Config {
+    pub pmt_pid: u16 = 0x1000
+    /// May be an elementary PID or a dedicated clock PID.
+    pub pcr_pid: u16
+    pub pat_pmt_interval_90k: u64 = 9000
+    pub pcr_interval_90k: u64 = 3600
+    pub streams: Vec<Stream>
+}
+
+@derive(Copy)
+priv struct Writer {
+    priv pid: u16
+    priv cc: u8 = 15
+    priv cut: bool = false
+    priv codec: Option<Codec> = .None
+}
+
+pub struct Muxer {
+    priv pat: Vec<u8>
+    priv pmt: Vec<u8>
+    priv pat_writer: Writer
+    priv pmt_writer: Writer
+    priv writers: Vec<Writer>
+    priv pcr_pid: u16
+    priv table_interval: u64
+    priv pcr_interval: u64
+    priv last_table: Option<i64> = .None
+    priv last_pcr: Option<i64> = .None
+}
+
+pub fn Muxer.new(config: Config) -> Muxer fails { Error } {
+    if !valid_pid(config.pmt_pid) || !valid_pid(config.pcr_pid) || config.pmt_pid == config.pcr_pid {
+        fail .InvalidPid
+    }
+    if config.pcr_interval_90k == 0 || config.pcr_interval_90k > 9000
+        || config.pat_pmt_interval_90k == 0 || config.pat_pmt_interval_90k >= WRAP / 2 {
+        fail .InvalidInterval
+    }
+    if config.streams.is_empty() { fail .InvalidStream }
+    let pmt = make_pmt(config.pcr_pid, config.streams, 0)?
+    let writers: Vec<Writer> = []
+    let dedicated = true
+    for stream in config.streams {
+        if !valid_pid(stream.pid) || stream.pid == config.pmt_pid { fail .InvalidPid }
+        for w in writers {
+            if w.pid == stream.pid { fail .InvalidPid }
+        }
+        if stream.pid == config.pcr_pid { dedicated = false }
+        writers.push(.{ pid: stream.pid, codec: .Some(stream.codec) })
+    }
+    if dedicated { writers.push(.{ pid: config.pcr_pid }) }
+    Muxer { pat: make_pat(config.pmt_pid), pmt, pat_writer: .{ pid: 0 },
+        pmt_writer: .{ pid: config.pmt_pid }, writers, pcr_pid: config.pcr_pid,
+        table_interval: config.pat_pmt_interval_90k, pcr_interval: config.pcr_interval_90k }
+}
+
+/// Start a new time origin and mark the first subsequent packet of every PID.
+pub fn Muxer.set_discontinuity(mut m: Muxer) {
+    m.last_table = .None
+    m.last_pcr = .None
+    m.pat_writer.cut = true
+    m.pmt_writer.cut = true
+    for w in mut m.writers { w.cut = true }
+}
+
+// The prefix is either a PES header (at most 19 bytes), a PSI pointer or
+// empty. Copy payload straight into the caller's buffer, even for large IDRs.
+priv fn emit(mut w: Writer, start: bool, key: bool, pcr: Option<u64>, prefix: [u8], data: [u8], mut out: Vec<u8>) -> u64 {
+    let flags = if w.cut { 0x80u8 } else { 0u8 }
+    if key { flags = flags | 0x40 }
+    if pcr.is_some() { flags = flags | 16 }
+    w.cut = false
+    let room = if pcr.is_some() { 176u64 } else if flags != 0 { 182u64 } else { 184u64 }
+    let count = std.num.min(data.len(), room - prefix.len())
+    let adaptation = 184 - count - prefix.len()
+    let control = if adaptation == 0 { 0x10u8 } else if adaptation == 184 { 0x20u8 } else { 0x30u8 }
+    if adaptation < 184 { w.cc = (w.cc + 1) & 15 }
+    out.push(0x47)
+    out.push_u16_be(if start { w.pid | 0x4000 } else { w.pid })
+    out.push(control | w.cc)
+    if adaptation != 0 {
+        let end = out.len() + adaptation
+        out.push((adaptation - 1).to_u8())
+        if adaptation > 1 {
+            out.push(flags)
+            if pcr is .Some(value) { put_pcr(mut out, value) }
+            out.resize_u8(end, 0xff)
+        }
+    }
+    out.push_bytes(prefix)
+    out.push_bytes(data[..count])
+    count
+}
+
+priv fn packetize(mut w: Writer, key: bool, pcr: Option<u64>, prefix: [u8], data: [u8], mut out: Vec<u8>) {
+    let pos = emit(mut w, true, key, pcr, prefix, data, mut out)
+    while pos < data.len() {
+        pos += emit(mut w, false, false, .None, b"", data[pos..], mut out)
+    }
+}
+
+priv fn tables(mut m: Muxer, now: i64, force: bool, mut out: Vec<u8>) {
+    if !force && m.last_table is .Some(last) && delta(now.to_u64(), last) < m.table_interval.to_i64() {
+        return
+    }
+    packetize(mut m.pat_writer, false, .None, [0u8], m.pat, mut out)
+    packetize(mut m.pmt_writer, false, .None, [0u8], m.pmt, mut out)
+    m.last_table = .Some(now)
+}
+
+priv fn clock_packet(mut m: Muxer, ticks: i64, mut out: Vec<u8>) {
+    let clock = (ticks.to_u64() & MASK) * 300
+    for w in mut m.writers {
+        if w.pid == m.pcr_pid {
+            let _ = emit(mut w, false, false, .Some(clock), b"", b"", mut out)
+            break
+        }
+    }
+}
+
+// Keep PCR cadence even when the clock stream is quiet. A very large
+// unsignalled jump starts a new epoch instead of generating unlimited fill.
+priv fn schedule(mut m: Muxer, now: i64, pid: u16, key: bool, mut out: Vec<u8>) -> Option<u64> {
+    let step = m.pcr_interval.to_i64()
+    let due = true
+    if m.last_pcr is .Some(last) {
+        let gap = delta(now.to_u64(), last)
+        if gap > step * 4096 || gap < -90000 { m.set_discontinuity() }
+        else {
+            let at = (last.to_u64() & MASK).to_i64()
+            while gap > step {
+                at += step
+                tables(mut m, at, false, mut out)
+                clock_packet(mut m, at, mut out)
+                m.last_pcr = .Some(at)
+                gap -= step
+            }
+            due = gap == step
+        }
+    }
+    tables(mut m, now, key, mut out)
+    if !due { return .None }
+    m.last_pcr = .Some(now)
+    if pid == m.pcr_pid { return .Some((now.to_u64() & MASK) * 300) }
+    clock_packet(mut m, now, mut out)
+    .None
+}
+
+/// Append one complete PES in decode order. Supply the coded transport
+/// payload including any codec-specific framing. PTS/DTS wrap on the wire.
+pub fn Muxer.push(mut m: Muxer, pid: u16, pts_90k: i64, dts_90k: Option<i64>, keyframe: bool,
+    payload: [u8], mut out: Vec<u8>) fails { Error } {
+    let stream: Option<Codec> = .None
+    for w in m.writers {
+        if w.pid == pid { stream = w.codec }
+    }
+    let .Some(codec) = stream else { fail .UnknownPid }
+    if payload.is_empty() { fail .Pes }
+    let prefix = pes_header(codec, pts_90k, dts_90k, payload.len())?
+    let pcr = schedule(mut m, dts_90k ?? pts_90k, pid, keyframe, mut out)
+    for w in mut m.writers {
+        if w.pid == pid {
+            packetize(mut w, keyframe, pcr, prefix, payload, mut out)
+            break
+        }
+    }
+}
+
+/// Group at most seven whole packets per SRT/UDP datagram. The last may
+/// be shorter than 1316 bytes; a partial TS packet is an error.
+pub fn pack_datagrams(bytes: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    if bytes.len() % PACKET_SIZE != 0 { fail .Sync }
+    for i in 0..bytes.len() / PACKET_SIZE {
+        if bytes[i * PACKET_SIZE] != 0x47 { fail .Sync }
+    }
+    let result: Vec<Vec<u8>> = []
+    let pos = 0u64
+    while pos < bytes.len() {
+        let end = pos + std.num.min(1316u64, bytes.len() - pos)
+        result.push(bytes[pos..end].to_vec())
+        pos = end
+    }
+    result
+}
+
+test "private registrations, ISO language and split PMT round-trip over SRT and single bytes" {
+    let streams: Vec<Stream> = [
+        .{ pid: 256, codec: .H264 }, .{ pid: 257, codec: .Hevc }
+        .{ pid: 258, codec: .Aac, language: .Some("eng") }
+        .{ pid: 259, codec: .Opus, language: .Some("fra") }
+        .{ pid: 260, codec: .Av1 }, .{ pid: 261, codec: .Other(0x81) }
+    ]
+    for pid in 270u16..290u16 { streams.push(.{ pid, codec: .Aac, language: .Some("deu") }) }
+    let m = Muxer.new(.{ streams: streams.clone(), pcr_pid: 256, pmt_pid: 101 })?
+    let out: Vec<u8> = []
+    for i in 0..6u64 {
+        let data = Vec.filled(511 + i, i.to_u8())
+        m.push(streams[i].pid, 9000 + i.to_i64(), .None, i < 2, data, mut out)?
+    }
+    let datagrams = pack_datagrams(out)?
+    assert datagrams.len() > 1 && datagrams[0].len() == 1316
+    for small in [true, false] {
+        let d = Demuxer.new(.{})
+        for chunk in datagrams {
+            if small {
+                for b in chunk { d.feed([b]) }
+            } else { d.feed(chunk) }
+        }
+        d.flush()
+        let programs = 0u64
+        let seen: Vec<u16> = []
+        while d.poll() is .Some(event) {
+            if event is .Program(info) {
+                assert info.streams == streams
+                assert info.pcr_pid == 256 && info.pmt_pid == 101
+                programs += 1
+            }
+            if event is .Packet(unit) {
+                let i = (unit.pid - 256).to_u64()
+                assert i < 6 && !seen.contains(unit.pid)
+                seen.push(unit.pid)
+                assert unit.codec == streams[i].codec
+                assert unit.pts_90k == .Some(9000 + i.to_i64()) && unit.dts_90k.is_none()
+                assert unit.keyframe == (i < 2) && !unit.discontinuity
+                assert unit.data == Vec.filled(511 + i, i.to_u8())
+            }
+            assert !(event is .Corrupt | .Discontinuity)
+        }
+        assert programs == 1 && seen.len() == 6
+        assert d.stats() == (Stats { packets: out.len() / 188, bytes: out.len(), pes_emitted: 6 })
+    }
+}
+
+test "B pictures straddle the 33-bit boundary without reordering decode time" {
+    let m = Muxer.new(.{ pcr_pid: 300, streams: [.{ pid: 300, codec: .H264 }] })?
+    let wire: Vec<u8> = []
+    let base = WRAP.to_i64()
+    let pts = [base + 3000, base - 3000, base, base + 12000]
+    let dts = [base - 6000, base - 3000, base, base + 3000]
+    for i in 0..4u64 {
+        m.push(300, pts[i], .Some(dts[i]), i == 0, [i.to_u8()], mut wire)?
+    }
+    let d = Demuxer.new(.{})
+    d.feed(wire)
+    d.flush()
+    let n = 0u64
+    while d.poll() is .Some(e) {
+        if e is .Packet(u) {
+            assert n < 4 && u.pts_90k == .Some(pts[n]) && u.dts_90k == .Some(dts[n])
+            n += 1
+        }
+    }
+    assert n == 4 && d.stats().cc_drops == 0
+    let c = ClockUnwrapper.new()
+    assert c.unwrap(MASK, false) == base - 1
+    assert c.unwrap(3, false) == base + 3
+    assert c.unwrap(1_000_000, true) == 1_000_000
+    assert c.unwrap(MASK, true) == base - 1
+}
+
+test "adaptation-only PCR fills sparse pushes, tables repeat and cuts restart each PID" {
+    let m = Muxer.new(.{ pcr_pid: 300, pcr_interval_90k: 3600, pat_pmt_interval_90k: 7200,
+        streams: [.{ pid: 301, codec: .Aac }] })?
+    let wire: Vec<u8> = []
+    m.push(301, 0, .None, false, b"a", mut wire)?
+    m.push(301, 10800, .None, false, b"b", mut wire)?
+    m.set_discontinuity()
+    m.push(301, 1, .None, false, b"c", mut wire)?
+    let tables_seen = 0u64
+    for i in 0..wire.len() / 188 {
+        if (std.bytes.load_u16_be(wire, i * 188 + 1) & 0x1fff) == 0 { tables_seen += 1 }
+    }
+    assert tables_seen == 3
+    let d = Demuxer.new(.{})
+    d.feed(wire)
+    d.flush()
+    let clocks: Vec<u64> = []
+    let cuts = 0u64
+    while d.poll() is .Some(e) {
+        if e is .Pcr { pid, pcr_27m } {
+            assert pid == 300
+            clocks.push(pcr_27m)
+        }
+        if e is .Discontinuity { dropped_est, .. } {
+            assert dropped_est == 0
+            cuts += 1
+        }
+        if e is .Packet(u) { assert u.discontinuity == (u.pts_90k == .Some(1)) }
+    }
+    assert clocks == [0u64, 1080000, 2160000, 3240000, 300]
+    assert cuts == 4 && d.stats().cc_drops == 0 && d.stats().pes_emitted == 3
+}
+
+test "invalid mux inputs leave the output untouched" {
+    let streams: Vec<Stream> = [.{ pid: 17, codec: .Aac }]
+    assert (try Muxer.new(.{ pcr_pid: 0, streams: streams.clone() })).is_err()
+    assert (try Muxer.new(.{ pcr_pid: 17, pcr_interval_90k: 0, streams: streams.clone() })).is_err()
+    let m = Muxer.new(.{ pcr_pid: 17, streams })?
+    let out: Vec<u8> = []
+    assert (try m.push(18, 0, .None, false, b"unknown", mut out)).is_err()
+    assert (try m.push(17, 0, .None, false, Vec.filled(65536, 0u8), mut out)).is_err()
+    assert out.is_empty()
+    assert (try pack_datagrams(b"partial")).is_err()
+}

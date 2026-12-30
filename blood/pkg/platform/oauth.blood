@@ -1,0 +1,170 @@
+namespace platform
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidSession, InvalidAccount, InvalidConfig, InvalidVerifier,
+                 InvalidResponse, Unauthorized, Unsupported, Unavailable, Overflow }
+
+pub struct OAuthConfig {
+    pub authorize_url: str, pub client_id: str, pub redirect_uri: str, pub scopes: Vec<str> = [],
+}
+
+priv fn unreserved(b: u8) -> bool {
+    b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+/// Supply a fresh high-entropy verifier per request. The host owns and wipes its bytes.
+pub fn pkce_challenge_s256(verifier: [u8]) -> str fails { Error } {
+    if verifier.len() < 43 || verifier.len() > 128 { fail .InvalidVerifier }
+    for b in verifier { if !unreserved(b) { fail .InvalidVerifier } }
+    let digest = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn valid_url(s: str, loopback: bool) -> bool {
+    if s.len() > 4096 || s.contains("@") { return false }
+    let u = std.url.parse_view(s) ?? return false
+    if u.host.is_empty() || u.fragment.is_some() || !u.userinfo.is_empty() || u.port == .Some(0) { return false }
+    u.scheme == "https" || loopback && u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "[::1]")
+}
+
+pub fn build_authorize_url(config: OAuthConfig, state: str, challenge: str) -> str fails { Error } {
+    if !valid_url(config.authorize_url, true) || config.authorize_url.contains("?") || !valid_url(config.redirect_uri, true)
+        || config.client_id.is_empty() || config.client_id.len() > 1024 || state.is_empty() || state.len() > 1024
+        || config.scopes.len() > 128 || challenge.len() != 43 { fail .InvalidConfig }
+    for i in 0..challenge.len() {
+        let b = challenge.byte(i)
+        if !unreserved(b) || b == '.' || b == '~' { fail .InvalidConfig }
+    }
+    for scope in config.scopes {
+        if scope.is_empty() || scope.len() > 256 || scope.contains(" ") { fail .InvalidConfig }
+    }
+    let out = config.authorize_url.clone()
+    out.push("?response_type=code&client_id=")
+    std.url.encode_component(mut out, config.client_id)
+    out.push("&redirect_uri=")
+    std.url.encode_component(mut out, config.redirect_uri)
+    if !config.scopes.is_empty() {
+        out.push("&scope=")
+        std.url.encode_component(mut out, std.text.join(config.scopes, " "))
+    }
+    out.push("&state=")
+    std.url.encode_component(mut out, state)
+    out.push("&code_challenge_method=S256&code_challenge=$challenge")
+    out
+}
+
+pub struct TokenSet {
+    pub access_token: secrets.Secret, pub refresh_token: Option<secrets.Secret>,
+    pub expires_at_sec: Option<u64>,
+}
+
+pub fn TokenSet.needs_refresh(t: TokenSet, now_sec: u64, skew_sec: u64) -> bool {
+    let .Some(end) = t.expires_at_sec else { return false }
+    now_sec >= end || end - now_sec <= skew_sec
+}
+
+pub fn TokenSet.wipe(mut t: TokenSet) {
+    t.access_token.wipe()
+    if t.refresh_token.take() is .Some(r) { r.wipe() }
+}
+
+pub struct DeviceCode {
+    pub device_code: secrets.Secret, pub user_code: str, pub verification_uri: str,
+    pub verification_uri_complete: Option<str>, pub expires_in_sec: u64, pub interval_sec: u64,
+}
+
+priv fn oauth_doc(bytes: [u8]) -> std.json.Doc fails { Error } {
+    if bytes.len() > 65536 { fail .InvalidResponse }
+    let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 8, surrogates: .Reject }) ?? fail .InvalidResponse
+    let n = d.root()
+    if !n.is_object() || n.get("error").is_some() { fail .InvalidResponse }
+    d
+}
+
+priv fn required(field: std.json.DocNode) -> [u8] from { field } fails { Error } {
+    let .Some(bytes) = field.as_str_bytes() else { fail .InvalidResponse }
+    if bytes.is_empty() || bytes.len() > 16384 { fail .InvalidResponse }
+    for b in bytes { if b < 33 || b > 126 { fail .InvalidResponse } }
+    bytes
+}
+
+/// Parse borrowed response bytes directly. Never put token strings in errors or formatted text.
+pub fn parse_token_response(json_bytes: [u8], now_sec: u64) -> TokenSet fails { Error } {
+    let d = oauth_doc(json_bytes)?
+    let n = d.root()
+    let expires_at_sec: Option<u64> = .None
+    if n.get("expires_in") is .Some(value) {
+        let .Some(ttl) = value.as_u64() else { fail .InvalidResponse }
+        if ttl > std.u64.MAX - now_sec { fail .Overflow }
+        expires_at_sec = .Some(now_sec + ttl)
+    }
+    let .Some(field) = n.get("access_token") else { fail .InvalidResponse }
+    let access = required(field)?
+    let refresh_token: Option<secrets.Secret> = .None
+    if n.get("refresh_token") is .Some(refresh) {
+        refresh_token = .Some(secrets.Secret.new(required(refresh)?))
+    }
+    TokenSet { access_token: secrets.Secret.new(access), refresh_token, expires_at_sec }
+}
+
+pub fn parse_device_code_response(json_bytes: [u8]) -> DeviceCode fails { Error } {
+    let d = oauth_doc(json_bytes)?
+    let n = d.root()
+    let .Some(ttl) = n.get("expires_in") else { fail .InvalidResponse }
+    let expires_in_sec = ttl.as_u64() ?? 0
+    let interval_sec = if n.get("interval") is .Some(v) { v.as_u64() ?? 0 } else { 5u64 }
+    let .Some(field) = n.get("user_code") else { fail .InvalidResponse }
+    let user_code = field.as_str() ?? fail .InvalidResponse
+    if user_code.is_empty() || chat.sanitize(user_code, 128) != user_code || expires_in_sec == 0
+        || interval_sec == 0 || interval_sec > expires_in_sec { fail .InvalidResponse }
+    let key = if n.get("verification_uri").is_some() { "verification_uri" } else { "verification_url" }
+    let .Some(uri) = n.get(key) else { fail .InvalidResponse }
+    let verification_uri = uri.as_str() ?? fail .InvalidResponse
+    if !valid_url(verification_uri, false) { fail .InvalidResponse }
+    let verification_uri_complete: Option<str> = .None
+    if n.get("verification_uri_complete") is .Some(v) {
+        let value = v.as_str() ?? fail .InvalidResponse
+        if !valid_url(value, false) { fail .InvalidResponse }
+        verification_uri_complete = .Some(value)
+    }
+    let .Some(code) = n.get("device_code") else { fail .InvalidResponse }
+    DeviceCode { device_code: secrets.Secret.new(required(code)?), user_code,
+        verification_uri, verification_uri_complete, expires_in_sec, interval_sec }
+}
+
+test "RFC 7636 Appendix B S256 and exact redirect authorities" {
+    let challenge = pkce_challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")?
+    assert challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert (try pkce_challenge_s256("short")) is .Err(.InvalidVerifier)
+    assert (try pkce_challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX+")) is .Err(.InvalidVerifier)
+    let cfg = OAuthConfig { authorize_url: "https://example.org/auth", client_id: "a+b", scopes: ["chat:read", "send"],
+                            redirect_uri: "http://127.0.0.1:8000/callback" }
+    let url = build_authorize_url(cfg, "x &y", challenge)?
+    assert url.contains("client_id=a%2Bb&redirect_uri=http%3A%2F%2F127.0.0.1%3A8000%2Fcallback")
+    assert url.ends_with("&scope=chat%3Aread%20send&state=x%20%26y&code_challenge_method=S256&code_challenge=$challenge")
+    cfg.redirect_uri = "http://[::1]:8000/"
+    assert (try build_authorize_url(cfg, "state", challenge)) is .Ok(_)
+    for bad in ["http://127.0.0.1.example.org", "http://127.0.0.1@example.org", "http://localhost/", "https:///"] {
+        cfg.redirect_uri = bad.clone()
+        assert (try build_authorize_url(cfg, "state", challenge)) is .Err(.InvalidConfig)
+    }
+    cfg.redirect_uri = "https://example.org/callback"
+    cfg.authorize_url = "http://example.org/auth"
+    assert (try build_authorize_url(cfg, "state", challenge)) is .Err(.InvalidConfig)
+}
+
+test "private token and device responses, skew and overflow" {
+    let t = parse_token_response("{\"access_token\":\"abc\",\"refresh_token\":\"def\",\"expires_in\":50}", 100)?
+    assert t.access_token.expose()[0] == 'a' && t.refresh_token is .Some(r) && r.expose()[0] == 'd'
+    assert "${t.access_token}" == "[redacted]" && !t.needs_refresh(139, 10) && t.needs_refresh(140, 10)
+    assert t.needs_refresh(std.u64.MAX, std.u64.MAX)
+    t.wipe()
+    assert t.access_token.expose().is_empty() && t.refresh_token.is_none()
+    assert (try parse_token_response("{\"access_token\":\"abc\",\"expires_in\":2}", std.u64.MAX)) is .Err(.Overflow)
+    let error = try parse_token_response("{\"error\":\"private-response\"}", 0)
+    assert error is .Err(e) && !"$e".contains("private-response")
+    let d = parse_device_code_response("{\"device_code\":\"a\",\"user_code\":\"ABC\",\"verification_uri\":\"https://example.org/authorize\",\"expires_in\":600}")?
+    assert d.interval_sec == 5 && d.expires_in_sec == 600 && d.user_code == "ABC"
+    d.device_code.wipe()
+}

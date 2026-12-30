@@ -1,0 +1,344 @@
+/// obs-websocket v5, JSON, RPC 1. One Session per connection. All time is
+/// caller-supplied monotonic milliseconds; connections share no mutable state.
+namespace obsws
+
+pub const VERSION: str = "5.5.0"
+pub const RPC_VERSION: u64 = 1
+pub const DEFAULT_LIMIT: u64 = 1048576
+pub const GENERAL: u32 = 1
+pub const CONFIG: u32 = 2
+pub const SCENES: u32 = 4
+pub const INPUTS: u32 = 8
+pub const TRANSITIONS: u32 = 16
+pub const FILTERS: u32 = 32
+pub const OUTPUTS: u32 = 64
+pub const SCENE_ITEMS: u32 = 128
+pub const MEDIA_INPUTS: u32 = 256
+pub const VENDORS: u32 = 512
+pub const UI: u32 = 1024
+pub const CANVASES: u32 = 2048
+pub const ALL: u32 = 4095
+pub const INPUT_VOLUME_METERS: u32 = 65536
+pub const INPUT_ACTIVE_STATE_CHANGED: u32 = 131072
+pub const INPUT_SHOW_STATE_CHANGED: u32 = 262144
+pub const SCENE_ITEM_TRANSFORM_CHANGED: u32 = 524288
+
+/// Write bytes verbatim. For Close, flush the bytes and drop the connection.
+/// Dispatch means request() is ready; call respond() exactly once per request.
+pub enum Action { More, Write(Vec<u8>), Dispatch, Close { code: u16, bytes: Vec<u8> }, Closed }
+
+@derive(Copy, Eq)
+priv enum State { Http, Identify, Ready, Closed }
+
+pub struct Session {
+    priv state: State = .Http
+    priv http: Upgrade
+    priv frames: Framer
+    priv handshake_ms: u64
+    priv identify_ms: u64
+    priv limit: u64
+    priv expected: str = ""
+    priv offer: str = ""
+    priv mask: u32 = 0
+    priv pending: Pending = Pending {}
+}
+
+pub fn authentication(password: str, salt: str, challenge: str) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(password)
+    hash.update(salt)
+    let secret = std.enc.base64_str(hash.finish(), .Standard)
+    std.enc.base64_str(std.crypto.sha256("$secret$challenge"), .Standard)
+}
+
+pub fn Session.no_password(now_ms: u64, limit: u64) -> Session {
+    Session { http: Upgrade.new(), frames: Framer.new(.Server, PREAUTH_LIMIT), limit,
+        handshake_ms: now_ms.saturating_add(5000), identify_ms: now_ms.saturating_add(10000) }
+}
+
+/// Supply a random salt and a fresh unpredictable challenge for every connection.
+/// Only the expected response is retained, and only until identification.
+pub fn Session.new(password: str, salt: str, challenge: str, now_ms: u64, limit: u64) -> Session fails { Error } {
+    if password.len == 0 || salt.len == 0 || challenge.len == 0 { fail Error { code: 4009 } }
+    let s = Session.no_password(now_ms, limit)
+    s.expected = authentication(password, salt, challenge)
+    s.offer = ",\"authentication\":{\"salt\":${std.json.encode(salt)},\"challenge\":${std.json.encode(challenge)}}"
+    move s
+}
+
+/// Browsers are denied by default. Only password-protected sessions can opt
+/// into a single exact, trusted Origin before the first HTTP byte.
+pub fn Session.allow_origin(mut s: Session, origin: str) fails { Error } {
+    if s.state != .Http || s.http.bytes.len() != 0 || s.expected.len == 0 || origin.len == 0 || origin == "null" { fail Error { code: 403 } }
+    s.http.origin = origin.clone()
+}
+
+pub fn Session.next_deadline_ms(s: Session) -> Option<u64> {
+    match s.state {
+        .Http => .Some(s.handshake_ms)
+        .Identify => .Some(s.identify_ms)
+        .Ready | .Closed => .None
+    }
+}
+
+pub fn Session.identified(s: Session) -> bool { s.state == .Ready }
+pub fn Session.subscriptions(s: Session) -> u32 { s.mask }
+pub fn Session.request(s: Session) -> Option<view Request> { s.pending.queue.get_view(s.pending.at) }
+
+priv fn Session.end(mut s: Session, code: u16, reason: str) -> Action {
+    s.state = .Closed
+    s.mask = 0
+    s.expected = ""
+    s.pending = Pending {}
+    let bytes: Vec<u8> = []
+    if code < 1000 {
+        let label = match code { 403 => "Forbidden", 408 => "Request Timeout", 431 => "Request Header Fields Too Large", _ => "Bad Request" }
+        bytes.push_str("HTTP/1.1 $code $label\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    } else { bytes = close_frame(code, reason, .None) ?? [] }
+    .Close { code, bytes }
+}
+
+priv fn integer(node: std.json.DocNode, key: str) -> u64 fails { Error } {
+    let .Some(v) = node.get(key) else { fail Error { code: 4003 } }
+    let .Some(n) = v.as_u64() else { fail Error { code: 4004 } }
+    n
+}
+
+priv fn Session.identify(mut s: Session, d: std.json.DocNode) -> Action fails { Error } {
+    if !s.identified() {
+        if integer(d, "rpcVersion")? != RPC_VERSION { fail Error { code: 4010 } }
+        if s.expected.len != 0 {
+            let .Some(auth) = d.get("authentication") else { fail Error { code: 4009 } }
+            let .Some(given) = auth.as_str_bytes() else { fail Error { code: 4009 } }
+            if !std.crypto.ct_eq(s.expected, given) { fail Error { code: 4009 } }
+        }
+        s.mask = ALL
+    }
+    if field(d, "eventSubscriptions") is .Some(subs) {
+        let .Some(n) = subs.as_u64() else { fail Error { code: 4004 } }
+        if n > 4294967295 { fail Error { code: 4005 } }
+        s.mask = n.to_u32()
+    }
+    s.expected = ""
+    s.state = .Ready
+    s.frames.limit = s.limit
+    .Write(text_frame("{\"op\":2,\"d\":{\"negotiatedRpcVersion\":$RPC_VERSION}}"))
+}
+
+priv fn Session.message(mut s: Session, text: str) -> Action fails { Error } {
+    let depth = if s.identified() { 128u64 } else { 16u64 }
+    let doc = std.json.Doc.parse_with(text, max_depth: depth, surrogates: .Reject) catch {
+        std.json.Bad { .. } => fail Error { code: 4002 }
+    }
+    let root = doc.root()
+    let op = integer(root, "op")?
+    let .Some(d) = root.get("d") else { fail Error { code: 4003 } }
+    if !d.is_object() { fail Error { code: 4004 } }
+    if !s.identified() && op != 1 { fail Error { code: 4007 } }
+    if s.identified() && op == 1 { fail Error { code: 4008 } }
+    match op {
+        1 | 3 => s.identify(d)?
+        6 | 8 => {
+            s.pending = pending(d, op == 8)?
+            advance(mut s.pending, .None)?
+        }
+        _ => fail Error { code: 4006 }
+    }
+}
+
+priv fn Session.input(mut s: Session, bytes: [u8], mut used: u64) -> Action fails { Error } {
+    if s.state == .Http {
+        for byte in bytes {
+            used += 1
+            if s.http.push(byte)? is .Some(response) {
+                let hello = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"$VERSION\",\"rpcVersion\":$RPC_VERSION${s.offer}}}"
+                let out: Vec<u8> = []
+                out.push_str(response)
+                out.append_copy(text_frame(hello))
+                s.offer = ""
+                s.state = .Identify
+                return .Write(move out)
+            }
+        }
+        return .More
+    }
+    if s.request().is_some() { return .Dispatch }
+    let .Some(msg) = s.frames.read(bytes, mut used)? else { return .More }
+    match msg {
+        .Text(text) => s.message(text)?
+        .Binary(_) => fail Error { code: 4002 }
+        .Ping(data) => .Write(encode(138, data.view_of(), .None))
+        .Pong(_) => .More
+        .Close { code, reason } => s.end(code, reason)
+    }
+}
+
+/// Pass an empty slice when next_deadline_ms() expires. Always retain and
+/// resubmit bytes beyond consumed, even for More (e.g. after a Pong).
+pub fn Session.read(mut s: Session, bytes: [u8], now_ms: u64, mut consumed: u64) -> Action {
+    consumed = 0
+    if s.state == .Closed { return .Closed }
+    if s.next_deadline_ms() is .Some(deadline) {
+        if now_ms >= deadline { return s.end(if s.state == .Http { 408 } else { 4007 }, "") }
+    }
+    s.input(bytes, mut consumed) catch { Error { code } => s.end(code, "") }
+}
+
+pub fn Session.respond(mut s: Session, reply: Reply) -> Action {
+    if s.state == .Closed { return .Closed }
+    if s.request().is_none() { return .More }
+    advance(mut s.pending, .Some(reply)) catch { Error { code } => s.end(code, "") }
+}
+
+pub fn Session.emit_event(s: Session, intent: u32, event_type: str, data_json: str) -> Option<Vec<u8>> fails { Error } {
+    if !s.identified() { fail Error { code: 4007 } }
+    if intent == 0 || (intent & (intent - 1)) != 0 || event_type.len == 0 { fail Error { code: 4005 } }
+    if (s.mask & intent) == 0 || (event_type == "InputVolumeMeters" && intent != INPUT_VOLUME_METERS) { return .None }
+    let out = "{\"op\":5,\"d\":{\"eventType\":${std.json.encode(event_type)},\"eventIntent\":$intent"
+    if data_json.len != 0 && data_json != "null" {
+        if !valid_object(data_json) { fail Error { code: 4004 } }
+        out.push(",\"eventData\":")
+        out.push(data_json)
+    }
+    out.push("}}")
+    .Some(text_frame(out))
+}
+
+priv const IDENTIFY: str = "{\"op\":1,\"d\":{\"rpcVersion\":1}}"
+
+priv fn wire_text(bytes: [u8]) -> str fails { Error } {
+    let f = Framer.new(.Client, DEFAULT_LIMIT)
+    let used = 0u64
+    let .Some(.Text(text)) = f.read(bytes, mut used)? else { fail Error { code: 4002 } }
+    if used != bytes.len { fail Error { code: 4005 } }
+    move text
+}
+
+priv fn send(mut s: Session, json: str) -> Action fails { Error } {
+    let bytes = masked(true, 1, json)?
+    let used = 0u64
+    let action = s.read(bytes.view_of(), 250, mut used)
+    if used == 0 { fail Error { code: 4000 } }
+    move action
+}
+
+priv fn connect() -> Session fails { Error } {
+    let s = Session.no_password(0, DEFAULT_LIMIT)
+    let used = 0u64
+    let .Write(_) = s.read("$HTTP\r\n", 1, mut used) else { fail Error { code: 4000 } }
+    move s
+}
+
+priv fn ready() -> Session fails { Error } {
+    let s = connect()?
+    let .Write(_) = send(mut s, IDENTIFY)? else { fail Error { code: 4000 } }
+    move s
+}
+
+test "challenge vector, exact browser origin and Hello followed by Identified" {
+    let token = "q50QKWn6gdGRZrDYXbuAJkalJJtFW3TPoUChJyBFYj0="
+    assert authentication("correct horse", "salty", "nonce") == token
+    let s = Session.new("correct horse", "salty", "nonce", 42, DEFAULT_LIMIT)?
+    s.allow_origin("https://example.org")?
+    assert s.next_deadline_ms() == .Some(5042)
+    let used = 0u64
+    let assert .Write(bytes) = s.read("${HTTP}Origin: https://example.org\r\n\r\n", 100, mut used)
+    let response = handshake("$HTTP\r\n")?
+    let hello = wire_text(bytes.view_of()[response.len..bytes.len()])?
+    assert hello == "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.5.0\",\"rpcVersion\":1,\"authentication\":{\"salt\":\"salty\",\"challenge\":\"nonce\"}}}"
+    assert s.next_deadline_ms() == .Some(10042)
+    let assert .Write(reply) = send(mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"$token\"}}")?
+    assert wire_text(reply.view_of())? == "{\"op\":2,\"d\":{\"negotiatedRpcVersion\":1}}"
+    assert s.identified() && s.next_deadline_ms().is_none()
+    assert send(mut s, IDENTIFY)? is .Close { code: 4008, .. }
+}
+
+test "authentication failure returns only code 4009; timeouts are absolute" {
+    let used = 0u64
+    for message in [IDENTIFY.clone(), "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"wrong\"}}"] {
+        let s = Session.new("correct horse", "salty", "nonce", 0, DEFAULT_LIMIT)?
+        assert s.read("$HTTP\r\n", 50, mut used) is .Write(_)
+        let assert .Close { code, bytes } = send(mut s, message)?
+        assert code == 4009 && bytes.len() == 4 && std.bytes.load_u16_be(bytes.view_of(), 2) == 4009
+        assert s.read([], 100, mut used) is .Closed
+    }
+    let s = Session.no_password(5, DEFAULT_LIMIT)
+    assert (try s.allow_origin("https://example.org")) is .Err(Error { code: 403 })
+    assert s.read("G", 5004, mut used) is .More
+    assert s.read([], 5005, mut used) is .Close { code: 408, .. }
+    let t = connect()?
+    assert t.read([], 10000, mut used) is .Close { code: 4007, .. }
+}
+
+test "protocol close codes and Identify size limit" {
+    for (message, code) in [("{", 4002u16), ("{\"op\":1,\"d\":{}}", 4003),
+        ("{\"op\":1,\"d\":[]}", 4004), ("{\"op\":1,\"d\":{\"rpcVersion\":2}}", 4010),
+        ("{\"op\":6,\"d\":{}}", 4007), ("{\"op\":3,\"d\":{}}", 4007)] {
+        let s = connect()?
+        let assert .Close { code: got, .. } = send(mut s, message)?
+        assert got == code
+    }
+    let before = connect()?
+    let after = ready()?
+    let json = "{\"op\":6,\"d\":{\"requestType\":\"GetStats\",\"requestId\":\""
+    for _ in 0..PREAUTH_LIMIT { json.push("x") }
+    json.push("\"}}")
+    assert send(mut before, json)? is .Close { code: 1009, .. }
+    assert send(mut after, json)? is .Dispatch
+}
+
+test "All excludes meters; Reidentify replaces the mask and still requires explicit opt-in" {
+    let s = connect()?
+    assert (try s.emit_event(SCENES, "SceneCreated", "{}")) is .Err(Error { code: 4007 })
+    assert send(mut s, IDENTIFY)? is .Write(_)
+    assert s.subscriptions() == ALL && (ALL & INPUT_VOLUME_METERS) == 0
+    assert s.emit_event(INPUT_VOLUME_METERS, "InputVolumeMeters", "{}")?.is_none()
+    assert s.emit_event(INPUTS, "InputVolumeMeters", "{}")?.is_none()
+    assert s.emit_event(SCENES, "SceneCreated", "{}")?.is_some()
+    assert send(mut s, "{\"op\":3,\"d\":{\"eventSubscriptions\":65536}}")? is .Write(_)
+    assert s.emit_event(SCENES, "SceneCreated", "{}")?.is_none()
+    let assert .Some(event) = s.emit_event(INPUT_VOLUME_METERS, "InputVolumeMeters", "{\"inputs\":[]}")?
+    assert wire_text(event.view_of())? == "{\"op\":5,\"d\":{\"eventType\":\"InputVolumeMeters\",\"eventIntent\":65536,\"eventData\":{\"inputs\":[]}}}"
+    assert send(mut s, "{\"op\":3,\"d\":{}}")? is .Write(_)
+    assert s.subscriptions() == INPUT_VOLUME_METERS
+}
+
+test "coalesced headers, Ping, Identify and Close consume one prefix at a time" {
+    let s = Session.no_password(0, DEFAULT_LIMIT)
+    let input: Vec<u8> = []
+    input.push_str("$HTTP\r\n")
+    let ping = masked(true, 9, [0, 255])?
+    input.append_copy(ping)
+    input.append_copy(masked(true, 1, IDENTIFY)?)
+    input.append_copy(close_frame(4012, "stop", .Some([1, 2, 3, 4]))?)
+    let used = 0u64
+    assert s.read(input.view_of(), 1, mut used) is .Write(_)
+    assert used == HTTP.len + 2
+    let pos = used
+    let assert .Write(pong) = s.read(input.view_of()[pos..input.len()], 2, mut used)
+    assert pong.len() == 4 && pong[0] == 138 && pong[2] == 0 && pong[3] == 255
+    pos += used
+    assert s.read(input.view_of()[pos..input.len()], 3, mut used) is .Write(_)
+    pos += used
+    let assert .Close { code, bytes } = s.read(input.view_of()[pos..input.len()], 4, mut used)
+    assert code == 4012 && pos + used == input.len()
+    let f = Framer.new(.Client, DEFAULT_LIMIT)
+    assert f.read(bytes.view_of(), mut used)? is .Some(.Close { code: 4012, reason: "stop" })
+}
+
+test "fuzz JSON Identify and authenticated requests" (seed: u64, mut t: std.Tape) {
+    let s = connect()?
+    let messages: Vec<str> = [IDENTIFY.clone(), "{\"op\":6,\"d\":{\"requestType\":\"SetInputVolume\",\"requestId\":\"a\",\"requestData\":{\"inputName\":\"Mic\",\"inputVolumeDb\":1}}}",
+        "{\"op\":8,\"d\":{\"requestId\":\"b\",\"requests\":[{\"requestType\":\"GetStats\"}]}}"]
+    let index = t.pick(messages.len())
+    if index > 0 { assert send(mut s, IDENTIFY)? is .Write(_) }
+    let bytes: Vec<u8> = []
+    bytes.push_str(messages[index])
+    for _ in 0..t.pick(5) {
+        let at = t.pick(bytes.len())
+        bytes[at] = t.pick(128).to_u8()
+    }
+    let action = send(mut s, bytes.to_str()?)?
+    assert action is .Close { .. } | .Dispatch | .Write(_)
+    assert !s.identified() || s.expected.len == 0
+}
