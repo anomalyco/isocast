@@ -1602,8 +1602,10 @@ A camera, capture card, Continuity Camera, or an iPhone or iPad screen over USB.
 | `device` (required) | string | An id from `isocast devices`, a name, or part of a name (the shortest name containing it wins). |
 | `device_model` | string (optional) | Remembered model id of the camera, paired with `device_name` when falling back after a port change. |
 | `device_name` | string (optional) | Remembered display name of the camera, used as a fallback if its USB port or cable changes and gives it a new id. |
+| `enabled` | boolean | Keep the camera on when the setup uses it. Set to `false` to close the device without removing the source, its layout or its filters. |
 | `fps` | integer (optional) | |
 | `height` | integer (optional) | |
+| `shutdown_when_hidden` | boolean | Close the camera while no visible item shows it on any program canvas, studio mode preview, multiview, projector, virtual camera or active ISO recording, and open it again when one does. |
 | `width` | integer (optional) | |
 
 ## MicrophoneSource

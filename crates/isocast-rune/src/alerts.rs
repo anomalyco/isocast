@@ -248,7 +248,7 @@ fn stop_kind(run: &SourceStatus) -> Option<StopKind> {
                 None
             }
         }
-        SourceRun::Opening | SourceRun::Paused => None,
+        SourceRun::Opening | SourceRun::Paused | SourceRun::Off => None,
     }
 }
 

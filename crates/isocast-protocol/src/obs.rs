@@ -2575,6 +2575,8 @@ impl<'a, 'v> Importer<'a, 'v> {
                     width,
                     height,
                     fps,
+                    enabled: true,
+                    shutdown_when_hidden: false,
                 })
             }
             "dshow_input" | "v4l2_input" => {
@@ -2602,6 +2604,8 @@ impl<'a, 'v> Importer<'a, 'v> {
                     width: None,
                     height: None,
                     fps: None,
+                    enabled: true,
+                    shutdown_when_hidden: false,
                 })
             }
             "coreaudio_input_capture" => {

@@ -4842,6 +4842,11 @@ fn print_engine(engine: &EngineInfo) {
                 println!("  {}  {error}", source.source)
             }
             (SourceRun::Failed, Some(error)) => println!("  {}  failed: {error}", source.source),
+            (SourceRun::Off, _) => println!(
+                "  {}  {}",
+                source.source,
+                source.detail.as_deref().unwrap_or("off")
+            ),
             (state, _) => println!("  {}  {state:?} {what}", source.source),
         }
         if let Some(mode) = &source.capture_mode {

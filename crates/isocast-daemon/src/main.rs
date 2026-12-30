@@ -8769,6 +8769,17 @@ fn check_cameras(
     ids: &[String],
     recording: Option<&SessionControl>,
 ) -> Result<(), RpcError> {
+    for id in ids {
+        if setup.source(id).is_some_and(|s| s.kind.is_disabled()) {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: format!(
+                    "source {id:?} is turned off; set sources[id={id}].enabled = true to take a \
+                     snapshot of it"
+                ),
+            });
+        }
+    }
     let Some(control) = recording else {
         return Ok(());
     };

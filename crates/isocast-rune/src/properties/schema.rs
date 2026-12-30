@@ -497,6 +497,7 @@ mod tests {
             ("application", "display"),
             ("window", "title"),
             ("microphone", "device"),
+            ("camera", "enabled"),
             ("camera", "device_name"),
             ("camera", "device_model"),
             ("microphone", "device_name"),

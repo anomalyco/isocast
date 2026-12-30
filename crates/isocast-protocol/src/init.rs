@@ -311,6 +311,8 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
                     width: None,
                     height: None,
                     fps: None,
+                    enabled: true,
+                    shutdown_when_hidden: false,
                 })
             }
             refused => {

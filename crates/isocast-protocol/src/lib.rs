@@ -2612,6 +2612,8 @@ impl Setup {
                     width: None,
                     height: None,
                     fps: None,
+                    enabled: true,
+                    shutdown_when_hidden: false,
                 }),
                 ("tone", None) => SourceKind::Tone(ToneSource::default()),
                 ("tone", Some(arg)) => SourceKind::Tone(ToneSource {
@@ -6253,6 +6255,38 @@ program = { encoder = { codec = "hevc", quality = 70 } }
                 format!("sources.{sid}.filters[4].path"),
                 format!("sources.{sid}.filters[5].path"),
             ]
+        );
+    }
+
+    #[test]
+    fn camera_power_fields_default_and_omit_when_default() {
+        let src: Source =
+            serde_json::from_value(json!({ "id": "cam", "kind": "camera", "device": "Webcam" }))
+                .unwrap();
+        let SourceKind::Camera(cam) = &src.kind else {
+            panic!("expected camera");
+        };
+        assert!(cam.enabled && !cam.shutdown_when_hidden);
+        assert!(!src.kind.is_disabled());
+        let saved = serde_json::to_value(&src).unwrap();
+        assert!(saved.get("enabled").is_none(), "{saved}");
+        assert!(saved.get("shutdown_when_hidden").is_none(), "{saved}");
+
+        let off: Source = serde_json::from_value(json!({
+            "id": "cam",
+            "kind": "camera",
+            "device": "Webcam",
+            "enabled": false,
+            "shutdown_when_hidden": true,
+        }))
+        .unwrap();
+        assert!(off.kind.is_disabled());
+        let saved = serde_json::to_value(&off).unwrap();
+        assert_eq!(saved["enabled"], json!(false));
+        assert_eq!(saved["shutdown_when_hidden"], json!(true));
+        assert_eq!(
+            serde_json::to_value(api::SourceRun::Off).unwrap(),
+            json!("off")
         );
     }
 }

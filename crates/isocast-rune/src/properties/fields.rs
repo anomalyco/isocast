@@ -178,6 +178,9 @@ pub(super) fn properties(s: &App) -> El {
     ));
     body = devices::append(s, body);
     body = append(s, body, &p.source, &p.fields);
+    if p.kind() == "camera" {
+        body = devices::camera_power(s, body);
+    }
     let screen = s.session.setup.as_deref().and_then(|x| x.source(&s.arg));
     if screen.is_some_and(zoom::able) {
         body = mouse_zoom(s, body);

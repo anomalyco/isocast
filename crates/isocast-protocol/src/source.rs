@@ -237,6 +237,15 @@ pub struct CameraSource {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
+    /// Keep the camera on when the setup uses it. Set to `false` to close the
+    /// device without removing the source, its layout or its filters.
+    #[serde(default = "yes", skip_serializing_if = "crate::filter::is_true")]
+    pub enabled: bool,
+    /// Close the camera while no visible item shows it on any program canvas,
+    /// studio mode preview, multiview, projector, virtual camera or active ISO
+    /// recording, and open it again when one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shutdown_when_hidden: bool,
 }
 
 impl CameraSource {
@@ -1379,6 +1388,12 @@ impl SourceKind {
             }
             _ => self.check(path, issues),
         }
+    }
+
+    /// Whether this source is explicitly turned off (`enabled = false`), so
+    /// its device stays closed until turned back on.
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Camera(camera) if !camera.enabled)
     }
 
     pub(crate) fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {

@@ -3506,6 +3506,14 @@ pub const DISPLAY_ASLEEP: &str = "is asleep or the Mac is locked; its picture co
 pub const NO_VIDEO_FRAMES: &str =
     "no video frames received for 5 s; check the source or device connection";
 
+/// The `detail` of a [`SourceRun::Off`] source turned off explicitly
+/// (`enabled = false`).
+pub const SOURCE_OFF_MANUAL: &str = "turned off";
+
+/// The `detail` of a [`SourceRun::Off`] source closed while nothing shows it
+/// (`shutdown_when_hidden = true`).
+pub const SOURCE_OFF_HIDDEN: &str = "off while not shown";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceRun {
@@ -3513,6 +3521,10 @@ pub enum SourceRun {
     Running,
     /// Still open, holding its last picture until capture resumes.
     Paused,
+    /// Closed on purpose: turned off (`enabled = false`), or closed while
+    /// nothing shows it (`shutdown_when_hidden = true`). The device is
+    /// released and holds no picture.
+    Off,
     /// It couldn't open, or its device went away; retried when the setup
     /// next changes.
     Failed,
