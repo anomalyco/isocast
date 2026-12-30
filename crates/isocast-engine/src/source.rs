@@ -73,6 +73,11 @@ const AUDIO_QUEUE: usize = 1000;
 /// every consumer stops showing it, so quick scene flips don't stutter.
 const BROWSER_IDLE_GRACE: Duration = Duration::from_secs(3);
 
+/// How long a camera source with `shutdown_when_hidden` stays open after
+/// every consumer stops showing it, so quick scene flips don't power-cycle
+/// the device. Manual `enabled = false` closes it at once.
+pub(crate) const CAMERA_IDLE_GRACE: Duration = Duration::from_secs(3);
+
 /// How early a looping media playlist starts opening its next file (or the
 /// next pass of one file) so the new decoder has its first sample ready
 /// when the current file ends. Short files prefetch from halfway through.
@@ -1550,6 +1555,9 @@ fn open_native<P: Platform>(
             application.cursor,
         ),
         SourceKind::Camera(camera) => {
+            if !camera.enabled {
+                bail!("camera is turned off (set sources[id={id}].enabled = true to turn it on)");
+            }
             if let Ok(report) = platform.permissions()
                 && !matches!(
                     report.permissions.camera,

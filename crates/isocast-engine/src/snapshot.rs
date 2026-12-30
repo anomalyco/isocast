@@ -709,8 +709,13 @@ fn take_frame_optional<P: Platform>(
     id: &str,
     data: &Arc<DataStore>,
 ) -> Result<Option<P::Frame>> {
-    if setup.source(id).is_some_and(|s| !s.kind.has_video()) {
-        return Ok(None);
+    if let Some(source) = setup.source(id) {
+        if !source.kind.has_video() {
+            return Ok(None);
+        }
+        if source.kind.is_disabled() {
+            bail!("camera is turned off (set sources[id={id}].enabled = true to turn it on)");
+        }
     }
     // Generators start their timeline now.
     let timeline = Arc::new(Timeline::default());

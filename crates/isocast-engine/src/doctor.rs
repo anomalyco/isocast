@@ -88,7 +88,7 @@ pub fn doctor_writing<P: Platform>(
             let played_missing = played
                 && !either(PermissionKind::ScreenRecording)
                 && !either(PermissionKind::SystemAudio);
-            let camera = uses(|k| matches!(k, SourceKind::Camera(_)));
+            let camera = uses(|k| matches!(k, SourceKind::Camera(c) if c.enabled));
             let microphone = uses(|k| matches!(k, SourceKind::Microphone(_)));
             for detail in &report.details {
                 let needed = match detail.permission {
@@ -328,6 +328,23 @@ pub fn doctor_writing<P: Platform>(
             SourceKind::Tone(_) => {
                 formats.push((id, None, Some(2)));
                 checks.push(check(&name, CheckStatus::Ok, "synthetic".into(), None));
+                continue;
+            }
+            SourceKind::Camera(cam) if !cam.enabled => {
+                if required {
+                    let fix = format!(
+                        "turn it on (set sources[id={id}].enabled = true) or take it out of \
+                         recording.iso.sources"
+                    );
+                    checks.push(check(
+                        &name,
+                        CheckStatus::Problem,
+                        "turned off; the recording needs it, so it won't start".into(),
+                        Some(&fix),
+                    ));
+                } else {
+                    checks.push(check(&name, CheckStatus::Ok, "turned off".into(), None));
+                }
                 continue;
             }
             SourceKind::Display(_)

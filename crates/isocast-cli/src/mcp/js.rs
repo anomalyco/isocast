@@ -367,6 +367,7 @@ fn evaluate_source_wait(
                     Some(
                         SourceRun::Running
                         | SourceRun::Paused
+                        | SourceRun::Off
                         | SourceRun::Failed
                         | SourceRun::WaitingForPermission,
                     ) => {}

@@ -351,6 +351,12 @@ fn iso_format<P: Platform>(platform: &P, setup: &Setup, id: &str) -> Result<(u32
     if let SourceKind::TestPattern(pattern) = &source.kind {
         return Ok((pattern.width, pattern.height, pattern.fps));
     }
+    if source.kind.is_disabled() {
+        anyhow::bail!(
+            "source {id:?} is turned off (set sources[id={id}].enabled = true or take it out of \
+             recording.iso.sources)"
+        );
+    }
     let probe = platform
         .probe(id, &source.kind, &setup.canvas)
         .with_context(|| format!("source {id:?}"))?;

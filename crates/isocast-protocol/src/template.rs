@@ -725,6 +725,8 @@ impl Built {
             width: None,
             height: None,
             fps: None,
+            enabled: true,
+            shutdown_when_hidden: false,
         });
         self.add("camera", "Camera", kind, camera.name.clone());
         if !camera.suspended && permission != Permission::NotDetermined {

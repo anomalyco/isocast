@@ -1,7 +1,7 @@
 //! The same commands are available from the toolbar, a secondary click and
 //! the focused row's keyboard menu. Keep the target independent of focus.
 use crate::{App, kit, model};
-use isocast_protocol::{Fit, SceneItem};
+use isocast_protocol::{Fit, SceneItem, SourceKind};
 use rune::{El, col, row};
 use serde_json::json;
 
@@ -134,6 +134,23 @@ pub(super) fn menu(s: &App) -> El {
             if item.visible { "Hide" } else { "Show" },
             |s, p| items::toggle(s, p, "visible"),
         ));
+        if let Some(src) = item.source.as_deref().and_then(|id| setup.source(id))
+            && let SourceKind::Camera(cam) = &src.kind
+        {
+            let id = src.id.clone();
+            let next = !cam.enabled;
+            commands.push(action(
+                "camera-power",
+                if cam.enabled {
+                    "Turn camera off"
+                } else {
+                    "Turn camera on"
+                },
+                move |s, _| {
+                    s.edit(json!({ "sources": [{ "id": id, "enabled": next }] }));
+                },
+            ));
+        }
         commands.push(action(
             "locked",
             if item.locked { "Unlock" } else { "Lock" },

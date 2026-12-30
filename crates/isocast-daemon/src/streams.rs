@@ -2854,6 +2854,10 @@ fn source_problem_note(id: &str, status: &SourceStatus) -> Option<String> {
             Some(detail) => format!("source {id:?} on air is still opening: {detail}"),
             None => format!("source {id:?} on air is still opening"),
         }),
+        SourceRun::Off => Some(format!(
+            "source {id:?} on air is {}",
+            status.detail.as_deref().unwrap_or("off")
+        )),
         SourceRun::Running | SourceRun::Paused => None,
     }
 }

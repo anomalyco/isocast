@@ -24,7 +24,7 @@ publisher alone does not register a camera.
 | macOS Screen Capture: window | `window` | done (4.6) |
 | macOS Screen Capture: application | `application` | done (4.6) |
 | Display Capture, Window Capture (pre-macOS 13) | same as above | covered by ScreenCaptureKit |
-| Video Capture Device (webcams, capture cards, iPhone) | `camera` | done (1.4) |
+| Video Capture Device (webcams, capture cards, iPhone) | `camera`: `enabled` and `shutdown_when_hidden` | done (1.4) |
 | Audio Input Capture | `microphone` | done (1.5) |
 | Audio Output Capture (desktop audio) | `system_audio` | done (1.5) |
 | Application Audio Capture | `application_audio` | done (4.6) |

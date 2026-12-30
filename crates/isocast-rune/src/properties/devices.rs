@@ -2,7 +2,7 @@
 //! camera formats. The values sent to the engine are persistent selectors.
 use std::collections::{BTreeSet, HashSet};
 
-use isocast_protocol::api::{Method, ScreenPickParams, SourceRun, SourceStatus};
+use isocast_protocol::api::{Method, SOURCE_OFF_HIDDEN, ScreenPickParams, SourceRun, SourceStatus};
 use isocast_protocol::devices::{Camera, Devices, Microphone};
 use isocast_protocol::hello::EngineOs;
 use rune::{Color, El, row};
@@ -64,7 +64,9 @@ fn linux() -> bool {
 /// If a device isn't enumerated or has no format table, retain the schema's
 /// editable fields. A saved selector should still be fixable while offline.
 pub(super) fn handled(s: &App, key: &str) -> bool {
-    if key == hidden::FIELD {
+    if key == hidden::FIELD
+        || (s.properties.kind() == "camera" && matches!(key, "enabled" | "shutdown_when_hidden"))
+    {
         return true;
     }
     let Some(d) = s.session.devices.as_ref() else {
@@ -349,6 +351,40 @@ fn camera_format(s: &App, mut body: El, cam: &Camera) -> El {
     ))
 }
 
+/// Manual and automatic power toggles for a camera source, rendered whether
+/// or not device discovery has finished or found a connected camera.
+pub(super) fn camera_power(s: &App, body: El) -> El {
+    let src = &s.properties.source;
+    let enabled = src["enabled"].as_bool().unwrap_or(true);
+    let auto_off = src["shutdown_when_hidden"].as_bool().unwrap_or(false);
+    let scope = s.properties.scope();
+    body.child(line(
+        "",
+        kit::toggle(format!("{scope}enabled"), "Camera on", enabled, move |s| {
+            write(
+                &mut s.properties,
+                "enabled",
+                if enabled { json!(false) } else { Value::Null },
+            );
+        }),
+    ))
+    .child(line(
+        "",
+        kit::toggle(
+            format!("{scope}shutdown_when_hidden"),
+            "Turn off when not shown",
+            auto_off,
+            move |s| {
+                write(
+                    &mut s.properties,
+                    "shutdown_when_hidden",
+                    if auto_off { Value::Null } else { json!(true) },
+                );
+            },
+        ),
+    ))
+}
+
 /// What the engine is actually receiving from a camera source, matching the
 /// web properties view.
 fn receiving(status: Option<&SourceStatus>) -> (String, bool) {
@@ -358,6 +394,14 @@ fn receiving(status: Option<&SourceStatus>) -> (String, bool) {
     match status.state {
         SourceRun::Opening => return ("Opening…".into(), false),
         SourceRun::Failed => return ("Not running.".into(), false),
+        SourceRun::Off => {
+            let text = if status.detail.as_deref() == Some(SOURCE_OFF_HIDDEN) {
+                "Off while not shown."
+            } else {
+                "Turned off."
+            };
+            return (text.into(), false);
+        }
         _ => {}
     }
     let (Some(w), Some(h)) = (status.width, status.height) else {
@@ -606,6 +650,88 @@ mod tests {
                 "Receiving 1920×1080 at 25 fps (set to 60; the camera sends fewer)".into(),
                 true
             )
+        );
+        let mut off = status(SourceRun::Off, None, None);
+        off.detail = Some(isocast_protocol::api::SOURCE_OFF_MANUAL.into());
+        assert_eq!(receiving(Some(&off)), ("Turned off.".into(), false));
+        off.detail = Some(SOURCE_OFF_HIDDEN.into());
+        assert_eq!(
+            receiving(Some(&off)),
+            ("Off while not shown.".into(), false)
+        );
+    }
+
+    #[test]
+    fn camera_power_state_shows_in_sources_and_properties() {
+        let mut desk = crate::desk::Desk::new();
+        desk.setup["sources"][0] = json!({
+            "id": "camera",
+            "name": "Camera",
+            "kind": "camera",
+            "device": "Webcam",
+        });
+        desk.changed("a camera");
+        desk.wait(4.);
+        let set_run = |desk: &mut crate::desk::Desk, state: SourceRun, detail: Option<&str>| {
+            desk.rt.update(|s, _| {
+                let mut st = status(state, Some(30), Some(30.0));
+                st.detail = detail.map(str::to_owned);
+                s.session.running.insert("camera".into(), st);
+            });
+            desk.settle();
+        };
+
+        // Visible + running keeps the plain label; hidden + running shows On.
+        set_run(&mut desk, SourceRun::Running, None);
+        desk.hides("Camera · On");
+        desk.hides("Camera · Off");
+        desk.setup["scenes"][0]["items"][1]["visible"] = json!(false);
+        desk.changed("hide camera");
+        set_run(&mut desk, SourceRun::Running, None);
+        desk.shows("Camera · On");
+
+        // Off shows Off (and skips the live preview feed in Properties).
+        desk.setup["sources"][0]["enabled"] = json!(false);
+        desk.setup["scenes"][0]["items"][1]["visible"] = json!(true);
+        desk.changed("turn camera off");
+        set_run(
+            &mut desk,
+            SourceRun::Off,
+            Some(isocast_protocol::api::SOURCE_OFF_MANUAL),
+        );
+        desk.shows("Camera · Off");
+
+        desk.rt.update(|s, _| crate::properties::open(s, "camera"));
+        desk.settle();
+        assert!(crate::properties::target(&desk.rt.state).is_none());
+        desk.shows("Camera is off");
+        desk.shows("Camera on");
+        desk.shows("Turn off when not shown");
+
+        // Defaults must not turn a disabled camera back on.
+        desk.rt.update(|s, _| s.properties.defaults());
+        desk.settle();
+        assert_eq!(desk.rt.state.properties.source["enabled"], json!(false));
+
+        // Toggling Camera on clears `enabled` (back to default true).
+        let enabled_key = format!("{}enabled", desk.rt.state.properties.scope());
+        desk.click(&enabled_key);
+        assert!(desk.rt.state.properties.source.get("enabled").is_none());
+
+        // The Sources actions menu toggles the camera directly.
+        desk.rt.update(|s, _| {
+            s.close_dialog();
+            s.select("camera-inset");
+        });
+        desk.settle();
+        desk.calls.clear();
+        desk.click("sources:more");
+        desk.shows("Turn camera on");
+        desk.click("sources:action:camera-power");
+        let (_, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            json!({ "sources": [{ "id": "camera", "enabled": true }] })
         );
     }
 }
