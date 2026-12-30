@@ -1,0 +1,137 @@
+namespace chat
+
+@derive(std.Eq)
+pub enum Site { Twitch, YouTube, Kick, X, Custom(str) }
+@derive(std.Eq, Copy)
+pub enum ConnState { Idle, Connecting, Reading, Retrying, Closed, AuthFailed }
+pub struct Badge { pub id: str, pub version: str = "", pub label: str = "" }
+pub enum Part { Text(str), Emote { id: str, name: str }, Mention(str) }
+
+pub struct Author {
+    pub id: str = "", pub login: str = "", pub display_name: str = "",
+    pub color_rgb: Option<u32> = .None, pub badges: Vec<Badge> = [],
+    pub is_mod: bool = false, pub is_broadcaster: bool = false,
+    pub is_sub: bool = false, pub is_vip: bool = false,
+}
+pub struct Reply { pub parent_id: str, pub parent_author: str, pub parent_text: str }
+pub struct Message {
+    pub seq: u64 = 0, pub id: str, pub site: Site, pub channel: str,
+    pub author: Author, pub text: str, pub parts: Vec<Part> = [], pub reply: Option<Reply> = .None,
+    pub highlighted: bool = false, pub ts_ms: u64 = 0, pub untrusted: bool = true,
+    pub first_msg: bool = false, pub action: bool = false,
+}
+pub struct PollChoice { pub id: str, pub title: str, pub votes: u64 = 0 }
+
+pub enum Event {
+    Chat(Message),
+    Follow { seq: u64, site: Site, channel: str, user: Author, ts_ms: u64 },
+    Subscribe { seq: u64, site: Site, channel: str, user: Author, tier: str, months: u64,
+                is_gift: bool, message: str, ts_ms: u64 },
+    Raid { seq: u64, site: Site, channel: str, from_user: Author, viewers: u64, ts_ms: u64 },
+    Poll { seq: u64, site: Site, channel: str, id: str, title: str, choices: Vec<PollChoice>, status: str, ts_ms: u64 },
+    Redemption { seq: u64, site: Site, channel: str, id: str, user: Author, title: str, input: str, cost: u64, ts_ms: u64 },
+    Pin { seq: u64, site: Site, channel: str, message_id: str, ts_ms: u64 },
+    Unpin { seq: u64, site: Site, channel: str, message_id: str, ts_ms: u64 },
+    Delete { seq: u64, site: Site, channel: str, message_id: str, ts_ms: u64 },
+    Clear { seq: u64, site: Site, channel: str, user_id: Option<str>, ts_ms: u64 },
+    State { seq: u64, site: Site, channel: str, state: ConnState, ts_ms: u64 },
+}
+
+pub struct Header { pub seq: u64, pub site: view Site, pub channel: view str, pub ts_ms: u64, pub kind: str }
+
+pub fn Event.header(e: Event) -> Header from { e } {
+    match e {
+        .Chat(m) => Header { seq: m.seq, site: m.site, channel: m.channel, ts_ms: m.ts_ms, kind: "chat" },
+        .Follow { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "follow" },
+        .Subscribe { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "subscribe" },
+        .Raid { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "raid" },
+        .Poll { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "poll" },
+        .Redemption { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "redemption" },
+        .Pin { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "pin" },
+        .Unpin { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "unpin" },
+        .Delete { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "delete" },
+        .Clear { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "clear" },
+        .State { seq, site, channel, ts_ms, .. } => Header { seq, site, channel, ts_ms, kind: "state" },
+    }
+}
+
+priv fn meta(s: str) -> str { sanitize(s, MAX_CHAT_META_CHARS) }
+priv fn name(s: str) -> str { sanitize(s, MAX_CHAT_NAME_CHARS) }
+priv fn text(s: str) -> str { sanitize(s, MAX_CHAT_TEXT_CHARS) }
+
+priv fn clean_author(a: Author) -> Author {
+    let badges: Vec<Badge> = []
+    for b in a.badges {
+        if badges.len() == 32 { break }
+        badges.push(Badge { id: name(b.id), version: name(b.version), label: name(b.label) })
+    }
+    Author { id: meta(a.id), login: name(a.login), display_name: name(a.display_name),
+             color_rgb: a.color_rgb, badges, is_mod: a.is_mod, is_broadcaster: a.is_broadcaster,
+             is_sub: a.is_sub, is_vip: a.is_vip }
+}
+
+// Parts may decorate plain text, never introduce other text.
+priv fn clean_parts(parts: [Part], body: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at = 0u64
+    let emotes = 0u64
+    for part in parts {
+        if out.len() == 257 { return [] }
+        let value = match part { .Text(t) => text(t), .Mention(t) => text(t), .Emote { name: n, .. } => text(n) }
+        if value.len() == 0 || !body[at..body.len()].starts_with(value) { return [] }
+        at += value.len()
+        match part {
+            .Text(_) => out.push(.Text(value)),
+            .Mention(_) => out.push(.Mention(value)),
+            .Emote { id, .. } => {
+                if emotes == 128 { return [] }
+                emotes += 1
+                out.push(.Emote { id: meta(id), name: value })
+            },
+        }
+    }
+    if at == body.len() { out } else { [] }
+}
+
+priv fn clean_reply(r: Option<Reply>) -> Option<Reply> {
+    let v = r?
+    .Some(Reply { parent_id: meta(v.parent_id), parent_author: name(v.parent_author), parent_text: text(v.parent_text) })
+}
+
+pub fn Event.sanitized(e: Event, seq: u64) -> Event {
+    let h = e.header()
+    let site: Site = match h.site { .Custom(s) => .Custom(name(s)), _ => h.site.to_owned() }
+    let channel = meta(h.channel)
+    let ts_ms = h.ts_ms
+    match e {
+        .Chat(m) => {
+            let body = text(m.text)
+            let parts = clean_parts(m.parts, body)
+            .Chat(Message { seq, site, channel, id: meta(m.id), author: clean_author(m.author), text: body,
+                            parts, reply: clean_reply(m.reply), highlighted: m.highlighted, ts_ms,
+                            first_msg: m.first_msg, action: m.action, untrusted: true })
+        },
+        .Follow { user, .. } => .Follow { seq, site, channel, user: clean_author(user), ts_ms },
+        .Subscribe { user, tier, months, is_gift, message, .. } => .Subscribe { seq, site, channel,
+            user: clean_author(user), tier: name(tier), months, is_gift, message: text(message), ts_ms },
+        .Raid { from_user, viewers, .. } => .Raid { seq, site, channel, from_user: clean_author(from_user), viewers, ts_ms },
+        .Poll { id, title, choices, status, .. } => {
+            let options: Vec<PollChoice> = []
+            for c in choices {
+                if options.len() == 32 { break }
+                options.push(PollChoice { id: meta(c.id), title: meta(c.title), votes: c.votes })
+            }
+            .Poll { seq, site, channel, id: meta(id), title: meta(title), choices: options, status: name(status), ts_ms }
+        },
+        .Redemption { id, user, title, input, cost, .. } => .Redemption { seq, site, channel, id: meta(id),
+            user: clean_author(user), title: meta(title), input: text(input), cost, ts_ms },
+        .Pin { message_id, .. } => .Pin { seq, site, channel, message_id: meta(message_id), ts_ms },
+        .Unpin { message_id, .. } => .Unpin { seq, site, channel, message_id: meta(message_id), ts_ms },
+        .Delete { message_id, .. } => .Delete { seq, site, channel, message_id: meta(message_id), ts_ms },
+        .Clear { user_id, .. } => {
+            let uid: Option<str> = if user_id is .Some(id) && !meta(id).is_empty() { .Some(meta(id)) } else { .None }
+            .Clear { seq, site, channel, user_id: uid, ts_ms }
+        },
+        .State { state, .. } => .State { seq, site, channel, state, ts_ms },
+    }
+}

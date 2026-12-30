@@ -1,0 +1,89 @@
+namespace webrtc
+
+@derive(Copy) priv struct Check { priv id: [u8; 12], priv source: std.sys.SocketAddr, priv at: u64 }
+
+/// One controlled ICE-lite transport per credential generation. RFC 7675
+/// leaves probes to the full agent. Expire the selected path locally after
+/// 30 seconds without a fresh authenticated check; restart with fresh ICE
+/// credentials after expiry. Times are monotonic milliseconds.
+pub struct IceLite {
+    priv username: str, priv selected: Option<std.sys.SocketAddr> = .None,
+    priv last: u64 = 0, priv clock: u64 = 0, priv seen: Vec<Check> = [],
+}
+
+pub fn IceLite.new(local_ufrag: str, remote_ufrag: str) -> IceLite fails { Error } {
+    if !ice_token(local_ufrag, 4) || !ice_token(remote_ufrag, 4) || local_ufrag.len()+remote_ufrag.len() > 507 { fail .Credentials }
+    IceLite { username: "$local_ufrag:$remote_ufrag" }
+}
+priv fn ice_token(s: str, minimum: u64) -> bool {
+    if s.len() < minimum || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '/' { return false }
+    }
+    true
+}
+
+pub fn IceLite.peer(ice: IceLite, now_ms: u64) -> Option<std.sys.SocketAddr> {
+    if now_ms < ice.clock || now_ms - ice.last >= 30000 { return .None }
+    ice.selected
+}
+
+/// Return a response addressed to source. Drop failures silently. An
+/// authenticated nomination can move the path, a plain check cannot.
+pub fn IceLite.respond(mut ice: IceLite, wire: [u8], source: std.sys.SocketAddr,
+    local_password: [u8], now_ms: u64) -> Vec<u8> needs { Mac } fails { Error } {
+    if now_ms < ice.clock || (ice.selected.is_some() && ice.peer(now_ms).is_none()) { fail .Expired }
+    let req = authenticate(wire, local_password)?
+    if req.kind != .Request || !req.fingerprint || req.username != ice.username { fail .Credentials }
+    let transaction = req.transaction
+    if req.controlled.is_some() {
+        return Stun { kind: .Failure, transaction, code: 487, reason: "Role Conflict" }.build(local_password)?
+    }
+    if req.use_candidate && (req.controlling.is_none() || (req.priority ?? 0) == 0) {
+        return Stun { kind: .Failure, transaction, code: 400, reason: "Bad Request" }.build(local_password)?
+    }
+    let reply = Stun { kind: .Success, transaction, mapped: .Some(source) }.build(local_password)?
+    ice.clock = now_ms
+    ice.seen.retain { check => now_ms - check.at < 30000 }
+    for check in ice.seen {
+        if check.id == transaction {
+            if source != check.source { fail .Integrity }
+            return reply
+        }
+    }
+    if ice.seen.len() >= 512 { fail .Limit }
+    ice.seen.push(Check { id: transaction, source, at: now_ms })
+    if req.use_candidate { ice.selected = .Some(source) }
+    if ice.selected == .Some(source) { ice.last = now_ms }
+    reply
+}
+
+test "ICE-lite authentication, role conflict, nomination, roaming, retransmit and expiry" {
+    let wifi = std.sys.SocketAddr.parse_ip("192.0.2.1", 1234)?
+    let cell = std.sys.SocketAddr.parse_ip("2001:db8::1", 5555)?
+    let ice = IceLite.new("abcd", "efgh")?
+    let key = "ABCDEFGHIJKL0123456789"
+    let m = Stun { kind: .Request, username: "efgh:abcd", transaction: [0; 12], priority: .Some(123),
+        use_candidate: true, controlled: .Some(1) }
+    provide { Mac.Sim } {
+        assert (try ice.respond(m.build(key)?, wifi, key, 0)).is_err()
+        m.username = "abcd:efgh"
+        assert authenticate(ice.respond(m.build(key)?, wifi, key, 1)?, key)?.code == 487
+        m.controlling = .Some(1); m.controlled = .None
+        let first = m.build(key)?
+        assert (try ice.respond(first, wifi, "wrong", 2)).is_err()
+        assert authenticate(ice.respond(first, wifi, key, 2)?, key)?.mapped == .Some(wifi)
+        m.use_candidate = false; m.transaction[0] = 1
+        let _ = ice.respond(m.build(key)?, cell, key, 10)?
+        assert ice.peer(10) == .Some(wifi)
+        m.use_candidate = true; m.transaction[0] = 2
+        let _ = ice.respond(m.build(key)?, cell, key, 11)?
+        let _ = ice.respond(first, wifi, key, 12)?
+        assert ice.peer(12) == .Some(cell)
+        m.use_candidate = false; m.transaction[0] = 3
+        let _ = ice.respond(m.build(key)?, cell, key, 22000)?
+        assert ice.peer(51999) == .Some(cell) && ice.peer(52000).is_none()
+        assert (try ice.respond(first, wifi, key, 52000)).is_err()
+    }
+}

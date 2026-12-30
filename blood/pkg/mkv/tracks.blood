@@ -1,0 +1,183 @@
+namespace mkv
+
+pub const MAX_TRACKS: u64 = 64
+priv const MAX_TEXT: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Profile { Matroska, WebM }
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Hevc, Av1, Vp8, Vp9, Ffv1, ProRes, Aac, Opus, Vorbis, Flac, Pcm, Float }
+
+pub fn Codec.id(c: Codec) -> str {
+    match c {
+        .H264 => "V_MPEG4/ISO/AVC", .Hevc => "V_MPEGH/ISO/HEVC",
+        .Av1 => "V_AV1", .Vp8 => "V_VP8", .Vp9 => "V_VP9", .Ffv1 => "V_FFV1", .ProRes => "V_PRORES",
+        .Aac => "A_AAC", .Opus => "A_OPUS", .Vorbis => "A_VORBIS", .Flac => "A_FLAC",
+        .Pcm => "A_PCM/INT/LIT", .Float => "A_PCM/FLOAT/IEEE",
+    }
+}
+
+pub fn Codec.video(c: Codec) -> bool { c.id().starts_with("V_") }
+
+pub fn Profile.allows(p: Profile, c: Codec) -> bool {
+    p == .Matroska || c == .Vp8 || c == .Vp9 || c == .Av1 || c == .Opus || c == .Vorbis
+}
+
+/// CIE 1931 chromaticity coordinates and display luminance in cd/m².
+pub struct MasteringMetadata {
+    pub red_x: f64, pub red_y: f64, pub green_x: f64, pub green_y: f64
+    pub blue_x: f64, pub blue_y: f64, pub white_x: f64, pub white_y: f64
+    pub luminance_max: f64, pub luminance_min: f64
+}
+
+pub struct Colour {
+    pub matrix_coefficients: u8 = 2
+    pub bits_per_channel: u8 = 0
+    pub chroma_siting_horz: u8 = 0
+    pub chroma_siting_vert: u8 = 0
+    pub range: u8 = 0
+    pub transfer_characteristics: u8 = 2
+    pub primaries: u8 = 2
+    pub max_cll: Option<u16> = .None
+    pub max_fall: Option<u16> = .None
+    pub mastering: Option<MasteringMetadata> = .None
+}
+
+/// Track numbers and UIDs are one-based positions. Supply codec configuration
+/// records as-is (avcC, hvcC, av1C, FFV1 v3, ASC, OpusHead, Xiph-laced Vorbis,
+/// ProRes FourCC). FLAC accepts a 34-byte STREAMINFO or 42-byte stream header.
+pub struct Track {
+    pub codec: Codec
+    pub codec_private: Vec<u8> = []
+    pub name: str = ""
+    pub language: str = "und"
+    pub default_duration_ns: u64 = 0
+    pub codec_delay_ns: u64 = 0
+    pub seek_pre_roll_ns: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub colour: Option<Colour> = .None
+    pub sample_rate: u32 = 0
+    pub channels: u8 = 0
+    pub bit_depth: u8 = 0
+}
+
+priv fn write_colour(mut v: Vec<u8>, c: Colour) fails { Error } {
+    if c.range > 3 || c.chroma_siting_horz > 2 || c.chroma_siting_vert > 2 {
+        fail bad("colour", "invalid range or chroma siting")
+    }
+    let at = master(mut v, 0x55b0)
+    uint(mut v, 0x55b1, c.matrix_coefficients.to_u64())
+    uint(mut v, 0x55b2, c.bits_per_channel.to_u64())
+    uint(mut v, 0x55b7, c.chroma_siting_horz.to_u64())
+    uint(mut v, 0x55b8, c.chroma_siting_vert.to_u64())
+    uint(mut v, 0x55b9, c.range.to_u64())
+    uint(mut v, 0x55ba, c.transfer_characteristics.to_u64())
+    uint(mut v, 0x55bb, c.primaries.to_u64())
+    if c.max_cll is .Some(x) { uint(mut v, 0x55bc, x.to_u64()) }
+    if c.max_fall is .Some(x) { uint(mut v, 0x55bd, x.to_u64()) }
+    if c.mastering is .Some(m) {
+        let md = master(mut v, 0x55d0)
+        let id = 0x55d1u64
+        for x in [m.red_x, m.red_y, m.green_x, m.green_y, m.blue_x, m.blue_y, m.white_x, m.white_y] {
+            if !x.is_finite() || x < 0.0 || x > 1.0 { fail bad("chromaticity", "outside 0..1") }
+            float(mut v, id, x); id += 1
+        }
+        if !m.luminance_max.is_finite() || !m.luminance_min.is_finite() ||
+            m.luminance_min < 0.0 || m.luminance_max < m.luminance_min {
+            fail bad("luminance", "invalid display limits")
+        }
+        float(mut v, 0x55d9, m.luminance_max); float(mut v, 0x55da, m.luminance_min)
+        close(mut v, md, 0)
+    }
+    close(mut v, at, 0)
+}
+
+priv fn validate_record(t: Track, p: [u8]) fails { Error } {
+    let n = p.len()
+    let valid = match t.codec {
+        .H264 => n >= 7 && p[0] == 1, .Hevc => n >= 23 && p[0] == 1,
+        .Av1 => n >= 4 && p[0] == 0x81, .Vp8 => n == 0, .Vp9 | .Ffv1 => true,
+        .ProRes => n == 4 && (std.bytes.eq(p, b"ap4x") || std.bytes.eq(p, b"ap4h")
+            || std.bytes.eq(p, b"apch") || std.bytes.eq(p, b"apcn") || std.bytes.eq(p, b"apcs")
+            || std.bytes.eq(p, b"apco") || std.bytes.eq(p, b"aprh") || std.bytes.eq(p, b"aprn")),
+        .Aac => n >= 2, .Vorbis => n >= 3 && p[0] == 2,
+        .Opus => n >= 19 && std.bytes.starts_with(p, b"OpusHead") && p[8] < 16 && p[9] == t.channels
+            && (if p[18] == 0 { t.channels <= 2 } else { n >= 21 + t.channels.to_u64() }),
+        .Flac => n == 34 || (n == 42 && std.bytes.starts_with(p, b"fLaC") && std.bytes.load_u32_be(p, 4) == 0x8000_0022),
+        .Pcm => n == 0 && (t.bit_depth == 16 || t.bit_depth == 24 || t.bit_depth == 32),
+        .Float => n == 0 && t.bit_depth == 32,
+    }
+    if !valid || n > 1_048_576 { fail bad("track.codec_private", "invalid record or PCM depth, or over 1 MiB") }
+    if t.codec == .Flac {
+        let format = std.bytes.load_u32_be(p, n - 24)
+        let min_block = std.bytes.load_u16_be(p, n - 34)
+        if min_block < 16 || min_block > std.bytes.load_u16_be(p, n - 32) || ((format >> 4) & 31) < 3 {
+            fail bad("track.flac", "invalid STREAMINFO block size or bit depth")
+        }
+        if format >> 12 != t.sample_rate || ((format >> 9) & 7) + 1 != t.channels.to_u32()
+            || (t.bit_depth != 0 && ((format >> 4) & 31) + 1 != t.bit_depth.to_u32()) {
+            fail bad("track.flac", "STREAMINFO disagrees with audio format")
+        }
+    }
+}
+
+priv fn valid_text(s: str) -> bool { s.len() <= MAX_TEXT && !s.contains("\0") }
+
+priv fn write_track(mut v: Vec<u8>, t: Track, id: u64, profile: Profile) -> u64 fails { Error } {
+    if !profile.allows(t.codec) { fail bad("track.codec", "WebM requires VP8, VP9, AV1, Opus or Vorbis") }
+    if !valid_text(t.name) || t.language.len() < 3 || t.language.len() > 32 {
+        fail bad("track", "invalid name or language length")
+    }
+    for i in 0..t.language.len() {
+        let b = t.language.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-') {
+            fail bad("track.language", "expected ISO 639-2 code with optional country")
+        }
+    }
+    let p = t.codec_private.view_of()
+    validate_record(t, p)?
+    let entry = master(mut v, 0xae)
+    uint(mut v, 0xd7, id); uint(mut v, 0x73c5, id)
+    uint(mut v, 0x83, if t.codec.video() { 1u64 } else { 2u64 })
+    uint(mut v, 0x9c, 0)
+    if !t.name.is_empty() { text(mut v, 0x536e, t.name) }
+    text(mut v, 0x22b59c, t.language); text(mut v, 0x86, t.codec.id())
+    if p.len() > 0 {
+        if t.codec == .Flac && p.len() == 34 {
+            header(mut v, 0x63a2, 42); v.push_str("fLaC"); v.push_u32_be(0x8000_0022); v.push_bytes(p)
+        } else { binary(mut v, 0x63a2, p) }
+    }
+    if t.default_duration_ns > 0 { uint(mut v, 0x23e383, t.default_duration_ns) }
+    let delay = t.codec_delay_ns
+    let roll = t.seek_pre_roll_ns
+    if t.codec == .Opus {
+        let rate = std.bytes.load_u32_le(p, 12)
+        if rate != 0 && rate != t.sample_rate { fail bad("track.sample_rate", "does not match OpusHead") }
+        let skip = std.bytes.load_u16_le(p, 10).to_u64() * 1_000_000_000 / 48_000
+        if delay != 0 && delay != skip { fail bad("track.codec_delay_ns", "does not match Opus pre-skip") }
+        delay = skip
+        if roll == 0 { roll = 80_000_000 }
+    }
+    if delay > std.i64.MAX.to_u64() { fail bad("track.codec_delay_ns", "exceeds signed nanoseconds") }
+    if delay > 0 || t.codec == .Opus { uint(mut v, 0x56aa, delay) }
+    if roll > 0 { uint(mut v, 0x56bb, roll) }
+    if t.codec.video() {
+        if t.width == 0 || t.height == 0 { fail bad("track.video", "positive dimensions required") }
+        let video = master(mut v, 0xe0)
+        uint(mut v, 0xb0, t.width.to_u64()); uint(mut v, 0xba, t.height.to_u64())
+        if t.colour is .Some(c) { write_colour(mut v, c)? }
+        close(mut v, video, 0)
+    } else {
+        if t.channels == 0 || t.sample_rate == 0 || t.colour.is_some() {
+            fail bad("track.audio", "expected channels and sample rate without colour")
+        }
+        let audio = master(mut v, 0xe1)
+        float(mut v, 0xb5, t.sample_rate.to_f64()); uint(mut v, 0x9f, t.channels.to_u64())
+        if t.bit_depth != 0 { uint(mut v, 0x6264, t.bit_depth.to_u64()) }
+        close(mut v, audio, 0)
+    }
+    close(mut v, entry, 0)
+    delay
+}

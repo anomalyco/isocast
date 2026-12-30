@@ -1,0 +1,440 @@
+namespace platform.youtube
+
+pub const AUTHORIZE_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const DEVICE_URL: str = "https://oauth2.googleapis.com/device/code"
+pub const REVOKE_URL: str = "https://oauth2.googleapis.com/revoke"
+pub const FORCE_SSL: str = "https://www.googleapis.com/auth/youtube.force-ssl"
+pub const READONLY: str = "https://www.googleapis.com/auth/youtube.readonly"
+
+pub fn oauth_config(client_id: str, redirect_uri: str, scopes: [str]) -> platform.OAuthConfig {
+    platform.OAuthConfig { authorize_url: AUTHORIZE_URL.clone(), client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(), scopes: scopes.to_vec() }
+}
+
+/// The shared PKCE builder accepts only bare endpoint URLs. Append the Google option last.
+pub fn build_authorize_url(config: platform.OAuthConfig, state: str, challenge: str) -> str fails { platform.Error } {
+    if config.authorize_url != AUTHORIZE_URL { fail .InvalidConfig }
+    let url = platform.build_authorize_url(config, state, challenge)?
+    url.push("&access_type=offline")
+    url
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidRequest, InvalidResponse, TooLarge, Unauthorized, Forbidden, QuotaExceeded, RateLimited, Http(u16) }
+/// The caller sends the bearer in Authorization, nonempty bodies as JSON, then wipes the copy.
+pub struct HttpRequest {
+    pub method: str, pub url: str, pub bearer: Option<secrets.Secret>, pub body: str,
+}
+pub fn HttpRequest.wipe(mut req: HttpRequest) {
+    if req.bearer.take() is .Some(token) { token.wipe() }
+}
+
+pub struct Broadcast {
+    pub id: str, pub title: str, pub description: str, pub status: str,
+    pub scheduled_start: str, pub live_chat_id: str, pub bound_stream_id: str, pub privacy: str,
+}
+@derive(std.Eq, Copy)
+pub enum HealthStatus { Good, Ok, Bad, NoData }
+pub struct ConfigurationIssue { pub kind: str, pub severity: str, pub reason: str, pub description: str }
+pub struct LiveStream {
+    pub id: str, pub title: str, pub ingests: Vec<platform.IngestEndpoint>, pub stream_key: Option<secrets.Secret>,
+    pub health: platform.StreamHealth, pub health_status: HealthStatus, pub configuration_issues: Vec<ConfigurationIssue>,
+}
+pub fn LiveStream.wipe(mut stream: LiveStream) {
+    if stream.stream_key.take() is .Some(key) { key.wipe() }
+}
+
+priv fn visible(bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 16384 { return false }
+    for b in bytes { if b < 33 || b > 126 { return false } }
+    true
+}
+priv fn request(token: secrets.Secret, method: str, path: str, body: str) -> HttpRequest fails { Error } {
+    if !visible(token.expose()) { fail .InvalidRequest }
+    HttpRequest { method: method.clone(), url: "https://www.googleapis.com/youtube/v3/$path",
+        bearer: .Some(secrets.Secret.new(token.expose())), body: body.clone() }
+}
+priv fn component(value: str) -> str fails { Error } {
+    if value.len() > 4096 || !visible(value) { fail .InvalidRequest }
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+priv fn page_path(resource: str, page_token: Option<str>) -> str fails { Error } {
+    let path = "$resource&mine=true&maxResults=50"
+    if page_token is .Some(t) { path.push("&pageToken=${component(t)?}") }
+    path
+}
+
+priv fn quota(bytes: [u8]) -> bool {
+    if bytes.len() > 65536 { return false }
+    let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 12, surrogates: .Reject }) ?? return false
+    let .Some(error) = d.root().get("error") else { return false }
+    let .Some(errors) = error.get("errors") else { return false }
+    if !errors.is_array() || errors.len() > 64 { return false }
+    let it = errors.elems()
+    while it.next(errors) is .Some(e) {
+        if e.get("reason") is .Some(r) && r.as_str() == .Some("quotaExceeded") { return true }
+    }
+    false
+}
+priv fn response(status: u16, bytes: [u8]) -> std.json.Doc fails { Error } {
+    if status == 401 { fail .Unauthorized }
+    if status == 403 {
+        if quota(bytes) { fail .QuotaExceeded }
+        fail .Forbidden
+    }
+    if status == 429 { fail .RateLimited }
+    if status != 200 { fail .Http(status) }
+    if bytes.len() > 1048576 { fail .TooLarge }
+    let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 16, surrogates: .Reject }) ?? fail .InvalidResponse
+    if !d.root().is_object() || d.root().get("error").is_some() { fail .InvalidResponse }
+    d
+}
+priv fn object(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { Error } {
+    let .Some(v) = n.get(key) else { fail .InvalidResponse }
+    if !v.is_object() { fail .InvalidResponse }
+    v
+}
+priv fn items(n: std.json.DocNode, max: u64) -> std.json.DocNode from { n } fails { Error } {
+    let .Some(v) = n.get("items") else { fail .InvalidResponse }
+    if !v.is_array() { fail .InvalidResponse }
+    if v.len() > max { fail .TooLarge }
+    v
+}
+priv fn optional(n: std.json.DocNode, key: str, max: u64) -> str fails { Error } {
+    let .Some(v) = n.get(key) else { return "" }
+    if v.len() > max { fail .TooLarge }
+    v.as_str() ?? fail .InvalidResponse
+}
+priv fn required(n: std.json.DocNode, key: str) -> str fails { Error } {
+    let s = optional(n, key, 4096)?
+    if s.is_empty() { fail .InvalidResponse }
+    s
+}
+priv fn unsigned(v: std.json.DocNode) -> u64 fails { Error } {
+    if v.as_u64() is .Some(x) { return x }
+    let s = v.as_str() ?? fail .InvalidResponse
+    if s.len() > 20 || s.is_empty() { fail .InvalidResponse }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { fail .InvalidResponse } }
+    std.num.parse_u64(s) ?? fail .InvalidResponse
+}
+
+pub fn parse_next_page_token(status: u16, bytes: [u8]) -> Option<str> fails { Error } {
+    let d = response(status, bytes)?
+    let token = optional(d.root(), "nextPageToken", 4096)?
+    if token.is_empty() { return .None }
+    if !visible(token) { fail .InvalidResponse }
+    .Some(token)
+}
+pub fn get_my_channel(token: secrets.Secret) -> HttpRequest fails { Error } {
+    request(token, "GET", "channels?part=snippet&mine=true", "")?
+}
+pub fn parse_my_channel(status: u16, bytes: [u8]) -> platform.Account fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 1)?
+    let it = a.elems()
+    let .Some(n) = it.next(a) else { fail .InvalidResponse }
+    let snippet = object(n, "snippet")?
+    let id = required(n, "id")?
+    let login = optional(snippet, "customUrl", 256)?
+    if login.is_empty() { login = id.clone() }
+    platform.Account { provider: .YouTube, id, login: chat.sanitize(login, 200),
+        display_name: chat.sanitize(required(snippet, "title")?, 100) }
+}
+
+pub fn list_broadcasts(token: secrets.Secret, page_token: Option<str>) -> HttpRequest fails { Error } {
+    let path = page_path("liveBroadcasts?part=snippet,status,contentDetails&broadcastType=all", page_token)?
+    request(token, "GET", path, "")?
+}
+priv fn valid_privacy(s: str) -> bool { s == "public" || s == "private" || s == "unlisted" }
+priv fn broadcast(n: std.json.DocNode) -> Broadcast fails { Error } {
+    let s = object(n, "snippet")?
+    let st = object(n, "status")?
+    let privacy = required(st, "privacyStatus")?
+    if !valid_privacy(privacy) { fail .InvalidResponse }
+    let scheduled_start = optional(s, "scheduledStartTime", 64)?
+    if !scheduled_start.is_empty() { let _ = std.time.parse_rfc3339(scheduled_start) ?? fail .InvalidResponse }
+    let bound_stream_id = if n.get("contentDetails").is_some() {
+        optional(object(n, "contentDetails")?, "boundStreamId", 4096)?
+    } else { "" }
+    Broadcast { id: required(n, "id")?, title: required(s, "title")?, description: optional(s, "description", 5000)?,
+        status: required(st, "lifeCycleStatus")?, scheduled_start, live_chat_id: optional(s, "liveChatId", 4096)?,
+        bound_stream_id, privacy }
+}
+pub fn parse_broadcasts(status: u16, bytes: [u8]) -> Vec<Broadcast> fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 50)?
+    let out: Vec<Broadcast> = []
+    let it = a.elems()
+    while it.next(a) is .Some(n) { out.push(broadcast(n)?) }
+    out
+}
+/// Update, transition and bind return the broadcast resource directly.
+pub fn parse_broadcast(status: u16, bytes: [u8]) -> Broadcast fails { Error } {
+    let d = response(status, bytes)?
+    broadcast(d.root())?
+}
+pub fn update_broadcast(token: secrets.Secret, value: Broadcast) -> HttpRequest fails { Error } {
+    if !valid_privacy(value.privacy) || !visible(value.id) || value.id.len() > 4096
+        || value.title.is_empty() || value.title.len() > 400 || chat.sanitize(value.title, 100) != value.title
+        || value.description.len() > 5000 || value.scheduled_start.len() > 64
+        || value.title.contains("<") || value.title.contains(">") || value.description.contains("<") || value.description.contains(">") {
+        fail .InvalidRequest
+    }
+    let _ = std.time.parse_rfc3339(value.scheduled_start) ?? fail .InvalidRequest
+    let body = "{\"id\":${std.json.encode(value.id)},\"snippet\":{\"title\":${std.json.encode(value.title)},"
+    body.push("\"description\":${std.json.encode(value.description)},\"scheduledStartTime\":${std.json.encode(value.scheduled_start)}},")
+    body.push("\"status\":{\"privacyStatus\":${std.json.encode(value.privacy)}}}")
+    request(token, "PUT", "liveBroadcasts?part=snippet,status", body)?
+}
+pub fn transition_broadcast(token: secrets.Secret, id: str, target: str) -> HttpRequest fails { Error } {
+    if target != "testing" && target != "live" && target != "complete" { fail .InvalidRequest }
+    let path = "liveBroadcasts/transition?part=snippet,status,contentDetails&id=${component(id)?}&broadcastStatus=$target"
+    request(token, "POST", path, "")?
+}
+pub fn bind_broadcast(token: secrets.Secret, id: str, stream_id: str) -> HttpRequest fails { Error } {
+    let path = "liveBroadcasts/bind?part=snippet,status,contentDetails&id=${component(id)?}&streamId=${component(stream_id)?}"
+    request(token, "POST", path, "")?
+}
+
+pub fn list_streams(token: secrets.Secret, page_token: Option<str>) -> HttpRequest fails { Error } {
+    request(token, "GET", page_path("liveStreams?part=snippet,cdn,status", page_token)?, "")?
+}
+priv fn add_ingest(mut stream: LiveStream, n: std.json.DocNode, key: str, secure: bool, backup: bool) fails { Error } {
+    if n.get(key).is_none() { return }
+    let url = required(n, key)?
+    let u = std.url.parse_view(url) ?? fail .InvalidResponse
+    let scheme = if secure { "rtmps" } else { "rtmp" }
+    if u.scheme != scheme || u.host.is_empty() || u.port == .Some(0) || url.contains("@")
+        || u.fragment.is_some() || u.path != "/live2" || u.query.is_some() && (!backup || u.query != .Some("backup=1")) {
+        fail .InvalidResponse
+    }
+    let name = if backup { "Backup" } else { "Primary" }
+    stream.ingests.push(platform.IngestEndpoint { id: key.clone(), name, r#region: "", url,
+        protocol: if secure { .Rtmps } else { .Rtmp }, recommended: !backup, priority: if backup { 1 } else { 0 } })
+}
+priv fn health(mut stream: LiveStream, status: std.json.DocNode) fails { Error } {
+    if status.get("healthStatus").is_none() { return }
+    let h = object(status, "healthStatus")?
+    stream.health_status = match required(h, "status")? {
+        "good" => .Good, "ok" => .Ok, "bad" => .Bad, "noData" => .NoData, _ => fail .InvalidResponse,
+    }
+    let .Some(issues) = h.get("configurationIssues") else { return }
+    if !issues.is_array() || issues.len() > 128 { fail .InvalidResponse }
+    let it = issues.elems()
+    while it.next(issues) is .Some(i) {
+        stream.configuration_issues.push(ConfigurationIssue { kind: required(i, "type")?, severity: required(i, "severity")?,
+            reason: chat.sanitize(optional(i, "reason", 2048)?, 512), description: chat.sanitize(optional(i, "description", 4096)?, 1024) })
+    }
+}
+priv fn stream(n: std.json.DocNode) -> LiveStream fails { Error } {
+    let status = object(n, "status")?
+    let active = required(status, "streamStatus")? == "active"
+    let value = LiveStream { id: required(n, "id")?, title: chat.sanitize(required(object(n, "snippet")?, "title")?, 100),
+        ingests: [], stream_key: .None, health_status: .NoData, configuration_issues: [],
+        health: platform.StreamHealth { is_live: active, bitrate_kbps: 0, dropped_frames: 0, rtt_ms: .None } }
+    health(mut value, status)?
+    let cdn = object(n, "cdn")?
+    if cdn.get("ingestionInfo").is_none() { return value }
+    let input = object(cdn, "ingestionInfo")?
+    add_ingest(mut value, input, "rtmpsIngestionAddress", true, false)?
+    add_ingest(mut value, input, "rtmpsBackupIngestionAddress", true, true)?
+    add_ingest(mut value, input, "ingestionAddress", false, false)?
+    add_ingest(mut value, input, "backupIngestionAddress", false, true)?
+    if input.get("streamName") is .Some(field) {
+        let key = field.as_str_bytes() ?? fail .InvalidResponse
+        if !visible(key) { fail .InvalidResponse }
+        for endpoint in value.ingests {
+            if std.bytes.find(endpoint.url, 0, endpoint.url.len(), key) != endpoint.url.len() { fail .InvalidResponse }
+        }
+        value.stream_key = .Some(secrets.Secret.new(key))
+    }
+    value
+}
+pub fn parse_streams(status: u16, bytes: [u8]) -> Vec<LiveStream> fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 50)?
+    let out: Vec<LiveStream> = []
+    errdefer { for i in 0..out.len() { out[i].wipe() } }
+    let it = a.elems()
+    while it.next(a) is .Some(n) { out.push(stream(n)?) }
+    out
+}
+
+pub fn get_concurrent_viewers(token: secrets.Secret, id: str) -> HttpRequest fails { Error } {
+    request(token, "GET", "videos?part=liveStreamingDetails&id=${component(id)?}", "")?
+}
+pub fn parse_concurrent_viewers(status: u16, bytes: [u8]) -> Option<u64> fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 1)?
+    let it = a.elems()
+    let .Some(n) = it.next(a) else { return .None }
+    if !n.is_object() { fail .InvalidResponse }
+    if n.get("liveStreamingDetails").is_none() { return .None }
+    let details = object(n, "liveStreamingDetails")?
+    let .Some(count) = details.get("concurrentViewers") else { return .None }
+    .Some(unsigned(count)?)
+}
+
+/// YouTube cuepoints request an ad break. A host must never use this as a private bookmark.
+pub fn insert_cuepoint(token: secrets.Secret, id: str, duration_sec: u64) -> HttpRequest fails { Error } {
+    if duration_sec < 30 || duration_sec > 180 || duration_sec % 30 != 0 { fail .InvalidRequest }
+    request(token, "POST", "liveBroadcasts/cuepoint?id=${component(id)?}", "{\"cueType\":\"cueTypeAd\",\"durationSecs\":$duration_sec}")?
+}
+pub fn parse_cuepoint(status: u16, bytes: [u8]) -> u64 fails { Error } {
+    let d = response(status, bytes)?
+    let n = d.root()
+    if required(n, "cueType")? != "cueTypeAd" { fail .InvalidResponse }
+    let .Some(v) = n.get("durationSecs") else { fail .InvalidResponse }
+    unsigned(v)?
+}
+
+pub fn send_chat_message(token: secrets.Secret, live_chat_id: str, message: str) -> HttpRequest fails { Error } {
+    if !visible(live_chat_id) || live_chat_id.len() > 4096 || message.is_empty() || message.len() > 800
+        || chat.sanitize(message, 200) != message { fail .InvalidRequest }
+    let body = "{\"snippet\":{\"liveChatId\":${std.json.encode(live_chat_id)},\"type\":\"textMessageEvent\","
+    body.push("\"textMessageDetails\":{\"messageText\":${std.json.encode(message)}}}}")
+    request(token, "POST", "liveChat/messages?part=snippet", body)?
+}
+/// A successful insert can be pushed directly into the same Hub as polling results.
+pub fn parse_chat_message(status: u16, bytes: [u8], channel: str, now_ms: u64) -> chat.Event fails { Error } {
+    if channel.is_empty() || channel.len() > 800 || chat.sanitize(channel, 200) != channel { fail .InvalidRequest }
+    let d = response(status, bytes)?
+    let n = d.root()
+    let s = object(n, "snippet")?
+    if required(s, "type")? != "textMessageEvent" { fail .InvalidResponse }
+    let text = required(object(s, "textMessageDetails")?, "messageText")?
+    let e: chat.Event = .Chat(chat.Message { id: required(n, "id")?, site: .YouTube, channel: channel.clone(),
+        author: chat.Author { id: required(s, "authorChannelId")? }, text, ts_ms: now_ms })
+    e.sanitized(0)
+}
+
+priv fn sample_broadcast() -> str {
+    let s = r#"{"id":"b1","snippet":{"title":"Studio","description":"A \"live\" show","scheduledStartTime":"2026-10-04T20:30:00Z","liveChatId":"room+/="},"#
+    s.push(r#""status":{"lifeCycleStatus":"ready","privacyStatus":"unlisted"},"contentDetails":{"boundStreamId":"s1"}}"#)
+    s
+}
+priv fn stream_page() -> str {
+    let s = r#"{"items":[{"id":"s1","snippet":{"title":"Main"},"cdn":{"ingestionInfo":{"streamName":"private-key","#
+    s.push(r#""ingestionAddress":"rtmp://a.rtmp.youtube.com/live2","backupIngestionAddress":"rtmp://b.rtmp.youtube.com/live2?backup=1","#)
+    s.push(r#""rtmpsIngestionAddress":"rtmps://a.rtmps.youtube.com:443/live2","rtmpsBackupIngestionAddress":"rtmps://b.rtmps.youtube.com:443/live2?backup=1"}},"#)
+    s.push(r#""status":{"streamStatus":"active","healthStatus":{"status":"bad","configurationIssues":[{"type":"audioBitrateLow","severity":"warning","reason":"Audio bitrate","description":"Raise the bitrate"}]}}}]}"#)
+    s
+}
+
+test "Google PKCE offline access, channel, API errors and quota" {
+    let cfg = oauth_config("client", "http://127.0.0.1/cb", [FORCE_SSL.clone(), READONLY.clone()])
+    let url = build_authorize_url(cfg, "a&b", "a".repeat(43))?
+    assert url.starts_with(AUTHORIZE_URL) && url.ends_with("&access_type=offline") && url.contains("state=a%26b")
+    let token = secrets.Secret.new("private-bearer")
+    let req = get_my_channel(token)?
+    assert req.url.ends_with("channels?part=snippet&mine=true") && !req.url.contains("private-bearer")
+    assert req.bearer is .Some(t) && "$t" == "[redacted]"
+    req.wipe()
+    assert req.bearer.is_none() && !token.expose().is_empty()
+    let a = parse_my_channel(200, r#"{"items":[{"id":"UC1","snippet":{"title":"Pat","customUrl":"@pat"}}]}"#)?
+    assert a.provider == .YouTube && a.login == "@pat" && a.id == "UC1" && a.display_name == "Pat"
+    assert (try parse_my_channel(401, "private-bearer")) is .Err(.Unauthorized)
+    assert (try parse_broadcasts(403, "{}")) is .Err(.Forbidden)
+    assert (try parse_streams(429, "")) is .Err(.RateLimited)
+    let err = try parse_streams(403, r#"{"error":{"message":"private-bearer","errors":[{"reason":"quotaExceeded"}]}}"#)
+    assert err is .Err(.QuotaExceeded) && err is .Err(e) && !"$e".contains("private-bearer")
+    assert (try parse_streams(200, " ".repeat(1048577))) is .Err(.TooLarge)
+    assert (try parse_broadcasts(200, "{\"items\":${"[".repeat(16)}0${"]".repeat(16)}}")) is .Err(.InvalidResponse)
+    token.wipe()
+    assert (try get_my_channel(token)) is .Err(.InvalidRequest)
+}
+
+test "YouTube broadcast list, update, transition and bind" {
+    let token = secrets.Secret.new("private-bearer")
+    let page = "{\"items\":[${sample_broadcast()}],\"nextPageToken\":\"more+/=\"}"
+    let cursor = parse_next_page_token(200, page)?
+    let req = list_broadcasts(token, cursor)?
+    assert req.url.contains("liveBroadcasts?part=snippet,status,contentDetails") && req.url.ends_with("pageToken=more%2B%2F%3D")
+    let broadcasts = parse_broadcasts(200, page)?
+    assert broadcasts.len() == 1 && broadcasts[0].live_chat_id == "room+/=" && broadcasts[0].bound_stream_id == "s1"
+    let value = parse_broadcast(200, sample_broadcast())?
+    assert value.status == "ready" && value.privacy == "unlisted" && value.title == "Studio"
+    let update = update_broadcast(token, value)?
+    assert update.method == "PUT" && update.url.ends_with("liveBroadcasts?part=snippet,status")
+    let doc = std.json.Doc.parse(update.body)?
+    assert required(object(doc.root(), "snippet")?, "description")? == "A \"live\" show"
+    assert required(object(doc.root(), "status")?, "privacyStatus")? == "unlisted"
+    for target in ["testing", "live", "complete"] {
+        let change = transition_broadcast(token, value.id, target)?
+        assert change.method == "POST" && change.url.ends_with("&id=b1&broadcastStatus=$target")
+    }
+    assert (try transition_broadcast(token, "b", "ready")) is .Err(.InvalidRequest)
+    assert bind_broadcast(token, "b&", "s+1")?.url.ends_with("id=b%26&streamId=s%2B1")
+    value.privacy = "invalid"
+    assert (try update_broadcast(token, value)) is .Err(.InvalidRequest)
+}
+
+test "YouTube stream health, primary and backup transports and key isolation" {
+    let token = secrets.Secret.new("private-bearer")
+    let req = list_streams(token, .None)?
+    assert req.url.ends_with("liveStreams?part=snippet,cdn,status&mine=true&maxResults=50") && !req.url.contains("private-bearer")
+    let rows = parse_streams(200, stream_page())?
+    assert rows.len() == 1 && rows[0].health.is_live && rows[0].health_status == .Bad
+    assert rows[0].configuration_issues[0].kind == "audioBitrateLow" && rows[0].configuration_issues[0].severity == "warning"
+    assert rows[0].stream_key is .Some(k) && "$k" == "[redacted]" && k.expose().len() == 11
+    assert rows[0].ingests.len() == 4
+    for i in 0..4 {
+        let endpoint = rows[0].ingests[i]
+        assert !endpoint.url.contains("private-key") && endpoint.recommended == (i % 2 == 0)
+        assert (endpoint.protocol == .Rtmps) == (i < 2)
+    }
+    rows[0].wipe()
+    assert rows[0].stream_key.is_none()
+    for state in ["ok", "good", "noData"] {
+        let page = stream_page().replace("\"bad\"", "\"$state\"")
+        let parsed = parse_streams(200, page)?
+        let expected: HealthStatus = if state == "ok" { .Ok } else if state == "good" { .Good } else { .NoData }
+        assert parsed[0].health_status == expected
+        parsed[0].wipe()
+    }
+    let bad = stream_page().replace("/live2", "/live2/private-key")
+    let err = try parse_streams(200, bad)
+    assert err is .Err(e) && !"$e".contains("private-key")
+    let echoed = stream_page().replace("a.rtmp.youtube.com", "private-key.example.org")
+    assert (try parse_streams(200, echoed)) is .Err(.InvalidResponse)
+    let malformed = r#"{"items":[{"id":"s","snippet":{"title":"One"},"status":{"streamStatus":"ready"},"cdn":{"ingestionInfo":{"streamName":"private-key"}}},{}]}"#
+    assert (try parse_streams(200, malformed)) is .Err(.InvalidResponse)
+    assert (try parse_streams(200, "{\"items\":[${"{},".repeat(50)}{}]}")) is .Err(.TooLarge)
+    let idle = parse_streams(200, r#"{"items":[{"id":"s","snippet":{"title":"Idle"},"status":{"streamStatus":"ready"},"cdn":{}}]}"#)?
+    assert idle[0].stream_key.is_none() && idle[0].health_status == .NoData && !idle[0].health.is_live
+}
+
+test "YouTube audience, ad cuepoint and inserted message through Hub" {
+    let token = secrets.Secret.new("private-bearer")
+    assert get_concurrent_viewers(token, "b1")?.url.ends_with("videos?part=liveStreamingDetails&id=b1")
+    assert parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{"concurrentViewers":"234"}}]}"#)? == .Some(234)
+    assert parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{}}]}"#)?.is_none()
+    assert (try parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{"concurrentViewers":"-1"}}]}"#)) is .Err(.InvalidResponse)
+    let cue = insert_cuepoint(token, "b1", 30)?
+    assert cue.method == "POST" && cue.url.ends_with("liveBroadcasts/cuepoint?id=b1") && parse_cuepoint(200, cue.body)? == 30
+    let b = parse_broadcast(200, sample_broadcast())?
+    let req = send_chat_message(token, b.live_chat_id, "Hello \"Pat\"")?
+    assert req.url.ends_with("liveChat/messages?part=snippet") && req.body.contains(r#""liveChatId":"room+/=""#)
+    assert (try send_chat_message(token, b.live_chat_id, "x".repeat(201))) is .Err(.InvalidRequest)
+    let response_body = r#"{"id":"m","snippet":{"type":"textMessageEvent","authorChannelId":"UC1","liveChatId":"room+/=","textMessageDetails":{"messageText":"Hi\u202e"}}}"#
+    let e = parse_chat_message(200, response_body, "room", 12)?
+    let h = chat.Hub.new(5)
+    assert h.push(e) == .Some(1) && h.push(e).is_none()
+    assert h.read(chat.Query { sites: [.YouTube] }).entries[0] is .Chat(m) && m.id == "m" && m.author.id == "UC1" && m.text == "Hi"
+}
+
+test "adapter fuzz YouTube" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    raw.push_str(stream_page())
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    if (try parse_streams(200, raw)) is .Ok(rows) { for i in 0..rows.len() { rows[i].wipe() } }
+    let _ = try parse_streams(200, raw.view_of()[0..t.pick(raw.len())])
+    let other = Vec.new<u8>()
+    other.push_str("{\"items\":[${sample_broadcast()}]}")
+    other.set(t.pick(other.len()), t.pick(256).to_u8())?
+    let _ = try parse_broadcasts(200, other)
+    let _ = try parse_chat_message(200, raw, "room", seed)
+}

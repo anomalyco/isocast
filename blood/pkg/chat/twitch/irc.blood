@@ -1,0 +1,332 @@
+namespace chat.twitch
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidLogin, InvalidChannel, InvalidMessage, Backpressure, InvalidFrame, TooLarge }
+
+/// On Gap or Reconnect the host must clear every joined room before resuming.
+pub enum IrcEvent { Event(chat.Event), Reconnect, Notice { auth_failed: bool }, Gap }
+
+priv const CAP: str = "CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership\r\n"
+priv const MAX_LINE: u64 = 16384
+priv const MAX_TX: u64 = 65536
+
+pub struct IrcClient {
+    priv line: Vec<u8>, priv draining: bool, priv cr: bool,
+    priv tx: Vec<u8>, priv queue: Vec<IrcEvent>,
+}
+
+pub fn IrcClient.new() -> IrcClient {
+    IrcClient { line: [], draining: false, cr: false, tx: [], queue: [] }
+}
+
+/// The transport owns the returned buffer. Zeroize it after the write.
+pub fn IrcClient.take_tx(mut c: IrcClient) -> Vec<u8> { std.mem.replace(mut c.tx, []) }
+pub fn IrcClient.poll_event(mut c: IrcClient) -> Option<IrcEvent> { c.queue.try_remove(0) }
+pub fn IrcClient.reset(mut c: IrcClient) { c.tx.zeroize(); c = IrcClient.new() }
+
+priv fn valid_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enqueue(mut c: IrcClient, line: str) fails { Error } {
+    if line.len() > MAX_LINE || c.tx.len() + line.len() + 2 > MAX_TX { fail .Backpressure }
+    c.tx.push_str(line)
+    c.tx.push_bytes("\r\n")
+}
+
+pub fn IrcClient.login_anon(mut c: IrcClient, nick_num: u64) fails { Error } {
+    enqueue(mut c, "${CAP}PASS SCHMOOPIIE\r\nNICK justinfan$nick_num")?
+}
+
+pub fn IrcClient.login_oauth(mut c: IrcClient, login: str, token: [u8]) fails { Error } {
+    if !valid_id(login) || token.is_empty() || token.len() > 4096 { fail .InvalidLogin }
+    for b in token { if b <= 32 || b >= 127 { fail .InvalidLogin } }
+    if !c.tx.is_empty() { fail .Backpressure }
+    // Reserve up front: later commands must never reallocate a pending PASS.
+    c.tx = Vec.with_capacity<u8>(MAX_TX)
+    c.tx.push_str(CAP)
+    c.tx.push_bytes("PASS oauth:")
+    c.tx.push_bytes(token)
+    c.tx.push_str("\r\nNICK $login\r\n")
+}
+
+pub fn IrcClient.join(mut c: IrcClient, channel: str) fails { Error } {
+    if !valid_id(channel) { fail .InvalidChannel }
+    enqueue(mut c, "JOIN #$channel")?
+}
+pub fn IrcClient.part(mut c: IrcClient, channel: str) fails { Error } {
+    if !valid_id(channel) { fail .InvalidChannel }
+    enqueue(mut c, "PART #$channel")?
+}
+pub fn IrcClient.send_privmsg(mut c: IrcClient, channel: str, text: str) fails { Error } {
+    if !valid_id(channel) { fail .InvalidChannel }
+    if text.is_empty() || text.len() > 2000 || chat.sanitize(text, 500) != text { fail .InvalidMessage }
+    enqueue(mut c, "PRIVMSG #$channel :$text")?
+}
+
+priv fn emit(mut c: IrcClient, move event: IrcEvent) {
+    if c.queue.len() >= 256 { c.queue.clear(); c.queue.push(.Gap) }
+    c.queue.push(event)
+}
+
+pub fn IrcClient.on_recv(mut c: IrcClient, bytes: [u8]) {
+    for b in bytes {
+        if b == '\n' && c.cr {
+            if c.draining { emit(mut c, .Gap) }
+            else if (try c.line.to_str()) is .Ok(line) { receive(mut c, line) }
+            else { emit(mut c, .Gap) }
+            c.line.clear()
+            c.draining = false
+            c.cr = false
+            continue
+        }
+        if c.cr || b == '\n' || b == 0 { c.draining = true }
+        c.cr = b == '\r'
+        if !c.cr && !c.draining {
+            if c.line.len() == MAX_LINE { c.draining = true } else { c.line.push(b) }
+        }
+    }
+}
+
+priv struct Tag { priv key: str, priv value: str }
+
+priv fn unescape(s: str) -> str {
+    let out = Vec.new<u8>()
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            out.push(match b { ':' => ';', 's' => ' ', 'r' => '\r', 'n' => '\n', _ => b })
+            escaped = false
+        } else if b == '\\' { escaped = true } else { out.push(b) }
+    }
+    Vec.into_str_lossy(move out)
+}
+
+priv fn tag(tags: [Tag], key: str) -> str {
+    for t in tags { if t.key == key { return t.value.clone() } }
+    ""
+}
+
+priv fn word(line: str, mut at: u64) -> str {
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    std.text.next_field(line, " ", mut at) ?? ""
+}
+
+priv fn receive(mut c: IrcClient, line: str) {
+    let at = 0u64
+    let tags: Vec<Tag> = []
+    let cmd = word(line, mut at)
+    if cmd.starts_with("@") {
+        let pos = 1u64
+        while pos <= cmd.len() {
+            if tags.len() == 128 { emit(mut c, .Gap); return }
+            let pair = std.text.next_field(cmd, ";", mut pos) ?? break
+            if (try pair.split_once("=")) is .Ok(p) {
+                tags.push(Tag { key: p.before, value: unescape(p.after) })
+            } else { tags.push(Tag { key: pair, value: "" }) }
+        }
+        cmd = word(line, mut at)
+    }
+    let nick = ""
+    if cmd.starts_with(":") {
+        let start = 1u64
+        nick = std.text.next_field(cmd, "!", mut start) ?? ""
+        cmd = word(line, mut at)
+    }
+    if cmd == "RECONNECT" { emit(mut c, .Reconnect); return }
+    if cmd == "PING" {
+        let arg = if at < line.len() { line[at..line.len()].clone() } else { "" }
+        if arg.len() <= 256 && chat.sanitize(arg, 256) == arg {
+            if (try enqueue(mut c, "PONG $arg")) is .Err(_) { emit(mut c, .Gap) }
+        }
+        return
+    }
+    let room = word(line, mut at)
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    if at < line.len() && line.byte(at) == ':' { at += 1 }
+    let body = if at < line.len() { line[at..line.len()].clone() } else { "" }
+    if cmd == "NOTICE" {
+        let auth_failed = tag(tags, "msg-id") == "login_authentication_failed"
+            || body.starts_with("Login authentication failed") || body.starts_with("Improperly formatted auth")
+            || body.starts_with("Login unsuccessful") || body.starts_with("Invalid NICK")
+        emit(mut c, .Notice { auth_failed })
+        return
+    }
+    let channel = room.strip_prefix("#") ?? return
+    if !valid_id(channel) { return }
+    let ts_ms = std.num.parse_u64(tag(tags, "tmi-sent-ts")) ?? 0
+    if cmd == "CLEARMSG" {
+        let id = tag(tags, "target-msg-id")
+        if !valid_id(id) { emit(mut c, .Gap); return }
+        emit(mut c, .Event(.Delete { seq: 0, site: .Twitch, channel, message_id: id, ts_ms }))
+    } else if cmd == "CLEARCHAT" {
+        let id = tag(tags, "target-user-id")
+        let user_id: Option<str> = if valid_id(id) { .Some(id) } else { .None }
+        emit(mut c, .Event(.Clear { seq: 0, site: .Twitch, channel, user_id, ts_ms }))
+    } else if cmd == "PRIVMSG" || cmd == "USERNOTICE" {
+        if message(tags, cmd == "USERNOTICE", nick, channel, body, ts_ms) is .Some(e) { emit(mut c, .Event(e.sanitized(0))) }
+    }
+}
+
+priv fn author(tags: [Tag], login: str) -> chat.Author {
+    let a = chat.Author { id: tag(tags, "user-id"), login: login.clone(), display_name: tag(tags, "display-name"),
+        color_rgb: chat.parse_hex_color(tag(tags, "color")), is_mod: tag(tags, "mod") == "1",
+        is_sub: tag(tags, "subscriber") == "1", is_vip: tag(tags, "vip") == "1" }
+    if chat.sanitize(a.display_name, 50).trim().is_empty() { a.display_name = login.clone() }
+    let raw = tag(tags, "badges")
+    let at = 0u64
+    while at < raw.len() && a.badges.len() < 32 {
+        let item = std.text.next_field(raw, ",", mut at) ?? break
+        let p = item.split_once("/") ?? continue
+        if !valid_id(p.before) || !valid_id(p.after) { continue }
+        add_badge(mut a, p.before, p.after)
+    }
+    a
+}
+
+priv fn add_badge(mut a: chat.Author, id: str, version: str) {
+    if id == "moderator" { a.is_mod = true }
+    if id == "broadcaster" { a.is_broadcaster = true }
+    if id == "subscriber" || id == "founder" { a.is_sub = true }
+    if id == "vip" { a.is_vip = true }
+    a.badges.push(chat.Badge { id: id.clone(), version: version.clone(), label: id.clone() })
+}
+
+priv fn message(tags: [Tag], notice: bool, nick: str, channel: str, body: str, ts_ms: u64) -> Option<chat.Event> {
+    let kind = tag(tags, "msg-id")
+    if notice {
+        let user = author(tags, tag(tags, "login"))
+        if kind == "raid" {
+            let viewers = std.num.parse_u64(tag(tags, "msg-param-viewerCount")) ?? 0
+            return .Some(.Raid { seq: 0, site: .Twitch, channel: channel.clone(), from_user: user, viewers, ts_ms })
+        }
+        if kind != "sub" && kind != "resub" && kind != "subgift" && kind != "anonsubgift" { return .None }
+        let months = std.num.parse_u64(tag(tags, "msg-param-cumulative-months"))
+            ?? std.num.parse_u64(tag(tags, "msg-param-months")) ?? 1
+        return .Some(.Subscribe { seq: 0, site: .Twitch, channel: channel.clone(), user,
+            tier: tag(tags, "msg-param-sub-plan"), months, is_gift: kind.ends_with("gift"), message: body.clone(), ts_ms })
+    }
+    let id = tag(tags, "id")
+    let user = author(tags, nick)
+    if !valid_id(id) || !valid_id(user.id) { return .None }
+    let action = body.starts_with("\x01ACTION ") && body.ends_with("\x01")
+    let raw = if action { body[8..body.len() - 1].clone() } else { body.clone() }
+    let offsets: Vec<u64> = []
+    let text = chat.sanitize_indexed(raw, 1000, mut offsets)
+    if text.trim().is_empty() { return .None }
+    let parts = emotes(text, offsets, tag(tags, "emotes"))
+    let parent_id = tag(tags, "reply-parent-msg-id")
+    let reply: Option<chat.Reply> = if valid_id(parent_id) {
+        .Some(chat.Reply { parent_id, parent_author: tag(tags, "reply-parent-display-name"),
+                           parent_text: tag(tags, "reply-parent-msg-body") })
+    } else { .None }
+    .Some(.Chat(chat.Message { site: .Twitch, channel: channel.clone(), id, author: user, text, parts, reply,
+        highlighted: kind == "highlighted-message", first_msg: tag(tags, "first-msg") == "1", action, ts_ms }))
+}
+
+priv struct Span { priv start: u64, priv end: u64, priv id: str }
+
+priv fn emotes(text: str, offsets: [u64], raw: str) -> Vec<chat.Part> {
+    let ranges: Vec<Span> = []
+    let pos = 0u64
+    while pos < raw.len() && ranges.len() < 128 {
+        let group = std.text.next_field(raw, "/", mut pos) ?? break
+        let g = group.split_once(":") ?? continue
+        if !valid_id(g.before) { continue }
+        let at = 0u64
+        while at < g.after.len() && ranges.len() < 128 {
+            let pair = std.text.next_field(g.after, ",", mut at) ?? break
+            let p = pair.split_once("-") ?? continue
+            let a = std.num.parse_u64(p.before) ?? continue
+            let b = std.num.parse_u64(p.after) ?? continue
+            if a > b || b >= offsets.len() || b + 1 >= offsets.len() || offsets[a] >= offsets[b + 1] { continue }
+            ranges.push(Span { start: offsets[a], end: offsets[b + 1], id: g.before.clone() })
+        }
+    }
+    ranges.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    let parts: Vec<chat.Part> = []
+    let last = 0u64
+    for r in ranges {
+        if r.start < last { continue }
+        if last < r.start { parts.push(.Text(text[last..r.start].clone())) }
+        parts.push(.Emote { id: r.id.clone(), name: text[r.start..r.end].clone() })
+        last = r.end
+    }
+    if last < text.len() { parts.push(.Text(text[last..text.len()].clone())) }
+    parts
+}
+
+test "IRCv3 byte stream, raw scalar indices, ACTION, roles and replies" {
+    let c = IrcClient.new()
+    let line = "@id=m;user-id=42;badges=moderator/1,subscriber/2;color=#aBcD01;display-name=Jo\\sA\\:\\\\Z\\r\\nB;emotes=25:3-7;first-msg=1;msg-id=highlighted-message;reply-parent-msg-id=r;reply-parent-msg-body=hi\\sthere :joe!j@x PRIVMSG #demo :\x01ACTION 🎥\u{202e} Kappa!\x01\r\nPING :server\r\n"
+    for i in 0..line.len() { c.on_recv([line.byte(i)]) }
+    let .Some(.Event(.Chat(m))) = c.poll_event() else { assert false; return }
+    assert m.text == "🎥 Kappa!" && m.parts.len() == 3 && m.parts[1] is .Emote { id, name } && id == "25" && name == "Kappa"
+    assert m.action && m.first_msg && m.highlighted && m.author.is_mod && m.author.is_sub
+    assert m.author.display_name == "Jo A;\\Z B" && m.author.color_rgb == .Some(0xabcd01)
+    assert m.reply is .Some(r) && r.parent_text == "hi there"
+    assert c.take_tx().to_str()? == "PONG :server\r\n"
+}
+
+test "bounded framing, login and injection" {
+    let c = IrcClient.new()
+    let err = try c.login_oauth("user", "never-print\r\n")
+    assert err is .Err(e) && !"$e".contains("never-print") && c.take_tx().is_empty()
+    c.login_oauth("user", "abc")?
+    c.join("demo")?
+    assert c.take_tx().to_str()? == "${CAP}PASS oauth:abc\r\nNICK user\r\nJOIN #demo\r\n"
+    assert (try c.send_privmsg("demo", "a\r\nJOIN #x")) is .Err(.InvalidMessage)
+    assert (try c.part("demo\n")) is .Err(.InvalidChannel)
+    for _ in 0..16385 { c.on_recv("x") }
+    c.on_recv("\r\nPING :ok\r\n:tmi NOTICE * :Login authentication failed\r\nRECONNECT\r\n")
+    assert c.take_tx().to_str()? == "PONG :ok\r\n"
+    assert c.poll_event() is .Some(.Gap)
+    assert c.poll_event() is .Some(.Notice { auth_failed: true })
+    assert c.poll_event() is .Some(.Reconnect)
+}
+
+test "subscription, raid, delete and clear" {
+    let c = IrcClient.new()
+    for kind in ["sub", "resub", "subgift"] {
+        c.on_recv("@msg-id=$kind;msg-param-cumulative-months=5 USERNOTICE #ch :hello\r\n")
+        assert c.poll_event() is .Some(.Event(.Subscribe { months, is_gift, .. })) && months == 5 && is_gift == (kind == "subgift")
+    }
+    c.on_recv("@msg-id=raid;msg-param-viewerCount=7 USERNOTICE #ch\r\n@target-msg-id=m CLEARMSG #ch :a\r\n@target-user-id=9 CLEARCHAT #ch :user\r\nCLEARCHAT #ch\r\n")
+    assert c.poll_event() is .Some(.Event(.Raid { viewers: 7, .. }))
+    assert c.poll_event() is .Some(.Event(.Delete { message_id, .. })) && message_id == "m"
+    assert c.poll_event() is .Some(.Event(.Clear { user_id: .Some(id), .. })) && id == "9"
+    assert c.poll_event() is .Some(.Event(.Clear { user_id: .None, .. }))
+}
+
+test "IRC bounds recover at CRLF and skip invalid emote ranges" {
+    let c = IrcClient.new()
+    c.login_anon(123)?
+    c.part("demo")?
+    assert c.take_tx().to_str()?.ends_with("NICK justinfan123\r\nPART #demo\r\n")
+    c.on_recv("@")
+    for _ in 0..128 { c.on_recv("k=v;") }
+    c.on_recv("k=v PING :hidden\r\n")
+    c.on_recv([255, 13, 10])
+    c.on_recv("@id=z;user-id=u;emotes=1:0-18446744073709551615,1-5 PRIVMSG #ch :🎥Kappa\r\n")
+    assert c.poll_event() is .Some(.Gap) && c.poll_event() is .Some(.Gap) && c.take_tx().is_empty()
+    assert c.poll_event() is .Some(.Event(.Chat(m))) && m.parts.len() == 2 && m.parts[1] is .Emote { name, .. } && name == "Kappa"
+}
+
+test "IRC fuzz" (seed: u64, mut t: std.Tape) {
+    let c = IrcClient.new()
+    let raw = Vec.new<u8>()
+    raw.push_str("@id=x;user-id=1;emotes=25:0-2 PRIVMSG #ch :hey\r\n")
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    c.on_recv(raw)
+    for _ in 0..t.pick(80) { c.on_recv([t.pick(256).to_u8()]) }
+    c.on_recv("\r\nPING :$seed\r\n")
+    assert c.take_tx().to_str()?.ends_with("PONG :$seed\r\n")
+}

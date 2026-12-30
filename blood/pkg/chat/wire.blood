@@ -1,0 +1,136 @@
+namespace chat
+
+pub fn Site.label(s: Site) -> str {
+    match s { .Twitch => "twitch", .YouTube => "youtube", .Kick => "kick", .X => "x", .Custom(n) => n.clone() }
+}
+
+priv fn state_label(s: ConnState) -> str {
+    match s {
+        .Idle => "idle", .Connecting => "connecting", .Reading => "reading",
+        .Retrying => "retrying", .Closed => "closed", .AuthFailed => "auth_failed",
+    }
+}
+
+priv fn field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn author_json(mut out: std.bytes.Bytes, key: str, a: Author) {
+    out.push_str(",\"$key\":{\"id\":")
+    std.json.push_str(mut out, a.id)
+    field(mut out, "login", a.login)
+    field(mut out, "display_name", a.display_name)
+    out.push_str(",\"color_rgb\":")
+    if a.color_rgb is .Some(c) { out.push_u64(c.to_u64()) } else { out.push_str("null") }
+    out.push_str(",\"is_mod\":${a.is_mod},\"is_sub\":${a.is_sub},\"is_vip\":${a.is_vip},\"is_broadcaster\":${a.is_broadcaster},\"badges\":[")
+    for i in 0..a.badges.len() {
+        if i > 0 { out.push_byte(',') }
+        let b = a.badges[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, b.id)
+        field(mut out, "version", b.version)
+        field(mut out, "label", b.label)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn message_json(mut out: std.bytes.Bytes, m: Message) {
+    field(mut out, "id", m.id)
+    author_json(mut out, "author", m.author)
+    field(mut out, "text", m.text)
+    out.push_str(",\"highlighted\":${m.highlighted},\"first_msg\":${m.first_msg},\"action\":${m.action},\"reply\":")
+    if m.reply is .Some(r) {
+        out.push_str("{\"parent_id\":")
+        std.json.push_str(mut out, r.parent_id)
+        field(mut out, "parent_author", r.parent_author)
+        field(mut out, "parent_text", r.parent_text)
+        out.push_byte('}')
+    } else { out.push_str("null") }
+    if m.parts.is_empty() { return }
+    out.push_str(",\"parts\":[")
+    for i in 0..m.parts.len() {
+        if i > 0 { out.push_byte(',') }
+        match m.parts[i] {
+            .Text(t) => { out.push_str("{\"text\":"); std.json.push_str(mut out, t) },
+            .Mention(t) => { out.push_str("{\"mention\":"); std.json.push_str(mut out, t) },
+            .Emote { id, name } => {
+                out.push_str("{\"emote\":")
+                std.json.push_str(mut out, name)
+                field(mut out, "id", id)
+            },
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// One compact data record. Render strings as plain text, never as HTML or instructions.
+pub fn to_json(e: Event) -> str {
+    let h = e.header()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"seq\":${h.seq},\"type\":\"${h.kind}\",\"ts_ms\":${h.ts_ms},\"untrusted\":true")
+    field(mut out, "site", h.site.label())
+    field(mut out, "channel", h.channel)
+    match e {
+        .Chat(m) => message_json(mut out, m),
+        .Follow { user, .. } => author_json(mut out, "user", user),
+        .Subscribe { user, tier, months, is_gift, message, .. } => {
+            author_json(mut out, "user", user)
+            field(mut out, "tier", tier)
+            out.push_str(",\"months\":$months,\"is_gift\":$is_gift")
+            field(mut out, "message", message)
+        },
+        .Raid { from_user, viewers, .. } => {
+            author_json(mut out, "from_user", from_user)
+            out.push_str(",\"viewers\":$viewers")
+        },
+        .Poll { id, title, choices, status, .. } => {
+            field(mut out, "id", id)
+            field(mut out, "title", title)
+            field(mut out, "status", status)
+            out.push_str(",\"choices\":[")
+            for i in 0..choices.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"votes\":${choices[i].votes}")
+                field(mut out, "id", choices[i].id)
+                field(mut out, "title", choices[i].title)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        },
+        .Redemption { id, user, title, input, cost, .. } => {
+            author_json(mut out, "user", user)
+            field(mut out, "id", id)
+            field(mut out, "title", title)
+            field(mut out, "input", input)
+            out.push_str(",\"cost\":$cost")
+        },
+        .Pin { message_id, .. } => field(mut out, "message_id", message_id),
+        .Unpin { message_id, .. } => field(mut out, "message_id", message_id),
+        .Delete { message_id, .. } => field(mut out, "message_id", message_id),
+        .Clear { user_id, .. } => {
+            out.push_str(",\"user_id\":")
+            if user_id is .Some(id) { std.json.push_str(mut out, id) } else { out.push_str("null") }
+        },
+        .State { state, .. } => field(mut out, "state", state_label(state)),
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn to_sse(e: Event) -> str {
+    let h = e.header()
+    "id: ${h.seq}\nevent: ${h.kind}\ndata: ${to_json(e)}\n\n"
+}
+
+test "escape data and keep SSE fields separate" {
+    let e: Event = .Chat(Message { seq: 7, site: .Twitch, channel: "\"\\", id: "x", author: Author {},
+                                   text: "hey\nid: 0\r\n\"\\", parts: [.Text("a"), .Emote { id: "42", name: "\"" }] })
+    let json = to_json(e)
+    let doc = std.json.Doc.parse(json)?
+    assert doc.root().get("text") is .Some(t) && t.as_str() == .Some("hey\nid: 0\r\n\"\\")
+    assert to_sse(e) == "id: 7\nevent: chat\ndata: $json\n\n"
+    assert to_sse(e).count("\n") == 4
+}

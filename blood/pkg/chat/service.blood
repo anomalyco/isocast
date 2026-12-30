@@ -1,0 +1,95 @@
+namespace chat
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidFeed, InvalidConfig, Unauthorized, InvalidText, Backpressure, Disconnected }
+
+pub struct Config { pub site: Site, pub channel: str, pub authenticated: bool = false }
+@derive(std.Eq, Copy)
+pub struct Feed.Issuer { priv id: u64 }
+
+pub fn Feed.Issuer.next() -> Feed.Issuer {
+    let id = std.sync.next_unique_id()
+    Feed.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn Feed.Issuer.id(issuer: Feed.Issuer) -> u64 { issuer.id }
+
+pub linear struct Feed {
+    priv issuer: u64, priv slot: u32, priv gen: u32,
+    priv config: Config, priv queue: Vec<Event>,
+}
+pub fn Feed.mint(issuer: Feed.Issuer, slot: u32, gen: u32, config: Config) -> Feed {
+    Feed { issuer: issuer.id, slot, gen, config: config.clone(), queue: [] }
+}
+pub fn Feed.parts(f: Feed, issuer: Feed.Issuer) -> Option<(u32, u32)> {
+    if f.issuer != 0 && f.issuer == issuer.id { .Some((f.slot, f.gen)) } else { .None }
+}
+pub fn Feed.into_parts(move f: Feed, issuer: Feed.Issuer) -> Result<(u32, u32), Feed> {
+    if f.parts(issuer) is .Some(p) { f.abandon(); .Ok(p) } else { .Err(move f) }
+}
+pub fn Feed.abandon(move f: Feed) { let Feed { .. } = move f }
+
+pub service Chat {
+    fn open(config: Config) -> Feed fails { Error }
+    fn poll(mut f: Feed) -> Option<Event> fails { Error }
+    fn send(mut f: Feed, text: str) fails { Error }
+    fn state(f: Feed) -> ConnState fails { Error }
+    fn close(move f: Feed)
+}
+pub layer Chat.Disabled: Chat {
+    fn open(_config: Config) -> Feed fails { Error } { fail .Disabled }
+    fn poll(mut _f: Feed) -> Option<Event> fails { Error } { fail .Disabled }
+    fn send(mut _f: Feed, _text: str) fails { Error } { fail .Disabled }
+    fn state(_f: Feed) -> ConnState fails { Error } { fail .Disabled }
+    fn close(move f: Feed) { f.abandon() }
+}
+
+/// An authenticated send loops back as the next incoming message.
+pub layer Chat.Sim: Chat {
+    let issuer: Feed.Issuer = Feed.Issuer.next()
+    fn open(config: Config) -> Feed fails { Error } {
+        if config.site is .Custom(n) && (n.is_empty() || name(n) != n) { fail .InvalidConfig }
+        if config.channel.is_empty() || meta(config.channel) != config.channel { fail .InvalidConfig }
+        Feed.mint(issuer, 0, 1, config)
+    }
+    fn poll(mut f: Feed) -> Option<Event> fails { Error } {
+        if f.parts(issuer).is_none() { fail .InvalidFeed }
+        f.queue.try_remove(0)
+    }
+    fn send(mut f: Feed, text: str) fails { Error } {
+        if f.parts(issuer).is_none() { fail .InvalidFeed }
+        if !f.config.authenticated { fail .Unauthorized }
+        if text.is_empty() || sanitize(text, 1000) != text { fail .InvalidText }
+        if f.queue.len() >= 128 { fail .Backpressure }
+        let serial = std.sync.next_unique_id()
+        f.queue.push(.Chat(Message { site: f.config.site.clone(), channel: f.config.channel.clone(),
+            author: Author { id: "self" }, id: "sim-$serial", text: text.clone() }))
+    }
+    fn state(f: Feed) -> ConnState fails { Error } {
+        if f.parts(issuer).is_none() { fail .InvalidFeed }
+        .Reading
+    }
+    fn close(move f: Feed) { if f.into_parts(issuer) is .Err(other) { other.abandon() } }
+}
+
+test "simulation and feed authority" {
+    let cfg = Config { channel: "demo", site: .Twitch, authenticated: true }
+    provide { Chat.Sim } {
+        let f = Chat.open(cfg)?
+        defer Chat.close(move f)
+        assert Chat.state(f)? == .Reading
+        Chat.send(mut f, "hello")?
+        assert Chat.poll(mut f)? is .Some(.Chat(m)) && m.text == "hello"
+        assert Chat.poll(mut f)?.is_none()
+        let other = Feed.mint(Feed.Issuer.next(), 0, 1, cfg)
+        let result = try Chat.state(other)
+        Chat.close(move other)
+        assert result is .Err(.InvalidFeed)
+    }
+    provide { Chat.Disabled } {
+        let f = Feed.mint(Feed.Issuer.next(), 0, 1, cfg)
+        let result = try Chat.poll(mut f)
+        Chat.close(move f)
+        assert result is .Err(.Disabled)
+    }
+}

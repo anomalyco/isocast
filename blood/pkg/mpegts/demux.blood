@@ -1,0 +1,369 @@
+namespace mpegts
+
+priv struct History {
+    priv cc: u8
+    priv packet: Vec<u8> = []
+}
+
+priv struct Transport {
+    priv output: Output
+    priv counters: Map<u16, History>
+    priv association: Option<Association> = .None
+    priv program: Option<ProgramInfo> = .None
+    priv pat: Vec<u8> = []
+    priv pmt: Vec<u8> = []
+    priv streams: Vec<Pes> = []
+    priv announced: bool = false
+}
+
+pub struct Demuxer {
+    priv ts: Transport
+    priv buffer: Vec<u8> = []
+    priv synced: bool = true
+    priv overloaded: bool = false
+}
+
+pub fn Demuxer.new(options: Options) -> Demuxer {
+    let output = Output { events: std.VecDeque.new<Event>(), limit: options.max_pes_bytes }
+    Demuxer { ts: .{ output, counters: Map.new() } }
+}
+
+pub fn Demuxer.stats(d: Demuxer) -> Stats { d.ts.output.counts }
+
+pub fn Demuxer.poll(mut d: Demuxer) -> Option<Event> {
+    let event = d.ts.output.events.pop_front()
+    if event is .Some(.Packet(unit)) { d.ts.output.queued -= unit.data.len() }
+    if d.ts.output.events.is_empty() { d.overloaded = false }
+    event
+}
+
+priv fn invalidate(mut ts: Transport, pid: u16) {
+    if pid == 0 { ts.pat.clear() }
+    if ts.association is .Some(pat) && pid == pat.pid { ts.pmt.clear() }
+    for pes in mut ts.streams {
+        if pes.pid == pid { discard(mut pes, mut ts.output) }
+    }
+}
+
+priv fn sync_loss(mut d: Demuxer) {
+    if !d.synced { return }
+    d.synced = false
+    d.ts.output.counts.sync_losses = d.ts.output.counts.sync_losses.saturating_add(1)
+    corrupt(mut d.ts.output, .Sync)
+    d.ts.pat.clear()
+    d.ts.pmt.clear()
+    for pes in mut d.ts.streams { discard(mut pes, mut d.ts.output) }
+}
+
+// A rebroadcast may refresh only the PCR. A repeated counter with different
+// payload is a loss of alignment on this PID, not a duplicate.
+priv fn duplicate(last: [u8], packet: [u8], h: Header) -> bool {
+    if last.len() != PACKET_SIZE { return false }
+    if h.pcr.is_none() { return std.bytes.eq(last, packet) }
+    std.bytes.eq(last[..6], packet[..6]) && std.bytes.eq(last[12..], packet[12..])
+}
+
+priv fn accept(mut ts: Transport, h: Header, packet: [u8]) -> bool {
+    let payload = h.offset < PACKET_SIZE
+    let previous = ts.counters.remove(h.pid)
+    let known = previous.is_some()
+    let history = previous ?? (History { cc: h.cc })
+    let expected = if known && payload { (history.cc + 1) & 15 } else { history.cc }
+    if payload && h.cc == history.cc && duplicate(history.packet, packet, h) {
+        ts.counters.insert(h.pid, move history)
+        return false
+    }
+    if h.cut || h.cc != expected {
+        let dropped = if h.cut { 0u8 } else { (h.cc + 16 - expected) & 15 }
+        ts.output.counts.cc_drops = ts.output.counts.cc_drops.saturating_add(dropped.to_u64())
+        ts.output.events.push_back(.Discontinuity { pid: h.pid, expected, got: h.cc, dropped_est: dropped })
+        if h.cut && ts.program is .Some(info) && info.pcr_pid == h.pid {
+            // A time-base discontinuity applies to the whole program.
+            // A continuity reset on any other PID is local to that PID.
+            ts.output.clock = .{}
+            for pes in mut ts.streams { discard(mut pes, mut ts.output) }
+        } else { invalidate(mut ts, h.pid) }
+    }
+    history.cc = h.cc
+    history.packet.clear()
+    if payload { history.packet.push_bytes(packet) }
+    ts.counters.insert(h.pid, move history)
+    true
+}
+
+priv fn clear_program(mut ts: Transport) {
+    for pes in mut ts.streams { discard(mut pes, mut ts.output) }
+    ts.streams.clear()
+    ts.program = .None
+}
+
+priv fn update_table(mut ts: Transport, pid: u16, section: [u8]) fails { Error } {
+    if pid == 0 {
+        let next = parse_pat(section)?
+        if section[6] != 0 { return }
+        if ts.association is .Some(old) {
+            let same = next is .Some(pat) && old.pid == pat.pid && old.number == pat.number
+            if !same {
+                clear_program(mut ts)
+                ts.output.clock = .{}
+                ts.pmt.clear()
+            }
+        }
+        ts.association = next
+        return
+    }
+    let .Some(pat) = ts.association else { return }
+    let info = parse_pmt(section, pat)?
+    if ts.program is .Some(current) && current == info { return }
+    clear_program(mut ts)
+    for stream in info.streams {
+        ts.streams.push(.{ pid: stream.pid, codec: stream.codec, cut: ts.announced })
+    }
+    ts.announced = true
+    ts.program = .Some(info.clone())
+    ts.output.events.push_back(.Program(move info))
+}
+
+priv fn receive(mut ts: Transport, packet: [u8]) {
+    ts.output.counts.packets = ts.output.counts.packets.saturating_add(1)
+    let pid = std.bytes.load_u16_be(packet, 1) & 0x1fff
+    if pid == 0x1fff { return }
+    let h = header(packet, pid) catch { reason => {
+        corrupt(mut ts.output, reason)
+        invalidate(mut ts, pid)
+        let _ = ts.counters.remove(pid)
+        return
+    } }
+    if !accept(mut ts, h, packet) { return }
+    if h.pcr is .Some(pcr) {
+        if ts.program is .Some(info) && info.pcr_pid == pid {
+            let _ = ts.output.clock.unwrap(pcr / 300, h.cut)
+        }
+        ts.output.events.push_back(.Pcr { pid, pcr_27m: pcr })
+    }
+    if h.offset == PACKET_SIZE { return }
+    let bytes = packet[h.offset..]
+    if pid == 0 || (ts.association is .Some(pat) && pat.pid == pid) {
+        let tables = if pid == 0 { sections(mut ts.pat, h.start, bytes, mut ts.output) }
+            else { sections(mut ts.pmt, h.start, bytes, mut ts.output) }
+        for section in tables {
+            update_table(mut ts, pid, section) catch { reason => corrupt(mut ts.output, reason) }
+        }
+        return
+    }
+    for pes in mut ts.streams {
+        if pes.pid == pid {
+            append_pes(mut pes, h, bytes, mut ts.output) catch { reason => {
+                corrupt(mut ts.output, reason)
+                discard(mut pes, mut ts.output)
+            } }
+            break
+        }
+    }
+}
+
+// Bound queued payload separately from in-progress assemblies. If a caller
+// stops polling, keep already accepted events, report the gap once and
+// reacquire the program after the queue drains.
+priv fn overload(mut d: Demuxer) -> bool {
+    if d.overloaded { return true }
+    if d.ts.output.events.len() < 8192 && d.ts.output.queued < 67_108_864 { return false }
+    corrupt(mut d.ts.output, .QueueFull)
+    d.overloaded = true
+    d.buffer.clear()
+    d.synced = false
+    clear_program(mut d.ts)
+    d.ts.association = .None
+    d.ts.counters.clear()
+    d.ts.pat.clear()
+    d.ts.pmt.clear()
+    d.ts.output.clock = .{}
+    true
+}
+
+/// Accept arbitrary byte chunks. Drain poll() after each feed. Crossing
+/// 8192 queued events or 64 MiB queued payload causes the next input to
+/// be discarded with QueueFull until the queue drains. One packet of
+/// lookahead prevents a byte deletion splicing the next sync into a PES.
+pub fn Demuxer.feed(mut d: Demuxer, bytes: [u8]) {
+    d.ts.output.counts.bytes = d.ts.output.counts.bytes.saturating_add(bytes.len())
+    let pos = 0u64
+    while pos < bytes.len() {
+        if overload(mut d) { return }
+        let next = pos + std.num.min(1316u64, bytes.len() - pos)
+        d.buffer.push_bytes(bytes[pos..next])
+        pos = next
+        let at = 0u64
+        while d.buffer.len() - at > PACKET_SIZE {
+            if d.buffer[at] != 0x47 || d.buffer[at + PACKET_SIZE] != 0x47 {
+                sync_loss(mut d)
+                at = std.bytes.find_byte(d.buffer, at + 1, d.buffer.len(), 0x47)
+                continue
+            }
+            d.synced = true
+            receive(mut d.ts, d.buffer.view_of()[at..at + PACKET_SIZE])
+            at += PACKET_SIZE
+        }
+        d.buffer.consume(at)
+    }
+}
+
+/// End of input. A lone sync candidate after a loss is never trusted.
+pub fn Demuxer.flush(mut d: Demuxer) {
+    if d.synced && d.buffer.len() == PACKET_SIZE && d.buffer[0] == 0x47 {
+        receive(mut d.ts, d.buffer)
+    } else if !d.buffer.is_empty() { sync_loss(mut d) }
+    d.buffer.clear()
+    for pes in mut d.ts.streams { finish_pes(mut pes, mut d.ts.output) }
+    if !d.ts.pat.is_empty() || !d.ts.pmt.is_empty() {
+        corrupt(mut d.ts.output, .Section)
+        d.ts.pat.clear()
+        d.ts.pmt.clear()
+    }
+}
+
+test "loss, TEI and same-counter duplicates never splice damaged video" {
+    let m = Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: .H264 }] })?
+    let wire: Vec<u8> = []
+    let large = Vec.filled(700, 0x55u8)
+    m.push(256, 0, .None, true, large, mut wire)?
+    assert wire.len() == 6 * 188
+    m.push(256, 3000, .None, true, b"fresh", mut wire)?
+    for fault in 0..4u64 {
+        let bytes = wire.slice(0, 3 * 188)
+        if fault == 0 { bytes.push_bytes(wire.view_of()[3 * 188..4 * 188]) }
+        if fault != 1 { bytes.push_bytes(wire.view_of()[3 * 188..4 * 188]) }
+        if fault == 2 { bytes[3 * 188 + 1] = 0x81 }
+        if fault == 3 { bytes[3 * 188 + 4] = 0x56 }
+        if fault == 3 { bytes.push_bytes(wire.view_of()[3 * 188..4 * 188]) }
+        bytes.push_bytes(wire.view_of()[4 * 188..])
+        let d = Demuxer.new(.{})
+        for part in pack_datagrams(bytes)? { d.feed(part) }
+        d.flush()
+        let stats = d.stats()
+        if fault == 0 {
+            assert stats.cc_drops == 0 && stats.pes_dropped == 0 && stats.pes_emitted == 2
+        } else {
+            assert stats.pes_dropped == 1 && stats.pes_emitted == 1
+            if fault == 1 { assert stats.cc_drops == 1 }
+            if fault == 2 { assert stats.tei_errors == 1 }
+            if fault == 3 { assert stats.cc_drops == 15 }
+        }
+        let gaps = 0u64
+        while d.poll() is .Some(e) {
+            if e is .Discontinuity { pid, expected, got, dropped_est } {
+                assert pid == 256
+                if fault == 1 { assert expected == 1 && got == 2 && dropped_est == 1 }
+                gaps += 1
+            }
+            if e is .Packet(u) {
+                if u.pts_90k == .Some(0) { assert fault == 0 && u.data == large }
+                else {
+                    assert u.keyframe && std.bytes.eq(u.data, b"fresh")
+                    assert u.discontinuity == (fault != 0)
+                }
+            }
+        }
+        assert gaps == (if fault == 1 || fault == 3 { 1 } else { 0 })
+    }
+}
+
+test "false sync in garbage and a byte deletion recover at the next confirmed packet" {
+    let m = Muxer.new(.{ pcr_pid: 42, streams: [.{ pid: 42, codec: .Hevc }] })?
+    let wire: Vec<u8> = []
+    m.push(42, 500, .None, true, Vec.filled(850, 0x33u8), mut wire)?
+    m.push(42, 5000, .None, true, b"new IDR", mut wire)?
+    let damaged: Vec<u8> = [3, 0x47, 0x13, 255, 7]
+    damaged.push_bytes(wire.view_of()[..600])
+    damaged.push_bytes(wire.view_of()[601..])
+    for stride in [1u64, 1316] {
+        let d = Demuxer.new(.{})
+        let pos = 0u64
+        while pos < damaged.len() {
+            let next = std.num.min(pos + stride, damaged.len())
+            d.feed(damaged.view_of()[pos..next])
+            pos = next
+        }
+        d.flush()
+        assert d.stats().sync_losses == 2
+        assert d.stats().pes_dropped == 1 && d.stats().pes_emitted == 1
+        while d.poll() is .Some(e) {
+            if e is .Packet(u) {
+                assert u.discontinuity && u.keyframe && std.bytes.eq(u.data, b"new IDR")
+            }
+        }
+    }
+}
+
+test "PES limits drain continuations and a bad marker never advances the clock" {
+    let m = Muxer.new(.{ pcr_pid: 50, streams: [.{ pid: 50, codec: .H264 }, .{ pid: 51, codec: .Aac }] })?
+    let wire: Vec<u8> = []
+    m.push(50, 10, .None, true, Vec.filled(900, 2u8), mut wire)?
+    m.push(51, 20, .None, false, Vec.filled(280, 3u8), mut wire)?
+    m.push(51, 30, .None, false, b"bad", mut wire)?
+    wire[wire.len() - 4] = 0
+    m.push(51, 40, .None, false, b"audio", mut wire)?
+    m.push(50, 45, .None, true, b"video", mut wire)?
+    let d = Demuxer.new(.{ max_pes_bytes: 256 })
+    d.feed(wire)
+    d.flush()
+    d.flush()
+    assert d.stats().pes_dropped == 3 && d.stats().pes_emitted == 2
+    let limits = 0u64
+    let markers = 0u64
+    while d.poll() is .Some(e) {
+        if e is .Corrupt { reason } {
+            if reason == .SizeLimit { limits += 1 }
+            if reason == .Timestamp { markers += 1 }
+        }
+        if e is .Packet(u) {
+            assert u.discontinuity
+            assert std.bytes.eq(u.data, b"audio") || std.bytes.eq(u.data, b"video")
+        }
+    }
+    assert limits == 2 && markers == 1
+}
+
+test "demux arbitrary framing, adaptation, section and PES damage" (seed: u64, mut tape: std.Tape) {
+    let m = Muxer.new(.{ pcr_pid: 55, streams: [.{ pid: 55, codec: .H264 }] })?
+    let wire: Vec<u8> = []
+    m.push(55, 1, .Some(0), true, Vec.filled(230, seed.to_u8()), mut wire)?
+    m.push(55, 2, .None, false, b"tail", mut wire)?
+    let d = Demuxer.new(.{ max_pes_bytes: tape.pick(513) })
+    let faults = 1 + tape.pick(12)
+    for _ in 0..faults {
+        let index = tape.pick(wire.len() / 188)
+        let at = index * 188 + tape.pick(188)
+        wire[at] = tape.pick(256).to_u8()
+        if tape.pick(3) == 0 { wire[index * 188 + tape.pick(8)] = tape.pick(256).to_u8() }
+    }
+    let split = tape.pick(wire.len())
+    d.feed(wire.view_of()[..split])
+    d.feed(wire.view_of()[split..])
+    d.flush()
+    assert d.stats().bytes == wire.len()
+    assert d.stats().packets <= wire.len() / 188
+    while d.poll() is .Some(event) {
+        if event is .Packet(u) { assert u.data.len() <= 512 }
+    }
+}
+
+
+test "an undrained queue reports one overload and reacquires a fresh program" {
+    let d = Demuxer.new(.{})
+    let packet = Vec.filled(188, 0u8)
+    packet[0] = 0x47
+    packet[1] = 0x80
+    for _ in 0..8200u64 { d.feed(packet) }
+    let reports = 0u64
+    while d.poll() is .Some(event) {
+        if event is .Corrupt { reason: .QueueFull } { reports += 1 }
+    }
+    assert reports == 1
+    let m = Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: .Aac }] })?
+    let wire: Vec<u8> = []
+    m.push(256, 42, .None, false, b"after", mut wire)?
+    d.feed(wire)
+    d.flush()
+    assert d.stats().pes_emitted == 1 && d.stats().pes_dropped == 0
+}

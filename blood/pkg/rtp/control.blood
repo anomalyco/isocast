@@ -1,0 +1,297 @@
+/// RFC 3550 compound and reduced-size feedback datagrams.
+namespace rtp
+
+@derive(Copy, Eq) pub struct Report {
+    pub ssrc: u32, pub fraction_lost: u8, pub cumulative_lost: i32,
+    pub highest_seq: u32, pub jitter: u32, pub lsr: u32, pub dlsr: u32,
+}
+@derive(Copy, Eq) pub struct Sender { pub ntp: u64, pub timestamp: u32, pub packets: u32, pub octets: u32 }
+@derive(Eq) pub struct Cname { pub ssrc: u32, pub name: str }
+@derive(Copy, Eq) pub struct Fir { pub ssrc: u32, pub seq: u8 }
+@derive(Copy, Eq) pub struct Nack { pub pid: u16, pub blp: u16 }
+@derive(Eq) pub struct Twcc {
+    pub base_seq: u16, pub status_count: u16, pub reference_time: u32, pub feedback_count: u8,
+    /// Packet chunks, deltas and word alignment, in wire order.
+    pub data: Vec<u8>,
+}
+@derive(Eq) pub enum Control {
+    Sr { ssrc: u32, sender: Sender, reports: Vec<Report> },
+    Rr { ssrc: u32, reports: Vec<Report> },
+    Sdes(Vec<Cname>), Bye { sources: Vec<u32>, reason: str },
+    Nack { sender: u32, media: u32, entries: Vec<Nack> },
+    Twcc { sender: u32, media: u32, feedback: Twcc },
+    Pli { sender: u32, media: u32 }, Fir { sender: u32, entries: Vec<Fir> },
+}
+
+pub fn encode_nacks(missing: [u16]) -> Vec<Nack> {
+    let out: Vec<Nack> = []
+    for seq in missing {
+        if !out.is_empty() {
+            let i = out.len() - 1
+            let delta = std.u16.wrapping_sub(seq, out[i].pid)
+            if delta == 0 { continue }
+            if delta <= 16 { out[i].blp |= 1u16 << (delta - 1); continue }
+        }
+        out.push(Nack { pid: seq, blp: 0 })
+    }
+    out
+}
+
+pub fn decode_nacks(entries: [Nack]) -> Vec<u16> {
+    let seqs: Vec<u16> = []
+    for e in entries {
+        seqs.push(e.pid)
+        for bit in 0u16..16u16 {
+            if (e.blp & (1u16 << bit)) != 0 { seqs.push(std.u16.wrapping_add(e.pid, bit + 1)) }
+        }
+    }
+    seqs
+}
+
+priv fn reports(d: [u8], count: u64) -> Vec<Report> fails { Error } {
+    if d.len() != count * 24 { fail .Malformed }
+    let out: Vec<Report> = []
+    for i in 0..count {
+        let a = i * 24
+        out.push(Report { ssrc: std.bytes.load_u32_be(d, a), fraction_lost: d[a+4],
+            cumulative_lost: std.bytes.load_i24_be(d, a+5), highest_seq: std.bytes.load_u32_be(d, a+8),
+            jitter: std.bytes.load_u32_be(d, a+12), lsr: std.bytes.load_u32_be(d, a+16), dlsr: std.bytes.load_u32_be(d, a+20) })
+    }
+    out
+}
+
+priv fn read_sdes(d: [u8], count: u64) -> Control fails { Error } {
+    let out: Vec<Cname> = []
+    let i = 0u64
+    for _ in 0..count {
+        if i + 4 > d.len() { fail .Malformed }
+        let ssrc = std.bytes.load_u32_be(d, i)
+        i += 4
+        let name = ""
+        while i < d.len() && d[i] != 0 {
+            if i + 2 > d.len() { fail .Malformed }
+            let end = i + 2 + d[i+1].to_u64()
+            if end > d.len() { fail .Malformed }
+            if d[i] == 1 {
+                if !name.is_empty() { fail .Malformed }
+                name = std.text.from_utf8_slice(d[i+2..end]) ?? fail .Malformed
+            }
+            i = end
+        }
+        if name.is_empty() || i == d.len() { fail .Malformed }
+        out.push(Cname { ssrc, name })
+        i += 1
+        while i % 4 != 0 {
+            if i == d.len() || d[i] != 0 { fail .Malformed }
+            i += 1
+        }
+    }
+    if i != d.len() { fail .Malformed }
+    .Sdes(out)
+}
+
+priv fn check_twcc(data: [u8], count: u16) fails { Error } {
+    let left = count.to_u64()
+    let i = 0u64
+    let deltas = 0u64
+    while left > 0 {
+        if i + 2 > data.len() { fail .Malformed }
+        let chunk = std.bytes.load_u16_be(data, i)
+        i += 2
+        if chunk < 32768 {
+            let n = (chunk & 8191).to_u64()
+            if n == 0 || n > left || chunk >> 13 == 3 { fail .Malformed }
+            left -= n
+            deltas += n * (chunk >> 13).to_u64()
+        } else {
+            let width = if chunk >= 49152 { 2u16 } else { 1u16 }
+            let n = std.num.min(left, 14 / width.to_u64())
+            for j in 1..=n {
+                let code = (chunk >> (14 - j.to_u16() * width)) & ((1u16 << width) - 1)
+                if code == 3 { fail .Malformed }
+                deltas += code.to_u64()
+            }
+            left -= n
+        }
+    }
+    if i + deltas > data.len() || data.len() - i - deltas > 3 { fail .Malformed }
+}
+
+priv fn control(pt: u8, count: u64, d: [u8]) -> Control fails { Error } {
+    if pt == 202 { return read_sdes(d, count)? }
+    if pt == 203 {
+        let at = count * 4
+        if count == 0 || at > d.len() { fail .Malformed }
+        let sources = [std.bytes.load_u32_be(d, 4*i) for i in 0..count]
+        let reason = ""
+        if at < d.len() {
+            let end = at + 1 + d[at].to_u64()
+            if end > d.len() || d.len() - end >= 4 { fail .Malformed }
+            for b in d[end..] { if b != 0 { fail .Malformed } }
+            reason = std.text.from_utf8_slice(d[at+1..end]) ?? fail .Malformed
+        }
+        return .Bye { sources, reason }
+    }
+    if d.len() < 4 { fail .Malformed }
+    let ssrc = std.bytes.load_u32_be(d, 0)
+    if pt == 201 { return .Rr { ssrc, reports: reports(d[4..], count)? } }
+    if pt == 200 {
+        if d.len() < 24 { fail .Malformed }
+        let sender = Sender { ntp: std.bytes.load_u64_be(d, 4), timestamp: std.bytes.load_u32_be(d, 12),
+            packets: std.bytes.load_u32_be(d, 16), octets: std.bytes.load_u32_be(d, 20) }
+        return .Sr { ssrc, sender, reports: reports(d[24..], count)? }
+    }
+    if d.len() < 8 { fail .Malformed }
+    let media = std.bytes.load_u32_be(d, 4)
+    let f = d[8..]
+    if pt == 206 && count == 1 && f.is_empty() { return .Pli { sender: ssrc, media } }
+    if pt == 206 && count == 4 && media == 0 && !f.is_empty() && f.len() % 8 == 0 {
+        return .Fir { sender: ssrc, entries: [Fir { ssrc: std.bytes.load_u32_be(f, 8*i), seq: f[8*i+4] } for i in 0..(f.len()/8)] }
+    }
+    if pt == 205 && count == 1 && !f.is_empty() && f.len() % 4 == 0 {
+        return .Nack { sender: ssrc, media, entries: [Nack { pid: std.bytes.load_u16_be(f, 4*i),
+            blp: std.bytes.load_u16_be(f, 4*i+2) } for i in 0..(f.len()/4)] }
+    }
+    if pt == 205 && count == 15 && f.len() >= 8 {
+        let status_count = std.bytes.load_u16_be(f, 2)
+        check_twcc(f[8..], status_count)?
+        return .Twcc { sender: ssrc, media, feedback: Twcc { base_seq: std.bytes.load_u16_be(f, 0), status_count,
+            reference_time: std.bytes.load_u24_be(f, 4), feedback_count: f[7], data: f[8..].to_vec() } }
+    }
+    fail .Unsupported
+}
+
+pub fn parse_rtcp(d: [u8]) -> Vec<Control> fails { Error } {
+    if d.is_empty() || d.len() > 65535 || d.len() % 4 != 0 { fail .Malformed }
+    let out: Vec<Control> = []
+    let at = 0u64
+    while at < d.len() {
+        if out.len() >= 64 || d[at] >> 6 != 2 { fail .Malformed }
+        let end = at + 4 + std.bytes.load_u16_be(d, at+2).to_u64() * 4
+        if end > d.len() { fail .Malformed }
+        let pad = 0u64
+        if (d[at] & 32) != 0 {
+            pad = d[end-1].to_u64()
+            if end != d.len() || pad == 0 || pad % 4 != 0 || pad > end-at-4 { fail .Malformed }
+        }
+        out.push(control(d[at+1], (d[at] & 31).to_u64(), d[at+4..end-pad])?)
+        at = end
+    }
+    out
+}
+
+priv fn write_reports(mut d: Vec<u8>, blocks: [Report]) fails { Error } {
+    if blocks.len() > 31 { fail .Limit }
+    for r in blocks {
+        if r.cumulative_lost < -8388608 || r.cumulative_lost > 8388607 { fail .Limit }
+        d.push_u32_be(r.ssrc); d.push(r.fraction_lost); d.push_u24_be(r.cumulative_lost.to_u32() & 0xffffff)
+        d.push_u32_be(r.highest_seq); d.push_u32_be(r.jitter); d.push_u32_be(r.lsr); d.push_u32_be(r.dlsr)
+    }
+}
+
+pub fn build_rtcp(packets: [Control]) -> Vec<u8> fails { Error } {
+    if packets.is_empty() || packets.len() > 64 { fail .Limit }
+    let d: Vec<u8> = []
+    for packet in packets {
+        let a = d.len()
+        d.push_u32_be(0)
+        let (pt, count) = match packet {
+            .Sr { ssrc, sender, reports } => {
+                d.push_u32_be(ssrc); d.push_u64_be(sender.ntp); d.push_u32_be(sender.timestamp)
+                d.push_u32_be(sender.packets); d.push_u32_be(sender.octets)
+                write_reports(mut d, reports)?
+                (200u8, reports.len())
+            },
+            .Rr { ssrc, reports } => { d.push_u32_be(ssrc); write_reports(mut d, reports)?; (201u8, reports.len()) },
+            .Sdes(items) => {
+                if items.len() > 31 { fail .Limit }
+                for c in items {
+                    if c.name.is_empty() || c.name.len() > 255 { fail .Limit }
+                    d.push_u32_be(c.ssrc); d.push(1); d.push(c.name.len().to_u8()); d.push_bytes(c.name); d.push(0)
+                    while d.len() % 4 != 0 { d.push(0) }
+                }
+                (202u8, items.len())
+            },
+            .Bye { sources, reason } => {
+                if sources.is_empty() || sources.len() > 31 || reason.len() > 255 { fail .Limit }
+                for id in sources { d.push_u32_be(id) }
+                if !reason.is_empty() { d.push(reason.len().to_u8()); d.push_bytes(reason) }
+                (203u8, sources.len())
+            },
+            .Nack { sender, media, entries } => {
+                if entries.is_empty() || entries.len() > 16380 { fail .Limit }
+                d.push_u32_be(sender); d.push_u32_be(media)
+                for e in entries { d.push_u16_be(e.pid); d.push_u16_be(e.blp) }
+                (205u8, 1u64)
+            },
+            .Twcc { sender, media, feedback } => {
+                if feedback.data.len() > 65512 || feedback.reference_time > 0xffffff { fail .Limit }
+                check_twcc(feedback.data, feedback.status_count)?
+                d.push_u32_be(sender); d.push_u32_be(media); d.push_u16_be(feedback.base_seq)
+                d.push_u16_be(feedback.status_count); d.push_u24_be(feedback.reference_time)
+                d.push(feedback.feedback_count); d.push_bytes(feedback.data)
+                (205u8, 15u64)
+            },
+            .Pli { sender, media } => { d.push_u32_be(sender); d.push_u32_be(media); (206u8, 1u64) },
+            .Fir { sender, entries } => {
+                if entries.is_empty() || entries.len() > 8190 { fail .Limit }
+                d.push_u32_be(sender); d.push_u32_be(0)
+                for e in entries { d.push_u32_be(e.ssrc); d.push(e.seq); d.push_u24_be(0) }
+                (206u8, 4u64)
+            },
+        }
+        while d.len() % 4 != 0 { d.push(0) }
+        if d.len() > 65535 { fail .Limit }
+        d[a] = 128 | count.to_u8()
+        d[a+1] = pt
+        d.put_u16_be(a+2, ((d.len()-a-4)/4).to_u16())
+    }
+    d
+}
+
+test "compound SR RR SDES NACK PLI FIR TWCC BYE" {
+    let r = Report { ssrc: 7, fraction_lost: 9, cumulative_lost: -5, highest_seq: 65537, jitter: 8, lsr: 3, dlsr: 7 }
+    let sender = Sender { ntp: 0x123456789abcdef0, timestamp: 333, packets: 999, octets: 8123 }
+    let missing: Vec<u16> = [65534, 0, 3, 14, 15]
+    let entries = encode_nacks(missing)
+    assert entries.len() == 2 && decode_nacks(entries) == missing
+    let packets: Vec<Control> = [.Sr { ssrc: 4, sender, reports: [r] }, .Rr { ssrc: 7, reports: [r] },
+        .Sdes([Cname { ssrc: 4, name: "camera" }]), .Nack { sender: 7, media: 4, entries },
+        .Pli { sender: 7, media: 4 }, .Fir { sender: 7, entries: [Fir { ssrc: 4, seq: 255 }] },
+        .Twcc { sender: 7, media: 4, feedback: Twcc { base_seq: 5, status_count: 1, reference_time: 6,
+            feedback_count: 2, data: [32, 1, 7, 0] } }, .Bye { sources: [4], reason: "done" }]
+    let d = build_rtcp(packets)?
+    assert parse_rtcp(d)? == packets
+    d[0] = 130
+    assert (try parse_rtcp(d)).is_err()
+    d[0] = 161
+    assert (try parse_rtcp(d)).is_err()
+}
+
+test "fuzz RTCP parser" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(32)
+    let d = [t.pick(256).to_u8() for _ in 0..(4*n+4)]
+    d[0] = 128 | t.pick(64).to_u8()
+    d[1] = 200 + t.pick(7).to_u8()
+    d.put_u16_be(2, if seed % 2 == 0 { n.to_u16() } else { t.pick(40).to_u16() })
+    assert match (try parse_rtcp(d)) { .Ok(p) => !p.is_empty(), .Err(_) => true }
+}
+
+test "RTCP independent wire PLI, signed loss, final-only padding, and bad counts" {
+    let pli = std.enc.hex_decode_vec("81ce00020000000300000007")?
+    let padded = std.enc.hex_decode_vec("a1ce0003000000030000000700000004")?
+    assert parse_rtcp(padded)? == [Control.Pli { sender: 3, media: 7 }]
+    assert build_rtcp(parse_rtcp(padded)?)? == pli
+    padded.push_bytes(pli)
+    assert (try parse_rtcp(padded)).is_err()
+    let rr = std.enc.hex_decode_vec("81c90007000000010000000280ffffff00010001000000080000000300000004")?
+    let parsed = parse_rtcp(rr)?
+    assert build_rtcp(parsed)? == rr
+    let assert .Rr { reports, .. } = parsed[0]
+    assert reports[0].cumulative_lost == -1 && reports[0].fraction_lost == 128
+    for hex in ["81c9000100000000", "81ca00020000000101ffff00", "81cb0002000000010a000000",
+        "81cd00020000000100000000", "84ce0003000000010000000000000000", "8fcd000400000001000000020000000300000000"] {
+        let d = std.enc.hex_decode_vec(hex)?
+        assert (try parse_rtcp(d)).is_err()
+    }
+}

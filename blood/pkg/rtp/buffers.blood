@@ -1,0 +1,186 @@
+namespace rtp
+
+priv struct Stored { priv seq: u16, priv wire: Vec<u8> }
+
+/// Retain already protected datagrams. Advance the epoch before changing
+/// visibility; neither late inserts nor lookups may cross that boundary.
+pub struct RtxBuffer { priv epoch: u64, priv slots: Vec<Stored> }
+pub fn RtxBuffer.new(capacity: u64, epoch: u64) -> RtxBuffer fails { Error } {
+    if capacity == 0 || capacity > 4096 || (capacity & (capacity - 1)) != 0 { fail .Limit }
+    RtxBuffer { epoch, slots: [Stored { seq: 0, wire: [] } for _ in 0..capacity] }
+}
+pub fn RtxBuffer.advance(mut b: RtxBuffer, epoch: u64) fails { Error } {
+    if epoch <= b.epoch { fail .Replay }
+    b.epoch = epoch
+    for i in 0..b.slots.len() { b.slots[i].wire.clear() }
+}
+pub fn RtxBuffer.insert(mut b: RtxBuffer, epoch: u64, seq: u16, wire: [u8]) fails { Error } {
+    if b.epoch != epoch { fail .Replay }
+    if wire.is_empty() || wire.len() > 65535 { fail .Limit }
+    let i = seq.to_u64() % b.slots.len()
+    b.slots[i] = Stored { seq, wire: wire.to_vec() }
+}
+pub fn RtxBuffer.get(b: RtxBuffer, epoch: u64, seq: u16) -> Option<Vec<u8>> {
+    let slot = b.slots[seq.to_u64() % b.slots.len()]
+    if b.epoch != epoch || slot.seq != seq || slot.wire.is_empty() { return .None }
+    .Some(slot.wire.clone())
+}
+
+@derive(Copy) pub struct Stats {
+    pub received: u64, pub lost: u64, pub discarded: u64, pub late: u64, pub jitter_ms: u32, pub loss_ppm: u32,
+    pub buffer_ms: u32, pub stale_ms: u32, pub bitrate_kbps: u32,
+}
+priv struct Queued { priv arrival: u64, priv packet: Packet }
+pub struct JitterBuffer {
+    priv capacity: u16, priv timeout_ms: u64, priv clock: u32, priv video: bool,
+    priv queue: Map<u16, Queued>, priv next: u16 = 0, priv ssrc: u32 = 0,
+    priv lost: u64 = 0, priv discarded: u64 = 0, priv late: u64 = 0, priv received: u64 = 0, priv bytes: u64 = 0,
+    priv first: u64 = 0, priv last: u64 = 0, priv transit: u32 = 0, priv jitter: u64 = 0,
+    priv pli: bool = false, priv timed_out: bool = false,
+}
+
+pub fn JitterBuffer.new(capacity: u16, timeout_ms: u64, clock: u32, video: bool) -> JitterBuffer fails { Error } {
+    if capacity < 2 || capacity > 4096 || timeout_ms == 0 || clock == 0 { fail .Limit }
+    JitterBuffer { capacity, timeout_ms, clock, video, queue: Map.new() }
+}
+
+priv fn elapsed(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+priv fn oldest(b: JitterBuffer, now: u64) -> u64 {
+    let first = now
+    for seq in b.queue.keys_view() {
+        if b.queue.get_view(seq) is .Some(q) { first = std.num.min(first, q.arrival) }
+    }
+    now - first
+}
+
+pub fn JitterBuffer.stats(b: JitterBuffer, now_ms: u64) -> Stats {
+    let total = std.u64.saturating_add(b.received, b.lost)
+    let rate = std.u64.saturating_mul(b.bytes, 8) / std.num.max(1u64, elapsed(now_ms, b.first))
+    Stats { received: b.received, lost: b.lost, discarded: b.discarded, late: b.late,
+        loss_ppm: (std.u64.saturating_mul(b.lost, 1000000) / std.num.max(total, 1)).to_u32(),
+        jitter_ms: std.num.min(0xffffffffu64, b.jitter * 1000 / 16 / b.clock.to_u64()).to_u32(),
+        stale_ms: std.num.min(0xffffffffu64, elapsed(now_ms, b.last)).to_u32(),
+        buffer_ms: std.num.min(0xffffffffu64, oldest(b, now_ms)).to_u32(),
+        bitrate_kbps: std.num.min(rate, 0xffffffffu64).to_u32() }
+}
+
+/// Monotonic arrival time in ms. Reject late and duplicate payloads.
+pub fn JitterBuffer.push(mut b: JitterBuffer, move p: Packet, now_ms: u64) fails { Error } {
+    if p.payload.len() > 65535 || p.csrc.len() > 15 || p.extensions.len() > 256 { fail .Limit }
+    for e in p.extensions { if e.data.len() > 255 { fail .Limit } }
+    if b.received == 0 { b.next = p.seq; b.first = now_ms; b.ssrc = p.ssrc }
+    if b.ssrc != p.ssrc || now_ms < b.last { fail .Malformed }
+    let ahead = std.u16.wrapping_sub(p.seq, b.next)
+    if ahead >= 32768 || b.queue.contains(p.seq) {
+        b.late = std.u64.saturating_add(b.late, 1)
+        fail .Replay
+    }
+    if ahead >= b.capacity {
+        let skip = ahead - b.capacity + 1
+        let discarded = 0u64
+        for i in 0u16..std.num.min(skip, b.capacity) {
+            if b.queue.remove(std.u16.wrapping_add(b.next, i)).is_some() { discarded += 1 }
+        }
+        b.discarded = std.u64.saturating_add(b.discarded, discarded)
+        b.lost = std.u64.saturating_add(b.lost, skip.to_u64() - discarded)
+        b.next = std.u16.wrapping_add(b.next, skip)
+        b.pli = b.video
+    }
+    let ticks = ((now_ms / 1000).to_u32().to_u64() * b.clock.to_u64() + now_ms % 1000 * b.clock.to_u64() / 1000).to_u32()
+    let transit = std.u32.wrapping_sub(ticks, p.timestamp)
+    if b.received > 0 {
+        let delta = std.u32.wrapping_sub(transit, b.transit)
+        b.jitter = b.jitter - (b.jitter + 8) / 16 + std.num.min(delta, std.u32.wrapping_neg(delta)).to_u64()
+    }
+    b.transit = transit
+    b.last = now_ms
+    b.timed_out = false
+    b.received = std.u64.saturating_add(b.received, 1)
+    b.bytes = std.u64.saturating_add(b.bytes, p.payload.len())
+    b.queue.insert(p.seq, Queued { arrival: now_ms, packet: move p })
+}
+
+pub fn JitterBuffer.missing(b: JitterBuffer) -> Vec<u16> {
+    let span = 0u16
+    for seq in b.queue.keys_view() { span = std.num.max(span, std.u16.wrapping_sub(seq, b.next)) }
+    [std.u16.wrapping_add(b.next, i) for i in 0u16..span if !b.queue.contains(std.u16.wrapping_add(b.next, i))]
+}
+
+pub fn JitterBuffer.pop(mut b: JitterBuffer, now_ms: u64) -> Option<Packet> {
+    if b.queue.is_empty() {
+        if !b.timed_out && b.received > 0 && elapsed(now_ms, b.last) >= b.timeout_ms {
+            b.pli = b.video
+            b.timed_out = true
+        }
+        return .None
+    }
+    if !b.queue.contains(b.next) && oldest(b, now_ms) < b.timeout_ms { return .None }
+    if elapsed(now_ms, b.last) >= b.timeout_ms { b.timed_out = true }
+    while !b.queue.contains(b.next) {
+        b.lost = std.u64.saturating_add(b.lost, 1)
+        b.pli = b.video
+        b.next = std.u16.wrapping_add(b.next, 1)
+    }
+    let q = b.queue.remove(b.next)?
+    b.next = std.u16.wrapping_add(b.next, 1)
+    let Queued { packet, .. } = move q
+    .Some(packet)
+}
+pub fn JitterBuffer.lost_keyframe(mut b: JitterBuffer) { b.pli = b.video }
+pub fn JitterBuffer.take_pli(mut b: JitterBuffer) -> bool { std.mem.replace(mut b.pli, false) }
+
+/// Poll after draining available packets. The caller paces repeated NACKs;
+/// a PLI is edge-triggered and consumed once.
+pub fn JitterBuffer.feedback(mut b: JitterBuffer, sender: u32) -> Vec<Control> {
+    let out: Vec<Control> = []
+    let missing = b.missing()
+    if !missing.is_empty() { out.push(.Nack { sender, media: b.ssrc, entries: encode_nacks(missing) }) }
+    if b.take_pli() { out.push(.Pli { sender, media: b.ssrc }) }
+    out
+}
+
+test "RTX rollover, eviction and epoch barrier" {
+    let b = RtxBuffer.new(4, 1)?
+    b.insert(1, 65535, [12])?
+    b.insert(1, 3, [13])?
+    assert b.get(1, 65535).is_none() && b.get(1, 3).is_some()
+    b.advance(2)?
+    assert b.get(1, 3).is_none() && b.get(2, 3).is_none()
+    assert (try b.insert(1, 3, [14])).is_err() && (try b.advance(1)).is_err()
+}
+
+test "reorder, NACK, timeout, loss and PLI" {
+    let b = JitterBuffer.new(8, 40, 90000, true)?
+    let now = 0u64
+    for seq in [65535u16, 1, 0, 3] {
+        b.push(Packet { payload_type: 96, seq, timestamp: 1, ssrc: 2, payload: [1] }, now)?
+        if seq == 1 { assert b.missing() == [0] }
+        now += 10
+    }
+    for seq in [65535u16, 0, 1] { let assert .Some(p) = b.pop(40); assert p.seq == seq }
+    assert b.pop(41).is_none() && b.missing() == [2] && !b.take_pli()
+    assert b.feedback(7) == [Control.Nack { sender: 7, media: 2, entries: [Nack { pid: 2, blp: 0 }] }]
+    assert b.pop(70).is_some() && b.take_pli() && !b.take_pli()
+    assert b.stats(70).loss_ppm == 200000 && b.stats(70).jitter_ms > 0
+    b.lost_keyframe()
+    assert b.feedback(7) == [Control.Pli { sender: 7, media: 2 }]
+}
+
+test "Jitter window pressure bounds NACKs and times out once, even with an empty queue" {
+    let b = JitterBuffer.new(4, 40, 90000, true)?
+    for seq in [7u16, 15] {
+        b.push(Packet { payload_type: 98, seq, timestamp: 42, ssrc: 3, payload: [1] }, 11)?
+    }
+    assert b.missing() == [12, 13, 14] && b.take_pli()
+    assert b.pop(50).is_none() && b.pop(51).is_some()
+    assert b.take_pli() && b.stats(51).lost == 7 && b.stats(51).discarded == 1
+    assert b.pop(52).is_none() && !b.take_pli()
+    b.push(Packet { payload_type: 98, seq: 16, timestamp: 45, ssrc: 3, payload: [2] }, 55)?
+    assert b.pop(55).is_some() && b.pop(95).is_none() && b.take_pli()
+    assert b.pop(96).is_none() && !b.take_pli()
+    let a = JitterBuffer.new(4, 100, OPUS_CLOCK, false)?
+    a.push(Packet { payload_type: 111, seq: 2, timestamp: 0, ssrc: 4, payload: [248] }, 0)?
+    assert a.pop(0).is_some() && a.pop(1000).is_none() && !a.take_pli()
+    assert (try a.push(Packet { payload_type: 111, seq: 2, timestamp: 0, ssrc: 4, payload: [248] }, 1)) is .Err(.Replay)
+    assert a.stats(1000).late == 1
+}

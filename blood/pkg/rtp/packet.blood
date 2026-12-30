@@ -1,0 +1,180 @@
+/// RTP/RTCP multiplexing and RFC 3550 packets. All wire integers are big-endian.
+namespace rtp
+
+@derive(Copy, Eq, Show) pub enum Error { Malformed, Limit, Unsupported, Replay, Exhausted, Disabled, Authentication }
+@derive(Copy, Eq, Show) pub enum DatagramKind { Stun, Dtls, Rtp, Rtcp, Unknown }
+
+pub fn classify_datagram(bytes: [u8]) -> DatagramKind {
+    if bytes.is_empty() { return .Unknown }
+    let b = bytes[0]
+    if b <= 3 { return .Stun }
+    if b >= 20 && b <= 63 { return .Dtls }
+    if b < 128 || b >= 192 || bytes.len() < 2 { return .Unknown }
+    if bytes[1] >= 192 && bytes[1] <= 223 { .Rtcp } else { .Rtp }
+}
+
+@derive(Eq) pub struct Extension { pub id: u8, pub data: Vec<u8> }
+@derive(Eq) pub struct Packet {
+    pub payload_type: u8, pub marker: bool = false, pub seq: u16,
+    pub timestamp: u32, pub ssrc: u32, pub csrc: Vec<u32> = [],
+    /// 0 means absent; 0xBEDE and 0x1000..0x100F select the RFC 8285 layouts.
+    pub profile: u16 = 0, pub extensions: Vec<Extension> = [],
+    pub payload: Vec<u8>, pub padding: u8 = 0,
+}
+
+priv fn one_byte(profile: u16) -> bool fails { Error } {
+    if profile == 0xbede { return true }
+    if (profile & 0xfff0) != 0x1000 { fail .Unsupported }
+    false
+}
+
+priv fn read_extensions(data: [u8], profile: u16) -> Vec<Extension> fails { Error } {
+    let short = one_byte(profile)?
+    let list: Vec<Extension> = []
+    let i = 0u64
+    while i < data.len() {
+        let b = data[i]
+        i += 1
+        if b == 0 { continue }
+        let id = if short { b >> 4 } else { b }
+        if short && (id == 15 || id == 0) { break }
+        if !short && i == data.len() { fail .Malformed }
+        let n = if short { (b & 15).to_u64() + 1 } else { data[i].to_u64() }
+        if !short { i += 1 }
+        if n > data.len() - i { fail .Malformed }
+        if list.len() == 256 { fail .Limit }
+        list.push(Extension { id, data: data[i..i+n].to_vec() })
+        i += n
+    }
+    list
+}
+
+pub fn parse_rtp(d: [u8]) -> Packet fails { Error } {
+    if d.len() < 12 || d.len() > 65535 || d[0] >> 6 != 2 { fail .Malformed }
+    let count = (d[0] & 15).to_u64()
+    let at = 12 + count * 4
+    let padded = (d[0] & 32) != 0
+    let padding = if padded { d[d.len()-1] } else { 0u8 }
+    if (padded && padding == 0) || at + padding.to_u64() > d.len() { fail .Malformed }
+    let end = d.len() - padding.to_u64()
+    let csrc = [std.bytes.load_u32_be(d, 12 + i * 4) for i in 0..count]
+    let profile = 0u16
+    let extensions: Vec<Extension> = []
+    if (d[0] & 16) != 0 {
+        if at + 4 > end { fail .Malformed }
+        profile = std.bytes.load_u16_be(d, at)
+        let n = std.bytes.load_u16_be(d, at + 2).to_u64() * 4
+        at += 4
+        if n > end - at { fail .Malformed }
+        extensions = read_extensions(d[at..at+n], profile)?
+        at += n
+    }
+    Packet { payload_type: d[1] & 127, marker: d[1] >= 128, seq: std.bytes.load_u16_be(d, 2),
+        timestamp: std.bytes.load_u32_be(d, 4), ssrc: std.bytes.load_u32_be(d, 8),
+        csrc, profile, extensions, payload: d[at..end].to_vec(), padding }
+}
+
+pub fn Packet.serialize(p: Packet) -> Vec<u8> fails { Error } {
+    if p.payload_type > 127 || p.csrc.len() > 15 || p.extensions.len() > 256 || p.payload.len() > 65523 { fail .Limit }
+    let b = 128u8 | p.csrc.len().to_u8()
+    if p.padding > 0 { b |= 32 }
+    if p.profile != 0 { b |= 16 } else if !p.extensions.is_empty() { fail .Malformed }
+    let d: Vec<u8> = [b, p.payload_type | (if p.marker { 128u8 } else { 0u8 })]
+    d.push_u16_be(p.seq)
+    d.push_u32_be(p.timestamp)
+    d.push_u32_be(p.ssrc)
+    for id in p.csrc { d.push_u32_be(id) }
+    if p.profile != 0 {
+        let short = one_byte(p.profile)?
+        let at = d.len()
+        d.push_u16_be(p.profile)
+        d.push_u16_be(0)
+        for e in p.extensions {
+            let n = e.data.len()
+            if e.id == 0 || n > 255 || (short && (e.id > 14 || n == 0 || n > 16)) { fail .Malformed }
+            if short { d.push((e.id << 4) | (n - 1).to_u8()) }
+            else { d.push(e.id); d.push(n.to_u8()) }
+            d.push_bytes(e.data)
+        }
+        while d.len() % 4 != 0 { d.push(0) }
+        d.put_u16_be(at + 2, ((d.len() - at - 4) / 4).to_u16())
+    }
+    if d.len() + p.payload.len() + p.padding.to_u64() > 65535 { fail .Limit }
+    d.push_bytes(p.payload)
+    if p.padding > 0 {
+        for _ in 1..p.padding.to_u64() { d.push(0) }
+        d.push(p.padding)
+    }
+    d
+}
+
+/// One per SSRC. Estimate before authentication; commit only verified packets.
+@derive(Copy) pub struct SeqTracker { priv top: u64 = 0, priv mask: u64 = 0 }
+pub fn SeqTracker.new() -> SeqTracker { SeqTracker {} }
+pub fn SeqTracker.roc(t: SeqTracker) -> u32 { (t.top >> 16).to_u32() }
+
+pub fn SeqTracker.estimate(t: SeqTracker, seq: u16) -> u64 fails { Error } {
+    if t.mask == 0 { return seq.to_u64() }
+    let index = (t.top & 0xffffffff0000) | seq.to_u64()
+    if index + 32768 < t.top { index += 65536 }
+    else if index > t.top + 32768 {
+        if index < 65536 { fail .Replay }
+        index -= 65536
+    }
+    if index > 0xffffffffffff { fail .Exhausted }
+    if index <= t.top && (t.top - index >= 64 || (t.mask & (1u64 << (t.top - index))) != 0) { fail .Replay }
+    index
+}
+
+pub fn SeqTracker.accept(mut t: SeqTracker, seq: u16) -> u64 fails { Error } {
+    let index = t.estimate(seq)?
+    if index > t.top {
+        let gap = index - t.top
+        t.mask = if gap >= 64 { 0 } else { t.mask << gap }
+        t.top = index
+    }
+    t.mask |= 1u64 << (t.top - index)
+    index
+}
+
+test "RFC 7983 and 5761 boundaries, extension layouts and padding" {
+    assert classify_datagram([3]) == .Stun && classify_datagram([4]) == .Unknown
+    assert classify_datagram([20]) == .Dtls && classify_datagram([63]) == .Dtls
+    assert classify_datagram([128, 192]) == .Rtcp && classify_datagram([191, 223]) == .Rtcp
+    assert classify_datagram([128, 224]) == .Rtp && classify_datagram([128, 64]) == .Rtp
+    for profile in [0xbedeu16, 0x100fu16] {
+        let p = Packet { payload_type: 96, marker: true, seq: 65535, timestamp: 314, ssrc: 72,
+            csrc: [55, 56], profile, extensions: [Extension { id: 3, data: [42, 99] }], payload: [17], padding: 6 }
+        assert parse_rtp(p.serialize()?)? == p
+    }
+    let t = SeqTracker.new()
+    assert t.accept(65534)? == 65534 && t.accept(0)? == 65536 && t.roc() == 1
+    assert t.accept(65535)? == 65535 && (try t.accept(0)).is_err()
+    assert t.accept(64)? == 65600 && (try t.accept(65534)).is_err()
+}
+
+test "fuzz RTP parser" (seed: u64, mut t: std.Tape) {
+    let d = [t.pick(256).to_u8() for _ in 0..t.pick(128)]
+    if d.len() >= 12 && seed % 2 == 0 { d[0] = 128 | (d[0] & 63) }
+    assert match (try parse_rtp(d)) { .Ok(p) => parse_rtp(p.serialize()?)? == p, .Err(_) => true }
+}
+
+test "RTP fixed wire header, CSRC and extension overruns, bad padding and ROC exhaustion" {
+    let wire = std.enc.hex_decode_vec("80e0ffff12345678deadbeef65aa")?
+    let p = parse_rtp(wire)?
+    assert p.marker && p.payload_type == 96 && p.seq == 65535 && p.timestamp == 0x12345678
+    assert p.ssrc == 0xdeadbeef && p.payload == [101, 170] && p.serialize()? == wire
+    for i in 0u64..12 { assert (try parse_rtp(wire[..i])).is_err() }
+    wire[0] = 143
+    assert (try parse_rtp(wire)).is_err()
+    wire[0] = 160
+    assert (try parse_rtp(wire)).is_err()
+    wire[13] = 0
+    assert (try parse_rtp(wire)).is_err()
+    let ext = std.enc.hex_decode_vec("9060000100000001000000021000000105ff0000")?
+    assert (try parse_rtp(ext)).is_err()
+    let t = SeqTracker { top: 0xffffffffffff, mask: 1 }
+    assert (try t.accept(0)) is .Err(.Exhausted)
+    assert t.roc() == 0xffffffff && t.accept(65472)? == 0xffffffffffc0
+    assert (try t.accept(65471)) is .Err(.Replay)
+}

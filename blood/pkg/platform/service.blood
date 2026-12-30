@@ -1,0 +1,242 @@
+namespace platform
+
+@derive(std.Eq)
+pub enum Provider { Twitch, YouTube, Kick, X, Custom(str) }
+@derive(std.Eq, Copy)
+pub enum Protocol { Rtmp, Rtmps, Srt, Whip }
+
+pub fn Provider.site(p: Provider) -> chat.Site {
+    match p { .Twitch => .Twitch, .YouTube => .YouTube, .Kick => .Kick, .X => .X, .Custom(s) => .Custom(s.clone()) }
+}
+
+/// Server URL only. Stream keys are retrieved separately and never embedded here.
+pub struct IngestEndpoint {
+    pub id: str, pub name: str, pub r#region: str, pub url: str, pub protocol: Protocol,
+    pub rtt_ms: Option<u32> = .None, pub priority: u32 = 0, pub recommended: bool = false,
+}
+
+/// Measured before unknown, then lower RTT, recommended, lower priority number.
+/// Keep the order stable within each transport preference.
+pub fn rank_ingests(endpoints: [IngestEndpoint]) -> Vec<IngestEndpoint> {
+    let out = endpoints.to_vec()
+    out.sort_by { a, b =>
+        a.rtt_ms.is_none().cmp(b.rtt_ms.is_none()).then(a.rtt_ms.cmp(b.rtt_ms))
+            .then(b.recommended.cmp(a.recommended)).then(a.priority.cmp(b.priority))
+            .then((a.protocol == .Rtmp).cmp(b.protocol == .Rtmp))
+    }
+    out
+}
+
+pub struct Account { pub provider: Provider, pub id: str, pub login: str, pub display_name: str }
+pub struct StreamInfo {
+    pub title: str = "", pub category_id: str = "", pub category_name: str = "",
+    pub tags: Vec<str> = [], pub language: str = "", pub scheduled_at_sec: Option<u64> = .None,
+    pub is_live: bool = false, pub viewer_count: u64 = 0,
+}
+@derive(Copy)
+pub struct StreamHealth { pub is_live: bool, pub bitrate_kbps: u32, pub dropped_frames: u64, pub rtt_ms: Option<u32> }
+pub struct Marker { pub id: str, pub description: str, pub position_sec: u64 }
+@derive(Copy)
+pub struct Capabilities {
+    pub supports_chat: bool = false, pub supports_events: bool = false, pub supports_markers: bool = false,
+    pub supports_vod_track: bool = false, pub supports_hevc: bool = false, pub supports_av1: bool = false,
+    pub supports_multitrack: bool = false, pub max_bitrate_kbps: u32 = 0,
+}
+
+/// Initial hints only; live layers can override these for individual account grants.
+pub fn default_capabilities(p: Provider) -> Capabilities {
+    match p {
+        .Twitch => Capabilities { supports_chat: true, supports_events: true, supports_markers: true,
+            supports_vod_track: true, supports_multitrack: true, max_bitrate_kbps: 6000 },
+        .YouTube => Capabilities { supports_chat: true, supports_events: true, supports_hevc: true,
+            supports_av1: true, max_bitrate_kbps: 51000 },
+        .Kick => Capabilities { supports_chat: true, supports_events: true, max_bitrate_kbps: 8000 },
+        .X => Capabilities { supports_chat: true, max_bitrate_kbps: 9000 },
+        .Custom(_) => Capabilities {},
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct Session.Issuer { priv id: u64 }
+pub fn Session.Issuer.next() -> Session.Issuer {
+    let id = std.sync.next_unique_id()
+    Session.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+pub fn Session.Issuer.id(issuer: Session.Issuer) -> u64 { issuer.id }
+pub linear struct Session { priv issuer: u64, priv slot: u32, priv gen: u32 }
+pub fn Session.mint(issuer: Session.Issuer, slot: u32, gen: u32) -> Session {
+    Session { issuer: issuer.id, slot, gen }
+}
+pub fn Session.parts(s: Session, issuer: Session.Issuer) -> Option<(u32, u32)> {
+    if s.issuer != 0 && s.issuer == issuer.id { .Some((s.slot, s.gen)) } else { .None }
+}
+pub fn Session.into_parts(move s: Session, issuer: Session.Issuer) -> Result<(u32, u32), Session> {
+    if s.parts(issuer) is .Some(p) { s.abandon(); .Ok(p) } else { .Err(move s) }
+}
+pub fn Session.abandon(move s: Session) { let Session { .. } = move s }
+
+pub service Platform {
+    fn capabilities(provider: Provider) -> Capabilities fails { Error }
+    fn connect(provider: Provider, account_id: str) -> Session fails { Error }
+    fn account(s: Session) -> Account fails { Error }
+    fn ingests(s: Session) -> Vec<IngestEndpoint> fails { Error }
+    fn stream_key(s: Session) -> secrets.Secret fails { Error }
+    fn get_stream_info(s: Session) -> StreamInfo fails { Error }
+    fn set_stream_info(s: Session, info: StreamInfo) fails { Error }
+    fn health(s: Session) -> StreamHealth fails { Error }
+    fn create_marker(s: Session, description: str) -> Marker fails { Error }
+    fn close(move s: Session)
+}
+
+pub layer Platform.Disabled: Platform {
+    fn capabilities(_provider: Provider) -> Capabilities fails { Error } { fail .Disabled }
+    fn connect(_provider: Provider, _account_id: str) -> Session fails { Error } { fail .Disabled }
+    fn account(_s: Session) -> Account fails { Error } { fail .Disabled }
+    fn ingests(_s: Session) -> Vec<IngestEndpoint> fails { Error } { fail .Disabled }
+    fn stream_key(_s: Session) -> secrets.Secret fails { Error } { fail .Disabled }
+    fn get_stream_info(_s: Session) -> StreamInfo fails { Error } { fail .Disabled }
+    fn set_stream_info(_s: Session, _info: StreamInfo) fails { Error } { fail .Disabled }
+    fn health(_s: Session) -> StreamHealth fails { Error } { fail .Disabled }
+    fn create_marker(_s: Session, _description: str) -> Marker fails { Error } { fail .Disabled }
+    fn close(move s: Session) { s.abandon() }
+}
+
+priv struct Profile {
+    priv account: Account, priv info: StreamInfo, priv active: u32, priv gen: u32, priv markers: u64,
+}
+
+priv fn connect_profile(mut rows: Vec<Profile>, p: Provider, id: str) -> (u32, u32) fails { Error } {
+    if id.is_empty() || chat.sanitize(id, 200) != id { fail .InvalidAccount }
+    if p is .Custom(n) && (n.is_empty() || chat.sanitize(n, 50) != n) { fail .InvalidConfig }
+    let free = rows.len()
+    for i in 0..rows.len() {
+        if rows[i].account.provider == p && rows[i].account.id == id {
+            if rows[i].active == std.u32.MAX { fail .Overflow }
+            rows[i].active = rows[i].active + 1
+            return (i.to_u32(), rows[i].gen)
+        }
+        if rows[i].active == 0 && rows[i].gen < std.u32.MAX { free = i }
+    }
+    let slot = if rows.len() < 64 { rows.len() } else { free }
+    if slot >= 64 { fail .Unavailable }
+    let gen = if slot < rows.len() { rows[slot].gen + 1 } else { 1u32 }
+    let account = Account { provider: p.clone(), id: id.clone(), login: id.clone(), display_name: chat.sanitize(id, 50) }
+    let row = Profile { account, info: StreamInfo {}, active: 1, gen, markers: 0 }
+    if slot == rows.len() { rows.push(row) } else { rows[slot] = row }
+    (slot.to_u32(), gen)
+}
+
+priv fn index(rows: [Profile], parts: Option<(u32, u32)>) -> u64 fails { Error } {
+    let .Some((slot, gen)) = parts else { fail .InvalidSession }
+    let i = slot.to_u64()
+    if i >= rows.len() || rows[i].gen != gen || rows[i].active == 0 { fail .InvalidSession }
+    i
+}
+
+priv fn update_info(mut row: Profile, info: StreamInfo) fails { Error } {
+    if info.tags.len() > 64 || info.title != chat.sanitize(info.title, 1000)
+        || info.category_id != chat.sanitize(info.category_id, 200)
+        || info.category_name != chat.sanitize(info.category_name, 200)
+        || info.language != chat.sanitize(info.language, 50) { fail .InvalidConfig }
+    for tag in info.tags { if tag != chat.sanitize(tag, 100) { fail .InvalidConfig } }
+    row.info = info.clone()
+}
+
+/// Sessions for the same provider/account share changes within one layer.
+pub layer Platform.Sim: Platform {
+    let issuer: Session.Issuer = Session.Issuer.next()
+    let store: Shared<Mutex<Vec<Profile>>> = Shared.new_mutex<Vec<Profile>>([])
+    fn capabilities(provider: Provider) -> Capabilities { default_capabilities(provider) }
+    fn connect(provider: Provider, account_id: str) -> Session fails { Error } {
+        let (slot, gen) = store.with_mutex { mut rows => connect_profile(mut rows, provider, account_id)? }
+        Session.mint(issuer, slot, gen)
+    }
+    fn account(s: Session) -> Account fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut rows => rows[index(rows, parts)?].account.clone() }
+    }
+    fn ingests(s: Session) -> Vec<IngestEndpoint> fails { Error } {
+        let parts = s.parts(issuer)
+        let _ = store.with_mutex { mut rows => index(rows, parts)? }
+        [IngestEndpoint { id: "sim", name: "Simulation", r#region: "auto", url: "rtmps://example.invalid/live",
+                          protocol: .Rtmps, recommended: true }]
+    }
+    fn stream_key(s: Session) -> secrets.Secret fails { Error } {
+        let parts = s.parts(issuer)
+        let _ = store.with_mutex { mut rows => index(rows, parts)? }
+        secrets.Secret.new("simulation")
+    }
+    fn get_stream_info(s: Session) -> StreamInfo fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut rows => rows[index(rows, parts)?].info.clone() }
+    }
+    fn set_stream_info(s: Session, info: StreamInfo) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut rows =>
+            let i = index(rows, parts)?
+            update_info(mut rows[i], info)?
+        }
+    }
+    fn health(s: Session) -> StreamHealth fails { Error } {
+        let parts = s.parts(issuer)
+        let live = store.with_mutex { mut rows => rows[index(rows, parts)?].info.is_live }
+        StreamHealth { is_live: live, bitrate_kbps: if live { 4000 } else { 0 }, dropped_frames: 0, rtt_ms: .None }
+    }
+    fn create_marker(s: Session, description: str) -> Marker fails { Error } {
+        let parts = s.parts(issuer)
+        let serial = store.with_mutex { mut rows =>
+            let i = index(rows, parts)?
+            if !default_capabilities(rows[i].account.provider).supports_markers { fail Error.Unsupported }
+            if rows[i].markers == std.u64.MAX { fail Error.Overflow }
+            rows[i].markers = rows[i].markers + 1
+            rows[i].markers
+        }
+        Marker { id: "marker-$serial", description: chat.sanitize(description, 200), position_sec: 0 }
+    }
+    fn close(move s: Session) {
+        match s.into_parts(issuer) {
+            .Ok(p) => store.with_mutex { mut rows =>
+                if (try index(rows, .Some(p))) is .Ok(i) { rows[i].active = rows[i].active - 1 }
+            },
+            .Err(other) => other.abandon(),
+        }
+    }
+}
+
+test "rank measured RTT, recommendation, priority and secure transport" {
+    let e = IngestEndpoint { id: "a", name: "Test", r#region: "test", url: "", protocol: .Rtmp, recommended: true }
+    let measured = IngestEndpoint { id: "b", rtt_ms: .Some(30), priority: 2, ..e.clone() }
+    let ranked = rank_ingests([e, measured.clone(), IngestEndpoint { id: "c", protocol: .Rtmps, ..measured.clone() },
+        IngestEndpoint { id: "d", recommended: false, rtt_ms: .Some(4), ..measured.clone() },
+        IngestEndpoint { id: "e", priority: 1, ..measured.clone() },
+        IngestEndpoint { id: "f", recommended: false, priority: 0, ..measured }])
+    assert [v.id.clone() for v in ranked] == ["d", "e", "c", "b", "f", "a"]
+}
+
+test "account sync, credentials, markers, disabled and foreign issuers" {
+    provide { Platform.Sim } {
+        let s = Platform.connect(.Twitch, "demo")?
+        defer Platform.close(move s)
+        let other = Platform.connect(.Twitch, "demo")?
+        defer Platform.close(move other)
+        Platform.set_stream_info(s, StreamInfo { title: "show", is_live: true })?
+        assert Platform.get_stream_info(other)?.title == "show" && Platform.health(other)?.is_live
+        assert Platform.account(s)?.provider.site() == .Twitch && Platform.capabilities(.YouTube)?.supports_av1
+        assert Platform.create_marker(s, "opening")?.id == "marker-1"
+        assert Platform.ingests(s)?[0].protocol == .Rtmps
+        let key = Platform.stream_key(s)?
+        assert "$key" == "[redacted]"
+        key.wipe()
+        let foreign = Session.mint(Session.Issuer.next(), 0, 1)
+        let result = try Platform.stream_key(foreign)
+        Platform.close(move foreign)
+        assert result is .Err(.InvalidSession) && Platform.get_stream_info(s)?.title == "show"
+    }
+    provide { Platform.Disabled } {
+        assert (try Platform.capabilities(.Twitch)) is .Err(.Disabled)
+        let s = Session.mint(Session.Issuer.next(), 0, 1)
+        let result = try Platform.account(s)
+        Platform.close(move s)
+        assert result is .Err(.Disabled)
+    }
+}

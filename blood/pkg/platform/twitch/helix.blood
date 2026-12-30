@@ -1,0 +1,467 @@
+namespace platform.twitch
+
+pub const AUTHORIZE_URL: str = "https://id.twitch.tv/oauth2/authorize"
+pub const TOKEN_URL: str = "https://id.twitch.tv/oauth2/token"
+pub const DEVICE_URL: str = "https://id.twitch.tv/oauth2/device"
+pub const VALIDATE_URL: str = "https://id.twitch.tv/oauth2/validate"
+pub const REVOKE_URL: str = "https://id.twitch.tv/oauth2/revoke"
+pub const CHAT_READ: str = "user:read:chat"
+pub const CHAT_WRITE: str = "user:write:chat"
+pub const MANAGE_BROADCAST: str = "channel:manage:broadcast"
+pub const READ_STREAM_KEY: str = "channel:read:stream_key"
+pub const READ_USER: str = "user:read:email"
+pub const READ_FOLLOWERS: str = "moderator:read:followers"
+pub const READ_SUBSCRIPTIONS: str = "channel:read:subscriptions"
+pub const READ_POLLS: str = "channel:read:polls"
+pub const READ_REDEMPTIONS: str = "channel:read:redemptions"
+
+/// Request only the grants for the chosen operations. Basic account lookup needs no email grant.
+pub fn oauth_config(client_id: str, redirect_uri: str, scopes: [str]) -> platform.OAuthConfig {
+    platform.OAuthConfig { authorize_url: AUTHORIZE_URL.clone(), client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(), scopes: scopes.to_vec() }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidRequest, InvalidResponse, TooLarge, Unauthorized, Forbidden, RateLimited, Http(u16), MessageDropped }
+pub struct Auth { pub client_id: str, pub token: secrets.Secret }
+/// Send Client-Id when nonempty, Authorization: Bearer when present, and nonempty bodies as JSON.
+/// The transport owns and wipes the request's token copy, including on failure.
+pub struct HttpRequest {
+    pub method: str, pub url: str, pub client_id: str = "", pub bearer: Option<secrets.Secret> = .None, pub body: str = "",
+}
+pub fn HttpRequest.wipe(mut req: HttpRequest) {
+    if req.bearer.take() is .Some(token) { token.wipe() }
+}
+
+@derive(Copy)
+pub struct RateLimit { pub remaining: Option<u64> = .None, pub reset_sec: Option<u64> = .None }
+pub struct TokenInfo { pub user_id: str, pub login: str, pub client_id: str, pub scopes: Vec<str>, pub expires_in_sec: u64 }
+pub struct EventSubSession { pub session_id: str, pub user_id: str }
+pub struct Category { pub id: str, pub name: str, pub box_art_url: str }
+pub struct LiveStream { pub info: platform.StreamInfo, pub started_at: str }
+
+/// Inspect headers even on 429. Reset is an absolute Unix time in seconds.
+pub fn parse_rate_limit(headers: [(str, str)]) -> RateLimit fails { Error } {
+    if headers.len() > 256 { fail .TooLarge }
+    let limit = RateLimit {}
+    for (key, value) in headers {
+        if key.len() > 256 { fail .TooLarge }
+        let remaining = key.eq_ignore_ascii_case("Ratelimit-Remaining")
+        if !remaining && !key.eq_ignore_ascii_case("Ratelimit-Reset") { continue }
+        if value.len() > 64 { fail .InvalidResponse }
+        let v = value.trim()
+        for i in 0..v.len() { if !std.text.is_ascii_digit(v.byte(i)) { fail .InvalidResponse } }
+        let n = std.num.parse_u64(v) ?? fail .InvalidResponse
+        if remaining {
+            if limit.remaining.is_some() { fail .InvalidResponse }
+            limit.remaining = .Some(n)
+        } else {
+            if limit.reset_sec.is_some() { fail .InvalidResponse }
+            limit.reset_sec = .Some(n)
+        }
+    }
+    limit
+}
+
+priv fn visible(bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 16384 { return false }
+    for b in bytes { if b < 33 || b > 126 { return false } }
+    true
+}
+priv fn numeric(id: str) fails { Error } {
+    if id.is_empty() || id.len() > 32 { fail .InvalidRequest }
+    for i in 0..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { fail .InvalidRequest } }
+}
+priv fn check_text(s: str, max: u64) fails { Error } {
+    if s.is_empty() || s.len() > max * 4 || chat.sanitize(s, max) != s { fail .InvalidRequest }
+}
+priv fn request(auth: Auth, method: str, path: str, body: str) -> HttpRequest fails { Error } {
+    if !visible(auth.token.expose()) || !visible(auth.client_id) || auth.client_id.len() > 256 { fail .InvalidRequest }
+    HttpRequest { method: method.clone(), url: "https://api.twitch.tv/helix/$path", client_id: auth.client_id.clone(),
+        bearer: .Some(secrets.Secret.new(auth.token.expose())), body: body.clone() }
+}
+priv fn status_ok(status: u16, expected: u16) fails { Error } {
+    if status == 401 { fail .Unauthorized }
+    if status == 403 { fail .Forbidden }
+    if status == 429 { fail .RateLimited }
+    if status != expected { fail .Http(status) }
+}
+priv fn response(status: u16, bytes: [u8], expected: u16) -> std.json.Doc fails { Error } {
+    status_ok(status, expected)?
+    if bytes.len() > 1048576 { fail .TooLarge }
+    let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 16, surrogates: .Reject }) ?? fail .InvalidResponse
+    if !d.root().is_object() || d.root().get("error").is_some() { fail .InvalidResponse }
+    d
+}
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { Error } {
+    n.get(key) ?? fail .InvalidResponse
+}
+priv fn string(n: std.json.DocNode, key: str) -> str fails { Error } {
+    let v = field(n, key)?
+    if v.len() > 4096 { fail .TooLarge }
+    v.as_str() ?? fail .InvalidResponse
+}
+priv fn required(n: std.json.DocNode, key: str) -> str fails { Error } {
+    let s = string(n, key)?
+    if s.is_empty() { fail .InvalidResponse }
+    s
+}
+priv fn number(n: std.json.DocNode, key: str) -> u64 fails { Error } {
+    field(n, key)?.as_u64() ?? fail .InvalidResponse
+}
+priv fn array(n: std.json.DocNode, key: str, max: u64) -> std.json.DocNode from { n } fails { Error } {
+    let a = field(n, key)?
+    if !a.is_array() { fail .InvalidResponse }
+    if a.len() > max { fail .TooLarge }
+    a
+}
+priv fn one(a: std.json.DocNode) -> std.json.DocNode from { a } fails { Error } {
+    let it = a.elems()
+    it.next(a) ?? fail .InvalidResponse
+}
+priv fn strings(n: std.json.DocNode, key: str, max: u64, width: u64) -> Vec<str> fails { Error } {
+    let a = array(n, key, max)?
+    let out: Vec<str> = []
+    let it = a.elems()
+    while it.next(a) is .Some(v) {
+        let s = v.as_str() ?? fail .InvalidResponse
+        if s.is_empty() || chat.sanitize(s, width) != s { fail .InvalidResponse }
+        out.push(s)
+    }
+    out
+}
+
+pub fn validate_token(token: secrets.Secret) -> HttpRequest fails { Error } {
+    if !visible(token.expose()) { fail .InvalidRequest }
+    HttpRequest { method: "GET", url: VALIDATE_URL.clone(), bearer: .Some(secrets.Secret.new(token.expose())) }
+}
+pub fn parse_validate_token(status: u16, bytes: [u8]) -> TokenInfo fails { Error } {
+    let d = response(status, bytes, 200)?
+    let n = d.root()
+    TokenInfo { user_id: required(n, "user_id")?, login: required(n, "login")?, client_id: required(n, "client_id")?,
+        scopes: strings(n, "scopes", 128, 256)?, expires_in_sec: number(n, "expires_in")? }
+}
+
+pub fn get_users(auth: Auth) -> HttpRequest fails { Error } { request(auth, "GET", "users", "")? }
+pub fn parse_users(status: u16, bytes: [u8]) -> platform.Account fails { Error } {
+    let d = response(status, bytes, 200)?
+    let n = one(array(d.root(), "data", 1)?)?
+    platform.Account { provider: .Twitch, id: required(n, "id")?, login: required(n, "login")?,
+        display_name: chat.sanitize(required(n, "display_name")?, 100) }
+}
+
+pub fn get_ingests() -> HttpRequest { HttpRequest { method: "GET", url: "https://ingest.twitch.tv/ingests" } }
+priv fn endpoint(n: std.json.DocNode, key: str, id: str, recommended: bool, priority: u32) -> platform.IngestEndpoint fails { Error } {
+    let template = required(n, key)?
+    let url = template.strip_suffix("/{stream_key}") ?? fail .InvalidResponse
+    let u = std.url.parse_view(url) ?? fail .InvalidResponse
+    if u.host.is_empty() || url.contains("@") || url.contains("{") || url.contains("}") || u.port == .Some(0)
+        || u.path != "/app" || u.query.is_some() || u.fragment.is_some() { fail .InvalidResponse }
+    let protocol: platform.Protocol = match u.scheme { "rtmp" => .Rtmp, "rtmps" => .Rtmps, _ => fail .InvalidResponse }
+    if key == "url_template_secure" && protocol != .Rtmps { fail .InvalidResponse }
+    let area = if n.get("region").is_some() { string(n, "region")? } else { "" }
+    platform.IngestEndpoint { id: id.clone(), name: chat.sanitize(required(n, "name")?, 200), r#region: chat.sanitize(area, 100),
+        url, protocol, recommended, priority }
+}
+
+pub fn parse_ingests(status: u16, bytes: [u8]) -> Vec<platform.IngestEndpoint> fails { Error } {
+    let d = response(status, bytes, 200)?
+    let a = array(d.root(), "ingests", 1024)?
+    let out: Vec<platform.IngestEndpoint> = []
+    let it = a.elems()
+    while it.next(a) is .Some(n) {
+        let availability = field(n, "availability")?.as_f64() ?? fail .InvalidResponse
+        if availability < 0.0 || availability > 1.0 { fail .InvalidResponse }
+        if availability == 0.0 { continue }
+        let raw = field(n, "_id")?
+        let id = if raw.as_u64() is .Some(v) { "$v" } else { required(n, "_id")? }
+        let recommended = field(n, "default")?.as_bool() ?? fail .InvalidResponse
+        let p = number(n, "priority")?
+        if p > std.u32.MAX.to_u64() { fail .InvalidResponse }
+        if n.get("url_template_secure") is .Some(v) && !v.is_null() {
+            out.push(endpoint(n, "url_template_secure", "$id-secure", recommended, p.to_u32())?)
+        }
+        out.push(endpoint(n, "url_template", id, recommended, p.to_u32())?)
+    }
+    out
+}
+
+pub fn get_stream_key(auth: Auth, broadcaster_id: str) -> HttpRequest fails { Error } {
+    numeric(broadcaster_id)?
+    request(auth, "GET", "streams/key?broadcaster_id=$broadcaster_id", "")?
+}
+pub fn parse_stream_key(status: u16, bytes: [u8]) -> secrets.Secret fails { Error } {
+    let d = response(status, bytes, 200)?
+    let v = field(one(array(d.root(), "data", 1)?)?, "stream_key")?
+    let key = v.as_str_bytes() ?? fail .InvalidResponse
+    if !visible(key) { fail .InvalidResponse }
+    secrets.Secret.new(key)
+}
+
+pub fn get_channel_info(auth: Auth, broadcaster_id: str) -> HttpRequest fails { Error } {
+    numeric(broadcaster_id)?
+    request(auth, "GET", "channels?broadcaster_id=$broadcaster_id", "")?
+}
+priv fn info(n: std.json.DocNode, language_key: str) -> platform.StreamInfo fails { Error } {
+    let tags = if n.get("tags").is_some() { strings(n, "tags", 10, 25)? } else { [] }
+    platform.StreamInfo { title: chat.sanitize(string(n, "title")?, 140), category_id: string(n, "game_id")?,
+        category_name: chat.sanitize(string(n, "game_name")?, 200), language: string(n, language_key)?, tags }
+}
+pub fn parse_channel_info(status: u16, bytes: [u8]) -> platform.StreamInfo fails { Error } {
+    let d = response(status, bytes, 200)?
+    info(one(array(d.root(), "data", 1)?)?, "broadcaster_language")?
+}
+
+/// Set all four editable fields. An empty game id or tag list clears that field.
+pub fn update_channel_info(auth: Auth, broadcaster_id: str, value: platform.StreamInfo) -> HttpRequest fails { Error } {
+    numeric(broadcaster_id)?
+    check_text(value.title, 140)?
+    if !value.category_id.is_empty() { numeric(value.category_id)? }
+    let lang = value.language
+    if lang != "other" && (lang.len() != 2 || !std.text.is_ascii_alpha(lang.byte(0)) || !std.text.is_ascii_alpha(lang.byte(1))) {
+        fail .InvalidRequest
+    }
+    if value.tags.len() > 10 { fail .InvalidRequest }
+    for tag in value.tags {
+        check_text(tag, 25)?
+        if tag.contains(" ") { fail .InvalidRequest }
+    }
+    let body = "{\"title\":${std.json.encode(value.title)},\"game_id\":${std.json.encode(value.category_id)},"
+    body.push("\"broadcaster_language\":${std.json.encode(lang)},\"tags\":${std.json.encode(value.tags)}}")
+    request(auth, "PATCH", "channels?broadcaster_id=$broadcaster_id", body)?
+}
+pub fn parse_update_channel_info(status: u16, bytes: [u8]) fails { Error } {
+    status_ok(status, 204)?
+    if !bytes.is_empty() { fail .InvalidResponse }
+}
+
+pub fn search_categories(auth: Auth, query: str) -> HttpRequest fails { Error } {
+    check_text(query, 100)?
+    let path = "search/categories?query="
+    std.url.encode_component(mut path, query)
+    request(auth, "GET", path, "")?
+}
+pub fn parse_categories(status: u16, bytes: [u8]) -> Vec<Category> fails { Error } {
+    let d = response(status, bytes, 200)?
+    let a = array(d.root(), "data", 100)?
+    let out: Vec<Category> = []
+    let it = a.elems()
+    while it.next(a) is .Some(n) {
+        out.push(Category { id: required(n, "id")?, name: chat.sanitize(required(n, "name")?, 200),
+            box_art_url: string(n, "box_art_url")? })
+    }
+    out
+}
+
+pub fn get_streams(auth: Auth, user_id: str) -> HttpRequest fails { Error } {
+    numeric(user_id)?
+    request(auth, "GET", "streams?user_id=$user_id", "")?
+}
+/// Preserve the actual start separately from StreamInfo.scheduled_at_sec.
+pub fn parse_live_stream(status: u16, bytes: [u8]) -> Option<LiveStream> fails { Error } {
+    let d = response(status, bytes, 200)?
+    let a = array(d.root(), "data", 1)?
+    let it = a.elems()
+    let .Some(n) = it.next(a) else { return .None }
+    let value = info(n, "language")?
+    value.is_live = string(n, "type")? == "live"
+    value.viewer_count = number(n, "viewer_count")?
+    let started_at = required(n, "started_at")?
+    let _ = std.time.parse_rfc3339(started_at) ?? fail .InvalidResponse
+    .Some(LiveStream { info: value, started_at })
+}
+pub fn parse_streams(status: u16, bytes: [u8]) -> Option<platform.StreamInfo> fails { Error } {
+    let .Some(live) = parse_live_stream(status, bytes)? else { return .None }
+    .Some(live.info)
+}
+
+pub fn create_marker(auth: Auth, user_id: str, description: str) -> HttpRequest fails { Error } {
+    numeric(user_id)?
+    if !description.is_empty() { check_text(description, 140)? }
+    let body = "{\"user_id\":\"$user_id\",\"description\":${std.json.encode(description)}}"
+    request(auth, "POST", "streams/markers", body)?
+}
+pub fn parse_marker(status: u16, bytes: [u8]) -> platform.Marker fails { Error } {
+    let d = response(status, bytes, 200)?
+    let n = one(array(d.root(), "data", 1)?)?
+    platform.Marker { id: required(n, "id")?, description: chat.sanitize(string(n, "description")?, 140),
+        position_sec: number(n, "position_seconds")? }
+}
+
+/// Use the session id from EventSub welcome and the authenticated reader/moderator's user id.
+pub fn create_eventsub_subscription(auth: Auth, kind: str, broadcaster_id: str, session: EventSubSession) -> HttpRequest fails { Error } {
+    let user_id = session.user_id
+    let session_id = session.session_id
+    numeric(broadcaster_id)?
+    check_text(session_id, 256)?
+    let condition = "\"broadcaster_user_id\":\"$broadcaster_id\""
+    let version = "1"
+    match kind {
+        "channel.chat.message" | "channel.chat.message_delete" | "channel.chat.clear" | "channel.chat.clear_user_messages" => {
+            numeric(user_id)?
+            condition.push(",\"user_id\":\"$user_id\"")
+        },
+        "channel.follow" => {
+            numeric(user_id)?
+            version = "2"
+            condition.push(",\"moderator_user_id\":\"$user_id\"")
+        },
+        "channel.raid" => { condition = "\"to_broadcaster_user_id\":\"$broadcaster_id\"" },
+        "channel.subscribe" | "channel.poll.begin" | "channel.poll.progress" | "channel.poll.end"
+        | "channel.channel_points_custom_reward_redemption.add" => {},
+        _ => fail .InvalidRequest,
+    }
+    let body = "{\"type\":\"$kind\",\"version\":\"$version\",\"condition\":{$condition},"
+    body.push("\"transport\":{\"method\":\"websocket\",\"session_id\":${std.json.encode(session_id)}}}")
+    request(auth, "POST", "eventsub/subscriptions", body)?
+}
+pub fn parse_eventsub_subscription(status: u16, bytes: [u8]) -> str fails { Error } {
+    let d = response(status, bytes, 202)?
+    let n = one(array(d.root(), "data", 1)?)?
+    let transport = field(n, "transport")?
+    if string(n, "status")? != "enabled" || string(transport, "method")? != "websocket" { fail .InvalidResponse }
+    let _ = required(transport, "session_id")?
+    required(n, "id")?
+}
+
+pub fn send_chat_message(auth: Auth, broadcaster_id: str, sender_id: str, message: str,
+                         reply_parent_message_id: Option<str>) -> HttpRequest fails { Error } {
+    numeric(broadcaster_id)?
+    numeric(sender_id)?
+    check_text(message, 500)?
+    let body = "{\"broadcaster_id\":\"$broadcaster_id\",\"sender_id\":\"$sender_id\",\"message\":${std.json.encode(message)}"
+    if reply_parent_message_id is .Some(parent) {
+        check_text(parent, 200)?
+        body.push(",\"reply_parent_message_id\":${std.json.encode(parent)}")
+    }
+    body.push("}")
+    request(auth, "POST", "chat/messages", body)?
+}
+pub fn parse_chat_message(status: u16, bytes: [u8]) -> str fails { Error } {
+    let d = response(status, bytes, 200)?
+    let n = one(array(d.root(), "data", 1)?)?
+    let sent = field(n, "is_sent")?.as_bool() ?? fail .InvalidResponse
+    if !sent { fail .MessageDropped }
+    required(n, "message_id")?
+}
+
+priv fn mock_auth() -> Auth { Auth { client_id: "app", token: secrets.Secret.new("private-bearer") } }
+
+priv fn ingest_page() -> str {
+    let s = r#"{"ingests":[{"_id":1,"name":"US West","region":"us","default":true,"priority":5,"availability":1.0,"#
+    s.push(r#""url_template":"rtmp://a.example.org/app/{stream_key}","url_template_secure":"rtmps://a.example.org:443/app/{stream_key}"},{"availability":0}]}"#)
+    s
+}
+
+test "Twitch OAuth validation, credentials and rate limits" {
+    let auth = mock_auth()
+    let cfg = oauth_config(auth.client_id, "http://127.0.0.1/cb", [CHAT_READ.clone(), CHAT_WRITE.clone()])
+    assert cfg.authorize_url == AUTHORIZE_URL && cfg.scopes[0] == "user:read:chat"
+    let req = validate_token(auth.token)?
+    assert req.method == "GET" && req.url == VALIDATE_URL && !req.url.contains("private-bearer")
+    assert req.bearer is .Some(token) && "$token" == "[redacted]"
+    req.wipe()
+    assert req.bearer.is_none() && !auth.token.expose().is_empty()
+    let v = parse_validate_token(200, r#"{"client_id":"app","user_id":"23","login":"jo","scopes":["user:read:chat"],"expires_in":60}"#)?
+    assert v.user_id == "23" && v.login == "jo" && v.client_id == "app" && v.expires_in_sec == 60 && v.scopes.len() == 1
+    let limits = parse_rate_limit([("Ratelimit-Remaining", "0"), ("ratelimit-reset", " 1720000000 ")])?
+    assert limits.remaining == .Some(0) && limits.reset_sec == .Some(1720000000)
+    assert (try parse_rate_limit([("Ratelimit-Remaining", "-1")])) is .Err(.InvalidResponse)
+    assert (try parse_validate_token(401, "private-bearer")) is .Err(.Unauthorized)
+    assert (try parse_users(403, "")) is .Err(.Forbidden)
+    assert (try parse_categories(429, "")) is .Err(.RateLimited)
+    let key_req = get_stream_key(auth, "23")?
+    assert key_req.url.ends_with("/streams/key?broadcaster_id=23") && !key_req.url.contains("private-key") && !key_req.url.contains("private-bearer")
+    let key = parse_stream_key(200, r#"{"data":[{"stream_key":"private-key"}]}"#)?
+    assert "$key" == "[redacted]" && key.expose().len() == 11
+    key.wipe()
+    let err = try parse_stream_key(200, r#"{"data":[{"stream_key":"private-key\r"}]}"#)
+    assert err is .Err(e) && !"$e".contains("private-key")
+    assert (try get_stream_key(auth, "1&x")) is .Err(.InvalidRequest)
+    auth.token.wipe()
+}
+
+test "Twitch secure ingest templates, category search and channel sync" {
+    assert get_ingests().bearer.is_none() && get_ingests().url == "https://ingest.twitch.tv/ingests"
+    let rows = parse_ingests(200, ingest_page())?
+    assert rows.len() == 2 && rows[0].url == "rtmps://a.example.org:443/app" && rows[0].protocol == .Rtmps
+    assert rows[1].protocol == .Rtmp && rows[1].recommended && rows[1].priority == 5
+    for url in ["https://x/app/{stream_key}", "rtmp://x/app/private-key", "rtmp://x@app/app/{stream_key}", "rtmp://x/app/{stream_key}?x"] {
+        let bad = ingest_page().replace("rtmp://a.example.org/app/{stream_key}", url)
+        assert (try parse_ingests(200, bad)) is .Err(.InvalidResponse)
+    }
+    let auth = mock_auth()
+    assert search_categories(auth, "A & B")?.url.ends_with("search/categories?query=A%20%26%20B")
+    let games = parse_categories(200, r#"{"data":[{"id":"10","name":"A & B","box_art_url":"https://example.org/1.jpg"}]}"#)?
+    assert games.len() == 1 && games[0].name == "A & B"
+    assert get_channel_info(auth, "23")?.url.ends_with("/channels?broadcaster_id=23")
+    let c = parse_channel_info(200, r#"{"data":[{"title":"\"hey\"","broadcaster_language":"en","game_id":"10","game_name":"A & B","tags":["Fun"]}]}"#)?
+    assert c.category_id == games[0].id && c.language == "en" && c.tags == ["Fun"]
+    let patch = update_channel_info(auth, "23", c)?
+    assert patch.method == "PATCH" && patch.body == r#"{"title":"\"hey\"","game_id":"10","broadcaster_language":"en","tags":["Fun"]}"#
+    parse_update_channel_info(204, "")?
+    c.title = "🎥".repeat(141)
+    assert (try update_channel_info(auth, "23", c)) is .Err(.InvalidRequest)
+    c.title = "🎥".repeat(140)
+    for i in 0..10 { c.tags.push("tag$i") }
+    assert (try update_channel_info(auth, "23", c)) is .Err(.InvalidRequest)
+}
+
+test "Twitch live state, markers, EventSub versions and chat receipts through Hub" {
+    let auth = mock_auth()
+    assert get_streams(auth, "23")?.url.ends_with("/streams?user_id=23")
+    let live = r#"{"data":[{"type":"live","started_at":"2025-09-09T12:00:01Z","viewer_count":30,"game_id":"10","game_name":"A","title":"Hello","language":"en"}]}"#
+    assert parse_live_stream(200, live)? is .Some(s) && s.started_at == "2025-09-09T12:00:01Z"
+    assert parse_streams(200, live)? is .Some(s) && s.is_live && s.viewer_count == 30 && s.category_name == "A"
+    assert parse_streams(200, r#"{"data":[]}"#)?.is_none()
+    let marker = create_marker(auth, "23", "🎥".repeat(140))?
+    assert marker.method == "POST" && marker.url.ends_with("/streams/markers")
+    assert (try create_marker(auth, "23", "x".repeat(141))) is .Err(.InvalidRequest)
+    let m = parse_marker(200, r#"{"data":[{"id":"m","position_seconds":27,"description":"intro"}]}"#)?
+    assert m.id == "m" && m.description == "intro" && m.position_sec == 27
+    let sub = create_eventsub_subscription(auth, "channel.chat.message", "23", .{ session_id: "sess", user_id: "12" })?
+    assert sub.url.ends_with("eventsub/subscriptions") && sub.body.contains(r#""transport":{"method":"websocket","session_id":"sess"}"#)
+    assert create_eventsub_subscription(auth, "channel.follow", "23", .{ session_id: "s", user_id: "12" })?.body.contains(r#""moderator_user_id":"12""#)
+    assert create_eventsub_subscription(auth, "channel.raid", "23", .{ session_id: "s", user_id: "" })?.body.contains("to_broadcaster_user_id")
+    assert parse_eventsub_subscription(202, r#"{"data":[{"id":"x","status":"enabled","transport":{"method":"websocket","session_id":"sess"}}]}"#)? == "x"
+    assert get_users(auth)?.url.ends_with("/helix/users")
+    let a = parse_users(200, r#"{"data":[{"id":"12","login":"jo","display_name":"Jo"}]}"#)?
+    let send = send_chat_message(auth, "23", a.id, "hello", .Some("p"))?
+    assert send.url.ends_with("/chat/messages") && send.body.contains(r#""reply_parent_message_id":"p""#)
+    assert (try send_chat_message(auth, "23", a.id, "x".repeat(501), .None)) is .Err(.InvalidRequest)
+    assert (try parse_chat_message(200, r#"{"data":[{"is_sent":false}]}"#)) is .Err(.MessageDropped)
+    let id = parse_chat_message(200, r#"{"data":[{"is_sent":true,"message_id":"sent","drop_reason":null}]}"#)?
+    let h = chat.Hub.new(4)
+    let message = chat.Message { id, site: a.provider.site(), channel: "23", text: "hello", author: chat.Author { id: a.id, login: a.login } }
+    assert h.push(.Chat(message)) == .Some(1)
+    assert h.read(chat.Query { sites: [.Twitch] }).entries[0] is .Chat(v) && v.id == "sent"
+}
+
+test "Malformed Helix responses, counts, timestamps and bounded bodies" {
+    assert (try parse_stream_key(200, r#"{"data":[]}"#)) is .Err(.InvalidResponse)
+    assert (try parse_validate_token(200, r#"{"client_id":"a","login":"x","user_id":"1","expires_in":1,"scopes":{}}"#)) is .Err(.InvalidResponse)
+    assert (try parse_streams(200, "{\"data\":[{},{}]}")) is .Err(.TooLarge)
+    let bad = r#"{"data":[{"title":"T","language":"en","game_id":"","game_name":"","type":"live","started_at":"yesterday","viewer_count":2}]}"#
+    assert (try parse_streams(200, bad)) is .Err(.InvalidResponse)
+    assert (try parse_users(200, " ".repeat(1048577))) is .Err(.TooLarge)
+    assert (try parse_categories(200, "{\"data\":${"[".repeat(16)}0${"]".repeat(16)}}")) is .Err(.InvalidResponse)
+    assert (try parse_ingests(200, ingest_page().replace("\"priority\":5", "\"priority\":4294967296"))) is .Err(.InvalidResponse)
+    assert (try parse_rate_limit([("Ratelimit-Reset", "1"), ("RATELIMIT-RESET", "1")])) is .Err(.InvalidResponse)
+}
+
+test "adapter fuzz Twitch" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    raw.push_str(ingest_page())
+    raw.set(t.pick(raw.len()), t.pick(256).to_u8())?
+    let _ = try parse_ingests(200, raw)
+    let _ = try parse_ingests(200, raw.view_of()[0..t.pick(raw.len())])
+    let other = Vec.new<u8>()
+    if t.pick(2) == 0 {
+        other.push_str(r#"{"data":[{"stream_key":"private-key"}]}"#)
+    } else {
+        other.push_str(r#"{"data":[{"title":"T","language":"en","game_id":"","game_name":"","type":"live","started_at":"2026-01-02T03:04:05Z","viewer_count":9}]}"#)
+    }
+    other.set(t.pick(other.len()), t.pick(256).to_u8())?
+    if (try parse_stream_key(200, other)) is .Ok(key) { key.wipe() }
+    let _ = try parse_streams(200, other)
+}

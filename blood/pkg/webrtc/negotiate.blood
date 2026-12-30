@@ -1,0 +1,243 @@
+namespace webrtc
+
+/// Fresh ICE credentials and certificate digest supplied by the transport.
+/// Use expected_peer for signaling pins; always compare the DTLS certificate
+/// to Answer.peer_fingerprint before delivering media.
+pub struct Config {
+    pub ufrag: str, pub pwd: str, pub fingerprint: [u8; 32],
+    pub expected_peer: Option<[u8; 32]> = .None, pub candidates: Vec<Candidate> = [],
+    pub session_id: u64 = 1, pub audio: bool = true,
+    pub video: Vec<rtp.Video> = [.H264, .Hevc], pub h264_profile_level_id: str = "42e01f",
+    pub audio_ssrc: Option<u32> = .None, pub video_ssrc: Option<u32> = .None,
+    pub stream_id: str = "stream",
+}
+pub struct Track { pub mid: str, pub kind: Kind, pub format: Format }
+pub struct Answer {
+    pub sdp: str, pub peer_fingerprint: [u8; 32], pub peer_ufrag: str, pub peer_pwd: str,
+    pub setup: Setup, pub tracks: Vec<Track>,
+}
+pub fn Answer.verify_peer(a: Answer, sha256: [u8]) fails { Error } {
+    if !std.crypto.ct_eq(a.peer_fingerprint, sha256) { fail .Fingerprint }
+}
+
+priv fn parameter(params: str, name: str, fallback: str) -> str fails { Error } {
+    let value = fallback.clone()
+    let seen = false
+    for part in params.split(";") {
+        let pair = std.text.split_once(part, "=") catch { NotFound => continue }
+        if !std.text.eq_ignore_ascii_case(pair.before.trim(), name) { continue }
+        if seen { fail .Codec }
+        value = std.text.ascii_lower_str(pair.after.trim())
+        seen = true
+    }
+    value
+}
+
+priv fn profile(id: str) -> Vec<u8> fails { Error } {
+    if id.len() != 6 { fail .Codec }
+    let p = std.enc.hex_decode_vec(id) ?? fail .Codec
+    if p[2] == 0 || p[2] > 62 { fail .Codec }
+    p
+}
+priv fn constrained(p: [u8]) -> bool {
+    (p[0] == 66 && (p[1] & 79) == 64) || (p[0] == 77 && (p[1] & 143) == 128) || (p[0] == 88 && (p[1] & 207) == 192)
+}
+
+priv fn select_format(m: Media, cfg: Config) -> Format fails { Error } {
+    for f in m.formats {
+        if f.pt < 35 || (f.pt >= 64 && f.pt <= 95) { continue }
+        let name = std.text.ascii_lower_str(f.rtpmap)
+        let fmtp = ""
+        if m.kind == .Audio {
+            if !cfg.audio || name != "opus/${rtp.OPUS_CLOCK}/2" { continue }
+            fmtp = "minptime=10;useinbandfec=1"
+        } else if name == "h264/90000" && cfg.video.contains(.H264) {
+            if parameter(f.fmtp, "packetization-mode", "0")? != "1" { continue }
+            let peer = profile(parameter(f.fmtp, "profile-level-id", "42e01f")?) catch { Error.Codec => continue, _ => ? }
+            let local = profile(cfg.h264_profile_level_id)?
+            if (peer[0] != local[0] || peer[1] != local[1]) && !(constrained(peer) && constrained(local)) { continue }
+            local[2] = std.num.min(local[2], peer[2])
+            fmtp = "packetization-mode=1;profile-level-id=${std.enc.hex_str(local)}"
+            if parameter(f.fmtp, "level-asymmetry-allowed", "0")? == "1" { fmtp.push(";level-asymmetry-allowed=1") }
+        } else if (name == "h265/90000" || name == "hevc/90000") && cfg.video.contains(.Hevc) {
+            if parameter(f.fmtp, "profile-id", "1")? != "1" || parameter(f.fmtp, "sprop-max-don-diff", "0")? != "0" ||
+                parameter(f.fmtp, "tier-flag", "0")? != "0" || parameter(f.fmtp, "profile-space", "0")? != "0" { continue }
+            let level = number(parameter(f.fmtp, "level-id", "93")?, 255) ?? 0
+            if level == 0 { continue }
+            fmtp = "profile-id=1;tier-flag=0;level-id=${std.num.min(level, 93)}"
+        } else { continue }
+        let feedback: Vec<str> = []
+        for fb in ["nack", "nack pli", "ccm fir", "transport-cc"] {
+            if f.feedback.contains(fb) || m.feedback.contains(fb) { feedback.push(fb.clone()) }
+        }
+        return Format { pt: f.pt, rtpmap: f.rtpmap.clone(), fmtp, feedback }
+    }
+    fail .Codec
+}
+
+priv fn local_description(cfg: Config, role: Setup, lite: bool) -> Description fails { Error } {
+    if !ice_token(cfg.ufrag, 4) || !ice_token(cfg.pwd, 22) { fail .Credentials }
+    if !token(cfg.stream_id) || cfg.stream_id.len() > 64 || cfg.video.len() > 2 || cfg.candidates.len() > 64 { fail .Limit }
+    if cfg.audio_ssrc.is_some() && cfg.audio_ssrc == cfg.video_ssrc { fail .Malformed }
+    Description { origin: "- ${cfg.session_id} 1 IN IP4 0.0.0.0", ice_lite: lite, trickle: true,
+        transport: Transport { ufrag: cfg.ufrag.clone(), pwd: cfg.pwd.clone(), fingerprint: .Some(cfg.fingerprint), setup: .Some(role) } }
+}
+
+priv fn local_media(cfg: Config, kind: Kind, mid: str, send: bool, tag: bool) -> Media fails { Error } {
+    let m = Media { kind, mid: mid.clone(), rtcp_mux: true, mux_only: true,
+        direction: .Some(if send { Direction.SendOnly } else { Direction.RecvOnly }) }
+    if send {
+        let ssrc = if kind == .Audio { cfg.audio_ssrc } else { cfg.video_ssrc }
+        m.msid = "${cfg.stream_id} $mid"
+        if ssrc is .Some(id) { m.sources.push(Ssrc { id, attribute: "cname:${cfg.stream_id}" }) }
+    }
+    if tag {
+        for c in cfg.candidates { m.candidates.push(parse_candidate(c.serialize()?)?) }
+        m.complete = !m.candidates.is_empty()
+    }
+    m
+}
+
+priv fn credentials(tr: Transport, session: Transport) -> Transport fails { Error } {
+    if tr.fingerprint.is_some() && session.fingerprint.is_some() && tr.fingerprint != session.fingerprint { fail .Fingerprint }
+    let ufrag = if tr.ufrag.is_empty() { session.ufrag.clone() } else { tr.ufrag.clone() }
+    let pwd = if tr.pwd.is_empty() { session.pwd.clone() } else { tr.pwd.clone() }
+    if ufrag.is_empty() || pwd.is_empty() { fail .Credentials }
+    Transport { ufrag, pwd, setup: if tr.setup.is_some() { tr.setup } else { session.setup },
+        fingerprint: if tr.fingerprint.is_some() { tr.fingerprint } else { session.fingerprint } }
+}
+
+priv fn negotiate(offer: str, cfg: Config, send: bool) -> Answer fails { Error } {
+    let s = parse_sdp(offer)?
+    if s.ice_lite || s.media.len() > 2 || s.bundle.len() != s.media.len() { fail .Unsupported }
+    let tag = s.bundle[0]
+    let tag_index = 0u64
+    for i in 0..s.media.len() {
+        if !s.bundle.contains(s.media[i].mid) { fail .Malformed }
+        if s.media[i].mid == tag { tag_index = i }
+    }
+    let primary = s.media[tag_index]
+    if primary.bundle_only || primary.port == 0 { fail .Malformed }
+    if !primary.rtcp_mux { fail .MissingMux }
+    let peer = credentials(primary.transport, s.transport)?
+    let peer_fingerprint = peer.fingerprint ?? fail .Fingerprint
+    if cfg.expected_peer is .Some(pin) { if pin != peer_fingerprint { fail .Fingerprint } }
+    let role: Setup = match (peer.setup ?? fail .Malformed) { .Actpass | .Active => .Passive, .Passive => .Active }
+    let local = local_description(cfg, role, true)?
+    local.bundle = s.bundle.clone()
+    let tracks: Vec<Track> = []
+    let stream = ""
+    for m in s.media {
+        if !m.rtcp_mux && !m.bundle_only { fail .MissingMux }
+        if m.port == 0 && !m.bundle_only { fail .Unsupported }
+        let dir = m.direction ?? s.direction ?? Direction.SendRecv
+        if dir != .SendRecv && dir != (if send { Direction.RecvOnly } else { Direction.SendOnly }) { fail .Direction }
+        let tr = m.transport
+        if m.bundle_only {
+            if tr.fingerprint.is_some() && tr.fingerprint != peer.fingerprint { fail .Fingerprint }
+            if (!tr.ufrag.is_empty() && tr.ufrag != peer.ufrag) || (!tr.pwd.is_empty() && tr.pwd != peer.pwd) { fail .Credentials }
+            if tr.setup.is_some() && tr.setup != peer.setup { fail .Malformed }
+        } else {
+            let remote = credentials(tr, s.transport)?
+            if remote.fingerprint != peer.fingerprint { fail .Fingerprint }
+            if remote.ufrag != peer.ufrag || remote.pwd != peer.pwd { fail .Credentials }
+            if remote.setup != peer.setup { fail .Malformed }
+        }
+        if !send && !m.msid.is_empty() {
+            let id = std.text.split_whitespace(m.msid)
+            if id.is_empty() || (!stream.is_empty() && stream != id[0]) { fail .Malformed }
+            stream = id[0].clone()
+        }
+        let f = select_format(m, cfg)?
+        for t in tracks { if t.kind == m.kind || t.format.pt == f.pt { fail .Codec } }
+        let answer = local_media(cfg, m.kind, m.mid, send, m.mid == tag)?
+        answer.extensions = m.extensions.clone()
+        answer.formats.push(f.clone())
+        local.media.push(answer)
+        tracks.push(Track { mid: m.mid.clone(), kind: m.kind, format: move f })
+    }
+    Answer { sdp: build_sdp(local)?, peer_fingerprint, peer_ufrag: peer.ufrag.clone(), peer_pwd: peer.pwd.clone(), setup: role, tracks }
+}
+
+pub fn answer_whep_offer(offer: str, local_config: Config) -> Answer fails { Error } { negotiate(offer, local_config, true)? }
+pub fn answer_whip_offer(offer: str, local_config: Config) -> Answer fails { Error } { negotiate(offer, local_config, false)? }
+
+/// Outbound publisher: the caller supplies full ICE and gathers candidates.
+pub fn build_whip_offer(local_config: Config) -> str fails { Error } {
+    let s = local_description(local_config, .Actpass, false)?
+    if local_config.audio {
+        let m = local_media(local_config, .Audio, "0", true, true)?
+        m.formats.push(Format { pt: 111, rtpmap: "opus/${rtp.OPUS_CLOCK}/2", fmtp: "minptime=10;useinbandfec=1" })
+        m.extensions.push("1 urn:ietf:params:rtp-hdrext:sdes:mid")
+        s.bundle.push("0"); s.media.push(m)
+    }
+    if !local_config.video.is_empty() {
+        let m = local_media(local_config, .Video, "1", true, !local_config.audio)?
+        if local_config.audio { m.port = 0; m.bundle_only = true }
+        m.extensions.push("1 urn:ietf:params:rtp-hdrext:sdes:mid")
+        for codec in local_config.video {
+            let feedback: Vec<str> = ["nack", "nack pli", "ccm fir"]
+            if codec == .H264 {
+                let id = std.enc.hex_str(profile(local_config.h264_profile_level_id)?)
+                m.formats.push(Format { pt: 102, rtpmap: "H264/90000",
+                    fmtp: "packetization-mode=1;profile-level-id=$id;level-asymmetry-allowed=1", feedback })
+            } else {
+                m.formats.push(Format { pt: 104, rtpmap: "H265/90000", fmtp: "profile-id=1;tier-flag=0;level-id=93", feedback })
+            }
+        }
+        s.bundle.push("1"); s.media.push(m)
+    }
+    build_sdp(s)?
+}
+
+test "Chrome WHEP BUNDLE and Opus, RTX fallback, H264 profile and feedback intersection" {
+    let fp = format_fingerprint([17; 32])
+    let cfg = Config { ufrag: "loc1", pwd: "a1b2c3d4e5f6g7h8i9j0kL", fingerprint: [42; 32],
+        expected_peer: .Some([17; 32]), audio_ssrc: .Some(305), video_ssrc: .Some(309),
+        candidates: [parse_candidate("1 1 UDP 2122260223 192.0.2.1 5000 typ host")?] }
+    let offer = "v=0\r\no=- 4611731153362545552 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\n"
+    let security = "a=ice-ufrag:abCD\r\na=ice-pwd:0123456789012345678901\r\na=fingerprint:sha-256 $fp\r\na=setup:actpass\r\n"
+    offer.push("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8 126\r\nc=IN IP4 0.0.0.0\r\n")
+    offer.push(security)
+    offer.push("a=mid:0\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n")
+    offer.push("m=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103\r\nc=IN IP4 0.0.0.0\r\n")
+    offer.push(security)
+    offer.push("a=mid:1\r\na=recvonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n")
+    offer.push("a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:102 H264/90000\r\n")
+    offer.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\n")
+    offer.push("a=rtcp-fb:102 nack\r\na=rtcp-fb:102 nack pli\r\na=rtcp-fb:102 ccm fir\r\na=rtcp-fb:102 transport-cc\r\na=rtcp-fb:102 goog-remb\r\n")
+    let a = answer_whep_offer(offer, cfg)?
+    assert a.setup == .Passive && a.peer_ufrag == "abCD" && a.tracks.len() == 2
+    assert a.tracks[1].format.pt == 102 && a.tracks[1].format.feedback.len() == 4
+    assert a.tracks[0].format.fmtp == "minptime=10;useinbandfec=1"
+    let s = parse_sdp(a.sdp)?
+    assert s.ice_lite && s.media[0].direction == .Some(.SendOnly) && s.media[1].sources[0].id == 309
+    assert s.media[0].candidates.len() == 1 && s.transport.fingerprint == .Some([42; 32])
+    a.verify_peer([17; 32])?
+    assert (try a.verify_peer([18; 32])).is_err()
+    assert (try answer_whip_offer(offer, cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace("a=rtcp-mux\r\n", ""), cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace("a=fingerprint:sha-256 $fp\r\n", ""), cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace(fp, format_fingerprint([18; 32])), cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace("H264", "AV1"), cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace("packetization-mode=1", "packetization-mode=0"), cfg)).is_err()
+    assert (try answer_whep_offer(offer.replace("42e01f", "640c1f"), cfg)).is_err()
+    let firefox = offer.replace("recvonly", "sendonly").replace("actpass", "active").replace("42e01f", "42c01f")
+    let ingest = answer_whip_offer(firefox, cfg)?
+    assert ingest.sdp.contains("a=recvonly") && !ingest.sdp.contains("a=sendonly")
+}
+
+test "Safari HEVC and outbound WHIP, bundle-only, shared transport and rejects" {
+    let cfg = Config { ufrag: "peer", pwd: "Z0123456789012345678901", fingerprint: [37; 32], video: [.Hevc] }
+    let local = Config { ufrag: "host", pwd: "X0123456789012345678901", fingerprint: [75; 32] }
+    let wire = build_whip_offer(cfg)?
+    let a = answer_whip_offer(wire, local)?
+    assert a.tracks[1].format.rtpmap == "H265/90000" && a.sdp.contains("a=recvonly")
+    assert a.sdp.contains("a=setup:passive") && !wire.contains("a=ice-lite")
+    let monitor = answer_whep_offer(wire.replace("sendonly", "recvonly"), local)?
+    assert monitor.sdp.contains("a=sendonly") && monitor.sdp.contains("a=rtpmap:104 H265/90000")
+    let mismatch = wire.replace("a=mid:1", "a=mid:1\r\na=fingerprint:sha-256 ${format_fingerprint([83; 32])}")
+    assert (try answer_whip_offer(mismatch, local)).is_err()
+    assert (try answer_whip_offer(wire.replace("level-id=93", "sprop-max-don-diff=4"), local)).is_err()
+    assert (try answer_whip_offer(wire.replace("a=mid:1", "a=mid:0"), local)).is_err()
+}

@@ -1,0 +1,519 @@
+/// Positional plans for an empty, exclusively owned file. Execute in order,
+/// completing short writes and retaining immutable leases through completion.
+/// Abandon the writer on I/O failure. A barrier persists all earlier writes;
+/// FullSync also requests a device flush. Directory durability is external.
+namespace mkv
+
+pub enum IoOp {
+    WriteAt(u64, Vec<u8>)
+    WritePayloadRef(u64, u64, u32)
+    Barrier
+    FullSync
+}
+
+pub struct Config {
+    pub profile: Profile = .Matroska
+    pub timestamp_scale_ns: u64 = 1_000_000
+    pub max_cluster_ms: u32 = 2000
+    pub segment_uuid: Vec<u8> = []
+    pub muxing_app: str = "mkv"
+    pub writing_app: str = "mkv"
+    pub min_epoch: u64 = 0
+    pub barrier_per_cluster: bool = false
+    /// Append-only pipe: omit reservations, index, chapters and final sync.
+    pub streaming: bool = false
+}
+
+/// Supply frames in decode order with strictly increasing per-track DTS.
+/// PTS is presentation time after priming; CodecDelay is added on storage.
+/// duration_ns contributes to Segment duration even for SimpleBlocks.
+@derive(Copy)
+pub struct SampleMeta {
+    pub track_id: u32
+    pub len: u32
+    pub payload_id: u64
+    pub dts_ns: i64
+    pub pts_ns: i64
+    pub duration_ns: u64
+    pub sync: bool
+    pub discardable: bool = false
+    pub block_duration: bool = false
+    /// Positive trims the packet end, negative trims its start. Supply the
+    /// resulting presentation duration in duration_ns (excluding padding).
+    pub discard_padding_ns: i64 = 0
+    pub epoch: u64 = 0
+}
+
+pub struct Chapter { pub ts_ns: u64, pub title: str }
+@derive(Copy)
+priv struct Lane { priv video: bool, priv delay: i64, priv last_dts: Option<i64> = .None }
+@derive(Copy)
+priv struct Cue { priv time: u64, priv track: u32, priv position: u64 }
+
+priv const EBML: u64 = 0x1a45dfa3
+priv const SEGMENT: u64 = 0x18538067
+priv const SEEK_HEAD: u64 = 0x114d9b74
+priv const INFO: u64 = 0x1549a966
+priv const TRACKS: u64 = 0x1654ae6b
+priv const CLUSTER: u64 = 0x1f43b675
+priv const CUES: u64 = 0x1c53bb6b
+priv const CHAPTERS: u64 = 0x1043a770
+priv const MAX_CHAPTERS: u64 = 4096
+priv const MAX_CUES: u64 = 1_000_000
+// EC 4D 9B is a Void of 3483 bytes; 11 4D 9B 74 starts SeekHead.
+// EC 89 is a Void of 9 bytes; 44 89 starts Duration. In each case all
+// but the first byte can be written and fenced while the Void stays valid.
+priv const SEEK_SLOT: u64 = 3486
+
+pub struct Writer {
+    priv segment: u64
+    priv tracks_at: u64
+    priv duration_at: u64
+    priv end: u64
+    priv scale: i64
+    priv span: i64
+    priv streaming: bool
+    priv barrier: bool
+    priv video: bool
+    priv lanes: Vec<Lane>
+    priv min_epoch: u64
+    priv cluster_at: u64 = 0
+    priv cluster: Option<i64> = .None
+    priv duration: i64 = 0
+    priv cues: Vec<Cue> = []
+    priv chapters: Vec<Chapter> = []
+    priv finished: bool = false
+}
+
+priv fn file_header(mut v: Vec<u8>, profile: Profile) {
+    let at = master(mut v, EBML)
+    uint(mut v, 0x4286, 1); uint(mut v, 0x42f7, 1)
+    uint(mut v, 0x42f2, 4); uint(mut v, 0x42f3, 8)
+    text(mut v, 0x4282, if profile == .WebM { "webm" } else { "matroska" })
+    uint(mut v, 0x4287, 4); uint(mut v, 0x4285, 2)
+    close(mut v, at, 0)
+}
+
+pub fn begin(config: Config, tracks: [Track], mut ops: Vec<IoOp>) -> Writer fails { Error } {
+    let scale = config.timestamp_scale_ns
+    if scale == 0 || scale > 1_000_000_000 || config.max_cluster_ms == 0 {
+        fail bad("config", "expected 1..1000000000 ns ticks and a positive cluster limit")
+    }
+    if tracks.len() == 0 || tracks.len() > MAX_TRACKS { fail bad("tracks", "expected 1..64 tracks") }
+    if !valid_text(config.muxing_app) || !valid_text(config.writing_app)
+        || config.muxing_app.is_empty() || config.writing_app.is_empty() {
+        fail bad("config", "invalid application name")
+    }
+    let v: Vec<u8> = []
+    file_header(mut v, config.profile)
+    let segment = master(mut v, SEGMENT) + 8
+    if !config.streaming { reserve(mut v, SEEK_SLOT) }
+    let info = master(mut v, INFO)
+    uint(mut v, 0x2ad7b1, scale)
+    if config.segment_uuid.len() > 0 {
+        let uuid = config.segment_uuid.view_of()
+        if config.profile == .WebM || uuid.len() != 16 ||
+            (read_uint(uuid[0..8])? == 0 && read_uint(uuid[8..16])? == 0) {
+            fail bad("segment_uuid", "expected a nonzero 16-byte UUID in Matroska")
+        }
+        binary(mut v, 0x73a4, uuid)
+    }
+    text(mut v, 0x4d80, config.muxing_app); text(mut v, 0x5741, config.writing_app)
+    let duration_at = v.len()
+    if !config.streaming { reserve(mut v, 11) }
+    close(mut v, info, 0)
+    let tracks_at = v.len() - segment
+    let entries = master(mut v, TRACKS)
+    let lanes: Vec<Lane> = []
+    let video = false
+    for t in tracks {
+        let delay = write_track(mut v, t, lanes.len() + 1, config.profile)?
+        if v.len() > 8_388_608 { fail bad("tracks", "header exceeds 8 MiB") }
+        video = video || t.codec.video()
+        lanes.push(Lane { video: t.codec.video(), delay: delay.to_i64() })
+    }
+    close(mut v, entries, 0)
+    let end = v.len()
+    ops.push(.WriteAt(0, move v))
+    Writer {
+        segment, tracks_at, duration_at, end, scale: scale.to_i64(),
+        span: ((config.max_cluster_ms.to_u64() * 1_000_000 + scale - 1) / scale).to_i64(),
+        streaming: config.streaming, barrier: config.barrier_per_cluster, video,
+        lanes: move lanes, min_epoch: config.min_epoch,
+    }
+}
+
+/// Fence issued plans before advancing; no payloads are retained by the writer.
+pub fn Writer.advance_epoch(mut w: Writer, epoch: u64) fails { Error } {
+    if w.finished || epoch < w.min_epoch { fail bad("epoch", "closed writer or decreasing epoch") }
+    w.min_epoch = epoch
+}
+
+pub fn Writer.add_chapter(mut w: Writer, ts_ns: u64, title: str) fails { Error } {
+    if w.streaming || w.finished { fail bad("chapter", "requires an open seekable recording") }
+    if !valid_text(title) || title.is_empty() || w.chapters.len() >= MAX_CHAPTERS {
+        fail bad("chapter", "invalid marker or more than 4096 chapters")
+    }
+    if w.chapters.len() > 0 && ts_ns <= w.chapters[w.chapters.len() - 1].ts_ns {
+        fail bad("chapter.ts_ns", "timestamps must increase")
+    }
+    w.chapters.push(Chapter { ts_ns, title: title.clone() })
+}
+
+priv fn ticks(ns: i64, scale: i64) -> i64 {
+    let q = ns / scale
+    let r = (ns % scale) * 2
+    if r >= scale { q + 1 } else if r <= -scale { q - 1 } else { q }
+}
+
+priv fn block(mut v: Vec<u8>, s: SampleMeta, delta: i64, scale: i64) {
+    let group = 0u64
+    let flags = 0u8
+    let len = s.len.to_u64()
+    let grouped = s.block_duration || s.discard_padding_ns != 0
+    if grouped {
+        group = master(mut v, 0xa0)
+        if s.block_duration { uint(mut v, 0x9b, std.num.max(1i64, ticks(s.duration_ns.to_i64(), scale)).to_u64()) }
+        if s.discard_padding_ns != 0 { integer(mut v, 0x75a2, s.discard_padding_ns) }
+        // RFC 9559 §5.1.3.5.5: unknown dependency, never a keyframe.
+        if !s.sync { integer(mut v, 0xfb, 0) }
+        header(mut v, 0xa1, len + 4)
+    } else {
+        if s.sync { flags = 0x80 }
+        if s.discardable { flags |= 1 }
+        header(mut v, 0xa3, len + 4)
+    }
+    v.push(0x80 | s.track_id.to_u8()); v.push_u16_be(delta.to_u16()); v.push(flags)
+    if grouped { close(mut v, group, len) }
+}
+
+// FFmpeg rejects unknown-sized children of a finite Segment. Seal only
+// completed clusters, before appending the next one or the trailing index.
+// An interrupted big-endian prefix patch can only overstate the last extent.
+priv fn seal_cluster(w: Writer, mut ops: Vec<IoOp>) {
+    if !w.streaming && w.cluster.is_some() {
+        let patch: Vec<u8> = []
+        patch.push_u64_be(MARKER8 | (w.end - w.cluster_at - 12))
+        ops.push(.WriteAt(w.cluster_at + 4, move patch))
+    }
+}
+
+/// On rejection neither the writer nor the plan changes. The caller retains
+/// the lease. Payloads are complete container packets, e.g. length-prefixed
+/// AVC/HEVC access units or raw AAC frames without an ADTS header.
+pub fn Writer.push_sample(mut w: Writer, s: SampleMeta, mut ops: Vec<IoOp>) fails { Error } {
+    if w.finished { fail bad("writer", "already finalized") }
+    if s.epoch < w.min_epoch { fail bad("sample.epoch", "below minimum epoch") }
+    if s.track_id == 0 || s.track_id.to_u64() > w.lanes.len() { fail bad("sample.track_id", "unknown track") }
+    if s.len == 0 || s.duration_ns == 0 || s.duration_ns > std.i64.MAX.to_u64() {
+        fail bad("sample", "expected positive length and duration in signed nanoseconds")
+    }
+    if s.discardable && (s.block_duration || s.discard_padding_ns != 0) {
+        fail bad("sample.discardable", "only available on SimpleBlock")
+    }
+    let i = s.track_id.to_u64() - 1
+    if w.lanes[i].last_dts is .Some(last) {
+        if s.dts_ns <= last { fail bad("sample.dts_ns", "must increase per track") }
+    }
+    let stored = s.pts_ns.checked_add(w.lanes[i].delay) catch { _ => fail bad("sample.pts_ns", "delay overflow") }
+    let end = s.pts_ns.checked_add(s.duration_ns.to_i64()) catch { _ => fail bad("sample.duration_ns", "end overflow") }
+    let pts = ticks(stored, w.scale)
+    if pts < -32768 { fail bad("sample.pts_ns", "before earliest representable timestamp") }
+    let key = w.lanes[i].video && s.sync
+    let delta = pts.checked_sub(w.cluster ?? 0) ?? -32769
+    let split = w.cluster.is_none() || key || delta >= w.span || delta < -32768 || delta > 32767
+    let index = !w.streaming && s.sync && (key || (!w.video && split))
+    if index && w.cues.len() >= MAX_CUES { fail bad("cues", "index full; roll over") }
+    let v: Vec<u8> = []
+    let base = w.cluster ?? 0
+    if split {
+        base = std.num.max(pts, 0i64)
+        let _ = master(mut v, CLUSTER)
+        uint(mut v, 0xe7, base.to_u64())
+        delta = pts - base
+    }
+    block(mut v, s, delta, w.scale)
+    let offset = w.end + v.len()
+    let next = offset + s.len.to_u64()
+    // Leave room for the maximum index and chapters in the 56-bit Segment.
+    if next > MARKER8 - 100_000_000 { fail bad("segment", "size limit; roll over") }
+    if split {
+        seal_cluster(w, mut ops)
+        if w.barrier && w.cluster.is_some() { ops.push(.Barrier) }
+        w.cluster_at = w.end
+    }
+    if index { w.cues.push(Cue { time: base.to_u64(), track: s.track_id, position: w.end - w.segment }) }
+    ops.push(.WriteAt(w.end, move v))
+    ops.push(.WritePayloadRef(offset, s.payload_id, s.len))
+    w.lanes[i].last_dts = .Some(s.dts_ns); w.cluster = .Some(base)
+    w.end = next; w.duration = std.num.max(w.duration, end)
+}
+
+priv fn seek(mut v: Vec<u8>, id: u64, position: u64) {
+    let at = master(mut v, 0x4dbb)
+    header(mut v, 0x53ab, 4); v.push_u32_be(id.to_u32())
+    uint(mut v, 0x53ac, position)
+    close(mut v, at, 0)
+}
+
+priv fn write_cues(mut v: Vec<u8>, mut cues: Vec<Cue>) {
+    cues.sort_by({ (a: Cue, b: Cue) -> std.Ordering => a.time.cmp(b.time) })
+    let at = master(mut v, CUES)
+    for c in cues {
+        let point = master(mut v, 0xbb)
+        uint(mut v, 0xb3, c.time)
+        let pos = master(mut v, 0xb7)
+        uint(mut v, 0xf7, c.track.to_u64()); uint(mut v, 0xf1, c.position)
+        close(mut v, pos, 0); close(mut v, point, 0)
+    }
+    close(mut v, at, 0)
+}
+
+priv fn write_chapters(mut v: Vec<u8>, chapters: [Chapter], duration: u64) {
+    let at = master(mut v, CHAPTERS)
+    let edition = master(mut v, 0x45b9)
+    for i in 0..chapters.len() {
+        let atom = master(mut v, 0xb6)
+        uint(mut v, 0x73c4, i + 1); uint(mut v, 0x91, chapters[i].ts_ns)
+        let end = if i + 1 < chapters.len() { chapters[i + 1].ts_ns } else { duration }
+        if end > chapters[i].ts_ns { uint(mut v, 0x92, end) }
+        let display = master(mut v, 0x80)
+        text(mut v, 0x85, chapters[i].title)
+        close(mut v, display, 0); close(mut v, atom, 0)
+    }
+    close(mut v, edition, 0); close(mut v, at, 0)
+}
+
+pub fn Writer.finalize(mut w: Writer, mut ops: Vec<IoOp>) fails { Error } {
+    if w.finished || w.cluster.is_none() { fail bad("writer", "already finalized or empty") }
+    w.finished = true
+    if w.streaming {
+        if w.barrier { ops.push(.Barrier) }
+        return
+    }
+    seal_cluster(w, mut ops)
+    let head: Vec<u8> = []
+    let tail: Vec<u8> = []
+    let at = master(mut head, SEEK_HEAD)
+    seek(mut head, INFO, SEEK_SLOT); seek(mut head, TRACKS, w.tracks_at)
+    if !w.cues.is_empty() {
+        seek(mut head, CUES, w.end - w.segment)
+        write_cues(mut tail, mut w.cues)
+    }
+    if !w.chapters.is_empty() {
+        seek(mut head, CHAPTERS, w.end - w.segment + tail.len())
+        write_chapters(mut tail, w.chapters, w.duration.to_u64())
+    }
+    close(mut head, at, 0)
+    let left = SEEK_SLOT - head.len()
+    reserve(mut head, left)
+    let size = MARKER8 | (w.end - w.segment + tail.len())
+    if !tail.is_empty() { ops.push(.WriteAt(w.end, move tail)) }
+    ops.push(.WriteAt(w.segment + 3, head.slice(3, SEEK_SLOT)))
+    if w.duration > 0 {
+        let d: Vec<u8> = []
+        float(mut d, 0x4489, w.duration.to_f64() / w.scale.to_f64())
+        ops.push(.WriteAt(w.duration_at + 2, d.slice(2, 11)))
+    }
+    ops.push(.Barrier)
+    if w.duration > 0 { ops.push(.WriteAt(w.duration_at, [0x44])) }
+    ops.push(.WriteAt(w.segment, [0x11]))
+    let patch: Vec<u8> = []
+    patch.push_u64_be(size)
+    ops.push(.WriteAt(w.segment - 8, move patch)); ops.push(.FullSync)
+}
+
+priv fn sample(dts: i64, pts: i64, sync: bool) -> SampleMeta {
+    SampleMeta { track_id: 1, payload_id: 37, len: 9, dts_ns: dts, pts_ns: pts, duration_ns: 1_000_000, sync }
+}
+
+priv fn test_track() -> Track { Track { codec: .Vp9, width: 32, height: 24, name: "Caméra" } }
+
+// Model ordered writes and short patches; payload bytes deliberately contain
+// a level-one ID so a scanner that hunts for byte patterns will lose framing.
+priv fn apply(mut image: Vec<u8>, op: IoOp) fails { Error } {
+    match op {
+        .WriteAt(offset, bytes) => {
+            if offset == image.len() { image.push_bytes(bytes) }
+            else if offset < image.len() && bytes.len() <= image.len() - offset {
+                image.copy_from_slice(offset, bytes, 0, bytes.len())
+            } else { fail bad("plan", "noncontiguous write") }
+        },
+        .WritePayloadRef(offset, id, len) => {
+            if offset != image.len() || id != 37 || len != 9 { fail bad("lease", "unexpected reference") }
+            image.push_u32_be(0x1f43b675); image.push_u32_be(0x1043a770); image.push(0xff)
+        },
+        .Barrier | .FullSync => (),
+    }
+}
+
+priv fn recording(streaming: bool, finish: bool) -> Vec<u8> fails { Error } {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { streaming, barrier_per_cluster: true }, [test_track()], mut ops)?
+    if !streaming { w.add_chapter(0, "Préface")?; w.add_chapter(2_000_000, "Part II")? }
+    w.push_sample(sample(0, 0, true), mut ops)?
+    w.push_sample(sample(1, 3_000_000, false), mut ops)?
+    let b = sample(2, 1_000_000, false)
+    b.discardable = true
+    w.push_sample(b, mut ops)?
+    let key = sample(3, 4_000_000, true)
+    key.block_duration = true
+    w.push_sample(key, mut ops)?
+    let p = sample(4, 5_000_000, false)
+    p.block_duration = true
+    w.push_sample(p, mut ops)?
+    if finish { w.finalize(mut ops)? }
+    let image: Vec<u8> = []
+    for op in ops { apply(mut image, op)? }
+    image
+}
+
+test "WebM codec gate, Opus pre-skip and multiple named audio tracks" {
+    for codec in [Codec.Vp8, Codec.Vp9, Codec.Av1, Codec.Opus, Codec.Vorbis] {
+        assert Profile.WebM.allows(codec)
+    }
+    for codec in [Codec.H264, Codec.Hevc, Codec.Ffv1, Codec.ProRes, Codec.Aac, Codec.Flac, Codec.Pcm, Codec.Float] {
+        assert !Profile.WebM.allows(codec) && Profile.Matroska.allows(codec)
+    }
+    let ops: Vec<IoOp> = []
+    let pcm = Track { codec: .Pcm, bit_depth: 24, channels: 2, sample_rate: 48000 }
+    let config = Config { profile: .WebM }
+    assert (try begin(config, [pcm.clone()], mut ops)).is_err()
+    assert (try begin(config, [Track { codec: .Av1, width: 1, height: 1 }], mut ops)).is_err()
+    assert (try begin(Config {}, [], mut ops)).is_err()
+    assert (try begin(Config {}, [test_track() for _ in 0..65], mut ops)).is_err()
+    assert ops.is_empty()
+    let opus = Track { codec: .Opus, channels: 1, sample_rate: 48000, name: "Voice", language: "fra",
+        codec_private: [79,112,117,115,72,101,97,100,1,1,56,1,128,187,0,0,0,0,0] }
+    let w = begin(config, [test_track(), opus.clone(), move opus], mut ops)?
+    let s = sample(-6_500_000, -6_500_000, true)
+    s.track_id = 2
+    w.push_sample(s, mut ops)?
+    let image: Vec<u8> = []
+    for op in ops { apply(mut image, op)? }
+    let r = inspect(image)?
+    assert r.profile == .Some(.WebM) && r.tracks.len() == 3
+    assert r.tracks[1].codec_delay_ns == 6_500_000 && r.tracks[1].seek_pre_roll_ns == 80_000_000
+    assert r.tracks[2].name == "Voice" && r.tracks[2].language == "fra"
+    assert r.last_relative_ticks == 0
+    ops.clear()
+    let _ = begin(Config {}, [move pcm], mut ops)?
+}
+
+test "reordered PTS, signed block limits, epoch and transactional rejection" {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { timestamp_scale_ns: 100_000, max_cluster_ms: 5000 }, [test_track()], mut ops)?
+    w.advance_epoch(2)?
+    assert (try w.advance_epoch(1)).is_err()
+    let s = sample(0, 4_000_000_000, true)
+    assert (try w.push_sample(s, mut ops)).is_err()
+    assert ops.len() == 1
+    s.epoch = 2
+    w.push_sample(s, mut ops)?
+    assert (try w.push_sample(s, mut ops)).is_err()
+    s.dts_ns = 1; s.sync = false; s.pts_ns = 723_200_000
+    w.push_sample(s, mut ops)?
+    let image: Vec<u8> = []
+    for op in ops { apply(mut image, op)? }
+    let r = inspect(image)?
+    assert r.clusters == 1 && r.last_cluster_ticks == 40000 && r.last_relative_ticks == -32768
+    ops.clear()
+    s.dts_ns = 2; s.pts_ns = 7_276_700_000
+    w.push_sample(s, mut ops)?
+    for op in ops { apply(mut image, op)? }
+    assert inspect(image)?.last_relative_ticks == 32767
+    ops.clear()
+    s.dts_ns = 3; s.pts_ns += 100_000
+    w.push_sample(s, mut ops)?
+    s.dts_ns = 4; s.pts_ns = std.i64.MAX
+    assert (try w.push_sample(s, mut ops)).is_err()
+    w.finalize(mut ops)?
+    assert (try w.finalize(mut ops)).is_err()
+    assert (try w.advance_epoch(3)).is_err()
+    for op in ops { apply(mut image, op)? }
+    let final = inspect(image)?
+    assert final.clusters == 2 && final.last_relative_ticks == 0 && final.simple_blocks == 4
+    assert final.complete && final.timestamp_scale_ns == 100_000
+}
+
+test "SeekHead, keyframe cues, duration and chapters address the finalized bytes" {
+    let image = recording(false, true)?
+    let r = inspect(image)?
+    assert r.complete && !r.truncated_live && r.profile == .Some(.Matroska) && r.version == 4
+    assert r.duration_ticks == .Some(6.0) && r.tracks[0].name == "Caméra"
+    assert r.clusters == 2 && r.simple_blocks == 3 && r.block_groups == 2
+    assert r.keyframes == 2 && r.discardable == 1 && r.last_block_duration == .Some(1)
+    assert r.chapters.len() == 2 && r.chapters[0].title == "Préface" && r.chapters[1].ts_ns == 2_000_000
+    assert r.cues == 2 && r.last_cue_ticks == 4
+    assert std.bytes.load_u32_be(image, r.segment_offset + r.last_cue_position) == 0x1f43b675
+    assert r.seeks.len() == 4
+    for item in r.seeks {
+        assert std.bytes.load_u32_be(image, r.segment_offset + item.position).to_u64() == item.id
+    }
+    let scanner = Scanner.new()
+    for i in 0..image.len() { scanner.push(image.view_of()[i..i+1])? }
+    let fragmented = scanner.finish()?
+    assert fragmented.complete && fragmented.block_groups == 2 && fragmented.seeks.len() == 4
+    assert fragmented.chapters[1].title == "Part II"
+}
+
+test "live pipes and every truncated prefix preserve complete blocks without repair" {
+    for streaming in [false, true] {
+        let bytes = recording(streaming, streaming)?
+        let live = inspect(bytes)?
+        assert live.truncated_live && !live.complete && live.duration_ticks.is_none()
+        assert live.cues == 0 && live.seeks.is_empty() && live.chapters.is_empty()
+        assert live.block_groups == 2 && live.simple_blocks == 3 && live.clusters == 2
+        let mid = inspect(bytes.view_of()[0..bytes.len()-4])?
+        assert mid.truncated_live && mid.block_groups == 1 && mid.simple_blocks == 3
+        if streaming {
+            for n in 0..bytes.len() { assert inspect(bytes.view_of()[0..n])?.truncated_live }
+        }
+    }
+    let disk = recording(false, true)?
+    for n in 0..disk.len() { assert inspect(disk.view_of()[0..n])?.truncated_live }
+}
+
+test "cluster time cap, barriers and crash-safe publication of the final index" {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { max_cluster_ms: 1000, barrier_per_cluster: true }, [test_track()], mut ops)?
+    w.push_sample(sample(0, 0, true), mut ops)?
+    w.push_sample(sample(1, 1_000_000_000, false), mut ops)?
+    let image: Vec<u8> = []
+    let barriers = 0u64
+    for op in ops { apply(mut image, op)?; if op is .Barrier { barriers += 1 } }
+    assert barriers == 1 && inspect(image)?.clusters == 2
+    ops.clear()
+    w.finalize(mut ops)?
+    let fenced = false
+    for op in ops {
+        apply(mut image, op)?
+        let r = inspect(image)?
+        if op is .Barrier { fenced = true; assert r.duration_ticks.is_none() && r.seeks.is_empty() }
+        if !fenced { assert !r.complete }
+        assert r.simple_blocks == 2
+    }
+    assert fenced && ops[ops.len()-1] is .FullSync && inspect(image)?.complete
+}
+
+test "scanner fuzz: split headers, payload lengths, corrupt metadata and arbitrary truncation" (seed: u64, mut tape: std.Tape) {
+    let mode = tape.pick(5)
+    let image = if mode == 0 { tape.bytes(300) } else { recording(mode == 1, true)? }
+    if mode == 2 { image.truncate(tape.pick(image.len() + 1)) }
+    else if mode != 0 {
+        let start = if mode == 3 && image.len() > SEEK_SLOT { SEEK_SLOT } else { 0u64 }
+        let at = start + tape.pick(image.len() - start)
+        if at < image.len() { image[at] = image[at] ^ (1 + tape.pick(255)).to_u8() }
+    }
+    let cut = tape.pick(image.len() + 1)
+    let scanner = Scanner.new()
+    let result = try {
+        scanner.push(image.view_of()[0..cut])?
+        scanner.push(image.view_of()[cut..image.len()])?
+        scanner.finish()?
+    }
+    if result is .Ok(r) {
+        assert r.complete != r.truncated_live
+        assert r.tracks.len() <= MAX_TRACKS && r.keyframes <= r.simple_blocks + r.block_groups
+    }
+}

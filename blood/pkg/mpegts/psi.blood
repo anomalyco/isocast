@@ -1,0 +1,211 @@
+namespace mpegts
+
+// PAT and PMT have a ten-bit maximum section_length of 1021, stricter
+// than the 4096-byte limit on private sections. Never size from the wire.
+priv const MAX_SECTION: u64 = 1024
+
+priv fn stream_type(codec: Codec) -> u8 {
+    match codec {
+        .H264 => 0x1b, .Hevc => 0x24, .Aac => 0x0f
+        .Av1 | .Opus => 6, .Other(kind) => kind
+    }
+}
+
+priv fn language_code(bytes: [u8]) -> bool {
+    if bytes.len() != 3 { return false }
+    for b in bytes {
+        let lower = b | 32
+        if lower < 'a' || lower > 'z' { return false }
+    }
+    true
+}
+
+priv fn finish_section(mut table: Vec<u8>) {
+    table.put_u16_be(1, 0xb000 | (table.len() + 1).to_u16())
+    let checksum = crc32(table)
+    table.push_u32_be(checksum)
+}
+
+priv fn make_pat(pid: u16) -> Vec<u8> {
+    let table: Vec<u8> = [0, 0, 0, 0, 1, 0xc1, 0, 0, 0, 1]
+    table.push_u16_be(0xe000 | pid)
+    finish_section(mut table)
+    table
+}
+
+priv fn make_pmt(pcr_pid: u16, streams: [Stream], version: u8) -> Vec<u8> fails { Error } {
+    let table: Vec<u8> = [2, 0, 0, 0, 1, 0xc1 | ((version & 31) << 1), 0, 0]
+    table.push_u16_be(0xe000 | pcr_pid)
+    table.push_u16_be(0xf000)
+    for stream in streams {
+        let kind = stream_type(stream.codec)
+        if kind == 0 || kind == 255 { fail .InvalidStream }
+        table.push(kind)
+        table.push_u16_be(0xe000 | stream.pid)
+        let at = table.len()
+        table.push_u16_be(0)
+        if stream.codec is .Opus | .Av1 {
+            table.push_u16_be(0x0504)
+            table.push_u32_be(if stream.codec == .Opus { 0x4f70_7573 } else { 0x4156_3031 })
+        }
+        if stream.language is .Some(code) {
+            if !language_code(code) { fail .InvalidLanguage }
+            table.push_u16_be(0x0a04)
+            table.push_str(code)
+            table.push(0)
+        }
+        table.put_u16_be(at, 0xf000 | (table.len() - at - 2).to_u16())
+        if table.len() + 4 > MAX_SECTION { fail .SizeLimit }
+    }
+    finish_section(mut table)
+    table
+}
+
+// A pointer's prefix may finish exactly one old section. Only its suffix
+// can begin new sections. A continuation cannot manufacture a fresh start.
+priv fn assemble(mut buf: Vec<u8>, bytes: [u8], allow_start: bool, mut ready: Vec<Vec<u8>>, mut output: Output) {
+    let pos = 0u64
+    while pos < bytes.len() {
+        if buf.is_empty() && (!allow_start || bytes[pos] == 0xff) { break }
+        while buf.len() < 3 && pos < bytes.len() {
+            buf.push(bytes[pos])
+            pos += 1
+        }
+        if buf.len() < 3 { break }
+        let end = 3 + (std.bytes.load_u16_be(buf, 1) & 0xfff).to_u64()
+        if (buf[1] & 0xf0) != 0xb0 || end < 12 || end > MAX_SECTION {
+            corrupt(mut output, .Section)
+            buf.clear()
+            break
+        }
+        let next = pos + std.num.min(end - buf.len(), bytes.len() - pos)
+        buf.push_bytes(bytes[pos..next])
+        pos = next
+        if buf.len() == end {
+            if crc32(buf) != 0 { corrupt(mut output, .Crc) }
+            else if (buf[5] & 1) != 0 { ready.push(std.mem.replace(mut buf, [])) }
+            buf.clear()
+        }
+    }
+}
+
+priv fn sections(mut buf: Vec<u8>, start: bool, payload: [u8], mut output: Output) -> Vec<Vec<u8>> {
+    let ready: Vec<Vec<u8>> = []
+    let pos = 0u64
+    if start {
+        pos = 1 + payload[0].to_u64()
+        if pos >= payload.len() {
+            buf.clear()
+            corrupt(mut output, .Section)
+            return ready
+        }
+        assemble(mut buf, payload[1..pos], false, mut ready, mut output)
+        if !buf.is_empty() {
+            corrupt(mut output, .Section)
+            buf.clear()
+        }
+    }
+    assemble(mut buf, payload[pos..], start, mut ready, mut output)
+    ready
+}
+
+@derive(Copy, Eq)
+priv struct Association {
+    priv number: u16
+    priv pid: u16
+    priv version: u8
+}
+
+priv fn parse_pat(d: [u8]) -> Option<Association> fails { Error } {
+    if d[0] != 0 || (d.len() - 12) % 4 != 0 || d[6] > d[7] { fail .Section }
+    // Select the first service of section zero; program zero is a NIT.
+    if d[6] != 0 { return .None }
+    let pos = 8u64
+    while pos < d.len() - 4 {
+        let number = std.bytes.load_u16_be(d, pos)
+        let pid = std.bytes.load_u16_be(d, pos + 2) & 0x1fff
+        if number != 0 {
+            if !valid_pid(pid) { fail .Section }
+            return .Some(.{ number, pid, version: (d[5] >> 1) & 31 })
+        }
+        pos += 4
+    }
+    .None
+}
+
+priv fn parse_stream(pid: u16, kind: u8, descriptors: [u8]) -> Stream fails { Error } {
+    let codec: Codec = match kind {
+        0x1b => .H264, 0x24 => .Hevc, 0x0f => .Aac, _ => .Other(kind)
+    }
+    let language: Option<str> = .None
+    let r = std.bytes.Reader.new(descriptors)
+    while r.remaining() != 0 {
+        let .Some(tag) = r.u8() else { fail .Section }
+        let .Some(size) = r.u8() else { fail .Section }
+        let .Some(value) = r.take(size.to_u64()) else { fail .Section }
+        if tag == 5 && kind == 6 && size >= 4 {
+            let id = std.bytes.load_u32_be(value, 0)
+            if id == 0x4f70_7573 { codec = .Opus }
+            if id == 0x4156_3031 { codec = .Av1 }
+        }
+        if tag == 10 && size >= 4 && language_code(value[..3]) && language.is_none() {
+            language = .Some(std.text.from_utf8_slice(value[..3]) ?? "")
+        }
+    }
+    Stream { pid, codec, language }
+}
+
+priv fn parse_pmt(d: [u8], pat: Association) -> ProgramInfo fails { Error } {
+    if d.len() < 16 || d[0] != 2 || d[6] != 0 || d[7] != 0
+        || std.bytes.load_u16_be(d, 3) != pat.number { fail .Section }
+    let pcr_pid = std.bytes.load_u16_be(d, 8) & 0x1fff
+    if pcr_pid != 0x1fff && (!valid_pid(pcr_pid) || pcr_pid == pat.pid) { fail .Section }
+    let streams: Vec<Stream> = []
+    let end = d.len() - 4
+    let pos = 12 + (std.bytes.load_u16_be(d, 10) & 0x0fff).to_u64()
+    if pos > end { fail .Section }
+    while pos < end {
+        if end - pos < 5 { fail .Section }
+        let pid = std.bytes.load_u16_be(d, pos + 1) & 0x1fff
+        let next = pos + 5 + (std.bytes.load_u16_be(d, pos + 3) & 0x0fff).to_u64()
+        if !valid_pid(pid) || pid == pat.pid || next > end { fail .Section }
+        for stream in streams {
+            if stream.pid == pid { fail .Section }
+        }
+        streams.push(parse_stream(pid, d[pos], d[pos + 5..next])?)
+        pos = next
+    }
+    ProgramInfo { program_number: pat.number, pmt_pid: pat.pid, pcr_pid,
+        pat_version: pat.version, version: (d[5] >> 1) & 31, streams }
+}
+
+test "a pointer finishes the previous PMT, publishes a codec switch and rejects a damaged update" {
+    let pat = make_pat(4096)
+    let old = make_pmt(100, [Stream { pid: 100, codec: .H264 }], 31)?
+    let next = make_pmt(100, [Stream { pid: 100, codec: .Hevc }], 0)?
+    let wire: Vec<u8> = []
+    let p = Writer { pid: 0 }
+    let w = Writer { pid: 4096 }
+    packetize(mut p, false, .None, [0u8], pat, mut wire)
+    packetize(mut w, false, .None, [0u8], old.view_of()[..2], mut wire)
+    let rest = old.slice(2, old.len())
+    rest.push_bytes(next)
+    rest.push(0xff)
+    packetize(mut w, false, .None, [(old.len() - 2).to_u8()], rest, mut wire)
+    old[5] = 0xc3
+    packetize(mut w, false, .None, [0u8], old, mut wire)
+    packetize(mut w, false, .None, [0u8], next, mut wire)
+    let v = Writer { pid: 100 }
+    let prefix = pes_header(.Hevc, 40, .None, 1)?
+    packetize(mut v, true, .None, prefix, b"x", mut wire)
+    let d = Demuxer.new(.{})
+    d.feed(wire)
+    d.flush()
+    let versions: Vec<u8> = []
+    while d.poll() is .Some(e) {
+        if e is .Program(info) { versions.push(info.version) }
+        if e is .Packet(u) { assert u.codec == .Hevc && u.discontinuity }
+    }
+    assert versions == [31u8, 0]
+    assert d.stats().crc_errors == 1 && d.stats().pes_emitted == 1
+}

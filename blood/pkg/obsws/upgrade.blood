@@ -1,0 +1,155 @@
+/// HTTP/1.1 server upgrade. Feed through the final CRLF only; subsequent bytes
+/// belong to the first frame. JSON is also the default for clients offering no protocol.
+namespace obsws
+
+pub const PREAUTH_LIMIT: u64 = 4096
+
+/// HTTP status during upgrade, WebSocket close code thereafter. Never includes peer data.
+@derive(Copy, Eq, Show)
+pub struct Error { pub code: u16 }
+
+pub struct Upgrade {
+    priv bytes: Vec<u8> = []
+    priv done: bool = false
+    priv origin: str = ""
+}
+
+pub fn Upgrade.new() -> Upgrade { Upgrade {} }
+
+priv fn has_token(value: str, token: str) -> bool {
+    for part in value.split_views(",") {
+        if part.trim_view().eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+priv fn valid_name(name: str) -> bool {
+    let bytes: [u8] = name
+    for c in bytes {
+        if !std.text.is_ascii_alnum(c) && !(c is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { return false }
+    }
+    name.len > 0
+}
+
+priv fn accept(header: str, origin: str) -> str fails { Error } {
+    let lines = header.split("\r\n")
+    if lines.len() < 3 { fail Error { code: 400 } }
+    let first = lines[0].split_views(" ")
+    if first.len() != 3 || first[0] != "GET" || !first[1].starts_with("/") || first[2] != "HTTP/1.1" || first[1].contains("\t") { fail Error { code: 400 } }
+    let host = false
+    let version = false
+    let upgrade = false
+    let connection = false
+    let offered = false
+    let json = false
+    let seen_origin = false
+    let key = ""
+    for i in 1..lines.len() - 2 {
+        let line = lines[i]
+        let colon = line.find(":") ?? line.len
+        if colon == line.len || !valid_name(line[0..colon]) { fail Error { code: 400 } }
+        let value = line[colon + 1..line.len].trim()
+        let name = line[0..colon].clone()
+        match name.ascii_lower_str() {
+            "host" => {
+                if host || value.len == 0 || value.contains(" ") || value.contains("\t") { fail Error { code: 400 } }
+                host = true
+            }
+            "origin" => {
+                if seen_origin || origin.len == 0 || value != origin { fail Error { code: 403 } }
+                seen_origin = true
+            }
+            "upgrade" => { upgrade = upgrade || has_token(value, "websocket") }
+            "connection" => { connection = connection || has_token(value, "upgrade") }
+            "sec-websocket-version" => {
+                if version || value != "13" { fail Error { code: 400 } }
+                version = true
+            }
+            "sec-websocket-key" => {
+                if key.len != 0 || value.len != 24 { fail Error { code: 400 } }
+                let raw = std.enc.base64_decode_vec(value, .Standard) ?? []
+                if raw.len() != 16 { fail Error { code: 400 } }
+                key = move value
+            }
+            "sec-websocket-protocol" => {
+                offered = true
+                for p in value.split_views(",") {
+                    if !valid_name(p.trim_view()) { fail Error { code: 400 } }
+                    if p.trim_view() == "obswebsocket.json" { json = true }
+                }
+            }
+            "transfer-encoding" => fail Error { code: 400 }
+            "content-length" => { if value != "0" { fail Error { code: 400 } } }
+            _ => {}
+        }
+    }
+    if !host || !version || !upgrade || !connection || key.len == 0 || (offered && !json) { fail Error { code: 400 } }
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let hash = std.enc.base64_str(digest, .Standard)
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $hash\r\n"
+    if json { response.push("Sec-WebSocket-Protocol: obswebsocket.json\r\n") }
+    response.push("\r\n")
+    response
+}
+
+pub fn Upgrade.push(mut u: Upgrade, byte: u8) -> Option<str> fails { Error } {
+    let n = u.bytes.len()
+    if u.done { fail Error { code: 400 } }
+    if n >= PREAUTH_LIMIT { fail Error { code: 431 } }
+    let cr = n > 0 && u.bytes[n - 1] == '\r'
+    if (byte == '\n') != cr || byte > 126 || (byte < 32 && !(byte is '\r' | '\n' | '\t')) { fail Error { code: 400 } }
+    u.bytes.push(byte)
+    if n >= 3 && byte == '\n' && u.bytes[n - 2] == '\n' {
+        u.done = true
+        let header = std.mem.take(mut u.bytes).into_str() ?? ""
+        return .Some(accept(header, u.origin)?)
+    }
+    if n + 1 == PREAUTH_LIMIT { fail Error { code: 431 } }
+    .None
+}
+
+priv const HTTP: str = "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+
+priv fn handshake(text: str) -> str fails { Error } {
+    let u = Upgrade.new()
+    let bytes: [u8] = text
+    for byte in bytes {
+        if u.push(byte)? is .Some(reply) { return reply }
+    }
+    fail Error { code: 400 }
+}
+
+test "RFC 6455 upgrade byte by byte and JSON negotiation" {
+    let reply = handshake("${HTTP}Sec-WebSocket-Protocol: other, obswebsocket.json\r\n\r\n")?
+    assert reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert reply.ends_with("Sec-WebSocket-Protocol: obswebsocket.json\r\n\r\n")
+    assert !handshake("$HTTP\r\n")?.contains("Protocol:")
+    assert (try handshake("${HTTP}OrIgIn: null\r\n\r\n")) is .Err(Error { code: 403 })
+    for field in ["Origin : null", "Sec-WebSocket-Key: duplicate", "Sec-WebSocket-Protocol: other", "Connection: keep\nAlive"] {
+        assert (try handshake("$HTTP$field\r\n\r\n")) is .Err(Error { code: 400 })
+    }
+    for (part, bad) in [("GET ", "POST "), ("1.1", "1.0"), (", Upgrade", ", UpgradeX"),
+        ("WebSocket\r\n", "h2c\r\n"), ("Version: 13", "Version: 12"), ("dGhl", "dG!l")] {
+        let broken = HTTP.replace(part, bad)
+        assert (try handshake("$broken\r\n")) is .Err(Error { code: 400 })
+    }
+    let big = ""
+    for _ in 0..PREAUTH_LIMIT { big.push("x") }
+    assert (try handshake(big)) is .Err(Error { code: 431 })
+}
+
+test "fuzz upgrade" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    bytes.push_str("${HTTP}Sec-WebSocket-Protocol: obswebsocket.json\r\n\r\n")
+    let index = t.pick(bytes.len())
+    bytes[index] = t.pick(256).to_u8()
+    let u = Upgrade.new()
+    for byte in bytes {
+        match try u.push(byte) {
+            .Err(e) => { assert e.code == 400 || e.code == 403; break }
+            .Ok(.Some(reply)) => { assert reply.starts_with("HTTP/1.1 101 "); break }
+            .Ok(.None) => {}
+        }
+    }
+    assert u.bytes.len() <= PREAUTH_LIMIT
+}

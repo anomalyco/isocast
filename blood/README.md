@@ -199,6 +199,13 @@ carries no Isocast-specific coupling.
 | `capture`, `display`, `mediagraph` | `[]` | Pluggable capture and multi-display/projection sink services (`OcclusionPolicy`, `KeyFill`, `Warp`, `SourceHealth`), typed DAG, demand propagation, IRL auto-failover, and 8-resource load governor |
 | `mediaio`, `mediaio.posix` | `[]` / `[.Fs]` | Positioned scatter-gather storage service (`Sim`/`Disabled`) and macOS/Linux `pwritev`, `F_NOCACHE`, barrier/full sync, atomic write, volume probe, and `opendir`/`readdir` leaf |
 | `tlsx`, `tlsx.awslc` | `[]` / `[.Random]` | Sans-I/O TLS 1.2/1.3, X.509 mTLS, and DTLS 1.2 + SRTP service (`Sim`/`Disabled`) and pinned `anomalyco/awslc` `v5.19.0-1` C11 provider |
+| `mpegts` | `[]` | Sans-I/O MPEG-TS muxer/demuxer (PAT/PMT/PCR/PES, CRC-32, 2-packet resync, CC recovery, 33-bit wrap, 1,316 B SRT datagrams) |
+| `mkv` | `[]` | Sans-I/O crash-safe Matroska (RFC 9559) and WebM muxer and scanner (`Cues`, chapters, HDR `Colour`, H.264/HEVC/AV1/VP9/FFV1/ProRes + AAC/Opus/FLAC/PCM) |
+| `rtp`, `webrtc` | `[]` | Sans-I/O RFC 7983 demux, RTP/RTCP, H.264/HEVC/Opus packetizers, `epoch`-safe `RtxBuffer`, `JitterBuffer`, pluggable `Srtp`/`Mac` services, STUN/ICE-lite, SDP, and WHIP/WHEP signaling |
+| `obsws` | `[]` | Sans-I/O RFC 6455 WebSocket + obs-websocket v5 session (117 typed commands, 4 KiB pre-auth cap, `Origin` check, SHA-256 auth, `RequestBatch`) |
+| `secrets` | `[]` | Redacted, zeroizing `Secret` wrapper and pluggable `Secrets` service (`Disabled`/`Memory`) |
+| `chat`, `chat.{twitch,youtube,kick}` | `[]` | Sanitized normalized chat/event `Hub` (multi-consumer cursors, dedup, moderation purge incl. quotes/pins, JSON/SSE) + sans-I/O Twitch IRCv3/EventSub, YouTube Live Chat, and Kick Pusher adapters |
+| `platform`, `platform.{twitch,youtube}` | `[]` | Pluggable account/stream-sync service, OAuth 2.0 PKCE S256 & device-code helpers, `rank_ingests`, and sans-I/O Twitch Helix & YouTube Data API v3 Live adapters |
 | `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
 
 `build-all.sh` and `build-windows.ps1` copy `pkg/` into a scratch directory,
