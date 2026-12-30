@@ -309,6 +309,18 @@ fn describe(change: &HistoryChange, before: &Value, after: &Value) -> String {
         return named;
     }
     let what = format!("{label}{}", short(&field.replace('_', " ")));
+    // VST3 state chunks are opaque base64; keep them out of summary lines.
+    if field.starts_with("audio_filters[")
+        && (field.ends_with(".state") || field.ends_with(".controller_state"))
+    {
+        return if change.after.is_null() {
+            format!("Removed {what}")
+        } else if change.before.is_null() {
+            format!("Saved {what}")
+        } else {
+            format!("Changed {what}")
+        };
+    }
     match (scalar(&change.before), scalar(&change.after)) {
         (Some(a), Some(b)) => format!("{what} {a} → {b}{suffix}"),
         (_, Some(b)) => format!("{what}: {b}{suffix}"),
@@ -428,6 +440,71 @@ mod tests {
                 .all(|s| !s.contains("device name") && !s.contains("device model")),
             "engine device metadata leaked into summary: {:?}",
             diff.summary
+        );
+    }
+
+    #[test]
+    fn summary_omits_raw_vst3_state_base64() {
+        let before = json!({
+            "sources": [{
+                "id": "music",
+                "kind": "tone",
+                "audio_filters": [{"id": "g", "kind": "vst3"}]
+            }],
+            "scenes": []
+        });
+        let saved = json!({
+            "sources": [{
+                "id": "music",
+                "kind": "tone",
+                "audio_filters": [{
+                    "id": "g",
+                    "kind": "vst3",
+                    "state": "AACAPgAAAAAAAAAA",
+                    "controller_state": "AEgAZQBsAGwAbw=="
+                }]
+            }],
+            "scenes": []
+        });
+        let changed = json!({
+            "sources": [{
+                "id": "music",
+                "kind": "tone",
+                "audio_filters": [{
+                    "id": "g",
+                    "kind": "vst3",
+                    "state": "AACAPwAAAAAAAAAA",
+                    "controller_state": "AEgAZQBsAGwAbw=="
+                }]
+            }],
+            "scenes": []
+        });
+        let d1 = compare(before.clone(), saved.clone());
+        assert!(
+            d1.summary
+                .iter()
+                .all(|s| !s.contains("AACAPg") && !s.contains("AEgAZQ")),
+            "{:?}",
+            d1.summary
+        );
+        assert!(
+            d1.summary.iter().any(|s| s.starts_with("Saved ")),
+            "{:?}",
+            d1.summary
+        );
+        let d2 = compare(saved.clone(), changed);
+        assert!(
+            d2.summary
+                .iter()
+                .all(|s| !s.contains("AACAPw") && s.starts_with("Changed ")),
+            "{:?}",
+            d2.summary
+        );
+        let d3 = compare(saved, before);
+        assert!(
+            d3.summary.iter().all(|s| s.starts_with("Removed ")),
+            "{:?}",
+            d3.summary
         );
     }
 }

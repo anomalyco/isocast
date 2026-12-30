@@ -970,6 +970,7 @@ const LINUX_EXECUTABLES: &[&str] = &[
     "isocast-browser",
     "isocast-media",
     "isocast-vst2",
+    "isocast-vst3",
 ];
 
 /// `coredumpctl info` fields kept before `Message:`, which comes last and is
@@ -1391,7 +1392,7 @@ fn marker_name(path: &Path) -> Option<(&str, &str, u32)> {
 fn report_process(process: &str) -> bool {
     matches!(
         process,
-        "isocastd" | "isocast" | "isocast-ui" | "isocast-rune" | "isocast-app"
+        "isocastd" | "isocast" | "isocast-ui" | "isocast-rune" | "isocast-app" | "isocast-vst3"
     )
 }
 
@@ -1484,6 +1485,7 @@ mod tests {
             "Isocast Engine-2026-12-23-000000.ips",
             "Isocast Engine_2026-12-23.ips",
             "isocast-rune-2026-12-23.ips",
+            "isocast-vst3-2026-12-23.ips",
             "IsocastCamera-2026-12-23.ips",
             "isocastd-2026-12-23.ips",
         ] {
@@ -1500,6 +1502,11 @@ mod tests {
         assert_eq!(
             super::marker_name(rune).map(|(_, name, pid)| (name, pid)),
             Some(("isocast-rune", 42))
+        );
+        let vst3 = std::path::Path::new("20261223T010203.000000000Z-43-isocast-vst3.run");
+        assert_eq!(
+            super::marker_name(vst3).map(|(_, name, pid)| (name, pid)),
+            Some(("isocast-vst3", 43))
         );
         assert!(super::safe_plugin_id("my-plugin-1"));
         assert!(!super::safe_plugin_id("../escape"));
@@ -1633,11 +1640,13 @@ mod linux_tests {
             {"time":6,"pid":15,"uid":1000,"exe":"/opt/isocast/isocast-ui"},
             {"time":7,"pid":16,"uid":1000,"exe":"/usr/bin/isocast-media"},
             {"time":8,"pid":17,"uid":1000,"exe":"/usr/bin/isocast-vst2"},
-            {"time":9,"pid":18,"uid":1000,"exe":"/opt/isocast/isocast-rune"}
+            {"time":9,"pid":18,"uid":1000,"exe":"/opt/isocast/isocast-rune"},
+            {"time":10,"pid":19,"uid":1000,"exe":"/usr/bin/isocast-vst3"}
         ]);
         assert_eq!(
             coredump_entries(entries.as_array().unwrap(), 1000),
             vec![
+                (10, 19, "isocast-vst3", "/usr/bin/isocast-vst3"),
                 (9, 18, "isocast-rune", "/opt/isocast/isocast-rune"),
                 (8, 17, "isocast-vst2", "/usr/bin/isocast-vst2"),
                 (7, 16, "isocast-media", "/usr/bin/isocast-media"),

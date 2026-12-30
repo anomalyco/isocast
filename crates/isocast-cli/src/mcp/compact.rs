@@ -1043,6 +1043,7 @@ fn person_only_method(method: &Method) -> Option<&'static str> {
         Method::LibraryImportObs(p) if p.stream_key => Some(" with stream_key"),
         Method::SpeedTest(p) if p.allow_live => Some(" with allow_live"),
         Method::TakeExportNle(p) if p.replace => Some(" with replace"),
+        Method::Vst3List(Some(p)) if p.rescan => Some(" with rescan"),
         Method::Status
         | Method::Devices
         | Method::Get(_)
@@ -1096,6 +1097,11 @@ fn person_only_method(method: &Method) -> Option<&'static str> {
         | Method::LibraryImport(_)
         | Method::LibraryImportObs(_)
         | Method::PluginList
+        | Method::Vst3List(_)
+        | Method::Vst3Params(_)
+        | Method::Vst3SetParam(_)
+        | Method::Vst3OpenEditor(_)
+        | Method::Vst3CloseEditor(_)
         | Method::DataGet(_)
         | Method::DataSet(_)
         | Method::DataDelete(_)
@@ -1204,6 +1210,7 @@ fn check_agent_may_call(method: &str, params: Option<&Value>) -> Result<(), Stri
         "library_import_obs" if flag("stream_key") == Some(true) => Some(" with stream_key"),
         "speed_test" if flag("allow_live") == Some(true) => Some(" with allow_live"),
         "take_export_nle" if flag("replace") == Some(true) => Some(" with replace"),
+        "vst3_list" if flag("rescan") == Some(true) => Some(" with rescan"),
         _ => None,
     };
     if let Some(suffix) = suffix {
@@ -2112,6 +2119,11 @@ mod tests {
                 "take_export_nle",
                 json!({ "replace": true }),
                 json!({ "replace": false }),
+            ),
+            (
+                "vst3_list",
+                json!({ "rescan": true }),
+                json!({ "rescan": false }),
             ),
         ] {
             let err = check_agent_may_call(method, Some(&blocked)).unwrap_err();

@@ -322,6 +322,29 @@ pub enum Method {
     /// Turn a plugin off (its process stops) or on again. Returns
     /// [`PluginChange`](crate::plugin::PluginChange).
     PluginSetEnabled(PluginEnableParams),
+    /// Installed native VST3 audio effect plugins in the machine's standard
+    /// VST3 folders (or `ISOCAST_VST3_PATH`), probed in an isolated helper
+    /// process. Params are optional: `{"method": "vst3_list"}` uses cached
+    /// results for unchanged bundles. Returns
+    /// [`Vst3Plugins`](crate::vst3::Vst3Plugins).
+    Vst3List(Option<crate::vst3::Vst3ListParams>),
+    /// Parameters, latency and editor state of a `kind = "vst3"` audio filter
+    /// in the live setup. Returns
+    /// [`Vst3ParamsInfo`](crate::vst3::Vst3ParamsInfo).
+    Vst3Params(crate::vst3::Vst3Target),
+    /// Set one normalized (`0.0..=1.0`) parameter on a `kind = "vst3"` audio
+    /// filter and save its updated plugin state to the live setup. Returns
+    /// [`Vst3ParamInfo`](crate::vst3::Vst3ParamInfo).
+    Vst3SetParam(crate::vst3::Vst3SetParamParams),
+    /// Open (or focus) a `kind = "vst3"` audio filter's native plugin window
+    /// on the engine's display. Local callers only. Returns
+    /// [`Vst3EditorStatus`](crate::vst3::Vst3EditorStatus).
+    Vst3OpenEditor(crate::vst3::Vst3Target),
+    /// Close a `kind = "vst3"` audio filter's native plugin window, saving any
+    /// pending state changes while keeping audio processing running. Local
+    /// callers only. Returns
+    /// [`Vst3EditorStatus`](crate::vst3::Vst3EditorStatus).
+    Vst3CloseEditor(crate::vst3::Vst3Target),
     /// Values from the data store (every key, the `keys` named, or those
     /// under a `prefix`) and its revision. Its params are optional:
     /// `{"method": "data_get"}` reads every key. Returns
@@ -759,6 +782,11 @@ define_method_names! {
     PluginAdd(_) => "plugin_add",
     PluginRemove(_) => "plugin_remove",
     PluginSetEnabled(_) => "plugin_set_enabled",
+    Vst3List(_) => "vst3_list",
+    Vst3Params(_) => "vst3_params",
+    Vst3SetParam(_) => "vst3_set_param",
+    Vst3OpenEditor(_) => "vst3_open_editor",
+    Vst3CloseEditor(_) => "vst3_close_editor",
     DataGet(_) => "data_get",
     DataSet(_) => "data_set",
     DataDelete(_) => "data_delete",
@@ -3322,7 +3350,7 @@ pub struct CanvasEngineInfo {
 pub struct PluginFilterInfo {
     /// Where the setup has it, like `sources[2].audio_filters[1]`.
     pub path: String,
-    /// `<plugin id>/<kind id>`.
+    /// `<plugin id>/<kind id>`, or `"vst3"` for a native VST3 filter.
     pub kind: String,
     /// What it filters for: `mix` (the program mix) or `iso` (a source's
     /// filtered ISO file).

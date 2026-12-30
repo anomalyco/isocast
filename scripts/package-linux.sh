@@ -1,6 +1,6 @@
 #!/bin/sh
 # Package a Linux build: dist/isocast-linux-<arch>.tar.gz holding isocast,
-# isocastd, isocast-ui and both source helpers (from BIN_DIR, default
+# isocastd, isocast-ui and the source and VST helpers (from BIN_DIR, default
 # target/release), the desktop entry, icons, install.sh and
 # README.txt (packaging/linux). No OpenH264: install.sh downloads Cisco's
 # binary on the user's computer.
@@ -17,7 +17,7 @@ name=isocast-linux-$arch
 out=dist/$name
 rm -rf "$out" "dist/$name.tar.gz"
 mkdir -p "$out"
-for exe in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2; do
+for exe in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
   test -x "$src" || { echo "package-linux: no $src" >&2; exit 1; }

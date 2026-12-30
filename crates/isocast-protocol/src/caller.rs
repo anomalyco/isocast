@@ -124,6 +124,12 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         Method::PluginAdd(_) | Method::PluginRemove(_) | Method::PluginSetEnabled(_) => {
             Some("plugins run programs on the engine's computer")
         }
+        Method::Vst3List(Some(params)) if params.rescan => {
+            Some("rescanning VST3 folders loads native plugins on the engine's computer")
+        }
+        Method::Vst3OpenEditor(_) | Method::Vst3CloseEditor(_) => {
+            Some("a VST3 plugin's window opens on the engine's own display")
+        }
         Method::DebugSet(_) => Some(
             "developer mode writes verbose logs and traces of everything on the engine's computer",
         ),
@@ -233,6 +239,9 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::LibraryImport(_)
         | Method::LibraryImportObs(_)
         | Method::PluginList
+        | Method::Vst3List(_)
+        | Method::Vst3Params(_)
+        | Method::Vst3SetParam(_)
         | Method::ChatRead(_)
         | Method::DataGet(_)
         | Method::DataSet(_)
@@ -289,6 +298,7 @@ fn method_label(method: &Method) -> String {
     match method {
         Method::BugReport(_) => format!("{name} with submit"),
         Method::TakeExportNle(_) => format!("{name} with replace"),
+        Method::Vst3List(_) => format!("{name} with rescan"),
         _ => name.to_string(),
     }
 }
@@ -321,6 +331,9 @@ mod tests {
             r#"{"method":"websocket_disable"}"#,
             r#"{"method":"websocket_enable"}"#,
             r#"{"method":"plugin_remove","params":{"id":"x"}}"#,
+            r#"{"method":"vst3_list","params":{"rescan":true}}"#,
+            r#"{"method":"vst3_open_editor","params":{"source":"mic","filter":"vst3"}}"#,
+            r#"{"method":"vst3_close_editor","params":{"source":"mic","filter":"vst3"}}"#,
             r#"{"method":"bug_report","params":{"submit":true}}"#,
             r#"{"method":"shared_frames","params":{}}"#,
             r#"{"method":"machine_cancel"}"#,
@@ -358,6 +371,10 @@ mod tests {
             r#"{"method":"show_list"}"#,
             r#"{"method":"show_get"}"#,
             r#"{"method":"show_chapters"}"#,
+            r#"{"method":"vst3_list"}"#,
+            r#"{"method":"vst3_list","params":{"rescan":false}}"#,
+            r#"{"method":"vst3_params","params":{"source":"mic","filter":"vst3"}}"#,
+            r#"{"method":"vst3_set_param","params":{"source":"mic","filter":"vst3","param_id":1,"value":0.5}}"#,
         ] {
             assert!(
                 remote.refusal(&method(json), "studio-pc").is_none(),

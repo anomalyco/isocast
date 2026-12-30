@@ -176,6 +176,7 @@ engine_executable="Isocast Engine"
 dmg="$output/Isocast-$version-arm64.dmg"
 entitlements="$root/scripts/release-entitlements.plist"
 app_entitlements="$root/scripts/release-app-entitlements.plist"
+vst3_entitlements="$root/scripts/release-vst3-entitlements.plist"
 camera_id=dev.isocast.isocastd.camera
 extension="$engine/Contents/Library/SystemExtensions/$camera_id.systemextension"
 camera_work="$output/work/camera"
@@ -189,10 +190,15 @@ verify_app() {
         printf '+ python3 scripts/vcam-package.py verify-release %q %s\n' "$engine" "$ad_hoc_flag"
         return 0
     fi
-    local bundle key
+    local bundle key signed_entitlements
     for bundle in "$app" "$engine"; do
+        signed_entitlements="$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null)" ||
+            die "could not inspect entitlements on $bundle"
+        if grep -Fq '<key>com.apple.security.cs.disable-library-validation</key>' <<<"$signed_entitlements"; then
+            die "$bundle must keep library validation enabled"
+        fi
         for key in com.apple.security.device.camera com.apple.security.device.audio-input; do
-            codesign -d --entitlements - --xml "$bundle" 2>/dev/null | grep -q "<key>$key</key>" ||
+            grep -Fq "<key>$key</key>" <<<"$signed_entitlements" ||
                 die "$bundle is missing the $key entitlement; camera/microphone would be denied without a prompt"
         done
         # Without it macOS denies the local network silently (#57).
@@ -201,14 +207,20 @@ verify_app() {
         /usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$bundle/Contents/Info.plist" 2>/dev/null | grep -qx '[[:space:]]*_isocast._tcp' ||
             die "$bundle doesn't declare _isocast._tcp in NSBonjourServices; finding remote engines would fail"
     done
+    local cli="$app/Contents/MacOS/isocast" vst3="$app/Contents/MacOS/isocast-vst3" bin info cli_entitlements
+    for bin in "$cli" "$vst3"; do
+        info="$(codesign -dvv "$bin" 2>&1)" ||
+            die "could not inspect signature on $bin"
+        printf '%s\n' "$info" | grep -E 'flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' >/dev/null ||
+            die "$bin is missing the hardened runtime flag"
+    done
+    codesign -d --entitlements - --xml "$vst3" 2>/dev/null | "$py" -c 'import plistlib,sys
+entitlements=plistlib.loads(sys.stdin.buffer.read())
+sys.exit(entitlements != {"com.apple.security.cs.disable-library-validation": True})' ||
+        die "$vst3 must carry only the library validation exception"
     # The CLI runs no engine, Wasmtime or capture devices in-process (record
     # launches Isocast Engine.app via IsolatedDaemon and disclaims TCC
     # responsibility), so it keeps the hardened runtime with no entitlements.
-    local cli="$app/Contents/MacOS/isocast" cli_info cli_entitlements
-    cli_info="$(codesign -dvv "$cli" 2>&1)" ||
-        die "could not inspect signature on $cli"
-    printf '%s\n' "$cli_info" | grep -E 'flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' >/dev/null ||
-        die "$cli is missing the hardened runtime flag"
     cli_entitlements="$(codesign -d --entitlements - --xml "$cli" 2>/dev/null)" ||
         die "could not inspect entitlements on $cli"
     case "$cli_entitlements" in
@@ -216,8 +228,8 @@ verify_app() {
     esac
     # Every stripped, signed Rust binary must keep its saved .dSYM's LC_UUID so
     # crash reports remain symbolicatable.
-    local bin dsym bin_uuid dsym_uuid
-    for bin in "$app/Contents/MacOS/$app_executable" "$app/Contents/MacOS/isocast" "$engine/Contents/MacOS/$engine_executable"; do
+    local dsym bin_uuid dsym_uuid
+    for bin in "$app/Contents/MacOS/$app_executable" "$cli" "$vst3" "$engine/Contents/MacOS/$engine_executable"; do
         dsym="$dsym_dir/$(basename "$bin").dSYM/Contents/Resources/DWARF/$(basename "$bin")"
         bin_uuid="$(xcrun dwarfdump --uuid "$bin" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
         dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
@@ -324,10 +336,10 @@ run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Res
 # deduplication pass (rustc invokes cc without -O*, skipping it; -O2 is a
 # standard driver flag across Xcode versions and matches -Wl,-deduplicate).
 # With --target set, Cargo keeps these flags off host build scripts and
-# proc-macros, and the macOS build has no cdylib targets. Build only the three
+# proc-macros, and the macOS build has no cdylib targets. Build only the four
 # shipped bins (skip the Linux-only isocast-vst2 stub): isocast-rune with
 # --no-default-features to drop rune/tooling (headless dev flags and loopback
-# OTLP auto-enable), isocastd with --profile dist (panic = "unwind", ThinLTO),
+# OTLP auto-enable), isocastd and isocast-vst3 with --profile dist (ThinLTO),
 # and isocast with --profile dist-cli (panic = "abort", fat LTO, no daemon
 # feature unification).
 target_rustflags="-C target-cpu=apple-m1 -C link-arg=-O2 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
@@ -338,7 +350,7 @@ run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p isocast-daemon --bin isocastd
+    -p isocast-daemon --bin isocastd -p isocast-vst3 --bin isocast-vst3
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist-cli --target aarch64-apple-darwin \
@@ -401,6 +413,7 @@ print(f"archived {dsym} (UUID {u_dsym}, __debug_line {int(m.group(1),16)} bytes)
 }
 stage_binary "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
 stage_binary "$cli_binary_dir/isocast" "$app/Contents/MacOS/isocast"
+stage_binary "$binary_dir/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"
 stage_binary "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
 # that activates it (OSSystemExtensionRequest on the first Start).
@@ -547,6 +560,7 @@ fi
 sign "${sign_args[@]}" --entitlements "$output/work/camera.entitlements" "$extension"
 sign "${sign_args[@]}" --entitlements "$output/work/engine.entitlements" "$engine"
 sign "${sign_args[@]}" "$app/Contents/MacOS/isocast"
+sign "${sign_args[@]}" --entitlements "$vst3_entitlements" "$app/Contents/MacOS/isocast-vst3"
 sign "${sign_args[@]}" --entitlements "$app_entitlements" "$app"
 run codesign --verify --deep --strict --verbose=2 "$app"
 
@@ -571,7 +585,7 @@ w=Path(sys.argv[1]); app=w/"Isocast.app"; target=sys.argv[4]
 executable=plistlib.loads((app/"Contents/Info.plist").read_bytes())["CFBundleExecutable"]
 engine="Contents/Helpers/Isocast Engine.app/Contents"
 camera=f"{engine}/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension/Contents"
-paths=[f"Contents/MacOS/{executable}","Contents/MacOS/isocast","Contents/Info.plist",
+paths=[f"Contents/MacOS/{executable}","Contents/MacOS/isocast","Contents/MacOS/isocast-vst3","Contents/Info.plist",
        f"{engine}/MacOS/{sys.argv[9]}",f"{engine}/Info.plist",
        f"{camera}/MacOS/IsocastCamera",f"{camera}/Info.plist"]
 if sys.argv[3]!="ad-hoc": paths+=[f"{engine}/embedded.provisionprofile",f"{camera}/embedded.provisionprofile"]

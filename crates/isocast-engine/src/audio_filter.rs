@@ -22,6 +22,7 @@ use isocast_protocol::{AudioFilter, AudioFilterKind, Detection, Setup};
 use nnnoiseless::DenoiseState;
 
 use crate::SAMPLE_RATE;
+use crate::vst3::Vst3Processor;
 use crate::wasm::{Place, PluginFilter, Reports};
 
 /// How long a peak level is held before it falls: a tone above 50 Hz
@@ -105,11 +106,13 @@ impl LiveAudioFilters {
 
     /// Where source `id`'s chain that filters for `runs_in` (`mix`,
     /// `monitor` or `iso`) is, for its plugin filters' reports.
-    pub(crate) fn place(&self, id: &str, runs_in: &'static str) -> Place {
+    pub(crate) fn place(&self, id: &str, runs_in: &'static str, primary: bool) -> Place {
         let filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
         Place {
             source: filters.get(id).map(|(i, _)| *i),
+            source_id: id.to_string(),
             runs_in,
+            primary,
             reports: self.reports.clone(),
         }
     }
@@ -145,8 +148,12 @@ impl AudioChain {
     /// the new role (for example, releasing a VST2 worker in a monitor).
     pub(crate) fn set_place(&mut self, place: Place) {
         if self.place.runs_in != place.runs_in {
+            self.links.retain(|link| {
+                !matches!(link.processor, Processor::Plugin(_) | Processor::Vst3(_))
+            });
+        } else if self.place.primary != place.primary || self.place.source_id != place.source_id {
             self.links
-                .retain(|link| !matches!(link.processor, Processor::Plugin(_)));
+                .retain(|link| !matches!(link.processor, Processor::Vst3(_)));
         }
         self.place = place;
     }
@@ -169,7 +176,9 @@ impl AudioChain {
                 _ if !filter.enabled
                     && matches!(
                         filter.kind,
-                        AudioFilterKind::Plugin(_) | AudioFilterKind::NoiseSuppression(_)
+                        AudioFilterKind::Plugin(_)
+                            | AudioFilterKind::Vst3(_)
+                            | AudioFilterKind::NoiseSuppression(_)
                     ) =>
                 {
                     Processor::Gain(1.0)
@@ -178,7 +187,7 @@ impl AudioChain {
                     link.processor.set(&filter.kind);
                     link.processor
                 }
-                _ => Processor::new(&filter.kind, self.channels, &self.place, index),
+                _ => Processor::new(&filter.kind, key, self.channels, &self.place, index),
             };
             self.links.push(Link {
                 key: key.to_string(),
@@ -187,28 +196,34 @@ impl AudioChain {
                 processor,
             });
         }
-        self.enabled().any(
-            |link| matches!(&link.processor, Processor::Plugin(plugin) if plugin.needs_lookahead()),
-        )
+        self.enabled().any(|link| match &link.processor {
+            Processor::Plugin(plugin) => plugin.needs_lookahead(),
+            Processor::Vst3(vst3) => vst3.needs_lookahead(),
+            _ => false,
+        })
     }
 
     /// The sound starts afresh after a gap: plugin filters forget what
     /// came before (built-in ones carry on, as they always have).
     pub(crate) fn reset(&mut self) {
         for link in self.links.iter_mut().filter(|link| link.enabled) {
-            if let Processor::Plugin(plugin) = &mut link.processor {
-                plugin.reset();
+            match &mut link.processor {
+                Processor::Plugin(plugin) => plugin.reset(),
+                Processor::Vst3(vst3) => vst3.reset(),
+                _ => {}
             }
         }
     }
 
-    /// A microphone privacy cut also discards built-in filters' delayed
-    /// samples. Plugins reset on the next prime, as after an ordinary gap.
+    /// A microphone privacy cut also discards built-in filters' and VST3
+    /// helpers' delayed samples. Wasm plugins reset on the next prime, as
+    /// after an ordinary gap.
     pub(crate) fn clear_history(&mut self) {
         for link in &mut self.links {
             match &mut link.processor {
                 Processor::Suppressor(s) => *s = Suppressor::new(self.channels),
                 Processor::Equalizer(eq) => eq.channels.fill_with(Bands::new),
+                Processor::Vst3(vst3) => vst3.reset(),
                 _ => {}
             }
         }
@@ -229,17 +244,35 @@ impl AudioChain {
         self.enabled().filter_map(|link| link.processor.sidechain())
     }
 
+    /// Each enabled sidechain source and how many frames ahead of this
+    /// chain's output timestamp its filter reads (the remaining latency of
+    /// that filter and everything after it).
+    pub(crate) fn sidechain_ahead(&self) -> Vec<(&str, usize)> {
+        let total = self.latency();
+        let mut prefix = 0usize;
+        let mut out = Vec::new();
+        for link in self.enabled() {
+            if let Some(id) = link.processor.sidechain() {
+                out.push((id, total.saturating_sub(prefix)));
+            }
+            prefix += link.processor.latency();
+        }
+        out
+    }
+
     fn enabled(&self) -> impl Iterator<Item = &Link> {
         self.links.iter().filter(|link| link.enabled)
     }
 
-    /// Adopt any plugin instances that finished building off-thread so
-    /// [`AudioChain::latency`] reflects them before the caller reads
-    /// lookahead.
+    /// Adopt any plugin instances that finished building off-thread (and any
+    /// updated VST3 latency) so [`AudioChain::latency`] reflects them before
+    /// the caller reads lookahead.
     pub(crate) fn poll(&mut self) {
         for link in self.links.iter_mut().filter(|link| link.enabled) {
-            if let Processor::Plugin(plugin) = &mut link.processor {
-                plugin.poll();
+            match &mut link.processor {
+                Processor::Plugin(plugin) => plugin.poll(),
+                Processor::Vst3(vst3) => vst3.poll(),
+                _ => {}
             }
         }
     }
@@ -260,6 +293,30 @@ impl AudioChain {
             let key = link.processor.sidechain().map(key);
             link.processor.process(samples, self.channels, key);
             sanitize_samples(samples);
+        }
+    }
+
+    /// Like [`AudioChain::process`], passing each sidechain link the total
+    /// latency (in frames) of earlier enabled links so the caller can supply
+    /// the sidechain source's audio aligned to the exact frames entering that
+    /// link (`input_start - prefix_latency`).
+    pub(crate) fn process_aligned(
+        &mut self,
+        samples: &mut [f32],
+        key: &dyn Fn(&str, usize) -> Option<Vec<f32>>,
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        sanitize_samples(samples);
+        let mut prefix = 0usize;
+        for link in self.links.iter_mut().filter(|link| link.enabled) {
+            let link_latency = link.processor.latency();
+            let owned = link.processor.sidechain().map(|id| key(id, prefix));
+            let borrowed = owned.as_ref().map(|opt| opt.as_deref());
+            link.processor.process(samples, self.channels, borrowed);
+            sanitize_samples(samples);
+            prefix += link_latency;
         }
     }
 }
@@ -292,7 +349,8 @@ impl AudioStage {
         let revision = self.live.revision();
         if self.revision != Some(revision) {
             self.revision = Some(revision);
-            self.chain.set_place(self.live.place(&self.id, "iso"));
+            self.chain
+                .set_place(self.live.place(&self.id, "iso", false));
             self.chain.update(&self.live.of(&self.id));
         }
     }
@@ -301,6 +359,7 @@ impl AudioStage {
     /// captured they belong (the chain's latency).
     pub(crate) fn process(&mut self, samples: &[f32]) -> (Vec<f32>, usize) {
         self.sync();
+        self.chain.poll();
         let mut samples = samples.to_vec();
         if !self.chain.is_empty() {
             self.chain.process(&mut samples, &|_| None);
@@ -323,14 +382,27 @@ enum Processor {
     Equalizer(Equalizer),
     /// A plugin's filter: a WebAssembly component or isolated effect.
     Plugin(Box<PluginFilter>),
+    /// A native VST3 audio effect running in an isolated `isocast-vst3` helper.
+    Vst3(Box<Vst3Processor>),
 }
 
 impl Processor {
     /// A new processor for `kind`, filter `index` of a chain at `place`.
-    fn new(kind: &AudioFilterKind, channels: usize, place: &Place, index: usize) -> Self {
+    fn new(
+        kind: &AudioFilterKind,
+        key: &str,
+        channels: usize,
+        place: &Place,
+        index: usize,
+    ) -> Self {
         let mut processor = match kind {
             AudioFilterKind::Plugin(plugin) => {
                 return Self::Plugin(Box::new(PluginFilter::new(plugin, channels, place, index)));
+            }
+            AudioFilterKind::Vst3(vst3) => {
+                return Self::Vst3(Box::new(Vst3Processor::new(
+                    vst3, key, channels, place, index,
+                )));
             }
             AudioFilterKind::Gain(_) => Self::Gain(1.0),
             AudioFilterKind::InvertPolarity(_) => Self::Invert,
@@ -408,6 +480,7 @@ impl Processor {
                     .map(|db| f64::from(amplitude(db)));
             }
             (Self::Plugin(filter), AudioFilterKind::Plugin(plugin)) => filter.set(plugin),
+            (Self::Vst3(filter), AudioFilterKind::Vst3(vst3)) => filter.set(vst3),
             _ => {}
         }
     }
@@ -416,6 +489,7 @@ impl Processor {
         match self {
             Self::Suppressor(_) => Suppressor::LATENCY,
             Self::Plugin(filter) => filter.latency(),
+            Self::Vst3(filter) => filter.latency(),
             _ => 0,
         }
     }
@@ -424,6 +498,7 @@ impl Processor {
         match self {
             Self::Dynamics(dynamics) => dynamics.sidechain.as_deref(),
             Self::Plugin(filter) => filter.sidechain(),
+            Self::Vst3(filter) => filter.sidechain(),
             _ => None,
         }
     }
@@ -440,6 +515,7 @@ impl Processor {
             Self::Limiter(limiter) => limiter.process(samples, channels),
             Self::Equalizer(equalizer) => equalizer.process(samples, channels),
             Self::Plugin(filter) => filter.process(samples, key.flatten()),
+            Self::Vst3(filter) => filter.process(samples, channels, key.flatten()),
         }
     }
 }

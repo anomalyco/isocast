@@ -864,6 +864,7 @@ impl Daemon {
                 callers::machine_name()
             )));
         }
+        crate::vst3::check_restricted_setup(new, old)?;
         let roots = self.caller_roots();
         let had: Vec<String> = old
             .map(|old| old.file_paths().into_iter().map(|(_, p)| p).collect())

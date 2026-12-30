@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Debian package of a Linux build: dist/isocast_<version>-1~<distro>_<arch>.deb
-# with the CLI, engine, desktop and source helpers in /usr/bin (from BIN_DIR), the
+# with the CLI, engine, desktop and helpers in /usr/bin (from BIN_DIR), the
 # per-user isocast-openh264-install command (packaging/linux/install.sh),
 # the desktop entry and icon in /usr/share, and the docs, notices and
 # Cisco's licence in /usr/share/doc/isocast. No OpenH264. Only Ubuntu
@@ -33,8 +33,8 @@ rm -rf "$work" "dist/$name.deb"
 mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/isocast" \
   "$root/usr/share/applications" "$root/usr/share/icons"
 
-# Both helpers must come from the same distribution build as isocastd.
-exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2"
+# All helpers must come from the same distribution build as isocastd.
+exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi

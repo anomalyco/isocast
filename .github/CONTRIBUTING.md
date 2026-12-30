@@ -93,7 +93,7 @@ libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev`), then
 build and check the app and engine:
 
 ```sh
-cargo build --release --locked -p isocast-rune -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media
+cargo build --release --locked -p isocast-rune -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media -p isocast-vst3
 cargo clippy --release --locked --all-targets -p isocast-rune -p isocast-protocol -p isocast-diagnostics -p isocast-browser -- -D warnings
 cargo test --release --locked -p isocast-rune -p isocast-protocol -p isocast-diagnostics -p isocast-browser
 ```

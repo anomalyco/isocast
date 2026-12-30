@@ -616,6 +616,7 @@ impl<P: Platform> ProgramTapSource<P> {
         for (id, channels, _) in inputs.iter().filter(|(_, _, mixed)| !*mixed) {
             mixer.add_key(id.clone(), *channels, settings(id));
         }
+        mixer.set_primary(false);
         mixer.set_filters(filters.clone());
         let missed = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -4446,6 +4447,7 @@ fn ensure_mixer<P: Platform>(
             meter.clone(),
             program.clone(),
         );
+        mixer.set_primary(canvas.is_main());
         mixer.set_filters(inner.control.audio_filters.clone());
         mixer.set_nudge(tx.clone());
         let (edit, edits) = mpsc::channel();

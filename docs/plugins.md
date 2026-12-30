@@ -40,10 +40,11 @@ autostart = true
 ```
 
 - It may call only the methods in `permissions.methods`; anything else is
-  refused. Twenty-two methods can't be granted at all (defined in
+  refused. Twenty-four methods can't be granted at all (defined in
   `UNGRANTABLE` in `crates/isocast-protocol/src/plugin.rs`):
   - **Plugins:** `plugin_add`, `plugin_set_enabled` (could install or enable
     plugins with broader grants) and `plugin_remove`.
+  - **VST3 plugin windows:** `vst3_open_editor` and `vst3_close_editor`.
   - **obs-websocket:** `websocket_enable` and `websocket_disable`. The
     obs-websocket server acts outside any plugin's grant: it answers a fixed
     list of supported obs-websocket requests and treats clients as network

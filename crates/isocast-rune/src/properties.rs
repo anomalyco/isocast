@@ -16,6 +16,8 @@ mod hidden;
 mod schema;
 pub(crate) use schema::humanize;
 mod transform;
+mod vst3;
+pub(crate) use vst3::poll;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -39,6 +41,7 @@ pub struct State {
     renames: BTreeMap<(&'static str, String), String>,
     clipboard: Option<(&'static str, Value)>,
     item: Option<transform::Item>,
+    vst3: vst3::Rack,
     menu: String,
     // A field can temporarily hold "-", "1." or incomplete JSON. Only its
     // parsed value belongs in the draft; don't lose the user's spelling.
@@ -180,6 +183,7 @@ pub fn open(s: &mut App, source_id: &str) {
         state.filter = filters::first(&state);
     }
     state.clipboard = s.properties.clipboard.take();
+    state.vst3 = std::mem::take(&mut s.properties.vst3);
     s.properties = state;
     s.open_dialog("properties", source_id);
     if devices::uses_devices(s.properties.kind()) {
@@ -410,6 +414,8 @@ enum Then {
     Close,
     /// Edit this filter, a mask, on the picture.
     EditMask(usize),
+    /// Open the selected VST3 plugin's own window.
+    OpenPlugin,
 }
 
 impl Then {
@@ -422,6 +428,10 @@ impl Then {
                 s.close_dialog();
                 crate::canvas::edit_filter(s, &id, at);
             }
+            Self::OpenPlugin => {
+                reload(s);
+                s.properties.vst3.open = true;
+            }
         }
     }
 }
@@ -430,6 +440,7 @@ fn apply(s: &mut App, then: Then) {
     if s.properties.saving {
         return;
     }
+    vst3::sync(s);
     let patch = match patch(s) {
         Ok(patch) => patch,
         Err(message) => {
@@ -818,7 +829,7 @@ fn line(label: &str, control: El) -> El {
                 .min_h(28.)
                 .center_y()
                 .justify_end()
-                .child(kit::muted(label).shrink().wrap()),
+                .child(kit::muted(label).shrink().wrap_anywhere()),
         )
         .child(col().grow(1.).flex_basis(0.).min_w(0.).child(control))
 }

@@ -76,6 +76,7 @@ impl AudioFilter {
     pub fn sidechain(&self) -> Option<&str> {
         match &self.kind {
             AudioFilterKind::Compressor(compressor) => compressor.sidechain_source.as_deref(),
+            AudioFilterKind::Vst3(vst3) => vst3.sidechain_source.as_deref(),
             AudioFilterKind::Plugin(plugin) => plugin
                 .params
                 .get(crate::plugin::SIDECHAIN_PARAM)
@@ -403,6 +404,81 @@ impl Check for Equalizer {
     }
 }
 
+/// A native VST3 audio effect plugin, hosted in an isolated `isocast-vst3`
+/// helper process. Run `isocast vst3 list` (or `vst3_list`) to see installed
+/// effects in the machine's standard VST3 folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Vst3Filter {
+    /// Path to the `.vst3` bundle inside a standard VST3 folder (or
+    /// `ISOCAST_VST3_PATH`). Omitted: the filter passes audio through until a
+    /// plugin is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// Canonical 32-character hex VST3 class id (from `vst3_list`). Required
+    /// when a bundle contains more than one audio effect; optional when it
+    /// contains only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_id: Option<String>,
+    /// Display name recorded when the plugin was picked, shown if the bundle
+    /// is missing on another machine. Never used to locate or load code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_name: Option<String>,
+    /// The id of another audio source routed into the plugin's auxiliary
+    /// (sidechain) input bus, for plugins that expose one (for example,
+    /// ducking music under a microphone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain_source: Option<String>,
+    /// Base64-encoded VST3 component state (`IComponent::getState`), at most
+    /// 1 MiB decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Base64-encoded VST3 edit-controller state (`IEditController::getState`),
+    /// when separate from `state`, at most 1 MiB decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_state: Option<String>,
+}
+
+impl Check for Vst3Filter {
+    fn check(&self, path: &str, issues: &mut Issues) {
+        if let Some(plugin) = &self.plugin {
+            if plugin.trim().is_empty() || plugin.contains('\0') {
+                issues.add(
+                    format!("{path}.plugin"),
+                    "give a .vst3 bundle path from `isocast vst3 list`, or omit it",
+                );
+            } else if !plugin.to_ascii_lowercase().ends_with(".vst3") {
+                issues.add(
+                    format!("{path}.plugin"),
+                    format!("{plugin:?} must end with `.vst3`"),
+                );
+            }
+        }
+        if let Some(cid) = &self.class_id
+            && !crate::vst3::is_valid_class_id(cid)
+        {
+            issues.add(
+                format!("{path}.class_id"),
+                format!("{cid:?} must be 32 hexadecimal digits (from `isocast vst3 list`)"),
+            );
+        }
+        if let Some(name) = &self.plugin_name
+            && name.len() > 256
+        {
+            issues.add(format!("{path}.plugin_name"), "must be at most 256 bytes");
+        }
+        if let Some(state) = &self.state
+            && let Err(why) = crate::vst3::check_state_base64(state)
+        {
+            issues.add(format!("{path}.state"), why);
+        }
+        if let Some(state) = &self.controller_state
+            && let Err(why) = crate::vst3::check_state_base64(state)
+        {
+            issues.add(format!("{path}.controller_state"), why);
+        }
+    }
+}
+
 /// Check source `source`'s audio filters (at `path`, like `sources[2]`):
 /// that it has sound, ids, settings, and sidechain sources among `audio`.
 pub(crate) fn check_chain(path: &str, source: &Source, audio: &[&str], issues: &mut Issues) {
@@ -641,6 +717,7 @@ audio_filter_kinds! {
     "expander" => Expander(Expander),
     "upward_compressor" => UpwardCompressor(UpwardCompressor),
     "equalizer" => Equalizer(Equalizer),
+    "vst3" => Vst3(Vst3Filter),
 }
 
 #[cfg(test)]
@@ -682,5 +759,46 @@ mod tests {
         assert!(sidechain.ends_with("valid: voice"), "{sidechain}");
         assert!(at("sources.music.audio_filters[1].ratio").is_some());
         assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn vst3_filter_validates_fields_and_sidechain() {
+        let setup: Setup = toml::from_str(
+            r##"
+            version = 1
+            name = "t"
+            canvas = { width = 16, height = 16, fps = 30 }
+            [[sources]]
+            id = "music"
+            kind = "tone"
+            audio_filters = [
+              { id = "empty", kind = "vst3" },
+              { id = "ok", kind = "vst3", plugin = "/Library/Audio/Plug-Ins/VST3/Comp.vst3", class_id = "0123456789abcdef0123456789ABCDEF", plugin_name = "Comp", sidechain_source = "voice", state = "AQID", controller_state = "BA==" },
+              { id = "bad", kind = "vst3", plugin = "/tmp/not-a-bundle.dylib", class_id = "xyz", sidechain_source = "music", state = "not base64!", controller_state = "A=B=" },
+            ]
+            [[sources]]
+            id = "voice"
+            kind = "tone"
+            [recording]
+            folder = "."
+            program = { enabled = false, encoder = { codec = "hevc" } }
+            "##,
+        )
+        .unwrap();
+        assert_eq!(setup.sources[0].audio_filters[0].sidechain(), None);
+        assert_eq!(setup.sources[0].audio_filters[1].sidechain(), Some("voice"));
+        let found = setup.validate();
+        let paths: Vec<&str> = found.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "sources.music.audio_filters[2].plugin",
+                "sources.music.audio_filters[2].class_id",
+                "sources.music.audio_filters[2].state",
+                "sources.music.audio_filters[2].controller_state",
+                "sources.music.audio_filters[2].sidechain_source",
+            ],
+            "{found:?}"
+        );
     }
 }

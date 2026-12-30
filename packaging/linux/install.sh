@@ -5,7 +5,7 @@
 # Cisco. Nothing system-wide, no root.
 #
 #   ./install.sh                     install (and download OpenH264)
-#   ./install.sh --engine-only       install the CLI, daemon and source helpers; no desktop UI
+#   ./install.sh --engine-only       install the CLI, daemon and helpers; no desktop UI
 #   ./install.sh --no-openh264       install without downloading OpenH264
 #   ./install.sh --openh264          (re)install only Cisco's OpenH264
 #   ./install.sh --remove-openh264   remove only Cisco's OpenH264 (the
@@ -241,7 +241,7 @@ fi
 # The tarball doesn't have a package manager to resolve dependencies. Check
 # linked libraries (including the browser helper), then those the graphics
 # backend opens on demand. Warn rather than blocking a headless installation.
-exes='isocast isocastd isocast-media isocast-browser isocast-vst2'
+exes='isocast isocastd isocast-media isocast-browser isocast-vst2 isocast-vst3'
 checks='isocast isocastd'
 graphics='libvulkan.so.1 libpipewire-0.3.so.0'
 if [ "$engine_only" = 0 ]; then

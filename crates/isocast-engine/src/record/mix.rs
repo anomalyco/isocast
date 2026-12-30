@@ -1023,6 +1023,10 @@ struct Input {
     /// The next session sample its filters take, ahead of the block being
     /// mixed by their latency; `None` to start afresh.
     fed: Option<i64>,
+    /// Exclusive end of session samples in `frames` that have already been
+    /// filtered in place (may run ahead of the current mix block when another
+    /// input's latency-bearing filter reads this input as a sidechain).
+    filtered_until: Option<i64>,
     /// When a packet last arrived (or when this input joined), used to
     /// skip idle sparse inputs during stop drain.
     last_seen: Option<Time>,
@@ -1047,6 +1051,7 @@ impl Input {
             chain: AudioChain::new((channels as usize).clamp(1, 2)),
             last_latency: 0,
             fed: None,
+            filtered_until: None,
             last_seen: None,
             mixed,
         }
@@ -1076,13 +1081,20 @@ impl Input {
         Some(sound)
     }
 
-    /// Run its filters, in place, on its `count` frames from session
-    /// sample `at`. A chain that delays the sound (noise suppression) is
+    /// Run its filters, in place, over session samples `at..target_end`
+    /// (skipping any prefix already filtered ahead for a downstream
+    /// sidechain). A chain that delays the sound (noise suppression, VST3) is
     /// fed that much further ahead, so what comes out lands where it was
-    /// captured. A muted input is skipped and starts afresh when unmuted.
-    fn filter<'k>(&mut self, at: i64, count: usize, key: &dyn Fn(&str) -> Option<&'k [f32]>) {
+    /// captured, and each sidechain link receives `key(id, from - prefix, len)`
+    /// aligned to the exact frames entering that link. A muted input is
+    /// skipped and starts afresh when unmuted.
+    fn filter_until(&mut self, at: i64, target_end: i64, key: &SidechainKey<'_>) {
         if self.chain.is_empty() || self.off_air || self.settings.muted {
             self.fed = None;
+            return;
+        }
+        let start = self.filtered_until.map_or(at, |until| until.max(at));
+        if target_end <= start {
             return;
         }
         self.chain.poll();
@@ -1092,24 +1104,27 @@ impl Input {
             self.fed = None;
         }
         let latency = current_latency as i64;
-        let end = at + count as i64 + latency;
-        let fed = self.fed.filter(|fed| (at..=end).contains(fed));
+        let end = target_end + latency;
+        let fed = self.fed.filter(|fed| (start..=end).contains(fed));
         if fed.is_none() {
             // Starting afresh (first, after a gap or a mute).
             self.chain.reset();
         }
-        let from = fed.unwrap_or(at);
+        let from = fed.unwrap_or(start);
+        let len = (end - from) as usize;
         let channels = self.channels.clamp(1, 2);
-        let mut samples = vec![0.0; (end - from) as usize * channels];
+        let mut samples = vec![0.0; len * channels];
         for (k, frame) in samples.chunks_exact_mut(channels).enumerate() {
             if let Some(stereo) = self.frame(from + k as i64) {
                 frame.copy_from_slice(&stereo[..channels]);
             }
         }
-        self.chain.process(&mut samples, key);
+        self.chain.process_aligned(&mut samples, &|id, prefix| {
+            key(id, from - prefix as i64, len)
+        });
         for (k, frame) in samples.chunks_exact(channels).enumerate() {
             let t = from + k as i64 - latency;
-            if t >= at
+            if t >= start
                 && let Some(stereo) = self.frame_mut(t)
             {
                 *stereo = [
@@ -1118,6 +1133,7 @@ impl Input {
                 ];
             }
         }
+        self.filtered_until = Some(target_end);
         let after_latency = self.chain.latency();
         if after_latency != current_latency {
             self.last_latency = after_latency;
@@ -1134,6 +1150,7 @@ impl Input {
             if self.mic_cut.is_some() {
                 self.frames.clear();
                 self.fed = None;
+                self.filtered_until = None;
                 self.chain.clear_history();
             }
             self.mic_cut = cut;
@@ -1183,9 +1200,20 @@ impl Input {
         });
         let next = self.start.saturating_add(self.frames.len() as i64);
         if self.frames.is_empty() {
+            if self.filtered_until.is_some_and(|until| at < until) {
+                self.filtered_until = Some(at);
+                self.fed = None;
+            }
             self.start = at;
             self.frames.extend(stereo);
             return;
+        }
+        // If a late packet fills slots that were still absent during an
+        // earlier sidechain lookahead filter pass, filter those new frames
+        // when their block is mixed instead of leaving them raw.
+        if self.filtered_until.is_some_and(|until| next < until) {
+            self.filtered_until = Some(next);
+            self.fed = None;
         }
         let diff = at.saturating_sub(next);
         if diff > AUDIO_JITTER {
@@ -1194,6 +1222,7 @@ impl Input {
                 self.frames.clear();
                 self.start = at;
                 self.fed = None;
+                self.filtered_until = None;
                 self.frames.extend(stereo);
                 return;
             }
@@ -1218,6 +1247,9 @@ impl Input {
         }
         if self.fed.is_some_and(|fed| fed < self.start) {
             self.fed = None;
+        }
+        if self.filtered_until.is_some_and(|until| until < self.start) {
+            self.filtered_until = None;
         }
     }
 
@@ -1271,6 +1303,76 @@ fn monitor_waits_for(inputs: &[Input]) -> Vec<bool> {
         }
     }
     waits
+}
+
+/// Lookup for a sidechain source's stereo frames `(id, from_sample, len)`.
+type SidechainKey<'a> = dyn Fn(&str, i64, usize) -> Option<Vec<f32>> + 'a;
+
+/// Maximum extra lookahead propagated to a sidechain source (1 s at 48 kHz),
+/// keeping total buffered audio well within [`MAX_INPUT_FRAMES`].
+const MAX_SIDECHAIN_AHEAD: usize = SAMPLE_RATE as usize;
+
+/// Resolve a sidechain source id to its input index, preferring a live
+/// (`track.is_some()`) input over a draining copy being removed.
+fn sidechain_index(inputs: &[Input], id: &str) -> Option<usize> {
+    inputs
+        .iter()
+        .position(|other| other.track.is_some() && other.id == id)
+        .or_else(|| inputs.iter().position(|other| other.id == id))
+}
+
+/// Topological filter order (sidechain sources before listeners; cycles broken
+/// deterministically) and, for each input, how many frames past `at + count`
+/// it must be filtered ahead so downstream latency-bearing sidechain filters
+/// receive post-filter, time-aligned key audio.
+fn filter_order_and_ahead(inputs: &[Input]) -> (Vec<usize>, Vec<usize>) {
+    let n = inputs.len();
+    let mut done = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut pos = vec![0usize; n];
+    while let Some(i) = (0..n)
+        .find(|&i| {
+            !done[i]
+                && inputs[i]
+                    .chain
+                    .sidechains()
+                    .all(|id| sidechain_index(inputs, id).is_none_or(|j| done[j] || j == i))
+        })
+        .or_else(|| done.iter().position(|done| !done))
+    {
+        done[i] = true;
+        pos[i] = order.len();
+        order.push(i);
+    }
+    let mut ahead = vec![0usize; n];
+    for &i in order.iter().rev() {
+        let input = &inputs[i];
+        if input.off_air || input.settings.muted || input.chain.is_empty() {
+            continue;
+        }
+        for (id, link_ahead) in input.chain.sidechain_ahead() {
+            if let Some(j) = sidechain_index(inputs, id)
+                && j != i
+                && pos[j] < pos[i]
+            {
+                let want = ahead[i].saturating_add(link_ahead).min(MAX_SIDECHAIN_AHEAD);
+                ahead[j] = ahead[j].max(want);
+            }
+        }
+    }
+    (order, ahead)
+}
+
+/// Total raw frames past `until` each input needs before a block ending at
+/// `until` can be filtered (its own chain latency plus any downstream
+/// sidechain lookahead).
+fn input_needed_ahead(inputs: &[Input]) -> Vec<i64> {
+    let (_, ahead) = filter_order_and_ahead(inputs);
+    inputs
+        .iter()
+        .zip(ahead)
+        .map(|(input, extra)| extra.saturating_add(input.chain.latency()) as i64)
+        .collect()
 }
 
 /// A block mixed ahead of live delivery while draining a stopping recording,
@@ -1331,6 +1433,9 @@ pub(super) struct Mixer<F> {
     filters: Option<(Arc<LiveAudioFilters>, Option<u64>)>,
     /// Role reported to plugin filters (`"mix"` or `"monitor"`).
     runs_in: &'static str,
+    /// `true` for the main program mixer (shares primary VST3 helpers that
+    /// own native editor windows and parameter RPCs).
+    primary: bool,
     /// Optional non-blocking wake into `packets` for active `recv_timeout`.
     nudge: Option<Nudge>,
 }
@@ -1359,8 +1464,16 @@ impl<F: Clone> Mixer<F> {
             meter,
             filters: None,
             runs_in: "mix",
+            primary: true,
             nudge: None,
         }
+    }
+
+    /// Mark whether this mixer is the main program canvas (call before
+    /// [`Mixer::set_filters`] so extra canvases and monitors open separate
+    /// headless VST3 helpers instead of contending for the primary one).
+    pub(super) fn set_primary(&mut self, primary: bool) {
+        self.primary = primary;
     }
 
     /// Register a non-blocking wake sender so `stop_at` and `mix_drain_until`
@@ -1430,7 +1543,9 @@ impl<F: Clone> Mixer<F> {
         *revision = Some(current);
         for input in self.inputs.iter_mut().filter(|input| input.track.is_some()) {
             let latency = input.chain.latency();
-            input.chain.set_place(live.place(&input.id, self.runs_in));
+            input
+                .chain
+                .set_place(live.place(&input.id, self.runs_in, self.primary));
             let prime = input.chain.update(&live.of(&input.id));
             let next = input.chain.latency();
             input.last_latency = next;
@@ -1530,6 +1645,7 @@ impl<F: Clone> Mixer<F> {
         // receive a burst when another output stops. Keep the same PTS/order.
         let mut pending: VecDeque<PendingBlock<F>> = VecDeque::new();
         let mut was_idle = false;
+        let mut lookahead_wait_until: Option<Time> = None;
         let is_draining = |end: Time, out: i64| {
             end != Time::MAX
                 || control.is_some_and(|control| {
@@ -1597,7 +1713,8 @@ impl<F: Clone> Mixer<F> {
                     let deadline = if draining && before < due {
                         due
                     } else {
-                        due + MIX_DELAY
+                        let base = due + MIX_DELAY;
+                        lookahead_wait_until.map_or(base, |extra| base.max(extra))
                     };
                     wait = wait.min(deadline.saturating_since(before));
                     if draining && before >= due && stinger_active {
@@ -1709,6 +1826,12 @@ impl<F: Clone> Mixer<F> {
                 }
             }
             self.update_filters();
+            for input in &mut self.inputs {
+                if !input.chain.is_empty() && !input.settings.muted {
+                    input.chain.poll();
+                }
+            }
+            lookahead_wait_until = None;
             let mut advanced = false;
             while out < last {
                 let count = block.min(last - out) as usize;
@@ -1727,19 +1850,62 @@ impl<F: Clone> Mixer<F> {
                     let ready = draining && now >= due && {
                         self.refresh_off_air(&plan, pts, plan.cover.mutes(pts));
                         let waits = monitor_waits_for(&self.inputs);
-                        self.inputs.iter().zip(&waits).all(|(input, &wait)| {
-                            !wait
-                                || input.track.is_none()
-                                || input.start.saturating_add(input.frames.len() as i64)
-                                    >= until.saturating_add(input.chain.latency() as i64)
-                                || (plan.sparse.contains(&input.id)
-                                    && input.frames.is_empty()
-                                    && input
-                                        .last_seen
-                                        .is_none_or(|seen| now.saturating_since(seen) > MIX_DELAY))
-                        }) && plan.stinger.lock().ready(pts, due, plan.cover.until())
+                        let needed_ahead = input_needed_ahead(&self.inputs);
+                        self.inputs.iter().zip(&waits).zip(&needed_ahead).all(
+                            |((input, &wait), &ahead)| {
+                                let needed = until.saturating_add(ahead).min(last);
+                                !wait
+                                    || input.track.is_none()
+                                    || input.start.saturating_add(input.frames.len() as i64)
+                                        >= needed
+                                    || (plan.sparse.contains(&input.id)
+                                        && input.frames.is_empty()
+                                        && input.last_seen.is_none_or(|seen| {
+                                            now.saturating_since(seen) > MIX_DELAY
+                                        }))
+                            },
+                        ) && plan.stinger.lock().ready(pts, due, plan.cover.until())
                     };
                     if !ready {
+                        break;
+                    }
+                } else if self.inputs.iter().any(|input| input.chain.latency() > 0) {
+                    // High-latency filters (for example, a linear-phase VST3
+                    // plugin above ~160 ms) need future samples that are not
+                    // captured yet at `due + MIX_DELAY`. Wait for those
+                    // samples (plus `MONITOR_DELAY` capture slack) without
+                    // delaying normal chains whose lookahead already fits in
+                    // `MIX_DELAY`, and never wait past `last` when stopping.
+                    self.refresh_off_air(&plan, pts, plan.cover.mutes(pts));
+                    let waits = monitor_waits_for(&self.inputs);
+                    let needed_ahead = input_needed_ahead(&self.inputs);
+                    let mut hold_until: Option<Time> = None;
+                    for ((input, &wait), &ahead) in
+                        self.inputs.iter().zip(&waits).zip(&needed_ahead)
+                    {
+                        if !wait || input.track.is_none() || ahead == 0 {
+                            continue;
+                        }
+                        if plan.sparse.contains(&input.id)
+                            && input.frames.is_empty()
+                            && input
+                                .last_seen
+                                .is_none_or(|seen| now.saturating_since(seen) > MIX_DELAY)
+                        {
+                            continue;
+                        }
+                        let needed = until.saturating_add(ahead).min(last);
+                        if input.start.saturating_add(input.frames.len() as i64) >= needed {
+                            continue;
+                        }
+                        let limit =
+                            epoch.add_ticks(needed.max(0) as u64, SAMPLE_RATE) + MONITOR_DELAY;
+                        if now < limit {
+                            hold_until = Some(hold_until.map_or(limit, |cur| cur.min(limit)));
+                        }
+                    }
+                    if let Some(limit) = hold_until {
+                        lookahead_wait_until = Some(limit);
                         break;
                     }
                 }
@@ -1815,8 +1981,9 @@ impl<F: Clone> Mixer<F> {
         output: SyncSender<Packet<F>>,
         mut alive: impl FnMut() -> bool,
     ) {
-        if self.runs_in != "monitor" {
+        if self.runs_in != "monitor" || self.primary {
             self.runs_in = "monitor";
+            self.primary = false;
             if let Some((_, revision)) = &mut self.filters {
                 *revision = None;
             }
@@ -1881,13 +2048,18 @@ impl<F: Clone> Mixer<F> {
         let mut cover = self
             .gate(epoch.add_ticks(first as u64, SAMPLE_RATE), false)
             .0;
+        for input in &mut self.inputs {
+            if !input.chain.is_empty() && !input.settings.muted {
+                input.chain.poll();
+            }
+        }
         let mut waits = monitor_waits_for(&self.inputs);
-        let lookahead = self
-            .inputs
+        let mut needed_ahead = input_needed_ahead(&self.inputs);
+        let lookahead = needed_ahead
             .iter()
             .zip(&waits)
             .filter(|(_, waits)| **waits)
-            .map(|(input, _)| input.chain.latency() as i64)
+            .map(|(&ahead, _)| ahead)
             .max()
             .unwrap_or(0);
         // After a stall of more than MONITOR_DELAY past the late-input
@@ -1912,13 +2084,20 @@ impl<F: Clone> Mixer<F> {
                     .gate(epoch.add_ticks(*out as u64, SAMPLE_RATE), false)
                     .0;
                 waits = monitor_waits_for(&self.inputs);
+                needed_ahead = input_needed_ahead(&self.inputs);
             }
-            if self.inputs.iter().zip(&waits).any(|(input, waits)| {
-                let needed = until.saturating_add(input.chain.latency() as i64);
-                *waits
-                    && input.start.saturating_add(input.frames.len() as i64) < needed
-                    && now < epoch.add_ticks(needed as u64, SAMPLE_RATE) + MONITOR_DELAY
-            }) {
+            if self
+                .inputs
+                .iter()
+                .zip(&waits)
+                .zip(&needed_ahead)
+                .any(|((input, waits), &ahead)| {
+                    let needed = until.saturating_add(ahead);
+                    *waits
+                        && input.start.saturating_add(input.frames.len() as i64) < needed
+                        && now < epoch.add_ticks(needed as u64, SAMPLE_RATE) + MONITOR_DELAY
+                })
+            {
                 return true;
             }
             let pts = epoch.add_ticks(*out as u64, SAMPLE_RATE);
@@ -2023,40 +2202,37 @@ impl<F: Clone> Mixer<F> {
     }
 
     /// Run every input's filters on its `count` frames from session sample
-    /// `at` (see [`Input::filter`]). Sidechains hear their source after its
-    /// own filters, so those go first; where sidechains form a loop, one
-    /// hears its source unfiltered.
+    /// `at` (see [`Input::filter_until`]). Sidechains hear their source after
+    /// its own filters and aligned to the exact frames entering each link,
+    /// so key sources run first (and ahead by any downstream sidechain
+    /// latency); where sidechains form a loop, the back-edge hears its source
+    /// unfiltered.
     fn filter(&mut self, at: i64, count: usize) {
         if self.inputs.iter().all(|input| input.chain.is_empty()) {
             return;
         }
-        let ids: Vec<String> = self.inputs.iter().map(|input| input.id.clone()).collect();
-        let index = |id: &str| ids.iter().position(|other| other == id);
-        // The sound sidechains hear, by input.
-        let mut keys: Vec<Option<Vec<f32>>> = vec![None; self.inputs.len()];
-        for input in &self.inputs {
-            for j in input.chain.sidechains().filter_map(index) {
-                keys[j] = self.inputs[j].sound(at, count);
+        for input in &mut self.inputs {
+            if !input.chain.is_empty() && !input.off_air && !input.settings.muted {
+                input.chain.poll();
             }
         }
-        let mut done = vec![false; self.inputs.len()];
-        let ready = |i: usize, done: &[bool], inputs: &[Input]| {
-            !done[i]
-                && inputs[i]
-                    .chain
-                    .sidechains()
-                    .all(|id| index(id).is_none_or(|j| done[j] || j == i))
-        };
-        while let Some(i) = (0..done.len())
-            .find(|&i| ready(i, &done, &self.inputs))
-            .or_else(|| done.iter().position(|done| !done))
-        {
-            done[i] = true;
-            let key = |id: &str| index(id).and_then(|j| keys[j].as_deref());
-            self.inputs[i].filter(at, count, &key);
-            if keys[i].is_some() {
-                keys[i] = self.inputs[i].sound(at, count);
-            }
+        let (order, ahead) = filter_order_and_ahead(&self.inputs);
+        let base_end = at + count as i64;
+        for i in order {
+            let target_end = base_end + ahead[i] as i64;
+            let (left, rest) = self.inputs.split_at_mut(i);
+            let (target, right) = rest.split_first_mut().expect("index in bounds");
+            let key = |id: &str, key_from: i64, key_len: usize| {
+                let find = |live_only: bool| {
+                    left.iter()
+                        .chain(right.iter())
+                        .find(|other| (!live_only || other.track.is_some()) && other.id == id)
+                };
+                find(true)
+                    .or_else(|| find(false))
+                    .and_then(|other| other.sound(key_from, key_len))
+            };
+            target.filter_until(at, target_end, &key);
         }
     }
 }
@@ -2228,6 +2404,64 @@ mod tests {
                 "{at}: {left} not {expected}"
             );
             assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn sidechain_key_is_filtered_ahead_once_and_waited_for_downstream_latency() {
+        // `compressor` sits BEFORE `noise_suppression` (960 frames of latency),
+        // so it reads `voice` 960 frames ahead of `music`'s output. `voice`
+        // itself has a -6 dB gain filter and is mixed, so filtering it ahead
+        // must never apply the -6 dB gain twice.
+        let live = live_filters(
+            r#"[{"id": "music", "kind": "tone", "audio_filters": [
+                  {"kind": "compressor", "ratio": 32, "threshold_db": -36,
+                   "attack_ms": 1, "release_ms": 1, "sidechain_source": "voice"},
+                  {"kind": "noise_suppression"}]},
+                {"id": "voice", "kind": "tone", "audio_filters": [
+                  {"kind": "gain", "gain_db": -6}]}]"#,
+        );
+        let mut mixer = mixer(vec![
+            ("music".into(), 1, AudioSettings::default()),
+            ("voice".into(), 1, AudioSettings::default()),
+        ]);
+        mixer.set_filters(live);
+        let (order, ahead) = filter_order_and_ahead(&mixer.inputs);
+        assert_eq!(order, vec![1, 0]);
+        assert_eq!(ahead, vec![0, 960]);
+        assert_eq!(input_needed_ahead(&mixer.inputs), vec![960, 960]);
+
+        // Monitor waits until `voice` also has the 960-frame lookahead.
+        let (tx, rx) = sync_channel(MONITOR_BURST);
+        let mut out = 0;
+        mixer.inputs[0].push(&[0.0; 1440], 0);
+        mixer.inputs[1].push(&[0.5; 480], 0);
+        assert!(mixer.monitor_due(at_ms(10), EPOCH, &mut out, &tx));
+        assert!(
+            sent(&rx).is_empty(),
+            "waits for voice's 960-frame lookahead"
+        );
+        mixer.inputs[1].push(&[0.5; 1920], 480);
+        mixer.inputs[0].push(&[0.0; 960], 1440);
+        assert!(mixer.monitor_due(at_ms(10), EPOCH, &mut out, &tx));
+        let first = sent(&rx);
+        assert_eq!(first.len(), 1);
+        assert!(mixer.monitor_due(at_ms(20), EPOCH, &mut out, &tx));
+        let second = sent(&rx);
+        assert_eq!(second.len(), 1);
+        // `voice` (0.5) with -6 dB gain once (never twice, which would be ~0.125).
+        let want = 0.5 * 10f32.powf(-6.0 / 20.0);
+        for block in [first[0].1.as_slice(), second[0].1.as_slice()] {
+            assert!(
+                (block[0] - want).abs() < 1e-4,
+                "got {}, want {want}",
+                block[0]
+            );
+            assert!(
+                (block[958] - want).abs() < 1e-4,
+                "got {}, want {want}",
+                block[958]
+            );
         }
     }
 

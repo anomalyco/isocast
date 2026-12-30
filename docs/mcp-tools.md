@@ -12,7 +12,7 @@ By default it offers seven tools; see
 [Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,
 each method of the API the app and the CLI use is its own tool:
 
-123 tools. Arguments marked required must be given; ids, not names,
+128 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -1022,6 +1022,52 @@ Read virtual camera state, availability, installation options, format, frame cou
 ## virtual_camera_stop
 
 Stop feeding Isocast Virtual Camera. Other applications see the extension's Isocast waiting card.
+
+## vst3_close_editor
+
+Close a `kind = "vst3"` audio filter's native plugin window while keeping audio processing running. Local callers only.
+
+| Argument | Type | Description |
+|---|---|---|
+| `filter` (required) | string | The filter's `id` (or `"vst3"` when the filter has no explicit `id`). |
+| `source` (required) | string | The audio source's id. |
+
+## vst3_list
+
+List installed native VST3 audio effect plugins from the machine's standard VST3 folders (or ISOCAST_VST3_PATH), including each class_id and whether it exposes a sidechain input bus. MCP callers receive cached results; `rescan: true` is reserved for a person on the engine's computer.
+
+| Argument | Type | Description |
+|---|---|---|
+| `rescan` | boolean | Ignore cached probe results (including previously failed bundles) and probe every `.vst3` bundle again. |
+
+## vst3_open_editor
+
+Open (or focus) a `kind = "vst3"` audio filter's native plugin window on the engine's display. Local callers only.
+
+| Argument | Type | Description |
+|---|---|---|
+| `filter` (required) | string | The filter's `id` (or `"vst3"` when the filter has no explicit `id`). |
+| `source` (required) | string | The audio source's id. |
+
+## vst3_params
+
+Read the parameters, latency, sidechain support and editor window state of a `kind = "vst3"` audio filter already in the live setup.
+
+| Argument | Type | Description |
+|---|---|---|
+| `filter` (required) | string | The filter's `id` (or `"vst3"` when the filter has no explicit `id`). |
+| `source` (required) | string | The audio source's id. |
+
+## vst3_set_param
+
+Set one normalized parameter (0.0 to 1.0) on a `kind = "vst3"` audio filter already in the live setup and save the updated plugin state.
+
+| Argument | Type | Description |
+|---|---|---|
+| `filter` (required) | string | The filter's `id` (or `"vst3"` when the filter has no explicit `id`). |
+| `param_id` (required) | integer | VST3 `ParamID` from `vst3_params`. |
+| `source` (required) | string | The audio source's id. |
+| `value` (required) | number | Normalized value in `0.0..=1.0`. |
 
 ## websocket_disable
 

@@ -39,6 +39,20 @@ version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' 
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$app/Contents/Info.plist"
 python3 scripts/vcam-package.py stamp "$app/Contents/Info.plist"
 cp "$binary" "$app/Contents/MacOS/isocastd"
+vst3="$(dirname "$binary")/isocast-vst3"
+vst3_dest="$app/Contents/MacOS/isocast-vst3"
+if [ -f "$vst3" ]; then
+    cp "$vst3" "$vst3_dest"
+    if [ "${ISOCAST_CAMERA_EXTENSION:-0}" = 1 ]; then
+        codesign --force --options runtime --sign "$identity" \
+            --entitlements scripts/release-vst3-entitlements.plist "$vst3_dest"
+    else
+        codesign --force --sign "$identity" "$vst3_dest"
+    fi
+else
+    # A daemon-only build must not reuse a helper from an earlier build.
+    rm -f "$vst3_dest"
+fi
 # The app's icon, which macOS shows in permission prompts and in Privacy &
 # Security, when Xcode's actool is here to compile it.
 if xcrun --find actool >/dev/null 2>&1; then

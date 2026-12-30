@@ -234,6 +234,58 @@ fn properties_fit_at_every_size() {
 }
 
 #[test]
+fn a_vst3_filter_fits_at_every_size() {
+    let class = "A".repeat(32);
+    let path = format!("/Library/Audio/Plug-Ins/VST3/{WORD}.vst3");
+    let params: Vec<Value> = (0..60)
+        .map(|id| {
+            json!({
+                "id": id, "title": if id < 3 { long(id) } else { format!("Band {id} gain") },
+                "value": 0.5, "default_value": 0.0, "display": if id < 6 { LONG } else { "-6.0" },
+                "units": "dB", "step_count": id % 3, "automatable": true,
+                "read_only": id % 4 == 0, "is_bypass": false, "is_list": false, "hidden": false,
+            })
+        })
+        .collect();
+    none(at_every_size("A VST3 filter", |desk| {
+        desk.change(|setup| {
+            setup["sources"][3]["audio_filters"] = json!([{
+                "kind": "vst3", "plugin": path, "class_id": class, "plugin_name": LONG,
+            }]);
+        });
+        desk.rt.update(|s, _| properties::open(s, "mic"));
+        desk.settle();
+        desk.click("properties/tab/Filters");
+        let mut answer = |method: &str, result: Value| {
+            let asked = desk.calls.iter().position(|(_, name, _)| name == method);
+            let (id, ..) = desk
+                .calls
+                .remove(asked.unwrap_or_else(|| panic!("no {method}")));
+            desk.answer(id, result);
+        };
+        answer(
+            "vst3_list",
+            json!({
+                "folders": [], "available": true,
+                "plugins": [{
+                    "path": path, "class_id": class, "name": LONG, "main_inputs": 2,
+                    "main_outputs": 2, "sidechain_inputs": 2, "has_sidechain": true,
+                }],
+                "failed": [{"path": path, "error": LONG}, {"path": path, "error": LONG}],
+            }),
+        );
+        answer(
+            "vst3_params",
+            json!({
+                "source": "mic", "filter": "vst3", "plugin_name": LONG, "class_id": class,
+                "running": false, "editor_open": true, "has_sidechain": true,
+                "latency_samples": 128, "params": params,
+            }),
+        );
+    }));
+}
+
+#[test]
 fn sheets_menus_and_search_fit_at_every_size() {
     let mut found = Vec::new();
     let mut check = |state: &str, open: &dyn Fn(&mut Desk)| {

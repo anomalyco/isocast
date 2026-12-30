@@ -33,6 +33,7 @@ rm -r "$archive" # subsequent commands must use the installed payload
 test -x "$HOME/.local/bin/isocastd"
 test -x "$HOME/.local/bin/isocast"
 test -x "$HOME/.local/lib/isocast/isocast-media"
+test -x "$HOME/.local/lib/isocast/isocast-vst3"
 test ! -e "$HOME/.local/lib/isocast/isocast-ui"
 test ! -L "$HOME/.local/bin/isocast-ui"
 test ! -e "$HOME/.local/share/applications/dev.isocast.Isocast.desktop"

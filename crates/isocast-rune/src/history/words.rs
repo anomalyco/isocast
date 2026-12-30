@@ -792,6 +792,11 @@ fn value(name: &str, value: &Value, other: &Value, setup: Option<&Setup>) -> Str
         }
         Value::String(text) if text.is_empty() => "Empty".into(),
         Value::String(text) if name == "monitor" => humanize(text),
+        // What a VST3 plugin saves only the plugin can read.
+        Value::String(_) if matches!(name, "state" | "controller_state") => {
+            let word = if other.is_null() { "Saved" } else { "Changed" };
+            word.into()
+        }
         Value::String(text) => short(text, 160),
         Value::Array(items) if items.is_empty() => "None".into(),
         Value::Array(items) if items.iter().all(Value::is_string) => {

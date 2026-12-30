@@ -33,11 +33,11 @@ from fedora-cisco-openh264; Fedora's noopenh264 stub cannot encode.
 # leave the rest of Fedora's hardening and package-note flags intact.
 export RUSTFLAGS="${RUSTFLAGS:-} -Ccodegen-units=16 -Cdebuginfo=line-tables-only"
 . scripts/native-app-target.sh
-cargo build --locked --release -p isocast-media -p isocast-cli -p isocast-daemon -p "$app_target" -p isocast-browser
+cargo build --locked --release -p isocast-media -p isocast-cli -p isocast-daemon -p "$app_target" -p isocast-browser -p isocast-vst3
 
 %install
 . scripts/native-app-target.sh
-install -Dm755 -t %{buildroot}%{_bindir} "${CARGO_TARGET_DIR:-target}"/release/isocast{,d,-browser,-media,-vst2}
+install -Dm755 -t %{buildroot}%{_bindir} "${CARGO_TARGET_DIR:-target}"/release/isocast{,d,-browser,-media,-vst2,-vst3}
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/$app_target" %{buildroot}%{_bindir}/isocast-ui
 install -Dm644 -t %{buildroot}%{_datadir}/applications packaging/linux/dev.isocast.Isocast.desktop
 mkdir -p %{buildroot}%{_datadir}/icons
@@ -52,5 +52,6 @@ cp -r packaging/linux/icons/hicolor %{buildroot}%{_datadir}/icons/
 %{_bindir}/isocast-browser
 %{_bindir}/isocast-media
 %{_bindir}/isocast-vst2
+%{_bindir}/isocast-vst3
 %{_datadir}/applications/dev.isocast.Isocast.desktop
 %{_datadir}/icons/hicolor/*/apps/dev.isocast.Isocast.*

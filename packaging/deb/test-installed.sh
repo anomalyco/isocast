@@ -30,7 +30,7 @@ esac
 
 step "installed files"
 dpkg -L isocast | grep -E '^/usr/(bin|share/(applications|icons|doc))/' | grep -v '/$' | sort
-for exe in isocast-media isocast-vst2 isocast isocastd isocast-ui isocast-openh264-install; do
+for exe in isocast-media isocast-vst2 isocast-vst3 isocast isocastd isocast-ui isocast-openh264-install; do
   command -v "$exe" >/dev/null || { echo "missing $exe on PATH" >&2; exit 1; }
 done
 # Only the per-user command's name may mention it (Cisco's licence is
@@ -151,6 +151,7 @@ test -f "$manifest" || { echo "purge removed the recording" >&2; exit 1; }
 test -d "${XDG_DATA_HOME:-$HOME/.local/share}/isocast" || { echo "purge removed the settings" >&2; exit 1; }
 ls "$HOME"/.local/lib/isocast/libopenh264-*.so >/dev/null || { echo "purge removed the user's OpenH264" >&2; exit 1; }
 test ! -e /usr/bin/isocast-browser || { echo "purge left isocast-browser" >&2; exit 1; }
+test ! -e /usr/bin/isocast-vst3 || { echo "purge left isocast-vst3" >&2; exit 1; }
 if [ -n "$profile" ]; then
   test ! -e /etc/apparmor.d/isocast-browser || { echo "purge left /etc/apparmor.d/isocast-browser" >&2; exit 1; }
   if apparmor && loaded; then

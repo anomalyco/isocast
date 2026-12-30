@@ -46,6 +46,7 @@ mod time;
 pub mod trace;
 pub mod transition;
 pub mod tune;
+pub mod vst3;
 pub mod wasm;
 mod ycbcr;
 pub mod zoom;
