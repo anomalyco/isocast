@@ -414,7 +414,18 @@ fn apply(s: &mut App, close: bool) {
     let preview = d.preview;
     let updates = d.updates;
     let apply_preferences = move |s: &mut App| {
+        let preview_changed = s.layout.preview != preview;
+        let resolution_changed = s.layout.preview.resolution != preview.resolution;
         s.layout.preview = preview;
+        if preview_changed && !s.headless && !crate::projectors::active(s) {
+            // Save right away so newly opened and already-open projector
+            // processes pick up the change without waiting for quit.
+            if let Err(e) = s.layout.save() {
+                eprintln!("Cannot save window layout: {e}");
+            } else if resolution_changed {
+                crate::projectors::refresh_prefs(s);
+            }
+        }
         if crate::update::automatic_available() && crate::update::automatic() != updates {
             crate::update::set_automatic(updates);
         }

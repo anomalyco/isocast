@@ -23,6 +23,26 @@ use rune::{El, Pixels, Tx, WakeKey, Waker, el};
 use crate::app::NEXT_REFRESH;
 #[cfg(not(target_os = "macos"))]
 pub use crate::compositor::VideoCompositor;
+use crate::desktop::PreviewResolution;
+
+/// Width rungs for Linux's shared-memory (`memfd`) preview rings.
+const LINUX_WIDTH_STEPS: [u32; 7] = [480, 640, 960, 1280, 1920, 2560, 3840];
+
+/// Whether this window offers the local preview width limit in Settings.
+/// Only Linux reads shared previews back through CPU memory; macOS and
+/// Windows share GPU surfaces at the view's own size, and remote engines
+/// always use stills.
+pub fn has_resolution_setting() -> bool {
+    cfg!(target_os = "linux") && crate::engine::is_local()
+}
+
+fn linux_shared_width(width: u32, resolution: PreviewResolution) -> u32 {
+    LINUX_WIDTH_STEPS
+        .into_iter()
+        .find(|&step| width <= step)
+        .unwrap_or(LINUX_WIDTH_STEPS[LINUX_WIDTH_STEPS.len() - 1])
+        .min(resolution.max_width())
+}
 
 /// Shows the newest GPU picture: Rune itself on macOS, elsewhere the slot our
 /// compositor draws in. A new one redraws its place, not the window.
@@ -225,6 +245,8 @@ pub struct Feeds {
     changed: bool,
     /// Something is drawn over the picture where a zoomed item shows it.
     follow_zooms: bool,
+    /// Upper width limit for Linux's shared-memory preview ladder.
+    resolution: PreviewResolution,
     /// Shared frames shown by the most recently drawn window frame, kept alive
     /// until a replacement (or blank) frame has actually been drawn.
     displayed: RefCell<Vec<(u32, Arc<SharedFrame>)>>,
@@ -249,6 +271,7 @@ impl Default for Feeds {
             next_mark: 0,
             changed: false,
             follow_zooms: false,
+            resolution: PreviewResolution::default(),
             displayed: RefCell::new(Vec::new()),
             #[cfg(target_os = "macos")]
             retiring: RefCell::new(Vec::new()),
@@ -261,19 +284,15 @@ struct Want {
     width: u32,
     height: u32,
     fps: u32,
+    resolution: PreviewResolution,
 }
 
 impl Want {
     fn shared_size(self) -> (Option<u32>, Option<u32>) {
         if cfg!(target_os = "linux") {
-            // Match the desktop client's width ladder: avoid a fresh shared
-            // memory ring and a software scaling pass at every resize tick.
-            let step = match self.width {
-                ..=480 => 480,
-                481..=640 => 640,
-                _ => 960,
-            };
-            (Some(step), None)
+            // Snap to a short width ladder: avoid a fresh shared-memory ring
+            // and a scaling pass at every resize tick.
+            (Some(linux_shared_width(self.width, self.resolution)), None)
         } else {
             (Some(self.width), Some(self.height))
         }
@@ -321,6 +340,10 @@ impl Feeds {
         if headless {
             self.paced.store(false, Ordering::SeqCst);
         }
+    }
+
+    pub fn set_resolution(&mut self, resolution: PreviewResolution) {
+        self.resolution = resolution;
     }
 
     pub fn paced(&self) -> Arc<AtomicBool> {
@@ -506,6 +529,7 @@ impl Feeds {
             want.width = want.width.max((*width).clamp(16, 8192));
             want.height = want.height.max((*height).clamp(16, 8192));
             want.fps = want.fps.max((*fps).min(60));
+            want.resolution = self.resolution;
         }
 
         let before = self.feeds.len();
@@ -1466,6 +1490,7 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
             width: 640,
             height: 360,
             fps: 60,
+            ..Want::default()
         };
         let inbox = Arc::new(Inbox {
             screen: Screen::new(),
@@ -1633,6 +1658,103 @@ fn resize_debounce_and_withdrawn_ring_detection() {
     assert!(!is_withdrawn_ring(&anyhow::anyhow!("connection reset")));
 }
 
+#[cfg(test)]
+#[test]
+fn linux_width_ladder_respects_resolution_and_updates_live_feed() {
+    use PreviewResolution::{View, W960, W1280, W1920};
+
+    for (width, expected) in [
+        (16, 480),
+        (480, 480),
+        (481, 640),
+        (640, 640),
+        (641, 960),
+        (1620, 960),
+        (2560, 960),
+        (5120, 960),
+    ] {
+        assert_eq!(linux_shared_width(width, W960), expected, "W960 @ {width}");
+    }
+    for (width, expected) in [(480, 480), (960, 960), (961, 1280), (2560, 1280)] {
+        assert_eq!(
+            linux_shared_width(width, W1280),
+            expected,
+            "W1280 @ {width}"
+        );
+    }
+    for (width, expected) in [(1280, 1280), (1281, 1920), (1620, 1920), (2560, 1920)] {
+        assert_eq!(
+            linux_shared_width(width, W1920),
+            expected,
+            "W1920 @ {width}"
+        );
+    }
+    for (width, expected) in [
+        (480, 480),
+        (640, 640),
+        (960, 960),
+        (1280, 1280),
+        (1620, 1920),
+        (1920, 1920),
+        (1921, 2560),
+        (2560, 2560),
+        (3440, 3840),
+        (3840, 3840),
+        (5120, 3840),
+    ] {
+        assert_eq!(linux_shared_width(width, View), expected, "View @ {width}");
+    }
+
+    let want = Want {
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        resolution: W960,
+    };
+    if cfg!(target_os = "linux") {
+        assert_eq!(want.shared_size(), (Some(960), None));
+        assert_eq!(
+            Want {
+                resolution: View,
+                ..want
+            }
+            .shared_size(),
+            (Some(2560), None)
+        );
+    } else {
+        assert_eq!(want.shared_size(), (Some(2560), Some(1440)));
+    }
+
+    // Changing the resolution updates an existing feed in place so its
+    // receiver calls set_size instead of tearing down the subscription.
+    let mut feeds = Feeds::default();
+    let inbox = Arc::new(Inbox {
+        screen: Screen::new(),
+        slot: Mutex::new(Slot {
+            want: Some(want),
+            ..Slot::default()
+        }),
+        stop: Condvar::new(),
+        visible: feeds.visible.clone(),
+        paced: feeds.paced.clone(),
+        arrived: feeds.arrived.clone(),
+    });
+    feeds
+        .feeds
+        .insert("program".into(), test_feed(inbox.clone(), want, PATIENCE));
+    let mark = feeds.feeds["program"].mark;
+    let targets = [("program".to_string(), 2560, 1440, 60)];
+    let mut tx = Tx::default();
+    feeds.set_resolution(View);
+    feeds.sync_visible_with_link(&targets, true, 1.0, &mut tx, (true, 0));
+    assert_eq!(feeds.feeds["program"].mark, mark);
+    assert_eq!(inbox.want().unwrap().resolution, View);
+
+    feeds.set_resolution(W1280);
+    feeds.sync_visible_with_link(&targets, true, 2.0, &mut tx, (true, 0));
+    assert_eq!(inbox.want().unwrap().resolution, W1280);
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn paced_gpu_frames_skip_wakes_and_release_off_thread_after_draw() -> Result<()> {
@@ -1653,6 +1775,7 @@ fn paced_gpu_frames_skip_wakes_and_release_off_thread_after_draw() -> Result<()>
         width: 16,
         height: 16,
         fps: 60,
+        ..Want::default()
     };
     let inbox = Arc::new(Inbox {
         screen: Screen::new(),

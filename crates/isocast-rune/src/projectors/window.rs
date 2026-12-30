@@ -634,6 +634,9 @@ pub(super) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             && let Some(projector) = list.projectors.pop()
         {
             v.apply(projector, list.displays, tx);
+            if cfg!(target_os = "linux") && !s.headless {
+                s.layout.preview.resolution = crate::desktop::Layout::load().preview.resolution;
+            }
             changed = true;
         }
     }

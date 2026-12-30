@@ -5,7 +5,7 @@ mod quit;
 
 #[cfg(target_os = "macos")]
 pub(crate) use layout::preview_video_layer;
-pub use layout::{Layout, PreviewPrefs};
+pub use layout::{Layout, PreviewPrefs, PreviewResolution};
 pub(crate) use layout::{lines, path as prefs_path, read_prefs, stage_height, write_prefs};
 pub use menus::menus;
 pub(crate) use menus::{menu_actions, plain_command};
@@ -2364,5 +2364,75 @@ mod tests {
         assert!(desk.calls.is_empty(), "{:?}", desk.calls);
         desk.press(Key::Enter, Mods::NONE, false);
         let _ = desk.asks("take");
+    }
+
+    #[test]
+    fn preview_resolution_pref_round_trips_and_matches_platform_setting() {
+        let dir = std::env::temp_dir().join(format!(
+            "isocast-preview-res-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("isocast-ui.json");
+        let mut layout = Layout::default();
+        assert_eq!(layout.preview.resolution, PreviewResolution::W960);
+        layout.save_to(&path).unwrap();
+        let saved = read_prefs(&path).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(saved["preview_resolution"], "960");
+        } else {
+            assert!(saved.get("preview_resolution").is_none());
+        }
+        for (value, raw) in [
+            (PreviewResolution::W1280, "1280"),
+            (PreviewResolution::W1920, "1920"),
+            (PreviewResolution::View, "view"),
+            (PreviewResolution::W960, "960"),
+        ] {
+            layout.preview.resolution = value;
+            layout.save_to(&path).unwrap();
+            assert_eq!(read_prefs(&path).unwrap()["preview_resolution"], raw);
+            assert_eq!(Layout::load_from(&path).preview.resolution, value);
+        }
+        let mut bad = read_prefs(&path).unwrap();
+        bad["preview_resolution"] = serde_json::json!("unknown");
+        write_prefs(&path, bad).unwrap();
+        assert_eq!(
+            Layout::load_from(&path).preview.resolution,
+            PreviewResolution::W960
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if crate::preview::has_resolution_setting() {
+            for query in ["blurry", "sharp", "preview resolution", "max width"] {
+                let desk = settings_with(query);
+                desk.shows("Maximum width");
+                desk.shows("Match view");
+            }
+            let mut desk = settings_with("blurry");
+            desk.calls.clear();
+            desk.click("settings/preview-resolution/3");
+            desk.click("settings/ok");
+            assert!(desk.rt.state.dialog.is_empty());
+            assert_eq!(
+                desk.rt.state.layout.preview.resolution,
+                PreviewResolution::View
+            );
+            assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        } else {
+            let mut desk = Desk::new();
+            assert!(
+                !settings::entries(&desk.rt.state)
+                    .iter()
+                    .any(|e| e.id == "general/preview-resolution")
+            );
+            desk.rt
+                .update(|s, _| settings::open_at(s, "general/preview-rate"));
+            desk.settle();
+            desk.hides("Maximum width");
+        }
     }
 }
