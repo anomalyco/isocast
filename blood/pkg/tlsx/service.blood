@@ -1,0 +1,183 @@
+/// Sans-I/O TLS and DTLS. The caller supplies trust, transport and scheduling.
+namespace tlsx
+
+@derive(Copy, Eq, Show) pub enum Version { Tls12, Tls13, Dtls12 }
+@derive(Copy, Eq, Show) pub enum SrtpProfile { Aes128CmSha180, AeadAes128Gcm }
+@derive(Copy, Eq) pub enum Role { Client, Server }
+@derive(Copy, Eq) pub enum ClientAuth { None, RequireCa, RequirePinnedSpki }
+
+/// Leaf first. The key is an unencrypted PKCS#8 secret. Borrow a config for
+/// any number of opens, then consume it with defer cfg.wipe().
+pub struct Identity {
+    pub cert_chain_der: Vec<Vec<u8>>,
+    pub key_pkcs8_der: std.crypto.Secret<Vec<u8>>,
+}
+
+pub fn Identity.wipe(move id: Identity) {
+    let Identity { key_pkcs8_der, .. } = move id
+    key_pkcs8_der.wipe()
+}
+
+/// verify_host defaults to server_name. Without either, require an SPKI pin.
+/// Pins supplement chain validation. Denials hash full DER, including the root.
+/// Each stream direction has its own 32 KiB to 1 MiB ciphertext budget.
+pub struct ClientConfig {
+    pub server_name: Option<str> = .None,
+    pub verify_host: Option<str> = .None,
+    pub min_version: Version = .Tls12,
+    pub max_version: Version = .Tls13,
+    pub alpn: Vec<str> = [],
+    pub anchors_der: Vec<Vec<u8>> = [],
+    pub denied_sha256: Vec<[u8; 32]> = [],
+    pub pinned_spki_sha256: Option<[u8; 32]> = .None,
+    pub identity: Option<Identity> = .None,
+    pub allow_resumption: bool = false,
+    pub max_bio_bytes: u64 = 65536,
+}
+
+pub fn ClientConfig.wipe(move cfg: ClientConfig) {
+    let ClientConfig { identity, .. } = move cfg
+    match move identity { .Some(id) => id.wipe(), .None => {} }
+}
+
+/// RequirePinnedSpki requires both a valid CA path and a leaf SPKI pin.
+/// A nonempty ALPN list requires negotiation, in server preference order.
+pub struct ServerConfig {
+    pub identity: Identity,
+    pub min_version: Version = .Tls12,
+    pub max_version: Version = .Tls13,
+    pub alpn: Vec<str> = [],
+    pub client_auth: ClientAuth = .None,
+    pub client_anchors_der: Vec<Vec<u8>> = [],
+    pub denied_sha256: Vec<[u8; 32]> = [],
+    pub pinned_client_spki_sha256: Option<[u8; 32]> = .None,
+    pub allow_resumption: bool = false,
+    pub max_bio_bytes: u64 = 65536,
+}
+
+pub fn ServerConfig.wipe(move cfg: ServerConfig) {
+    let ServerConfig { identity, .. } = move cfg
+    identity.wipe()
+}
+
+/// Live requires a signalled fingerprint before opening either role.
+pub struct DtlsConfig {
+    pub role: Role,
+    pub identity: Identity,
+    pub expected_peer_fingerprint_sha256: Option<[u8; 32]> = .None,
+    pub srtp_profiles: Vec<SrtpProfile> = [.Aes128CmSha180, .AeadAes128Gcm],
+    pub mtu: u16 = 1200,
+}
+
+pub fn DtlsConfig.wipe(move cfg: DtlsConfig) {
+    let DtlsConfig { identity, .. } = move cfg
+    identity.wipe()
+}
+
+@derive(Copy, Eq, Show) pub enum Step { WantRead, WantWrite, Ready, Closed }
+pub struct PeerInfo {
+    pub version: Version,
+    pub cipher: str,
+    pub alpn: Option<str> = .None,
+    pub cert_sha256: Option<[u8; 32]> = .None,
+    pub spki_sha256: Option<[u8; 32]> = .None,
+    pub srtp_profile: Option<SrtpProfile> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Disabled, InvalidHandle, InvalidConfig, Capacity, BufferTooSmall, WrongTransport,
+    NotReady, Closed, Protocol, EmptyTrust, Untrusted, NameMismatch, Expired,
+    CertDenied, PinMismatch, FingerprintMismatch, MissingCertificate, AlpnMismatch,
+    VersionMismatch, SrtpMismatch, Internal,
+}
+/// Only a provider with this capability can recognize its own handles.
+@derive(std.Eq, Copy)
+pub struct Conn.Issuer {
+    priv id: u64,
+}
+
+pub fn Conn.Issuer.next() -> Conn.Issuer {
+    let id = std.sync.next_unique_id()
+    Conn.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn Conn.Issuer.id(issuer: Conn.Issuer) -> u64 {
+    issuer.id
+}
+
+/// Always release once via Tls.close, including after failure.
+pub linear struct Conn {
+    priv issuer: u64,
+    priv slot: u32,
+    priv gen: u32,
+}
+
+pub fn Conn.mint(issuer: Conn.Issuer, slot: u32, gen: u32) -> Conn {
+    Conn { issuer: issuer.id, slot, gen }
+}
+
+pub fn Conn.parts(c: Conn, issuer: Conn.Issuer) -> Option<(u32, u32)> {
+    if c.issuer != 0 && c.issuer == issuer.id { .Some((c.slot, c.gen)) } else { .None }
+}
+
+/// On issuer mismatch, return the handle intact for forwarding.
+pub fn Conn.into_parts(move c: Conn, issuer: Conn.Issuer) -> Result<(u32, u32), Conn> {
+    if c.issuer != 0 && c.issuer == issuer.id {
+        let Conn { issuer: _, slot, gen } = move c
+        .Ok((slot, gen))
+    } else {
+        .Err(move c)
+    }
+}
+
+/// Provider escape hatch: the owning layer reclaims this slot at teardown.
+pub fn Conn.abandon(move c: Conn) {
+    let Conn { issuer: _, slot: _, gen: _ } = move c
+}
+
+/// Drain WantWrite before stepping again. Feed is atomic. On Capacity, drain
+/// or step; split oversized stream chunks. Short buffers preserve packets.
+/// read/write return zero on backpressure. Read before stepping again on Ready.
+/// An empty exporter context means no context. Always close, even after error;
+/// close_notify queues an alert and leaves the handle available for draining.
+pub shareable service Tls {
+    fn open_client(cfg: ClientConfig) -> Conn fails { Error }
+    fn open_server(cfg: ServerConfig) -> Conn fails { Error }
+    fn open_dtls(cfg: DtlsConfig) -> Conn fails { Error }
+    fn feed_rx(mut c: Conn, bytes: [u8]) fails { Error }
+    fn take_tx(mut c: Conn, mut dst: [u8]) -> u64 fails { Error }
+    fn feed_datagram(mut c: Conn, bytes: [u8]) fails { Error }
+    fn take_datagram(mut c: Conn, mut dst: [u8]) -> u64 fails { Error }
+    fn step(mut c: Conn) -> Step fails { Error }
+    fn write(mut c: Conn, plaintext: [u8]) -> u64 fails { Error }
+    fn read(mut c: Conn, mut dst: [u8]) -> u64 fails { Error }
+    fn key_update(mut c: Conn, request_peer: bool) fails { Error }
+    fn export_keying_material(c: Conn, label: str, context: [u8], mut out: [u8]) fails { Error }
+    fn peer_info(c: Conn) -> PeerInfo fails { Error }
+    fn timeout_us(c: Conn) -> Option<u64> fails { Error }
+    fn handle_timeout(mut c: Conn) -> bool fails { Error }
+    fn close_notify(mut c: Conn) fails { Error }
+    fn close(move c: Conn)
+}
+
+/// Explicit fail-closed provider for builds without TLS.
+pub layer Disabled: Tls {
+    fn open_client(_cfg: ClientConfig) -> Conn fails { Error } { fail .Disabled }
+    fn open_server(_cfg: ServerConfig) -> Conn fails { Error } { fail .Disabled }
+    fn open_dtls(_cfg: DtlsConfig) -> Conn fails { Error } { fail .Disabled }
+    fn feed_rx(mut _c: Conn, _bytes: [u8]) fails { Error } { fail .Disabled }
+    fn take_tx(mut _c: Conn, mut _dst: [u8]) -> u64 fails { Error } { fail .Disabled }
+    fn feed_datagram(mut _c: Conn, _bytes: [u8]) fails { Error } { fail .Disabled }
+    fn take_datagram(mut _c: Conn, mut _dst: [u8]) -> u64 fails { Error } { fail .Disabled }
+    fn step(mut _c: Conn) -> Step fails { Error } { fail .Disabled }
+    fn write(mut _c: Conn, _plaintext: [u8]) -> u64 fails { Error } { fail .Disabled }
+    fn read(mut _c: Conn, mut _dst: [u8]) -> u64 fails { Error } { fail .Disabled }
+    fn key_update(mut _c: Conn, _request_peer: bool) fails { Error } { fail .Disabled }
+    fn export_keying_material(_c: Conn, _label: str, _context: [u8], mut _out: [u8]) fails { Error } { fail .Disabled }
+    fn peer_info(_c: Conn) -> PeerInfo fails { Error } { fail .Disabled }
+    fn timeout_us(_c: Conn) -> Option<u64> fails { Error } { fail .Disabled }
+    fn handle_timeout(mut _c: Conn) -> bool fails { Error } { fail .Disabled }
+    fn close_notify(mut _c: Conn) fails { Error } { fail .Disabled }
+    fn close(move c: Conn) { Conn.abandon(move c) }
+}

@@ -1,0 +1,320 @@
+/// One governor aggregates all producers. A resource has one cooldown, even
+/// when many sinks report the same stall. All policy changes are reversible.
+namespace mediagraph
+
+@derive(std.Eq, Copy)
+pub enum Resource { Gpu3d, Vram, Cpu, EngineH26x, EngineAv1, EngineProRes, Disk, Network }
+
+pub const RESOURCES: [Resource; 8] = [.Gpu3d, .Vram, .Cpu, .EngineH26x, .EngineAv1, .EngineProRes, .Disk, .Network]
+
+priv fn slot(r: Resource) -> u64 {
+    match r {
+        .Gpu3d => 0, .Vram => 1, .Cpu => 2, .EngineH26x => 3,
+        .EngineAv1 => 4, .EngineProRes => 5, .Disk => 6, .Network => 7,
+    }
+}
+
+priv fn encoder(r: Resource) -> Option<codec.Engine> {
+    match r {
+        .EngineH26x => .Some(.H26x), .EngineAv1 => .Some(.Av1), .EngineProRes => .Some(.ProRes),
+        .Gpu3d | .Vram | .Cpu | .Disk | .Network => .None,
+    }
+}
+
+/// dropped and late are cumulative counters. A decrease starts a new counter.
+/// Zero budget means no timing measurement. Utilization is clamped at 1000.
+@derive(std.Eq, Copy)
+pub struct Telemetry {
+    pub util_permille: u16 = 0, pub frame_us: u64 = 0, pub budget_us: u64 = 0,
+    pub queue_depth: u32 = 0, pub dropped: u64 = 0, pub late: u64 = 0,
+}
+
+@derive(std.Eq, Copy)
+pub enum Reduction {
+    Suspend(SinkClass), MainPreviewFps(u16), Constrained, OptionalFilters, StreamBitratePermille(u16),
+}
+
+/// Steps are cumulative. Network pressure can lower the requested bitrate
+/// of a live stream, never disable it. Storage can only suspend optional writers.
+pub fn Resource.step(r: Resource, level: u8) -> Option<Reduction> {
+    match r {
+        .Gpu3d | .Vram | .Cpu => match level {
+            1 => .Some(.Suspend(.Multiview)),
+            2 => .Some(.Suspend(.SecondaryPreview)),
+            3 => .Some(.MainPreviewFps(30)),
+            4 => .Some(.MainPreviewFps(15)),
+            5 => .Some(.MainPreviewFps(0)),
+            6 => .Some(.Constrained),
+            7 => .Some(.OptionalFilters),
+            8 => .Some(.Suspend(.IsoRecord)),
+            _ => .None,
+        },
+        .EngineH26x | .EngineAv1 | .EngineProRes => match level {
+            1 => .Some(.Constrained),
+            2 => .Some(.Suspend(.IsoRecord)),
+            3 => .Some(.Suspend(.Replay)),
+            _ => .None,
+        },
+        .Disk => match level {
+            1 => .Some(.Suspend(.IsoRecord)),
+            2 => .Some(.Suspend(.Replay)),
+            _ => .None,
+        },
+        .Network => match level {
+            1 => .Some(.StreamBitratePermille(850)),
+            2 => .Some(.StreamBitratePermille(700)),
+            3 => .Some(.StreamBitratePermille(500)),
+            _ => .None,
+        },
+    }
+}
+
+priv struct Pressure {
+    priv level: u8 = 0, priv sample: Telemetry = Telemetry {}, priv last: Option<u64> = .None,
+    priv hot: Option<u64> = .None, priv quiet: Option<u64> = .None, priv cut: Option<u64> = .None,
+    priv recent: Option<u64> = .None, priv previous: Option<u64> = .None,
+    priv restored: bool = false, priv backoff: Option<u64> = .None,
+}
+
+pub struct Governor { priv tracks: [Pressure; 8] }
+
+pub fn Governor.new() -> Governor {
+    Governor { tracks: [Pressure {}, Pressure {}, Pressure {}, Pressure {},
+                        Pressure {}, Pressure {}, Pressure {}, Pressure {}] }
+}
+
+pub fn Governor.level(g: Governor, r: Resource) -> u8 { g.tracks[slot(r)].level }
+
+pub fn Governor.telemetry(g: Governor, r: Resource) -> Option<Telemetry> {
+    let p = g.tracks[slot(r)]
+    if p.last.is_some() { .Some(p.sample) } else { .None }
+}
+
+priv fn delta(current: u64, previous: u64) -> u64 {
+    if current < previous { current } else { current - previous }
+}
+
+priv fn elapsed(now: u64, since: Option<u64>, duration: u64) -> bool {
+    if since is .Some(t) { now.saturating_sub(t) >= duration } else { true }
+}
+
+/// Two misses inside five seconds qualify once. Keep only the two most recent
+/// timestamps. A repeated snapshot or a second guard at the cut cannot ratchet.
+priv fn observe_pressure(mut p: Pressure, now: u64, r: Resource, sample: Telemetry) -> bool {
+    if p.last is .Some(last) && (now < last || (now == last && p.sample == sample)) { return false }
+    let cut_ms = if encoder(r).is_some() { 100u64 } else { 1000u64 }
+    let restore_ms = if encoder(r).is_some() { 500u64 } else { 30000u64 }
+    let missed = delta(sample.dropped, p.sample.dropped).saturating_add(delta(sample.late, p.sample.late))
+    p.last = .Some(now)
+    p.sample = Telemetry { util_permille: std.num.min(sample.util_permille, 1000), ..sample }
+    if missed != 0 && elapsed(now, p.cut, 1) {
+        p.previous = if missed >= 2 { .Some(now) } else { p.recent }
+        p.recent = .Some(now)
+    }
+    let burst = !elapsed(now, p.previous, 5001)
+    let hot = sample.util_permille >= 900 || sample.queue_depth >= 3 ||
+              (sample.budget_us != 0 && sample.frame_us > sample.budget_us)
+    if !hot { p.hot = .None } else if p.hot.is_none() { p.hot = .Some(now) }
+    let healthy = sample.util_permille <= 800 && sample.queue_depth == 0 && missed == 0 && !burst &&
+                  (sample.budget_us == 0 || sample.frame_us <= sample.budget_us - sample.budget_us / 5)
+    if !healthy { p.quiet = .None } else if p.quiet.is_none() { p.quiet = .Some(now) }
+    if (burst || (hot && elapsed(now, p.hot, cut_ms))) && elapsed(now, p.cut, cut_ms) {
+        if r.step(p.level + 1).is_none() { return false }
+        p.level += 1
+        p.cut = .Some(now)
+        p.recent = .None
+        p.previous = .None
+        // Only a qualified recurrence after a restore earns the two-minute hold.
+        if p.restored { p.backoff = .Some(now) }
+        p.restored = false
+        return true
+    }
+    if healthy && elapsed(now, p.quiet, restore_ms) && elapsed(now, p.backoff, 120000) {
+        if p.level == 0 { p.restored = false; return false }
+        p.level -= 1
+        p.restored = true
+        p.quiet = .Some(now)
+        p.recent = .None
+        p.previous = .None
+        return true
+    }
+    false
+}
+
+/// Returns true for exactly one step in either direction. Independent clocks
+/// let upload recover even while local rendering remains saturated.
+pub fn Governor.observe(mut g: Governor, now_ms: u64, r: Resource, sample: Telemetry) -> bool {
+    observe_pressure(mut g.tracks[slot(r)], now_ms, r, sample)
+}
+
+@derive(std.Eq, Copy)
+pub struct Decision {
+    pub shed: bool = false, pub preview_fps: Option<u16> = .None,
+    pub gpu_load_hint: codec.GpuLoadHint = .Normal, pub optional_filters: bool = true,
+    pub stream_bitrate_permille: u16 = 1000,
+}
+
+pub fn SinkClass.protected(s: SinkClass) -> bool { s is .ProgramRecord | .ProgramStream | .VenueMain }
+
+/// Pass the engine actually used by this sink. Shared render limits compose
+/// by taking the tightest cap, never by multiplying cuts from several guards.
+pub fn Governor.decision(g: Governor, sink: SinkClass, engine: Option<codec.Engine>) -> Decision {
+    let d = Decision {}
+    for r in RESOURCES {
+        let target = encoder(r)
+        if target.is_some() && target != engine { continue }
+        for i in 0u8..g.level(r) {
+            let .Some(step) = r.step(i + 1) else { continue }
+            match step {
+                .Suspend(class) => if sink == class { d.shed = true },
+                .MainPreviewFps(fps) => if sink is .MainPreview {
+                    d.preview_fps = .Some(std.num.min(d.preview_fps ?? fps, fps))
+                    if fps == 0 { d.shed = true }
+                },
+                .Constrained => d.gpu_load_hint = .Constrained,
+                .OptionalFilters => d.optional_filters = false,
+                .StreamBitratePermille(rate) => if sink is .ProgramStream { d.stream_bitrate_permille = rate },
+            }
+        }
+    }
+    if sink.protected() { d.shed = false }
+    d
+}
+
+priv fn protected_intact(g: Governor, engine: Option<codec.Engine>) -> bool {
+    !g.decision(.ProgramRecord, engine).shed && !g.decision(.ProgramStream, engine).shed &&
+    !g.decision(.VenueMain, engine).shed
+}
+
+test "95 percent gaming ladder is cumulative, ordered and never removes a protected output" {
+    let g = Governor.new()
+    let load = Telemetry { util_permille: 950 }
+    assert !g.observe(0, .Gpu3d, load)
+    let fps: [u16; 9] = [60, 60, 60, 30, 15, 0, 0, 0, 0]
+    for i in 0u64..=8 {
+        if i > 0 { assert g.observe(i * 1000, .Gpu3d, load) }
+        assert !g.observe(i * 1000 + 999, .Gpu3d, load)
+        assert g.level(.Gpu3d).to_u64() == i
+        assert g.decision(.Multiview, .None).shed == (i >= 1)
+        assert g.decision(.SecondaryPreview, .None).shed == (i >= 2)
+        let preview = g.decision(.MainPreview, .None)
+        assert (preview.preview_fps ?? 60) == fps[i] && preview.shed == (i >= 5)
+        let writer = g.decision(.IsoRecord, .Some(.H26x))
+        assert (writer.gpu_load_hint is .Constrained) == (i >= 6)
+        assert writer.optional_filters == (i < 7)
+        assert writer.shed == (i >= 8) && protected_intact(g, .Some(.H26x))
+    }
+    assert !g.observe(9000, .Gpu3d, load) && g.level(.Gpu3d) == 8
+    let quiet = Telemetry {}
+    assert !g.observe(10000, .Gpu3d, quiet)
+    for i in 1u64..=8 {
+        let now = 10000 + i * 30000
+        assert !g.observe(now - 1, .Gpu3d, quiet)
+        assert g.observe(now, .Gpu3d, quiet)
+        assert g.level(.Gpu3d).to_u64() == 8 - i
+    }
+    assert g.decision(.IsoRecord, .Some(.H26x)) == Decision {}
+}
+
+test "disk and network act independently, including recovery while the other is busy" {
+    let g = Governor.new()
+    let disk = Telemetry { queue_depth: 8 }
+    let upload = Telemetry { frame_us: 18000, budget_us: 16667 }
+    assert !g.observe(0, .Disk, disk)
+    assert g.observe(1000, .Disk, disk)
+    assert g.decision(.IsoRecord, .None).shed && !g.decision(.Replay, .None).shed
+    assert g.decision(.ProgramStream, .None) == Decision {}
+    assert g.observe(2000, .Disk, disk) && g.decision(.Replay, .None).shed
+    assert !g.observe(2001, .Disk, Telemetry {})
+    assert !g.observe(3000, .Network, upload)
+    for i in 4u64..=6 { assert g.observe(i * 1000, .Network, upload) }
+    assert g.decision(.ProgramStream, .None).stream_bitrate_permille == 500
+    assert g.observe(32001, .Disk, Telemetry {}) && g.observe(62001, .Disk, Telemetry {})
+    assert g.decision(.IsoRecord, .None) == Decision {} && g.decision(.MainPreview, .None) == Decision {}
+    assert g.decision(.ProgramRecord, .None) == Decision {} && protected_intact(g, .None)
+    assert g.level(.Network) == 3 && g.level(.Disk) == 0
+}
+
+test "encoder cuts and recoveries share cooldowns across guards and isolate codecs" {
+    let g = Governor.new()
+    let busy = Telemetry { queue_depth: 4 }
+    assert !g.observe(0, .EngineAv1, busy)
+    assert g.observe(100, .EngineAv1, busy)
+    assert !g.observe(101, .EngineAv1, Telemetry {})
+    let burst = Telemetry { dropped: 2 }
+    assert !g.observe(102, .EngineAv1, burst) && !g.observe(199, .EngineAv1, burst)
+    assert g.observe(200, .EngineAv1, burst) && !g.observe(200, .EngineAv1, burst)
+    assert g.decision(.IsoRecord, .Some(.Av1)).shed
+    assert g.decision(.IsoRecord, .Some(.ProRes)) == Decision {}
+    assert g.decision(.IsoRecord, .Some(.H26x)) == Decision {}
+    assert !g.observe(201, .EngineAv1, burst) && !g.observe(700, .EngineAv1, burst)
+    assert g.observe(701, .EngineAv1, burst) && g.level(.EngineAv1) == 1
+    assert !g.observe(702, .EngineAv1, burst) && protected_intact(g, .Some(.Av1))
+}
+
+test "89/91 percent oscillation does not cross either hysteresis window" {
+    let g = Governor.new()
+    for i in 0u64..120 {
+        let usage = if i % 2 == 0 { 890u16 } else { 910u16 }
+        assert !g.observe(i * 1000, .Gpu3d, Telemetry { util_permille: usage })
+    }
+    assert g.level(.Gpu3d) == 0
+    assert g.observe(120000, .Gpu3d, Telemetry { util_permille: 950 })
+    for i in 121u64..241 {
+        let usage = if i % 2 == 0 { 910u16 } else { 890u16 }
+        assert !g.observe(i * 1000, .Gpu3d, Telemetry { util_permille: usage })
+    }
+    assert g.level(.Gpu3d) == 1
+}
+
+test "miss evidence is consumed once; only renewed production loss arms the 120 second backoff" {
+    let g = Governor.new()
+    let one = Telemetry { dropped: 1 }
+    let two = Telemetry { dropped: 1, late: 1 }
+    assert !g.observe(0, .Cpu, one)
+    assert g.observe(5000, .Cpu, two)
+    assert !g.observe(6000, .Cpu, two) && !g.observe(8000, .Cpu, two)
+    assert g.level(.Cpu) == 1 && g.observe(36000, .Cpu, two)
+    let stray = Telemetry { dropped: 2, late: 1 }
+    assert !g.observe(37000, .Cpu, stray) && g.level(.Cpu) == 0
+    assert g.tracks[slot(.Cpu)].backoff.is_none()
+    let loss = Telemetry { dropped: 2, late: 2 }
+    assert g.observe(38000, .Cpu, loss)
+    assert !g.observe(39000, .Cpu, loss)
+    assert !g.observe(157999, .Cpu, loss) && g.observe(158000, .Cpu, loss)
+    assert g.level(.Cpu) == 0
+    assert !g.observe(159000, .Cpu, Telemetry { late: 3, ..loss })
+    assert !g.observe(164001, .Cpu, Telemetry { late: 4, ..loss })
+}
+
+test "all eight resources saturated together preserve program and sanctuary" {
+    let g = Governor.new()
+    for r in RESOURCES {
+        for i in 0u64..12 { let _ = g.observe(i * 1000, r, Telemetry { util_permille: 65535 }) }
+        assert g.telemetry(r) is .Some(sample) && sample.util_permille == 1000
+    }
+    let engines: [codec.Engine; 4] = [.H26x, .Av1, .ProRes, .Software]
+    for engine in engines { assert protected_intact(g, .Some(engine)) }
+    assert protected_intact(g, .None)
+}
+
+test "Governor fuzz: bounded steps and protected sinks under arbitrary resource histories" (seed: u64, mut t: std.Tape) {
+    let g = Governor.new()
+    let now = seed
+    let engines: [codec.Engine; 4] = [.Software, .H26x, .Av1, .ProRes]
+    for _ in 0..48 {
+        let r = RESOURCES[t.pick(8)]
+        let engine = engines[t.pick(4)]
+        now = if t.pick(16) == 0 { t.pick_any() } else { now.saturating_add(t.pick(4000)) }
+        let sample = Telemetry { util_permille: t.pick(1100).to_u16(), frame_us: t.pick_any(),
+            budget_us: t.pick_any(), queue_depth: t.pick(6).to_u32(),
+            dropped: if t.pick(3) == 0 { t.pick_any() } else { 0 }, late: t.pick(3) }
+        let before = g.level(r)
+        let changed = g.observe(now, r, sample)
+        let after = g.level(r)
+        assert changed == (before != after)
+        assert after <= before.saturating_add(1) && before <= after.saturating_add(1)
+        assert after == 0 || r.step(after).is_some()
+        assert protected_intact(g, .Some(engine))
+    }
+}

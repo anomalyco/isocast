@@ -1,0 +1,240 @@
+namespace tlsx
+
+/// Inject a single failure into the next step on one simulated connection.
+pub shareable service Faults {
+    fn fail_step(mut c: Conn, reason: Error) fails { Error }
+}
+
+priv struct Stream {
+    priv version: Version,
+    priv profile: Option<SrtpProfile> = .None,
+    priv limit: u64,
+    priv rx: Vec<Vec<u8>> = [],
+    priv tx: Vec<Vec<u8>> = [],
+    priv fault: Option<Error> = .None,
+    priv closed: bool = false,
+}
+
+priv fn register(table: view std.sync.Mutex<std.SlotMap<Stream>>, issuer: Conn.Issuer,
+    v: Version, p: Option<SrtpProfile>, limit: u64) -> Conn
+{
+    let h = table.with { mut m => m.insert(Stream { version: v, profile: p, limit }).raw() }
+    Conn.mint(issuer, (h & 0xffff_ffff).to_u32(), (h >> 32).to_u32())
+}
+priv fn sim_key(issuer: Conn.Issuer, c: Conn) -> std.SlotMap.Key<Stream> fails { Error } {
+    let .Some((slot, gen)) = c.parts(issuer) else { fail .InvalidHandle }
+    let .Some(k) = std.SlotMap.Key.from_raw<Stream>((gen.to_u64() << 32) | slot.to_u64()) else { fail .InvalidHandle }
+    k
+}
+priv fn enqueue(mut q: Vec<Vec<u8>>, data: [u8], packet: bool, limit: u64) -> Result<(), Error> {
+    if packet && (data.len() == 0 || data.len() > limit) { return .Err(.BufferTooSmall) }
+    if data.len() == 0 { return .Ok(()) }
+    if packet || q.is_empty() {
+        if q.len() >= 16 || data.len() > limit { return .Err(.Capacity) }
+        q.push(data.to_vec())
+    } else {
+        if q[0].len() + data.len() > limit { return .Err(.Capacity) }
+        q[0].push_bytes(data)
+    }
+    .Ok(())
+}
+priv fn dequeue(mut q: Vec<Vec<u8>>, cap: u64, packet: bool) -> Result<Vec<u8>, Error> {
+    if q.is_empty() { return .Ok([]) }
+    if packet && cap < q[0].len() { return .Err(.BufferTooSmall) }
+    if cap >= q[0].len() { return .Ok(q.try_remove(0) ?? []) }
+    let prefix = q[0].slice(0, cap)
+    q[0].drop_front(cap)
+    .Ok(move prefix)
+}
+@derive(Copy)
+priv enum Port { Plain, Stream, Datagram }
+priv fn send(table: view std.sync.Mutex<std.SlotMap<Stream>>, k: std.SlotMap.Key<Stream>,
+    bytes: [u8], port: Port) -> u64 fails { Error }
+{
+    let result: Result<(), Error> = table.with { mut m =>
+        let .Some(i) = m.index_of(k) else { return Result<(), Error>.Err(.InvalidHandle) }
+        let a = m.values_mut()
+        let packet = a[i].version is .Dtls12
+        if a[i].closed { return .Err(.Closed) }
+        if !(port is .Plain) {
+            if packet != (port is .Datagram) { return .Err(.WrongTransport) }
+            enqueue(mut a[i].rx, bytes, packet, a[i].limit)
+        } else { enqueue(mut a[i].tx, bytes, packet, a[i].limit) }
+    }
+    result?
+    bytes.len()
+}
+priv fn receive(table: view std.sync.Mutex<std.SlotMap<Stream>>, k: std.SlotMap.Key<Stream>,
+    mut dst: [u8], port: Port) -> u64 fails { Error }
+{
+    let cap = dst.len()
+    let result: Result<Vec<u8>, Error> = table.with { mut m =>
+        let .Some(i) = m.index_of(k) else { return Result<Vec<u8>, Error>.Err(.InvalidHandle) }
+        let a = m.values_mut()
+        let packet = a[i].version is .Dtls12
+        if !(port is .Plain) {
+            if packet != (port is .Datagram) { return .Err(.WrongTransport) }
+            dequeue(mut a[i].tx, cap, packet)
+        } else { dequeue(mut a[i].rx, cap, packet) }
+    }
+    let data = result?
+    std.slice.copy_bytes(mut dst, data.view_of())
+}
+priv fn status(table: view std.sync.Mutex<std.SlotMap<Stream>>, k: std.SlotMap.Key<Stream>)
+    -> (Version, Option<SrtpProfile>, bool) fails { Error }
+{
+    let data: Option<(Version, Option<SrtpProfile>, bool)> = table.with { mut m =>
+        if m.get_view(k) is .Some(s) { .Some((s.version, s.profile, s.closed)) } else { .None }
+    }
+    let .Some(v) = data else { fail .InvalidHandle }
+    v
+}
+priv fn discard(move table: std.sync.Mutex<std.SlotMap<Stream>>) {
+    let _ = table.into_inner()
+}
+
+/// Test only. Plaintext travels unchanged from write to take and feed to read.
+/// Loop output back or transfer it to another handle. No peer authentication,
+/// entropy, encryption or real key material. Each provide scope starts empty.
+pub layer Sim: Tls, Faults {
+    let issuer: Conn.Issuer = Conn.Issuer.next()
+    let table: std.sync.Mutex<std.SlotMap<Stream>> = std.sync.Mutex.new(std.SlotMap.new<Stream>())
+    defer discard(move table)
+
+    fn open_client(cfg: ClientConfig) -> Conn { register(table, issuer, cfg.max_version, .None, cfg.max_bio_bytes) }
+    fn open_server(cfg: ServerConfig) -> Conn { register(table, issuer, cfg.max_version, .None, cfg.max_bio_bytes) }
+    fn open_dtls(cfg: DtlsConfig) -> Conn fails { Error } {
+        if cfg.srtp_profiles.is_empty() { fail .InvalidConfig }
+        register(table, issuer, .Dtls12, .Some(cfg.srtp_profiles[0]), cfg.mtu.to_u64())
+    }
+    fn feed_rx(mut c: Conn, bytes: [u8]) fails { Error } { let _ = send(table, sim_key(issuer, c)?, bytes, .Stream)? }
+    fn take_tx(mut c: Conn, mut dst: [u8]) -> u64 fails { Error } {
+        receive(table, sim_key(issuer, c)?, mut dst, .Stream)?
+    }
+    fn feed_datagram(mut c: Conn, bytes: [u8]) fails { Error } {
+        let _ = send(table, sim_key(issuer, c)?, bytes, .Datagram)?
+    }
+    fn take_datagram(mut c: Conn, mut dst: [u8]) -> u64 fails { Error } {
+        receive(table, sim_key(issuer, c)?, mut dst, .Datagram)?
+    }
+    fn fail_step(mut c: Conn, reason: Error) fails { Error } {
+        let key = sim_key(issuer, c)?
+        std.sync.Mutex.with<std.SlotMap<Stream>, Result<(), Error>>(table) { mut m =>
+            let .Some(i) = m.index_of(key) else { return .Err(Error.InvalidHandle) }
+            let entries = m.values_mut()
+            entries[i].fault = .Some(reason)
+            .Ok(())
+        }?
+    }
+    fn step(mut c: Conn) -> Step fails { Error } {
+        let key = sim_key(issuer, c)?
+        std.sync.Mutex.with<std.SlotMap<Stream>, Result<Step, Error>>(table) { mut m =>
+            let .Some(i) = m.index_of(key) else { return .Err(Error.InvalidHandle) }
+            let entries = m.values_mut()
+            if entries[i].fault is .Some(reason) {
+                entries[i].fault = .None
+                return .Err(reason)
+            }
+            .Ok(if !entries[i].tx.is_empty() { Step.WantWrite } else if entries[i].closed { Step.Closed } else { Step.Ready })
+        }?
+    }
+    fn write(mut c: Conn, plaintext: [u8]) -> u64 fails { Error } {
+        send(table, sim_key(issuer, c)?, plaintext, .Plain)?
+    }
+    fn read(mut c: Conn, mut dst: [u8]) -> u64 fails { Error } {
+        receive(table, sim_key(issuer, c)?, mut dst, .Plain)?
+    }
+    fn key_update(mut c: Conn, _request_peer: bool) fails { Error } {
+        let (v, _, _) = status(table, sim_key(issuer, c)?)?
+        if !(v is .Tls13) { fail .VersionMismatch }
+    }
+    fn export_keying_material(c: Conn, label: str, context: [u8], mut out: [u8]) fails { Error } {
+        let (_, _, closed) = status(table, sim_key(issuer, c)?)?
+        if closed { fail .Closed }
+        let h = std.crypto.Sha256.new()
+        h.update(label)
+        h.update(context)
+        let hash = h.finish()
+        for i in 0..out.len() { out[i] = hash[i % 32] }
+    }
+    fn peer_info(c: Conn) -> PeerInfo fails { Error } {
+        let (v, profile, _) = status(table, sim_key(issuer, c)?)?
+        PeerInfo { version: v, cipher: "SIM", srtp_profile: profile }
+    }
+    fn timeout_us(c: Conn) -> Option<u64> fails { Error } {
+        let _ = status(table, sim_key(issuer, c)?)?
+        .None
+    }
+    fn handle_timeout(mut c: Conn) -> bool fails { Error } {
+        let _ = status(table, sim_key(issuer, c)?)?
+        false
+    }
+    fn close_notify(mut c: Conn) fails { Error } {
+        let key = sim_key(issuer, c)?
+        std.sync.Mutex.with<std.SlotMap<Stream>, Result<(), Error>>(table) { mut m =>
+            let .Some(i) = m.index_of(key) else { return .Err(Error.InvalidHandle) }
+            let entries = m.values_mut()
+            entries[i].closed = true
+            .Ok(())
+        }?
+    }
+    fn close(move c: Conn) {
+        match c.into_parts(issuer) {
+            .Err(other) => Conn.abandon(move other)
+            .Ok((slot, gen)) => {
+                if std.SlotMap.Key.from_raw<Stream>((gen.to_u64() << 32) | slot.to_u64()) is .Some(k) {
+                    table.with { mut m => let _ = m.remove(k) }
+                }
+            }
+        }
+    }
+}
+
+test "disabled fails closed; simulated handles reject other issuers and isolate injected faults" {
+    let cfg = ClientConfig {}
+    defer cfg.wipe()
+    provide { Disabled } {
+        match (try Tls.open_client(cfg)) {
+            .Err(e) => { assert e == .Disabled }
+            .Ok(c) => {
+                Tls.close(move c)
+                assert false
+            }
+        }
+    }
+    provide { Sim } {
+        let c = Tls.open_client(cfg)?
+        defer Tls.close(move c)
+        provide { Sim } { assert (try Tls.step(mut c)) is .Err(.InvalidHandle) }
+        Faults.fail_step(mut c, .Protocol)?
+        assert (try Tls.step(mut c)) is .Err(.Protocol)
+        assert Tls.step(mut c)? == .Ready
+        assert Tls.write(mut c, "hello")? == 5
+        let b: [u8; 8] = [0; 8]
+        assert Tls.take_tx(mut c, mut b)? == 5
+        Tls.feed_rx(mut c, b[0..5])?
+        assert Tls.read(mut c, mut b)? == 5 && std.bytes.eq(b[0..5], "hello")
+        Tls.close_notify(mut c)?
+        assert Tls.step(mut c)? == .Closed
+    }
+}
+
+test "Sim preserves datagrams on short output and derives deterministic test bytes" {
+    provide { Sim } {
+        let empty: Vec<u8> = []
+        let id = Identity { cert_chain_der: [], key_pkcs8_der: std.crypto.Secret.new(move empty) }
+        let cfg = DtlsConfig { role: .Client, identity: move id }
+        defer cfg.wipe()
+        let c = Tls.open_dtls(cfg)?
+        defer Tls.close(move c)
+        let buf: [u8; 60] = [0; 60]
+        assert Tls.write(mut c, "one")? == 3 && Tls.write(mut c, "two")? == 3
+        assert (try Tls.take_datagram(mut c, mut buf[0..1])) is .Err(.BufferTooSmall)
+        assert Tls.take_datagram(mut c, mut buf)? == 3 && std.bytes.eq(buf[0..3], "one")
+        assert Tls.take_datagram(mut c, mut buf)? == 3 && std.bytes.eq(buf[0..3], "two")
+        Tls.export_keying_material(c, "label", [], mut buf)?
+        let out: [u8; 60] = [0; 60]
+        Tls.export_keying_material(c, "label", [], mut out)?
+        assert std.bytes.eq(buf, out)
+    }
+}

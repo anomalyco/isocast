@@ -1,0 +1,156 @@
+namespace isocast.advisor
+
+/// Preflight and live analysis share one path. Physical file and network rates
+/// count every sink, even when a single encoder produces their packets.
+pub fn analyze(snapshot: Snapshot, options: Options) -> Report {
+    let r = Report {}
+    let disk = 0u64
+    let upload = 0u64
+    let recording = false
+    let files = false
+    let disk_complete = true
+    let streaming = false
+    let projecting = false
+    for o in snapshot.outputs {
+        if !o.active { continue }
+        let rate = o.video.kbps.saturating_add(o.audio_kbps)
+        match o.kind {
+            .Recording | .Iso => {
+                files = true
+                if o.video.kbps == 0 { disk_complete = false }
+                recording = recording || o.kind is .Recording
+                disk = disk.saturating_add(rate)
+            }
+            .Stream => { streaming = true; upload = upload.saturating_add(rate) }
+            .Projector => { projecting = true; projector(mut r, snapshot, o) }
+            .Preview => {}
+        }
+    }
+    for c in snapshot.canvases {
+        canvas_rules(mut r, snapshot, c)
+        color_rules(mut r, snapshot, c)
+        pacing_rules(mut r, snapshot, c)
+    }
+    encoding_rules(mut r, snapshot, upload)
+    audio_rules(mut r, snapshot, streaming)
+    if files { storage_rules(mut r, snapshot.storage, options, disk, disk_complete) }
+    if streaming { network_rules(mut r, snapshot.network, upload, snapshot.telemetry.live) }
+    load_rules(mut r, snapshot)
+    projection_rules(mut r, snapshot, projecting, recording, streaming)
+    r.findings.retain { f => (options.suggestions || !(f.severity is .Suggestion)) && !snapshot.dismissed_ids.contains(f.id) }
+    r.findings.sort_by { a, b => b.score.cmp(a.score).then(a.id.cmp(b.id)).then(a.subject_id.cmp(b.subject_id)) }
+    r
+}
+
+priv fn has(r: Report, id: str) -> bool {
+    for f in r.findings { if f.id == id { return true } }
+    false
+}
+
+priv fn converges(s: Snapshot, id: str) -> bool {
+    let before = analyze(s, Options {})
+    for f in before.findings {
+        if f.id != id || f.fixes.is_empty() { continue }
+        let edited = s.clone()
+        if !(apply(mut edited, f.fixes[0].fix) is .Applied) { return false }
+        let after = analyze(edited, Options {})
+        for next in after.findings {
+            if next.id == id && next.subject_id == f.subject_id { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn studio_setup() -> Snapshot {
+    Snapshot {
+        intent: .CreatorVodAndStream,
+        machine: Machine { h264: true, hevc: true, ten_bit: true, uhd60: true, max_hw_sessions: 2 },
+        canvases: [Canvas { id: "main", width: 3840, height: 2160, precision: .Fp16 }],
+        sources: [Source { id: "game", canvas_id: "main", kind: .Display, capture_id: "screen",
+            width: 5120, height: 2880, fps: Rate {}, fullscreen: true, bit_depth: 10, range: .Full }],
+        outputs: [
+            Output { id: "file", canvas_id: "main", kind: .Recording, audio_kbps: 320,
+                video: Video { width: 3840, height: 2160, codec: .Hevc, rate_control: .Qvbr, bit_depth: 10, kbps: 55000 } },
+            Output { id: "live", canvas_id: "main", kind: .Stream, ingest: Ingest { service: .Twitch }, audio_kbps: 160 },
+        ],
+        audio_inputs: [AudioInput { id: "mic", kind: .Mic, primary: true, speech: true,
+            levels: Levels { peak: .Some(-60), true_peak: .Some(-50), lufs: .Some(-160) } }],
+        audio_buses: [AudioBus { id: "program", limiter: true }],
+        displays: [Display { id: "screen", width: 5120, height: 2880, refresh: Rate { num: 120 } }],
+        network: Network { upload_kbps: 12000 }, telemetry: Telemetry { live: true },
+        storage: Storage { free_bytes: .Some(500000000000), write_kbps: 800000, rollover_bytes: 17179869184 },
+    }
+}
+
+test "golden: 4K60 10-bit HEVC QVBR VOD and 1080p60 8-bit Twitch CBR" {
+    let r = analyze(studio_setup(), Options {})
+    assert r.findings.is_empty()
+    assert to_json(r) == "{\"findings\":[]}"
+}
+
+test "golden: 1080p60 game with 30 fps webcam" {
+    let s = studio_setup()
+    s.intent = .Gaming
+    s.canvases[0] = Canvas { id: "main" }
+    s.sources.push(Source { id: "webcam", canvas_id: "main", kind: .Camera, width: 1280, height: 720, fps: Rate { num: 30 } })
+    s.outputs[0].video = Video { codec: .Hevc, rate_control: .Quality, kbps: 18000 }
+    assert analyze(s, Options {}).findings.is_empty()
+}
+
+test "golden: sanctuary, independent confidence, 1080p30 stream and local backup" {
+    let s = studio_setup()
+    s.intent = .VenueProjection
+    let fps = Rate { num: 30 }
+    s.canvases[0] = Canvas { id: "main", fps }
+    s.sources[0].fps = fps
+    s.outputs[0].video = Video { codec: .Hevc, rate_control: .Quality, kbps: 14000, fps }
+    s.outputs[1].video = Video { kbps: 4500, fps }
+    for id in ["audience", "stage"] {
+        s.displays.push(Display { id: id.clone(), width: 1920, height: 1080 })
+        s.outputs.push(Output { id: id.clone(), canvas_id: "main", kind: .Projector,
+            display_id: id.clone(), confidence: id == "stage", video: Video { fps } })
+    }
+    assert analyze(s, Options {}).findings.is_empty()
+}
+
+test "severity, measurable impact, rule and subject order; dismissal and filtering" {
+    let s = Snapshot { network: Network { upload_kbps: 1000 }, telemetry: Telemetry { battery: true } }
+    for id in ["z", "a"] {
+        s.outputs.push(Output { id: id.clone(), canvas_id: "main", kind: .Stream, video: Video { keyint_sec: 3 } })
+    }
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 4 && r.findings[0].id == "net.upload_headroom"
+    assert r.findings[1].subject_id == "a" && r.findings[2].subject_id == "z"
+    assert r.findings[3].severity is .Suggestion
+    s.outputs.swap(0, 1)
+    assert to_json(r) == to_json(analyze(s, Options {}))
+    s.dismissed_ids.push("encode.keyint_mismatch")
+    assert analyze(s, Options { suggestions: false }).findings.len() == 1
+    assert rank(.Warning, Impact { pixels_per_sec_saved: 120000000 }) > rank(.Warning, Impact {})
+    assert rank(.Warning, Impact { pixels_per_sec_saved: std.i64.MAX, bitrate_kbps_delta: std.i64.MIN }) < rank(.Critical, Impact {})
+}
+
+test "unknown and maximum inputs remain total through analysis and JSON" {
+    assert analyze(Snapshot {}, Options {}).findings.is_empty()
+    let max = std.u64.MAX
+    let n = std.u32.MAX
+    let s = studio_setup()
+    s.canvases[0] = Canvas { id: "main", width: n, height: n, fps: Rate { num: n } }
+    s.outputs[0].video = Video { width: n, height: n, fps: Rate { num: n }, kbps: max }
+    s.outputs[1].video = Video { fps: Rate { num: 0, den: 0 }, kbps: max }
+    s.outputs[1].audio_kbps = max
+    s.sources[0].fps = Rate { num: 1, den: n }
+    s.network = Network { upload_kbps: max, rtt_ms: max, baseline_ms: max, loss_permille: n }
+    s.telemetry = Telemetry { frame_us: max, vram_used: max, vram_total: max }
+    s.storage = Storage { write_kbps: max, free_bytes: .Some(max), planned_minutes: max }
+    s.audio_inputs[0].levels = Levels { peak: .Some(std.i32.MIN), lufs: .Some(std.i32.MIN) }
+    let r = analyze(s, Options { comfortable_minutes: max })
+    assert has(r, "storage.low_space") && has(r, "net.upload_headroom") && has(r, "load.vram_pressure")
+    let wire = to_json(r)
+    assert std.json.decode<Report>(wire)?.findings.len() == r.findings.len()
+    s.canvases[0] = Canvas { id: "main", width: 0, height: 0, fps: Rate { num: 0, den: 0 } }
+    s.storage.write_kbps = 0
+    s.telemetry.vram_total = 0
+    assert !has(analyze(s, Options {}), "storage.bandwidth_exceeded")
+}

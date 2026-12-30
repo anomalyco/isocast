@@ -1,0 +1,595 @@
+/// Seek-based recovery. Each reply must exactly satisfy the outstanding
+/// request from a stable, exclusively held snapshot. A short read or stale
+/// reply is an executor error, never evidence of an abandoned fragment.
+/// Reads are at most 64 KiB. The commit hash covers the index; the scanner skips media bytes.
+namespace mp4
+
+priv const WINDOW: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub struct ReadReq {
+    pub offset: u64
+    pub len: u64
+    pub ticket: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepairPlan.State { Empty, Placeholder, Complete, PatchHeader, Rebuild }
+
+@derive(Copy, Eq, Show)
+pub struct RepairPlan.Stats {
+    pub fragments: u32
+    pub samples: u64
+    pub committed_end: u64
+    pub unverified_tail: bool
+    pub unpublished: u32
+}
+
+pub struct RepairPlan {
+    pub ops: Vec<IoOp>
+    pub state: RepairPlan.State
+    pub stats: RepairPlan.Stats
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Header, Init, Fragment, Media, Commit, Index, Footer, Compare, Done, Failed }
+
+pub struct RepairReader {
+    priv len: u64
+    priv req: ReadReq
+    priv phase: Phase
+    priv container: Container
+    priv start: u64
+    priv slot: Vec<u8>
+    priv created: u64
+    priv tracks: Vec<TrackIndex>
+    priv pos: u64
+    priv seq: u32
+    priv samples: u64
+    priv unpublished: u32
+    priv published: bool
+    priv size: u64
+    priv data_end: u64
+    priv digest: Vec<u8>
+    priv buffer: Vec<u8>
+    priv compared: u64
+    priv found: bool
+    priv placeholder: bool
+}
+
+priv fn request(mut r: RepairReader, phase: Phase, offset: u64, n: u64) {
+    r.phase = phase
+    r.req = ReadReq { offset, len: std.num.min(n, WINDOW), ticket: r.req.ticket + 1 }
+}
+
+pub fn RepairReader.new(len: u64) -> RepairReader fails { Error } {
+    if len > MAX_OFFSET { fail bad("length", "exceeds signed file offsets") }
+    RepairReader {
+        len, req: ReadReq { offset: 0, len: std.num.min(len, 60u64), ticket: 1 },
+        phase: if len == 0 { Phase.Done } else { Phase.Header },
+        container: .Mp4, start: 0, slot: [], created: 0, tracks: [], pos: 0,
+        seq: 0, samples: 0, unpublished: 0, published: false, size: 0, data_end: 0,
+        digest: [], buffer: [], compared: 0, found: false, placeholder: false,
+    }
+}
+
+pub fn RepairReader.next_request(r: RepairReader) -> Option<ReadReq> {
+    if r.phase == .Done || r.phase == .Failed { .None } else { .Some(r.req) }
+}
+
+priv fn read_bootstrap(mut r: RepairReader, bytes: [u8]) fails { Error } {
+    // A torn 16-byte switch is recoverable. Only a complete canonical
+    // suffix can authorize publishing a fresh switch without rebuilding.
+    let matched = for c in [Container.Mov, Container.Mp4] {
+        let brand = ftyp(c)
+        let n = brand.len()
+        brand.push_bytes(placeholder().view_of())
+        if bytes.len() < n + 16 {
+            if std.bytes.starts_with(brand.view_of(), bytes) { r.phase = .Done; return }
+        } else if std.bytes.starts_with(bytes, brand.view_of()[0..n]) {
+            r.container = c; r.start = n; r.pos = n + 16
+            r.slot = bytes[n..n + 16].to_vec()
+            break true
+        }
+    } else { false }
+    if !matched { fail bad("ftyp", "unrecognized isw2 reservation") }
+    if !in_bounds(bytes, r.pos, 8) {
+        if !std.bytes.eq(r.slot.view_of(), placeholder().view_of()) { fail bad("header", "truncated bootstrap") }
+        r.placeholder = bytes.len() == r.pos
+        r.phase = .Done; return
+    }
+    r.size = std.bytes.load_u32_be(bytes, r.pos).to_u64()
+    if r.size < 8 || r.size > MAX_INITIAL || !matches(bytes, r.pos + 4, b"moov") {
+        fail bad("moov", "invalid initial movie header or size")
+    }
+    if r.size > r.len - r.pos {
+        if !std.bytes.eq(r.slot.view_of(), placeholder().view_of()) { fail bad("moov", "truncated finalized file") }
+        r.phase = .Done; return
+    }
+    r.buffer.reserve(r.size)
+    request(mut r, .Init, r.pos, r.size)
+}
+
+priv fn end_scan(mut r: RepairReader) fails { Error } {
+    if r.seq == 0 {
+        if !std.bytes.eq(r.slot.view_of(), placeholder().view_of()) {
+            fail bad("fragments", "no verified media behind patched header")
+        }
+        r.phase = .Done; return
+    }
+    // Never trust a footer to bound scanning. Regenerate the complete index
+    // from the verified prefix, then compare only the resulting suffix.
+    r.buffer = []
+    r.buffer = moov(r.container, r.tracks, r.created, r.pos)?
+    r.tracks = []
+    if r.len - r.pos < r.buffer.len() { r.phase = .Done; return }
+    request(mut r, .Footer, r.len - 28, 28)
+}
+
+priv fn next_fragment(mut r: RepairReader) fails { Error } {
+    if r.len - r.pos < 8 { end_scan(mut r)?; return }
+    request(mut r, .Fragment, r.pos, 8)
+}
+
+priv fn read_fragment(mut r: RepairReader, bytes: [u8]) fails { Error } {
+    // This must precede even size inspection: a later append can make a
+    // torn trailer appear complete but can never undo a durable seal.
+    if matches(bytes, 4, b"!") { end_scan(mut r)?; return }
+    r.size = std.bytes.load_u32_be(bytes, 0).to_u64()
+    if r.size < 8 || r.size > MAX_INDEX || r.size > r.len - r.pos - 8 {
+        end_scan(mut r)?; return
+    }
+    r.published = matches(bytes, 4, b"moof")
+    request(mut r, .Media, r.pos + r.size, 8)
+}
+
+priv fn read_media(mut r: RepairReader, bytes: [u8]) fails { Error } {
+    let size = std.bytes.load_u32_be(bytes, 0).to_u64()
+    let at = r.pos + r.size
+    if !matches(bytes, 4, b"mdat") || size < 8 || size + r.size > 0x7fff_ffff
+        || size > r.len - at || r.len - at - size < 64 {
+        end_scan(mut r)?; return
+    }
+    r.data_end = at + size
+    request(mut r, .Commit, r.data_end, 64)
+}
+
+priv fn invalid_commit(mut r: RepairReader) fails { Error } {
+    if r.seq == 0 { fail bad("icmt", "no verified fragment before invalid commitment") }
+    end_scan(mut r)?
+}
+
+priv fn read_commit(mut r: RepairReader, bytes: [u8]) fails { Error } {
+    let expected = commit_prefix(r.seq + 1, r.pos, r.data_end)
+    if !std.bytes.starts_with(bytes, expected.view_of()) || r.size < 24 {
+        invalid_commit(mut r)?; return
+    }
+    r.digest = bytes[32..64].to_vec()
+    r.buffer.clear(); r.buffer.reserve(r.size)
+    r.buffer.push_u32_be(r.size.to_u32()); r.buffer.push_str("moof")
+    request(mut r, .Index, r.pos + 8, r.size - 8)
+}
+
+priv fn receive_index(mut r: RepairReader, phase: Phase, bytes: [u8]) fails { Error } {
+    r.buffer.push_bytes(bytes)
+    let n = r.buffer.len()
+    if n < r.size { request(mut r, phase, r.pos + n, r.size - n); return }
+    if phase == .Init {
+        let (created, parts) = bootstrap(r.buffer.view_of(), r.container)?
+        r.created = created; r.tracks = move parts
+        r.pos += n
+    } else {
+        let hash = std.crypto.Sha256.new()
+        hash.update(r.buffer.view_of())
+        if !std.crypto.ct_eq(hash.finish(), r.digest.view_of()) { invalid_commit(mut r)?; return }
+        let count = apply_fragment(r.buffer.view_of(), mut r.tracks, r.container, r.created,
+                                   r.seq + 1, r.pos, r.data_end, MAX_SAMPLES - r.samples) catch {
+            _ => { invalid_commit(mut r)?; return },
+        }
+        r.samples += count; r.seq += 1; r.pos = r.data_end + 64
+        if !r.published { r.unpublished += 1 }
+    }
+    r.buffer.clear()
+    next_fragment(mut r)?
+}
+
+priv fn compare_suffix(mut r: RepairReader, phase: Phase, bytes: [u8]) {
+    let n = r.buffer.len()
+    let p = if phase == .Footer { n - 28 } else { r.compared }
+    if !matches(r.buffer.view_of(), p, bytes) { r.phase = .Done; return }
+    if phase == .Compare { r.compared += bytes.len() }
+    if r.compared == n - 28 {
+        r.found = true; r.phase = .Done
+    } else {
+        request(mut r, .Compare, r.len - n + r.compared, n - 28 - r.compared)
+    }
+}
+
+pub fn RepairReader.feed(mut r: RepairReader, req: ReadReq, bytes: [u8]) fails { Error } {
+    if r.phase == .Done || r.phase == .Failed || req != r.req || bytes.len() != req.len {
+        fail bad("read", "unexpected ticket, offset or reply length")
+    }
+    let step = r.phase
+    r.phase = .Failed
+    match step {
+        .Header => read_bootstrap(mut r, bytes)?,
+        .Init | .Index => receive_index(mut r, step, bytes)?,
+        .Fragment => read_fragment(mut r, bytes)?,
+        .Media => read_media(mut r, bytes)?,
+        .Commit => read_commit(mut r, bytes)?,
+        .Footer | .Compare => compare_suffix(mut r, step, bytes),
+        .Done | .Failed => fail bad("read", "reader closed"),
+    }
+}
+
+/// Consume a finished scan. Never truncate. A one-byte seal can extend a
+/// 1..4 byte tail; append after its new end, never over the seal itself.
+pub fn RepairReader.plan_repair(move r: RepairReader) -> RepairPlan fails { Error } {
+    if r.phase != .Done { fail bad("read", "scan incomplete or failed") }
+    let ops = Vec.with_capacity<IoOp>(6)
+    let state = if r.placeholder { RepairPlan.State.Placeholder } else { RepairPlan.State.Empty }
+    let at = r.len
+    if r.seq > 0 {
+        if r.found {
+            at -= r.buffer.len()
+            if std.bytes.eq(r.slot.view_of(), patch_header(at - r.start).view_of()) {
+                state = .Complete
+            } else {
+                state = .PatchHeader
+                publish(mut ops, r.start, at)
+            }
+        } else {
+            state = .Rebuild
+            if at > r.pos {
+                let marker = add(r.pos, 4)?
+                at = std.num.max(at, add(marker, 1)?)
+                ops.push(.WriteAt(marker, [33u8])); ops.push(.FullSync)
+            }
+            let _ = add(at, r.buffer.len())?
+            ops.push(.WriteAt(at, std.mem.replace(mut r.buffer, Vec.new<u8>())))
+            publish(mut ops, r.start, at)
+        }
+    }
+    let stats = RepairPlan.Stats {
+        fragments: r.seq, samples: r.samples, committed_end: r.pos,
+        unverified_tail: at > r.pos, unpublished: r.unpublished,
+    }
+    RepairPlan { ops: move ops, state, stats }
+}
+
+/// Convenience adapter for resident bytes. The same reader can instead be
+/// driven by positioned reads on a sparse multi-terabyte file.
+pub fn scan_and_repair(bytes: [u8]) -> RepairPlan fails { Error } {
+    let r = RepairReader.new(bytes.len())?
+    while r.next_request() is .Some(req) {
+        if !in_bounds(bytes, req.offset, req.len) { fail bad("read", "outside snapshot") }
+        r.feed(req, bytes[req.offset..req.offset + req.len])?
+    }
+    RepairReader.plan_repair(move r)?
+}
+
+// In-memory positional executor for the mutation and crash oracles below.
+// Reference bytes deliberately depend on the id so missing writes are visible.
+priv fn op_size(op: IoOp) -> u64 {
+    match op {
+        .WriteAt(_, data) => data.len(),
+        .WritePayloadRef(_, _, len) => len.to_u64(),
+        .Barrier | .FullSync => 0,
+    }
+}
+
+priv fn execute_op(mut disk: Vec<u8>, op: IoOp, limit: u64) fails { Error } {
+    let n = std.num.min(op_size(op), limit)
+    if n == 0 { return }
+    let at = match op {
+        .WriteAt(p, _) => p,
+        .WritePayloadRef(p, _, _) => p,
+        .Barrier | .FullSync => return,
+    }
+    let end = add(at, n)?
+    if end > MAX_INDEX { fail bad("simulator", "unexpectedly large write") }
+    if disk.len() < end { disk.resize_u8(end, 0) }
+    match op {
+        .WriteAt(_, data) => disk.copy_from_slice(at, data.view_of(), 0, n),
+        .WritePayloadRef(_, id, _) => {
+            let bytes = Vec.filled<u8>(n, ((id % 251) + 1).to_u8())
+            disk.copy_from_slice(at, bytes.view_of(), 0, n)
+        },
+        .Barrier | .FullSync => {},
+    }
+}
+
+priv fn execute_plan(mut disk: Vec<u8>, ops: Vec<IoOp>) fails { Error } {
+    for op in ops { execute_op(mut disk, op, op_size(op))? }
+}
+
+priv fn take_ops(c: Container, fragments: u64, finish: bool) -> Vec<IoOp> fails { Error } {
+    let ops: Vec<IoOp> = []
+    let movie = begin(.Isw2, c, 3_800_000_000, av_tracks(c)?, mut ops)?
+    for i in 0..fragments {
+        let t = i * 4000
+        let _ = movie.push_sample(row(1, t, 11, 2000, true), mut ops)?
+        let _ = movie.push_sample(row(2, t, 8, 1024, true), mut ops)?
+        let _ = movie.push_sample(row(1, t + 1900 + i, 17, 2000, false), mut ops)?
+        let _ = movie.push_sample(row(2, t + 1024, 8, 1024, true), mut ops)?
+        movie.flush_fragment(mut ops)?
+    }
+    if finish { movie.finalize(mut ops)? }
+    ops
+}
+
+priv fn clean_suffixes(c: Container) -> Vec<Vec<u8>> fails { Error } {
+    let expected: Vec<Vec<u8>> = []
+    for count in 1u64..=3u64 {
+        let ops = take_ops(c, count, true)?
+        for op in ops {
+            if op is .WriteAt(_, bytes) {
+                if matches(bytes.view_of(), 4, b"moov") && bytes.len() >= 28
+                    && matches(bytes.view_of(), bytes.len() - 24, b"isfn") {
+                    expected.push(bytes.clone())
+                }
+            }
+        }
+    }
+    expected
+}
+
+priv fn verify_prefix(disk: Vec<u8>, expected: Vec<Vec<u8>>, count: u64) fails { Error } {
+    let plan = scan_and_repair(disk.view_of())?
+    if plan.stats.fragments.to_u64() != count || plan.stats.samples != count * 4 {
+        fail bad("sweep", "wrong prefix: wanted $count, got ${plan.stats.fragments}")
+    }
+    if count == 0 {
+        if !plan.ops.is_empty() || (plan.state != .Empty && plan.state != .Placeholder) {
+            fail bad("sweep", "unexpected repair before a commit")
+        }
+        return
+    }
+    let repaired = disk.clone()
+    execute_plan(mut repaired, plan.ops)?
+    let .Some(suffix) = expected.get_view(count - 1) else { fail bad("sweep", "missing oracle") }
+    if !std.bytes.ends_with(repaired.view_of(), suffix.view_of()) {
+        fail bad("sweep", "flat index differs from clean prefix $count")
+    }
+    let again = scan_and_repair(repaired.view_of())?
+    if again.state != .Complete || !again.ops.is_empty() || again.stats.fragments.to_u64() != count {
+        fail bad("sweep", "repair was not idempotent")
+    }
+}
+
+priv fn verify_cut(disk: Vec<u8>, expected: Vec<Vec<u8>>, count: u64) -> u64 fails { Error } {
+    verify_prefix(disk, expected, count)?
+    let plan = scan_and_repair(disk.view_of())?
+    let snapshot = disk.clone()
+    let cuts = 0u64
+    for op in plan.ops {
+        let n = op_size(op)
+        if n > 1 {
+            let torn = snapshot.clone()
+            execute_op(mut torn, op, n / 2)?
+            verify_prefix(torn, expected, count)?
+            cuts += 1
+        }
+        execute_op(mut snapshot, op, n)?
+        verify_prefix(snapshot, expected, count)?
+        cuts += 1
+    }
+    cuts
+}
+
+priv fn is_commit(op: IoOp) -> bool {
+    if op is .WriteAt(_, bytes) { return matches(bytes.view_of(), 4, b"icmt") }
+    false
+}
+
+test "isw2 cut sweep: every write, tear, barrier, crash during repair and ordered durability subset" {
+    for c in [Container.Mp4, Container.Mov] {
+        let ops = take_ops(c, 3, true)?
+        let expected = clean_suffixes(c)?
+        assert expected.len() == 3 && ops.len() == 35
+        let disk: Vec<u8> = []
+        let committed = 0u64; let boundaries = 1u64; let tears = 0u64
+        let repair_cuts = verify_cut(disk, expected, committed)?
+        for op in ops {
+            let n = op_size(op)
+            if n > 1 {
+                let torn = disk.clone()
+                execute_op(mut torn, op, n / 2)?
+                repair_cuts += verify_cut(torn, expected, committed)?
+                tears += 1
+                if op is .WriteAt(_, bytes) {
+                    if matches(bytes.view_of(), 4, b"free") && n > 16 {
+                        let mid_mdat = disk.clone()
+                        execute_op(mut mid_mdat, op, n - 4)?
+                        repair_cuts += verify_cut(mid_mdat, expected, committed)?
+                        tears += 1
+                    }
+                }
+            }
+            execute_op(mut disk, op, n)?
+            if is_commit(op) { committed += 1 }
+            repair_cuts += verify_cut(disk, expected, committed)?
+            boundaries += 1
+        }
+        assert boundaries == 36 && tears == 28
+        assert repair_cuts == 300
+
+        // Enumerate every subset of every inter-fence write group. Apply
+        // selected writes in reverse order, including payload-before-head.
+        let stable: Vec<u8> = []
+        let first = 0u64; let durable = 0u64; let reordered = 0u64
+        for fence in 0..ops.len() {
+            let .Some(op) = ops.get_view(fence) else { assert false; return }
+            if op_size(op) != 0 { continue }
+            let n = fence - first
+            assert n <= 6
+            for mask in 0u64..(1u64 << n) {
+                let image = stable.clone()
+                let count = durable
+                for j in 0..n {
+                    let .Some(write) = ops.get_view(fence - j - 1) else { assert false; return }
+                    if (mask & (1u64 << j)) != 0 {
+                        execute_op(mut image, write, op_size(write))?
+                        if is_commit(write) { count += 1 }
+                    }
+                }
+                verify_prefix(image, expected, count)?
+                reordered += 1
+            }
+            for j in first..fence {
+                let .Some(write) = ops.get_view(j) else { assert false; return }
+                execute_op(mut stable, write, op_size(write))?
+                if is_commit(write) { durable += 1 }
+            }
+            first = fence + 1
+        }
+        assert reordered == 176
+        assert durable == 3 && std.bytes.eq(stable.view_of(), disk.view_of())
+    }
+}
+
+test "icmt authenticates the canonical moof; seal dominates a completed trailer" {
+    let disk: Vec<u8> = []
+    execute_plan(mut disk, take_ops(.Mp4, 3, false)?)?
+    let expected = clean_suffixes(.Mp4)?
+    let n = disk.len()
+    assert n > 64
+    let good = disk.clone()
+    disk[n - 1] = disk[n - 1] ^ 1u8
+    let plan = scan_and_repair(disk.view_of())?
+    assert plan.stats.fragments == 2 && plan.stats.unverified_tail
+    let marker = plan.stats.committed_end + 4
+    assert marker < good.len()
+    good[marker] = 33
+    verify_prefix(good, expected, 2)?
+    let _ = verify_cut(disk, expected, 2)?
+    for i in 1u64..=5u64 {
+        let partial = good.slice(0, plan.stats.committed_end + i)
+        let _ = verify_cut(partial, expected, 2)?
+    }
+}
+
+test "scanner fuzz: mutation, truncation and authenticated malformed truns" (seed: u64, mut tape: std.Tape) {
+    let image: Vec<u8> = []
+    execute_plan(mut image, take_ops(.Mp4, 1, false)?)?
+    let init = 52u64
+    assert image.len() >= init + 8
+    let at = init + std.bytes.load_u32_be(image.view_of(), init).to_u64()
+    assert image.len() >= at + 8
+    let n = std.bytes.load_u32_be(image.view_of(), at).to_u64()
+    assert at + n + 64 <= image.len() && n > 8
+    let mode = tape.pick(5)
+    if mode == 0 {
+        image = tape.bytes(300)
+    } else if mode == 1 {
+        image.truncate(tape.pick(image.len() + 1))
+    } else {
+        let pos = if mode == 2 { tape.pick(image.len()) } else { at + 8 + tape.pick(n - 8) }
+        if pos < image.len() { image[pos] = image[pos] ^ (1 + tape.pick(255)).to_u8() }
+        if mode >= 3 {
+            let h = std.crypto.Sha256.new()
+            h.update(image.view_of()[at..at + n])
+            let digest = h.finish()
+            let dest = image.len() - 32
+            image.copy_from_slice(dest, digest, 0, 32)
+        }
+    }
+    let result = try scan_and_repair(image.view_of())
+    if result is .Ok(plan) {
+        assert plan.stats.fragments <= 1
+        if plan.stats.fragments > 0 {
+            execute_plan(mut image, plan.ops)?
+            let again = scan_and_repair(image.view_of())?
+            assert again.state == .Complete && again.ops.is_empty()
+        }
+    }
+}
+
+test "a missing zero at the end of icmt cannot be supplied by the repair append" {
+    let disk: Vec<u8> = []
+    execute_plan(mut disk, take_ops(.Mp4, 3, false)?)?
+    let n = disk.len()
+    assert n > 316
+    let start = n - 316
+    assert matches(disk.view_of(), start + 4, b"moof") && matches(disk.view_of(), n - 60, b"icmt")
+    // This particular delta makes the SHA-256 digest end in 00. The first
+    // byte of the appended moov would resurrect this row without the seal.
+    disk.put_u32_be(start + 192, 68)
+    let hash = std.crypto.Sha256.new()
+    hash.update(disk.view_of()[start..start + 200])
+    let digest = hash.finish()
+    disk.copy_from_slice(n - 32, digest, 0, 32)
+    assert matches(disk.view_of(), n - 4, [0x3eu8, 0x48, 0xf3, 0])
+    assert scan_and_repair(disk.view_of())?.stats.fragments == 3
+    disk.truncate(n - 1)
+    let plan = scan_and_repair(disk.view_of())?
+    assert plan.stats.fragments == 2 && plan.ops.len() == 6
+    let .Some(seal) = plan.ops.get_view(0) else { assert false; return }
+    let .Some(fence) = plan.ops.get_view(1) else { assert false; return }
+    assert fence is .FullSync
+    execute_op(mut disk, seal, 1)?
+    assert matches(disk.view_of(), start + 4, b"!")
+    execute_plan(mut disk, plan.ops)?
+    assert matches(disk.view_of(), n - 1, [0u8])
+    let second = scan_and_repair(disk.view_of())?
+    assert second.state == .Complete && second.stats.fragments == 2 && second.ops.is_empty()
+}
+
+test "multi-window bootstrap, fragment and suffix; matching footer cannot hide a damaged index" {
+    let ops: Vec<IoOp> = []
+    let m = begin(.Isw2, .Mov, 0, [raw_video(WINDOW + 512)], mut ops)?
+    let dts = 0u64
+    for i in 0u64..7000u64 {
+        let delta = (1 + i % 2).to_u32()
+        let _ = m.push_sample(row(1, dts, delta, delta, true), mut ops)?
+        dts += delta.to_u64()
+    }
+    m.finalize(mut ops)?
+    assert m.fragments() == 1 && m.estimated_index_bytes() > WINDOW * 2
+    let image: Vec<u8> = []
+    execute_plan(mut image, ops)?
+    let r = RepairReader.new(image.len())?
+    let full_windows = 0u64
+    while r.next_request() is .Some(req) {
+        assert req.len <= WINDOW && in_bounds(image.view_of(), req.offset, req.len)
+        if req.len == WINDOW { full_windows += 1 }
+        r.feed(req, image.view_of()[req.offset..req.offset + req.len])?
+    }
+    let clean = RepairReader.plan_repair(move r)?
+    assert full_windows >= 4 && clean.state == .Complete && clean.stats.samples == 7000
+    let damaged = image.clone()
+    let at = m.end + WINDOW + 1000
+    assert at < damaged.len() - 28
+    damaged[at] = damaged[at] ^ 1u8
+    let fix = scan_and_repair(damaged.view_of())?
+    assert fix.state == .Rebuild && fix.stats.unverified_tail
+    execute_plan(mut damaged, fix.ops)?
+    assert std.bytes.ends_with(damaged.view_of(), image.view_of()[m.end..image.len()])
+    assert scan_and_repair(damaged.view_of())?.state == .Complete
+}
+
+test "valid hash cannot admit a malformed second traf or leak the first track's rows" {
+    let image: Vec<u8> = []
+    execute_plan(mut image, take_ops(.Mov, 3, false)?)?
+    let end = image.len()
+    assert end > 316
+    let at = end - 316
+    assert matches(image.view_of(), at + 4, b"moof")
+    let expected = clean_suffixes(.Mov)?
+    // The four-byte publication can tear at any combination of bytes.
+    for mask in 0u64..16u64 {
+        let torn = image.clone()
+        let hidden = std.bytes.of_str("free")
+        for i in 0u64..4u64 {
+            if (mask & (1u64 << i)) != 0 { torn.copy_from_slice(at + 4 + i, hidden.view_of(), i, 1) }
+        }
+        verify_prefix(torn, expected, 3)?
+    }
+    // Second track, last sample: invalidate its size, then authenticate
+    // those exact bytes. Index validation must reject the whole fragment.
+    image.put_u32_be(at + 196, 0)
+    let h = std.crypto.Sha256.new()
+    h.update(image.view_of()[at..at + 200])
+    image.copy_from_slice(end - 32, h.finish(), 0, 32)
+    let _ = verify_cut(image, expected, 2)?
+}

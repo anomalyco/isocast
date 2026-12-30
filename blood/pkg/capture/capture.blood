@@ -1,0 +1,131 @@
+namespace capture
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidConfig, InvalidSource, InvalidToken, Overflow }
+
+@derive(std.Eq)
+pub enum Kind {
+    Display, Window, Camera, AudioInput, SystemAudio, AppAudio, MediaFile, Browser,
+    Srt, Rtmp, Rtsp, Whip, Ndi, Sdi, Syphon, Spout, TestPattern, Custom(str),
+}
+
+pub struct DeviceInfo {
+    pub id: str, pub name: str, pub kind: Kind, pub width: u32, pub height: u32,
+    pub rate: mediatime.Rate, pub formats: Vec<frame.PixelFormat>, pub is_default: bool,
+    pub is_network: bool, pub is_hdr: bool, pub is_bluetooth_hfp: bool,
+    pub channels: u8, pub sample_rate: u32,
+}
+
+@derive(std.Eq, Copy)
+pub enum Health.State { Healthy, Degraded, Offline }
+
+@derive(std.Eq, Copy)
+pub struct Health {
+    pub state: Health.State, pub bitrate_kbps: u32 = 0, pub rtt_ms: u32 = 0,
+    pub jitter_ms: u32 = 0, pub loss_ppm: u32 = 0, pub buffer_ms: u32 = 0,
+    pub stale_ms: u32 = 0, pub dropped_frames: u64 = 0, pub captured_frames: u64 = 0,
+    pub reconnections: u32 = 0, pub last_frame_tick: i64 = 0,
+}
+
+pub struct Config {
+    pub device_id: str, pub kind: Kind, pub width: u32, pub height: u32, pub rate: mediatime.Rate,
+    pub format: frame.PixelFormat, pub color: frame.ColorInfo, pub exclude_self: bool = true,
+    pub excluded_app_ids: Vec<str> = [], pub show_cursor: bool = false, pub max_inflight: u16 = 3,
+    pub jitter_buffer_ms: u32 = 0, pub listen_endpoint: Option<str> = .None, pub epoch: u64 = 0,
+}
+
+@derive(std.Eq)
+pub enum Item {
+    Video(frame.SurfaceDesc), Audio(frame.AudioDesc), HealthChanged(Health), Disconnected(str),
+}
+
+priv fn lease(item: Item) -> Option<(frame.Token, u64)> {
+    match item {
+        .Video(v) => .Some((v.token, v.epoch)),
+        .Audio(a) => .Some((a.token, a.epoch)),
+        .HealthChanged(_) | .Disconnected(_) => .None,
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct Source.Issuer { priv id: u64 }
+
+pub fn Source.Issuer.next() -> Source.Issuer {
+    let id = std.sync.next_unique_id()
+    Source.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn Source.Issuer.id(issuer: Source.Issuer) -> u64 { issuer.id }
+
+pub linear struct Source {
+    priv issuer: u64, priv slot: u32, priv gen: u32, priv minimum: u64,
+}
+
+pub fn Source.mint(issuer: Source.Issuer, slot: u32, gen: u32) -> Source {
+    Source { issuer: issuer.id, slot, gen, minimum: 0 }
+}
+
+pub fn Source.parts(s: Source, issuer: Source.Issuer) -> Option<(u32, u32)> {
+    if s.issuer != 0 && s.issuer == issuer.id { .Some((s.slot, s.gen)) } else { .None }
+}
+
+pub fn Source.into_parts(move s: Source, issuer: Source.Issuer) -> Result<(u32, u32), Source> {
+    if s.issuer != 0 && s.issuer == issuer.id {
+        let Source { slot, gen, .. } = move s
+        .Ok((slot, gen))
+    } else { .Err(move s) }
+}
+
+pub fn Source.abandon(move s: Source) { let Source { .. } = move s }
+
+/// Each Video or Audio carries one lease. Return it once on the same source.
+/// Quiesce all readers before closing. Health and disconnects carry no lease.
+pub service Capture {
+    fn list_devices() -> Vec<DeviceInfo> fails { Error }
+    fn open(config: Config) -> Source fails { Error }
+    fn poll(mut s: Source) -> Option<Item> fails { Error }
+    fn release(mut s: Source, token: frame.Token) fails { Error }
+    fn health(s: Source) -> Health fails { Error }
+    fn set_epoch(mut s: Source, epoch: u64) fails { Error }
+    fn set_paused(mut s: Source, paused: bool) fails { Error }
+    fn close(move s: Source)
+}
+
+pub layer Capture.Disabled: Capture {
+    fn list_devices() -> Vec<DeviceInfo> fails { Error } { fail .Disabled }
+    fn open(_config: Config) -> Source fails { Error } { fail .Disabled }
+    fn poll(mut _s: Source) -> Option<Item> fails { Error } { fail .Disabled }
+    fn release(mut _s: Source, _token: frame.Token) fails { Error } { fail .Disabled }
+    fn health(_s: Source) -> Health fails { Error } { fail .Disabled }
+    fn set_epoch(mut _s: Source, _epoch: u64) fails { Error } { fail .Disabled }
+    fn set_paused(mut _s: Source, _paused: bool) fails { Error } { fail .Disabled }
+    fn close(move s: Source) { s.abandon() }
+}
+
+/// A cut is monotonic, including across a provider's queued pre-cut callbacks.
+pub layer Capture.EpochGate(minimum: u64): Capture needs { Capture } {
+    fn list_devices() -> Vec<DeviceInfo> fails { Error } { Capture.list_devices()? }
+    fn open(config: Config) -> Source fails { Error } {
+        let epoch = std.num.max(minimum, config.epoch)
+        let s = Capture.open(Config { epoch, ..config.clone() })?
+        s.minimum = std.num.max(s.minimum, epoch)
+        s
+    }
+    fn poll(mut s: Source) -> Option<Item> fails { Error } {
+        loop {
+            let .Some(item) = Capture.poll(mut s)? else { return .None }
+            if lease(item) is .Some((token, epoch)) && epoch < s.minimum {
+                Capture.release(mut s, token)?
+            } else { return .Some(item) }
+        }
+    }
+    fn release(mut s: Source, token: frame.Token) fails { Error } { Capture.release(mut s, token)? }
+    fn health(s: Source) -> Health fails { Error } { Capture.health(s)? }
+    fn set_epoch(mut s: Source, epoch: u64) fails { Error } {
+        let next = std.num.max(s.minimum, epoch)
+        Capture.set_epoch(mut s, next)?
+        s.minimum = next
+    }
+    fn set_paused(mut s: Source, paused: bool) fails { Error } { Capture.set_paused(mut s, paused)? }
+    fn close(move s: Source) { Capture.close(move s) }
+}

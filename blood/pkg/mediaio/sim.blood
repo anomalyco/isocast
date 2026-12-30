@@ -1,0 +1,327 @@
+/// Deterministic, isolated filesystem. Directories are implicit in slash-separated
+/// paths. Each dense file is capped at 64 MiB. Existing handles retain their old inode across an atomic replacement.
+namespace mediaio
+
+@derive(Copy)
+pub struct Faults {
+    /// Byte budget across writes, including failed temporary file writes.
+    pub no_space_after: Option<u64> = .None
+    /// One-based Storage operation to fail once, counted from configure.
+    pub disconnect_on: Option<u64> = .None
+    /// Maximum completed bytes per simulated low-level write. Zero is unlimited.
+    pub short_write: u64 = 0
+}
+
+pub service SimControl {
+    fn configure(faults: Faults)
+    /// Non-destructive power-loss image: replay selected zero-based write
+    /// chunks since this file's last successful sync, in their original order.
+    fn crash_snapshot(path: str, keep: [u64]) -> Vec<u8> fails { Error }
+}
+
+priv struct Patch { priv at: u64, priv step: u64, priv bytes: Vec<u8> }
+priv struct Inode {
+    priv path: str
+    priv bytes: Vec<u8> = []
+    priv durable: Vec<u8> = []
+    priv pending: Vec<Patch> = []
+}
+@derive(Copy)
+priv struct Access { priv node: u64, priv writable: bool }
+priv struct Disk {
+    priv issuer: File.Issuer
+    priv handles: std.SlotMap<Access>
+    priv files: Vec<Inode> = []
+    priv faults: Faults = Faults {}
+}
+
+priv fn tick(mut disk: Disk) fails { Error } {
+    if disk.faults.disconnect_on is .Some(n) && n > 0 {
+        disk.faults.disconnect_on = .Some(n - 1)
+        if n == 1 { fail .Disconnected }
+    }
+}
+
+priv fn lookup(disk: Disk, path: str) -> Option<u64> {
+    std.slice.find_index(disk.files.view_of(), |node| node.path == path)
+}
+
+priv fn key(parts: (u32, u32)) -> std.SlotMap.Key<Access> fails { Error } {
+    let (slot, gen) = parts
+    let raw = (gen.to_u64() << 32) | slot.to_u64()
+    let .Some(k) = std.SlotMap.Key.from_raw<Access>(raw) else { fail .InvalidHandle }
+    k
+}
+
+priv fn access(mut disk: Disk, f: File) -> Access fails { Error } {
+    let k = key(f.parts(disk.issuer)?)?
+    let .Some(a) = disk.handles.get_view(k) else { fail .InvalidHandle }
+    let result = Access { node: a.node, writable: a.writable }
+    tick(mut disk)?
+    result
+}
+
+priv fn valid_path(path: str) fails { Error } {
+    if path.len() == 0 || std.text.find_byte_in(path, 0, path.len(), 0) < path.len() { fail .InvalidArg }
+}
+
+priv fn sim_open(mut disk: Disk, path: str, options: OpenOptions) -> File fails { Error } {
+    tick(mut disk)?
+    valid_path(path)?
+    if options.file_mode > 0o777 { fail .InvalidArg }
+    let node = match lookup(disk, path) {
+        .Some(i) => {
+            if options.mode == .CreateNew { fail .AlreadyExists }
+            if options.mode == .CreateTruncate { disk.files[i] = Inode { path: path.clone() } }
+            i
+        },
+        .None => {
+            if options.mode == .ReadOnly || options.mode == .ReadWrite { fail .NotFound }
+            disk.files.push(Inode { path: path.clone() })
+            disk.files.len() - 1
+        },
+    }
+    let raw = disk.handles.insert(Access { node, writable: options.mode != .ReadOnly }).raw()
+    File.mint(disk.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+}
+
+// Bound dense storage before doing any addition or resizing for sparse offsets.
+priv const SIM_LIMIT: u64 = 67_108_864
+
+priv fn apply(mut bytes: Vec<u8>, at: u64, data: [u8]) {
+    let end = at + data.len()
+    if end > bytes.len() { bytes.resize_u8(end, 0) }
+    bytes.copy_from_slice(at, data, 0, data.len())
+}
+
+priv fn append_chunks(mut node: Inode, mut faults: Faults, at: u64, data: [u8]) -> u64 fails { Error } {
+    if data.len() == 0 { return at }
+    if at > SIM_LIMIT || data.len() > SIM_LIMIT - at { fail .FileTooLarge }
+    let count = data.len()
+    if faults.no_space_after is .Some(left) {
+        if left == 0 { fail .NoSpace }
+        count = std.num.min(left, count)
+        faults.no_space_after = .Some(left - count)
+    }
+    // Retry short transfers but retain one allocation per span, even when the
+    // injected transfer size is one byte. Replay still selects individual chunks.
+    let step = if faults.short_write == 0 { count } else { std.num.min(faults.short_write, count) }
+    let done = 0u64
+    while done < count {
+        let end = std.num.min(count, done + step)
+        apply(mut node.bytes, at + done, data[done..end])
+        done = end
+    }
+    node.pending.push(Patch { at, step, bytes: data[0..count].to_vec() })
+    if count < data.len() { fail .NoSpace }
+    at + count
+}
+
+priv fn write_parts(mut disk: Disk, f: File, at: u64, a: [u8], b: [u8], c: [u8], d: [u8]) fails { Error } {
+    let h = access(mut disk, f)?
+    if !h.writable { fail .PermissionDenied }
+    let next = append_chunks(mut disk.files[h.node], mut disk.faults, at, a)?
+    let next_b = append_chunks(mut disk.files[h.node], mut disk.faults, next, b)?
+    let next_c = append_chunks(mut disk.files[h.node], mut disk.faults, next_b, c)?
+    let _ = append_chunks(mut disk.files[h.node], mut disk.faults, next_c, d)?
+}
+
+priv fn commit(mut node: Inode) {
+    node.durable = node.bytes.clone()
+    node.pending.clear()
+}
+
+priv fn entries(disk: Disk, path: str) -> Vec<DirEntry> fails { Error } {
+    valid_path(path)?
+    let prefix = if path == "." { "" } else if path.ends_with("/") { path.clone() } else { "$path/" }
+    let out: Vec<DirEntry> = []
+    for node in disk.files {
+        if node.path.len() <= prefix.len() || !node.path.starts_with(prefix) { continue }
+        let rest = node.path[prefix.len()..node.path.len()]
+        let end = rest.find("/") ?? rest.len()
+        if end == 0 { continue }
+        let name = rest[0..end]
+        let kind: DirEntry.Kind = if end < rest.len() { .Dir } else { .File }
+        if !std.slice.any(out.view_of(), |e| e.name == name) {
+            out.push(DirEntry { name: name.clone(), kind })
+        }
+    }
+    if out.is_empty() && path != "." && path != "/" { fail .NotFound }
+    out
+}
+
+priv fn new_store(issuer: File.Issuer) -> std.sync.Shared<std.sync.Mutex<Disk>> {
+    std.sync.Shared.new_mutex(Disk { issuer, handles: std.SlotMap.new<Access>() })
+}
+
+pub layer Sim: Storage, SimControl {
+    let issuer: File.Issuer = File.Issuer.next()
+    let store: std.sync.Shared<std.sync.Mutex<Disk>> = new_store(issuer)
+
+    fn configure(faults: Faults) { store.with_mutex { mut s => s.faults = faults } }
+    fn crash_snapshot(path: str, keep: [u64]) -> Vec<u8> fails { Error } {
+        store.with_mutex { mut s =>
+            valid_path(path)?
+            let .Some(i) = lookup(s, path) else { fail Error.NotFound }
+            let node = s.files[i]
+            let image = node.durable.clone()
+            let first = 0u64
+            for patch in node.pending {
+                let size = patch.bytes.len()
+                let chunks = (size - 1) / patch.step + 1
+                for index in keep {
+                    if index < first || index - first >= chunks { continue }
+                    let start = (index - first) * patch.step
+                    let end = std.num.min(size, start + patch.step)
+                    apply(mut image, patch.at + start, patch.bytes.view_of()[start..end])
+                }
+                first += chunks
+            }
+            image
+        }
+    }
+    fn open(path: str, options: OpenOptions) -> File fails { Error } {
+        store.with_mutex { mut s => sim_open(mut s, path, options)? }
+    }
+    fn size(f: File) -> u64 fails { Error } {
+        store.with_mutex { mut s =>
+            let h = access(mut s, f)?
+            s.files[h.node].bytes.len()
+        }
+    }
+    fn read_at(f: File, offset: u64, mut dst: [u8]) -> u64 fails { Error } {
+        let want = dst.len()
+        let buf: Vec<u8> = store.with_mutex { mut s =>
+            let h = access(mut s, f)?
+            let bytes = s.files[h.node].bytes.view_of()
+            if offset >= bytes.len() { return Vec.new<u8>() }
+            let n = std.num.min(want, bytes.len() - offset)
+            bytes[offset..offset + n].to_vec()
+        }
+        std.slice.copy_bytes(mut dst, buf.view_of())
+    }
+    fn write_at(mut f: File, offset: u64, data: [u8]) fails { Error } {
+        store.with_mutex { mut s => write_parts(mut s, f, offset, data, [], [], [])? }
+    }
+    fn write_at_2(mut f: File, offset: u64, a: [u8], b: [u8]) fails { Error } {
+        store.with_mutex { mut s => write_parts(mut s, f, offset, a, b, [], [])? }
+    }
+    fn write_at_3(mut f: File, offset: u64, a: [u8], b: [u8], c: [u8]) fails { Error } {
+        store.with_mutex { mut s => write_parts(mut s, f, offset, a, b, c, [])? }
+    }
+    fn write_at_4(mut f: File, offset: u64, a: [u8], b: [u8], c: [u8], d: [u8]) fails { Error } {
+        store.with_mutex { mut s => write_parts(mut s, f, offset, a, b, c, d)? }
+    }
+    fn sync(mut f: File, _level: SyncLevel) fails { Error } {
+        store.with_mutex { mut s =>
+            let h = access(mut s, f)?
+            commit(mut s.files[h.node])
+        }
+    }
+    fn set_cache_hint(mut f: File, _hint: CacheHint) fails { Error } {
+        store.with_mutex { mut s => let _ = access(mut s, f)? }
+    }
+    fn close(move f: File) fails { Error } {
+        let k = key(f.into_parts(issuer)?)?
+        store.with_mutex { mut s =>
+            let .Some(h) = s.handles.remove(k) else { fail Error.InvalidHandle }
+            if s.files[h.node].path == "" && !std.slice.any(s.handles.values_view(), |a| a.node == h.node) {
+                s.files[h.node] = Inode { path: "" }
+            }
+            tick(mut s)?
+        }
+    }
+    fn write_atomic(path: str, data: [u8], file_mode: u32) fails { Error } {
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            valid_path(path)?
+            if file_mode > 0o777 { fail Error.InvalidArg }
+            let node = Inode { path: path.clone() }
+            let _ = append_chunks(mut node, mut s.faults, 0, data)?
+            commit(mut node)
+            if lookup(s, path) is .Some(i) {
+                if !std.slice.any(s.handles.values_view(), |h| h.node == i) {
+                    s.files[i] = move node
+                    return
+                }
+                s.files[i].path = ""
+            }
+            s.files.push(move node)
+        }
+    }
+    fn probe_volume(path: str) -> VolumeInfo fails { Error } {
+        store.with_mutex { mut s => tick(mut s)? }
+        valid_path(path)?
+        VolumeInfo {
+            device_id: 1, fs_kind: .Tmpfs, block_size: 4096, total_bytes: SIM_LIMIT,
+            avail_bytes: SIM_LIMIT, max_file_bytes: .Some(SIM_LIMIT), is_network: false,
+            is_read_only: false, is_cloud_synced_hint: cloud_synced_hint(path),
+        }
+    }
+    fn list_dir(path: str) -> Vec<DirEntry> fails { Error } {
+        store.with_mutex { mut s => tick(mut s)?; entries(s, path)? }
+    }
+    fn sync_dir(path: str) fails { Error } {
+        store.with_mutex { mut s => tick(mut s)?; let _ = entries(s, path)? }
+    }
+}
+
+test "short writes, sparse holes, partial ENOSPC and reordered crash survival" {
+    provide { Sim } {
+        let f = Storage.open("dir/take", .{ mode: .CreateNew })?
+        defer Storage.close(move f)?
+        SimControl.configure(.{ short_write: 2, no_space_after: .Some(8) })
+        Storage.write_at_2(mut f, 1, b"abc", b"d")?
+        Storage.sync(mut f, .Barrier)?
+        assert (try Storage.write_at(mut f, 1, b"12345")) is .Err(.NoSpace)
+        assert SimControl.crash_snapshot("dir/take", [])? == [0u8, 97, 98, 99, 100]
+        assert SimControl.crash_snapshot("dir/take", [1])? == [0u8, 97, 98, 51, 52]
+        let buf = [0u8; 8]
+        assert Storage.read_at(f, 1, mut buf)? == 4
+        assert buf[0] == 49 && buf[3] == 52
+        Storage.sync(mut f, .Full)?
+        assert SimControl.crash_snapshot("dir/take", [])? == [0u8, 49, 50, 51, 52]
+        assert Storage.list_dir("dir")?.len() == 1
+    }
+}
+
+test "disconnect counts calls; atomic replacement keeps the old file on failure" {
+    provide { Sim } {
+        Storage.write_atomic("setup", b"old", 0o600)?
+        SimControl.configure(.{ no_space_after: .Some(2), disconnect_on: .Some(2) })
+        assert (try Storage.write_atomic("setup", b"new", 0o600)) is .Err(.NoSpace)
+        assert (try Storage.sync_dir(".")) is .Err(.Disconnected)
+        assert SimControl.crash_snapshot("setup", [])? == std.bytes.of_str("old")
+        SimControl.configure(.{})
+        let old = Storage.open("setup", .{ mode: .ReadOnly })?
+        defer Storage.close(move old)?
+        Storage.write_atomic("setup", b"replacement", 0o600)?
+        assert Storage.size(old)? == 3
+        assert SimControl.crash_snapshot("setup", [])? == std.bytes.of_str("replacement")
+    }
+}
+
+test "an escaped file cannot address another provider's first slot" {
+    let f = provide { Sim } { Storage.open("a", .{ mode: .CreateNew })? }
+    provide { Sim } {
+        let result = try Storage.size(f)
+        assert (try Storage.close(move f)) is .Err(.InvalidHandle)
+        assert result is .Err(.InvalidHandle)
+    }
+}
+
+test "a failed barrier keeps the previous snapshot and selected chunks replay in order" {
+    provide { Sim } {
+        let f = Storage.open("take", .{ mode: .CreateNew })?
+        defer Storage.close(move f)?
+        Storage.write_at_4(mut f, 0, b"a", b"bc", b"d", b"ef")?
+        Storage.sync(mut f, .Full)?
+        SimControl.configure(.{ short_write: 2, disconnect_on: .Some(3) })
+        Storage.write_at_3(mut f, 0, b"123", b"", b"456")?
+        Storage.write_at(mut f, 1, b"XY")?
+        assert (try Storage.sync(mut f, .Barrier)) is .Err(.Disconnected)
+        assert SimControl.crash_snapshot("take", [])? == std.bytes.of_str("abcdef")
+        assert SimControl.crash_snapshot("take", [4, 1, 0, 3, std.u64.MAX])? == std.bytes.of_str("1XYde6")
+        assert (try Storage.write_at(mut f, std.u64.MAX, b"x")) is .Err(.FileTooLarge)
+    }
+}

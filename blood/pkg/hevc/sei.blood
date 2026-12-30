@@ -1,0 +1,94 @@
+namespace hevc
+
+pub struct Sei { priv bytes: Vec<u8>, priv at: u64 = 0 }
+@derive(Copy)
+pub struct Message { pub payload_type: u32, pub payload: [u8] }
+
+pub fn Sei.parse(nal: [u8]) -> Sei fails { Error } {
+    if !Header.parse(nal)?.is_sei() { fail .Malformed }
+    let bytes = unescape(nal[2..])?
+    if bytes.len() == 0 || bytes[bytes.len() - 1] != 128 { fail .Malformed }
+    bytes.truncate(bytes.len() - 1)
+    Sei { bytes }
+}
+
+priv fn number(mut s: Sei) -> u32 fails { Error } {
+    let n = 0u32
+    loop {
+        if s.at >= s.bytes.len() { fail .Truncated }
+        let v = s.bytes[s.at].to_u32()
+        s.at += 1
+        if n > 0xffffffff - v { fail .Overflow }
+        n += v
+        if v != 255 { return n }
+    }
+}
+
+pub fn Sei.next(mut s: Sei) -> Option<Message> fails { Error } {
+    if s.at == s.bytes.len() { return .None }
+    let payload_type = number(mut s)?
+    let n = number(mut s)?.to_u64()
+    let start = s.at
+    if n > s.bytes.len() - start { fail .Truncated }
+    s.at += n
+    .Some(Message { payload_type, payload: s.bytes.view_of()[start..s.at] })
+}
+
+/// Mastering display primaries are interleaved x,y pairs in bitstream order.
+@derive(Copy, Eq)
+pub struct Mdcv {
+    pub primaries: [u16; 6], pub white_x: u16, pub white_y: u16
+    pub max_luminance: u32, pub min_luminance: u32
+}
+
+@derive(Copy, Eq)
+pub struct Clli { pub max_cll: u16, pub max_fall: u16 }
+
+pub fn mdcv(d: [u8]) -> Mdcv fails { Error } {
+    if d.len() != 24 { fail .Malformed }
+    let primaries: [u16; 6] = [0; 6]
+    for i in 0..6u64 { primaries[i] = std.bytes.load_u16_be(d, i * 2) }
+    Mdcv { primaries, white_x: std.bytes.load_u16_be(d, 12), white_y: std.bytes.load_u16_be(d, 14),
+        max_luminance: std.bytes.load_u32_be(d, 16), min_luminance: std.bytes.load_u32_be(d, 20) }
+}
+
+pub fn clli(d: [u8]) -> Clli fails { Error } {
+    if d.len() != 4 { fail .Malformed }
+    Clli { max_cll: std.bytes.load_u16_be(d, 0), max_fall: std.bytes.load_u16_be(d, 2) }
+}
+
+/// Prefix SEI, layer 0, temporal ID 0. Includes the NAL header but no start code.
+priv fn prefix_sei(move rbsp: Vec<u8>) -> Vec<u8> {
+    rbsp.push(128)
+    let out: Vec<u8> = [78,1]
+    out.push_bytes(escape(rbsp))
+    out
+}
+
+pub fn Mdcv.to_sei(m: Mdcv) -> Vec<u8> {
+    let p: Vec<u8> = [137,24]
+    for v in m.primaries { p.push_u16_be(v) }
+    p.push_u16_be(m.white_x)
+    p.push_u16_be(m.white_y)
+    p.push_u32_be(m.max_luminance)
+    p.push_u32_be(m.min_luminance)
+    prefix_sei(move p)
+}
+
+pub fn Clli.to_sei(c: Clli) -> Vec<u8> {
+    let p: Vec<u8> = [144,4]
+    p.push_u16_be(c.max_cll)
+    p.push_u16_be(c.max_fall)
+    prefix_sei(move p)
+}
+
+test "HDR SEI escapes zero runs and preserves mastering metadata" {
+    let m = Mdcv { primaries: [1,2,3,4,5,6], white_x: 7, white_y: 8, max_luminance: 10000000, min_luminance: 1 }
+    let s = Sei.parse(m.to_sei())?
+    let .Some(msg) = s.next()? else { fail Error.Truncated }
+    assert msg.payload_type == 137 && mdcv(msg.payload)? == m
+    let c = Clli { max_cll: 1000, max_fall: 400 }
+    let t = Sei.parse(c.to_sei())?
+    let .Some(other) = t.next()? else { fail Error.Truncated }
+    assert other.payload_type == 144 && clli(other.payload)? == c
+}

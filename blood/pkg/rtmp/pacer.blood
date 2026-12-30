@@ -1,0 +1,165 @@
+namespace rtmp
+
+/// Integer microbits retain sub-byte credit over short writes and frequent ticks.
+priv const BYTE_COST: u64 = 8000000
+
+@derive(Copy)
+pub struct Pacer {
+    priv rate: u64
+    priv cap: u64
+    priv credit: u64
+    priv last: u64
+}
+
+pub fn Pacer.new(bps: u64, burst_bytes: u64, now_us: u64) -> Pacer {
+    let cap = std.num.clamp(burst_bytes, 1, 67108864) * BYTE_COST
+    Pacer { rate: std.num.clamp(bps, 1, 10000000000), cap, credit: cap, last: now_us }
+}
+
+pub fn Pacer.tick(mut p: Pacer, now_us: u64) {
+    if now_us <= p.last { return }
+    let elapsed = now_us - p.last
+    let room = p.cap - p.credit
+    if elapsed > room / p.rate { p.credit = p.cap }
+    else { p.credit += elapsed * p.rate }
+    p.last = now_us
+}
+
+/// Wait for the smaller of a whole chunk or the burst. Partial writes are
+/// charged on commit; waiting for individual bytes would wake once per byte.
+pub fn Pacer.deadline(p: Pacer, bytes: u64) -> u64 {
+    let target = std.num.min(bytes, p.cap / BYTE_COST) * BYTE_COST
+    let missing = target.saturating_sub(p.credit)
+    p.last.saturating_add((missing + p.rate - 1) / p.rate)
+}
+
+pub fn Pacer.spend(mut p: Pacer, bytes: u64) -> bool {
+    if bytes > p.credit / BYTE_COST { return false }
+    p.credit -= bytes * BYTE_COST
+    true
+}
+
+/// One policy per destination. Call stable after 30 s of successful writes.
+/// The caller owns cancellation, credentials and the reconnect timer.
+@derive(Copy)
+pub struct Reconnect {
+    pub seed: u64
+    pub max_retries: u32 = 0
+    priv attempts: u32 = 0
+    priv refusals: u32 = 0
+    priv outage: Option<u64> = .None
+}
+
+pub fn Reconnect.new(seed: u64) -> Reconnect { Reconnect { seed } }
+
+pub fn Reconnect.stable(mut r: Reconnect) {
+    r.attempts = 0
+    r.refusals = 0
+    r.outage = .None
+}
+
+pub fn Reconnect.retry_at(mut r: Reconnect, now_us: u64, refused: bool) -> Option<u64> {
+    let first = r.outage ?? now_us
+    r.outage = .Some(first)
+    if refused { r.refusals = r.refusals.saturating_add(1) }
+    if r.max_retries != 0 {
+        if r.attempts >= r.max_retries { return .None }
+    } else if r.refusals >= 3 || now_us.saturating_sub(first) >= 7200000000 { return .None }
+    let base = std.num.min(30000000u64, 2000000u64 << std.num.min(r.attempts,4u32).to_u64())
+    r.attempts = r.attempts.saturating_add(1)
+    r.seed = r.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let jitter = 900 + (r.seed >> 32) % 201
+    .Some(now_us.saturating_add(std.num.clamp(base * jitter / 1000, 2000000, 30000000)))
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub sent: u64 = 0
+    pub acked: u64 = 0
+    pub unacked: u64 = 0
+    pub send_bps: u64 = 0
+    pub rtt_us: u64 = 0
+    pub backlog_us: u64 = 0
+    pub peak_us: u64 = 0
+}
+
+priv struct Governor {
+    stats: Stats = Stats {}
+    sample_at: u64 = 0
+    sent_at: u64 = 0
+    last_hint: u64 = 0
+    congested: u64 = 0
+    healthy: u64 = 0
+    target: u64
+    ceiling: u64
+}
+
+priv fn note_ack(mut g: Governor, serial: u32) {
+    let diff = serial.wrapping_sub(g.stats.acked.to_u32()).to_u64()
+    if diff <= g.stats.unacked {
+        g.stats.acked += diff
+        g.stats.unacked -= diff
+    }
+}
+
+priv fn sample(mut g: Governor, now: u64, age: u64, window: u32) -> Option<u64> {
+    g.stats.peak_us = std.num.max(age, g.stats.peak_us)
+    let elapsed = now.saturating_sub(g.sample_at)
+    if elapsed < 100000 { return .None }
+    let sent = g.stats.sent.saturating_sub(g.sent_at)
+    let bps = std.num.min(sent, 100000000000u64) * BYTE_COST / elapsed
+    g.stats.send_bps = (3 * g.stats.send_bps + bps) / 4
+    g.sample_at = now
+    g.sent_at = g.stats.sent
+    // A sparse RTMP ACK is never enough evidence without rising queue delay.
+    let slow = g.stats.send_bps < g.target || g.stats.rtt_us >= 250000 || g.stats.unacked > window.to_u64()
+    if age > 250000 && (age >= g.stats.backlog_us || slow) {
+        g.congested = g.congested.saturating_add(elapsed)
+    } else { g.congested = 0 }
+    if age < 100000 && sent > 0 { g.healthy = g.healthy.saturating_add(elapsed) } else { g.healthy = 0 }
+    g.stats.backlog_us = age
+    if g.last_hint != 0 && now.saturating_sub(g.last_hint) < 5000000 { return .None }
+    let next = g.target
+    if age > 750000 { next /= 2 }
+    else if g.congested >= 500000 {
+        next = next * 4 / 5
+        if slow && g.stats.send_bps != 0 { next = std.num.min(next, g.stats.send_bps * 85 / 100) }
+    } else if g.healthy >= 10000000 { next = next * 105 / 100 }
+    next = std.num.clamp(next, std.num.max(1u64, g.ceiling / 4), g.ceiling)
+    if next == g.target { return .None }
+    g.last_hint = now
+    g.target = next
+    g.healthy = 0
+    .Some(next)
+}
+
+test "pacer rate, small bursts, saturation and fractional refill" {
+    let p = Pacer.new(800000, 1000, 123)
+    assert p.spend(1000)
+    assert p.deadline(4096) == 10123
+    assert !p.spend(1)
+    for i in 1..1001u64 {
+        p.tick(123 + i * 1000)
+        assert p.spend(100)
+        assert !p.spend(1)
+    }
+    p.tick(std.u64.MAX)
+    assert p.spend(1000)
+    assert p.deadline(std.u64.MAX) == std.u64.MAX
+}
+
+test "jittered reconnect grows, caps, limits rejection and resets" {
+    let r = Reconnect { seed: 42 }
+    let previous: u64 = 0
+    for i in 0..8u64 {
+        let at = r.retry_at(10,false) ?? 0
+        assert at >= 2000010 && at <= 30000010
+        if i < 5 { assert at > previous }
+        previous = at
+    }
+    assert r.retry_at(7200000010,false) is .None
+    r.stable()
+    assert (r.retry_at(0,true) ?? 0) <= 2200000
+    assert r.retry_at(0,true) is .Some(_)
+    assert r.retry_at(0,true) is .None
+}

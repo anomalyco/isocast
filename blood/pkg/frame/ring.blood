@@ -1,0 +1,90 @@
+namespace frame
+
+/// Bounded SPSC. Exactly one thread publishes and one consumes. Acquisition
+/// pairs with the opposite cursor's release; cell accesses can be relaxed.
+pub struct TokenRing {
+    priv head: std.sync.CachePadded<Atomic<u64>>,
+    priv tail: std.sync.CachePadded<Atomic<u64>>,
+    priv cells: Vec<Atomic<u64>>,
+    priv mask: u64,
+}
+
+pub fn TokenRing.new(capacity: u64) -> TokenRing fails { Error } {
+    if capacity == 0 || capacity > 65536 || (capacity & (capacity - 1)) != 0 { fail .InvalidCapacity }
+    TokenRing { head: std.sync.CachePadded.new(Atomic.new(0u64)),
+                tail: std.sync.CachePadded.new(Atomic.new(0u64)),
+                cells: Vec.zeroed_atomic_u64(capacity), mask: capacity - 1 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenRing.try_push(r: TokenRing, token: Token) -> bool {
+    let tail = r.tail.value.load(.Relaxed)
+    if tail.wrapping_sub(r.head.value.load(.Acquire)) > r.mask { return false }
+    r.cells[tail & r.mask].store(token.bits(), .Relaxed)
+    r.tail.value.store(tail.wrapping_add(1), .Release)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenRing.try_pop(r: TokenRing) -> Option<Token> {
+    let head = r.head.value.load(.Relaxed)
+    if head == r.tail.value.load(.Acquire) { return .None }
+    let bits = r.cells[head & r.mask].load(.Relaxed)
+    r.head.value.store(head.wrapping_add(1), .Release)
+    .Some(Token.from_bits(bits))
+}
+
+test "ring rejects bad capacity, full and empty without losing a token" {
+    assert (try TokenRing.new(3)).is_err()
+    let q = TokenRing.new(2)?
+    let a = Token.from_bits(std.u64.MAX)
+    let b = Token.from_bits(0)
+    assert q.try_push(a) && q.try_push(b) && !q.try_push(a)
+    assert q.try_pop() == .Some(a) && q.try_pop() == .Some(b)
+    assert q.try_pop().is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bounce(outbound: TokenRing, returns: TokenRing) -> u64 {
+    let before = std.perf.heap_allocs()
+    for i in 0u32..100000 {
+        let t = loop {
+            if outbound.try_pop() is .Some(token) { break token }
+        }
+        let batch = i / 256
+        let slot = if batch % 2 == 0 { i % 256 } else { 255 - i % 256 }
+        assert t.gen() == batch + 1 && t.slot().to_u32() == slot
+        while !returns.try_push(t) {}
+    }
+    assert std.perf.heap_allocs() == before
+    std.perf.thread_id()
+}
+
+test "SPSC owner recycles 100000 tokens across two threads without heap allocation" {
+    let outbound = TokenRing.new(256)?
+    let returns = TokenRing.new(256)?
+    let owner = SlotPool.new(42, 256)?
+    provide { std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() > 1
+        scope {
+            let receiver = fork { bounce(outbound, returns) }
+            let before = std.perf.heap_allocs()
+            let sent = 0u64
+            while sent < 100000 {
+                let n = std.num.min(256u64, 100000 - sent)
+                for _ in 0..n {
+                    let t = owner.acquire() ?? Token.from_bits(0)
+                    assert t.bank() == 42 && outbound.try_push(t)
+                }
+                while owner.live() != 0 {
+                    assert (owner.drain_recycled(returns) ?? std.u64.MAX) <= n
+                }
+                sent += n
+            }
+            assert std.perf.heap_allocs() == before
+            assert receiver.join_ok() != std.perf.thread_id()
+        }
+        assert owner.high_water() == 256
+        owner.check_empty()?
+    }
+}

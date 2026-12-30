@@ -1,0 +1,179 @@
+namespace isocast.advisor
+
+/// Apply configuration-only patches to a snapshot for preview and reanalysis.
+/// Device operations and observations belong to control: never fabricate a meter
+/// reading, a display mode, a directory, or a successful hardware change.
+@derive(Copy, Eq) pub enum Application { Applied, NeedsControl, Stale }
+
+priv fn upload_budget(mut s: Snapshot, target: u64) -> Application {
+    let audio = 0u64
+    let video = 0u64
+    for o in s.outputs {
+        if o.active && o.kind is .Stream {
+            audio = audio.saturating_add(o.audio_kbps)
+            video = video.saturating_add(o.video.kbps)
+        }
+    }
+    if audio >= target || video == 0 || video == std.u64.MAX { return .NeedsControl }
+    let available = target - audio
+    for o in s.outputs {
+        if o.active && o.kind is .Stream && scale(o.video.kbps, available, video) == 0 { return .NeedsControl }
+    }
+    for o in mut s.outputs {
+        if o.active && o.kind is .Stream { o.video.kbps = scale(o.video.kbps, available, video) }
+    }
+    .Applied
+}
+
+pub fn apply(mut s: Snapshot, fix: Fix) -> Application {
+    match fix {
+        .SetCanvasSize { canvas_id, width, height } => {
+            for c in mut s.canvases {
+                if c.id == canvas_id { c.width = width; c.height = height; return .Applied }
+            }
+        }
+        .SetCanvasFps { canvas_id, num, den } => {
+            for c in mut s.canvases {
+                if c.id == canvas_id { c.fps = Rate { num, den }; return .Applied }
+            }
+        }
+        .SetPrecision { canvas_id, precision } => {
+            for c in mut s.canvases {
+                if c.id == canvas_id { c.precision = precision; return .Applied }
+            }
+        }
+        .DecoupleVodAndStream { canvas_id, rec_output_id, stream_output_id, rec_w, rec_h, rec_bit_depth,
+            rec_codec, rec_rc, stream_w, stream_h, stream_kbps, fps, stream_fps, recording_hardware, stream_hardware } => {
+            let .Some(ci) = s.canvases.find_index { c => c.id == canvas_id } else { return .Stale }
+            let .Some(ri) = s.outputs.find_index { o => o.id == rec_output_id && o.canvas_id == canvas_id &&
+                o.active && o.kind is .Recording } else { return .Stale }
+            let .Some(si) = s.outputs.find_index { o => o.id == stream_output_id && o.canvas_id == canvas_id &&
+                o.active && o.kind is .Stream } else { return .Stale }
+            let ingest = s.outputs[si].ingest
+            s.canvases[ci].width = rec_w
+            s.canvases[ci].height = rec_h
+            s.canvases[ci].fps = fps
+            s.canvases[ci].precision = if rec_bit_depth >= 10 { .Fp16 } else { .Rgba8 }
+            s.outputs[ri].video = Video { width: rec_w, height: rec_h, fps, codec: rec_codec, bit_depth: rec_bit_depth,
+                rate_control: rec_rc, kbps: 0 }
+            s.outputs[si].video = ingest_video(ingest, Video { width: stream_w, height: stream_h, fps: stream_fps,
+                kbps: stream_kbps, keyint_sec: keyint(ingest) })
+            s.outputs[ri].hardware = recording_hardware
+            s.outputs[si].hardware = stream_hardware
+            s.outputs[ri].encoder_id = ""
+            s.outputs[si].encoder_id = ""
+            s.outputs[si].range = .Limited
+            return .Applied
+        }
+        .SetOutputVideo { output_id, video } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.video = video; return .Applied }
+            }
+        }
+        .SetHardware { output_id, enabled } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.hardware = enabled; return .Applied }
+            }
+        }
+        .ShareEncode { output_id, with_id } => {
+            let .Some(i) = s.outputs.find_index { o => o.id == with_id } else { return .Stale }
+            let .Some(j) = s.outputs.find_index { o => o.id == output_id } else { return .Stale }
+            if !same_pipeline(s.outputs[i], s.outputs[j]) { return .Stale }
+            let video = s.outputs[i].video
+            let encoder = s.outputs[i].encoder_id.clone()
+            s.outputs[j].video = video
+            s.outputs[j].encoder_id = encoder
+            return .Applied
+        }
+        .SetColorRange { output_id, range } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.range = range; o.convert_range = true; return .Applied }
+            }
+        }
+        .EnableToneMap { output_id } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.tone_map = true; return .Applied }
+            }
+        }
+        .SetMatrix { source_id, matrix } => {
+            for src in mut s.sources {
+                if src.id == source_id { src.matrix = matrix; return .Applied }
+            }
+        }
+        .SetAudioMono { input_id } => {
+            for input in mut s.audio_inputs {
+                if input.id == input_id { input.stereo = false; return .Applied }
+            }
+        }
+        .AddLimiter { bus_id, .. } => {
+            for bus in mut s.audio_buses {
+                if bus.id == bus_id { bus.limiter = true; return .Applied }
+            }
+        }
+        .DisableMonitorLoop { bus_id } => {
+            for bus in mut s.audio_buses {
+                if bus.id == bus_id { bus.monitor_device_id = ""; return .Applied }
+            }
+        }
+        .SplitVodTrack { output_id } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.split_vod = true; return .Applied }
+            }
+        }
+        .DisableLookaheadAq { output_id } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.effects = false; return .Applied }
+            }
+        }
+        .SetBrowserSourceFps { source_id, fps } => {
+            for src in mut s.sources {
+                if src.id == source_id { src.fps = Rate { num: fps }; return .Applied }
+            }
+        }
+        .UnloadHiddenSource { source_id } => {
+            for src in mut s.sources {
+                if src.id == source_id && !src.active { src.keep_hot = false; return .Applied }
+            }
+        }
+        .ShareCapture { source_id, with_id } => {
+            let .Some(i) = s.sources.find_index { src => src.id == with_id && src.active } else { return .Stale }
+            let target = s.sources[i].capture_id.clone()
+            for src in mut s.sources {
+                if src.id == source_id && src.capture_id == target { src.shared_with = with_id.clone(); return .Applied }
+            }
+        }
+        .SetProjectorPolicy { output_id, keep_running_when_hidden } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.keep_running_when_hidden = keep_running_when_hidden; return .Applied }
+            }
+        }
+        .FitOutput { output_id } => {
+            for o in mut s.outputs {
+                if o.id == output_id { o.intentional_fit = true; return .Applied }
+            }
+        }
+        .SetAutoRollover { bytes } => { s.storage.rollover_bytes = bytes; return .Applied }
+        .SetUploadBudget { total_kbps } => { return upload_budget(mut s, total_kbps) }
+        .EnableBackupRecording { canvas_id } => {
+            for o in mut s.outputs {
+                if o.kind is .Recording && o.canvas_id == canvas_id { o.active = true; return .Applied }
+            }
+            return .NeedsControl
+        }
+        .SetRefresh { .. } | .SetInputRate { .. } | .SetInputGainDelta { .. } | .RouteMic { .. } |
+        .SetEncoderLoadHint { .. } | .ExtendDisplay { .. } | .InhibitDisplaySleep { .. } |
+        .ChangeRecordingFolder { .. } | .PreferWired => { return .NeedsControl }
+    }
+    .Stale
+}
+
+test "configuration patches preserve observation data and reject stale subjects" {
+    let s = studio_setup()
+    s.outputs[1].video.fps = Rate { num: 60000, den: 1001 }
+    assert converges(s, "pacing.ntsc_mismatch")
+    assert apply(mut s, .SetColorRange { output_id: "missing", range: .Full }) is .Stale
+    assert apply(mut s, .SetEncoderLoadHint { constrained: true }) is .NeedsControl
+    assert apply(mut s, .ChangeRecordingFolder { min_free_bytes: 20, min_write_kbps: 10 }) is .NeedsControl
+    assert apply(mut s, .PreferWired) is .NeedsControl
+    assert s.storage.free_bytes == .Some(500000000000) && s.outputs[1].range is .Limited
+}

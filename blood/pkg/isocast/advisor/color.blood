@@ -1,0 +1,97 @@
+namespace isocast.advisor
+
+priv fn color_rules(mut r: Report, s: Snapshot, c: Canvas) {
+    let hdr = false
+    let deep = false
+    let source_count = 0u64
+    let eight = true
+    let full = false
+    let limited = false
+    for src in s.sources {
+        if !src.active || src.canvas_id != c.id { continue }
+        hdr = hdr || !(src.transfer is .Sdr)
+        deep = deep || src.bit_depth >= 10
+        source_count += 1
+        eight = eight && src.bit_depth == 8
+        full = full || src.range is .Full
+        limited = limited || src.range is .Limited
+        let hd = src.height >= 720
+        if (hd && src.matrix is .Bt601) || (src.height > 0 && src.height <= 576 && src.matrix is .Bt709) {
+            advise(mut r, "color.matrix_mismatch", src.id, .Warning, .Color, "Check the capture color matrix",
+                "At ${src.height} lines the usual matrix is BT.${if hd { 709u32 } else { 601u32 }}. A mismatched tag shifts colors.",
+                option("Use the standard matrix for this size", "Check the capture card's override first.",
+                    .SetMatrix { source_id: src.id.clone(), matrix: if hd { .Bt709 } else { .Bt601 } }))
+        }
+    }
+    for o in s.outputs {
+        if !o.active || o.canvas_id != c.id || o.kind is .Iso { continue }
+        let v = o.video
+        let ingest = o.kind is .Stream && o.ingest.rtmp && o.ingest.limited_range && o.range is .Full
+        if ingest || (!o.convert_range && ((full && o.range is .Limited) || (limited && o.range is .Full))) {
+            advise(mut r, "color.range_mismatch", o.id, .Warning, .Color, "Luma range needs conversion",
+                "Full (0–255) and limited (16–235) use different 8-bit black and white levels.",
+                option("Convert levels for the destination", "Maps levels before quantization.",
+                    .SetColorRange { output_id: o.id.clone(), range: if ingest { .Limited } else { o.range } }))
+        }
+        if hdr && !o.hdr && !o.tone_map {
+            advise(mut r, "color.hdr_into_sdr_unmapped", o.id, .Warning, .Color, "HDR highlights will clip",
+                "HDR enters an SDR output with no mapping to the 100-nit reference white.",
+                option("Tone-map to SDR", "Compresses highlights.", .EnableToneMap { output_id: o.id.clone() }))
+        }
+        if v.bit_depth >= 10 && c.precision is .Rgba8 && !c.demand_driven && (deep || hdr || (source_count > 0 && eight)) {
+            let truncated = deep || hdr
+            let fix = if truncated {
+                option("Composite in FP16", "Uses 8 bytes per pixel instead of 4.",
+                    .SetPrecision { canvas_id: c.id.clone(), precision: .Fp16 })
+            } else {
+                video_fix(o, Video { bit_depth: 8, profile: .Auto, ..v }, "Encode at 8 bits",
+                    "Keeping 10-bit encoding can still reduce banding.")
+            }
+            advise(mut r, "color.ten_bit_from_eight_bit", o.id, if truncated { .Warning } else { .Suggestion },
+                .Color, "10-bit output follows an 8-bit canvas",
+                "The canvas stores 256 levels per channel before encoding 1024.", move fix)
+        }
+        if s.intent is .CodeScreencast && o.kind is .Recording && v.chroma is .Yuv420 {
+            if !(s.machine.chroma is .Yuv420) || (c.width > v.width && c.height > v.height) {
+                let better = if s.machine.chroma is .Yuv420 { Video { width: c.width, height: c.height, ..v } }
+                    else { Video { chroma: s.machine.chroma, ..v } }
+                advise(mut r, "color.chroma_text_blur", o.id, .Suggestion, .Color, "Preserve colored text edges",
+                    "4:2:0 shares one chroma sample across 2×2 pixels.",
+                    video_fix(o, better, "Increase chroma resolution", "Uses more bitrate and decoder capacity."))
+            }
+        }
+    }
+}
+
+test "HD and SD matrices, explicit level conversion, HDR and truncated 10-bit sources" {
+    let s = studio_setup()
+    s.sources[0].matrix = .Bt601
+    s.sources[0].transfer = .Pq
+    s.outputs[1].range = .Full
+    s.canvases[0].precision = .Rgba8
+    assert converges(s, "color.matrix_mismatch")
+    assert converges(s, "color.range_mismatch")
+    assert converges(s, "color.hdr_into_sdr_unmapped")
+    assert converges(s, "color.ten_bit_from_eight_bit")
+    let r = analyze(s, Options {})
+    for f in r.findings {
+        if f.id == "color.ten_bit_from_eight_bit" { assert f.severity is .Warning }
+    }
+    s.sources[0].height = 480
+    s.sources[0].matrix = .Bt709
+    assert converges(s, "color.matrix_mismatch")
+}
+
+test "8-bit sources allow intentional 10-bit encoding; code benefits from supported 4:4:4" {
+    let s = studio_setup()
+    s.sources[0].bit_depth = 8
+    s.canvases[0].precision = .Rgba8
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 1 && r.findings[0].severity is .Suggestion
+    assert converges(s, "color.ten_bit_from_eight_bit")
+    s.intent = .CodeScreencast
+    s.machine.chroma = .Yuv444
+    assert converges(s, "color.chroma_text_blur")
+    s.outputs[0].convert_range = false
+    assert converges(s, "color.range_mismatch")
+}

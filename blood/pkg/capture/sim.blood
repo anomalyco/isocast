@@ -1,0 +1,235 @@
+/// Deterministic descriptor source. Reserve bank for generated patterns; inject
+/// media from other banks. A successful injection transfers one lease.
+namespace capture
+
+priv struct Stream {
+    priv config: Config, priv paused: bool, priv index: i64, priv health: Health,
+    priv queue: Vec<Item>, priv pending: Set<frame.Token>, priv readers: Set<frame.Token>,
+}
+
+priv struct State {
+    priv streams: std.SlotMap<Stream>, priv serial: u64, priv released: Vec<frame.Token>,
+}
+
+pub struct Simulation {
+    priv issuer: Source.Issuer, priv bank: u16, priv devices: Vec<DeviceInfo>,
+    priv state: Shared<Mutex<State>>,
+}
+
+pub fn Simulation.new(bank: u16, devices: Vec<DeviceInfo>) -> Simulation {
+    Simulation { issuer: Source.Issuer.next(), bank, devices: devices.clone(),
+        state: Shared.new_mutex(State { streams: std.SlotMap.new(), serial: 0, released: [] }) }
+}
+
+pub fn Simulation.close(move sim: Simulation) {
+    let Simulation { state, .. } = move sim
+    state.release_mutex()
+}
+
+priv fn key(parts: (u32, u32)) -> Option<std.SlotMap.Key<Stream>> {
+    std.SlotMap.Key.from_raw<Stream>((parts.1.to_u64() << 32) | parts.0.to_u64())
+}
+
+priv fn index(st: State, parts: Option<(u32, u32)>) -> u64 fails { Error } {
+    let .Some(p) = parts else { fail .InvalidSource }
+    let .Some(k) = key(p) else { fail .InvalidSource }
+    let .Some(i) = st.streams.index_of(k) else { fail .InvalidSource }
+    i
+}
+
+pub fn Simulation.inject(sim: Simulation, s: Source, item: Item) fails { Error } {
+    let parts = s.parts(sim.issuer)
+    sim.state.with_mutex { mut st =>
+        let i = index(st, parts)?
+        let streams = st.streams.values_mut()
+        if lease(item) is .Some((token, _)) {
+            if token.bank() == sim.bank || streams[i].readers.contains(token) ||
+               !streams[i].pending.insert(token) { fail .InvalidToken }
+        }
+        streams[i].queue.push(item.clone())
+    }
+}
+
+pub fn Simulation.drain_released(sim: Simulation) -> Vec<frame.Token> {
+    sim.state.with_mutex { mut st => std.mem.take(mut st.released) }
+}
+
+priv fn next_item(mut stream: Stream, bank: u16, mut serial: u64) -> Option<Item> fails { Error } {
+    let blocked = stream.paused || stream.readers.len() >= stream.config.max_inflight.to_u64()
+    if !stream.queue.is_empty() {
+        if blocked && lease(stream.queue[0]).is_some() { return .None }
+        let item = stream.queue.remove(0) catch { NotFound {} => return .None }
+        if lease(item) is .Some((token, _)) {
+            let _ = stream.pending.remove(token)
+            let _ = stream.readers.insert(token)
+        }
+        match item {
+            .HealthChanged(h) => stream.health = h,
+            .Disconnected(_) => stream.health.state = .Offline,
+            .Video(v) => {
+                stream.health.last_frame_tick = v.pts
+                stream.health.captured_frames = stream.health.captured_frames.saturating_add(1)
+            },
+            .Audio(a) => stream.health.last_frame_tick = a.pts,
+        }
+        return .Some(item)
+    }
+    if blocked || !(stream.config.kind is .TestPattern) || stream.health.state is .Offline { return .None }
+    if serial == 0xffff_ffff_ffff || stream.index == std.i64.MAX { fail .Overflow }
+    let rate = stream.config.rate
+    let pts = mediatime.slot_tick(0, stream.index, rate) catch { _ => fail .Overflow }
+    let end = mediatime.slot_tick(0, stream.index + 1, rate) catch { _ => fail .Overflow }
+    if end <= pts { fail .InvalidConfig }
+    serial += 1
+    let token = frame.Token.from_bits((bank.to_u64() << 48) | serial)
+    let _ = stream.readers.insert(token)
+    stream.index += 1
+    stream.health.last_frame_tick = pts
+    stream.health.captured_frames = stream.health.captured_frames.saturating_add(1)
+    .Some(.Video(frame.SurfaceDesc { width: stream.config.width, height: stream.config.height,
+        format: stream.config.format, color: stream.config.color, token, pts, duration: end - pts,
+        epoch: stream.config.epoch, flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }))
+}
+
+pub layer Capture.Sim(sim: Simulation): Capture {
+    fn list_devices() -> Vec<DeviceInfo> { sim.devices.clone() }
+    fn open(config: Config) -> Source fails { Error } {
+        let audio = config.kind is .AudioInput | .SystemAudio | .AppAudio
+        if config.max_inflight == 0 || (!audio && (config.width == 0 || config.height == 0)) { fail .InvalidConfig }
+        let word = sim.state.with_mutex { mut st =>
+            if st.streams.len() >= std.u32.MAX.to_u64() { fail .Overflow }
+            st.streams.insert(Stream { config: config.clone(), paused: false, index: 0,
+                health: Health { state: .Healthy }, queue: [], pending: Set.new(), readers: Set.new() }).raw()
+        }
+        Source.mint(sim.issuer, (word & 0xffff_ffff).to_u32(), (word >> 32).to_u32())
+    }
+    fn poll(mut s: Source) -> Option<Item> fails { Error } {
+        let parts = s.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let streams = st.streams.values_mut()
+            next_item(mut streams[i], sim.bank, mut st.serial)?
+        }
+    }
+    fn release(mut s: Source, token: frame.Token) fails { Error } {
+        let parts = s.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let streams = st.streams.values_mut()
+            if !streams[i].readers.remove(token) { fail .InvalidToken }
+            st.released.push(token)
+        }
+    }
+    fn health(s: Source) -> Health fails { Error } {
+        let parts = s.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            st.streams.values_view()[i].health
+        }
+    }
+    fn set_epoch(mut s: Source, epoch: u64) fails { Error } {
+        let parts = s.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let streams = st.streams.values_mut()
+            if epoch > streams[i].config.epoch { streams[i].config.epoch = epoch }
+        }
+    }
+    fn set_paused(mut s: Source, paused: bool) fails { Error } {
+        let parts = s.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let streams = st.streams.values_mut()
+            streams[i].paused = paused
+        }
+    }
+    fn close(move s: Source) {
+        match s.into_parts(sim.issuer) {
+            .Ok(parts) => sim.state.with_mutex { mut st =>
+                if key(parts) is .Some(k) && st.streams.remove(k) is .Some(stream) {
+                    for t in stream.readers.items_view() { st.released.push(t) }
+                    for t in stream.pending.items_view() { st.released.push(t) }
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+priv fn settings(rate: mediatime.Rate) -> Config {
+    Config { device_id: "remote", kind: .Srt, width: 1280, height: 720, rate, format: .Nv12,
+             color: frame.ColorInfo.bt709(), max_inflight: 1, listen_endpoint: .Some("srt://:9000") }
+}
+
+test "gate releases stale audio and video immediately under one-lease backpressure" {
+    let cfg = settings(mediatime.Rate.new(30, 1)?)
+    let sim = Simulation.new(5, [])
+    defer Simulation.close(move sim)
+    provide { Capture.Sim(sim), Capture.EpochGate(2) } {
+        let s = Capture.open(cfg)?
+        defer Capture.close(move s)
+        let v = frame.SurfaceDesc { width: 1280, height: 720, format: .Nv12, color: cfg.color,
+            token: frame.Token.from_bits(1), pts: 24, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let a = frame.AudioDesc { layout: frame.AudioLayout { channels: 2, sample_rate: 48000, channel_mask: 3 },
+            format: .F32Planar, samples: 48, token: frame.Token.from_bits(2), pts: 8, duration: 1, epoch: 2 }
+        sim.inject(s, .Video(v.clone()))?
+        sim.inject(s, .Audio(a))?
+        assert (try sim.inject(s, .Audio(a))) is .Err(.InvalidToken)
+        Capture.set_epoch(mut s, 3)?
+        Capture.set_epoch(mut s, 1)?
+        let fresh = frame.AudioDesc { token: frame.Token.from_bits(3), epoch: 3, ..a }
+        sim.inject(s, .Audio(fresh))?
+        assert Capture.poll(mut s)? is .Some(.Audio(block)) && block == fresh
+        let freed = sim.drain_released()
+        assert freed.len() == 2 && freed[0] == v.token && freed[1] == a.token
+        assert (try Capture.release(mut s, a.token)) is .Err(.InvalidToken)
+        Capture.release(mut s, fresh.token)?
+        assert sim.drain_released().len() == 1
+    }
+}
+
+test "pattern uses absolute frame boundaries and respects pause, pressure and issuer" {
+    let rate = mediatime.Rate.new(30000, 1001)?
+    let cfg = Config { kind: .TestPattern, ..settings(rate) }
+    let sim = Simulation.new(7, [])
+    defer Simulation.close(move sim)
+    provide { Capture.Sim(sim), Capture.EpochGate(4) } {
+        let s = Capture.open(cfg)?
+        defer Capture.close(move s)
+        Capture.set_paused(mut s, true)?
+        assert Capture.poll(mut s)?.is_none()
+        Capture.set_paused(mut s, false)?
+        for i in 0i64..5 {
+            let result = Capture.poll(mut s)?
+            assert result is .Some(.Video(_))
+            if result is .Some(.Video(v)) {
+                assert v.pts == mediatime.slot_tick(0, i, rate)? && v.epoch == 4 && v.token.bank() == 7
+                assert Capture.poll(mut s)?.is_none()
+                Capture.release(mut s, v.token)?
+            }
+        }
+        assert Capture.health(s)?.captured_frames == 5
+        let foreign = Source.mint(Source.Issuer.next(), 0, 1)
+        let outcome = try Capture.poll(mut foreign)
+        foreign.abandon()
+        assert outcome is .Err(.InvalidSource)
+    }
+}
+
+test "network health, disconnect, recovery and disabled capture" {
+    let sim = Simulation.new(9, [])
+    defer Simulation.close(move sim)
+    let cfg = settings(mediatime.Rate.new(60, 1)?)
+    provide { Capture.Sim(sim) } {
+        let s = Capture.open(cfg)?
+        defer Capture.close(move s)
+        sim.inject(s, .HealthChanged(Health { state: .Degraded, loss_ppm: 40000 }))?
+        sim.inject(s, .Disconnected("link down"))?
+        sim.inject(s, .HealthChanged(Health { state: .Healthy, reconnections: 1 }))?
+        assert Capture.poll(mut s)? is .Some(.HealthChanged(_)) && Capture.health(s)?.state is .Degraded
+        assert Capture.poll(mut s)? is .Some(.Disconnected(_)) && Capture.health(s)?.state is .Offline
+        assert Capture.poll(mut s)? is .Some(.HealthChanged(_)) && Capture.health(s)?.state is .Healthy
+    }
+    provide { Capture.Disabled } { assert (try Capture.list_devices()) is .Err(.Disabled) }
+}

@@ -1,0 +1,580 @@
+/// Single-owner, sans-I/O video fan-out. Drain commands in order. A drained
+/// delivery pins its token until ack, even across cancellation or shutdown.
+/// Quiesce downstream reads before acknowledging a discarded delivery.
+namespace codec.hub
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Closed, DuplicateSink, UnknownSink, UnknownSession, DuplicateToken, InvalidRate, InvalidConfig, Exhausted }
+
+@derive(std.Eq, Copy)
+pub enum Retune { Applied, NeedsSplit }
+
+pub enum Command {
+    OpenSession { session: u64, config: codec.VideoConfig },
+    CloseSession { session: u64 },
+    RequestKeyframe { session: u64 },
+    SetBitrate { session: u64, kbps: u32 },
+    Submit { session: u64, surface: frame.SurfaceDesc },
+    Deliver { sink_id: u64, packet: frame.PacketDesc },
+    ReleasePacket { token: frame.Token },
+    ReleaseSurface { token: frame.Token },
+}
+
+priv struct Session {
+    priv id: u64, priv key: codec.VideoKey, priv minimum: u64,
+    priv header: Option<frame.PacketDesc>, priv requested: bool, priv deferred: bool, priv cooldown: u32,
+}
+
+@derive(Copy)
+priv struct Sink {
+    priv id: u64, priv session: u64, priv minimum: u64, priv waiting: bool,
+}
+
+pub struct Hub {
+    priv sessions: Vec<Session>, priv sinks: Vec<Sink>, priv next: u64, priv minimum: u64,
+    priv refs: Map<frame.Token, u64>, priv readers: Set<(u64, frame.Token)>,
+    priv inputs: Set<(u64, frame.Token)>, priv commands: Vec<Command>, priv closed: bool,
+    priv interval: u32,
+}
+
+pub fn Hub.new() -> Hub { Hub.with_keyframe_interval(15) }
+
+/// Minimum number of pictures between ordinary forced keys. Zero coalesces pending requests only.
+pub fn Hub.with_keyframe_interval(interval: u32) -> Hub {
+    Hub { sessions: [], sinks: [], next: 0, minimum: 0, refs: Map.new(), readers: Set.new(),
+          inputs: Set.new(), commands: [], closed: false, interval }
+}
+
+pub fn Hub.sessions(h: Hub) -> u64 { h.sessions.len() }
+pub fn Hub.live_packets(h: Hub) -> u64 { h.refs.len() }
+pub fn Hub.live_surfaces(h: Hub) -> u64 { h.inputs.len() }
+
+/// Taking commands transfers responsibility for every Deliver and Submit.
+pub fn Hub.drain(mut h: Hub) -> Vec<Command> {
+    let batch = std.mem.take(mut h.commands)
+    for cmd in batch {
+        if cmd is .ReleasePacket { token } { let _ = h.refs.remove(token) }
+    }
+    batch
+}
+
+priv fn session_index(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.sessions.len() { if h.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn sink_index(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.sinks.len() { if h.sinks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Count encoded pictures, without reading a wall clock. The initial key and
+/// privacy fences bypass spacing. Multiple requests collapse into one latch.
+priv fn force_key(mut h: Hub, i: u64) {
+    h.sessions[i].requested = true
+    h.sessions[i].deferred = false
+    h.sessions[i].cooldown = 0
+    h.commands.push(.RequestKeyframe { session: h.sessions[i].id })
+}
+
+priv fn request(mut h: Hub, i: u64) {
+    if h.sessions[i].requested { return }
+    if h.sessions[i].cooldown != 0 {
+        h.sessions[i].deferred = true
+        return
+    }
+    force_key(mut h, i)
+    h.sessions[i].cooldown = h.interval
+}
+
+priv fn picture(mut h: Hub, i: u64, key: bool) {
+    if key {
+        let session = h.sessions[i].id
+        if h.sessions[i].requested {
+            h.commands.retain { cmd =>
+                if cmd is .RequestKeyframe { session: id } && id == session { return false }
+                true
+            }
+        }
+        h.sessions[i].requested = false
+        h.sessions[i].deferred = false
+    }
+    if h.sessions[i].cooldown != 0 {
+        h.sessions[i].cooldown -= 1
+        if h.sessions[i].cooldown == 0 && h.sessions[i].deferred { request(mut h, i) }
+    }
+}
+
+pub fn Hub.subscribe(mut h: Hub, key: codec.VideoKey, sink_id: u64, min_epoch: u64) -> u64 fails { Error } {
+    if h.closed { fail .Closed }
+    if (try key.config.validate()).is_err() { fail .InvalidConfig }
+    if sink_index(h, sink_id).is_some() { fail .DuplicateSink }
+    let i = 0u64
+    while i < h.sessions.len() {
+        if key.allow_sharing && h.sessions[i].key == key { break }
+        i += 1
+    }
+    if i == h.sessions.len() {
+        if h.next == std.u64.MAX { fail .Exhausted }
+        h.next += 1
+        h.sessions.push(Session { id: h.next, key: key.clone(), minimum: h.minimum,
+                                  header: .None, requested: false, deferred: false, cooldown: 0 })
+        h.commands.push(.OpenSession { session: h.next, config: key.config.clone() })
+        force_key(mut h, i)
+    }
+    let session = h.sessions[i].id
+    h.sinks.push(Sink { id: sink_id, session, minimum: min_epoch, waiting: true })
+    request(mut h, i)
+    session
+}
+
+priv fn release(mut h: Hub, token: frame.Token) {
+    let .Some(n) = h.refs.lookup(token) else { return }
+    if n == 0 { return }
+    // Keep a zero count until the release is drained to reject duplicate callbacks.
+    h.refs.insert(token, n - 1)
+    if n == 1 { h.commands.push(.ReleasePacket { token }) }
+}
+
+priv fn deliver(mut h: Hub, sink_id: u64, packet: frame.PacketDesc) {
+    let token = packet.token
+    let count = h.refs.lookup(token) ?? 0
+    h.refs.insert(token, count + 1)
+    let _ = h.readers.insert((sink_id, token))
+    h.commands.push(.Deliver { sink_id, packet })
+}
+
+priv fn finish_read(mut h: Hub, sink_id: u64, token: frame.Token) -> bool {
+    if !h.readers.remove((sink_id, token)) { return false }
+    release(mut h, token)
+    true
+}
+
+/// False on duplicate, wrong sink or an attempt to acknowledge an undrained command.
+pub fn Hub.ack(mut h: Hub, sink_id: u64, token: frame.Token) -> bool {
+    for cmd in h.commands {
+        if cmd is .Deliver { sink_id: id, packet } && id == sink_id && packet.token == token {
+            return false
+        }
+    }
+    finish_read(mut h, sink_id, token)
+}
+
+priv fn cancel_reads(mut h: Hub, sink: u64) {
+    let cancelled: Vec<frame.Token> = []
+    h.commands.retain { cmd =>
+        if cmd is .Deliver { sink_id, packet } && sink_id == sink {
+            cancelled.push(packet.token)
+            return false
+        }
+        true
+    }
+    for token in cancelled { let _ = finish_read(mut h, sink, token) }
+}
+
+/// Drop only the queued suffix. A slow reader must acknowledge any reads it started.
+pub fn Hub.drop_slow(mut h: Hub, sink_id: u64) fails { Error } {
+    let .Some(j) = sink_index(h, sink_id) else { fail .UnknownSink }
+    let .Some(i) = session_index(h, h.sinks[j].session) else { fail .UnknownSession }
+    cancel_reads(mut h, sink_id)
+    h.sinks[j].waiting = true
+    request(mut h, i)
+}
+
+/// Each submit transfers one surface reference. A completion is independent
+/// of packet output, including faults or an encoder that produces no output.
+pub fn Hub.submit(mut h: Hub, session: u64, surface: frame.SurfaceDesc) -> bool fails { Error } {
+    let token = surface.token
+    if h.inputs.contains((session, token)) { fail .DuplicateToken }
+    if session_index(h, session) is .Some(i) && surface.epoch >= h.sessions[i].minimum {
+        if surface.epoch > h.sessions[i].minimum { fence(mut h, i, surface.epoch) }
+        let _ = h.inputs.insert((session, token))
+        h.commands.push(.Submit { session, surface: surface.clone() })
+        return true
+    }
+    h.commands.push(.ReleaseSurface { token })
+    false
+}
+
+pub fn Hub.consumed(mut h: Hub, session: u64, token: frame.Token) -> bool {
+    for cmd in h.commands {
+        if cmd is .Submit { session: id, surface } && id == session && surface.token == token {
+            return false
+        }
+    }
+    if !h.inputs.remove((session, token)) { return false }
+    h.commands.push(.ReleaseSurface { token })
+    true
+}
+
+priv fn forget_header(mut h: Hub, i: u64) {
+    if h.sessions[i].header is .Some(old) {
+        h.sessions[i].header = .None
+        release(mut h, old.token)
+    }
+}
+
+priv fn cancel_inputs(mut h: Hub, session: u64) {
+    let cancelled: Vec<frame.Token> = []
+    h.commands.retain { cmd =>
+        if cmd is .RequestKeyframe { session: id } && id == session { return false }
+        if cmd is .Submit { session: id, surface } && id == session {
+            cancelled.push(surface.token)
+            return false
+        }
+        true
+    }
+    for token in cancelled { let _ = h.consumed(session, token) }
+}
+
+priv fn fence(mut h: Hub, i: u64, minimum: u64) {
+    let session = h.sessions[i].id
+    cancel_inputs(mut h, session)
+    forget_header(mut h, i)
+    for j in 0..h.sinks.len() {
+        if h.sinks[j].session == session {
+            let id = h.sinks[j].id
+            cancel_reads(mut h, id)
+            h.sinks[j].waiting = true
+        }
+    }
+    h.sessions[i].minimum = minimum
+    force_key(mut h, i)
+}
+
+pub fn Hub.advance_epoch(mut h: Hub, new_epoch: u64) -> bool {
+    if new_epoch <= h.minimum { return false }
+    h.minimum = new_epoch
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].minimum < new_epoch { fence(mut h, i, new_epoch) }
+    }
+    true
+}
+
+/// A Config holds one cache reference. Only replay it immediately before an
+/// eligible key; in-band configurations need no separate Config packet.
+pub fn Hub.packet(mut h: Hub, session: u64, packet: frame.PacketDesc) fails { Error } {
+    let token = packet.token
+    if h.refs.contains(token) { fail .DuplicateToken }
+    h.refs.insert(token, 1)
+    let .Some(i) = session_index(h, session) else {
+        release(mut h, token)
+        return
+    }
+    if packet.epoch < h.sessions[i].minimum {
+        release(mut h, token)
+        return
+    }
+    if packet.epoch > h.sessions[i].minimum { fence(mut h, i, packet.epoch) }
+    if packet.kind is .Config {
+        forget_header(mut h, i)
+        h.sessions[i].header = .Some(packet)
+        for sink in mut h.sinks { if sink.session == session { sink.waiting = true } }
+        request(mut h, i)
+        return
+    }
+    let key = packet.kind is .Key
+    if !(packet.kind is .Eos) { picture(mut h, i, key) }
+    let waiting = false
+    for j in 0..h.sinks.len() {
+        let sink = h.sinks[j]
+        if sink.session != session || packet.epoch < sink.minimum { continue }
+        if sink.waiting {
+            if !key { continue }
+            if h.sessions[i].header is .Some(header) && header.epoch >= sink.minimum {
+                // Never create two outstanding acks for the same (sink, token).
+                if h.readers.contains((sink.id, header.token)) {
+                    waiting = true
+                    continue
+                }
+                deliver(mut h, sink.id, header)
+            }
+            h.sinks[j].waiting = false
+        }
+        deliver(mut h, sink.id, packet)
+        if packet.kind is .Eos { h.sinks[j].waiting = true }
+    }
+    if waiting { request(mut h, i) }
+    release(mut h, token)
+}
+
+pub fn Hub.set_sink_bitrate(mut h: Hub, sink_id: u64, kbps: u32) -> Retune fails { Error } {
+    if kbps == 0 { fail .InvalidRate }
+    let .Some(j) = sink_index(h, sink_id) else { fail .UnknownSink }
+    let session = h.sinks[j].session
+    let .Some(i) = session_index(h, session) else { fail .UnknownSession }
+    // Structural equality includes consent, so every sibling has the same policy.
+    if !h.sessions[i].key.allow_abr_sharing {
+        for sink in h.sinks {
+            if sink.session == session && sink.id != sink_id { return .NeedsSplit }
+        }
+    }
+    let next: codec.RateControl = match h.sessions[i].key.config.control {
+        .Cbr { .. } => .Cbr { kbps },
+        .Vbr { max_kbps, .. } => {
+            if kbps > max_kbps { fail .InvalidRate }
+            .Vbr { target_kbps: kbps, max_kbps }
+        },
+        .Qvbr { quality, .. } => .Qvbr { quality, max_kbps: kbps },
+        .Quality { .. } | .Cqp { .. } | .Lossless => return .NeedsSplit,
+    }
+    h.sessions[i].key.config.control = next
+    h.commands.push(.SetBitrate { session, kbps })
+    .Applied
+}
+
+pub fn Hub.unsubscribe(mut h: Hub, sink_id: u64) -> bool {
+    let .Some(j) = sink_index(h, sink_id) else { return false }
+    let session = h.sinks[j].session
+    cancel_reads(mut h, sink_id)
+    let _ = h.sinks.swap_remove(j) catch { NotFound {} => return false }
+    for sink in h.sinks { if sink.session == session { return true } }
+    let .Some(i) = session_index(h, session) else { return false }
+    cancel_inputs(mut h, session)
+    forget_header(mut h, i)
+    let _ = h.sessions.swap_remove(i) catch { NotFound {} => return false }
+    h.commands.push(.CloseSession { session })
+    true
+}
+
+/// Stop admission. Continue draining commands, acknowledgements and completion
+/// callbacks until live_packets and live_surfaces both reach zero.
+pub fn Hub.shutdown(mut h: Hub) {
+    h.closed = true
+    while !h.sinks.is_empty() {
+        let id = h.sinks[0].id
+        let _ = h.unsubscribe(id)
+    }
+}
+
+
+priv fn sharing_key() -> codec.VideoKey fails { mediatime.Error } {
+    codec.VideoKey { config: codec.VideoConfig.h264(640, 480, mediatime.Rate.new(60000, 1001)?),
+        source: 8, privacy_domain: 7, allow_sharing: true, allow_abr_sharing: false }
+}
+
+priv fn packet(n: u64, epoch: u64, kind: frame.PacketDesc.Kind) -> frame.PacketDesc {
+    frame.PacketDesc { token: frame.Token.from_bits(n), len: 128, pts: n.to_i64(), dts: n.to_i64(),
+                       duration: 1, epoch, kind, track: 0 }
+}
+
+priv fn surface(n: u64, epoch: u64) -> frame.SurfaceDesc {
+    frame.SurfaceDesc { token: frame.Token.from_bits(n), width: 640, height: 480, format: .Nv12,
+        color: frame.ColorInfo.bt709(), pts: n.to_i64(), duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+}
+
+priv fn released(cmds: [Command], bits: u64) -> bool {
+    let count = 0u64
+    for cmd in cmds {
+        if cmd is .ReleasePacket { token } && token.bits() == bits { count += 1 }
+    }
+    count == 1
+}
+
+test "three readers share one session, late join receives header then IDR, releases exactly once" {
+    let h = Hub.new()
+    let key = sharing_key()?
+    let session = h.subscribe(key, 1, 0)?
+    assert h.subscribe(key, 2, 0)? == session
+    let start = h.drain()
+    assert start.len() == 2 && start[0] is .OpenSession { .. } && start[1] is .RequestKeyframe { .. }
+    let header = packet(1, 0, .Config)
+    let idr = packet(2, 0, .Key)
+    h.packet(session, header)?
+    h.packet(session, idr)?
+    let initial = h.drain()
+    assert initial.len() == 4 && h.live_packets() == 2
+    assert h.ack(1, header.token) && h.ack(2, header.token)
+    assert h.ack(1, idr.token) && !h.ack(1, idr.token) && !h.ack(3, idr.token)
+    assert h.drain().is_empty()
+    assert h.ack(2, idr.token)
+    let freed = h.drain()
+    assert freed.len() == 1 && released(freed, 2)
+    assert h.subscribe(key, 3, 0)? == session && h.sessions() == 1
+    assert h.set_sink_bitrate(2, 1000)? == .NeedsSplit
+    let delta = packet(3, 0, .Inter)
+    h.packet(session, delta)?
+    let cmds = h.drain()
+    assert cmds.len() == 3 && cmds[0] is .RequestKeyframe { .. }
+    assert h.ack(1, delta.token) && h.ack(2, delta.token) && !h.ack(3, delta.token)
+    assert released(h.drain(), 3)
+    let next = packet(4, 0, .Key)
+    h.packet(session, next)?
+    let joined = h.drain()
+    assert joined.len() == 4
+    assert joined[2] is .Deliver { sink_id: 3, packet: a } && a == header
+    assert joined[3] is .Deliver { sink_id: 3, packet: b } && b == next
+    assert h.ack(1, next.token) && h.ack(3, next.token)
+    assert h.unsubscribe(2) && !h.unsubscribe(2)
+    assert h.drain().is_empty()
+    assert h.ack(2, next.token)
+    assert released(h.drain(), 4)
+    h.shutdown()
+    let closing = h.drain()
+    assert closing.len() == 1 && closing[0] is .CloseSession { .. }
+    assert h.ack(3, header.token) && released(h.drain(), 1)
+    assert h.live_packets() == 0 && h.sessions() == 0
+    assert (try h.subscribe(key, 4, 0)) is .Err(.Closed)
+}
+
+test "epoch invalidates queued data, keeps issued leases and suppresses orphan dependent frames" {
+    let h = Hub.new()
+    let key = sharing_key()?
+    let id = h.subscribe(key, 8, 0)?
+    let _ = h.drain()
+    let outstanding = packet(10, 0, .Key)
+    assert h.submit(id, surface(70, 0))?
+    h.packet(id, outstanding)?
+    let issued = h.drain()
+    assert issued.len() == 2
+    assert h.submit(id, surface(71, 0))?
+    h.packet(id, packet(11, 0, .Config))?
+    h.packet(id, packet(12, 0, .Key))?
+    assert !h.ack(8, frame.Token.from_bits(12))
+    assert h.advance_epoch(2) && !h.advance_epoch(1)
+    let reset = h.drain()
+    assert reset.len() == 4 && released(reset, 11) && released(reset, 12)
+    assert reset[0] is .ReleaseSurface { token } && token.bits() == 71
+    assert reset[3] is .RequestKeyframe { .. }
+    assert h.live_surfaces() == 1 && h.live_packets() == 1
+    assert h.ack(8, outstanding.token)
+    h.packet(id, packet(13, 1, .Key))?
+    h.packet(id, packet(14, 2, .Inter))?
+    h.packet(id, packet(15, 2, .Disposable))?
+    let rejected = h.drain()
+    assert rejected.len() == 4 && released(rejected, 10) && released(rejected, 13)
+    assert released(rejected, 14) && released(rejected, 15)
+    assert !h.submit(id, surface(72, 1))?
+    h.packet(id, packet(16, 2, .Config))?
+    h.packet(id, packet(17, 2, .Key))?
+    let fresh = h.drain()
+    assert fresh.len() == 3 && fresh[0] is .ReleaseSurface { token } && token.bits() == 72
+    assert fresh[1] is .Deliver { packet: a, .. } && a.kind is .Config && a.epoch == 2
+    assert fresh[2] is .Deliver { packet: b, .. } && b.kind is .Key && b.epoch == 2
+    h.shutdown()
+    assert h.consumed(id, frame.Token.from_bits(70)) && !h.consumed(id, frame.Token.from_bits(70))
+    assert h.ack(8, frame.Token.from_bits(16)) && h.ack(8, frame.Token.from_bits(17))
+    h.packet(id, packet(18, 2, .Inter))?
+    let end = h.drain()
+    assert end.len() == 5 && released(end, 16) && released(end, 17) && released(end, 18)
+    assert end[1] is .ReleaseSurface { token } && token.bits() == 70
+    assert h.live_surfaces() == 0 && h.live_packets() == 0
+}
+
+test "ten joins coalesce, slow sink drops only its suffix, ABR rekeys only with consent" {
+    let h = Hub.new()
+    let key = sharing_key()?
+    key.allow_abr_sharing = true
+    let id = h.subscribe(key, 0, 0)?
+    let _ = h.drain()
+    h.packet(id, packet(1, 0, .Key))?
+    let _ = h.drain()
+    for n in 1u64..=10 { assert h.subscribe(key, n, 0)? == id }
+    let burst = h.drain()
+    assert burst.len() == 1 && burst[0] is .RequestKeyframe { .. }
+    assert h.set_sink_bitrate(3, 3000)? == .Applied
+    let rate = h.drain()
+    assert rate.len() == 1 && rate[0] is .SetBitrate { kbps: 3000, .. }
+    assert h.subscribe(key, 11, 0)? != id
+    key.config.control = .Cbr { kbps: 3000 }
+    assert h.subscribe(key, 12, 0)? == id
+    key.privacy_domain = 8
+    assert h.subscribe(key, 13, 0)? != id
+    key.allow_sharing = false
+    assert h.subscribe(key, 14, 0)? != h.subscribe(key, 15, 0)?
+    let _ = h.drain()
+    h.packet(id, packet(2, 0, .Key))?
+    h.drop_slow(1)?
+    h.packet(id, packet(3, 0, .Inter))?
+    let ready = h.drain()
+    let readers = 0u64
+    for cmd in ready {
+        if cmd is .Deliver { sink_id, packet: p } {
+            assert sink_id != 1 && h.ack(sink_id, p.token)
+            readers += 1
+        }
+    }
+    assert readers == 22
+    assert h.ack(0, frame.Token.from_bits(1))
+    let free = h.drain()
+    assert free.len() == 3 && released(free, 1) && released(free, 2) && released(free, 3)
+    h.shutdown()
+    assert h.live_packets() == 0 && h.sessions() == 0
+}
+
+
+test "spaced join requests survive rapid key returns and privacy overrides cooldown" {
+    let h = Hub.with_keyframe_interval(3)
+    let key = sharing_key()?
+    let id = h.subscribe(key, 0, 0)?
+    let _ = h.drain()
+    h.packet(id, packet(1, 0, .Key))?
+    let _ = h.drain()
+    assert h.subscribe(key, 1, 0)? == id
+    let request = h.drain()
+    assert request.len() == 1 && request[0] is .RequestKeyframe { .. }
+    h.packet(id, packet(2, 0, .Key))?
+    assert h.subscribe(key, 2, 0)? == id
+    assert h.drain().len() == 2
+    h.packet(id, packet(3, 0, .Inter))?
+    assert h.drain().len() == 2
+    h.packet(id, packet(4, 0, .Inter))?
+    let retry = h.drain()
+    assert retry.len() == 3 && retry[0] is .RequestKeyframe { .. }
+    assert h.advance_epoch(1)
+    let fence = h.drain()
+    assert fence.len() == 1 && fence[0] is .RequestKeyframe { .. }
+    h.shutdown()
+    for n in 1u64..=4 {
+        assert h.ack(0, frame.Token.from_bits(n))
+        if n > 1 { assert h.ack(1, frame.Token.from_bits(n)) }
+    }
+    let done = h.drain()
+    assert done.len() == 5 && h.live_packets() == 0
+}
+
+test "undrained cancellation and a stale callback cannot double-release" {
+    let h = Hub.new()
+    let id = h.subscribe(sharing_key()?, 1, 0)?
+    let a = packet(9, 0, .Key)
+    let b = packet(10, 0, .Inter)
+    h.packet(id, a)?
+    h.packet(id, b)?
+    assert h.unsubscribe(1)
+    assert (try h.packet(id, a)) is .Err(.DuplicateToken)
+    h.shutdown()
+    let cmds = h.drain()
+    assert released(cmds, 9) && released(cmds, 10)
+    for cmd in cmds { assert !(cmd is .Deliver { .. }) }
+    assert !h.ack(1, a.token) && h.live_packets() == 0
+}
+
+
+test "header replacement holds old readers and late subscribers respect their own epoch" {
+    let h = Hub.new()
+    let key = sharing_key()?
+    let id = h.subscribe(key, 1, 0)?
+    assert h.subscribe(key, 2, 3)? == id
+    let _ = h.drain()
+    h.packet(id, packet(1, 0, .Config))?
+    h.packet(id, packet(2, 0, .Key))?
+    assert h.drain().len() == 2
+    assert h.ack(1, frame.Token.from_bits(2))
+    assert released(h.drain(), 2)
+    h.packet(id, packet(3, 0, .Config))?
+    assert !released(h.drain(), 1)
+    assert h.ack(1, frame.Token.from_bits(1)) && released(h.drain(), 1)
+    assert h.submit(id, surface(4, 3))?
+    let advanced = h.drain()
+    assert released(advanced, 3)
+    h.packet(id, packet(5, 3, .Inter))?
+    h.packet(id, packet(6, 3, .Key))?
+    let ready = h.drain()
+    assert ready.len() == 3 && released(ready, 5)
+    assert h.ack(1, frame.Token.from_bits(6)) && h.ack(2, frame.Token.from_bits(6))
+    assert h.consumed(id, frame.Token.from_bits(4))
+    h.shutdown()
+    let end = h.drain()
+    assert end.len() == 3 && released(end, 6) && h.live_packets() == 0
+}

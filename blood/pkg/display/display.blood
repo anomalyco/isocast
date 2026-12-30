@@ -1,0 +1,170 @@
+namespace display
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidConfig, InvalidWarp, InvalidOutput, InvalidEvent, MissingScreen, Overflow }
+
+@derive(std.Eq)
+pub enum Kind { Window, Fullscreen, Sdi, Ndi, Syphon, Spout, VirtualCamera, Custom(str) }
+@derive(std.Eq, Copy)
+pub enum Role { Program, Preview, Multiview, Audience, Stage, Overflow, LedWall, Aux }
+@derive(std.Eq, Copy)
+pub enum OcclusionPolicy { Pause, Run, RunWhileCaptured }
+@derive(std.Eq, Copy)
+pub enum KeyFill { None, Fill, KeyAlpha, DualKeyFill }
+@derive(std.Eq, Copy)
+pub enum Mode { Live, Blackout, Clear, Freeze }
+
+/// A backend may report a capture flag or a count of attached readers.
+pub trait CaptureDemand { fn is_captured(value: Self) -> bool }
+impl CaptureDemand for bool { fn is_captured(value: Self) -> bool { value } }
+impl CaptureDemand for u32 { fn is_captured(value: Self) -> bool { value != 0 } }
+
+pub fn should_present<C: CaptureDemand>(policy: OcclusionPolicy, hidden: bool, captured: C) -> bool {
+    !hidden || policy is .Run || (policy is .RunWhileCaptured && CaptureDemand.is_captured(captured))
+}
+
+@derive(Copy)
+pub struct EdgeBlend { pub left: f32, pub right: f32, pub top: f32, pub bottom: f32, pub gamma: f32 }
+
+/// Clockwise in screen coordinates, starting at the top left.
+@derive(Copy)
+pub struct Keystone { pub corners: [(f32, f32); 4] }
+
+/// Overscan in pixels, left, right, top, bottom.
+pub struct Warp {
+    pub blend: Option<EdgeBlend> = .None, pub keystone: Option<Keystone> = .None,
+    pub overscan_px: [u16; 4] = [0, 0, 0, 0],
+}
+
+pub fn Warp.validate(w: Warp, width: u32, height: u32) fails { Error } {
+    if w.overscan_px[0].to_u32() + w.overscan_px[1].to_u32() >= width ||
+       w.overscan_px[2].to_u32() + w.overscan_px[3].to_u32() >= height { fail .InvalidWarp }
+    if w.blend is .Some(b) {
+        let edges: [f32; 4] = [b.left, b.right, b.top, b.bottom]
+        for x in edges { if !(x >= 0.0 && x <= 0.5) { fail .InvalidWarp } }
+        if !(b.gamma > 0.0 && b.gamma < std.f32.from_bits(std.f32.INF)) { fail .InvalidWarp }
+    }
+    if w.keystone is .Some(k) {
+        for i in 0u64..4 {
+            let (x, y) = k.corners[i]
+            let (a, b) = k.corners[(i + 1) % 4]
+            let (c, d) = k.corners[(i + 2) % 4]
+            if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 &&
+                 (a - x) * (d - y) > (b - y) * (c - x)) { fail .InvalidWarp }
+        }
+    }
+}
+
+pub struct ScreenInfo {
+    pub id: str, pub name: str, pub width: u32, pub height: u32, pub rate: mediatime.Rate,
+    pub scale_milli: u32, pub color: frame.ColorInfo, pub is_main: bool, pub is_mirrored: bool,
+    pub mirrored_of: Option<str>, pub is_hdr: bool,
+}
+
+pub struct Config {
+    pub id: str, pub kind: Kind, pub role: Role, pub screen_id: Option<str> = .None,
+    pub width: u32, pub height: u32, pub max_rate: Option<mediatime.Rate> = .None,
+    pub color: frame.ColorInfo, pub occlusion: OcclusionPolicy = .Pause, pub key_fill: KeyFill = .None,
+    pub warp: Warp = Warp {}, pub always_on_top: bool = false, pub title: str = "", pub min_epoch: u64 = 0,
+}
+
+pub enum Event {
+    ScreenAdded(ScreenInfo), ScreenRemoved(str), ScreenChanged(ScreenInfo),
+    Occluded { hidden: bool, captured: bool }, Closed, FrameReleased(frame.Token),
+}
+
+@derive(std.Eq, Copy)
+pub struct Output.Issuer { priv id: u64 }
+
+pub fn Output.Issuer.next() -> Output.Issuer {
+    let id = std.sync.next_unique_id()
+    Output.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn Output.Issuer.id(issuer: Output.Issuer) -> u64 { issuer.id }
+
+pub linear struct Output {
+    priv issuer: u64, priv slot: u32, priv gen: u32,
+}
+
+pub fn Output.mint(issuer: Output.Issuer, slot: u32, gen: u32) -> Output {
+    Output { issuer: issuer.id, slot, gen }
+}
+
+pub fn Output.parts(s: Output, issuer: Output.Issuer) -> Option<(u32, u32)> {
+    if s.issuer != 0 && s.issuer == issuer.id { .Some((s.slot, s.gen)) } else { .None }
+}
+
+pub fn Output.into_parts(move s: Output, issuer: Output.Issuer) -> Result<(u32, u32), Output> {
+    if s.issuer != 0 && s.issuer == issuer.id {
+        let Output { slot, gen, .. } = move s
+        .Ok((slot, gen))
+    } else { .Err(move s) }
+}
+
+pub fn Output.abandon(move s: Output) { let Output { .. } = move s }
+
+/// True transfers a lease. False or failure leaves it with the caller. Drain
+/// FrameReleased exactly once per accepted surface. Close is a synchronous
+/// fence for all remaining leases, including unpolled release events.
+pub service Display {
+    fn list_screens() -> Vec<ScreenInfo> fails { Error }
+    fn open(config: Config) -> Output fails { Error }
+    fn present(mut o: Output, surface: frame.SurfaceDesc) -> bool fails { Error }
+    fn set_mode(mut o: Output, mode: Mode) fails { Error }
+    fn set_occlusion(mut o: Output, policy: OcclusionPolicy) fails { Error }
+    fn set_max_rate(mut o: Output, rate: Option<mediatime.Rate>) fails { Error }
+    fn set_min_epoch(mut o: Output, epoch: u64) fails { Error }
+    fn poll_event(mut o: Output) -> Option<Event> fails { Error }
+    fn close(move o: Output)
+}
+
+pub layer Display.Disabled: Display {
+    fn list_screens() -> Vec<ScreenInfo> fails { Error } { fail .Disabled }
+    fn open(_config: Config) -> Output fails { Error } { fail .Disabled }
+    fn present(mut _o: Output, _surface: frame.SurfaceDesc) -> bool fails { Error } { fail .Disabled }
+    fn set_mode(mut _o: Output, _mode: Mode) fails { Error } { fail .Disabled }
+    fn set_occlusion(mut _o: Output, _policy: OcclusionPolicy) fails { Error } { fail .Disabled }
+    fn set_max_rate(mut _o: Output, _rate: Option<mediatime.Rate>) fails { Error } { fail .Disabled }
+    fn set_min_epoch(mut _o: Output, _epoch: u64) fails { Error } { fail .Disabled }
+    fn poll_event(mut _o: Output) -> Option<Event> fails { Error } { fail .Disabled }
+    fn close(move o: Output) { o.abandon() }
+}
+
+test "all occlusion policies distinguish hidden and independently captured" {
+    assert !should_present(.RunWhileCaptured, true, 0u32) && should_present(.RunWhileCaptured, true, 2u32)
+    let flags: [bool; 2] = [true, false]
+    for hidden in flags {
+        for captured in flags {
+            assert should_present(.Pause, hidden, captured) == !hidden
+            assert should_present(.Run, hidden, captured)
+            assert should_present(.RunWhileCaptured, hidden, captured) == (!hidden || captured)
+        }
+    }
+}
+
+test "projection requires finite edges, a convex in-bounds quad and usable pixels" {
+    let b = EdgeBlend { left: 0.5, right: 0.2, top: 0.0, bottom: 0.0, gamma: 2.2 }
+    let k = Keystone { corners: [(0.0, 0.0), (1.0, 0.0), (0.9, 0.9), (0.0, 1.0)] }
+    let w = Warp { blend: .Some(b), keystone: .Some(k), overscan_px: [2, 2, 1, 1] }
+    w.validate(1920, 1080)?
+    assert (try w.validate(4, 2)) is .Err(.InvalidWarp)
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    let invalid: [f32; 3] = [nan, -0.1, 0.501]
+    for x in invalid {
+        w.blend = .Some(EdgeBlend { left: x, ..b })
+        assert (try w.validate(1920, 1080)).is_err()
+    }
+    w.blend = .Some(EdgeBlend { gamma: std.f32.from_bits(std.f32.INF), ..b })
+    assert (try w.validate(1920, 1080)).is_err()
+    w.blend = .None
+    k.corners[2] = (nan, 0.8)
+    w.keystone = .Some(k)
+    assert (try w.validate(1920, 1080)).is_err()
+    k.corners[2] = (1.1, 1.0)
+    w.keystone = .Some(k)
+    assert (try w.validate(1920, 1080)).is_err()
+    k.corners[2] = (0.3, 0.1)
+    w.keystone = .Some(k)
+    assert (try w.validate(1920, 1080)).is_err()
+}

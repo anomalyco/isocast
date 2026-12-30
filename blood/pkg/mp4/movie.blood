@@ -1,0 +1,239 @@
+/// A successful call appends its commands
+/// to ops. State reflects the planned end; only the executor can acknowledge
+/// durable progress. A rejected sample never consumes its payload lease.
+namespace mp4
+
+pub struct Movie {
+    priv container: Container
+    priv created: u64
+    priv start: u64
+    priv end: u64
+    priv tracks: Vec<TrackIndex>
+    priv seq: u32
+    priv samples: u64
+    priv queued: u64
+    priv payload: u64
+    priv header: u64
+    priv budget: Budget
+    priv saved_budget: Budget
+    priv min_epoch: u64
+    priv finished: bool
+}
+
+/// Exact flat moov length if finalized now, including pending rows.
+pub fn Movie.estimated_index_bytes(m: Movie) -> u64 {
+    if m.samples == 0 { 0 } else { m.budget.exact }
+}
+
+pub fn Movie.rollover_status(m: Movie) -> RolloverStatus {
+    rollover(m.samples, m.budget.bound)
+}
+
+pub fn Movie.fragments(m: Movie) -> u32 { m.seq }
+pub fn Movie.sample_count(m: Movie) -> u64 { m.samples }
+
+priv fn reset_fragment(mut m: Movie) {
+    m.queued = 0; m.header = 24; m.payload = 0
+}
+
+/// Fence previously issued plans before changing epoch. Discard the entire
+/// pending fragment if it contains stale leases, preserving DTS continuity
+/// for all retained tracks. Returns the number of dropped references.
+pub fn Movie.advance_epoch(mut m: Movie, epoch: u64) -> u64 fails { Error } {
+    if m.finished { fail bad("movie", "already finalized") }
+    if epoch < m.min_epoch { fail bad("epoch", "cannot move backwards") }
+    m.min_epoch = epoch
+    let stale = false
+    for l in m.tracks {
+        for s in l.pending {
+            if s.epoch < epoch { stale = true; break }
+        }
+    }
+    if !stale { return 0 }
+    let dropped = m.queued
+    for l in mut m.tracks {
+        l.preview = l.saved.clone(); l.bytes = 0; l.pending.clear()
+    }
+    m.samples -= dropped; m.budget = m.saved_budget
+    reset_fragment(mut m)
+    dropped
+}
+
+priv fn projection(m: Movie, id: u32, next: Shape, extra: u64, first: u64)
+    -> Budget fails { Error }
+{
+    let offset = first
+    let budget = initial_budget()
+    let i = 0u32
+    for l in m.tracks {
+        i += 1
+        let p = if id == i { next.clone() } else { l.preview.clone() }
+        let shape = with_chunk(p, p.samples - l.saved.samples, offset)
+        include_track(mut budget, m.container, m.created, l, shape)
+        offset = add(offset, l.bytes)?
+        if id == i { offset = add(offset, extra)? }
+    }
+    check_budget(budget, m.created, add(offset, 64)?)?
+}
+
+priv fn fragment_size(header: u64, payload: u64) fails { Error } {
+    if header > MAX_INDEX { fail bad("moof", "fragment index exceeds 64 MiB") }
+    if payload > 0x7fff_ffff - header - 8 { fail bad("trun.data_offset", "signed 32-bit extent exceeded; flush sooner") }
+}
+
+/// The return value describes the take after admission. When a cap would
+/// be exceeded, the packet remains with the caller and the prefix can still
+/// be flushed and finalized. Automatic boundaries: half a second on any track, 24 MiB or 65536
+/// references, whichever comes first. Call flush_fragment for an earlier
+/// fence (pause, manual split, timer or first independently decodable frame).
+pub fn Movie.push_sample(mut m: Movie, s: SampleMeta, mut ops: Vec<IoOp>)
+    -> RolloverStatus fails { Error }
+{
+    if m.finished { fail bad("movie", "already finalized") }
+    if s.epoch < m.min_epoch { fail bad("sample.epoch", "below minimum epoch") }
+    if m.samples >= MAX_SAMPLES { fail bad("samples", "6000000 sample cap; roll over") }
+    if s.track_id == 0 || s.track_id.to_u64() > m.tracks.len() { fail bad("sample.track_id", "unknown track") }
+    let i = s.track_id.to_u64() - 1
+    let .Some(lane) = m.tracks.get_view(i) else { fail bad("sample.track_id", "missing track") }
+    let next = extend(lane.track, lane.preview, s)?
+    let header = m.header + (if lane.track.video { 12u64 } else { 8u64 })
+    let start = s.dts
+    if lane.pending.get_view(0) is .Some(first) { start = first.dts } else { header += 68 }
+    let span = s.dts + s.duration.to_u64() - start
+    let due = span >= (lane.track.timescale.to_u64() + 1) / 2
+    let payload = m.payload + s.len.to_u64()
+    fragment_size(header, payload)?
+    let budget = projection(m, s.track_id, next, s.len.to_u64(), add(m.end, header + 8)?)?
+    m.tracks[i].pending.push(s)
+    m.tracks[i].preview = move next; m.tracks[i].bytes += s.len.to_u64()
+    m.header = header; m.payload = payload; m.samples += 1; m.queued += 1; m.budget = budget
+    if due || m.payload >= 25_165_824 || m.queued >= 65_536 { m.flush_fragment(mut ops)? }
+    m.rollover_status()
+}
+
+priv fn write_traf(mut v: Vec<u8>, l: TrackIndex, id: u32, offset: u64) {
+    let .Some(first) = l.pending.get_view(0) else { return }
+    let traf = open_box(mut v, "traf")
+    let tfhd = full(mut v, "tfhd", 0x0002_0002)
+    v.push_u32_be(id); v.push_u32_be(1); close_box(mut v, tfhd)
+    let tfdt = full(mut v, "tfdt", V1)
+    v.push_u64_be(first.dts + l.track.fragment_shift); close_box(mut v, tfdt)
+    let trun = full(mut v, "trun", if l.track.video { 0x701u32 } else { 0x301u32 })
+    v.push_u32_be(l.pending.len().to_u32()); v.push_u32_be(offset.to_u32())
+    let i = 0u64
+    for s in l.pending {
+        i += 1
+        let duration = s.duration
+        if l.pending.get_view(i) is .Some(next) { duration = (next.dts - s.dts).to_u32() }
+        v.push_u32_be(duration); v.push_u32_be(s.len)
+        if l.track.video { v.push_u32_be(if s.sync { 0x0200_0000u32 } else { 0x0101_0000u32 }) }
+    }
+    close_box(mut v, trun); close_box(mut v, traf)
+}
+
+priv fn row(id: u32, dts: u64, size: u32, duration: u32, sync: bool) -> SampleMeta {
+    SampleMeta { track_id: id, payload_id: dts, len: size, dts, duration, sync, cto: 0, epoch: 0 }
+}
+
+priv fn av_tracks(c: Container) -> Vec<Track> fails { Error } {
+    let avc = video_entry(.H264, 320, 180, [1u8, 100, 0, 31, 255, 225, 0], Options.default())?
+    let audio = aac_entry(c, 2)?
+    [
+        Track { video: true, timescale: 48_000, entry: move avc, skip: 0, fragment_shift: 1024 },
+        Track { video: false, timescale: 48_000, entry: move audio, skip: 1024, fragment_shift: 0 },
+    ]
+}
+
+test "projection tracks actual MP4 and MOV sizes; admission errors preserve the open movie" {
+    for c in [Container.Mov, Container.Mp4] {
+        let ops: Vec<IoOp> = []
+        let m = begin(.Isw2, c, 42, av_tracks(c)?, mut ops)?
+        let s = row(1, 1, 512, 2000, true)
+        s.cto = -1
+        assert (try m.push_sample(s, mut ops)).is_err()
+        s.cto = 0
+        let _ = m.push_sample(s, mut ops)?
+        assert m.advance_epoch(3)? == 1
+        assert (try m.push_sample(s, mut ops)).is_err()
+        assert m.sample_count() == 0
+        s.epoch = 3
+        s.len = 0x7fff_ffff
+        assert (try m.push_sample(s, mut ops)).is_err()
+        s.len = 512
+        let _ = m.push_sample(s, mut ops)?
+        assert (try m.push_sample(s, mut ops)).is_err()
+        m.flush_fragment(mut ops)?
+        s.dts = 1901; s.sync = false; s.len = 42
+        let _ = m.push_sample(s, mut ops)?
+        let a = row(2, 0, 144, 1024, true); a.epoch = 3
+        let _ = m.push_sample(a, mut ops)?
+        let n = m.estimated_index_bytes()
+        m.finalize(mut ops)?
+        assert m.fragments() == 2 && m.sample_count() == 3
+        assert n == moov(c, m.tracks, 42, m.end)?.len()
+        assert (try m.finalize(mut ops)).is_err()
+    }
+}
+
+test "at the sample and index limits the next packet fails without publication" {
+    assert rollover(0, 0) == .Ok
+    assert rollover(MAX_SAMPLES - 1, 0) == .Approaching
+    assert rollover(0, MAX_INDEX - 128) == .Approaching
+    assert rollover(MAX_SAMPLES, 0) == .Required
+    assert rollover(0, MAX_INDEX) == .Required
+    let ops: Vec<IoOp> = []
+    let m = begin(.Isw2, .Mp4, 0, av_tracks(.Mp4)?, mut ops)?
+    let s = row(1, 0, 1, 1, true)
+    let n = ops.len()
+    m.samples = MAX_SAMPLES
+    assert (try m.push_sample(s, mut ops)).is_err()
+    m.samples = 0
+    // A validated maximum-size projection with a widening offset table:
+    // a single co64 transition can cost much more than the next row.
+    let p = Shape.default()
+    p.samples = 4_000_000; p.syncs = p.samples; p.last = 4_000_000
+    p.chunks = 4_000_000; p.chunk_runs = 1; p.per_chunk = 1
+    p.runs = 3_000_000; p.delta = 1; p.tail = 1
+    let .Some(l) = m.tracks.get_view(0) else { assert false; return }
+    let before = table_bytes(l, p)
+    assert before < MAX_INDEX
+    assert table_bytes(l, with_chunk(p, 1, 0x1_0000_0000)) > MAX_INDEX
+    assert !m.tracks.is_empty()
+    m.tracks[0].saved = p.clone(); m.tracks[0].preview = move p
+    m.samples = 4_000_000; m.end = 0x1_0000_0000
+    let next = row(1, 4_000_001, 1, 1, true)
+    assert (try m.push_sample(next, mut ops)).is_err()
+    assert m.samples == 4_000_000 && m.queued == 0 && ops.len() == n
+    assert (try fragment_size(MAX_INDEX + 1, 0)).is_err()
+    assert (try fragment_size(104, 0x7fff_ffff - 111)).is_err()
+    fragment_size(104, 0x7fff_ffff - 112)?
+}
+
+test "truncated, foreign and overflowing input is a typed failure" {
+    assert (try RepairReader.new(std.u64.MAX)).is_err()
+    assert (try scan_and_repair(b"not an mp4")).is_err()
+    let reader = RepairReader.new(100)?
+    let .Some(req) = reader.next_request() else { assert false; return }
+    assert (try reader.feed(req, b"short")).is_err()
+    assert (try RepairReader.plan_repair(move reader)).is_err()
+    let image: Vec<u8> = []
+    execute_plan(mut image, take_ops(.Mp4, 1, true)?)?
+    assert image.len() > 64
+    assert (try scan_and_repair(image.view_of()[0..60])).is_err()
+    let init = 52u64
+    let next = init + std.bytes.load_u32_be(image.view_of(), init).to_u64()
+    assert next + 16 < image.len()
+    let corrupt = image.clone()
+    corrupt.put_u32_be(next + 8, std.u32.MAX)
+    assert (try scan_and_repair(corrupt.view_of())).is_err()
+    image.put_u32_be(init, std.u32.MAX)
+    assert (try scan_and_repair(image.view_of())).is_err()
+    let ops: Vec<IoOp> = []
+    let m = begin(.Isw2, .Mp4, 0, av_tracks(.Mp4)?, mut ops)?
+    assert (try m.finalize(mut ops)).is_err()
+    assert (try m.push_sample(row(1, MAX_OFFSET, 2, 1, true), mut ops)).is_err()
+    assert (try m.push_sample(row(0, 0, 1, 1, true), mut ops)).is_err()
+    assert (try m.push_sample(row(2, 0, 1, 1, false), mut ops)).is_err()
+    assert (try m.push_sample(row(1, 0, 1, 0, true), mut ops)).is_err()
+    assert m.sample_count() == 0
+}

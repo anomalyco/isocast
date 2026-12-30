@@ -1,0 +1,131 @@
+namespace aac
+
+/// Single CRC words are carried verbatim. Multi-block CRC layouts need block offsets.
+@derive(Copy)
+pub struct Adts {
+    pub audio_object_type: u8 = 2, pub sample_rate: u32, pub channel_config: u8
+    pub frame_length: u16, pub crc: Option<u16> = .None, pub mpeg2: bool = false
+    pub private_bit: bool = false, pub copyright_flags: u8 = 0
+    pub buffer_fullness: u16 = 2047, pub raw_blocks_minus_one: u8 = 0
+}
+
+pub fn Adts.header_length(h: Adts) -> u64 { if h.crc is .Some(_) { 9 } else { 7 } }
+
+pub fn Adts.parse(d: [u8]) -> Adts fails { Error } {
+    if d.len() < 7 { fail .Truncated }
+    let index = ((d[2] >> 2) & 15).to_u64()
+    if d[0] != 255 || (d[1] & 246) != 240 || index > 12 { fail .Malformed }
+    let h = Adts { mpeg2: (d[1] & 8) != 0, audio_object_type: (d[2] >> 6) + 1, sample_rate: RATES[index],
+        private_bit: (d[2] & 2) != 0, channel_config: ((d[2] & 1) << 2) | (d[3] >> 6),
+        copyright_flags: (d[3] >> 2) & 15, frame_length: ((d[3] & 3).to_u16() << 11)
+            | (d[4].to_u16() << 3) | (d[5] >> 5).to_u16(),
+        buffer_fullness: (std.bytes.load_u16_be(d, 5) >> 2) & 2047, raw_blocks_minus_one: d[6] & 3 }
+    if (d[1] & 1) == 0 {
+        if h.raw_blocks_minus_one != 0 { fail .Unsupported }
+        if d.len() < 9 { fail .Truncated }
+        h.crc = .Some(std.bytes.load_u16_be(d, 7))
+    }
+    if h.frame_length.to_u64() <= h.header_length() { fail .Malformed }
+    h
+}
+
+pub fn Adts.build(h: Adts) -> Vec<u8> fails { Error } {
+    let index = rate_index(h.sample_rate)
+    if index > 12 || h.audio_object_type < 1 || h.audio_object_type > 4 { fail .Unsupported }
+    if h.frame_length.to_u64() <= h.header_length() || h.frame_length > 8191 || h.channel_config > 7
+        || h.copyright_flags > 15 || h.buffer_fullness > 2047 || h.raw_blocks_minus_one > 3 { fail .Malformed }
+    let tag = if h.mpeg2 { 248u8 } else { 240u8 }
+    if h.crc is .None { tag |= 1 }
+    let flags = if h.private_bit { 2u8 } else { 0u8 }
+    let out: Vec<u8> = [255,tag,((h.audio_object_type - 1) << 6) | (index << 2) | flags | (h.channel_config >> 2),
+        (h.channel_config << 6) | (h.copyright_flags << 2) | (h.frame_length >> 11).to_u8(),
+        (h.frame_length >> 3).to_u8(), (h.frame_length.to_u8() << 5) | (h.buffer_fullness >> 6).to_u8(),
+        (h.buffer_fullness.to_u8() << 2) | h.raw_blocks_minus_one]
+    if h.crc is .Some(word) {
+        if h.raw_blocks_minus_one != 0 { fail .Unsupported }
+        out.push_u16_be(word)
+    }
+    out
+}
+
+pub fn asc_from_adts(h: Adts) -> AudioSpecificConfig {
+    AudioSpecificConfig { audio_object_type: h.audio_object_type, sample_rate: h.sample_rate, channel_config: h.channel_config }
+}
+
+@derive(Copy)
+pub struct Frames { priv data: [u8], priv at: u64 = 0 }
+pub fn frames(data: [u8]) -> Frames { Frames { data } }
+pub fn Frames.consumed(it: Frames) -> u64 { it.at }
+
+/// A short final frame fails without consuming it. Retain the suffix for the next chunk.
+pub fn Frames.next(mut it: Frames) -> Option<[u8]> fails { Error } {
+    let start = it.at
+    if start == it.data.len() { return .None }
+    let h = Adts.parse(it.data[start..])?
+    let n = h.frame_length.to_u64()
+    if n > it.data.len() - start { fail .Truncated }
+    it.at += n
+    .Some(it.data[start..it.at])
+}
+
+pub fn adts_to_raw(frame: [u8]) -> [u8] fails { Error } {
+    let h = Adts.parse(frame)?
+    if h.frame_length.to_u64() > frame.len() { fail .Truncated }
+    if h.frame_length.to_u64() != frame.len() { fail .Malformed }
+    frame[h.header_length()..]
+}
+
+pub fn raw_to_adts(raw: [u8], c: AudioSpecificConfig) -> Vec<u8> fails { Error } {
+    if raw.len() > 8184 { fail .Overflow }
+    if c.frame_length != 1024 { fail .Unsupported }
+    // ADTS signals the core object type; SBR and PS are implicit in the payload.
+    let t = if c.audio_object_type == 5 || c.audio_object_type == 29 { c.core_object_type } else { c.audio_object_type }
+    let h = Adts { sample_rate: c.sample_rate, channel_config: c.channel_config,
+        audio_object_type: t, frame_length: raw.len().to_u16() + 7 }
+    let out = h.build()?
+    out.push_bytes(raw)
+    out
+}
+
+test "ADTS with CRC, streaming truncation and frame limits" {
+    let h = Adts { sample_rate: 44100, channel_config: 1, frame_length: 10, crc: .Some(0x1234) }
+    let d = h.build()?
+    d.push(42)
+    assert adts_to_raw(d)?[0] == 42 && Adts.parse(d)?.crc == .Some(0x1234)
+    d.push(255)
+    let it = frames(d)
+    assert it.next()? is .Some(_)
+    assert (try it.next()) is .Err(.Truncated) && it.consumed() == 10
+    let asc = asc_from_adts(h)
+    let expected: Vec<u8> = [18,8]
+    assert asc.build()? == expected
+    let raw: Vec<u8> = [1,2,3]
+    assert Adts.parse(raw_to_adts(raw, asc)?)?.frame_length == 10
+}
+
+test "ADTS carries the AAC-LC core of explicit HE-AAC" {
+    let c = AudioSpecificConfig { audio_object_type: 5, sample_rate: 24000, channel_config: 2, extension_sample_rate: 48000 }
+    let h = Adts.parse(raw_to_adts([42u8], c)?)?
+    assert h.sample_rate == 24000 && h.audio_object_type == 2
+}
+
+test "malformed aac bytes" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = []
+    let n = t.pick(96)
+    for _ in 0..n { d.push(t.pick(256).to_u8()) }
+    if (try AudioSpecificConfig.parse(d)) is .Ok(c) { assert c.build()? == d }
+    let raw = d.clone()
+    raw.push(0)
+    let encoded = raw_to_adts(raw, AudioSpecificConfig { sample_rate: 48000, channel_config: 2 })?
+    assert std.bytes.cmp(adts_to_raw(encoded)?, raw) == .Equal
+    let _ = try asc_from_esds(d)
+    let _ = try adts_to_raw(d)
+    let it = frames(d)
+    let _ = try it.next()
+    let framed: Vec<u8> = [255,241]
+    framed.push_bytes(d)
+    if (try Adts.parse(framed)) is .Ok(h) {
+        let built = h.build()?
+        assert std.bytes.cmp(built, framed.view_of()[..built.len()]) == .Equal
+    }
+}

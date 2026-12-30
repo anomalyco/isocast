@@ -1,0 +1,117 @@
+namespace isocast.advisor
+
+/// Compare clocks by cross multiplication. Permit decimal 59.94/29.97 readings
+/// as well as the exact NTSC rational; reject unrelated nearby clock offsets.
+priv fn ntsc(a: Rate, b: Rate) -> bool {
+    if !known(a) || !known(b) { return false }
+    let x = rounded(a.num.to_u64(), 1000, a.den.to_u64())
+    let y = rounded(b.num.to_u64(), 1000, b.den.to_u64())
+    let low = std.num.min(x, y)
+    let high = std.num.max(x, y)
+    (high == 60000 && low == 59940) || (high == 30000 && low == 29970) || (high == 24000 && low == 23976)
+}
+
+priv fn cadence(mut r: Report, c: Canvas, subject: str, rate: Rate) {
+    let a = pixels(c.fps.num, rate.den)
+    let b = pixels(rate.num, c.fps.den)
+    let gap = std.num.max(a, b) - std.num.min(a, b)
+    let seconds = tenths(rounded(pixels(rate.den, c.fps.den), 10, gap))
+    let frames = rounded(std.num.max(a, b), 1, gap)
+    advise(mut r, "pacing.ntsc_mismatch", subject, .Warning, .Pacing, "Fractional and integer clocks differ",
+        "One drop or duplicate about every $seconds s ($frames frames).",
+        option("Match ${rate.num}/${rate.den} fps", "Other sources follow this clock.",
+            .SetCanvasFps { canvas_id: c.id.clone(), num: rate.num, den: rate.den }))
+}
+
+priv fn pacing_rules(mut r: Report, s: Snapshot, c: Canvas) {
+    if !known(c.fps) { return }
+    for o in s.outputs {
+        if !encoded(o) || o.kind is .Iso || o.canvas_id != c.id || !ntsc(c.fps, o.video.fps) { continue }
+        let a = pixels(c.fps.num, o.video.fps.den)
+        let b = pixels(o.video.fps.num, c.fps.den)
+        let gap = std.num.max(a, b) - std.num.min(a, b)
+        let seconds = tenths(rounded(pixels(c.fps.den, o.video.fps.den), 10, gap))
+        advise(mut r, "pacing.ntsc_mismatch", o.id, .Warning, .Pacing, "Output and canvas clocks differ",
+            "One drop or duplicate about every $seconds s.",
+            video_fix(o, Video { fps: c.fps, ..o.video }, "Match the canvas clock", "Changes the encoded frame rate."))
+    }
+    let fastest = Rate { num: 0 }
+    let complete = true
+    let first = Rate { num: 0 }
+    for src in s.sources {
+        if !src.active || src.canvas_id != c.id || src.static_overlay { continue }
+        let rate = src.fps
+        if src.kind is .Display {
+            for d in s.displays {
+                if d.id != src.capture_id || !known(d.refresh) { continue }
+                let hz = d.refresh
+                if !known(rate) { rate = hz }
+                let a = pixels(hz.num, c.fps.den)
+                let b = pixels(c.fps.num, hz.den)
+                let multiple = std.num.max(1u64, a / std.num.max(1u64, b))
+                let target = Rate { num: std.num.min(std.u32.MAX.to_u64(), c.fps.num.to_u64().saturating_mul(multiple)).to_u32(), den: c.fps.den }
+                if d.vrr {
+                    advise(mut r, "pacing.vrr_capture", d.id, .Suggestion, .Pacing, "Variable refresh during capture",
+                        "Refresh varies against a fixed ${c.fps.num}/${c.fps.den} fps sampling clock.",
+                        option("Use fixed refresh", "Disables adaptive sync.", .SetRefresh { display_id: d.id.clone(), refresh: target }))
+                } else if b != 0 && a > b && a % b != 0 && !ntsc(hz, c.fps) {
+                    advise(mut r, "pacing.non_integer_refresh", d.id, .Warning, .Pacing, "Display cadence is uneven",
+                        "${hz.num}/${hz.den} Hz at ${c.fps.num}/${c.fps.den} fps alternates between $multiple and ${multiple + 1} refreshes per frame.",
+                        option("Use ${target.num}/${target.den} Hz", "Requires a supported display mode.",
+                            .SetRefresh { display_id: d.id.clone(), refresh: target }))
+                }
+                if known(first) && pixels(first.num, hz.den) != pixels(hz.num, first.den) {
+                    advise(mut r, "pacing.mismatched_monitors", d.id, .Suggestion, .Pacing, "Captured monitors run at different rates",
+                        "The same canvas samples ${first.num}/${first.den} and ${hz.num}/${hz.den} Hz.",
+                        option("Match the first display", "Requires a common refresh mode.",
+                            .SetRefresh { display_id: d.id.clone(), refresh: first }))
+                }
+                if !known(first) { first = hz }
+                if ntsc(hz, c.fps) && !ntsc(rate, c.fps) { cadence(mut r, c, d.id, hz) }
+            }
+        }
+        if !known(rate) { complete = false; continue }
+        if ntsc(rate, c.fps) { cadence(mut r, c, src.id, rate) }
+        if pixels(rate.num, fastest.den) > pixels(fastest.num, rate.den) { fastest = rate }
+    }
+    if complete && known(fastest) && fastest.num.to_u64() <= pixels(30, fastest.den) &&
+        c.fps.num.to_u64() > pixels(30, c.fps.den) && !ntsc(fastest, c.fps) {
+        let edit = option("Match fastest source", "Future high-frame-rate sources will be sampled less often.",
+            .SetCanvasFps { canvas_id: c.id.clone(), num: fastest.num, den: fastest.den })
+        let area = pixels(c.width, c.height)
+        edit.impact.pixels_per_sec_saved = delta(per_second(area, c.fps), per_second(area, fastest))
+        advise(mut r, "pacing.source_fps_below_canvas", c.id, .Suggestion, .Pacing, "Every source runs at 30 fps or less",
+            "Fastest source: ${fastest.num}/${fastest.den} fps. Canvas: ${c.fps.num}/${c.fps.den} fps.", move edit)
+    }
+}
+
+test "NTSC drift is one frame per 1001 frames; only slow sources justify a slower canvas" {
+    let s = Snapshot { canvases: [Canvas { id: "mix" }], sources: [
+        Source { id: "cam", canvas_id: "mix", kind: .Camera, fps: Rate { num: 60000, den: 1001 } }] }
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 1 && r.findings[0].why.contains("16.7 s (1001 frames)")
+    assert converges(s, "pacing.ntsc_mismatch")
+    s.sources[0].fps = Rate { num: 24 }
+    assert converges(s, "pacing.source_fps_below_canvas")
+    s.canvases[0].fps = Rate { num: 30 }
+    s.sources[0].fps = Rate { num: 2997, den: 100 }
+    assert converges(s, "pacing.ntsc_mismatch")
+    s.sources[0].fps = Rate { num: 0, den: 0 }
+    assert analyze(s, Options {}).findings.is_empty()
+}
+
+test "144 Hz and 165 Hz suggest 120 Hz, with separate VRR and multiple-display diagnostics" {
+    let s = studio_setup()
+    for hz in [144u32, 165u32] {
+        s.displays[0].refresh.num = hz
+        let r = analyze(s, Options {})
+        assert has(r, "pacing.non_integer_refresh")
+        assert r.findings[0].fixes[0].label.contains("120/1 Hz")
+    }
+    s.displays[0].vrr = true
+    s.displays.push(Display { id: "other", width: 1920, height: 1080 })
+    s.sources.push(Source { id: "aux", canvas_id: "main", kind: .Display, capture_id: "other" })
+    let multi = analyze(s, Options {})
+    assert has(multi, "pacing.vrr_capture") && has(multi, "pacing.mismatched_monitors")
+    assert !has(multi, "pacing.non_integer_refresh")
+}

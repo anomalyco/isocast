@@ -1,0 +1,209 @@
+namespace isocast.advisor
+
+priv fn size_fix(c: Canvas, w: u32, h: u32) -> FixOption {
+    let edit = option("Set canvas to $w×$h", "Rescales the scene layout.",
+        .SetCanvasSize { canvas_id: c.id.clone(), width: w, height: h })
+    edit.impact = savings(c, w, h, c.precision)
+    edit
+}
+
+priv fn video_fix(o: Output, video: Video, label: str, tradeoff: str) -> FixOption {
+    let edit = option(label, tradeoff, .SetOutputVideo { output_id: o.id.clone(), video })
+    edit.impact = rate_change(o.video.kbps, video.kbps, o.kind is .Recording | .Iso)
+    edit
+}
+
+priv fn split_fix(s: Snapshot, c: Canvas, rec: Output, live: Output, uhd: bool) -> FixOption {
+    let m = Machine { ingest: live.ingest, uhd60: uhd, ..s.machine }
+    let display = Display { id: "", width: c.width, height: c.height }
+    let intent: Intent = if uhd { .CreatorVodAndStream } else { .Gaming }
+    let plan = recommend_pipeline(m, intent, display, s.network.upload_kbps)
+    let v = plan.recording
+    let stream = plan.stream
+    let edit = option("${v.height}p at ${c.fps.num}/${c.fps.den} fps, ${v.bit_depth}-bit recording + ${stream.height}p stream at ${stream.kbps} kbps",
+        "A separate quality encode uses more disk space and one encoder session.",
+        .DecoupleVodAndStream { canvas_id: c.id.clone(), rec_output_id: rec.id.clone(), stream_output_id: live.id.clone(),
+            rec_w: v.width, rec_h: v.height, rec_bit_depth: v.bit_depth, rec_codec: v.codec, rec_rc: v.rate_control,
+            stream_w: stream.width, stream_h: stream.height, stream_kbps: stream.kbps, fps: c.fps,
+            recording_hardware: plan.recording_hardware, stream_hardware: plan.stream_hardware,
+            stream_fps: if pixels(stream.fps.num, c.fps.den) < pixels(c.fps.num, stream.fps.den) { stream.fps } else { c.fps } })
+    edit.impact = savings(c, v.width, v.height, plan.canvas.precision)
+    edit.impact.bitrate_kbps_delta = delta(stream.kbps, live.video.kbps)
+    edit
+}
+
+priv fn alternatives(s: Snapshot, c: Canvas, rec: Output, live: Output) -> Vec<FixOption> {
+    let choices: Vec<FixOption> = []
+    if s.machine.uhd60 && c.width >= 3840 && c.height >= 2160 {
+        choices.push(split_fix(s, c, rec, live, true))
+    }
+    choices.push(split_fix(s, c, rec, live, false))
+    choices
+}
+
+priv fn oversized(mut r: Report, s: Snapshot, c: Canvas, demand: Render) {
+    let area = pixels(c.width, c.height)
+    let target = pixels(demand.width, demand.height)
+    if c.demand_driven || target == 0 || area <= target { return }
+    let ratio = tenths(rounded(area, 10, target))
+    let percent = tenths(rounded(area - target, 1000, area))
+    let choices: Vec<FixOption> = []
+    let pair = s.outputs.find_index { o => o.active && o.canvas_id == c.id && o.kind is .Recording }
+    let live = s.outputs.find_index { o => o.active && o.canvas_id == c.id && o.kind is .Stream }
+    if pair is .Some(a) && live is .Some(b) && demand.width <= 3840 && demand.height <= 2160 &&
+        c.width >= 3840 && c.height >= 2160 && s.machine.uhd60 {
+        let rec = s.outputs[a]
+        if rec.video.rate_control is .Cbr {
+            choices = alternatives(s, c, rec, s.outputs[b])
+        } else {
+            // Preserve an already independent recording, including its codec and rate estimate.
+            choices.push(size_fix(c, demand.width, demand.height))
+            if demand.height > 1080 { choices.push(split_fix(s, c, rec, s.outputs[b], false)) }
+        }
+    } else {
+        choices.push(size_fix(c, demand.width, demand.height))
+    }
+    let impact = savings(c, demand.width, demand.height, c.precision)
+    finding(mut r, "canvas.oversized", c.id, .Warning, .Canvas, "Canvas exceeds output demand",
+        "${c.width}×${c.height} processes $ratio× the pixels of ${demand.width}×${demand.height}. Matching the sinks saves $percent% (${impact.pixels_per_sec_saved} pixels/s).",
+        impact, move choices)
+}
+
+priv fn aspects_differ(w: u32, h: u32, x: u32, y: u32) -> bool {
+    let a = pixels(w, y)
+    let b = pixels(h, x)
+    // Ignore minor rounding when the encoder aligns to even dimensions.
+    a > 0 && b > 0 && std.num.max(a, b) - std.num.min(a, b) > std.num.max(a, b) / 100
+}
+
+priv fn canvas_rules(mut r: Report, s: Snapshot, c: Canvas) {
+    let demand = demand_render_size(c, s.outputs)
+    oversized(mut r, s, c, demand)
+    let w = 0u32
+    let h = 0u32
+    let complete = true
+    for src in s.sources {
+        if !src.active || src.canvas_id != c.id || !src.fullscreen { continue }
+        if src.width == 0 || src.height == 0 { complete = false }
+        w = std.num.max(w, src.width)
+        h = std.num.max(h, src.height)
+    }
+    let cw = if c.demand_driven { demand.width } else { c.width }
+    let ch = if c.demand_driven { demand.height } else { c.height }
+    if complete && w > 0 && h > 0 && w < cw && h < ch {
+        let fit_size = fit(c.width, c.height, w, h)
+        advise(mut r, "canvas.upscaling_sources", c.id, .Suggestion, .Canvas, "Full-screen sources are being enlarged",
+            "All full-screen sources fit in $w×$h. Compositing at $cw×$ch adds no source detail.",
+            size_fix(c, fit_size.width, fit_size.height))
+    }
+    let odd = false
+    for o in s.outputs {
+        if !o.active || o.canvas_id != c.id || o.kind is .Iso | .Projector | .Preview { continue }
+        let v = o.video
+        if v.chroma is .Yuv420 {
+            odd = true
+            if (v.width % 2 != 0 || v.height % 2 != 0) && v.width > 1 && v.height > 1 {
+                let aligned = Video { width: v.width / 2 * 2, height: v.height / 2 * 2, ..v }
+                advise(mut r, "canvas.odd_dimensions", o.id, .Critical, .Canvas, "4:2:0 output needs even dimensions",
+                    "${v.width}×${v.height} leaves an incomplete 2×2 chroma block.",
+                    video_fix(o, aligned, "Align output to two pixels", "Removes up to one row or column."))
+            }
+        }
+        if !o.intentional_fit && aspects_differ(c.width, c.height, v.width, v.height) {
+            advise(mut r, "canvas.aspect_mismatch", o.id, .Warning, .Canvas, "Output aspect differs",
+                "${c.width}×${c.height} into ${v.width}×${v.height} requires bars or cropping.",
+                option("Fit the whole canvas", "Adds bars at the edges.", .FitOutput { output_id: o.id.clone() }))
+        }
+        if !(o.kind is .Recording && v.rate_control is .Cbr) { continue }
+        for live in s.outputs {
+            if !live.active || live.canvas_id != c.id || !(live.kind is .Stream) { continue }
+            if live.video.rate_control is .Cbr && v.kbps > 0 && v.kbps == live.video.kbps &&
+                v.width == live.video.width && v.height == live.video.height && v.codec == live.video.codec {
+                finding(mut r, "canvas.coupled_vod_stream", o.id, .Warning, .Canvas, "Recording uses the stream bitrate",
+                    "Both outputs use ${v.kbps} kbps CBR at ${v.height}p. The local file inherits the upload limit.",
+                    Impact {}, alternatives(s, c, o, live))
+                break
+            }
+        }
+    }
+    if odd && c.width > 1 && c.height > 1 && (c.width % 2 != 0 || c.height % 2 != 0) {
+        advise(mut r, "canvas.odd_dimensions", c.id, .Warning, .Canvas, "Canvas needs chroma alignment",
+            "${c.width}×${c.height} has an unmatched row or column for 4:2:0.",
+            size_fix(c, c.width / 2 * 2, c.height / 2 * 2))
+    }
+}
+
+test "5120×2880 to 1080p60 saves exactly 85.9 percent and one surface shrinks by 48.34 MiB" {
+    let s = Snapshot { canvases: [Canvas { id: "main", width: 5120, height: 2880 }],
+        outputs: [Output { id: "live", kind: .Stream, canvas_id: "main" }] }
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.id == "canvas.oversized" && f.why.contains("7.1×") && f.why.contains("85.9%")
+    assert f.impact.pixels_per_sec_saved == 760320000 && f.impact.vram_bytes_saved == 50688000
+    assert f.impact.percent_reduction == .Some(86)
+    assert converges(s, "canvas.oversized")
+    s.canvases[0].demand_driven = true
+    assert analyze(s, Options {}).findings.is_empty()
+    s.outputs[0].active = false
+    assert demand_render_size(s.canvases[0], s.outputs) == Render {}
+}
+
+test "5K to 4K FP16 plus 1080p saves 43.8 percent; both ranked edits converge" {
+    let s = studio_setup()
+    s.canvases[0].width = 5120
+    s.canvases[0].height = 2880
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.why.contains("43.8%") && f.impact.pixels_per_sec_saved == 387072000
+    assert f.impact.vram_bytes_saved == 51609600 && f.fixes.len() == 2
+    for i in 0..2u64 {
+        let next = s.clone()
+        assert apply(mut next, f.fixes[i].fix) is .Applied
+        assert analyze(next, Options {}).findings.is_empty()
+        assert next.canvases[0].height == (if i == 0 { 2160u32 } else { 1080u32 })
+        assert next.outputs[1].video.height == 1080 && next.outputs[1].video.bit_depth == 8
+    }
+    s.outputs[0].video = s.outputs[1].video
+    assert converges(s, "canvas.coupled_vod_stream")
+    assert converges(s, "encode.cbr_recording")
+    let before = analyze(s, Options {})
+    s.outputs[1].active = false
+    assert apply(mut s, before.findings[0].fixes[0].fix) is .Stale
+    assert s.canvases[0].width == 5120
+}
+
+test "odd chroma blocks, bars and undersized full-screen sources" {
+    let s = studio_setup()
+    s.sources[0].width = 1920
+    s.sources[0].height = 1080
+    assert converges(s, "canvas.upscaling_sources")
+    s.canvases[0].width = 3839
+    assert converges(s, "canvas.odd_dimensions")
+    s.outputs[1].video.width = 1440
+    assert converges(s, "canvas.aspect_mismatch")
+    s.outputs[1].video.width = 1439
+    assert converges(s, "canvas.odd_dimensions")
+}
+
+test "one click takes a coupled 5K scene to 4K 10-bit or a lower-load 1080p60 recording" {
+    let s = studio_setup()
+    s.canvases[0] = Canvas { id: "main", width: 5120, height: 2880 }
+    s.outputs[0].video = s.outputs[1].video
+    let report = analyze(s, Options {})
+    let decoded = std.json.decode<Report>(to_json(report))?
+    let f = decoded.findings[0]
+    assert f.id == "canvas.oversized" && f.fixes.len() == 2
+    assert f.fixes[0].impact.pixels_per_sec_saved == 387072000
+    assert f.fixes[1].impact.pixels_per_sec_saved == 760320000
+    let smaller = s.clone()
+    assert apply(mut smaller, f.fixes[1].fix) is .Applied
+    assert smaller.canvases[0].width == 1920 && smaller.canvases[0].fps.num == 60
+    assert apply(mut s, f.fixes[0].fix) is .Applied
+    assert s.canvases[0].precision is .Fp16
+    assert s.outputs[0].video.codec is .Hevc && s.outputs[0].video.rate_control is .Qvbr
+    assert s.outputs[0].video.height == 2160 && s.outputs[0].video.bit_depth == 10
+    assert s.outputs[1].video.height == 1080 && s.outputs[1].video.bit_depth == 8
+    assert analyze(s, Options {}).findings.is_empty() && analyze(smaller, Options {}).findings.is_empty()
+}

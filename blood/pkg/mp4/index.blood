@@ -1,0 +1,220 @@
+/// The last duration is provisional until the next DTS, including across a
+/// fragment boundary. Keep it out of the closed runs so a correction never
+/// requires splitting or undoing an already allocated row.
+namespace mp4
+
+@derive(Default)
+priv struct Shape {
+    pub samples: u64
+    pub first: u64
+    pub last: u64
+    pub tail: u32
+    pub delta: u32
+    pub runs: u64
+    pub syncs: u64
+    pub constant: u32
+    pub chunks: u64
+    pub chunk_runs: u64
+    pub per_chunk: u64
+    pub wide: bool
+    pub leading: u64
+    pub presented: u64
+}
+
+@derive(Copy)
+priv struct Run { pub count: u32, pub value: u32 }
+
+@derive(Default)
+priv struct Columns {
+    pub times: Vec<Run>
+    pub keys: Vec<u32>
+    pub sizes: Vec<u32>
+    pub offsets: Vec<u64>
+    pub layout: Vec<Run>
+}
+
+priv struct TrackIndex {
+    pub track: Track
+    pub explicit_sizes: bool
+    pub saved: Shape
+    pub preview: Shape
+    pub columns: Columns
+    pub pending: Vec<SampleMeta>
+    pub bytes: u64
+}
+
+priv fn build_indexes(move tracks: Vec<Track>) -> Vec<TrackIndex> fails { Error } {
+    if tracks.is_empty() || tracks.len() > MAX_TRACKS { fail bad("tracks", "expected 1..64") }
+    let bytes = 0u64
+    let out = Vec.with_capacity<TrackIndex>(tracks.len())
+    for t in move tracks {
+        let explicit_sizes = validate_track(t)?
+        bytes += t.entry.len()
+        if bytes > MAX_ENTRIES { fail bad("stsd", "combined descriptions exceed 4 MiB") }
+        out.push(TrackIndex {
+            track: move t, explicit_sizes, saved: Shape.default(), preview: Shape.default(),
+            columns: Columns.default(), pending: Vec.with_capacity<SampleMeta>(32), bytes: 0,
+        })
+    }
+    out
+}
+
+priv fn extend(t: Track, previous: Shape, s: SampleMeta) -> Shape fails { Error } {
+    if s.cto != 0 { fail bad("sample.cto", "isw2 requires PTS == DTS") }
+    if s.len == 0 || s.duration == 0 { fail bad("sample", "size and duration must be positive") }
+    if !t.video && !s.sync { fail bad("sample.sync", "audio must be random access") }
+    let end = add(s.dts, s.duration.to_u64())?
+    let _ = add(end, t.fragment_shift)?
+    let p = previous.clone()
+    if p.samples == 0 {
+        p.first = s.dts; p.constant = s.len
+        p.leading = movie_ticks(std.u64.saturating_sub(p.first, t.skip), t.timescale)?
+    } else {
+        if s.dts <= p.last || s.dts - p.last > 0xffff_ffff {
+            fail bad("sample.dts", "expected a positive 32-bit delta")
+        }
+        let delta = (s.dts - p.last).to_u32()
+        if delta != p.delta { p.delta = delta; p.runs += 1 }
+        if s.len != p.constant { p.constant = 0 }
+    }
+    p.presented = movie_ticks(std.u64.saturating_sub(end, t.skip), t.timescale)?
+    p.samples += 1; p.last = s.dts; p.tail = s.duration
+    if s.sync { p.syncs += 1 }
+    p
+}
+
+priv fn with_chunk(previous: Shape, count: u64, offset: u64) -> Shape {
+    let p = previous.clone()
+    if count > 0 {
+        p.chunks += 1
+        if count != p.per_chunk { p.chunk_runs += 1; p.per_chunk = count }
+        if offset > 0xffff_ffff { p.wide = true }
+    }
+    p
+}
+
+priv fn time_rows(p: Shape) -> u64 {
+    if p.samples > 0 && p.tail != p.delta { p.runs + 1 } else { p.runs }
+}
+
+priv fn key_rows(p: Shape) -> u64 { if p.samples == p.syncs { 0 } else { p.syncs } }
+priv fn size_rows(p: Shape) -> u64 { if p.constant == 0 { p.samples } else { 0 } }
+priv fn compact(l: TrackIndex, p: Shape) -> bool { !l.explicit_sizes && p.constant != 0 }
+
+priv fn table_bytes(l: TrackIndex, p: Shape) -> u64 {
+    let sizes = if compact(l, p) { 0u64 } else { 4 * p.samples }
+    let offsets = if p.wide { 8u64 } else { 4u64 }
+    time_rows(p) * 8 + key_rows(p) * 4 + p.chunk_runs * 12 + sizes + p.chunks * offsets
+}
+
+priv fn wide(created: u64, duration: u64) -> bool { created > 0xffff_ffff || duration > 0xffff_ffff }
+priv fn media_duration(p: Shape) -> u64 { p.last + p.tail.to_u64() - p.first }
+priv fn edit_skip(t: Track, p: Shape) -> u64 { std.u64.saturating_sub(t.skip, p.first) }
+priv fn wide_edit(t: Track, p: Shape) -> bool { p.presented > 0xffff_ffff || edit_skip(t, p) > 0x7fff_ffff }
+priv fn roll_group(l: TrackIndex) -> bool { !l.track.video && l.track.skip > 0 && matches(l.track.entry.view_of(), 4, b"mp4a") }
+
+// Exact fixed boxes, including optional full-box version changes. Dynamic
+// columns are counted separately for the older reader's conservative cap.
+priv fn fixed_track(container: Container, created: u64, l: TrackIndex, p: Shape) -> u64 {
+    let n = 8u64 + 92 + 28 + 24 // trak, tkhd, isct, edts/elst
+    n += 8 + 32 + 45 + 8 + 36 // mdia, mdhd, hdlr, minf, dinf
+    n += 8 + 16 + 16 + 16 + 20 + 16 // stbl, stsd, stts, stsc, stsz, stco/co64
+    if wide(created, p.presented) { n += 12 }
+    if wide(created, media_duration(p)) { n += 12 }
+    let row = if wide_edit(l.track, p) { 20u64 } else { 12u64 }
+    n += row
+    if p.leading > 0 { n += row }
+    n += if l.track.video { 20u64 } else { 16u64 }
+    if container == .Mov { n += 44 }
+    if roll_group(l) { n += 54 }
+    if p.syncs < p.samples { n += 16 }
+    n
+}
+
+@derive(Copy)
+priv struct Budget {
+    pub exact: u64
+    pub bound: u64
+    pub duration: u64
+}
+
+priv fn initial_budget() -> Budget { Budget { exact: 144, bound: 256, duration: 0 } }
+
+priv fn include_track(mut budget: Budget, container: Container, created: u64, l: TrackIndex, p: Shape) {
+    if p.samples == 0 { return }
+    let bytes = l.track.entry.len() + table_bytes(l, p)
+    budget.exact += fixed_track(container, created, l, p) + bytes
+    budget.bound += 1024 + bytes
+    if p.presented > budget.duration { budget.duration = p.presented }
+}
+
+priv fn check_budget(budget: Budget, created: u64, at: u64) -> Budget fails { Error } {
+    let result = budget
+    if wide(created, budget.duration) { result.exact += 12 }
+    if result.bound > MAX_INDEX || result.exact > MAX_INDEX { fail bad("moov", "64 MiB index cap; roll over") }
+    let _ = add(at, result.exact)?
+    result
+}
+
+/// Thresholds reserve 5% headroom for closing a GOP and preparing a sibling.
+/// Required reserves the last 44 bytes (one worst-case ordinary row).
+/// Admission still checks the exact candidate: one change can widen every
+/// offset, materialize previously implicit sync rows or expand constant sizes.
+pub fn rollover(samples: u64, index_bytes: u64) -> RolloverStatus {
+    if samples >= MAX_SAMPLES || index_bytes > MAX_INDEX - 44 { return .Required }
+    if samples >= MAX_SAMPLES - MAX_SAMPLES / 20 || index_bytes >= MAX_INDEX - MAX_INDEX / 20 {
+        return .Approaching
+    }
+    .Ok
+}
+
+// All validation and allocation sizing precede mutation of the saved prefix.
+// preview describes the samples in the candidate fragment but no new chunk.
+priv fn start_chunk(mut l: TrackIndex, offset: u64) {
+    let p = with_chunk(l.preview, l.preview.samples - l.saved.samples, offset)
+    l.columns.times.reserve(p.runs - l.saved.runs)
+    l.columns.keys.reserve(key_rows(p) - key_rows(l.saved))
+    l.columns.sizes.reserve(size_rows(p) - size_rows(l.saved))
+    l.columns.offsets.push(offset)
+    if p.per_chunk != l.saved.per_chunk {
+        l.columns.layout.push(Run { count: p.chunks.to_u32(), value: p.per_chunk.to_u32() })
+    }
+    l.preview = p
+}
+
+// Only called on validated rows. A constant column costs one scalar until
+// the first exception; then materialize its old prefix exactly once.
+priv fn store_sample(mut l: TrackIndex, s: SampleMeta) {
+    let n = l.saved.samples
+    if n > 0 {
+        let delta = (s.dts - l.saved.last).to_u32()
+        let rows = l.columns.times.len()
+        if rows > 0 && delta == l.saved.delta {
+            l.columns.times[rows - 1].count += 1
+        } else {
+            l.columns.times.push(Run { count: 1, value: delta })
+        }
+        l.saved.delta = delta
+    }
+    if n == 0 { l.saved.constant = s.len }
+    if l.saved.constant != s.len {
+        if l.saved.constant != 0 {
+            for _ in 0..n { l.columns.sizes.push(l.saved.constant) }
+            l.saved.constant = 0
+        }
+        l.columns.sizes.push(s.len)
+    }
+    if !s.sync && l.saved.syncs == n {
+        for i in 0..n { l.columns.keys.push((i + 1).to_u32()) }
+    }
+    if s.sync {
+        if l.saved.syncs < n { l.columns.keys.push((n + 1).to_u32()) }
+        l.saved.syncs += 1
+    }
+    l.saved.last = s.dts; l.saved.samples += 1
+}
+
+priv fn end_chunk(mut l: TrackIndex) {
+    l.saved = l.preview.clone()
+    l.pending.clear(); l.bytes = 0
+}

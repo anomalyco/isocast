@@ -1,0 +1,229 @@
+/// Provide `mediaio.posix.Sys` and `mediaio.posix.Live` at the application root.
+/// Trust boundary: linking this package grants the C shim filesystem access.
+/// Only private operations cross the ABI, borrowing counted byte spans for the
+/// call. Native slots own all descriptors; no user object contains a pointer.
+/// Live checks the issuer and the shim checks the generation under its mutex.
+namespace mediaio.posix
+
+@repr(C)
+@derive(Default)
+priv struct Volume {
+    priv device: u64, priv block: u64, priv total: u64, priv avail: u64,
+    priv readonly: u64, priv remote: u64, priv length: u64, priv name: [u8; 32]
+}
+
+pub shareable extern service Sys {
+    priv fn open(owner: u64, path: [u8], mode: i32, nofollow: i32, direct: i32, perm: u32,
+        reserve: u64, mut key: u64) -> i32 = "blood_mediaio_open"
+    priv fn close(key: u64) -> i32 = "blood_mediaio_close"
+    priv fn release(owner: u64) = "blood_mediaio_release"
+    priv fn cache(key: u64, direct: i32) -> i32 = "blood_mediaio_cache"
+    priv fn size(key: u64, mut n: u64) -> i32 = "blood_mediaio_size"
+    priv fn read(key: u64, at: u64, mut dst: [u8], mut n: u64) -> i32 = "blood_mediaio_read"
+    priv fn writev(key: u64, at: u64, a: [u8], b: [u8], c: [u8], d: [u8]) -> i32 = "blood_mediaio_writev"
+    priv fn sync(key: u64, full: i32) -> i32 = "blood_mediaio_sync"
+    priv fn sync_dir(path: [u8]) -> i32 = "blood_mediaio_sync_dir"
+    priv fn atomic(path: [u8], data: [u8], perm: u32) -> i32 = "blood_mediaio_atomic"
+    priv fn next(key: u64, mut dst: [u8], mut n: u64, mut kind: i32) -> i32 = "blood_mediaio_next"
+    priv fn probe(path: [u8], mut volume: Volume) -> i32 = "blood_mediaio_probe"
+}
+
+priv fn check(code: i32) fails { mediaio.Error } {
+    if code == 0 { return }
+    if code > 0 { fail .Io { code } }
+    match code {
+        -1 => fail .NotFound, -2 => fail .AlreadyExists, -3 => fail .PermissionDenied,
+        -4 => fail .NotPermitted, -5 => fail .NoSpace, -6 => fail .FileTooLarge,
+        -7 => fail .ReadOnly, -8 => fail .IsSymlink, -9 => fail .NotRegularFile,
+        -10 => fail .Disconnected, -11 => fail .InvalidHandle, -12 => fail .InvalidArg,
+        _ => fail .Io { code },
+    }
+}
+
+priv fn key(parts: (u32, u32)) -> u64 {
+    let (slot, gen) = parts
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+priv fn release(issuer: mediaio.File.Issuer) needs { Sys } { Sys.release(issuer.id()) }
+
+priv fn fs_kind(name: str) -> mediaio.FsKind {
+    match name {
+        "apfs" => .Apfs, "hfs" | "hfsplus" => .Hfs, "ext4" => .Ext4, "btrfs" => .Btrfs,
+        "xfs" => .Xfs, "zfs" => .Zfs, "tmpfs" => .Tmpfs, "ntfs" | "ntfs3" => .Ntfs,
+        "exfat" => .ExFat, "msdos" | "vfat" | "fat32" => .Fat32,
+        "smb" | "smbfs" | "cifs" => .Smb, "nfs" => .Nfs,
+        "fuse" | "macfuse" | "osxfuse" => .Fuse, _ => .Other(name.clone()),
+    }
+}
+
+priv fn decode(bytes: [u8], n: u64) -> str fails { mediaio.Error } {
+    if n > bytes.len() { fail .InvalidArg }
+    std.text.from_utf8_slice(bytes[0..n]) catch { std.Malformed { .. } => fail .InvalidArg }
+}
+
+/// Each call completes all short transfers before returning. DirectNoCache uses
+/// F_NOCACHE on Darwin and advisory eviction on Linux, with no alignment contract.
+pub layer Live: mediaio.Storage needs { Sys } {
+    let issuer: mediaio.File.Issuer = mediaio.File.Issuer.next()
+    defer release(issuer)
+
+    fn open(path: str, options: mediaio.OpenOptions) -> mediaio.File fails { mediaio.Error } {
+        let mode: i32 = match options.mode { .CreateNew => 0, .CreateTruncate => 1, .ReadWrite => 2, .ReadOnly => 3 }
+        let raw = 0u64
+        check(Sys.open(issuer.id(), path, mode, flag(options.no_follow), flag(options.cache_hint == .DirectNoCache),
+            options.file_mode, options.preallocate_bytes, mut raw))?
+        mediaio.File.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+    }
+    fn size(f: mediaio.File) -> u64 fails { mediaio.Error } {
+        let n = 0u64
+        check(Sys.size(key(f.parts(issuer)?), mut n))?
+        n
+    }
+    fn read_at(f: mediaio.File, offset: u64, mut dst: [u8]) -> u64 fails { mediaio.Error } {
+        let n = 0u64
+        check(Sys.read(key(f.parts(issuer)?), offset, mut dst, mut n))?
+        n
+    }
+    fn write_at(mut f: mediaio.File, offset: u64, data: [u8]) fails { mediaio.Error } {
+        check(Sys.writev(key(f.parts(issuer)?), offset, data, [], [], []))?
+    }
+    fn write_at_2(mut f: mediaio.File, offset: u64, a: [u8], b: [u8]) fails { mediaio.Error } {
+        check(Sys.writev(key(f.parts(issuer)?), offset, a, b, [], []))?
+    }
+    fn write_at_3(mut f: mediaio.File, offset: u64, a: [u8], b: [u8], c: [u8]) fails { mediaio.Error } {
+        check(Sys.writev(key(f.parts(issuer)?), offset, a, b, c, []))?
+    }
+    fn write_at_4(mut f: mediaio.File, offset: u64, a: [u8], b: [u8], c: [u8], d: [u8]) fails { mediaio.Error } {
+        check(Sys.writev(key(f.parts(issuer)?), offset, a, b, c, d))?
+    }
+    fn sync(mut f: mediaio.File, level: mediaio.SyncLevel) fails { mediaio.Error } {
+        check(Sys.sync(key(f.parts(issuer)?), flag(level == .Full)))?
+    }
+    fn set_cache_hint(mut f: mediaio.File, hint: mediaio.CacheHint) fails { mediaio.Error } {
+        check(Sys.cache(key(f.parts(issuer)?), flag(hint == .DirectNoCache)))?
+    }
+    fn close(move f: mediaio.File) fails { mediaio.Error } {
+        check(Sys.close(key(f.into_parts(issuer)?)))?
+    }
+    fn write_atomic(path: str, data: [u8], file_mode: u32) fails { mediaio.Error } {
+        check(Sys.atomic(path, data, file_mode))?
+    }
+    fn probe_volume(path: str) -> mediaio.VolumeInfo fails { mediaio.Error } {
+        let v = Volume.default()
+        check(Sys.probe(path, mut v))?
+        let kind = fs_kind(decode(v.name, v.length)?)
+        let limit: Option<u64> = if kind is .Fat32 { .Some(4_294_967_295) } else { .None }
+        let remote = v.remote != 0 || kind is .Smb || kind is .Nfs
+        mediaio.VolumeInfo {
+            device_id: v.device, fs_kind: move kind, block_size: v.block, total_bytes: v.total,
+            avail_bytes: v.avail, max_file_bytes: limit, is_network: remote,
+            is_read_only: v.readonly != 0, is_cloud_synced_hint: mediaio.cloud_synced_hint(path),
+        }
+    }
+    fn list_dir(path: str) -> Vec<mediaio.DirEntry> fails { mediaio.Error } {
+        let raw = 0u64
+        check(Sys.open(issuer.id(), path, 4, 0, 0, 0, 0, mut raw))?
+        defer check(Sys.close(raw))?
+        let out: Vec<mediaio.DirEntry> = []
+        let name = [0u8; 1024]
+        loop {
+            let n = 0u64
+            let tag = 0i32
+            check(Sys.next(raw, mut name, mut n, mut tag))?
+            if n == 0 { break }
+            let kind: mediaio.DirEntry.Kind = match tag { 1 => .File, 2 => .Dir, 3 => .Symlink, _ => .Other }
+            out.push(mediaio.DirEntry { name: decode(name, n)?, kind })
+        }
+        out
+    }
+    fn sync_dir(path: str) fails { mediaio.Error } { check(Sys.sync_dir(path))? }
+}
+
+priv fn open_close(path: str, mode: mediaio.OpenMode) needs { mediaio.Storage } fails { mediaio.Error } {
+    let f = mediaio.Storage.open(path, .{ mode })?
+    mediaio.Storage.close(move f)?
+}
+
+test "positioned scatter writes, unaligned patch, both flush levels and EOF" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys, Live } {
+        let dir = std.r#test.TempDir.with_prefix("mediaio")?
+        defer dir.close()?
+        let path = std.path.join(dir.path(), "take")
+        let f = mediaio.Storage.open(path, .{ mode: .CreateNew, cache_hint: .DirectNoCache, preallocate_bytes: 65536 })?
+        defer mediaio.Storage.close(move f)?
+        assert mediaio.Storage.size(f)? == 0
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        assert (try open_close(path, .CreateNew)) is .Err(.AlreadyExists)
+        mediaio.Storage.write_at_2(mut f, 0, b"a", b"b")?
+        mediaio.Storage.write_at_3(mut f, 2, b"c", b"de", b"f")?
+        mediaio.Storage.sync(mut f, .Barrier)?
+        mediaio.Storage.write_at_4(mut f, 6, b"g", b"h", b"i", b"j")?
+        mediaio.Storage.write_at(mut f, 1, b"B")?
+        mediaio.Storage.set_cache_hint(mut f, .Normal)?
+        mediaio.Storage.sync(mut f, .Full)?
+        let buf = [0u8; 16]
+        assert mediaio.Storage.read_at(f, 0, mut buf)? == 10
+        assert decode(buf, 10)? == "aBcdefghij"
+        assert mediaio.Storage.read_at(f, 10, mut buf)? == 0
+        assert (try mediaio.Storage.write_at(mut f, std.u64.MAX, b"x")) is .Err(.FileTooLarge)
+    }
+}
+
+test "atomic manifest, directory types, no-follow, FIFO rejection and device identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Sys, Live } {
+        let dir = std.r#test.TempDir.with_prefix("mediaio")?
+        defer dir.close()?
+        let root = dir.path()
+        let path = std.path.join(root, "session.json")
+        let link = std.path.join(root, "link")
+        let fifo = std.path.join(root, "fifo")
+        std.sys.Fs.create_dir_mode(std.path.join(root, "takes"), 0o700)?
+        std.sys.Fs.symlink(path, link)?
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let _ = std.sys.Process.run(cmd)?
+        mediaio.Storage.write_atomic(path, b"old", 0o600)?
+        mediaio.Storage.write_atomic(path, b"{}", 0o600)?
+        mediaio.Storage.sync_dir(root)?
+        assert (try open_close("bad\0path", .CreateNew)) is .Err(.InvalidArg)
+        assert (try open_close(link, .ReadOnly)) is .Err(.IsSymlink)
+        let followed = mediaio.Storage.open(link, .{ mode: .ReadOnly, no_follow: false })?
+        defer mediaio.Storage.close(move followed)?
+        assert mediaio.Storage.size(followed)? == 2
+        assert (try mediaio.Storage.write_at(mut followed, 0, b"x")) is .Err(.PermissionDenied)
+        assert (try open_close(root, .ReadOnly)) is .Err(.NotRegularFile)
+        assert (try open_close(fifo, .ReadOnly)) is .Err(.NotRegularFile)
+        assert (try mediaio.Storage.write_atomic(link, b"x", 0o600)) is .Err(.IsSymlink)
+        let f = mediaio.Storage.open(path, .{ mode: .ReadOnly })?
+        defer mediaio.Storage.close(move f)?
+        let buf = [0u8; 8]
+        assert mediaio.Storage.read_at(f, 0, mut buf)? == 2 && decode(buf, 2)? == "{}"
+        let items = mediaio.Storage.list_dir(root)?
+        assert items.len() == 4
+        for item in items {
+            assert match item.name {
+                "link" => item.kind == .Symlink, "fifo" => item.kind == .Other,
+                "takes" => item.kind == .Dir, "session.json" => item.kind == .File, _ => false,
+            }
+        }
+        let v = mediaio.Storage.probe_volume("$root/CloudStorage/sub/file")?
+        assert v.is_cloud_synced_hint && v.device_id == std.sys.Fs.stat(root)?.dev
+        assert v.device_id != 0 && v.block_size > 0 && v.total_bytes >= v.avail_bytes && v.avail_bytes > 0
+        if std.os.target() is .MacOs { assert v.fs_kind is .Apfs }
+    }
+}
+
+test "one thousand opens reuse slots without growing the descriptor table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys, Live } {
+        let dir = std.r#test.TempDir.with_prefix("mediaio")?
+        defer dir.close()?
+        let path = std.path.join(dir.path(), "reuse")
+        open_close(path, .CreateNew)?
+        let before = mediaio.Storage.list_dir("/dev/fd")?.len()
+        for _ in 0..1000 { open_close(path, .ReadWrite)? }
+        assert mediaio.Storage.list_dir("/dev/fd")?.len() == before
+    }
+}

@@ -19,8 +19,8 @@ case "$OS" in
   *) BLOOD="${BLOOD:-$BLOOD_DIR/../scripts/b}" ;;
 esac
 
-VALID_NAMES="sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
-DEFAULT_TRACKS="sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
+VALID_NAMES="pkg sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
+DEFAULT_TRACKS="pkg sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
 
 usage() {
   cat <<'EOF'
@@ -36,7 +36,7 @@ Options:
   --check          Run lint/dead-code checks, mcp/gen_openrpc.py --check, and
                    SHA-256 checks on already-staged upstream pkg/ directories.
   --only NAME      Run one track (repeatable). Valid names:
-                   sdk, chat-hud, ctl, flac, log-relay, mcp, plugins,
+                   pkg, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins,
                    deck (plugins/deck), gain-wasm (plugins/gain-wasm),
                    projector, take-qa, verify.
   --with-verify    Fetch blood/verify/pkg/verify if not already staged.
@@ -70,7 +70,7 @@ add_track() {
 
 select_track() {
   case "$1" in
-    sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
+    pkg|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
     deck|plugins/deck) add_track deck ;;
     gain-wasm|plugins/gain-wasm) add_track gain-wasm ;;
     plugins) add_track deck; add_track gain-wasm ;;
@@ -263,6 +263,32 @@ run_simple_bin() {
 run_track() {
   local track="$1" dir stage py
   case "$track" in
+    pkg)
+      echo "==> [pkg]"
+      stage="$SCRATCH/pkg-ws"
+      rm -rf "$stage"
+      cp -R "$BLOOD_DIR/pkg" "$stage"
+      # Drop platform-specific leaf packages that cannot link on this host.
+      if [ "$IS_WIN" -eq 1 ]; then
+        rm -rf "$stage/mediaio/posix" "$stage/ipc/unix" "$stage/reactor/posix"
+      fi
+      if [ "$OS" != "Darwin" ]; then
+        rm -rf "$stage/frame/iosurface" "$stage/compositor/metal" \
+          "$stage/audiograph/coreaudio" "$stage/codec/vt" \
+          "$stage/codec/audiotoolbox" "$stage/capture/sck" \
+          "$stage/capture/avf" "$stage/display/calayer"
+      fi
+      (
+        cd "$stage"
+        "$BLOOD" --all-errors load .
+        "$BLOOD" --all-errors check .
+        if [ "$DO_CHECK" -eq 1 ]; then "$BLOOD" lint .; fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+        fi
+      )
+      note_ran pkg
+      ;;
     sdk)
       echo "==> [sdk]"
       (

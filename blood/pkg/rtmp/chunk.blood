@@ -1,0 +1,313 @@
+namespace rtmp
+
+pub const OUT_CHUNK: u32 = 4096
+priv const TS_EXT: u32 = 0xffffff
+
+@derive(Copy, Eq)
+pub enum Error { Version, Handshake, Chunk, Limit, Control, Amf, Refused, BadName, StreamId, Codec, Timeout, Disconnected, Truncated }
+
+@derive(Copy)
+pub struct Header {
+    pub csid: u32
+    pub stream: u32 = 0
+    pub kind: u8 = 0
+    pub time: u32 = 0
+    pub size: u32 = 0
+    priv delta: u32 = 0
+    priv extended: bool = false
+}
+
+pub struct Message { pub header: Header, pub body: Vec<u8> }
+
+priv struct Channel {
+    last: Header
+    partial: Vec<u8> = Vec.new<u8>()
+    active: bool = false
+}
+
+pub struct ChunkRx {
+    priv channels: Vec<Channel> = Vec.new<Channel>()
+    priv prefix: Vec<u8> = Vec.with_capacity<u8>(18)
+    priv size: u32 = 128
+    priv reserved: u32 = 0
+    priv remaining: u32 = 0
+    priv slot: u64 = 0
+}
+
+pub fn ChunkRx.new() -> ChunkRx { ChunkRx {} }
+
+pub fn Header.new(csid: u32, stream: u32, kind: u8, time: u32, size: u32) -> Header {
+    Header { csid, stream, kind, time, size }
+}
+
+pub fn ChunkRx.incomplete(rx: ChunkRx) -> bool {
+    rx.prefix.len() != 0 || rx.remaining != 0 || rx.reserved != 0
+}
+
+/// For fmt 1/2 supply the delta, for fmt 3 repeat the previous timestamp field.
+pub fn chunk_header(mut out: Vec<u8>, fmt: u8, h: Header) -> bool {
+    if h.csid < 2 || h.csid > 65599 || fmt > 3 || h.size > TS_EXT { return false }
+    let flags = fmt << 6
+    if h.csid < 64 { out.push(flags | h.csid.to_u8()) }
+    else if h.csid < 320 { out.push(flags); out.push((h.csid - 64).to_u8()) }
+    else { out.push(flags | 1); out.push_u16_le((h.csid - 64).to_u16()) }
+    if fmt < 3 { out.push_u24_be(std.num.min(h.time, TS_EXT)) }
+    if fmt < 2 { out.push_u24_be(h.size); out.push(h.kind) }
+    if fmt == 0 { out.push_u32_le(h.stream) }
+    if h.time >= TS_EXT { out.push_u32_be(h.time) }
+    true
+}
+
+/// Small owned messages only. Payload data uses separate header and payload spans.
+priv fn framed(csid: u32, stream: u32, kind: u8, time: u32, body: [u8], chunk: u32) -> Vec<u8> {
+    if chunk == 0 || body.len() > TS_EXT.to_u64() { return Vec.new<u8>() }
+    let h = Header { csid, stream, kind, time, size: body.len().to_u32() }
+    let out = Vec.with_capacity<u8>(body.len() + 18 + 7 * (body.len() / chunk.to_u64()))
+    let r = std.bytes.Reader.new(body)
+    let _ = chunk_header(mut out, 0, h)
+    while !r.is_empty() {
+        let n = std.num.min(r.remaining(), chunk.to_u64())
+        if r.take(n) is .Some(s) { out.push_bytes(s) } else { break }
+        if !r.is_empty() { let _ = chunk_header(mut out, 3, h) }
+    }
+    out
+}
+
+priv fn u24(mut r: std.bytes.Reader) -> Option<u32> {
+    let a = r.u16_be()?
+    .Some((a.to_u32() << 8) | r.u8()?.to_u32())
+}
+
+priv fn find_slot(rx: ChunkRx, csid: u32) -> u64 {
+    let i: u64 = 0
+    for c in rx.channels {
+        if c.last.csid == csid { return i }
+        i += 1
+    }
+    i
+}
+
+@derive(Copy)
+priv struct Parsed { h: Header, slot: u64, continuation: bool = false }
+
+/// A missing value means more header bytes; csid 0 signals an illegal transition.
+priv fn parse_prefix(rx: ChunkRx) -> Option<Parsed> {
+    let r = std.bytes.Reader.new(rx.prefix)
+    let b = r.u8()?
+    let fmt = b >> 6
+    let id = b & 63
+    let csid = if id == 0 { 64 + r.u8()?.to_u32() }
+        else if id == 1 { 64 + r.u16_le()?.to_u32() } else { id.to_u32() }
+    let slot = find_slot(rx, csid)
+    let invalid = Parsed { h: Header { csid: 0 }, slot }
+    let h = Header { csid }
+    let continuation = false
+    if rx.channels.get_view(slot) is .Some(c) {
+        if c.active && fmt != 3 { return .Some(invalid) }
+        h = c.last
+        continuation = c.active
+    } else if fmt != 0 { return .Some(invalid) }
+    let stamp: u32 = 0
+    if fmt < 3 {
+        stamp = u24(mut r)?
+        h.extended = stamp == TS_EXT
+        if fmt < 2 { h.size = u24(mut r)?; h.kind = r.u8()? }
+        if fmt == 0 { h.stream = r.u32_le()? }
+    }
+    if h.extended { stamp = r.u32_be()? }
+    if fmt < 3 { h.delta = stamp }
+    if !continuation {
+        h.time = if fmt == 0 { stamp } else { h.time.wrapping_add(h.delta) }
+    }
+    .Some(Parsed { h, slot, continuation })
+}
+
+priv fn begin_chunk(mut rx: ChunkRx, p: Parsed) fails { Error } {
+    if p.h.csid == 0 { fail .Chunk }
+    if p.h.size > 1048576 { fail .Limit }
+    if p.slot == rx.channels.len() {
+        if p.slot >= 64 { fail .Limit }
+        rx.channels.push(Channel { last: p.h })
+    }
+    if p.slot >= rx.channels.len() { fail .Chunk }
+    if !p.continuation {
+        // Keep room for exactly one four-byte Abort even at the data ceiling.
+        let abort = p.h.csid == 2 && p.h.kind == 2 && p.h.size == 4
+        if !abort && rx.reserved + p.h.size > 2097152 { fail .Limit }
+        rx.reserved += p.h.size
+        rx.channels[p.slot].last = p.h
+        rx.channels[p.slot].active = true
+    }
+    let seen = rx.channels[p.slot].partial.len()
+    if seen > p.h.size.to_u64() { fail .Chunk }
+    rx.slot = p.slot
+    rx.remaining = std.num.min(rx.size, p.h.size - seen.to_u32())
+    rx.prefix.clear()
+}
+
+priv fn apply_control(mut rx: ChunkRx, h: Header, body: [u8]) fails { Error } {
+    if h.kind < 1 || h.kind > 6 { return }
+    if h.csid != 2 || h.stream != 0 { fail .Control }
+    if h.kind == 1 || h.kind == 2 {
+        let r = std.bytes.Reader.new(body)
+        let n = r.u32_be() ?? fail Error.Control
+        if !r.is_empty() { fail .Control }
+        if h.kind == 1 {
+            if n == 0 || n > 65536 { fail .Limit }
+            rx.size = n
+        } else {
+            if n < 2 || n > 65599 { fail .Control }
+            let i = find_slot(rx, n)
+            if i < rx.channels.len() && rx.channels[i].active {
+                rx.reserved = rx.reserved.saturating_sub(rx.channels[i].last.size)
+                rx.channels[i].active = false
+                rx.channels[i].partial = Vec.new<u8>()
+            }
+        }
+    }
+}
+
+/// Drains input until a complete message or exhaustion. Discard this decoder on error.
+pub fn ChunkRx.next(mut rx: ChunkRx, mut input: std.bytes.Reader) -> Option<Message> fails { Error } {
+    while !input.is_empty() {
+        if rx.remaining == 0 {
+            if rx.prefix.len() >= 18 { fail .Chunk }
+            rx.prefix.push(input.u8() ?? fail Error.Chunk)
+            if parse_prefix(rx) is .Some(p) { begin_chunk(mut rx, p)? } else { continue }
+        }
+        let i = rx.slot
+        if i >= rx.channels.len() { fail .Chunk }
+        let n = std.num.min(rx.remaining.to_u64(), input.remaining())
+        if n > 0 {
+            let part = input.take(n) ?? fail Error.Chunk
+            rx.channels[i].partial.push_bytes(part)
+            rx.remaining -= n.to_u32()
+        }
+        let h = rx.channels[i].last
+        if rx.remaining == 0 && rx.channels[i].partial.len() == h.size.to_u64() {
+            rx.channels[i].active = false
+            rx.reserved = rx.reserved.saturating_sub(h.size)
+            let body = std.mem.replace(mut rx.channels[i].partial, Vec.new<u8>())
+            apply_control(mut rx, h, body)?
+            return .Some(Message { header: h, body })
+        }
+    }
+    .None
+}
+
+test "interleaved fragmented channels, all formats, extended deltas and wrap" {
+    let wire = framed(2,0,1,0,[0,0,0,2],128)
+    let v = Header { csid: 65599, stream: 44, kind: 9, size: 4, time: 0xfffffff0 }
+    assert chunk_header(mut wire, 0, v)
+    wire.push_bytes([1,2])
+    wire.push_bytes(framed(64,44,8,3,[9,8,7],2))
+    assert chunk_header(mut wire, 3, v)
+    wire.push_bytes([3,4])
+    let d = Header { csid: 65599, time: 17, size: 1, kind: 9 }
+    assert chunk_header(mut wire, 1, d)
+    wire.push(5)
+    let ext = Header { csid: 65599, time: 0xffffff }
+    assert chunk_header(mut wire, 2, ext)
+    wire.push(6)
+    assert chunk_header(mut wire, 3, ext)
+    wire.push(7)
+    let rx = ChunkRx {}
+    let count: u64 = 0
+    for octet in wire {
+        let one: [u8; 1] = [octet]
+        let r = std.bytes.Reader.new(one)
+        if rx.next(mut r)? is .Some(m) {
+            count += 1
+            if count == 2 { assert m.header.csid == 64 && m.body.len() == 3 }
+            if count == 3 { assert m.header.time == 0xfffffff0 && m.body == [1,2,3,4] }
+            if count == 4 { assert m.header.time == 1 }
+            if count == 5 { assert m.header.time == 0x1000000 }
+            if count == 6 { assert m.header.time == 0x1ffffff }
+        }
+    }
+    assert count == 6 && !rx.incomplete()
+}
+
+priv fn valid_chunks(raw: [u8]) -> bool {
+    let r = std.bytes.Reader.new(raw)
+    let rx = ChunkRx {}
+    while !r.is_empty() {
+        let before = r.pos()
+        let _ = rx.next(mut r) ?? return false
+        if r.pos() <= before { return false }
+    }
+    !rx.incomplete()
+}
+
+test "reject oversized, truncated, overlapping and over-budget messages; abort frees reservation" {
+    assert !valid_chunks(framed(2,0,1,0,[0,1,0,1],128))
+    assert !valid_chunks(framed(2,0,1,0,[0,0,0,0],128))
+    assert !valid_chunks([3,0,0,0,255,255,255,20,0,0,0,0])
+    assert !valid_chunks([0xc3])
+    let data = framed(2,0,1,0,[0,0,0,1],128)
+    let a = Header { csid: 3, kind: 20, size: 1048576 }
+    let _ = chunk_header(mut data, 0, a)
+    data.push(0)
+    let _ = chunk_header(mut data, 0, Header { csid: 4, kind: 20, size: 1048576 })
+    data.push(0)
+    assert !valid_chunks(data)
+    let extra = data.clone()
+    extra.push_bytes(framed(5,0,20,0,[1],1))
+    assert !valid_chunks(extra)
+    data.push_bytes(framed(2,0,2,0,[0,0,0,3],1))
+    data.push_bytes(framed(2,0,2,0,[0,0,0,4],1))
+    assert valid_chunks(data)
+    let many = Vec.new<u8>()
+    for i in 3..68u32 { many.push_bytes(framed(i,0,20,0,[1],128)) }
+    assert !valid_chunks(many)
+}
+
+test "inbound fuzz" (seed: u64, mut t: std.Tape) {
+    let raw = Vec.new<u8>()
+    let n = t.pick(96)
+    for _ in 0..n { raw.push(t.pick(256).to_u8()) }
+    let _ = valid_chunks(raw)
+    assert valid_chunks(framed(3,0,20,seed.to_u32(),raw,128))
+    let baseline = cmd("_result",1,true)
+    baseline.push(3)
+    text_field(mut baseline,"code","NetConnection.Connect.Success")
+    object_end(mut baseline)
+    let i = t.pick(baseline.len())
+    baseline.set(i,t.pick(256).to_u8())?
+    if decode_amf0(baseline) is .Some(args) { let _ = interpret(args) }
+    let wire = framed(3,0,20,seed.to_u32(),baseline,128)
+    let j = t.pick(wire.len())
+    wire.set(j,t.pick(256).to_u8())?
+    let _ = valid_chunks(wire)
+    if decode_amf0(raw) is .Some(nodes) {
+        if encode_amf0(nodes) is .Some(roundtrip) { assert decode_amf0(roundtrip) is .Some(_) }
+        else { assert false }
+    }
+}
+
+test "message reservations and CSID limits reject at header time without body bytes" {
+    let wire = Vec.new<u8>()
+    let block = Vec.zeroed_u8(128)
+    for id in 3..6u32 {
+        assert chunk_header(mut wire,0,Header.new(id,0,20,0,1048576))
+        if id != 5 { wire.push_bytes(block) }
+    }
+    let rx = ChunkRx.new()
+    let r = std.bytes.Reader.new(wire)
+    assert (try rx.next(mut r)) is .Err(.Limit)
+    assert rx.reserved == 2097152
+    let overlap = Vec.new<u8>()
+    for _ in 0..2u64 {
+        assert chunk_header(mut overlap,0,Header.new(7,0,20,0,500))
+        overlap.push_bytes(block)
+    }
+    let r2 = std.bytes.Reader.new(overlap)
+    let rx2 = ChunkRx.new()
+    assert (try rx2.next(mut r2)) is .Err(.Chunk)
+    let many = Vec.new<u8>()
+    for i in 3..68u32 { many.push_bytes(framed(i,0,20,0,[],128)) }
+    let r3 = std.bytes.Reader.new(many)
+    let rx3 = ChunkRx.new()
+    for _ in 0..64u64 { assert rx3.next(mut r3)? is .Some(_) }
+    assert (try rx3.next(mut r3)) is .Err(.Limit)
+}

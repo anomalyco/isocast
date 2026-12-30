@@ -1,0 +1,138 @@
+namespace isocast.advisor
+
+priv fn folder(storage: Storage, kbps: u64, minutes: u64) -> FixOption {
+    let time = std.num.max(minutes, storage.planned_minutes)
+    let write = scale(kbps, 10, 7).saturating_add(if kbps % 7 == 0 { 0 } else { 1 })
+    option("Choose a local recording disk", "Applies to the next recording.",
+        .ChangeRecordingFolder { min_free_bytes: kbps.saturating_mul(7500).saturating_mul(time), min_write_kbps: write })
+}
+
+priv fn storage_rules(mut r: Report, s: Storage, opts: Options, kbps: u64, complete: bool) {
+    let fat_limit = 4294967295u64
+    if s.fat32 && (s.rollover_bytes == 0 || s.rollover_bytes > fat_limit) {
+        advise(mut r, "storage.fat32_limit", "storage", .Critical, .Storage, "File can exceed FAT32",
+            "FAT32 stops at $fat_limit bytes per file.",
+            option("Roll over every 3 GiB", "Creates multiple parts.", .SetAutoRollover { bytes: 3221225472 }))
+    } else if s.rollover_bytes == 0 && s.planned_minutes > 0 && s.planned_minutes >= opts.long_take_minutes {
+        advise(mut r, "storage.no_rollover_long_take", "storage", .Suggestion, .Storage, "Long recording in one part",
+            "A ${s.planned_minutes}-minute take has no automatic rollover.",
+            option("Roll over every 16 GiB", "Creates multiple parts.", .SetAutoRollover { bytes: 17179869184 }))
+    }
+    if !(s.path is .Local) {
+        advise(mut r, "storage.network_or_cloud_sync", "storage", .Warning, .Storage, "Recording path can stall",
+            "Network or sync activity competes with $kbps kbps of recording writes.", folder(s, kbps, opts.comfortable_minutes))
+    }
+    if kbps == 0 { return }
+    if complete && s.free_bytes is .Some(bytes) {
+        // kb/s × 1000 × 60 / 8. Divide in two steps to avoid overflowing the denominator.
+        let minutes = bytes / 7500 / kbps
+        if minutes < std.num.max(opts.comfortable_minutes, s.planned_minutes) {
+            let edit = folder(s, kbps, opts.comfortable_minutes)
+            edit.impact.est_minutes_remaining = .Some(minutes)
+            let urgent = minutes < 5 || minutes < s.planned_minutes
+            advise(mut r, "storage.low_space", "storage", if urgent { .Critical } else { .Warning }, .Storage,
+                "Recording space is low", "$bytes bytes at $kbps kbps leave $minutes full minutes across all files.", move edit)
+        }
+    }
+    let safe = scale(s.write_kbps, 7, 10)
+    if s.write_kbps > 0 && kbps > safe {
+        let edit = folder(s, kbps, opts.comfortable_minutes)
+        edit.impact = rate_change(kbps, safe, true)
+        advise(mut r, "storage.bandwidth_exceeded", "storage", if kbps > s.write_kbps { .Critical } else { .Warning },
+            .Storage, "Recording exceeds safe write speed",
+            "Files need $kbps kbps. 70% of sustained ${s.write_kbps} kbps is $safe kbps.", move edit)
+    }
+}
+
+priv fn network_rules(mut r: Report, n: Network, kbps: u64, live: bool) {
+    let safe = scale(n.upload_kbps, 4, 5)
+    if n.upload_kbps > 0 && kbps > safe {
+        let edit = option("Limit streams to $safe kbps total", "Splits available video bandwidth proportionally.",
+            .SetUploadBudget { total_kbps: safe })
+        edit.impact = rate_change(kbps, safe, false)
+        advise(mut r, "net.upload_headroom", "network", if kbps > n.upload_kbps { .Critical } else { .Warning },
+            .Network, "Streams exceed upload headroom",
+            "$kbps kbps total exceeds 80% of ${n.upload_kbps} kbps measured upload ($safe kbps).", move edit)
+    }
+    let unstable = n.jitter_ms >= 20 || n.loss_permille > 0
+    if n.wifi && (unstable || live) {
+        advise(mut r, "net.wifi_instability", "network", if unstable { .Warning } else { .Suggestion },
+            .Network, "Wireless delivery can vary",
+            "Wi-Fi jitter is ${n.jitter_ms} ms with ${tenths(n.loss_permille.to_u64())}% loss at $kbps kbps.",
+            option("Prefer Ethernet", "Requires a wired connection.", .PreferWired))
+    }
+    if n.loss_permille > 5 || (n.baseline_ms > 0 && n.rtt_ms > n.baseline_ms.saturating_mul(3)) {
+        let actions: Vec<FixOption> = []
+        if n.wifi { actions.push(option("Prefer Ethernet", "Requires a wired connection.", .PreferWired)) }
+        finding(mut r, "net.packet_loss_or_bufferbloat", "network", .Warning, .Network, "Packets are lost or delayed",
+            "${tenths(n.loss_permille.to_u64())}% loss. Round trip: ${n.rtt_ms} ms against ${n.baseline_ms} ms baseline.",
+            Impact {}, move actions)
+    }
+}
+
+test "disk minutes and 70 percent write threshold include every ISO and audio track" {
+    let s = Snapshot { outputs: [
+        Output { id: "program", canvas_id: "c", kind: .Recording, video: Video { kbps: 5900 }, audio_kbps: 100 },
+        Output { id: "iso", canvas_id: "c", kind: .Iso, video: Video { kbps: 900 }, audio_kbps: 100 }],
+        storage: Storage { write_kbps: 10000, free_bytes: .Some(3150000000) } }
+    let safe = analyze(s, Options {})
+    assert !has(safe, "storage.low_space") && !has(safe, "storage.bandwidth_exceeded")
+    s.storage.free_bytes = .Some(3149999999)
+    s.storage.write_kbps = 9999
+    let r = analyze(s, Options {})
+    assert has(r, "storage.low_space") && has(r, "storage.bandwidth_exceeded")
+    for f in r.findings {
+        if f.id == "storage.low_space" { assert f.impact.est_minutes_remaining == .Some(59) }
+        if f.id == "storage.bandwidth_exceeded" { assert f.impact.bitrate_kbps_delta == -1 }
+    }
+}
+
+test "FAT32 requires a sub-4-GiB part; long takes and synced paths" {
+    let s = studio_setup()
+    s.storage = Storage { fat32: true, rollover_bytes: 4294967296, path: .Synced }
+    assert converges(s, "storage.fat32_limit")
+    assert has(analyze(s, Options {}), "storage.network_or_cloud_sync")
+    s.storage = Storage { planned_minutes: 120, path: .Network }
+    assert converges(s, "storage.no_rollover_long_take")
+    assert has(analyze(s, Options {}), "storage.network_or_cloud_sync")
+}
+
+test "multistream upload counts packets twice even with shared video; 80 percent is inclusive" {
+    let s = Snapshot { network: Network { upload_kbps: 15500 } }
+    for id in ["a", "b"] {
+        s.outputs.push(Output { id: id.clone(), canvas_id: "mix", kind: .Stream, audio_kbps: 200 })
+    }
+    assert analyze(s, Options {}).findings.is_empty()
+    s.network.upload_kbps = 15499
+    let r = analyze(s, Options {})
+    assert r.findings[0].severity is .Warning && r.findings[0].impact.bitrate_kbps_delta == -1
+    assert converges(s, "net.upload_headroom")
+    s.network.upload_kbps = 12399
+    assert analyze(s, Options {}).findings[0].severity is .Critical
+}
+
+test "Wi-Fi, loss and RTT boundaries" {
+    let s = studio_setup()
+    s.network = Network { wifi: true, baseline_ms: 10, rtt_ms: 30 }
+    let r = analyze(s, Options {})
+    assert r.findings[0].severity is .Suggestion && has(r, "net.wifi_instability")
+    s.network.loss_permille = 5
+    let mild = analyze(s, Options {})
+    assert mild.findings[0].severity is .Warning && !has(mild, "net.packet_loss_or_bufferbloat")
+    s.network.loss_permille = 6
+    assert has(analyze(s, Options {}), "net.packet_loss_or_bufferbloat")
+    s.network.loss_permille = 0
+    s.network.rtt_ms = 31
+    assert has(analyze(s, Options {}), "net.packet_loss_or_bufferbloat")
+}
+
+test "an unknown quality bitrate never promises time based on audio alone" {
+    let s = studio_setup()
+    s.outputs[0].video.kbps = 0
+    s.storage.free_bytes = .Some(100000000)
+    assert !has(analyze(s, Options {}), "storage.low_space")
+    s.outputs[0].video.kbps = 50000
+    assert has(analyze(s, Options {}), "storage.low_space")
+    let impact = rate_change(30000, 10000, true)
+    assert impact.bitrate_kbps_delta == -20000 && impact.disk_mb_per_min_delta == -150
+}

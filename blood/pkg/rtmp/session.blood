@@ -1,0 +1,682 @@
+namespace rtmp
+
+@derive(Copy, Eq)
+pub enum State { Offline, Hello, Echo, Connecting, Creating, AwaitingStart, Live, Closing }
+
+@derive(Copy)
+pub struct Options {
+    pub limits: Limits = Limits {}
+    pub bps: u64 = 6500000
+    pub burst_bytes: u64 = 16250
+}
+
+/// One reactor-owned publisher per destination. Drain events on this same
+/// thread, and retain each accepted packet until its ReleasePacket event.
+pub struct Publisher {
+    priv endpoint: Endpoint
+    priv media: Config
+    priv key: Vec<u8> = Vec.new<u8>()
+    priv state: State = .Offline
+    priv now: u64 = 0
+    priv expires: u64 = 0
+    priv last_write: u64 = 0
+    priv handshake: Vec<u8> = Vec.new<u8>()
+    priv rx: ChunkRx = ChunkRx {}
+    priv received: u64 = 0
+    priv ack_sent: u64 = 0
+    priv window: u32 = 0
+    priv peer: u32 = 2500000
+    priv window_sent: bool = false
+    priv stream: u32 = 0
+    priv caps: Caps = Caps {}
+    priv tx: Tx = Tx {}
+    priv q: Queue
+    priv pacer: Pacer
+    priv governor: Governor
+}
+
+pub fn Publisher.new(move endpoint: Endpoint, move media: Config, options: Options) -> Option<Publisher> {
+    let limits = options.limits
+    let bps = options.bps
+    let burst_bytes = options.burst_bytes
+    if !media.is_valid() || bps == 0 || burst_bytes == 0 || limits.packets == 0 || limits.bytes == 0 { return .None }
+    if endpoint.app.len() > 4096 || endpoint.tc_url.len() > 4096 { return .None }
+    let pacer = Pacer.new(bps,burst_bytes,0)
+    let governor = Governor { target: pacer.rate, ceiling: pacer.rate }
+    .Some(Publisher { endpoint, media, pacer, governor, q: Queue { limits } })
+}
+
+pub fn Publisher.state(p: Publisher) -> State { p.state }
+pub fn Publisher.next_event(mut p: Publisher) -> Option<Event> { p.q.events.pop_front() }
+pub fn Publisher.stats(p: Publisher) -> Stats { p.governor.stats }
+pub fn Publisher.drops(p: Publisher) -> view Drops from { p } { p.q.drops }
+pub fn Publisher.set_rtt_us(mut p: Publisher, rtt: u64) { p.governor.stats.rtt_us = rtt }
+
+/// Start a fresh transport after draining the previous generation's events.
+/// Inject exactly 1528 random bytes. The caller retains and wipes its own key.
+pub fn Publisher.start(mut p: Publisher, now_us: u64, random: [u8], key: [u8]) -> bool {
+    if p.state != .Offline || !p.q.events.is_empty() || random.len() != 1528 || key.len() == 0 || key.len() > 4096 { return false }
+    if (try std.bytes.validate_utf8(key)) is .Err(_) { return false }
+    p.key.push_bytes(key)
+    p.now = now_us
+    p.last_write = now_us
+    p.expires = now_us.saturating_add(10000000)
+    p.pacer = Pacer.new(p.pacer.rate,p.pacer.cap / BYTE_COST,now_us)
+    p.governor = Governor { target: p.pacer.rate, ceiling: p.pacer.rate, sample_at: now_us }
+    p.rx = ChunkRx {}
+    p.received = 0
+    p.ack_sent = 0
+    p.window = 0
+    p.peer = 2500000
+    p.window_sent = false
+    p.stream = 0
+    p.caps = Caps {}
+    p.q.requested = false
+    p.state = .Hello
+    let hello = Vec.with_capacity<u8>(1537)
+    hello.push(3)
+    hello.push_u32_be((now_us / 1000).to_u32())
+    hello.push_u32_be(0)
+    hello.push_bytes(random)
+    p.tx.controls.push_back(move hello)
+    true
+}
+
+priv fn stop(mut p: Publisher, fault: Option<Error>) {
+    if p.state == .Offline { return }
+    p.state = .Offline
+    zeroize(mut p.key)
+    zeroize(mut p.handshake)
+    reset_tx(mut p.tx,mut p.q)
+    p.rx = ChunkRx {}
+    if fault is .Some(e) { p.q.events.push_back(.Error(e)) }
+    p.q.events.push_back(.Closed)
+}
+
+pub fn Publisher.on_eof(mut p: Publisher) {
+    if p.state == .Closing { stop(mut p,.None) }
+    else if p.state == .Hello || p.state == .Echo || p.rx.incomplete() { stop(mut p,.Some(.Truncated)) }
+    else { stop(mut p,.Some(.Disconnected)) }
+}
+
+priv fn handshake(mut p: Publisher, mut r: std.bytes.Reader) fails { Error } {
+    if p.state == .Hello && p.handshake.is_empty() {
+        if (r.peek_u8() ?? 0) != 3 { fail .Version }
+    }
+    let goal: u64 = if p.state == .Hello { 1537 } else { 1536 }
+    let n = std.num.min(goal - p.handshake.len(),r.remaining())
+    let part = r.take(n) ?? fail Error.Handshake
+    p.handshake.push_bytes(part)
+    if p.handshake.len() != goal { return }
+    if p.state == .Hello {
+        let c2 = Vec.with_capacity<u8>(1536)
+        c2.push_bytes(p.handshake.view_range(1,1537))
+        p.tx.controls.push_back(move c2)
+        p.state = .Echo
+    } else {
+        // Tolerate ingest servers which do not echo C1 verbatim.
+        p.state = .Connecting
+        p.tx.controls.push_back(control(1,OUT_CHUNK))
+        send_command(mut p.tx,0,connect_body(p.endpoint,p.media))
+    }
+    zeroize(mut p.handshake)
+}
+
+priv fn command_reply(mut p: Publisher, raw: [u8]) fails { Error } {
+    let nodes = decode_amf0(raw) ?? fail Error.Amf
+    match interpret(nodes) {
+        .Connected(c) => {
+            if p.state != .Connecting { return }
+            p.q.events.push_back(.Connected)
+            p.q.events.push_back(.Negotiated(c))
+            p.caps = c
+            if !c.accepts(p.media) { fail .Codec }
+            key_command(mut p.tx,"releaseStream",2,0,p.key)
+            key_command(mut p.tx,"FCPublish",3,0,p.key)
+            send_command(mut p.tx,0,cmd("createStream",4,true))
+            p.state = .Creating
+        },
+        .Created(id) => {
+            if p.state != .Creating { return }
+            p.stream = id
+            key_command(mut p.tx,"publish",0,id,p.key)
+            p.state = .AwaitingStart
+        },
+        .Started => {
+            if p.state != .AwaitingStart { return }
+            p.state = .Live
+            p.last_write = p.now
+            p.q.events.push_back(.Publishing)
+            announce(mut p.tx,p.stream,p.media)
+            gate(mut p.q)
+        },
+        .Rejected(e) => fail e,
+        .Ignore => {},
+    }
+}
+
+priv fn process(mut p: Publisher, msg: Message) fails { Error } {
+    let r = std.bytes.Reader.new(msg.body)
+    match msg.header.kind {
+        3 => {
+            let n = r.u32_be() ?? fail Error.Control
+            if !r.is_empty() { fail .Control }
+            note_ack(mut p.governor,n)
+            p.q.events.push_back(.Ack(n))
+        },
+        4 => {
+            let event = r.u16_be() ?? fail Error.Control
+            if event == 6 {
+                let n = r.u32_be() ?? fail Error.Control
+                if !r.is_empty() { fail .Control }
+                let pong = Vec.new<u8>()
+                pong.push_u16_be(7)
+                pong.push_u32_be(n)
+                p.tx.controls.push_back(framed(2,0,4,0,pong,OUT_CHUNK))
+            }
+        },
+        5 => {
+            p.window = r.u32_be() ?? fail Error.Control
+            if !r.is_empty() { fail .Control }
+        },
+        6 => {
+            let bytes = r.u32_be() ?? fail Error.Control
+            let limit = r.u8() ?? fail Error.Control
+            if !r.is_empty() || limit > 2 { fail .Control }
+            p.peer = bytes
+            p.q.events.push_back(.PeerBandwidth { bytes, limit })
+            if !p.window_sent {
+                p.tx.controls.push_back(control(5,2500000))
+                p.window_sent = true
+            }
+        },
+        20 => command_reply(mut p,msg.body)?,
+        17 => {
+            if (r.u8() ?? 1) != 0 { fail .Amf }
+            let body = r.take(r.remaining()) ?? fail Error.Amf
+            command_reply(mut p,body)?
+        },
+        _ => {},
+    }
+}
+
+priv fn receive(mut p: Publisher, bytes: [u8]) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    while !r.is_empty() {
+        if p.tx.controls.len() >= 128 || p.q.events.len() >= 4096 { fail .Limit }
+        if p.state == .Hello || p.state == .Echo { handshake(mut p,mut r)?; continue }
+        let before = r.pos()
+        let msg = p.rx.next(mut r)?
+        p.received = p.received.saturating_add(r.pos() - before)
+        if msg is .Some(m) { process(mut p,m)? }
+        if p.window != 0 && p.received - p.ack_sent >= p.window.to_u64() {
+            p.ack_sent = p.received
+            p.tx.controls.push_back(control(3,p.received.to_u32()))
+        }
+    }
+}
+
+/// Feed plaintext from TCP, a TLS memory BIO or a simulated transport.
+/// False means stop using this transport; drain Error/Closed and releases.
+pub fn Publisher.on_recv(mut p: Publisher, bytes: [u8]) -> bool {
+    if p.state == .Offline { return false }
+    if p.state == .Closing { return true }
+    if !busy(p) { p.last_write = p.now }
+    if (try receive(mut p,bytes)) is .Err(e) { stop(mut p,.Some(e)); return false }
+    true
+}
+
+priv fn busy(p: Publisher) -> bool {
+    p.tx.active is .Some(_) || !p.tx.head.is_empty() || !p.tx.controls.is_empty() || !p.q.items.is_empty()
+}
+
+priv fn submit(mut p: Publisher, packet: Packet, kind: Kind) -> bool {
+    if p.q.events.len() >= 4096 { return false }
+    let x = Item { packet, kind, arrival: p.now }
+    if p.state != .Live { discard(mut p.q,x,.Offline); return true }
+    if packet.epoch > p.q.epoch { p.set_min_epoch(packet.epoch) }
+    if kind is .Audio(id) {
+        if id != 0 && track_prefix(p.media,id) is .None { discard(mut p.q,x,.Invalid); return true }
+    }
+    if !busy(p) { p.last_write = p.now }
+    enqueue(mut p.q,x)
+    true
+}
+
+/// Submit in decode order. True transfers one lease, including for dropped
+/// packets. False means event backpressure: caller retains the lease and retries.
+pub fn Publisher.enqueue_video(mut p: Publisher, packet: Packet, picture: Picture) -> bool {
+    submit(mut p,packet,.Video(picture))
+}
+
+pub fn Publisher.enqueue_audio(mut p: Publisher, packet: Packet, track: u8) -> bool {
+    submit(mut p,packet,.Audio(track))
+}
+
+/// Monotonic generation barrier. Finish only an already-started chunk, then
+/// Abort any remaining message and wait for a new closed random access point.
+/// Enqueueing a higher epoch applies the same barrier before admission.
+pub fn Publisher.set_min_epoch(mut p: Publisher, epoch: u64) {
+    if epoch <= p.q.epoch { return }
+    p.q.epoch = epoch
+    p.q.requested = false
+    cancel_media(mut p.tx,mut p.q,.Stale)
+    if p.state == .Live { gate(mut p.q) }
+}
+
+pub fn Publisher.reconfigure(mut p: Publisher, move media: Config) -> bool {
+    if !media.is_valid() || !p.caps.accepts(media) || p.state != .Live || !p.tx.controls.is_empty() { return false }
+    if !busy(p) { p.last_write = p.now }
+    cancel_media(mut p.tx,mut p.q,.Changed)
+    p.media = move media
+    p.q.requested = false
+    announce(mut p.tx,p.stream,p.media)
+    gate(mut p.q)
+    true
+}
+
+/// Drain until None or socket backpressure. After a short write, commit only
+/// the accepted byte count. Never retain a view across a purge/close transition.
+pub fn Publisher.out_slice(mut p: Publisher) -> Option<OutSlice> from { p } {
+    if !prepare(mut p.tx,mut p.q,p.media,p.stream) { return .None }
+    peek(mut p.tx,p.pacer)
+}
+
+pub fn Publisher.advance(mut p: Publisher, n: u64) -> bool {
+    if !commit(mut p.tx,mut p.q,mut p.pacer,n) { return false }
+    p.governor.stats.sent = p.governor.stats.sent.saturating_add(n)
+    p.governor.stats.unacked = p.governor.stats.sent.saturating_sub(p.governor.stats.acked)
+    p.last_write = p.now
+    if p.state == .Closing && !busy(p) { stop(mut p,.None) }
+    true
+}
+
+/// Timer deadlines only. A ready slice waits for writability, never a spin timer.
+pub fn Publisher.next_deadline_us(p: Publisher) -> Option<u64> {
+    if p.state == .Offline { return .None }
+    if p.state != .Live && p.state != .Closing { return .Some(p.expires) }
+    if !busy(p) { return .None }
+    let due = if p.state == .Closing { p.expires }
+        else { std.num.min(p.last_write.saturating_add(10000000),p.governor.sample_at.saturating_add(100000)) }
+    if p.tx.media && p.tx.offered == 0 {
+        let wake = p.pacer.deadline(pending(p.tx))
+        if wake > p.now { due = std.num.min(due,wake) }
+    }
+    .Some(due)
+}
+
+pub fn Publisher.on_tick(mut p: Publisher, now_us: u64) {
+    if now_us < p.now || p.state == .Offline { return }
+    p.now = now_us
+    p.pacer.tick(now_us)
+    if p.state != .Live {
+        if now_us >= p.expires { stop(mut p,.Some(.Timeout)) }
+        return
+    }
+    if busy(p) && now_us.saturating_sub(p.last_write) >= 10000000 { stop(mut p,.Some(.Timeout)); return }
+    let backlog = age(p.q,now_us)
+    if p.tx.active is .Some(x) { backlog = std.num.max(backlog,now_us.saturating_sub(x.arrival)) }
+    if sample(mut p.governor,now_us,backlog,p.peer) is .Some(bps) {
+        if p.q.events.len() < 4096 { p.q.events.push_back(.BitrateHint(bps)) }
+    }
+    shed(mut p.q,now_us)
+}
+
+pub fn Publisher.close(mut p: Publisher) {
+    if p.state == .Closing { return }
+    if p.state != .Live { stop(mut p,.None); return }
+    cancel_media(mut p.tx,mut p.q,.Closed)
+    let eos = video_tag(p.media.video,.End,true,0)
+    p.tx.controls.push_back(framed(6,p.stream,9,p.tx.timeline.last_ms.to_u32(),eos,OUT_CHUNK))
+    key_command(mut p.tx,"FCUnpublish",5,0,p.key)
+    zeroize(mut p.key)
+    let body = cmd("deleteStream",6,true)
+    amf_number(mut body,p.stream.to_f64())
+    send_command(mut p.tx,0,move body)
+    p.state = .Closing
+    p.expires = p.now.saturating_add(500000)
+}
+
+priv fn mock_config(codec: Video) -> Config {
+    Config { video: codec, video_config: [1,2,3], width: 1280, height: 720, fps: 30.0, kbps: 6000,
+        main: Track { codec: .Opus, config: b"OpusHead" }, extra: [Track { id: 1, config: [0x11,0x90] }] }
+}
+
+priv fn mock_publisher() -> Option<Publisher> {
+    let url = parse_url("rtmp://127.0.0.1/live?sig=public")?
+    Publisher.new(move url,mock_config(.Hevc),Options {})
+}
+
+priv fn feed_singles(mut p: Publisher, bytes: [u8]) -> bool {
+    for octet in bytes { if !p.on_recv([octet]) { return false } }
+    true
+}
+
+/// Simulate a writer that can accept exactly one byte, including inside a
+/// continuation header, a FLV prefix, and an external packet span.
+priv fn drain_singles(mut p: Publisher, source: [u8]) -> Option<Vec<u8>> {
+    let out = Vec.new<u8>()
+    let scratch = Vec.new<u8>()
+    while p.out_slice() is .Some(slice) {
+        scratch.clear()
+        if slice.copy_into(source,mut scratch) == 0 { return .None }
+        let r = std.bytes.Reader.new(scratch)
+        out.push(r.u8()?)
+        if !p.advance(1) { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn mock_status(code: str) -> Vec<u8> {
+    let body = cmd("onStatus",0,true)
+    body.push(3)
+    text_field(mut body,"code",code)
+    text_field(mut body,"description","server echoed private-publish-name")
+    object_end(mut body)
+    framed(4,7,20,0,body,128)
+}
+
+priv fn command_name(body: [u8]) -> Option<str> {
+    let nodes = decode_amf0(body)?
+    let name = at_id(nodes,1)?
+    .Some(name.text.clone())
+}
+
+priv fn mock_connect(mut p: Publisher) -> Option<()> {
+    let random = Vec.new<u8>()
+    random.resize_u8(1528,0x5a)
+    if !p.start(0,random,"private-publish-name") { return .None }
+    let c1 = drain_singles(mut p,[])?
+    if c1.len() != 1537 || c1.view_range(9,1537) != random.view_of() { return .None }
+    let s1 = Vec.new<u8>()
+    s1.push(3)
+    s1.resize_u8(1537,0x33)
+    if !feed_singles(mut p,s1) { return .None }
+    let c2 = drain_singles(mut p,[])?
+    if c2.view_of() != s1.view_range(1,1537) || !feed_singles(mut p,c1.view_range(1,1537)) { return .None }
+    let wire = drain_singles(mut p,[])?
+    let server = ChunkRx {}
+    let r = std.bytes.Reader.new(wire)
+    let size = (server.next(mut r) ?? return .None)?
+    if size.header.kind != 1 || server.size != 4096 { return .None }
+    let connect = (server.next(mut r) ?? return .None)?
+    let args = decode_amf0(connect.body)?
+    if command_name(connect.body)? != "connect" || !r.is_empty() { return .None }
+    if at_id(args,member(args,3,"tcUrl",0))?.text != "rtmp://127.0.0.1/live?sig=public" { return .None }
+    if as_uint(args,member(args,3,"capsEx",0))? != 2 || member(args,3,"fourCcList",0) == 0 { return .None }
+    let audio = member(args,3,"audioFourCcInfoMap",0)
+    if as_uint(args,member(args,audio,"mp4a",0))? != 2 { return .None }
+    let result = cmd("_result",1,true)
+    result.push(3)
+    text_field(mut result,"code","NetConnection.Connect.Success")
+    object_end(mut result)
+    if !feed_singles(mut p,framed(3,0,20,0,result,128)) { return .None }
+    let commands = drain_singles(mut p,[])?
+    let cr = std.bytes.Reader.new(commands)
+    for name in ["releaseStream","FCPublish","createStream"] {
+        let m = (server.next(mut cr) ?? return .None)?
+        if command_name(m.body)? != name { return .None }
+    }
+    if !cr.is_empty() { return .None }
+    // An FMLE-compatible server may omit both optional replies.
+    let created = cmd("_result",4,true)
+    amf_number(mut created,7.0)
+    if !feed_singles(mut p,framed(3,0,20,0,created,128)) { return .None }
+    let publish = drain_singles(mut p,[])?
+    let pr = std.bytes.Reader.new(publish)
+    let m = (server.next(mut pr) ?? return .None)?
+    let args2 = decode_amf0(m.body)?
+    if m.header.stream != 7 || command_name(m.body)? != "publish" || at_id(args2,5)?.text != "live" { return .None }
+    .Some(())
+}
+
+priv fn check_headers(mut p: Publisher, cc: str) -> bool {
+    let wire = drain_singles(mut p,[]) ?? return false
+    let r = std.bytes.Reader.new(wire)
+    let rx = ChunkRx { size: 4096 }
+    for i in 0..4u64 {
+        let next = rx.next(mut r) ?? return false
+        let m = next ?? return false
+        if m.header.stream != 7 { return false }
+        if i == 0 {
+            if m.header.kind != 18 || (command_name(m.body) ?? "") != "@setDataFrame" { return false }
+            let args = decode_amf0(m.body) ?? return false
+            if member(args,3,"audioTrackIdInfoMap",0) == 0 { return false }
+        }
+        if i == 1 {
+            let expected: Vec<u8> = [0x90]
+            expected.push_str(cc)
+            expected.push_bytes([1,2,3])
+            if m.body != expected { return false }
+        }
+        if i == 2 && m.body != b"\x90OpusOpusHead" { return false }
+        if i == 3 && m.body != [0x95,0,'m','p','4','a',1,0x11,0x90] { return false }
+    }
+    r.is_empty()
+}
+
+priv fn mock_packet(id: u64, len: u64, time: i64, epoch: u64) -> Packet {
+    Packet { packet_id: id, len, dts_us: time, pts_us: time, epoch }
+}
+
+test "one-byte publisher loopback: handshake, control, messages, epoch abort, reconfigure and reconnect" {
+    let assert .Some(p) = mock_publisher()
+    assert mock_connect(mut p) is .Some(_)
+    assert feed_singles(mut p,mock_status("NetStream.Publish.Start"))
+    assert p.next_event() is .Some(.Connected)
+    assert p.next_event() is .Some(.Negotiated(_))
+    assert p.next_event() is .Some(.Publishing)
+    assert p.next_event() is .Some(.RequestIdr)
+    assert check_headers(mut p,"hvc1")
+    let incoming = control(5,64)
+    incoming.push_bytes(framed(2,0,6,0,[0,1,0,0,2],128))
+    incoming.push_bytes(framed(2,0,4,0,[0,6,1,2,3,4],128))
+    incoming.push_bytes(control(3,400))
+    assert feed_singles(mut p,incoming)
+    assert p.next_event() is .Some(.PeerBandwidth { bytes: 65536, limit: 2 })
+    assert p.next_event() is .Some(.Ack(400))
+    assert p.stats().acked == 400 && p.stats().unacked > 0
+    let assert .Some(replies) = drain_singles(mut p,[])
+    let r = std.bytes.Reader.new(replies)
+    let server = ChunkRx { size: 4096 }
+    let ack = false
+    let window = false
+    let pong = false
+    while server.next(mut r)? is .Some(m) {
+        if m.header.kind == 3 { ack = true }
+        if m.header.kind == 5 { window = m.body == [0,38,37,160] }
+        if m.header.kind == 4 { pong = m.body == [0,7,1,2,3,4] }
+    }
+    assert ack && window && pong
+    let data = Vec.zeroed_u8(10000)
+    assert p.enqueue_video(mock_packet(1,3,0,0),.Key)
+    assert p.enqueue_audio(mock_packet(2,4,5000,0),0)
+    assert p.enqueue_audio(mock_packet(3,2,5000,0),1)
+    let assert .Some(frames) = drain_singles(mut p,data)
+    let fr = std.bytes.Reader.new(frames)
+    let assert .Some(v) = server.next(mut fr)?
+    assert v.body == [0x93,'h','v','c','1',0,0,0]
+    let assert .Some(opus) = server.next(mut fr)?
+    assert opus.body == [0x91,'O','p','u','s',0,0,0,0]
+    let assert .Some(vod) = server.next(mut fr)?
+    assert vod.body == [0x95,1,'m','p','4','a',1,0,0]
+    let later: i64 = 16777216000
+    assert p.enqueue_video(mock_packet(4,5000,later,0),.Reference)
+    let assert .Some(long) = drain_singles(mut p,data)
+    let lr = std.bytes.Reader.new(long)
+    let assert .Some(video) = server.next(mut lr)?
+    assert video.header.time == 0x1000000 && video.body.len() == 5005 && lr.is_empty()
+    assert p.enqueue_video(mock_packet(5,10000,later + 33000,0),.Reference)
+    assert p.enqueue_audio(mock_packet(6,4,later + 33000,0),1)
+    let assert .Some(slice) = p.out_slice()
+    let assert .Some(span) = slice.payload
+    assert span.packet_id == 5 && span.len == 4091
+    let prefix = Vec.new<u8>()
+    assert slice.copy_into([],mut prefix) == 0 && prefix.is_empty()
+    assert slice.copy_into(data,mut prefix) == 4112
+    assert !p.advance(4113)
+    assert p.advance(23)
+    prefix.truncate(23)
+    p.set_min_epoch(1)
+    assert p.enqueue_video(mock_packet(7,2,later + 66000,0),.Key)
+    assert p.enqueue_video(mock_packet(8,2,later + 66000,1),.Reference)
+    assert p.enqueue_video(mock_packet(9,2,later + 99000,1),.Key)
+    let assert .Some(tail) = drain_singles(mut p,data)
+    prefix.push_bytes(tail)
+    let ar = std.bytes.Reader.new(prefix)
+    let assert .Some(abort) = server.next(mut ar)?
+    assert abort.header.kind == 2 && abort.body == [0,0,0,6]
+    let assert .Some(fresh) = server.next(mut ar)?
+    assert fresh.body == [0x93,'h','v','c','1',0,0] && !server.incomplete()
+    let mask: u64 = 0
+    let dropped: u64 = 0
+    while p.next_event() is .Some(e) {
+        if e is .ReleasePacket(id) {
+            assert id > 0 && id <= 9
+            let bit = 1u64 << id
+            assert (mask & bit) == 0
+            mask = mask | bit
+        }
+        if e is .Dropped { packet_id, reason: _ } { dropped = dropped | (1u64 << packet_id) }
+    }
+    assert mask == 1022 && dropped == 480
+    assert p.drops().stale == 3 && p.drops().gate == 1
+    assert p.reconfigure(mock_config(.Av1))
+    assert check_headers(mut p,"av01")
+    assert p.enqueue_video(mock_packet(10,1,later + 130000,1),.Key)
+    let assert .Some(av1) = drain_singles(mut p,data)
+    let vr = std.bytes.Reader.new(av1)
+    let assert .Some(frame) = server.next(mut vr)?
+    assert frame.body == [0x91,'a','v','0','1',0]
+    assert p.next_event() is .Some(.RequestIdr)
+    assert p.next_event() is .Some(.ReleasePacket(10))
+    p.close()
+    let assert .Some(shutdown) = drain_singles(mut p,[])
+    let sr = std.bytes.Reader.new(shutdown)
+    let assert .Some(end) = server.next(mut sr)?
+    assert end.body == [0x92,'a','v','0','1']
+    for name in ["FCUnpublish","deleteStream"] {
+        let assert .Some(m) = server.next(mut sr)?
+        assert (command_name(m.body) ?? "") == name
+    }
+    assert p.next_event() is .Some(.Closed)
+    assert p.state() == .Offline && p.key.is_empty() && p.next_deadline_us() is .None
+    assert mock_connect(mut p) is .Some(_)
+    assert feed_singles(mut p,mock_status("NetStream.Publish.Start"))
+    assert check_headers(mut p,"av01")
+    assert p.tx.timeline.origin is .None && p.q.epoch == 1
+    p.on_eof()
+    assert p.state() == .Offline
+}
+
+test "server key echo never escapes a typed rejection; bad version, truncation and timeout" {
+    let assert .Some(p) = mock_publisher()
+    assert mock_connect(mut p) is .Some(_)
+    assert !feed_singles(mut p,mock_status("NetStream.Publish.BadName"))
+    assert p.next_event() is .Some(.Connected)
+    assert p.next_event() is .Some(.Negotiated(_))
+    assert p.next_event() is .Some(.Error(.BadName))
+    assert p.next_event() is .Some(.Closed)
+    assert p.key.is_empty() && p.tx.head.is_empty() && p.tx.controls.is_empty()
+    let random = Vec.zeroed_u8(1528)
+    assert p.start(0,random,"abc")
+    assert !p.on_recv([9])
+    assert p.next_event() is .Some(.Error(.Version))
+    assert p.next_event() is .Some(.Closed)
+    assert p.start(0,random,"abc")
+    assert p.on_recv([3,0,0])
+    p.on_eof()
+    assert p.next_event() is .Some(.Error(.Truncated))
+    assert p.next_event() is .Some(.Closed)
+    assert p.start(5,random,"abc")
+    p.on_tick(10000005)
+    assert p.next_event() is .Some(.Error(.Timeout))
+    assert p.next_event() is .Some(.Closed)
+}
+
+test "timer wakes for paced bytes during graceful close, with no spin on a short write" {
+    let assert .Some(p) = mock_publisher()
+    assert mock_connect(mut p) is .Some(_)
+    assert feed_singles(mut p,mock_status("NetStream.Publish.Start"))
+    assert check_headers(mut p,"hvc1")
+    while p.next_event() is .Some(_) {}
+    assert p.next_deadline_us() is .None
+    p.pacer = Pacer.new(8000,8,0)
+    assert p.enqueue_video(mock_packet(1,2,0,0),.Key)
+    let assert .Some(first) = p.out_slice()
+    assert first.len() == 8
+    assert p.advance(3)
+    let assert .Some(short) = p.out_slice()
+    assert short.len() == 5
+    assert p.advance(5)
+    assert p.out_slice() is .None && p.next_deadline_us() == .Some(8000)
+    p.on_tick(7999)
+    assert p.out_slice() is .None && p.next_deadline_us() == .Some(8000)
+    p.on_tick(8000)
+    assert p.out_slice() is .Some(_)
+    assert p.advance(8)
+    p.close()
+    assert p.out_slice() is .None && p.next_deadline_us() == .Some(11000)
+    p.on_tick(11000)
+    assert drain_singles(mut p,[1,2]) is .Some(_)
+    assert p.next_event() is .Some(.ReleasePacket(1))
+    assert p.next_event() is .Some(.Closed)
+    assert p.next_event() is .None
+}
+
+test "congestion is per publisher; sparse ACKs alone do not lower bitrate" {
+    let assert .Some(a) = mock_publisher()
+    let assert .Some(b) = mock_publisher()
+    a.state = .Live
+    b.state = .Live
+    b.governor.stats.unacked = 3000000
+    b.governor.stats.sent = 3000000
+    a.set_rtt_us(300000)
+    assert a.enqueue_video(mock_packet(11,1000,0,0),.Key)
+    assert a.enqueue_video(mock_packet(12,1000,33000,0),.Reference)
+    for i in 1..8u64 {
+        a.on_tick(i * 100000)
+        b.on_tick(i * 100000)
+    }
+    let assert .Some(.BitrateHint(rate)) = a.next_event()
+    assert rate == 5200000 && b.next_event() is .None
+    a.on_tick(1000001)
+    assert a.drops().reference == 1 && a.stats().peak_us == 1000001
+    assert a.next_event() is .Some(.Dropped { packet_id: 12, reason: .Reference })
+    assert a.next_event() is .Some(.ReleasePacket(12))
+    assert a.next_event() is .Some(.RequestIdr)
+    a.on_tick(5000001)
+    assert a.drops().gop == 1
+    assert a.enqueue_video(mock_packet(13,1000,66000,0),.Reference)
+    assert a.drops().gate == 1 && a.out_slice() is .None
+    assert b.drops().reference == 0 && b.stats().backlog_us == 0
+    assert a.enqueue_video(mock_packet(14,20,99000,0),.Key)
+    assert a.out_slice() is .Some(_) && a.advance(1)
+    a.on_eof()
+    let releases: u64 = 0
+    while a.next_event() is .Some(e) {
+        if e is .ReleasePacket(id) { releases = releases | (1u64 << id) }
+    }
+    assert releases == (1u64 << 11) | (1u64 << 13) | (1u64 << 14)
+}
+
+test "event backpressure retains ownership; control flood and malformed AMF fail closed" {
+    let assert .Some(p) = mock_publisher()
+    for id in 1..2049u64 { assert p.enqueue_audio(mock_packet(id,20,0,0),0) }
+    assert !p.enqueue_audio(mock_packet(2049,20,0,0),0)
+    for id in 1..2049u64 {
+        assert p.next_event() is .Some(.Dropped { .. })
+        assert p.next_event() == .Some(.ReleasePacket(id))
+    }
+    assert p.next_event() is .None
+    p.state = .Live
+    let flood = Vec.new<u8>()
+    for _ in 0..129u64 { flood.push_bytes(framed(2,0,4,0,[0,6,0,0,0,0],128)) }
+    assert !p.on_recv(flood)
+    assert p.next_event() is .Some(.Error(.Limit))
+    assert p.next_event() is .Some(.Closed)
+    p.state = .Connecting
+    assert !p.on_recv(framed(3,0,20,0,[12,255,255,255,255],128))
+    assert p.next_event() is .Some(.Error(.Amf))
+    assert p.next_event() is .Some(.Closed)
+}

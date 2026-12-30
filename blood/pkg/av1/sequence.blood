@@ -1,0 +1,141 @@
+namespace av1
+
+@derive(Copy, Eq, Show)
+pub enum Error { Truncated, Malformed, Overflow, Unsupported }
+
+/// MSB first. The byte cursor avoids multiplying an untrusted length by eight.
+@derive(Copy)
+priv struct BitReader { priv data: [u8], priv at: u64 = 0, priv bit: u8 = 0 }
+
+priv fn BitReader.new(data: [u8]) -> BitReader { BitReader { data } }
+
+priv fn BitReader.read(mut r: BitReader, n: u32) -> u32 fails { Error } {
+    if n > 32 { fail .Overflow }
+    let v = 0u32
+    for _ in 0..n {
+        if r.at >= r.data.len() { fail .Truncated }
+        v = (v << 1) | ((r.data[r.at] >> (7 - r.bit)) & 1).to_u32()
+        r.bit += 1
+        if r.bit == 8 { r.bit = 0; r.at += 1 }
+    }
+    v
+}
+
+priv fn BitReader.flag(mut r: BitReader) -> bool fails { Error } { r.read(1)? != 0 }
+
+@derive(Copy)
+pub struct SequenceHeader {
+    pub seq_profile: u8, pub still_picture: bool, pub reduced_still_picture_header: bool
+    pub seq_level_idx_0: u8 = 0, pub seq_tier_0: bool = false
+    pub max_width: u32 = 0, pub max_height: u32 = 0, pub bit_depth: u8 = 8
+    pub mono_chrome: bool = false, pub subsampling_x: bool = false, pub subsampling_y: bool = false
+    pub chroma_sample_position: u8 = 0, pub color_primaries: u8 = 2, pub transfer_characteristics: u8 = 2
+    pub matrix_coefficients: u8 = 2, pub color_range: bool = false
+}
+
+pub fn SequenceHeader.rfc6381_codec_string(s: SequenceHeader) -> str {
+    let pad = if s.seq_level_idx_0 < 10 { "0" } else { "" }
+    let tier = if s.seq_tier_0 { "H" } else { "M" }
+    let zero = if s.bit_depth < 10 { "0" } else { "" }
+    "av01.${s.seq_profile}.$pad${s.seq_level_idx_0}$tier.$zero${s.bit_depth}"
+}
+
+priv fn operating_points(mut r: BitReader, mut s: SequenceHeader) fails { Error } {
+    let delay_bits = 0u32
+    if r.flag()? {
+        let _ = r.read(32)?
+        let _ = r.read(32)?
+        if r.flag()? {
+            let n = 0u32
+            while !r.flag()? {
+                n += 1
+                if n >= 32 { fail .Overflow }
+            }
+            let _ = r.read(n)?
+        }
+        if r.flag()? {
+            delay_bits = r.read(5)? + 1
+            let _ = r.read(32)?
+            let _ = r.read(10)?
+        }
+    }
+    let initial_delay = r.flag()?
+    let count = r.read(5)? + 1
+    for i in 0..count {
+        let _ = r.read(12)?
+        let level = r.read(5)?.to_u8()
+        let tier = level > 7 && r.flag()?
+        if i == 0 { s.seq_level_idx_0 = level; s.seq_tier_0 = tier }
+        if delay_bits != 0 && r.flag()? {
+            let _ = r.read(delay_bits)?
+            let _ = r.read(delay_bits)?
+            let _ = r.flag()?
+        }
+        if initial_delay && r.flag()? { let _ = r.read(4)? }
+    }
+}
+
+priv fn color_config(mut r: BitReader, mut s: SequenceHeader) fails { Error } {
+    if r.flag()? { s.bit_depth = if s.seq_profile == 2 && r.flag()? { 12 } else { 10 } }
+    s.mono_chrome = s.seq_profile != 1 && r.flag()?
+    if r.flag()? {
+        s.color_primaries = r.read(8)?.to_u8()
+        s.transfer_characteristics = r.read(8)?.to_u8()
+        s.matrix_coefficients = r.read(8)?.to_u8()
+    }
+    if s.mono_chrome {
+        s.color_range = r.flag()?
+        s.subsampling_x = true
+        s.subsampling_y = true
+        return
+    }
+    if s.color_primaries == 1 && s.transfer_characteristics == 13 && s.matrix_coefficients == 0 {
+        s.color_range = true
+    } else {
+        s.color_range = r.flag()?
+        if s.seq_profile == 0 { s.subsampling_x = true; s.subsampling_y = true }
+        if s.seq_profile == 2 {
+            s.subsampling_x = s.bit_depth != 12 || r.flag()?
+            s.subsampling_y = s.bit_depth == 12 && s.subsampling_x && r.flag()?
+        }
+        if s.subsampling_x && s.subsampling_y { s.chroma_sample_position = r.read(2)?.to_u8() }
+    }
+    let _ = r.flag()?
+}
+
+/// Sequence header OBU payload, starting at seq_profile (AV1 §5.5).
+pub fn SequenceHeader.parse(payload: [u8]) -> SequenceHeader fails { Error } {
+    let r = BitReader.new(payload)
+    let s = SequenceHeader { seq_profile: r.read(3)?.to_u8(), still_picture: r.flag()?, reduced_still_picture_header: r.flag()? }
+    let reduced = s.reduced_still_picture_header
+    if s.seq_profile > 2 || (reduced && !s.still_picture) { fail .Malformed }
+    if reduced { s.seq_level_idx_0 = r.read(5)?.to_u8() } else { operating_points(mut r, mut s)? }
+    let w = r.read(4)? + 1
+    let h = r.read(4)? + 1
+    s.max_width = r.read(w)? + 1
+    s.max_height = r.read(h)? + 1
+    if !reduced && r.flag()? { let _ = r.read(7)? }
+    let _ = r.read(3)?
+    if !reduced {
+        let _ = r.read(4)?
+        let order_hint = r.flag()?
+        if order_hint { let _ = r.read(2)? }
+        let screen_content = r.flag()? || r.flag()?
+        if screen_content && !r.flag()? { let _ = r.flag()? }
+        if order_hint { let _ = r.read(3)? }
+    }
+    let _ = r.read(3)?
+    color_config(mut r, mut s)?
+    let _ = r.flag()?
+    if !r.flag()? { fail .Malformed }
+    while r.bit != 0 { if r.flag()? { fail .Malformed } }
+    if r.at != payload.len() { fail .Malformed }
+    s
+}
+
+test "reduced still picture with 12-bit 4:4:4 and full range" {
+    let s = SequenceHeader.parse([90u8,12,254,64,200,128])?
+    assert s.reduced_still_picture_header && s.still_picture && s.max_width == 16 && s.max_height == 10
+    assert s.bit_depth == 12 && !s.subsampling_x && !s.subsampling_y && s.color_range
+    assert s.rfc6381_codec_string() == "av01.2.08M.12"
+}

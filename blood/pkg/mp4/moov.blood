@@ -1,0 +1,192 @@
+/// The fragmented bootstrap and the flat movie share all track descriptions.
+/// There is no udta in isw2. Every final byte is a function of the bootstrap
+/// and verified fragment prefix, including isfn's end *before* any junk.
+namespace mp4
+
+priv fn time_value(mut v: Vec<u8>, w: bool, t: u64) {
+    if w { v.push_u64_be(t) } else { v.push_u32_be(t.to_u32()) }
+}
+
+priv fn matrix(mut v: Vec<u8>) {
+    v.push_u32_be(0x10000); zeros(mut v, 12)
+    v.push_u32_be(0x10000); zeros(mut v, 12); v.push_u32_be(0x4000_0000)
+}
+
+priv fn timed(mut v: Vec<u8>, kind: str, flags: u32, created: u64, w: bool) -> u64 {
+    let pos = full(mut v, kind, if w { flags | V1 } else { flags })
+    time_value(mut v, w, created); time_value(mut v, w, created)
+    pos
+}
+
+priv fn movie_header(mut v: Vec<u8>, created: u64, duration: u64, next: u32) {
+    let w = wide(created, duration)
+    let p = timed(mut v, "mvhd", 0, created, w)
+    v.push_u32_be(MOVIE_TIMESCALE); time_value(mut v, w, duration)
+    v.push_u32_be(0x10000); v.push_u16_be(0x100); zeros(mut v, 10)
+    matrix(mut v); zeros(mut v, 24); v.push_u32_be(next)
+    close_box(mut v, p)
+}
+
+priv fn track_header(mut v: Vec<u8>, created: u64, t: Track, id: u32, duration: u64) {
+    let w = wide(created, duration)
+    let p = timed(mut v, "tkhd", 15, created, w)
+    v.push_u32_be(id); v.push_u32_be(0); time_value(mut v, w, duration)
+    zeros(mut v, 12); v.push_u16_be(if t.video { 0u16 } else { 256u16 })
+    v.push_u16_be(0); matrix(mut v)
+    if t.video {
+        // validate_track requires an entire visual sample entry (86+ bytes).
+        v.push_u16_be(std.bytes.load_u16_be(t.entry.view_of(), 32)); v.push_u16_be(0)
+        v.push_u16_be(std.bytes.load_u16_be(t.entry.view_of(), 34)); v.push_u16_be(0)
+    } else { zeros(mut v, 8) }
+    close_box(mut v, p)
+    write_isct(mut v, t)
+}
+
+priv fn edits(mut v: Vec<u8>, t: Track, s: Shape) {
+    let w = wide_edit(t, s)
+    let edts = open_box(mut v, "edts")
+    let elst = full(mut v, "elst", if w { V1 } else { 0u32 })
+    v.push_u32_be(if s.leading > 0 { 2u32 } else { 1u32 })
+    if s.leading > 0 {
+        time_value(mut v, w, s.leading)
+        if w { v.push_u64_be(std.u64.MAX) } else { v.push_u32_be(std.u32.MAX) }
+        v.push_u32_be(0x10000)
+    }
+    time_value(mut v, w, s.presented - s.leading)
+    time_value(mut v, w, edit_skip(t, s)); v.push_u32_be(0x10000)
+    close_box(mut v, elst); close_box(mut v, edts)
+}
+
+priv fn handler(mut v: Vec<u8>, qt: bool, kind: str, name: str) {
+    let p = full(mut v, "hdlr", 0)
+    if qt {
+        v.push_str(if kind == "alis" { "dhlr" } else { "mhlr" })
+        v.push_str(kind); v.push_str("appl"); zeros(mut v, 8)
+        v.push(name.len().to_u8()); v.push_str(name)
+    } else {
+        v.push_u32_be(0); v.push_str(kind); zeros(mut v, 12)
+        v.push_str(name); v.push(0)
+    }
+    close_box(mut v, p)
+}
+
+priv fn data_reference(mut v: Vec<u8>, qt: bool) {
+    let dinf = open_box(mut v, "dinf")
+    let dref = full(mut v, "dref", 0); v.push_u32_be(1)
+    let entry = full(mut v, if qt { "alis" } else { "url " }, 1)
+    close_box(mut v, entry); close_box(mut v, dref); close_box(mut v, dinf)
+}
+
+priv fn sample_tables(mut v: Vec<u8>, l: TrackIndex) {
+    let s = l.saved.clone()
+    let stbl = open_box(mut v, "stbl")
+    let stsd = full(mut v, "stsd", 0)
+    v.push_u32_be(1); v.push_bytes(l.track.entry.view_of()); close_box(mut v, stsd)
+    if roll_group(l) && s.samples > 0 {
+        let sgpd = full(mut v, "sgpd", V1)
+        v.push_str("roll"); v.push_u32_be(2); v.push_u32_be(1); v.push_u16_be(0xffff)
+        close_box(mut v, sgpd)
+        let sbgp = full(mut v, "sbgp", 0)
+        v.push_str("roll"); v.push_u32_be(1); v.push_u32_be(s.samples.to_u32()); v.push_u32_be(1)
+        close_box(mut v, sbgp)
+    }
+    let stts = full(mut v, "stts", 0)
+    v.push_u32_be(time_rows(s).to_u32())
+    let row = 0u64
+    for run in l.columns.times {
+        row += 1
+        let count = run.count
+        if row == s.runs && s.tail == run.value { count += 1 }
+        v.push_u32_be(count); v.push_u32_be(run.value)
+    }
+    if s.tail != s.delta { v.push_u32_be(1); v.push_u32_be(s.tail) }
+    close_box(mut v, stts)
+    if s.syncs < s.samples {
+        let stss = full(mut v, "stss", 0)
+        v.push_u32_be(s.syncs.to_u32())
+        for k in l.columns.keys { v.push_u32_be(k) }
+        close_box(mut v, stss)
+    }
+    let stsc = full(mut v, "stsc", 0)
+    v.push_u32_be(s.chunk_runs.to_u32())
+    for r in l.columns.layout {
+        v.push_u32_be(r.count); v.push_u32_be(r.value); v.push_u32_be(1)
+    }
+    close_box(mut v, stsc)
+    let stsz = full(mut v, "stsz", 0)
+    v.push_u32_be(if compact(l, s) { s.constant } else { 0u32 })
+    v.push_u32_be(s.samples.to_u32())
+    if s.constant == 0 {
+        for size in l.columns.sizes { v.push_u32_be(size) }
+    } else if l.explicit_sizes {
+        for _ in 0..s.samples { v.push_u32_be(s.constant) }
+    }
+    close_box(mut v, stsz)
+    let offsets = full(mut v, if s.wide { "co64" } else { "stco" }, 0)
+    v.push_u32_be(s.chunks.to_u32())
+    for off in l.columns.offsets { time_value(mut v, s.wide, off) }
+    close_box(mut v, offsets); close_box(mut v, stbl)
+}
+
+priv fn write_track(mut v: Vec<u8>, l: TrackIndex, qt: bool, id: u32, created: u64, flat: bool) {
+    let trak = open_box(mut v, "trak")
+    track_header(mut v, created, l.track, id, l.saved.presented)
+    if flat { edits(mut v, l.track, l.saved) }
+    let mdia = open_box(mut v, "mdia")
+    let duration = media_duration(l.saved)
+    let w = wide(created, duration)
+    let mdhd = timed(mut v, "mdhd", 0, created, w)
+    v.push_u32_be(l.track.timescale); time_value(mut v, w, duration)
+    v.push_u32_be(0x55c4_0000); close_box(mut v, mdhd)
+    if l.track.video { handler(mut v, qt, "vide", "VideoHandler") }
+    else { handler(mut v, qt, "soun", "SoundHandler") }
+    let minf = open_box(mut v, "minf")
+    if l.track.video {
+        let vmhd = full(mut v, "vmhd", 1)
+        zeros(mut v, 8); close_box(mut v, vmhd)
+    } else {
+        let smhd = full(mut v, "smhd", 0)
+        zeros(mut v, 4); close_box(mut v, smhd)
+    }
+    if qt { handler(mut v, true, "alis", "DataHandler") }
+    data_reference(mut v, qt); sample_tables(mut v, l)
+    close_box(mut v, minf); close_box(mut v, mdia); close_box(mut v, trak)
+}
+
+priv fn moov(container: Container, tracks: Vec<TrackIndex>, created: u64, end: u64)
+    -> Vec<u8> fails { Error }
+{
+    let flat = end > 0
+    let budget = initial_budget()
+    let capacity = 256u64
+    for l in tracks {
+        if flat { include_track(mut budget, container, created, l, l.saved) }
+        else { capacity += 1024 + l.track.entry.len() }
+    }
+    if flat {
+        budget = check_budget(budget, created, end)?
+        capacity = budget.exact
+    }
+    let v = Vec.with_capacity<u8>(capacity)
+    let start = open_box(mut v, "moov")
+    movie_header(mut v, created, budget.duration, tracks.len().to_u32() + 1)
+    let id = 0u32
+    for l in tracks {
+        id += 1
+        if !flat || l.saved.samples > 0 { write_track(mut v, l, container == .Mov, id, created, flat) }
+    }
+    if flat {
+        write_isfn(mut v, end)
+        if v.len() != capacity { fail bad("moov", "index size differs from projection") }
+    } else {
+        let mvex = open_box(mut v, "mvex")
+        for i in 0..tracks.len() {
+            let trex = full(mut v, "trex", 0)
+            v.push_u32_be((i + 1).to_u32()); v.push_u32_be(1); zeros(mut v, 12)
+            close_box(mut v, trex)
+        }
+        close_box(mut v, mvex)
+    }
+    close_box(mut v, start)
+    v
+}

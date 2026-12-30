@@ -1,0 +1,242 @@
+namespace rtmp
+
+/// Disposable means a proven non-reference picture. Reference B pictures
+/// belong in Reference along with P pictures. Key must start a closed GOP.
+@derive(Copy, Eq)
+pub enum Picture { Key, Reference, Disposable }
+
+@derive(Copy, Eq)
+pub struct Packet {
+    pub packet_id: u64
+    pub len: u64
+    pub dts_us: i64
+    pub pts_us: i64
+    pub epoch: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum DropReason { Disposable, Reference, Gop, Gate, Stale, Invalid, Changed, Closed, Offline }
+
+@derive(Copy, Eq)
+pub enum Event {
+    Connected, Publishing, Negotiated(Caps), Ack(u32), PeerBandwidth { bytes: u32, limit: u8 },
+    ReleasePacket(u64), Dropped { packet_id: u64, reason: DropReason },
+    RequestIdr, BitrateHint(u64), Error(Error), Closed,
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub soft_us: u64 = 1000000
+    pub hard_us: u64 = 5000000
+    pub bytes: u64 = 67108864
+    pub packets: u64 = 1024
+}
+
+pub struct Drops {
+    pub disposable: u64 = 0
+    pub reference: u64 = 0
+    pub gop: u64 = 0
+    pub gate: u64 = 0
+    pub stale: u64 = 0
+    pub invalid: u64 = 0
+    pub changed: u64 = 0
+    pub closed: u64 = 0
+    pub offline: u64 = 0
+    pub audio: u64 = 0
+}
+
+@derive(Copy)
+priv enum Kind { Video(Picture), Audio(u8) }
+
+@derive(Copy)
+priv struct Item { packet: Packet, kind: Kind, arrival: u64 }
+
+priv struct Queue {
+    limits: Limits
+    items: Vec<Item> = Vec.new<Item>()
+    events: std.VecDeque<Event> = std.VecDeque.new<Event>()
+    bytes: u64 = 0
+    drops: Drops = Drops {}
+    epoch: u64 = 0
+    waiting: bool = true
+    requested: bool = false
+}
+
+priv fn discard(mut q: Queue, item: Item, why: DropReason) {
+    match why {
+        .Disposable => q.drops.disposable = q.drops.disposable.saturating_add(1),
+        .Reference => q.drops.reference = q.drops.reference.saturating_add(1),
+        .Gop => q.drops.gop = q.drops.gop.saturating_add(1),
+        .Gate => q.drops.gate = q.drops.gate.saturating_add(1),
+        .Stale => q.drops.stale = q.drops.stale.saturating_add(1),
+        .Invalid => q.drops.invalid = q.drops.invalid.saturating_add(1),
+        .Changed => q.drops.changed = q.drops.changed.saturating_add(1),
+        .Closed => q.drops.closed = q.drops.closed.saturating_add(1),
+        .Offline => q.drops.offline = q.drops.offline.saturating_add(1),
+    }
+    if item.kind is .Audio(_) { q.drops.audio = q.drops.audio.saturating_add(1) }
+    q.events.push_back(.Dropped { packet_id: item.packet.packet_id, reason: why })
+    q.events.push_back(.ReleasePacket(item.packet.packet_id))
+}
+
+priv fn gate(mut q: Queue) {
+    q.waiting = true
+    if !q.requested && q.events.len() < 4096 {
+        q.events.push_back(.RequestIdr)
+        q.requested = true
+    }
+}
+
+priv fn take_item(mut q: Queue, i: u64) -> Option<Item> {
+    let item = q.items.remove_copy(i) ?? return .None
+    q.bytes = q.bytes.saturating_sub(item.packet.len)
+    .Some(item)
+}
+
+priv fn purge(mut q: Queue, why: DropReason) {
+    while !q.items.is_empty() {
+        let item = q.items.pop() ?? break
+        discard(mut q,item,why)
+    }
+    q.bytes = 0
+    q.waiting = true
+}
+
+priv fn age(q: Queue, now: u64) -> u64 {
+    let first = q.items.get_view(0) ?? return 0
+    let last = q.items.get_view(q.items.len() - 1) ?? return 0
+    let span = last.packet.dts_us.saturating_sub(first.packet.dts_us)
+    std.num.max(now.saturating_sub(first.arrival), std.num.max(span,0i64).to_u64())
+}
+
+priv fn hard(q: Queue, now: u64) -> bool {
+    q.bytes > q.limits.bytes || q.items.len() > std.num.min(q.limits.packets,1024u64) || age(q,now) > q.limits.hard_us
+}
+
+priv fn pressure(q: Queue, now: u64) -> bool { age(q,now) > q.limits.soft_us || hard(q,now) }
+
+priv fn shed(mut q: Queue, now: u64) {
+    if !pressure(q,now) { return }
+    // Disposables have no dependents; walk backwards so erasure preserves order.
+    let i = q.items.len()
+    while i > 0 && pressure(q,now) {
+        i -= 1
+        if q.items.get_view(i) is .Some(x) {
+            if x.kind is .Video(.Disposable) {
+                if take_item(mut q,i) is .Some(item) { discard(mut q,item,.Disposable) }
+            }
+        }
+    }
+    // Only the tail of the newest GOP can be shortened. Once any reference
+    // is lost no subsequent dependent may enter, even after the queue drains.
+    i = q.items.len()
+    while i > 0 && pressure(q,now) {
+        i -= 1
+        if q.items.get_view(i) is .Some(x) {
+            if x.kind is .Video(.Key) { break }
+            if x.kind is .Video(.Reference) {
+                if take_item(mut q,i) is .Some(item) { discard(mut q,item,.Reference); gate(mut q) }
+            }
+        }
+    }
+    // At the hard limit trim audio and all pictures through the next IDR.
+    while !q.items.is_empty() && hard(q,now) {
+        let first = take_item(mut q,0) ?? break
+        discard(mut q,first,.Gop)
+        if first.kind is .Video(_) {
+            while q.items.get_view(0) is .Some(x) {
+                if x.kind is .Video(.Key) { break }
+                let next = take_item(mut q,0) ?? break
+                discard(mut q,next,.Gop)
+            }
+            if q.items.is_empty() { gate(mut q) }
+        }
+    }
+}
+
+priv fn enqueue(mut q: Queue, x: Item) {
+    if x.packet.epoch != q.epoch { discard(mut q,x,.Stale); return }
+    if x.packet.len == 0 || x.packet.len > 0xffffff - 8 {
+        discard(mut q,x,.Invalid)
+        if x.kind is .Video(.Key) || x.kind is .Video(.Reference) { gate(mut q) }
+        return
+    }
+    if x.kind is .Video(.Key) {
+        q.waiting = false
+        q.requested = false
+    } else if q.waiting {
+        discard(mut q,x,.Gate)
+        gate(mut q)
+        return
+    }
+    q.bytes += x.packet.len
+    q.items.push(x)
+    shed(mut q,x.arrival)
+}
+
+test "shed B then tail P then oldest GOP; recovery requires a fresh IDR" {
+    let q = Queue { limits: Limits { bytes: 50 } }
+    let kinds: [Picture; 8] = [.Key,.Reference,.Key,.Reference,.Disposable,.Reference,.Reference,.Key]
+    let id: u64 = 0
+    for picture in kinds {
+        id += 1
+        let packet = Packet { packet_id: id, len: if id == 6 { 32 } else { 10 }, dts_us: 0, pts_us: 0 }
+        enqueue(mut q,Item { packet, kind: .Video(picture), arrival: 0 })
+    }
+    assert q.drops.disposable == 1 && q.drops.reference == 1 && q.drops.gate == 1
+    assert q.items.len() == 5
+    q.limits.bytes = 31
+    shed(mut q,0)
+    assert q.drops.gop == 2 && q.items.len() == 3
+    let assert .Some(head) = q.items.get_view(0)
+    assert head.kind is .Video(.Key) && head.packet.packet_id == 3
+    purge(mut q,.Closed)
+    let order = Vec.new<u64>()
+    let released: u64 = 0
+    let requests: u64 = 0
+    while q.events.pop_front() is .Some(e) {
+        if e is .Dropped { packet_id, reason: _ } { order.push(packet_id) }
+        if e is .ReleasePacket(n) {
+            assert n >= 1 && n <= 8
+            let bit = 1u64 << n
+            assert (released & bit) == 0
+            released = released | bit
+        }
+        if e is .RequestIdr { requests += 1 }
+    }
+    assert order == [5,6,7,1,2,8,4,3]
+    assert released == 510 && requests == 1
+}
+
+test "every transmitted dependency survives random queue pressure" (seed: u64, mut t: std.Tape) {
+    let q = Queue { limits: Limits { bytes: 150 + seed % 17, packets: 7, soft_us: 150000, hard_us: 300000 } }
+    let last_input: u64 = 0
+    let last_sent: u64 = 0
+    let released: u64 = 0
+    for i in 1..61u64 {
+        let n = t.pick(8)
+        let pic = if n == 0 || i == 1 { Picture.Key } else if n < 4 { Picture.Reference } else { Picture.Disposable }
+        // Carry the exact preceding reference as a test oracle, independent of the queue.
+        let packet = Packet { packet_id: i, dts_us: (i * 33000).to_i64(), pts_us: last_input.to_i64(), len: 1 + t.pick(99) }
+        if pic != .Disposable { last_input = i }
+        enqueue(mut q,Item { packet, arrival: i * 33000, kind: .Video(pic) })
+        assert q.bytes <= q.limits.bytes && q.items.len() <= q.limits.packets
+        if t.pick(3) == 0 {
+            if take_item(mut q,0) is .Some(x) {
+                if !(x.kind is .Video(.Key)) { assert last_sent != 0 && last_sent == x.packet.pts_us.to_u64() }
+                if !(x.kind is .Video(.Disposable)) { last_sent = x.packet.packet_id }
+                q.events.push_back(.ReleasePacket(x.packet.packet_id))
+            }
+        }
+    }
+    purge(mut q,.Closed)
+    while q.events.pop_front() is .Some(e) {
+        if e is .ReleasePacket(id) {
+            assert id >= 1 && id <= 60
+            let bit = 1u64 << id
+            assert (released & bit) == 0
+            released = released | bit
+        }
+    }
+    assert released == (1u64 << 61) - 2
+}

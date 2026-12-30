@@ -1,0 +1,108 @@
+namespace hevc
+
+priv fn read_nals(mut r: std.bytes.Reader, count: u64, kind: u8) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let .Some(n) = r.u16_be() else { fail .Truncated }
+        let .Some(nal) = r.take(n.to_u64()) else { fail .Truncated }
+        if Header.parse(nal)?.nal_unit_type != kind { fail .Malformed }
+        let v: Vec<u8> = []
+        v.push_bytes(nal)
+        out.push(move v)
+    }
+    out
+}
+
+priv fn write_nals(mut out: Vec<u8>, units: Vec<Vec<u8>>, kind: u8) fails { Error } {
+    for nal in units {
+        if nal.len() > 65535 { fail .Overflow }
+        if Header.parse(nal)?.nal_unit_type != kind { fail .Malformed }
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+    }
+}
+
+pub struct NalArray { pub kind: u8, pub complete: bool = true, pub units: Vec<Vec<u8>> }
+
+/// ISO/IEC 14496-15. The arrays retain input order, including prefix/suffix SEI.
+pub struct Hvcc {
+    pub general_profile_space: u8 = 0, pub tier_flag: bool = false, pub profile_idc: u8
+    pub profile_compatibility_flags: u32, pub constraint_indicator_flags: u64, pub level_idc: u8
+    pub min_spatial_segmentation_idc: u16 = 0, pub parallelism_type: u8 = 0
+    pub chroma_format: u8 = 1, pub bit_depth_luma: u8 = 8, pub bit_depth_chroma: u8 = 8
+    pub avg_frame_rate: u16 = 0, pub constant_frame_rate: u8 = 0, pub num_temporal_layers: u8 = 0
+    pub temporal_id_nested: bool = false, pub length_size: u64 = 4, pub arrays: Vec<NalArray> = []
+}
+
+pub fn Hvcc.from_sps(s: Sps, move arrays: Vec<NalArray>) -> Hvcc fails { Error } {
+    if s.general_profile_space > 3 || s.profile_idc > 31 || s.level_idc > 255 || s.max_sub_layers > 7
+        || s.chroma_format_idc > 3 || s.bit_depth_luma > 15 || s.bit_depth_chroma > 15 { fail .Overflow }
+    Hvcc { general_profile_space: s.general_profile_space.to_u8(), tier_flag: s.tier_flag, profile_idc: s.profile_idc.to_u8(),
+        profile_compatibility_flags: s.profile_compatibility_flags, constraint_indicator_flags: s.constraint_indicator_flags,
+        level_idc: s.level_idc.to_u8(), num_temporal_layers: s.max_sub_layers.to_u8(), temporal_id_nested: s.temporal_id_nested,
+        chroma_format: s.chroma_format_idc.to_u8(), bit_depth_luma: s.bit_depth_luma.to_u8(),
+        bit_depth_chroma: s.bit_depth_chroma.to_u8(), arrays }
+}
+
+pub fn Hvcc.parse(d: [u8]) -> Hvcc fails { Error } {
+    if d.len() < 23 { fail .Truncated }
+    let length_size = (d[21] & 3).to_u64() + 1
+    if d[0] != 1 || !valid_size(length_size) || d[13] < 240 || d[15] < 252 || d[16] < 252
+        || d[17] < 248 || d[18] < 248 { fail .Malformed }
+    let arrays: Vec<NalArray> = []
+    let r = std.bytes.Reader.new(d[23..])
+    for _ in 0..d[22] {
+        let .Some(tag) = r.u8() else { fail .Truncated }
+        if (tag & 64) != 0 { fail .Malformed }
+        let .Some(count) = r.u16_be() else { fail .Truncated }
+        let kind = tag & 63
+        arrays.push(NalArray { kind, complete: tag >= 128, units: read_nals(mut r, count.to_u64(), kind)? })
+    }
+    if !r.is_empty() { fail .Malformed }
+    Hvcc { general_profile_space: d[1] >> 6, tier_flag: (d[1] & 32) != 0, profile_idc: d[1] & 31,
+        profile_compatibility_flags: std.bytes.load_u32_be(d, 2),
+        constraint_indicator_flags: std.bytes.load_u64_be(d, 4) & 0xffffffffffff, level_idc: d[12],
+        min_spatial_segmentation_idc: std.bytes.load_u16_be(d, 13) & 4095, parallelism_type: d[15] & 3,
+        chroma_format: d[16] & 3, bit_depth_luma: 8 + (d[17] & 7), bit_depth_chroma: 8 + (d[18] & 7),
+        avg_frame_rate: std.bytes.load_u16_be(d, 19), constant_frame_rate: d[21] >> 6,
+        num_temporal_layers: (d[21] >> 3) & 7, temporal_id_nested: (d[21] & 4) != 0, length_size, arrays }
+}
+
+pub fn Hvcc.build(c: Hvcc) -> Vec<u8> fails { Error } {
+    if c.general_profile_space > 3 || c.profile_idc > 31 || c.constraint_indicator_flags > 0xffffffffffff
+        || c.min_spatial_segmentation_idc > 4095 || c.parallelism_type > 3 || c.chroma_format > 3
+        || c.bit_depth_luma < 8 || c.bit_depth_luma > 15 || c.bit_depth_chroma < 8 || c.bit_depth_chroma > 15
+        || c.constant_frame_rate > 3 || c.num_temporal_layers > 7 || !valid_size(c.length_size)
+        || c.arrays.len() > 255 { fail .Malformed }
+    let tier = if c.tier_flag { 32u8 } else { 0u8 }
+    let out: Vec<u8> = [1, (c.general_profile_space << 6) | tier | c.profile_idc]
+    out.push_u32_be(c.profile_compatibility_flags)
+    out.push_u16_be((c.constraint_indicator_flags >> 32).to_u16())
+    out.push_u32_be(c.constraint_indicator_flags.to_u32())
+    out.push(c.level_idc)
+    out.push_u16_be(0xf000 | c.min_spatial_segmentation_idc)
+    out.push(252 | c.parallelism_type)
+    out.push(252 | c.chroma_format)
+    out.push(248 | (c.bit_depth_luma - 8))
+    out.push(248 | (c.bit_depth_chroma - 8))
+    out.push_u16_be(c.avg_frame_rate)
+    let nested = if c.temporal_id_nested { 4u8 } else { 0u8 }
+    out.push((c.constant_frame_rate << 6) | (c.num_temporal_layers << 3) | nested | (c.length_size - 1).to_u8())
+    out.push(c.arrays.len().to_u8())
+    for a in c.arrays {
+        if a.kind > 63 || a.units.len() > 65535 { fail .Overflow }
+        out.push(if a.complete { 128 | a.kind } else { a.kind })
+        out.push_u16_be(a.units.len().to_u16())
+        write_nals(mut out, a.units, a.kind)?
+    }
+    out
+}
+
+test "hvcC round trip, array completeness and truncation" {
+    let bytes: Vec<u8> = []
+    let _ = bytes.push_hex_decoded("0102200000009000000000003cf000fcfdfafa00000f0127000100034e0180")?
+    let c = Hvcc.parse(bytes)?
+    assert c.bit_depth_luma == 10 && c.arrays[0].kind == 39 && !c.arrays[0].complete
+    assert c.build()? == bytes
+    for i in 0..bytes.len() { assert (try Hvcc.parse(bytes[..i])) is .Err(_) }
+}

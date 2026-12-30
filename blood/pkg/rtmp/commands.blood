@@ -1,0 +1,218 @@
+namespace rtmp
+
+@derive(Copy, Eq)
+pub enum Support { Unknown, Confirmed, Refused }
+
+@derive(Copy, Eq)
+pub struct Caps {
+    pub multitrack: Support = .Unknown
+    pub avc1: Support = .Unknown
+    pub hvc1: Support = .Unknown
+    pub av01: Support = .Unknown
+    pub mp4a: Support = .Unknown
+    pub opus: Support = .Unknown
+    pub flac: Support = .Unknown
+}
+
+priv fn Caps.audio(c: Caps, codec: Audio) -> Support {
+    match codec { .Aac | .Mp4a => c.mp4a, .Opus => c.opus, .Flac => c.flac }
+}
+
+/// Missing maps (e.g. a legacy listener) stay visible to policy. Explicit
+/// refusal never silently turns a requested archive mix into program audio.
+pub fn Caps.accepts(c: Caps, m: Config) -> bool {
+    let video = match m.video { .Avc => Support.Confirmed, .Avc1 => c.avc1, .Hevc => c.hvc1, .Av1 => c.av01 }
+    if video == .Refused || (m.main.codec != .Aac && c.audio(m.main.codec) == .Refused) { return false }
+    if m.extra.len() != 0 && c.multitrack == .Refused { return false }
+    for t in m.extra { if c.audio(t.codec) == .Refused { return false } }
+    true
+}
+
+priv fn cmd(name: str, id: u32, null_arg: bool) -> Vec<u8> {
+    let body = Vec.with_capacity<u8>(128)
+    text_value(mut body, name)
+    amf_number(mut body, id.to_f64())
+    if null_arg { body.push(5) }
+    body
+}
+
+priv fn connect_body(url: Endpoint, m: Config) -> Vec<u8> {
+    let body = cmd("connect", 1, false)
+    body.push(3)
+    text_field(mut body, "app", url.app)
+    text_field(mut body, "type", "nonprivate")
+    text_field(mut body, "flashVer", "FMLE/3.0 (compatible; FMSc/1.0)")
+    text_field(mut body, "swfUrl", url.tc_url)
+    text_field(mut body, "tcUrl", url.tc_url)
+    if m.is_enhanced() {
+        let audio = Vec.new<str>()
+        audio.push(audio_cc(m.main.codec))
+        for t in m.extra {
+            let cc = audio_cc(t.codec)
+            let found = false
+            for item in audio { if item == cc { found = true } }
+            if !found { audio.push(move cc) }
+        }
+        let vc = video_cc(m.video)
+        number_field(mut body, "capsEx", if m.extra.len() != 0 { 2 } else { 0 })
+        field(mut body, "fourCcList")
+        body.push(10)
+        body.push_u32_be(1 + audio.len().to_u32())
+        text_value(mut body, vc)
+        for cc in audio { text_value(mut body, cc) }
+        field(mut body, "videoFourCcInfoMap")
+        body.push(3)
+        number_field(mut body, vc, 2)
+        object_end(mut body)
+        field(mut body, "audioFourCcInfoMap")
+        body.push(3)
+        for cc in audio { number_field(mut body, cc, 2) }
+        object_end(mut body)
+    }
+    object_end(mut body)
+    body
+}
+
+priv fn member(nodes: Vec<Value>, parent: u64, name: str, nth: u64) -> u64 {
+    let i: u64 = 0
+    let seen: u64 = 0
+    for v in nodes {
+        i += 1
+        if v.parent == parent && v.name == name {
+            if seen == nth { return i }
+            seen += 1
+        }
+    }
+    0
+}
+
+priv fn at_id(nodes: Vec<Value>, id: u64) -> Option<view Value> from { nodes } {
+    if id == 0 { return .None }
+    nodes.get_view(id - 1)
+}
+
+priv fn as_uint(nodes: Vec<Value>, id: u64) -> Option<u32> {
+    let v = at_id(nodes,id)?
+    if v.tag != 0 || !(v.number >= 0.0 && v.number <= 4294967295.0) { return .None }
+    let n = v.number.to_u32()
+    if n.to_f64() != v.number { return .None }
+    .Some(n)
+}
+
+@derive(Copy)
+priv struct Fields { props: u64, info: u64, data: u64 }
+
+priv fn Fields.lookup(f: Fields, nodes: Vec<Value>, name: str) -> u64 {
+    for id in [f.info, f.props, f.data] {
+        if id != 0 {
+            let n = member(nodes,id,name,0)
+            if n != 0 { return n }
+        }
+    }
+    0
+}
+
+priv fn allowed(mask: u32, bits: u32) -> Support {
+    if (mask & bits) != 0 { .Confirmed } else { .Refused }
+}
+
+priv fn codec_support(nodes: Vec<Value>, map: u64, list: u64, cc: str, video: bool) -> Support {
+    if at_id(nodes,map) is .Some(m) {
+        if m.tag == 3 || m.tag == 8 {
+            let exact = member(nodes,map,cc,0)
+            let id = if exact == 0 { member(nodes,map,"*",0) } else { exact }
+            if id == 0 { return .Refused }
+            if as_uint(nodes,id) is .Some(mask) { return allowed(mask,5) }
+            return .Unknown
+        }
+    }
+    if at_id(nodes,list) is .Some(l) {
+        if l.tag == 10 {
+            for v in nodes {
+                if v.parent == list && (v.text == cc || v.text == "*") { return .Confirmed }
+            }
+            if video { return .Refused } // older lists omit audio
+        }
+    }
+    .Unknown
+}
+
+priv fn negotiate(nodes: Vec<Value>, f: Fields) -> Caps {
+    let a = f.lookup(nodes,"audioFourCcInfoMap")
+    let v = f.lookup(nodes,"videoFourCcInfoMap")
+    let list = f.lookup(nodes,"fourCcList")
+    let multi = if as_uint(nodes,f.lookup(nodes,"capsEx")) is .Some(mask) { allowed(mask,2) } else { Support.Unknown }
+    Caps {
+        multitrack: multi,
+        avc1: codec_support(nodes,v,list,"avc1",true),
+        hvc1: codec_support(nodes,v,list,"hvc1",true),
+        av01: codec_support(nodes,v,list,"av01",true),
+        mp4a: codec_support(nodes,a,list,"mp4a",false),
+        opus: codec_support(nodes,a,list,"Opus",false),
+        flac: codec_support(nodes,a,list,"fLaC",false),
+    }
+}
+
+@derive(Copy)
+priv enum Reply { Connected(Caps), Created(u32), Started, Rejected(Error), Ignore }
+
+/// Never carry arbitrary server text into errors or events, including descriptions
+/// and unknown codes (servers often include the publish name verbatim).
+priv fn interpret(nodes: Vec<Value>) -> Reply {
+    let name = at_id(nodes,1) ?? return .Ignore
+    let tx = as_uint(nodes,member(nodes,0,"",1)) ?? std.u32.MAX
+    let props = member(nodes,0,"",2)
+    let info = member(nodes,0,"",3)
+    let f = Fields { props, info, data: member(nodes,info,"data",0) }
+    if name.text == "_error" && (tx == 2 || tx == 3) { return .Ignore }
+    if name.text == "_error" || name.text == "close" { return .Rejected(.Refused) }
+    if name.text == "_result" && tx == 4 {
+        let stream = as_uint(nodes,info) ?? 0
+        if stream == 0 { return .Rejected(.StreamId) }
+        return .Created(stream)
+    }
+    let connecting = name.text == "_result" && tx == 1
+    if !connecting && name.text != "onStatus" { return .Ignore }
+    if at_id(nodes,f.lookup(nodes,"level")) is .Some(level) {
+        if level.text == "error" {
+            if at_id(nodes,f.lookup(nodes,"code")) is .Some(code) {
+                if code.text.contains("BadName") { return .Rejected(.BadName) }
+            }
+            return .Rejected(.Refused)
+        }
+    }
+    if at_id(nodes,f.lookup(nodes,"code")) is .Some(code) {
+        if code.text.contains("BadName") { return .Rejected(.BadName) }
+        if connecting && code.text != "NetConnection.Connect.Success" { return .Rejected(.Refused) }
+        if !connecting && code.text == "NetStream.Publish.Start" { return .Started }
+        for word in ["Bad","Reject","Fail","Denied","Unauth","Forbidden","Stop","Closed"] {
+            if code.text.contains(word) { return .Rejected(.Refused) }
+        }
+    }
+    if connecting { .Connected(negotiate(nodes,f)) } else { .Ignore }
+}
+
+test "nested capability masks: explicit refusal overrides wildcard; optional commands can fail" {
+    let body = cmd("_result",1,true)
+    body.push(3)
+    field(mut body,"data")
+    body.push(3)
+    number_field(mut body,"capsEx",2)
+    field(mut body,"audioFourCcInfoMap")
+    body.push(3)
+    number_field(mut body,"*",4)
+    number_field(mut body,"mp4a",2)
+    object_end(mut body)
+    object_end(mut body)
+    object_end(mut body)
+    let assert .Some(nodes) = decode_amf0(body)
+    let assert .Connected(c) = interpret(nodes)
+    assert c.multitrack == .Confirmed && c.mp4a == .Refused && c.opus == .Confirmed
+    assert c.hvc1 == .Unknown
+    let assert .Some(optional) = decode_amf0(cmd("_error",2,true))
+    assert interpret(optional) is .Ignore
+    let bad = cmd("_result",4,true)
+    amf_number(mut bad,std.f64.NAN)
+    let assert .Some(n) = decode_amf0(bad)
+    assert interpret(n) is .Rejected(.StreamId)
+}

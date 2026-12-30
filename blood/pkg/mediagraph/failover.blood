@@ -1,0 +1,142 @@
+/// One machine per source or group. Time is supplied by the caller; a late
+/// sample cannot move either the signal window or the last scene cut backwards.
+namespace mediagraph
+
+@derive(std.Eq, Copy)
+pub enum Failover.State { Live, Degraded, Fallback, Recovering }
+@derive(std.Eq, Copy)
+pub enum Failover.DegradedAction { KeepLive, FreezeLast, Scene(u64) }
+@derive(std.Eq, Copy)
+pub enum Reason { Offline, Stale, Loss, LowBitrate, Degraded }
+@derive(std.Eq, Copy)
+pub enum Transition { SwitchTo { target_id: u64, reason: Reason }, FreezeLast, Restore { target_id: u64 } }
+
+pub struct Failover.Config {
+    pub live_id: u64, pub fallback_id: u64, pub degraded: Failover.DegradedAction = .KeepLive,
+    pub min_bitrate_kbps: u32, pub max_stale_ms: u32, pub max_loss_ppm: u32,
+    pub trip_hold_ms: u64, pub recover_hold_ms: u64, pub min_dwell_ms: u64,
+}
+
+pub struct Failover {
+    priv config: Failover.Config, priv state: Failover.State = .Live, priv last: u64 = 0,
+    priv bad_since: Option<u64> = .None, priv good_since: Option<u64> = .None,
+    priv last_cut: Option<u64> = .None, priv altered: bool = false,
+}
+
+pub fn Failover.new(config: Failover.Config) -> Failover { Failover { config: config.clone() } }
+pub fn Failover.state(f: Failover) -> Failover.State { f.state }
+
+priv fn unhealthy(c: Failover.Config, h: capture.Health) -> Option<Reason> {
+    if h.state is .Offline { return .Some(.Offline) }
+    if h.stale_ms > c.max_stale_ms { return .Some(.Stale) }
+    if h.loss_ppm > c.max_loss_ppm { return .Some(.Loss) }
+    if h.bitrate_kbps < c.min_bitrate_kbps { return .Some(.LowBitrate) }
+    if h.state is .Degraded { return .Some(.Degraded) }
+    .None
+}
+
+/// A degraded action fires once per disruption. Recovery from a short dropout
+/// also needs an uninterrupted good interval. No action means keep showing
+/// the current scene, including throughout a failed recovery attempt.
+pub fn Failover.observe(mut f: Failover, now_ms: u64, health: capture.Health) -> Option<Transition> {
+    if now_ms < f.last { return .None }
+    f.last = now_ms
+    let c = f.config.clone()
+    let ready = now_ms.saturating_sub(f.last_cut ?? 0) >= c.min_dwell_ms || f.last_cut.is_none()
+    if unhealthy(c, health) is .Some(reason) {
+        f.good_since = .None
+        if f.state is .Fallback | .Recovering {
+            f.state = .Fallback
+            return .None
+        }
+        f.state = .Degraded
+        let since = f.bad_since ?? now_ms
+        f.bad_since = .Some(since)
+        if !ready { return .None }
+        if now_ms - since >= c.trip_hold_ms {
+            f.state = .Fallback
+            f.altered = true
+            f.last_cut = .Some(now_ms)
+            return .Some(.SwitchTo { target_id: c.fallback_id, reason })
+        }
+        if f.altered || c.degraded is .KeepLive { return .None }
+        f.altered = true
+        f.last_cut = .Some(now_ms)
+        if c.degraded is .Scene(id) { return .Some(.SwitchTo { target_id: id, reason }) }
+        return .Some(.FreezeLast)
+    }
+    f.bad_since = .None
+    if f.state is .Live { return .None }
+    if f.state is .Fallback { f.state = .Recovering }
+    let since = f.good_since ?? now_ms
+    f.good_since = .Some(since)
+    if now_ms - since < c.recover_hold_ms || (!ready && f.altered) { return .None }
+    f.state = .Live
+    f.good_since = .None
+    if !f.altered { return .None }
+    f.altered = false
+    f.last_cut = .Some(now_ms)
+    .Some(.Restore { target_id: c.live_id })
+}
+
+priv fn phone() -> Failover.Config {
+    Failover.Config { live_id: 1, fallback_id: 3, degraded: .FreezeLast, min_bitrate_kbps: 500,
+        max_stale_ms: 800, max_loss_ppm: 40000, trip_hold_ms: 2000, recover_hold_ms: 5000, min_dwell_ms: 1000 }
+}
+
+test "phone freezes, cuts to BRB, cancels a false recovery and restores only on stable signal" {
+    let f = Failover.new(phone())
+    let ok = capture.Health { state: .Healthy, bitrate_kbps: 1800 }
+    let low = capture.Health { bitrate_kbps: 499, ..ok }
+    let down = capture.Health { state: .Offline, ..ok }
+    assert f.observe(0, ok).is_none()
+    assert f.observe(100, low) == .Some(.FreezeLast) && f.state() is .Degraded
+    assert f.observe(2099, down).is_none()
+    assert f.observe(2100, down) == .Some(.SwitchTo { target_id: 3, reason: .Offline })
+    assert f.observe(3000, ok).is_none() && f.state() is .Recovering
+    assert f.observe(7999, low).is_none() && f.state() is .Fallback
+    assert f.observe(8000, ok).is_none()
+    assert f.observe(12999, ok).is_none()
+    assert f.observe(13000, ok) == .Some(.Restore { target_id: 1 }) && f.state() is .Live
+    assert f.observe(13001, low).is_none() && f.observe(13999, low).is_none()
+    assert f.observe(14000, low) == .Some(.FreezeLast)
+}
+
+test "oscillating bitrate never ratchets into fallback or repeatedly switches a degraded scene" {
+    let f = Failover.new(Failover.Config { degraded: .Scene(2), ..phone() })
+    let ok = capture.Health { state: .Healthy, bitrate_kbps: 500, loss_ppm: 40000, stale_ms: 800 }
+    let low = capture.Health { bitrate_kbps: 499, ..ok }
+    assert f.observe(0, low) == .Some(.SwitchTo { target_id: 2, reason: .LowBitrate })
+    for i in 1u64..100 {
+        assert f.observe(i * 400, if i % 2 == 0 { low } else { ok }).is_none()
+    }
+    assert f.observe(44600, ok) == .Some(.Restore { target_id: 1 })
+    assert f.observe(400, low).is_none() && f.state() is .Live
+    assert unhealthy(phone(), capture.Health { stale_ms: 801, ..ok }) == .Some(.Stale)
+    assert unhealthy(phone(), capture.Health { loss_ppm: 40001, ..ok }) == .Some(.Loss)
+}
+
+test "Failover fuzz: arbitrary telemetry respects cut dwell and target identity" (seed: u64, mut t: std.Tape) {
+    let cfg = Failover.Config { trip_hold_ms: t.pick(4000), recover_hold_ms: t.pick(8000),
+        min_dwell_ms: t.pick(3000), ..phone() }
+    let f = Failover.new(cfg)
+    let now = seed
+    let cut: Option<u64> = .None
+    for _ in 0..48 {
+        now = if t.pick(12) == 0 { t.pick_any() } else { now.saturating_add(t.pick(4000)) }
+        let h = capture.Health { state: if t.pick(8) == 0 { .Offline } else { .Healthy },
+            bitrate_kbps: t.pick(4000).to_u32(), stale_ms: t.pick(1000).to_u32(), loss_ppm: t.pick(50000).to_u32() }
+        let prior = f.state()
+        let action = f.observe(now, h)
+        assert now >= f.last || (action.is_none() && prior == f.state())
+        if action is .Some(change) {
+            if cut is .Some(last) { assert now >= last && now - last >= cfg.min_dwell_ms }
+            cut = .Some(now)
+            match change {
+                .SwitchTo { target_id, .. } => assert target_id == cfg.fallback_id && f.state() is .Fallback,
+                .Restore { target_id } => assert target_id == cfg.live_id && unhealthy(cfg, h).is_none(),
+                .FreezeLast => assert f.state() is .Degraded,
+            }
+        }
+    }
+}

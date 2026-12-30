@@ -1,0 +1,158 @@
+/// Value descriptors. Times are signed ticks in a stream's negotiated timebase.
+namespace frame
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { InvalidDimensions, Overflow, InvalidLayout, InvalidCapacity, Exhausted, Stale, InUse }
+
+@derive(std.Eq, Copy)
+pub enum PixelFormat {
+    Bgra8, Rgba8, Rgba16Float, Rgb10A2, Nv12, P010, P210, Uyvy, V210, I420, I444, Gray8,
+}
+
+pub fn PixelFormat.bit_depth(f: PixelFormat) -> u8 {
+    match f {
+        .Rgba16Float => 16,
+        .Rgb10A2 | .P010 | .P210 | .V210 => 10,
+        .Bgra8 | .Rgba8 | .Nv12 | .Uyvy | .I420 | .I444 | .Gray8 => 8,
+    }
+}
+
+pub fn PixelFormat.planes(f: PixelFormat) -> u8 {
+    match f {
+        .Nv12 | .P010 | .P210 => 2,
+        .I420 | .I444 => 3,
+        .Bgra8 | .Rgba8 | .Rgba16Float | .Rgb10A2 | .Uyvy | .V210 | .Gray8 => 1,
+    }
+}
+
+pub fn PixelFormat.has_alpha(f: PixelFormat) -> bool {
+    f is .Bgra8 || f is .Rgba8 || f is .Rgba16Float || f is .Rgb10A2
+}
+
+pub fn PixelFormat.is_yuv(f: PixelFormat) -> bool { !f.has_alpha() && f != .Gray8 }
+
+/// Minimum storage with no stride padding. Round each chroma plane and each
+/// packed group up independently per row (six pixels per 16 bytes for v210).
+pub fn PixelFormat.bytes_per_frame_packed(f: PixelFormat, w: u32, h: u32) -> u64 fails { Error } {
+    if w == 0 || h == 0 { fail .InvalidDimensions }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let pixels = width * height
+    let half = (width + 1) / 2
+    let chroma = half * ((height + 1) / 2) * 2
+    try {
+        match f {
+            .Bgra8 | .Rgba8 | .Rgb10A2 => pixels.checked_mul(4)?,
+            .Rgba16Float => pixels.checked_mul(8)?,
+            .Nv12 | .I420 => pixels.checked_add(chroma)?,
+            .P010 => pixels.checked_add(chroma)?.checked_mul(2)?,
+            .P210 => pixels.checked_add(half * 2 * height)?.checked_mul(2)?,
+            .Uyvy => (half * height).checked_mul(4)?,
+            .V210 => (((width + 5) / 6) * height).checked_mul(16)?,
+            .I444 => pixels.checked_mul(3)?,
+            .Gray8 => pixels,
+        }
+    } catch { std.Overflow {} => fail .Overflow }
+}
+
+@derive(std.Eq, Copy)
+pub enum Primaries { Bt709, Bt601, DisplayP3, Bt2020 }
+@derive(std.Eq, Copy)
+pub enum Transfer { Srgb, Bt709, Pq, Hlg, Linear }
+@derive(std.Eq, Copy)
+pub enum Matrix { Rgb, Bt709, Bt601, Bt2020Ncl }
+@derive(std.Eq, Copy)
+pub enum Range { Limited, Full }
+@derive(std.Eq, Copy)
+pub enum ChromaSite { Left, Center, TopLeft }
+
+/// Chromaticities are in units of 1/50000, mastering luminance in 1/10000 cd/m².
+@derive(std.Eq, Copy)
+pub struct HdrMeta.Mdcv {
+    pub red: (u16, u16), pub green: (u16, u16), pub blue: (u16, u16), pub white: (u16, u16),
+    pub min_luminance: u32, pub max_luminance: u32,
+}
+
+@derive(std.Eq, Copy)
+pub struct HdrMeta.Clli { pub max_cll: u16, pub max_fall: u16 }
+
+@derive(std.Eq, Copy)
+pub struct HdrMeta { pub mdcv: Option<HdrMeta.Mdcv>, pub clli: Option<HdrMeta.Clli> }
+
+@derive(std.Eq, Copy)
+pub struct ColorInfo {
+    pub primaries: Primaries, pub transfer: Transfer, pub matrix: Matrix,
+    pub range: Range, pub chroma_site: ChromaSite, pub hdr: Option<HdrMeta>,
+}
+
+pub fn ColorInfo.bt709() -> ColorInfo {
+    ColorInfo { primaries: .Bt709, transfer: .Bt709, matrix: .Bt709,
+                range: .Limited, chroma_site: .Left, hdr: .None }
+}
+
+pub fn ColorInfo.is_hdr(c: ColorInfo) -> bool { c.transfer is .Pq || c.transfer is .Hlg }
+
+pub fn ColorInfo.needs_wide_precision(c: ColorInfo) -> bool {
+    c.is_hdr() || c.transfer is .Linear || c.primaries is .Bt2020 || c.primaries is .DisplayP3
+}
+
+@derive(std.Eq, Copy)
+pub enum SampleFormat { F32Planar, I16, I24, I32 }
+
+@derive(std.Eq, Copy)
+pub struct AudioLayout { pub channels: u8, pub sample_rate: u32, pub channel_mask: u64 }
+
+/// Zero mask means discrete channels with no speaker assignments.
+pub fn AudioLayout.validate(a: AudioLayout) fails { Error } {
+    if a.channels == 0 || a.channels > 64 || a.sample_rate == 0 ||
+       (a.channel_mask != 0 && a.channel_mask.popcount() != a.channels.to_u64()) { fail .InvalidLayout }
+}
+
+@derive(std.Eq, Copy)
+pub struct SurfaceDesc.Flags { pub key_fill_alpha: bool, pub discontinuity: bool }
+
+@derive(std.Eq)
+pub struct SurfaceDesc {
+    pub width: u32, pub height: u32, pub format: PixelFormat, pub color: ColorInfo,
+    pub token: Token, pub pts: i64, pub duration: i64, pub epoch: u64, pub flags: SurfaceDesc.Flags,
+}
+
+@derive(std.Eq, Copy)
+pub struct AudioDesc {
+    pub layout: AudioLayout, pub format: SampleFormat, pub samples: u32,
+    pub token: Token, pub pts: i64, pub duration: i64, pub epoch: u64,
+}
+
+@derive(std.Eq, Copy)
+pub enum PacketDesc.Kind { Key, Inter, Disposable, Config, Eos }
+
+@derive(std.Eq, Copy)
+pub struct PacketDesc {
+    pub token: Token, pub len: u64, pub pts: i64, pub dts: i64, pub duration: i64,
+    pub epoch: u64, pub kind: PacketDesc.Kind, pub track: u32,
+}
+
+@derive(Copy)
+pub struct Epoch { priv minimum: u64 }
+pub fn Epoch.new(minimum: u64) -> Epoch { Epoch { minimum } }
+pub fn Epoch.minimum(e: Epoch) -> u64 { e.minimum }
+pub fn Epoch.advance(mut e: Epoch, next: u64) -> bool {
+    if next <= e.minimum { return false }
+    e.minimum = next
+    true
+}
+pub fn is_current(item_epoch: u64, min_epoch: u64) -> bool { item_epoch >= min_epoch }
+
+test "formats preserve odd chroma edges and reject size overflow" {
+    assert PixelFormat.Nv12.bytes_per_frame_packed(3, 3)? == 17
+    assert PixelFormat.P010.bytes_per_frame_packed(3, 3)? == 34
+    assert PixelFormat.P210.bytes_per_frame_packed(3, 3)? == 42
+    assert PixelFormat.V210.bytes_per_frame_packed(7, 2)? == 64
+    assert (try PixelFormat.Rgba16Float.bytes_per_frame_packed(std.u32.MAX, std.u32.MAX)).is_err()
+    assert PixelFormat.Rgb10A2.has_alpha() && PixelFormat.Rgb10A2.bit_depth() == 10
+    assert PixelFormat.I420.planes() == 3 && PixelFormat.I420.is_yuv()
+    let c = ColorInfo { transfer: .Pq, ..ColorInfo.bt709() }
+    assert c.is_hdr() && c.needs_wide_precision()
+    let e = Epoch.new(4)
+    assert e.advance(6) && !e.advance(5) && !is_current(5, e.minimum())
+}

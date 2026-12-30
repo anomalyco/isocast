@@ -1,0 +1,250 @@
+/// Hybrid publication protocol: a commit binds the canonical index only.
+namespace mp4
+
+priv fn ftyp(container: Container) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(36)
+    let p = open_box(mut v, "ftyp")
+    if container == .Mov {
+        v.push_str("qt  "); v.push_u32_be(0); v.push_str("qt  ")
+    } else {
+        v.push_str("mp42"); v.push_u32_be(1); v.push_str("mp42mp41isomiso6")
+    }
+    v.push_str("isw2"); close_box(mut v, p)
+    v
+}
+
+priv fn placeholder() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(16)
+    v.push_u32_be(16); v.push_str("free"); v.push_u64_be(0)
+    v
+}
+
+priv fn patch_header(size: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(16)
+    v.push_u32_be(1); v.push_str("mdat"); v.push_u64_be(size)
+    v
+}
+
+priv fn commit_prefix(seq: u32, at: u64, end: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64)
+    v.push_u32_be(64); v.push_str("icmt"); v.push_u32_be(V1)
+    v.push_u32_be(seq); v.push_u64_be(at); v.push_u64_be(end)
+    v
+}
+
+priv fn write_isct(mut v: Vec<u8>, t: Track) {
+    let timing = full(mut v, "isct", V1)
+    v.push_u64_be(t.skip); v.push_u64_be(t.fragment_shift)
+    close_box(mut v, timing)
+}
+
+priv fn write_isfn(mut v: Vec<u8>, end: u64) {
+    let size = v.len() + 28
+    let p = full(mut v, "isfn", V1)
+    v.push_u64_be(size); v.push_u64_be(end); close_box(mut v, p)
+}
+
+priv fn publish(mut ops: Vec<IoOp>, start: u64, at: u64) {
+    ops.push(.FullSync)
+    ops.push(.WriteAt(start, patch_header(at - start)))
+    ops.push(.FullSync)
+}
+
+// Return true for the Rust subset. Its canonical stsz is always expanded,
+// even when the in-memory column only stores a single repeated size.
+priv fn validate_track(t: Track) -> bool fails { Error } {
+    if t.timescale == 0 || t.fragment_shift > MAX_OFFSET || t.skip > MAX_OFFSET {
+        fail bad("track", "invalid timescale, fragment shift or edit skip")
+    }
+    let e = t.entry.view_of()
+    if e.len() < 36 || e.len() > MAX_ENTRY || std.bytes.load_u32_be(e, 0).to_u64() != e.len()
+        || std.bytes.load_u16_be(e, 14) != 1 {
+        fail bad("stsd", "invalid entry size or data reference")
+    }
+    if t.video {
+        if e.len() < 86 || std.bytes.load_u16_be(e, 32) == 0 || std.bytes.load_u16_be(e, 34) == 0 {
+            fail bad("video.entry", "truncated or zero dimensions")
+        }
+        let avc = matches(e, 4, b"avc1"); let hevc = matches(e, 4, b"hvc1")
+        if !avc && !hevc && !matches(e, 4, b"av01") { return false }
+        let atoms = Span { start: 86, end: e.len() }
+        let codec = if avc { VideoCodec.H264 } else if hevc { VideoCodec.Hevc } else { VideoCodec.Av1 }
+        let config = match codec {
+            .H264 => find_box(e, atoms, b"avcC")?,
+            .Hevc => find_box(e, atoms, b"hvcC")?,
+            .Av1 => find_box(e, atoms, b"av1C")?,
+        }
+        check_config(codec, e[config.start..config.end])?
+        let colr = find_box(e, atoms, b"colr")?
+        if width(colr) == 11 && matches(e, colr.start, b"nclx") { return false }
+        if width(colr) != 10 || !matches(e, colr.start, b"nclc")
+            || word(e, colr, 4)? != 0x0001_0001 || std.bytes.load_u16_be(e, colr.start + 8) != 1 {
+            fail bad("colr", "expected nclx or Rec. 709 nclc")
+        }
+        return avc || hevc
+    }
+    let channels = std.bytes.load_u16_be(e, 24)
+    let version = std.bytes.load_u16_be(e, 16)
+    if channels == 0 || version > 2 || (version == 1 && e.len() < 52)
+        || (version == 2 && e.len() < 72)
+        || (version < 2 && (std.bytes.load_u32_be(e, 32) >> 16) != t.timescale) {
+        fail bad("audio.entry", "invalid version, channel count or sample rate")
+    }
+    if matches(e, 4, b"mp4a") {
+        if t.timescale != 48_000 || !std.bytes.eq(e, aac_entry(if version == 1 { Container.Mov } else { Container.Mp4 }, channels)?) {
+            fail bad("mp4a", "expected 48 kHz AAC-LC")
+        }
+        return true
+    }
+    if matches(e, 4, b"Opus") {
+        let d = find_box(e, Span { start: 36, end: e.len() }, b"dOps")?
+        if version != 0 || t.timescale != 48000 || channels > 2 || width(d) != 11
+            || std.bytes.load_u16_be(e, d.start) != channels || !matches(e, d.end - 1, [0u8]) {
+            fail bad("dOps", "expected version 0, 48 kHz and channel mapping family 0")
+        }
+    } else if matches(e, 4, b"fLaC") {
+        let d = find_box(e, Span { start: 36, end: e.len() }, b"dfLa")?
+        if width(d) != 42 || !std.bytes.eq(e, flac_entry(e[d.start + 8..d.end])?) {
+            fail bad("dfLa", "expected one matching STREAMINFO block")
+        }
+    } else if matches(e, 4, b"lpcm") {
+        if version != 2 || std.bytes.load_u64_be(e, 40) != sample_rate_bits(t.timescale)
+            || std.bytes.load_u32_be(e, 48) == 0 {
+            fail bad("lpcm", "expected v2 with matching rate and nonzero channels")
+        }
+    }
+    false
+}
+
+/// created is seconds since 1904-01-01 UTC. Persist the bootstrap before
+/// issuing any sample writes, even if the first packet is unusually large.
+pub fn begin(dialect: Dialect, container: Container, created: u64, move tracks: Vec<Track>, mut ops: Vec<IoOp>)
+    -> Movie fails { Error }
+{
+    let parts = build_indexes(move tracks)?
+    let brand = match dialect { .Isw2 => ftyp(container) }
+    let start = brand.len()
+    brand.push_bytes(placeholder().view_of())
+    let init = moov(container, parts, created, 0)?
+    let end = brand.len() + init.len()
+    ops.push(.WriteAt(0, move brand)); ops.push(.Barrier)
+    ops.push(.WriteAt(start + 16, move init)); ops.push(.Barrier)
+    Movie {
+        container, created, start, end, tracks: move parts, seq: 0, samples: 0, queued: 0,
+        payload: 0, header: 24, budget: initial_budget(), saved_budget: initial_budget(),
+        min_epoch: 0, finished: false,
+    }
+}
+
+pub fn Movie.flush_fragment(mut m: Movie, mut ops: Vec<IoOp>) fails { Error } {
+    if m.finished { fail bad("movie", "already finalized") }
+    if m.queued == 0 { return }
+    fragment_size(m.header, m.payload)?
+    let seq = m.seq + 1
+    let index = Vec.with_capacity<u8>(m.header + 8)
+    let head = open_box(mut index, "moof")
+    let mfhd = full(mut index, "mfhd", 0)
+    index.push_u32_be(seq); close_box(mut index, mfhd)
+    let rel = m.header + 8
+    let id = 0u32
+    for l in m.tracks {
+        id += 1
+        write_traf(mut index, l, id, rel); rel += l.bytes
+    }
+    close_box(mut index, head)
+    if index.len() != m.header { fail bad("moof", "size differs from projection") }
+    let end = add(m.end, rel)?
+    let next = add(end, 64)?
+    let commit = commit_prefix(seq, m.end, end)
+    let hash = std.crypto.Sha256.new()
+    hash.update(index.view_of()); commit.push_bytes(hash.finish())
+    index.put_u32_be(4, 0x6672_6565) // free
+    index.push_u32_be((m.payload + 8).to_u32()); index.push_str("mdat")
+    ops.reserve(m.queued + 5)
+    ops.push(.WriteAt(m.end, move index))
+    let offset = m.end + m.header + 8
+    for l in mut m.tracks {
+        if l.pending.is_empty() { continue }
+        start_chunk(mut l, offset)
+        let pending = std.mem.replace(mut l.pending, Vec.new<SampleMeta>())
+        for s in pending {
+            ops.push(.WritePayloadRef(offset, s.payload_id, s.len))
+            store_sample(mut l, s)
+            offset += s.len.to_u64()
+        }
+        l.pending = move pending
+        end_chunk(mut l)
+    }
+    // A complete icmt commits even an unpublished or torn moof type. Neither
+    // that marker nor publication may overtake the preceding writes.
+    ops.push(.Barrier); ops.push(.WriteAt(end, move commit)); ops.push(.Barrier)
+    ops.push(.WriteAt(m.end + 4, std.bytes.of_str("moof")))
+    m.end = next; m.seq = seq; m.saved_budget = m.budget
+    reset_fragment(mut m)
+}
+
+pub fn Movie.finalize(mut m: Movie, mut ops: Vec<IoOp>) fails { Error } {
+    if m.samples == 0 { fail bad("movie", "no encoded samples") }
+    m.flush_fragment(mut ops)?
+    let flat = moov(m.container, m.tracks, m.created, m.end)?
+    ops.push(.WriteAt(m.end, move flat))
+    publish(mut ops, m.start, m.end)
+    m.finished = true
+}
+
+// Materialize only intersecting metadata writes, including late patches.
+// No payload read is allowed, even on the far side of the 4 GiB boundary.
+priv fn metadata_window(ops: Vec<IoOp>, req: ReadReq) -> Vec<u8> fails { Error } {
+    let data = Vec.filled<u8>(req.len, 0)
+    let end = req.offset + req.len
+    for op in ops {
+        match op {
+            .WriteAt(at, bytes) => {
+                let a = std.num.max(at, req.offset)
+                let b = std.num.min(at + bytes.len(), end)
+                if b > a { data.copy_from_slice(a - req.offset, bytes.view_of(), a - at, b - a) }
+            },
+            .WritePayloadRef(at, _, len) => {
+                if at < end && at + len.to_u64() > req.offset { fail bad("scan", "requested media payload") }
+            },
+            .Barrier | .FullSync => {},
+        }
+    }
+    data
+}
+
+test "72 hours and six GB of payload refs use version 1 clocks, edits and co64" {
+    let ops: Vec<IoOp> = []
+    let m = begin(.Isw2, .Mov, 0, av_tracks(.Mov)?, mut ops)?
+    let span = 3_110_400_000u32
+    for i in 0u64..4u64 {
+        let _ = m.push_sample(row(1, i * span.to_u64(), 1_500_000_000, span, true), mut ops)?
+    }
+    m.finalize(mut ops)?
+    assert m.fragments() == 4 && m.end > 6_000_000_000
+    let size = m.estimated_index_bytes()
+    let flat = metadata_window(ops, ReadReq { offset: m.end, len: size, ticket: 0 })?
+    let data = flat.view_of()
+    let root = next_box(data, 0, size)?
+    let mvhd = find_box(data, root, b"mvhd")?
+    let trak = find_box(data, root, b"trak")?
+    let tkhd = find_box(data, trak, b"tkhd")?
+    let elst = find_box(data, find_box(data, trak, b"edts")?, b"elst")?
+    let mdia = find_box(data, trak, b"mdia")?
+    let mdhd = find_box(data, mdia, b"mdhd")?
+    let stbl = find_box(data, find_box(data, mdia, b"minf")?, b"stbl")?
+    let offsets = find_box(data, stbl, b"co64")?
+    let duration = 12_441_600_000u64
+    assert word(data, mvhd, 0)? == V1 && long_word(data, mvhd, 24)? == duration
+    assert word(data, tkhd, 0)? == V1 + 15 && long_word(data, tkhd, 28)? == duration
+    assert word(data, mdhd, 0)? == V1 && long_word(data, mdhd, 24)? == duration
+    assert word(data, elst, 0)? == V1 && long_word(data, elst, 8)? == duration
+    assert word(data, offsets, 4)? == 4 && long_word(data, offsets, 32)? > 0xffff_ffff
+    let r = RepairReader.new(m.end + size)?
+    while r.next_request() is .Some(req) {
+        let reply = metadata_window(ops, req)?
+        r.feed(req, reply.view_of())?
+    }
+    let plan = RepairReader.plan_repair(move r)?
+    assert plan.state == .Complete && plan.stats.samples == 4 && plan.ops.is_empty()
+}

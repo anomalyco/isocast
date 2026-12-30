@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $PinnedRev = 'c3b7430d145ebedb7248e0b92a86780d14c8c211' # anomalyco/blood tag v0.0.28
 $BloodDir = $PSScriptRoot
-$DefaultTracks = @('sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
-$ValidNames = 'sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
+$DefaultTracks = @('pkg', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
+$ValidNames = 'pkg, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
 
 function Invoke-Native {
     param(
@@ -329,7 +329,7 @@ foreach ($raw in $Only) {
         $t = $item.Trim()
         if (-not $t) { continue }
         switch ($t) {
-            { $_ -in @('sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
+            { $_ -in @('pkg', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
             { $_ -in @('deck', 'plugins/deck') } { Add-Track 'deck' }
             { $_ -in @('gain-wasm', 'plugins/gain-wasm') } { Add-Track 'gain-wasm' }
             'plugins' { Add-Track 'deck'; Add-Track 'gain-wasm' }
@@ -438,6 +438,42 @@ try {
             'ctl' { Note-Skip 'ctl' 'Unix-only (POSIX signal/execve and Unix socket IPC)'; continue }
             'log-relay' { Note-Skip 'log-relay' 'Unix-only (POSIX signal/fcntl/poll; Rust hook is cfg(unix))'; continue }
             'deck' { Note-Skip 'deck' 'Unix-only (getppid/Unix socket; process plugins unsupported on Windows)'; continue }
+
+            'pkg' {
+                Write-Host '==> [pkg]'
+                $pkgStage = Join-Path $scratch 'pkg-ws'
+                if (Test-Path -LiteralPath $pkgStage) {
+                    Remove-Item -LiteralPath $pkgStage -Recurse -Force
+                }
+                Copy-Item -LiteralPath (Join-Path $BloodDir 'pkg') -Destination $pkgStage -Recurse -Force
+                # Drop Unix- and macOS-only leaf packages before loading the workspace.
+                foreach ($rel in @(
+                    'mediaio\posix', 'ipc\unix', 'reactor\posix',
+                    'frame\iosurface', 'compositor\metal', 'audiograph\coreaudio',
+                    'codec\vt', 'codec\audiotoolbox', 'capture\sck', 'capture\avf',
+                    'display\calayer'
+                )) {
+                    $drop = Join-Path $pkgStage $rel
+                    if (Test-Path -LiteralPath $drop) {
+                        Remove-Item -LiteralPath $drop -Recurse -Force
+                    }
+                }
+                $db = Join-Path $dbRoot 'pkg'
+                Push-Location -LiteralPath $pkgStage
+                try {
+                    Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'pkg load'
+                    Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'pkg check'
+                    if ($Check) {
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, 'lint', '.') -Label 'pkg lint'
+                    }
+                    if ($Test) {
+                        Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'pkg test'
+                    }
+                } finally {
+                    Pop-Location
+                }
+                $ran.Add('pkg')
+            }
 
             'sdk' {
                 Write-Host '==> [sdk]'

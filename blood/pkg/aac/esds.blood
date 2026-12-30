@@ -1,0 +1,69 @@
+namespace aac
+
+/// MPEG-4 descriptors use big-endian groups of seven, with up to four size bytes.
+priv fn descriptor(d: [u8], tag: u8) -> [u8] fails { Error } {
+    if d.len() < 2 { fail .Truncated }
+    if d[0] != tag { fail .Malformed }
+    let n = 0u64
+    for i in 1..5u64 {
+        if i >= d.len() { fail .Truncated }
+        n = (n << 7) | (d[i] & 127).to_u64()
+        if d[i] < 128 {
+            let start = i + 1
+            if n > d.len() - start { fail .Truncated }
+            return d[start..(start + n)]
+        }
+    }
+    fail .Malformed
+}
+
+/// Input is the esds box payload, including version and flags.
+pub fn asc_from_esds(data: [u8]) -> [u8] fails { Error } {
+    if data.len() < 4 { fail .Truncated }
+    if std.bytes.load_u32_be(data, 0) != 0 { fail .Unsupported }
+    let es = descriptor(data[4..], 3)?
+    if es.len() < 3 { fail .Truncated }
+    let at = if (es[2] & 128) != 0 { 5u64 } else { 3u64 }
+    if (es[2] & 64) != 0 {
+        if at >= es.len() { fail .Truncated }
+        at += es[at].to_u64() + 1
+    }
+    if (es[2] & 32) != 0 { at += 2 }
+    if at > es.len() { fail .Truncated }
+    let decoder = descriptor(es[at..], 4)?
+    if decoder.len() < 13 { fail .Truncated }
+    if decoder[0] != 64 || (decoder[1] >> 2) != 5 { fail .Unsupported }
+    descriptor(decoder[13..], 5)?
+}
+
+priv fn tag(mut out: Vec<u8>, kind: u8, n: u64) {
+    out.push(kind)
+    for i in 0..3u64 { out.push(128 | (n >> (21 - 7 * i)).to_u8()) }
+    out.push(n.to_u8() & 127)
+}
+
+/// Version zero esds payload with ES_ID 1 and predefined MP4 SL configuration.
+pub fn esds(asc: [u8], max_bitrate: u32, avg_bitrate: u32) -> Vec<u8> fails { Error } {
+    if asc.len() > 0x0fffffff - 32 { fail .Overflow }
+    let _ = AudioSpecificConfig.parse(asc)?
+    let out: Vec<u8> = [0,0,0,0]
+    tag(mut out, 3, asc.len() + 32)
+    out.push_bytes([0u8,1,0])
+    tag(mut out, 4, asc.len() + 18)
+    out.push_bytes([64u8,21,0,0,0])
+    out.push_u32_be(max_bitrate)
+    out.push_u32_be(avg_bitrate)
+    tag(mut out, 5, asc.len())
+    out.push_bytes(asc)
+    tag(mut out, 6, 1)
+    out.push(2)
+    out
+}
+
+test "esds and trailing sync extension retain exact bytes" {
+    let data: Vec<u8> = []
+    let _ = data.push_hex_decoded("000000000380808025000100048080801740150000000001f40000000d2f0580808005119056e500068080800102")?
+    let asc = asc_from_esds(data)?
+    let c = AudioSpecificConfig.parse(asc)?
+    assert c.sample_rate == 48000 && c.channels() == 2 && esds(c.build()?,128000,3375)? == data
+}

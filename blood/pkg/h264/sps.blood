@@ -1,0 +1,165 @@
+namespace h264
+
+/// Dimensions in luma samples. Colour code 2 means unspecified.
+pub struct Sps {
+    pub profile_idc: u8, pub constraint_flags: u8, pub level_idc: u8
+    pub frame_mbs_only_flag: bool = true, pub max_num_ref_frames: u32 = 0
+    pub fixed_frame_rate: bool = false
+    pub sps_id: u32 = 0, pub chroma_format_idc: u32 = 1
+    pub bit_depth_luma: u32 = 8, pub bit_depth_chroma: u32 = 8
+    pub coded_width: u32 = 0, pub coded_height: u32 = 0
+    pub width: u32 = 0, pub height: u32 = 0
+    pub sar: (u32, u32)
+    pub video_full_range: bool = false, pub colour_primaries: u32 = 2
+    pub transfer_characteristics: u32 = 2, pub matrix_coefficients: u32 = 2
+    pub chroma_sample_loc_type: u32 = 0
+    pub num_units_in_tick: u32 = 0, pub time_scale: u32 = 0
+}
+
+pub fn Sps.rfc6381_codec_string(s: Sps) -> str {
+    let out = "avc1."
+    for x in [s.profile_idc, s.constraint_flags, s.level_idc] { std.text.push_hex_u64(mut out, x.to_u64(), 2) }
+    out
+}
+
+priv fn scaling_lists(mut r: BitReader, chroma: u32) fails { Error } {
+    let count = if chroma == 3 { 12u32 } else { 8u32 }
+    for i in 0..count {
+        if !r.flag()? { continue }
+        let last = 8i32
+        let size = if i < 6 { 16u32 } else { 64u32 }
+        for _ in 0..size {
+            let delta = r.se()?
+            if delta < -128 || delta > 127 { fail .Malformed }
+            last = (last + delta + 256) % 256
+            if last == 0 { break }
+        }
+    }
+}
+
+/// Parse a complete type 7 NAL, without a length or start code.
+pub fn Sps.parse(nal: [u8]) -> Sps fails { Error } {
+    if Header.parse(nal)?.kind != .Sps { fail .Malformed }
+    let bytes = unescape(nal[1..])?
+    let r = BitReader.new(bytes)
+    let s = Sps { sar: (0, 0), profile_idc: r.read(8)?.to_u8(), constraint_flags: r.read(8)?.to_u8(), level_idc: r.read(8)?.to_u8() }
+    s.sps_id = bounded(mut r, 31)?
+    let separate = false
+    match s.profile_idc {
+        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244 => {
+            s.chroma_format_idc = bounded(mut r, 3)?
+            if s.chroma_format_idc == 3 { separate = r.flag()? }
+            s.bit_depth_luma = 8 + bounded(mut r, 6)?
+            s.bit_depth_chroma = 8 + bounded(mut r, 6)?
+            let _ = r.flag()?
+            if r.flag()? { scaling_lists(mut r, s.chroma_format_idc)? }
+        },
+        _ => (),
+    }
+    let _ = bounded(mut r, 12)?
+    match r.ue()? {
+        0 => { let _ = bounded(mut r, 12)? },
+        1 => {
+            let _ = r.flag()?
+            let _ = r.se()?
+            let _ = r.se()?
+            let count = bounded(mut r, 255)?
+            for _ in 0..count { let _ = r.se()? }
+        },
+        2 => (),
+        _ => fail .Malformed,
+    }
+    s.max_num_ref_frames = bounded(mut r, 16)?
+    let _ = r.flag()?
+    s.coded_width = (bounded(mut r, 65535)? + 1) * 16
+    s.coded_height = (bounded(mut r, 65535)? + 1) * 16
+    s.frame_mbs_only_flag = r.flag()?
+    if !s.frame_mbs_only_flag {
+        let _ = r.flag()?
+        s.coded_height *= 2
+    }
+    let _ = r.flag()?
+    let chroma = if separate { 0u32 } else { s.chroma_format_idc }
+    let fields = if s.frame_mbs_only_flag { 1u64 } else { 2u64 }
+    crop(mut r, mut s, chroma, fields)?
+    if r.flag()? { vui(mut r, mut s)? }
+    s
+}
+
+priv fn bounded(mut r: BitReader, max: u32) -> u32 fails { Error } {
+    let v = r.ue()?
+    if v > max { fail .Malformed }
+    v
+}
+
+priv fn crop(mut r: BitReader, mut s: Sps, chroma: u32, fields: u64) fails { Error } {
+    let dx = 0u64
+    let dy = 0u64
+    if r.flag()? {
+        let x = if chroma == 1 || chroma == 2 { 2u64 } else { 1u64 }
+        let y = if chroma == 1 { 2u64 } else { 1u64 }
+        dx = (r.ue()?.to_u64() + r.ue()?.to_u64()) * x
+        dy = (r.ue()?.to_u64() + r.ue()?.to_u64()) * y * fields
+    }
+    if dx >= s.coded_width.to_u64() || dy >= s.coded_height.to_u64() { fail .Malformed }
+    s.width = s.coded_width - dx.to_u32()
+    s.height = s.coded_height - dy.to_u32()
+}
+
+/// Parse VUI through timing_info; absent aspect ratio and timing use zero pairs.
+priv fn vui(mut r: BitReader, mut s: Sps) fails { Error } {
+    if r.flag()? {
+        let idc = r.read(8)?
+        let ratios: [(u32,u32); 17] = [(0,0),(1,1),(12,11),(10,11),(16,11),(40,33),
+            (24,11),(20,11),(32,11),(80,33),(18,11),(15,11),(64,33),(160,99),(4,3),(3,2),(2,1)]
+        if idc == 255 { s.sar = (r.read(16)?, r.read(16)?) }
+        else if idc < 17 { s.sar = ratios[idc.to_u64()] }
+    }
+    if r.flag()? { let _ = r.flag()? }
+    if r.flag()? {
+        let _ = r.read(3)?
+        s.video_full_range = r.flag()?
+        if r.flag()? {
+            s.colour_primaries = r.read(8)?
+            s.transfer_characteristics = r.read(8)?
+            s.matrix_coefficients = r.read(8)?
+        }
+    }
+    if r.flag()? {
+        s.chroma_sample_loc_type = bounded(mut r, 5)?
+        let _ = bounded(mut r, 5)?
+    }
+    if r.flag()? {
+        s.num_units_in_tick = r.read(32)?
+        s.time_scale = r.read(32)?
+        if s.num_units_in_tick == 0 || s.time_scale == 0 { fail .Malformed }
+        s.fixed_frame_rate = r.flag()?
+    }
+}
+
+/// Annex A, progressive frames, Baseline/Main bitrate limits. Returns level_idc
+/// for ordinary levels (1b requires a separate constraint flag). DPB depends on the encoder.
+pub fn min_level_for(w: u32, h: u32, fps_num: u32, fps_den: u32, kbps: u32) -> u8 fails { Error } {
+    if w == 0 || h == 0 || fps_num == 0 || fps_den == 0 { fail .Malformed }
+    let x = (w.to_u64() + 15) / 16
+    let y = (h.to_u64() + 15) / 16
+    // level, MaxFS, MaxMBPS, MaxBR
+    let limits: [(u8,u64,u64,u32); 19] = [
+        (10,99,1485,64),(11,396,3000,192),(12,396,6000,384),(13,396,11880,768),
+        (20,396,11880,2000),(21,792,19800,4000),(22,1620,20250,4000),
+        (30,1620,40500,10000),(31,3600,108000,14000),(32,5120,216000,20000),
+        (40,8192,245760,20000),(41,8192,245760,50000),(42,8704,522240,50000),
+        (50,22080,589824,135000),(51,36864,983040,240000),(52,36864,2073600,240000),
+        (60,139264,4177920,240000),(61,139264,8355840,480000),(62,139264,16711680,800000)]
+    for l in limits {
+        if x * y <= l.1 && x * x <= 8 * l.1 && y * y <= 8 * l.1 && kbps <= l.3
+            && x * y * fps_num.to_u64() <= l.2 * fps_den.to_u64() { return l.0 }
+    }
+    fail .Unsupported
+}
+
+test "level constraints include macroblock rounding and rational rate" {
+    assert min_level_for(1920,1080,60000,1001,8000)? == 42
+    assert min_level_for(1280,720,30,1,5000)? == 31
+    assert (try min_level_for(0xffffffff,0xffffffff,0xffffffff,1,0)) is .Err(.Unsupported)
+}

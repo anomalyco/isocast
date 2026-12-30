@@ -1,0 +1,138 @@
+namespace isocast.advisor
+
+priv fn db(value: i32) -> str {
+    let n = value.to_i64()
+    if n < 0 { "-${tenths((-n).to_u64())}" } else { tenths(n.to_u64()) }
+}
+
+priv fn clipped(levels: Levels) -> bool {
+    (levels.peak ?? std.i32.MIN) >= -1 || (levels.true_peak ?? std.i32.MIN) > -10
+}
+
+priv fn peak_text(levels: Levels) -> str {
+    if levels.true_peak is .Some(p) && p > -10 { "True peak ${db(p)} dBTP exceeds −1.0 dBTP." }
+    else { "Peak ${db(levels.peak ?? 0)} dBFS reaches the −0.1 dBFS limit." }
+}
+
+priv fn limiter(bus: AudioBus) -> FixOption {
+    option("Limit at −1 dBTP", "Reduces the loudest peaks.", .AddLimiter { bus_id: bus.id.clone(), ceiling_tenths: -10 })
+}
+
+priv fn audio_rules(mut r: Report, s: Snapshot, streaming: bool) {
+    let music = false
+    for input in s.audio_inputs {
+        if !input.active { continue }
+        if !input.muted && input.kind is .Desktop | .Music { music = true }
+        if input.kind is .Mic && input.primary && (s.telemetry.live || s.telemetry.pre_live) && (input.muted || input.silent) {
+            advise(mut r, "audio.muted_or_silent_mic", input.id, .Critical, .Audio, "Primary mic is inaudible",
+                "The primary mic contributes 0 audible channels to the live mix.",
+                option("Check microphone routing", "Confirm the microphone before unmuting.", .RouteMic { input_id: input.id.clone() }))
+        }
+        if input.muted { continue }
+        let levels = input.levels
+        if clipped(levels) {
+            advise(mut r, "audio.clipping", input.id, .Warning, .Audio, "Input has no peak headroom", peak_text(levels),
+                option("Lower input gain by 6 dB", "Clipping before capture needs lower hardware gain.",
+                    .SetInputGainDelta { input_id: input.id.clone(), tenths: -60 }))
+        } else if input.kind is .Mic && input.speech && !input.silent &&
+            ((levels.lufs ?? 0) < -300 || (levels.peak ?? 0) < -240) {
+            let low = if levels.lufs is .Some(l) && l < -300 { "Speech measures ${db(l)} LUFS, below −30 LUFS." }
+                else { "Speech peaks at ${db(levels.peak ?? 0)} dBFS, below −24 dBFS." }
+            let ceiling = std.num.max(levels.peak ?? -70, levels.true_peak ?? -70)
+            let gain = std.num.clamp(-10i64 - ceiling.to_i64(), 0i64, 60i64).to_i32()
+            let actions: Vec<FixOption> = []
+            if gain > 0 {
+                actions.push(option("Raise gain by ${db(gain)} dB", "Also raises background noise.",
+                    .SetInputGainDelta { input_id: input.id.clone(), tenths: gain }))
+            }
+            finding(mut r, "audio.too_quiet", input.id, .Warning, .Audio, "Speech is too quiet", move low, Impact {}, move actions)
+        }
+        if input.kind is .Mic && input.stereo && input.live_channels is .Some(1) {
+            advise(mut r, "audio.mono_left_only", input.id, .Warning, .Audio, "Mic is audible on one side",
+                "Only 1 of 2 input channels carries signal.",
+                option("Center the live channel", "Replaces the stereo pair with mono.", .SetAudioMono { input_id: input.id.clone() }))
+        }
+        if input.hfp || (input.bluetooth && input.sample_rate > 0 && input.sample_rate <= 16000) {
+            advise(mut r, "audio.bluetooth_hfp", input.id, .Warning, .Audio, "Headset is in call mode",
+                "The Bluetooth mic uses a ${input.sample_rate} Hz call path instead of full-band audio.",
+                option("Select a separate microphone", "Requires another input.", .RouteMic { input_id: input.id.clone() }))
+        } else if input.sample_rate > 0 && s.machine.mix_hz > 0 && input.sample_rate != s.machine.mix_hz {
+            advise(mut r, "audio.sample_rate_mismatch", input.id, .Suggestion, .Audio, "Audio needs resampling",
+                "ASRC prevents drift while converting ${input.sample_rate} Hz to ${s.machine.mix_hz} Hz.",
+                option("Match mix rate", "Requires device support.", .SetInputRate { input_id: input.id.clone(), hz: s.machine.mix_hz }))
+        }
+    }
+    for bus in s.audio_buses {
+        if clipped(bus.levels) {
+            advise(mut r, "audio.clipping", bus.id, .Warning, .Audio, "Bus peaks exceed headroom", peak_text(bus.levels), limiter(bus))
+        } else if bus.program && streaming && !bus.limiter {
+            advise(mut r, "audio.missing_limiter", bus.id, .Warning, .Audio, "Program bus has no limiter",
+                "Peaks can exceed the −1 dBTP live ceiling.", limiter(bus))
+        }
+        if bus.monitor_device_id.is_empty() { continue }
+        for input in s.audio_inputs {
+            if input.active && !input.muted && input.kind is .Desktop && !input.exclude_self && input.device_id == bus.monitor_device_id {
+                advise(mut r, "audio.monitor_feedback_loop", bus.id, .Critical, .Audio, "Monitor feeds desktop capture",
+                    "Device ${input.device_id} returns the monitor signal to the mix on every pass.",
+                    option("Disable monitoring on this bus", "Removes the local monitor feed.", .DisableMonitorLoop { bus_id: bus.id.clone() }))
+                break
+            }
+        }
+    }
+    if music {
+        for o in s.outputs {
+            if o.active && o.kind is .Stream && (o.ingest.service is .Twitch || o.ingest.vod) && !o.split_vod {
+                advise(mut r, "audio.missing_vod_split", o.id, .Warning, .Audio, "Replay includes desktop audio",
+                    "One shared track sends desktop or music audio to both live and replay.",
+                    option("Split the replay track", "Excludes desktop and music from the replay.", .SplitVodTrack { output_id: o.id.clone() }))
+            }
+        }
+    }
+}
+
+test "speech guardrails separate peak, true peak, quiet, silence and live mute" {
+    let s = studio_setup()
+    s.audio_inputs[0].levels = Levels { peak: .Some(-1) }
+    assert has(analyze(s, Options {}), "audio.clipping")
+    s.audio_inputs[0].levels = Levels { peak: .Some(-15), true_peak: .Some(-10) }
+    assert !has(analyze(s, Options {}), "audio.clipping")
+    s.audio_inputs[0].levels.true_peak = .Some(-9)
+    assert has(analyze(s, Options {}), "audio.clipping")
+    s.audio_inputs[0].levels = Levels { peak: .Some(-260), lufs: .Some(-345) }
+    assert has(analyze(s, Options {}), "audio.too_quiet")
+    s.audio_inputs[0].silent = true
+    let silent = analyze(s, Options {})
+    assert has(silent, "audio.muted_or_silent_mic") && !has(silent, "audio.too_quiet")
+    s.audio_inputs[0].silent = false
+    s.audio_inputs[0].muted = true
+    s.telemetry = Telemetry { pre_live: true }
+    assert has(analyze(s, Options {}), "audio.muted_or_silent_mic")
+}
+
+test "one-sided mic, feedback, replay and program protection converge independently" {
+    let s = studio_setup()
+    s.audio_buses[0].limiter = false
+    s.audio_buses[0].monitor_device_id = "phones"
+    s.audio_inputs[0].stereo = true
+    s.audio_inputs[0].live_channels = .Some(1)
+    s.audio_inputs.push(AudioInput { id: "desktop", device_id: "phones", kind: .Desktop, exclude_self: false })
+    assert converges(s, "audio.missing_limiter")
+    assert converges(s, "audio.mono_left_only")
+    assert converges(s, "audio.monitor_feedback_loop")
+    assert converges(s, "audio.missing_vod_split")
+    s.audio_inputs[1].exclude_self = true
+    assert !has(analyze(s, Options {}), "audio.monitor_feedback_loop")
+}
+
+test "HFP supersedes a benign ASRC rate change" {
+    let s = studio_setup()
+    s.audio_inputs[0].bluetooth = true
+    s.audio_inputs[0].sample_rate = 16000
+    let hfp = analyze(s, Options {})
+    assert has(hfp, "audio.bluetooth_hfp") && !has(hfp, "audio.sample_rate_mismatch")
+    s.audio_inputs[0].sample_rate = 44100
+    let rate = analyze(s, Options {})
+    assert rate.findings.len() == 1 && rate.findings[0].severity is .Suggestion
+    assert has(rate, "audio.sample_rate_mismatch")
+    assert apply(mut s, rate.findings[0].fixes[0].fix) is .NeedsControl
+}

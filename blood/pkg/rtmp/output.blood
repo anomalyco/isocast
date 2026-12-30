@@ -1,0 +1,205 @@
+namespace rtmp
+
+@derive(Copy, Eq)
+pub struct PayloadRef { pub packet_id: u64, pub offset: u64, pub len: u64 }
+
+/// Write header then payload, or gather into a caller-owned TLS plaintext buffer.
+/// The view lasts until the next mutation of the publisher.
+@derive(Copy)
+pub struct OutSlice { pub header: [u8], pub payload: Option<PayloadRef> }
+
+pub fn OutSlice.len(s: OutSlice) -> u64 {
+    if s.payload is .Some(part) { return s.header.len().saturating_add(part.len) }
+    s.header.len()
+}
+
+/// Pass the whole immutable packet selected by payload.packet_id, or [] for control.
+/// A short source leaves dst unchanged. The returned length is the maximum commit.
+pub fn OutSlice.copy_into(s: OutSlice, packet: [u8], mut dst: Vec<u8>) -> u64 {
+    if s.payload is .Some(part) {
+        let r = std.bytes.Reader.new(packet)
+        let _ = r.skip(part.offset) ?? return 0
+        let bytes = r.take(part.len) ?? return 0
+        dst.push_bytes(s.header)
+        dst.push_bytes(bytes)
+    } else { dst.push_bytes(s.header) }
+    s.len()
+}
+
+priv struct Tx {
+    controls: std.VecDeque<Vec<u8>> = std.VecDeque.new<Vec<u8>>()
+    head: Vec<u8> = Vec.new<u8>()
+    at: u64 = 0
+    left: u64 = 0
+    offered: u64 = 0
+    media: bool = false
+    active: Option<Item> = .None
+    offset: u64 = 0
+    cancel: Option<DropReason> = .None
+    timeline: Timeline = Timeline {}
+}
+
+priv fn control(kind: u8, value: u32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_be(value)
+    framed(2,0,kind,0,body,OUT_CHUNK)
+}
+
+priv fn send_command(mut tx: Tx, stream: u32, move body: Vec<u8>) {
+    tx.controls.push_back(framed(if stream == 0 { 3 } else { 4 },stream,20,0,body,OUT_CHUNK))
+    zeroize(mut body)
+}
+
+priv fn key_command(mut tx: Tx, name: str, txid: u32, stream: u32, key: [u8]) {
+    let body = Vec.with_capacity<u8>(key.len() + 64)
+    text_value(mut body,name)
+    amf_number(mut body,txid.to_f64())
+    body.push(5)
+    text_value(mut body,key)
+    if name == "publish" { text_value(mut body,"live") }
+    send_command(mut tx,stream,move body)
+}
+
+priv fn track_prefix(m: Config, id: u8) -> Option<Vec<u8>> {
+    if id == 0 { return .Some(audio_tag(m.main.codec,false,0,m.main.channels)) }
+    for t in m.extra {
+        if id == t.id { return .Some(audio_tag(t.codec,false,id,t.channels)) }
+    }
+    .None
+}
+
+priv fn track_start(mut tx: Tx, stream: u32, t: Track) {
+    let body = audio_tag(t.codec,true,t.id,t.channels)
+    body.push_bytes(t.config)
+    tx.controls.push_back(framed(5,stream,8,tx.timeline.last_ms.to_u32(),body,OUT_CHUNK))
+}
+
+priv fn announce(mut tx: Tx, stream: u32, m: Config) {
+    let time = tx.timeline.last_ms.to_u32()
+    tx.controls.push_back(framed(4,stream,18,time,metadata(m),OUT_CHUNK))
+    let body = video_tag(m.video,.Start,true,0)
+    body.push_bytes(m.video_config)
+    tx.controls.push_back(framed(6,stream,9,time,body,OUT_CHUNK))
+    track_start(mut tx,stream,m.main)
+    for t in m.extra { track_start(mut tx,stream,t) }
+}
+
+priv fn clear_chunk(mut tx: Tx) {
+    if tx.media { tx.head.clear() }
+    else { zeroize(mut tx.head); tx.head = Vec.new<u8>() }
+    tx.at = 0
+    tx.left = 0
+    tx.offered = 0
+    tx.media = false
+}
+
+priv fn finish_active(mut tx: Tx, mut q: Queue, why: Option<DropReason>) {
+    if tx.active is .Some(item) {
+        if why is .Some(reason) { discard(mut q,item,reason) }
+        else { q.events.push_back(.ReleasePacket(item.packet.packet_id)) }
+    }
+    tx.active = .None
+    tx.offset = 0
+    tx.cancel = .None
+}
+
+priv fn abort_active(mut tx: Tx, mut q: Queue, why: DropReason) {
+    if tx.active is .Some(item) {
+        if tx.offset != 0 {
+            let csid: u32 = if item.kind is .Video(_) { 6 } else { 5 }
+            tx.controls.push_front(control(2,csid))
+        }
+        finish_active(mut tx,mut q,.Some(why))
+    }
+}
+
+/// No bytes of a new chunk may follow a short write except that chunk's tail.
+priv fn cancel_media(mut tx: Tx, mut q: Queue, why: DropReason) {
+    purge(mut q,why)
+    if tx.media && tx.at != 0 { tx.cancel = .Some(why); return }
+    if tx.media { clear_chunk(mut tx) }
+    abort_active(mut tx,mut q,why)
+}
+
+priv fn reset_tx(mut tx: Tx, mut q: Queue) {
+    purge(mut q,.Offline)
+    finish_active(mut tx,mut q,.Some(.Offline))
+    clear_chunk(mut tx)
+    while tx.controls.pop_front() is .Some(buf) {
+        let wire = move buf
+        zeroize(mut wire)
+    }
+    tx.timeline = Timeline {}
+}
+
+priv fn prepare(mut tx: Tx, mut q: Queue, m: Config, stream: u32) -> bool {
+    if tx.head.len() != 0 {
+        // A control response may pass an untouched, paced chunk. Never pass
+        // bytes already started, or a slice awaiting a short-write commit.
+        if !tx.media || tx.at != 0 || tx.offered != 0 || tx.controls.is_empty() { return true }
+        clear_chunk(mut tx)
+    }
+    if tx.controls.pop_front() is .Some(buf) {
+        tx.head = move buf
+        return true
+    }
+    if tx.active is .None { tx.active = take_item(mut q,0) }
+    let item = tx.active ?? return false
+    let p = item.packet
+    let first = tx.offset == 0
+    let time = tx.timeline.last_ms.to_u32()
+    let tag = Vec.new<u8>()
+    if first {
+        let (ms,cto) = tx.timeline.stamp(p.dts_us,p.pts_us)
+        time = ms
+        tag = match item.kind {
+            .Video(pic) => video_tag(m.video,.Frame,pic == .Key,cto),
+            .Audio(id) => track_prefix(m,id) ?? return false,
+        }
+    }
+    let video = item.kind is .Video(_)
+    let h = Header { csid: if video { 6 } else { 5 }, stream, kind: if video { 9 } else { 8 },
+        time, size: (p.len + tag.len()).to_u32() }
+    let _ = chunk_header(mut tx.head,if first { 0 } else { 3 },h)
+    tx.head.push_bytes(tag)
+    tx.left = std.num.min(OUT_CHUNK.to_u64() - tag.len(), p.len - tx.offset)
+    tx.media = true
+    true
+}
+
+priv fn pending(tx: Tx) -> u64 { tx.head.len() - tx.at + tx.left }
+
+priv fn peek(mut tx: Tx, pacer: Pacer) -> Option<OutSlice> from { tx } {
+    if tx.offered == 0 {
+        let n = pending(tx)
+        if n == 0 { return .None }
+        if tx.media && pacer.deadline(n) > pacer.last { return .None }
+        tx.offered = if tx.media { std.num.min(n,pacer.credit / BYTE_COST) } else { n }
+    }
+    if tx.offered == 0 { return .None }
+    let count = std.num.min(tx.offered, tx.head.len() - tx.at)
+    let part: Option<PayloadRef> = .None
+    if tx.offered > count {
+        let item = tx.active?
+        part = .Some(PayloadRef { packet_id: item.packet.packet_id, offset: tx.offset, len: tx.offered - count })
+    }
+    .Some(OutSlice { header: tx.head.view_range(tx.at,tx.at + count), payload: part })
+}
+
+priv fn commit(mut tx: Tx, mut q: Queue, mut pacer: Pacer, n: u64) -> bool {
+    if n == 0 || n > tx.offered { return false }
+    if tx.media && !pacer.spend(n) { return false }
+    tx.offered -= n
+    let count = std.num.min(n,tx.head.len() - tx.at)
+    tx.at += count
+    tx.left -= n - count
+    tx.offset += n - count
+    if pending(tx) == 0 {
+        clear_chunk(mut tx)
+        if tx.active is .Some(item) {
+            if tx.offset == item.packet.len { finish_active(mut tx,mut q,.None) }
+            else if tx.cancel is .Some(why) { abort_active(mut tx,mut q,why) }
+        }
+    }
+    true
+}

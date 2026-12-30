@@ -1,0 +1,149 @@
+namespace isocast.advisor
+
+@derive(Copy, Eq)
+pub struct Render { pub width: u32 = 0, pub height: u32 = 0, pub precision: Precision = .Rgba8 }
+
+pub struct PipelinePlan {
+    pub canvas: Render, pub fps: Rate, pub recording: Video, pub stream: Video,
+    pub recording_hardware: bool, pub stream_hardware: bool,
+}
+
+/// Largest fit in the bounding box, preserving aspect; round the short edge to a pixel.
+priv fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> Render {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 { return Render {} }
+    if pixels(w, max_h) >= pixels(h, max_w) {
+        Render { width: max_w, height: rounded(h.to_u64(), max_w.to_u64(), w.to_u64()).to_u32() }
+    } else {
+        Render { width: rounded(w.to_u64(), max_h.to_u64(), h.to_u64()).to_u32(), height: max_h }
+    }
+}
+
+/// Logical canvas size is a ceiling. ISO files read their own sources. No active sinks
+/// means zero render work. Letterbox bars do not increase the required composite.
+pub fn demand_render_size(canvas: Canvas, active_outputs: Vec<Output>) -> Render {
+    let demand = Render {}
+    for o in active_outputs {
+        if !o.active || o.canvas_id != canvas.id || o.kind is .Iso { continue }
+        let box = fit(canvas.width, canvas.height, std.num.min(canvas.width, o.video.width),
+            std.num.min(canvas.height, o.video.height))
+        if box.width == 0 || box.height == 0 { continue }
+        demand.width = std.num.max(demand.width, box.width)
+        demand.height = std.num.max(demand.height, box.height)
+        if o.hdr || o.video.bit_depth >= 10 { demand.precision = .Fp16 }
+    }
+    demand
+}
+
+priv fn ceiling(i: Ingest, fps: Rate) -> u64 {
+    if i.max_kbps > 0 { return i.max_kbps }
+    match i.service {
+        .Twitch => 6000, .Kick => 8000, .Facebook => 9000,
+        .YouTube => if pixels(fps.den, 30) < fps.num.to_u64() { 12000 } else { 9000 },
+        .Custom => 12000,
+    }
+}
+
+priv fn supports(m: Machine, codec: Codec) -> bool {
+    match codec { .H264 => m.h264, .Hevc => m.hevc, .Av1 => m.av1, .ProRes => false }
+}
+
+priv fn keyint(i: Ingest) -> u32 { if i.max_keyint_sec == 1 { 1 } else { 2 } }
+
+priv fn ingest_video(i: Ingest, v: Video) -> Video {
+    let twitch = i.service is .Twitch
+    let w = if i.max_width > 0 { i.max_width } else if twitch { 1920 } else { std.u32.MAX }
+    let h = if i.max_height > 0 { i.max_height } else if twitch { 1080 } else { std.u32.MAX }
+    let freq = if i.max_fps > 0 { i.max_fps } else if twitch { 60 } else { std.u32.MAX }
+    let size = fit(v.width, v.height, std.num.min(w, v.width), std.num.min(h, v.height))
+    let rate = if known(v.fps) && v.fps.num.to_u64() > pixels(freq, v.fps.den) { Rate { num: freq } } else { v.fps }
+    let profile = if i.profile is .Auto && i.codec == v.codec { v.profile } else { i.profile }
+    if i.profile is .Auto && i.codec is .H264 && profile is .Main10 { profile = .High }
+    let frames = if profile is .Baseline { 0 } else { i.max_b_frames ?? if twitch { 2 } else { std.u32.MAX } }
+    let apply_size = v.width > w || v.height > h
+    Video { width: if apply_size { size.width / 2 * 2 } else { v.width },
+        height: if apply_size { size.height / 2 * 2 } else { v.height }, fps: rate, codec: i.codec, profile,
+        bit_depth: if twitch && i.codec is .H264 { 8 } else { v.bit_depth },
+        kbps: std.num.min(ceiling(i, rate), v.kbps), b_frames: std.num.min(frames, v.b_frames), ..v }
+}
+
+priv fn stream_video(m: Machine, fps: Rate, upload: u64, size: Render) -> Video {
+    let usable = if upload == 0 { 6000 } else { scale(upload, 3, 4) }
+    let budget = if usable < 500 { usable } else { usable / 500 * 500 }
+    let kbps = std.num.min(budget, ceiling(m.ingest, fps))
+    let fast = fps.num.to_u64() > pixels(fps.den, 30)
+    let full = if fast { 6000u64 } else { 4500u64 }
+    let h = if kbps >= full { 1080u32 } else if kbps >= 2500 { 720u32 } else { 480u32 }
+    let w = std.num.min(size.width, 1920u32)
+    let target = fit(size.width, size.height, w, std.num.min(size.height, h))
+    ingest_video(m.ingest, Video { width: target.width / 2 * 2, height: target.height / 2 * 2,
+        fps, kbps, keyint_sec: keyint(m.ingest) })
+}
+
+/// A zero upload is unmeasured. Use the service's agreed codec, reserving 25% for
+/// audio, transport and bursts. Keep local quality independent of network capacity.
+pub fn recommend_pipeline(machine: Machine, intent: Intent, primary_display: Display, upload_kbps: u64) -> PipelinePlan {
+    let creator = intent is .CreatorVodAndStream | .CodeScreencast
+    let uhd = creator && machine.uhd60 && primary_display.width >= 3840 && primary_display.height >= 2160
+    let ten = creator && machine.ten_bit && (machine.hevc || machine.av1)
+    let slow = intent is .Presentation | .VenueProjection | .Podcast
+    let fps = Rate { num: if slow { 30 } else { 60 } }
+    let supplied = primary_display.width >= 2 && primary_display.height >= 2
+    let w = if supplied { primary_display.width } else { 1920u32 }
+    let h = if supplied { primary_display.height } else { 1080u32 }
+    let size = fit(w, h, std.num.min(w, if uhd { 3840u32 } else { 1920u32 }),
+        std.num.min(h, if uhd { 2160u32 } else { 1080u32 }))
+    let canvas = Render { width: std.num.max(2u32, size.width / 2 * 2), height: std.num.max(2u32, size.height / 2 * 2),
+        precision: if ten { .Fp16 } else { .Rgba8 } }
+    let codec: Codec = if machine.hevc { .Hevc } else if machine.av1 { .Av1 } else { .H264 }
+    let recording = Video { width: canvas.width, height: canvas.height, fps, codec,
+        bit_depth: if ten { 10 } else { 8 }, rate_control: if ten { .Qvbr } else { .Quality },
+        chroma: if intent is .CodeScreencast { machine.chroma } else { .Yuv420 }, kbps: 0 }
+    let stream = stream_video(machine, fps, upload_kbps, canvas)
+    let live = if !slow && stream.kbps < 4500 { stream_video(machine, Rate { num: 30 }, upload_kbps, canvas) } else { stream }
+    let stream_hardware = supports(machine, live.codec)
+    let recording_hardware = supports(machine, recording.codec) && (!stream_hardware || machine.max_hw_sessions != 1)
+    PipelinePlan { canvas, fps, recording, stream: live, recording_hardware, stream_hardware }
+}
+
+test "starter uses service presets and can render 4K once for both destinations" {
+    let m = Machine { hevc: true, ten_bit: true, uhd60: true, ingest: Ingest { service: .Twitch } }
+    let display = Display { id: "main", width: 5120, height: 2880 }
+    let p = recommend_pipeline(m, .CreatorVodAndStream, display, 30000)
+    assert p.recording.codec is .Hevc && p.recording.bit_depth == 10 && p.recording.rate_control is .Qvbr
+    assert p.stream.width == 1920 && p.stream.kbps == 6000 && p.stream.bit_depth == 8
+    let c = Canvas { id: "mix", width: 5120, height: 2880 }
+    let sinks: Vec<Output> = [Output { id: "live", canvas_id: "mix", kind: .Stream, video: p.stream }]
+    assert demand_render_size(c, sinks) == Render { width: 1920, height: 1080 }
+    sinks.push(Output { id: "file", canvas_id: "mix", kind: .Recording, video: p.recording })
+    assert demand_render_size(c, sinks) == p.canvas
+    assert p.canvas == Render { width: 3840, height: 2160, precision: .Fp16 }
+    let low = recommend_pipeline(m, .Gaming, display, 4000)
+    assert low.stream.height == 720 && low.stream.fps.num == 30 && low.stream.kbps == 3000
+    assert recommend_pipeline(m, .Presentation, display, 1).stream.kbps == 0
+    assert recommend_pipeline(m, .General, display, std.u64.MAX).stream.kbps == 6000
+}
+
+test "respect primary resolution, custom service ceilings and single-session hardware" {
+    let display = Display { id: "panel", width: 1280, height: 720 }
+    let m = Machine { av1: true, hevc: true, max_hw_sessions: 1,
+        ingest: Ingest { service: .YouTube, codec: .Av1, max_kbps: 8000 } }
+    let p = recommend_pipeline(m, .Gaming, display, 18000)
+    assert p.stream.codec is .Av1 && p.stream.kbps == 8000
+    assert p.canvas.width == 1280 && p.stream.height == 720
+    assert p.stream_hardware && !p.recording_hardware
+    assert ceiling(Ingest { service: .YouTube }, Rate { num: 30 }) == 9000
+    assert ceiling(Ingest { service: .YouTube }, Rate {}) == 12000
+    assert ceiling(Ingest { service: .Kick }, Rate {}) == 8000
+    assert ceiling(Ingest { service: .Facebook }, Rate {}) == 9000
+}
+
+test "a letterboxed sink needs only the visible image; other canvases and ISOs are independent" {
+    let canvas = Canvas { id: "mix", width: 5120, height: 2880 }
+    let outputs: Vec<Output> = [
+        Output { id: "wall", canvas_id: "mix", kind: .Projector, video: Video { width: 1280, height: 960 } },
+        Output { id: "camera", canvas_id: "mix", kind: .Iso, video: Video { width: 3840, height: 2160, bit_depth: 10 } },
+        Output { id: "vertical", canvas_id: "other", kind: .Recording, video: Video { bit_depth: 10 } }]
+    assert demand_render_size(canvas, outputs) == Render { width: 1280, height: 720 }
+    outputs[0].hdr = true
+    assert demand_render_size(canvas, outputs).precision is .Fp16
+}

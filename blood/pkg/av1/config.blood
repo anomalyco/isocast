@@ -1,0 +1,85 @@
+namespace av1
+
+pub struct Av1c {
+    pub seq_profile: u8, pub seq_level_idx_0: u8, pub seq_tier_0: bool = false
+    pub bit_depth: u8 = 8, pub mono_chrome: bool = false
+    pub subsampling_x: bool = true, pub subsampling_y: bool = true, pub chroma_sample_position: u8 = 0
+    pub initial_presentation_delay: Option<u8> = .None, pub config_obus: Vec<u8> = []
+}
+
+pub fn Av1c.from_sequence(s: SequenceHeader, move config_obus: Vec<u8>) -> Av1c {
+    Av1c { seq_profile: s.seq_profile, seq_level_idx_0: s.seq_level_idx_0, seq_tier_0: s.seq_tier_0,
+        bit_depth: s.bit_depth, mono_chrome: s.mono_chrome, subsampling_x: s.subsampling_x,
+        subsampling_y: s.subsampling_y, chroma_sample_position: s.chroma_sample_position, config_obus }
+}
+
+priv fn validate(c: Av1c) fails { Error } {
+    if c.seq_profile > 2 || c.seq_level_idx_0 > 31 || (c.seq_tier_0 && c.seq_level_idx_0 <= 7)
+        || (c.bit_depth != 8 && c.bit_depth != 10 && c.bit_depth != 12) || (c.bit_depth == 12 && c.seq_profile != 2)
+        || c.chroma_sample_position > 3 { fail .Malformed }
+    if (c.seq_profile == 0 && (!c.subsampling_x || !c.subsampling_y))
+        || (c.seq_profile == 1 && (c.mono_chrome || c.subsampling_x || c.subsampling_y))
+        || (c.mono_chrome && (!c.subsampling_x || !c.subsampling_y))
+        || (!c.subsampling_x && c.subsampling_y)
+        || (c.chroma_sample_position != 0 && (c.mono_chrome || !c.subsampling_x || !c.subsampling_y)) { fail .Malformed }
+    let it = obus(c.config_obus)
+    let first = true
+    loop {
+        let .Some(o) = it.next()? else { break }
+        if !o.has_size_field { fail .Malformed }
+        if o.obu_type == 1 {
+            if !first { fail .Malformed }
+            let s = SequenceHeader.parse(o.payload)?
+            if c.seq_profile != s.seq_profile || c.seq_level_idx_0 != s.seq_level_idx_0 || c.seq_tier_0 != s.seq_tier_0
+                || c.bit_depth != s.bit_depth || c.mono_chrome != s.mono_chrome || c.subsampling_x != s.subsampling_x
+                || c.subsampling_y != s.subsampling_y || c.chroma_sample_position != s.chroma_sample_position { fail .Malformed }
+        } else if o.obu_type != 5 && o.obu_type != 15 { fail .Malformed }
+        first = false
+    }
+}
+
+pub fn Av1c.parse(d: [u8]) -> Av1c fails { Error } {
+    if d.len() < 4 { fail .Truncated }
+    if d[0] != 129 || (d[2] & 96) == 32 || d[3] > 31 || (d[3] > 0 && d[3] < 16) { fail .Malformed }
+    let config_obus: Vec<u8> = []
+    config_obus.push_bytes(d[4..])
+    let c = Av1c { seq_profile: d[1] >> 5, seq_level_idx_0: d[1] & 31, seq_tier_0: d[2] >= 128,
+        bit_depth: if (d[2] & 32) != 0 { 12 } else if (d[2] & 64) != 0 { 10 } else { 8 },
+        mono_chrome: (d[2] & 16) != 0, subsampling_x: (d[2] & 8) != 0, subsampling_y: (d[2] & 4) != 0,
+        chroma_sample_position: d[2] & 3, config_obus }
+    if d[3] >= 16 { c.initial_presentation_delay = .Some(d[3] - 15) }
+    validate(c)?
+    c
+}
+
+pub fn Av1c.build(c: Av1c) -> Vec<u8> fails { Error } {
+    validate(c)?
+    let flags = c.chroma_sample_position
+    if c.seq_tier_0 { flags |= 128 }
+    if c.bit_depth > 8 { flags |= 64 }
+    if c.bit_depth == 12 { flags |= 32 }
+    if c.mono_chrome { flags |= 16 }
+    if c.subsampling_x { flags |= 8 }
+    if c.subsampling_y { flags |= 4 }
+    let delay = 0u8
+    if c.initial_presentation_delay is .Some(n) {
+        if n == 0 || n > 16 { fail .Malformed }
+        delay = n + 15
+    }
+    let out: Vec<u8> = [129, (c.seq_profile << 5) | c.seq_level_idx_0, flags, delay]
+    out.push_bytes(c.config_obus)
+    out
+}
+
+test "Main profile sequence header and av1C" {
+    let data: Vec<u8> = []
+    let _ = data.push_hex_decoded("81000c000a0e0200000521e7f66017c080808082")?
+    let c = Av1c.parse(data)?
+    let it = obus(c.config_obus)
+    let .Some(o) = it.next()? else { fail Error.Truncated }
+    let s = SequenceHeader.parse(o.payload)?
+    assert s.max_width == 320 && s.max_height == 180 && s.color_primaries == 1
+    assert s.rfc6381_codec_string() == "av01.0.00M.08"
+    assert Av1c.from_sequence(s, c.config_obus.clone()).build()? == data
+    assert c.build()? == data
+}

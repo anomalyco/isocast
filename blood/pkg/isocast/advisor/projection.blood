@@ -1,0 +1,75 @@
+namespace isocast.advisor
+
+priv fn projector(mut r: Report, s: Snapshot, o: Output) {
+    if o.captured && o.hidden && !o.keep_running_when_hidden {
+        advise(mut r, "proj.occluded_paused", o.id, .Critical, .Projection, "Hidden projector is paused",
+            "The captured projector delivers 0 new frames while hidden.",
+            option("Run while captured", "Keeps this output active offscreen.",
+                .SetProjectorPolicy { output_id: o.id.clone(), keep_running_when_hidden: true }))
+    }
+    let w = o.video.width
+    let h = o.video.height
+    for d in s.displays {
+        if d.id != o.display_id { continue }
+        w = d.width
+        h = d.height
+        if !o.confidence { continue }
+        for other in s.outputs {
+            if !other.active || !(other.kind is .Projector) || other.confidence || other.display_id.is_empty() { continue }
+            let mirrored = other.display_id == d.id || d.mirrors_id == other.display_id
+            for audience in s.displays {
+                if audience.id == other.display_id && audience.mirrors_id == d.id { mirrored = true }
+            }
+            if mirrored {
+                advise(mut r, "proj.mirrored_confidence", o.id, .Critical, .Projection, "Stage notes can reach the audience",
+                    "Confidence and audience feeds share 1 mirrored display group (${d.id}, ${other.display_id}).",
+                    option("Use independent displays", "Requires a separate display route.", .ExtendDisplay { display_id: d.id.clone() }))
+                break
+            }
+        }
+    }
+    for c in s.canvases {
+        if c.id == o.canvas_id && !o.intentional_fit && aspects_differ(c.width, c.height, w, h) {
+            advise(mut r, "proj.aspect_mismatch", o.id, .Warning, .Projection, "Projector aspect differs",
+                "${c.width}×${c.height} into $w×$h needs bars or cropping.",
+                option("Fit all content", "Leaves unused space at the edges.", .FitOutput { output_id: o.id.clone() }))
+        }
+    }
+}
+
+priv fn projection_rules(mut r: Report, s: Snapshot, projecting: bool, recording: bool, streaming: bool) {
+    let live = s.telemetry.live || (s.telemetry.pre_live && streaming)
+    if (projecting || live) && (!s.telemetry.sleep_inhibited || !s.telemetry.dnd) {
+        advise(mut r, "proj.sleep_or_notifications", "machine", .Warning, .Projection, "Live display is unprotected",
+            "Sleep inhibited: ${s.telemetry.sleep_inhibited}. Notifications silenced: ${s.telemetry.dnd}.",
+            option("Prevent sleep and silence alerts", "Hides incoming notifications.", .InhibitDisplaySleep { enable_dnd: true }))
+    }
+    if !recording && (s.intent is .VenueProjection || (streaming && live)) {
+        for o in s.outputs {
+            if o.active && (o.kind is .Stream || (o.kind is .Projector && !o.confidence)) {
+                advise(mut r, "proj.no_backup_recording", o.canvas_id, .Warning, .Projection, "No local backup",
+                    "0 program files are enabled. An outage can lose the only copy.",
+                    option("Record the program locally", "Uses disk space and an encoder.", .EnableBackupRecording { canvas_id: o.canvas_id.clone() }))
+                break
+            }
+        }
+    }
+}
+
+test "stage mirroring, hidden captured projector, sleep, aspect and backup preflight" {
+    let s = studio_setup()
+    s.intent = .VenueProjection
+    s.telemetry = Telemetry { sleep_inhibited: false, dnd: false }
+    s.outputs[0].active = false
+    s.outputs.push(Output { id: "front", canvas_id: "main", kind: .Projector, display_id: "screen" })
+    s.displays.push(Display { id: "rear", width: 1024, height: 768, mirrors_id: "screen" })
+    s.outputs.push(Output { id: "stage", canvas_id: "main", kind: .Projector, display_id: "rear",
+        confidence: true, captured: true, hidden: true, keep_running_when_hidden: false })
+    let r = analyze(s, Options {})
+    assert has(r, "proj.sleep_or_notifications") && has(r, "proj.mirrored_confidence")
+    assert converges(s, "proj.occluded_paused")
+    assert converges(s, "proj.aspect_mismatch")
+    assert converges(s, "proj.no_backup_recording")
+    s.outputs[3].captured = false
+    assert !has(analyze(s, Options {}), "proj.occluded_paused")
+}

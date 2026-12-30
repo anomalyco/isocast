@@ -1,0 +1,327 @@
+namespace mediagraph
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { DuplicateId, UnknownNode, InvalidPort, Cycle, InvalidSink, InvalidDemand, Overflow }
+
+@derive(std.Eq, Copy)
+pub enum SinkClass {
+    ProgramRecord, ProgramStream, VenueMain, VenueStage, IsoRecord, Replay,
+    VirtualCamera, MainPreview, SecondaryPreview, Multiview, Aux,
+}
+
+@derive(std.Eq, Copy)
+pub enum Port { Video, Audio, KeyAlpha, Compressed }
+
+@derive(Copy)
+pub struct Ports {
+    pub video: bool = false, pub audio: bool = false,
+    pub key_alpha: bool = false, pub compressed: bool = false,
+}
+
+pub const VIDEO: Ports = Ports { video: true }
+pub const AUDIO: Ports = Ports { audio: true }
+pub const COMPRESSED: Ports = Ports { compressed: true }
+
+pub fn Ports.accepts(p: Ports, port: Port) -> bool {
+    match port {
+        .Video => p.video, .Audio => p.audio, .KeyAlpha => p.key_alpha, .Compressed => p.compressed,
+    }
+}
+
+@derive(Copy)
+pub enum Node.Kind {
+    Source(Ports), Transform { inputs: Ports, outputs: Ports },
+    Canvas { width: u32, height: u32 }, Encoder { input: Port, engine: codec.Engine },
+    Sink { class: SinkClass, inputs: Ports },
+}
+
+@derive(Copy)
+pub struct Node { pub id: u64, pub kind: Node.Kind }
+@derive(Copy)
+pub struct Edge { pub source: u64, pub target: u64, pub port: Port }
+
+priv fn accepts(kind: Node.Kind, port: Port, incoming: bool) -> bool {
+    match kind {
+        .Source(p) => !incoming && p.accepts(port),
+        .Transform { inputs, outputs } => if incoming { inputs.accepts(port) } else { outputs.accepts(port) },
+        .Canvas { .. } => port is .Video | .KeyAlpha,
+        .Encoder { input, .. } => if incoming { port == input } else { port is .Compressed },
+        .Sink { inputs, .. } => incoming && inputs.accepts(port),
+    }
+}
+
+pub struct Graph { pub nodes: Vec<Node> = [], pub edges: Vec<Edge> = [] }
+
+pub fn Graph.add(mut g: Graph, id: u64, kind: Node.Kind) { g.nodes.push(Node { id, kind }) }
+pub fn Graph.connect(mut g: Graph, source: u64, target: u64, port: Port) {
+    g.edges.push(Edge { source, target, port })
+}
+
+/// Immutable adjacency and source-first execution order, both addressed by stable IDs.
+pub struct CompiledGraph {
+    priv nodes: Vec<Node>, priv index: Map<u64, u64>, priv order: Vec<u64>, priv incoming: Vec<Vec<Edge>>,
+}
+
+pub fn CompiledGraph.order(g: CompiledGraph) -> [u64] { g.order.view_of() }
+
+pub fn CompiledGraph.node(g: CompiledGraph, id: u64) -> Option<Node> {
+    let .Some(i) = g.index.lookup(id) else { return .None }
+    .Some(g.nodes[i])
+}
+
+pub fn CompiledGraph.inputs(g: CompiledGraph, id: u64) -> [Edge] fails { Error } {
+    let .Some(i) = g.index.lookup(id) else { fail .UnknownNode }
+    g.incoming[i].view_of()
+}
+
+/// Kahn's algorithm also checks disconnected components. No recursion limit.
+pub fn Graph.compile(g: Graph) -> CompiledGraph fails { Error } {
+    let n = g.nodes.len()
+    let index: Map<u64, u64> = Map.new()
+    let incoming: Vec<Vec<Edge>> = Vec.filled(n, [])
+    let outgoing: Vec<Vec<u64>> = Vec.filled(n, [])
+    let pending = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let node = g.nodes[i]
+        if index.contains(node.id) { fail .DuplicateId }
+        if node.kind is .Canvas { width, height } && (width == 0 || height == 0) { fail .InvalidDemand }
+        if node.kind is .Encoder { input: .Compressed, .. } { fail .InvalidPort }
+        index.insert(node.id, i)
+    }
+    for e in g.edges {
+        let .Some(a) = index.lookup(e.source) else { fail .UnknownNode }
+        let .Some(b) = index.lookup(e.target) else { fail .UnknownNode }
+        if !accepts(g.nodes[a].kind, e.port, false) || !accepts(g.nodes[b].kind, e.port, true) {
+            fail .InvalidPort
+        }
+        incoming[b].push(e)
+        outgoing[a].push(b)
+        pending[b] += 1
+    }
+    let ready: Vec<u64> = []
+    for i in 0..n { if pending[i] == 0 { ready.push(i) } }
+    let order: Vec<u64> = []
+    while (try ready.pop()) is .Ok(i) {
+        order.push(g.nodes[i].id)
+        for j in outgoing[i] {
+            pending[j] -= 1
+            if pending[j] == 0 { ready.push(j) }
+        }
+    }
+    if order.len() != n { fail .Cycle }
+    CompiledGraph { nodes: g.nodes.clone(), index, order, incoming }
+}
+
+@derive(std.Eq, Copy)
+pub enum Activity { Idle, Warm, Active }
+
+@derive(std.Eq, Copy)
+pub struct VideoDemand {
+    pub width: u32, pub height: u32, pub max_rate: mediatime.Rate,
+    pub min_bit_depth: u8 = 8, pub needs_hdr: bool = false, pub needs_alpha: bool = false,
+}
+
+/// Exact even for unreduced cross-products larger than u64.MAX.
+priv fn faster(a: mediatime.Rate, b: mediatime.Rate) -> bool {
+    let x = std.u64.mul_wide(a.num(), b.den())
+    let y = std.u64.mul_wide(b.num(), a.den())
+    x.hi > y.hi || (x.hi == y.hi && x.lo > y.lo)
+}
+
+pub fn VideoDemand.from_output(c: display.Config, rate: mediatime.Rate, format: frame.PixelFormat) -> VideoDemand {
+    let cap = c.max_rate ?? rate
+    VideoDemand { width: c.width, height: c.height, max_rate: if faster(rate, cap) { cap } else { rate },
+        min_bit_depth: format.bit_depth(), needs_hdr: c.color.is_hdr(),
+        needs_alpha: c.key_fill is .KeyAlpha | .DualKeyFill }
+}
+
+priv fn union(a: VideoDemand, b: VideoDemand) -> VideoDemand {
+    VideoDemand { width: std.num.max(a.width, b.width), height: std.num.max(a.height, b.height),
+        max_rate: if faster(a.max_rate, b.max_rate) { a.max_rate } else { b.max_rate },
+        min_bit_depth: std.num.max(a.min_bit_depth, b.min_bit_depth),
+        needs_hdr: a.needs_hdr || b.needs_hdr, needs_alpha: a.needs_alpha || b.needs_alpha }
+}
+
+@derive(std.Eq, Copy)
+pub struct Demand { pub state: Activity = .Idle, pub video: Option<VideoDemand> = .None }
+
+/// None is audio-only. A warm sink can request a small staging raster.
+@derive(Copy)
+pub struct SinkDemand { pub id: u64, pub video: Option<VideoDemand>, pub warm: bool = false }
+
+pub struct DemandPlan { priv nodes: Map<u64, Demand> }
+
+pub fn DemandPlan.get(plan: DemandPlan, id: u64) -> Option<Demand> { plan.nodes.lookup(id) }
+
+priv fn merge(mut plan: DemandPlan, id: u64, incoming: Demand) {
+    let d = plan.nodes.lookup(id) ?? Demand {}
+    if incoming.state is .Active || d.state is .Idle { d.state = incoming.state }
+    if incoming.video is .Some(v) {
+        if d.video is .Some(old) { d.video = .Some(union(old, v)) } else { d.video = .Some(v) }
+    }
+    plan.nodes.insert(id, d)
+}
+
+/// Every downstream consumer contributes before its parent runs. Canvas sizes
+/// bound the useful raster. Audio legs never inherit video or key requirements.
+pub fn compute_demand(g: CompiledGraph, active_sinks: [SinkDemand]) -> DemandPlan fails { Error } {
+    let plan = DemandPlan { nodes: Map.new() }
+    for node in g.nodes { plan.nodes.insert(node.id, Demand {}) }
+    for sink in active_sinks {
+        let .Some(node) = g.node(sink.id) else { fail .UnknownNode }
+        let .Sink { inputs, .. } = node.kind else { fail .InvalidSink }
+        if sink.video is .Some(v) {
+            if v.width == 0 || v.height == 0 || v.min_bit_depth == 0 ||
+               !(inputs.video || inputs.key_alpha || inputs.compressed) { fail .InvalidDemand }
+        } else if inputs.video || inputs.key_alpha { fail .InvalidDemand }
+        merge(mut plan, sink.id, Demand { state: if sink.warm { .Warm } else { .Active }, video: sink.video })
+    }
+    for i in 0..g.order.len() {
+        let id = g.order[g.order.len() - 1 - i]
+        let .Some(d) = plan.get(id) else { fail .UnknownNode }
+        if d.state is .Idle { continue }
+        let .Some(node) = g.node(id) else { fail .UnknownNode }
+        if node.kind is .Canvas { width, height } && d.video is .Some(v) {
+            d.video = .Some(VideoDemand { width: std.num.min(v.width, width), height: std.num.min(v.height, height), ..v })
+            plan.nodes.insert(id, d)
+        }
+        for edge in g.inputs(id)? {
+            if (edge.port is .Video | .KeyAlpha) && d.video.is_none() { fail .InvalidDemand }
+            let upstream = d
+            if edge.port is .Audio { upstream.video = .None }
+            if edge.port is .KeyAlpha && d.video is .Some(v) {
+                upstream.video = .Some(VideoDemand { needs_alpha: true, ..v })
+            }
+            merge(mut plan, edge.source, upstream)
+        }
+    }
+    plan
+}
+
+test "church: five independent outputs, nested lyrics, warm preview and an unused source" {
+    let g = Graph {}
+    let hd = VideoDemand { width: 1920, height: 1080, max_rate: mediatime.Rate.new(60, 1)? }
+    let slow = VideoDemand { max_rate: mediatime.Rate.new(30, 1)?, ..hd }
+    g.add(1, .Source(VIDEO))
+    g.add(2, .Source(VIDEO))
+    g.add(3, .Source(AUDIO))
+    g.add(4, .Source(VIDEO))
+    g.add(5, .Source(VIDEO))
+    g.add(10, .Canvas { width: 5120, height: 2880 })
+    g.add(11, .Canvas { width: 1280, height: 240 })
+    g.add(12, .Transform { inputs: VIDEO, outputs: VIDEO })
+    g.add(13, .Encoder { input: .Video, engine: .H26x })
+    g.add(20, .Sink { class: .VenueMain, inputs: Ports { video: true, audio: true } })
+    g.add(21, .Sink { class: .VenueStage, inputs: Ports { key_alpha: true } })
+    g.add(22, .Sink { class: .Aux, inputs: VIDEO })
+    g.add(23, .Sink { class: .ProgramStream, inputs: COMPRESSED })
+    g.add(25, .Sink { class: .Aux, inputs: VIDEO })
+    g.connect(10, 25, .Video)
+    g.add(24, .Sink { class: .SecondaryPreview, inputs: VIDEO })
+    g.connect(1, 12, .Video)
+    g.connect(12, 10, .Video)
+    g.connect(2, 11, .Video)
+    g.connect(11, 10, .Video)
+    g.connect(10, 20, .Video)
+    g.connect(3, 20, .Audio)
+    g.connect(11, 21, .KeyAlpha)
+    g.connect(10, 22, .Video)
+    g.connect(10, 13, .Video)
+    g.connect(13, 23, .Compressed)
+    g.connect(4, 24, .Video)
+    let compiled = g.compile()?
+    assert compiled.order().len == 15 && compiled.inputs(10)?.len == 2
+    let plan = compute_demand(compiled, [SinkDemand { id: 20, video: .Some(hd) },
+        SinkDemand { id: 21, video: .Some(slow) }, SinkDemand { id: 22, video: .Some(slow) },
+        SinkDemand { id: 23, video: .Some(slow) }, SinkDemand { id: 25, video: .Some(hd) },
+        SinkDemand { id: 24, video: .Some(slow), warm: true }])?
+    assert plan.get(1) == .Some(Demand { state: .Active, video: .Some(hd) })
+    let lyrics = VideoDemand { width: 1280, height: 240, needs_alpha: true, ..hd }
+    assert plan.get(2) == .Some(Demand { state: .Active, video: .Some(lyrics) })
+    assert plan.get(3) == .Some(Demand { state: .Active })
+    assert plan.get(4) == .Some(Demand { state: .Warm, video: .Some(slow) })
+    assert plan.get(5) == .Some(Demand {})
+    assert plan.get(11) == plan.get(2)
+}
+
+test "5K canvas only renders the active envelope, including exact fractional rates and HDR" {
+    let g = Graph {}
+    g.add(90, .Canvas { width: 5120, height: 2880 })
+    g.add(42, .Source(VIDEO))
+    g.connect(42, 90, .Video)
+    g.add(10, .Sink { class: .VenueMain, inputs: VIDEO })
+    g.add(20, .Sink { class: .ProgramStream, inputs: VIDEO })
+    g.add(30, .Sink { class: .ProgramRecord, inputs: VIDEO })
+    g.connect(90, 10, .Video)
+    g.connect(90, 20, .Video)
+    g.connect(90, 30, .Video)
+    let c = g.compile()?
+    let cfg = display.Config { id: "main", role: .Audience, kind: .Fullscreen, width: 1920,
+        height: 1080, max_rate: .Some(mediatime.Rate.new(60, 1)?), color: frame.ColorInfo.bt709() }
+    let hd = VideoDemand.from_output(cfg, mediatime.Rate.new(120, 1)?, .Bgra8)
+    let stream = VideoDemand { max_rate: mediatime.Rate.new(30, 1)?, ..hd }
+    let active: Vec<SinkDemand> = [SinkDemand { id: 10, video: .Some(hd) }, SinkDemand { id: 20, video: .Some(stream) }]
+    let live = compute_demand(c, active.view_of())?
+    assert live.get(90) == .Some(Demand { state: .Active, video: .Some(hd) })
+    assert hd.max_rate.num() == 60 && hd.min_bit_depth == 8
+    let vod = VideoDemand { width: 3840, height: 2160, min_bit_depth: 10, needs_hdr: true, ..hd }
+    active.push(SinkDemand { id: 30, video: .Some(vod) })
+    let record = compute_demand(c, active.view_of())?
+    assert record.get(42) == .Some(Demand { state: .Active, video: .Some(vod) })
+    assert record.get(90) == record.get(42)
+    assert compute_demand(c, [])?.get(90) == .Some(Demand {})
+    let big = std.u64.MAX
+    assert faster(mediatime.Rate.new(big - 1, big - 2)?, mediatime.Rate.new(big, big - 1)?)
+}
+
+test "graph rejects missing IDs, port mismatches, directed cycles and duplicate IDs" {
+    let g = Graph {}
+    g.add(1, .Canvas { width: 1, height: 1 })
+    g.connect(1, 2, .Audio)
+    assert (try g.compile()) is .Err(.UnknownNode)
+    g.add(2, .Transform { inputs: AUDIO, outputs: VIDEO })
+    assert (try g.compile()) is .Err(.InvalidPort)
+    g.edges[0].port = .Video
+    assert (try g.compile()) is .Err(.InvalidPort)
+    g.nodes[1].kind = .Transform { inputs: VIDEO, outputs: VIDEO }
+    let c = g.compile()?
+    assert (try compute_demand(c, [SinkDemand { id: 1, video: .None }])) is .Err(.InvalidSink)
+    g.connect(2, 1, .Video)
+    assert (try g.compile()) is .Err(.Cycle)
+    g.add(2, .Source(VIDEO))
+    assert (try g.compile()) is .Err(.DuplicateId)
+}
+
+test "two displays return a shared capture only after the last frozen reader clears" {
+    let src = capture.Simulation.new(7, [])
+    defer capture.Simulation.close(move src)
+    let screens = display.Simulation.new([])
+    defer display.Simulation.close(move screens)
+    provide { capture.Capture.Sim(src), capture.Capture.EpochGate(5), display.Display.Sim(screens) } {
+        let rate = mediatime.Rate.new(60, 1)?
+        let cfg = capture.Config { device_id: "pattern", kind: .TestPattern, width: 1920, height: 1080,
+            rate, format: .Bgra8, color: frame.ColorInfo.bt709(), max_inflight: 1 }
+        let venue = display.Config { id: "main", role: .Audience, kind: .Fullscreen,
+            width: cfg.width, height: cfg.height, color: cfg.color, min_epoch: 5 }
+        let s = capture.Capture.open(cfg)?
+        defer capture.Capture.close(move s)
+        let a = display.Display.open(venue)?
+        defer display.Display.close(move a)
+        let b = display.Display.open(display.Config { id: "confidence", role: .Stage, ..venue })?
+        defer display.Display.close(move b)
+        let .Some(.Video(frame)) = capture.Capture.poll(mut s)? else { fail Error.InvalidDemand }
+        assert display.Display.present(mut a, frame)? && display.Display.present(mut b, frame)?
+        display.Display.set_mode(mut b, .Freeze)?
+        display.Display.set_mode(mut a, .Blackout)?
+        assert display.Display.poll_event(mut a)? is .Some(.FrameReleased(t)) && t == frame.token
+        assert capture.Capture.poll(mut s)?.is_none() && screens.status(b)?.front == .Some(frame.token)
+        capture.Capture.set_epoch(mut s, 6)?
+        display.Display.set_min_epoch(mut b, 6)?
+        assert display.Display.poll_event(mut b)? is .Some(.FrameReleased(t)) && t == frame.token
+        capture.Capture.release(mut s, frame.token)?
+        assert src.drain_released().len() == 1
+        let .Some(.Video(fresh)) = capture.Capture.poll(mut s)? else { fail Error.InvalidDemand }
+        assert fresh.epoch == 6 && fresh.token != frame.token
+        capture.Capture.release(mut s, fresh.token)?
+    }
+}

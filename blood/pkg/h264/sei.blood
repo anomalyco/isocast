@@ -1,0 +1,92 @@
+namespace h264
+
+pub struct Sei { priv bytes: Vec<u8>, priv at: u64 = 0 }
+@derive(Copy)
+pub struct Message { pub payload_type: u32, pub payload: [u8] }
+
+pub fn Sei.parse(nal: [u8]) -> Sei fails { Error } {
+    if !Header.parse(nal)?.is_sei() { fail .Malformed }
+    let bytes = unescape(nal[1..])?
+    if bytes.len() == 0 || bytes[bytes.len() - 1] != 128 { fail .Malformed }
+    bytes.truncate(bytes.len() - 1)
+    Sei { bytes }
+}
+
+priv fn number(mut s: Sei) -> u32 fails { Error } {
+    let n = 0u32
+    loop {
+        if s.at >= s.bytes.len() { fail .Truncated }
+        let v = s.bytes[s.at].to_u32()
+        s.at += 1
+        if n > 0xffffffff - v { fail .Overflow }
+        n += v
+        if v != 255 { return n }
+    }
+}
+
+pub fn Sei.next(mut s: Sei) -> Option<Message> fails { Error } {
+    if s.at == s.bytes.len() { return .None }
+    let payload_type = number(mut s)?
+    let n = number(mut s)?.to_u64()
+    let start = s.at
+    if n > s.bytes.len() - start { fail .Truncated }
+    s.at += n
+    .Some(Message { payload_type, payload: s.bytes.view_of()[start..s.at] })
+}
+
+/// Mastering display primaries are interleaved x,y pairs in bitstream order.
+@derive(Copy, Eq)
+pub struct Mdcv {
+    pub primaries: [u16; 6], pub white_x: u16, pub white_y: u16
+    pub max_luminance: u32, pub min_luminance: u32
+}
+
+@derive(Copy, Eq)
+pub struct Clli { pub max_cll: u16, pub max_fall: u16 }
+
+pub fn mdcv(d: [u8]) -> Mdcv fails { Error } {
+    if d.len() != 24 { fail .Malformed }
+    let primaries: [u16; 6] = [0; 6]
+    for i in 0..6u64 { primaries[i] = std.bytes.load_u16_be(d, i * 2) }
+    Mdcv { primaries, white_x: std.bytes.load_u16_be(d, 12), white_y: std.bytes.load_u16_be(d, 14),
+        max_luminance: std.bytes.load_u32_be(d, 16), min_luminance: std.bytes.load_u32_be(d, 20) }
+}
+
+pub fn clli(d: [u8]) -> Clli fails { Error } {
+    if d.len() != 4 { fail .Malformed }
+    Clli { max_cll: std.bytes.load_u16_be(d, 0), max_fall: std.bytes.load_u16_be(d, 2) }
+}
+
+@derive(Copy)
+pub struct RecoveryPoint {
+    pub recovery_frame_cnt: u32, pub exact_match: bool, pub broken_link: bool, pub changing_slice_group_idc: u32
+}
+
+pub fn recovery_point(payload: [u8]) -> RecoveryPoint fails { Error } {
+    let r = BitReader.new(payload)
+    RecoveryPoint { recovery_frame_cnt: r.ue()?, exact_match: r.flag()?, broken_link: r.flag()?, changing_slice_group_idc: r.read(2)? }
+}
+
+@derive(Copy)
+pub struct T35 { pub country_code: u16, pub data: [u8] }
+
+pub fn user_data_registered_itu_t_t35(payload: [u8]) -> T35 fails { Error } {
+    if payload.len() == 0 { fail .Truncated }
+    if payload[0] != 255 { return T35 { country_code: payload[0].to_u16(), data: payload[1..] } }
+    if payload.len() < 2 { fail .Truncated }
+    T35 { country_code: 255 + payload[1].to_u16(), data: payload[2..] }
+}
+
+pub fn T35.is_ga94_captions(t: T35) -> bool {
+    t.country_code == 181 && t.data.len() >= 7 && std.bytes.load_u16_be(t.data, 0) == 49
+        && std.bytes.load_u32_be(t.data, 2) == 0x47413934 && t.data[6] == 3
+}
+
+test "registered captions and recovery point in one SEI" {
+    let s = Sei.parse([6u8,4,8,181,0,49,71,65,57,52,3,6,1,196,128])?
+    let .Some(m) = s.next()? else { fail Error.Truncated }
+    assert m.payload_type == 4 && user_data_registered_itu_t_t35(m.payload)?.is_ga94_captions()
+    let .Some(n) = s.next()? else { fail Error.Truncated }
+    assert n.payload_type == 6 && recovery_point(n.payload)?.exact_match
+    assert s.next()? is .None
+}

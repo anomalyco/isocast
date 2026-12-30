@@ -1,0 +1,112 @@
+namespace av1
+
+/// Return the decoded size and the number of bytes consumed. AV1 allows padding.
+pub fn leb128(data: [u8]) -> (u32,u64) fails { Error } {
+    let value = 0u64
+    for i in 0..8u64 {
+        if i >= data.len() { fail .Truncated }
+        value |= (data[i] & 127).to_u64() << (7 * i)
+        if value > 0xffffffff { fail .Overflow }
+        if data[i] < 128 { return (value.to_u32(), i + 1) }
+    }
+    fail .Overflow
+}
+
+pub fn push_leb128(mut out: Vec<u8>, value: u32) {
+    let n = value
+    while n >= 128 { out.push(n.to_u8() | 128); n >>= 7 }
+    out.push(n.to_u8())
+}
+
+@derive(Copy)
+pub struct Obu {
+    pub obu_type: u8, pub extension_flag: bool, pub has_size_field: bool
+    pub temporal_id: u8, pub spatial_id: u8, pub payload: [u8], pub bytes: [u8]
+}
+@derive(Copy)
+pub struct Obus { priv data: [u8], priv at: u64 = 0 }
+pub fn obus(data: [u8]) -> Obus { Obus { data } }
+
+/// Low-overhead bitstream. An OBU without a size occupies the rest of the input.
+pub fn Obus.next(mut it: Obus) -> Option<Obu> fails { Error } {
+    let start = it.at
+    if start == it.data.len() { return .None }
+    let tag = it.data[start]
+    if (tag & 129) != 0 { fail .Malformed }
+    let extension_flag = (tag & 4) != 0
+    let has_size_field = (tag & 2) != 0
+    let pos = start + 1
+    let ext = 0u8
+    if extension_flag {
+        if pos == it.data.len() { fail .Truncated }
+        ext = it.data[pos]
+        if (ext & 7) != 0 { fail .Malformed }
+        pos += 1
+    }
+    let end = it.data.len()
+    if has_size_field {
+        let size = leb128(it.data[pos..])?
+        pos += size.1
+        if size.0.to_u64() > end - pos { fail .Truncated }
+        end = pos + size.0.to_u64()
+    }
+    it.at = end
+    .Some(Obu { obu_type: tag >> 3, extension_flag, has_size_field, temporal_id: ext >> 5,
+        spatial_id: (ext >> 3) & 3, payload: it.data[pos..end], bytes: it.data[start..end] })
+}
+
+pub fn strip_temporal_delimiters(data: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let it = obus(data)
+    loop {
+        let .Some(o) = it.next()? else { break }
+        if o.obu_type != 2 { out.push_bytes(o.bytes) }
+    }
+    out
+}
+
+/// Inspect the first frame; pass the sequence flag for samples without an in-band header.
+pub fn is_keyframe(data: [u8], reduced_still_picture_header: bool) -> bool fails { Error } {
+    let it = obus(data)
+    let reduced = reduced_still_picture_header
+    loop {
+        let .Some(o) = it.next()? else { return false }
+        if o.obu_type == 1 { reduced = SequenceHeader.parse(o.payload)?.reduced_still_picture_header }
+        if o.obu_type == 3 || o.obu_type == 6 {
+            if o.payload.len() == 0 { fail .Truncated }
+            // show_existing_frame, then frame_type (KEY_FRAME = 0).
+            return reduced || (o.payload[0] & 224) == 0
+        }
+    }
+}
+
+test "LEB128 limits, extended OBU and show-existing" {
+    let bytes: Vec<u8> = []
+    push_leb128(mut bytes, 0xffffffff)
+    assert leb128(bytes)?.0 == 0xffffffff
+    assert (try leb128([128u8; 8])) is .Err(.Overflow)
+    assert (try leb128([255u8,255,255,255,16])) is .Err(.Overflow)
+    let d: Vec<u8> = [18,0,30,112,1,128]
+    let clean = strip_temporal_delimiters(d)?
+    let it = obus(clean)
+    let .Some(o) = it.next()? else { fail Error.Truncated }
+    assert o.temporal_id == 3 && o.spatial_id == 2 && o.payload[0] == 128
+    assert !is_keyframe(d, false)? && is_keyframe([48u8,16], false)?
+    assert !is_keyframe([50u8,1,48], false)? && is_keyframe([48u8,255], true)?
+}
+
+test "malformed av1 bytes" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = []
+    let n = t.pick(96)
+    for _ in 0..n { d.push(t.pick(256).to_u8()) }
+    let value = t.pick(0x100000000).to_u32()
+    let packed: Vec<u8> = []
+    push_leb128(mut packed, value)
+    assert leb128(packed)?.0 == value
+    let _ = try leb128(d)
+    let _ = try strip_temporal_delimiters(d)
+    let _ = try is_keyframe(d, false)
+    let _ = try SequenceHeader.parse(d)
+    let _ = try metadata(d)
+    if (try Av1c.parse(d)) is .Ok(c) { assert c.build()? == d }
+}

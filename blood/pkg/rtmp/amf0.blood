@@ -1,0 +1,180 @@
+namespace rtmp
+
+/// AMF0 in preorder. Parent indices are one-based (0 denotes the root sequence).
+/// No recursive owned values, hash tables, or allocations from declared counts.
+pub struct Value {
+    pub parent: u64
+    pub name: str
+    pub tag: u8
+    pub text: str = ""
+    pub number: f64 = 0.0
+    pub zone: i16 = 0
+}
+
+priv fn read_text(mut r: std.bytes.Reader, n: u64) -> Option<str> {
+    if n > 262144 { return .None }
+    let raw = r.take(n)?
+    .Some(std.bytes.to_str(raw) ?? return .None)
+}
+
+priv fn read_value(mut r: std.bytes.Reader, mut nodes: Vec<Value>, depth: u64, parent: u64, move name: str) -> Option<()> {
+    if nodes.len() >= 4096 { return .None }
+    let tag = r.u8()?
+    let node = Value { parent, name, tag }
+    if tag == 0 || tag == 11 {
+        node.number = std.f64.from_bits(r.u64_be()?)
+        if tag == 11 { node.zone = r.i16_be()? }
+    } else if tag == 1 {
+        node.number = if r.bool()? { 1.0 } else { 0.0 }
+    } else if tag == 2 || tag == 12 {
+        let n = if tag == 2 { r.u16_be()?.to_u64() } else { r.u32_be()?.to_u64() }
+        node.text = read_text(mut r, n)?
+    } else if tag == 3 || tag == 8 || tag == 10 {
+        if depth >= 32 { return .None }
+        nodes.push(move node)
+        let id = nodes.len()
+        if tag == 10 {
+            let n = r.u32_be()?.to_u64()
+            if n > 4096 - id || n > r.remaining() { return .None }
+            for _ in 0..n { read_value(mut r, mut nodes, depth + 1, id, "")? }
+        } else {
+            if tag == 8 { let _ = r.u32_be()? } // advisory; terminator wins
+            while true {
+                let n = r.u16_be()?.to_u64()
+                if n == 0 && r.peek_u8()? == 9 {
+                    let _ = r.u8()?
+                    break
+                }
+                let key = read_text(mut r, n)?
+                read_value(mut r, mut nodes, depth + 1, id, move key)?
+            }
+        }
+        return .Some(())
+    } else if tag != 5 && tag != 6 {
+        return .None // references, AMF3 switches and unknown tags
+    }
+    nodes.push(move node)
+    .Some(())
+}
+
+pub fn decode_amf0(bytes: [u8]) -> Option<Vec<Value>> {
+    if bytes.len() > 1048576 { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let nodes = Vec.new<Value>()
+    while !r.is_empty() { read_value(mut r, mut nodes, 0, 0, "")? }
+    .Some(move nodes)
+}
+
+pub fn amf_number(mut dst: Vec<u8>, x: f64) {
+    dst.push(0)
+    dst.push_u64_be(x.to_bits())
+}
+
+pub fn amf_string(mut dst: Vec<u8>, text: [u8]) -> bool {
+    if text.len() > 262144 { return false }
+    if text.len() > 65535 { dst.push(12); dst.push_u32_be(text.len().to_u32()) }
+    else { dst.push(2); dst.push_u16_be(text.len().to_u16()) }
+    dst.push_bytes(text)
+    true
+}
+
+priv fn text_value(mut dst: Vec<u8>, text: [u8]) {
+    let _ = amf_string(mut dst, text)
+}
+
+priv fn field(mut dst: Vec<u8>, name: str) {
+    dst.push_u16_be(name.len().to_u16())
+    dst.push_str(name)
+}
+
+priv fn number_field(mut dst: Vec<u8>, name: str, n: u32) {
+    field(mut dst, name)
+    amf_number(mut dst, n.to_f64())
+}
+
+priv fn text_field(mut dst: Vec<u8>, name: str, text: str) {
+    field(mut dst, name)
+    text_value(mut dst, text)
+}
+
+priv fn object_end(mut dst: Vec<u8>) { dst.push_u24_be(9) }
+
+/// Encode a validated preorder sequence. Counts are derived, never trusted.
+priv fn encode_level(nodes: Vec<Value>, mut pos: u64, parent: u64, tag: u8, depth: u64, mut dst: Vec<u8>) -> Option<u32> {
+    let count: u32 = 0
+    while pos < nodes.len() {
+        if nodes.get_view(pos) is .Some(v) {
+            if v.parent != parent { break }
+            if tag == 3 || tag == 8 {
+                if v.name.len() > 65535 { return .None }
+                field(mut dst, v.name)
+            }
+            pos += 1
+            count += 1
+            if v.tag == 12 {
+                if v.text.len() > 262144 { return .None }
+                dst.push(12)
+                dst.push_u32_be(v.text.len().to_u32())
+                dst.push_str(v.text)
+            } else if v.tag == 2 {
+                if !amf_string(mut dst, v.text) { return .None }
+            } else {
+                dst.push(v.tag)
+                match v.tag {
+                    0 => dst.push_u64_be(v.number.to_bits()),
+                    1 => dst.push(if v.number != 0.0 { 1 } else { 0 }),
+                    5 | 6 => {},
+                    11 => { dst.push_u64_be(v.number.to_bits()); dst.push_u16_be(v.zone.to_u16()) },
+                    3 | 8 | 10 => {
+                        if depth >= 32 { return .None }
+                        let at = dst.len()
+                        if v.tag != 3 { dst.push_u32_be(0) }
+                        let id = pos
+                        let n = encode_level(nodes, mut pos, id, v.tag, depth + 1, mut dst)?
+                        if v.tag != 3 { dst.put_u32_be(at, n) }
+                        if v.tag != 10 { object_end(mut dst) }
+                    },
+                    _ => return .None,
+                }
+            }
+            if dst.len() > 1048576 { return .None }
+        } else { return .None }
+    }
+    .Some(count)
+}
+
+pub fn encode_amf0(nodes: Vec<Value>) -> Option<Vec<u8>> {
+    if nodes.len() > 4096 { return .None }
+    let dst = Vec.new<u8>()
+    let pos: u64 = 0
+    let _ = encode_level(nodes, mut pos, 0, 0, 0, mut dst)?
+    if pos != nodes.len() { return .None }
+    .Some(move dst)
+}
+
+test "AMF values, nesting and node ceilings" {
+    let b: Vec<u8> = [8,0,0,0,1, 0,1,'x',10,0,0,0,5, 1,1, 5,6, 11,0,0,0,0,0,0,0,0,255,255, 0,0,0,0,0,0,0,0,0, 0,0,9]
+    let text = Vec.zeroed_u8(65536)
+    assert amf_string(mut b, text)
+    if decode_amf0(b) is .Some(nodes) {
+        assert nodes.len() == 8
+        if encode_amf0(nodes) is .Some(encoded) { assert encoded == b } else { assert false }
+    } else { assert false }
+    let deep = Vec.new<u8>()
+    for _ in 0..33u64 { deep.push(10); deep.push_u32_be(1) }
+    deep.push(5)
+    assert decode_amf0(deep) is .None
+    assert decode_amf0(deep.view_range(5, deep.len())) is .Some(_)
+    let flood = Vec.new<u8>()
+    flood.resize_u8(4097, 5)
+    assert decode_amf0(flood) is .None
+    assert decode_amf0(flood.view_range(0, 4096)) is .Some(_)
+    let assert .Some(short_long) = decode_amf0([12,0,0,0,1,'a'])
+    let assert .Some(same) = encode_amf0(short_long)
+    assert same == [12,0,0,0,1,'a']
+    assert decode_amf0([2,0,1,255]) is .None
+    assert decode_amf0([1,2]) is .None
+    assert decode_amf0([7,0,1]) is .None
+    assert decode_amf0([12,255,255,255,255]) is .None
+    assert decode_amf0([3,0,1,'z',0]) is .None
+}

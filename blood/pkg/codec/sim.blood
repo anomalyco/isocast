@@ -1,0 +1,349 @@
+/// Deterministic metadata-only encoders. No bytes are retained. Give concurrently
+/// active layers distinct token banks. Latency is measured in accepted inputs.
+namespace codec
+
+@derive(Copy)
+pub struct SimOptions {
+    pub bank: u16, pub latency: u32, pub capacity: u32, pub fault_at: Option<u64>,
+}
+
+pub fn SimOptions.new(bank: u16) -> SimOptions {
+    SimOptions { bank, latency: 0, capacity: 32, fault_at: .None }
+}
+
+priv fn sim_capabilities(video: bool) -> Capabilities {
+    let codecs: Vec<VideoCodec> = [.H264, .Hevc, .Av1, .Ffv1, .ProRes(.Proxy), .ProRes(.Lt),
+        .ProRes(.Standard), .ProRes(.Hq), .ProRes(.P4444), .ProRes(.P4444Xq)]
+    Capabilities {
+        video: if video { codecs } else { [] },
+        audio: if video { [] } else { [.AacLc, .Opus, .Flac, .Pcm16, .Pcm24, .Pcm32f] },
+        engine: .Software, max_width: 16384, max_height: 16384, max_fps: 1000, max_sessions: 64,
+        ten_bit: video, yuv422: video, yuv444: video, alpha: video, b_frames: video,
+        dynamic_bitrate: true, zero_copy: [],
+    }
+}
+
+priv struct Stream {
+    priv gen: u32, priv live: bool, priv force: bool, priv draining: bool,
+    priv keyint: u32, priv distance: u32, priv depth: u64, priv pending: u64,
+    priv kbps: u32, priv hint: GpuLoadHint, priv attempts: u64, priv queue: Vec<frame.PacketDesc>,
+}
+
+priv struct Sim {
+    priv options: SimOptions, priv serial: u64, priv streams: Vec<Stream>,
+}
+
+priv fn new_store(options: SimOptions) -> Shared<Mutex<Sim>> {
+    Shared.new_mutex(Sim { options, serial: 0, streams: [] })
+}
+
+priv fn open_stream(mut sim: Sim, keyint: u32, b_frames: u8, kbps: u32, hint: GpuLoadHint)
+    -> (u32, u32) fails { Error } {
+    let opt = sim.options
+    if keyint == 0 || opt.capacity <= opt.latency || opt.capacity <= b_frames.to_u32() {
+        fail .InvalidConfig
+    }
+    let i = 0u64
+    while i < sim.streams.len() && (sim.streams[i].live || sim.streams[i].gen == std.u32.MAX) {
+        i += 1
+    }
+    if i == 64 { fail .Backpressure }
+    let gen = if i < sim.streams.len() { sim.streams[i].gen + 1 } else { 1u32 }
+    let st = Stream { gen, live: true, force: true, draining: false, keyint, distance: 0,
+                      depth: b_frames.to_u64(), pending: 0, kbps, hint, attempts: 0, queue: [] }
+    if i == sim.streams.len() { sim.streams.push(st) } else { sim.streams[i] = st }
+    (i.to_u32(), gen)
+}
+
+priv fn index(sim: Sim, parts: Option<(u32, u32)>) -> u64 fails { Error } {
+    let .Some((slot, gen)) = parts else { fail .InvalidSession }
+    let i = slot.to_u64()
+    if i >= sim.streams.len() || !sim.streams[i].live || sim.streams[i].gen != gen { fail .InvalidSession }
+    i
+}
+
+priv fn close_stream(mut sim: Sim, parts: (u32, u32)) {
+    if (try index(sim, .Some(parts))) is .Ok(i) {
+        sim.streams[i].queue.clear()
+        sim.streams[i].live = false
+    }
+}
+
+/// Finish an incomplete reorder group as forward references before an IDR or flush.
+priv fn seal(mut st: Stream) {
+    for i in (st.queue.len() - st.pending)..st.queue.len() { st.queue[i].kind = .Inter }
+    st.pending = 0
+}
+
+priv fn enqueue(mut st: Stream, move p: frame.PacketDesc, force: bool) {
+    st.draining = false
+    if force || st.force || st.distance >= st.keyint {
+        seal(mut st)
+        p.kind = .Key
+        st.force = false
+        st.distance = 0
+    } else if st.pending < st.depth {
+        p.kind = .Disposable
+        st.pending += 1
+    } else {
+        // Rotate PTS and tokens to I P B B order while leaving decode slots in order.
+        let first = st.queue.len() - st.pending
+        for i in first..st.queue.len() {
+            let prev = st.queue[i]
+            st.queue[i] = frame.PacketDesc { dts: prev.dts, ..p }
+            p = frame.PacketDesc { dts: p.dts, ..prev }
+        }
+        st.pending = 0
+    }
+    st.distance += 1
+    st.queue.push(p)
+}
+
+priv fn send(mut sim: Sim, parts: Option<(u32, u32)>, pts: i64, duration: i64, epoch: u64,
+             options: SubmitOptions, discontinuity: bool) fails { Error } {
+    let i = index(sim, parts)?
+    if duration <= 0 { fail .InvalidConfig }
+    if sim.streams[i].queue.len() >= sim.options.capacity.to_u64() { fail .Backpressure }
+    let attempt = sim.streams[i].attempts
+    if attempt == std.u64.MAX || sim.serial == 0xffff_ffff_ffff { fail .Overflow }
+    sim.streams[i].attempts += 1
+    if sim.options.fault_at == .Some(attempt) { fail .Fault }
+    let dts = try { pts.checked_sub(duration.checked_mul(sim.streams[i].depth.to_i64())?)? }
+              catch { std.Overflow {} => fail .Overflow }
+    sim.serial += 1
+    let token = frame.Token.from_bits((sim.options.bank.to_u64() << 48) | sim.serial)
+    let p = frame.PacketDesc { token, len: 1, pts, dts, duration, epoch, kind: .Inter, track: options.track }
+    enqueue(mut sim.streams[i], p, options.force_keyframe || discontinuity)
+}
+
+priv fn receive(mut sim: Sim, parts: Option<(u32, u32)>) -> Option<frame.PacketDesc> fails { Error } {
+    let i = index(sim, parts)?
+    let n = sim.streams[i].queue.len()
+    if n == sim.streams[i].pending || (!sim.streams[i].draining && n <= sim.options.latency.to_u64()) {
+        return .None
+    }
+    let packet = sim.streams[i].queue.remove(0) catch { NotFound {} => return .None }
+    .Some(packet)
+}
+
+priv fn tune(mut sim: Sim, parts: Option<(u32, u32)>, kbps: u32) fails { Error } {
+    let i = index(sim, parts)?
+    if kbps == 0 { fail .InvalidConfig }
+    sim.streams[i].kbps = kbps
+}
+
+priv fn drain(mut sim: Sim, parts: Option<(u32, u32)>) fails { Error } {
+    let i = index(sim, parts)?
+    seal(mut sim.streams[i])
+    sim.streams[i].draining = true
+    sim.streams[i].force = true
+}
+
+pub layer VideoEncoder.Sim(options: SimOptions): VideoEncoder {
+    let issuer: VideoSession.Issuer = VideoSession.Issuer.next()
+    let store: Shared<Mutex<Sim>> = new_store(options)
+
+    fn capabilities() -> Capabilities { sim_capabilities(true) }
+    fn open(config: VideoConfig) -> VideoSession fails { Error } {
+        config.validate()?
+        if config.width > 16384 || config.height > 16384 || (config.rate.num() - 1) / config.rate.den() >= 1000 {
+            fail .InvalidConfig
+        }
+        let kbps = match config.control {
+            .Cbr { kbps } => kbps,
+            .Vbr { target_kbps, .. } => target_kbps,
+            .Cqp { .. } | .Qvbr { .. } | .Quality { .. } | .Lossless => 0,
+        }
+        let (slot, gen) = store.with_mutex { mut sim => open_stream(mut sim, config.keyint, config.b_frames, kbps, config.load)? }
+        VideoSession.mint(issuer, slot, gen)
+    }
+    fn submit(mut s: VideoSession, input: frame.SurfaceDesc, opts: SubmitOptions) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => send(mut sim, parts, input.pts, input.duration, input.epoch,
+                                           opts, input.flags.discontinuity)? }
+    }
+    fn poll(mut s: VideoSession) -> Option<frame.PacketDesc> fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => receive(mut sim, parts)? }
+    }
+    fn release_packet(_token: frame.Token) {}
+    fn request_keyframe(mut s: VideoSession) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim =>
+            let i = index(sim, parts)?
+            sim.streams[i].force = true
+        }
+    }
+    fn set_gpu_load_hint(mut s: VideoSession, hint: GpuLoadHint) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim =>
+            let i = index(sim, parts)?
+            sim.streams[i].hint = hint
+        }
+    }
+    fn set_bitrate(mut s: VideoSession, kbps: u32) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => tune(mut sim, parts, kbps)? }
+    }
+    fn flush(mut s: VideoSession) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => drain(mut sim, parts)? }
+    }
+    fn close(move s: VideoSession) {
+        match s.into_parts(issuer) {
+            .Ok(parts) => store.with_mutex { mut sim => close_stream(mut sim, parts) },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+pub layer AudioEncoder.Sim(options: SimOptions): AudioEncoder {
+    let issuer: AudioSession.Issuer = AudioSession.Issuer.next()
+    let store: Shared<Mutex<Sim>> = new_store(options)
+
+    fn capabilities() -> Capabilities { sim_capabilities(false) }
+    fn open(config: AudioConfig) -> AudioSession fails { Error } {
+        config.validate()?
+        let (slot, gen) = store.with_mutex { mut sim => open_stream(mut sim, 1, 0, config.kbps, .Normal)? }
+        AudioSession.mint(issuer, slot, gen)
+    }
+    fn submit(mut s: AudioSession, input: frame.AudioDesc, opts: SubmitOptions) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => send(mut sim, parts, input.pts, input.duration, input.epoch,
+                                           opts, false)? }
+    }
+    fn poll(mut s: AudioSession) -> Option<frame.PacketDesc> fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => receive(mut sim, parts)? }
+    }
+    fn release_packet(_token: frame.Token) {}
+    fn set_bitrate(mut s: AudioSession, kbps: u32) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => tune(mut sim, parts, kbps)? }
+    }
+    fn flush(mut s: AudioSession) fails { Error } {
+        let parts = s.parts(issuer)
+        store.with_mutex { mut sim => drain(mut sim, parts)? }
+    }
+    fn close(move s: AudioSession) {
+        match s.into_parts(issuer) {
+            .Ok(parts) => store.with_mutex { mut sim => close_stream(mut sim, parts) },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+priv fn sample(index: i64, epoch: u64) -> frame.SurfaceDesc {
+    frame.SurfaceDesc { width: 640, height: 480, format: .Nv12, color: frame.ColorInfo.bt709(),
+        token: frame.Token.from_bits(index.to_u64()), pts: index, duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+}
+
+priv fn audio_config() -> AudioConfig {
+    AudioConfig { codec: .AacLc, frame_samples: 1024, kbps: 160, format: .F32Planar,
+        layout: frame.AudioLayout { channels: 2, sample_rate: 48000, channel_mask: 3 } }
+}
+
+test "simulated reorder, IDR, pressure, controls and foreign sessions" {
+    let cfg = VideoConfig.h264(640, 480, mediatime.Rate.new(30, 1)?)
+    cfg.b_frames = 2
+    let options = SimOptions { capacity: 4, ..SimOptions.new(3) }
+    provide { VideoEncoder.Sim(options) } {
+        let s = VideoEncoder.open(cfg)?
+        defer VideoEncoder.close(move s)
+        assert VideoEncoder.capabilities()?.b_frames
+        let opts = SubmitOptions.default()
+        VideoEncoder.set_bitrate(mut s, 1234)?
+        VideoEncoder.set_gpu_load_hint(mut s, .Constrained)?
+        for i in 0i64..4 { VideoEncoder.submit(mut s, sample(i, 1), opts)? }
+        assert (try VideoEncoder.submit(mut s, sample(4, 1), opts)) is .Err(.Backpressure)
+        let order: Vec<i64> = [0, 3, 1, 2]
+        for i in 0..order.len() {
+            let p = VideoEncoder.poll(mut s)?
+            assert p is .Some(v) && v.pts == order[i] && v.dts == i.to_i64() - 2 && v.epoch == 1
+            if p is .Some(v) { VideoEncoder.release_packet(v.token) }
+        }
+        VideoEncoder.request_keyframe(mut s)?
+        VideoEncoder.submit(mut s, sample(4, 1), opts)?
+        assert VideoEncoder.poll(mut s)? is .Some(p) && p.kind is .Key
+        let foreign = VideoSession.mint(VideoSession.Issuer.next(), 0, 1)
+        let outcome = try VideoEncoder.poll(mut foreign)
+        foreign.abandon()
+        assert outcome is .Err(.InvalidSession)
+    }
+}
+
+test "epoch gate fences queued output and retries a failed forced key" {
+    let cfg = VideoConfig.h264(640, 480, mediatime.Rate.new(30, 1)?)
+    let options = SimOptions { latency: 1, fault_at: .Some(1), ..SimOptions.new(2) }
+    provide { VideoEncoder.Sim(options), VideoEncoder.EpochGate(1) } {
+        let s = VideoEncoder.open(cfg)?
+        defer VideoEncoder.close(move s)
+        let opts = SubmitOptions.default()
+        VideoEncoder.submit(mut s, sample(0, 1), opts)?
+        assert VideoEncoder.poll(mut s)?.is_none()
+        assert (try VideoEncoder.submit(mut s, sample(1, 2), opts)) is .Err(.Fault)
+        assert (try VideoEncoder.submit(mut s, sample(2, 1), opts)) is .Err(.StaleEpoch)
+        VideoEncoder.submit(mut s, sample(3, 2), opts)?
+        assert VideoEncoder.poll(mut s)?.is_none()
+        VideoEncoder.flush(mut s)?
+        let result = VideoEncoder.poll(mut s)?
+        assert result is .Some(p) && p.epoch == 2 && p.kind is .Key && p.pts == 3
+        assert VideoEncoder.poll(mut s)?.is_none()
+    }
+}
+
+test "audio simulation carries time, epoch and track through drain" {
+    let cfg = audio_config()
+    let options = SimOptions { latency: 1, ..SimOptions.new(4) }
+    provide { AudioEncoder.Sim(options) } {
+        let s = AudioEncoder.open(cfg)?
+        defer AudioEncoder.close(move s)
+        let block = frame.AudioDesc { layout: cfg.layout, format: cfg.format, samples: cfg.frame_samples,
+            token: frame.Token.from_bits(5), pts: -2, duration: 1024, epoch: 8 }
+        AudioEncoder.submit(mut s, block, SubmitOptions { track: 7, force_keyframe: false })?
+        AudioEncoder.set_bitrate(mut s, 128)?
+        assert AudioEncoder.poll(mut s)?.is_none()
+        AudioEncoder.flush(mut s)?
+        let result = AudioEncoder.poll(mut s)?
+        assert result is .Some(p) && p.track == 7 && p.pts == -2 && p.epoch == 8
+    }
+}
+
+test "disabled codecs fail closed" {
+    provide { VideoEncoder.Disabled, AudioEncoder.Disabled, VideoDecoder.Disabled, AudioDecoder.Disabled } {
+        assert (try VideoEncoder.capabilities()) is .Err(.Disabled)
+        assert (try AudioEncoder.capabilities()) is .Err(.Disabled)
+        let v = VideoSession.mint(VideoSession.Issuer.next(), 0, 1)
+        let result = try VideoDecoder.poll(mut v)
+        VideoDecoder.close(move v)
+        assert result is .Err(.Disabled)
+        let a = AudioSession.mint(AudioSession.Issuer.next(), 0, 1)
+        let audio = try AudioDecoder.poll(mut a)
+        AudioDecoder.close(move a)
+        assert audio is .Err(.Disabled)
+    }
+}
+
+
+test "invalid configurations and impossible decode timestamps fail without consuming inputs" {
+    let cfg = VideoConfig.h264(640, 480, mediatime.Rate.new(30, 1)?)
+    cfg.control = .Vbr { target_kbps: 2000, max_kbps: 1500 }
+    assert (try cfg.validate()) is .Err(.InvalidConfig)
+    cfg.control = .Cbr { kbps: 1500 }
+    cfg.b_frames = 2
+    let audio = audio_config()
+    audio.layout.channel_mask = 1
+    assert (try audio.validate()) is .Err(.InvalidConfig)
+    provide { VideoEncoder.Sim(SimOptions.new(1)) } {
+        let s = VideoEncoder.open(cfg)?
+        defer VideoEncoder.close(move s)
+        let bad = sample(0, 0)
+        bad.pts = std.i64.MIN
+        let opts = SubmitOptions.default()
+        assert (try VideoEncoder.submit(mut s, bad, opts)) is .Err(.Overflow)
+        assert VideoEncoder.poll(mut s)?.is_none()
+        VideoEncoder.submit(mut s, sample(0, 0), opts)?
+        assert VideoEncoder.poll(mut s)? is .Some(p) && p.kind is .Key
+    }
+}

@@ -1,0 +1,340 @@
+namespace display
+
+@derive(Copy)
+pub struct Status {
+    pub mode: Mode = .Live, pub front: Option<frame.Token> = .None, pub connected: bool = true,
+    pub hidden: bool = false, pub captured: bool = false, pub closed: bool = false,
+}
+
+@derive(Copy)
+priv struct Cadence { priv origin: i64, priv next: i64 }
+
+priv struct Target {
+    priv config: Config, priv status: Status, priv epoch: u64, priv cadence: Option<Cadence>,
+    priv events: Vec<Event>, priv outstanding: Set<frame.Token>,
+}
+
+priv struct State {
+    priv screens: Vec<ScreenInfo>, priv targets: std.SlotMap<Target>, priv closed: Vec<frame.Token>,
+}
+
+pub struct Simulation { priv issuer: Output.Issuer, priv state: Shared<Mutex<State>> }
+
+pub fn Simulation.new(screens: Vec<ScreenInfo>) -> Simulation {
+    Simulation { issuer: Output.Issuer.next(), state: Shared.new_mutex(State {
+        screens: screens.clone(), targets: std.SlotMap.new(), closed: [] }) }
+}
+
+pub fn Simulation.close(move sim: Simulation) {
+    let Simulation { state, .. } = move sim
+    state.release_mutex()
+}
+
+priv fn key(parts: (u32, u32)) -> Option<std.SlotMap.Key<Target>> {
+    std.SlotMap.Key.from_raw<Target>((parts.1.to_u64() << 32) | parts.0.to_u64())
+}
+
+priv fn index(st: State, parts: Option<(u32, u32)>) -> u64 fails { Error } {
+    let .Some(p) = parts else { fail .InvalidOutput }
+    let .Some(k) = key(p) else { fail .InvalidOutput }
+    let .Some(i) = st.targets.index_of(k) else { fail .InvalidOutput }
+    i
+}
+
+pub fn Simulation.status(sim: Simulation, o: Output) -> Status fails { Error } {
+    let parts = o.parts(sim.issuer)
+    sim.state.with_mutex { mut st =>
+        let i = index(st, parts)?
+        st.targets.values_view()[i].status
+    }
+}
+
+/// Unpolled and front-buffer leases returned synchronously by close.
+pub fn Simulation.drain_closed(sim: Simulation) -> Vec<frame.Token> {
+    sim.state.with_mutex { mut st => std.mem.take(mut st.closed) }
+}
+
+priv fn clear_front(mut t: Target) {
+    if t.status.front is .Some(token) { t.events.push(.FrameReleased(token)) }
+    t.status.front = .None
+    t.cadence = .None
+}
+
+priv fn screen_index(st: State, id: str) -> Option<u64> {
+    for i in 0..st.screens.len() { if st.screens[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Screen changes are global. A disconnected target stays dark until its
+/// own screen returns; it never falls back to a different physical screen.
+pub fn Simulation.hotplug(sim: Simulation, event: Event) fails { Error } {
+    sim.state.with_mutex { mut st =>
+        match event {
+            .ScreenAdded(s) => {
+                if screen_index(st, s.id).is_some() { fail Error.InvalidEvent }
+                st.screens.push(s.clone())
+            },
+            .ScreenChanged(s) => {
+                let .Some(i) = screen_index(st, s.id) else { fail .MissingScreen }
+                st.screens[i] = s.clone()
+            },
+            .ScreenRemoved(id) => {
+                let .Some(i) = screen_index(st, id) else { fail .MissingScreen }
+                let _ = st.screens.remove(i) catch { NotFound {} => fail .MissingScreen }
+            },
+            .Occluded { .. } | .Closed | .FrameReleased(_) => fail Error.InvalidEvent,
+        }
+        let targets = st.targets.values_mut()
+        for t in mut targets {
+            if t.status.closed { continue }
+            let screen = t.config.screen_id.clone()
+            if screen is .Some(id) {
+                if event is .ScreenRemoved(gone) && gone == id {
+                    t.status.connected = false
+                    clear_front(mut t)
+                }
+                if event is .ScreenAdded(s) && s.id == id { t.status.connected = true }
+            }
+            t.events.push(event.clone())
+        }
+    }
+}
+
+/// Inject only window state. FrameReleased always comes from a real lease.
+pub fn Simulation.inject(sim: Simulation, o: Output, event: Event) fails { Error } {
+    let parts = o.parts(sim.issuer)
+    sim.state.with_mutex { mut st =>
+        let i = index(st, parts)?
+        let targets = st.targets.values_mut()
+        if targets[i].status.closed { fail Error.InvalidOutput }
+        match event {
+            .Occluded { hidden, captured } => {
+                targets[i].status.hidden = hidden
+                targets[i].status.captured = captured
+            },
+            .Closed => {
+                clear_front(mut targets[i])
+                targets[i].status.closed = true
+            },
+            .ScreenAdded(_) | .ScreenChanged(_) | .ScreenRemoved(_) | .FrameReleased(_) => fail Error.InvalidEvent,
+        }
+        targets[i].events.push(event.clone())
+    }
+}
+
+priv fn validate_rate(rate: Option<mediatime.Rate>) fails { Error } {
+    if rate is .Some(r) && (mediatime.slot_tick(0, 1, r) ?? 0) == 0 { fail .InvalidConfig }
+}
+
+/// PTS is in media ticks. A privacy cut or discontinuity starts a fresh cadence.
+priv fn show_frame(mut t: Target, surface: frame.SurfaceDesc) -> bool fails { Error } {
+    let s = t.status
+    if s.closed || !s.connected || !(s.mode is .Live) || surface.epoch < t.config.min_epoch ||
+       !should_present(t.config.occlusion, s.hidden, s.captured) { return false }
+    // Measure against absolute boundaries: 60 -> 24 alternates gaps of three
+    // and two inputs. Restart after missing a whole interval, never catch up
+    // with a burst. Rejected inputs leave the next deadline untouched.
+    let cadence: Option<Cadence> = .None
+    if t.config.max_rate is .Some(rate) {
+        cadence = .Some(Cadence { origin: surface.pts, next: 1 })
+        if t.cadence is .Some(c) && !surface.flags.discontinuity && surface.epoch == t.epoch {
+            let next = mediatime.slot_tick(c.origin, c.next, rate) catch { _ => fail .Overflow }
+            if surface.pts < next { return false }
+            if c.next < std.i64.MAX {
+                let following = mediatime.slot_tick(c.origin, c.next + 1, rate) ?? std.i64.MAX
+                if surface.pts < following { cadence = .Some(Cadence { origin: c.origin, next: c.next + 1 }) }
+            }
+        }
+    }
+    if !t.outstanding.insert(surface.token) { return false }
+    clear_front(mut t)
+    t.status.front = .Some(surface.token)
+    t.cadence = cadence
+    t.epoch = surface.epoch
+    true
+}
+
+pub layer Display.Sim(sim: Simulation): Display {
+    fn list_screens() -> Vec<ScreenInfo> { sim.state.with_mutex { mut st => st.screens.clone() } }
+    fn open(config: Config) -> Output fails { Error } {
+        if config.width == 0 || config.height == 0 { fail .InvalidConfig }
+        config.warp.validate(config.width, config.height)?
+        validate_rate(config.max_rate)?
+        let word = sim.state.with_mutex { mut st =>
+            if config.screen_id is .Some(id) && screen_index(st, id).is_none() { fail .MissingScreen }
+            if st.targets.len() >= std.u32.MAX.to_u64() { fail .Overflow }
+            st.targets.insert(Target { config: config.clone(), status: Status {}, epoch: 0,
+                cadence: .None, events: [], outstanding: Set.new() }).raw()
+        }
+        Output.mint(sim.issuer, (word & 0xffff_ffff).to_u32(), (word >> 32).to_u32())
+    }
+    fn present(mut o: Output, surface: frame.SurfaceDesc) -> bool fails { Error } {
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            show_frame(mut targets[i], surface)?
+        }
+    }
+    fn set_mode(mut o: Output, mode: Mode) fails { Error } {
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            if mode is .Blackout | .Clear { clear_front(mut targets[i]) }
+            targets[i].status.mode = mode
+        }
+    }
+    fn set_occlusion(mut o: Output, policy: OcclusionPolicy) fails { Error } {
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            targets[i].config.occlusion = policy
+        }
+    }
+    fn set_max_rate(mut o: Output, rate: Option<mediatime.Rate>) fails { Error } {
+        validate_rate(rate)?
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            targets[i].config.max_rate = rate
+            targets[i].cadence = .None
+        }
+    }
+    fn set_min_epoch(mut o: Output, epoch: u64) fails { Error } {
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            if epoch > targets[i].config.min_epoch {
+                targets[i].config.min_epoch = epoch
+                if targets[i].epoch < epoch { clear_front(mut targets[i]) }
+            }
+        }
+    }
+    fn poll_event(mut o: Output) -> Option<Event> fails { Error } {
+        let parts = o.parts(sim.issuer)
+        sim.state.with_mutex { mut st =>
+            let i = index(st, parts)?
+            let targets = st.targets.values_mut()
+            let event = targets[i].events.remove(0) catch { NotFound {} => return .None }
+            if event is .FrameReleased(token) { let _ = targets[i].outstanding.remove(token) }
+            .Some(event)
+        }
+    }
+    fn close(move o: Output) {
+        match o.into_parts(sim.issuer) {
+            .Ok(parts) => sim.state.with_mutex { mut st =>
+                if key(parts) is .Some(k) && st.targets.remove(k) is .Some(t) {
+                    for token in t.outstanding.items_view() { st.closed.push(token) }
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+priv fn settings() -> Config {
+    Config { id: "stage", kind: .Fullscreen, role: .Stage, width: 1920, height: 1080,
+        color: frame.ColorInfo.bt709(), key_fill: .DualKeyFill }
+}
+
+priv fn picture(id: u64, epoch: u64, pts: i64) -> frame.SurfaceDesc {
+    frame.SurfaceDesc { width: 1920, height: 1080, color: frame.ColorInfo.bt709(), format: .Bgra8,
+        pts, duration: 2352000, epoch, token: frame.Token.from_bits(id),
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: true, discontinuity: false } }
+}
+
+test "freeze holds a lease, privacy clears even a frozen front, and cuts return each token once" {
+    let sim = Simulation.new([])
+    defer Simulation.close(move sim)
+    provide { Display.Sim(sim) } {
+        let o = Display.open(settings())?
+        defer Display.close(move o)
+        let a = picture(11, 3, 0)
+        let b = picture(12, 4, 0)
+        assert Display.present(mut o, a)?
+        Display.set_mode(mut o, .Freeze)?
+        assert !Display.present(mut o, b)? && sim.status(o)?.front == .Some(a.token)
+        Display.set_min_epoch(mut o, 4)?
+        Display.set_min_epoch(mut o, 1)?
+        assert sim.status(o)?.front.is_none()
+        assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t == a.token
+        let modes: [Mode; 2] = [.Clear, .Blackout]
+        for mode in modes {
+            Display.set_mode(mut o, .Live)?
+            assert !Display.present(mut o, a)? && Display.present(mut o, b)?
+            Display.set_mode(mut o, mode)?
+            assert sim.status(o)?.mode == mode && !Display.present(mut o, b)?
+            assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t == b.token
+            assert Display.poll_event(mut o)?.is_none()
+        }
+        Display.set_mode(mut o, .Live)?
+        assert Display.present(mut o, b)?
+        assert Display.present(mut o, picture(13, 4, 1))?
+        assert !Display.present(mut o, b)?
+        assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t == b.token
+    }
+    let closed = sim.drain_closed()
+    assert closed.len() == 1 && closed[0].bits() == 13
+}
+
+test "hot plug, occlusion, capture, rate limit, window close and issuer isolation" {
+    let screen = ScreenInfo { id: "wall", name: "Main", width: 1920, height: 1080,
+        color: frame.ColorInfo.bt709(), rate: mediatime.Rate.new(60, 1)?, scale_milli: 1000,
+        is_main: true, is_mirrored: false, mirrored_of: .None, is_hdr: false }
+    let sim = Simulation.new([screen.clone()])
+    defer Simulation.close(move sim)
+    provide { Display.Sim(sim) } {
+        let cfg = Config { screen_id: .Some("wall"), ..settings() }
+        let o = Display.open(cfg)?
+        defer Display.close(move o)
+        let f = picture(1, 2, 0)
+        sim.inject(o, .Occluded { hidden: true, captured: true })?
+        assert Display.poll_event(mut o)? is .Some(.Occluded { hidden: true, captured: true })
+        assert !Display.present(mut o, f)?
+        Display.set_occlusion(mut o, .RunWhileCaptured)?
+        Display.set_max_rate(mut o, .Some(mediatime.Rate.new(30, 1)?))?
+        assert Display.present(mut o, f)? && !Display.present(mut o, picture(2, 2, 2352000))?
+        assert Display.present(mut o, picture(3, 2, 4704000))?
+        assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t.bits() == 1
+        sim.hotplug(.ScreenRemoved("wall"))?
+        assert Display.list_screens()?.is_empty() && !Display.present(mut o, f)?
+        assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t.bits() == 3
+        assert Display.poll_event(mut o)? is .Some(.ScreenRemoved(_))
+        sim.hotplug(.ScreenAdded(screen.clone()))?
+        sim.hotplug(.ScreenChanged(ScreenInfo { is_hdr: true, ..screen }))?
+        assert Display.poll_event(mut o)? is .Some(.ScreenAdded(_))
+        assert Display.poll_event(mut o)? is .Some(.ScreenChanged(s)) && s.is_hdr
+        assert Display.present(mut o, f)?
+        sim.inject(o, .Closed)?
+        assert Display.poll_event(mut o)? is .Some(.FrameReleased(t)) && t.bits() == 1
+        assert Display.poll_event(mut o)? is .Some(.Closed) && !Display.present(mut o, f)?
+        let foreign = Output.mint(Output.Issuer.next(), 0, 1)
+        let outcome = try Display.present(mut foreign, f)
+        foreign.abandon()
+        assert outcome is .Err(.InvalidOutput)
+    }
+    provide { Display.Disabled } { assert (try Display.list_screens()) is .Err(.Disabled) }
+}
+
+test "60 to 24 projection uses absolute deadlines without drift or catch-up bursts" {
+    let sim = Simulation.new([])
+    defer Simulation.close(move sim)
+    provide { Display.Sim(sim) } {
+        let o = Display.open(settings())?
+        defer Display.close(move o)
+        Display.set_max_rate(mut o, .Some(mediatime.Rate.new(24, 1)?))?
+        let shown = 0u64
+        for i in 0u64..60 {
+            if Display.present(mut o, picture(i, 0, i.to_i64() * 2352000))? { shown += 1 }
+        }
+        assert shown == 24
+        assert Display.present(mut o, picture(61, 0, 400000000))?
+        assert !Display.present(mut o, picture(62, 0, 400000001))?
+        for _ in 0..24 { assert Display.poll_event(mut o)? is .Some(.FrameReleased(_)) }
+        assert Display.poll_event(mut o)?.is_none()
+    }
+}

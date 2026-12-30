@@ -182,6 +182,29 @@ SHA-256 manifests:
 
 ## Workspace layout
 
+`pkg/` is a standalone Blood workspace (`blood/pkg/workspace.blood`,
+`members: ["**"]`) of reusable, pluggable libraries mirroring
+`anomalyco/blood/pkg/`: folder names match dotted package names and namespaces,
+library packages contain no `main`, and every package outside `pkg/isocast/`
+carries no Isocast-specific coupling.
+
+| Package | `caps` | Purpose |
+|---|---|---|
+| `mediatime` | `[]` | `141,120,000 Hz` exact rational clock, wide rescale, `PauseMap`, SMPTE timecode, 2nd-order DLL |
+| `frame` | `[]` | Pixel/sample formats, `ColorInfo`/HDR, packed `Token`, `SlotPool`, lock-free SPSC `TokenRing`, `Epoch` |
+| `codec`, `codec.hub` | `[]` | Pluggable `VideoEncoder`/`AudioEncoder` (and decoder) services, linear handles, `Sim`/`Disabled`/`EpochGate`, sans-I/O encode-once fan-out with ABR isolation |
+| `h264`, `hevc`, `av1`, `aac` | `[]` | Pure bitstream parsers/packers (Annex-B/AVCC/HVCC, SPS/PPS/VPS/OBU, `avcC`/`hvcC`/`av1C`, ADTS/ASC/`esds`, SEI HDR) |
+| `mp4` | `[]` | Sans-I/O ISOBMFF MP4/MOV/fMP4 writer, hybrid flat finalizer, proactive rollover, and `isw2` crash recovery |
+| `rtmp` | `[]` | Sans-I/O RTMP v3, Enhanced RTMP v2, FLV, AMF0, multitrack VOD audio, token-bucket pacer, GOP-aware shedder |
+| `capture`, `display`, `mediagraph` | `[]` | Pluggable capture and multi-display/projection sink services (`OcclusionPolicy`, `KeyFill`, `Warp`, `SourceHealth`), typed DAG, demand propagation, IRL auto-failover, and 8-resource load governor |
+| `mediaio`, `mediaio.posix` | `[]` / `[.Fs]` | Positioned scatter-gather storage service (`Sim`/`Disabled`) and macOS/Linux `pwritev`, `F_NOCACHE`, barrier/full sync, atomic write, volume probe, and `opendir`/`readdir` leaf |
+| `tlsx`, `tlsx.awslc` | `[]` / `[.Random]` | Sans-I/O TLS 1.2/1.3, X.509 mTLS, and DTLS 1.2 + SRTP service (`Sim`/`Disabled`) and pinned `anomalyco/awslc` `v5.19.0-1` C11 provider |
+| `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
+
+`build-all.sh` and `build-windows.ps1` copy `pkg/` into a scratch directory,
+omit leaf packages that target other operating systems (such as
+`mediaio.posix` on Windows), and run `load`, `check`, `lint`, and native tests.
+
 `build-all.sh` loads each selected root before invoking the compiler.
 `flac/` and `verify/` have separate workspaces so absent upstream packages
 do not block unrelated builds. `chat-hud/` and `plugins/deck/` stage temporary

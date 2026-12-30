@@ -1,0 +1,509 @@
+namespace tlsx.awslc
+
+/// Only Live and this package's identity helpers can call these entry points.
+pub shareable extern service Sys {
+    priv fn begin(owner: u64, server: bool, auth: bool, low: i32, high: i32, resume: bool,
+        limit: u64, mut handle: u64) -> i32 = "blood_tlsx_begin"
+    priv fn config(h: u64, field: i32, data: [u8]) -> i32 = "blood_tlsx_config"
+    priv fn start(h: u64, sni: [u8], host: [u8], profiles: i32) -> i32 = "blood_tlsx_start"
+    priv fn feed(h: u64, packet: bool, data: [u8]) -> i32 = "blood_tlsx_feed"
+    priv fn take(h: u64, packet: bool, mut dst: [u8]) -> i32 = "blood_tlsx_take"
+    priv fn step(h: u64) -> i32 = "blood_tlsx_step"
+    priv fn read(h: u64, mut dst: [u8]) -> i32 = "blood_tlsx_read"
+    priv fn write(h: u64, data: [u8]) -> i32 = "blood_tlsx_write"
+    priv fn update(h: u64, request: bool) -> i32 = "blood_tlsx_update"
+    priv fn derive(h: u64, label: [u8], context: [u8], mut out: [u8]) -> i32 = "blood_tlsx_export"
+    priv fn info(h: u64, mut cipher: [u8], mut cl: u32, mut alpn: [u8], mut al: u32,
+        mut hashes: [u8], mut has_cert: bool) -> i32 = "blood_tlsx_info"
+    priv fn timeout(h: u64, mut us: u64) -> i32 = "blood_tlsx_timeout"
+    priv fn retry(h: u64) -> i32 = "blood_tlsx_retry"
+    priv fn shutdown(h: u64) -> i32 = "blood_tlsx_shutdown"
+    priv fn free(h: u64) = "blood_tlsx_free"
+    priv fn release(owner: u64) = "blood_tlsx_release"
+    priv fn generate(ed: bool, ca: bool, lifetime: i32, issuer: [u8], secret: [u8],
+        mut cert: [u8], mut key: [u8], mut written: u32) -> i32 = "blood_tlsx_generate"
+}
+
+priv fn checked(rc: i32) -> u64 fails { tlsx.Error } {
+    if rc >= 0 { return rc.to_u64() }
+    match -rc {
+        1 => fail .InvalidHandle, 2 => fail .InvalidConfig
+        3 => fail .Capacity, 4 => fail .BufferTooSmall
+        5 => fail .WrongTransport, 6 => fail .NotReady
+        7 => fail .Closed, 8 => fail .Protocol
+        9 => fail .EmptyTrust, 10 => fail .Untrusted
+        11 => fail .NameMismatch, 12 => fail .Expired
+        13 => fail .CertDenied, 14 => fail .PinMismatch
+        15 => fail .FingerprintMismatch, 16 => fail .MissingCertificate
+        17 => fail .AlpnMismatch, 18 => fail .VersionMismatch
+        19 => fail .SrtpMismatch
+        _ => fail .Internal
+    }
+}
+
+priv fn ok(rc: i32) fails { tlsx.Error } { let _ = checked(rc)? }
+
+priv fn issue(ed: bool, ca: bool, lifetime: i32, issuer: [u8], secret: [u8]) -> tlsx.Identity
+    needs { Sys } fails { tlsx.Error }
+{
+    let cert = Vec.filled(2048, 0u8)
+    let key = Vec.filled(512, 0u8)
+    errdefer key.zeroize()
+    let written = 0u32
+    let n = checked(Sys.generate(ed, ca, lifetime, issuer, secret,
+        mut cert.view_of_mut(), mut key.view_of_mut(), mut written))?
+    cert.truncate(n)
+    key.truncate_zeroize(written.to_u64())
+    tlsx.Identity { cert_chain_der: [move cert], key_pkcs8_der: std.crypto.Secret.new(move key) }
+}
+
+/// One-day self-signed identity. Authenticate the certificate out of band.
+pub fn generate_self_signed_ed25519() -> tlsx.Identity needs { Sys } fails { tlsx.Error } {
+    issue(true, false, 86400, [], [])?
+}
+
+/// One-day self-signed identity suitable for DTLS with a signalled fingerprint.
+pub fn generate_self_signed_p256() -> tlsx.Identity needs { Sys } fails { tlsx.Error } {
+    issue(false, false, 86400, [], [])?
+}
+
+priv fn text(data: [u8]) -> str fails { tlsx.Error } {
+    std.bytes.to_str(data) catch { std.Malformed { .. } => fail .Protocol }
+}
+priv fn handle(c: tlsx.Conn, issuer: tlsx.Conn.Issuer) -> u64 fails { tlsx.Error } {
+    let .Some((slot, gen)) = c.parts(issuer) else { fail .InvalidHandle }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+priv fn mint(issuer: tlsx.Conn.Issuer, h: u64) -> tlsx.Conn {
+    tlsx.Conn.mint(issuer, (h & 0xffff_ffff).to_u32(), (h >> 32).to_u32())
+}
+priv fn release_all(issuer: tlsx.Conn.Issuer) needs { Sys } { Sys.release(issuer.id()) }
+priv fn version(v: tlsx.Version) -> i32 fails { tlsx.Error } {
+    match v { .Tls12 => 0x0303, .Tls13 => 0x0304, .Dtls12 => fail .VersionMismatch }
+}
+priv fn install(h: u64, id: tlsx.Identity) needs { Sys } fails { tlsx.Error } {
+    for der in id.cert_chain_der { ok(Sys.config(h, 3, der.view_of()))? }
+    ok(Sys.config(h, 4, id.key_pkcs8_der.expose_bytes()))?
+}
+priv fn configure(h: u64, roots: Vec<Vec<u8>>, denied: Vec<[u8; 32]>, pin: Option<[u8; 32]>,
+    alpn: Vec<str>) needs { Sys } fails { tlsx.Error }
+{
+    for der in roots { ok(Sys.config(h, 0, der.view_of()))? }
+    for digest in denied { ok(Sys.config(h, 1, digest))? }
+    if pin is .Some(hash) { ok(Sys.config(h, 2, hash))? }
+    let wire: Vec<u8> = []
+    for proto in alpn {
+        if proto.len() == 0 || proto.len() > 255 || wire.len() + proto.len() >= 65533 { fail .InvalidConfig }
+        wire.push(proto.len().to_u8())
+        wire.push_str(proto)
+    }
+    if !wire.is_empty() { ok(Sys.config(h, 5, wire.view_of()))? }
+}
+priv fn protocols(profiles: Vec<tlsx.SrtpProfile>) -> i32 fails { tlsx.Error } {
+    if profiles.is_empty() || profiles.len() > 2 { fail .InvalidConfig }
+    let cm = profiles[0] is .Aes128CmSha180
+    if profiles.len() == 1 { return if cm { 1 } else { 2 } }
+    if profiles[0] == profiles[1] { fail .InvalidConfig }
+    if cm { 3 } else { 4 }
+}
+
+/// Wire with Sys. The 512 process-wide slots admit independent connections
+/// concurrently. Each handle has one owner; close consumes even a foreign
+/// handle, leaving its slot for the issuing layer's unconditional teardown.
+/// Resumption permission leaves provider ticket defaults intact; contexts
+/// and session state are isolated per open.
+pub layer Live: tlsx.Tls needs { Sys } {
+    let issuer: tlsx.Conn.Issuer = tlsx.Conn.Issuer.next()
+    defer release_all(issuer)
+
+    fn open_client(cfg: tlsx.ClientConfig) -> tlsx.Conn fails { tlsx.Error } {
+        let h = 0u64
+        ok(Sys.begin(issuer.id(), false, true, version(cfg.min_version)?, version(cfg.max_version)?,
+            cfg.allow_resumption, cfg.max_bio_bytes, mut h))?
+        errdefer Sys.free(h)
+        configure(h, cfg.anchors_der, cfg.denied_sha256, cfg.pinned_spki_sha256, cfg.alpn)?
+        if cfg.identity is .Some(id) { install(h, id)? }
+        let sni = match cfg.server_name { .Some(s) => s.clone(), .None => "" }
+        let host = match cfg.verify_host { .Some(s) => s.clone(), .None => "" }
+        if (cfg.server_name is .Some(_) && sni.len() == 0) ||
+           (cfg.verify_host is .Some(_) && host.len() == 0) { fail .InvalidConfig }
+        ok(Sys.start(h, sni, host, 0))?
+        mint(issuer, h)
+    }
+    fn open_server(cfg: tlsx.ServerConfig) -> tlsx.Conn fails { tlsx.Error } {
+        let auth = !(cfg.client_auth is .None)
+        if (cfg.client_auth is .RequirePinnedSpki && cfg.pinned_client_spki_sha256 is .None) ||
+           (!auth && cfg.pinned_client_spki_sha256 is .Some(_)) { fail .InvalidConfig }
+        let h = 0u64
+        ok(Sys.begin(issuer.id(), true, auth, version(cfg.min_version)?, version(cfg.max_version)?,
+            cfg.allow_resumption, cfg.max_bio_bytes, mut h))?
+        errdefer Sys.free(h)
+        install(h, cfg.identity)?
+        configure(h, cfg.client_anchors_der, cfg.denied_sha256, cfg.pinned_client_spki_sha256, cfg.alpn)?
+        ok(Sys.start(h, [], [], 0))?
+        mint(issuer, h)
+    }
+    fn open_dtls(cfg: tlsx.DtlsConfig) -> tlsx.Conn fails { tlsx.Error } {
+        let .Some(hash) = cfg.expected_peer_fingerprint_sha256 else { fail .InvalidConfig }
+        let h = 0u64
+        ok(Sys.begin(issuer.id(), cfg.role is .Server, true, 0xfefd, 0xfefd, false, cfg.mtu.to_u64(), mut h))?
+        errdefer Sys.free(h)
+        install(h, cfg.identity)?
+        ok(Sys.config(h, 2, hash))?
+        ok(Sys.start(h, [], [], protocols(cfg.srtp_profiles)?))?
+        mint(issuer, h)
+    }
+    fn feed_rx(mut c: tlsx.Conn, bytes: [u8]) fails { tlsx.Error } { ok(Sys.feed(handle(c, issuer)?, false, bytes))? }
+    fn take_tx(mut c: tlsx.Conn, mut dst: [u8]) -> u64 fails { tlsx.Error } {
+        checked(Sys.take(handle(c, issuer)?, false, mut dst))?
+    }
+    fn feed_datagram(mut c: tlsx.Conn, bytes: [u8]) fails { tlsx.Error } { ok(Sys.feed(handle(c, issuer)?, true, bytes))? }
+    fn take_datagram(mut c: tlsx.Conn, mut dst: [u8]) -> u64 fails { tlsx.Error } {
+        checked(Sys.take(handle(c, issuer)?, true, mut dst))?
+    }
+    fn step(mut c: tlsx.Conn) -> tlsx.Step fails { tlsx.Error } {
+        match checked(Sys.step(handle(c, issuer)?))? {
+            0 => .WantRead
+            1 => .WantWrite
+            2 => .Ready
+            3 => .Closed
+            _ => fail .Internal
+        }
+    }
+    fn write(mut c: tlsx.Conn, plaintext: [u8]) -> u64 fails { tlsx.Error } {
+        checked(Sys.write(handle(c, issuer)?, plaintext))?
+    }
+    fn read(mut c: tlsx.Conn, mut dst: [u8]) -> u64 fails { tlsx.Error } { checked(Sys.read(handle(c, issuer)?, mut dst))? }
+    fn key_update(mut c: tlsx.Conn, request_peer: bool) fails { tlsx.Error } {
+        ok(Sys.update(handle(c, issuer)?, request_peer))?
+    }
+    fn export_keying_material(c: tlsx.Conn, label: str, context: [u8], mut out: [u8]) fails { tlsx.Error } {
+        ok(Sys.derive(handle(c, issuer)?, label, context, mut out))?
+    }
+    fn peer_info(c: tlsx.Conn) -> tlsx.PeerInfo fails { tlsx.Error } {
+        let cipher: [u8; 128] = [0; 128]
+        let alpn: [u8; 255] = [0; 255]
+        let hashes: [u8; 64] = [0; 64]
+        let cl = 0u32
+        let al = 0u32
+        let present = false
+        let code = checked(Sys.info(handle(c, issuer)?, mut cipher, mut cl, mut alpn, mut al, mut hashes, mut present))?
+        let v: tlsx.Version = match code {
+            0x0303 => .Tls12, 0x0304 => .Tls13, 1 | 7 => .Dtls12, _ => fail .Internal
+        }
+        let info = tlsx.PeerInfo { version: v, cipher: text(cipher[0..cl.to_u64()])? }
+        if al > 0 { info.alpn = .Some(text(alpn[0..al.to_u64()])?) }
+        if code == 1 { info.srtp_profile = .Some(.Aes128CmSha180) }
+        if code == 7 { info.srtp_profile = .Some(.AeadAes128Gcm) }
+        if present {
+            let cert: [u8; 32] = [0; 32]
+            let key: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_bytes(mut cert, hashes[0..32])
+            let _ = std.slice.copy_bytes(mut key, hashes[32..64])
+            info.cert_sha256 = .Some(cert)
+            info.spki_sha256 = .Some(key)
+        }
+        move info
+    }
+    fn timeout_us(c: tlsx.Conn) -> Option<u64> fails { tlsx.Error } {
+        let us = 0u64
+        if checked(Sys.timeout(handle(c, issuer)?, mut us))? == 0 { .None } else { .Some(us) }
+    }
+    fn handle_timeout(mut c: tlsx.Conn) -> bool fails { tlsx.Error } { checked(Sys.retry(handle(c, issuer)?))? != 0 }
+    fn close_notify(mut c: tlsx.Conn) fails { tlsx.Error } { ok(Sys.shutdown(handle(c, issuer)?))? }
+    fn close(move c: tlsx.Conn) {
+        match c.into_parts(issuer) {
+            .Ok((slot, gen)) => Sys.free((gen.to_u64() << 32) | slot.to_u64())
+            .Err(other) => tlsx.Conn.abandon(move other)
+        }
+    }
+}
+
+test "ephemeral identities and bounded slot reuse" {
+    provide { Sys, Live } {
+        let cfg = tlsx.ServerConfig { identity: generate_self_signed_ed25519()? }
+        defer cfg.wipe()
+        for _ in 0..1000 {
+            let c = tlsx.Tls.open_server(cfg)?
+            tlsx.Tls.close(move c)
+        }
+        // All slots must still be available. A stale generation cannot close
+        // the replacement, and scope cleanup reclaims even abandoned handles.
+        let owner = tlsx.Conn.Issuer.next()
+        defer release_all(owner)
+        let h = 0u64
+        ok(Sys.begin(owner.id(), true, false, 0x0303, 0x0304, false, 65536, mut h))?
+        let stale = h
+        Sys.free(h)
+        for _ in 0..512 {
+            ok(Sys.begin(owner.id(), true, false, 0x0303, 0x0304, false, 65536, mut h))?
+        }
+        Sys.free(stale)
+        assert (try checked(Sys.begin(owner.id(), true, false, 0x0303, 0x0304, false, 65536, mut h))) is .Err(.Capacity)
+    }
+}
+
+priv fn transfer(mut a: tlsx.Conn, mut b: tlsx.Conn, dtls: bool) needs { tlsx.Tls } fails { tlsx.Error } {
+    let buf: [u8; 4096] = [0; 4096]
+    while true {
+        if dtls {
+            let n = tlsx.Tls.take_datagram(mut a, mut buf)?
+            if n == 0 { return }
+            assert n <= 1200
+            tlsx.Tls.feed_datagram(mut b, buf[0..n])?
+        } else {
+            let n = tlsx.Tls.take_tx(mut a, mut buf)?
+            if n == 0 { return }
+            tlsx.Tls.feed_rx(mut b, buf[0..n])?
+        }
+    }
+}
+
+priv fn advance(mut a: tlsx.Conn, mut b: tlsx.Conn, dtls: bool) -> bool needs { tlsx.Tls } fails { tlsx.Error } {
+    let client = tlsx.Tls.step(mut a)?
+    transfer(mut a, mut b, dtls)?
+    let server = tlsx.Tls.step(mut b)?
+    transfer(mut b, mut a, dtls)?
+    client == .Ready && server == .Ready
+}
+priv fn handshake(mut a: tlsx.Conn, mut b: tlsx.Conn, dtls: bool) needs { tlsx.Tls } fails { tlsx.Error } {
+    for _ in 0..32 { if advance(mut a, mut b, dtls)? { return } }
+    fail .NotReady
+}
+priv fn exchange(mut a: tlsx.Conn, mut b: tlsx.Conn) needs { tlsx.Tls } fails { tlsx.Error } {
+    let bytes: [u8; 3] = [0, 255, 17]
+    let got: [u8; 3] = [0; 3]
+    assert tlsx.Tls.write(mut a, bytes)? == 3
+    transfer(mut a, mut b, false)?
+    assert tlsx.Tls.read(mut b, mut got)? == 3 && std.bytes.eq(bytes, got)
+}
+priv struct Pair { priv a: tlsx.Conn, priv b: tlsx.Conn }
+priv fn close_pairs(move pairs: Vec<Pair>) needs { tlsx.Tls } {
+    for pair in move pairs {
+        let Pair { a, b } = move pair
+        tlsx.Tls.close(move a)
+        tlsx.Tls.close(move b)
+    }
+}
+priv fn open_pair(client: tlsx.ClientConfig, server: tlsx.ServerConfig) -> Pair needs { tlsx.Tls } fails { tlsx.Error } {
+    let a = tlsx.Tls.open_client(client)?
+    errdefer tlsx.Tls.close(move a)
+    let b = tlsx.Tls.open_server(server)?
+    Pair { a: move a, b: move b }
+}
+
+priv fn check_pair(mut pair: Pair, i: u64) needs { tlsx.Tls } fails { tlsx.Error } {
+    let peer = tlsx.Tls.peer_info(pair.a)?
+    assert peer.version == (if i % 2 == 0 { tlsx.Version.Tls12 } else { tlsx.Version.Tls13 })
+    exchange(mut pair.a, mut pair.b)?
+    if i % 2 == 1 {
+        tlsx.Tls.key_update(mut pair.a, true)?
+        assert tlsx.Tls.step(mut pair.a)? == .WantWrite
+    }
+    exchange(mut pair.a, mut pair.b)?
+    exchange(mut pair.b, mut pair.a)?
+    tlsx.Tls.close_notify(mut pair.a)?
+    transfer(mut pair.a, mut pair.b, false)?
+    assert tlsx.Tls.step(mut pair.b)? == .Closed
+    tlsx.Tls.close_notify(mut pair.b)?
+    transfer(mut pair.b, mut pair.a, false)?
+    assert tlsx.Tls.step(mut pair.a)? == .Closed
+}
+
+test "32 interleaved TLS sessions, IP SAN, binary exchange, key updates and reciprocal close alerts" {
+    provide { Sys, Live } {
+        let server = tlsx.ServerConfig { identity: generate_self_signed_p256()? }
+        defer server.wipe()
+        let client = tlsx.ClientConfig { verify_host: .Some("127.0.0.1"), anchors_der: server.identity.cert_chain_der.clone() }
+        defer client.wipe()
+        let pairs = Vec.new_linear<Pair>()
+        defer close_pairs(move pairs)
+        for i in 0..32 {
+            client.max_version = if i % 2 == 0 { .Tls12 } else { .Tls13 }
+            client.min_version = client.max_version
+            pairs.push_linear(open_pair(client, server)?)
+        }
+        for _ in 0..16 {
+            let ready = 0u64
+            for i in 0..pairs.len() {
+                if advance(mut pairs[i].a, mut pairs[i].b, false)? { ready += 1 }
+            }
+            if ready == pairs.len() { break }
+        }
+        for i in 0..pairs.len() {
+            check_pair(mut pairs[i], i)?
+        }
+    }
+}
+
+priv fn connect(client: tlsx.ClientConfig, server: tlsx.ServerConfig) -> tlsx.PeerInfo
+    needs { tlsx.Tls } fails { tlsx.Error }
+{
+    let Pair { a, b } = open_pair(client, server)?
+    defer tlsx.Tls.close(move a)
+    defer tlsx.Tls.close(move b)
+    handshake(mut a, mut b, false)?
+    tlsx.Tls.peer_info(b)?
+}
+priv fn signed_by(parent: tlsx.Identity, ed: bool, ca: bool, seconds: i32) -> tlsx.Identity
+    needs { Sys } fails { tlsx.Error }
+{
+    issue(ed, ca, seconds, parent.cert_chain_der[0].view_of(), parent.key_pkcs8_der.expose_bytes())?
+}
+
+test "validated path rejects denied leaf, intermediate and local root; SAN only, expiry and trust failures" {
+    provide { Sys, Live } {
+        let root = issue(false, true, 3600, [], [])?
+        defer root.wipe()
+        let middle = signed_by(root, false, true, 3600)?
+        defer middle.wipe()
+        let id = signed_by(middle, false, false, 3600)?
+        id.cert_chain_der.push(middle.cert_chain_der[0].clone())
+        let server = tlsx.ServerConfig { identity: move id }
+        defer server.wipe()
+        let client = tlsx.ClientConfig { server_name: .Some("localhost") }
+        defer client.wipe()
+        assert (try connect(client, server)) is .Err(.EmptyTrust)
+        client.anchors_der = root.cert_chain_der.clone()
+        let _ = connect(client, server)?
+        for der in [server.identity.cert_chain_der[0].clone(), middle.cert_chain_der[0].clone(), root.cert_chain_der[0].clone()] {
+            client.denied_sha256 = [std.crypto.sha256(der.view_of())]
+            assert (try connect(client, server)) is .Err(.CertDenied)
+        }
+        client.denied_sha256 = []
+        client.verify_host = .Some("ephemeral")
+        assert (try connect(client, server)) is .Err(.NameMismatch)
+        client.verify_host = .Some("127.0.0.2")
+        assert (try connect(client, server)) is .Err(.NameMismatch)
+        client.verify_host = .None
+        let old = tlsx.ServerConfig { identity: signed_by(root, false, false, -60)? }
+        defer old.wipe()
+        assert (try connect(client, old)) is .Err(.Expired)
+        let other = issue(false, true, 3600, [], [])?
+        defer other.wipe()
+        client.anchors_der = other.cert_chain_der.clone()
+        assert (try connect(client, server)) is .Err(.Untrusted)
+    }
+}
+
+test "mutual Ed25519 with ALPN, mandatory client, trusted issuer and constant-time SPKI pins" {
+    provide { Sys, Live } {
+        let root = issue(false, true, 3600, [], [])?
+        defer root.wipe()
+        let server = tlsx.ServerConfig { identity: signed_by(root, true, false, 3600)?, client_auth: .RequireCa,
+            client_anchors_der: root.cert_chain_der.clone(), min_version: .Tls13, alpn: ["app/2"] }
+        defer server.wipe()
+        let missing = tlsx.ClientConfig { verify_host: .Some("localhost"), anchors_der: root.cert_chain_der.clone(), alpn: ["app/2"] }
+        defer missing.wipe()
+        assert (try connect(missing, server)) is .Err(.MissingCertificate)
+        let client = tlsx.ClientConfig { verify_host: .Some("localhost"), anchors_der: root.cert_chain_der.clone(),
+            identity: .Some(signed_by(root, true, false, 3600)?), alpn: ["app/2"] }
+        defer client.wipe()
+        let peer = connect(client, server)?
+        assert peer.alpn is .Some("app/2") && peer.spki_sha256 is .Some(_)
+        server.client_auth = .RequirePinnedSpki
+        server.pinned_client_spki_sha256 = peer.spki_sha256
+        let _ = connect(client, server)?
+        client.pinned_spki_sha256 = .Some([0; 32])
+        assert (try connect(client, server)) is .Err(.PinMismatch)
+        client.pinned_spki_sha256 = .None
+        client.alpn = ["other"]
+        assert (try connect(client, server)) is .Err(.AlpnMismatch)
+        client.alpn = ["app/2"]
+        server.pinned_client_spki_sha256 = .Some([0; 32])
+        assert (try connect(client, server)) is .Err(.PinMismatch)
+        let other = issue(false, true, 3600, [], [])?
+        defer other.wipe()
+        server.client_anchors_der = other.cert_chain_der.clone()
+        assert (try connect(client, server)) is .Err(.Untrusted)
+    }
+}
+
+priv fn negotiate(client: tlsx.DtlsConfig, server: tlsx.DtlsConfig, drop: bool)
+    needs { tlsx.Tls, std.sys.Clock } fails { tlsx.Error }
+{
+    let a = tlsx.Tls.open_dtls(client)?
+    defer tlsx.Tls.close(move a)
+    let b = tlsx.Tls.open_dtls(server)?
+    defer tlsx.Tls.close(move b)
+    let buf: [u8; 1200] = [0; 1200]
+    if drop {
+        assert tlsx.Tls.step(mut a)? == .WantWrite
+        assert (try tlsx.Tls.take_tx(mut a, mut buf)) is .Err(.WrongTransport)
+        assert (try tlsx.Tls.take_datagram(mut a, mut buf[0..1])) is .Err(.BufferTooSmall)
+        assert tlsx.Tls.take_datagram(mut a, mut buf)? > 0
+        assert tlsx.Tls.take_datagram(mut a, mut buf)? == 0
+        let .Some(us) = tlsx.Tls.timeout_us(a)? else { fail .NotReady }
+        assert us > 0 && us <= 1_000_000 && !tlsx.Tls.handle_timeout(mut a)?
+        std.sys.Clock.sleep(std.time.nanos((us + 20000) * 1000))
+        assert tlsx.Tls.handle_timeout(mut a)?
+        transfer(mut a, mut b, true)?
+    }
+    handshake(mut a, mut b, true)?
+    let peer = tlsx.Tls.peer_info(a)?
+    assert peer.version == .Dtls12 && peer.cert_sha256 == client.expected_peer_fingerprint_sha256
+    assert peer.srtp_profile == .Some(client.srtp_profiles[0])
+    let n = if peer.srtp_profile is .Some(.Aes128CmSha180) { 60u64 } else { 56u64 }
+    let x: [u8; 60] = [0; 60]
+    let y: [u8; 60] = [0; 60]
+    defer std.mem.volatile_zero(mut x)
+    defer std.mem.volatile_zero(mut y)
+    tlsx.Tls.export_keying_material(a, "EXTRACTOR-dtls_srtp", [], mut x[0..n])?
+    tlsx.Tls.export_keying_material(b, "EXTRACTOR-dtls_srtp", [], mut y[0..n])?
+    let zero: [u8; 60] = [0; 60]
+    assert std.bytes.eq(x[0..n], y[0..n]) && !std.bytes.eq(x, zero)
+    assert tlsx.Tls.write(mut a, "first")? == 5 && tlsx.Tls.write(mut a, "second")? == 6
+    for _ in 0..2 {
+        let size = tlsx.Tls.take_datagram(mut a, mut buf)?
+        assert size > 0
+        tlsx.Tls.feed_datagram(mut b, buf[0..size])?
+    }
+    assert tlsx.Tls.take_datagram(mut a, mut buf)? == 0
+    assert (try tlsx.Tls.read(mut b, mut buf[0..1])) is .Err(.BufferTooSmall)
+    assert tlsx.Tls.read(mut b, mut buf)? == 5 && std.bytes.eq(buf[0..5], "first")
+    assert tlsx.Tls.read(mut b, mut buf)? == 6 && std.bytes.eq(buf[0..6], "second")
+    for _ in 0..16 { tlsx.Tls.feed_datagram(mut b, buf)? }
+    assert (try tlsx.Tls.feed_datagram(mut b, buf)) is .Err(.Capacity)
+}
+
+test "DTLS fingerprints, both SRTP exporters, datagram boundaries and dropped ClientHello retransmission" {
+    provide { Sys, Live, std.sys.Clock.Live } {
+        let client = tlsx.DtlsConfig { role: .Client, identity: generate_self_signed_p256()? }
+        defer client.wipe()
+        let server = tlsx.DtlsConfig { role: .Server, identity: generate_self_signed_p256()? }
+        defer server.wipe()
+        client.expected_peer_fingerprint_sha256 = .Some(std.crypto.sha256(server.identity.cert_chain_der[0].view_of()))
+        server.expected_peer_fingerprint_sha256 = .Some(std.crypto.sha256(client.identity.cert_chain_der[0].view_of()))
+        negotiate(client, server, true)?
+        client.srtp_profiles = [.AeadAes128Gcm]
+        negotiate(client, server, false)?
+        client.expected_peer_fingerprint_sha256 = .Some([0; 32])
+        assert (try negotiate(client, server, false)) is .Err(.FingerprintMismatch)
+    }
+}
+
+test "TLS 1.1 ServerHello refused on the wire; stream and generation bounds" {
+    provide { Sys, Live } {
+        let id = generate_self_signed_p256()?
+        defer id.wipe()
+        let cfg = tlsx.ClientConfig { server_name: .Some("localhost"), anchors_der: id.cert_chain_der.clone(),
+            max_version: .Tls12, max_bio_bytes: 32768 }
+        defer cfg.wipe()
+        let c = tlsx.Tls.open_client(cfg)?
+        defer tlsx.Tls.close(move c)
+        provide { Live } { assert (try tlsx.Tls.step(mut c)) is .Err(.InvalidHandle) }
+        let buf: [u8; 4096] = [0; 4096]
+        assert tlsx.Tls.step(mut c)? == .WantWrite && tlsx.Tls.take_tx(mut c, mut buf)? > 0
+        let huge = Vec.filled(32769, 0u8)
+        assert (try tlsx.Tls.feed_rx(mut c, huge.view_of())) is .Err(.Capacity)
+        let hello: Vec<u8> = [22, 3, 2, 0, 42, 2, 0, 0, 38, 3, 2]
+        hello.resize_u8(44, 0)
+        hello.push_bytes([0xc0, 0x2b, 0])
+        tlsx.Tls.feed_rx(mut c, hello.view_of())?
+        assert (try tlsx.Tls.step(mut c)) is .Err(.VersionMismatch)
+        let key: [u8; 8] = [255; 8]
+        let written = 0u32
+        assert Sys.generate(true, false, 3600, [], [], mut buf, mut key, mut written) < 0
+        for x in key { assert x == 0 }
+    }
+}

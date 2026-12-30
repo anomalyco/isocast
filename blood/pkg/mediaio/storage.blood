@@ -1,0 +1,139 @@
+/// Positional storage for ordered writer plans. Buffers are borrowed until return;
+/// finish each operation before publishing a later patch. A failed write may have
+/// changed a prefix. Reopen and inspect the actual extent before recovery.
+namespace mediaio
+
+@derive(Copy, Eq, Show)
+pub enum OpenMode { CreateNew, CreateTruncate, ReadWrite, ReadOnly }
+@derive(Copy, Eq, Show)
+pub enum CacheHint { Normal, DirectNoCache }
+@derive(Copy, Eq, Show)
+pub enum SyncLevel { Barrier, Full }
+
+@derive(Copy)
+pub struct OpenOptions {
+    pub mode: OpenMode
+    pub cache_hint: CacheHint = .Normal
+    pub no_follow: bool = true
+    pub file_mode: u32 = 0o600
+    /// Best effort. Never extends the logical file.
+    pub preallocate_bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum FsKind {
+    Apfs, Hfs, Ext4, Btrfs, Xfs, Zfs, Tmpfs, Ntfs, ExFat, Fat32, Smb, Nfs, Fuse, Other(str)
+}
+
+pub struct VolumeInfo {
+    /// Filesystem device identity, shared by paths on the same mounted volume.
+    pub device_id: u64
+    pub fs_kind: FsKind
+    pub block_size: u64
+    pub total_bytes: u64
+    pub avail_bytes: u64
+    pub max_file_bytes: Option<u64>
+    pub is_network: bool
+    pub is_read_only: bool
+    pub is_cloud_synced_hint: bool
+}
+
+/// A path heuristic for advisors; it does not establish provider or sync status.
+pub fn cloud_synced_hint(path: str) -> bool {
+    for name in ["Mobile Documents/com~apple~CloudDocs", "CloudStorage", "Dropbox", "OneDrive", "Google Drive"] {
+        if std.text.contains(path, name) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DirEntry.Kind { File, Dir, Symlink, Other }
+@derive(Eq, Show)
+pub struct DirEntry { pub name: str, pub kind: DirEntry.Kind }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotFound, AlreadyExists, PermissionDenied, NotPermitted, NoSpace, FileTooLarge,
+    ReadOnly, IsSymlink, NotRegularFile, Disconnected, InvalidHandle, InvalidArg, Io { code: i32 }
+}
+
+@derive(Copy, Eq)
+pub struct File.Issuer { priv id: u64 }
+
+pub fn File.Issuer.next() -> File.Issuer {
+    let id = std.sync.next_unique_id()
+    File.Issuer { id: if id == 0 { std.sync.next_unique_id() } else { id } }
+}
+
+pub fn File.Issuer.id(issuer: File.Issuer) -> u64 { issuer.id }
+
+/// Close once, even after an error. A provider must reject stale generations and
+/// foreign issuers and retire any orphaned descriptors on leaving its scope.
+pub linear struct File { priv issuer: u64, priv slot: u32, priv gen: u32 }
+
+pub fn File.mint(issuer: File.Issuer, slot: u32, gen: u32) -> File {
+    File { issuer: issuer.id, slot, gen }
+}
+
+pub fn File.parts(f: File, issuer: File.Issuer) -> (u32, u32) fails { Error } {
+    if f.issuer == 0 || f.issuer != issuer.id { fail .InvalidHandle }
+    (f.slot, f.gen)
+}
+
+pub fn File.into_parts(move f: File, issuer: File.Issuer) -> (u32, u32) fails { Error } {
+    let File { issuer: owner, slot, gen } = move f
+    if owner == 0 || owner != issuer.id { fail .InvalidHandle }
+    (slot, gen)
+}
+
+pub shareable service Storage {
+    fn open(path: str, options: OpenOptions) -> File fails { Error }
+    fn size(f: File) -> u64 fails { Error }
+    /// Fills dst unless EOF intervenes. Returns zero at EOF.
+    fn read_at(f: File, offset: u64, mut dst: [u8]) -> u64 fails { Error }
+    fn write_at(mut f: File, offset: u64, data: [u8]) fails { Error }
+    fn write_at_2(mut f: File, offset: u64, a: [u8], b: [u8]) fails { Error }
+    fn write_at_3(mut f: File, offset: u64, a: [u8], b: [u8], c: [u8]) fails { Error }
+    fn write_at_4(mut f: File, offset: u64, a: [u8], b: [u8], c: [u8], d: [u8]) fails { Error }
+    fn sync(mut f: File, level: SyncLevel) fails { Error }
+    fn set_cache_hint(mut f: File, hint: CacheHint) fails { Error }
+    fn close(move f: File) fails { Error }
+    /// A directory flush failure after rename reports an error even though the
+    /// replacement is visible. No partially written manifest is published.
+    fn write_atomic(path: str, data: [u8], file_mode: u32) fails { Error }
+    fn probe_volume(path: str) -> VolumeInfo fails { Error }
+    fn list_dir(path: str) -> Vec<DirEntry> fails { Error }
+    fn sync_dir(path: str) fails { Error }
+}
+
+/// Fails closed, including attempts to consume a foreign file.
+pub layer Disabled: Storage {
+    fn open(_path: str, _options: OpenOptions) -> File fails { Error } { fail .NotPermitted }
+    fn size(_f: File) -> u64 fails { Error } { fail .NotPermitted }
+    fn read_at(_f: File, _offset: u64, mut _dst: [u8]) -> u64 fails { Error } { fail .NotPermitted }
+    fn write_at(mut _f: File, _offset: u64, _data: [u8]) fails { Error } { fail .NotPermitted }
+    fn write_at_2(mut _f: File, _offset: u64, _a: [u8], _b: [u8]) fails { Error } { fail .NotPermitted }
+    fn write_at_3(mut _f: File, _offset: u64, _a: [u8], _b: [u8], _c: [u8]) fails { Error } { fail .NotPermitted }
+    fn write_at_4(mut _f: File, _offset: u64, _a: [u8], _b: [u8], _c: [u8], _d: [u8]) fails { Error } { fail .NotPermitted }
+    fn sync(mut _f: File, _level: SyncLevel) fails { Error } { fail .NotPermitted }
+    fn set_cache_hint(mut _f: File, _hint: CacheHint) fails { Error } { fail .NotPermitted }
+    fn close(move f: File) fails { Error } {
+        let File { issuer: _, slot: _, gen: _ } = move f
+        fail .InvalidHandle
+    }
+    fn write_atomic(_path: str, _data: [u8], _file_mode: u32) fails { Error } { fail .NotPermitted }
+    fn probe_volume(_path: str) -> VolumeInfo fails { Error } { fail .NotPermitted }
+    fn list_dir(_path: str) -> Vec<DirEntry> fails { Error } { fail .NotPermitted }
+    fn sync_dir(_path: str) fails { Error } { fail .NotPermitted }
+}
+
+test "disabled storage fails closed and cloud paths are advisory" {
+    provide { Disabled } {
+        let f = File.mint(File.Issuer.next(), 0, 1)
+        let result = try Storage.size(f)
+        assert (try Storage.close(move f)) is .Err(.InvalidHandle)
+        assert result is .Err(.NotPermitted)
+    }
+    assert cloud_synced_hint("/Library/Mobile Documents/com~apple~CloudDocs/recordings")
+    assert !cloud_synced_hint("/Movies")
+}

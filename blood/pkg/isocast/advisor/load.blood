@@ -1,0 +1,92 @@
+namespace isocast.advisor
+
+priv fn constrain() -> FixOption {
+    option("Constrain preview and encoder load", "Reduces preview detail first.", .SetEncoderLoadHint { constrained: true })
+}
+
+priv fn load_rules(mut r: Report, s: Snapshot) {
+    let t = s.telemetry
+    let half = std.u64.MAX
+    for c in s.canvases {
+        if known(c.fps) {
+            half = std.num.min(half, scale(c.fps.den.to_u64(), 500000, c.fps.num.to_u64()))
+        }
+    }
+    if t.gpu_percent >= 90 || t.frame_us > half {
+        let choices: Vec<FixOption> = [constrain()]
+        for o in s.outputs {
+            if encoded(o) && o.effects {
+                choices.push(option("Disable lookahead, AQ and multipass on ${o.id}", "Reduces encoder analysis.",
+                    .DisableLookaheadAq { output_id: o.id.clone() }))
+            }
+        }
+        finding(mut r, "load.gpu_starvation", "machine", .Warning, .Load, "Little GPU time remains",
+            "GPU usage is ${t.gpu_percent}%. Compositing takes ${t.frame_us} µs per frame. Reserve half the frame interval.",
+            Impact {}, move choices)
+    }
+    if t.vram_total > 0 && scale(t.vram_used, 100, t.vram_total) >= 88 {
+        advise(mut r, "load.vram_pressure", "machine", .Warning, .Load, "Video memory is nearly full",
+            "${t.vram_used} of ${t.vram_total} bytes in use (${scale(t.vram_used, 100, t.vram_total)}%).", constrain())
+    }
+    if t.battery || t.low_power || t.throttled {
+        let reason = if t.throttled { "Thermal throttling" } else if t.low_power { "Low Power Mode" } else { "Battery power" }
+        advise(mut r, "load.power_or_thermal", "machine", if t.throttled { .Warning } else { .Suggestion },
+            .Load, "Power limits can reduce throughput", "$reason is active with ${s.outputs.len()} configured outputs.", constrain())
+    }
+    for src in s.sources {
+        if !src.active {
+            if src.keep_hot && src.kind is .Camera | .Browser | .Media {
+                advise(mut r, "load.hot_hidden_sources", src.id, .Suggestion, .Load, "Hidden source remains active",
+                    "An unused ${src.width}×${src.height} source keeps its capture or decoder open.",
+                    option("Unload while hidden", "Reopening can delay the first frame.", .UnloadHiddenSource { source_id: src.id.clone() }))
+            }
+            continue
+        }
+        let area = pixels(src.width, src.height)
+        if src.kind is .Browser && src.static_overlay && known(src.fps) && src.fps.num.to_u64() > pixels(15, src.fps.den) &&
+            (area >= 8294400 || src.fps.num.to_u64() >= pixels(60, src.fps.den)) {
+            let edit = option("Refresh at 15 fps", "Animated elements will be less smooth.",
+                .SetBrowserSourceFps { source_id: src.id.clone(), fps: 15 })
+            edit.impact.pixels_per_sec_saved = delta(per_second(area, src.fps), area.saturating_mul(15))
+            advise(mut r, "load.heavy_browser_source", src.id, .Suggestion, .Load, "Static overlay refreshes too often",
+                "${src.width}×${src.height} at ${src.fps.num}/${src.fps.den} fps costs ${per_second(area, src.fps)} pixels/s.", move edit)
+        }
+        if src.capture_id.is_empty() || !(src.kind is .Display | .Window) || !src.shared_with.is_empty() { continue }
+        for other in s.sources {
+            if other.active && other.id < src.id && other.kind == src.kind && other.capture_id == src.capture_id &&
+                other.shared_with.is_empty() {
+                advise(mut r, "load.duplicate_capture", src.id, .Warning, .Load, "Capture is open twice",
+                    "Two sources capture ${src.capture_id}. One capture can feed both.",
+                    option("Reuse ${other.id}", "Both views follow the same capture clock.",
+                        .ShareCapture { source_id: src.id.clone(), with_id: other.id.clone() }))
+                break
+            }
+        }
+    }
+}
+
+test "frame time, utilization, memory and power are independent load signals" {
+    let s = studio_setup()
+    s.outputs[1].effects = true
+    s.telemetry = Telemetry { gpu_percent: 89, frame_us: 8333, vram_used: 8799, vram_total: 10000 }
+    assert analyze(s, Options {}).findings.is_empty()
+    s.telemetry.frame_us = 8334
+    let r = analyze(s, Options {})
+    assert has(r, "load.gpu_starvation") && r.findings[0].fixes.len() == 2
+    assert apply(mut s, r.findings[0].fixes[1].fix) is .Applied
+    assert !s.outputs[1].effects
+    s.telemetry = Telemetry { gpu_percent: 90, vram_used: 8800, vram_total: 10000, throttled: true }
+    let load = analyze(s, Options {})
+    assert has(load, "load.gpu_starvation") && has(load, "load.vram_pressure") && has(load, "load.power_or_thermal")
+}
+
+test "share captures, slow static overlays and unload hidden sources" {
+    let s = studio_setup()
+    s.sources.push(Source { id: "mirror", canvas_id: "main", kind: .Display, capture_id: "screen" })
+    s.sources.push(Source { id: "ticker", canvas_id: "main", kind: .Browser, static_overlay: true,
+        width: 3840, height: 2160, fps: Rate {} })
+    s.sources.push(Source { id: "spare", canvas_id: "main", kind: .Camera, active: false, keep_hot: true })
+    assert converges(s, "load.duplicate_capture")
+    assert converges(s, "load.heavy_browser_source")
+    assert converges(s, "load.hot_hidden_sources")
+}

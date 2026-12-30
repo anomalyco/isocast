@@ -1,0 +1,99 @@
+namespace frame
+
+/// Packed 16-bit bank, 16-bit slot, 32-bit generation. Assign distinct bank
+/// numbers to live pools and do not reuse a bank until all readers quiesce.
+@derive(std.Eq, std.Hash, Copy)
+pub struct Token { priv bits: u64 }
+
+pub fn Token.new(bank: u16, slot: u16, gen: u32) -> Token {
+    Token { bits: (bank.to_u64() << 48) | (slot.to_u64() << 32) | gen.to_u64() }
+}
+pub fn Token.from_bits(bits: u64) -> Token { Token { bits } }
+pub fn Token.bits(t: Token) -> u64 { t.bits }
+pub fn Token.bank(t: Token) -> u16 { (t.bits >> 48).to_u16() }
+pub fn Token.slot(t: Token) -> u16 { ((t.bits >> 32) & 65535).to_u16() }
+pub fn Token.gen(t: Token) -> u32 { (t.bits & 0xffff_ffff).to_u32() }
+
+@derive(Copy)
+priv struct Slot { priv gen: u32, priv refs: u32 }
+
+/// Single-owner allocator. Reserve one reference per consumer before publication.
+/// Retire a slot at generation exhaustion instead of reissuing an old token.
+pub struct SlotPool {
+    priv _pin: std.Pinned,
+    priv bank: u16,
+    priv slots: Vec<Slot>,
+    priv free: Vec<u16>,
+    priv live: u64,
+    priv peak: u64,
+}
+
+pub fn SlotPool.new(bank: u16, capacity: u64) -> SlotPool fails { Error } {
+    if capacity == 0 || capacity > 65536 { fail .InvalidCapacity }
+    let free = Vec.with_capacity<u16>(capacity)
+    for i in 0..capacity { free.push((capacity - 1 - i).to_u16()) }
+    SlotPool { _pin: std.Pinned {}, bank, slots: Vec.filled(capacity, Slot { gen: 0, refs: 0 }), free, live: 0, peak: 0 }
+}
+
+pub fn SlotPool.acquire(mut p: SlotPool) -> Token fails { Error } {
+    let slot = p.free.pop() catch { NotFound {} => fail .Exhausted }
+    let i = slot.to_u64()
+    let gen = p.slots[i].gen + 1
+    p.slots[i] = Slot { gen, refs: 1 }
+    p.live += 1
+    if p.live > p.peak { p.peak = p.live }
+    Token.new(p.bank, slot, gen)
+}
+
+priv fn lookup(p: SlotPool, t: Token) -> u64 fails { Error } {
+    let i = t.slot().to_u64()
+    if t.bank() != p.bank || i >= p.slots.len() || p.slots[i].refs == 0 ||
+       p.slots[i].gen != t.gen() { fail .Stale }
+    i
+}
+
+pub fn SlotPool.retain(mut p: SlotPool, t: Token) fails { Error } {
+    let i = lookup(p, t)?
+    if p.slots[i].refs == std.u32.MAX { fail .Overflow }
+    p.slots[i].refs += 1
+}
+
+/// True only for the final reference.
+pub fn SlotPool.release(mut p: SlotPool, t: Token) -> bool fails { Error } {
+    let i = lookup(p, t)?
+    p.slots[i].refs -= 1
+    if p.slots[i].refs != 0 { return false }
+    p.live -= 1
+    if t.gen() != std.u32.MAX { p.free.push(t.slot()) }
+    true
+}
+
+pub fn SlotPool.live(p: SlotPool) -> u64 { p.live }
+pub fn SlotPool.high_water(p: SlotPool) -> u64 { p.peak }
+pub fn SlotPool.check_empty(p: SlotPool) fails { Error } { if p.live != 0 { fail .InUse } }
+
+/// A stale return is consumed and reported; remaining tokens stay queued.
+pub fn SlotPool.drain_recycled(mut p: SlotPool, ring: TokenRing) -> u64 fails { Error } {
+    let freed = 0u64
+    while ring.try_pop() is .Some(t) {
+        if p.release(t)? { freed += 1 }
+    }
+    freed
+}
+
+test "bank, generation, fan-out, double release, high water and exhaustion" {
+    let p = SlotPool.new(9, 1)?
+    let t = p.acquire()?
+    p.retain(t)?
+    assert !p.release(t)?
+    assert (try p.acquire()).is_err()
+    assert (try p.check_empty()).is_err()
+    assert p.release(t)?
+    assert (try p.release(t)).is_err()
+    let next = p.acquire()?
+    assert next != t && next.slot() == t.slot()
+    assert (try p.release(t)).is_err()
+    assert (try p.release(Token.new(8, next.slot(), next.gen()))).is_err()
+    assert p.release(next)? && p.high_water() == 1
+    p.check_empty()?
+}

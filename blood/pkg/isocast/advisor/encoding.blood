@@ -1,0 +1,184 @@
+namespace isocast.advisor
+
+priv fn encoded(o: Output) -> bool { o.active && (o.kind is .Recording | .Stream | .Iso) }
+
+/// Minimum bits per pixel in millionths. The gaming floor sits below both
+/// 6000 kbps at 1080p60 and 2500 kbps at 720p60. Each codec scales the floor.
+priv fn floor_bpp(intent: Intent, codec: Codec) -> u64 {
+    let base: u64 = match intent {
+        .Gaming => 45000, .Presentation | .VenueProjection => 20000,
+        .Podcast => 25000, .CodeScreencast => 30000, .General | .CreatorVodAndStream => 35000,
+    }
+    match codec { .H264 => base, .Hevc => base * 65 / 100, .Av1 => base * 55 / 100, .ProRes => 0 }
+}
+
+priv fn minimum_kbps(v: Video, floor: u64) -> u64 {
+    if !known(v.fps) { return 0 }
+    let work = pixels(v.width, v.height).mul_wide(v.fps.num.to_u64() * floor)
+    let pair = std.u64.div_rem_wide(work, v.fps.den.to_u64() * 1000000000) ?? (std.u64.MAX, 0u64)
+    if pair.1 == 0 { pair.0 } else { pair.0.saturating_add(1) }
+}
+
+priv fn starved(mut r: Report, s: Snapshot, o: Output, total: u64) {
+    let v = o.video
+    let floor = floor_bpp(s.intent, v.codec)
+    let need = minimum_kbps(v, floor)
+    if v.kbps == 0 || v.kbps >= need || !(v.rate_control is .Cbr | .Vbr) { return }
+    let budget = if s.network.upload_kbps == 0 { std.u64.MAX } else {
+        scale(s.network.upload_kbps, 4, 5).saturating_sub(total.saturating_sub(v.kbps))
+    }
+    let raise = !(o.kind is .Stream) || need <= std.num.min(budget, ceiling(o.ingest, v.fps))
+    let next = Video { kbps: need, ..v }
+    if !raise {
+        next = v
+        // Use the established resolution ladder before sacrificing frame rate.
+        for h in [1080u32, 720u32, 480u32, 360u32, 240u32] {
+            if h >= next.height || minimum_kbps(next, floor) <= v.kbps { continue }
+            let target = fit(v.width, v.height, v.width, h)
+            next.width = std.num.max(2u32, target.width / 2 * 2)
+            next.height = std.num.max(2u32, target.height / 2 * 2)
+        }
+        while minimum_kbps(next, floor) > v.kbps && next.width >= 4 && next.height >= 4 {
+            next.width = (next.width / 4) * 2
+            next.height = (next.height / 4) * 2
+        }
+    }
+    let pps = per_second(pixels(v.width, v.height), v.fps)
+    let bpp = rounded(v.kbps, 1000000, pps)
+    let pad = if bpp < 10 { "00" } else if bpp < 100 { "0" } else { "" }
+    advise(mut r, "encode.starved_bpp", o.id, .Warning, .Encoding, "Too few bits per pixel",
+        "${v.kbps} kbps for $pps pixels/s gives 0.$pad$bpp bits/pixel. This motion and codec need about $need kbps.",
+        if raise { video_fix(o, next, "Raise bitrate to $need kbps", "Uses more bandwidth.") }
+        else { video_fix(o, next, "Reduce to ${next.width}×${next.height}", "Fewer pixels preserve motion detail.") })
+}
+
+priv fn ingest_rules(mut r: Report, o: Output) {
+    let v = o.video
+    let i = o.ingest
+    if i.rtmp && !(v.rate_control is .Cbr) {
+        advise(mut r, "encode.vbr_stream", o.id, .Warning, .Encoding, "RTMP needs steady delivery",
+            "Variable rate can burst above the ${v.kbps} kbps ingest budget.",
+            video_fix(o, Video { rate_control: .Cbr, ..v }, "Use CBR", "Quality varies with motion."))
+    }
+    if (i.rtmp && v.keyint_sec != keyint(i)) || (i.max_keyint_sec > 0 && v.keyint_sec > i.max_keyint_sec) {
+        advise(mut r, "encode.keyint_mismatch", o.id, .Warning, .Encoding, "Keyframe interval misses ingest cadence",
+            "Configured ${v.keyint_sec} s; use ${keyint(i)} s for this destination.",
+            video_fix(o, Video { keyint_sec: keyint(i), ..v }, "Match keyframe interval", "More keyframes can cost bitrate."))
+    }
+    let safe = ingest_video(i, v)
+    if safe != v {
+        advise(mut r, "encode.exceeds_service_cap", o.id, .Critical, .Encoding, "Stream exceeds the ingest profile",
+            "Allowed target: ${safe.width}×${safe.height} at ${safe.fps.num}/${safe.fps.den} fps, ${ceiling(i, safe.fps)} kbps ceiling, ${safe.b_frames} B-frames, ${safe.codec} ${safe.profile}.",
+            video_fix(o, safe, "Apply service limits", "May reduce resolution or change codec."))
+    }
+}
+
+priv fn same_pipeline(a: Output, b: Output) -> bool {
+    if !encoded(b) || a.canvas_id != b.canvas_id || a.hardware != b.hardware ||
+        a.effects != b.effects || a.range != b.range || a.hdr != b.hdr || a.tone_map != b.tone_map ||
+        a.kind is .Iso || b.kind is .Iso { return false }
+    let va = a.video
+    let vb = b.video
+    let same_rate = pixels(va.fps.num, vb.fps.den) == pixels(vb.fps.num, va.fps.den)
+    same_rate && va == Video { kbps: va.kbps, fps: va.fps, ..vb }
+}
+
+/// Canonical keys, independent of output id or transport. Count one session per
+/// distinct key; a distinct ISO source is never folded into the program encode.
+priv fn encoding_rules(mut r: Report, s: Snapshot, total: u64) {
+    let sessions = 0u64
+    let excess = ""
+    let limit = s.machine.max_hw_sessions.to_u64()
+    for o in s.outputs {
+        if !encoded(o) { continue }
+        let v = o.video
+        starved(mut r, s, o, total)
+        if o.kind is .Stream { ingest_rules(mut r, o) }
+        if o.kind is .Recording | .Iso && v.rate_control is .Cbr && !(v.codec is .ProRes) {
+            advise(mut r, "encode.cbr_recording", o.id, .Suggestion, .Encoding, "Local recording is bitrate-locked",
+                "A fixed ${v.kbps} kbps spends the same budget on motion and still frames.",
+                video_fix(o, Video { rate_control: .Quality, ..v }, "Use constant quality", "File size will vary."))
+        }
+        let shared = false
+        let candidate = ""
+        let gap = std.u64.MAX
+        for prior in s.outputs {
+            if prior.id >= o.id || !same_pipeline(o, prior) { continue }
+            let a = prior.video.kbps
+            let distance = std.num.max(a, v.kbps) - std.num.min(a, v.kbps)
+            if distance == 0 { shared = shared || prior.encoder_id == o.encoder_id }
+            if distance <= std.num.min(a, v.kbps) / 50 && (distance < gap || (distance == gap && prior.id < candidate)) {
+                candidate = prior.id.clone()
+                gap = distance
+            }
+        }
+        if !shared && gap != std.u64.MAX {
+            advise(mut r, "encode.duplicate_encodes", o.id, .Suggestion, .Encoding, "Two encodes can share packets",
+                "Video matches $candidate within $gap kbps. Sharing removes one encoder.",
+                option("Share the encode with $candidate", "Both outputs use the same video settings.",
+                    .ShareEncode { output_id: o.id.clone(), with_id: candidate.clone() }))
+        }
+        if o.hardware && gap != 0 {
+            sessions += 1
+            if sessions > limit { excess = o.id.clone() }
+        }
+    }
+    if limit > 0 && sessions > limit {
+        advise(mut r, "encode.hw_session_limit", "machine", .Critical, .Encoding, "Hardware sessions exhausted",
+            "$sessions distinct video encodes need more than $limit hardware sessions.",
+            option("Move $excess to software", "Increases CPU load.", .SetHardware { output_id: excess.clone(), enabled: false }))
+    } else if limit == 0 || sessions < limit {
+        for o in s.outputs {
+            if encoded(o) && !o.hardware && supports(s.machine, o.video.codec) &&
+                (o.video.bit_depth <= 8 || s.machine.ten_bit) {
+                advise(mut r, "encode.software_with_idle_hw", o.id, .Suggestion, .Encoding, "Hardware encoder available",
+                    "$sessions hardware sessions in use. ${o.video.codec} can run on the encoder instead of the CPU.",
+                    option("Use hardware encoding", "Quality can differ at the same bitrate.",
+                        .SetHardware { output_id: o.id.clone(), enabled: true }))
+            }
+        }
+    }
+}
+
+test "gaming at 3000 kbps is 0.024 bpp; HEVC and AV1 scale the threshold" {
+    let s = Snapshot { intent: .Gaming, outputs: [Output { id: "game", canvas_id: "main",
+        kind: .Stream, video: Video { kbps: 3000 } }] }
+    let r = analyze(s, Options {})
+    assert r.findings.len() == 1 && r.findings[0].why.contains("0.024 bits/pixel")
+    assert r.findings[0].impact.bitrate_kbps_delta == 2599
+    assert floor_bpp(.Gaming, .Hevc) == 29250 && floor_bpp(.Gaming, .Av1) == 24750
+    assert converges(s, "encode.starved_bpp")
+    s.network.upload_kbps = 4000
+    assert converges(s, "encode.starved_bpp")
+    s.outputs[0].video.kbps = 6000
+    assert !has(analyze(s, Options {}), "encode.starved_bpp")
+}
+
+test "ingest repairs include GOP, CBR, supported profiles and B-frames" {
+    let s = studio_setup()
+    s.outputs[1].video = Video { keyint_sec: 5, b_frames: 5, kbps: 9000, rate_control: .Vbr, codec: .Av1 }
+    assert converges(s, "encode.vbr_stream")
+    assert converges(s, "encode.keyint_mismatch")
+    assert converges(s, "encode.exceeds_service_cap")
+    s.outputs[1].video = Video { b_frames: 3, profile: .High }
+    s.outputs[1].ingest = Ingest { service: .Twitch, profile: .Main, max_keyint_sec: 1 }
+    assert converges(s, "encode.exceeds_service_cap")
+    assert converges(s, "encode.keyint_mismatch")
+}
+
+test "hardware budget counts distinct keys, including deliberately unshared copies" {
+    let s = studio_setup()
+    s.outputs[1].hardware = false
+    assert converges(s, "encode.software_with_idle_hw")
+    s.outputs[1].hardware = true
+    s.machine.max_hw_sessions = 1
+    assert converges(s, "encode.hw_session_limit")
+    s.outputs[0] = Output { id: "second", canvas_id: "main", kind: .Stream }
+    let r = analyze(s, Options {})
+    assert !has(r, "encode.hw_session_limit") && !has(r, "encode.duplicate_encodes")
+    s.outputs[0].encoder_id = "private"
+    assert converges(s, "encode.duplicate_encodes")
+    s.outputs[0].video.kbps = 5950
+    assert converges(s, "encode.duplicate_encodes")
+    assert has(analyze(s, Options {}), "encode.hw_session_limit")
+}

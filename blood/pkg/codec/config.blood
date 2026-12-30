@@ -1,0 +1,114 @@
+namespace codec
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error { Disabled, InvalidConfig, InvalidSession, Backpressure, Fault, StaleEpoch, Overflow }
+
+@derive(std.Eq, Copy)
+pub enum ProResProfile { Proxy, Lt, Standard, Hq, P4444, P4444Xq }
+@derive(std.Eq, Copy)
+pub enum VideoCodec { H264, Hevc, Av1, ProRes(ProResProfile), Ffv1 }
+@derive(std.Eq, Copy)
+pub enum AudioCodec { AacLc, Opus, Flac, Pcm16, Pcm24, Pcm32f }
+
+@derive(std.Eq, Copy)
+pub enum RateControl {
+    Cbr { kbps: u32 },
+    Vbr { target_kbps: u32, max_kbps: u32 },
+    Cqp { qp_i: u8, qp_p: u8, qp_b: u8 },
+    Qvbr { quality: u8, max_kbps: u32 },
+    Quality { q: u8 },
+    Lossless,
+}
+
+@derive(std.Eq, Copy)
+pub enum Preset { Speed, Balanced, Quality }
+@derive(std.Eq, Copy)
+pub enum LatencyMode { UltraLow, Low, Balanced, Quality }
+/// Constrained asks the implementation to avoid GPU-heavy lookahead, AQ and multipass.
+@derive(std.Eq, Copy)
+pub enum GpuLoadHint { Normal, Constrained }
+@derive(std.Eq, Copy)
+pub enum Engine { H26x, Av1, ProRes, Software }
+
+/// Use resolved settings. The input format fixes the bit depth and chroma geometry.
+@derive(std.Eq)
+pub struct VideoConfig {
+    pub codec: VideoCodec, pub width: u32, pub height: u32, pub rate: mediatime.Rate,
+    pub format: frame.PixelFormat, pub color: frame.ColorInfo, pub profile: u32, pub level: u32,
+    pub control: RateControl, pub keyint: u32, pub b_frames: u8, pub preset: Preset,
+    pub latency: LatencyMode, pub load: GpuLoadHint,
+}
+
+pub fn VideoConfig.h264(width: u32, height: u32, rate: mediatime.Rate) -> VideoConfig {
+    VideoConfig { codec: .H264, width, height, rate, format: .Nv12, color: frame.ColorInfo.bt709(),
+                  profile: 100, level: 0, control: .Cbr { kbps: 6000 }, keyint: 120, b_frames: 0,
+                  preset: .Balanced, latency: .Balanced, load: .Normal }
+}
+
+@derive(std.Eq, Copy)
+pub struct AudioConfig {
+    pub codec: AudioCodec, pub layout: frame.AudioLayout, pub format: frame.SampleFormat,
+    pub frame_samples: u32, pub kbps: u32,
+}
+
+pub fn VideoConfig.validate(c: VideoConfig) fails { Error } {
+    if c.width == 0 || c.height == 0 || c.keyint == 0 { fail .InvalidConfig }
+    match c.control {
+        .Cbr { kbps } => if kbps == 0 { fail .InvalidConfig },
+        .Vbr { target_kbps, max_kbps } => {
+            if target_kbps == 0 || target_kbps > max_kbps { fail .InvalidConfig }
+        },
+        .Qvbr { max_kbps, .. } => if max_kbps == 0 { fail .InvalidConfig },
+        .Cqp { .. } | .Quality { .. } | .Lossless => {},
+    }
+}
+
+pub fn AudioConfig.validate(c: AudioConfig) fails { Error } {
+    if c.frame_samples == 0 || (try c.layout.validate()).is_err() { fail .InvalidConfig }
+}
+
+/// Source identifies the resolved input graph, including phase, transformations and clock.
+/// Domain separates privacy policies. Only equal effective keys can share a bitstream.
+@derive(std.Eq)
+pub struct VideoKey {
+    pub config: VideoConfig, pub source: u64, pub privacy_domain: u64,
+    pub allow_sharing: bool, pub allow_abr_sharing: bool,
+}
+
+@derive(std.Eq, Copy)
+pub struct AudioKey {
+    pub config: AudioConfig, pub source: u64, pub privacy_domain: u64,
+    pub allow_sharing: bool, pub allow_abr_sharing: bool,
+}
+
+pub struct Capabilities {
+    pub video: Vec<VideoCodec>, pub audio: Vec<AudioCodec>, pub engine: Engine,
+    pub max_width: u32, pub max_height: u32, pub max_fps: u32, pub max_sessions: u32,
+    pub ten_bit: bool, pub yuv422: bool, pub yuv444: bool, pub alpha: bool, pub b_frames: bool,
+    pub dynamic_bitrate: bool, pub zero_copy: Vec<frame.PixelFormat>,
+}
+
+@derive(Copy)
+pub struct SubmitOptions { pub force_keyframe: bool, pub track: u32 }
+
+pub fn SubmitOptions.default() -> SubmitOptions { SubmitOptions { force_keyframe: false, track: 0 } }
+
+test "canonical keys include privacy, retune policy, rate, color and GOP" {
+    let cfg = VideoConfig.h264(1920, 1080, mediatime.Rate.new(60, 1)?)
+    let key = VideoKey { config: cfg.clone(), source: 0, privacy_domain: 0,
+                         allow_sharing: true, allow_abr_sharing: false }
+    let other = key.clone()
+    other.config.rate = mediatime.Rate.new(120, 2)?
+    assert key == other
+    other.config.color.range = .Full
+    assert key != other
+    other.config = cfg.clone()
+    other.config.keyint = 60
+    assert key != other
+    other.config = cfg
+    other.privacy_domain = 2
+    assert key != other
+    other.privacy_domain = 0
+    other.allow_abr_sharing = true
+    assert key != other
+}

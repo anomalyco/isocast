@@ -1,0 +1,99 @@
+namespace mediatime
+
+/// A removed half-open interval. A split is a zero-width cut.
+@derive(Copy)
+pub struct Cut { pub start: i64, pub end: i64, pub media: i64 }
+
+@derive(Copy)
+pub struct Position { pub tick: i64, pub discontinuity: bool, pub cut: Option<Cut> }
+
+pub struct PauseMap {
+    priv origin: i64,
+    priv cuts: Vec<Cut>,
+    priv pending: Option<i64>,
+}
+
+pub fn PauseMap.new(origin: i64) -> PauseMap { PauseMap { origin, cuts: [], pending: .None } }
+
+pub fn PauseMap.cuts(m: PauseMap) -> [Cut] { m.cuts.view_of() }
+
+priv fn translate(tick: i64, from: i64, to: i64) -> i64 fails { Error } {
+    try { tick.checked_sub(from)?.checked_add(to)? } catch { std.Overflow {} => fail .Overflow }
+}
+
+/// Inside a finished pause the output freezes and `cut` identifies the omitted
+/// interval. An open pause has no inverse at or beyond its media boundary.
+pub fn PauseMap.to_media(m: PauseMap, host: i64) -> Position fails { Error } {
+    if m.pending is .Some(start) && host >= start { fail .Paused }
+    let base = m.origin
+    let media = 0i64
+    let discontinuity = false
+    for cut in m.cuts {
+        if host < cut.start { break }
+        if host < cut.end { return Position { tick: cut.media, discontinuity: true, cut: .Some(cut) } }
+        base = cut.end
+        media = cut.media
+        discontinuity = host == base
+    }
+    Position { tick: translate(host, base, media)?, discontinuity, cut: .None }
+}
+
+/// Right-continuous: a boundary maps to the first retained host tick after all adjacent cuts.
+pub fn PauseMap.to_host(m: PauseMap, media: i64) -> Position fails { Error } {
+    let base = m.origin
+    let at = 0i64
+    let last: Option<Cut> = .None
+    for cut in m.cuts {
+        if media < cut.media { break }
+        base = cut.end
+        at = cut.media
+        if media == at { last = .Some(cut) }
+    }
+    let tick = translate(media, at, base)?
+    if m.pending is .Some(start) && tick >= start { fail .Paused }
+    Position { tick, discontinuity: last.is_some(), cut: last }
+}
+
+pub fn PauseMap.pause(mut m: PauseMap, host: i64) fails { Error } {
+    let n = m.cuts.len()
+    if m.pending.is_some() || host < m.origin || (n > 0 && host < m.cuts[n - 1].end) { fail .InvalidCut }
+    m.pending = .Some(host)
+}
+
+pub fn PauseMap.resume(mut m: PauseMap, end: i64) -> Cut fails { Error } {
+    let .Some(start) = m.pending else { fail .InvalidCut }
+    if end < start { fail .InvalidCut }
+    let n = m.cuts.len()
+    let media = if n == 0 { translate(start, m.origin, 0)? } else {
+        let prev = m.cuts[n - 1]
+        translate(start, prev.end, prev.media)?
+    }
+    let cut = Cut { start, end, media }
+    m.cuts.push(cut)
+    m.pending = .None
+    cut
+}
+
+pub fn PauseMap.split(mut m: PauseMap, host: i64) -> Cut fails { Error } {
+    m.pause(host)?
+    errdefer { m.pending = .None }
+    m.resume(host)?
+}
+
+test "pause spans freeze, resume and split boundaries are right-continuous" {
+    let m = PauseMap.new(-5)
+    m.pause(10)?
+    assert (try m.to_media(11)).is_err()
+    assert (try m.resume(9)).is_err()
+    assert m.resume(20)?.media == 15
+    assert m.to_media(17)?.cut.is_some()
+    assert m.to_host(15)?.tick == 20
+    assert m.to_media(20)?.discontinuity
+    assert m.split(22)?.media == 17
+    m.pause(30)?
+    let _ = m.resume(37)?
+    assert m.cuts().len() == 3
+    assert m.to_host(17)?.discontinuity
+    assert m.to_host(m.to_media(80)?.tick)?.tick == 80
+    assert (try m.split(32)).is_err()
+}

@@ -1,0 +1,110 @@
+namespace h264
+
+priv fn read_nals(mut r: std.bytes.Reader, count: u64, kind: u8) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let .Some(n) = r.u16_be() else { fail .Truncated }
+        let .Some(nal) = r.take(n.to_u64()) else { fail .Truncated }
+        if Header.parse(nal)?.nal_unit_type != kind { fail .Malformed }
+        let v: Vec<u8> = []
+        v.push_bytes(nal)
+        out.push(move v)
+    }
+    out
+}
+
+priv fn write_nals(mut out: Vec<u8>, units: Vec<Vec<u8>>, kind: u8) fails { Error } {
+    for nal in units {
+        if nal.len() > 65535 { fail .Overflow }
+        if Header.parse(nal)?.nal_unit_type != kind { fail .Malformed }
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+    }
+}
+
+/// ISO/IEC 14496-15. Keep omitted high-profile extensions absent when remuxing.
+pub struct Avcc {
+    pub profile_idc: u8, pub constraint_flags: u8, pub level_idc: u8
+    pub length_size: u64 = 4, pub sps: Vec<Vec<u8>>, pub pps: Vec<Vec<u8>>
+    pub extension: bool = false, pub chroma_format: u8 = 1
+    pub bit_depth_luma: u8 = 8, pub bit_depth_chroma: u8 = 8, pub sps_ext: Vec<Vec<u8>> = []
+}
+
+priv fn extended(profile: u8) -> bool { profile == 100 || profile == 110 || profile == 122 || profile == 144 || profile == 244 }
+
+pub fn Avcc.from_parameter_sets(move sps: Vec<u8>, move pps: Vec<u8>) -> Avcc fails { Error } {
+    let s = Sps.parse(sps)?
+    if Header.parse(pps)?.kind != .Pps { fail .Malformed }
+    Avcc { profile_idc: s.profile_idc, constraint_flags: s.constraint_flags, level_idc: s.level_idc,
+        sps: [move sps], pps: [move pps], extension: extended(s.profile_idc),
+        chroma_format: s.chroma_format_idc.to_u8(), bit_depth_luma: s.bit_depth_luma.to_u8(),
+        bit_depth_chroma: s.bit_depth_chroma.to_u8() }
+}
+
+pub fn Avcc.parse(data: [u8]) -> Avcc fails { Error } {
+    if data.len() < 7 { fail .Truncated }
+    let length_size = (data[4] & 3).to_u64() + 1
+    if data[0] != 1 || data[4] < 252 || data[5] < 224 || !valid_size(length_size) { fail .Malformed }
+    let r = std.bytes.Reader.new(data[6..])
+    let sps = read_nals(mut r, (data[5] & 31).to_u64(), 7)?
+    let .Some(count) = r.u8() else { fail .Truncated }
+    let pps = read_nals(mut r, count.to_u64(), 8)?
+    let c = Avcc { profile_idc: data[1], constraint_flags: data[2], level_idc: data[3], length_size, sps, pps }
+    if !r.is_empty() {
+        let .Some(ext) = r.take(4) else { fail .Truncated }
+        if !extended(data[1]) || ext[0] < 252 || ext[1] < 248 || ext[2] < 248 { fail .Malformed }
+        c.extension = true
+        c.chroma_format = ext[0] & 3
+        c.bit_depth_luma = 8 + (ext[1] & 7)
+        c.bit_depth_chroma = 8 + (ext[2] & 7)
+        let n = ext[3].to_u64()
+        c.sps_ext = read_nals(mut r, n, 13)?
+        if !r.is_empty() { fail .Malformed }
+    }
+    c
+}
+
+pub fn Avcc.build(c: Avcc) -> Vec<u8> fails { Error } {
+    if !valid_size(c.length_size) || (!c.extension && c.sps_ext.len() != 0) { fail .Malformed }
+    if c.sps.len() > 31 || c.pps.len() > 255 || c.sps_ext.len() > 255 { fail .Overflow }
+    let out: Vec<u8> = [1, c.profile_idc, c.constraint_flags, c.level_idc,
+        252 | (c.length_size - 1).to_u8(), 224 | c.sps.len().to_u8()]
+    write_nals(mut out, c.sps, 7)?
+    out.push(c.pps.len().to_u8())
+    write_nals(mut out, c.pps, 8)?
+    if c.extension {
+        if !extended(c.profile_idc) || c.chroma_format > 3 || c.bit_depth_luma < 8 || c.bit_depth_luma > 15
+            || c.bit_depth_chroma < 8 || c.bit_depth_chroma > 15 { fail .Malformed }
+        out.push(252 | c.chroma_format)
+        out.push(248 | (c.bit_depth_luma - 8))
+        out.push(248 | (c.bit_depth_chroma - 8))
+        out.push(c.sps_ext.len().to_u8())
+        write_nals(mut out, c.sps_ext, 13)?
+    }
+    out
+}
+
+test "High profile avcC preserves crop, colour and extension" {
+    let data: Vec<u8> = []
+    let _ = data.push_hex_decoded("01640028ffe1001e67640028acd940780227e5c05a808080a0000003002000000781e30632c001000468ef8fcbfdf8f800")?
+    let c = Avcc.parse(data)?
+    let s = Sps.parse(c.sps[0])?
+    assert s.width == 1920 && s.height == 1080 && s.coded_height == 1088 && s.colour_primaries == 1
+    assert s.rfc6381_codec_string() == "avc1.640028" && s.num_units_in_tick == 1 && s.time_scale == 60
+    assert c.extension && c.build()? == data
+    let rebuilt = Avcc.from_parameter_sets(c.sps[0].clone(), c.pps[0].clone())?
+    assert rebuilt.build()? == data
+    rebuilt.sps_ext.push([109,128])
+    assert Avcc.parse(rebuilt.build()?)?.sps_ext.len() == 1
+}
+
+test "interlaced crop units and High 4:4:4 Predictive avcC" {
+    let nal: Vec<u8> = []
+    let _ = nal.push_hex_decoded("67640028acd94078044fde1cd424402500000303e90000ea601f162d96")?
+    let s = Sps.parse(nal)?
+    assert !s.frame_mbs_only_flag && s.coded_height == 1088 && s.height == 1080 && s.sar.0 == 4 && s.sar.1 == 3
+    let data: Vec<u8> = []
+    let _ = data.push_hex_decoded("01f4000dffe1001c67f4000d919b282833f1b8735091009400000fa40003a9803c50a65801000668ef8f192190fff8f800")?
+    let record = Avcc.parse(data)?
+    assert record.chroma_format == 3 && record.build()? == data
+}
