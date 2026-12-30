@@ -1,18 +1,18 @@
 namespace isocastd
 
-priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup)
+priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, version: u64)
     needs { Native, std.sys.Fs, std.sys.Stdio, audiograph.coreaudio.Sys, reactor.Reactor, ipc.Shm,
         compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys } {
     let issuer = compositor.Engine.Issuer.next()
     provide { compositor.metal.LiveIssued(issuer), frame.iosurface.Live, codec.vt.Live, codec.audiotoolbox.Live } {
         let camera = (setup.sources.find_index { src => src.kind == "camera" }).is_some()
         let result = if camera {
-            provide { capture.avf.Live } { try run_media(b, cfg, setup, issuer) }
+            provide { capture.avf.Live } { try run_media(b, cfg, setup, version, issuer) }
         } else {
-            provide { capture.sck.Live } { try run_media(b, cfg, setup, issuer) }
+            provide { capture.sck.Live } { try run_media(b, cfg, setup, version, issuer) }
         }
         if result is .Err(e) {
-            std.sys.Stdio.eprintln("media: ${e.message}")
+            std.sys.Stdio.eprintln("media: ${redact.scrub(e.message)}")
             notice(b, .Failed)
         }
     }
@@ -23,7 +23,7 @@ priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup)
 }
 
 priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
-    needs { Native, std.sys.Fs, mediaio.Storage, audiograph.coreaudio.Sys, reactor.Reactor } fails { Fault } {
+    needs { typeset.Typeset, compositor.metal.Sys, frame.iosurface.Sys, Native, std.sys.Fs, mediaio.Storage, audiograph.coreaudio.Sys, reactor.Reactor } fails { Fault } {
     let .Some(i) = (s.clients.find_index { peer => peer.fd == fd }) else { return }
     let buf = [0u8; 16384]
     let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
@@ -52,6 +52,12 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
             }
         }
         if s.clients[i].drop {
+            if fd == s.demand.monitor.peer {
+                s.demand.monitor.peer = 0
+                if !s.pinned && s.ctl.session.is_none() && !s.demand.broadcast && !s.demand.portrait && !s.demand.replaying { s.demand.running = false }
+            }
+            s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
+            s.showing = [r.clone() for r in s.showing if r.0 != fd]
             if s.starting is .Some(reply) && reply.0 == fd { s.starting = .None }
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.clients.swap_remove(i) ?? break
@@ -61,14 +67,31 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
 }
 
 priv fn poll(mut s: Server, mut io: reactor.Loop)
-    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    needs { typeset.Typeset, compositor.metal.Sys, frame.iosurface.Sys, Native, audiograph.coreaudio.Sys, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
     let timeout = -1i32
     if s.link is .Some(u) && u.publisher.next_deadline_us() is .Some(due) {
         timeout = std.num.min(10000u64, (due.saturating_sub(micros())+999)/1000).to_i32()
     }
+    if s.portrait.is_some() && (timeout < 0 || timeout > 10) { timeout = 10 }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 {
         let left = std.num.min(2147483647u64, s.ctl.debug.until_ms.saturating_sub(Native.wall())).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
+    }
+    for due in [s.book.settle, s.book.retry] {
+        if due > 0 {
+            let left = std.num.min(2147483647u64, due.saturating_sub(Native.wall())).to_i32()
+            if timeout < 0 || left < timeout { timeout = left }
+        }
+    }
+    if cue_deadline(s.plan) is .Some(due) {
+        let left = std.num.min(2147483647u64, due.saturating_sub(micros()/1000)).to_i32()
+        if timeout < 0 || left < timeout { timeout = left }
+    }
+    if !s.room.channel.is_empty() && (timeout < 0 || timeout > 10) { timeout = 10 }
+    if !s.shots.is_empty() && (timeout < 0 || timeout > 20) { timeout = 20 }
+    if s.demand.broadcast && s.retry_at != 0 {
+        let wait = std.num.min(s.retry_at.saturating_sub(Native.wall()), 60000u64).to_i32()
+        if timeout < 0 || wait < timeout { timeout = wait }
     }
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
@@ -76,12 +99,21 @@ priv fn poll(mut s: Server, mut io: reactor.Loop)
         reactor.Error.Reset | reactor.Error.Denied | reactor.Error.Capacity => return,
         e => fail fault("kqueue wait: $e"),
     }
+    if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Native.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
     for i in 0..count {
         let event = batch[i]
         let fd = match event {
             .Connected { conn } | .Readable { conn } | .Writable { conn } | .Closed { conn, .. } => conn,
             _ => 0u64,
+        }
+        if fd != 0 && s.portrait is .Some(link) && link.fd == fd {
+            if s.portrait.take() is .Some(u) {
+                if event is .Connected { .. } { u.connected = true }
+                if event is .Closed { .. } { u.failed = true }
+                s.portrait = .Some(u)
+            }
+            continue
         }
         if fd != 0 && s.link is .Some(link) && link.fd == fd {
             if s.link.take() is .Some(u) {
@@ -102,6 +134,9 @@ priv fn poll(mut s: Server, mut io: reactor.Loop)
             _ => {},
         }
     }
+    pump_chat(mut s)
+    fire_cues(mut s)?
+    process_shots(mut s)?
 }
 
 priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
@@ -111,12 +146,17 @@ priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
 priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
     needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage }
     fails { Fault } {
-    if s.demand.broadcast && s.link.is_none() && !s.header.is_empty() {
-        let result = try dial(mut io, mut tls, s.ctl.setup, s.header, s.key)
+    portrait_network(mut s, mut io)?
+    if s.demand.broadcast && s.link.is_none() && !s.header.is_empty() && Native.wall() >= s.retry_at {
+        let result = try dial(mut io, mut tls, s.ctl.setup, s.header, s.key, s.demand.vod)
         match result {
-            .Ok(u) => s.link = .Some(u),
+            .Ok(u) => {
+                u.stats.reconnects = s.ctl.stream_stats.reconnects
+                if s.retry_at != 0 { u.stats.reconnects += 1; s.retry_at = 0 }
+                s.link = .Some(u)
+            },
             .Err(e) => {
-                std.sys.Stdio.eprintln("stream: ${e.message}")
+                std.sys.Stdio.eprintln("stream: ${scrub(s, e.message)}")
                 s.demand.broadcast = false
                 notify(mut s, .StreamStateChanged { state: .Failed, stats: s.ctl.stream_stats.clone() })?
             },
@@ -130,16 +170,18 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
         }
         if (try drive(mut io, mut u, mut tls)) is .Err(e) {
             u.failed = true
-            std.sys.Stdio.eprintln("stream: ${e.message}")
+            std.sys.Stdio.eprintln("stream: ${scrub(s, e.message)}")
         }
         let state = u.publisher.state()
         if !s.demand.broadcast || u.failed || state is .Offline {
             let failed = s.demand.broadcast
-            s.demand.broadcast = false
+            let retry = isocast.proto.number(s.ctl.setup.stream.reconnect, "delay_seconds", 0)
+            s.demand.broadcast = failed && retry > 0 && !s.ctl.shutdown_requested
+            if s.demand.broadcast { s.retry_at = Native.wall()+std.num.min(retry, 60u64)*1000 }
             s.demand.live = false
             close_tls(mut tls)
             reactor.Reactor.close_handle(mut io, u.fd) ?? ()
-            let next = if failed { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
+            let next = if s.demand.broadcast { isocast.control.StreamState.Reconnecting } else if failed { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
             u.stats.elapsed_seconds = Native.wall().saturating_sub(s.ctl.stream_since).to_f64()/1000.0
             notify(mut s, .StreamStateChanged { state: next, stats: u.stats })?
         } else {
@@ -168,6 +210,22 @@ priv fn inbox(mut s: Server, b: Bridge)
     while b.wire.try_recv() is .Ok(item) {
         let bytes = copy_packet(item)
         if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
+        if item.monitor { send_picture(mut s, item, bytes); continue }
+        if item.portrait && item.config { s.portrait_header = move bytes; continue }
+        if (item.portrait || (item.audio && !item.archive)) && item.epoch >= s.demand.epoch {
+            if s.portrait.take() is .Some(u) {
+                u.publisher.on_tick(micros())
+                enqueue(mut u, item, bytes.clone())
+                s.portrait = .Some(u)
+            }
+        }
+        if item.portrait { continue }
+        if s.demand.replaying && item.epoch >= s.demand.epoch && !item.config && !item.archive {
+            if s.buffer.take() is .Some(buf) {
+                buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
+                s.buffer = .Some(buf)
+            }
+        }
         if item.config { s.header = move bytes }
         else if s.link.take() is .Some(u) {
             if admitted == 0 { u.publisher.on_tick(micros()) }
@@ -184,10 +242,12 @@ priv fn inbox(mut s: Server, b: Bridge)
 }
 
 priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, b: Bridge)
-    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
-        ipc.Shm, compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
+    needs { typeset.Typeset, compositor.metal.Sys, frame.iosurface.Sys, Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
+        ipc.Shm, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
     fails { Fault } {
     let setup = s.ctl.setup.clone()
+    let version = s.demand.version
+    if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     let video = program_codec(setup.recording.codec)
     b.desired.with { mut v => v = s.demand.clone() }
@@ -195,13 +255,14 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, b: 
     scope {
         let disk = fork { writer(b, video) }
         let clock = fork { pace(b) }
-        let media = fork { run_owned(b, cfg, setup) }
+        let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
             let result = try {
                 poll(mut s, mut io)?
                 inbox(mut s, b)?
                 network(mut s, mut io, mut tls)?
-                b.desired.with { mut v => v = s.demand.clone() }
+                if s.reopen { b.desired.with { mut v => v.running = false } }
+                else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
             }
             if result is .Err(e) {
@@ -215,14 +276,20 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, b: 
     }
     inbox(mut s, b)?
     if error is .Some(e) { fail e.clone() }
+    if s.demand.monitor.peer == 0 { s.demand.monitor = Monitor {} }
+    s.portrait_header.clear()
     s.header.clear()
     notify(mut s, .EngineStopped)?
+    if s.reopen {
+        s.reopen = false
+        if s.pinned { s.ctl.engine_state = .Starting }
+    }
     flush_clients(mut s, mut io)
 }
 
 priv fn serve(cfg: Settings, setup: isocast.proto.Setup)
-    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
-        ipc.Shm, compositor.metal.Sys, frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
+    needs { typeset.Typeset, compositor.metal.Sys, frame.iosurface.Sys, Native, audiograph.coreaudio.Sys, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage,
+        ipc.Shm, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys, std.tasks.Tasks }
     fails { Fault } {
     let dir = std.path.parent(cfg.socket) ?? fail fault("ISOCAST_SOCKET directory")
     std.sys.Fs.make_dir_all(dir) ?? fail fault("ISOCAST_SOCKET directory")
@@ -235,10 +302,26 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup)
     let tls = Vec.new_linear<tlsx.Conn>()
     defer { Vec.drain_with(move tls) { move c => tlsx.Tls.close(move c) } }
     let key = secrets.Secret.new(std.sys.Env.var("ISOCAST_STREAM_KEY") ?? "")
-    let s = Server { ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
+    let dir_path = std.path.with_extension(cfg.setup, "") ?? fail fault("ISOCAST_SETUP path")
+    if dir_path == cfg.setup { dir_path.push(".d") }
+    let book = Book { dir: dir_path, log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+    let s = Server { book, ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
     defer { s.key.wipe() }
+    open_book(mut s)?
+    let kept = "${s.book.dir}.cover.json"
+    if std.sys.Fs.exists(kept) ?? false {
+        let value = std.json.Value.parse(std.sys.Fs.read_text(kept) ?? "") ?? .Null
+        s.ctl.cover = isocast.control.CoverState { on: true, epoch: 1, restored: true, since: isocast.proto.number(value, "since", 0),
+            revision: isocast.proto.number(value, "revision", 1), reason: isocast.proto.text(value, "reason", "") }
+        s.demand.covered = true
+        s.demand.epoch = 2
+    }
+    room_config(mut s)
+    defer Native.chat_stop()
+    recover_cues(mut s)
     if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
-    if !setup.recording.folder.is_empty() { recover_folder(mut s.ctl, setup.recording.folder, true) }
+    let dest = s.ctl.setup.recording.folder.clone()
+    if !dest.is_empty() { recover_folder(mut s.ctl, dest, true) }
     while !s.exit {
         if s.demand.running {
             let b = bridge(io.waker())?
@@ -250,4 +333,5 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup)
             flush_clients(mut s, mut io)
         }
     }
+    std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()
 }

@@ -1,0 +1,86 @@
+namespace isocastd
+
+priv fn take_path(request: str) -> str needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let path = std.sys.Fs.resolve(request) ?? fail isocast.proto.invalid("take: expected a manifest or project folder")
+    let info = std.sys.Fs.stat(path) ?? fail isocast.proto.invalid("take: file not found")
+    if info.kind is .File && path.ends_with(".session.json") { return path }
+    if !(info.kind is .Dir) { fail isocast.proto.invalid("take: expected a manifest or project folder") }
+    let name = ""
+    for row in mediaio.Storage.list_dir(path) ?? fail isocast.proto.invalid("take: unreadable folder") {
+        if row.kind is .File && row.name.ends_with(".session.json") {
+            if !name.is_empty() { fail isocast.proto.invalid("take: choose one manifest in this project") }
+            name = row.name.clone()
+        }
+    }
+    if name.is_empty() { fail isocast.proto.invalid("take: no manifest") }
+    "$path/$name"
+}
+
+priv fn export_take(p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let path = take_path(isocast.proto.text(p, "take", ""))?
+    let dir = std.path.parent(path) ?? fail isocast.proto.invalid("take: missing folder")
+    let m = std.json.decode<isocast.proto.Manifest>(std.sys.Fs.read_text(path) ?? "") ?? fail isocast.proto.invalid("take: unreadable manifest")
+    if m.files.is_empty() || m.status == "recording" { fail isocast.proto.invalid("take: expected a finished recording") }
+    let fmt = isocast.proto.text(p, "format", "fcpxml")
+    let ext = match fmt {
+        "fcpxml" => "fcpxml", "xmeml" => "xml", "otio" => "otio",
+        _ => fail isocast.proto.invalid("format: expected fcpxml, xmeml or otio"),
+    }
+    let app = isocast.proto.text(p, "app", if fmt == "fcpxml" { "final_cut" } else if fmt == "xmeml" { "premiere" } else { "resolve" })
+    if app != "resolve" && !(app == "premiere" && fmt == "xmeml") && !(app == "final_cut" && fmt == "fcpxml") {
+        fail isocast.proto.invalid("app: select an editor supporting the requested format")
+    }
+    let files: Vec<isocast.proto.ManifestFile> = []
+    for f in m.files { if f.source != "program" { files.push(f.clone()) } }
+    for f in m.files { if f.source == "program" { files.push(f.clone()) } }
+    let top = files[files.len()-1]
+    let rate = mediatime.Rate.new(top.fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
+    let timeline = nle.Timeline { name: m.setup.clone(), rate, width: top.width, height: top.height,
+        audio_rate: 48000, tracks: [], markers: [], drop_frame: false }
+    let tracks: Vec<std.json.Value> = []
+    let scale = mediatime.TICKS_PER_SEC.to_f64()
+    let seconds = top.duration_seconds ?? m.duration_seconds ?? fail isocast.proto.invalid("take: missing duration")
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.path.contains("/") || f.path.is_empty() || f.path == ".." { fail isocast.proto.invalid("take: invalid file path") }
+        let media = "$dir/${f.path}"
+        if !(std.sys.Fs.exists(media) ?? false) { fail isocast.proto.invalid("take: missing media") }
+        let start = f.start_offset_seconds ?? 0.0
+        let length = std.num.min(f.duration_seconds ?? seconds, seconds-start)
+        if length <= 0.0 || start < 0.0 || seconds > 864000.0 { fail isocast.proto.invalid("take: invalid time range") }
+        let clip = nle.Clip { id: "file-$i", name: f.source.clone(), path: media.clone(),
+            start_tick: (start*scale+0.5).to_i64(), duration_ticks: (length*scale+0.5).to_i64(), source_in_tick: 0,
+            width: f.width, height: f.height, channels: 2, sample_rate: 48000, has_audio: !f.audio.is_empty(), audio_track_index: 0 }
+        let enabled = i+1 == files.len()
+        timeline.tracks.push(nle.Track { id: f.source.clone(), name: f.source.clone(), kind: .Video, enabled, clips: [clip] })
+        tracks.push(isocast.proto.object([("source", isocast.proto.string(f.source)), ("enabled", isocast.proto.value(enabled)), ("path", isocast.proto.string(media))]))
+    }
+    for mark in m.markers {
+        if mark.time_seconds >= 0.0 && mark.time_seconds < seconds {
+            timeline.markers.push(nle.Marker { name: mark.label.clone(), note: "", tick: (mark.time_seconds*scale).to_i64(), duration_ticks: 0 })
+        }
+    }
+    let opt = nle.Options.default()
+    opt.audio_metadata_key = "isocast"
+    opt.otio_clip_v2 = true
+    let rendered = match fmt {
+        "fcpxml" => try nle.export_fcpxml(timeline, opt),
+        "xmeml" => try nle.export_xmeml(timeline, if app == "premiere" { .Premiere } else { .Resolve }, opt),
+        _ => try nle.export_otio(timeline, opt),
+    }
+    let .Ok(text) = rendered else { fail isocast.proto.invalid("take: unsupported timeline") }
+    let folder = isocast.proto.text(p, "folder", dir)
+    let tag = std.enc.hex_32(std.crypto.sha256(path))
+    let dest = isocast.proto.text(p, "path", "$folder/take-${m.take_index}-${tag[0..12]}-$app.$ext")
+    if !dest.starts_with("/") || !dest.ends_with(".$ext") { fail isocast.proto.invalid("path: expected an absolute .$ext path") }
+    let parent = std.path.parent(dest) ?? fail isocast.proto.invalid("path: missing parent")
+    std.sys.Fs.make_dir_all(parent) ?? fail isocast.proto.invalid("path: cannot create folder")
+    if std.sys.Fs.exists(dest) ?? true {
+        if !isocast.proto.flag(p, "replace", false) && (std.sys.Fs.read_text(dest) ?? "") != text {
+            fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+        }
+    }
+    atomic(dest, text) ?? fail isocast.proto.invalid("path: export failed")
+    isocast.proto.object([("take", isocast.proto.string(path)), ("path", isocast.proto.string(dest)), ("app", isocast.proto.string(app)), ("format", isocast.proto.string(fmt)),
+        ("duration_seconds", isocast.proto.value(seconds)), ("video_tracks", isocast.proto.array(tracks)), ("notes", isocast.proto.array([]))])
+}

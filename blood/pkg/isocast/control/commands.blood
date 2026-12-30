@@ -7,15 +7,64 @@ priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { 
     if expected != c.revision { fail isocast.proto.conflict(expected, c.revision) }
 }
 
+priv fn fixed_sources(raw: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind == "tone" || kind == "solid" || kind == "color" || kind == "chat" { continue }
+        if kind == "media" {
+            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+            if files.len() == 1 && files[0].ends_with(".wav") { continue }
+        }
+        rows.push(isocast.proto.merge_patch(row, isocast.proto.object([("audio", .Null)])))
+    }
+    rows
+}
+
 priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup) fails { isocast.proto.RpcError } {
+    let live = c.session.is_some() || is_streaming(c) || c.engine_state is .Running | .Starting
+    let old = c.scene.clone()
+    if live {
+        for (canvas, active) in [("main", c.scene.clone()), ("vertical", c.vertical.clone())] {
+            if !active.is_empty() && !(setup.scenes.any { row => row.id == active }) {
+                fail wrong("$active is on air on $canvas: switch to another scene first")
+            }
+        }
+        // Layer composition and mix controls can change without replacing
+        // the running video devices, writer, clock or encoder configuration.
+        let allowed = c.setup.raw.clone()
+        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null),
+            ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", .Null)]))]))])
+        if isocast.proto.merge_patch(allowed, mask) == isocast.proto.merge_patch(setup.raw, mask) {
+            let before = fixed_sources(allowed)
+            let after = fixed_sources(setup.raw)
+            if before == after { allowed = setup.raw.clone() }
+        }
+        // A pinned preview can retain its renderer across a destination
+        // change. Re-open the network connection only on the next start.
+        if c.session.is_none() && !is_streaming(c) {
+            let mask = isocast.proto.object([("name", .Null), ("stream", isocast.proto.object([("server", .Null), ("reconnect", .Null), ("destinations", .Null)]))])
+            if isocast.proto.merge_patch(allowed, mask) == isocast.proto.merge_patch(setup.raw, mask) { allowed = setup.raw.clone() }
+        }
+        if allowed != setup.raw && (c.session.is_some() || is_streaming(c)) { fail wrong("stop outputs before changing setup") }
+    }
     if c.revision == std.u64.MAX { fail wrong("revision: exhausted") }
     if c.setup.stream.server != setup.stream.server || c.setup.stream.service != setup.stream.service ||
         c.setup.stream.destinations != setup.stream.destinations { c.keys = [] }
     c.revision += 1
-    c.scene = setup.active_scene.clone()
+    if !live {
+        c.scene = setup.active_scene.clone()
+        c.vertical = ""
+        if old != c.scene && !(setup.scenes.any { row => row.id == old }) {
+            emit(c, mut out, "scene_changed", isocast.proto.object([("scene", isocast.proto.string(c.scene)), ("canvas", isocast.proto.string("main"))]))
+        }
+    }
     c.preview = setup.preview_scene.clone()
     c.failovers = source_failovers(setup)
     c.setup = setup.clone()
+    if is_streaming(c) && !c.vod && c.setup.stream.service == "twitch" && (c.setup.sources.any { src => !src.vod }) {
+        emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("Excluded audio IS going into the VOD until the next stream start"))]))
+    }
     out.effects.push(.SaveSetupAtomic { revision: c.revision, json: isocast.proto.setup_json(setup) })
     out.effects.push(.ReconfigureEngine(setup.clone()))
     emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
@@ -43,6 +92,20 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
     let preview = method is .Preview
     let id = if method is .Take { c.preview.clone() } else { isocast.proto.text(params, "scene", "") }
     if (c.setup.scenes.find_index { scene => scene.id == id }) is .None { fail isocast.proto.invalid("scene: expected a scene id from get") }
+    let canvas = isocast.proto.text(params, "canvas", "main")
+    if canvas == "vertical" {
+        if !(c.setup.canvases.any { row => row.id == canvas }) { fail isocast.proto.invalid("canvas: missing vertical output") }
+        c.vertical = id.clone()
+        if c.session.take() is .Some(s) {
+            let at = seconds(media_tick(s, tick))
+            s.manifest.vertical_scenes.push(isocast.proto.SceneChange { scene: id.clone(), time_seconds: at })
+            out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+            c.session = .Some(s)
+        }
+        let result = isocast.proto.object([("scene", isocast.proto.string(id)), ("canvas", isocast.proto.string(canvas)), ("covered", isocast.proto.value(c.cover.on))])
+        emit(c, mut out, "scene_changed", result)
+        return result
+    }
     let transition = params.get("transition") ?? c.setup.transition.clone()
     let take = std.json.Value.Null
     let time = std.json.Value.Null
@@ -59,6 +122,7 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
             c.session = .Some(s)
         }
     }
+    if !preview { remember_scene(mut c, take, time) }
     out.effects.push(.SwitchScene { scene: id.clone(), preview, transition })
     let result = isocast.proto.object([("scene", isocast.proto.string(c.scene)), ("preview", isocast.proto.string(c.preview)), ("take", take),
         ("time_seconds", time), ("covered", isocast.proto.value(c.cover.on))])
@@ -67,11 +131,22 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
     result
 }
 
-priv fn cover(mut c: Controller, mut out: Outcome, params: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn cover(mut c: Controller, mut out: Outcome, params: std.json.Value, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     let .Some(on) = isocast.proto.get(params, "on").as_bool() else { fail isocast.proto.invalid("on: expected true or false") }
     if c.cover.epoch == std.u64.MAX { fail wrong("cover: epoch exhausted") }
     let changed = c.cover.on != on
-    c.cover = CoverState { on, epoch: c.cover.epoch + 1, reason: isocast.proto.text(params, "reason", "") }
+    // The command serial fences concurrent clients. A repeated request
+    // must not replace the visible reason or create a second media edge.
+    c.cover.epoch += 1
+    if !changed { return isocast.proto.object([("changed", isocast.proto.value(false)), ("cover", cover_status(c))]) }
+    c.cover = CoverState { on, epoch: c.cover.epoch, revision: c.cover.revision+1, since: ms, reason: isocast.proto.text(params, "reason", "") }
+    if c.session.take() is .Some(s) {
+        let at = seconds(media_tick(s, tick))
+        if on { s.manifest.covers.push(isocast.proto.CoverSpan { start_seconds: at, reason: c.cover.reason.clone() }) }
+        else if !s.manifest.covers.is_empty() { s.manifest.covers[s.manifest.covers.len()-1].end_seconds = .Some(at) }
+        out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+        c.session = .Some(s)
+    }
     out.effects.push(.SetCover(c.cover.clone()))
     let status = cover_status(c)
     emit(c, mut out, "cover_changed", isocast.proto.object([("cover", status.clone())]))
@@ -94,4 +169,16 @@ priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, m
         until_ms: if hours == 0 || !on { 0 } else { ms.saturating_add(hours.saturating_mul(3600000)) } }
     out.effects.push(.SetDebug(c.debug))
     debug_status(c)
+}
+
+/// Run the normal revision, validation, permission and effect path for a
+/// document prepared from history, a hotkey edit or a library switch.
+pub fn apply_document(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    let params = isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", doc.clone())])
+    if preview {
+        let copy = c.clone()
+        let scratch = outcome()
+        return configure(mut copy, mut scratch, caller, params, true)?
+    }
+    configure(mut c, mut out, caller, params, true)?
 }

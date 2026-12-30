@@ -1,6 +1,6 @@
 namespace isocastd
 
-priv struct Clip { id: str, audio: bool, frame: Option<frame.SurfaceDesc> = .None }
+priv struct Clip { chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None }
 
 priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Native } fails { Fault } {
     let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
@@ -12,24 +12,39 @@ priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Native } fai
         let files = isocast.proto.strings(isocast.proto.get(s, "files"))
         let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
         let sound = audio.contains(id)
-        if files.len() != 1 || clips.len() >= 8 || (sound && audio.len() != 1) {
-            fail fault("sources.$id: expected one clip, up to eight sources and a single program audio input")
+        if files.len() != 1 || clips.len() >= 8 {
+            fail fault("sources.$id: expected one clip, up to eight sources with local media")
         }
         if !Native.clip_open(clips.len().to_u32(), files[0], speed, isocast.proto.flag(s, "loop", false), sound) {
+            // A missing mask-only input must never reveal the fill.
+            if !sound && !(setup.scenes.any { sc => sc.items.any { row => row.source == id } }) { continue }
             fail fault("sources.$id: cannot open local media or selected audio")
         }
-        clips.push(Clip { id, audio: sound })
+        clips.push(Clip { id, restart: isocast.proto.flag(s, "restart_on_activate", false), audio: sound, sound_only: files[0].ends_with(".wav") })
+    }
+    for src in setup.sources {
+        if src.kind == "chat" { clips.push(Clip { chat: true, id: src.id.clone(), audio: false, sound_only: false, restart: false }); break }
     }
     clips
 }
 
-priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64)
+priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64, setup: isocast.proto.Setup, scene: u64)
     needs { Native } fails { Fault } {
     for i in 0..clips.len() {
+        if clips[i].sound_only { continue }
+        if clips[i].restart {
+            let id = clips[i].id
+            let visible = scene < setup.scenes.len() && (setup.scenes[scene].items.any { row => row.visible && row.source == id })
+            if visible && !clips[i].active { clips[i].start = slot }
+            clips[i].active = visible
+        }
         let token = frame.Token.new(19000, i.to_u16(), (slot%4294967295+1).to_u32())
         let width = 0u32
         let height = 0u32
-        if !Native.clip_frame(i.to_u32(), token.bits(), slot, fps, mut width, mut height) {
+        if clips[i].chat {
+            if !Native.chat_frame(token.bits()) { clips[i].frame = .None; continue }
+            for src in setup.sources { if clips[i].id == src.id { width = src.width; height = src.height } }
+        } else if !Native.clip_frame(i.to_u32(), token.bits(), slot-clips[i].start, fps, mut width, mut height) {
             fail fault("sources.${clips[i].id}: decode failed at slot $slot")
         }
         clips[i].frame = .Some(frame.SurfaceDesc { width, height, format: .Bgra8, color: frame.ColorInfo.bt709(),
@@ -48,7 +63,7 @@ priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
     compositor.Rgba.black()
 }
 
-priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
+priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
     rect: compositor.Rect, index: u64, opacity: f32, radius: f32, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) {
     let id = scene.layers.len()+1
     let z = id.to_i32()
@@ -56,7 +71,7 @@ priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
         "test_pattern" => compositor.Layer.test_pattern(id, index, 42, rect, z),
         "ramp10" => compositor.Layer.ramp10(id, rect, z),
         "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
-        "media" => {
+        "chat" | "media" => {
             let .Some(i) = (clips.find_index { v => v.id == src.id }) else { return }
             let .Some(surface) = clips[i].frame else { return }
             compositor.Layer.surface(id, surface, rect, z)
@@ -77,12 +92,17 @@ priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
     }
 }
 
-priv struct View { width: u32, height: u32, source: str = "", canvas: str = "" }
+priv struct View { monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
 
 priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
+    let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
     let iso = view.source
     let scene = compositor.Scene.new(view.width, view.height, d.epoch)
-    if d.covered { return scene }
+    if d.covered {
+        let safe = isocast.proto.text(setup.cover, "scene", "")
+        if safe.is_empty() || !iso.is_empty() { return scene }
+        selected = setup.scenes.find_index { row => row.id == safe } ?? return scene
+    }
     if !iso.is_empty() {
         for src in setup.sources {
             if src.id == iso {
@@ -90,10 +110,10 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
                 add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, camera, clips)
             }
         }
-    } else if d.scene < setup.scenes.len() {
+    } else if selected < setup.scenes.len() {
         if !view.canvas.is_empty() {
             let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-            let layout = isocast.proto.get(scenes[d.scene], view.canvas)
+            let layout = isocast.proto.get(scenes[selected], view.canvas)
             if isocast.proto.get(layout, "items") is .List { .. } {
                 for it in isocast.proto.items(isocast.proto.get(layout, "items")) {
                     if !isocast.proto.flag(it, "visible", true) { continue }
@@ -113,8 +133,25 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
         let scale = std.num.min(view.width.to_f64()/setup.canvas.width.to_f64(), view.height.to_f64()/setup.canvas.height.to_f64())
         let dx = (view.width.to_f64()-scale*setup.canvas.width.to_f64())/2.0
         let dy = (view.height.to_f64()-scale*setup.canvas.height.to_f64())/2.0
-        for item in setup.scenes[d.scene].items {
+        for item in setup.scenes[selected].items {
             if !item.visible { continue }
+            if !item.scene.is_empty() {
+                let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
+                    (scale*item.w).to_f32(), (scale*item.h).to_f32())
+                nested(mut scene, setup, item.scene, rect, index, item.opacity.to_f32(), camera, clips)
+                continue
+            }
+            if !item.background.is_empty() {
+                let rgb = chat.parse_hex_color(item.background) ?? 0
+                let color = compositor.Rgba.new((rgb >> 16).to_f32()/255.0, ((rgb >> 8)&255).to_f32()/255.0, (rgb&255).to_f32()/255.0, 1.0)
+                let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
+                    (scale*item.w).to_f32(), (scale*item.h).to_f32())
+                let id = scene.layers.len()+1
+                let layer = compositor.Layer.solid(id, color, rect, id.to_i32())
+                layer.opacity = item.opacity.to_f32()
+                layer.corner_radius = item.corner_radius.to_f32()
+                scene.layers.push(layer)
+            }
             for src in setup.sources {
                 if src.id != item.source { continue }
                 let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
@@ -219,4 +256,62 @@ priv fn render(mut gpu: compositor.Engine, caps: compositor.BackendCaps, scene: 
             }
         }
     }
+}
+
+// Keep indices and progress, never borrowed GPU surfaces. An interruption
+// starts from the last picture's mixture, even for commands between ticks.
+@derive(Copy)
+priv struct BlendStep { scene: u64 = 0, amount: f32 = 1.0, slide: bool = false }
+priv struct Dissolve {
+    steps: [BlendStep; 8] = [BlendStep {}; 8], count: u64 = 0, start: i64 = 0, epoch: u64 = 0,
+}
+
+priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
+    camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
+    let view = View { width: setup.canvas.width, height: setup.canvas.height }
+    let amount = if d.duration_ticks > 0 {
+        std.num.clamp((due-d.changed).to_f64()/d.duration_ticks.to_f64(), 0.0, 1.0)
+    } else { 1.0 }
+    if d.steps > 0 { amount = (amount*d.steps.to_f64()).to_u64().to_f64()/d.steps.to_f64() }
+    if d.covered || mix.epoch != d.epoch || mix.count == 0 || amount >= 1.0 {
+        mix.count = 1
+        mix.steps[0] = BlendStep { scene: d.scene }
+        mix.start = d.changed
+        mix.epoch = d.epoch
+        return compose(setup, d, index, view, camera, clips)
+    }
+    if mix.start != d.changed {
+        // Bound rapid switch bursts. Discard the least visible intermediate
+        // layer rather than jumping straight to an unfinished destination.
+        if mix.count == mix.steps.len() {
+            let at = 1u64
+            for i in 2..mix.count { if mix.steps[i].amount < mix.steps[at].amount { at = i } }
+            for i in at..mix.count-1 { mix.steps[i] = mix.steps[i+1] }
+            mix.count -= 1
+        }
+        mix.start = d.changed
+        mix.count += 1
+    }
+    mix.steps[mix.count-1] = BlendStep { scene: d.scene, amount: amount.to_f32(), slide: d.slide }
+    let current = d.clone()
+    current.scene = mix.steps[0].scene
+    let scene = compose(setup, current, index, view, camera, clips)
+    for i in 1..mix.count {
+        let step = mix.steps[i]
+        if step.amount <= 0.0 { continue }
+        current.scene = step.scene
+        let next = compose(setup, current, index, view, camera, clips)
+        if step.slide {
+            for item in mut scene.layers { item.dst_rect.x -= step.amount*view.width.to_f32() }
+        }
+        for item in next.layers {
+            let layer = item.clone()
+            layer.id = scene.layers.len()+1
+            layer.z = layer.id.to_i32()
+            if step.slide { layer.dst_rect.x += (1.0-step.amount)*view.width.to_f32() }
+            else { layer.opacity *= step.amount }
+            scene.layers.push(layer)
+        }
+    }
+    scene
 }

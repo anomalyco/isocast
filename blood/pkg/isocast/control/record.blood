@@ -2,7 +2,7 @@ namespace isocast.control
 
 priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, h: u32, fps: u32, ext: str, audio: std.json.Value) {
     let tracks = [isocast.proto.Audio { source: id.clone() } for id in isocast.proto.strings(audio)]
-    let suffix = if ext == "mp4" { "mp4" } else { "mov" }
+    let suffix = match ext { "mp4" => "mp4", "mkv" => "mkv", _ => "mov" }
     let path = "take-${m.take_index}-${m.files.len()}-$kind.$suffix"
     m.files.push(isocast.proto.ManifestFile { path, source: source.clone(), kind: kind.clone(), width: w, height: h, fps, audio: tracks })
 }
@@ -33,6 +33,15 @@ priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i
     Prepared { at_tick: tick, manifest: m }
 }
 
+priv fn initial_scenes(mut m: isocast.proto.Manifest, c: Controller) {
+    if c.cover.on { m.covers.push(isocast.proto.CoverSpan { start_seconds: 0.0, reason: c.cover.reason.clone() }) }
+    m.scenes.push(isocast.proto.SceneChange { scene: c.scene.clone(), time_seconds: 0.0 })
+    if (c.setup.canvases.any { sc => sc.id == "vertical" }) {
+        let active = if c.vertical.is_empty() { c.scene.clone() } else { c.vertical.clone() }
+        m.vertical_scenes.push(isocast.proto.SceneChange { scene: active, time_seconds: 0.0 })
+    }
+}
+
 priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     if c.rec_state is .Stopping { fail wrong("start: wait for the recording to finish") }
     if c.session is .Some(s) { return isocast.proto.started(s.manifest, [], true) }
@@ -54,12 +63,16 @@ priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller,
     if c.sequence == std.u64.MAX { fail wrong("session: no ids available") }
     let number = c.sequence + 1
     let id = "session-$ms-$number"
-    let first = prepare(setup, id, "$root/$id", 1, tick, ms)?
+    let stamp = isocast.proto.timestamp(ms).replace(":", "-").replace("T", " ")
+    let first = prepare(setup, id, "$root/$stamp Untitled", 1, tick, ms)?
     if !input.is_null() { install(mut c, mut out, setup)? }
+    initial_scenes(mut first.manifest, c)
     let notes: Vec<str> = []
     if !c.interrupted.is_empty() { notes.push("An interrupted take was recovered at startup.") }
     let result = isocast.proto.started(first.manifest, notes, false)
+    emit(c, mut out, "project_created", isocast.proto.object([("project", isocast.proto.object([("id", isocast.proto.string(id)), ("folder", isocast.proto.string(first.manifest.folder))]))]))
     begin_show(mut c, id, ms)
+    remember_scene(mut c, isocast.proto.value(1u64), isocast.proto.value(0.0f64))
     c.sequence = number
     c.rec_state = .Starting
     if c.engine_state is .Idle { c.engine_state = .Starting }
@@ -83,6 +96,7 @@ priv fn split(mut c: Controller, mut out: Outcome, tick: i64, ms: u64) -> std.js
     let delta = mediatime.rescale(next.saturating_sub(tick), 1000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
     if delta < 0 || m.take_index == std.u64.MAX { fail wrong("split: invalid take boundary") }
     let plan = prepare(c.setup, m.session, m.folder, m.take_index + 1, next, ms.saturating_add(delta.to_u64()))?
+    initial_scenes(mut plan.manifest, c)
     let result = isocast.proto.started(plan.manifest, [], false)
     let .Some(s) = c.session.take() else { fail wrong("split: no recording") }
     s.next = .Some(plan.clone())
@@ -143,6 +157,7 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     if splitting && s.next.take() is .Some(plan) {
         c.session = .Some(Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
             deadline: s.deadline, manifest: plan.manifest.clone(), takes: s.takes, completed: s.completed })
+        remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64))
         started_event(c, mut out, "split")
         return
     }
@@ -151,6 +166,6 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
         out.effects.push(.Respond { waiter: w.token, client: w.client, json: isocast.proto.success(w.id, c.last) })
     }
     c.pending_stop_waiters = []
-    emit(c, mut out, "stopped", isocast.proto.object([("report", c.last.clone()), ("session", isocast.proto.string(report.session)), ("error", .Null)]))
+    emit(c, mut out, "stopped", isocast.proto.object([("report", c.last.clone()), ("project", isocast.proto.string(report.session)), ("folder", isocast.proto.string(s.manifest.folder)), ("session", isocast.proto.string(report.session)), ("error", .Null)]))
     if c.shutdown_requested { out.effects.push(.Exit) }
 }

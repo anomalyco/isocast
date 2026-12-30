@@ -451,8 +451,10 @@ try {
                     'mediaio\posix', 'ipc\unix', 'reactor\posix',
                     'frame\iosurface', 'compositor\metal', 'audiograph\coreaudio',
                     'codec\vt', 'codec\audiotoolbox', 'capture\sck', 'capture\avf',
-                    'display\calayer', 'typeset\coretext',
-                    'frame\dmabuf', 'codec\nvenc', 'codec\vaapi'
+                    'display\calayer', 'typeset\coretext', 'secrets\keychain',
+                    'frame\dmabuf', 'codec\nvenc', 'codec\vaapi',
+                    'compositor\vulkan', 'audiograph\pipewire', 'capture\v4l2',
+                    'capture\pipewire', 'secrets\secretservice', 'typeset\pango'
                 )) {
                     $drop = Join-Path $pkgStage $rel
                     if (Test-Path -LiteralPath $drop) {
@@ -460,8 +462,15 @@ try {
                     }
                 }
                 $db = Join-Path $dbRoot 'pkg'
+                $prevCso = $env:BLOOD_COMPOSITOR_CSO
+                $shaderScript = Join-Path $pkgStage 'compositor\d3d11\build-shaders.ps1'
                 Push-Location -LiteralPath $pkgStage
                 try {
+                    if (Test-Path -LiteralPath $shaderScript) {
+                        $csoDir = Join-Path $scratch 'd3d11-cso'
+                        & $shaderScript -OutDir $csoDir
+                        $env:BLOOD_COMPOSITOR_CSO = $csoDir
+                    }
                     Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'pkg load'
                     Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'pkg check'
                     if ($Check) {
@@ -471,6 +480,11 @@ try {
                         Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'pkg test'
                     }
                 } finally {
+                    if ($null -eq $prevCso) {
+                        Remove-Item -LiteralPath 'Env:BLOOD_COMPOSITOR_CSO' -ErrorAction SilentlyContinue
+                    } else {
+                        $env:BLOOD_COMPOSITOR_CSO = $prevCso
+                    }
                     Pop-Location
                 }
                 $ran.Add('pkg')

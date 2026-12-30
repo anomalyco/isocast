@@ -1,0 +1,246 @@
+/// Linux VA-API community hardware check. No display server required.
+namespace vaapi_smoke
+
+priv const HELP: str = "Usage: vaapi-smoke [--frames N] [--out DIR] [--keep] [--4k] [--json] [--require-hw]\nEncode 120 frames of 1080p60 H.264 and HEVC where supported. --4k adds 60 Main10 frames.\n--out defaults to TMPDIR or /tmp. Files are removed unless --keep is set.\nSet BLOOD_VAAPI_DEVICE to select a render node. --require-hw fails if unavailable.\n--version  Show version\n--help     Show this help\n"
+
+priv struct Options {
+    frames: u32 = 120, out: str, keep: bool = false, json: bool = false,
+    require_hw: bool = false, uhd: bool = false,
+}
+
+@derive(std.Json)
+priv struct ResultRow {
+    profile: str, width: u32, height: u32, frames: u32, wall_ms: u64, fps: u64,
+    encoded_bytes: u64, keyframes: u32, path: str, kept: bool,
+}
+
+@derive(std.Json)
+priv struct Report {
+    status: str, message: str, render_node: str, profiles: Vec<str> = [], results: Vec<ResultRow> = [],
+}
+
+@derive(std.Show, Copy)
+priv enum Failure { Options, Open, Bank, Submit, Drain, Packet, Mux, File, Verify }
+
+priv fn options(args: [str], move dir: str) -> Options fails { Failure } {
+    let o = Options { out: dir }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--json" => o.json = true,
+            "--4k" => o.uhd = true,
+            "--require-hw" => o.require_hw = true,
+            "--keep" => o.keep = true,
+            "--out" | "--frames" => {
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail .Options }
+                if arg == "--out" { o.out = args[i].clone() }
+                else {
+                    o.frames = std.num.parse_u32(args[i]) ?? fail .Options
+                    if o.frames == 0 || o.frames > 36000 { fail .Options }
+                }
+                i += 1
+            },
+            _ => fail .Options,
+        }
+    }
+    o
+}
+
+priv fn apply(mut file: mediaio.File, mut ops: Vec<mp4.IoOp>, mut pending: Vec<Vec<u8>>)
+    needs { mediaio.Storage } fails { Failure } {
+    for op in ops {
+        match op {
+            .WriteAt(at, bytes) => mediaio.Storage.write_at(mut file, at, bytes) ?? fail .File,
+            .WritePayloadRef(at, id, n) => {
+                if id >= pending.len() || n.to_u64() != pending[id].len() { fail .Mux }
+                mediaio.Storage.write_at(mut file, at, pending[id]) ?? fail .File
+            },
+            .Barrier => mediaio.Storage.sync(mut file, .Barrier) ?? fail .File,
+            .FullSync => mediaio.Storage.sync(mut file, .Full) ?? fail .File,
+        }
+    }
+    ops.clear()
+    pending.clear()
+}
+
+// Moving luma bars. P010 stores the same legal-range samples in the high byte.
+priv fn pattern(mut y: Vec<u8>, stride: u32, step: u32, index: u32) {
+    let pitch = stride.to_u64()
+    let line = Vec.filled(pitch, 0u8)
+    for x in 0..(pitch / step.to_u64()) {
+        let v = (16 + ((x + index.to_u64() * 13) / 96 % 8) * 31).to_u8()
+        line[(x + 1) * step.to_u64() - 1] = v
+    }
+    for row in 0..(y.len() / pitch) {
+        y.copy_from_slice(row * pitch, line, 0, pitch)
+    }
+}
+
+priv fn open(mut c: codec.VideoConfig) -> codec.VideoSession needs { codec.VideoEncoder } fails { Failure } {
+    for profile in [100u32, 77, 66] {
+        if c.codec == .Hevc && profile != 100 { break }
+        c.profile = if c.codec == .Hevc { 0 } else { profile }
+        for mode in [codec.RateControl.Cbr { kbps: 8000 }, codec.RateControl.Cqp { qp_i: 22, qp_p: 24, qp_b: 26 },
+                     codec.RateControl.Vbr { target_kbps: 8000, max_kbps: 16000 }] {
+            c.control = mode
+            match try codec.VideoEncoder.open(c) {
+                .Ok(s) => return move s,
+                .Err(_) => {},
+            }
+        }
+    }
+    fail .Open
+}
+
+priv fn run(o: Options, pass: u32) -> ResultRow
+    needs { std.sys.Fs, mediaio.Storage, codec.VideoEncoder, codec.vaapi.Sys, codec.vaapi.Scope,
+            frame.dmabuf.Registry } fails { Failure } {
+    let ten = pass == 2
+    let w = if ten { 3840u32 } else { 1920u32 }
+    let h = if ten { 2160u32 } else { 1080u32 }
+    let frames = if ten { 60u32 } else { o.frames }
+    let c = codec.VideoConfig.h264(w, h, mediatime.Rate.new(60, 1) ?? fail .Open)
+    if pass != 0 { c.codec = .Hevc }
+    if ten { c.format = .P010 }
+    let bank = 5300u16
+    frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 6, w, h, c.format, c.color)) ?? fail .Bank
+    defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
+    let session = open(mut c)?
+    defer codec.VideoEncoder.close(move session)
+    let profile = if ten { "HEVC Main10" } else if pass == 1 { "HEVC Main" }
+        else { match c.profile { 100 => "H.264 High", 77 => "H.264 Main", _ => "H.264 Constrained Baseline" } }
+    std.sys.Fs.make_dir_all(o.out) ?? fail .File
+    let path = std.path.join(o.out, "vaapi-$pass-${std.perf.now_ns()}.mp4")
+    let file = mediaio.Storage.open(path, .{ mode: .CreateNew }) ?? fail .File
+    defer { if !o.keep { std.sys.Fs.remove(path) ?? () } }
+    defer { mediaio.Storage.close(move file) ?? () }
+    let stride = if ten { w * 2 } else { w }
+    let y = Vec.filled(stride.to_u64() * h.to_u64(), 0u8)
+    let uv = Vec.filled(y.len() / 2, 128u8)
+    if ten { for i in 0..(uv.len() / 2) { uv[2 * i] = 0 } }
+    let ops: Vec<mp4.IoOp> = []
+    let pending: Vec<Vec<u8>> = []
+    let movies: Vec<mp4.Movie> = []
+    let count = 0u32
+    let keys = 0u32
+    let released = 0u32
+    let total = 0u64
+    let start = std.perf.now_ns()
+    for i in 0u32..frames {
+        let token = frame.Token.new(bank, (i % 6).to_u16(), i + 1)
+        frame.dmabuf.Registry.activate(token) ?? fail .Bank
+        pattern(mut y, stride, if ten { 2 } else { 1 }, i)
+        frame.dmabuf.Registry.write_plane(token, 0, y, stride) ?? fail .Bank
+        frame.dmabuf.Registry.write_plane(token, 1, uv, stride) ?? fail .Bank
+        let surface = frame.SurfaceDesc { width: w, height: h, format: c.format, color: c.color,
+            token, pts: i.to_i64() * 2352000, duration: 2352000, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        codec.VideoEncoder.submit(mut session, surface,
+            codec.SubmitOptions { force_keyframe: i == 60, track: 1 }) ?? fail .Submit
+        if i + 1 == frames { codec.VideoEncoder.flush(mut session) ?? fail .Drain }
+        while (codec.VideoEncoder.poll(mut session) ?? fail .Drain) is .Some(p) {
+            defer codec.VideoEncoder.release_packet(p.token)
+            let data = Vec.filled(p.len, 0u8)
+            if p.len == 0 || codec.vaapi.read_packet(p.token, mut data) != p.len { fail .Packet }
+            if p.kind == .Config {
+                if !movies.is_empty() { fail .Mux }
+                let entry = mp4.video_entry(if pass == 0 { .H264 } else { .Hevc },
+                    w.to_u16(), h.to_u16(), data, mp4.Options.default()) ?? fail .Mux
+                let track = mp4.Track { video: true, timescale: 60, entry, skip: 0, fragment_shift: 0 }
+                movies.push(mp4.begin(.Isw2, .Mp4, 0, [move track], mut ops) ?? fail .Mux)
+            } else {
+                if movies.is_empty() || p.dts != count.to_i64() * 2352000 || p.pts != p.dts { fail .Packet }
+                if (count == 0 || count == 60) && p.kind != .Key { fail .Verify }
+                if p.kind == .Key { keys += 1 }
+                let sample = mp4.SampleMeta { track_id: 1, payload_id: pending.len(), len: p.len.to_u32(),
+                    dts: count.to_u64(), duration: 1, sync: p.kind == .Key, cto: 0, epoch: 1 }
+                pending.push(move data)
+                let _ = movies[0].push_sample(sample, mut ops) ?? fail .Mux
+                total += p.len
+                count += 1
+            }
+            if !ops.is_empty() { apply(mut file, mut ops, mut pending)? }
+        }
+        while codec.vaapi.released_surface(session) is .Some(t) {
+            frame.dmabuf.Registry.deactivate(t) ?? fail .Bank
+            released += 1
+        }
+    }
+    if count != frames || released != frames || movies.is_empty() { fail .Drain }
+    movies[0].finalize(mut ops) ?? fail .Mux
+    apply(mut file, mut ops, mut pending)?
+    let ns = std.num.max(1u64, std.perf.now_ns() - start)
+    let header = [0u8; 36]
+    if (mediaio.Storage.read_at(file, 0, mut header) ?? fail .File) != 36 ||
+        header[4..12] != b"ftypmp42" || header[32..36] != b"isw2" { fail .Verify }
+    ResultRow { profile, width: w, height: h, frames, wall_ms: (ns + 500000) / 1000000,
+        fps: frames.to_u64() * 1000000000 / ns, encoded_bytes: total, keyframes: keys, path: path.clone(), kept: o.keep }
+}
+
+priv fn nodes() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_VAAPI_DEVICE") is .Some(path) { return path }
+    let paths = ""
+    for n in 128..136 {
+        let path = "/dev/dri/renderD$n"
+        if std.sys.Fs.exists(path) ?? false { paths = if paths.is_empty() { path } else { "$paths, $path" } }
+    }
+    if paths.is_empty() { "none" } else { paths }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("--version") {
+        std.sys.Stdio.write_out(if args.contains("--help") { HELP } else { "vaapi-smoke 1.0\n" }) ?? return 1
+        return 0
+    }
+    let o = options(args, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp") catch {
+        _ => { std.sys.Stdio.eprintln("Invalid options. Use --help; --frames accepts 1..36000."); return 2 },
+    }
+    let report = Report { status: "unavailable", render_node: nodes(),
+        message: "No VA-API encoder. Check the driver and render-node permissions." }
+    provide { codec.vaapi.Sys, codec.vaapi.Live, frame.dmabuf.Sys, frame.dmabuf.Live,
+              mediaio.posix.Sys, mediaio.posix.Live } {
+        let caps = codec.VideoEncoder.capabilities() ?? return 1
+        if caps.video.contains(.H264) { report.profiles.push("H.264") }
+        if caps.video.contains(.Hevc) { report.profiles.push("HEVC Main") }
+        if caps.ten_bit { report.profiles.push("HEVC Main10") }
+        if !report.profiles.is_empty() {
+            report.status = "ok"
+            report.message = "MP4 header and keyframes verified"
+            for pass in 0u32..3 {
+                if (pass == 0 && !caps.video.contains(.H264)) || (pass == 1 && !caps.video.contains(.Hevc)) ||
+                    (pass == 2 && (!o.uhd || !caps.ten_bit)) { continue }
+                match try run(o, pass) {
+                    .Ok(row) => report.results.push(move row),
+                    .Err(e) => { report.status = "error"; report.message = "Pass $pass failed: $e"; break },
+                }
+            }
+        }
+    }
+    if o.json { std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1 }
+    else {
+        std.sys.Stdio.write_out("${report.status}: ${report.message}\nRender nodes: ${report.render_node}\n") ?? return 1
+        for profile in report.profiles { std.sys.Stdio.write_out("  $profile\n") ?? return 1 }
+        for r in report.results {
+            let state = if r.kept { "kept" } else { "removed" }
+            std.sys.Stdio.write_out("${r.profile} ${r.width}x${r.height}: ${r.frames} frames, ${r.wall_ms} ms, ${r.fps} fps, ${r.encoded_bytes} bytes, ${r.keyframes} keyframes\n${r.path} ($state)\n") ?? return 1
+        }
+    }
+    if report.status == "error" || (report.status == "unavailable" && o.require_hw) { 1 } else { 0 }
+}
+
+test "bounded counts and moving NV12 and P010 luma" {
+    assert options([], "/tmp")?.frames == 120
+    assert (try options(["--frames", "0"], "/tmp")).is_err()
+    assert (try options(["--frames"], "/tmp")).is_err()
+    let y = Vec.filled(384, 0u8)
+    pattern(mut y, 192, 1, 0)
+    assert y[0] == 16 && y[96] == 47 && y[192] == 16
+    pattern(mut y, 192, 1, 8)
+    assert y[0] == 47
+    let ten = Vec.filled(768, 0u8)
+    pattern(mut ten, 384, 2, 0)
+    assert ten[0] == 0 && ten[1] == 16 && ten[193] == 47 && ten[385] == 16
+}

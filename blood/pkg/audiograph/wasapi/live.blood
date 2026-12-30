@@ -1,0 +1,194 @@
+/// Shared-mode audio. Only open starts a stream; discovery does not start IO.
+/// Provide { Sys, Live } on a host authorized for audio capture and scheduling.
+/// A native worker owns each client. Only Q128 planar blocks cross the ring.
+namespace audiograph.wasapi
+
+@repr(C)
+priv struct Row {
+    channels: u32, rate: u32, input: u32, preferred: u32, uid: [u8; 512], name: [u8; 1024],
+}
+
+pub shareable extern service Sys {
+    priv fn list(mut rows: [Row]) -> i32 = "blood_wasapi_list"
+    priv fn open(uid: [u8], first: u32, stereo: bool, mode: u32, pid: u32, mut handle: u64) -> i32 = "blood_wasapi_open"
+    priv fn close(handle: u64) = "blood_wasapi_close"
+    priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_wasapi_read"
+    priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_wasapi_write"
+    priv fn stats(handle: u64, mut xruns: u64, mut frames: u64, mut rate: u32) -> i32 = "blood_wasapi_stats"
+    priv fn realtime(period: u32, computation: u32, constraint: u32) -> bool = "blood_wasapi_realtime"
+    priv fn revert() = "blood_wasapi_revert"
+    priv fn now() -> u64 = "blood_wasapi_now"
+    priv fn wait(deadline: u64) -> bool = "blood_wasapi_wait"
+    priv fn exercise() -> u32 = "blood_wasapi_ring_test"
+    priv fn pid() -> u32 = "blood_wasapi_pid"
+}
+
+pub service Scope { priv fn issuer() -> audiograph.Stream.Issuer }
+pub layer Sessions: Scope {
+    let origin: audiograph.Stream.Issuer = audiograph.Stream.Issuer.next()
+    fn issuer() -> audiograph.Stream.Issuer { origin }
+}
+pub layer Live = { Sessions, Io }
+
+priv fn string(data: [u8]) -> str {
+    let n = 0u64
+    while n < data.len() && data[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(data[0..n])
+}
+
+priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    let rows: Vec<Row> = []
+    for _ in 0u64..4 {
+        let rc = Sys.list(mut rows)
+        if rc < 0 { fail .Device }
+        if rc > 65536 { fail .Capacity }
+        let count = rc.to_u64()
+        if count <= rows.len() {
+            let result = Vec.with_capacity<audiograph.Device>(count)
+            for i in 0..count {
+                let d = rows[i]
+                result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
+                    channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
+                    transport: 0, is_bluetooth_hfp: false })
+            }
+            return result
+        }
+        rows = Vec.filled(count, Row { channels: 0, rate: 0, input: 0, preferred: 0, uid: [0; 512], name: [0; 1024] })
+    }
+    fail .Device
+}
+
+priv fn check(rc: i32) fails { audiograph.Error } {
+    match rc {
+        -1 => fail .Stale, -2 => fail .Device, -3 => fail .Disabled,
+        -4 => fail .InvalidConfig, -5 => fail .Capacity, 0 | 1 => {}, _ => fail .Device,
+    }
+}
+
+priv fn open(config: audiograph.Open, mode: u32, pid: u32)
+    -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
+    let id = 0u64
+    check(Sys.open(config.uid, config.first_channel, config.stereo, mode, pid, mut id))?
+    audiograph.Stream.mint(Scope.issuer(), id, mode != 0)
+}
+
+/// Capture one render endpoint. Empty uid selects the default at open.
+pub fn open_loopback(config: audiograph.Open) -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
+    open(config, 2, 0)?
+}
+
+/// Capture a process tree, or all audio except that tree. Does not require a
+/// physical render endpoint. Disabled means virtual activation is unavailable.
+pub fn open_process_loopback(pid: u32, exclude: bool)
+    -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
+    open(audiograph.Open.default(), if exclude { 4 } else { 3 }, pid)?
+}
+
+pub layer Io: audiograph.AudioIo needs { Sys, Scope } {
+    fn list_devices() -> Vec<audiograph.Device> fails { audiograph.Error } { devices()? }
+    fn open_input(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } { open(config, 1, 0)? }
+    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } { open(config, 0, 0)? }
+    fn read_block(mut s: audiograph.Stream) -> audiograph.TimedBlock fails { audiograph.Error } {
+        let .Some(id) = s.parts(Scope.issuer()) else { fail .Stale }
+        let audio = audiograph.Block.silence()
+        let pts = 0i64
+        let rc = Sys.read(id, mut audio.samples, mut pts)
+        check(rc)?
+        if rc == 0 { fail .WouldBlock }
+        audiograph.TimedBlock { pts, audio }
+    }
+    fn write_block(mut s: audiograph.Stream, b: audiograph.Block) fails { audiograph.Error } {
+        let .Some(id) = s.parts(Scope.issuer()) else { fail .Stale }
+        let rc = Sys.write(id, b.samples)
+        check(rc)?
+        if rc == 0 { fail .WouldBlock }
+    }
+    fn stats(s: audiograph.Stream) -> audiograph.Stats fails { audiograph.Error } {
+        let .Some(id) = s.parts(Scope.issuer()) else { fail .Stale }
+        let xruns = 0u64
+        let frames = 0u64
+        let sample_rate = 0u32
+        check(Sys.stats(id, mut xruns, mut frames, mut sample_rate))?
+        audiograph.Stats { xruns, frames, sample_rate, is_bluetooth_hfp: false }
+    }
+    fn close(move s: audiograph.Stream) {
+        match s.into_parts(Scope.issuer()) {
+            .Ok(id) => Sys.close(id),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+/// Call and revert on the same owned thread. MMCSS is a best-effort boost.
+pub fn set_realtime_thread(period_ns: u32, computation_ns: u32, constraint_ns: u32) -> bool needs { Sys } {
+    Sys.realtime(period_ns, computation_ns, constraint_ns)
+}
+pub fn revert_realtime_thread() needs { Sys } { Sys.revert() }
+pub fn now_ticks() -> u64 needs { Sys } { Sys.now() }
+pub fn wait_until(deadline_ticks: u64) -> bool needs { Sys } { Sys.wait(deadline_ticks) }
+
+test "device discovery, stale issuer, silent endpoint opt-in" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        let rows = audiograph.AudioIo.list_devices()?
+        let s = audiograph.Stream.mint(audiograph.Stream.Issuer.next(), 1, true)
+        let result = try audiograph.AudioIo.read_block(mut s)
+        audiograph.AudioIo.close(move s)
+        assert result is .Err(.Stale)
+        let strict = (std.sys.Env.var("BLOOD_REQUIRE_WASAPI") ?? "") == "1"
+        if strict { assert !rows.is_empty() }
+        for d in rows {
+            assert d.uid.len() > 0 && d.name.len() > 0 && d.channels > 0 && d.sample_rate > 0
+            if strict && d.is_default {
+                let cfg = audiograph.Open { uid: d.uid.clone(), first_channel: 0, stereo: d.channels > 1 }
+                if d.input {
+                    let input = audiograph.AudioIo.open_input(cfg)?
+                    defer audiograph.AudioIo.close(move input)
+                    assert audiograph.AudioIo.stats(input)?.sample_rate == d.sample_rate
+                } else {
+                    let output = audiograph.AudioIo.open_output(cfg)?
+                    defer audiograph.AudioIo.close(move output)
+                    let loopback = open_loopback(cfg)?
+                    defer audiograph.AudioIo.close(move loopback)
+                    audiograph.AudioIo.write_block(mut output, audiograph.Block.silence())?
+                    assert audiograph.AudioIo.stats(loopback)?.sample_rate == d.sample_rate
+                }
+            }
+        }
+    }
+}
+
+test "process loopback with no physical endpoint and no playback" {
+    provide { Sys, Live } {
+        match try open_process_loopback(0, false) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+        match try open_process_loopback(Sys.pid(), false) {
+            .Err(e) => assert e == .Device || e == .Disabled,
+            .Ok(stream) => {
+                defer audiograph.AudioIo.close(move stream)
+                assert audiograph.AudioIo.stats(stream)?.sample_rate == 48000
+                assert wait_until(now_ticks() + mediatime.TICKS_PER_SEC/20)
+                match try audiograph.AudioIo.read_block(mut stream) {
+                    .Ok(b) => assert b.pts > 0 && b.pts.to_u64() <= now_ticks(),
+                    .Err(e) => assert e == .WouldBlock,
+                }
+            },
+        }
+    }
+}
+
+test "foreign thread Q128 ring, silent fragments, overflow and render underrun" {
+    provide { Sys } { assert Sys.exercise() == 10000 }
+}
+
+test "best effort scheduling and absolute media deadline" {
+    provide { Sys } {
+        assert !set_realtime_thread(1, 2, 1)
+        let _ = set_realtime_thread(2666667, 1333333, 2666667)
+        defer revert_realtime_thread()
+        let start = now_ticks()
+        let end = start + mediatime.TICKS_PER_SEC/1000
+        assert start > 0 && wait_until(end) && now_ticks() >= end
+    }
+}

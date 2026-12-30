@@ -1,0 +1,233 @@
+namespace isocastd
+
+priv struct Reader { client: u64, id: std.json.Value, query: chat.Query, until: u64 }
+
+priv struct Room {
+    hub: chat.Hub = chat.Hub.new(10000), irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
+    site: str = "twitch", channel: str = "", source: str = "", width: u32 = 0, height: u32 = 0, size: u32 = 22,
+    state: str = "idle", retry: u64 = 0, started: u64 = 0, activity: u64 = 0,
+    joined: bool = false, changed: bool = false, last_emit: u64 = 0, shown: u64 = 0,
+    waiters: Vec<Reader> = [], next: u64 = 0, notice: str = "",
+}
+
+priv fn room_config(mut s: Server) needs { Native } {
+    let channels = isocast.proto.items(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "chat"), "channels"))
+    let value = if channels.is_empty() { std.json.Value.Null } else { channels[0].clone() }
+    let source = ""
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "chat" {
+            value = row.clone()
+            source = isocast.proto.text(row, "id", "")
+            break
+        }
+    }
+    let channel = isocast.proto.text(value, "channel", "").ascii_lower_str()
+    let site = isocast.proto.text(value, "site", "twitch")
+    if s.room.channel == channel && s.room.site == site && s.room.source == source { return }
+    if !s.room.source.is_empty() && s.ctl.session.is_some() { return }
+    Native.chat_stop()
+    Native.chat_paint([], 0, 0)
+    s.room = Room { site, channel, source, width: isocast.proto.dimension(value, "width", 400),
+        height: isocast.proto.dimension(value, "height", 400), size: isocast.proto.dimension(value, "text_size", 22), changed: true }
+}
+
+priv fn sites(room: Room) -> std.json.Value {
+    if room.channel.is_empty() { return isocast.proto.array([]) }
+    isocast.proto.array([isocast.proto.object([("site", isocast.proto.string(room.site)), ("channel", isocast.proto.string(room.channel)),
+        ("state", isocast.proto.string(room.state))])])
+}
+
+priv fn source_state(room: Room) -> std.json.Value {
+    let state = if room.state == "failed" { "failed" } else if room.joined { "running" } else { "opening" }
+    isocast.proto.object([("source", isocast.proto.string(room.source)), ("state", isocast.proto.string(state)),
+        ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(room.notice)),
+        ("detail", isocast.proto.string(if state == "opening" { "Waiting for Twitch to confirm the channel" } else { "" })),
+        ("error", isocast.proto.string(if state == "failed" { "Channel ${room.channel} did not join" } else { "" }))])
+}
+
+priv fn room_status(s: Server, value: std.json.Value) -> std.json.Value {
+    if s.room.channel.is_empty() { return value.clone() }
+    let (entries, bytes) = s.room.hub.usage()
+    let status = isocast.proto.object([("sites", sites(s.room)), ("entries", isocast.proto.value(entries)),
+        ("bytes", isocast.proto.value(bytes)), ("waiting", isocast.proto.value(s.room.waiters.len()))])
+    let patch = isocast.proto.object([("chat", status)])
+    if !s.room.source.is_empty() {
+        let engine = isocast.proto.object([("sources", isocast.proto.array([source_state(s.room)]))])
+        patch = isocast.proto.merge_patch(patch, isocast.proto.object([("engine", engine)]))
+    }
+    isocast.proto.merge_patch(value, patch)
+}
+
+priv fn page_json(room: Room, query: chat.Query) -> std.json.Value {
+    let page = room.hub.read(query)
+    let rows: Vec<std.json.Value> = []
+    for e in page.entries {
+        let row = std.json.Value.parse(chat.to_json(e)) ?? .Null
+        if e is .Chat(m) {
+            let name = isocast.proto.object([("name", isocast.proto.string(m.author.display_name))])
+            row = isocast.proto.merge_patch(row, isocast.proto.object([("author", name)]))
+        }
+        rows.push(row)
+    }
+    isocast.proto.object([("entries", isocast.proto.array(rows)), ("note", isocast.proto.string(page.note)),
+        ("next", isocast.proto.value(page.last_seq)), ("missed", isocast.proto.value(page.missed != 0)),
+        ("sites", sites(room)), ("has_more", isocast.proto.value(page.has_more))])
+}
+
+priv fn read_chat(mut room: Room, req: isocast.proto.Request) -> std.json.Value needs { Native } fails { isocast.proto.RpcError } {
+    let p = req.params
+    let wait = isocast.proto.get(p, "wait_seconds").as_f64() ?? 0.0
+    if wait < 0.0 || wait > 30.0 { fail isocast.proto.invalid("wait_seconds: expected 0..30") }
+    let query = chat.Query { include_events: isocast.proto.flag(p, "include_events", true),
+        include_parts: isocast.proto.flag(p, "include_parts", false), after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
+    if query.limit == 0 || query.limit > 1000 { fail isocast.proto.invalid("limit: expected 1..1000") }
+    for site in isocast.proto.strings(isocast.proto.get(p, "sites")) {
+        query.sites.push(match site {
+            "twitch" => chat.Site.Twitch, "youtube" => chat.Site.YouTube, "kick" => chat.Site.Kick,
+            _ => fail isocast.proto.invalid("sites: expected twitch, youtube or kick"),
+        })
+    }
+    room.activity = Native.wall()
+    if query.after == room.next && wait > 0.0 && !req.notification {
+        if room.waiters.len() >= 32 { fail isocast.proto.invalid("chat_read: 32 readers already waiting") }
+        room.waiters.push(Reader { client: req.client_id, id: req.id.clone(), query, until: room.activity+(wait*1000.0).to_u64() })
+        return .Null
+    }
+    page_json(room, query)
+}
+
+priv fn chat_lines(mut doc: typeset.Document, room: Room, x: u32, y: u32) {
+    if x >= doc.width || y >= doc.height { return }
+    let height = std.num.min(room.height, doc.height-y)
+    let width = std.num.min(room.width, doc.width-x)
+    let size = std.num.clamp(room.size, 8u32, 128u32)
+    let line = size+6
+    let page = room.hub.read(chat.Query { after: room.next.saturating_sub(100), include_events: false })
+    let start = page.entries.len().saturating_sub((height/line).to_u64())
+    for i in start..page.entries.len() {
+        let .Chat(m) = page.entries[i] else { continue }
+        let color = ((m.author.color_rgb ?? 0xffffff) << 8) | 255
+        let name = if m.author.display_name.is_empty() { m.author.login.clone() } else { m.author.display_name.clone() }
+        doc.boxes.push(typeset.Paragraph { x, y: y+(i-start).to_u32()*line, width, height: line, max_lines: 1,
+            spans: [typeset.Span { text: "$name: ", color, weight: 700, size }, typeset.Span { text: m.text.clone(), size }] })
+    }
+}
+
+priv fn paint_chat(room: Room) needs { Native, typeset.Typeset } {
+    if room.width.to_u64()*room.height.to_u64() > 4194304 { return }
+    let doc = typeset.Document { width: room.width, height: room.height, boxes: [] }
+    chat_lines(mut doc, room, 0, 0)
+    if doc.boxes.is_empty() { Native.chat_paint([], 0, 0); return }
+    let image = typeset.Typeset.rasterize(doc) ?? return
+    Native.chat_paint(image.pixels, image.width, image.height)
+}
+
+priv fn insert_chat(mut room: Room, event: chat.Event) {
+    if room.hub.push(event) is .Some(seq) { room.next = seq }
+}
+
+priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Native } {
+    if room.site == "youtube" {
+        let page = chat.youtube.parse_live_chat_response(data, room.channel, now) ?? return
+        for event in page.events { insert_chat(mut room, event) }
+    } else if room.site == "kick" {
+        match chat.kick.parse_frame(data, room.channel, now) {
+            .Event(event) => insert_chat(mut room, event),
+            .Ping => Native.chat_send(chat.kick.build_pong()),
+            _ => {},
+        }
+    } else {
+        room.irc.on_recv(data)
+        let text = std.text.from_utf8_slice(data) ?? ""
+        if text.contains(" ROOMSTATE #${room.channel}") && !text.contains(" PRIVMSG ") {
+            if room.joined { insert_chat(mut room, .Clear { seq: 0, site: .Twitch, channel: room.channel.clone(), user_id: .None, ts_ms: now }) }
+        } else {
+            while room.irc.poll_event() is .Some(entry) {
+                match entry {
+                    .Event(event) => insert_chat(mut room, event),
+                    .Reconnect => { Native.chat_stop() },
+                    _ => {},
+                }
+            }
+            let send = room.irc.take_tx()
+            if !send.is_empty() { Native.chat_send(send) }
+            return
+        }
+    }
+    room.state = "reading"
+    room.notice = ""
+    room.joined = true
+    room.changed = true
+}
+
+priv fn room_step(mut room: Room, cfg: Settings, now: u64) needs { Native } {
+    if room.channel.is_empty() || room.state == "failed" { return }
+    if room.source.is_empty() && (room.activity == 0 || now.saturating_sub(room.activity) >= 60000) {
+        if room.state != "idle" { Native.chat_stop(); room.state = "idle" }
+        return
+    }
+    if room.state == "idle" || room.state == "retrying" {
+        if now < room.retry { return }
+        let endpoint = match room.site { "youtube" => cfg.youtube.clone(), "kick" => cfg.kick.clone(), _ => cfg.twitch.clone() }
+        if endpoint.is_empty() || !Native.chat_begin(endpoint) {
+            room.state = "failed"
+            room.notice = "No local chat transport configured"
+            room.changed = true
+            return
+        }
+        room.started = now
+        room.state = "connecting"
+        if room.site == "twitch" {
+            room.irc.reset()
+            room.irc.login_anon(Native.pid()) ?? return
+            room.irc.join(room.channel) ?? return
+            Native.chat_send(room.irc.take_tx())
+        } else if room.site == "kick" { Native.chat_send(chat.kick.build_subscribe(std.num.parse_u64(room.channel) ?? 0)) }
+    }
+    let bytes = Vec.zeroed_u8(65536)
+    for _ in 0..128 {
+        let count = Native.chat_read(mut bytes)
+        if count < 0 {
+            room.state = "retrying"
+            room.notice = if room.site == "twitch" { "Twitch connection interrupted" } else { "Chat connection interrupted" }
+            room.changed = true
+            room.retry = now+400
+            break
+        }
+        if count == 0 { break }
+        chat_message(mut room, bytes[0..count.to_u64()], now)
+    }
+    if room.state == "connecting" && now.saturating_sub(room.started) >= 6000 {
+        room.state = "failed"
+        room.changed = true
+        room.notice = ""
+        Native.chat_stop()
+    }
+}
+
+priv fn pump_chat(mut s: Server) needs { Native, typeset.Typeset } {
+    if s.room.channel.is_empty() { return }
+    let now = Native.wall()
+    let prev = s.room.next
+    room_step(mut s.room, s.cfg, now)
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    if prev != s.room.next && !s.room.source.is_empty() { paint_chat(s.room) }
+    if s.room.changed && !s.room.source.is_empty() {
+        isocast.control.emit(s.ctl, mut out, "source_changed", isocast.proto.object([("status", source_state(s.room))]))
+        s.room.changed = false
+    }
+    if s.room.shown < s.room.next && now.saturating_sub(s.room.last_emit) >= 101 {
+        s.room.last_emit = now
+        s.room.shown = s.room.next
+        isocast.control.emit(s.ctl, mut out, "chat_changed", isocast.proto.object([("next", isocast.proto.value(s.room.next))]))
+    }
+    for ev in out.events { for client in ev.clients { queue(mut s, client, ev.json) } }
+    let i = 0u64
+    while i < s.room.waiters.len() {
+        let w = s.room.waiters[i]
+        if w.until > now && s.room.next == w.query.after { i += 1; continue }
+        let row = s.room.waiters.try_remove(i) ?? break
+        let reply = isocast.proto.success(row.id, page_json(s.room, row.query))
+        queue(mut s, row.client, reply)
+    }
+}

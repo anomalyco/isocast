@@ -84,6 +84,11 @@ typedef struct {
     NV_ENC_REGISTERED_PTR registered;
     NV_ENC_INPUT_PTR mapped;
     NV_ENC_OUTPUT_PTR bitstream;
+    NV_ENC_REGISTERED_PTR direct;
+    void *external;
+    CUdeviceptr external_ptr;
+    int external_fd;
+    uint64_t borrowed;
     int64_t dts;
 } Buffer;
 typedef struct {
@@ -258,6 +263,65 @@ static int start(Session *s) {
     return rc;
 }
 
+/* An opaque Vulkan allocation can stay registered across submissions. Keep
+ * our own descriptor for identity: a recycled token or fd number is not proof
+ * of shared storage. Hosts before F_DUPFD_QUERY use the existing copy path. */
+static bool same_file(int a, int b) {
+    return a == b || fcntl(a, 1027 /* F_DUPFD_QUERY */, b) == 1;
+}
+
+static bool contiguous(Driver *d, const BloodDmaSurface *v) {
+    const BloodDmaImport *im = &v->image;
+    const BloodDmaPlane *p = im->planes;
+    if (d->depth != 1 || !cu.import || !cu.map || !cu.release || !p[0].opaque_size ||
+        p[0].offset || p[0].stride != d->pitch || p[0].modifier) return false;
+    if (im->fourcc == BLOOD_DRM_AR24) return im->count == 1;
+    return im->count == 2 && !p[1].modifier && p[1].opaque_size == p[0].opaque_size &&
+           p[1].offset == d->pitch * im->height && p[1].stride == d->pitch &&
+           same_file(p[0].fd, p[1].fd);
+}
+
+static void drop_direct(Driver *d, Buffer *b) {
+    if (!b->direct) return;
+    api.nvEncUnregisterResource(d->encoder, b->direct);
+    cu.free(b->external_ptr);
+    cu.release(b->external);
+    close(b->external_fd);
+    b->direct = NULL;
+}
+
+static int register_direct(Driver *d, Buffer *b, const BloodDmaSurface *v) {
+    const BloodDmaPlane *p = &v->image.planes[0];
+    if (b->direct && same_file(b->external_fd, p->fd)) return 0;
+    drop_direct(d, b);
+    int fd = fcntl(p->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return FAULT;
+    External desc = { .type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                      .handle.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0), .size = p->opaque_size };
+    if (desc.handle.fd < 0) { close(fd); return FAULT; }
+    if (cu.import(&b->external, &desc)) { close(desc.handle.fd); close(fd); return DISABLED; }
+    Region region = { .size = desc.size };
+    if (cu.map(&b->external_ptr, b->external, &region)) {
+        cu.release(b->external);
+        close(fd);
+        return FAULT;
+    }
+    NV_ENC_REGISTER_RESOURCE reg = {
+        .version = NV_ENC_REGISTER_RESOURCE_VER, .resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+        .width = v->image.width, .height = v->image.height, .pitch = d->pitch,
+        .resourceToRegister = (void *)b->external_ptr, .bufferFormat = d->format, .bufferUsage = NV_ENC_INPUT_IMAGE
+    };
+    if (api.nvEncRegisterResource(d->encoder, &reg)) {
+        cu.free(b->external_ptr);
+        cu.release(b->external);
+        close(fd);
+        return FAULT;
+    }
+    b->direct = reg.registeredResource;
+    b->external_fd = fd;
+    return 0;
+}
+
 static void stop(Session *s) {
     Driver *d = s->driver;
     if (!d) return;
@@ -266,6 +330,8 @@ static void stop(Session *s) {
         for (unsigned i = 0; i < d->depth; ++i) {
             Buffer *b = &d->buffers[i];
             if (b->mapped) api.nvEncUnmapInputResource(d->encoder, b->mapped);
+            if (current) drop_direct(d, b);
+            else if (b->direct) close(b->external_fd);
             if (b->registered) api.nvEncUnregisterResource(d->encoder, b->registered);
             if (b->bitstream) api.nvEncDestroyBitstreamBuffer(d->encoder, b->bitstream);
             if (current && b->device) cu.free(b->device);
@@ -351,6 +417,7 @@ static int collect(Session *s) {
     status = api.nvEncUnmapInputResource(d->encoder, b->mapped);
     if (status) return failed(s, status);
     b->mapped = NULL;
+    if (b->borrowed) { complete(s, b->borrowed); b->borrowed = 0; }
     ++d->head;
     --s->pending;
     return rc ? failed(s, NV_ENC_ERR_GENERIC) : 0;
@@ -364,9 +431,12 @@ static int submit(Session *s, const BloodDmaSurface *v, Input in) {
     if (__builtin_mul_overflow(in.out.duration, s->c.bframes, &delay) ||
         __builtin_sub_overflow(in.out.pts, delay, &b->dts)) return OVERFLOW;
     if (cu.push(d->ctx)) return failed(s, NV_ENC_ERR_INVALID_DEVICE);
-    int rc = upload(d, b, v);
+    bool direct = contiguous(d, v);
+    if (direct && register_direct(d, b, v)) direct = false;
+    int rc = direct ? 0 : upload(d, b, v);
     if (rc) { pop(); return rc; }
-    NV_ENC_MAP_INPUT_RESOURCE map = { .version = NV_ENC_MAP_INPUT_RESOURCE_VER, .registeredResource = b->registered };
+    NV_ENC_MAP_INPUT_RESOURCE map = { .version = NV_ENC_MAP_INPUT_RESOURCE_VER,
+        .registeredResource = direct ? b->direct : b->registered };
     NVENCSTATUS status = api.nvEncMapInputResource(d->encoder, &map);
     if (status) { pop(); return failed(s, status); }
     b->mapped = map.mappedResource;
@@ -388,9 +458,10 @@ static int submit(Session *s, const BloodDmaSurface *v, Input in) {
         if (!d->reorder[i].serial) { d->reorder[i] = in; break; }
     }
     ++s->pending;
-    complete(s, in.surface);
-    /* Once accepted, return its completion even if output collection fails;
-     * poll/flush then report the latched fault without resubmitting input. */
+    /* Direct inputs stay borrowed until the driver unmaps the encoded
+     * picture. An uploaded surface is already reusable at this point. */
+    if (direct) b->borrowed = in.surface;
+    else complete(s, in.surface);
     if (status == NV_ENC_SUCCESS) {
         /* A reference unlocks the entire preceding B group in synchronous mode. */
         while (s->pending && !s->failed) (void)collect(s);

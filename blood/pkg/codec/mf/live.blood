@@ -1,0 +1,412 @@
+/// Media Foundation AAC-LC and low-delay video. Provide { Sys, Live }.
+/// Reserve packet bank 0x4d46 and PCM bank 0x4d50. Packet leases survive
+/// close. Keep submitted surfaces immutable until released_surface returns
+/// them. Poll and release before retrying Backpressure, including on flush.
+namespace codec.mf
+
+@repr(C)
+@derive(Copy)
+priv struct Settings {
+    codec: u32 = 0, rate: u32 = 0, channels: u32 = 0, width: u32 = 0, height: u32 = 0,
+    num: u32 = 0, den: u32 = 0, profile: u32 = 0, level: u32 = 0, keyint: u32 = 0,
+    mode: u32 = 0, kbps: u32, peak: u32 = 0, quality: u32 = 0, speed: u32 = 0, low_latency: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, dts: i64 = 0, duration: i64 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0, codec: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    priv fn probe() -> u32 = "blood_mf_probe"
+    priv fn open(settings: Settings, mut id: u64) -> i32 = "blood_mf_open"
+    priv fn acquire() -> u64 = "blood_mf_acquire"
+    priv fn write(bits: u64, data: [f32], n: u32, ch: u32) -> i32 = "blood_mf_write"
+    priv fn cancel(bits: u64) = "blood_mf_cancel"
+    priv fn audio(id: u64, bits: u64, data: [f32], n: u32, ch: u32, rate: u32,
+                  pts: i64, epoch: u64, track: u32) -> i32 = "blood_mf_audio"
+    priv fn video(id: u64, bits: u64, pts: i64, duration: i64, epoch: u64, track: u32, force: bool) -> i32 = "blood_mf_video"
+    priv fn completed(id: u64) -> u64 = "blood_mf_completed"
+    priv fn poll(id: u64, mut out: Output) -> i32 = "blood_mf_poll"
+    priv fn control(id: u64, op: u32, value: u32) -> i32 = "blood_mf_control"
+    priv fn info(id: u64, mut data: [u8]) -> u32 = "blood_mf_info"
+    priv fn read(bits: u64, mut dst: [u8]) -> u64 = "blood_mf_read"
+    priv fn replace(bits: u64, src: [u8]) -> bool = "blood_mf_replace"
+    priv fn release(bits: u64) = "blood_mf_release"
+    priv fn close(id: u64) = "blood_mf_close"
+}
+
+pub service Scope {
+    priv fn audio() -> codec.AudioSession.Issuer
+    priv fn video() -> codec.VideoSession.Issuer
+}
+
+pub layer Sessions: Scope {
+    let a: codec.AudioSession.Issuer = codec.AudioSession.Issuer.next()
+    let v: codec.VideoSession.Issuer = codec.VideoSession.Issuer.next()
+    fn audio() -> codec.AudioSession.Issuer { a }
+    fn video() -> codec.VideoSession.Issuer { v }
+}
+
+pub layer Live = { Sessions, Audio, Video }
+
+priv fn check(rc: i32) fails { codec.Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidConfig, -2 => fail .InvalidSession, -3 => fail .Backpressure,
+        -5 => fail .Disabled, -6 => fail .StaleEpoch, -7 => fail .Overflow, _ => fail .Fault,
+    }
+}
+
+priv fn audio_id(s: codec.AudioSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.audio()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn video_id(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.video()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+/// Discovery only. AV1 encoding is not advertised by the H.26x layer.
+pub fn av1_available() -> bool needs { Sys } { Sys.probe() & 0x808 != 0 }
+
+priv fn capabilities_for(video_only: bool) -> codec.Capabilities needs { Sys } fails { codec.Error } {
+    let mask = Sys.probe()
+    let video: Vec<codec.VideoCodec> = []
+    let audio: Vec<codec.AudioCodec> = []
+    if video_only {
+        if mask & 0x202 != 0 { video.push(.H264) }
+        if mask & 0x404 != 0 { video.push(.Hevc) }
+        if video.is_empty() { fail .Disabled }
+    } else {
+        if mask & 1 == 0 { fail .Disabled }
+        audio.push(.AacLc)
+    }
+    let hardware = video_only && mask & 0x600 != 0
+    codec.Capabilities { video, audio, engine: if hardware { .H26x } else { .Software },
+        max_width: if video_only { 8192 } else { 0 }, max_height: if video_only { 8192 } else { 0 },
+        max_fps: 0, max_sessions: 16, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+        b_frames: false, dynamic_bitrate: video_only, zero_copy: if hardware { [.Nv12] } else { [] } }
+}
+
+pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
+    let empty: Vec<u8> = []
+    Sys.read(token.bits(), mut empty)
+}
+
+pub fn read_packet(token: frame.Token, mut dst: [u8]) -> u64 needs { Sys } {
+    if dst.len() == 0 { return 0 }
+    Sys.read(token.bits(), mut dst)
+}
+
+pub fn release_packet(token: frame.Token) needs { Sys } { Sys.release(token.bits()) }
+
+priv fn avc_header(data: [u8]) -> Vec<u8> fails { h264.Error } {
+    if !data.is_empty() && data[0] == 1 { return h264.Avcc.parse(data)?.build()? }
+    let it = h264.annexb(data)
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    while it.next()? is .Some(nal) {
+        let h = h264.Header.parse(nal)?
+        if h.kind == .Sps { sps = nal.to_vec() }
+        if h.kind == .Pps { pps = nal.to_vec() }
+    }
+    h264.Avcc.from_parameter_sets(move sps, move pps)?.build()?
+}
+
+priv fn hevc_header(data: [u8]) -> Vec<u8> fails { hevc.Error } {
+    if !data.is_empty() && data[0] == 1 { return hevc.Hvcc.parse(data)?.build()? }
+    let it = hevc.annexb(data)
+    let arrays: Vec<hevc.NalArray> = []
+    let sps: Vec<u8> = []
+    while it.next()? is .Some(nal) {
+        let h = hevc.Header.parse(nal)?
+        if h.nal_unit_type == 33 { sps = nal.to_vec() }
+        if h.is_param_set() { arrays.push(hevc.NalArray { kind: h.nal_unit_type, units: [nal.to_vec()] }) }
+    }
+    if arrays.len() < 3 { fail .Malformed }
+    hevc.Hvcc.from_sps(hevc.Sps.parse(sps)?, move arrays)?.build()?
+}
+
+priv fn convert(p: Output, data: [u8]) -> Vec<u8> fails { codec.Error } {
+    if p.codec == 1 {
+        if p.kind == 3 { return avc_header(data) catch { _ => fail .Fault } }
+        return h264.annexb_to_avcc(data, h264.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
+    }
+    if p.kind == 3 { return hevc_header(data) catch { _ => fail .Fault } }
+    hevc.annexb_to_hvcc(data, hevc.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
+}
+
+priv fn receive(id: u64) -> Option<frame.PacketDesc> needs { Sys } fails { codec.Error } {
+    let p = Output {}
+    let rc = Sys.poll(id, mut p)
+    if rc != 1 { check(rc)?; return .None }
+    let len = p.length
+    if p.codec != 0 {
+        let raw = Vec.filled(len, 0u8)
+        if Sys.read(p.token, mut raw) != len { Sys.release(p.token); fail .Fault }
+        let bytes = convert(p, raw) catch { e => { Sys.release(p.token); fail e } }
+        if !Sys.replace(p.token, bytes) { Sys.release(p.token); fail .Fault }
+        len = bytes.len()
+    }
+    let kind: frame.PacketDesc.Kind = match p.kind { 0 => .Key, 1 => .Inter, _ => .Config }
+    .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len, pts: p.pts, dts: p.dts,
+        duration: p.duration, epoch: p.epoch, kind, track: p.track })
+}
+
+/// Explicit silent overlap window, included in output and in the first negative PTS.
+pub fn priming_frames(s: codec.AudioSession) -> u32 needs { Scope, Sys } {
+    let empty: Vec<u8> = []
+    Sys.info(audio_id(s) ?? std.u64.MAX, mut empty)
+}
+
+pub fn asc(s: codec.AudioSession) -> Vec<u8> needs { Scope, Sys } {
+    let data = Vec.filled(2, 0u8)
+    if Sys.info(audio_id(s) ?? std.u64.MAX, mut data) == 0 { return [] }
+    data
+}
+
+pub fn acquire_pcm() -> frame.Token needs { Sys } fails { codec.Error } {
+    let bits = Sys.acquire()
+    if bits == 0 { fail .Backpressure }
+    frame.Token.from_bits(bits)
+}
+
+pub fn write_pcm(token: frame.Token, data: [f32], frames: u32, channels: u8) needs { Sys } fails { codec.Error } {
+    check(Sys.write(token.bits(), data, frames, channels.to_u32()))?
+}
+
+pub fn release_pcm(token: frame.Token) needs { Sys } { Sys.cancel(token.bits()) }
+
+/// One to 1024 frames, planar float. Timestamps must be contiguous within an epoch.
+pub fn submit_pcm(mut s: codec.AudioSession, data: [f32], frames: u32, channels: u8, pts: i64, epoch: u64)
+    needs { Sys, Scope } fails { codec.Error } {
+    check(Sys.audio(audio_id(s)?, 0, data, frames, channels.to_u32(), 0, pts, epoch, 0))?
+}
+
+pub layer Audio: codec.AudioEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } { capabilities_for(false)? }
+    fn open(c: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
+        c.validate()?
+        if c.codec != .AacLc { fail .Disabled }
+        if c.frame_samples != 1024 || c.format != .F32Planar { fail .InvalidConfig }
+        let id = 0u64
+        check(Sys.open(Settings { rate: c.layout.sample_rate, channels: c.layout.channels.to_u32(), kbps: c.kbps }, mut id))?
+        let data = Vec.filled(2, 0u8)
+        let _ = Sys.info(id, mut data)
+        let desc = aac.AudioSpecificConfig.parse(data) catch { _ => { Sys.close(id); fail .Fault } }
+        if desc.audio_object_type != 2 || desc.channels() != c.layout.channels ||
+           desc.sample_rate != c.layout.sample_rate || desc.frame_length != 1024 {
+            Sys.close(id)
+            fail .Fault
+        }
+        codec.AudioSession.mint(Scope.audio(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+    }
+    fn submit(mut s: codec.AudioSession, block: frame.AudioDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        if block.format != .F32Planar || (try block.layout.validate()).is_err() { fail .InvalidConfig }
+        check(Sys.audio(audio_id(s)?, block.token.bits(), [], block.samples, block.layout.channels.to_u32(),
+                        block.layout.sample_rate, block.pts, block.epoch, options.track))?
+    }
+    fn poll(mut s: codec.AudioSession) -> Option<frame.PacketDesc> fails { codec.Error } { receive(audio_id(s)?)? }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn set_bitrate(mut s: codec.AudioSession, kbps: u32) fails { codec.Error } { check(Sys.control(audio_id(s)?, 1, kbps))? }
+    fn flush(mut s: codec.AudioSession) fails { codec.Error } { check(Sys.control(audio_id(s)?, 3, 0))? }
+    fn close(move s: codec.AudioSession) {
+        match s.into_parts(Scope.audio()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+pub fn released_surface(s: codec.VideoSession) -> Option<frame.Token> needs { Sys, Scope } {
+    let bits = Sys.completed(video_id(s) ?? std.u64.MAX)
+    if bits == 0 { return .None }
+    .Some(frame.Token.from_bits(bits))
+}
+
+pub fn using_hardware(s: codec.VideoSession) -> bool needs { Sys, Scope } {
+    let empty: Vec<u8> = []
+    Sys.info(video_id(s) ?? std.u64.MAX, mut empty) & 1 != 0
+}
+
+pub fn using_dxgi_manager(s: codec.VideoSession) -> bool needs { Sys, Scope } {
+    let empty: Vec<u8> = []
+    Sys.info(video_id(s) ?? std.u64.MAX, mut empty) & 2 != 0
+}
+
+priv fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+pub layer Video: codec.VideoEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } { capabilities_for(true)? }
+    fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
+        c.validate()?
+        let codec_id = match c.codec { .H264 => 1u32, .Hevc => 2u32, _ => fail .Disabled }
+        if c.format != .Nv12 || c.b_frames != 0 || c.color != frame.ColorInfo.bt709() ||
+           c.rate.num() > 0xffffffff || c.rate.den() > 0xffffffff { fail .InvalidConfig }
+        let (mode, kbps, peak, quality) = match c.control {
+            .Cbr { kbps } => (0u32, kbps, 0u32, 0u32),
+            .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
+            .Quality { q } => (3u32, 6000u32, 0u32, q.to_u32()),
+            _ => fail .InvalidConfig,
+        }
+        if quality > 100 { fail .InvalidConfig }
+        let low_latency = flag(c.latency == .Low || c.latency == .UltraLow)
+        let speed = match c.preset { .Speed => 0u32, .Balanced => 50u32, .Quality => 100u32 }
+        let cfg = Settings { codec: codec_id, width: c.width, height: c.height, num: c.rate.num().to_u32(),
+            den: c.rate.den().to_u32(), profile: c.profile, level: c.level, keyint: c.keyint, mode, kbps,
+            peak, quality, speed, low_latency }
+        let id = 0u64
+        check(Sys.open(cfg, mut id))?
+        if c.load == .Constrained { let _ = Sys.control(id, 2, 1) }
+        codec.VideoSession.mint(Scope.video(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+    }
+    fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        if surface.format != .Nv12 || surface.color != frame.ColorInfo.bt709() { fail .InvalidConfig }
+        check(Sys.video(video_id(s)?, surface.token.bits(), surface.pts, surface.duration,
+                        surface.epoch, options.track, options.force_keyframe || surface.flags.discontinuity))?
+    }
+    fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } { receive(video_id(s)?)? }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn request_keyframe(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(video_id(s)?, 0, 0))? }
+    fn set_bitrate(mut s: codec.VideoSession, kbps: u32) fails { codec.Error } { check(Sys.control(video_id(s)?, 1, kbps))? }
+    fn set_gpu_load_hint(mut s: codec.VideoSession, hint: codec.GpuLoadHint) fails { codec.Error } {
+        check(Sys.control(video_id(s)?, 2, flag(hint == .Constrained)))?
+    }
+    fn flush(mut s: codec.VideoSession) fails { codec.Error } { check(Sys.control(video_id(s)?, 3, 0))? }
+    fn close(move s: codec.VideoSession) {
+        match s.into_parts(Scope.video()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "LC format, partial units, packet ownership, generation and epoch" {
+    provide { std.sys.SystemEnv, Sys, Live } {
+        let required = (std.sys.Env.var("BLOOD_REQUIRE_MF") ?? "") == "1"
+        for ch in 1u8..3 {
+            let rate = if ch == 1 { 44100u32 } else { 48000u32 }
+            let layout = frame.AudioLayout { sample_rate: rate, channels: ch, channel_mask: 0 }
+            let cfg = codec.AudioConfig { codec: .AacLc, layout, format: .F32Planar, frame_samples: 1024, kbps: 128 }
+            if Sys.probe() & 1 == 0 {
+                assert !required && (try codec.AudioEncoder.capabilities()) is .Err(.Disabled)
+                match try codec.AudioEncoder.open(cfg) {
+                    .Ok(unexpected) => { codec.AudioEncoder.close(move unexpected); assert false },
+                    .Err(e) => assert e == .Disabled,
+                }
+                return
+            }
+            let (old, header, config) = {
+                let s = codec.AudioEncoder.open(cfg)?
+                defer codec.AudioEncoder.close(move s)
+                let old = audio_id(s)?
+                let step = (mediatime.TICKS_PER_SEC / rate.to_u64()).to_i64()
+                let config = asc(s)
+                assert aac.AudioSpecificConfig.parse(config)?.channels() == ch
+                assert priming_frames(s) == 1024
+                assert (try codec.AudioEncoder.set_bitrate(mut s, 160)) is .Err(.Disabled)
+                let data = Vec.filled(ch.to_u64()*512, 0.25f32)
+                submit_pcm(mut s, data, 512, ch, 0, 2)?
+                assert (try submit_pcm(mut s, data, 512, ch, 0, 1)) is .Err(.StaleEpoch)
+                for i in 0i64..5 {
+                    let t = acquire_pcm()?
+                    defer release_pcm(t)
+                    write_pcm(t, data, 512, ch)?
+                    let b = frame.AudioDesc { layout, format: .F32Planar, samples: 512, token: t,
+                        pts: i*512*step, duration: 512*step, epoch: 3 }
+                    codec.AudioEncoder.submit(mut s, b, codec.SubmitOptions.default())?
+                    assert (try write_pcm(t, data, 512, ch)).is_err()
+                }
+                codec.AudioEncoder.flush(mut s)?
+                codec.AudioEncoder.flush(mut s)?
+                let count = 0i64
+                let .Some(header) = codec.AudioEncoder.poll(mut s)? else { assert false; return }
+                assert header.kind == .Config && header.epoch == 3
+                while codec.AudioEncoder.poll(mut s)? is .Some(p) {
+                    assert p.len > 0 && packet_len(p.token) == p.len && p.epoch == 3
+                    assert p.pts == (count - 1)*1024*step && p.duration == 1024*step
+                    codec.AudioEncoder.release_packet(p.token)
+                    assert packet_len(p.token) == 0
+                    count += 1
+                }
+                assert count == 4
+                (old, header, config)
+            }
+            assert Sys.control(old, 3, 0) == -2
+            let dst = Vec.filled(2, 0u8)
+            assert read_packet(header.token, mut dst) == 2 && dst == config
+            release_packet(header.token)
+        }
+    }
+}
+
+test "NV12 through a live registry, Annex B conversion and forced IDR" {
+    provide { std.sys.SystemEnv, Sys, Live, frame.dxgi.Sys, frame.dxgi.Live } {
+        let mask = Sys.probe()
+        assert av1_available() == (mask & 0x808 != 0)
+        let c = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
+        if mask & 0x404 == 0 {
+            let hevc = c.clone()
+            hevc.codec = .Hevc
+            hevc.profile = 1
+            match try codec.VideoEncoder.open(hevc) {
+                .Ok(unexpected) => { codec.VideoEncoder.close(move unexpected); assert false },
+                .Err(e) => assert e == .Disabled,
+            }
+        }
+        if mask & 0x202 == 0 {
+            assert (std.sys.Env.var("BLOOD_REQUIRE_MF") ?? "") != "1"
+            match try codec.VideoEncoder.open(c) {
+                .Ok(unexpected) => { codec.VideoEncoder.close(move unexpected); assert false },
+                .Err(e) => assert e == .Disabled,
+            }
+            return
+        }
+        assert codec.VideoEncoder.capabilities()?.video.contains(.H264)
+        let pool = frame.SlotPool.new(37, 8)?
+        frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(37, 8, 640, 360, .Nv12, c.color))?
+        defer { frame.dxgi.Registry.free_bank(37) ?? () }
+        let s = codec.VideoEncoder.open(c)?
+        defer codec.VideoEncoder.close(move s)
+        if mask & 0x200 == 0 { assert !using_hardware(s) && !using_dxgi_manager(s) }
+        for i in 0i64..8 {
+            if i == 4 { codec.VideoEncoder.request_keyframe(mut s)? }
+            let t = pool.acquire()?
+            frame.dxgi.Registry.activate(t)?
+            frame.dxgi.Registry.write_plane(t, 0, Vec.filled(640*360, (32+i*16).to_u8()), 640)?
+            frame.dxgi.Registry.write_plane(t, 1, Vec.filled(640*180, 128u8), 640)?
+            let surface = frame.SurfaceDesc { width: c.width, height: c.height, format: .Nv12, color: c.color,
+                token: t, pts: 2352000*i, duration: 2352000, epoch: 4,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions { force_keyframe: false, track: 7 })?
+        }
+        codec.VideoEncoder.flush(mut s)?
+        let frames = 0i64
+        let headers = 0u32
+        while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+            defer codec.VideoEncoder.release_packet(p.token)
+            let data = Vec.filled(p.len, 0u8)
+            assert read_packet(p.token, mut data) == p.len && p.epoch == 4 && p.track == 7
+            if p.kind == .Config {
+                let record = h264.Avcc.parse(data)?
+                assert record.sps.len() == 1 && record.pps.len() == 1
+                headers += 1
+            } else {
+                assert p.pts == frames*2352000 && p.dts == p.pts && p.duration == 2352000
+                let it = h264.avcc(data, 4)?
+                let idr = false
+                while it.next()? is .Some(nal) { if h264.Header.parse(nal)?.is_idr() { idr = true } }
+                if frames == 0 || frames == 4 { assert idr && p.kind == .Key }
+                frames += 1
+            }
+        }
+        while released_surface(s) is .Some(t) {
+            frame.dxgi.Registry.deactivate(t)?
+            assert pool.release(t)?
+        }
+        assert frames == 8 && headers == 1 && pool.live() == 0
+    }
+}

@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 out="${OUT_DIR:-$(dirname "$0")/out}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"

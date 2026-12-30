@@ -1,0 +1,143 @@
+/// SRTLA2 framing, draft-pjeweb-srtla2 §§4–8 (IRL Commons, 2026-12-05).
+/// Registration IDs are bearer credentials. Never log them. The host supplies
+/// randomness, address validation, per-path timers and the UDP endpoints.
+namespace srt
+
+pub enum LinkPacket {
+    Srt(Vec<u8>), Keepalive(Vec<u8>), Ack(Vec<u32>), Reg1(Vec<u8>), Reg2(Vec<u8>),
+    Reg3, Refused, UnknownGroup
+}
+
+pub fn decode_link(b: [u8]) -> LinkPacket fails { Error } {
+    if b.len() < 2 { fail .Malformed }
+    if b.len() > 65507 { fail .Limit }
+    let code = std.bytes.load_u16_be(b, 0)
+    if code == 0x9000 { return .Keepalive(b[2..].to_vec()) }
+    if code == 0x9100 {
+        if b.len() < 8 || b.len() > 44 || b.len() % 4 != 0 || std.bytes.load_u16_be(b, 2) != 0 { fail .Malformed }
+        let seqs = Vec.new<u32>()
+        let r = std.bytes.Reader.new(b[4..])
+        while r.u32_be() is .Some(seq) { if seq > SEQ_MASK { fail .Malformed }; seqs.push(seq) }
+        return .Ack(seqs)
+    }
+    if code == 0x9200 || code == 0x9201 {
+        if b.len() != 258 { fail .Malformed }
+        if code == 0x9200 { return .Reg1(b[2..].to_vec()) }
+        return .Reg2(b[2..].to_vec())
+    }
+    if code == 0x9202 || code == 0x9210 || code == 0x9211 {
+        if b.len() != 2 && b.len() != 32 { fail .Malformed }
+        for byte in b[2..] { if byte != 0 { fail .Malformed } }
+        if code == 0x9202 { return .Reg3 }
+        if code == 0x9210 { return .Refused }
+        return .UnknownGroup
+    }
+    if b.len() < 16 || b.len() > 1472 || (code > 0x8008 && code != 0xffff) { fail .Malformed }
+    .Srt(b.to_vec())
+}
+pub fn LinkPacket.encode(packet: LinkPacket) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    match packet {
+        .Srt(bytes) => {
+            if decode_link(bytes)? is .Srt(_) { return bytes.clone() }
+            fail .Malformed
+        },
+        .Keepalive(data) => {
+            if data.len() > 65505 { fail .Limit }
+            out.push_u16_be(0x9000); out.push_bytes(data)
+        },
+        .Ack(seqs) => {
+            if seqs.is_empty() || seqs.len() > 10 { fail .Limit }
+            out.push_u32_be(0x91000000)
+            for seq in seqs { if seq > SEQ_MASK { fail .Malformed }; out.push_u32_be(seq) }
+        },
+        .Reg1(id) => { if id.len() != 256 { fail .Malformed }; out.push_u16_be(0x9200); out.push_bytes(id) },
+        .Reg2(id) => { if id.len() != 256 { fail .Malformed }; out.push_u16_be(0x9201); out.push_bytes(id) },
+        .Reg3 => out.push_u16_be(0x9202), .Refused => out.push_u16_be(0x9210),
+        .UnknownGroup => out.push_u16_be(0x9211)
+    }
+    out
+}
+
+/// Initiate on one probed path. On acceptance, issue join() on each path;
+/// only add a link to Bond after receiving REG3 there.
+pub struct Registration { priv id: Vec<u8>, priv origin: u8, priv open: bool = false, priv joined: bool = false }
+pub fn Registration.new(link: u8, random: [u8]) -> Registration fails { Error } {
+    if link >= 8 || random.len() != 256 { fail .Limit }
+    Registration { id: random.to_vec(), origin: link }
+}
+pub fn Registration.probe(r: Registration) -> LinkPacket { .Reg2(r.id.clone()) }
+pub fn Registration.create(mut r: Registration) -> LinkPacket fails { Error } {
+    if r.joined { fail .State }
+    r.open = true
+    .Reg1(r.id.clone())
+}
+pub fn Registration.accept(mut r: Registration, link: u8, packet: LinkPacket) fails { Error } {
+    let .Reg2(id) = packet else { fail .State }
+    if !r.open || r.joined || r.origin != link || id.len() != 256 || !std.bytes.eq(id[..128], r.id[..128]) { fail .State }
+    r.id = id.clone()
+    r.joined = true
+}
+pub fn Registration.join(r: Registration) -> LinkPacket fails { Error } {
+    if !r.joined { fail .State }
+    .Reg2(r.id.clone())
+}
+pub fn Registration.wipe(move r: Registration) { r.id.zeroize() }
+
+/// Receiver-side half of registration for one group. The host admits REG1
+/// only after checking source and group limits, and supplies 128 random bytes.
+pub struct LinkGroup { priv id: Vec<u8> }
+pub fn LinkGroup.new(request: LinkPacket, random: [u8]) -> LinkGroup fails { Error } {
+    let .Reg1(proposal) = request else { fail .State }
+    if proposal.len() != 256 || random.len() != 128 { fail .Malformed }
+    let id = proposal[..128].to_vec()
+    id.push_bytes(random)
+    LinkGroup { id }
+}
+pub fn LinkGroup.offer(g: LinkGroup) -> LinkPacket { .Reg2(g.id.clone()) }
+pub fn LinkGroup.admit(g: LinkGroup, join: LinkPacket, available: bool) -> LinkPacket fails { Error } {
+    let .Reg2(id) = join else { fail .State }
+    if id.len() != 256 { fail .Malformed }
+    if !std.crypto.ct_eq(g.id, id) { return .UnknownGroup }
+    if !available { return .Refused }
+    .Reg3
+}
+pub fn LinkGroup.wipe(move g: LinkGroup) { g.id.zeroize() }
+
+/// One instance per registered receive path, including repeated data packets.
+pub struct LinkAcks { priv seqs: Vec<u32> = Vec.new<u32>() }
+pub fn LinkAcks.new() -> LinkAcks { LinkAcks {} }
+pub fn LinkAcks.count(mut a: LinkAcks, seq: u32) -> Option<LinkPacket> fails { Error } {
+    if seq > SEQ_MASK { fail .Malformed }
+    a.seqs.push(seq)
+    if a.seqs.len() < 10 { return .None }
+    .Some(.Ack(std.mem.take(mut a.seqs)))
+}
+
+test "SRTLA2 registration, padded replies, unchanged SRT and ACK batching" {
+    let id = Vec.filled(256, 3u8)
+    let r = Registration.new(1, id)?
+    defer r.wipe()
+    assert r.probe().encode()?.len() == 258 && r.create()?.encode()?[1] == 0
+    let g = LinkGroup.new(r.create()?, Vec.filled(128, 12u8))?
+    defer g.wipe()
+    assert g.admit(r.probe(), true)? is .UnknownGroup
+    let reply = g.offer().encode()?
+    assert word(reply, 2) == 0x03030303 && word(reply, 130) == 0x0c0c0c0c
+    assert (try r.accept(0, decode_link(reply)?)).is_err()
+    r.accept(1, decode_link(reply)?)?
+    assert r.join()?.encode()? == reply
+    assert g.admit(r.join()?, true)? is .Reg3 && g.admit(r.join()?, false)? is .Refused
+    let padded = Vec.filled(32, 0u8)
+    padded.put_u16_be(0, 0x9202)
+    assert decode_link(padded)? is .Reg3
+    assert decode_link([0x90u8, 0, 1, 2])?.encode()? == [0x90u8, 0, 1, 2]
+    let data = Vec.filled(1472, 1u8)
+    assert decode_link(data)?.encode()? == data
+    let a = LinkAcks.new()
+    for _ in 0..9 { assert a.count(9)?.is_none() }
+    let .Some(ack) = a.count(4)? else { assert false; return }
+    let bytes = ack.encode()?
+    assert bytes.len() == 44 && word(bytes, 40) == 4 && decode_link(bytes)?.encode()? == bytes
+    assert (try decode_link(reply[..257])).is_err() && (try decode_link(bytes[..43])).is_err()
+}

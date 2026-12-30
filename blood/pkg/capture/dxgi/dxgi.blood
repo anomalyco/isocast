@@ -1,0 +1,219 @@
+/// Desktop Duplication, at native size. Exclude owned HWNDs via display
+/// affinity. This API has no per-app filter or software cursor compositor.
+namespace capture.dxgi
+
+@repr(C)
+pub struct RawDevice {
+    pub width: u32 = 0, pub height: u32 = 0, pub num: u32 = 0, pub den: u32 = 0,
+    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub uid: [u8; 256] = [0u8; 256], pub name: [u8; 512] = [0u8; 512],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSample {
+    pub token: u64 = 0, pub epoch: u64 = 0, pub pts: i64 = 0, pub duration: i64 = 0,
+    pub width: u32 = 0, pub height: u32 = 0, pub discontinuity: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawHealth {
+    pub captured: u64 = 0, pub dropped: u64 = 0, pub last: i64 = 0,
+    pub stale: u32 = 0, pub offline: u32 = 0,
+}
+
+pub shareable extern service Sys {
+    fn permission_status() -> u32 = "blood_cap_dxgi_permission_status"
+    fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_cap_dxgi_list_devices"
+    fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, format: u32,
+            capacity: u16, epoch: u64, mut key: u64) -> i32 = "blood_cap_dxgi_open"
+    fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_cap_dxgi_poll"
+    fn release(key: u64, token: u64) -> i32 = "blood_cap_dxgi_release"
+    fn health(key: u64, mut out: RawHealth) -> i32 = "blood_cap_dxgi_health"
+    fn set_epoch(key: u64, epoch: u64) -> i32 = "blood_cap_dxgi_set_epoch"
+    fn set_paused(key: u64, paused: u32) -> i32 = "blood_cap_dxgi_set_paused"
+    fn close(key: u64) = "blood_cap_dxgi_close"
+}
+
+/// Passive preflight. A protected or disconnected desktop can still fail
+/// open. The portable capture service reports unavailability as Disabled.
+pub fn permission_status() -> bool needs { Sys } { Sys.permission_status() != 0 }
+
+priv fn checked(rc: i32) fails { capture.Error } {
+    match rc {
+        0 => (), -1 => fail .InvalidSource, -2 => fail .InvalidConfig,
+        -3 => fail .Overflow, _ => fail .Disabled,
+    }
+}
+
+priv fn devices() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
+    let rows = Vec.filled(256, RawDevice {})
+    loop {
+        let n = Sys.list_devices(mut rows)
+        if n == -3 && rows.len() < 8192 {
+            rows = Vec.filled(rows.len() * 2, RawDevice {})
+            continue
+        }
+        if n < 0 { checked(n)? }
+        if n.to_u64() > rows.len() { fail .Overflow }
+        rows.truncate(n.to_u64())
+        return rows
+    }
+}
+
+priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
+    if d.id_len == 0 || d.id_len > 256 || d.name_len > 512 { fail .InvalidConfig }
+    let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
+    let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+    let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
+    let formats: Vec<frame.PixelFormat> = if (d.flags & 2) != 0 { [.Bgra8, .Rgba16Float] } else { [.Bgra8] }
+    capture.DeviceInfo { id, name, kind: .Display, width: d.width, height: d.height, rate,
+        formats, is_default: (d.flags & 1) != 0, is_network: false, is_hdr: (d.flags & 2) != 0,
+        is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
+}
+
+@derive(Copy)
+priv struct Video { priv format: frame.PixelFormat, priv color: frame.ColorInfo }
+
+priv fn shutdown(move state: Mutex<Map<u64, Video>>) needs { Sys } {
+    let streams = Mutex.into_inner(move state)
+    for key in streams.keys_view() { Sys.close(key) }
+}
+
+priv fn key(s: capture.Source, issuer: capture.Source.Issuer) -> u64 fails { capture.Error } {
+    let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+pub layer Live: capture.Capture needs { Sys } {
+    let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
+    let state: Mutex<Map<u64, Video>> = Mutex.new(Map.new<u64, Video>())
+    defer shutdown(move state)
+
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } {
+        let result: Vec<capture.DeviceInfo> = []
+        for row in devices()? { result.push(describe(row)?) }
+        result
+    }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        if !(config.kind is .Display) || !(config.format is .Bgra8 | .Rgba16Float) ||
+           config.device_id.is_empty() || config.width == 0 || config.height == 0 ||
+           config.width > 16384 || config.height > 16384 || config.max_inflight == 0 ||
+           config.max_inflight > 64 || config.rate.num() > 0xffff_ffff || config.rate.den() > 0xffff_ffff ||
+           !config.excluded_app_ids.is_empty() || config.show_cursor ||
+           (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
+        let code = frame.dxgi.format_code(config.format) catch { _ => fail .InvalidConfig }
+        let handle = 0u64
+        checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
+            config.rate.den().to_u32(), code, config.max_inflight, config.epoch, mut handle))?
+        state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
+        capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
+        let id = key(s, issuer)?
+        let .Some(video) = state.with { mut streams => streams.lookup(id) } else { fail .InvalidSource }
+        let raw = RawSample {}
+        match Sys.poll(id, mut raw) {
+            0 => .None,
+            1 => .Some(.Video(frame.SurfaceDesc { width: raw.width, height: raw.height,
+                format: video.format, color: video.color, token: frame.Token.from_bits(raw.token),
+                pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
+                flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 } })),
+            2 => .Some(.Disconnected("Desktop access lost; reopen the output")),
+            _ => fail .InvalidSource,
+        }
+    }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } {
+        let rc = Sys.release(key(s, issuer)?, token.bits())
+        if rc == -2 { fail .InvalidToken }
+        checked(rc)?
+    }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } {
+        let raw = RawHealth {}
+        checked(Sys.health(key(s, issuer)?, mut raw))?
+        capture.Health { state: if raw.offline != 0 { .Offline } else { .Healthy },
+            captured_frames: raw.captured, dropped_frames: raw.dropped, last_frame_tick: raw.last, stale_ms: raw.stale }
+    }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
+        checked(Sys.set_epoch(key(s, issuer)?, epoch))?
+    }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
+        checked(Sys.set_paused(key(s, issuer)?, if paused { 1 } else { 0 }))?
+    }
+    fn close(move s: capture.Source) {
+        match s.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let id = (gen.to_u64() << 32) | slot.to_u64()
+                let _ = state.with { mut streams => streams.remove(id) }
+                Sys.close(id)
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+@target(os: "windows")
+test "passive discovery, unavailable desktop and stale handles" {
+    provide { Sys, Live } {
+        let _ = permission_status()
+        let devices = capture.Capture.list_devices()?
+        for d in devices {
+            assert d.kind is .Display && !d.id.is_empty() && !d.name.is_empty()
+            assert d.width > 0 && d.height > 0 && d.rate.num() > 0 && d.formats[0] is .Bgra8
+        }
+        let key = 0u64
+        let rc = Sys.open("missing", 32, 32, 30, 1, 87, 1, 0, mut key)
+        assert (rc == -4 || rc == -2) && key == 0
+        let raw = RawSample {}
+        let h = RawHealth {}
+        assert Sys.poll(0, mut raw) == -1 && Sys.health(1, mut h) == -1
+        assert Sys.release(1, 2) == -1 && Sys.set_epoch(1, 2) == -1 && Sys.set_paused(1, 0) == -1
+        Sys.close(1)
+        let other = capture.Source.mint(capture.Source.Issuer.next(), 0, 1)
+        let refused = try capture.Capture.poll(mut other)
+        other.abandon()
+        assert refused is .Err(.InvalidSource)
+        let cfg = capture.Config { device_id: "missing", kind: .Window, width: 32, height: 32,
+            rate: mediatime.Rate.new(30, 1)?, format: .Bgra8, color: frame.ColorInfo.bt709() }
+        let result = try capture.Capture.open(cfg)
+        match move result {
+            .Err(e) => assert e is .InvalidConfig,
+            .Ok(s) => { capture.Capture.close(move s); assert false },
+        }
+    }
+}
+
+@target(os: "windows")
+test "live duplication copies into a bounded registry lease" {
+    provide { std.sys.SystemEnv, Sys, Live, frame.dxgi.Sys, frame.dxgi.Live } {
+        if !(std.sys.Env.var("BLOOD_REQUIRE_DXGI_CAP") is .Some("1")) { return }
+        let devices = capture.Capture.list_devices()?
+        assert !devices.is_empty()
+        let d = devices[0]
+        let cfg = capture.Config { device_id: d.id.clone(), kind: .Display, width: d.width, height: d.height,
+            rate: d.rate, format: .Bgra8, color: frame.ColorInfo.bt709(), max_inflight: 1, epoch: 8 }
+        let s = capture.Capture.open(cfg)?
+        defer capture.Capture.close(move s)
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() - start < 3_000_000_000 {
+            if capture.Capture.poll(mut s)? is .Some(.Video(v)) {
+                assert v.epoch == 8 && v.pts > 0 && v.duration > 0 && v.flags.discontinuity
+                let p = frame.dxgi.Registry.plane_info(v.token, 0)?
+                assert p.width == d.width && p.height == d.height && p.bytes_per_row == d.width * 4
+                assert (capture.Capture.poll(mut s)?) is .None
+                capture.Capture.set_paused(mut s, true)?
+                capture.Capture.set_epoch(mut s, 9)?
+                capture.Capture.release(mut s, v.token)?
+                assert (try capture.Capture.release(mut s, v.token)) is .Err(.InvalidToken)
+                assert (try frame.dxgi.Registry.plane_info(v.token, 0)) is .Err(.Stale)
+                assert (capture.Capture.poll(mut s)?) is .None
+                capture.Capture.set_paused(mut s, false)?
+                let h = capture.Capture.health(s)?
+                assert h.captured_frames == 1 && h.state is .Healthy && h.last_frame_tick == v.pts
+                return
+            }
+        }
+        assert false
+    }
+}
