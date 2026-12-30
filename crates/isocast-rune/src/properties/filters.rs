@@ -3,11 +3,11 @@
 use rune::{El, col, el, row};
 use serde_json::{Value, json};
 
-use super::{State, Then, apply, changes, choice, fields, form, line, schema, scroll};
+use super::{State, Then, apply, changes, choice, fields, form, line, schema, scroll, vst3};
 use crate::{App, kit, model};
 
 const VIDEO: &str = "filters";
-const AUDIO: &str = "audio_filters";
+pub(super) const AUDIO: &str = "audio_filters";
 pub(super) const LISTS: [&str; 2] = [VIDEO, AUDIO];
 
 pub(super) struct Selection {
@@ -24,12 +24,15 @@ fn def(list: &str) -> &'static str {
     }
 }
 
-fn key(f: &Value) -> &str {
+pub(super) fn key(f: &Value) -> &str {
     f["id"].as_str().or(f["kind"].as_str()).unwrap_or_default()
 }
 
 fn name(f: &Value) -> String {
-    schema::humanize(&key(f).replace('-', "_"))
+    vst3::name(f).map_or_else(
+        || schema::humanize(&key(f).replace('-', "_")),
+        str::to_owned,
+    )
 }
 
 fn chain(value: &Value) -> &[Value] {
@@ -116,6 +119,7 @@ pub(super) fn patch(before: &Value, after: &Value) -> Value {
     for filter in new {
         if in_order && let Some(previous) = old.iter().find(|f| key(f) == key(filter)) {
             let mut update = changes(previous, filter);
+            vst3::separate(previous, filter, &mut update);
             if !update.is_empty() {
                 let field = if previous["id"].is_string() {
                     "id"
@@ -206,11 +210,12 @@ fn move_by(p: &mut State, distance: isize) {
 
 pub(super) fn defaults(p: &mut State) {
     if let Some(f) = selected_mut(p).and_then(Value::as_object_mut) {
+        let hosts = f.get("kind").is_some_and(|kind| kind == vst3::KIND);
         f.retain(|k, _| {
             matches!(
                 k.as_str(),
                 "id" | "kind" | "enabled" | "path" | "mask_source" | "mask_scene"
-            )
+            ) || (hosts && vst3::PLUGIN.contains(&k.as_str()))
         });
     }
 }
@@ -436,7 +441,11 @@ pub(super) fn editor(s: &App) -> El {
                     }
                 },
             ));
-        detail = fields::append(s, detail, f, &sel.fields);
+        detail = if f["kind"] == vst3::KIND {
+            vst3::editor(s, detail, f, &sel.fields)
+        } else {
+            fields::append(s, detail, f, &sel.fields)
+        };
     } else {
         detail = detail.child(kit::muted("Add a filter to edit its settings."));
     }

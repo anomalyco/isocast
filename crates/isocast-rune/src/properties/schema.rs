@@ -57,6 +57,7 @@ fn word(w: &str) -> &str {
         "lut" => "LUT",
         "rgb" => "RGB",
         "srgb" => "sRGB",
+        "vst3" => "VST3",
         other => other,
     }
 }
@@ -566,6 +567,121 @@ mod tests {
                 {"name": "B", "path": "/Applications/B.app"},
             ])
         );
+    }
+
+    #[test]
+    fn a_vst3_draft_follows_its_plugin_and_leaves_its_settings_to_it() {
+        let mut desk = crate::desk::Desk::new();
+        let class = |c: &str| c.repeat(32);
+        let plugin = |name: &str, c: &str, sidechain: bool| {
+            json!({
+                "path": format!("/VST3/{name}.vst3"), "class_id": class(c), "name": name,
+                "main_inputs": 2, "main_outputs": 2,
+                "sidechain_inputs": 2, "has_sidechain": sidechain,
+            })
+        };
+        let drive = |value: f64| {
+            json!({
+                "id": 7, "title": "Wobble", "value": value, "default_value": 0.0,
+                "display": "", "step_count": 1, "automatable": true, "read_only": false,
+                "is_bypass": false, "is_list": false, "hidden": false,
+            })
+        };
+        let info = |value: f64| {
+            json!({
+                "source": "mic", "filter": "vst3", "plugin_name": "Ducker",
+                "class_id": class("A"), "running": true, "editor_open": false,
+                "has_sidechain": true, "latency_samples": 128, "params": [drive(value)],
+            })
+        };
+        let target = json!({"source": "mic", "filter": "vst3"});
+        desk.setup["sources"][3]["audio_filters"] = json!([{
+            "id": "vst3", "kind": "vst3", "plugin": "/VST3/Ducker.vst3",
+            "class_id": class("A"), "plugin_name": "Ducker", "state": "AAAA",
+        }]);
+        desk.changed("a plugin");
+        desk.wait(4.);
+        desk.rt.update(|s, _| crate::properties::open(s, "mic"));
+        desk.settle();
+        desk.calls.clear();
+        desk.click("properties/tab/Filters");
+        let (list, _) = desk.asks("vst3_list");
+        let (read, params) = desk.asks("vst3_params");
+        assert_eq!(params, target);
+        desk.answer(
+            list,
+            json!({
+                "folders": ["/VST3"], "available": true,
+                "plugins": [plugin("Ducker", "A", true), plugin("Echo", "B", false)],
+                "failed": [{"path": "/VST3/Bad.vst3", "error": "timed out"}],
+            }),
+        );
+        desk.answer(read, info(0.));
+        desk.shows("Sidechain source");
+        desk.shows("Open Interface");
+        desk.shows("Wobble");
+        desk.shows("2.7 ms (128 samples)");
+        desk.shows("1 plugin failed to scan: Bad.vst3");
+        desk.hides("AAAA");
+
+        // A second change waits for the first, and only the last is sent.
+        for _ in 0..3 {
+            desk.click("properties/vst3/param/7");
+        }
+        let (set, params) = desk.asks("vst3_set_param");
+        assert_eq!(
+            params,
+            json!({"source": "mic", "filter": "vst3", "param_id": 7, "value": 1.0})
+        );
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        desk.click("properties/vst3/param/7");
+        desk.answer(set, drive(1.));
+        let (set, params) = desk.asks("vst3_set_param");
+        assert_eq!(params["value"], json!(0.0));
+        desk.answer(set, drive(0.));
+
+        // What the engine saves for it is no edit, here or elsewhere.
+        desk.setup["sources"][3]["audio_filters"][0]["state"] = json!("BBBB");
+        desk.changed("the plugin's settings");
+        desk.hides("Revert");
+        desk.wait(0.5);
+        let (read, _) = desk.asks("vst3_params");
+        desk.answer(read, info(0.));
+        desk.click("properties/filter/enabled");
+        desk.click("properties/apply");
+        let (id, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            json!({"sources": [{"id": "mic", "audio_filters": [{"id": "vst3", "enabled": false}]}]})
+        );
+        let applied = |desk: &mut crate::desk::Desk, id: u64| {
+            desk.revision += 1;
+            let applied = json!({"revision": desk.revision, "changes": [], "notes": []});
+            desk.answer(id, applied);
+        };
+        desk.setup["sources"][3]["audio_filters"][0]["enabled"] = json!(false);
+        applied(&mut desk, id);
+        let (read, _) = desk.asks("vst3_params");
+        desk.answer(read, info(0.));
+
+        // Another plugin starts afresh, and has to be in the setup to open.
+        desk.click("properties/audio_filters/vst3/plugin");
+        desk.click("properties/audio_filters/vst3/plugin/2");
+        desk.shows("Apply changes to load the plugin.");
+        desk.hides("Wobble");
+        desk.hides("Sidechain source");
+        desk.click("properties/vst3/open");
+        let (id, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            json!({"sources": [{"id": "mic", "audio_filters": [{
+                "id": "vst3", "plugin": "/VST3/Echo.vst3", "class_id": class("B"),
+                "plugin_name": "Echo", "state": null, "controller_state": null,
+            }]}]})
+        );
+        applied(&mut desk, id);
+        let (_, params) = desk.asks("vst3_open_editor");
+        assert_eq!(params, target);
     }
 
     #[test]

@@ -34,6 +34,10 @@ use isocast_protocol::project::{
     ListProjectsParams, ProjectRenamed, Projects, RenameProjectParams,
 };
 use isocast_protocol::stream::StreamService;
+use isocast_protocol::vst3::{
+    Vst3EditorStatus, Vst3ListParams, Vst3ParamInfo, Vst3ParamsInfo, Vst3Plugins,
+    Vst3SetParamParams, Vst3Target,
+};
 use isocast_protocol::{CanvasId, Setup, Transition};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -818,6 +822,84 @@ impl Isocast {
         Parameters(Strict(params)): Parameters<Strict<PluginTarget>>,
     ) -> Result<Json<PluginChange>, String> {
         self.call(Method::PluginRemove(params)).await
+    }
+
+    #[tool(
+        description = "List installed native VST3 audio effect plugins from the machine's \
+                       standard VST3 folders (or ISOCAST_VST3_PATH), including each class_id and \
+                       whether it exposes a sidechain input bus. MCP callers receive cached \
+                       results; `rescan: true` is reserved for a person on the engine's computer.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn vst3_list(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<Vst3ListParams>>,
+    ) -> Result<Json<Vst3Plugins>, String> {
+        self.call(Method::Vst3List(Some(params))).await
+    }
+
+    #[tool(
+        description = "Read the parameters, latency, sidechain support and editor window state \
+                       of a `kind = \"vst3\"` audio filter already in the live setup.",
+        annotations(read_only_hint = true)
+    )]
+    async fn vst3_params(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<Vst3Target>>,
+    ) -> Result<Json<Vst3ParamsInfo>, String> {
+        self.call(Method::Vst3Params(params)).await
+    }
+
+    #[tool(
+        description = "Set one normalized parameter (0.0 to 1.0) on a `kind = \"vst3\"` audio \
+                       filter already in the live setup and save the updated plugin state.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn vst3_set_param(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<Vst3SetParamParams>>,
+    ) -> Result<Json<Vst3ParamInfo>, String> {
+        self.call(Method::Vst3SetParam(params)).await
+    }
+
+    #[tool(
+        description = "Open (or focus) a `kind = \"vst3\"` audio filter's native plugin window \
+                       on the engine's display. Local callers only.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn vst3_open_editor(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<Vst3Target>>,
+    ) -> Result<Json<Vst3EditorStatus>, String> {
+        self.call(Method::Vst3OpenEditor(params)).await
+    }
+
+    #[tool(
+        description = "Close a `kind = \"vst3\"` audio filter's native plugin window while \
+                       keeping audio processing running. Local callers only.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn vst3_close_editor(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<Vst3Target>>,
+    ) -> Result<Json<Vst3EditorStatus>, String> {
+        self.call(Method::Vst3CloseEditor(params)).await
     }
 
     #[tool(

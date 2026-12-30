@@ -110,6 +110,7 @@ before the mix (done, 4.10a), and in ISO files only with
 | Invert Polarity | `invert_polarity` (done, 4.10a) |
 | Video Delay (Async) / sync offset | `audio.offset_ms` (done, 3.4) |
 | VST 2.x Plugin | Experimental Linux x86-64 and arm64 helper for approved stereo effects with no internal latency. OBS paths and preset state are never imported. |
+| VST 3 Plugin (with sidechain) | `vst3` with optional `sidechain_source`. The isolated `isocast-vst3` helper runs effects from the standard OS VST3 folders or `ISOCAST_VST3_PATH`. Adjust parameters or open the plugin’s native editor window when available. OBS paths and preset state are never imported. |
 
 ## Transitions, task 4.11
 

@@ -47,6 +47,8 @@ pub fn is_poll(method: &str) -> bool {
             | "devices"
             | "permissions"
             | "plugin_list"
+            | "vst3_list"
+            | "vst3_params"
             | "library"
             | "library_get"
             | "report_file"

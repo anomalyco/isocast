@@ -54,5 +54,5 @@ cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -p isocast-e
     -p isocast-platform-windows -p isocast-vcam-wire -p isocast-vcam-dshow -p isocast-ipc -p isocast-discovery \
     -p isocast-client -p isocast-daemon -p isocast-cli -p isocast-platform-contracts -p isocast-browser \
     -p isocast-browser-protocol -p isocast-browser-host -p isocast-protocol -p isocast-diagnostics \
-    -p isocast-obsws -p isocast-mux -p isocast-rune \
+    -p isocast-obsws -p isocast-mux -p isocast-rune -p isocast-vst3 -p isocast-vst3-protocol \
     -p isocast-chat -p isocast-remote -p isocast-surfaces -p isocast-platform-credentials -- -D warnings

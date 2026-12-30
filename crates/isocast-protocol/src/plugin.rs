@@ -40,6 +40,8 @@ pub const UNGRANTABLE: &[&str] = &[
     "plugin_add",
     "plugin_remove",
     "plugin_set_enabled",
+    "vst3_open_editor",
+    "vst3_close_editor",
     "virtual_camera_install",
     "virtual_camera_remove",
     "debug_set",
@@ -67,6 +69,9 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
             Some("it could install or enable plugins with more than it was granted itself")
         }
         "plugin_remove" => Some("removing installed plugins belongs to the local user"),
+        "vst3_open_editor" | "vst3_close_editor" => {
+            Some("opening or closing a native VST3 plugin window belongs to the local user")
+        }
         "virtual_camera_install" => {
             Some("registering a camera in other apps is a local user action")
         }

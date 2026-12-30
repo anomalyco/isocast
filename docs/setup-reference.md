@@ -1428,6 +1428,7 @@ Plus one of these, chosen by its tag:
 - `kind = "expander"`: [Expander](#expander)
 - `kind = "upward_compressor"`: [UpwardCompressor](#upwardcompressor)
 - `kind = "equalizer"`: [Equalizer](#equalizer)
+- `kind = "vst3"`: [Vst3Filter](#vst3filter)
 
 ## Gain
 
@@ -1527,6 +1528,19 @@ Turns the lows, mids and highs up or down (OBS's 3-Band Equalizer). The bands me
 | `high_db` | number | −20 to 20 dB above 4 kHz. Default `0.0`. |
 | `low_db` | number | −20 to 20 dB below 250 Hz. Default `0.0`. |
 | `mid_db` | number | −20 to 20 dB from 250 Hz to 4 kHz. Default `0.0`. |
+
+## Vst3Filter
+
+A native VST3 audio effect plugin, hosted in an isolated `isocast-vst3` helper process. Run `isocast vst3 list` (or `vst3_list`) to see installed effects in the machine's standard VST3 folders.
+
+| Field | Type | Description |
+|---|---|---|
+| `class_id` | string (optional) | Canonical 32-character hex VST3 class id (from `vst3_list`). Required when a bundle contains more than one audio effect; optional when it contains only one. |
+| `controller_state` | string (optional) | Base64-encoded VST3 edit-controller state (`IEditController::getState`), when separate from `state`, at most 1 MiB decoded. |
+| `plugin` | string (optional) | Path to the `.vst3` bundle inside a standard VST3 folder (or `ISOCAST_VST3_PATH`). Omitted: the filter passes audio through until a plugin is chosen. |
+| `plugin_name` | string (optional) | Display name recorded when the plugin was picked, shown if the bundle is missing on another machine. Never used to locate or load code. |
+| `sidechain_source` | string (optional) | The id of another audio source routed into the plugin's auxiliary (sidechain) input bus, for plugins that expose one (for example, ducking music under a microphone). |
+| `state` | string (optional) | Base64-encoded VST3 component state (`IComponent::getState`), at most 1 MiB decoded. |
 
 ## SourceEncoder
 

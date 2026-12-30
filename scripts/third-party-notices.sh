@@ -154,6 +154,11 @@ print("""WebAssembly plugins run in Wasmtime (https://wasmtime.dev) from the
 Bytecode Alliance, licensed under Apache-2.0 WITH LLVM-exception. Its crates
 (wasmtime, cranelift-*, wasmparser, wit-*, ...) are listed below.""")
 
+section("VST 3")
+print("""The isocast-vst3 helper uses pre-generated Rust bindings to the VST 3 API
+from the vst3 crate and support code from com-scrape-types (both MIT OR
+Apache-2.0). VST is a trademark of Steinberg Media Technologies GmbH.""")
+
 section("Self-update")
 print("""Released copies of the app update themselves with Sparkle 2.10.0
 (https://sparkle-project.org), embedded as Contents/Frameworks/Sparkle.framework

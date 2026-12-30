@@ -4,7 +4,7 @@ use rune::{El, FileDialogOptions, Tx, col, el, row};
 use serde_json::{Value, json};
 
 use super::schema::{self, Field, FieldType};
-use super::{Options, State, Tab, choice, devices, filters, form, input, line, section};
+use super::{Options, State, Tab, choice, devices, filters, form, input, line, section, vst3};
 use crate::{App, engine, kit, model, zoom};
 
 pub(super) fn text(value: &Value) -> String {
@@ -15,7 +15,7 @@ pub(super) fn text(value: &Value) -> String {
     }
 }
 
-fn set(obj: &mut Value, path: &str, value: Value) {
+pub(super) fn set(obj: &mut Value, path: &str, value: Value) {
     if let Some((parent, child)) = path.split_once('.') {
         set(&mut obj[parent], child, value);
     } else if value.is_null() {
@@ -298,6 +298,8 @@ fn visible(s: &App, obj: &Value, key: &str) -> bool {
             None | Some("rectangle" | "polygon" | "star")
         ),
         ("crop_pad", "left" | "top" | "right" | "bottom") => obj["area"].is_null(),
+        // The rest has controls of its own, or is the plugin's alone to read.
+        (vst3::KIND, key) => key == "sidechain_source" && vst3::takes_sidechain(s, obj),
         (_, "animations") => false,
         _ => true,
     }

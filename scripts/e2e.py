@@ -588,6 +588,13 @@ def _build_dev_app(app, daemon):
     binary = app / "Contents/MacOS/isocastd"
     binary.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(daemon, binary)
+    vst3_src = Path(daemon).with_name("isocast-vst3")
+    vst3_dst = app / "Contents/MacOS/isocast-vst3"
+    if vst3_src.is_file():
+        shutil.copy2(vst3_src, vst3_dst)
+        command(["codesign", "--force", "--sign", "-", vst3_dst])
+    elif vst3_dst.exists():
+        vst3_dst.unlink()
     shutil.copy2(REPO / "crates/isocast-daemon/Info.plist", app / "Contents/Info.plist")
     command(["codesign", "--force", "--sign", "-", app])
     command(["codesign", "--verify", app])
@@ -597,7 +604,9 @@ def _build_dev_app(app, daemon):
 def _dev_app_stamp(app):
     bst = (app / "Contents/MacOS/isocastd").stat()
     pst = (app / "Contents/Info.plist").stat()
-    return [bst.st_mtime_ns, bst.st_size, pst.st_mtime_ns, pst.st_size]
+    vst3 = app / "Contents/MacOS/isocast-vst3"
+    vst = [vst3.stat().st_mtime_ns, vst3.stat().st_size] if vst3.is_file() else [0, 0]
+    return [bst.st_mtime_ns, bst.st_size, pst.st_mtime_ns, pst.st_size, *vst]
 
 
 def _dev_app_matches(app, stamp_path):
@@ -618,7 +627,9 @@ def shared_dev_app(cache_dir, daemon):
         return src.parents[2] if _dev_app_matches(src.parents[2], src.parents[3] / "stamp.json") else None
     st = src.stat()
     pst = (REPO / "crates/isocast-daemon/Info.plist").resolve().stat()
-    key = hashlib.sha256(f"{src}\0{st.st_mtime_ns}\0{st.st_size}\0{pst.st_mtime_ns}\0{pst.st_size}".encode()).hexdigest()[:16]
+    vst3_src = src.with_name("isocast-vst3")
+    vst = f"{vst3_src.stat().st_mtime_ns}\0{vst3_src.stat().st_size}" if vst3_src.is_file() else "none"
+    key = hashlib.sha256(f"{src}\0{st.st_mtime_ns}\0{st.st_size}\0{pst.st_mtime_ns}\0{pst.st_size}\0{vst}".encode()).hexdigest()[:16]
     cache_dir.mkdir(parents=True, exist_ok=True)
     slot = cache_dir / key
     app = slot / "Dev.app"

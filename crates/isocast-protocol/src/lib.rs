@@ -55,6 +55,7 @@ pub mod template;
 pub mod temporal;
 mod transition;
 pub mod virtual_camera;
+pub mod vst3;
 pub mod websocket;
 pub mod zoom;
 

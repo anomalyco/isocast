@@ -1038,7 +1038,7 @@ impl Reports {
         *self.warn.lock().unwrap_or_else(|e| e.into_inner()) = Some(warn);
     }
 
-    fn warn(&self, message: String) {
+    pub(crate) fn warn(&self, message: String) {
         {
             let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -1058,7 +1058,7 @@ impl Reports {
         }
     }
 
-    fn register(&self, stats: &Arc<FilterStats>) {
+    pub(crate) fn register(&self, stats: &Arc<FilterStats>) {
         let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
         filters.retain(|filter| filter.strong_count() > 0);
         filters.push(Arc::downgrade(stats));
@@ -1084,7 +1084,10 @@ impl Reports {
 #[derive(Clone)]
 pub(crate) struct Place {
     pub(crate) source: Option<usize>,
+    pub(crate) source_id: String,
     pub(crate) runs_in: &'static str,
+    /// `true` for the main program mixer (shares primary VST3 helpers).
+    pub(crate) primary: bool,
     pub(crate) reports: Arc<Reports>,
 }
 
@@ -1092,7 +1095,9 @@ impl Default for Place {
     fn default() -> Self {
         Self {
             source: None,
+            source_id: String::new(),
             runs_in: "mix",
+            primary: true,
             reports: Arc::default(),
         }
     }
@@ -1109,8 +1114,8 @@ impl Place {
 }
 
 /// A plugin filter's counters.
-struct FilterStats {
-    path: String,
+pub(crate) struct FilterStats {
+    pub(crate) path: String,
     kind: String,
     runs_in: &'static str,
     inner: Mutex<StatsInner>,
@@ -1130,7 +1135,7 @@ struct StatsInner {
 }
 
 impl FilterStats {
-    fn new(path: String, kind: String, runs_in: &'static str) -> Self {
+    pub(crate) fn new(path: String, kind: String, runs_in: &'static str) -> Self {
         Self {
             path,
             kind,
@@ -1149,7 +1154,7 @@ impl FilterStats {
         }
     }
 
-    fn call(&self, took: Duration, fuel: u64) {
+    pub(crate) fn call(&self, took: Duration, fuel: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ns = took.as_nanos().min(u128::from(u32::MAX)) as u32;
         let fuel = fuel.min(u64::from(u32::MAX)) as u32;
@@ -1165,13 +1170,13 @@ impl FilterStats {
         inner.calls += 1;
     }
 
-    fn state(&self, state: PluginFilterState, reason: Option<String>) {
+    pub(crate) fn state(&self, state: PluginFilterState, reason: Option<String>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.state = state;
         inner.reason = reason;
     }
 
-    fn failure(&self, what: &str) {
+    pub(crate) fn failure(&self, what: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.failures += 1;
         inner.last_failure = Some(what.to_string());
@@ -1777,7 +1782,9 @@ mod tests {
         let mut chain = AudioChain::new(channels);
         chain.set_place(Place {
             source: Some(0),
+            source_id: "test".into(),
             runs_in: "mix",
+            primary: true,
             reports,
         });
         chain.update(filters);

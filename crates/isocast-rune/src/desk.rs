@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 use crate::client::ClientState;
 use crate::daemon::{CallError, Link, Request, Update};
-use crate::{App, client, cover, cues, desktop, history, hotkeys, palette, settings, shows};
+use crate::{
+    App, client, cover, cues, desktop, history, hotkeys, palette, properties, settings, shows,
+};
 
 pub struct Desk {
     pub rt: Runtime<App>,
@@ -87,6 +89,7 @@ impl Desk {
                 cover::poll(s);
                 cues::poll(s, now, tx);
                 history::poll(s, now, tx);
+                properties::poll(s, now, tx);
                 shows::poll(s, now, tx);
                 hotkeys::poll(s, now, tx);
                 settings::poll(s, now, tx);

@@ -133,6 +133,7 @@ pub(crate) fn person_only_refusal(method: &Method) -> Option<RpcError> {
         Method::LibraryImportObs(params) if params.stream_key => (" with stream_key", false),
         Method::SpeedTest(params) if params.allow_live => (" with allow_live", false),
         Method::TakeExportNle(params) if params.replace => (" with replace", false),
+        Method::Vst3List(Some(params)) if params.rescan => (" with rescan", false),
         Method::HotkeysInput(_) | Method::UnhideApp(_) => ("", true),
         Method::Cover(params) if !params.on => (" with on: false", true),
         _ => return None,

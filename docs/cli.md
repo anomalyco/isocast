@@ -80,6 +80,12 @@ To read public Twitch chat, run `isocast chat add twitch CHANNEL`, then
   - [`isocast plugin remove`](#isocast-plugin-remove)
   - [`isocast plugin enable`](#isocast-plugin-enable)
   - [`isocast plugin disable`](#isocast-plugin-disable)
+- [`isocast vst3`](#isocast-vst3)
+  - [`isocast vst3 list`](#isocast-vst3-list)
+  - [`isocast vst3 params`](#isocast-vst3-params)
+  - [`isocast vst3 set-param`](#isocast-vst3-set-param)
+  - [`isocast vst3 open`](#isocast-vst3-open)
+  - [`isocast vst3 close`](#isocast-vst3-close)
 - [`isocast chat`](#isocast-chat)
   - [`isocast chat add`](#isocast-chat-add)
   - [`isocast chat remove`](#isocast-chat-remove)
@@ -218,6 +224,7 @@ Commands:
   collection   Scene collections, as in OBS: named sets of scenes, sources, transitions and the canvas size, swapped as a whole. The one in use is the live setup's (with the profile in use)
   profile      Profiles, as in OBS: named frame rate, recording, stream and audio settings, swapped as a whole. The one in use is the live setup's (with the scene collection in use)
   plugin       Plugins: folders with an isocast-plugin.toml, installed from a local folder. A plugin's process runs sandboxed and may only call the methods it was granted
+  vst3         Native VST3 audio effect plugins: list installed effects, inspect or set parameters, and open or close a filter's native editor window
   chat         Read live chat. Add a channel with `chat add twitch CHANNEL`. Use --follow to keep reading and --after to resume from next
   data         The data store: values by key (like `score.home`) that text in scenes shows (`data = "score.home"` on a text source or text content), set by you, scripts, agents and plugins without changing the setup
   project      Recording projects: a folder per recording session (`<date> <time> Untitled` in the recordings folder) with every take's files and manifests, and takes as projects for Final Cut Pro, Premiere Pro or DaVinci Resolve (`project export-nle`)
@@ -1515,6 +1522,111 @@ Usage: isocast plugin disable [OPTIONS] <ID>
 
 Arguments:
   <ID>  
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast vst3
+
+```text
+Native VST3 audio effect plugins: list installed effects, inspect or set parameters, and open or close a filter's native editor window
+
+Usage: isocast vst3 [OPTIONS] <COMMAND>
+
+Commands:
+  list       List installed native VST3 audio effects in the standard VST3 folders (or ISOCAST_VST3_PATH), probed in an isolated helper process
+  params     Show a `kind = "vst3"` audio filter's parameters, latency and editor window state
+  set-param  Set one normalized parameter (`0.0` to `1.0`) on a `kind = "vst3"` audio filter and save the updated plugin state to the live setup
+  open       Open (or focus) a `kind = "vst3"` audio filter's native plugin window on the engine's display
+  close      Close a `kind = "vst3"` audio filter's native plugin window while keeping audio processing running
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -h, --help             Print help
+```
+
+## isocast vst3 list
+
+```text
+List installed native VST3 audio effects in the standard VST3 folders (or ISOCAST_VST3_PATH), probed in an isolated helper process
+
+Usage: isocast vst3 list [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --rescan           Ignore cached probe results (including failed bundles) and probe every `.vst3` bundle again
+      --json             
+  -h, --help             Print help
+```
+
+## isocast vst3 params
+
+```text
+Show a `kind = "vst3"` audio filter's parameters, latency and editor window state
+
+Usage: isocast vst3 params [OPTIONS] <SOURCE> [FILTER]
+
+Arguments:
+  <SOURCE>  The audio source's id
+  [FILTER]  The filter's `id` (defaults to `vst3` when omitted) [default: vst3]
+
+Options:
+      --all              Include parameters the plugin marks hidden
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast vst3 set-param
+
+```text
+Set one normalized parameter (`0.0` to `1.0`) on a `kind = "vst3"` audio filter and save the updated plugin state to the live setup
+
+Usage: isocast vst3 set-param [OPTIONS] <SOURCE> <FILTER> <PARAM_ID> <VALUE>
+
+Arguments:
+  <SOURCE>    The audio source's id
+  <FILTER>    The filter's `id` (or `vst3` when the filter has no explicit `id`)
+  <PARAM_ID>  VST3 parameter id from `isocast vst3 params`
+  <VALUE>     Normalized value from `0.0` to `1.0`
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast vst3 open
+
+```text
+Open (or focus) a `kind = "vst3"` audio filter's native plugin window on the engine's display
+
+Usage: isocast vst3 open [OPTIONS] <SOURCE> [FILTER]
+
+Arguments:
+  <SOURCE>  The audio source's id
+  [FILTER]  The filter's `id` (defaults to `vst3` when omitted) [default: vst3]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast vst3 close
+
+```text
+Close a `kind = "vst3"` audio filter's native plugin window while keeping audio processing running
+
+Usage: isocast vst3 close [OPTIONS] <SOURCE> [FILTER]
+
+Arguments:
+  <SOURCE>  The audio source's id
+  [FILTER]  The filter's `id` (defaults to `vst3` when omitted) [default: vst3]
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE

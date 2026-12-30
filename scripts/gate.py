@@ -69,6 +69,7 @@ DEFINITION = (
     "scripts/third-party-notices.sh", "scripts/reference-docs.py",
     "scripts/release.sh", "scripts/release-finalize.py",
     "scripts/release-entitlements.plist", "scripts/release-app-entitlements.plist",
+    "scripts/release-vst3-entitlements.plist",
     "scripts/sign-dev.sh", "scripts/vcam-package.py", "scripts/build-camera-extension.sh",
     "scripts/sparkle", "scripts/dmg",
     "scripts/windows/package.ps1", "scripts/windows/installer.iss",
@@ -93,7 +94,7 @@ def parts():
              "$PY -m unittest discover -s scripts -p test_platform_contracts.py", "$PY scripts/tests/train_sim.py",
              what="release assets, PR description, contract harness and merge train checks"),
         Part("notices", "scripts", "scripts/third-party-notices.sh --check", what="third-party notices"),
-        Part("build", "release", "cargo build --locked --release -p isocast-daemon -p isocast-cli --bins --examples", what="the release engine and CLI"),
+        Part("build", "release", "cargo build --locked --release -p isocast-daemon -p isocast-cli -p isocast-vst3 --bins --examples", what="the release engine, CLI and VST3 helper"),
         Part("references", "dev", "cargo build --locked -p isocast-cli -p isocast-platform-contracts",
              "$PY scripts/reference-docs.py $TARGET/debug/isocast --check", what="CLI, setup and MCP references"),
         Part("clippy", "dev", "cargo clippy --locked --workspace --all-targets -- -D warnings",
@@ -532,6 +533,7 @@ class Run:
             # Pin the source host only on send (on() keeps auto so pick_host
             # still checks bench_lock and hw_busy).
             p = self.remote("build", "send", self.host["quiet"], "release/isocast", "release/isocastd",
+                            "release/isocast-vst3",
                             "release/examples/webrtc-receive", "debug/isocast-platform-contracts",
                             ISOCAST_BUILD_HOST=self.host["build"])
             if p is None:

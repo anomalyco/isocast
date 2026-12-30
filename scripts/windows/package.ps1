@@ -38,14 +38,14 @@ $CrtDir = (Resolve-Path $CrtDir).Path
 $appTarget = 'isocast-rune'
 # Payload name -> Cargo binary. The app is installed as isocast-ui.exe: the
 # shortcut, the updater and rollback all start it by that name.
-# isocastd starts the WGC/camera helper isocast-capture.exe and the browser
-# source helper isocast-browser.exe from its own folder.
+# isocastd starts its capture, browser and VST3 helpers from its own folder.
 $executables = [ordered]@{
     'isocast.exe' = 'isocast.exe'
     'isocastd.exe' = 'isocastd.exe'
     'isocast-ui.exe' = "$appTarget.exe"
     'isocast-capture.exe' = 'isocast-capture.exe'
     'isocast-browser.exe' = 'isocast-browser.exe'
+    'isocast-vst3.exe' = 'isocast-vst3.exe'
 }
 foreach ($name in $executables.Values) {
     if (-not (Test-Path -LiteralPath "$BinDir\$name" -PathType Leaf)) { throw "Missing executable: $BinDir\$name" }

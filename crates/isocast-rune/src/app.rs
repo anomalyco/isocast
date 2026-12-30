@@ -315,6 +315,7 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= canvas::poll(s);
     changed |= cues::poll(s, now, tx);
     changed |= history::poll(s, now, tx);
+    changed |= properties::poll(s, now, tx);
     shows::poll(s, now, tx);
     changed |= remote::poll(s, now, tx);
     changed |= hotkeys::poll(s, now, tx);

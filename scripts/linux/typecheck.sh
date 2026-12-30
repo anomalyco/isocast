@@ -58,4 +58,4 @@ fi
 cargo clippy --locked --all-targets --target x86_64-unknown-linux-gnu \
     -p isocast-rune -p isocast-chat -p isocast-remote -p isocast-surfaces -p isocast-ipc \
     -p isocast-platform-credentials -p isocast-browser-protocol -p isocast-browser-host \
-    -p isocast-mux -p isocast-openh264 -- -D warnings
+    -p isocast-mux -p isocast-openh264 -p isocast-vst3 -p isocast-vst3-protocol -- -D warnings
