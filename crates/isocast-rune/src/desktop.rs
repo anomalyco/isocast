@@ -5,7 +5,7 @@ mod quit;
 
 #[cfg(target_os = "macos")]
 pub(crate) use layout::preview_video_layer;
-pub use layout::{Layout, PreviewPrefs, PreviewResolution};
+pub use layout::{Layout, PreviewPrefs, PreviewResolution, ProjectorRate};
 pub(crate) use layout::{lines, path as prefs_path, read_prefs, stage_height, write_prefs};
 pub use menus::menus;
 pub(crate) use menus::{menu_actions, plain_command};
@@ -2433,6 +2433,122 @@ mod tests {
                 .update(|s, _| settings::open_at(s, "general/preview-rate"));
             desk.settle();
             desk.hides("Maximum width");
+        }
+    }
+
+    #[test]
+    fn projector_rate_pref_round_trips_edits_and_caps_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "isocast-projector-rate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("isocast-ui.json");
+        let mut layout = Layout::default();
+        assert_eq!(layout.preview.projector_rate, ProjectorRate::Canvas);
+        for (value, raw) in [
+            (ProjectorRate::Canvas, "canvas"),
+            (ProjectorRate::Fps30, "30"),
+            (ProjectorRate::Fps15, "15"),
+            (ProjectorRate::Canvas, "canvas"),
+        ] {
+            layout.preview.projector_rate = value;
+            layout.save_to(&path).unwrap();
+            assert_eq!(read_prefs(&path).unwrap()["projector_rate"], raw);
+            assert_eq!(Layout::load_from(&path).preview.projector_rate, value);
+        }
+        let mut bad = read_prefs(&path).unwrap();
+        bad["projector_rate"] = serde_json::json!("unknown");
+        write_prefs(&path, bad).unwrap();
+        assert_eq!(
+            Layout::load_from(&path).preview.projector_rate,
+            ProjectorRate::Canvas
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Searchable and editable in Settings without calling the engine.
+        for query in ["projector frame rate", "15"] {
+            let desk = settings_with(query);
+            desk.shows("Projector frame rate");
+            desk.shows("Up to 15 fps");
+        }
+        let mut desk = settings_with("projector frame rate");
+        desk.calls.clear();
+        desk.click("settings/projector-rate/2");
+        desk.click("settings/ok");
+        assert!(desk.rt.state.dialog.is_empty());
+        assert_eq!(
+            desk.rt.state.layout.preview.projector_rate,
+            ProjectorRate::Fps15
+        );
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+        // Caps single and multiview projector targets without raising slower
+        // canvases or coupling to the main preview's limit_fps toggle.
+        let with_fps = |target: &str, canvas_fps: u32, studio: bool| {
+            let mut app = connected_app(Some(target), studio);
+            let mut setup = app.session.setup.as_deref().unwrap().clone();
+            setup.canvas.fps = canvas_fps;
+            app.session
+                .confirm(Some(serde_json::to_value(setup).unwrap()), 2);
+            app.session.recompute();
+            app
+        };
+        let mut single = with_fps("program", 60, false);
+        single.layout.preview.limit_fps = true;
+        for (rate, expected) in [
+            (ProjectorRate::Canvas, 60),
+            (ProjectorRate::Fps30, 30),
+            (ProjectorRate::Fps15, 15),
+        ] {
+            single.layout.preview.projector_rate = rate;
+            let targets = projectors::targets(&single);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].3, expected, "60 fps canvas @ {rate:?}");
+        }
+
+        let mut slow = with_fps("program", 24, false);
+        for (rate, expected) in [
+            (ProjectorRate::Canvas, 24),
+            (ProjectorRate::Fps30, 24),
+            (ProjectorRate::Fps15, 15),
+        ] {
+            slow.layout.preview.projector_rate = rate;
+            assert_eq!(projectors::targets(&slow)[0].3, expected);
+        }
+
+        let mut fast = with_fps("program", 120, false);
+        for (rate, expected) in [
+            (ProjectorRate::Canvas, 60),
+            (ProjectorRate::Fps30, 30),
+            (ProjectorRate::Fps15, 15),
+        ] {
+            fast.layout.preview.projector_rate = rate;
+            assert_eq!(projectors::targets(&fast)[0].3, expected);
+        }
+
+        let mut multi = with_fps("multiview", 60, true);
+        for (rate, main_fps, scene_fps) in [
+            (ProjectorRate::Canvas, 60, 30),
+            (ProjectorRate::Fps30, 30, 30),
+            (ProjectorRate::Fps15, 15, 15),
+        ] {
+            multi.layout.preview.projector_rate = rate;
+            let targets = projectors::targets(&multi);
+            assert!(targets.iter().any(|(t, ..)| t == "program"));
+            assert!(targets.iter().any(|(t, ..)| t == "preview"));
+            assert!(targets.iter().any(|(t, ..)| t.starts_with("scene:")));
+            for (target, _, _, fps) in targets {
+                let want = if target.starts_with("scene:") {
+                    scene_fps
+                } else {
+                    main_fps
+                };
+                assert_eq!(fps, want, "{target} @ {rate:?}");
+            }
         }
     }
 }

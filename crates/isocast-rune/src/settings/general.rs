@@ -41,6 +41,12 @@ pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
         [(false, "Match canvas"), (true, "Up to 30 fps")],
         |d, limit| d.preview.limit_fps = limit,
     );
+    let projector_rate = choices(
+        "projector-rate",
+        Some(d.preview.projector_rate),
+        crate::desktop::ProjectorRate::OPTIONS,
+        |d, rate| d.preview.projector_rate = rate,
+    );
     let mut preview = vec![
         at("general/snapping", snapping),
         at(
@@ -48,6 +54,10 @@ pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
             setting("Snap distance", units(distance, "pt")),
         ),
         at("general/preview-rate", setting("Frame rate", rate)),
+        at(
+            "general/projector-rate",
+            setting("Projector frame rate", projector_rate),
+        ),
     ];
     let show_resolution = crate::preview::has_resolution_setting();
     if show_resolution {

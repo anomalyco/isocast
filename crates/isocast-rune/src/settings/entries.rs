@@ -361,6 +361,12 @@ const ENTRIES: &[Entry] = &[
     ),
     on(
         Page::General,
+        "general/projector-rate",
+        "Projector frame rate",
+        &["fps", "30", "15", "multiview", "cpu", "battery", "power"],
+    ),
+    on(
+        Page::General,
         "general/preview-resolution",
         "Preview resolution",
         &[

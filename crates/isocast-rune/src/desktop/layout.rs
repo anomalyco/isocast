@@ -67,11 +67,55 @@ impl PreviewResolution {
     }
 }
 
+/// Upper limit on the frame rate projector windows ask the engine for.
+/// `shared_frames` already caps viewers at 60 fps (and multiview scene tiles
+/// at 30 fps), so `Canvas` matches the canvas up to that limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProjectorRate {
+    #[default]
+    Canvas,
+    Fps30,
+    Fps15,
+}
+
+impl ProjectorRate {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::Canvas, "Match canvas"),
+        (Self::Fps30, "Up to 30 fps"),
+        (Self::Fps15, "Up to 15 fps"),
+    ];
+
+    pub const fn max_fps(self) -> Option<u32> {
+        match self {
+            Self::Canvas => None,
+            Self::Fps30 => Some(30),
+            Self::Fps15 => Some(15),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Canvas => "canvas",
+            Self::Fps30 => "30",
+            Self::Fps15 => "15",
+        }
+    }
+
+    pub fn from_pref(value: &Value) -> Self {
+        match value.as_str() {
+            Some("30") => Self::Fps30,
+            Some("15") => Self::Fps15,
+            _ => Self::Canvas,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PreviewPrefs {
     pub snapping: bool,
     pub distance: i32,
     pub limit_fps: bool,
+    pub projector_rate: ProjectorRate,
     pub resolution: PreviewResolution,
 }
 
@@ -81,6 +125,7 @@ impl Default for PreviewPrefs {
             snapping: true,
             distance: 8,
             limit_fps: false,
+            projector_rate: ProjectorRate::default(),
             resolution: PreviewResolution::default(),
         }
     }
@@ -180,6 +225,7 @@ impl Layout {
                 .round()
                 .clamp(1., 40.) as i32;
             l.preview.limit_fps = obj["preview_rate"] == "30";
+            l.preview.projector_rate = ProjectorRate::from_pref(&obj["projector_rate"]);
             l.preview.resolution = PreviewResolution::from_pref(&obj["preview_resolution"]);
         }
         l
@@ -208,6 +254,7 @@ impl Layout {
         } else {
             "canvas"
         });
+        obj["projector_rate"] = json!(self.preview.projector_rate.as_str());
         // Avoid writing a Linux-only "960" cap into macOS/Windows prefs files
         // that never had one, while still overwriting an existing value.
         if cfg!(target_os = "linux")
