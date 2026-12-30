@@ -141,12 +141,14 @@ pub fn targets(s: &App) -> Vec<(String, u32, u32, u32)> {
     let Some(p) = &v.projector else {
         return Vec::new();
     };
+    let cap = s.layout.preview.projector_rate.max_fps();
     tiles(s, p, (s.width, s.height))
         .into_iter()
         .filter_map(|tile| {
             let [_, _, w, h] = tile.picture;
             let px = |n: f32| ((n * v.scale).round() as u32).max(16);
-            Some((tile.target?, px(w), px(h), tile.fps))
+            let fps = cap.map_or(tile.fps, |cap| tile.fps.min(cap));
+            Some((tile.target?, px(w), px(h), fps))
         })
         .collect()
 }

@@ -141,9 +141,11 @@ impl App {
                 state.palette = palette::State::load();
             } else {
                 // Projectors run in their own process and share the saved
-                // preview width limit; desktop::save skips them so they never
+                // projector preferences; desktop::save skips them so they never
                 // overwrite the main window's layout.
-                state.layout.preview.resolution = desktop::Layout::load().preview.resolution;
+                let saved = desktop::Layout::load().preview;
+                state.layout.preview.projector_rate = saved.projector_rate;
+                state.layout.preview.resolution = saved.resolution;
             }
         }
         state

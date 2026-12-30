@@ -125,7 +125,7 @@ fn sync(s: &mut App, mut list: Projectors) {
 }
 
 /// Nudge open projector windows after saving UI preferences so they reload
-/// the updated preview width limit without reopening.
+/// the updated projector preferences without reopening.
 pub fn refresh_prefs(s: &App) {
     if s.headless || active(s) {
         return;
