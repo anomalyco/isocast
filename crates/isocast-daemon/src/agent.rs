@@ -96,6 +96,14 @@ pub(crate) fn caller_is_mcp() -> bool {
     crate::callers::request_by().is_some_and(|b| b == "mcp" || b.starts_with("mcp:"))
 }
 
+pub(crate) fn stream_key_fix(stream: &StreamStatus) -> String {
+    format!(
+        "a local person must set the key on the engine computer with `isocast stream key set \
+         --canvas {} --destination {}`",
+        stream.canvas, stream.id
+    )
+}
+
 impl Daemon {
     /// One compact answer to "what is set up, what works, what is broken".
     pub(crate) fn overview(&self) -> Overview {
@@ -2017,18 +2025,7 @@ fn analyze_problems(
             format!("canvases.{}.stream.{}", stream.canvas, stream.id)
         };
         if stream.enabled && !stream.key_set {
-            let fix = if is_mcp {
-                format!(
-                    "call {{\"method\":\"stream_key_set\",\"params\":{{\"destination\":{:?},\"key\":\"<key>\"}}}} (a person must provide the stream key from {}'s dashboard)",
-                    stream.id,
-                    stream.service.id()
-                )
-            } else {
-                format!(
-                    "store a stream key with stream_key_set (or `isocast stream key set`) for destination {:?} (a person must provide the key)",
-                    stream.id
-                )
-            };
+            let fix = stream_key_fix(stream);
             problems.push(Problem {
                 severity: ProblemSeverity::Warning,
                 location: loc.clone(),
@@ -3428,7 +3425,7 @@ mod tests {
         );
         // 8. Missing stream key
         assert!(
-            has("stream.main", "no stream key", "stream_key_set"),
+            has("stream.main", "no stream key", "isocast stream key set"),
             "{:?}",
             overview.problems
         );
@@ -3788,11 +3785,11 @@ mod tests {
             .find(|p| p.location == "stream.main")
             .unwrap();
         assert!(
-            key_p.fix.starts_with("call {\"method\":\"stream_key_set\""),
+            key_p.fix.contains("isocast stream key set"),
             "{}",
             key_p.fix
         );
-        assert!(key_p.fix.contains("a person must"), "{}", key_p.fix);
+        assert!(key_p.fix.contains("local person"), "{}", key_p.fix);
         let perm_p = ov
             .problems
             .iter()

@@ -846,16 +846,35 @@ impl Daemon {
         }
     }
 
-    /// A setup a network caller brings in (`new`, replacing `old`, by a
-    /// change, an import or a library switch): no developer settings
-    /// changed (a hard boundary), and every file, browser URL, recordings
-    /// folder and hotkey path it adds inside the roots (a guard rail).
-    /// Paths `old` already has pass (the user put them there). Local
-    /// callers pass.
+    /// Check a restricted caller's proposed setup against the live one.
+    /// Developer settings and stream destinations cannot change. Every new
+    /// file, browser URL, recording folder and hotkey path must be inside
+    /// the roots. Existing paths pass (the user put them there).
     pub(crate) fn check_setup(&self, new: &Setup, old: Option<&Setup>) -> Result<(), RpcError> {
         if callers::is_local_unrestricted() {
             return Ok(());
         }
+        self.check_setup_change(new, old, false)
+    }
+
+    pub(crate) fn check_setup_change(
+        &self,
+        new: &Setup,
+        old: Option<&Setup>,
+        collection_only: bool,
+    ) -> Result<(), RpcError> {
+        // The live setup is authoritative wherever the layout exists.
+        let saved = if collection_only
+            || new
+                .extra_canvas_ids()
+                .into_iter()
+                .any(|id| old.is_none_or(|old| !old.has_canvas(id)))
+        {
+            self.saved_profile()?
+        } else {
+            None
+        };
+        callers::check_streams(old, new, saved.as_ref(), collection_only)?;
         let default_developer = isocast_protocol::developer::DeveloperSettings::default();
         if new.developer != *old.map_or(&default_developer, |old| &old.developer) {
             return Err(refused(format!(

@@ -237,18 +237,19 @@ pub enum Method {
     /// others keep going. Returns their final [`Streaming`] status. Its
     /// params are optional.
     StreamStop(Option<StreamStartParams>),
-    /// Keep a stream key in the Keychain for the live setup's service (or
-    /// the one given). It is never logged, shown or returned. Returns
-    /// [`StreamKey`].
+    /// Store a stream key for the live setup's service or the one given.
+    /// Only a local person can do this. The key is never logged, shown or
+    /// returned. Returns [`StreamKey`].
     StreamKeySet(Box<StreamKeyParams>),
-    /// Remove a stored stream key. Returns [`StreamKey`].
+    /// Remove a stored stream key. Only a local person can do this.
+    /// Returns [`StreamKey`].
     StreamKeyClear(Box<StreamKeyTarget>),
     /// Add a stream destination to the live setup (making its `[stream]`
-    /// section, as the main destination, if it has none). Returns
+    /// section, as the main destination, if it has none). Local person only. Returns
     /// [`StreamDestinations`].
     StreamDestinationAdd(Box<StreamDestinationParams>),
     /// Remove a stream destination from the live setup (not `main`: turn it
-    /// off instead, or remove the whole `[stream]`). Returns
+    /// off instead, or remove the whole `[stream]`). Local person only. Returns
     /// [`StreamDestinations`].
     StreamDestinationRemove {
         id: String,
@@ -258,7 +259,9 @@ pub enum Method {
         canvas: CanvasId,
     },
     /// Change a stream destination (`id` required; `main` changes the
-    /// `[stream]` section itself). Returns [`StreamDestinations`].
+    /// `[stream]` section itself). Only a local person can change the service,
+    /// server, additional destinations or another canvas's stream settings.
+    /// Returns [`StreamDestinations`].
     StreamDestinationSet(Box<StreamDestinationParams>),
     /// Add a canvas to the live setup (#84): `vertical` turns on its
     /// `[vertical]` canvas, any other id adds a `[[canvases]]` entry
@@ -1067,8 +1070,7 @@ pub struct StreamDestinations {
     pub id: Option<String>,
     /// Every destination, the main one first.
     pub destinations: Vec<StreamStatus>,
-    /// Things to know, like a stream key cleared because the server
-    /// changed from another computer.
+    /// Notes from applying the change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

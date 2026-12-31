@@ -2,7 +2,7 @@
 //! (docs/remote-engines.md, decisions 4, 13, 15 and 20): `handle` and the
 //! obs-websocket bridge set it for each request, and the methods that
 //! treat callers differently read it here — local-only refusals, stream
-//! keys cleared when a network caller moves a destination, and the `by`
+//! destination checks for restricted callers, and the `by`
 //! that events carry.
 
 use std::cell::RefCell;
@@ -122,6 +122,8 @@ pub(crate) fn person_only_refusal(method: &Method) -> Option<RpcError> {
         | Method::WebsocketEnable(_)
         | Method::WebsocketDisable
         | Method::FolderRootsSet(_)
+        | Method::StreamKeySet(_)
+        | Method::StreamKeyClear(_)
         | Method::PluginAdd(_)
         | Method::PluginRemove(_)
         | Method::PluginSetEnabled(_)
@@ -129,6 +131,11 @@ pub(crate) fn person_only_refusal(method: &Method) -> Option<RpcError> {
         | Method::VirtualCameraRemove
         | Method::DebugSet(_)
         | Method::Shutdown => ("", false),
+        Method::StreamDestinationAdd(params) | Method::StreamDestinationSet(params)
+            if params.server.is_some() =>
+        {
+            (" with a server override", false)
+        }
         Method::BugReport(params) if params.submit => (" with submit", false),
         Method::LibraryImportObs(params) if params.stream_key => (" with stream_key", false),
         Method::SpeedTest(params) if params.allow_live => (" with allow_live", false),
@@ -159,19 +166,6 @@ pub(crate) fn person_only_refusal(method: &Method) -> Option<RpcError> {
             machine_name()
         ),
     })
-}
-
-/// `message` (a refusal after keys were cleared) with the keys already
-/// cleared, so nobody is told nothing changed when keys are gone.
-pub(crate) fn with_cleared(message: String, cleared: &[String]) -> String {
-    if cleared.is_empty() {
-        return message;
-    }
-    format!(
-        "{message} (the change wasn't made, but these stream keys were already cleared and must \
-         be set again: {})",
-        cleared.join("; ")
-    )
 }
 
 /// The method's name, as requests spell it.
@@ -299,333 +293,93 @@ pub(crate) fn session_token(number: u64) -> String {
     format!("{run:016x}-{number}")
 }
 
-/// A stream destination added or changed in `service` or `server`.
-pub(super) struct MovedDestination {
-    canvas: CanvasId,
-    id: String,
-    account: String,
-    /// Previous account when an existing destination of the same id and
-    /// service moved to a differently scoped `server`. Never deleted for
-    /// remote callers; checked for MCP callers so they cannot redirect a
-    /// configured, keyed destination to another server.
-    previous_account: Option<String>,
-}
-
-fn collect_moved(
+/// A collection only selects layouts. Check each absent canvas against
+/// the profile on disk. Direct edits must also keep every live stream.
+pub(crate) fn check_streams(
     before: Option<&Setup>,
-    canvas: CanvasId,
-    settings: &StreamSettings,
-    moved: &mut Vec<MovedDestination>,
-) {
-    let old = before
-        .and_then(|before| before.stream_of(canvas))
-        .map(|settings| settings.resolve_canvas(canvas))
-        .unwrap_or_default();
-    for destination in settings.resolve_canvas(canvas) {
-        let prior = old.iter().find(|old| old.id == destination.id);
-        let same = prior.is_some_and(|old| {
-            old.settings.service == destination.settings.service
-                && old.settings.server == destination.settings.server
+    after: &Setup,
+    saved: Option<&isocast_protocol::library::Profile>,
+    collection_only: bool,
+) -> Result<(), RpcError> {
+    check_main_stream(before, after.stream.as_ref())?;
+    for id in after
+        .extra_canvas_ids()
+        .into_iter()
+        .chain(before.into_iter().flat_map(Setup::extra_canvas_ids))
+    {
+        let parked = saved.and_then(|profile| {
+            let output = if id.is_vertical() {
+                profile.vertical.as_ref()
+            } else {
+                profile
+                    .canvases
+                    .iter()
+                    .find(|row| row.id.as_deref() == Some(id.as_str()))
+            };
+            output.and_then(|row| row.stream.as_ref())
         });
-        if !same {
-            let previous_account = prior
-                .filter(|old| {
-                    old.settings.service == destination.settings.service
-                        && old.key_account != destination.key_account
-                })
-                .map(|old| old.key_account.clone());
-            moved.push(MovedDestination {
-                canvas,
-                id: destination.id,
-                account: destination.key_account,
-                previous_account,
-            });
+        let prior = match before.and_then(|old| old.extra_canvas(id)) {
+            Some(canvas) => canvas.stream.as_ref(),
+            None => parked,
+        };
+        let next = if collection_only && !after.has_canvas(id) {
+            parked
+        } else {
+            after.stream_of(id)
+        };
+        if prior != next {
+            return Err(stream_refusal(&format!("canvas {id}.stream")));
         }
     }
+    Ok(())
 }
 
-/// Every stream destination of `after` whose server or service isn't what
-/// it was in `before` (or that is new), with its Keychain account then.
-pub(super) fn moved_destinations(
+fn check_main_stream(
     before: Option<&Setup>,
-    after: Option<&Setup>,
-) -> Vec<MovedDestination> {
-    let Some(after) = after else {
-        return Vec::new();
-    };
-    let mut moved = Vec::new();
-    for canvas in after.canvas_ids() {
-        if let Some(settings) = after.stream_of(canvas) {
-            collect_moved(before, canvas, settings, &mut moved);
+    stream: Option<&StreamSettings>,
+) -> Result<(), RpcError> {
+    match (before.and_then(|setup| setup.stream.as_ref()), stream) {
+        (None, None) => Ok(()),
+        (Some(a), Some(b))
+            if a.service == b.service
+                && a.server == b.server
+                && a.destinations == b.destinations =>
+        {
+            Ok(())
         }
+        _ => Err(stream_refusal(
+            "stream.service, stream.server or stream.destinations",
+        )),
     }
-    moved
 }
 
-/// Like [`moved_destinations`], including parked `vertical` and `canvases`
-/// stream settings on a `Profile` that `Setup::from_parts` would omit.
-fn moved_profile_destinations(
+/// A profile can also hold streams for canvases absent from the collection.
+/// They disappear in `Setup::from_parts` but can become active on a later switch.
+pub(crate) fn check_profile_streams(
     before: Option<&Setup>,
     profile: &isocast_protocol::library::Profile,
-) -> Vec<MovedDestination> {
-    let mut moved = Vec::new();
-    if let Some(settings) = &profile.stream {
-        collect_moved(before, CanvasId::Main, settings, &mut moved);
-    }
-    if let Some(settings) = profile.vertical.as_ref().and_then(|v| v.stream.as_ref()) {
-        collect_moved(before, CanvasId::Vertical, settings, &mut moved);
-    }
-    for extra in &profile.canvases {
-        if let Some(settings) = &extra.stream
-            && let Some(id) = &extra.id
-            && let Ok(canvas) = CanvasId::parse(id)
-        {
-            collect_moved(before, canvas, settings, &mut moved);
+) -> Result<(), RpcError> {
+    check_main_stream(before, profile.stream.as_ref())?;
+    for output in profile.vertical.iter().chain(&profile.canvases) {
+        let Some(stream) = &output.stream else {
+            continue;
+        };
+        let id = output.id.as_deref().unwrap_or("vertical");
+        let prior = CanvasId::parse(id)
+            .ok()
+            .and_then(|canvas| before?.stream_of(canvas));
+        if prior != Some(stream) {
+            return Err(stream_refusal(&format!("profile canvas {id}.stream")));
         }
     }
-    moved
+    Ok(())
 }
 
-fn destination_label(canvas: CanvasId, id: &str) -> String {
-    if canvas.is_main() {
-        format!("stream destination {id:?}")
-    } else {
-        format!("stream destination {id:?} on canvas {canvas}")
-    }
-}
-
-fn refuse_plugin_moved(moved: &[MovedDestination]) -> Result<(), RpcError> {
-    let Some(plugin) = PluginCaller::current() else {
-        return Ok(());
-    };
-    let Some(first) = moved.first() else {
-        return Ok(());
-    };
-    let env_note = if std::env::var(KEY_ENV).is_ok_and(|key| !key.trim().is_empty()) {
-        format!(" ({KEY_ENV} is set in the engine's environment and cannot be cleared)")
-    } else {
-        String::new()
-    };
-    Err(RpcError {
+fn stream_refusal(field: &str) -> RpcError {
+    RpcError {
         code: RpcError::NOT_PERMITTED,
         message: format!(
-            "{}: plugin {plugin} can't add or change a stream destination's server or \
-             service{env_note}; change it on {} so stored stream keys stay protected",
-            destination_label(first.canvas, &first.id),
-            machine_name()
+            "{field}: a local person must configure stream destinations in Isocast or with the CLI"
         ),
-    })
-}
-
-/// Refuse a plugin's change if it adds or changes any stream destination's
-/// `service` or `server` (instead of wiping the user's stored stream key).
-pub(crate) fn plugin_stream_refusal(
-    before: Option<&Setup>,
-    after: Option<&Setup>,
-) -> Result<(), RpcError> {
-    if PluginCaller::current().is_none() {
-        return Ok(());
     }
-    refuse_plugin_moved(&moved_destinations(before, after))
-}
-
-impl Daemon {
-    /// Decision 13, failing closed (decision 25): when a network caller
-    /// changes a destination's server or service (or adds one), every
-    /// credential it would publish with is removed before the change is
-    /// made: the key stored for it, and one an older Isocast stored under
-    /// the legacy service (it would be moved over and used). Plugins and MCP
-    /// callers are refused when a key or `ISOCAST_STREAM_KEY` applies (plugins
-    /// on any move) so they can neither redirect nor wipe stored keys.
-    /// Refused instead, with nothing changed, when that can't be done or
-    /// checked, or when `ISOCAST_STREAM_KEY` (which every destination uses)
-    /// is set. Local non-plugin, non-MCP callers keep their keys. Returns the
-    /// notes for the reply; the caller publishes them as warning events once
-    /// the state lock is let go. Called holding the state lock, after
-    /// everything else that can refuse the change, so no stream can start on
-    /// the new server with the old key.
-    pub(crate) fn clear_moved_keys(
-        &self,
-        before: Option<&Setup>,
-        after: Option<&Setup>,
-    ) -> Result<Vec<String>, RpcError> {
-        if is_local_unrestricted() {
-            return Ok(Vec::new());
-        }
-        let moved = moved_destinations(before, after);
-        self.handle_moved_keys(&moved, true)
-    }
-
-    /// Like [`Self::clear_moved_keys`], checking all stream destinations in
-    /// `profile` including parked `vertical` and extra `canvases`.
-    pub(crate) fn clear_moved_profile_keys(
-        &self,
-        before: Option<&Setup>,
-        profile: &isocast_protocol::library::Profile,
-    ) -> Result<Vec<String>, RpcError> {
-        if is_local_unrestricted() {
-            return Ok(Vec::new());
-        }
-        let moved = moved_profile_destinations(before, profile);
-        self.handle_moved_keys(&moved, true)
-    }
-
-    /// Refuse importing a `profile` from a plugin, MCP or network caller when
-    /// it adds or moves a stream destination that would inherit a stored key
-    /// or `ISOCAST_STREAM_KEY`, without clearing any live key.
-    pub(crate) fn refuse_moved_profile_keys(
-        &self,
-        before: Option<&Setup>,
-        profile: &isocast_protocol::library::Profile,
-    ) -> Result<(), RpcError> {
-        if is_local_unrestricted() {
-            return Ok(());
-        }
-        let moved = moved_profile_destinations(before, profile);
-        self.handle_moved_keys(&moved, false).map(drop)
-    }
-
-    fn handle_moved_keys(
-        &self,
-        moved: &[MovedDestination],
-        clear: bool,
-    ) -> Result<Vec<String>, RpcError> {
-        let has_env_key = std::env::var(KEY_ENV).is_ok_and(|key| !key.trim().is_empty());
-        handle_moved_keys_with(moved, clear, has_env_key, has_secret, delete_secret)
-    }
-}
-
-pub(super) fn handle_moved_keys_with(
-    moved: &[MovedDestination],
-    clear: bool,
-    has_env_key: bool,
-    mut has_key: impl FnMut(&str, &str) -> Result<bool>,
-    mut delete_key: impl FnMut(&str, &str) -> Result<bool>,
-) -> Result<Vec<String>, RpcError> {
-    let caller = current();
-    let plugin = PluginCaller::current();
-    let mcp = plugin.is_none() && is_mcp();
-    if is_local_unrestricted() || moved.is_empty() {
-        return Ok(Vec::new());
-    }
-    refuse_plugin_moved(moved)?;
-    let machine = machine_name();
-    let refuse = |message: String| RpcError {
-        code: RpcError::NOT_PERMITTED,
-        message,
-    };
-    if has_env_key {
-        let from = if mcp {
-            "from an MCP client"
-        } else {
-            "from another computer"
-        };
-        let id = &moved[0].id;
-        return Err(refuse(format!(
-            "stream destination {id:?}: its server or service can't change {from} while {KEY_ENV} \
-             is set in the engine's environment (every destination streams with it, and it can't \
-             be cleared); change it on {machine}"
-        )));
-    }
-    // MCP callers are refused instead of wiping the user's stored stream keys.
-    let clear = clear && !mcp;
-    let who = plugin
-        .map(|id| format!("plugin {id}"))
-        .or_else(|| caller.by())
-        .unwrap_or_default();
-    let mut services = vec![key_service()];
-    if key_service() != LEGACY_KEY_SERVICE {
-        services.push(LEGACY_KEY_SERVICE);
-    }
-    // First every check, so a check that fails changes nothing.
-    let mut doomed = Vec::new();
-    for entry in moved {
-        let accounts = std::iter::once(entry.account.as_str())
-            .chain(entry.previous_account.as_deref().filter(|_| mcp));
-        for account in accounts {
-            for &service in &services {
-                let stored = has_key(service, account).map_err(|err| {
-                    refuse(format!(
-                        "{}: its server or service changes, but whether a stream key is stored \
-                         for it couldn't be checked ({err:#}); nothing changed. Change it on \
-                         {machine}",
-                        destination_label(entry.canvas, &entry.id)
-                    ))
-                })?;
-                if stored {
-                    doomed.push((entry.canvas, entry.id.clone(), account.to_string(), service));
-                }
-            }
-        }
-    }
-    if !clear {
-        if let Some((canvas, id, _, _)) = doomed.first() {
-            let message = if mcp {
-                format!(
-                    "{}: an MCP client can't add or move a stream destination that has a stored \
-                     stream key; change it in Isocast or with `isocast` on {machine}",
-                    destination_label(*canvas, id)
-                )
-            } else {
-                format!(
-                    "{}: importing a profile from another computer can't add or move a \
-                     destination that already has a stored stream key; clear the key first or \
-                     import it on {machine}",
-                    destination_label(*canvas, id)
-                )
-            };
-            return Err(refuse(message));
-        }
-        return Ok(Vec::new());
-    }
-    // Then the deletions; one that fails says truthfully which keys
-    // are already gone (the setup itself isn't changed).
-    let mut cleared: Vec<(CanvasId, String)> = Vec::new();
-    for (canvas, id, account, service) in doomed {
-        if let Err(err) = delete_key(service, &account) {
-            // Invalidate cached offline key status after any partial delete.
-            forget_key_problem();
-            let gone: Vec<String> = cleared
-                .iter()
-                .map(|(c, i)| destination_label(*c, i))
-                .collect();
-            return Err(refuse(format!(
-                "{}: its server or service changes, but its stream key couldn't be cleared \
-                 ({err:#}), so the change wasn't made{}. Clear it or change the destination \
-                 on {machine}",
-                destination_label(canvas, &id),
-                if gone.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; the stream keys of {} were already cleared and must be set again",
-                        gone.join(", ")
-                    )
-                }
-            )));
-        }
-        if !cleared.iter().any(|(c, i)| *c == canvas && *i == id) {
-            cleared.push((canvas, id));
-        }
-    }
-    if !cleared.is_empty() {
-        forget_key_problem();
-    }
-    let mut notes = Vec::new();
-    for (canvas, id) in cleared {
-        let canvas_flag = if canvas.is_main() {
-            String::new()
-        } else {
-            format!(" --canvas {canvas}")
-        };
-        let note = format!(
-            "{}: its stream key was cleared because {who} changed its server or service \
-             from another computer; set the key again (`isocast stream key set \
-             --destination {id}{canvas_flag}`) before streaming there",
-            destination_label(canvas, &id)
-        );
-        isocast_diagnostics::diagnostic!("warn"; "isocastd: {note}");
-        notes.push(note);
-    }
-    Ok(notes)
 }

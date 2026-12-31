@@ -12,7 +12,7 @@ By default it offers seven tools; see
 [Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,
 each method of the API the app and the CLI use is its own tool:
 
-128 tools. Arguments marked required must be given; ids, not names,
+124 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -64,7 +64,7 @@ Generate a sanitized offline bug-report zip or preview every included file. Incl
 
 ## canvas_add
 
-Add a canvas (#84) to stream or record another shape of the show at once, like 9:16 for Shorts/TikTok beside a 16:9 main canvas: canvas "vertical" turns on the [vertical] canvas, any other id adds a [[canvases]] entry. Optional name, width/height (default 1080x1920), fps (else main's), follow_main (default true: shows the main scene, letterboxed unless a scene has an arrangement for it under scenes[].canvases.<id>; false: it switches its own scenes with switch_scene/preview/take and canvas), record. Then add its stream destinations with stream_destination_add and canvas set to its id (each destination its own key, bitrate, size, rate control, keyframes and audio bitrate; equal ones share one encoder). Returns every canvas.
+Add a canvas (#84) to stream or record another shape of the show at once, like 9:16 for Shorts/TikTok beside a 16:9 main canvas: canvas "vertical" turns on the [vertical] canvas, any other id adds a [[canvases]] entry. Optional name, width/height (default 1080x1920), fps (else main's), follow_main (default true: shows the main scene, letterboxed unless a scene has an arrangement for it under scenes[].canvases.<id>; false: it switches its own scenes with switch_scene/preview/take and canvas), record. A local person sets up the canvas's stream destinations and keys. Returns every canvas.
 
 | Argument | Type | Description |
 |---|---|---|
@@ -79,7 +79,7 @@ Add a canvas (#84) to stream or record another shape of the show at once, like 9
 
 ## canvas_remove
 
-Remove a canvas with its scene arrangements, recording and stream destinations (not while it records or streams; its keys stay in the Keychain). Returns every canvas left.
+Remove a canvas with its scene arrangements while idle. A local person must remove a canvas with stream destinations. Returns every canvas left.
 
 | Argument | Type | Description |
 |---|---|---|
@@ -87,7 +87,7 @@ Remove a canvas with its scene arrangements, recording and stream destinations (
 
 ## canvas_set
 
-Change a canvas ("vertical" or a [[canvases]] id): name, width/height, fps, follow_main, record, or `clear` some of name, fps, stream. Size and frame rate wait while it records or streams. Returns every canvas.
+Change a canvas ("vertical" or a [[canvases]] id): name, width/height, fps, follow_main, record, or `clear` name or fps. Size and frame rate wait while it records or streams. Returns every canvas.
 
 | Argument | Type | Description |
 |---|---|---|
@@ -116,17 +116,6 @@ Leave Studio Mode by clearing its staged preview. Program stays on air.
 | Argument | Type | Description |
 |---|---|---|
 | `canvas` | CanvasId | "main" (the default) or "vertical". |
-
-## clear_stream_key
-
-Remove the stored stream key for a streaming service (the live setup's by default).
-
-| Argument | Type | Description |
-|---|---|---|
-| `canvas` | CanvasId | "main" (the default, [stream]) or "vertical" ([vertical.stream]). |
-| `destination` | string (optional) | A destination ("main", or an id from get_status's streams). |
-| `server` | string (optional) | For "custom": the server the key belongs to. |
-| `service` | StreamService | The service; the live setup's [stream] service if absent. |
 
 ## close_projector
 
@@ -213,7 +202,7 @@ Developer mode, for testing a build locally. With no arguments, read it: whether
 
 ## discover_obs
 
-Find OBS Studio's scene collections and profiles on this Mac (its settings folder, or `folder`) without importing anything: each collection with scene and source counts and the profile an import would use (`profile`, a basic.ini path), each profile's canvas, frame rate, recording encoder, format and folder, and stream service and bitrate (never the key; `key_in_file` says OBS keeps one in plain text), and files that couldn't be read. Offer the collections to the user, then import_obs_collection_or_profile with the collection's `file` and its `profile` (stream_key only if the user agreed to move the key).
+Find OBS Studio's scene collections and profiles on this Mac (its settings folder, or `folder`) without importing anything: each collection with scene and source counts and the profile an import would use (`profile`, a basic.ini path), each profile's canvas, frame rate, recording encoder, format and folder, and stream service and bitrate (never the key; `key_in_file` says OBS keeps one in plain text), and files that couldn't be read. Offer the collections to the user, then import_obs_collection_or_profile with the collection's `file` and its `profile`. Only a local person can import a stream key or change destinations.
 
 | Argument | Type | Description |
 |---|---|---|
@@ -456,7 +445,7 @@ Add an OBS Studio scene collection (its name in OBS's scenes folder, or an absol
 | `height` | integer (optional) |  |
 | `name` | string (optional) | The name to give them; OBS's if absent. |
 | `profile` | string (optional) | An OBS profile: its name, its folder or its basic.ini path. |
-| `stream_key` | boolean | Move the stream key OBS keeps in plain text in the profile's service.json into the Keychain, for the imported profile's service (only when the user agreed to it). Without it the key stays behind. |
+| `stream_key` | boolean | Move the stream key OBS keeps in plain text in the profile's service.json into the Keychain for the imported service. Only a local person can do this. Leave false to keep the key in OBS. |
 | `switch` | boolean | Switch to what was imported (refused while recording or streaming). |
 | `width` | integer (optional) | Import the collection onto a canvas this wide and high, scaling positions and sizes about the centre; its own canvas if absent. |
 
@@ -798,18 +787,6 @@ Choose the audio tracks of one source's ISO file in the live setup (recording.is
 | `audio` | array (optional) | The audio sources' ids that file carries, in track order ([] for no audio). Null or absent puts it back to recording.iso.audio (or, without that list, the source's own sound). |
 | `source` (required) | string | The id of a video source in the live setup: its ISO file. |
 
-## set_stream_key
-
-Keep a stream key in the macOS Keychain for a streaming service (the live setup's by default). It is never written to setups, logs or status. Returns where it is kept, not the key.
-
-| Argument | Type | Description |
-|---|---|---|
-| `canvas` | CanvasId | "main" (the default, [stream]) or "vertical" ([vertical.stream]): each canvas keeps its own keys. |
-| `destination` | string (optional) | A destination ("main", or an id from get_status's streams): its own key (with service and server only for one not applied yet). |
-| `key` (required) | string | The stream key from the service's dashboard. It goes into the Keychain and is never shown again; prefer `isocast stream key set` in a terminal, which keeps it out of this conversation. |
-| `server` | string (optional) | For "custom": the server it belongs to (rtmp://host/app). |
-| `service` | StreamService | The service it is for; the live setup's [stream] service if absent. |
-
 ## show_chapters
 
 Generate YouTube-ready chapters from a show's scenes and markers, aligned to a stream destination clock (e.g. 'main') or recording take clock (e.g. 'take-1'). Returns chapter text (omitted when fewer than 3 chapters), structured chapters and notes.
@@ -897,37 +874,9 @@ Stop streaming (to every destination, or `only` those ids; the others keep going
 | `canvas` | CanvasId | Which canvas streams: `main` (the default: the program to `[stream]`) or `vertical` (the vertical program to `[vertical.stream]`). A stop leaves the other canvas's streams alone. |
 | `only` | list of string | Destination ids (`main` and the ids in `stream.destinations`); every enabled one (or for a stop, every one streaming) if empty. A destination named here starts even if it is turned off. |
 
-## stream_destination_add
-
-Add a stream destination to the live setup: a service (twitch, youtube, kick, facebook, custom), its server (custom and kick need one; never with the key in it), optional id (made from the service), enabled, and its own video_bitrate_kbps or width/height (else the main destination's; a different bitrate or size needs an encoder of its own, refused at start when this Mac's encoders lack room). The first one becomes the [stream] section itself (id main). Then set_stream_key with its destination id. Returns every destination's status.
-
-| Argument | Type | Description |
-|---|---|---|
-| `audio_bitrate_kbps` | integer (optional) | Its own AAC bitrate. |
-| `canvas` | CanvasId | Which canvas's destinations: `main` (the default, `[stream]`), `vertical` (`[vertical.stream]`) or a `[[canvases]]` id (its `stream`), a canvas the live setup must have. |
-| `clear` | list of string | Fields to reset: `server` (to the service's), `video_bitrate_kbps`, `size`, `rate_control`, `keyframe_interval_seconds` and `audio_bitrate_kbps` (to the main destination's; for `main`, the defaults). |
-| `enabled` | boolean (optional) |  |
-| `height` | integer (optional) |  |
-| `id` | string (optional) | The destination's id. For `add`, made from the service if absent (`youtube`, `youtube-2`); required for `set`. |
-| `keyframe_interval_seconds` | integer (optional) | Its own seconds between keyframes. |
-| `rate_control` | RateControl | Its own rate control (#84); the main destination's if absent. |
-| `server` | string (optional) |  |
-| `service` | StreamService | Required for `add`. |
-| `video_bitrate_kbps` | integer (optional) |  |
-| `width` | integer (optional) |  |
-
-## stream_destination_remove
-
-Remove a stream destination by id (not main: turn it off with stream_destination_set instead; not while it streams). Its stored key stays in the Keychain until clear_stream_key. Returns every destination's status.
-
-| Argument | Type | Description |
-|---|---|---|
-| `canvas` | CanvasId | "main" (the default, [stream]) or "vertical" ([vertical.stream]). |
-| `id` (required) | string | The destination's id, from get_status's streams (or vertical_streams, with canvas "vertical"). |
-
 ## stream_destination_set
 
-Change a stream destination by id (main is the [stream] section): service, server, enabled, video_bitrate_kbps, width/height, rate_control, keyframe_interval_seconds, audio_bitrate_kbps, or `clear` some of those. With canvas, that canvas's destinations (vertical or a [[canvases]] id). Takes effect at its next start. Returns every destination's status.
+Change the main stream's enabled flag or encoder settings (id main). A local person configures the service, server, other destinations and other canvases' streams. Returns every destination's status.
 
 | Argument | Type | Description |
 |---|---|---|

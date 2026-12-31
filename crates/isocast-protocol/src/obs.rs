@@ -899,7 +899,7 @@ fn stream_settings(profile: &Profile, findings: &mut Findings) -> Option<StreamS
     let stream: StreamSettings = serde_json::from_value(settings).ok()?;
     findings.notes.push(format!(
         "the profile streams to {}; its stream key stays in OBS: set it with `isocast stream key \
-         set` (MCP: set_stream_key)",
+         set`",
         stream.server.as_deref().unwrap_or_else(|| service.id())
     ));
     Some(stream)
@@ -1043,7 +1043,7 @@ fn plugin_destinations(
     if imported > 0 {
         findings.notes.push(format!(
             "{what}: {} made into stream destinations; keys stay in OBS: set each with \
-             `isocast stream key set --destination ID` (MCP: set_stream_key)",
+             `isocast stream key set --destination ID`",
             crate::counted(imported, "output")
         ));
     }

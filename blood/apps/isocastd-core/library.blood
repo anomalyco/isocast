@@ -44,12 +44,72 @@ priv fn current(lib: isocast.library.Library, kind: isocast.library.Kind) -> str
     "default"
 }
 
-priv fn save_collection(s: Server) needs { mediaio.Storage } fails { Fault } {
+priv fn saved_profile(s: Server, repair: bool) -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let name = "${current(s.book.lib, .Profile)}.json"
+    let path = "${s.book.dir}/profiles/$name"
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(data) => data,
+        .Err(e) => {
+            if e.kind is .NotFound { return isocast.proto.object([]) }
+            fail isocast.proto.invalid("profile unreadable: $name")
+        },
+    }
+    let raw = std.text.from_utf8_slice(bytes) ?? ""
+    if (try std.json.Value.parse(raw)) is .Ok(saved) && saved.is_object() { return saved }
+    if !repair { fail isocast.proto.invalid("profile invalid: $name") }
+    // Keep the original in place until the fresh profile lands atomically.
+    loop (n: u64 = 1) {
+        match try std.sys.Fs.copy_file_with(path, "$path.damaged-$n", std.sys.CopyOptions { overwrite: .FailIfExists }) {
+            .Ok(_) => break isocast.proto.object([]),
+            .Err(e) => if e.kind is .Exists { continue(n+1) } else { fail isocast.proto.invalid("cannot preserve damaged profile: $name") },
+        }
+    }
+}
+
+// A legacy list entry can be parked, but only the dedicated slot can
+// supply a returning vertical canvas. The decoder otherwise flattens both.
+priv fn profile_outputs(s: Server, saved: std.json.Value) -> Vec<isocast.proto.Canvas> fails { isocast.proto.RpcError } {
+    let listed = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "canvases")).any { row => isocast.proto.text(row, "id", "") == "vertical" }
+    let doc = if listed { assigned(saved, "vertical", .Null) } else { saved.clone() }
+    let parsed = isocast.proto.from_setup(doc) ?? fail isocast.proto.invalid("profile invalid: ${current(s.book.lib, .Profile)}.json")
+    if listed || isocast.proto.get(doc, "vertical").is_object() { return parsed.canvases }
+    [row.clone() for row in parsed.canvases if row.id != "vertical"]
+}
+
+// Live outputs win, even when a person cleared a stream. Only take
+// complete entries from disk for canvases missing from this collection.
+priv fn current_profile(s: Server, saved: std.json.Value) -> std.json.Value {
+    let profile = part(s.ctl.setup.raw, true)
+    if !isocast.proto.get(s.ctl.setup.raw, "vertical").is_object() {
+        profile = assigned(profile, "vertical", isocast.proto.get(saved, "vertical"))
+    }
+    let rows = isocast.proto.items(isocast.proto.get(profile, "canvases"))
+    for output in isocast.proto.items(isocast.proto.get(saved, "canvases")) {
+        let id = isocast.proto.text(output, "id", "")
+        if !id.is_empty() && !(rows.any { row => isocast.proto.text(row, "id", "") == id }) { rows.push(output.clone()) }
+    }
+    if !rows.is_empty() { profile = assigned(profile, "canvases", isocast.proto.array(rows)) }
+    profile
+}
+
+// This authority is issued only for a collection paired with the same
+// profile. History and ordinary edits still check removals.
+priv fn collection_target(s: Server, caller: isocast.proto.Caller, doc: std.json.Value) -> (isocast.proto.Caller, std.json.Value)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let saved = saved_profile(s, false)?
+    let limits = isocast.proto.install_limits(caller)
+    limits.profile_outputs = profile_outputs(s, saved)?
+    limits.collection_only = true
+    (with_limits(caller, move limits), join_parts(part(doc, false), current_profile(s, saved)))
+}
+
+priv fn save_collection(s: Server) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let dir = s.book.dir
     atomic("$dir/collections/${s.book.collection}.toml", collection_text(s.ctl.setup.raw))?
     let profile = current(s.book.lib, .Profile)
-    let named = s.book.lib.get(.Profile, profile) ?? fail fault("profile unavailable")
-    atomic("$dir/profiles/$profile.json", assigned(part(s.ctl.setup.raw, true), "name", isocast.proto.string(named.name)).encode())?
+    let named = s.book.lib.get(.Profile, profile) ?? fail fault("profile unavailable: $profile.json")
+    let saved = saved_profile(s, true) catch { e => fail fault(e.message) }
+    atomic("$dir/profiles/$profile.json", assigned(current_profile(s, saved), "name", isocast.proto.string(named.name)).encode())?
 }
 
 // Keep a legacy collection editable: Cover fails closed at render time,
@@ -108,6 +168,13 @@ priv fn library_error(err: isocast.library.Error) -> isocast.proto.RpcError {
     isocast.proto.invalid("library: $err")
 }
 
+// A copied or switched profile can hold a stream for an absent canvas.
+// Check it before switch_profile drops outputs without a matching layout.
+priv fn check_saved_streams(s: Server, caller: isocast.proto.Caller, doc: std.json.Value) fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    isocast.proto.authorize_streams(caller, s.ctl.setup, isocast.proto.from_setup(doc)?, true)?
+}
+
 priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let lib = s.book.lib.clone()
@@ -139,12 +206,12 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             assigned(part(isocast.proto.saved_setup(raw), false), "name", isocast.proto.string(entry.name))
         } else {
             let raw = if id == old {
-                part(s.ctl.setup.raw, true)
+                current_profile(s, saved_profile(s, false)?)
             } else {
                 let text = std.sys.Fs.read_text("$dir/profiles/$id.json") ?? ""
                 if !text.is_empty() { std.json.Value.parse(text) ?? std.json.Value.Null } else { std.json.Value.Null }
             }
-            if !raw.is_object() { fail isocast.proto.invalid("profile unavailable") }
+            if !raw.is_object() { fail isocast.proto.invalid("profile unavailable: $id.json") }
             assigned(isocast.proto.saved_setup(raw), "name", isocast.proto.string(entry.name))
         }
         entry.document = doc.clone()
@@ -160,7 +227,8 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 if isocast.proto.flag(p, "switch", false) { check_listener_collection(s, id)? }
                 let doc = if source == old { s.ctl.setup.raw.clone() }
                     else { collection_doc(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
-                let next = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))]))
+                let (_, copy) = collection_target(s, caller, doc)?
+                let next = assigned(copy, "name", isocast.proto.get(p, "name"))
                 check_sources(mut s, caller, next, false)?
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
                 if caller is .LocalPerson { .. } {
@@ -175,10 +243,16 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                     if files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
                 }
             } else {
-                let raw = std.sys.Fs.read_text("$dir/profiles/$source.json") ?? "{}"
-                let doc = isocast.proto.saved_setup(isocast.proto.parse_json(raw)?)
+                let doc = if source == old {
+                    isocast.proto.saved_setup(current_profile(s, saved_profile(s, false)?))
+                } else {
+                    let raw = std.sys.Fs.read_text("$dir/profiles/$source.json") ?? fail isocast.proto.invalid("profile unavailable: $source.json")
+                    let copy = isocast.proto.saved_setup(isocast.proto.parse_json(raw) ?? fail isocast.proto.invalid("profile invalid: $source.json"))
+                    check_saved_streams(s, caller, copy)?
+                    copy
+                }
                 check_sources(mut s, caller, switch_profile(s.ctl.setup.raw, doc), isocast.proto.flag(p, "switch", false))?
-                atomic("$dir/profiles/$id.json", doc.encode()) ?? fail isocast.proto.invalid("profile: write failed")
+                atomic("$dir/profiles/$id.json", doc.encode()) ?? fail isocast.proto.invalid("profile: cannot write $id.json")
             }
         },
         "library_delete" => lib.delete(kind, id) catch { err => fail library_error(err) },
@@ -189,18 +263,21 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     let active = current(lib, kind)
     if kind == .Collection && active != old { check_listener_collection(s, active)? }
     if active != old || (method == "library_rename" && active == id && kind == .Collection) {
+        let authority = caller.clone()
         let doc = if kind == .Collection {
             let loaded = collection_doc(s, caller, "$dir/collections/$active.toml") ?? fail isocast.proto.invalid("collection unavailable")
-            let profile = std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/${current(lib, .Profile)}.json") ?? "") ?? .Null
-            if profile.is_object() { switch_profile(loaded, profile) } else { loaded }
+            let (checked, target) = collection_target(s, caller, loaded)?
+            authority = checked
+            target
         } else {
-            let profile = std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable")
+            let profile = std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable: $active.json")
+            check_saved_streams(s, caller, profile)?
             switch_profile(s.ctl.setup.raw, profile)
         }
         if method == "library_rename" { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
         doc = isocast.proto.saved_setup(doc)
         check_sources(mut s, caller, doc, kind == .Profile || method == "library_rename")?
-        let checked = target_caller(s, caller, doc)?
+        let checked = target_caller(s, authority, doc)?
         let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, doc, false)?
     }
     if method == "library_delete" && kind == .Collection {
@@ -216,6 +293,169 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         std.sys.Fs.remove(path) ?? ()
     }
     isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
+}
+
+test "recording and ordinary edits survive a damaged profile; only saving repairs it" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"desk","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"canvases":[{"id":"vertical","width":360,"height":640,"stream":{"service":"twitch"}}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let path = "/book/profiles/default.json"
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.write_text(path, "{broken")?
+        let notes: Vec<str> = []
+        for caller in [isocast.proto.Caller.LocalMcp { client: "test" }, isocast.proto.Caller.ObsWebsocket { id: "1" }] {
+            let ctl = s.ctl.clone()
+            let edit = isocast.proto.Request { method: "apply", params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"tone","audio":{"muted":true}}]}}"#)? }
+            let editor = prepare_install(s, caller, mut edit, mut notes)?
+            let _ = isocast.control.handle_rpc(mut ctl, editor, edit, 0, 0)
+            assert ctl.setup.sources[0].muted
+            let start = isocast.proto.Request { method: "start", params: isocast.proto.object([]) }
+            let checked = prepare_install(s, caller, mut start, mut notes)?
+            let _ = isocast.control.handle_rpc(mut ctl, checked, start, 0, 1)
+            assert ctl.session.is_some()
+            let add = isocast.proto.Request { method: "canvas_add", params: isocast.proto.parse_json(r#"{"canvas":"square"}"#)? }
+            assert (try prepare_install(s, caller, mut add, mut notes)) is .Err(e) && e.message.contains("default.json")
+        }
+        assert std.sys.Fs.read_text(path)? == "{broken" && !std.sys.Fs.exists("$path.damaged-1")?
+        std.sys.write_text("$path.damaged-1", "older")?
+        save_collection(s)?
+        assert std.sys.Fs.read_text("$path.damaged-1")? == "older" && std.sys.Fs.read_text("$path.damaged-2")? == "{broken"
+        let fresh = mediaio.SimControl.crash_snapshot(path, [])?
+        std.sys.Fs.write(path, fresh)?
+        assert isocast.proto.from_setup(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)?.canvases[0].stream == setup.canvases[0].stream
+        // The saved list stream must not authorize the same bytes in the dedicated slot.
+        s.ctl.setup = isocast.proto.from_setup(assigned(setup.raw, "canvases", .Null))?
+        let req = isocast.proto.Request { method: "apply", params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"vertical":{"width":360,"height":640,"stream":{"service":"twitch"}}}}"#)? }
+        let checked = prepare_install(s, .LocalMcp { client: "test" }, mut req, mut notes)?
+        let result = isocast.control.handle_rpc(mut s.ctl, checked, req, 0, 0)
+        assert result.reply is .Immediate(msg) && msg.contains("canvases.stream")
+        // A read failure cannot authorize an addition or trigger recovery.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        assert (try prepare_install(s, .LocalMcp { client: "test" }, mut req, mut notes)) is .Err(e) && e.message.contains("default.json")
+        assert (try save_collection(s)) is .Err(e) && e.message.contains("default.json")
+        assert !std.sys.Fs.exists("$path.damaged-3")? && mediaio.SimControl.crash_snapshot(path, [])? == fresh
+    }
+}
+
+test "collection switches and saves keep profile streams for absent canvases" {
+    let person = isocast.proto.Caller.LocalPerson { by: "local" }
+    for caller in [isocast.proto.Caller.LocalMcp { client: "test" }, isocast.proto.Caller.ObsWebsocket { id: "1" }] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+            let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+            let a = isocast.proto.parse_setup(r#"{"version":1,"name":"A","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"desk","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"vertical":{"width":360,"height":640,"fps":24,"stream":{"service":"youtube"}},"canvases":[{"id":"square","width":360,"height":360,"stream":{"service":"twitch"}}]}"#)?
+            let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(a) }
+            let out = isocast.control.Outcome { reply: .Immediate("") }
+            for dir in ["/book/collections", "/book/profiles"] { std.sys.Fs.make_dir_all(dir)? }
+            let path = "/book/profiles/default.json"
+            save_collection(s)?
+            // The simulated atomic writer and file reader have separate disks.
+            let original = mediaio.SimControl.crash_snapshot(path, [])?
+            std.sys.Fs.write(path, original)?
+            std.sys.Fs.write("/book/collections/default.toml", mediaio.SimControl.crash_snapshot("/book/collections/default.toml", [])?)?
+            let saved = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+            for id in ["vertical", "square"] { assert isocast.proto.get(extra_canvas(saved, id), "stream").is_object() }
+            let b = isocast.proto.merge_patch(part(a.raw, false), isocast.proto.parse_json(r#"{"name":"B","vertical":null,"canvases":null}"#)?)
+            let incoming = isocast.proto.object([("collection", b.clone())])
+            let injected = isocast.proto.merge_patch(incoming, isocast.proto.parse_json(r#"{"collection":{"vertical":{"stream":{"service":"twitch"}}}}"#)?)
+            assert (try import_documents(mut s, mut out, caller, injected, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            let _ = import_documents(mut s, mut out, caller, incoming, false)?
+            assert s.book.collection == "default" && s.ctl.revision == 0
+            std.sys.Fs.write("/book/collections/b.toml", mediaio.SimControl.crash_snapshot("/book/collections/b.toml", [])?)?
+            let select_b = isocast.proto.parse_json(r#"{"collection":"b"}"#)?
+            let _ = library(mut s, mut out, caller, "library_switch", select_b)?
+            assert s.ctl.setup.canvases.is_empty()
+            save_collection(s)?
+            std.sys.Fs.write(path, mediaio.SimControl.crash_snapshot(path, [])?)?
+            let _ = library(mut s, mut out, caller, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"Copy","copy_of":"default"}"#)?)?
+            let copy = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/book/profiles/copy.json", [])?) ?? "")?
+            for id in ["vertical", "square"] { assert extra_canvas(copy, id) == extra_canvas(saved, id) }
+            let muted = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"tone","audio":{"muted":true}}]}"#)?)
+            let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, muted, false)?
+            assert s.ctl.setup.sources[0].muted
+            save_collection(s)?
+            let revision = s.ctl.revision
+            let notes: Vec<str> = []
+            for id in ["vertical", "square"] {
+                let stored = mediaio.SimControl.crash_snapshot(path, [])?
+                std.sys.Fs.write(path, stored)?
+                assert extra_canvas(std.json.Value.parse(std.sys.Fs.read_text(path)?)?, id) == extra_canvas(saved, id)
+                let p = isocast.proto.object([("canvas", isocast.proto.string(id))])
+                let req = isocast.proto.Request { method: "canvas_add", params: p.clone() }
+                let checked = prepare_install(s, caller, mut req, mut notes)?
+                assert (try edit_output(mut s, mut out, checked, "canvas_add", p)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+                assert mediaio.SimControl.crash_snapshot(path, [])? == stored
+            }
+            for method in ["apply", "apply_checked"] {
+                for patch in [r#"{"vertical":{"width":360,"height":640}}"#, r#"{"vertical":{"width":360,"height":640,"stream":{"service":"twitch"}}}"#] {
+                    let p = isocast.proto.object([("patch", isocast.proto.parse_json(patch)?), ("revision", isocast.proto.value(revision))])
+                    let req = isocast.proto.Request { method: method.clone(), params: p.clone() }
+                    let checked = prepare_install(s, caller, mut req, mut notes)?
+                    if method == "apply_checked" {
+                        assert (try cue_rpc(mut s, mut out, checked, method, p)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+                    } else {
+                        let result = isocast.control.handle_rpc(mut s.ctl, checked, req, 0, 0)
+                        assert result.reply is .Immediate(msg) && msg.contains("canvases.stream")
+                    }
+                }
+            }
+            // These routes can install full documents, but never change collections.
+            let omitted = assigned(s.ctl.setup.raw, "vertical", isocast.proto.parse_json(r#"{"width":360,"height":640}"#)?)
+            for method in ["start", "history_undo", "history_restore", "optimize"] {
+                let req = isocast.proto.Request { method: method.clone(), params: isocast.proto.object([("setup", omitted.clone())]) }
+                let checked = prepare_install(s, caller, mut req, mut notes)?
+                if method == "start" {
+                    let result = isocast.control.handle_rpc(mut s.ctl, checked, req, 0, 0)
+                    let reason = if caller is .ObsWebsocket { .. } { "start.setup: requires apply permission" } else { "canvases.stream" }
+                    assert result.reply is .Immediate(msg) && msg.contains("-32002") && msg.contains(reason)
+                    assert result.effects.is_empty()
+                } else if method == "optimize" {
+                    assert (try isocast.control.apply_document(mut s.ctl, mut out, checked, omitted, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+                } else {
+                    let authority = target_caller(s, checked, omitted)?
+                    assert (try isocast.control.apply_saved(mut s.ctl, mut out, authority, omitted, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+                }
+            }
+            assert s.ctl.revision == revision && s.ctl.setup.canvases.is_empty()
+            let back = isocast.proto.parse_json(r#"{"collection":"default"}"#)?
+            let _ = library(mut s, mut out, caller, "library_switch", back)?
+            for id in ["vertical", "square"] { assert isocast.proto.get(extra_canvas(s.ctl.setup.raw, id), "stream") == isocast.proto.get(extra_canvas(saved, id), "stream") }
+            let _ = library(mut s, mut out, caller, "library_switch", select_b)?
+            let patch = isocast.proto.object([("vertical", extra_canvas(a.raw, "vertical"))])
+            let req = isocast.proto.Request { method: "apply", params: isocast.proto.object([("patch", patch.clone())]) }
+            let checked = prepare_install(s, caller, mut req, mut notes)?
+            let restored = isocast.proto.setup_patch(s.ctl.setup.raw, patch)
+            let _ = isocast.control.apply_document(mut s.ctl, mut out, checked, restored, false)?
+            save_collection(s)?
+            std.sys.Fs.write(path, mediaio.SimControl.crash_snapshot(path, [])?)?
+            assert extra_canvas(std.json.Value.parse(std.sys.Fs.read_text(path)?)?, "vertical") == extra_canvas(saved, "vertical")
+            let _ = library(mut s, mut out, caller, "library_switch", back)?
+            let _ = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "Other" })?
+            let other = isocast.proto.merge_patch(saved, isocast.proto.parse_json(r#"{"vertical":{"stream":{"server":"rtmps://a.rtmps.youtube.com/live2"}}}"#)?)
+            std.sys.write_text("/book/profiles/other.json", other.encode())?
+            assert (try library(mut s, mut out, caller, "library_switch", isocast.proto.parse_json(r#"{"profile":"other"}"#)?)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            let third = isocast.proto.merge_patch(incoming, isocast.proto.parse_json(r#"{"name":"Third","switch":true}"#)?)
+            let _ = import_documents(mut s, mut out, caller, third, false)?
+            assert s.ctl.setup.canvases.is_empty()
+            let _ = library(mut s, mut out, caller, "library_switch", back)?
+            let clear = isocast.proto.parse_json(r#"{"canvas":"vertical","clear":["stream"]}"#)?
+            let _ = edit_output(mut s, mut out, person, "canvas_set", clear)?
+            save_collection(s)?
+            std.sys.Fs.write(path, mediaio.SimControl.crash_snapshot(path, [])?)?
+            let cleared = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+            assert isocast.proto.get(extra_canvas(cleared, "vertical"), "stream").is_null()
+            assert extra_canvas(cleared, "square") == extra_canvas(saved, "square")
+        }
+    }
 }
 
 test "library_get exports live unsaved current items and rejects missing inactive files" {
@@ -446,6 +686,9 @@ test "collection copies preserve personal overlays, history and profiles recheck
         s.book.roots.set(["/media"])?
         load_browser_files(mut s)?
         assert s.page_files.len() == 3 && s.page_files[0].local && s.page_files[1].local && !s.page_files[2].local
+        let staged = isocast.proto.parse_json(r#"{"profile":{"name":"Parked","canvases":[{"id":"shorts","stream":{"service":"youtube"}}]}}"#)?
+        assert (try import_documents(mut s, mut out, admin, staged, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try s.book.lib.get(.Profile, "parked")).is_err() && s.ctl.revision == 0
         let copy = isocast.proto.parse_json(r#"{"kind":"collection","name":"Copy"}"#)?
         let _ = library(mut s, mut out, person, "library_create", copy)?
         let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))

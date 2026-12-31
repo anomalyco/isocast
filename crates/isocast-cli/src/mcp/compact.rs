@@ -992,7 +992,7 @@ pub(crate) fn check_undo_ownership(
 }
 
 /// Methods that decide who or what may control the engine, change host
-/// software/logging, shut down unconditionally, trigger arbitrary hotkeys,
+/// software/logging or stream keys, shut down, trigger arbitrary hotkeys,
 /// publish or overwrite externally, or reveal something a person hid. Behind
 /// `call` and `run`, one approval would cover them all; where `--tools all`
 /// exposes one, it is its own tool with its own approval.
@@ -1005,6 +1005,8 @@ const PERSON_ONLY: &[&str] = &[
     "websocket_enable",
     "websocket_disable",
     "folder_roots_set",
+    "stream_key_set",
+    "stream_key_clear",
     "plugin_add",
     "plugin_remove",
     "plugin_set_enabled",
@@ -1029,6 +1031,8 @@ fn person_only_method(method: &Method) -> Option<&'static str> {
         | Method::WebsocketEnable(_)
         | Method::WebsocketDisable
         | Method::FolderRootsSet(_)
+        | Method::StreamKeySet(_)
+        | Method::StreamKeyClear(_)
         | Method::PluginAdd(_)
         | Method::PluginRemove(_)
         | Method::PluginSetEnabled(_)
@@ -1080,8 +1084,6 @@ fn person_only_method(method: &Method) -> Option<&'static str> {
         | Method::OpenPermissionSettings { .. }
         | Method::StreamStart(_)
         | Method::StreamStop(_)
-        | Method::StreamKeySet(_)
-        | Method::StreamKeyClear(_)
         | Method::StreamDestinationAdd(_)
         | Method::StreamDestinationRemove { .. }
         | Method::StreamDestinationSet(_)
@@ -2095,7 +2097,10 @@ mod tests {
             assert!(known.iter().any(|m| m == method), "unknown method {method}");
             let error = check_agent_may_call(method, None).unwrap_err();
             assert!(error.contains("person's decision"), "{error}");
-            let has_tool = !matches!(*method, "plugin_set_enabled" | "shutdown");
+            let has_tool = !matches!(
+                *method,
+                "plugin_set_enabled" | "shutdown" | "stream_key_set" | "stream_key_clear"
+            );
             assert_eq!(error.contains("--tools all"), has_tool, "{method}: {error}");
         }
         for (method, blocked, allowed) in [

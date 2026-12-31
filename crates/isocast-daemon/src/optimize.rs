@@ -538,11 +538,8 @@ impl Daemon {
 
     pub(crate) fn speed_test(&self, params: SpeedTestParams) -> Result<SpeedTest, RpcError> {
         // Held from choosing the destination until its key is in hand,
-        // migration included: destination changes (and their key clearing)
-        // and key provisioning take this lock too, so the key is the one
-        // for the destination checked, never one set after a network
-        // caller's server became current (decision 26). Released before
-        // the upload.
+        // migration included: destination changes and key provisioning take
+        // this lock too. Released before the upload.
         let state = self.state.lock();
         if state.streaming() || state.streams_starting > 0 {
             return Err(wrong_state(

@@ -144,6 +144,9 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         Method::MachineCancel => {
             Some("calibration is started and stopped by someone at the engine's computer")
         }
+        Method::StreamKeySet(_) | Method::StreamKeyClear(_) => {
+            Some("only a local person can store or clear a stream key")
+        }
         Method::FolderRootsSet(_) => {
             Some("which folders other computers can use is decided on the engine's computer")
         }
@@ -220,8 +223,6 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::Permissions
         | Method::StreamStart(_)
         | Method::StreamStop(_)
-        | Method::StreamKeySet(_)
-        | Method::StreamKeyClear(_)
         | Method::StreamDestinationAdd(_)
         | Method::StreamDestinationRemove { .. }
         | Method::StreamDestinationSet(_)
@@ -326,6 +327,8 @@ mod tests {
             },
         };
         for json in [
+            r#"{"method":"stream_key_set","params":{"key":"example"}}"#,
+            r#"{"method":"stream_key_clear","params":{}}"#,
             r#"{"method":"shutdown"}"#,
             r#"{"method":"shutdown_if_idle"}"#,
             r#"{"method":"websocket_disable"}"#,
