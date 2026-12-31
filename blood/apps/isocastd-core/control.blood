@@ -9,6 +9,9 @@ priv struct Server {
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
     inputs: Vec<(str, u32)> = [], exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
+    dns: BrowserDns = BrowserDns {},
+    page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
+    ingress: Inputs = Inputs {},
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0,
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
@@ -72,9 +75,12 @@ priv fn manifest_error(text: str) -> str {
 // destination must not tear down a recording or roll back only one copy.
 // Coalesce retries to the latest revision, including its collection.
 priv fn persist_setup(mut s: Server, json: str) needs { Host, mediaio.Storage } {
+    if s.page_files_dirty {
+        s.page_files_dirty = (try atomic("${s.book.dir}/browser-files.json", std.json.encode(s.page_files))).is_err()
+    }
     let saved = (try atomic(s.cfg.setup, json)).is_ok()
     let collection = (try save_collection(s)).is_ok()
-    s.setup_retry = if saved && collection { 0u64 } else { Host.wall()+500 }
+    s.setup_retry = if saved && collection && !s.page_files_dirty { 0u64 } else { Host.wall()+500 }
 }
 
 priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
@@ -264,6 +270,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
         queue(mut s, client, reply)
     }
     for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
+    fence_inputs(mut s)
     s.demand.revision = s.ctl.revision
     let staged = isocast.proto.text(s.staged, "vertical", "")
     s.demand.vertical_preview = s.ctl.setup.scenes.find_index { row => row.id == staged }
@@ -696,6 +703,11 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         queue(mut s, id, isocast.proto.failure(.Null, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
         return
     } }
+    let direct = req.method == "apply" || req.method == "apply_checked"
+    let supplied_setup = (direct || req.method == "start") && isocast.proto.get(req.params, "setup").is_object()
+    let source_edits = if direct && !supplied_setup {
+        isocast.proto.items(isocast.proto.get(isocast.proto.get(req.params, "patch"), "sources"))
+    } else { [] }
     req.client_id = id
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
     if s.clients[peer].remote {
@@ -766,8 +778,10 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
         return
     } }
-    if (try validate_browser(s, req, caller)) is .Err(error) {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, error.message)))) }
+    if (try validate_browser(mut s, req, caller, supplied_setup)) is .Err(error) {
+        if !defer_browser(mut s, req, line) && !req.notification {
+            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: error.code, message: scrub(s, error.message) }))
+        }
         return
     }
     if protocol_dispatch(mut s, mut io, caller, scope, req)? { return }
@@ -858,7 +872,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
                 }
                 if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) }
             },
-            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+            .Err(e) => { if !defer_browser(mut s, req, line) && !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
         }
     } else if OS_METHODS.split(", ").contains(req.method) {
         match try os_rpc(mut s, mut out, caller, mut req) {
@@ -901,6 +915,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         if s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Starting }
     }
     book_rpc(mut s, mut out, caller, req)
+    if defer_browser(mut s, req, line) { return }
     if !privacy_notes.is_empty() && out.reply is .Immediate(text) {
         let result = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "result")
         let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
@@ -965,6 +980,16 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         if isocast.proto.get(error, "code").as_i64() is .Some(code) {
             out.reply = .Immediate(isocast.proto.failure(req.id, isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) }))
         }
+    }
+    let person = caller is .LocalPerson { .. }
+    if !person && out.reply is .Immediate(raw) && raw.contains("@") && raw.contains("://") {
+        let msg = std.json.Value.parse(raw) ?? .Null
+        let result = isocast.proto.get(msg, "result")
+        if !result.is_null() { out.reply = .Immediate(isocast.proto.success(req.id, shared_browser_data(result))) }
+    }
+    if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) &&
+        remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits) {
+        s.page_files_dirty = true
     }
     if (try handle(mut s, id, out)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }

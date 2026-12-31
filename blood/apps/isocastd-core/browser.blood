@@ -4,8 +4,8 @@ namespace isocastd_core
 // can contain credentials); never include it in argv, logs or RPC errors.
 priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
 priv struct PageSpec {
-    id: str, width: u32, height: u32, fps: u32, flags: u32, line: str,
-    unload: bool, refresh: bool, iso: bool,
+    id: str, width: u32, height: u32, fps: u32, flags: u32, line: str, host: str = "",
+    unload: bool, refresh: bool, iso: bool, outside_roots: bool = false,
 }
 priv struct WebPage {
     spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
@@ -16,8 +16,8 @@ priv struct External {
     pages: Vec<WebPage> = [], inputs: Vec<IngressPicture> = [],
 }
 
-priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Settings, remote: bool, plugin: bool)
-    -> PageSpec needs { Host, std.sys.Fs } fails { Fault } {
+priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Settings, restricted: bool, plugin: bool)
+    -> PageSpec needs { std.sys.Fs } fails { Fault } {
     let id = isocast.proto.text(row, "id", "")
     let w = isocast.proto.dimension(row, "width", 800)
     let h = isocast.proto.dimension(row, "height", 600)
@@ -31,10 +31,11 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
         fail fault("sources.$id.url: expected http://, https:// or file://")
     }
     if raw.is_empty() == path.is_empty() { fail fault("sources.$id: specify exactly one browser file or URL") }
+    let host = ""
     let location = ""
     if !raw.is_empty() {
         let u = std.url.parse(raw) ?? fail fault("sources.$id.url: invalid browser URL")
-        if u.port == .Some(0) || ((u.scheme == "file" || remote || plugin) && !u.userinfo.is_empty()) { fail fault("sources.$id.url: unexpected credentials or port") }
+        if u.port == .Some(0) || ((u.scheme == "file" || restricted || plugin) && !u.userinfo.is_empty()) { fail fault("sources.$id.url: unexpected credentials or port") }
         if u.scheme == "file" {
             if (!u.host.is_empty() && u.host != "localhost") || u.port.is_some() || u.query.is_some() || u.fragment.is_some() {
                 fail fault("sources.$id.url: expected a local file URL")
@@ -43,20 +44,24 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
             if cfg.os == "windows" && path.len() > 3 && path.byte(2) == ':' { path = path[1..].clone() }
         } else {
             if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { fail fault("sources.$id.url: expected http, https or file") }
-            if plugin || (remote && !Host.browser_public(u.host)) { fail fault("sources.$id.url: browser destination denied") }
+            if plugin || u.host.len() > 255 { fail fault("sources.$id.url: browser destination denied") }
+            host = u.host.clone()
             location = u.text.clone()
         }
     }
     let file = !path.is_empty()
-    if isocast.proto.flag(row, "own", false) && (!file || remote || plugin) { fail fault("sources.$id.own: trusted local files only") }
+    if isocast.proto.flag(row, "own", false) && (!file || restricted || plugin) { fail fault("sources.$id.own: trusted local files only") }
     let flags = if isocast.proto.flag(row, "control_audio", false) { 1u32 } else { 0u32 }
+    let outside_roots = false
     if file {
+        if plugin { fail fault("sources.$id.file: plugins cannot open browser files") }
         if path.starts_with("~/") { path = "${cfg.home}/${path[2..]}" }
         if path.contains("\0") || !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) {
             fail fault("sources.$id.file: expected an absolute file path")
         }
         location = std.sys.Fs.resolve(path) ?? fail fault("sources.$id.file: cannot resolve browser page")
-        if plugin || (remote && !roots.allows(location)) { fail fault("sources.$id.file: outside shared folders; use folder_roots_set") }
+        outside_roots = !roots.allows(location)
+        if restricted && outside_roots { fail fault("sources.$id.file: outside shared folders; use folder_roots_set") }
         if !((std.sys.Fs.stat(location) ?? fail fault("sources.$id.file: missing page")).kind is .File) {
             fail fault("sources.$id.file: expected a regular file")
         }
@@ -68,39 +73,185 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
     if location.len()+css.len() > 1048560 { fail fault("sources.$id: browser page command too long") }
     let kind = if file { "file" } else { "url" }
     let line = "page $kind ${std.enc.hex_str(location)} ${std.enc.hex_str(css.trim())}\n"
-    PageSpec { id, width: w, height: h, fps, flags, line, iso: isocast.proto.flag(row, "iso", false),
+    PageSpec { id, host, outside_roots, width: w, height: h, fps, flags, line, iso: isocast.proto.flag(row, "iso", false),
         unload: isocast.proto.flag(row, "shutdown_when_hidden", false), refresh: isocast.proto.flag(row, "refresh_when_shown", false) }
 }
 
-priv fn validate_browser(s: Server, req: isocast.proto.Request, caller: isocast.proto.Caller)
-    needs { Host, std.sys.Fs } fails { Fault } {
+// All installation paths check the effective rows *before* any write. A
+// restricted caller editing another field need not re-authorize an identical
+// row; a supplied replacement must check the entire set.
+priv fn check_sources(mut s: Server, caller: isocast.proto.Caller, doc: std.json.Value, edit: bool)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let rows = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let before = if edit && !(caller is .LocalPerson { .. }) {
+        [row.clone() for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) if isocast.proto.text(row, "kind", "") == "browser"]
+    } else { [] }
+    let restricted = !(caller is .LocalPerson { .. })
+    let hosts: Vec<str> = []
+    let pages = 0u64
+    let pixels = 0u64
+    let inputs = 0u64
+    let publishers = 0u64
+    for row in rows {
+        let kind = isocast.proto.text(row, "kind", "")
+        let enabled = isocast.proto.flag(row, "enabled", true)
+        if kind == "browser" {
+            pages += 1
+            if enabled {
+                let w = isocast.proto.dimension(row, "width", 800)
+                let h = isocast.proto.dimension(row, "height", 600)
+                if w == 0 || h == 0 || w > 8192 || h > 8192 { fail isocast.proto.invalid("browser: invalid dimensions") }
+                pixels += w.to_u64()*h.to_u64()
+            }
+            if pages > 32 || pixels > 67108864 { fail isocast.proto.invalid("browser: limit of 32 sources or 64 megapixels") }
+            if pages <= before.len() {
+                // A mixer-only edit cannot change which page a slot loads.
+                let old = before[pages-1]
+                let omit = isocast.proto.object([("audio", .Null), ("id", .Null)])
+                if isocast.proto.get(old, "id") == isocast.proto.get(row, "id") &&
+                    isocast.proto.merge_patch(old, omit) == isocast.proto.merge_patch(row, omit) { continue }
+            }
+            if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
+                fail isocast.proto.denied("browser: trusted pages require a local person")
+            }
+            let spec = browser_page(row, s.book.roots, s.cfg, restricted, caller is .Plugin { .. }) catch { e => fail isocast.proto.invalid(e.message) }
+            if restricted && !spec.host.is_empty() && !hosts.contains(spec.host) { hosts.push(spec.host.clone()) }
+        }
+        if !enabled { continue }
+        if kind == "srt" {
+            inputs += 1
+            let addr = isocast.proto.text(row, "url", "")
+            // A manual listener can be attached to an unconfigured source
+            // once. Later changes require the operator to stop it first.
+            if !s.auto_srt && s.net.listener is .Some(r) {
+                let id = isocast.proto.text(row, "id", "")
+                let attach = r.binding.source_id.is_empty() && addr.is_empty()
+                if !attach && (id != r.binding.source_id || addr != r.binding.url || r.binding != s.ingress.bindings[0]) {
+                    fail wrong_state("sources.srt: stop the manual listener before changing its source")
+                }
+            }
+            if !addr.is_empty() {
+                let url = source_endpoint(addr) catch { e => fail isocast.proto.invalid(e.message) }
+                url.wipe()
+            }
+        }
+        if kind == "whip" { publishers += 1 }
+        if (kind == "srt" || kind == "whip") && s.cfg.os != "macos" { fail isocast.proto.invalid("sources.kind: SRT/WHIP decode requires macOS") }
+    }
+    if inputs == 0 && !s.auto_srt && s.net.listener is .Some(r) && !r.binding.source_id.is_empty() {
+        fail wrong_state("sources.srt: stop the manual listener before removing its source")
+    }
+    if inputs > 1 || publishers > 3 { fail isocast.proto.invalid("sources: at most one SRT and three WHIP inputs") }
+    if hosts.is_empty() { return }
+    if !s.dns.approved.is_empty() {
+        if hosts != s.dns.approved { fail isocast.proto.denied("browser: destinations changed while resolving") }
+        return
+    }
+    if s.dns.pending.is_some() { fail wrong_state("browser: resolver busy; retry shortly") }
+    let setup = isocast.proto.from_setup(doc)?
+    let problems = isocast.proto.validate(setup)
+    if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
+    s.dns.wanted = hosts
+    fail wrong_state("browser: address check pending")
+}
+
+priv fn validate_browser(mut s: Server, req: isocast.proto.Request, caller: isocast.proto.Caller, supplied_setup: bool)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
     let change = req.method == "apply" || req.method == "apply_checked"
     let start = req.method == "start" || req.method == "stream_start" || req.method == "replay_start" ||
         (req.method == "engine" && isocast.proto.flag(req.params, "running", false))
+    let indirect = req.method == "template_apply" || req.method == "history_restore" || req.method == "history_undo"
+    let revision = isocast.proto.get(req.params, "revision")
+    if req.method == "apply" || ((change || indirect) && !revision.is_null()) {
+        let expected = revision.as_u64() ?? fail isocast.proto.invalid("revision: expected a nonnegative integer from get")
+        if expected != s.ctl.revision { fail isocast.proto.conflict(expected, s.ctl.revision) }
+    }
+    if req.method == "optimize" && isocast.proto.flag(req.params, "apply", false) {
+        // Optimization adjusts encoders and destinations, retaining the
+        // supplied source list. Check it before running the disk benchmark.
+        let supplied = isocast.proto.get(req.params, "setup")
+        if !supplied.is_null() {
+            let _ = isocast.proto.from_setup(supplied)?
+            check_sources(mut s, caller, supplied, false)?
+        }
+        return
+    }
     if !change && !start && req.method != "refresh_browser" { return }
-    let raw = s.ctl.setup.raw.clone()
     if change || req.method == "start" {
-        let full = isocast.proto.get(req.params, "setup")
-        let patch = isocast.proto.get(req.params, "patch")
-        if !full.is_null() { raw = full.clone() }
-        else if change && patch.is_object() { raw = isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
+        if isocast.proto.parse_method(req.method) is .Ok(method) { isocast.proto.check_params(method, req.params)? }
     }
-    for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
-        let kind = isocast.proto.text(row, "kind", "")
-        if !isocast.proto.flag(row, "enabled", true) { continue }
-        if kind == "browser" {
-            if change && !(caller is .LocalPerson { .. }) && isocast.proto.same_browser(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")), row) { continue }
-            if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
-                fail fault("browser: trusted pages require a local person")
-            }
-            let _ = browser_page(row, s.book.roots, s.cfg, caller is .LocalMcp { .. } | .RemotePeer { .. } | .ObsWebsocket { .. }, caller is .Plugin { .. })?
-        }
-        if kind == "srt" {
-            let addr = isocast.proto.text(row, "url", "")
-            if !addr.is_empty() { let url = source_endpoint(addr)?; url.wipe() }
-        }
-        if (kind == "srt" || kind == "whip") && s.cfg.os != "macos" { fail fault("sources.kind: SRT/WHIP decode requires macOS") }
+    let full = isocast.proto.get(req.params, "setup")
+    let patch = isocast.proto.get(req.params, "patch")
+    if change {
+        if full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
     }
+    let raw = if !full.is_null() && (change || req.method == "start") { full.clone() }
+        else if change { isocast.proto.setup_patch(s.ctl.setup.raw, patch) } else { s.ctl.setup.raw.clone() }
+    if change || req.method == "start" { let _ = isocast.proto.from_setup(raw)? }
+    check_sources(mut s, caller, raw, full.is_null() || (change && !supplied_setup))?
+}
+
+// A single admission slot bounds retained client text and outstanding work.
+// The absolute deadline covers all hosts, including time queued. The worker
+// receives only canonical hostnames, never the URL or the client's request.
+priv struct Lookup { serial: u64, deadline: u64, hosts: Vec<str> }
+priv struct BrowserCall {
+    job: Lookup, sent: bool = false, fd: u64, peer: str, line: str,
+    id: std.json.Value, notification: bool, revision: u64, roots_rev: u64,
+}
+priv struct BrowserDns {
+    serial: u64 = 0, wanted: Vec<str> = [], approved: Vec<str> = [], pending: Option<BrowserCall> = .None,
+}
+
+priv fn browser_worker(bus: SnapBus, wake: reactor.Waker) needs { Host, reactor.Reactor } {
+    while (try bus.lookups.recv()) is .Ok(job) {
+        let allowed = for host in job.hosts {
+            if micros() >= job.deadline || !Host.browser_public(host) { break false }
+        } else { true }
+        let _ = bus.resolved.try_send((job.serial, allowed))
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn defer_browser(mut s: Server, req: isocast.proto.Request, line: str) -> bool needs { Host } {
+    if s.dns.wanted.is_empty() { return false }
+    let hosts = std.mem.replace(mut s.dns.wanted, [])
+    let .Some(i) = (s.clients.find_index { c => c.fd == req.client_id && c.scope == 0 && !c.drop }) else { return false }
+    s.dns.serial += 1
+    let job = Lookup { serial: s.dns.serial, deadline: micros()+750000, hosts }
+    s.dns.pending = .Some(BrowserCall { job, fd: req.client_id, peer: s.clients[i].remote_id.clone(),
+        line: line.clone(), id: req.id.clone(), notification: req.notification, revision: s.ctl.revision, roots_rev: s.demand.roots_rev })
+    true
+}
+
+priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout: i32) -> i32
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let answer: Option<bool> = .None
+    while bus.resolved.try_recv() is .Ok(result) {
+        if result.0 == s.dns.serial { answer = .Some(result.1) }
+    }
+    let .Some(call) = s.dns.pending.take() else { return timeout }
+    if !(s.clients.any { c => c.fd == call.fd && c.scope == 0 && !c.drop && c.remote_id == call.peer }) { return timeout }
+    let now = micros()
+    let error = isocast.proto.denied("browser: destination denied")
+    if call.job.deadline <= now { error = wrong_state("browser: DNS lookup timed out") }
+    else if call.revision != s.ctl.revision { error = isocast.proto.conflict(call.revision, s.ctl.revision) }
+    else if call.roots_rev != s.demand.roots_rev { error = wrong_state("browser: shared folders changed; retry") }
+    else if answer.is_none() {
+        if !call.sent { call.sent = bus.lookups.try_send(call.job.clone()).is_ok() }
+        let left = ((call.job.deadline-now+999)/1000).to_i32()
+        s.dns.pending = .Some(call)
+        return if timeout < 0 { left } else { std.num.min(timeout, left) }
+    } else if answer == .Some(true) {
+        // Reparse the original line, reauthorize the live connection, and
+        // rerun all merge, root and revision checks. No cross-request cache.
+        s.dns.approved = call.job.hosts.clone()
+        defer s.dns.approved.clear()
+        rpc(mut s, mut io, call.fd, call.line)?
+        return 0
+    }
+    if !call.notification { queue(mut s, call.fd, isocast.proto.failure(call.id, error)) }
+    0
 }
 
 priv fn web_slot(setup: isocast.proto.Setup, id: str) -> u32 {
@@ -119,24 +270,139 @@ priv fn close_external(mut x: External) needs { Host, Surfaces } {
     close_ingress(mut x.inputs)
 }
 
-priv fn open_external(setup: isocast.proto.Setup, cfg: Settings)
-    -> External needs { Host, Surfaces, std.sys.Fs } fails { Fault } {
-    let x = External {}
-    errdefer close_external(mut x)
-    prepare_external(mut x, setup, cfg)?
-    x
+// Grants live outside caller-supplied setup documents. Bind them to a
+// specific file, collection and source so a later edit cannot transplant
+// local access. Reopening the daemon must not turn a shared file into a
+// local one. Unrecognized files fall back to the current shared roots.
+@derive(std.Json, Eq)
+priv struct BrowserFile { collection: str, key: str, local: bool }
+
+priv fn browser_file_key(collection: str, row: std.json.Value) -> str {
+    let path = isocast.proto.text(row, "file", "")
+    let url = isocast.proto.text(row, "url", "").trim().clone()
+    if path.is_empty() && !url.starts_with("file://") { return "" }
+    let own = isocast.proto.flag(row, "own", false)
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    let fields: Vec<str> = [collection.clone(), isocast.proto.text(row, "id", ""), path, url,
+        isocast.proto.text(row, "css", ""), "$own:$enabled"]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
 }
 
-priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Settings)
-    needs { Host, Surfaces, std.sys.Fs } fails { Fault } {
-    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+priv fn set_browser_file(mut files: Vec<BrowserFile>, collection: str, key: str, local: bool) -> bool {
+    for f in mut files {
+        if f.collection != collection || f.key != key { continue }
+        if f.local == local { return false }
+        f.local = local
+        return true
+    }
+    files.push(BrowserFile { collection: collection.clone(), key: key.clone(), local })
+    true
+}
+
+// Determine access from the original request, before hidden-app expansion.
+// A switch or history operation grants nothing.
+priv fn remember_browser_files(mut files: Vec<BrowserFile>, collection: str, doc: std.json.Value,
+    person: bool, full: bool, patch: Vec<std.json.Value>) -> bool {
+    if !full && patch.is_empty() { return false }
+    let changed = false
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let key = browser_file_key(collection, row)
+        if key.is_empty() { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !full && !(patch.any { edit =>
+            isocast.proto.text(edit, "id", "") == id && !isocast.proto.flag(edit, "remove", false) &&
+                (person || (["kind", "url", "file", "css", "own", "enabled"].any { k => edit.get_view(k).is_some() }))
+        }) { continue }
+        if set_browser_file(mut files, collection, key, person) { changed = true }
+    }
+    changed
+}
+
+// Inactive imports and deletes do not necessarily emit SaveSetupAtomic.
+priv fn save_browser_files(mut s: Server, files: Vec<BrowserFile>) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    atomic("${s.book.dir}/browser-files.json", std.json.encode(files)) ?? fail wrong_state("browser: cannot save file permissions")
+    s.page_files = files.clone()
+    s.page_files_dirty = false
+}
+
+priv fn load_browser_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
+    let path = "${s.book.dir}/browser-files.json"
+    if std.sys.Fs.exists(path) ?? true {
+        let data = std.sys.Fs.read_text(path) ?? ""
+        s.page_files = std.json.decode<Vec<BrowserFile>>(data) ?? {
+            std.sys.Stdio.eprintln("warning: cannot read browser-files.json; browser files require shared folders")
+            []
+        }
+        return
+    }
+    // One-time upgrade only. Legacy restricted callers could only install
+    // files inside shared roots. Persist even an empty list before serving.
+    for entry in s.book.lib.list(.Collection) {
+        let doc = if entry.id == s.book.collection { s.ctl.setup.raw.clone() } else {
+            let saved = initial("${s.book.dir}/collections/${entry.id}.toml") ?? continue
+            saved.raw
+        }
+        for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+            if isocast.proto.text(row, "kind", "") != "browser" { continue }
+            let key = browser_file_key(entry.id, row)
+            if key.is_empty() { continue }
+            let page = try browser_page(row, s.book.roots, s.cfg, false, false)
+            let local = page is .Ok(spec) && spec.outside_roots
+            let _ = set_browser_file(mut s.page_files, entry.id, key, local)
+        }
+    }
+    atomic(path, std.json.encode(s.page_files))?
+}
+
+// A personal overlay can contain HTTP userinfo. Never echo it to another
+// caller, including through plan differences or a library document.
+priv fn shared_browser_data(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let result = std.json.object()
+        for i in 0..keys.len() { result.push(keys.get(i), shared_browser_data(values.get(i))) }
+        return result.finish()
+    }
+    if v.is_array() { return isocast.proto.array([shared_browser_data(x) for x in isocast.proto.items(v)]) }
+    if v.as_str() is .Some(text) && text.contains("@") &&
+        (text.trim().starts_with("https://") || text.trim().starts_with("http://")) {
+        let url = std.url.parse(text.trim()) ?? return isocast.proto.string("[private]")
+        if !url.userinfo.is_empty() { return isocast.proto.string("[private]") }
+    }
+    v.clone()
+}
+
+// Publish the normalized page commands and their setup together. In
+// particular, a revoked file has no command on the very next roots edit.
+// The media worker never resolves a path against an old root snapshot.
+priv struct Publication {
+    version: u64 = 0, roots_rev: u64 = 0, json: str = "", pages: Vec<PageSpec> = [],
+}
+
+priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let update = Publication { version: s.demand.version, roots_rev: s.demand.roots_rev,
+        json: isocast.proto.setup_json(s.ctl.setup) }
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
+        let key = browser_file_key(s.book.collection, row)
+        let restricted = !key.is_empty() && !(s.page_files.any { f => f.collection == s.book.collection && f.key == key && f.local })
+        let page = browser_page(row, s.book.roots, s.cfg, restricted, false) catch { e => {
+            std.sys.Stdio.eprintln("warning: ${redact.scrub(e.message)}; browser source skipped")
+            continue
+        } }
+        update.pages.push(page)
+    }
+    b.setup.with { mut current => current = update.clone() }
+}
+
+priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Settings, pages: Vec<PageSpec>)
+    needs { Host, Surfaces } fails { Fault } {
     let iso = setup.recording.iso
     let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
     let keep: Vec<u32> = []
     let bytes = 0u64
-    for row in rows {
-        if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
-        let spec = browser_page(row, cfg.browser_roots, cfg, false, false)?
+    for page in pages {
+        let spec = page.clone()
         let slot = web_slot(setup, spec.id)
         spec.iso = spec.iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(spec.id))
         let len = spec.width.to_u64()*spec.height.to_u64()*4
@@ -330,4 +596,59 @@ test "hidden shutdown considers nested scenes, staged preview, extra layouts, IS
     assert web_visible(setup, d, p)
     d.covered = true
     assert !web_visible(setup, d, p)
+}
+
+test "remote browser admission checks the final rows before scheduling a single DNS batch" {
+    provide { std.sys.MemFs } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Desk","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/media","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"a","kind":"browser","url":"http://TWO.test/"},{"id":"b","kind":"browser","url":"https://two.test:8443/"}],"scenes":[{"id":"main","items":[{"source":"a"}]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let caller = isocast.proto.Caller.RemotePeer { id: "1", name: "paired" }
+        let mix = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"a","audio":{"muted":true}}]}"#)?)
+        check_sources(mut s, caller, mix, true)?
+        let local_file = isocast.proto.parse_json(r#"{"id":"a","kind":"browser","url":"file:///media/index.html"}"#)?
+        assert (try browser_page(local_file, s.book.roots, s.cfg, true, true)) is .Err(e) && e.message.contains("plugin")
+        let trusted = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"a","own":true}]}"#)?)
+        assert (try check_sources(mut s, caller, trusted, true)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let page = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))[0].clone()
+        let login = assigned(page, "url", isocast.proto.string("https://guest:example@two.test/"))
+        let restricted: Vec<isocast.proto.Caller> = [caller.clone(), .LocalMcp { client: "mcp" },
+            .Plugin { id: "plugin", scopes: ["apply"] }, .ObsWebsocket { id: "obs" }]
+        for actor in restricted {
+            let doc = assigned(setup.raw, "sources", isocast.proto.array([login.clone()]))
+            assert (try check_sources(mut s, actor, doc, false)).is_err()
+            assert (try check_sources(mut s, actor, trusted, false)).is_err()
+        }
+        assert s.dns.wanted.is_empty()
+        let _ = browser_page(login, s.book.roots, s.cfg, false, false)?
+        assert isocast.proto.text(shared_browser_data(login), "url", "") == "[private]"
+        let many = assigned(setup.raw, "sources", isocast.proto.array(Vec.filled(33, page)))
+        assert (try check_sources(mut s, caller, many, false)) is .Err(e) && e.message.contains("32 sources")
+        assert s.dns.wanted.is_empty()
+        assert (try check_sources(mut s, caller, setup.raw, false)).is_err()
+        assert s.dns.wanted == ["two.test"]
+        s.dns.approved = std.mem.replace(mut s.dns.wanted, [])
+        check_sources(mut s, caller, setup.raw, false)?
+        let changed = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"b","url":"https://other.test/"}]}"#)?)
+        assert (try check_sources(mut s, caller, changed, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
+}
+
+test "browser file access follows the explicitly supplied page and its collection" {
+    let doc = isocast.proto.parse_json(r#"{"sources":[{"kind":"browser","id":"web","url":"file:///over.html"}]}"#)?
+    let grants: Vec<BrowserFile> = []
+    assert remember_browser_files(mut grants, "one", doc, false, true, [])
+    assert remember_browser_files(mut grants, "two", doc, true, true, [])
+    let mute = isocast.proto.parse_json(r#"{"id":"mic","audio":{"muted":true}}"#)?
+    assert !remember_browser_files(mut grants, "one", doc, true, false, [mute.clone()])
+    assert !remember_browser_files(mut grants, "two", doc, false, false, [mute.clone()])
+    assert !remember_browser_files(mut grants, "unknown", doc, true, false, [])
+    assert grants.len() == 2 && !grants[0].local && grants[1].local
+    let named = isocast.proto.parse_json(r#"{"id":"web"}"#)?
+    assert remember_browser_files(mut grants, "one", doc, true, false, [named])
+    assert grants.len() == 2 && grants[0].local && grants[1].local
 }

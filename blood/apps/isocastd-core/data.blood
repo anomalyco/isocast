@@ -133,7 +133,7 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
 
 priv struct SnapJob {
     client: u64, req_id_json: str, notification: bool,
-    cover_epoch: u64, covered: bool, epoch: u64,
+    cover_epoch: u64, covered: bool, epoch: u64, version: u64, wait_until: u64,
     scene: str, source: str, ready_browsers: Vec<str>, width: u32, height: u32, vertical: bool, jpeg: bool,
     cache: str, shader: str, setup_json: str, doc: typeset.Document,
 }
@@ -144,6 +144,9 @@ priv struct SnapReply {
 }
 
 priv struct SnapBus {
+    cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>> = std.sync.Shared.new_mutex(CoverFrames {}),
+    lookups: std.sync.Channel<Lookup> = std.sync.Channel.new<Lookup>(1),
+    resolved: std.sync.Channel<(u64, bool)> = std.sync.Channel.new<(u64, bool)>(2),
     accounts: AccountBus = account_bus(),
     jobs: std.sync.Channel<SnapJob>,
     done: std.sync.Channel<SnapReply>,
@@ -154,7 +157,10 @@ priv fn snap_bus() -> SnapBus {
 }
 
 priv fn release_snaps(move bus: SnapBus) {
-    let SnapBus { jobs, done, accounts } = move bus
+    let SnapBus { jobs, done, accounts, lookups, resolved, cover_frames } = move bus
+    std.sync.Shared.release_mutex(move cover_frames)
+    std.sync.Channel.release(move lookups)
+    std.sync.Channel.release(move resolved)
     free_accounts(move accounts)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move done)
@@ -209,7 +215,22 @@ priv fn live_browsers(setup: isocast.proto.Setup, ready: Vec<str>, covered: bool
     out
 }
 
-priv struct SnapTarget { scene: str, source: str, ready_browsers: Vec<str> }
+// The snapshot worker has no decoder of its own. Retain only the current
+// Cover graph's media; compose() still checks every dependency and epoch.
+// Each worker owns a separate bank, so neither holds the lock while drawing.
+priv struct CoverFrames { version: u64 = 0, epoch: u64 = 0, clips: Vec<Clip> = [] }
+
+priv fn snapshot_clips(bus: SnapBus, job: SnapJob) -> Vec<Clip> needs { Surfaces } {
+    if !job.covered || !job.source.is_empty() { return [] }
+    bus.cover_frames.with_mutex { mut current =>
+        let clips: Vec<Clip> = []
+        if current.version == job.version && current.epoch == job.epoch &&
+            (try freeze(mut clips, current.clips, 19607)).is_err() { thaw(mut clips) }
+        clips
+    }
+}
+
+priv struct SnapTarget { scene: str, source: str, ready_browsers: Vec<str>, clips: Vec<Clip> = [] }
 
 priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, cache: str, shader: str,
     target_view: SnapTarget, width: u32, height: u32, vertical: bool, covered: bool, epoch: u64, out_bank: u16, text_bank: u16)
@@ -223,7 +244,7 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     let d = Demand { scene: idx, vertical: idx, epoch, covered }
     let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" } }
     let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
-    let layers = compose(setup, d, 0, view, live, [])
+    let layers = compose(setup, d, 0, view, live, target_view.clips)
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
     let text_token = frame.Token.new(text_bank, 0, 1)
     let text = source.is_empty() && !doc.boxes.is_empty() && !vertical
@@ -313,7 +334,7 @@ priv fn picture(s: Server, p: std.json.Value, jpeg: bool, file: bool) -> std.jso
 }
 
 priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request, jpeg: bool) -> std.json.Value
-    fails { isocast.proto.RpcError } {
+    needs { Host } fails { isocast.proto.RpcError } {
     let p = req.params
     let vertical = isocast.proto.text(p, "canvas", "") == "vertical"
     let source = isocast.proto.text(p, "source", "")
@@ -344,10 +365,12 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let doc = if source.is_empty() { build_text_doc(s, scene) } else { typeset.Document { width: w, height: h, boxes: [] } }
     if s.snap_queue.len() + s.snap_inflight >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
+    let wait_until = if s.ctl.cover.on && s.demand.running && source.is_empty() &&
+        !(isocast.proto.cover_media(s.ctl.setup) ?? []).is_empty() { micros()+750000 } else { 0u64 }
     let job = SnapJob {
         client: req.client_id, req_id_json: req.id.encode(), notification: req.notification,
-        cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, epoch: s.demand.epoch,
-        scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
+        cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, epoch: s.demand.epoch, version: s.demand.version,
+        wait_until, scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
         cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(),
         setup_json: s.ctl.setup.raw.encode(), doc,
     }
@@ -363,7 +386,9 @@ priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
         let answer = try {
             let raw = std.json.Value.parse(job.setup_json) ?? fail isocast.proto.invalid("snapshot: setup decode")
             let setup = isocast.proto.from_setup(raw)?
-            let pixels = render_scene_pixels(setup, job.doc, job.cache, job.shader, SnapTarget { scene: job.scene.clone(), source: job.source.clone(), ready_browsers: job.ready_browsers.clone() },
+            let clips = snapshot_clips(bus, job)
+            defer thaw(mut clips)
+            let pixels = render_scene_pixels(setup, job.doc, job.cache, job.shader, SnapTarget { scene: job.scene.clone(), source: job.source.clone(), ready_browsers: job.ready_browsers.clone(), clips: clips.clone() },
                 job.width, job.height, job.vertical, job.covered, job.epoch, 19604, 19605) catch { e => fail isocast.proto.invalid(e.message) }
             encode_picture(pixels, job.scene, job.source, job.width, job.height, job.jpeg, false)?
         }
@@ -380,9 +405,18 @@ priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
     }
 }
 
-priv fn pump_snapshots(mut s: Server, bus: SnapBus) {
+priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host } {
     while !s.snap_queue.is_empty() {
         let job = s.snap_queue[0].clone()
+        // A pinned engine can answer Start before its first decoded frame.
+        // Leave this request queued without blocking control or the media task.
+        if job.wait_until != 0 && s.demand.running && job.version == s.demand.version &&
+            job.epoch == s.demand.epoch && micros() < job.wait_until {
+            let ready = bus.cover_frames.with_mutex { mut current =>
+                current.version == job.version && current.epoch == job.epoch
+            }
+            if !ready { break }
+        }
         if bus.jobs.try_send(job).is_err() { break }
         let _ = s.snap_queue.try_remove(0)
         s.snap_inflight += 1

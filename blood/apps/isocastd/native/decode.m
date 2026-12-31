@@ -33,7 +33,7 @@ static OSStatus supply(AudioConverterRef converter, UInt32 *count, AudioBufferLi
 @public
     dispatch_queue_t queue;
     os_unfair_lock lock;
-    uint64_t generation, decoded;
+    uint64_t generation, received, decoded;
     int64_t origin;
     BOOL enabled;
     IngressFrame frames[DEPTH], shown;
@@ -245,6 +245,12 @@ uint64_t iso_decode(uint32_t op,uint32_t stream,int64_t stamp,const uint8_t *dat
     if (op==0 || op==5 || op==7) {
         IngressFrame retired[DEPTH+1];
         os_unfair_lock_lock(&d->lock);
+        // The reactor fences a replaced source or Cover edge immediately.
+        // An older media deadline cannot rearm that decoder out of order.
+        if (op!=0) {
+            if (token<d->received || !token) { os_unfair_lock_unlock(&d->lock); return 0; }
+            d->received=token;
+        }
         uint64_t epoch=++d->generation;
         if (op==7) { d->origin=stamp; d->enabled=YES; }
         if (op==5) d->enabled=NO;
@@ -291,7 +297,7 @@ uint64_t iso_decode(uint32_t op,uint32_t stream,int64_t stamp,const uint8_t *dat
     if (!data || !n || n>MAX_AU || (op==3 && stream) ||
         atomic_load(&d->pending)>=24 || atomic_load(&d->bytes)+n>4*MAX_AU) return 0;
     os_unfair_lock_lock(&d->lock);
-    uint64_t epoch=d->enabled?d->generation:0;
+    uint64_t epoch=d->enabled && token==d->received?d->generation:0;
     os_unfair_lock_unlock(&d->lock);
     if (!epoch) return 0;
     int64_t now=(int64_t)blood_ca_now();

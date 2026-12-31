@@ -67,6 +67,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
                 s.demand.watching -= 1
                 if !live_output(s) && !s.pinned && !retained(s) { s.demand.running = false }
             }
+            if s.dns.pending is .Some(call) && call.fd == fd { s.dns.pending = .None }
             if fd == s.accounts.client { account_cancel(mut s.accounts, mut io) }
             if s.pick is .Some(req) && req.client_id == fd { cancel_pick(mut s) }
             if fd == s.frames_peer {
@@ -145,6 +146,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
     pump_snapshots(mut s, snaps)
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
     timeout = protocol_timeout(s, timeout)
+    timeout = pump_browser(mut s, mut io, snaps, timeout)?
     timeout = pump_accounts(mut s, mut io, snaps.accounts, timeout)
     timeout = pump_pick(mut s, timeout)
     let batch = [reactor.Event.Timeout; 64]
@@ -416,7 +418,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
-    if source_listener(mut s) is .Some(p) { let _ = srt_rpc(mut s, mut io, "srt", p) ?? return ingress_failed(mut s, mut io)? }
+    if !sync_listener(mut s, mut io) { return ingress_failed(mut s, mut io)? }
     defer { if s.auto_srt { let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? .Null } }
     // Elevate reactor QoS while media outputs are running so RTMP writes and
     // control RPCs are not preempted behind heavy CPU workloads.
@@ -431,7 +433,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     let published = version
     if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
-    cfg.browser_roots = s.book.roots.clone()
+    let roots_rev = s.demand.roots_rev
+    publish_setup(b, s)
     cfg.enabled_plugins = [ext.manifest.id.clone() for ext in s.extensions if ext.enabled]
     stream_graph(mut setup)
     let video = program_codec(setup.recording.codec)
@@ -450,9 +453,14 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
                 queue_manifest(mut s, b)
-                if published != s.demand.version {
-                    let json = isocast.proto.setup_json(s.ctl.setup)
-                    b.setup.with { mut text => text = json.clone() }
+                if published != s.demand.version || roots_rev != s.demand.roots_rev {
+                    if !sync_listener(mut s, mut io) {
+                        message(mut s, failure("sources.srt.url: cannot switch listener", false))?
+                        b.halt.store(true, .Release)
+                        continue
+                    }
+                    publish_setup(b, s)
+                    roots_rev = s.demand.roots_rev
                     published = s.demand.version
                 }
                 if s.reopen { b.desired.with { mut v => v.running = false } }
@@ -533,6 +541,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         s.ctl = isocast.control.Controller.new(clean)
     }
     open_book(mut s)?
+    load_browser_files(mut s)?
     for entry in imported {
         if !persist_secret(s, entry.account, entry.key, false) { fail fault("srt: cannot save passphrase") }
     }
@@ -565,6 +574,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         s.demand.covered = true
         s.demand.epoch = 2
     }
+    fence_inputs(mut s)
     room_config(mut s)
     defer Host.chat_stop()
     recover_cues(mut s)
@@ -576,13 +586,15 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let snap_wake = io.waker()
     let loop_err: Option<Fault> = .None
     scope {
+        let dns = fork { browser_worker(snaps, snap_wake) }
+        defer { snaps.lookups.close(); dns.join_ok() }
         let auth = fork { account_worker(snaps.accounts, snap_wake) }
         defer { snaps.accounts.jobs.close(); auth.join_ok() }
         let snap = fork { snapshot_worker(snaps, snap_wake) }
         let run = try {
             while !s.exit {
                 if s.demand.running {
-                    let b = bridge(io.waker())?
+                    let b = bridge(io.waker(), snaps.cover_frames)?
                     defer release_bridge(move b)
                     active(mut s, mut io, mut tls, mut slots, mut remote, snaps, b)?
                 } else {

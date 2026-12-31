@@ -9,6 +9,7 @@ priv struct SrtPipe {
     start: u64 = 0, bytes: u64 = 0, rejected: u64 = 0, last: u64 = 0,
 }
 priv struct SrtInput {
+    binding: Binding,
     pipe: SrtPipe, demux: mpegts.Demuxer = mpegts.Demuxer.new(.{ max_pes_bytes: 4194304 }),
     video: u64 = 0, audio: u64 = 0, reconnects: u64 = 0, hevc: bool = false,
 }
@@ -269,7 +270,7 @@ priv fn srt_rpc(mut s: Server, mut io: reactor.Loop, method: str, params: std.js
             srt_params(params, mut parsed, false)?
             if parsed.mode != .Listener && isocast.proto.flag(params, "srtla2", false) { fail isocast.proto.invalid("srtla2: use mode=listener") }
             let pipe = srt_open(mut io, parsed.clone(), isocast.proto.flag(params, "srtla2", false), false)?
-            s.net.listener = .Some(SrtInput { pipe })
+            s.net.listener = .Some(SrtInput { pipe, binding: s.ingress.bindings[0].clone() })
         } else if s.net.listener.take() is .Some(r) { s.auto_srt = false; let _ = Host.decode(0, 0, 0, [], 0); srt_close(mut io, mut r.pipe) }
     }
     let .Some(r) = s.net.listener else { return isocast.proto.object([("enabled", isocast.proto.value(false)), ("connected", isocast.proto.value(false))]) }
@@ -282,7 +283,12 @@ priv fn srt_rpc(mut s: Server, mut io: reactor.Loop, method: str, params: std.js
         ("video_codec", isocast.proto.string(if r.video == 0 { "" } else if r.hevc { "hevc" } else { "h264" }))]))
 }
 
-priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { srt.Associations, Host, reactor.Reactor } {
+priv fn discard_srt(mut r: SrtInput) {
+    r.pipe.session.discard_pending()
+    r.demux = mpegts.Demuxer.new(.{ max_pes_bytes: 4194304 })
+}
+
+priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding, epoch: u64, covered: bool) needs { srt.Associations, Host, reactor.Reactor } {
     let .Some(r) = net.listener.take() else { return }
     let now = Host.wall()
     if !srt_pump(mut io, mut r.pipe, now) {
@@ -294,7 +300,12 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { srt.Assoc
         let cipher = association(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
         let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, cipher, bonded: r.pipe.bonded, last: now, rejected: r.pipe.rejected }
         r.pipe.url.wipe()
-        net.listener = .Some(SrtInput { pipe, reconnects: r.reconnects + (if r.pipe.start != 0 { 1u64 } else { 0u64 }) })
+        net.listener = .Some(SrtInput { pipe, binding: r.binding.clone(), reconnects: r.reconnects + (if r.pipe.start != 0 { 1u64 } else { 0u64 }) })
+        return
+    }
+    if covered || binding != r.binding {
+        r.pipe.session.discard_pending()
+        net.listener = .Some(r)
         return
     }
     while r.pipe.session.next_event() is .Some(event) {
@@ -303,7 +314,7 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { srt.Assoc
             r.demux.feed(msg.payload)
             while r.demux.poll() is .Some(e) {
                 if e is .Packet(au) {
-                    irl_packet(au)
+                    irl_packet(au, epoch)
                     if au.codec is .H264 | .Hevc { r.video += 1; r.hevc = au.codec is .Hevc }
                     if au.codec is .Aac { r.audio += 1 }
                 }

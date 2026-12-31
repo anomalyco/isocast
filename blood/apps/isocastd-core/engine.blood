@@ -235,7 +235,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let clips = open_clips(setup)?
     let screen = load_screen(cfg, setup)?
     defer release_screens(mut screen)
-    let external = open_external(setup, cfg)?
+    let external = External {}
     defer close_external(mut external)
     let feeds = Vec.new_linear<VideoFeed>()
     defer close_feeds(move feeds)
@@ -318,6 +318,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer free_text(mut motion)
     let pinned: Vec<Clip> = []
     defer thaw(mut pinned)
+    defer { b.cover_frames.with_mutex { mut current => thaw(mut current.clips); current = CoverFrames {} } }
     let blend = Dissolve {}
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
@@ -330,7 +331,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let holding = false
     // A control edit may land during warm-up. Compare
     // even slot zero against the revision captured alongside the setup.
-    let previous = Demand { version }
+    let previous = Demand { version, roots_rev: std.u64.MAX }
     while !b.halt.load(.Acquire) {
         let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
         let slot = frame.slot
@@ -376,10 +377,13 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             d.duration_ticks = previous.duration_ticks
             d.sounds = previous.sounds
         }
-        if d.version != previous.version {
-            // A worker read can deny the next atomic replacement on Windows.
-            let json = b.setup.with { mut text => text.clone() }
-            let next = isocast.proto.parse_setup(json) ?? fail fault("invalid setup update")
+        if d.version != previous.version || d.roots_rev != previous.roots_rev {
+            let update = b.setup.with { mut current => current.clone() }
+            // The reactor may already have coalesced another install. Never
+            // pair one mapping with a different set of decoder generations.
+            if update.version != d.version || update.roots_rev != d.roots_rev { continue }
+            let next = isocast.proto.parse_setup(update.json) ?? fail fault("invalid setup update")
+            prepare_external(mut external, next, cfg, update.pages)?
             if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
             let next_ports = audio_ports(next)
             for p in ports {
@@ -387,7 +391,6 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             reconcile_audio(mut ports, next_ports)
             if isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources") {
-                prepare_external(mut external, next, cfg)?
                 let old_media = media_inputs(setup)
                 let new_media = media_inputs(next)
                 let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
@@ -678,6 +681,17 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let live = pictures(feeds, d.epoch)
         external_pictures(external, mut live, d.epoch, duration)
         advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d.scene)?
+        if d.covered {
+            let ids = isocast.proto.cover_media(setup) ?? []
+            let safe = [clip.clone() for clip in clips if !clip.chat && ids.contains(clip.id)]
+            b.cover_frames.with_mutex { mut current =>
+                current.version = d.version
+                current.epoch = d.epoch
+                if (try freeze(mut current.clips, safe, 19606)).is_err() { thaw(mut current.clips) }
+            }
+        } else if previous.covered {
+            b.cover_frames.with_mutex { mut current => thaw(mut current.clips); current = CoverFrames {} }
+        }
         if d.replaying && !previous.replaying {
             for enc in encs {
                 if enc.session == route.stream { route.audio_shift = enc.next_pts - (samples(broadcast_frames, fps)*2940).to_i64() }
@@ -703,7 +717,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         scene_motion(mut motion, mut setup, d, due)
         if !d.covered && d.freeze_before && d.epoch == previous.epoch && due < d.changed+d.duration_ticks {
-            if d.changed != previous.changed { freeze(mut pinned, clips)? }
+            if d.changed != previous.changed { freeze(mut pinned, clips, 19100)? }
         } else if !pinned.is_empty() { thaw(mut pinned) }
         let scene = if d.covered { program(mut blend, setup, d, due, index, [], clips, []) }
             else { program(mut blend, setup, d, due, index, live, clips, pinned) }
