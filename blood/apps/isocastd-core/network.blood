@@ -2,7 +2,7 @@ namespace isocastd_core
 
 priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
 priv struct Uplink {
-    fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
+    tls_slot: u64 = std.u64.MAX, prior_bytes: u64 = 0, fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
     close_by: u64 = 0, awaiting_write: bool = false, flushed: bool = false, closing_at: u64 = 0,
     need_key: bool = false, key_at: u64 = 0,
     audio_bytes: u64 = 0, video_bytes: u64 = 0,
@@ -34,7 +34,11 @@ priv fn client_tls(host: str) -> tlsx.ClientConfig
 
 priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool)
     -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
-    let st = setup.stream
+    connect_publish(mut loop_io, mut tls, setup.stream, setup.canvas.fps, header, key, vod)?
+}
+
+priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: isocast.proto.Stream, fps: u32, header: [u8], key: secrets.Secret, vod: bool)
+    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
     let .Some(endpoint) = rtmp.parse_url(st.server) else { fail fault("invalid RTMP server") }
     let host = endpoint.host.clone()
     let address = host.clone()
@@ -48,7 +52,7 @@ priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.
     errdefer { reactor.Reactor.close_handle(mut loop_io, fd) ?? () }
     let secure = endpoint.secure
     let asc = aac.AudioSpecificConfig { sample_rate: 48000, channel_config: 2 }.build() ?? fail fault("stream ASC")
-    let media = rtmp.Config { video_config: header.to_vec(), width: st.width, height: st.height, fps: setup.canvas.fps.to_f64(),
+    let media = rtmp.Config { video_config: header.to_vec(), width: st.width, height: st.height, fps: fps.to_f64(),
         kbps: st.video_bitrate_kbps.to_u32(), main: rtmp.Track { config: asc, kbps: st.audio_bitrate_kbps.to_u32() } }
     if vod { media.extra.push(rtmp.Track { id: 1, config: media.main.config.clone(), kbps: media.main.kbps }) }
     // Let a productive socket recover after a pause in media production.
@@ -69,7 +73,7 @@ priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.
         let conn = tlsx.Tls.open_client(cfg) ?? fail fault("RTMPS TLS initialization")
         tls.push_linear(move conn)
     }
-    Uplink { fd, publisher, queue, vod, ready: !secure }
+    Uplink { fd, publisher, queue, vod, ready: !secure, tls_slot: if secure { tls.len()-1 } else { std.u64.MAX } }
 }
 
 priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
@@ -155,7 +159,7 @@ priv fn events(mut u: Uplink) needs { Host } {
             _ => {},
         }
     }
-    u.stats.bytes_sent = u.publisher.stats().sent
+    u.stats.bytes_sent = u.prior_bytes+u.publisher.stats().sent
     let elapsed = std.num.max(u.vid, u.aud).to_f64() / mediatime.TICKS_PER_SEC.to_f64()
     if elapsed > 0.0 {
         u.stats.audio_kbps = u.audio_bytes.to_f64()*0.008/elapsed
@@ -187,22 +191,22 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
         let status = reactor.Reactor.read(mut io, u.fd, mut buf) ?? fail fault("stream read")
         if status is .Eof { fail fault("stream disconnected") }
         let .Bytes(n) = status else { break }
-        if tls.is_empty() {
+        if u.tls_slot == std.u64.MAX {
             if !u.publisher.on_recv(buf[0..n]) { fail fault("RTMP handshake or command refused") }
-        } else { tlsx.Tls.feed_rx(mut tls[0], buf[0..n]) ?? fail fault("TLS input") }
+        } else { tlsx.Tls.feed_rx(mut tls[u.tls_slot], buf[0..n]) ?? fail fault("TLS input") }
     }
-    if !tls.is_empty() {
+    if u.tls_slot != std.u64.MAX {
         if !u.ready {
-            let step = tlsx.Tls.step(mut tls[0]) catch { e => fail fault("TLS handshake: $e") }
+            let step = tlsx.Tls.step(mut tls[u.tls_slot]) catch { e => fail fault("TLS handshake: $e") }
             if step is .Ready {
                 u.ready = true
-                let peer = tlsx.Tls.peer_info(tls[0]) ?? fail fault("TLS peer info")
+                let peer = tlsx.Tls.peer_info(tls[u.tls_slot]) ?? fail fault("TLS peer info")
                 u.tls_version = if peer.version is .Tls13 { "TLS1.3" } else { "TLS1.2" }
             } else if step is .Closed { fail fault("TLS peer closed") }
         }
         if u.ready {
             for _ in 0..8 {
-                let n = tlsx.Tls.read(mut tls[0], mut buf) ?? fail fault("RTMPS read")
+                let n = tlsx.Tls.read(mut tls[u.tls_slot], mut buf) ?? fail fault("RTMPS read")
                 if n == 0 { break }
                 if !u.publisher.on_recv(buf[0..n]) { fail fault("RTMPS command refused") }
             }
@@ -212,8 +216,8 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
     let blocked = false
     for _ in 0..128 {
         if !flush_queue(mut io, u.fd, mut u.queue)? { blocked = true; break }
-        if !tls.is_empty() {
-            let n = tlsx.Tls.take_tx(mut tls[0], mut buf) ?? fail fault("TLS output")
+        if u.tls_slot != std.u64.MAX {
+            let n = tlsx.Tls.take_tx(mut tls[u.tls_slot], mut buf) ?? fail fault("TLS output")
             if n > 0 {
                 u.queue.try_push(buf[0..n]) ?? fail fault("TLS outbox")
                 continue
@@ -227,10 +231,10 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
             let _ = part.copy_into(u.payloads[i].bytes, mut chunk)
         } else { let _ = part.copy_into([], mut chunk) }
         if chunk.is_empty() { fail fault("empty RTMP chunk") }
-        let n = if tls.is_empty() {
+        let n = if u.tls_slot == std.u64.MAX {
             u.queue.try_push(chunk) ?? fail fault("stream outbox")
             chunk.len()
-        } else { tlsx.Tls.write(mut tls[0], chunk) ?? fail fault("RTMPS write") }
+        } else { tlsx.Tls.write(mut tls[u.tls_slot], chunk) ?? fail fault("RTMPS write") }
         if n == 0 || !u.publisher.advance(n) { fail fault("RTMP send count") }
     }
     let interest = if blocked || !u.queue.is_empty() { reactor.Interest.ReadWrite } else { reactor.Interest.Read }
@@ -245,5 +249,550 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
         u.need_key = false
         u.key_at = now
         u.idr += 1
+    }
+}
+
+
+// Each route owns its transport, interleaver, pacing budget, restart deadline
+// and credential. The codec lease is returned before any network I/O.
+priv struct Publish {
+    id: str, canvas: str, track: u64, spec: isocast.proto.Stream, key: secrets.Secret, vod: bool,
+    up: Option<Uplink> = .None, srt_out: Option<SrtOutput> = .None, state: str = "connecting",
+    stats: isocast.control.StreamStats = isocast.control.StreamStats {},
+    start: u64, connected_by: u64 = 0, retry: u64 = 0, attempts: u64 = 0,
+    since: u64 = 0, live: bool = false, stop: bool = false, done: bool = false, idr: u64 = 0,
+}
+priv struct Network {
+    routes: Vec<Publish> = [], headers: Vec<Vec<u8>> = [], epoch: u64 = 0,
+    listener: Option<SrtInput> = .None, controls: ShowInputs = ShowInputs {},
+    sampled: u64 = 0, cpu_time: Option<u64> = .None, cpu: Option<f64> = .None, volume: str = "",
+    whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0,
+}
+
+priv fn clear_network(mut n: Network) {
+    for dest in mut n.routes { dest.key.wipe() }
+    n.routes.clear()
+}
+
+priv fn stream_row(st: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let common = isocast.proto.merge_patch(st, isocast.proto.object([("server", .Null), ("enabled", .Null), ("destinations", .Null)]))
+    isocast.proto.merge_patch(common, extra)
+}
+
+priv fn different_video(a: isocast.proto.Stream, b: isocast.proto.Stream) -> bool {
+    a.width != b.width || a.height != b.height || a.video_bitrate_kbps != b.video_bitrate_kbps || a.keyint_sec != b.keyint_sec
+}
+
+// Extra profiles are graph-local. A blank layout id scales the main scene;
+// named layouts and vertical retain their original scene selection.
+priv fn stream_graph(mut cfg: isocast.proto.Setup) {
+    for view in mut cfg.canvases {
+        if !view.stream.is_object() || isocast.proto.flag(view.stream, "enabled", true) { continue }
+        let destinations = isocast.proto.items(isocast.proto.get(view.stream, "destinations"))
+        if (destinations.any { d => isocast.proto.flag(d, "enabled", true) }) {
+            view.stream = assigned(view.stream, "enabled", isocast.proto.value(true))
+        }
+    }
+    let raw = isocast.proto.get(cfg.raw, "stream")
+    for row in cfg.stream.destinations {
+        let feed = stream_row(raw, row)
+        let spec = isocast.proto.stream(feed, cfg.canvas)
+        if !spec.enabled { continue }
+        cfg.stream.enabled = true
+        if !different_video(cfg.stream, spec) { continue }
+        let canvas = cfg.canvas.clone()
+        canvas.id = ""
+        canvas.stream = feed
+        canvas.recording = .Null
+        cfg.canvases.push(canvas)
+    }
+}
+
+priv fn track_for(cfg: isocast.proto.Setup, canvas: str, id: str) -> u64 {
+    if canvas == "vertical" { return 1 }
+    if canvas != "main" { return 2+(cfg.canvases.find_index { c => c.id == canvas } ?? 0) }
+    let index = 2+cfg.canvases.len()
+    for row in cfg.stream.destinations {
+        let spec = isocast.proto.stream(stream_row(isocast.proto.get(cfg.raw, "stream"), row), cfg.canvas)
+        if !spec.enabled || !different_video(spec, cfg.stream) { continue }
+        if isocast.proto.text(row, "id", "") == id { return index }
+        index += 1
+    }
+    0
+}
+
+priv fn publish_row(d: Publish, fps: u32, now: u64) -> std.json.Value {
+    let t = d.stats
+    let spec = d.spec
+    let elapsed = if d.done { t.elapsed_seconds } else { now.saturating_sub(d.start).to_f64()/1000.0 }
+    let outage = t.outage_seconds + (if d.since != 0 && !d.done { now.saturating_sub(d.since).to_f64()/1000.0 } else { 0.0 })
+    let result = isocast.proto.object([("id", isocast.proto.string(d.id)), ("canvas", isocast.proto.string(d.canvas)),
+        ("service", isocast.proto.string(spec.service)), ("state", isocast.proto.string(d.state)),
+        ("enabled", isocast.proto.value(true)), ("key_set", isocast.proto.value(!d.key.expose().is_empty())),
+        ("width", isocast.proto.value(spec.width)), ("height", isocast.proto.value(spec.height)), ("fps", isocast.proto.value(fps)),
+        ("target_video_kbps", isocast.proto.value(spec.video_bitrate_kbps)), ("target_audio_kbps", isocast.proto.value(spec.audio_bitrate_kbps)),
+        ("vod_track", isocast.proto.value(d.vod)), ("frames_sent", isocast.proto.value(t.frames_sent)),
+        ("dropped_frames", isocast.proto.value(t.dropped_frames)), ("audio_dropouts", isocast.proto.value(t.audio_dropouts)),
+        ("bytes_sent", isocast.proto.value(t.bytes_sent)), ("reconnects", isocast.proto.value(t.reconnects)),
+        ("outage_seconds", isocast.proto.value(outage)), ("outage_frames", isocast.proto.value(t.outage_frames)),
+        ("elapsed_seconds", isocast.proto.value(elapsed)), ("video_kbps", isocast.proto.value(t.video_kbps)),
+        ("audio_kbps", isocast.proto.value(t.audio_kbps)), ("total_kbps", isocast.proto.value(t.audio_kbps+t.video_kbps)),
+        ("congestion", isocast.proto.value(t.congestion))])
+    if d.up is .Some(u) { return assigned(result, "tls", isocast.proto.string(u.tls_version)) }
+    if d.srt_out is .Some(link) { return assigned(result, "srt", srt_stats(link.pipe, now)) }
+    result
+}
+
+priv fn publish_rows(s: Server) -> Vec<std.json.Value> needs { Host } {
+    let now = Host.wall()
+    [publish_row(d, s.ctl.setup.canvas.fps, now) for d in s.net.routes]
+}
+
+priv fn publish_result(s: Server) -> std.json.Value needs { Host } {
+    let rows = publish_rows(s)
+    if rows.is_empty() { return isocast.proto.object([]) }
+    let first = rows[0].clone()
+    if (s.net.routes.any { d => d.live && !d.stop }) { first = assigned(first, "state", isocast.proto.string("live")) }
+    assigned(first, "destinations", isocast.proto.array(rows))
+}
+
+priv fn publish_status(s: Server, value: std.json.Value) -> std.json.Value needs { Host } {
+    let result = value.clone()
+    if !s.net.routes.is_empty() {
+        let stream = publish_result(s)
+        result = assigned(result, "streams", isocast.proto.get(stream, "destinations"))
+        result = assigned(result, "stream", stream)
+        for d in s.net.routes {
+            if d.up is .Some(u) && !u.tls_version.is_empty() { result = assigned(result, "stream_tls", isocast.proto.string(u.tls_version)); break }
+        }
+    }
+    let free = if s.net.free is .Some(n) { isocast.proto.value(n) } else { std.json.Value.Null }
+    let kbps = if s.ctl.session.is_some() { s.net.recording_kbps } else { 0.0 }
+    // A merge patch would delete explicit nulls, including CPU on platforms
+    // without a process load sampler.
+    let out = std.json.object()
+    if result is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "disk_free_bytes" && k != "recording_kbps" && k != "cpu_percent" { out.push(k, values.get(i)) }
+        }
+    }
+    out.push("recording_free_bytes", free)
+    out.push("disk_free_bytes", free)
+    out.push("recording_kbps", isocast.proto.value(kbps))
+    out.push("cpu_percent", if s.net.cpu is .Some(cpu) { isocast.proto.value(cpu) } else { .Null })
+    out.finish()
+}
+
+// The host supplies cumulative process time. Compute a share of all cores
+// over at least one second, and keep status reads free of system probes.
+priv fn sample_load(mut net: Network) needs { Host } {
+    let now = micros()
+    if now.saturating_sub(net.sampled) < 1000000 { return }
+    let last = net.sampled
+    net.sampled = now
+    let raw = std.json.Value.parse(Host.os_rpc("process_usage", "{}")) ?? .Null
+    let cores = isocast.proto.number(raw, "cores", 0)
+    let time = isocast.proto.get(raw, "cpu_us").as_u64()
+    net.cpu = .None
+    if time is .Some(total) && net.cpu_time is .Some(previous) && cores > 0 && total >= previous {
+        let percent = (total-previous).to_f64()*100.0 / (now-last).to_f64() / cores.to_f64()
+        net.cpu = .Some(std.num.min(percent, 100.0))
+    }
+    net.cpu_time = time
+}
+
+priv fn cache_volume(mut net: Network, dir: str) needs { mediaio.Storage } {
+    if net.volume == dir { return }
+    net.volume = dir.clone()
+    net.free = .None
+    if (try mediaio.Storage.probe_volume(dir)) is .Ok(vol) { net.free = .Some(vol.avail_bytes) }
+}
+
+priv fn writer_stats(mut n: Network, available: Option<u64>, bytes: u64, samples: u64) {
+    if available.is_some() { n.free = available }
+    // 48,000 audio samples/second, eight bits per byte, decimal kilobits.
+    if samples > 0 { n.recording_kbps = bytes.to_f64()*384.0/samples.to_f64() }
+}
+
+priv fn stream_hevc(cfg: isocast.proto.Setup) -> bool {
+    cfg.stream.server.starts_with("srt://") && isocast.proto.text(isocast.proto.get(cfg.raw, "stream"), "codec", "h264") == "hevc"
+}
+
+priv fn wipe_routes(mut routes: Vec<Publish>) {
+    for d in mut routes { d.key.wipe() }
+}
+
+priv fn ingest_address(mut st: isocast.proto.Stream) fails { isocast.proto.RpcError } {
+    if st.server.is_empty() {
+        st.server = match st.service {
+            "twitch" => "rtmps://ingest.global-contribute.live-video.net/app",
+            "youtube" => "rtmps://a.rtmps.youtube.com/live2",
+            "facebook" => "rtmps://rtmp-api.facebook.com/rtmp",
+            _ => fail isocast.proto.invalid("stream.server: configure an ingest URL first"),
+        }
+    }
+    if (st.service == "facebook" || st.service == "kick") && !st.server.starts_with("rtmps://") {
+        fail isocast.proto.invalid("stream.server: ${st.service} requires RTMPS")
+    }
+    if st.service == "kick" && (try st.server.split_once("://")) is .Ok(parts) && !parts.after.trim_matches("/").contains("/") {
+        st.server = "${st.server.trim_matches("/")}/app"
+    }
+}
+
+priv fn choose_routes(s: Server, canvas: str, only: Vec<str>) -> Vec<Publish>
+    needs { Host, secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let cfg = s.ctl.setup
+    let view = cfg.canvas.clone()
+    let raw = isocast.proto.get(cfg.raw, "stream")
+    if canvas != "main" {
+        let .Some(i) = (cfg.canvases.find_index { c => c.id == canvas }) else { fail isocast.proto.invalid("canvas: expected a configured canvas") }
+        view = cfg.canvases[i].clone()
+        raw = view.stream.clone()
+    }
+    if !raw.is_object() { fail wrong_state("stream: configure a destination on this canvas first") }
+    let rows = isocast.proto.items(isocast.proto.get(raw, "destinations"))
+    if rows.len() > 7 { fail isocast.proto.invalid("stream.destinations: at most eight destinations including main") }
+    let base = isocast.proto.stream(raw, view)
+    let selected: Vec<Publish> = []
+    errdefer wipe_routes(mut selected)
+    for i in 0..rows.len()+1 {
+        let id = if i == 0 { "main" } else { isocast.proto.text(rows[i-1], "id", "") }
+        if !only.is_empty() && !only.contains(id) { continue }
+        check_id(id, "destination")?
+        let st = if i == 0 { base.clone() } else { isocast.proto.stream(stream_row(raw, rows[i-1]), view) }
+        if !st.enabled { continue }
+        if (selected.any { d => d.id == id }) { fail isocast.proto.invalid("destination: duplicate id") }
+        if (s.net.routes.any { d => d.canvas == canvas && d.id == id && !d.done }) { fail wrong_state("destination $id: already active") }
+        if st.audio_bitrate_kbps != cfg.stream.audio_bitrate_kbps || (canvas != "main" && different_video(st, base)) {
+            fail isocast.proto.invalid("destination $id: use shared AAC and the canvas video settings")
+        }
+        ingest_address(mut st)?
+        let plain = st.server.starts_with("srt://")
+        let track = track_for(cfg, canvas, id)
+        if track == 0 && stream_hevc(cfg) && !plain { fail isocast.proto.invalid("stream.codec: use H.264 for RTMP(S)") }
+        if plain { validate_srt(st.server)? }
+        let key = if plain { secrets.Secret.new([]) } else { publishing_key(s, canvas, id, st)? }
+        if !plain && !isocast.control.valid_key(key.expose()) {
+            key.wipe()
+            fail isocast.proto.invalid(isocast.control.key_hint(canvas, id, st.service))
+        }
+        if !plain && rtmp.parse_url(st.server).is_none() {
+            key.wipe()
+            fail isocast.proto.invalid("destination $id: expected RTMP(S) or SRT URL")
+        }
+        let vod = !plain && st.service == "twitch" && (cfg.sources.any { source => !source.vod })
+        selected.push(Publish { id: id.clone(), canvas: canvas.clone(), spec: st, key, start: Host.wall(), track, vod })
+    }
+    for id in only {
+        if !(selected.any { d => d.id == id }) { fail isocast.proto.invalid("only: expected enabled destination ids on this canvas") }
+    }
+    if selected.is_empty() { fail wrong_state("stream: enable a destination first") }
+    let occupied = 0u64
+    for d in s.net.routes {
+        if d.done && d.canvas == canvas && (selected.any { row => row.id == d.id }) { continue }
+        occupied += 1
+    }
+    if occupied+selected.len() > 8 { fail wrong_state("stream: at most eight active destinations") }
+    move selected
+}
+
+// Keep the controller's single show clock and final-stop waiter. A partial
+// stop owns only its sockets; it never sends StopStream to the media task.
+priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request) -> isocast.control.Outcome
+    needs { Host, secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let start = req.method == "stream_start"
+    isocast.proto.authorize(caller, req.method, req.params)?
+    isocast.proto.check_params(if start { isocast.proto.Method.StreamStart } else { isocast.proto.Method.StreamStop }, req.params)?
+    if s.ctl.shutdown_requested || s.ctl.stream_state is .Stopping { fail wrong_state("stream: stopping") }
+    let requested = isocast.proto.get(req.params, "only")
+    let only = isocast.proto.strings(requested)
+    if !requested.is_null() && (!requested.is_array() || requested.len() != only.len()) {
+        fail isocast.proto.invalid("only: expected an array of destination ids")
+    }
+    let ids: Vec<str> = []
+    for id in only {
+        check_id(id, "only")?
+        if ids.contains(id) { fail isocast.proto.invalid("only: expected distinct destination ids") }
+        ids.push(id.clone())
+    }
+    let canvas = isocast.proto.text(req.params, "canvas", "main")
+    check_id(canvas, "canvas")?
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    let control = req.clone()
+    control.params = .Null
+    if start {
+        if s.net.routes.is_empty() && s.demand.broadcast { fail wrong_state("stream: already running") }
+        let routes = choose_routes(s, canvas, only)?
+        if s.net.routes.is_empty() {
+            let enabled = s.ctl.setup.stream.enabled
+            s.ctl.setup.stream.enabled = true
+            out = isocast.control.handle_rpc(mut s.ctl, caller, control, ticks(), Host.wall())
+            s.ctl.setup.stream.enabled = enabled
+            if !(out.effects.any { e => e is .StartStream { .. } }) {
+                for d in mut routes { d.key.wipe() }
+                return out
+            }
+        }
+        s.net.routes.retain { d => !(d.done && d.canvas == canvas && (routes.any { row => row.id == d.id })) }
+        while !routes.is_empty() { let d = routes.try_remove(0) ?? break; s.net.routes.push(d) }
+        s.ctl.vod = s.net.routes.any { d => d.vod }
+        s.demand.vod = s.ctl.vod
+        s.demand.portrait = s.net.routes.any { d => d.track != 0 }
+        s.net.epoch = s.demand.epoch
+    } else {
+        for id in only {
+            if !(s.net.routes.any { d => d.canvas == canvas && d.id == id && !d.stop }) { fail isocast.proto.invalid("only: expected active destination ids") }
+        }
+        if !(s.net.routes.any { d => d.canvas == canvas }) { fail wrong_state("canvas: no active stream") }
+        for d in mut s.net.routes {
+            if d.canvas == canvas && (only.is_empty() || only.contains(d.id)) { d.stop = true; d.state = "stopping" }
+        }
+        if !(s.net.routes.any { d => !d.stop && !d.done }) {
+            s.demand.portrait = false
+            s.demand.portrait_live = false
+            return isocast.control.handle_rpc(mut s.ctl, caller, control, ticks(), Host.wall())
+        }
+    }
+    let value = publish_result(s)
+    if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, if start { silence_notes(s, value) } else { value.clone() })) }
+    out.events.clear()
+    isocast.control.emit(s.ctl, mut out, "stream", isocast.proto.object([("stream", value)]))
+    out
+}
+
+priv fn protocol_timeout(s: Server, old: i32) -> i32 {
+    let limit = if s.net.listener.is_some() || (s.net.routes.any { d => d.srt_out.is_some() }) { 2i32 }
+        else if !s.net.routes.is_empty() || s.net.whips > 0 { 10i32 } else { return old }
+    if old < 0 { limit } else { std.num.min(old, limit) }
+}
+
+priv fn route_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, fd: u64) -> bool
+    needs { reactor.Reactor } {
+    if show_event(mut s.net.controls, mut io, event, fd) { return true }
+    if fd == 0 { return false }
+    if s.net.listener is .Some(r) && r.pipe.fd == fd { return true }
+    for d in mut s.net.routes {
+        if d.srt_out is .Some(o) && o.pipe.fd == fd { return true }
+        if d.up is .Some(link) && link.fd == fd {
+            if d.up.take() is .Some(u) {
+                if event is .Connected { .. } { u.connected = true }
+                if event is .Closed { .. } { u.failed = true }
+                if u.awaiting_write && event is .Writable { .. } { u.flushed = true }
+                d.up = .Some(u)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn fence_routes(mut net: Network, epoch: u64) {
+    if net.epoch == epoch { return }
+    net.epoch = epoch
+    for d in mut net.routes {
+        if d.up.take() is .Some(u) {
+            u.main_audio.clear()
+            u.clean_audio.clear()
+            u.pending.clear()
+            u.publisher.set_av_epoch(epoch)
+            d.up = .Some(u)
+        }
+        // SRT may have retransmits in flight. Reconnect before transmitting
+        // another epoch so an old frame cannot be retransmitted after cover.
+        if d.srt_out.take() is .Some(o) { o.reset = true; d.srt_out = .Some(o) }
+    }
+}
+
+priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
+    let track = if p.portrait { p.output } else { 0u64 }
+    if p.config {
+        if p.audio { return }
+        if track >= s.net.headers.len() {
+            s.net.headers.reserve(track+1-s.net.headers.len())
+            while s.net.headers.len() <= track { s.net.headers.push([]) }
+        }
+        s.net.headers[track] = bytes.to_vec()
+        return
+    }
+    if p.epoch < s.demand.epoch || s.net.routes.is_empty() { return }
+    fence_routes(mut s.net, s.demand.epoch)
+    let now = micros()
+    for d in mut s.net.routes {
+        if d.stop || d.done || (!p.audio && d.track != track) || (p.archive && !d.vod) { continue }
+        if !d.live {
+            if !p.audio && d.since != 0 { d.stats.outage_frames += 1 }
+            continue
+        }
+        if d.up.take() is .Some(u) {
+            u.publisher.on_tick(now)
+            enqueue(mut u, p, bytes.to_vec())
+            d.up = .Some(u)
+        } else if d.srt_out.take() is .Some(o) {
+            if !o.reset { srt_sample(mut o, p, bytes) }
+            d.srt_out = .Some(o)
+        }
+    }
+}
+
+// TLS connections are linear. Keep them dense, moving the last connection
+// into a vacated position and updating that owner's index before polling again.
+priv fn remove_tls(mut n: Network, mut tls: Vec<tlsx.Conn>, slot: u64) needs { tlsx.Tls } {
+    if slot >= tls.len() { return }
+    let last = tls.pop_linear() ?? return
+    if slot == tls.len() { tlsx.Tls.close(move last); return }
+    let old = std.mem.replace(mut tls[slot], move last)
+    tlsx.Tls.close(move old)
+    for d in mut n.routes {
+        if d.up.take() is .Some(u) {
+            if u.tls_slot == tls.len() { u.tls_slot = slot }
+            d.up = .Some(u)
+        }
+    }
+}
+
+priv fn retry_route(mut d: Publish, now: u64) {
+    d.live = false
+    d.stats.elapsed_seconds = now.saturating_sub(d.start).to_f64()/1000.0
+    let policy = d.spec.reconnect
+    let limit = isocast.proto.get(policy, "max_retries").as_u64()
+    let exhausted = if limit is .Some(n) { d.attempts >= n }
+        else { d.since != 0 && now.saturating_sub(d.since) >= 7200000 }
+    if d.stop || exhausted || !isocast.proto.flag(policy, "enabled", true) {
+        if d.since != 0 { d.stats.outage_seconds += now.saturating_sub(d.since).to_f64()/1000.0 }
+        d.done = true
+        d.state = if d.stop { "offline" } else { "failed" }
+        d.key.wipe()
+        return
+    }
+    if d.since == 0 { d.since = now }
+    // A receiver restarting after three seconds must get another attempt
+    // promptly, even when the first connect races its new listen socket.
+    let delay = if isocast.proto.get(policy, "delay_seconds").as_u64() is .Some(seconds) {
+        1000*std.num.clamp(seconds, 1u64, 300u64)
+    } else { std.num.min(30000u64, 500u64 << std.num.min(d.attempts, 6u64)) }
+    d.attempts += 1
+    d.retry = now+delay
+    d.state = "reconnecting"
+}
+
+priv fn route_live(mut d: Publish, now: u64) {
+    if d.live { return }
+    if d.since != 0 {
+        d.stats.reconnects += 1
+        d.stats.outage_seconds += now.saturating_sub(d.since).to_f64()/1000.0
+        d.since = 0
+    }
+    d.live = true
+    d.attempts = 0
+    d.state = "live"
+}
+
+priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool)
+    -> u64 needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    let now = Host.wall()
+    if d.done { return std.u64.MAX }
+    if d.srt_out.is_some() || d.spec.server.starts_with("srt://") {
+        pump_srt_output(mut io, mut d, header, now)
+        return std.u64.MAX
+    }
+    if d.up.is_none() {
+        if d.stop { retry_route(mut d, now); return std.u64.MAX }
+        if now < d.retry || header.is_empty() { return std.u64.MAX }
+        let u = connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod) ?? { retry_route(mut d, now); return std.u64.MAX }
+        d.connected_by = now+10000
+        u.stats = d.stats.clone()
+        u.prior_bytes = d.stats.bytes_sent
+        d.up = .Some(u)
+    }
+    let .Some(u) = d.up.take() else { return std.u64.MAX }
+    if d.stop && u.close_by == 0 {
+        release_ready(mut u, true, mediatime.TICKS_PER_SEC.to_i64()/std.num.max(1u32, fps).to_i64())
+        if (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
+        u.publisher.close()
+        u.close_by = micros()+500000
+        u.closing_at = now
+    }
+    if !u.flushed && (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
+    let state = u.publisher.state()
+    if !d.stop && state is .Live {
+        if !d.live || u.idr != 0 { d.idr += 1; u.idr = 0 }
+        route_live(mut d, now)
+        u.stats.reconnects = d.stats.reconnects
+        u.stats.outage_seconds = d.stats.outage_seconds
+    }
+    u.stats.outage_frames = d.stats.outage_frames
+    d.stats = u.stats.clone()
+    d.stats.congestion = std.num.min(1.0, u.publisher.stats().backlog_us.to_f64()/350000.0)
+    let done = u.failed || (!d.stop && (state is .Offline || (!d.live && now >= d.connected_by)))
+    if d.stop {
+        done = done || !u.connected || micros() >= u.close_by || u.flushed
+        if !done && state is .Offline && u.queue.is_empty() {
+            if windows {
+                u.awaiting_write = true
+                reactor.Reactor.set_interest(mut io, u.fd, .ReadWrite) ?? { done = true }
+            } else { done = now.saturating_sub(u.closing_at) >= 150 }
+        }
+    }
+    if done {
+        reactor.Reactor.close_handle(mut io, u.fd) ?? ()
+        if !d.stop { u.publisher.close() }
+        retry_route(mut d, now)
+        return u.tls_slot
+    }
+    d.up = .Some(u)
+    std.u64.MAX
+}
+
+priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    fence_routes(mut s.net, s.demand.epoch)
+    let fps = s.ctl.setup.canvas.fps
+    let complete = true
+    let active = false
+    let portrait = false
+    let live = false
+    let reconnect = false
+    for i in 0..s.net.routes.len() {
+        if !s.demand.broadcast { s.net.routes[i].stop = true }
+        let track = s.net.routes[i].track
+        let slot = if track < s.net.headers.len() {
+            pump_publish(mut io, mut tls, mut s.net.routes[i], s.net.headers[track], fps, s.cfg.os == "windows")
+        } else { pump_publish(mut io, mut tls, mut s.net.routes[i], [], fps, s.cfg.os == "windows") }
+        if slot != std.u64.MAX { remove_tls(mut s.net, mut tls, slot) }
+        let d = s.net.routes[i]
+        if d.done { continue }
+        complete = false
+        if d.stop { continue }
+        active = true
+        reconnect = reconnect || d.state == "reconnecting"
+        portrait = portrait || d.track != 0
+        if d.live {
+            live = true
+            if d.idr != 0 {
+                if d.track == 0 { s.demand.idr += 1 }
+                s.net.routes[i].idr = 0
+            }
+        }
+    }
+    s.demand.live = live
+    s.demand.portrait = portrait
+    s.demand.portrait_live = portrait && live
+    let stats = s.net.routes[0].stats.clone()
+    if complete {
+        let final = if s.demand.broadcast { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
+        s.demand.broadcast = false
+        stats.destinations = publish_rows(s)
+        clear_network(mut s.net)
+        notify(mut s, .StreamStateChanged { state: final, stats })?
+        return
+    }
+    if active {
+        let next = if live { isocast.control.StreamState.Live } else if reconnect { isocast.control.StreamState.Reconnecting } else { isocast.control.StreamState.Connecting }
+        if s.ctl.stream_state != next {
+            stats.destinations = publish_rows(s)
+            notify(mut s, .StreamStateChanged { state: next, stats })?
+        } else { s.ctl.stream_stats = stats }
+        s.net.routes.retain { d => !(d.done && d.stop) }
     }
 }

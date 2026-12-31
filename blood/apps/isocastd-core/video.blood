@@ -9,14 +9,18 @@ priv const EXTRA: u64 = 3
 priv const MAX_FILES: u64 = 8
 
 priv struct Router {
-    hub: codec.hub.Hub, audio: Set<frame.Token>, disk: bool = false, live: bool = false,
+    canvas_count: u64 = 0, hub: codec.hub.Hub, audio: Set<frame.Token>, disk: bool = false, live: bool = false,
     clean_from: i64 = 0, archive_from: i64 = 0, stream: u64 = 0, audio_shift: i64 = 0, program: bool = true, iso: bool = false, lost: u64 = 0, forced: u64 = 0,
 }
 
 priv fn recycle(mut route: Router, token: frame.Token, network: bool)
     needs { Codecs } {
     if route.audio.remove(token) { Codecs.release_audio_packet(token) }
-    else if network { if !route.hub.ack(STREAM, token) && !route.hub.ack(PORTRAIT, token) { for id in MONITOR..MONITOR+6 { if route.hub.ack(id, token) { break } } } }
+    else if network {
+        if route.hub.ack(STREAM, token) || route.hub.ack(PORTRAIT, token) { return }
+        for id in MONITOR..MONITOR+6 { if route.hub.ack(id, token) { return } }
+        for i in 0..route.canvas_count { if route.hub.ack(WARM+2*i, token) { return } }
+    }
     else if !route.hub.ack(PROGRAM, token) {
         for sink in EXTRA..EXTRA+MAX_FILES-1 { if route.hub.ack(sink, token) { break } }
     }
@@ -65,7 +69,19 @@ priv fn dispatch(b: Bridge, mut route: Router)
             .Deliver { sink_id, packet } => {
                 // Every drained delivery needs an acknowledgement, even if
                 // an earlier sink in this batch already hit its hard limit.
-                if (try send_packet(b, mut route, sink_id, packet, false)).is_err() { overflow = true }
+                if sink_id == PORTRAIT || (sink_id >= WARM && sink_id%2 == 0) {
+                    // The other subscription in each pair only warms the
+                    // encoder. Carry this canvas's track across the bridge.
+                    if packet.kind is .Config || (packet.track & 4) != 0 {
+                        let item = Sample { slot: (packet.track >> 3).to_u64(), token: packet.token, len: packet.len,
+                            pts: packet.pts, epoch: packet.epoch, key: packet.kind is .Key, config: packet.kind is .Config,
+                            audio: false, portrait: true, output: if sink_id == PORTRAIT { 1u64 } else { 2+(sink_id-WARM)/2 } }
+                        if b.wire.try_send(item).is_ok() { reactor.Reactor.signal(b.wake) ?? (); continue }
+                        if !item.config { route.hub.drop_slow(sink_id) ?? () }
+                        route.lost += 1
+                    }
+                    let _ = route.hub.ack(sink_id, packet.token)
+                } else if (try send_packet(b, mut route, sink_id, packet, false)).is_err() { overflow = true }
             },
             .ReleasePacket { token } => Codecs.release_video_packet(token),
             .RequestKeyframe { session } => route.forced = session,
@@ -118,6 +134,7 @@ priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.R
     let st = setup.stream
     let c = codec.VideoConfig.h264(r.width, r.height, rate)
     if stream {
+        if stream_hevc(setup) { c.codec = .Hevc; c.profile = 0 }
         c.width = st.width
         c.height = st.height
         c.control = .Cbr { kbps: st.video_bitrate_kbps.to_u32() }

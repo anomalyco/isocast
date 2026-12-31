@@ -9,6 +9,7 @@ priv struct Server {
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
     staged: std.json.Value = .Null,
+    net: Network = Network {},
     ws: WebSocketServer = WebSocketServer {}, remote: RemoteServer = RemoteServer {},
     preview_id: str = "", report_body: str = "", calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
@@ -75,6 +76,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.staged = .Null
                 room_config(mut s)
                 save_collection(s)?
+                cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
             },
             .StartEngine => s.pinned = true,
@@ -103,6 +105,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.demand.paused = false
                 s.demand.session = s.ctl.sequence
                 s.index_bytes = 0
+                s.net.recording_kbps = 0.0
                 s.demand.take = manifest.take_index
                 s.demand.split_at = 0
                 s.demand.limit = 0
@@ -462,8 +465,9 @@ priv fn message(mut s: Server, msg: Notice)
                 queue(mut s, peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
             }
         },
-        .Committed { take, samples, index_bytes } => {
+        .Committed { take, samples, index_bytes, bytes, available } => {
             if s.ctl.session is .Some(current) && current.manifest.take_index == take {
+                writer_stats(mut s.net, available, bytes, samples)
                 s.index_bytes = index_bytes
                 s.committed = samples
                 s.progress_at = Host.wall()
@@ -551,7 +555,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
     if req.method == "stream_start" && isocast.proto.text(req.params, "canvas", "main") == "main" {
         if rtmp.parse_url(s.ctl.setup.stream.server).is_none() { fail fault("stream.server: expected RTMP(S) URL") }
-        if s.key.expose().is_empty() { fail fault("stream key required") }
+        if s.key.expose().is_empty() { fail fault(isocast.control.key_hint("main", "main", s.ctl.setup.stream.service)) }
     }
     // Do not block the control loop on another synchronous filesystem
     // transaction if the writer has stopped reporting progress.
@@ -713,6 +717,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         }
         return
     }
+    if protocol_dispatch(mut s, mut io, caller, scope, req)? { return }
     if req.method == "mouse_zoom" {
         match try zoom_rpc(mut s, req.params) {
             .Ok(value) => { if !req.notification { queue(mut s, id, isocast.proto.success(req.id, value)) } },
@@ -814,7 +819,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         defer secret.wipe()
         if !persist_secret(s, account, secret, clear) {
             s.ctl.keys = old_keys
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("stream key: secret store unavailable")))
+            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(key_save_error(s, req.params))))
             return
         }
     }
@@ -855,6 +860,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             let updated = isocast.proto.merge_patch(value, patch)
             if req.method == "status" { updated = limits_status(s, output_status(s, audio_status(s, room_status(s, updated)))) }
             if req.method == "hello" { updated = isocast.proto.merge_patch(updated, isocast.proto.object([("capabilities", isocast.proto.value(methods()))])) }
+            if req.method == "status" { updated = publish_status(s, updated) }
             out.reply = .Immediate(isocast.proto.success(req.id, updated))
         }
     }

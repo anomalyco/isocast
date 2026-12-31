@@ -1,0 +1,287 @@
+namespace isocastd_core
+
+priv const PROTOCOL_METHODS: str = "srt, srt_status, osc_enable, osc_disable, osc_status, midi_map, midi_dispatch, whip_offer, whip_status, whip_close"
+priv struct SlipClient { fd: u64, decoder: osc.Slip = osc.Slip.new(), closed: bool = false }
+priv struct ShowInputs {
+    udp: u64 = 0, tcp: u64 = 0, port: u16 = 0, peers: Vec<SlipClient> = [],
+    allow: Vec<str> = [], accepted: u64 = 0, rejected: u64 = 0, last: str = "",
+    parser: midi.Parser = midi.Parser.new(), mapping: midi.Mapper = midi.Mapper.new(), bindings: u64 = 0,
+}
+
+priv fn protocol_dispatch(mut s: Server, mut io: reactor.Loop, caller: isocast.proto.Caller, scope: u64, req: isocast.proto.Request)
+    -> bool needs { Host, secrets.Secrets, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if req.method == "stream_start" || (req.method == "stream_stop" && !s.net.routes.is_empty()) {
+        match try publish_rpc(mut s, caller, req) {
+            .Ok(out) => handle(mut s, req.client_id, out)?,
+            .Err(e) => { if !req.notification { queue(mut s, req.client_id, isocast.proto.failure(req.id, e)) } },
+        }
+        return true
+    }
+    if !PROTOCOL_METHODS.split(", ").contains(req.method) { return false }
+    if scope != 0 || !(caller is .LocalPerson { .. }) || s.ctl.shutdown_requested {
+        if !req.notification { queue(mut s, req.client_id, isocast.proto.failure(req.id, isocast.proto.denied("show and transport controls require a local person"))) }
+        return true
+    }
+    if req.method.starts_with("whip_") {
+        if req.notification { return true }
+        if s.offers.len() >= 16 { queue(mut s, req.client_id, isocast.proto.failure(req.id, wrong_state("whip: too many pending requests"))) }
+        else { s.offers.push(req.clone()) }
+        return true
+    }
+    let result = try {
+        if req.method.starts_with("srt") { srt_rpc(mut s, mut io, req.method, req.params)? }
+        else if req.method.starts_with("osc_") { osc_rpc(mut s.net.controls, mut io, req.method, req.params)? }
+        else { midi_rpc(mut s, req.method, req.params)? }
+    }
+    if !req.notification {
+        match result {
+            .Ok(value) => queue(mut s, req.client_id, isocast.proto.success(req.id, value)),
+            .Err(e) => queue(mut s, req.client_id, isocast.proto.failure(req.id, e)),
+        }
+    }
+    true
+}
+
+priv fn show_event(mut inputs: ShowInputs, mut io: reactor.Loop, event: reactor.Event, fd: u64) -> bool needs { reactor.Reactor } {
+    if event is .Accepted { listener, conn, .. } && listener == inputs.tcp && listener != 0 {
+        if inputs.peers.len() >= 4 { reactor.Reactor.close_handle(mut io, conn) ?? () }
+        else { inputs.peers.push(SlipClient { fd: conn }) }
+        return true
+    }
+    if fd == 0 { return false }
+    if fd == inputs.udp { return true }
+    for peer in mut inputs.peers {
+        if peer.fd == fd {
+            if event is .Closed { .. } { peer.closed = true }
+            return true
+        }
+    }
+    false
+}
+
+priv fn stop_osc(mut inputs: ShowInputs, mut io: reactor.Loop) needs { reactor.Reactor } {
+    for h in [inputs.udp, inputs.tcp] { if h != 0 { reactor.Reactor.close_handle(mut io, h) ?? () } }
+    for peer in inputs.peers { reactor.Reactor.close_handle(mut io, peer.fd) ?? () }
+    inputs.peers.clear()
+    inputs.udp = 0
+    inputs.tcp = 0
+    inputs.port = 0
+}
+
+priv fn osc_rpc(mut inputs: ShowInputs, mut io: reactor.Loop, method: str, p: std.json.Value)
+    -> std.json.Value needs { reactor.Reactor } fails { isocast.proto.RpcError } {
+    if method == "osc_disable" { stop_osc(mut inputs, mut io) }
+    if method == "osc_enable" {
+        let port = loopback_port(p, 9001)?
+        if isocast.proto.text(p, "host", "127.0.0.1") != "127.0.0.1" { fail isocast.proto.denied("host: only 127.0.0.1 is supported") }
+        let tcp = isocast.proto.flag(p, "tcp", false)
+        let raw = isocast.proto.get(p, "allow")
+        let allow = isocast.proto.strings(raw)
+        if !raw.is_null() && (!raw.is_array() || raw.len() != allow.len() || allow.is_empty() || allow.len() > 128) {
+            fail isocast.proto.invalid("allow: expected 1..128 exact OSC addresses")
+        }
+        if inputs.port != port || tcp != (inputs.tcp != 0) {
+            let keep = port == inputs.port
+            let udp = if keep { inputs.udp } else { reactor.Reactor.bind_udp(mut io, "127.0.0.1", port) ?? fail wrong_state("osc: UDP port unavailable") }
+            errdefer { if !keep { reactor.Reactor.close_handle(mut io, udp) ?? () } }
+            let listen = if tcp { listen_local(mut io, port)? } else { 0u64 }
+            if keep { inputs.udp = 0 }
+            stop_osc(mut inputs, mut io)
+            inputs.port = port
+            inputs.udp = udp
+            inputs.tcp = listen
+        }
+        inputs.allow = allow
+    }
+    isocast.proto.object([("enabled", isocast.proto.value(inputs.udp != 0)), ("bind", isocast.proto.string("127.0.0.1")),
+        ("port", isocast.proto.value(inputs.port)), ("tcp", isocast.proto.value(inputs.tcp != 0)),
+        ("clients", isocast.proto.value(inputs.peers.len())), ("accepted", isocast.proto.value(inputs.accepted)),
+        ("rejected", isocast.proto.value(inputs.rejected)), ("last", isocast.proto.string(inputs.last))])
+}
+
+priv fn show_request(s: Server, address: str, value: Option<f64>, label: str, midi_input: bool)
+    -> isocast.proto.Request fails { isocast.proto.RpcError } {
+    let action = address.strip_prefix("/isocast/") ?? fail isocast.proto.invalid("address: expected /isocast/...")
+    let p = std.json.Value.Null
+    let method = match action {
+        "take" => "take",
+        "cut" => { p = isocast.proto.object([("transition", isocast.proto.object([("kind", isocast.proto.string("cut"))]))]); "take" },
+        "record/start" => "start", "record/stop" => "request_stop", "record/pause" => "pause", "record/resume" => "resume",
+        "record/split" => "split", "record/marker" => { p = isocast.proto.object([("label", isocast.proto.string(label))]); "marker" },
+        "stream/start" => "stream_start", "stream/stop" => "stream_stop",
+        "cover" => { p = isocast.proto.object([("on", isocast.proto.value((value ?? 1.0) > 0.0))]); "cover" },
+        "replay/save" => "replay_save",
+        "slides/next" | "slides/prev" => {
+            let pos = std.num.parse_u64(s.data.get("slides.index") ?? "0") ?? 0
+            let next = if action == "slides/next" { pos.saturating_add(1) } else { pos.saturating_sub(1) }
+            p = isocast.proto.object([("values", isocast.proto.object([("slides.index", isocast.proto.value(next))]))])
+            "data_set"
+        },
+        _ => {
+            if (try action.strip_prefix("scene/")) is .Ok(scene) {
+                p = isocast.proto.object([("scene", isocast.proto.string(scene))])
+                "switch_scene"
+            } else {
+                let audio = action.strip_prefix("audio/") ?? fail isocast.proto.invalid("address: unknown show action")
+                let pair = audio.split_once("/") ?? fail isocast.proto.invalid("audio: expected /id/gain or /id/mute")
+                if !(s.ctl.setup.sources.any { source => source.id == pair.before }) { fail isocast.proto.invalid("audio: unknown source") }
+                let n = value ?? fail isocast.proto.invalid("audio: expected a number")
+                let field = if pair.after == "gain" {
+                    let db = if midi_input { n*72.0-60.0 } else { n }
+                    if !(db >= -96.0 && db <= 24.0) { fail isocast.proto.invalid("gain: expected -96..24 dB") }
+                    isocast.proto.object([("gain_db", isocast.proto.value(db))])
+                } else if pair.after == "mute" { isocast.proto.object([("muted", isocast.proto.value(n > 0.0))]) }
+                else { fail isocast.proto.invalid("audio: expected gain or mute") }
+                let edit = isocast.proto.object([("id", isocast.proto.string(pair.before)), ("audio", field)])
+                p = isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("live", isocast.proto.value(true)),
+                    ("patch", isocast.proto.object([("sources", isocast.proto.array([edit]))]))])
+                "apply"
+            }
+        },
+    }
+    isocast.proto.Request { method, params: p, id: isocast.proto.value(0u64) }
+}
+
+priv fn show_action(mut s: Server, address: str, value: Option<f64>, label: str, midi_input: bool) -> bool
+    needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets } {
+    if s.ctl.shutdown_requested || address.len() > 256 || label.len() > 512 { return false }
+    if !midi_input && !s.net.controls.allow.is_empty() && !s.net.controls.allow.contains(address) { return false }
+    let req = show_request(s, address, value, label, midi_input) ?? return false
+    let by = if midi_input { "midi" } else { "osc" }
+    let caller = isocast.proto.Caller.Plugin { id: by, scopes: [req.method.clone()] }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    if req.method == "replay_save" {
+        let _ = replay_rpc(mut s, req.method, req.params) ?? return false
+    } else if req.method == "stream_start" || req.method == "stream_stop" {
+        req.notification = true
+        out = publish_rpc(mut s, caller, req) ?? return false
+    } else {
+        if req.method == "pause" && s.starting.is_some() { return false }
+        validate_start(mut s, req, caller) ?? return false
+        let tick = command_tick(mut s, req.method)
+        out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall())
+        book_rpc(mut s, mut out, caller, req)
+        if out.reply is .Immediate(text) && !isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error").is_null() { return false }
+    }
+    handle(mut s, 0, out) ?? return false
+    s.net.controls.last = address.clone()
+    true
+}
+
+priv fn osc_message(mut s: Server, msg: osc.Message) -> bool needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets } {
+    if msg.args.len() > 1 { return false }
+    let value: Option<f64> = .None
+    let label = ""
+    if !msg.args.is_empty() {
+        match msg.args[0] {
+            .Int(n) => value = .Some(n.to_f64()), .Float(n) => value = .Some(n.to_f64()),
+            .Double(n) => value = .Some(n), .True => value = .Some(1.0), .False => value = .Some(0.0),
+            .String(text) => { if msg.address != "/isocast/record/marker" { return false }; label = text.clone() },
+            _ => return false,
+        }
+    }
+    show_action(mut s, msg.address, value, label, false)
+}
+
+priv fn osc_packet(mut s: Server, packet: osc.Packet, mut budget: u64) needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets } {
+    if budget == 0 { return }
+    match packet {
+        .Message(msg) => {
+            budget -= 1
+            if osc_message(mut s, msg) { s.net.controls.accepted += 1 } else { s.net.controls.rejected += 1 }
+        },
+        .Bundle(b) => {
+            if b.timetag != osc.IMMEDIATE { s.net.controls.rejected += 1; return }
+            for item in b.elements { if budget == 0 { break }; osc_packet(mut s, item, mut budget) }
+        },
+    }
+}
+
+priv fn show_pump(mut s: Server, mut io: reactor.Loop) needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets, reactor.Reactor } {
+    poll_srt_input(mut s.net, mut io)
+    if s.net.controls.udp == 0 { return }
+    let budget = 16u64
+    let buf = Vec.zeroed_u8(65507)
+    for _ in 0..8 {
+        let (status, _) = reactor.Reactor.recv_from(mut io, s.net.controls.udp, mut buf) ?? break
+        let .Bytes(n) = status else { break }
+        let packet = osc.decode(buf[0..n]) ?? { s.net.controls.rejected += 1; continue }
+        osc_packet(mut s, packet, mut budget)
+        if budget == 0 { break }
+    }
+    let peers = std.mem.replace(mut s.net.controls.peers, [])
+    for peer in mut peers {
+        let status = reactor.Reactor.read(mut io, peer.fd, mut buf[0..4096]) ?? reactor.IoStatus.Eof
+        if status is .Bytes(n) {
+            for byte in buf[0..n] {
+                let frame = peer.decoder.feed(byte) ?? { s.net.controls.rejected += 1; continue }
+                if frame is .Some(data) {
+                    let packet = osc.decode(data) ?? { s.net.controls.rejected += 1; continue }
+                    osc_packet(mut s, packet, mut budget)
+                }
+            }
+        } else if status is .Eof { peer.closed = true }
+        if peer.closed { reactor.Reactor.close_handle(mut io, peer.fd) ?? () }
+    }
+    peers.retain { peer => !peer.closed }
+    s.net.controls.peers = peers
+}
+
+priv fn midi_rpc(mut s: Server, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets } fails { isocast.proto.RpcError } {
+    let actions: Vec<midi.Action> = []
+    if method == "midi_map" {
+        let rows = isocast.proto.get(p, "bindings")
+        if !rows.is_array() || rows.len() > 256 { fail isocast.proto.invalid("bindings: expected up to 256 entries") }
+        let mapping = midi.Mapper.new()
+        for row in isocast.proto.items(rows) {
+            let n = isocast.proto.number(row, "number", 128)
+            let ch = isocast.proto.number(row, "channel", 0)
+            let threshold = isocast.proto.number(row, "threshold", 1)
+            if n > 127 || ch > 15 || threshold == 0 || threshold > 127 { fail isocast.proto.invalid("MIDI: channel 0..15, number 0..127, threshold 1..127") }
+            let input = match isocast.proto.text(row, "input", "note") {
+                "note" => midi.Input.Note(n.to_u8()), "cc" => midi.Input.CC(n.to_u8()), "pc" => midi.Input.PC(n.to_u8()),
+                _ => fail isocast.proto.invalid("input: expected note, cc or pc"),
+            }
+            let mode = match isocast.proto.text(row, "mode", "threshold") {
+                "threshold" => midi.Mode.Threshold, "fader" => midi.Mode.Fader, "toggle" => midi.Mode.Toggle, "momentary" => midi.Mode.Momentary,
+                _ => fail isocast.proto.invalid("mode: expected threshold, fader, toggle or momentary"),
+            }
+            let action = isocast.proto.text(row, "action", "")
+            let _ = show_request(s, action, .Some(1.0), "", true)?
+            mapping.bind(midi.Binding { channel: ch.to_u8(), input, action, mode, threshold: threshold.to_u8() }) ?? fail isocast.proto.invalid("bindings: invalid MIDI mapping")
+        }
+        s.net.controls.mapping = mapping
+        s.net.controls.parser = midi.Parser.new()
+        s.net.controls.bindings = rows.len()
+    } else {
+        let raw = isocast.proto.get(p, "bytes")
+        if !raw.is_array() || raw.len() == 0 || raw.len() > 4098 { fail isocast.proto.invalid("bytes: expected 1..4098 MIDI bytes") }
+        let parser = s.net.controls.parser.clone()
+        let mapping = s.net.controls.mapping.clone()
+        for item in isocast.proto.items(raw) {
+            let byte = item.as_u64() ?? 256
+            if byte > 255 { fail isocast.proto.invalid("bytes: expected integers 0..255") }
+            let message = parser.feed(byte.to_u8()) ?? fail isocast.proto.invalid("bytes: malformed MIDI")
+            let .Some(msg) = message else { continue }
+            for action in mapping.map(msg) { actions.push(action.clone()) }
+            if (try midi.parse_mmc(msg)) is .Ok(pair) {
+                let name = match pair.1 {
+                    .RecordStrobe => "record/start", .Stop => "record/stop", .Pause => "record/pause",
+                    .Play | .DeferredPlay => if s.demand.paused { "record/resume" } else { "take" },
+                    _ => continue,
+                }
+                actions.push(midi.Action { name: "/isocast/$name", value: 1.0 })
+            } else if (try midi.parse_msc(msg)) is .Ok(go) && go.command == 1 {
+                actions.push(midi.Action { name: "/isocast/take", value: 1.0 })
+            }
+            if actions.len() > 32 { fail isocast.proto.invalid("bytes: at most 32 actions per dispatch") }
+        }
+        s.net.controls.mapping = mapping
+        s.net.controls.parser = parser
+    }
+    let accepted = 0u64
+    for action in actions { if show_action(mut s, action.name, .Some(action.value), "", true) { accepted += 1 } }
+    isocast.proto.object([("bindings", isocast.proto.value(s.net.controls.bindings)), ("accepted", isocast.proto.value(accepted)),
+        ("rejected", isocast.proto.value(actions.len()-accepted))])
+}

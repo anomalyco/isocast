@@ -1,0 +1,55 @@
+namespace isocastd_core
+
+// WHIP publishers own a signalling connection and share the three ICE/DTLS
+// slots with viewers. Keep counters only, never a queue of undecoded payloads.
+priv struct Ingress {
+    session: str, video: u64 = 0, audio: u64 = 0, bytes: u64 = 0,
+    rejected: u64 = 0, frames: u64 = 0, last_media: u64 = 0,
+}
+
+priv fn whip_status(v: Viewer, rx: Ingress, now: u64) -> std.json.Value {
+    isocast.proto.object([("session", isocast.proto.string(rx.session)),
+        ("connected", isocast.proto.value(v.ready && v.peer.is_some())),
+        ("ice", isocast.proto.value(v.peer.is_some())), ("elapsed_ms", isocast.proto.value(now.saturating_sub(v.born))),
+        ("video_packets", isocast.proto.value(rx.video)), ("audio_packets", isocast.proto.value(rx.audio)),
+        ("video_markers", isocast.proto.value(rx.frames)), ("payload_bytes", isocast.proto.value(rx.bytes)),
+        ("rejected", isocast.proto.value(rx.rejected)), ("decoded", isocast.proto.value(false))])
+}
+
+priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64) needs { Rtc } {
+    let .Some(rx) = v.ingress.take() else { return }
+    // The host's inbound SRTP operation demultiplexes RFC 5761 before
+    // unprotect. No unauthenticated packet contributes to media statistics.
+    let accepted = false
+    if (try Rtc.unprotect_rtcp(slot, data)) is .Ok(raw) && (try rtp.parse_rtp(raw)) is .Ok(p) && !p.payload.is_empty() {
+        if p.payload_type == v.video.pt && v.video.pt != 0 {
+            rx.video += 1
+            if p.marker { rx.frames += 1 }
+            accepted = true
+        } else if p.payload_type == v.audio.pt && v.audio.pt != 0 {
+            rx.audio += 1
+            accepted = true
+        }
+        if accepted { rx.bytes = rx.bytes.saturating_add(p.payload.len()); rx.last_media = now }
+    }
+    if !accepted { rx.rejected += 1 }
+    v.ingress = .Some(rx)
+}
+
+priv fn whip_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
+    let requested = isocast.proto.text(req.params, "session", "")
+    for t in mut slots {
+        if t.viewer is .Some(v) && v.owner == req.client_id && v.ingress is .Some(rx) {
+            if req.method == "whip_offer" { fail wrong_state("whip: publisher already open") }
+            if !requested.is_empty() && requested != rx.session { fail wrong_state("whip: unknown session") }
+            let status = whip_status(v, rx, micros()/1000)
+            if req.method == "whip_status" { return status }
+            disconnect(mut s, mut io, mut t)
+            return assigned(assigned(status, "closed", isocast.proto.value(true)), "connected", isocast.proto.value(false))
+        }
+    }
+    if req.method != "whip_offer" { fail wrong_state("whip: no publisher on this connection") }
+    for t in mut slots { if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req)? } }
+    fail wrong_state("whip: three RTC transports already in use")
+}

@@ -3,6 +3,7 @@ namespace isocastd_core
 priv struct Reader { client: u64, id: std.json.Value, query: chat.Query, until: u64 }
 
 priv struct Room {
+    eventsub: bool = false, rest: bool = false, cursor: Option<str> = .None, next_poll: u64 = 0,
     gaps: Vec<u64> = [], hub: chat.Hub = chat.Hub.new(10000), irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
     site: str = "twitch", channel: str = "", source: str = "", width: u32 = 0, height: u32 = 0, size: u32 = 22,
     state: str = "idle", retry: u64 = 0, started: u64 = 0, activity: u64 = 0,
@@ -21,15 +22,17 @@ priv fn room_config(mut s: Server) needs { Host } {
             break
         }
     }
-    let channel = isocast.proto.text(value, "channel", "").ascii_lower_str()
     let site = isocast.proto.text(value, "site", "twitch")
-    if s.room.channel == channel && s.room.site == site && s.room.source == source { return }
+    let channel = isocast.proto.text(value, "channel", "")
+    let eventsub = site == "twitch" && isocast.proto.text(value, "transport", "") == "eventsub"
+    if site == "twitch" { channel = channel.ascii_lower_str() }
+    if s.room.eventsub == eventsub && s.room.channel == channel && s.room.site == site && s.room.source == source { return }
     if !s.room.source.is_empty() && s.ctl.session.is_some() { return }
     Host.chat_stop()
     Host.chat_paint([], 0, 0)
     if !s.room.channel.is_empty() { chat_gap(mut s.room, Host.wall()) }
     let old = s.room.clone()
-    s.room = Room { site, channel, source, hub: old.hub, gaps: old.gaps, next: old.next, shown: old.shown,
+    s.room = Room { site, channel, source, eventsub, hub: old.hub, gaps: old.gaps, next: old.next, shown: old.shown,
         waiters: old.waiters, activity: old.activity, width: isocast.proto.dimension(value, "width", 400),
         height: isocast.proto.dimension(value, "height", 400), size: isocast.proto.dimension(value, "text_size", 22), changed: true }
 }
@@ -44,7 +47,7 @@ priv fn source_state(room: Room) -> std.json.Value {
     let state = if room.state == "failed" { "failed" } else if room.joined { "running" } else { "opening" }
     isocast.proto.object([("source", isocast.proto.string(room.source)), ("state", isocast.proto.string(state)),
         ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(room.notice)),
-        ("detail", isocast.proto.string(if state == "opening" { "Waiting for Twitch to confirm the channel" } else { "" })),
+        ("detail", isocast.proto.string(if state == "opening" { "Waiting for ${room.site} to confirm the channel" } else { "" })),
         ("error", isocast.proto.string(if state == "failed" { "Channel ${room.channel} did not join" } else { "" }))])
 }
 
@@ -154,12 +157,24 @@ priv fn chat_gap(mut room: Room, now: u64) {
 priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Host } {
     if room.site == "youtube" {
         let page = chat.youtube.parse_live_chat_response(data, room.channel, now) ?? return
+        room.cursor = page.next_page_token.clone()
+        if room.rest { room.next_poll = now+page.poll_interval_ms }
         for event in page.events { insert_chat(mut room, event) }
     } else if room.site == "kick" {
         match chat.kick.parse_frame(data, room.channel, now) {
             .Event(event) => insert_chat(mut room, event),
-            .Ping => Host.chat_send(chat.kick.build_pong()),
-            _ => {},
+            .Ping => { Host.chat_send(chat.kick.build_pong()); return },
+            .Subscribed => {},
+            _ => return,
+        }
+    } else if room.eventsub {
+        let frame = chat.twitch.parse_eventsub(data, now) ?? return
+        match frame {
+            .Notification(event) => insert_chat(mut room, event),
+            .Welcome { .. } => { room.notice = "EventSub requires an authorized subscription"; room.changed = true; return },
+            .Reconnect { .. } => { Host.chat_stop(); return },
+            .Revocation { .. } => { room.notice = "Renew Twitch chat access"; room.state = "failed"; room.changed = true; Host.chat_stop(); return },
+            _ => return,
         }
     } else {
         room.irc.on_recv(data)
@@ -185,6 +200,27 @@ priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Host } {
     room.changed = true
 }
 
+priv fn chat_endpoint(room: Room, cfg: Settings) -> str {
+    let override = match room.site { "youtube" => cfg.youtube.clone(), "kick" => cfg.kick.clone(), _ => cfg.twitch.clone() }
+    if !override.is_empty() {
+        if override.starts_with("ws://127.0.0.1:") || (room.site == "youtube" && override.starts_with("http://127.0.0.1:")) {
+            return override
+        }
+        return ""
+    }
+    match room.site {
+        "twitch" => if room.eventsub { "wss://eventsub.wss.twitch.tv/ws" } else { "wss://irc-ws.chat.twitch.tv/" },
+        "kick" => "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false",
+        "youtube" => "https://www.googleapis.com/youtube/v3/liveChat/messages",
+        _ => "",
+    }
+}
+
+priv fn poll_youtube(mut room: Room, endpoint: str) -> bool needs { Host } {
+    let query = chat.youtube.build_list_query(room.channel, room.cursor, 200) ?? return false
+    Host.chat_begin("$endpoint?$query")
+}
+
 priv fn room_step(mut room: Room, cfg: Settings, now: u64) needs { Host } {
     if room.channel.is_empty() || room.state == "failed" { return }
     if room.source.is_empty() && (room.activity == 0 || now.saturating_sub(room.activity) >= 60000) {
@@ -193,39 +229,55 @@ priv fn room_step(mut room: Room, cfg: Settings, now: u64) needs { Host } {
     }
     if room.state == "idle" || room.state == "retrying" {
         if now < room.retry { return }
-        let endpoint = match room.site { "youtube" => cfg.youtube.clone(), "kick" => cfg.kick.clone(), _ => cfg.twitch.clone() }
-        if endpoint.is_empty() || !Host.chat_begin(endpoint) {
+        let endpoint = chat_endpoint(room, cfg)
+        room.rest = endpoint.starts_with("https://") || endpoint.starts_with("http://")
+        if room.site == "kick" && cfg.kick.is_empty() && (std.num.parse_u64(room.channel) ?? 0) == 0 {
             room.state = "failed"
-            room.notice = "No local chat transport configured"
+            room.notice = "Enter the numeric Kick chatroom ID"
+            room.changed = true
+            return
+        }
+        if endpoint.is_empty() || !(if room.rest { poll_youtube(mut room, endpoint) } else { Host.chat_begin(endpoint) }) {
+            room.state = "failed"
+            room.notice = "Chat transport unavailable for ${room.site} on this platform"
             room.changed = true
             return
         }
         room.started = now
         room.state = "connecting"
-        if room.site == "twitch" {
+        room.next_poll = 0
+        if room.site == "twitch" && !room.eventsub {
             room.irc.reset()
             room.irc.login_anon(Host.pid()) ?? return
             room.irc.join(room.channel) ?? return
             Host.chat_send(room.irc.take_tx())
         } else if room.site == "kick" { Host.chat_send(chat.kick.build_subscribe(std.num.parse_u64(room.channel) ?? 0)) }
     }
-    let bytes = Vec.zeroed_u8(65536)
+    if room.rest && room.next_poll != 0 {
+        if now < room.next_poll { return }
+        room.next_poll = 0
+        room.started = now
+        if !poll_youtube(mut room, chat_endpoint(room, cfg)) { room.state = "failed"; room.notice = "YouTube chat transport unavailable"; room.changed = true; return }
+    }
+    let bytes = Vec.zeroed_u8(if room.rest { 1048576u64 } else { 65536u64 })
     for _ in 0..128 {
         let count = Host.chat_read(mut bytes)
         if count < 0 {
             room.state = "retrying"
-            room.notice = if room.site == "twitch" { "Twitch connection interrupted" } else { "Chat connection interrupted" }
+            room.notice = if room.rest { "Check YouTube Live Chat access and the live chat ID" } else if room.site == "twitch" { "Twitch connection interrupted" } else { "Chat connection interrupted" }
             room.changed = true
-            room.retry = now+400
+            room.retry = now+(if room.rest { 30000u64 } else { 400u64 })
             break
         }
         if count == 0 { break }
         chat_message(mut room, bytes[0..count.to_u64()], now)
+        if room.state == "failed" { break }
+        if room.rest { if room.next_poll == 0 { room.state = "retrying"; room.retry = now+30000 }; break }
     }
     if room.state == "connecting" && now.saturating_sub(room.started) >= 6000 {
         room.state = "failed"
         room.changed = true
-        room.notice = ""
+        if room.notice.is_empty() { room.notice = "${room.site} chat did not confirm the channel" }
         Host.chat_stop()
     }
 }

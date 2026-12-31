@@ -1,0 +1,282 @@
+namespace isocastd_core
+
+// A single peer (or one registered group) per socket. Delivery is delayed
+// by Session's negotiated TSBPD window, never by sleeping the reactor.
+priv struct SrtPath { peer: reactor.Addr, last: u64, acks: srt.LinkAcks = srt.LinkAcks.new() }
+priv struct SrtPipe {
+    fd: u64, url: srt.Url, session: srt.Session, peer: Option<reactor.Addr> = .None,
+    group: Option<srt.LinkGroup> = .None, paths: Vec<SrtPath> = [], bonded: bool = false,
+    start: u64 = 0, bytes: u64 = 0, rejected: u64 = 0, last: u64 = 0,
+}
+priv struct SrtInput {
+    pipe: SrtPipe, demux: mpegts.Demuxer = mpegts.Demuxer.new(.{ max_pes_bytes: 4194304 }),
+    video: u64 = 0, audio: u64 = 0, reconnects: u64 = 0, hevc: bool = false,
+}
+priv struct TsBlock { data: Vec<u8>, picture: bool, audio: bool }
+priv struct SrtOutput {
+    pipe: SrtPipe, mux: mpegts.Muxer, prefix: Vec<u8>, hevc: bool, reset: bool = false,
+    audio_bytes: u64 = 0, origin: Option<i64> = .None, audio_origin: Option<i64> = .None,
+    queue: std.VecDeque<TsBlock> = std.VecDeque.new<TsBlock>(), until: u64 = 0,
+}
+
+priv fn validate_srt(raw: str) fails { isocast.proto.RpcError } {
+    let u = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: expected srt://127.0.0.1:port?mode=caller or listener")
+    defer u.wipe()
+    if !u.passphrase().is_empty() || u.pbkeylen != 0 { fail isocast.proto.invalid("srt: encrypted transport unavailable; no plaintext fallback") }
+    if u.host != "127.0.0.1" || u.mode == .Rendezvous || u.latency > 4000 {
+        fail isocast.proto.invalid("srt: use 127.0.0.1, caller or listener mode, latency 0..4000 ms")
+    }
+}
+
+priv fn srt_session(url: srt.Url) -> srt.Session needs { Host } fails { srt.Error } {
+    let random = [0u8; 12]
+    Host.random(mut random)
+    let config = srt.Config { mode: url.mode, socket: std.bytes.load_u32_be(random, 0) | 1,
+        cookie: std.bytes.load_u32_be(random, 4) | 1, initial: std.bytes.load_u32_be(random, 8) & srt.SEQ_MASK,
+        stream_id: url.stream_id.clone(), latency_ms: url.latency,
+        max_bytes_sec: if url.maxbw > 0 { url.maxbw.to_u64() } else { 2000000000u64 } }
+    srt.Session.new(config, micros())?
+}
+
+priv fn srt_open(mut io: reactor.Loop, raw: str, bonded: bool) -> SrtPipe
+    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    validate_srt(raw)?
+    let url = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: malformed endpoint")
+    let session = srt_session(url) ?? fail wrong_state("srt: session unavailable")
+    let peer: Option<reactor.Addr> = .None
+    if url.mode == .Caller { peer = .Some(reactor.Addr.ip(url.host, url.port) ?? fail isocast.proto.invalid("srt: invalid address")) }
+    let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", if url.mode == .Listener { url.port } else { 0u16 }) ?? fail wrong_state("srt: loopback UDP port unavailable")
+    SrtPipe { fd, url, session, peer, bonded, last: Host.wall() }
+}
+
+priv fn srt_flush(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor } {
+    let .Some(peer) = p.peer else { return }
+    while p.session.next_datagram() is .Some(data) {
+        if !((reactor.Reactor.send_to(mut io, p.fd, peer, data) ?? reactor.IoStatus.WouldBlock) is .Bytes(_)) { p.rejected += 1 }
+    }
+}
+
+priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor, Host } {
+    if (try p.session.shutdown(micros())).is_err() { p.rejected += 1 }
+    srt_flush(mut io, mut p)
+    if p.group.take() is .Some(g) { g.wipe() }
+    p.url.wipe()
+    reactor.Reactor.close_handle(mut io, p.fd) ?? ()
+}
+
+priv fn link_reply(mut io: reactor.Loop, fd: u64, peer: reactor.Addr, packet: srt.LinkPacket) needs { reactor.Reactor } {
+    let data = packet.encode() ?? return
+    let _ = reactor.Reactor.send_to(mut io, fd, peer, data) ?? reactor.IoStatus.WouldBlock
+}
+
+priv fn link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr, raw: [u8], now: u64) -> bool
+    needs { Host, reactor.Reactor } {
+    let packet = srt.decode_link(raw) ?? return false
+    if packet is .Reg1(_) {
+        if p.group.is_some() { link_reply(mut io, p.fd, from, .Refused); return false }
+        let random = [0u8; 128]
+        Host.random(mut random)
+        let group = srt.LinkGroup.new(packet, random) ?? return false
+        link_reply(mut io, p.fd, from, group.offer())
+        p.group = .Some(group)
+        p.last = now
+        return false
+    }
+    let index = p.paths.find_index { path => path.peer == from }
+    if packet is .Reg2(_) {
+        let response = if p.group is .Some(g) { g.admit(packet, index.is_some() || p.paths.len() < 8) ?? return false }
+            else { srt.LinkPacket.UnknownGroup }
+        if response is .Reg3 && index.is_none() { p.paths.push(SrtPath { peer: from.clone(), last: now }) }
+        link_reply(mut io, p.fd, from, response)
+        return false
+    }
+    let .Some(i) = index else { return false }
+    p.paths[i].last = now
+    if packet is .Keepalive(_) { link_reply(mut io, p.fd, from, packet); return false }
+    if !(packet is .Srt(_)) { return false }
+    if raw[0] < 128 && (p.paths[i].acks.count(std.bytes.load_u32_be(raw, 0)) ?? .None) is .Some(ack) {
+        link_reply(mut io, p.fd, from, ack)
+    }
+    true
+}
+
+priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs { Host, reactor.Reactor } {
+    let buf = [0u8; 2048]
+    if p.bonded { p.paths.retain { path => now.saturating_sub(path.last) < 5000 } }
+    for _ in 0..96 {
+        let (status, source) = reactor.Reactor.recv_from(mut io, p.fd, mut buf) ?? break
+        let .Bytes(n) = status else { break }
+        let .Some(peer) = source else { continue }
+        if p.bonded {
+            if !link_data(mut io, mut p, peer, buf[0..n], now) { continue }
+        } else if p.peer is .Some(addr) && addr != peer { continue }
+        let result = provide { srt.Crypto.Plaintext } { try p.session.input(micros(), buf[0..n]) }
+        if result.is_err() { p.rejected += 1; continue }
+        p.peer = .Some(peer.clone())
+        p.last = now
+        if p.session.state() == .Connected {
+            if !p.url.stream_id.is_empty() && p.url.stream_id != p.session.stream_id() { return false }
+            if p.start == 0 { p.start = now }
+        }
+        srt_flush(mut io, mut p)
+    }
+    if p.peer.is_none() { return !p.bonded || p.group.is_none() || now.saturating_sub(p.last) < 5000 }
+    if p.session.state() == .Closed || (try p.session.tick(micros())).is_err() { return false }
+    srt_flush(mut io, mut p)
+    true
+}
+
+priv fn srt_stats(p: SrtPipe, now: u64) -> std.json.Value {
+    let t = p.session.stats()
+    let elapsed = std.num.max(1u64, now.saturating_sub(p.start))
+    isocast.proto.object([("connected", isocast.proto.value(p.session.state() == .Connected)),
+        ("port", isocast.proto.value(p.url.port)), ("srtla2", isocast.proto.value(p.bonded)),
+        ("paths", isocast.proto.value(p.paths.len())), ("latency_ms", isocast.proto.value(p.session.latency_us()/1000)),
+        ("rtt_ms", isocast.proto.value(t.rtt_us.to_f64()/1000.0)), ("lost", isocast.proto.value(t.lost)),
+        ("dropped", isocast.proto.value(t.dropped)), ("retransmitted", isocast.proto.value(t.retransmitted)),
+        ("in_flight", isocast.proto.value(t.in_flight)), ("buffered", isocast.proto.value(t.buffered)),
+        ("sent", isocast.proto.value(t.sent)), ("received", isocast.proto.value(t.received)),
+        ("bytes", isocast.proto.value(p.bytes)), ("rejected", isocast.proto.value(p.rejected)),
+        ("bitrate_kbps", isocast.proto.value(p.bytes.to_f64()*8.0/elapsed.to_f64()))])
+}
+
+priv fn srt_rpc(mut s: Server, mut io: reactor.Loop, method: str, params: std.json.Value) -> std.json.Value
+    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    if method == "srt" {
+        if isocast.proto.flag(params, "enabled", true) {
+            if s.net.listener.is_some() { fail wrong_state("srt: stop the current listener first") }
+            let port = isocast.proto.number(params, "port", 9000)
+            let latency = isocast.proto.number(params, "latency_ms", 120)
+            let raw = isocast.proto.text(params, "url", "srt://127.0.0.1:$port?mode=listener&latency=$latency")
+            if isocast.proto.text(params, "host", "127.0.0.1") != "127.0.0.1" || isocast.proto.text(params, "bind", "127.0.0.1") != "127.0.0.1" {
+                fail isocast.proto.denied("srt: only 127.0.0.1 is supported")
+            }
+            for field in ["passphrase", "pbkeylen", "encryption", "crypto"] {
+                if !isocast.proto.get(params, field).is_null() { fail isocast.proto.invalid("srt: plaintext loopback only") }
+            }
+            validate_srt(raw)?
+            let parsed = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: invalid URL")
+            if parsed.mode != .Listener && isocast.proto.flag(params, "srtla2", false) { fail isocast.proto.invalid("srtla2: use mode=listener") }
+            let pipe = srt_open(mut io, raw, isocast.proto.flag(params, "srtla2", false))?
+            s.net.listener = .Some(SrtInput { pipe })
+        } else if s.net.listener.take() is .Some(r) { srt_close(mut io, mut r.pipe) }
+    }
+    let .Some(r) = s.net.listener else { return isocast.proto.object([("enabled", isocast.proto.value(false)), ("connected", isocast.proto.value(false))]) }
+    let ts = r.demux.stats()
+    isocast.proto.merge_patch(srt_stats(r.pipe, Host.wall()), isocast.proto.object([("enabled", isocast.proto.value(true)),
+        ("reconnects", isocast.proto.value(r.reconnects)), ("ts_packets", isocast.proto.value(ts.packets)),
+        ("sync_losses", isocast.proto.value(ts.sync_losses)), ("cc_drops", isocast.proto.value(ts.cc_drops)),
+        ("video_units", isocast.proto.value(r.video)), ("aac_units", isocast.proto.value(r.audio)),
+        ("video_codec", isocast.proto.string(if r.video == 0 { "" } else if r.hevc { "hevc" } else { "h264" }))]))
+}
+
+priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { Host, reactor.Reactor } {
+    let .Some(r) = net.listener.take() else { return }
+    let now = Host.wall()
+    if !srt_pump(mut io, mut r.pipe, now) {
+        if r.pipe.group.take() is .Some(g) { g.wipe() }
+        let session = srt_session(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
+        let peer: Option<reactor.Addr> = if r.pipe.url.mode == .Caller { r.pipe.peer.clone() } else { .None }
+        let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, bonded: r.pipe.bonded, last: now }
+        net.listener = .Some(SrtInput { pipe, reconnects: r.reconnects + (if r.pipe.start != 0 { 1u64 } else { 0u64 }) })
+        return
+    }
+    while r.pipe.session.next_event() is .Some(event) {
+        if event is .Message(msg) {
+            r.pipe.bytes += msg.payload.len()
+            r.demux.feed(msg.payload)
+            while r.demux.poll() is .Some(e) {
+                if e is .Packet(au) {
+                    if au.codec is .H264 | .Hevc { r.video += 1; r.hevc = au.codec is .Hevc }
+                    if au.codec is .Aac { r.audio += 1 }
+                }
+            }
+        }
+    }
+    net.listener = .Some(r)
+}
+
+priv fn srt_mux(mut io: reactor.Loop, url: str, header: [u8]) -> SrtOutput
+    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    let prefix: Vec<u8> = []
+    let hevc_video = false
+    if (try h264.Avcc.parse(header)) is .Ok(c) {
+        for nal in c.sps { prefix.push_u32_be(1); prefix.push_bytes(nal) }
+        for nal in c.pps { prefix.push_u32_be(1); prefix.push_bytes(nal) }
+    } else {
+        let h = hevc.Hvcc.parse(header) ?? fail isocast.proto.invalid("srt: expected H.264 or HEVC parameters")
+        hevc_video = true
+        for group in h.arrays { for nal in group.units { prefix.push_u32_be(1); prefix.push_bytes(nal) } }
+    }
+    let video = if hevc_video { mpegts.Codec.Hevc } else { mpegts.Codec.H264 }
+    let mux = mpegts.Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: video }, .{ pid: 257, codec: .Aac }] }) ?? fail wrong_state("srt: MPEG-TS initialization failed")
+    let pipe = srt_open(mut io, url, false)?
+    SrtOutput { pipe, mux, prefix, hevc: hevc_video }
+}
+
+priv fn srt_sample(mut o: SrtOutput, p: Sample, bytes: [u8]) {
+    if o.origin.is_none() {
+        if p.audio || !p.key { return }
+        o.origin = .Some(p.pts)
+    }
+    let origin = o.origin ?? return
+    let data: Vec<u8> = []
+    if p.audio {
+        if o.audio_origin.is_none() { o.audio_origin = .Some(p.pts) }
+        origin = o.audio_origin ?? return
+        data = aac.raw_to_adts(bytes, aac.AudioSpecificConfig { sample_rate: 48000, channel_config: 2 }) ?? { o.reset = true; return }
+    } else {
+        if p.key { data.push_bytes(o.prefix) }
+        if o.hevc { data.push_bytes(hevc.hvcc_to_annexb(bytes, .{}) ?? { o.reset = true; return }) }
+        else { data.push_bytes(h264.avcc_to_annexb(bytes, .{}) ?? { o.reset = true; return }) }
+    }
+    let ts: Vec<u8> = []
+    let stamp = mediatime.rescale(p.pts-origin, 90000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? return
+    o.mux.push(if p.audio { 257u16 } else { 256u16 }, stamp, .None, p.key && !p.audio, data, mut ts) ?? { o.reset = true; return }
+    let blocks = mpegts.pack_datagrams(ts) ?? { o.reset = true; return }
+    if o.queue.len()+blocks.len() > 1024 { o.reset = true; return }
+    let left = blocks.len()
+    for block in blocks {
+        left -= 1
+        o.queue.push_back(TsBlock { data: block.clone(), picture: left == 0 && !p.audio, audio: p.audio })
+    }
+}
+
+priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now: u64)
+    needs { Host, reactor.Reactor } {
+    if d.srt_out.is_none() {
+        if d.stop { retry_route(mut d, now); return }
+        if now < d.retry || header.is_empty() { return }
+        d.srt_out = .Some(srt_mux(mut io, d.spec.server, header) ?? { retry_route(mut d, now); return })
+    }
+    let .Some(o) = d.srt_out.take() else { return }
+    if d.stop && o.until == 0 { o.until = now+500 }
+    if !o.reset && srt_pump(mut io, mut o.pipe, now) {
+        if o.pipe.session.state() == .Connected {
+            if !d.stop { if !d.live { d.idr += 1 }; route_live(mut d, now) }
+            while o.pipe.session.next_event() is .Some(event) { if event is .Message(_) { o.pipe.rejected += 1 } }
+            for _ in 0..96 {
+                let .Some(block) = o.queue.front() else { break }
+                let sent = provide { srt.Crypto.Plaintext } { try o.pipe.session.send(micros(), block.data) }
+                if sent is .Err(.Window) { break }
+                if sent.is_err() { o.reset = true; break }
+                o.pipe.bytes += block.data.len()
+                d.stats.bytes_sent += block.data.len()
+                if block.audio { o.audio_bytes += block.data.len() }
+                if block.picture { d.stats.frames_sent += 1 }
+                let _ = o.queue.pop_front()
+            }
+            let elapsed = std.num.max(1u64, now.saturating_sub(o.pipe.start)).to_f64()
+            d.stats.audio_kbps = 8.0*o.audio_bytes.to_f64()/elapsed
+            d.stats.video_kbps = 8.0*(o.pipe.bytes-o.audio_bytes).to_f64()/elapsed
+            d.stats.congestion = o.queue.len().to_f64()/1024.0
+            srt_flush(mut io, mut o.pipe)
+        }
+        if !o.reset && (!d.stop || (now < o.until && (!o.queue.is_empty() || o.pipe.session.stats().in_flight > 0))) {
+            d.srt_out = .Some(o)
+            return
+        }
+    }
+    srt_close(mut io, mut o.pipe)
+    retry_route(mut d, now)
+}
