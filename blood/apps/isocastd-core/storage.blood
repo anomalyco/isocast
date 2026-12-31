@@ -58,6 +58,8 @@ priv fn repair(path: str) -> bool needs { mediaio.Storage } {
 priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bool)
     needs { std.sys.Fs, mediaio.Storage, Host } {
     let entries = mediaio.Storage.list_dir(dir) ?? return
+    // Share each result across duplicate references and the orphan scan.
+    let repaired: Vec<Option<bool>> = Vec.filled(entries.len(), .None)
     for e in entries {
         let path = "$dir/${e.name}"
         if e.kind is .Dir && nested && (e.name.starts_with("session-") || project_info(path).is_object()) {
@@ -75,16 +77,17 @@ priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bo
             if m.files.is_empty() || (m.files.any { f => has_separator(f.path) || f.path == ".." || f.path.is_empty() }) { continue }
             m.folder = dir.clone()
         } else if m.folder != dir || path != isocast.proto.manifest_path(m) { continue }
-        // Reconstruct the file names from the take index and track index.
-        // A split can die after publishing the manifest but before opening media.
-        for i in 0..m.files.len() {
-            let f = m.files[i]
-            let kind = f.kind
-            if kind != "program" && kind != "iso" { continue }
-            let prefix = "take-${m.take_index}-$i-$kind"
-            if f.path != "$prefix.mov" && f.path != "$prefix.mp4" { continue }
-            if (entries.find_index { row => row.kind is .File && row.name == f.path }).is_none() { continue }
-            if !repair("$dir/${f.path}") { m.warnings.push("No recoverable commit in ${f.path}") }
+        // A split may publish its manifest before the media exists. Only
+        // open a regular entry from this directory, never a supplied path.
+        for f in m.files {
+            if !(f.kind is "program" | "iso") { continue }
+            let i = (entries.find_index { row => row.kind is .File && row.name == f.path }) ?? continue
+            let leaf = entries[i].name
+            let part = leaf.rsplit_once(".") ?? continue
+            if !(part.after is "mov" | "mp4") || !isocast.control.safe_stem(part.before) { continue }
+            let ok = repaired[i] ?? repair("$dir/$leaf")
+            repaired[i] = .Some(ok)
+            if !ok { m.warnings.push("No recoverable commit in $leaf") }
         }
         m.status = "interrupted"
         m.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
@@ -94,10 +97,31 @@ priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bo
     // A crash or a moved file can leave a movie without its manifest. Only
     // inspect regular files returned by the directory, never links. A normal
     // finalized isw2 movie already has a published extended mdat switch.
-    for e in entries {
+    for i in 0..entries.len() {
+        if repaired[i].is_some() { continue }
+        let e = entries[i]
         if !(e.kind is .File) || !(e.name.ends_with(".mov") || e.name.ends_with(".mp4")) { continue }
         let path = "$dir/${e.name}"
         if unpublished(path) { let _ = repair(path) }
+    }
+}
+
+test "interrupted custom movies warn on unrecognized media without modifying it" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let m = isocast.proto.Manifest { session: "s", folder: "/takes", take_index: 1, setup: "show", started_at: isocast.proto.timestamp(0), host_time_ns: 0,
+            files: [isocast.proto.ManifestFile { path: "Camera A.mp4", source: "cam", kind: "iso", width: 640, height: 360, fps: 30 }] }
+        let path = isocast.proto.manifest_path(m)
+        let json = isocast.proto.manifest_json(m)
+        std.sys.Fs.make_dir_all(m.folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+        atomic(path, json)?
+        atomic("/takes/Camera A.mp4", "unrelated video")?
+        recover_folder(mut ctl, m.folder, false)
+        assert ctl.interrupted.len() == 1
+        let row = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert isocast.proto.strings(isocast.proto.get(row, "warnings")) == ["No recoverable commit in Camera A.mp4"]
+        assert mediaio.SimControl.crash_snapshot("/takes/Camera A.mp4", [])? == std.bytes.of_str("unrelated video")
     }
 }
 
