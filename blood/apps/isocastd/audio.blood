@@ -4,7 +4,7 @@ namespace isocastd
 // the controller; scene cuts and privacy changes take effect on one slot.
 @derive(Copy)
 priv struct Sound {
-    gain: f32 = 0.0, vod: bool = true, active: bool = false, offset: i64 = 0,
+    filter: u32 = 32, gain: f32 = 0.0, vod: bool = true, active: bool = false, offset: i64 = 0,
     hz: f64 = 0.0, assigned: bool = false,
 }
 
@@ -22,7 +22,14 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller) {
         if k >= d.sounds.len() { break }
         let item = raw[i]
         let offset = isocast.proto.get(isocast.proto.get(item, "audio"), "offset_ms").as_f64() ?? 0.0
-        let gain = std.f64.pow(10.0, std.num.clamp(src.gain_db, -120.0, 24.0)/20.0).to_f32()
+        let gain_db = src.gain_db
+        let slot = 32u32
+        for f in isocast.proto.items(isocast.proto.get(item, "audio_filters")) {
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "gain" { gain_db += isocast.proto.get(f, "gain_db").as_f64() ?? 0.0 }
+            if kind.contains("/") { slot = k.to_u32() }
+        }
+        let gain = std.f64.pow(10.0, std.num.clamp(gain_db, -120.0, 24.0)/20.0).to_f32()
         let active = names.contains(src.id) || (!c.setup.recording.enabled && iso.contains(src.id))
         if src.kind == "media" {
             let placed = false
@@ -36,10 +43,44 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller) {
             // authorize playback. An unplaced media track is private too.
             active = active && (visible || (!placed && !c.cover.on))
         } else if c.cover.on { active = false }
-        d.sounds[k] = Sound { gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
+        d.sounds[k] = Sound { filter: slot, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
             offset: (std.num.clamp(offset, -10000.0, 10000.0)*48.0).to_i64(),
             hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true }
         k += 1
+    }
+}
+
+priv fn open_filters(setup: isocast.proto.Setup, cfg: Settings) needs { Native, std.sys.Fs } fails { Fault } {
+    let index = 0u32
+    for src in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        let kind = isocast.proto.text(src, "kind", "")
+        if kind != "tone" && kind != "media" { continue }
+        for filter in isocast.proto.items(isocast.proto.get(src, "audio_filters")) {
+            let name = isocast.proto.text(filter, "kind", "")
+            let pair = name.split_once("/") ?? continue
+            if !cfg.enabled_plugins.contains(pair.before) { continue }
+            let dir = "${cfg.plugins}/${pair.before}/code"
+            let ext = manifest_at(dir) ?? fail fault("audio_filters: invalid installed component")
+            let .Some(i) = (ext.filters.find_index { f => isocast.proto.text(f, "id", "") == pair.after }) else { continue }
+            let module = isocast.proto.text(ext.filters[i], "component", "")
+            let path = "$dir/$module"
+            let info = std.sys.Fs.stat(path) ?? fail fault("audio_filters: cannot locate $name")
+            if !(info.kind is .File) || info.len > 16777216 { fail fault("audio_filters: component exceeds 16 MiB") }
+            let data = std.sys.Fs.read(path) ?? fail fault("audio_filters: cannot read $name")
+            let schema = isocast.proto.get(ext.filters[i], "params")
+            let values: Vec<(str, std.json.Value)> = []
+            if schema is .Object { keys, .. } {
+                for j in 0..keys.len() {
+                    let key = keys.get(j)
+                    let field = isocast.proto.get(filter, key)
+                    let value = if field.is_null() { isocast.proto.get(isocast.proto.get(schema, key), "default") } else { field.clone() }
+                    values.push((key.clone(), value))
+                }
+            }
+            if !Native.filter_open(index, data, isocast.proto.object(values).encode()) { fail fault("audio_filters: cannot configure $name") }
+            break
+        }
+        index += 1
     }
 }
 
@@ -49,6 +90,7 @@ priv struct Voice {
 }
 
 priv struct Mixer {
+    opus_cursor: u64 = 0, audible: bool = false,
     graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
     tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
 }
@@ -111,6 +153,7 @@ priv fn input_block(mut v: Voice, ctl: Sound, start: u64, running: bool, archive
             }
         }
     }
+    if ctl.filter < 32 { Native.filter_pcm(ctl.filter, mut block.samples[0..128]) }
     for i in 0u64..128 {
         block.samples[i] *= ctl.gain
         block.samples[i+128] = block.samples[i]
@@ -168,6 +211,9 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut a: codec.AudioS
         }
         m.graph.process(d.epoch, 0)
         let mixed = m.graph.bus(0) ?? fail fault("program bus")
+        if dest == PROGRAM && !m.audible {
+            for sample in mixed.samples { if sample > 0.0001 || sample < -0.0001 { m.audible = true; break } }
+        }
         let chunks = m.frame.push(m.generation, (m.cursor*2940).to_i64(), mixed) ?? fail fault("AAC framing")
         m.cursor += 128
         for chunk in chunks {

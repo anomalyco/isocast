@@ -1,0 +1,211 @@
+namespace midi
+
+pub const SYSEX_LIMIT: u64 = 4096
+@derive(Copy, Eq) pub enum Error { InvalidData, SysExOverflow, TooManyBindings }
+
+/// Channels are 0..15. SysEx omits F0/F7. RealTime retains even reserved F9/FD.
+@derive(Eq) pub enum Message {
+    NoteOff(u8, u8, u8), NoteOn(u8, u8, u8), PolyAftertouch(u8, u8, u8),
+    ControlChange(u8, u8, u8), ProgramChange(u8, u8), ChannelAftertouch(u8, u8),
+    PitchBend(u8, i16), SysEx(Vec<u8>), TimeCodeQuarterFrame(u8), SongPosition(u16),
+    SongSelect(u8), TuneRequest, RealTime(u8),
+}
+
+pub fn Message.is_note_off(m: Message) -> bool {
+    m is .NoteOff(_, _, _) | .NoteOn(_, _, 0)
+}
+
+/// The controller number for the LSB is the MSB controller number plus 32.
+pub fn cc14(msb: u8, lsb: u8) -> u16 fails { Error } {
+    if msb > 127 || lsb > 127 { fail .InvalidData }
+    msb.to_u16() * 128 + lsb.to_u16()
+}
+
+pub struct Parser {
+    priv status: u8 = 0, priv first: Option<u8> = .None,
+    priv exclusive: Vec<u8> = [], priv limit: u64 = SYSEX_LIMIT,
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// Maximum buffered payload bytes, excluding delimiters and real-time traffic.
+pub fn Parser.with_limit(limit: u64) -> Parser { Parser { limit } }
+
+/// One input byte yields at most one message. A fresh non-real-time status
+/// aborts any partial message. Overflow drops running status and the partial
+/// payload immediately: orphan data and EOX are ignored until a new status.
+pub fn Parser.feed(mut p: Parser, byte: u8) -> Option<Message> fails { Error } {
+    if byte >= 0xf8 { return .Some(.RealTime(byte)) }
+    if byte >= 0x80 {
+        let ending = byte == 0xf7 && p.status == 0xf0
+        p.first = .None
+        p.status = if byte <= 0xf3 { byte } else { 0 }
+        if ending { return .Some(.SysEx(std.mem.take(mut p.exclusive))) }
+        p.exclusive.clear()
+        if byte == 0xf6 { return .Some(.TuneRequest) }
+        return .None
+    }
+    if p.status == 0 { return .None }
+    if p.status == 0xf0 {
+        if p.exclusive.len() >= p.limit {
+            p.exclusive.clear()
+            p.status = 0
+            fail .SysExOverflow
+        }
+        p.exclusive.push(byte)
+        return .None
+    }
+    let s = p.status
+    let ch = s & 15
+    if s != 0xf2 && (s & 0xf0 == 0xc0 || s & 0xf0 == 0xd0 || s >= 0xf1) {
+        if s >= 0xf0 { p.status = 0 }
+        return .Some(match s & 0xf0 {
+            0xc0 => .ProgramChange(ch, byte), 0xd0 => .ChannelAftertouch(ch, byte),
+            _ if s == 0xf1 => .TimeCodeQuarterFrame(byte), _ => .SongSelect(byte),
+        })
+    }
+    let .Some(a) = p.first.take() else {
+        p.first = .Some(byte)
+        return .None
+    }
+    if s == 0xf2 {
+        p.status = 0
+        return .Some(.SongPosition(cc14(byte, a)?))
+    }
+    .Some(match s & 0xf0 {
+        0x80 => .NoteOff(ch, a, byte), 0x90 => .NoteOn(ch, a, byte),
+        0xa0 => .PolyAftertouch(ch, a, byte), 0xb0 => .ControlChange(ch, a, byte),
+        _ => .PitchBend(ch, cc14(byte, a)?.to_i16() - 8192),
+    })
+}
+
+priv fn voice(status: u8, ch: u8, a: u8, b: u8) -> Vec<u8> fails { Error } {
+    if ch > 15 || a > 127 || b > 127 { fail .InvalidData }
+    if status == 0xc0 || status == 0xd0 { return [status | ch, a] }
+    [status | ch, a, b]
+}
+
+/// Always write an explicit status, so each result stands on its own.
+pub fn encode(m: Message) -> Vec<u8> fails { Error } { encode_with_limit(m, SYSEX_LIMIT)? }
+
+pub fn encode_with_limit(m: Message, limit: u64) -> Vec<u8> fails { Error } {
+    match m {
+        .NoteOff(c, a, b) => voice(0x80, c, a, b)?,
+        .NoteOn(c, a, b) => voice(0x90, c, a, b)?,
+        .PolyAftertouch(c, a, b) => voice(0xa0, c, a, b)?,
+        .ControlChange(c, a, b) => voice(0xb0, c, a, b)?,
+        .ProgramChange(c, a) => voice(0xc0, c, a, 0)?,
+        .ChannelAftertouch(c, a) => voice(0xd0, c, a, 0)?,
+        .PitchBend(c, v) => {
+            if v < -8192 || v > 8191 { fail .InvalidData }
+            let n = (v + 8192).to_u16()
+            voice(0xe0, c, (n & 127).to_u8(), (n >> 7).to_u8())?
+        },
+        .TimeCodeQuarterFrame(n) if n < 128 => [0xf1, n],
+        .SongPosition(n) if n < 16384 => [0xf2, (n & 127).to_u8(), (n >> 7).to_u8()],
+        .SongSelect(n) if n < 128 => [0xf3, n],
+        .TuneRequest => [0xf6],
+        .RealTime(s) if s >= 0xf8 => [s],
+        .SysEx(data) => {
+            if data.len() > limit { fail .SysExOverflow }
+            for d in data { if d >= 128 { fail .InvalidData } }
+            let out: Vec<u8> = [0xf0]
+            out.push_bytes(data)
+            out.push(0xf7)
+            out
+        },
+        _ => fail .InvalidData,
+    }
+}
+
+test "running notes survive clock and reset, system common cancels status" {
+    let p = Parser.new()
+    assert p.feed(0x9e)? is .None
+    assert p.feed(60)? is .None
+    for i in 248u64..256 { assert p.feed(i.to_u8())? == .Some(.RealTime(i.to_u8())) }
+    assert p.feed(72)? == .Some(.NoteOn(14, 60, 72))
+    assert p.feed(61)? is .None
+    assert p.feed(0)? == .Some(.NoteOn(14, 61, 0))
+    assert Message.NoteOn(14, 61, 0).is_note_off()
+    assert p.feed(0xf1)? is .None
+    assert p.feed(5)? == .Some(.TimeCodeQuarterFrame(5))
+    assert p.feed(5)? is .None && p.feed(6)? is .None
+    assert p.feed(0xc1)? is .None
+    assert p.feed(4)? == .Some(.ProgramChange(1, 4))
+    assert p.feed(5)? == .Some(.ProgramChange(1, 5))
+}
+
+test "wire boundaries and both 14 bit byte orders" {
+    let messages: Vec<Message> = [
+        .NoteOff(1, 2, 3), .NoteOn(15, 127, 0), .PolyAftertouch(8, 4, 5),
+        .ControlChange(0, 7, 64), .ProgramChange(9, 10), .ChannelAftertouch(3, 42),
+        .PitchBend(3, -8192), .PitchBend(4, 0), .PitchBend(15, 8191),
+        .TimeCodeQuarterFrame(79), .SongPosition(16383), .SongSelect(0), .TuneRequest,
+        .RealTime(0xfa), .SysEx([]), .SysEx([0x7d, 2, 3]),
+    ]
+    let p = Parser.new()
+    for msg in messages {
+        let bytes = encode(msg)?
+        for i in 0..bytes.len() {
+            let event = p.feed(bytes[i])?
+            if i + 1 == bytes.len() { assert event == .Some(msg.clone()) }
+            else { assert event is .None }
+        }
+    }
+    assert cc14(2, 1)? == 257
+    assert encode(.SongPosition(257))? == [0xf2, 1, 2]
+    assert encode(.PitchBend(2, 0))? == [0xe2, 0, 64]
+    assert (try encode(.ControlChange(16, 1, 2))) is .Err(.InvalidData)
+    assert (try encode(.PitchBend(0, 8192))) is .Err(.InvalidData)
+    assert (try encode(.SysEx([0xff]))) is .Err(.InvalidData)
+    assert (try cc14(128, 0)) is .Err(.InvalidData)
+}
+
+test "overflow once per frame and resync with or without EOX" {
+    let p = Parser.new()
+    assert p.feed(0xf0)? is .None
+    for _ in 0..SYSEX_LIMIT { assert p.feed(1)? is .None }
+    assert p.feed(0xf8)? == .Some(.RealTime(0xf8))
+    assert (try p.feed(2)) is .Err(.SysExOverflow)
+    assert p.feed(3)? is .None && p.feed(0xf7)? is .None
+    let q = Parser.with_limit(1)
+    assert q.feed(0xf0)? is .None && q.feed(1)? is .None
+    assert (try q.feed(2)) is .Err(.SysExOverflow)
+    assert q.feed(0xd3)? is .None && q.feed(70)? == .Some(.ChannelAftertouch(3, 70))
+    assert q.feed(0xf0)? is .None && q.feed(12)? is .None
+    assert q.feed(0xfa)? == .Some(.RealTime(0xfa))
+    assert q.feed(0xf7)? == .Some(.SysEx([12]))
+}
+
+test "fuzz MIDI stream, interruptions and encoded messages" (seed: u64, mut t: std.Tape) {
+    let p = Parser.with_limit(8)
+    let data: Vec<u8> = [0xf0, 0x7d, 0xf8]
+    data.push_bytes(t.bytes(96))
+    if seed % 2 == 0 { data.push(0xf7) }
+    for byte in data {
+        let result = try p.feed(byte)
+        if byte >= 0xf8 { assert result is .Ok(.Some(.RealTime(_))) }
+        if result is .Ok(.Some(msg)) {
+            let q = Parser.new()
+            let got: Option<Message> = .None
+            for b in encode(msg)? { got = q.feed(b)? }
+            assert got == .Some(msg.clone())
+        }
+        if result is .Err(e) { assert e == .SysExOverflow }
+    }
+    assert p.feed(0xc0)? is .None && p.feed(7)? == .Some(.ProgramChange(0, 7))
+}
+
+test "interruption discards incomplete data and system common never runs" {
+    let p = Parser.new()
+    assert p.feed(0x90)? is .None && p.feed(64)? is .None
+    assert p.feed(0xf2)? is .None && p.feed(1)? is .None
+    assert p.feed(0xfc)? == .Some(.RealTime(0xfc))
+    assert p.feed(2)? == .Some(.SongPosition(257))
+    assert p.feed(3)? is .None && p.feed(4)? is .None
+    assert p.feed(0xf0)? is .None && p.feed(0x7d)? is .None
+    assert p.feed(0xf0)? is .None && p.feed(0x12)? is .None
+    assert p.feed(0xf7)? == .Some(.SysEx([0x12]))
+    assert p.feed(0xf0)? is .None && p.feed(0xf6)? == .Some(.TuneRequest)
+    assert p.feed(0xf7)? is .None
+}

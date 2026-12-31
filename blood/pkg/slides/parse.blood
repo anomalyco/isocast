@@ -1,0 +1,270 @@
+namespace slides
+
+priv fn check_text(s: str) fails { Error } {
+    if s.len() > MAX_TEXT { fail .TooLarge }
+    for c in s.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) { fail .InvalidText }
+    }
+}
+
+priv fn root_len(s: str) -> u64 {
+    if s.len() == 0 || s.byte(0) < 'A' || s.byte(0) > 'G' { return 0 }
+    if s.len() > 1 && (s.byte(1) == '#' || s.byte(1) == 'b') { return 2 }
+    1
+}
+
+priv fn is_chord(s: str) -> bool {
+    if s == "N.C." { return true }
+    let i = root_len(s)
+    if i == 0 || s.len() > 64 { return false }
+    // Avoid treating bracketed words such as [Chorus] as chord symbols.
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < s.len() && !std.text.is_ascii_digit(s.byte(i + 1)) {
+            return root_len(s[i + 1..]) == s.len() - i - 1
+        }
+        if std.text.is_ascii_digit(b) || b == '#' || b == 'b' || b == '+' || b == '-'
+            || b == '(' || b == ')' || b == '/' || b == ',' || b == '^' {
+            i += 1
+            continue
+        }
+        let start = i
+        for quality in ["maj", "min", "dim", "aug", "sus", "add", "alt", "omit", "no", "m", "M", "o"] {
+            if s[i..].starts_with(quality) { i += quality.len(); break }
+        }
+        if i == start { return false }
+    }
+    true
+}
+
+priv fn pitch(s: str, steps: i32) -> str {
+    let len = root_len(s)
+    if len == 0 { return s.clone() }
+    let roots: [i32; 7] = [9, 11, 0, 2, 4, 5, 7]
+    let flats = len == 2 && s.byte(1) == 'b'
+    let delta: i32 = if flats { -1 } else if len == 2 { 1 } else { 0 }
+    let n = (roots[(s.byte(0) - 'A').to_u64()] + delta + 24 + steps % 12) % 12
+    let sharp = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let flat = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+    let name = if flats { flat[n.to_u64()].clone() } else { sharp[n.to_u64()].clone() }
+    name.push(s[len..])
+    name
+}
+
+/// Shift root and slash bass independently. Keep quality, extensions and
+/// non-chord annotations intact; prefer flats for an originally flat root.
+pub fn transpose(chord: str, steps: i32) -> str {
+    if !is_chord(chord) || steps % 12 == 0 { return chord.clone() }
+    let slash = std.text.rfind(chord, "/") ?? chord.len()
+    if slash == chord.len() { return pitch(chord, steps) }
+    let out = pitch(chord[..slash].clone(), steps)
+    out.push("/")
+    out.push(pitch(chord[slash + 1..].clone(), steps))
+    out
+}
+
+priv fn musician(s: Slide, steps: i32) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in s.chords {
+        out.push(s.text[at..c.at])
+        out.push("[")
+        out.push(transpose(c.symbol, steps))
+        out.push("]")
+        at = c.at
+    }
+    out.push(s.text[at..])
+    out
+}
+
+priv struct Source {
+    priv deck: Deck = Deck {}, priv slide: Slide = Slide {}, priv has_line: bool = false,
+    priv pending: Option<(str, str)> = .None, priv count: u64 = 0,
+}
+
+priv fn flush(mut src: Source) fails { Error } {
+    if !src.has_line { return }
+    if src.count >= MAX_SLIDES { fail .TooManySlides }
+    if src.pending.take() is .Some(pair) {
+        let id = pair.0.clone()
+        let n: u64 = 1
+        for section in src.deck.sections {
+            if section.id == id {
+                n += 1
+                id = "${pair.0}_$n"
+            }
+        }
+        src.deck.sections.push(Section { id, label: pair.1.clone() })
+    }
+    let last = src.deck.sections.len() - 1
+    src.slide.section = src.deck.sections[last].label.clone()
+    src.deck.sections[last].slides.push(std.mem.replace(mut src.slide, Slide {}))
+    src.count += 1
+    src.has_line = false
+}
+
+priv fn note(mut src: Source, text: str) {
+    if src.slide.notes.len() != 0 { src.slide.notes.push("\n") }
+    src.slide.notes.push(text.trim_view())
+}
+
+priv fn header(label: str) -> Option<(str, str)> {
+    if label.len() == 0 || label.len() > 64 { return .None }
+    let name = std.text.ascii_lower_str(label)
+    let base = name.replace(" ", "")
+    let pos = std.text.rskip_bytes(base, base.len()) { b => std.text.is_ascii_digit(b) }
+    let prefix = base[..pos]
+    let kind = match prefix {
+        "verse" => "v", "chorus" => "c", "bridge" => "b", "pre-chorus" => "pc",
+        "tag" => "t", "outro" => "o", "intro" => "i",
+        _ => return .None,
+    }
+    let id = kind.clone()
+    id.push(base[pos..])
+    .Some((id, label.clone()))
+}
+
+priv fn directive(mut src: Source, line: str) fails { Error } {
+    let colon = std.text.find(line, ":") ?? line.len()
+    let name = std.text.ascii_lower_str(line[..colon].trim())
+    let value = if colon < line.len() { line[colon + 1..].trim() } else { "" }
+    let label = match name {
+        "title" | "t" => { src.deck.meta.title = value; return },
+        "artist" => { src.deck.meta.artist = value; return },
+        "key" => { src.deck.meta.key = value; return },
+        "ccli" => { src.deck.meta.ccli = value; return },
+        "copyright" => { src.deck.meta.copyright = value; return },
+        "comment" | "c" => { note(mut src, value); return },
+        "start_of_verse" | "sov" => "Verse",
+        "start_of_chorus" | "soc" => "Chorus",
+        "start_of_bridge" | "sob" => "Bridge",
+        "end_of_verse" | "eov" | "end_of_chorus" | "eoc" | "end_of_bridge" | "eob" => {
+            flush(mut src)?
+            src.pending = .Some(("s", ""))
+            return
+        },
+        _ => return,
+    }
+    flush(mut src)?
+    let .Some(pair) = header(label) else { fail .InvalidDeck }
+    let id = pair.0.clone()
+    let display = label.clone()
+    if label == "Verse" {
+        let number: u64 = 1
+        for section in src.deck.sections { if section.id.starts_with("v") { number += 1 } }
+        id = "v$number"
+        display = "Verse $number"
+    }
+    if value.len() > 0 && value.len() <= 64 { display = value }
+    src.pending = .Some((id, display))
+}
+
+priv fn lyric(mut slide: Slide, line: str) {
+    let start: u64 = 0
+    while start < line.len() {
+        let left = std.bytes.find_byte(line, start, line.len(), '[')
+        slide.text.push(line[start..left])
+        if left == line.len() { break }
+        let right = std.bytes.find_byte(line, left + 1, line.len(), ']')
+        if right == line.len() { slide.text.push(line[left..]); break }
+        let symbol = line[left + 1..right]
+        if is_chord(symbol) {
+            slide.chords.push(Chord { at: slide.text.len(), symbol: symbol.clone() })
+        } else { slide.text.push(line[left..right + 1]) }
+        start = right + 1
+    }
+}
+
+priv fn parse_source(text: str, chordpro: bool) -> Deck fails { Error } {
+    check_text(text)?
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    let src = Source { pending: .Some(("s", "")) }
+    for raw in std.text.split_views(lines, "\n") {
+        let line = raw.trim_view()
+        if line.len() == 0 || line == "---" { flush(mut src)?; continue }
+        if line.starts_with("//") { note(mut src, line[2..]); continue }
+        if chordpro && line.starts_with("{") && line.ends_with("}") {
+            directive(mut src, line[1..line.len() - 1])?
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if header(line[1..line.len() - 1].clone()) is .Some(h) {
+                flush(mut src)?
+                src.pending = .Some(h.clone())
+                continue
+            }
+        }
+        let end = std.text.find(line, " //") ?? line.len()
+        if end < line.len() { note(mut src, line[end + 3..]) }
+        if src.has_line { src.slide.text.push("\n") }
+        let words = line[..end].trim_end()
+        if chordpro { lyric(mut src.slide, words) } else { src.slide.text.push(words) }
+        src.has_line = true
+    }
+    flush(mut src)?
+    check_deck(src.deck)?
+    src.deck
+}
+
+pub fn parse(text: str) -> Deck fails { Error } { parse_source(text, false)? }
+pub fn parse_chordpro(text: str) -> Deck fails { Error } { parse_source(text, true)? }
+
+test "plain labels, inline and standalone notes, explicit breaks, CRLF and stanza order" {
+    let d = parse("[Intro]\r\nHello // Open\r\n---\r\nAgain\n[Verse 1]\n// Warm\nCafé\n\nTwo\n[Pre-Chorus]\nA\n[Chorus]\nB\n[Bridge]\nC\n[Tag]\nD\n[Outro]\nE")?
+    assert d.sections.len() == 7
+    assert d.sections[0].slides[0].notes == "Open" && d.sections[0].slides.len() == 2
+    assert d.sections[1].id == "v1" && d.sections[1].slides[0].notes == "Warm"
+    assert d.sections[1].slides[0].text == "Café"
+    assert d.sections[2].id == "pc" && d.sections[6].id == "o"
+    assert from_json(to_json(d))? == d
+    let repeat = parse("[Chorus]\nA\n[Chorus]\nB")?
+    assert repeat.sections[1].id == "c_2"
+}
+
+test "ChordPro sections, metadata, UTF-8 chord anchors and slash bass" {
+    let d = parse_chordpro("{title: Morning}\n{artist: Duo}\n{key: G}\n{ccli: 101}\n{copyright: © 2026}\n{sov}\n{comment: Soft}\n[G]Élan[Am7][C/E]!\n{eov}\n{start_of_chorus}\nGo\n{start_of_verse}\nTwo\n{sob}\nEnd")?
+    assert d.meta.title == "Morning" && d.meta.artist == "Duo" && d.meta.key == "G"
+    assert d.meta.ccli == "101" && d.meta.copyright == "© 2026"
+    assert d.sections[0].id == "v1" && d.sections[2].id == "v2" && d.sections[3].id == "b"
+    let s = d.sections[0].slides[0]
+    assert s.text == "Élan!" && s.chords.len() == 3 && s.notes == "Soft"
+    assert s.chords[1].at == 5 && musician(s, 2) == "[A]Élan[Bm7][D/F#]!"
+    assert transpose("Bbmaj7/F", -2) == "Abmaj7/D#"
+    assert transpose("C6/9", 2) == "D6/9" && transpose("Chorus", 1) == "Chorus"
+    assert parse_chordpro("[G]Hi [Applause]")?.sections[0].slides[0].text == "Hi [Applause]"
+    assert transpose("Am7", -12) == "Am7" && transpose("N.C.", 3) == "N.C."
+    assert from_json(to_json(d))? == d
+}
+
+test "input caps, control bytes and invalid JSON anchors fail cleanly" {
+    let zero = std.bytes.to_str([65, 0, 66])?
+    assert (try parse(zero)) is .Err(.InvalidText)
+    assert (try parse_chordpro(std.bytes.to_str([65, 27])?)) is .Err(.InvalidText)
+    assert (try parse(std.text.repeat("a", MAX_TEXT + 1))) is .Err(.TooLarge)
+    assert parse(std.text.repeat("a\n\n", MAX_SLIDES))?.sections[0].slides.len() == MAX_SLIDES
+    assert (try parse(std.text.repeat("a\n\n", MAX_SLIDES + 1))) is .Err(.TooManySlides)
+    let d = parse_chordpro("[G]灯")?
+    d.sections[0].slides[0].chords[0].at = 1
+    assert (try from_json(to_json(d))) is .Err(.InvalidDeck)
+    assert (try from_json("{")) is .Err(.InvalidJson)
+}
+
+test "fuzz plain, ChordPro and serialized decks" (seed: u64, mut t: std.Tape) {
+    let words = t.utf8(64)
+    let raw = t.ascii(48)
+    let verse = "[Verse 1]\n$words\n---\n$raw\n[Bridge]\n$seed"
+    if (try parse(verse)) is .Ok(d) {
+        assert from_json(to_json(d))? == d
+        for s in d.sections { for page in s.slides { assert split_lines(page, 2)?.len() > 0 } }
+    }
+    let song = "{sov}\n[G]$words[Am7]\n{soc}\n[C/E]$raw\n$seed"
+    if (try parse_chordpro(song)) is .Ok(d) {
+        let json = to_json(d)
+        assert from_json(json)? == d
+        let bytes = std.bytes.of_str(json)
+        bytes[t.pick(bytes.len())] = t.draw<u8>()
+        let altered = std.text.from_utf8_lossy(bytes)
+        if (try from_json(altered)) is .Ok(other) { assert from_json(to_json(other))? == other }
+    }
+    let _ = try from_json(raw)
+}

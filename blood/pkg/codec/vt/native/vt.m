@@ -316,6 +316,7 @@ static OSStatus configure(Session *s, const uint8_t *mdcv, size_t mlen, const ui
         NSString *family = c.profile == 66 ? @"Baseline" : c.profile == 77 ? @"Main" : @"High";
         NSString *level = c.level ? [NSString stringWithFormat:@"%u_%u", c.level/10, c.level%10] : @"AutoLevel";
         REQUIRE(set(s, kVTCompressionPropertyKey_ProfileLevel,
+                    c.profile == 66 && !c.level ? (__bridge NSString *)kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel :
                     [NSString stringWithFormat:@"H264_%@_%@", family, level]));
     } else if (c.codec == 'hvc1') {
         bool ten = c.format == 'x420' || c.format == 'xf20';

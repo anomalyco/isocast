@@ -236,6 +236,8 @@ carries no Isocast-specific coupling.
 | `codec.openh264` | `[]` | Cross-platform runtime-`dlopen`/`LoadLibraryExW` Cisco OpenH264 2.5/2.6 software H.264 encoder (BSD-2-Clause C ABI, version-checked, never bundled) |
 | `srt.awslc` | `[]` | SRT `Crypto` provider (PBKDF2-HMAC-SHA1, RFC 3394 AES-KW, AES-128/192/256-CTR, even/odd key rotation) over pinned `anomalyco/awslc` `v5.19.0-1` (unaudited framing glue) |
 | `platform.kick` | `[]` | Sans-I/O Kick public API v1 adapter (OAuth 2.1 PKCE, channels, categories, users, redacted ingest) |
+| `slides` | `[]` | Lyrics/stanza and ChordPro parser (with semitone transpose), arrangements, service order, 2-line lower-third splitter, and synced audience / lower-third / stage-confidence presenter |
+| `osc`, `midi` | `[]` | Sans-I/O OSC 1.0/1.1 codec (bounded pattern matcher, SLIP framing) and MIDI 1.0 streaming parser/encoder (running status, interleaved RT, bounded SysEx, MMC/MSC, action/fader mapper) |
 | `isocast.advisor` | `[]` | Deterministic 51-rule pipeline advisor across 9 categories with quantified impact, ranked typed fixes, and JSON output |
 
 `apps/isocastd/` builds the experimental standalone macOS arm64 engine daemon

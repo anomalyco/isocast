@@ -1,0 +1,76 @@
+namespace isocastd
+
+// An output has two clocks: submitted time (including holes) and pictures
+// actually received. Only the latter is safe to report as a frame count.
+@derive(Copy)
+priv struct Counts { head: u64 = 0, pictures: u64 = 0, slots: u64 = 0, stopped: bool = false }
+
+priv fn counts(s: Sink) -> Counts {
+    Counts { head: s.mux.head, pictures: s.mux.pictures, slots: s.mux.frames, stopped: s.sealed }
+}
+
+priv fn retire(b: Bridge, mut s: Sink, take: u64, index: u64, reason: u32)
+    needs { Native, mediaio.Storage, reactor.Reactor } fails { Fault } {
+    if s.sealed { return }
+    if s.mux.frames > 0 {
+        finalize_sink(mut s)?
+        if s.file.take() is .Some(fd) { mediaio.Storage.close(move fd) ?? fail fault("closing retired ISO") }
+    }
+    s.sealed = true
+    s.mux.queued = std.VecDeque.new<Vec<u8>>()
+    notice(b, .Retired { take, index, row: counts(s), reason })
+}
+
+priv fn stopped_output(mut s: Server, take: u64, index: u64, row: Counts, reason: u32)
+    needs { mediaio.Storage } fails { Fault } {
+    let .Some(current) = s.ctl.session.take() else { return }
+    if current.manifest.take_index != take || index >= current.manifest.files.len() {
+        s.ctl.session = .Some(current)
+        return
+    }
+    let file = current.manifest.files[index].clone()
+    let why = match reason {
+        1 => "GPU conversion timed out",
+        2 => "GPU did not complete within one second",
+        _ => "no picture arrived for ten seconds",
+    }
+    let text = "${file.source}: recording output stopped: $why"
+    current.manifest.errors.push(text.clone())
+    current.manifest.video_recovery.observe(isocast.proto.Incident {
+        incident_id: index+2, scope: "output", owner_id: file.source.clone(),
+        fault_kind: if reason == 3 { "no_picture" } else { "gpu_timeout" },
+        state: "ended_early", fps: file.fps, reason: text.clone(), first_lost_slot: row.head+row.slots, end_slot_exclusive: row.head+row.slots+1 })
+    if row.pictures != 0 {
+        file.frames = .Some(row.pictures)
+        file.dropped_frames = .Some(row.slots-row.pictures)
+        file.repeated_frames = .Some(0)
+        file.audio_dropouts = .Some(0)
+        file.start_offset_seconds = .Some(row.head.to_f64()/file.fps.to_f64())
+        file.duration_seconds = .Some(row.slots.to_f64()/file.fps.to_f64())
+        current.manifest.files[index] = file
+    }
+    save_manifest(current.manifest)?
+    s.ctl.session = .Some(current)
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
+    for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+}
+
+priv fn output_status(s: Server, value: std.json.Value) -> std.json.Value {
+    if s.ctl.session is .Some(session) && !session.manifest.errors.is_empty() {
+        let errors = isocast.proto.value(session.manifest.errors)
+        return isocast.proto.merge_patch(value, isocast.proto.object([("engine", isocast.proto.object([("worker_errors", errors)]))]))
+    }
+    value.clone()
+}
+
+// Hold delivery of submitted Metal results, including the associated
+// surface leases, for a bounded diagnostic interval.
+priv fn completion_delay(spec: str) -> (u64, u64) {
+    let args = spec.strip_prefix("stall:") ?? return (0, 0)
+    let pair = args.split_once(":") ?? return (0, 0)
+    let offset = (std.json.Value.parse(pair.before) ?? .Null).as_f64() ?? return (0, 0)
+    let duration = (std.json.Value.parse(pair.after) ?? .Null).as_f64() ?? return (0, 0)
+    if offset < 0.0 || offset > 3600.0 || duration <= 0.0 || duration > 8.0 { return (0, 0) }
+    ((offset*1000.0).to_u64(), ((offset+duration)*1000.0).to_u64())
+}

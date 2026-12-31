@@ -92,7 +92,7 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
     }
 }
 
-priv struct View { monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
+priv struct View { watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
 
 priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
     let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
@@ -163,12 +163,15 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
     scene
 }
 
-priv fn open_capture(setup: isocast.proto.Setup, rate: mediatime.Rate) -> Vec<capture.Source>
+priv fn open_capture(setup: isocast.proto.Setup, scripted: bool, rate: mediatime.Rate) -> Vec<capture.Source>
     needs { capture.Capture, capture.sck.Sys, capture.avf.Sys } fails { Fault } {
     let inputs = Vec.new_linear<capture.Source>()
     errdefer { Vec.drain_with(move inputs) { move src => capture.Capture.close(move src) } }
     for src in setup.sources {
         if src.kind != "display" && src.kind != "window" && src.kind != "camera" { continue }
+        if !screen_used(setup, src) { continue }
+        if scripted { if src.kind == "display" { continue }; fail fault("scripted input requires a display") }
+        if !isocast.proto.items(src.hidden_apps).is_empty() { fail fault("sources.${src.id}: screen exclusion unavailable; capture disabled") }
         if inputs.len() > 0 { fail fault("only one live video input is supported") }
         let kind = match src.kind {
             "camera" => {
@@ -267,13 +270,13 @@ priv struct Dissolve {
 }
 
 priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
-    camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
+    camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
     let view = View { width: setup.canvas.width, height: setup.canvas.height }
     let amount = if d.duration_ticks > 0 {
         std.num.clamp((due-d.changed).to_f64()/d.duration_ticks.to_f64(), 0.0, 1.0)
     } else { 1.0 }
     if d.steps > 0 { amount = (amount*d.steps.to_f64()).to_u64().to_f64()/d.steps.to_f64() }
-    if d.covered || mix.epoch != d.epoch || mix.count == 0 || amount >= 1.0 {
+    if d.covered || d.moving || mix.epoch != d.epoch || mix.count == 0 || amount >= 1.0 {
         mix.count = 1
         mix.steps[0] = BlendStep { scene: d.scene }
         mix.start = d.changed
@@ -295,21 +298,49 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
     mix.steps[mix.count-1] = BlendStep { scene: d.scene, amount: amount.to_f32(), slide: d.slide }
     let current = d.clone()
     current.scene = mix.steps[0].scene
-    let scene = compose(setup, current, index, view, camera, clips)
+    let scene = if !pinned.is_empty() { compose(setup, current, index, view, camera, pinned) }
+        else { compose(setup, current, index, view, camera, clips) }
     for i in 1..mix.count {
         let step = mix.steps[i]
         if step.amount <= 0.0 { continue }
         current.scene = step.scene
         let next = compose(setup, current, index, view, camera, clips)
+        if d.wipe {
+            let boundary = step.amount*view.width.to_f32()
+            let layers: Vec<compositor.Layer> = []
+            for layer in scene.layers {
+                let row = layer.clone()
+                let r = row.dst_rect
+                if r.x+r.width <= boundary { continue }
+                if r.x < boundary {
+                    let lost = (boundary-r.x)/r.width
+                    row.src_crop.x += row.src_crop.width*lost
+                    row.src_crop.width *= 1.0-lost
+                    row.dst_rect.width -= boundary-r.x
+                    row.dst_rect.x = boundary
+                }
+                layers.push(row)
+            }
+            scene.layers = layers
+        }
         if step.slide {
             for item in mut scene.layers { item.dst_rect.x -= step.amount*view.width.to_f32() }
         }
         for item in next.layers {
             let layer = item.clone()
+            if d.wipe {
+                let boundary = step.amount*view.width.to_f32()
+                if layer.dst_rect.x >= boundary { continue }
+                if layer.dst_rect.x+layer.dst_rect.width > boundary {
+                    let visible = boundary-layer.dst_rect.x
+                    layer.src_crop.width *= visible/layer.dst_rect.width
+                    layer.dst_rect.width = visible
+                }
+            }
             layer.id = scene.layers.len()+1
             layer.z = layer.id.to_i32()
             if step.slide { layer.dst_rect.x += (1.0-step.amount)*view.width.to_f32() }
-            else { layer.opacity *= step.amount }
+            else if !d.wipe { layer.opacity *= step.amount }
             scene.layers.push(layer)
         }
     }

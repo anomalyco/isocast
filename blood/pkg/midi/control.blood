@@ -1,0 +1,157 @@
+namespace midi
+
+/// Universal real-time Show Control. Data is command-specific (GO = 01,
+/// STOP = 02, RESUME = 03); separate cue number, list and path with NUL.
+pub struct ShowControl {
+    pub device: u8, pub format: u8, pub command: u8, pub data: Vec<u8> = [],
+}
+
+priv fn check_show(device: u8, format: u8, command: u8, data: [u8]) fails { Error } {
+    if data.len() > SYSEX_LIMIT - 5 { fail .SysExOverflow }
+    if device > 127 || format > 127 || command > 127 { fail .InvalidData }
+    for d in data { if d >= 128 { fail .InvalidData } }
+}
+
+pub fn msc(c: ShowControl) -> Message fails { Error } {
+    check_show(c.device, c.format, c.command, c.data)?
+    let bytes: Vec<u8> = [0x7f, c.device, 2, c.format, c.command]
+    bytes.push_bytes(c.data)
+    .SysEx(bytes)
+}
+
+pub fn parse_msc(m: Message) -> ShowControl fails { Error } {
+    let .SysEx(d) = m else { fail .InvalidData }
+    if d.len() < 5 || d[0] != 127 || d[2] != 2 { fail .InvalidData }
+    let rest = d.view_of()[5..]
+    check_show(d[1], d[3], d[4], rest)?
+    ShowControl { device: d[1], format: d[3], command: d[4], data: rest.to_vec() }
+}
+
+/// Locate: hour with rate in bits 5–6, minute, second, frame, subframe.
+@derive(Copy, Eq) pub enum Machine {
+    Stop, Play, DeferredPlay, RecordStrobe, Pause, Locate(u8, u8, u8, u8, u8),
+}
+
+priv fn valid_time(h: u8, m: u8, s: u8, f: u8, sub: u8) -> bool {
+    let fps: [u8; 4] = [24, 25, 30, 30]
+    h < 128 && h & 31 < 24 && m < 60 && s < 60 && f < fps[(h >> 5).to_u64()] && sub < 100
+}
+
+pub fn mmc(device: u8, command: Machine) -> Message fails { Error } {
+    if device > 127 { fail .InvalidData }
+    let code: u8 = match command {
+        .Stop => 1, .Play => 2, .DeferredPlay => 3, .RecordStrobe => 6, .Pause => 9,
+        .Locate(h, m, s, f, sub) => {
+            if !valid_time(h, m, s, f, sub) { fail .InvalidData }
+            return .SysEx([127, device, 6, 0x44, 6, 1, h, m, s, f, sub])
+        },
+    }
+    .SysEx([127, device, 6, code])
+}
+
+pub fn parse_mmc(msg: Message) -> (u8, Machine) fails { Error } {
+    let .SysEx(d) = msg else { fail .InvalidData }
+    if d.len() < 4 || d[0] != 127 || d[1] > 127 || d[2] != 6 { fail .InvalidData }
+    if d.len() == 11 && d[3] == 0x44 && d[4] == 6 && d[5] == 1
+        && valid_time(d[6], d[7], d[8], d[9], d[10]) {
+        return (d[1], .Locate(d[6], d[7], d[8], d[9], d[10]))
+    }
+    if d.len() != 4 { fail .InvalidData }
+    (d[1], match d[3] {
+        1 => .Stop, 2 => .Play, 3 => .DeferredPlay, 6 => .RecordStrobe, 9 => .Pause,
+        _ => fail .InvalidData,
+    })
+}
+
+@derive(Copy, Eq) pub enum Input { Note(u8), CC(u8), PC(u8) }
+@derive(Copy, Eq) pub enum Mode { Threshold, Toggle, Momentary, Fader }
+pub struct Binding {
+    pub channel: u8, pub input: Input, pub action: str,
+    pub mode: Mode = .Threshold, pub threshold: u8 = 1,
+}
+pub struct Action { pub name: str, pub value: f64 }
+priv struct Entry { priv binding: Binding, priv held: bool = false, priv on: bool = false }
+pub struct Mapper { priv entries: Vec<Entry> = [] }
+
+pub fn Mapper.new() -> Mapper { Mapper {} }
+
+/// A program change is a pulse without a release; only threshold and toggle apply.
+pub fn Mapper.bind(mut mapper: Mapper, move binding: Binding) fails { Error } {
+    if mapper.entries.len() >= 256 { fail .TooManyBindings }
+    let number = match binding.input { .Note(n) => n, .CC(n) => n, .PC(n) => n }
+    if binding.channel > 15 || number > 127 || binding.threshold == 0 || binding.threshold > 127
+        || binding.action.len() == 0 || binding.action.len() > 256
+        || (binding.input is .PC(_) && (binding.mode is .Momentary | .Fader)) { fail .InvalidData }
+    mapper.entries.push(Entry { binding })
+}
+
+/// Emit every matching action in registration order. Threshold and toggle
+/// trigger on rising edges, momentary on both edges, fader on every sample.
+pub fn Mapper.map(mut mapper: Mapper, msg: Message) -> Vec<Action> {
+    let sample: (u8, Input, u8) = match msg {
+        .NoteOn(c, n, v) => (c, .Note(n), v), .NoteOff(c, n, _) => (c, .Note(n), 0),
+        .ControlChange(c, n, v) => (c, .CC(n), v), .ProgramChange(c, n) => (c, .PC(n), 127),
+        _ => return [],
+    }
+    if sample.2 > 127 { return [] }
+    let out: Vec<Action> = []
+    for entry in mut mapper.entries {
+        if entry.binding.channel != sample.0 || entry.binding.input != sample.1 { continue }
+        let down = sample.2 >= entry.binding.threshold
+        if entry.binding.mode != .Fader {
+            if down == entry.held { continue }
+            entry.held = down && !(sample.1 is .PC(_))
+            if !down && entry.binding.mode != .Momentary { continue }
+        }
+        let value: f64 = match entry.binding.mode {
+            .Fader => sample.2.to_f64() / 127.0,
+            .Toggle => {
+                entry.on = !entry.on
+                if entry.on { 1.0 } else { 0.0 }
+            },
+            _ => if down { 1.0 } else { 0.0 },
+        }
+        out.push(Action { name: entry.binding.action.clone(), value })
+    }
+    out
+}
+
+test "show control GO, transport and timecode locate wire examples" {
+    let go = msc(device: 127, format: 1, command: 1, data: [49, 0, 50])?
+    assert encode(go)? == [240, 127, 127, 2, 1, 1, 49, 0, 50, 247]
+    assert parse_msc(go)?.data == [49, 0, 50]
+    assert encode(mmc(17, .RecordStrobe)?)? == [240, 127, 17, 6, 6, 247]
+    let commands: Vec<Machine> = [.Stop, .Play, .DeferredPlay, .RecordStrobe, .Pause, .Locate(0x21, 2, 3, 24, 99)]
+    for c in commands {
+        let parsed = parse_mmc(mmc(42, c)?)?
+        assert parsed.0 == 42 && parsed.1 == c
+    }
+    assert (try mmc(1, .Locate(0, 0, 0, 24, 0))) is .Err(.InvalidData)
+    assert (try parse_mmc(go)) is .Err(.InvalidData)
+    assert (try msc(device: 1, format: 2, command: 3, data: [255])) is .Err(.InvalidData)
+}
+
+test "note release, sustained thresholds, normalized faders and repeated program pulses" {
+    let m = Mapper.new()
+    m.bind(channel: 2, input: .Note(60), action: "hold", mode: .Momentary)?
+    m.bind(channel: 2, input: .Note(60), action: "mute", mode: .Toggle)?
+    m.bind(channel: 2, input: .CC(7), action: "gain", mode: .Fader)?
+    m.bind(channel: 2, input: .CC(7), action: "cue", threshold: 64)?
+    m.bind(channel: 3, input: .PC(2), action: "scene", mode: .Toggle)?
+    assert m.map(.NoteOn(1, 60, 50)).len() == 0
+    let hit = m.map(.NoteOn(2, 60, 65))
+    assert hit.len() == 2 && hit[0].name == "hold" && hit[1].value == 1.0
+    assert m.map(.NoteOn(2, 60, 66)).len() == 0
+    assert m.map(.NoteOn(2, 60, 0))[0].value == 0.0
+    assert m.map(.NoteOn(2, 60, 1))[1].value == 0.0
+    assert m.map(.NoteOff(2, 60, 127))[0].value == 0.0
+    assert m.map(.ControlChange(2, 7, 0))[0].value == 0.0
+    assert m.map(.ControlChange(2, 7, 63)).len() == 1
+    assert m.map(.ControlChange(2, 7, 64))[1].name == "cue"
+    let top = m.map(.ControlChange(2, 7, 127))
+    assert top.len() == 1 && top[0].value == 1.0
+    assert m.map(.ProgramChange(3, 2))[0].value == 1.0
+    assert m.map(.ProgramChange(3, 2))[0].value == 0.0
+    for _ in 5u64..256 { m.bind(channel: 0, input: .PC(1), action: "go")? }
+    assert (try m.bind(channel: 0, input: .PC(1), action: "go")) is .Err(.TooManyBindings)
+}

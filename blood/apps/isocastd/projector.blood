@@ -1,0 +1,324 @@
+namespace isocastd
+
+// Projectors are control state. A local client owns any window and can
+// subscribe to projector:ID for the picture after its presentation policy.
+priv struct Projectors { next: u64 = 1, entries: Vec<std.json.Value> = [] }
+
+priv fn projected_target(p: std.json.Value) -> str {
+    let view = isocast.proto.text(p, "view", "program")
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    let prefix = if canvas == "main" { "" } else { "$canvas-" }
+    match view {
+        "source" => isocast.proto.text(p, "source", ""),
+        "scene" => "${prefix}scene:${isocast.proto.text(p, "scene", "")}",
+        _ => "$prefix$view",
+    }
+}
+
+priv fn projector_mode(mode: str) -> display.Mode fails { isocast.proto.RpcError } {
+    match std.text.ascii_lower_str(mode) {
+        "live" => .Live, "clear" => .Clear, "blackout" => .Blackout, "freeze" => .Freeze,
+        _ => fail isocast.proto.invalid("mode: expected live, freeze, clear or blackout"),
+    }
+}
+
+priv fn list_projectors(s: Server) -> std.json.Value {
+    isocast.proto.object([("projectors", isocast.proto.array(s.projectors.entries)), ("displays", isocast.proto.array([]))])
+}
+
+priv fn retained(s: Server) -> bool {
+    s.projectors.entries.any { p => isocast.proto.flag(p, "keep_running_when_hidden", false) }
+}
+
+priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    if method == "projector_list" { return list_projectors(s) }
+    let id = isocast.proto.text(p, "id", isocast.proto.text(p, "output_id", ""))
+    let idx = s.projectors.entries.find_index { v => isocast.proto.text(v, "id", "") == id }
+    let all = isocast.proto.flag(p, "all", false)
+    let result = std.json.Value.Null
+    if method == "projector_close" {
+        if all && id.is_empty() { s.projectors.entries.clear() }
+        else if !all && idx is .Some(i) { let _ = s.projectors.entries.try_remove(i) }
+        else { fail isocast.proto.invalid("id: give an open projector id or all=true") }
+        result = list_projectors(s)
+    } else if method == "projector_open" || method == "projector_set_mode" || method == "projector_set_policy" {
+        let previous = std.json.Value.Null
+        let view = isocast.proto.text(p, "view", "program")
+        let canvas = isocast.proto.text(p, "canvas", "main")
+        if method == "projector_open" {
+            if canvas != "main" && !(s.ctl.setup.canvases.any { c => c.id == canvas }) { fail isocast.proto.invalid("canvas: unknown canvas") }
+            let source = isocast.proto.text(p, "source", "")
+            let scene = isocast.proto.text(p, "scene", "")
+            match view {
+                "source" => { if !(s.ctl.setup.sources.any { src => src.id == source }) { fail isocast.proto.invalid("source: unknown source") } },
+                "scene" => { if !(s.ctl.setup.scenes.any { sc => sc.id == scene }) { fail isocast.proto.invalid("scene: unknown scene") } },
+                "program" | "preview" | "multiview" => {},
+                _ => fail isocast.proto.invalid("view: expected program, preview, scene, source or multiview"),
+            }
+            idx = s.projectors.entries.find_index { row => projected_target(row) == projected_target(p) && isocast.proto.text(row, "view", "") == view }
+            if idx.is_none() {
+                if s.projectors.entries.len() >= 32 { fail isocast.proto.invalid("projector_open: maximum 32") }
+                id = "projector-${s.projectors.next}"
+                s.projectors.next += 1
+                let placement = isocast.proto.object([("fullscreen", isocast.proto.value(isocast.proto.flag(p, "fullscreen", false))),
+                    ("display", isocast.proto.get(p, "display")), ("frame", isocast.proto.get(p, "frame"))])
+                previous = isocast.proto.merge_patch(.Null, isocast.proto.object([("id", isocast.proto.string(id)), ("view", isocast.proto.string(view)),
+                    ("canvas", isocast.proto.string(canvas)), ("shown", isocast.proto.value(false)), ("placement", placement),
+                    ("scene", isocast.proto.get(p, "scene")), ("source", isocast.proto.get(p, "source")), ("layout", isocast.proto.get(p, "layout"))]))
+            }
+        }
+        if idx is .Some(i) { previous = s.projectors.entries[i].clone() }
+        if previous.is_null() { fail isocast.proto.invalid("id: expected an open projector") }
+        let fallback = if method == "projector_set_mode" { "" } else { isocast.proto.text(previous, "mode", "live") }
+        let mode = std.text.ascii_lower_str(isocast.proto.text(p, "mode", fallback))
+        let _ = projector_mode(mode)?
+        let keep = isocast.proto.flag(p, "keep_running_when_hidden", isocast.proto.flag(previous, "keep_running_when_hidden", false))
+        result = isocast.proto.merge_patch(previous, isocast.proto.object([("mode", isocast.proto.string(mode)), ("keep_running_when_hidden", isocast.proto.value(keep))]))
+        if idx is .Some(i) { s.projectors.entries[i] = result.clone() } else { s.projectors.entries.push(result.clone()) }
+    } else { fail isocast.proto.invalid("projector: unknown method") }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "projectors", list_projectors(s))
+    for event in out.events { for client in event.clients { queue(mut s, client, event.json) } }
+    for i in 0..s.shared.len() {
+        let .Ok(key) = (try s.shared[i].strip_prefix("projector:")) else { continue }
+        let entry = s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == key }
+        if entry is .Some(k) { s.demand.feeds[i].mode = projector_mode(isocast.proto.text(s.projectors.entries[k], "mode", "live"))? }
+        else {
+            let owner = s.demand.feeds[i].owner
+            for peer in mut s.clients { if peer.fd == owner { peer.drop = true } }
+        }
+    }
+    if retained(s) {
+        s.demand.running = true
+        if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
+    } else if !s.pinned && !live_output(s) { s.demand.running = false }
+    result
+}
+
+priv struct Feed {
+    owner: u64 = 0, pid: u64 = 0, generation: u64 = 0, ticket: [u8; 16] = [0; 16],
+    fps: u32 = 30, slots: u32 = 4, width: u32 = 0, height: u32 = 0, full_w: u32 = 0, full_h: u32 = 0,
+    vertical: bool = false, preview: bool = false, scene: Option<u64> = .None, source: Option<u64> = .None,
+    mode: display.Mode = .Live, releases: [u64; 8] = [0; 8],
+}
+
+priv struct Ring {
+    generation: u64 = 0, owner: u64 = 0, slots: u32 = 0, used: [bool; 8] = [false; 8],
+    seen: [u64; 8] = [0; 8], mode: display.Mode = .Live, last: u64 = 0, epoch: u64 = 0,
+}
+
+priv struct SharedLine { slot: u64, owner: u64, epoch: u64, generation: u64, bytes: [u8; 4096] = [0; 4096], n: u64 = 0 }
+
+priv fn shared_size(mut f: Feed, width: u32, height: u32, p: std.json.Value) fails { isocast.proto.RpcError } {
+    let w = isocast.proto.dimension(p, "max_width", width)
+    let h = isocast.proto.dimension(p, "max_height", height)
+    if w < 2 || h < 2 { fail isocast.proto.invalid("max_width, max_height: expected at least 2") }
+    let scale = std.num.min(1.0, std.num.min(w.to_f64()/width.to_f64(), h.to_f64()/height.to_f64()))
+    f.width = (width.to_f64()*scale).round().to_u32()
+    f.height = (height.to_f64()*scale).round().to_u32()
+    if f.width == 0 || f.height == 0 || f.width.to_u64()*f.height.to_u64()*f.slots.to_u64() > 67108864 {
+        fail isocast.proto.invalid("shared_frames: invalid ring size; reduce dimensions or slots")
+    }
+}
+
+priv fn share(mut s: Server, peer: u64, p: std.json.Value) -> std.json.Value
+    needs { Native, audiograph.coreaudio.Sys } fails { isocast.proto.RpcError } {
+    let index = s.demand.feeds.find_index { f => f.owner == 0 } ?? fail isocast.proto.invalid("shared_frames: four subscribers already active")
+    let requested = isocast.proto.text(p, "target", "program")
+    let target = requested.clone()
+    let f = Feed { owner: s.clients[peer].fd, pid: s.clients[peer].pid.to_u64(), generation: s.next_ring,
+        slots: isocast.proto.dimension(p, "slots", 4), fps: isocast.proto.dimension(p, "fps", 30) }
+    if f.pid == 0 || f.slots < 2 || f.slots > 8 || f.fps < 1 || f.fps > 60 {
+        fail isocast.proto.invalid("shared_frames: local process, slots 2..8 and fps 1..60 required")
+    }
+    if (try requested.strip_prefix("projector:")) is .Ok(id) {
+        let k = s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == id } ?? fail isocast.proto.invalid("target: unknown projector")
+        target = projected_target(s.projectors.entries[k])
+        f.mode = projector_mode(isocast.proto.text(s.projectors.entries[k], "mode", "live"))?
+    }
+    let width = s.ctl.setup.canvas.width
+    let height = s.ctl.setup.canvas.height
+    if (try target.strip_prefix("vertical-")) is .Ok(name) {
+        let k = s.ctl.setup.canvases.find_index { row => row.id == "vertical" } ?? fail isocast.proto.invalid("target: missing vertical canvas")
+        width = s.ctl.setup.canvases[k].width
+        height = s.ctl.setup.canvases[k].height
+        f.vertical = true
+        target = name.clone()
+    }
+    if target == "preview" { f.preview = true }
+    else if (try target.strip_prefix("scene:")) is .Ok(name) {
+        f.scene = s.ctl.setup.scenes.find_index { row => row.id == name }
+        if f.scene.is_none() { fail isocast.proto.invalid("target: unknown scene") }
+    } else if target != "program" {
+        let k = s.ctl.setup.sources.find_index { row => row.id == target } ?? fail isocast.proto.invalid("target: expected program, preview, scene:ID or a source")
+        f.source = .Some(k)
+        width = s.ctl.setup.sources[k].width
+        height = s.ctl.setup.sources[k].height
+    }
+    f.full_w = width
+    f.full_h = height
+    shared_size(mut f, width, height, p)?
+    let service = "dev.isocast.frames.${Native.pid()}"
+    if !Native.ring_open(service) { fail isocast.proto.invalid("shared_frames: Mach registration failed") }
+    Native.random(mut f.ticket)
+    s.next_ring += 1
+    s.demand.feeds[index] = f.clone()
+    s.shared[index] = requested.clone()
+    s.demand.watching += 1
+    s.demand.running = true
+    if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
+    let host = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    isocast.proto.object([("target", isocast.proto.string(requested)), ("transport", isocast.proto.string("iosurface-mach")),
+        ("service", isocast.proto.string(service)), ("format", isocast.proto.string("bgra8unorm")),
+        ("fps", isocast.proto.value(f.fps)), ("slots", isocast.proto.value(f.slots)), ("host_time", isocast.proto.value(host))])
+}
+
+priv fn ring_control(mut s: Server, id: u64, line: str) -> bool needs { Native } {
+    for i in 0..s.demand.feeds.len() {
+        let f = s.demand.feeds[i].clone()
+        if f.owner != id { continue }
+        let msg = std.json.Value.parse(line) ?? return true
+        let release = isocast.proto.get(msg, "release")
+        let slot = isocast.proto.number(release, "slot", 8)
+        if slot < f.slots.to_u64() && isocast.proto.number(release, "generation", 0) == f.generation {
+            s.demand.feeds[i].releases[slot] += 1
+        }
+        let fps = isocast.proto.dimension(msg, "fps", 0)
+        if fps > 0 && fps <= 60 { s.demand.feeds[i].fps = fps }
+        let size = isocast.proto.get(msg, "size")
+        if size.is_object() {
+            let next = f.clone()
+            shared_size(mut next, f.full_w, f.full_h, size) ?? return true
+            next.generation = s.next_ring
+            s.next_ring += 1
+            Native.random(mut next.ticket)
+            s.demand.feeds[i] = next
+        }
+        return true
+    }
+    false
+}
+
+priv fn send_shared(b: Bridge, f: Feed, epoch: u64, slot: u64, text: str) -> bool needs { reactor.Reactor } {
+    let msg = SharedLine { slot, owner: f.owner, generation: f.generation, epoch }
+    if text.len() >= msg.bytes.len() { return false }
+    msg.n = std.slice.copy_bytes(mut msg.bytes, text)
+    if b.frames.try_send(msg).is_err() { return false }
+    reactor.Reactor.signal(b.wake) ?? ()
+    true
+}
+
+priv fn free_ring(mut r: Ring, i: u64) needs { Native, frame.iosurface.Registry } {
+    if r.owner == 0 { return }
+    let bank = (19800+i).to_u16()
+    Native.ring_offer(i.to_u32(), 0, [0u8; 16], [])
+    for k in 0..r.slots.to_u64() {
+        frame.iosurface.Registry.deactivate(frame.Token.new(bank, k.to_u16(), 1)) ?? ()
+    }
+    frame.iosurface.Registry.free_bank(bank) ?? ()
+    r = Ring {}
+}
+
+priv fn drop_ports(ports: Vec<u32>) needs { frame.iosurface.Registry } {
+    for right in ports { frame.iosurface.Registry.deallocate_mach_port(right) ?? () }
+}
+
+priv fn prepare_ring(mut r: Ring, i: u64, f: Feed, b: Bridge)
+    needs { Native, frame.iosurface.Registry, reactor.Reactor } fails { Fault } {
+    let bank = (19800+i).to_u16()
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(bank, f.slots.to_u16(), f.width, f.height, .Bgra8, color)) ?? fail fault("shared_frames: allocation failed")
+    r = Ring { owner: f.owner, generation: f.generation, slots: f.slots, seen: f.releases }
+    errdefer free_ring(mut r, i)
+    let ports: Vec<u32> = []
+    errdefer drop_ports(ports)
+    for k in 0..f.slots.to_u64() {
+        let token = frame.Token.new(bank, k.to_u16(), 1)
+        frame.iosurface.Registry.activate(token) ?? fail fault("shared_frames: slot activation failed")
+        let port = frame.iosurface.Registry.create_mach_port(token) ?? fail fault("shared_frames: export failed")
+        ports.push(port)
+    }
+    Native.ring_offer(i.to_u32(), f.pid, f.ticket, ports)
+    ports.clear()
+    let info = isocast.proto.object([("generation", isocast.proto.value(f.generation)), ("slots", isocast.proto.value(f.slots)),
+        ("width", isocast.proto.value(f.width)), ("height", isocast.proto.value(f.height)), ("token", isocast.proto.string(std.enc.hex_str(f.ticket)))])
+    if !send_shared(b, f, 0, 8, isocast.proto.object([("ring", info)]).encode()) { fail fault("shared_frames: ring queue full") }
+}
+
+priv fn publish_shared(mut gpu: compositor.Engine, caps: compositor.BackendCaps, mut r: Ring, i: u64, f: Feed, b: Bridge,
+    scene: compositor.Scene, now: u64, revision: u64, marks: Vec<std.json.Value>)
+    needs { compositor.Compositor, reactor.Reactor } fails { Fault } {
+    let k = f.slots.to_u64()
+    for j in 0..f.slots.to_u64() {
+        if r.seen[j] != f.releases[j] { r.seen[j] = f.releases[j]; r.used[j] = false }
+        if !r.used[j] { k = j }
+    }
+    if k == f.slots.to_u64() { return }
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    let token = frame.Token.new((19800+i).to_u16(), k.to_u16(), 1)
+    let out = compositor.OutputSpec.new(1, f.width, f.height, .Bgra8, color, token)
+    let safe = f.mode is .Blackout | .Clear
+    let picture = if safe { compositor.Scene.new(f.width, f.height, scene.epoch) } else { scene.clone() }
+    if f.mode is .Clear { picture.background = compositor.Rgba.new(0.0, 0.0, 0.0, 0.0) }
+    let plan = compositor.plan(picture, [out], scene.epoch, .None, caps) ?? fail fault("shared_frames: invalid picture")
+    let result = compositor.Compositor.execute(mut gpu, plan) ?? fail fault("shared_frames: render failed")
+    if result.fence != 0 { compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("shared_frames: fence failed") }
+    let items = if safe { isocast.proto.array([]) } else { isocast.proto.array(marks) }
+    let data = isocast.proto.object([("generation", isocast.proto.value(f.generation)), ("slot", isocast.proto.value(k)),
+        ("time", isocast.proto.value(now)), ("revision", isocast.proto.value(revision)), ("zoomed", items)])
+    if send_shared(b, f, scene.epoch, k, isocast.proto.object([("frame", data)]).encode()) {
+        r.used[k] = true
+        r.mode = f.mode
+        r.last = now
+        r.epoch = scene.epoch
+    }
+}
+
+priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps, mut rings: [Ring; 4], b: Bridge,
+    setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, slot: u64, due: i64,
+    camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>, mut screen: StandIn)
+    needs { Native, frame.iosurface.Registry, compositor.Compositor, reactor.Reactor } {
+    let now = (mediatime.rescale(due, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0).to_u64()
+    for i in 0..rings.len() {
+        let f = d.feeds[i]
+        if rings[i].generation != f.generation { free_ring(mut rings[i], i) }
+        if f.owner == 0 { continue }
+        if rings[i].owner == 0 {
+            if (try prepare_ring(mut rings[i], i, f, b)) is .Err(e) {
+                let _ = send_shared(b, f, 0, 8, isocast.proto.object([("end", isocast.proto.string(e.message))]).encode())
+                rings[i].generation = f.generation
+                rings[i].owner = f.owner
+                rings[i].slots = 0
+                continue
+            }
+        }
+        if rings[i].slots == 0 { continue }
+        if rings[i].epoch == d.epoch && rings[i].mode == f.mode {
+            if f.mode is .Freeze || now.saturating_sub(rings[i].last)+1000 < 1000000000u64/f.fps.to_u64() { continue }
+        }
+        if !f.vertical && f.scene.is_none() && f.source.is_none() && !f.preview {
+            publish_shared(mut gpu, caps, mut rings[i], i, f, b, program_scene, now, d.revision, screen.marks) ?? ()
+        } else {
+            let state = d.clone()
+            let view = View { width: setup.canvas.width, height: setup.canvas.height }
+            if f.vertical {
+                let row = setup.canvases.find_index { c => c.id == "vertical" } ?? continue
+                view = View { width: setup.canvases[row].width, height: setup.canvases[row].height, canvas: "vertical" }
+            }
+            if f.source is .Some(source) {
+                if source >= setup.sources.len() { continue }
+                let src = setup.sources[source]
+                view = View { width: src.width, height: src.height, source: src.id.clone() }
+            }
+            if f.scene is .Some(sc) { state.scene = sc; state.vertical = sc }
+            if f.preview {
+                let sc = d.preview ?? d.scene
+                state.scene = sc
+                state.vertical = sc
+            }
+            let pic = compose(setup, state, slot, view, camera, clips)
+            screens(mut screen, mut pic, state, setup, view, false)
+            publish_shared(mut gpu, caps, mut rings[i], i, f, b, pic, now, d.revision, []) ?? ()
+        }
+    }
+}

@@ -1,0 +1,57 @@
+namespace isocastd
+
+priv fn current_account(s: Server) -> str {
+    isocast.control.key_account(s.ctl.setup.stream.service, s.ctl.setup.stream.server)
+}
+
+priv fn file_for(s: Server, account: str) -> str {
+    let service: [u8] = s.cfg.service
+    let bytes: [u8] = account
+    let name: Vec<u8> = []
+    name.push_u64_be(service.len())
+    for ch in service { name.push(ch) }
+    for ch in bytes { name.push(ch) }
+    let suffix = std.enc.hex_32(std.crypto.sha256(name))
+    "${s.book.dir}/keys/$suffix"
+}
+
+priv fn saved_secret(s: Server, account: str) -> Option<secrets.Secret> needs { std.sys.Fs, secrets.keychain.Sys } {
+    if account.is_empty() { return .None }
+    if s.cfg.file_keys {
+        let data = std.sys.Fs.read(file_for(s, account)) ?? return .None
+        defer data.zeroize()
+        return .Some(secrets.Secret.new(data))
+    }
+    let key = secrets.Key.new(s.cfg.service, account) ?? return .None
+    provide { secrets.keychain.Live } { secrets.Secrets.get(key) ?? .None }
+}
+
+priv fn persist_secret(s: Server, account: str, value: secrets.Secret, clear: bool) -> bool
+    needs { std.sys.Fs, mediaio.Storage, secrets.keychain.Sys } {
+    if account.is_empty() { return false }
+    if s.cfg.file_keys {
+        let path = file_for(s, account)
+        if clear {
+            if !(std.sys.Fs.exists(path) ?? true) { return true }
+            return (try std.sys.Fs.remove(path)).is_ok()
+        }
+        let dir = "${s.book.dir}/keys"
+        if !(std.sys.Fs.exists(dir) ?? true) { std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false }
+        return (try mediaio.Storage.write_atomic(path, value.expose(), 0o600)).is_ok()
+    }
+    let key = secrets.Key.new(s.cfg.service, account) ?? return false
+    provide { secrets.keychain.Live } {
+        if clear { (try secrets.Secrets.delete(key)).is_ok() }
+        else { (try secrets.Secrets.set(key, value)).is_ok() }
+    }
+}
+
+priv fn sync_key(mut s: Server) needs { std.sys.Fs, secrets.keychain.Sys } {
+    let account = current_account(s)
+    if s.env_key || s.account == account { return }
+    s.key.wipe()
+    s.account = account
+    s.key = saved_secret(s, s.account) ?? secrets.Secret.new([])
+    s.ctl.keys = [k.clone() for k in s.ctl.keys if k != "main"]
+    if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
+}
