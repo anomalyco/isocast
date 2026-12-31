@@ -1,6 +1,4 @@
-/// Minimal Unix-socket JSON-RPC 2.0 client and raw stdio helpers for
-/// isocast-ctl. Uses `std.os.unix_connect_nonblocking` + `std.os.Libc` directly to keep
-/// binary size, imports, and startup latency tiny.
+/// Bounded local JSON-RPC 2.0 over Unix sockets or authenticated named pipes.
 namespace isocast_ctl
 
 priv const EXIT_OK: u8 = 0
@@ -14,21 +12,9 @@ priv const READ_STEP: u64 = 16384
 priv const RPC_METHOD_NOT_FOUND: i64 = -32601
 
 priv fn write_fd_all(fd: i32, data: [u8]) -> Result<(), std.os.Errno> needs { std.os.Libc } {
-    let off: u64 = 0
-    let n = data.len()
-    while off < n {
-        match try std.os.Libc.write(fd, data[off..n]) {
-            .Ok(w) => {
-                if w <= 0 { return .Err(std.os.Errno { code: std.os.EIO }) }
-                off += w.to_u64()
-            },
-            .Err(e) => {
-                if e.code == std.os.EINTR { continue }
-                return .Err(e)
-            },
-        }
-    }
-    .Ok(())
+    let file = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move file) }
+    try std.os.write_all(file, data)
 }
 
 /// Write to stdout; returns `false` on broken pipe (caller exits 0 quietly),
@@ -67,7 +53,7 @@ priv fn read_stdin_bounded(cap: u64) -> Result<std.bytes.Bytes, str> needs { std
     let tmp = std.bytes.Bytes.with_capacity(READ_STEP)
     tmp.resize(READ_STEP, 0)
     loop {
-        match try std.os.Libc.read(0, mut tmp.slice_mut(0, READ_STEP)) {
+        match try read_input(mut tmp.slice_mut(0, READ_STEP)) {
             .Ok(n) => {
                 if n == 0 { break }
                 let un = n.to_u64()
@@ -105,6 +91,7 @@ priv fn resolve_socket(override_path: str) -> str needs { std.sys.Env, std.sys.F
     if std.os.macos() {
         return std.path.join(home, "Library/Application Support/Isocast/isocastd.sock")
     }
+    if std.os.windows() { return std.path.join_in(.Windows, windows_state(home), "isocastd.sock") }
     if std.os.linux() { return linux_socket(home) }
     std.path.join(home, ".isocast/isocastd.sock")
 }
@@ -153,9 +140,10 @@ priv fn conn_new(override_path: str) -> Conn {
     }
 }
 
-priv fn conn_close(mut c: Conn) needs { std.os.Libc } {
+priv fn conn_close(mut c: Conn) needs { CtlHost, std.os.Libc } {
     if c.fd >= 0 {
-        std.os.close_quiet(std.os.from_raw(c.fd))
+        if std.os.target() is .Windows { CtlHost.close() }
+        else { std.os.close_quiet(std.os.from_raw(c.fd)) }
         c.fd = -1
     }
     c.tx.clear()
@@ -163,7 +151,7 @@ priv fn conn_close(mut c: Conn) needs { std.os.Libc } {
 }
 
 priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     if c.fd >= 0 { return .Ok(()) }
     if c.path.is_empty() {
@@ -179,8 +167,23 @@ priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
     }
 }
 
-priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { std.os.Libc } {
+priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { CtlHost, std.os.Libc } {
     let p = c.path.clone()
+    if std.os.target() is .Windows {
+        let name = p.clone()
+        if !direct_pipe(p) {
+            let sid = [0u8; 80]
+            let folded = [0u8; 32768]
+            let sizes = CtlHost.fields(p, mut sid, mut folded)
+            if sizes == std.u64.MAX { return .Err(reply_err(-32000, "missing socket directory for $p", true, true)) }
+            if sizes == 0 { return .Err(start_error("cannot resolve local Windows socket or user SID")) }
+            name = pipe_name(sid[0..sizes >> 32], folded[0..sizes & 4294967295])
+        }
+        let fd = CtlHost.connect(name)
+        if fd < 0 { return .Err(reply_err(-32000, "cannot connect to authenticated local pipe for $p", fd == -1, true)) }
+        c.fd = fd
+        return .Ok(())
+    }
     let f = std.os.unix_connect_nonblocking(p) catch {
         e => {
             let nr = e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED
@@ -198,6 +201,7 @@ priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { std.os.Libc } 
 /// All deadline waits use the monotonic clock, including after interruption
 /// and partial reads. An idle ordinary watch has no deadline.
 priv fn readable(fd: i32, until: u64) -> bool needs { std.os.Libc, std.sys.Clock } fails { CommandError } {
+    if std.os.target() is .Windows { return true }
     if until == 0 { return true }
     loop {
         let now = std.sys.Clock.now()
@@ -214,7 +218,7 @@ priv fn readable(fd: i32, until: u64) -> bool needs { std.os.Libc, std.sys.Clock
 /// Read one `\n`-terminated line into `out` (without `\n`), keeping any
 /// subsequent bytes buffered in `c.rx`. Returns 0=ok, 1=eof, 2=error.
 priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) -> u8
-    needs { std.os.Libc, std.sys.Clock }
+    needs { CtlHost, std.os.Libc, std.sys.Clock }
 {
     if c.scratch.len() < READ_STEP {
         c.scratch.resize(READ_STEP, 0)
@@ -239,25 +243,12 @@ priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) 
             return 2
         }
         let want = std.num.min(READ_STEP, MAX_MSG_BYTES - c.rx.len())
-        match try readable(c.fd, until) {
-            .Ok(true) => {},
-            .Ok(false) => { err_out = "timed out waiting for isocastd"; return 2 },
-            .Err(e) => { err_out = e.message.clone(); return 2 },
+        let n = receive(c.fd, mut c.scratch.slice_mut(0, want), until) catch {
+            e => { err_out = e.message.clone(); return 2 },
         }
-        match try std.os.Libc.read(c.fd, mut c.scratch.slice_mut(0, want)) {
-            .Ok(n) => {
-                if n == 0 {
-                    err_out = "isocastd closed the connection"
-                    return 1
-                }
-                c.rx.push_bytes(c.scratch.view_range(0, n.to_u64()))
-            },
-            .Err(e) => {
-                if e.code == std.os.EINTR { continue }
-                err_out = "lost connection to isocastd: ${e.message()}"
-                return 2
-            },
-        }
+        if n < 0 { err_out = "timed out waiting for isocastd"; return 2 }
+        if n == 0 { err_out = "isocastd closed the connection"; return 1 }
+        c.rx.push_bytes(c.scratch.view_range(0, n.to_u64()))
     }
 }
 
@@ -267,7 +258,7 @@ priv fn conn_call(
     params_raw: [u8],
     by: str,
     sensitive: bool,
-) -> RpcReply needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> RpcReply needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if conn_ensure(mut c) is .Err(re) { return re }
     let id = c.next_id
     c.next_id += 1
@@ -286,7 +277,7 @@ priv fn conn_call(
         c.tx.push_bytes(params_raw)
     }
     c.tx.push_str("}\n")
-    let wr = write_fd_all(c.fd, c.tx.view_of())
+    let wr = send_request(c.fd, c.tx.view_of())
     if sensitive { c.tx.zeroize() }
     c.tx.clear()
     if wr is .Err(e) {

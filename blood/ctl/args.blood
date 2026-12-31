@@ -118,7 +118,7 @@ priv fn is_exec_not_self(path: str, has_self: bool, sdev: u64, sino: u64) -> boo
         std.sys.IoError { .. } => return false,
     }
     if st.kind is .Dir { return false }
-    if (st.mode & 73) == 0 { return false }
+    if !std.os.windows() && (st.mode & 73) == 0 { return false }
     if has_self && st.dev == sdev && st.inode == sino { return false }
     true
 }
@@ -136,7 +136,7 @@ priv fn find_isocast_cli() -> Option<str>
             sdev = sst.dev
             sino = sst.inode
         }
-        if (try std.path.parent(sp)) is .Ok(d) {
+        if (try std.path.parent_in(std.path.host_flavor(), sp)) is .Ok(d) {
             self_dir = d.clone()
         }
     }
@@ -145,13 +145,13 @@ priv fn find_isocast_cli() -> Option<str>
         return .None
     }
     if !self_dir.is_empty() {
-        let sib = std.path.join(self_dir, "isocast")
+        let sib = std.path.join_in(std.path.host_flavor(), self_dir, if std.os.windows() { "isocast.exe" } else { "isocast" })
         if is_exec_not_self(sib, has_self, sdev, sino) { return .Some(move sib) }
     }
     if std.sys.Env.var_non_empty("PATH") is .Some(pe) {
-        for entry in pe.split(":") {
+        for entry in pe.split(if std.os.windows() { ";" } else { ":" }) {
             if entry.is_empty() { continue }
-            let cand = std.path.join(entry, "isocast")
+            let cand = std.path.join_in(std.path.host_flavor(), entry, if std.os.windows() { "isocast.exe" } else { "isocast" })
             if is_exec_not_self(cand, has_self, sdev, sino) { return .Some(move cand) }
         }
     }
@@ -189,7 +189,7 @@ priv fn build_delegate_argv(cli: str, g: GlobalOpts) -> Vec<str> {
     argv
 }
 
-/// Replace this process with sibling `isocast` via `execve`.
+/// Delegate through execve on Unix or an inherited-stdio child on Windows.
 priv fn delegate_exec(g: GlobalOpts) -> u8
     needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
@@ -201,8 +201,30 @@ priv fn delegate_exec(g: GlobalOpts) -> u8
 }
 
 priv fn exec_client(cli: str, argv: Vec<str>, g: GlobalOpts) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Process }
 {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command(cli)
+        for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+        if !g.socket.is_empty() {
+            let vars: Vec<str> = []
+            for (key, value) in std.sys.Env.vars() {
+                if !eq_ci(key, "ISOCAST_SOCKET") { vars.push("$key=$value") }
+            }
+            vars.push("ISOCAST_SOCKET=${g.socket}")
+            cmd.env = .Some(move vars)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+            own_group: false, reset_sigpipe: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            e => { stderr_line("error: failed to start $cli: ${e.kind.message()}"); return EXIT_NO_CLI },
+        }
+        let status = child.close_exit() ?? return EXIT_ERR
+        if status is .Code(code) { return code }
+        return EXIT_ERR
+    }
     let env = std.sys.Env.snapshot()
     if !g.socket.is_empty() {
         env = env.set("ISOCAST_SOCKET", g.socket) catch {

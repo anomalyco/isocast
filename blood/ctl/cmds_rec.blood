@@ -1,5 +1,5 @@
 /// Both `record VERB` and the top-level recording verbs use this path.
-/// Foreground recording and quick-source setup construction belong to Rust.
+/// Foreground recording waits locally; stop returns the finalized report.
 namespace isocast_ctl
 
 priv fn is_record_verb(a: str) -> bool {
@@ -7,32 +7,49 @@ priv fn is_record_verb(a: str) -> bool {
 }
 
 priv fn cmd_record(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
 {
-    if args.len() == 0 || !is_record_verb(args[0]) { return delegate_exec(ctx.g) }
-    let sub = args[0]
-    let tail = args[1..args.len()]
+    let foreground = args.len() == 0 || !is_record_verb(args[0])
+    let sub = if foreground { "start" } else { args[0].clone() }
+    let skip = if foreground { 0u64 } else { 1u64 }
     let spec = match sub {
-        "start" => "start ?setup --source=list --folder=path --seconds=number --isolated",
+        "start" => "start ?setup --source=list --folder=path --seconds=number --duration=number --isolated",
         "stop" => "stop --wait --session=text",
         "marker" => "marker ?label --back=number",
         _ => sub.clone(),
     }
-    let p = parse_leaf(mut ctx, sub, spec, tail) catch { e => return emit_err(mut ctx, "$sub: ${e.message}", e.code) }
+    let p = parse_leaf(mut ctx, sub, spec, args[skip..args.len()]) catch { e => return emit_err(mut ctx, "$sub: ${e.message}", e.code) }
     if sub == "start" {
-        if arg_has(p, "source") || arg_has(p, "isolated") || (arg_has(p, "setup") && arg_strval(p, "setup") != "-" && !arg_strval(p, "setup").ends_with(".json")) {
-            return delegate_exec(ctx.g)
-        }
+        let isolated = arg_take(mut p, "isolated").as_bool() ?? false
+        if arg_has(p, "seconds") && arg_has(p, "duration") { return usage_err("choose --seconds or --duration") }
+        arg_rename(mut p, "duration", "seconds")
         if arg_get(p, "seconds").as_f64() is .Some(s) && (s <= 0.0 || s > 2592000.0) {
             return emit_err(mut ctx, "--seconds must be positive and at most 2592000 (30 days)", EXIT_ERR)
         }
-        if arg_has(p, "setup") {
+        if arg_has(p, "source") && arg_has(p, "setup") { return usage_err("give either a setup file or --source, not both") }
+        if arg_has(p, "source") {
+            let specs = items(arg_take(mut p, "source"))
+            let cwd = std.sys.cwd() ?? return emit_err(mut ctx, "cannot read working directory", EXIT_ERR)
+            let setup = quick_setup(specs.view_of(), cwd) catch { e => return emit_err(mut ctx, e.message, e.code) }
+            arg_put(mut p, "setup", setup)
+        } else if arg_has(p, "setup") {
             let setup = change_input(mut ctx, "setup", arg_strval(p, "setup")) catch {
                 e => return emit_err(mut ctx, e.message, e.code),
             }
             arg_put(mut p, "setup", setup)
         }
+        if (foreground || isolated) && CtlHost.signals() != 0 { return emit_err(mut ctx, "cannot install recording signal handlers", EXIT_ERR) }
+        if isolated || (foreground && arg_has(p, "setup") && ctx.g.socket.is_empty() && std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_none()) {
+            return isolated_record(mut ctx, mut p) catch { e => emit_err(mut ctx, e.message, e.code) }
+        }
     }
+    record_request(mut ctx, sub, mut p, foreground)
+}
+
+priv fn record_request(mut ctx: Ctx, verb: str, mut p: Params, foreground: bool) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+{
+    let sub = verb.clone()
     if sub == "marker" {
         if !arg_has(p, "label") { arg_put(mut p, "label", js("")) }
         if arg_get(p, "back").as_f64() is .Some(n) && n < 0.0 { return usage_err("--back must be non-negative") }
@@ -40,7 +57,33 @@ priv fn cmd_record(mut ctx: Ctx, args: [str]) -> u8
     }
     let wait = arg_take(mut p, "wait").as_bool() ?? false
     let method = if sub == "stop" && !wait { "request_stop" } else { sub.clone() }
+    let duration = if foreground { arg_take(mut p, "seconds").as_f64() ?? 0.0 } else { 0.0 }
+    if foreground && CtlHost.interrupted() != 0 { return emit_err(mut ctx, "recording interrupted before start", EXIT_ERR) }
     let r = rpc_request(mut ctx, method, p, "") catch { e => return emit_err(mut ctx, e.message, e.code) }
+    if foreground && r.ok {
+        let .Ok(started) = parse_doc(r.result.view_of()) else { return emit_err(mut ctx, "invalid start response", EXIT_ERR) }
+        if j_bool(started.root(), "already_recording", false) {
+            return emit_err(mut ctx, "already recording; leaving that session running", EXIT_ERR)
+        }
+        let session = j_str(started.root(), "session")
+        if session.is_empty() { return emit_err(mut ctx, "start returned no session id; refusing an unguarded stop", EXIT_ERR) }
+        if !ctx.g.json { stderr_line("Recording. Press Ctrl-C to finish.") }
+        let start = std.sys.Clock.now()
+        let limit = (duration * 1000000000.0).to_u64()
+        while CtlHost.interrupted() == 0 {
+            let elapsed = std.sys.Clock.now() - start
+            if duration > 0.0 && elapsed >= limit { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        // Only stop the session acknowledged by start. A disconnected
+        // transport must never launch a replacement during finalization.
+        ctx.conn.autostart = false
+        let stop = Params {}
+        arg_put(mut stop, "session", js(session))
+        wait = true
+        sub = "stop"
+        r = rpc_request(mut ctx, "stop", stop, "") catch { e => return emit_err(mut ctx, e.message, e.code) }
+    }
     if !r.ok && method == "request_stop" && r.code == RPC_METHOD_NOT_FOUND {
         // Older daemons have no asynchronous stop. Keep the session guard.
         wait = true

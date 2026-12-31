@@ -3,7 +3,7 @@
 namespace isocast_ctl
 
 priv fn cmd_rpc(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
+    needs { CtlHost, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
 {
     execute_leaf(mut ctx, path, spec, args) catch {
         e => emit_err(mut ctx, "$path: ${e.message}", e.code),
@@ -13,7 +13,7 @@ priv fn cmd_rpc(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
 /// A Rust unit variant takes no `params` at all; its struct variants with
 /// all defaults still take an object. Use the same distinction on the wire.
 priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcReply
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     if p.fields.is_empty() && secret.is_empty() {
         match method {
@@ -69,7 +69,7 @@ priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcRep
 }
 
 priv fn page_history(mut ctx: Ctx, id: str) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     let page = Params {}
     arg_put(mut page, "limit", ju(200))
@@ -91,8 +91,31 @@ priv fn page_history(mut ctx: Ctx, id: str) -> u8
     }
 }
 
+priv fn write_log(mut ctx: Ctx, row: std.json.DocNode) -> bool
+    needs { std.os.Libc, std.sys.Env, std.sys.Random } fails { CommandError }
+{
+    let write = if ctx.g.json {
+        emit_json_raw(mut ctx, row.raw_bytes(), false, false)
+    } else {
+        scrubber_seed_env(mut ctx.scrub)
+        let clean = std.bytes.Bytes.new()
+        write_scrubbed_node(ctx.scrub, row, false, mut clean)
+        let .Ok(decoded) = parse_doc(clean.view_of()) else { fail failed("logs: invalid record") }
+        let record = decoded.root()
+        let level = pad_right(j_str(record, "level"), 5)
+        let fields = if record.get("fields") is .Some(v) { std.json.encode(v.to_value()) } else { "null" }
+        let line = "${j_str(record, "time")} $level ${j_str(record, "process")} [${j_str(record, "component")}] ${j_str(record, "message")} $fields"
+        write_line_checked(mut ctx, line)
+    }
+    match write {
+        .Ok(false) => return false,
+        .Ok(true) => return true,
+        .Err(e) => fail failed(e),
+    }
+}
+
 priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     let follow = arg_take(mut p, "follow").as_bool() ?? false
     loop {
@@ -102,24 +125,7 @@ priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
         let .Some(records) = doc.root().get("records") else { fail failed("logs: missing records") }
         let it = records.elems()
         while it.next(records) is .Some(row) {
-            let write = if ctx.g.json {
-                emit_json_raw(mut ctx, row.raw_bytes(), false, false)
-            } else {
-                scrubber_seed_env(mut ctx.scrub)
-                let clean = std.bytes.Bytes.new()
-                write_scrubbed_node(ctx.scrub, row, false, mut clean)
-                let .Ok(decoded) = parse_doc(clean.view_of()) else { fail failed("logs: invalid record") }
-                let record = decoded.root()
-                let level = pad_right(j_str(record, "level"), 5)
-                let fields = if record.get("fields") is .Some(v) { std.json.encode(v.to_value()) } else { "null" }
-                let line = "${j_str(record, "time")} $level ${j_str(record, "process")} [${j_str(record, "component")}] ${j_str(record, "message")} $fields"
-                write_line_checked(mut ctx, line)
-            }
-            match write {
-                .Ok(false) => return EXIT_OK,
-                .Ok(true) => {},
-                .Err(e) => fail failed(e),
-            }
+            if !write_log(mut ctx, row)? { return EXIT_OK }
         }
         if !follow { return EXIT_OK }
         let .Some(cursor) = doc.root().get("cursor") else { fail failed("logs: missing follow cursor") }
@@ -130,7 +136,7 @@ priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
 }
 
 priv fn read_field(mut ctx: Ctx, method: str, key: str) -> std.json.Value
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CommandError }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CommandError }
 {
     let r = call_no_params(mut ctx, method)
     if !r.ok { fail CommandError { code: if r.unreachable { EXIT_UNREACHABLE } else { EXIT_ERR }, message: r.err.clone() } }
@@ -139,22 +145,15 @@ priv fn read_field(mut ctx: Ctx, method: str, key: str) -> std.json.Value
     value.to_value()
 }
 
-priv fn confirm_exit(fd: i32) needs { std.os.Libc } fails { CommandError } {
-    let fds = std.os.poll_batch(fd, std.os.POLLIN)
-    let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 45000) catch {
-        e => fail failed("waiting for engine exit: ${e.message()}"),
-    }
-    if ready == 0 { fail failed("daemon did not close the connection after shutdown") }
-    let buf = std.bytes.Bytes.new()
-    buf.resize(1, 0)
-    let n = std.os.Libc.read(fd, mut buf.slice_mut(0, 1)) catch {
-        e => fail failed("waiting for engine exit: ${e.message()}"),
-    }
+priv fn confirm_exit(fd: i32) needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError } {
+    let bytes = [0u8; 1]
+    let n = receive(fd, mut bytes, std.sys.Clock.now() + 45000000000)?
+    if n < 0 { fail failed("daemon did not close the connection after shutdown") }
     if n != 0 { fail failed("expected EOF after shutdown") }
 }
 
 priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
+    needs { CtlHost, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
     fails { CommandError }
 {
     let p = parse_leaf(mut ctx, path, spec, args)?
@@ -166,10 +165,16 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
         if arg_has(p, "shared") { return delegate_exec(ctx.g) }
         return frames_command(mut ctx, mut p)?
     }
+    if arg_has(p, "output") && (path == "setup init" || path == "setup import-obs" || path == "profile export" || path == "collection export") {
+        let dest = arg_strval(p, "output")
+        if dest != "-" && (try std.sys.Fs.stat(dest)).is_ok() { fail failed("$dest already exists; choose another --output") }
+    }
     if path == "restart" { return restart(mut ctx, arg_has(p, "force"))? }
+    if path == "setup schema" { return setup_schema(!ctx.g.json || ctx.g.pretty)? }
+    if path == "setup check" { return setup_check(mut ctx, arg_strval(p, "path"))? }
     if path == "api" { return api_reference(ctx.g, "api spec", p)? }
     if path.starts_with("api ") && path != "api discover" { return api_reference(ctx.g, path, p)? }
-    if needs_rust(path, p, ctx.g.json) { return delegate_exec(ctx.g) }
+    if path == "remote pair" && (!arg_has(p, "show") || arg_has(p, "host") || arg_has(p, "code_stdin")) { return delegate_exec(ctx.g) }
     let method = spec.split(" ")[0].clone()
     if path == "apply" { return apply_change(mut ctx, mut p)? }
     if method == "apply" || path == "app list" { return live_command(mut ctx, path, mut p)? }
@@ -182,10 +187,10 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
         let _ = arg_take(mut p, "password")
     }
     if path == "logs" || path == "report" {
-        // The full client can also read the local log store offline.
         if conn_ensure(mut ctx.conn) is .Err(e) {
-            if e.not_running && (path == "logs" || ctx.conn.autostart) { return delegate_exec(ctx.g) }
-            return emit_rpc_err(mut ctx, e)
+            if !e.unreachable || arg_has(p, "preview_id") { return emit_rpc_err(mut ctx, e) }
+            if path == "logs" { return offline_logs(mut ctx, p)? }
+            return offline_report(mut ctx, p)?
         }
         if path == "logs" { return log_records(mut ctx, mut p)? }
     }
@@ -196,10 +201,19 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
         arg_put(mut p, "id", id)
     }
     if path == "hotkeys defaults" {
-        let defaults = read_field(mut ctx, "hotkeys_actions", "defaults")?
-        if !defaults.is_object() { fail failed("hotkeys_actions: expected default bindings") }
-        p = Params {}
-        arg_put(mut p, "bindings", defaults)
+        let catalogue = call_no_params(mut ctx, "hotkeys_actions")
+        if !catalogue.ok { return emit_rpc_err(mut ctx, catalogue) }
+        let .Ok(doc) = parse_doc(catalogue.result.view_of()) else { fail failed("invalid hotkeys_actions reply") }
+        let defaults = hotkey_defaults(doc.root())?
+        if arg_has(p, "replace") {
+            p = Params {}
+            arg_put(mut p, "bindings", defaults)
+        } else {
+            let current = call_no_params(mut ctx, "hotkeys_get")
+            if !current.ok { return emit_rpc_err(mut ctx, current) }
+            let .Ok(d) = parse_doc(current.result.view_of()) else { fail failed("invalid hotkeys_get result") }
+            p = merge_defaults(defaults, d.root())?
+        }
     }
     let hold = arg_take(mut p, "hold_ms").as_u64()
     if hold is .Some(ms) && ms > 9223372036854 { fail invalid_arg("--hold-ms: duration too long") }
@@ -229,7 +243,10 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
     }
     if method == "websocket_enable" && secret.is_empty() && !arg_has(p, "no_password")
         && !j_str(node, "generated_password").is_empty() { return first_password(mut ctx, node) }
-    if method == "library_get" && output.as_str() is .Some(dest) { return export_document(mut ctx, path, node, dest)? }
+    if method == "library_get" { return export_document(mut ctx, path, node, output.as_str() ?? "")? }
+    if method == "init_setup" || method == "import_obs" {
+        return setup_output(mut ctx, path, node, output.as_str() ?? "", arg_has(p, "apply"))?
+    }
     if !ctx.g.json && (path == "data set" || path == "data delete") {
         return emit_text(mut ctx, data_change(path, node, data_key, arg_get(p, "keys")))
     }

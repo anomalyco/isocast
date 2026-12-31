@@ -1,0 +1,98 @@
+/// Only the permissions declared in the local manifest are echoed as the
+/// grant. The daemon still validates the plugin and its files independently.
+namespace isocast_ctl
+
+priv fn plugin_allow(mut p: Params) needs { std.sys.Fs } fails { CommandError } {
+    let allow = arg_take(mut p, "allow").as_bool() ?? false
+    if !allow { return }
+    let path = std.path.join_in(std.path.host_flavor(), arg_strval(p, "path"), "isocast-plugin.toml")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) catch {
+        e => fail failed("reading $path: ${e.kind.message()}"),
+    }
+    let manifest = toml_json(bytes.to_str() ?? fail failed("$path: expected UTF-8"))?
+    let grant = manifest.get("permissions") ?? object([])
+    if !grant.is_object() { fail failed("$path: permissions must be a table") }
+    arg_put(mut p, "grant", grant)
+}
+
+/// The full catalogue supplies its defaults directly. Some engines only
+/// publish action ids. In that case offer the reference shortcuts supported
+/// by this engine, never a binding for an action it did not advertise.
+priv fn hotkey_defaults(catalogue: std.json.DocNode) -> std.json.Value fails { CommandError } {
+    if catalogue.get("defaults") is .Some(defaults) {
+        if !defaults.is_object() { fail failed("hotkeys_actions: expected default bindings") }
+        return defaults.to_value()
+    }
+    let actions = catalogue.get("actions") ?? fail failed("hotkeys_actions: missing defaults and actions")
+    let supported: Vec<str> = []
+    let it = actions.elems()
+    while it.next(actions) is .Some(row) { supported.push(j_str(row, "id")) }
+    let out = std.json.object()
+    let found = false
+    for (id, key, action) in [
+        ("record", "r", "recording.toggle"), ("split", "s", "recording.split"),
+        ("marker", "m", "recording.marker"), ("studio", "d", "studio.toggle"),
+        ("take", "return", "transition.take"), ("replay", "y", "replay.save"),
+    ] {
+        if !supported.contains(action) { continue }
+        found = true
+        let args = if id == "marker" { object([("label", js("Marker"))]) } else { object([]) }
+        out.push(id, object([("keys", js("ctrl+alt+cmd+$key")), ("action", js(action)), ("args", args)]))
+    }
+    if !found { fail failed("hotkeys_actions: no supported defaults") }
+    out.finish()
+}
+
+/// Default keys are valid catalogue chords. Compare the modifier set
+/// independent of order and ASCII case, without normalizing user bindings.
+priv fn chord_key(keys: str) -> str {
+    let parts = std.text.ascii_lower_str(keys).split("+")
+    if parts.is_empty() || parts.len() > 5 { return "" }
+    let mask = 0u8
+    for i in 0..(parts.len() - 1) {
+        let bit: u8 = match parts[i].trim() {
+            "ctrl" => 1, "alt" => 2, "shift" => 4, "cmd" | "super" => 8,
+            _ => return "",
+        }
+        if mask & bit != 0 { return "" }
+        mask = mask | bit
+    }
+    "$mask:${parts[parts.len() - 1].trim()}"
+}
+
+priv fn merge_defaults(defaults: std.json.Value, current: std.json.DocNode) -> Params fails { CommandError } {
+    let bindings = current.get("bindings") ?? fail failed("hotkeys_get: missing bindings")
+    let revision = current.get("revision") ?? fail failed("hotkeys_get: missing revision")
+    if !bindings.is_object() || revision.is_null() { fail failed("hotkeys_get: invalid bindings or revision") }
+    let occupied: Vec<str> = []
+    let it = bindings.fields()
+    while it.next(bindings) is .Some(f) {
+        let key = chord_key(j_str(f.value, "keys"))
+        if !key.is_empty() { occupied.push(key) }
+    }
+    let additions = std.json.object()
+    if defaults is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if current.get("configured") is .Some(cfg) && cfg.get(key).is_some() { continue }
+            if bindings.get(key).is_some() || occupied.contains(chord_key(text(values.get(i), "keys"))) { continue }
+            additions.push(key, values.get(i).clone())
+        }
+    }
+    let p = Params {}
+    arg_put(mut p, "revision", revision.to_value())
+    arg_put(mut p, "patch", additions.finish())
+    p
+}
+
+test "default bindings respect removed ids, reordered occupied chords and revision" {
+    let catalogue = std.json.Doc.parse(r#"{"actions":[{"id":"recording.marker"},{"id":"other"}]}"#)?
+    let filtered = hotkey_defaults(catalogue.root())?
+    assert text(field(filtered, "marker"), "keys") == "ctrl+alt+cmd+m"
+    assert field(filtered, "split").is_null()
+    let current = std.json.Doc.parse(r#"{"revision":7,"configured":{"off":null},"bindings":{"custom":{"keys":"CMD+ctrl+r"}}}"#)?
+    let defs = std.json.Doc.parse(r#"{"off":{"keys":"f13"},"busy":{"keys":"ctrl+cmd+R"},"other":{"keys":"f15"}}"#)?
+    let p = merge_defaults(defs.root().to_value(), current.root())?
+    assert arg_get(p, "revision") == ju(7)
+    assert std.json.encode(arg_get(p, "patch")) == r#"{"other":{"keys":"f15"}}"#
+}
