@@ -151,14 +151,15 @@ effective uid. The anonymous helper socket verifies its kernel peer audit
 token against the daemon's designated code requirement. The extension refuses
 a producer whose CMIO signing id is another app's (CMIO reports the engine's
 as "unknown"). It checks the live client against Apple anchor + identifier
-**dev.isocast.isocastd** + team **9G68SMNHEU** when macOS allows the lookup;
-its sandbox denies that by pid on macOS 26.7, so it then requires the
-producer's executable to be at one of the engine's exact paths: the release
-app's `/Applications/<app>.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine`
-or the development host's `/Applications/Isocast Camera Host.app/Contents/MacOS/isocastd`
-(weaker than the team check). The release engine's name before #83,
-`…/MacOS/isocastd` in the same helper, is also accepted, so an older
-engine works until its build replaces the extension. Refusals are logged:
+**dev.isocast.isocastd** + team **9G68SMNHEU** when macOS allows the lookup.
+Its sandbox usually denies that lookup, because it has to read the producer's
+executable. The extension then asks the kernel (`csops`) about the running
+process instead: the code must be validly signed, not ad-hoc or linker-signed,
+not debugged, validated as Developer ID (category 6) or Apple Development
+(category 3), and carry that same team and identifier. The process instance
+(`proc_pidinfo` unique id and pid version) must be the same before and after
+those queries. Any error refuses the producer, and so does an engine running
+under a debugger. The executable's path plays no part. Refusals are logged:
 `log stream --predicate 'subsystem == "dev.isocast.isocastd.camera"'`.
 Reservations are keyed by CMIO client id so a second authorization cannot
 overwrite the first.
@@ -172,13 +173,9 @@ extension as a custom stream property. It can't work: the extension runs as
 and the engine (the user) can't write there. Any secret the engine can store
 for itself (a file, its Keychain) is readable by another process of the same
 user or invisible to the extension's user, and CMIOExtensionClient (macOS 27
-SDK) still gives only a client id, a signing id and a pid: no audit token to
-verify the caller's code. So the producer check stays the path pin. What it
-leaves open: a process running as the same user that installs its own app
-at `/Applications/<name>.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine`
-(writable without a password for an admin user) can feed the camera. Such a
-process can already do far more with the user's account; the camera shows
-only what a producer sends and never reads anything back.
+SDK) still gives only a client id, a signing id and a pid: no audit token.
+The kernel's record of the producer's signature is what the extension can
+check instead.
 
 Samples have host-clock PTS, frame duration, Rec.709 primaries/transfer/matrix
 and full-range RGB pixels. Program PTS is the engine's canvas timestamp,

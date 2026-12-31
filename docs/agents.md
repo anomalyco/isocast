@@ -92,8 +92,10 @@ remove the scene that's on air.
 - The agent is told to start a recording or a stream only when you ask. Your
   agent app decides whether it must check with you first, so keep approval
   on for `call` and `run` if you want that.
-- Stream keys are kept in your keychain. An agent can set a key and see that
-  one is set, but can't read it back.
+- Only a person on the engine computer can set or clear stream keys,
+  change the main stream's service or server, edit additional destinations
+  or change another canvas's stream. These limits also apply to `--tools all`.
+  Agents can check key status and control streams you configured.
 - Granting screen, camera or microphone access always needs a person at the
   computer.
 - To let an agent control another computer, [pair it](remote-engines.md) and

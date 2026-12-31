@@ -218,11 +218,12 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
     - Remote requests are capped at 1 MB per line; the local cap stays
       16 MB.
 13. **Secrets stay on the engine.**
-    - Clients can set stream keys and passwords but never read them.
-    - When a network caller changes a destination's `server` or `service`,
-      that destination's stored key is cleared and must be set again.
-      Otherwise a client could point the stream at its own server and
-      receive the key in the RTMP publish.
+    - Only a person using Isocast or the CLI on the engine computer can
+      set or clear a stream key. Clients never read keys back.
+    - MCP clients, plugins and network callers (including admins and
+      obs-websocket) cannot change the main stream's service or server,
+      additional destinations or another canvas's stream. Rejected
+      changes leave stored keys in place.
 14. **The obs-websocket server stops being the weak spot.**
     - It binds to loopback by default; a LAN bind shows a warning.
     - Failed logins are limited.
@@ -262,8 +263,8 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
     - **Credentials are never sent to a server a network caller chose:**
       - `optimize` and `tune` from a network caller can't name a server
         and run only against configured destinations;
-      - key clearing fails closed, covering `ISOCAST_STREAM_KEY` and legacy
-        stored keys.
+      - destination changes are refused even when no key is stored. This
+        also protects `ISOCAST_STREAM_KEY` and legacy keys.
     - **Benchmarks and disk tests** use operation-owned temporary files
       inside the roots, never fixed names.
     - **Hotkeys fired remotely keep the caller's origin** all the way
@@ -288,9 +289,8 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
          settings, virtual camera install or update, and
          `shared_frames`;
       3. credentials never reach a server a network caller chose:
-         - key clearing;
-         - imports that would bring a stored key into a moved
-           destination are local-only;
+         - destination checks on merged setups, including history,
+           library switches, imports and inactive profile outputs;
          - key provisioning serialized with destination changes;
          - all decided before the live engine changes.
     - **Guard rails (best effort, documented, not a sandbox):**
@@ -423,7 +423,7 @@ Tier 1.
   `ISOCAST_ENGINE` for the CLI and MCP. A loopback mode
   (`ISOCAST_ENGINE=tls://127.0.0.1:47470` with a pre-paired dev identity)
   for single-machine checks and CI.
-- **Recording session ids** (decision 17), stream-key clearing (decision 13)
+- **Recording session ids** (decision 17), stream-key protection (decision 13)
   and attribution (decision 15).
 - **Default port TCP 47470.** A second user's engine on the same machine
   picks the next free port, which DNS-SD advertises.

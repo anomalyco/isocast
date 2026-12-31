@@ -5,6 +5,7 @@ namespace isocast.proto
 pub struct InstallLimits {
     pub files: Vec<str> = [], pub pages: Vec<std.json.Value> = [],
     pub hidden: Vec<str> = [], pub no_exclusions: bool = false,
+    pub profile_outputs: Vec<Canvas> = [], pub collection_only: bool = false,
 }
 
 /// Only the transport constructs authority. An envelope may narrow a local
@@ -32,6 +33,7 @@ pub fn local_only_reason(method: str, params: std.json.Value) -> Option<str> {
         "debug_set" => .Some("enables developer logs and traces"),
         "bug_report" => if flag(params, "submit", false) { .Some("publishes the report") } else { .None },
         "machine_calibrate" | "machine_cancel" => .Some("controls encoder calibration"),
+        "stream_key_set" | "stream_key_clear" => .Some("only a local person can store or clear a stream key"),
         "folder_roots_set" => .Some("changes which folders are accessible"),
         "shared_frames" => .Some("shared GPU surfaces are local; use frames"),
         "virtual_camera_install" | "virtual_camera_remove" => .Some("changes virtual camera registration"),
@@ -47,6 +49,7 @@ priv fn person_only(method: str, params: std.json.Value) -> bool {
     match method {
         "remote_enable" | "remote_disable" | "remote_pair_begin" | "remote_pair_finish" | "remote_revoke" |
         "websocket_enable" | "websocket_disable" | "folder_roots_set" | "plugin_add" | "plugin_remove" |
+        "stream_key_set" | "stream_key_clear" |
         "plugin_set_enabled" | "virtual_camera_install" | "virtual_camera_remove" | "debug_set" | "shutdown" => true,
         "bug_report" => flag(params, "submit", false),
         "library_import_obs" => flag(params, "stream_key", false),
@@ -108,7 +111,7 @@ test "authority matrix: person, MCP, peer, websocket and granted plugin" {
         "remote_revoke", "websocket_enable", "websocket_disable", "folder_roots_set", "plugin_add",
         "plugin_remove", "plugin_set_enabled", "virtual_camera_install", "virtual_camera_remove", "debug_set",
         "shutdown", "hotkeys_input", "unhide_app", "cover", "bug_report", "library_import_obs", "speed_test",
-        "take_export_nle", "vst3_list"]
+        "take_export_nle", "vst3_list", "stream_key_set", "stream_key_clear"]
     let plugin = Caller.Plugin { id: "3", scopes: methods.clone() }
     let guard = parse_json("{\"on\":false,\"submit\":true,\"stream_key\":true,\"allow_live\":true,\"replace\":true,\"rescan\":true}")?
     for method in methods {
@@ -269,17 +272,86 @@ pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { Rpc
     if before.recording.folder != after.recording.folder {
         fail denied("recording.folder: use the configured recording folder")
     }
+    authorize_streams(caller, before, after, false)?
+}
+
+// Check each saved part as well as the merged setup. An omitted field in a
+// part may belong to the other document; only a full setup removes outputs.
+pub fn authorize_streams(caller: Caller, before: Setup, after: Setup, partial: bool) fails { RpcError } {
+    if caller is .LocalPerson { .. } { return }
     let a = before.stream
     let b = after.stream
-    if a.server != b.server || a.service != b.service || a.destinations != b.destinations {
-        fail denied("stream.server: a local person must configure the destination before use")
+    let present = get(after.raw, "stream").is_object()
+    if (!partial || present) && (get(before.raw, "stream").is_object() != present ||
+        a.server != b.server || a.service != b.service || a.destinations != b.destinations) {
+        fail denied("stream.service, stream.server or stream.destinations: a local person must configure the destination")
+    }
+    let limits = install_limits(caller)
+    // The vertical slot and named outputs are saved separately. A layout
+    // cannot claim a different output's id to overwrite its saved stream.
+    let listed = items(get(before.raw, "canvases")).any { row => text(row, "id", "") == "vertical" }
+    if text(get(after.raw, "vertical"), "id", "vertical") != "vertical" ||
+        (listed && get(after.raw, "vertical").is_object()) ||
+        (!listed && (items(get(after.raw, "canvases")).any { row => text(row, "id", "") == "vertical" })) {
+        fail denied("vertical: use the vertical canvas for this output")
     }
     for canvas in after.canvases {
-        let prior = before.canvases.find_index { old => old.id == canvas.id }
-        if prior is .Some(i) {
-            if before.canvases[i].stream == canvas.stream { continue }
-        } else if canvas.stream.is_null() { continue }
-        fail denied("canvases.stream: a local person must configure the destination before use")
+        if partial && canvas.stream.is_null() { continue }
+        let prior = if (before.canvases.find_index { old => old.id == canvas.id }) is .Some(i) {
+            before.canvases[i].stream.clone()
+        } else if (limits.profile_outputs.find_index { row => row.id == canvas.id }) is .Some(i) {
+            limits.profile_outputs[i].stream.clone()
+        } else { std.json.Value.Null }
+        if prior != canvas.stream { fail denied("canvases.stream: a local person must configure the destination before use") }
+    }
+    if partial { return }
+    for old in before.canvases {
+        if (after.canvases.any { row => row.id == old.id }) { continue }
+        let parked = if limits.collection_only && (limits.profile_outputs.find_index { row => row.id == old.id }) is .Some(i) {
+            limits.profile_outputs[i].stream.clone()
+        } else { std.json.Value.Null }
+        if old.stream != parked { fail denied("canvases.stream: a local person must remove a canvas with a stream") }
+    }
+}
+
+test "a legacy vertical list entry keeps its own stream and cannot claim the vertical slot" {
+    let legacy = parse_setup(r#"{"canvases":[{"id":"vertical","stream":{"service":"twitch"}}]}"#)?
+    let normal = parse_setup(r#"{"vertical":{"stream":{"service":"twitch"}}}"#)?
+    let empty = parse_setup("{}")?
+    let edit = from_setup(setup_patch(legacy.raw, parse_json(r#"{"name":"Edited"}"#)?))?
+    let changed = parse_setup(r#"{"canvases":[{"id":"vertical","stream":{"service":"twitch","server":"rtmps://example.org/live"}}]}"#)?
+    let cleared = parse_setup(r#"{"canvases":[{"id":"vertical"}]}"#)?
+    for caller in [Caller.LocalMcp { client: "test" }, Caller.ObsWebsocket { id: "1" }] {
+        authorize_change(caller, legacy, edit)?
+        assert (try authorize_change(caller, empty, cleared)) is .Err(e) && e.code == NOT_PERMITTED
+        assert (try authorize_change(caller, normal, legacy)) is .Err(e) && e.code == NOT_PERMITTED
+        for next in [changed.clone(), cleared.clone(), normal.clone(), empty.clone()] {
+            assert (try authorize_change(caller, legacy, next)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+    }
+}
+
+test "only a local person can redirect, stage or remove stream destinations" {
+    let person = Caller.LocalPerson { by: "cli" }
+    let before = parse_setup(r#"{"stream":{"service":"twitch","destinations":[{"id":"backup","service":"youtube"}]},"vertical":{"stream":{"service":"youtube"}},"canvases":[{"id":"square","stream":{"service":"twitch"}}]}"#)?
+    let safe = from_setup(setup_patch(before.raw, parse_json(r#"{"stream":{"service":"twitch","video_bitrate_kbps":4500}}"#)?))?
+    for caller in [attributed(person, "mcp:test"), Caller.Plugin { id: "test", scopes: ["apply"] },
+                   Caller.RemotePeer { id: "1", name: "paired", can_apply: true }, Caller.ObsWebsocket { id: "2" }] {
+        authorize_change(caller, before, safe)?
+        for patch in [r#"{"stream":{"service":"youtube"}}"#, r#"{"stream":{"server":"rtmps://example.org/live"}}"#,
+                      r#"{"stream":null}"#, r#"{"stream":{"destinations":[]}}"#,
+                      r#"{"stream":{"destinations":[{"id":"backup","server":"rtmps://example.org/live"}]}}"#,
+                      r#"{"stream":{"destinations":[{"id":"new","service":"youtube"}]}}"#,
+                      r#"{"vertical":{"stream":{"server":"rtmps://example.org/live"}}}"#,
+                      r#"{"vertical":{"stream":{"service":"twitch"}}}"#, r#"{"vertical":null}"#,
+                      r#"{"canvases":[{"id":"square","stream":{"server":"rtmps://example.org/live"}}]}"#,
+                      r#"{"canvases":[{"id":"square","stream":{"service":"youtube"}}]}"#, r#"{"canvases":[]}"#] {
+            let next = from_setup(merge_patch(before.raw, parse_json(patch)?))?
+            authorize_change(person, before, next)?
+            assert (try authorize_change(caller, before, next)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+        let parked = parse_setup(r#"{"canvases":[{"id":"shorts","stream":{"service":"youtube"}}]}"#)?
+        assert (try authorize_streams(caller, before, parked, true)) is .Err(e) && e.code == NOT_PERMITTED
     }
 }
 

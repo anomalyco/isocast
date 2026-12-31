@@ -8,8 +8,8 @@ use isocast_protocol::api::{
     Applied, ApplyParams, CapacityEstimate, CapacityParams, Doctor, DoctorParams, EngineInfo,
     Frame, FrameParams, ImportObsParams, Live, Marked, Method, Plan, Refreshed, Report,
     ScreenPickParams, ScreenPicked, Snapshot, SnapshotParams, StartParams, Started, Status,
-    StreamDestinationParams, StreamDestinations, StreamKey, StreamKeyParams, StreamKeyTarget,
-    StreamStartParams, Streaming, Switched, TuneParams, Tuning,
+    StreamDestinationParams, StreamDestinations, StreamStartParams, Streaming, Switched,
+    TuneParams, Tuning,
 };
 use isocast_protocol::change::Change;
 use isocast_protocol::chat::{Read as ChatRead, ReadParams};
@@ -33,7 +33,6 @@ use isocast_protocol::plugin::{PluginAddParams, PluginChange, PluginTarget, Plug
 use isocast_protocol::project::{
     ListProjectsParams, ProjectRenamed, Projects, RenameProjectParams,
 };
-use isocast_protocol::stream::StreamService;
 use isocast_protocol::vst3::{
     Vst3EditorStatus, Vst3ListParams, Vst3ParamInfo, Vst3ParamsInfo, Vst3Plugins,
     Vst3SetParamParams, Vst3Target,
@@ -513,59 +512,10 @@ struct AddMarkerParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct StreamKeyToolParams {
-    /// The stream key from the service's dashboard. It goes into the
-    /// Keychain and is never shown again; prefer `isocast stream key set`
-    /// in a terminal, which keeps it out of this conversation.
-    #[cfg_attr(
-        windows,
-        schemars(
-            description = "The stream key from the service's dashboard. It goes into Credential Manager and is never shown again; prefer isocast stream key set in a terminal, keeping it out of this conversation."
-        )
-    )]
-    key: String,
-    /// A destination ("main", or an id from get_status's streams): its
-    /// own key (with service and server only for one not applied yet).
-    destination: Option<String>,
-    /// The service it is for; the live setup's [stream] service if absent.
-    service: Option<StreamService>,
-    /// For "custom": the server it belongs to (rtmp://host/app).
-    server: Option<String>,
-    /// "main" (the default, [stream]) or "vertical" ([vertical.stream]):
-    /// each canvas keeps its own keys.
-    #[serde(default)]
-    canvas: CanvasId,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CanvasIdParams {
     /// The canvas: "vertical" or a [[canvases]] id, from get_status's
     /// canvases.
-    canvas: CanvasId,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct DestinationIdParams {
-    /// The destination's id, from get_status's streams (or
-    /// vertical_streams, with canvas "vertical").
-    id: String,
-    /// "main" (the default, [stream]) or "vertical" ([vertical.stream]).
-    #[serde(default)]
-    canvas: CanvasId,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct StreamKeyTargetParams {
-    /// A destination ("main", or an id from get_status's streams).
-    destination: Option<String>,
-    /// The service; the live setup's [stream] service if absent.
-    service: Option<StreamService>,
-    /// For "custom": the server the key belongs to.
-    server: Option<String>,
-    /// "main" (the default, [stream]) or "vertical" ([vertical.stream]).
-    #[serde(default)]
     canvas: CanvasId,
 }
 
@@ -1042,29 +992,6 @@ impl Isocast {
     }
 
     #[tool(
-        description = wording::description("Add a stream destination to the live setup: a service (twitch, youtube, \
-                       kick, facebook, custom), its server (custom and kick need one; never with \
-                       the key in it), optional id (made from the service), enabled, and its \
-                       own video_bitrate_kbps or width/height (else the main destination's; a \
-                       different bitrate or size needs an encoder of its own, refused at start \
-                       when this Mac's encoders lack room). The first one becomes the [stream] \
-                       section itself (id main). Then set_stream_key with its destination id. \
-                       Returns every destination's status."),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false
-        )
-    )]
-    async fn stream_destination_add(
-        &self,
-        Parameters(Strict(params)): Parameters<Strict<StreamDestinationParams>>,
-    ) -> Result<Json<StreamDestinations>, String> {
-        self.call(Method::StreamDestinationAdd(Box::new(params)))
-            .await
-    }
-
-    #[tool(
         description = "Add a canvas (#84) to stream or record another shape of the show at \
                        once, like 9:16 for Shorts/TikTok beside a 16:9 main canvas: canvas \
                        \"vertical\" turns on the [vertical] canvas, any other id adds a \
@@ -1072,10 +999,8 @@ impl Isocast {
                        fps (else main's), follow_main (default true: shows the main scene, \
                        letterboxed unless a scene has an arrangement for it under \
                        scenes[].canvases.<id>; false: it switches its own scenes with \
-                       switch_scene/preview/take and canvas), record. Then add its stream \
-                       destinations with stream_destination_add and canvas set to its id \
-                       (each destination its own key, bitrate, size, rate control, keyframes \
-                       and audio bitrate; equal ones share one encoder). Returns every canvas.",
+                       switch_scene/preview/take and canvas), record. A local person sets up \
+                       the canvas's stream destinations and keys. Returns every canvas.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1091,9 +1016,8 @@ impl Isocast {
 
     #[tool(
         description = "Change a canvas (\"vertical\" or a [[canvases]] id): name, \
-                       width/height, fps, follow_main, record, or `clear` some of name, fps, \
-                       stream. Size and frame rate wait while it records or streams. Returns \
-                       every canvas.",
+                       width/height, fps, follow_main, record, or `clear` name or fps. Size \
+                       and frame rate wait while it records or streams. Returns every canvas.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1108,9 +1032,8 @@ impl Isocast {
     }
 
     #[tool(
-        description = "Remove a canvas with its scene arrangements, recording and stream \
-                       destinations (not while it records or streams; its keys stay in the \
-                       Keychain). Returns every canvas left.",
+        description = "Remove a canvas with its scene arrangements while idle. A local person \
+                       must remove a canvas with stream destinations. Returns every canvas left.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1128,12 +1051,9 @@ impl Isocast {
     }
 
     #[tool(
-        description = "Change a stream destination by id (main is the [stream] section): \
-                       service, server, enabled, video_bitrate_kbps, width/height, \
-                       rate_control, keyframe_interval_seconds, audio_bitrate_kbps, or `clear` \
-                       some of those. With canvas, that canvas's destinations (vertical or a \
-                       [[canvases]] id). Takes effect at its next start. Returns every \
-                       destination's status.",
+        description = "Change the main stream's enabled flag or encoder settings (id main). \
+                       A local person configures the service, server, other destinations and \
+                       other canvases' streams. Returns every destination's status.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1146,28 +1066,6 @@ impl Isocast {
     ) -> Result<Json<StreamDestinations>, String> {
         self.call(Method::StreamDestinationSet(Box::new(params)))
             .await
-    }
-
-    #[tool(
-        description = wording::description("Remove a stream destination by id (not main: turn it off with \
-                       stream_destination_set instead; not while it streams). Its stored key \
-                       stays in the Keychain until clear_stream_key. Returns every \
-                       destination's status."),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false
-        )
-    )]
-    async fn stream_destination_remove(
-        &self,
-        Parameters(Strict(params)): Parameters<Strict<DestinationIdParams>>,
-    ) -> Result<Json<StreamDestinations>, String> {
-        self.call(Method::StreamDestinationRemove {
-            id: params.id,
-            canvas: params.canvas,
-        })
-        .await
     }
 
     #[tool(
@@ -1628,56 +1526,6 @@ impl Isocast {
     }
 
     #[tool(
-        description = wording::description("Keep a stream key in the macOS Keychain for a streaming service (the live \
-                       setup's by default). It is never written to setups, logs or status. \
-                       Returns where it is kept, not the key."),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true
-        )
-    )]
-    async fn set_stream_key(
-        &self,
-        Parameters(Strict(params)): Parameters<Strict<StreamKeyToolParams>>,
-    ) -> Result<Json<StreamKey>, String> {
-        self.call(Method::StreamKeySet(Box::new(StreamKeyParams {
-            key: params.key,
-            target: StreamKeyTarget {
-                destination: params.destination,
-                service: params.service,
-                server: params.server,
-                canvas: params.canvas,
-                revision: None,
-            },
-        })))
-        .await
-    }
-
-    #[tool(
-        description = "Remove the stored stream key for a streaming service (the live setup's by \
-                       default).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true
-        )
-    )]
-    async fn clear_stream_key(
-        &self,
-        Parameters(Strict(params)): Parameters<Strict<StreamKeyTargetParams>>,
-    ) -> Result<Json<StreamKey>, String> {
-        self.call(Method::StreamKeyClear(Box::new(StreamKeyTarget {
-            destination: params.destination,
-            service: params.service,
-            server: params.server,
-            canvas: params.canvas,
-            revision: None,
-        })))
-        .await
-    }
-
-    #[tool(
         description = "Whether Isocast is idle or recording, with live frame and drop counters, \
                        the files being written, the scene on air, the last session's report, \
                        the stream (state, bitrates, dropped frames, outage_frames, \
@@ -2066,7 +1914,7 @@ impl Isocast {
                        (never the key; `key_in_file` says OBS keeps one in plain text), and \
                        files that couldn't be read. Offer the collections to the user, then \
                        import_obs_collection_or_profile with the collection's `file` and its \
-                       `profile` (stream_key only if the user agreed to move the key)."),
+                       `profile`. Only a local person can import a stream key or change destinations."),
         annotations(read_only_hint = true)
     )]
     async fn discover_obs(
@@ -2856,8 +2704,8 @@ manifest that lines the files up. Typical flow: get_status and list_devices to s
 exists; get_setup for the live setup (init_setup makes a first one from this Mac's devices; \
 get_setup_schema describes every field); plan_change then apply_change (with the plan's \
 revision) to edit it; start_recording; switch_scene and add_marker while recording; \
-get_events for warnings like dropped frames; stop_recording returns the report with every file. To go live, add a stream to the setup \
-(a patch like {\"stream\":{\"service\":\"twitch\"}}), set_stream_key, then start_stream. \
+get_events for warnings like dropped frames; stop_recording returns the report with every file. \
+A local person configures stream destinations and keys. Use start_stream only when asked. \
 The live setup is a scene collection (scenes, sources, canvas size) plus a profile \
 (frame rate, recording, stream, audio), as in OBS: list_collections_and_profiles, \
 switch_collection_or_profile and import_obs_collection_or_profile swap and add them. \
@@ -3100,6 +2948,14 @@ mod tests {
     #[test]
     fn destructive_and_open_world_tool_annotations_are_set() {
         let tools = Isocast::tool_router().list_all();
+        for name in [
+            "set_stream_key",
+            "clear_stream_key",
+            "stream_destination_add",
+            "stream_destination_remove",
+        ] {
+            assert!(!tools.iter().any(|tool| tool.name == name), "{name}");
+        }
         let ann = |name: &str| {
             tools
                 .iter()
@@ -3119,7 +2975,6 @@ mod tests {
             "websocket_disable",
             "stop_stream",
             "virtual_camera_install",
-            "set_stream_key",
             "bug_report",
             "stop_recording",
             "request_stop_recording",

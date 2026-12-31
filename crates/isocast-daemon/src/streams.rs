@@ -2058,9 +2058,9 @@ fn no_vertical_stream(state: &State, canvas: CanvasId) -> RpcError {
         other => format!("canvas {other:?}"),
     };
     wrong(format!(
-        "canvas: {whose} has no stream; add one (`isocast stream destination add twitch \
-         --canvas {canvas}`, or MCP's stream_destination_add with canvas \"{canvas}\"), then \
-         set its key (`isocast stream key set --canvas {canvas}`)"
+        "canvas: {whose} has no stream; a local person can add one with \
+         `isocast stream destination add twitch --canvas {canvas}`, then set its key with \
+         `isocast stream key set --canvas {canvas}`"
     ))
 }
 
@@ -2123,24 +2123,23 @@ fn choose(
 /// credential scrubber (which redacts `key is <value>`) keeps them readable.
 fn missing_key_main(label: &str) -> String {
     format!(
-        "{label} has no stream key; run `isocast stream key set` (it reads the key from stdin), \
-         or MCP's set_stream_key"
+        "{label} has no stream key; a local person can run `isocast stream key set` \
+         (it reads the key from stdin)"
     )
 }
 
 fn missing_key_destination(id: &str, service: StreamService) -> String {
     format!(
-        "destination {id} ({}) has no stream key; run `isocast stream key set --destination \
-         {id}`, or MCP's set_stream_key with destination",
+        "destination {id} ({}) has no stream key; a local person can run \
+         `isocast stream key set --destination {id}`",
         service.id()
     )
 }
 
 fn missing_key_canvas(canvas: CanvasId, id: &str, service: StreamService, flag: &str) -> String {
     format!(
-        "the {canvas} canvas's destination {id} ({}) has no stream key; its keys are its own, \
-         not the main canvas's. Run `isocast stream key set{flag} --destination {id}`, or MCP's \
-         set_stream_key with canvas \"{canvas}\"",
+        "the {canvas} canvas's destination {id} ({}) has no stream key; a local person can \
+         run `isocast stream key set{flag} --destination {id}`",
         service.id()
     )
 }
@@ -2479,10 +2478,9 @@ fn require_canvas_settings(state: &State, canvas: CanvasId) -> Result<StreamSett
     match canvas_stream_settings(state, canvas) {
         Some(settings) => Ok(settings),
         None if canvas.is_main() => Err(wrong(
-            "the live setup has no stream; add one (for example the patch \
-             {\"stream\": {\"service\": \"twitch\"}} with `isocast apply --patch` or \
-             MCP's apply_change, or `isocast stream destination add twitch`), then set \
-             the key (`isocast stream key set`, or MCP's set_stream_key)",
+            "the live setup has no stream; a local person can add one with \
+             `isocast stream destination add twitch`, then set the key with \
+             `isocast stream key set`",
         )),
         None => Err(no_vertical_stream(state, canvas)),
     }

@@ -117,9 +117,9 @@ impl Daemon {
             setup: None,
         };
         let no_stream = live.as_ref().is_none_or(|setup| setup.stream.is_none());
-        let no_stream_note = "Nowhere to stream to yet: add a destination with \
-                              `stream_destination_add` (its service, such as twitch or youtube), \
-                              then a person sets its stream key.";
+        let no_stream_note = "Nowhere to stream to yet: a local person can add a destination \
+                              with `isocast stream destination add twitch`, then set its key \
+                              with `isocast stream key set`.";
         match (target, live) {
             (TemplateTarget::Merge, Some(live)) => {
                 let merged = template::merge(&live, made, &devices);

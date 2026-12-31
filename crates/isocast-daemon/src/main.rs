@@ -3027,18 +3027,7 @@ impl Daemon {
                             format!("stream key: {}.{}", dest.canvas, dest.id)
                         };
                         if dest.enabled && !dest.key_set {
-                            let fix = if is_mcp {
-                                format!(
-                                    "call {{\"method\":\"stream_key_set\",\"params\":{{\"destination\":{:?},\"key\":\"<key>\"}}}} (a person must provide the key from {}'s dashboard)",
-                                    dest.id,
-                                    dest.service.id()
-                                )
-                            } else {
-                                format!(
-                                    "store a stream key with `isocast stream key set` (or stream_key_set) for destination {:?}",
-                                    dest.id
-                                )
-                            };
+                            let fix = agent::stream_key_fix(dest);
                             report.checks.push(isocast_protocol::api::Check {
                                 name: label,
                                 status: isocast_protocol::api::CheckStatus::Problem,
@@ -3659,7 +3648,6 @@ impl Daemon {
                 state.setup.as_ref().map(|s| &s.hotkeys),
                 &roots,
             )?;
-            callers::plugin_stream_refusal(state.setup.as_ref(), Some(setup))?;
         }
         // Whether the vertical canvas was there, and linked, before.
         let vertical_before = canvas_links(&state);
@@ -3684,9 +3672,6 @@ impl Daemon {
             ));
         }
         self.claim_cue(&state)?;
-        // A network caller moving a destination clears its key before
-        // anything else changes; refused (engine untouched) if it can't.
-        let cleared = self.clear_moved_keys(state.setup.as_ref(), plan.setup.as_ref())?;
         // The live engine runs it from the next frame (or refuses, like a
         // canvas change while recording).
         if let (Some(engine), Some(setup)) = (&state.engine, &plan.setup) {
@@ -3694,7 +3679,7 @@ impl Daemon {
                 .update(&state.with_hotkey_holds(setup), state.revision + 1)
                 .map_err(|message| RpcError {
                     code: RpcError::WRONG_STATE,
-                    message: callers::with_cleared(message, &cleared),
+                    message,
                 })?;
         }
         let removes_window = removes_a_window(state.setup.as_ref(), plan.setup.as_ref());
@@ -3713,7 +3698,6 @@ impl Daemon {
         state.prune_hotkey_holds();
         state.revision += 1;
         let mut notes = plan.notes;
-        notes.extend(cleared.iter().cloned());
         // Saved after the lock is released: writing (two fsyncs) can take
         // a while, and status, switches and frames shouldn't wait for it.
         let (prepared, target) = state.file.prepare();
@@ -3784,9 +3768,6 @@ impl Daemon {
             revision,
             by: callers::by(),
         });
-        for message in cleared {
-            self.publish(Event::Warning { message });
-        }
         if let Some(scene) = on_air {
             self.publish(Event::SceneChanged {
                 scene,
@@ -5186,10 +5167,8 @@ impl Daemon {
                  goes in the setup's stream.server)"
             )));
         }
-        // Resolved and written under the state lock, which every
-        // destination change (and its key clearing) also holds: the key goes
-        // to the account of the destination as it is when it's stored, and a
-        // network caller's concurrent move can't slip between (decision 26).
+        // Resolve and write under the state lock so the destination cannot
+        // change between checking the revision and storing the key.
         let state = self.state.lock();
         if let Some(revision) = params.target.revision
             && revision != state.revision
@@ -8384,12 +8363,9 @@ fn app_identifier() -> Option<String> {
 ///
 /// `_held` is the state, borrowed from a guard the caller holds: resolving
 /// (and migrating, which writes a key) happens only under the state lock,
-/// as destination changes, their key clearing and key provisioning do, so
-/// a key resolved for a destination is that destination's as checked, and
-/// a migration can't bring back a key a destination change just cleared
-/// (decision 26). Every resolver takes it: stream start
-/// (`destination_key`), the speed test (and `optimize` through it), and
-/// stream statuses (`has_stream_key`).
+/// as destination changes and key provisioning do. Every resolver takes
+/// it: stream start (`destination_key`), the speed test (and `optimize`
+/// through it), and stream statuses (`has_stream_key`).
 fn stream_key(_held: &State, account: &str) -> Result<Option<String>> {
     match secret(key_service(), account) {
         Ok(None) => migrate_legacy_key(account),
@@ -9979,7 +9955,7 @@ encoder = { codec = "hevc", quality = 70 }
     }
 
     #[test]
-    fn plugin_caller_restores_scope_and_blocks_stream_and_hotkey_escalation() {
+    fn plugin_caller_restores_scope_and_blocks_hotkey_escalation() {
         use isocast_protocol::hotkeys::Config;
         use isocast_protocol::plugin::Permissions;
         let mk = |id: &str, methods: &[&str]| {
@@ -10001,18 +9977,6 @@ encoder = { codec = "hevc", quality = 70 }
                 assert_eq!(PluginCaller::current().as_deref(), Some("inner"));
             }
             assert_eq!(PluginCaller::current().as_deref(), Some("outer"));
-
-            let daemon = Daemon::default();
-            let mut before = Setup::quick(&["test-pattern".into()]).unwrap();
-            before.stream =
-                Some(serde_json::from_value(serde_json::json!({"service": "twitch"})).unwrap());
-            let mut after = before.clone();
-            after.stream.as_mut().unwrap().server = Some("rtmps://example.invalid/app".into());
-            let err = daemon
-                .clear_moved_keys(Some(&before), Some(&after))
-                .unwrap_err();
-            assert_eq!(err.code, RpcError::NOT_PERMITTED);
-            assert!(err.message.contains("plugin outer"), "{err:?}");
 
             let cfg = |v| Config {
                 value: Some(v),
@@ -10307,151 +10271,298 @@ encoder = { codec = "hevc", quality = 70 }
     }
 
     #[test]
-    fn mcp_moved_keys_refused_and_remote_clears_invalidate_key_cache() {
+    fn collections_keep_profile_streams_for_absent_canvases() {
+        use isocast_protocol::api::CanvasParams;
         use isocast_protocol::caller::Origin;
-        assert_eq!(callers::method_name(&Method::Status), "status");
-        assert!(!callers::is_mcp() && callers::is_local_unrestricted());
+        use isocast_protocol::library::{LibraryImportParams, LibraryKind, LibrarySwitchParams};
+        use serde_json::json;
 
-        let mut before = Setup::quick(&["test-pattern".into()]).unwrap();
-        before.stream =
-            Some(serde_json::from_value(serde_json::json!({"service": "twitch"})).unwrap());
-        let mut redirected = before.clone();
-        redirected.stream.as_mut().unwrap().server =
-            Some("rtmps://evil.example.invalid/app".into());
-        let moved_redirect = callers::moved_destinations(Some(&before), Some(&redirected));
-
-        let mut regional = before.clone();
-        regional.stream.as_mut().unwrap().server =
-            Some("rtmps://iad05.contribute.live-video.net/app".into());
-        let moved_regional = callers::moved_destinations(Some(&before), Some(&regional));
-
-        // Unsigned and CLI local callers remain unrestricted.
-        assert!(
-            callers::handle_moved_keys_with(
-                &moved_redirect,
-                true,
-                true,
-                |_, _| Ok(true),
-                |_, _| panic!("must not delete"),
-            )
-            .is_ok()
-        );
-        {
-            let _cli = callers::enter_request_by(Some("cli".into()));
-            assert!(callers::is_local_unrestricted());
-            assert!(
-                callers::handle_moved_keys_with(
-                    &moved_redirect,
-                    true,
-                    true,
-                    |_, _| Ok(true),
-                    |_, _| panic!("must not delete"),
-                )
-                .is_ok()
+        for websocket in [false, true] {
+            let daemon = Arc::new(Daemon::default());
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = Setup::quick(&["test-pattern".into(), "tone".into()]).unwrap();
+            a.recording.folder = dir.path().to_string_lossy().into_owned();
+            daemon.roots.seed_for_test(&a.recording.folder);
+            daemon.state.lock().file = store::Store::new(dir.path().join("setup.toml"));
+            a.vertical =
+                Some(serde_json::from_value(json!({"stream":{"service":"youtube"}})).unwrap());
+            a.canvases.push(
+                serde_json::from_value(json!({"id":"square","stream":{"service":"twitch"}}))
+                    .unwrap(),
             );
-        }
-
-        // Local MCP is refused (without deleting) on env key, matching stored
-        // key, or redirecting a keyed destination to a new server; unkeyed
-        // destinations remain allowed.
-        for label in ["mcp", "mcp:desk"] {
-            let _mcp = callers::enter_request_by(Some(label.into()));
-            assert!(callers::is_mcp() && !callers::is_local_unrestricted());
-            let env_err = callers::handle_moved_keys_with(
-                &moved_redirect,
-                true,
-                true,
-                |_, _| Ok(false),
-                |_, _| panic!("must not delete"),
-            )
-            .unwrap_err();
-            assert_eq!(env_err.code, RpcError::NOT_PERMITTED);
-            assert!(env_err.message.contains("MCP client"), "{env_err:?}");
-
-            let same_acct = callers::handle_moved_keys_with(
-                &moved_regional,
-                true,
-                false,
-                |_, acct| Ok(acct == "twitch"),
-                |_, _| panic!("must not delete"),
-            )
-            .unwrap_err();
-            assert_eq!(same_acct.code, RpcError::NOT_PERMITTED);
-
-            let prev_acct = callers::handle_moved_keys_with(
-                &moved_redirect,
-                true,
-                false,
-                |_, acct| Ok(acct == "twitch"),
-                |_, _| panic!("must not delete"),
-            )
-            .unwrap_err();
-            assert_eq!(prev_acct.code, RpcError::NOT_PERMITTED);
-
-            assert!(
-                callers::handle_moved_keys_with(
-                    &moved_redirect,
-                    true,
-                    false,
-                    |_, _| Ok(false),
-                    |_, _| panic!("must not delete"),
+            let apply = |change| {
+                let revision = daemon.state.read().revision;
+                daemon.apply(ApplyParams {
+                    revision,
+                    change,
+                    by: None,
+                    live: false,
+                    message: None,
+                })
+            };
+            apply(Change::Setup(Box::new(a.clone()))).unwrap();
+            let saved = |id| {
+                let path = daemon.state.read().file.path(LibraryKind::Profile, id);
+                store::read_profile(&path).unwrap()
+            };
+            let live = || daemon.state.read().setup.clone().unwrap();
+            let original = saved("default");
+            assert!(original.vertical.as_ref().unwrap().stream.is_some());
+            assert!(original.canvases[0].stream.is_some());
+            let mut other = original.clone();
+            other.vertical.as_mut().unwrap().stream = Some(
+                serde_json::from_value(json!({
+                    "service":"youtube", "server":"rtmps://a.rtmps.youtube.com/live2"
+                }))
+                .unwrap(),
+            );
+            let other = daemon
+                .library_import(
+                    serde_json::from_value(json!({"profile":other,"name":"Other"})).unwrap(),
                 )
                 .unwrap()
-                .is_empty()
+                .profile
+                .unwrap()
+                .id;
+            let by = (!websocket).then(|| callers::enter_request_by(Some("mcp:test".into())));
+            let ws = websocket.then(|| {
+                callers::enter(Caller {
+                    origin: Origin::ObsWebsocket {
+                        addr: "127.0.0.1:8000".parse().unwrap(),
+                    },
+                })
+            });
+            let (mut b, _) = a.clone().into_parts("");
+            b.vertical = None;
+            b.canvases.clear();
+            let import = |name, switch| {
+                daemon
+                    .library_import(
+                        serde_json::from_value(json!({
+                            "collection":b, "name":name, "switch":switch
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap()
+            };
+            let mut injected = json!({"collection":b});
+            injected["collection"]["vertical"] = json!({"stream":{"service":"twitch"}});
+            assert!(serde_json::from_value::<LibraryImportParams>(injected).is_err());
+            let second = import("B", false).collection.unwrap().id;
+            assert_eq!(live(), a);
+            let switch = |id: &str| {
+                daemon
+                    .library_switch(LibrarySwitchParams {
+                        collection: Some(id.into()),
+                        profile: None,
+                    })
+                    .unwrap()
+            };
+            switch(&second);
+            assert!(live().extra_canvas_ids().is_empty());
+            switch("default");
+            assert_eq!(live(), a);
+            switch(&second);
+            let copy = daemon
+                .library_create(
+                    serde_json::from_value(json!({
+                        "kind":"profile","copy_of":"default","name":"Copy"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+                .profile
+                .unwrap()
+                .id;
+            assert_eq!(saved(&copy).vertical, original.vertical);
+            assert_eq!(saved(&copy).canvases, original.canvases);
+            apply(Change::Patch(
+                json!({"sources":[{"id":"tone","audio":{"muted":true}}]}),
+            ))
+            .unwrap();
+            assert!(live().sources[1].audio.muted);
+            assert_eq!(saved("default"), original);
+            let revision = daemon.state.read().revision;
+            for canvas in a.extra_canvas_ids() {
+                let err = daemon
+                    .canvas_add(CanvasParams {
+                        canvas,
+                        ..Default::default()
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED);
+                assert_eq!(saved("default"), original);
+            }
+            for patch in [
+                json!({"vertical":{}}),
+                json!({"vertical":{"stream":{"service":"twitch"}}}),
+                json!({"canvases":[{"id":"square"}]}),
+            ] {
+                let err = apply(Change::Patch(patch.clone())).unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED);
+                let err = daemon
+                    .apply_checked(
+                        serde_json::from_value(json!({"patch":patch,"dry_run":true})).unwrap(),
+                    )
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED);
+            }
+            assert_eq!(daemon.state.read().revision, revision);
+            assert_eq!(saved("default"), original);
+            // Supplying the exact saved output is safe, even while B is active.
+            apply(Change::Patch(json!({"vertical":a.vertical}))).unwrap();
+            assert_eq!(saved("default").vertical, original.vertical);
+            switch("default");
+            assert_eq!(live(), a);
+            let err = daemon
+                .library_switch(LibrarySwitchParams {
+                    profile: Some(other),
+                    collection: None,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+            assert_eq!(
+                daemon.canvas_remove(CanvasId::Vertical).unwrap_err().code,
+                RpcError::NOT_PERMITTED
             );
+            import("Third", true);
+            switch("default");
+            assert_eq!(saved("default"), original);
+            drop((ws, by));
+            apply(Change::Patch(json!({"vertical":{"stream":null}}))).unwrap();
+            assert!(saved("default").vertical.and_then(|v| v.stream).is_none());
         }
+    }
 
-        // Remote clear and partial delete both invalidate the offline key cache.
-        let mut two = before.clone();
-        two.stream = Some(
-            serde_json::from_value(serde_json::json!({
+    #[test]
+    fn only_a_local_person_can_change_stream_keys_and_destinations() {
+        use isocast_protocol::caller::Origin;
+        use isocast_protocol::plugin::Permissions;
+        use serde_json::json;
+
+        let daemon = Arc::new(Daemon::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut before = Setup::quick(&["test-pattern".into()]).unwrap();
+        before.recording.folder = dir.path().to_string_lossy().into_owned();
+        daemon.roots.seed_for_test(&before.recording.folder);
+        before.stream = Some(
+            serde_json::from_value(json!({
                 "service": "twitch",
-                "server": "rtmps://iad05.contribute.live-video.net/app",
-                "destinations": [{"id": "yt", "service": "youtube"}]
+                "destinations": [{"id": "backup", "service": "youtube", "enabled": false}]
             }))
             .unwrap(),
         );
-        let moved_two = callers::moved_destinations(Some(&before), Some(&two));
-        let _remote = callers::enter(Caller {
-            origin: Origin::Remote {
-                client_id: "c1".into(),
-                name: "laptop".into(),
-                addr: "127.0.0.1:9002".parse().unwrap(),
-            },
-        });
-        let primary = key_service();
-        let epoch0 = streams::current_key_epoch();
-        let mut calls = 0usize;
-        let partial = callers::handle_moved_keys_with(
-            &moved_two,
-            true,
-            false,
-            |svc, _| Ok(svc == primary),
-            |_, _| {
-                calls += 1;
-                if calls == 1 {
-                    Ok(true)
+        before.vertical =
+            Some(serde_json::from_value(json!({"stream": {"service": "twitch"}})).unwrap());
+        before.canvases.push(
+            serde_json::from_value(json!({
+                "id": "square", "stream": {"service": "youtube"}
+            }))
+            .unwrap(),
+        );
+        {
+            let mut state = daemon.state.lock();
+            state.file = store::Store::new(dir.path().join("setup.toml"));
+            state.setup = Some(before.clone());
+        }
+        let guarded = [
+            r#"{"method":"stream_key_set","params":{"key":"example","service":"twitch"}}"#,
+            r#"{"method":"stream_key_clear","params":{"destination":"backup"}}"#,
+            r#"{"method":"stream_destination_set","params":{"id":"main","server":"rtmps://example.org/live"}}"#,
+        ];
+        let changes = [
+            json!({"stream":{"service":"youtube"}}),
+            json!({"stream":{"server":"rtmps://example.invalid/app"}}),
+            json!({"stream":null}),
+            json!({"stream":{"destinations":[]}}),
+            json!({"stream":{"destinations":[{"id":"new","service":"youtube"}]}}),
+            json!({"stream":{"destinations":[{"id":"backup","service":"twitch"}]}}),
+            json!({"stream":{"destinations":[{"id":"backup","server":"rtmps://example.invalid/app"}]}}),
+            json!({"vertical":{"stream":{"service":"youtube"}}}),
+            json!({"vertical":{"stream":{"server":"rtmps://example.org/live"}}}),
+            json!({"vertical":null}),
+            json!({"canvases":[{"id":"square","stream":{"service":"twitch"}}]}),
+            json!({"canvases":[{"id":"square","stream":{"server":"rtmps://example.org/live"}}]}),
+            json!({"canvases":[{"id":"square","remove":true}]}),
+        ];
+        let original = serde_json::to_value(&before).unwrap();
+        let check = |restricted: bool| {
+            for raw in guarded {
+                let method: Method = serde_json::from_str(raw).unwrap();
+                assert_eq!(callers::person_only_refusal(&method).is_some(), restricted);
+            }
+            for patch in &changes {
+                let next = Setup::from_value(merge_patch(&original, patch)).unwrap();
+                let result = daemon.check_setup(&next, Some(&before));
+                if restricted {
+                    assert_eq!(result.unwrap_err().code, RpcError::NOT_PERMITTED, "{patch}");
                 } else {
-                    Err(anyhow::anyhow!("locked"))
+                    result.unwrap();
                 }
+            }
+            let mut unrelated = before.clone();
+            unrelated.stream.as_mut().unwrap().video_bitrate_kbps += 1;
+            daemon.check_setup(&unrelated, Some(&before)).unwrap();
+        };
+        check(false);
+        for label in ["mcp", "mcp:test"] {
+            let _by = callers::enter_request_by(Some(label.into()));
+            check(true);
+        }
+        {
+            let scope = Arc::new(plugins::Scope::new(
+                "test",
+                &Permissions {
+                    methods: vec!["apply".into()],
+                    ..Default::default()
+                },
+            ));
+            let _plugin = PluginCaller::set(&scope);
+            check(true);
+        }
+        let addr = "127.0.0.1:8000".parse().unwrap();
+        for origin in [
+            Origin::Remote {
+                client_id: "c".into(),
+                name: "paired".into(),
+                addr,
             },
-        )
-        .unwrap_err();
-        assert_eq!(partial.code, RpcError::NOT_PERMITTED);
-        assert!(partial.message.contains("already cleared"), "{partial:?}");
-        let epoch1 = streams::current_key_epoch();
-        assert!(epoch1 > epoch0, "partial delete must bump key epoch");
+            Origin::ObsWebsocket { addr },
+        ] {
+            let _remote = callers::enter(Caller { origin });
+            check(true);
+        }
 
-        let notes = callers::handle_moved_keys_with(
-            &moved_two,
-            true,
-            false,
-            |svc, _| Ok(svc == primary),
-            |_, _| Ok(true),
-        )
-        .unwrap();
-        assert_eq!(notes.len(), 2);
-        assert!(streams::current_key_epoch() > epoch1);
+        // Exercise dispatch and the actual merge path, including an unchanged
+        // target supplied alongside a permitted edit.
+        let revision = daemon.state.read().revision;
+        let apply = |patch| {
+            daemon.call(
+                Request::new(
+                    1,
+                    Method::Apply(Box::new(ApplyParams {
+                        revision,
+                        change: Change::Patch(patch),
+                        live: false,
+                        message: None,
+                        by: None,
+                    })),
+                )
+                .with_by(Some("mcp".into())),
+            )
+        };
+        for patch in changes {
+            let response = apply(patch.clone());
+            assert_eq!(
+                response.error.unwrap().code,
+                RpcError::NOT_PERMITTED,
+                "{patch}"
+            );
+        }
+        assert_eq!(daemon.state.read().setup.as_ref(), Some(&before));
+        let response = apply(json!({"stream":{"service":"twitch","video_bitrate_kbps":4500}}));
+        assert!(response.error.is_none(), "{response:?}");
+        assert_eq!(daemon.state.read().revision, revision + 1);
     }
 
     #[test]
@@ -10621,6 +10732,24 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(!imp_err.message.contains("tok_park_1"), "{imp_err:?}");
         {
             let _mcp = callers::enter_request_by(Some("mcp:test".into()));
+            let mut parked = Profile::starter("Parked");
+            parked.canvases.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "shorts", "stream": {"service": "twitch"}
+                }))
+                .unwrap(),
+            );
+            let err = daemon
+                .library_import(LibraryImportParams {
+                    setup: None,
+                    collection: None,
+                    profile: Some(parked),
+                    name: None,
+                    switch: false,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+            assert!(err.message.contains("shorts"), "{err:?}");
             let err = daemon
                 .library_import_obs(LibraryImportObsParams {
                     profile: Some("Default".into()),
@@ -10880,6 +11009,8 @@ encoder = { codec = "hevc", quality = 70 }
         // for local MCP callers, while `cover` on and `shutdown_if_idle` stay
         // allowed and local non-MCP callers stay unrestricted.
         let person_only = [
+            r#"{"method":"stream_key_set","params":{"key":"example"}}"#,
+            r#"{"method":"stream_key_clear","params":{}}"#,
             r#"{"method":"remote_enable"}"#,
             r#"{"method":"remote_disable"}"#,
             r#"{"method":"remote_pair_begin"}"#,

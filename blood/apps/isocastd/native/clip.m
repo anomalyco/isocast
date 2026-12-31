@@ -3,6 +3,8 @@
 // AVAssetReader has no playback device and never asks for capture access.
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#include "../../isocastd-core/native/still.h"
 #include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -107,7 +109,8 @@ extern int32_t blood_iosurf_unbind(uint64_t);
 static IsoClipFile *openClipFile(NSString *name) {
     NSString *ext = name.pathExtension.lowercaseString;
     NSString *type = @{@"mov": AVFileTypeQuickTimeMovie, @"mp4": AVFileTypeMPEG4,
-                       @"m4v": AVFileTypeAppleM4V, @"wav": AVFileTypeWAVE}[ext];
+                       @"m4v": AVFileTypeAppleM4V, @"wav": AVFileTypeWAVE,
+                       @"png": @"public.png", @"jpg": @"public.jpeg", @"jpeg": @"public.jpeg"}[ext];
     if (!name.isAbsolutePath || !type) return nil;
     // Only the installer may resolve links. Open the checked spelling
     // atomically; never open a path obtained by following it a second time.
@@ -166,16 +169,87 @@ void iso_clips_close(void) {
     }
 }
 
+static bool drawStill(IsoClip *c, CGImageRef image, uint32_t w, uint32_t h) {
+    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                            (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+    if (CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA,
+                            (__bridge CFDictionaryRef)attrs, &c->image)) return false;
+    if (CVPixelBufferLockBaseAddress(c->image, 0)) return false;
+    uint8_t *base = CVPixelBufferGetBaseAddress(c->image);
+    size_t stride = CVPixelBufferGetBytesPerRow(c->image);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = base && space ? CGBitmapContextCreate(base, w, h, 8, stride, space,
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst) : NULL;
+    if (space) CGColorSpaceRelease(space);
+    bool ok = ctx != NULL;
+    if (ok) {
+        CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+        CGContextRelease(ctx);
+        for (uint32_t y = 0; y < h; ++y) still_straight(base + y * stride, w);
+    }
+    return !CVPixelBufferUnlockBaseAddress(c->image, 0) && ok;
+}
+
+static bool openStill(IsoClip *c, bool png) {
+    IsoClipFile *file = c->file;
+    if (file->size <= 0 || file->size > STILL_MAX_BYTES) return false;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)file->size];
+    uint8_t *bytes = data.mutableBytes;
+    if (!bytes) return false;
+    for (size_t off = 0; off < data.length;) {
+        ssize_t got = read(file->fd, bytes + off, data.length - off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        off += (size_t)got;
+    }
+    c->file = nil;
+    uint32_t w, h;
+    if (!still_dimensions(bytes, data.length, png, &w, &h)) return false;
+    NSDictionary *options = @{(id)kCGImageSourceShouldCache: @NO};
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)options);
+    if (!src) return false;
+    // Use stored pixel orientation on every platform, including EXIF JPEG.
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    CGImageRef image = NULL;
+    if ([(__bridge NSString *)CGImageSourceGetType(src) isEqual:file->type] &&
+        [props[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue] == w &&
+        [props[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue] == h) {
+        image = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
+    }
+    bool ok = image && CGImageGetWidth(image) == w && CGImageGetHeight(image) == h &&
+              drawStill(c, image, w, h) && CGImageSourceGetStatusAtIndex(src, 0) == kCGImageStatusComplete;
+    if (image) CGImageRelease(image);
+    CFRelease(src);
+    return ok;
+}
+
+static bool bindImage(IsoClip *c, uint64_t token, uint32_t *w, uint32_t *h) {
+    if (!c->image || blood_iosurf_bind_external(token, c->image)) return false;
+    c->token = token;
+    *w = (uint32_t)CVPixelBufferGetWidth(c->image);
+    *h = (uint32_t)CVPixelBufferGetHeight(c->image);
+    return true;
+}
+
 // Open once on the media worker. A dedicated queue serves descriptor reads.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool loop, bool audio) {
-    if (i >= MAX_CLIPS || clips[i] || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
+    if (i >= MAX_CLIPS || !path || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
     @autoreleasepool {
+        if (clips[i]) { (void)CFBridgingRelease(clips[i]); clips[i] = NULL; }
         NSString *name = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
         IsoClip *c = [IsoClip new];
         c->file = openClipFile(name);
         if (!c->file) return false;
+        bool png = [c->file->type isEqual:@"public.png"];
+        if (png || [c->file->type isEqual:@"public.jpeg"]) {
+            if (audio || !openStill(c, png)) return false;
+            clips[i] = (__bridge_retained void *)c;
+            return true;
+        }
         c->speed = speed;
         c->loop = loop;
         c->asset = [AVURLAsset URLAssetWithURL:c->file->url options:@{
@@ -214,8 +288,9 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
 bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
     @autoreleasepool {
         IsoClip *c = clip(i);
-        if (!c || !fps) return false;
+        if (!c || !fps || !w || !h) return false;
         IsoTrack *v = c->video;
+        if (!v) return bindImage(c, token, w, h);
         int64_t due = (int64_t)((slot+0.5)*48000.0*c->speed/fps);
         if (c->loop) due %= c->length;
         if (due < v->last && ![v restart]) return false;
@@ -227,11 +302,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             c->image = CVPixelBufferRetain(pb);
             if (![v step] && v->reader.status == AVAssetReaderStatusFailed) return false;
         }
-        if (!c->image || blood_iosurf_bind_external(token, c->image)) return false;
-        c->token = token;
-        *w = (uint32_t)CVPixelBufferGetWidth(c->image);
-        *h = (uint32_t)CVPixelBufferGetHeight(c->image);
-        return true;
+        return bindImage(c, token, w, h);
     }
 }
 
@@ -288,8 +359,6 @@ void iso_activity(bool start) {
         }
     }
 }
-
-#import <ImageIO/ImageIO.h>
 
 // Publish a complete local file without replacing an existing destination.
 bool iso_publish(const char *from, size_t n, const char *to, size_t m) {

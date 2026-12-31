@@ -1,4 +1,4 @@
-/// Bounded local JSON-RPC 2.0 over Unix sockets or authenticated named pipes.
+/// Bounded JSON-RPC 2.0 over local IPC or pinned mTLS.
 namespace isocast_ctl
 
 priv const EXIT_OK: u8 = 0
@@ -49,7 +49,7 @@ priv fn stderr_line(s: str) needs { std.os.Libc } {
 }
 
 priv fn read_stdin_bounded(cap: u64) -> Result<std.bytes.Bytes, str> needs { std.os.Libc } {
-    let out = std.bytes.Bytes.with_capacity(4096)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(cap, 4098))
     let tmp = std.bytes.Bytes.with_capacity(READ_STEP)
     tmp.resize(READ_STEP, 0)
     loop {
@@ -97,6 +97,7 @@ priv fn resolve_socket(override_path: str) -> str needs { std.sys.Env, std.sys.F
 }
 
 priv struct RpcReply {
+    pub timed_out: bool = false,
     pub ok: bool,
     pub not_running: bool,
     pub unreachable: bool,
@@ -116,7 +117,9 @@ priv fn reply_err(code: i64, msg: str, not_running: bool, unreachable: bool) -> 
     }
 }
 
-priv struct Conn {
+priv linear struct Conn {
+    pub target: Option<Target> = .None,
+    pub tunnel: Option<Tunnel> = .None,
     pub fd: i32,
     pub autostart: bool = false,
     pub explicit_socket: bool = false,
@@ -140,9 +143,44 @@ priv fn conn_new(override_path: str) -> Conn {
     }
 }
 
+priv fn dispose_conn(move c: Conn) needs { CtlHost } {
+    let Conn { tunnel, .. } = move c
+    if move tunnel is .Some(stream) { retire(move stream) }
+}
+
+priv fn conn_read(mut c: Conn, want: u64, until: u64) -> i64
+    needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError }
+{
+    if c.tunnel.take() is .Some(t) {
+        errdefer retire(move t)
+        let n = read_tls(mut t, mut c.scratch.slice_mut(0, want), until) catch {
+            e => {
+                if e.timed_out { -1i64 } else { fail e }
+            },
+        }
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        return n
+    }
+    if c.target.is_some() { fail failed("remote connection closed") }
+    receive(c.fd, mut c.scratch.slice_mut(0, want), until)?
+}
+
+priv fn conn_write(mut c: Conn) needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError } {
+    if c.tunnel.take() is .Some(t) {
+        errdefer retire(move t)
+        if c.tx.len() > 1048576 { fail failed("remote request exceeds 1 MiB") }
+        write_tls(mut t, c.tx.view_of(), std.sys.Clock.now() + 10000000000)?
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        return
+    }
+    if c.target.is_some() { fail failed("remote connection closed") }
+    if send_request(c.fd, c.tx.view_of()) is .Err(e) { fail failed("lost connection to isocastd: ${e.message()}") }
+}
+
 priv fn conn_close(mut c: Conn) needs { CtlHost, std.os.Libc } {
+    if c.tunnel.take() is .Some(t) { retire(move t) }
     if c.fd >= 0 {
-        if std.os.target() is .Windows { CtlHost.close() }
+        if std.os.target() is .Windows { Native.close() }
         else { std.os.close_quiet(std.os.from_raw(c.fd)) }
         c.fd = -1
     }
@@ -153,7 +191,17 @@ priv fn conn_close(mut c: Conn) needs { CtlHost, std.os.Libc } {
 priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
     needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
-    if c.fd >= 0 { return .Ok(()) }
+    if c.fd >= 0 || c.tunnel.is_some() { return .Ok(()) }
+    if c.target is .Some(target) {
+        let id = client_identity(store_path(), target.client, false) catch {
+            e => return .Err(reply_err(-32000, e.message, false, false)),
+        }
+        let t = open_tunnel(target.address, target.der, move id, [], "") catch {
+            e => return .Err(reply_err(-32000, e.message, false, true)),
+        }
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        return .Ok(())
+    }
     if c.path.is_empty() {
         c.path = resolve_socket("")
     }
@@ -175,12 +223,12 @@ priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { CtlHost, std.o
         if !direct_pipe(p) {
             let sid = [0u8; 80]
             let folded = [0u8; 32768]
-            let sizes = CtlHost.fields(p, mut sid, mut folded)
+            let sizes = Native.fields(p, mut sid, mut folded)
             if sizes == std.u64.MAX { return .Err(reply_err(-32000, "missing socket directory for $p", true, true)) }
             if sizes == 0 { return .Err(start_error("cannot resolve local Windows socket or user SID")) }
             name = pipe_name(sid[0..sizes >> 32], folded[0..sizes & 4294967295])
         }
-        let fd = CtlHost.connect(name)
+        let fd = Native.connect(name)
         if fd < 0 { return .Err(reply_err(-32000, "cannot connect to authenticated local pipe for $p", fd == -1, true)) }
         c.fd = fd
         return .Ok(())
@@ -217,14 +265,15 @@ priv fn readable(fd: i32, until: u64) -> bool needs { std.os.Libc, std.sys.Clock
 }
 
 /// Read one `\n`-terminated line into `out` (without `\n`), keeping any
-/// subsequent bytes buffered in `c.rx`. Returns 0=ok, 1=eof, 2=error.
-priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) -> u8
+/// subsequent bytes buffered in `c.rx`. Returns 0=ok, 1=eof, 2=error, 3=deadline.
+priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str, remote_ms: u64) -> u8
     needs { CtlHost, std.os.Libc, std.sys.Clock }
 {
     if c.scratch.len() < READ_STEP {
         c.scratch.resize(READ_STEP, 0)
     }
-    let until = if c.timeout_ms == 0 { 0u64 } else { std.sys.Clock.now() + c.timeout_ms * 1000000 }
+    let ms = if c.tunnel.is_some() && (c.timeout_ms == 0 || c.timeout_ms > remote_ms) { remote_ms } else { c.timeout_ms }
+    let until = if ms == 0 { 0u64 } else { std.sys.Clock.now() + ms * 1000000 }
     let scanned: u64 = 0
     loop {
         if c.rx.len() > scanned {
@@ -244,13 +293,42 @@ priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) 
             return 2
         }
         let want = std.num.min(READ_STEP, MAX_MSG_BYTES - c.rx.len())
-        let n = receive(c.fd, mut c.scratch.slice_mut(0, want), until) catch {
+        let n = conn_read(mut c, want, until) catch {
             e => { err_out = e.message.clone(); return 2 },
         }
-        if n < 0 { err_out = "timed out waiting for isocastd"; return 2 }
+        if n < 0 {
+            err_out = if c.tunnel.is_some() { "remote engine timed out" } else { "timed out waiting for isocastd" }
+            return 3
+        }
         if n == 0 { err_out = "isocastd closed the connection"; return 1 }
         c.rx.push_bytes(c.scratch.view_range(0, n.to_u64()))
     }
+}
+
+priv fn recording_method(method: str) -> bool {
+    method == "start" || method == "stop" || method == "request_stop"
+}
+
+priv fn remote_read_ms(method: str, params: [u8]) -> u64 {
+    if recording_method(method) { return 180000 }
+    if method == "chat_read" { return 40000 }
+    if method == "apply_checked" {
+        // Allow time to collect pictures after the requested wait.
+        let wait = if parse_doc(params) is .Ok(doc) { j_f64(doc.root(), "wait_seconds", 8.0) } else { 8.0 }
+        if wait >= 60.0 { return 105000 }
+        if wait > 15.0 { return (wait.ceil().to_u64() + 45) * 1000 }
+        return 60000
+    }
+    30000
+}
+
+test "remote reply budgets include long polls, finalization and picture collection" {
+    for method in ["start", "stop", "request_stop"] { assert remote_read_ms(method, []) == 180000 }
+    assert remote_read_ms("status", []) == 30000
+    assert remote_read_ms("chat_read", []) == 40000
+    assert remote_read_ms("apply_checked", []) == 60000
+    assert remote_read_ms("apply_checked", "{\"wait_seconds\":15.1}") == 61000
+    assert remote_read_ms("apply_checked", "{\"wait_seconds\":500}") == 105000
 }
 
 priv fn conn_call(
@@ -259,6 +337,7 @@ priv fn conn_call(
     params_raw: [u8],
     by: str,
     sensitive: bool,
+    invitation_path: str,
 ) -> RpcReply needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if conn_ensure(mut c) is .Err(re) { return re }
     let id = c.next_id
@@ -278,19 +357,27 @@ priv fn conn_call(
         c.tx.push_bytes(params_raw)
     }
     c.tx.push_str("}\n")
-    let wr = send_request(c.fd, c.tx.view_of())
+    let wr = try conn_write(mut c)
     if sensitive { c.tx.zeroize() }
     c.tx.clear()
     if wr is .Err(e) {
         conn_close(mut c)
-        return reply_err(-32000, "lost connection to isocastd: ${e.message()}", false, false)
+        return reply_err(-32000, e.message, false, false)
     }
     let line = std.bytes.Bytes.new()
     let em = ""
-    let st = conn_read_line(mut c, mut line, mut em)
+    let budget = if c.tunnel.is_some() { remote_read_ms(method, params_raw) } else { 0u64 }
+    let st = conn_read_line(mut c, mut line, mut em, budget)
+    defer { if method == "remote_pair_begin" { line.zeroize(); c.scratch.zeroize(); c.rx.zeroize() } }
     if st != 0 {
+        let timeout = st == 3
+        if timeout && c.tunnel.is_some() && recording_method(method) {
+            em = "$method timed out; the engine may still be working. Run status to check the recording."
+        }
         conn_close(mut c)
-        return reply_err(-32000, em, false, false)
+        let reply = reply_err(-32000, em, false, false)
+        reply.timed_out = timeout
+        return reply
     }
     let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
@@ -316,7 +403,23 @@ priv fn conn_call(
         return reply_err(code, msg, false, false)
     }
     let out = std.bytes.Bytes.new()
-    if root.get("result") is .Some(rv) {
+    // Only the explicit local export may copy the ticket out of the response.
+    if method == "remote_pair_begin" {
+        let window = root.get("result")
+        if !invitation_path.is_empty() {
+            let .Some(w) = window else { return reply_err(-32000, "missing pairing window", false, false) }
+            export_invitation(invitation_path, w) catch {
+                e => return reply_err(-32000, e.message, false, false),
+            }
+        }
+        let fields = std.json.object()
+        if window is .Some(w) {
+            for key in ["address", "identity", "expires_at", "expires_in_seconds"] {
+                if w.get(key) is .Some(v) { fields.push(key, v.to_value()) }
+            }
+        }
+        out.push_str(std.json.encode(fields.finish()))
+    } else if root.get("result") is .Some(rv) {
         let rb = rv.raw_bytes()
         out.reserve(rb.len())
         out.push_bytes(rb)

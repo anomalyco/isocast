@@ -334,6 +334,18 @@ impl Daemon {
         });
     }
 
+    /// The on-disk half of a stream comparison across a layout change.
+    pub(crate) fn saved_profile(&self) -> Result<Option<Profile>, RpcError> {
+        let (root, current) = self.library_view();
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let path = store::document_path(&root, LibraryKind::Profile, &current.profile);
+        store::read_profile(&path)
+            .map(Some)
+            .map_err(|(message, _)| failed(message))
+    }
+
     /// Collection or profile `id`: the one in use from the live setup
     /// (which is newer than its file while a change waits to be saved),
     /// others from their files.
@@ -444,6 +456,16 @@ impl Daemon {
                 }
             },
         };
+        if let Some(source) = &params.copy_of
+            && !crate::callers::is_local_unrestricted()
+            && let Document::Profile(profile) = &document
+        {
+            // The current document already includes its parked streams.
+            // Only a copy from another profile can introduce new ones.
+            if self.library_view().1.is_none_or(|c| c.profile != *source) {
+                crate::callers::check_profile_streams(self.state.read().setup.as_ref(), profile)?;
+            }
+        }
         document.set_name(&name);
         let id = self.add(&root, &document, params.id.as_deref())?;
         // A copy of a collection has its kept data keys too.
@@ -744,7 +766,8 @@ impl Daemon {
             unreachable!()
         };
         let names = (collection.name.clone(), profile.name.clone());
-        let profile_for_keys = (!crate::callers::is_local_unrestricted()).then(|| profile.clone());
+        let restricted_profile =
+            (!crate::callers::is_local_unrestricted()).then(|| profile.clone());
         let profile_problems = profile.validate();
         let mut setup = Setup::from_parts(collection, profile);
         let mut problems = setup.validate_loaded();
@@ -777,11 +800,15 @@ impl Daemon {
         let checked = if crate::callers::is_local_unrestricted() {
             None
         } else {
-            let (revision, old) = {
+            let (revision, old, same_profile) = {
                 let state = self.state.read();
-                (state.revision, state.setup.clone())
+                let same = state
+                    .file
+                    .current()
+                    .is_some_and(|c| c.profile == profile_id);
+                (state.revision, state.setup.clone(), same)
             };
-            self.check_setup(&setup, old.as_ref())?;
+            self.check_setup_change(&setup, old.as_ref(), same_profile)?;
             crate::roots::normalize_browser_urls(&mut setup);
             Some(revision)
         };
@@ -847,9 +874,6 @@ impl Daemon {
         }
         .restore(&setup);
         let vertical_before = crate::canvas_links(&state);
-        // A network caller switching to a profile that streams elsewhere
-        // clears those keys before anything else changes (decisions 13,
-        // 26); refused, engine untouched, if it can't.
         if crate::PluginCaller::current().is_some() {
             let folder_of = |s: &Setup| crate::expand_home(&s.recording.folder);
             let mut roots = self.remembered_recording_folders();
@@ -865,19 +889,16 @@ impl Daemon {
                 &roots,
             )?;
         }
-        let cleared = if let Some(profile) = profile_for_keys.as_ref().filter(|_| profile_changed) {
-            self.clear_moved_profile_keys(state.setup.as_ref(), profile)?
-        } else {
-            self.clear_moved_keys(state.setup.as_ref(), Some(&setup))?
-        };
+        if let Some(profile) = restricted_profile.as_ref().filter(|_| profile_changed) {
+            crate::callers::check_profile_streams(state.setup.as_ref(), profile)?;
+        }
         // The live engine runs the new pair from its next frame: sources
         // open and close as for any change.
         if let Some(engine) = &state.engine {
             engine
                 .update(&setup, state.revision + 1)
-                .map_err(|message| wrong_state(crate::callers::with_cleared(message, &cleared)))?;
+                .map_err(wrong_state)?;
         }
-        notes.extend(cleared.iter().cloned());
         let note_folder = (crate::callers::is_local_unrestricted()
             && state.setup.as_ref().map(|s| s.recording.folder.as_str())
                 != Some(setup.recording.folder.as_str()))
@@ -941,9 +962,6 @@ impl Daemon {
             revision,
             by: crate::callers::by(),
         });
-        for message in cleared {
-            self.publish(Event::Warning { message });
-        }
         if preview_changed {
             self.publish(match preview {
                 Some(scene) => Event::PreviewChanged { scene },
@@ -1050,15 +1068,29 @@ impl Daemon {
             for document in &mut documents {
                 // The live setup with this document's half replaced, so
                 // only what the document brings is judged.
+                let collection_only = matches!(document, Document::Collection(_));
                 let setup = match document {
                     Document::Collection(collection) => {
-                        Setup::from_parts(collection.clone(), live_profile.clone())
+                        // Collection and CollectionVertical reject stream fields.
+                        // Pair the new layout with the full current profile.
+                        let profile = if let Some(current) = self.library_view().1 {
+                            let Document::Profile(profile) =
+                                self.document(LibraryKind::Profile, "profile", &current.profile)?
+                            else {
+                                unreachable!()
+                            };
+                            profile
+                        } else {
+                            live_profile.clone()
+                        };
+                        Setup::from_parts(collection.clone(), profile)
                     }
                     Document::Profile(profile) => {
+                        crate::callers::check_profile_streams(live.as_ref(), profile)?;
                         Setup::from_parts(live_collection.clone(), profile.clone())
                     }
                 };
-                self.check_setup(&setup, live.as_ref())?;
+                self.check_setup_change(&setup, live.as_ref(), collection_only)?;
                 if let Document::Collection(collection) = document {
                     crate::roots::normalize_source_browser_urls(&mut collection.sources);
                 }
@@ -1085,18 +1117,6 @@ impl Daemon {
                     &roots,
                 )?;
                 crate::plugin_hotkeys_refusal("profile.hotkeys", &profile.hotkeys, None, &roots)?;
-            }
-        }
-        // Refuse staging a profile whose active or parked stream destinations
-        // would inherit a stored key or ISOCAST_STREAM_KEY (and refuse any
-        // plugin stream server/service edit), before writing anything to disk
-        // and without clearing live keys.
-        if !crate::callers::is_local_unrestricted() {
-            let state = self.state.read();
-            for document in &documents {
-                if let Document::Profile(profile) = document {
-                    self.refuse_moved_profile_keys(state.setup.as_ref(), profile)?;
-                }
             }
         }
         let (root, _) = self.library_view();

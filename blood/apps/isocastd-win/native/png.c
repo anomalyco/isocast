@@ -2,12 +2,15 @@
 #define COBJMACROS
 #include <windows.h>
 #include <wincodec.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 // Compress into the caller's bounded buffer. Stored DEFLATE blocks alone
 // exceed the inline reply budget even for an entirely black 1080p frame.
-uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h, uint8_t *out, size_t cap) {
+uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
+                 bool jpeg, uint8_t *out, size_t cap) {
     if (!src || !out || !w || w > 8192 || !h || h > 8192 || (uint64_t)w * h * 4 != count ||
         !cap || cap > UINT32_MAX) return 0;
     HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -16,8 +19,10 @@ uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h, uint8
     IWICStream *stream = NULL;
     IWICBitmapEncoder *encoder = NULL;
     IWICBitmapFrameEncode *frame = NULL;
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    UINT stride = 4 * w;
+    const WICPixelFormatGUID *wanted = jpeg ? &GUID_WICPixelFormat24bppBGR : &GUID_WICPixelFormat32bppBGRA;
+    WICPixelFormatGUID format = *wanted;
+    UINT step = jpeg ? 3 : 4;
+    UINT stride = step * w;
     BYTE *row = malloc(stride);
     uint64_t size = 0;
     if (!row ||
@@ -25,18 +30,23 @@ uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h, uint8
                                 &IID_IWICImagingFactory, (void **)&factory)) ||
         FAILED(IWICImagingFactory_CreateStream(factory, &stream)) ||
         FAILED(IWICStream_InitializeFromMemory(stream, out, (DWORD)cap)) ||
-        FAILED(CoCreateInstance(&CLSID_WICPngEncoder, NULL, CLSCTX_INPROC_SERVER,
+        FAILED(CoCreateInstance(jpeg ? &CLSID_WICJpegEncoder : &CLSID_WICPngEncoder, NULL, CLSCTX_INPROC_SERVER,
                                 &IID_IWICBitmapEncoder, (void **)&encoder)) ||
         FAILED(IWICBitmapEncoder_Initialize(encoder, (IStream *)stream, WICBitmapEncoderNoCache)) ||
         FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) ||
         FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL)) ||
         FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h)) ||
         FAILED(IWICBitmapFrameEncode_SetPixelFormat(frame, &format)) ||
-        !IsEqualGUID(&format, &GUID_WICPixelFormat32bppBGRA)) goto done;
+        !IsEqualGUID(&format, wanted)) goto done;
 
     for (uint32_t y = 0; y < h; ++y) {
-        // The compositor supplies premultiplied BGRA. PNG requires straight alpha.
-        for (UINT i = 0; i < stride; i += 4, src += 4) {
+        for (UINT i = 0; i < stride; i += step, src += 4) {
+            // Premultiplied BGR already composites over black for opaque JPEG.
+            if (jpeg) {
+                memcpy(row + i, src, 3);
+                continue;
+            }
+            // PNG requires straight alpha.
             unsigned alpha = src[3];
             for (unsigned c = 0; c < 3; ++c) {
                 unsigned v = alpha ? (src[c] * 255u + alpha / 2) / alpha : 0;

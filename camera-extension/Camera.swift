@@ -14,17 +14,180 @@ import os
 let log = Logger(subsystem: "dev.isocast.isocastd.camera", category: "producer")
 
 // CMIO supplies signingID and pid (this SDK exposes no client audit token).
-// On macOS 26.7 CMIO reports signingID "unknown" for the engine's producer,
-// and the extension's sandbox denies code lookups of other processes by pid
-// (SecCodeCopyGuestWithAttributes: EPERM). So: a reported id other than the
-// engine's refuses; the live code's Apple anchor, identifier and team are
-// checked whenever macOS allows the lookup, and a failed check refuses. The
-// client id pins the reservation. Decisions are logged:
+// On macOS 26/27 CMIO reports signingID "unknown" for the engine's producer,
+// and cmioextension.sb denies reading /Applications, which makes Security's
+// SecCodeCopyGuestWithAttributes and SecStaticCodeCreateWithPath fail with
+// errSecErrnoBase + EPERM (100001). When live Security lookup is denied, fall
+// back to querying the kernel's AMFI/CoreTrust code-signing state via csops(2)
+// (allowed cross-UID under stock cmioextension.sb, zero disk reads, zero extra
+// entitlements), requiring a dynamically valid, non-ad-hoc, non-debugged Apple
+// Developer ID or Apple Development signature for team 9G68SMNHEU and
+// identifier dev.isocast.isocastd, pinned to the same process instance
+// (uniqueid + idversion) across all syscalls. Decisions are logged:
 // `log stream --predicate 'subsystem == "dev.isocast.isocastd.camera"'`.
+let producerIdentifier = "dev.isocast.isocastd"
+let producerTeamID = "9G68SMNHEU"
 let producerRule = #"anchor apple generic and identifier "dev.isocast.isocastd" and certificate leaf[subject.OU] = "9G68SMNHEU""#
 
+@_silgen_name("csops")
+private func darwin_csops(_ pid: pid_t, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: size_t) -> Int32
+
+private let csOpsStatus: UInt32 = 0              // CS_OPS_STATUS
+private let csOpsIdentity: UInt32 = 11           // CS_OPS_IDENTITY
+private let csOpsTeamID: UInt32 = 14             // CS_OPS_TEAMID
+private let csOpsValidationCategory: UInt32 = 17 // CS_OPS_VALIDATION_CATEGORY
+
+private let csValid: UInt32 = 0x0000_0001        // CS_VALID
+private let csAdhoc: UInt32 = 0x0000_0002        // CS_ADHOC
+private let csLinkerSigned: UInt32 = 0x0002_0000 // CS_LINKER_SIGNED
+private let csDebugged: UInt32 = 0x1000_0000     // CS_DEBUGGED
+private let csSigned: UInt32 = 0x2000_0000       // CS_SIGNED
+
+private let csValidationCategoryDevelopment: UInt32 = 3 // CS_VALIDATION_CATEGORY_DEVELOPMENT
+private let csValidationCategoryDeveloperID: UInt32 = 6 // CS_VALIDATION_CATEGORY_DEVELOPER_ID
+
+private let procPidUniqIdentifierInfo: Int32 = 17       // PROC_PIDUNIQIDENTIFIERINFO
+
+private struct ProcUniqIdentifierInfo {
+    var uuid: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+               UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var uniqueid: UInt64 = 0
+    var puniqueid: UInt64 = 0
+    var idversion: Int32 = 0
+    var origPpidversion: Int32 = 0
+    var reserve2: UInt64 = 0
+    var reserve3: UInt64 = 0
+}
+
+private struct ProcessInstance: Equatable {
+    let uniqueid: UInt64
+    let idversion: Int32
+}
+
+private func processInstance(pid: pid_t) -> (value: ProcessInstance?, err: Int32) {
+    var info = ProcUniqIdentifierInfo()
+    let expected = Int32(MemoryLayout<ProcUniqIdentifierInfo>.size)
+    precondition(expected == 56)
+    errno = 0
+    let copied = withUnsafeMutableBytes(of: &info) { raw in
+        proc_pidinfo(pid, procPidUniqIdentifierInfo, 0, raw.baseAddress, expected)
+    }
+    guard copied == expected else { return (nil, errno) }
+    return (ProcessInstance(uniqueid: info.uniqueid, idversion: info.idversion), 0)
+}
+
+private func csopsUInt32(_ pid: pid_t, op: UInt32) -> (value: UInt32?, err: Int32) {
+    var value: UInt32 = 0
+    errno = 0
+    let rc = withUnsafeMutableBytes(of: &value) { raw in
+        darwin_csops(pid, op, raw.baseAddress, raw.count)
+    }
+    guard rc == 0 else { return (nil, errno) }
+    return (value, 0)
+}
+
+private func csopsString(_ pid: pid_t, op: UInt32, capacity: Int = 256) -> (value: String?, err: Int32) {
+    precondition(capacity >= 8)
+    var buffer = [UInt8](repeating: 0, count: capacity)
+    errno = 0
+    let rc = buffer.withUnsafeMutableBytes { raw in
+        darwin_csops(pid, op, raw.baseAddress, raw.count)
+    }
+    guard rc == 0 else { return (nil, errno) }
+    let totalLength = Int(
+        (UInt32(buffer[4]) << 24) |
+        (UInt32(buffer[5]) << 16) |
+        (UInt32(buffer[6]) << 8) |
+        UInt32(buffer[7])
+    )
+    guard totalLength > 8, totalLength <= buffer.count, buffer[totalLength - 1] == 0 else {
+        return (nil, EINVAL)
+    }
+    let payload = buffer[8 ..< (totalLength - 1)]
+    guard !payload.contains(0), let value = String(bytes: payload, encoding: .utf8) else {
+        return (nil, EINVAL)
+    }
+    return (value, 0)
+}
+
+func kernelProducerStatusAllowed(_ status: UInt32) -> Bool {
+    let required = csValid | csSigned
+    let forbidden = csAdhoc | csLinkerSigned | csDebugged
+    return (status & required) == required && (status & forbidden) == 0
+}
+
+func kernelProducerCodeAllowed(
+    pid: pid_t,
+    expectedIdentifier: String = producerIdentifier,
+    expectedTeamID: String = producerTeamID,
+    liveError: OSStatus
+) -> Bool {
+    guard pid > 0 else {
+        log.error("refused producer with invalid pid \(pid, privacy: .public)")
+        return false
+    }
+    let before = processInstance(pid: pid)
+    guard let beforeInstance = before.value else {
+        log.error("refused producer pid \(pid, privacy: .public): process identity lookup failed (errno \(before.err, privacy: .public); live: \(liveError, privacy: .public))")
+        return false
+    }
+    let statusResult = csopsUInt32(pid, op: csOpsStatus)
+    guard let status = statusResult.value else {
+        log.error("refused producer pid \(pid, privacy: .public): kernel code-signing status lookup failed (errno \(statusResult.err, privacy: .public); live: \(liveError, privacy: .public))")
+        return false
+    }
+    guard kernelProducerStatusAllowed(status) else {
+        log.error("refused producer pid \(pid, privacy: .public): disallowed code-signing status 0x\(String(status, radix: 16), privacy: .public)")
+        return false
+    }
+    let categoryResult = csopsUInt32(pid, op: csOpsValidationCategory)
+    guard let category = categoryResult.value else {
+        log.error("refused producer pid \(pid, privacy: .public): kernel validation category lookup failed (errno \(categoryResult.err, privacy: .public); live: \(liveError, privacy: .public))")
+        return false
+    }
+    guard category == csValidationCategoryDeveloperID || category == csValidationCategoryDevelopment else {
+        log.error("refused producer pid \(pid, privacy: .public): untrusted validation category \(category, privacy: .public) (live: \(liveError, privacy: .public))")
+        return false
+    }
+    let teamResult = csopsString(pid, op: csOpsTeamID, capacity: 128)
+    guard let teamID = teamResult.value else {
+        log.error("refused producer pid \(pid, privacy: .public): kernel team id lookup failed (errno \(teamResult.err, privacy: .public); live: \(liveError, privacy: .public))")
+        return false
+    }
+    guard teamID == expectedTeamID else {
+        log.error("refused producer pid \(pid, privacy: .public): unexpected team id \(teamID, privacy: .public)")
+        return false
+    }
+    let identityResult = csopsString(pid, op: csOpsIdentity, capacity: 256)
+    guard let identity = identityResult.value else {
+        log.error("refused producer pid \(pid, privacy: .public): kernel signing id lookup failed (errno \(identityResult.err, privacy: .public); live: \(liveError, privacy: .public))")
+        return false
+    }
+    guard identity == expectedIdentifier else {
+        log.error("refused producer pid \(pid, privacy: .public): unexpected kernel signing id \(identity, privacy: .public)")
+        return false
+    }
+    let recheckStatus = csopsUInt32(pid, op: csOpsStatus)
+    guard let finalStatus = recheckStatus.value, kernelProducerStatusAllowed(finalStatus) else {
+        log.error("refused producer pid \(pid, privacy: .public): code-signing status changed during check (errno \(recheckStatus.err, privacy: .public))")
+        return false
+    }
+    let after = processInstance(pid: pid)
+    guard let afterInstance = after.value, afterInstance == beforeInstance else {
+        log.error("refused producer pid \(pid, privacy: .public): process changed during code-signing check (errno \(after.err, privacy: .public))")
+        return false
+    }
+    log.notice("producer pid \(pid, privacy: .public) verified via kernel csops (category \(category, privacy: .public), status 0x\(String(finalStatus, radix: 16), privacy: .public); live: \(liveError, privacy: .public))")
+    return true
+}
+
 func producerCodeAllowed(signingID: String?, pid: pid_t) -> Bool {
-    guard signingID == nil || signingID == "unknown" || signingID == "dev.isocast.isocastd" else {
+    guard pid > 0 else {
+        log.error("refused producer with invalid pid \(pid, privacy: .public)")
+        return false
+    }
+    guard signingID == nil || signingID == "unknown" || signingID == producerIdentifier else {
         log.error("refused producer pid \(pid, privacy: .public): signing id \(signingID ?? "none", privacy: .public)")
         return false
     }
@@ -39,50 +202,7 @@ func producerCodeAllowed(signingID: String?, pid: pid_t) -> Bool {
         log.notice("producer pid \(pid, privacy: .public) live signature check \(valid, privacy: .public)")
         return valid == errSecSuccess
     }
-    // Fallback (the sandbox allows proc_pidpath): an engine installed at
-    // one of its exact paths, with its signature on disk strictly verified.
-    var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else {
-        log.error("refused producer pid \(pid, privacy: .public): code lookup denied (\(copied, privacy: .public)) and no path")
-        return false
-    }
-    let path = String(cString: buffer)
-    guard producerPathAllowed(path) else {
-        log.error("refused producer pid \(pid, privacy: .public): \(path, privacy: .public) is not an installed Isocast engine")
-        return false
-    }
-    var file: SecStaticCode?
-    let created = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, SecCSFlags(rawValue: 0), &file)
-    guard created == errSecSuccess, let file else {
-        log.error("refused producer pid \(pid, privacy: .public) at \(path, privacy: .public): static code lookup failed (\(created, privacy: .public); live: \(copied, privacy: .public))")
-        return false
-    }
-    let valid = SecStaticCodeCheckValidity(file, SecCSFlags(rawValue: kSecCSStrictValidate), requirement)
-    log.notice("producer pid \(pid, privacy: .public) at \(path, privacy: .public): signature on disk \(valid, privacy: .public)")
-    return valid == errSecSuccess
-}
-
-// Where an Isocast engine runs when installed (#69): the release app's
-// helper, /Applications/<app>.app/Contents/Helpers/Isocast Engine.app/
-// Contents/MacOS/Isocast Engine (#83; isocastd in older releases, still accepted
-// so an older engine works until this build replaces its extension) (any
-// name for the app, directly in /Applications), or the development host
-// scripts/vcam-install.sh copies.
-let releaseEngineSuffixes = [
-    ".app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine",
-    ".app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/isocastd",
-]
-let devHostEngine = "/Applications/Isocast Camera Host.app/Contents/MacOS/isocastd"
-
-func producerPathAllowed(_ path: String) -> Bool {
-    if path == devHostEngine { return true }
-    let prefix = "/Applications/"
-    guard path.hasPrefix(prefix) else { return false }
-    return releaseEngineSuffixes.contains { suffix in
-        guard path.hasSuffix(suffix) else { return false }
-        let name = path.dropFirst(prefix.count).dropLast(suffix.count)
-        return !name.isEmpty && !name.contains("/")
-    }
+    return kernelProducerCodeAllowed(pid: pid, liveError: copied)
 }
 
 let cameraQueue = DispatchQueue(label: "dev.isocast.camera", qos: .userInteractive,

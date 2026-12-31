@@ -1,42 +1,191 @@
 namespace isocastd_core
 
-priv struct Clip { chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None }
+priv struct Clip { image: bool = false, path: str = "", offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None }
 
-priv fn media_inputs(setup: isocast.proto.Setup) -> Vec<std.json.Value> {
-    let media: Vec<std.json.Value> = []
-    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
-        if isocast.proto.text(row, "kind", "") != "media" { continue }
-        media.push(isocast.proto.array([isocast.proto.get(row, "id"), isocast.proto.get(row, "files"),
+priv fn clip_key(row: std.json.Value) -> std.json.Value {
+    let id = isocast.proto.get(row, "id")
+    match isocast.proto.text(row, "kind", "") {
+        "image" => isocast.proto.array([id, isocast.proto.get(row, "path")]),
+        "media" => isocast.proto.array([id, isocast.proto.get(row, "files"),
             isocast.proto.value(isocast.proto.get(row, "speed").as_f64() ?? 1.0),
             isocast.proto.value(isocast.proto.flag(row, "loop", false)),
-            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", false))]))
+            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", false))]),
+        _ => .Null,
     }
-    media
 }
 
-priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Host } fails { Fault } {
+// Look through every scene, including Cover, nested items, vertical and
+// named canvas layouts. A mask can be the only use of a source.
+priv fn picture_refs(v: std.json.Value, depth: u64, mut ids: std.BTreeSet<str>) {
+    if depth > 64 { return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() { picture_refs(rows.get(i), depth+1, mut ids) }
+    } else if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let child = values.get(i)
+            if child.is_object() || child.is_array() { picture_refs(child, depth+1, mut ids) }
+            else if keys.get(i) == "source" || keys.get(i) == "mask_source" {
+                if child.as_str() is .Some(id) { let _ = ids.insert(id.clone()) }
+            }
+        }
+    }
+}
+
+priv fn picture_inputs(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    if !(setup.sources.any { src => src.kind == "image" }) { return ids }
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        picture_refs(isocast.proto.get(setup.raw, key), 0, mut ids)
+    }
+    for src in setup.sources {
+        picture_refs(src.filters, 0, mut ids)
+        if src.iso { let _ = ids.insert(src.id.clone()) }
+    }
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) { let _ = ids.insert(id.clone()) }
+    }
+    ids
+}
+
+priv fn media_inputs(setup: isocast.proto.Setup) -> Vec<std.json.Value> {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    [clip_key(row) for row in rows if isocast.proto.text(row, "kind", "") == "media"]
+}
+
+priv fn image_inputs(setup: isocast.proto.Setup) -> Vec<(str, str)> {
+    let used = picture_inputs(setup)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    [(isocast.proto.text(row, "id", ""), isocast.proto.text(row, "path", "")) for row in rows
+        if isocast.proto.text(row, "kind", "") == "image" && used.contains(isocast.proto.text(row, "id", ""))]
+}
+
+// Restricted installs already require approved absolute paths. Expand local
+// setup paths lexically before selection and the native no-follow open.
+priv fn image_path(raw: str, cfg: Settings) -> str {
+    let lower = raw.ascii_lower_str()
+    if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") { return "" }
+    let win = cfg.os == "windows"
+    let path = if raw.starts_with("~/") || (win && raw.starts_with("~\\")) { "${cfg.home}/${raw[2..]}" }
+        else if std.path.is_abs_in(std.path.host_flavor(), raw) { raw.clone() }
+        else if !cfg.setup_dir.is_empty() { "${cfg.setup_dir}/$raw" }
+        else { return "" }
+    let _ = isocast.library.validate_local_path(path, win) ?? return ""
+    path
+}
+
+// Chat has no native reader. Move only chat when its index is needed;
+// movie indices also address mixer voices and must stay fixed.
+priv fn free_clip(clips: Vec<Clip>) -> u64 {
+    if clips.len() < 8 { return clips.len() }
+    if clips.len() == 8 && (clips.find_index { c => c.chat }) is .Some(i) { return i }
+    if (clips.find_index { c => c.image && c.id.is_empty() }) is .Some(i) { return i }
+    clips.find_index { c => c.image && c.offline } ?? 8
+}
+
+priv fn put_clip(mut clips: Vec<Clip>, i: u64, move clip: Clip) {
+    if i == clips.len() { clips.push(move clip); return }
+    if clips[i].chat { let chat = clips[i].clone(); clips.push(chat) }
+    clips[i] = move clip
+}
+
+// On a ducking edit the native open replaces just its own slot. Match by
+// id: a failed, unused media source might never have acquired a slot.
+priv fn open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, update: bool) needs { Host } fails { Fault } {
     let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
     let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
     let iso = isocast.control.iso_inputs(setup)
-    let keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
-    let clips: Vec<Clip> = []
-    for s in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let keys = sidechains(rows)
+    for s in rows {
         if isocast.proto.text(s, "kind", "") != "media" { continue }
         let id = isocast.proto.text(s, "id", "")
+        let sound = audio.contains(id) || iso.contains(id) || keys.contains(id) ||
+            isocast.proto.text(isocast.proto.get(s, "audio"), "monitor", "off") != "off"
+        let i = clips.find_index { c => c.id == id } ?? clips.len()
+        if update && (if i < clips.len() { clips[i].audio == sound } else { !sound }) { continue }
+        if update && i == clips.len() { i = free_clip(clips) }
+        if i >= 8 { fail fault("sources.$id: up to eight local clips and images") }
         let files = isocast.proto.strings(isocast.proto.get(s, "files"))
+        if files.len() != 1 { fail fault("sources.$id.files: expected one local clip") }
         let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
-        let sound = audio.contains(id) || iso.contains(id) || keys.contains(id) || isocast.proto.text(isocast.proto.get(s, "audio"), "monitor", "off") != "off"
-        if files.len() != 1 || clips.len() >= 8 {
-            fail fault("sources.$id: expected one clip, up to eight sources with local media")
-        }
         let sound_only = files[0].ascii_lower_str().ends_with(".wav")
-        if !Host.clip_open(clips.len().to_u32(), files[0], speed, isocast.proto.flag(s, "loop", false), sound || sound_only) {
-            // A missing mask-only input must never reveal the fill.
-            if !sound && !(setup.scenes.any { sc => sc.items.any { row => row.source == id } }) { continue }
-            fail fault("sources.$id: cannot open local media or selected audio")
+        let looping = isocast.proto.flag(s, "loop", false)
+        let opened = Host.clip_open(i.to_u32(), files[0], speed, looping, sound || sound_only)
+        if !opened {
+            if sound || (setup.scenes.any { sc => sc.items.any { row => row.source == id } }) {
+                fail fault("sources.$id: cannot open local media or selected audio")
+            }
+            if i == clips.len() { continue }
         }
-        clips.push(Clip { id, restart: isocast.proto.flag(s, "restart_on_activate", false), audio: sound, sound_only })
+        if i < clips.len() && clips[i].id == id {
+            // A failed optional reopen has already closed the old reader.
+            // Leave its slot in place without publishing stale pixels.
+            clips[i].offline = !opened
+            clips[i].frame = .None
+            clips[i].audio = sound
+        } else {
+            put_clip(mut clips, i, Clip { id, restart: isocast.proto.flag(s, "restart_on_activate", false), audio: sound, sound_only })
+        }
     }
+}
+
+// Keep the last states actually sent. Another edit can arrive before a
+// large collection's notices have drained through the bounded queue.
+priv struct ImageNotices {
+    sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+}
+
+priv fn report_images(b: Bridge, mut pending: ImageNotices) needs { reactor.Reactor } {
+    while !pending.changes.is_empty() && b.notes.len() < 64 {
+        let (id, state) = pending.changes.pop_first() ?? return
+        input_notice(b, id, state)
+        if state == 0 { let _ = pending.sent.remove(id) }
+        else { pending.sent.insert(id, state) }
+    }
+}
+
+priv fn sync_images(mut clips: Vec<Clip>, setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices) needs { Host } {
+    let wanted = [(row.0.clone(), image_path(row.1, cfg)) for row in image_inputs(setup)]
+    // Reserve returning images before another source can take their slots.
+    for c in mut clips {
+        if !c.image { continue }
+        c.offline = !(wanted.any { row => row.0 == c.id && !row.1.is_empty() })
+        if c.offline { c.frame = .None }
+    }
+    pending.changes.clear()
+    for (id, path) in wanted {
+        if path.is_empty() { pending.changes.insert(id.clone(), IMAGE_UNAVAILABLE); continue }
+        let own = clips.find_index { c => c.image && c.id == id }
+        if own is .Some(i) && clips[i].path == path { continue }
+        let i = own ?? free_clip(clips)
+        if i >= 8 { pending.changes.insert(id.clone(), IMAGE_LIMIT); continue }
+        if !Host.clip_open(i.to_u32(), path, 1.0, true, false) {
+            // A failed replacement may have closed the parked native reader.
+            if i < clips.len() && clips[i].image {
+                clips[i].offline = true
+                clips[i].id = ""
+                clips[i].path = ""
+                clips[i].frame = .None
+            }
+            pending.changes.insert(id.clone(), IMAGE_UNAVAILABLE)
+            continue
+        }
+        put_clip(mut clips, i, Clip { image: true, id: id.clone(), path: path.clone(), restart: false, audio: false, sound_only: false })
+    }
+    for (id, state) in pending.sent.entries_cloned() {
+        if !pending.changes.contains(id) { pending.changes.insert(id.clone(), 0u32) }
+        else if pending.changes.get_cloned(id) == .Some(state) { let _ = pending.changes.remove(id) }
+    }
+}
+
+priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices)
+    -> Vec<Clip> needs { Host } fails { Fault } {
+    let clips: Vec<Clip> = []
+    // Reserve media slots first, regardless of source order.
+    open_media(mut clips, setup, false)?
+    sync_images(mut clips, setup, cfg, mut pending)
     for src in setup.sources {
         if src.kind == "chat" { clips.push(Clip { chat: true, id: src.id.clone(), audio: false, sound_only: false, restart: false }); break }
     }
@@ -46,13 +195,15 @@ priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Host } fails
 priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64, setup: isocast.proto.Setup, scene: u64)
     needs { Host } fails { Fault } {
     for i in 0..clips.len() {
-        if clips[i].sound_only { continue }
+        if clips[i].offline || clips[i].sound_only { continue }
         if clips[i].restart {
             let id = clips[i].id
             let visible = scene < setup.scenes.len() && (setup.scenes[scene].items.any { row => row.visible && row.source == id })
             if visible && !clips[i].active { clips[i].start = slot }
             clips[i].active = visible
         }
+        // Stills bind the cached surface to a fresh generation. Cover and
+        // transition aliases need that generation even for unchanged pixels.
         let token = frame.Token.new(19000, i.to_u16(), (slot%4294967295+1).to_u32())
         let width = 0u32
         let height = 0u32
@@ -84,7 +235,7 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
         "test_pattern" => compositor.Layer.test_pattern(id, index, 42, rect, z),
         "ramp10" => compositor.Layer.ramp10(id, rect, z),
         "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
-        "chat" | "media" => {
+        "chat" | "media" | "image" => {
             let .Some(i) = (clips.find_index { v => v.id == src.id }) else { return }
             let .Some(surface) = clips[i].frame else { return }
             compositor.Layer.surface(id, surface, rect, z)
@@ -702,6 +853,45 @@ test "covered composition is black for unchecked live or missing mask dependenci
     assert compose(isocast.proto.from_setup(file)?, d, 0, view, [], []).layers.is_empty()
     let solid = isocast.proto.setup_patch(raw, isocast.proto.parse_json(r#"{"sources":[{"id":"fill","filters":[]}]}"#)?)
     assert compose(isocast.proto.from_setup(solid)?, d, 0, view, [], []).layers.len() == 2
+}
+
+test "only referenced images take slots, including off-air layouts and masks" {
+    let s = isocast.proto.parse_setup(r#"{"sources":[{"id":"unused","kind":"image","path":"unused.png"},
+        {"id":"v","kind":"image","path":"v.png"},{"id":"m","kind":"image","path":"m.png"},
+        {"id":"alt","kind":"image","path":"a.png"},{"id":"fill","kind":"color",
+         "filters":[{"kind":"source_mask","mask_source":"m"}]}],
+        "scenes":[{"id":"air","items":[{"source":"fill"}]},{"id":"other",
+         "vertical":{"items":[{"source":"v"}]},"canvases":{"square":{"items":[{"source":"alt"}]}}}]}"#)?
+    let used = picture_inputs(s)
+    assert used.contains("v") && used.contains("m") && used.contains("alt") && !used.contains("unused")
+    assert media_inputs(s).is_empty() && image_inputs(s).len() == 3
+    let edit = isocast.proto.parse_json(r#"{"scenes":[{"id":"air","items":[{"source":"unused"}]}]}"#)?
+    let next = isocast.proto.from_setup(isocast.proto.setup_patch(s.raw, edit))?
+    assert media_inputs(s) == media_inputs(next) && image_inputs(next).len() == 4
+}
+
+test "image identity includes the path and Cover only takes current card pixels" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"live","kind":"image","path":"a.png"},{"id":"card","kind":"image","path":"b.jpg"}],
+        "scenes":[{"id":"air","items":[{"source":"live"}]},{"id":"safe","items":[{"source":"card"}]}],
+        "cover":{"scene":"safe"}}"#)?
+    let change = isocast.proto.parse_json(r#"{"sources":[{"id":"card","path":"c.png"}]}"#)?
+    let next = isocast.proto.from_setup(isocast.proto.setup_patch(setup.raw, change))?
+    assert media_inputs(setup) == media_inputs(next) && image_inputs(setup) != image_inputs(next)
+    assert cover_media_sig(setup) != cover_media_sig(next)
+    let edit = isocast.proto.parse_json(r#"{"sources":[{"id":"card","filters":[{"kind":"chroma_key"}]}]}"#)?
+    assert image_inputs(setup) == image_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(setup.raw, edit))?)
+    let view = View { width: 320, height: 180 }
+    let d = Demand { covered: true, epoch: 3 }
+    let frame_desc = frame.SurfaceDesc { width: 32, height: 24, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(19000, 0, 1), pts: 0, duration: 1, epoch: 3,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+    let clip = Clip { id: "live", audio: false, restart: false, sound_only: false, frame: .Some(frame_desc) }
+    assert compose(setup, d, 0, view, [], [clip.clone()]).layers.is_empty()
+    clip.id = "card"
+    assert compose(setup, d, 0, view, [], [clip.clone()]).layers.len() == 1
+    d.epoch = 4
+    assert compose(setup, d, 0, view, [], [clip]).layers.is_empty()
 }
 
 test "clip playback identity ignores label and mixer changes" {

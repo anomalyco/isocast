@@ -33,10 +33,10 @@ isocast stream stop
 isocast stream key clear
 ```
 
-In MCP, use `call` with `stream_start`, `stream_stop`, `stream_key_set`,
-`stream_key_clear`, and `status` (or `overview`) for stream health; under
-`--tools all`, the tools are `start_stream`, `stop_stream`, `set_stream_key`,
-`clear_stream_key` and `get_status`. Watchers get
+Only a person on the engine computer can store or clear keys and configure
+destinations. In MCP, use `call` with `stream_start`, `stream_stop` and
+`status` (or `overview`) for stream health. Under `--tools all`, use
+`start_stream`, `stop_stream` and `get_status`. Watchers get
 a `stream` event at every state change (connecting, live, reconnecting,
 failed, offline), bitrate-warning changes, and warnings when the stream
 drops frames or audio chunks. `audio_dropouts` counts mix chunks lost at
@@ -171,13 +171,12 @@ isocast stream status [--json]                   # every destination
 Each destination's key is its own credential-store item under the build's
 service (see above): the main one keeps the account it always had (`twitch`, or
 a custom server), an added one's is that account with its id (`twitch [alt]`),
-so two channels on one service keep two keys. In MCP, use `call` with
-`stream_destination_add`, `stream_destination_set` and
-`stream_destination_remove`, `only` on `stream_start` and `stream_stop`, and
-`destination` on `stream_key_set` and `stream_key_clear` (under `--tools all`,
-the three destination names are direct tools, alongside `start_stream`,
-`stop_stream`, `set_stream_key` and `clear_stream_key`). `stream_start` and
-`stream_stop`
+so two channels on one service keep two keys. In MCP, use `only` on
+`stream_start` and `stream_stop` to select configured destinations.
+`stream_destination_set` can change the main stream's enabled flag and
+encoder settings. Only a local person can change its service or server,
+additional destinations or another canvas's stream.
+`stream_start` and `stream_stop`
 return the first destination's status (the main one's if it took part)
 with every destination's in `destinations`; `status.stream` stays the
 main destination's and `status.streams` lists them all; `stream` events
@@ -239,13 +238,14 @@ remove`, and every stream command takes `--canvas ID`; in MCP, use `call` with
 (direct tools under `--tools all`); Settings › Video › Extra Canvases and
 Stream › Canvas do the same.
 Keys are each canvas's own (`canvas:<id>:<destination>:<account>`).
+Only a local person can remove a canvas with a stream.
 obs-websocket's `GetCanvasList` lists every canvas. Aitum Vertical
 Canvas's vendor requests (`aitum-vertical-canvas`) answer in the plugin's
 shapes: `width`/`height` pick the first canvas of that size (none
 matching is `success: false`); `version`, `current_scene`, `get_scenes`,
 `status`, `start|stop|toggle_streaming`, `start|stop|save_backtrack`
-(that canvas's replay buffer), `update_stream_key` and
-`update_stream_server` (by destination `index`) work; `switch_scene`
+(that canvas's replay buffer) work. The engine refuses `update_stream_key`
+and `update_stream_server` from obs-websocket. `switch_scene`
 switches every canvas that picks its own scenes (one following the main
 scene keeps following it). A canvas isn't recorded, paused or given
 chapters on its own (the main recording takes every recorded canvas), so

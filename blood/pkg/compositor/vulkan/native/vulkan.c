@@ -18,6 +18,7 @@
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
 enum { ENGINES = 16, DEPTH = 16, LAYERS = 256, OUTPUTS = 32, CACHE_LIMIT = 64 << 20 };
+enum { STILLS = 8, STILL_LIMIT = 512 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 /* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
 typedef struct {
@@ -142,9 +143,26 @@ typedef struct {
     unsigned users;
 } Export;
 
+/* A nonzero width denotes a sealed, tightly packed BGRA input at offset zero. */
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    uint32_t width, height;
+} StillKey;
+
+typedef struct {
+    StillKey key;
+    Buffer buffer;
+    int fd;
+    unsigned users;
+    uint64_t last_use;
+} Still;
+
 typedef struct {
     const BloodDmaSurface *lease;
     Export *owned;
+    StillKey key;
+    Still *cached;
     Buffer planes[2], staging[2];
     bool output, software;
 } Surface;
@@ -182,6 +200,8 @@ typedef struct {
     Stats stats;
     Export exports[OUTPUTS];
     unsigned next_export;
+    Still stills[STILLS];
+    uint64_t still_clock;
     Frame frames[DEPTH];
 } Engine;
 
@@ -715,7 +735,9 @@ static int transfer_rows(Surface *s) {
     for (unsigned j = 0; j < im->count; ++j) {
         BloodDmaPlane p = im->planes[j];
         uint8_t *data = transfer_buffer(s, j)->host;
-        for (uint32_t y = 0; y < (im->height >> j); ++y) {
+        uint32_t rows = im->height >> j;
+        if (s->key.width) { row *= rows; rows = 1; }
+        for (uint32_t y = 0; y < rows; ++y) {
             size_t off = p.offset + (size_t)y * p.stride;
             if (v->mapping) {
                 if (s->output) memcpy((uint8_t *)v->mapping + off, data + off, row);
@@ -734,6 +756,46 @@ static int transfer_rows(Surface *s) {
     return 0;
 }
 
+static int plane_seals(const BloodDmaSurface *v, unsigned i) {
+    BloodDmaPlane p = v->image.planes[i];
+    return !v->mapping && !p.opaque_size && p.fd >= 0 ? fcntl(p.fd, F_GET_SEALS) : -1;
+}
+
+static bool same_still(StillKey a, StillKey b) {
+    return a.width && a.width == b.width && a.height == b.height && a.dev == b.dev && a.ino == b.ino;
+}
+
+static void drop_still(Engine *e, Still *c) {
+    if (!c->key.width) return;
+    buffer_drop(e, &c->buffer);
+    close(c->fd);
+    *c = (Still){0};
+}
+
+/* Publish only after queue submission. The frame keeps its own staging
+ * buffer until its fence retires. Pin the inode even between leases. */
+static void remember_still(Engine *e, Surface *s) {
+    if (s->planes[0].size > STILL_LIMIT) return;
+    Still *slot = NULL;
+    for (;;) {
+        Still *oldest = NULL;
+        VkDeviceSize bytes = s->planes[0].size;
+        for (unsigned i = 0; i < STILLS; ++i) {
+            Still *c = &e->stills[i];
+            bytes += c->buffer.size;
+            if (!c->key.width) slot = c;
+            else if (!c->users && (!oldest || c->last_use < oldest->last_use)) oldest = c;
+        }
+        if (slot && bytes <= STILL_LIMIT) break;
+        if (!oldest) return;
+        drop_still(e, oldest);
+    }
+    int fd = fcntl(s->lease->image.planes[0].fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return;
+    *slot = (Still){ .key = s->key, .buffer = s->planes[0], .fd = fd, .users = 1 };
+    s->cached = slot;
+}
+
 static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, uint32_t format,
                    bool output, Surface **out) {
     if (!valid_surface(e, w, h, format)) return FORMAT;
@@ -745,8 +807,18 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         blood_dmabuf_release(v);
         return FORMAT;
     }
+    int seals = plane_seals(v, 0);
+    const int required = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
+    BloodDmaPlane first = im->planes[0];
+    StillKey key = {0};
+    struct stat st;
+    if (!output && im->count == 1 && im->fourcc == BLOOD_DRM_AR24 && seals >= 0 && (seals & required) == required &&
+        !first.modifier && !first.offset && first.stride == 4 * w && v->sizes[0] == (uint64_t)first.stride * h &&
+        !fstat(first.fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == v->sizes[0])
+        key = (StillKey){ st.st_dev, st.st_ino, w, h };
+    /* Different tokens in one frame can share the same pending upload. */
     for (unsigned i = 0; i < f->count; ++i) {
-        if (f->surfaces[i].lease != v) continue;
+        if (f->surfaces[i].lease != v && !same_still(key, f->surfaces[i].key)) continue;
         blood_dmabuf_release(v);
         if (output || f->surfaces[i].output) return INVALID;
         *out = &f->surfaces[i];
@@ -764,6 +836,19 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         *out = s;
         return 0;
     }
+    s->key = key;
+    if (key.width) {
+        for (unsigned i = 0; i < STILLS; ++i) {
+            Still *c = &e->stills[i];
+            if (!same_still(key, c->key)) continue;
+            ++c->users;
+            s->cached = c;
+            s->planes[0] = c->buffer;
+            s->software = true;
+            *out = s;
+            return 0;
+        }
+    }
     for (unsigned i = 0; i < im->count; ++i) {
         const BloodDmaPlane p = im->planes[i];
         /* Only linear, explicit-pitch buffers have a byte-addressable layout. */
@@ -772,7 +857,7 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
             if (v->sizes[i] != v->sizes[0] || p.opaque_size != im->planes[0].opaque_size) return FORMAT;
             continue;
         }
-        bool memfd = v->mapping || (!p.opaque_size && fcntl(p.fd, F_GET_SEALS) >= 0);
+        bool memfd = v->mapping || (i ? plane_seals(v, i) : seals) >= 0;
         if (i && memfd != s->software) return FORMAT;
         s->software = memfd;
         int rc;
@@ -797,7 +882,10 @@ static int release_surfaces(Engine *e, Frame *f, bool publish) {
         Surface *s = &f->surfaces[i];
         if (publish && s->output && s->software && transfer_rows(s)) rc = FAULT;
         if (s->owned) --s->owned->users;
-        else for (unsigned j = 0; j < 2; ++j) {
+        else if (s->cached) {
+            --s->cached->users;
+            if (s->staging[0].buffer) buffer_drop(e, &s->staging[0]);
+        } else for (unsigned j = 0; j < 2; ++j) {
             buffer_drop(e, &s->planes[j]);
             buffer_drop(e, &s->staging[j]);
         }
@@ -1106,8 +1194,11 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
         return unlock(id, rc);
     }
     for (unsigned i = 0; i < f->count; ++i) {
-        if (f->surfaces[i].software) ++e->stats.staged;
+        Surface *s = &f->surfaces[i];
+        if (s->software) ++e->stats.staged;
         else ++e->stats.external;
+        if (s->key.width && !s->cached) remember_still(e, s);
+        if (s->cached) s->cached->last_use = ++e->still_clock;
     }
     *fence = ++e->stats.submitted;
     *gpu_ns = e->stats.gpu_ns;
@@ -1149,6 +1240,7 @@ static void destroy(Engine *e) {
             drop_canvas(e, f);
         }
         for (unsigned i = 0; i < OUTPUTS; ++i) drop_export(e, &e->exports[i]);
+        for (unsigned i = 0; i < STILLS; ++i) drop_still(e, &e->stills[i]);
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
         vkDestroyPipeline(e->device, e->pack, NULL);

@@ -1,16 +1,19 @@
-/// Public trust metadata belongs to the full CLI's client identity. Only
-/// import an already-paired public peer. A TLS pairing transaction and all
-/// operations on private identity material stay with the full client.
+/// Strict public engine settings and discovery. Private material lives separately.
 namespace isocast_ctl
 
 priv const STORE_LIMIT: u64 = 1024 * 1024
 
-priv fn store_path() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT") is .Some(path) { return path.clone() }
+priv fn default_store(file: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.home_dir() ?? ""
     let support = if std.os.macos() { std.path.join(home, "Library/Application Support/Isocast") }
         else if std.os.windows() { windows_state(home) } else { linux_support(home) }
-    std.path.join_in(std.path.host_flavor(), support, if std.os.windows() { "remote\\isocast.json" } else { "remote/isocast.json" })
+    let flavor = std.path.host_flavor()
+    std.path.join_in(flavor, std.path.join_in(flavor, support, "remote"), file)
+}
+
+priv fn store_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT") is .Some(path) { return path.clone() }
+    default_store("isocast-v2.json")
 }
 
 priv fn read_default(path: str) -> str needs { std.sys.Fs } fails { CommandError } {
@@ -44,7 +47,7 @@ priv fn require_peer(peer: std.json.DocNode) -> std.json.Value fails { CommandEr
     let name = text(v, "name")
     let spki = text(v, "spki")
     let key = std.enc.base64_decode_vec(spki, .Standard) ?? fail failed("invalid base64 identity")
-    if key.is_empty() || std.enc.hex_32(std.crypto.sha256(key)) != text(v, "id") {
+    if key.len() != 44 || std.enc.hex_32(std.crypto.sha256(key)) != text(v, "id") {
         fail failed("paired identity id does not match its pin")
     }
     let address = field(v, "address")
@@ -60,6 +63,7 @@ priv fn require_peer(peer: std.json.DocNode) -> std.json.Value fails { CommandEr
             if label.byte(i) < 32 || label.byte(i) == 127 { fail failed("control byte in engine name or address") }
         }
     }
+    let _ = endpoint_key(v)?
     let fields = std.json.object()
     for k in ["id", "name", "spki", "paired_at", "last_seen", "address"] { fields.push(k, field(v, k)) }
     if !connections.is_null() { fields.push("connections", connections) }
@@ -98,6 +102,22 @@ priv fn load_trust(mut ctx: Ctx, path: str) -> Trust needs { std.sys.Fs, std.sys
                     if key == "port" && (value.as_u64() ?? std.u64.MAX) > 65535 { fail failed("invalid engine port") }
                     if key == "bind" && !value.is_str() { fail failed("bind: expected a string") }
                     if key == "identity" {
+                        if !value.is_object() { fail failed("expected a public client identity") }
+                        let label = text(value, "name")
+                        for i in 0..label.len() {
+                            if label.byte(i) < 32 || label.byte(i) == 127 { fail failed("invalid client identity name") }
+                        }
+                        let keys = f.value.fields()
+                        while keys.next(f.value) is .Some(part) {
+                            match part.key_str() {
+                                "id" | "name" | "spki" => {},
+                                _ => fail failed("unexpected client identity field"),
+                            }
+                        }
+                        let spki = std.enc.base64_decode_vec(text(value, "spki"), .Standard) ?? fail failed("invalid client identity")
+                        if spki.len() != 44 || label.is_empty() || std.enc.hex_32(std.crypto.sha256(spki)) != text(value, "id") {
+                            fail failed("invalid client identity or pin")
+                        }
                         for k in ["name", "id", "spki"] {
                             if !field(value, k).is_str() { fail failed("invalid client identity") }
                         }
@@ -120,17 +140,47 @@ priv fn write_private(path: str, contents: str) needs { std.sys.Fs } fails { Com
     f.commit_durable(.Stable) catch { e => fail failed("$path: ${e.kind.message()}") }
 }
 
-priv fn peer_index(config: Trust, name: str, id_only: bool) -> u64 fails { CommandError } {
-    let found = config.peers.len()
+priv const NO_PEER: str = "no paired engine; use remote pair HOST:PORT --code-stdin"
+
+priv fn find_peer(config: Trust, name: str, id_only: bool) -> Option<u64> fails { CommandError } {
+    // An engine chooses its own name. It must not be able to shadow a pin.
+    let found: Option<u64> = .None
     for i in 0..config.peers.len() {
-        let peer = config.peers[i]
-        if text(peer, "id") == name || (!id_only && text(peer, "name") == name) {
-            if found < config.peers.len() { fail failed("ambiguous paired name; give the engine id") }
-            found = i
+        if text(config.peers[i], "id") == name {
+            if found.is_some() { fail failed("duplicate paired engine id") }
+            found = .Some(i)
         }
     }
-    if found == config.peers.len() { fail failed("no paired engine $name") }
+    if found.is_some() || id_only { return found }
+    let key = endpoint_key(object([("address", js(name))])) ?? ""
+    for i in 0..config.peers.len() {
+        let peer = config.peers[i]
+        if text(peer, "name") == name || (!key.is_empty() && endpoint_key(peer)? == key) {
+            if found.is_some() { fail failed("ambiguous paired name; give the engine id") }
+            found = .Some(i)
+        }
+    }
     found
+}
+
+priv fn peer_index(config: Trust, name: str, id_only: bool) -> u64 fails { CommandError } {
+    find_peer(config, name, id_only)? ?? fail failed(NO_PEER)
+}
+
+// Diagnostics only: never import identities, trust or defaults from the full CLI.
+priv fn legacy_peer(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT").is_some() { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(default_store("isocast.json"), STORE_LIMIT) ?? return false
+    let .Ok(doc) = parse_doc(bytes.view_of()) else { return false }
+    let peers = doc.root().get("peers") ?? return false
+    if !peers.is_array() { return false }
+    let key = endpoint_key(object([("address", js(name))])) ?? ""
+    let rows = peers.elems()
+    while rows.next(peers) is .Some(row) {
+        if j_str(row, "id") == name || j_str(row, "name") == name { return true }
+        if !key.is_empty() && (endpoint_key(object([("address", js(j_str(row, "address")))])) ?? "") == key { return true }
+    }
+    false
 }
 
 priv fn endpoint_key(peer: std.json.Value) -> str fails { CommandError } {
@@ -143,7 +193,7 @@ priv fn endpoint_key(peer: std.json.Value) -> str fails { CommandError } {
         let b = host.byte(i)
         if b <= 32 || b == '/' || b == '@' || b == '?' || b == '#' || b == '\\' { fail failed(msg) }
     }
-    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return "${ip.text()}:47470" }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip, 47470).text() }
     let port = 47470u64
     let name = host.clone()
     if (try std.text.rsplit_once(host, ":")) is .Ok(parts) && !host.ends_with("]") {
@@ -153,10 +203,38 @@ priv fn endpoint_key(peer: std.json.Value) -> str fails { CommandError } {
     }
     if name.starts_with("[") && name.ends_with("]") {
         let ip = std.sys.Ipv6Addr.parse(name[1..(name.len() - 1)]) ?? fail failed(msg)
-        return "${ip.text()}:$port"
+        return "[${ip.text()}]:$port"
     }
     if name.is_empty() || name.contains(":") || name.contains("[") || name.contains("]") { fail failed(msg) }
     "$name:$port"
+}
+
+priv fn save_trust(path: str, mut store: Trust) needs { std.sys.Fs } fails { CommandError } {
+    arg_put(mut store.other, "peers", array(store.peers.view_of()))
+    write_private(path, std.json.encode_pretty(object(store.other.fields.view_of())))?
+}
+
+priv fn select_target(mut ctx: Ctx, name: str) -> Target
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    let path = store_path()
+    let store = load_trust(mut ctx, path)?
+    let .Some(index) = find_peer(store, name, false)? else {
+        if legacy_peer(name) {
+            fail failed("engine paired with the older isocast/1 CLI; use the full isocast CLI or pair with an isocast/2 engine")
+        }
+        fail failed(NO_PEER)
+    }
+    let peer = store.peers[index]
+    let address = endpoint_key(peer)?
+    if address.is_empty() { fail failed("paired engine has no saved address") }
+    let client = text(arg_get(store.other, "identity"), "id")
+    if client.is_empty() { fail failed("missing client identity; use remote pair") }
+    let pin = text(peer, "id")
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$path.$pin.crt", 4096) ?? fail failed("missing paired certificate; use remote pair")
+    let der = std.enc.base64_decode_vec(data.view_of(), .Standard) ?? fail failed("invalid paired certificate")
+    if certificate_pin(der)?.hex() != pin { fail failed("paired engine pin mismatch") }
+    Target { address, der, client }
 }
 
 priv fn edit_engines(mut ctx: Ctx, path: str, op: str, name: str, imported: std.json.Value) -> std.json.Value
@@ -186,8 +264,13 @@ priv fn edit_engines(mut ctx: Ctx, path: str, op: str, name: str, imported: std.
         if read_default(path)? == id { write_private("$path.default", "local")? }
         object([("forgotten", js(id))])
     }
-    arg_put(mut config.other, "peers", array(config.peers.view_of()))
-    write_private(path, std.json.encode_pretty(object(config.other.fields.view_of())))?
+    save_trust(path, mut config)?
+    if op != "engines add" {
+        let forgotten = text(result, "forgotten")
+        std.sys.Fs.remove("$path.$forgotten.crt") catch {
+            e => if !(e.kind is .NotFound) { fail failed("peer forgotten but cannot remove public certificate") },
+        }
+    }
     result
 }
 
@@ -260,9 +343,14 @@ test "paired identities reject mismatched pins and ambiguous names" {
     assert (try require_peer(bad.root())).is_err()
     let a = object([("id", js("one")), ("name", js("deck"))])
     let b = object([("id", js("two")), ("name", js("deck"))])
-    let store = Trust { peers: [a, b] }
+    let store = Trust { peers: [a.clone(), b.clone()] }
     assert (try peer_index(store, "deck", false)).is_err()
     assert peer_index(store, "two", true)? == 1
+    let pin = object([("id", js("deck")), ("name", js("other"))])
+    let conflict = Trust { peers: [a.clone(), b, pin] }
+    assert peer_index(conflict, "deck", false)? == 2
+    assert peer_index(conflict, "one", false)? == 0
+    assert (try peer_index(Trust { peers: [a.clone(), a] }, "one", false)).is_err()
     assert endpoint_key(object([("address", js("tls://Example:047470"))]))? == "example:47470"
     assert endpoint_key(object([("address", js("[::1]:47470"))]))? == endpoint_key(object([("address", js("::1"))]))?
     assert (try endpoint_key(object([("address", js("name@host"))]))).is_err()
