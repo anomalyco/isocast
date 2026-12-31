@@ -32,6 +32,15 @@ typedef struct {
     uint32_t pad0;
 } BloodMetalCaps;
 
+/* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
+typedef struct {
+    uint32_t flags;
+    float width, offset_x, offset_y;
+    float border[4], background[4], picture[4];
+    float correction[4], hue[4], multiply[4], add[4];
+    float key_color[4], key_range[4], key_adjust[4];
+} LayerEffects;
+
 typedef struct {
     uint32_t kind;          /* 0=Solid, 1=Rgb, 2=Nv12, 3=P010, 4=Ramp10Bit, 5=TestPattern */
     uint32_t blend;         /* 0=Normal, 1=Additive, 2=Multiply, 3=Subtract, 4=Screen, 5=Lighten, 6=Darken */
@@ -57,6 +66,7 @@ typedef struct {
     float    opacity;
     float    rotation_rad;
     float    pad0;
+    LayerEffects fx;
 } BloodMetalLayer;
 
 typedef struct {

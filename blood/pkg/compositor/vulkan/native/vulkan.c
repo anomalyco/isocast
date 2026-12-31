@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -18,11 +19,21 @@
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
 enum { ENGINES = 16, DEPTH = 16, LAYERS = 256, OUTPUTS = 32, CACHE_LIMIT = 64 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
+/* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
+typedef struct {
+    uint32_t flags;
+    float width, offset_x, offset_y;
+    float border[4], background[4], picture[4];
+    float correction[4], hue[4], multiply[4], add[4];
+    float key_color[4], key_range[4], key_adjust[4];
+} LayerEffects;
+
 typedef struct {
     uint32_t kind, blend, matrix, range, width, height;
     uint64_t token, frame;
     float dst[4], crop[4], solid[4], radius, opacity, rotation;
     uint32_t seed;
+    LayerEffects fx;
 } Layer;
 typedef struct {
     uint32_t width, height, format, matrix, range, site, transfer, filter, key, pad;
@@ -37,17 +48,37 @@ typedef struct {
     uint32_t warm, errors, high_requested, high_granted, timestamps, opaque, dma, pad;
 } Stats;
 
+_Static_assert(sizeof(LayerEffects) == 176 && offsetof(LayerEffects, flags) == 0 &&
+               offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
+               offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
+               offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
+               offsetof(LayerEffects, correction) == 64 && offsetof(LayerEffects, hue) == 80 &&
+               offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
+               offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
+               offsetof(LayerEffects, key_adjust) == 160, "layer effects ABI");
+
 /* Push constant layouts match layer.glsl and pack.comp. */
 typedef struct { uint32_t pitch, uv_pitch, offset, uv_offset; } Layout;
 typedef struct {
     float dst[4], crop[4], solid[4], canvas[2], radius, opacity, rotation;
     uint32_t kind, matrix, range, lo, hi, seed, width, height;
     Layout layout;
+    uint32_t fx_index, flags;
 } Draw;
 typedef struct {
     uint32_t width, height, format, matrix, range, site, transfer, filter, key;
     Layout layout;
 } Pack;
+
+_Static_assert(sizeof(Layer) == 280 && offsetof(Layer, fx) == 104, "layer ABI");
+_Static_assert(sizeof(Draw) == 124 && sizeof(Draw) <= 128 && sizeof(Pack) == 52 &&
+               offsetof(Draw, dst) == 0 && offsetof(Draw, crop) == 16 && offsetof(Draw, solid) == 32 &&
+               offsetof(Draw, canvas) == 48 && offsetof(Draw, radius) == 56 && offsetof(Draw, opacity) == 60 &&
+               offsetof(Draw, rotation) == 64 && offsetof(Draw, kind) == 68 && offsetof(Draw, matrix) == 72 &&
+               offsetof(Draw, range) == 76 && offsetof(Draw, lo) == 80 && offsetof(Draw, hi) == 84 &&
+               offsetof(Draw, seed) == 88 && offsetof(Draw, width) == 92 && offsetof(Draw, height) == 96 &&
+               offsetof(Draw, layout) == 100 && offsetof(Draw, fx_index) == 116 && offsetof(Draw, flags) == 120,
+               "layer.glsl push constants");
 
 #define CORE(F) \
     F(CreateInstance) F(DestroyInstance) F(EnumeratePhysicalDevices) F(GetPhysicalDeviceProperties) \
@@ -123,6 +154,7 @@ typedef struct {
     VkFence fence;
     VkQueryPool queries;
     VkDescriptorPool pool;
+    Buffer effects;
     VkImage canvas;
     VkDeviceMemory memory;
     VkImageView view;
@@ -410,13 +442,13 @@ static int shader(Engine *e, const char *dir, const char *name, VkShaderModule *
 #define DRAW_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
 static int pipeline_layout(Engine *e, unsigned pack) {
     VkDescriptorSetLayoutBinding bindings[3] = {0};
-    for (unsigned i = 0; i < 2 + pack; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorCount = 1,
             .descriptorType = pack && !i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .stageFlags = pack ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_FRAGMENT_BIT };
+            .stageFlags = pack ? VK_SHADER_STAGE_COMPUTE_BIT : i == 2 ? DRAW_STAGES : VK_SHADER_STAGE_FRAGMENT_BIT };
     }
     VkDescriptorSetLayoutCreateInfo set = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2 + pack, .pBindings = bindings };
+        .bindingCount = 3, .pBindings = bindings };
     if (vkCreateDescriptorSetLayout(e->device, &set, NULL, &e->sets[pack])) return FAULT;
     VkPushConstantRange push = { .stageFlags = pack ? VK_SHADER_STAGE_COMPUTE_BIT : DRAW_STAGES,
         .size = pack ? sizeof(Pack) : sizeof(Draw) };
@@ -465,7 +497,7 @@ static int pipelines(Engine *e, VkShaderModule *modules, VkPipelineCache cache) 
         att.srcAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
         att.dstAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         att.colorBlendOp = VK_BLEND_OP_ADD;
-        att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         switch (i) {
             case 1: att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE; break;
@@ -878,7 +910,7 @@ static int init_frames(Engine *e) {
     VkCommandBufferAllocateInfo cmd = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = e->commands, .commandBufferCount = 1, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY };
     VkDescriptorPoolSize sizes[] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (LAYERS + OUTPUTS) * 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, LAYERS * 3 + OUTPUTS * 2 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, OUTPUTS }
     };
     VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -888,7 +920,8 @@ static int init_frames(Engine *e) {
         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
     for (unsigned i = 0; i < e->depth; ++i) {
         Frame *f = &e->frames[i];
-        if (vkAllocateCommandBuffers(e->device, &cmd, &f->cmd) ||
+        if (buffer_make(e, &f->effects, LAYERS * sizeof(LayerEffects), 0, -1, true) ||
+            vkAllocateCommandBuffers(e->device, &cmd, &f->cmd) ||
             vkCreateDescriptorPool(e->device, &pool, NULL, &f->pool) ||
             vkCreateFence(e->device, &fence, NULL, &f->fence) ||
             (e->bits && vkCreateQueryPool(e->device, &queries, NULL, &f->queries))) return FAULT;
@@ -902,20 +935,20 @@ static int bind_set(Engine *e, Frame *f, Surface *s, unsigned pack) {
     VkDescriptorSet set;
     if (vkAllocateDescriptorSets(e->device, &alloc, &set)) return FAULT;
     VkDescriptorImageInfo image = { e->sampler, f->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorBufferInfo buffers[2];
+    VkDescriptorBufferInfo buffers[3];
     VkWriteDescriptorSet writes[3];
     if (pack) {
         writes[0] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image };
     }
-    for (unsigned i = 0; i < 2; ++i) {
-        Buffer *b = s ? plane(s, i) : &e->dummy;
+    for (unsigned i = 0; i < 3 - pack; ++i) {
+        Buffer *b = i == 2 ? &f->effects : s ? plane(s, i) : &e->dummy;
         buffers[i] = (VkDescriptorBufferInfo){ b->buffer, 0, VK_WHOLE_SIZE };
         writes[i + pack] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
             .dstBinding = i + pack, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .pBufferInfo = &buffers[i] };
     }
-    vkUpdateDescriptorSets(e->device, 2 + pack, writes, 0, NULL);
+    vkUpdateDescriptorSets(e->device, 3, writes, 0, NULL);
     vkCmdBindDescriptorSets(f->cmd, pack ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
                             e->layouts[pack], 0, 1, &set, 0, NULL);
     return 0;
@@ -955,6 +988,17 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
             .canvas = { vp.width, vp.height }, .radius = l->radius * (sx < sy ? sx : sy),
             .opacity = l->opacity, .rotation = l->rotation, .kind = l->kind, .matrix = l->matrix, .range = l->range,
             .lo = (uint32_t)l->frame, .hi = l->frame >> 32, .seed = l->seed, .width = l->width, .height = l->height };
+        d.fx_index = (uint32_t)i;
+        d.flags = l->fx.flags;
+        // Reuse only after this frame's fence. Submission makes coherent
+        // host writes visible. Plain layers don't read or populate the SSBO.
+        if (d.flags & (63u | 128u)) {
+            LayerEffects *fx = (LayerEffects *)f->effects.host + i;
+            *fx = l->fx;
+            fx->width *= sx < sy ? sx : sy;
+            fx->offset_x *= sx;
+            fx->offset_y *= sy;
+        }
         memcpy(d.crop, l->crop, sizeof(d.crop));
         memcpy(d.solid, l->solid, sizeof(d.solid));
         if (sources[i]) d.layout = surface_layout(sources[i]);
@@ -1098,6 +1142,7 @@ static void destroy(Engine *e) {
         for (unsigned i = 0; i < e->depth; ++i) {
             Frame *f = &e->frames[i];
             vkDestroyDescriptorPool(e->device, f->pool, NULL);
+            buffer_drop(e, &f->effects);
             vkDestroyQueryPool(e->device, f->queries, NULL);
             vkDestroyFence(e->device, f->fence, NULL);
             release_surfaces(e, f, false);

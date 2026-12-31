@@ -10,6 +10,7 @@ priv struct RawLayer {
     src_u: f32, src_v: f32, src_uw: f32, src_vh: f32,
     r: f32, g: f32, b: f32, a: f32,
     corner_radius: f32, opacity: f32, rotation_rad: f32, seed: u32 = 0,
+    fx: compositor.ShaderParams,
 }
 
 @repr(C)
@@ -106,6 +107,7 @@ priv fn output_format_code(f: frame.PixelFormat) -> u32 fails { compositor.Error
 priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.Error } {
     if l.filter_tag != 0 { fail .UnsupportedFormat }
     let base = RawLayer {
+        fx: l.fx.clone(),
         kind: 0, blend: l.blend.code(), matrix: 0, range: 0,
         dst_x: l.dst_rect.x, dst_y: l.dst_rect.y, dst_w: l.dst_rect.width, dst_h: l.dst_rect.height,
         src_u: l.src_uv.x, src_v: l.src_uv.y, src_uw: l.src_uv.width, src_vh: l.src_uv.height,
@@ -113,10 +115,7 @@ priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.
         corner_radius: l.corner_radius, opacity: l.opacity, rotation_rad: l.rotation_rad,
     }
     match l.content {
-        .Solid(color) => {
-            let c = l.blend.solid(color, l.opacity)
-            RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base }
-        },
+        .Solid(c) => RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base },
         .Surface(d) => {
             let kind = match d.format {
                 .Bgra8 => 1u32,
@@ -606,6 +605,49 @@ test "exact Left chroma (0 tile seams), Center siting, VkPipelineCache warm relo
             compositor.Compositor.wait_fence(mut eng, r_after.fence)?
             let _ = frame.dmabuf.Registry.read_plane(dst_nv, 0, mut nv_buf.view_of_mut())?
             assert nv_buf[32u64 * nv_info.bytes_per_row.to_u64() + 32] == 16
+        }
+    }
+}
+
+test "square layers at half opacity premultiply once in all seven blend modes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: test_shaders()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7199, 1, 112, 16, .Bgra8, rgb))?
+            defer { frame.dmabuf.Registry.free_bank(7199) ?? () }
+            let dst = frame.Token.new(7199, 0, 1)
+            frame.dmabuf.Registry.activate(dst)?
+            let scene = compositor.Scene.new(112, 16, 1)
+            scene.background = compositor.Rgba.new(80.0/255.0, 180.0/255.0, 240.0/255.0, 85.0/255.0)
+            // The same square swatches as Metal: premultiplied S = (102, 51, 34), A = 102/255.
+            let src = compositor.Rgba.new(1.0, 0.5, 1.0/3.0, 0.8)
+            let modes = [compositor.Blend.Normal, compositor.Blend.Additive, compositor.Blend.Multiply,
+                compositor.Blend.Subtract, compositor.Blend.Screen, compositor.Blend.Lighten, compositor.Blend.Darken]
+            for i in 0..modes.len() {
+                let layer = compositor.Layer.solid(i+1, src, compositor.Rect.new(i.to_f32()*16.0, 0.0, 16.0, 16.0), 0)
+                layer.opacity = 0.5
+                layer.blend = modes[i]
+                scene.layers.push(layer)
+            }
+            let out = compositor.OutputSpec.new(1, 112, 16, .Bgra8, rgb, dst)
+            let plan = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+            let sent = compositor.Compositor.execute(mut eng, plan)?
+            compositor.Compositor.wait_fence(mut eng, sent.fence)?
+            let bytes = Vec.filled(16*448, 0u8)
+            let info = frame.dmabuf.Registry.read_plane(dst, 0, mut bytes)?
+            let bgra: [[u8; 4]; 7] = [
+                [178,159,150,153], [255,231,182,153], [176,144,80,85], [206,129,0,85],
+                [242,195,150,153], [240,180,102,153], [187,180,80,85],
+            ]
+            for i in 0..modes.len() {
+                let at = 8*info.bytes_per_row.to_u64()+(16*i+8)*4
+                for c in 0..4 { assert (bytes[at+c].to_i32()-bgra[i][c].to_i32()).abs() <= 1 }
+            }
         }
     }
 }

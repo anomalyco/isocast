@@ -1,4 +1,4 @@
-#version 460
+#version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_8bit_storage : require
 #include "layer.glsl"
@@ -56,35 +56,149 @@ vec3 decodeYuv(vec2 st) {
     return clamp(v.x + vec3(m.x * v.z, dot(m.yz, v.yz), m.w * v.y), 0.0, 1.0);
 }
 
-vec3 pattern() {
-    if (uv.y >= .85) {
+vec3 pattern(vec2 st) {
+    if (st.y >= .85) {
         float marker = (float(l.lo % 60) + .5) / 60.0;
-        return vec3(abs(uv.x - marker) < 1.0 / 60.0 ? .91 : .09);
+        return vec3(abs(st.x - marker) < 1.0 / 60.0 ? .91 : .09);
     }
-    if (uv.x >= .04 && uv.x < .52 && uv.y >= .04 && uv.y < .28) {
-        uvec2 cell = min(uvec2((uv - .04) / vec2(.48, .24) * vec2(16, 4)), uvec2(15, 3));
+    if (st.x >= .04 && st.x < .52 && st.y >= .04 && st.y < .28) {
+        uvec2 cell = min(uvec2((st - .04) / vec2(.48, .24) * vec2(16, 4)), uvec2(15, 3));
         uint row = uvec4(l.lo, l.lo >> 16, l.seed, ((l.lo ^ l.hi ^ l.seed) & 255) | 0xa500)[cell.y];
         return vec3(((row >> cell.x) & 1) != 0 ? 232.0 / 255.0 : 24.0 / 255.0);
     }
-    uint bar = uint(fract(uv.x + float(l.lo % 240) / 240.0) * 8.0);
+    uint bar = uint(fract(st.x + float(l.lo % 240) / 240.0) * 8.0);
     return .75 * vec3(equal(uvec3(bar) & uvec3(2, 4, 1), uvec3(0)));
 }
 
-void main() {
-    float mask = 1.0;
-    if (l.radius > 0.0) {
-        vec2 size = max(l.dst.zw, vec2(1));
-        float radius = min(l.radius, .5 * min(size.x, size.y));
-        vec2 q = abs((uv - .5) * size) - (.5 * size - radius);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-        mask = 1.0 - smoothstep(-.75, .75, d);
-        if (mask <= .0005) discard;
+float box_distance(vec2 p, vec2 extent, float radius_px) {
+    float r = min(radius_px, min(extent.x, extent.y));
+    vec2 q = abs(p) - extent + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float coverage(float d) {
+    return clamp(0.5 - d / max(fwidth(d), 0.0001), 0.0, 1.0);
+}
+
+// Gaussian CDF along the rounded-box normal, sigma = blur / 2.
+float shadow_alpha(float d, float blur) {
+    if (blur <= 0.0) return coverage(d);
+    float x = d / (max(0.5 * blur, 0.01) * 1.41421356);
+    float a = min(abs(x), 5.0);
+    float t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+    float t2 = t * t;
+    return 0.5 - 0.5 * sign(x) * (1.0 - 1.0 / (t2 * t2));
+}
+
+float luma709(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 adjust_color(vec3 rgb, vec4 p) {
+    vec3 lifted = pow(max(rgb, vec3(0.0, 0.0, 0.0)), p.xxx);
+    return (lifted - 0.5) * p.y + 0.5 + p.z;
+}
+
+vec4 correct_color(vec4 c, LayerEffects fx) {
+    vec3 rgb = adjust_color(c.rgb, fx.correction);
+    float y = luma709(rgb);
+    rgb = mix(vec3(y, y, y), rgb, fx.correction.w);
+    vec3 h = fx.hue.xyz;
+    rgb = vec3(dot(h, rgb), dot(h.zxy, rgb), dot(h.yzx, rgb));
+    rgb = rgb * fx.multiply.rgb + fx.add.rgb;
+    return clamp(vec4(rgb, c.a * fx.multiply.a * fx.hue.w), 0.0, 1.0);
+}
+
+vec4 key_pixel(vec4 c, uint mode, LayerEffects fx) {
+    vec4 k = fx.key_color;
+    float y = luma709(c.rgb);
+    if (mode == 3u) {
+        float below = k.y > 0.0 ? smoothstep(0.0, max(k.y, 1e-8), k.x - y) : step(y, k.x);
+        float above = k.w > 0.0 ? smoothstep(0.0, max(k.w, 1e-8), y - k.z) : step(k.z, y);
+        return vec4(c.rgb, c.a * below * above);
     }
-    vec2 st = l.crop.xy + uv * l.crop.zw;
-    if (l.kind == 0) color = l.solid;
-    else if (l.kind == 1 || l.kind == 6) color = samplePlane(st, false);
-    else if (l.kind == 2 || l.kind == 3) color = vec4(decodeYuv(st), 1);
-    else if (l.kind == 4) color = vec4(vec3((gl_FragCoord.x - .5) / max(l.canvas.x - 1, 1.0)), 1);
-    else color = vec4(pattern(), 1);
-    color.a = clamp(color.a * l.opacity * mask, 0.0, 1.0);
+    vec4 limits = fx.key_range;
+    vec3 rgb = c.rgb;
+    float d;
+    if (mode == 1u) {
+        vec2 ch = vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+        d = distance(ch, k.xy);
+        float spill = 1.0 - smoothstep(limits.x, limits.x + limits.y + limits.z, d);
+        float len = length(k.xy);
+        if (len > 0.0001) {
+            vec2 dir = k.xy / max(len, 0.0001);
+            ch -= dir * max(dot(ch, dir), 0.0) * spill;
+        }
+        float r = y + 1.5748 * ch.y;
+        float b = y + 1.8556 * ch.x;
+        rgb = vec3(r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b);
+    } else {
+        d = distance(rgb, k.rgb);
+    }
+    float keep = smoothstep(limits.x, limits.x + limits.y, d);
+    return clamp(vec4(adjust_color(rgb, fx.key_adjust), c.a * keep * limits.w), 0.0, 1.0);
+}
+
+void main() {
+    uint flags = l.flags;
+    vec2 local_uv = uv;
+    vec2 dims = l.dst.zw;
+    vec2 picture_uv = local_uv;
+    float inset = 1.0;
+    if ((flags & 128u) != 0u) {
+        vec4 rect = effects[l.fxIndex].picture;
+        vec2 outside = max(rect.xy - local_uv, local_uv - rect.xy - rect.zw);
+        vec2 across = clamp(0.5 - outside / max(fwidth(local_uv), 1e-8), 0.0, 1.0);
+        inset = across.x * across.y;
+        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
+    }
+    vec2 st = l.crop.xy + picture_uv * l.crop.zw;
+    vec4 col;
+    if (l.kind == 0) col = l.solid;
+    else if (l.kind == 1 || l.kind == 6) col = samplePlane(st, false);
+    else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(st), 1);
+    else if (l.kind == 4) col = vec4(vec3(clamp((gl_FragCoord.x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
+    else col = vec4(pattern(st), 1);
+
+    // Uniform for the draw. Ordinary layers need only the decoded sample
+    // and the pipeline's premultiplied blend equation.
+    if ((flags & 255u) == 0u && l.radius <= 0.0) {
+        float alpha = clamp(col.a, 0.0, 1.0) * l.opacity;
+        col = vec4(col.rgb * alpha, alpha);
+        if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
+        color = col;
+        return;
+    }
+
+    // Source filters operate on straight decoded colour, before item style.
+    if ((flags & 64u) != 0u && st.y >= 0.75) col = vec4(1.0, 1.0, 1.0, 1.0);
+    if ((flags & 7u) != 0u) {
+        if ((flags & 8u) != 0u) col = correct_color(col, effects[l.fxIndex]);
+        uint mode = flags & 3u;
+        if (mode != 0u) col = key_pixel(col, mode, effects[l.fxIndex]);
+        if ((flags & 12u) == 4u) col = correct_color(col, effects[l.fxIndex]);
+    }
+    col.a = clamp(col.a, 0.0, 1.0);
+    col.rgb *= col.a;
+    if ((flags & 128u) != 0u) {
+        col *= inset;
+        col += effects[l.fxIndex].background * (1.0 - col.a);
+    }
+    if (l.radius > 0.0 || (flags & 48u) != 0u) {
+        vec2 p = (local_uv - 0.5) * dims;
+        vec2 extent = 0.5 * dims;
+        float d = box_distance(p, extent, l.radius);
+        float inside = coverage(d);
+        if ((flags & 32u) != 0u) {
+            vec2 offset_px = vec2(effects[l.fxIndex].offset_x, effects[l.fxIndex].offset_y);
+            float shifted = box_distance(p - offset_px, extent, l.radius);
+            col *= shadow_alpha(shifted, effects[l.fxIndex].width) * (1.0 - inside);
+        } else {
+            if ((flags & 16u) != 0u) col = mix(effects[l.fxIndex].border, col, coverage(d + effects[l.fxIndex].width));
+            col *= inside;
+        }
+    }
+    col *= l.opacity;
+    if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;
+    color = col;
 }

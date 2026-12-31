@@ -1,4 +1,23 @@
-// Same 116 bytes for both stages, including the packed surface layout in bytes.
+// One register for flags and geometry, then ten colour / filter registers.
+// See compositor.ShaderParams for the shared bit assignments and units.
+struct LayerEffects {
+    uint flags;
+    float width;
+    float offset_x;
+    float offset_y;
+    vec4 border;
+    vec4 background;
+    vec4 picture;
+    vec4 correction;
+    vec4 hue;
+    vec4 multiply;
+    vec4 add;
+    vec4 key_color;
+    vec4 key_range;
+    vec4 key_adjust;
+};
+
+// 124 bytes shared by both stages, below the 128-byte guaranteed minimum.
 layout(push_constant) uniform Layer {
     vec4 dst;
     vec4 crop;
@@ -19,4 +38,10 @@ layout(push_constant) uniform Layer {
     uint uvPitch;
     uint offset;
     uint uvOffset;
+    uint fxIndex;
+    uint flags;
 } l;
+
+// A frame owns one persistently mapped buffer, indexed by draw order.
+// The flags in push constants let plain draws bypass this buffer entirely.
+layout(std430, binding = 2) readonly buffer DrawEffects { LayerEffects effects[]; };
