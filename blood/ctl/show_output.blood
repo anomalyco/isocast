@@ -1,0 +1,210 @@
+/// Show and project listings share their identifiers with get, rename and
+/// export. Keep time units explicit and show failures alongside the affected
+/// output instead of collapsing nested rows to counts.
+namespace isocast_ctl
+
+priv fn hms(seconds: f64) -> str {
+    let t: u64 = if seconds > 0.0 && seconds < 1.0e18 { std.f64.to_u64(std.f64.round(seconds)) } else { 0 }
+    let h = t / 3600
+    let m = (t / 60) % 60
+    let s = t % 60
+    let hours = if h == 0 { "" } else { "$h:" }
+    let min = if m < 10 { "0$m" } else { "$m" }
+    let sec = if s < 10 { "0$s" } else { "$s" }
+    "$hours$min:$sec"
+}
+
+priv fn show_list(n: std.json.DocNode) -> str {
+    if row_count(n, "shows") == 0 { return "No shows recorded yet.\n" }
+    let out = ""
+    let .Some(rows) = n.get("shows") else { return out }
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let status = pad_right(j_str(row, "status"), 11)
+        let markers = counted(j_u64(row, "marker_count", 0), "marker")
+        let drops = counted(j_u64(row, "dropped_frames", 0), "drop")
+        let elapsed = hms(j_f64(row, "duration_seconds", 0.0))
+        out.push("${j_str(row, "id")}  $status  ${j_str(row, "started_at")}  $elapsed  $markers, $drops")
+        let refs: Vec<str> = []
+        for (k, label) in [("destinations", "streams"), ("takes", "takes")] {
+            if row_count(row, k) > 0 { refs.push("$label: ${joined(row, k, ",")}") }
+        }
+        if !refs.is_empty() { out.push("  [${std.text.join(refs, "; ")}]") }
+        out.push("\n")
+    }
+    let total = j_u64(n, "total", 0)
+    if total > rows.len() {
+        out.push("Showing ${rows.len()} of ${counted(total, "show")} (retention limit: ${j_u64(n, "retention_limit", 0)}).\n")
+    }
+    out
+}
+
+priv fn show_text(path: str, n: std.json.DocNode) -> str {
+    if path == "show list" { return show_list(n) }
+    let out = ""
+    if path == "show chapters" {
+        let text = j_str(n, "text")
+        if !text.is_empty() { return "$text\n" }
+        append_lines(mut out, n, "notes", "")
+        if out.is_empty() { out.push("No chapters available for clock ${j_str(n, "clock")}.\n") }
+        return out
+    }
+    let span = j_f64(n, "duration_seconds", 0.0)
+    out.push("Show ${j_str(n, "id")} (${j_str(n, "status")}) — ${hms(span)}\n  Started: ${j_str(n, "started_at")}")
+    if !j_str(n, "ended_at").is_empty() { out.push("  Ended: ${j_str(n, "ended_at")}") }
+    out.push("\n")
+    if !j_str(n, "setup").is_empty() { out.push("  Setup: ${j_str(n, "setup")}\n") }
+    for (key, title) in [("clocks", "Outputs"), ("scenes", "Scenes"), ("markers", "Markers"), ("replays", "Saved replays"),
+        ("outages", "Outages"), ("alerts", "Alerts"), ("warnings", "Warnings")] {
+        if key == "outages" && n.get("dropped_frames") is .Some(d) {
+            let dropped = counted(j_u64(d, "total", 0), "dropped frame")
+            let dropouts = counted(j_u64(d, "audio_dropouts", 0), "audio dropout")
+            out.push("Health: $dropped (stream ${j_u64(d, "stream", 0)}, recording ${j_u64(d, "recording", 0)}), $dropouts, ${counted(row_count(n, "outages"), "outage")}, ${counted(row_count(n, "warnings"), "warning")}\n")
+        }
+        let .Some(rows) = n.get(key) else { continue }
+        if rows.len() == 0 { continue }
+        let count = if key == "clocks" || key == "scenes" || key == "outages" { "" } else { " (${rows.len()})" }
+        out.push("$title$count:\n")
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let time = hms(j_f64(row, "time_seconds", 0.0))
+            let dur = j_f64(row, "duration_seconds", 0.0)
+            match key {
+                "clocks" => {
+                    out.push("  ${j_str(row, "id")} [${j_str(row, "kind")}] (${j_str(row, "label")}) — len ${hms(dur)}")
+                    for (k, label) in [("start_offset_seconds", "started +"), ("paused_seconds", "paused ")] {
+                        let sec = j_f64(row, k, 0.0)
+                        if sec > 0.05 { out.push(", $label${hms(sec)}") }
+                    }
+                    if row.get("frames_sent") is .Some(v) && !v.is_null() { out.push(", ${counted(j_u64(row, "frames_sent", 0), "frame")}") }
+                    if j_u64(row, "dropped_frames", 0) > 0 { out.push(", ${display_value(row, "dropped_frames")} dropped") }
+                    if j_u64(row, "reconnects", 0) > 0 {
+                        out.push(", ${counted(j_u64(row, "reconnects", 0), "reconnect")} (${fmt_f1(j_f64(row, "outage_seconds", 0.0))} s outage)")
+                    }
+                    if !j_str(row, "ended_reason").is_empty() { out.push(", ended: ${j_str(row, "ended_reason")}") }
+                },
+                "scenes" => {
+                    let s = j_f64(row, "seconds", 0.0)
+                    let switches = j_u64(row, "switches", 0)
+                    out.push("  ${j_str(row, "name")} (${j_str(row, "scene")}) — ${hms(s)} (")
+                    std.text.push_f64(mut out, if span > 0.0 { s * 100.0 / span } else { 0.0 }, 0)
+                    out.push("%, $switches switch${if switches == 1 { "" } else { "es" }})")
+                },
+                "markers" => {
+                    out.push("  $time  ${j_str(row, "label")}")
+                    if row.get("back_seconds") is .Some(v) && !v.is_null() { out.push(" (back ${scalar_text(v)} s)") }
+                },
+                "replays" => out.push("  $time  ${j_str(row, "path")} (${fmt_f1(j_f64(row, "seconds", 0.0))} s)"),
+                "outages" => {
+                    let state = if j_bool(row, "recovered", false) { "recovered" } else { "unrecovered" }
+                    out.push("  ${j_str(row, "destination")} at ${hms(j_f64(row, "started_at_seconds", 0.0))} for ${fmt_f1(dur)} s ($state)")
+                    if !j_str(row, "reason").is_empty() { out.push(" — ${j_str(row, "reason")}") }
+                },
+                "alerts" => out.push("  $time  [${j_str(row, "kind")}] ${j_str(row, "summary")}"),
+                _ => out.push("  $time  ${j_str(row, "message")}"),
+            }
+            out.push("\n")
+        }
+    }
+    append_lines(mut out, n, "notes", "Note: ")
+    out
+}
+
+priv fn project_text(path: str, n: std.json.DocNode) -> str {
+    let out = ""
+    if path == "project list" {
+        if row_count(n, "projects") == 0 {
+            return "No projects yet in ${joined(n, "folders", ", ")}; each recording makes one.\n"
+        }
+        if n.get("projects") is .Some(rows) {
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                let recording = if j_bool(row, "recording", false) { " (recording)" } else { "" }
+                out.push("${j_str(row, "id")}  ${display_json(row, "name")}$recording: ${counted(row_count(row, "takes"), "take")}, ${counted(row_count(row, "files"), "file")}\n    ${j_str(row, "folder")}\n")
+            }
+        }
+    } else if path == "project rename" {
+        if n.get("project") is .Some(p) {
+            out.push("Renamed ${display_json(n, "old_name")} to ${display_json(p, "name")}: ${j_str(p, "folder")}\n")
+        }
+        append_lines(mut out, n, "notes", "  note: ")
+    } else {
+        let app = match j_str(n, "app") {
+            "final_cut" => "Final Cut Pro",
+            "premiere" => "Premiere Pro",
+            "resolve" => "DaVinci Resolve",
+            _ => j_str(n, "app"),
+        }
+        out.push("Wrote ${j_str(n, "path")} for $app (${j_str(n, "format")}): ")
+        std.text.push_f64(mut out, j_f64(n, "duration_seconds", 0.0), 3)
+        out.push(" s at ${display_value(n, "frame_rate")} fps, ${display_value(n, "width")}x${display_value(n, "height")}, ${counted(j_u64(n, "media", 0), "media file")}\n")
+        for (k, type_name) in [("video_tracks", "V"), ("audio_tracks", "A")] {
+            let .Some(rows) = n.get(k) else { continue }
+            let it = rows.elems()
+            let i: u64 = 0
+            while it.next(rows) is .Some(t) {
+                i += 1
+                let off = if j_u64(t, "enabled", 0) == 0 { " (off)" } else { "" }
+                out.push("  $type_name$i  ${j_str(t, "name")}$off\n")
+            }
+        }
+        if j_u64(n, "markers", 0) > 0 { out.push("  ${counted(j_u64(n, "markers", 0), "marker")}\n") }
+        append_lines(mut out, n, "notes", "note: ")
+    }
+    out
+}
+
+priv fn projector_line(row: std.json.DocNode) -> str {
+    let canvas = j_str(row, "canvas")
+    let what = j_str(row, "view")
+    if what == "scene" || what == "source" { what.push(" ${j_str(row, what)}") }
+    else if what == "multiview" {
+        let layout = j_str(row, "layout")
+        what.push(" ${if layout.is_empty() { "top-8" } else { layout }}")
+        let tiles = joined(row, "canvases", ", ")
+        if !tiles.is_empty() { what.push(" with the $tiles program${if row_count(row, "canvases") > 1 { "s" } else { "" }}") }
+        else if j_bool(row, "vertical", false) { what.push(" with the vertical program") }
+    }
+    if !canvas.is_empty() && canvas != "main" { what = "$canvas $what" }
+    let place = "window"
+    if row.get("placement") is .Some(p) {
+        if j_bool(p, "fullscreen", false) {
+            place = "full screen"
+            if !j_str(p, "display").is_empty() { place.push(" on ${j_str(p, "display")}") }
+        } else if p.get("frame") is .Some(f) && f.is_object() {
+            place.push(" at ${display_value(f, "x")},${display_value(f, "y")} ${display_value(f, "width")}x${display_value(f, "height")}")
+        }
+    }
+    let hidden = if j_bool(row, "shown", false) { "" } else { ", not shown" }
+    "${j_str(row, "id")} $what (${if canvas.is_empty() { "main" } else { canvas }}): $place$hidden\n"
+}
+
+priv fn projector_text(path: str, n: std.json.DocNode) -> str {
+    if path == "projector open" {
+        let line = projector_line(n)
+        if !j_bool(n, "shown", false) { line.push("  (shown by the Isocast app; it opens it when it starts)\n") }
+        return line
+    }
+    let out = ""
+    if n.get("projectors") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { out.push(projector_line(row)) }
+    }
+    if out.is_empty() { out.push("No projectors open.\n") }
+    if n.get("displays") is .Some(displays) && displays.len() > 0 {
+        out.push("Displays:\n")
+        let it = displays.elems()
+        while it.next(displays) is .Some(d) {
+            let main = if j_bool(d, "main", false) { " (main)" } else { "" }
+            out.push("  ${display_value(d, "id")} ${display_json(d, "name")} ${display_value(d, "width")}x${display_value(d, "height")}$main\n")
+        }
+    }
+    out
+}
+
+test "show durations use rounded clocks and list singular events" {
+    assert hms(59.7) == "01:00"
+    assert hms(3661.0) == "1:01:01"
+    let d = std.json.Doc.parse("{\"shows\":[{\"id\":\"test\",\"status\":\"finished\",\"marker_count\":1,\"takes\":[\"one\"]}]}")?
+    assert show_list(d.root()).contains("00:00  1 marker, 0 drops  [takes: one]")
+}

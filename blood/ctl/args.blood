@@ -13,80 +13,68 @@ priv struct GlobalOpts {
     pub by: str,
     pub engine: str,
     pub rest: Vec<str>,
-    pub raw: Vec<str>,
+    pub explicit_json: bool,
 }
 
 priv fn parse_globals(raw: Vec<str>) -> Result<GlobalOpts, str> {
     let g = GlobalOpts {
-        json: false,
-        pretty: false,
-        help: false,
-        version: false,
-        socket: "",
-        by: DEFAULT_BY.clone(),
-        engine: "",
-        rest: [],
-        raw: [],
+        json: false, pretty: false, help: false, version: false,
+        socket: "", by: DEFAULT_BY.clone(), engine: "", rest: [], explicit_json: false,
     }
-    let after_dd = false
+    let by_seen = false
     let i: u64 = 0
     while i < raw.len() {
         let a = raw[i]
-        g.raw.push(a.clone())
-        if after_dd {
-            g.rest.push(a.clone())
-            i += 1
-            continue
-        }
+        i += 1
         if a == "--" {
-            after_dd = true
-            g.rest.push(a.clone())
-            i += 1
-        } else if a == "--json" {
+            for j in (i - 1)..raw.len() { g.rest.push(raw[j].clone()) }
+            break
+        }
+        if a == "--json" {
+            if g.explicit_json { return .Err("--json: supplied more than once") }
+            g.explicit_json = true
             g.json = true
-            i += 1
         } else if a == "--pretty" {
+            if g.pretty { return .Err("--pretty: supplied more than once") }
             g.pretty = true
             g.json = true
-            i += 1
         } else if a == "-h" || a == "--help" {
             g.help = true
-            i += 1
         } else if (a == "-V" || a == "--version") && g.rest.is_empty() {
             g.version = true
-            i += 1
-        } else if a == "--socket" {
-            if i + 1 >= raw.len() { return .Err("--socket requires a path") }
-            g.raw.push(raw[i + 1].clone())
-            g.socket = raw[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--socket=") {
-            g.socket = a[9..a.len()].clone()
-            i += 1
-        } else if a == "--by" {
-            if i + 1 >= raw.len() { return .Err("--by requires a label (at most 80 bytes)") }
-            g.raw.push(raw[i + 1].clone())
-            g.by = raw[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--by=") {
-            g.by = a[5..a.len()].clone()
-            i += 1
-        } else if a == "--engine" {
-            if i + 1 >= raw.len() { return .Err("--engine requires a name (local, paired name, or host[:port])") }
-            g.raw.push(raw[i + 1].clone())
-            g.engine = raw[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--engine=") {
-            g.engine = a[9..a.len()].clone()
-            i += 1
         } else {
-            g.rest.push(a.clone())
-            i += 1
+            // `cue set` owns --by, including --by= and the value following --by.
+            // Never reinterpret that option in the global or exec paths.
+            let cue = g.rest.len() >= 2 && g.rest[0] == "cue" && g.rest[1] == "set"
+            let key = if a.starts_with("--") && a.contains("=") {
+                (a.split("="))[0].clone()
+            } else { a.clone() }
+            if key != "--socket" && key != "--engine" && (key != "--by" || cue) {
+                g.rest.push(a.clone())
+                continue
+            }
+            let val = if a.len() > key.len() {
+                a[(key.len() + 1)..a.len()].clone()
+            } else {
+                if i >= raw.len() || raw[i].starts_with("-") { return .Err("$key requires a value") }
+                i += 1
+                raw[i - 1].clone()
+            }
+            if val.is_empty() { return .Err("$key requires a non-empty value") }
+            if key == "--engine" {
+                if !g.engine.is_empty() { return .Err("--engine: supplied more than once") }
+                g.engine = move val
+            } else if key == "--socket" {
+                if !g.socket.is_empty() { return .Err("--socket: supplied more than once") }
+                g.socket = move val
+            } else {
+                if by_seen { return .Err("--by: supplied more than once") }
+                by_seen = true
+                g.by = move val
+            }
         }
     }
-    if g.by.len() > 80 {
-        return .Err("--by: label must be at most 80 bytes")
-    }
+    if g.by.len() > 80 { return .Err("--by: label must be at most 80 bytes") }
     .Ok(move g)
 }
 
@@ -113,7 +101,7 @@ priv fn is_valid_event_kind(k: str) -> bool {
         | "remote_client_disconnected" | "remote_paired" | "remote_revoked"
         | "remote_disabled" | "remote_heartbeat" | "audio_alert" | "cue_fired"
         | "cue_skipped" | "cues_changed" | "cover_changed" | "mouse_zoom_changed"
-        | "chat_changed" => true,
+        | "chat_changed" | "refresh_browser" => true,
         _ => false,
     }
 }
@@ -122,7 +110,7 @@ priv fn is_exec_not_self(path: str, has_self: bool, sdev: u64, sino: u64) -> boo
     needs { std.sys.Fs }
 {
     if path.is_empty() { return false }
-    let st = std.sys.Fs.stat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return false,
     }
     if st.kind is .Dir { return false }
@@ -139,7 +127,7 @@ priv fn find_isocast_cli() -> Option<str>
     let sino: u64 = 0
     let self_dir = ""
     if (try std.sys.Process.self_path()) is .Ok(sp) {
-        if (try std.sys.Fs.stat(sp)) is .Ok(sst) {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sp))) is .Ok(sst) {
             has_self = true
             sdev = sst.dev
             sino = sst.inode
@@ -166,54 +154,46 @@ priv fn find_isocast_cli() -> Option<str>
     .None
 }
 
-/// Build argv for sibling `isocast`, stripping `isocast-ctl`-only flags
-/// (`--socket`, `--by`, `--pretty`, and `--isolated` when requested).
-priv fn build_delegate_argv(cli: str, raw: Vec<str>, strip_isolated: bool, rewrite_rec_start: bool) -> Vec<str> {
+/// A Rust JSON switch belongs to the leaf command, never to the root. Move it
+/// there even for `--json cmd ...`, before a possible literal `--` separator.
+priv fn build_delegate_argv(cli: str, g: GlobalOpts) -> Vec<str> {
     let argv: Vec<str> = [cli.clone()]
-    let after_dd = false
-    let i: u64 = 0
-    let rewrote = false
-    while i < raw.len() {
-        let a = raw[i]
-        if after_dd {
-            argv.push(a.clone())
-            i += 1
-            continue
-        }
-        if a == "--" {
-            after_dd = true
-            argv.push(a.clone())
-            i += 1
-        } else if a == "--socket" || a == "--by" {
-            i += 2
-        } else if a.starts_with("--socket=") || a.starts_with("--by=") {
-            i += 1
-        } else if a == "--pretty" {
-            if !raw.contains("--json") { argv.push("--json") }
-            i += 1
-        } else if strip_isolated && a == "--isolated" {
-            i += 1
-        } else if rewrite_rec_start && !rewrote && a == "record" && i + 1 < raw.len() && raw[i + 1] == "start" {
-            argv.push("start")
-            rewrote = true
-            i += 2
-        } else {
-            argv.push(a.clone())
-            i += 1
-        }
+    if !g.engine.is_empty() {
+        argv.push("--engine")
+        argv.push(g.engine.clone())
     }
+    let cmd = g.rest[0]
+    let rec_alias = cmd == "record" && g.rest.len() > 1 && is_record_verb(g.rest[1])
+    let start: u64 = if rec_alias { 1 } else { 0 }
+    let end = g.rest.find_index { a => a == "--" } ?? g.rest.len()
+    let isolated = false
+    for i in start..end {
+        if g.rest[i] == "--isolated" { isolated = true }
+    }
+    for i in start..end {
+        let a = g.rest[i]
+        if (g.rest[start] == "record" || g.rest[start] == "start") && a == "--isolated" { continue }
+        // An explicitly isolated start is the foreground Rust `record`.
+        if i == start && a == "start" && isolated { argv.push("record") }
+        else { argv.push(a.clone()) }
+    }
+    if g.help { argv.push("--help") }
+    if g.explicit_json || (g.pretty && !g.help && rust_accepts_json(g.rest.view_of())) {
+        argv.push("--json")
+    }
+    for i in end..g.rest.len() { argv.push(g.rest[i].clone()) }
     argv
 }
 
 /// Replace this process with sibling `isocast` via `execve`.
-priv fn delegate_exec(g: GlobalOpts, strip_isolated: bool, rewrite_rec_start: bool) -> u8
+priv fn delegate_exec(g: GlobalOpts) -> u8
     needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     let .Some(cli) = find_isocast_cli() else {
         stderr_line("error: cannot find `isocast` CLI to delegate to (set ISOCAST_CLI or place `isocast` beside isocast-ctl)")
         return EXIT_NO_CLI
     }
-    let argv = build_delegate_argv(cli, g.raw, strip_isolated, rewrite_rec_start)
+    let argv = build_delegate_argv(cli, g)
     let env = std.sys.Env.snapshot()
     if !g.socket.is_empty() {
         env = env.set("ISOCAST_SOCKET", g.socket) catch {

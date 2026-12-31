@@ -39,7 +39,10 @@ priv fn emit_json_raw(mut ctx: Ctx, raw: [u8], in_stream: bool, pretty: bool) ->
     scrubber_seed_env(mut ctx.scrub)
     let scrubbed = std.bytes.Bytes.new()
     let did = scrub_json_into(ctx.scrub, raw, in_stream, mut scrubbed)
-    let src = if did { scrubbed.view_of() } else { raw }
+    write_json_line(if did { scrubbed.view_of() } else { raw }, pretty)
+}
+
+priv fn write_json_line(src: [u8], pretty: bool) -> Result<bool, str> needs { std.os.Libc } {
     if pretty {
         let out = std.bytes.Bytes.with_capacity(src.len() + 64)
         let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
@@ -143,22 +146,60 @@ priv fn push_cover_text(mut out: str, c: std.json.DocNode) {
 
 priv fn push_stream_line(mut out: str, s: std.json.DocNode) {
     let id = j_str(s, "id")
+    let canvas = j_str(s, "canvas")
     let state = j_str(s, "state")
-    let svc = j_str(s, "service")
-    let srv = j_str(s, "server")
-    let label = if id.is_empty() { "main" } else { id }
-    out.push("stream $label: $state")
-    if !svc.is_empty() { out.push(" ($svc)") }
-    if !srv.is_empty() { out.push(" -> $srv") }
-    if !j_bool(s, "key_set", true) { out.push(" [no key]") }
-    let vkbps = j_f64(s, "video_kbps", 0.0)
-    let drop = j_u64(s, "dropped_frames", 0)
-    if state == "live" || vkbps > 0.0 {
-        out.push(" ${fmt_f1(vkbps)} kb/s, $drop dropped")
+    let server = j_str(s, "server")
+    let active = state == "live" || state == "connecting" || state == "reconnecting"
+    let main = id.is_empty() || id == "main"
+    let primary = canvas.is_empty() || canvas == "main"
+    out.push(if primary { "Stream" } else if canvas == "vertical" { "Vertical stream" } else { "Canvas $canvas stream" })
+    if !main { out.push(" to $id") }
+    out.push(" $state: ${j_str(s, "service")} (${if server.is_empty() { "no server" } else { server }})")
+    if !active && !j_bool(s, "enabled", true) { out.push("; turned off") }
+    if !j_bool(s, "key_set", false) && j_str(s, "key_problem").is_empty() {
+        out.push("; no stream key set (`isocast stream key set")
+        if !primary { out.push(" --canvas $canvas") }
+        if !main { out.push(" --destination $id") }
+        out.push("`)")
     }
-    let err = j_str(s, "last_error")
-    if !err.is_empty() { out.push(" error: $err") }
     out.push("\n")
+    let sent = j_u64(s, "frames_sent", 0)
+    let secs = j_f64(s, "elapsed_seconds", 0.0)
+    if state != "offline" || sent > 0 {
+        let target = "target ${j_u64(s, "target_video_kbps", 0)} + ${j_u64(s, "target_audio_kbps", 0)}"
+        out.push("  ${dimensions_text(s)} at ${j_u64(s, "fps", 0)} fps for ${whole(secs)} s: ")
+        if !active && sent > 0 && secs > 0.0 {
+            let average = j_f64(s, "bytes_sent", 0.0) * 0.008 / secs
+            out.push("${whole(average)} kb/s sent on average ($target)\n")
+        } else {
+            let video = whole(j_f64(s, "video_kbps", 0.0))
+            let audio = whole(j_f64(s, "audio_kbps", 0.0))
+            let total = whole(j_f64(s, "total_kbps", 0.0))
+            out.push("$video kb/s video + $audio kb/s audio ($total kb/s sent; $target)\n")
+        }
+        let dropouts = counted(j_u64(s, "audio_dropouts", 0), "audio dropout")
+        let reconnects = counted(j_u64(s, "reconnects", 0), "reconnect")
+        let congestion = whole(j_f64(s, "congestion", 0.0) * 100.0)
+        out.push("  ${counted(sent, "frame")} sent, ${j_u64(s, "dropped_frames", 0)} dropped, $dropouts, congestion $congestion%, $reconnects\n")
+    }
+    if state == "reconnecting" {
+        let since = j_str(s, "since")
+        let at = j_str(s, "next_retry_at")
+        out.push("  reconnecting since ${if since.is_empty() { "unknown time" } else { since }}; ")
+        if at.is_empty() { out.push("trying now\n") }
+        else if s.get("next_retry_in_seconds") is .Some(v) && v.as_f64() is .Some(t) {
+            out.push("next try in ${fmt_f1(if t > 0.0 { t } else { 0.0 })} s ($at)\n")
+        } else { out.push("next try at $at\n") }
+    }
+    let lost = j_u64(s, "outage_frames", 0)
+    let down = j_f64(s, "outage_seconds", 0.0)
+    if lost > 0 || down > 0.0 { out.push("  Network outages: ${counted(lost, "frame")} lost, ${fmt_f1(down)} s reconnecting\n") }
+    if !j_str(s, "last_error").is_empty() { out.push("  last error: ${j_str(s, "last_error")}\n") }
+    if !j_str(s, "key_problem").is_empty() { out.push("  ${j_str(s, "key_problem")}\n") }
+    if j_bool(s, "vod_track", false) { out.push("  Sending a separate Twitch VOD audio track.\n") }
+    for key in ["vod_warning", "bitrate_warning"] {
+        if !j_str(s, key).is_empty() { out.push("  warning: ${j_str(s, key)}\n") }
+    }
 }
 
 priv fn push_applied_text(mut out: str, a: std.json.DocNode) {
@@ -188,12 +229,15 @@ priv fn push_applied_text(mut out: str, a: std.json.DocNode) {
 priv fn push_switched_text(mut out: str, s: std.json.DocNode) {
     let sc = j_str(s, "scene")
     let cv = j_str(s, "canvas")
-    out.push("Scene \"$sc\" on air")
-    if !cv.is_empty() && cv != "main" { out.push(" (canvas $cv)") }
+    out.push("Scene ${std.json.encode(js(sc))} on air")
+    if !cv.is_empty() && cv != "main" { out.push(" on the $cv canvas") }
     if s.get("transition") is .Some(tv) && tv.is_object() {
         let k = j_str(tv, "kind")
         let ms = j_u64(tv, "duration_ms", 0)
-        if !k.is_empty() { out.push(" with $ms ms $k") }
+        if !k.is_empty() { out.push(" with a $ms ms $k") }
+    }
+    if s.get("take") is .Some(take) && !take.is_null() && s.get("time_seconds") is .Some(time) && time.as_f64() is .Some(t) {
+        out.push(" at ${fmt_f2(t)} s in take ${scalar_text(take)}")
     }
     if j_bool(s, "covered", false) { out.push(" [covered]") }
     out.push("\n")

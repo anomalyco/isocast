@@ -1,0 +1,295 @@
+/// Argument decoding for the unary RPC table. Values remain typed until the
+/// final, compact JSON write. Never interpolate a user value into a wire frame.
+namespace isocast_ctl
+
+priv struct CommandError { pub code: u8, pub message: str }
+
+priv fn invalid_arg(s: str) -> CommandError { CommandError { code: EXIT_USAGE, message: s.clone() } }
+priv fn failed(s: str) -> CommandError { CommandError { code: EXIT_ERR, message: s.clone() } }
+
+priv fn js(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn jb(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn ju(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let obj = std.json.object()
+    for (key, v) in fields { obj.push(key, v) }
+    obj.finish()
+}
+
+priv fn array(rows: [std.json.Value]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(row.clone()) }
+    .List { items }
+}
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    if v is .List { items: xs } {
+        for i in 0..xs.len() { rows.push(xs.get(i).clone()) }
+    }
+    rows
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+/// At most one entry per declared option. Only the few documented repeat
+/// options accumulate arrays. Removal is useful for client-only options.
+priv struct Params {
+    pub fields: Vec<(str, std.json.Value)> = [],
+}
+
+priv fn arg_has(p: Params, key: str) -> bool {
+    for (k, _) in p.fields { if k == key { return true } }
+    false
+}
+
+priv fn arg_get(p: Params, key: str) -> std.json.Value {
+    for (k, v) in p.fields { if k == key { return v.clone() } }
+    .Null
+}
+
+priv fn arg_strval(p: Params, key: str) -> str { arg_get(p, key).as_str() ?? "" }
+
+priv fn arg_take(mut p: Params, key: str) -> std.json.Value {
+    for i in 0..p.fields.len() {
+        if p.fields[i].0 == key {
+            let (_, val) = p.fields.remove(i) ?? return .Null
+            return val
+        }
+    }
+    .Null
+}
+
+priv fn arg_put(mut p: Params, key: str, v: std.json.Value) {
+    let _ = arg_take(mut p, key)
+    p.fields.push((key.clone(), v.clone()))
+}
+
+priv fn arg_rename(mut p: Params, from: str, to: str) {
+    if arg_has(p, from) {
+        let val = arg_take(mut p, from)
+        arg_put(mut p, to, val)
+    }
+}
+
+priv fn arg_conflict(p: Params, a: str, b: str) fails { CommandError } {
+    if arg_has(p, a) && arg_has(p, b) { fail invalid_arg("choose only one of ${a.replace("_", "-")} and ${b.replace("_", "-")}") }
+}
+
+priv fn arg_pair(mut p: Params, yes: str, no: str, name: str) fails { CommandError } {
+    arg_conflict(p, yes, no)?
+    if arg_has(p, yes) || arg_has(p, no) {
+        let value = arg_has(p, yes)
+        let _ = arg_take(mut p, if value { yes } else { no })
+        arg_put(mut p, name, jb(value))
+    }
+}
+
+priv fn local_path(raw: str, obs: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { CommandError } {
+    if raw.is_empty() { fail invalid_arg("path must not be empty") }
+    if raw.starts_with("/") { return raw.clone() }
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std.sys.home_dir() ?? fail failed("cannot resolve home directory")
+        return if raw == "~" { home } else { std.path.join(home, raw[2..raw.len()].clone()) }
+    }
+    if obs && !raw.contains("/") && (try std.sys.Fs.stat(raw)).is_err() { return raw.clone() }
+    let cwd = std.sys.cwd() catch { e => fail failed("working directory: ${e.kind.message()}") }
+    std.path.join(cwd, raw)
+}
+
+priv fn unsigned_arg(key: str, raw: str, kind: str) -> u64 fails { CommandError } {
+    let n = std.num.parse_u64(raw) ?? fail invalid_arg("$key: expected an unsigned integer")
+    if (kind == "u32" && n > 4294967295) || (kind == "port" && n > 65535) {
+        fail invalid_arg("$key: number out of range for $kind")
+    }
+    n
+}
+
+priv fn number_arg(key: str, raw: str) -> std.json.Value fails { CommandError } {
+    let n = std.num.parse_f64(raw) ?? fail invalid_arg("$key: expected a number")
+    if !std.f64.is_finite(n) { fail invalid_arg("$key: expected a finite number") }
+    std.json.Value.from_f64(n)
+}
+
+priv fn checked_doc(mut ctx: Ctx, key: str, bytes: [u8]) -> std.json.Doc
+    needs { std.sys.Random } fails { CommandError }
+{
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(bytes, opts) catch {
+        e => fail invalid_arg("$key: invalid JSON at byte ${e.offset()}"),
+    }
+    if check_and_learn_json(mut ctx.scrub, doc.root(), false, 0) is .Err(e) {
+        fail invalid_arg("$key: $e")
+    }
+    doc
+}
+
+priv fn checked_json(mut ctx: Ctx, key: str, bytes: [u8]) -> std.json.Value
+    needs { std.sys.Random } fails { CommandError }
+{
+    let doc = checked_doc(mut ctx, key, bytes)?
+    doc.root().to_value()
+}
+
+priv fn input_bytes(key: str, raw: str, literal: bool) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Fs } fails { CommandError }
+{
+    let b = if raw == "-" {
+        let .Ok(bytes) = read_stdin_bounded(MAX_MSG_BYTES) else { fail failed("$key: cannot read stdin (32 MiB maximum)") }
+        bytes
+    } else if literal {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(raw)
+        bytes
+    } else {
+        std.sys.Fs.read_regular_bounded(raw, MAX_MSG_BYTES) catch {
+            e => fail failed("$key: cannot read $raw: ${e.kind.message()}"),
+        }
+    }
+    b
+}
+
+priv fn input_json(mut ctx: Ctx, key: str, raw: str, literal: bool) -> std.json.Value
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    let b = input_bytes(key, raw, literal)?
+    let result = try checked_json(mut ctx, key, b.view_of())
+    b.zeroize()
+    match result { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn arg_value(mut ctx: Ctx, key: str, kind: str, raw: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    if kind == "flag" { return jb(true) }
+    if kind == "text" { return js(raw) }
+    if kind == "canvas" {
+        if !valid_canvas(raw) { fail invalid_arg("$key: expected [a-z0-9-]{1,32}") }
+        return js(raw)
+    }
+    if kind == "uint" || kind == "u32" || kind == "port" { return ju(unsigned_arg(key, raw, kind)?) }
+    if kind == "number" { return number_arg(key, raw)? }
+    if kind == "i32" {
+        let n = std.num.parse_i64(raw) ?? fail invalid_arg("$key: expected an integer")
+        if n < -2147483648 || n > 2147483647 { fail invalid_arg("$key: outside signed 32-bit range") }
+        return std.json.Value.from_i64(n)
+    }
+    if kind == "bool" || kind == "?bool" {
+        if raw != "true" && raw != "false" { fail invalid_arg("$key: choose true or false") }
+        return jb(raw == "true")
+    }
+    if kind == "json" {
+        let v = checked_json(mut ctx, key, std.bytes.of_str(raw).view_of())?
+        if !v.is_object() { fail invalid_arg("$key: expected a JSON object") }
+        return v
+    }
+    if kind == "path" || kind == "obs" {
+        if key == "music" && raw.trim().is_empty() { return js(raw) }
+        return js(local_path(raw, kind == "obs")?)
+    }
+    let choices = if kind == "service" { "twitch|youtube|facebook|custom|kick" }
+        else if kind == "permission" || kind == "?permission" { "screen_recording|camera|microphone|system_audio" }
+        else { kind.clone() }
+    let v = if kind == "service" || key == "goal" { std.text.ascii_lower_str(raw.trim()) } else { raw.clone() }
+    if !choices.split("|").contains(v) { fail invalid_arg("$key: choose ${choices.replace("|", ", ")}") }
+    js(v)
+}
+
+priv fn parse_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> Params
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    let words = spec.split(" ")
+    let pos: Vec<str> = []
+    let flags: Vec<str> = []
+    for i in 1..words.len() {
+        if words[i].starts_with("--") { flags.push(words[i].clone()) }
+        else { pos.push(words[i].clone()) }
+    }
+    let p = Params {}
+    let i: u64 = 0
+    let n: u64 = 0
+    let literal = false
+    while i < args.len() {
+        let token = args[i]
+        i += 1
+        if !literal && token == "--" { literal = true; continue }
+        let raw = ""
+        let name = ""
+        let kind = "text"
+        if !literal && token.starts_with("-") && token != "-" {
+            let flag = token.clone()
+            let inline = false
+            if (try std.text.split_once(token, "=")) is .Ok(pair) {
+                flag = pair.before.clone()
+                raw = pair.after.clone()
+                inline = true
+            }
+            if flag == "-o" && path != "project export-nle" { flag = "--output" }
+            if flag == "-m" && path == "apply" { flag = "--message" }
+            if flag == "--back-seconds" && path == "marker" { flag = "--back" }
+            if flag == "--hash-paths" { flag = "--private" }
+            let index = flags.find_index { f => f == flag || f.starts_with("$flag=") }
+            let .Some(j) = index else {
+                fail invalid_arg("unexpected option; valid options: ${std.text.join(flags, " ")} --json")
+            }
+            name = flag[2..flag.len()].clone()
+            if flags[j] == flag {
+                if inline { fail invalid_arg("$flag takes no value") }
+                kind = "flag"
+            } else {
+                kind = flags[j][(flag.len() + 1)..flags[j].len()].clone()
+                if !inline {
+                    let missing = i >= args.len() || (args[i].starts_with("-") && args[i] != "-"
+                        && kind != "number" && kind != "i32" && name != "frame")
+                    if !missing { raw = args[i].clone(); i += 1 }
+                    else if kind == "?bool" { raw = "true" }
+                    else if kind == "?permission" || kind == "?csv" { raw = "" }
+                    else { fail invalid_arg("$flag requires a value ($kind)") }
+                }
+            }
+        } else {
+            if n >= pos.len() { fail invalid_arg("unexpected argument; run `$path --help` for usage") }
+            let value = pos[n]
+            let many = value.starts_with("*") || value.starts_with("+")
+            let stripped = if many || value.starts_with("?") { value[1..value.len()].clone() } else { value.clone() }
+            if (try std.text.split_once(stripped, "=")) is .Ok(pair) {
+                name = pair.before.clone()
+                kind = pair.after.clone()
+            } else {
+                name = stripped.clone()
+            }
+            if many { kind = "list" } else { n += 1 }
+            raw = token.clone()
+        }
+        let key = name.replace("-", "_")
+        if kind == "list" || kind == "csv" || kind == "?csv" {
+            if kind == "?csv" && arg_has(p, key) { fail invalid_arg("--$name: supplied more than once") }
+            let values = items(arg_get(p, key))
+            if kind == "list" { values.push(js(raw)) }
+            else {
+                for part in raw.split(",") {
+                    let item = part.trim()
+                    if item.is_empty() && kind == "?csv" { continue }
+                    if name == "include" {
+                        let source = std.text.ascii_lower_str(item)
+                        if source != "markers" && source != "scenes" { fail invalid_arg("--include: choose markers or scenes") }
+                        values.push(js(source))
+                    } else { values.push(js(item)) }
+                }
+            }
+            arg_put(mut p, key, array(values.view_of()))
+        } else {
+            if arg_has(p, key) { fail invalid_arg("--$name: supplied more than once") }
+            if kind == "?permission" && raw.is_empty() { arg_put(mut p, key, .Null) }
+            else { arg_put(mut p, key, arg_value(mut ctx, name, kind, raw)?) }
+        }
+    }
+    if n < pos.len() && !pos[n].starts_with("?") && !pos[n].starts_with("*") {
+        if !pos[n].starts_with("+") || !arg_has(p, pos[n][1..pos[n].len()]) {
+            fail invalid_arg("missing ${pos[n]}; run `$path --help` for usage")
+        }
+    }
+    p
+}

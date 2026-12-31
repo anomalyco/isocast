@@ -73,8 +73,10 @@ isocast-mcp [--tools compact|chat|all] [--engine NAME]
 - Connects to `isocastd` only when a daemon-backed tool is called; policy checks
   run before connecting. If `isocastd` is stopped, returns a clean error
   without launching it (`shutdown_if_idle` returns `{"stopped":true}`).
-- `run` delegates to `isocast mcp`, so QuickJS scripts currently enforce the
-  host `isocast` binary's `call_engine_for_mcp` policy. Daemon-side enforcement
+- `run` delegates to `isocast --engine local mcp`, so QuickJS scripts enforce the
+  host `isocast` binary's `call_engine_for_mcp` policy. The explicit engine
+  prevents an inherited remote selection from changing the script target.
+  Daemon-side enforcement
   remains required for `snapshot` `hidden_apps`/cover, `apply`
   `recording.folder` and `stream.server`, `history_restore`, and
   `hotkeys_input`.

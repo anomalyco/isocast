@@ -1,0 +1,231 @@
+/// Execute validated local CLI commands. All compound operations use one
+/// connection. Never retry a mutation or delegate after sending it.
+namespace isocast_ctl
+
+priv fn cmd_rpc(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock }
+{
+    execute_leaf(mut ctx, path, spec, args) catch {
+        e => emit_err(mut ctx, "$path: ${e.message}", e.code),
+    }
+}
+
+/// A Rust unit variant takes no `params` at all; its struct variants with
+/// all defaults still take an object. Use the same distinction on the wire.
+priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcReply
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    if p.fields.is_empty() && secret.is_empty() {
+        match method {
+            "start" | "doctor" | "tune" | "snapshot" | "estimate_capacity" | "speed_test"
+            | "bug_report" | "logs" | "folder_roots_set" | "stream_key_clear" | "init_setup" => {},
+            _ => return call_no_params(mut ctx, method),
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    for (k, v) in p.fields {
+        if !first { b.push_byte(',') }
+        first = false
+        std.json.push_str(mut b, k)
+        b.push_byte(':')
+        b.push_str(std.json.encode(v))
+    }
+    if !secret.is_empty() {
+        // Read directly into a bounded, erasable buffer. No secret in argv,
+        // diagnostics, the parsed option map or an intermediate JSON string.
+        let input = match read_stdin_bounded(MAX_MSG_BYTES) {
+            .Ok(x) => x,
+            .Err(msg) => fail failed(msg),
+        }
+        let value = std.bytes.to_str(std.bytes.trim_ascii(input.view_of())) catch {
+            std.Malformed { .. } => { input.zeroize(); fail failed("stdin: expected UTF-8") },
+        }
+        input.zeroize()
+        if value.is_empty() || value.len() > MAX_SECRET_LEN {
+            std.text.zeroize(mut value)
+            fail failed("stdin: expected a non-empty $secret (up to $MAX_SECRET_LEN bytes)")
+        }
+        scrubber_seed_env(mut ctx.scrub)
+        ctx.scrub.list.push(value.clone())
+        if !first { b.push_byte(',') }
+        std.json.push_str(mut b, secret)
+        b.push_byte(':')
+        std.json.push_str(mut b, value)
+        std.text.zeroize(mut value)
+    }
+    b.push_byte('}')
+    let r = call_params(mut ctx, method, b.view_of(), true)
+    b.zeroize()
+    r
+}
+
+priv fn page_history(mut ctx: Ctx, id: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    let page = Params {}
+    arg_put(mut page, "limit", ju(200))
+    loop {
+        let r = rpc_request(mut ctx, "history_list", page, "")?
+        if !r.ok { return emit_rpc_err(mut ctx, r) }
+        let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid history page") }
+        let last = ""
+        if doc.root().get("versions") is .Some(versions) {
+            let it = versions.elems()
+            while it.next(versions) is .Some(row) {
+                last = j_str(row, "id")
+                if last == id { return emit_result(mut ctx, "history show", row, false) }
+            }
+        }
+        if !j_bool(doc.root(), "more", false) || last.is_empty() { fail failed("unknown setup version $id") }
+        if last == arg_strval(page, "before") { fail failed("history_list: cursor did not advance") }
+        arg_put(mut page, "before", js(last))
+    }
+}
+
+priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CommandError }
+{
+    let follow = arg_take(mut p, "follow").as_bool() ?? false
+    loop {
+        let r = rpc_request(mut ctx, "logs", p, "")?
+        if !r.ok { return emit_rpc_err(mut ctx, r) }
+        let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid logs page") }
+        let .Some(records) = doc.root().get("records") else { fail failed("logs: missing records") }
+        let it = records.elems()
+        while it.next(records) is .Some(row) {
+            let write = if ctx.g.json {
+                emit_json_raw(mut ctx, row.raw_bytes(), false, false)
+            } else {
+                scrubber_seed_env(mut ctx.scrub)
+                let clean = std.bytes.Bytes.new()
+                write_scrubbed_node(ctx.scrub, row, false, mut clean)
+                let .Ok(decoded) = parse_doc(clean.view_of()) else { fail failed("logs: invalid record") }
+                let record = decoded.root()
+                let level = pad_right(j_str(record, "level"), 5)
+                let fields = if record.get("fields") is .Some(v) { std.json.encode(v.to_value()) } else { "null" }
+                let line = "${j_str(record, "time")} $level ${j_str(record, "process")} [${j_str(record, "component")}] ${j_str(record, "message")} $fields"
+                write_line_checked(mut ctx, line)
+            }
+            match write {
+                .Ok(false) => return EXIT_OK,
+                .Ok(true) => {},
+                .Err(e) => fail failed(e),
+            }
+        }
+        if !follow { return EXIT_OK }
+        let .Some(cursor) = doc.root().get("cursor") else { fail failed("logs: missing follow cursor") }
+        if !cursor.is_object() { fail failed("logs: expected an object cursor") }
+        arg_put(mut p, "cursor", cursor.to_value())
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+priv fn read_field(mut ctx: Ctx, method: str, key: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { CommandError }
+{
+    let r = call_no_params(mut ctx, method)
+    if !r.ok { fail CommandError { code: if r.unreachable { EXIT_UNREACHABLE } else { EXIT_ERR }, message: r.err.clone() } }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("$method: unreadable reply") }
+    let .Some(value) = doc.root().get(key) else { fail failed("$method: missing $key") }
+    value.to_value()
+}
+
+priv fn confirm_exit(fd: i32) needs { std.os.Libc } fails { CommandError } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 45000) catch {
+        e => fail failed("waiting for engine exit: ${e.message()}"),
+    }
+    if ready == 0 { fail failed("daemon did not close the connection after idle shutdown") }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(1, 0)
+    let n = std.os.Libc.read(fd, mut buf.slice_mut(0, 1)) catch {
+        e => fail failed("waiting for engine exit: ${e.message()}"),
+    }
+    if n != 0 { fail failed("expected EOF after idle shutdown") }
+}
+
+priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock }
+    fails { CommandError }
+{
+    let p = parse_leaf(mut ctx, path, spec, args)?
+    if needs_rust(path, p, ctx.g.json) { return delegate_exec(ctx.g) }
+    let method = spec.split(" ")[0].clone()
+    if path == "apply" { return apply_change(mut ctx, mut p)? }
+    if method == "apply" || path == "app list" { return live_command(mut ctx, path, mut p)? }
+    if path == "history show" { return page_history(mut ctx, arg_strval(p, "id"))? }
+    let data_key = if path == "data set" { arg_strval(p, "key") } else { "" }
+    translate(mut ctx, path, mut method, mut p)?
+    let secret = if method == "stream_key_set" { "key" }
+        else if method == "websocket_enable" && arg_has(p, "password") { "password" } else { "" }
+    if !secret.is_empty() {
+        // Only the full CLI has a terminal echo guard. Never read a tty in
+        // canonical echo mode; switch before consuming a single input byte.
+        if std.sys.Stdio.is_tty(0) { return delegate_exec(ctx.g) }
+        let _ = arg_take(mut p, "password")
+    }
+    if path == "logs" || path == "report" {
+        // The full client can also read the local log store offline.
+        if conn_ensure(mut ctx.conn) is .Err(e) {
+            if e.not_running { return delegate_exec(ctx.g) }
+            return emit_rpc_err(mut ctx, e)
+        }
+        if path == "logs" { return log_records(mut ctx, mut p)? }
+    }
+    if method == "library_get" && !arg_has(p, "id") {
+        let kind = arg_strval(p, "kind")
+        let id = read_field(mut ctx, "library", kind)?
+        if !id.is_str() { fail failed("no $kind in use; give an id") }
+        arg_put(mut p, "id", id)
+    }
+    if path == "hotkeys defaults" {
+        let defaults = read_field(mut ctx, "hotkeys_actions", "defaults")?
+        if !defaults.is_object() { fail failed("hotkeys_actions: expected default bindings") }
+        p = Params {}
+        arg_put(mut p, "bindings", defaults)
+    }
+    let hold = arg_take(mut p, "hold_ms").as_u64()
+    if hold is .Some(ms) && ms > 9223372036854 { fail invalid_arg("--hold-ms: duration too long") }
+    let all = if path == "vst3 params" { arg_take(mut p, "all").as_bool() ?? false } else { false }
+    let output = arg_take(mut p, "output")
+    let r = rpc_request(mut ctx, method, p, secret)?
+    if !r.ok {
+        if r.not_running && path == "engine stop" { return emit_value(mut ctx, path, .Null, false) }
+        if r.not_running && path == "engine shutdown" { return emit_value(mut ctx, path, object([("stopped", jb(true))]), false) }
+        return emit_rpc_err(mut ctx, r)
+    }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("unreadable daemon response") }
+    let node = doc.root()
+    if path == "snapshot" || path == "frame" { return save_image(mut ctx, path, node, output)? }
+    if path == "engine shutdown" {
+        confirm_exit(ctx.conn.fd)?
+        return emit_value(mut ctx, path, object([("stopped", jb(true))]), false)
+    }
+    if hold is .Some(ms) {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        arg_put(mut p, "phase", js("release"))
+        let released = rpc_request(mut ctx, method, p, "")?
+        if !released.ok { return emit_rpc_err(mut ctx, released) }
+        let .Ok(d) = parse_doc(released.result.view_of()) else { fail failed("unreadable release response") }
+        let both = object([("press", node.to_value()), ("release", d.root().to_value())])
+        return emit_value(mut ctx, path, both, false)
+    }
+    if method == "websocket_enable" && secret.is_empty() && !arg_has(p, "no_password")
+        && !j_str(node, "generated_password").is_empty() { return first_password(mut ctx, node) }
+    if method == "library_get" && output.as_str() is .Some(dest) { return export_document(mut ctx, path, node, dest)? }
+    if !ctx.g.json && (path == "data set" || path == "data delete") {
+        return emit_text(mut ctx, data_change(path, node, data_key, arg_get(p, "keys")))
+    }
+    if !ctx.g.json && method == "open_permission_settings" {
+        let label = permission_name(arg_strval(p, "permission"))
+        return emit_text(mut ctx, "Opened System Settings at $label; turn the Isocast engine's app on there.\n")
+    }
+    if path == "canvas list" && ctx.g.json {
+        if node.get("canvases") is .Some(v) { return emit_result(mut ctx, path, v, false) }
+        return emit_value(mut ctx, path, array([]), false)
+    }
+    if path == "report" && arg_has(p, "preview") { ctx.g.json = true }
+    emit_result(mut ctx, path, node, all)
+}
