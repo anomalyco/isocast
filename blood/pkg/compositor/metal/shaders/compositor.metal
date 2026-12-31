@@ -1,6 +1,25 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// One register for flags and geometry, then ten colour / filter registers.
+// See compositor.ShaderParams for the shared bit assignments and units.
+struct LayerEffects {
+    uint flags;
+    float width;
+    float offset_x;
+    float offset_y;
+    float4 border;
+    float4 background;
+    float4 picture;
+    float4 correction;
+    float4 hue;
+    float4 multiply;
+    float4 add;
+    float4 key_color;
+    float4 key_range;
+    float4 key_adjust;
+};
+
 struct LayerUniforms {
     float4 dst_px;        // x, y, w, h in render-target pixels
     float4 src_uv;        // u, v, uw, vh in [0, 1]
@@ -16,6 +35,7 @@ struct LayerUniforms {
     uint   frame_hi;
     uint   seed;
     uint   filter_tag;
+    LayerEffects fx;
 };
 
 struct PackParams {
@@ -43,7 +63,6 @@ struct ScaleParams {
 struct VSOut {
     float4 pos    [[position]];
     float2 uv;
-    float2 src_uv;
 };
 
 struct FullVSOut {
@@ -57,6 +76,13 @@ vertex VSOut vs_quad(uint vid [[vertex_id]], constant LayerUniforms &u [[buffer(
         float2(1.0f, 0.0f), float2(1.0f, 1.0f), float2(0.0f, 1.0f),
     };
     float2 p = kCorner[vid];
+    // Grow geometry without stretching the local mask or source UVs.
+    uint flags = u.fx.flags;
+    float margin = u.corner_radius > 0.0f || (flags & 16u) != 0u ? 2.0f : 0.0f;
+    if ((flags & 32u) != 0u) {
+        margin = 2.0f + 1.5f * u.fx.width + max(abs(u.fx.offset_x), abs(u.fx.offset_y));
+    }
+    p += (2.0f * p - 1.0f) * margin / max(u.dst_px.zw, 0.0001f);
     float2 local_px = (p - 0.5f) * u.dst_px.zw;
     float c = cos(u.rotation_rad);
     float s = sin(u.rotation_rad);
@@ -72,7 +98,6 @@ vertex VSOut vs_quad(uint vid [[vertex_id]], constant LayerUniforms &u [[buffer(
     VSOut o;
     o.pos = float4(ndc_x, ndc_y, 0.0f, 1.0f);
     o.uv = p;
-    o.src_uv = u.src_uv.xy + p * u.src_uv.zw;
     return o;
 }
 
@@ -228,34 +253,104 @@ static inline float3 eval_test_pattern(float2 uv, uint frame_lo, uint frame_hi, 
     return col;
 }
 
-// --- Composite layer fragment shader (Normal / Additive / Multiply blended via PSO) ---
+float box_distance(float2 p, float2 extent, float radius_px) {
+    float r = min(radius_px, min(extent.x, extent.y));
+    float2 q = abs(p) - extent + r;
+    return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - r;
+}
+
+float coverage(float d) {
+    return clamp(0.5f - d / max(fwidth(d), 0.0001f), 0.0f, 1.0f);
+}
+
+// Gaussian CDF along the rounded-box normal, sigma = blur / 2.
+float shadow_alpha(float d, float blur) {
+    if (blur <= 0.0f) return coverage(d);
+    float x = d / (max(0.5f * blur, 0.01f) * 1.41421356f);
+    float a = min(abs(x), 5.0f);
+    float t = 1.0f + a * (0.278393f + a * (0.230389f + a * (0.000972f + a * 0.078108f)));
+    float t2 = t * t;
+    return 0.5f - 0.5f * sign(x) * (1.0f - 1.0f / (t2 * t2));
+}
+
+float luma709(float3 rgb) {
+    return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+float3 adjust_color(float3 rgb, float4 p) {
+    float3 lifted = pow(max(rgb, float3(0.0f, 0.0f, 0.0f)), p.xxx);
+    return (lifted - 0.5f) * p.y + 0.5f + p.z;
+}
+
+float4 correct_color(float4 c, constant LayerEffects &fx) {
+    float3 rgb = adjust_color(c.rgb, fx.correction);
+    float y = luma709(rgb);
+    rgb = mix(float3(y, y, y), rgb, fx.correction.w);
+    float3 h = fx.hue.xyz;
+    rgb = float3(dot(h, rgb), dot(h.zxy, rgb), dot(h.yzx, rgb));
+    rgb = rgb * fx.multiply.rgb + fx.add.rgb;
+    return clamp(float4(rgb, c.a * fx.multiply.a * fx.hue.w), 0.0f, 1.0f);
+}
+
+float4 key_pixel(float4 c, uint mode, constant LayerEffects &fx) {
+    float4 k = fx.key_color;
+    float y = luma709(c.rgb);
+    if (mode == 3u) {
+        float below = k.y > 0.0f ? smoothstep(0.0f, max(k.y, 1e-8f), k.x - y) : step(y, k.x);
+        float above = k.w > 0.0f ? smoothstep(0.0f, max(k.w, 1e-8f), y - k.z) : step(k.z, y);
+        return float4(c.rgb, c.a * below * above);
+    }
+    float4 limits = fx.key_range;
+    float3 rgb = c.rgb;
+    float d;
+    if (mode == 1u) {
+        float2 ch = float2((rgb.b - y) / 1.8556f, (rgb.r - y) / 1.5748f);
+        d = distance(ch, k.xy);
+        float spill = 1.0f - smoothstep(limits.x, limits.x + limits.y + limits.z, d);
+        float len = length(k.xy);
+        if (len > 0.0001f) {
+            float2 dir = k.xy / max(len, 0.0001f);
+            ch -= dir * max(dot(ch, dir), 0.0f) * spill;
+        }
+        float r = y + 1.5748f * ch.y;
+        float b = y + 1.8556f * ch.x;
+        rgb = float3(r, (y - 0.2126f * r - 0.0722f * b) / 0.7152f, b);
+    } else {
+        d = distance(rgb, k.rgb);
+    }
+    float keep = smoothstep(limits.x, limits.x + limits.y, d);
+    return clamp(float4(adjust_color(rgb, fx.key_adjust), c.a * keep * limits.w), 0.0f, 1.0f);
+}
+
 fragment half4 fs_layer(
     VSOut in [[stage_in]],
     constant LayerUniforms &u [[buffer(0)]],
     texture2d<float> tex0 [[texture(0)]],
     texture2d<float> tex1 [[texture(1)]])
 {
-    float mask = 1.0f;
-    if (u.corner_radius > 0.0f) {
-        float2 sz = max(u.dst_px.zw, float2(1.0f));
-        float r = min(u.corner_radius, min(sz.x, sz.y) * 0.5f);
-        float2 p = (in.uv - 0.5f) * sz;
-        float2 q = abs(p) - (sz * 0.5f - r);
-        float d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
-        mask = 1.0f - smoothstep(-0.75f, 0.75f, d);
-        if (mask <= 0.0005f) discard_fragment();
+    uint flags = u.fx.flags;
+    float2 local_uv = in.uv;
+    float2 dims = u.dst_px.zw;
+    float2 picture_uv = local_uv;
+    float inset = 1.0f;
+    if ((flags & 128u) != 0u) {
+        float4 rect = u.fx.picture;
+        float2 outside = max(rect.xy - local_uv, local_uv - rect.xy - rect.zw);
+        float2 across = clamp(0.5f - outside / max(fwidth(local_uv), 1e-8f), 0.0f, 1.0f);
+        inset = across.x * across.y;
+        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8f), 0.0f, 1.0f);
     }
-
+    float2 st = u.src_uv.xy + picture_uv * u.src_uv.zw;
     float4 col = float4(0.0f, 0.0f, 0.0f, 1.0f);
     if (u.kind == 0u) {
         col = u.solid_rgba;
     } else if (u.kind == 1u) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        col = tex0.sample(s, in.src_uv);
+        col = tex0.sample(s, st);
     } else if (u.kind == 2u) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float y_raw = tex0.sample(s, in.src_uv).r * 255.0f;
-        float2 uv_raw = tex1.sample(s, in.src_uv).rg * 255.0f;
+        float y_raw = tex0.sample(s, st).r * 255.0f;
+        float2 uv_raw = tex1.sample(s, st).rg * 255.0f;
         float y, cb, cr;
         if (u.range == 1u) {
             y  = y_raw * (1.0f / 255.0f);
@@ -269,8 +364,8 @@ fragment half4 fs_layer(
         col = float4(ycbcr_to_rgb(y, cb, cr, u.matrix), 1.0f);
     } else if (u.kind == 3u) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float y_code = tex0.sample(s, in.src_uv).r * (65535.0f / 64.0f);
-        float2 uv_code = tex1.sample(s, in.src_uv).rg * (65535.0f / 64.0f);
+        float y_code = tex0.sample(s, st).r * (65535.0f / 64.0f);
+        float2 uv_code = tex1.sample(s, st).rg * (65535.0f / 64.0f);
         float y, cb, cr;
         if (u.range == 1u) {
             y  = y_code * (1.0f / 1023.0f);
@@ -287,11 +382,50 @@ fragment half4 fs_layer(
         float v = clamp((in.pos.x - 0.5f) / max(u.canvas_px.x - 1.0f, 1.0f), 0.0f, 1.0f);
         col = float4(v, v, v, 1.0f);
     } else {
-        col = float4(eval_test_pattern(in.uv, u.frame_lo, u.frame_hi, u.seed), 1.0f);
+        col = float4(eval_test_pattern(st, u.frame_lo, u.frame_hi, u.seed), 1.0f);
     }
 
-    float out_a = clamp(col.a * u.opacity * mask, 0.0f, 1.0f);
-    return half4(half3(col.rgb), half(out_a));
+
+    // Uniform for the draw. Ordinary layers need only the decoded sample
+    // and the pipeline's premultiplied blend equation.
+    if ((flags & 255u) == 0u && u.corner_radius <= 0.0f) {
+        float alpha = clamp(col.a, 0.0f, 1.0f) * u.opacity;
+        col = float4(col.rgb * alpha, alpha);
+        if ((flags & 256u) != 0u) col.rgb += 1.0f - alpha;
+        return half4(col);
+    }
+
+    // Source filters operate on straight decoded colour, before item style.
+    if ((flags & 64u) != 0u && st.y >= 0.75f) col = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if ((flags & 7u) != 0u) {
+        if ((flags & 8u) != 0u) col = correct_color(col, u.fx);
+        uint mode = flags & 3u;
+        if (mode != 0u) col = key_pixel(col, mode, u.fx);
+        if ((flags & 12u) == 4u) col = correct_color(col, u.fx);
+    }
+    col.a = clamp(col.a, 0.0f, 1.0f);
+    col.rgb *= col.a;
+    if ((flags & 128u) != 0u) {
+        col *= inset;
+        col += u.fx.background * (1.0f - col.a);
+    }
+    if (u.corner_radius > 0.0f || (flags & 48u) != 0u) {
+        float2 p = (local_uv - 0.5f) * dims;
+        float2 extent = 0.5f * dims;
+        float d = box_distance(p, extent, u.corner_radius);
+        float inside = coverage(d);
+        if ((flags & 32u) != 0u) {
+            float2 offset_px = float2(u.fx.offset_x, u.fx.offset_y);
+            float shifted = box_distance(p - offset_px, extent, u.corner_radius);
+            col *= shadow_alpha(shifted, u.fx.width) * (1.0f - inside);
+        } else {
+            if ((flags & 16u) != 0u) col = mix(u.fx.border, col, coverage(d + u.fx.width));
+            col *= inside;
+        }
+    }
+    col *= u.opacity;
+    if ((flags & 256u) != 0u) col.rgb += 1.0f - col.a;
+    return half4(col);
 }
 
 // --- Path A: TBDR Single-Pass Tile Shader (Memoryless Canvas -> IOSurface Y/UV, Center siting) ---

@@ -2,6 +2,7 @@
 #define COBJMACROS
 #include <initguid.h>
 #include "../../../frame/dxgi/include/blood_dxgi.h"
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,11 +15,21 @@ typedef struct {
     uint32_t width, height, fp16, p010;
 } Caps;
 
+/* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
+typedef struct {
+    uint32_t flags;
+    float width, offset_x, offset_y;
+    float border[4], background[4], picture[4];
+    float correction[4], hue[4], multiply[4], add[4];
+    float key_color[4], key_range[4], key_adjust[4];
+} LayerEffects;
+
 typedef struct {
     uint32_t kind, blend, matrix, range, format, seed;
     uint64_t token, frame_index;
     float dst[4], crop[4], color[4], radius, opacity, rotation;
     uint32_t width, height, padding;
+    LayerEffects fx;
 } Layer;
 
 typedef struct {
@@ -40,9 +51,31 @@ typedef struct {
     float dst[4], crop[4], color[4], canvas[2], radius, opacity, rotation;
     uint32_t kind, matrix, range, frame_lo, frame_hi, seed, ten_bit;
     uint32_t siting, key, filter, transfer, src[2], size[2];
+    LayerEffects fx;
 } Constants;
 
-_Static_assert(sizeof(Constants) == 128 && sizeof(Layer) == 112 && sizeof(Output) == 56 &&
+_Static_assert(sizeof(LayerEffects) == 176 && offsetof(LayerEffects, flags) == 0 &&
+               offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
+               offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
+               offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
+               offsetof(LayerEffects, correction) == 64 && offsetof(LayerEffects, hue) == 80 &&
+               offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
+               offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
+               offsetof(LayerEffects, key_adjust) == 160, "layer effects ABI");
+
+_Static_assert(sizeof(Constants) == 304 && sizeof(Constants) % 16 == 0 &&
+               offsetof(Constants, dst) == 0 && offsetof(Constants, crop) == 16 &&
+               offsetof(Constants, color) == 32 && offsetof(Constants, canvas) == 48 &&
+               offsetof(Constants, radius) == 56 && offsetof(Constants, opacity) == 60 &&
+               offsetof(Constants, rotation) == 64 && offsetof(Constants, kind) == 68 &&
+               offsetof(Constants, matrix) == 72 && offsetof(Constants, range) == 76 &&
+               offsetof(Constants, frame_lo) == 80 && offsetof(Constants, frame_hi) == 84 &&
+               offsetof(Constants, seed) == 88 && offsetof(Constants, ten_bit) == 92 &&
+               offsetof(Constants, siting) == 96 && offsetof(Constants, key) == 100 &&
+               offsetof(Constants, filter) == 104 && offsetof(Constants, transfer) == 108 &&
+               offsetof(Constants, src) == 112 && offsetof(Constants, size) == 120 &&
+               offsetof(Constants, fx) == 128, "Shader Model 5 constants");
+_Static_assert(sizeof(Layer) == 288 && offsetof(Layer, fx) == 112 && sizeof(Output) == 56 &&
                sizeof(Plan) == 48 && sizeof(Stats) == 48, "D3D11 ABI");
 
 typedef struct {
@@ -257,7 +290,7 @@ static int pipeline(Engine *e) {
         BOOL keep = i == 2 || i == 3 || i == 6;
         b->SrcBlendAlpha = keep ? D3D11_BLEND_ZERO : D3D11_BLEND_ONE;
         b->DestBlendAlpha = keep ? D3D11_BLEND_ONE : D3D11_BLEND_INV_SRC_ALPHA;
-        b->SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        b->SrcBlend = D3D11_BLEND_ONE;
         b->DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
         switch (i) {
             case 1: b->DestBlend = D3D11_BLEND_ONE; break;
@@ -467,6 +500,10 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
         u.frame_lo = (uint32_t)l->frame_index;
         u.frame_hi = (uint32_t)(l->frame_index >> 32);
         u.seed = l->seed;
+        u.fx = l->fx;
+        u.fx.width *= sx < sy ? sx : sy;
+        u.fx.offset_x *= sx;
+        u.fx.offset_y *= sy;
         int rc = draw(e, &u, &inputs[i], canvas, PS_LAYER, l->blend);
         if (rc) return rc;
     }

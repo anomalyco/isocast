@@ -43,7 +43,27 @@ typedef struct {
     uint32_t frame_hi;
     uint32_t seed;
     uint32_t filter_tag;
+    LayerEffects fx;
 } ShaderLayerUniforms;
+
+_Static_assert(sizeof(BloodMetalLayer) == 280 && offsetof(BloodMetalLayer, fx) == 104, "layer ABI");
+_Static_assert(sizeof(ShaderLayerUniforms) == 272 && offsetof(ShaderLayerUniforms, dst_px) == 0 &&
+               offsetof(ShaderLayerUniforms, src_uv) == 16 && offsetof(ShaderLayerUniforms, solid_rgba) == 32 &&
+               offsetof(ShaderLayerUniforms, canvas_px) == 48 && offsetof(ShaderLayerUniforms, corner_radius) == 56 &&
+               offsetof(ShaderLayerUniforms, opacity) == 60 && offsetof(ShaderLayerUniforms, rotation_rad) == 64 &&
+               offsetof(ShaderLayerUniforms, kind) == 68 && offsetof(ShaderLayerUniforms, matrix) == 72 &&
+               offsetof(ShaderLayerUniforms, range) == 76 && offsetof(ShaderLayerUniforms, frame_lo) == 80 &&
+               offsetof(ShaderLayerUniforms, frame_hi) == 84 && offsetof(ShaderLayerUniforms, seed) == 88 &&
+               offsetof(ShaderLayerUniforms, filter_tag) == 92 && offsetof(ShaderLayerUniforms, fx) == 96,
+               "Metal layer uniforms");
+_Static_assert(sizeof(LayerEffects) == 176 && offsetof(LayerEffects, flags) == 0 &&
+               offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
+               offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
+               offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
+               offsetof(LayerEffects, correction) == 64 && offsetof(LayerEffects, hue) == 80 &&
+               offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
+               offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
+               offsetof(LayerEffects, key_adjust) == 160, "layer effects ABI");
 
 typedef struct {
     uint32_t width;
@@ -191,14 +211,13 @@ static MTLRenderPipelineDescriptor *make_layer_desc(id<MTLFunction> vs,
     MTLRenderPipelineColorAttachmentDescriptor *att = rd.colorAttachments[0];
     att.pixelFormat = color_fmt;
     att.blendingEnabled = YES;
-    /* Straight RGB for normal/add/subtract; the other pipelines take
-       premultiplied RGB. Multiply, subtract and darken keep destination alpha. */
+    /* All modes take premultiplied RGB. Multiply, subtract and darken keep destination alpha. */
     bool keep = blend_mode == 2u || blend_mode == 3u || blend_mode == 6u;
     att.alphaBlendOperation = MTLBlendOperationAdd;
     att.sourceAlphaBlendFactor = keep ? MTLBlendFactorZero : MTLBlendFactorOne;
     att.destinationAlphaBlendFactor = keep ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
     att.rgbBlendOperation = MTLBlendOperationAdd;
-    att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    att.sourceRGBBlendFactor = MTLBlendFactorOne;
     att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     switch (blend_mode) {
         case 1: /* Additive */
@@ -681,6 +700,10 @@ static void encode_layers(id<MTLRenderCommandEncoder> enc,
         u.frame_hi = (uint32_t)(l->frame_index >> 32);
         u.seed = l->seed;
         u.filter_tag = l->filter_tag;
+        u.fx = l->fx;
+        u.fx.width *= sr;
+        u.fx.offset_x *= sx;
+        u.fx.offset_y *= sy;
 
         [enc setRenderPipelineState:e->pso_layer[inter_idx][l->blend]];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];

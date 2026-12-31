@@ -17,7 +17,29 @@ pub enum OutputRoute {
     Render,
 }
 
+/// Eleven 16-byte registers shared by the three native backends. Flags:
+/// low two bits select chroma (1), RGB (2) or luma (3); 4 corrects colour,
+/// 8 corrects before keying, 16 borders, 32 draws only a shadow, 64 flashes
+/// the pattern rail, 128 frames an inset, 256 completes Darken over white.
+@repr(C)
+pub struct ShaderParams {
+    pub flags: u32 = 0,
+    pub width: f32 = 0.0, // Border width or shadow blur, in logical pixels.
+    pub offset_x: f32 = 0.0, pub offset_y: f32 = 0.0,
+    pub border: [f32; 4] = [0.0; 4],
+    pub background: [f32; 4] = [0.0; 4],
+    pub picture: [f32; 4] = [0.0; 4],
+    pub correction: [f32; 4] = [0.0; 4],
+    pub hue: [f32; 4] = [0.0; 4],
+    pub multiply: [f32; 4] = [0.0; 4],
+    pub add: [f32; 4] = [0.0; 4],
+    pub key_color: [f32; 4] = [0.0; 4],
+    pub key_range: [f32; 4] = [0.0; 4],
+    pub key_adjust: [f32; 4] = [0.0; 4],
+}
+
 pub struct PlannedLayer {
+    pub fx: ShaderParams = ShaderParams {},
     pub id: u64,
     pub content: LayerContent,
     pub src_uv: Rect,
@@ -123,7 +145,7 @@ priv fn is_fullscreen_occluder(l: PlannedLayer, logical_w: u32, logical_h: u32) 
     l.opacity >= 1.0f32 &&
     l.corner_radius <= 0.0f32 &&
     near_eq(l.rotation_rad, 0.0f32) &&
-    l.filter_tag == 0 &&
+    l.filter_tag == 0 && l.fx.flags == 0 &&
     covers_canvas(l.dst_rect, logical_w, logical_h) &&
     is_opaque_content(l.content)
 }
@@ -138,6 +160,99 @@ priv fn layer_needs_wide(l: PlannedLayer) -> bool {
 
 priv fn surface_bytes_safe(fmt: frame.PixelFormat, w: u32, h: u32) -> u64 {
     fmt.bytes_per_frame_packed(w, h) ?? 0u64
+}
+
+priv fn bounded(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+priv fn unit(v: f32, fallback: f32) -> f32 { bounded(v, 0.0, 1.0, fallback) }
+
+priv fn rgba(c: Rgba, fallback: Rgba) -> [f32; 4] {
+    [unit(c.r, fallback.r), unit(c.g, fallback.g), unit(c.b, fallback.b), unit(c.a, fallback.a)]
+}
+
+priv fn premul(c: Rgba) -> [f32; 4] {
+    let v = rgba(c, Rgba.transparent())
+    [v[0]*v[3], v[1]*v[3], v[2]*v[3], v[3]]
+}
+
+priv fn adjustments(gamma: f32, contrast: f32, brightness: f32, limit: f32, w: f32) -> [f32; 4] {
+    let g = bounded(gamma, -limit, limit, 0.0)
+    let c = bounded(contrast, -4.0, 4.0, 0.0)
+    let exponent = if g >= 0.0 { 1.0f32/(1.0+g) } else { 1.0f32-g }
+    let factor = if c >= 0.0 { 1.0f32+c } else { 1.0f32/(1.0-c) }
+    [exponent, factor, bounded(brightness, -1.0, 1.0, 0.0), w]
+}
+
+priv fn thousandths(v: f32, fallback: f32) -> f32 {
+    if v == 0.0 { fallback/1000.0 } else { bounded(v, 1.0, 1000.0, fallback)/1000.0 }
+}
+
+// Validate again at the public compositor boundary. A malformed optional
+// effect never rejects the frame or sends a non-finite parameter to a GPU.
+priv fn shader_params(l: Layer) -> ShaderParams {
+    let p = ShaderParams {}
+    if l.blend is .Darken { p.flags = 256 }
+    if l.marker && l.content is .TestPattern { .. } { p.flags |= 64 }
+    if l.border is .Some(b) && b.width.is_finite() && b.width > 0.0 && b.color.is_finite() {
+        p.flags |= 16
+        p.width = std.num.min(b.width, 65536.0)
+        p.border = premul(b.color)
+    }
+    if l.background is .Some(_) || l.picture is .Some(_) {
+        let r = l.picture ?? Rect.unit()
+        if r.is_crop() && r.width > 0.0 && r.height > 0.0 {
+            p.flags |= 128
+            p.picture = [r.x, r.y, r.width, r.height]
+            p.background = premul(l.background ?? Rgba.transparent())
+        }
+    }
+    if l.correction is .Some(c) {
+        p.flags |= 4
+        if l.correction_first && l.key is .Some(_) { p.flags |= 8 }
+        p.correction = adjustments(c.gamma, c.contrast, c.brightness, 3.0, 1.0+bounded(c.saturation, -1.0, 5.0, 0.0))
+        // Circulant rotation about grey: the other rows are zxy and yzx.
+        let angle = bounded(c.hue_shift, -180.0, 180.0, 0.0)
+        let (sin, cos) = (angle.to_f64()*0.017453292519943295).sin_cos()
+        let base = (1.0-cos)/3.0
+        let delta = sin*0.5773502691896258
+        p.hue = [(cos+base).to_f32(), (base-delta).to_f32(), (base+delta).to_f32(), unit(c.opacity, 1.0)]
+        p.multiply = rgba(c.color_multiply, Rgba.new(1.0, 1.0, 1.0, 1.0))
+        p.add = premul(c.color_add)
+    }
+    if l.key is .Some(k) {
+        if k.kind is .Luma {
+            p.flags |= 3
+            p.key_color = [unit(k.luma_max, 1.0), unit(k.luma_max_smooth, 0.0),
+                unit(k.luma_min, 0.0), unit(k.luma_min_smooth, 0.0)]
+        } else {
+            let chroma = k.kind is .Chroma
+            p.flags |= if chroma { 1u32 } else { 2u32 }
+            let rgb = rgba(k.color, Rgba.new(0.0, 1.0, 0.0, 1.0))
+            p.key_color = rgb
+            if chroma {
+                let y = 0.2126f32*rgb[0]+0.7152f32*rgb[1]+0.0722f32*rgb[2]
+                p.key_color = [(rgb[2]-y)/1.8556, (rgb[0]-y)/1.5748, 0.0, 0.0]
+            }
+            p.key_range = [thousandths(k.similarity, if chroma { 400.0 } else { 80.0 }),
+                thousandths(k.smoothness, if chroma { 80.0 } else { 50.0 }),
+                thousandths(k.spill, 100.0), unit(k.opacity, 1.0)]
+            p.key_adjust = adjustments(k.gamma, k.contrast, k.brightness, 1.0, 0.0)
+        }
+    }
+    p
+}
+
+priv fn mix_params(h: u64, p: ShaderParams) -> u64 {
+    let hash = mix_u64(h, p.flags.to_u64())
+    if p.flags == 0 { return hash }
+    hash = mix_f32(mix_f32(mix_f32(hash, p.width), p.offset_x), p.offset_y)
+    for row in [p.border, p.background, p.picture, p.correction, p.hue, p.multiply,
+                p.add, p.key_color, p.key_range, p.key_adjust] {
+        for v in row { hash = mix_f32(hash, v) }
+    }
+    hash
 }
 
 priv fn compute_digest(
@@ -162,6 +277,7 @@ priv fn compute_digest(
         h = mix_f32(h, l.opacity)
         h = mix_f32(h, l.rotation_rad)
         h = mix_u64(h, l.filter_tag.to_u64())
+        h = mix_params(h, l.fx)
         h = mix_u64(h, 1 + l.blend.code().to_u64())
         match l.content {
             .Surface(d) => {
@@ -248,9 +364,12 @@ pub fn plan(
 
     // 1. Validate, filter invisible / stale-epoch layers, and resolve fit geometry.
     let dropped_stale = 0u32
+    let shadow_room = 240u64.saturating_sub(scene.layers.len())
+    let excess = scene.layers.len().saturating_sub(240)
     let indexed: Vec<(i32, u64, PlannedLayer)> = []
     for i in 0..scene.layers.len() {
         let l = scene.layers[i]
+        if excess > 0 && l.border_overlay { excess -= 1; continue }
         if !l.src_crop.is_crop() || !l.dst_rect.is_finite() ||
            !l.corner_radius.is_finite() || !l.opacity.is_finite() || !l.rotation_rad.is_finite() ||
            l.corner_radius < 0.0f32 {
@@ -285,6 +404,21 @@ pub fn plan(
             rotation_rad: l.rotation_rad,
             z: l.z,
             filter_tag: l.filter_tag,
+            fx: shader_params(l),
+        }
+        // Budget once for the whole composed scene, including all sides of
+        // a dissolve. Decorations must never displace a real picture.
+        if shadow_room > 0 && l.shadow is .Some(s) && s.color.is_finite() && s.color.a > 0.0 &&
+           s.x.is_finite() && s.y.is_finite() && s.blur.is_finite() && s.blur >= 0.0 {
+            let color = rgba(s.color, Rgba.transparent())
+            let shadow = pl.clone()
+            shadow.content = .Solid(Rgba.new(color[0], color[1], color[2], color[3]))
+            shadow.filter_tag = 0
+            shadow.fx = ShaderParams { flags: 32u32 | (pl.fx.flags & 256u32),
+                width: std.num.min(s.blur, 65536.0), offset_x: s.x.clamp(-65536.0, 65536.0),
+                offset_y: s.y.clamp(-65536.0, 65536.0) }
+            indexed.push((l.z, i, move shadow))
+            shadow_room -= 1
         }
         indexed.push((l.z, i, move pl))
     }
@@ -354,7 +488,7 @@ pub fn plan(
            only.opacity >= 1.0f32 &&
            only.corner_radius <= 0.0f32 &&
            near_eq(only.rotation_rad, 0.0f32) &&
-           only.filter_tag == 0 &&
+           only.filter_tag == 0 && only.fx.flags == 0 &&
            is_unit_rect(only.src_uv) &&
            exact_canvas(only.dst_rect, scene.logical_width, scene.logical_height) &&
            (!desc.format.has_alpha() || scene.background.a <= 0.0f32) {

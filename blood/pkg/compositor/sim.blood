@@ -355,3 +355,83 @@ test "every blend has a distinct static-frame digest and stable native code" {
         seen.push(frame_plan.digest)
     }
 }
+
+test "effects block passthrough and occlusion, and every changed draw invalidates static reuse" {
+    let caps = BackendCaps.apple_metal()
+    let color = frame.ColorInfo.bt709()
+    let desc = mk_surface(64, 32, .Nv12, color, frame.Token.new(3, 0, 1).bits(), 5)
+    let spec = OutputSpec.new(1, 64, 32, .Nv12, color, frame.Token.new(4, 0, 1))
+    let rect = Rect.full(64, 32)
+    let s = Scene.new(64, 32, 5)
+    s.layers.push(Layer.surface(1, desc, rect, 1))
+    let pass = plan(s, [spec.clone()], 5, .None, caps)?
+    assert pass.path is .Passthrough
+    s.layers[0].key = .Some(VideoKey { kind: .Luma, luma_min: 0.4 })
+    let keyed = plan(s, [spec.clone()], 5, .Some(pass.digest), caps)?
+    assert keyed.path is .RenderPyramid && keyed.digest != pass.digest
+    s.layers.push(Layer.solid(2, Rgba.black(), rect, 0))
+    let under = plan(s, [spec.clone()], 5, .None, caps)?
+    assert under.layers.len() == 2 && under.culled_layers == 0
+    s.layers[0].key = .Some(VideoKey { kind: .Luma, luma_min: 0.6 })
+    let changed = plan(s, [spec.clone()], 5, .Some(under.digest), caps)?
+    assert changed.digest != under.digest && !(changed.path is .SkipStatic)
+    s.layers[0].correction = .Some(ColorCorrection { brightness: 0.1 })
+    let after = plan(s, [spec.clone()], 5, .Some(changed.digest), caps)?
+    s.layers[0].correction_first = true
+    let before = plan(s, [spec.clone()], 5, .Some(after.digest), caps)?
+    assert before.digest != after.digest && after.digest != changed.digest
+    s.layers[0].correction = .None
+    s.layers[0].key = .None
+    s.layers[0].border = .Some(Border { color: Rgba.transparent(), width: 2.0 })
+    let bordered = plan(s, [spec.clone()], 5, .Some(before.digest), caps)?
+    assert bordered.layers.len() == 2 && bordered.digest != before.digest
+    s.layers[0].shadow = .Some(Shadow { color: Rgba.black(), x: 5.0, blur: 10.0 })
+    let shadow = plan(s, [spec.clone()], 5, .Some(bordered.digest), caps)?
+    assert shadow.layers.len() == 3 && shadow.layers[1].fx.flags == 32 && shadow.layers[2].fx.flags == 16
+    s.layers[0].shadow = .Some(Shadow { color: Rgba.black(), x: 6.0, blur: 10.0 })
+    let offset = plan(s, [spec.clone()], 5, .Some(shadow.digest), caps)?
+    assert offset.digest != shadow.digest && !(offset.path is .SkipStatic)
+    let same = plan(s, [spec], 5, .Some(offset.digest), caps)?
+    assert same.path is .SkipStatic
+}
+
+test "nonfinite effects stay finite and shadows reserve room for every crossfade picture" {
+    let caps = BackendCaps.apple_metal()
+    let s = Scene.new(128, 64, 1)
+    let bad = std.f32.NAN
+    let inf = std.f32.INFINITY
+    let layer = Layer.solid(1, Rgba.black(), Rect.new(8.0, 8.0, 16.0, 16.0), 0)
+    layer.correction = .Some(ColorCorrection { contrast: -inf, gamma: bad, brightness: inf, saturation: bad,
+        hue_shift: inf, opacity: bad, color_multiply: Rgba.new(inf, bad, -inf, bad), color_add: Rgba.new(bad, inf, -inf, inf) })
+    layer.key = .Some(VideoKey { kind: .Chroma, color: Rgba.new(inf, bad, -inf, bad),
+        similarity: bad, smoothness: -inf, spill: inf, gamma: bad, contrast: inf, brightness: -inf, opacity: inf })
+    layer.shadow = .Some(Shadow { color: Rgba.black(), blur: bad, x: inf })
+    layer.border = .Some(Border { color: Rgba.black(), width: inf })
+    s.layers.push(layer)
+    let p = plan(s, [], 1, .None, caps)?
+    assert p.layers.len() == 1 && p.layers[0].fx.flags == 5
+    let fx = p.layers[0].fx
+    for row in [fx.correction, fx.hue, fx.multiply, fx.add, fx.key_color, fx.key_range, fx.key_adjust] {
+        for v in row { assert v.is_finite() }
+    }
+    assert fx.correction[0] == 1.0 && fx.multiply[3] == 1.0 && fx.key_range[0] == 0.4
+    s.layers[0].key = .Some(VideoKey { kind: .Luma, luma_max: bad, luma_min: inf, luma_min_smooth: -inf, luma_max_smooth: bad })
+    let luma = plan(s, [], 1, .None, caps)?
+    assert luma.layers[0].fx.key_color == [1.0f32, 0.0, 0.0, 0.0]
+    s.layers = []
+    for i in 0..256 {
+        let row = Layer.solid(i+1, Rgba.black(), Rect.new(4.0, 4.0, 30.0, 22.0), i.to_i32())
+        row.shadow = .Some(Shadow { color: Rgba.black(), x: 3.0 })
+        row.border = .Some(Border { color: Rgba.black(), width: 2.0 })
+        s.layers.push(row)
+        if i == 199 || i == 255 {
+            let crowded = plan(s, [], 1, .None, caps)?
+            assert crowded.layers.len() == (if i == 199 { 240u64 } else { 256u64 })
+            let pictures = 0u64
+            for draw in crowded.layers {
+                if draw.fx.flags == 16 { pictures += 1; assert draw.id == pictures }
+            }
+            assert pictures == i+1
+        }
+    }
+}

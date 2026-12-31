@@ -70,9 +70,7 @@ priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts
 priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         if isocast.proto.text(row, "id", "") == id {
-            let rgb = chat.parse_hex_color(isocast.proto.text(row, "color", "#000000")) ?? 0
-            return compositor.Rgba.new((rgb >> 16).to_f32()/255.0, ((rgb >> 8)&255).to_f32()/255.0,
-                (rgb&255).to_f32()/255.0, 1.0)
+            return item_color(isocast.proto.text(row, "color", "")) ?? compositor.Rgba.black()
         }
     }
     compositor.Rgba.black()
@@ -97,14 +95,12 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
         },
         _ => return,
     }
-    layer.opacity = opacity
-    layer.corner_radius = radius
+    if !rect.is_finite() || !opacity.is_finite() { return }
+    layer.opacity = opacity.clamp(0.0, 1.0)
+    layer.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
+    // Keep the white sync field in pattern UV space, including on ISOs.
+    layer.marker = src.kind == "test_pattern" && setup.canvas.fps > 0 && index % setup.canvas.fps.to_u64() == 0
     scene.layers.push(layer)
-    // One white field per second on the marker rail, aligned with the tone.
-    if src.kind == "test_pattern" && index % setup.canvas.fps.to_u64() == 0 {
-        let stripe = compositor.Rect.new(rect.x, rect.y+rect.height*0.75, rect.width, rect.height*0.25)
-        scene.layers.push(compositor.Layer.solid(id+1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), stripe, z+1))
-    }
 }
 
 priv fn item_color(value: str) -> Option<compositor.Rgba> {
@@ -163,7 +159,7 @@ priv fn slide_picture(mut layer: compositor.Layer, box: compositor.Rect, shift: 
     layer.dst_rect = compositor.Rect.new(left, top, right-left, bottom-top)
 }
 
-// A clipped picture or a marker strip has its own centre. Rotate that
+// A clipped picture can have its own centre. Rotate that
 // centre about the item, then let the vertex shader turn the quad itself.
 priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32, flip_x: bool, flip_y: bool) {
     let r = layer.dst_rect
@@ -180,9 +176,21 @@ priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32
         if flip_y { layer.dst_rect.y = y+dy }
     }
     layer.rotation_rad += angle
-    if layer.content is .Surface(_) {
+    if layer.content is .Surface(_) | .TestPattern { .. } {
         if flip_x { layer.src_crop = layer.src_crop.flip_x() }
         if flip_y { layer.src_crop = layer.src_crop.flip_y() }
+    }
+    if layer.picture is .Some(rect) {
+        let inset = rect
+        if flip_x { inset.x = 1.0-(inset.x+inset.width) }
+        if flip_y { inset.y = 1.0-(inset.y+inset.height) }
+        layer.picture = .Some(inset)
+    }
+    if layer.shadow is .Some(shadow) {
+        let s = shadow
+        if flip_x { s.x = -s.x }
+        if flip_y { s.y = -s.y }
+        layer.shadow = .Some(s)
     }
 }
 
@@ -193,9 +201,8 @@ priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: 
     let h = src.height
     if layer.content is .Surface(frame) { w = frame.width; h = frame.height }
     let box = layer.dst_rect
-    // Generators have no sampled UVs: clipping their quad would stretch
-    // the pattern into a smaller box. Only a whole-picture fit is possible.
-    let procedural = layer.content is .TestPattern { .. } | .Ramp10Bit
+    // Only the diagnostic 10-bit ramp is screen-space.
+    let procedural = layer.content is .Ramp10Bit
     let crop = if procedural { compositor.Rect.unit() }
         else { picture_crop(item.crop, w, h) ?? { layer.visible = false; return } }
     let fit = match item.fit {
@@ -217,28 +224,109 @@ priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: 
     }
 }
 
-priv fn item_border(mut scene: compositor.Scene, item: isocast.proto.Item, box: compositor.Rect, scale: f32) {
-    // Leave room under Vulkan's 256-layer limit for subsequent pictures.
-    if scene.layers.len()+4 > 240 { return }
-    // Rust replaces the outer band of the content. Opaque, pixel-aligned
-    // square edges can do that with four non-overlapping source-over quads.
-    let border = isocast.proto.get(item.style, "border")
-    if !border.is_object() || item.opacity != 1.0 || item.blend != "normal" || item.corner_radius != 0.0 ||
-        isocast.proto.get(item.style, "radius").is_array() { return }
-    let width = (isocast.proto.get(border, "width").as_f64() ?? 0.0).to_f32()*scale
-    let color = item_color(isocast.proto.text(border, "color", "")) ?? return
-    if !width.is_finite() || width <= 0.0 || color.a != 1.0 { return }
-    for n in [width, box.x, box.y, box.width, box.height] { if n != n.floor() { return } }
-    let w = std.num.min(box.width*0.5, width)
-    let h = std.num.min(box.height*0.5, width)
-    for edge in [compositor.Rect.new(box.x, box.y, box.width, h),
-                 compositor.Rect.new(box.x, box.y+box.height-h, box.width, h),
-                 compositor.Rect.new(box.x, box.y+h, w, box.height-2.0*h),
-                 compositor.Rect.new(box.x+box.width-w, box.y+h, w, box.height-2.0*h)] {
-        if edge.height <= 0.0 { continue }
-        let id = scene.layers.len()+1
-        scene.layers.push(compositor.Layer.solid(id, color, edge, id.to_i32()))
+// Bound in f64 before conversion. Malformed optional values use the
+// protocol default without breaking composition of the rest of the scene.
+priv fn effect_number(row: std.json.Value, name: str, lo: f64, hi: f64, fallback: f64) -> f32 {
+    let n = isocast.proto.get(row, name).as_f64() ?? fallback
+    if !n.is_finite() { return fallback.to_f32() }
+    std.num.clamp(n, lo, hi).to_f32()
+}
+
+priv fn key_color(row: std.json.Value) -> compositor.Rgba {
+    let green = compositor.Rgba.new(0.0, 1.0, 0.0, 1.0)
+    match isocast.proto.text(row, "key_color_type", "green") {
+        "blue" => compositor.Rgba.new(0.0, 0.0, 1.0, 1.0),
+        "magenta" => compositor.Rgba.new(1.0, 0.0, 1.0, 1.0),
+        "custom" => item_color(isocast.proto.text(row, "key_color", "")) ?? green,
+        _ => green,
     }
+}
+
+// One enabled correction and one enabled key in source order, fused into
+// the picture draw. Source ISOs bypass placement and keep the raw picture.
+priv fn source_filters(mut layer: compositor.Layer, filters: std.json.Value) {
+    for f in isocast.proto.items(filters) {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "color_correction" && layer.correction is .None {
+            layer.correction_first = layer.key is .None
+            layer.correction = .Some(compositor.ColorCorrection {
+                gamma: effect_number(f, "gamma", -3.0, 3.0, 0.0),
+                contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
+                brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
+                saturation: effect_number(f, "saturation", -1.0, 5.0, 0.0),
+                hue_shift: effect_number(f, "hue_shift", -180.0, 180.0, 0.0),
+                opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
+                color_multiply: item_color(isocast.proto.text(f, "color_multiply", "")) ?? compositor.Rgba.new(1.0, 1.0, 1.0, 1.0),
+                color_add: item_color(isocast.proto.text(f, "color_add", "")) ?? compositor.Rgba.black(),
+            })
+        } else if layer.key is .None {
+            if kind == "luma_key" {
+                layer.key = .Some(compositor.VideoKey { kind: .Luma,
+                    luma_max: effect_number(f, "luma_max", 0.0, 1.0, 1.0),
+                    luma_max_smooth: effect_number(f, "luma_max_smooth", 0.0, 1.0, 0.0),
+                    luma_min: effect_number(f, "luma_min", 0.0, 1.0, 0.0),
+                    luma_min_smooth: effect_number(f, "luma_min_smooth", 0.0, 1.0, 0.0),
+                })
+            } else if kind == "chroma_key" || kind == "color_key" {
+                let chroma = kind == "chroma_key"
+                layer.key = .Some(compositor.VideoKey {
+                    kind: if chroma { compositor.KeyKind.Chroma } else { compositor.KeyKind.Color },
+                    color: key_color(f),
+                    similarity: effect_number(f, "similarity", 1.0, 1000.0, if chroma { 400.0 } else { 80.0 }),
+                    smoothness: effect_number(f, "smoothness", 1.0, 1000.0, if chroma { 80.0 } else { 50.0 }),
+                    spill: effect_number(f, "spill", 1.0, 1000.0, 100.0),
+                    opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
+                    contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
+                    brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
+                    gamma: effect_number(f, "gamma", -1.0, 1.0, 0.0),
+                })
+            }
+        }
+        if layer.key is .Some(_) && layer.correction is .Some(_) { break }
+    }
+}
+
+priv fn style_picture(mut layer: compositor.Layer, item: isocast.proto.Item, box: compositor.Rect) {
+    if !item.style.is_object() && item.background.is_empty() && layer.corner_radius == 0.0 { return }
+    let scale = std.num.min(box.width.to_f64()/item.w, box.height.to_f64()/item.h).to_f32()
+    if !scale.is_finite() || scale <= 0.0 { return }
+    layer.background = item_color(item.background)
+    let border = isocast.proto.get(item.style, "border")
+    if border.is_object() && item_color(isocast.proto.text(border, "color", "")) is .Some(color) {
+        let width = effect_number(border, "width", 0.0, 65536.0, 0.0)*scale
+        if width.is_finite() && width > 0.0 { layer.border = .Some(compositor.Border { color, width }) }
+    }
+    let shadow = isocast.proto.get(item.style, "shadow")
+    if shadow.is_object() && item_color(isocast.proto.text(shadow, "color", "")) is .Some(color) && color.a > 0.0 {
+        let x = effect_number(shadow, "x", -65536.0, 65536.0, 0.0)*scale
+        let y = effect_number(shadow, "y", -65536.0, 65536.0, 0.0)*scale
+        let blur = effect_number(shadow, "blur", 0.0, 65536.0, 0.0)*scale
+        if x.is_finite() && y.is_finite() && blur.is_finite() {
+            layer.shadow = .Some(compositor.Shadow { color, x, y, blur })
+        }
+    }
+    if layer.border is .None && layer.background is .None && layer.shadow is .None && layer.corner_radius == 0.0 { return }
+    if !layer.visible {
+        if layer.border is .None && layer.background is .None { return }
+        layer.content = .Solid(compositor.Rgba.transparent())
+        layer.marker = false
+        layer.visible = true
+        layer.dst_rect = box
+        layer.src_crop = compositor.Rect.unit()
+        return
+    }
+    // Keep the rounded box, border and shadow fixed around a fitted or
+    // sliding picture. The shader samples in the inset's own coordinates.
+    let r = layer.dst_rect
+    if r.x == box.x && r.y == box.y && r.width == box.width && r.height == box.height { return }
+    let x = std.num.clamp((r.x-box.x)/box.width, 0.0, 1.0)
+    let y = std.num.clamp((r.y-box.y)/box.height, 0.0, 1.0)
+    let w = std.num.min(r.width/box.width, 1.0-x)
+    let h = std.num.min(r.height/box.height, 1.0-y)
+    if w <= 0.0 || h <= 0.0 { layer.visible = false; return }
+    layer.picture = .Some(compositor.Rect.new(x, y, w, h))
+    layer.dst_rect = box
 }
 
 priv fn item_rotation(deg: f64) -> f32 {
@@ -270,19 +358,11 @@ priv fn place_picture(mut scene: compositor.Scene, start: u64, item: isocast.pro
     if scene.layers.len() == start { return }
     let (angle, flip_x, flip_y) = transform
     fit_picture(mut scene.layers[start], item, src)
-    // Procedural patterns read local UVs. Both mirrors together
-    // are an exact half turn; a single mirror needs shader support.
-    let pattern = scene.layers[start].content is .TestPattern { .. }
-    let turn = if pattern && flip_x && flip_y { angle+3.141592653589793f32 } else { angle }
-    if pattern && scene.layers.len() == start+2 {
-        let r = scene.layers[start].dst_rect
-        scene.layers[start+1].dst_rect = compositor.Rect.new(r.x, r.y+r.height*0.75, r.width, r.height*0.25)
-        scene.layers[start+1].visible = scene.layers[start].visible
-        scene.layers[start+1].opacity = scene.layers[start].opacity
-    }
+    if src.filters.is_array() { source_filters(mut scene.layers[start], src.filters) }
+    style_picture(mut scene.layers[start], item, box)
     for i in start..scene.layers.len() {
         scene.layers[i].blend = blend
-        place_part(mut scene.layers[i], box, turn, !pattern && flip_x, !pattern && flip_y)
+        place_part(mut scene.layers[i], box, angle, flip_x, flip_y)
     }
 }
 
@@ -299,32 +379,70 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
         let transform = item_transform(item)
         let (angle, flip_x, flip_y) = transform
         let blend = item_blend(item.blend)
-        let opacity = item.opacity.to_f32()
-        let radius = std.num.max(0.0, scale*item.corner_radius).to_f32()
-        if !item.background.is_empty() && item_color(item.background) is .Some(color) {
-            let id = scene.layers.len()+1
-            let layer = compositor.Layer.solid(id, color, box, id.to_i32())
-            layer.opacity = opacity
-            layer.corner_radius = radius
-            layer.rotation_rad = angle
-            layer.blend = blend
-            scene.layers.push(layer)
-        }
-        let start = scene.layers.len()
+        if !box.is_finite() || box.width <= 0.0 || box.height <= 0.0 || !item.opacity.is_finite() { continue }
+        if !(box.x.abs()+box.width).is_finite() || !(box.y.abs()+box.height).is_finite() { continue }
+        let opacity = std.num.clamp(item.opacity, 0.0, 1.0).to_f32()
+        let radius = if item.corner_radius.is_finite() {
+            std.num.clamp(scale*item.corner_radius, 0.0, 65536.0).to_f32()
+        } else { 0.0f32 }
         if !item.scene.is_empty() {
+            if item_color(item.background) is .Some(color) {
+                let id = scene.layers.len()+1
+                let layer = compositor.Layer.solid(id, color, box, id.to_i32())
+                layer.opacity = opacity
+                layer.corner_radius = radius
+                layer.rotation_rad = angle
+                layer.blend = blend
+                scene.layers.push(layer)
+            }
+            let start = scene.layers.len()
             nested(mut scene, setup, item.scene, box, index, opacity, live, clips)
             let factor = std.num.min(box.width/setup.canvas.width.to_f32(), box.height/setup.canvas.height.to_f32())
             for i in start..scene.layers.len() {
                 scene.layers[i].corner_radius *= factor
+                // The border overlay cannot erase a full-size child's square corners.
+                // Coincident boxes share a mask before applying the parent transform.
+                let r = scene.layers[i].dst_rect
+                if radius > 0.0 && scene.layers[i].rotation_rad == 0.0 &&
+                    r.x == box.x && r.y == box.y && r.width == box.width && r.height == box.height {
+                    scene.layers[i].corner_radius = std.num.max(scene.layers[i].corner_radius, radius)
+                }
                 scene.layers[i].blend = blend
                 place_part(mut scene.layers[i], box, angle, flip_x, flip_y)
             }
-        } else if (setup.sources.find_index { s => s.id == item.source }) is .Some(at) {
-            let src = setup.sources[at]
-            add_layer(mut scene, setup, src, box, index, opacity, radius, live, clips)
-            place_picture(mut scene, start, item, src, box, transform, blend)
+            // The group is flattened. Paint its edge last without repeating
+            // the background or casting a shadow over its own children.
+            if scene.layers.len() < 240 && isocast.proto.get(item.style, "border").is_object() {
+                let id = scene.layers.len()+1
+                let edge = compositor.Layer.solid(id, compositor.Rgba.transparent(), box, id.to_i32())
+                edge.opacity = opacity
+                edge.corner_radius = radius
+                edge.blend = blend
+                style_picture(mut edge, item, box)
+                edge.background = .None
+                edge.shadow = .None
+                edge.border_overlay = true
+                place_part(mut edge, box, angle, flip_x, flip_y)
+                if edge.border is .Some(_) { scene.layers.push(edge) }
+            }
+        } else {
+            let start = scene.layers.len()
+            if (setup.sources.find_index { s => s.id == item.source }) is .Some(at) {
+                let src = setup.sources[at]
+                add_layer(mut scene, setup, src, box, index, opacity, radius, live, clips)
+                place_picture(mut scene, start, item, src, box, transform, blend)
+            }
+            // A missing picture or a fill-only item can still have style.
+            if scene.layers.len() == start && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
+                let layer = compositor.Layer.solid(start+1, compositor.Rgba.transparent(), box, (start+1).to_i32())
+                layer.opacity = opacity
+                layer.corner_radius = radius
+                layer.blend = blend
+                style_picture(mut layer, item, box)
+                place_part(mut layer, box, angle, flip_x, flip_y)
+                if layer.border is .Some(_) || layer.background is .Some(_) { scene.layers.push(layer) }
+            }
         }
-        if angle == 0.0 { item_border(mut scene, item, box, scale.to_f32()) }
     }
 }
 
@@ -460,6 +578,48 @@ priv struct Dissolve {
     steps: [BlendStep; 8] = [BlendStep {}; 8], count: u64 = 0, start: i64 = 0, epoch: u64 = 0,
 }
 
+// Cut the box in canvas coordinates, but cut the UVs against the fitted
+// picture. The two spans differ when a wipe crosses a letterbox bar.
+priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
+    let r = layer.dst_rect
+    let a = std.num.max(r.x, left)
+    let b = std.num.min(r.x+r.width, right)
+    if b <= a { return false }
+    if a == r.x && b == r.x+r.width { return true }
+    layer.dst_rect.x = a
+    layer.dst_rect.width = b-a
+    let inset = layer.picture ?? compositor.Rect.unit()
+    let px = r.x+inset.x*r.width
+    let pw = inset.width*r.width
+    let pa = std.num.max(a, px)
+    let pb = std.num.min(b, px+pw)
+    if pw > 0.0 && pb > pa {
+        // Preserve untouched endpoints exactly, especially for mirrored crops.
+        let uv = layer.src_crop
+        let u0 = if pa == px { uv.x } else { std.num.clamp(uv.x+uv.width*((pa-px)/pw), 0.0, 1.0) }
+        let u1 = if pb == px+pw { uv.x+uv.width } else { std.num.clamp(uv.x+uv.width*((pb-px)/pw), 0.0, 1.0) }
+        let cut = compositor.Rect.new(u0, uv.y, u1-u0, uv.height)
+        let x0 = std.num.clamp((pa-a)/(b-a), 0.0, 1.0)
+        let x1 = std.num.clamp((pb-a)/(b-a), 0.0, 1.0)
+        let picture = compositor.Rect.new(x0, inset.y, x1-x0, inset.height)
+        if cut.is_crop() && picture.is_crop() {
+            layer.src_crop = cut
+            if layer.picture is .Some(_) { layer.picture = .Some(picture) }
+            return true
+        }
+    }
+    // Only the styled bar remains. Keep its shadow and discard the source.
+    if layer.background is .None && layer.border is .None { return false }
+    layer.content = .Solid(compositor.Rgba.transparent())
+    layer.src_crop = compositor.Rect.unit()
+    layer.picture = .None
+    layer.marker = false
+    layer.key = .None
+    layer.correction = .None
+    layer.correction_first = false
+    true
+}
+
 priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
     live: Vec<LivePicture>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
     let view = View { width: setup.canvas.width, height: setup.canvas.height }
@@ -501,20 +661,7 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
             let layers: Vec<compositor.Layer> = []
             for layer in scene.layers {
                 let row = layer.clone()
-                let r = row.dst_rect
-                if r.x+r.width <= boundary { continue }
-                if r.x < boundary {
-                    let lost = (boundary-r.x)/r.width
-                    // Preserve the far UV edge. Rounding the new origin and
-                    // width independently can push a mirrored endpoint below zero.
-                    let end = std.num.clamp(row.src_crop.x+row.src_crop.width, 0.0, 1.0)
-                    row.src_crop.x = std.num.clamp(row.src_crop.x+row.src_crop.width*lost, 0.0, 1.0)
-                    row.src_crop.width = end-row.src_crop.x
-                    if !row.src_crop.is_crop() { continue }
-                    row.dst_rect.width -= boundary-r.x
-                    row.dst_rect.x = boundary
-                }
-                layers.push(row)
+                if cut_x(mut row, boundary, std.f32.INFINITY) { layers.push(row) }
             }
             scene.layers = layers
         }
@@ -525,14 +672,7 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
             let layer = item.clone()
             if d.wipe {
                 let boundary = step.amount*view.width.to_f32()
-                if layer.dst_rect.x >= boundary { continue }
-                if layer.dst_rect.x+layer.dst_rect.width > boundary {
-                    let visible = boundary-layer.dst_rect.x
-                    let end = std.num.clamp(layer.src_crop.x+layer.src_crop.width*(visible/layer.dst_rect.width), 0.0, 1.0)
-                    layer.src_crop.width = end-layer.src_crop.x
-                    if !layer.src_crop.is_crop() { continue }
-                    layer.dst_rect.width = visible
-                }
+                if !cut_x(mut layer, -std.f32.INFINITY, boundary) { continue }
             }
             layer.id = scene.layers.len()+1
             layer.z = layer.id.to_i32()
@@ -584,18 +724,18 @@ test "main and secondary layouts apply scaled item style, decoded pixel crops an
         flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
     let clips: Vec<Clip> = [Clip { id: "pic", audio: false, restart: false, sound_only: false, frame: .Some(surface) }]
     let main = compose(setup, Demand {}, 1, View { width: 200, height: 100 }, [], clips)
-    assert main.layers.len() == 2
-    assert main.layers[0].content is .Solid(fill) && (fill.a-136.0/255.0).abs() < 0.00001
-    for layer in main.layers {
-        assert layer.opacity == 0.75 && layer.corner_radius == 8.0 && layer.blend is .Screen
-        assert (layer.rotation_rad-1.5707963).abs() < 0.00001
-    }
-    let pic = main.layers[1]
-    assert pic.dst_rect.x == 45.0 && pic.dst_rect.y == 10.0 && pic.dst_rect.width == 50.0
+    assert main.layers.len() == 1
+    let pic = main.layers[0]
+    assert pic.background is .Some(fill) && (fill.a-136.0/255.0).abs() < 0.00001
+    assert pic.opacity == 0.75 && pic.corner_radius == 8.0 && pic.blend is .Screen
+    assert (pic.rotation_rad-1.5707963).abs() < 0.00001
+    assert pic.dst_rect.x == 20.0 && pic.dst_rect.y == 10.0 && pic.dst_rect.width == 100.0
+    assert pic.picture is .Some(inset) && inset.x == 0.25 && inset.width == 0.5
     assert pic.src_crop.x == 0.75 && pic.src_crop.width == -0.5 && pic.src_crop.height == 1.0
     let nested_view = compose(setup, Demand { scene: 1 }, 1, View { width: 200, height: 100 }, [], clips)
     assert nested_view.layers.len() == 1
     let child = nested_view.layers[0]
+    assert child.picture is .Some(inset) && inset.x == 0.25 && inset.width == 0.5
     assert child.src_crop.x == pic.src_crop.x && child.src_crop.width == pic.src_crop.width
     assert child.dst_rect.x == pic.dst_rect.x && child.dst_rect.width == pic.dst_rect.width && child.rotation_rad == pic.rotation_rad
     let vertical = compose(setup, Demand {}, 1, View { width: 100, height: 200, canvas: "vertical" }, [], clips)
@@ -609,7 +749,7 @@ test "main and secondary layouts apply scaled item style, decoded pixel crops an
     assert iso.layers[0].src_crop.width == 1.0 && iso.layers[0].opacity == 1.0 && iso.layers[0].rotation_rad == 0.0
 }
 
-test "empty crops remove the picture and only exact opaque square borders cover content" {
+test "empty crops remove the picture and borders cost no extra draws" {
     let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":80,"fps":30},
         "sources":[{"id":"ink","kind":"color","color":"#003300"}],
         "scenes":[{"id":"a","items":[{"source":"ink","style":{"border":{"width":4,"color":"#ff0000"}}},
@@ -617,29 +757,186 @@ test "empty crops remove the picture and only exact opaque square borders cover 
         {"source":"ink","style":{"border":{"width":4,"color":"#ffffff80"}}},
         {"source":"ink","crop":{"left":90,"right":10}}]}]}"##)?
     let scene = compose(setup, Demand {}, 1, View { width: 50, height: 40 }, [], [])
-    assert scene.layers.len() == 8 && !scene.layers[7].visible
-    let area = 0.0f32
-    for i in 1..5 {
-        let edge = scene.layers[i]
-        assert edge.content is .Solid(c) && c.r == 1.0 && c.g == 0.0 && c.a == 1.0
-        area += edge.dst_rect.width*edge.dst_rect.height
-    }
-    assert area == 50.0*40.0-46.0*36.0
+    assert scene.layers.len() == 4 && !scene.layers[3].visible
+    assert scene.layers[0].border is .Some(red) && red.width == 2.0 && red.color.r == 1.0 && red.color.g == 0.0
+    assert scene.layers[1].border is .Some(_) && scene.layers[1].corner_radius == 1.5
+    assert scene.layers[2].border is .Some(soft) && (soft.color.a-128.0/255.0).abs() < 0.00001
     let ink = setup.scenes[0].items[0].clone()
-    setup.scenes[0].items = [ink.clone() for _ in 0..52]
+    setup.scenes[0].items = [ink.clone() for _ in 0..128]
     let crowded = compose(setup, Demand {}, 1, View { width: 100, height: 80 }, [], [])
-    assert crowded.layers.len() == 52+48*4
+    assert crowded.layers.len() == 128
+    assert crowded.layers.all { l => l.border is .Some(_) }
 }
 
-test "procedural pattern preserves its local UVs and turns its marker with a double flip" {
+test "pattern crop and flips map the whole sync field in one draw" {
     let pattern = isocast.proto.parse_setup(r#"{"canvas":{"width":100,"height":80,"fps":30},
         "sources":[{"id":"bars","kind":"test_pattern"}],
         "scenes":[{"id":"a","items":[{"source":"bars","crop":{"left":50},"fit":"contain",
-        "style":{"transform":{"flip_horizontal":true,"flip_vertical":true}}}]}]}"#)?
+        "style":{"transform":{"flip_horizontal":true,"flip_vertical":true}}},
+        {"source":"bars","crop":{"top":20},"style":{"transform":{"flip_vertical":true}}},
+        {"source":"bars","style":{"transform":{"flip_horizontal":true}}}]}]}"#)?
     let bars = compose(pattern, Demand {}, 0, View { width: 100, height: 80 }, [], [])
-    assert bars.layers.len() == 2 && bars.layers[0].dst_rect.width == 100.0
-    assert (bars.layers[0].rotation_rad-3.1415927).abs() < 0.00001
-    assert bars.layers[1].dst_rect.y.abs() < 0.00001 && bars.layers[1].dst_rect.height == 20.0
+    assert bars.layers.len() == 3 && bars.layers[0].dst_rect.width == 50.0
+    assert bars.layers[0].rotation_rad == 0.0 && bars.layers[0].marker
+    assert bars.layers[0].src_crop.x == 1.0 && bars.layers[0].src_crop.width == -0.5
+    assert bars.layers[0].src_crop.height == -1.0
+    assert bars.layers[1].src_crop.width == 1.0 && bars.layers[1].src_crop.height == -0.75
+    assert bars.layers[2].src_crop.width == -1.0 && bars.layers[2].src_crop.height == 1.0
+}
+
+test "source filter order, defaults and scaled decoration survive layout; ISO stays raw" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#1a38","filters":[{"kind":"color_key","enabled":false},
+        {"kind":"color_correction","gamma":1,"contrast":2,"brightness":0.2,"saturation":-0.5,"hue_shift":120,
+         "opacity":0.25,"color_multiply":"#ff008080","color_add":"#0088ff40"},
+        {"kind":"sharpen"},{"kind":"chroma_key"},{"kind":"color_key"},{"kind":"color_correction","gamma":2}]},
+        {"id":"b","kind":"color","filters":[{"kind":"color_key","key_color_type":"custom","key_color":"#8010ff",
+         "gamma":-0.5,"brightness":0.5,"contrast":-1,"opacity":0.8},{"kind":"color_correction"}]},
+        {"id":"c","kind":"color","filters":[{"kind":"luma_key","luma_max":0.9,"luma_max_smooth":0.3,
+         "luma_min":0.2,"luma_min_smooth":0.1}]}],
+        "scenes":[{"id":"a","items":[{"source":"a","blend":"multiply","style":{"radius":8,
+        "transform":{"flip_horizontal":true,"rotate":90},"opacity":0.6,"border":{"color":"#fff8","width":4},
+        "shadow":{"x":10,"y":4,"blur":12,"color":"#0008"}}},{"source":"b"},{"source":"c"}]}]}"##)?
+    let s = compose(setup, Demand {}, 1, View { width: 100, height: 50 }, [], [])
+    let a = s.layers[0]
+    assert a.content is .Solid(color) && (color.a-136.0/255.0).abs() < 0.00001
+    assert a.correction_first && a.blend is .Multiply && a.corner_radius == 4.0
+    assert a.border is .Some(border) && border.width == 2.0
+    assert a.shadow is .Some(sh) && sh.x == -5.0 && sh.y == 2.0 && sh.blur == 6.0
+    assert a.key is .Some(k) && k.kind is .Chroma && k.similarity == 400.0 && k.smoothness == 80.0 &&
+        k.spill == 100.0 && k.opacity == 1.0 && k.color.g == 1.0
+    assert a.correction is .Some(cc) && cc.gamma == 1.0 && cc.contrast == 2.0 && cc.brightness == 0.2 &&
+        cc.saturation == -0.5 && cc.opacity == 0.25 && cc.hue_shift == 120.0 && cc.color_multiply.g == 0.0 && cc.color_add.b == 1.0
+    assert !s.layers[1].correction_first && s.layers[1].key is .Some(b) && b.kind is .Color && b.color.b == 1.0 &&
+        b.similarity == 80.0 && b.smoothness == 50.0 && b.contrast == -1.0 && b.gamma == -0.5 && b.brightness == 0.5 && b.opacity == 0.8
+    assert s.layers[2].key is .Some(c) && c.kind is .Luma && c.luma_max == 0.9 && c.luma_max_smooth == 0.3 &&
+        c.luma_min == 0.2 && c.luma_min_smooth == 0.1
+    let iso = compose(setup, Demand {}, 1, View { width: 200, height: 100, source: "a" }, [], [])
+    assert iso.layers.len() == 1 && iso.layers[0].key is .None && iso.layers[0].correction is .None
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 4 && p.layers[0].fx.flags == 32 && p.layers[0].fx.width == 6.0
+    assert p.layers[0].opacity == 0.6 && p.layers[0].rotation_rad == p.layers[1].rotation_rad
+    assert p.layers[1].fx.flags == 29 && p.layers[2].fx.flags == 6 && p.layers[3].fx.flags == 3
+}
+
+test "extreme filter values clamp before f32 conversion" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":80,"fps":30},
+        "sources":[{"id":"p","kind":"test_pattern","filters":[{"kind":"chroma_key","key_color_type":"magenta",
+        "similarity":1e99,"smoothness":-1,"spill":0,"gamma":-1e100,"opacity":"no"},
+        {"kind":"color_correction","gamma":1e201,"saturation":-1e98,"color_multiply":"bad","hue_shift":-1e100}]}],
+        "scenes":[{"id":"a","items":[{"source":"p","style":{"border":{"width":1e99,"color":"#fff"},
+        "shadow":{"x":1e99,"y":-1e200,"blur":1e100,"color":"#000"}}}]}]}"##)?
+    let s = compose(setup, Demand {}, 1, View { width: 100, height: 80 }, [], [])
+    assert s.layers[0].key is .Some(k) && k.similarity == 1000.0 && k.smoothness == 1.0 && k.spill == 1.0 &&
+        k.gamma == -1.0 && k.color.r == 1.0 && k.color.b == 1.0 && k.opacity == 1.0
+    assert s.layers[0].correction is .Some(c) && c.gamma == 3.0 && c.saturation == -1.0 &&
+        c.color_multiply.g == 1.0 && c.hue_shift == -180.0
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 2 && p.layers[0].fx.offset_x == 65536.0 && p.layers[1].fx.width == 65536.0
+}
+
+test "horizontal wipes keep contained pictures and mirrored UVs anchored inside styled items" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":1920,"height":1080,"fps":30},
+        "sources":[{"id":"pic","kind":"media","filters":[{"kind":"color_correction","brightness":0.1}]}],
+        "scenes":[{"id":"normal","items":[{"source":"pic","fit":"contain","style":{"background":"#123",
+            "border":{"width":4,"color":"#fff"},"shadow":{"x":8,"blur":6,"color":"#0008"}}}]},
+            {"id":"mirror","items":[{"source":"pic","fit":"contain","style":{"transform":{"flip_horizontal":true},
+            "background":"#123","border":{"width":4,"color":"#fff"},"shadow":{"x":8,"blur":6,"color":"#0008"}}}]}]}"##)?
+    let surface = frame.SurfaceDesc { width: 640, height: 480, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(1, 0, 1), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+    let clips: Vec<Clip> = [Clip { id: "pic", audio: false, restart: false, sound_only: false, frame: .Some(surface) }]
+    for first in 0..2 {
+        let mix = Dissolve {}
+        let _ = program(mut mix, setup, Demand { scene: first }, 0, 0, [], clips, [])
+        let d = Demand { scene: 1-first, wipe: true, changed: 1, duration_ticks: 1920 }
+        for x in [120i64, 480, 960, 1440, 1800] {
+            let scene = program(mut mix, setup, d, 1+x, 1, [], clips, [])
+            assert scene.layers.len() == 2
+            let plan = compositor.plan(scene, [], 1, .None, compositor.BackendCaps.apple_metal())?
+            assert plan.layers.len() == 4
+            for i in 0..2 {
+                let l = scene.layers[i]
+                let mirrored = i != first
+                let left = if i == 0 { x.to_f32() } else { 0.0f32 }
+                let right = if i == 0 { 1920.0f32 } else { x.to_f32() }
+                assert l.dst_rect.x == left && l.dst_rect.width == right-left
+                assert l.border is .Some(b) && b.width == 4.0 && l.background is .Some(_)
+                let shadow = plan.layers[i*2].fx
+                assert shadow.flags == 32 && shadow.width == 6.0 && shadow.offset_x == (if mirrored { -8.0 } else { 8.0 })
+                // Contain puts the picture at [240, 1680] in canvas pixels.
+                let a = std.num.max(240.0f32, left)
+                let b = std.num.min(1680.0f32, right)
+                let uv = l.src_crop
+                assert uv.is_crop() && uv.y == 0.0 && uv.height == 1.0
+                if a >= b {
+                    assert l.content is .Solid(c) && c.a == 0.0 && l.picture is .None
+                    assert uv.x == 0.0 && uv.width == 1.0 && plan.layers[i*2+1].fx.flags == 144
+                } else {
+                    assert l.content is .Surface(_) && l.picture is .Some(_)
+                    let inset = l.picture ?? compositor.Rect.unit()
+                    assert (left+inset.x*(right-left)-a).abs() < 0.001
+                    assert (left+(inset.x+inset.width)*(right-left)-b).abs() < 0.001
+                    assert inset.y == 0.0 && inset.height == 1.0 && inset.is_crop()
+                    let start = if mirrored { 1680.0-a } else { a-240.0 }
+                    let end = if mirrored { 1680.0-b } else { b-240.0 }
+                    assert (uv.x*1440.0-start).abs() < 0.001
+                    assert ((uv.x+uv.width)*1440.0-end).abs() < 0.001
+                }
+            }
+        }
+    }
+}
+
+test "nested scenes draw one border above the children without repeating the fill or casting a foreground shadow" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":400,"height":200,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],
+        "scenes":[{"id":"parent","items":[
+            {"scene":"child","w":200,"style":{"border":{"width":4,"color":"#f00"}}},
+            {"scene":"child","x":200,"w":200,"blend":"screen","style":{"background":"#00f","radius":12,"opacity":0.5,
+             "transform":{"rotate":90,"flip_horizontal":true},"shadow":{"color":"#0008","x":8,"blur":4},
+             "border":{"width":6,"color":"#0f08"}}}]},
+            {"id":"child","items":[{"source":"bars"}]}]}"##)?
+    let s = compose(setup, Demand {}, 1, View { width: 200, height: 100 }, [], [])
+    assert s.layers.len() == 5
+    assert s.layers[0].content is .TestPattern { .. } && s.layers[1].border is .Some(red) &&
+        red.width == 2.0 && red.color.r == 1.0 && red.color.a == 1.0
+    assert s.layers[2].content is .Solid(fill) && fill.b == 1.0 && fill.a == 1.0
+    assert s.layers[3].content is .TestPattern { .. } && s.layers[3].src_crop.width == -1.0
+    assert s.layers[0].corner_radius == 0.0 && s.layers[3].corner_radius == 6.0
+    let edge = s.layers[4]
+    assert edge.content is .Solid(c) && c.a == 0.0 && edge.background is .None && edge.shadow is .None
+    assert edge.border is .Some(b) && b.width == 3.0 && b.color.g == 1.0 && (b.color.a-136.0/255.0).abs() < 0.00001
+    assert edge.dst_rect.x == 100.0 && edge.dst_rect.width == 100.0 && edge.opacity == 0.5
+    assert edge.blend is .Screen && edge.corner_radius == 6.0 && (edge.rotation_rad-1.5707963).abs() < 0.00001
+    let plan = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert plan.layers.len() == 5 && plan.layers[1].fx.flags == 16 && plan.layers[4].fx.flags == 16
+    // Two individually small scenes can exceed the draw budget mid-dissolve.
+    let item = setup.scenes[0].items[0].clone()
+    setup.scenes[0].items = [item.clone() for _ in 0..66]
+    let other = setup.scenes[0].clone()
+    other.id = "other"
+    setup.scenes.push(other)
+    let mix = Dissolve {}
+    let _ = program(mut mix, setup, Demand {}, 0, 1, [], [], [])
+    let d = Demand { scene: 2, changed: 1, duration_ticks: 2 }
+    let frame = program(mut mix, setup, d, 2, 1, [], [], [])
+    assert frame.layers.len() == 264
+    let crowded = compositor.plan(frame, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    let pictures = 0u64
+    for row in crowded.layers {
+        if row.content is .TestPattern { .. } { pictures += 1 }
+    }
+    assert crowded.layers.len() == 240 && pictures == 132
+}
+
+test "an overflowing contain rectangle cannot reject the remaining scene" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":1920,"height":1080,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"a","items":[
+        {"source":"bars","fit":"contain","rect":{"x":3e38,"width":3e38}},{"source":"bars","w":80}]}]}"#)?
+    let s = compose(setup, Demand {}, 1, View { width: 1920, height: 1080 }, [], [])
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 1 && p.layers[0].dst_rect.width == 80.0
 }
 
 test "luma wipes keep mirrored right crops and left crops inside the texture" {

@@ -1,4 +1,23 @@
-// Shader Model 5. The eight registers match Constants in d3d11.c.
+// One register for flags and geometry, then ten colour / filter registers.
+// See compositor.ShaderParams for the shared bit assignments and units.
+struct LayerEffects {
+    uint flags;
+    float width;
+    float offset_x;
+    float offset_y;
+    float4 border;
+    float4 background;
+    float4 picture;
+    float4 correction;
+    float4 hue;
+    float4 multiply;
+    float4 add;
+    float4 key_color;
+    float4 key_range;
+    float4 key_adjust;
+};
+
+// Shader Model 5. The 19 registers match Constants in d3d11.c.
 cbuffer Params : register(b0) {
     float4 dst;
     float4 crop;
@@ -10,6 +29,7 @@ cbuffer Params : register(b0) {
     uint frame_low, frame_high, pattern_seed, ten_bit;
     uint siting, key_mode, scale_mode, transfer_id;
     uint2 src_size, dst_size;
+    LayerEffects layer_fx;
 };
 
 Texture2D<float4> source : register(t0);
@@ -24,6 +44,13 @@ struct Vertex {
 Vertex vs_layer(uint id : SV_VertexID) {
     Vertex v;
     v.uv = float2(id & 1, id >> 1);
+    // Grow geometry without stretching the local mask or source UVs.
+    uint flags = layer_fx.flags;
+    float margin = radius > 0.0 || (flags & 16u) != 0u ? 2.0 : 0.0;
+    if ((flags & 32u) != 0u) {
+        margin = 2.0 + 1.5 * layer_fx.width + max(abs(layer_fx.offset_x), abs(layer_fx.offset_y));
+    }
+    v.uv += (2.0 * v.uv - 1.0) * margin / max(dst.zw, 0.0001);
     float2 p = (v.uv - 0.5) * dst.zw;
     float s, c;
     sincos(rotation, s, c);
@@ -175,27 +202,98 @@ float3 eval_test_pattern(float2 uv, uint frame_lo, uint frame_hi, uint seed) {
     return col;
 }
 
-float4 ps_layer(Vertex v) : SV_Target {
-    float mask = 1.0;
-    if (radius > 0.0) {
-        float2 size = max(dst.zw, 1.0);
-        float r = min(radius, 0.5 * min(size.x, size.y));
-        float2 q = abs((v.uv - 0.5) * size) - (0.5 * size - r);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-        mask = 1.0 - smoothstep(-0.75, 0.75, d);
-        clip(mask - 0.0005);
-    }
+float box_distance(float2 p, float2 extent, float radius_px) {
+    float r = min(radius_px, min(extent.x, extent.y));
+    float2 q = abs(p) - extent + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
 
-    float2 uv = crop.xy + v.uv * crop.zw;
+float coverage(float d) {
+    return clamp(0.5 - d / max(fwidth(d), 0.0001), 0.0, 1.0);
+}
+
+// Gaussian CDF along the rounded-box normal, sigma = blur / 2.
+float shadow_alpha(float d, float blur) {
+    if (blur <= 0.0) return coverage(d);
+    float x = d / (max(0.5 * blur, 0.01) * 1.41421356);
+    float a = min(abs(x), 5.0);
+    float t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+    float t2 = t * t;
+    return 0.5 - 0.5 * sign(x) * (1.0 - 1.0 / (t2 * t2));
+}
+
+float luma709(float3 rgb) {
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 adjust_color(float3 rgb, float4 p) {
+    float3 lifted = pow(max(rgb, float3(0.0, 0.0, 0.0)), p.xxx);
+    return (lifted - 0.5) * p.y + 0.5 + p.z;
+}
+
+float4 correct_color(float4 c, LayerEffects fx) {
+    float3 rgb = adjust_color(c.rgb, fx.correction);
+    float y = luma709(rgb);
+    rgb = lerp(float3(y, y, y), rgb, fx.correction.w);
+    float3 h = fx.hue.xyz;
+    rgb = float3(dot(h, rgb), dot(h.zxy, rgb), dot(h.yzx, rgb));
+    rgb = rgb * fx.multiply.rgb + fx.add.rgb;
+    return clamp(float4(rgb, c.a * fx.multiply.a * fx.hue.w), 0.0, 1.0);
+}
+
+float4 key_pixel(float4 c, uint mode, LayerEffects fx) {
+    float4 k = fx.key_color;
+    float y = luma709(c.rgb);
+    if (mode == 3u) {
+        float below = k.y > 0.0 ? smoothstep(0.0, max(k.y, 1e-8), k.x - y) : step(y, k.x);
+        float above = k.w > 0.0 ? smoothstep(0.0, max(k.w, 1e-8), y - k.z) : step(k.z, y);
+        return float4(c.rgb, c.a * below * above);
+    }
+    float4 limits = fx.key_range;
+    float3 rgb = c.rgb;
+    float d;
+    if (mode == 1u) {
+        float2 ch = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+        d = distance(ch, k.xy);
+        float spill = 1.0 - smoothstep(limits.x, limits.x + limits.y + limits.z, d);
+        float len = length(k.xy);
+        if (len > 0.0001) {
+            float2 dir = k.xy / max(len, 0.0001);
+            ch -= dir * max(dot(ch, dir), 0.0) * spill;
+        }
+        float r = y + 1.5748 * ch.y;
+        float b = y + 1.8556 * ch.x;
+        rgb = float3(r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b);
+    } else {
+        d = distance(rgb, k.rgb);
+    }
+    float keep = smoothstep(limits.x, limits.x + limits.y, d);
+    return clamp(float4(adjust_color(rgb, fx.key_adjust), c.a * keep * limits.w), 0.0, 1.0);
+}
+
+float4 ps_layer(Vertex v) : SV_Target {
+    uint flags = layer_fx.flags;
+    float2 local_uv = v.uv;
+    float2 dims = dst.zw;
+    float2 picture_uv = local_uv;
+    float inset = 1.0;
+    if ((flags & 128u) != 0u) {
+        float4 rect = layer_fx.picture;
+        float2 outside = max(rect.xy - local_uv, local_uv - rect.xy - rect.zw);
+        float2 across = clamp(0.5 - outside / max(fwidth(local_uv), 1e-8), 0.0, 1.0);
+        inset = across.x * across.y;
+        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
+    }
+    float2 st = crop.xy + picture_uv * crop.zw;
     float4 col = solid;
     if (kind == 1) {
-        col = source.SampleLevel(linear_clamp, uv, 0);
+        col = source.SampleLevel(linear_clamp, st, 0);
     } else if (kind == 2 || kind == 3) {
         float multiplier = kind == 3 ? 65535.0 / 64.0 : 255.0;
         float scale = kind == 3 ? 4.0 : 1.0;
         float full = kind == 3 ? 1023.0 : 255.0;
-        float y = source.SampleLevel(linear_clamp, uv, 0).r * multiplier;
-        float2 cc = chroma.SampleLevel(linear_clamp, uv, 0) * multiplier - 128.0 * scale;
+        float y = source.SampleLevel(linear_clamp, st, 0).r * multiplier;
+        float2 cc = chroma.SampleLevel(linear_clamp, st, 0) * multiplier - 128.0 * scale;
         y = full_range ? y / full : (y / scale - 16.0) / 219.0;
         cc /= full_range ? full : 224.0 * scale;
         col = float4(ycbcr_to_rgb(y, cc.x, cc.y, matrix_id), 1);
@@ -203,9 +301,48 @@ float4 ps_layer(Vertex v) : SV_Target {
         float grey = saturate((v.pos.x - 0.5) / max(canvas.x - 1.0, 1.0));
         col = float4(grey.xxx, 1);
     } else if (kind == 5) {
-        col = float4(eval_test_pattern(v.uv, frame_low, frame_high, pattern_seed), 1);
+        col = float4(eval_test_pattern(st, frame_low, frame_high, pattern_seed), 1);
     }
-    col.a = saturate(col.a * mask * opacity);
+
+    // Uniform for the draw. Ordinary layers need only the decoded sample
+    // and the pipeline's premultiplied blend equation.
+    [branch] if ((flags & 255u) == 0u && radius <= 0.0) {
+        float alpha = clamp(col.a, 0.0, 1.0) * opacity;
+        col = float4(col.rgb * alpha, alpha);
+        if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
+        return col;
+    }
+
+    // Source filters operate on straight decoded colour, before item style.
+    if ((flags & 64u) != 0u && st.y >= 0.75) col = float4(1.0, 1.0, 1.0, 1.0);
+    if ((flags & 7u) != 0u) {
+        if ((flags & 8u) != 0u) col = correct_color(col, layer_fx);
+        uint mode = flags & 3u;
+        if (mode != 0u) col = key_pixel(col, mode, layer_fx);
+        if ((flags & 12u) == 4u) col = correct_color(col, layer_fx);
+    }
+    col.a = clamp(col.a, 0.0, 1.0);
+    col.rgb *= col.a;
+    if ((flags & 128u) != 0u) {
+        col *= inset;
+        col += layer_fx.background * (1.0 - col.a);
+    }
+    if (radius > 0.0 || (flags & 48u) != 0u) {
+        float2 p = (local_uv - 0.5) * dims;
+        float2 extent = 0.5 * dims;
+        float d = box_distance(p, extent, radius);
+        float inside = coverage(d);
+        if ((flags & 32u) != 0u) {
+            float2 offset_px = float2(layer_fx.offset_x, layer_fx.offset_y);
+            float shifted = box_distance(p - offset_px, extent, radius);
+            col *= shadow_alpha(shifted, layer_fx.width) * (1.0 - inside);
+        } else {
+            if ((flags & 16u) != 0u) col = lerp(layer_fx.border, col, coverage(d + layer_fx.width));
+            col *= inside;
+        }
+    }
+    col *= opacity;
+    if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;
     return col;
 }
 
