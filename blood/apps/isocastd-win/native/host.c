@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <shellapi.h>
 #include <bcrypt.h>
 #include <aclapi.h>
 #include <stdint.h>
@@ -304,4 +305,50 @@ uint64_t iso_quantile(uint32_t stage, uint32_t pct) {
         target -= h->counts[i];
     }
     return h->max;
+}
+
+// Read the same device, per-user and desktop-app switches as Settings.
+// A missing value is Windows' default (allow). No writes or COM activation.
+static bool consent_denied(HKEY root, const WCHAR *path) {
+    WCHAR value[16];
+    DWORD bytes = sizeof value;
+    return RegGetValueW(root, path, L"Value", RRF_RT_REG_SZ, NULL, value, &bytes) == ERROR_SUCCESS &&
+           _wcsicmp(value, L"Deny") == 0;
+}
+static uint32_t consent_switch(const WCHAR *capability) {
+    WCHAR path[256];
+    int count = swprintf(path, _countof(path),
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\%ls", capability);
+    if (count <= 0 || (size_t)count + _countof(L"\\NonPackaged") > _countof(path)) return 1;
+    if (consent_denied(HKEY_LOCAL_MACHINE, path)) return 1;
+    if (consent_denied(HKEY_CURRENT_USER, path)) return 2;
+    memcpy(path + count, L"\\NonPackaged", sizeof L"\\NonPackaged");
+    if (consent_denied(HKEY_LOCAL_MACHINE, path) || consent_denied(HKEY_CURRENT_USER, path)) return 3;
+    return 0;
+}
+uint32_t iso_os_probe(uint32_t action) {
+    if (action == 0) return consent_switch(L"webcam") | (consent_switch(L"microphone") << 2);
+    if (action == 1) {
+        // Presence alone cannot establish trust in a signed DirectShow pair.
+        const WCHAR *key = L"Software\\Classes\\CLSID\\{56E72DF7-95EF-42FD-95B6-4491B625826B}\\InprocServer32";
+        HKEY server;
+        uint32_t found = 0;
+        for (unsigned i = 0; i < 2; i++) {
+            REGSAM view = i ? KEY_WOW64_64KEY : KEY_WOW64_32KEY;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE | view, &server) == ERROR_SUCCESS) {
+                found |= 1u << i;
+                RegCloseKey(server);
+            }
+        }
+        return found;
+    }
+    if (action < 2 || action > 4) return 0;
+    SHELLEXECUTEINFOW info = {0};
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpVerb = L"open";
+    info.lpFile = action == 2 ? L"ms-settings:privacy-webcam" :
+                  action == 3 ? L"ms-settings:privacy-microphone" : L"ms-settings:privacy";
+    info.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&info) ? 1 : 0;
 }

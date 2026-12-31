@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -6,6 +7,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -254,4 +256,50 @@ uint64_t iso_quantile(uint32_t stage, uint32_t pct) {
         target -= h->counts[i];
     }
     return h->max;
+}
+
+// Reading access bits and sysfs is sufficient. Never open a video device
+// for discovery: even a read-only open may light its recording indicator.
+uint32_t iso_os_probe(uint32_t action) {
+    DIR *dir = opendir("/dev");
+    if (!dir) return 0;
+    uint32_t state = 0;
+    unsigned total = 0, named = 0;
+    bool usable = false, named_usable = false;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        const char *n = e->d_name;
+        if (strncmp(n, "video", 5) || !n[5] || strspn(n+5, "0123456789") != strlen(n+5)) continue;
+        char dev[PATH_MAX], base[PATH_MAX], path[PATH_MAX + 16];
+        if (strlen(n) > 32) continue;
+        snprintf(dev, sizeof dev, "/dev/%s", n);
+        bool rw = access(dev, R_OK | W_OK) == 0;
+        if (action == 0) {
+            state = rw ? 1 : 2;
+            if (rw) break;
+            continue;
+        }
+        snprintf(base, sizeof base, "/sys/class/video4linux/%s", n);
+        snprintf(path, sizeof path, "%s/max_openers", base);
+        if (access(path, F_OK)) continue;
+        snprintf(path, sizeof path, "%s/format", base);
+        if (access(path, F_OK)) continue;
+        total++;
+        usable = rw;
+        snprintf(path, sizeof path, "%s/name", base);
+        FILE *file = fopen(path, "r");
+        if (file) {
+            char name[128];
+            if (fgets(name, sizeof name, file)) {
+                name[strcspn(name, "\r\n")] = 0;
+                if (strcmp(name, "Isocast Camera") == 0) { named++; named_usable = rw; }
+            }
+            fclose(file);
+        }
+    }
+    closedir(dir);
+    if (action == 0) return state;
+    if (named) { total = named; usable = named_usable; }
+    if (total > 1) return 3;
+    return !total ? 0 : usable ? 1 : 2;
 }

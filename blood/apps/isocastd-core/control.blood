@@ -1,7 +1,13 @@
 namespace isocastd_core
 
-priv struct Client { pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, drop: bool = false, pending: bool = false }
+priv struct Client {
+    remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
+    pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, drop: bool = false, pending: bool = false }
 priv struct Server {
+    browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
+    staged: std.json.Value = .Null,
+    ws: WebSocketServer = WebSocketServer {}, remote: RemoteServer = RemoteServer {},
+    preview_id: str = "", report_body: str = "", calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [],
@@ -51,7 +57,9 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
         match effect {
             .SaveSetupAtomic { json, .. } => {
                 atomic(s.cfg.setup, json)?
+                let _ = Host.os_rpc("sync_vst3", json)
                 s.demand.version += 1
+                s.staged = .Null
                 room_config(mut s)
                 save_collection(s)?
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
@@ -170,6 +178,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     if out.reply is .Immediate(text) && !(s.showing.any { job => job.0 == client && job.3 == text }) && !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) { queue(mut s, client, text) }
     for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
     s.demand.revision = s.ctl.revision
+    let staged = isocast.proto.text(s.staged, "vertical", "")
+    s.demand.vertical_preview = s.ctl.setup.scenes.find_index { row => row.id == staged }
     s.demand.preview = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.preview }
     s.demand.scene = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
     s.demand.vertical = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.vertical } ?? (if isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "vertical"), "follow_main", true) { s.demand.scene } else { s.ctl.setup.scenes.find_index { row => row.id == s.ctl.setup.active_scene } ?? 0 })
@@ -369,6 +379,7 @@ priv fn message(mut s: Server, msg: Notice)
         },
         .Finished { split, frames, rows, .. } => finished(mut s, split, frames, rows, false)?,
         .Failed => {
+            stop_camera(mut s)
             s.pinned = false
             s.demand.broadcast = false
             s.demand.live = false
@@ -464,16 +475,28 @@ priv fn command_tick(mut s: Server, method: str) -> i64 needs { Host } {
 }
 
 priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
-    needs { secrets.Secrets, reactor.Reactor, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs,
+    needs { Worker, secrets.Secrets, reactor.Reactor, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
-    if ring_control(mut s, id, line) { return }
+    let .Some(peer) = (s.clients.find_index { c => c.fd == id }) else { return }
+    if !s.clients[peer].remote && ring_control(mut s, id, line) { return }
     let req = isocast.proto.parse_request(line) catch { err => {
         queue(mut s, id, isocast.proto.failure(.Null, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
         return
     } }
     req.client_id = id
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
-    let .Some(peer) = (s.clients.find_index { c => c.fd == id }) else { return }
+    if s.clients[peer].remote {
+        let .Some(access) = s.clients[peer].access else { s.clients[peer].drop = true; return }
+        let pin = isocast.remote.Fingerprint.parse(s.clients[peer].remote_id) ?? { s.clients[peer].drop = true; return }
+        let .Some(device) = s.remote.db.get(pin) else { s.clients[peer].drop = true; return }
+        caller = .RemotePeer { id: pin.hex(), name: device.label.clone() }
+        let policy = if req.method == "vst3_list" { isocast.remote.Policy.Vst3List(isocast.proto.flag(req.params, "rescan", false)) } else { isocast.remote.Policy.MethodOnly }
+        if !access.may_call(s.remote.db, req.method, policy) ||
+            isocast.proto.authorize(caller, req.method, req.params).is_err() {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("remote: method not permitted"))) }
+            return
+        }
+    }
     let scope = s.clients[peer].scope
     if scope != 0 {
         let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else { s.clients[peer].drop = true; return }
@@ -545,7 +568,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         (req.method == "apply" || req.method == "shutdown" || req.method == "history_checkpoint" || req.method == "history_restore" ||
          req.method == "history_undo" || req.method == "hotkeys_set" || req.method.starts_with("library_")) { history_timer(mut s, true) }
     let idle_preview = s.pinned && s.ctl.session.is_none() && !s.demand.broadcast && !s.demand.replaying && !s.demand.portrait
-    let prior = if idle_preview && (req.method == "apply" || req.method == "apply_checked") {
+    let prior = if idle_preview && (req.method == "apply" || req.method == "apply_checked" || PORTABLE_METHODS.split(", ").contains(req.method)) {
         output_spec(s.ctl.setup.raw)
     } else { std.json.Value.Null }
     let tick = command_tick(mut s, req.method)
@@ -565,7 +588,32 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     }
     let old_keys = s.ctl.keys.clone()
     let out = isocast.control.Outcome { reply: .Immediate("") }
-    if req.method == "hide_app" || req.method == "unhide_app" {
+    let canvas = isocast.proto.text(req.params, "canvas", "main")
+    if req.method == "take" && canvas == "vertical" {
+        let scene = isocast.proto.get(s.staged, canvas)
+        if scene.is_null() {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, wrong_state("take: stage a scene on vertical first"))) }
+            return
+        }
+        let old = canvas_scene(s, canvas)
+        let change = req.clone()
+        change.method = "switch_scene"
+        change.params = assigned(req.params, "scene", scene)
+        out = isocast.control.handle_rpc(mut s.ctl, caller, change, tick, Host.wall())
+        if out.reply is .Immediate(reply) && (req.notification || !isocast.proto.get(std.json.Value.parse(reply) ?? .Null, "result").is_null()) {
+            let _ = stage_canvas(mut s, mut out, canvas, isocast.proto.string(old)) ?? std.json.Value.Null
+        }
+    } else if PORTABLE_METHODS.split(", ").contains(req.method) || (req.method == "preview" && canvas != "main") {
+        match try portable_rpc(mut s, mut io, mut out, caller, req) {
+            .Ok(v) => { if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) } },
+            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+        }
+    } else if OS_METHODS.split(", ").contains(req.method) {
+        match try os_rpc(mut s, mut out, caller, mut req) {
+            .Ok(v) => { if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) } },
+            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+        }
+    } else if req.method == "hide_app" || req.method == "unhide_app" {
         match try visibility(mut s, mut out, caller, req) {
             .Ok(v) => { if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) } },
             .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },

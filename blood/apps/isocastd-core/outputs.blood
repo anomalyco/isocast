@@ -1,0 +1,234 @@
+namespace isocastd_core
+
+priv fn assigned(doc: std.json.Value, field: str, value: std.json.Value) -> std.json.Value {
+    // Replace an entire object; RFC 7396 alone would retain cleared child fields.
+    let base = isocast.proto.merge_patch(doc, isocast.proto.object([(field.clone(), .Null)]))
+    isocast.proto.merge_patch(base, isocast.proto.object([(field.clone(), value.clone())]))
+}
+
+priv fn extra_canvas(doc: std.json.Value, id: str) -> std.json.Value {
+    if id == "vertical" { return isocast.proto.get(doc, id) }
+    for row in isocast.proto.items(isocast.proto.get(doc, "canvases")) { if isocast.proto.text(row, "id", "") == id { return row.clone() } }
+    .Null
+}
+
+priv fn replace_canvas(doc: std.json.Value, id: str, value: std.json.Value) -> std.json.Value {
+    if id == "vertical" { return assigned(doc, id, value) }
+    let rows = isocast.proto.items(isocast.proto.get(doc, "canvases"))
+    if (rows.find_index { row => isocast.proto.text(row, "id", "") == id }) is .Some(i) {
+        if value.is_null() { let _ = rows.try_remove(i) } else { rows[i] = value.clone() }
+    } else if !value.is_null() { rows.push(value.clone()) }
+    assigned(doc, "canvases", isocast.proto.array(rows))
+}
+
+priv fn check_id(id: str, field: str) fails { isocast.proto.RpcError } {
+    if id.is_empty() || id.len() > 32 { fail isocast.proto.invalid("$field: expected a non-empty id up to 32 bytes") }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-' {
+            fail isocast.proto.invalid("$field: expected lowercase letters, digits and dashes")
+        }
+    }
+}
+
+priv fn edit_fields(row: std.json.Value, p: std.json.Value, fields: Vec<str>, clearable: Vec<str>) -> std.json.Value fails { isocast.proto.RpcError } {
+    let next = row.clone()
+    let clear = isocast.proto.get(p, "clear")
+    if !clear.is_null() && !clear.is_array() { fail isocast.proto.invalid("clear: expected a list") }
+    for v in isocast.proto.items(clear) {
+        let field = v.as_str() ?? ""
+        if !clearable.contains(field) { fail isocast.proto.invalid("clear: cannot clear '$field'") }
+        if field == "size" { next = isocast.proto.merge_patch(next, isocast.proto.object([("width", .Null), ("height", .Null)])) }
+        else { next = assigned(next, field, .Null) }
+    }
+    if isocast.proto.get(p, "width").is_null() != isocast.proto.get(p, "height").is_null() { fail isocast.proto.invalid("width: give width and height together") }
+    for field in fields {
+        let v = isocast.proto.get(p, field)
+        if v.is_null() { continue }
+        let valid = match field {
+            "enabled" | "record" | "follow_main" => v.is_bool(),
+            "name" | "service" | "server" => v.is_str(),
+            "rate_control" => v.as_str() is .Some("average") | .Some("constant"),
+            "width" | "height" => v.as_u64() is .Some(n) && n >= 16 && n <= 8192 && n%2 == 0,
+            "fps" => v.as_u64() is .Some(n) && n > 0 && n <= 240,
+            _ => v.as_u64() is .Some(n) && n > 0 && n <= 4294967295,
+        }
+        if !valid { fail isocast.proto.invalid("$field: invalid value") }
+        if field == "record" { continue }
+        next = assigned(next, field, if field == "name" && isocast.proto.text(p, field, "").trim().is_empty() { .Null } else { v.clone() })
+    }
+    next
+}
+
+priv fn change_canvas(doc: std.json.Value, id: str, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    check_id(id, "canvas")?
+    if id == "main" { fail isocast.proto.invalid("canvas: change the main canvas with apply") }
+    let row = extra_canvas(doc, id)
+    if method == "canvas_remove" {
+        if row.is_null() { fail isocast.proto.invalid("canvas: no canvas '$id' to remove") }
+        let scenes: Vec<std.json.Value> = []
+        for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+            let scene = if id == "vertical" { assigned(sc, "vertical", .Null) } else { sc.clone() }
+            for key in ["canvases", "arrangements"] {
+                let entries = isocast.proto.get(scene, key)
+                if entries.is_object() { scene = assigned(scene, key, assigned(entries, id, .Null)) }
+                if entries.is_array() { scene = assigned(scene, key, isocast.proto.array([e.clone() for e in isocast.proto.items(entries) if isocast.proto.text(e, "id", isocast.proto.text(e, "canvas", "")) != id])) }
+            }
+            scenes.push(scene)
+        }
+        return replace_canvas(assigned(doc, "scenes", isocast.proto.array(scenes)), id, .Null)
+    }
+    if method == "canvas_add" {
+        if !row.is_null() { fail isocast.proto.invalid("canvas: '$id' is taken; use canvas_set") }
+        row = isocast.proto.object([("width", isocast.proto.value(1080u64)), ("height", isocast.proto.value(1920u64)), ("follow_main", isocast.proto.value(true))])
+        if id != "vertical" { row = assigned(row, "id", isocast.proto.string(id)) }
+    } else if row.is_null() { fail wrong_state("canvas: add '$id' with canvas_add first") }
+    row = edit_fields(row, p, ["name", "width", "height", "fps", "follow_main", "record"], ["name", "fps", "stream"])?
+    if isocast.proto.get(p, "record").as_bool() is .Some(on) {
+        let rec = isocast.proto.get(row, "recording")
+        if rec.is_null() { rec = isocast.proto.object([("filename", isocast.proto.string("{date} {time} $id"))]) }
+        row = assigned(row, "recording", if on { assigned(rec, "enabled", isocast.proto.value(true)) } else { .Null })
+    }
+    replace_canvas(doc, id, row)
+}
+
+priv fn change_destination(mut stream: std.json.Value, method: str, p: std.json.Value) -> str fails { isocast.proto.RpcError } {
+    let add = method == "stream_destination_add"
+    let service = isocast.proto.text(p, "service", "")
+    let id = isocast.proto.text(p, "id", "")
+    let rows = isocast.proto.items(isocast.proto.get(stream, "destinations"))
+    let first = stream.is_null()
+    if add {
+        if service.is_empty() { fail isocast.proto.invalid("service: a destination needs a service") }
+        if !isocast.proto.items(isocast.proto.get(p, "clear")).is_empty() { fail isocast.proto.invalid("clear: use stream_destination_set") }
+        if first {
+            if !id.is_empty() && id != "main" { fail isocast.proto.invalid("id: the first destination must be main") }
+            id = "main"
+            stream = isocast.proto.object([])
+        } else {
+            if rows.len() >= 7 { fail isocast.proto.invalid("destinations: at most 8 per canvas") }
+            if id.is_empty() {
+                id = service.clone()
+                let suffix = 2u64
+                while (rows.any { item => isocast.proto.text(item, "id", "") == id }) { id = "$service-$suffix"; suffix += 1 }
+            }
+            if id == "main" || (rows.any { item => isocast.proto.text(item, "id", "") == id }) { fail isocast.proto.invalid("id: destination '$id' is taken") }
+        }
+    } else if first { fail wrong_state("stream: add a destination first") }
+    check_id(id, "id")?
+    let idx = rows.find_index { item => isocast.proto.text(item, "id", "") == id }
+    let row = if id == "main" { stream.clone() } else if idx is .Some(i) { rows[i].clone() }
+        else if add { isocast.proto.object([("id", isocast.proto.string(id))]) } else { fail isocast.proto.invalid("id: unknown destination '$id'") }
+    if method == "stream_destination_remove" {
+        let .Some(i) = idx else { fail isocast.proto.invalid("id: disable main or remove the whole stream with apply") }
+        let _ = rows.try_remove(i)
+    } else {
+        row = edit_fields(row, p, ["service", "server", "enabled", "width", "height", "rate_control", "video_bitrate_kbps", "audio_bitrate_kbps", "keyframe_interval_seconds"],
+            ["server", "size", "rate_control", "video_bitrate_kbps", "audio_bitrate_kbps", "keyframe_interval_seconds"])?
+        for field in ["width", "height"] {
+            if isocast.proto.number(row, field, 0) > 4096 { fail isocast.proto.invalid("$field: maximum stream size is 4096") }
+        }
+        let kbps = isocast.proto.number(row, "video_bitrate_kbps", 6000)
+        if kbps < 200 || kbps > 50000 { fail isocast.proto.invalid("video_bitrate_kbps: expected 200..50000") }
+        let svc = isocast.proto.text(row, "service", "")
+        if !(svc == "twitch" || svc == "youtube" || svc == "facebook" || svc == "kick" || svc == "custom") { fail isocast.proto.invalid("service: expected twitch, youtube, facebook, kick or custom") }
+        let server = isocast.proto.text(row, "server", "")
+        if (!server.is_empty() || svc == "kick" || svc == "custom") && !isocast.proto.valid_server(server) { fail isocast.proto.invalid("server: expected an RTMP or RTMPS server URL") }
+        if id == "main" { stream = row; return id }
+        if idx is .Some(i) { rows[i] = row } else { rows.push(row) }
+    }
+    stream = assigned(stream, "destinations", isocast.proto.array(rows))
+    id
+}
+
+priv fn destinations(s: Server, canvas: isocast.proto.Canvas, st: std.json.Value) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    if st.is_object() {
+        let rows: Vec<std.json.Value> = [st.clone()]
+        for extra in isocast.proto.items(isocast.proto.get(st, "destinations")) {
+            let common = isocast.proto.merge_patch(st, isocast.proto.object([("server", .Null), ("enabled", .Null), ("destinations", .Null)]))
+            rows.push(isocast.proto.merge_patch(common, extra))
+        }
+        for row in rows {
+            let spec = isocast.proto.stream(row, canvas)
+            let id = isocast.proto.text(row, "id", "main")
+            let item = isocast.proto.object([("canvas", isocast.proto.string(canvas.id)), ("id", isocast.proto.string(id)), ("service", isocast.proto.string(spec.service)),
+                ("server", isocast.proto.string(spec.server)), ("key_set", isocast.proto.value(canvas.id == "main" && s.ctl.keys.contains(id))),
+                ("state", isocast.proto.string("offline")), ("enabled", isocast.proto.value(spec.enabled)), ("width", isocast.proto.value(spec.width)), ("height", isocast.proto.value(spec.height)),
+                ("fps", isocast.proto.value(canvas.fps)), ("target_video_kbps", isocast.proto.value(spec.video_bitrate_kbps)), ("target_audio_kbps", isocast.proto.value(spec.audio_bitrate_kbps))])
+            for key in ["frames_sent", "bytes_sent", "audio_dropouts", "dropped_frames", "congestion", "outage_frames", "outage_seconds", "reconnects", "elapsed_seconds", "audio_kbps", "video_kbps", "total_kbps"] {
+                item = assigned(item, key, isocast.proto.value(0u64))
+            }
+            result.push(item)
+        }
+    }
+    isocast.proto.array(result)
+}
+
+priv fn canvas_scene(s: Server, id: str) -> str {
+    if id == "vertical" && !s.ctl.vertical.is_empty() { return s.ctl.vertical.clone() }
+    if id != "main" && !isocast.proto.flag(extra_canvas(s.ctl.setup.raw, id), "follow_main", true) { return s.ctl.setup.active_scene.clone() }
+    s.ctl.scene.clone()
+}
+
+priv fn clear_preview(mut s: Server, mut out: isocast.control.Outcome, id: str) -> std.json.Value fails { isocast.proto.RpcError } {
+    if id == "main" {
+        s.ctl.preview = ""
+        isocast.control.emit(s.ctl, mut out, "preview_cleared", isocast.proto.object([]))
+    } else {
+        return stage_canvas(mut s, mut out, id, .Null)?
+    }
+    isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", isocast.proto.string(canvas_scene(s, id))), ("preview", .Null), ("take", .Null),
+        ("time_seconds", .Null), ("covered", isocast.proto.value(s.ctl.cover.on))])
+}
+
+priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    let doc = s.ctl.setup.raw.clone()
+    let id = isocast.proto.text(p, "canvas", "main")
+    if method.starts_with("canvas_") {
+        let next = change_canvas(doc, id, method, p)?
+        let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, next, false)?
+        let rows: Vec<std.json.Value> = []
+        let all: Vec<isocast.proto.Canvas> = [s.ctl.setup.canvas.clone()]
+        for c in s.ctl.setup.canvases { all.push(c.clone()) }
+        for c in all {
+            let main = c.id == "main"
+            let row = if main { std.json.Value.Null } else { extra_canvas(next, c.id) }
+            let follow = !main && isocast.proto.flag(row, "follow_main", true)
+            let label = if main { "Main" } else { isocast.proto.text(row, "name", if c.id == "vertical" { "Vertical" } else { c.id.clone() }) }
+            rows.push(isocast.proto.object([("id", isocast.proto.string(c.id)), ("name", isocast.proto.string(label)), ("follow_main", isocast.proto.value(follow)),
+                ("scene", isocast.proto.string(canvas_scene(s, c.id))), ("preview", if main && !s.ctl.preview.is_empty() { isocast.proto.string(s.ctl.preview) } else { isocast.proto.get(s.staged, c.id) }),
+                ("recorded", isocast.proto.value(if main { s.ctl.setup.recording.enabled } else { c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) })),
+                ("canvas", isocast.proto.value_canvas(c)), ("streams", destinations(s, c, if main { isocast.proto.get(next, "stream") } else { isocast.proto.get(row, "stream") }))]))
+        }
+        return isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("canvases", isocast.proto.array(rows))])
+    }
+    let row = if id == "main" { doc.clone() } else { extra_canvas(doc, id) }
+    if row.is_null() { fail wrong_state("canvas: unknown canvas '$id'") }
+    let st = isocast.proto.get(row, "stream")
+    let changed = change_destination(mut st, method, p)?
+    row = assigned(row, "stream", st)
+    let next = if id == "main" { row.clone() } else { replace_canvas(doc, id, row) }
+    let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, next, false)?
+    let c = s.ctl.setup.canvas.clone()
+    for extra in s.ctl.setup.canvases { if extra.id == id { c = extra.clone() } }
+    isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("id", isocast.proto.string(changed)), ("destinations", destinations(s, c, st))])
+}
+
+priv fn independent_canvas(s: Server, id: str) fails { isocast.proto.RpcError } {
+    let row = extra_canvas(s.ctl.setup.raw, id)
+    if row.is_null() { fail isocast.proto.invalid("canvas: unknown canvas '$id'") }
+    if isocast.proto.flag(row, "follow_main", true) { fail wrong_state("canvas: expected an independent canvas") }
+}
+
+priv fn stage_canvas(mut s: Server, mut out: isocast.control.Outcome, id: str, scene: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    independent_canvas(s, id)?
+    if !scene.is_null() {
+        let name = scene.as_str() ?? fail isocast.proto.invalid("scene: expected a scene id")
+        if !(s.ctl.setup.scenes.any { sc => sc.id == name }) { fail isocast.proto.invalid("scene: expected a scene id from get") }
+    }
+    s.staged = assigned(s.staged, id, scene)
+    isocast.control.emit(s.ctl, mut out, "canvas_preview_changed", isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", scene.clone())]))
+    isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", isocast.proto.string(canvas_scene(s, id))), ("preview", scene.clone()), ("take", .Null),
+        ("time_seconds", .Null), ("covered", isocast.proto.value(s.ctl.cover.on))])
+}

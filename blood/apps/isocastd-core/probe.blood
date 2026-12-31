@@ -1,0 +1,100 @@
+namespace isocastd_core
+
+// A short silent diagnostic. The existing media worker binds the platform
+// codec services. No capture, mixer, network publisher or recorder is opened.
+@derive(Copy)
+priv struct Probe {
+    frames: u64 = 0, bytes: u64 = 0, elapsed: u64 = 0, h264: bool = false, hevc: bool = false,
+    hardware: bool = false, sessions: u32 = 0, pixels: u64 = 0,
+}
+
+priv fn probe_packets(mut e: Encoder, mut result: Probe)
+    needs { codec.VideoEncoder, Surfaces, Codecs } fails { Fault } {
+    codec.VideoEncoder.flush(mut e.video) ?? fail fault("tune: encoder flush failed")
+    while Codecs.released_surface(e.video) is .Some(token) {
+        Surfaces.deactivate(token) ?? fail fault("tune: release surface")
+        let _ = e.pool.release(token) ?? fail fault("tune: surface generation")
+    }
+    loop {
+        let .Some(packet) = (codec.VideoEncoder.poll(mut e.video) ?? fail fault("tune: poll failed")) else { break }
+        if !(packet.kind is .Config | .Eos) {
+            result.frames += 1
+            result.pixels += e.config.width.to_u64()*e.config.height.to_u64()
+        }
+        result.bytes += packet.len
+        Codecs.release_video_packet(packet.token)
+    }
+}
+
+priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let caps = codec.VideoEncoder.capabilities() ?? fail fault("tune: encoder discovery unavailable")
+    let rate = mediatime.Rate.new(setup.canvas.fps.to_u64(), 1) ?? fail fault("tune: invalid cadence")
+    let encs = Vec.new_linear<Encoder>()
+    defer close_outputs(move encs)
+    let configs: Vec<codec.VideoConfig> = []
+    if setup.recording.enabled { configs.push(video_config(setup, false, rate)) }
+    if setup.stream.enabled { configs.push(video_config(setup, true, rate)) }
+    let iso = setup.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
+            let .Some(i) = (setup.sources.find_index { src => src.id == id }) else { fail fault("tune: unknown ISO source") }
+            let config = video_config(setup, false, rate)
+            config.width = setup.sources[i].width
+            config.height = setup.sources[i].height
+            configs.push(config)
+        }
+    }
+    if configs.is_empty() || configs.len() > 8 { fail fault("tune: expected one to eight encodes") }
+    let result = Probe { h264: caps.video.contains(.H264), hevc: caps.video.contains(.Hevc), sessions: configs.len().to_u32(), hardware: true }
+    let work = 0u64
+    for i in 0..configs.len() {
+        let cfg = configs[i]
+        work += cfg.width.to_u64()*cfg.height.to_u64()
+        if work > 33554432 { fail fault("tune: diagnostic surface budget exceeded") }
+        if !caps.video.contains(cfg.codec) { result.hardware = false }
+        let e = encoder(cfg, i+1, false, caps.video.is_empty() && !require_hw)?
+        encs.push_linear(move e)
+    }
+    let duration = mediatime.TICKS_PER_SEC.to_i64()/setup.canvas.fps.to_i64()
+    let before = micros()
+    for _ in 0..3 {
+        for j in 0..4 {
+            for e in mut encs {
+                let spec = target(mut e)?
+                submit(mut e, spec.target_token, duration, 1, j == 0)?
+            }
+        }
+        for e in mut encs { probe_packets(mut e, mut result)? }
+        if micros()-before > 3000000 { break }
+    }
+    result.elapsed = micros()-before
+    if result.elapsed == 0 || result.frames == 0 || b.probe.try_send(result).is_err() { fail fault("tune: no encoder samples") }
+}
+
+priv fn measure(s: Server, io: reactor.Loop, setup: isocast.proto.Setup) -> Probe
+    needs { Worker } fails { isocast.proto.RpcError } {
+    if s.demand.running || live_output(s) { fail wrong_state("tune: stop active outputs and previews first") }
+    let b = bridge(io.waker()) ?? fail wrong_state("tune: diagnostic channel unavailable")
+    defer release_bridge(move b)
+    let cfg = s.cfg.clone()
+    cfg.probe = true
+    Worker.media(b, cfg, setup, 0, false) catch { e => fail unavailable(e.message) }
+    let .Ok(result) = b.probe.try_recv() else { fail unavailable("tune: no measurements returned") }
+    result
+}
+
+priv fn measure_disk(dir: str) -> (u64, f64) needs { Host, mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let volume = mediaio.Storage.probe_volume(dir) ?? fail isocast.proto.invalid("folder: expected an existing recording directory")
+    if volume.avail_bytes < 16777216 || volume.is_read_only { fail wrong_state("folder: insufficient free space or read-only") }
+    let path = "$dir/.isocast-probe-${random_text()}"
+    let fd = mediaio.Storage.open(path, .{ mode: .CreateNew }) ?? fail wrong_state("folder: cannot create benchmark file")
+    defer { std.sys.Fs.remove(path) ?? () }
+    defer mediaio.Storage.close(move fd) ?? ()
+    let data = Vec.zeroed_u8(262144)
+    Host.random(mut data)
+    let start = micros()
+    for i in 0..16 { mediaio.Storage.write_at(mut fd, i*data.len(), data) ?? fail wrong_state("folder: write failed") }
+    mediaio.Storage.sync(mut fd, .Barrier) ?? fail wrong_state("folder: sync failed")
+    (volume.avail_bytes, 4194304.0*1000000.0/std.num.max(1u64, micros()-start).to_f64())
+}
