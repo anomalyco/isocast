@@ -156,10 +156,6 @@ priv fn transfer_code(t: frame.Transfer) -> u32 {
     match t { .Srgb => 0, .Bt709 => 1, .Pq => 2, .Hlg => 3, .Linear => 4 }
 }
 
-priv fn blend_code(b: compositor.Blend) -> u32 {
-    match b { .Normal => 0, .Additive => 1, .Multiply => 2 }
-}
-
 priv fn scale_code(s: compositor.ScaleFilter) -> u32 {
     match s { .Bilinear => 0, .Area => 1, .Lanczos3 => 2 }
 }
@@ -182,7 +178,7 @@ priv fn output_format_code(f: frame.PixelFormat) -> u32 fails { compositor.Error
 
 priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.Error } {
     let base = RawLayer {
-        kind: 0, blend: blend_code(l.blend), matrix: 0, range: 0,
+        kind: 0, blend: l.blend.code(), matrix: 0, range: 0,
         filter_tag: l.filter_tag, seed: 0, token_bits: 0, frame_index: 0,
         dst_x: l.dst_rect.x, dst_y: l.dst_rect.y, dst_w: l.dst_rect.width, dst_h: l.dst_rect.height,
         src_u: l.src_uv.x, src_v: l.src_uv.y, src_uw: l.src_uv.width, src_vh: l.src_uv.height,
@@ -190,7 +186,10 @@ priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.
         corner_radius: l.corner_radius, opacity: l.opacity, rotation_rad: l.rotation_rad, pad0: 0.0,
     }
     match l.content {
-        .Solid(c) => RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base },
+        .Solid(color) => {
+            let c = l.blend.solid(color, l.opacity)
+            RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base }
+        },
         .Surface(d) => {
             let kind = match d.format {
                 .Bgra8 | .Rgba8 | .Rgba16Float | .Gray8 => 1u32,
@@ -717,6 +716,131 @@ test "exact Left chroma (0 tile seams), Path A 32x32 Center tile shader, MTLBina
             compositor.Compositor.wait_fence(mut eng, r_after.fence)?
             let _ = frame.iosurface.Registry.read_plane(dst_nv, 0, mut nv_buf.view_of_mut())?
             assert nv_buf[32u64 * nv_info.bytes_per_row.to_u64() + 32] == 16
+        }
+    }
+}
+
+test "seven blend equations use source opacity and preserve or composite alpha" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys, Live } {
+        if !test_device()? { return }
+        let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+        let eng = compositor.Compositor.open(cfg)?
+        defer compositor.Compositor.close(move eng)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(52, 1, 112, 16, .Bgra8, rgb))?
+        defer { frame.iosurface.Registry.free_bank(52) ?? () }
+        let token = frame.Token.new(52, 0, 1)
+        frame.iosurface.Registry.activate(token)?
+        let scene = compositor.Scene.new(112, 16, 1)
+        scene.background = compositor.Rgba.new(80.0/255.0, 180.0/255.0, 240.0/255.0, 85.0/255.0)
+        // S = (102, 51, 34), A = 102/255. Darken completes S over white.
+        let src = compositor.Rgba.new(1.0, 0.5, 1.0/3.0, 0.8)
+        let modes = [compositor.Blend.Normal, compositor.Blend.Additive, compositor.Blend.Multiply,
+            compositor.Blend.Subtract, compositor.Blend.Screen, compositor.Blend.Lighten, compositor.Blend.Darken]
+        for i in 0..modes.len() {
+            let layer = compositor.Layer.solid(i+1, src, compositor.Rect.new(i.to_f32()*16.0, 0.0, 16.0, 16.0), 0)
+            layer.opacity = 0.5
+            layer.blend = modes[i]
+            scene.layers.push(layer)
+        }
+        let out = compositor.OutputSpec.new(1, 112, 16, .Bgra8, rgb, token)
+        let plan = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+        let r = compositor.Compositor.execute(mut eng, plan)?
+        compositor.Compositor.wait_fence(mut eng, r.fence)?
+        let stride = frame.iosurface.Registry.plane_info(token, 0)?.bytes_per_row.to_u64()
+        let bytes = Vec.filled<u8>(stride*16, 0u8)
+        let _ = frame.iosurface.Registry.read_plane(token, 0, mut bytes.view_of_mut())?
+        let bgra: [[u8; 4]; 7] = [
+            [178, 159, 150, 153], [255, 231, 182, 153], [176, 144, 80, 85],
+            [206, 129, 0, 85], [242, 195, 150, 153], [240, 180, 102, 153], [187, 180, 80, 85],
+        ]
+        for i in 0..modes.len() {
+            let at = 8*stride + (16*i+8)*4
+            for c in 0..4 { assert bytes[at+c] == bgra[i][c] }
+        }
+    }
+}
+
+test "cropped texture mirrors on both axes before clockwise rotation and Area output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys, Live } {
+        if !test_device()? { return }
+        let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+        let eng = compositor.Compositor.open(cfg)?
+        defer compositor.Compositor.close(move eng)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(53, 2, 64, 64, .Bgra8, rgb))?
+        defer { frame.iosurface.Registry.free_bank(53) ?? () }
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(54, 1, 32, 32, .Bgra8, rgb))?
+        defer { frame.iosurface.Registry.free_bank(54) ?? () }
+        let src = frame.Token.new(53, 0, 1)
+        let full = frame.Token.new(53, 1, 1)
+        let small = frame.Token.new(54, 0, 1)
+        for t in [src, full, small] { frame.iosurface.Registry.activate(t)? }
+        let pixels = Vec.filled<u8>(64*64*4, 0u8)
+        for y in 0..64 {
+            for x in 0..64 {
+                let i = (y*64+x)*4
+                if x >= 32 { pixels[i] = 255 }
+                if y < 32 { pixels[i+1] = 255 }
+                if x < 16 { pixels[i+2] = 255 }
+                pixels[i+3] = 255
+            }
+        }
+        frame.iosurface.Registry.write_plane(src, 0, pixels.view_of(), 256)?
+        let desc = frame.SurfaceDesc { width: 64, height: 64, format: .Bgra8, color: rgb,
+            token: src, pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let scene = compositor.Scene.new(64, 64, 1)
+        scene.background = compositor.Rgba.new(0.0, 0.0, 1.0, 1.0)
+        let layer = compositor.Layer.surface(1, desc, compositor.Rect.new(0.0, 16.0, 64.0, 32.0), 0)
+        layer.src_crop = compositor.Rect.new(0.0, 0.0, 0.5, 1.0).flip_x().flip_y()
+        layer.rotation_rad = 1.57079632679
+        scene.layers.push(layer)
+        // The side strips test each axis independently. Mirror both planes
+        // of an NV12 image: only the top-right quadrant has blue chroma.
+        let yuv = frame.ColorInfo.bt709()
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(55, 1, 64, 64, .Nv12, yuv))?
+        defer { frame.iosurface.Registry.free_bank(55) ?? () }
+        let video = frame.Token.new(55, 0, 1)
+        frame.iosurface.Registry.activate(video)?
+        let luma = Vec.filled<u8>(64*64, 16u8)
+        let chroma = Vec.filled<u8>(64*32, 128u8)
+        for y in 0..32 {
+            for x in 0..32 { luma[(32+y)*64+x] = 235 }
+        }
+        for y in 0..16 {
+            for x in 0..16 { chroma[y*64+32+x*2] = 240 }
+        }
+        frame.iosurface.Registry.write_plane(video, 0, luma.view_of(), 64)?
+        frame.iosurface.Registry.write_plane(video, 1, chroma.view_of(), 64)?
+        let nv = frame.SurfaceDesc { token: video, format: .Nv12, color: yuv, ..desc }
+        let horizontal = compositor.Layer.surface(2, nv, compositor.Rect.new(0.0, 0.0, 16.0, 32.0), 1)
+        horizontal.src_crop = compositor.Rect.unit().flip_x()
+        scene.layers.push(horizontal)
+        let vertical = compositor.Layer.surface(3, desc, compositor.Rect.new(48.0, 0.0, 16.0, 32.0), 2)
+        vertical.src_crop = compositor.Rect.unit().flip_y()
+        scene.layers.push(vertical)
+        let a = compositor.OutputSpec.new(1, 64, 64, .Bgra8, rgb, full)
+        let b = compositor.OutputSpec.new(2, 32, 32, .Bgra8, rgb, small)
+        let plan = compositor.plan(scene, [a, b], 1, .None, compositor.Compositor.capabilities()?)?
+        let r = compositor.Compositor.execute(mut eng, plan)?
+        compositor.Compositor.wait_fence(mut eng, r.fence)?
+        for t in [full, small] {
+            let info = frame.iosurface.Registry.plane_info(t, 0)?
+            let stride = info.bytes_per_row.to_u64()
+            let bytes = Vec.filled<u8>(stride*info.height.to_u64(), 0u8)
+            let _ = frame.iosurface.Registry.read_plane(t, 0, mut bytes.view_of_mut())?
+            let scale = 64u64/info.height.to_u64()
+            let samples: [(u64, u64, u8, u8, u8); 13] = [
+                (4, 8, 237, 0, 0), (12, 8, 0, 0, 0), (4, 24, 0, 0, 0), (12, 24, 255, 255, 255),
+                (50, 8, 0, 0, 255), (60, 8, 255, 0, 0), (50, 24, 0, 255, 255), (60, 24, 255, 255, 0),
+                (8, 40, 255, 0, 0), (24, 16, 0, 255, 0), (40, 16, 0, 0, 0),
+                (24, 48, 0, 255, 255), (40, 48, 0, 0, 255),
+            ]
+            for (x, y, blue, green, red) in samples {
+                let off = y/scale*stride + x/scale*4
+                assert bytes[off] == blue && bytes[off+1] == green && bytes[off+2] == red && bytes[off+3] == 255
+            }
         }
     }
 }

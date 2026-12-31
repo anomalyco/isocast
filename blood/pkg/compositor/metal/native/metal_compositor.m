@@ -108,8 +108,8 @@ typedef struct {
     __strong id<MTLCommandQueue> queue;
     __strong id<MTLLibrary> lib;
 
-    /* 2 intermediate formats (0=RGBA16Float, 1=BGRA8Unorm) x 3 blends (Normal, Additive, Multiply) */
-    __strong id<MTLRenderPipelineState> pso_layer[2][3];
+    /* 2 intermediate formats (0=RGBA16Float, 1=BGRA8Unorm) x 7 blend modes */
+    __strong id<MTLRenderPipelineState> pso_layer[2][7];
     /* Path A tile pack YUV PSOs for RGBA16Float and BGRA8Unorm */
     __strong id<MTLRenderPipelineState> pso_tile[2];
     /* Path B-RT scale pyramid PSOs */
@@ -191,30 +191,35 @@ static MTLRenderPipelineDescriptor *make_layer_desc(id<MTLFunction> vs,
     MTLRenderPipelineColorAttachmentDescriptor *att = rd.colorAttachments[0];
     att.pixelFormat = color_fmt;
     att.blendingEnabled = YES;
-    if (blend_mode == 1u) {
-        /* Additive */
-        att.rgbBlendOperation = MTLBlendOperationAdd;
-        att.alphaBlendOperation = MTLBlendOperationAdd;
-        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        att.destinationRGBBlendFactor = MTLBlendFactorOne;
-        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        att.destinationAlphaBlendFactor = MTLBlendFactorOne;
-    } else if (blend_mode == 2u) {
-        /* Multiply */
-        att.rgbBlendOperation = MTLBlendOperationAdd;
-        att.alphaBlendOperation = MTLBlendOperationAdd;
-        att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
-        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    } else {
-        /* Normal straight-alpha over */
-        att.rgbBlendOperation = MTLBlendOperationAdd;
-        att.alphaBlendOperation = MTLBlendOperationAdd;
-        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    /* Straight RGB for normal/add/subtract; the other pipelines take
+       premultiplied RGB. Multiply, subtract and darken keep destination alpha. */
+    bool keep = blend_mode == 2u || blend_mode == 3u || blend_mode == 6u;
+    att.alphaBlendOperation = MTLBlendOperationAdd;
+    att.sourceAlphaBlendFactor = keep ? MTLBlendFactorZero : MTLBlendFactorOne;
+    att.destinationAlphaBlendFactor = keep ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
+    att.rgbBlendOperation = MTLBlendOperationAdd;
+    att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    switch (blend_mode) {
+        case 1: /* Additive */
+            att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            break;
+        case 2: /* Multiply */
+            att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+            break;
+        case 3: /* Subtract */
+            att.rgbBlendOperation = MTLBlendOperationReverseSubtract;
+            att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            break;
+        case 4: /* Screen */
+            att.sourceRGBBlendFactor = MTLBlendFactorOne;
+            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+            break;
+        case 5: /* Lighten */
+        case 6: /* Darken */
+            att.rgbBlendOperation = blend_mode == 5u ? MTLBlendOperationMax : MTLBlendOperationMin;
+            att.sourceRGBBlendFactor = att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            break;
     }
     return rd;
 }
@@ -257,7 +262,7 @@ static bool build_all_psos(MetalEngine *e, id<MTLBinaryArchive> archive, id<MTLB
     NSError *err = nil;
 
     for (int f = 0; f < 2; f++) {
-        for (uint32_t b = 0; b < 3; b++) {
+        for (uint32_t b = 0; b < 7; b++) {
             MTLRenderPipelineDescriptor *rd = make_layer_desc(vs_quad, fs_layer, inter_fmts[f], b);
             rd.binaryArchives = archives;
             e->pso_layer[f][b] = [e->dev newRenderPipelineStateWithDescriptor:rd error:&err];
@@ -616,7 +621,6 @@ static void encode_layers(id<MTLRenderCommandEncoder> enc,
 
     for (size_t i = 0; i < layer_count; i++) {
         const BloodMetalLayer *l = &layers[i];
-        uint32_t blend = (l->blend < 3u) ? l->blend : 0u;
         id<MTLTexture> t0 = nil;
         id<MTLTexture> t1 = nil;
 
@@ -678,7 +682,7 @@ static void encode_layers(id<MTLRenderCommandEncoder> enc,
         u.seed = l->seed;
         u.filter_tag = l->filter_tag;
 
-        [enc setRenderPipelineState:e->pso_layer[inter_idx][blend]];
+        [enc setRenderPipelineState:e->pso_layer[inter_idx][l->blend]];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         if (t0) [enc setFragmentTexture:t0 atIndex:0];
@@ -692,7 +696,10 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                                  const BloodMetalLayer *layers, size_t layer_count,
                                  const BloodMetalOutput *outputs, size_t output_count,
                                  uint64_t *out_fence, uint64_t *out_gpu_ns) {
-    if (!hdr || !out_fence || !out_gpu_ns) return BLOOD_METAL_ERR_INVALID;
+    if (!hdr || !out_fence || !out_gpu_ns || (layer_count && !layers)) return BLOOD_METAL_ERR_INVALID;
+    for (size_t i = 0; i < layer_count; ++i) {
+        if (layers[i].blend >= 7u) return BLOOD_METAL_ERR_INVALID;
+    }
 
     os_unfair_lock_lock(&g_table_lock);
     MetalEngine *e = lookup_engine(slot, gen);
@@ -1120,7 +1127,7 @@ int32_t blood_metal_comp_close(uint32_t slot, uint32_t gen) {
         e->canvas_private = nil;
         e->canvas_memoryless = nil;
         for (int f = 0; f < 2; f++) {
-            for (int b = 0; b < 3; b++) e->pso_layer[f][b] = nil;
+            for (int b = 0; b < 7; b++) e->pso_layer[f][b] = nil;
             e->pso_tile[f] = nil;
             e->pso_scale[f] = nil;
             e->pso_pack_y[f] = nil;

@@ -65,7 +65,7 @@ typedef struct {
     ID3D11DeviceContext *context;
     ID3D11VertexShader *layer, *full;
     ID3D11PixelShader *ps[PS_COUNT];
-    ID3D11BlendState *blend[3];
+    ID3D11BlendState *blend[7];
     ID3D11SamplerState *sampler;
     ID3D11Buffer *constants;
     Views canvas, scaled;
@@ -248,14 +248,34 @@ static int pipeline(Engine *e) {
     sampler.MaxAnisotropy = 1;
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(ID3D11Device_CreateSamplerState(e->device, &sampler, &e->sampler))) return GPU;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 7; ++i) {
         D3D11_BLEND_DESC desc = {0};
         D3D11_RENDER_TARGET_BLEND_DESC *b = &desc.RenderTarget[0];
         b->BlendEnable = TRUE;
         b->BlendOp = b->BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        b->SrcBlend = i == 2 ? D3D11_BLEND_DEST_COLOR : D3D11_BLEND_SRC_ALPHA;
-        b->SrcBlendAlpha = D3D11_BLEND_ONE;
-        b->DestBlend = b->DestBlendAlpha = i == 1 ? D3D11_BLEND_ONE : D3D11_BLEND_INV_SRC_ALPHA;
+        /* Blend.code: normal, additive, multiply, subtract, screen, lighten, darken. */
+        BOOL keep = i == 2 || i == 3 || i == 6;
+        b->SrcBlendAlpha = keep ? D3D11_BLEND_ZERO : D3D11_BLEND_ONE;
+        b->DestBlendAlpha = keep ? D3D11_BLEND_ONE : D3D11_BLEND_INV_SRC_ALPHA;
+        b->SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        b->DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        switch (i) {
+            case 1: b->DestBlend = D3D11_BLEND_ONE; break;
+            case 2: b->SrcBlend = D3D11_BLEND_DEST_COLOR; break;
+            case 3:
+                b->BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
+                b->DestBlend = D3D11_BLEND_ONE;
+                break;
+            case 4:
+                b->SrcBlend = D3D11_BLEND_ONE;
+                b->DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+                break;
+            case 5:
+            case 6:
+                b->BlendOp = i == 5 ? D3D11_BLEND_OP_MAX : D3D11_BLEND_OP_MIN;
+                b->SrcBlend = b->DestBlend = D3D11_BLEND_ONE;
+                break;
+        }
         b->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         if (FAILED(ID3D11Device_CreateBlendState(e->device, &desc, &e->blend[i]))) return GPU;
     }
@@ -281,7 +301,7 @@ static void destroy(Engine *e) {
     release_views(&e->scaled);
     if (e->constants) ID3D11Buffer_Release(e->constants);
     if (e->sampler) ID3D11SamplerState_Release(e->sampler);
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 7; ++i) {
         if (e->blend[i]) ID3D11BlendState_Release(e->blend[i]);
     }
     for (unsigned i = 0; i < PS_COUNT; ++i) {
@@ -530,7 +550,7 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl, cons
         return INVALID;
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
-        if (l->blend > 2 || l->kind > 5) return INVALID;
+        if (l->blend >= 7 || l->kind > 5) return INVALID;
         if (l->kind >= 1 && l->kind <= 3) {
             int rc = token_views(e, &inputs[i], l->token, l->width, l->height, l->format, TRUE, FALSE);
             if (rc) return rc;

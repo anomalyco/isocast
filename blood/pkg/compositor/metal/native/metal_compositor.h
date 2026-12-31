@@ -34,7 +34,7 @@ typedef struct {
 
 typedef struct {
     uint32_t kind;          /* 0=Solid, 1=Rgb, 2=Nv12, 3=P010, 4=Ramp10Bit, 5=TestPattern */
-    uint32_t blend;         /* 0=Normal, 1=Additive, 2=Multiply */
+    uint32_t blend;         /* 0=Normal, 1=Additive, 2=Multiply, 3=Subtract, 4=Screen, 5=Lighten, 6=Darken */
     uint32_t matrix;        /* 0=Rgb, 1=Bt709, 2=Bt601, 3=Bt2020Ncl */
     uint32_t range;         /* 0=Limited, 1=Full */
     uint32_t filter_tag;
