@@ -127,15 +127,27 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             id = lib.create_json(p.encode()) catch { err => fail library_error(err) }
             let source = isocast.proto.text(p, "copy_of", old)
             if kind == .Collection {
+                if isocast.proto.flag(p, "switch", false) { check_listener_collection(s, id)? }
                 let doc = if source == old { s.ctl.setup.raw.clone() }
                     else { collection_doc(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
                 let next = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))]))
                 check_sources(mut s, caller, next, false)?
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
+                if caller is .LocalPerson { .. } {
+                    let files = s.page_files.clone()
+                    for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
+                        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+                        let key = browser_file_key(source, row)
+                        if !key.is_empty() && (s.page_files.any { f => f.collection == source && f.key == key && f.local }) {
+                            let _ = set_browser_file(mut files, id, browser_file_key(id, row), true)
+                        }
+                    }
+                    if files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
+                }
             } else {
                 let raw = std.sys.Fs.read_text("$dir/profiles/$source.json") ?? "{}"
                 let doc = isocast.proto.saved_setup(isocast.proto.parse_json(raw)?)
-                check_sources(mut s, caller, switch_profile(s.ctl.setup.raw, doc), false)?
+                check_sources(mut s, caller, switch_profile(s.ctl.setup.raw, doc), isocast.proto.flag(p, "switch", false))?
                 atomic("$dir/profiles/$id.json", doc.encode()) ?? fail isocast.proto.invalid("profile: write failed")
             }
         },
@@ -145,6 +157,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         _ => fail isocast.proto.invalid("library method"),
     }
     let active = current(lib, kind)
+    if kind == .Collection && active != old { check_listener_collection(s, active)? }
     if active != old || (method == "library_rename" && active == id && kind == .Collection) {
         let doc = if kind == .Collection {
             let loaded = collection_doc(s, caller, "$dir/collections/$active.toml") ?? fail isocast.proto.invalid("collection unavailable")
@@ -156,7 +169,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         }
         if method == "library_rename" { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
         doc = isocast.proto.saved_setup(doc)
-        check_sources(mut s, caller, doc, method == "library_rename")?
+        check_sources(mut s, caller, doc, kind == .Profile || method == "library_rename")?
         let checked = target_caller(s, caller, doc)?
         let _ = isocast.control.apply_document(mut s.ctl, mut out, checked, doc, false)?
     }
@@ -307,4 +320,77 @@ priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.j
     let show_parent = s.book.roots.allows(parent) && (!hide_recordings || !path_in_recording_roots(s, parent, rec_roots))
     isocast.proto.object([("entries", isocast.proto.array(rows)), ("truncated", isocast.proto.value(page.truncated)), ("path", isocast.proto.string(path)),
         ("parent", if show_parent { isocast.proto.string(parent) } else { std.json.Value.Null })])
+}
+
+test "collection copies preserve personal overlays, history and profiles recheck changes, and manual listeners prevent switches" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Desk","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/media","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"web","kind":"browser","url":"file:///overlay.html"},{"id":"own","kind":"browser","file":"/media/own.html","own":true},{"id":"shared","kind":"browser","file":"/media/shared.html"},{"id":"live","kind":"srt"}],"scenes":[{"id":"main","items":[{"source":"web"}]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let admin = isocast.proto.Caller.RemotePeer { id: "1", name: "paired", can_apply: true }
+        for dir in ["/media", "/book/collections", "/book/profiles", "/book/history/objects"] { std.sys.Fs.make_dir_all(dir)? }
+        for path in ["/overlay.html", "/media/own.html", "/media/shared.html"] { std.sys.Fs.write(path, [])? }
+        s.book.roots.set(["/media"])?
+        load_browser_files(mut s)?
+        assert s.page_files.len() == 3 && s.page_files[0].local && s.page_files[1].local && !s.page_files[2].local
+        let copy = isocast.proto.parse_json(r#"{"kind":"collection","name":"Copy"}"#)?
+        let _ = library(mut s, mut out, person, "library_create", copy)?
+        let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+        assert s.page_files.len() == 5 && s.page_files[3].collection == "copy" && s.page_files[3].local
+        assert s.page_files[3].key == browser_file_key("copy", rows[0]) && s.page_files[4].key == browser_file_key("copy", rows[1])
+        assert mediaio.SimControl.crash_snapshot("/book/browser-files.json", [])? == std.bytes.of_str(std.json.encode(s.page_files))
+
+        // Reinstalling an older URL is still a change. It must not inherit
+        // the personal grant for that URL from a previous revision.
+        let prior = isocast.proto.parse_json(r#"{"id":"shared","file":"/media/previous.html"}"#)?
+        std.sys.Fs.write("/media/previous.html", [])?
+        let patch = isocast.proto.object([("sources", isocast.proto.array([prior.clone()]))])
+        let next = isocast.proto.setup_patch(setup.raw, patch)
+        let before = browser_file_keys(s.book.collection, s.ctl.setup.raw)
+        assert remember_browser_files(mut s.page_files, "default", next, true, false, [prior.clone()], before)
+        let grants = s.page_files.clone()
+        let req = isocast.proto.Request { method: "apply", params: isocast.proto.object([("revision", isocast.proto.value(0u64)), ("patch", patch)]) }
+        validate_browser(mut s, req, admin, false)?
+        assert s.page_files == grants
+        assert remember_browser_files(mut s.page_files, "default", next, false, false, [prior.clone()], before)
+        assert !s.page_files[5].local
+
+        let saved = mediaio.SimControl.crash_snapshot("/book/collections/copy.toml", [])?
+        std.sys.Fs.write("/book/collections/copy.toml", saved)?
+        s.ingress.bindings = bindings("default", setup, s.ingress.bindings)
+        let url = source_endpoint("srt://127.0.0.1:9900?mode=listener")?
+        let session = srt.Session.new(srt.Config { mode: .Listener, socket: 10, initial: 2, cookie: 91 }, 0)?
+        s.net.listener = .Some(SrtInput { binding: s.ingress.bindings[0].clone(), pipe: SrtPipe { fd: 1, url, session } })
+        let swap = isocast.proto.parse_json(r#"{"collection":"copy"}"#)?
+        assert (try library(mut s, mut out, person, "library_switch", swap)) is .Err(e) && e.code == isocast.proto.WRONG_STATE && e.message.contains("manual listener")
+        let incoming = isocast.proto.object([("setup", setup.raw.clone()), ("name", isocast.proto.string("Incoming")), ("switch", isocast.proto.value(true))])
+        assert (try import_documents(mut s, mut out, person, incoming, false)) is .Err(e) && e.code == isocast.proto.WRONG_STATE && e.message.contains("manual listener")
+        assert (try mediaio.SimControl.crash_snapshot("/book/collections/incoming.toml", [])).is_err()
+        assert s.book.collection == "default" && s.ctl.revision == 0 && out.effects.is_empty()
+        if s.net.listener.take() is .Some(r) { r.pipe.url.wipe() }
+
+        let _ = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "Other" })?
+        atomic("/book/history/versions.jsonl", "")?
+        let _ = record_edit(mut s, mut out, .Null)
+        let profile = isocast.proto.parse_json(r#"{"profile":"other"}"#)?
+        std.sys.write_text("/book/profiles/other.json", r#"{"sources":[{"id":"web","kind":"browser","url":"file:///other.html"}]}"#)?
+        assert (try library(mut s, mut out, admin, "library_switch", profile)).is_err()
+        assert current(s.book.lib, .Profile) == "default" && s.ctl.revision == 0
+        std.sys.write_text("/book/profiles/other.json", r#"{"recording":{"keep_free_gb":7}}"#)?
+        let _ = library(mut s, mut out, admin, "library_switch", profile)?
+        let second = record_edit(mut s, mut out, .Null)
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let _ = history(mut s, mut out, mcp, "history_undo", .Null)?
+        assert isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "keep_free_gb").is_null()
+        let _ = history(mut s, mut out, admin, "history_restore", isocast.proto.object([("version", second)]))?
+        assert isocast.proto.number(isocast.proto.get(s.ctl.setup.raw, "recording"), "keep_free_gb", 0) == 7
+        let _ = library(mut s, mut out, person, "library_switch", swap)?
+        assert s.book.collection == "copy"
+    }
 }
