@@ -151,9 +151,19 @@ void iso_random(uint8_t *dst, size_t len) {
     while (len) {
         ssize_t n = getrandom(dst, len, 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { arc4random_buf(dst, len); return; }
-        dst += n;
-        len -= (size_t)n;
+        if (n > 0) { dst += n; len -= (size_t)n; continue; }
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) abort();
+        while (len) {
+            n = read(fd, dst, len);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            dst += n;
+            len -= (size_t)n;
+        }
+        close(fd);
+        if (len) abort();
+        return;
     }
 }
 

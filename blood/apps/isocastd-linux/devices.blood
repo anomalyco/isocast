@@ -28,6 +28,132 @@ priv fn select_encoder(name: str, setup: isocast.proto.Setup) -> Driver
     fail isocastd_core.fault("ISOCAST_VIDEO_ENCODER: no compatible encoder (nvenc, vaapi or H.264-only openh264)")
 }
 
+priv layer PortalConn: capture.pipewire.Connection needs { Native } {
+    fn socket() -> i32 {
+        let fd = Native.portal_take_fd()
+        if fd >= 0 { provide { capture.pipewire.Remote(fd) } { capture.pipewire.Connection.socket() } }
+        else { provide { capture.pipewire.Local } { capture.pipewire.Connection.socket() } }
+    }
+}
+
+priv linear struct PortalEntry {
+    key: u64,
+    inner: capture.Source,
+    session: u64,
+}
+
+priv fn portal_shutdown(move live: Mutex<Vec<PortalEntry>>) needs { capture.Capture, Native } {
+    let rows = Mutex.into_inner(move live)
+    Vec.drain_with(move rows) { move entry =>
+        let PortalEntry { inner, session, .. } = move entry
+        capture.Capture.close(move inner)
+        if session != 0 { Native.portal_release(session) }
+    }
+}
+
+priv fn take_entry(live: Mutex<Vec<PortalEntry>>, key: u64) -> Option<PortalEntry> {
+    live.with { mut rows =>
+        for i in 0..rows.len() {
+            if rows[i].key == key { return rows.try_remove(i) }
+        }
+        .None
+    }
+}
+
+priv layer PortalCapture(state_dir: str): capture.Capture needs { capture.Capture, Native } {
+    let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
+    let live: Mutex<Vec<PortalEntry>> = Mutex.new(Vec.new_linear<PortalEntry>())
+    let next_id: Mutex<u32> = Mutex.new(1u32)
+    defer portal_shutdown(move live)
+
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } {
+        capture.Capture.list_devices()?
+    }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        let cfg = config.clone()
+        let session = 0u64
+        let claimed_fd = -1i32
+        if cfg.device_id.starts_with("portal:") {
+            let kind = if cfg.kind is .Window { 1u32 } else { 0u32 }
+            let node = 0u32
+            if !Native.portal_claim(cfg.device_id, kind, cfg.show_cursor, state_dir, mut claimed_fd, mut node, mut session) {
+                fail .Disabled
+            }
+            cfg.device_id = "$node"
+            Native.portal_stage_fd(claimed_fd)
+        }
+        let opened = try capture.Capture.open(cfg)
+        if claimed_fd >= 0 {
+            let _ = Native.portal_take_fd()
+            Native.close_fd(claimed_fd)
+        }
+        let inner = match move opened {
+            .Ok(src) => move src,
+            .Err(e) => {
+                if session != 0 { Native.portal_release(session) }
+                fail e
+            },
+        }
+        let slot = next_id.with { mut n => let v = n; n = if n == 0xffff_fffe { 1u32 } else { n + 1u32 }; v }
+        let key = (1u64 << 32) | slot.to_u64()
+        live.with { mut rows => rows.push_linear(PortalEntry { key, inner: move inner, session }) }
+        capture.Source.mint(issuer, slot, 1u32)
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
+        let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+        let key = (gen.to_u64() << 32) | slot.to_u64()
+        let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
+        let res = try capture.Capture.poll(mut entry.inner)
+        live.with { mut rows => rows.push_linear(move entry) }
+        res?
+    }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } {
+        let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+        let key = (gen.to_u64() << 32) | slot.to_u64()
+        let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
+        let res = try capture.Capture.release(mut entry.inner, token)
+        live.with { mut rows => rows.push_linear(move entry) }
+        res?
+    }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } {
+        let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+        let key = (gen.to_u64() << 32) | slot.to_u64()
+        let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
+        let res = try capture.Capture.health(entry.inner)
+        live.with { mut rows => rows.push_linear(move entry) }
+        res?
+    }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
+        let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+        let key = (gen.to_u64() << 32) | slot.to_u64()
+        let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
+        let res = try capture.Capture.set_epoch(mut entry.inner, epoch)
+        live.with { mut rows => rows.push_linear(move entry) }
+        res?
+    }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
+        let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
+        let key = (gen.to_u64() << 32) | slot.to_u64()
+        let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
+        let res = try capture.Capture.set_paused(mut entry.inner, paused)
+        live.with { mut rows => rows.push_linear(move entry) }
+        res?
+    }
+    fn close(move s: capture.Source) {
+        match s.into_parts(issuer) {
+            .Ok((slot, gen)) => {
+                let key = (gen.to_u64() << 32) | slot.to_u64()
+                if take_entry(live, key) is .Some(entry) {
+                    let PortalEntry { inner, session, .. } = move entry
+                    capture.Capture.close(move inner)
+                    if session != 0 { Native.portal_release(session) }
+                }
+            },
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
 priv layer Devices(encoder: str): isocastd_core.Worker
     needs { isocastd_core.Host, std.sys.Fs, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
         frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys, audiograph.pipewire.Sys } {
@@ -41,9 +167,11 @@ priv layer Devices(encoder: str): isocastd_core.Worker
             codec.nvenc.Sessions, codec.vaapi.Sessions, codec.openh264.Sessions, Handles(video, kind), Returns(video),
             Video(kind, video), Audio(audio), Encoders(kind, audio) } {
             provide { capture.v4l2.Live, capture.CameraPort } {
-                provide { capture.pipewire.Live, capture.WindowPort } {
-                    provide { capture.Multiplex, audiograph.pipewire.Live } {
-                        isocastd_core.run_media(b, cfg, setup, version)?
+                provide { PortalConn, capture.pipewire.Input } {
+                    provide { PortalCapture(cfg.cache), capture.WindowPort } {
+                        provide { capture.Multiplex, audiograph.pipewire.Live } {
+                            isocastd_core.run_media(b, cfg, setup, version)?
+                        }
                     }
                 }
             }
