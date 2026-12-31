@@ -1,0 +1,151 @@
+/// Commands that need a snapshot of the live setup. Apply only the requested
+/// fields and always guard the write with the revision we actually read.
+namespace isocast_ctl
+
+priv fn twitch_login(raw: str) -> str fails { CommandError } {
+    let name = std.text.ascii_lower_str(raw.trim())
+    for prefix in ["https://", "http://", "www.", "m.", "twitch.tv/"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    while name.starts_with("@") || name.starts_with("#") { name = name[1..name.len()].clone() }
+    while name.ends_with("/") { name = name[0..(name.len() - 1)].clone() }
+    let err = invalid_arg("channel: expected a Twitch name (1–25 letters, digits or underscores)")
+    if name.is_empty() || name.len() > 25 { fail err }
+    for i in 0..name.len() {
+        if !is_alnum_b(name.byte(i)) && name.byte(i) != '_' { fail err }
+    }
+    name
+}
+
+priv fn channel_patch(setup: std.json.Value, add: bool, raw: str) -> std.json.Value fails { CommandError } {
+    let channel = twitch_login(raw)?
+    let existing = field(field(setup, "chat"), "channels")
+    if !existing.is_null() && !existing.is_array() { fail failed("chat.channels: expected an array") }
+    let rows: Vec<std.json.Value> = []
+    let found = false
+    for row in items(existing) {
+        if !found && text(row, "site") == "twitch" && std.text.eq_ignore_ascii_case(text(row, "channel"), channel) {
+            found = true
+            continue
+        }
+        rows.push(row.clone())
+    }
+    if add && found { fail failed("chat.channels: already reading twitch $channel") }
+    if !add && !found { fail failed("chat.channels: twitch $channel is not listed") }
+    if add { rows.push(object([("site", js("twitch")), ("channel", js(channel))])) }
+    object([("chat", object([("channels", array(rows.view_of()))]))])
+}
+
+priv fn video_kind(kind: str) -> bool {
+    match kind {
+        "display" | "window" | "application" | "camera" | "color" | "image" | "slideshow"
+        | "text" | "media" | "browser" | "chat" | "test_pattern" => true,
+        _ => false,
+    }
+}
+
+priv fn iso_rows(setup: std.json.DocNode) -> std.json.Value {
+    let iso = field(field(setup.to_value(), "recording"), "iso")
+    let recorded = items(field(iso, "sources"))
+    let rows: Vec<std.json.Value> = []
+    if setup.get("sources") is .Some(sources) {
+        for active in [true, false] {
+            let it = sources.elems()
+            while it.next(sources) is .Some(row) {
+                let id = j_str(row, "id")
+                if !video_kind(j_str(row, "kind")) || recorded.contains(js(id)) != active { continue }
+                let per_source = field(field(iso, "source_audio"), id)
+                let shared = field(iso, "audio")
+                let from = if per_source.is_array() { "source_audio" } else if shared.is_array() { "shared" } else { "own" }
+                let tracks = items(if per_source.is_array() { per_source } else { shared })
+                let own = field(field(row.to_value(), "audio"), "iso").as_bool()
+                if own == .Some(false) { tracks = [t.clone() for t in tracks if t.as_str() != .Some(id.clone())] }
+                if (own ?? (from == "own")) && source_has_audio(row) && !tracks.contains(js(id)) { tracks.push(js(id)) }
+                rows.push(object([("source", js(id)), ("recorded", jb(active)), ("audio", array(tracks.view_of())), ("from", js(from))]))
+            }
+        }
+    }
+    array(rows.view_of())
+}
+
+priv fn audio_patch(setup: std.json.DocNode, iso: bool, mut p: Params) -> std.json.Value fails { CommandError } {
+    let id = arg_take(mut p, "source").as_str() ?? ""
+    let valid: Vec<str> = []
+    if setup.get("sources") is .Some(sources) {
+        let it = sources.elems()
+        while it.next(sources) is .Some(row) {
+            let include = if iso { video_kind(j_str(row, "kind")) } else { source_has_audio(row) }
+            if include { valid.push(j_str(row, "id")) }
+        }
+    }
+    if !valid.contains(id) { fail failed("source: unknown $id; choose ${std.text.join(valid, ", ")}") }
+    if iso {
+        arg_conflict(p, "default", "none")?
+        arg_conflict(p, "audio", "default")?
+        arg_conflict(p, "audio", "none")?
+        if p.fields.is_empty() { fail invalid_arg("give audio source ids, --none or --default") }
+        let tracks = if arg_has(p, "none") { array([]) } else { arg_get(p, "audio") }
+        let mapping = object([("source_audio", object([(id, tracks)]))])
+        return object([("recording", object([("iso", mapping)]))])
+    }
+    arg_pair(mut p, "mono", "stereo", "mono")?
+    arg_pair(mut p, "mute", "unmute", "muted")?
+    arg_rename(mut p, "gain", "gain_db")
+    arg_rename(mut p, "offset", "offset_ms")
+    if p.fields.is_empty() { fail invalid_arg("give an audio setting, e.g. --mute or --gain DB") }
+    let source = object([("id", js(id)), ("audio", object(p.fields.view_of()))])
+    object([("sources", array([source]))])
+}
+
+priv fn live_command(mut ctx: Ctx, path: str, mut p: Params) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    if path == "audio" || path == "iso-audio" {
+        if !arg_has(p, "source") && !p.fields.is_empty() { fail invalid_arg("give a video source") }
+        if p.fields.len() == 1 { fail invalid_arg("give at least one setting for the source") }
+        for pair in [("mono", "stereo"), ("mute", "unmute"), ("default", "none"), ("audio", "none"), ("audio", "default")] {
+            arg_conflict(p, pair.0, pair.1)?
+        }
+    }
+    let r = call_no_params(mut ctx, "get")
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("unreadable live setup") }
+    let live = doc.root()
+    let .Some(rev) = live.get("revision") else { fail failed("get: missing revision") }
+    let revision = rev.as_u64() ?? fail failed("get: expected an integer revision")
+    if path == "app list" {
+        let rows: Vec<std.json.Value> = []
+        if live.get("setup") is .Some(setup) && setup.get("sources") is .Some(sources) {
+            let it = sources.elems()
+            while it.next(sources) is .Some(row) {
+                if j_str(row, "kind") != "display" { continue }
+                let apps = if row.get("hidden_apps") is .Some(v) { v.to_value() } else { array([]) }
+                rows.push(object([("source", js(j_str(row, "id"))), ("hidden_apps", apps)]))
+            }
+        }
+        let data = object([("revision", ju(revision)), ("sources", array(rows.view_of())), ("notes", array([]))])
+        return emit_value(mut ctx, path, data, false)
+    }
+    let .Some(setup) = live.get("setup") else { fail failed("apply a live setup first") }
+    if !setup.is_object() { fail failed("apply a live setup first") }
+    if path == "iso-audio" && !arg_has(p, "source") {
+        if !p.fields.is_empty() { fail invalid_arg("--default and --none require a video source") }
+        return emit_value(mut ctx, path, iso_rows(setup), false)
+    }
+    let patch = if path.starts_with("chat ") {
+        channel_patch(setup.to_value(), path == "chat add", arg_strval(p, "channel"))?
+    } else { audio_patch(setup, path == "iso-audio", mut p)? }
+    p = Params {}
+    arg_put(mut p, "patch", patch)
+    arg_put(mut p, "revision", ju(revision))
+    arg_put(mut p, "by", js(ctx.g.by))
+    let reply = rpc_request(mut ctx, "apply", p, "")?
+    if !reply.ok { return emit_rpc_err(mut ctx, reply) }
+    if ctx.g.json { return emit_json(mut ctx, reply.result.view_of(), false) }
+    let .Ok(applied) = parse_doc(reply.result.view_of()) else { fail failed("unreadable apply result") }
+    let rev = j_u64(applied.root(), "revision", 0)
+    if path.starts_with("chat ") { return emit_text(mut ctx, "Updated chat channels at revision $rev.\n") }
+    let out = "Live setup is now at revision $rev.\n"
+    append_lines(mut out, applied.root(), "notes", "note: ")
+    emit_text(mut ctx, out)
+}

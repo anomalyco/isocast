@@ -1,4 +1,4 @@
-/// `status`, `overview`, `get`, `apply`, and `cover` subcommands.
+/// `status`, `overview`, `get`, and `cover` subcommands.
 namespace isocast_ctl
 
 priv const IDLE_STATUS_JSON: str = "{\"state\":\"idle\",\"finalizing\":false,\"files\":[],\"streams\":[],\"interrupted\":[],\"interrupted_streams\":[],\"canvases\":[],\"audio_alerts\":[],\"vertical_streams\":[],\"zoomed\":[],\"daemon\":null}"
@@ -106,30 +106,13 @@ priv fn cmd_overview(mut ctx: Ctx, args: [str]) -> u8
 }
 
 priv fn cmd_get(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random }
 {
-    let resolved = false
-    let canvas = "main"
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "--resolved" {
-            resolved = true
-            i += 1
-        } else if a == "--canvas" {
-            if i + 1 >= args.len() { return usage_err("get: --canvas requires a canvas id") }
-            canvas = args[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--canvas=") {
-            canvas = a[9..a.len()].clone()
-            i += 1
-        } else {
-            return usage_err("get: unknown argument \"$a\" (valid: --resolved, --canvas ID, --json)")
-        }
+    let p = parse_leaf(mut ctx, "get", "get --resolved --canvas=canvas", args) catch {
+        e => return emit_err(mut ctx, "get: ${e.message}", e.code),
     }
-    if !valid_canvas(canvas) {
-        return usage_err("get --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
-    }
+    let resolved = arg_has(p, "resolved")
+    let canvas = arg_get(p, "canvas").as_str() ?? "main"
     if !resolved && canvas != "main" {
         return usage_err("get --canvas: requires --resolved (the setup itself is always returned whole)")
     }
@@ -151,139 +134,6 @@ priv fn cmd_get(mut ctx: Ctx, args: [str]) -> u8
     }
 }
 
-priv fn cmd_apply(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
-{
-    let file = ""
-    let has_patch = false
-    let patch_arg = ""
-    let has_rev = false
-    let rev: u64 = 0
-    let live = false
-    let has_msg = false
-    let msg = ""
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "--checked" || a == "--dry-run" || a == "--no-pictures"
-            || a == "--wait-seconds" || a.starts_with("--wait-seconds=")
-            || a == "--contact-sheet" || a.starts_with("--contact-sheet=")
-        {
-            return delegate_exec(ctx.g, false, false)
-        } else if a == "--live" {
-            live = true
-            i += 1
-        } else if a == "--patch" {
-            if i + 1 >= args.len() { return usage_err("apply: --patch requires JSON or -") }
-            has_patch = true
-            patch_arg = args[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--patch=") {
-            has_patch = true
-            patch_arg = a[8..a.len()].clone()
-            i += 1
-        } else if a == "--revision" || a.starts_with("--revision=") {
-            let rv = if a == "--revision" {
-                if i + 1 >= args.len() { return usage_err("apply: --revision requires an integer") }
-                i += 2
-                args[i - 1].clone()
-            } else {
-                i += 1
-                a[11..a.len()].clone()
-            }
-            rev = std.num.parse_u64(rv) catch {
-                std.Malformed { .. } => return usage_err("apply --revision: \"$rv\" is not an unsigned integer"),
-                std.Overflow { .. } => return usage_err("apply --revision: \"$rv\" overflows u64"),
-            }
-            has_rev = true
-        } else if a == "-m" || a == "--message" {
-            if i + 1 >= args.len() { return usage_err("apply: --message requires text") }
-            has_msg = true
-            msg = args[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--message=") {
-            has_msg = true
-            msg = a[10..a.len()].clone()
-            i += 1
-        } else if a == "-" || !a.starts_with("-") {
-            if !file.is_empty() { return usage_err("apply: give only one setup FILE") }
-            file = a.clone()
-            i += 1
-        } else {
-            return usage_err("apply: unknown flag \"$a\" (valid: --patch, --revision, --live, -m/--message, --checked, --json)")
-        }
-    }
-    if file.ends_with(".toml") { return delegate_exec(ctx.g, false, false) }
-    if (file.is_empty() && !has_patch) || (!file.is_empty() && has_patch) {
-        return usage_err("apply: give either a JSON setup FILE (or -) or --patch JSON, not both")
-    }
-    if !has_rev {
-        return usage_err("apply: --revision is required (read it from `isocast-ctl get --json`, use 0 if empty, or pass --checked)")
-    }
-    let body = if has_patch {
-        if patch_arg == "-" {
-            match read_stdin_bounded(MAX_MSG_BYTES) {
-                .Ok(b) => b,
-                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
-            }
-        } else {
-            let b = std.bytes.Bytes.with_capacity(patch_arg.len())
-            b.push_str(patch_arg)
-            b
-        }
-    } else if file == "-" {
-        match read_stdin_bounded(MAX_MSG_BYTES) {
-            .Ok(b) => b,
-            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
-        }
-    } else {
-        std.sys.Fs.read_regular_bounded(file, MAX_MSG_BYTES) catch {
-            e => return emit_err(mut ctx, "apply: cannot read $file: ${e.kind.message()}", EXIT_ERR),
-        }
-    }
-    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
-    let doc = std.json.Doc.parse_bytes_with(body.view_of(), opts) catch {
-        b => {
-            body.zeroize()
-            return usage_err("apply: invalid JSON at byte ${b.offset()}")
-        },
-    }
-    let sens = match check_and_learn_json(mut ctx.scrub, doc.root(), false, 0) {
-        .Ok(s) => s,
-        .Err(e) => {
-            body.zeroize()
-            return usage_err("apply: $e")
-        },
-    }
-    let p = std.bytes.Bytes.with_capacity(body.len() + 128)
-    p.push_str("{\"revision\":")
-    p.push_u64(rev)
-    if !ctx.g.by.is_empty() {
-        p.push_str(",\"by\":")
-        std.json.push_str(mut p, ctx.g.by)
-    }
-    if live { p.push_str(",\"live\":true") }
-    if has_msg {
-        p.push_str(",\"message\":")
-        std.json.push_str(mut p, msg)
-    }
-    p.push_str(if has_patch { ",\"patch\":" } else { ",\"setup\":" })
-    push_compact_json(doc.root().raw_bytes(), mut p)
-    p.push_byte('}')
-    if sens { body.zeroize() }
-    let r = call_params(mut ctx, "apply", p.view_of(), sens)
-    if sens { p.zeroize() }
-    if !r.ok { return emit_rpc_err(mut ctx, r) }
-    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
-    let ad = match parse_doc(r.result.view_of()) {
-        .Ok(d) => d,
-        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
-    }
-    let out = std.text.with_capacity(128)
-    push_applied_text(mut out, ad.root())
-    emit_text(mut ctx, out)
-}
-
 priv fn cmd_cover(mut ctx: Ctx, args: [str]) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
 {
@@ -294,11 +144,13 @@ priv fn cmd_cover(mut ctx: Ctx, args: [str]) -> u8
     while i < args.len() {
         let a = args[i]
         if (sub == "on" || sub == "toggle") && a == "--reason" {
-            if i + 1 >= args.len() { return usage_err("cover $sub: --reason requires text") }
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") { return usage_err("cover $sub: --reason requires text") }
+            if has_reason { return usage_err("cover: duplicate --reason") }
             has_reason = true
             reason = args[i + 1].clone()
             i += 2
         } else if (sub == "on" || sub == "toggle") && a.starts_with("--reason=") {
+            if has_reason { return usage_err("cover: duplicate --reason") }
             has_reason = true
             reason = a[9..a.len()].clone()
             i += 1

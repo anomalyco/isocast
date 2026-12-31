@@ -26,35 +26,58 @@ build` does not depend on Blood or this directory.
   ingest server URLs like `rtmps://host/app`).
 - `format.blood` — shared `Ctx`, scrubbed JSON/error emitters, and concise
   human formatters.
-- `cmds_setup.blood` — `status`, `overview`, `get`, `apply`, `cover`.
-- `cmds_scene.blood` — `scene [list|switch|preview|take]` (plus `scene <ID>`
-  shorthand) and `push_compact_json` (prevents multi-line JSON from splitting
-  newline-delimited RPC frames).
-- `cmds_source.blood` — `source [list|mute|unmute|toggle-mute|show|hide]`,
-  matching `SourceKind::has_audio` and `change::item_key` (emits full arrays
-  when any sibling item is unkeyed so siblings are never dropped).
-- `cmds_rec.blood` — `record [start|stop|pause|resume|split|marker]` (with
-  `request_stop` → `stop` fallback on `-32601`).
-- `cmds_stream.blood` — `stream [start|stop|status]` and
-  `replay [start|stop|save|status]`.
-- `cmds_feed.blood` — `chat [read] [--follow]`, `watch`, and
-  `call <method> [json|-]`.
+- `routes.blood`, `help.blood`, `params.blood` — command paths, usage,
+  typed options, conflicts and repeatable fields. `cmds_rpc.blood` and
+  `translate.blood` map those arguments to named engine parameters.
+- `cmds_setup.blood`, `setup_input.blood`, `images.blood`, `library.blood` —
+  status, overview, get, cover, plan, JSON setup/patch changes, checked apply,
+  contact sheets, snapshots, frames and JSON collection/profile I/O.
+- `cmds_scene.blood`, `cmds_source.blood`, `live.blood`, `cues.blood` —
+  scene, preview, take, source controls, revision-guarded audio and chat
+  edits, cue schedules and actions. Use `scene -- list` for a scene named
+  `list` (likewise `switch`, `preview` or `take`).
+- `cmds_rec.blood`, `cmds_stream.blood`, `cmds_feed.blood` — recording
+  verbs at root and under `record`, streaming, replay, chat, watch and
+  raw unary `call`. `stop` falls back to blocking stop only on RPC error
+  `-32601`, preserving the requested session.
+- `results.blood` and `*_output.blood` — command-specific text and exits.
 
 ## Delegation & exit codes
 
-Non-local `--engine` / `ISOCAST_ENGINE`, `mcp`, `setup schema`,
-`record --isolated` (and foreground `record FILE` / `record --source ...`),
-`record start --source` / `.toml`, `apply --checked` / `.toml`,
-`stream key|destination|speed-test`, `chat add|remove`, and any unknown
-top-level command replace the process via `execve` with `isocast`, forwarding
-`--socket` as `ISOCAST_SOCKET` and stripping `isocast-ctl`-only flags
-(`--socket`, `--by`, `--isolated`, mapping `--pretty` to `--json` if absent).
+The local command line covers 63 of the 68 primary `isocast` names, plus
+`source` and `call`. A primary name can have both native and delegated
+forms. Use `isocast-ctl COMMAND --help` for the supported arguments.
 
-`isocast-ctl` never auto-launches `isocastd` and never starts a recording or
-stream unless explicitly invoked. When `isocastd` is stopped, `status` reports
-idle (exit 0) and `stream status` / `replay status` print `null` (exit 0);
-other commands exit 3. Exit codes: `0` ok, `1` engine/I/O error, `2` usage,
-`3` daemon unreachable, `127` delegated `isocast` not found.
+The full `isocast` executable is still needed for:
+
+- Remote engine selections, `restart`, `api`, `frames`, `engines`, `mcp`,
+  and unknown top-level names.
+- Foreground `record`, isolated recording, `start --source`, and setup
+  files other than `.json` or JSON stdin (`-`) for `start`, `plan`, `apply`,
+  `doctor`, `tune` and `capacity`.
+- `setup check` and `setup schema`; TOML generation by `setup init` or
+  `setup import-obs` (including either `--output`); non-JSON library files
+  and TOML exports to stdout. `setup init --apply` runs locally without
+  `--output`. Both setup generators support native JSON stdout.
+- `remote identity`, `remote forget`, pairing beyond `remote pair --show`,
+  `debug advertise`, `plugin add --allow`, and `hotkeys defaults` without
+  `--replace`.
+- Terminal prompts for `stream key set` or `websocket enable --password`
+  (pipe the secret on stdin for native operation), plus the offline fallback
+  for `logs` and `report` if the daemon is absent.
+
+`--socket PATH` sets `ISOCAST_SOCKET` on exec. `--by` sets the local
+request author; after `cue set` it is the cue's own author and goes through
+to the full CLI. `--pretty` adds `--json` only to compatible forms. An
+explicit `--json` stays explicit, even if the full CLI will reject it.
+`--engine local` overrides an inherited remote engine. Empty `ISOCAST_CLI`,
+`ISOCAST_SOCKET` and `ISOCAST_ENGINE` values count as unset.
+
+Native handlers never launch `isocastd`. With no daemon, `status` reports
+idle, `stream status` and `replay status` print JSON `null`, and `engine
+stop` and `engine shutdown` report stopped (all exit 0). Other exits: `1`
+engine/I/O failure, `2` usage, `3` daemon unreachable, `127` full CLI
+missing. Delegated commands inherit the full CLI's behavior and exit code.
 
 ## Build, lint, and test
 

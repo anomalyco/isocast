@@ -39,15 +39,14 @@ priv fn format_chat_entry(e: std.json.DocNode) -> str {
 }
 
 priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
 {
     let start: u64 = 0
     if args.len() > 0 && !args[0].starts_with("-") {
         if args[0] == "read" {
             start = 1
         } else {
-            // Delegate `chat add` / `chat remove` (and any future edit verb).
-            return delegate_exec(ctx.g, false, false)
+            return usage_err("chat: choose read, add or remove")
         }
     }
     let follow = false
@@ -61,9 +60,11 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
     while i < args.len() {
         let a = args[i]
         if a == "--follow" || a == "-f" {
+            if follow { return usage_err("chat: duplicate --follow") }
             follow = true
             i += 1
         } else if a == "--parts" {
+            if parts { return usage_err("chat: duplicate --parts") }
             parts = true
             i += 1
         } else if a == "--site" {
@@ -74,6 +75,7 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
             sites.push(a[7..a.len()].clone())
             i += 1
         } else if a == "--after" || a.starts_with("--after=") {
+            if has_after { return usage_err("chat: duplicate --after") }
             let av = if a == "--after" {
                 if i + 1 >= args.len() { return usage_err("chat read: --after requires SEQ") }
                 i += 2
@@ -88,6 +90,7 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
             }
             has_after = true
         } else if a == "--limit" || a.starts_with("--limit=") {
+            if has_limit { return usage_err("chat: duplicate --limit") }
             let lv = if a == "--limit" {
                 if i + 1 >= args.len() { return usage_err("chat read: --limit requires 1..1000") }
                 i += 2
@@ -106,7 +109,9 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
             return usage_err("chat read: unknown argument \"$a\" (valid: --follow, --site, --after, --limit, --parts, --json)")
         }
     }
+    for site in sites { if site != "twitch" { return usage_err("chat: choose --site twitch or omit the filter") } }
     let wait_s: u64 = 0
+    let backoff: i64 = 250
     loop {
         let p = std.bytes.Bytes.new()
         p.push_byte('{')
@@ -143,8 +148,17 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
             p.push_u64(wait_s)
         }
         p.push_byte('}')
+        let started = std.sys.Clock.now()
         let r = call_params(mut ctx, "chat_read", p.view_of(), false)
-        if !r.ok { return emit_rpc_err(mut ctx, r) }
+        if !r.ok {
+            // Only a continuing read may reconnect. A dropped connection must
+            // never replay a chat edit, and a failed first read still exits 3.
+            let retry_wait = r.code == -32001 && r.err.starts_with("wait_seconds:")
+            if !follow || wait_s == 0 || (!retry_wait && ctx.conn.fd >= 0) { return emit_rpc_err(mut ctx, r) }
+            std.sys.Clock.sleep(std.time.millis(backoff))
+            if backoff < 2000 { backoff *= 2 }
+            continue
+        }
         if ctx.g.json && !follow {
             return emit_json(mut ctx, r.result.view_of(), false)
         }
@@ -195,6 +209,13 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
             }
         }
         if !follow { break }
+        if wait_s != 0 && !has_entries && !j_bool(root, "missed", false) {
+            let elapsed = std.sys.Clock.now() - started
+            if elapsed < 100000000 {
+                std.sys.Clock.sleep(std.time.millis(backoff))
+                if backoff < 2000 { backoff *= 2 }
+            } else { backoff = 250 }
+        } else { backoff = 250 }
         after = j_u64(root, "next", after)
         has_after = true
         if !has_limit {
@@ -209,9 +230,8 @@ priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
 priv fn push_kind_csv(flag: str, csv: str, mut out: Vec<str>) -> Result<(), str> {
     for part in csv.split(",") {
         let k = part.trim()
-        if k.is_empty() { continue }
         if !is_valid_event_kind(k) {
-            return .Err("watch $flag: \"$k\" is not a valid event kind (examples: setup_changed, scene_changed, preview_changed, started, stopped, status, stream, marker, warning, levels, cover_changed, chat_changed, replay, replay_saved)")
+            return .Err("watch $flag: \"$k\" is not a valid event kind (examples: setup_changed, scene_changed, preview_changed, started, stopped, status, stream, marker, warning, levels, cover_changed, chat_changed, projectors, refresh_browser, replay, replay_saved)")
         }
         if !out.contains(k) { out.push(k.clone()) }
     }
@@ -261,6 +281,7 @@ priv fn cmd_watch(mut ctx: Ctx, args: [str]) -> u8
     while i < args.len() {
         let a = args[i]
         if a == "--levels" {
+            if levels { return usage_err("watch: duplicate --levels") }
             levels = true
             i += 1
         } else if a == "--kinds" || a.starts_with("--kinds=") {
@@ -324,6 +345,8 @@ priv fn cmd_watch(mut ctx: Ctx, args: [str]) -> u8
             .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
         }
         let .Some(ev) = d.root().get("params") else { continue }
+        let kind = j_str(ev, "type")
+        if except.contains(kind) || (!kinds.is_empty() && !kinds.contains(kind)) { continue }
         let wr = if ctx.g.json {
             emit_json_raw(mut ctx, ev.raw_bytes(), false, false)
         } else {
@@ -358,6 +381,9 @@ priv fn cmd_call(mut ctx: Ctx, args: [str]) -> u8
         return usage_err("call: \"$method\" is a streaming method; use `isocast-ctl watch` or `isocast frames`")
     }
     let is_stream_method = method.starts_with("stream_")
+    if method == "stream_key_set" && (args.len() != 2 || args[1] != "-") {
+        return usage_err("call stream_key_set: read the JSON object from stdin with -")
+    }
     let sens = method == "stream_key_set"
     let compact = std.bytes.Bytes.new()
     if args.len() == 2 {

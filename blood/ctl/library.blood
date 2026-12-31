@@ -1,0 +1,165 @@
+/// The two library documents split a setup's canvas: the collection owns
+/// its dimensions, the profile owns its frame rate. The engine validates
+/// the full typed object. A complete setup can be imported through either.
+namespace isocast_ctl
+
+priv fn document_kind(v: std.json.Value) -> str fails { CommandError } {
+    let canvas = field(v, "canvas")
+    let width = field(canvas, "width").as_u64().is_some()
+    let height = field(canvas, "height").as_u64().is_some()
+    let fps = field(canvas, "fps").as_u64().is_some()
+    if width != height || (!width && !fps) { fail invalid_arg("canvas: expected width and height, fps, or both") }
+    if !width { "profile" } else if !fps { "collection" } else { "setup" }
+}
+
+priv fn import_document(mut ctx: Ctx, path: str, mut p: Params)
+    needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    for key in ["obs", "obs_profile", "obs_stream_key", "canvas"] {
+        if arg_has(p, key) { fail invalid_arg("--${key.replace("_", "-")} cannot be used with an Isocast file") }
+    }
+    let file = arg_take(mut p, "file").as_str() ?? ""
+    let v = change_input(mut ctx, "library", file)?
+    let kind = document_kind(v)?
+    if kind != "setup" && !path.starts_with(kind) {
+        fail invalid_arg("this is a $kind; use `$kind import`")
+    }
+    arg_put(mut p, kind, v)
+}
+
+/// The file is just the collection/profile. --json on stdout includes
+/// the entry and metadata. Create exclusively so an export never clobbers
+/// an existing file, even if two exports race.
+priv fn export_document(mut ctx: Ctx, path: str, n: std.json.DocNode, dest: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    let kind = if path.starts_with("profile ") { "profile" } else { "collection" }
+    let .Some(entry) = n.get("entry") else { fail failed("library_get: missing entry") }
+    let .Some(doc) = n.get(kind) else { fail failed("library_get: missing $kind") }
+    if !doc.is_object() { fail failed("library_get: expected a $kind object") }
+    let bytes = std.bytes.Bytes.new()
+    let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
+    std.json.format_pretty_into(doc.raw_bytes(), opts, mut bytes) catch {
+        _ => fail failed("cannot format $kind for export"),
+    }
+    bytes.push_byte('\n')
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, 384) catch {
+        e => fail failed("cannot create $dest: ${e.kind.message()}"),
+    }
+    let sent = try std.sys.Fs.write_all(fd, bytes.view_of())
+    let closed = try std.sys.Fs.close(move fd)
+    if sent is .Err(e) { fail failed("writing $dest: ${e.kind.message()}") }
+    if closed is .Err(e) { fail failed("closing $dest: ${e.kind.message()}") }
+    if ctx.g.json { return emit_json(mut ctx, n.raw_bytes(), false) }
+    let label = if kind == "collection" { "scene collection" } else { "profile" }
+    emit_text(mut ctx, "Exported $label ${display_json(entry, "name")} (${j_str(entry, "id")}) to $dest.\n")
+}
+
+priv fn library_text(path: str, n: std.json.DocNode) -> str {
+    let collection = path.starts_with("collection ")
+    let kind = if collection { "collection" } else { "profile" }
+    let out = ""
+    if path.ends_with(" list") {
+        let key = if collection { "collections" } else { "profiles" }
+        let title = if collection { "Scene collections" } else { "Profiles" }
+        out.push("$title in ${std.path.join(j_str(n, "folder"), key)}:\n")
+        if row_count(n, key) == 0 {
+            out.push("  none yet (one is made when a setup is first applied, or with `isocast $kind new NAME`)\n")
+            return out
+        }
+        let .Some(rows) = n.get(key) else { return out }
+        let w: u64 = 0
+        let h: u64 = 0
+        let widths = rows.elems()
+        while widths.next(rows) is .Some(row) {
+            let id = j_str(row, "id")
+            let name = j_str(row, "name")
+            if w < id.len() { w = id.len() }
+            if h < name.len() { h = name.len() }
+        }
+        let active = false
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let mark = if j_bool(row, "current", false) { active = true; "*" } else { " " }
+            let problem = j_str(row, "problem")
+            let about = if problem.is_empty() { j_str(row, "summary") } else { "can't be used: $problem" }
+            out.push("$mark ${pad_right(j_str(row, "id"), w)}  ${pad_right(j_str(row, "name"), h)}  $about\n")
+        }
+        if active { out.push("(* in use)\n") }
+        return out
+    }
+    let verb = match path.split(" ")[1] {
+        "rename" => "Renamed",
+        "delete" => "Deleted",
+        "switch" => "Switched to",
+        "import" => "Imported",
+        _ => "Made",
+    }
+    let entries: Vec<str> = []
+    for key in [kind.clone(), if collection { "profile" } else { "collection" }] {
+        if n.get(key) is .Some(row) && row.is_object() {
+            let label = if key == "collection" { "scene collection" } else { "profile" }
+            entries.push("$label ${display_json(row, "name")} (${j_str(row, "id")})")
+        }
+    }
+    if !entries.is_empty() { out.push("$verb ${std.text.join(entries, " and ")}.\n") }
+    if n.get("revision") is .Some(rev) && !rev.is_null() { out.push("The live setup is now at revision ${scalar_text(rev)}.\n") }
+    let current = j_str(n, "current_collection")
+    let profile = j_str(n, "current_profile")
+    if !current.is_empty() && !profile.is_empty() { out.push("In use: scene collection $current, profile $profile.\n") }
+    if n.get("unsupported") is .Some(rows) && rows.len() > 0 {
+        out.push("Not imported:\n")
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { out.push("  ${j_str(row, "obs")} (${j_str(row, "kind")}): ${j_str(row, "reason")}\n") }
+    }
+    append_lines(mut out, n, "notes", "note: ")
+    if n.get("problems") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            out.push("problem with the other half in use (switching is refused until fixed): ${j_str(row, "path")}: ${j_str(row, "message")}\n")
+        }
+    }
+    out
+}
+
+test "library JSON distinguishes both halves and a whole setup" {
+    let dims = object([("width", ju(640)), ("height", ju(480))])
+    assert document_kind(object([("canvas", dims)]))? == "collection"
+    assert document_kind(object([("canvas", object([("fps", ju(30))]))]))? == "profile"
+    assert document_kind(object([("canvas", object([("width", ju(640)), ("height", ju(480)), ("fps", ju(30))]))]))? == "setup"
+    assert (try document_kind(object([]))).is_err()
+}
+
+priv fn data_text(n: std.json.DocNode) -> str {
+    let out = ""
+    let kept = if n.get("persisted") is .Some(keys) { items(keys.to_value()) } else { [] }
+    if n.get("values") is .Some(values) {
+        let it = values.fields()
+        while it.next(values) is .Some(row) {
+            let key = row.key_str()
+            let suffix = if kept.contains(js(key)) { "  (kept)" } else { "" }
+            out.push("$key = ${std.json.encode(row.value.to_value())}$suffix\n")
+        }
+    }
+    if n.get("missing") is .Some(missing) {
+        let it = missing.elems()
+        while it.next(missing) is .Some(key) { out.push("${scalar_text(key)}: not set\n") }
+    }
+    if out.is_empty() { "no data keys set (revision ${j_u64(n, "revision", 0)})\n" } else { out }
+}
+
+priv fn data_change(path: str, n: std.json.DocNode, key: str, keys: std.json.Value) -> str {
+    let rev = j_u64(n, "revision", 0)
+    let changed = joined(n, "changed", ", ")
+    if path == "data set" {
+        if changed.is_empty() { return "$key already had that value (revision $rev)\n" }
+        return "set $key (revision $rev)\n"
+    }
+    let out = ""
+    if !changed.is_empty() { out.push("deleted $changed (revision $rev)\n") }
+    let done = if n.get("changed") is .Some(list) { items(list.to_value()) } else { [] }
+    for item in items(keys) {
+        if !done.contains(item) { out.push("${item.as_str() ?? ""} wasn't set\n") }
+    }
+    out
+}

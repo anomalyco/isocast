@@ -1,0 +1,142 @@
+/// Resolve only fields the setup loader treats as files. Asset paths are
+/// relative to the document; recording output is relative to the caller.
+/// Do not reinterpret arbitrary `file` or `path` keys in plugin arguments.
+namespace isocast_ctl
+
+priv fn setup_child(role: str, key: str, kind: str) -> str {
+    match role {
+        "setup" => match key {
+            "sources" => "source",
+            "scenes" => "scene",
+            "recording" => "recording",
+            "transition" => "transition",
+            "transition_presets" => "transitions",
+            _ => "",
+        },
+        "scene" => match key {
+            "items" => "item",
+            "vertical" => "arrangement",
+            "canvases" => "arrangements",
+            "filters" => "filter",
+            "transition" => "transition",
+            "transition_from" => "transitions",
+            _ => "",
+        },
+        "transitions" => "transition",
+        "arrangements" => "arrangement",
+        "arrangement" => if key == "items" { "item" } else { "" },
+        "item" => if key == "children" { "item" } else if key == "content" { "content" } else { "" },
+        "recording" => if key == "folder" { "folder" } else { "" },
+        "transition" => if (key == "file" && (kind == "stinger" || kind == "shader"))
+            || (key == "image" && kind == "luma_wipe") { "asset" } else { "" },
+        "filter" => if (key == "path" && (kind == "image_mask" || kind == "apply_lut"))
+            || (key == "file" && kind == "shader") { "asset" } else { "" },
+        "source" | "content" => {
+            if key == "filters" && role == "source" { return "filter" }
+            if (key == "path" && kind == "image") || (key == "file" && (kind == "text" || kind == "browser"))
+                || (key == "files" && (kind == "media" || kind == "slideshow")) { return "asset" }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn resolve_files(n: std.json.DocNode, role: str, base: str, cwd: str) -> std.json.Value {
+    if role.is_empty() { return n.to_value() }
+    if n.is_array() {
+        let rows = std.buf.new<std.json.Value>()
+        let it = n.elems()
+        while it.next(n) is .Some(row) { rows.push(resolve_files(row, role, base, cwd)) }
+        return .List { items: rows }
+    }
+    if role == "asset" || role == "folder" {
+        if n.as_str() is .Some(s) && !s.is_empty() && !s.starts_with("~") && !s.starts_with("/") {
+            return js(std.path.join(if role == "asset" { base } else { cwd }, s))
+        }
+        return n.to_value()
+    }
+    if !n.is_object() { return n.to_value() }
+    let obj = std.json.object()
+    let kind = j_str(n, "kind")
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let k = f.key_str()
+        obj.push(k, resolve_files(f.value, setup_child(role, k, kind), base, cwd))
+    }
+    obj.finish()
+}
+
+priv fn change_input(mut ctx: Ctx, name: str, raw: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    let patch = name == "patch"
+    let cwd = std.sys.cwd() catch { e => fail failed("working directory: ${e.kind.message()}") }
+    let abs = if raw.starts_with("/") { raw.clone() } else { std.path.join(cwd, raw) }
+    let base = std.path.parent(abs) ?? cwd.clone()
+    let bytes = input_bytes(name, raw, patch)?
+    let parsed = try checked_doc(mut ctx, name, bytes.view_of())
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(e) => { bytes.zeroize(); fail e },
+    }
+    if !doc.root().is_object() { bytes.zeroize(); fail invalid_arg("$name: expected a JSON object") }
+    let v = if patch { doc.root().to_value() } else { resolve_files(doc.root(), "setup", base, if name == "library" { base } else { cwd }) }
+    bytes.zeroize()
+    v
+}
+
+priv fn apply_change(mut ctx: Ctx, mut p: Params) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    let checked = arg_take(mut p, "checked").as_bool() ?? false
+    let dry = arg_has(p, "dry_run")
+    if checked {
+        if arg_has(p, "live") { fail invalid_arg("--checked conflicts with --live") }
+        let pictures = !arg_has(p, "no_pictures")
+        let _ = arg_take(mut p, "no_pictures")
+        arg_put(mut p, "pictures", jb(pictures))
+        if arg_get(p, "wait_seconds").as_f64() is .Some(t) && !(t >= 0.0 && t <= 60.0) {
+            fail invalid_arg("--wait-seconds: give 0 to 60")
+        }
+    } else {
+        for key in ["wait_seconds", "no_pictures", "dry_run", "contact_sheet"] {
+            if arg_has(p, key) { fail invalid_arg("--${key.replace("_", "-")} requires --checked") }
+        }
+        if !arg_has(p, "revision") { fail invalid_arg("--revision is required (or pass --checked)") }
+    }
+    if arg_has(p, "setup") == arg_has(p, "patch") { fail invalid_arg("give either a file or --patch JSON") }
+    let sheet = arg_take(mut p, "contact_sheet")
+    let name = if arg_has(p, "setup") { "setup" } else { "patch" }
+    let raw = arg_strval(p, name)
+    let body = change_input(mut ctx, name, raw)?
+    arg_put(mut p, name, body)
+    arg_put(mut p, "by", js(ctx.g.by))
+    let method = if checked { "apply_checked" } else { "apply" }
+    let r = rpc_request(mut ctx, method, p, "")?
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("unreadable apply result") }
+    let root = doc.root()
+    if sheet.as_str() is .Some(path) && root.get("contact_sheet") is .Some(image) && !image.is_null() {
+        write_picture(path, j_str(image, "png_base64"))?
+    }
+    let rc = emit_result(mut ctx, if checked && dry { "apply dry-run" } else if checked { "apply checked" } else { "apply" }, root, false)
+    if rc != EXIT_OK || !checked { return rc }
+    if !dry && !j_bool(root, "applied", false) { return EXIT_ERR }
+    if root.get("problems") is .Some(problems) {
+        let it = problems.elems()
+        while it.next(problems) is .Some(problem) {
+            if j_str(problem, "severity") == "error" { return EXIT_ERR }
+        }
+    }
+    EXIT_OK
+}
+
+test "setup files resolve relative to the file and the recording directory to cwd" {
+    let d = std.json.Doc.parse("{\"sources\":[{\"kind\":\"media\",\"files\":[\"a\",\"/b\",\"~/c\"]},{\"kind\":\"browser\",\"url\":\"h\",\"file\":\"local\"}],\"recording\":{\"folder\":\"takes\"},\"other\":{\"file\":\"x\"}}")?
+    let setup = resolve_files(d.root(), "setup", "/folder", "/work")
+    assert text(field(setup, "recording"), "folder") == "/work/takes"
+    assert text(field(setup, "other"), "file") == "x"
+    let sources = items(field(setup, "sources"))
+    assert text(sources[1], "file") == "/folder/local"
+    assert std.json.encode(field(sources[0], "files")) == "[\"/folder/a\",\"/b\",\"~/c\"]"
+}

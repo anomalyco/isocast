@@ -1,0 +1,222 @@
+/// Device and runtime diagnostics. Use the same permission names for both
+/// the device list and explicit permission requests.
+namespace isocast_ctl
+
+priv fn row_count(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) && v.is_array() { v.len() } else { 0 }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+priv fn dimensions_text(n: std.json.DocNode) -> str {
+    "${j_u64(n, "width", 0)}×${j_u64(n, "height", 0)}"
+}
+
+priv fn permission_name(key: str) -> str {
+    if key == "system_audio" { "system audio recording" } else { key.replace("_", " ") }
+}
+
+priv fn permission_state(state: str) -> str {
+    match state {
+        "not_determined" => "not asked yet",
+        "not_granted" => "not granted",
+        "" => "unknown",
+        _ => state.clone(),
+    }
+}
+
+priv fn permissions_text(n: std.json.DocNode, compact: bool) -> str {
+    let out = ""
+    let states: Vec<str> = []
+    for key in ["screen_recording", "camera", "microphone", "system_audio"] {
+        let name = permission_name(key)
+        let state = if n.get("permissions") is .Some(p) { permission_state(j_str(p, key)) } else { "unknown" }
+        if compact { states.push("$name $state"); continue }
+        let extra = ""
+        if n.get("details") is .Some(details) {
+            let it = details.elems()
+            while it.next(details) is .Some(row) {
+                if j_str(row, "permission") != key { continue }
+                state = permission_state(j_str(row, "state"))
+                extra = " (for ${j_str(row, "needed_for")})"
+                let step = j_str(row, "next_step")
+                if !step.is_empty() { extra.push("\n  next: $step") }
+                break
+            }
+        }
+        out.push("$name: $state$extra\n")
+    }
+    if compact { "Permissions: ${std.text.join(states, ", ")}\n" } else { out }
+}
+
+priv fn camera_formats(mut out: str, n: std.json.DocNode) {
+    let .Some(rows) = n.get("formats") else { return }
+    let it = rows.elems()
+    let count: u64 = 0
+    while it.next(rows) is .Some(row) {
+        if count == 8 { out.push("    … ${rows.len() - count} more (see --json)\n"); break }
+        count += 1
+        let rates: Vec<str> = []
+        if row.get("frame_rate_ranges") is .Some(ranges) {
+            let each = ranges.elems()
+            while each.next(ranges) is .Some(r) {
+                let hi = display_value(r, "max")
+                if j_f64(r, "max", 0.0) - j_f64(r, "min", 0.0) < 0.5 { rates.push(hi) }
+                else { rates.push("${display_value(r, "min")}–$hi") }
+            }
+        }
+        let fps = if rates.is_empty() { joined(row, "frame_rates", ", ") } else { std.text.join(rates, ", ") }
+        out.push("    ${dimensions_text(row)} ${j_str(row, "pixel_format")}  $fps fps\n")
+    }
+}
+
+priv fn devices_text(n: std.json.DocNode) -> str {
+    let out = ""
+    for (key, label) in [("displays", "Displays"), ("windows", "Windows"), ("cameras", "Cameras"),
+        ("microphones", "Microphones"), ("audio_outputs", "Audio outputs (for monitoring)"),
+        ("audio_apps", "Apps with audio (for app-audio and system-audio's exclude)"),
+        ("apps", "Running apps a display source can hide (`isocast app hide`)")] {
+        let empty = row_count(n, key) == 0
+        if empty && (key == "windows" || key == "audio_apps" || key == "apps") { continue }
+        out.push("$label\n")
+        if empty && key != "displays" { out.push("  (none)\n") }
+        let .Some(rows) = n.get(key) else { continue }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let id = display_value(row, "id")
+            let name = j_str(row, "name")
+            match key {
+                "displays" => {
+                    let main = if j_bool(row, "main", false) { " (main)" } else { "" }
+                    out.push("  $name$main  ${dimensions_text(row)} @ ${display_value(row, "refresh_rate")} Hz  id $id\n")
+                },
+                "windows" => {
+                    let title = j_str(row, "title")
+                    out.push("  ${j_str(row, "app")} — ${if title.is_empty() { "(untitled)" } else { title }}  ${dimensions_text(row)}  id $id\n")
+                },
+                "cameras" => {
+                    out.push("  $name [${j_str(row, "kind")}]  id $id\n")
+                    camera_formats(mut out, row)
+                },
+                "microphones" | "audio_outputs" => {
+                    let rate = if key == "microphones" { joined(row, "sample_rates", "/") } else { display_value(row, "sample_rate") }
+                    let preferred = if j_bool(row, "default", false) { " (default)" } else { "" }
+                    let channels = j_u64(row, "channels", 0)
+                    out.push("  $name$preferred  $rate Hz, $channels ch  id $id\n")
+                    if row.get("channel_names") is .Some(names) && names.len() > 0 {
+                        let labels: Vec<str> = []
+                        let each = names.elems()
+                        while each.next(names) is .Some(ch) {
+                            let index = labels.len() + 1
+                            let text = scalar_text(ch)
+                            labels.push(if text.is_empty() { "$index" } else { "$index $text" })
+                        }
+                        out.push("    channels: ${std.text.join(labels, ", ")}\n")
+                    }
+                    if key == "microphones" && channels > 2 { out.push("    default: inputs 1 + 2 (stereo); `channels` picks others\n") }
+                },
+                "audio_apps" => {
+                    let playing = if j_bool(row, "playing", false) { " (playing)" } else { "" }
+                    let binary = j_str(row, "binary")
+                    out.push("  $name$playing  ${if id.is_empty() { j_str(row, "bundle_id") } else { id }}  pid ${display_value(row, "pid")}")
+                    if !binary.is_empty() { out.push("  binary $binary") }
+                    out.push("\n")
+                },
+                _ => out.push("  $name  $id\n"),
+            }
+        }
+    }
+    out.push(permissions_text(n, true))
+    append_lines(mut out, n, "notes", "note: ")
+    out
+}
+
+priv fn doctor_text(n: std.json.DocNode) -> str {
+    let out = ""
+    if n.get("machine") is .Some(m) {
+        out.push("${j_str(m, "chip")} · ")
+        std.text.push_f64(mut out, j_f64(m, "memory_gb", 0.0), 0)
+        out.push(" GB · ${j_u64(m, "cores", 0)} cores · ${j_str(m, "os")}\n")
+    }
+    let problems: u64 = 0
+    let warnings: u64 = 0
+    if n.get("checks") is .Some(checks) {
+        let it = checks.elems()
+        while it.next(checks) is .Some(check) {
+            let mark = match j_str(check, "status") {
+                "problem" => { problems += 1; "PROBLEM" },
+                "warning" => { warnings += 1; "warning" },
+                _ => "ok     ",
+            }
+            out.push("$mark  ${j_str(check, "name")}: ${j_str(check, "detail")}\n")
+            let fix = j_str(check, "fix")
+            if !fix.is_empty() { out.push("         fix: $fix\n") }
+        }
+    }
+    out.push("${counted(problems, "problem")}, ${counted(warnings, "warning")}\n")
+    out
+}
+
+priv fn engine_text(n: std.json.DocNode) -> str {
+    if n.is_null() { return "Live engine: stopped\n" }
+    let out = ""
+    append_lines(mut out, n, "worker_errors", "  Engine worker failed: ")
+    let health = if out.is_empty() { "running" } else { "degraded" }
+    let outputs = joined(n, "outputs", ", ")
+    out.push("Live engine: $health")
+    if !outputs.is_empty() { out.push(" ($outputs)") }
+    out.push(" for ")
+    std.text.push_f64(mut out, j_f64(n, "uptime_seconds", 0.0), 0)
+    out.push(" s")
+    if n.get("canvas") is .Some(c) {
+        out.push(", ${dimensions_text(c)} at ${fmt_f2(j_f64(n, "fps", 0.0))} / ${display_value(c, "fps")} fps")
+    }
+    out.push(", ${counted(j_u64(n, "program_frames", 0), "frame")} drawn, ${j_u64(n, "missed_frames", 0)} missed\n")
+    if n.get("compositor") is .Some(stats) { out.push("  compositor: ${describe_row(stats)}\n") }
+    return out
+}
+
+priv fn canvas_text(n: std.json.DocNode) -> str {
+    let out = ""
+    if n.get("engine") is .Some(engine) && engine.get("canvas") is .Some(c) {
+        out.push("main      ${dimensions_text(c)} at ${display_value(c, "fps")} fps\n")
+    }
+    if row_count(n, "canvases") == 0 {
+        out.push("no other canvases; add one with `isocast canvas add ID --size 1080x1920`\n")
+        return out
+    }
+    let .Some(rows) = n.get("canvases") else { return out }
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let id = j_str(row, "id")
+        let name = j_str(row, "name")
+        let scene = j_str(row, "scene")
+        let .Some(c) = row.get("canvas") else { continue }
+        out.push("${pad_right(id, 9)} ${dimensions_text(c)} at ${display_value(c, "fps")} fps, ")
+        if j_bool(row, "follow_main", false) { out.push("follows main") }
+        else { out.push("own scene ${if scene.is_empty() { "-" } else { scene }}") }
+        if j_bool(row, "recorded", false) { out.push(", recorded") }
+        if row.get("streams") is .Some(streams) && streams.len() > 0 {
+            let live: u64 = 0
+            let each = streams.elems()
+            while each.next(streams) is .Some(stream) {
+                let state = j_str(stream, "state")
+                if state == "connecting" || state == "live" || state == "reconnecting" { live += 1 }
+            }
+            out.push(", ${counted(streams.len(), "destination")}, $live live")
+        }
+        if name != id && !name.is_empty() { out.push(" ($name)") }
+        out.push("\n")
+    }
+    out
+}
+
+test "device and doctor output names the failed check and the next step" {
+    let d = std.json.Doc.parse("{\"checks\":[{\"name\":\"space\",\"status\":\"problem\",\"detail\":\"low\",\"fix\":\"change folder\"}],\"details\":[{\"permission\":\"camera\",\"state\":\"not_determined\",\"needed_for\":\"video\",\"next_step\":\"ask\"}]}")?
+    assert doctor_text(d.root()) == "PROBLEM  space: low\n         fix: change folder\n1 problem, 0 warnings\n"
+    assert permissions_text(d.root(), false).contains("camera: not asked yet (for video)\n  next: ask")
+}

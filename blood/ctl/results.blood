@@ -1,0 +1,337 @@
+/// Keep machine-readable results intact. Use the same structural redaction
+/// for human output, including arbitrary fields returned by plugins.
+namespace isocast_ctl
+
+priv fn emit_value(mut ctx: Ctx, path: str, value: std.json.Value, all: bool) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let .Ok(d) = parse_doc(std.bytes.of_str(std.json.encode(value)).view_of()) else {
+        return emit_err(mut ctx, "cannot format result", EXIT_ERR)
+    }
+    emit_result(mut ctx, path, d.root(), all)
+}
+
+priv fn result_failed(path: str, n: std.json.DocNode) -> bool {
+    if path == "doctor" && n.get("checks") is .Some(checks) {
+        let it = checks.elems()
+        while it.next(checks) is .Some(row) {
+            if j_str(row, "status") == "problem" { return true }
+        }
+    }
+    if path.starts_with("websocket ") { return j_bool(n, "enabled", false) && !j_bool(n, "running", false) }
+    if path == "report" { return n.get("submit_error") is .Some(e) && !e.is_null() }
+    if path == "plan" || path == "template apply" || path == "setup init" || path == "setup import-obs" {
+        return n.get("problems") is .Some(v) && v.len() > 0
+    }
+    false
+}
+
+priv fn emit_result(mut ctx: Ctx, path: str, n: std.json.DocNode, all: bool) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let stream = path.starts_with("stream ")
+    let rc = if !ctx.g.json && path.starts_with("remote ") {
+        match emit_json_raw(mut ctx, n.raw_bytes(), false, true) {
+            .Ok(_) => EXIT_OK,
+            .Err(e) => emit_err(mut ctx, e, EXIT_ERR),
+        }
+    } else if ctx.g.json {
+        emit_json(mut ctx, n.raw_bytes(), stream)
+    } else {
+        scrubber_seed_env(mut ctx.scrub)
+        let clean = std.bytes.Bytes.new()
+        write_scrubbed_node(ctx.scrub, n, stream, mut clean)
+        let .Ok(doc) = parse_doc(clean.view_of()) else { return emit_err(mut ctx, "cannot format result", EXIT_ERR) }
+        if path == "zoom" || (path == "show chapters" && !j_str(doc.root(), "text").is_empty()) {
+            let key = if path == "zoom" { "warnings" } else { "notes" }
+            if doc.root().get(key) is .Some(rows) {
+                let it = rows.elems()
+                let tag = if path == "zoom" { "warning" } else { "Note" }
+                while it.next(rows) is .Some(row) { stderr_line("$tag: ${scalar_text(row)}") }
+            }
+        }
+        stdout_str(human_result(path, doc.root(), all))
+    }
+    if rc == EXIT_OK && result_failed(path, n) {
+        if path == "report" { let _ = emit_err(mut ctx, "report not sent: ${j_str(n, "submit_error")}", EXIT_ERR) }
+        return EXIT_ERR
+    }
+    rc
+}
+
+priv fn scalar_text(n: std.json.DocNode) -> str {
+    if n.as_str() is .Some(s) { return s }
+    if n.is_null() { return "none" }
+    std.json.encode(n.to_value())
+}
+
+/// Preserve useful leaf values in tabular lists without dumping entire nested
+/// setups or binary data. `--json` retains the complete result.
+priv fn describe_row(n: std.json.DocNode) -> str {
+    if !n.is_object() { return scalar_text(n) }
+    let parts: Vec<str> = []
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let k = f.key_str()
+        let v = f.value
+        if v.is_null() { continue }
+        if v.is_object() || v.is_array() {
+            if v.len() > 0 { parts.push("$k: ${v.len()}") }
+        } else {
+            let t = scalar_text(v)
+            if !t.is_empty() { parts.push("${k.replace("_", " ")}: $t") }
+        }
+    }
+    if parts.is_empty() { "none" } else { std.text.join(parts, "  ") }
+}
+
+priv fn human_result(path: str, n: std.json.DocNode, all: bool) -> str {
+    let out = ""
+    if path.starts_with("history") || path == "undo" { return history_text(path, n) }
+    if path.starts_with("apply") || path == "plan" { return changes_text(path, n) }
+    if path.starts_with("cue ") && n.get("text").is_some() { return cue_text(path, n) }
+    if path.starts_with("hotkeys ") { return hotkeys_text(path, n) }
+    if path == "data get" { return data_text(n) }
+    if path.starts_with("collection ") || path.starts_with("profile ") { return library_text(path, n) }
+    if path == "setup discover-obs" { return obs_text(n) }
+    if path.starts_with("plugin ") { return plugin_text(path, n) }
+    if path.starts_with("vst3 ") { return vst_text(path, n, all) }
+    if path.starts_with("template ") { return template_text(path, n) }
+    if path == "vcam start" || path == "vcam stop" || path == "vcam status" { return virtual_camera_text(n) }
+    if path == "devices" { return devices_text(n) }
+    if path == "permissions" { return permissions_text(n, false) }
+    if path == "engine start" { return engine_text(n) }
+    if path == "optimize" { return optimize_text(n) }
+    if path == "stream speed-test" { return speed_text(n) }
+    if path == "tune" { return tune_text(n) }
+    if path == "capacity" { return capacity_text(n) }
+    if path.starts_with("debug ") { return debug_text(n) }
+    if path == "doctor" { return doctor_text(n) }
+    if path.starts_with("canvas ") { return canvas_text(n) }
+    if path == "screen pick" {
+        let size = if j_u64(n, "width", 0) > 0 { dimensions_text(n) } else { "chosen" }
+        out.push("${j_str(n, "source")}: $size\n")
+        if n.get("after_recording") is .Some(ids) {
+            let it = ids.elems()
+            while it.next(ids) is .Some(id) {
+                out.push("${std.json.encode(id.to_value())} is being recorded: it switches to the choice when the recording stops.\n")
+            }
+        }
+        if !j_bool(n, "remembered", true) {
+            out.push("The desktop didn't keep the choice: the source shows it until the source stops, then waits to be chosen again.\n")
+        }
+        return out
+    }
+    if path == "zoom" {
+        let on = j_bool(n, "on", false)
+        out.push("${j_str(n, "source")}: ${if on { "zoomed in" } else { "zoomed out" }}\n")
+        if on && n.get("zoom") is .Some(z) {
+            let follows = if j_bool(z, "follow", false) { "following the mouse" } else { "staying put" }
+            out.push("  ${display_value(z, "amount")}×, $follows\n")
+        }
+        return out
+    }
+    if path.starts_with("stream destination ") && n.get("destinations") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { push_stream_line(mut out, row) }
+        append_lines(mut out, n, "notes", "note: ")
+        return out
+    }
+    if path.starts_with("websocket ") {
+        let running = j_bool(n, "running", false)
+        let state = if !j_bool(n, "enabled", false) { "off" } else if running { "listening" } else { "on, but not listening" }
+        let auth = if j_bool(n, "authentication", false) { "password required" } else { "no password" }
+        out.push("obs-websocket $state: ${j_str(n, "url")} ($auth, obs-websocket ${j_str(n, "obs_websocket_version")} rpcVersion ${display_value(n, "rpc_version")})\n")
+        if running { out.push("  ${counted(j_u64(n, "clients", 0), "client")} connected\n") }
+        let generated = j_str(n, "generated_password")
+        if path == "websocket enable" && !generated.is_empty() && generated != REDACTED {
+            out.push("  password (shown once; enter it in the OBS tool): $generated\n")
+        }
+        for key in ["warning", "bind_warning", "last_error"] {
+            let msg = j_str(n, key)
+            if !msg.is_empty() { out.push(if key == "last_error" { "  $msg\n" } else { "  warning: $msg\n" }) }
+        }
+        return out
+    }
+    if path == "hello" {
+        out.push("${j_str(n, "name")} (${j_str(n, "os")})\n")
+        if n.get("build") is .Some(build) {
+            out.push("  isocastd ${j_str(build, "version")} (${j_str(build, "provenance")} build, commit ${j_str(build, "commit")}), protocol ${display_value(n, "protocol")}\n")
+        }
+        let id = j_str(n, "engine_id")
+        if !id.is_empty() { out.push("  engine id $id\n") }
+        if n.get("capabilities") is .Some(v) { out.push("  ${v.len()} methods\n") }
+        return out
+    }
+    if path == "refresh" { return "Reloading ${j_str(n, "source")}\n" }
+    if path.starts_with("machine ") && n.get("summary").is_some() { return "${j_str(n, "summary")}\n" }
+    if path == "vcam remove" && n.get("message").is_some() { return "${j_str(n, "message")}\n" }
+    if path == "vcam install" || path == "vcam repair" {
+        return "Isocast Camera registered for this Windows user. Start it with `isocast vcam start`.\n"
+    }
+    if path.starts_with("stream key ") && n.get("key_set").is_some() {
+        let service = j_str(n, "service")
+        if !j_bool(n, "key_set", false) { return "No stream key kept for $service now.\n" }
+        let store = if std.os.macos() { "Keychain" } else { "credential store" }
+        return "Stream key for $service kept in the $store.\n"
+    }
+    if path == "report" && !j_str(n, "archive").is_empty() {
+        out.push("${j_str(n, "archive")}\n${j_str(n, "issue_body")}\n")
+        if n.get("submitted") is .Some(sent) && sent.is_object() {
+            let suffix = if j_bool(sent, "deduplicated", false) { ", added to an open issue with the same crash" } else { "" }
+            out.push("Sent: ${j_str(sent, "issue_url")}$suffix (report ${display_value(sent, "report_id")})\n")
+        }
+        return out
+    }
+    if path == "setup init" {
+        append_lines(mut out, n, "notes", "")
+        if n.get("problems") is .Some(problems) {
+            let it = problems.elems()
+            while it.next(problems) is .Some(problem) { out.push("problem: ${j_str(problem, "path")}: ${j_str(problem, "message")}\n") }
+        }
+        if n.get("applied") is .Some(a) && a.is_object() {
+            append_lines(mut out, a, "notes", "note: ")
+            out.push("Live setup is now at revision ${j_u64(a, "revision", 0)}; record with `isocast start`.\n")
+        }
+        if !out.is_empty() { return out }
+    }
+    if path == "encoders" && n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(row) { out.push("${j_str(row, "label")}: ${joined(row, "containers", ", ")}\n") }
+        return out
+    }
+    if path == "iso-audio" && n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(row) {
+            let tracks = joined(row, "audio", ", ")
+            let name = j_str(row, "source")
+            while name.len() < 14 { name.push(" ") }
+            let from = match j_str(row, "from") {
+                "source_audio" => "its own list",
+                "shared" => "recording.iso.audio",
+                _ => "own sound",
+            }
+            let off = if j_bool(row, "recorded", false) { "" } else { " (no ISO file)" }
+            out.push("  $name ${if tracks.is_empty() { "no audio" } else { tracks }} — $from$off\n")
+        }
+        return out
+    }
+    if path == "gpu-adapter" {
+        if n.is_null() { return "This platform does not require an explicit graphics adapter identity.\n" }
+        let pair = items(n.to_value())
+        if pair.len() == 2 { return "DX12 adapter LUID: ${std.json.encode(pair[0])}, ${std.json.encode(pair[1])}\n" }
+    }
+    if path == "app list" || path == "app show" || path == "app hide" {
+        if n.get("sources") is .Some(rows) {
+            if rows.len() == 0 { out.push("no display sources\n") }
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                let id = j_str(row, "source")
+                if row.get("hidden_apps") is .Some(apps) && apps.len() > 0 {
+                    out.push("$id hides\n")
+                    let app = apps.elems()
+                    while app.next(apps) is .Some(v) {
+                        if v.is_str() { out.push("  ${scalar_text(v)}\n") }
+                        else { out.push("  ${j_str(v, "name")}  ${j_str(v, "id")}\n") }
+                    }
+                } else { out.push("$id: hides nothing\n") }
+            }
+            append_lines(mut out, n, "notes", "note: ")
+            return out
+        }
+    }
+    if (path.starts_with("files ") || path.starts_with("roots ")) && n.get("roots") is .Some(roots) {
+        let local = path.starts_with("roots ")
+        if local { out.push("Folders other computers can use (${if j_bool(n, "custom", false) { "chosen here" } else { "the defaults" }}):\n") }
+        let it = roots.elems()
+        while it.next(roots) is .Some(root) {
+            let ro = j_bool(root, "read_only", false)
+            let dir = j_str(root, "path")
+            if local { out.push("  $dir (${j_str(root, "why")}${if ro { ", read only" } else { "" }})\n") }
+            else { out.push("$dir${if ro { " (read only)" } else { "" }}\n") }
+        }
+        return out
+    }
+    if path == "files list" && n.get("entries") is .Some(entries) {
+        out.push("${j_str(n, "path")}\n")
+        let it = entries.elems()
+        while it.next(entries) is .Some(entry) {
+            let name = j_str(entry, "name")
+            if !j_bool(entry, "folder", false) && entry.get("size") is .Some(size) && !size.is_null() {
+                out.push("  $name  ${scalar_text(size)}\n")
+            } else { out.push("  $name/\n") }
+        }
+        if j_bool(n, "truncated", false) { out.push("  … (more not shown)\n") }
+        return out
+    }
+    if path == "engine shutdown" { return "Daemon: stopped\n" }
+    if path == "engine stop" {
+        return if n.is_null() { "Live engine: stopped\n" } else { "Live engine: still running for a recording or a client\n" }
+    }
+    if path == "report-file" {
+        out.push(j_str(n, "content"))
+        if n.get("next_offset") is .Some(v) && !v.is_null() { out.push("\nNext offset: ${scalar_text(v)}\n") }
+        return out
+    }
+    if path.starts_with("show ") { return show_text(path, n) }
+    if path.starts_with("project ") { return project_text(path, n) }
+    if path.starts_with("projector ") { return projector_text(path, n) }
+    if path == "frame" || path == "snapshot" {
+        let label = if path == "frame" { j_str(n, "target") } else if !j_str(n, "source").is_empty() { j_str(n, "source") } else { j_str(n, "scene") }
+        out.push("Saved ${if label.is_empty() { "program" } else { label }} (${j_u64(n, "width", 0)}×${j_u64(n, "height", 0)}) to ${j_str(n, "path")}\n")
+        if n.get("notes") is .Some(notes) {
+            let it = notes.elems()
+            while it.next(notes) is .Some(note) { out.push("note: ${scalar_text(note)}\n") }
+        }
+        return out
+    }
+    if n.is_array() {
+        let rows = n.elems()
+        while rows.next(n) is .Some(row) { out.push("${describe_row(row)}\n") }
+    } else if n.is_object() {
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let k = f.key_str()
+            let label = k.replace("_", " ")
+            let v = f.value
+            if v.is_null() { continue }
+            if v.is_array() {
+                if v.len() == 0 { continue }
+                out.push("$label:\n")
+                let rows = v.elems()
+                while rows.next(v) is .Some(row) {
+                    out.push("  ${describe_row(row)}\n")
+                }
+            } else if v.is_object() && (k == "bindings" || k == "values") {
+                let keys = v.fields()
+                while keys.next(v) is .Some(row) { out.push("${row.key_str()}: ${describe_row(row.value)}\n") }
+            } else {
+                out.push("$label: ${describe_row(v)}\n")
+            }
+        }
+    } else if !n.is_null() { out.push("${scalar_text(n)}\n") }
+    if out.is_empty() { "$path: none\n" } else { out }
+}
+
+/// On first enable the daemon can issue a password the operator sees
+/// exactly once. Only that top-level field on this response may be shown.
+/// A supplied password (stdin), status, errors, and nested fields always
+/// pass through the standard scrubber.
+priv fn first_password(mut ctx: Ctx, n: std.json.DocNode) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    scrubber_seed_env(mut ctx.scrub)
+    let bytes = std.bytes.Bytes.new()
+    write_response(ctx.scrub, n, false, true, mut bytes)
+    let rc = if ctx.g.json {
+        match write_json_line(bytes.view_of(), ctx.g.pretty) {
+            .Ok(_) => EXIT_OK,
+            .Err(msg) => emit_err(mut ctx, msg, EXIT_ERR),
+        }
+    } else {
+        let .Ok(d) = parse_doc(bytes.view_of()) else { bytes.zeroize(); return emit_err(mut ctx, "invalid server response", EXIT_ERR) }
+        stdout_str(human_result("websocket enable", d.root(), false))
+    }
+    bytes.zeroize()
+    if rc == EXIT_OK && result_failed("websocket enable", n) { EXIT_ERR } else { rc }
+}

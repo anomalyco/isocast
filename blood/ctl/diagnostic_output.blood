@@ -1,0 +1,180 @@
+/// Human readings include units, the engine's verdict and any practical
+/// next action. Leave all samples and raw values intact in JSON mode.
+namespace isocast_ctl
+
+priv fn whole(x: f64) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, 0)
+    s
+}
+
+priv fn mbps(kbps: f64) -> str {
+    let rate = kbps / 1000.0
+    let delta = rate - std.f64.round(rate)
+    let text = if delta > -0.05 && delta < 0.05 { whole(rate) } else { fmt_f1(rate) }
+    "$text Mbps"
+}
+
+priv fn disk_size(bytes: f64) -> str {
+    if bytes >= 1.0e9 { "${fmt_f1(bytes / 1.0e9)} GB" } else { "${whole(bytes / 1.0e6)} MB" }
+}
+
+priv fn verdict(n: std.json.DocNode) -> str {
+    match j_str(n, "capacity") {
+        "fits" => "fits",
+        "no_margin" => "keeps up, no margin",
+        "cannot_keep_up" => "can't keep up",
+        _ => "not benchmarked",
+    }
+}
+
+priv fn speed_text(n: std.json.DocNode) -> str {
+    let out = ""
+    if n.get("upload_kbps") is .Some(upload) && upload.as_f64() is .Some(rate) {
+        let server = j_str(n, "server")
+        let where_to = if server.is_empty() { j_str(n, "service") } else { server }
+        let cap = if j_bool(n, "capped", false) { "at least " } else { "" }
+        let method = j_str(n, "method")
+        out.push("Upload to $where_to: $cap${mbps(rate)} (${fmt_f1(j_f64(n, "seconds", 0.0))} s, ${display_value(n, "bytes")} bytes, by ${if method.is_empty() { "?" } else { method }})\n")
+    } else {
+        let reason = j_str(n, "reason")
+        out.push("Not measured: ${if reason.is_empty() { "no reason" } else { reason }}\n")
+    }
+    out.push("Stream bitrate: ${mbps(j_f64(n, "recommended_kbps", 0.0))}\n")
+    out
+}
+
+priv fn optimize_text(n: std.json.DocNode) -> str {
+    let out = "${j_str(n, "summary")}\n"
+    if n.get("speed") is .Some(s) && s.get("upload_kbps") is .Some(rate) && rate.as_f64() is .Some(kbps) {
+        out.push("Upload: ${mbps(kbps)}\n")
+    }
+    if n.get("differences") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let from = display_json(row, "from")
+            let to = display_json(row, "to")
+            out.push("  ${j_str(row, "path")}: ${if from.is_empty() || from == "null" { "-" } else { from }} → ${if to.is_empty() || to == "null" { "-" } else { to }}\n")
+        }
+    }
+    append_lines(mut out, n, "notes", "note: ")
+    if row_count(n, "differences") == 0 { out.push("Nothing to change.\n") }
+    else if n.get("applied") is .Some(a) && a.is_object() { out.push("Applied (revision ${j_u64(a, "revision", 0)}).\n") }
+    else { out.push("Make these changes with --apply.\n") }
+    out
+}
+
+priv fn tune_text(n: std.json.DocNode) -> str {
+    let names: Vec<str> = []
+    if n.get("streams") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            names.push("${j_str(row, "source")} ${dimensions_text(row)}@${display_value(row, "fps")}")
+        }
+    }
+    let out = "Streams: ${std.text.join(names, ", ")}\n"
+    out.push("Disk: ${disk_size(j_f64(n, "disk_bytes_per_second", 0.0))}/s, ${disk_size(j_f64(n, "free_bytes", 0.0))} free\n")
+    out.push("As set up: ${verdict(n)} (${fmt_f2(j_f64(n, "realtime_factor", 0.0))}× real time on hard content)\n")
+    for key in ["candidates", "variants"] {
+        let .Some(rows) = n.get(key) else { continue }
+        if rows.len() == 0 { continue }
+        out.push(if key == "candidates" { "ISO encoders:\n" } else { "Changes tried, closest first:\n" })
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let name = if row.get("encoder") is .Some(encoder) {
+                "${j_str(encoder, "codec")} ${display_value(encoder, "bit_depth")}-bit"
+            } else { j_str(row, "description") }
+            let reason = j_str(row, "reason")
+            let why = if !reason.is_empty() { reason } else if key == "candidates" { "feasible" } else { "fits" }
+            out.push("  ${pad_right(name, 18)}  ${fmt_f2(j_f64(row, "realtime_factor", 0.0))}× real time  ${disk_size(j_f64(row, "bytes_per_second", 0.0) * 60.0)}/min  $why\n")
+        }
+    }
+    let recommendation = j_str(n, "recommendation")
+    out.push("Recommended: ${if recommendation.is_empty() { "nothing tried fits" } else { recommendation }}\n")
+    append_lines(mut out, n, "notes", "note: ")
+    if n.get("change") is .Some(change) && !change.is_null() {
+        out.push("Plan it with: isocast plan --patch '${std.json.encode(change.to_value()).replace("'", "'\\''")}'\n")
+    }
+    out
+}
+
+priv fn capacity_text(n: std.json.DocNode) -> str {
+    let software = false
+    let unmeasured = false
+    let details = ""
+    if n.get("outputs") is .Some(outputs) {
+        let it = outputs.elems()
+        while it.next(outputs) is .Some(o) {
+            let guard = if j_bool(o, "protected", false) { ", protected" } else { "" }
+            let assumed = if j_bool(o, "assumed", false) { " (size assumed)" } else { "" }
+            details.push("  ${pad_right(j_str(o, "output"), 14)} ${dimensions_text(o)}@${display_value(o, "fps")} ${j_str(o, "codec")}$guard  ${whole(j_f64(o, "pixels_per_second", 0.0) / 1.0e6)} Mpx/s$assumed\n")
+        }
+    }
+    if n.get("resources") is .Some(resources) {
+        let it = resources.elems()
+        while it.next(resources) is .Some(row) {
+            let resource = j_str(row, "resource")
+            if resource == "software_renderer" { software = true }
+            let unit = j_str(row, "unit")
+            let scale = if unit == "bytes/second" { unit = "MB/s"; 1.0e6 } else { 1.0 }
+            let capacity = if row.get("capacity") is .Some(c) && c.as_f64() is .Some(v) { fmt_f2(v / scale) }
+            else {
+                if "software_renderer prores recording_disk startup_recovery".split(" ").contains(resource) { unmeasured = true }
+                "unqualified"
+            }
+            details.push("  $resource: ${fmt_f2(j_f64(row, "demand", 0.0) / scale)} $unit; capacity $capacity")
+            if row.get("load") is .Some(l) && l.as_f64() is .Some(load) { details.push(", ${whole(load * 100.0)}% load") }
+            details.push("\n    ${j_str(row, "basis")}\n")
+        }
+    }
+    let out = "${j_str(n, "chip")}: "
+    if software { out.push("software graphics adapter; local capacity unmeasured\n") }
+    else { out.push("${counted(j_u64(n, "encode_engines", 0), "H.264/HEVC engine")}, ${whole(j_f64(n, "engine_pixels_per_second", 0.0) / 1.0e6)} Mpx/s each\n") }
+    out.push("  (${j_str(n, "basis")})\n$details")
+    let result = if unmeasured && j_str(n, "capacity") == "no_margin" { "not qualified" } else { verdict(n) }
+    out.push("Verdict: $result")
+    if software { out.push("; local capacity is unmeasured") }
+    else {
+        let busiest = if row_count(n, "resources") == 0 { "busiest engine" } else { "largest modelled resource" }
+        out.push(", $busiest at ${whole(j_f64(n, "load", 0.0) * 100.0)}%")
+        if j_bool(n, "streaming", false) { out.push(", stream counted") }
+    }
+    out.push("\n${j_str(n, "summary")}\n")
+    if !j_str(n, "measured").is_empty() { out.push("note: ${j_str(n, "measured")}\n") }
+    if n.get("suggestions") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let later = if j_bool(row, "after_take", false) { " (after this take)" } else { "" }
+            out.push("Suggestion: ${j_str(row, "description")}$later\n")
+        }
+    }
+    if n.get("admission") is .Some(a) && a.is_object() {
+        out.push("Add ISO: ${j_str(a, "description")}\n")
+        if !j_str(a, "reason").is_empty() { out.push("  because ${j_str(a, "reason")}\n") }
+    }
+    out
+}
+
+priv fn debug_text(n: std.json.DocNode) -> str {
+    let active = j_bool(n, "active", false)
+    let state = if j_bool(n, "enabled", false) {
+        if active { "on" } else { "on (starting)" }
+    } else if active { "off (stopping)" } else { "off" }
+    let out = "Developer mode $state"
+    let profile = j_str(n, "profile")
+    if !profile.is_empty() { out.push(" (profile $profile)") }
+    out.push("\n")
+    if !j_str(n, "since").is_empty() { out.push("  on since    ${j_str(n, "since")}\n") }
+    let at = j_str(n, "auto_off_at")
+    let hours = j_u64(n, "auto_off_hours", 0)
+    if !at.is_empty() { out.push("  turns off   $at\n") }
+    else if hours == 0 { out.push("  turns off   never (auto-off 0)\n") }
+    else { out.push("  auto-off    $hours h after it is turned on\n") }
+    out.push("  logs        ${j_str(n, "logs_folder")} (${fmt_f1(j_f64(n, "log_bytes", 0.0) / 1048576.0)} of ${j_u64(n, "log_budget_bytes", 0) / 1048576} MiB in developer segments)\n")
+    if n.get("memory_bytes") is .Some(v) && v.as_f64() is .Some(mb) { out.push("  isocastd    ${whole(mb / 1.0e6)} MB\n") }
+    if n.get("trace") is .Some(trace) && trace.get("outputs") is .Some(rows) {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { out.push("  ${describe_row(row)}\n") }
+    }
+    out
+}

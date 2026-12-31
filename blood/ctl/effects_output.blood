@@ -1,0 +1,219 @@
+/// Output for sources, effects and configurable services.
+namespace isocast_ctl
+
+priv fn virtual_camera_text(n: std.json.DocNode) -> str {
+    let out = ""
+    let reason = j_str(n, "unavailable_reason")
+    if !reason.is_empty() { out.push("$reason\n") }
+    let sent = j_u64(n, "frames_sent", 0)
+    if n.get("governor_fps") is .Some(g) && g.as_u64() is .Some(limit) {
+        if limit != 0 { out.push("Virtual camera reduced to $limit fps to protect outputs\n") }
+        else if sent > 0 { out.push("Virtual camera held: repeating the last picture to protect outputs\n") }
+        else { out.push("Virtual camera waiting for its first picture: Automatic Quality paused live frames\n") }
+    }
+    let state = j_str(n, "state")
+    let fps = j_u64(n, "fps", 0)
+    out.push("Virtual camera $state: ")
+    if fps == 0 { out.push("no live setup") }
+    else { out.push("${display_value(n, "width")}x${display_value(n, "height")} at $fps fps") }
+    out.push(" (${j_str(n, "transport")})")
+    if fps > 0 { out.push(" — $sent sent, ${j_u64(n, "frames_dropped", 0)} dropped") }
+    out.push("\n")
+    if !j_str(n, "last_error").is_empty() { out.push("${j_str(n, "last_error")}\n") }
+    out
+}
+
+priv fn vst_value(p: std.json.DocNode) -> str {
+    let normalized = ""
+    std.text.push_f64(mut normalized, j_f64(p, "value", 0.0), 4)
+    let value = j_str(p, "display").trim()
+    let units = j_str(p, "units").trim()
+    if value.is_empty() { value = normalized.clone() }
+    else if !units.is_empty() && !value.ends_with(units) { value.push(" $units") }
+    "$value [$normalized]"
+}
+
+priv fn vst_text(path: str, n: std.json.DocNode, all: bool) -> str {
+    let out = ""
+    let target = "${j_str(n, "source")}/${j_str(n, "filter")}"
+    if path == "vst3 set-param" { return "${j_str(n, "title")} (${display_value(n, "id")}): ${vst_value(n)}\n" }
+    if path == "vst3 open" || path == "vst3 close" {
+        if !j_bool(n, "open", false) { return "editor closed for $target\n" }
+        out.push("editor open for $target")
+        if j_u64(n, "width", 0) > 0 && j_u64(n, "height", 0) > 0 {
+            out.push(" (${display_value(n, "width")}x${display_value(n, "height")})")
+        }
+        return "$out\n"
+    }
+    if path == "vst3 list" {
+        if !j_bool(n, "available", true) { out.push("isocast-vst3 helper is not installed beside isocastd.\n") }
+        if row_count(n, "plugins") == 0 {
+            out.push("No VST3 audio effects found.\n")
+            append_lines(mut out, n, "folders", "  scanned: ")
+        }
+        if n.get("plugins") is .Some(plugins) {
+            let it = plugins.elems()
+            while it.next(plugins) is .Some(p) {
+                out.push(j_str(p, "name"))
+                if !j_str(p, "vendor").is_empty() { out.push(" (${j_str(p, "vendor")})") }
+                out.push("  ${display_value(p, "main_inputs")}in/${display_value(p, "main_outputs")}out")
+                if j_bool(p, "has_sidechain", false) { out.push(", sidechain ${display_value(p, "sidechain_inputs")}ch") }
+                out.push("  ${j_str(p, "class_id")}\n  ${j_str(p, "path")}\n")
+            }
+        }
+        if n.get("failed") is .Some(failed) {
+            let it = failed.elems()
+            while it.next(failed) is .Some(row) { out.push("failed: ${j_str(row, "path")}: ${j_str(row, "error")}\n") }
+        }
+        return out
+    }
+    let state = if j_bool(n, "running", false) { "running" } else { "stopped" }
+    let editor = if j_bool(n, "editor_open", false) { "open" } else { "closed" }
+    let samples = j_u64(n, "latency_samples", 0)
+    let ms = fmt_f1(j_f64(n, "latency_samples", 0.0) / 48.0)
+    out.push("${j_str(n, "plugin_name")} (${j_str(n, "class_id")}) on $target — $state, editor $editor, latency $samples samples ($ms ms)")
+    if j_bool(n, "has_sidechain", false) { out.push(", sidechain") }
+    out.push("\n")
+    let hidden: u64 = 0
+    if n.get("params") is .Some(params) {
+        let it = params.elems()
+        while it.next(params) is .Some(p) {
+            if !all && j_bool(p, "hidden", false) { hidden += 1; continue }
+            let tags: Vec<str> = []
+            for (k, tag) in [("read_only", "read-only"), ("is_bypass", "bypass"), ("hidden", "hidden")] {
+                if j_bool(p, k, false) { tags.push(tag.clone()) }
+            }
+            let id = display_value(p, "id")
+            while id.len() < 10 { id = " $id" }
+            let title = if j_str(p, "title").is_empty() { j_str(p, "name") } else { j_str(p, "title") }
+            out.push("  $id  $title = ${vst_value(p)}")
+            if !tags.is_empty() { out.push(" (${std.text.join(tags, ", ")})") }
+            out.push("\n")
+        }
+    }
+    if hidden > 0 { out.push("  ($hidden hidden; pass --all to show)\n") }
+    out
+}
+
+priv fn append_plugin(mut out: str, p: std.json.DocNode) {
+    let reason = j_str(p, "reason")
+    let description = j_str(p, "description")
+    out.push("  state: ${j_str(p, "state")}")
+    if !reason.is_empty() { out.push(": $reason") }
+    out.push("\n")
+    if !description.is_empty() { out.push("  $description\n") }
+    for key in ["provides", "process", "permissions"] {
+        if p.get(key) is .Some(v) && !v.is_null() && v.len() > 0 {
+            out.push("  $key: ${describe_row(v)}\n")
+        }
+    }
+    if !j_str(p, "path").is_empty() { out.push("  ${j_str(p, "path")}\n") }
+}
+
+priv fn plugin_text(path: str, n: std.json.DocNode) -> str {
+    let out = ""
+    if path == "plugin list" {
+        if n.get("plugins") is .Some(rows) {
+            let it = rows.elems()
+            while it.next(rows) is .Some(p) {
+                if !out.is_empty() { out.push("\n") }
+                out.push("${j_str(p, "id")} ${j_str(p, "version")}  ${j_str(p, "name")}\n")
+                append_plugin(mut out, p)
+            }
+        }
+        if out.is_empty() { out.push("No plugins installed in ${j_str(n, "folder")} (`isocast plugin add FOLDER` installs one).\n") }
+    } else {
+        if n.get("plugin") is .Some(p) {
+            let verb = match j_str(n, "action") {
+                "added" => "Added", "removed" => "Removed", "enabled" => "Enabled",
+                "disabled" => "Disabled", "updated" => "Updated", _ => j_str(n, "action"),
+            }
+            out.push("$verb ${j_str(p, "id")} ${j_str(p, "version")}\n")
+            append_plugin(mut out, p)
+        }
+        append_lines(mut out, n, "notes", "  note: ")
+    }
+    out
+}
+
+priv fn template_text(path: str, n: std.json.DocNode) -> str {
+    let out = ""
+    if path == "template list" {
+        let .Some(rows) = n.get("templates") else { return "No templates.\n" }
+        let it = rows.elems()
+        while it.next(rows) is .Some(t) {
+            out.push("${j_str(t, "id")} (${j_str(t, "name")})\n  ${j_str(t, "description")}\n")
+            let names: Vec<str> = []
+            if t.get("scenes") is .Some(scenes) {
+                let s = scenes.elems()
+                while s.next(scenes) is .Some(scene) { names.push(j_str(scene, "name")) }
+            }
+            out.push("  Scenes: ${std.text.join(names, ", ")}\n  Options:\n")
+            if t.get("options") is .Some(options) {
+                let o = options.elems()
+                while o.next(options) is .Some(option) {
+                    out.push("    ${j_str(option, "name")}: ${j_str(option, "description").replace("\n", " ")}\n")
+                }
+            }
+        }
+        return out
+    }
+    let id = j_str(n, "collection")
+    let verb = if !j_bool(n, "applied", false) { "Would make" }
+        else if !id.is_empty() { "Made scene collection $id" } else { "Added to the current collection" }
+    let size = if n.get("canvas") is .Some(c) { " (${dimensions_text(c)})" } else { "" }
+    out.push("$verb$size:\n")
+    for key in ["scenes", "sources", "missing", "renamed", "problems"] {
+        if key == "problems" { append_lines(mut out, n, "notes", "") }
+        let .Some(rows) = n.get(key) else { continue }
+        if key == "scenes" { out.push("Scenes\n") }
+        if key == "sources" { out.push("Sources\n") }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            match key {
+                "scenes" => out.push("  ${j_str(row, "id")}  ${j_str(row, "name")}\n"),
+                "sources" => {
+                    let existing = if j_bool(row, "existing", false) { " (already in the setup)" } else { "" }
+                    out.push("  ${j_str(row, "id")}  ${j_str(row, "what")}$existing\n")
+                },
+                "missing" => {
+                    let reason = if j_bool(row, "placeholder", false) { "a placeholder stands in" } else { "left out" }
+                    out.push("Missing ${j_str(row, "source")}: ${j_str(row, "why")} ($reason)\n")
+                },
+                "renamed" => out.push("Renamed ${j_str(row, "what")} ${j_str(row, "from")} to ${j_str(row, "to")} (${j_str(row, "name")})\n"),
+                _ => out.push("Problem at ${j_str(row, "path")}: ${j_str(row, "message")}\n"),
+            }
+        }
+    }
+    out
+}
+
+priv fn obs_text(n: std.json.DocNode) -> str {
+    let folder = j_str(n, "folder")
+    if !j_bool(n, "found", false) { return "No OBS settings in $folder.\n" }
+    let out = "OBS settings in $folder\n"
+    for (key, title) in [("collections", "Scene collections"), ("profiles", "Profiles")] {
+        out.push("$title (${row_count(n, key)}):\n")
+        let .Some(rows) = n.get(key) else { continue }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let current = if j_bool(row, "current", false) { " (current)" } else { "" }
+            out.push("  ${j_str(row, "name")}$current: ")
+            if key == "collections" {
+                out.push("${counted(j_u64(row, "scenes", 0), "scene")}, ${counted(j_u64(row, "sources", 0), "source")}")
+                if !j_str(row, "profile").is_empty() { out.push(", profile ${display_json(row, "profile")}") }
+            } else {
+                out.push(j_str(row, "summary"))
+                if row.get("stream") is .Some(stream) && j_bool(stream, "key_in_file", false) {
+                    out.push(" (stream key in plain text: use --obs-stream-key to move it to the credential store)")
+                }
+            }
+            out.push("\n")
+        }
+    }
+    if n.get("errors") is .Some(errors) {
+        let it = errors.elems()
+        while it.next(errors) is .Some(e) { out.push("couldn't read ${j_str(e, "file")}: ${j_str(e, "message")}\n") }
+    }
+    out
+}

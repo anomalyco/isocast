@@ -59,40 +59,51 @@ priv fn build_streaming_json(first_node: std.json.DocNode, dests_raw: [u8], mut 
     out.push_byte('}')
 }
 
+/// Match the flattened Streaming result: prefer the main destination even
+/// when the engine returns it after another destination. Modern canvases
+/// take precedence over the legacy vertical fields.
+priv fn extra_streams(root: std.json.DocNode, canvas: str, mut out: std.bytes.Bytes) -> Result<bool, str> {
+    let names: Vec<str> = ["main"]
+    let streams: Option<std.json.DocNode> = .None
+    if root.get("canvases") is .Some(canvases) {
+        let it = canvases.elems()
+        while it.next(canvases) is .Some(c) {
+            let id = j_str(c, "id")
+            names.push(id.clone())
+            if id == canvas {
+                streams = c.get("streams")
+                if streams.is_none() { return .Ok(false) }
+                break
+            }
+        }
+    }
+    if streams.is_none() && canvas == "vertical" {
+        if root.get("vertical_streams") is .Some(v) && v.len() > 0 { streams = .Some(v) }
+        else if root.get("vertical_scene") is .Some(scene) && !scene.is_null() { return .Ok(false) }
+    }
+    let .Some(rows) = streams else { return .Err("canvas: the live setup has no canvas $canvas; canvases: ${std.text.join(names, ", ")}") }
+    let .Some(first) = rows.at(0) else { return .Ok(false) }
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        if j_str(row, "id") == "main" { first = row; break }
+    }
+    build_streaming_json(first, rows.raw_bytes(), mut out)
+    .Ok(true)
+}
+
 priv fn cmd_stream(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random }
 {
     let sub = if args.len() == 0 || args[0].starts_with("-") { "status" } else { args[0] }
     if sub != "start" && sub != "stop" && sub != "status" {
-        // Delegate `stream key`, `stream destination`, `stream speed-test`, etc.
-        return delegate_exec(ctx.g, false, false)
+        return usage_err("stream: choose ${subcommands("stream")}")
     }
-    let canvas = "main"
-    let only: Vec<str> = []
-    let i: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
-    while i < args.len() {
-        let a = args[i]
-        if a == "--canvas" {
-            if i + 1 >= args.len() { return usage_err("stream $sub: --canvas requires an id") }
-            canvas = args[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--canvas=") {
-            canvas = a[9..a.len()].clone()
-            i += 1
-        } else if a == "--only" && sub != "status" {
-            if i + 1 >= args.len() { return usage_err("stream $sub: --only requires a destination id") }
-            only.push(args[i + 1].clone())
-            i += 2
-        } else if a.starts_with("--only=") && sub != "status" {
-            only.push(a[7..a.len()].clone())
-            i += 1
-        } else {
-            return usage_err("stream $sub: unknown argument \"$a\" (valid: --canvas ID, --only ID, --json)")
-        }
+    let start: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
+    let spec = if sub == "status" { "status --canvas=canvas" } else { "stream --canvas=canvas --only=list" }
+    let opts = parse_leaf(mut ctx, "stream $sub", spec, args[start..args.len()]) catch {
+        e => return emit_err(mut ctx, "stream $sub: ${e.message}", e.code),
     }
-    if !valid_canvas(canvas) {
-        return usage_err("stream --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
-    }
+    let canvas = arg_get(opts, "canvas").as_str() ?? "main"
     if sub == "status" {
         let r = call_no_params(mut ctx, "status")
         if !r.ok {
@@ -119,57 +130,43 @@ priv fn cmd_stream(mut ctx: Ctx, args: [str]) -> u8
                 }
                 found = true
             }
-        } else if canvas == "vertical" {
-            if root.get("vertical_streams") is .Some(vs) && vs.is_array() && vs.len() > 0 {
-                if vs.at(0) is .Some(f0) && f0.is_object() {
-                    build_streaming_json(f0, vs.raw_bytes(), mut out)
-                    found = true
-                }
+        } else {
+            found = match extra_streams(root, canvas, mut out) {
+                .Ok(ok) => ok,
+                .Err(msg) => return emit_err(mut ctx, msg, EXIT_ERR),
             }
-        } else if root.get("canvases") is .Some(cs) && cs.is_array() {
-            let it = cs.elems()
-            while it.next(cs) is .Some(c) {
-                if j_str(c, "id") == canvas {
-                    if c.get("streams") is .Some(vs) && vs.is_array() && vs.len() > 0 {
-                        if vs.at(0) is .Some(f0) && f0.is_object() {
-                            build_streaming_json(f0, vs.raw_bytes(), mut out)
-                            found = true
-                        }
-                    }
+        }
+        if !ctx.g.json && root.get("interrupted_streams") is .Some(cuts) {
+            let it = cuts.elems()
+            while it.next(cuts) is .Some(cut) {
+                let id = if cut.get("canvas").is_some() { j_str(cut, "canvas") } else { "main" }
+                if id == canvas {
+                    let rc = emit_text(mut ctx, "Interrupted stream: ${j_str(cut, "message")}\n")
+                    if rc != EXIT_OK { return rc }
                 }
             }
         }
         if !found {
-            return stdout_str(if ctx.g.json { "null\n" } else { "Not set up for streaming (canvas $canvas).\n" })
+            if ctx.g.json { return stdout_str("null\n") }
+            let prefix = if canvas == "main" { "Not set up for streaming: the live setup has no [stream] section" }
+                else if canvas == "vertical" { "The vertical canvas isn't set up for streaming: the live setup has no [vertical.stream] section" }
+                else { "Canvas $canvas isn't set up for streaming: the live setup has no stream section for it" }
+            let flag = if canvas == "main" { "" } else { " --canvas $canvas" }
+            return stdout_str("$prefix (add one: `isocast stream destination add SERVICE$flag`)\n")
         }
         return emit_streaming(mut ctx, out.view_of())
     }
-    let p = std.bytes.Bytes.new()
-    p.push_byte('{')
-    let first = true
-    if canvas != "main" {
-        p.push_str("\"canvas\":")
-        std.json.push_str(mut p, canvas)
-        first = false
-    }
-    if !only.is_empty() {
-        if !first { p.push_byte(',') }
-        p.push_str("\"only\":[")
-        for k in 0..only.len() {
-            if k > 0 { p.push_byte(',') }
-            std.json.push_str(mut p, only[k])
-        }
-        p.push_byte(']')
-    }
-    p.push_byte('}')
+    if canvas == "main" { let _ = arg_take(mut opts, "canvas") }
     let method = if sub == "start" { "stream_start" } else { "stream_stop" }
-    let r = call_params(mut ctx, method, p.view_of(), false)
+    let r = rpc_request(mut ctx, method, opts, "") catch {
+        e => return emit_err(mut ctx, e.message, e.code),
+    }
     if !r.ok { return emit_rpc_err(mut ctx, r) }
     emit_streaming(mut ctx, r.result.view_of())
 }
 
 priv fn cmd_replay(mut ctx: Ctx, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random }
 {
     let sub = if args.len() == 0 || args[0].starts_with("-") { "status" } else { args[0] }
     let method = match sub {
@@ -179,24 +176,11 @@ priv fn cmd_replay(mut ctx: Ctx, args: [str]) -> u8
         "status" => "replay_status",
         _ => return usage_err("replay: unknown subcommand \"$sub\" (valid: start, stop, save, status)"),
     }
-    let canvas = "main"
-    let i: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
-    while i < args.len() {
-        let a = args[i]
-        if a == "--canvas" {
-            if i + 1 >= args.len() { return usage_err("replay $sub: --canvas requires an id") }
-            canvas = args[i + 1].clone()
-            i += 2
-        } else if a.starts_with("--canvas=") {
-            canvas = a[9..a.len()].clone()
-            i += 1
-        } else {
-            return usage_err("replay $sub: unknown argument \"$a\" (valid: --canvas ID, --json)")
-        }
+    let start: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
+    let opts = parse_leaf(mut ctx, "replay $sub", "replay --canvas=canvas", args[start..args.len()]) catch {
+        e => return emit_err(mut ctx, "replay $sub: ${e.message}", e.code),
     }
-    if !valid_canvas(canvas) {
-        return usage_err("replay --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
-    }
+    let canvas = arg_get(opts, "canvas").as_str() ?? "main"
     let r = if canvas == "main" {
         call_no_params(mut ctx, method)
     } else {
@@ -226,4 +210,14 @@ priv fn cmd_replay(mut ctx: Ctx, args: [str]) -> u8
     let out = std.text.with_capacity(128)
     push_replay_text(mut out, d.root())
     emit_text(mut ctx, out)
+}
+
+test "stream status selects main on the requested canvas and reports partial failures" {
+    let d = std.json.Doc.parse("{\"canvases\":[{\"id\":\"vertical\",\"streams\":[{\"id\":\"other\",\"state\":\"failed\"},{\"id\":\"main\",\"state\":\"live\"}]}],\"vertical_streams\":[{\"id\":\"old\"}]}")?
+    let out = std.bytes.Bytes.new()
+    assert (extra_streams(d.root(), "vertical", mut out)) is .Ok(true)
+    let .Ok(stream) = parse_doc(out.view_of()) else { assert false; return }
+    assert j_str(stream.root(), "id") == "main"
+    assert streaming_has_failed(stream.root())
+    assert (extra_streams(d.root(), "unknown", mut out)).is_err()
 }

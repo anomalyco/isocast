@@ -1,0 +1,175 @@
+/// Render user-facing setup changes only after structural redaction.
+namespace isocast_ctl
+
+priv fn display_value(n: std.json.DocNode, k: str) -> str {
+    if n.get(k) is .Some(v) { return scalar_text(v) }
+    ""
+}
+
+priv fn display_json(n: std.json.DocNode, k: str) -> str {
+    if n.get(k) is .Some(v) { return std.json.encode(v.to_value()) }
+    ""
+}
+
+priv fn joined(n: std.json.DocNode, k: str, sep: str) -> str {
+    let parts: Vec<str> = []
+    if n.get(k) is .Some(rows) && rows.is_array() {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { parts.push(scalar_text(row)) }
+    }
+    std.text.join(parts, sep)
+}
+
+priv fn append_lines(mut out: str, n: std.json.DocNode, k: str, prefix: str) {
+    if n.get(k) is .Some(rows) && rows.is_array() {
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) { out.push("$prefix${scalar_text(row)}\n") }
+    }
+}
+
+priv fn version_line(n: std.json.DocNode, full: bool) -> str {
+    let out = "${j_str(n, "id")}  ${j_str(n, "at")}  ${j_str(n, "collection")}  ${j_str(n, "by")} (${j_str(n, "origin")})"
+    if n.get("name") is .Some(v) && !v.is_null() { out.push(" [${scalar_text(v)}]") }
+    out.push("\n")
+    if full {
+        out.push("  Revision ${j_u64(n, "revision", 0)}\n")
+        let from = j_str(n, "restored_from")
+        if !from.is_empty() { out.push("  Restored from $from\n") }
+    }
+    let msg = j_str(n, "message")
+    if !msg.is_empty() { out.push("  $msg\n") }
+    if n.get("summary") is .Some(lines) {
+        let it = lines.elems()
+        while it.next(lines) is .Some(line) {
+            if scalar_text(line) != msg { out.push("  ${scalar_text(line)}\n") }
+        }
+    }
+    out
+}
+
+priv fn differences(mut out: str, n: std.json.DocNode, history: bool) {
+    let .Some(changes) = n.get("changes") else { return }
+    if changes.len() == 0 { out.push("No changes.\n"); return }
+    let it = changes.elems()
+    while it.next(changes) is .Some(change) {
+        let key = j_str(change, "path")
+        let old = display_json(change, if history { "before" } else { "from" })
+        let new = display_json(change, if history { "after" } else { "to" })
+        let op = j_str(change, "op")
+        if op == "add" || (history && old == "null") { out.push("+ $key: $new\n") }
+        else if op == "remove" || (history && new == "null") { out.push("- $key: $old\n") }
+        else { out.push("${if history { " " } else { "~" }} $key: $old → $new\n") }
+    }
+}
+
+priv fn history_text(path: str, n: std.json.DocNode) -> str {
+    if path == "history show" { return version_line(n, true) }
+    if path == "history checkpoint" { return "Checkpoint saved: ${j_str(n, "version")}\n" }
+    let out = ""
+    if path == "history" {
+        let last = ""
+        if n.get("versions") is .Some(rows) {
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                out.push(version_line(row, false))
+                last = j_str(row, "id")
+            }
+        }
+        if out.is_empty() { return "No setup history.\n" }
+        if j_bool(n, "more", false) { out.push("More: isocast history --before $last\n") }
+        return out
+    }
+    differences(mut out, n, true)
+    if path == "history diff" { return if out.is_empty() { "No changes.\n" } else { out } }
+    append_lines(mut out, n, "notes", "Note: ")
+    let version = j_str(n, "version")
+    let applied = j_bool(n, "applied", false)
+    if !version.is_empty() {
+        out.push(if applied { "Restored as $version.\n" } else { "Recorded in history as $version.\n" })
+    } else {
+        out.push(if applied { "Restored, but setup history is unavailable.\n" } else { "Nothing applied.\n" })
+    }
+    out
+}
+
+priv fn changes_text(path: str, n: std.json.DocNode) -> str {
+    let out = ""
+    differences(mut out, n, false)
+    append_lines(mut out, n, "notes", "note: ")
+    let rev = j_u64(n, "revision", 0)
+    if path == "apply" || (path != "plan" && j_bool(n, "applied", false)) {
+        out.push("Live setup is now at revision $rev.\n")
+    } else if path == "apply dry-run" { out.push("Dry run at revision $rev (nothing applied).\n") }
+    else if path == "apply checked" { out.push("Nothing applied (live setup is at revision $rev).\n") }
+    if j_bool(n, "timed_out", false) { out.push("warning: timed out waiting for some sources to settle\n") }
+    for k in ["problems", "look"] {
+        if n.get(k) is .Some(rows) {
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                if path == "plan" {
+                    out.push("problem: ${j_str(row, "path")}: ${j_str(row, "message")}\n")
+                } else if path == "apply" {
+                    out.push("warning: ${j_str(row, "what")} ${j_str(row, "fix")}\n")
+                } else {
+                    let tag = if k == "look" { "LOOK" } else if j_str(row, "severity") == "error" { "ERROR" } else { "WARN" }
+                    out.push("  [$tag] ${j_str(row, "location")}: ${j_str(row, "what")} — fix: ${j_str(row, "fix")}\n")
+                }
+            }
+        }
+    }
+    if n.get("contact_sheet") is .Some(sheet) && sheet.is_object() {
+        out.push("Contact sheet: ${j_u64(sheet, "width", 0)}x${j_u64(sheet, "height", 0)} (${joined(sheet, "scenes", ", ")})\n")
+    }
+    if path == "apply" && n.get("version") is .Some(v) && !v.is_null() { out.push("Version ${scalar_text(v)}\n") }
+    if out.is_empty() { "No changes.\n" } else { out }
+}
+
+priv fn cue_text(path: str, n: std.json.DocNode) -> str {
+    let out = "${j_str(n, "text")}\n"
+    append_lines(mut out, n, "notes", "Note: ")
+    if path == "cue list" && n.get("recent") is .Some(rows) && rows.len() > 0 {
+        out.push("Over (the latest; --json has more):\n")
+        let it = rows.elems()
+        let i: u64 = 0
+        while it.next(rows) is .Some(row) {
+            i += 1
+            if i + 8 <= rows.len() { continue }
+            out.push("  ${j_str(row, "id")} (${j_str(row, "words")}) ${j_str(row, "outcome")} at ${j_str(row, "at")}")
+            if row.get("late_ms") is .Some(late) && !late.is_null() { out.push(", ${scalar_text(late)} ms after its moment") }
+            if row.get("why") is .Some(why) && !why.is_null() { out.push(": ${scalar_text(why)}") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn hotkeys_text(path: str, n: std.json.DocNode) -> str {
+    if path == "hotkeys input" { return "${std.json.encode(n.to_value())}\n" }
+    let out = ""
+    if path == "hotkeys actions" {
+        if n.get("actions") is .Some(actions) {
+            let it = actions.elems()
+            while it.next(actions) is .Some(row) {
+                out.push("${j_str(row, "id")}  [${j_str(row, "group")}] ${j_str(row, "label")}\n")
+            }
+        }
+        return "$out\nArgument schemas and keys: --json. Syntax: docs/hotkeys.md.\n"
+    }
+    let profile = j_str(n, "profile")
+    out.push("Profile: ${if profile.is_empty() { "none" } else { profile }} (revision ${j_u64(n, "revision", 0)})\n")
+    if n.get("bindings") is .Some(bindings) && bindings.is_object() {
+        let it = bindings.fields()
+        while it.next(bindings) is .Some(f) {
+            out.push("${f.key_str()}: ${j_str(f.value, "keys")} → ${j_str(f.value, "action")} ${display_json(f.value, "args")}\n")
+        }
+    }
+    if n.get("registrations") is .Some(registrations) {
+        let it = registrations.elems()
+        while it.next(registrations) is .Some(row) {
+            let warning = j_str(row, "warning")
+            if !warning.is_empty() { out.push("${j_str(row, "binding")}: $warning\n") }
+        }
+    }
+    append_lines(mut out, n, "warnings", "warning: ")
+    out
+}

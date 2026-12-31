@@ -1,0 +1,257 @@
+/// Translate CLI fields which differ from the named OpenRPC parameters.
+namespace isocast_ctl
+
+/// Do this before reading stdin or sending anything: fallback can safely exec
+/// only while all input is intact and no mutation has been attempted.
+priv fn needs_rust(path: str, p: Params, json: bool) -> bool {
+    match path {
+        "remote pair" => !arg_has(p, "show") || arg_has(p, "name") || arg_has(p, "code_stdin") || arg_has(p, "host"),
+        "plugin add" => arg_has(p, "allow"), // manifest grants
+        "hotkeys defaults" => !arg_has(p, "replace"), // match normalized key chords
+        "setup init" => arg_has(p, "output") || (!json && !arg_has(p, "apply")),
+        "setup import-obs" => arg_has(p, "output") || !json,
+        "collection export" | "profile export" => if arg_has(p, "output") { !arg_strval(p, "output").ends_with(".json") } else { !json },
+        "collection import" | "profile import" => arg_has(p, "file") && !arg_strval(p, "file").ends_with(".json"),
+        "doctor" | "tune" | "capacity" | "plan" | "apply" => arg_has(p, "setup") && arg_strval(p, "setup") != "-" && !arg_strval(p, "setup").ends_with(".json"),
+        _ => false,
+    }
+}
+
+priv fn dimensions(mut p: Params, name: str, allow_fps: bool) fails { CommandError } {
+    if !arg_has(p, name) { return }
+    let raw = arg_take(mut p, name).as_str() ?? ""
+    let parts = raw.split("@")
+    let wh = parts[0].split("x")
+    if wh.len() != 2 || parts.len() > 2 || (parts.len() == 2 && !allow_fps) {
+        fail invalid_arg("--$name: expected WIDTHxHEIGHT${if allow_fps { " or WIDTHxHEIGHT@FPS" } else { "" }}")
+    }
+    arg_put(mut p, "width", ju(unsigned_arg("width", wh[0], "u32")?))
+    arg_put(mut p, "height", ju(unsigned_arg("height", wh[1], "u32")?))
+    if parts.len() == 2 {
+        let fps = unsigned_arg("fps", parts[1], "u32")?
+        if !arg_has(p, "fps") { arg_put(mut p, "fps", ju(fps)) }
+    }
+}
+
+priv fn history_only(mut p: Params) fails { CommandError } {
+    if !arg_has(p, "only") { return }
+    let sources: Vec<std.json.Value> = []
+    let scenes: Vec<std.json.Value> = []
+    for item in items(arg_take(mut p, "only")) {
+        let raw = item.as_str() ?? ""
+        let msg = "--only: expected source:ID or scene:ID"
+        let pair = std.text.split_once(raw, ":") ?? fail invalid_arg(msg)
+        if pair.after.is_empty() { fail invalid_arg(msg) }
+        if pair.before == "source" { sources.push(js(pair.after)) }
+        else if pair.before == "scene" { scenes.push(js(pair.after)) }
+        else { fail invalid_arg(msg) }
+    }
+    arg_put(mut p, "only", object([("sources", array(sources.view_of())), ("scenes", array(scenes.view_of()))]))
+}
+
+priv fn projector_args(mut p: Params) fails { CommandError } {
+    let view = arg_strval(p, "view")
+    if view == "scene" || view == "source" {
+        if !arg_has(p, "id") { fail invalid_arg("give the $view id") }
+        arg_rename(mut p, "id", view)
+    } else if arg_has(p, "id") { fail invalid_arg("only scene and source projectors take an id") }
+    arg_conflict(p, "window", "display")?
+    arg_pair(mut p, "fullscreen", "window", "fullscreen")?
+    if arg_has(p, "display") { arg_put(mut p, "fullscreen", jb(true)) }
+    if arg_has(p, "frame") {
+        let values = arg_strval(p, "frame").split(",")
+        if values.len() != 4 { fail invalid_arg("--frame: expected X,Y,WIDTH,HEIGHT") }
+        let names = ["x", "y", "width", "height"]
+        let frame = std.json.object()
+        for i in 0..4 { frame.push(names[i], number_arg("--frame", values[i].trim())?) }
+        arg_put(mut p, "frame", frame.finish())
+    }
+}
+
+priv fn library_args(path: str, mut p: Params) fails { CommandError } {
+    let kind = if path.starts_with("profile ") { "profile" } else { "collection" }
+    let other = if kind == "profile" { "collection" } else { "profile" }
+    if path.ends_with(" list") { return }
+    if path.ends_with(" switch") {
+        arg_rename(mut p, "id", kind)
+        arg_rename(mut p, "with", other)
+    } else if path.ends_with(" import") {
+        if !arg_has(p, "obs") { fail invalid_arg("give a file or --obs NAME_OR_FILE") }
+        if arg_has(p, "obs_profile") && kind == "profile" {
+            fail invalid_arg("--obs-profile is for collection import; use --obs for a profile")
+        }
+        if kind == "profile" && arg_has(p, "canvas") { fail invalid_arg("--canvas is for collection imports") }
+        arg_rename(mut p, "obs", kind)
+        arg_rename(mut p, "obs_profile", "profile")
+        arg_rename(mut p, "obs_stream_key", "stream_key")
+        dimensions(mut p, "canvas", false)?
+    } else {
+        arg_put(mut p, "kind", js(kind))
+        arg_rename(mut p, "new_id", "id")
+    }
+}
+
+priv fn template_args(mut p: Params) fails { CommandError } {
+    let merge = arg_has(p, "merge")
+    for name in ["name", "canvas", "switch"] { arg_conflict(p, "merge", name)? }
+    dimensions(mut p, "canvas", false)?
+    arg_rename(mut p, "countdown", "countdown_minutes")
+    let _ = arg_take(mut p, "merge")
+    let top = Params {}
+    for k in ["template", "name", "switch", "dry_run"] {
+        if arg_has(p, k) { arg_put(mut top, k, arg_take(mut p, k)) }
+    }
+    arg_put(mut top, "target", js(if merge { "merge" } else { "new_collection" }))
+    arg_put(mut top, "options", object(p.fields.view_of()))
+    p = move top
+}
+
+priv fn frame_args(mut p: Params) fails { CommandError } {
+    let canvas = arg_take(mut p, "canvas").as_str() ?? "main"
+    let target = arg_take(mut p, "target").as_str() ?? "program"
+    if canvas != "main" && (target == "program" || target == "preview") {
+        target = "$canvas-$target"
+    } else if canvas != "main" && target != "$canvas-program" && target != "$canvas-preview" {
+        fail invalid_arg("--canvas: use program or preview; omit --canvas for a source")
+    }
+    arg_put(mut p, "target", js(target))
+    arg_rename(mut p, "width", "max_width")
+    arg_put(mut p, "timeout_ms", ju(5000))
+    arg_put(mut p, "quality", std.json.Value.from_f64(0.9))
+}
+
+priv fn translate(mut ctx: Ctx, path: str, mut method: str, mut p: Params)
+    needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+{
+    if path.starts_with("collection ") || path.starts_with("profile ") {
+        if path.ends_with(" import") && arg_has(p, "file") {
+            method = "library_import"
+            import_document(mut ctx, path, mut p)?
+        } else { library_args(path, mut p)? }
+        return
+    }
+    match path {
+        "report-file" => { if !arg_has(p, "offset") { arg_put(mut p, "offset", ju(0)) } },
+        "report" => {
+            arg_conflict(p, "submit", "preview")?
+            if arg_has(p, "preview_id") && !arg_has(p, "submit") { fail invalid_arg("--preview-id requires --submit") }
+            arg_rename(mut p, "private", "hash_paths")
+        },
+        "remote pair" => { let _ = arg_take(mut p, "show") },
+        "history restore" => history_only(mut p)?,
+        "permissions" => {
+            arg_conflict(p, "request", "open")?
+            if arg_has(p, "request") {
+                method = "request_permissions"
+                let v = arg_take(mut p, "request")
+                if !v.is_null() { arg_put(mut p, "permission", v) }
+            } else if arg_has(p, "open") {
+                method = "open_permission_settings"
+                arg_rename(mut p, "open", "permission")
+            }
+        },
+        "engine start" | "engine stop" => arg_put(mut p, "running", jb(path == "engine start")),
+        "plugin enable" | "plugin disable" | "debug on" | "debug off" => arg_put(mut p, "enabled", jb(path == "plugin enable" || path == "debug on")),
+        "vst3 open" | "vst3 close" | "vst3 params" => {
+            if !arg_has(p, "filter") { arg_put(mut p, "filter", js("vst3")) }
+        },
+        "zoom" => {
+            if arg_has(p, "to") {
+                let on = arg_take(mut p, "to").as_str() == .Some("on")
+                arg_put(mut p, "on", jb(on))
+            }
+        },
+        "files list" => {
+            arg_rename(mut p, "ext", "extensions")
+            arg_rename(mut p, "folders", "folders_only")
+        },
+        "roots set" => {
+            arg_conflict(p, "default", "folders")?
+            if arg_has(p, "default") { let _ = arg_take(mut p, "default") }
+            else if !arg_has(p, "folders") { arg_put(mut p, "folders", array([])) }
+        },
+        "projector open" => projector_args(mut p)?,
+        "projector close" | "cue cancel" => {
+            if arg_has(p, "id") == arg_has(p, "all") { fail invalid_arg("give an ID or --all") }
+            if path == "cue cancel" { arg_put(mut p, "by", js("cli")) }
+        },
+        "cue hold" | "cue release" => {
+            arg_put(mut p, "by", js("cli"))
+            arg_put(mut p, "on", jb(path == "cue hold"))
+        },
+        "cue set" => cue_args(mut ctx, mut p)?,
+        "data set" => {
+            arg_pair(mut p, "persist", "no_persist", "persist")?
+            let key = arg_take(mut p, "key").as_str() ?? ""
+            let raw = arg_take(mut p, "value").as_str() ?? ""
+            let v = if (try std.json.Doc.parse(raw)).is_ok() {
+                checked_json(mut ctx, "value", std.bytes.of_str(raw).view_of())?
+            } else { js(raw) }
+            arg_put(mut p, "values", object([(key, v)]))
+        },
+        "data get" => { if !arg_has(p, "keys") { arg_put(mut p, "keys", array([])) } },
+        "project export-nle" => {
+            if !arg_has(p, "format") { fail invalid_arg("--format is required: fcpxml, xmeml or otio") }
+            if arg_has(p, "replace") && !arg_has(p, "output") { fail invalid_arg("--replace requires --output") }
+            arg_conflict(p, "folder", "output")?
+            arg_rename(mut p, "output", "path")
+        },
+        "hotkeys set" | "hotkeys unset" => {
+            let id = arg_take(mut p, "id").as_str() ?? ""
+            if path == "hotkeys set" && !arg_has(p, "args") { arg_put(mut p, "args", object([])) }
+            let binding = if path == "hotkeys unset" { std.json.Value.Null } else { object(p.fields.view_of()) }
+            p = Params {}
+            arg_put(mut p, "patch", object([(id, binding)]))
+        },
+        "hotkeys input" => {
+            if !arg_has(p, "phase") { arg_put(mut p, "phase", js("press")) }
+            if arg_has(p, "hold_ms") && arg_strval(p, "phase") != "press" {
+                fail invalid_arg("--hold-ms requires --phase press")
+            }
+        },
+        "setup init" | "setup import-obs" => {
+            dimensions(mut p, "canvas", true)?
+            if arg_has(p, "no_system_audio") {
+                let _ = arg_take(mut p, "no_system_audio")
+                arg_put(mut p, "system_audio", jb(false))
+            }
+        },
+        "template apply" => template_args(mut p)?,
+        "canvas add" | "canvas set" => {
+            dimensions(mut p, "size", true)?
+            if arg_has(p, "no_stream") {
+                let _ = arg_take(mut p, "no_stream")
+                let clear = items(arg_get(p, "clear"))
+                clear.push(js("stream"))
+                arg_put(mut p, "clear", array(clear.view_of()))
+            }
+        },
+        "stream destination add" | "stream destination set" => {
+            if arg_has(p, "width") != arg_has(p, "height") { fail invalid_arg("--width and --height are required together") }
+            if arg_has(p, "disabled") {
+                let _ = arg_take(mut p, "disabled")
+                arg_put(mut p, "enabled", jb(false))
+            }
+        },
+        "websocket enable" => arg_conflict(p, "password", "no_password")?,
+        "snapshot" => {
+            arg_conflict(p, "source", "scene")?
+            arg_conflict(p, "source", "preview")?
+            arg_conflict(p, "scene", "preview")?
+        },
+        "frame" => frame_args(mut p)?,
+        "plan" | "doctor" | "capacity" | "tune" => {
+            if path == "plan" && arg_has(p, "setup") == arg_has(p, "patch") {
+                fail invalid_arg("give a setup file or --patch JSON")
+            }
+            arg_pair(mut p, "stream", "no_stream", "stream")?
+            for key in ["setup", "patch"] {
+                if arg_has(p, key) {
+                    let v = change_input(mut ctx, key, arg_strval(p, key))?
+                    arg_put(mut p, key, v)
+                }
+            }
+        },
+        _ => {},
+    }
+}

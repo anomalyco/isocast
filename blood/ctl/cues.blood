@@ -1,0 +1,106 @@
+/// `cue set`: the scheduling syntax belongs to the CLI; the engine gets the
+/// same Cue objects as it does for a JSON file.
+namespace isocast_ctl
+
+priv fn cue_seconds(s: str) -> u64 fails { CommandError } {
+    let err = invalid_arg("--after: expected a duration such as 90, 90s, 1h30m or 5:00")
+    let total: u64 = 0
+    if s.is_empty() { fail err }
+    if s.contains(":") {
+        for part in s.split(":") {
+            let n = unsigned_arg("--after", part, "u32")?
+            total = total * 60 + n
+            if total > 4294967295 { fail err }
+        }
+    } else {
+        let i: u64 = 0
+        while i < s.len() {
+            let start = i
+            while i < s.len() && is_digit_b(s.byte(i)) { i += 1 }
+            if i == start { fail err }
+            let n = unsigned_arg("--after", s[start..i].clone(), "u32")?
+            let unit: u64 = if i == s.len() || s.byte(i) == 's' { 1 }
+                else if s.byte(i) == 'm' { 60 } else if s.byte(i) == 'h' { 3600 } else { fail err }
+            total += n * unit
+            if total > 4294967295 { fail err }
+            i += 1
+        }
+    }
+    total
+}
+
+priv fn cue_id(action: str, args: std.json.Value) -> str {
+    let name = action.clone()
+    for key in ["scene", "source", "item"] {
+        if field(args, key).as_str() is .Some(subject) {
+            name = if action == "scene.switch" { "switch-$subject" } else { "$action-$subject" }
+            break
+        }
+    }
+    let id = ""
+    for ch in name.chars() {
+        if id.len() == 64 { break }
+        let b: u32 = ch
+        if b < 128 && is_alnum_b(b.to_u8()) {
+            let lower = lower_b(b.to_u8())
+            if lower < 128 { std.text.push_byte(mut id, lower) }
+        } else { id.push("-") }
+    }
+    id
+}
+
+priv fn cue_args(mut ctx: Ctx, mut p: Params)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { CommandError }
+{
+    if !arg_has(p, "by") { arg_put(mut p, "by", js("cli")) }
+    if arg_strval(p, "by").len() > 80 { fail invalid_arg("--by: label must be at most 80 bytes") }
+    let cues = if arg_has(p, "file") {
+        for key in ["id", "after", "at", "when_countdown_ends", "switch", "canvas", "do", "args", "label", "only_if_scene"] {
+            arg_conflict(p, "file", key)?
+        }
+        let raw = arg_take(mut p, "file").as_str() ?? ""
+        let doc = input_json(mut ctx, "--file", raw, false)?
+        let list = if doc.is_array() { doc.clone() } else { field(doc, "cues") }
+        if !list.is_array() { fail invalid_arg("--file: expected an array of cues or an object with a cues array") }
+        list
+    } else {
+        let when = Params {}
+        for key in ["after", "at", "when_countdown_ends"] {
+            if arg_has(p, key) { arg_put(mut when, key, arg_take(mut p, key)) }
+        }
+        if when.fields.len() != 1 { fail invalid_arg("choose --after, --at or --when-countdown-ends") }
+        if arg_has(when, "after") {
+            let duration = arg_take(mut when, "after").as_str() ?? ""
+            arg_put(mut when, "after_seconds", ju(cue_seconds(duration)?))
+        }
+        arg_rename(mut when, "when_countdown_ends", "countdown_ends")
+        if arg_has(p, "switch") == arg_has(p, "do") { fail invalid_arg("choose --switch SCENE or --do ACTION") }
+        arg_conflict(p, "switch", "args")?
+        arg_conflict(p, "do", "canvas")?
+        let action = if arg_has(p, "switch") { "scene.switch" } else { arg_take(mut p, "do").as_str() ?? "" }
+        let args = if arg_has(p, "switch") {
+            let a = Params {}
+            arg_put(mut a, "scene", arg_take(mut p, "switch"))
+            let canvas = arg_take(mut p, "canvas").as_str() ?? "main"
+            if canvas != "main" { arg_put(mut a, "canvas", js(canvas)) }
+            object(a.fields.view_of())
+        } else if arg_has(p, "args") { arg_take(mut p, "args") } else { object([]) }
+        let cue = Params {}
+        for key in ["id", "label", "only_if_scene"] {
+            if arg_has(p, key) { arg_put(mut cue, key, arg_take(mut p, key)) }
+        }
+        if !arg_has(cue, "id") { arg_put(mut cue, "id", js(cue_id(action, args))) }
+        arg_put(mut cue, "when", object(when.fields.view_of()))
+        arg_put(mut cue, "do", object([("action", js(action)), ("args", args)]))
+        array([object(cue.fields.view_of())])
+    }
+    arg_put(mut p, "cues", cues)
+}
+
+test "cue duration and inferred identifiers" {
+    assert (try cue_seconds("1h30m")) is .Ok(5400)
+    assert (try cue_seconds("5:00")) is .Ok(300)
+    assert (try cue_seconds("4294967295h")).is_err()
+    assert (try cue_seconds("5min")).is_err()
+    assert cue_id("scene.switch", object([("scene", js("Live 2"))])) == "switch-live-2"
+}

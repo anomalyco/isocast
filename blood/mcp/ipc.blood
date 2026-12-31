@@ -34,7 +34,7 @@ priv fn rpc_err(code: i64, msg: str, not_running: bool) -> RpcReply {
 }
 
 priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return false,
     }
     st.kind is .Dir
@@ -56,23 +56,7 @@ priv fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
         }
         return std.path.join_in(.Windows, std.path.join_in(.Windows, local, "Isocast"), "isocastd.sock")
     }
-    if std.os.linux() {
-        if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
-            if rt.starts_with("/") && is_dir_path(rt) {
-                return std.path.join(std.path.join(rt, "isocast"), "isocastd.sock")
-            }
-        }
-        let legacy = std.path.join(home, ".isocast")
-        if is_dir_path(legacy) {
-            return std.path.join(legacy, "isocastd.sock")
-        }
-        if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
-            if dh.starts_with("/") {
-                return std.path.join(std.path.join(dh, "isocast"), "isocastd.sock")
-            }
-        }
-        return std.path.join(home, ".local/share/isocast/isocastd.sock")
-    }
+    if std.os.linux() { return linux_socket(home) }
     std.path.join(home, ".isocast/isocastd.sock")
 }
 
@@ -326,4 +310,41 @@ priv fn daemon_call(
     }
     c.rx.clear()
     RpcReply { ok: true, not_running: false, code: 0, error_msg: "", result_json: move out }
+}
+
+/// Match the protocol: existing runtime dir, legacy data, then XDG data.
+priv fn linux_socket(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+        if rt.starts_with("/") && is_dir_path(rt) {
+            return std.path.join(std.path.join(rt, "isocast"), "isocastd.sock")
+        }
+    }
+    let legacy = std.path.join(home, ".isocast")
+    if is_dir_path(legacy) {
+        return std.path.join(legacy, "isocastd.sock")
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
+        if dh.starts_with("/") {
+            return std.path.join(std.path.join(dh, "isocast"), "isocastd.sock")
+        }
+    }
+    std.path.join(home, ".local/share/isocast/isocastd.sock")
+}
+
+test "Linux socket resolution skips empty, relative, missing and non-directory runtime paths" {
+    let env = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/rt"), ("XDG_DATA_HOME", "/data")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert linux_socket("/home") == "/data/isocast/isocastd.sock"
+        std.sys.Fs.make_dir_all("/home/.isocast")?
+        assert linux_socket("/home") == "/home/.isocast/isocastd.sock"
+        std.sys.Fs.make_dir_all("/rt")?
+        assert linux_socket("/home") == "/rt/isocast/isocastd.sock"
+    }
+    for value in ["", "relative", "/file"] {
+        let vars = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", value.clone()), ("XDG_DATA_HOME", "relative")])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } {
+            std.sys.Fs.write("/file", [1u8])?
+            assert linux_socket("/home") == "/home/.local/share/isocast/isocastd.sock"
+        }
+    }
 }
