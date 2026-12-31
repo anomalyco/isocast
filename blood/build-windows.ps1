@@ -435,7 +435,6 @@ try {
         switch ($track) {
             'chat-hud' { Note-Skip 'chat-hud' 'macOS-only'; continue }
             'projector' { Note-Skip 'projector' 'macOS-only'; continue }
-            'ctl' { Note-Skip 'ctl' 'Unix-only (POSIX signal/execve and Unix socket IPC)'; continue }
             'log-relay' { Note-Skip 'log-relay' 'Unix-only (POSIX signal/fcntl/poll; Rust hook is cfg(unix))'; continue }
             'deck' { Note-Skip 'deck' 'Unix-only (getppid/Unix socket; process plugins unsupported on Windows)'; continue }
 
@@ -604,6 +603,36 @@ try {
                     Install-Artifact -Src (Join-Path $stage 'isocast-audio-qa.exe') -DstDir $OutDir
                 }
                 $ran.Add('flac')
+            }
+
+            'ctl' {
+                Write-Host '==> [ctl]'
+                $dir = Join-Path $BloodDir 'ctl'
+                $db = Join-Path $dbRoot 'ctl'
+                $opt = if ($env:BLOOD_OPT) { $env:BLOOD_OPT } else { 'z' }
+                $lto = if ($env:BLOOD_LTO) { $env:BLOOD_LTO } else { 'full' }
+                $dst = if ($OutDir) { $OutDir } else { Join-Path $dir 'out' }
+                $built = Join-Path (Join-Path $scratch 'ctl') 'isocast-ctl.exe'
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $built) | Out-Null
+                Push-Location -LiteralPath $dir
+                try {
+                    Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'ctl load'
+                    if ($Check) {
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'ctl check'
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, 'lint', '--dead', '--entry', 'isocast_ctl.main') -Label 'ctl lint'
+                    }
+                    if ($Test) {
+                        Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'ctl test'
+                    }
+                    Invoke-Native -Exe $bloodExe -Arguments @(
+                        '--db', $db, 'build', '--release', '--opt', $opt, '--lto', $lto,
+                        'isocast_ctl.main', '-o', $built
+                    ) -Label 'isocast-ctl.exe build'
+                } finally {
+                    Pop-Location
+                }
+                Install-Artifact -Src $built -DstDir $dst
+                $ran.Add('ctl')
             }
 
             'mcp' {
