@@ -216,7 +216,9 @@ int32_t blood_srtc_exchange(uint64_t h, uint8_t stage, uint16_t cipher,
         if (!s->sender || s->connected || n || (cipher && cipher != s->len / 8)) goto done;
         s->requested = true;
     } else {
-        if (cipher != (s->connected ? 0 : s->len / 8)) goto done;
+        // Table 2: zero means no size advertised. The KM header, length,
+        // wrap integrity and full echo must still match the configured key.
+        if (cipher && (s->connected || cipher != s->len / 8)) goto done;
         if (stage == 1) {
             if (s->sender || !install(s, peer, n)) goto done;
         } else if (stage == 2) {

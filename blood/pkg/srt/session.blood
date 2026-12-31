@@ -26,7 +26,7 @@ pub struct Stats {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Exchange { Request, Respond, Confirm }
+pub enum Exchange { Advertise, Request, Respond, Confirm }
 pub struct Keys { pub cipher: u16 = 0, pub material: Vec<u8> = Vec.new<u8>() }
 /// Providers own the keys and enforce policy in both directions. Retries
 /// reuse the original sealed payload; they never run seal a second time.
@@ -150,7 +150,11 @@ pub fn Session.new(config: Config, now: u64) -> Session fails { Error } {
 priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fails { Error } {
     let listen = s.cfg.mode == .Listener
     let first = listen && s.phase == .Induction && h.phase == INDUCTION
-    if p.destination != (if first { 0u32 } else { s.cfg.socket }) { fail .Destination }
+    // §4.3.1.2 names the listener's socket, but callers can also address
+    // CONCLUSION (including retries) to the listening port, socket zero.
+    // Both paths still have to match the caller ID and the issued cookie.
+    let unbound = listen && h.phase == CONCLUSION && p.destination == 0
+    if !unbound && p.destination != (if first { 0u32 } else { s.cfg.socket }) { fail .Destination }
     if h.phase >= 1000 && h.phase < 3000 {
         if s.phase == .Connected { fail .State }
         s.phase = .Closed
@@ -159,21 +163,31 @@ priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fail
     if h.socket == 0 || h.window == 0 || h.mtu < s.cfg.payload.to_u32() + 44 { fail .Handshake }
     if first {
         if h.version != 4 || h.cookie != 0 { fail .Handshake }
+        let offer = Crypto.exchange(.Advertise, 0, [])?
         s.remote = h.socket
         s.challenge = s.cfg.cookie
-        hello(mut s, INDUCTION, Keys {})?
+        hello(mut s, INDUCTION, move offer)?
         return
     }
     if h.version != 5 { fail .Handshake }
     if !listen && h.phase == INDUCTION && s.phase == .Induction {
         if h.cookie == 0 { fail .Cookie }
         let keys = Crypto.exchange(.Request, h.encryption, h.key_material)?
-        s.challenge = h.cookie; s.remote = h.socket
+        // Some listeners echo our ID in INDUCTION and allocate a socket
+        // only at CONCLUSION. Address their listening port until then.
+        s.challenge = h.cookie
+        let echoed = h.socket == s.cfg.socket && h.initial == s.cfg.initial
+        s.remote = if echoed { 0u32 } else { h.socket }
         hello(mut s, CONCLUSION, move keys)?
         s.phase = .Conclusion
         return
     }
-    if h.phase != CONCLUSION || h.socket != s.remote { fail .Handshake }
+    if h.phase != CONCLUSION { fail .Handshake }
+    if !listen && s.phase == .Conclusion && s.remote == 0 {
+        // The delayed allocation echoes our ISN and may echo the cookie.
+        if h.initial != s.cfg.initial { fail .Handshake }
+        if h.cookie != 0 && h.cookie != s.challenge { fail .Cookie }
+    } else if h.socket != s.remote { fail .Handshake }
     if listen && (s.challenge == 0 || h.cookie != s.challenge) { fail .Cookie }
     let .Some(hs) = h.negotiation else { fail .Handshake }
     // Live message mode needs TSBPD, KK awareness, drop, periodic NAK and REXMIT.
@@ -192,6 +206,7 @@ priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fail
     s.latency = std.num.max(s.latency, hs.sender_ms.to_u64() * 1000)
     s.peer_latency = std.num.max(s.peer_latency, hs.receiver_ms.to_u64() * 1000)
     if listen { hello(mut s, CONCLUSION, move keys)? }
+    else { s.remote = h.socket }
     s.sid = if listen { h.stream_id.clone() } else { s.cfg.stream_id.clone() }
     s.membership = h.group
     s.window = std.num.min(h.window.to_u64(), WINDOW)
@@ -504,6 +519,69 @@ pub fn Session.tick(mut s: Session, now: u64) fails { Error } {
     retransmit(mut s)?
     if now - s.wrote >= 1000000 { control(mut s, .Keepalive)? }
 }
+test "HSv5 listener allocates its socket at conclusion, after echoing the caller ID" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 17, initial: 123 }, 0)?
+        let _ = c.next_datagram()
+        let h = Handshake { socket: 17, initial: 123, cookie: 456 }
+        c.input(1, Packet { timestamp: 0, destination: 17, body: .Handshake(h) }.encode()?)?
+        let req = c.next_datagram() ?? fail Error.State
+        assert word(req, 12) == 0 && word(req, 40) == 17 && word(req, 44) == 456
+        let reply = Handshake { socket: 25, initial: 123, cookie: 456, phase: CONCLUSION,
+            negotiation: .Some(Negotiation { response: true, flags: 0xbf, receiver_ms: 120, sender_ms: 120 }) }
+        let wire = Packet { timestamp: 2, destination: 17, body: .Handshake(reply) }.encode()?
+        wire.put_u32_be(24, 124)
+        assert (try c.input(2, wire)) is .Err(.Handshake)
+        wire.put_u32_be(24, 123); wire.put_u32_be(44, 457)
+        assert (try c.input(2, wire)) is .Err(.Cookie)
+        wire.put_u32_be(44, 456)
+        c.input(3, wire)?
+        assert c.next_event() is .Some(.Connected)
+        wire.put_u32_be(40, 26)
+        assert (try c.input(4, wire)) is .Err(.Handshake)
+        c.send(5, [1u8])?
+        let data = c.next_datagram() ?? fail Error.State
+        assert word(data, 0) == 123 && word(data, 12) == 25
+    }
+}
+
+test "socket-zero conclusion and retry still require the caller and cookie" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 17, initial: 123, stream_id: "camera" }, 0)?
+        let l = Session.new(Config { mode: .Listener, socket: 25, initial: 9, cookie: 456 }, 0)?
+        l.input(1, c.next_datagram() ?? fail Error.State)?
+        c.input(2, l.next_datagram() ?? fail Error.State)?
+        let req = c.next_datagram() ?? fail Error.State
+        assert word(req, 12) == 25
+        req.put_u32_be(12, 26)
+        assert (try l.input(3, req)) is .Err(.Destination)
+        req.put_u32_be(12, 0); req.put_u32_be(40, 18)
+        assert (try l.input(3, req)) is .Err(.Handshake)
+        req.put_u32_be(40, 17); req.put_u32_be(44, 457)
+        assert (try l.input(3, req)) is .Err(.Cookie)
+        req.put_u32_be(44, 456)
+        l.input(4, req)?
+        let reply = l.next_datagram() ?? fail Error.State
+        l.input(5, req)?
+        assert (l.next_datagram() ?? fail Error.State) == reply && l.stream_id() == "camera"
+        assert l.next_event() is .Some(.Connected) && l.next_event().is_none()
+        let ka = Packet { timestamp: 6, destination: 0, body: .Keepalive }.encode()?
+        assert (try l.input(6, ka)) is .Err(.Destination)
+    }
+}
+
+test "HSv5 rejection can retain request flags without extension blocks" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 17, initial: 123 }, 0)?
+        let h = Handshake { phase: 1010, socket: 25, initial: 123, encryption: 4 }
+        let wire = Packet { timestamp: 2, destination: 17, body: .Handshake(h) }.encode()?
+        wire.put_u16_be(22, 8)
+        assert (try decode(wire)) is .Err(.Handshake)
+        wire.put_u16_be(22, 7)
+        assert (try c.input(3, wire)) is .Err(.Rejected(1010)) && c.state() == .Closed
+    }
+}
+
 test "HSv5, SID, latency and 1000 live packets under loss, reordering, duplicates and both wraps" {
     provide { Crypto.Plaintext } {
         let start = SEQ_MASK - 499

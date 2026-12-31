@@ -69,7 +69,10 @@ pub fn Session.renew(s: Session, move fresh: Vec<u8>) -> Vec<u8> needs { Sys } f
 
 pub layer Live(s: Session): srt.Crypto needs { Sys } {
     fn exchange(stage: srt.Exchange, cipher: u16, peer: [u8]) -> srt.Keys fails { srt.Error } {
-        let code: u8 = match stage { .Request => 0, .Respond => 1, .Confirm => 2 }
+        let code: u8 = match stage {
+            .Advertise => return srt.Keys { cipher: s.cipher },
+            .Request => 0, .Respond => 1, .Confirm => 2
+        }
         let material = Vec.filled(104, 0u8)
         let n = extent(Sys.exchange(s.handle, code, cipher, peer, mut material.view_of_mut()))?
         material.truncate(n)
@@ -213,6 +216,36 @@ priv fn request(mut c: srt.Session, mut l: srt.Session, a: Session, b: Session) 
     let reply = l.next_datagram() ?? fail srt.Error.State
     provide { Live(a) } { c.input(400, reply)? }
     c.next_datagram() ?? fail srt.Error.State
+}
+
+test "HSv5 can omit the cipher advertisement but must still provide the configured KM" {
+    provide { Sys } {
+        let a = Session.caller(Policy { key_bytes: 32 }, phrase(), seed_bytes(48))?
+        defer a.close()
+        let b = Session.listener(32, phrase())?
+        defer b.close()
+        let c = caller()?
+        let l = listener()?
+        let first = c.next_datagram() ?? fail srt.Error.State
+        provide { Live(b) } { l.input(100, first)? }
+        let offer = l.next_datagram() ?? fail srt.Error.State
+        assert std.bytes.load_u32_be(offer, 20) == 0x00044a17 && offer.len() == 64
+        offer.put_u16_be(20, 0)
+        provide { Live(a) } { c.input(200, offer)? }
+        let req = c.next_datagram() ?? fail srt.Error.State
+        req.put_u16_be(20, 0)
+        provide { Live(b) } {
+            assert (try srt.Crypto.exchange(.Respond, 0, [])) is .Err(.EncryptionUnsupported)
+            l.input(300, req)?
+        }
+        let rsp = l.next_datagram() ?? fail srt.Error.State
+        rsp.put_u16_be(20, 0)
+        provide { Live(a) } {
+            assert (try srt.Crypto.exchange(.Confirm, 0, [])) is .Err(.EncryptionUnsupported)
+            c.input(400, rsp)?
+        }
+        assert c.state() == .Connected && l.state() == .Connected
+    }
 }
 
 test "HSv5 rejects wrong passphrases, tampered KMREQ, downgrades and a forged KMRSP" {
