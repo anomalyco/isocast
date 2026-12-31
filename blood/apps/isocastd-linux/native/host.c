@@ -18,6 +18,48 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/file.h>
+
+// Retain this non-inheritable descriptor until process exit, even on a
+// failed startup. Never unlink the file: every contender locks the same inode.
+int32_t iso_lock(const char *src, size_t n) {
+    char path[PATH_MAX], pid[32];
+    if (!n || n >= sizeof path || memchr(src, 0, n)) return -1;
+    memcpy(path, src, n);
+    path[n] = 0;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+        close(fd);
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        int result = errno == EWOULDBLOCK ? 1 : -1;
+        close(fd);
+        return result;
+    }
+    int count = snprintf(pid, sizeof pid, "%ld\n", (long)getpid());
+    if (count <= 0 || count >= (int)sizeof pid || ftruncate(fd, 0) ||
+        write(fd, pid, (size_t)count) != count) {
+        close(fd);
+        return -1;
+    }
+    return 0;
+}
+
+uint64_t iso_stamp(char *out, size_t cap) {
+    static const char stamp[] =
+#if __has_include("build.inc")
+#include "build.inc"
+#else
+        "unknown::dev"
+#endif
+    ;
+    if (cap < sizeof stamp - 1) return 0;
+    memcpy(out, stamp, sizeof stamp - 1);
+    return sizeof stamp - 1;
+}
 
 #if __has_include("shaders.inc")
 #include "shaders.inc"
@@ -37,12 +79,6 @@ static bool path_copy(char *out, const char *src, size_t n) {
     memcpy(out, src, n);
     out[n] = 0;
     return true;
-}
-
-void iso_defaults(void) {
-    // The core's file store creates a 0700 directory and writes 0600 files.
-    // An explicit desktop Secret Service selection never falls back silently.
-    (void)setenv("ISOCAST_SECRET_STORE", "file", 0);
 }
 
 void iso_shader_cleanup(const char *src, size_t n) {

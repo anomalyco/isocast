@@ -4,7 +4,7 @@ priv struct Book {
     private_dirs: Vec<str> = [],
     dir: str, log: isocast.history.Journal, lib: isocast.library.Library, roots: isocast.library.Roots,
     collection: str = "default", durable: u64 = 0, offset: u64 = 0,
-    ready: bool = false, error: str = "", retry: u64 = 0,
+    partial: bool = false, ready: bool = false, error: str = "", retry: u64 = 0,
     settle: u64 = 0, pending: std.json.Value = .Null,
 }
 
@@ -64,7 +64,7 @@ priv fn private_dir(b: Book, path: str) -> bool needs { std.sys.Fs } {
         return b.private_dirs.contains(path) && (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
     }
     if !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.create_dir_mode(path, 0o700) ?? return false }
-    let info = std.sys.Fs.stat(path) ?? return false
+    let info = std.sys.Fs.lstat(path) ?? return false
     info.kind is .Dir && (info.mode & 0o077) == 0
 }
 
@@ -87,10 +87,7 @@ priv fn read_history(mut b: Book) -> bool needs { std.sys.Fs, mediaio.Storage } 
         if !journal.recover_index(line, data) { return false }
         offset = end+1
     }
-    if offset < bytes.len() {
-        let prefix = std.text.from_utf8_slice(bytes[0..offset]) ?? return false
-        atomic(path, prefix) ?? return false
-    }
+    b.partial = offset < bytes.len()
     b.log = journal
     b.durable = b.log.len()
     b.offset = offset
@@ -109,6 +106,19 @@ priv fn persist(mut b: Book) -> bool needs { std.sys.Fs, mediaio.Storage } {
         if !(std.sys.Fs.exists(path) ?? true) { atomic(path, row.setup_json) ?? return false }
         else if (std.sys.Fs.read_text(path) ?? return false) != row.setup_json { return false }
         let line = isocast.history.index_line(row)
+        if b.partial {
+            let path = "$root/versions.jsonl"
+            let original = std.sys.Fs.read(path) ?? return false
+            if original.len() < b.offset { return false }
+            let backup = "$path.partial-${std.enc.hex_32(std.crypto.sha256(original))}"
+            mediaio.Storage.write_atomic(backup, original, 0o600) ?? return false
+            let prefix = std.text.from_utf8_slice(original[0..b.offset]) ?? return false
+            atomic(path, "$prefix$line") ?? return false
+            b.partial = false
+            b.offset += line.len()
+            b.durable += 1
+            continue
+        }
         let fd = mediaio.Storage.open("$root/versions.jsonl", mediaio.OpenOptions { mode: .ReadWrite }) ?? return false
         defer { mediaio.Storage.close(move fd) ?? () }
         mediaio.Storage.write_at(mut fd, b.offset, line) ?? return false

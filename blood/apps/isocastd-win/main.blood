@@ -2,14 +2,11 @@ namespace isocastd_win
 
 priv fn platform() -> isocastd_core.Platform
     needs { Native, std.sys.Env, audiograph.wasapi.Sys, capture.dxgi.Sys, capture.wgc.Sys, capture.mf.Sys } {
-    let user = std.sys.Env.var("USERNAME") ?? "default"
-    let socket = std.sys.Env.var("ISOCAST_SOCKET") ?? "\\\\.\\pipe\\isocastd-$user"
     let meter = std.sys.Env.var("ISOCAST_METER_SHM") ?? "iso-m-${Native.pid()}"
     // ipc.winpipe accepts the logical /name and creates Local\name.
     if meter.starts_with("Local\\") { meter = std.text.from_utf8_slice(std.bytes.of_str(meter)[6..]) ?? "" }
-    let local = std.sys.Env.var("LOCALAPPDATA") ?? "."
     isocastd_core.Platform {
-        os: "windows", socket, service: "dev.isocast.stream", state_dir: "$local\\Isocast",
+        os: "windows", socket: "", service: "dev.isocast.unbundled.stream",
         meter: if meter.starts_with("/") { meter.clone() } else { "/$meter" },
         require_hw: false, shader: std.sys.Env.var("BLOOD_COMPOSITOR_CSO") ?? "",
         extra_env: ", ISOCAST_SECRET_STORE=file, BLOOD_COMPOSITOR_CSO, BLOOD_OPENH264_PATH",
@@ -18,18 +15,48 @@ priv fn platform() -> isocastd_core.Platform
     }
 }
 
+priv fn known_folder(profile: bool) -> str needs { Native } {
+    let buffer = [0u8; 4096]
+    let n = Native.known_folder(profile, mut buffer)
+    std.text.from_utf8_slice(buffer[0..n]) ?? ""
+}
+
 priv fn serve() -> u8
-    needs { Native, audiograph.wasapi.Sys, capture.dxgi.Sys, capture.wgc.Sys, capture.mf.Sys, isocastd_core.Worker, isocastd_core.Host,
+    needs { Native, std.os.Libc, audiograph.wasapi.Sys, capture.dxgi.Sys, capture.wgc.Sys, capture.mf.Sys, isocastd_core.Worker, isocastd_core.Host,
         isocastd_core.Surfaces, isocastd_core.Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor,
         reactor.Reactor, tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let p = platform()
+    let stamp = [0u8; 192]
+    let count = Native.stamp(mut stamp)
+    p.stamp = std.text.from_utf8_slice(stamp[0..count]) ?? return 1
     if std.sys.Env.arg(0).is_none() {
-        let setup = std.sys.Env.var("ISOCAST_SETUP") ?? "${p.state_dir}/setup.json"
-        let parent = std.path.parent_in(.Windows, setup) ?? return 1
+        let profile = std.sys.Env.var_non_empty("USERPROFILE") ?? known_folder(true)
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? known_folder(false)
+        let paths = isocastd_core.paths(p.os, profile, local) ?? {
+            std.sys.Stdio.eprintln("isocastd: expected local socket and setup paths")
+            return 1
+        }
+        if isocastd_core.direct_pipe(paths.socket) { p.socket = paths.socket.clone() }
+        else {
+            let sid = [0u8; 80]
+            let folded = [0u8; 32768]
+            let sizes = Native.pipe_fields(paths.socket, mut sid, mut folded)
+            if sizes == 0 { std.sys.Stdio.eprintln("isocastd: cannot resolve local socket or process SID"); return 1 }
+            p.socket = isocastd_core.pipe_name(sid[0..sizes >> 32], folded[0..sizes & 4294967295])
+        }
+        let lock = Native.lock(paths.lock)
+        if !isocastd_core.locked(lock, mut paths, Native.wall()) { return 1 }
+        p.executable = std.os.self_path() ?? ""
+        p.state_dir = paths.state.clone()
+        p.paths = paths
+        let dir = p.paths.dir
+        let parent = std.path.parent_in(.Windows, dir) ?? return 1
         std.sys.Fs.make_dir_all(parent) ?? return 1
-        let dir = std.path.with_extension_in(.Windows, setup, "") ?? return 1
-        if dir == setup { dir.push(".d") }
+        if !p.paths.backup.is_empty() {
+            std.sys.Fs.make_dir_all("${p.paths.root}/backups") ?? return 1
+            if (std.sys.Fs.exists(p.paths.backup) ?? true) || !Native.private_dir(p.paths.backup) { std.sys.Stdio.eprintln("isocastd: cannot protect backup directory"); return 1 }
+        }
         for path in [dir.clone(), "$dir/collections", "$dir/profiles", "$dir/history", "$dir/history/objects", "$dir/shows", "$dir/keys"] {
             if !Native.private_dir(path) {
                 std.sys.Stdio.eprintln("isocastd: expected owner-only setup directory $path")
@@ -43,7 +70,7 @@ priv fn serve() -> u8
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots } {
     let issuer = compositor.Engine.Issuer.next()
-    provide { Native, Live, Devices, std.tasks.PoolTasks,
+    provide { Native, std.os.Libc, Live, Devices, std.tasks.PoolTasks,
         ipc.winpipe.Sys, ipc.winpipe.Live, reactor.iocp.Sys, reactor.iocp.Live, mediaio.win.Sys, mediaio.win.Live,
         secrets.wincred.Sys, secrets.wincred.Live, typeset.dwrite.Sys, typeset.dwrite.Live,
         frame.dxgi.Sys, frame.dxgi.Live, compositor.d3d11.Sys, compositor.d3d11.LiveIssued(issuer), Gpu(issuer),

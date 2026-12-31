@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 : "${BLOOD:=blood}"
 if [ "$(uname -m)" = x86_64 ] && [ -z "${BLOOD_CPU+x}" ]; then export BLOOD_CPU=generic; fi
 tmp=$(mktemp -d "$out/.shaders.XXXXXXXX")
-trap 'rm -rf "$tmp"' 0
+stamp="$PWD/native/build.inc"
+trap 'rm -rf "$tmp"; rm -f "$stamp"' 0
 ../../pkg/compositor/vulkan/build-shaders.sh "$tmp"
 # Keep the last complete header for subsequent native tests. No xxd dependency.
 for stage in layer.vert layer.frag pack.comp; do
@@ -17,6 +18,15 @@ for stage in layer.vert layer.frag pack.comp; do
     echo '};'
 done > "$tmp/shaders.inc"
 mv -f "$tmp/shaders.inc" native/shaders.inc
+# Keep packaging metadata in the executable, independent of the caller's env.
+commit=${ISOCAST_BUILD_COMMIT:-unknown}
+number=${ISOCAST_BUILD_VERSION:-}
+case "$commit" in *[!A-Za-z0-9._+-]*) echo 'invalid ISOCAST_BUILD_COMMIT' >&2; exit 1 ;; esac
+case "$number" in *[!0-9]*) echo 'invalid ISOCAST_BUILD_VERSION' >&2; exit 1 ;; esac
+[ "${#commit}" -le 128 ] && [ "${#number}" -le 32 ] || { echo 'build identity too long' >&2; exit 1; }
+origin=dev
+if [ -n "${ISOCAST_RELEASE_BUILD:-}" ]; then origin=release; fi
+printf '"%s:%s:%s"\n' "$commit" "$number" "$origin" > native/build.inc
 bin="$out/isocastd-blood"
 cd ../..
 if [ ! -f package.lock ]; then cp apps/isocastd-linux/package.lock package.lock; fi
