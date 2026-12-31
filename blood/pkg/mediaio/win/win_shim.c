@@ -17,7 +17,7 @@
 #include <wchar.h>
 
 enum {
-    MISSING = -1, EXISTS = -2, DENIED = -3, FULL = -5, LARGE = -6,
+    MISSING = -1, EXISTS = -2, DENIED = -3, FORBIDDEN = -4, FULL = -5, LARGE = -6,
     PROTECTED = -7, LINK = -8, SPECIAL = -9, OFFLINE = -10, STALE = -11,
     BAD = -12, SLOTS = 512, PATH_ROOM = 32768
 };
@@ -163,17 +163,23 @@ static int open_disk(Slot *s, const WCHAR *path, int mode, int nofollow, int dir
     if (direct) flags |= FILE_FLAG_SEQUENTIAL_SCAN;
     DWORD create = mode == 0 ? CREATE_NEW : mode == 1 ? OPEN_ALWAYS : OPEN_EXISTING;
     s->writable = mode != 3;
+    /* Share by file identity across renames and hard links. An exclusive
+     * byte-range lock would also block readers of the live recording. */
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    if (!s->writable) share |= FILE_SHARE_WRITE;
     s->h = CreateFileW(path, GENERIC_READ | (s->writable ? GENERIC_WRITE : 0),
-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, create, flags, NULL);
+                       share, NULL, create, flags, NULL);
     if (s->h == INVALID_HANDLE_VALUE) return error(GetLastError());
+    int truncate_existing = mode == 1 && GetLastError() == ERROR_ALREADY_EXISTS;
     if (GetFileType(s->h) != FILE_TYPE_DISK) return SPECIAL;
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(s->h, &info)) return error(GetLastError());
     if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return LINK;
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return SPECIAL;
 
-    /* CREATE_ALWAYS would truncate before the handle was inspected. */
-    if (mode == 1) {
+    /* Inspect existing targets on the open handle before any mutation. */
+    if ((mode == 2 || truncate_existing) && info.nNumberOfLinks != 1) return FORBIDDEN;
+    if (truncate_existing) {
         FILE_END_OF_FILE_INFO end = {0};
         if (!SetFileInformationByHandle(s->h, FileEndOfFileInfo, &end, sizeof(end)))
             return error(GetLastError());
