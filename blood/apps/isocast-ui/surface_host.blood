@@ -120,8 +120,17 @@ pub fn measure_monitors(mut m: Model, holes: [ui.engine.SurfacePlacement], scale
     }
 }
 
-/// What each slot shows. Idempotent and cheap, so it runs after every turn.
-pub fn configure_surfaces(m: Model) needs { UiSurfaceHost } {
+/// The recording clock as the native layer has it.
+@derive(Copy, Eq) pub struct Clock { pub slot: u32, pub running: bool, pub day: bool, pub base_ms: u64, pub since_ms: u64 }
+
+/// The clock when it isn't what the native layer has already, which counts by itself and draws it again each time it's told.
+pub fn new_clock(m: Model, had: Option<Clock>) -> Option<Clock> {
+    let now = Clock { slot: SLOT_CLOCK, running: m.rec is .Recording, day: m.desk.daylight, base_ms: m.rec_ms, since_ms: m.rec_since_ms }
+    if had == .Some(now) { .None } else { .Some(now) }
+}
+
+/// What each slot shows. Idempotent and cheap, so it runs after every turn; `clock` is what the last one left.
+pub fn configure_surfaces(m: Model, mut clock: Option<Clock>) needs { UiSurfaceHost } {
     let demo = m.mode is .Demo
     let fed = [false, false, false]
     for f in wanted_feeds(m, here()) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
@@ -132,7 +141,9 @@ pub fn configure_surfaces(m: Model) needs { UiSurfaceHost } {
     if !fed[1] { UiSurfaceHost.video(SLOT_PREVIEW, if demo { PICTURE_RAMP } else { PICTURE_NONE }) }
     if !fed[2] { UiSurfaceHost.video(SLOT_VERTICAL, PICTURE_NONE) }
     for i in 0..m.channels.len() { UiSurfaceHost.meter(SLOT_METER + i.to_u32(), if demo { i.to_u32() } else { m.channels[i].meter_row }, m.channels[i].muted, m.desk.daylight) }
-    UiSurfaceHost.clock(SLOT_CLOCK, m.rec is .Recording, m.desk.daylight, m.rec_ms, m.rec_since_ms)
+    let .Some(c) = new_clock(m, clock) else { return }
+    UiSurfaceHost.clock(c.slot, c.running, c.day, c.base_ms, c.since_ms)
+    clock = .Some(c)
 }
 
 /// Moves the native layers onto the holes the chrome cut. The chrome clips them
@@ -163,7 +174,9 @@ test "live monitors ask for program, preview in Studio Mode and vertical while i
     assert isocast.proto.number(p, "fps", 0) == 60 && isocast.proto.number(p, "slots", 0) == 4
     m.studio = false
     m.covered = true
-    provide { UiSurfaceHost.Noop } { configure_surfaces(m) }
+    let clock: Option<Clock> = .None
+    provide { UiSurfaceHost.Noop } { configure_surfaces(m, mut clock) }
+    assert clock.is_some() && new_clock(m, clock).is_none()
     assert wanted_feeds(m, .MacOs).len() == 1
     // The vertical canvas streams only when the setup has one and its pane is on show.
     let _ = update(mut m, .Desk(.Show(.Vertical)))
@@ -183,4 +196,21 @@ test "live monitors ask for program, preview in Studio Mode and vertical while i
     assert wanted_feeds(m, .Windows)[0].max_h == 1080u32 && wanted_feeds(m, .Windows)[0].fps == 30u32
     m.hidden = true
     assert wanted_feeds(m, .MacOs).is_empty()
+}
+
+test "the clock is only told what it doesn't know: starting, pausing, the look, or a new window" {
+    let m = demo()
+    let clock: Option<Clock> = .None
+    let told = 0u64
+    provide { UiSurfaceHost.Noop } {
+        for _i in 0u64..50 { m.now_ms += 1000; if new_clock(m, clock).is_some() { told += 1 }; configure_surfaces(m, mut clock) }
+        assert told == 1
+        let _ = update(mut m, .Record)
+        while !(m.rec is .Recording) { m.now_ms += 1000; let _ = update(mut m, .Clock) }
+        for _i in 0u64..50 { m.now_ms += 1000; if new_clock(m, clock).is_some() { told += 1 }; configure_surfaces(m, mut clock) }
+        assert told == 2 && clock is .Some(c) && c.running && c.since_ms == m.rec_since_ms
+        for msg in [Msg.Pause, .Desk(.Daylight)] { let _ = update(mut m, msg.clone()); assert new_clock(m, clock).is_some(); configure_surfaces(m, mut clock); assert new_clock(m, clock).is_none() }
+        clock = .None
+        assert new_clock(m, clock).is_some()
+    }
 }

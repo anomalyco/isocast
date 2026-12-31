@@ -47,6 +47,11 @@ priv fn sound_only(kind: str) -> bool { sound_kind(kind) && !(kind is "media" | 
 
 priv fn rows_of(v: std.json.Value, key: str) -> Vec<std.json.Value> { isocast.proto.items(isocast.proto.get(v, key)) }
 
+/// Whether a camera is off: turned off here, or by the engine while nothing shows it.
+priv fn camera_off(m: Model, row: std.json.Value) -> bool {
+    isocast.proto.text(row, "kind", "") == "camera" && (!isocast.proto.flag(row, "enabled", true) || m.asleep.contains(isocast.proto.text(row, "id", "")))
+}
+
 /// Lists the sources of the scene being edited, the lowest first; all of them when nobody knows that scene.
 pub fn list_sources(mut m: Model) {
     m.ed.scene = m.edited()
@@ -59,13 +64,14 @@ pub fn list_sources(mut m: Model) {
             let .Some(i) = rows.find_index { r => isocast.proto.text(r, "id", "") == id } else { continue }
             let kind = isocast.proto.text(rows[i], "kind", "source")
             if id.is_empty() || sound_only(kind) || (out.any { s => s.id == id }) { continue }
-            out.push(Source { id: id.clone(), name: isocast.proto.text(rows[i], "name", title_case(id)), kind: title_case(kind), visible: isocast.proto.flag(it, "visible", true),
+            let naps = kind == "camera" && isocast.proto.flag(rows[i], "shutdown_when_hidden", false)
+            out.push(Source { id: id.clone(), name: isocast.proto.text(rows[i], "name", title_case(id)), kind: title_case(kind), visible: isocast.proto.flag(it, "visible", true), off: camera_off(m, rows[i]), naps,
                 locked: isocast.proto.flag(it, "locked", false), opacity: (isocast.proto.get(isocast.proto.get(it, "style"), "opacity").as_f64() ?? 1.0).to_f32() })
         }
     } else {
         for r in rows {
             let (id, kind) = (isocast.proto.text(r, "id", ""), isocast.proto.text(r, "kind", "source"))
-            if !id.is_empty() && !sound_only(kind) { out.push(Source { id: id.clone(), name: isocast.proto.text(r, "name", title_case(id)), kind: title_case(kind) }) }
+            if !id.is_empty() && !sound_only(kind) { out.push(Source { id: id.clone(), name: isocast.proto.text(r, "name", title_case(id)), kind: title_case(kind), off: camera_off(m, r) }) }
         }
     }
     m.sources = out
@@ -402,6 +408,63 @@ priv fn snap(mut m: Model, mut out: Vec<Cmd>, to: str) {
 
 priv fn filters_of(m: Model, id: str) -> Vec<std.json.Value> { rows_of(look_up(m.raw, "sources@$id"), "audio_filters") }
 
+/// The engine's own sound filters, by what the setup calls them.
+priv const OWN_FILTERS: [(str, str); 8] = [("Gain", "gain"), ("Noise gate", "noise_gate"), ("Expander", "expander"), ("Upward compressor", "upward_compressor"),
+    ("Compressor", "compressor"), ("Limiter", "limiter"), ("Equalizer", "equalizer"), ("Invert polarity", "invert_polarity")]
+
+/// One number of a filter: its field, its name here and unit, what it starts at and how far it goes.
+pub struct Knob { pub field: str, pub label: str, pub unit: str, pub start: f64, pub low: f64, pub high: f64 }
+
+priv fn knob(field: str, label: str, unit: str, start: f64, low: f64, high: f64) -> Knob { Knob { field: field.clone(), label: label.clone(), unit: unit.clone(), start, low, high } }
+
+/// The numbers a filter of the engine's own has, within what the engine takes.
+pub fn knobs(kind: str) -> Vec<Knob> {
+    match kind {
+        "gain" => [knob("gain_db", "Gain", "dB", 0.0, -30.0, 30.0)]
+        "noise_gate" => [knob("open_threshold_db", "Opens at", "dB", -26.0, -96.0, 0.0), knob("close_threshold_db", "Closes at", "dB", -32.0, -96.0, 0.0),
+            knob("attack_ms", "Attack", "ms", 25.0, 1.0, 10000.0), knob("hold_ms", "Hold", "ms", 200.0, 0.0, 10000.0), knob("release_ms", "Release", "ms", 150.0, 1.0, 10000.0)]
+        "compressor" => [knob("ratio", "Ratio", "to 1", 10.0, 1.0, 32.0), knob("threshold_db", "Threshold", "dB", -18.0, -60.0, 0.0), knob("attack_ms", "Attack", "ms", 6.0, 1.0, 500.0),
+            knob("release_ms", "Release", "ms", 60.0, 1.0, 1000.0), knob("output_gain_db", "Output", "dB", 0.0, -32.0, 32.0)]
+        "expander" | "upward_compressor" => [knob("ratio", "Ratio", "to 1", 2.0, 1.0, 20.0), knob("threshold_db", "Threshold", "dB", if kind == "expander" { -40.0 } else { -20.0 }, -60.0, 0.0),
+            knob("attack_ms", "Attack", "ms", 10.0, 1.0, 100.0), knob("release_ms", "Release", "ms", 50.0, 1.0, 1000.0), knob("output_gain_db", "Output", "dB", 0.0, -32.0, 32.0)]
+        "limiter" => [knob("threshold_db", "Threshold", "dB", -6.0, -60.0, 0.0), knob("release_ms", "Release", "ms", 60.0, 1.0, 1000.0)]
+        "equalizer" => [knob("low_db", "Low", "dB", 0.0, -20.0, 20.0), knob("mid_db", "Mid", "dB", 0.0, -20.0, 20.0), knob("high_db", "High", "dB", 0.0, -20.0, 20.0)]
+        _ => []
+    }
+}
+
+/// A number as short as it can be written.
+priv fn brief(n: f64) -> std.json.Value { if n == n.round() { whole(n) } else { jn(n) } }
+
+/// What's typed for a knob, brought within its limits; nothing at all goes back to where it starts.
+priv fn Knob.settle(k: Knob, value: std.json.Value) -> std.json.Value {
+    let n = value.as_f64() ?? k.start
+    brief(if n.is_finite() { std.num.clamp(n, k.low, k.high) } else { k.start })
+}
+
+/// A new filter of the engine's own, called something no other on the source is.
+priv fn new_filter(rows: Vec<std.json.Value>, kind: str) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("kind", js(kind))]
+    if (rows.any { f => filter_key(f) == kind }) {
+        let base = kind.replace("_", "-")
+        let n = 2u64
+        while (rows.any { f => filter_key(f) == "$base-$n" }) { n += 1 }
+        out.push(("id", js("$base-$n")))
+    }
+    for k in knobs(kind) { out.push((k.field.clone(), brief(k.start))) }
+    if hears_two_ways(kind) { out.push(("detection", js("rms"))) }
+    jo(out)
+}
+
+/// Whether a filter can go by the average level or the peaks, and whether by another source's sound.
+priv fn hears_two_ways(kind: str) -> bool { kind is "expander" | "upward_compressor" }
+priv fn takes_side(kind: str) -> bool { kind is "compressor" | "vst3" }
+
+priv fn filter_name(f: std.json.Value) -> str {
+    let kind = isocast.proto.text(f, "kind", "")
+    if kind == "vst3" { isocast.proto.text(f, "plugin_name", "Plugin") } else { name_in(OWN_FILTERS, kind, title_case(kind)) }
+}
+
 /// What a filter is called by the calls about it.
 priv fn filter_key(f: std.json.Value) -> str { isocast.proto.text(f, "id", isocast.proto.text(f, "kind", "")) }
 
@@ -444,7 +507,11 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
         }
         "fxadd" => {
             let rows = filters_of(m, rest)
-            if value == js("gain") { rows.push(jo([("kind", js("gain")), ("gain_db", jn(0u64))])) } else {
+            let new = plain(value)
+            if (OWN_FILTERS.any { f => f.1 == new }) {
+                rows.push(new_filter(rows, new))
+                if tunes(new) { m.ed.plugin = "$rest/${rows.len() - 1}" }
+            } else {
                 let id = "vst3"
                 let n = 2u64
                 while (rows.any { f => filter_key(f) == id }) { id = "vst3-$n"; n += 1 }
@@ -458,7 +525,15 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
             let i = std.num.parse_u64(parts[1]) ?? return
             let rows = filters_of(m, parts[0])
             if i >= rows.len() { return }
-            if parts[2] == "remove" { let _ = rows.remove(i) ?? return; m.ed.plugin = "" } else { rows[i] = merge(rows[i], jo([(parts[2].clone(), if value.is_null() { jn(0u64) } else { value.clone() })])) }
+            if parts[2] == "remove" { let _ = rows.remove(i) ?? return; m.ed.plugin = "" } else {
+                let set = if (knobs(isocast.proto.text(rows[i], "kind", "")).find { k => k.field == parts[2] }) is .Some(k) { k.settle(value) } else { value.clone() }
+                rows[i] = merge(rows[i], jo([(parts[2].clone(), set)]))
+                // A gate can't close above where it opens, so the one that wasn't touched goes along.
+                let (open, close) = (isocast.proto.get(rows[i], "open_threshold_db").as_f64() ?? -26.0, isocast.proto.get(rows[i], "close_threshold_db").as_f64() ?? -32.0)
+                if isocast.proto.text(rows[i], "kind", "") == "noise_gate" && close > open {
+                    rows[i] = merge(rows[i], jo([if parts[2] == "open_threshold_db" { ("close_threshold_db", brief(open)) } else { ("open_threshold_db", brief(close)) }]))
+                }
+            }
             edit_show(mut m, mut out, "sources@${parts[0]}/audio_filters", ja(rows))
         }
         // The two that can be empty: a filter that goes by its own sound, and every input.
@@ -470,6 +545,22 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
             if i >= rows.len() { return }
             rows[i] = merge(rows[i], jo([("sidechain_source", value.clone())]))
             edit_show(mut m, mut out, "sources@${parts[0]}/audio_filters", ja(rows))
+        }
+        "tween" => {
+            if parts.len() < 2 { return }
+            let item = "scenes@${m.edited()}/items@${parts[0]}"
+            let (key, old) = tween_keys(parts[1] == "show")
+            let now = look_up(m.raw, "$item/$key")
+            if parts.len() > 2 {
+                if now.is_object() { edit_show(mut m, mut out, "$item/$key/duration_ms", whole(std.num.clamp(value.as_f64() ?? 300.0, 0.0, 10000.0))) }
+                return
+            }
+            let next = if value.is_object() && isocast.proto.get(now, "duration_ms").is_null() { merge(value, jo([("duration_ms", jn(300u64))])) } else { value.clone() }
+            // A fade has no direction to keep.
+            if next.is_object() && isocast.proto.get(next, "direction").is_null() && !isocast.proto.get(now, "direction").is_null() { next = compose(next, jo([("direction", .Null)]), "") }
+            let p: Vec<(str, std.json.Value)> = [(key, next)]
+            if !look_up(m.raw, "$item/$old").is_null() { p.push((old, .Null)) }
+            edit_show(mut m, mut out, item, jo(p))
         }
         "export" => {
             let what = plain(value).split("/")
@@ -484,6 +575,22 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
 
 priv fn kind_label(m: Model, id: str) -> str { isocast.proto.text(look_up(m.raw, "sources@$id"), "name", title_case(id)) }
 
+/// How an item comes and goes: its key in the setup, and the older one the engine won't have beside it.
+priv fn tween_keys(showing: bool) -> (str, str) { if showing { ("show_transition", "enter") } else { ("hide_transition", "exit") } }
+
+/// The ways an item can come or go. None of them is on when it has one set some other way.
+priv fn tween_choices(it: std.json.Value, showing: bool) -> Vec<Choice> {
+    let (key, old) = tween_keys(showing)
+    let now = isocast.proto.get(it, key)
+    let kind = isocast.proto.text(now, "kind", "")
+    let at = isocast.proto.text(now, "direction", "left")
+    let ways: [(str, str); 4] = if showing { [("Slide from left", "left"), ("Slide from right", "right"), ("Slide from above", "up"), ("Slide from below", "down")] }
+        else { [("Slide to left", "left"), ("Slide to right", "right"), ("Slide up", "up"), ("Slide down", "down")] }
+    let out: Vec<Choice> = [Choice { label: "None", value: .Null, on: now.is_null() && isocast.proto.get(it, old).is_null() }, Choice { label: "Fade", value: jo([("kind", js("fade"))]), on: kind == "fade" }]
+    for (label, way) in ways { out.push(Choice { label: label.clone(), value: jo([("kind", js("slide")), ("direction", js(way))]), on: kind == "slide" && at == way }) }
+    out
+}
+
 pub fn editor_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
     let out: Vec<Choice> = []
     match kind {
@@ -493,7 +600,7 @@ pub fn editor_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
             if m.scenes.len() > 1 { out.push(Choice { label: "Delete", value: js("delete"), grave: true }) }
         }
         "fxadd" => {
-            out.push(Choice { label: "Gain", value: js("gain") })
+            for (label, id) in OWN_FILTERS { out.push(Choice { label: label.clone(), value: js(id) }) }
             for x in rows_of(m.told("vst3_list"), "plugins") { out.push(Choice { label: isocast.proto.text(x, "name", ""), value: isocast.proto.get(x, "class_id") }) }
         }
         "fxside" => {
@@ -507,6 +614,10 @@ pub fn editor_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
                 let id = isocast.proto.text(s, "id", "")
                 if id != parts[0] && sound_kind(isocast.proto.text(s, "kind", "")) { out.push(Choice { label: kind_label(m, id), value: js(id), on: id == now }) }
             }
+        }
+        "tween" => {
+            let parts = rest.split("/")
+            if parts.len() == 2 { return tween_choices(look_up(m.raw, "scenes@${m.edited()}/items@${parts[0]}"), parts[1] == "show") }
         }
         "channels" => {
             let row = look_up(m.raw, "sources@$rest")
@@ -556,6 +667,11 @@ pub fn editor_update(mut m: Model, mut out: Vec<Cmd>, move msg: EdMsg) {
         .Browse => out.push(.Choose { to: "add:text", folder: false })
         .Open(id) => {
             commit_typing(mut m, mut out)
+            if m.sheet is .Settings {
+                if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+                leave_settings(mut m)
+                m.ed.open = ""
+            }
             m.ed.plugin = ""
             m.ed.ask = ""
             m.ed.failed = ""
@@ -598,7 +714,7 @@ priv fn ask_plugin(mut m: Model, mut out: Vec<Cmd>, method: str, more: std.json.
     if parts.len() < 2 { return }
     let rows = filters_of(m, parts[0])
     let i = std.num.parse_u64(parts[1]) ?? return
-    if i < rows.len() { call(mut m, mut out, method, merge(jo([("source", js(parts[0])), ("filter", js(filter_key(rows[i])))]), more)) }
+    if i < rows.len() && isocast.proto.text(rows[i], "kind", "") == "vst3" { call(mut m, mut out, method, merge(jo([("source", js(parts[0])), ("filter", js(filter_key(rows[i])))]), more)) }
 }
 
 pub fn versions(mut m: Model, mut out: Vec<Cmd>) { wonder(mut m, mut out, "history_list", jo([("limit", jn(if m.sheet is .History { 50u64 } else { 2u64 }))])) }
@@ -742,6 +858,8 @@ pub fn Model.side(m: Model) -> f32 { if !m.ed.open.is_empty() && look_up(m.raw, 
 priv const SIDE_LABEL: f32 = 76.0
 priv const SIDE_CONTROL: f32 = 212.0
 priv const SIDE_ROW: f32 = 36.0
+/// A list in the inspector with room beside it for a number.
+priv const SIDE_PICK: f32 = 130.0
 
 priv fn side_row(mut v: ui.View<Msg>, p: Pal, key: str, label: str, body: |mut ui.View<Msg>| -> ()) { form_row(mut v, p, key, label, SIDE_LABEL, SIDE_ROW, body) }
 
@@ -773,7 +891,12 @@ priv fn inspector(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
                     side_row(mut v, p, "name", "Name") { mut v => entry(m, mut v, p, "field", title_case(id), isocast.proto.text(row, "name", title_case(id)), .Fill, "edit:sources@$id/name") }
                     source_rows(m, mut v, p, id, row, kind)
                     if look_up(m.raw, "scenes@${m.edited()}/items@$id").is_object() { place_rows(m, mut v, p, id) }
-                    if !sound_only(kind) { side_name(mut v, p, "files", "Recording"); side_row(mut v, p, "iso", "Own file") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "iso", false) || isocast.proto.strings(look_up(m.raw, "recording/iso/sources")).contains(id), "iso:$id") } }
+                    if !sound_only(kind) { side_name(mut v, p, "files", "Recording"); side_row(mut v, p, "iso", "Own file") { mut v =>
+                        let own = isocast.proto.flag(row, "iso", false) || isocast.proto.strings(look_up(m.raw, "recording/iso/sources")).contains(id)
+                        toggle_to(mut v, p, "on", own, "iso:$id")
+                        // The engine won't start a recording that asks for one.
+                        if own && kind == "camera" && !isocast.proto.flag(row, "enabled", true) { say(mut v, "off", "Can't record while it's off", small(), p.amber_ink) }
+                    } }
                     if sound_kind(kind) { sound_rows(m, mut v, p, id, row) }
                 }
             }
@@ -787,7 +910,14 @@ priv fn source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.jso
     let (_, needs) = group_of(kind)
     if !needs.is_empty() && !permission(m, needs).1.is_empty() { side_row(mut v, p, "need", "Permission") { mut v => fill_text(mut v, "t", permission(m, needs).0, body(), p.amber_ink); permission_tools(m, mut v, p, needs) } }
     match kind {
-        "camera" => side_row(mut v, p, "device", "Camera") { mut v => pop(mut v, p, "pick", device_name(m, "cameras", isocast.proto.text(row, "device", ""), "Default"), SIDE_CONTROL, "edit:$at/device") }
+        "camera" => {
+            side_row(mut v, p, "device", "Camera") { mut v => pop(mut v, p, "pick", device_name(m, "cameras", isocast.proto.text(row, "device", ""), "Default"), SIDE_CONTROL, "edit:$at/device") }
+            side_row(mut v, p, "enabled", "Camera on") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "enabled", true), "edit:$at/enabled") }
+            side_row(mut v, p, "naps", "") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "shutdown_when_hidden", false), "edit:$at/shutdown_when_hidden")
+                say(mut v, "t", "Turn off when not shown", body(), p.dim)
+            }
+        }
         "mic" | "microphone" | "audio_input" => side_row(mut v, p, "device", "Input") { mut v => pop(mut v, p, "pick", device_name(m, "microphones", isocast.proto.text(row, "device", ""), "System default"), SIDE_CONTROL, "edit:$at/device") }
         "display" => {
             let key = if isocast.proto.text(row, "device", "").is_empty() { "display" } else { "device" }
@@ -853,15 +983,19 @@ priv fn place_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
         pair(m, mut v, p, "h", whole(h), "h", "rect:$id/height")
     }
     side_row(mut v, p, "snap", "Move to") { mut v => for (to, sign, label) in SNAPS { symbol(mut v, p, to, sign, p.dim, .Ed(.Snap(to.clone()))); v.describe_label(label) } }
-    side_row(mut v, p, "fit", "Fit") { mut v =>
-        let now = isocast.proto.text(it, "fit", "contain")
-        let label = now.clone()
-        for (name, way) in FITS { if way == now { label = name.clone() } }
-        pop(mut v, p, "pick", label, 140.0, "edit:$item/fit")
-    }
+    side_row(mut v, p, "fit", "Fit") { mut v => let now = isocast.proto.text(it, "fit", "stretch"); pop(mut v, p, "pick", name_in(FITS, now, now), SIDE_PICK, "edit:$item/fit") }
     for (key, label, one, two) in [("crop", "Crop", "left", "right"), ("crop-more", "", "top", "bottom")] {
         side_row(mut v, p, key, label) { mut v =>
             for side in [one.clone(), two.clone()] { pair(m, mut v, p, side, whole(isocast.proto.get(isocast.proto.get(it, "crop"), side).as_f64() ?? 0.0), side, "crop:$id/$side") }
+        }
+    }
+    let turn = look_up(it, "style/transform")
+    side_row(mut v, p, "rotate", "Rotation") { mut v => number(m, mut v, p, "n", jn(isocast.proto.get(turn, "rotate").as_f64() ?? 0.0), 52.0, "degrees", "edit:$item/style/transform/rotate") }
+    side_row(mut v, p, "flip", "Flip") { mut v =>
+        for (label, field) in [("Horizontal", "flip_horizontal"), ("Vertical", "flip_vertical")] {
+            let on = isocast.proto.flag(turn, field, false)
+            chip(mut v, p, field, label, on, put_msg("edit:$item/style/transform/$field", jn(!on)))
+            v.describe_switch(on)
         }
     }
     side_row(mut v, p, "opacity", "Opacity") { mut v =>
@@ -871,8 +1005,16 @@ priv fn place_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
         v.on_drag { e => .Some(Msg.Opacity { id: owner.clone(), value: drag_t(e, 6.0), commit: e.kind is .End || e.kind is .Cancel }) }
         aside(mut v, "value", "${(now * 100.0).round().to_i64()}%", 34.0, body(), p.dim)
     }
+    side_row(mut v, p, "blend", "Blending") { mut v => let now = isocast.proto.text(it, "blend", "normal"); pop(mut v, p, "pick", name_in(BLENDS, now, now), SIDE_PICK, "edit:$item/blend") }
     let round = round_step(m)
     side_row(mut v, p, "corners", "Corners") { mut v => number(m, mut v, p, "n", whole(look_up(it, "style/$round").as_f64() ?? 0.0), 52.0, "px round", "edit:$item/style/$round") }
+    for (way, label) in [("show", "Appears"), ("hide", "Leaves")] {
+        side_row(mut v, p, way, label) { mut v =>
+            let now = isocast.proto.get(it, tween_keys(way == "show").0)
+            pop(mut v, p, "pick", if (tween_choices(it, way == "show").find { c => c.on }) is .Some(c) { c.label.clone() } else { "Custom" }, SIDE_PICK, "tween:$id/$way")
+            if now.is_object() { number(m, mut v, p, "ms", jn(isocast.proto.number(now, "duration_ms", 300)), 48.0, "ms", "tween:$id/$way/ms") }
+        }
+    }
 }
 
 /// What this engine calls how round an item's corners are.
@@ -908,7 +1050,8 @@ priv fn sound_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json
     let rows = filters_of(m, id)
     for i in 0..rows.len() {
         let f = rows[i]
-        let plugin = isocast.proto.text(f, "kind", "") == "vst3"
+        let kind = isocast.proto.text(f, "kind", "")
+        let plugin = kind == "vst3"
         let open = m.ed.plugin == "$id/$i"
         let on = isocast.proto.flag(f, "enabled", true)
         v.row_at("filter", i, ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
@@ -916,11 +1059,14 @@ priv fn sound_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json
                 one_line(mut v, "name", isocast.proto.text(f, "plugin_name", "Plugin"), 296.0 - 22.0 - 118.0 - 34.0 - 4.0 * GAP, body(), if on { p.ink } else { p.dim })
                 button(mut v, p, "open", "Window", .Quiet, .Hug, FIELD_H, m.ready(), call_msg("vst3_open_editor", jo([("source", js(id)), ("filter", js(filter_key(f)))])))
                 button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/$i")))
-            } else {
-                let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
-                v.text_box("name", title_case(isocast.proto.text(f, "kind", "")), .Fixed { pt: SIDE_LABEL }, .Hug, st)
-                if isocast.proto.text(f, "kind", "") == "gain" { number(m, mut v, p, "n", jn(isocast.proto.get(f, "gain_db").as_f64() ?? 0.0), 60.0, "dB", "fx:$id/$i/gain_db") }
+            } else if kind == "gain" {
+                let st = v.style(ui.Style { font: body(), color: .Some(if on { p.ink } else { p.dim }) })
+                v.text_box("name", filter_name(f), .Fixed { pt: SIDE_LABEL }, .Hug, st)
+                number(m, mut v, p, "n", jn(isocast.proto.get(f, "gain_db").as_f64() ?? 0.0), 60.0, "dB", "fx:$id/$i/gain_db")
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            } else {
+                one_line(mut v, "name", filter_name(f), 296.0 - 22.0 - (if tunes(kind) { 44.0 } else { 0.0 }) - 34.0 - 3.0 * GAP, body(), if on { p.ink } else { p.dim })
+                if tunes(kind) { button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/$i"))) }
             }
             toggle_to(mut v, p, "on", on, "fx:$id/$i/enabled")
             symbol(mut v, p, "remove", .Trash, p.dim, put_msg("fx:$id/$i/remove", .Null))
@@ -930,13 +1076,24 @@ priv fn sound_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json
             v.col_at("dials", i, ui.Box {}) { mut v =>
                 // What a ducker or a gate goes by, instead of the sound it's on.
                 let by = isocast.proto.text(f, "sidechain_source", "")
-                side_row(mut v, p, "by", "Listens to") { mut v => pop(mut v, p, "pick", if by.is_empty() { "This sound" } else { kind_label(m, by) }, 160.0, "fxside:$id/$i") }
-                plugin_dials(m, mut v, p)
+                if takes_side(kind) { side_row(mut v, p, "by", "Listens to") { mut v => pop(mut v, p, "pick", if by.is_empty() { "This sound" } else { kind_label(m, by) }, 160.0, "fxside:$id/$i") } }
+                if plugin { plugin_dials(m, mut v, p); return }
+                for k in knobs(kind) {
+                    // A compressor that ducks for another sound adds no gain of its own.
+                    if k.field == "output_gain_db" && kind == "compressor" && !by.is_empty() { continue }
+                    side_row(mut v, p, k.field, k.label) { mut v => number(m, mut v, p, "n", jn(isocast.proto.get(f, k.field).as_f64() ?? k.start), 60.0, k.unit, "fx:$id/$i/${k.field}") }
+                }
+                if hears_two_ways(kind) {
+                    side_row(mut v, p, "detection", "Goes by") { mut v => segments(mut v, p, "pick", .Fixed { pt: 140.0 }, [("RMS", js("rms")), ("Peak", js("peak"))], js(isocast.proto.text(f, "detection", "rms")), "fx:$id/$i/detection") }
+                }
             }
         }
     }
     v.row("add", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center }) { mut v => pop(mut v, p, "pick", "Add a filter", 116.0, "fxadd:$id") }
 }
+
+/// Whether a filter has more to set than fits on its own row.
+priv fn tunes(kind: str) -> bool { kind == "vst3" || kind != "gain" && !knobs(kind).is_empty() }
 
 priv fn plugin_dials(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let told = m.told("vst3_params")
@@ -1129,7 +1286,7 @@ test "a source's sound and its filters change the show, and a plugin's dials ask
     let _ = update(mut m, .Form(.Put { to: "edit:sources@mic/audio/mono", value: jn(true) }))
     let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("gain") }))
     assert filters_of(m, "mic").len() == 3 && sound_show(m, was)
-    let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("5653546e7356336e") }))
+    let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("5653546e7356336e6465657373657200") }))
     let all = filters_of(m, "mic")
     assert all.len() == 4 && filter_key(all[3]) == "vst3-2" && isocast.proto.text(all[3], "plugin_name", "") == "De-esser" && sound_show(m, was)
     let _ = update(mut m, .Form(.Put { to: "fx:mic/0/remove", value: .Null }))
@@ -1190,4 +1347,121 @@ test "a filter turns off and goes by another sound, a microphone takes one input
     let _ = update(mut m, .Form(.Number { to: "edit:scenes@live/items@camera/style/corner_radius", text: "24" }))
     let _ = update(mut m, .Form(.Commit))
     assert plain(look_up(m.raw, "scenes@live/items@camera/style/corner_radius")) == "24" && sound_show(m, was)
+}
+
+test "every filter of the engine's own adds with what the engine starts it at, and its numbers keep to their limits" {
+    let offered = [c.label.clone() for c in choices(demo(), "fxadd:mic")]
+    assert offered == ["Gain", "Noise gate", "Expander", "Upward compressor", "Compressor", "Limiter", "Equalizer", "Invert polarity", "Voice Strip", "De-esser"]
+    for (_, kind) in OWN_FILTERS {
+        let m = demo()
+        let was = m.raw.clone()
+        for _i in 0u64..3 { let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js(kind) })) }
+        let rows = filters_of(m, "mic")
+        let ids = [filter_key(f) for f in rows]
+        assert rows.len() == 5 && sound_show(m, was) && ids[4].starts_with(kind.replace("_", "-")) && ids[4] != ids[3]
+        assert (m.ed.plugin == "mic/4") == tunes(kind)
+        for k in knobs(kind) {
+            assert isocast.proto.get(rows[4], k.field).as_f64() == .Some(k.start)
+            for (typed, kept) in [(k.low, k.low), (k.high, k.high), (k.low - 1.0, k.low), (k.high + 5.0, k.high)] {
+                let _ = update(mut m, .Form(.Number { to: "fx:mic/4/${k.field}", text: "$typed" }))
+                let _ = update(mut m, .Form(.Commit))
+                assert isocast.proto.get(filters_of(m, "mic")[4], k.field).as_f64() == .Some(kept) && m.ed.failed.is_empty() && sound_show(m, was)
+            }
+            let _ = update(mut m, .Form(.Number { to: "fx:mic/4/${k.field}", text: "" }))
+            let _ = update(mut m, .Form(.Commit))
+            assert isocast.proto.get(filters_of(m, "mic")[4], k.field).as_f64() == .Some(k.start) || kind == "noise_gate"
+        }
+    }
+    assert knobs("gain")[0].settle(jn(45u64)) == jn(30i64) && knobs("gain")[0].settle(jn(-45i64)) == jn(-30i64) && knobs("gain")[0].settle(jn(-3.5f64)) == jn(-3.5f64)
+}
+
+test "a gate never closes above where it opens, a filter goes by level or peaks, and a compressor ducks for another sound" {
+    let m = demo()
+    let was = m.raw.clone()
+    let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("noise_gate") }))
+    let _ = update(mut m, .Form(.Put { to: "fx:mic/2/open_threshold_db", value: jn(-50i64) }))
+    assert plain(isocast.proto.get(filters_of(m, "mic")[2], "close_threshold_db")) == "-50" && sound_show(m, was)
+    let _ = update(mut m, .Form(.Put { to: "fx:mic/2/close_threshold_db", value: jn(-20i64) }))
+    assert plain(isocast.proto.get(filters_of(m, "mic")[2], "open_threshold_db")) == "-20" && sound_show(m, was)
+    let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("expander") }))
+    let _ = update(mut m, .Form(.Put { to: "fx:mic/3/detection", value: js("peak") }))
+    assert isocast.proto.text(filters_of(m, "mic")[3], "detection", "") == "peak" && sound_show(m, was)
+    let _ = update(mut m, .Form(.Put { to: "fxadd:bed", value: js("compressor") }))
+    let _ = update(mut m, .Ed(.Open("bed")))
+    let _ = update(mut m, .Ed(.Plugin("bed/0")))
+    let sides = [c.label.clone() for c in choices(m, "fxside:bed/0")]
+    assert sides[0] == "This sound" && sides.contains("Microphone") && !sides.contains("Music bed") && !sides.contains("FaceTime HD Camera") && !sides.contains("Logo")
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        settle(mut w, m, mut sh)
+        let dials = at(["app", "side", "box", "in", "col", "rows"]).child("dials").index(0)
+        assert w.rect_of(dials.child("by")).is_some() && w.rect_of(dials.child("ratio")).is_some() && w.rect_of(dials.child("output_gain_db")).is_some()
+        let _ = update(mut m, .Form(.Put { to: "fxside:bed/0", value: js("mic") }))
+        redraw(mut w, m, mut sh)
+        assert isocast.proto.text(filters_of(m, "bed")[0], "sidechain_source", "") == "mic" && sound_show(m, was)
+        assert w.rect_of(dials.child("output_gain_db")).is_none() && findings(w) == 0
+    }
+    // None of these is a plugin, so nothing asks a plugin about them.
+    let l = live_model()
+    l.caps = ["vst3_params"]
+    let _ = update(mut l, .Form(.Put { to: "fxadd:mic", value: js("limiter") }))
+    assert !call_of(update(mut l, .Ed(.Plugin("mic/2"))), "vst3_params") && call_of(update(mut l, .Ed(.Plugin("mic/1"))), "vst3_params")
+}
+
+test "a picture is stretched until it's told otherwise, and turns, flips, blends, comes and goes" {
+    let m = demo()
+    let was = m.raw.clone()
+    let item = "scenes@live/items@camera"
+    assert (choices(m, "edit:$item/fit").find { c => c.on }) is .Some(c) && c.label == "Stretch" && (choices(m, "edit:$item/blend").find { c => c.on }) is .Some(b) && b.label == "Normal"
+    assert [plain(c.value) for c in choices(m, "edit:$item/blend")] == ["normal", "additive", "subtract", "screen", "multiply", "lighten", "darken"]
+    for (path, value) in [("fit", js("cover")), ("blend", js("screen")), ("style/transform/flip_horizontal", jn(true)), ("style/transform/rotate", jn(-7.5f64))] {
+        let _ = update(mut m, .Form(.Put { to: "edit:$item/$path", value: value.clone() }))
+        assert look_up(m.raw, "$item/$path") == value && sound_show(m, was)
+    }
+    // A crop is whole points, and never less than none.
+    for (typed, kept) in [("12.4", 12u64), ("-9", 0u64)] {
+        let _ = update(mut m, .Form(.Number { to: "crop:camera/right", text: typed.clone() }))
+        let _ = update(mut m, .Form(.Commit))
+        assert look_up(m.raw, "$item/crop/right") == jn(kept)
+    }
+    // The older way in goes when this one is set, because the engine won't have both.
+    let _ = edit_now(mut m, mut [], nest("$item/enter", jo([("kind", js("fade"))])), "")
+    assert !(choices(m, "tween:camera/show").any { c => c.on })
+    let ways = choices(m, "tween:camera/show")
+    assert ways[2].label == "Slide from left" && choices(m, "tween:camera/hide")[2].label == "Slide to left"
+    let _ = update(mut m, .Form(.Put { to: "tween:camera/show", value: ways[5].value.clone() }))
+    assert look_up(m.raw, "$item/show_transition").encode() == "{\"kind\":\"slide\",\"direction\":\"down\",\"duration_ms\":300}" && look_up(m.raw, "$item/enter").is_null() && sound_show(m, was)
+    for (typed, kept) in [("750", 750u64), ("99999", 10000u64), ("-1", 0u64)] {
+        let _ = update(mut m, .Form(.Number { to: "tween:camera/show/ms", text: typed.clone() }))
+        let _ = update(mut m, .Form(.Commit))
+        assert look_up(m.raw, "$item/show_transition/duration_ms") == jn(kept)
+    }
+    let _ = update(mut m, .Form(.Number { to: "tween:camera/show/ms", text: "450" }))
+    let _ = update(mut m, .Form(.Commit))
+    let _ = update(mut m, .Form(.Put { to: "tween:camera/show", value: ways[1].value.clone() }))
+    assert look_up(m.raw, "$item/show_transition").encode() == "{\"duration_ms\":450,\"kind\":\"fade\"}"
+    let _ = update(mut m, .Form(.Put { to: "tween:camera/show", value: .Null }))
+    assert look_up(m.raw, "$item/show_transition").is_null() && choices(m, "tween:camera/show")[0].on && sound_show(m, was)
+}
+
+priv fn camera_said(state: str, why: str) -> std.json.Value { jo([("engine", jo([("sources", ja([jo([("source", js("camera")), ("state", js(state)), ("error", js(why))])]))]))]) }
+
+test "a camera that's off says so in the list, whether it was turned off or nothing shows it" {
+    let m = live_model()
+    let was = m.raw.clone()
+    let i = m.find_source("camera") ?? 0
+    assert !m.sources[i].off && !m.sources[i].naps
+    let _ = update(mut m, .Form(.Put { to: "edit:sources@camera/enabled", value: jn(false) }))
+    assert m.sources[i].off && sound_show(m, was)
+    let _ = update(mut m, .Form(.Put { to: "edit:sources@camera/enabled", value: jn(true) }))
+    let _ = update(mut m, .Form(.Put { to: "edit:sources@camera/shutdown_when_hidden", value: jn(true) }))
+    assert !m.sources[i].off && m.sources[i].naps && sound_show(m, was)
+    apply_status(mut m, camera_said("off", "off while not shown"))
+    assert m.sources[i].off && m.asleep == ["camera"]
+    // The setup already knows about one that's been turned off, and is ahead of the engine there.
+    apply_status(mut m, camera_said("off", "turned off"))
+    assert !m.sources[i].off
+    apply_status(mut m, camera_said("live", ""))
+    assert !m.sources[i].off && m.asleep.is_empty()
 }
