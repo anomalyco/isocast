@@ -42,7 +42,8 @@ static bool local_drive(const WCHAR *path) {
 
 static ClipFile *open_file(const WCHAR *path, const WCHAR *name, const WCHAR *mime) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_RANDOM_ACCESS, NULL);
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_RANDOM_ACCESS |
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     BY_HANDLE_FILE_INFORMATION info;
     WCHAR absolute[4096], final[4100];
@@ -55,8 +56,12 @@ static ClipFile *open_file(const WCHAR *path, const WCHAR *name, const WCHAR *mi
     if (!n || n >= ARRAYSIZE(final)) goto fail;
     const WCHAR *disk = !wcsncmp(final, L"\\\\?\\", 4) ? final + 4 : final;
     n = GetFullPathNameW(path, ARRAYSIZE(absolute), absolute, NULL);
-    if (!n || n >= ARRAYSIZE(absolute) || !local_drive(disk) ||
-        CompareStringOrdinal(absolute, -1, disk, -1, TRUE) != CSTR_EQUAL) goto fail;
+    if (!n || n >= ARRAYSIZE(absolute) || !local_drive(disk)) goto fail;
+    if (CompareStringOrdinal(absolute, -1, disk, -1, TRUE) != CSTR_EQUAL) {
+        n = GetLongPathNameW(absolute, absolute, ARRAYSIZE(absolute));
+        if (!n || n >= ARRAYSIZE(absolute) ||
+            CompareStringOrdinal(absolute, -1, disk, -1, TRUE) != CSTR_EQUAL) goto fail;
+    }
     ClipFile *file = malloc(sizeof(*file));
     if (!file) goto fail;
     int64_t size = ((int64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;

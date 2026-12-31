@@ -11,7 +11,7 @@
 
 extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t token_bits);
 
-enum { SESSIONS = 16, SLOTS = 1024, INPUTS = 64, TIMESCALE = 141120000, BANK = 0x5654 };
+enum { SESSIONS = 32, SLOTS = 1024, INPUTS = 64, TIMESCALE = 141120000, BANK = 0x5654 };
 enum { INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5 };
 enum { FREE, RESERVED, READY, LEASED };
 enum { KEY, INTER, DISPOSABLE, CONFIG };

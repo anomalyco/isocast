@@ -134,6 +134,14 @@ priv fn capacity_class(load: f64) -> str {
     if load > 1.0 { "cannot_keep_up" } else if load > 0.8 { "no_margin" } else { "fits" }
 }
 
+priv fn engine_budget(measured_pixels: f64, topology: std.json.Value) -> (u64, f64, bool) {
+    let engines = isocast.proto.number(topology, "encode_engines", 1)
+    let topo_pixels = isocast.proto.number(topology, "engine_pixels_per_second", 0)
+    if measured_pixels > 0.0 { return (engines, measured_pixels, false) }
+    if topo_pixels > 0 { return (engines, topo_pixels.to_f64(), true) }
+    (engines, 1920.0*1080.0*60.0, false)
+}
+
 priv fn measured_outputs(setup: isocast.proto.Setup, stream: bool) -> Vec<std.json.Value> {
     let ctl = isocast.control.Controller.new(setup)
     if stream { ctl.setup.stream.enabled = true }
@@ -173,10 +181,10 @@ priv fn capacity(s: Server, setup: isocast.proto.Setup, p: std.json.Value) -> st
     // Calibration already measures aggregate throughput. Only scale the fallback.
     let topology = if !measured && s.cfg.os == "macos" { os_call("encoder_topology", .Null) ?? .Null } else { std.json.Value.Null }
     let chip = isocast.proto.text(topology, "chip", isocast.proto.text(s.ctl.snapshot.machine_info, "chip", "unknown"))
-    let engines = isocast.proto.number(topology, "encode_engines", 1)
-    let per_engine = if measured { s.calibration.pixels } else { 1920.0*1080.0*60.0 }
+    let (engines, per_engine, from_topo) = engine_budget(if measured { s.calibration.pixels } else { 0.0 }, topology)
     let rate = per_engine*engines.to_f64()
     let basis = if measured { "Local short encoder diagnostic; aggregate throughput, not a sustained per-chip fit" }
+        else if from_topo { "Assumed $engines encode engine(s) at ${(per_engine/1.0e6).round().to_u64()} Mpx/s each; run machine_calibrate for a local diagnostic" }
         else if engines > 1 { "Assumed $engines encode engines at one 1080p60 output each; run machine_calibrate for a local diagnostic" }
         else { "Assumed single 1080p60 encoder budget; run machine_calibrate for a local diagnostic" }
     let load = total/rate
@@ -313,4 +321,19 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
     let applied = if isocast.proto.flag(p, "apply", false) { isocast.control.apply_document(mut s.ctl, mut out, caller, setup.raw, false)? } else { std.json.Value.Null }
     isocast.proto.object([("applied", applied), ("goal", isocast.proto.string(goal)), ("differences", isocast.proto.value(diff)), ("setup", isocast.proto.setup_result(setup)),
         ("tuning", tuning), ("notes", isocast.proto.value(notes)), ("summary", isocast.proto.string(summary))])
+}
+
+test "uncalibrated capacity uses per-engine pixel budget from topology when present" {
+    let px = 1920.0*1080.0*60.0
+    let topo = isocast.proto.parse_json(r#"{"chip":"Apple M4 Pro","encode_engines":1,"engine_pixels_per_second":500000000}"#)?
+    let (e1, p1, ok1) = engine_budget(0.0, topo)
+    assert e1 == 1 && p1 == 500000000.0 && ok1
+    assert capacity_class(px*2.0/(p1*e1.to_f64())) == "fits"
+    assert capacity_class(px*4.0/(p1*e1.to_f64())) == "no_margin"
+    assert capacity_class(px*5.0/(p1*e1.to_f64())) == "cannot_keep_up"
+    let (e0, p0, ok0) = engine_budget(0.0, .Null)
+    assert e0 == 1 && p0 == px && !ok0
+    assert capacity_class(px*2.0/(p0*e0.to_f64())) == "cannot_keep_up"
+    let (em, pm, okm) = engine_budget(900000000.0, .Null)
+    assert em == 1 && pm == 900000000.0 && !okm
 }

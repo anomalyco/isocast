@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SESSIONS = 16, DEPTH = 64, PACKETS = SESSIONS * DEPTH * 2,
+enum { SESSIONS = 32, DEPTH = 64, PACKETS = SESSIONS * DEPTH * 2,
        MAX_HEADER = 65536, MAX_SAMPLE = 64 * 1024 * 1024 };
 enum { INVALID = -1, STALE = -2, FULL = -3, FAULT = -4, DISABLED = -5,
        OLD_EPOCH = -6, OVERFLOW = -7, NEED_CONFIG = -8 };

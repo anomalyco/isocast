@@ -94,7 +94,7 @@ priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup)
     emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
 }
 
-priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, apply: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, apply: bool, saved: bool) -> std.json.Value fails { isocast.proto.RpcError } {
     if apply { revision(c, params, true)? }
     let full = isocast.proto.get(params, "setup")
     let patch = isocast.proto.get(params, "patch")
@@ -107,7 +107,7 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     let channels = isocast.proto.get(isocast.proto.get(doc, "chat"), "channels")
     if channels.is_array() && channels.len() == 0 { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("chat", .Null)])) }
     let next = isocast.proto.from_setup(doc)?
-    let problems = isocast.proto.validate(next)
+    let problems = isocast.proto.validate_edit(if saved { next } else { c.setup }, next)
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     let changes = isocast.proto.diff(c.setup, next)
     if !apply { return isocast.proto.plan_result(next, c.revision, changes, problems) }
@@ -221,14 +221,52 @@ priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, m
 
 /// Run the normal revision, validation, permission and effect path for a
 /// document prepared from history, a hotkey edit or a library switch.
-pub fn apply_document(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn apply_doc(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool, saved: bool) -> std.json.Value fails { isocast.proto.RpcError } {
     let params = isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", doc.clone())])
     if preview {
         let copy = c.clone()
         let scratch = outcome()
-        return configure(mut copy, mut scratch, caller, params, true)?
+        return configure(mut copy, mut scratch, caller, params, true, saved)?
     }
-    configure(mut c, mut out, caller, params, true)?
+    configure(mut c, mut out, caller, params, true, saved)?
+}
+
+pub fn apply_document(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    apply_doc(mut c, mut out, caller, doc, preview, false)?
+}
+
+/// Apply an already-saved document (library switch or history restore) using
+/// itself as the filename-template baseline so legacy templates stay selectable
+/// while recording start still rejects them.
+pub fn apply_saved(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    apply_doc(mut c, mut out, caller, doc, preview, true)?
+}
+
+test "plan and apply allow unrelated edits to legacy names but start and new bad names fail" {
+    let c = example()?
+    let legacy = isocast.proto.parse_json(r#"{"recording":{"program":{"filename":"Ep. 5."}}}"#)?
+    c.setup = isocast.proto.from_setup(isocast.proto.setup_patch(c.setup.raw, legacy))?
+    let edit = isocast.proto.parse_json(r#"{"patch":{"name":"edited"}}"#)?
+    let plan = result(call(mut c, "plan", edit, 0))?
+    assert isocast.proto.get(plan, "problems").len() == 0
+    let _ = result(call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"name":"edited"}}"#)?, 0))?
+    assert c.setup.name == "edited"
+    let start = call(mut c, "start", .Null, 0)
+    assert start.reply is .Immediate(msg) && msg.contains("-32602") && msg.contains("recording.program.filename")
+    assert c.session.is_none()
+    for patch in [r#"{"recording":{"program":{"filename":"Ep. 6."}}}"#,
+        r#"{"recording":{"iso":{"filename":"Ep. 5."}}}"#,
+        r#"{"canvases":[{"id":"new","width":320,"height":180,"recording":{"filename":"Ep. 5."}}]}"#] {
+        let change = isocast.proto.parse_json("{\"revision\":1,\"patch\":$patch}")?
+        let out = call(mut c, "apply", change, 0)
+        assert out.reply is .Immediate(text) && text.contains("-32602") && text.contains(".filename")
+        assert c.revision == 1 && out.effects.is_empty()
+    }
+    let doc = isocast.proto.parse_json(c.setup.raw.encode().replace("\"Ep. 5.\"", "null"))?
+    let _ = result(call(mut c, "apply", isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", doc)]), 0))?
+    let rejected = call(mut c, "apply", isocast.proto.object([("revision", isocast.proto.value(2u64)), ("patch", legacy)]), 0)
+    assert rejected.reply is .Immediate(text) && text.contains("-32602") && text.contains("recording.program.filename")
+    let _ = begin(mut c)?
 }
 
 test "idle apply keeps program and Studio preview until selected or removed" {

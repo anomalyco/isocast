@@ -32,7 +32,7 @@ static Library load(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCA
 #endif
 
 enum { INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5, OLD_EPOCH = -6, FULL = -7 };
-enum { BANKS = 32, SLOTS = 64, SESSIONS = 16, PACKETS = 512, PACKET_BANK = 0x4f48,
+enum { BANKS = 32, SLOTS = 64, SESSIONS = 32, PACKETS = 512, PACKET_BANK = 0x4f48,
        MAX_BYTES = 64 * 1024 * 1024, MAX_DIM = 4096, MAX_KBPS = 100000 };
 
 typedef struct {

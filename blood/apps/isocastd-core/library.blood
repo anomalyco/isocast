@@ -52,6 +52,16 @@ priv fn save_collection(s: Server) needs { mediaio.Storage } fails { Fault } {
     atomic("$dir/profiles/$profile.json", assigned(part(s.ctl.setup.raw, true), "name", isocast.proto.string(named.name)).encode())?
 }
 
+// Keep a legacy collection editable: Cover fails closed at render time,
+// and existing templates are checked again before recording.
+priv fn saved_collection(doc: std.json.Value, context: str) -> isocast.proto.Setup fails { Fault } {
+    let setup = isocast.proto.from_setup(doc) ?? fail fault("$context: invalid setup")
+    for p in isocast.proto.validate_edit(setup, setup) {
+        if p.path != "cover.scene" { fail fault("$context: ${p.message}") }
+    }
+    setup
+}
+
 priv fn open_book(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Host } fails { Fault } {
     let dir = s.book.dir
     for path in [dir.clone(), "$dir/collections", "$dir/profiles"] {
@@ -72,9 +82,7 @@ priv fn open_book(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Host } fai
     if saved {
         let setup = initial(path)?
         let saved_doc = recording_folder(setup.raw, s.cfg)
-        setup = isocast.proto.from_setup(saved_doc) ?? fail fault("collection: invalid recording settings")
-        // Legacy Cover graphs render black until corrected. Keep the collection editable.
-        if (isocast.proto.validate(setup).any { p => p.path != "cover.scene" }) { fail fault("collection: invalid setup") }
+        setup = saved_collection(saved_doc, "collection")?
         s.ctl = isocast.control.Controller.new(setup)
     }
     load_clips(mut s, saved, path)?
@@ -193,7 +201,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         doc = isocast.proto.saved_setup(doc)
         check_sources(mut s, caller, doc, kind == .Profile || method == "library_rename")?
         let checked = target_caller(s, caller, doc)?
-        let _ = isocast.control.apply_document(mut s.ctl, mut out, checked, doc, false)?
+        let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, doc, false)?
     }
     if method == "library_delete" && kind == .Collection {
         let files = [f.clone() for f in s.page_files if f.collection != id]
@@ -252,6 +260,38 @@ test "library_get exports live unsaved current items and rejects missing inactiv
         let saved_prof = library(mut s, mut out, person, "library_get", get_prof)?
         assert isocast.proto.number(isocast.proto.get(isocast.proto.get(saved_prof, "profile"), "recording"), "keep_free_gb", 0) == 9
         assert isocast.proto.text(isocast.proto.get(saved_prof, "profile"), "name", "") == "MissingProf"
+    }
+}
+
+test "library_switch allows switching to, away from and back to a legacy filename profile while start refuses it" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"LiveDesk","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"custom","kind":"color","color":"#112233"}],"scenes":[{"id":"desk","items":[{"source":"custom"}]}],"recording":{"folder":"/takes","keep_free_gb":4,"program":{"filename":"clean","encoder":{"codec":"h264"}}}}"##)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let legacy_id = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "Legacy" })?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.write_text("/book/profiles/default.json", r#"{"name":"Default","recording":{"folder":"/takes","program":{"filename":"clean","encoder":{"codec":"h264"}}}}"#)?
+        std.sys.write_text("/book/profiles/$legacy_id.json", r#"{"name":"Legacy","recording":{"folder":"/takes","program":{"filename":"Ep. 5.","encoder":{"codec":"h264"}}}}"#)?
+        let to_legacy = isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(legacy_id))])
+        let to_default = isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string("default"))])
+        let _ = library(mut s, mut out, person, "library_switch", to_legacy.clone())?
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program"), "filename", "") == "Ep. 5."
+        let _ = library(mut s, mut out, person, "library_switch", to_default)?
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program"), "filename", "") == "clean"
+        // A direct edit to the legacy template is still rejected.
+        let bad = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.parse_json(r#"{"recording":{"program":{"filename":"Ep. 5."}}}"#)?)
+        assert (try isocast.control.apply_document(mut s.ctl, mut out, person, bad, false)).is_err()
+        // Switching back to the saved profile succeeds, and start still refuses it.
+        let _ = library(mut s, mut out, person, "library_switch", to_legacy)?
+        let started = isocast.control.handle_wire(mut s.ctl, person, 1, r#"{"jsonrpc":"2.0","id":1,"method":"start","params":{}}"#, 0, 1000)
+        assert s.ctl.session.is_none()
+        assert started.reply is .Immediate(raw) && raw.contains("-32602") && raw.contains("portable file name")
     }
 }
 
