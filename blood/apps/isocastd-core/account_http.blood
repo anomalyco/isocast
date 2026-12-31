@@ -1,0 +1,194 @@
+namespace isocastd_core
+
+// One bounded worker performs DNS, trust-store loading, TLS and HTTP. All
+// URLs come from the provider packages or a validated loopback test origin.
+// Redirects are never followed. Replies carry no server-provided error text.
+priv struct AccountJob {
+    serial: u64, url: str, request: Vec<u8>,
+}
+priv struct AccountReply {
+    serial: u64, status: u16 = 0, body: Vec<u8> = [],
+}
+priv struct AccountBus {
+    jobs: std.sync.Channel<AccountJob>, done: std.sync.Channel<AccountReply>,
+}
+priv fn account_bus() -> AccountBus {
+    AccountBus { jobs: std.sync.Channel.new<AccountJob>(2), done: std.sync.Channel.new<AccountReply>(4) }
+}
+priv fn free_accounts(move a: AccountBus) {
+    let AccountBus { jobs, done } = move a
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv fn account_worker(bus: AccountBus, wake: reactor.Waker)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        defer job.request.zeroize()
+        let answer = account_exchange(job) ?? AccountReply { serial: job.serial }
+        let _ = bus.done.try_send(answer)
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn account_exchange(job: AccountJob) -> AccountReply
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots } fails { Fault } {
+    let bad = fault("account: transport unavailable")
+    let url = std.url.parse_view(job.url) ?? fail bad
+    let host = url.host.to_owned()
+    let secure = url.scheme == "https"
+    if !secure && (url.scheme != "http" || host != "127.0.0.1" || url.port.is_none()) { fail bad }
+    let address = host.clone()
+    if secure {
+        let addresses = std.sys.Dns.resolve(host) ?? fail bad
+        if addresses.is_empty() { fail bad }
+        address = addresses[0].clone()
+    }
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 4 }) ?? fail bad
+    defer reactor.Reactor.close(move io)
+    let fd = reactor.Reactor.connect_tcp(mut io, address, url.port ?? 443, .{}) ?? fail bad
+    defer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let connections = Vec.new_linear<tlsx.Conn>()
+    defer { Vec.drain_with(move connections) { move c => tlsx.Tls.close(move c) } }
+    if secure {
+        let cfg = tlsx.ClientConfig { server_name: .Some(host.clone()), verify_host: .Some(host.clone()), min_version: .Tls12, max_version: .Tls13 }
+        defer tlsx.ClientConfig.wipe(move cfg)
+        let src = std.sys.TlsRoots.system_roots() ?? fail bad
+        if src is .Der { denied, .. } { for der in denied { cfg.denied_sha256.push(std.crypto.sha256(der.view_of())) } }
+        let store = tls.TrustStore.from_source(src) ?? fail bad
+        for ca in store.anchors() { cfg.anchors_der.push(ca.der.clone()) }
+        if cfg.anchors_der.is_empty() { fail bad }
+        let c = tlsx.Tls.open_client(cfg) ?? fail bad
+        connections.push_linear(move c)
+    }
+    let due = micros()+8000000
+    let output = ipc.Outbox.new(131072) ?? fail bad
+    let response: Vec<u8> = []
+    defer response.zeroize()
+    let ready = !secure
+    let connected = false
+    let eof = false
+    let sent = 0u64
+    let events = [reactor.Event.Timeout; 8]
+    let buf = Vec.zeroed_u8(16384)
+    defer buf.zeroize()
+    while micros() < due && !eof {
+        let count = reactor.Reactor.poll(mut io, 100, mut events) ?? fail bad
+        for e in events[0..count] {
+            if e is .Connected { .. } { connected = true }
+            if e is .Closed { .. } { eof = true }
+        }
+        if !connected { continue }
+        for _ in 0..8 {
+            let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
+            if status is .Eof { eof = true }
+            let .Bytes(n) = status else { break }
+            if secure { tlsx.Tls.feed_rx(mut connections[0], buf[0..n]) ?? fail bad }
+            else { response.push_bytes(buf[0..n]) }
+            if response.len() > 81920 { fail bad }
+        }
+        if !ready {
+            let step = tlsx.Tls.step(mut connections[0]) ?? fail bad
+            if step is .Closed { fail bad }
+            ready = step is .Ready
+        }
+        if secure && ready {
+            for _ in 0..8 {
+                let n = tlsx.Tls.read(mut connections[0], mut buf) ?? fail bad
+                if n == 0 { break }
+                response.push_bytes(buf[0..n])
+                if response.len() > 81920 { fail bad }
+            }
+        }
+        if !response.is_empty() && account_response(job.serial, response, eof) is .Some(reply) { return reply }
+        for _ in 0..32 {
+            if !flush_queue(mut io, fd, mut output)? { break }
+            if secure {
+                let n = tlsx.Tls.take_tx(mut connections[0], mut buf) ?? fail bad
+                if n > 0 { output.try_push(buf[0..n]) ?? fail bad; continue }
+            }
+            if !ready || sent == job.request.len() { break }
+            if secure {
+                let n = tlsx.Tls.write(mut connections[0], job.request[sent..]) ?? fail bad
+                if n == 0 { break }
+                sent += n
+            } else {
+                output.try_push(job.request) ?? fail bad
+                sent = job.request.len()
+            }
+        }
+        reactor.Reactor.set_interest(mut io, fd, if output.is_empty() { .Read } else { .ReadWrite }) ?? fail bad
+    }
+    fail bad
+}
+
+priv fn http_break(data: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i+1 < data.len() {
+        if data[i] == 13 && data[i+1] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn account_response(serial: u64, data: [u8], eof: bool) -> Option<AccountReply> {
+    let first = http_break(data, 0) ?? return .None
+    let status = std.text.from_utf8_slice(data[0..first]) ?? return .None
+    let parts = status.split(" ")
+    if parts.len() < 2 || !(parts[0] == "HTTP/1.1" || parts[0] == "HTTP/1.0") { return .None }
+    let code = std.num.parse_u64(parts[1]) ?? return .None
+    if code < 100 || code > 599 { return .None }
+    let at = first+2
+    let size: Option<u64> = .None
+    let chunked = false
+    loop {
+        let end = http_break(data, at) ?? return .None
+        if end > 16384 { return .None }
+        if end == at { at += 2; break }
+        let header = std.text.from_utf8_slice(data[at..end]) ?? return .None
+        let pair = header.split_once(":") ?? return .None
+        let key = std.text.ascii_lower_str(pair.before)
+        if key == "content-length" {
+            if size.is_some() { return .None }
+            size = .Some(std.num.parse_u64(pair.after.trim()) ?? return .None)
+        }
+        if key == "transfer-encoding" {
+            if std.text.ascii_lower_str(pair.after.trim()) != "chunked" { return .None }
+            chunked = true
+        }
+        at = end+2
+    }
+    let reply = AccountReply { serial, status: code.to_u16() }
+    if code == 204 || code < 200 || code >= 300 { return .Some(reply) }
+    if chunked {
+        if size.is_some() { return .None }
+        loop {
+            let end = http_break(data, at) ?? return .None
+            let digits = std.text.from_utf8_slice(data[at..end]) ?? return .None
+            let n = std.num.parse_u64_radix(digits, 16) ?? return .None
+            at = end+2
+            if n > 65536 || at+n+2 > data.len() || data[at+n] != 13 || data[at+n+1] != 10 { return .None }
+            if n == 0 { break }
+            reply.body.push_bytes(data[at..at+n])
+            at += n+2
+        }
+    } else {
+        if size.is_none() && !eof { return .None }
+        if (size ?? data.len()-at) != data.len()-at { return .None }
+        reply.body = data[at..].to_vec()
+    }
+    .Some(reply)
+}
+
+test "HTTP response waits for whole bodies and withholds provider errors" {
+    let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert account_response(1, "${headers}2\r\n42\r\n", false).is_none()
+    let .Some(chunked) = account_response(2, "${headers}2\r\n42\r\n1\r\n!\r\n0\r\n\r\n", false) else { assert false; return }
+    assert chunked.serial == 2 && chunked.status == 200 && std.bytes.eq(chunked.body, b"42!")
+    let fixed = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n"
+    assert account_response(3, "${fixed}\r\n{}", true).is_none()
+    assert account_response(4, "${fixed}Content-Length: 2\r\n\r\n{}", true).is_none()
+    assert account_response(5, "${fixed}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", true).is_none()
+    let .Some(denied) = account_response(6, "HTTP/1.1 401 Unauthorized\r\n\r\nuntrusted body", true) else { assert false; return }
+    assert denied.status == 401 && denied.body.is_empty()
+}

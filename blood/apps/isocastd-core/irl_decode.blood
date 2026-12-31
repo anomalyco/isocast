@@ -1,0 +1,195 @@
+namespace isocastd_core
+
+// SRT has one demux per reactor. WHIP publishers are assigned a distinct
+// decoder by source order; packets never cross publisher sessions. The host
+// queue owns its byte copy before returning from the reactor callback.
+priv struct IngressPicture {
+    id: str, stream: u32, gen: u32 = 0, last: Option<frame.SurfaceDesc> = .None,
+    epoch: u64 = 0, armed: bool = false,
+}
+
+priv fn irl_packet(au: mpegts.AccessUnit) needs { Host } {
+    let codec = match au.codec { .H264 => 1u32, .Hevc => 2u32, .Aac => 3u32, _ => return }
+    if au.discontinuity && codec != 3 { let _ = Host.decode(0, 0, 0, [], 0) }
+    let _ = Host.decode(codec, 0, au.pts_90k ?? -1, au.data, 0)
+}
+
+priv fn whip_stream(setup: isocast.proto.Setup, requested: str) -> u32 {
+    let slot = 0u32
+    for src in setup.sources {
+        if src.kind != "whip" { continue }
+        slot += 1
+        if requested.is_empty() || src.id == requested { return slot }
+    }
+    0
+}
+
+priv fn check_publisher(setup: isocast.proto.Setup, slots: Vec<Transport>, req: isocast.proto.Request)
+    fails { isocast.proto.RpcError } {
+    let requested = isocast.proto.text(req.params, "source", "")
+    let stream = whip_stream(setup, requested)
+    if stream == 0 && !requested.is_empty() { fail isocast.proto.invalid("whip: unknown source") }
+    if stream > 3 { fail wrong_state("whip: at most three source decoders") }
+    if stream == 0 { return }
+    for t in slots {
+        if t.viewer is .Some(v) && v.ingress is .Some(rx) && rx.assembly.stream == stream { fail wrong_state("whip: source already publishing") }
+    }
+}
+
+priv struct VideoAssembly {
+    stream: u32 = 0, packetizer: rtp.Depacketizer = rtp.Depacketizer.new(.H264),
+    ssrc: u32 = 0, stamp: u32 = 0, seq: u16 = 0, begun: bool = false, broken: bool = false,
+    data: Vec<u8> = [],
+}
+
+priv fn irl_rtp(mut a: VideoAssembly, p: rtp.Packet) needs { Host } {
+    if a.stream == 0 || a.stream > 3 { return }
+    if a.stamp != p.timestamp || !a.begun || a.ssrc != p.ssrc {
+        a.data.clear()
+        a.broken = false
+        a.stamp = p.timestamp
+        a.ssrc = p.ssrc
+    } else if p.seq != a.seq { a.broken = true }
+    a.seq = ((p.seq.to_u32()+1)%65536).to_u16()
+    a.begun = true
+    if a.broken { return }
+    let units = a.packetizer.push(p.ssrc, p.timestamp, p.seq, p.payload) ?? { a.broken = true; return }
+    for nal in units {
+        if a.data.len()+4+nal.len() > 4194304 { a.data.clear(); a.broken = true; return }
+        a.data.push_u32_be(1)
+        a.data.push_bytes(nal)
+    }
+    if p.marker && !a.data.is_empty() {
+        let _ = Host.decode(1, a.stream, a.stamp.to_i64(), a.data, 0)
+        a.data.clear()
+    }
+}
+
+priv fn close_ingress(mut rows: Vec<IngressPicture>) needs { Host, Surfaces } {
+    for v in rows {
+        if v.last is .Some(pic) { Surfaces.unbind(pic.token) ?? () }
+        let _ = Host.decode(5, v.stream, 0, [], 0)
+    }
+    rows.clear()
+}
+
+priv fn prepare_ingress(mut rows: Vec<IngressPicture>, setup: isocast.proto.Setup, cfg: Settings)
+    needs { Host, Surfaces } fails { Fault } {
+    let wanted: Vec<IngressPicture> = []
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if (kind != "srt" && kind != "whip") || !isocast.proto.flag(row, "enabled", true) { continue }
+        if cfg.os != "macos" { fail fault("sources.kind: SRT/WHIP decoding unavailable on this platform") }
+        let id = isocast.proto.text(row, "id", "")
+        let stream = if kind == "srt" { 0u32 } else { whip_stream(setup, id) }
+        if stream > 3 || (wanted.any { v => v.stream == stream }) { fail fault("sources: at most one SRT and three WHIP inputs") }
+        wanted.push(IngressPicture { id, stream })
+    }
+    if [v.id.clone() for v in wanted] == [v.id.clone() for v in rows] &&
+        [v.stream for v in wanted] == [v.stream for v in rows] { return }
+    close_ingress(mut rows)
+    rows = wanted
+}
+
+priv fn poll_ingress(mut rows: Vec<IngressPicture>, d: Demand, origin: i64, due: i64)
+    needs { Host, Surfaces } {
+    for v in mut rows {
+        if v.last.take() is .Some(pic) { Surfaces.unbind(pic.token) ?? () }
+        if d.epoch != v.epoch || !v.armed {
+            v.epoch = d.epoch
+            let _ = Host.decode(if d.covered { 5 } else { 7 }, v.stream, origin, [], 0)
+            v.armed = true
+        }
+        if d.covered { continue }
+        v.gen = if v.gen == std.u32.MAX { 1 } else { v.gen+1 }
+        let token = frame.Token.new(19740, v.stream.to_u16(), v.gen)
+        let dims = Host.decode(4, v.stream, due, [], token.bits())
+        if dims == 0 { continue }
+        v.last = .Some(frame.SurfaceDesc { token, width: (dims>>32).to_u32(), height: (dims & 4294967295).to_u32(),
+            format: .Nv12, color: frame.ColorInfo.bt709(), pts: due, duration: 4704000, epoch: d.epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+    }
+}
+
+// Source documents are persisted as JSON. Never accept a passphrase there.
+// An operator can attach a separately managed listener by omitting the URL.
+priv fn source_endpoint(raw: str) -> srt.Url fails { Fault } {
+    let bad = fault("sources.srt.url: expected plaintext loopback SRT, caller or listener, latency 0..4000 ms")
+    let url = srt.parse_url(raw) ?? fail bad
+    errdefer url.wipe()
+    if url.host != "127.0.0.1" || url.mode == .Rendezvous || url.latency > 4000 ||
+        !url.passphrase().is_empty() || url.pbkeylen != 0 { fail bad }
+    url
+}
+
+// Keep socket creation, transport policy and teardown in the same RPC as
+// manually opened listeners. Never close an already-running operator socket.
+priv fn source_listener(mut s: Server) -> Option<std.json.Value> {
+    if s.cfg.os != "macos" { return .None }
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "srt" || !isocast.proto.flag(row, "enabled", true) { continue }
+        let raw = isocast.proto.text(row, "url", "")
+        if raw.is_empty() { return .None }
+        let endpoint = try source_endpoint(raw)
+        if endpoint is .Ok(url) {
+            defer url.wipe()
+            if s.net.listener is .Some(r) && r.pipe.url.port == url.port && r.pipe.url.mode == url.mode &&
+                r.pipe.url.stream_id == url.stream_id { return .None }
+        } else {
+            // The RPC must reject an invalid saved configuration even when
+            // it bypassed apply validation (for example, on first startup).
+            raw = ""
+        }
+        s.auto_srt = s.net.listener.is_none()
+        return .Some(isocast.proto.object([("url", isocast.proto.string(raw))]))
+    }
+    .None
+}
+
+priv fn ingress_failed(mut s: Server, mut io: reactor.Loop)
+    needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    s.auto_srt = false
+    message(mut s, failure("sources.srt.url: cannot open loopback socket; check the URL and active listener", false))?
+    notify(mut s, .EngineStopped)?
+    flush_clients(mut s, mut io)
+}
+
+priv fn stop_listener() -> std.json.Value { isocast.proto.object([("enabled", isocast.proto.value(false))]) }
+
+test "source listeners admit only plaintext loopback URLs" {
+    let good = source_endpoint("srt://127.0.0.1:9123?mode=listener&latency=120")?
+    defer good.wipe()
+    assert good.port == 9123 && good.mode == .Listener && good.latency == 120
+    for url in ["", "srt://0.0.0.0:9123", "srt://127.0.0.1:9123?mode=rendezvous",
+        "srt://127.0.0.1:9123?mode=listener&latency=4001", "srt://127.0.0.1:9123?pbkeylen=16"] {
+        assert (try source_endpoint(url)).is_err()
+    }
+}
+
+test "WHIP assembly drops a damaged access unit and restarts at a new timestamp" {
+    provide { Host.Disabled } {
+        let a = VideoAssembly { stream: 1 }
+        let p = rtp.Packet { payload_type: 96, seq: 65535, timestamp: 3000, ssrc: 1, payload: [0x7c, 0x85, 1] }
+        irl_rtp(mut a, p)
+        assert a.data.is_empty()
+        p.seq = 0
+        p.payload = [0x7c, 0x45, 2]
+        irl_rtp(mut a, p)
+        assert std.bytes.eq(a.data, [0,0,0,1,0x65,1,2])
+        p.seq = 2
+        p.marker = true
+        irl_rtp(mut a, p)
+        assert a.broken
+        p.timestamp = 6000
+        p.payload = [0x78,0,2,0x67,1,0,2,0x68,2]
+        p.marker = false
+        p.seq = 3
+        irl_rtp(mut a, p)
+        assert !a.broken && std.bytes.eq(a.data, [0,0,0,1,0x67,1,0,0,0,1,0x68,2])
+        p.marker = true
+        p.seq = 4
+        p.payload = [0x65,3]
+        irl_rtp(mut a, p)
+        assert a.data.is_empty()
+    }
+}

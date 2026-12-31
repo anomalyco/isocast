@@ -1,0 +1,117 @@
+namespace isocastd_core
+
+// Read the current account when no change was requested. Updates require
+// explicit, provider-specific fields; never clear unrelated title metadata.
+priv fn sync_request(mut a: Accounts, cfg: ProviderSettings, stage: str, bearer: secrets.Secret, method: str, url: str, body: str)
+    fails { isocast.proto.RpcError } {
+    let dest = url.clone()
+    if !cfg.mock.is_empty() {
+        let endpoint = std.url.parse_view(url) ?? fail wrong_state("account: invalid provider endpoint")
+        dest = "${cfg.mock}${endpoint.path}"
+        if endpoint.query is .Some(query) { dest.push("?$query") }
+    }
+    let client = if cfg.site == "twitch" { cfg.client.clone() } else { "" }
+    a.job = .Some(account_request(a.serial, dest, method, client, bearer.expose(), body)?)
+    a.stage = stage.clone()
+}
+
+priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.TokenSet, reply: AccountReply)
+    needs { Host } fails { isocast.proto.RpcError } {
+    let bad = wrong_state("account_sync: invalid provider request or response")
+    let token = tokens.access_token
+    if a.stage == "start" && tokens.needs_refresh(Host.wall()/1000, 15) {
+        let .Some(refresh) = tokens.refresh_token else { fail wrong_state("account_sync: grant expired; sign in again") }
+        let body = "grant_type=refresh_token&refresh_token="
+        defer std.text.zeroize(mut body)
+        let value = std.text.from_utf8_slice(refresh.expose()) ?? fail bad
+        defer std.text.zeroize(mut value)
+        std.url.encode_component(mut body, value)
+        body.push("&client_id=")
+        std.url.encode_component(mut body, cfg.client)
+        a.job = .Some(token_post(cfg, body, a.serial)?)
+        a.stage = "refresh"
+        return
+    }
+    let title = isocast.proto.text(a.change, "title", "")
+    let category = isocast.proto.text(a.change, "category_id", isocast.proto.text(a.change, "game_id", ""))
+    let edit = !title.is_empty() || !category.is_empty()
+    if a.stage == "updated" {
+        match cfg.site {
+            "twitch" => platform.twitch.parse_update_channel_info(reply.status, reply.body) ?? fail bad,
+            "kick" => platform.kick.parse_update_channel_info(reply.status, reply.body) ?? fail bad,
+            _ => {
+                let row = platform.youtube.parse_broadcast(reply.status, reply.body) ?? fail bad
+                if row.id != isocast.proto.text(a.change, "broadcast_id", "") || row.title != title { fail bad }
+            },
+        }
+        return
+    }
+    if cfg.site == "twitch" {
+        let auth = platform.twitch.Auth { client_id: cfg.client.clone(), token: secrets.Secret.new(token.expose()) }
+        defer auth.token.wipe()
+        let id = isocast.proto.text(a.change, "broadcaster_id", cfg.id)
+        if a.stage == "identity" {
+            let who = platform.twitch.parse_users(reply.status, reply.body) ?? fail bad
+            if !edit { return }
+            id = who.id.clone()
+        } else if id.is_empty() || !edit {
+            let r = platform.twitch.get_users(auth) ?? fail bad
+            defer r.wipe()
+            return sync_request(mut a, cfg, "identity", token, r.method, r.url, r.body)?
+        }
+        // A full provider update would replace tags and language. Build the
+        // validated channel endpoint and send only the requested fields.
+        let r = platform.twitch.get_channel_info(auth, id) ?? fail bad
+        defer r.wipe()
+        let fields: Vec<str> = []
+        if !title.is_empty() {
+            if chat.sanitize(title, 140) != title { fail isocast.proto.invalid("title: invalid Twitch stream title") }
+            fields.push("\"title\":${std.json.encode(title)}")
+        }
+        if !category.is_empty() {
+            let _ = std.num.parse_u64(category) ?? fail isocast.proto.invalid("category_id: expected digits")
+            fields.push("\"game_id\":${std.json.encode(category)}")
+        }
+        return sync_request(mut a, cfg, "updated", token, "PATCH", r.url, "{${std.text.join(fields, ",")}}")?
+    }
+    if cfg.site == "kick" {
+        if a.stage == "identity" {
+            let rows = platform.kick.parse_users(reply.status, reply.body) ?? fail bad
+            if rows.is_empty() { fail bad }
+            return
+        }
+        if !edit {
+            let r = platform.kick.get_users(token, []) ?? fail bad
+            defer r.wipe()
+            return sync_request(mut a, cfg, "identity", token, r.method, r.url, r.body)?
+        }
+        let change = platform.kick.Update {}
+        if !title.is_empty() { change.title = .Some(title.clone()) }
+        if !category.is_empty() { change.category_id = .Some(std.num.parse_u64(category) ?? fail bad) }
+        let r = platform.kick.update_channel_info(token, change) ?? fail bad
+        defer r.wipe()
+        return sync_request(mut a, cfg, "updated", token, r.method, r.url, r.body)?
+    }
+    if a.stage == "identity" {
+        let _ = platform.youtube.parse_my_channel(reply.status, reply.body) ?? fail bad
+        return
+    }
+    if !edit {
+        let r = platform.youtube.get_my_channel(token) ?? fail bad
+        defer r.wipe()
+        return sync_request(mut a, cfg, "identity", token, r.method, r.url, r.body)?
+    }
+    let id = isocast.proto.text(a.change, "broadcast_id", "")
+    if id.is_empty() || title.is_empty() || !category.is_empty() { fail isocast.proto.invalid("account_sync: YouTube requires broadcast_id and title") }
+    if a.stage == "broadcast" {
+        let rows = platform.youtube.parse_broadcasts(reply.status, reply.body) ?? fail bad
+        if rows.len() != 1 || rows[0].id != id { fail bad }
+        rows[0].title = title.clone()
+        let r = platform.youtube.update_broadcast(token, rows[0]) ?? fail bad
+        defer r.wipe()
+        return sync_request(mut a, cfg, "updated", token, r.method, r.url, r.body)?
+    }
+    let url = "https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails&id="
+    std.url.encode_component(mut url, id)
+    sync_request(mut a, cfg, "broadcast", token, "GET", url, "")?
+}

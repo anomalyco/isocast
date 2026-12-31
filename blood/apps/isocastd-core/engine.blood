@@ -235,6 +235,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let clips = open_clips(setup)?
     let screen = load_screen(cfg, setup)?
     defer release_screens(mut screen)
+    let external = open_external(setup, cfg)?
+    defer close_external(mut external)
     let feeds = Vec.new_linear<VideoFeed>()
     defer close_feeds(move feeds)
     let wanted = video_inputs(setup, !cfg.screen_script.is_empty())
@@ -356,7 +358,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         // A provider may reuse its backing storage as soon as a lease is
         // returned. Quiesce all readers before polling or replacing a feed.
-        if !holding || !feeds.is_empty() { finish_pictures(mut gpu, mut encs, !feeds.is_empty())? }
+        let leased = !feeds.is_empty() || !external.pages.is_empty() || !external.inputs.is_empty()
+        if !holding || leased { finish_pictures(mut gpu, mut encs, leased)? }
         let draining = Host.mark()
         let d = frame.state
         if d.changed > due && slot != 0 && d.epoch == previous.epoch {
@@ -383,6 +386,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             reconcile_audio(mut ports, next_ports)
             if isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources") {
+                prepare_external(mut external, next, cfg)?
                 let old_media = [src.id.clone() for src in setup.sources if src.kind == "media"]
                 let new_media = [src.id.clone() for src in next.sources if src.kind == "media"]
                 let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
@@ -417,7 +421,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if crowded { notice(b, .DiskLimit { take, space: false }) }
         let split = active && !crowded && d.take == take && d.split_at > 0 && due >= d.split_at && d.record
         let done = active && (crowded || !d.record || (d.limit != 0 && total >= d.limit))
-        let start = d.session > 0 && d.session != session
+        let ready = poll_external(b, mut external, setup, d, clock.origin, due, !active)?
+        let start = d.session > 0 && d.session != session && ready
         // The debug incident ends an ISO or restarts the program encoder.
         let arm = d.debug && !cfg.inject.is_empty() && !injected && active && frame_no > 0 && !d.paused && !done && !split
         if d.epoch != previous.epoch && slot > 0 {
@@ -518,7 +523,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if audio && !ports.is_empty() {
             pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, d, d.epoch != previous.epoch || d.paused != previous.paused)
         }
-        let latency = if setup.cover.is_object() { 11200u64 } else if !ports.is_empty() { 4096u64 } else { 0u64 }
+        let latency = if setup.cover.is_object() { 11200u64 } else if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if !ports.is_empty() { 4096u64 } else { 0u64 }
         if d.watching == 0 && ((!route.disk && !d.portrait && !d.replaying && !d.broadcast && (d.paused || ended)) || done && !d.portrait && !d.replaying && !d.broadcast) {
             if d.epoch != previous.epoch {
                 notice(b, .CoverApplied { epoch: d.epoch, drawn: false, active, take, file_slot: frame_no, on: d.covered })
@@ -575,7 +580,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             if watch.revision != previous.monitors[i].revision { route.hub.drop_slow(MONITOR+i) ?? (); dispatch(b, mut route)? }
         }
-        let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(if ports.is_empty() { 0 } else { 3072 })
+        let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(if !external.pages.is_empty() || !external.inputs.is_empty() { 9600 } else if ports.is_empty() { 0 } else { 3072 })
         let listening = false
         for p in ports { if p.spec.kind == "output" && p.stream.is_some() { listening = true } }
         if listening {
@@ -667,6 +672,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         pull_video(b, mut feeds, cfg.os, d.epoch, due.to_u64())
         let live = pictures(feeds, d.epoch)
+        external_pictures(external, mut live, d.epoch, duration)
         advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d.scene)?
         if d.replaying && !previous.replaying {
             for enc in encs {
