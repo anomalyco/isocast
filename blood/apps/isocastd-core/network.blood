@@ -3,6 +3,7 @@ namespace isocastd_core
 priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
 priv struct Uplink {
     fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
+    close_by: u64 = 0, awaiting_write: bool = false, flushed: bool = false, closing_at: u64 = 0,
     need_key: bool = false, key_at: u64 = 0,
     audio_bytes: u64 = 0, video_bytes: u64 = 0,
     payloads: Vec<Payload> = [], serial: u64 = 0, stats: isocast.control.StreamStats = isocast.control.StreamStats {},
@@ -75,13 +76,16 @@ priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
 
 // The two hardware codecs complete out of order. Keep one lookahead sample
 // from each clock so the RTMP timeline never has to clamp a late AU.
-priv fn release_ready(mut u: Uplink, flush: bool) {
+priv fn release_ready(mut u: Uplink, flush: bool, frame_ticks: i64) {
     while !u.pending.is_empty() {
         let earliest = u.pending[u.pending.len()-1].stamp
         // Keep sending AAC through a stalled video fence. Bound interleave
         // lookahead so the audio path cannot accrue a multi-second backlog.
         if !flush && u.pending.len() < 96 && earliest > std.num.min(u.aud, u.vid) && earliest > u.aud-16934400 { break }
         let row = u.pending.pop() ?? break
+        // On clean stop, bound trailing AAC end time within half an AAC frame
+        // (10.67 ms = 1,505,280 ticks) of the final video frame's end.
+        if flush && row.item.audio && u.vid >= 0 && frame_ticks > 0 && row.stamp + 1505280 > u.vid + frame_ticks { continue }
         let p = row.item
         let t = mediatime.rescale(row.stamp, 1000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? continue
         u.serial += 1
@@ -125,7 +129,7 @@ priv fn enqueue_one(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
     u.pending.push(Waiting { stamp, item: p, data: bytes })
     // Pop the video keyframe first when it shares time zero with AAC.
     u.pending.sort_by_key { row => -2*row.stamp - (if row.item.audio { 1i64 } else { 0i64 }) }
-    release_ready(mut u, false)
+    release_ready(mut u, false, 0)
 }
 
 priv fn events(mut u: Uplink) needs { Host } {

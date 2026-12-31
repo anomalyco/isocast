@@ -112,6 +112,13 @@ void iso_plugin_erase(const char *path, size_t len) {
 }
 
 // Never interpolate unquoted path data into a profile.
+static NSString *canonical(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || !s.length) return @"";
+    char buf[PATH_MAX];
+    if (realpath(s.fileSystemRepresentation, buf)) return [NSString stringWithUTF8String:buf];
+    return [s stringByResolvingSymlinksInPath];
+}
+
 static NSString *quote(NSString *s) {
     if (!s.length || [s rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].length)
         return nil;
@@ -127,11 +134,13 @@ static NSString *sandbox(NSString *dir, NSString *program, NSString *root, NSStr
     NSMutableString *p = [NSMutableString stringWithFormat:
         @"(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (literal %@))\n"
          "(deny process-exec*)\n(allow process-exec* (literal %@))\n"
-         "(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\"))\n"
+         "(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\")"
+         " (subpath \"/private/var\") (subpath \"/private/etc\"))\n"
          "(allow file-read-metadata)\n"
          "(allow file-read* (subpath %@) (subpath \"/System\") (subpath \"/usr\")"
          " (subpath \"/Library/Developer\") (subpath \"/opt/homebrew\") (subpath \"/dev\")"
-         " (subpath \"/private/etc\") (subpath \"/private/var/db/timezone\"))\n"
+         " (literal \"/private/etc/localtime\") (subpath \"/private/var/db/timezone\")"
+         " (subpath \"/private/var/db/dyld\"))\n"
          "(deny file-write* file-link)\n(allow file-write* (subpath %@) (literal \"/dev/null\"))\n"
          "(deny device-camera device-microphone user-preference-write job-creation lsopen"
          " appleevent-send authorization-right-obtain distributed-notification-post)\n"
@@ -167,7 +176,7 @@ static NSString *sandbox(NSString *dir, NSString *program, NSString *root, NSStr
 uint32_t iso_plugin_launch(const char *json, size_t len) {
     @autoreleasepool {
         NSDictionary *spec = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
-        NSString *dir = [spec[@"dir"] stringByResolvingSymlinksInPath];
+        NSString *dir = canonical(spec[@"dir"]);
         NSString *code = [dir stringByAppendingPathComponent:@"code"];
         NSString *data = [dir stringByAppendingPathComponent:@"data"];
         NSArray *cmd = spec[@"command"];
@@ -179,10 +188,10 @@ uint32_t iso_plugin_launch(const char *json, size_t len) {
                 if (!access(candidate.fileSystemRepresentation, X_OK)) { program = candidate; break; }
             }
         } else if (!program.isAbsolutePath) program = [code stringByAppendingPathComponent:program];
-        program = [program stringByResolvingSymlinksInPath];
+        program = canonical(program);
         if (!program.isAbsolutePath || access(program.fileSystemRepresentation, X_OK)) return 0;
-        NSString *policy = sandbox(dir, program, [spec[@"root"] stringByResolvingSymlinksInPath],
-                                   [spec[@"project"] stringByResolvingSymlinksInPath], spec[@"recordings"]);
+        NSString *policy = sandbox(dir, program, canonical(spec[@"root"]),
+                                   canonical(spec[@"project"]), spec[@"recordings"]);
         if (!policy) return 0;
         NSMutableArray *args = [NSMutableArray arrayWithObjects:@"/usr/bin/sandbox-exec", @"-p", policy, program, nil];
         [args addObjectsFromArray:[cmd subarrayWithRange:NSMakeRange(1, cmd.count-1)]];
@@ -223,8 +232,8 @@ void iso_plugin_stop(uint32_t child) {
     pid_t pid = (pid_t)child;
     if (pid <= 1) return;
     int status;
-    if (waitpid(pid, &status, WNOHANG) == 0) {
-        kill(-pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    }
+    // Always terminate the whole process group before reaping the leader,
+    // even if the leader already exited and left background grandchildren.
+    kill(-pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }

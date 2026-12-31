@@ -60,7 +60,7 @@ struct Slot {
     Loop *loop;
     uint64_t id, listener;
     int kind, family, want, turn;
-    int retiring, pending, hello, ended, error, reported;
+    int retiring, pending, hello, ended, error, reported, abandoned;
     HANDLE h, pin;
     DWORD pid;
     WCHAR pipe[256];
@@ -411,9 +411,11 @@ static int accept_pipe(Slot *s, BOOL first) {
     s->input.ov = (OVERLAPPED){0};
     BOOL ok = ConnectNamedPipe(s->h, &s->input.ov);
     DWORD e = ok ? 0 : GetLastError();
-    /* A client can win the create/connect race. There is no kernel packet
-     * for ERROR_PIPE_CONNECTED; issue precisely one synthetic completion. */
-    if (e == ERROR_PIPE_CONNECTED)
+    /* The peer can both connect and close before ConnectNamedPipe.
+     * Neither race posts a kernel completion. Replenish the listener via
+     * the usual completion path, discarding an already closed instance. */
+    s->abandoned = e == ERROR_NO_DATA;
+    if (e == ERROR_PIPE_CONNECTED || s->abandoned)
         e = PostQueuedCompletionStatus(s->loop->port, 0, 0, &s->input.ov) ? 0 : GetLastError();
     return submitted(s, e);
 }
@@ -447,6 +449,7 @@ static void accepted(Slot *s, int result) {
         s->incoming = INVALID_SOCKET;
         rc = accept_tcp(s);
     } else {
+        if (s->abandoned) result = RESET;
         h = s->h;
         s->h = INVALID_HANDLE_VALUE;
         /* Keep the old instance open until the next is created, so no other

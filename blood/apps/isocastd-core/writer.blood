@@ -1,11 +1,15 @@
 namespace isocastd_core
 
+priv struct PendingVideo { slot: u64, key: bool, data: Vec<u8> }
+
 priv struct Mux {
     head: u64 = 0, pictures: u64 = 0, committed: u64 = 0, tracks: u64,
+    video: codec.VideoCodec = .H264, hold_video: bool = false,
     matroska: Option<mkv.Writer> = .None,
     movie: Option<mp4.Movie> = .None, header: Vec<u8> = [], payload: Vec<Vec<u8>> = [],
     ops: Vec<mp4.IoOp> = [], frames: u64 = 0, samples: u64 = 0, delay: u64 = 0,
     queued: std.VecDeque<Vec<u8>> = std.VecDeque.new<Vec<u8>>(),
+    video_queued: std.VecDeque<PendingVideo> = std.VecDeque.new<PendingVideo>(),
 }
 
 priv linear struct Sink {
@@ -16,7 +20,7 @@ priv fn sink(dir: str, fmt: isocast.proto.ManifestFile, delay: u32, header: [u8]
     -> Sink {
     let hint = if video is .ProRes { mediaio.CacheHint.DirectNoCache } else { mediaio.CacheHint.Normal }
     let tracks = if fmt.kind == "iso" { fmt.audio.len() } else { 1u64 }
-    Sink { path: "$dir/${fmt.path}", hint, mux: Mux { delay: if tracks == 0 { 0 } else { delay.to_u64() }, header: header.to_vec(), tracks }, format: fmt.clone() }
+    Sink { path: "$dir/${fmt.path}", hint, mux: Mux { delay: if tracks == 0 { 0 } else { delay.to_u64() }, header: header.to_vec(), tracks, video }, format: fmt.clone() }
 }
 
 priv fn close_sink(move s: Sink) needs { mediaio.Storage } {
@@ -116,48 +120,95 @@ priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage, Host } fails
     }
 }
 
+priv fn relative_slot(s: Sink, raw: u64) -> u64 {
+    if s.mux.movie.is_none() && s.mux.matroska.is_none() { return 0 }
+    let slot = ((s.mux.frames+s.mux.head) & 0xffffffffe0000000u64) | raw
+    slot = slot.saturating_sub(s.mux.head)
+    if slot < s.mux.frames { slot += 536870912 }
+    slot
+}
+
+priv fn pending_frames(s: Sink) -> u64 {
+    if s.mux.video_queued.back() is .Some(last) {
+        if s.mux.movie.is_none() && s.mux.matroska.is_none() {
+            let head = if s.mux.video_queued.front() is .Some(first) { first.slot } else { last.slot }
+            return last.slot.saturating_sub(head) + 1
+        }
+        return relative_slot(s, last.slot) + 1
+    }
+    s.mux.frames
+}
+
+priv fn commit_video(mut s: Sink, raw_slot: u64, key: bool, move data: Vec<u8>)
+    needs { mediaio.Storage, Host } fails { Fault } {
+    if s.mux.movie.is_none() && s.mux.matroska.is_none() {
+        if !key { fail fault("take must start on a random-access picture") }
+        s.mux.head = raw_slot
+        if s.mux.tracks != 0 {
+            let skip = samples(raw_slot, s.format.fps)
+            let remaining = skip
+            while remaining >= 1024 && !s.mux.queued.is_empty() {
+                let _ = s.mux.queued.pop_front()
+                remaining -= 1024
+            }
+            s.mux.delay += remaining
+        }
+        open_movie(mut s, s.mux.video)?
+    }
+    // The high bits of the encoder submission tag carry the recording slot.
+    // Restore wraparound without truncating long takes.
+    let slot = relative_slot(s, raw_slot)
+    if slot-s.mux.frames > 16*s.format.fps.to_u64() { fail fault("invalid recording slot") }
+    s.mux.frames = slot
+    s.mux.pictures += 1
+    let t = samples(s.mux.frames, s.format.fps)
+    let end = samples(s.mux.frames+1, s.format.fps)
+    add_sample(mut s, move data, false, key, t, (end-t).to_u32())?
+    s.mux.frames += 1
+}
+
+// Pair committed video frames with their covering AAC samples so a crash
+// never leaves a committed fragment with video hundreds of ms ahead of audio
+// (such as during the 233 ms Cover audio holdback).
+priv fn drain_video_queued(mut s: Sink, final: bool) needs { mediaio.Storage, Host } fails { Fault } {
+    while s.mux.video_queued.front() is .Some(head) {
+        if !final && s.mux.tracks != 0 && s.mux.video_queued.len() < 512 {
+            let need = if s.mux.movie.is_none() && s.mux.matroska.is_none() {
+                samples(head.slot+1, s.format.fps)+s.mux.delay
+            } else {
+                samples(relative_slot(s, head.slot)+1, s.format.fps)+s.mux.delay
+            }
+            let avail = s.mux.samples + s.mux.queued.len()*1024
+            if avail < need { break }
+        }
+        let .Some(item) = s.mux.video_queued.pop_front() else { break }
+        commit_video(mut s, item.slot, item.key, move item.data)?
+        catch_up(mut s, false)?
+    }
+}
+
 priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>, video: codec.VideoCodec)
     needs { mediaio.Storage, Host } fails { Fault } {
     if s.sealed || (p.audio && s.mux.tracks == 0) { return }
     if data.is_empty() { fail fault("empty encoder packet") }
+    s.mux.video = video
     if p.audio {
         if !p.config {
             if s.mux.queued.len() >= 544 { fail fault("AAC queue overflow") }
             s.mux.queued.push_back(move data)
         }
     } else if p.config { s.mux.header = move data }
-    else {
-        if s.mux.movie.is_none() && s.mux.matroska.is_none() {
-            if !p.key { fail fault("take must start on a random-access picture") }
-            s.mux.head = p.slot
-            if s.mux.tracks != 0 {
-                let skip = samples(p.slot, s.format.fps)
-                let remaining = skip
-                while remaining >= 1024 && !s.mux.queued.is_empty() {
-                    let _ = s.mux.queued.pop_front()
-                    remaining -= 1024
-                }
-                s.mux.delay += remaining
-            }
-            open_movie(mut s, video)?
-        }
-        // The high bits of the encoder submission tag carry the recording slot.
-        // Restore wraparound without truncating long takes.
-        let slot = ((s.mux.frames+s.mux.head) & 0xffffffffe0000000u64) | p.slot
-        slot = slot.saturating_sub(s.mux.head)
-        if slot < s.mux.frames { slot += 536870912 }
-        if slot-s.mux.frames > 16*s.format.fps.to_u64() { fail fault("invalid recording slot") }
-        s.mux.frames = slot
-        s.mux.pictures += 1
-        let t = samples(s.mux.frames, s.format.fps)
-        let end = samples(s.mux.frames+1, s.format.fps)
-        add_sample(mut s, move data, false, p.key, t, (end-t).to_u32())?
-        s.mux.frames += 1
+    else if s.mux.hold_video && s.mux.tracks != 0 {
+        s.mux.video_queued.push_back(PendingVideo { slot: p.slot, key: p.key, data })
+    } else {
+        commit_video(mut s, p.slot, p.key, move data)?
     }
+    drain_video_queued(mut s, false)?
     catch_up(mut s, false)?
 }
 
 priv fn finalize_sink(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault } {
+    drain_video_queued(mut s, true)?
     catch_up(mut s, true)?
     if s.mux.matroska.take() is .Some(w) {
         let ops: Vec<mkv.IoOp> = []
@@ -171,7 +222,7 @@ priv fn finalize_sink(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault
     if s.mux.samples != samples(s.mux.frames, s.format.fps)+s.mux.delay { fail fault("incomplete audio") }
 }
 
-priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
+priv fn write_take(b: Bridge, take: u64, delay: u32, reserve: f64, audio: bool, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor } fails { Fault } {
     let d = b.desired.with { mut v => v.clone() }
     let dir = std.text.from_utf8_slice(d.folder[0..d.len]) ?? fail fault("invalid take folder")
@@ -184,13 +235,24 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
         let f = m.files[i]
         if has_separator(f.path) || f.path.contains("\u{0}") { fail fault("invalid media path") }
         let s = sink(dir, f, delay, headers[i], video)
+        if !audio { s.mux.tracks = 0 }
+        s.mux.hold_video = s.mux.tracks != 0
         sinks.push_linear(move s)
     }
     let iso_done = false
     let committed = 0u64
     let checked = 0u64
+    let check_space_at = 0u64
+    let warned = false
+    let floor_bytes = std.num.max(d.reserve_bytes, reserve+524288.0)
     loop {
         let msg = b.disk.recv() ?? fail fault("writer stopped")
+        if msg is .Persist {
+            if (b.manifest.with { mut slot => slot.take() }) is .Some(update) && update.path == isocast.proto.manifest_path(m) {
+                if (try atomic(update.path, update.json)).is_err() { notice(b, .ManifestFailed(take)) }
+            }
+            continue
+        }
         if msg is .End { split, frames, iso_frames } {
             let rows = [Counts {}; 8]
             for i in 0..sinks.len() {
@@ -201,18 +263,30 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
             return
         }
         if msg is .Pulse { frames, pending, failed } {
+            // Probe free space off the video clock and socket loop. Let the
+            // normal stop drain pending packets and finalize all files.
+            let now = micros()
+            if !warned && now >= check_space_at {
+                check_space_at = now+500000
+                if (try mediaio.Storage.probe_volume(dir)) is .Ok(vol) &&
+                    (vol.is_read_only || vol.avail_bytes.to_f64() < floor_bytes) {
+                    warned = true
+                    notice(b, .DiskLow)
+                }
+            }
             let rows = [Counts {}; 8]
             for i in 0..sinks.len() {
                 let fps = sinks[i].format.fps.to_u64()
-                let gap = frames.saturating_sub(sinks[i].mux.frames+sinks[i].mux.head)
+                let seen = pending_frames(sinks[i])
+                let gap = frames.saturating_sub(seen+sinks[i].mux.head)
                 if !sinks[i].sealed && sinks[i].format.kind == "iso" && !iso_done {
                     if failed == i+1 { sinks[i].reason = 1 }
                     if pending && gap > fps { sinks[i].reason = 2 }
                     if gap > 10*fps { sinks[i].reason = 3 }
                     let why = sinks[i].reason
                     let ready = sinks[i].mux.samples+sinks[i].mux.queued.len()*1024
-                    if why != 0 && (sinks[i].mux.frames == 0 || sinks[i].mux.tracks == 0 ||
-                                    ready >= samples(sinks[i].mux.frames, sinks[i].format.fps)+sinks[i].mux.delay) {
+                    if why != 0 && (seen == 0 || sinks[i].mux.tracks == 0 ||
+                                    ready >= samples(seen, sinks[i].format.fps)+sinks[i].mux.delay) {
                         retire(b, mut sinks[i], take, i, why)?
                     }
                 }
@@ -223,6 +297,7 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
         }
         if msg is .IsoEnded { iso_done = true; continue }
         let .Data(p) = msg else { fail fault("overlapping takes") }
+        let _ = b.queued.fetch_sub(1, .AcqRel)
         let bytes = copy_packet(p)
         if !b.written.try_push(p.token) { fail fault("writer return ring overflow") }
         if p.output >= sinks.len() { fail fault("unknown output") }
@@ -233,13 +308,21 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
             accept_sample(mut sinks[0], p, move bytes, video)?
         } else {
             for s in mut sinks {
+                let seen = pending_frames(s)
                 let queued = s.mux.samples+s.mux.queued.len()*1024
-                if iso_done && s.format.kind == "iso" && queued >= samples(s.mux.frames, s.format.fps)+s.mux.delay { continue }
+                if iso_done && s.format.kind == "iso" && queued >= samples(seen, s.format.fps)+s.mux.delay { continue }
                 accept_sample(mut s, p, bytes.clone(), video)?
             }
         }
         if sinks[0].mux.frames >= checked+12 {
             checked = sinks[0].mux.frames
+            if !warned {
+                if (try mediaio.Storage.probe_volume(dir)) is .Ok(volume) &&
+                    (volume.is_read_only || volume.avail_bytes.to_f64() < floor_bytes) {
+                    warned = true
+                    notice(b, .DiskLow)
+                }
+            }
             for i in 0..sinks.len() { restore_file(b, mut sinks[i], dir, take, i)? }
         }
         let floor = std.u64.MAX
@@ -257,16 +340,20 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
 
 priv fn writer(b: Bridge, video: codec.VideoCodec)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor, std.sys.Stdio } {
+    Host.activity(true)
+    defer Host.activity(false)
     let headers: Vec<Vec<u8>> = []
     for _ in 0..MAX_FILES { headers.push([]) }
     while (try b.disk.recv()) is .Ok(msg) {
-        if msg is .Begin { take, delay } {
-            if (try write_take(b, take, delay, video, mut headers)) is .Err(e) {
+        if msg is .Begin { take, delay, reserve, audio } {
+            if (try write_take(b, take, delay, reserve, audio, video, mut headers)) is .Err(e) {
                 std.sys.Stdio.eprintln("writer: ${redact.scrub(e.message)}")
-                notice(b, .Failed)
-                b.halt.store(true, .Release)
+                if e.message != "writer stopped" { notice(b, failure(e.message, true)) }
             }
+        } else if msg is .Persist {
+            b.manifest.with { mut slot => slot = .None }
         } else if msg is .Data(p) {
+            let _ = b.queued.fetch_sub(1, .AcqRel)
             if p.config && !p.audio && p.output < headers.len() { headers[p.output] = copy_packet(p) }
             let _ = b.written.try_push(p.token)
         }

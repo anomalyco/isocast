@@ -117,7 +117,7 @@ static Session *lookup(uint64_t h) {
 }
 int blood_srtp_open(bool gcm, bool client, const uint8_t *ck, size_t cn, const uint8_t *sk, size_t sn,
                     const uint8_t *cs, size_t cl, const uint8_t *ss, size_t sl, uint64_t *handle) {
-    if (cn!=16 || sn!=16 || cl!=(gcm?12u:14u) || sl!=cl) return MALFORMED;
+    if (!ck || !sk || !cs || !ss || !handle || cn!=16 || sn!=16 || cl!=(gcm?12u:14u) || sl!=cl) return MALFORMED;
     if ((CRYPTO_memcmp(ck, sk, 16) | CRYPTO_memcmp(cs, ss, cl))==0) return MALFORMED;
     Session *s=calloc(1, sizeof *s);
     if (!s) return LIMIT;
@@ -274,6 +274,7 @@ static int transform(Direction *d, bool aead, bool rx, bool control, const uint8
 
 int blood_srtp_packet(uint64_t h, bool rx, bool control, const uint8_t *p, size_t n,
                       uint8_t *out, size_t cap) {
+    if (!out || (!p && n)) return MALFORMED;
     if (n>65535 || cap<n+20) return LIMIT;
     lock();
     Session *s=lookup(h);

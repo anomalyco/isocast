@@ -131,8 +131,9 @@ static bool initial(Stream *s, const uint8_t *pass, size_t pn, const uint8_t *se
 bool blood_srtc_create(bool sender, uint8_t len, uint8_t mask, uint32_t period,
                        uint8_t *pass, size_t pn, uint8_t *seed, size_t sn, uint64_t *h) {
     Stream s = {0};
+    if (!h) return false;
     *h = 0;
-    if (!valid_len(len) || pn < 10 || pn > sizeof s.pass || period == 0 || period > (1u << 25)) goto done;
+    if ((pn && !pass) || (sn && !seed) || !valid_len(len) || pn < 10 || pn > sizeof s.pass || period == 0 || period > (1u << 25)) goto done;
     s.sender = sender;
     s.len = len;
     s.period = period;
@@ -155,8 +156,8 @@ bool blood_srtc_create(bool sender, uint8_t len, uint8_t mask, uint32_t period,
     leave_guard();
 done:
     OPENSSL_cleanse(&s, sizeof s);
-    if (pn) OPENSSL_cleanse(pass, pn);
-    if (sn) OPENSSL_cleanse(seed, sn);
+    if (pass && pn) OPENSSL_cleanse(pass, pn);
+    if (seed && sn) OPENSSL_cleanse(seed, sn);
     if (!*h) ERR_clear_error();
     return *h != 0;
 }
@@ -210,7 +211,7 @@ int32_t blood_srtc_exchange(uint64_t h, uint8_t stage, uint16_t cipher,
     if (!slot) return -1;
     Stream *s = &slot->stream;
     int32_t rc = -1;
-    if (cap < MAX_KM) goto done;
+    if (!out || (n && !peer) || cap < MAX_KM) goto done;
     if (stage == 0) {
         if (!s->sender || s->connected || n || (cipher && cipher != s->len / 8)) goto done;
         s->requested = true;
@@ -242,7 +243,7 @@ int32_t blood_srtc_renew(uint64_t h, uint8_t *fresh, size_t n, uint8_t *out, siz
     int32_t rc = -1;
     if (slot) {
         Stream *s = &slot->stream;
-        if (s->sender && s->connected && !s->pending && !s->ready && n == s->len &&
+        if (fresh && out && s->sender && s->connected && !s->pending && !s->ready && n == s->len &&
             cap >= MAX_KM && CRYPTO_memcmp(fresh, s->sek[s->active], n) != 0) {
             memcpy(s->sek[s->active ^ 1], fresh, n);
             if (pack(s, 3)) {
@@ -255,7 +256,7 @@ int32_t blood_srtc_renew(uint64_t h, uint8_t *fresh, size_t n, uint8_t *out, siz
         }
         release_slot(slot);
     }
-    if (n) OPENSSL_cleanse(fresh, n);
+    if (fresh && n) OPENSSL_cleanse(fresh, n);
     if (rc < 0) ERR_clear_error();
     return rc;
 }
@@ -307,6 +308,7 @@ static int32_t payload(Stream *s, bool rx, uint32_t seq, uint8_t flag, uint8_t *
     return 1 << index;
 }
 int32_t blood_srtc_payload(uint64_t h, bool rx, uint32_t seq, uint8_t flag, uint8_t *data, size_t n) {
+    if (n && !data) return -1;
     Slot *slot = borrow(h);
     int32_t rc = -1;
     if (slot) {
@@ -314,7 +316,7 @@ int32_t blood_srtc_payload(uint64_t h, bool rx, uint32_t seq, uint8_t flag, uint
         release_slot(slot);
     }
     if (rc < 0) {
-        if (n) OPENSSL_cleanse(data, n);
+        if (data && n) OPENSSL_cleanse(data, n);
         ERR_clear_error();
     }
     return rc;

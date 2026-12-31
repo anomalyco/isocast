@@ -72,9 +72,14 @@ void iso_ring_close(void) {
     for (unsigned i=0; i<4; i++) { clear(&offers[i]); clear_kept(i); }
     os_unfair_lock_unlock(&lock);
 }
+static bool eq16(const uint8_t a[16], const uint8_t b[16]) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 16; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
 void iso_ring_offer(uint32_t index, uint64_t pid, const uint8_t *key, size_t n,
                     const uint32_t *ports, size_t count) {
-    if (index >= 4 || n != 16 || count > 8) return;
+    if (index >= 4 || n != 16 || count > 8 || !key || (count && !ports)) return;
     os_unfair_lock_lock(&lock);
     Offer *o = &offers[index];
     clear(o);
@@ -82,10 +87,13 @@ void iso_ring_offer(uint32_t index, uint64_t pid, const uint8_t *key, size_t n,
     o->pid = pid;
     memcpy(o->token,key,n);
     o->count = (unsigned)count;
+    bool ok = true;
     for (size_t i=0; i<count; i++) {
         o->rights[i] = ports[i];
         kept[index][i] = IOSurfaceLookupFromMachPort(ports[i]);
+        if (!kept[index][i]) ok = false;
     }
+    if (!ok) { clear(o); clear_kept(index); }
     os_unfair_lock_unlock(&lock);
 }
 bool iso_ring_bind(uint32_t index, uint32_t slot, uint64_t token) {
@@ -105,14 +113,17 @@ bool iso_ring_bind(uint32_t index, uint32_t slot, uint64_t token) {
 }
 void iso_ring_receive(void) {
     if (!receiver) return;
-    for (int i=0; i<8; i++) {
+    for (int i=0; i<64; i++) {
         union { Request req; mach_msg_header_t h; uint64_t storage[256]; } msg = {0};
         mach_msg_option_t opts = MACH_RCV_MSG | MACH_RCV_TIMEOUT |
             MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
-        if (mach_msg(&msg.h,opts,0,sizeof(msg),receiver,0,MACH_PORT_NULL)) break;
+        kern_return_t kr = mach_msg(&msg.h,opts,0,sizeof(msg),receiver,0,MACH_PORT_NULL);
+        if (kr == MACH_RCV_TOO_LARGE) continue;
+        if (kr != KERN_SUCCESS) break;
         if (msg.h.msgh_size != sizeof(Request) || msg.h.msgh_id != REQUEST ||
             (msg.h.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
-            MACH_MSGH_BITS_REMOTE(msg.h.msgh_bits) != MACH_MSG_TYPE_PORT_SEND_ONCE) {
+            MACH_MSGH_BITS_REMOTE(msg.h.msgh_bits) != MACH_MSG_TYPE_PORT_SEND_ONCE ||
+            !MACH_PORT_VALID(msg.h.msgh_remote_port)) {
             mach_msg_destroy(&msg.h);
             continue;
         }
@@ -127,7 +138,7 @@ void iso_ring_receive(void) {
             Offer *o = &offers[j];
             if (!o->count || tr->msgh_trailer_size < sizeof(*tr) ||
                 tr->msgh_audit.val[1] != geteuid() || tr->msgh_audit.val[5] != o->pid ||
-                memcmp(o->token,msg.req.token,16)) continue;
+                !eq16(o->token,msg.req.token)) continue;
             r.header.msgh_id = REPLY;
             r.header.msgh_bits |= MACH_MSGH_BITS_COMPLEX;
             r.header.msgh_size += sizeof(r.body) + o->count*sizeof(r.ports[0]);

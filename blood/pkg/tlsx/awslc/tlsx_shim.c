@@ -273,6 +273,7 @@ static bool setup(Conn *c,int min,int max,bool resume) {
 }
 int blood_tlsx_begin(uint64_t owner,bool server,bool auth,int min,int max,bool resume,uint64_t limit,uint64_t *h) {
     ERR_clear_error();
+    if (!h) return TX_CONFIG;
     bool dtls=min==DTLS1_2_VERSION && max==min;
     if (!owner || (!dtls && (min<TLS1_2_VERSION || max>TLS1_3_VERSION || min>max))) return TX_VERSION;
     if (dtls?(limit<576 || limit>16384):(limit<32768 || limit>1048576)) return TX_CONFIG;
@@ -313,7 +314,7 @@ static EVP_PKEY *private_key(const uint8_t *p,size_t n) {
 enum { TX_ANCHOR, TX_DENY_HASH, TX_PEER_PIN, TX_CHAIN, TX_KEY, TX_PROTOCOLS };
 int blood_tlsx_config(uint64_t h,int field,const uint8_t *p,size_t n) {
     TX_CLAIM(h);
-    if (c->ssl || !n || n>TX_MAX_DER) return done(c,TX_CONFIG);
+    if (c->ssl || !p || !n || n>TX_MAX_DER) return done(c,TX_CONFIG);
     int ok=0;
     if (field==TX_ANCHOR || field==TX_CHAIN) {
         X509 *x=certificate(p,n);
@@ -345,7 +346,10 @@ int blood_tlsx_config(uint64_t h,int field,const uint8_t *p,size_t n) {
         memcpy(c->alpn,p,n);
         c->alpn_len=(unsigned)n;
         if (c->server) SSL_CTX_set_alpn_select_cb(c->ctx,select_protocol,c);
-        else if (SSL_CTX_set_alpn_protos(c->ctx,p,(unsigned)n)!=0) return done(c,TX_CONFIG);
+        else if (SSL_CTX_set_alpn_protos(c->ctx,p,(unsigned)n)!=0) {
+            free(c->alpn); c->alpn=NULL; c->alpn_len=0;
+            return done(c,TX_CONFIG);
+        }
         ok=1;
     }
     return done(c,ok?0:TX_CONFIG);
@@ -377,12 +381,22 @@ int blood_tlsx_start(uint64_t h,const uint8_t *sni,size_t sn,const uint8_t *host
         if (c->verify && !c->anchors) return done(c,TX_EMPTY);
         if (!c->server && !hn && !sn && !c->pinned) return done(c,TX_CONFIG);
     }
+    if ((sn && !sni) || (hn && !host)) return done(c,TX_CONFIG);
     SSL *s=c->ssl=SSL_new(c->ctx);
-    if (!s || !SSL_set_app_data(s,c) || !attach(c)) return done(c,TX_INTERNAL);
-    if (c->server) SSL_set_accept_state(s);
+    int fail_rc=0;
+    if (!s || !SSL_set_app_data(s,c) || !attach(c)) fail_rc=TX_INTERNAL;
+    else if (c->server) SSL_set_accept_state(s);
     else {
         SSL_set_connect_state(s);
-        if (!names(s,sni,sn,true) || !names(s,hn?host:sni,hn?hn:sn,false)) return done(c,TX_CONFIG);
+        if (!names(s,sni,sn,true) || !names(s,hn?host:sni,hn?hn:sn,false)) fail_rc=TX_CONFIG;
+    }
+    if (fail_rc) {
+        SSL_free(c->ssl); c->ssl=NULL;
+        BIO_free(c->net); c->net=NULL;
+        if (c->method) { BIO_meth_free(c->method); c->method=NULL; }
+        free(c->in.data); c->in.data=NULL; c->in.count=0; c->in.head=0;
+        free(c->out.data); c->out.data=NULL; c->out.count=0; c->out.head=0;
+        return done(c,fail_rc);
     }
     return done(c,0);
 }
@@ -391,6 +405,7 @@ int blood_tlsx_feed(uint64_t h,bool packet_mode,const uint8_t *p,size_t n) {
     TX_ACTIVE(h);
     if (c->dtls!=packet_mode) return done(c,TX_TRANSPORT);
     if (!n) return done(c,c->dtls?TX_CONFIG:0);
+    if (!p) return done(c,TX_CONFIG);
     if (c->dtls) {
         if (n>c->limit) return done(c,TX_SMALL);
         if (c->in.count==TX_PACKETS) return done(c,TX_FULL);
@@ -404,7 +419,7 @@ int blood_tlsx_take(uint64_t h,bool packet_mode,uint8_t *p,size_t n) {
     TX_CLAIM(h);
     if (!c->ssl || c->dtls!=packet_mode) return done(c,TX_TRANSPORT);
     if (!pending(c)) return done(c,0);
-    if (!n || (c->dtls && n<c->out.len[c->out.head])) return done(c,TX_SMALL);
+    if (!p || !n || (c->dtls && n<c->out.len[c->out.head])) return done(c,TX_SMALL);
     BIO *b=c->dtls?SSL_get_wbio(c->ssl):c->net;
     int r=BIO_read(b,p,(int)(n>c->limit?c->limit:n));
     return done(c,r>0?r:TX_INTERNAL);
@@ -455,6 +470,7 @@ int blood_tlsx_step(uint64_t h) {
 int blood_tlsx_read(uint64_t h,uint8_t *p,size_t n) {
     TX_OPEN(h);
     if (!n) return done(c,0);
+    if (!p) return done(c,TX_CONFIG);
     if (c->dtls) {
         uint8_t byte=0;
         int r=SSL_peek(c->ssl,&byte,1);
@@ -470,6 +486,7 @@ int blood_tlsx_write(uint64_t h,const uint8_t *p,size_t n) {
     TX_OPEN(h);
     if (SSL_get_shutdown(c->ssl)) return done(c,TX_CLOSED);
     if (!n) return done(c,0);
+    if (!p) return done(c,TX_CONFIG);
     if (c->dtls && n>c->limit-128) return done(c,TX_SMALL);
     if (n>16384) n=16384;
     // Reserve a whole record plus control traffic. Do not start a write that

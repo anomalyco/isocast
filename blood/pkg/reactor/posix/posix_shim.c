@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -291,7 +292,11 @@ int blood_reactor_add(uint64_t key, int kind, const Address *a, const char *path
     } else if (!rc && s->local) {
         rc = status(blood_ipc_listen(fd, &x.un, &s->node));
         if (!rc) s->path = x.un;
-    } else if (!rc && (bind(fd, &x.sa, len) || (kind == LISTEN && listen(fd, SOMAXCONN)))) rc = status(errno);
+    } else if (!rc) {
+        int reuse = 1;
+        if (kind == LISTEN && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) rc = status(errno);
+        else if (bind(fd, &x.sa, len) || (kind == LISTEN && listen(fd, SOMAXCONN))) rc = status(errno);
+    }
     if (!rc) rc = arm(q, s, kind == DIAL ? WRITE : READ);
     if (rc) { retire(s); return rc; }
     *id = s->id;
@@ -390,7 +395,23 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
 #else
         int fd = accept4(s->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #endif
-        if (fd < 0) return errno == ECONNABORTED ? BLOCK : status(errno);
+        if (fd < 0) {
+            if (errno != EMFILE && errno != ENFILE)
+                return errno == ECONNABORTED ? BLOCK : status(errno);
+            /* A level-triggered listener remains readable until an fd opens.
+             * Back off on process/system-wide exhaustion; keep serving peers. */
+            const struct timespec delay = {0, 10000000};
+            nanosleep(&delay, NULL);
+            return BLOCK;
+        }
+        /* accept returns the lowest free descriptor. Leave headroom for
+         * file opens, device imports and atomic file replacement. */
+        struct rlimit limit;
+        if (s->local && !getrlimit(RLIMIT_NOFILE, &limit) &&
+            limit.rlim_cur != RLIM_INFINITY && (rlim_t)fd + 8 >= limit.rlim_cur) {
+            close(fd);
+            return BLOCK;
+        }
         Options options = {.nodelay = 1};
         int rc = configure(fd, !s->local, &options);
 #ifdef __APPLE__

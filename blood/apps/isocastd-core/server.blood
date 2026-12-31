@@ -5,8 +5,9 @@ priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, version:
     let camera = (setup.sources.find_index { src => src.kind == "camera" }).is_some()
     if (try Worker.media(b, cfg, setup, version, camera)) is .Err(e) {
         std.sys.Stdio.eprintln("media: ${redact.scrub(e.message)}")
-        notice(b, .Failed)
+        notice(b, failure(e.message, false))
     }
+    b.slots.close()
     b.disk.close()
     b.ready.close()
     b.done.store(true, .Release)
@@ -14,19 +15,33 @@ priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, version:
 }
 
 priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
-    needs { Worker, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage,
+    needs { Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage,
         reactor.Reactor } fails { Fault } {
     let .Some(i) = (s.clients.find_index { peer => peer.fd == fd }) else { return }
+    if s.clients[i].pending || s.clients[i].drop || s.clients[i].out.len() >= 65536 { return }
     let buf = [0u8; 16384]
-    let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
-    if status is .Eof { s.clients[i].drop = true }
-    let .Bytes(n) = status else { return }
+    let n = 0u64
+    if s.clients[i].deferred.is_empty() {
+        let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
+        if status is .Eof { s.clients[i].drop = true }
+        let .Bytes(size) = status else { return }
+        n = size
+    } else {
+        n = std.slice.copy_bytes(mut buf, s.clients[i].deferred)
+        s.clients[i].deferred.clear()
+    }
     for j in 0..n {
         let end = s.clients[i].line.feed(buf[j]) ?? { s.clients[i].drop = true; return }
         if !end { continue }
         let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? ""
         rpc(mut s, mut io, fd, line)?
         if s.clients[i].drop { return }
+        // Yield a pipeline to the writer before it fills the bounded outbox.
+        // At most one read's suffix is retained per peer.
+        if s.clients[i].out.len() >= 65536 {
+            if j+1 < n { s.clients[i].deferred = buf[j+1..n].to_vec() }
+            return
+        }
     }
 }
 
@@ -38,7 +53,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
         if !s.clients[i].remote && !s.clients[i].out.is_empty() {
             let drained = flush_queue(mut io, fd, mut s.clients[i].out) ?? { s.clients[i].drop = true; true }
             if s.clients[i].pending == drained {
-                let mode = if drained { reactor.Interest.Read } else { reactor.Interest.ReadWrite }
+                let mode = if drained { reactor.Interest.Read } else { reactor.Interest.Write }
                 reactor.Reactor.set_interest(mut io, fd, mode) ?? { s.clients[i].drop = true }
                 s.clients[i].pending = !drained
             }
@@ -59,6 +74,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
             s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
             s.showing = [r.clone() for r in s.showing if r.0 != fd]
             if s.starting is .Some(reply) && reply.0 == fd { s.starting = .None }
+            if s.splitting is .Some(cut) && cut.0 == fd { s.splitting = .None }
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.clients.swap_remove(i) ?? break
             let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(fd), ticks(), Host.wall())
@@ -66,13 +82,18 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
     }
 }
 
-priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
+priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, snaps: SnapBus)
     needs { Worker, tlsx.Tls, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
     supervise(mut s, mut io)
     let timeout = -1i32
-    if s.link is .Some(u) && u.publisher.next_deadline_us() is .Some(due) {
-        timeout = std.num.min(10000u64, (due.saturating_sub(micros())+999)/1000).to_i32()
+    if s.link is .Some(u) {
+        if !s.demand.broadcast {
+            let left = if u.close_by != 0 { std.num.min(500u64, (u.close_by.saturating_sub(micros())+999)/1000).to_i32() } else { 5i32 }
+            timeout = std.num.min(5i32, left)
+        } else if u.publisher.next_deadline_us() is .Some(due) {
+            timeout = std.num.min(10000u64, (due.saturating_sub(micros())+999)/1000).to_i32()
+        }
     }
     if (s.extensions.any { ext => ext.pid != 0 || ext.retry_at != 0 }) && (timeout < 0 || timeout > 250) { timeout = 250 }
     if s.next_ring > 1 {
@@ -114,6 +135,11 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
         }
     }
     if s.calibration.start != 0 && (timeout < 0 || timeout > 250) { timeout = 250 }
+    let resume = [client.fd for client in s.clients if !client.remote && !client.pending && !client.deferred.is_empty()]
+    for fd in resume { receive(mut s, mut io, fd)? }
+    if !resume.is_empty() { timeout = 0 }
+    pump_snapshots(mut s, snaps)
+    if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
     let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
@@ -132,6 +158,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
             if s.portrait.take() is .Some(u) {
                 if event is .Connected { .. } { u.connected = true }
                 if event is .Closed { .. } { u.failed = true }
+                if u.awaiting_write && event is .Writable { .. } { u.flushed = true }
                 s.portrait = .Some(u)
             }
             continue
@@ -140,6 +167,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
             if s.link.take() is .Some(u) {
                 if event is .Connected { .. } { u.connected = true }
                 if event is .Closed { .. } { u.failed = true }
+                if u.awaiting_write && event is .Writable { .. } { u.flushed = true }
                 s.link = .Some(u)
             }
             continue
@@ -192,6 +220,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
             _ => {},
         }
     }
+    pump_snapshots(mut s, snaps)
     pump_remote(mut s, mut io, mut remote)
     pump_chat(mut s)
     fire_cues(mut s)?
@@ -225,16 +254,36 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
         }
     }
     if s.link.take() is .Some(u) {
-        if !s.demand.broadcast {
-            release_ready(mut u, true)
+        let frame_ticks = mediatime.TICKS_PER_SEC.to_i64() / std.num.max(1u32, s.ctl.setup.canvas.fps).to_i64()
+        if !s.demand.broadcast && !(u.publisher.state() is .Closing | .Offline) && u.close_by == 0 {
+            release_ready(mut u, true, frame_ticks)
             let _ = (try drive(mut io, mut u, mut tls)).is_ok()
             u.publisher.close()
+            u.close_by = micros()+500000
+            u.closing_at = Host.wall()
         }
-        if (try drive(mut io, mut u, mut tls)) is .Err(e) {
+        if !u.flushed && (try drive(mut io, mut u, mut tls)) is .Err(e) {
             u.failed = true
-            std.sys.Stdio.eprintln("stream: ${scrub(s, e.message)}")
+            if s.demand.broadcast { std.sys.Stdio.eprintln("stream: ${scrub(s, e.message)}") }
         }
         let state = u.publisher.state()
+        // Drain closing trailers: on Windows IOCP wait for final Writable;
+        // on POSIX wait briefly (up to 150 ms) for peer EOF or timeout.
+        if !s.demand.broadcast && !u.failed && u.connected && micros() < u.close_by {
+            if s.cfg.os == "windows" {
+                if !u.flushed {
+                    if state is .Offline && u.queue.is_empty() {
+                        u.awaiting_write = true
+                        reactor.Reactor.set_interest(mut io, u.fd, reactor.Interest.ReadWrite) ?? { u.failed = true }
+                    }
+                    if !u.failed { s.link = .Some(u); return }
+                }
+            } else {
+                let peer_done = state is .Offline && u.queue.is_empty() &&
+                    (u.closing_at == 0 || Host.wall().saturating_sub(u.closing_at) >= 150)
+                if !peer_done { s.link = .Some(u); return }
+            }
+        }
         if !s.demand.broadcast || u.failed || state is .Offline {
             let failed = s.demand.broadcast
             let retry = isocast.proto.number(s.ctl.setup.stream.reconnect, "delay_seconds", 0)
@@ -302,23 +351,57 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         if item.config { s.header = move bytes }
         else if s.link.take() is .Some(u) {
             if admitted == 0 { u.publisher.on_tick(micros()) }
-            if item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
+            if u.close_by == 0 && item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
             s.link = .Some(u)
             admitted += 1
-            if admitted >= 16 {
+            if admitted >= 16 && s.replay_saves.is_empty() {
                 reactor.Reactor.signal(b.wake) ?? ()
                 break
             }
         }
     }
     while b.notes.try_recv() is .Ok(msg) { message(mut s, msg)? }
+    if !s.replay_saves.is_empty() {
+        let pending = std.mem.replace(mut s.replay_saves, [])
+        for req in pending {
+            let id = req.client_id
+            if !(s.clients.any { c => c.fd == id && !c.drop }) { continue }
+            match try replay_rpc(mut s, req.method, req.params) {
+                .Ok(v) => { if !req.notification { queue(mut s, id, isocast.proto.success(req.id, v)) } },
+                .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) } },
+            }
+        }
+    }
 }
 
-priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, b: Bridge)
+// Only the current take is mutable. Coalesce rapid scene and marker changes;
+// the terminal manifest is always published after the writer has drained.
+priv fn queue_manifest(mut s: Server, b: Bridge) {
+    if !s.dirty { return }
+    s.dirty = false
+    let .Some(session) = s.ctl.session else { return }
+    let m = session.manifest
+    let item = ManifestUpdate { path: isocast.proto.manifest_path(m), json: isocast.proto.manifest_json(m) }
+    let wake = b.manifest.with { mut slot =>
+        let empty = slot.is_none()
+        slot = .Some(item.clone())
+        empty
+    }
+    if wake && b.disk.try_send(.Persist).is_err() {
+        b.manifest.with { mut slot => slot = .None }
+        s.dirty = true
+    }
+}
+
+priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, snaps: SnapBus, b: Bridge)
     needs { Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
+    // Elevate reactor QoS while media outputs are running so RTMP writes and
+    // control RPCs are not preempted behind heavy CPU workloads.
+    Host.activity(true)
+    defer Host.activity(false)
     let setup = s.ctl.setup.clone()
     let version = s.demand.version
     if s.demand.replaying { setup.stream.enabled = true }
@@ -333,11 +416,12 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
             let result = try {
-                poll(mut s, mut io, mut remote)?
+                poll(mut s, mut io, mut remote, snaps)?
                 viewers(mut s, mut io, mut slots)
                 inbox(mut s, mut io, mut slots, b)?
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
+                queue_manifest(mut s, b)
                 if s.reopen { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
@@ -352,6 +436,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         disk.join_ok()
     }
     inbox(mut s, mut io, mut slots, b)?
+    flush_showing(mut s)
     if error is .Some(e) { fail e.clone() }
     if s.demand.watching == 0 { s.demand.monitors = [Monitor {}; 6] }
     s.portrait_header.clear()
@@ -380,7 +465,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     }
     std.sys.Fs.make_dir_all(cfg.cache) ?? fail fault("ISOCAST_CACHE_DIR directory")
     std.sys.Fs.make_dir_all(cfg.log) ?? fail fault("ISOCAST_LOG_DIR directory")
-    let io = reactor.Reactor.open(reactor.Config {}) ?? fail fault("${Host.label(.Reactor)} open")
+    // Reserve reactor entries for the listener, signals and outgoing sockets
+    // in addition to 512 concurrent control clients.
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 576 }) ?? fail fault("${Host.label(.Reactor)} open")
     defer reactor.Reactor.close(move io)
     let local = reactor.Reactor.listen_unix(mut io, cfg.socket, true) catch { e => fail fault("ISOCAST_SOCKET: $e") }
     if !Host.signals(cfg.socket) { fail fault("signal pipe") }
@@ -394,6 +481,8 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     if dir_path == cfg.setup { dir_path.push(".d") }
     let book = Book { dir: dir_path, private_dirs: platform.private_dirs.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
     let env_key = !key.expose().is_empty()
+    let snaps = snap_bus()
+    defer release_snaps(move snaps)
     let s = Server { env_key, local, book, ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
     s.demand.data_version = Host.wall()*1000
     defer Host.ring_close()
@@ -432,17 +521,28 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     if env_key { s.ctl.keys.push("main") }
     let dest = s.ctl.setup.recording.folder.clone()
     if !dest.is_empty() { recover_folder(mut s.ctl, dest, true) }
-    while !s.exit {
-        if s.demand.running {
-            let b = bridge(io.waker())?
-            defer release_bridge(move b)
-            active(mut s, mut io, mut tls, mut slots, mut remote, b)?
-        } else {
-            poll(mut s, mut io, mut remote)?
-            viewers(mut s, mut io, mut slots)
-            network(mut s, mut io, mut tls)?
-            flush_clients(mut s, mut io)
+    let snap_wake = io.waker()
+    let loop_err: Option<Fault> = .None
+    scope {
+        let snap = fork { snapshot_worker(snaps, snap_wake) }
+        let run = try {
+            while !s.exit {
+                if s.demand.running {
+                    let b = bridge(io.waker())?
+                    defer release_bridge(move b)
+                    active(mut s, mut io, mut tls, mut slots, mut remote, snaps, b)?
+                } else {
+                    poll(mut s, mut io, mut remote, snaps)?
+                    viewers(mut s, mut io, mut slots)
+                    network(mut s, mut io, mut tls)?
+                    flush_clients(mut s, mut io)
+                }
+            }
         }
+        if run is .Err(e) { loop_err = .Some(e) }
+        snaps.jobs.close()
+        snap.join_ok()
     }
     std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()
+    if loop_err is .Some(e) { fail e }
 }

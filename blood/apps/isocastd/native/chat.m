@@ -50,6 +50,7 @@ void iso_chat_stop(void) {
     }
 }
 bool iso_chat_begin(const char *data, size_t len) {
+    if (!data || !len) return false;
     @autoreleasepool {
         NSString *address = [[NSString alloc] initWithBytes:data length:len encoding:NSUTF8StringEncoding];
         NSURL *url = [NSURL URLWithString:address];
@@ -86,8 +87,8 @@ int32_t iso_chat_read(uint8_t *dst, size_t cap) {
         @synchronized(feed) {
             NSData *data = feed->messages.firstObject;
             if (!data) return feed->failed ? -1 : 0;
-            if (data.length > cap) return -1;
-            memcpy(dst, data.bytes, data.length);
+            if (data.length > cap || (data.length && !dst)) return -1;
+            if (data.length) memcpy(dst, data.bytes, data.length);
             feed->total -= data.length;
             [feed->messages removeObjectAtIndex:0];
             return (int32_t)data.length;
@@ -97,13 +98,15 @@ int32_t iso_chat_read(uint8_t *dst, size_t cap) {
 void iso_chat_paint(const uint8_t *pixels, size_t n, uint32_t w, uint32_t h) {
     @autoreleasepool {
         CVPixelBufferRef pb = NULL;
-        if (n && n == (uint64_t)w*h*4 && w && h) {
+        if (pixels && n && w && h && w <= 8192 && h <= 8192 && n == (uint64_t)w*h*4) {
             NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
                                     (id)kCVPixelBufferMetalCompatibilityKey: @YES};
             if (CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb)) return;
             if (CVPixelBufferLockBaseAddress(pb, 0)) { CVPixelBufferRelease(pb); return; }
             uint8_t *dst = CVPixelBufferGetBaseAddress(pb);
-            for (uint32_t y = 0; y < h; y++) memcpy(dst+y*CVPixelBufferGetBytesPerRow(pb), pixels+y*w*4, w*4);
+            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+            size_t row = (size_t)w * 4;
+            for (uint32_t y = 0; y < h; y++) memcpy(dst + (size_t)y * bpr, pixels + (size_t)y * row, row);
             CVPixelBufferUnlockBaseAddress(pb, 0);
         }
         @synchronized([IsoChat class]) {
