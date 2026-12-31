@@ -1,0 +1,440 @@
+namespace isocastd_core
+
+priv const ACCOUNT_METHODS: str = "account_status, account_login_begin, account_login_cancel, account_logout, account_sync"
+
+priv struct ProviderSettings {
+    site: str, client: str, secret: secrets.Secret, mock: str, id: str, key: str,
+}
+priv struct Login {
+    fd: u64, expires: u64, host: str, state: str, verifier: str, peer: u64 = 0,
+    deadline: u64 = 0, request: Vec<u8> = [],
+}
+priv struct Accounts {
+    providers: Vec<ProviderSettings> = [], selected: u64 = 0,
+    login: Option<Login> = .None, serial: u64 = 0, busy: bool = false,
+    job: Option<AccountJob> = .None, client: u64 = 0, id: std.json.Value = .Null,
+    stage: str = "", change: std.json.Value = .Null, status: str = "", deadline: u64 = 0,
+}
+
+priv fn account_settings() -> Vec<ProviderSettings> needs { std.sys.Env } {
+    let out: Vec<ProviderSettings> = []
+    for site in ["twitch", "youtube", "kick"] {
+        let name = std.text.ascii_upper_str(site)
+        let mock = std.sys.Env.var_non_empty("ISOCAST_TEST_${name}_OAUTH") ?? std.sys.Env.var_non_empty("ISOCAST_TEST_OAUTH") ?? ""
+        let test_key = "ISOCAST_TEST_${name}"
+        let live_key = "ISOCAST_$name"
+        let prefix = if mock.is_empty() { live_key.clone() } else { test_key.clone() }
+        let client = std.sys.Env.var_non_empty("${prefix}_CLIENT_ID") ?? ""
+        let secret = std.sys.Env.var_non_empty("${prefix}_CLIENT_SECRET") ?? ""
+        defer std.text.zeroize(mut secret)
+        let id = std.sys.Env.var_non_empty("${prefix}_BROADCASTER_ID") ?? ""
+        // A loopback mock must never be able to read a production grant.
+        let scope = std.enc.hex_32(std.crypto.sha256("$mock\n$client"))
+        out.push(ProviderSettings { site: site.clone(), client, secret: secrets.Secret.new(secret), mock, id, key: "oauth.$site.$scope" })
+    }
+    out
+}
+
+priv fn valid_mock(url: str) -> bool {
+    if url.is_empty() { return true }
+    let view = std.url.parse_view(url) ?? return false
+    let port = view.port ?? return false
+    port != 0 && url == "http://127.0.0.1:$port"
+}
+
+priv fn end_login(mut a: Accounts, mut io: reactor.Loop) needs { reactor.Reactor } {
+    if a.login.take() is .Some(v) {
+        if v.peer != 0 { reactor.Reactor.close_handle(mut io, v.peer) ?? () }
+        reactor.Reactor.close_handle(mut io, v.fd) ?? ()
+        std.text.zeroize(mut v.verifier)
+        std.text.zeroize(mut v.state)
+        v.request.zeroize()
+    }
+}
+
+priv fn account_cancel(mut a: Accounts, mut io: reactor.Loop) needs { reactor.Reactor } {
+    end_login(mut a, mut io)
+    if a.job.take() is .Some(job) { job.request.zeroize() }
+    a.busy = false
+    a.serial += 1
+    a.client = 0
+    a.status = ""
+}
+
+priv fn begin_login(mut a: Accounts, mut io: reactor.Loop, cfg: ProviderSettings)
+    -> std.json.Value needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    if cfg.client.is_empty() { fail wrong_state("account_login_begin: set ISOCAST_${std.text.ascii_upper_str(cfg.site)}_CLIENT_ID to your registered OAuth client ID and restart") }
+    if !valid_mock(cfg.mock) { fail isocast.proto.invalid("account: mock origin must be http://127.0.0.1:port") }
+    let fd = reactor.Reactor.listen_tcp(mut io, "127.0.0.1", 0) ?? fail wrong_state("account: cannot bind loopback callback")
+    errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let addr = reactor.Reactor.local_addr(io, fd) ?? fail wrong_state("account: callback address")
+    let port = addr.port() ?? fail wrong_state("account: callback port")
+    let host = "127.0.0.1:$port"
+    let redirect = "http://$host/callback"
+    let bytes = Vec.zeroed_u8(64)
+    defer bytes.zeroize()
+    Host.random(mut bytes)
+    if std.crypto.ct_eq(bytes[0..32], bytes[32..64]) { fail wrong_state("account: random provider unavailable") }
+    let state = std.enc.base64_str(bytes[0..32], .UrlNoPad)
+    let verifier = std.enc.base64_str(bytes[32..64], .UrlNoPad)
+    errdefer std.text.zeroize(mut verifier)
+    let challenge = platform.pkce_challenge_s256(verifier) ?? fail wrong_state("account: cannot build PKCE challenge")
+    let config = match cfg.site {
+        "twitch" => platform.twitch.oauth_config(cfg.client, redirect, [platform.twitch.MANAGE_BROADCAST.clone()]),
+        "kick" => platform.kick.oauth_config(cfg.client, redirect, [platform.kick.WRITE_CHANNEL.clone(), platform.kick.READ_USER.clone()]),
+        _ => platform.youtube.oauth_config(cfg.client, redirect, [platform.youtube.FORCE_SSL.clone()]),
+    }
+    if !cfg.mock.is_empty() { config.authorize_url = "${cfg.mock}/authorize" }
+    let url = platform.build_authorize_url(config, state, challenge) ?? fail wrong_state("account: invalid OAuth configuration")
+    if cfg.site == "youtube" { url.push("&access_type=offline") }
+    a.serial += 1
+    a.status = "waiting"
+    a.deadline = micros()+120000000
+    a.login = .Some(Login { fd, host, state, verifier, expires: a.deadline })
+    isocast.proto.object([("provider", isocast.proto.string(cfg.site)), ("url", isocast.proto.string(url)),
+        ("authorization_url", isocast.proto.string(url)), ("redirect_uri", isocast.proto.string(redirect)), ("expires_in", isocast.proto.value(120u64))])
+}
+
+// Parse a single origin-form request. Reject duplicate parameters and
+// mismatched Host before considering the code. A stray tab cannot consume
+// the real grant. Only a matching callback closes the one-shot listener.
+priv fn callback_code(text: str, authority: str, expected: str) -> Option<str> {
+    let lines = text.split("\r\n")
+    if lines.len() < 3 { return .None }
+    let fields = lines[0].split(" ")
+    if fields.len() != 3 || fields[0] != "GET" || fields[2] != "HTTP/1.1" || fields[1].contains("#") { return .None }
+    let hosts = 0u64
+    for line in lines[1..] {
+        if line.is_empty() { break }
+        let pair = line.split_once(":") ?? return .None
+        if std.text.ascii_lower_str(pair.before) == "host" {
+            if pair.after.trim() != authority { return .None }
+            hosts += 1
+        }
+    }
+    if hosts != 1 { return .None }
+    let query = fields[1].strip_prefix("/callback?") ?? return .None
+    let code = ""
+    let state = ""
+    let seen: Vec<str> = []
+    for item in query.split("&") {
+        let pair = item.split_once("=") ?? return .None
+        let key = ""
+        std.url.decode_component(pair.before, mut key) ?? return .None
+        if seen.contains(key) || key == "error" || seen.len() > 32 { return .None }
+        if key == "state" { std.url.decode_component(pair.after, mut state) ?? return .None }
+        if key == "code" { std.url.decode_component(pair.after, mut code) ?? return .None }
+        seen.push(key)
+    }
+    if !std.crypto.ct_eq(state, expected) || code.is_empty() || code.len() > 4096 { return .None }
+    .Some(code)
+}
+
+priv fn account_request(serial: u64, url: str, method: str, client: str, bearer: [u8], body: str)
+    -> AccountJob fails { isocast.proto.RpcError } {
+    let endpoint = std.url.parse_view(url) ?? fail wrong_state("account: bad endpoint")
+    let authority = endpoint.host.to_owned()
+    if endpoint.port is .Some(port) { authority.push(":$port") }
+    let path = endpoint.path.to_owned()
+    if endpoint.query is .Some(query) { path.push("?$query") }
+    let request: Vec<u8> = []
+    request.push_str("$method $path HTTP/1.1\r\nHost: $authority\r\nConnection: close\r\nAccept: application/json\r\n")
+    for i in 0..client.len() { if client.byte(i) < 33 || client.byte(i) > 126 { fail wrong_state("account: invalid client ID") } }
+    if !client.is_empty() { request.push_str("Client-Id: $client\r\n") }
+    if !bearer.is_empty() {
+        for ch in bearer { if ch < 33 || ch > 126 { fail wrong_state("account: invalid grant") } }
+        request.push_str("Authorization: Bearer ")
+        request.push_bytes(bearer)
+        request.push_str("\r\nContent-Type: application/json\r\n")
+    } else { request.push_str("Content-Type: application/x-www-form-urlencoded\r\n") }
+    request.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    request.push_str(body)
+    AccountJob { serial, url: url.clone(), request }
+}
+
+priv fn exchange_code(cfg: ProviderSettings, v: Login, code: str, serial: u64)
+    -> AccountJob fails { isocast.proto.RpcError } {
+
+    let body = "grant_type=authorization_code&client_id="
+    defer std.text.zeroize(mut body)
+    std.url.encode_component(mut body, cfg.client)
+    body.push("&redirect_uri=")
+    std.url.encode_component(mut body, "http://${v.host}/callback")
+    body.push("&code=")
+    std.url.encode_component(mut body, code)
+    body.push("&code_verifier=")
+    std.url.encode_component(mut body, v.verifier)
+    token_post(cfg, body, serial)?
+}
+
+priv fn token_post(cfg: ProviderSettings, form: str, serial: u64) -> AccountJob fails { isocast.proto.RpcError } {
+    let url = match cfg.site {
+        "twitch" => platform.twitch.TOKEN_URL.clone(), "kick" => platform.kick.TOKEN_URL.clone(),
+        _ => platform.youtube.TOKEN_URL.clone(),
+    }
+    if !cfg.mock.is_empty() { url = "${cfg.mock}/token" }
+    let body = form.clone()
+    defer std.text.zeroize(mut body)
+    if !cfg.secret.expose().is_empty() {
+        let secret = std.text.from_utf8_slice(cfg.secret.expose()) ?? fail wrong_state("account: invalid client secret")
+        defer std.text.zeroize(mut secret)
+        body.push("&client_secret=")
+        std.url.encode_component(mut body, secret)
+    }
+    account_request(serial, url, "POST", "", [], body)?
+}
+
+priv fn account_event(mut a: Accounts, mut io: reactor.Loop, event: reactor.Event, fd: u64)
+    -> bool needs { Host, reactor.Reactor } {
+    let .Some(v) = a.login.take() else { return false }
+    let now = micros()
+    if event is .Accepted { listener, conn, .. } && listener == v.fd {
+        if v.peer != 0 || now >= v.expires { reactor.Reactor.close_handle(mut io, conn) ?? () }
+        else { v.peer = conn; v.deadline = now+2000000 }
+        a.login = .Some(v)
+        return true
+    }
+    if fd == 0 || fd != v.peer { a.login = .Some(v); return false }
+    let done = event is .Closed { .. }
+    let accepted = false
+    if event is .Readable { .. } {
+        let buf = Vec.zeroed_u8(8192)
+        defer buf.zeroize()
+        match reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof {
+            .Bytes(n) => {
+                v.request.push_bytes(buf[0..n])
+                let text = std.text.from_utf8_slice(v.request) ?? ""
+                defer std.text.zeroize(mut text)
+                done = text.contains("\r\n\r\n") || v.request.len() > 8192
+                if done && now < v.expires && v.request.len() <= 8192 && callback_code(text, v.host, v.state) is .Some(code) {
+                    defer std.text.zeroize(mut code)
+                    if (try exchange_code(a.providers[a.selected], v, code, a.serial)) is .Ok(job) {
+                        a.busy = true
+                        a.job = .Some(job)
+                        a.status = "exchanging"
+                        accepted = true
+                    }
+                }
+            },
+            .Eof => done = true, _ => {},
+        }
+    }
+    if done {
+        let response = if accepted { "HTTP/1.1 200 OK\r\n" } else { "HTTP/1.1 403 Forbidden\r\n" }
+        response.push("Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        let _ = reactor.Reactor.write(mut io, fd, response) ?? reactor.IoStatus.Eof
+        reactor.Reactor.close_handle(mut io, fd) ?? ()
+        v.peer = 0
+        v.request.zeroize()
+        v.request.clear()
+    }
+    a.login = .Some(v)
+    if accepted { end_login(mut a, mut io) }
+    true
+}
+
+// Store the complete grant atomically under a client- and origin-scoped key.
+// Lengths make the payload opaque even for tokens containing separators.
+priv fn read_grant(s: Server, cfg: ProviderSettings) -> Option<platform.TokenSet>
+    needs { std.sys.Fs, secrets.Secrets } fails { isocast.proto.RpcError } {
+    let err = wrong_state("account: cannot read grant; ${store_hint(s)}")
+    let value = stored(s, cfg.key) ?? fail err
+    let .Some(saved) = value else { return .None }
+    defer saved.wipe()
+    let b = saved.expose()
+    if b.len() < 13 { fail err }
+    let end = std.bytes.load_u64_be(b, 0)
+    let stop = std.bytes.load_u32_be(b, 8).to_u64()+12
+    if stop <= 12 || stop > b.len() { fail err }
+    .Some(platform.TokenSet { access_token: secrets.Secret.new(b[12..stop]),
+        refresh_token: if stop < b.len() { .Some(secrets.Secret.new(b[stop..])) } else { .None },
+        expires_at_sec: if end == 0 { .None } else { .Some(end) } })
+}
+
+priv fn save_grant(s: Server, cfg: ProviderSettings, reply: AccountReply, refreshing: bool)
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
+    let token = platform.parse_token_response(reply.body, Host.wall()/1000) ?? fail wrong_state("account: invalid token response")
+    defer token.wipe()
+    let raw: Vec<u8> = []
+    defer raw.zeroize()
+    raw.push_u64_be(token.expires_at_sec ?? 0)
+    raw.push_u32_be(token.access_token.expose().len().to_u32())
+    raw.push_bytes(token.access_token.expose())
+    if token.refresh_token is .Some(refresh) { raw.push_bytes(refresh.expose()) }
+    else if refreshing && read_grant(s, cfg)? is .Some(old) {
+        defer old.wipe()
+        if old.refresh_token is .Some(refresh) { raw.push_bytes(refresh.expose()) }
+    }
+    let value = secrets.Secret.new(raw)
+    defer value.wipe()
+    if raw.len() > 4096 || !persist_secret(s, cfg.key, value, false) { fail wrong_state("account: could not save grant") }
+}
+
+priv fn account_status(s: Server, i: u64) -> std.json.Value
+    needs { Host, secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let cfg = s.accounts.providers[i]
+    let configured = !cfg.client.is_empty() && valid_mock(cfg.mock)
+    let connected = false
+    let expired = false
+    if configured && read_grant(s, cfg)? is .Some(tokens) {
+        defer tokens.wipe()
+        connected = true
+        expired = tokens.needs_refresh(Host.wall()/1000, 0)
+    }
+    let pending = s.accounts.selected == i && (s.accounts.busy || s.accounts.login.is_some())
+    let status = if s.accounts.selected == i && !s.accounts.status.is_empty() { s.accounts.status.clone() }
+        else if !configured { "unconfigured" } else if connected { "connected" } else { "disconnected" }
+    isocast.proto.object([("provider", isocast.proto.string(cfg.site)), ("configured", isocast.proto.value(configured)),
+        ("connected", isocast.proto.value(connected)), ("expired", isocast.proto.value(expired)),
+        ("pending", isocast.proto.value(pending)), ("status", isocast.proto.string(status))])
+}
+
+priv fn account_rpc(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, reactor.Reactor, secrets.Secrets, std.sys.Fs, mediaio.Storage }
+    fails { isocast.proto.RpcError } {
+    let site = isocast.proto.text(req.params, "provider", isocast.proto.text(req.params, "service", ""))
+    if site.is_empty() && req.method == "account_status" {
+        let list: Vec<std.json.Value> = []
+        for i in 0..s.accounts.providers.len() { list.push(account_status(s, i)?) }
+        return isocast.proto.object([("accounts", isocast.proto.array(list))])
+    }
+    if site.is_empty() && req.method == "account_login_cancel" { site = s.accounts.providers[s.accounts.selected].site.clone() }
+    let .Some(i) = (s.accounts.providers.find_index { p => p.site == site }) else {
+        fail isocast.proto.invalid("provider: expected twitch, youtube or kick")
+    }
+    let cfg = s.accounts.providers[i].clone()
+    defer cfg.secret.wipe()
+    if req.method == "account_status" { return account_status(s, i)? }
+    if req.method == "account_login_cancel" || req.method == "account_logout" {
+        if s.accounts.selected == i {
+            if s.accounts.client != 0 { fail wrong_state("account: wait for sync to finish") }
+            account_cancel(mut s.accounts, mut io)
+        }
+        if req.method == "account_logout" && !persist_secret(s, cfg.key, secrets.Secret.new([]), true) {
+            fail wrong_state("account: could not delete grant")
+        }
+        return account_status(s, i)?
+    }
+    if s.accounts.busy || s.accounts.login.is_some() { fail wrong_state("account: finish or cancel the pending operation") }
+    if !valid_mock(cfg.mock) { fail isocast.proto.invalid("account: invalid loopback test origin") }
+    s.accounts.selected = i
+    s.accounts.status = ""
+    if req.method == "account_login_begin" { return begin_login(mut s.accounts, mut io, cfg)? }
+    let token = read_grant(s, cfg)? ?? fail wrong_state("account_sync: sign in first")
+    defer token.wipe()
+    s.accounts.serial += 1
+    s.accounts.change = req.params.clone()
+    s.accounts.stage = "start"
+    next_sync(mut s.accounts, cfg, token, AccountReply { serial: 0 })?
+    s.accounts.client = req.client_id
+    s.accounts.id = req.id.clone()
+    s.accounts.deadline = micros()+30000000
+    s.accounts.busy = true
+    s.accounts.status = "syncing"
+    .Null
+}
+
+priv fn account_dispatch(mut s: Server, mut io: reactor.Loop, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> bool needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    if !ACCOUNT_METHODS.split(", ").contains(req.method) { return false }
+    if req.notification { return true }
+    if !(caller is .LocalPerson { .. }) || s.ctl.shutdown_requested {
+        queue(mut s, req.client_id, isocast.proto.failure(req.id, isocast.proto.denied("account: local person required")))
+        return true
+    }
+    match try account_rpc(mut s, mut io, req) {
+        .Ok(v) => { if !v.is_null() { queue(mut s, req.client_id, isocast.proto.success(req.id, v)) } },
+        .Err(e) => queue(mut s, req.client_id, isocast.proto.failure(req.id, e)),
+    }
+    true
+}
+
+priv fn finish_account(mut s: Server, message: str) {
+    let ok = message.is_empty()
+    s.accounts.busy = false
+    s.accounts.status = if ok { "connected" } else { "failed" }
+    if s.accounts.client != 0 {
+        let v = isocast.proto.object([("synced", isocast.proto.value(true)),
+            ("provider", isocast.proto.string(s.accounts.providers[s.accounts.selected].site))])
+        let text = if ok { isocast.proto.success(s.accounts.id, v) }
+            else { isocast.proto.failure(s.accounts.id, wrong_state(message)) }
+        queue(mut s, s.accounts.client, text)
+        s.accounts.client = 0
+    }
+    s.accounts.change = .Null
+    s.accounts.id = .Null
+}
+
+priv fn consume_account(mut s: Server, reply: AccountReply)
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
+    if reply.status < 200 || reply.status >= 300 { fail wrong_state("account: provider request failed") }
+    let cfg = s.accounts.providers[s.accounts.selected].clone()
+    defer cfg.secret.wipe()
+    if s.accounts.client == 0 || s.accounts.stage == "refresh" {
+        save_grant(s, cfg, reply, s.accounts.client != 0)?
+        if s.accounts.client == 0 { return }
+        s.accounts.stage = "refreshed"
+    }
+    let token = read_grant(s, cfg)? ?? fail wrong_state("account_sync: sign in first")
+    defer token.wipe()
+    next_sync(mut s.accounts, cfg, token, reply)?
+}
+
+priv fn pump_accounts(mut s: Server, mut io: reactor.Loop, bus: AccountBus, timeout: i32)
+    -> i32 needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    let replying = s.accounts.client != 0
+    let now = micros()
+    if (s.accounts.login.is_some() || s.accounts.busy) && now >= s.accounts.deadline {
+        finish_account(mut s, "account: request timed out")
+        account_cancel(mut s.accounts, mut io)
+        s.accounts.status = "expired"
+    }
+    if s.accounts.login is .Some(v) && v.peer != 0 && now >= v.deadline {
+        reactor.Reactor.close_handle(mut io, v.peer) ?? ()
+        if s.accounts.login.take() is .Some(old) {
+            old.peer = 0
+            old.request.zeroize()
+            old.request.clear()
+            s.accounts.login = .Some(old)
+        }
+    }
+    while bus.done.try_recv() is .Ok(reply) {
+        defer reply.body.zeroize()
+        if !s.accounts.busy || s.accounts.serial != reply.serial { continue }
+        match try consume_account(mut s, reply) {
+            .Err(e) => finish_account(mut s, e.message),
+            .Ok(_) => { if s.accounts.job.is_none() { finish_account(mut s, "") } },
+        }
+    }
+    if s.accounts.job.take() is .Some(job) && bus.jobs.try_send(job).is_err() {
+        finish_account(mut s, "account: request queue full")
+    }
+    // The outer loop flushes client outboxes after poll. Never sleep with
+    // the last reply queued when there are no other sources of wakeups.
+    if replying && s.accounts.client == 0 { return 0 }
+    if !s.accounts.busy && s.accounts.login.is_none() { return timeout }
+    let limit = if s.accounts.busy { 50i32 } else { 250i32 }
+    if timeout < 0 { limit } else { std.num.min(timeout, limit) }
+}
+
+test "callback requires the exact authority, one state and one encoded code" {
+    let host = "127.0.0.1:3041"
+    let good = "GET /callback?code=a%2Bb%3D&state=first HTTP/1.1\r\nHost: $host\r\n\r\n"
+    assert callback_code(good, host, "first") == .Some("a+b=")
+    assert callback_code(good, host, "second").is_none()
+    assert callback_code(good, "127.0.0.1:3042", "first").is_none()
+    assert callback_code(good.replace("Host:", "Host: $host\r\nHOST:"), host, "first").is_none()
+    for q in ["state=first&st%61te=x", "state=first&code=b", "state=first&error=denied", "state=first#fragment"] {
+        assert callback_code(good.replace("state=first", q), host, "first").is_none()
+    }
+    assert callback_code(good.replace("GET /", "GET http://$host/"), host, "first").is_none()
+    assert callback_code(good.replace("GET", "POST"), host, "first").is_none()
+}
+
+test "test providers accept only literal IPv4 loopback origins without userinfo or paths" {
+    assert valid_mock("http://127.0.0.1:34123")
+    for url in ["http://localhost:80", "http://127.0.0.1:0", "http://127.0.0.1:32/extra",
+        "http://127.0.0.1:80@other.invalid", "https://127.0.0.1:80", "http://[::1]:80"] {
+        assert !valid_mock(url)
+    }
+}

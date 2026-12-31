@@ -18,6 +18,7 @@
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1282,6 +1283,20 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
         NSData *input = [NSData dataWithBytesNoCopy:(void *)json length:len freeWhenDone:NO];
         id args = [NSJSONSerialization JSONObjectWithData:input options:0 error:NULL];
         if (![args isKindOfClass:NSDictionary.class]) return 0;
+        if ([method isEqual:@"encoder_topology"]) {
+            // Same tier assumptions as media_engines.json. No calibration or device opens.
+            char brand[128] = {0};
+            size_t size = sizeof(brand) - 1;
+            if (sysctlbyname("machdep.cpu.brand_string", brand, &size, NULL, 0) != 0) return 0;
+            NSString *chip = [NSString stringWithUTF8String:brand];
+            if (![chip hasPrefix:@"Apple M"]) return 0;
+            unsigned engines = [chip hasSuffix:@" Ultra"] ? 4 : [chip hasSuffix:@" Max"] ? 2 : 1;
+            NSDictionary *topo = @{@"chip": chip, @"encode_engines": @(engines)};
+            NSData *body = [NSJSONSerialization dataWithJSONObject:topo options:NSJSONWritingWithoutEscapingSlashes error:NULL];
+            if (!body.length || body.length > capacity) return 0;
+            memcpy(dst, body.bytes, body.length);
+            return body.length;
+        }
         if ([method isEqual:@"sync_vst3"]) {
             reconcileHosts(args[@"sources"]);
             return 0;

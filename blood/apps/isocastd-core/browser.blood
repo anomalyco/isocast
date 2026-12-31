@@ -1,0 +1,327 @@
+namespace isocastd_core
+
+// The helper has no daemon API. Its first line carries the location (which
+// can contain credentials); never include it in argv, logs or RPC errors.
+priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
+priv struct PageSpec {
+    id: str, width: u32, height: u32, fps: u32, flags: u32, line: str,
+    unload: bool, refresh: bool, iso: bool,
+}
+priv struct WebPage {
+    spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
+    hidden: i64 = 0, loaded: bool = true, generation: u64 = 0, epoch: u64 = 0,
+    pts: i64 = 0, opened: i64 = 0, started: bool = false, state: u32 = 0,
+}
+priv struct External {
+    pages: Vec<WebPage> = [], inputs: Vec<IngressPicture> = [],
+}
+
+priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Settings, remote: bool, plugin: bool)
+    -> PageSpec needs { Host, std.sys.Fs } fails { Fault } {
+    let id = isocast.proto.text(row, "id", "")
+    let w = isocast.proto.dimension(row, "width", 800)
+    let h = isocast.proto.dimension(row, "height", 600)
+    let fps = isocast.proto.dimension(row, "fps", 30)
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || fps == 0 || fps > 60 {
+        fail fault("sources.$id: browser width and height must be 1..8192 and fps 1..60")
+    }
+    let path = isocast.proto.text(row, "file", "")
+    let raw = isocast.proto.text(row, "url", "").trim().clone()
+    if !raw.is_empty() && !raw.starts_with("http://") && !raw.starts_with("https://") && !raw.starts_with("file://") {
+        fail fault("sources.$id.url: expected http://, https:// or file://")
+    }
+    if raw.is_empty() == path.is_empty() { fail fault("sources.$id: specify exactly one browser file or URL") }
+    let location = ""
+    if !raw.is_empty() {
+        let u = std.url.parse(raw) ?? fail fault("sources.$id.url: invalid browser URL")
+        if !u.userinfo.is_empty() || u.port == .Some(0) { fail fault("sources.$id.url: unexpected credentials or port") }
+        if u.scheme == "file" {
+            if (!u.host.is_empty() && u.host != "localhost") || u.port.is_some() || u.query.is_some() || u.fragment.is_some() {
+                fail fault("sources.$id.url: expected a local file URL")
+            }
+            std.url.decode_segment(u.path, mut path) ?? fail fault("sources.$id.url: invalid file path")
+            if cfg.os == "windows" && path.len() > 3 && path.byte(2) == ':' { path = path[1..].clone() }
+        } else {
+            if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { fail fault("sources.$id.url: expected http, https or file") }
+            if plugin || (remote && !Host.browser_public(u.host)) { fail fault("sources.$id.url: browser destination denied") }
+            location = u.text.clone()
+        }
+    }
+    let file = !path.is_empty()
+    if isocast.proto.flag(row, "own", false) && (!file || remote || plugin) { fail fault("sources.$id.own: trusted local files only") }
+    let flags = if isocast.proto.flag(row, "control_audio", false) { 1u32 } else { 0u32 }
+    if file {
+        if path.starts_with("~/") { path = "${cfg.home}/${path[2..]}" }
+        if path.contains("\0") || !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) {
+            fail fault("sources.$id.file: expected an absolute file path")
+        }
+        location = std.sys.Fs.resolve(path) ?? fail fault("sources.$id.file: cannot resolve browser page")
+        if plugin || !roots.allows(location) { fail fault("sources.$id.file: outside shared folders; use folder_roots_set") }
+        if !((std.sys.Fs.stat(location) ?? fail fault("sources.$id.file: missing page")).kind is .File) {
+            fail fault("sources.$id.file: expected a regular file")
+        }
+        if isocast.proto.flag(row, "own", false) {
+            flags += 2
+        }
+    }
+    let css = isocast.proto.text(row, "css", WEB_CSS)
+    if location.len()+css.len() > 1048560 { fail fault("sources.$id: browser page command too long") }
+    let kind = if file { "file" } else { "url" }
+    let line = "page $kind ${std.enc.hex_str(location)} ${std.enc.hex_str(css.trim())}\n"
+    PageSpec { id, width: w, height: h, fps, flags, line, iso: isocast.proto.flag(row, "iso", false),
+        unload: isocast.proto.flag(row, "shutdown_when_hidden", false), refresh: isocast.proto.flag(row, "refresh_when_shown", false) }
+}
+
+priv fn validate_browser(s: Server, req: isocast.proto.Request, caller: isocast.proto.Caller)
+    needs { Host, std.sys.Fs } fails { Fault } {
+    let change = req.method == "apply" || req.method == "apply_checked"
+    let start = req.method == "start" || req.method == "stream_start" || req.method == "replay_start" ||
+        (req.method == "engine" && isocast.proto.flag(req.params, "running", false))
+    if !change && !start && req.method != "refresh_browser" { return }
+    let raw = s.ctl.setup.raw.clone()
+    if change || req.method == "start" {
+        let full = isocast.proto.get(req.params, "setup")
+        let patch = isocast.proto.get(req.params, "patch")
+        if !full.is_null() { raw = full.clone() }
+        else if change && patch.is_object() { raw = isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
+    }
+    for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        if kind == "browser" {
+            if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
+                fail fault("browser: trusted pages require a local person")
+            }
+            let _ = browser_page(row, s.book.roots, s.cfg, caller is .RemotePeer { .. } | .ObsWebsocket { .. }, caller is .Plugin { .. })?
+        }
+        if kind == "srt" {
+            let addr = isocast.proto.text(row, "url", "")
+            if !addr.is_empty() { let url = source_endpoint(addr)?; url.wipe() }
+        }
+        if (kind == "srt" || kind == "whip") && s.cfg.os != "macos" { fail fault("sources.kind: SRT/WHIP decode requires macOS") }
+    }
+}
+
+priv fn web_slot(setup: isocast.proto.Setup, id: str) -> u32 {
+    let slot = 0u32
+    for src in setup.sources {
+        if src.kind != "browser" { continue }
+        if src.id == id { return slot }
+        slot += 1
+    }
+    33
+}
+
+priv fn close_external(mut x: External) needs { Host, Surfaces } {
+    for p in x.pages { retire_page(p) }
+    x.pages.clear()
+    close_ingress(mut x.inputs)
+}
+
+priv fn open_external(setup: isocast.proto.Setup, cfg: Settings)
+    -> External needs { Host, Surfaces, std.sys.Fs } fails { Fault } {
+    let x = External {}
+    errdefer close_external(mut x)
+    prepare_external(mut x, setup, cfg)?
+    x
+}
+
+priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Settings)
+    needs { Host, Surfaces, std.sys.Fs } fails { Fault } {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let iso = setup.recording.iso
+    let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let keep: Vec<u32> = []
+    let bytes = 0u64
+    for row in rows {
+        if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
+        let spec = browser_page(row, cfg.browser_roots, cfg, false, false)?
+        let slot = web_slot(setup, spec.id)
+        spec.iso = spec.iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(spec.id))
+        let len = spec.width.to_u64()*spec.height.to_u64()*4
+        bytes += len
+        if slot >= 32 || bytes > 268435456 { fail fault("browser: limit of 32 sources or 64 megapixels") }
+        keep.push(slot)
+        if (x.pages.find_index { page => page.slot == slot }) is .Some(j) {
+            let old = x.pages[j].spec
+            if old.id == spec.id && old.width == spec.width && old.height == spec.height && old.fps == spec.fps &&
+                old.flags == spec.flags && old.line == spec.line { x.pages[j].spec = spec; continue }
+            retire_page(x.pages[j])
+            let _ = x.pages.swap_remove(j) ?? fail fault("browser: missing page slot")
+        }
+        let bank = (19700u32+slot).to_u16()
+        let token = frame.Token.new(bank, 0, 1)
+        Surfaces.alloc_bank(bank, 1, spec.width, spec.height, .Bgra8, frame.ColorInfo.bt709()) ?? fail fault("browser: surface allocation")
+        Surfaces.activate(token) ?? { Surfaces.free_bank(bank) ?? (); fail fault("browser: surface lease") }
+        x.pages.push(WebPage { spec, slot, token, pixels: Vec.zeroed_u8(len) })
+    }
+    for p in x.pages { if !keep.contains(p.slot) { retire_page(p) } }
+    x.pages.retain { p => keep.contains(p.slot) }
+    prepare_ingress(mut x.inputs, setup, cfg)?
+}
+
+priv fn retire_page(p: WebPage) needs { Host, Surfaces } {
+    let empty: Vec<u8> = []
+    if p.started { let _ = Host.browser_frame(p.slot, 4, mut empty) }
+    Surfaces.deactivate(p.token) ?? ()
+    Surfaces.free_bank(p.token.bank()) ?? ()
+}
+
+priv fn web_scene(setup: isocast.proto.Setup, i: u64, id: str, depth: u32) -> bool {
+    if depth > 1 || i >= setup.scenes.len() { return false }
+    for item in setup.scenes[i].items {
+        if !item.visible { continue }
+        if item.source == id { return true }
+        if depth == 0 && !item.scene.is_empty() && (setup.scenes.find_index { sc => sc.id == item.scene }) is .Some(j) {
+            if web_scene(setup, j, id, depth+1) { return true }
+        }
+    }
+    if depth == 0 && !setup.canvases.is_empty() {
+        let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+        if i >= scenes.len() { return false }
+        for c in setup.canvases {
+            let layout = isocast.proto.get(scenes[i], c.id)
+            for item in isocast.proto.items(isocast.proto.get(layout, "items")) {
+                if isocast.proto.flag(item, "visible", true) && isocast.proto.text(item, "source", "") == id { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn web_visible(setup: isocast.proto.Setup, d: Demand, p: WebPage) -> bool {
+    if d.covered { return false }
+    if (!p.spec.unload && !p.spec.refresh) || (p.spec.iso && d.record) { return true }
+    for i in 0..setup.scenes.len() {
+        if i == d.scene || d.preview == .Some(i) || (!setup.canvases.is_empty() && (i == d.vertical || d.vertical_preview == .Some(i))) {
+            if web_scene(setup, i, p.spec.id, 0) { return true }
+        }
+    }
+    false
+}
+
+priv fn poll_external(b: Bridge, mut x: External, setup: isocast.proto.Setup, d: Demand, origin: i64, due: i64, starting: bool)
+    -> bool needs { Host, Surfaces, reactor.Reactor } fails { Fault } {
+    let ready = true
+    let empty: Vec<u8> = []
+    for p in mut x.pages {
+        if !p.started {
+            p.opened = due
+            p.started = Host.browser_open(p.slot, p.spec.width, p.spec.height, p.spec.fps, p.spec.flags, p.spec.line, origin, ticks())
+            if !p.started { fail fault("browser: cannot start reader") }
+        }
+        let op = 0u32
+        if web_visible(setup, d, p) {
+            if !p.loaded { op = 3; p.loaded = true }
+            else if p.hidden != 0 && p.spec.refresh { op = 1 }
+            p.hidden = 0
+        } else {
+            if p.hidden == 0 { p.hidden = due }
+            if p.loaded && p.spec.unload && due-p.hidden >= 423360000 { op = 2; p.loaded = false }
+        }
+        if op != 0 { let _ = Host.browser_frame(p.slot, op, mut empty) }
+        if p.generation != d.reload[p.slot.to_u64()] {
+            p.generation = d.reload[p.slot.to_u64()]
+            let _ = Host.browser_frame(p.slot, 1, mut empty)
+        }
+        web_messages(b, p, d)
+        let pts = Host.browser_frame(p.slot, 0, mut p.pixels)
+        if p.epoch != d.epoch || pts < 0 { p.pts = 0 }
+        if pts > 0 && !d.covered && (d.edge == 0 || pts >= d.edge) {
+            Surfaces.write_plane(p.token, 0, p.pixels, p.spec.width*4) ?? fail fault("browser: BGRA upload")
+            p.pts = pts
+            p.epoch = d.epoch
+        }
+        let state = if !p.loaded || d.covered { 0u32 } else if p.pts > 0 { 1u32 } else if pts < 0 { 3u32 } else { 6u32 }
+        if state != p.state { input_notice(b, p.spec.id, state); p.state = state }
+        if starting && p.spec.iso && p.pts == 0 && !d.covered && d.record {
+            if due-p.opened > 1411200000 { fail fault("browser: no initial ISO picture within 10 s; check isocast-browser") }
+            ready = false
+        }
+    }
+    poll_ingress(mut x.inputs, d, origin, due)
+    ready
+}
+
+priv fn external_pictures(x: External, mut live: Vec<LivePicture>, epoch: u64, duration: i64) {
+    for p in x.pages {
+        if p.pts == 0 || p.epoch != epoch { continue }
+        let surface = frame.SurfaceDesc { width: p.spec.width, height: p.spec.height, format: .Bgra8, token: p.token,
+            color: frame.ColorInfo.bt709(), pts: p.pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        live.push(LivePicture { id: p.spec.id.clone(), surface })
+    }
+    for v in x.inputs { if v.last is .Some(pic) && pic.epoch == epoch { live.push(LivePicture { id: v.id.clone(), surface: pic.clone() }) } }
+}
+
+priv fn web_messages(b: Bridge, p: WebPage, d: Demand) needs { Host, reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, p.spec.id)
+    if (p.spec.flags & 1) != 0 {
+        let pair = [0u8; 16]
+        if Host.browser_frame(p.slot, 5, mut pair) > 0 && d.record && !d.paused && !d.covered {
+            notice(b, .WebLoss { bytes, len, epoch: d.epoch, from: std.bytes.load_u64_be(pair, 0).to_i64(),
+                until: std.bytes.load_u64_be(pair, 8).to_i64() })
+        }
+    }
+    if (p.spec.flags & 2) != 0 {
+        let data = [0u8; 4096]
+        let n = Host.browser_frame(p.slot, 6, mut data)
+        if n > 0 && n <= 4096 && !d.covered {
+            // Page messages are best effort. A busy overlay cannot stall
+            // the producer or consume a control command.
+            let _ = b.notes.try_send(.Page { bytes, len, epoch: d.epoch, data, size: n.to_u64() })
+        }
+    }
+}
+
+priv fn web_loss(mut s: Server, id: str, epoch: u64, from: i64, until: i64) {
+    if s.demand.epoch != epoch || s.demand.covered || until <= from { return }
+    let .Some(session) = s.ctl.session.take() else { return }
+    let at = isocast.control.media_tick(session, from).to_f64()/141120000.0
+    let end = isocast.control.media_tick(session, until).to_f64()/141120000.0
+    if end > at {
+        for i in 0..session.manifest.files.len() {
+            let .Some(j) = (session.manifest.files[i].audio.find_index { track => track.source == id }) else { continue }
+            if session.manifest.files[i].audio_stops.len() >= 1024 { continue }
+            let track = if session.manifest.files[i].kind == "iso" { j.to_u32() } else { 0u32 }
+            session.manifest.files[i].audio_stops.push(isocast.proto.AudioStop { source: id.clone(), track,
+                time_seconds: at, resumed_seconds: .Some(end), reason: "Browser audio gap" })
+            s.dirty = true
+        }
+    }
+    s.ctl.session = .Some(session)
+}
+
+priv fn page_message(mut s: Server, id: str, epoch: u64, data: [u8]) {
+    if epoch != s.demand.epoch || s.demand.covered { return }
+    let text = std.text.from_utf8_slice(data) ?? return
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "browser_page", isocast.proto.object([("source", isocast.proto.string(id)), ("message", isocast.proto.string(text))]))
+    for ev in out.events {
+        for client in ev.clients {
+            if (s.clients.any { p => p.fd == client && !p.remote && p.scope == 0 }) { queue(mut s, client, ev.json) }
+        }
+    }
+}
+
+test "hidden shutdown considers nested scenes, staged preview, extra layouts, ISO and Cover" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"page","url":"https://example.invalid/"}],"scenes":[{"id":"empty","items":[]},{"id":"screen","items":[{"source":"page"}]},{"id":"nested","items":[{"scene":"screen"}]},{"id":"other","vertical":{"items":[{"source":"page"}]}}],"vertical":{"width":180,"height":320,"fps":30},"recording":{"program":{"enabled":true}}}"#)?
+    let spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "", unload: true, refresh: false, iso: false }
+    let p = WebPage { spec, slot: 0, pixels: [], token: frame.Token.new(19700, 0, 1) }
+    let d = Demand {}
+    assert !web_visible(setup, d, p)
+    d.preview = .Some(1)
+    assert web_visible(setup, d, p)
+    d.preview = .None
+    d.scene = 2
+    assert web_visible(setup, d, p)
+    d.scene = 0
+    d.vertical = 3
+    assert web_visible(setup, d, p)
+    d.vertical = 0
+    p.spec.iso = true
+    d.record = true
+    assert web_visible(setup, d, p)
+    d.covered = true
+    assert !web_visible(setup, d, p)
+}

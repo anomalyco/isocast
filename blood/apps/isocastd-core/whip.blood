@@ -1,28 +1,31 @@
 namespace isocastd_core
 
 // WHIP publishers own a signalling connection and share the three ICE/DTLS
-// slots with viewers. Keep counters only, never a queue of undecoded payloads.
+// slots with viewers. Each publisher retains at most one partial video unit.
 priv struct Ingress {
+    assembly: VideoAssembly = VideoAssembly {},
     session: str, video: u64 = 0, audio: u64 = 0, bytes: u64 = 0,
     rejected: u64 = 0, frames: u64 = 0, last_media: u64 = 0,
 }
 
-priv fn whip_status(v: Viewer, rx: Ingress, now: u64) -> std.json.Value {
+priv fn whip_status(v: Viewer, rx: Ingress, now: u64) -> std.json.Value needs { Host } {
+    let decoded = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(6, rx.assembly.stream, 0, [], 0) }
     isocast.proto.object([("session", isocast.proto.string(rx.session)),
         ("connected", isocast.proto.value(v.ready && v.peer.is_some())),
         ("ice", isocast.proto.value(v.peer.is_some())), ("elapsed_ms", isocast.proto.value(now.saturating_sub(v.born))),
         ("video_packets", isocast.proto.value(rx.video)), ("audio_packets", isocast.proto.value(rx.audio)),
         ("video_markers", isocast.proto.value(rx.frames)), ("payload_bytes", isocast.proto.value(rx.bytes)),
-        ("rejected", isocast.proto.value(rx.rejected)), ("decoded", isocast.proto.value(false))])
+        ("rejected", isocast.proto.value(rx.rejected)), ("decoded_frames", isocast.proto.value(decoded)), ("decoded", isocast.proto.value(decoded > 0))])
 }
 
-priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64) needs { Rtc } {
+priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64) needs { Host, Rtc } {
     let .Some(rx) = v.ingress.take() else { return }
     // The host's inbound SRTP operation demultiplexes RFC 5761 before
     // unprotect. No unauthenticated packet contributes to media statistics.
     let accepted = false
     if (try Rtc.unprotect_rtcp(slot, data)) is .Ok(raw) && (try rtp.parse_rtp(raw)) is .Ok(p) && !p.payload.is_empty() {
         if p.payload_type == v.video.pt && v.video.pt != 0 {
+            irl_rtp(mut rx.assembly, p)
             rx.video += 1
             if p.marker { rx.frames += 1 }
             accepted = true
@@ -50,6 +53,7 @@ priv fn whip_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
         }
     }
     if req.method != "whip_offer" { fail wrong_state("whip: no publisher on this connection") }
+    check_publisher(s.ctl.setup, slots, req)?
     for t in mut slots { if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req)? } }
     fail wrong_state("whip: three RTC transports already in use")
 }

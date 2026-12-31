@@ -65,6 +65,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
                 s.demand.watching -= 1
                 if !live_output(s) && !s.pinned && !retained(s) { s.demand.running = false }
             }
+            if fd == s.accounts.client { account_cancel(mut s.accounts, mut io) }
             if fd == s.frames_peer {
                 let key = s.frames_id
                 s.frames_peer = 0
@@ -140,6 +141,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
     pump_snapshots(mut s, snaps)
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
     timeout = protocol_timeout(s, timeout)
+    timeout = pump_accounts(mut s, mut io, snaps.accounts, timeout)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
     let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
@@ -159,6 +161,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
             .Connected { conn } | .Readable { conn } | .Writable { conn } | .Closed { conn, .. } => conn,
             _ => 0u64,
         }
+        if account_event(mut s.accounts, mut io, event, fd) { continue }
         if route_event(mut s, mut io, event, fd) { continue }
         if fd != 0 && s.portrait is .Some(link) && link.fd == fd {
             if s.portrait.take() is .Some(u) {
@@ -403,6 +406,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
+    if source_listener(mut s) is .Some(p) { let _ = srt_rpc(mut s, mut io, "srt", p) ?? return ingress_failed(mut s, mut io)? }
+    defer { if s.auto_srt { let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? .Null } }
     // Elevate reactor QoS while media outputs are running so RTMP writes and
     // control RPCs are not preempted behind heavy CPU workloads.
     Host.activity(true)
@@ -416,6 +421,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     let published = version
     if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
+    cfg.browser_roots = s.book.roots.clone()
     cfg.enabled_plugins = [ext.manifest.id.clone() for ext in s.extensions if ext.enabled]
     stream_graph(mut setup)
     let video = program_codec(setup.recording.codec)
@@ -500,6 +506,8 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let snaps = snap_bus()
     defer release_snaps(move snaps)
     let s = Server { env_key, local, book, ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
+    s.accounts.providers = account_settings()
+    defer { account_cancel(mut s.accounts, mut io); for i in 0..s.accounts.providers.len() { s.accounts.providers[i].secret.wipe() } }
     s.demand.data_version = Host.wall()*1000
     defer Host.ring_close()
     defer { let _ = Host.os_rpc("os_close", "{}") }
@@ -556,6 +564,8 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let snap_wake = io.waker()
     let loop_err: Option<Fault> = .None
     scope {
+        let auth = fork { account_worker(snaps.accounts, snap_wake) }
+        defer { snaps.accounts.jobs.close(); auth.join_ok() }
         let snap = fork { snapshot_worker(snaps, snap_wake) }
         let run = try {
             while !s.exit {
