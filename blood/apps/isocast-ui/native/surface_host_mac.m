@@ -941,6 +941,8 @@ static void feed_close(IshFeed *f) {
     for (int i = 0; i < FEED_MAX; i++) if (g_feeds[i] == f) g_feeds[i] = nil;
 }
 // --- Exports for isocast_ui.MacSurfaces. ---
+// The window's loop makes these calls after every turn with no autorelease pool
+// of its own, so whatever one of them autoreleases has to go before it returns.
 
 uint32_t ish_attach(uint64_t host, const uint8_t *fonts, size_t fonts_len) {
     if (g_view) return 1;
@@ -1007,73 +1009,85 @@ uint32_t ish_meter_source(const uint8_t *name, size_t len) {
 }
 
 void ish_video(uint32_t slot, uint32_t picture) {
-    if (feed_for(slot)) return;
-    IshSlot *s = ish_slot(slot, KIND_VIDEO);
-    if (!s || s.row == picture) return;
-    s.row = picture;
-    id surface = picture >= 1 && picture <= g_surfaces.count ? g_surfaces[picture - 1] : nil;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    s.layer.contents = surface == [NSNull null] ? nil : surface;
-    [CATransaction commit];
+    @autoreleasepool {
+        if (feed_for(slot)) return;
+        IshSlot *s = ish_slot(slot, KIND_VIDEO);
+        if (!s || s.row == picture) return;
+        s.row = picture;
+        id surface = picture >= 1 && picture <= g_surfaces.count ? g_surfaces[picture - 1] : nil;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        s.layer.contents = surface == [NSNull null] ? nil : surface;
+        [CATransaction commit];
+    }
 }
 
 // `look`: 1 muted, 2 daylight.
 void ish_meter(uint32_t slot, uint32_t row, uint32_t look) {
-    IshSlot *s = ish_slot(slot, KIND_METER);
-    if (!s) return;
-    s.row = row;
-    s.muted = look & 1;
-    ish_theme(s, look >> 1 & 1, ISH_GROOVE);
+    @autoreleasepool {
+        IshSlot *s = ish_slot(slot, KIND_METER);
+        if (!s) return;
+        s.row = row;
+        s.muted = look & 1;
+        ish_theme(s, look >> 1 & 1, ISH_GROOVE);
+    }
 }
 
 // `look`: 1 running, 2 daylight.
 void ish_timer(uint32_t slot, uint32_t look, uint64_t base_ms, uint64_t since_ms) {
-    IshSlot *s = ish_slot(slot, KIND_TIMER);
-    if (!s) return;
-    ish_theme(s, look >> 1 & 1, ISH_BAR);
-    g_timer_running = look & 1;
-    g_timer_base_ms = base_ms;
-    g_timer_since_ms = since_ms;
-    g_timer_shown = UINT64_MAX;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    ish_timer_text(s);
-    [CATransaction commit];
+    @autoreleasepool {
+        IshSlot *s = ish_slot(slot, KIND_TIMER);
+        if (!s) return;
+        ish_theme(s, look >> 1 & 1, ISH_BAR);
+        g_timer_running = look & 1;
+        g_timer_base_ms = base_ms;
+        g_timer_since_ms = since_ms;
+        g_timer_shown = UINT64_MAX;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        ish_timer_text(s);
+        [CATransaction commit];
+    }
 }
 
 void ish_sync_begin(void) {
-    for (IshSlot *s in g_slots.allValues) s.seen = 0;
+    @autoreleasepool {
+        for (IshSlot *s in g_slots.allValues) s.seen = 0;
+    }
 }
 
 void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, uint32_t visible) {
-    IshSlot *s = g_slots[@(slot)];
-    if (!s) return;
-    s.seen = 1;
-    s.visible = visible;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    // Grown to whole pixels, so nothing shows between a layer and the edge of its hole.
-    CGFloat px = g_view.window.backingScaleFactor ?: 1, l = floor(x * px) / px, t = floor(y * px) / px;
-    CGRect f = CGRectMake(l, t, ceil((x + w) * px) / px - l, ceil((y + h) * px) / px - t);
-    BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, f.size);
-    s.size = CGSizeMake(w, h);
-    s.layer.frame = f;
-    s.layer.bounds = CGRectMake(l - x, t - y, f.size.width, f.size.height);
-    if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
-    s.layer.cornerRadius = radius;
-    s.layer.masksToBounds = radius > 0;
-    s.layer.hidden = !visible;
-    if (s.kind == KIND_METER && visible) ish_meter_layout(s, ish_now());
-    [CATransaction commit];
+    @autoreleasepool {
+        IshSlot *s = g_slots[@(slot)];
+        if (!s) return;
+        s.seen = 1;
+        s.visible = visible;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        // Grown to whole pixels, so nothing shows between a layer and the edge of its hole.
+        CGFloat px = g_view.window.backingScaleFactor ?: 1, l = floor(x * px) / px, t = floor(y * px) / px;
+        CGRect f = CGRectMake(l, t, ceil((x + w) * px) / px - l, ceil((y + h) * px) / px - t);
+        BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, f.size);
+        s.size = CGSizeMake(w, h);
+        s.layer.frame = f;
+        s.layer.bounds = CGRectMake(l - x, t - y, f.size.width, f.size.height);
+        if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
+        s.layer.cornerRadius = radius;
+        s.layer.masksToBounds = radius > 0;
+        s.layer.hidden = !visible;
+        if (s.kind == KIND_METER && visible) ish_meter_layout(s, ish_now());
+        [CATransaction commit];
+    }
 }
 
 void ish_sync_end(void) {
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    for (IshSlot *s in g_slots.allValues) s.layer.hidden = !s.seen || !s.visible;
-    [CATransaction commit];
-    ish_update_link();
+    @autoreleasepool {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (IshSlot *s in g_slots.allValues) s.layer.hidden = !s.seen || !s.visible;
+        [CATransaction commit];
+        ish_update_link();
+    }
 }
 
 uint64_t ish_ticks(void) { return g_ticks; }

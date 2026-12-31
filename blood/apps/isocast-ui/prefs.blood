@@ -1,0 +1,147 @@
+/// How often monitors and projectors are sent a picture, and on Linux how wide a monitor's is.
+/// Kept in isocast-ui.json with whatever else is there; the projector reads its rate from it.
+namespace isocast_ui
+
+pub const PREFS_FILE: str = "isocast-ui.json"
+
+/// Each as the file spells it.
+pub struct Prefs { pub preview_rate: str = "canvas", pub projector_rate: str = "canvas", pub preview_resolution: str = "960" }
+
+priv const PREVIEW_RATES: [(str, str); 2] = [("Match canvas", "canvas"), ("Up to 30 fps", "30")]
+priv const PROJECTOR_RATES: [(str, str); 3] = [("Match canvas", "canvas"), ("Up to 30 fps", "30"), ("Up to 15 fps", "15")]
+priv const RESOLUTIONS: [(str, str); 4] = [("960 px", "960"), ("1280 px", "1280"), ("1920 px", "1920"), ("Match view", "view")]
+/// The widths asked for on Linux. Few of them, so dragging a pane wider rarely starts its feed over.
+priv const WIDTHS: [u32; 7] = [480u32, 640u32, 960u32, 1280u32, 1920u32, 2560u32, 3840u32]
+
+/// Frames a second a monitor asks for; the engine sends no more than the canvas has.
+pub fn Prefs.fps(p: Prefs) -> u32 { if p.preview_rate == "30" { 30u32 } else { 60u32 } }
+
+/// How wide a picture to ask for, for a monitor `px` pixels across.
+pub fn Prefs.width(p: Prefs, px: u32) -> u32 {
+    let most = match p.preview_resolution { "1280" => 1280u32, "1920" => 1920u32, "view" => 3840u32, _ => 960u32 }
+    for w in WIDTHS { if px <= w { return std.num.min(w, most) } }
+    most
+}
+
+priv fn kept(all: std.json.Value, key: str, options: [(str, str)]) -> str {
+    let now = isocast.proto.text(all, key, "")
+    for (_, id) in options { if id == now { return id.clone() } }
+    options[0].1.clone()
+}
+
+/// The preferences in a file's `text`; anything missing or unheard of is what it starts as.
+pub fn read_prefs(text: str) -> Prefs {
+    let all = isocast.proto.parse_json(text) ?? std.json.Value.Null
+    Prefs { preview_rate: kept(all, "preview_rate", PREVIEW_RATES), projector_rate: kept(all, "projector_rate", PROJECTOR_RATES),
+        preview_resolution: kept(all, "preview_resolution", RESOLUTIONS) }
+}
+
+/// `text` with the preferences put in and everything else left as it was. The width is Linux's
+/// alone, so nobody else's file gets one.
+pub fn write_prefs(p: Prefs, text: str, os: std.os.Os) -> str fails { isocast.proto.RpcError } {
+    let all = isocast.proto.parse_json(text)?
+    if !all.is_object() { fail isocast.proto.invalid("expected an object") }
+    all = merge(all, jo([("preview_rate", js(p.preview_rate)), ("projector_rate", js(p.projector_rate))]))
+    if os is .Linux { all = merge(all, jo([("preview_resolution", js(p.preview_resolution))])) }
+    "${all.encode()}\n"
+}
+
+/// Rows of General only one system has: the projector is the Mac's, and only Linux copies every picture.
+priv fn elsewhere(key: str, os: std.os.Os) -> bool { key == "projector-rate" && !(os is .MacOs) || key == "preview-width" && !(os is .Linux) }
+
+priv fn prefs_put(mut m: Model, mut out: Vec<Cmd>, key: str, value: str) {
+    match key {
+        "preview_rate" => m.prefs.preview_rate = value.clone()
+        "projector_rate" => m.prefs.projector_rate = value.clone()
+        "preview_resolution" => m.prefs.preview_resolution = value.clone()
+        _ => return
+    }
+    m.set.failed = ""
+    out.push(.Prefs)
+}
+
+priv fn prefs_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    section(m, mut v, p, "preview", "Preview")
+    line_of(m, mut v, p, "preview-rate", "Preview frame rate") { mut v => prefs_pick(mut v, p, 232.0, PREVIEW_RATES, m.prefs.preview_rate, "preview_rate") }
+    if m.can("projector_list") && !elsewhere("projector-rate", here()) {
+        line_of(m, mut v, p, "projector-rate", "Projector frame rate") { mut v => prefs_pick(mut v, p, 348.0, PROJECTOR_RATES, m.prefs.projector_rate, "projector_rate") }
+    }
+    if !elsewhere("preview-width", here()) {
+        line_of(m, mut v, p, "preview-width", "Preview width") { mut v => prefs_pick(mut v, p, 348.0, RESOLUTIONS, m.prefs.preview_resolution, "preview_resolution") }
+    }
+}
+
+priv fn prefs_pick(mut v: ui.View<Msg>, p: Pal, w: f32, options: [(str, str)], now: str, key: str) {
+    segments(mut v, p, "pick", .Fixed { pt: w }, [(label.clone(), js(id)) for (label, id) in options], js(now), "prefs:$key")
+}
+
+test "preferences keep what else is in their file, and only Linux's gets a width" {
+    let p = read_prefs("{}")
+    assert p.preview_rate == "canvas" && p.projector_rate == "canvas" && p.preview_resolution == "960" && p.fps() == 60u32
+    for (rate, projector, width) in [("30", "30", "1280"), ("canvas", "15", "1920"), ("30", "canvas", "view")] {
+        let want = Prefs { preview_rate: rate.clone(), projector_rate: projector.clone(), preview_resolution: width.clone() }
+        let text = write_prefs(want, "{\"docks_height\":240.5,\"snapping\":{\"distance\":8,\"enabled\":true},\"projector_rate\":\"canvas\",\"later\":null}", .Linux)?
+        let again = read_prefs(text)
+        assert again.preview_rate == rate && again.projector_rate == projector && again.preview_resolution == width && again.fps() == (if rate == "30" { 30u32 } else { 60u32 })
+        let all = isocast.proto.parse_json(text)?
+        assert text.contains("240.5") && look_up(all, "snapping/distance") == jn(8u64) && text.contains("\"later\"")
+        for os in [std.os.Os.MacOs, .Windows] {
+            assert !write_prefs(want, "{}", os)?.contains("preview_resolution")
+            assert write_prefs(want, "{\"preview_resolution\":\"1920\"}", os)?.contains("\"preview_resolution\":\"1920\"")
+        }
+    }
+    // Something else's idea of a value is no value, and a file that isn't ours to read isn't ours to replace.
+    let odd = read_prefs("{\"preview_rate\":30,\"projector_rate\":\"24\",\"preview_resolution\":\"4096\"}")
+    assert odd.preview_rate == "canvas" && odd.projector_rate == "canvas" && odd.preview_resolution == "960"
+    for bad in ["", "[]", "{\"a\":", "7"] { assert (try write_prefs(p, bad, .Linux)).is_err() && read_prefs(bad).fps() == 60u32 }
+}
+
+test "a monitor on Linux asks for the next width up, and no more than it's let" {
+    let p = Prefs {}
+    assert p.width(0u32) == 480u32 && p.width(480u32) == 480u32 && p.width(481u32) == 640u32 && p.width(900u32) == 960u32 && p.width(2400u32) == 960u32
+    p.preview_resolution = "1280"
+    assert p.width(1000u32) == 1280u32 && p.width(1281u32) == 1280u32
+    p.preview_resolution = "1920"
+    assert p.width(3000u32) == 1920u32
+    p.preview_resolution = "view"
+    assert p.width(1921u32) == 2560u32 && p.width(5120u32) == 3840u32
+}
+
+test "General's preview settings work at once, are kept, and are found by what they're called" {
+    let m = live_model()
+    m.caps = ["projector_list"]
+    m.socket = "s"
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Page(.General)))
+    for (key, value) in [("preview_rate", "30"), ("projector_rate", "15"), ("preview_resolution", "1920")] {
+        let out = update(mut m, .Form(.Put { to: "prefs:$key", value: js(value) }))
+        assert out.len() == 1 && out[0] is .Prefs && !m.set.dirty
+    }
+    assert m.prefs.preview_rate == "30" && m.prefs.projector_rate == "15" && m.prefs.preview_resolution == "1920"
+    assert update(mut m, .Form(.Put { to: "prefs:nothing", value: js("30") })).is_empty()
+    for f in wanted_feeds(m, .MacOs) { assert isocast.proto.number(isocast.proto.get(isocast.proto.parse_json(feed_request(f).trim())?, "params"), "fps", 0) == 30 }
+    // The sample and the way back from it are the same window.
+    m.connected = false
+    let _ = update(mut m, .Sample)
+    assert m.mode is .Demo && m.prefs.projector_rate == "15"
+    let _ = update(mut m, .Unsample)
+    assert m.mode is .Live && m.prefs.preview_rate == "30"
+    for (find, key) in [("preview battery", "preview-rate"), ("projector multiview", "projector-rate"), ("preview blurry 1440p", "preview-width")] {
+        let d = demo()
+        let _ = update(mut d, .Settings)
+        let _ = update(mut d, .Form(.Typed { to: "find:", text: find.clone() }))
+        let has = !elsewhere(key, here())
+        assert d.set.hits.contains(key) == has && d.set.hit_pages[Page.General.ix()] == has && unused(d, .General, key) != has
+        provide { std.sys.Host } {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+            settle(mut w, d, mut sh)
+            assert w.rect_of(settings_body(.General).child(key)).is_some() == has
+        }
+    }
+    // An engine without projectors has no rate for them.
+    m.connected = true
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Form(.Typed { to: "find:", text: "projector multiview" }))
+    assert !m.set.hits.contains("projector-rate")
+}
