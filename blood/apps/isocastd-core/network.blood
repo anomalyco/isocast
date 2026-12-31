@@ -2,6 +2,7 @@ namespace isocastd_core
 
 priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
 priv struct Uplink {
+    tls_pending: bool = false,
     tls_slot: u64 = std.u64.MAX, prior_bytes: u64 = 0, fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
     drain_by: u64 = 0, close_by: u64 = 0, awaiting_write: bool = false, flushed: bool = false, closing_at: u64 = 0,
     need_key: bool = false, key_at: u64 = 0,
@@ -113,6 +114,7 @@ priv fn release_ready(mut u: Uplink, flush: bool, frame_ticks: i64) {
 }
 
 priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
+    if u.failed { return }
     if !p.audio || !u.vod { enqueue_one(mut u, p, move bytes); return }
     if u.first.is_none() { return }
     let row = Waiting { stamp: p.pts, item: p, data: bytes }
@@ -194,6 +196,7 @@ priv fn flush_queue(mut io: reactor.Loop, fd: u64, mut out: ipc.Outbox) -> bool 
 
 priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
     needs { reactor.Reactor, tlsx.Tls, Host } fails { Fault } {
+    if u.failed { fail fault("stream: transport needs reconnect") }
     if !u.connected { return }
     u.publisher.on_tick(micros())
     let buf = [0u8; 16384]
@@ -232,6 +235,7 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
                 u.queue.try_push(buf[0..n]) ?? fail fault("TLS outbox")
                 continue
             }
+            u.tls_pending = false
         }
         if !u.ready { break }
         let .Some(part) = u.publisher.out_slice() else { break }
@@ -245,6 +249,7 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
             u.queue.try_push(chunk) ?? fail fault("stream outbox")
             chunk.len()
         } else { tlsx.Tls.write(mut tls[u.tls_slot], chunk) ?? fail fault("RTMPS write") }
+        if u.tls_slot != std.u64.MAX { u.tls_pending = true }
         if n == 0 || !u.publisher.advance(n) { fail fault("RTMP send count") }
     }
     let interest = if blocked || !u.queue.is_empty() { reactor.Interest.ReadWrite } else { reactor.Interest.Read }
@@ -266,6 +271,7 @@ priv fn drive(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>)
 // Each route owns its transport, interleaver, pacing budget, restart deadline
 // and credential. The codec lease is returned before any network I/O.
 priv struct Publish {
+    epoch: u64 = 0,
     id: str, canvas: str, track: u64, spec: isocast.proto.Stream, key: secrets.Secret, vod: bool,
     up: Option<Uplink> = .None, srt_out: Option<SrtOutput> = .None, state: str = "connecting",
     stats: isocast.control.StreamStats = isocast.control.StreamStats {},
@@ -556,12 +562,13 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
                 return out
             }
         }
+        fence_routes(mut s.net, s.demand.epoch)
+        for route in mut routes { route.epoch = s.demand.epoch }
         s.net.routes.retain { d => !(d.done && d.canvas == canvas && (routes.any { row => row.id == d.id })) }
         while !routes.is_empty() { let d = routes.try_remove(0) ?? break; s.net.routes.push(d) }
         s.ctl.vod = s.net.routes.any { d => d.vod }
         s.demand.vod = s.ctl.vod
         s.demand.portrait = s.net.routes.any { d => d.track != 0 }
-        s.net.epoch = s.demand.epoch
     } else {
         for id in only {
             if !(s.net.routes.any { d => d.canvas == canvas && d.id == id && !d.stop }) { fail isocast.proto.invalid("only: expected active destination ids") }
@@ -609,21 +616,37 @@ priv fn route_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, f
     false
 }
 
-priv fn fence_routes(mut net: Network, epoch: u64) {
+priv fn fence_uplink(mut u: Uplink, epoch: u64) needs { Host } {
+    u.main_audio.clear()
+    u.clean_audio.clear()
+    u.pending.clear()
+    u.publisher.set_av_epoch(epoch)
+    // A lease still held after the purge belongs to a partially written
+    // chunk. Neither that chunk nor ciphertext already accepted by TLS can
+    // be spliced across a cut. Retire the transport before the next write.
+    events(mut u)
+    if !u.payloads.is_empty() || !u.queue.is_empty() || u.tls_pending {
+        u.failed = true
+        u.payloads.clear()
+        u.queue.consume(u.queue.len()) ?? ()
+    }
+}
+
+priv fn fence_routes(mut net: Network, epoch: u64) needs { Host } {
     if net.epoch == epoch { return }
-    net.epoch = epoch
     for d in mut net.routes {
         if d.up.take() is .Some(u) {
-            u.main_audio.clear()
-            u.clean_audio.clear()
-            u.pending.clear()
-            u.publisher.set_av_epoch(epoch)
+            fence_uplink(mut u, epoch)
             d.up = .Some(u)
         }
-        // SRT may have retransmits in flight. Reconnect before transmitting
-        // another epoch so an old frame cannot be retransmitted after cover.
-        if d.srt_out.take() is .Some(o) { o.reset = true; d.srt_out = .Some(o) }
+        if d.srt_out.take() is .Some(o) {
+            o.queue = std.VecDeque.new<TsBlock>()
+            o.reset = true
+            d.srt_out = .Some(o)
+        }
+        d.epoch = epoch
     }
+    net.epoch = epoch
 }
 
 priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
@@ -637,7 +660,7 @@ priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
         s.net.headers[track] = bytes.to_vec()
         return
     }
-    if p.epoch < s.demand.epoch || s.net.routes.is_empty() { return }
+    if p.epoch != s.demand.epoch || s.net.routes.is_empty() { return }
     fence_routes(mut s.net, s.demand.epoch)
     let now = micros()
     for d in mut s.net.routes {
@@ -760,7 +783,7 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
     }
     if !u.flushed && (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
     let state = u.publisher.state()
-    if !d.stop && state is .Live {
+    if !u.failed && !d.stop && state is .Live {
         if !d.live || u.idr != 0 { d.idr += 1; u.idr = 0 }
         route_live(mut d, now)
         u.stats.reconnects = d.stats.reconnects
@@ -839,5 +862,30 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             notify(mut s, .StreamStateChanged { state: next, stats })?
         } else { s.ctl.stream_stats = stats }
         s.net.routes.retain { d => !(d.done && d.stop) }
+    }
+}
+
+test "privacy cut keeps drained RTMP and retires plaintext and TLS backlog" {
+    let setup = isocast.proto.from_setup(isocast.proto.parse_json(r#"{"stream":{"server":"rtmp://127.0.0.1/live"}}"#)?)?
+    let net = Network { epoch: 1 }
+    defer clear_network(mut net)
+    for fd in 1u64..4 {
+        let cfg = rtmp.Config { video_config: [1], width: 320, height: 180, fps: 30.0, kbps: 600,
+            main: rtmp.Track { config: [17, 144] } }
+        let .Some(endpoint) = rtmp.parse_url(setup.stream.server) else { assert false; return }
+        let .Some(publisher) = rtmp.Publisher.new(move endpoint, move cfg, rtmp.Options {}) else { assert false; return }
+        let u = Uplink { fd, publisher, queue: ipc.Outbox.new(128)?, tls_pending: fd == 3 }
+        let p = Sample { token: frame.Token.new(1, 0, 1), len: 3, pts: 0, epoch: 1, key: true, config: false, audio: false, output: 0 }
+        u.pending.push(Waiting { stamp: 0, item: p, data: [1, 2, 3] })
+        if fd == 2 { u.queue.try_push("chunk")? }
+        net.routes.push(Publish { epoch: 1, id: "$fd", canvas: "main", track: 0, spec: setup.stream.clone(),
+            up: .Some(u), key: secrets.Secret.new([]), vod: false, start: 0 })
+    }
+    provide { Host.Disabled } { fence_routes(mut net, 2) }
+    assert net.epoch == 2
+    for d in net.routes {
+        let .Some(u) = d.up else { assert false; return }
+        assert d.epoch == 2 && u.queue.is_empty() && u.pending.is_empty()
+        assert u.failed == (u.fd != 1)
     }
 }

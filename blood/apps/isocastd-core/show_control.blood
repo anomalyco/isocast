@@ -77,7 +77,8 @@ priv fn osc_rpc(mut inputs: ShowInputs, mut io: reactor.Loop, method: str, p: st
         let tcp = isocast.proto.flag(p, "tcp", false)
         let raw = isocast.proto.get(p, "allow")
         let allow = isocast.proto.strings(raw)
-        if !raw.is_null() && (!raw.is_array() || raw.len() != allow.len() || allow.is_empty() || allow.len() > 128) {
+        if !raw.is_array() || raw.len() != allow.len() || allow.is_empty() || allow.len() > 128 ||
+            (allow.any { path => !path.starts_with("/isocast/") || path.len() <= 9 || path.len() > 256 }) {
             fail isocast.proto.invalid("allow: expected 1..128 exact OSC addresses")
         }
         if inputs.port != port || tcp != (inputs.tcp != 0) {
@@ -142,11 +143,35 @@ priv fn show_request(s: Server, address: str, value: Option<f64>, label: str, mi
     isocast.proto.Request { method, params: p, id: isocast.proto.value(0u64) }
 }
 
+// Both OSC transports are unauthenticated. A mapping cannot grant authority
+// to uncover, start/interrupt outputs, write a replay or open a microphone.
+priv fn osc_permitted(allow: Vec<str>, address: str, req: isocast.proto.Request) -> bool {
+    if !allow.contains(address) { return false }
+    match req.method {
+        "cover" => isocast.proto.flag(req.params, "on", false),
+        "switch_scene" | "take" | "marker" | "data_set" => true,
+        _ => false,
+    }
+}
+
+test "OSC requires an exact grant and can only raise Cover" {
+    let path = "/isocast/cover"
+    let req = isocast.proto.Request { method: "cover", params: isocast.proto.object([("on", isocast.proto.value(true))]), id: .Null }
+    assert !osc_permitted([], path, req)
+    assert osc_permitted([path.clone()], path, req)
+    req.params = isocast.proto.object([("on", isocast.proto.value(false))])
+    assert !osc_permitted([path.clone()], path, req)
+    for name in ["start", "request_stop", "pause", "split", "stream_start", "stream_stop", "replay_save"] {
+        req.method = name.clone()
+        assert !osc_permitted([path.clone()], path, req)
+    }
+}
+
 priv fn show_action(mut s: Server, address: str, value: Option<f64>, label: str, midi_input: bool) -> bool
     needs { Host, mediaio.Storage, std.sys.Fs, secrets.Secrets } {
     if s.ctl.shutdown_requested || address.len() > 256 || label.len() > 512 { return false }
-    if !midi_input && !s.net.controls.allow.is_empty() && !s.net.controls.allow.contains(address) { return false }
     let req = show_request(s, address, value, label, midi_input) ?? return false
+    if !midi_input && !osc_permitted(s.net.controls.allow, address, req) { return false }
     let by = if midi_input { "midi" } else { "osc" }
     let caller = isocast.proto.Caller.Plugin { id: by, scopes: [req.method.clone()] }
     let out = isocast.control.Outcome { reply: .Immediate("") }

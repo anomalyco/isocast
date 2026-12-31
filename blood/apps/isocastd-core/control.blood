@@ -1,6 +1,7 @@
 namespace isocastd_core
 
 priv struct Client {
+    frame_epoch: u64 = 0, frame_started: bool = false,
     remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
     pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, deferred: Vec<u8> = [], drop: bool = false, pending: bool = false }
 priv struct Server {
@@ -19,7 +20,7 @@ priv struct Server {
     unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
     microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], recording_roots: Vec<str> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
-    reopen: bool = false, showing: Vec<(u64, u64, u64, str)> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
+    reopen: bool = false, showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
     buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "",
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
@@ -34,6 +35,7 @@ priv fn queue(mut s: Server, client: u64, text: str) {
     if text.is_empty() { return }
     for peer in mut s.clients {
         if peer.fd != client { continue }
+        if peer.frame_epoch != 0 { peer.frame_started = true }
         if peer.out.is_empty() && text.len() >= 262144 && text.len() <= 2097152 {
             peer.out = ipc.Outbox.new((text.len()+1).to_u32()) ?? { peer.drop = true; return }
         }
@@ -90,11 +92,9 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.levels = [Level {}; 32]
                 let filters = excluded_apps(s.ctl.setup)
                 if filters != s.exclusions && s.demand.running {
-                    s.demand.epoch += 1
-                    s.demand.edge = ticks()
-                    clear_private_queues(mut s)
-                    if out.reply is .Immediate(text) && !text.is_empty() {
-                        s.showing.push((client, s.demand.epoch, Host.wall(), text.clone()))
+                    privacy_cut(mut s)
+                    if !setup_failed && out.reply is .Immediate(text) && !text.is_empty() {
+                        await_draw(mut s, client, text)
                     }
                 }
                 s.exclusions = filters
@@ -212,8 +212,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
             .SetCover(c) => {
                 s.demand.covered = c.on
                 s.demand.cover_time = 0.0
-                s.demand.edge = ticks()
-                s.demand.epoch += 1
+                privacy_cut(mut s)
                 if s.ctl.session is .Some(take) && !take.manifest.covers.is_empty() {
                     let idx = take.manifest.covers.len()-1
                     let span = take.manifest.covers[idx]
@@ -227,11 +226,10 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                     if (try atomic(kept, isocast.proto.object([("since", isocast.proto.value(c.since)), ("revision", isocast.proto.value(c.revision)),
                         ("reason", isocast.proto.string(c.reason))]).encode())).is_err() { unsaved = true }
                     if !unsaved && s.demand.running && out.reply is .Immediate(text) && !text.is_empty() {
-                        s.showing.push((client, s.demand.epoch, Host.wall(), text.clone()))
+                        await_draw(mut s, client, text)
                     }
                 } else { std.sys.Fs.remove(kept) ?? () }
                 s.levels = [Level {}; 32]
-                clear_private_queues(mut s)
             },
             .SetDebug(debug) => {
                 s.demand.debug = debug.enabled
@@ -248,11 +246,11 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 } else if unsaved { queue(mut s, dest, manifest_error(json)) }
                 else { queue(mut s, dest, json) }
             },
-            .Exit => { s.demand.portrait = false; s.pinned = false; s.exit = true },
+            .Exit => { flush_showing(mut s); s.demand.portrait = false; s.pinned = false; s.exit = true },
             _ => {},
         }
     }
-    if out.reply is .Immediate(text) && !(s.showing.any { job => job.0 == client && job.3 == text }) &&
+    if out.reply is .Immediate(text) && !(s.showing.any { job => job.peer == client && job.text == text }) &&
         !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) &&
         !(s.splitting is .Some(cut) && cut.0 == client && cut.1 == text) {
         let reply = if unsaved { manifest_error(text) } else { text.clone() }
@@ -406,15 +404,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], r
     }
 }
 
-priv fn flush_showing(mut s: Server) needs { Host } {
-    while !s.showing.is_empty() {
-        let (peer, _, when, text) = s.showing.try_remove(0) ?? break
-        let reply = std.json.Value.parse(text) ?? continue
-        let elapsed = std.num.max(1u64, Host.wall().saturating_sub(when))
-        let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
-        queue(mut s, peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
-    }
-}
+priv struct Showing { peer: u64, epoch: u64, on: bool, when: u64, text: str, camera: Option<CameraDraw> = .None }
 
 priv fn message(mut s: Server, msg: Notice)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
@@ -488,7 +478,7 @@ priv fn message(mut s: Server, msg: Notice)
             let offset = at.to_f64()/s.ctl.setup.canvas.fps.to_f64()
             if portrait { s.portrait_offset = offset } else { s.ctl.stream_offset = offset }
         },
-        .CoverApplied { epoch, drawn, active, take, file_slot, .. } => {
+        .CoverApplied { epoch, drawn, active, take, file_slot, on } => {
             let at = cover_slot_seconds(file_slot, s.ctl.setup.canvas.fps)
             while !s.cover_edges.is_empty() && s.cover_edges[0].0 <= epoch {
                 let (_, edge_on, edge_take, idx) = s.cover_edges.try_remove(0) ?? break
@@ -508,14 +498,7 @@ priv fn message(mut s: Server, msg: Notice)
                     s.ctl.session = .Some(current)
                 }
             }
-            while !s.showing.is_empty() && s.showing[0].1 <= epoch {
-                let (peer, _, when, text) = s.showing.try_remove(0) ?? break
-                if !drawn { queue(mut s, peer, text); continue }
-                let reply = std.json.Value.parse(text) ?? continue
-                let elapsed = std.num.max(1u64, Host.wall().saturating_sub(when))
-                let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
-                queue(mut s, peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
-            }
+            confirm_draw(mut s, epoch, on, drawn)
         },
         .Committed { take, samples, index_bytes, bytes, available } => {
             if s.ctl.session is .Some(current) && current.manifest.take_index == take {
@@ -714,7 +697,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         let .Some(access) = s.clients[peer].access else { s.clients[peer].drop = true; return }
         let pin = isocast.remote.Fingerprint.parse(s.clients[peer].remote_id) ?? { s.clients[peer].drop = true; return }
         let .Some(device) = s.remote.db.get(pin) else { s.clients[peer].drop = true; return }
-        caller = .RemotePeer { id: pin.hex(), name: device.label.clone() }
+        caller = .RemotePeer { id: pin.hex(), name: device.label.clone(), can_apply: access.may_call(s.remote.db, "apply", .MethodOnly) }
         let policy = if req.method == "vst3_list" { isocast.remote.Policy.Vst3List(isocast.proto.flag(req.params, "rescan", false)) } else { isocast.remote.Policy.MethodOnly }
         if !access.may_call(s.remote.db, req.method, policy) ||
             isocast.proto.authorize(caller, req.method, req.params).is_err() {
@@ -727,7 +710,8 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else { s.clients[peer].drop = true; return }
         let ext = s.extensions[k]
         let grants = ext.manifest.permissions.methods
-        if !isocast.library.may_call(grants, req.method) {
+        if !isocast.library.may_call(grants, req.method) || (req.method == "start" &&
+            !isocast.proto.get(req.params, "setup").is_null() && !isocast.library.may_call(grants, "apply")) {
             queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("${req.method}: plugin needs a grant for this method")))
             return
         }
@@ -764,7 +748,19 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         }
         return
     }
+    if req.method == "remote_pair_cancel" {
+        if (try check_cancel(s, caller, req.params)) is .Err(e) {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+            return
+        }
+        req.params = .Null
+    }
     if account_dispatch(mut s, mut io, caller, req) { return }
+    let privacy_notes: Vec<str> = []
+    caller = prepare_install(s, caller, mut req, mut privacy_notes) catch { e => {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+        return
+    } }
     if (try validate_browser(s, req, caller)) is .Err(error) {
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, error.message)))) }
         return
@@ -828,20 +824,6 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             req.params = assigned(params, "setup", clean)
         }
     }
-    let privacy_notes: Vec<str> = []
-    if req.method == "apply" && live_output(s) && !s.hidden.is_empty() {
-        let patch = isocast.proto.get(req.params, "patch")
-        let full = isocast.proto.get(req.params, "setup")
-        if patch.is_null() != full.is_null() {
-            let doc = if patch.is_null() { full.clone() } else { isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
-            let kept = preserve_hidden(s, doc, !patch.is_null(), mut privacy_notes) catch { e => {
-                queue(mut s, id, isocast.proto.failure(req.id, e))
-                return
-            } }
-            let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
-            req.params = isocast.proto.merge_patch(params, isocast.proto.object([("setup", kept)]))
-        }
-    }
     // A session boundary is transactional: a rejected project or split must
     // leave the previous take usable, including its command waiters.
     let checkpoint: Option<isocast.control.Controller> = if req.method == "start" || req.method == "split" { .Some(s.ctl.clone()) } else { .None }
@@ -884,10 +866,6 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
         }
     } else { out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall()) }
-    if !privacy_notes.is_empty() && out.reply is .Immediate(text) {
-        let result = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "result")
-        if result.is_object() { out.reply = .Immediate(isocast.proto.success(req.id, isocast.proto.merge_patch(result, isocast.proto.object([("notes", isocast.proto.value(privacy_notes))])))) }
-    }
     if prior_srt is .Some(before) && (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         for entry in imported {
             if !persist_secret(s, entry.account, entry.key, false) {
@@ -910,6 +888,12 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         }
     }
     book_rpc(mut s, mut out, caller, req)
+    if !privacy_notes.is_empty() && out.reply is .Immediate(text) {
+        let result = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "result")
+        let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
+        for note in privacy_notes { notes.push(isocast.proto.string(note)) }
+        if result.is_object() { out.reply = .Immediate(isocast.proto.success(req.id, assigned(result, "notes", isocast.proto.array(notes)))) }
+    }
     if !prior.is_null() && prior != output_spec(s.ctl.setup.raw) { s.reopen = true }
     if req.method == "stream_start" && out.reply is .Immediate(raw) {
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")

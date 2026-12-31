@@ -66,7 +66,7 @@ typedef struct {
     uint32_t node, width, height, fourcc, format, capacity, buffers;
     uint16_t bank;
     uint64_t epoch;
-    int64_t duration;
+    int64_t duration, cutoff_ns;
     char target[128];
     Device *devices;
     size_t count, capacity_devices;
@@ -83,6 +83,13 @@ static uint32_t generations[STREAMS], serials[STREAMS];
 
 static int64_t ticks(int64_t ns) {
     return ns / 1000000000 * TICKS + ns % 1000000000 * TICKS / 1000000000;
+}
+
+static int64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 ||
+        ts.tv_sec > (INT64_MAX - ts.tv_nsec) / 1000000000LL) return -1;
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 static int64_t now(void) {
@@ -344,6 +351,21 @@ static void arm(Capture *c, int seconds, long ns) {
     if (pw_loop_update_timer(c->loop, c->timer, &value, NULL, false) < 0) c->health.offline = 1;
 }
 
+static const int64_t lead = 100000000LL;
+
+/* Test the producer clock before importing a buffer or adjusting its PTS.
+ * An old/undated frame is an ordinary drop, not a DMA negotiation failure. */
+static bool fresh(const Capture *c, struct spa_buffer *buffer) {
+    if (!c->cutoff_ns) return true;
+    const struct spa_meta_header *h = spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(*h));
+    if (!h || h->pts <= c->cutoff_ns || (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) return false;
+    // Target presentation can lead receipt by up to 100 ms. Discount the
+    // same lead at the privacy edge so a pre-cut frame cannot cross it.
+    int64_t received = monotonic_ns();
+    return received > 0 && received <= INT64_MAX - lead &&
+           h->pts <= received + lead && h->pts - lead > c->cutoff_ns;
+}
+
 static void process(void *data) {
     Capture *c = data;
     struct pw_buffer *buffer;
@@ -351,6 +373,12 @@ static void process(void *data) {
         struct spa_buffer *b = buffer->buffer;
         bool empty = !b || !b->n_datas || !b->datas;
         bool dma = !empty && b->datas[0].type == SPA_DATA_DmaBuf;
+        if (!empty && !fresh(c, b)) {
+            ++c->health.dropped;
+            c->gap = true;
+            pw.stream_queue_buffer(c->stream, buffer);
+            continue;
+        }
         bool retry = c->modifier && !dma;
         bool ok = false;
         if (!c->health.paused && !c->health.offline && !retry && !empty && c->format) {
@@ -516,6 +544,10 @@ int32_t blood_pwcap_open(int32_t fd, uint32_t node, uint32_t width, uint32_t hei
     c->duration = ((int64_t)TICKS * den + num / 2) / num;
     c->capacity = capacity;
     c->epoch = epoch;
+    if (epoch > 1) {
+        int64_t opened = monotonic_ns();
+        c->cutoff_ns = opened > lead ? opened - lead : INT64_MAX;
+    }
     int rc = c->duration ? connect_remote(c, fd) : BAD;
     if (!rc) {
         pthread_mutex_lock(&table);
@@ -593,7 +625,12 @@ int32_t blood_pwcap_health(uint64_t key, Health *out) {
 int32_t blood_pwcap_set_epoch(uint64_t key, uint64_t epoch) {
     Capture *c = acquire(key);
     if (!c) return INVALID;
-    if (c->epoch != epoch) { discard(c); c->epoch = epoch; }
+    if (c->epoch != epoch) {
+        discard(c);
+        c->cutoff_ns = monotonic_ns();
+        if (c->cutoff_ns <= 0) c->cutoff_ns = INT64_MAX;
+        c->epoch = epoch;
+    }
     pw.thread_loop_unlock(c->thread);
     return 0;
 }

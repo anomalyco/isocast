@@ -1,5 +1,22 @@
 namespace isocastd_core
 
+priv fn remote_hello(stamp: str) -> isocast.remote.Hello fails { Fault } {
+    let build = identity(stamp)
+    let commit = isocast.proto.text(build, "commit", "unknown")
+    // Unstamped local development builds may talk to one another.
+    if commit == "unknown" && isocast.proto.text(build, "provenance", "") == "release" {
+        fail fault("remote: missing release commit")
+    }
+    isocast.remote.Hello.new(PRODUCT, commit) ?? fail fault("remote: invalid build identity")
+}
+
+test "remote Hello matches the stamped daemon and refuses unversioned releases" {
+    let hello = remote_hello("abc123:7:release")?
+    assert hello == isocast.remote.Hello.new(PRODUCT, "abc123")?
+    assert (try remote_hello("unknown:8:release")).is_err()
+    assert (try remote_hello("unknown::dev")).is_ok()
+}
+
 priv fn remote_open(s: Server, anchor: Vec<u8>) -> tlsx.Conn
     needs { Host, secrets.Secrets, tlsx.Tls, std.sys.Fs, mediaio.Storage } fails { Fault } {
     let anchors: Vec<Vec<u8>> = []
@@ -60,7 +77,7 @@ priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
         if !complete { continue }
         let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? fail fault("remote frame: invalid UTF-8")
         if s.clients[i].access.is_none() {
-            let hello = isocast.remote.Hello.new("0.0.18", "portable") ?? fail fault("build")
+            let hello = remote_hello(s.cfg.stamp)?
             if !slot.anchor.is_empty() && !slot.paired {
                 accept_ticket(mut s, i, slot.anchor, line)?
                 slot.paired = true
@@ -119,6 +136,7 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
     if pos < n { tlsx.Tls.feed_rx(mut c, buf[pos..n]) ?? fail fault("TLS input") }
     let .Some(encrypted) = slot.encrypted.take() else { fail fault("missing TLS queue") }
     for _ in 0..128 {
+        if s.clients[i].drop { fail fault("remote: stream retired") }
         if !flush_queue(mut io, fd, mut encrypted)? { break }
         let count = tlsx.Tls.take_tx(mut c, mut buf) ?? fail fault("TLS output")
         if count > 0 { encrypted.try_push(buf[0..count]) ?? fail fault("TLS output limit"); continue }
@@ -138,7 +156,7 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
             s.clients[i].remote_id = pin.hex()
             if slot.anchor.is_empty() {
                 if s.remote.db.get(pin).is_none() { fail fault("untrusted remote") }
-                let hello = isocast.remote.Hello.new("0.0.18", "portable") ?? fail fault("build")
+                let hello = remote_hello(s.cfg.stamp)?
                 s.clients[i].out.try_push(hello.to_frame()) ?? fail fault("Hello")
             }
             slot.ready = true
@@ -147,14 +165,18 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
         if !s.clients[i].out.is_empty() {
             let written = tlsx.Tls.write(mut c, s.clients[i].out.peek()) ?? fail fault("remote write")
             if written == 0 { break }
+            if s.clients[i].frame_epoch != 0 { s.clients[i].frame_started = true }
             s.clients[i].out.consume(written) ?? fail fault("remote write count")
             continue
         }
+        // Plaintext, TLS output and the socket outbox have all drained.
+        s.clients[i].frame_epoch = 0
+        s.clients[i].frame_started = false
         let got = tlsx.Tls.read(mut c, mut buf) ?? fail fault("remote read")
         if got == 0 { break }
         remote_data(mut s, mut io, mut slot, i, buf[0..got])?
     }
-    let pending = !encrypted.is_empty() || !s.clients[i].out.is_empty()
+    let pending = !encrypted.is_empty() || !s.clients[i].out.is_empty() || s.clients[i].frame_epoch != 0
     if pending != s.clients[i].pending {
         reactor.Reactor.set_interest(mut io, fd, if pending { .ReadWrite } else { .Read }) ?? fail fault("remote readiness")
         s.clients[i].pending = pending

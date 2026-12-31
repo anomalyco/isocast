@@ -49,6 +49,110 @@ priv fn unique(mut out: Vec<Problem>, mut ids: Vec<str>, path: str, id: str) {
     else { ids.push(id.clone()) }
 }
 
+// Walk the lossless layouts: the main projection omits children and canvas
+// overrides. Disabled filters and hidden items can become visible while on air.
+priv struct CoverGraph {
+    scenes: Vec<std.json.Value>, path: Vec<str> = [], checked: Vec<str> = [], media: Vec<str> = [],
+}
+
+// A mask is sampled by raw_layer, either directly or via a visible item
+// in a mask scene. Audio-only and suppressed surfaces cannot supply it.
+priv fn cover_picture(s: Setup, id: str) -> bool {
+    let i = s.sources.find_index { row => row.id == id } ?? return false
+    match s.sources[i].kind {
+        "color" | "solid" | "test_pattern" | "ramp10" => true,
+        "media" => {
+            let rows = items(get(s.raw, "sources"))
+            if i >= rows.len() { return false }
+            let files = strings(get(rows[i], "files"))
+            files.len() == 1 && !files[0].is_empty() && !files[0].ascii_lower_str().ends_with(".wav")
+        },
+        _ => false,
+    }
+}
+
+priv fn cover_filters(s: Setup, mut g: CoverGraph, filters: std.json.Value) fails { RpcError } {
+    for f in items(filters) {
+        if text(f, "kind", "") != "source_mask" { continue }
+        let source = text(f, "mask_source", "")
+        let scene = text(f, "mask_scene", "")
+        if source.is_empty() == scene.is_empty() { fail invalid("expected one mask_source or mask_scene") }
+        if scene.is_empty() {
+            cover_node(s, mut g, source, false)?
+            if !cover_picture(s, source) { fail invalid("mask source $source has no cover picture") }
+        } else {
+            cover_node(s, mut g, scene, true)?
+            let i = s.scenes.find_index { row => row.id == scene } ?? fail invalid("unknown mask scene $scene")
+            if !(s.scenes[i].items.any { it => it.visible && cover_picture(s, it.source) }) {
+                fail invalid("mask scene $scene has no cover picture")
+            }
+        }
+    }
+}
+
+priv fn cover_items(s: Setup, mut g: CoverGraph, rows: std.json.Value, depth: u64) fails { RpcError } {
+    if depth > 64 { fail invalid("items nested too deeply") }
+    for row in items(rows) {
+        let source = text(row, "source", "")
+        let scene = text(row, "scene", "")
+        if !source.is_empty() { cover_node(s, mut g, source, false)? }
+        if !scene.is_empty() { cover_node(s, mut g, scene, true)? }
+        cover_filters(s, mut g, get(row, "filters"))?
+        let children = get(row, "children")
+        if !children.is_null() { cover_items(s, mut g, children, depth+1)? }
+    }
+}
+
+priv fn cover_layout(s: Setup, mut g: CoverGraph, layout: std.json.Value) fails { RpcError } {
+    cover_items(s, mut g, get(layout, "items"), 0)?
+    cover_filters(s, mut g, get(layout, "filters"))?
+}
+
+priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { RpcError } {
+    let key = if scene { "scene:$id" } else { "source:$id" }
+    if g.checked.contains(key) { return }
+    if g.path.contains(key) || g.path.len() >= 64 { fail invalid("cyclic or too deep dependency at $key") }
+    g.path.push(key.clone())
+    if scene {
+        let i = s.scenes.find_index { row => row.id == id } ?? fail invalid("unknown scene $id")
+        if i >= g.scenes.len() { fail invalid("missing layout for scene $id") }
+        let row = g.scenes[i]
+        cover_layout(s, mut g, row)?
+        // Both scene.<canvas>.items and scene.canvases.<canvas>.items
+        // are in use. Inspect even layouts without a currently active output.
+        for layouts in [row.clone(), get(row, "canvases")] {
+            if layouts is .Object { values, .. } {
+                for j in 0..values.len() {
+                    let layout = values.get(j)
+                    if !get(layout, "items").is_null() { cover_layout(s, mut g, layout)? }
+                }
+            }
+        }
+    } else {
+        let i = s.sources.find_index { row => row.id == id } ?? fail invalid("unknown source $id")
+        let src = s.sources[i]
+        match src.kind {
+            "display" | "window" | "camera" | "application" | "srt" | "rtmp" | "whip" =>
+                fail invalid("capture source $id is not a safe cover"),
+            "media" => g.media.push(id.clone()),
+            // The covered compositor receives no live or chat surfaces.
+            _ => {},
+        }
+        cover_filters(s, mut g, src.filters)?
+    }
+    let _ = g.path.pop() ?? fail invalid("missing cover dependency")
+    g.checked.push(key)
+}
+
+/// Resolve again at render time: an edited file can bypass RPC validation.
+pub fn cover_media(s: Setup) -> Vec<str> fails { RpcError } {
+    let id = text(s.cover, "scene", "")
+    if id.is_empty() { return [] }
+    let g = CoverGraph { scenes: items(get(s.raw, "scenes")) }
+    cover_node(s, mut g, id, true)?
+    g.media
+}
+
 pub fn validate(s: Setup) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if s.version != 1 { issue(mut out, "version", "expected 1") }
@@ -144,22 +248,7 @@ pub fn validate(s: Setup) -> Vec<Problem> {
             if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
         }
     }
-    let safe = text(s.cover, "scene", "")
-    if !safe.is_empty() {
-        if !scenes.contains(safe) { issue(mut out, "cover.scene", "unknown scene $safe") }
-        // Check hidden layers too. A cover must never expose a captured screen.
-        for scene in s.scenes {
-            if scene.id != safe { continue }
-            for it in scene.items {
-                if !it.scene.is_empty() { issue(mut out, "cover.scene", "nested scene ${it.scene} is not a safe cover") }
-                for src in s.sources {
-                    if src.id == it.source && (src.kind == "display" || src.kind == "window" || src.kind == "camera" || src.kind == "application") {
-                        issue(mut out, "cover.scene", "capture source ${src.id} is not a safe cover")
-                    }
-                }
-            }
-        }
-    }
+    if (try cover_media(s)) is .Err(e) { issue(mut out, "cover.scene", e.message) }
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
     if !s.preview_scene.is_empty() && !scenes.contains(s.preview_scene) { issue(mut out, "preview_scene", "unknown scene") }
     out
@@ -310,5 +399,36 @@ test "validation reports multiple invalid paths, preserves unrelated fields and 
     for path in ["canvas.width", "canvas.fps", "recording.program.encoder.codec", "recording.program.encoder.container",
         "sources.one.id", "scenes.a.id", "scenes.a.items.source", "active_scene"] {
         assert paths.contains(path)
+    }
+}
+
+test "Cover follows hidden and canvas items, masks and scene cycles" {
+    let base = parse_json(r#"{"version":1,"name":"test","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"fill","kind":"color"},{"id":"cam","kind":"display"}],"scenes":[{"id":"safe","items":[{"source":"fill"}]},{"id":"air","items":[{"source":"cam"}]}],"cover":{"scene":"safe"}}"#)?
+    assert validate(from_setup(base)?).is_empty()
+    for change in [
+        r#"{"sources":[{"id":"fill","filters":[{"kind":"source_mask","enabled":false,"mask_source":"cam"}]}]}"#,
+        r#"{"sources":[{"id":"fill","filters":[{"kind":"source_mask","mask_scene":"air"}]}]}"#,
+        r#"{"sources":[{"id":"fill","filters":[{"kind":"source_mask","mask_scene":"safe"}]}]}"#,
+        r#"{"sources":[{"id":"fill","filters":[{"kind":"source_mask","mask_source":"gone"}]}]}"#,
+        r#"{"scenes":[{"id":"safe","items":[{"scene":"safe"}]}]}"#,
+        r#"{"scenes":[{"id":"safe","vertical":{"items":[{"source":"cam","visible":false}]}}]}"#,
+        r#"{"scenes":[{"id":"safe","canvases":{"portrait":{"items":[{"children":[{"source":"cam"}]}]}}}]}"#,
+    ] {
+        let setup = from_setup(setup_patch(base, parse_json(change)?))?
+        assert (validate(setup).any { p => p.path == "cover.scene" })
+    }
+}
+
+test "cover skips non-picture items but never accepts them as masks" {
+    let base = parse_json(r#"{"sources":[{"id":"art","kind":"color"},{"id":"other","kind":"media","files":["music.wav"]}],"scenes":[{"id":"safe","items":[{"source":"art"},{"source":"other"}]},{"id":"mask","items":[{"source":"other"}]}],"cover":{"scene":"safe"}}"#)?
+    for kind in ["media", "browser", "chat", "tone", "mic", "app_audio"] {
+        let row = object([("id", string("other")), ("kind", string(kind))])
+        let doc = setup_patch(base, object([("sources", array([row]))]))
+        let _ = cover_media(from_setup(doc)?)?
+        for patch in [r#"{"sources":[{"id":"art","filters":[{"kind":"source_mask","mask_source":"other"}]}]}"#,
+                      r#"{"sources":[{"id":"art","filters":[{"kind":"source_mask","mask_scene":"mask"}]}]}"#] {
+            let masked = from_setup(setup_patch(doc, parse_json(patch)?))?
+            assert (try cover_media(masked)).is_err()
+        }
     }
 }
