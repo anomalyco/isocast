@@ -1,9 +1,9 @@
 # `blood/mcp` — Standalone `isocast-mcp` (Blood v0.0.28)
 
-An optional, standalone, `libSystem.B.dylib`-only sync-stdio MCP server for
-Isocast written in Blood `v0.0.28` using only Blood `std` (zero external
-packages, zero custom FFI, zero GUI frameworks, zero entitlements). `cargo
-build` does not depend on Blood or anything in this directory.
+An optional, standalone sync-stdio MCP server for Isocast written in Blood
+`v0.0.28`. macOS and Linux use only Blood `std` (only `libSystem.B.dylib`
+on macOS). Windows uses a native pipe client. `cargo build` does not depend
+on Blood or anything in this directory.
 
 ## Layout
 
@@ -24,6 +24,8 @@ build` does not depend on Blood or anything in this directory.
   Unix socket (`ISOCAST_SOCKET` or `isocast_protocol::api::socket_path()`
   default), 32 MiB response cap, stale-socket probe before sending, and buffer
   shrinking after large replies.
+- `native/win.c` — Windows-only path normalization, SID lookup, peer
+  authentication and named pipe I/O for `ipc.blood`.
 - `tools.blood` — the 7 compact tools (`overview`, `apply`, `snapshot`,
   `history`, `search`, `call`, `run`) and `--tools chat` (`read_chat`).
 - `history.blood` — `history` action routing and `history_undo` ownership guard
@@ -72,8 +74,8 @@ codesign --force --sign - out/isocast-mcp
 isocast-mcp [--tools compact|chat|all] [--engine NAME]
 ```
 
-- On Unix, connects to `isocastd` only when a daemon-backed tool is called; policy checks
-  run before connecting. If `isocastd` is stopped, returns a clean error
+- Connects to `isocastd` only when a daemon-backed tool is called. Policy
+  checks run before connecting. If `isocastd` is stopped, returns a clean error
   without launching it (`shutdown_if_idle` returns `{"stopped":true}`).
 - `run` delegates to `isocast --engine local mcp`, so QuickJS scripts enforce the
   host `isocast` binary's `call_engine_for_mcp` policy. The explicit engine
@@ -84,12 +86,8 @@ isocast-mcp [--tools compact|chat|all] [--engine NAME]
   `hotkeys_input`.
 - Windows: an empty `ISOCAST_SOCKET` is unset. The default logical path is
   `%LOCALAPPDATA%\Isocast\isocastd.sock`, falling back to the user profile's
-  `AppData\Local`. For this or another logical path the server uses
-  `isocast.exe` when installed: the platform client owns the SID-bound pipe
-  name and server checks. Without it, offline resources and search remain
-  available and daemon calls give installation guidance.
-- For an explicitly selected trusted local byte-mode pipe
-  (`ISOCAST_SOCKET=\\.\pipe\NAME`), MCP uses `std.sys.Fs` directly, opening
-  one duplex connection per RPC. The override names the endpoint itself;
-  it bypasses logical-path resolution. Remote UNC paths are never opened
-  as files by the pipe transport.
+  `AppData\Local`. The local server derives the pipe name from the current
+  user's SID and the canonical, case-folded logical path, just like `isocast-ctl`.
+  An explicit `\\.\pipe\NAME` skips hashing. Both forms verify the pipe owner,
+  server PID and live server's user SID before sending any request. Each RPC
+  opens a fresh connection. Remote UNC endpoints are rejected.

@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include "../../../pkg/reactor/posix/recv_bytes.h"
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
@@ -676,7 +677,7 @@ static bool transfer(int fd, void *bytes, size_t size, bool writing, uint64_t de
     uint8_t *p = bytes;
     while (size) {
         if (!waitIO(fd, writing ? POLLOUT : POLLIN, deadline)) return false;
-        ssize_t n = writing ? send(fd, p, size, MSG_DONTWAIT) : recv(fd, p, size, MSG_DONTWAIT);
+        ssize_t n = writing ? send(fd, p, size, MSG_DONTWAIT) : blood_recv_bytes(fd, p, size, MSG_DONTWAIT);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) return false;
         size -= (size_t)n;

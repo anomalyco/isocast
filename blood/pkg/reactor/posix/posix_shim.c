@@ -18,6 +18,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/event.h>
+#include "recv_bytes.h"
 #else
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -366,7 +367,12 @@ int blood_reactor_recv(uint64_t key, uint64_t id, int udp, Address *addr, void *
     struct iovec v = {dst, cap};
     struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1};
     if (udp) { msg.msg_name = &x; msg.msg_namelen = sizeof(x); }
-    ssize_t n = recvmsg(s->fd, &msg, 0);
+    ssize_t n;
+#ifdef __APPLE__
+    if (s->local) n = blood_recv_bytes(s->fd, dst, cap, 0);
+    else
+#endif
+        n = recvmsg(s->fd, &msg, 0);
     if (n < 0) return status(errno);
     if (msg.msg_flags & MSG_TRUNC) return TOO_LARGE;
     if (udp) decode(&x, addr);
