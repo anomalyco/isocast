@@ -17,7 +17,7 @@ priv struct Server {
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
-    microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], project_root: str = "", project_path: str = "",
+    microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], recording_roots: Vec<str> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
     reopen: bool = false, showing: Vec<(u64, u64, u64, str)> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
@@ -100,6 +100,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.exclusions = filters
                 s.staged = .Null
                 room_config(mut s)
+                note_recording_root(mut s, s.ctl.setup.recording.folder)
+                s.plan.roots_dirty = true
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
             },
@@ -111,6 +113,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 if manifest.take_index == 1 { std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail fault("create project folder: $dir") }
                 s.project_path = dir.clone()
                 s.project_root = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
+                note_recording_root(mut s, s.project_root)
+                s.plan.roots_dirty = true
                 s.project_json = isocast.proto.object([("version", isocast.proto.value(1u64)),
                     ("id", isocast.proto.string(manifest.session)), ("prefix", isocast.proto.string((std.path.file_name_in(std.path.host_flavor(), dir) ?? "").strip_suffix("Untitled") ?? "")),
                     ("session", isocast.proto.string(manifest.session))]).encode()
@@ -672,6 +676,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             }
             let dir = std.path.parent_in(std.path.host_flavor(), manifest.folder) ?? fail fault("invalid recording folder")
             if manifest.folder.len() > 960 { fail fault("recording folder too long") }
+            note_recording_root(mut s, dir)
             let seconds = isocast.proto.get(req.params, "seconds").as_f64() ?? 0.0
             s.demand.reserve_bytes = preflight(mut s.ctl, preview.setup, dir, manifest, seconds)?
         }
@@ -729,7 +734,8 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         caller = .Plugin { id: ext.manifest.id.clone(), scopes: grants.clone() }
         if req.method == "list_projects" {
             let rows: Vec<std.json.Value> = []
-            if !ext.recordings.is_empty() && !s.project_path.is_empty() && ext.root == s.project_root {
+            if !ext.recordings.is_empty() && !s.project_path.is_empty() &&
+                (ext.root == s.project_root || ext.roots.contains(canonical_root_path(s.project_root))) {
                 let info = project_info(s.project_path)
                 let project = isocast.proto.text(info, "id", "")
                 let takes: Vec<isocast.proto.Manifest> = []
@@ -796,6 +802,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, err.message))))
         return
     }
+    if req.method == "start" { refresh_plugins(mut s, mut io) }
     if s.book.settle != 0 && !isocast.proto.flag(req.params, "live", false) &&
         (req.method == "apply" || req.method == "shutdown" || req.method == "history_checkpoint" || req.method == "history_restore" ||
          req.method == "history_undo" || req.method == "hotkeys_set" || req.method.starts_with("library_")) { history_timer(mut s, true) }
@@ -858,7 +865,12 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         }
     } else if PORTABLE_METHODS.split(", ").contains(req.method) || (req.method == "preview" && canvas != "main") {
         match try portable_rpc(mut s, mut io, mut out, caller, req) {
-            .Ok(v) => { if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) } },
+            .Ok(v) => {
+                if req.method == "remote_revoke" || req.method == "remote_disable" || req.method == "remote_set_role" {
+                    prune_revoked_cues(mut s)
+                }
+                if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) }
+            },
             .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
         }
     } else if OS_METHODS.split(", ").contains(req.method) {

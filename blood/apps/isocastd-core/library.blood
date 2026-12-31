@@ -155,6 +155,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     atomic("$dir/library.json", lib.to_json()) ?? fail isocast.proto.invalid("library: write failed")
     s.book.lib = lib
     s.book.collection = current(s.book.lib, .Collection)
+    s.plan.roots_dirty = true
     if method == "library_delete" {
         let path = if kind == .Collection { "$dir/collections/$id.toml" } else { "$dir/profiles/$id.json" }
         std.sys.Fs.remove(path) ?? ()
@@ -162,12 +163,91 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
 }
 
-priv fn files(mut s: Server, method: str, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+priv fn expand_home_path(s: Server, raw: str) -> str {
+    if raw.starts_with("~/") || (s.cfg.os == "windows" && raw.starts_with("~\\")) {
+        return "${s.cfg.home}/${raw[2..raw.len()]}"
+    }
+    if raw == "~" { return s.cfg.home.clone() }
+    raw.clone()
+}
+
+// Reject UNC, Windows device namespaces, raw traversal and non-local paths
+// before any filesystem call (such as Fs.resolve).
+priv fn validate_raw_local_path(s: Server, raw: str, field: str) -> str fails { isocast.proto.RpcError } {
+    let expanded = expand_home_path(s, raw)
+    let _ = isocast.library.validate_local_path(expanded, s.cfg.os == "windows") catch {
+        _ => fail isocast.proto.invalid("$field: expected an absolute local path without traversal")
+    }
+    expanded
+}
+
+priv fn resolve_local_path(s: Server, raw: str, field: str) -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let checked = validate_raw_local_path(s, raw, field)?
+    let resolved = std.sys.Fs.resolve(checked) ?? fail isocast.proto.invalid("$field: cannot resolve path")
+    let _ = isocast.library.validate_local_path(resolved, s.cfg.os == "windows") catch {
+        _ => fail isocast.proto.denied("$field: resolves outside local paths")
+    }
+    resolved
+}
+
+// Authorize an output directory against allowed_roots before creating any
+// missing subdirectories, resolving both the deepest existing ancestor and
+// the final directory so symlinks and reparse points cannot escape.
+priv fn authorize_output_dir(s: Server, raw: str, allowed_roots: Vec<str>, field: str, create: bool)
+    -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let checked = validate_raw_local_path(s, raw, field)?
+    let flavor = std.path.host_flavor()
+    let probe = checked.clone()
+    let existing = ""
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        if std.sys.Fs.exists(probe) ?? false {
+            existing = probe.clone()
+            break
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { break }
+        if parent == probe || parent.is_empty() { break }
+        probe = parent
+    }
+    if existing.is_empty() { fail isocast.proto.denied("$field: outside allowed folders") }
+    let anc = std.sys.Fs.resolve(existing) ?? fail isocast.proto.denied("$field: outside allowed folders")
+    let _ = isocast.library.validate_local_path(anc, s.cfg.os == "windows") catch {
+        _ => fail isocast.proto.denied("$field: resolves outside local paths")
+    }
+    if !((std.sys.Fs.stat(anc) ?? fail isocast.proto.invalid("$field: invalid parent")).kind is .Dir) {
+        fail isocast.proto.invalid("$field: expected a directory")
+    }
+    if !isocast.library.is_within(anc, allowed_roots) {
+        fail isocast.proto.denied("$field: outside allowed folders")
+    }
+    if !create {
+        if existing != checked {
+            fail isocast.proto.invalid("$field: output folder must already exist")
+        }
+        return anc
+    }
+    std.sys.Fs.make_dir_all(checked) ?? fail isocast.proto.invalid("$field: cannot create folder")
+    let resolved = std.sys.Fs.resolve(checked) ?? fail isocast.proto.invalid("$field: cannot resolve folder")
+    let _ = isocast.library.validate_local_path(resolved, s.cfg.os == "windows") catch {
+        _ => fail isocast.proto.denied("$field: resolves outside local paths")
+    }
+    if !((std.sys.Fs.stat(resolved) ?? fail isocast.proto.invalid("$field: invalid folder")).kind is .Dir) {
+        fail isocast.proto.invalid("$field: expected a directory")
+    }
+    if !isocast.library.is_within(resolved, allowed_roots) {
+        fail isocast.proto.denied("$field: outside allowed folders")
+    }
+    resolved
+}
+
+priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     if method == "folder_roots_set" {
         let dirs: Vec<str> = []
         if !isocast.proto.get(p, "folders").is_array() { fail isocast.proto.invalid("folders: expected array") }
         for folder in isocast.proto.strings(isocast.proto.get(p, "folders")) {
-            let dir = std.sys.Fs.resolve(folder) ?? fail isocast.proto.invalid("folders: cannot resolve folder")
+            let dir = resolve_local_path(s, folder, "folders")?
             if !((std.sys.Fs.stat(dir) ?? fail isocast.proto.invalid("folders: not found")).kind is .Dir) { fail isocast.proto.invalid("folders: expected directory") }
             dirs.push(dir)
         }
@@ -176,16 +256,33 @@ priv fn files(mut s: Server, method: str, p: std.json.Value) -> std.json.Value n
         atomic("${s.book.dir}/roots.json", std.json.encode(dirs)) ?? fail isocast.proto.invalid("folders: write failed")
         s.book.roots = next
     }
-    let roots = [path.clone() for path in s.book.roots.get()]
+    let hide_recordings = false
+    let rec_roots: Vec<str> = []
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$method: plugin not enabled")
+        if ext.recordings.is_empty() {
+            hide_recordings = true
+            rec_roots = all_recording_roots(s)
+        }
+    }
+    let roots = [path.clone() for path in s.book.roots.get() if !hide_recordings || !path_in_recording_roots(s, path, rec_roots)]
     if method != "files_list" { return isocast.proto.object([("folders", isocast.proto.value(roots)), ("roots", isocast.proto.value(roots))]) }
-    let path = std.sys.Fs.resolve(isocast.proto.text(p, "path", "")) ?? fail isocast.proto.invalid("path: cannot resolve folder")
+    let path = resolve_local_path(s, isocast.proto.text(p, "path", ""), "path")?
     if !s.book.roots.allows(path) { fail isocast.proto.denied("path: outside shared folders") }
+    if hide_recordings && path_in_recording_roots(s, path, rec_roots) {
+        fail isocast.proto.denied("path: plugin needs recordings grant to list recording folders")
+    }
     let all = mediaio.Storage.list_dir(path) ?? fail isocast.proto.invalid("path: cannot list folder")
     let entries: Vec<isocast.library.FileEntry> = []
     for item in all {
         if !(item.kind is .File | .Dir) { continue }
         let full = "$path/${item.name}"
-        let info = std.sys.Fs.stat(full) ?? continue
+        let resolved_full = std.sys.Fs.resolve(full) ?? continue
+        if !s.book.roots.allows(resolved_full) { continue }
+        if hide_recordings && (path_in_recording_roots(s, full, rec_roots) || path_in_recording_roots(s, resolved_full, rec_roots)) {
+            continue
+        }
+        let info = std.sys.Fs.stat(resolved_full) ?? continue
         entries.push(isocast.library.FileEntry { name: item.name.clone(), path: full, folder: item.kind is .Dir, size: .Some(info.len) })
     }
     let page = isocast.library.filter_entries(entries, isocast.proto.strings(isocast.proto.get(p, "extensions")), isocast.proto.flag(p, "folders_only", false), isocast.proto.number(p, "limit", 2000))
@@ -194,6 +291,7 @@ priv fn files(mut s: Server, method: str, p: std.json.Value) -> std.json.Value n
         rows.push(isocast.proto.object([("name", isocast.proto.string(item.name)), ("path", isocast.proto.string(item.path)), ("folder", isocast.proto.value(item.folder)), ("size", isocast.proto.value(item.size))]))
     }
     let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    let show_parent = s.book.roots.allows(parent) && (!hide_recordings || !path_in_recording_roots(s, parent, rec_roots))
     isocast.proto.object([("entries", isocast.proto.array(rows)), ("truncated", isocast.proto.value(page.truncated)), ("path", isocast.proto.string(path)),
-        ("parent", if s.book.roots.allows(parent) { isocast.proto.string(parent) } else { std.json.Value.Null })])
+        ("parent", if show_parent { isocast.proto.string(parent) } else { std.json.Value.Null })])
 }

@@ -125,7 +125,7 @@ priv fn is_secret_json_key(k: str, allow_bare_key: bool) -> bool {
     if allow_bare_key && eq_ci(k, "key") { return true }
     if eq_ci(k, "stream_key") || eq_ci(k, "streamkey") || eq_ci(k, "stream-key")
         || eq_ci(k, "password") || eq_ci(k, "passwd") || eq_ci(k, "passphrase")
-        || eq_ci(k, "secret") || eq_ci(k, "token") || eq_ci(k, "authorization")
+        || eq_ci(k, "secret") || eq_ci(k, "token") || eq_ci(k, "authorization") || eq_ci(k, "proxy-authorization")
         || eq_ci(k, "cookie") || eq_ci(k, "credential") || eq_ci(k, "sdp")
         || eq_ci(k, "apikey") || eq_ci(k, "api_key") || eq_ci(k, "accesstoken")
         || eq_ci(k, "privatekey") || eq_ci(k, "authtoken") || eq_ci(k, "sessiontoken")
@@ -179,7 +179,7 @@ priv fn check_rpc_input(args: [str], tty: bool) -> Result<(), str> needs { std.s
             },
         }
         let s = scrubber_new()
-        let result = check_and_learn_json(mut s, doc.root(), true, 0)
+        let result = check_and_learn_json(mut s, doc.root(), call, 0)
         scrubber_clear(mut s)
         match result {
             .Err(e) => return .Err(e.clone()),
@@ -197,6 +197,9 @@ test "refuse credential JSON before local or delegated calls" {
         }
         assert check_rpc_input(["call", "websocket_enable", "{\"pa\\u0073sword\":\"x\"}"], false).is_err()
         assert check_rpc_input(["call", "websocket_enable", "{\"port\":4455}"], true).is_ok()
+        assert check_rpc_input(["call", "library_import_obs", "{\"profile\":\"X\",\"stream_key\":true,\"token\":null}"], false).is_ok()
+        assert check_rpc_input(["data", "set", "item", "{\"key\":\"x\"}"], false).is_ok()
+        assert check_rpc_input(["apply", "{\"stream\":{\"key\":\"x\"}}"], false).is_err()
         assert check_rpc_input(["websocket", "enable", "--password"], true).is_ok()
         assert check_rpc_input(["setup", "init", "--output", "-"], true).is_ok()
         assert check_rpc_input(["record", "start", "-"], true).is_err()
@@ -230,7 +233,7 @@ priv fn check_and_learn_json(
                 return .Err("duplicate JSON key \"$ks\"")
             }
             keys.insert(ks.clone(), 1)
-            if ks == "no_password" && f.value.as_bool().is_some() { continue }
+            if f.value.is_null() || f.value.as_bool().is_some() { continue }
             if is_secret_json_key(ks, in_stream) {
                 sens = true
                 if f.value.as_str() is .Some(sv) {
@@ -288,65 +291,185 @@ priv fn match_live_key(src: [u8], at: u64) -> u64 {
     if e - ks >= 10 { e } else { 0 }
 }
 
-/// Scrub `rtmp(s)://` userinfo, query/fragment, and `/(live|x|app)/<16+>` key
-/// segments while keeping plain ingest server URLs like `rtmps://host/app`.
-priv fn scrub_rtmp_and_live(raw: str) -> str {
-    let has_live = raw.contains("live_")
-    let has_rtmp = raw.contains("://")
-    if !has_live && !has_rtmp { return raw.clone() }
-    let b = std.bytes.Bytes.with_capacity(raw.len())
-    b.push_str(raw)
-    let src = b.view_of()
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' }
+
+priv fn skip_hspace(src: [u8], start: u64) -> u64 {
+    let i = start
+    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    i
+}
+
+/// First byte inside a quoted or backslash-quoted value; zero if unquoted.
+priv fn quoted_start(src: [u8], at: u64) -> u64 {
+    let q = if at < src.len() && src[at] == '\\' { at + 1 } else { at }
+    if q < src.len() && is_quote(src[q]) { q + 1 } else { 0 }
+}
+
+/// Stop before the closing delimiter, including its backslash in embedded
+/// JSON. An escaped quote inside that JSON has three backslashes, not one.
+priv fn quoted_end(src: [u8], start: u64) -> u64 {
+    let quote = src[start - 1]
+    let escaped = start >= 2 && src[start - 2] == '\\'
+    let slashes = 0u64
+    let i = start
+    while i < src.len() && src[i] != '\r' && src[i] != '\n' {
+        if src[i] == quote {
+            if !escaped && slashes % 2 == 0 { return i }
+            if escaped && slashes % 4 == 1 { return i - 1 }
+        }
+        slashes = if src[i] == '\\' { slashes + 1 } else { 0 }
+        i += 1
+    }
+    i
+}
+
+/// Match Authorization and Proxy-Authorization in raw or serialized headers.
+priv fn authorization_header(src: [u8], sep: u64) -> bool {
+    let end = sep
+    while end > 0 && (src[end - 1] == ' ' || src[end - 1] == '\t') { end -= 1 }
+    if end > 0 && is_quote(src[end - 1]) {
+        end -= 1
+        if end > 0 && src[end - 1] == '\\' { end -= 1 }
+    }
+    end >= 13 && std.bytes.eq_ignore_ascii_case(src, end - 13, end, "authorization")
+}
+
+priv fn credential_assignment(raw: str, at: u64) -> bool {
+    let end = at
+    while end > 0 && (raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') { end -= 1 }
+    let start = end
+    while start > 0 && is_b64_b(raw.byte(start - 1)) { start -= 1 }
+    let name: view str = raw[start..end]
+    is_secret_json_key(name, true) || eq_ci(name, "sig") || eq_ci(name, "signature")
+}
+
+/// Even a malformed query can contain a quoted value or whitespace after
+/// the equals sign. Do not resume inside the value on a word boundary.
+priv fn credential_end(src: [u8], start: u64) -> u64 {
+    let i = skip_hspace(src, start)
+    let word = i
+    while word < src.len() && is_alnum_b(src[word]) { word += 1 }
+    if word < src.len() && (src[word] == ' ' || src[word] == '\t')
+        && (std.bytes.eq_ignore_ascii_case(src, i, word, "bearer") || std.bytes.eq_ignore_ascii_case(src, i, word, "basic"))
+    {
+        i = skip_hspace(src, word)
+    }
+    let value = quoted_start(src, i)
+    if value > 0 {
+        let stop = quoted_end(src, value)
+        if stop < src.len() && src[stop] != '\r' && src[stop] != '\n' { return stop + (value - i) }
+        return stop
+    }
+    while i < src.len() && src[i] > ' ' && src[i] != '&' && src[i] != '#' { i += 1 }
+    i
+}
+
+/// The scheme and :// have already been copied. Keep only a valid ingest
+/// authority and RTMP application name. Never guess at a malformed URL.
+priv fn scrub_ingest(url: str, mut out: std.bytes.Bytes) {
+    // A second pass over an already scrubbed RTMP tail must be stable.
+    let end = if url.ends_with("/[redacted]") { url.len() - REDACTED.len() } else { url.len() }
+    let parsed = std.url.parse_view(url[0..end]) catch {
+        std.Malformed { .. } => { out.push_str(REDACTED); return },
+    }
+    let srt = eq_ci(parsed.scheme, "srt")
+    if parsed.host.is_empty() || parsed.host.contains("=") || (srt && (parsed.port.is_none() || parsed.path != "/")) {
+        out.push_str(REDACTED)
+        return
+    }
+    let start = parsed.scheme.len() + 3
+    let auth = start
+    let slash = start
+    while slash < end && url.byte(slash) != '/' && url.byte(slash) != '?' && url.byte(slash) != '#' {
+        if url.byte(slash) == '@' { auth = slash + 1 }
+        slash += 1
+    }
+    out.push_str_range(url, auth, slash - auth)
+    if slash < end && url.byte(slash) == '/' {
+        out.push_byte('/')
+        let path = parsed.path
+        if path == "/" && end < url.len() { out.push_str(REDACTED); return }
+        let next = 1u64
+        while next < path.len() && path.byte(next) != '/' { next += 1 }
+        let app: view str = path[1..next]
+        if app.contains("=") || app.contains("@") || app.starts_with("live_") { out.push_str(REDACTED); return }
+        out.push_str(app)
+        if next < path.len() {
+            out.push_byte('/')
+            if next + 1 < path.len() || end < url.len() { out.push_str(REDACTED) }
+        }
+    }
+    // Preserve public transport settings on export. Arbitrary ingest
+    // queries can carry private stream IDs, signed URLs or credentials.
+    if parsed.query is .Some(q) && ((srt && (q == "mode=caller" || q == "mode=listener" || q == "mode=rendezvous"))
+        || (!srt && (q == "backup=0" || q == "backup=1"))) {
+        out.push_byte('?')
+        out.push_str(q)
+    }
+}
+
+/// Free text reaches diagnostic output without a structured credential
+/// field. Match on decoded bytes so JSON escapes cannot hide a delimiter.
+priv fn scrub_free_text(raw: str) -> str {
+    if !raw.contains("live_") && !raw.contains(":") && !raw.contains("=") { return raw.clone() }
+    let src: [u8] = raw
     let n = src.len()
     let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let i = 0u64
     while i < n {
-        if has_rtmp && (src[i] == 'r' || src[i] == 'R')
-            && (i == 0 || !is_alnum_b(src[i - 1]))
-        {
-            let slen: u64 = if i + 8 <= n && std.bytes.eq_ignore_ascii_case(src, i, i + 8, "rtmps://") {
-                8
-            } else if i + 7 <= n && std.bytes.eq_ignore_ascii_case(src, i, i + 7, "rtmp://") {
-                7
-            } else {
-                0
-            }
-            if slen > 0 {
-                let rs = i + slen
-                let end = rs
-                while end < n && src[end] > ' ' && src[end] != '"' && src[end] != '\''
-                    && src[end] != '<' && src[end] != '>' && src[end] != '\\'
-                {
-                    end += 1
-                }
-                let q = rs
-                while q < end && src[q] != '?' && src[q] != '#' { q += 1 }
-                let slash = rs
-                while slash < q && src[slash] != '/' { slash += 1 }
-                let auth = rs
-                let k = rs
-                while k < slash {
-                    if src[k] == '@' { auth = k + 1 }
-                    k += 1
-                }
-                out.push_bytes(src[i..rs])
-                out.push_bytes(src[auth..slash])
-                if slash < q {
-                    let s2 = slash + 1
-                    while s2 < q && src[s2] != '/' { s2 += 1 }
-                    if s2 + 1 < q {
-                        // Keep `/app/` and redact the stream-key tail.
-                        out.push_bytes(src[slash..s2 + 1])
-                        out.push_str(REDACTED)
-                    } else {
-                        out.push_bytes(src[slash..q])
-                    }
-                }
-                i = end
+        let header = (src[i] == ':' || src[i] == '=') && authorization_header(src, i)
+        if header || (src[i] == '=' && credential_assignment(raw, i)) {
+            let start = skip_hspace(src, i + 1)
+            let value = quoted_start(src, start)
+            out.push_bytes(src[i..(if value > 0 { value } else { start })])
+            out.push_str(REDACTED)
+            if value > 0 {
+                i = quoted_end(src, value)
                 continue
             }
+            if !header {
+                i = credential_end(src, start)
+                continue
+            }
+            // Digest and OAuth can have multiple quoted fields and folded lines.
+            while i < n {
+                if src[i] == '\r' || src[i] == '\n' {
+                    let next = i + 1
+                    if src[i] == '\r' && next < n && src[next] == '\n' { next += 1 }
+                    if next == n || (src[next] != ' ' && src[next] != '\t') { break }
+                    i = next
+                } else { i += 1 }
+            }
+            continue
         }
-        if has_live && src[i] == 'l' {
+        if src[i] == ':' && eq_lit_b(src, i, "://") {
+            let ss = i
+            while ss > 0 && (is_alnum_b(src[ss - 1]) || src[ss - 1] == '+' || src[ss - 1] == '-' || src[ss - 1] == '.') { ss -= 1 }
+            let scheme: view str = raw[ss..i]
+            out.push_str("://")
+            i += 3
+            if eq_ci(scheme, "rtmp") || eq_ci(scheme, "rtmps") || eq_ci(scheme, "srt") {
+                if ss > 0 && is_quote(src[ss - 1]) {
+                    i = quoted_end(src, ss)
+                } else {
+                    while i < n && src[i] > ' ' && src[i] != '<' && src[i] != '>' {
+                        if src[i] == '=' && credential_assignment(raw, i) { i = credential_end(src, i + 1) }
+                        else { i += 1 }
+                    }
+                }
+                scrub_ingest(raw[ss..i], mut out)
+            } else {
+                // Drop userinfo on every scheme. Keep scanning the rest of
+                // the URL for query assignments, including repeated keys.
+                let k = i
+                while k < n && src[k] > ' ' && src[k] != '/' && src[k] != '?' && src[k] != '#' {
+                    if src[k] == '@' { i = k + 1 }
+                    k += 1
+                }
+            }
+            continue
+        }
+        if src[i] == 'l' {
             let le = match_live_key(src, i)
             if le > i {
                 out.push_str(REDACTED)
@@ -360,10 +483,32 @@ priv fn scrub_rtmp_and_live(raw: str) -> str {
     out.into_str_lossy()
 }
 
-/// Replace learned secrets (longest-first), `live_` stream keys, and RTMP key
-/// tails in a plain text or error string.
+test "free text hides quoted headers and complete authorization values" {
+    assert scrub_free_text(r#"{"Authorization":"Bearer TOK"}"#) == r#"{"Authorization":"[redacted]"}"#
+    assert scrub_free_text("{'authorization': 'Bearer TOK'}") == "{'authorization': '[redacted]'}"
+    assert scrub_free_text(r#""Proxy-Authorization" : "Basic TOK""#) == r#""Proxy-Authorization" : "[redacted]""#
+    assert scrub_free_text("Authorization=Bearer TOK") == "Authorization=[redacted]"
+    assert scrub_free_text(r#"{\"Authorization\":\"Bearer TOK\",\"ok\":1}"#) == r#"{\"Authorization\":\"[redacted]\",\"ok\":1}"#
+    assert scrub_free_text(r#"{"Authorization":"Digest user=\"me\", nonce=\"TOK\"","ok":1}"#) == r#"{"Authorization":"[redacted]","ok":1}"#
+    assert scrub_free_text("token=beARer TOK&password=Basic TOK") == "token=[redacted]&password=[redacted]"
+}
+
+test "scrubbing preserves quoted stream addresses in exported TOML" {
+    for text in [r#"server = "srt://127.0.0.1:9000""#, r#"server = "rtmp://127.0.0.1:1935""#,
+        r#"server = "rtmps://a.rtmps.youtube.com/live2?backup=1""#, r#"url = "srt://0.0.0.0:9000?mode=listener""#,
+        "server = 'rtmp://host/app'"] {
+        let clean = scrub_free_text(text)
+        assert clean == text
+        assert (try toml_json(clean)).is_ok()
+    }
+    assert scrub_free_text(r#"\"srt://host:9000?passphrase=TOK\""#) == r#"\"srt://host:9000\""#
+    assert scrub_free_text(r#"server = "rtmp://host/app/TOK" # stream"#) == r#"server = "rtmp://host/app/[redacted]" # stream"#
+}
+
+/// Redact inline credentials before a learned substring can obscure the
+/// name of another secret, then replace learned secrets longest-first.
 priv fn scrub_text(s: Scrubber, raw: str) -> str {
-    let cur = raw.clone()
+    let cur = scrub_free_text(raw)
     if !s.list.is_empty() {
         let order: Vec<u64> = []
         for i in 0..s.list.len() { order.push(i) }
@@ -379,19 +524,25 @@ priv fn scrub_text(s: Scrubber, raw: str) -> str {
             }
         }
     }
-    scrub_rtmp_and_live(cur)
+    cur
 }
 
 /// Fast check: could `raw` JSON contain a secret key, learned secret, `live_`,
-/// or `rtmp(s)://` URL? Avoids re-serializing clean `status`/`get` replies.
+/// or inline credential? Avoid re-serializing clean `status`/`get` replies.
 priv fn json_may_hold_secret(s: Scrubber, raw: [u8]) -> bool {
     let n = raw.len()
-    if !s.list.is_empty() && std.bytes.find_byte(raw, 0, n, '\\') < n { return true }
+    if std.bytes.find_byte(raw, 0, n, '\\') < n || std.bytes.find_byte(raw, 0, n, '=') < n { return true }
+    let p = 0u64
+    while p < n {
+        p = std.bytes.find_byte(raw, p, n, ':')
+        if p == n { break }
+        if authorization_header(raw, p) || eq_lit_b(raw, p, "://") { return true }
+        p += 1
+    }
     for sec in s.list {
         if find_lit_b(raw, 0, sec) < n { return true }
     }
     if find_lit_b(raw, 0, "live_") < n { return true }
-    if find_lit_b(raw, 0, "rtmp") < n || find_lit_b(raw, 0, "RTMP") < n { return true }
     if find_lit_b(raw, 0, "stream_key") < n || find_lit_b(raw, 0, "streamkey") < n { return true }
     if find_lit_b(raw, 0, "\"key\"") < n { return true }
     if find_lit_b(raw, 0, "password") < n || find_lit_b(raw, 0, "passwd") < n { return true }

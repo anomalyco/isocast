@@ -218,13 +218,34 @@ bool iso_publish(const char *from, size_t n, const char *to, size_t m) {
     }
 }
 
+#include <errno.h>
+#include <fcntl.h>
+
 bool iso_save_png(const char *path, size_t size, const uint8_t *data, size_t count) {
     @autoreleasepool {
         if (!size || memchr(path, 0, size)) return false;
         NSString *name = [[NSString alloc] initWithBytes:path length:size encoding:NSUTF8StringEncoding];
         if (!name.isAbsolutePath || ![name.pathExtension.lowercaseString isEqual:@"png"]) return false;
         NSData *png = [[NSData alloc] initWithBase64EncodedData:[NSData dataWithBytes:data length:count] options:0];
-        return png && [png writeToFile:name options:NSDataWritingWithoutOverwriting error:NULL];
+        if (!png.length) return false;
+        const char *cpath = name.fileSystemRepresentation;
+        int fd;
+        do fd = open(cpath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0600);
+        while (fd < 0 && errno == EINTR);
+        if (fd < 0) return false;
+        const uint8_t *p = (const uint8_t *)png.bytes;
+        size_t rem = png.length;
+        bool ok = true;
+        while (rem) {
+            ssize_t w = write(fd, p, rem);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = false; break; }
+            p += (size_t)w;
+            rem -= (size_t)w;
+        }
+        if (close(fd) != 0) ok = false;
+        if (!ok) (void)unlink(cpath);
+        return ok;
     }
 }
 
