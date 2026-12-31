@@ -373,9 +373,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             d.sounds = previous.sounds
         }
         if d.version != previous.version {
-            // The controller publishes a new revision only after the atomic
-            // file replacement. Decode into this worker's allocation domain.
-            let next = initial(cfg.setup)?
+            // A worker read can deny the next atomic replacement on Windows.
+            let json = b.setup.with { mut text => text.clone() }
+            let next = isocast.proto.parse_setup(json) ?? fail fault("invalid setup update")
             if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
             let next_ports = audio_ports(next)
             for p in ports {
@@ -385,7 +385,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             if isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources") {
                 let old_media = [src.id.clone() for src in setup.sources if src.kind == "media"]
                 let new_media = [src.id.clone() for src in next.sources if src.kind == "media"]
-                if old_media != new_media {
+                let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
+                let new_keys = sidechains(isocast.proto.items(isocast.proto.get(next.raw, "sources")))
+                if old_media != new_media || old_keys != new_keys {
                     Host.clips_close()
                     clips = open_clips(next)?
                 }
@@ -434,10 +436,36 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         dispatch(b, mut route)?
         drain_video(b, mut route, mut encs, split || done || arm || (active && d.epoch != previous.epoch))?
         Host.span(7, draining)
+        if audio && previous.live && !d.live && previous.epoch == d.epoch {
+            // The stream and replay share an AAC encoder. Finish its last
+            // partial unit only when the last consumer leaves. Do not cross
+            // a privacy boundary to recover samples from the previous epoch.
+            // The holdback is a live scheduling delay. At end of stream the
+            // pictures are already queued: finish their matching PCM too.
+            if previous.vod {
+                audio_to(b, mut route, mut clean, mut aac, mut shm, ports, previous, ARCHIVE, samples(vod_frames, fps), true)?
+                vod_frames = 0
+                route.archive_from = 0
+            }
+            if !d.replaying && !d.portrait_live {
+                audio_to(b, mut route, mut air, mut aac, mut shm, ports, previous, STREAM, samples(broadcast_frames, fps), true)?
+                broadcast_frames = 0
+                route.clean_from = 0
+            }
+        }
+        if previous.live && !d.live { Host.vst_close(2) }
+        if (previous.live || previous.replaying || previous.portrait_live) && !d.live && !d.replaying && !d.portrait_live {
+            Host.vst_close(1)
+        }
         if done || split {
             // A stop while paused still owns the tail of the recording AAC stream.
             route.disk = true
             if audio { audio_to(b, mut route, mut mix, mut aac, mut shm, ports, previous, PROGRAM, samples(frame_no, fps), true)? }
+            if done {
+                Host.vst_close(0)
+                Host.vst_close(3)
+                Host.vst_close(5)
+            }
             finish_path(mut screen, b, previous, take)?
             report(b, timing, route.lost)
             if !enqueue_write(b, .End { split, frames: frame_no, iso_frames }) { fail fault("finalization queue") }
@@ -556,6 +584,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             monitor_sound(b, mut local, d, clock.origin, monitor_end, mut ports, true)?
         }
+        if previous.remote > 0 && d.remote == 0 { Host.vst_close(4) }
         if d.remote > 0 {
             if previous.remote == 0 || d.epoch != previous.epoch {
                 Host.opus_close()
@@ -715,7 +744,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if route.disk {
             mix.origin = samples(slot.to_u64(), fps).saturating_sub(samples(frame_no, fps))
             mix.tone_base = if setup.cover.is_object() { mix.origin.to_i64() } else { 0i64 }
-            mix.floor = audio_floor(d, due, frame_no, fps)
+            audio_floor(mut mix, d, due, frame_no, fps)
             frame_no += 1
             total += 1
             if audio { audio_to(b, mut route, mut mix, mut aac, mut shm, ports, d, PROGRAM, samples(frame_no, fps).saturating_sub(latency), false)? }
@@ -730,14 +759,14 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let hold = if setup.cover.is_object() { 14400u64 } else { latency }
         if audio && d.live && d.vod {
             clean.tone_base = samples(if setup.cover.is_object() { slot.to_u64() } else { index }, fps).to_i64()-samples(vod_frames, fps).to_i64()
-            clean.floor = audio_floor(d, due, vod_frames, fps)
+            audio_floor(mut clean, d, due, vod_frames, fps)
             clean.origin = samples(slot.to_u64(), fps).saturating_sub(samples(vod_frames, fps))
             vod_frames += 1
             audio_to(b, mut route, mut clean, mut aac, mut shm, ports, d, ARCHIVE, samples(vod_frames, fps).saturating_sub(hold), false)?
         }
         if audio && (d.live || d.replaying || d.portrait_live) {
             air.tone_base = samples(if setup.cover.is_object() { slot.to_u64() } else { index }, fps).to_i64()-samples(broadcast_frames, fps).to_i64()
-            air.floor = audio_floor(d, due, broadcast_frames, fps)
+            audio_floor(mut air, d, due, broadcast_frames, fps)
             air.origin = samples(slot.to_u64(), fps).saturating_sub(samples(broadcast_frames, fps))
             broadcast_frames += 1
             audio_to(b, mut route, mut air, mut aac, mut shm, ports, d, STREAM, samples(broadcast_frames, fps).saturating_sub(hold), false)?

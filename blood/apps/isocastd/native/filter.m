@@ -156,7 +156,9 @@ uint8_t iso_filter_guest(void) {
 }
 
 typedef struct { int fd; pid_t pid; } Filter;
-static _Thread_local Filter filters[32];
+// Separate guests for public and filtered private taps, 32 strips each.
+enum { filterCount = 64 };
+static _Thread_local Filter filters[filterCount];
 static void stop(Filter *f) {
     if (!f->pid) return;
     close(f->fd);
@@ -165,7 +167,7 @@ static void stop(Filter *f) {
     f->pid = 0;
 }
 void iso_filters_close(void) {
-    for (int i = 0; i < 32; ++i) stop(&filters[i]);
+    for (int i = 0; i < filterCount; ++i) stop(&filters[i]);
 }
 
 static void deadline(int fd, int ms) {
@@ -174,7 +176,7 @@ static void deadline(int fd, int ms) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 bool iso_filter_open(uint32_t index, const uint8_t *data, size_t n, const uint8_t *params, size_t m) {
-    if (index >= 32 || !n || n > (16u<<20) || !m || m > 65536) return false;
+    if (index >= filterCount || !n || n > (16u<<20) || !m || m > 65536) return false;
     Filter *f = &filters[index];
     stop(f);
     char path[4096];
@@ -226,7 +228,7 @@ bool iso_filter_open(uint32_t index, const uint8_t *data, size_t n, const uint8_
 }
 
 void iso_filter_pcm(uint32_t index, float *block, size_t n) {
-    if (index >= 32 || n != 128) return;
+    if (index >= filterCount || n != 128) return;
     Filter *f = &filters[index];
     if (!f->pid) return;
     float out[128];

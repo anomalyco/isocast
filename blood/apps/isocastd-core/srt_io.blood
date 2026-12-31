@@ -4,7 +4,7 @@ namespace isocastd_core
 // by Session's negotiated TSBPD window, never by sleeping the reactor.
 priv struct SrtPath { peer: reactor.Addr, last: u64, acks: srt.LinkAcks = srt.LinkAcks.new() }
 priv struct SrtPipe {
-    fd: u64, url: srt.Url, session: srt.Session, peer: Option<reactor.Addr> = .None,
+    cipher: Option<u64> = .None, fd: u64, url: srt.Url, session: srt.Session, peer: Option<reactor.Addr> = .None,
     group: Option<srt.LinkGroup> = .None, paths: Vec<SrtPath> = [], bonded: bool = false,
     start: u64 = 0, bytes: u64 = 0, rejected: u64 = 0, last: u64 = 0,
 }
@@ -19,13 +19,93 @@ priv struct SrtOutput {
     queue: std.VecDeque<TsBlock> = std.VecDeque.new<TsBlock>(), until: u64 = 0,
 }
 
-priv fn validate_srt(raw: str) fails { isocast.proto.RpcError } {
-    let u = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: expected srt://127.0.0.1:port?mode=caller or listener")
-    defer u.wipe()
-    if !u.passphrase().is_empty() || u.pbkeylen != 0 { fail isocast.proto.invalid("srt: encrypted transport unavailable; no plaintext fallback") }
+// Import URL credentials before the controller can echo a server in status,
+// plan, history, or events. Persist only the public URL and its key length in
+// setup; the phrase uses the same per-canvas secret store as stream_key_set.
+priv struct SrtSecret { account: str, key: secrets.Secret }
+priv fn wipe_srt(mut entries: Vec<SrtSecret>) {
+    for entry in mut entries { entry.key.wipe() }
+    entries.clear()
+}
+
+priv fn srt_options(params: std.json.Value) -> bool {
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "passphrase" || key == "pbkeylen" || srt_options(values.get(i)) { return true }
+        }
+    } else if params is .List { items } {
+        for i in 0..items.len() { if srt_options(items.get(i)) { return true } }
+    } else if params.is_str() {
+        let value = params.as_str() ?? ""
+        return value.starts_with("srt://") && value.contains("passphrase=")
+    }
+    false
+}
+
+priv fn srt_params(row: std.json.Value, mut url: srt.Url, stored: bool) fails { isocast.proto.RpcError } {
+    let pass = isocast.proto.text(row, "passphrase", "")
+    defer std.text.zeroize(mut pass)
+    let key = isocast.proto.get(row, "pbkeylen")
+    let size = if key.is_null() { 0u64 } else { key.as_u64() ?? 0 }
+    if ((try row.get("pbkeylen")).is_ok() && size == 0) || ((try row.get("passphrase")).is_ok() && pass.is_empty()) {
+        fail isocast.proto.invalid("srt: invalid passphrase or pbkeylen")
+    }
+    if stored && pass.is_empty() && url.passphrase().is_empty() && size == 0 { return }
+    url.credential(pass, size) ?? fail isocast.proto.invalid("srt: expected one passphrase of 10..79 bytes and pbkeylen 16, 24 or 32")
+}
+
+priv fn import_srt(doc: std.json.Value, mut keys: Vec<SrtSecret>) -> std.json.Value fails { isocast.proto.RpcError } {
+    let result = doc.clone()
+    let canvases: Vec<str> = ["main", "vertical"]
+    for c in isocast.proto.items(isocast.proto.get(doc, "canvases")) { canvases.push(isocast.proto.text(c, "id", "")) }
+    for canvas in canvases {
+        let view = if canvas == "main" { result.clone() } else { extra_canvas(result, canvas) }
+        let st = isocast.proto.get(view, "stream")
+        let rows = isocast.proto.items(isocast.proto.get(st, "destinations"))
+        let changed = false
+        for i in 0..rows.len()+1 {
+            let row = if i == 0 { st.clone() } else { rows[i-1].clone() }
+            let server = isocast.proto.text(row, "server", "")
+            defer std.text.zeroize(mut server)
+            if !server.starts_with("srt://") {
+                if !isocast.proto.get(row, "passphrase").is_null() { fail isocast.proto.invalid("passphrase: expected an SRT server") }
+                continue
+            }
+            let url = validated_srt(server)?
+            defer url.wipe()
+            let has_size = url.pbkeylen != 0
+            srt_params(row, mut url, true)?
+            if url.pbkeylen != 0 && url.mode != .Caller { fail isocast.proto.invalid("stream.server: encrypted SRT output requires caller mode") }
+            if url.passphrase().is_empty() { continue }
+            let parts = server.split_once("?") ?? std.text.Pair { before: server.clone(), after: "" }
+            let fields = [v.clone() for v in parts.after.split("&") if !v.is_empty() && !v.starts_with("passphrase=")]
+            if !has_size { fields.push("pbkeylen=${url.pbkeylen}") }
+            let clean = "${parts.before}?${std.text.join(fields, "&")}"
+            let id = if i == 0 { "main" } else { isocast.proto.text(row, "id", "") }
+            let service = isocast.proto.text(row, "service", isocast.proto.text(st, "service", "custom"))
+            let account = isocast.control.canvas_account(canvas, id, isocast.control.key_account(service, clean))
+            keys.push(SrtSecret { account, key: secrets.Secret.new(url.passphrase()) })
+            let public = isocast.proto.merge_patch(row, isocast.proto.object([("passphrase", .Null), ("pbkeylen", .Null), ("server", isocast.proto.string(clean))]))
+            if i == 0 { st = public.clone() } else { rows[i-1] = public.clone() }
+            changed = true
+        }
+        if !changed { continue }
+        if !rows.is_empty() { st = assigned(st, "destinations", isocast.proto.array(rows)) }
+        let next = assigned(view, "stream", st)
+        result = if canvas == "main" { next.clone() } else { replace_canvas(result, canvas, next) }
+    }
+    if srt_options(result) { fail isocast.proto.invalid("passphrase: use an SRT destination or stream_key_set") }
+    result
+}
+
+priv fn validated_srt(raw: str) -> srt.Url fails { isocast.proto.RpcError } {
+    let u = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: expected a valid URL, passphrase 10..79 bytes, pbkeylen 16, 24 or 32")
+    errdefer u.wipe()
     if u.host != "127.0.0.1" || u.mode == .Rendezvous || u.latency > 4000 {
         fail isocast.proto.invalid("srt: use 127.0.0.1, caller or listener mode, latency 0..4000 ms")
     }
+    u
 }
 
 priv fn srt_session(url: srt.Url) -> srt.Session needs { Host } fails { srt.Error } {
@@ -38,15 +118,27 @@ priv fn srt_session(url: srt.Url) -> srt.Session needs { Host } fails { srt.Erro
     srt.Session.new(config, micros())?
 }
 
-priv fn srt_open(mut io: reactor.Loop, raw: str, bonded: bool) -> SrtPipe
-    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
-    validate_srt(raw)?
-    let url = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: malformed endpoint")
+priv fn association(url: srt.Url) -> Option<u64> needs { Host, srt.Associations } fails { srt.Error } {
+    if url.pbkeylen == 0 { return .None }
+    let seed = Vec.zeroed_u8(if url.mode == .Caller { 16+url.pbkeylen.to_u64() } else { 0u64 })
+    defer seed.zeroize()
+    if !seed.is_empty() { Host.random(mut seed.view_of_mut()) }
+    .Some(srt.Associations.create(url.mode == .Caller, url.pbkeylen, url.passphrase(), seed)?)
+}
+
+priv fn srt_open(mut io: reactor.Loop, move url: srt.Url, bonded: bool, sending: bool) -> SrtPipe
+    needs { srt.Associations, Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    errdefer url.wipe()
+    if url.pbkeylen != 0 && (url.mode == .Caller) != sending {
+        fail isocast.proto.invalid("srt: encrypted output requires caller mode and encrypted input requires listener mode")
+    }
     let session = srt_session(url) ?? fail wrong_state("srt: session unavailable")
     let peer: Option<reactor.Addr> = .None
     if url.mode == .Caller { peer = .Some(reactor.Addr.ip(url.host, url.port) ?? fail isocast.proto.invalid("srt: invalid address")) }
     let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", if url.mode == .Listener { url.port } else { 0u16 }) ?? fail wrong_state("srt: loopback UDP port unavailable")
-    SrtPipe { fd, url, session, peer, bonded, last: Host.wall() }
+    errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let cipher = association(url) ?? fail wrong_state("srt: encryption unavailable")
+    SrtPipe { fd, url, session, peer, cipher, bonded, last: Host.wall() }
 }
 
 priv fn srt_flush(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor } {
@@ -56,12 +148,20 @@ priv fn srt_flush(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor 
     }
 }
 
-priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor, Host } {
+priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations, reactor.Reactor, Host } {
     if (try p.session.shutdown(micros())).is_err() { p.rejected += 1 }
     srt_flush(mut io, mut p)
     if p.group.take() is .Some(g) { g.wipe() }
+    if p.cipher.take() is .Some(id) { srt.Associations.close(id) }
     p.url.wipe()
     reactor.Reactor.close_handle(mut io, p.fd) ?? ()
+}
+
+priv fn close_srt(mut io: reactor.Loop, mut net: Network) needs { Host, reactor.Reactor, srt.Associations } {
+    if net.listener.take() is .Some(r) { srt_close(mut io, mut r.pipe) }
+    for route in mut net.routes {
+        if route.srt_out.take() is .Some(o) { srt_close(mut io, mut o.pipe) }
+    }
 }
 
 priv fn link_reply(mut io: reactor.Loop, fd: u64, peer: reactor.Addr, packet: srt.LinkPacket) needs { reactor.Reactor } {
@@ -100,7 +200,7 @@ priv fn link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr, raw:
     true
 }
 
-priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs { Host, reactor.Reactor } {
+priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs { srt.Associations, Host, reactor.Reactor } {
     let buf = [0u8; 2048]
     if p.bonded { p.paths.retain { path => now.saturating_sub(path.last) < 5000 } }
     for _ in 0..96 {
@@ -110,7 +210,8 @@ priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs {
         if p.bonded {
             if !link_data(mut io, mut p, peer, buf[0..n], now) { continue }
         } else if p.peer is .Some(addr) && addr != peer { continue }
-        let result = provide { srt.Crypto.Plaintext } { try p.session.input(micros(), buf[0..n]) }
+        let result = if p.cipher is .Some(id) { try srt.Associations.input(id, mut p.session, micros(), buf[0..n]) }
+            else { provide { srt.Crypto.Plaintext } { try p.session.input(micros(), buf[0..n]) } }
         if result.is_err() { p.rejected += 1; continue }
         p.peer = .Some(peer.clone())
         p.last = now
@@ -130,6 +231,7 @@ priv fn srt_stats(p: SrtPipe, now: u64) -> std.json.Value {
     let t = p.session.stats()
     let elapsed = std.num.max(1u64, now.saturating_sub(p.start))
     isocast.proto.object([("connected", isocast.proto.value(p.session.state() == .Connected)),
+        ("encrypted", isocast.proto.value(p.cipher.is_some())), ("pbkeylen", isocast.proto.value(p.url.pbkeylen)),
         ("port", isocast.proto.value(p.url.port)), ("srtla2", isocast.proto.value(p.bonded)),
         ("paths", isocast.proto.value(p.paths.len())), ("latency_ms", isocast.proto.value(p.session.latency_us()/1000)),
         ("rtt_ms", isocast.proto.value(t.rtt_us.to_f64()/1000.0)), ("lost", isocast.proto.value(t.lost)),
@@ -141,23 +243,25 @@ priv fn srt_stats(p: SrtPipe, now: u64) -> std.json.Value {
 }
 
 priv fn srt_rpc(mut s: Server, mut io: reactor.Loop, method: str, params: std.json.Value) -> std.json.Value
-    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    needs { srt.Associations, Host, reactor.Reactor } fails { isocast.proto.RpcError } {
     if method == "srt" {
         if isocast.proto.flag(params, "enabled", true) {
             if s.net.listener.is_some() { fail wrong_state("srt: stop the current listener first") }
             let port = isocast.proto.number(params, "port", 9000)
             let latency = isocast.proto.number(params, "latency_ms", 120)
             let raw = isocast.proto.text(params, "url", "srt://127.0.0.1:$port?mode=listener&latency=$latency")
+            defer std.text.zeroize(mut raw)
             if isocast.proto.text(params, "host", "127.0.0.1") != "127.0.0.1" || isocast.proto.text(params, "bind", "127.0.0.1") != "127.0.0.1" {
                 fail isocast.proto.denied("srt: only 127.0.0.1 is supported")
             }
-            for field in ["passphrase", "pbkeylen", "encryption", "crypto"] {
-                if !isocast.proto.get(params, field).is_null() { fail isocast.proto.invalid("srt: plaintext loopback only") }
+            for field in ["encryption", "crypto"] {
+                if !isocast.proto.get(params, field).is_null() { fail isocast.proto.invalid("srt: use passphrase and pbkeylen") }
             }
-            validate_srt(raw)?
-            let parsed = srt.parse_url(raw) ?? fail isocast.proto.invalid("srt: invalid URL")
+            let parsed = validated_srt(raw)?
+            defer parsed.wipe()
+            srt_params(params, mut parsed, false)?
             if parsed.mode != .Listener && isocast.proto.flag(params, "srtla2", false) { fail isocast.proto.invalid("srtla2: use mode=listener") }
-            let pipe = srt_open(mut io, raw, isocast.proto.flag(params, "srtla2", false))?
+            let pipe = srt_open(mut io, parsed.clone(), isocast.proto.flag(params, "srtla2", false), false)?
             s.net.listener = .Some(SrtInput { pipe })
         } else if s.net.listener.take() is .Some(r) { srt_close(mut io, mut r.pipe) }
     }
@@ -170,14 +274,17 @@ priv fn srt_rpc(mut s: Server, mut io: reactor.Loop, method: str, params: std.js
         ("video_codec", isocast.proto.string(if r.video == 0 { "" } else if r.hevc { "hevc" } else { "h264" }))]))
 }
 
-priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { Host, reactor.Reactor } {
+priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { srt.Associations, Host, reactor.Reactor } {
     let .Some(r) = net.listener.take() else { return }
     let now = Host.wall()
     if !srt_pump(mut io, mut r.pipe, now) {
         if r.pipe.group.take() is .Some(g) { g.wipe() }
         let session = srt_session(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
         let peer: Option<reactor.Addr> = if r.pipe.url.mode == .Caller { r.pipe.peer.clone() } else { .None }
-        let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, bonded: r.pipe.bonded, last: now }
+        if r.pipe.cipher.take() is .Some(id) { srt.Associations.close(id) }
+        let cipher = association(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
+        let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, cipher, bonded: r.pipe.bonded, last: now, rejected: r.pipe.rejected }
+        r.pipe.url.wipe()
         net.listener = .Some(SrtInput { pipe, reconnects: r.reconnects + (if r.pipe.start != 0 { 1u64 } else { 0u64 }) })
         return
     }
@@ -196,8 +303,8 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop) needs { Host, rea
     net.listener = .Some(r)
 }
 
-priv fn srt_mux(mut io: reactor.Loop, url: str, header: [u8]) -> SrtOutput
-    needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+priv fn srt_mux(mut io: reactor.Loop, url: str, pass: [u8], header: [u8]) -> SrtOutput
+    needs { srt.Associations, Host, reactor.Reactor } fails { isocast.proto.RpcError } {
     let prefix: Vec<u8> = []
     let hevc_video = false
     if (try h264.Avcc.parse(header)) is .Ok(c) {
@@ -210,7 +317,10 @@ priv fn srt_mux(mut io: reactor.Loop, url: str, header: [u8]) -> SrtOutput
     }
     let video = if hevc_video { mpegts.Codec.Hevc } else { mpegts.Codec.H264 }
     let mux = mpegts.Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: video }, .{ pid: 257, codec: .Aac }] }) ?? fail wrong_state("srt: MPEG-TS initialization failed")
-    let pipe = srt_open(mut io, url, false)?
+    let parsed = validated_srt(url)?
+    defer parsed.wipe()
+    parsed.credential(pass, 0) ?? fail isocast.proto.invalid("srt: invalid stored credential")
+    let pipe = srt_open(mut io, parsed.clone(), false, true)?
     SrtOutput { pipe, mux, prefix, hevc: hevc_video }
 }
 
@@ -243,11 +353,11 @@ priv fn srt_sample(mut o: SrtOutput, p: Sample, bytes: [u8]) {
 }
 
 priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now: u64)
-    needs { Host, reactor.Reactor } {
+    needs { srt.Associations, Host, reactor.Reactor } {
     if d.srt_out.is_none() {
         if d.stop { retry_route(mut d, now); return }
         if now < d.retry || header.is_empty() { return }
-        d.srt_out = .Some(srt_mux(mut io, d.spec.server, header) ?? { retry_route(mut d, now); return })
+        d.srt_out = .Some(srt_mux(mut io, d.spec.server, d.key.expose(), header) ?? { retry_route(mut d, now); return })
     }
     let .Some(o) = d.srt_out.take() else { return }
     if d.stop && o.until == 0 { o.until = now+500 }
@@ -257,7 +367,8 @@ priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now:
             while o.pipe.session.next_event() is .Some(event) { if event is .Message(_) { o.pipe.rejected += 1 } }
             for _ in 0..96 {
                 let .Some(block) = o.queue.front() else { break }
-                let sent = provide { srt.Crypto.Plaintext } { try o.pipe.session.send(micros(), block.data) }
+                let sent = if o.pipe.cipher is .Some(id) { try srt.Associations.send(id, mut o.pipe.session, micros(), block.data) }
+                    else { provide { srt.Crypto.Plaintext } { try o.pipe.session.send(micros(), block.data) } }
                 if sent is .Err(.Window) { break }
                 if sent.is_err() { o.reset = true; break }
                 o.pipe.bytes += block.data.len()
@@ -279,4 +390,20 @@ priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now:
     }
     srt_close(mut io, mut o.pipe)
     retry_route(mut d, now)
+}
+
+test "SRT imports keep only public options and separate each destination credential" {
+    let doc = isocast.proto.parse_json(r#"{"stream":{"server":"srt://127.0.0.1:9000?passphrase=abcdefghij&latency=75","destinations":[{"id":"aux","server":"srt://127.0.0.1:9001","pbkeylen":32,"passphrase":"0123456789"}]}}"#)?
+    let keys: Vec<SrtSecret> = []
+    defer wipe_srt(mut keys)
+    let clean = import_srt(doc, mut keys)?
+    assert keys.len() == 2 && keys[0].account != keys[1].account && keys[1].account.ends_with(" [aux]")
+    assert !srt_options(clean) && !clean.encode().contains("abcdefghij") && !clean.encode().contains("0123456789")
+    assert isocast.proto.text(isocast.proto.get(clean, "stream"), "server", "") == "srt://127.0.0.1:9000?latency=75&pbkeylen=16"
+    assert clean.encode().contains("9001?pbkeylen=32")
+    let missing = validated_srt("srt://127.0.0.1:9900?mode=listener&pbkeylen=24")?
+    defer missing.wipe()
+    assert (try srt_params(.Null, mut missing, false)).is_err()
+    let wrong = isocast.proto.parse_json(r#"{"pbkeylen":7,"passphrase":"abcdefghij"}"#)?
+    assert (try srt_params(wrong, mut missing, false)).is_err()
 }

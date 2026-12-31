@@ -1,58 +1,62 @@
-#include <stdbool.h>
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <wincodec.h>
 #include <stdint.h>
-#include <stddef.h>
-#include <string.h>
+#include <stdlib.h>
 
-static void put32(uint8_t *at, uint32_t x) {
-    at[0] = (uint8_t)(x >> 24); at[1] = (uint8_t)(x >> 16);
-    at[2] = (uint8_t)(x >> 8); at[3] = (uint8_t)x;
-}
-
-static uint8_t *chunk(uint8_t *out, const char *tag, uint32_t size) {
-    put32(out, size);
-    memcpy(out + 4, tag, 4);
-    uint32_t crc = UINT32_MAX;
-    for (uint32_t i = 4; i < size + 8; ++i) {
-        crc ^= out[i];
-        for (int j = 0; j < 8; ++j) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
-    }
-    put32(out + 8 + size, ~crc);
-    return out + 12 + size;
-}
-
-// Top-down premultiplied BGRA to straight RGBA, one stored DEFLATE block
-// per row. The caller owns the entire buffer (including the IDAT payload).
+// Compress into the caller's bounded buffer. Stored DEFLATE blocks alone
+// exceed the inline reply budget even for an entirely black 1080p frame.
 uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h, uint8_t *out, size_t cap) {
-    if (!w || w > 8192 || !h || h > 8192 || (uint64_t)w * h * 4 != count) return 0;
-    uint32_t row = 1 + 4 * w, data_size = 6 + h * (5 + row);
-    if (cap < 57u + data_size) return 0;
-    memcpy(out, "\x89PNG\r\n\x1a\n", 8);
-    put32(out + 16, w);
-    put32(out + 20, h);
-    memcpy(out + 24, "\x08\x06\0\0\0", 5);
-    uint8_t *idat = chunk(out + 8, "IHDR", 13);
-    uint8_t *p = idat + 8;
-    *p++ = 0x78; *p++ = 0x01;
-    uint32_t a = 1, b = 0;
+    if (!src || !out || !w || w > 8192 || !h || h > 8192 || (uint64_t)w * h * 4 != count ||
+        !cap || cap > UINT32_MAX) return 0;
+    HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    UINT stride = 4 * w;
+    BYTE *row = malloc(stride);
+    uint64_t size = 0;
+    if (!row ||
+        FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&factory)) ||
+        FAILED(IWICImagingFactory_CreateStream(factory, &stream)) ||
+        FAILED(IWICStream_InitializeFromMemory(stream, out, (DWORD)cap)) ||
+        FAILED(CoCreateInstance(&CLSID_WICPngEncoder, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICBitmapEncoder, (void **)&encoder)) ||
+        FAILED(IWICBitmapEncoder_Initialize(encoder, (IStream *)stream, WICBitmapEncoderNoCache)) ||
+        FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) ||
+        FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL)) ||
+        FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h)) ||
+        FAILED(IWICBitmapFrameEncode_SetPixelFormat(frame, &format)) ||
+        !IsEqualGUID(&format, &GUID_WICPixelFormat32bppBGRA)) goto done;
+
     for (uint32_t y = 0; y < h; ++y) {
-        *p++ = y + 1 == h;
-        *p++ = (uint8_t)row; *p++ = (uint8_t)(row >> 8);
-        *p++ = (uint8_t)~row; *p++ = (uint8_t)(~row >> 8);
-        uint8_t *begin = p;
-        *p++ = 0; // No row filter.
-        for (uint32_t x = 0; x < w; ++x, src += 4) {
+        // The compositor supplies premultiplied BGRA. PNG requires straight alpha.
+        for (UINT i = 0; i < stride; i += 4, src += 4) {
             unsigned alpha = src[3];
-            for (int c = 2; c >= 0; --c) {
+            for (unsigned c = 0; c < 3; ++c) {
                 unsigned v = alpha ? (src[c] * 255u + alpha / 2) / alpha : 0;
-                *p++ = (uint8_t)(v < 255 ? v : 255);
+                row[i + c] = (BYTE)(v < 255 ? v : 255);
             }
-            *p++ = (uint8_t)alpha;
+            row[i + 3] = (BYTE)alpha;
         }
-        for (; begin != p; ++begin) {
-            a = (a + *begin) % 65521;
-            b = (b + a) % 65521;
-        }
+        if (FAILED(IWICBitmapFrameEncode_WritePixels(frame, 1, stride, stride, row))) goto done;
     }
-    put32(p, (b << 16) | a);
-    return (uint64_t)(chunk(chunk(idat, "IDAT", data_size), "IEND", 0) - out);
+    LARGE_INTEGER zero = {0};
+    ULARGE_INTEGER end;
+    if (SUCCEEDED(IWICBitmapFrameEncode_Commit(frame)) && SUCCEEDED(IWICBitmapEncoder_Commit(encoder)) &&
+        SUCCEEDED(IWICStream_Seek(stream, zero, STREAM_SEEK_CUR, &end)) && end.QuadPart <= cap)
+        size = end.QuadPart;
+done:
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (encoder) IWICBitmapEncoder_Release(encoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    free(row);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return size;
 }

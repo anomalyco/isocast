@@ -13,6 +13,8 @@
 #include <os/lock.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -694,7 +696,9 @@ static int acceptChannel(int server, pid_t expected, uint8_t role, NSString *tok
         pid_t peer = 0;
         socklen_t size = sizeof peer;
         uint8_t hello[41];
-        if (!fcntl(fd, F_SETFD, FD_CLOEXEC) && !getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) &&
+        int one = 1;
+        if (!fcntl(fd, F_SETFD, FD_CLOEXEC) && !setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) &&
+            !getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) &&
             size == sizeof peer && peer == expected && transfer(fd, hello, sizeof hello, false, deadline) &&
             !memcmp(hello, "IV3H\1\0\0\0", 8) && hello[8] == role && !timingsafe_bcmp(hello+9, token.UTF8String, 32))
             return fd;
@@ -798,6 +802,8 @@ static pid_t spawnHelper(NSString *exe, int input) {
     int pair[2];
     if (c >= 0 && (!hosting || a >= 0) && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
         input = pair[0];
+        int one = 1;
+        setsockopt(input, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         fcntl(input, F_SETFD, FD_CLOEXEC);
         pid = spawnHelper(exe, pair[1]);
         close(pair[1]);
@@ -895,6 +901,177 @@ static BOOL copyState(NSMutableDictionary *dst, NSDictionary *src) {
         dst[key] = value;
     }
     return YES;
+}
+
+// Audio uses dedicated host instances. The editor has a different lifetime
+// and may be inside a slow control request while the mixer is running.
+static IsoVstHost *audioHost(NSData *data, bool isolated) {
+    id filter = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![filter isKindOfClass:NSDictionary.class]) return nil;
+    NSString *exe = helperPath(), *path = allowedBundle(text(filter[@"plugin"]), vstFolders());
+    if (!exe || !path) return nil;
+    NSMutableDictionary *mode = [@{@"kind": @"host", @"bundle_path": path, @"sample_rate": @48000,
+        @"max_block_size": @480, @"sidechain_enabled": (!isolated && text(filter[@"sidechain_source"]).length) ? @YES : @NO,
+        @"title": @"Isocast"} mutableCopy];
+    if (filter[@"class_id"] && filter[@"class_id"] != NSNull.null) {
+        NSString *uid = text(filter[@"class_id"]).uppercaseString;
+        if (!validID(uid)) return nil;
+        mode[@"class_id"] = uid;
+    }
+    if (!copyState(mode, filter)) return nil;
+    IsoVstHost *host = [IsoVstHost new];
+    if (![host launch:exe mode:mode until:nanos() + 2 * NSEC_PER_SEC]) return nil;
+    NSDictionary *hello = host->ready;
+    if (![hello[@"kind"] isEqual:@"ready"] || !validClass(hello[@"class"]) ||
+        !validU32(hello[@"latency_samples"]) || [hello[@"latency_samples"] unsignedIntValue] > 48000 ||
+        (mode[@"class_id"] && ![mode[@"class_id"] isEqual:hello[@"class"][@"class_id"]])) return nil;
+    return host;
+}
+
+// The media task owns staging and playout. The serial queue owns launch,
+// both sockets and teardown. A slot is handed off once per 480 frames. Late
+// replies can never move to another slot, bus or privacy generation.
+enum { vstFrames = 480, vstDelay = 4, vstDepth = 8, vstBuses = 6 };
+typedef struct {
+    uint8_t magic[4];
+    uint32_t number[2], flags;
+    float main[vstFrames * 2], side[vstFrames * 2];
+} VstRequest;
+typedef struct {
+    uint8_t magic[4];
+    uint32_t number[2], latency, flags;
+    float main[vstFrames * 2];
+} VstReply;
+_Static_assert(sizeof(VstRequest) == 7696 && sizeof(VstReply) == 3860, "VST3 v1 frame layout");
+typedef struct {
+    _Atomic bool busy;
+    VstRequest request;
+    VstReply reply;
+} VstSlot;
+
+@interface IsoVstAudio : NSObject {
+@public
+    dispatch_queue_t queue;
+    IsoVstHost *host;
+    _Atomic bool failed, retired, bypassed;
+    VstSlot ring[vstDepth];
+    VstRequest staging;
+    float dry[vstDelay][vstFrames * 2], playing[vstFrames * 2];
+    uint64_t epoch, next, serial;
+    unsigned pos, buffered;
+    bool reset;
+}
+@end
+@implementation IsoVstAudio
+@end
+
+static IsoVstAudio *mixers[vstBuses][maxHosts];
+static dispatch_group_t vstGroup;
+static _Atomic unsigned vstWorkers;
+
+static void retireAudio(IsoVstAudio *stream) {
+    if (!stream) return;
+    atomic_store(&stream->retired, true);
+    dispatch_group_async(vstGroup, stream->queue, ^{
+        [stream->host stop];
+        stream->host = nil;
+        atomic_fetch_sub(&vstWorkers, 1);
+    });
+}
+
+void iso_vst_close(uint32_t bus) {
+    for (unsigned j = 0; j < vstBuses; j++) {
+        if (bus < vstBuses && bus != j) continue;
+        for (unsigned i = 0; i < maxHosts; i++) {
+            retireAudio(mixers[j][i]);
+            mixers[j][i] = nil;
+        }
+    }
+}
+
+static float safePcm(float x) {
+    return !isfinite(x) ? 0 : fmaxf(-63.095734f, fminf(63.095734f, x));
+}
+
+static void submitVst(IsoVstAudio *s, bool side) {
+    VstSlot *slot = &s->ring[s->serial % vstDepth];
+    uint64_t number = ++s->serial;
+    if (atomic_load(&slot->busy) || atomic_load(&s->failed)) { s->reset = true; return; }
+    memcpy(s->staging.magic, "V3AQ", 4);
+    memcpy(s->staging.number, &number, 8);
+    s->staging.flags = (side ? 1u : 0u) | (s->reset ? 2u : 0u);
+    s->reset = false;
+    slot->request = s->staging;
+    atomic_store(&slot->busy, true);
+    dispatch_async(s->queue, ^{
+        if (!atomic_load(&s->retired) && !atomic_load(&s->failed)) {
+            uint64_t deadline = nanos() + 30000000;
+            VstReply *reply = &slot->reply;
+            size_t n = side ? sizeof(VstRequest) : offsetof(VstRequest, side);
+            int fd = s->host->audio;
+            if (!transfer(fd, &slot->request, n, true, deadline) ||
+                !transfer(fd, reply, sizeof(*reply), false, deadline) ||
+                memcmp(reply->magic, "V3AR", 4) || memcmp(reply->number, &number, 8) ||
+                reply->latency > 48000 || (reply->flags & ~1u)) {
+                memset(reply, 0, sizeof(*reply));
+                atomic_store(&s->failed, true);
+                [s->host stop];
+            } else if (reply->flags & 1u) {
+                atomic_store(&s->bypassed, true);
+            }
+        }
+        atomic_store(&slot->busy, false);
+    });
+}
+
+bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const uint8_t *json, size_t len,
+                 float *block, size_t n, const float *side, size_t count) {
+    if (id >= maxHosts || bus >= vstBuses || n != 256 || (count && count != 256) || len > maxFrame) return false;
+    IsoVstAudio *s = mixers[bus][id];
+    if (!s) {
+        if (atomic_load(&vstWorkers) >= maxHosts) return false;
+        if (!vstGroup) vstGroup = dispatch_group_create();
+        s = [IsoVstAudio new];
+        mixers[bus][id] = s;
+        s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
+        NSData *data = [[NSData alloc] initWithBytes:json length:len];
+        atomic_fetch_add(&vstWorkers, 1);
+        dispatch_async(s->queue, ^{
+            @autoreleasepool {
+                if (atomic_load(&s->retired)) return;
+                s->host = audioHost(data, bus == 5);
+                if (!s->host) atomic_store(&s->failed, true);
+            }
+        });
+        s->reset = true;
+    }
+    if (epoch != s->epoch || at != s->next) {
+        s->epoch = epoch;
+        s->pos = s->buffered = 0;
+        s->reset = true;
+    }
+    s->next = at + 128;
+    for (unsigned j = 0; j < 128; j++) {
+        unsigned k = (unsigned)(s->serial % vstDelay);
+        if (!s->pos && s->buffered == vstDelay) {
+            uint64_t wanted = s->serial - vstDelay + 1;
+            VstSlot *slot = &s->ring[(wanted - 1) % vstDepth];
+            bool wet = !atomic_load(&slot->busy) && !memcmp(slot->reply.number, &wanted, 8) && !slot->reply.flags;
+            memcpy(s->playing, wet ? slot->reply.main : s->dry[k], sizeof(s->playing));
+        }
+        for (unsigned ch = 0; ch < 2; ch++) {
+            unsigned i = ch*128 + j, p = s->pos*2 + ch;
+            s->dry[k][p] = s->staging.main[p] = safePcm(block[i]);
+            if (count) s->staging.side[p] = safePcm(side[i]);
+            block[i] = s->buffered == vstDelay ? safePcm(s->playing[p]) : 0;
+        }
+        if (++s->pos == vstFrames) {
+            submitVst(s, count != 0);
+            s->pos = 0;
+            if (s->buffered < vstDelay) ++s->buffered;
+        }
+    }
+    return !atomic_load(&s->failed) && !atomic_load(&s->bypassed);
 }
 
 static NSMutableDictionary<NSString *, NSDictionary *> *probeCache;
@@ -1096,6 +1273,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         if ([method isEqual:@"os_close"]) {
             stopCamera();
+            if (vstGroup) dispatch_group_wait(vstGroup, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
             reconcileHosts(@[]);
             probeCache = nil;
             return 0;

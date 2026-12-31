@@ -31,6 +31,7 @@ priv fn audio_ports(s: isocast.proto.Setup) -> Vec<SoundPort> {
     let record = isocast.proto.get(s.raw, "recording")
     let program = isocast.proto.strings(isocast.proto.get(isocast.proto.get(record, "program"), "audio"))
     let iso = isocast.control.iso_inputs(s)
+    let sides = sidechains(rows)
     let ports: Vec<SoundPort> = []
     let monitor = false
     for i in 0..s.sources.len() {
@@ -40,7 +41,7 @@ priv fn audio_ports(s: isocast.proto.Setup) -> Vec<SoundPort> {
         let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
         let listen = mode == "monitor_only" || mode == "monitor_and_output"
         if listen { monitor = true }
-        if !live_sound(src.kind) || (!listen && !program.contains(src.id) && !iso.contains(src.id)) { continue }
+        if !live_sound(src.kind) || (!listen && !program.contains(src.id) && !iso.contains(src.id) && !sides.contains(src.id)) { continue }
         let selection = isocast.proto.items(isocast.proto.get(row, "channels"))
         let channel = if selection.is_empty() { 1u64 } else { selection[0].as_u64() ?? 0 }
         let valid = channel >= 1 && channel <= 65535 && selection.len() <= 2 &&
@@ -264,7 +265,14 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
     for p in mut ports {
         if p.spec.id.is_empty() { continue }
         let output = p.spec.kind == "output"
-        if reset { detach(mut p); p.retry = 0 }
+        // Cover fences public taps, not the private writer's clock or ASRC.
+        let private_track = !output && d.record && (isos.any { tr => tr.id == p.spec.id })
+        if reset && (!private_track || d.paused) { detach(mut p); p.retry = 0 }
+        if reset && private_track && p.pcm.take() is .Some(pcm) {
+            pcm.peak = 0.0
+            pcm.rms = 0.0
+            p.pcm = .Some(pcm)
+        }
         if output && (!d.record || d.paused || d.covered || loopback) {
             detach(mut p)
             p.state = if loopback { 8 } else { 0 }
@@ -300,7 +308,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                 }
             }
         }
-        if !output && p.stream.is_some() && (try read_audio(mut p, now, origin, d.edge, d.covered)).is_err() {
+        if !output && p.stream.is_some() && (try read_audio(mut p, now, origin, if private_track { 0i64 } else { d.edge }, d.covered && !private_track)).is_err() {
             detach(mut p)
             p.state = 3
             p.retry = now+mediatime.TICKS_PER_SEC
@@ -380,8 +388,10 @@ test "paired live inputs share converted PCM, fence Cover and resume the same ro
         let ctl = Sound { gain: 0.5, active: true, isolated: true }
         let v = Voice { live: true, name: "voice" }
         let w = Voice { live: true, name: "desk" }
-        let left = input_block(mut v, ctl, 1024, true, false, ports)?
-        let right = input_block(mut w, ctl, 1024, true, false, ports)?
+        let left = raw_block(mut v, ctl, 1024, true, ports)?
+        fader(mut left, ctl)
+        let right = raw_block(mut w, ctl, 1024, true, ports)?
+        fader(mut right, ctl)
         let energy = 0.0f32
         let stereo = 0.0f32
         for i in 0u64..128 {
@@ -396,10 +406,19 @@ test "paired live inputs share converted PCM, fence Cover and resume the same ro
         let out = MonitorPcm {}
         for _ in 0..160 { output_pcm(mut monitor, mut out, left, 44100)? }
         assert audiograph.AudioIo.stats(monitor)?.frames == 147*128 && out.count == 0
-        let muted = input_block(mut v, Sound { gain: 0.0, ..ctl }, 1024, true, false, ports)?
-        let covered = input_block(mut w, Sound { active: false, ..ctl }, 1024, true, false, ports)?
-        let archive = input_block(mut v, Sound { vod: false, ..ctl }, 1024, true, true, ports)?
-        for i in 0u64..256 { assert muted.samples[i] == 0.0 && covered.samples[i] == 0.0 && archive.samples[i] == 0.0 }
+        let covered = mixer(setup, [], 0)?
+        covered.cursor = 1024
+        covered.floor = 2000
+        let d = Demand { covered: true }
+        d.sounds[1] = Sound { isolated: true, active: false, mono: true, gain: 0.0 }
+        source_blocks(mut covered, d, ports, true, true, false)?
+        assert !covered.voices[1].audible
+        let muted = covered.voices[1].raw.clone()
+        fader(mut muted, d.sounds[1])
+        for i in 0u64..256 {
+            assert muted.samples[i] == 0.0
+            assert covered.voices[1].raw.samples[i] == right.samples[i]*2.0
+        }
         reconcile_audio(mut ports, wanted)
         assert (try read_audio(mut ports[0], 2, 0, 0, false)) is .Err(.Device)
         detach(mut ports[0])
@@ -408,7 +427,8 @@ test "paired live inputs share converted PCM, fence Cover and resume the same ro
         let cfg = audio_device(wanted[0], "sim", devices)?
         connect_audio(mut ports[0], cfg, 3, 2, 16384)?
         read_audio(mut ports[0], 3, 0, 0, false)?
-        let restored = input_block(mut v, ctl, 1024, true, false, ports)?
+        let restored = raw_block(mut v, ctl, 1024, true, ports)?
+        fader(mut restored, ctl)
         for i in 0u64..256 { assert left.samples[i] == restored.samples[i] }
         let mix = mixer(setup, [], 0)?
         let iso = IsoAudio { id: "voice", frame: mix.frame.clone(), block: audiograph.Block.silence() }
