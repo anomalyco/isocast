@@ -3,6 +3,7 @@ namespace isocastd_core
 // Capture start poses, including an in-flight pose at the moment of a new
 // edit. Do all text measurement and flex solving once per layout revision.
 priv struct Tween {
+    change: Option<ItemChange> = .None,
     id: str, item: isocast.proto.Item, from: layout.Pose, to: layout.Pose, current: layout.Pose,
     delay: i64 = 0, duration: i64 = 0, ease: layout.Easing = .Linear,
 }
@@ -28,6 +29,45 @@ priv fn animation_time(spec: std.json.Value) -> i64 {
     (std.num.min(60000u64, isocast.proto.number(spec, "duration_ms", 0))*141120).to_i64()
 }
 
+@derive(Copy)
+priv struct ItemChange {
+    start: i64, duration: i64, ease: layout.Easing, slide: [f32; 2] = [0.0; 2],
+}
+
+priv fn item_change(raw: std.json.Value, showing: bool, start: i64) -> Option<ItemChange> {
+    let spec = isocast.proto.get(raw, if showing { "show_transition" } else { "hide_transition" })
+    let kind = isocast.proto.text(spec, "kind", "")
+    if kind != "slide" && kind != "fade" { return .None }
+    let ms = std.num.min(10000u64, isocast.proto.number(spec, "duration_ms", 300))
+    if ms == 0 { return .None }
+    let curve = isocast.proto.get(spec, "easing")
+    let ease = match curve.as_str() ?? "" {
+        "ease_in" => layout.Easing.EaseIn, "ease_out" => layout.Easing.EaseOut,
+        "ease_in_out" | "" => if curve.is_object() { easing(curve) } else { layout.Easing.EaseInOut },
+        _ => easing(curve),
+    }
+    let change = ItemChange { start, duration: (ms*(mediatime.TICKS_PER_SEC/1000)).to_i64(), ease }
+    if kind == "slide" {
+        change.slide = match isocast.proto.text(spec, "direction", "left") {
+            "right" => [1.0, 0.0], "up" => [0.0, -1.0], "down" => [0.0, 1.0], _ => [-1.0, 0.0],
+        }
+    }
+    .Some(change)
+}
+
+// ItemTransition uses cubic named curves, sampled in reverse for hides.
+priv fn shown_fraction(change: ItemChange, showing: bool, due: i64) -> f32 {
+    let elapsed = std.num.clamp((due-change.start).to_f64()/change.duration.to_f64(), 0.0, 1.0).to_f32()
+    let t = if showing { elapsed } else { 1.0f32-elapsed }
+    let v = 1.0f32-t
+    match change.ease {
+        .EaseIn => t*t*t,
+        .EaseOut => 1.0-v*v*v,
+        .EaseInOut => if t < 0.5 { 4.0*t*t*t } else { 1.0-4.0*v*v*v },
+        _ => std.num.clamp(change.ease.sample(t), 0.0, 1.0),
+    }
+}
+
 priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: std.json.Value, item: isocast.proto.Item) {
     let id = isocast.proto.text(raw, "id", item.source)
     let to = layout.Pose { rect: layout.Rect { x: item.x.to_f32(), y: item.y.to_f32(), w: item.w.to_f32(), h: item.h.to_f32() },
@@ -40,10 +80,22 @@ priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: 
             row.delay = m.items.len().to_i64()*d.stagger
             row.ease = d.ease
         } else if m.scene == before.scene {
-            let key = if item.visible == old.item.visible { "animate_changes" } else if item.visible { "enter" } else { "exit" }
-            let options = isocast.proto.get(raw, key)
-            row.duration = animation_time(options)
-            row.ease = easing(isocast.proto.get(options, "easing"))
+            if before.epoch == m.epoch {
+                if item.visible != old.item.visible {
+                    row.change = item_change(raw, item.visible, m.started)
+                } else if old.change is .Some(change) && m.started < change.start+change.duration {
+                    // Re-projecting data or an unrelated edit must not restart a transition.
+                    row.change = old.change
+                }
+            }
+            if row.change.is_some() {
+                m.active = true
+            } else {
+                let key = if item.visible == old.item.visible { "animate_changes" } else if item.visible { "enter" } else { "exit" }
+                let options = isocast.proto.get(raw, key)
+                row.duration = animation_time(options)
+                row.ease = easing(isocast.proto.get(options, "easing"))
+            }
         }
         if row.duration > 0 && old.current != to {
             row.from = old.current
@@ -93,7 +145,14 @@ priv fn flex_row(mut m: Motion, before: Motion, d: Demand, raw: std.json.Value, 
         item.h = r.h.to_f64()
         if item.w <= 0.0 || item.h <= 0.0 { continue }
         item.source = isocast.proto.text(children[i], "source", "")
-        item.background = isocast.proto.text(isocast.proto.get(children[i], "style"), "background", "")
+        item.style = isocast.proto.get(children[i], "style")
+        item.background = isocast.proto.text(item.style, "background", "")
+        item.blend = isocast.proto.text(children[i], "blend", "normal")
+        item.crop = isocast.proto.get(children[i], "crop")
+        item.fit = isocast.proto.text(children[i], "fit", "stretch")
+        item.corner_radius = isocast.proto.get(item.style, "radius").as_f64() ?? isocast.proto.get(item.style, "corner_radius").as_f64() ?? 0.0
+        item.opacity *= isocast.proto.get(item.style, "opacity").as_f64() ?? 1.0
+        item.visible = item.visible && isocast.proto.flag(children[i], "visible", true)
         if !labels[i].text.is_empty() && item.x >= 0.0 && item.y >= 0.0 {
             doc.boxes.push(typeset.Paragraph { x: item.x.to_u32(), y: item.y.to_u32(), spans: [labels[i].clone()] })
         }
@@ -109,13 +168,30 @@ priv fn free_text(mut m: Motion) needs { Surfaces } {
     }
 }
 
+// Other views can still read the previous scene after its motion stops.
+// A new setup version has already replaced all of its projected items.
+priv fn settle(m: Motion, d: Demand, mut setup: isocast.proto.Setup) {
+    if !m.active || m.version != d.version { return }
+    let at = setup.scenes.find_index { s => s.id == m.scene } ?? return
+    setup.scenes[at].items = [t.item.clone() for t in m.items]
+}
+
 priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, due: i64)
     needs { typeset.Typeset, Surfaces } {
-    if d.covered || d.scene >= setup.scenes.len() { free_text(mut m); m = Motion {}; return }
-    if m.version != d.version || m.revision != d.data_version || m.epoch != d.epoch || m.scene != setup.scenes[d.scene].id {
+    if d.covered || d.scene >= setup.scenes.len() {
+        settle(m, d, mut setup)
+        free_text(mut m)
+        m = Motion {}
+        return
+    }
+    let switched = m.epoch != d.epoch || m.scene != setup.scenes[d.scene].id
+    if switched || m.version != d.version || m.revision != d.data_version {
+        if switched { settle(m, d, mut setup) }
         free_text(mut m)
         let before = std.mem.replace(mut m, Motion { scene: setup.scenes[d.scene].id.clone(), version: d.version,
             revision: d.data_version, epoch: d.epoch, started: due })
+        // Cover may have gone on and off between two media ticks.
+        if before.epoch != d.epoch { before = Motion {} }
         let moving = d.moving && before.scene != m.scene && before.epoch == d.epoch
         if moving { m.started = d.changed }
         let raw = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
@@ -174,8 +250,18 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
         let b = t.to.rect
         let r = layout.Rect { x: a.x+u*(b.x-a.x), y: a.y+u*(b.y-a.y), w: a.w+u*(b.w-a.w), h: a.h+u*(b.h-a.h) }
         let opacity = std.num.clamp(t.from.opacity+u*(t.to.opacity-t.from.opacity), 0.0, 1.0)
-        t.current = layout.Pose { rect: r, opacity }
         let item = t.item.clone()
+        if t.change is .Some(change) {
+            let shown = shown_fraction(change, t.item.visible, due)
+            if change.slide[0] == 0.0 && change.slide[1] == 0.0 {
+                opacity = t.item.opacity.to_f32()*shown
+            } else if due < change.start+change.duration {
+                opacity = t.item.opacity.to_f32()
+                item.shift = [change.slide[0]*(1.0-shown), change.slide[1]*(1.0-shown)]
+            }
+            if due >= change.start+change.duration { t.change = .None }
+        }
+        t.current = layout.Pose { rect: r, opacity }
         item.x = r.x.to_f64()
         item.y = r.y.to_f64()
         item.w = r.w.to_f64()
@@ -203,5 +289,91 @@ priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) needs { Surfa
             copy.frame = .Some(desc)
         }
         pinned.push(copy)
+    }
+}
+
+test "item show and hide use the visibility edge, reverse cubic easing and a clipped slide" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        let doc = isocast.proto.parse_json(r##"{"canvas":{"width":200,"height":100,"fps":30},
+            "sources":[{"id":"a","kind":"color","color":"#00ff00"}],
+            "scenes":[{"id":"main","items":[{"source":"a","visible":false,"style":{"opacity":0.8},
+            "show_transition":{"kind":"fade"},"hide_transition":{"kind":"slide","direction":"right","easing":"ease_in","duration_ms":400}}]}]}"##)?
+        let setup = isocast.proto.from_setup(doc)?
+        let d = Demand { version: 1 }
+        let motion = Motion {}
+        let view = View { width: 200, height: 100 }
+        scene_motion(mut motion, mut setup, d, 0)
+        assert compose(setup, d, 1, view, [], []).layers.is_empty()
+        let patch = isocast.proto.parse_json(r#"{"scenes":[{"id":"main","items":[{"source":"a","visible":true}]}]}"#)?
+        setup = isocast.proto.from_setup(isocast.proto.setup_patch(doc, patch))?
+        d.version = 2
+        scene_motion(mut motion, mut setup, d, 1)
+        let ms = (mediatime.TICKS_PER_SEC/1000).to_i64()
+        scene_motion(mut motion, mut setup, d, 1+75*ms)
+        assert (setup.scenes[0].items[0].opacity-0.05).abs() < 0.0001
+        d.data_version += 1
+        scene_motion(mut motion, mut setup, d, 1+150*ms)
+        assert (setup.scenes[0].items[0].opacity-0.4).abs() < 0.0001
+        scene_motion(mut motion, mut setup, d, 1+300*ms)
+        assert (setup.scenes[0].items[0].opacity-0.8).abs() < 0.0001
+        setup = isocast.proto.from_setup(doc)?
+        d.version = 3
+        scene_motion(mut motion, mut setup, d, 1+400*ms)
+        scene_motion(mut motion, mut setup, d, 1+600*ms)
+        let picture = compose(setup, d, 1, view, [], []).layers[0]
+        assert picture.opacity == 0.8 && picture.dst_rect.x == 175.0 && picture.dst_rect.width == 25.0
+        assert picture.src_crop.x == 0.0 && picture.src_crop.width == 0.125
+        scene_motion(mut motion, mut setup, d, 1+800*ms)
+        assert compose(setup, d, 1, view, [], []).layers.is_empty()
+    }
+}
+
+test "Cover and scene switches settle a hidden item before another scene nests it" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        let doc = isocast.proto.parse_json(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"private","kind":"color"}],
+            "scenes":[{"id":"A","items":[{"source":"private","hide_transition":{"kind":"slide","duration_ms":400},
+                "exit":{"duration_ms":400}}]},{"id":"B","items":[{"scene":"A"}]}]}"#)?
+        let hide = isocast.proto.parse_json(r#"{"scenes":[{"id":"A","items":[{"source":"private","visible":false}]}]}"#)?
+        let hidden = isocast.proto.setup_patch(doc, hide)
+        let view = View { width: 320, height: 180 }
+        let half = (mediatime.TICKS_PER_SEC/5).to_i64()
+        for cover in [true, false] {
+            let setup = isocast.proto.from_setup(doc)?
+            let d = Demand { version: 1 }
+            let m = Motion {}
+            scene_motion(mut m, mut setup, d, 0)
+            assert compose(setup, Demand { scene: 1 }, 0, view, [], []).layers.len() == 1
+            setup = isocast.proto.from_setup(hidden)?
+            d.version += 1
+            scene_motion(mut m, mut setup, d, 1)
+            scene_motion(mut m, mut setup, d, 1+half)
+            assert setup.scenes[0].items[0].visible && setup.scenes[0].items[0].shift[0] == -0.5
+            if cover {
+                d.covered = true
+                d.epoch += 1
+                scene_motion(mut m, mut setup, d, 2+half)
+            }
+            d.scene = 1
+            scene_motion(mut m, mut setup, d, 3+half)
+            if cover {
+                d.covered = false
+                d.epoch += 1
+                scene_motion(mut m, mut setup, d, 4+half)
+            }
+            assert compose(setup, d, 2, view, [], []).layers.is_empty()
+            assert !setup.scenes[0].items[0].visible && setup.scenes[0].items[0].shift[0] == 0.0
+        }
+
+        // Hide, Cover and Uncover between deadlines: even a legacy exit must not start.
+        let setup = isocast.proto.from_setup(doc)?
+        let d = Demand { version: 1 }
+        let m = Motion {}
+        scene_motion(mut m, mut setup, d, 0)
+        setup = isocast.proto.from_setup(hidden)?
+        d.version += 1
+        d.epoch += 2
+        scene_motion(mut m, mut setup, d, 1)
+        assert compose(setup, d, 1, view, [], []).layers.is_empty()
     }
 }

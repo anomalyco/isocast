@@ -141,7 +141,7 @@ typedef struct {
     VkCommandPool commands;
     VkDescriptorSetLayout sets[2];
     VkPipelineLayout layouts[2];
-    VkPipeline blends[3], pack;
+    VkPipeline blends[7], pack;
     VkSampler sampler;
     Buffer dummy;
     PFN_vkGetMemoryFdKHR get_fd;
@@ -452,17 +452,38 @@ static int pipelines(Engine *e, VkShaderModule *modules, VkPipelineCache cache) 
     VkPipelineDynamicStateCreateInfo dyn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = 2, .pDynamicStates = dynamic };
     VkPipelineColorBlendAttachmentState att = { .blendEnable = VK_TRUE, .colorWriteMask = 15,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE };
+        .alphaBlendOp = VK_BLEND_OP_ADD };
     VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &att };
     VkGraphicsPipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertex,
         .pInputAssemblyState = &assembly, .pViewportState = &viewport, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = e->layouts[0] };
-    for (unsigned i = 0; i < 3; ++i) {
-        att.srcColorBlendFactor = i == 2 ? VK_BLEND_FACTOR_DST_COLOR : VK_BLEND_FACTOR_SRC_ALPHA;
-        att.dstColorBlendFactor = att.dstAlphaBlendFactor =
-            i == 1 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    for (unsigned i = 0; i < 7; ++i) {
+        /* Blend.code: normal, additive, multiply, subtract, screen, lighten, darken. */
+        bool keep = i == 2 || i == 3 || i == 6;
+        att.srcAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+        att.dstAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        att.colorBlendOp = VK_BLEND_OP_ADD;
+        att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        switch (i) {
+            case 1: att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE; break;
+            case 2: att.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR; break;
+            case 3:
+                att.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+                att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                break;
+            case 4:
+                att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+                break;
+            case 5:
+            case 6:
+                att.colorBlendOp = i == 5 ? VK_BLEND_OP_MAX : VK_BLEND_OP_MIN;
+                att.srcColorBlendFactor = att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                break;
+        }
         if (vkCreateGraphicsPipelines(e->device, cache, 1, &ci, NULL, &e->blends[i])) return FAULT;
     }
     return 0;
@@ -955,7 +976,7 @@ static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, siz
     Surface *src[LAYERS] = {0}, *dst[OUTPUTS];
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
-        if (l->blend > 2 || l->kind > 6) return INVALID;
+        if (l->blend >= 7 || l->kind > 6) return INVALID;
         if (!l->kind || l->kind == 4 || l->kind == 5) continue;
         uint32_t fmt = l->kind == 1 ? BGRA : l->kind == 2 ? NV12 : l->kind == 3 ? P010 : HALF;
         int rc = acquire(e, f, l->token, l->width, l->height, fmt, false, &src[i]);
@@ -1086,7 +1107,7 @@ static void destroy(Engine *e) {
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
         vkDestroyPipeline(e->device, e->pack, NULL);
-        for (unsigned i = 0; i < 3; ++i) vkDestroyPipeline(e->device, e->blends[i], NULL);
+        for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[i], NULL);
         for (unsigned i = 0; i < 2; ++i) {
             vkDestroyPipelineLayout(e->device, e->layouts[i], NULL);
             vkDestroyDescriptorSetLayout(e->device, e->sets[i], NULL);
