@@ -1,0 +1,59 @@
+namespace isocastd_core
+
+// Both muxers describe positional I/O. Use the existing exclusive sink and
+// ordered write/barrier path; the payload indices refer to this batch only.
+priv fn matroska_ops(mut mux: Mux, move ops: Vec<mkv.IoOp>) {
+    for op in move ops {
+        match move op {
+            .WriteAt(at, bytes) => mux.ops.push(.WriteAt(at, move bytes)),
+            .WritePayloadRef(at, id, n) => mux.ops.push(.WritePayloadRef(at, id, n)),
+            .Barrier => mux.ops.push(.Barrier),
+            .FullSync => mux.ops.push(.FullSync),
+        }
+    }
+}
+
+priv fn sample_ns(n: u64) -> i64 {
+    mediatime.rescale(n.to_i64(), 1000000000, 48000, .HalfUp, 0) ?? 0
+}
+
+priv fn open_matroska(mut s: Sink, video: codec.VideoCodec) fails { Fault } {
+    let kind = match video { .Hevc => mkv.Codec.Hevc, .Av1 => mkv.Codec.Av1, _ => mkv.Codec.H264 }
+    let fmt = s.format
+    let tracks: Vec<mkv.Track> = [mkv.Track { codec: kind, codec_private: s.mux.header.clone(),
+        width: fmt.width, height: fmt.height, default_duration_ns: (1000000000+fmt.fps.to_u64()/2)/fmt.fps.to_u64() }]
+    // The audio graph always emits stereo 48 kHz AAC-LC.
+    for _ in 0..s.mux.tracks {
+        tracks.push(mkv.Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2,
+            sample_rate: 48000, codec_delay_ns: sample_ns(s.mux.delay).to_u64() })
+    }
+    let ops: Vec<mkv.IoOp> = []
+    let config = mkv.Config { writing_app: "Isocast", max_cluster_ms: 500, barrier_per_cluster: true }
+    let writer = mkv.begin(config, tracks, mut ops) catch { err => fail fault("MKV ${err.field}: ${err.reason}") }
+    matroska_ops(mut s.mux, move ops)
+    s.mux.matroska = .Some(writer)
+}
+
+priv fn matroska_sample(mut s: Sink, move bytes: Vec<u8>, audio: bool, sync: bool, dts: u64, duration: u32)
+    needs { mediaio.Storage, Host } fails { Fault } {
+    let .Some(w) = s.mux.matroska.take() else { fail fault("MKV header missing") }
+    let count = if audio { s.mux.tracks } else { 1u64 }
+    let ops: Vec<mkv.IoOp> = []
+    let pos = sample_ns(dts)
+    let end = sample_ns(dts+duration.to_u64())
+    let pts = if audio { pos-sample_ns(s.mux.delay) } else { pos }
+    let trim = if audio && duration < 1024 { sample_ns(1024-duration.to_u64()) } else { 0i64 }
+    for i in 0..count {
+        let sample = mkv.SampleMeta { track_id: if audio { 2+i.to_u32() } else { 1 }, payload_id: s.mux.payload.len(),
+            len: bytes.len().to_u32(), dts_ns: pos, pts_ns: pts, duration_ns: (end-pos).to_u64(), sync, discard_padding_ns: trim }
+        w.push_sample(sample, mut ops) catch { err => fail fault("MKV ${err.field}: ${err.reason}") }
+    }
+    s.mux.matroska = .Some(w)
+    s.mux.payload.push(move bytes)
+    matroska_ops(mut s.mux, move ops)
+    // First publication includes both streams and clears the encoder delay.
+    if audio && dts+duration.to_u64() > s.mux.delay {
+        publish_ops(mut s)?
+        s.mux.committed = std.num.min(dts+duration.to_u64()-s.mux.delay, samples(s.mux.frames, s.format.fps))
+    } else if s.mux.committed > 0 { publish_ops(mut s)? }
+}

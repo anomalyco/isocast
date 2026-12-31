@@ -1,0 +1,309 @@
+namespace isocastd_core
+
+priv struct Book {
+    private_dirs: Vec<str> = [],
+    dir: str, log: isocast.history.Journal, lib: isocast.library.Library, roots: isocast.library.Roots,
+    collection: str = "default", durable: u64 = 0, offset: u64 = 0,
+    ready: bool = false, error: str = "", retry: u64 = 0,
+    settle: u64 = 0, pending: std.json.Value = .Null,
+}
+
+priv fn scrub(s: Server, text: str) -> str {
+    if !s.key.expose().is_empty() && std.bytes.eq(text, s.key.expose()) { return "[redacted]" }
+    let r = redact.Redactor.new()
+    let seed = std.text.from_utf8_slice(s.key.expose()) ?? ""
+    let _ = r.register(seed)
+    std.text.zeroize(mut seed)
+    let result = r.scrub(text)
+    r.clear()
+    result
+}
+
+// Private values never enter a journal or diff. Restore only an identical
+// live value from the same source, even after a source list was reordered.
+priv fn project(v: std.json.Value, live: std.json.Value, restore: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let field = keys.get(i)
+            let x = values.get(i)
+            let current = isocast.proto.get(live, field)
+            if field == "url" || field == "server" || redact.is_sensitive_key(field) ||
+                (x.is_str() && ((x.as_str() ?? "").contains("://") || (x.as_str() ?? "").starts_with("[private:"))) {
+                let hash = std.enc.hex_32(std.crypto.sha256(x.encode()))
+                if restore {
+                    let actual = std.enc.hex_32(std.crypto.sha256(current.encode()))
+                    if current.is_null() || x.as_str() != .Some("[private:$actual]") {
+                        fail isocast.proto.invalid("history: private data unavailable for $field")
+                    }
+                    out.push(field, current)
+                } else { out.push(field, isocast.proto.string("[private:$hash]")) }
+            } else { out.push(field, project(x, current, restore)?) }
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        let old = isocast.proto.items(live)
+        for item in isocast.proto.items(v) {
+            let id = isocast.proto.text(item, "id", "")
+            let at: Option<u64> = if id.is_empty() { .Some(rows.len()) } else { old.find_index { row => isocast.proto.text(row, "id", "") == id } }
+            let peer = if at is .Some(i) && i < old.len() { old[i].clone() } else { std.json.Value.Null }
+            rows.push(project(item, peer, restore)?)
+        }
+        return isocast.proto.array(rows)
+    }
+    v.clone()
+}
+
+priv fn projected(s: Server) -> str { (project(s.ctl.setup.raw, .Null, false) ?? .Null).encode() }
+
+priv fn private_dir(b: Book, path: str) -> bool needs { std.sys.Fs } {
+    // A Windows root verifies the user ACL instead of relying on synthetic mode bits.
+    if std.path.host_flavor() is .Windows {
+        return b.private_dirs.contains(path) && (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
+    }
+    if !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.create_dir_mode(path, 0o700) ?? return false }
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.kind is .Dir && (info.mode & 0o077) == 0
+}
+
+priv fn read_history(mut b: Book) -> bool needs { std.sys.Fs, mediaio.Storage } {
+    let root = "${b.dir}/history"
+    if !private_dir(b, root) || !private_dir(b, "$root/objects") { return false }
+    let path = "$root/versions.jsonl"
+    if !(std.sys.Fs.exists(path) ?? true) { atomic(path, "") ?? return false }
+    let bytes = std.sys.Fs.read(path) ?? return false
+    let offset = 0u64
+    let journal = isocast.history.Journal.new()
+    while offset < bytes.len() {
+        let end = std.bytes.find_byte(bytes, offset, bytes.len(), '\n')
+        if end == bytes.len() { break }
+        let line = std.text.from_utf8_slice(bytes[offset..end]) ?? return false
+        let row = std.json.Value.parse(line) ?? return false
+        let hash = isocast.proto.text(row, "object", "")
+        if hash.len() != 64 || has_separator(hash) { return false }
+        let data = std.sys.Fs.read_text("$root/objects/$hash") ?? ""
+        if !journal.recover_index(line, data) { return false }
+        offset = end+1
+    }
+    if offset < bytes.len() {
+        let prefix = std.text.from_utf8_slice(bytes[0..offset]) ?? return false
+        atomic(path, prefix) ?? return false
+    }
+    b.log = journal
+    b.durable = b.log.len()
+    b.offset = offset
+    b.ready = true
+    true
+}
+
+// Serialize object publication, append and sync on the RPC owner. Failed
+// appends retry at the same offset, including a partially written last row.
+priv fn persist(mut b: Book) -> bool needs { std.sys.Fs, mediaio.Storage } {
+    let root = "${b.dir}/history"
+    if !b.ready || !((std.sys.Fs.stat("$root/objects") ?? return false).kind is .Dir) { return false }
+    while b.durable < b.log.len() {
+        let row = b.log.at(b.durable)
+        let path = "$root/objects/${row.setup_sha256}"
+        if !(std.sys.Fs.exists(path) ?? true) { atomic(path, row.setup_json) ?? return false }
+        else if (std.sys.Fs.read_text(path) ?? return false) != row.setup_json { return false }
+        let line = isocast.history.index_line(row)
+        let fd = mediaio.Storage.open("$root/versions.jsonl", mediaio.OpenOptions { mode: .ReadWrite }) ?? return false
+        defer { mediaio.Storage.close(move fd) ?? () }
+        mediaio.Storage.write_at(mut fd, b.offset, line) ?? return false
+        mediaio.Storage.sync(mut fd, .Full) ?? return false
+        b.offset += line.len()
+        b.durable += 1
+    }
+    b.error = ""
+    b.retry = 0
+    true
+}
+
+priv fn problem(mut s: Server, mut out: isocast.control.Outcome) needs { Host } {
+    let reason = if s.book.ready { "unsaved changes: cannot publish history" } else { "must be a directory with a readable history journal" }
+    s.book.error = "${s.book.dir}/history: $reason"
+    s.book.retry = Host.wall()+300
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(s.book.error))]))
+}
+
+priv fn history_error(e: isocast.history.Error) -> isocast.proto.RpcError {
+    match e {
+        .Invalid(field) => isocast.proto.invalid("history: invalid $field"),
+        .NoEarlier => isocast.proto.invalid("history: no earlier version"),
+        .Unsaved => isocast.proto.invalid("history: unsaved changes"),
+        .WrongCollection(id) => isocast.proto.invalid("history: version belongs to collection $id"),
+        .Conflict(detail) => isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: detail.clone() },
+        _ => isocast.proto.invalid("history: version unavailable"),
+    }
+}
+
+priv fn version_event(mut s: Server, mut out: isocast.control.Outcome, row: isocast.history.Entry) {
+    // An ordinary apply already staged its revision event. Attach the
+    // durable version there; retries and settled gestures have no such event.
+    for event in mut out.events {
+        if event.kind != "setup_changed" { continue }
+        let msg = std.json.Value.parse(event.json) ?? continue
+        if !isocast.proto.get(isocast.proto.get(msg, "params"), "version").is_null() { continue }
+        let patch = isocast.proto.object([("params", isocast.proto.object([("version", isocast.proto.string(row.id))]))])
+        event.json = isocast.proto.merge_patch(msg, patch).encode()
+        return
+    }
+    isocast.control.emit(s.ctl, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(row.revision)), ("version", isocast.proto.string(row.id))]))
+}
+
+priv fn publish(mut s: Server, mut out: isocast.control.Outcome, row: isocast.history.Entry) -> std.json.Value
+    needs { std.sys.Fs, mediaio.Storage, Host } {
+    if !persist(mut s.book) { problem(mut s, mut out); return .Null }
+    version_event(mut s, mut out, row)
+    isocast.proto.string(row.id)
+}
+
+priv fn gain_label(db: f64) -> str {
+    let text = "$db"
+    text.strip_suffix(".0") ?? text.clone()
+}
+
+priv fn summary(s: Server, doc: str) -> str {
+    if s.book.log.len() == 0 { return "Initial setup" }
+    let last = s.book.log.at(s.book.log.len()-1)
+    if last.collection != s.book.collection { return "Switch collection" }
+    let old = isocast.proto.parse_setup(last.setup_json) ?? return "Edit setup"
+    let next = isocast.proto.parse_setup(doc) ?? return "Edit setup"
+    for a in old.sources {
+        for b in next.sources {
+            if a.id == b.id && a.gain_db != b.gain_db { return "${a.id}: gain ${gain_label(a.gain_db)} → ${gain_label(b.gain_db)} dB" }
+        }
+    }
+    if next.name != old.name { return "Rename setup" }
+    "Edit setup"
+}
+
+priv fn record_edit(mut s: Server, mut out: isocast.control.Outcome, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, mediaio.Storage, Host } {
+    s.book.settle = 0
+    if !s.book.ready { s.book.pending = params.clone(); problem(mut s, mut out); return .Null }
+    let doc = projected(s)
+    let author = scrub(s, isocast.proto.text(params, "by", "local"))
+    let note = scrub(s, isocast.proto.text(params, "message", ""))
+    let meta = isocast.history.Metadata { collection: s.book.collection.clone(), revision: s.ctl.revision, ts_ms: Host.wall(),
+        message: if note.is_empty() { summary(s, doc) } else { note.clone() }, by: author }
+    let row = s.book.log.record(meta, doc) ?? { problem(mut s, mut out); return .Null }
+    publish(mut s, mut out, row)
+}
+
+priv fn history_timer(mut s: Server, force: bool) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let now = Host.wall()
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    if s.book.retry > 0 && (force || now >= s.book.retry) {
+        if !s.book.ready {
+            if read_history(mut s.book) {
+                let params = s.book.pending.clone()
+                let _ = record_edit(mut s, mut out, params)
+            } else { s.book.retry = now+500 }
+        } else {
+            let at = s.book.durable
+            if persist(mut s.book) {
+                for i in at..s.book.durable { version_event(mut s, mut out, s.book.log.at(i)) }
+            } else { s.book.retry = now+500 }
+        }
+    }
+    if s.book.settle > 0 && (force || now >= s.book.settle) {
+        let params = s.book.pending.clone()
+        let _ = record_edit(mut s, mut out, params)
+    }
+    for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
+}
+
+priv fn changes_json(changes: Vec<isocast.history.Change>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for x in changes {
+        rows.push(isocast.proto.object([("path", isocast.proto.string(x.path)), ("before", std.json.Value.parse(x.before_json) ?? .Null),
+            ("after", std.json.Value.parse(x.after_json) ?? .Null)]))
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn selection(v: std.json.Value) -> isocast.history.Only fails { isocast.proto.RpcError } {
+    if v.is_null() { return .All }
+    if v.is_object() {
+        let scenes = isocast.proto.strings(isocast.proto.get(v, "scenes"))
+        let sources = isocast.proto.strings(isocast.proto.get(v, "sources"))
+        if scenes.is_empty() && sources.is_empty() { fail isocast.proto.invalid("only: expected scene or source ids") }
+        return .Ids { scenes, sources }
+    }
+    match v.as_str() ?? "" {
+        "scenes" => .Scenes, "sources" => .Sources, "hotkeys" => .Hotkeys, "audio" => .Audio, "output" => .Output,
+        _ => fail isocast.proto.invalid("only: expected scenes, sources, hotkeys, audio or output"),
+    }
+}
+
+priv fn history(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, params: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if !s.book.ready { fail isocast.proto.invalid(s.book.error) }
+    if method == "history_list" {
+        let q = isocast.history.Query { collection: isocast.proto.get(params, "collection").as_str(), before: isocast.proto.get(params, "before").as_str(), limit: isocast.proto.number(params, "limit", 50) }
+        let page = s.book.log.list(q) catch { e => fail history_error(e) }
+        let rows: Vec<std.json.Value> = []
+        for r in page.entries {
+            rows.push(isocast.proto.object([("id", isocast.proto.string(r.id)), ("collection", isocast.proto.string(r.collection)), ("revision", isocast.proto.value(r.revision)),
+                ("by", isocast.proto.string(r.by)), ("origin", isocast.proto.string("local")), ("name", isocast.proto.value(r.name)), ("message", isocast.proto.string(r.message)),
+                ("pinned", isocast.proto.value(r.pinned)), ("timestamp", isocast.proto.string(isocast.proto.timestamp(r.ts_ms))), ("restored_from", isocast.proto.value(r.restored_from)),
+                ("summary", isocast.proto.array([isocast.proto.string(r.message)]))]))
+        }
+        return isocast.proto.object([("versions", isocast.proto.array(rows)), ("more", isocast.proto.value(page.has_more))])
+    }
+    let doc = projected(s)
+    if method == "history_diff" {
+        let target = if isocast.proto.get(params, "to").as_str() is .Some(id) { isocast.history.Target.Version(id.clone()) } else { isocast.history.Target.Live(doc.clone()) }
+        let changes = s.book.log.diff(isocast.proto.text(params, "from", ""), target) ?? fail isocast.proto.invalid("history: version unavailable")
+        return isocast.proto.object([("changes", changes_json(changes))])
+    }
+    if !s.book.error.is_empty() { fail isocast.proto.invalid(s.book.error) }
+    let by = scrub(s, isocast.proto.text(params, "by", "local"))
+    if method == "history_checkpoint" {
+        let name = scrub(s, isocast.proto.text(params, "name", ""))
+        let note = scrub(s, isocast.proto.text(params, "note", ""))
+        let row = s.book.log.checkpoint(name, note, by, Host.wall()) catch { e => fail history_error(e) }
+        return isocast.proto.object([("version", publish(mut s, mut out, row))])
+    }
+    let expected = isocast.proto.get(params, "expected").as_str()
+    let dry = isocast.proto.flag(params, "dry_run", false)
+    let only = selection(isocast.proto.get(params, "only"))?
+    let plan = if method == "history_restore" {
+        s.book.log.restore(isocast.proto.text(params, "version", ""), expected, only, dry, doc) catch { e => fail history_error(e) }
+    } else { s.book.log.undo(s.book.collection, isocast.proto.number(params, "steps", 1), expected, doc) catch { e => fail history_error(e) } }
+    let target = std.json.Value.parse(plan.setup_json) ?? fail isocast.proto.invalid("history: version unavailable")
+    let next = project(target, s.ctl.setup.raw, true)?
+    let notes: Vec<str> = []
+    if s.demand.running || s.ctl.session.is_some() {
+        let candidate = isocast.proto.from_setup(next) catch { err => fail err }
+        for src in s.ctl.setup.sources {
+            if !src.muted || !(candidate.sources.any { t => t.id == src.id && !t.muted }) { continue }
+            let change = isocast.proto.object([("id", isocast.proto.string(src.id)), ("audio", isocast.proto.object([("muted", isocast.proto.value(true))]))])
+            next = isocast.proto.setup_patch(next, isocast.proto.object([("sources", isocast.proto.array([change]))]))
+            let label = if src.name.is_empty() { src.id.clone() } else { src.name.clone() }
+            notes.push(scrub(s, "$label stays muted"))
+        }
+        next = preserve_hidden(s, next, false, mut notes)?
+        if !notes.is_empty() {
+            let kept = project(next, .Null, false)?
+            plan.adjust(doc, kept.encode(), notes[0]) catch { err => fail history_error(err) }
+        }
+    } else {
+        let old = s.ctl.scene
+        let candidate = isocast.proto.from_setup(next) catch { err => fail err }
+        if !(candidate.scenes.any { row => row.id == old }) {
+            notes.push("$old removed; main switches to ${candidate.active_scene}")
+        }
+    }
+    let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, next, dry)?
+    let version = std.json.Value.Null
+    if !dry {
+        let row = s.book.log.commit(plan, s.ctl.revision, by, Host.wall()) catch { e => fail history_error(e) }
+        version = publish(mut s, mut out, row)
+    }
+    isocast.proto.object([("changes", changes_json(plan.changes)), ("applied", isocast.proto.value(!dry)), ("version", version),
+              ("revision", isocast.proto.value(s.ctl.revision)), ("notes", isocast.proto.value(notes))])
+}

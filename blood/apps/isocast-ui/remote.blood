@@ -1,0 +1,221 @@
+/// Remote control over `isocast/2`: whether other computers may drive this
+/// one, the devices paired with it and their roles, and one-time pairing
+/// codes. Live these are the daemon's `remote_*` calls; the sample show keeps
+/// a local `isocast.remote.TrustStore`.
+namespace isocast_ui
+
+@derive(Copy, Eq, Show) pub enum ConnectTab { Accounts, Phone, Remote }
+
+pub const REMOTE_PORT: u16 = 47470u16
+pub const PAIR_SECONDS: u64 = 120
+
+pub struct RemoteDevice { pub id: str, pub label: str, pub pin: str, pub role: isocast.remote.Role, pub seen: str = "" }
+
+/// A pairing window. Its code is for the screen only: Show redacts it and it
+/// never goes into a note or a log line.
+pub struct PairWindow { pub code: str, pub until_ms: u64 }
+impl std.Show for PairWindow { fn show(_p: Self, mut out: str) { out.push("PairWindow([redacted])") } }
+
+pub enum RemoteMsg { Toggle, Pair, CancelPair, Revoke(str), Role { id: str, role: isocast.remote.Role } }
+
+pub struct Remote {
+    pub enabled: bool = false
+    pub address: str = ""
+    pub identity: str = ""
+    pub devices: Vec<RemoteDevice> = []
+    pub pair: Option<PairWindow> = .None
+    pub store: isocast.remote.TrustStore = isocast.remote.TrustStore.new()
+    pub problem: str = ""
+}
+
+/// An identity read aloud: its first 16 hex digits in fours.
+pub fn short_pin(hex: str) -> str {
+    let out = ""
+    let n = std.num.min(hex.len(), 16u64)
+    for i in 0..n {
+        if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(hex[i..i + 1])
+    }
+    out
+}
+
+/// "482 913": the code as the other computer asks for it.
+pub fn spaced_code(code: str) -> str {
+    if code.len() != 6 { return code.clone() }
+    "${code[0..3]} ${code[3..6]}"
+}
+
+priv fn demo_pin(seed: str) -> isocast.remote.Fingerprint { isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(std.bytes.of_str(seed))) }
+
+priv fn sync_devices(mut r: Remote) {
+    let seen = ["Connected now", "Seen 2 hours ago", "Seen yesterday"]
+    r.devices = []
+    let peers = r.store.list()
+    for i in 0..peers.len() {
+        let p = peers[i]
+        r.devices.push(RemoteDevice { id: p.pin.hex(), label: p.label.clone(), pin: short_pin(p.pin.hex()), role: p.role,
+            seen: seen[std.num.min(i, 2u64)].clone() })
+    }
+}
+
+priv fn demo_store() -> isocast.remote.TrustStore fails { isocast.remote.Error } {
+    let s = isocast.remote.TrustStore.new()
+    s.enable("192.168.1.20", true)?
+    s.add(demo_pin("studio ipad"), "Studio iPad", .Operator)?
+    s.add(demo_pin("stage laptop"), "Stage laptop", .Viewer)?
+    s.add(demo_pin("producer mac"), "Producer's Mac", .Admin)?
+    s
+}
+
+/// The sample show: remote control on over the LAN with three paired devices.
+pub fn demo_remote() -> Remote {
+    let r = Remote { address: "192.168.1.20:$REMOTE_PORT", identity: short_pin(demo_pin("this mac").hex()) }
+    match try demo_store() {
+        .Ok(s) => r.store = s
+        .Err(e) => r.problem = std.text.show(e)
+    }
+    r.enabled = r.store.is_enabled()
+    sync_devices(mut r)
+    r
+}
+
+priv fn demo_code(now_ms: u64) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str("pair $now_ms"))
+    let n = (d[0].to_u64() << 16 | d[1].to_u64() << 8 | d[2].to_u64()) % 1000000
+    let s = "$n"
+    while s.len() < 6 { s = "0$s" }
+    s
+}
+
+/// What the Remote tab needs from the daemon when it opens.
+pub fn ask_remote(mut m: Model, mut out: Vec<Cmd>) {
+    if !m.remote_api { return }
+    call(mut m, mut out, "remote_status", no_params())
+    call(mut m, mut out, "remote_clients", no_params())
+}
+
+pub fn remote_update(mut m: Model, mut out: Vec<Cmd>, move msg: RemoteMsg) {
+    if !m.remote_api { return }
+    let live = m.mode is .Live
+    match move msg {
+        .Toggle => {
+            m.remote.enabled = !m.remote.enabled
+            if !m.remote.enabled { m.remote.pair = .None }
+            if live { call(mut m, mut out, if m.remote.enabled { "remote_enable" } else { "remote_disable" }, if m.remote.enabled { jo([]) } else { no_params() }); return }
+            if m.remote.enabled {
+                if (try m.remote.store.enable("192.168.1.20", true)).err() is .Some(e) { m.remote.problem = std.text.show(e); m.remote.enabled = false }
+            } else {
+                let p = isocast.remote.Pairing.new()
+                m.remote.store.disable(mut p)
+                p.close()
+            }
+        }
+        .Pair => {
+            if !m.remote.enabled { return }
+            if live { call(mut m, mut out, "remote_pair_begin", no_params()); return }
+            m.remote.pair = .Some(PairWindow { code: demo_code(m.now_ms), until_ms: m.now_ms + PAIR_SECONDS * 1000 })
+        }
+        .CancelPair => m.remote.pair = .None
+        .Revoke(id) => {
+            if live { call(mut m, mut out, "remote_revoke", jo([("client_id", js(id))])); return }
+            if (try isocast.remote.Fingerprint.parse(id)) is .Ok(pin) { let _ = m.remote.store.revoke(pin) }
+            sync_devices(mut m.remote)
+        }
+        .Role { id, role } => {
+            if live {
+                if (m.remote.devices.find_index { d => d.id == id }) is .Some(i) { m.remote.devices[i].role = role }
+                call(mut m, mut out, "remote_set_role", jo([("client_id", js(id)), ("role", js(role.name()))]))
+                return
+            }
+            if (try isocast.remote.Fingerprint.parse(id)) is .Ok(pin) {
+                if (try m.remote.store.set_role(pin, role)).err() is .Some(e) { m.remote.problem = std.text.show(e) }
+            }
+            sync_devices(mut m.remote)
+        }
+    }
+}
+
+/// Closes the code's window when its two minutes are up.
+pub fn expire_pair(mut m: Model) {
+    if m.remote.pair is .Some(w) { if m.now_ms >= w.until_ms { m.remote.pair = .None } }
+}
+
+pub fn Model.pair_left_s(m: Model) -> u64 {
+    match m.remote.pair { .Some(w) => (w.until_ms.saturating_sub(m.now_ms) + 999) / 1000, .None => 0 }
+}
+
+/// `remote_status`, `remote_enable` and `remote_disable` all answer with the status.
+pub fn apply_remote_status(mut m: Model, v: std.json.Value) {
+    m.remote.enabled = isocast.proto.flag(v, "enabled", false)
+    m.remote.address = isocast.proto.text(v, "address", "")
+    m.remote.identity = short_pin(isocast.proto.text(isocast.proto.get(v, "identity"), "id", ""))
+    m.remote.problem = isocast.proto.text(v, "error", "")
+    if !m.remote.enabled { m.remote.pair = .None }
+}
+
+/// `remote_clients` and `remote_revoke` both answer with the paired devices.
+pub fn apply_remote_clients(mut m: Model, v: std.json.Value) {
+    m.remote.devices = []
+    for p in isocast.proto.items(v) {
+        let role = isocast.remote.Role.parse(isocast.proto.text(p, "role", "operator")) ?? isocast.remote.Role.Operator
+        let open = isocast.proto.number(p, "connections", 0)
+        let last = isocast.proto.number(p, "last_seen", 0)
+        let ago = (m.now_ms / 1000).saturating_sub(last)
+        let seen = if open > 0 { "Connected now" } else if last == 0 { "Never connected" }
+            else if ago < 3600 { "Seen ${std.num.max(ago / 60, 1u64)} min ago" } else if ago < 86400 { "Seen ${ago / 3600} h ago" } else { "Seen ${ago / 86400} d ago" }
+        m.remote.devices.push(RemoteDevice { id: isocast.proto.text(p, "id", ""), label: isocast.proto.text(p, "name", "Device"),
+            pin: short_pin(isocast.proto.text(p, "id", "")), role, seen })
+    }
+}
+
+/// `remote_pair_begin`: the code and how long it lasts. Only the window keeps it.
+pub fn apply_pair_window(mut m: Model, v: std.json.Value) {
+    let code = isocast.proto.text(v, "code", "")
+    if code.is_empty() { return }
+    let secs = std.num.min(isocast.proto.number(v, "expires_in_seconds", PAIR_SECONDS), PAIR_SECONDS)
+    m.remote.pair = .Some(PairWindow { code, until_ms: m.now_ms + secs * 1000 })
+}
+
+test "the sample remote is on with three paired devices, and revoking or re-roling one changes the store" {
+    let m = demo()
+    assert m.remote.enabled && m.remote.devices.len() == 3 && m.remote.store.list().len() == 3
+    assert m.remote.devices[0].label == "Studio iPad" && m.remote.devices[0].role == .Operator && m.remote.devices[0].pin.len() == 19
+    let id = m.remote.devices[1].id.clone()
+    let _ = update(mut m, .Remote(.Role { id: id.clone(), role: .Admin }))
+    assert m.remote.devices[1].role == .Admin
+    let _ = update(mut m, .Remote(.Revoke(id)))
+    assert m.remote.devices.len() == 2 && m.remote.store.list().len() == 2
+    m.now_ms = 5000
+    let _ = update(mut m, .Remote(.Pair))
+    let .Some(w) = m.remote.pair else { assert false; return }
+    assert w.code.len() == 6 && m.pair_left_s() == 120
+    let shown = std.text.show(w)
+    assert !shown.contains(w.code) && shown == "PairWindow([redacted])"
+    m.now_ms = 5000 + 120000
+    let _ = update(mut m, .Clock)
+    assert m.remote.pair.is_none()
+    let _ = update(mut m, .Remote(.Toggle))
+    assert !m.remote.enabled && !m.remote.store.is_enabled()
+    let _ = update(mut m, .Remote(.Pair))
+    assert m.remote.pair.is_none()
+}
+
+test "live, the Remote tab speaks remote_status, remote_clients, remote_pair_begin and remote_revoke" {
+    let m = Model { mode: .Live, templates: isocast.templates.list(), now_ms: 1000000 }
+    let out = update(mut m, .ConnectTab(.Remote))
+    assert out.len() == 2 && m.connect_tab == .Remote
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"enabled\":true,\"running\":true,\"identity\":{\"id\":\"0123456789abcdef0123\",\"name\":\"Studio\",\"spki\":\"AAAA\"},\"address\":\"0.0.0.0:47470\",\"pairing_open\":false,\"error\":null}}"
+    let _ = update(mut m, .Reply(reply))
+    assert m.remote.enabled && m.remote.identity == "0123 4567 89ab cdef" && m.remote.address == "0.0.0.0:47470"
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"id\":\"feedfacecafebeef00\",\"name\":\"iPad\",\"spki\":\"x\",\"paired_at\":1,\"last_seen\":880,\"address\":null,\"connections\":0}]}"))
+    assert m.remote.devices.len() == 1 && m.remote.devices[0].pin == "feed face cafe beef" && m.remote.devices[0].seen == "Seen 2 min ago"
+    let pair = update(mut m, .Remote(.Pair))
+    assert pair.len() == 1
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"code\":\"482913\",\"expires_in_seconds\":120,\"identity\":{\"id\":\"01\",\"name\":\"S\",\"spki\":\"A\"},\"address\":\"0.0.0.0:47470\"}}"))
+    assert m.pair_left_s() == 120 && !m.note.contains("482913")
+    let .Some(w) = m.remote.pair else { assert false; return }
+    assert spaced_code(w.code) == "482 913"
+    let revoke = update(mut m, .Remote(.Revoke("feedfacecafebeef00")))
+    let .Call { method, .. } = revoke[0] else { assert false; return }
+    assert method == "remote_revoke"
+}

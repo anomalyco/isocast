@@ -1,0 +1,265 @@
+/// The Slides sheet's service order: a ChordPro song, a scripture and an
+/// announcement, run through pkg/slides. Live, every change goes to isocastd
+/// as `data_set` values its outputs read: `slides.audience`,
+/// `slides.lower_third` and `slides.stage`.
+namespace isocast_ui
+
+pub struct SlideCard { pub section: str, pub text: str }
+pub struct ServiceItem { pub kind: str, pub title: str, pub key: str = "", pub cards: Vec<SlideCard> = [] }
+
+pub enum SlideMsg {
+    Browse(u64), Go { item: u64, slide: u64 }, Prev, Next, Layer(slides.Layer), Transpose(i32), Page(i64),
+    Draft(str), Preset(str), Alert, ClearAlert,
+}
+
+pub struct Service {
+    pub items: Vec<ServiceItem> = []
+    pub presenter: Option<slides.Presenter> = .None
+    pub browse: u64 = 0
+    pub steps: i32 = 0
+    pub alert: str = ""
+    pub draft: str = ""
+    pub error: str = ""
+}
+
+pub const STAGE_PRESETS: [str; 3] = ["Wrap up", "Two minutes", "Slow down"]
+
+priv const GRACE: str = "{title: Amazing Grace}
+{artist: John Newton}
+{key: G}
+{copyright: John Newton, 1779}
+{sov}
+{comment: Piano alone, band joins on verse 2}
+[G]Amazing [G7]grace! How [C]sweet the [G]sound
+That saved a wretch like [D]me!
+---
+I [G]once was [G7]lost, but [C]now am [G]found;
+Was [Em]blind, but [D]now I [G]see.
+{eov}
+{sov}
+'Twas [G]grace that [G7]taught my [C]heart to [G]fear,
+And grace my fears re[D]lieved;
+---
+How [G]precious [G7]did that [C]grace ap[G]pear
+The [Em]hour I [D]first be[G]lieved.
+{eov}
+{sov}
+[G]Through many [G7]dangers, [C]toils and [G]snares,
+I have al[D]ready come;
+---
+'Tis [G]grace hath [G7]brought me [C]safe thus [G]far,
+And [Em]grace will [D]lead me [G]home.
+{eov}
+{sov}
+{comment: Last verse, hold the final chord}
+When [G]we've been [G7]there ten [C]thousand [G]years,
+Bright shining as the [D]sun,
+---
+We've [G]no less [G7]days to [C]sing God's [G]praise
+Than [Em]when we'd [D]first be[G]gun.
+{eov}"
+
+priv const PSALM_REF: str = "Psalm 23:1–3 (KJV)"
+priv const PSALM: str = "The LORD is my shepherd; I shall not want.
+He maketh me to lie down in green pastures:
+he leadeth me beside the still waters.
+He restoreth my soul: he leadeth me
+in the paths of righteousness for his name's sake."
+priv const WELCOME: str = "Welcome, and good morning
+Tea and coffee in the hall after the service"
+
+priv struct Built { items: Vec<ServiceItem>, order: slides.ServiceOrder }
+
+priv fn build_service() -> Built fails { slides.Error } {
+    let deck = slides.parse_chordpro(GRACE)?
+    deck.footer = .First
+    let cues = slides.Arrangement {}.expand(deck)?
+    let cards: Vec<SlideCard> = []
+    for c in cues {
+        let s = deck.sections[c.section].slides[c.slide]
+        cards.push(SlideCard { section: s.section.clone(), text: s.text.clone() })
+    }
+    let items: Vec<ServiceItem> = [
+        ServiceItem { kind: "Song", title: deck.meta.title.clone(), key: deck.meta.key.clone(), cards },
+        ServiceItem { kind: "Scripture", title: "Psalm 23", cards: [SlideCard { section: PSALM_REF, text: PSALM }] },
+        ServiceItem { kind: "Announcement", title: "Welcome", cards: [SlideCard { section: "Announcement", text: WELCOME }] },
+    ]
+    let order = slides.ServiceOrder.new()
+    order.push(.Song(move deck, slides.Arrangement {}))?
+    order.push(.Scripture(PSALM_REF, PSALM))?
+    order.push(.Announcement(WELCOME))?
+    Built { items, order }
+}
+
+/// Loads the service the first time the sheet opens.
+pub fn open_service(mut m: Model) {
+    if m.service.presenter.is_some() { return }
+    let made: Result<Built, slides.Error> = try build_service()
+    match move made {
+        .Ok(b) => {
+            let Built { items, order } = move b
+            match try slides.Presenter.new(move order) {
+                .Ok(p) => { m.service.items = items; m.service.presenter = .Some(p) }
+                .Err(e) => m.service.error = "Can't start the service: ${std.text.show(e)}"
+            }
+        }
+        .Err(e) => m.service.error = "Can't read the service: ${std.text.show(e)}"
+    }
+}
+
+pub fn Model.slide_view(m: Model) -> Option<slides.View> {
+    match m.service.presenter { .Some(p) => .Some(p.snapshot()), .None => .None }
+}
+
+pub fn layer_name(l: slides.Layer) -> str {
+    match l { .Live => "live", .ClearText => "clear_text", .ClearAll => "clear_all", .Blackout => "blackout", .Logo => "logo" }
+}
+
+priv fn opt_text(s: Option<str>) -> std.json.Value {
+    match s { .Some(t) => js(t), .None => std.json.Value.Null }
+}
+
+/// The three outputs as the daemon's data keys hold them.
+pub fn slides_values(v: slides.View) -> std.json.Value {
+    let a = v.audience
+    let l = v.lower_third
+    let s = v.stage
+    jo([
+        ("slides.audience", jo([("layer", js(layer_name(a.layer))), ("text", js(a.text)), ("footer", js(a.footer))])),
+        ("slides.lower_third", jo([("text", js(l.text)), ("section", js(l.section)), ("page", jn(l.page)), ("pages", jn(l.pages))])),
+        ("slides.stage", jo([("visible", jn(s.visible)), ("current", js(s.current)), ("next", opt_text(s.next)), ("section", js(s.section)),
+            ("progress", js(s.progress)), ("section_progress", js(s.section_progress)), ("notes", js(s.notes)), ("message", opt_text(s.message))])),
+    ])
+}
+
+/// One run of a stage line: a chord and the words it sits over.
+pub struct ChordPart { pub chord: str, pub words: str }
+
+/// Splits `[G]Amazing [G7]grace` into runs so each chord can sit over the
+/// start of its words.
+pub fn chord_parts(line: str) -> Vec<ChordPart> {
+    let parts: Vec<ChordPart> = []
+    let rest = line.clone()
+    let chord = ""
+    loop {
+        let open = std.text.find(rest, "[") ?? rest.len()
+        if open >= rest.len() { break }
+        let len = std.text.find(rest[open..].clone(), "]") ?? 0
+        if len == 0 { break }
+        let words = rest[..open].clone()
+        if !words.is_empty() || !chord.is_empty() { parts.push(ChordPart { chord: chord.clone(), words }) }
+        chord = rest[open + 1..open + len].clone()
+        rest = rest[open + len + 1..].clone()
+    }
+    parts.push(ChordPart { chord, words: rest })
+    parts
+}
+
+/// The words alone, for a line read at a glance.
+pub fn strip_chords(s: str) -> str {
+    let out = ""
+    for p in chord_parts(s) { out.push(p.words) }
+    out
+}
+pub fn slide_update(mut m: Model, mut out: Vec<Cmd>, move msg: SlideMsg) {
+    open_service(mut m)
+    let .Some(p) = m.service.presenter.take() else { return }
+    let send = true
+    let done: Result<(), slides.Error> = try {
+        match move msg {
+            .Browse(i) => { if i < m.service.items.len() { m.service.browse = i }; send = false }
+            .Go { item, slide } => p.go(item, slide)?
+            .Prev => { let _ = p.prev()? }
+            .Next => { let _ = p.next()? }
+            .Layer(l) => p.set_layer(l)
+            .Transpose(d) => {
+                m.service.steps = std.num.clamp(m.service.steps + d, -11, 11)
+                p.set_chords(true, m.service.steps)
+            }
+            .Page(d) => {
+                let lt = p.snapshot().lower_third
+                let at = lt.page.to_i64() + d
+                if at >= 0 && at < lt.pages.to_i64() { p.set_lower_page(at.to_u64())? } else { send = false }
+            }
+            .Draft(t) => { m.service.draft = t; send = false }
+            .Preset(t) => {
+                m.service.draft = t.clone()
+                m.service.alert = t.clone()
+                p.set_stage_message(.Some(t))
+            }
+            .Alert => {
+                m.service.alert = m.service.draft.trim()
+                p.set_stage_message(if m.service.alert.is_empty() { .None } else { .Some(m.service.alert.clone()) })
+            }
+            .ClearAlert => { m.service.alert = ""; p.set_stage_message(.None) }
+        }
+    }
+    if done.err() is .Some(e) { m.service.error = std.text.show(e); send = false }
+    let now = p.snapshot()
+    if send { m.service.browse = now.item }
+    m.service.presenter = .Some(p)
+    if send { call(mut m, mut out, "data_set", jo([("values", slides_values(now))])) }
+}
+
+test "the service has a ChordPro song in G, a psalm and a welcome" {
+    let m = demo()
+    open_service(mut m)
+    assert m.service.error.is_empty() && m.service.items.len() == 3
+    let song = m.service.items[0]
+    assert song.title == "Amazing Grace" && song.key == "G" && song.cards.len() == 8
+    assert song.cards[0].section == "Verse 1" && song.cards[7].section == "Verse 4"
+    assert song.cards[0].text == "Amazing grace! How sweet the sound\nThat saved a wretch like me!"
+    let .Some(v) = m.slide_view() else { assert false; return }
+    assert v.stage.current.starts_with("[G]Amazing [G7]grace! How [C]sweet the [G]sound")
+    assert v.audience.text == song.cards[0].text && v.audience.footer == "John Newton, 1779"
+    assert v.stage.notes == "Piano alone, band joins on verse 2" && v.stage.progress == "1/8"
+}
+
+test "a stage line splits where its chords sit, and loses them when read at a glance" {
+    let p = chord_parts("'Twas [G]grace that taught ap[G]pear")
+    assert p.len() == 3 && p[0].chord == "" && p[0].words == "'Twas " && p[1].chord == "G" && p[1].words == "grace that taught ap"
+    assert p[2].chord == "G" && p[2].words == "pear"
+    assert chord_parts("[D]")[0].chord == "D" && chord_parts("plain")[0].words == "plain"
+    assert strip_chords("How [G]precious [G7]did\nThe [Em]hour") == "How precious did\nThe hour"
+    assert strip_chords("an [unclosed") == "an [unclosed"
+}
+
+test "presenting steps through the service, transposes chords and keeps the room's text clean" {
+    let m = demo()
+    let _ = update(mut m, .Slides)
+    assert m.sheet is .Slides
+    let _ = update(mut m, .Slide(.Transpose(2)))
+    let .Some(v) = m.slide_view() else { assert false; return }
+    assert v.stage.current.starts_with("[A]Amazing [A7]grace! How [D]sweet") && !v.audience.text.contains("[")
+    for _i in 0u64..8 { let _ = update(mut m, .Slide(.Next)) }
+    let .Some(s) = m.slide_view() else { assert false; return }
+    assert s.item == 1 && m.service.browse == 1 && s.audience.footer == "Psalm 23:1–3 (KJV)"
+    assert s.lower_third.pages == 3 && s.lower_third.text == "The LORD is my shepherd; I shall not want.\nHe maketh me to lie down in green pastures:"
+    let _ = update(mut m, .Slide(.Page(1)))
+    let .Some(t) = m.slide_view() else { assert false; return }
+    assert t.lower_third.page == 1 && t.lower_third.text.starts_with("he leadeth me beside")
+    let _ = update(mut m, .Slide(.Layer(.ClearText)))
+    let .Some(c) = m.slide_view() else { assert false; return }
+    assert c.audience.text.is_empty() && c.lower_third.text.is_empty() && c.stage.visible
+    let _ = update(mut m, .Slide(.Preset("Wrap up")))
+    let .Some(a) = m.slide_view() else { assert false; return }
+    assert a.stage.message == .Some("Wrap up")
+    let _ = update(mut m, .Slide(.ClearAlert))
+    let .Some(b) = m.slide_view() else { assert false; return }
+    assert b.stage.message.is_none() && m.service.alert.is_empty()
+}
+
+test "live, each slide change sends the three outputs to the daemon as data_set" {
+    let m = Model { mode: .Live, templates: isocast.templates.list() }
+    let out = update(mut m, .Slide(.Go { item: 0, slide: 3 }))
+    assert out.len() == 1
+    let .Call { method, params, .. } = out[0] else { assert false; return }
+    assert method == "data_set"
+    let values = isocast.proto.get(params, "values")
+    let stage = isocast.proto.get(values, "slides.stage")
+    assert isocast.proto.text(isocast.proto.get(values, "slides.audience"), "layer", "") == "live"
+    assert isocast.proto.text(stage, "progress", "") == "4/8" && isocast.proto.text(stage, "section", "") == "Verse 2"
+    assert isocast.proto.number(isocast.proto.get(values, "slides.lower_third"), "pages", 0) == 1
+    assert update(mut m, .Slide(.Draft("Wrap"))).is_empty() && update(mut m, .Slide(.Browse(2))).is_empty()
+    assert update(mut demo(), .Slide(.Next)).is_empty()
+}

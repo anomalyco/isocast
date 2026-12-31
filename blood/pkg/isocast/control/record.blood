@@ -150,11 +150,35 @@ priv fn finalize(mut s: Session, report: Report, tick: i64, ms: u64) {
     s.manifest = m
 }
 
+priv fn split_covers(spans: [isocast.proto.CoverSpan], cut: f64) -> (Vec<isocast.proto.CoverSpan>, Vec<isocast.proto.CoverSpan>) {
+    let kept: Vec<isocast.proto.CoverSpan> = []
+    let carry: Vec<isocast.proto.CoverSpan> = []
+    for span in spans {
+        if span.start_seconds < cut {
+            let end = match span.end_seconds { .Some(e) => if e < cut { e } else { cut }, .None => cut }
+            kept.push(isocast.proto.CoverSpan { start_seconds: span.start_seconds, end_seconds: .Some(end), reason: span.reason.clone() })
+        }
+        let continues = match span.end_seconds { .Some(e) => e > cut, .None => true }
+        if continues {
+            let start = if span.start_seconds > cut { span.start_seconds - cut } else { 0.0 }
+            let end: Option<f64> = match span.end_seconds { .Some(e) => .Some(e - cut), .None => .None }
+            carry.push(isocast.proto.CoverSpan { start_seconds: start, end_seconds: end, reason: span.reason.clone() })
+        }
+    }
+    (kept, carry)
+}
+
 priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting: bool, tick: i64, ms: u64) {
     let .Some(s) = c.session.take() else { return }
     if !matches(s, report.session, report.take) || (splitting && s.next.is_none()) { c.session = .Some(s); return }
     let boundary = if splitting && s.next is .Some(plan) { plan.at_tick } else { report.end_tick ?? tick }
     finalize(mut s, report, boundary, ms)
+    let carry: Vec<isocast.proto.CoverSpan> = []
+    if splitting {
+        let (kept, next_covers) = split_covers(s.manifest.covers, s.manifest.duration_seconds ?? 0.0)
+        s.manifest.covers = kept
+        carry = next_covers
+    }
     out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
     end_take(mut c, s.manifest, ms, !splitting)
     c.last_recovery = s.manifest.video_recovery.clone()
@@ -164,8 +188,11 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     c.last = isocast.proto.merge_patch(part, isocast.proto.object([("files", isocast.proto.array(s.completed)), ("duration_seconds", isocast.proto.value(length))]))
     finished_event(c, mut out, s.manifest)
     if splitting && s.next.take() is .Some(plan) {
+        let next_manifest = plan.manifest.clone()
+        next_manifest.covers = carry
+        out.effects.push(.SaveManifestAtomic(next_manifest.clone()))
         c.session = .Some(Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
-            deadline: s.deadline, manifest: plan.manifest.clone(), takes: s.takes, completed: s.completed })
+            deadline: s.deadline, manifest: next_manifest, takes: s.takes, completed: s.completed })
         remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64))
         started_event(c, mut out, "split")
         return
@@ -177,4 +204,19 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     c.pending_stop_waiters = []
     emit(c, mut out, "stopped", isocast.proto.object([("report", c.last.clone()), ("project", isocast.proto.string(report.session)), ("folder", isocast.proto.string(s.manifest.folder)), ("session", isocast.proto.string(report.session)), ("error", .Null)]))
     if c.shutdown_requested { out.effects.push(.Exit) }
+}
+
+test "cover spans partition cleanly across a scheduled split boundary" {
+    let spans = [
+        isocast.proto.CoverSpan { start_seconds: 1.0, end_seconds: .Some(2.0), reason: "before" },
+        isocast.proto.CoverSpan { start_seconds: 3.5, end_seconds: .Some(5.25), reason: "straddle" },
+        isocast.proto.CoverSpan { start_seconds: 6.0, end_seconds: .None, reason: "after" },
+    ]
+    let (kept, carry) = split_covers(spans, 4.0)
+    assert kept.len() == 2 && kept[0].end_seconds == .Some(2.0) && kept[1].start_seconds == 3.5 && kept[1].end_seconds == .Some(4.0)
+    assert carry.len() == 2 && carry[0].start_seconds == 0.0 && carry[0].end_seconds == .Some(1.25) && carry[0].reason == "straddle"
+    assert carry[1].start_seconds == 2.0 && carry[1].end_seconds.is_none() && carry[1].reason == "after"
+    let (k2, c2) = split_covers([isocast.proto.CoverSpan { start_seconds: 3.0, end_seconds: .None, reason: "open" }], 4.0)
+    assert k2.len() == 1 && k2[0].end_seconds == .Some(4.0)
+    assert c2.len() == 1 && c2[0].start_seconds == 0.0 && c2[0].end_seconds.is_none() && c2[0].reason == "open"
 }

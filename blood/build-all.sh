@@ -333,8 +333,12 @@ run_track() {
       note_ran pkg
       ;;
     isocastd)
-      if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
-        note_skip isocastd "macOS arm64 only (Linux/Windows daemon wiring pending)"
+      if [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
+        app_pkg=isocastd
+      elif [ "$OS" = "Linux" ]; then
+        app_pkg=isocastd-linux
+      else
+        note_skip isocastd "macOS arm64 and Linux only (Windows uses build-windows.ps1)"
         return 0
       fi
       echo "==> [isocastd]"
@@ -344,12 +348,13 @@ run_track() {
       cp -R "$BLOOD_DIR/pkg" "$dir/pkg"
       rm -f "$dir/pkg/workspace.blood"
       prune_pkg_leaves "$dir/pkg"
-      cp -R "$BLOOD_DIR/apps/isocastd" "$dir/apps/isocastd"
+      cp -R "$BLOOD_DIR/apps/isocastd-core" "$dir/apps/isocastd-core"
+      cp -R "$BLOOD_DIR/apps/$app_pkg" "$dir/apps/$app_pkg"
       printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"
-      if [ -f "$BLOOD_DIR/apps/isocastd/package.lock" ]; then
-        cp "$BLOOD_DIR/apps/isocastd/package.lock" "$dir/package.lock"
+      if [ -f "$BLOOD_DIR/apps/$app_pkg/package.lock" ]; then
+        cp "$BLOOD_DIR/apps/$app_pkg/package.lock" "$dir/package.lock"
       fi
-      stage="$(stage_dir isocastd "$BLOOD_DIR/apps/isocastd/out")"
+      stage="$(stage_dir isocastd "$BLOOD_DIR/apps/$app_pkg/out")"
       (
         cd "$dir"
         if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
@@ -359,16 +364,20 @@ run_track() {
         if [ -f package.lock ]; then
           "$BLOOD" pkg fetch
         fi
-        BLOOD="$BLOOD" OUT_DIR="$stage" "$dir/apps/isocastd/build.sh"
+        BLOOD="$BLOOD" OUT_DIR="$stage" "$dir/apps/$app_pkg/build.sh"
         if [ "$DO_CHECK" -eq 1 ]; then
-          "$BLOOD" --all-errors check isocastd
-          "$BLOOD" lint isocastd
+          "$BLOOD" --all-errors check isocastd-core
+          "$BLOOD" lint isocastd-core
+          "$BLOOD" --all-errors check "$app_pkg"
+          "$BLOOD" lint "$app_pkg"
         fi
         if [ "$DO_TEST" -eq 1 ]; then
-          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocastd
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocastd-core "$app_pkg"
         fi
       )
-      verify_darwin_bin "$stage/isocastd-blood" headless
+      if [ "$OS" = "Darwin" ]; then
+        verify_darwin_bin "$stage/isocastd-blood" headless
+      fi
       if [ -n "$OUT_DIR" ]; then install_file "$stage/isocastd-blood" 0755 "$OUT_DIR"; fi
       note_ran isocastd
       ;;

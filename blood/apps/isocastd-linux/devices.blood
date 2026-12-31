@@ -1,0 +1,50 @@
+namespace isocastd_linux
+
+@derive(Copy)
+priv enum Driver { Nv, Va, Soft }
+
+priv fn select_encoder(name: str, setup: isocast.proto.Setup) -> Driver
+    needs { codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } fails { isocastd_core.Fault } {
+    let video = if setup.recording.codec == "hevc" { codec.VideoCodec.Hevc } else { codec.VideoCodec.H264 }
+    if name == "" || name == "nvenc" {
+        provide { codec.nvenc.Live } {
+            if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Nv }
+            }
+        }
+    }
+    if name == "" || name == "vaapi" {
+        provide { codec.vaapi.Live } {
+            if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Va }
+            }
+        }
+    }
+    if (name == "" || name == "openh264") && video == .H264 {
+        provide { codec.openh264.Live } {
+            if (try codec.VideoEncoder.capabilities()).is_ok() { return .Soft }
+        }
+    }
+    fail isocastd_core.fault("ISOCAST_VIDEO_ENCODER: no compatible encoder (nvenc, vaapi or H.264-only openh264)")
+}
+
+priv layer Devices(encoder: str): isocastd_core.Worker
+    needs { isocastd_core.Host, std.sys.Fs, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
+        frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys } {
+    fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64, camera: bool) fails { isocastd_core.Fault } {
+        let kind = select_encoder(encoder, setup)?
+        defer Native.clear_aliases()
+        let issuer = compositor.Engine.Issuer.next()
+        let audio = codec.AudioSession.Issuer.next()
+        let video = codec.VideoSession.Issuer.next()
+        provide { typeset.pango.Live, frame.dmabuf.Live, Direct(issuer), Gpu(issuer, kind),
+            codec.nvenc.Sessions, codec.vaapi.Sessions, codec.openh264.Sessions, Handles(video, kind), Returns(video),
+            Video(kind, video), Audio(audio), Encoders(kind, audio) } {
+            if camera {
+                provide { capture.v4l2.Live } { isocastd_core.run_media(b, cfg, setup, version)? }
+            } else {
+                provide { capture.pipewire.Live } { isocastd_core.run_media(b, cfg, setup, version)? }
+            }
+        }
+    }
+}

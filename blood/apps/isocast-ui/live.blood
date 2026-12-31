@@ -164,21 +164,70 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
     let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
     let err = isocast.proto.get(v, "error")
     if !err.is_null() {
+        if method == "template_apply" {
+            m.installing = ""
+        }
+        if method.starts_with("projector_") && method != "projector_list" { ask(mut m, mut out, "projector_list") }
+        if method.starts_with("replay_") && method != "replay_status" { ask(mut m, mut out, "replay_status") }
+        if method is "apply" | "history_undo" { ask(mut m, mut out, "get") }
+        if method is "preview" | "take" | "switch_scene" | "start" | "pause" | "resume" | "stop" | "cover" { ask(mut m, mut out, "status") }
         let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
         m.note = if missing { "This isocastd has no ${method.replace("_", " ")} yet" } else { "$method: ${isocast.proto.text(err, "message", "failed")}" }
         return
     }
     let result = isocast.proto.get(v, "result")
-    m.revision = isocast.proto.number(result, "revision", m.revision)
+    // data_set and cover have independent revision counters.
+    if method is "get" | "apply" | "template_apply" | "history_undo" {
+        m.revision = isocast.proto.number(result, "revision", m.revision)
+    }
     match method {
-        "hello" => m.connected = true
+        "hello" => {
+            m.connected = true
+            let caps = isocast.proto.items(isocast.proto.get(result, "capabilities"))
+            m.remote_api = caps.any { c => c == js("remote_status") }
+            m.projector_api = caps.any { c => c == js("projector_list") }
+            if m.projector_api { ask(mut m, mut out, "projector_list") }
+            m.history_api = caps.any { c => c == js("history_list") }
+            m.chat_api = caps.any { c => c == js("chat_read") }
+            if m.chat_api { read_chat(mut m, mut out) }
+            if (caps.any { c => c == js("replay_status") }) { ask(mut m, mut out, "replay_status") }
+        }
+        "chat_read" => chat_page(mut m, mut out, result)
+        "projector_list" | "projector_close" => projector_list(mut m, result)
+        "projector_open" | "projector_set_policy" | "projector_set_mode" => {
+            let id = isocast.proto.text(result, "id", "")
+            if (m.projectors.find_index { p => isocast.proto.text(p, "id", "") == id }) is .Some(i) { m.projectors[i] = result.clone() }
+            else { m.projectors.push(result.clone()) }
+            sync_projectors(mut m)
+        }
+        "replay_status" | "replay_start" | "replay_stop" => m.replay_running = isocast.proto.text(result, "state", "") == "running"
         "status" => apply_status(mut m, result)
-        "get" => apply_setup(mut m, result)
+        "get" => {
+            apply_setup(mut m, result)
+            // A fresh daemon can have no journal until the first edit.
+            if m.history_api {
+                call(mut m, mut out, "history_list", jo([("limit", jn(2u64))]))
+            }
+        }
+        "history_list" => m.have_previous = isocast.proto.items(isocast.proto.get(result, "versions")).len() > 1
         "watch" => {}
         "cue_list" | "cue_set" | "cue_hold" | "cue_cancel" => apply_cues(mut m, result)
         "replay_save" => { m.replays += 1; m.note = "Replay saved" }
+        "data_set" => {}
+        "remote_status" | "remote_enable" | "remote_disable" => apply_remote_status(mut m, result)
+        "remote_clients" | "remote_revoke" => apply_remote_clients(mut m, result)
+        "remote_pair_begin" => apply_pair_window(mut m, result)
+        "remote_set_role" => ask(mut m, mut out, "remote_clients")
         "apply" | "template_apply" | "history_undo" => {
-            if method == "history_undo" { m.note = "Undone" }
+            if method == "template_apply" {
+                m.template = m.installing.clone()
+                m.installing = ""
+                m.sheet = .None
+                apply_setup(mut m, result)
+                m.note = "Using the ${m.collection} template"
+                ask(mut m, mut out, "status")
+            }
+            if method == "history_undo" { m.template = ""; m.note = "Undone" }
             ask(mut m, mut out, "get")
         }
         _ => ask(mut m, mut out, "status")
@@ -188,11 +237,52 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
 priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
     if chat_event(p) is .Some(e) { let _ = m.hub.push(e); sync_chat(mut m); return }
     let kind = isocast.proto.text(p, "type", "")
+    // The 10 Hz status event only carries recording progress. State edges
+    // arrive separately; the native clock interpolates between them.
+    if kind == "status" && isocast.proto.get(p, "live").is_object() { return }
+    if kind == "projectors" { projector_list(mut m, p); return }
+    if kind == "chat_changed" {
+        m.chat_until = isocast.proto.number(p, "next", m.chat_after)
+        if m.chat_until != m.chat_after { read_chat(mut m, mut out) }
+        return
+    }
+    if kind.starts_with("remote_") {
+        if kind == "remote_heartbeat" { return }
+        if kind == "remote_paired" { m.remote.pair = .None }
+        if kind == "remote_disabled" { m.remote.enabled = false; m.remote.pair = .None }
+        ask(mut m, mut out, "remote_clients")
+        return
+    }
     if kind == "setup_changed" {
         m.revision = isocast.proto.number(p, "revision", m.revision)
         ask(mut m, mut out, "get")
     } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
     ask(mut m, mut out, "status")
+}
+
+priv fn projector_list(mut m: Model, result: std.json.Value) {
+    m.projectors = isocast.proto.items(isocast.proto.get(result, "projectors"))
+    sync_projectors(mut m)
+}
+
+/// chat_changed is a cursor notification. Only one page can be in flight;
+/// remember notifications arriving before that page comes back.
+pub fn read_chat(mut m: Model, mut out: Vec<Cmd>) {
+    if (m.pending.any { p => p.method == "chat_read" }) { return }
+    m.chat_until = 0
+    call(mut m, mut out, "chat_read", jo([("after", jn(m.chat_after)), ("limit", jn(100u64)), ("include_events", jn(true))]))
+}
+
+priv fn chat_page(mut m: Model, mut out: Vec<Cmd>, result: std.json.Value) {
+    let next = isocast.proto.number(result, "next", m.chat_after)
+    if next < m.chat_after || isocast.proto.flag(result, "missed", false) { m.hub = chat.Hub.new(500) }
+    for row in isocast.proto.items(isocast.proto.get(result, "entries")) {
+        if chat_event(row) is .Some(e) { let _ = m.hub.push(e) }
+    }
+    sync_chat(mut m)
+    let advanced = next != m.chat_after
+    m.chat_after = next
+    if (advanced && isocast.proto.flag(result, "has_more", false)) || next < m.chat_until { read_chat(mut m, mut out) }
 }
 
 priv fn site_of(s: str) -> Option<chat.Site> {
@@ -209,8 +299,12 @@ pub fn chat_event(p: std.json.Value) -> Option<chat.Event> {
     let seq = isocast.proto.number(p, "seq", 0)
     let ts_ms = isocast.proto.number(p, "ts_ms", 0)
     let message_id = isocast.proto.text(p, "message_id", "")
+    if kind == "removed" {
+        if !message_id.is_empty() { return .Some(.Delete { seq, site, channel, message_id, ts_ms }) }
+        return .Some(.Clear { seq, site, channel, ts_ms, user_id: isocast.proto.get(p, "author").as_str() })
+    }
     match kind {
-        "chat" => {
+        "chat" | "message" => {
             let a = isocast.proto.get(p, "author")
             let color = isocast.proto.get(a, "color_rgb").as_u64()
             .Some(.Chat(chat.Message { seq, id: isocast.proto.text(p, "id", ""), site, channel, text: isocast.proto.text(p, "text", ""), ts_ms,
@@ -236,7 +330,7 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
     let scene = isocast.proto.text(v, "scene", "")
     if !scene.is_empty() { m.program = scene }
     let preview = isocast.proto.text(v, "preview", "")
-    if !preview.is_empty() { m.preview = preview }
+    if isocast.proto.get(v, "preview").is_str() { m.preview = preview }
     m.covered = isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false)
     m.stream = match isocast.proto.text(isocast.proto.get(v, "stream"), "state", "offline") {
         "live" => .Live, "connecting" => .Connecting, "reconnecting" => .Reconnecting, "failed" => .Failed, _ => .Offline,
@@ -255,7 +349,7 @@ pub fn apply_setup(mut m: Model, result: std.json.Value) {
     }
     apply_sources(mut m, setup)
     m.raw = setup.clone()
-    m.screens = screens_from(setup)
+    sync_projectors(mut m)
     m.setup = snapshot_from_setup(setup)
     refresh_advisor(mut m)
 }
@@ -400,6 +494,62 @@ test "chat records from watch events land in the hub, pins and deletes included"
     assert m.revision == 12 && m.pending.len() == 2 && m.pending[0].method == "get"
 }
 
+test "chat cursor notifications share one read and apply removals to the displayed messages" {
+    let m = Model { mode: .Live }
+    let first = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"chat_changed\",\"next\":1}}"))
+    assert first.len() == 1 && m.pending[0].method == "chat_read"
+    let second = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"chat_changed\",\"next\":2}}"))
+    assert second.is_empty()
+    let page = update(mut m, .Reply("{\"id\":1,\"result\":{\"entries\":[{\"type\":\"message\",\"seq\":1,\"site\":\"twitch\",\"channel\":\"desk\",\"id\":\"a1\",\"text\":\"one\",\"author\":{\"display_name\":\"Tester\"}}],\"next\":1,\"has_more\":false}}"))
+    assert m.chat.len() == 1 && m.chat[0].author == "Tester" && m.chat[0].text == "one"
+    assert page.len() == 1 && m.pending[0].method == "chat_read"
+    if page[0] is .Call { params, .. } { assert isocast.proto.number(params, "after", 0) == 1 }
+    let _ = update(mut m, .Reply("{\"id\":2,\"result\":{\"entries\":[{\"type\":\"removed\",\"seq\":2,\"site\":\"twitch\",\"channel\":\"desk\",\"message_id\":\"a1\",\"why\":\"deleted\"}],\"next\":2}}"))
+    assert m.chat.is_empty() && m.chat_after == 2 && m.pending.is_empty()
+}
+
+test "Outputs targets the projector assigned to Program, even when another client opened it" {
+    let m = Model { mode: .Live, projector_api: true }
+    let _ = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"projectors\",\"projectors\":[{\"id\":\"projector-2\",\"canvas\":\"main\",\"view\":\"program\",\"mode\":\"freeze\",\"keep_running_when_hidden\":false}]}}"))
+    assert m.screens.len() == 1 && m.screens[0].mode is .Freeze && !m.keep_running
+    let set = update(mut m, .ScreenMode { id: "main", mode: .Blackout })
+    assert set.len() == 1 && m.pending[0].method == "projector_set_mode"
+    if set[0] is .Call { params, .. } {
+        assert isocast.proto.text(params, "id", "") == "projector-2" && isocast.proto.text(params, "mode", "") == "blackout"
+    }
+    let _ = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"projectors\",\"projectors\":[]}}"))
+    assert m.screens[0].projector.is_empty()
+}
+
+test "Slides leaves the setup revision intact for mixer edits and live Undo uses the journal" {
+    let m = Model { mode: .Live, history_api: true, revision: 7 }
+    apply_sources(mut m, isocast.proto.parse_json("{\"sources\":[{\"id\":\"aux\",\"kind\":\"mic\"},{\"id\":\"test\",\"kind\":\"tone\"},{\"id\":\"clip\",\"kind\":\"media\"}]}")?)
+    assert m.channels.len() == 4 && m.channels[1].meter_row == 0 && m.channels[2].meter_row == 1 && m.channels[3].meter_row == 2
+    assert m.sources.len() == 1 && m.sources[0].id == "clip"
+    m.pending.push(Pending { id: 8, method: "data_set" })
+    let _ = update(mut m, .Reply("{\"id\":8,\"result\":{\"revision\":1700000000000}}"))
+    let edit = update(mut m, .Mute("test"))
+    assert edit.len() == 1 && m.pending[0].method == "apply"
+    if edit[0] is .Call { params, .. } { assert isocast.proto.number(params, "revision", 0) == 7 }
+    assert !can_undo(m)
+    m.pending.push(Pending { id: 9, method: "history_list" })
+    let _ = update(mut m, .Reply("{\"id\":9,\"result\":{\"versions\":[{\"revision\":8},{\"revision\":7}]}}"))
+    assert can_undo(m)
+    let undo = update(mut m, .Undo)
+    assert undo.len() == 1 && m.pending[1].method == "history_undo"
+}
+
+test "all seven templates build setups that validate cleanly, with plain codec names" {
+    let list = isocast.templates.list()
+    assert list.len() == 7
+    let bad = ""
+    for t in list {
+        let built = isocast.templates.build(t.id, isocast.templates.Options {})?
+        if built.setup_json.contains("\"codec.") { bad.push("${t.id}: dotted codec name\n") }
+        for x in isocast.proto.validate(isocast.proto.from_setup(isocast.proto.parse_json(built.setup_json)?)?) { bad.push("${t.id}: ${x.message}\n") }
+    }
+    assert bad == ""
+}
 test "the daemon's cue view becomes rows with countdowns" {
     let m = Model { mode: .Live, now_ms: 1000 }
     apply_cues(mut m, isocast.proto.parse_json("{\"held\":false,\"cues\":[{\"id\":\"end\",\"words\":\"In 90 seconds, switch to \\\"Ending\\\"\",\"state\":\"scheduled\",\"seconds_left\":90.0}]}")?)

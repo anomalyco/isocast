@@ -1,0 +1,135 @@
+namespace isocastd_core
+
+priv fn binding_set(v: std.json.Value, strict: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    let keys = isocast.library.Hotkeys.new()
+    let out = std.json.object()
+    if v is .Object { keys: names, values } {
+        for i in 0..names.len() {
+            let id = names.get(i)
+            let row = values.get(i)
+            let action = isocast.proto.text(row, "action", "")
+            let args = isocast.proto.get(row, "args")
+            let command = action.clone()
+            if action == "scene.switch" { command.push(":${isocast.proto.text(args, "scene", "")}") }
+            if action.starts_with("audio.") || action.starts_with("zoom.") { command.push(":${isocast.proto.text(args, "source", "")}") }
+            if action.starts_with("display.") { command.push(":${isocast.proto.text(args, "output", "")}") }
+            if (try keys.set(id, isocast.proto.text(row, "keys", ""), command)) is .Err(err) {
+                if strict { fail isocast.proto.invalid("bindings.$id: $err") }
+                continue
+            }
+            out.push(id, row)
+        }
+    }
+    out.finish()
+}
+
+priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host } fails { isocast.proto.RpcError } {
+    if method == "hotkeys_actions" {
+        let rows: Vec<std.json.Value> = []
+        for action in isocast.library.Hotkeys.actions() {
+            rows.push(isocast.proto.object([("id", isocast.proto.string(action.strip_suffix(":<id>") ?? action.clone()))]))
+        }
+        return isocast.proto.object([("actions", isocast.proto.array(rows))])
+    }
+    let configured = isocast.proto.get(s.ctl.setup.raw, "hotkeys")
+    let bindings = binding_set(configured, false)?
+    if method == "hotkeys_input" {
+        let keys = isocast.library.normalize_chord(isocast.proto.text(p, "keys", "")) catch { err => fail library_error(err) }
+        let phase = isocast.proto.text(p, "phase", "")
+        if phase != "press" && phase != "release" { fail isocast.proto.invalid("phase: expected press or release") }
+        let held = s.held.contains(keys)
+        if phase == "release" { s.held.retain { chord => chord != keys } }
+        else if !held {
+            let .Object { keys: ids, values } = bindings else { fail isocast.proto.invalid("keys: no bindings") }
+            let found = for i in 0..ids.len() {
+                let row = values.get(i)
+                if (isocast.library.normalize_chord(isocast.proto.text(row, "keys", "")) ?? "") != keys { continue }
+                let action = isocast.proto.text(row, "action", "")
+                let method_name = match action {
+                    "recording.marker" => "marker", "recording.pause" => "pause", "recording.resume" => "resume",
+                    "recording.pause_toggle" => if s.demand.paused { "resume" } else { "pause" },
+                    "scene.switch" => "switch_scene", "scene.take" => "take",
+                    "recording.split" => "split", "recording.stop" => "request_stop",
+                    _ => fail isocast.proto.invalid("action: focused input unavailable for $action"),
+                }
+                let req = isocast.proto.Request { method: method_name, params: isocast.proto.get(row, "args"), notification: true }
+                out = isocast.control.handle_rpc(mut s.ctl, caller, req, ticks(), Host.wall())
+                s.held.push(keys.clone())
+                break true
+            } else { false }
+            if !found { fail isocast.proto.invalid("keys: no matching binding") }
+        }
+        return isocast.proto.object([("queued", isocast.proto.value(true))])
+    }
+    if method == "hotkeys_set" {
+        let patch = isocast.proto.get(p, "patch")
+        let full = isocast.proto.get(p, "bindings")
+        if full.is_null() == patch.is_null() { fail isocast.proto.invalid("expected bindings or patch") }
+        let next = if patch.is_object() { isocast.proto.merge_patch(bindings, patch) } else { full.clone() }
+        bindings = binding_set(next, true)?
+        let base = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.object([("hotkeys", .Null)]))
+        let doc = isocast.proto.merge_patch(base, isocast.proto.object([("hotkeys", bindings.clone())]))
+        let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
+        configured = bindings.clone()
+        s.held.clear()
+    }
+    isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("configured", configured), ("bindings", bindings), ("registrations", isocast.proto.array([]))])
+}
+
+priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value
+    needs { typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let p = req.params
+    let name = req.method
+    let rev = isocast.proto.number(p, "revision", s.ctl.revision)
+    if rev != s.ctl.revision { fail isocast.proto.conflict(rev, s.ctl.revision) }
+    if name == "frames" { return watch_scene(mut s, req)? }
+    if name == "bug_report" { return bug_report(s, p)? }
+    if name == "chat_read" { return read_chat(mut s.room, req)? }
+    if name == "stream_start" || name == "stream_stop" { return portrait_rpc(mut s, name)? }
+    if name.starts_with("replay_") { return replay_rpc(mut s, name, p)? }
+    if name == "show_chapters" { return chapters(s, p)? }
+    if name.starts_with("cue_") || name == "overview" || name == "apply_checked" { return cue_rpc(mut s, mut out, caller, name, p)? }
+    if name == "template_list" || name == "template_apply" || name == "import_obs" { return prepare_setup(mut s, mut out, caller, name, p)? }
+    if name.starts_with("data_") { return data_rpc(mut s, name, p)? }
+    if name == "snapshot" || name == "frame" { return picture(s, p, name == "frame", false)? }
+    if name == "take_export_nle" { return export_take(p)? }
+    if name.starts_with("history_") { return history(mut s, mut out, caller, name, p)? }
+    if name.starts_with("hotkeys_") { return hotkeys(mut s, mut out, caller, name, p)? }
+    if name.starts_with("library") { return library(mut s, mut out, caller, name, p)? }
+    if name == "list_projects" || name == "rename_project" { return projects(s, mut out, name, p)? }
+    files(mut s, name, p)?
+}
+
+priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    needs { typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage } {
+    if !out.effects.is_empty() && out.effects[0] is .Workspace {
+        out.effects.clear()
+        let answer = try workspace(mut s, mut out, isocast.proto.attributed(caller, req.by), req)
+        if answer is .Err(e) {
+            out.effects.clear()
+            out.events.clear()
+            if !req.notification { out.reply = .Immediate(isocast.proto.failure(req.id, e)) }
+            return
+        }
+        if !req.notification && answer is .Ok(value) {
+            if req.method == "chat_read" && value.is_null() { out.reply = .Immediate("") }
+            else { out.reply = .Immediate(isocast.proto.success(req.id, value)) }
+        }
+    }
+    if !(out.effects.any { effect => effect is .SaveSetupAtomic { .. } }) { return }
+    if req.method == "history_restore" || req.method == "history_undo" { return }
+    if isocast.proto.flag(req.params, "live", false) {
+        s.book.pending = req.params.clone()
+        s.book.settle = Host.wall()+250
+        return
+    }
+    let version = record_edit(mut s, mut out, req.params)
+    if out.reply is .Immediate(raw) && !raw.is_empty() {
+        let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")
+        let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
+        if !s.book.error.is_empty() { notes.push(isocast.proto.string(s.book.error)) }
+        let patch = isocast.proto.object([("version", version), ("notes", isocast.proto.array(notes))])
+        out.reply = .Immediate(isocast.proto.success(req.id, isocast.proto.merge_patch(result, patch)))
+    }
+}

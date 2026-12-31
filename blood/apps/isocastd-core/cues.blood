@@ -1,0 +1,332 @@
+namespace isocastd_core
+
+// Queue mutation, guards, scene changes and watch notifications all run on
+// the RPC thread. Nothing with a heap owner is sent to the media worker.
+priv struct CueInfo {
+    id: str, by: str, words: str, guard: str, target: str = "", target_name: str = "",
+    source: str = "", scene: str = "", length: u64 = 0, due: u64 = 0,
+}
+priv struct Shot { id: str, by: str, path: str, epoch: u64, scene: str, image: str = "" }
+priv struct Plan {
+    busy: bool = false,
+    queue: isocast.cues.CueQueue = isocast.cues.CueQueue.new(),
+    info: Vec<CueInfo> = [], recent: Vec<std.json.Value> = [], lost: str = "",
+}
+
+priv fn scene_label(setup: isocast.proto.Setup, id: str) -> str {
+    for scene in setup.scenes {
+        if scene.id == id && !scene.name.is_empty() { return scene.name.clone() }
+    }
+    id.clone()
+}
+
+priv fn on_air(c: isocast.control.Controller) -> str {
+    if c.cover.on { isocast.proto.text(c.setup.cover, "scene", "") } else { c.scene.clone() }
+}
+
+priv fn plan_cue(setup: isocast.proto.Setup, row: std.json.Value, by: str, i: u64) -> (isocast.cues.Cue, CueInfo) fails { isocast.proto.RpcError } {
+    let path = "cues[$i]"
+    let when = isocast.proto.get(row, "when")
+    let what = isocast.proto.get(row, "do")
+    let args = isocast.proto.get(what, "args")
+    let id = isocast.proto.text(row, "id", "")
+    let guard = isocast.proto.text(row, "only_if_scene", "")
+    if !guard.is_empty() && !(setup.scenes.any { sc => sc.id == guard }) { fail isocast.proto.invalid("$path.only_if_scene: unknown scene") }
+    let meta = CueInfo { id: id.clone(), by: by.clone(), words: "", guard }
+    let trigger = if isocast.proto.get(when, "countdown_ends").as_str() is .Some(source) {
+        for src in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+            if isocast.proto.text(src, "id", "") == source && isocast.proto.text(src, "kind", "") == "text" {
+                meta.length = isocast.proto.number(src, "countdown_seconds", 0).saturating_mul(1000)
+            }
+        }
+        for sc in setup.scenes {
+            if (sc.items.any { it => it.visible && it.source == source }) { meta.scene = sc.id.clone(); break }
+        }
+        if meta.length == 0 || meta.scene.is_empty() { fail isocast.proto.invalid("$path.when.countdown_ends: choose a countdown in a scene") }
+        meta.source = source.clone()
+        meta.words = "When the countdown in \"${scene_label(setup, meta.scene)}\" ends, "
+        isocast.cues.Trigger.CountdownEnds { source_id: source.clone() }
+    } else {
+        let delay = isocast.proto.get(when, "after_seconds").as_f64() ?? fail isocast.proto.invalid("$path.when.after_seconds: expected seconds")
+        if delay < 0.0 || delay > 604800.0 { fail isocast.proto.invalid("$path.when.after_seconds: expected 0..604800") }
+        meta.words = "In $delay seconds, "
+        isocast.cues.Trigger.AfterMs((delay*1000.0).to_u64())
+    }
+    let verb = isocast.proto.text(what, "action", "")
+    let action = match verb {
+        "scene.switch" => {
+            let dest = isocast.proto.text(args, "scene", "")
+            if !(setup.scenes.any { sc => sc.id == dest }) { fail isocast.proto.invalid("$path.do.args.scene: unknown scene") }
+            meta.target = dest.clone()
+            meta.target_name = scene_label(setup, dest)
+            meta.words.push("switch to \"${meta.target_name}\"")
+            isocast.cues.Action.SwitchScene { scene: dest, canvas: "main" }
+        },
+        "recording.stop" => { meta.words.push("stop recording"); isocast.cues.Action.StopRecord },
+        "streaming.stop" => { meta.words.push("stop streaming"); isocast.cues.Action.StopStream },
+        "program.screenshot" => {
+            let dest = isocast.proto.text(args, "path", "")
+            if !std.path.is_abs_in(std.path.host_flavor(), dest) || !dest.ends_with(".png") { fail isocast.proto.invalid("$path.do.args.path: expected an absolute PNG path") }
+            meta.words.push("save a program screenshot")
+            isocast.cues.Action.Screenshot { path: dest }
+        },
+        "cover.on" => { meta.words.push("turn on Cover"); isocast.cues.Action.Cover { on: true, reason: "cue" } },
+        "audio.mute" | "audio.unmute" => {
+            let id = isocast.proto.text(args, "source", "")
+            let .Some(k) = (setup.sources.find_index { s => s.id == id }) else { fail isocast.proto.invalid("$path.do.args.source: unknown source") }
+            let name = if setup.sources[k].name.is_empty() { id.clone() } else { setup.sources[k].name.clone() }
+            let muted = verb == "audio.mute"
+            let label = if muted { "mute" } else { "unmute" }
+            meta.words.push("$label \"$name\"")
+            isocast.cues.Action.SetMute { source: id, muted }
+        },
+        _ => fail isocast.proto.invalid("$path.do.action: expected scene.switch, program.screenshot, recording.stop, streaming.stop, cover.on, audio.mute or audio.unmute"),
+    }
+    (isocast.cues.Cue { id, trigger, action }, meta)
+}
+
+priv fn cue_warning(setup: isocast.proto.Setup, info: CueInfo) -> str {
+    if !info.target.is_empty() && !(setup.scenes.any { sc => sc.id == info.target }) {
+        return "\"${info.target_name}\" was removed; the cue will be skipped"
+    }
+    ""
+}
+
+priv fn cue_problems(plan: Plan, setup: isocast.proto.Setup) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for info in plan.info {
+        let note = cue_warning(setup, info)
+        if !note.is_empty() { rows.push(isocast.proto.object([("where", isocast.proto.string("cues.${info.id}")), ("what", isocast.proto.string(note))])) }
+    }
+    if !plan.lost.is_empty() { rows.push(isocast.proto.object([("where", isocast.proto.string("cues")), ("what", isocast.proto.string(plan.lost))])) }
+    rows
+}
+
+priv fn cue_view(plan: Plan, setup: isocast.proto.Setup, now: u64) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let text = ""
+    for w in plan.queue.list() {
+        let .Some(i) = (plan.info.find_index { x => x.id == w.cue.id }) else { continue }
+        let info = plan.info[i]
+        let due = w.deadline_ms ?? info.due
+        let state = if due == 0 { "waiting" } else { "scheduled" }
+        rows.push(isocast.proto.object([("id", isocast.proto.string(info.id)), ("by", isocast.proto.string(info.by)), ("words", isocast.proto.string(info.words)),
+            ("state", isocast.proto.string(state)), ("seconds_left", isocast.proto.value(due.saturating_sub(now).to_f64()/1000.0)),
+            ("problem", isocast.proto.string(cue_warning(setup, info)))]))
+        if !text.is_empty() { text.push("\n") }
+        text.push(info.words)
+    }
+    let next = if rows.is_empty() { std.json.Value.Null } else { rows[0].clone() }
+    isocast.proto.object([("waiting", isocast.proto.value(rows.len())), ("held", isocast.proto.value(plan.queue.held_since_ms().is_some())), ("next", next),
+        ("notes", if plan.busy { isocast.proto.array([isocast.proto.string("Screenshot workers busy")]) } else { isocast.proto.array([]) }),
+        ("cues", isocast.proto.array(rows)), ("recent", isocast.proto.array(plan.recent)), ("text", isocast.proto.string(text))])
+}
+
+priv fn remember_cue(mut plan: Plan, row: std.json.Value) {
+    if plan.recent.len() >= 64 { let _ = plan.recent.try_remove(0) }
+    plan.recent.push(row.clone())
+}
+
+// Persist only what is needed to explain a restart. Never replay an action.
+priv fn save_cues(dir: str, plan: Plan) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let rows = [isocast.proto.object([("id", isocast.proto.string(x.id)), ("by", isocast.proto.string(x.by))]) for x in plan.info]
+    atomic("$dir/cues.json", isocast.proto.array(rows).encode()) ?? fail isocast.proto.invalid("cues: cannot persist pending list")
+}
+
+priv fn recover_cues(mut s: Server) needs { std.sys.Fs } {
+    let path = "${s.book.dir}/cues.json"
+    let rows = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "[]") ?? .Null
+    for row in isocast.proto.items(rows) {
+        let id = isocast.proto.text(row, "id", "")
+        if s.plan.lost.is_empty() { s.plan.lost = "Skipped when the engine restarted:" }
+        s.plan.lost.push(" $id")
+        remember_cue(mut s.plan, isocast.proto.merge_patch(row, isocast.proto.object([("outcome", isocast.proto.string("skipped")), ("why", isocast.proto.string("engine restarted"))])))
+    }
+    if !s.plan.lost.is_empty() { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, name: str, p: std.json.Value) -> std.json.Value
+    needs { mediaio.Storage, Host } fails { isocast.proto.RpcError } {
+    let now = micros()/1000
+    let plan = s.plan.clone()
+    if name == "cue_list" { return cue_view(plan, s.ctl.setup, now) }
+    if name == "overview" {
+        return isocast.proto.object([("sources", readings(s, true)), ("scene", isocast.proto.string(s.ctl.scene)), ("revision", isocast.proto.value(s.ctl.revision)),
+            ("cues", cue_view(plan, s.ctl.setup, now)), ("problems", isocast.proto.array(cue_problems(plan, s.ctl.setup)))])
+    }
+    if name == "apply_checked" {
+        let patch = isocast.proto.get(p, "patch")
+        let full = isocast.proto.get(p, "setup")
+        if patch.is_null() == full.is_null() { fail isocast.proto.invalid("expected setup or patch") }
+        let doc = if full.is_null() { isocast.proto.setup_patch(s.ctl.setup.raw, patch) } else { full.clone() }
+        let dry = isocast.proto.flag(p, "dry_run", false)
+        let result = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, dry)?
+        let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
+        if !s.room.source.is_empty() && s.ctl.session.is_some() {
+            for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+                if isocast.proto.text(row, "id", "") == s.room.source && isocast.proto.text(row, "channel", "").ascii_lower_str() != s.room.channel {
+                    notes.push(isocast.proto.string("The chat channel is pinned until recording stops."))
+                }
+            }
+        }
+        return isocast.proto.merge_patch(result, isocast.proto.object([("levels", readings(s, false)), ("applied", isocast.proto.value(!dry)), ("notes", isocast.proto.array(notes)),
+            ("problems", isocast.proto.array(cue_problems(plan, isocast.proto.from_setup(doc)?)))]))
+    }
+    let label = isocast.proto.text(p, "by", "local")
+    if label.len() > 80 { fail isocast.proto.invalid("by: maximum 80 bytes") }
+    // Very short operator initials are below the redactor's seed threshold.
+    let by = if label.len() < 4 { redact.scrub(label) } else { scrub(s, label) }
+    if name == "cue_set" {
+        let rows = isocast.proto.items(isocast.proto.get(p, "cues"))
+        if rows.is_empty() || rows.len() > 64 { fail isocast.proto.invalid("cues: expected 1..64 cues") }
+        let cues: Vec<isocast.cues.Cue> = []
+        let replacing = isocast.proto.flag(p, "replace", false)
+        if replacing { plan.info.clear() }
+        for i in 0..rows.len() {
+            let (cue, info) = plan_cue(s.ctl.setup, rows[i], by, i)?
+            cues.push(cue)
+            plan.info.push(info)
+        }
+        plan.queue.set(cues, if replacing { .Replace } else { .Append }, false, by, now) catch { err => fail isocast.proto.invalid("cues: $err") }
+        if isocast.proto.flag(p, "dry_run", false) { return cue_view(plan, s.ctl.setup, now) }
+    } else if name == "cue_hold" {
+        let on = isocast.proto.get(p, "on").as_bool() ?? fail isocast.proto.invalid("on: expected true or false")
+        plan.queue.hold(on, by, now)
+    } else {
+        let id = isocast.proto.text(p, "id", "")
+        let all = isocast.proto.flag(p, "all", false)
+        if id.is_empty() != all { fail isocast.proto.invalid("id: choose one cue or all") }
+        let _ = plan.queue.cancel(if all { .All } else { .Id(id.clone()) })
+        let keep: Vec<CueInfo> = []
+        let cancelled: Vec<std.json.Value> = []
+        for info in plan.info {
+            if !all && info.id != id { keep.push(info.clone()); continue }
+            cancelled.push(isocast.proto.object([("id", isocast.proto.string(info.id)), ("by", isocast.proto.string(by)), ("outcome", isocast.proto.string("cancelled"))]))
+        }
+        plan.info = keep
+        for row in cancelled { remember_cue(mut plan, row) }
+    }
+    save_cues(s.book.dir, plan)?
+    s.plan = plan
+    cue_view(s.plan, s.ctl.setup, now)
+}
+
+priv fn cue_deadline(plan: Plan) -> Option<u64> {
+    let due = plan.queue.next_deadline_ms()
+    for item in plan.info { if item.due > 0 { due = .Some(std.num.min(due ?? item.due, item.due)) } }
+    due
+}
+
+priv fn cue_command(action: isocast.cues.Action, revision: u64) -> isocast.proto.Request {
+    let req = isocast.proto.Request { method: "", notification: true }
+    match action {
+        .SwitchScene { scene, .. } => { req.method = "switch_scene"; req.params = isocast.proto.object([("scene", isocast.proto.string(scene))]) },
+        .StopRecord => req.method = "request_stop",
+        .StopStream => req.method = "stream_stop",
+        .Cover { on, .. } => { req.method = "cover"; req.params = isocast.proto.object([("on", isocast.proto.value(on))]) },
+        .SetMute { source, muted } => {
+            req.method = "apply"
+            let row = isocast.proto.object([("id", isocast.proto.string(source)), ("audio", isocast.proto.object([("muted", isocast.proto.value(muted))]))])
+            req.params = isocast.proto.object([("revision", isocast.proto.value(revision)), ("patch", isocast.proto.object([("sources", isocast.proto.array([row]))]))])
+        },
+        _ => {},
+    }
+    req
+}
+
+priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.plan.info.is_empty() || s.ctl.shutdown_requested { return }
+    let now = micros()/1000
+    let visible = on_air(s.ctl)
+    let moved: Vec<str> = []
+    let ends: Vec<str> = []
+    for meta in mut s.plan.info {
+        if meta.source.is_empty() { continue }
+        if visible == meta.scene {
+            if meta.due == 0 { meta.due = now.saturating_add(meta.length) }
+            if meta.due <= now { ends.push(meta.source.clone()) }
+        } else {
+            if meta.due != 0 && !meta.target.is_empty() && meta.target == visible { moved.push(meta.id.clone()) }
+            meta.due = 0
+        }
+    }
+    if moved.is_empty() && ends.is_empty() && (s.plan.queue.next_deadline_ms() ?? std.u64.MAX) > now { return }
+    for id in moved { let _ = s.plan.queue.cancel(.Id(id.clone())) }
+    s.plan.busy = s.plan.queue.defer_pictures(now, 4u64.saturating_sub(s.shots.len()))
+    let ready = s.plan.queue.on_tick(now, Host.wall())
+    for source in ends { ready.append_cloned(s.plan.queue.on_countdown_end(source, now)) }
+    let i = 0u64
+    while i < s.plan.info.len() {
+        let id = s.plan.info[i].id.clone()
+        if (s.plan.queue.list().any { w => w.cue.id == id }) { i += 1; continue }
+        let .Some(info) = s.plan.info.try_remove(i) else { break }
+        let why = cue_warning(s.ctl.setup, info)
+        let late = 0u64
+        let air = on_air(s.ctl)
+        if moved.contains(id) { why = "the operator moved on" }
+        else if s.plan.queue.held_since_ms().is_some() { why = "cues were held" }
+        else if !info.guard.is_empty() && info.guard != air { why = "\"${scene_label(s.ctl.setup, air)}\" is on air" }
+        if why.is_empty() {
+            let .Some(k) = (ready.find_index { f => f.id == id }) else { continue }
+            late = ready[k].late_ms
+            if ready[k].action is .Screenshot { path } {
+                if s.shots.len() < 4 {
+                    s.shots.push(Shot { id: id.clone(), by: info.by.clone(), path: path.clone(), epoch: s.ctl.cover.epoch, scene: air.clone() })
+                    continue
+                }
+                why = "Screenshot workers busy"
+            } else {
+            let req = cue_command(ready[k].action, s.ctl.revision)
+            req.notification = false
+            let caller = isocast.proto.Caller.LocalPerson { by: info.by.clone() }
+            let tick = command_tick(mut s, req.method)
+            let command = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall())
+            if command.reply is .Immediate(text) {
+                let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
+                if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
+            }
+            if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, req.params) }
+            handle(mut s, 0, command)?
+            s.scene_tick = 0
+            }
+        }
+        let ok = why.is_empty()
+        let _ = s.plan.queue.record_outcome(id, if ok { .Succeeded } else { .Failed(why.clone()) })
+        let result = isocast.proto.object([("id", isocast.proto.string(id)), ("by", isocast.proto.string(info.by)), ("words", isocast.proto.string(info.words)),
+            ("outcome", isocast.proto.string(if ok { "fired" } else { "skipped" })), ("late_ms", isocast.proto.value(late)), ("why", isocast.proto.string(why))])
+        remember_cue(mut s.plan, result)
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, if ok { "cue_fired" } else { "cue_skipped" }, result)
+        if !ok { isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("$id: $why"))])) }
+        handle(mut s, 0, out)?
+    }
+    save_cues(s.book.dir, s.plan) ?? ()
+}
+// Admission, rendering and publication are separate reactor turns. Recheck
+// the privacy generation immediately before publishing a rendered picture.
+priv fn process_shots(mut s: Server)
+    needs { typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.shots.is_empty() || (!s.cfg.hold.is_empty() && (std.sys.Fs.exists(s.cfg.hold) ?? true)) { return }
+    let .Some(shot) = s.shots.try_remove(0) else { return }
+    let why = ""
+    if shot.epoch != s.ctl.cover.epoch { why = "Cover changed during capture" }
+    else if shot.image.is_empty() {
+        let params = isocast.proto.object([("scene", isocast.proto.string(shot.scene))])
+        match try picture(s, params, false, true) {
+            .Ok(value) => {
+                shot.image = isocast.proto.text(value, "png_base64", "")
+                s.shots.push(shot)
+                return
+            },
+            .Err(err) => why = err.message.clone(),
+        }
+    } else if !Host.save_png(shot.path, shot.image) { why = "Cannot create screenshot" }
+    let ok = why.is_empty()
+    let _ = s.plan.queue.record_outcome(shot.id, if ok { .Succeeded } else { .Failed(why.clone()) })
+    let result = isocast.proto.object([("id", isocast.proto.string(shot.id)), ("by", isocast.proto.string(shot.by)),
+        ("outcome", isocast.proto.string(if ok { "fired" } else { "failed" })), ("why", isocast.proto.string(why))])
+    remember_cue(mut s.plan, result)
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, if ok { "cue_fired" } else { "cue_skipped" }, result)
+    handle(mut s, 0, out)?
+}

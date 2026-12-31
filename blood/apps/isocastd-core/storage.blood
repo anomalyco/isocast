@@ -1,0 +1,127 @@
+namespace isocastd_core
+
+priv fn has_separator(name: str) -> bool {
+    for i in 0..name.len() {
+        if std.path.is_sep_in(std.path.host_flavor(), name.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn atomic(path: str, text: str) needs { mediaio.Storage } fails { Fault } {
+    mediaio.Storage.write_atomic(path, text, 0o600) ?? fail fault("atomic write: $path")
+}
+
+priv fn apply_ops(mut fd: mediaio.File, ops: [mp4.IoOp], payload: Vec<Vec<u8>>)
+    needs { mediaio.Storage } fails { Fault } {
+    let i = 0u64
+    while i < ops.len() {
+        match ops[i] {
+            .WriteAt(off, bytes) => mediaio.Storage.write_at(mut fd, off, bytes) ?? fail fault("MP4 metadata write"),
+            .WritePayloadRef(off, id, n) => {
+                if id >= payload.len() || payload[id].len() != n.to_u64() { fail fault("MP4 sample reference") }
+                if i+1 < ops.len() && ops[i+1] is .WritePayloadRef(next, k, size) && next == off+n.to_u64()
+                    && k < payload.len() && payload[k].len() == size.to_u64() {
+                    mediaio.Storage.write_at_2(mut fd, off, payload[id], payload[k]) ?? fail fault("MP4 vector write")
+                    i += 1
+                } else { mediaio.Storage.write_at(mut fd, off, payload[id]) ?? fail fault("MP4 payload write") }
+            },
+            .Barrier => mediaio.Storage.sync(mut fd, .Barrier) ?? fail fault("MP4 barrier"),
+            .FullSync => mediaio.Storage.sync(mut fd, .Full) ?? fail fault("MP4 full sync"),
+        }
+        i += 1
+    }
+}
+
+// RepairReader authenticates the file layout before returning any writes.
+// Never follow a manifest-supplied path or scan through directory symlinks.
+priv fn repair(path: str) -> bool needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadWrite }) ?? return false
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return false
+    let scanner = mp4.RepairReader.new(n) ?? return false
+    while scanner.next_request() is .Some(req) {
+        let bytes = Vec.zeroed_u8(req.len)
+        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return false }
+        scanner.feed(req, bytes) ?? return false
+    }
+    let plan = mp4.RepairReader.plan_repair(move scanner) ?? return false
+    if plan.state is .Complete { return true }
+    if plan.ops.is_empty() { return false }
+    apply_ops(mut fd, plan.ops, []) ?? return false
+    true
+}
+
+priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bool)
+    needs { std.sys.Fs, mediaio.Storage, Host } {
+    let entries = mediaio.Storage.list_dir(dir) ?? return
+    for e in entries {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir && nested && (e.name.starts_with("session-") || project_info(path).is_object()) {
+            recover_folder(mut ctl, path, false)
+        }
+        if !(e.kind is .File) { continue }
+        if !e.name.ends_with(".session.json") { continue }
+        let text = std.sys.Fs.read_text(path) ?? continue
+        let m = std.json.decode<isocast.proto.Manifest>(text) ?? continue
+        if m.status == "interrupted" && !(ctl.interrupted.any { row => isocast.proto.text(row, "manifest", "") == path }) {
+            ctl.interrupted.push(isocast.proto.object([("manifest", isocast.proto.string(path)), ("newly_detected", isocast.proto.value(false)), ("recording", isocast.proto.value(m))]))
+        }
+        if m.status != "recording" { continue }
+        if nested && path != isocast.proto.manifest_path(m) {
+            if m.files.is_empty() || (m.files.any { f => has_separator(f.path) || f.path == ".." || f.path.is_empty() }) { continue }
+            m.folder = dir.clone()
+        } else if m.folder != dir || path != isocast.proto.manifest_path(m) { continue }
+        // Reconstruct the file names from the take index and track index.
+        // A split can die after publishing the manifest but before opening media.
+        for i in 0..m.files.len() {
+            let f = m.files[i]
+            let kind = f.kind
+            if kind != "program" && kind != "iso" { continue }
+            let prefix = "take-${m.take_index}-$i-$kind"
+            if f.path != "$prefix.mov" && f.path != "$prefix.mp4" { continue }
+            if (entries.find_index { row => row.kind is .File && row.name == f.path }).is_none() { continue }
+            if !repair("$dir/${f.path}") { m.warnings.push("No recoverable commit in ${f.path}") }
+        }
+        m.status = "interrupted"
+        m.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
+        atomic(path, isocast.proto.manifest_json(m)) ?? continue
+        let _ = isocast.control.handle_signal(mut ctl, .Interrupted { manifest: path.clone(), recording: m }, ticks(), Host.wall())
+    }
+    // A crash or a moved file can leave a movie without its manifest. Only
+    // inspect regular files returned by the directory, never links. A normal
+    // finalized isw2 movie already has a published extended mdat switch.
+    for e in entries {
+        if !(e.kind is .File) || !(e.name.ends_with(".mov") || e.name.ends_with(".mp4")) { continue }
+        let path = "$dir/${e.name}"
+        if unpublished(path) { let _ = repair(path) }
+    }
+}
+
+priv fn unpublished(path: str) -> bool needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly }) ?? return false
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let header = [0u8; 60]
+    if (mediaio.Storage.read_at(fd, 0, mut header) ?? 0) < 60 { return false }
+    let p = std.bytes.load_u32_be(header, 0).to_u64()
+    if (p != 24 && p != 36) || !std.bytes.eq(header[p-4..p], b"isw2") { return false }
+    if std.bytes.load_u32_be(header, p) != 1 || !std.bytes.eq(header[p+4..p+8], b"mdat") { return true }
+    let size = std.bytes.load_u64_be(header, p+8)
+    let n = mediaio.Storage.size(fd) ?? return false
+    if n < 60 || size < 16 || size > n-8-p { return true }
+    let tail = [0u8; 8]
+    if (mediaio.Storage.read_at(fd, p+size, mut tail) ?? 0) != 8 { return true }
+    !std.bytes.eq(tail[4..8], b"moov") || std.bytes.load_u32_be(tail, 0).to_u64() != n-p-size
+}
+
+priv fn preflight(mut ctl: isocast.control.Controller, setup: isocast.proto.Setup, dir: str)
+    needs { std.sys.Fs, mediaio.Storage, Host } fails { Fault } {
+    if dir.is_empty() { fail fault("recording.folder is required") }
+    std.sys.Fs.make_dir_all(dir) ?? fail fault("recording.folder: cannot create directory")
+    let vol = mediaio.Storage.probe_volume(dir) ?? fail fault("recording.folder: cannot probe volume")
+    let r = isocast.proto.get(setup.raw, "recording")
+    let floor = isocast.proto.get(r, "keep_free_gb").as_f64() ?? 1.0
+    if vol.is_read_only || vol.avail_bytes.to_f64() < floor*1e9 + 16777216.0 {
+        fail fault("recording.folder: insufficient free space or read-only volume")
+    }
+    recover_folder(mut ctl, dir, true)
+}

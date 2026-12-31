@@ -1,0 +1,86 @@
+namespace isocastd_core
+
+priv fn live_output(s: Server) -> bool {
+    s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying || s.demand.watching != 0
+}
+
+priv fn screen_used(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
+    let iso = setup.recording.iso
+    if src.iso || (isocast.proto.flag(iso, "enabled", false) && isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(src.id)) { return true }
+    for scene in setup.scenes { for item in scene.items { if item.source == src.id { return true } } }
+    false
+}
+
+priv fn hidden_in(items: Vec<std.json.Value>, id: str) -> bool {
+    items.any { app => std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) && !isocast.proto.flag(app, "remove", false) }
+}
+
+priv fn remember_hidden(mut s: Server) {
+    if !live_output(s) { s.hidden.clear(); return }
+    for src in s.ctl.setup.sources {
+        if src.kind != "display" { continue }
+        for app in isocast.proto.items(src.hidden_apps) {
+            let id = isocast.proto.text(app, "id", "")
+            if !id.is_empty() && !hidden_in(s.hidden, id) { s.hidden.push(app.clone()) }
+        }
+    }
+}
+
+// A patch that deliberately removes a filter needs an explicit unhide.
+// Whole-document restore and newly added displays inherit the live floor.
+priv fn preserve_hidden(s: Server, doc: std.json.Value, patch: bool, mut notes: Vec<str>)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    if !live_output(s) || s.hidden.is_empty() { return doc.clone() }
+    let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    for row in mut sources {
+        let id = isocast.proto.text(row, "id", "")
+        let kind = isocast.proto.text(row, "kind", "")
+        if (kind == "window" || kind == "application") && hidden_in(s.hidden, isocast.proto.text(row, "app", "")) {
+            fail isocast.proto.denied("sources.$id.app: Show the app first with unhide_app")
+        }
+        if kind != "display" { continue }
+        let apps = isocast.proto.items(isocast.proto.get(row, "hidden_apps"))
+        for app in s.hidden {
+            let name = isocast.proto.text(app, "id", "")
+            if hidden_in(apps, name) { continue }
+            let label = isocast.proto.text(row, "name", id)
+            let note = "$name stays hidden in $label"
+            if patch && (s.ctl.setup.sources.any { src => src.id == id && src.kind == "display" }) {
+                fail isocast.proto.denied("sources.$id.hidden_apps: $note; use unhide_app")
+            }
+            notes.push(note)
+            apps.push(app.clone())
+        }
+        row = isocast.proto.merge_patch(row, isocast.proto.object([("hidden_apps", isocast.proto.array(apps))]))
+    }
+    isocast.proto.merge_patch(doc, isocast.proto.object([("sources", isocast.proto.array(sources))]))
+}
+
+priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    let hide = req.method == "hide_app"
+    let id = isocast.proto.text(req.params, "app", "")
+    let key = isocast.proto.text(req.params, "source", "")
+    if !hide && !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("unhide_app: requires a local person") }
+    if id.is_empty() || id.len() > 255 || id.contains("\u{0}") { fail isocast.proto.invalid("app: expected a bundle identifier") }
+    let changed: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = []
+    for src in s.ctl.setup.sources {
+        if src.kind != "display" || (!key.is_empty() && key != src.id) { continue }
+        if s.cfg.screen_script.is_empty() && screen_used(s.ctl.setup, src) && s.demand.running { fail isocast.proto.invalid("source: stop screen capture before changing hidden apps") }
+        let apps = isocast.proto.items(src.hidden_apps)
+        if hide {
+            if !hidden_in(apps, id) { apps.push(isocast.proto.object([("id", isocast.proto.string(id))])) }
+        } else {
+            if !hidden_in(apps, id) { continue }
+            apps = [app.clone() for app in apps if !std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id)]
+        }
+        rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
+        changed.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
+    }
+    if rows.is_empty() { fail isocast.proto.invalid(if hide { "source: expected a screen" } else { "app: isn't hidden" }) }
+    let doc = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.object([("sources", isocast.proto.array(rows))]))
+    let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
+    if !hide { s.hidden = [app.clone() for app in s.hidden if !std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id)] }
+    isocast.proto.object([("sources", isocast.proto.array(changed)), ("revision", isocast.proto.value(s.ctl.revision))])
+}

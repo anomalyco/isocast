@@ -1,0 +1,253 @@
+namespace isocastd_core
+
+// A listener is a capability. Never infer a scope from an RPC field, the
+// plugin's display name or the "by" attribution supplied by a client.
+priv struct Extension {
+    manifest: isocast.library.PluginManifest, recordings: str, filters: Vec<std.json.Value>,
+    failures: Vec<u64> = [], retry_at: u64 = 0, began: u64 = 0, check_at: u64 = 0,
+    enabled: bool = true, listener: u64 = 0, pid: u32 = 0, root: str = "", project: str = "",
+}
+
+priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let path = "$code/isocast-plugin.toml"
+    let info = std.sys.Fs.stat(path) ?? fail isocast.proto.invalid("path: missing isocast-plugin.toml")
+    if !(info.kind is .File) || info.len > 65536 { fail isocast.proto.invalid("manifest: expected up to 64 KiB") }
+    let text = std.sys.Fs.read_text(path) ?? fail isocast.proto.invalid("manifest: expected UTF-8")
+    let doc = toml.parse(text) ?? fail isocast.proto.invalid("manifest: expected TOML")
+    let v = isocast.proto.parse_json(toml.encode_json(doc, false))?
+    let filters = isocast.proto.items(isocast.proto.get(v, "audio_filters"))
+    for f in filters {
+        let component = isocast.proto.text(f, "component", "")
+        if has_separator(component) || !component.ends_with(".wasm") { fail isocast.proto.invalid("audio_filters.component: expected a local Wasm file") }
+        isocast.library.validate_plugin_id(isocast.proto.text(f, "id", "")) catch { err => fail library_error(err) }
+    }
+    let permissions = isocast.proto.get(v, "permissions")
+    let access = isocast.proto.text(permissions, "recordings", "")
+    if !isocast.proto.get(permissions, "recordings").is_null() && access != "read" && access != "write" {
+        fail isocast.proto.invalid("permissions.recordings: expected read or write")
+    }
+    let base = isocast.proto.merge_patch(v, isocast.proto.object([("audio_filters", .Null),
+        ("permissions", isocast.proto.object([("recordings", .Null)]))]))
+    let manifest = isocast.library.PluginManifest.parse(base.encode()) catch { err => fail library_error(err) }
+    Extension { manifest, recordings: access, filters }
+}
+
+priv fn grant_for(ext: Extension) -> std.json.Value {
+    let value = isocast.proto.object([("methods", isocast.proto.value(ext.manifest.permissions.methods))])
+    if ext.recordings.is_empty() { return value }
+    isocast.proto.merge_patch(value, isocast.proto.object([("recordings", isocast.proto.string(ext.recordings))]))
+}
+
+priv fn check_grant(ext: Extension, grant: std.json.Value) fails { isocast.proto.RpcError } {
+    let denied = isocast.proto.denied("grant: expected exactly the permissions requested by ${ext.manifest.id}")
+    if !grant.is_object() { fail denied }
+    if grant is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "methods" && keys.get(i) != "recordings" { fail denied }
+        }
+    }
+    let methods = isocast.proto.get(grant, "methods")
+    let granted = isocast.proto.strings(methods)
+    if !methods.is_null() && (!methods.is_array() || methods.len() != granted.len()) { fail denied }
+    let requested = ext.manifest.permissions.methods
+    if granted.len() != requested.len() || isocast.proto.text(grant, "recordings", "") != ext.recordings { fail denied }
+    for method in requested {
+        if !isocast.library.may_call(granted, method) { fail denied }
+    }
+}
+
+priv fn plugin_info(base: str, ext: Extension) -> std.json.Value {
+    let m = ext.manifest
+    let dir = "$base/${m.id}"
+    let state = if !ext.enabled { "disabled" } else if ext.retry_at != 0 { "failed" } else { "ok" }
+    let row = isocast.proto.object([("id", isocast.proto.string(m.id)), ("name", isocast.proto.string(m.name)),
+        ("description", isocast.proto.string(m.description)), ("version", isocast.proto.string(m.version)),
+        ("api", isocast.proto.value(m.api)), ("state", isocast.proto.string(state)), ("path", isocast.proto.string("$dir/code")),
+        ("linked", isocast.proto.value(false)), ("granted", grant_for(ext)), ("log", isocast.proto.string("$dir/log"))])
+    if m.process is .Some(proc) {
+        let process = isocast.proto.object([("command", isocast.proto.value(proc.command)), ("sandboxed", isocast.proto.value(true)),
+            ("pid", isocast.proto.value(ext.pid)), ("state", isocast.proto.string(if ext.pid > 0 { "running" } else { "stopped" }))])
+        row = isocast.proto.merge_patch(row, isocast.proto.object([("process", process)]))
+    }
+    row
+}
+
+priv fn revoke(mut s: Server, mut io: reactor.Loop, index: u64) needs { Host, reactor.Reactor } {
+    s.extensions[index].retry_at = 0
+    let handle = s.extensions[index].listener
+    if handle == 0 { return }
+    for peer in mut s.clients { if peer.scope == handle { peer.drop = true } }
+    Host.plugin_stop(s.extensions[index].pid)
+    s.extensions[index].pid = 0
+    reactor.Reactor.close_handle(mut io, handle) ?? ()
+    s.extensions[index].listener = 0
+}
+
+priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { Host, reactor.Reactor } fails { isocast.proto.RpcError } {
+    let item = s.extensions[index]
+    let .Some(proc) = item.manifest.process else { return }
+    if !item.enabled || !proc.autostart { return }
+    let dir = "${s.cfg.plugins}/${item.manifest.id}"
+    let root = if s.project_root.is_empty() { s.ctl.setup.recording.folder.clone() } else { s.project_root.clone() }
+    let spec = isocast.proto.object([("dir", isocast.proto.string(dir)), ("command", isocast.proto.value(proc.command)),
+        ("root", isocast.proto.string(root)), ("project", isocast.proto.string(s.project_path)),
+        ("recordings", isocast.proto.string(item.recordings))])
+    let listener = reactor.Reactor.listen_unix(mut io, "$dir/socket", true) ?? fail isocast.proto.invalid("plugin: cannot bind private socket")
+    let pid = Host.plugin_launch(spec.encode())
+    if pid == 0 {
+        reactor.Reactor.close_handle(mut io, listener) ?? ()
+        fail isocast.proto.invalid("process.command: cannot launch in sandbox")
+    }
+    s.extensions[index].listener = listener
+    s.extensions[index].began = Host.wall()
+    s.extensions[index].retry_at = 0
+    s.extensions[index].check_at = s.extensions[index].began+250
+    s.extensions[index].pid = pid
+    s.extensions[index].root = root
+    s.extensions[index].project = s.project_path.clone()
+}
+
+priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor } {
+    if s.project_root.is_empty() || s.starting.is_some() { return }
+    for i in 0..s.extensions.len() {
+        let item = s.extensions[i]
+        if item.pid == 0 || (item.root == s.project_root && (item.recordings != "write" || item.project == s.project_path)) { continue }
+        revoke(mut s, mut io, i)
+        if (try launch_plugin(mut s, mut io, i)).is_err() { s.extensions[i].enabled = false }
+    }
+}
+
+priv fn save_plugin(base: str, ext: Extension) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let record = isocast.proto.object([("grant", grant_for(ext)), ("enabled", isocast.proto.value(ext.enabled))])
+    atomic("$base/${ext.manifest.id}/record.json", record.encode()) ?? fail isocast.proto.invalid("plugin: cannot save grants")
+}
+
+// A process that exits without an explicit stop loses its listener
+// immediately. Reopen with a new child PID and a bounded crash budget.
+priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor, mediaio.Storage } {
+    let now = Host.wall()
+    for i in 0..s.extensions.len() {
+        if !s.extensions[i].enabled { continue }
+        if s.extensions[i].pid != 0 {
+            if now < s.extensions[i].check_at { continue }
+            s.extensions[i].check_at = now+250
+            if Host.plugin_alive(s.extensions[i].pid) { continue }
+            revoke(mut s, mut io, i)
+        } else if s.extensions[i].retry_at != 0 && now >= s.extensions[i].retry_at {
+            if (try launch_plugin(mut s, mut io, i)).is_ok() { continue }
+            s.extensions[i].began = now
+        } else { continue }
+        let failures = [t for t in s.extensions[i].failures if now.saturating_sub(t) < 300000]
+        failures.push(now)
+        s.extensions[i].failures = failures.clone()
+        if failures.len() >= 5 {
+            s.extensions[i].enabled = false
+            s.extensions[i].retry_at = 0
+            save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+        } else {
+            s.extensions[i].retry_at = s.extensions[i].began+(1000u64 << (failures.len()-1))
+        }
+    }
+}
+
+priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } {
+    let base = s.cfg.plugins.clone()
+    for entry in mediaio.Storage.list_dir(base) ?? [] {
+        if !(entry.kind is .Dir) || (try isocast.library.validate_plugin_id(entry.name)).is_err() { continue }
+        let dir = "$base/${entry.name}"
+        let record = std.json.Value.parse(std.sys.Fs.read_text("$dir/record.json") ?? continue) ?? continue
+        let ext = manifest_at("$dir/code") ?? continue
+        if entry.name != ext.manifest.id || (try check_grant(ext, isocast.proto.get(record, "grant"))).is_err() { continue }
+        ext.enabled = isocast.proto.flag(record, "enabled", false)
+        s.extensions.push(ext)
+        if (try launch_plugin(mut s, mut io, s.extensions.len()-1)).is_err() { s.extensions[s.extensions.len()-1].enabled = false }
+        if s.extensions.len() >= 128 { break }
+    }
+}
+
+priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { isocast.proto.RpcError } {
+    let base = s.cfg.plugins.clone()
+    if name == "plugin_list" {
+        let rows = [plugin_info(base, item) for item in s.extensions]
+        return isocast.proto.object([("folder", isocast.proto.string(base)), ("plugins", isocast.proto.array(rows))])
+    }
+    let index = s.extensions.len()
+    if name == "plugin_add" {
+        let path = isocast.proto.text(p, "path", "")
+        if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\u{0}") || isocast.proto.flag(p, "link", false) {
+            fail isocast.proto.invalid("path: expected an absolute plugin directory for a private copy")
+        }
+        if index >= 128 { fail isocast.proto.invalid("plugins: limit is 128") }
+        let asked = manifest_at(path)?
+        let id = asked.manifest.id
+        if (s.extensions.any { ext => ext.manifest.id == id }) { fail isocast.proto.invalid("id: already installed") }
+        check_grant(asked, isocast.proto.get(p, "grant"))?
+        let dir = "$base/$id"
+        std.sys.Fs.make_dir_all(base) ?? fail isocast.proto.invalid("plugins: cannot create directory")
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail isocast.proto.invalid("plugins: cannot create new private directory")
+        let keep = false
+        defer { if !keep { Host.plugin_erase(dir) } }
+        if !Host.plugin_copy(path, "$dir/code") { fail isocast.proto.invalid("path: cannot copy plugin; links or special files are not allowed") }
+        let ext = manifest_at("$dir/code")?
+        if ext.manifest.id != id { fail isocast.proto.invalid("id: changed during installation") }
+        check_grant(ext, isocast.proto.get(p, "grant"))?
+        std.sys.Fs.create_dir_mode("$dir/data", 0o700) ?? fail isocast.proto.invalid("plugins: cannot create data directory")
+        save_plugin(base, ext)?
+        s.extensions.push(ext)
+        if (try launch_plugin(mut s, mut io, index)) is .Err(err) {
+            let _ = s.extensions.pop() ?? fail isocast.proto.invalid("plugin: registry changed")
+            fail err.clone()
+        }
+        keep = true
+    } else {
+        let id = isocast.proto.text(p, "id", "")
+        index = s.extensions.find_index { ext => ext.manifest.id == id } ?? fail isocast.proto.invalid("id: plugin not installed")
+        if name == "plugin_remove" {
+            revoke(mut s, mut io, index)
+            let _ = s.extensions.try_remove(index) ?? fail isocast.proto.invalid("id: plugin not installed")
+            Host.plugin_erase("$base/$id")
+            return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
+        }
+        if name == "plugin_grant" { check_grant(s.extensions[index], isocast.proto.get(p, "grant"))? }
+        else {
+            let enabled = match name {
+                "plugin_enable" => true, "plugin_disable" => false,
+                "plugin_set_enabled" => isocast.proto.get(p, "enabled").as_bool() ?? fail isocast.proto.invalid("enabled: expected a boolean"),
+                _ => fail isocast.proto.invalid("method: unknown plugin operation"),
+            }
+            if enabled != s.extensions[index].enabled {
+                if !enabled { revoke(mut s, mut io, index) }
+                s.extensions[index].enabled = enabled
+                if enabled {
+                    s.extensions[index].failures.clear()
+                    if (try launch_plugin(mut s, mut io, index)) is .Err(e) {
+                        s.extensions[index].enabled = false
+                        fail e.clone()
+                    }
+                }
+            }
+        }
+        save_plugin(base, s.extensions[index])?
+    }
+    isocast.proto.object([("plugin", plugin_info(base, s.extensions[index]))])
+}
+
+priv fn methods() -> Vec<str> {
+    let names = isocast.proto.METHODS.split(", ")
+    for name in ["projector_list", "projector_open", "projector_close", "projector_set_mode", "projector_set_policy", "shared_frames", "mouse_zoom", "hide_app", "unhide_app", "whep_offer", "whep_close", "rpc.discover", "plugin_list", "plugin_add", "plugin_remove", "plugin_set_enabled", "plugin_enable", "plugin_disable", "plugin_grant"] {
+        names.push(name.clone())
+    }
+    names
+}
+
+priv fn dispatch_extension(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Request, caller: isocast.proto.Caller)
+    -> std.json.Value needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if req.method == "rpc.discover" {
+        let names = [isocast.proto.object([("name", isocast.proto.string(n))]) for n in methods()]
+        let info = isocast.proto.object([("title", isocast.proto.string("Isocast")), ("version", isocast.proto.string("1"))])
+        return isocast.proto.object([("openrpc", isocast.proto.string("1.2.6")), ("info", info), ("methods", isocast.proto.array(names))])
+    }
+    if req.method != "plugin_list" && !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("${req.method}: requires a local person") }
+    plugin_rpc(mut s, mut io, req.method, req.params)?
+}

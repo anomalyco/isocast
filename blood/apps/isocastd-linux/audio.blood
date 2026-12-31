@@ -1,0 +1,53 @@
+namespace isocastd_linux
+
+@repr(C)
+@derive(Copy)
+priv struct AudioPacket {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, epoch: u64 = 0,
+}
+
+priv fn checked(rc: i32) fails { codec.Error } {
+    match rc {
+        0 => {}, -1 => fail .InvalidConfig, -2 => fail .InvalidSession,
+        -3 => fail .Backpressure, -5 => fail .Disabled, _ => fail .Fault,
+    }
+}
+
+priv fn handle(s: codec.AudioSession, origin: codec.AudioSession.Issuer) -> u64 fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(origin) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+priv layer Audio(origin: codec.AudioSession.Issuer): codec.AudioEncoder needs { Native } {
+    fn capabilities() -> codec.Capabilities {
+        codec.Capabilities { video: [], audio: [.AacLc], engine: .Software, max_width: 0, max_height: 0,
+            max_fps: 0, max_sessions: 8, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: false, zero_copy: [] }
+    }
+    fn open(c: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
+        c.validate()?
+        if c.codec != .AacLc { fail .Disabled }
+        if c.layout.sample_rate != 48000 || c.layout.channels != 2 || c.frame_samples != 1024 || c.format != .F32Planar { fail .InvalidConfig }
+        let id = 0u64
+        checked(Native.aac_open(c.kbps, mut id))?
+        codec.AudioSession.mint(origin, (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
+    }
+    // The graph submits planar PCM via Codecs.submit_pcm. External blocks have no registry here.
+    fn submit(mut _s: codec.AudioSession, _block: frame.AudioDesc, _opts: codec.SubmitOptions) fails { codec.Error } { fail .Disabled }
+    fn poll(mut s: codec.AudioSession) -> Option<frame.PacketDesc> fails { codec.Error } {
+        let p = AudioPacket {}
+        let rc = Native.aac_poll(handle(s, origin)?, mut p)
+        if rc != 1 { checked(rc)?; return .None }
+        .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len: p.length, pts: p.pts, dts: p.pts,
+            duration: 3010560, epoch: p.epoch, kind: .Key, track: 0 })
+    }
+    fn set_bitrate(mut _s: codec.AudioSession, _kbps: u32) fails { codec.Error } { fail .Disabled }
+    fn release_packet(token: frame.Token) { Native.aac_release(token.bits()) }
+    fn flush(mut s: codec.AudioSession) fails { codec.Error } { checked(Native.aac_flush(handle(s, origin)?))? }
+    fn close(move s: codec.AudioSession) {
+        match s.into_parts(origin) {
+            .Ok((slot, gen)) => Native.aac_close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}

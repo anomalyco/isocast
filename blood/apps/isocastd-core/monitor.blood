@@ -1,0 +1,99 @@
+namespace isocastd_core
+
+priv const MONITOR: u64 = 34
+
+@derive(Copy)
+priv struct Monitor {
+    scene: u64 = 0, program: bool = true, baseline: bool = false, viewers: u32 = 0,
+    width: u32 = 0, height: u32 = 0, fps: u32 = 0, revision: u64 = 0,
+}
+
+priv fn join_monitor(mut s: Server, w: u32, rate: u32, baseline: bool, target: str) -> u64 fails { isocast.proto.RpcError } {
+    let canvas = s.ctl.setup.canvas
+    let fps = std.num.min(canvas.fps, rate)
+    let width = std.num.min(w, canvas.width)/2*2
+    if width < 16 || canvas.width == 0 || fps == 0 || fps > 60 { fail isocast.proto.invalid("frames: expected max_width >= 16, fps 1..60") }
+    let height = (((width.to_u64()*canvas.height.to_u64()+canvas.width.to_u64()/2)/canvas.width.to_u64())/2*2).to_u32()
+    if height < 16 { fail isocast.proto.invalid("frames: preview too small") }
+    let program = target == "program"
+    let scene = 0u64
+    if !program {
+        let name = target.strip_prefix("scene:") ?? fail isocast.proto.invalid("frames.target: expected program or scene:ID")
+        scene = s.ctl.setup.scenes.find_index { row => row.id == name } ?? fail isocast.proto.invalid("frames.target: unknown scene")
+    }
+    for i in 0..s.demand.monitors.len() {
+        let watch = s.demand.monitors[i]
+        if watch.width != 0 && (watch.width != width || watch.height != height || watch.fps != fps ||
+            watch.baseline != baseline || watch.program != program || watch.scene != scene) { continue }
+        s.demand.monitors[i] = Monitor { width, height, fps, program, scene, baseline, viewers: watch.viewers+1, revision: watch.revision+1 }
+        s.demand.watching += 1
+        s.demand.running = true
+        if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
+        return i
+    }
+    fail isocast.proto.invalid("frames: monitor encoder limit reached")
+}
+
+priv fn leave_monitor(mut s: Server, index: u64) {
+    if s.demand.monitors[index].viewers == 0 { return }
+    s.demand.monitors[index].viewers -= 1
+    s.demand.watching -= 1
+    if s.demand.watching == 0 && !retained(s) && !s.pinned && s.ctl.session.is_none() && !s.demand.broadcast && !s.demand.portrait && !s.demand.replaying { s.demand.running = false }
+}
+
+priv fn watch_scene(mut s: Server, req: isocast.proto.Request) -> std.json.Value
+    needs { Host } fails { isocast.proto.RpcError } {
+    if req.notification || s.frames_peer != 0 { fail isocast.proto.invalid("frames: one active frames client supported") }
+    let p = req.params
+    let target = isocast.proto.text(p, "target", "program")
+    let maxw = isocast.proto.dimension(p, "max_width", s.ctl.setup.canvas.width)
+    let profile = isocast.proto.text(p, "profile", "high")
+    if profile != "high" && profile != "constrained_baseline" { fail isocast.proto.invalid("frames.profile: expected high or constrained_baseline") }
+    let id = join_monitor(mut s, maxw, isocast.proto.dimension(p, "fps", 30), profile == "constrained_baseline", target)?
+    s.frames_peer = req.client_id
+    s.frames_id = id
+    let fps = s.demand.monitors[id].fps
+    let time = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    isocast.proto.object([("target", isocast.proto.string(target)), ("codec", isocast.proto.string("h264")),
+        ("fps", isocast.proto.value(fps)), ("host_time", isocast.proto.value(time))])
+}
+
+priv fn send_picture(mut s: Server, p: Sample, bytes: [u8]) {
+    if p.epoch < s.demand.epoch || s.frames_peer == 0 || s.frames_id != p.output { return }
+    let watch = s.demand.monitors[p.output]
+    let head: Vec<u8> = []
+    head.push_u32_be(bytes.len().to_u32()+20)
+    head.push(if p.config { 1u8 } else if p.key { 2u8 } else { 3u8 })
+    head.push_u24_be(0)
+    let time = mediatime.rescale(p.pts, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    head.push_u64_be(if p.config { 0u64 } else { time.to_u64() })
+    head.push_u32_be(watch.width)
+    head.push_u32_be(watch.height)
+    for peer in mut s.clients {
+        if peer.fd != s.frames_peer { continue }
+        if (try peer.out.try_push(head)).is_err() || (try peer.out.try_push(bytes)).is_err() { peer.drop = true }
+    }
+}
+
+priv struct VoicePacket { epoch: u64, pts: i64, n: u32, data: [u8; 1276] }
+
+// The monitor mix runs at the program clock but has no archive lookahead.
+// Preserve the partial 20 ms Opus frame when a source is added to the bus.
+priv fn monitor_sound(b: Bridge, mut m: Mixer, d: Demand, origin: i64, end: u64)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    while m.cursor < end {
+        for j in 0..m.voices.len() {
+            let block = input_block(mut m.voices[j], d.sounds[j], m.cursor, true, false)?
+            m.graph.push_input(j.to_u16(), d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("monitor audio input")
+        }
+        m.graph.process(d.epoch, 0)
+        let mixed = m.graph.bus(0) ?? fail fault("monitor audio mix")
+        let data = [0u8; 1276]
+        let n = Host.opus(mixed.samples, mut data)
+        m.cursor += 128
+        if n == 0 { continue }
+        let pts = origin + m.opus_cursor.to_i64()*2940
+        m.opus_cursor += 960
+        if b.voices.try_send(VoicePacket { epoch: d.epoch, pts, n, data }).is_ok() { reactor.Reactor.signal(b.wake) ?? () }
+    }
+}
