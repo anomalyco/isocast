@@ -1,0 +1,244 @@
+/// A frames reply ends in LF, then switches to 24-byte big-endian headers
+/// and AVCC payloads. The first record often shares a read with the reply.
+namespace isocast_ctl
+
+priv const MAX_RECORD: u64 = 64 * 1024 * 1024
+
+priv fn fill_frames(mut c: Conn, n: u64, until: u64) -> bool
+    needs { std.os.Libc, std.sys.Clock } fails { CommandError }
+{
+    while c.rx.len() < n {
+        if !readable(c.fd, until)? { return false }
+        match try std.os.Libc.read(c.fd, mut c.scratch.slice_mut(0, READ_STEP)) {
+            .Ok(0) => fail failed("lost the frame stream: isocastd closed the connection"),
+            .Ok(got) => c.rx.push_bytes(c.scratch.view_range(0, got.to_u64())),
+            .Err(e) => if e.code != std.os.EINTR { fail failed("lost the frame stream: ${e.message()}") },
+        }
+    }
+    true
+}
+
+priv fn parameter_sets(data: [u8], mut out: std.bytes.Bytes) fails { CommandError } {
+    out.clear()
+    let at = 5u64
+    for mask in [31u8, 255u8] {
+        if at >= data.len() { fail failed("short avcC record") }
+        let n = (data[at] & mask).to_u64()
+        at += 1
+        for _ in 0..n {
+            if at + 2 > data.len() { fail failed("short avcC length") }
+            let size = std.bytes.load_u16_be(data, at).to_u64()
+            at += 2
+            if size == 0 || at + size > data.len() { fail failed("invalid avcC parameter set") }
+            out.push_u32_be(1)
+            out.push_bytes(data[at..(at + size)])
+            at += size
+        }
+    }
+}
+
+/// Replace lengths in place. Validate the entire frame before writing it.
+priv fn annex_b(mut data: [u8]) fails { CommandError } {
+    let at = 0u64
+    while at < data.len() {
+        if at + 4 > data.len() { fail failed("short NAL length") }
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        if size == 0 || at + 4 + size > data.len() { fail failed("invalid NAL length") }
+        std.bytes.store_u32_be_slice(mut data, at, 1)
+        at += 4 + size
+    }
+}
+
+priv struct Capture {
+    pub keys: u64 = 0, pub bytes: u64 = 0,
+    pub width: u64 = 0, pub height: u64 = 0,
+    pub lag: Vec<u64> = [], pub ended: std.json.Value = .Null,
+    pub seconds: f64 = 0.0,
+}
+
+priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64) -> Capture
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { CommandError }
+{
+    let start = std.sys.Clock.now()
+    let until = start + duration
+    let sets = std.bytes.Bytes.new()
+    let stats = Capture {}
+    while std.sys.Clock.now() < until && fill_frames(mut c, 4, until)? {
+        let size = std.bytes.load_u32_be(c.rx.view_of(), 0).to_u64()
+        if size < 20 || size > MAX_RECORD { fail failed("invalid $size-byte frame record") }
+        let end = size + 4
+        if !fill_frames(mut c, end, until)? { break }
+        let kind = c.rx.view_of()[4]
+        if kind == 1 {
+            parameter_sets(c.rx.view_range(24, end), mut sets)?
+        } else if kind == 2 || kind == 3 {
+            let seq = std.bytes.load_u64_be(c.rx.view_of(), 8)
+            let now = host.saturating_add(std.sys.Clock.now() - start)
+            stats.lag.push(now.saturating_sub(seq))
+            stats.width = std.bytes.load_u32_be(c.rx.view_of(), 16).to_u64()
+            stats.height = std.bytes.load_u32_be(c.rx.view_of(), 20).to_u64()
+            if end == 24 { fail failed("empty video frame") }
+            annex_b(mut c.rx.slice_mut(24, end))?
+            if kind == 2 {
+                stats.keys += 1
+                std.sys.Fs.write_all(fd, sets.view_of()) catch { e => fail failed("write parameter sets: ${e.kind.message()}") }
+            }
+            std.sys.Fs.write_all(fd, c.rx.view_range(24, end)) catch { e => fail failed("write frame: ${e.kind.message()}") }
+            stats.bytes += end - 24
+        } else if kind == 4 {
+            stats.ended = js(std.text.from_utf8_lossy(c.rx.view_range(24, end)))
+            break
+        }
+        // Revision and future kinds are length-delimited too.
+        c.rx.consume(end)
+    }
+    stats.seconds = std.num.max(1000000u64, std.sys.Clock.now() - start).to_f64() / 1000000000.0
+    stats.lag.sort_u64()
+    stats
+}
+
+priv fn lag_ms(lags: Vec<u64>, percent: u64) -> std.json.Value {
+    if lags.is_empty() { return .Null }
+    let index = ((lags.len() - 1) * percent + 50) / 100
+    std.json.Value.from_f64(lags[index].to_f64() / 1000000.0)
+}
+
+priv fn capture_result(mut ctx: Ctx, stats: Capture, target: str, path: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let count = stats.lag.len()
+    let rate = count.to_f64() / stats.seconds
+    let kbps = stats.bytes.to_f64() * 8.0 / stats.seconds / 1000.0
+    let median = lag_ms(stats.lag, 50)
+    let p90 = lag_ms(stats.lag, 90)
+    let result = if ctx.g.json {
+        let lag = object([("median", median), ("p90", p90), ("max", lag_ms(stats.lag, 100))])
+        let data = object([("target", js(target)), ("path", js(path)), ("codec", js("h264")),
+            ("width", ju(stats.width)), ("height", ju(stats.height)), ("frames", ju(count)),
+            ("keyframes", ju(stats.keys)), ("seconds", std.json.Value.from_f64(stats.seconds)),
+            ("fps", std.json.Value.from_f64(rate)), ("bitrate_kbps", std.json.Value.from_f64(kbps)),
+            ("lag_ms", lag), ("ended", stats.ended.clone())])
+        emit_value(mut ctx, "frames", data, false)
+    } else {
+        let out = "Saved ${counted(count, "frame")} (${counted(stats.keys, "keyframe")}) of $target, ${stats.width}×${stats.height} at ${fmt_f1(rate)} fps, ${fmt_f1(kbps)} kb/s, to $path\n"
+        if median.as_f64() is .Some(m) && p90.as_f64() is .Some(n) {
+            out.push("Frames arrived ${fmt_f1(m)} ms after their time (median; 90% within ${fmt_f1(n)} ms)\n")
+        }
+        if stats.ended.as_str() is .Some(why) { out.push("The stream ended: $why\n") }
+        emit_text(mut ctx, out)
+    }
+    if !stats.ended.is_null() { EXIT_ERR } else { result }
+}
+
+/// Additional image feeds use the existing frame / snapshot APIs. Do not
+/// mix progress text or pretty-printed JSON into binary or NDJSON stdout.
+priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: u64) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { CommandError }
+{
+    if arg_has(p, "profile") || arg_has(p, "output") {
+        fail invalid_arg("image feeds write to stdout; --profile and --output require h264")
+    }
+    let png = format == "png"
+    let fps = arg_get(p, "fps").as_u64() ?? 30
+    if png {
+        let _ = arg_take(mut p, "fps")
+        let target = arg_take(mut p, "target").as_str() ?? "program"
+        if target == "preview" { arg_put(mut p, "preview", jb(true)) }
+        else if target.starts_with("scene:") { arg_put(mut p, "scene", js(target[6..target.len()].clone())) }
+        else if target != "program" { arg_put(mut p, "source", js(target)) }
+        arg_rename(mut p, "max_width", "width")
+    }
+    let n = 0u64
+    while n < limit && std.sys.Clock.now() < until {
+        let start = std.sys.Clock.now()
+        if start >= until { break }
+        ctx.conn.timeout_ms = (until - start + 999999) / 1000000
+        if !png { arg_put(mut p, "timeout_ms", ju(std.num.min(ctx.conn.timeout_ms, 5000))) }
+        let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
+        let reply = call_params(mut ctx, if png { "snapshot" } else { "frame" }, args.view_of(), false)
+        if !reply.ok {
+            if std.sys.Clock.now() >= until && reply.err == "timed out waiting for isocastd" { break }
+            return emit_rpc_err(mut ctx, reply)
+        }
+        let .Ok(d) = parse_doc(reply.result.view_of()) else { fail failed("unreadable frame") }
+        let frame = d.root()
+        if !png && frame.get("seq") is .Some(seq) { arg_put(mut p, "after", seq.to_value()) }
+        let data = j_str(frame, if png { "png_base64" } else { "jpeg_base64" })
+        if data.is_empty() { fail failed("missing frame image") }
+        let written = if format == "ndjson" || ctx.g.json {
+            emit_json_raw(mut ctx, frame.raw_bytes(), false, false)
+        } else {
+            let bytes = std.enc.base64_decode_vec(data, .Standard) ?? fail failed("invalid frame image")
+            if (png && !std.bytes.starts_with(bytes, [137, 80, 78, 71, 13, 10, 26, 10]))
+                || (!png && !std.bytes.starts_with(bytes, [255, 216, 255])) {
+                fail failed("unexpected frame image format")
+            }
+            stdout_bytes(bytes)
+        }
+        match written {
+            .Ok(false) => break,
+            .Err(e) => fail failed(e),
+            .Ok(true) => {},
+        }
+        n += 1
+        let next = std.num.min(until, start + 1000000000 / fps)
+        let now = std.sys.Clock.now()
+        if n < limit && next > now { std.sys.Clock.sleep(std.time.nanos(next - now)) }
+    }
+    EXIT_OK
+}
+
+priv fn frames_command(mut ctx: Ctx, mut p: Params) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock }
+    fails { CommandError }
+{
+    for key in ["height", "slots", "filtered", "check", "expect", "touch"] {
+        if arg_has(p, key) { fail invalid_arg("--$key requires --shared") }
+    }
+    let seconds = arg_take(mut p, "seconds").as_f64() ?? 5.0
+    if seconds <= 0.0 || seconds > 2592000.0 { fail invalid_arg("--seconds: expected more than 0 and at most 2592000") }
+    let duration = (seconds * 1000000000.0).to_u64()
+    if arg_get(p, "fps").as_u64() is .Some(rate) && (rate < 1 || rate > 60) { fail invalid_arg("--fps: expected 1 to 60") }
+    let format = arg_take(mut p, "format").as_str() ?? "h264"
+    if format == "png" && (arg_get(p, "canvas").as_str() ?? "main") != "main" {
+        fail invalid_arg("PNG snapshots use the main canvas; use --format jpeg for other canvases")
+    }
+    frame_target(mut p)?
+    let target = arg_strval(p, "target")
+    if format != "h264" {
+        let count = arg_take(mut p, "count").as_u64() ?? std.u64.MAX
+        if count == 0 { fail invalid_arg("--count: expected a positive integer") }
+        return image_feed(mut ctx, mut p, format, std.sys.Clock.now() + duration, count)?
+    }
+    if arg_has(p, "count") { fail invalid_arg("--count is for image feeds; use --seconds for h264") }
+    let dest = arg_take(mut p, "output").as_str() ?? "${image_stem(target)}.h264"
+    let path = local_path(dest, false)?
+    let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
+    ctx.conn.timeout_ms = 10000
+    let r = call_params(mut ctx, "frames", args.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid frames reply") }
+    if j_str(doc.root(), "codec") != "h264" { fail failed("expected an H.264 stream") }
+    let host = j_u64(doc.root(), "host_time", 0)
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail failed("cannot open $path: ${e.kind.message()}") }
+    let result = try read_frames(mut ctx.conn, fd, host, duration)
+    std.sys.Fs.close(move fd) catch { e => fail failed("closing $path: ${e.kind.message()}") }
+    match result {
+        .Ok(stats) => capture_result(mut ctx, stats, target, path),
+        .Err(e) => fail e,
+    }
+}
+
+test "AVCC conversion validates every length and writes Annex B start codes" {
+    let buf = std.bytes.Bytes.new()
+    parameter_sets([1, 66, 0, 30, 255, 225, 0, 2, 103, 2, 1, 0, 1, 104], mut buf)?
+    assert buf.len() == 11 && buf.view_of()[4] == 103 && buf.view_of()[10] == 104
+    assert (try parameter_sets([1, 66, 0, 30, 255, 225, 0, 5], mut buf)).is_err()
+    let bytes = [0u8, 0, 0, 2, 101, 4, 0, 0, 0, 1, 6]
+    annex_b(mut bytes)?
+    assert bytes[3] == 1 && bytes[4] == 101 && bytes[9] == 1
+    bytes[3] = 30
+    assert (try annex_b(mut bytes)).is_err()
+    assert lag_ms([], 50).is_null() && lag_ms([1000000, 3000000], 50).as_f64() == .Some(3.0)
+}

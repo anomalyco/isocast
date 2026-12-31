@@ -1,0 +1,190 @@
+namespace isocast_browser
+
+// The first line may contain credentials. Keep it out of argv and diagnostics.
+priv const PAGE_LIMIT: u64 = 2097152
+priv const HELP: str = "Usage: isocast-browser --width W --height H --fps N [--audio] [--own]\nW,H: 1..8192; N: 1..240. --own enables messages for a trusted local page.\nstdin: page url|file HEX_LOCATION HEX_CSS, then reload, unload, load or quit.\nAlso accepts refresh, resize W H, pause and resume. EOF stops the helper.\nstdout: isocast-browser-protocol records. --version prints the version.\n"
+
+priv extern service Host {
+    fn open(w: u32, h: u32, fps: u32, audio: bool, own: bool, file: bool, location: [u8], css: [u8]) -> bool = "isobr_open"
+    fn read(mut chunk: [u8]) -> i32 = "isobr_read"
+    fn control(command: u32, w: u32, h: u32) = "isobr_control"
+    fn close() -> u8 = "isobr_close"
+    fn reject(reason: [u8]) = "isobr_fail"
+}
+
+@derive(Copy)
+priv struct Config {
+    w: u32 = 0
+    h: u32 = 0
+    fps: u32 = 0
+    audio: bool = false
+    own: bool = false
+}
+
+priv fn number(s: str, limit: u64) -> u32 {
+    let n = std.num.parse_u64(s) ?? 0
+    if n > limit { 0 } else { n.to_u32() }
+}
+
+priv fn options(args: [str]) -> Option<Config> {
+    let c = Config {}
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--audio" { c.audio = true; continue }
+        if flag == "--own" { c.own = true; continue }
+        if i == args.len() { return .None }
+        let n = number(args[i], if flag == "--fps" { 240 } else { 8192 })
+        if n == 0 { return .None }
+        match flag {
+            "--width" => c.w = n
+            "--height" => c.h = n
+            "--fps" => c.fps = n
+            _ => return .None
+        }
+        i += 1
+    }
+    if c.w == 0 || c.h == 0 || c.fps == 0 { return .None }
+    .Some(c)
+}
+
+priv struct Page {
+    file: bool
+    location: Vec<u8>
+    css: Vec<u8>
+}
+
+priv fn page(line: str) -> Option<Page> {
+    // Keep the last space: an empty CSS field is still required.
+    let file = line.starts_with("page file ")
+    let fields = if file { line[10..].clone() } else { line.strip_prefix("page url ") ?? return .None }
+    let pair = std.text.split_once(fields, " ") ?? return .None
+    let location = std.enc.hex_decode_vec(pair.before) ?? return .None
+    let css = std.enc.hex_decode_vec(pair.after) ?? return .None
+    if location.is_empty() || location.contains(0) { return .None }
+    if !file && (try std.bytes.validate_utf8(location)).is_err() { return .None }
+    if (try std.bytes.validate_utf8(css)).is_err() { return .None }
+    .Some(Page { file, location, css })
+}
+
+// The host uses 1..5 for lifecycle operations and 6 for a validated resize.
+@derive(Copy, Eq)
+priv struct Command {
+    op: u32
+    w: u32 = 0
+    h: u32 = 0
+}
+
+priv fn command(line: str) -> Command {
+    let s = line.trim()
+    if s.starts_with("resize ") {
+        let parts = s.split(" ")
+        if parts.len() == 3 {
+            let w = number(parts[1], 8192)
+            let h = number(parts[2], 8192)
+            if w > 0 && h > 0 { return Command { op: 6, w, h } }
+        }
+    }
+    let op: u32 = match s {
+        "reload" => 1
+        "refresh" => 1
+        "unload" => 2
+        "load" => 3
+        "pause" => 4
+        "resume" => 5
+        "quit" => 7
+        _ => 0
+    }
+    Command { op }
+}
+
+priv fn serve(c: Config) needs { Host } {
+    let chunk = [0u8; 8192]
+    let line = std.bytes.Bytes.with_capacity(1024)
+    let opened = false
+    loop {
+        // Before open this blocks on the first line. Thereafter WebKit pumps
+        // the main run loop until input, termination or a pipe error.
+        let count = Host.read(mut chunk)
+        if count <= 0 { return }
+        let end = count.to_u64()
+        let at = 0u64
+        while at < end {
+            let nl = std.bytes.find_byte(chunk, at, end, '\n')
+            let limit: u64 = if opened { 256 } else { PAGE_LIMIT }
+            if line.len() + (nl - at) > limit {
+                Host.reject("browser input line exceeds its size limit")
+                return
+            }
+            line.push_bytes(chunk[at..nl])
+            at = nl + 1
+            if nl == end { break }
+            let n = line.len()
+            let last = if n > 0 && line.byte(n - 1) == '\r' { n - 1 } else { n }
+            let s = line.to_str_range(0, last) ?? { Host.reject("expected UTF-8 on stdin"); return }
+            if !opened {
+                let .Some(p) = page(s) else { Host.reject("expected page url|file HEX_LOCATION HEX_CSS"); return }
+                if !Host.open(c.w, c.h, c.fps, c.audio, c.own, p.file, p.location, p.css) { return }
+                opened = true
+                line = std.bytes.Bytes.with_capacity(256)
+            } else {
+                let cmd = command(s)
+                if cmd.op == 7 { return }
+                if cmd.op != 0 { Host.control(cmd.op, cmd.w, cmd.h) }
+                line.clear()
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, Host } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "--version") {
+            let text = if args[0] == "--version" { "isocast-browser 0.0.18 (blood)\n" } else { HELP }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? return 1
+            return 0
+        }
+        let .Some(c) = options(args) else {
+            Host.reject("expected --width and --height (1..8192), --fps (1..240), optional --audio and --own")
+            return 2
+        }
+        serve(c)
+        Host.close()
+    }
+}
+
+test "helper flags match both existing hosts" {
+    let .Some(c) = options(["--width", "8192", "--height", "1", "--fps", "240", "--audio", "--own"]) else { assert false; return }
+    assert c.w == 8192 && c.h == 1 && c.fps == 240 && c.audio && c.own
+    for n in ["0", "-1", "241", "1.0", "999999999999999999999"] {
+        assert options(["--width", "1", "--fps", n.clone(), "--height", "1"]).is_none()
+    }
+    assert options(["--height", "1", "--fps", "30"]).is_none()
+    assert options(["--width", "8193", "--height", "1", "--fps", "30"]).is_none()
+}
+
+test "page line preserves empty CSS, file bytes and UTF-8" {
+    let .Some(p) = page("page url 68747470733a2f2f612f ") else { assert false; return }
+    assert !p.file && p.location == std.bytes.of_str("https://a/") && p.css.is_empty()
+    let .Some(local) = page("page file 2F612062 2F2AC3A92A2F") else { assert false; return }
+    assert local.file && local.location == std.bytes.of_str("/a b") && local.css == std.bytes.of_str("/*é*/")
+    assert page("page file ff ").is_some()
+}
+
+test "bad framing and encodings fail closed" {
+    for line in ["page url zz ", "page file 0 ", "page file 2f", "page ftp 61 ", "page url ff ", "page url 61 ff", "page file 6100 ", "page url 61  62"] {
+        assert page(line).is_none()
+    }
+}
+
+test "controls and bounded resize" {
+    assert command("reload") == command("refresh")
+    assert command("unload").op == 2 && command("load").op == 3
+    assert command("pause").op == 4 && command("resume").op == 5 && command("quit").op == 7
+    assert command("resize 800 450") == Command { op: 6, w: 800, h: 450 }
+    for bad in ["resize 0 1", "resize 1 8193", "resize 2", "resize 2 2 2", "unknown"] {
+        assert command(bad).op == 0
+    }
+}

@@ -1,0 +1,271 @@
+/// DNS-SD hints for `engines --discover`. Never connect to, pin, or edit a
+/// peer based on an advertisement. PTR, SRV, TXT and address records can
+/// arrive separately, in any order, with independent lifetimes.
+namespace isocast_ctl
+
+priv const SERVICE: str = "_isocast._tcp.local"
+priv const CACHE_LIMIT: u64 = 1024
+
+@derive(Eq)
+priv struct Advert {
+    pub name: str, pub host: str, pub port: u16,
+    pub id: str = "", pub proto: str = "", pub label: str = "",
+    pub addrs: Vec<str> = [],
+}
+
+priv struct Answer {
+    pub owner: str, pub kind: u16, pub expires: u64,
+    pub value: str = "", pub port: u16 = 0,
+    pub id: str = "", pub proto: str = "", pub label: str = "",
+}
+
+/// Reject invalid UTF-8, terminal escapes, embedded dots in labels and
+/// pointer loops. A compressed suffix consumes just its two-byte pointer.
+priv fn dns_text(bytes: [u8]) -> Option<str> {
+    for i in 0..bytes.len() {
+        if bytes[i] < 32 || bytes[i] == 127 { return .None }
+    }
+    .Some(std.bytes.to_str(bytes) ?? return .None)
+}
+
+priv fn dns_name(pkt: [u8], mut at: u64) -> Option<str> {
+    let name = ""
+    let p = at
+    let jumped = false
+    for _ in 0..128 {
+        if p >= pkt.len() { return .None }
+        let n = pkt[p].to_u64()
+        p += 1
+        if n >= 192 {
+            if p >= pkt.len() { return .None }
+            let dest = (n - 192) * 256 + pkt[p].to_u64()
+            if dest < 12 || dest >= p - 1 { return .None }
+            if !jumped { at = p + 1; jumped = true }
+            p = dest
+        } else if n == 0 {
+            if !jumped { at = p }
+            return .Some(move name)
+        } else {
+            if n > 63 || p + n > pkt.len() || name.len() + n + 1 > 254 { return .None }
+            let label = dns_text(pkt[p..(p + n)])?
+            if label.contains(".") { return .None }
+            if !name.is_empty() { name.push(".") }
+            name.push(label)
+            p += n
+        }
+    }
+    .None
+}
+
+priv fn answers(pkt: [u8], now: u64) -> Option<Vec<Answer>> {
+    if pkt.len() < 12 || (pkt[2] & 248) != 128 || (pkt[3] & 15) != 0 { return .None }
+    let questions = std.bytes.load_u16_be(pkt, 4).to_u64()
+    let count = std.bytes.load_u16_be(pkt, 6).to_u64() + std.bytes.load_u16_be(pkt, 8).to_u64()
+        + std.bytes.load_u16_be(pkt, 10).to_u64()
+    if questions > 64 || count > 256 { return .None }
+    let rows: Vec<Answer> = []
+    let at = 12u64
+    for _ in 0..questions {
+        let _ = dns_name(pkt, mut at)?
+        at += 4
+        if at > pkt.len() { return .None }
+    }
+    for _ in 0..count {
+        let owner = dns_name(pkt, mut at)?
+        if at + 10 > pkt.len() { return .None }
+        let kind = std.bytes.load_u16_be(pkt, at)
+        let class = std.bytes.load_u16_be(pkt, at + 2) & 32767
+        let ttl = std.bytes.load_u32_be(pkt, at + 4).to_u64()
+        let len = std.bytes.load_u16_be(pkt, at + 8).to_u64()
+        let p = at + 10
+        at = p + len
+        if at > pkt.len() { return .None }
+        if class != 1 { continue }
+        let lower = std.text.ascii_lower_str(owner)
+        let row = Answer { owner, kind, expires: now + std.num.min(ttl, 4500) * 1000000000 }
+        if kind == 12 && lower == SERVICE {
+            row.value = dns_name(pkt, mut p)?
+            if p != at || !std.text.ascii_lower_str(row.value).ends_with(".$SERVICE") { continue }
+        } else if kind == 33 && lower.ends_with(".$SERVICE") && len > 6 {
+            row.port = std.bytes.load_u16_be(pkt, p + 4)
+            p += 6
+            row.value = dns_name(pkt, mut p)?
+            if p != at || !std.text.ascii_lower_str(row.value).ends_with(".local") { continue }
+        } else if kind == 16 && lower.ends_with(".$SERVICE") {
+            while p < at {
+                let end = p + 1 + pkt[p].to_u64()
+                if end > at { return .None }
+                let start = p + 1
+                p = end
+                let .Some(item) = dns_text(pkt[start..end]) else { continue }
+                let .Ok(pair) = try std.text.split_once(item, "=") else { continue }
+                if pair.after.len() > 200 { continue }
+                match std.text.ascii_lower_str(pair.before) {
+                    "id" => row.id = pair.after.clone(),
+                    "name" => row.label = pair.after.clone(),
+                    "proto" => row.proto = pair.after.clone(),
+                    _ => {},
+                }
+            }
+        } else if kind == 1 && len == 4 && lower.ends_with(".local") {
+            row.value = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(pkt, p)).text()
+        } else if kind == 28 && len == 16 && lower.ends_with(".local") {
+            let ip = [0u8; 16]
+            for i in 0..16 { ip[i] = pkt[p + i] }
+            row.value = std.sys.Ipv6Addr.from_octets(ip).text()
+        } else { continue }
+        rows.push(move row)
+    }
+    .Some(move rows)
+}
+
+priv fn update_cache(mut cache: Vec<Answer>, pkt: [u8], now: u64) {
+    let .Some(rows) = answers(pkt, now) else { return }
+    for row in rows {
+        let multi = row.kind == 1 || row.kind == 28 || row.kind == 12
+        cache.retain { old => old.kind != row.kind || !old.owner.eq_ignore_ascii_case(row.owner)
+            || (multi && !old.value.eq_ignore_ascii_case(row.value)) }
+        if row.expires > now && cache.len() < CACHE_LIMIT { cache.push(row.clone()) }
+    }
+}
+
+priv fn advertised(cache: Vec<Answer>) -> Vec<Advert> {
+    let found: Vec<Advert> = []
+    for ptr in cache {
+        if ptr.kind != 12 || ptr.value.len() <= SERVICE.len() + 1 { continue }
+        let .Some(s) = cache.find_index { r => r.kind == 33 && r.owner.eq_ignore_ascii_case(ptr.value) } else { continue }
+        let srv = cache[s]
+        if srv.port == 0 { continue }
+        let peer = Advert { name: ptr.value[0..(ptr.value.len() - SERVICE.len() - 1)].clone(),
+            host: srv.value.clone(), port: srv.port }
+        for r in cache {
+            if r.kind == 16 && r.owner.eq_ignore_ascii_case(ptr.value) {
+                peer.id = r.id.clone()
+                peer.proto = r.proto.clone()
+                peer.label = r.label.clone()
+            }
+            if (r.kind == 1 || r.kind == 28) && r.owner.eq_ignore_ascii_case(srv.value)
+                && peer.addrs.len() < 32 { peer.addrs.push(r.value.clone()) }
+        }
+        if !peer.addrs.is_empty() { found.push(move peer) }
+        if found.len() == 256 { break }
+    }
+    found
+}
+
+priv fn advert_json(peer: Advert, event: str) -> std.json.Value {
+    if event == "lost" { return object([("event", js(event)), ("name", js(peer.name))]) }
+    let txt = object([("id", js(peer.id)), ("proto", js(peer.proto)), ("name", js(peer.label))])
+    let addresses: Vec<std.json.Value> = []
+    for addr in peer.addrs { addresses.push(js(addr)) }
+    let result = std.json.object()
+    result.push("name", js(peer.name))
+    result.push("host", js(peer.host))
+    result.push("port", ju(peer.port.to_u64()))
+    result.push("addrs", array(addresses.view_of()))
+    result.push("txt", txt)
+    if !event.is_empty() { result.push("event", js(event)) }
+    result.finish()
+}
+
+priv fn announce(mut ctx: Ctx, peer: Advert, event: str) -> bool
+    needs { std.os.Libc, std.sys.Env, std.sys.Random } fails { CommandError }
+{
+    let written = if ctx.g.json {
+        let line = std.bytes.of_str(std.json.encode(advert_json(peer, event)))
+        emit_json_raw(mut ctx, line.view_of(), false, false)
+    } else {
+        scrubber_seed_env(mut ctx.scrub)
+        let line = if event == "lost" { "lost   ${peer.name}\n" }
+            else { "found  ${peer.name}  ${peer.host}:${peer.port}  ${std.text.join(peer.addrs, ", ")}\n" }
+        stdout_bytes(std.bytes.of_str(scrub_text(ctx.scrub, line)).view_of())
+    }
+    match written { .Ok(open) => open, .Err(e) => fail failed(e) }
+}
+
+priv fn browse(mut ctx: Ctx, timeout: f64, watch: bool) -> Vec<Advert>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random } fails { CommandError }
+{
+    let fd = std.sys.Net.socket(.V4, .Datagram) catch { e => fail failed("mDNS: ${e.kind.message()}") }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail failed("mDNS: ${e.kind.message()}") }
+    let group = std.sys.Ipv4Addr.from_octets([224, 0, 0, 251])
+    let addr = std.sys.SocketAddr.v4(group, 5353)
+    for option in [std.os.SO_REUSEADDR, std.os.SO_REUSEPORT] {
+        std.os.set_option(fd, std.os.SOL_SOCKET, option, 1) catch { e => fail failed("mDNS: ${e.message()}") }
+    }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(5353)) catch { e => fail failed("mDNS bind: ${e.kind.message()}") }
+    std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED) catch { e => fail failed("mDNS join: ${e.kind.message()}") }
+    // PTR _isocast._tcp.local, IN. Refresh while watching; TTL 0 removes
+    // the affected records immediately. No incoming packet can cause a dial.
+    let query = std.bytes.Bytes.new()
+    query.push_bytes([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    query.push_str("\x08_isocast\x04_tcp\x05local")
+    query.push_bytes([0, 0, 12, 0, 1])
+    let packet = std.bytes.Bytes.new()
+    let cache: Vec<Answer> = []
+    let previous: Vec<Advert> = []
+    let until = if watch { std.u64.MAX } else { std.sys.Clock.now() + (timeout * 1000000000.0).to_u64() }
+    let send = 0u64
+    let interval = 1000000000u64
+    loop {
+        let now = std.sys.Clock.now()
+        cache.retain { row => row.expires > now }
+        if now >= until { return advertised(cache) }
+        if watch {
+            let current = advertised(cache)
+            for peer in current {
+                if !previous.contains(peer) && !announce(mut ctx, peer, "found")? { return [] }
+            }
+            for peer in previous {
+                if (current.find_index { r => r.name.eq_ignore_ascii_case(peer.name) }).is_none()
+                    && !announce(mut ctx, peer, "lost")? { return [] }
+            }
+            previous = move current
+        }
+        if now >= send {
+            let _ = std.sys.Net.send_to(fd, addr, query.view_of()) catch { e => fail failed("mDNS query: ${e.kind.message()}") }
+            send = now + interval
+            interval = std.num.min(10000000000, interval * 2)
+        }
+        let wake = std.num.min(until, std.num.min(send, now + 1000000000))
+        if !readable(fd.borrow().raw_fd(), wake)? { continue }
+        packet.clear()
+        let info = std.sys.Net.recv_from(fd, mut packet, 9000) catch {
+            e => {
+                if e.kind.is_interrupted() || e.kind is .WouldBlock { continue }
+                fail failed("mDNS receive: ${e.kind.message()}")
+            },
+        }
+        if info.addr.port() == 5353 { update_cache(mut cache, packet.view_of(), now) }
+    }
+}
+
+test "DNS-SD joins compressed split replies, rejects loops and expires goodbyes" {
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_bytes([0, 0, 132, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    pkt.push_str("\x08_isocast\x04_tcp\x05local")
+    pkt.push_bytes([0, 0, 12, 0, 1, 0, 0, 0, 30, 0, 7])
+    pkt.push_str("\x04Deck")
+    pkt.push_bytes([192, 12])
+    let cache: Vec<Answer> = []
+    update_cache(mut cache, pkt.view_of(), 0)
+    assert cache.len() == 1 && advertised(cache).is_empty()
+    let more = std.bytes.Bytes.new()
+    more.push_bytes([0, 0, 132, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+    more.push_str("\x04Deck\x08_isocast\x04_tcp\x05local")
+    more.push_bytes([0, 0, 33, 128, 1, 0, 0, 0, 60, 0, 11, 0, 0, 0, 0, 185, 110, 2, 112, 99, 192, 31])
+    more.push_bytes([192, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 8, 7])
+    more.push_str("proto=1\x02pc")
+    more.push_bytes([192, 31, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 2])
+    update_cache(mut cache, more.view_of(), 1)
+    let found = advertised(cache)
+    assert found.len() == 1 && found[0].proto == "1" && found[0].name == "Deck"
+    assert found[0].addrs[0] == "10.0.0.2" && found[0].port == 47470
+    for i in 0..more.len() { assert answers(more.view_range(0, i), 0).is_none() }
+    pkt.set(40, 0)
+    update_cache(mut cache, pkt.view_of(), 2)
+    assert advertised(cache).is_empty()
+    more.put_u16_be(12, 0xc00c)
+    assert answers(more.view_of(), 0).is_none()
+}

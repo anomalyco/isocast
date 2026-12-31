@@ -3,7 +3,7 @@
 namespace isocast_ctl
 
 priv fn cmd_rpc(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
 {
     execute_leaf(mut ctx, path, spec, args) catch {
         e => emit_err(mut ctx, "$path: ${e.message}", e.code),
@@ -13,7 +13,7 @@ priv fn cmd_rpc(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
 /// A Rust unit variant takes no `params` at all; its struct variants with
 /// all defaults still take an object. Use the same distinction on the wire.
 priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcReply
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     if p.fields.is_empty() && secret.is_empty() {
         match method {
@@ -35,9 +35,16 @@ priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcRep
     if !secret.is_empty() {
         // Read directly into a bounded, erasable buffer. No secret in argv,
         // diagnostics, the parsed option map or an intermediate JSON string.
-        let input = match read_stdin_bounded(MAX_MSG_BYTES) {
-            .Ok(x) => x,
-            .Err(msg) => fail failed(msg),
+        let input = if std.sys.Stdio.is_tty(0) {
+            let prompt = if secret == "key" { "Stream key: " } else { "obs-websocket password: " }
+            std.sys.Tty.prompt_no_echo(prompt, MAX_SECRET_LEN) catch {
+                e => fail failed("reading $secret: ${e.kind.message()}"),
+            }
+        } else {
+            match read_stdin_bounded(MAX_SECRET_LEN + 2) {
+                .Ok(x) => x,
+                .Err(_) => fail failed("cannot read $secret (up to $MAX_SECRET_LEN bytes)"),
+            }
         }
         let value = std.bytes.to_str(std.bytes.trim_ascii(input.view_of())) catch {
             std.Malformed { .. } => { input.zeroize(); fail failed("stdin: expected UTF-8") },
@@ -62,7 +69,7 @@ priv fn rpc_request(mut ctx: Ctx, method: str, p: Params, secret: str) -> RpcRep
 }
 
 priv fn page_history(mut ctx: Ctx, id: str) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     let page = Params {}
     arg_put(mut page, "limit", ju(200))
@@ -85,7 +92,7 @@ priv fn page_history(mut ctx: Ctx, id: str) -> u8
 }
 
 priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CommandError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CommandError }
 {
     let follow = arg_take(mut p, "follow").as_bool() ?? false
     loop {
@@ -123,7 +130,7 @@ priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
 }
 
 priv fn read_field(mut ctx: Ctx, method: str, key: str) -> std.json.Value
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { CommandError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CommandError }
 {
     let r = call_no_params(mut ctx, method)
     if !r.ok { fail CommandError { code: if r.unreachable { EXIT_UNREACHABLE } else { EXIT_ERR }, message: r.err.clone() } }
@@ -137,20 +144,31 @@ priv fn confirm_exit(fd: i32) needs { std.os.Libc } fails { CommandError } {
     let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 45000) catch {
         e => fail failed("waiting for engine exit: ${e.message()}"),
     }
-    if ready == 0 { fail failed("daemon did not close the connection after idle shutdown") }
+    if ready == 0 { fail failed("daemon did not close the connection after shutdown") }
     let buf = std.bytes.Bytes.new()
     buf.resize(1, 0)
     let n = std.os.Libc.read(fd, mut buf.slice_mut(0, 1)) catch {
         e => fail failed("waiting for engine exit: ${e.message()}"),
     }
-    if n != 0 { fail failed("expected EOF after idle shutdown") }
+    if n != 0 { fail failed("expected EOF after shutdown") }
 }
 
 priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
     fails { CommandError }
 {
     let p = parse_leaf(mut ctx, path, spec, args)?
+    if path == "engines" || path.starts_with("engines ") || path == "remote forget" {
+        return engines_command(mut ctx, path, p)?
+    }
+    if path == "mcp" || path.starts_with("mcp ") { return mcp_command(mut ctx, path, p)? }
+    if path == "frames" {
+        if arg_has(p, "shared") { return delegate_exec(ctx.g) }
+        return frames_command(mut ctx, mut p)?
+    }
+    if path == "restart" { return restart(mut ctx, arg_has(p, "force"))? }
+    if path == "api" { return api_reference(ctx.g, "api spec", p)? }
+    if path.starts_with("api ") && path != "api discover" { return api_reference(ctx.g, path, p)? }
     if needs_rust(path, p, ctx.g.json) { return delegate_exec(ctx.g) }
     let method = spec.split(" ")[0].clone()
     if path == "apply" { return apply_change(mut ctx, mut p)? }
@@ -161,15 +179,12 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
     let secret = if method == "stream_key_set" { "key" }
         else if method == "websocket_enable" && arg_has(p, "password") { "password" } else { "" }
     if !secret.is_empty() {
-        // Only the full CLI has a terminal echo guard. Never read a tty in
-        // canonical echo mode; switch before consuming a single input byte.
-        if std.sys.Stdio.is_tty(0) { return delegate_exec(ctx.g) }
         let _ = arg_take(mut p, "password")
     }
     if path == "logs" || path == "report" {
         // The full client can also read the local log store offline.
         if conn_ensure(mut ctx.conn) is .Err(e) {
-            if e.not_running { return delegate_exec(ctx.g) }
+            if e.not_running && (path == "logs" || ctx.conn.autostart) { return delegate_exec(ctx.g) }
             return emit_rpc_err(mut ctx, e)
         }
         if path == "logs" { return log_records(mut ctx, mut p)? }

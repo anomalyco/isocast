@@ -5,7 +5,7 @@
 /// starts a recording/stream unless asked, and never prints stream keys.
 namespace isocast_ctl
 
-priv const HELP_TEXT: str = "Usage: isocast-ctl [OPTIONS] <COMMAND> [ARGS...]\n\nControl a running local Isocast engine. Use COMMAND --help for arguments.\n\n  Recording    start  stop  pause  resume  split  marker  record  replay\n  Live         scene  preview  take  cue  canvas  projector  screen  refresh\n               zoom  cover  app  source  audio  iso-audio  stream  vcam\n  Setup        get  plan  apply  history  undo  setup  template  collection\n               profile  plugin  vst3  hotkeys  data  chat\n  Monitoring   status  overview  hello  devices  permissions  watch  snapshot\n               frame  show  project  files  roots  call\n  Engine       engine  remote  websocket  machine  doctor  encoders\n               gpu-adapter  tune  capacity  optimize  logs  debug  report\n               report-file\n  Full CLI     restart  engines  api  frames  mcp\n\nOptions:\n  --json          Compact JSON (one record per line for feeds)\n  --pretty        Indent JSON; request JSON on compatible full CLI commands\n  --socket PATH   Override ISOCAST_SOCKET and the default socket\n  --by LABEL      Request author (default ctl; cue set has its own --by)\n  --engine NAME   Override ISOCAST_ENGINE (default local)\n  -h, --help      Show help\n  -V, --version   Show version\n\nNon-local engines, foreground recording, TOML and other full-client forms\nuse isocast (ISOCAST_CLI, sibling, then PATH). Native commands never launch\nthe engine. Exits: 0 success, 1 engine or I/O error, 2 usage, 3 unreachable,\n127 missing full CLI.\n"
+priv const HELP_TEXT: str = "Usage: isocast-ctl [OPTIONS] <COMMAND> [ARGS...]\n\nControl the local Isocast engine. Use COMMAND --help for arguments.\n\n  Recording    start  stop  pause  resume  split  marker  record  replay\n  Live         scene  preview  take  cue  canvas  projector  screen  refresh\n               zoom  cover  app  source  audio  iso-audio  stream  vcam\n  Setup        get  plan  apply  history  undo  setup  template  collection\n               profile  plugin  vst3  hotkeys  data  chat\n  Monitoring   status  overview  hello  devices  permissions  watch  snapshot\n               frame  frames  show  project  files  roots  call\n  Engine       engine  remote  websocket  machine  doctor  encoders\n               gpu-adapter  tune  capacity  optimize  logs  debug  report\n               report-file  restart  engines  api  mcp\n\nOptions:\n  --json          Compact JSON (one record per line for feeds)\n  --pretty        Indent JSON; request JSON on compatible full CLI commands\n  --socket PATH   Override ISOCAST_SOCKET and the default socket\n  --no-start      Disable automatic engine launch (ISOCAST_NO_AUTOSTART=1)\n  --by LABEL      Request author (default ctl; cue set has its own --by)\n  --engine NAME   Override ISOCAST_ENGINE (default local)\n  -h, --help      Show help\n  -V, --version   Show version\n\nNon-local engines, foreground recording, TOML and other full-client forms\nuse isocast (ISOCAST_CLI, sibling, then PATH). Local commands can start\nthe engine on demand. Exits: 0 success, 1 engine or I/O error, 2 usage, 3 unreachable,\n127 missing full CLI.\n"
 
 priv fn is_native_cmd(cmd: str) -> bool {
     if is_record_verb(cmd) || !subcommands(cmd).is_empty() || !command_spec(cmd).is_empty() { return true }
@@ -18,7 +18,7 @@ priv fn is_native_cmd(cmd: str) -> bool {
 }
 
 priv fn dispatch(mut ctx: Ctx, cmd: str, tail: [str]) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Stdio, std.sys.Clock }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
 {
     if is_record_verb(cmd) { let full = ctx.g.rest.clone(); return cmd_record(mut ctx, full.view_of()) }
     if cmd == "preview" || cmd == "take" { let full = ctx.g.rest.clone(); return cmd_scene(mut ctx, full.view_of()) }
@@ -49,7 +49,7 @@ priv fn dispatch(mut ctx: Ctx, cmd: str, tail: [str]) -> u8
 
 /// Program entry point.
 pub fn main() -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Stdio, std.sys.Clock }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
 {
     // Zero-overhead fast path for `--version` / `--help` / no args.
     let a0 = std.sys.Env.arg(0)
@@ -100,12 +100,25 @@ pub fn main() -> u8
         }
         return delegate_exec(g)
     }
+    // A saved default applies to calls, never to management of the trust
+    // store itself. Explicit selections and isolated sockets take precedence.
+    let (route, _) = leaf(g.rest.view_of())
+    let local_only = cmd == "engines" || route == "remote forget" || (cmd == "api" && route != "api discover")
+        || route == "mcp config" || route == "mcp status" || route == "mcp install" || route == "mcp uninstall"
+    if !local_only && g.engine.is_empty() && std.sys.Env.var_non_empty("ISOCAST_ENGINE").is_none()
+        && g.socket.is_empty() && std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_none() {
+        let saved = read_default(store_path()) catch {
+            e => { stderr_line("error: ${e.message}"); return e.code },
+        }
+        if saved != "local" { g.engine = move saved }
+    }
     let eff_engine = if !g.engine.is_empty() {
         g.engine.clone()
     } else {
         std.sys.Env.var_non_empty("ISOCAST_ENGINE") ?? "local"
     }
-    if eff_engine != "local" || !is_native_cmd(cmd) {
+    if eff_engine != "local" && cmd == "restart" { return usage_err("restart is local-only; select --engine local") }
+    if (eff_engine != "local" && !local_only) || !is_native_cmd(cmd) {
         return delegate_exec(g)
     }
     let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
@@ -117,6 +130,7 @@ pub fn main() -> u8
         conn: conn_new(sock),
         scrub: scrubber_new(),
     }
+    ctx.conn.autostart = !ctx.g.no_start && std.sys.Env.var_non_empty("ISOCAST_NO_AUTOSTART") != .Some("1") && may_start(ctx.g.rest.view_of())
     let rc = dispatch(mut ctx, cmd, tail_vec.view_of())
     conn_close(mut ctx.conn)
     scrubber_clear(mut ctx.scrub)
