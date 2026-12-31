@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "../../../pkg/frame/dmabuf/include/blood_dmabuf.h"
+#include "../../isocastd-core/native/still.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -11,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -45,6 +49,7 @@ typedef struct {
     size_t path_len;
     double speed;
     bool loop;
+    bool still;
     bool has_video;
     bool has_audio;
     int64_t length_samples; // at 48000 Hz
@@ -435,7 +440,8 @@ static bool ensure_memfd(Clip *c, uint32_t w, uint32_t h) {
     if (fd < 0) return false;
     int rc;
     do { rc = ftruncate(fd, (off_t)bytes); } while (rc < 0 && errno == EINTR);
-    if (rc < 0 || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+    int seals = F_SEAL_SHRINK | F_SEAL_GROW | (c->still ? 0 : F_SEAL_SEAL);
+    if (rc < 0 || fcntl(fd, F_ADD_SEALS, seals) < 0) {
         close(fd);
         return false;
     }
@@ -451,12 +457,13 @@ static bool ensure_memfd(Clip *c, uint32_t w, uint32_t h) {
 }
 
 static void clip_clear(Clip *c) {
-    if (!c->inited) return;
-    helper_stop(&c->video);
-    helper_stop(&c->audio);
-    drop_memfd(c);
-    free(c->vnext_buf);
-    free(c->anext_buf);
+    if (c->inited) {
+        helper_stop(&c->video);
+        helper_stop(&c->audio);
+        drop_memfd(c);
+        free(c->vnext_buf);
+        free(c->anext_buf);
+    }
     memset(c, 0, sizeof *c);
     c->video.fd = -1;
     c->audio.fd = -1;
@@ -473,22 +480,159 @@ void iso_clips_close(void) {
     (void)blood_dmabuf_free_bank(19000);
 }
 
+// Still images use only in-memory decoder APIs. The shared header gate runs
+// before either library can size its output, even for an invalid PNG stream.
+typedef struct { const uint8_t *p; size_t left; } PngInput;
+
+static int png_read(void *opaque, unsigned char *dst, unsigned count) {
+    PngInput *in = opaque;
+    if (count > in->left) return 10; // CAIRO_STATUS_READ_ERROR
+    memcpy(dst, in->p, count);
+    in->p += count;
+    in->left -= count;
+    return 0;
+}
+
+static bool decode_png(Clip *c, const uint8_t *bytes, size_t n, uint32_t w, uint32_t h) {
+    void *lib = dlopen("libcairo.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return false;
+    void *(*create)(int (*)(void *, unsigned char *, unsigned), void *) =
+        dlsym(lib, "cairo_image_surface_create_from_png_stream");
+    int (*status)(void *) = dlsym(lib, "cairo_surface_status");
+    int (*width)(void *) = dlsym(lib, "cairo_image_surface_get_width");
+    int (*height)(void *) = dlsym(lib, "cairo_image_surface_get_height");
+    int (*format)(void *) = dlsym(lib, "cairo_image_surface_get_format");
+    int (*stride)(void *) = dlsym(lib, "cairo_image_surface_get_stride");
+    uint8_t *(*data)(void *) = dlsym(lib, "cairo_image_surface_get_data");
+    void (*flush)(void *) = dlsym(lib, "cairo_surface_flush");
+    void (*destroy)(void *) = dlsym(lib, "cairo_surface_destroy");
+    void *surface = NULL;
+    bool ok = false;
+    PngInput in = {bytes, n};
+    if (!create || !status || !width || !height || !format || !stride || !data || !flush || !destroy) goto done;
+    surface = create(png_read, &in);
+    if (!surface || status(surface) || width(surface) != (int)w || height(surface) != (int)h) goto done;
+    flush(surface);
+    int fmt = format(surface), pitch = stride(surface);
+    const uint8_t *src = data(surface);
+    // Cairo ARGB32 (0) and RGB24 (1) are BGRA and BGRX on little endian.
+    if (!src || (fmt != 0 && fmt != 1) || pitch < (int)w * 4 || !ensure_memfd(c, w, h)) goto done;
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t *row = c->map + (size_t)y * w * 4;
+        memcpy(row, src + (size_t)y * pitch, (size_t)w * 4);
+        if (fmt == 0) still_straight(row, w);
+        else for (uint32_t x = 0; x < w; ++x) row[4*x+3] = 255;
+    }
+    ok = true;
+done:
+    if (surface) destroy(surface);
+    dlclose(lib);
+    return ok;
+}
+
+static bool decode_jpeg(Clip *c, const uint8_t *bytes, size_t n, uint32_t w, uint32_t h) {
+    // GObject retains registered types for the lifetime of the process.
+    void *lib = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    if (!lib) return false;
+    void *(*create)(const char *, void **) = dlsym(lib, "gdk_pixbuf_loader_new_with_type");
+    int (*push)(void *, const uint8_t *, size_t, void **) = dlsym(lib, "gdk_pixbuf_loader_write");
+    int (*finish)(void *, void **) = dlsym(lib, "gdk_pixbuf_loader_close");
+    void *(*image)(void *) = dlsym(lib, "gdk_pixbuf_loader_get_pixbuf");
+    int (*width)(void *) = dlsym(lib, "gdk_pixbuf_get_width");
+    int (*height)(void *) = dlsym(lib, "gdk_pixbuf_get_height");
+    int (*channels)(void *) = dlsym(lib, "gdk_pixbuf_get_n_channels");
+    int (*stride)(void *) = dlsym(lib, "gdk_pixbuf_get_rowstride");
+    uint8_t *(*data)(void *) = dlsym(lib, "gdk_pixbuf_get_pixels");
+    void (*unref)(void *) = dlsym(lib, "g_object_unref");
+    void *loader = NULL;
+    bool ok = false;
+    if (!create || !push || !finish || !image || !width || !height || !channels || !stride || !data || !unref) goto done;
+    loader = create("jpeg", NULL);
+    if (!loader) goto done;
+    int wrote = push(loader, bytes, n, NULL);
+    if (!finish(loader, NULL) || !wrote) goto done;
+    void *pix = image(loader);
+    if (!pix || width(pix) != (int)w || height(pix) != (int)h || channels(pix) != 3) goto done;
+    int pitch = stride(pix);
+    const uint8_t *src = data(pix);
+    if (!src || pitch < (int)w * 3 || !ensure_memfd(c, w, h)) goto done;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t *p = src + (size_t)y * pitch;
+        uint8_t *row = c->map + (size_t)y * w * 4;
+        for (uint32_t x = 0; x < w; ++x, p += 3, row += 4) {
+            row[0] = p[2]; row[1] = p[1]; row[2] = p[0]; row[3] = 255;
+        }
+    }
+    ok = true;
+done:
+    if (loader) unref(loader);
+    dlclose(lib);
+    return ok;
+}
+
+static bool open_still(Clip *c, bool png) {
+    // Pin each parent in turn. Never resolve a symlink or reopen by name.
+    int fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    char *rest = c->path + 1;
+    while (fd >= 0 && rest) {
+        char *part = strsep(&rest, "/");
+        if (!*part) continue;
+        if (!strcmp(part, "..")) { close(fd); return false; }
+        int mode = rest ? O_PATH | O_DIRECTORY : O_RDONLY | O_NONBLOCK;
+        int next = openat(fd, part, mode | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        fd = next;
+    }
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > STILL_MAX_BYTES) {
+        close(fd);
+        return false;
+    }
+    size_t n = (size_t)st.st_size, off = 0;
+    uint8_t *bytes = malloc(n);
+    while (bytes && off < n) {
+        ssize_t got = read(fd, bytes + off, n - off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        off += (size_t)got;
+    }
+    close(fd);
+    uint32_t w, h;
+    bool ok = off == n && still_dimensions(bytes, n, png, &w, &h) &&
+        (png ? decode_png(c, bytes, n, w, h) : decode_jpeg(c, bytes, n, w, h));
+    free(bytes);
+    // F_SEAL_WRITE requires the last writable shared mapping to be gone.
+    if (!ok || munmap(c->map, c->map_size)) return false;
+    c->map = NULL;
+    c->map_size = 0;
+    if (fcntl(c->memfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) < 0) return false;
+    c->vcur_w = w;
+    c->vcur_h = h;
+    c->open = c->has_video = c->has_vcur = true;
+    return true;
+}
+
 bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool loop, bool audio) {
-    if (i >= MEDIA_MAX_CLIPS || clips[i].open || !path || !n || n >= PATH_MAX ||
+    if (i >= MEDIA_MAX_CLIPS || !path || !n || n >= PATH_MAX ||
         memchr(path, 0, n) || path[0] != '/' || !(speed > 0.0 && speed <= 8.0)) {
         return false;
     }
     Clip *c = &clips[i];
-    memset(c, 0, sizeof *c);
-    c->inited = true;
-    c->video.fd = -1;
-    c->audio.fd = -1;
-    c->memfd = -1;
+    clip_clear(c);
     memcpy(c->path, path, n);
     c->path[n] = '\0';
     c->path_len = n;
     c->speed = speed;
     c->loop = loop;
+
+    const char *ext = strrchr(c->path, '.');
+    if (ext && (!strcasecmp(ext, ".png") || !strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg"))) {
+        c->still = true;
+        if (!audio && open_still(c, !strcasecmp(ext, ".png"))) return true;
+        clip_clear(c);
+        return false;
+    }
 
     // Query info via short-lived helper.
     Helper info = { .pid = 0, .fd = -1, .last = -1 };
@@ -531,22 +675,7 @@ bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool
     return true;
 }
 
-bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
-    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_video || !fps || !w || !h) return false;
-    Clip *c = &clips[i];
-    int64_t due = (int64_t)(((double)slot + 0.5) * 48000.0 * c->speed / (double)fps);
-    if (c->loop) due %= c->length_samples;
-    if (due < c->video.last && !video_restart(c)) return false;
-    c->video.last = due;
-
-    while (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
-        if (!ensure_memfd(c, c->vnext_w, c->vnext_h)) return false;
-        memcpy(c->map, c->vnext_buf, (size_t)c->vnext_w * (size_t)c->vnext_h * 4u);
-        c->vcur_w = c->vnext_w;
-        c->vcur_h = c->vnext_h;
-        c->has_vcur = true;
-        if (!video_step(c)) return false;
-    }
+static bool bind_frame(Clip *c, uint64_t token, uint32_t *w, uint32_t *h) {
     if (!c->has_vcur || c->memfd < 0) return false;
     if (c->bound_token) {
         (void)blood_dmabuf_unbind(c->bound_token);
@@ -567,6 +696,26 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
     *w = c->vcur_w;
     *h = c->vcur_h;
     return true;
+}
+
+bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
+    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_video || !fps || !w || !h) return false;
+    Clip *c = &clips[i];
+    if (c->still) return bind_frame(c, token, w, h);
+    int64_t due = (int64_t)(((double)slot + 0.5) * 48000.0 * c->speed / (double)fps);
+    if (c->loop) due %= c->length_samples;
+    if (due < c->video.last && !video_restart(c)) return false;
+    c->video.last = due;
+
+    while (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
+        if (!ensure_memfd(c, c->vnext_w, c->vnext_h)) return false;
+        memcpy(c->map, c->vnext_buf, (size_t)c->vnext_w * (size_t)c->vnext_h * 4u);
+        c->vcur_w = c->vnext_w;
+        c->vcur_h = c->vnext_h;
+        c->has_vcur = true;
+        if (!video_step(c)) return false;
+    }
+    return bind_frame(c, token, w, h);
 }
 
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {

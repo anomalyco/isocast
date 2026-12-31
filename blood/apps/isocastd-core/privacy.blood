@@ -76,28 +76,69 @@ priv fn preserve_hidden(s: Server, doc: std.json.Value, patch: bool, mut notes: 
     isocast.proto.merge_patch(doc, isocast.proto.object([("sources", isocast.proto.array(sources))]))
 }
 
-// Resolve links only when a person selects a new clip or loads a local
-// document. Never resolve an existing filename again for a mixer edit.
+// Resolve links only at local selection. Never follow a previously approved
+// filename again for an unrelated edit, or leave an approved folder via a link.
+priv fn leaves_root(path: str, target: str, roots: [str]) -> bool {
+    roots.any { root => isocast.library.is_within(path, [root.clone()]) && !isocast.library.is_within(target, [root.clone()]) }
+}
+
+priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || isocast.library.is_within(path, [cfg.plugins.clone()]) { return .None }
+    let target = std.sys.Fs.resolve(path) ?? return .None
+    if target == path { return .Some(target) }
+    if leaves_root(path, target, roots) { return .None }
+    // An alias before a shared folder can hide its lexical prefix. Check
+    // the parents too, so another link inside cannot lead an image out.
+    if image && !roots.is_empty() {
+        let dir = path.clone()
+        while dir != "/" {
+            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? return .None
+            if parent == dir || parent.is_empty() { return .None }
+            let resolved = std.sys.Fs.resolve(parent) ?? return .None
+            if leaves_root(resolved, target, roots) { return .None }
+            dir = parent
+        }
+    }
+    .Some(target)
+}
+
 priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str]) -> std.json.Value needs { std.sys.Fs } {
+    selected_clips(before, doc, cfg, roots, cfg.os == "macos")
+}
+
+priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
+    -> std.json.Value needs { std.sys.Fs } {
+    if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
     let known: Vec<str> = []
+    let images: Vec<str> = []
     for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
-        if isocast.proto.text(row, "kind", "") == "media" {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
+        if media && kind == "media" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { known.push(path.clone()) }
         }
     }
     let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
     let changed = false
     for row in mut sources {
-        if isocast.proto.text(row, "kind", "") != "media" { continue }
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind == "image" {
+            let raw = isocast.proto.text(row, "path", "")
+            if images.contains(raw) { continue }
+            let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
+            if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+            row = assigned(row, "path", isocast.proto.string(target))
+            changed = true
+            continue
+        }
+        if !media || kind != "media" { continue }
         let files = isocast.proto.items(isocast.proto.get(row, "files"))
         let resolved = false
         for file in mut files {
             let path = file.as_str() ?? continue
-            if !path.starts_with("/") || known.contains(path) || isocast.library.is_within(path, [cfg.plugins.clone()]) { continue }
-            let target = std.sys.Fs.resolve(path) ?? continue
+            if known.contains(path) { continue }
+            let target = selected_file(path, cfg, roots, false) ?? continue
             if target != path {
-                // A link in a shared folder must not confer access outside that folder.
-                if (roots.any { root => isocast.library.is_within(path, [root.clone()]) && !isocast.library.is_within(target, [root.clone()]) }) { continue }
                 file = isocast.proto.string(target)
                 resolved = true
             }
@@ -107,25 +148,32 @@ priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, 
     if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
 }
 
-// A newly saved collection already contains the selected clip targets.
-// Re-following links on restart would bless a post-approval symlink swap.
+// Keep the original marker first. An older marked collection needs only
+// the image pass; its media paths must never be resolved again.
 priv const RESOLVED_CLIPS: str = "# isocast: resolved clip paths\n"
+priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
 
-priv fn marked(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
-    (std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")).starts_with(RESOLVED_CLIPS)
+priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
+    let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
+    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES") { return (doc.clone(), false) }
+    let media = s.cfg.os == "macos" && !text.starts_with(RESOLVED_CLIPS)
+    (selected_clips(.Null, doc, s.cfg, s.book.roots.get(), media), true)
 }
 
 priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
     let doc = initial(path)?.raw
-    if s.cfg.os != "macos" || !(caller is .LocalPerson { .. }) || marked(path)? { return doc }
-    local_clips(.Null, doc, s.cfg, s.book.roots.get())
+    if s.cfg.os == "windows" || !(caller is .LocalPerson { .. }) { return doc }
+    let (selected, _) = stored_clips(s, doc, path)?
+    selected
 }
 
-priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs } fails { Fault } {
-    if s.cfg.os != "macos" || !(s.ctl.setup.sources.any { row => row.kind == "media" }) { return }
-    if saved && marked(path)? { return }
-    let doc = local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get())
+priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let images = s.ctl.setup.sources.any { row => row.kind == "image" }
+    if s.cfg.os == "windows" || (!images && !(s.cfg.os == "macos" && (s.ctl.setup.sources.any { row => row.kind == "media" }))) { return }
+    let (doc, upgrade) = if saved { stored_clips(s, s.ctl.setup.raw, path)? }
+        else { (local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get()), false) }
     s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
+    if images && upgrade { atomic(path, collection_text(doc)) ?? () }
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
@@ -217,7 +265,7 @@ priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocas
                 }
             }
         }
-        let next = if caller is .LocalPerson { .. } && s.cfg.os == "macos" { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
+        let next = if caller is .LocalPerson { .. } { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
         if !limits.hidden.is_empty() { next = preserve_hidden(s, next, !patch.is_null(), mut notes)? }
         if next != doc {
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
@@ -231,7 +279,7 @@ priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocas
             let candidate = isocast.proto.get(req.params, part)
             if candidate.is_null() { continue }
             if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, .Null, candidate, true, mut limits)? }
-            else if s.cfg.os == "macos" { req.params = assigned(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get())) }
+            else { req.params = assigned(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get())) }
         }
     }
     if req.method == "library_import_obs" && !(caller is .LocalPerson { .. }) && !isocast.proto.get(req.params, "collection").is_null() {

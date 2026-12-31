@@ -205,3 +205,79 @@ priv layer Live: isocastd_core.Host needs { Native, frame.dxgi.Sys, capture.mf.S
         }
     }
 }
+
+// WIC may return S_OK and pad unread rows with black. Verify the same
+// bounded bytes before decoding so a damaged card cannot hide a lower layer.
+@export("iso_still_valid")
+pub fn still_valid(data: [u8], png: bool, width: u32, height: u32) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if !png { return jpeg_scan(data, w, h) }
+    if data.len() < 45 || data[28] > 1 { return false }
+    let channels = match data[25] { 0 | 3 => 1u64, 2 => 3u64, 4 => 2u64, 6 => 4u64, _ => return false }
+    let depth = data[24].to_u64()
+    if depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16 { return false }
+    let idat: Vec<u8> = []
+    let pos = 8u64
+    while pos < data.len() {
+        if data.len()-pos < 12 { return false }
+        let end = pos+8+std.bytes.load_u32_be(data, pos).to_u64()
+        if end+4 > data.len() || std.hash.crc32(data[pos+4..end]) != std.bytes.load_u32_be(data, end) { return false }
+        if std.bytes.load_u32_be(data, pos+4) == 0x49444154 { idat.push_bytes(data[pos+8..end]) }
+        pos = end+4
+    }
+    // (x, y, dx, dy) for a single pass or the seven Adam7 passes.
+    let passes: Vec<(u64, u64, u64, u64)> = if data[28] == 0 { [(0,0,1,1)] } else {
+        [(0,0,8,8), (4,0,8,8), (0,4,4,8), (2,0,4,4), (0,2,2,4), (1,0,2,2), (0,1,1,2)]
+    }
+    let rows: Vec<(u64, u64)> = []
+    let size = 0u64
+    for (x, y, dx, dy) in passes {
+        if x >= w || y >= h { continue }
+        let stride = 1+(((w-x+dx-1)/dx)*channels*depth+7)/8
+        let count = (h-y+dy-1)/dy
+        rows.push((stride, count))
+        size += stride*count
+    }
+    let raw = std.compress.deflate.inflate_zlib(idat, std.compress.deflate.Options { max_out: size, size_hint: size }) ?? return false
+    if raw.len() != size { return false }
+    pos = 0
+    for (stride, count) in rows {
+        for _ in 0..count {
+            if raw[pos] > 4 { return false }
+            pos += stride
+        }
+    }
+    true
+}
+
+// WIC also fills in a missing JPEG scan with gray. The first Huffman
+// scan needs at least one DC bit per block, even for a solid picture.
+priv fn jpeg_scan(data: [u8], w: u64, h: u64) -> bool {
+    let at = 2u64
+    let components = 0u8
+    while at+4 <= data.len() {
+        if data[at] != 255 { return false }
+        at += 1
+        if data[at] == 255 { continue }
+        let tag = data[at]
+        let len = std.bytes.load_u16_be(data, at+1).to_u64()
+        let end = at+1+len
+        if len < 2 || end > data.len() { return false }
+        if tag >= 0xc0 && tag <= 0xc2 && len >= 8 { components = data[at+8] }
+        if tag == 0xda {
+            if len < 8 || components == 0 { return false }
+            // A separate component may be subsampled by up to 4x4.
+            let block = if data[at+3] == components { 8u64 } else { 32u64 }
+            let required = ((w+block-1)/block)*((h+block-1)/block)
+            at = end
+            while at+1 < data.len() {
+                if data[at] == 255 && data[at+1] != 0 && (data[at+1] < 0xd0 || data[at+1] > 0xd7) { break }
+                at += 1
+            }
+            return (at-end)*8 >= required
+        }
+        at = end
+    }
+    false
+}

@@ -5,6 +5,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <objidl.h>
+#include <wincodec.h>
+#include "../../isocastd-core/native/still.h"
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -439,9 +441,73 @@ done:
     return ok;
 }
 
+static bool upload_bgra(Clip *c, const BYTE *pixels, UINT w, UINT h) {
+    ID3D11Device *dev;
+    ID3D11DeviceContext *ctx;
+    if (blood_dxgi_acquire(0, &dev, &ctx)) return false;
+    D3D11_TEXTURE2D_DESC desc = {w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0},
+        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA data = {pixels, 4*w, 0};
+    ID3D11Texture2D *tex = NULL;
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, &data, &tex));
+    blood_dxgi_release();
+    if (ok) {
+        if (c->image) ID3D11Texture2D_Release(c->image);
+        c->image = tex;
+        c->w = w;
+        c->h = h;
+    }
+    return ok;
+}
+
+extern bool iso_still_valid(const uint8_t *, size_t, bool, uint32_t, uint32_t);
+
+static bool open_still(Clip *c, bool png) {
+    if (c->file->size <= 0 || c->file->size > STILL_MAX_BYTES) return false;
+    DWORD size = (DWORD)c->file->size, got = 0;
+    BYTE *bytes = malloc(size), *pixels = NULL;
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *converter = NULL;
+    GUID format;
+    UINT w, h;
+    uint32_t width, height;
+    bool ok = false;
+    if (!bytes || !ReadFile(c->file->handle, bytes, size, &got, NULL) || got != size ||
+        !still_dimensions(bytes, size, png, &width, &height) ||
+        !iso_still_valid(bytes, size, png, width, height) ||
+        FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&factory)) ||
+        FAILED(IWICImagingFactory_CreateStream(factory, &stream)) ||
+        FAILED(IWICStream_InitializeFromMemory(stream, bytes, size)) ||
+        FAILED(IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)stream, NULL,
+                                                          WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(IWICBitmapDecoder_GetContainerFormat(decoder, &format)) ||
+        !IsEqualGUID(&format, (png ? &GUID_ContainerFormatPng : &GUID_ContainerFormatJpeg)) ||
+        FAILED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) ||
+        FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || w != width || h != height ||
+        FAILED(IWICImagingFactory_CreateFormatConverter(factory, &converter)) ||
+        FAILED(IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppBGRA,
+                                              WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
+    pixels = malloc((size_t)w * h * 4);
+    if (pixels && SUCCEEDED(IWICFormatConverter_CopyPixels(converter, NULL, 4*w, 4*w*h, pixels)))
+        ok = upload_bgra(c, pixels, w, h);
+done:
+    if (converter) IWICFormatConverter_Release(converter);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    free(pixels);
+    free(bytes);
+    return ok;
+}
+
 bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loop, bool audio) {
     WCHAR path[4096];
-    if (i >= LIMIT || clips[i].mf || !src || n < 4 || n > 16384 || memchr(src, 0, n) ||
+    if (i >= LIMIT || !src || n < 4 || n > 16384 || memchr(src, 0, n) ||
         !(speed > 0 && speed <= 8)) return false;
     int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path)-1);
     if (len < 4 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
@@ -449,13 +515,17 @@ bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loo
     const WCHAR *ext = wcsrchr(path, '.');
     if (!ext || wcschr(path+2, ':') || !local_drive(path)) return false;
     bool wav = !_wcsicmp(ext, L".wav");
+    bool png = !_wcsicmp(ext, L".png");
+    bool still = png || !_wcsicmp(ext, L".jpg") || !_wcsicmp(ext, L".jpeg");
     const WCHAR *name, *mime;
-    if (wav && audio) { name = L"clip.wav"; mime = L"audio/wav"; }
+    if (still && !audio) { name = NULL; mime = NULL; }
+    else if (wav && audio) { name = L"clip.wav"; mime = L"audio/wav"; }
     else if (!_wcsicmp(ext, L".mp4")) { name = L"clip.mp4"; mime = L"video/mp4"; }
     else if (!_wcsicmp(ext, L".mov")) { name = L"clip.mov"; mime = L"video/quicktime"; }
     else if (!_wcsicmp(ext, L".m4v")) { name = L"clip.m4v"; mime = L"video/mp4"; }
     else return false;
     Clip *c = &clips[i];
+    close_clip(c);
     c->file = open_file(path, name, mime);
     if (!c->file) return false;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -464,6 +534,13 @@ bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loo
         return false;
     }
     c->com = SUCCEEDED(hr);
+    if (still) {
+        bool ok = open_still(c, png);
+        release_file(c->file);
+        c->file = NULL;
+        if (!ok) close_clip(c);
+        return ok;
+    }
     c->mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
     c->speed = speed;
     c->loop = loop;
@@ -541,21 +618,7 @@ static bool upload(Clip *c, IMFSample *sample, Layout src) {
         memcpy(row, base+first+(ptrdiff_t)y*stride, (size_t)src.w*4);
         for (UINT x=0; x<src.w; x++) row[x*4+3] = 255;
     }
-    ID3D11Device *dev;
-    ID3D11DeviceContext *ctx;
-    if (blood_dxgi_acquire(0, &dev, &ctx)) goto done;
-    D3D11_TEXTURE2D_DESC desc = {src.w, src.h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0},
-        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
-    D3D11_SUBRESOURCE_DATA data = {pixels, 4*src.w, 0};
-    ID3D11Texture2D *tex = NULL;
-    ok = SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, &data, &tex));
-    blood_dxgi_release();
-    if (ok) {
-        if (c->image) ID3D11Texture2D_Release(c->image);
-        c->image = tex;
-        c->w = src.w;
-        c->h = src.h;
-    }
+    ok = upload_bgra(c, pixels, src.w, src.h);
 done:
     if (locked && plane) IMF2DBuffer2_Unlock2D(plane);
     else if (locked) IMFMediaBuffer_Unlock(buf);
@@ -565,10 +628,22 @@ done:
     return ok;
 }
 
+static bool bind_image(Clip *c, uint64_t token, UINT *w, UINT *h) {
+    if (!c->image) return false;
+    if (c->token) blood_dxgi_unbind(c->token);
+    c->token = 0;
+    if (blood_dxgi_bind_external(token, c->image)) return false;
+    c->token = token;
+    *w = c->w;
+    *h = c->h;
+    return true;
+}
+
 bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w, UINT *h) {
-    if (i >= LIMIT || !fps || !w || !h || !clips[i].video.reader || slot > UINT32_MAX) return false;
+    if (i >= LIMIT || !fps || !w || !h || slot > UINT32_MAX) return false;
     Clip *c = &clips[i];
     Track *t = &c->video;
+    if (!t->reader) return bind_image(c, token, w, h);
     int64_t pos = (int64_t)((slot+0.5)*48000*c->speed/fps);
     pos = c->loop ? pos%c->length : min(pos,c->length-1);
     if (pos < t->last || pos-t->last > 48000) {
@@ -591,14 +666,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
     }
     if (ok && best) ok = upload(c, best, layout);
     if (best) IMFSample_Release(best);
-    if (!ok || !c->image) return false;
-    if (c->token) blood_dxgi_unbind(c->token);
-    c->token = 0;
-    if (blood_dxgi_bind_external(token, c->image)) return false;
-    c->token = token;
-    *w = c->w;
-    *h = c->h;
-    return true;
+    return ok && bind_image(c, token, w, h);
 }
 
 static bool fill(Clip *c, int64_t pos) {
