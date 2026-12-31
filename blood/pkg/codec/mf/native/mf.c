@@ -16,7 +16,7 @@
 /* All MFT calls are on control/encode threads. The allocator callback only
  * publishes a completion flag; it has no pointer into Blood or a session. */
 enum { BAD = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5, EPOCH = -6, OVERFLOW = -7 };
-enum { AAC, AVC, HEVC, AV1, SESSIONS = 16, DEPTH = 128, PACKETS = 2048, PCM = 128 };
+enum { AAC, AVC, HEVC, AV1, SESSIONS = 32, DEPTH = 128, PACKETS = 2048, PCM = 128 };
 enum { MF_BANK = 0x4d46, PCM_BANK = 0x4d50, TICKS = 141120000, MAX_BYTES = 67108864 };
 typedef struct {
     uint32_t codec, rate, channels, width, height, num, den, profile, level, keyint;

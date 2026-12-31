@@ -1292,7 +1292,8 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             NSString *chip = [NSString stringWithUTF8String:brand];
             if (![chip hasPrefix:@"Apple M"]) return 0;
             unsigned engines = [chip hasSuffix:@" Ultra"] ? 4 : [chip hasSuffix:@" Max"] ? 2 : 1;
-            NSDictionary *topo = @{@"chip": chip, @"encode_engines": @(engines)};
+            uint64_t pixels = 500000000ULL;
+            NSDictionary *topo = @{@"chip": chip, @"encode_engines": @(engines), @"engine_pixels_per_second": @(pixels)};
             NSData *body = [NSJSONSerialization dataWithJSONObject:topo options:NSJSONWritingWithoutEscapingSlashes error:NULL];
             if (!body.length || body.length > capacity) return 0;
             memcpy(dst, body.bytes, body.length);
