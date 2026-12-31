@@ -172,7 +172,11 @@ priv fn read_hs(b: [u8]) -> Handshake fails { Error } {
             _ => fail .Unsupported
         }
     }
-    if flags(h)? != std.bytes.load_u16_be(b, 6) { fail .Handshake }
+    // A rejected HSv5 handshake can echo the request's extension mask
+    // in its fixed header. There are no extension blocks on a rejection.
+    let mask = std.bytes.load_u16_be(b, 6)
+    let rejected = h.version == 5 && h.phase >= 1000 && h.phase < 3000 && b.len() == 48
+    if flags(h)? != mask && !(rejected && mask <= 7) { fail .Handshake }
     h
 }
 
@@ -295,6 +299,9 @@ pub fn Packet.encode(p: Packet) -> Vec<u8> fails { Error } {
         },
         .PeerError(n) => { first = 0x8008_0000; info = n }
     }
+    // No CIF (§§3.2.3, 3.2.7, 3.2.8). Live peers still require a word
+    // after the header, even for ACKACK, KEEPALIVE and SHUTDOWN.
+    if first > SEQ_MASK && out.len() == 16 { out.push_u32_be(0) }
     if out.len() > MAX_PAYLOAD + 16 { fail .Limit }
     out.put_u32_be(0, first); out.put_u32_be(4, info)
     out
@@ -335,4 +342,15 @@ test "wire headers, extents and opaque key material" {
     assert (try decode(nak[..24])).is_err()
     nak.put_u32_be(24, 0x4000_0000)
     assert (try decode(nak)) is .Err(.Limit)
+}
+
+test "empty controls accept both header-only and zero-padded wire forms" {
+    let controls: Vec<Body> = [.Keepalive, .Shutdown, .AckAck(7)]
+    for body in move controls {
+        let wire = Packet { timestamp: 42, destination: 2, body }.encode()?
+        assert wire.len() == 20 && word(wire, 16) == 0
+        assert decode(wire[..16])?.encode()? == wire
+        wire[19] = 1
+        assert (try decode(wire)) is .Err(.Malformed)
+    }
 }

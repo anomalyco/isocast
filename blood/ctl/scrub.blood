@@ -128,7 +128,9 @@ priv fn is_secret_json_key(k: str, allow_bare_key: bool) -> bool {
         || eq_ci(k, "secret") || eq_ci(k, "token") || eq_ci(k, "authorization")
         || eq_ci(k, "cookie") || eq_ci(k, "credential") || eq_ci(k, "sdp")
         || eq_ci(k, "apikey") || eq_ci(k, "api_key") || eq_ci(k, "accesstoken")
-        || eq_ci(k, "refreshtoken") || eq_ci(k, "clientsecret") || eq_ci(k, "private_key")
+        || eq_ci(k, "privatekey") || eq_ci(k, "authtoken") || eq_ci(k, "sessiontoken")
+        || eq_ci(k, "bearertoken") || eq_ci(k, "oauthtoken") || eq_ci(k, "refreshtoken")
+        || eq_ci(k, "clientsecret") || eq_ci(k, "private_key")
     {
         return true
     }
@@ -137,6 +139,75 @@ priv fn is_secret_json_key(k: str, allow_bare_key: bool) -> bool {
         || ends_ci(k, "_passphrase") || ends_ci(k, "_secret") || ends_ci(k, "_credential")
         || ends_ci(k, "-token") || ends_ci(k, "-password") || ends_ci(k, "-secret")
         || ends_ci(k, "-key") && !eq_ci(k, "hot-key")
+}
+
+/// Check argv before choosing a local RPC or delegating to the full client.
+/// An unknown method can take nested credentials too. Inspect decoded keys,
+/// including escaped spellings, and never read a JSON document with echo on.
+priv fn check_rpc_input(args: [str], tty: bool) -> Result<(), str> needs { std.sys.Random } {
+    if args.is_empty() { return .Ok(()) }
+    let call = args[0] == "call"
+    if call && args.len() >= 2 && args[1] == "stream_key_set" && (args.len() != 3 || args[2] != "-") {
+        return .Err("call stream_key_set: pipe the JSON object on stdin with -")
+    }
+    // These commands also accept credential-bearing documents on stdin.
+    // Leave output paths and the named commands' no-echo prompts alone.
+    let (path, _) = leaf(args)
+    let document = match path {
+        "apply" | "plan" | "doctor" | "tune" | "capacity" | "start" | "setup check"
+        | "engines add" | "profile import" | "collection import" => true,
+        "record" => args.len() > 1 && (!is_record_verb(args[1]) || args[1] == "start"),
+        _ => false,
+    }
+    for i in 1..args.len() {
+        let raw = args[i]
+        let value = if raw.starts_with("--") && (try std.text.split_once(raw, "=")) is .Ok(pair) {
+            pair.after.trim()
+        } else { raw.trim() }
+        let previous = args[i - 1]
+        let input_flag = previous == "--patch" || previous == "--file"
+            || raw == "--patch=-" || raw == "--file=-"
+        if tty && value == "-" && (call || input_flag || (document && raw == "-")) {
+            return .Err("pipe input on stdin; refusing to read credentials from a terminal")
+        }
+        if !value.starts_with("{") && !value.starts_with("[") { continue }
+        let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+        let doc = std.json.Doc.parse_with(value, opts) catch {
+            b => {
+                if call { return .Err("invalid JSON argument at byte ${b.offset()}") }
+                continue
+            },
+        }
+        let s = scrubber_new()
+        let result = check_and_learn_json(mut s, doc.root(), true, 0)
+        scrubber_clear(mut s)
+        match result {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(true) => return .Err("credentials cannot be passed in arguments; pipe JSON to call <method> -"),
+            .Ok(false) => {},
+        }
+    }
+    .Ok(())
+}
+
+test "refuse credential JSON before local or delegated calls" {
+    provide { std.sys.Random.Live } {
+        for k in ["password", "key", "stream_key", "passphrase", "token", "secret", "AuthToken", "api_key"] {
+            assert check_rpc_input(["call", "other", "{\"nested\":[{\"$k\":\"x\"}]}"], false).is_err()
+        }
+        assert check_rpc_input(["call", "websocket_enable", "{\"pa\\u0073sword\":\"x\"}"], false).is_err()
+        assert check_rpc_input(["call", "websocket_enable", "{\"port\":4455}"], true).is_ok()
+        assert check_rpc_input(["websocket", "enable", "--password"], true).is_ok()
+        assert check_rpc_input(["setup", "init", "--output", "-"], true).is_ok()
+        assert check_rpc_input(["record", "start", "-"], true).is_err()
+        assert check_rpc_input(["doctor", "-"], true).is_err()
+        assert check_rpc_input(["cue", "set", "--file=-"], true).is_err()
+        assert check_rpc_input(["apply", "--patch={\"token\":\"x\"}"], false).is_err()
+        for m in ["websocket_enable", "stream_key_set", "other"] {
+            assert check_rpc_input(["call", m.clone(), "-"], true).is_err()
+            assert check_rpc_input(["call", m.clone(), "-"], false).is_ok()
+        }
+    }
 }
 
 /// Reject duplicate object keys (using `std.SecureMap`) and learn any string
@@ -159,6 +230,7 @@ priv fn check_and_learn_json(
                 return .Err("duplicate JSON key \"$ks\"")
             }
             keys.insert(ks.clone(), 1)
+            if ks == "no_password" && f.value.as_bool().is_some() { continue }
             if is_secret_json_key(ks, in_stream) {
                 sens = true
                 if f.value.as_str() is .Some(sv) {

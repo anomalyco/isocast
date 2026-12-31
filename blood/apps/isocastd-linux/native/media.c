@@ -1,0 +1,602 @@
+#define _GNU_SOURCE
+#include "../../../pkg/frame/dmabuf/include/blood_dmabuf.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+// Local file clip decoder via sibling isocast-media helper speaking media-v3.
+// Media thread owns every clip; no plugin code runs in the daemon process.
+enum {
+    MEDIA_MAX_CLIPS = 8,
+    MEDIA_MAX_SIDE = 8192,
+    MEDIA_MAX_TEXT = 65536,
+    MEDIA_MAX_AUDIO = 16 * 1024 * 1024,
+    MEDIA_CACHE_SAMPLES = 16384,
+    MEDIA_INIT_MS = 60000,
+    MEDIA_OPEN_MS = 7500,
+    MEDIA_SAMPLE_MS = 10000,
+};
+
+typedef struct {
+    pid_t pid;
+    int fd;
+    bool ended;
+    bool poisoned;
+    int64_t last;
+} Helper;
+
+typedef struct {
+    bool inited;
+    bool open;
+    char path[PATH_MAX];
+    size_t path_len;
+    double speed;
+    bool loop;
+    bool has_video;
+    bool has_audio;
+    int64_t length_samples; // at 48000 Hz
+    Helper video;
+    Helper audio;
+    // Buffered lookahead video frame (pts in 48 kHz samples)
+    bool has_vnext;
+    int64_t vnext_pos;
+    uint32_t vnext_w;
+    uint32_t vnext_h;
+    uint8_t *vnext_buf;
+    size_t vnext_cap;
+    // Current published video frame
+    bool has_vcur;
+    uint32_t vcur_w;
+    uint32_t vcur_h;
+    int memfd;
+    uint8_t *map;
+    size_t map_size;
+    uint64_t bound_token;
+    // Audio lookahead + mono 48 kHz cache window
+    float cache[MEDIA_CACHE_SAMPLES];
+    int64_t cache_from;
+    int64_t cache_end;
+    float *anext_buf;
+    size_t anext_len; // mono samples
+    size_t anext_cap;
+    int64_t anext_from;
+    bool has_anext;
+} Clip;
+
+static _Thread_local Clip clips[MEDIA_MAX_CLIPS];
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint32_t get_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_u64_le(const uint8_t *p) {
+    return (uint64_t)get_u32_le(p) | ((uint64_t)get_u32_le(p + 4) << 32);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static bool find_helper_exe(char *out, size_t cap) {
+    const char *env = getenv("ISOCAST_MEDIA_BIN");
+    if (!env || !env[0]) env = getenv("ISOCAST_MEDIA_HELPER");
+    if (env && env[0]) {
+        if (strlen(env) >= cap || access(env, X_OK) != 0) return false;
+        strcpy(out, env);
+        return true;
+    }
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0 || (size_t)n >= sizeof self - 1) return false;
+    self[n] = '\0';
+    char *slash = strrchr(self, '/');
+    if (!slash) return false;
+    *slash = '\0';
+    int wrote = snprintf(out, cap, "%s/isocast-media", self);
+    return wrote > 0 && (size_t)wrote < cap && access(out, X_OK) == 0;
+}
+
+static void helper_stop(Helper *h) {
+    if (h->fd >= 0) {
+        shutdown(h->fd, SHUT_RDWR);
+        close(h->fd);
+        h->fd = -1;
+    }
+    if (h->pid > 0) {
+        kill(h->pid, SIGKILL);
+        int status = 0;
+        while (waitpid(h->pid, &status, 0) < 0 && errno == EINTR) {}
+        h->pid = 0;
+    }
+    h->ended = false;
+    h->poisoned = false;
+    h->last = -1;
+}
+
+static bool io_all(Helper *h, bool writing, uint8_t *buf, size_t len, uint64_t deadline) {
+    if (h->poisoned || h->fd < 0) return false;
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t now = now_ms();
+        if (now >= deadline) { h->poisoned = true; return false; }
+        int wait_ms = (int)(deadline - now > 500u ? 500u : deadline - now);
+        struct pollfd p = { .fd = h->fd, .events = writing ? POLLOUT : POLLIN, .revents = 0 };
+        int pr = poll(&p, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            h->poisoned = true;
+            return false;
+        }
+        if (pr == 0) continue;
+        ssize_t n = writing
+            ? send(h->fd, buf + pos, len - pos, MSG_NOSIGNAL | MSG_DONTWAIT)
+            : recv(h->fd, buf + pos, len - pos, MSG_DONTWAIT);
+        if (n > 0) { pos += (size_t)n; continue; }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        h->poisoned = true;
+        return false;
+    }
+    return true;
+}
+
+static bool send_record(Helper *h, const char tag[4], const uint8_t *body, size_t len, uint64_t deadline) {
+    if (len > UINT32_MAX) return false;
+    uint8_t hdr[8];
+    memcpy(hdr, tag, 4);
+    put_u32_le(hdr + 4, (uint32_t)len);
+    if (!io_all(h, true, hdr, 8, deadline)) return false;
+    if (len > 0 && !io_all(h, true, (uint8_t *)body, len, deadline)) return false;
+    return true;
+}
+
+static bool skip_bytes(Helper *h, size_t len, uint64_t deadline) {
+    uint8_t tmp[1024];
+    while (len > 0) {
+        size_t chunk = len > sizeof tmp ? sizeof tmp : len;
+        if (!io_all(h, false, tmp, chunk, deadline)) return false;
+        len -= chunk;
+    }
+    return true;
+}
+
+static bool read_tag_len(Helper *h, char tag[4], uint32_t *len, uint64_t deadline) {
+    uint8_t hdr[8];
+    if (!io_all(h, false, hdr, 8, deadline)) return false;
+    memcpy(tag, hdr, 4);
+    *len = get_u32_le(hdr + 4);
+    if (memcmp(tag, "FAIL", 4) == 0) {
+        if (*len > 0 && *len <= MEDIA_MAX_TEXT) (void)skip_bytes(h, *len, deadline);
+        h->poisoned = true;
+        return false;
+    }
+    return true;
+}
+
+static bool helper_start(Helper *h, const char *op, const char *path, size_t path_len) {
+    helper_stop(h);
+    char exe[PATH_MAX];
+    if (!find_helper_exe(exe, sizeof exe) || path_len == 0 || path_len > 4096) return false;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
+    char pid_str[32];
+    snprintf(pid_str, sizeof pid_str, "%ld", (long)getpid());
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return false;
+    }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        if (dup2(sv[1], STDIN_FILENO) < 0 || dup2(sv[1], STDOUT_FILENO) < 0) _exit(127);
+        close(sv[0]);
+        close(sv[1]);
+        char *argv[] = { exe, "media-v3", (char *)op, pid_str, NULL };
+        execv(exe, argv);
+        _exit(127);
+    }
+    close(sv[1]);
+    h->pid = pid;
+    h->fd = sv[0];
+    h->ended = false;
+    h->poisoned = false;
+    h->last = -1;
+
+    char tag[4];
+    uint32_t len = 0;
+    uint64_t init_deadline = now_ms() + MEDIA_INIT_MS;
+    if (!read_tag_len(h, tag, &len, init_deadline) || memcmp(tag, "INIT", 4) != 0 || len != 0) {
+        helper_stop(h);
+        return false;
+    }
+    uint64_t open_deadline = now_ms() + MEDIA_OPEN_MS;
+    if (!send_record(h, "PATH", (const uint8_t *)path, path_len, open_deadline)) {
+        helper_stop(h);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_u64_dec(const char **ps, uint64_t *out) {
+    const char *s = *ps;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s < '0' || *s > '9') return false;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (v > (UINT64_MAX - 9u) / 10u) return false;
+        v = v * 10u + (uint64_t)(*s - '0');
+        ++s;
+    }
+    *ps = s;
+    *out = v;
+    return true;
+}
+
+// Parse JSON tuple: [null | [w, h], true|false, duration_ns]
+static bool parse_info_json(const char *s, bool *has_video, bool *has_audio, uint64_t *dur_ns) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (*s != '[') return false;
+    ++s;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (strncmp(s, "null", 4) == 0) {
+        *has_video = false;
+        s += 4;
+    } else if (*s == '[') {
+        ++s;
+        uint64_t w = 0, h = 0;
+        if (!parse_u64_dec(&s, &w) || w == 0 || w > MEDIA_MAX_SIDE) return false;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s != ',') return false;
+        ++s;
+        if (!parse_u64_dec(&s, &h) || h == 0 || h > MEDIA_MAX_SIDE) return false;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s != ']') return false;
+        ++s;
+        *has_video = true;
+    } else {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s != ',') return false;
+    ++s;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (strncmp(s, "true", 4) == 0) { *has_audio = true; s += 4; }
+    else if (strncmp(s, "false", 5) == 0) { *has_audio = false; s += 5; }
+    else return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s != ',') return false;
+    ++s;
+    uint64_t ns = 0;
+    if (!parse_u64_dec(&s, &ns) || ns == 0) return false;
+    *dur_ns = ns;
+    return true;
+}
+
+static bool video_step(Clip *c) {
+    if (c->video.ended) { c->has_vnext = false; return true; }
+    uint64_t deadline = now_ms() + MEDIA_SAMPLE_MS;
+    if (!send_record(&c->video, "NEXT", NULL, 0, deadline)) return false;
+    char tag[4];
+    uint32_t len = 0;
+    if (!read_tag_len(&c->video, tag, &len, deadline)) return false;
+    if (memcmp(tag, "END!", 4) == 0 && len == 0) {
+        c->video.ended = true;
+        c->has_vnext = false;
+        return true;
+    }
+    if (memcmp(tag, "VBGR", 4) != 0 || len < 20) {
+        c->video.poisoned = true;
+        return false;
+    }
+    uint8_t meta[16];
+    if (!io_all(&c->video, false, meta, 16, deadline)) return false;
+    uint64_t ns = get_u64_le(meta);
+    uint32_t w = get_u32_le(meta + 8);
+    uint32_t h = get_u32_le(meta + 12);
+    size_t payload = (size_t)len - 16u;
+    if (w == 0 || w > MEDIA_MAX_SIDE || h == 0 || h > MEDIA_MAX_SIDE ||
+        payload != (size_t)w * (size_t)h * 4u) {
+        c->video.poisoned = true;
+        return false;
+    }
+    if (payload > c->vnext_cap) {
+        uint8_t *nb = realloc(c->vnext_buf, payload);
+        if (!nb) return false;
+        c->vnext_buf = nb;
+        c->vnext_cap = payload;
+    }
+    if (!io_all(&c->video, false, c->vnext_buf, payload, deadline)) return false;
+    c->vnext_pos = (int64_t)(((__uint128_t)ns * 48000u + 500000000u) / 1000000000u);
+    c->vnext_w = w;
+    c->vnext_h = h;
+    c->has_vnext = true;
+    return true;
+}
+
+static bool video_restart(Clip *c) {
+    if (!helper_start(&c->video, "video", c->path, c->path_len)) return false;
+    char tag[4];
+    uint32_t len = 0;
+    if (!read_tag_len(&c->video, tag, &len, now_ms() + MEDIA_OPEN_MS) ||
+        memcmp(tag, "REDY", 4) != 0 || len != 0) {
+        helper_stop(&c->video);
+        return false;
+    }
+    c->has_vnext = false;
+    c->video.last = -1;
+    return video_step(c);
+}
+
+static bool audio_step(Clip *c) {
+    if (c->audio.ended) { c->has_anext = false; return true; }
+    uint64_t deadline = now_ms() + MEDIA_SAMPLE_MS;
+    if (!send_record(&c->audio, "NEXT", NULL, 0, deadline)) return false;
+    char tag[4];
+    uint32_t len = 0;
+    if (!read_tag_len(&c->audio, tag, &len, deadline)) return false;
+    if (memcmp(tag, "END!", 4) == 0 && len == 0) {
+        c->audio.ended = true;
+        c->has_anext = false;
+        return true;
+    }
+    if (memcmp(tag, "AF32", 4) != 0 || len < 16 || len - 8u > MEDIA_MAX_AUDIO || (len & 7u) != 0) {
+        c->audio.poisoned = true;
+        return false;
+    }
+    uint8_t pts_bytes[8];
+    if (!io_all(&c->audio, false, pts_bytes, 8, deadline)) return false;
+    uint64_t ns = get_u64_le(pts_bytes);
+    size_t payload = (size_t)len - 8u;
+    size_t frames = payload / 8u; // stereo f32 pairs -> mono samples
+    uint8_t *raw = malloc(payload);
+    if (!raw) return false;
+    if (!io_all(&c->audio, false, raw, payload, deadline)) {
+        free(raw);
+        return false;
+    }
+    if (frames > c->anext_cap) {
+        float *nb = realloc(c->anext_buf, frames * sizeof(float));
+        if (!nb) { free(raw); return false; }
+        c->anext_buf = nb;
+        c->anext_cap = frames;
+    }
+    for (size_t i = 0; i < frames; ++i) {
+        float l, r;
+        memcpy(&l, raw + i * 8u, 4);
+        memcpy(&r, raw + i * 8u + 4u, 4);
+        c->anext_buf[i] = 0.5f * (l + r);
+    }
+    free(raw);
+    c->anext_from = (int64_t)(((__uint128_t)ns * 48000u + 500000000u) / 1000000000u);
+    c->anext_len = frames;
+    c->has_anext = true;
+    return true;
+}
+
+static bool audio_restart(Clip *c) {
+    if (!helper_start(&c->audio, "audio", c->path, c->path_len)) return false;
+    char tag[4];
+    uint32_t len = 0;
+    if (!read_tag_len(&c->audio, tag, &len, now_ms() + MEDIA_OPEN_MS) ||
+        memcmp(tag, "REDY", 4) != 0 || len != 0) {
+        helper_stop(&c->audio);
+        return false;
+    }
+    c->has_anext = false;
+    c->cache_from = 0;
+    c->cache_end = 0;
+    c->audio.last = -1;
+    return audio_step(c);
+}
+
+static void drop_memfd(Clip *c) {
+    if (c->bound_token) {
+        (void)blood_dmabuf_unbind(c->bound_token);
+        c->bound_token = 0;
+    }
+    if (c->map) {
+        munmap(c->map, c->map_size);
+        c->map = NULL;
+        c->map_size = 0;
+    }
+    if (c->memfd >= 0) {
+        close(c->memfd);
+        c->memfd = -1;
+    }
+}
+
+static bool ensure_memfd(Clip *c, uint32_t w, uint32_t h) {
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    if (c->memfd >= 0 && c->map && c->map_size == bytes) return true;
+    drop_memfd(c);
+    int fd = memfd_create("isocast-clip", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return false;
+    int rc;
+    do { rc = ftruncate(fd, (off_t)bytes); } while (rc < 0 && errno == EINTR);
+    if (rc < 0 || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+        close(fd);
+        return false;
+    }
+    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    c->memfd = fd;
+    c->map = m;
+    c->map_size = bytes;
+    return true;
+}
+
+static void clip_clear(Clip *c) {
+    if (!c->inited) return;
+    helper_stop(&c->video);
+    helper_stop(&c->audio);
+    drop_memfd(c);
+    free(c->vnext_buf);
+    free(c->anext_buf);
+    memset(c, 0, sizeof *c);
+    c->video.fd = -1;
+    c->audio.fd = -1;
+    c->memfd = -1;
+    c->inited = true;
+}
+
+void iso_clips_close(void) {
+    for (unsigned i = 0; i < MEDIA_MAX_CLIPS; ++i) {
+        if (clips[i].inited && (clips[i].open || clips[i].video.pid > 0 || clips[i].audio.pid > 0 || clips[i].memfd >= 0)) {
+            clip_clear(&clips[i]);
+        }
+    }
+    (void)blood_dmabuf_free_bank(19000);
+}
+
+bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool loop, bool audio) {
+    if (i >= MEDIA_MAX_CLIPS || clips[i].open || !path || !n || n >= PATH_MAX ||
+        memchr(path, 0, n) || path[0] != '/' || !(speed > 0.0 && speed <= 8.0)) {
+        return false;
+    }
+    Clip *c = &clips[i];
+    memset(c, 0, sizeof *c);
+    c->inited = true;
+    c->video.fd = -1;
+    c->audio.fd = -1;
+    c->memfd = -1;
+    memcpy(c->path, path, n);
+    c->path[n] = '\0';
+    c->path_len = n;
+    c->speed = speed;
+    c->loop = loop;
+
+    // Query info via short-lived helper.
+    Helper info = { .pid = 0, .fd = -1, .last = -1 };
+    if (!helper_start(&info, "info", c->path, c->path_len)) return false;
+    char tag[4];
+    uint32_t len = 0;
+    uint64_t deadline = now_ms() + MEDIA_OPEN_MS;
+    if (!read_tag_len(&info, tag, &len, deadline) || memcmp(tag, "INFO", 4) != 0 ||
+        len == 0 || len > MEDIA_MAX_TEXT) {
+        helper_stop(&info);
+        return false;
+    }
+    char *json = malloc((size_t)len + 1u);
+    if (!json) { helper_stop(&info); return false; }
+    bool got = io_all(&info, false, (uint8_t *)json, len, deadline);
+    helper_stop(&info);
+    if (!got) { free(json); return false; }
+    json[len] = '\0';
+    bool has_v = false, has_a = false;
+    uint64_t dur_ns = 0;
+    bool parsed = parse_info_json(json, &has_v, &has_a, &dur_ns);
+    free(json);
+    if (!parsed) return false;
+
+    c->length_samples = (int64_t)(((__uint128_t)dur_ns * 48000u + 500000000u) / 1000000000u);
+    if (c->length_samples <= 0) return false;
+    c->has_video = has_v;
+    c->has_audio = audio;
+
+    if (has_v) {
+        if (!video_restart(c)) { clip_clear(c); return false; }
+    } else if (!audio) {
+        clip_clear(c);
+        return false;
+    }
+    if (audio) {
+        if (!has_a || !audio_restart(c)) { clip_clear(c); return false; }
+    }
+    c->open = true;
+    return true;
+}
+
+bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
+    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_video || !fps || !w || !h) return false;
+    Clip *c = &clips[i];
+    int64_t due = (int64_t)(((double)slot + 0.5) * 48000.0 * c->speed / (double)fps);
+    if (c->loop) due %= c->length_samples;
+    if (due < c->video.last && !video_restart(c)) return false;
+    c->video.last = due;
+
+    while (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
+        if (!ensure_memfd(c, c->vnext_w, c->vnext_h)) return false;
+        memcpy(c->map, c->vnext_buf, (size_t)c->vnext_w * (size_t)c->vnext_h * 4u);
+        c->vcur_w = c->vnext_w;
+        c->vcur_h = c->vnext_h;
+        c->has_vcur = true;
+        if (!video_step(c)) return false;
+    }
+    if (!c->has_vcur || c->memfd < 0) return false;
+    if (c->bound_token) {
+        (void)blood_dmabuf_unbind(c->bound_token);
+        c->bound_token = 0;
+    }
+    BloodDmaImport im;
+    memset(&im, 0, sizeof im);
+    im.width = c->vcur_w;
+    im.height = c->vcur_h;
+    im.fourcc = BLOOD_DRM_AR24;
+    im.count = 1;
+    im.sync_fd = -1;
+    im.planes[0].fd = c->memfd;
+    im.planes[0].offset = 0;
+    im.planes[0].stride = c->vcur_w * 4u;
+    if (blood_dmabuf_import_dmabuf(token, &im) != 0) return false;
+    c->bound_token = token;
+    *w = c->vcur_w;
+    *h = c->vcur_h;
+    return true;
+}
+
+bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
+    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_audio || !dst) return false;
+    Clip *c = &clips[i];
+    for (size_t j = 0; j < n; ++j) {
+        int64_t pos = (int64_t)(((double)(start + j)) * c->speed);
+        if (c->loop) pos %= c->length_samples;
+        if (pos < c->cache_from || pos >= c->cache_end) {
+            if (pos < c->audio.last && !audio_restart(c)) return false;
+            c->audio.last = pos;
+            while (c->has_anext) {
+                int64_t base = c->anext_from;
+                int64_t end = base + (int64_t)c->anext_len;
+                if (pos >= end) {
+                    if (!audio_step(c)) return false;
+                    continue;
+                }
+                if (pos < base) break;
+                int64_t from = pos - 2048 > base ? pos - 2048 : base;
+                int64_t count = end - from;
+                if (count > MEDIA_CACHE_SAMPLES) count = MEDIA_CACHE_SAMPLES;
+                memcpy(c->cache, c->anext_buf + (size_t)(from - base), (size_t)count * sizeof(float));
+                c->cache_from = from;
+                c->cache_end = from + count;
+                break;
+            }
+            if (c->audio.poisoned) return false;
+        }
+        dst[j] = (pos >= c->cache_from && pos < c->cache_end) ? c->cache[pos - c->cache_from] : 0.0f;
+    }
+    return true;
+}
