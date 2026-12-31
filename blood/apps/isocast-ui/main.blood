@@ -23,7 +23,7 @@ pub struct App {
     pub asks: Vec<Wish> = []
 }
 
-pub enum Wish { Choose { to: str, folder: bool }, Reveal(str) }
+pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
 
 priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
 
@@ -39,14 +39,17 @@ one when none is. With --demo it shows a sample show you can click through.
 
 Environment (an empty value counts as unset):
   ISOCAST_SOCKET   Path of the engine's control socket. Defaults to
-                   ~/Library/Application Support/Isocast/isocastd.sock.
+                   isocastd.sock in ~/Library/Application Support/Isocast on macOS,
+                   $$XDG_RUNTIME_DIR/isocast on Linux and %LOCALAPPDATA%\\Isocast
+                   on Windows.
   ISOCAST_DAEMON   The engine to start. Defaults to the one inside the app, else
                    an isocastd-blood or isocastd beside this program.
   ISOCAST_FONTS    Folder holding the Mona Sans, Hubot Sans and Martian Mono .ttf files.
                    Defaults to fonts in the app's resources.
   ISOCAST_LAYOUTS  File that keeps your layouts, the open one and the theme. A live
-                   window defaults to ~/Library/Application Support/Isocast/layouts.txt;
-                   the sample show only keeps them when this is set.
+                   window defaults to layouts.txt in ~/Library/Application Support/Isocast,
+                   ~/.local/share/isocast or %LOCALAPPDATA%\\Isocast; the sample
+                   show only keeps them when this is set.
   ISOCAST_METERS   Meter block to read when the engine's status names none
                    (a shared-memory name such as /isocast-meters).
 "
@@ -86,6 +89,11 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if m.tree().shows(.Cues) && due > 0 { sh.every("countdown", std.time.millis(1000), Msg.Clock) }
     if due > 0 && a.cue_at != due { sh.every("cues", std.time.millis(1000), Msg.Clock) }
     if m.sheet is .Connect && m.remote.pair.is_some() { sh.every("pair", std.time.millis(1000), Msg.Clock) }
+    // The engine doesn't say when the browser has finished signing in.
+    if a.fd >= 0 && m.accounts_wait() { sh.every("accounts", std.time.millis(1000), Msg.Set(.Accounts)) }
+    // An answer about Cover that never comes is said, and then asked after until there is one.
+    if m.cover_waits() { sh.every("cover", std.time.millis(500), Msg.Clock) }
+    else if m.cover is .Unknown && a.fd >= 0 && !busy { sh.every("cover-ask", std.time.millis(1000), Msg.Poll) }
 }
 
 priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
@@ -137,7 +145,8 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
             // Both wait for the person, so they're left for the loop to do between frames.
             .Choose { to, folder } => a.asks.push(Wish.Choose { to, folder })
             .Reveal(path) => a.asks.push(Wish.Reveal(path))
-            .Updates => UiDesktop.updates()
+            .Browse(url) => a.asks.push(Wish.Browse(url))
+            .Updates(ask) => read_updates(mut a.model, UiDesktop.updates(ask))
             .Quit => quit = true
         }
     }
@@ -180,17 +189,16 @@ pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.rename(fresh, path)?
 }
 
-/// A file of Isocast's: where `set` says, else in your Library, where the app and the
-/// command line share them. Empty when neither says. An empty setting is no setting.
-pub fn file_path(set: Option<str>, home: Option<str>, name: str) -> str {
+/// A file of Isocast's: where `set` says, else in `folder`, where the app and the command
+/// line share them. Empty when neither says. An empty setting is no setting.
+pub fn file_path(set: Option<str>, folder: str, name: str) -> str {
     let chosen = set ?? ""
-    let h = home ?? ""
-    if !chosen.is_empty() { chosen.clone() } else if h.is_empty() { "" } else { "$h/Library/Application Support/Isocast/$name" }
+    if !chosen.is_empty() { chosen.clone() } else if folder.is_empty() { "" } else { "$folder${if folder.contains("\\") { "\\" } else { "/" }}$name" }
 }
 
-/// The layout file. The sample show and snapshots never go near the one in your Library.
-pub fn layouts_path(live: bool) -> str needs { std.sys.Env } {
-    file_path(std.sys.Env.var("ISOCAST_LAYOUTS"), if live { std.sys.Env.var("HOME") } else { .None }, "layouts.txt")
+/// The layout file. The sample show and snapshots never go near your own.
+pub fn layouts_path(live: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    file_path(std.sys.Env.var("ISOCAST_LAYOUTS"), if live { my_folder() } else { "" }, "layouts.txt")
 }
 
 /// Where the typefaces are: the folder `set` names, the app's own, or the one beside the
@@ -254,6 +262,8 @@ pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, UiDesktop,
                 }
             }
             .Reveal(path) => { if (try ui.desktop.reveal_file(path)) is .Err(e) { a.model.note = "Can't show $path: $e" } }
+            // The address is good for one sign-in, so it isn't repeated anywhere.
+            .Browse(url) => { if (try ui.desktop.open_url(url)).is_err() { account_failed(mut a.model, "Can't open the browser"); let _ = send_all(mut a, mut link, update(mut a.model, .Set(.Accounts))) } }
         }
     }
 }
@@ -327,7 +337,7 @@ priv fn bind_keys(m: Model, mut w: ui.Window, mut held: Vec<Global>) needs { ui.
 
 priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host } {
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
-    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: file_path(std.sys.Env.var("ISOCAST_SOCKET"), std.sys.Env.var("HOME"), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: file_path(std.sys.Env.var("ISOCAST_SOCKET"), socket_folder(here(), my_folder(), std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
     if demo_only { prime(mut a.model) }
     a.layouts = layouts_path(!demo_only)
     if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
@@ -360,9 +370,16 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         if attached {
             let now = menu_words(a.model)
-            if now != words { UiDesktop.menus(now); words = now; a.model.set.updates = UiDesktop.can_update() }
+            if now != words { UiDesktop.menus(now); words = now; read_updates(mut a.model, UiDesktop.updates(UPDATES_ASK)) }
             UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
             let _ = r.with_window(ui.app.MAIN) { mut w => bind_keys(a.model, mut w, mut held) }
+        }
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if r.take_slot(ix) is .Some(lw) {
+                let moved = follow(mut a.model, { id => lw.session.scene.scroll_of(id) })
+                r.restore_slot(ix, move lw)
+                if moved { r.invalidate(ui.app.MAIN) }
+            }
         }
         if !a.model.native { continue }
         bind_meters(mut a.model, meters_env, mut bound)
@@ -468,7 +485,7 @@ pub fn scenarios() -> Vec<(str, Model)> {
     let cold = Model { mode: .Live, socket: "s", engine: .Starting, templates: isocast.templates.list(), now_ms: 1000 }
     out.push(("starting", cold.clone()))
     cold.engine = .Down
-    cold.engine_why = "It isn't answering. Its log is ~/Library/Logs/Isocast"
+    cold.engine_why = "It isn't answering. Its log is ${log_folder(here())}"
     out.push(("offline", cold.clone()))
     // One that went away mid-show leaves the show as it was.
     let lost = after([.Desk(.Daylight), .Desk(.Open(1)), .Record])
@@ -502,6 +519,52 @@ pub fn scenarios() -> Vec<(str, Model)> {
         out.push((name.clone(), move m))
         out.push(("$name-daylight", move day))
     }
+    for (name, m) in move answer_screens() { out.push((name.clone(), move m)) }
+    out
+}
+
+/// What waits for the engine's word: Cover, a pairing code being called off, signing in; and what
+/// Settings has further down or looks for.
+priv fn answer_screens() -> Vec<(str, Model)> {
+    let out: Vec<(str, Model)> = []
+    let live = after([.Record, .GoLive])
+    live.mode = .Live
+    live.connected = true
+    live.now_ms = 65000
+    live.desk.note_ms = 0
+    let _ = update(mut live, .Cover)
+    out.push(("cover-pending", live.clone()))
+    live.cover = .Unknown
+    live.desk.daylight = true
+    out.push(("cover-unknown", move live))
+    let pair = after([.Connect, .ConnectTab(.Remote), .Remote(.Pair)])
+    pair.mode = .Live
+    pair.connected = true
+    pair.now_ms = 24000
+    let _ = update(mut pair, .Remote(.CancelPair))
+    out.push(("pair-cancelling", pair.clone()))
+    lose_pair(mut pair)
+    out.push(("pair-stuck", move pair))
+    out.push(("settings-search", after([.Settings, .Form(.Typed { to: "find:", text: "bitrate" })])))
+    out.push(("settings-search-none", after([.Settings, .Form(.Typed { to: "find:", text: "teleport" })])))
+    let sign = after([.Settings, .Set(.Page(.Stream)), .Form(.Typed { to: "account:0/title", text: "Weekly Show #113" })])
+    sign.mode = .Live
+    sign.connected = true
+    allow_accounts(mut sign)
+    sign.accounts[1] = Account { provider: .YouTube, state: "waiting" }
+    sign.accounts[2] = Account { provider: .Kick, configured: false }
+    out.push(("settings-sign-in", sign.clone()))
+    sign.desk.daylight = true
+    sign.accounts[1] = Account { provider: .YouTube, failed: "Nobody finished signing in. Try again" }
+    out.push(("settings-sign-in-daylight", sign.clone()))
+    sign.sheet = .Connect
+    sign.connect_tab = .Accounts
+    out.push(("accounts-failed", move sign))
+    out.push(("settings-own-files", after([.Settings, .Form(.Typed { to: "find:", text: "own files" })])))
+    let dest = after([.Settings, .Set(.Page(.Stream)), .Form(.Typed { to: "find:", text: "destinations" })])
+    let _ = update(mut dest, .Set(.Dest("youtube")))
+    out.push(("settings-destination", move dest))
+    out.push(("inspector-filter", after([.Ed(.Open("mic")), .Ed(.Plugin("mic/1"))])))
     out
 }
 
@@ -692,10 +755,10 @@ test "layouts are written whole, for their owner only, and open again as they we
 
 test "an empty setting counts as none, and paths then come from the Library or the app" {
     for set in [Option<str>.None, .Some("")] {
-        assert file_path(set, .Some("/Users/x"), "isocastd.sock") == "/Users/x/Library/Application Support/Isocast/isocastd.sock"
-        assert file_path(set, .None, "layouts.txt").is_empty() && file_path(set, .Some(""), "layouts.txt").is_empty()
+        assert file_path(set, support_folder(.MacOs, "/Users/x", ""), "isocastd.sock") == "/Users/x/Library/Application Support/Isocast/isocastd.sock"
+        assert file_path(set, "", "layouts.txt").is_empty() && file_path(set, "C:\\L\\Isocast", "layouts.txt") == "C:\\L\\Isocast\\layouts.txt"
     }
-    assert file_path(.Some("/t/s.sock"), .Some("/Users/x"), "isocastd.sock") == "/t/s.sock"
+    assert file_path(.Some("/t/s.sock"), "/x", "isocastd.sock") == "/t/s.sock"
     provide { std.sys.Host } {
         let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/isocast-ui-fonts-${std.time.wall_ns()}"
         let program = "$dir/Isocast.app/Contents/MacOS"
@@ -710,7 +773,7 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 79
+    assert s.len() == 91
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live

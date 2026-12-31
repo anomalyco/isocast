@@ -236,6 +236,12 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if method == "shutdown_if_idle" { m.replacing = false; m.connected = true; m.engine = .Up; return }
         if method == "start" { m.rec = .Idle; m.rec_ms = 0 }
         if method == "stream_start" { m.stream = .Offline }
+        if method == "cover" && !asked(m, method) { m.cover = .Unknown }
+        // An account says so on its own row, and a pairing window in its own words.
+        if method == "account_status" { return }
+        if method.starts_with("account_") { account_failed(mut m, if (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND { "This engine can't do that yet" } else { isocast.proto.text(err, "message", "").replace("$method: ", "").replace("account: ", "") }); return }
+        if method == "remote_pair_cancel" { cancel_refused(mut m, id, err); return }
+        if method is "remote_enable" | "remote_disable" { ask(mut m, mut out, "remote_status") }
         if method is "history_undo" | "history_restore" { m.redo_ids.clear() }
         let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
         let why = isocast.proto.text(err, "message", "failed")
@@ -246,7 +252,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if m.sheet is .Wizard { return }
         if m.sheet is .Settings { m.set.failed = if method == "obs_discover" { "" } else { said }; return }
         if m.sheet is .Takes | .AddSource | .History { m.ed.failed = said; if m.sheet is .Takes | .AddSource { return } }
-        let failed = failure(method)
+        let failed = if method == "cover" { if m.cover_want { "Can't cover the program" } else { "Can't uncover the program" } } else { failure(method) }
         if !failed.is_empty() {
             // Said until it's seen to: nobody should find out later that it isn't recording.
             m.problem = "$failed: ${why.replace("$method: ", "")}"
@@ -288,6 +294,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             m.chat_api = caps.any { c => c == js("chat_read") }
             if m.chat_api { read_chat(mut m, mut out) }
             if (caps.any { c => c == js("replay_status") }) { ask(mut m, mut out, "replay_status") }
+            if m.sheet is .Settings { let g = m.set.page; page_calls(mut m, mut out, g) }
+            if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
         }
         "chat_read" => chat_page(mut m, mut out, result)
         "projector_list" | "projector_close" => projector_list(mut m, result)
@@ -297,7 +305,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             else { m.projectors.push(result.clone()) }
             sync_projectors(mut m)
         }
-        "replay_status" | "replay_start" | "replay_stop" => m.replay_running = isocast.proto.text(result, "state", "") == "running"
+        "replay_status" | "replay_start" | "replay_stop" => { m.replay_running = isocast.proto.text(result, "state", "") == "running"; learn(mut m, "replay_status", result) }
         "status" => {
             keep_scene(mut m, mut out, result)
             apply_status(mut m, result)
@@ -309,6 +317,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             apply_setup(mut m, result)
             if look_up(m.raw, "hotkeys").is_object() && m.told("hotkeys_get").is_null() { wonder(mut m, mut out, "hotkeys_get", no_params()) }
             rebase_draft(mut m)
+            follow_osc(mut m, mut out)
             offer_wizard(mut m, mut out)
             // A fresh daemon can have no journal until the first edit.
             if m.history_api {
@@ -324,7 +333,21 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if m.undid && versions.len() > 1 { m.redo_ids.push(isocast.proto.text(versions[1], "id", "")) }
             m.undid = false
         }
-        "watch" | "remote_pair_cancel" => {}
+        "watch" => {}
+        "account_status" | "account_login_cancel" | "account_logout" => apply_accounts(mut m, result)
+        "account_login_begin" => begin_account(mut m, mut out, result)
+        "account_sync" => {
+            if m.account_at < m.accounts.len() {
+                m.accounts[m.account_at].state = ""
+                m.note = "${provider_name(m.accounts[m.account_at].provider)} has the new title"
+            }
+            ask_accounts(mut m, mut out)
+        }
+        "cover" => {
+            if isocast.proto.get(result, "cover").is_object() { cover_told(mut m, isocast.proto.flag(isocast.proto.get(result, "cover"), "on", false)) }
+            ask(mut m, mut out, "status")
+        }
+        "remote_pair_cancel" => cancel_done(mut m, id, result)
         "shutdown_if_idle" => {}
         "cue_list" | "cue_set" | "cue_hold" | "cue_cancel" => apply_cues(mut m, result)
         "replay_save" => { m.replays += 1; m.note = "Replay saved" }
@@ -518,7 +541,7 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
         if row.is_object() { has_key(mut m, "main", isocast.proto.flag(row, "key_set", false)) }
         for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
     }
-    if !asked(m, "cover") { m.covered = isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false) }
+    if isocast.proto.get(v, "cover").is_object() { cover_told(mut m, isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false)) }
     if !(m.due.contains("stream_start") || asked(m, "stream_start") || asked(m, "stream_stop")) {
         let was = m.stream
         let row = isocast.proto.get(v, "stream")

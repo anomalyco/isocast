@@ -284,6 +284,8 @@ static void engine_identity(void) {
 - (NSURL *)clearFeedURLFromUserDefaults;
 - (BOOL)startUpdater:(NSError **)error;
 - (BOOL)canCheckForUpdates;
+- (BOOL)automaticallyChecksForUpdates;
+- (void)setAutomaticallyChecksForUpdates:(BOOL)on;
 - (void)checkForUpdates:(id)sender;
 @end
 
@@ -469,11 +471,15 @@ void ish_desktop_look(uint32_t flags, uint32_t layout) {
     g_layout = layout;
 }
 
-// Whether this app can look for a newer one; with `now`, it does.
-uint32_t ish_desktop_updates(uint32_t now) {
+// `ask`: 1 looks for a newer app now, 2 has it look by itself every day, 3 doesn't.
+// The answer: 1 when there's anything to look with, and 2 when it looks by itself.
+uint32_t ish_desktop_updates(uint32_t ask) {
     @autoreleasepool {
-        if (now && g_updates.updater.canCheckForUpdates) [g_updates checkForUpdates:nil];
-        return g_updates ? 1 : 0;
+        id<IshUpdater> updater = g_updates.updater;
+        if (!updater) return 0;
+        if (ask == 1 && updater.canCheckForUpdates) [g_updates checkForUpdates:nil];
+        if (ask > 1) updater.automaticallyChecksForUpdates = ask == 2;
+        return updater.automaticallyChecksForUpdates ? 3 : 1;
     }
 }
 

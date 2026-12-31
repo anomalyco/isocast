@@ -8,6 +8,9 @@ pub const VERSION: str = "0.0.18"
 /// What the engine is recording. Starting and Stopping are asked for and not yet answered.
 @derive(Copy, Eq, Show) pub enum Rec { Idle, Starting, Recording, Paused, Stopping }
 @derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed, Ending }
+/// Whether viewers see the cover. Live, only the engine's answer makes it On or Off: until
+/// then it's been asked for, and Unknown is one the engine never confirmed.
+@derive(Copy, Eq, Show) pub enum CoverState { Off, PendingOn, PendingOff, On, Unknown }
 @derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides, Settings, Wizard, AddSource, History, Takes }
 /// Whether there's an engine to talk to: linked, on its way, or not there.
 @derive(Copy, Eq, Show) pub enum Engine { Up, Starting, Down }
@@ -62,7 +65,12 @@ pub struct Model {
     /// Whether scenes fade into each other, and for how long.
     pub fades: bool = true
     pub fade_len: u64 = 300
+    /// Whether the program is covered, as the engine last confirmed it; the monitors go by this.
     pub covered: bool = false
+    /// What the buttons say about Cover, what was last asked for, and when.
+    pub cover: CoverState = .Off
+    pub cover_want: bool = false
+    pub cover_ms: u64 = 0
     pub markers: u64 = 0
     pub splits: u64 = 0
     pub replay_running: bool = false
@@ -117,6 +125,8 @@ pub struct Model {
     pub cues_held: bool = false
     pub title: str = ""
     pub accounts: Vec<Account> = []
+    /// The account the last call was about.
+    pub account_at: u64 = 0
     pub irl: Irl = Irl {}
     pub connect_tab: ConnectTab = .Accounts
     pub remote: Remote = Remote {}
@@ -181,8 +191,8 @@ pub enum Msg {
 
 /// What the window does for the reducer: call the engine, keep the layouts, start
 /// or find the engine, ask what the one in this app is, have a file picked or shown,
-/// look for updates, and quit.
-pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Engine, Link, Identity, Choose { to: str, folder: bool }, Reveal(str), Updates, Quit }
+/// open a page in the browser, look for updates, and quit.
+pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Engine, Link, Identity, Choose { to: str, folder: bool }, Reveal(str), Browse(str), Updates(u32), Quit }
 
 pub fn Model.find_scene(m: Model, id: str) -> Option<u64> { m.scenes.find_index { s => s.id == id } }
 pub fn Model.find_source(m: Model, id: str) -> Option<u64> { m.sources.find_index { s => s.id == id } }
@@ -203,6 +213,45 @@ pub fn Model.on_air(m: Model) -> bool { !(m.stream is .Offline | .Failed) }
 /// Whether what the show's buttons do has somewhere to go.
 pub fn Model.ready(m: Model) -> bool { m.mode is .Demo || m.connected }
 
+/// How long the engine gets to confirm Cover.
+pub const COVER_MS: u64 = 5000
+
+/// Whether Cover has been asked for and not answered.
+pub fn Model.cover_waits(m: Model) -> bool { m.cover is .PendingOn | .PendingOff }
+
+/// What pressing Cover asks for: the other way round, or the same again when that was never confirmed.
+/// Taking a cover off can be called back before it's confirmed; putting one on can't.
+pub fn Model.cover_next(m: Model) -> bool { match m.cover { .Off | .PendingOn | .PendingOff => true, .On => false, .Unknown => m.cover_want } }
+
+/// What the button that does it says.
+pub fn Model.cover_label(m: Model) -> str {
+    match m.cover { .PendingOn => "Covering…", .PendingOff => "Uncovering…", _ => if m.cover_next() { "Cover" } else { "Uncover" } }
+}
+
+/// What nobody should have to find out later: that viewers may not be seeing what was asked for.
+pub fn Model.cover_warning(m: Model) -> str {
+    match m.cover {
+        .PendingOn => "Covering… viewers may still see the program"
+        .PendingOff => "Uncovering…"
+        .Unknown => "Cover not confirmed — check engine"
+        _ => ""
+    }
+}
+
+/// Settles whether the program is covered.
+pub fn cover_is(mut m: Model, on: bool) {
+    m.covered = on
+    m.cover_want = on
+    m.cover = if on { .On } else { .Off }
+}
+
+/// The engine's word on Cover. While an ask is on its way, only the answer to that ask counts;
+/// one that comes back the other way round wasn't done.
+pub fn cover_told(mut m: Model, on: bool) {
+    let settled = m.cover is .On | .Off
+    if !settled && on != m.cover_want && asked(m, "cover") { return }
+    if m.cover_waits() && on != m.cover_want { m.covered = on; m.cover = .Unknown } else { cover_is(mut m, on) }
+}
 /// Whether the window is waiting for an engine, or has none.
 pub fn Model.offline(m: Model) -> bool { m.mode is .Live && !(m.engine is .Up) }
 
@@ -573,8 +622,15 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.stream is .Ending { call(mut m, mut out, "stream_stop", no_params()) }
         }
         .Cover => {
-            m.covered = !m.covered
-            call(mut m, mut out, "cover", jo([("on", jn(m.covered))]))
+            let on = m.cover_next()
+            if !(m.mode is .Live) { cover_is(mut m, !m.covered); return out }
+            if m.cover is .PendingOn { return out }
+            // The picture changes when the engine says it did, and not a moment before.
+            m.cover = if on { .PendingOn } else { .PendingOff }
+            m.cover_want = on
+            m.cover_ms = m.now_ms
+            m.problem = if m.problem.contains("cover the program") { "" } else { m.problem.clone() }
+            call(mut m, mut out, "cover", jo([("on", jn(on))]))
         }
         .Marker => {
             m.markers += 1
@@ -591,6 +647,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Connect => {
             m.sheet = if m.sheet is .Connect { .None } else { .Connect }
             if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
+            if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
         }
         .Slides => {
             open_service(mut m)
@@ -599,6 +656,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .ConnectTab(t) => {
             m.connect_tab = t
             if t is .Remote { ask_remote(mut m, mut out) }
+            if t is .Accounts { ask_accounts(mut m, mut out) }
         }
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
@@ -639,6 +697,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.now_ms.saturating_sub(m.fade_ms) >= m.fade_len { m.leaving = "" }
             tick_cues(mut m)
             expire_pair(mut m)
+            if m.cover_waits() && m.now_ms.saturating_sub(m.cover_ms) >= COVER_MS { m.cover = .Unknown; ask(mut m, mut out, "status") }
         }
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
@@ -953,9 +1012,9 @@ test "selecting a scene switches program, or preview in studio mode" {
 test "cover toggles and recording keeps time through a pause" {
     let m = demo()
     let _ = update(mut m, .Cover)
-    assert m.covered
+    assert m.covered && m.cover is .On && m.cover_label() == "Uncover"
     let _ = update(mut m, .Cover)
-    assert !m.covered
+    assert !m.covered && m.cover is .Off
     m.now_ms = 1000
     let _ = update(mut m, .Record)
     m.now_ms = 6000
@@ -1119,4 +1178,67 @@ test "advisor copy reads like a person wrote it" {
     assert tidy("Saves 43.8% (387072000 pixels/s).") == "Saves 43.8% (387M px/s)."
     assert tidy("Use 60000/1001 fps here") == "Use 59.94 fps here"
     assert tidy("no figures, 1080p stays") == "no figures, 1080p stays"
+}
+
+test "live, Cover waits for the engine's word: the monitors change when it's confirmed, and an answer that never comes is said" {
+    let m = live_model()
+    let ask = update(mut m, .Cover)
+    assert call_of(ask, "cover") && isocast.proto.flag(params_of(ask, "cover"), "on", false)
+    assert !m.covered && m.cover is .PendingOn && m.cover_label() == "Covering…" && m.cover_warning().contains("may still see")
+    // Pressing again doesn't take back a cover, and a status from before it was asked for doesn't settle it.
+    assert update(mut m, .Cover).is_empty()
+    let one = m.pending[0].id
+    let _ = update(mut m, .Poll)
+    let two = m.pending[1].id
+    let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"cover\":{\"on\":false}}}"))
+    assert !m.covered && m.cover is .PendingOn
+    let _ = update(mut m, .Reply("{\"id\":$one,\"result\":{\"changed\":true,\"cover\":{\"on\":true}}}"))
+    assert m.covered && m.cover is .On && m.cover_warning().is_empty() && m.cover_label() == "Uncover"
+    // Taking it off keeps the monitors covered until it's off, and can be called back.
+    let _ = update(mut m, .Cover)
+    assert m.covered && m.cover is .PendingOff
+    assert isocast.proto.flag(params_of(update(mut m, .Cover), "cover"), "on", false) && m.cover is .PendingOn
+    m.pending.clear()
+    m.now_ms += COVER_MS - 1
+    let _ = update(mut m, .Clock)
+    assert m.cover is .PendingOn
+    m.now_ms += 1
+    assert call_of(update(mut m, .Clock), "status")
+    assert m.cover is .Unknown && m.covered && m.cover_warning() == "Cover not confirmed — check engine"
+    let three = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$three,\"result\":{\"cover\":{\"on\":true}}}"))
+    assert m.cover is .On && m.cover_warning().is_empty()
+}
+
+test "a Cover that's turned down or loses its engine is never shown as on" {
+    let m = live_model()
+    let _ = update(mut m, .Cover)
+    let one = m.pending[0].id
+    let back = update(mut m, .Reply("{\"id\":$one,\"error\":{\"code\":-32000,\"message\":\"cover: no picture\"}}"))
+    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program: no picture" && call_of(back, "status")
+    let two = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"cover\":{\"on\":false}}}"))
+    // What the engine says now is certain; that it wasn't done stays until it's seen to.
+    assert m.cover is .Off && !m.covered && m.problem.starts_with("Can't cover")
+    let _ = update(mut m, .Cover)
+    assert m.problem.is_empty()
+    let _ = lose_engine(mut m)
+    assert !m.covered && m.cover is .Unknown && m.cover_label() == "Cover"
+    let first = start_live(mut m)
+    assert call_of(first, "status") && m.cover is .Unknown
+    let .Some(looked) = m.pending.find { p => p.method == "status" } else { assert false; return }
+    let three = looked.id
+    let _ = update(mut m, .Reply("{\"id\":$three,\"result\":{\"cover\":{\"on\":false}}}"))
+    assert m.cover is .Off
+    // An answer the other way round means it wasn't done.
+    m.connected = true
+    let _ = update(mut m, .Cover)
+    let .Some(covering) = m.pending.find { p => p.method == "cover" } else { assert false; return }
+    let four = covering.id
+    let _ = update(mut m, .Reply("{\"id\":$four,\"result\":{\"changed\":false,\"cover\":{\"on\":false}}}"))
+    assert !m.covered && m.cover is .Unknown
+    // One at rest that loses its engine has nothing to worry about.
+    let n = live_model()
+    let _ = lose_engine(mut n)
+    assert n.cover is .Off
 }
