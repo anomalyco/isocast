@@ -19,6 +19,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include "update_win.h"
 
 /* Match the daemon's DOS path canonicalization and invariant case mapping. */
 static bool wide(const char *s, size_t n, WCHAR *dst, int cap) {
@@ -235,7 +236,7 @@ bool ish_owned_map(HANDLE map) {
 
 HANDLE ish_channel(const char *s, size_t n, DWORD expected, DWORD *server) {
     WCHAR path[256];
-    if (!endpoint(s,n,path)) return NULL;
+    if (!endpoint(s,n,path)) { SetLastError(ERROR_INVALID_NAME); return NULL; }
     HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
@@ -245,7 +246,7 @@ HANDLE ish_channel(const char *s, size_t n, DWORD expected, DWORD *server) {
     DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     bool ok = pin && (!expected || expected == *server) && SetNamedPipeHandleState(h, &mode, NULL, NULL);
     if (pin) CloseHandle(pin);
-    if (!ok) { CloseHandle(h); return NULL; }
+    if (!ok) { CloseHandle(h); SetLastError(ERROR_ACCESS_DENIED); return NULL; }
     return h;
 }
 
@@ -258,7 +259,10 @@ static int descriptor(HANDLE h) {
 
 int32_t ish_pipe_open(const char *s, size_t n) {
     DWORD pid;
-    return descriptor(ish_channel(s,n,0,&pid));
+    ish_update_bind(s, n);
+    HANDLE h = ish_channel(s,n,0,&pid);
+    if (!h) return GetLastError() == ERROR_FILE_NOT_FOUND ? -2 : -1;
+    return descriptor(h);
 }
 
 int32_t ish_pipe_close(int32_t fd) { return _close(fd); }
@@ -411,7 +415,7 @@ static void ask_identity(void) {
     CloseHandle(rx);
 }
 
-static HANDLE launch_lock(const char *socket) {
+static HANDLE engine_lock(const char *socket, const WCHAR *suffix) {
     WCHAR path[4096];
     if (!wide(socket,strlen(socket),path,4096)) return NULL;
     if (pipe_name(path)) {
@@ -431,7 +435,7 @@ static HANDLE launch_lock(const char *socket) {
     if (leaf > path+2) SHCreateDirectoryExW(NULL,path,NULL);
     *leaf = '\\';
     WCHAR *ext = wcsrchr(leaf,'.');
-    wcscpy(ext ? ext : path+wcslen(path), L".launch.lock");
+    wcscpy(ext && ext != leaf + 1 ? ext : path+wcslen(path), suffix);
     HANDLE h = CreateFileW(path,GENERIC_READ | GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
@@ -444,9 +448,70 @@ static HANDLE launch_lock(const char *socket) {
     return NULL;
 }
 
+// Both engines encode a successful shutdown_if_idle as this one unit
+// result. Never infer success from EOF, a substring or a missing error.
+// Use the original authenticated, nonblocking connection through hangup.
+static bool idle_reply(int fd) {
+    static const BYTE request[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown_if_idle\",\"by\":\"isocast-ui\"}\n";
+    static const BYTE accepted[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}\n";
+    ULONGLONG start = GetTickCount64();
+    size_t sent = 0;
+    while (sent < sizeof request - 1) {
+        if (GetTickCount64() - start >= 5000) return false;
+        int n = ish_pipe_write(fd, request + sent, sizeof request - 1 - sent);
+        if (n == -2) { Sleep(20); continue; }
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    size_t used = 0;
+    BYTE reply[sizeof accepted];
+    while (used < sizeof accepted - 1) {
+        if (GetTickCount64() - start >= 45000) return false;
+        int n = ish_pipe_read(fd, reply + used, sizeof reply - used);
+        if (n == -2) { Sleep(50); continue; }
+        if (n <= 0) return false;
+        used += (size_t)n;
+        if (used >= sizeof accepted || memcmp(reply, accepted, used)) return false;
+    }
+
+    HANDLE pipe = (HANDLE)_get_osfhandle(fd);
+    start = GetTickCount64();
+    while (GetTickCount64() - start < 45000) {
+        DWORD pending_bytes;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &pending_bytes, NULL)) {
+            DWORD e = GetLastError();
+            return e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED || e == ERROR_HANDLE_EOF;
+        }
+        if (pending_bytes) return false;
+        Sleep(50);
+    }
+    return false;
+}
+
+// Keep the same launch lock used below while the UI notices the disconnect.
+// Only a missing pipe AND an unheld instance lock mean no engine is running.
+HANDLE ish_stop_for_update(const char *socket) {
+    HANDLE gate = engine_lock(socket, L".launch.lock");
+    if (!gate) return NULL;
+    int fd = ish_pipe_open(socket, strlen(socket));
+    if (fd == -2) {
+        HANDLE instance = engine_lock(socket, L".lock");
+        if (instance) { CloseHandle(instance); return gate; }
+    } else if (fd >= 0) {
+        bool stopped = idle_reply(fd);
+        ish_pipe_close(fd);
+        if (stopped) return gate;
+    }
+    CloseHandle(gate);
+    return NULL;
+}
+
+void ish_update_quit(void) { say("update-quit\n"); }
+
 static void launch(const char *socket) {
     say("engine starting\n");
-    HANDLE file = launch_lock(socket);
+    HANDLE file = engine_lock(socket, L".launch.lock");
     if (!file) return; // A concurrent launcher holds the lock; relink will retry.
     WCHAR path[4096], args[4100];
     STARTUPINFOW si = {0};
@@ -561,21 +626,22 @@ void ish_desktop_menus(const char *words,size_t n) {
         AppendMenuW(menu,MF_STRING,0x1100+16*entries++,label);
         p = q;
     }
-    // No updater is bundled. Never report an update check as successful.
-    AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"Updates unavailable in this build");
 }
 
-// No updater is loaded on this host.
-uint32_t ish_desktop_updates(uint32_t now) { (void)now; return 0; }
+uint32_t ish_desktop_updates(uint32_t ask) { return events < 0 ? 0 : ish_updates(ask); }
 
 void ish_desktop_look(uint32_t flags,uint32_t layout) {
+    ish_update_busy((flags & 4u) != 0);
     if (!menu) return;
     for (unsigned i=1;i<=2;i++) CheckMenuItem(menu,i,MF_BYPOSITION|((flags&(1u<<(i-1)))?MF_CHECKED:MF_UNCHECKED));
     if (entries > 5 && layout < entries-5) CheckMenuRadioItem(menu,5,entries-1,5+layout,MF_BYPOSITION);
 }
 
 void ish_desktop_close(void) {
-    if (worker) { SetEvent(quit); WaitForSingleObject(worker,INFINITE); CloseHandle(worker); }
+    if (worker) SetEvent(quit);
+    // Mark updates off and join SDK callbacks before closing worker or wake.
+    ish_update_close();
+    if (worker) { WaitForSingleObject(worker,INFINITE); CloseHandle(worker); }
     if (quit) CloseHandle(quit);
     if (wake) CloseHandle(wake);
     worker = quit = wake = NULL;
