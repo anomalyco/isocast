@@ -1,0 +1,698 @@
+/// Dockable panes: a split tree whose leaves are tab groups. The tree is pure
+/// data. `place` turns it into rectangles, and the same call draws the window,
+/// the drop zones and every layout's wireframe.
+namespace isocast_ui
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Dock { Program, Preview, Vertical, Scenes, Sources, Mixer, Chat, Cues, Slides, Stats, Outputs, Controls, Advisor }
+
+pub const DOCK_COUNT: u64 = 13
+/// Pane ids run past the dock ordinals, so a pane split off another always has one of its own.
+pub const PANE_IDS: u64 = 40
+pub const DOCKS: [Dock; 13] = [Dock.Program, Dock.Preview, Dock.Vertical, Dock.Scenes, Dock.Sources, Dock.Mixer, Dock.Chat, Dock.Cues,
+    Dock.Slides, Dock.Stats, Dock.Outputs, Dock.Controls, Dock.Advisor]
+
+pub fn Dock.ix(d: Dock) -> u64 {
+    match d { .Program => 0, .Preview => 1, .Vertical => 2, .Scenes => 3, .Sources => 4, .Mixer => 5, .Chat => 6, .Cues => 7, .Slides => 8,
+        .Stats => 9, .Outputs => 10, .Controls => 11, .Advisor => 12 }
+}
+
+pub fn Dock.title(d: Dock) -> str {
+    match d { .Program => "Program", .Preview => "Preview", .Vertical => "Vertical 9:16", .Scenes => "Scenes", .Sources => "Sources", .Mixer => "Mixer",
+        .Chat => "Chat", .Cues => "Cues", .Slides => "Slides", .Stats => "Stats", .Outputs => "Outputs", .Controls => "Controls", .Advisor => "Advisor" }
+}
+
+pub fn Dock.slug(d: Dock) -> str {
+    match d { .Program => "program", .Preview => "preview", .Vertical => "vertical", .Scenes => "scenes", .Sources => "sources", .Mixer => "mixer",
+        .Chat => "chat", .Cues => "cues", .Slides => "slides", .Stats => "stats", .Outputs => "outputs", .Controls => "controls", .Advisor => "advisor" }
+}
+
+pub fn Dock.symbol(d: Dock) -> str {
+    match d { .Program => "play.rectangle", .Preview => "eye", .Vertical => "iphone", .Scenes => "square.stack", .Sources => "square.on.square", .Mixer => "slider.vertical.3",
+        .Chat => "text.bubble", .Cues => "timer", .Slides => "rectangle.on.rectangle", .Stats => "waveform.path.ecg", .Outputs => "dot.radiowaves.right", .Controls => "switch.2",
+        .Advisor => "checklist" }
+}
+
+pub fn Dock.is_video(d: Dock) -> bool { d is .Program | .Preview | .Vertical }
+
+pub fn dock_named(slug: str) -> Option<Dock> {
+    for d in DOCKS { if d.slug() == slug { return .Some(d) } }
+    .None
+}
+
+@derive(Copy, Eq, Show) pub enum Axis { Row, Col }
+@derive(Copy, Eq, Show) pub enum Zone { Center, Left, Right, Top, Bottom }
+
+/// A split when `kids` holds children, else a tab group with a stable `id`.
+/// Ids are dock ordinals, so a pane keeps its identity while its layout is edited
+/// and travels to its new place instead of being redrawn there.
+pub struct Node {
+    pub axis: Axis = .Row
+    pub kids: Vec<u64> = []
+    pub sizes: Vec<f32> = []
+    pub id: u64 = 0
+    pub docks: Vec<Dock> = []
+    pub active: u64 = 0
+}
+
+pub struct Tree { pub nodes: Vec<Node> = [], pub root: u64 = 0 }
+
+@derive(Copy) pub struct Pane { pub id: u64, pub node: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The gap between two children of a split: `total` is what its children share.
+@derive(Copy) pub struct Gap { pub node: u64, pub at: u64, pub axis: Axis, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub total: f32 }
+
+pub struct Placed { pub panes: Vec<Pane> = [], pub gaps: Vec<Gap> = [] }
+
+pub const MIN_W: f32 = 132.0
+pub const MIN_H: f32 = 72.0
+
+pub fn Node.is_leaf(n: Node) -> bool { n.kids.is_empty() }
+
+pub fn Tree.leaf(t: Tree, id: u64) -> Option<u64> {
+    for i in t.order() { if t.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Tree.leaf_of(t: Tree, d: Dock) -> Option<u64> {
+    for i in t.order() { if t.nodes[i].docks.contains(d) { return .Some(i) } }
+    .None
+}
+
+pub fn Tree.has(t: Tree, d: Dock) -> bool { t.leaf_of(d).is_some() }
+
+/// The id of the pane holding `d`, or one no pane has.
+pub fn Tree.pane_of(t: Tree, d: Dock) -> u64 { if t.leaf_of(d) is .Some(i) { t.nodes[i].id } else { PANE_IDS } }
+
+/// Whether `d` is the tab its pane shows.
+pub fn Tree.shows(t: Tree, d: Dock) -> bool {
+    if t.leaf_of(d) is .Some(i) { t.nodes[i].docks[t.nodes[i].active] == d } else { false }
+}
+
+/// Leaf nodes, left to right and top to bottom.
+pub fn Tree.order(t: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !t.nodes.is_empty() { collect(t, t.root, mut out) }
+    out
+}
+
+priv fn collect(t: Tree, at: u64, mut out: Vec<u64>) {
+    if t.nodes[at].is_leaf() { out.push(at); return }
+    for k in 0..t.nodes[at].kids.len() { collect(t, t.nodes[at].kids[k], mut out) }
+}
+
+priv fn parent_of(t: Tree, at: u64) -> Option<(u64, u64)> {
+    for i in 0..t.nodes.len() {
+        for k in 0..t.nodes[i].kids.len() { if t.nodes[i].kids[k] == at { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// Rectangles for a `w` by `h` area with `gap` points between panes. Edges land
+/// on whole points and neighbours share them, so nothing overlaps or drifts.
+pub fn Tree.place(t: Tree, w: f32, h: f32, gap: f32) -> Placed {
+    let out = Placed {}
+    if !t.nodes.is_empty() { put(t, t.root, 0.0, 0.0, w, h, gap, mut out) }
+    out
+}
+
+priv fn put(t: Tree, at: u64, x: f32, y: f32, w: f32, h: f32, gap: f32, mut out: Placed) {
+    let n = t.nodes[at]
+    if n.is_leaf() { out.panes.push(Pane { id: n.id, node: at, x, y, w, h }); return }
+    let count = n.kids.len()
+    let along = if n.axis is .Row { w } else { h }
+    let total = std.num.max(along - gap * (count - 1).to_f32(), 0.0)
+    let sum = 0.0f32
+    for s in n.sizes { sum += s }
+    let before = 0.0f32
+    let edge = 0.0f32
+    for k in 0..count {
+        before += n.sizes[k]
+        let end = if k + 1 == count { total } else { (total * before / sum).round() }
+        let start = edge + gap * k.to_f32()
+        if n.axis is .Row { put(t, n.kids[k], x + start, y, end - edge, h, gap, mut out) } else { put(t, n.kids[k], x, y + start, w, end - edge, gap, mut out) }
+        if k + 1 < count {
+            let line = start + end - edge
+            out.gaps.push(if n.axis is .Row { Gap { node: at, at: k, axis: n.axis, x: x + line, y, w: gap, h, total } }
+                else { Gap { node: at, at: k, axis: n.axis, x, y: y + line, w, h: gap, total } })
+        }
+        edge = end
+    }
+}
+
+/// Where each pane that isn't in `known` opens from (and closes to): folded flat
+/// against the edge of the biggest region that is new with it, so its
+/// neighbours' edges travel with it.
+pub fn Tree.folds(t: Tree, known: [u64], w: f32, h: f32, gap: f32) -> Vec<Pane> {
+    let out = Placed {}
+    if !t.nodes.is_empty() { fold(t, t.root, known, 0.0, 0.0, w, h, gap, mut out) }
+    move out.panes
+}
+
+priv fn fold(t: Tree, at: u64, known: [u64], x: f32, y: f32, w: f32, h: f32, gap: f32, mut out: Placed) {
+    let n = t.nodes[at]
+    if n.is_leaf() || !(leaves_under(t, at).any { i => among(known, t.nodes[i].id) }) { return }
+    let count = n.kids.len()
+    let along = if n.axis is .Row { w } else { h }
+    let total = std.num.max(along - gap * (count - 1).to_f32(), 0.0)
+    let sum = 0.0f32
+    for s in n.sizes { sum += s }
+    let before = 0.0f32
+    let edge = 0.0f32
+    for k in 0..count {
+        before += n.sizes[k]
+        let end = if k + 1 == count { total } else { (total * before / sum).round() }
+        let start = edge + gap * k.to_f32()
+        let kid = n.kids[k]
+        let fresh = !(leaves_under(t, kid).any { i => among(known, t.nodes[i].id) })
+        let size = end - edge
+        if fresh {
+            // The first child folds to the near edge, any other to the far one.
+            let to = if k == 0 { start } else { start + size }
+            if n.axis is .Row { put(t, kid, x + to, y, 0.0, h, 0.0, mut out) } else { put(t, kid, x, y + to, w, 0.0, 0.0, mut out) }
+        } else if n.axis is .Row { fold(t, kid, known, x + start, y, size, h, gap, mut out) } else { fold(t, kid, known, x, y + start, w, size, gap, mut out) }
+        edge = end
+    }
+}
+
+priv fn among(ids: [u64], id: u64) -> bool {
+    for i in ids { if i == id { return true } }
+    false
+}
+
+priv fn leaves_under(t: Tree, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    collect(t, at, mut out)
+    out
+}
+
+/// The zone of a `w` by `h` pane under a point: the outer 28% splits, the rest merges.
+pub fn zone_at(p: Pane, x: f32, y: f32) -> Zone {
+    let l = (x - p.x) / std.num.max(p.w, 1.0)
+    let t = (y - p.y) / std.num.max(p.h, 1.0)
+    let r = 1.0 - l
+    let b = 1.0 - t
+    let near = std.num.min(std.num.min(l, r), std.num.min(t, b))
+    if near > 0.28 { .Center } else if near == l { .Left } else if near == r { .Right } else if near == t { .Top } else { .Bottom }
+}
+
+/// The part of `p` a dock dropped on side `z` with `share` of the room would fill.
+pub fn Pane.zone(p: Pane, z: Zone, share: f32) -> Pane {
+    let hw = (p.w * share).round()
+    let hh = (p.h * share).round()
+    match z {
+        .Center => p
+        .Left => Pane { w: hw, ..p }
+        .Right => Pane { x: p.x + p.w - hw, w: hw, ..p }
+        .Top => Pane { h: hh, ..p }
+        .Bottom => Pane { y: p.y + p.h - hh, h: hh, ..p }
+    }
+}
+
+priv fn free_id(t: Tree, want: u64) -> u64 {
+    if t.leaf(want).is_none() { return want }
+    for i in DOCK_COUNT..PANE_IDS { if t.leaf(i).is_none() { return i } }
+    want
+}
+
+/// Removes `d`; an empty pane goes with it and a split left with one child folds away.
+pub fn Tree.remove(mut t: Tree, d: Dock) -> bool {
+    let .Some(i) = t.leaf_of(d) else { return false }
+    if t.nodes[i].docks.len() == 1 && t.order().len() == 1 { return false }
+    let .Some(k) = t.nodes[i].docks.find_index { x => x == d } else { return false }
+    let _ = t.nodes[i].docks.remove(k) ?? d
+    if t.nodes[i].active > k || t.nodes[i].active >= t.nodes[i].docks.len() { t.nodes[i].active = t.nodes[i].active.saturating_sub(1) }
+    if t.nodes[i].docks.is_empty() { prune(mut t, i) }
+    t.tidy()
+    true
+}
+
+priv fn prune(mut t: Tree, at: u64) {
+    let .Some((p, k)) = parent_of(t, at) else { return }
+    let freed = t.nodes[p].sizes[k]
+    let _ = t.nodes[p].kids.remove(k) ?? 0
+    let _ = t.nodes[p].sizes.remove(k) ?? 0.0
+    // The neighbour takes the room.
+    if !t.nodes[p].kids.is_empty() { t.nodes[p].sizes[if k > 0 { k - 1 } else { 0 }] += freed }
+    if t.nodes[p].kids.len() == 1 {
+        let only = t.nodes[p].kids[0]
+        if parent_of(t, p) is .Some((g, j)) { t.nodes[g].kids[j] = only } else { t.root = only }
+    }
+}
+
+/// Puts `d` at tab `at` of pane `id` and opens it, moving it there when it's already somewhere.
+pub fn Tree.insert(mut t: Tree, d: Dock, id: u64, at: u64) -> bool {
+    let .Some(old) = t.leaf(id) else { return false }
+    if (t.nodes[old].docks.find_index { x => x == d }) is .Some(from) {
+        let to = std.num.min(if at > from { at - 1 } else { at }, t.nodes[old].docks.len() - 1)
+        if to == from { return t.show(d) }
+        let _ = t.nodes[old].docks.remove(from) ?? d
+        t.nodes[old].docks.insert(to, d) ?? return false
+        t.nodes[old].active = to
+        return true
+    }
+    if t.has(d) { if !t.remove(d) { return false } }
+    let .Some(i) = t.leaf(id) else { return false }
+    let to = std.num.min(at, t.nodes[i].docks.len())
+    t.nodes[i].docks.insert(to, d) ?? return false
+    t.nodes[i].active = to
+    true
+}
+
+pub fn Tree.merge(mut t: Tree, d: Dock, id: u64) -> bool { t.insert(d, id, DOCK_COUNT) }
+
+priv fn has_picture(t: Tree, id: u64) -> bool {
+    let .Some(i) = t.leaf(id) else { return true }
+    t.nodes[i].docks.any { x => x.is_video() }
+}
+
+/// Finds a new dock its place: a picture goes beside the Program, anything else joins
+/// pane `near` as a tab, or the pane most like it when that one holds a picture.
+pub fn Tree.settle(mut t: Tree, d: Dock, near: u64) -> bool {
+    if d.is_video() {
+        let id = t.pane_of(.Program)
+        return if t.leaf(id).is_none() { t.merge(d, near) } else if d is .Preview { t.split(d, id, .Left, 0.5) } else { t.split(d, id, .Right, 0.25) }
+    }
+    if has_picture(t, near) {
+        for like in [Dock.Chat, Dock.Stats, Dock.Cues, Dock.Outputs, Dock.Advisor, Dock.Slides, Dock.Controls, Dock.Sources, Dock.Scenes, Dock.Mixer] {
+            let id = t.pane_of(like)
+            if !has_picture(t, id) { return t.merge(d, id) }
+        }
+    }
+    t.merge(d, near)
+}
+
+pub fn Tree.show(mut t: Tree, d: Dock) -> bool {
+    let .Some(i) = t.leaf_of(d) else { return false }
+    let .Some(k) = t.nodes[i].docks.find_index { x => x == d } else { return false }
+    let changed = t.nodes[i].active != k
+    t.nodes[i].active = k
+    changed
+}
+
+/// Splits pane `id` and puts `d` on side `z` with `share` of the room.
+pub fn Tree.split(mut t: Tree, d: Dock, id: u64, z: Zone, share: f32) -> bool {
+    if z is .Center { return t.merge(d, id) }
+    if t.leaf(id).is_none() { return false }
+    if t.leaf_of(d) is .Some(i) {
+        // A pane's only tab can't split off its own pane.
+        if t.nodes[i].id == id && t.nodes[i].docks.len() == 1 { return false }
+        if !t.remove(d) { return false }
+    }
+    let .Some(i) = t.leaf(id) else { return false }
+    let axis: Axis = if z is .Left | .Right { .Row } else { .Col }
+    let first = z is .Left | .Top
+    let part = std.num.clamp(share, 0.1, 0.9)
+    let fresh = t.nodes.len()
+    t.nodes.push(Node { id: free_id(t, d.ix()), docks: [d] })
+    if parent_of(t, i) is .Some((p, k)) {
+        if t.nodes[p].axis == axis {
+            let size = t.nodes[p].sizes[k]
+            t.nodes[p].sizes[k] = size * (1.0 - part)
+            let at = if first { k } else { k + 1 }
+            t.nodes[p].kids.insert(at, fresh) ?? return false
+            t.nodes[p].sizes.insert(at, size * part) ?? return false
+            return true
+        }
+        let wrap = t.nodes.len()
+        t.nodes.push(split_node(axis, i, fresh, first, part))
+        t.nodes[p].kids[k] = wrap
+        return true
+    }
+    let wrap = t.nodes.len()
+    t.nodes.push(split_node(axis, i, fresh, first, part))
+    t.root = wrap
+    true
+}
+
+priv fn split_node(axis: Axis, old: u64, fresh: u64, first: bool, part: f32) -> Node {
+    if first { Node { axis, kids: [fresh, old], sizes: [part, 1.0 - part] } } else { Node { axis, kids: [old, fresh], sizes: [1.0 - part, part] } }
+}
+
+/// Where a dragged tab would land: a slot in a tab bar, or a zone of a pane.
+@derive(Copy, Eq) pub struct Target { pub pane: u64, pub zone: Zone = .Center, pub at: u64 = 0, pub bar: bool = false, pub share: f32 = 0.5 }
+
+/// The share of a pane a dock wants on side `z`: Vertical asks for a 9:16 column, the rest for half.
+pub fn share_for(d: Dock, p: Pane, z: Zone) -> f32 {
+    if d is .Vertical && z is .Left | .Right { std.num.clamp(((p.h - TABS) * 9.0 / 16.0).round() / std.num.max(p.w, 1.0), 0.12, 0.5) } else { 0.5 }
+}
+
+/// What dropping `d` at a point does; `widths` are the tabs' widths by dock ordinal.
+pub fn Tree.target(t: Tree, panes: [Pane], d: Dock, x: f32, y: f32, widths: [f32]) -> Option<Target> {
+    for a in panes {
+        if x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { continue }
+        let docks = t.nodes[a.node].docks
+        if y < a.y + TABS {
+            let at = 0u64
+            let edge = a.x
+            for k in 0..docks.len() {
+                let w = widths[docks[k].ix()]
+                if x > edge + w / 2.0 { at = k + 1 }
+                edge += w
+            }
+            return .Some(Target { pane: a.id, at, bar: true })
+        }
+        let zone = zone_at(Pane { y: a.y + TABS, h: a.h - TABS, ..a }, x, y)
+        // Back where it came from.
+        if docks.contains(d) && (docks.len() == 1 || zone is .Center) { return .None }
+        return .Some(Target { pane: a.id, zone, at: docks.len(), share: share_for(d, a, zone) })
+    }
+    .None
+}
+
+pub fn Tree.land(mut t: Tree, d: Dock, to: Target) -> bool {
+    if to.bar || to.zone is .Center { t.insert(d, to.pane, to.at) } else { t.split(d, to.pane, to.zone, to.share) }
+}
+
+/// Moves the gap after child `at` of split `node` by `by` points of `total`, from sizes `a` and `b`.
+pub fn Tree.resize(mut t: Tree, node: u64, at: u64, a: f32, b: f32, by: f32, total: f32) {
+    if node >= t.nodes.len() || at + 1 >= t.nodes[node].sizes.len() || !(total > 0.0) { return }
+    let sum = 0.0f32
+    for s in t.nodes[node].sizes { sum += s }
+    let least = std.num.min((if t.nodes[node].axis is .Row { MIN_W } else { MIN_H }) / total * sum, (a + b) / 2.0)
+    let next = std.num.clamp(a + by / total * sum, least, a + b - least)
+    t.nodes[node].sizes[at] = next
+    t.nodes[node].sizes[at + 1] = a + b - next
+}
+
+/// Drops unreachable nodes and joins a split nested in one of the same direction.
+pub fn Tree.tidy(mut t: Tree) {
+    if t.nodes.is_empty() { return }
+    let out = Tree {}
+    let root = copy_into(t, t.root, mut out)
+    out.root = root
+    t = move out
+}
+
+priv fn copy_into(t: Tree, at: u64, mut out: Tree) -> u64 {
+    let n = t.nodes[at].clone()
+    if n.is_leaf() { out.nodes.push(move n); return out.nodes.len() - 1 }
+    let kids: Vec<u64> = []
+    let sizes: Vec<f32> = []
+    let sum = 0.0f32
+    for s in n.sizes { sum += s }
+    for k in 0..n.kids.len() {
+        let kid = n.kids[k]
+        let part = n.sizes[k] / sum
+        if !t.nodes[kid].is_leaf() && t.nodes[kid].axis == n.axis {
+            let inner = 0.0f32
+            for s in t.nodes[kid].sizes { inner += s }
+            for j in 0..t.nodes[kid].kids.len() {
+                kids.push(copy_into(t, t.nodes[kid].kids[j], mut out))
+                sizes.push(part * t.nodes[kid].sizes[j] / inner)
+            }
+        } else {
+            kids.push(copy_into(t, kid, mut out))
+            sizes.push(part)
+        }
+    }
+    out.nodes.push(Node { axis: n.axis, kids, sizes })
+    out.nodes.len() - 1
+}
+
+/// The layout file's form: `row{16.5 col{42 scenes; 58 sources}; 83.5 chat|*stats}`.
+/// `*` marks the open tab when it isn't the first.
+pub fn Tree.text(t: Tree) -> str {
+    let out = ""
+    if !t.nodes.is_empty() { write_node(t, t.root, mut out) }
+    out
+}
+
+priv fn write_node(t: Tree, at: u64, mut out: str) {
+    let n = t.nodes[at]
+    if n.is_leaf() {
+        for k in 0..n.docks.len() {
+            if k > 0 { out.push("|") }
+            if k > 0 && k == n.active { out.push("*") }
+            out.push(n.docks[k].slug())
+        }
+        return
+    }
+    let sum = 0.0f32
+    for s in n.sizes { sum += s }
+    out.push(if n.axis is .Row { "row{" } else { "col{" })
+    for k in 0..n.kids.len() {
+        if k > 0 { out.push("; ") }
+        let hundredths = (n.sizes[k] / sum * 10000.0).round().to_u64()
+        let frac = hundredths % 100
+        out.push("${hundredths / 100}")
+        if frac > 0 { out.push(if frac % 10 == 0 { ".${frac / 10}" } else if frac < 10 { ".0$frac" } else { ".$frac" }) }
+        out.push(" ")
+        write_node(t, n.kids[k], mut out)
+    }
+    out.push("}")
+}
+
+pub enum BadLayout { Syntax { at: u64 }, UnknownDock { name: str }, Repeated { name: str } }
+impl std.Show for BadLayout {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Syntax { at } => out.push("the layout doesn't read past character $at")
+            .UnknownDock { name } => out.push("no dock named '$name'")
+            .Repeated { name } => out.push("'$name' appears twice")
+        }
+    }
+}
+
+priv struct Reader { src: Vec<u8>, at: u64 = 0, depth: u64 = 0 }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.src.len() { r.src[r.at] } else { 0u8 } }
+priv fn Reader.skip(mut r: Reader) { while r.peek() == ' ' || r.peek() == '\n' { r.at += 1 } }
+priv fn Reader.eat(mut r: Reader, b: u8) -> bool {
+    r.skip()
+    if r.peek() != b { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.word(mut r: Reader) -> str {
+    r.skip()
+    let out = ""
+    loop {
+        let b = r.peek()
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.') { break }
+        out.push_byte(b)
+        r.at += 1
+    }
+    out
+}
+
+pub fn parse_tree(src: str) -> Tree fails { BadLayout } {
+    let r = Reader { src: std.bytes.of_str(src) }
+    let t = Tree {}
+    t.root = read_node(mut r, mut t)?
+    r.skip()
+    if r.at != r.src.len() { fail .Syntax { at: r.at } }
+    t
+}
+
+priv fn read_node(mut r: Reader, mut t: Tree) -> u64 fails { BadLayout } {
+    let open = r.eat('*')
+    let word = r.word()
+    if !open && (word == "row" || word == "col") && r.eat('{') {
+        r.depth += 1
+        if r.depth > 12 { fail .Syntax { at: r.at } }
+        let kids: Vec<u64> = []
+        let sizes: Vec<f32> = []
+        loop {
+            let at = r.at
+            let size = std.num.parse_f64(r.word()) catch { _ => fail .Syntax { at } }
+            if !(size > 0.0) || size > 100000.0 { fail .Syntax { at } }
+            kids.push(read_node(mut r, mut t)?)
+            sizes.push(size.to_f32())
+            if r.eat('}') { break }
+            if !r.eat(';') { fail .Syntax { at: r.at } }
+        }
+        if kids.len() < 2 { fail .Syntax { at: r.at } }
+        r.depth -= 1
+        t.nodes.push(Node { axis: if word == "row" { .Row } else { .Col }, kids, sizes })
+        return t.nodes.len() - 1
+    }
+    let docks: Vec<Dock> = []
+    let active = 0u64
+    let name = move word
+    loop {
+        let .Some(d) = dock_named(name) else { fail .UnknownDock { name } }
+        for n in t.nodes { if n.docks.contains(d) { fail .Repeated { name } } }
+        if docks.contains(d) { fail .Repeated { name } }
+        docks.push(d)
+        if !r.eat('|') { break }
+        if r.eat('*') { active = docks.len() }
+        name = r.word()
+    }
+    // Each dock appears once, so its first dock names a pane.
+    t.nodes.push(Node { id: docks[0].ix(), docks, active })
+    t.nodes.len() - 1
+}
+
+/// A named layout: its tree as it is now, as it was last saved, and for a preset as it shipped.
+pub struct Layout { pub name: str, pub tree: Tree, pub saved: Tree, pub home: str = "" }
+
+/// Whether panes were moved, resized, added or closed since it was saved.
+/// Which tab is showing doesn't count.
+pub fn Layout.edited(l: Layout) -> bool {
+    let (a, b) = (l.tree.clone(), l.saved.clone())
+    for i in 0..a.nodes.len() { a.nodes[i].active = 0 }
+    for i in 0..b.nodes.len() { b.nodes[i].active = 0 }
+    a.text() != b.text()
+}
+
+pub const LAYOUTS_MAX: u64 = 24
+
+/// The layouts every window has, in the format they are saved in. The first is the one a new window opens on.
+priv const PRESETS: str = "Classic\tcol{71 program; 29 row{14 scenes; 18 sources; 29 mixer; 19 chat|cues|stats; 20 controls|outputs|advisor}}
+Stream\trow{16.6 col{36 scenes; 34 sources; 30 controls}; 62.4 col{63.2 program; 36.8 row{62 mixer; 38 cues|slides}}; 21 col{58 chat|stats; 42 outputs|advisor}}
+Studio\tcol{51.6 row{50 preview; 50 program}; 48.4 row{21 scenes; 16 sources; 29 mixer; 17 chat|stats; 17 controls}}
+Dual 9:16\trow{14 col{50 scenes; 50 sources}; 68 col{53 row{76 program; 24 vertical}; 47 row{46 mixer; 28 cues; 26 controls}}; 18 col{58 chat|stats; 42 outputs|advisor}}
+Gaming\trow{80 col{80 program; 20 row{48 mixer; 26 stats; 26 cues}}; 20 col{56 chat; 44 scenes}}
+Venue\trow{26 col{60 slides; 40 cues}; 50 col{51.4 program; 48.6 row{44 outputs; 56 mixer}}; 24 col{54 scenes; 46 controls|chat}}
+"
+
+pub fn preset_layouts() -> Vec<Layout> {
+    let out: Vec<Layout> = []
+    for line in PRESETS.lines() {
+        let f = line.split("\t")
+        let .Ok(tree) = try parse_tree(f[1]) else { continue }
+        out.push(Layout { name: f[0].clone(), saved: tree.clone(), home: tree.text(), tree })
+    }
+    out
+}
+
+/// A row's height in `room`: `want` when `n` of them fit, else a little more or
+/// less so the last one in view is whole.
+pub fn row_height(room: f32, n: u64, want: f32) -> f32 {
+    if n.to_f32() * want <= room { return want }
+    let shown = std.num.max((room / want).round(), 1.0)
+    std.num.clamp((room / shown * 2.0).floor() / 2.0, want * 0.85, want * 1.2)
+}
+
+priv fn stream_tree() -> Tree { preset_layouts()[1].tree.clone() }
+
+priv fn covers(p: Placed, w: f32, h: f32) -> bool {
+    let area = 0.0f32
+    for a in p.panes { area += a.w * a.h }
+    for g in p.gaps { area += g.w * g.h }
+    (area - w * h).abs() < 2.0
+}
+
+test "every preset reads, fills the window exactly and writes back what it read" {
+    for l in preset_layouts() {
+        assert l.tree.order().len() >= 5
+        for (w, h) in [(1440.0f32, 842.0f32), (1280.0f32, 742.0f32)] {
+            let p = l.tree.place(w, h, 1.0)
+            assert covers(p, w, h)
+            for a in p.panes { assert a.w >= MIN_W && a.h >= MIN_H && a.x == a.x.round() && a.y == a.y.round() }
+        }
+        let again = parse_tree(l.tree.text())?
+        assert again.text() == l.tree.text()
+    }
+}
+
+test "program and preview can be split, merged and moved like any other pane" {
+    let t = stream_tree()
+    assert t.split(.Vertical, Dock.Program.ix(), .Right, 0.25)
+    assert t.has(.Vertical) && t.shows(.Vertical)
+    let p = t.place(1440.0, 842.0, 1.0)
+    assert covers(p, 1440.0, 842.0)
+    assert t.split(.Program, Dock.Chat.ix(), .Top, 0.5)
+    assert t.leaf_of(.Program).is_some() && covers(t.place(1440.0, 842.0, 1.0), 1440.0, 842.0)
+    assert t.merge(.Program, Dock.Vertical.ix()) && t.shows(.Program) && !t.shows(.Vertical)
+    assert t.order().len() == 8
+}
+
+test "dragging one of two tabs to its own pane's edge splits it, and a lone tab stays put" {
+    let t = stream_tree()
+    assert t.split(.Chat, Dock.Chat.ix(), .Bottom, 0.5)
+    let .Some(a) = t.leaf_of(.Stats) else { assert false; return }
+    let .Some(b) = t.leaf_of(.Chat) else { assert false; return }
+    assert a != b && t.nodes[a].docks.len() == 1 && t.nodes[a].id == Dock.Chat.ix() && t.nodes[b].id != t.nodes[a].id
+    let before = t.text()
+    assert !t.split(.Chat, t.nodes[b].id, .Left, 0.5)
+    assert t.text() == before
+}
+
+test "closing every dock but one keeps the last, and splits fold away" {
+    let t = stream_tree()
+    for d in DOCKS { if !(d is .Program) { let _ = t.remove(d) } }
+    assert t.order().len() == 1 && t.shows(.Program) && t.nodes.len() == 1
+    assert !t.remove(.Program)
+    assert t.text() == "program"
+}
+
+test "resizing is one to one, stops at the smallest pane and never changes the total" {
+    let t = stream_tree()
+    let p = t.place(1440.0, 842.0, 1.0)
+    let g = p.gaps[p.gaps.len() - 1]
+    assert g.axis is .Row || g.axis is .Col
+    let root = p.gaps.find_index { g => g.axis is .Row && g.h == 842.0 } ?? 0
+    let r = p.gaps[root]
+    let a = t.nodes[r.node].sizes[r.at]
+    let b = t.nodes[r.node].sizes[r.at + 1]
+    t.resize(r.node, r.at, a, b, 40.0, r.total)
+    let q = t.place(1440.0, 842.0, 1.0).gaps[root]
+    assert (q.x - r.x - 40.0).abs() <= 1.0
+    t.resize(r.node, r.at, a, b, -4000.0, r.total)
+    let s = t.place(1440.0, 842.0, 1.0)
+    assert covers(s, 1440.0, 842.0) && (s.panes[0].w - MIN_W).abs() <= 1.0
+}
+
+test "a new pane folds to the edge its neighbour gives up" {
+    let t = stream_tree()
+    let known = [t.nodes[i].id for i in t.order()]
+    assert t.folds(known, 1440.0, 842.0, 1.0).is_empty()
+    let _ = t.split(.Vertical, Dock.Program.ix(), .Right, 0.25)
+    let folds = t.folds(known, 1440.0, 842.0, 1.0)
+    let p = t.place(1440.0, 842.0, 1.0)
+    let at = p.panes.find_index { a => a.id == Dock.Vertical.ix() } ?? 0
+    assert folds.len() == 1 && folds[0].id == Dock.Vertical.ix() && folds[0].w == 0.0 && folds[0].x == p.panes[at].x + p.panes[at].w
+}
+
+test "drop zones: edges split, the middle merges" {
+    let p = Pane { id: 0, node: 0, x: 100.0, y: 50.0, w: 400.0, h: 200.0 }
+    assert zone_at(p, 110.0, 150.0) is .Left && zone_at(p, 490.0, 150.0) is .Right
+    assert zone_at(p, 300.0, 55.0) is .Top && zone_at(p, 300.0, 245.0) is .Bottom && zone_at(p, 300.0, 150.0) is .Center
+    let z = p.zone(.Right, 0.5)
+    assert z.x == 300.0 && z.w == 200.0 && z.h == 200.0
+}
+
+test "a tab lands in a bar slot, a side or the middle, and dropping it home does nothing" {
+    let t = stream_tree()
+    let p = t.place(1440.0, 842.0, 1.0)
+    let widths = [60.0f32 for _ in DOCKS]
+    let chat = p.panes[p.panes.find_index { a => a.id == Dock.Chat.ix() } ?? 0]
+    let mid = chat.x + chat.w / 2.0
+    assert t.target(p.panes, .Chat, mid, chat.y + chat.h / 2.0, widths).is_none()
+    let .Some(low) = t.target(p.panes, .Chat, mid, chat.y + chat.h - 20.0, widths) else { assert false; return }
+    assert low.zone is .Bottom && low.pane == chat.id && !low.bar
+    let .Some(slot) = t.target(p.panes, .Chat, chat.x + 100.0, chat.y + 10.0, widths) else { assert false; return }
+    assert slot.bar && slot.at == 2
+    let n = t.clone()
+    assert n.land(.Chat, slot)
+    assert n.nodes[n.leaf_of(.Chat) ?? 0].docks[1] == .Chat && n.shows(.Chat)
+    assert t.land(.Chat, low) && t.order().len() == 9
+    assert t.target(p.panes, .Chat, 5000.0, 10.0, widths).is_none()
+}
+
+test "bad layout files are refused, not guessed at" {
+    for src in ["", "row{", "row{50 chat}", "row{50 chat; 50 chat}", "row{0 chat; 50 stats}", "tacos", "chat|", "row{50 chat; 50 stats} extra", "chat@6",
+        "row{nan chat; 5 stats}", "*row{50 chat; 50 stats}"] {
+        assert (try parse_tree(src)).is_err()
+    }
+}
+
+test "six presets fill the picker, Classic first, and each shows what it's named for" {
+    let all = preset_layouts()
+    assert all.len() == 6 && all[0].name == "Classic" && all[0].tree.nodes[all[0].tree.root].axis is .Col
+    for l in all { assert l.home == l.tree.text() && !l.edited() && l.tree.shows(.Program) && l.tree.shows(.Mixer) }
+    for i in 0..all.len() { assert all[i].tree.has(.Preview) == (all[i].name == "Studio") && all[i].tree.has(.Vertical) == (all[i].name == "Dual 9:16") }
+    let p = all[0].tree.place(1440.0, 842.0, 1.0)
+    assert p.panes[0].w == 1440.0 && p.panes[0].h > 590.0 && p.panes[1].h >= 240.0 && p.panes[1].h <= 256.0
+}
+
+test "a list that doesn't fit cuts off between rows, not through one" {
+    assert row_height(300.0, 6, 28.0) == 28.0
+    for room in [120.0f32, 187.0f32, 216.0f32, 405.0f32] {
+        let tall = row_height(room, 40, 28.0)
+        assert room - (room / tall + 0.01).floor() * tall < 8.0 && tall >= 23.0 && tall <= 34.0
+    }
+}
