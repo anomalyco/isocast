@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include "../../../pkg/reactor/posix/recv_bytes.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -127,7 +128,8 @@ int32_t iso_relay_read(void *dst, size_t cap) {
             return -1;
         }
         if (p[0].revents) {
-            ssize_t n = recv(seed, dst, cap, MSG_DONTWAIT);
+            ssize_t n = blood_recv_bytes(seed, dst, cap, MSG_DONTWAIT);
+            if (n < 0 && errno == EMSGSIZE) n = (ssize_t)cap; // a truncated seed still withholds the log
             if (n > 0) return (int32_t)n + 4096;
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             seed = -1;

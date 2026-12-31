@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include "../../../pkg/reactor/posix/recv_bytes.h"
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,7 +27,7 @@ enum {
 static bool transfer(int fd, void *buf, size_t n, bool send) {
     uint8_t *cursor = buf;
     while (n) {
-        ssize_t k = send ? write(fd, cursor, n) : read(fd, cursor, n);
+        ssize_t k = send ? write(fd, cursor, n) : blood_recv_bytes(fd, cursor, n, 0);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) return false;
         cursor += k;
