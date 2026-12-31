@@ -401,10 +401,30 @@ priv fn scrub_ingest(url: str, mut out: std.bytes.Bytes) {
     }
     // Preserve public transport settings on export. Arbitrary ingest
     // queries can carry private stream IDs, signed URLs or credentials.
-    if parsed.query is .Some(q) && ((srt && (q == "mode=caller" || q == "mode=listener" || q == "mode=rendezvous"))
-        || (!srt && (q == "backup=0" || q == "backup=1"))) {
-        out.push_byte('?')
-        out.push_str(q)
+    let .Some(q) = parsed.query else { return }
+    if !srt {
+        if q == "backup=0" || q == "backup=1" { out.push_byte('?'); out.push_str(q) }
+        return
+    }
+    let first = true
+    let query = q.to_owned()
+    for field in query.split("&") {
+        let pair = field.split_once("=") ?? continue
+        let v = pair.after
+        let number: Option<u64> = try std.num.parse_u64(v)
+        let safe = match pair.before {
+            "mode" => v == "caller" || v == "listener" || v == "rendezvous",
+            "transtype" => v == "live" || v == "file",
+            "tlpktdrop" | "nakreport" => v == "0" || v == "1" || v == "true" || v == "false" || v == "on" || v == "off" || v == "yes" || v == "no",
+            "maxbw" => v == "-1" || number.is_some(),
+            "latency" | "pbkeylen" | "rcvlatency" | "peerlatency" | "inputbw" | "oheadbw"
+            | "mtu" | "pkt_size" | "connect_timeout" => number.is_some(),
+            _ => false,
+        }
+        if !safe { continue }
+        out.push_byte(if first { '?' } else { '&' })
+        out.push_str(field)
+        first = false
     }
 }
 
@@ -415,24 +435,27 @@ priv fn scrub_free_text(raw: str) -> str {
     let src: [u8] = raw
     let n = src.len()
     let out = std.bytes.Bytes.with_capacity(n)
+    let url_end = 0u64
     let i = 0u64
     while i < n {
         let header = (src[i] == ':' || src[i] == '=') && authorization_header(src, i)
         if header || (src[i] == '=' && credential_assignment(raw, i)) {
-            let start = skip_hspace(src, i + 1)
-            let value = quoted_start(src, start)
+            // Keep the enclosing URL delimiter out of the credential value.
+            let field: [u8] = src[0..(if i < url_end { url_end } else { n })]
+            let start = skip_hspace(field, i + 1)
+            let value = quoted_start(field, start)
             out.push_bytes(src[i..(if value > 0 { value } else { start })])
             out.push_str(REDACTED)
             if value > 0 {
-                i = quoted_end(src, value)
+                i = quoted_end(field, value)
                 continue
             }
             if !header {
-                i = credential_end(src, start)
+                i = credential_end(field, start)
                 continue
             }
             // Digest and OAuth can have multiple quoted fields and folded lines.
-            while i < n {
+            while i < field.len() {
                 if src[i] == '\r' || src[i] == '\n' {
                     let next = i + 1
                     if src[i] == '\r' && next < n && src[next] == '\n' { next += 1 }
@@ -461,8 +484,9 @@ priv fn scrub_free_text(raw: str) -> str {
             } else {
                 // Drop userinfo on every scheme. Keep scanning the rest of
                 // the URL for query assignments, including repeated keys.
+                if ss > 0 && is_quote(src[ss - 1]) { url_end = quoted_end(src, ss) }
                 let k = i
-                while k < n && src[k] > ' ' && src[k] != '/' && src[k] != '?' && src[k] != '#' {
+                while k < n && k != url_end && src[k] > ' ' && src[k] != '/' && src[k] != '?' && src[k] != '#' {
                     if src[k] == '@' { i = k + 1 }
                     k += 1
                 }
@@ -491,6 +515,24 @@ test "free text hides quoted headers and complete authorization values" {
     assert scrub_free_text(r#"{\"Authorization\":\"Bearer TOK\",\"ok\":1}"#) == r#"{\"Authorization\":\"[redacted]\",\"ok\":1}"#
     assert scrub_free_text(r#"{"Authorization":"Digest user=\"me\", nonce=\"TOK\"","ok":1}"#) == r#"{"Authorization":"[redacted]","ok":1}"#
     assert scrub_free_text("token=beARer TOK&password=Basic TOK") == "token=[redacted]&password=[redacted]"
+}
+
+test "credential queries keep the closing URL delimiter" {
+    let line = scrub_free_text(r#"url = "https://w.example/o?token=TOK""#)
+    assert line == r#"url = "https://w.example/o?token=[redacted]""#
+    assert (try toml_json(line)).is_ok()
+    assert scrub_free_text("url = 'http://w.example/?token=TOK'") == "url = 'http://w.example/?token=[redacted]'"
+    assert scrub_free_text(r#"\"git+https://h/?sig=TOK&token=TOK\""#) == r#"\"git+https://h/?sig=[redacted]&token=[redacted]\""#
+}
+
+test "SRT exports retain only public transport options" {
+    let base = "srt://127.0.0.1:9000"
+    for q in ["latency=200", "mode=caller&latency=200", "pbkeylen=16&transtype=live&rcvlatency=220&peerlatency=10",
+        "tlpktdrop=1&nakreport=0&maxbw=-1&inputbw=300&oheadbw=25&mtu=1500&pkt_size=1316&connect_timeout=10"] {
+        assert scrub_free_text("$base?$q") == "$base?$q"
+    }
+    assert scrub_free_text("$base?passphrase=TOK&mode=caller&streamid=TOK&latency=200&other=TOK") == "$base?mode=caller&latency=200"
+    assert scrub_free_text("$base?mode=TOK&latency=200%26token=TOK&transtype=TOK") == base
 }
 
 test "scrubbing preserves quoted stream addresses in exported TOML" {

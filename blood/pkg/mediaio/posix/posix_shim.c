@@ -86,12 +86,28 @@ static int open_dir_strict(const char *path) {
         char comp[NAME_MAX + 1];
         memcpy(comp, p, clen);
         comp[clen] = 0;
+        int access = O_RDONLY;
+#ifdef O_PATH
+        // Parents need only search permission; the final fd must support fsync.
+        const char *rest = p + clen;
+        while (*rest == '/') rest++;
+        if (*rest) access = O_PATH;
+#endif
         int next;
-        do next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        do next = openat(cur, comp, access | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         while (next < 0 && errno == EINTR);
         int e = errno;
+        if (next < 0) {
+            // Linux returns ENOTDIR (not ELOOP) for O_DIRECTORY | O_NOFOLLOW on a symlink.
+            if (e == ENOTDIR) {
+                struct stat st;
+                if (fstatat(cur, comp, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) e = ELOOP;
+            }
+            close(cur);
+            errno = e;
+            return -1;
+        }
         close(cur);
-        if (next < 0) { errno = e; return -1; }
         cur = next;
         p += clen;
     }
