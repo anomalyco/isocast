@@ -1,0 +1,1121 @@
+// The control thread owns requests and helper processes. The media worker
+// borrows one pixel buffer at a time; it never waits on a plugin or a prompt.
+#import <Foundation/Foundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMediaIO/CoreMediaIO.h>
+#import <CoreMediaIO/CMIOSampleBuffer.h>
+#import <Security/Security.h>
+#import <SystemExtensions/SystemExtensions.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <os/lock.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static NSDictionary *failure(int code, NSString *message) {
+    return @{@"code": @(code), @"message": message ?: @"Platform request failed"};
+}
+
+static NSString *text(id obj) {
+    return [obj isKindOfClass:NSString.class] ? obj : @"";
+}
+
+static uint64_t nanos(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+
+static NSString *permissionURL(NSString *kind) {
+    NSString *pane = @{@"screen_recording": @"ScreenCapture", @"camera": @"Camera",
+                       @"microphone": @"Microphone", @"system_audio": @"AudioCapture"}[kind];
+    if (!pane) return nil;
+    return [@"x-apple.systempreferences:com.apple.preference.security?Privacy_" stringByAppendingString:pane];
+}
+
+static NSString *mediaPermission(AVMediaType media) {
+    switch ([AVCaptureDevice authorizationStatusForMediaType:media]) {
+        case AVAuthorizationStatusAuthorized: return @"granted";
+        case AVAuthorizationStatusDenied: return @"denied";
+        case AVAuthorizationStatusNotDetermined: return @"not_determined";
+        case AVAuthorizationStatusRestricted: return @"restricted";
+        default: return @"unknown";
+    }
+}
+
+// Core Audio process taps have their own consent, independent of screen
+// capture. Use the same optional entry points as the platform tap backend.
+static int (*audioPreflight)(CFStringRef, const void *);
+static void (*audioRequest)(CFStringRef, const void *, void (^)(Boolean));
+
+static NSString *audioPermission(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_LAZY | RTLD_LOCAL);
+        if (tcc) {
+            audioPreflight = dlsym(tcc, "TCCAccessPreflight");
+            audioRequest = dlsym(tcc, "TCCAccessRequest");
+        }
+    });
+    if (audioPreflight) {
+        int result = audioPreflight(CFSTR("kTCCServiceAudioCapture"), NULL);
+        if (result == 0) return @"granted";
+        if (result == 1) return @"denied";
+    }
+    return @"not_determined";
+}
+
+static NSDictionary *permissionReport(void) {
+    NSBundle *outer = nil;
+    NSString *path = NSBundle.mainBundle.executablePath;
+    while (path.length > 1) {
+        if ([path.pathExtension isEqual:@"app"]) outer = [NSBundle bundleWithPath:path];
+        path = path.stringByDeletingLastPathComponent;
+    }
+    NSString *app = outer.bundlePath.lastPathComponent.stringByDeletingPathExtension ?: NSProcessInfo.processInfo.processName;
+    // Accessibility is a separate trust domain. The v1 report enumerates
+    // only capture permissions; never use AX trust as a substitute for one.
+    (void)AXIsProcessTrusted();
+    NSMutableDictionary *report = [@{@"app": app,
+        @"screen_recording": CGPreflightScreenCaptureAccess() ? @"granted" : @"not_granted",
+        @"camera": mediaPermission(AVMediaTypeVideo), @"microphone": mediaPermission(AVMediaTypeAudio),
+        @"system_audio": audioPermission()} mutableCopy];
+    NSMutableArray *details = [NSMutableArray array];
+    NSDictionary *needs = @{@"screen_recording": @"displays, windows, apps and desktop audio",
+        @"camera": @"cameras, capture cards and iPhone or iPad screens",
+        @"microphone": @"microphones and audio interfaces",
+        @"system_audio": @"system and app audio without screen recording (macOS 14.2+)"};
+    for (NSString *key in @[@"screen_recording", @"camera", @"microphone", @"system_audio"]) {
+        NSString *state = report[key];
+        BOOL restart = [key isEqual:@"screen_recording"] && ![state isEqual:@"granted"];
+        NSString *action = @"none", *next = nil;
+        if ([state isEqual:@"restricted"]) {
+            action = @"ask_administrator";
+            next = @"Ask this Mac's administrator to allow access.";
+        } else if ([state isEqual:@"not_determined"]) {
+            action = @"request";
+            next = [NSString stringWithFormat:@"Run isocast permissions --request %@ to ask for access.", key];
+        } else if (![state isEqual:@"granted"]) {
+            action = @"open_settings";
+            next = [NSString stringWithFormat:@"Allow %@%@ in System Settings > Privacy & Security.%@", app,
+                    outer ? @"" : @" or the app that launched it", restart ? @" Then restart isocastd." : @""];
+        }
+        NSMutableDictionary *detail = [@{@"permission": key, @"app": app, @"state": state, @"action": action,
+            @"needed_for": needs[key], @"settings_url": permissionURL(key), @"restart_after_granting": @(restart)} mutableCopy];
+        if (outer) detail[@"app_path"] = outer.bundlePath;
+        if (next) detail[@"next_step"] = next;
+        [details addObject:detail];
+    }
+    report[@"details"] = details;
+    return report;
+}
+
+static NSDictionary *permissionCall(NSString *method, NSDictionary *p) {
+    if ([method isEqual:@"permissions"]) return permissionReport();
+    id only = p[@"permission"];
+    if (only == NSNull.null) only = nil;
+    NSString *url = only ? permissionURL(text(only)) : nil;
+    if (only && !url) return failure(-32602, @"params.permission: unknown permission");
+    if ([method isEqual:@"open_permission_settings"]) {
+        if (!url) return failure(-32602, @"params.permission: required");
+        NSError *err = nil;
+        NSTask *task = [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/usr/bin/open"]
+            arguments:@[url] error:&err terminationHandler:nil];
+        if (!task) return failure(-32000, err.localizedDescription);
+        [task waitUntilExit];
+        if (task.terminationStatus) return failure(-32000, @"Could not open System Settings");
+        return @{@"url": url};
+    }
+    if (![method isEqual:@"request_permissions"]) return failure(-32003, @"Unsupported permission request");
+    // TCC can terminate an executable which requests protected media
+    // without the corresponding usage description. Check before any prompt.
+    for (NSString *key in @[@"camera", @"microphone", @"system_audio"]) {
+        if (only && ![only isEqual:key]) continue;
+        BOOL camera = [key isEqual:@"camera"];
+        BOOL audio = [key isEqual:@"system_audio"];
+        NSString *state = audio ? audioPermission() : mediaPermission(camera ? AVMediaTypeVideo : AVMediaTypeAudio);
+        NSString *usage = audio ? @"NSAudioCaptureUsageDescription" :
+            camera ? @"NSCameraUsageDescription" : @"NSMicrophoneUsageDescription";
+        if ([state isEqual:@"not_determined"] && !text([NSBundle.mainBundle objectForInfoDictionaryKey:usage]).length)
+            return failure(-32003, [NSString stringWithFormat:@"request_permissions: run the bundled engine with %@ to request %@", usage, key]);
+    }
+    dispatch_group_t answers = dispatch_group_create();
+    if ((!only || [only isEqual:@"screen_recording"]) && !CGPreflightScreenCaptureAccess()) CGRequestScreenCaptureAccess();
+    for (NSString *key in @[@"camera", @"microphone"]) {
+        if (only && ![only isEqual:key]) continue;
+        AVMediaType media = [key isEqual:@"camera"] ? AVMediaTypeVideo : AVMediaTypeAudio;
+        if ([mediaPermission(media) isEqual:@"not_determined"]) {
+            dispatch_group_enter(answers);
+            [AVCaptureDevice requestAccessForMediaType:media completionHandler:^(BOOL granted) {
+                (void)granted;
+                dispatch_group_leave(answers);
+            }];
+        }
+    }
+    if ((!only || [only isEqual:@"system_audio"]) && [audioPermission() isEqual:@"not_determined"] && audioRequest) {
+        dispatch_group_enter(answers);
+        audioRequest(CFSTR("kTCCServiceAudioCapture"), NULL, ^(Boolean granted) {
+            (void)granted;
+            dispatch_group_leave(answers);
+        });
+    }
+    dispatch_group_wait(answers, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    return permissionReport();
+}
+
+static NSString *const cameraID = @"dev.isocast.isocastd.camera";
+
+// Only the release engine, inside the installed app, may manage the
+// extension. In particular, ad hoc signing a loose command is insufficient.
+static NSString *embeddedCameraVersion(void) {
+    NSBundle *engine = NSBundle.mainBundle;
+    NSString *path = engine.bundlePath.stringByResolvingSymlinksInPath;
+    if (![path hasPrefix:@"/Applications/"] || ![path.pathExtension isEqual:@"app"] ||
+        ![path.pathComponents[2].pathExtension isEqual:@"app"] ||
+        ![engine.bundleIdentifier isEqual:@"dev.isocast.isocastd"]) return nil;
+    NSURL *url = [engine.bundleURL URLByAppendingPathComponent:
+        @"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension"];
+    NSBundle *extension = [NSBundle bundleWithURL:url];
+    if (![extension.bundleIdentifier isEqual:cameraID]) return nil;
+    SecCodeRef code = NULL;
+    SecRequirementRef rule = NULL;
+    OSStatus err = SecCodeCopySelf(kSecCSDefaultFlags, &code);
+    if (!err) err = SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.isocast.isocastd\" and certificate leaf[subject.OU] = \"9G68SMNHEU\""), kSecCSDefaultFlags, &rule);
+    if (!err) err = SecCodeCheckValidity(code, kSecCSDefaultFlags, rule);
+    if (rule) CFRelease(rule);
+    if (code) CFRelease(code);
+    return err ? nil : [extension objectForInfoDictionaryKey:@"CFBundleVersion"];
+}
+
+@interface IsoCameraRequest : NSObject <OSSystemExtensionRequestDelegate>
+@property(strong) dispatch_semaphore_t done;
+@property(copy) NSString *error;
+@property(copy) NSArray<OSSystemExtensionProperties *> *builds;
+@property BOOL removing;
+@property BOOL restart;
+@property BOOL absent;
+@end
+
+@implementation IsoCameraRequest
+- (void)requestNeedsUserApproval:(OSSystemExtensionRequest *)request {
+    (void)request;
+    if (self.removing) return;
+    self.error = @"Allow Isocast Virtual Camera in System Settings > General > Login Items & Extensions > Camera Extensions, then start it again.";
+    dispatch_semaphore_signal(self.done);
+}
+- (OSSystemExtensionReplacementAction)request:(OSSystemExtensionRequest *)request
+    actionForReplacingExtension:(OSSystemExtensionProperties *)old withExtension:(OSSystemExtensionProperties *)next {
+    (void)request; (void)old; (void)next;
+    return OSSystemExtensionReplacementActionReplace;
+}
+- (void)request:(OSSystemExtensionRequest *)request foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties {
+    (void)request;
+    self.builds = properties;
+    dispatch_semaphore_signal(self.done);
+}
+- (void)request:(OSSystemExtensionRequest *)request didFinishWithResult:(OSSystemExtensionRequestResult)result {
+    (void)request;
+    self.restart = result == OSSystemExtensionRequestWillCompleteAfterReboot;
+    dispatch_semaphore_signal(self.done);
+}
+- (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)err {
+    (void)request;
+    if (self.removing && [err.domain isEqual:OSSystemExtensionErrorDomain] && err.code == OSSystemExtensionErrorExtensionNotFound)
+        self.absent = YES;
+    else self.error = err.localizedDescription;
+    dispatch_semaphore_signal(self.done);
+}
+@end
+
+typedef enum { Inspect, Activate, Remove } ExtensionAction;
+
+static IsoCameraRequest *extensionRequest(ExtensionAction action) {
+    dispatch_queue_t queue = dispatch_queue_create("dev.isocast.camera.request", DISPATCH_QUEUE_SERIAL);
+    OSSystemExtensionRequest *request;
+    if (action == Inspect) request = [OSSystemExtensionRequest propertiesRequestForExtension:cameraID queue:queue];
+    else if (action == Activate) request = [OSSystemExtensionRequest activationRequestForExtension:cameraID queue:queue];
+    else request = [OSSystemExtensionRequest deactivationRequestForExtension:cameraID queue:queue];
+    IsoCameraRequest *observer = [IsoCameraRequest new];
+    observer.done = dispatch_semaphore_create(0);
+    observer.removing = action == Remove;
+    request.delegate = observer;
+    [[OSSystemExtensionManager sharedManager] submitRequest:request];
+    if (dispatch_semaphore_wait(observer.done, dispatch_time(DISPATCH_TIME_NOW, (action == Remove ? 240 : 15) * NSEC_PER_SEC)))
+        observer.error = @"macOS did not answer the virtual camera request in time";
+    request.delegate = nil;
+    return observer;
+}
+
+// The same sink UID, stream, mode negotiation and sample tags as the
+// platform camera transport. Render directly into its bounded BGRA pool.
+#define CAMERA_UID CFSTR("D07A1962-6A48-4BD3-9074-DA9D25FC0141")
+#define VCAM_POOL_LIMIT 8
+typedef struct {
+    CMIODeviceID device;
+    CMIOStreamID stream;
+    CMSimpleQueueRef queue;
+    CMVideoFormatDescriptionRef format;
+    CVPixelBufferPoolRef pool;
+    CFDictionaryRef pool_aux;
+    uint32_t width, height, fps;
+    uint64_t sequence;
+    uint64_t generation, sent, dropped, lastPTS, latency[256];
+} IsocastCamera;
+
+static CMIOObjectPropertyAddress address(CMIOObjectPropertySelector selector) {
+    return (CMIOObjectPropertyAddress){selector, kCMIOObjectPropertyScopeGlobal, kCMIOObjectPropertyElementMain};
+}
+static OSStatus get(CMIOObjectID object, CMIOObjectPropertySelector selector, UInt32 size, void *value) {
+    CMIOObjectPropertyAddress a = address(selector);
+    UInt32 used = 0;
+    return CMIOObjectGetPropertyData(object, &a, 0, NULL, size, &used, value);
+}
+static OSStatus set(CMIOObjectID object, CMIOObjectPropertySelector selector, UInt32 size, const void *value) {
+    CMIOObjectPropertyAddress a = address(selector);
+    return CMIOObjectSetPropertyData(object, &a, 0, NULL, size, value);
+}
+static CMIOObjectID *objects(CMIOObjectID parent, CMIOObjectPropertySelector selector, UInt32 *count) {
+    CMIOObjectPropertyAddress a = address(selector);
+    UInt32 size = 0;
+    *count = 0;
+    if (CMIOObjectGetPropertyDataSize(parent, &a, 0, NULL, &size) || size > 65536) return NULL;
+    CMIOObjectID *ids = calloc(1, size);
+    if (ids && !get(parent, selector, size, ids)) *count = size / sizeof(*ids);
+    return ids;
+}
+static void altered(CMIOStreamID stream, void *element, void *context) {
+    (void)stream; (void)element; (void)context;
+}
+
+static IsocastCamera *openCamera(uint32_t width, uint32_t height, uint32_t fps, int32_t *error, int32_t *stage) {
+    *stage = 1;
+    *error = -1; // Missing extension, distinct from native failures.
+    IsocastCamera *camera = calloc(1, sizeof(*camera));
+    if (!camera) { *error = -2; return NULL; }
+    camera->width = width; camera->height = height; camera->fps = fps;
+    UInt32 count = 0;
+    CMIOObjectID *ids = objects(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices, &count);
+    for (UInt32 i = 0; i < count; i++) {
+        CFStringRef uid = NULL;
+        if (!get(ids[i], kCMIODevicePropertyDeviceUID, sizeof(uid), &uid) && uid) {
+            if (CFEqual(uid, CAMERA_UID)) camera->device = ids[i];
+            CFRelease(uid);
+        }
+    }
+    free(ids);
+    if (!camera->device) { free(camera); return NULL; }
+    *stage = 2;
+    ids = objects(camera->device, kCMIODevicePropertyStreams, &count);
+    for (UInt32 i = 0; i < count; i++) {
+        UInt32 direction = 1;
+        CFStringRef name = NULL;
+        if (!get(ids[i], kCMIOStreamPropertyDirection, sizeof(direction), &direction) && direction == 0
+            && !get(ids[i], kCMIOObjectPropertyName, sizeof(name), &name) && name) {
+            if (CFEqual(name, CFSTR("Isocast Camera Sink"))) {
+                if (camera->stream) { CFRelease(name); free(ids); free(camera); return NULL; }
+                camera->stream = ids[i];
+            }
+            CFRelease(name);
+        }
+    }
+    free(ids);
+    if (!camera->stream) { free(camera); return NULL; }
+    *stage = 3;
+    CFArrayRef formats = NULL;
+    *error = get(camera->stream, kCMIOStreamPropertyFormatDescriptions, sizeof(formats), &formats);
+    if (!*error && !formats) *error = -3;
+    CMFormatDescriptionRef selected = NULL;
+    if (!*error && formats) {
+        for (CFIndex i = 0; i < CFArrayGetCount(formats); i++) {
+            CMFormatDescriptionRef format = (CMFormatDescriptionRef)CFArrayGetValueAtIndex(formats, i);
+            CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format);
+            if (dims.width == (int32_t)width && dims.height == (int32_t)height && CMFormatDescriptionGetMediaSubType(format) == kCVPixelFormatType_32BGRA) selected = format;
+        }
+        *error = selected ? set(camera->stream, kCMIOStreamPropertyFormatDescription, sizeof(selected), &selected) : -3;
+        CFRelease(formats);
+    }
+    Float64 rate = fps;
+    if (!*error) *stage = 4;
+    if (!*error) *error = set(camera->stream, kCMIOStreamPropertyFrameRate, sizeof(rate), &rate);
+    if (!*error) { *stage = 5; *error = CMIOStreamCopyBufferQueue(camera->stream, altered, NULL, &camera->queue); }
+    bool started = false;
+    if (!*error) {
+        *stage = 6;
+        *error = CMIODeviceStartStream(camera->device, camera->stream);
+        started = (*error == 0);
+    }
+    // Re-read the active sink format and rate after starting to catch a race
+    // with another caller's `setStreamProperties` before the sink locked.
+    if (!*error) {
+        CMFormatDescriptionRef active = NULL;
+        OSStatus fs = get(camera->stream, kCMIOStreamPropertyFormatDescription, sizeof(active), &active);
+        bool format_ok = false;
+        if (!fs && active) {
+            CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(active);
+            format_ok = dims.width == (int32_t)width && dims.height == (int32_t)height
+                && CMFormatDescriptionGetMediaSubType(active) == kCVPixelFormatType_32BGRA;
+            CFRelease(active);
+        }
+        Float64 active_rate = 0;
+        OSStatus rs = get(camera->stream, kCMIOStreamPropertyFrameRate, sizeof(active_rate), &active_rate);
+        bool rate_ok = !rs && fabs(active_rate - rate) < 0.01;
+        if (!format_ok) { *stage = 3; *error = fs ? fs : -4; }
+        else if (!rate_ok) { *stage = 4; *error = rs ? rs : -4; }
+    }
+    if (!*error) {
+        @autoreleasepool {
+            NSDictionary *attrs = @{
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+                (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            };
+            CVReturn pr = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &camera->pool);
+            if (pr != kCVReturnSuccess || !camera->pool) {
+                *stage = 5;
+                *error = pr ? pr : -2;
+            } else {
+                NSDictionary *aux = @{
+                    (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(VCAM_POOL_LIMIT),
+                };
+                camera->pool_aux = (CFDictionaryRef)CFBridgingRetain(aux);
+            }
+        }
+    }
+    if (*error) {
+        if (started) CMIODeviceStopStream(camera->device, camera->stream);
+        if (camera->pool) CFRelease(camera->pool);
+        if (camera->pool_aux) CFRelease(camera->pool_aux);
+        if (camera->queue) CFRelease(camera->queue);
+        free(camera); return NULL;
+    }
+    return camera;
+}
+
+static CMSampleBufferRef sample(CVPixelBufferRef pixels, int64_t pts, uint32_t fps, CMVideoFormatDescriptionRef *cached) {
+    if (!CVPixelBufferGetIOSurface(pixels) || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA) return NULL;
+    CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CMVideoFormatDescriptionRef format = NULL;
+    if (cached && *cached && CMVideoFormatDescriptionMatchesImageBuffer(*cached, pixels)) {
+        format = (CMVideoFormatDescriptionRef)CFRetain(*cached);
+    } else {
+        if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format)) return NULL;
+        if (cached) {
+            if (*cached) CFRelease(*cached);
+            *cached = (CMVideoFormatDescriptionRef)CFRetain(format);
+        }
+    }
+    CMSampleTimingInfo timing = { CMTimeMake(1, fps), CMTimeMake(pts, 1000000000), kCMTimeInvalid };
+    CMSampleBufferRef buffer = NULL;
+    OSStatus result = CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &timing, &buffer);
+    CFRelease(format);
+    return result ? NULL : buffer;
+}
+static void closeCamera(IsocastCamera *camera) {
+    // Drain only when stop succeeded; otherwise CMIO may still dequeue from
+    // this single-consumer queue concurrently.
+    if (CMIODeviceStopStream(camera->device, camera->stream) == 0) {
+        const void *buffer;
+        while ((buffer = CMSimpleQueueDequeue(camera->queue))) CFRelease(buffer);
+    }
+    if (camera->format) CFRelease(camera->format);
+    if (camera->pool) {
+        CVPixelBufferPoolFlush(camera->pool, kCVPixelBufferPoolFlushExcessBuffers);
+        CFRelease(camera->pool);
+    }
+    if (camera->pool_aux) CFRelease(camera->pool_aux);
+    CFRelease(camera->queue);
+    free(camera);
+}
+
+extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
+extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t);
+static os_unfair_lock cameraLock = OS_UNFAIR_LOCK_INIT;
+static IsocastCamera *sink;
+static NSDictionary *lastCamera;
+
+static int compareLatency(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static NSDictionary *cameraCounters(IsocastCamera *camera) {
+    uint64_t values[256];
+    size_t count = MIN(camera->sent, 256);
+    memcpy(values, camera->latency, count * sizeof(*values));
+    qsort(values, count, sizeof(*values), compareLatency);
+    return @{@"frames_sent": @(camera->sent), @"frames_dropped": @(camera->dropped),
+             @"enqueue_latency_us": @{@"p50": @(count ? values[(count - 1) / 2] : 0),
+                                      @"p99": @(count ? values[(count - 1) * 99 / 100] : 0)}};
+}
+
+static void stopCamera(void) {
+    os_unfair_lock_lock(&cameraLock);
+    IsocastCamera *camera = sink;
+    sink = NULL;
+    os_unfair_lock_unlock(&cameraLock);
+    if (camera) {
+        lastCamera = cameraCounters(camera);
+        closeCamera(camera);
+    }
+}
+
+// Negative PTS borrows a surface. The caller unbinds it on every return
+// path. After the fence, CMIO retains the buffer until the consumer is done.
+// A stop/start between the two operations invalidates the old generation.
+bool iso_camera_frame(uint64_t generation, uint64_t token, int64_t pts) {
+    if (!os_unfair_lock_trylock(&cameraLock)) return false;
+    IsocastCamera *camera = sink;
+    bool ok = false;
+    if (camera && camera->generation == generation) {
+        CVPixelBufferRef pixels = NULL;
+        if (pts < 0) {
+            if (CMSimpleQueueGetCount(camera->queue) < CMSimpleQueueGetCapacity(camera->queue) &&
+                !CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, camera->pool, camera->pool_aux, &pixels)) {
+                ok = blood_iosurf_bind_external(token, pixels) == 0;
+            }
+            if (!ok) camera->dropped++;
+        } else if ((uint64_t)pts > camera->lastPTS) {
+            pixels = blood_iosurf_copy_pixel_buffer(token);
+            CMSampleBufferRef buffer = pixels ? sample(pixels, pts, camera->fps, &camera->format) : NULL;
+            if (buffer) {
+                CMIOSampleBufferSetSequenceNumber(NULL, buffer, ++camera->sequence);
+                CMIOSampleBufferSetDiscontinuityFlags(NULL, buffer, 0);
+                ok = !CMSimpleQueueEnqueue(camera->queue, buffer);
+                if (!ok) CFRelease(buffer);
+            }
+            if (ok) {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                camera->latency[camera->sent++ % 256] = now > (uint64_t)pts ? (now - (uint64_t)pts) / 1000 : 0;
+                camera->lastPTS = (uint64_t)pts;
+            } else camera->dropped++;
+        }
+        if (pixels) CFRelease(pixels);
+    }
+    os_unfair_lock_unlock(&cameraLock);
+    return ok;
+}
+
+static NSDictionary *cameraCall(NSString *method, NSDictionary *args) {
+    NSString *version = embeddedCameraVersion();
+    BOOL install = [method isEqual:@"virtual_camera_install"];
+    BOOL remove = [method isEqual:@"virtual_camera_remove"];
+    BOOL start = [method isEqual:@"virtual_camera_start"];
+    if ([method isEqual:@"virtual_camera_stop"]) stopCamera();
+    if (remove) {
+        if (!version) return failure(-32001, @"virtual_camera: this engine doesn't carry the camera extension; remove a development install with scripts/vcam-uninstall.sh");
+        stopCamera();
+        // macOS can only remove a matching build. Avoid an administrator
+        // prompt when absent, and replace an older active build first.
+        IsoCameraRequest *query = extensionRequest(Inspect);
+        if (query.error) return failure(-32001, query.error);
+        BOOL present = NO, outdated = NO;
+        for (OSSystemExtensionProperties *build in query.builds) {
+            if (build.isUninstalling) continue;
+            if (build.isEnabled || build.isAwaitingUserApproval) present = YES;
+            if (build.isEnabled && ![build.bundleVersion isEqual:version]) outdated = YES;
+        }
+        if (!present) return @{@"message": @"Isocast Virtual Camera isn't installed in macOS; nothing to remove.", @"restart_needed": @NO};
+        if (outdated) {
+            IsoCameraRequest *update = extensionRequest(Activate);
+            if (update.error) return failure(-32001, update.error);
+            if (update.restart) return failure(-32001, @"Restart macOS to finish updating Isocast Camera, then remove it.");
+        }
+        IsoCameraRequest *response = extensionRequest(Remove);
+        if (response.error) return failure(-32001, response.error);
+        NSString *message = response.restart ? @"Isocast Virtual Camera is removed when you restart your Mac." :
+            response.absent ? @"Isocast Virtual Camera isn't installed in macOS; nothing to remove." :
+            @"Isocast Virtual Camera was removed from macOS. Starting it again installs it again.";
+        lastCamera = nil;
+        return @{@"message": message, @"restart_needed": @(response.restart)};
+    }
+    if (install && !version) return failure(-32001, @"virtual_camera_install: this engine does not carry the signed Isocast Camera extension in /Applications.");
+    if (install && sink) return failure(-32001, @"Stop the virtual camera before changing its registration.");
+    if (start && !version) return failure(-32001, @"virtual_camera: Isocast Virtual Camera is not installed/approved; start the signed app in /Applications");
+    if ((install || start) && version) {
+        IsoCameraRequest *query = extensionRequest(Inspect);
+        if (query.error) return failure(-32001, query.error);
+        BOOL current = NO;
+        for (OSSystemExtensionProperties *build in query.builds) {
+            if (build.isEnabled && !build.isUninstalling && [build.bundleVersion isEqual:version]) current = YES;
+        }
+        if (!current) {
+            if (![args[@"local"] boolValue]) return failure(-32002, @"virtual_camera: start it once on the engine computer to install or update it");
+            IsoCameraRequest *response = extensionRequest(Activate);
+            if (response.error) return failure(-32001, response.error);
+            if (response.restart) return failure(-32001, @"Restart macOS to finish activating Isocast Camera.");
+        }
+        if (start && !sink) {
+            int32_t error, stage;
+            IsocastCamera *camera = openCamera([args[@"width"] unsignedIntValue], [args[@"height"] unsignedIntValue],
+                                               [args[@"fps"] unsignedIntValue], &error, &stage);
+            if (!camera) return failure(-32001, [NSString stringWithFormat:@"virtual_camera: CoreMediaIO sink failed at stage %d (%d); check the extension and start again", stage, error]);
+            camera->generation = [args[@"generation"] unsignedLongLongValue];
+            os_unfair_lock_lock(&cameraLock);
+            sink = camera;
+            os_unfair_lock_unlock(&cameraLock);
+            lastCamera = nil;
+        }
+    }
+    NSMutableDictionary *result = [@{@"state": sink ? @"running" : @"stopped", @"removable": version ? @YES : @NO} mutableCopy];
+    if (!version) result[@"unavailable_reason"] = @"This engine does not carry the signed Isocast Camera extension in /Applications.";
+    if (sink) {
+        os_unfair_lock_lock(&cameraLock);
+        IsocastCamera snapshot = *sink;
+        os_unfair_lock_unlock(&cameraLock);
+        [result addEntriesFromDictionary:cameraCounters(&snapshot)];
+    } else if (lastCamera) [result addEntriesFromDictionary:lastCamera];
+    return result;
+}
+
+
+// isocast-vst3-protocol v1: one JSON line on stdin, two private AF_UNIX
+// streams, then 32-bit little-endian length + JSON on the control channel.
+// Keep stdin open: EOF is the helper's parent-death watchdog.
+enum { maxFrame = 4 * 1024 * 1024, maxHosts = 16 };
+
+static NSString *helperPath(void) {
+    char executable[PATH_MAX];
+    uint32_t length = sizeof executable;
+    if (_NSGetExecutablePath(executable, &length)) return nil;
+    NSString *exe = [NSString stringWithUTF8String:executable].stringByResolvingSymlinksInPath;
+    NSString *macos = exe.stringByDeletingLastPathComponent;
+    NSString *engine = macos.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    NSString *override = NSProcessInfo.processInfo.environment[@"ISOCAST_VST3_BIN"];
+    NSMutableArray *candidates = [NSMutableArray array];
+    if (override) {
+        if (!override.isAbsolutePath) return nil;
+        [candidates addObject:override];
+    } else {
+        [candidates addObject:[macos stringByAppendingPathComponent:@"isocast-vst3"]];
+        NSString *helpers = engine.stringByDeletingLastPathComponent;
+        if ([macos.lastPathComponent isEqual:@"MacOS"] && [engine.pathExtension isEqual:@"app"] &&
+            [helpers.lastPathComponent isEqual:@"Helpers"] && [helpers.stringByDeletingLastPathComponent.lastPathComponent isEqual:@"Contents"])
+            [candidates addObject:[helpers.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"MacOS/isocast-vst3"]];
+    }
+    struct stat own, info;
+    if (stat(exe.fileSystemRepresentation, &own)) return nil;
+    for (NSString *path in candidates) {
+        if (lstat(path.fileSystemRepresentation, &info)) continue;
+        if (!S_ISREG(info.st_mode) || (info.st_uid != own.st_uid && info.st_uid != 0) ||
+            (info.st_mode & 06022) || access(path.fileSystemRepresentation, X_OK)) return nil;
+        return path;
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *vstFolders(void) {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSString *override = env[@"ISOCAST_VST3_PATH"];
+    NSMutableOrderedSet *roots = [NSMutableOrderedSet orderedSet];
+    if (override) {
+        for (NSString *s in [override componentsSeparatedByString:@":"]) if (s.length) [roots addObject:s];
+    } else {
+        [roots addObject:@"/Library/Audio/Plug-Ins/VST3"];
+        NSString *home = env[@"HOME"];
+        if (home.length) [roots addObject:[home stringByAppendingPathComponent:@"Library/Audio/Plug-Ins/VST3"]];
+    }
+    return roots.array;
+}
+
+static NSString *canonicalDirectory(NSString *path) {
+    char resolved[PATH_MAX];
+    struct stat st;
+    if (!path.length || [path rangeOfString:@"\0"].location != NSNotFound ||
+        !realpath(path.fileSystemRepresentation, resolved) || stat(resolved, &st) || !S_ISDIR(st.st_mode)) return nil;
+    return [NSString stringWithUTF8String:resolved];
+}
+
+static NSString *allowedBundle(NSString *path, NSArray<NSString *> *folders) {
+    if (!path.isAbsolutePath || ![path.pathExtension.lowercaseString isEqual:@"vst3"]) return nil;
+    NSString *bundle = canonicalDirectory(path);
+    if (![bundle.pathExtension.lowercaseString isEqual:@"vst3"]) return nil;
+    for (NSString *folder in folders) {
+        NSString *root = canonicalDirectory(folder);
+        if (root && [bundle hasPrefix:[root stringByAppendingString:@"/"]]) return bundle;
+    }
+    return nil;
+}
+
+static int listener(NSString *path) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlcpy(addr.sun_path, path.fileSystemRepresentation, sizeof addr.sun_path) >= sizeof addr.sun_path) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK) ||
+        bind(fd, (struct sockaddr *)&addr, sizeof addr) || listen(fd, 1)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool waitIO(int fd, short events, uint64_t deadline) {
+    for (;;) {
+        uint64_t now = nanos();
+        if (now >= deadline) return false;
+        struct pollfd p = {.fd = fd, .events = events};
+        int n = poll(&p, 1, (int)((deadline - now + 999999) / 1000000));
+        if (n < 0 && errno == EINTR) continue;
+        return n > 0 && (p.revents & events);
+    }
+}
+
+static bool transfer(int fd, void *bytes, size_t size, bool writing, uint64_t deadline) {
+    uint8_t *p = bytes;
+    while (size) {
+        if (!waitIO(fd, writing ? POLLOUT : POLLIN, deadline)) return false;
+        ssize_t n = writing ? send(fd, p, size, MSG_DONTWAIT) : recv(fd, p, size, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) return false;
+        size -= (size_t)n;
+        p += n;
+    }
+    return true;
+}
+
+static int acceptChannel(int server, pid_t expected, uint8_t role, NSString *token, uint64_t deadline) {
+    while (nanos() < deadline) {
+        if (!waitIO(server, POLLIN, MIN(deadline, nanos() + 50000000))) {
+            siginfo_t info = {0};
+            if (!waitid(P_PID, (id_t)expected, &info, WEXITED | WNOHANG | WNOWAIT) && info.si_pid) return -1;
+            continue;
+        }
+        int fd = accept(server, NULL, NULL);
+        if (fd < 0) return -1;
+        pid_t peer = 0;
+        socklen_t size = sizeof peer;
+        uint8_t hello[41];
+        if (!fcntl(fd, F_SETFD, FD_CLOEXEC) && !getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) &&
+            size == sizeof peer && peer == expected && transfer(fd, hello, sizeof hello, false, deadline) &&
+            !memcmp(hello, "IV3H\1\0\0\0", 8) && hello[8] == role && !timingsafe_bcmp(hello+9, token.UTF8String, 32))
+            return fd;
+        close(fd);
+        return -1;
+    }
+    return -1;
+}
+
+static NSDictionary *readMessage(int fd, uint64_t deadline) {
+    uint32_t len = 0;
+    if (!transfer(fd, &len, sizeof len, false, deadline) || !len || len > maxFrame) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:len];
+    if (!transfer(fd, data.mutableBytes, len, false, deadline)) return nil;
+    id doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [doc isKindOfClass:NSDictionary.class] ? doc : nil;
+}
+
+static bool writeMessage(int fd, NSDictionary *message, uint64_t deadline) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:message options:0 error:NULL];
+    if (!data.length || data.length > maxFrame) return false;
+    uint32_t len = (uint32_t)data.length;
+    return transfer(fd, &len, sizeof len, true, deadline) && transfer(fd, (void *)data.bytes, len, true, deadline);
+}
+
+static pid_t spawnHelper(NSString *exe, int input) {
+    // No shell, inherited service handles, stream credentials or daemon configuration.
+    NSMutableArray *environment = [NSMutableArray array];
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    for (NSString *key in @[@"HOME", @"USER", @"LOGNAME", @"TMPDIR", @"PATH", @"LANG", @"LC_ALL", @"LC_CTYPE", @"TZ", @"__CF_USER_TEXT_ENCODING"]) {
+        if (env[key]) [environment addObject:[NSString stringWithFormat:@"%@=%@", key, env[key]]];
+    }
+    char *vars[12] = {0};
+    for (NSUInteger i = 0; i < environment.count; i++) vars[i] = (char *)[environment[i] UTF8String];
+    char *argv[] = {(char *)exe.fileSystemRepresentation, NULL};
+    posix_spawn_file_actions_t files;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&files)) return -1;
+    if (posix_spawnattr_init(&attr)) { posix_spawn_file_actions_destroy(&files); return -1; }
+    pid_t pid = -1;
+    if (posix_spawn_file_actions_adddup2(&files, input, STDIN_FILENO) ||
+        posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) ||
+        posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP) ||
+        posix_spawnattr_setpgroup(&attr, 0) ||
+        posix_spawn(&pid, argv[0], &files, &attr, argv, vars)) pid = -1;
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&files);
+    return pid;
+}
+
+@interface IsoVstHost : NSObject {
+@public
+    pid_t pid;
+    int input, ctrl, audio;
+    uint64_t sequence;
+    NSDictionary *ready, *config, *pending;
+}
+- (void)stop;
+- (BOOL)launch:(NSString *)exe mode:(NSDictionary *)mode until:(uint64_t)deadline;
+- (NSDictionary *)command:(NSDictionary *)cmd;
+@end
+
+@implementation IsoVstHost
+- (instancetype)init {
+    if ((self = [super init])) input = ctrl = audio = -1;
+    return self;
+}
+- (void)dealloc { [self stop]; }
+- (void)stop {
+    if (ctrl >= 0) {
+        if (audio >= 0) writeMessage(ctrl, @{@"cmd": @"shutdown", @"id": @(++sequence)}, nanos() + 20000000);
+        close(ctrl);
+        ctrl = -1;
+    }
+    if (audio >= 0) { close(audio); audio = -1; }
+    if (input >= 0) { close(input); input = -1; }
+    if (pid > 0) {
+        // Never leave a process to outlive the owning filter, even if a
+        // plugin wedges its own event loop. Reap only our direct child.
+        uint64_t until = nanos() + 100000000;
+        while (nanos() < until) {
+            pid_t rc = waitpid(pid, NULL, WNOHANG);
+            if (rc == pid || (rc < 0 && errno == ECHILD)) { pid = 0; return; }
+            poll(NULL, 0, 2);
+        }
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        pid = 0;
+    }
+}
+- (BOOL)launch:(NSString *)exe mode:(NSDictionary *)mode until:(uint64_t)deadline {
+    BOOL hosting = [mode[@"kind"] isEqual:@"host"];
+    char dir[] = "/tmp/iv3-XXXXXXXX";
+    if (!mkdtemp(dir)) return NO;
+    NSString *root = [NSString stringWithUTF8String:dir];
+    NSString *control = [root stringByAppendingPathComponent:@"c"];
+    NSString *sound = [root stringByAppendingPathComponent:@"a"];
+    int c = listener(control), a = hosting ? listener(sound) : -1;
+    int pair[2];
+    if (c >= 0 && (!hosting || a >= 0) && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
+        input = pair[0];
+        fcntl(input, F_SETFD, FD_CLOEXEC);
+        pid = spawnHelper(exe, pair[1]);
+        close(pair[1]);
+        if (pid > 0) {
+            uint8_t random[16];
+            arc4random_buf(random, sizeof random);
+            NSMutableString *token = [NSMutableString stringWithCapacity:32];
+            for (unsigned i = 0; i < sizeof random; i++) [token appendFormat:@"%02x", random[i]];
+            NSMutableDictionary *init = [@{@"version": @1, @"token": token, @"mode": mode, @"ctrl_endpoint": control} mutableCopy];
+            if (hosting) init[@"audio_endpoint"] = sound;
+            NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:init options:0 error:NULL] mutableCopy];
+            [line appendBytes:"\n" length:1];
+            if (line.length && line.length <= maxFrame && transfer(input, line.mutableBytes, line.length, true, deadline)) {
+                ctrl = acceptChannel(c, pid, 1, token, deadline);
+                if (ctrl >= 0 && hosting) audio = acceptChannel(a, pid, 2, token, deadline);
+            }
+        }
+    }
+    if (a >= 0) close(a);
+    if (c >= 0) close(c);
+    unlink(control.fileSystemRepresentation);
+    unlink(sound.fileSystemRepresentation);
+    rmdir(dir);
+    if (ctrl >= 0 && (!hosting || audio >= 0)) ready = readMessage(ctrl, deadline);
+    if (!ready) { [self stop]; return NO; }
+    return YES;
+}
+- (NSDictionary *)command:(NSDictionary *)cmd {
+    uint64_t deadline = nanos() + 10 * NSEC_PER_SEC;
+    NSMutableDictionary *request = [cmd mutableCopy];
+    request[@"id"] = @(++sequence);
+    if (!writeMessage(ctrl, request, deadline)) return nil;
+    for (int i = 0; i < 128; i++) {
+        NSDictionary *message = readMessage(ctrl, deadline);
+        if ([message[@"kind"] isEqual:@"event"]) {
+            if ([message[@"event"] isEqual:@"state_changed"]) pending = message;
+            continue;
+        }
+        if (![message[@"kind"] isEqual:@"reply"] || ![message[@"id"] isEqual:request[@"id"]] ||
+            ![message[@"result"] isKindOfClass:NSDictionary.class]) return nil;
+        return message[@"result"];
+    }
+    return nil;
+}
+@end
+
+// The wire peer runs native third-party code. Validate its replies before
+// forwarding them or persisting opaque state. Never load a plugin in-process.
+static bool number(id v) {
+    return [v isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID() &&
+           isfinite([v doubleValue]);
+}
+static bool boolean(id v) { return v == (__bridge id)kCFBooleanTrue || v == (__bridge id)kCFBooleanFalse; }
+static bool validU32(id v) { return number(v) && [v doubleValue] == [v unsignedIntValue]; }
+static bool validID(NSString *s) {
+    if (s.length != 32) return false;
+    for (NSUInteger i = 0; i < 32; ++i) {
+        unichar c = [s characterAtIndex:i];
+        if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F')) return false;
+    }
+    return true;
+}
+
+static bool validClass(NSDictionary *row) {
+    if (![row isKindOfClass:NSDictionary.class] || !validID(text(row[@"class_id"])) ||
+        ![row[@"name"] isKindOfClass:NSString.class] || !boolean(row[@"has_sidechain"])) return false;
+    for (NSString *k in @[@"main_inputs", @"main_outputs", @"sidechain_inputs"]) if (!validU32(row[k])) return false;
+    for (NSString *k in @[@"vendor", @"version"]) if (row[k] && ![row[k] isKindOfClass:NSString.class]) return false;
+    if (row[@"subcategories"] && ![row[@"subcategories"] isKindOfClass:NSArray.class]) return false;
+    for (id v in row[@"subcategories"]) if (![v isKindOfClass:NSString.class]) return false;
+    return true;
+}
+
+static bool validParam(NSDictionary *p) {
+    if (![p isKindOfClass:NSDictionary.class] || !validU32(p[@"id"]) || !number(p[@"step_count"]) ||
+        [p[@"step_count"] intValue] != [p[@"step_count"] doubleValue]) return false;
+    for (NSString *key in @[@"title", @"display"]) if (![p[key] isKindOfClass:NSString.class]) return false;
+    for (NSString *key in @[@"short_title", @"units"]) if (p[key] && ![p[key] isKindOfClass:NSString.class]) return false;
+    for (NSString *key in @[@"value", @"default_value"]) {
+        if (!number(p[key]) || [p[key] doubleValue] < 0 || [p[key] doubleValue] > 1) return false;
+    }
+    for (NSString *key in @[@"automatable", @"read_only", @"is_bypass", @"is_list", @"hidden"])
+        if (!boolean(p[key])) return false;
+    return true;
+}
+
+static BOOL copyState(NSMutableDictionary *dst, NSDictionary *src) {
+    if (![src isKindOfClass:NSDictionary.class]) return NO;
+    for (NSString *key in @[@"state", @"controller_state"]) {
+        id value = src[key];
+        if (!value || value == NSNull.null) { [dst removeObjectForKey:key]; continue; }
+        if (![value isKindOfClass:NSString.class] || [value length] > 1398104) return NO;
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:value options:0];
+        if (!data || data.length > 1048576) return NO;
+        dst[key] = value;
+    }
+    return YES;
+}
+
+static NSMutableDictionary<NSString *, NSDictionary *> *probeCache;
+static NSMutableDictionary<NSArray *, IsoVstHost *> *hosts;
+
+static NSArray *discover(NSArray *folders) {
+    NSMutableSet *bundles = [NSMutableSet set];
+    for (NSString *folder in folders) {
+        NSString *root = canonicalDirectory(folder);
+        if (!root) continue;
+        NSDirectoryEnumerator *files = [NSFileManager.defaultManager enumeratorAtPath:root];
+        for (NSString *name in files) {
+            if (files.level > 9) { [files skipDescendants]; continue; }
+            if (![name.pathExtension.lowercaseString isEqual:@"vst3"]) continue;
+            [files skipDescendants];
+            NSString *path = allowedBundle([root stringByAppendingPathComponent:name], folders);
+            if (path) [bundles addObject:path];
+            if (bundles.count == 1024) break;
+        }
+        if (bundles.count == 1024) break;
+    }
+    return [bundles.allObjects sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static NSDictionary *probeBundle(NSString *exe, NSString *path, uint64_t deadline) {
+    IsoVstHost *host = [IsoVstHost new];
+    BOOL ok = [host launch:exe mode:@{@"kind": @"probe", @"bundle_path": path} until:deadline];
+    NSDictionary *reply = host->ready;
+    [host stop];
+    if (!ok) return @{@"error": @"isocast-vst3 probe failed or timed out"};
+    if ([reply[@"status"] isEqual:@"err"]) return @{@"error": text(reply[@"message"])};
+    NSArray *classes = reply[@"classes"];
+    if (![reply[@"status"] isEqual:@"ok"] || ![classes isKindOfClass:NSArray.class] || classes.count > 4096)
+        return @{@"error": @"Invalid VST3 probe reply"};
+    for (id row in classes) if (!validClass(row)) return @{@"error": @"Invalid VST3 class metadata"};
+    return @{@"classes": classes};
+}
+
+static NSDictionary *listPlugins(NSString *exe, NSArray *folders, BOOL local, BOOL rescan) {
+    if (!probeCache || (rescan && local)) probeCache = [NSMutableDictionary dictionary];
+    NSMutableArray *plugins = [NSMutableArray array], *failed = [NSMutableArray array];
+    uint64_t until = nanos() + 30 * NSEC_PER_SEC;
+    NSArray *paths = discover(folders);
+    for (NSString *key in probeCache.allKeys) if (![paths containsObject:key]) [probeCache removeObjectForKey:key];
+    NSUInteger bytes = 0;
+    for (NSString *path in paths) @autoreleasepool {
+        struct stat st;
+        if (stat(path.fileSystemRepresentation, &st)) continue;
+        NSArray *stamp = @[@(st.st_ino), @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec)];
+        NSDictionary *entry = probeCache[path];
+        if (![stamp isEqual:entry[@"stamp"]]) {
+            if (!exe || !local) continue;
+            if (nanos() >= until) {
+                [failed addObject:@{@"path": path, @"error": @"VST3 scan deadline reached; call vst3_list again"}];
+                continue;
+            }
+            NSDictionary *probe = probeBundle(exe, path, MIN(until, nanos() + 10 * NSEC_PER_SEC));
+            entry = @{@"stamp": stamp, @"probe": probe};
+            probeCache[path] = entry;
+        }
+        NSDictionary *probe = entry[@"probe"];
+        bytes += [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL].length;
+        if (bytes > maxFrame || plugins.count + [probe[@"classes"] count] > 4096) {
+            [probeCache removeAllObjects];
+            return failure(-32000, @"VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH");
+        }
+        if (probe[@"error"]) [failed addObject:@{@"path": path, @"error": probe[@"error"]}];
+        for (NSDictionary *row in probe[@"classes"]) {
+            NSMutableDictionary *plugin = [row mutableCopy];
+            plugin[@"path"] = path;
+            [plugins addObject:plugin];
+        }
+    }
+    [plugins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        for (NSString *key in @[@"name", @"vendor", @"class_id", @"path"]) {
+            NSComparisonResult order = [text(a[key]) caseInsensitiveCompare:text(b[key])];
+            if (order) return order;
+        }
+        return NSOrderedSame;
+    }];
+    return @{@"folders": folders, @"available": exe ? @YES : @NO, @"plugins": plugins, @"failed": failed};
+}
+
+static void discardHost(NSArray *key) {
+    [hosts[key] stop];
+    [hosts removeObjectForKey:key];
+}
+
+// A removed/replaced filter must not keep an editor, subprocess or old state.
+static void reconcileHosts(NSArray *sources) {
+    for (NSArray *key in hosts.allKeys) {
+        IsoVstHost *host = hosts[key];
+        BOOL keep = NO;
+        for (NSDictionary *source in sources) {
+            if (![source isKindOfClass:NSDictionary.class] || ![source[@"id"] isEqual:key[0]] ||
+                ![source[@"audio_filters"] isKindOfClass:NSArray.class]) continue;
+            for (NSDictionary *filter in source[@"audio_filters"]) {
+                if (![filter isKindOfClass:NSDictionary.class] || ![filter[@"kind"] isEqual:@"vst3"]) continue;
+                if ([(filter[@"id"] ?: @"vst3") isEqual:key[1]] && [host->config isEqual:filter]) keep = YES;
+            }
+        }
+        if (!keep) discardHost(key);
+    }
+}
+
+static NSDictionary *vstCall(NSString *method, NSDictionary *args) {
+    NSString *exe = helperPath();
+    NSArray *folders = vstFolders();
+    BOOL local = [args[@"local"] boolValue];
+    NSDictionary *p = [args[@"params"] isKindOfClass:NSDictionary.class] ? args[@"params"] : @{};
+    if ([method isEqual:@"vst3_list"]) return listPlugins(exe, folders, local, [p[@"rescan"] boolValue]);
+    NSDictionary *filter = args[@"config"];
+    NSArray *key = @[p[@"source"], p[@"filter"]];
+    BOOL close = [method isEqual:@"vst3_close_editor"], open = [method isEqual:@"vst3_open_editor"];
+    BOOL change = [method isEqual:@"vst3_set_param"];
+    if (!hosts) hosts = [NSMutableDictionary dictionary];
+    IsoVstHost *host = hosts[key];
+    if (host && ![host->config isEqual:filter]) { discardHost(key); host = nil; }
+    if (!host && close) return @{@"result": @{@"source": key[0], @"filter": key[1], @"open": @NO}};
+    NSString *name = text(filter[@"plugin_name"]);
+    NSString *raw = text(filter[@"plugin"]);
+    if (!name.length) name = raw.lastPathComponent.stringByDeletingPathExtension;
+    NSString *title = [NSString stringWithFormat:@"%@ — %@", name.length ? name : @"VST3", text(args[@"label"])];
+    if (!host) {
+        if (!local && !open && [filter[@"enabled"] isEqual:@NO])
+            return failure(-32001, @"VST3 filter is disabled; enable it first to access its parameters");
+        if (!raw.length) return failure(-32000, [NSString stringWithFormat:@"VST3 filter %@/%@ has no plugin chosen", key[0], key[1]]);
+        if (!exe) return failure(-32003, @"Install isocast-vst3 beside isocastd or set ISOCAST_VST3_BIN to a trusted executable.");
+        NSString *path = allowedBundle(raw, folders);
+        if (!path) return failure(-32000, @"VST3 plugin not found in the allowed folders; give an absolute .vst3 bundle path from `isocast vst3 list`");
+        if (hosts.count >= maxHosts) return failure(-32001, @"VST3 helper limit reached");
+        NSMutableDictionary *mode = [@{@"kind": @"host", @"bundle_path": path, @"sample_rate": @48000,
+            @"max_block_size": @480, @"sidechain_enabled": text(filter[@"sidechain_source"]).length ? @YES : @NO, @"title": title} mutableCopy];
+        if (filter[@"class_id"] && filter[@"class_id"] != NSNull.null) {
+            NSString *uid = text(filter[@"class_id"]).uppercaseString;
+            if (!validID(uid)) return failure(-32602, @"audio_filters.class_id: expected 32 hexadecimal digits");
+            mode[@"class_id"] = uid;
+        }
+        if (!copyState(mode, filter)) return failure(-32602, @"audio_filters: expected base64 state up to 1 MiB");
+        host = [IsoVstHost new];
+        if (![host launch:exe mode:mode until:nanos() + 10 * NSEC_PER_SEC])
+            return failure(-32000, @"isocast-vst3: helper failed to initialize or timed out");
+        NSDictionary *hello = host->ready;
+        if (![hello[@"kind"] isEqual:@"ready"] || !validClass(hello[@"class"]) ||
+            !validU32(hello[@"latency_samples"]) || [hello[@"latency_samples"] unsignedIntValue] > 48000 ||
+            (mode[@"class_id"] && ![mode[@"class_id"] isEqual:hello[@"class"][@"class_id"]])) {
+            [host stop];
+            NSString *error = text(hello[@"message"]);
+            return failure(-32000, error.length ? error : @"isocast-vst3: invalid ready message");
+        }
+        host->config = filter;
+        hosts[key] = host;
+    }
+    NSDictionary *cmd = change ? @{@"cmd": @"set_param", @"param_id": p[@"param_id"], @"value": p[@"value"]} :
+        open ? @{@"cmd": @"open_editor", @"title": title} : close ? @{@"cmd": @"close_editor"} : @{@"cmd": @"get_params"};
+    NSDictionary *reply = [host command:cmd];
+    NSString *status = text(reply[@"status"]);
+    if ([status isEqual:@"err"]) return failure(change ? -32602 : -32000, text(reply[@"message"]));
+    NSMutableDictionary *result = [@{@"source": key[0], @"filter": key[1]} mutableCopy];
+    NSDictionary *snapshot = host->pending;
+    host->pending = nil;
+    if (change) {
+        if (![status isEqual:@"param_set"] || !validParam(reply[@"param"]) ||
+            ![reply[@"param"][@"id"] isEqual:p[@"param_id"]] || ![reply[@"snapshot"] isKindOfClass:NSDictionary.class]) goto invalid;
+        result = reply[@"param"];
+        snapshot = reply[@"snapshot"];
+    } else if (close || open) {
+        if (![status isEqual:@"editor"] || !boolean(reply[@"open"])) goto invalid;
+        result[@"open"] = reply[@"open"];
+        for (NSString *k in @[@"width", @"height"]) {
+            if (!reply[k]) continue;
+            if (!validU32(reply[k])) goto invalid;
+            result[k] = reply[k];
+        }
+    } else {
+        NSDictionary *cls = host->ready[@"class"];
+        NSArray *params = reply[@"params"];
+        if (![status isEqual:@"params"] || ![params isKindOfClass:NSArray.class] || params.count > 4096 ||
+            !boolean(reply[@"editor_open"]) || !validU32(reply[@"latency_samples"]) || [reply[@"latency_samples"] unsignedIntValue] > 48000) goto invalid;
+        for (id param in params) if (!validParam(param)) goto invalid;
+        [result addEntriesFromDictionary:@{@"plugin_name": cls[@"name"], @"class_id": cls[@"class_id"],
+            @"running": @YES, @"editor_open": reply[@"editor_open"], @"has_sidechain": cls[@"has_sidechain"],
+            @"latency_samples": reply[@"latency_samples"], @"params": params}];
+    }
+    if (snapshot) {
+        NSMutableDictionary *next = [filter mutableCopy];
+        if (!copyState(next, snapshot)) goto invalid;
+        host->config = next;
+        return @{@"result": result, @"snapshot": snapshot};
+    }
+    return @{@"result": result};
+invalid:
+    discardHost(key);
+    return failure(-32000, @"isocast-vst3: unexpected, malformed or timed-out control reply");
+}
+
+uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
+    @autoreleasepool {
+        NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        if ([method isEqual:@"os_close"]) {
+            stopCamera();
+            reconcileHosts(@[]);
+            probeCache = nil;
+            return 0;
+        }
+        if ([method isEqual:@"sync_vst3"] && !hosts.count) return 0;
+        NSData *input = [NSData dataWithBytesNoCopy:(void *)json length:len freeWhenDone:NO];
+        id args = [NSJSONSerialization JSONObjectWithData:input options:0 error:NULL];
+        if (![args isKindOfClass:NSDictionary.class]) return 0;
+        if ([method isEqual:@"sync_vst3"]) {
+            reconcileHosts(args[@"sources"]);
+            return 0;
+        }
+        NSDictionary *result;
+        if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
+        else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);
+        else result = permissionCall(method, args);
+        NSData *body = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingWithoutEscapingSlashes error:NULL];
+        if (body.length > capacity) body = [NSJSONSerialization dataWithJSONObject:failure(-32000, @"Platform reply exceeds the size limit") options:0 error:NULL];
+        if (!body.length || body.length > capacity) return 0;
+        memcpy(dst, body.bytes, body.length);
+        return body.length;
+    }
+}

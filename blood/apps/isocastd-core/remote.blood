@@ -1,0 +1,204 @@
+namespace isocastd_core
+
+// isocast/2 only: TLS 1.3, Ed25519 certificates, pinned SubjectPublicKeyInfo,
+// exact build Hello, then LF-delimited JSON-RPisocast.control. No isocast/1 RPK or SPAKE2.
+// During a local pairing window only, PAIR <hex DER>\n can precede TLS.
+// It supplies an untrusted public anchor, never a code or an authorization.
+// Require the corresponding private key in mTLS, then a single-use ticket
+// inside that authenticated connection. Normal reconnects start with TLS.
+priv struct RemoteServer {
+    listener: u64 = 0, port: u16 = 47470, db: isocast.remote.TrustStore = isocast.remote.TrustStore.new(),
+    identity: std.json.Value = .Null, certs: std.json.Value = .Null, ticket: [u8; 16] = [0; 16],
+    until: u64 = 0, attempts: u32 = 0, retry: u64 = 0, error: str = "",
+}
+
+priv linear struct RemoteSlot {
+    fd: u64 = 0, tls: Option<tlsx.Conn> = .None, encrypted: Option<ipc.Outbox> = .None,
+    start: u64 = 0, preface: Vec<u8> = [], anchor: Vec<u8> = [], ready: bool = false, paired: bool = false,
+}
+
+priv fn close_slot(mut slot: RemoteSlot) needs { tlsx.Tls } {
+    if slot.tls.take() is .Some(c) { tlsx.Tls.close(move c) }
+    slot.fd = 0
+    slot.preface.clear()
+    slot.anchor.clear()
+    slot.ready = false
+    slot.paired = false
+    slot.encrypted = .None
+}
+
+priv fn dispose_slot(move slot: RemoteSlot) needs { tlsx.Tls } {
+    let RemoteSlot { tls, .. } = move slot
+    if move tls is .Some(c) { tlsx.Tls.close(move c) }
+}
+
+priv fn der_field(tag: u8, body: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = [tag]
+    if body.len() < 128 { v.push(body.len().to_u8()) }
+    else if body.len() < 256 { v.push(129); v.push(body.len().to_u8()) }
+    else { v.push(130); v.push_u16_be(body.len().to_u16()) }
+    v.push_bytes(body)
+    v
+}
+
+// RFC 8410 AlgorithmIdentifier has absent parameters. The fixed DN is a
+// label only; clients verify the out-of-band fingerprint, never this name.
+priv fn remote_identity(s: Server, create: bool) -> tlsx.Identity
+    needs { Host, secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let seed = [0u8; 32]
+    defer { for i in 0..32 { seed[i] = 0 } }
+    let name = "isocast-remote-ed25519"
+    if saved_secret(s, name) is .Some(saved) {
+        defer saved.wipe()
+        if saved.expose().len() != 32 { fail wrong_state("remote: invalid identity") }
+        let _ = std.slice.copy_bytes(mut seed, saved.expose())
+    } else {
+        if !create || !s.remote.identity.is_null() { fail wrong_state("remote: identity unavailable") }
+        Host.random(mut seed)
+        if seed == [0u8; 32] { fail wrong_state("remote: secure random unavailable") }
+        let secret = secrets.Secret.new(seed)
+        defer secret.wipe()
+        if !persist_secret(s, name, secret, false) { fail wrong_state("remote: cannot save identity") }
+    }
+    let alg: Vec<u8> = [48,5,6,3,43,101,112]
+    let spki: Vec<u8> = [48,42]
+    spki.push_bytes(alg)
+    spki.push_bytes([3,33,0])
+    spki.push_bytes(std.crypto.ed25519_public(seed))
+    let dn: Vec<u8> = [48,18,49,16,48,14,6,3,85,4,3,12,7]
+    dn.push_bytes("Isocast")
+    let tbs: Vec<u8> = [160,3,2,1,2,2,1,1]
+    tbs.push_bytes(alg)
+    tbs.push_bytes(dn)
+    tbs.push_bytes([48,30,23,13])
+    tbs.push_bytes("200101000000Z")
+    tbs.push_bytes([23,13])
+    tbs.push_bytes("491231235959Z")
+    tbs.push_bytes(dn)
+    tbs.push_bytes(spki)
+    let signed = der_field(48, tbs)
+    let signature = std.crypto.ed25519_sign_bytes(seed, signed)
+    signed.push_bytes(alg)
+    signed.push_bytes([3,65,0])
+    signed.push_bytes(signature)
+    let key: Vec<u8> = [48,46,2,1,0]
+    key.push_bytes(alg)
+    key.push_bytes([4,34,4,32])
+    key.push_bytes(seed)
+    tlsx.Identity { cert_chain_der: [der_field(48, signed)], key_pkcs8_der: std.crypto.Secret.new(move key) }
+}
+
+priv fn cert_pin(der: Vec<u8>) -> isocast.remote.Fingerprint fails { isocast.proto.RpcError } {
+    let cert = tls.Cert.parse(der) ?? fail isocast.proto.invalid("remote: invalid X.509 certificate")
+    if !(cert.key is .Ed25519 { .. }) { fail isocast.proto.invalid("remote: expected an Ed25519 key") }
+    isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(der.view_span(cert.spki)))
+}
+
+priv fn persist_trust(s: Server, db: isocast.remote.TrustStore, certs: std.json.Value, port: u16, identity: std.json.Value)
+    needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let doc = isocast.proto.object([("trust", isocast.proto.parse_json(db.to_json())?), ("peers", certs.clone()), ("identity", identity.clone()), ("port", isocast.proto.value(port))])
+    atomic("${s.book.dir}/remote.json", doc.encode()) ?? fail wrong_state("remote: cannot persist trust")
+}
+
+priv fn restore_remote(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor, std.sys.Fs } fails { Fault } {
+    let path = "${s.book.dir}/remote.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let doc = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? fail fault("remote: invalid trust settings")
+    let db = isocast.remote.TrustStore.from_json(isocast.proto.get(doc, "trust").encode()) ?? fail fault("remote: invalid trust store")
+    s.remote.port = loopback_port(doc, 47470) ?? fail fault("remote: invalid port")
+    s.remote.identity = isocast.proto.get(doc, "identity")
+    s.remote.certs = isocast.proto.get(doc, "peers")
+    for peer in db.list() {
+        let data = isocast.proto.get(s.remote.certs, peer.pin.hex())
+        let der = std.enc.hex_decode_vec(isocast.proto.text(data, "der", "")) ?? fail fault("remote: invalid peer")
+        let pin = cert_pin(der) ?? fail fault("remote: invalid certificate")
+        if !peer.pin.ct_eq(pin) { fail fault("remote: peer pin mismatch") }
+    }
+    if db.is_enabled() && !s.remote.identity.is_object() { fail fault("remote: missing identity") }
+    if db.is_enabled() {
+        s.remote.listener = listen_local(mut io, s.remote.port) ?? { s.remote.error = "remote: port unavailable"; 0u64 }
+    }
+    s.remote.db = db
+}
+
+priv fn cancel_window(mut r: RemoteServer) {
+    r.until = 0
+    r.retry = 0
+    r.attempts = 0
+    r.ticket = [0; 16]
+}
+
+priv fn remote_clients(s: Server) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for peer in s.remote.db.list() {
+        let id = peer.pin.hex()
+        let n = 0u64
+        for client in s.clients { if !client.drop && client.remote_id == id && client.access.is_some() { n += 1 } }
+        let info = isocast.proto.get(s.remote.certs, id)
+        rows.push(isocast.proto.object([("id", isocast.proto.string(id)), ("spki", isocast.proto.string(peer.pin.format())), ("name", isocast.proto.string(peer.label)),
+            ("paired_at", isocast.proto.get(info, "time")), ("last_seen", isocast.proto.get(info, "seen")), ("address", .Null), ("connections", isocast.proto.value(n))]))
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json.Value)
+    -> std.json.Value needs { secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { isocast.proto.RpcError } {
+    let now = micros()/1000000
+    if now >= s.remote.until { cancel_window(mut s.remote) }
+    if method == "remote_pair_finish" { fail isocast.proto.denied("remote_pair_finish requires the dedicated TLS-bound isocast/2 pairing exchange") }
+    if method == "remote_enable" || method == "remote_disable" {
+        let db = s.remote.db.clone()
+        let port = loopback_port(p, s.remote.port)?
+        let identity = s.remote.identity.clone()
+        let fd = 0u64
+        if method == "remote_enable" {
+            db.enable("127.0.0.1", false) ?? fail isocast.proto.invalid("bind: invalid address")
+            let id = remote_identity(s, true)?
+            defer id.wipe()
+            let pin = cert_pin(id.cert_chain_der[0])?
+            if !identity.is_null() && isocast.proto.text(identity, "id", "") != pin.hex() { fail wrong_state("remote: identity mismatch") }
+            identity = isocast.proto.object([("name", isocast.proto.string("Isocast")), ("id", isocast.proto.string(pin.hex())), ("spki", isocast.proto.string(pin.format()))])
+            fd = if port == s.remote.port && s.remote.listener != 0 { s.remote.listener } else { listen_local(mut io, port)? }
+        } else {
+            let pairing = isocast.remote.Pairing.new()
+            db.disable(mut pairing)
+            pairing.close()
+        }
+        errdefer { if fd != 0 && fd != s.remote.listener { reactor.Reactor.close_handle(mut io, fd) ?? () } }
+        persist_trust(s, db, s.remote.certs, port, identity)?
+        if s.remote.listener != fd {
+            if s.remote.listener != 0 { reactor.Reactor.close_handle(mut io, s.remote.listener) ?? () }
+            for peer in mut s.clients { if peer.remote { peer.drop = true } }
+            cancel_window(mut s.remote)
+        }
+        s.remote.listener = fd
+        s.remote.port = port
+        s.remote.db = db
+        s.remote.identity = identity
+        s.remote.error = ""
+    }
+    let address = "127.0.0.1:${s.remote.port}"
+    if method == "remote_pair_begin" {
+        if s.remote.listener == 0 { fail wrong_state("remote: enable the listener before pairing") }
+        cancel_window(mut s.remote)
+        Host.random(mut s.remote.ticket)
+        if s.remote.ticket == [0u8; 16] { fail wrong_state("remote: secure random unavailable") }
+        s.remote.until = now+isocast.remote.MAX_TTL_SECONDS
+        return isocast.proto.object([("address", isocast.proto.string(address)), ("identity", s.remote.identity.clone()), ("code", isocast.proto.string(std.enc.hex_str(s.remote.ticket))),
+            ("expires_in_seconds", isocast.proto.value(isocast.remote.MAX_TTL_SECONDS))])
+    }
+    if method == "remote_revoke" {
+        let pin = isocast.remote.Fingerprint.parse(isocast.proto.text(p, "client_id", "")) ?? fail isocast.proto.invalid("client_id: expected a paired client")
+        let db = s.remote.db.clone()
+        if !db.revoke(pin) { fail isocast.proto.invalid("client_id: unknown peer") }
+        let next = assigned(s.remote.certs, pin.hex(), .Null)
+        persist_trust(s, db, next, s.remote.port, s.remote.identity)?
+        s.remote.db = db
+        s.remote.certs = next
+        for c in mut s.clients { if c.remote_id == pin.hex() { c.drop = true } }
+    }
+    if method == "remote_clients" || method == "remote_revoke" { return remote_clients(s) }
+    isocast.proto.object([("enabled", isocast.proto.value(s.remote.db.is_enabled())), ("running", isocast.proto.value(s.remote.listener != 0)),
+        ("address", if s.remote.listener == 0 { .Null } else { isocast.proto.string(address) }), ("identity", s.remote.identity.clone()),
+        ("error", if s.remote.error.is_empty() { .Null } else { isocast.proto.string(s.remote.error) }), ("pairing_open", isocast.proto.value(now < s.remote.until))])
+}

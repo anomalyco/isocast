@@ -14,7 +14,7 @@ priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, version:
 }
 
 priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
-    needs { secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage,
+    needs { Worker, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage,
         reactor.Reactor } fails { Fault } {
     let .Some(i) = (s.clients.find_index { peer => peer.fd == fd }) else { return }
     let buf = [0u8; 16384]
@@ -35,7 +35,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
     let i = 0u64
     while i < s.clients.len() {
         let fd = s.clients[i].fd
-        if !s.clients[i].out.is_empty() {
+        if !s.clients[i].remote && !s.clients[i].out.is_empty() {
             let drained = flush_queue(mut io, fd, mut s.clients[i].out) ?? { s.clients[i].drop = true; true }
             if s.clients[i].pending == drained {
                 let mode = if drained { reactor.Interest.Read } else { reactor.Interest.ReadWrite }
@@ -66,8 +66,8 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
     }
 }
 
-priv fn poll(mut s: Server, mut io: reactor.Loop)
-    needs { secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
+priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>)
+    needs { Worker, tlsx.Tls, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
     supervise(mut s, mut io)
     let timeout = -1i32
@@ -101,6 +101,19 @@ priv fn poll(mut s: Server, mut io: reactor.Loop)
         let wait = std.num.min(s.retry_at.saturating_sub(Host.wall()), 60000u64).to_i32()
         if timeout < 0 || wait < timeout { timeout = wait }
     }
+    for c in s.clients {
+        if !c.remote { continue }
+        if c.drop || (!c.out.is_empty() && !c.pending) { timeout = 0 }
+        else if c.access.is_none() && (timeout < 0 || timeout > 500) { timeout = 500 }
+    }
+    if s.remote.until != 0 && (timeout < 0 || timeout > 1000) { timeout = 1000 }
+    for client in s.ws.clients {
+        if client.session.next_deadline_ms() is .Some(deadline) {
+            let ms = std.num.min(10000u64, deadline.saturating_sub(micros()/1000)).to_i32()
+            if timeout < 0 || ms < timeout { timeout = ms }
+        }
+    }
+    if s.calibration.start != 0 && (timeout < 0 || timeout > 250) { timeout = 250 }
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
     let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
@@ -131,8 +144,28 @@ priv fn poll(mut s: Server, mut io: reactor.Loop)
             }
             continue
         }
+        if fd != 0 && (s.ws.clients.find_index { c => c.fd == fd }) is .Some(j) {
+            if event is .Closed { .. } { s.ws.clients[j].drop = true }
+            if event is .Readable { .. } && !s.ws.clients[j].closing {
+                let bytes = [0u8; 16384]
+                match reactor.Reactor.read(mut io, fd, mut bytes) ?? reactor.IoStatus.Eof {
+                    .Bytes(n) => ws_feed(mut s, j, bytes[0..n])?,
+                    .Eof => s.ws.clients[j].drop = true,
+                    _ => {},
+                }
+            }
+            continue
+        }
         match event {
             .Accepted { listener, conn, peer } => {
+                if listener == s.remote.listener {
+                    if !remote_accept(mut s, mut remote, conn) { reactor.Reactor.close_handle(mut io, conn) ?? () }
+                    continue
+                }
+                if listener == s.ws.listener {
+                    if !ws_accept(mut s, conn) { reactor.Reactor.close_handle(mut io, conn) ?? () }
+                    continue
+                }
                 let scope = if listener == s.local { 0u64 } else { listener }
                 if scope == 0 && peer is .Some(local) && local.pid is .Some(pid) {
                     for ext in s.extensions {
@@ -151,14 +184,20 @@ priv fn poll(mut s: Server, mut io: reactor.Loop)
                 let pid = if peer is .Some(cred) && cred.is_same_user { cred.pid ?? 0 } else { 0u32 }
                 s.clients.push(Client { fd: conn, line, out, scope, pid })
             },
-            .Readable { conn } => receive(mut s, mut io, conn)?,
+            .Readable { conn } => {
+                if (s.clients.find_index { c => c.remote && c.fd == conn }) is .Some(j) { s.clients[j].readable = true }
+                else { receive(mut s, mut io, conn)? }
+            },
             .Closed { conn, .. } => { for peer in mut s.clients { if peer.fd == conn { peer.drop = true } } },
             _ => {},
         }
     }
+    pump_remote(mut s, mut io, mut remote)
     pump_chat(mut s)
     fire_cues(mut s)?
     process_shots(mut s)?
+    ws_flush(mut s, mut io)?
+    finish_calibration(mut s, io)
 }
 
 priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
@@ -275,7 +314,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
     while b.notes.try_recv() is .Ok(msg) { message(mut s, msg)? }
 }
 
-priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, b: Bridge)
+priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, b: Bridge)
     needs { Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
@@ -294,7 +333,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
             let result = try {
-                poll(mut s, mut io)?
+                poll(mut s, mut io, mut remote)?
                 viewers(mut s, mut io, mut slots)
                 inbox(mut s, mut io, mut slots, b)?
                 refresh_plugins(mut s, mut io)
@@ -358,8 +397,20 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let s = Server { env_key, local, book, ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
     s.demand.data_version = Host.wall()*1000
     defer Host.ring_close()
+    defer { let _ = Host.os_rpc("os_close", "{}") }
     defer { s.key.wipe() }
     open_book(mut s)?
+    let remote = Vec.new_linear<RemoteSlot>()
+    for _ in 0..16 { let slot = RemoteSlot {}; remote.push_linear(move slot) }
+    defer { Vec.drain_with(move remote) { move slot => dispose_slot(move slot) } }
+    restore_remote(mut s, mut io)?
+    restore_websocket(mut s, mut io)
+    let text = std.sys.Fs.read_text("${s.book.dir}/calibration.json") ?? ""
+    if !text.is_empty() {
+        let saved = std.json.Value.parse(text) ?? .Null
+        s.calibration.profile = isocast.proto.get(saved, "profile")
+        s.calibration.pixels = isocast.proto.get(saved, "pixels").as_f64() ?? 0.0
+    }
     // Restoring a collection may replace the controller. Its capture
     // backend belongs to this process, never to the saved collection.
     if platform.devices.is_object() { s.ctl.snapshot.devices = platform.devices.clone() }
@@ -385,9 +436,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         if s.demand.running {
             let b = bridge(io.waker())?
             defer release_bridge(move b)
-            active(mut s, mut io, mut tls, mut slots, b)?
+            active(mut s, mut io, mut tls, mut slots, mut remote, b)?
         } else {
-            poll(mut s, mut io)?
+            poll(mut s, mut io, mut remote)?
             viewers(mut s, mut io, mut slots)
             network(mut s, mut io, mut tls)?
             flush_clients(mut s, mut io)
