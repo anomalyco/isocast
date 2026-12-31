@@ -12,7 +12,12 @@ param(
     [string]$TimestampUrl,
     [string]$CameraX64,
     [string]$CameraX86,
-    [switch]$AllowTestUpdater
+    [switch]$AllowTestUpdater,
+    [string]$BloodDir = $env:ISOCAST_BLOOD_DIR,
+    [string]$EngineTarget = $env:ISOCAST_ENGINE_TARGET,
+    [string]$AppTarget = $env:ISOCAST_APP_TARGET,
+    [string]$CliTarget = $env:ISOCAST_CLI_TARGET,
+    [string]$BloodBundle = $env:ISOCAST_BLOOD_BUNDLE
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -35,20 +40,41 @@ function Assert-Signature([string]$Path) {
 }
 $BinDir = (Resolve-Path $BinDir).Path
 $CrtDir = (Resolve-Path $CrtDir).Path
-$appTarget = 'isocast-rune'
-# Payload name -> Cargo binary. The app is installed as isocast-ui.exe: the
+if (-not $EngineTarget) { $EngineTarget = 'isocastd' }
+if (-not $AppTarget) { $AppTarget = 'isocast-rune' }
+if (-not $CliTarget) { $CliTarget = 'isocast' }
+if (-not $BloodBundle) { $BloodBundle = '0' }
+if ($EngineTarget -cnotin 'isocastd', 'isocastd-blood') { throw 'ISOCAST_ENGINE_TARGET must be isocastd or isocastd-blood' }
+if ($AppTarget -cnotin 'isocast-rune', 'isocast-ui-blood') { throw 'ISOCAST_APP_TARGET must be isocast-rune or isocast-ui-blood' }
+if ($CliTarget -cnotin 'isocast', 'isocast-ctl') { throw 'ISOCAST_CLI_TARGET must be isocast or isocast-ctl' }
+if ($BloodBundle -cnotin '0', '1') { throw 'ISOCAST_BLOOD_BUNDLE must be 0 or 1' }
+if ($EngineTarget -eq 'isocastd-blood' -or $AppTarget -eq 'isocast-ui-blood' -or $CliTarget -eq 'isocast-ctl' -or $BloodBundle -eq '1') {
+    if (-not $BloodDir) { throw 'Set ISOCAST_BLOOD_DIR or -BloodDir to the Blood build output' }
+    $BloodDir = (Resolve-Path -LiteralPath $BloodDir).Path
+}
+# Payload name -> source path. The app is installed as isocast-ui.exe: the
 # shortcut, the updater and rollback all start it by that name.
 # isocastd starts its capture, browser and VST3 helpers from its own folder.
 $executables = [ordered]@{
-    'isocast.exe' = 'isocast.exe'
-    'isocastd.exe' = 'isocastd.exe'
-    'isocast-ui.exe' = "$appTarget.exe"
-    'isocast-capture.exe' = 'isocast-capture.exe'
-    'isocast-browser.exe' = 'isocast-browser.exe'
-    'isocast-vst3.exe' = 'isocast-vst3.exe'
+    'isocast.exe' = "$BinDir\isocast.exe"
+    'isocastd.exe' = "$BinDir\isocastd.exe"
+    'isocast-ui.exe' = "$BinDir\isocast-rune.exe"
+    'isocast-capture.exe' = "$BinDir\isocast-capture.exe"
+    'isocast-browser.exe' = "$BinDir\isocast-browser.exe"
+    'isocast-vst3.exe' = "$BinDir\isocast-vst3.exe"
 }
-foreach ($name in $executables.Values) {
-    if (-not (Test-Path -LiteralPath "$BinDir\$name" -PathType Leaf)) { throw "Missing executable: $BinDir\$name" }
+if ($EngineTarget -eq 'isocastd-blood') { $executables['isocastd.exe'] = "$BloodDir\$EngineTarget.exe" }
+if ($CliTarget -eq 'isocast-ctl') { $executables['isocast.exe'] = "$BloodDir\$CliTarget.exe" }
+if ($BloodBundle -eq '1') { $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe" }
+if ($AppTarget -eq 'isocast-ui-blood') {
+    $executables['isocast-ui.exe'] = "$BloodDir\$AppTarget.exe"
+    $fontDir = "$BloodDir\fonts"
+    if (-not (Test-Path -LiteralPath $fontDir -PathType Container)) { $fontDir = "$repo\assets\fonts" }
+    $fonts = @(Get-ChildItem -LiteralPath $fontDir -File | Where-Object { $_.Extension -eq '.ttf' -or $_.Name -like 'LICENSE-*' })
+    if (-not ($fonts | Where-Object { $_.Extension -eq '.ttf' })) { throw "Missing bundled fonts: $fontDir" }
+}
+foreach ($source in $executables.Values) {
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing executable: $source" }
 }
 if (-not (Test-Path "$CrtDir\vcruntime140.dll")) { throw 'CrtDir must be the x64 Microsoft Visual C++ redistributable CRT directory' }
 if (Test-Path $OutputDir) { throw 'OutputDir must not exist; keep each package build separate' }
@@ -71,7 +97,11 @@ if (-not (Test-Path "$compilerDir\ISCC.exe")) {
     if ($process.ExitCode -ne 0) { throw "Inno Setup compiler installation failed: $($process.ExitCode)" }
 }
 foreach ($name in $executables.Keys) {
-    Copy-Item -LiteralPath "$BinDir\$($executables[$name])" -Destination "$payload\$name"
+    Copy-Item -LiteralPath $executables[$name] -Destination "$payload\$name"
+}
+if ($AppTarget -eq 'isocast-ui-blood') {
+    New-Item -ItemType Directory "$payload\fonts" | Out-Null
+    foreach ($font in $fonts) { Copy-Item -LiteralPath $font.FullName -Destination "$payload\fonts" }
 }
 # App-local CRT avoids the machine-wide redistributable's admin prompt.
 Copy-Item "$CrtDir\*.dll" $payload
@@ -143,9 +173,14 @@ foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES')) {
 $files = @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object {
     [ordered]@{ name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })
+if ($AppTarget -eq 'isocast-ui-blood') {
+    $files += @(Get-ChildItem -LiteralPath "$payload\fonts" -File | Sort-Object Name | ForEach-Object {
+        [ordered]@{ name="fonts/$($_.Name)"; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+    })
+}
 $metadata = [ordered]@{
     version=$Version
-    app_target=$appTarget
+    app_target=$AppTarget
     architecture='x64'
     signed=$sign
     certificate_thumbprint=$CertificateThumbprint
@@ -157,6 +192,8 @@ $metadata = [ordered]@{
     compiler_download_sha256=$innoHash
     files=$files
 }
+if ($EngineTarget -ne 'isocastd') { $metadata['engine_target'] = $EngineTarget }
+if ($CliTarget -ne 'isocast') { $metadata['cli_target'] = $CliTarget }
 $metadata | ConvertTo-Json -Depth 4 | Set-Content "$payload\package.json" -Encoding UTF8
 # Ship the exact same signed-or-unsigned payload loose and in the installer.
 $portable = "$OutputDir\Isocast-$Version-windows-x64-portable.zip"
@@ -164,6 +201,7 @@ Compress-Archive -Path "$payload\*" -DestinationPath $portable
 $portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$portable.sha256", "$portableHash  $([IO.Path]::GetFileName($portable))`n", [Text.Encoding]::ASCII)
 $arguments = @("/DAppVersion=$Version", "/DPayloadDir=$payload", "/DOutputDir=$OutputDir", "/DIconFile=$repo\crates\isocast-rune\windows\isocast.ico")
+if ($AppTarget -eq 'isocast-ui-blood') { $arguments += '/DBundledFonts=1' }
 if ($sign) {
     # Inno's $q/$f placeholders quote both executable and signing input. It
     # signs the generated uninstaller as well as Setup, before our final hash.

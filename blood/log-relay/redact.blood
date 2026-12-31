@@ -21,8 +21,8 @@ priv struct Redactor {
     pub salt: std.bytes.Bytes,
     pub has_salt: bool,
     pub salt_failed: bool,
-    pub in_pem: bool,
-    pub pem_lines: u64,
+    pub pem_label: std.bytes.Bytes,
+    pub pem_dashed: bool,
     pub buf_a: std.bytes.Bytes,
     pub buf_b: std.bytes.Bytes,
 }
@@ -35,8 +35,8 @@ priv fn redactor_new(key: std.crypto.SipKey, home: str) -> Redactor {
         salt: std.bytes.Bytes.new(),
         has_salt: false,
         salt_failed: false,
-        in_pem: false,
-        pem_lines: 0,
+        pem_label: std.bytes.Bytes.with_capacity(84),
+        pem_dashed: false,
         buf_a: std.bytes.Bytes.with_capacity(4096),
         buf_b: std.bytes.Bytes.with_capacity(4096),
     }
@@ -51,8 +51,8 @@ priv fn redactor_clear(mut r: Redactor) {
     r.buf_b.zeroize()
     r.buf_b.clear()
     r.has_salt = false
-    r.in_pem = false
-    r.pem_lines = 0
+    r.pem_label.clear()
+    r.pem_dashed = false
 }
 
 priv fn scrub_usb_into(mut r: Redactor, src: [u8], mut dst: std.bytes.Bytes) -> bool
@@ -143,7 +143,7 @@ priv fn scrub_bt_into(mut r: Redactor, src: [u8], mut dst: std.bytes.Bytes) -> b
 priv fn prescan(r: Redactor, src: [u8]) -> u32 {
     let n = src.len()
     let flags: u32 = 0
-    if r.in_pem { flags = flags | F_PEM }
+    if !r.pem_label.is_empty() { flags = flags | F_PEM }
     let has_long = !r.secrets.long_list.is_empty() && n >= r.secrets.min_long
     if n < 4 && !r.secrets.short_list.is_empty() { flags = flags | F_SECRET }
     let has_home = !r.home.is_empty() && n >= r.home.len()
@@ -195,6 +195,15 @@ priv fn prescan(r: Redactor, src: [u8]) -> u32 {
     flags
 }
 
+/// Text withheld for another reason can still open a block whose body
+/// continues on later, otherwise printable lines.
+priv fn observe_pem(mut r: Redactor, line: [u8]) {
+    if !r.pem_label.is_empty() || find_lit(line, 0, "BEGIN ") < line.len() {
+        let _ = scrub_pem_into(mut r.pem_label, mut r.pem_dashed, line, mut r.buf_a)
+        r.buf_a.zeroize()
+    }
+}
+
 /// Redact `raw` (one line, with or without trailing `\n`) and append the
 /// JSON-escaped string (with surrounding quotes) to `out`. Zero heap
 /// allocations on steady-state lines once scratch buffers fit the line.
@@ -228,6 +237,15 @@ priv fn redact_push_json(mut r: Redactor, raw: [u8], mut out: std.bytes.Bytes)
         r.buf_b = move b
         return
     }
+    // Observe openings before window-title or known-secret replacement can
+    // erase them. A continuation stays closed across malformed body lines.
+    if (flags & F_PEM) != 0 {
+        if which == 0 {
+            if scrub_pem_into(mut r.pem_label, mut r.pem_dashed, trimmed, mut a) { which = 1 }
+        } else {
+            if scrub_pem_into(mut r.pem_label, mut r.pem_dashed, a.view_of(), mut b) { which = 2 }
+        }
+    }
     if (flags & F_SEMI_OR_Q) != 0 {
         if which == 0 {
             if scrub_windows_into(trimmed, mut a) { which = 1 }
@@ -237,21 +255,7 @@ priv fn redact_push_json(mut r: Redactor, raw: [u8], mut out: std.bytes.Bytes)
             if scrub_windows_into(b.view_of(), mut a) { which = 1 }
         }
     }
-    // Run PEM and fixed-format tokens before known-secret replacement so a
-    // short seeded secret (e.g. "abcd") cannot split a `live_`/AWS/JWT token.
-    if (flags & F_PEM) != 0 {
-        let ip = r.in_pem
-        let pl = r.pem_lines
-        if which == 0 {
-            if scrub_pem_into(mut ip, mut pl, trimmed, mut a) { which = 1 }
-        } else if which == 1 {
-            if scrub_pem_into(mut ip, mut pl, a.view_of(), mut b) { which = 2 }
-        } else {
-            if scrub_pem_into(mut ip, mut pl, b.view_of(), mut a) { which = 1 }
-        }
-        r.in_pem = ip
-        r.pem_lines = pl
-    }
+    // Fixed-format tokens also precede known-secret replacement.
     if (flags & F_FIXED) != 0 {
         if which == 0 {
             if scrub_fixed_into(trimmed, mut a) { which = 1 }
@@ -339,28 +343,63 @@ priv fn redact_str_for_test(mut r: Redactor, input: str) -> str
 test "longest-first and overlapping secrets plus owner cap (D07-06)" {
     provide { std.sys.Random.Live } {
         let r = redactor_new(std.crypto.SipKey.random()?, "/home/tester")
-        secrets_remember(mut r.secrets, "svc", "a", "abcd")
-        secrets_remember(mut r.secrets, "svc", "b", "abcdefghij")
-        secrets_learn(mut r.secrets, "xxabcd")
-        secrets_learn(mut r.secrets, "z9")
+        assert secrets_remember(mut r.secrets, "svc", "a", "abcd")
+        assert secrets_remember(mut r.secrets, "svc", "b", "abcdefghij")
+        assert secrets_learn(mut r.secrets, "xxabcd")
+        assert secrets_learn(mut r.secrets, "z9")
         assert redact_str_for_test(mut r, "got abcdefghij ok")? == "got [redacted] ok"
         assert redact_str_for_test(mut r, "got xxabcdefghij ok")? == "got [redacted] ok"
         assert redact_str_for_test(mut r, "z9")? == "[redacted]"
         assert redact_str_for_test(mut r, "keep z9 inline")? == "keep z9 inline"
         // Owner retains current + 2 previous (evicts oldest on 4th).
-        secrets_remember(mut r.secrets, "s", "u", "sec_one_1111")
-        secrets_remember(mut r.secrets, "s", "u", "sec_two_2222")
-        secrets_remember(mut r.secrets, "s", "u", "sec_thr_3333")
-        secrets_remember(mut r.secrets, "s", "u", "sec_for_4444")
+        assert secrets_remember(mut r.secrets, "s", "u", "sec_one_1111")
+        assert secrets_remember(mut r.secrets, "s", "u", "sec_two_2222")
+        assert secrets_remember(mut r.secrets, "s", "u", "sec_thr_3333")
+        assert secrets_remember(mut r.secrets, "s", "u", "sec_for_4444")
         assert redact_str_for_test(mut r, "sec_one_1111 sec_two_2222 sec_for_4444")?
             == "sec_one_1111 [redacted] [redacted]"
         // 512-entry learned cache does not evict pinned credentials.
         for k in 0..520 {
             let s = "lrn_secret_$k"
-            secrets_learn(mut r.secrets, s)
+            assert secrets_learn(mut r.secrets, s)
         }
         assert redact_str_for_test(mut r, "lrn_secret_0 lrn_secret_519 sec_for_4444")?
             == "lrn_secret_0 [redacted] [redacted]"
+        redactor_clear(mut r)
+    }
+}
+
+test "logger-prefixed key material stays closed until the matching label" {
+    provide { std.sys.Random.Live } {
+        let r = redactor_new(std.crypto.SipKey.random()?, "")
+        let start = "12:34 [tls] -----BEGIN RSA "
+        start.push("PRIVATE KEY-----")
+        let end = "12:34 [tls] -----END RSA "
+        end.push("PRIVATE KEY-----")
+        assert redact_str_for_test(mut r, start)? == "12:34 [tls] [redacted]"
+        assert redact_str_for_test(mut r, "bad body !")? == REDACTED
+        let wrong = "-----END "
+        wrong.push("PRIVATE KEY-----")
+        assert redact_str_for_test(mut r, wrong)? == REDACTED
+        for _ in 0..260 {
+            assert redact_str_for_test(mut r, "12:35 [tls] QUJDREVG==")? == REDACTED
+        }
+        assert redact_str_for_test(mut r, end)? == REDACTED
+        assert redact_str_for_test(mut r, "ok")? == "ok"
+        assert redact_str_for_test(mut r, "$start data $end suffix")? == "12:34 [tls] [redacted] suffix"
+        assert redact_str_for_test(mut r, "still ok")? == "still ok"
+        redactor_clear(mut r)
+    }
+}
+
+test "credential names in plain and quoted assignments" {
+    provide { std.sys.Random.Live } {
+        let r = redactor_new(std.crypto.SipKey.random()?, "")
+        for k in ["privatekey", "authtoken", "sessiontoken", "bearertoken", "oauthtoken", "OAUTHtoken"] {
+            assert redact_str_for_test(mut r, "$k=opaque")? == "$k=[redacted]"
+            assert redact_str_for_test(mut r, "{\"$k\":\"opaque\"}")? == "{\"$k\":[redacted]}"
+        }
+        assert redact_str_for_test(mut r, "monkey=visible")? == "monkey=visible"
         redactor_clear(mut r)
     }
 }

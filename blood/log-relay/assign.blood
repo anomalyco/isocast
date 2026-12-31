@@ -45,31 +45,38 @@ priv fn scrub_windows_into(src: [u8], mut dst: std.bytes.Bytes) -> bool {
     true
 }
 
-/// Scrub `BEGIN ... PRIVATE KEY` markers and bounded multi-line PEM bodies.
-priv fn scrub_pem_into(mut in_pem: bool, mut pem_lines: u64, src: [u8], mut dst: std.bytes.Bytes) -> bool {
-    let n = src.len()
-    if in_pem {
-        let p = find_lit(src, 0, "END ")
-        if p < n && match_pem_marker(src, p, true) > 0 {
-            in_pem = false
-            pem_lines = 0
-            dst.clear()
-            dst.push_str(REDACTED)
-            return true
-        }
-        if pem_lines < 256 && is_pem_body_line(src) {
-            pem_lines += 1
-            dst.clear()
-            dst.push_str(REDACTED)
-            return true
-        }
-        in_pem = false
-        pem_lines = 0
+/// Accept exactly the label that opened the block, including its trailing
+/// dashes. Keep suppressing arbitrary text until it closes, even if a logger
+/// changes prefix, the body is malformed, or the block exceeds 256 lines.
+priv fn pem_close(src: [u8], from: u64, label: [u8], dashed: bool) -> u64 {
+    let i = from
+    while i < src.len() {
+        let e = find_lit(src, i, "END ")
+        if e == src.len() { break }
+        let end = match_pem_marker(src, e, true)
+        if end > 0 && (!dashed || (e >= 5 && eq_lit(src, e - 5, "-----")))
+            && std.bytes.eq(src[e + 4..end], label) { return end }
+        i = e + 4
     }
-    if n < 17 { return false }
+    0
+}
+
+priv fn scrub_pem_into(mut label: std.bytes.Bytes, mut dashed: bool, src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
     let changed = false
     let copied: u64 = 0
     let i: u64 = 0
+    if !label.is_empty() {
+        dst.clear()
+        dst.push_str(REDACTED)
+        let end = pem_close(src, 0, label.view_of(), dashed)
+        if end == 0 { return true }
+        label.clear()
+        // Withhold the entire closing line; still track a second opening.
+        changed = true
+        i = end
+        copied = n
+    }
     while i + 17 <= n {
         let p = find_lit(src, i, "BEGIN ")
         if p >= n { break }
@@ -78,33 +85,22 @@ priv fn scrub_pem_into(mut in_pem: bool, mut pem_lines: u64, src: [u8], mut dst:
             i = p + 6
             continue
         }
-        let ms = if p >= 5 && eq_lit(src, p - 5, "-----") { p - 5 } else { p }
-        // Look for matching END ... PRIVATE KEY on the same line.
-        let end = n
-        let found_end = false
-        let ep = me
-        while ep + 15 <= n {
-            let e = find_lit(src, ep, "END ")
-            if e >= n { break }
-            let ee = match_pem_marker(src, e, true)
-            if ee > 0 {
-                end = ee
-                found_end = true
-                break
-            }
-            ep = e + 4
-        }
-        if !found_end && ms == 0 && p == 5 && me >= 5 && eq_lit(src, me - 5, "-----") {
-            in_pem = true
-            pem_lines = 0
-        }
+        dashed = p >= 5 && eq_lit(src, p - 5, "-----")
+        let ms = if dashed { p - 5 } else { p }
+        let end = pem_close(src, me, src[p + 6..me], dashed)
         if !changed {
             dst.clear()
             changed = true
         }
-        if ms > copied { dst.push_bytes(src[copied..ms]) }
-        dst.push_str(REDACTED)
-        copied = end
+        if copied < n {
+            if ms > copied { dst.push_bytes(src[copied..ms]) }
+            dst.push_str(REDACTED)
+            copied = end
+        }
+        if end == 0 {
+            label.push_bytes(src[p + 6..me])
+            return true
+        }
         i = end
     }
     if changed && copied < n { dst.push_bytes(src[copied..n]) }

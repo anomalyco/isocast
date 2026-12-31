@@ -109,6 +109,11 @@ fn projector_exe(
         );
         return current;
     }
+    // Automatic discovery must leave macOS 14.0–14.3 on Rune. The Blood
+    // runtime imports os_sync_wait_on_address, introduced in 14.4.
+    if !isocast_diagnostics::native::macos_at_least(14, 4) {
+        return current;
+    }
     let Some(dir) = current.parent() else {
         return current;
     };

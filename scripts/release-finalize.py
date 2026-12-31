@@ -130,7 +130,36 @@ def command(*args, capture=False, check=True, timeout=180, env=None):
     return stdout or ""
 
 
+def check_update_policy(info, feed, public_key):
+    """Check the effective plist policy, including exact boolean types."""
+    expected = {"SUFeedURL": feed, "SUPublicEDKey": public_key,
+                "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
+    for field, value in expected.items():
+        if not public_key:
+            require(field not in info, f"ad-hoc app must omit {field}")
+        else:
+            actual = info.get(field)
+            require(type(actual) is type(value) and actual == value,
+                    f"{field} differs from the trusted release policy")
+
+
+def release_sparkle():
+    key = command(ROOT / "scripts/sparkle/sparkle.sh", "public-key",
+                  capture=True, env=clean_tool_env()).strip()
+    require(key, "missing checkout Sparkle public key")
+    return {"feed": f"https://github.com/{REPO}/releases/latest/download/appcast.xml",
+            "public_key": key}
+
+
+def checked_sparkle(metadata):
+    expected = release_sparkle()
+    require(metadata.get("sparkle") == expected, "release metadata differs from checkout Sparkle policy")
+    return expected
+
+
 def verify_app(app, metadata):
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    check_update_policy(info, **checked_sparkle(metadata))
     command("codesign", "--verify", "--deep", "--strict", "--verbose=2",
             "--test-requirement", REQUIREMENT, app)
     for name, digest in metadata["app_files"].items():
@@ -531,11 +560,15 @@ def verify_appcast(out, metadata, dmg, prefix):
     require(enclosure is not None and enclosure.get("url") == prefix + dmg.name, "appcast URL is not this release's DMG")
     require(int(enclosure.get("length", -1)) == dmg.stat().st_size, "appcast length differs from the DMG")
     signature = base64.b64decode(enclosure.get(sp + "edSignature", ""))
-    public = base64.b64decode(metadata["sparkle"]["public_key"])
+    public = base64.b64decode(checked_sparkle(metadata)["public_key"], validate=True)
     require(ed25519_verify(public, dmg, signature),
             "the DMG's EdDSA signature doesn't match the app's SUPublicEDKey: wrong SPARKLE_ED_PRIVATE_KEY or public key")
     require("sparkle-signatures" in out.read_text(), "appcast is not signed (SURequireSignedFeed)")
-    sparkle_run(sparkle_tool("sign_update"), "--verify", out)
+    # Bind Sparkle's feed verifier to the checked key: the same signing
+    # identity must also verify the enclosure signature validated above.
+    verifier = sparkle_tool("sign_update")
+    sparkle_run(verifier, "--verify", dmg, enclosure.get(sp + "edSignature"))
+    sparkle_run(verifier, "--verify", out)
     print(f"Verified appcast: build {metadata['build_version']}, {dmg.name}, EdDSA signature matches SUPublicEDKey", flush=True)
 
 
@@ -1004,9 +1037,9 @@ def refresh_appcast(output, version, dry_run=False):
     info = mounted_app_info(dmg)
     require(info.get("CFBundleShortVersionString") == version,
             f"the DMG's app is {info.get('CFBundleShortVersionString')}, not {version}")
-    require(info.get("SUPublicEDKey"), "the DMG's app has no SUPublicEDKey")
-    metadata = {"version": version, "build_version": info["CFBundleVersion"],
-                "sparkle": {"public_key": info["SUPublicEDKey"]}}
+    sparkle = release_sparkle()
+    check_update_policy(info, **sparkle)
+    metadata = {"version": version, "build_version": info["CFBundleVersion"], "sparkle": sparkle}
     print("Published appcast:", flush=True)
     # Refresh changes only the notes. A pre-transfer feed keeps its exact
     # signed item link and enclosure; never take an arbitrary URL from the feed.
@@ -1108,7 +1141,11 @@ def main():
     require(metadata.get("schema") == 1 and metadata.get("signing") == "developer-id",
             "requires a prepared Developer ID release, not an old/ad-hoc artifact")
     require(re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"]), "invalid saved version")
-    require(metadata["app_target"] == "isocast-rune", "invalid saved UI target")
+    require(metadata["app_target"] in ("isocast-rune", "isocast-ui-blood"), "invalid saved UI target")
+    require(metadata.get("engine_target", "isocastd") in ("isocastd", "isocastd-blood"),
+            "invalid saved engine target")
+    require(metadata.get("cli_target", "isocast") in ("isocast", "isocast-ctl"),
+            "invalid saved CLI target")
     require(args.notarize or args.draft_release or args.verify_runtime, "choose a finalization operation")
     if args.draft_release:
         notes = release_notes(metadata["version"])  # Before notarizing: a draft needs them.
