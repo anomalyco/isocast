@@ -314,21 +314,37 @@ impl Importer {
         }
     }
 
-    pub fn matches_fd(&self, fd: BorrowedFd<'_>, identity: Identity) -> bool {
+    pub fn check_fd(&self, fd: BorrowedFd<'_>, identity: Identity) -> Result<()> {
         if let Identity::Matched(id) = identity {
-            return self.same_device(id);
+            ensure!(
+                self.same_device(id),
+                "DMA-BUF exporter device {id} does not match the compositor GPU ({})",
+                self.driver
+            );
+            return Ok(());
         }
         // exp_name is a driver name, NOT a physical-device identity. This
         // branch is only reachable when all DRM render nodes resolve to one GPU.
-        self.sole_gpu()
-            && std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-                .ok()
-                .is_some_and(|s| {
-                    s.lines()
-                        .filter_map(|l| l.strip_prefix("exp_name:"))
-                        .map(str::trim)
-                        .any(|exporter| driver_matches_exporter(&self.driver, exporter))
-                })
+        ensure!(
+            self.sole_gpu(),
+            "DMA-BUF exporter could not be matched to a single compositor GPU ({})",
+            self.driver
+        );
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+            .context("reading DMA-BUF /proc/self/fdinfo")?;
+        let exporters: Vec<&str> = fdinfo
+            .lines()
+            .filter_map(|l| l.strip_prefix("exp_name:"))
+            .map(str::trim)
+            .collect();
+        ensure!(
+            exporters
+                .iter()
+                .any(|exporter| driver_matches_exporter(&self.driver, exporter)),
+            "DMA-BUF exporter {exporters:?} does not match the compositor GPU driver {:?}",
+            self.driver
+        );
+        Ok(())
     }
 
     pub fn import(
@@ -572,10 +588,15 @@ fn sole_render_gpu(drm_dir: &Path, device_path: &Path) -> bool {
 }
 
 fn driver_matches_exporter(driver: &str, exporter: &str) -> bool {
+    // On Linux 7.x, nvidia-drm exports PRIME DMA-BUFs with `exp_name: drm`
+    // (from drm_gem_prime_export's module name) or `nvidia_drm` on some
+    // builds; callers only reach this on a single-render-GPU host for a
+    // non-linear modifier already advertised by the engine's Vulkan device.
     exporter == driver
         || matches!(
             (driver, exporter),
-            ("nvidia", "nvidia-drm" | "NVIDIA") | ("virtio-pci", "virtio_gpu")
+            ("nvidia", "nvidia-drm" | "nvidia_drm" | "NVIDIA" | "drm")
+                | ("virtio-pci", "virtio_gpu")
         )
         || (driver.len() == exporter.len()
             && driver
@@ -825,12 +846,16 @@ mod tests {
     fn driver_exporter_matching_handles_aliases() {
         assert!(driver_matches_exporter("amdgpu", "amdgpu"));
         assert!(driver_matches_exporter("nvidia", "nvidia-drm"));
+        assert!(driver_matches_exporter("nvidia", "nvidia_drm"));
         assert!(driver_matches_exporter("nvidia", "NVIDIA"));
+        assert!(driver_matches_exporter("nvidia", "drm"));
         assert!(driver_matches_exporter("virtio-pci", "virtio_gpu"));
         assert!(driver_matches_exporter("virtio-gpu", "virtio_gpu"));
         assert!(!driver_matches_exporter("amdgpu", "i915"));
         assert!(!driver_matches_exporter("amdgpu", "udmabuf"));
         assert!(!driver_matches_exporter("nvidia", "simpledrm"));
+        assert!(!driver_matches_exporter("nvidia", "udmabuf"));
+        assert!(!driver_matches_exporter("amdgpu", "drm"));
     }
 
     #[test]

@@ -205,9 +205,10 @@ struct State {
     fallback: Vec<Vec<u8>>,
     shm_fallback: Vec<Vec<u8>>,
     allow_linear: bool,
-    /// Whether the most recently negotiated format on this stream carried a
-    /// DRM modifier (kept across `Format(None)` so a following buffer
-    /// allocation error still knows DMA-BUF was in play).
+    /// Whether any format negotiated on this stream attempt carried a DRM
+    /// modifier. Stays true across `Format(None)` and in-place fallback
+    /// renegotiation to SHM so a following buffer allocation error still
+    /// triggers a clean SHM-only reconnect.
     saw_dma: Rc<Cell<bool>>,
     fallback_deadline: Rc<Cell<Option<Instant>>>,
     /// Keyed by the first spa_data's address, not its recyclable fd number.
@@ -849,7 +850,7 @@ fn refresh_stream(stream: &pw::stream::Stream) {
     }
 }
 
-fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32) -> Result<()> {
+fn parse_screen_format(pod: &Pod, saw_dma: &Cell<bool>) -> Result<VideoInfoRaw> {
     let (kind, subtype) = spa::param::format_utils::parse_format(pod)?;
     ensure!(
         kind == spa::param::format::MediaType::Video
@@ -860,11 +861,18 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
     // An optional SPA long of the wrong type is left untouched by parse.
     raw.set_modifier(u64::MAX);
     raw.parse(pod)?;
+    if raw.flags().contains(VideoFlags::MODIFIER) {
+        saw_dma.set(true);
+    }
+    Ok(raw)
+}
+
+fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32) -> Result<()> {
+    let raw = parse_screen_format(pod, &state.saw_dma)?;
     let dma = raw.flags().contains(VideoFlags::MODIFIER);
     // The allocating peer may still be choosing a modifier. It publishes a
     // fixed Format before buffers arrive; never interpret an unfixed plane.
     if raw.flags().bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED != 0 {
-        state.saw_dma.set(true);
         return Ok(());
     }
     ensure!(
@@ -896,7 +904,6 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
     ) {
         return Ok(());
     }
-    state.saw_dma.set(dma);
     let transport = match (dma, raw.modifier()) {
         (false, _) => {
             isocast_diagnostics::diagnostic!("info"; "PipeWire negotiated {:?} {}x{} SHM", raw.format(), size.width, size.height);
@@ -1302,10 +1309,7 @@ fn read_frame(
                         .context("DMA-BUF acquire fence unavailable")?;
                     let (gpu, identity) = gpu_slot.as_mut().context("no tiled importer")?;
                     if dynamic || images.get(&key).is_none_or(|image| image.plane != plane) {
-                        ensure!(
-                            gpu.matches_fd(fd, *identity),
-                            "DMA-BUF exporter does not match the compositor GPU"
-                        );
+                        gpu.check_fd(fd, *identity)?;
                         let image = gpu.import(fd, plane, pixels, stream_size)?;
                         images.insert(key, Arc::new(image));
                     }
@@ -2738,6 +2742,27 @@ mod tests {
         assert!(stop.take_refresh());
         assert!(!stop.take_refresh());
         stop.drain();
+    }
+
+    #[test]
+    fn shm_renegotiation_preserves_dma_retry() -> Result<()> {
+        let mut tiled = format_offer(30, true);
+        tiled.properties.push(modifier_prop(0x0300_0000_0060_6014));
+        let tiled = serialize(tiled)?;
+        let shm = shm_offers(30)?;
+        let shm = Pod::from_bytes(&shm[0]).unwrap();
+        let saw_dma = Cell::new(false);
+        parse_screen_format(Pod::from_bytes(&tiled).unwrap(), &saw_dma)?;
+        let raw = parse_screen_format(shm, &saw_dma)?;
+        assert!(!raw.flags().contains(VideoFlags::MODIFIER));
+
+        let err = "error alloc buffers: Invalid argument";
+        assert!(should_retry_shm_only(false, false, saw_dma.get(), err));
+        let fresh = Cell::new(false);
+        parse_screen_format(shm, &fresh)?;
+        assert!(!fresh.get());
+        assert!(!should_retry_shm_only(false, true, fresh.get(), err));
+        Ok(())
     }
 
     #[test]
