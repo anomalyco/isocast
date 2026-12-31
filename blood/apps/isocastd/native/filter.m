@@ -6,6 +6,7 @@
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <math.h>
+#include <pthread/qos.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -102,6 +103,7 @@ static bool bounded_wasm_memory(NSData *mod) {
 }
 
 uint8_t iso_filter_guest(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     @autoreleasepool {
         __attribute__((objc_precise_lifetime)) NSData *module = core(receive(16u << 20));
         NSData *config = receive(65536);
@@ -223,7 +225,7 @@ bool iso_filter_open(uint32_t index, const uint8_t *data, size_t n, const uint8_
     if (!transfer(f->fd, &size, 4, true) || !transfer(f->fd, (void *)data, n, true) ||
         !transfer(f->fd, &len, 4, true) || !transfer(f->fd, (void *)params, m, true) ||
         !transfer(f->fd, &ok, 1, false) || !ok) { stop(f); return false; }
-    deadline(f->fd, 8);
+    deadline(f->fd, 200);
     return true;
 }
 

@@ -2,13 +2,31 @@ namespace isocastd_core
 
 // Each session owns its upgrade parser, challenge, frame limits and event mask.
 // Keep these sockets separate from local IPC even before authentication.
+priv const WS_LIMIT: u64 = 32
 priv struct WsPeer {
+    refusing: bool = false,
     fd: u64, session: obsws.Session, out: ipc.Outbox, pending: bool = false, closing: bool = false, drop: bool = false,
 }
 
 priv struct WebSocketServer {
     enabled: bool = false, error: str = "", listener: u64 = 0, port: u16 = 4455, auth: bool = true, clients: Vec<WsPeer> = [],
     scene: str = "", preview: str = "", recording: bool = false, streaming: bool = false,
+}
+
+priv fn ws_count(ws: WebSocketServer) -> u64 {
+    let n = 0u64
+    for peer in ws.clients { if !peer.refusing { n += 1 } }
+    n
+}
+
+priv fn ws_refuse(mut s: Server, fd: u64) -> bool needs { Host } {
+    // Reserve one bounded HTTP reply slot. Closing on accept races the GET
+    // and gives callers EOF or a reset instead of the overload status.
+    if s.ws.clients.len() > WS_LIMIT { return false }
+    let session = obsws.Session.no_password(micros()/1000, obsws.DEFAULT_LIMIT)
+    let out = ipc.Outbox.new(262144) ?? return false
+    s.ws.clients.push(WsPeer { fd, session, out, refusing: true })
+    true
 }
 
 priv fn loopback_port(p: std.json.Value, fallback: u16) -> u16 fails { isocast.proto.RpcError } {
@@ -80,13 +98,13 @@ priv fn websocket_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.j
     }
     let on = s.ws.listener != 0
     isocast.proto.object([("enabled", isocast.proto.value(s.ws.enabled)), ("running", isocast.proto.value(on)), ("bind", isocast.proto.string("127.0.0.1")), ("port", isocast.proto.value(s.ws.port)),
-        ("url", isocast.proto.string("ws://127.0.0.1:${s.ws.port}")), ("clients", isocast.proto.value(s.ws.clients.len())), ("authentication", isocast.proto.value(s.ws.auth)),
+        ("url", isocast.proto.string("ws://127.0.0.1:${s.ws.port}")), ("clients", isocast.proto.value(ws_count(s.ws))), ("authentication", isocast.proto.value(s.ws.auth)),
         ("obs_websocket_version", isocast.proto.string(obsws.VERSION)), ("rpc_version", isocast.proto.value(obsws.RPC_VERSION)), ("generated_password", generated),
         ("last_error", if s.ws.error.is_empty() { .Null } else { isocast.proto.string(s.ws.error) }), ("bind_warning", .Null), ("warning", if s.ws.auth { .Null } else { isocast.proto.string("Local programs can connect without a password") })])
 }
 
 priv fn ws_accept(mut s: Server, fd: u64) -> bool needs { secrets.Secrets, Host, std.sys.Fs } {
-    if s.ws.clients.len() >= 32 { return false }
+    if ws_count(s.ws) >= WS_LIMIT { return ws_refuse(mut s, fd) }
     let now = micros()/1000
     let session = obsws.Session.no_password(now, obsws.DEFAULT_LIMIT)
     if s.ws.auth {
@@ -159,6 +177,14 @@ priv fn ws_request(mut s: Server, fd: u64, command: obsws.Command) -> obsws.Repl
 }
 
 priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.ws.clients[i].refusing {
+        // Reuse the handshake deadline and nonblocking close-after-flush path.
+        if data.is_empty() { s.ws.clients[i].drop = true; return }
+        let reply = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        if (try s.ws.clients[i].out.try_push(reply)).is_err() { s.ws.clients[i].drop = true }
+        s.ws.clients[i].closing = true
+        return
+    }
     let pos = 0u64
     loop {
         let n = 0u64

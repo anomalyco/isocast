@@ -517,7 +517,7 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
         os_unfair_lock_lock(&g_table_lock);
         uint32_t slot = MAX_ENGINES;
         for (uint32_t i = 0; i < MAX_ENGINES; i++) {
-            if (!g_engines[i].live && g_engines[i].gen != UINT32_MAX) {
+            if (!g_engines[i].live && g_engines[i].gen < UINT32_MAX - 1) {
                 slot = i;
                 break;
             }
@@ -529,7 +529,6 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
         MetalEngine *e = &g_engines[slot];
         e->gen++;
         e->live = 1;
-        e->lock = OS_UNFAIR_LOCK_INIT;
         e->max_inflight = max_inflight;
         e->dev = dev;
         e->queue = queue;
@@ -1102,7 +1101,7 @@ int32_t blood_metal_comp_close(uint32_t slot, uint32_t gen) {
         return BLOOD_METAL_ERR_ENGINE;
     }
     os_unfair_lock_lock(&e->lock);
-    e->live = 0;
+    e->gen++;
     os_unfair_lock_unlock(&g_table_lock);
 
     @autoreleasepool {
@@ -1133,6 +1132,9 @@ int32_t blood_metal_comp_close(uint32_t slot, uint32_t gen) {
         e->dev = nil;
     }
     os_unfair_lock_unlock(&e->lock);
+    os_unfair_lock_lock(&g_table_lock);
+    e->live = 0;
+    os_unfair_lock_unlock(&g_table_lock);
     return BLOOD_METAL_OK;
 }
 
