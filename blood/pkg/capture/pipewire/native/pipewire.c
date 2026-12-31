@@ -62,6 +62,7 @@ typedef struct {
     struct spa_hook core_hook, registry_hook, stream_hook;
     struct spa_source *timer;
     bool started, synced, found, allocated, imported, gap, modifier, closing;
+    bool saw_dma, got_frame;
     int sync;
     uint32_t node, width, height, fourcc, format, capacity, buffers;
     uint16_t bank;
@@ -403,7 +404,10 @@ static void process(void *data) {
             if (index < c->capacity) {
                 ok = publish(c, buffer, index, dma);
                 if (!ok && dma) retry = true;
-                if (ok && c->modifier) arm(c, 0, 0);
+                if (ok) {
+                    c->got_frame = true;
+                    if (c->saw_dma) arm(c, 0, 0);
+                }
             } else if (dma && c->buffers < 2) retry = true;
         }
         if (!ok) { ++c->health.dropped; c->gap = true; }
@@ -415,9 +419,16 @@ static void process(void *data) {
 static void state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
                           const char *message) {
     Capture *c = data;
-    (void)message;
-    if (!c->closing && (state == PW_STREAM_STATE_ERROR ||
-        (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)))
+    if (c->closing) return;
+    if (state == PW_STREAM_STATE_ERROR && !c->got_frame && c->saw_dma &&
+        !c->health.retries && message && (strstr(message, "alloc buffers") ||
+                                         strstr(message, "Buffer allocation failed"))) {
+        /* Tear down on the loop, outside the stream's own callback. */
+        arm(c, 0, 1);
+        return;
+    }
+    if (state == PW_STREAM_STATE_ERROR ||
+        (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED))
         c->health.offline = 1;
 }
 
@@ -433,6 +444,8 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
         return;
     }
     c->modifier = (info.flags & SPA_VIDEO_FLAG_MODIFIER) != 0;
+    /* Format may change to SHM before the DMA allocation error arrives. */
+    if (c->modifier) c->saw_dma = true;
     c->format = info.format;
     if (info.framerate.num && info.framerate.denom) {
         int64_t duration = ((int64_t)TICKS * info.framerate.denom + info.framerate.num / 2) / info.framerate.num;
@@ -444,8 +457,9 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
         return;
     }
     if (c->modifier) arm(c, 2, 0);
-    int mask = (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
-    if (!c->health.retries) mask |= 1 << SPA_DATA_DmaBuf;
+    /* SHM on a modifier format gives black frames on COSMIC. */
+    int mask = c->modifier ? (1 << SPA_DATA_DmaBuf) :
+                             (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
     uint8_t storage[512];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
     const struct spa_pod *params[] = {
@@ -479,6 +493,7 @@ static const struct pw_stream_events stream_events = {
 };
 
 static bool start_stream(Capture *c) {
+    c->saw_dma = c->got_frame = false;
     struct pw_properties *props = pw.properties_new(PW_KEY_MEDIA_TYPE, "Video",
         PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen",
         PW_KEY_TARGET_OBJECT, c->target, PW_KEY_NODE_NAME, "screen.capture", NULL);

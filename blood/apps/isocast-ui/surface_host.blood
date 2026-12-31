@@ -87,7 +87,7 @@ pub layer UiSurfaceHost.Mac: UiSurfaceHost needs { MacSurfaces } {
 }
 
 /// A monitor the daemon fills over `shared_frames`.
-pub struct Feed { pub slot: u32, pub target: str, pub max_w: u32, pub max_h: u32 }
+pub struct Feed { pub slot: u32, pub target: str, pub max_w: u32, pub max_h: u32, pub fps: u32 }
 
 /// Whether the open setup has a 9:16 canvas for the Vertical pane to show.
 pub fn Model.has_vertical(m: Model) -> bool {
@@ -95,26 +95,36 @@ pub fn Model.has_vertical(m: Model) -> bool {
 }
 
 /// Live mode streams the program, the preview while Studio Mode is on, and the vertical
-/// canvas while its pane is on show; nothing while there's no engine or no window.
-pub fn wanted_feeds(m: Model) -> Vec<Feed> {
+/// canvas while its pane is on show; nothing while there's no engine or no window. Linux copies
+/// every picture, so there a monitor asks for its own width and leaves the height to the engine.
+pub fn wanted_feeds(m: Model, os: std.os.Os) -> Vec<Feed> {
     if !(m.mode is .Live) || !m.connected || m.hidden || m.socket.is_empty() || m.sheet is .Templates || !m.installing.is_empty() { return [] }
-    let out: Vec<Feed> = [Feed { slot: SLOT_PROGRAM, target: "program", max_w: 1920u32, max_h: 1080u32 }]
-    if m.studio { out.push(Feed { slot: SLOT_PREVIEW, target: "preview", max_w: 1280u32, max_h: 720u32 }) }
-    if m.has_vertical() && m.tree().shows(.Vertical) { out.push(Feed { slot: SLOT_VERTICAL, target: "vertical-program", max_w: 720u32, max_h: 1280u32 }) }
+    let fps = m.prefs.fps()
+    let out: Vec<Feed> = [Feed { slot: SLOT_PROGRAM, target: "program", max_w: 1920u32, max_h: 1080u32, fps }]
+    if m.studio { out.push(Feed { slot: SLOT_PREVIEW, target: "preview", max_w: 1280u32, max_h: 720u32, fps }) }
+    if m.has_vertical() && m.tree().shows(.Vertical) { out.push(Feed { slot: SLOT_VERTICAL, target: "vertical-program", max_w: 720u32, max_h: 1280u32, fps }) }
+    if os is .Linux { for i in 0..out.len() { out[i].max_w = m.prefs.width(m.monitor_px[(out[i].slot - SLOT_PROGRAM).to_u64()]); out[i].max_h = 0u32 } }
     out
 }
 
 /// The `shared_frames` request a feed's own connection opens with.
 pub fn feed_request(f: Feed) -> str {
-    request_line(1, "shared_frames", jo([("target", js(f.target)), ("max_width", jn(f.max_w)), ("max_height", jn(f.max_h)),
-        ("fps", jn(60u32)), ("slots", jn(4u32))]))
+    let p = jo([("target", js(f.target)), ("max_width", jn(f.max_w)), ("max_height", jn(f.max_h)), ("fps", jn(f.fps)), ("slots", jn(4u32))])
+    request_line(1, "shared_frames", if f.max_h == 0u32 { merge(p, jo([("max_height", .Null)])) } else { p })
+}
+
+/// Learns how many pixels across each monitor is, from the holes cut for them at `scale` pixels a point.
+pub fn measure_monitors(mut m: Model, holes: [ui.engine.SurfacePlacement], scale: f32) {
+    for h in holes {
+        if h.slot_id >= SLOT_PROGRAM && h.slot_id <= SLOT_VERTICAL && h.visible && h.rect.w > 0.0 { m.monitor_px[(h.slot_id - SLOT_PROGRAM).to_u64()] = (h.rect.w * scale).ceil().to_u32() }
+    }
 }
 
 /// What each slot shows. Idempotent and cheap, so it runs after every turn.
 pub fn configure_surfaces(m: Model) needs { UiSurfaceHost } {
     let demo = m.mode is .Demo
     let fed = [false, false, false]
-    for f in wanted_feeds(m) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
+    for f in wanted_feeds(m, here()) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
     for i in 0u64..3 { if !fed[i] { UiSurfaceHost.feed_close(SLOT_PROGRAM + i.to_u32()) } }
     UiSurfaceHost.feed_cover(SLOT_PROGRAM, m.covered)
     UiSurfaceHost.feed_cover(SLOT_VERTICAL, m.covered)
@@ -134,15 +144,15 @@ pub fn sync_surfaces(placements: [ui.engine.SurfacePlacement]) needs { UiSurface
 }
 
 test "live monitors ask for program, preview in Studio Mode and vertical while it's on show, each on its own shared_frames line" {
-    assert wanted_feeds(demo()).is_empty()
+    assert wanted_feeds(demo(), .MacOs).is_empty()
     let m = Model { mode: .Live, templates: isocast.templates.list() }
     m.socket = "never-opened.sock"
-    assert wanted_feeds(m).is_empty()
+    assert wanted_feeds(m, .MacOs).is_empty()
     m.connected = true
-    let one = wanted_feeds(m)
+    let one = wanted_feeds(m, .MacOs)
     assert one.len() == 1 && one[0].slot == SLOT_PROGRAM && one[0].target == "program" && one[0].max_w == 1920u32
     m.studio = true
-    let two = wanted_feeds(m)
+    let two = wanted_feeds(m, .MacOs)
     assert two.len() == 2 && two[1].slot == SLOT_PREVIEW && two[1].target == "preview" && two[1].max_h == 720u32
     let line = feed_request(one[0])
     assert line.ends_with("\n") && line.len() < 1024 && !line.trim().contains("\n")
@@ -154,14 +164,23 @@ test "live monitors ask for program, preview in Studio Mode and vertical while i
     m.studio = false
     m.covered = true
     provide { UiSurfaceHost.Noop } { configure_surfaces(m) }
-    assert wanted_feeds(m).len() == 1
+    assert wanted_feeds(m, .MacOs).len() == 1
     // The vertical canvas streams only when the setup has one and its pane is on show.
     let _ = update(mut m, .Desk(.Show(.Vertical)))
     let _ = update(mut m, .Desk(.Toggle(.Vertical)))
-    assert m.tree().shows(.Vertical) && !m.has_vertical() && wanted_feeds(m).len() == 1
+    assert m.tree().shows(.Vertical) && !m.has_vertical() && wanted_feeds(m, .MacOs).len() == 1
     m.raw = isocast.proto.parse_json("{\"canvases\":[{\"id\":\"vertical\",\"width\":1080,\"height\":1920}]}")?
-    let tall = wanted_feeds(m)
+    let tall = wanted_feeds(m, .MacOs)
     assert tall.len() == 2 && tall[1].slot == SLOT_VERTICAL && tall[1].target == "vertical-program" && tall[1].max_h == 1280u32
+    // Linux asks for what each monitor has room for, up to the limit set.
+    m.studio = true
+    m.monitor_px = [1400u32, 500u32, 300u32]
+    let narrow = wanted_feeds(m, .Linux)
+    assert narrow.len() == 3 && narrow[0].max_w == 960u32 && narrow[1].max_w == 640u32 && narrow[2].max_w == 480u32
+    m.prefs = Prefs { preview_rate: "30", preview_resolution: "view", ..Prefs {} }
+    let sharp = isocast.proto.get(isocast.proto.parse_json(feed_request(wanted_feeds(m, .Linux)[0]).trim())?, "params")
+    assert isocast.proto.number(sharp, "max_width", 0) == 1920 && isocast.proto.get(sharp, "max_height").is_null() && isocast.proto.number(sharp, "fps", 0) == 30
+    assert wanted_feeds(m, .Windows)[0].max_h == 1080u32 && wanted_feeds(m, .Windows)[0].fps == 30u32
     m.hidden = true
-    assert wanted_feeds(m).is_empty()
+    assert wanted_feeds(m, .MacOs).is_empty()
 }

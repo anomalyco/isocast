@@ -21,6 +21,11 @@ pub struct App {
     pub unsaved: str = ""
     /// Files to pick and to show in the Finder.
     pub asks: Vec<Wish> = []
+    /// Where the preferences are kept; empty keeps them for this run only.
+    pub prefs: str = ""
+    pub prefs_due: bool = false
+    /// Text on its way to the clipboard.
+    pub copy: str = ""
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
@@ -50,6 +55,9 @@ Environment (an empty value counts as unset):
                    window defaults to layouts.txt in ~/Library/Application Support/Isocast,
                    $$XDG_CONFIG_HOME/isocast (default ~/.config/isocast) or %LOCALAPPDATA%\\Isocast; the sample
                    show only keeps them when this is set.
+  ISOCAST_UI_PREFS File that keeps the preview and projector settings. A live window defaults
+                   to isocast-ui.json beside the layouts; the sample show only keeps
+                   them beside ISOCAST_LAYOUTS.
   ISOCAST_METERS   Meter block to read when the engine's status names none
                    (a shared-memory name such as /isocast-meters).
 "
@@ -145,6 +153,8 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
                 if link.is_some() { a.outbox.push_str(request_line(id, method, move params)) }
             }
             .Layouts(text) => { if !a.layouts.is_empty() { a.unsaved = text } }
+            .Prefs => a.prefs_due = true
+            .Copy(text) => a.copy = text
             .Engine => UiDesktop.start_engine(a.model.socket)
             .Link => relink(mut a, mut link)
             .Identity => UiDesktop.ask_identity()
@@ -183,6 +193,22 @@ pub fn keep_layouts(mut a: App) needs { std.sys.Fs, WinPipe } {
     a.unsaved = ""
 }
 
+/// Puts changed preferences in their file, for a projector to read at once. A file that can't be
+/// read as preferences is left as it is.
+pub fn keep_prefs(mut a: App) needs { std.sys.Fs, WinPipe } {
+    if !a.prefs_due { return }
+    a.prefs_due = false
+    if a.prefs.is_empty() { return }
+    let why = try save_prefs(a.prefs, a.model.prefs)
+    if why is .Err(e) { a.model.set.failed = "Can't save to $PREFS_FILE: ${e.message}" }
+}
+
+priv fn save_prefs(path: str, p: Prefs) needs { std.sys.Fs, WinPipe } fails { isocast.proto.RpcError } {
+    let text = if std.sys.Fs.exists(path) ?? true { std.sys.Fs.read_text(path) ?? fail isocast.proto.invalid("it can't be read") } else { "{}" }
+    let next = write_prefs(p, text, here())?
+    write_private(path, next) catch { e => fail isocast.proto.invalid("$e") }
+}
+
 /// Replaces `path` in one step with a file only its owner can read.
 pub fn write_private(path: str, text: str) needs { std.sys.Fs, WinPipe } fails { std.sys.IoError } {
     if std.path.parent_view(path) is .Some(dir) { if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? } }
@@ -211,7 +237,7 @@ pub fn file_path(set: Option<str>, folder: str, name: str) -> str {
 priv fn default_file_path(set: Option<str>, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if set is .Some(path) && !path.is_empty() { return path.clone() }
     if here() is .Linux {
-        if name == "layouts.txt" {
+        if name == "layouts.txt" || name == PREFS_FILE {
             let cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
             if cfg.starts_with("/") { return "$cfg/isocast/$name" }
             let home = std.sys.Env.var_non_empty("HOME") ?? return ""
@@ -227,6 +253,14 @@ priv fn default_file_path(set: Option<str>, name: str) -> str needs { std.sys.En
 pub fn layouts_path(live: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let set = std.sys.Env.var_non_empty("ISOCAST_LAYOUTS")
     if live { default_file_path(set, "layouts.txt") } else { set ?? "" }
+}
+
+/// The preferences file, beside the layouts. The sample show has one only where it's told to keep layouts.
+pub fn prefs_path(live: bool, own: str, layouts: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if live && !own.is_empty() { return own.clone() }
+    if layouts.is_empty() { return if live { default_file_path(.None, PREFS_FILE) } else { "" } }
+    let dir: str = std.path.parent(layouts) ?? ""
+    if dir.is_empty() { PREFS_FILE } else { file_path(.None, dir, PREFS_FILE) }
 }
 
 /// Where the typefaces are: the folder `set` names, the app's own, or the one beside the
@@ -315,6 +349,7 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         send_all(mut a, mut link, move out)
     }
     grant(mut a, mut link)
+    keep_prefs(mut a)
     flush(mut a, mut link)
     if quit { cmds.quit() }
     if keep { keep_layouts(mut a) }
@@ -373,6 +408,8 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if demo_only { prime(mut a.model) }
     a.layouts = layouts_path(!demo_only)
     if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
+    a.prefs = prefs_path(!demo_only, std.sys.Env.var("ISOCAST_UI_PREFS") ?? "", std.sys.Env.var("ISOCAST_LAYOUTS") ?? "")
+    if !a.prefs.is_empty() { a.model.prefs = read_prefs(std.sys.Fs.read_text(a.prefs) ?? "") }
     let (desktop, theirs) = desktop_pair()
     if desktop is .Some(l) { a.wake = l.raw() }
     if theirs is .Some(l) { a.model.docked = UiDesktop.open(l.raw()) }
@@ -406,6 +443,10 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
             let _ = r.with_window(ui.app.MAIN) { mut w => bind_keys(a.model, mut w, mut held) }
         }
+        if !a.copy.is_empty() {
+            let text = std.mem.take(mut a.copy)
+            let _ = r.with_window(ui.app.MAIN) { w => { if !w.clipboard_write(text) { a.model.set.bug.copied = false; a.model.set.failed = "Can't copy the path" } } }
+        }
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
                 let moved = follow(mut a.model, { id => lw.session.scene.scroll_of(id) })
@@ -415,6 +456,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         if !a.model.native { continue }
         bind_meters(mut a.model, meters_env, mut bound)
+        if here() is .Linux { size_monitors(mut a.model, mut r) }
         configure_surfaces(a.model)
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
@@ -436,6 +478,19 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     close_link(move theirs)
     close_link(move link)
     0u8
+}
+
+/// Has each monitor ask for a picture as wide as it's drawn.
+priv fn size_monitors(mut m: Model, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let across = 0.0f32
+    let _ = r.with_window(ui.app.MAIN) { w => { across = w.pixel_size().w.to_f32() } }
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        if r.take_slot(ix) is .Some(lw) {
+            let wide = lw.session.scene.vp().w
+            if across > 0.0 && wide > 0.0 { measure_monitors(mut m, lw.session.scene.surfaces(), across / wide) }
+            r.restore_slot(ix, move lw)
+        }
+    }
 }
 
 /// Points the meter layers at the block the engine's status names, or at ISOCAST_METERS
@@ -552,6 +607,27 @@ pub fn scenarios() -> Vec<(str, Model)> {
         out.push(("$name-daylight", move day))
     }
     for (name, m) in move answer_screens() { out.push((name.clone(), move m)) }
+    let log = after([.Settings, .Form(.Typed { to: "find:", text: "log" }), .Form(.Put { to: "call:debug_set", value: jo([("enabled", jn(true))]) })])
+    log.set.bug = Bug { path: "/Users/Shared/Logs/isocast-1798711200000.zip", ..Bug {} }
+    out.push(("settings-log", log.clone()))
+    log.desk.daylight = true
+    log.set.bug = bug_preview(isocast.proto.parse_json("{\"files\":[\"report.json\"],\"file_sizes\":{\"report.json\":214},\"issue_body\":\"{\\\"describe\\\":\\\"\\\",\\\"width\\\":1920,\\\"height\\\":1080,\\\"fps\\\":60,\\\"source_count\\\":5,\\\"metrics\\\":{\\\"render_p99_us\\\":912,\\\"gpu_p99_ns\\\":2000000}}\"}") ?? .Null)
+    out.push(("settings-log-daylight", move log))
+    let wait = after([.Settings, .Set(.Page(.General)), .Record])
+    wait.mode = .Live
+    wait.connected = true
+    wait.caps = ["projector_list", "library", "permissions"]
+    wait.set.updates = true
+    wait.now_ms = 65000
+    wait.desk.note_ms = 0
+    look_for_update(mut wait, mut [], .Windows)
+    out.push(("settings-update-waits", move wait))
+    let cut = after([])
+    cut.desk.note_ms = 0
+    cut.cut = Cut { takes: 1, streams: 1, ..Cut {} }
+    out.push(("cut-off", cut.clone()))
+    cut.desk.daylight = true
+    out.push(("cut-off-daylight", move cut))
     out
 }
 
@@ -812,6 +888,43 @@ test "layouts are written whole, for their owner only, and open again as they we
     }
 }
 
+priv fn pick_pref(mut a: App, key: str, value: str) needs { std.os.Libc, std.sys.Fs, WinPipe, UiDesktop } {
+    let link: Option<Link> = .None
+    let _ = send_all(mut a, mut link, update(mut a.model, .Form(.Put { to: "prefs:$key", value: js(value) })))
+    close_link(move link)
+    keep_prefs(mut a)
+}
+
+test "preferences are written at once for the projector, and a file they can't be put in is left alone" {
+    provide { std.os.Libc, std.sys.Host, WinPipe, UiDesktop.Noop } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/isocast-ui-prefs-${std.time.wall_ns()}"
+        let a = App { model: demo(), prefs: "$dir/deep/$PREFS_FILE" }
+        pick_pref(mut a, "projector_rate", "15")
+        assert !a.prefs_due && a.model.set.failed.is_empty() && private_layout(a.prefs)?
+        assert read_prefs(std.sys.Fs.read_text(a.prefs)?).projector_rate == "15"
+        write_private(a.prefs, "{\"docks_locked\":true}")?
+        pick_pref(mut a, "preview_rate", "30")
+        let text = std.sys.Fs.read_text(a.prefs)?
+        assert text.contains("\"docks_locked\":true") && text.contains("\"preview_rate\":\"30\"") && text.contains("\"projector_rate\":\"15\"")
+        write_private(a.prefs, "{\"docks_locked\":")?
+        pick_pref(mut a, "preview_rate", "canvas")
+        assert a.model.set.failed.starts_with("Can't save to $PREFS_FILE") && std.sys.Fs.read_text(a.prefs)? == "{\"docks_locked\":"
+        // Nowhere to keep them is nowhere they're written.
+        a.prefs = ""
+        pick_pref(mut a, "preview_rate", "30")
+        assert a.model.prefs.fps() == 30u32 && a.model.set.failed.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "preferences stay beside the layouts a window was given, and the sample has none of its own" {
+    provide { std.sys.Host } {
+        assert prefs_path(true, "/x/mine.json", "/t/layouts.txt") == "/x/mine.json" && prefs_path(true, "", "/t/layouts.txt") == "/t/$PREFS_FILE"
+        assert prefs_path(false, "/x/mine.json", "/t/layouts.txt") == "/t/$PREFS_FILE" && prefs_path(false, "/x/mine.json", "").is_empty()
+        assert prefs_path(true, "", "layouts.txt") == PREFS_FILE
+    }
+}
+
 test "an empty setting counts as none, and paths then come from the Library or the app" {
     for set in [Option<str>.None, .Some("")] {
         assert file_path(set, support_folder(.MacOs, "/Users/x", ""), "isocastd.sock") == "/Users/x/Library/Application Support/Isocast/isocastd.sock"
@@ -836,7 +949,7 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 91
+    assert s.len() == 96
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live

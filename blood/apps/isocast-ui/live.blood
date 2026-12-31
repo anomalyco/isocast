@@ -77,7 +77,7 @@ priv fn edits_setup(method: str) -> bool {
 
 /// The questions about this Mac: one that fails leaves its place empty instead of saying so.
 priv fn looks(method: str) -> bool {
-    method is "devices" | "hotkeys_get" | "permissions" | "encoder_options" | "library" | "plugin_list" | "doctor" | "logs" | "machine_profile" | "estimate_capacity" | "obs_discover" | "list_projects" | "vst3_list" | "websocket_status" | "osc_status" | "virtual_camera_status"
+    method is "devices" | "hotkeys_get" | "permissions" | "encoder_options" | "library" | "plugin_list" | "doctor" | "logs" | "machine_profile" | "estimate_capacity" | "obs_discover" | "list_projects" | "vst3_list" | "websocket_status" | "osc_status" | "virtual_camera_status" | "debug_status"
 }
 priv fn asked(m: Model, method: str) -> bool { m.pending.any { p => p.method == method } }
 pub fn editing(m: Model) -> bool { m.pending.any { p => edits_setup(p.method) } }
@@ -564,9 +564,49 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
             if !(was is .Live) || told > ours + 1000 || ours > told + 1000 { m.live_since_ms = m.now_ms.saturating_sub(told) }
         }
     }
+    find_cut(mut m, v)
     m.meter_shm = isocast.proto.text(v, "meter_shm", m.meter_shm)
     if !m.replacing { m.connected = true }
     read_numbers(mut m, v)
+}
+
+/// Says once what the engine found cut off when it started; going live again answers a cut stream.
+priv fn find_cut(mut m: Model, v: std.json.Value) {
+    if m.on_air() { m.cut.streams = 0 }
+    let now: Vec<str> = []
+    let (takes, streams, runs) = (0u64, 0u64, 0u64)
+    for x in isocast.proto.items(isocast.proto.get(v, "interrupted")) {
+        if !isocast.proto.flag(x, "newly_detected", false) { continue }
+        let key = "take ${isocast.proto.text(x, "manifest", "")}"
+        if !m.cut.told.contains(key) { takes += 1 }
+        now.push(key)
+    }
+    for x in isocast.proto.items(isocast.proto.get(v, "interrupted_streams")) {
+        let key = "stream ${isocast.proto.text(x, "id", "")} ${isocast.proto.text(x, "cut_off_at", "")}"
+        if !m.cut.told.contains(key) { streams += 1 }
+        now.push(key)
+    }
+    for x in isocast.proto.items(isocast.proto.get(isocast.proto.get(v, "diagnostics"), "previous_abnormal")) {
+        let key = "run ${isocast.proto.text(x, "launch", "")}"
+        if !m.cut.told.contains(key) { runs += 1 }
+        now.push(key)
+    }
+    m.cut.told = now
+    m.cut.takes += takes
+    if !m.on_air() { m.cut.streams += streams }
+    // One that stopped in the middle of something is told by what it left.
+    if runs > 0 && takes + streams == 0 { m.cut.crashed = true }
+}
+
+pub fn cut_seen(mut m: Model) { m.cut = Cut { told: m.cut.told.clone(), ..Cut {} } }
+
+/// What was cut off, if anything still has to be said about it.
+pub fn Model.cut_off(m: Model) -> str {
+    let c = m.cut
+    let takes = if c.takes == 1 { "recording" } else { "${c.takes} recordings" }
+    if c.streams > 0 { if c.takes == 0 { "The stream was cut off" } else { "The stream and ${if c.takes == 1 { "a $takes" } else { takes }} were cut off" } }
+    else if c.takes == 1 { "A recording was cut off" } else if c.takes > 1 { "$takes were cut off" }
+    else if c.crashed { "The engine stopped unexpectedly last time" } else { "" }
 }
 
 /// The numbers in a status reply. The frame rate is frames made since the last
@@ -875,6 +915,45 @@ test "disk space, the processor's load, the recording's rate, its folder and its
     assert m.recording_place() == "2 ISOs · Sunday service"
     apply_sources(mut m, isocast.proto.parse_json("{\"recording\":{\"folder\":\"/r/Takes\"},\"sources\":[]}")?)
     assert m.recording_place() == "Takes"
+}
+
+test "what an engine left cut off is said once, until it's seen to, and leads to the recording" {
+    let m = live_model()
+    m.caps = ["list_projects"]
+    let one = isocast.proto.parse_json("{\"state\":\"idle\",\"interrupted\":[{\"manifest\":\"/r/a.json\",\"newly_detected\":true},{\"manifest\":\"/r/old.json\",\"newly_detected\":false}],\"diagnostics\":{\"previous_abnormal\":[{\"launch\":\"l1\"}]}}")?
+    apply_status(mut m, one)
+    assert m.cut_off() == "A recording was cut off"
+    // A failure is seen to first, and neither comes back with the next status.
+    m.problem = "The engine stopped during a recording"
+    let _ = update(mut m, .Seen)
+    assert m.problem.is_empty() && !m.cut_off().is_empty()
+    let _ = update(mut m, .Seen)
+    apply_status(mut m, one)
+    assert m.cut_off().is_empty() && m.cut.told.len() == 2
+    let more = isocast.proto.parse_json("{\"state\":\"idle\",\"interrupted\":[{\"manifest\":\"/r/b.json\",\"newly_detected\":true},{\"manifest\":\"/r/c.json\",\"newly_detected\":true}],\"interrupted_streams\":[{\"id\":\"main\",\"cut_off_at\":\"2026-12-31T09:00:00Z\"}]}")?
+    apply_status(mut m, more)
+    assert m.cut_off() == "The stream and 2 recordings were cut off" && m.cut.told.len() == 3
+    // Going live again answers for the stream, and looking at the takes for the rest.
+    m.stream = .Connecting
+    m.due.push("stream_start")
+    apply_status(mut m, more)
+    assert m.cut_off() == "2 recordings were cut off"
+    let _ = update(mut m, .Ed(.Takes))
+    assert m.sheet is .Takes && m.cut_off().is_empty()
+    let crash = live_model()
+    apply_status(mut crash, isocast.proto.parse_json("{\"state\":\"idle\",\"diagnostics\":{\"previous_abnormal\":[{\"launch\":\"l1\"}]}}")?)
+    assert crash.cut_off() == "The engine stopped unexpectedly last time"
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        crash.cut.takes = 1
+        settle(mut w, crash, mut sh)
+        let bar = ui.key("app").child("main").child("status").child("note")
+        assert w.rect_of(bar.child("cut")).is_some() && w.rect_of(bar.child("takes")).is_none() && w.rect_of(bar.child("seen")).is_some()
+        crash.caps = ["list_projects"]
+        redraw(mut w, crash, mut sh)
+        assert w.rect_of(bar.child("takes")).is_some()
+    }
 }
 
 test "live edits carry the revision, Take sends a transition object, and missing methods read plainly" {

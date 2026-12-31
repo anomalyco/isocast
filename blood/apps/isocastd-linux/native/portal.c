@@ -493,11 +493,17 @@ static size_t portal_json_escape(const char *src, char *dst, size_t cap) {
 // A new grant is saved only after OpenPipeWireRemote succeeds.
 static const char *end_quote(const char *s) {
     while (*s && *s != '"') {
-        if (*s == '\\' && s[1]) ++s;
+        if ((unsigned char)*s < 0x20) return NULL;
+        if (*s == '\\') {
+            if (s[1] != '\\' && s[1] != '"') return NULL;
+            ++s;
+        }
         ++s;
     }
     return *s ? s : NULL;
 }
+
+static const char *grant_space(const char *s) { return s + strspn(s, " \t\r\n"); }
 
 static bool grant(const char *dir, const char *key, const char *token, char *take) {
     char path[PATH_MAX], tmp[PATH_MAX + 16], ke[320], te[512];
@@ -505,27 +511,33 @@ static bool grant(const char *dir, const char *key, const char *token, char *tak
     if (!*dir || !*key || n <= 0 || (size_t)n >= sizeof path) return false;
     portal_json_escape(key, ke, sizeof ke);
     portal_json_escape(token, te, sizeof te);
-    char existing[16384] = {0}, out[16384];
+    static bool warned;
+    char existing[16384] = "{}", out[16384];
+    size_t pos = 1;
+    out[0] = '{';
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0 && errno != ENOENT) return false;
     if (fd >= 0) {
         struct stat st;
-        bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-                     (uint64_t)st.st_size < sizeof existing &&
-                     read(fd, existing, (size_t)st.st_size) == st.st_size;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) { close(fd); return false; }
+        if ((uint64_t)st.st_size >= sizeof existing) { close(fd); goto corrupt; }
+        ssize_t got = read(fd, existing, (size_t)st.st_size);
         close(fd);
-        if (!valid) return false;
+        if (got != st.st_size) return false;
+        existing[got] = 0;
+        pthread_once(&db_once, load_dbus);
+        if (memchr(existing, 0, (size_t)got) || (db.ok && !db.validate_utf8(existing, NULL))) goto corrupt;
     }
-    size_t pos = 1;
-    out[0] = '{';
     bool found = false;
-    const char *p = existing;
-    while ((p = strchr(p, '"'))) {
+    const char *p = grant_space(existing);
+    if (*p != '{') goto corrupt;
+    p = grant_space(p + 1);
+    while (*p == '"') {
         const char *k = end_quote(p + 1);
-        const char *colon = k ? strchr(k + 1, ':') : NULL;
-        const char *v = colon ? strchr(colon + 1, '"') : NULL;
-        const char *end = v ? end_quote(v + 1) : NULL;
-        if (!end) return false;
+        const char *colon = k ? grant_space(k + 1) : NULL;
+        const char *v = colon && *colon == ':' ? grant_space(colon + 1) : NULL;
+        const char *end = v && *v == '"' ? end_quote(v + 1) : NULL;
+        if (!end) goto corrupt;
         if (strlen(ke) == (size_t)(k - p - 1) && !memcmp(p + 1, ke, strlen(ke))) {
             found = true;
             if (take) {
@@ -539,14 +551,27 @@ static bool grant(const char *dir, const char *key, const char *token, char *tak
             }
         } else {
             size_t len = (size_t)(end - p + 1);
-            if (pos + len + 3 > sizeof out) return false;
+            if (pos + len + (pos > 1) + 1 >= sizeof out) goto corrupt;
             if (pos > 1) out[pos++] = ',';
             memcpy(out + pos, p, len);
             pos += len;
         }
-        p = end + 1;
+        p = grant_space(end + 1);
+        if (*p != ',') break;
+        p = grant_space(p + 1);
+        if (*p != '"') goto corrupt;
     }
+    if (*p != '}' || *grant_space(p + 1)) goto corrupt;
     if (!found && !*te) return !take;
+    goto save;
+
+corrupt:
+    if (!warned) fprintf(stderr, "warning: invalid portal-grants.json; the next screen selection will replace it\n");
+    warned = true;
+    if (take) take[0] = 0;
+    if (!*te) return false;
+    pos = 1;
+save:
     if (*te) {
         n = snprintf(out + pos, sizeof out - pos, "%s\"%s\":\"%s\"", pos > 1 ? "," : "", ke, te);
         if (n < 0 || (size_t)n + 2 > sizeof out - pos) return false;
