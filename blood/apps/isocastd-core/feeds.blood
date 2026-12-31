@@ -1,0 +1,260 @@
+namespace isocastd_core
+
+// Provider-owned tokens are already banked per stream (and on WGC, per
+// slot). Never renumber one: the GPU registry and release both need its bits.
+@derive(std.Eq)
+priv struct VideoInput {
+    id: str, kind: capture.Kind, device: str, title: str, width: u32, height: u32,
+    fps: u32, cursor: bool, hidden: Vec<str>,
+}
+
+priv linear struct VideoFeed {
+    spec: VideoInput, stream: Option<capture.Source> = .None, last: Option<frame.SurfaceDesc> = .None,
+    check_at: u64 = 0, opened: u64 = 0, retry: u64 = 0, state: u32 = 0, reported: u32 = 0,
+}
+
+priv struct LivePicture { id: str, surface: frame.SurfaceDesc }
+
+priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInput> {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let result: Vec<VideoInput> = []
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let kind = match src.kind {
+            "camera" => capture.Kind.Camera,
+            "display" => { if scripted { continue }; capture.Kind.Display },
+            "window" => capture.Kind.Window,
+            _ => continue,
+        }
+        let row = rows[i]
+        if !isocast.proto.flag(row, "enabled", true) || !screen_used(setup, src) { continue }
+        let device = src.device.clone()
+        if device.is_empty() {
+            device = match kind {
+                .Display => isocast.proto.text(row, "display", "main"),
+                .Window => isocast.proto.text(row, "app", ""),
+                _ => "default",
+            }
+        }
+        let hidden = [isocast.proto.text(app, "id", "") for app in isocast.proto.items(src.hidden_apps)]
+        result.push(VideoInput { id: src.id.clone(), device, kind, title: isocast.proto.text(row, "title", ""),
+            width: src.width, height: src.height, fps: src.fps, cursor: isocast.proto.flag(row, "cursor", true), hidden })
+    }
+    result
+}
+
+priv fn stop_feed(mut f: VideoFeed) needs { capture.Capture } {
+    if f.stream.take() is .Some(s) {
+        if f.last.take() is .Some(v) { capture.Capture.release(mut s, v.token) ?? () }
+        capture.Capture.close(move s)
+    }
+}
+
+priv fn close_feeds(move feeds: Vec<VideoFeed>) needs { capture.Capture } {
+    Vec.drain_with(move feeds) { move f =>
+        stop_feed(mut f)
+        let VideoFeed { stream, .. } = move f
+        if move stream is .Some(s) { capture.Capture.close(move s) }
+    }
+}
+
+priv fn reconcile_video(mut feeds: Vec<VideoFeed>, wanted: Vec<VideoInput>) needs { capture.Capture } {
+    // Retire changed devices before trying to open replacements, including
+    // when a selector moves from one stable source id to another.
+    let limit = std.num.min(16u64, wanted.len())
+    for f in mut feeds {
+        if (wanted.find_index { v => v == f.spec } ?? limit) >= limit {
+            stop_feed(mut f)
+            f.spec.id = ""
+        }
+    }
+    for spec in wanted[0..limit] {
+        let found = false
+        let free = feeds.len()
+        for i in 0..feeds.len() {
+            if feeds[i].spec == spec { found = true; break }
+            if feeds[i].spec.id.is_empty() { free = i }
+        }
+        if found { continue }
+        if free < feeds.len() {
+            feeds[free].spec = spec.clone()
+            feeds[free].retry = 0
+            feeds[free].state = 0
+            feeds[free].reported = 0
+        } else if feeds.len() < 16 {
+            let f = VideoFeed { spec: spec.clone() }
+            feeds.push_linear(move f)
+        }
+    }
+}
+
+priv fn resolve_video(spec: VideoInput, os: str) -> str needs { Host, std.sys.Fs } {
+    let key = spec.device
+    if os == "linux" && !(spec.kind is .Camera) { return key.clone() }
+    if spec.kind is .Window {
+        if key.starts_with("window:") || key.starts_with("hwnd:") { return key.clone() }
+        if key.is_empty() { return "" }
+        let devices = discover(os, false, false, true)
+        for row in isocast.proto.items(isocast.proto.get(devices, "windows")) {
+            let title = std.text.ascii_lower_str(isocast.proto.text(row, "title", ""))
+            let app = std.text.ascii_lower_str(isocast.proto.text(row, "app", ""))
+            let target = std.text.ascii_lower_str(key)
+            if (app.contains(target) || (app.is_empty() && title.contains(target))) &&
+                title.contains(std.text.ascii_lower_str(spec.title)) { return isocast.proto.text(row, "device", "") }
+        }
+        return ""
+    }
+    let camera = spec.kind is .Camera
+    let devices = discover(os, camera, false, !camera)
+    init_device(devices, if camera { "cameras" } else { "displays" }, key) ?? ""
+}
+
+priv fn start_feed(mut f: VideoFeed, device: str, epoch: u64) needs { capture.Capture } fails { capture.Error } {
+    if device.is_empty() { fail .InvalidSource }
+    let spec = f.spec
+    let rate = mediatime.Rate.new(spec.fps.to_u64(), 1) ?? fail .InvalidConfig
+    let config = capture.Config { device_id: device.clone(), kind: spec.kind.clone(), width: spec.width,
+        height: spec.height, rate, format: .Nv12, color: frame.ColorInfo.bt709(), epoch,
+        excluded_app_ids: spec.hidden.clone(), show_cursor: spec.cursor }
+    let s = capture.Capture.open(config)?
+    if std.mem.replace(mut f.stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
+}
+
+priv fn poll_video(mut s: capture.Source, mut last: Option<frame.SurfaceDesc>, epoch: u64)
+    needs { capture.Capture } fails { capture.Error } {
+    if last is .Some(v) && v.epoch != epoch {
+        capture.Capture.release(mut s, v.token)?
+        last = .None
+    }
+    capture.Capture.set_epoch(mut s, epoch)?
+    for _ in 0..3 {
+        let .Some(item) = capture.Capture.poll(mut s)? else { break }
+        match item {
+            .Video(v) => {
+                if v.epoch != epoch { capture.Capture.release(mut s, v.token)?; continue }
+                if last is .Some(old) { capture.Capture.release(mut s, old.token)? }
+                last = .Some(v.clone())
+            },
+            .Audio(a) => capture.Capture.release(mut s, a.token)?,
+            .Disconnected(_) => fail .InvalidSource,
+            .HealthChanged(h) => { if h.state is .Offline { fail .InvalidSource } },
+        }
+    }
+}
+
+priv fn read_feed(mut f: VideoFeed, epoch: u64, now: u64) needs { capture.Capture } {
+    let .Some(s) = f.stream.take() else { return }
+    let result = try poll_video(mut s, mut f.last, epoch)
+    let failed = result.is_err()
+    if !failed && now >= f.check_at {
+        f.check_at = now + mediatime.TICKS_PER_SEC/2
+        let health = try capture.Capture.health(s)
+        // Static desktops can go quiet for a long time; a camera cannot.
+        failed = health.is_err() || (health is .Ok(h) && (h.state is .Offline ||
+            (f.spec.kind is .Camera && (h.stale_ms > 3000 || h.captured_frames == 0) &&
+                now.saturating_sub(f.opened) > 3*mediatime.TICKS_PER_SEC)))
+    }
+    if std.mem.replace(mut f.stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
+    if failed {
+        stop_feed(mut f)
+        f.state = 3
+        f.retry = now + mediatime.TICKS_PER_SEC
+    } else if f.last.is_some() { f.state = 1 }
+    else { f.state = 6 }
+}
+
+priv fn pictures(feeds: Vec<VideoFeed>, epoch: u64) -> Vec<LivePicture> {
+    let rows: Vec<LivePicture> = []
+    for f in feeds {
+        if f.last is .Some(v) && v.epoch == epoch { rows.push(LivePicture { id: f.spec.id.clone(), surface: v.clone() }) }
+    }
+    rows
+}
+
+priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, epoch: u64, now: u64)
+    needs { capture.Capture, Host, std.sys.Fs, Codecs, reactor.Reactor } {
+    for f in mut feeds {
+        if f.spec.id.is_empty() { continue }
+        if f.stream.is_some() && now >= f.retry {
+            f.retry = now + 2*mediatime.TICKS_PER_SEC
+            let allowed = if f.spec.kind is .Camera { Codecs.camera_allowed() } else { Codecs.screen_allowed(f.spec.kind is .Window) }
+            if !allowed { stop_feed(mut f); f.state = 2 }
+        }
+        if f.stream.is_none() && now >= f.retry {
+            f.retry = now + 2*mediatime.TICKS_PER_SEC
+            let allowed = if f.spec.kind is .Camera { Codecs.camera_allowed() } else { Codecs.screen_allowed(f.spec.kind is .Window) }
+            if !allowed { f.state = 2 }
+            else if !f.spec.hidden.is_empty() && os != "macos" { f.state = 4 }
+            else {
+                let device = resolve_video(f.spec, os)
+                if (try start_feed(mut f, device, epoch)).is_err() { f.state = 3 }
+                else { f.opened = now; f.check_at = now+mediatime.TICKS_PER_SEC/2 }
+            }
+        }
+        read_feed(mut f, epoch, now)
+        if f.state != f.reported {
+            input_notice(b, f.spec.id, f.state)
+            f.reported = f.state
+        }
+    }
+}
+
+test "multiplexed capture shares sources, separates ISOs and fences private frames" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"studio","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"idle","kind":"camera"},{"id":"desk","kind":"display"},{"id":"face","kind":"camera","device":"front"},{"id":"slides","kind":"window","app":"talk"},{"id":"off","kind":"camera","enabled":false}],"scenes":[{"id":"main","items":[{"source":"desk"},{"source":"face"},{"source":"slides"},{"source":"off"}]},{"id":"other","items":[{"source":"face"}]}],"recording":{"iso":{"enabled":true,"sources":["desk","face","slides"]}}}"#)?
+    let camera = capture.Simulation.new(31000, [])
+    defer camera.close()
+    let windows = capture.Simulation.new(31001, [])
+    defer windows.close()
+    let displays = capture.Simulation.new(31002, [])
+    defer displays.close()
+    provide { capture.Capture.Sim(camera), capture.CameraPort } {
+        provide { capture.Capture.Sim(windows), capture.WindowPort } {
+            provide { capture.Capture.Sim(displays), capture.Multiplex } {
+                let wanted = video_inputs(setup, false)
+                assert wanted.len() == 3
+                let feeds = Vec.new_linear<VideoFeed>()
+                defer close_feeds(move feeds)
+                reconcile_video(mut feeds, wanted)
+                for i in 0..feeds.len() {
+                    let spec = wanted[i]
+                    start_feed(mut feeds[i], spec.device, 1)?
+                    let .Some(s) = feeds[i].stream.take() else { fail capture.Error.InvalidSource }
+                    let token = frame.Token.new((32000+i).to_u16(), 0, 1)
+                    let item = capture.Item.Video(frame.SurfaceDesc { width: 640, height: 360, token, format: .Nv12,
+                        color: frame.ColorInfo.bt709(), pts: 123, epoch: 1, duration: 10,
+                        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+                    let injected = match spec.kind {
+                        .Camera => try camera.inject(s, item), .Window => try windows.inject(s, item),
+                        _ => try displays.inject(s, item),
+                    }
+                    if std.mem.replace(mut feeds[i].stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
+                    assert injected.is_ok()
+                    read_feed(mut feeds[i], 1, 0)
+                }
+                reconcile_video(mut feeds, wanted)
+                let frames = pictures(feeds, 1)
+                assert frames.len() == 3
+                let view = View { width: 640, height: 360 }
+                let scene = compose(setup, Demand {}, 0, view, frames, [])
+                assert scene.layers.len() == 3
+                for i in 0..3 {
+                    let iso = compose(setup, Demand {}, 0, View { source: wanted[i].id.clone(), ..view.clone() }, frames, [])
+                    assert iso.layers.len() == 1
+                    assert iso.layers[0].content is .Surface(v) && v.token == frames[i].surface.token
+                    assert scene.layers[i].content is .Surface(v) && v.token.bank().to_u64() == 32000+i
+                }
+                // A revision that only reorders sources keeps every lease.
+                reconcile_video(mut feeds, [wanted[2].clone(), wanted[0].clone(), wanted[1].clone()])
+                assert pictures(feeds, 1).len() == 3
+                let other = compose(setup, Demand { scene: 1 }, 0, view, frames, [])
+                assert other.layers[0].content is .Surface(v) && v.token == frames[1].surface.token
+                assert compose(setup, Demand { covered: true, epoch: 2 }, 0, view, frames, []).layers.is_empty()
+                for feed in mut feeds { read_feed(mut feed, 2, 0) }
+                assert pictures(feeds, 2).is_empty()
+                assert camera.drain_released().len() == 1 && displays.drain_released().len() == 1 && windows.drain_released().len() == 1
+                reconcile_video(mut feeds, [])
+                assert camera.live() == 0 && windows.live() == 0 && displays.live() == 0
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+namespace isocastd_core
+
+// Inventory is a control-plane operation. Ask each registry at most once;
+// a Doctor preflight must not touch classes absent from the supplied setup.
+pub fn inventory(video: Vec<capture.DeviceInfo>, audio: Vec<audiograph.Device>) -> std.json.Value {
+    let displays: Vec<std.json.Value> = []
+    let windows: Vec<std.json.Value> = []
+    let cameras: Vec<std.json.Value> = []
+    let inputs: Vec<std.json.Value> = []
+    let outputs: Vec<std.json.Value> = []
+    let apps: Vec<std.json.Value> = []
+    for d in video {
+        let width = isocast.proto.value(d.width)
+        let height = isocast.proto.value(d.height)
+        let name = isocast.proto.string(d.name)
+        if d.kind is .Window {
+            let handle = if (try d.id.strip_prefix("hwnd:")) is .Ok(hex) { std.num.parse_u64_radix(hex, 16) ?? continue }
+                else { std.num.parse_u64(d.id.strip_prefix("window:") ?? d.id) ?? continue }
+            windows.push(isocast.proto.object([("id", isocast.proto.value(handle)), ("device", isocast.proto.string(d.id)),
+                ("app", isocast.proto.string(d.bundle_id)), ("bundle_id", isocast.proto.string(d.bundle_id)),
+                ("title", name), ("width", width), ("height", height)]))
+        } else if d.kind is .Camera {
+            let fmt = isocast.proto.object([("width", width), ("height", height), ("pixel_format", isocast.proto.string("420v")),
+                ("frame_rates", isocast.proto.array([isocast.proto.value(d.rate.num().to_f64()/d.rate.den().to_f64())]))])
+            let row = assigned(camera_row(d.id, d.name), "default", isocast.proto.value(d.is_default))
+            cameras.push(if d.width != 0 && d.height != 0 { assigned(row, "formats", isocast.proto.array([fmt])) } else { row.clone() })
+        } else if d.kind is .Display {
+            let hz = d.rate.num().to_f64()/d.rate.den().to_f64()
+            displays.push(isocast.proto.object([("id", isocast.proto.string(d.id)), ("name", name),
+                ("main", isocast.proto.value(d.is_default)), ("built_in", isocast.proto.value(false)),
+                ("width", width), ("height", height), ("refresh_rate", isocast.proto.value(hz))]))
+        }
+    }
+    for d in audio {
+        if d.input && d.uid.starts_with("app:") {
+            let app = isocast.proto.object([("id", isocast.proto.string(d.uid)), ("name", isocast.proto.string(d.name)),
+                ("pid", isocast.proto.value(d.pid)), ("playing", isocast.proto.value(d.playing))])
+            if d.pid != 0 { app = assigned(app, "bundle_id", isocast.proto.string(d.name)) }
+            if (apps.find_index { row => isocast.proto.text(row, "id", "") == d.uid }) is .Some(i) {
+                if d.playing { apps[i] = app }
+            } else { apps.push(app) }
+            continue
+        }
+        if d.input && d.uid.starts_with("monitor:") { continue }
+        let row = isocast.proto.object([("id", isocast.proto.string(d.uid)), ("name", isocast.proto.string(d.name)),
+            ("default", isocast.proto.value(d.is_default)), ("channels", isocast.proto.value(d.channels)),
+            ("sample_rate", isocast.proto.value(d.sample_rate))])
+        if d.input {
+            inputs.push(isocast.proto.merge_patch(row, isocast.proto.object([("model", isocast.proto.string("")),
+                ("manufacturer", isocast.proto.string("")), ("sample_rates", isocast.proto.array([isocast.proto.value(d.sample_rate)]))])))
+        } else { outputs.push(row) }
+    }
+    isocast.proto.object([("displays", isocast.proto.array(displays)), ("windows", isocast.proto.array(windows)),
+        ("cameras", isocast.proto.array(cameras)), ("microphones", isocast.proto.array(inputs)),
+        ("audio_outputs", isocast.proto.array(outputs)), ("audio_apps", isocast.proto.array(apps)), ("notes", isocast.proto.array([]))])
+}
+
+priv fn camera_row(id: str, name: str) -> std.json.Value {
+    isocast.proto.object([("id", isocast.proto.string(id)), ("name", isocast.proto.string(name)),
+        ("model", isocast.proto.string("")), ("manufacturer", isocast.proto.string("")),
+        ("kind", isocast.proto.string("other")), ("formats", isocast.proto.array([]))])
+}
+
+priv fn discover(os: str, cameras: bool, sound: bool, screens: bool) -> std.json.Value
+    needs { Host, std.sys.Fs } {
+    let result = Host.inventory(cameras, sound, screens)
+    if cameras && os == "linux" {
+        // VIDIOC_QUERYCAP opens the camera. sysfs exposes its name without
+        // touching a video node. Do not claim support for an unprobed mode.
+        let rows: Vec<std.json.Value> = []
+        for i in 0u64..64 {
+            let dir = "/sys/class/video4linux/video$i"
+            let name = std.sys.Fs.read_text("$dir/name") ?? continue
+            if (std.sys.Fs.read_text("$dir/index") ?? "0").trim() != "0" { continue }
+            rows.push(camera_row("/dev/video$i", name.trim()))
+        }
+        result = assigned(result, "cameras", isocast.proto.array(rows))
+    }
+    result
+}
+
+priv fn refresh_inventory(mut s: Server) needs { Host, std.sys.Fs } {
+    let devices = discover(s.cfg.os, true, true, true)
+    let report = permission_report(s.cfg.os, "permissions", .Null) ?? .Null
+    let fields: Vec<(str, std.json.Value)> = []
+    for key in ["camera", "microphone", "screen_recording", "system_audio"] {
+        fields.push((key.clone(), isocast.proto.string(isocast.proto.text(report, key, "unknown"))))
+    }
+    s.ctl.snapshot.devices = assigned(devices, "permissions", isocast.proto.object(fields))
+}
+
+priv fn device_checks(s: Server, params: std.json.Value, result: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs } {
+    let doc = isocast.proto.get(params, "setup")
+    let rows = isocast.proto.items(isocast.proto.get(if doc.is_object() { doc.clone() } else { s.ctl.setup.raw.clone() }, "sources"))
+    let cameras = rows.any { v => isocast.proto.text(v, "kind", "") == "camera" && isocast.proto.flag(v, "enabled", true) }
+    let sound = rows.any { v => mic_kind(isocast.proto.text(v, "kind", "")) && isocast.proto.flag(v, "enabled", true) }
+    if !cameras && !sound { return result.clone() }
+    let devices = discover(s.cfg.os, cameras, sound, false)
+    let checks = isocast.proto.items(isocast.proto.get(result, "checks"))
+    for row in rows {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !isocast.proto.flag(row, "enabled", true) || (kind != "camera" && !mic_kind(kind)) { continue }
+        let group = if kind == "camera" { "cameras" } else { "microphones" }
+        let query = isocast.proto.text(row, "device", "default")
+        let id = isocast.proto.text(row, "id", "")
+        let candidates = isocast.proto.items(isocast.proto.get(devices, group))
+        if !(candidates.any { v => query == "default" || query.is_empty() || isocast.proto.text(v, "id", "") == query ||
+            std.text.ascii_lower_str(isocast.proto.text(v, "name", "")).contains(std.text.ascii_lower_str(query)) }) {
+            checks.push(isocast.proto.object([("name", isocast.proto.string("sources.$id.device")), ("status", isocast.proto.string("warning")),
+                ("detail", isocast.proto.string("Device unavailable. Choose an id from devices.$group."))]))
+        }
+    }
+    assigned(result, "checks", isocast.proto.array(checks))
+}
