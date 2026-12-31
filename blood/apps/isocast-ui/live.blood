@@ -221,6 +221,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
     let .Some(i) = m.pending.find_index { p => p.id == id } else { return }
     let method = m.pending[i].method.clone()
     let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
+    if method == "cover" && (id != m.cover_id || !m.cover_waits()) { return }
     let err = isocast.proto.get(v, "error")
     if !err.is_null() {
         if method == "template_apply" {
@@ -231,12 +232,15 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if edits_setup(method) { ask(mut m, mut out, "get") }
         // The edits left need the revision that brings; a recording needn't wait for it.
         if method == "get" || edits_setup(method) && m.edits.is_empty() { next_edit(mut m, mut out) }
-        if changes_show(method) { ask(mut m, mut out, "status") }
+        if method == "status" && !m.cover_waits() && id >= m.cover_id && m.covered { cover_unknown(mut m) }
+        if method == "cover" {
+            cover_unknown(mut m)
+            call(mut m, mut out, "status", no_params())
+        } else if changes_show(method) { ask(mut m, mut out, "status") }
         // An engine that won't make way keeps the window; it has a show running.
         if method == "shutdown_if_idle" { m.replacing = false; m.connected = true; m.engine = .Up; return }
         if method == "start" { m.rec = .Idle; m.rec_ms = 0 }
         if method == "stream_start" { m.stream = .Offline }
-        if method == "cover" && !asked(m, method) { m.cover = .Unknown }
         // An account says so on its own row, and a pairing window in its own words.
         if method == "account_status" { return }
         if method.starts_with("account_") { account_failed(mut m, if (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND { "This engine can't do that yet" } else { isocast.proto.text(err, "message", "").replace("$method: ", "").replace("account: ", "") }); return }
@@ -308,6 +312,10 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         "replay_status" | "replay_start" | "replay_stop" => { m.replay_running = isocast.proto.text(result, "state", "") == "running"; learn(mut m, "replay_status", result) }
         "status" => {
             keep_scene(mut m, mut out, result)
+            if id >= m.cover_id {
+                if !m.cover_waits() { m.cover_id = id + 1 }
+                cover_told(mut m, result, false)
+            }
             apply_status(mut m, result)
         }
         "get" => {
@@ -344,15 +352,18 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             ask_accounts(mut m, mut out)
         }
         "cover" => {
-            if isocast.proto.get(result, "cover").is_object() { cover_told(mut m, isocast.proto.flag(isocast.proto.get(result, "cover"), "on", false)) }
-            ask(mut m, mut out, "status")
+            m.cover_id = m.next_id
+            cover_told(mut m, result, true)
+            call(mut m, mut out, "status", no_params())
         }
         "remote_pair_cancel" => cancel_done(mut m, id, result)
         "shutdown_if_idle" => {}
         "cue_list" | "cue_set" | "cue_hold" | "cue_cancel" => apply_cues(mut m, result)
         "replay_save" => { m.replays += 1; m.note = "Replay saved" }
         "data_set" => {}
-        "remote_status" | "remote_enable" | "remote_disable" => apply_remote_status(mut m, result)
+        "remote_status" | "remote_enable" | "remote_disable" => {
+            if id >= m.remote.status_from { apply_remote_status(mut m, result) }
+        }
         "remote_clients" | "remote_revoke" => apply_remote_clients(mut m, result)
         "remote_pair_begin" => apply_pair_window(mut m, result)
         "remote_set_role" => ask(mut m, mut out, "remote_clients")
@@ -391,8 +402,8 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
     }
     if kind.starts_with("remote_") {
         if kind == "remote_heartbeat" { return }
-        if kind == "remote_paired" { m.remote.pair = .None }
-        if kind == "remote_disabled" { m.remote.enabled = false; m.remote.pair = .None }
+        // Events lack a window id. Check the current window before removing its code.
+        if kind == "remote_paired" || kind == "remote_disabled" { ask(mut m, mut out, "remote_status") }
         ask(mut m, mut out, "remote_clients")
         return
     }
@@ -541,7 +552,6 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
         if row.is_object() { has_key(mut m, "main", isocast.proto.flag(row, "key_set", false)) }
         for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
     }
-    if isocast.proto.get(v, "cover").is_object() { cover_told(mut m, isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false)) }
     if !(m.due.contains("stream_start") || asked(m, "stream_start") || asked(m, "stream_stop")) {
         let was = m.stream
         let row = isocast.proto.get(v, "stream")

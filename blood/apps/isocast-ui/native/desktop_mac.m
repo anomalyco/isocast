@@ -74,8 +74,9 @@ static BOOL engine_runs(NSString *path) {
 // The engine to start: ISOCAST_DAEMON, the app inside this one, or a build beside this
 // program. `app` is set when it's an app, which LaunchServices opens.
 static NSString *engine_find(NSString **app) {
-    NSString *chosen = desk_env("ISOCAST_DAEMON"), *inside = engine_app();
-    if (engine_runs(chosen)) return chosen;
+    NSString *chosen = desk_env("ISOCAST_DAEMON");
+    if (chosen) return [chosen hasPrefix:@"/"] && engine_runs(chosen) ? chosen : nil;
+    NSString *inside = engine_app();
     if (inside) { *app = inside; return [NSBundle bundleWithPath:inside].executablePath; }
     for (NSString *name in @[ @"isocastd-blood", @"isocastd" ]) {
         NSString *beside = [desk_exe_folder() stringByAppendingPathComponent:name];
@@ -228,7 +229,9 @@ static NSString *engine_start(NSString *socket) {
     if (strlen(path) >= sizeof((struct sockaddr_un *)0)->sun_path) return @"The path of its socket is too long";
     if (engine_answers(path)) return nil;
     NSString *app = nil, *program = engine_find(&app);
-    if (!engine_runs(program)) return @"This copy of Isocast has no engine in it";
+    if (!engine_runs(program)) return desk_env("ISOCAST_DAEMON")
+        ? @"ISOCAST_DAEMON must be an absolute path to an executable"
+        : @"This copy of Isocast has no engine in it";
     NSString *stem = socket.stringByDeletingPathExtension, *log = engine_log(stem), *lock = [stem stringByAppendingString:@".launch.lock"];
     NSError *error = nil;
     if (![NSFileManager.defaultManager createDirectoryAtPath:socket.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error]) return error.localizedDescription;
@@ -304,10 +307,20 @@ static id<IshUpdater> g_updates;
 }
 @end
 
+// Only local update tests may use cleartext without an explicit opt-in.
+static BOOL updates_feed_ok(NSString *feed) {
+    if (![feed isKindOfClass:NSString.class]) return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:feed];
+    if (!url.URL || !url.host.length || url.user || url.password) return NO;
+    if ([url.scheme.lowercaseString isEqualToString:@"https"]) return YES;
+    return [url.scheme.lowercaseString isEqualToString:@"http"] &&
+           ([url.host isEqualToString:@"127.0.0.1"] || [desk_env("ISOCAST_ALLOW_TEST_FEED") isEqualToString:@"1"]);
+}
+
 static void updates_start(void) {
     static IshUpdates *delegate;
     NSBundle *app = NSBundle.mainBundle;
-    if (![app objectForInfoDictionaryKey:@"SUFeedURL"] || g_updates) return;
+    if (g_updates || !updates_feed_ok([app objectForInfoDictionaryKey:@"SUFeedURL"])) return;
     NSBundle *sparkle = [NSBundle bundleWithPath:[app.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"]];
     if (![sparkle loadAndReturnError:nil]) return;
     Class made = NSClassFromString(@"SPUStandardUpdaterController");
