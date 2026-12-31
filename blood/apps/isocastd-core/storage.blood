@@ -11,6 +11,102 @@ priv fn atomic(path: str, text: str) needs { mediaio.Storage } fails { Fault } {
     mediaio.Storage.write_atomic(path, text, 0o600) ?? fail fault("atomic write: $path")
 }
 
+// A run and its last live destinations are replaced together. Never persist
+// Publish, a setup, a URL or a key. The private book exists even without logs.
+@derive(std.Json)
+priv struct LiveStamp { id: str, canvas: str, service: str, at: u64 }
+@derive(std.Json)
+priv struct RunStamp { started: u64, pid: u64, live: Vec<LiveStamp> = [] }
+
+priv fn read_run(path: str) -> Option<RunStamp> needs { std.sys.Fs, mediaio.Storage } {
+    let info = std.sys.Fs.lstat(path) ?? return .None
+    if !(info.kind is .File) || info.len == 0 || info.len > 4096 { return .None }
+    let fd = mediaio.Storage.open(path, .{ mode: .ReadOnly, no_follow: true }) ?? return .None
+    defer mediaio.Storage.close(move fd) ?? ()
+    if (mediaio.Storage.size(fd) ?? return .None) != info.len { return .None }
+    let data = Vec.zeroed_u8(info.len)
+    if (mediaio.Storage.read_at(fd, 0, mut data) ?? 0) != info.len { return .None }
+    let old = std.json.decode<RunStamp>(std.text.from_utf8_slice(data) ?? return .None) ?? return .None
+    if old.started == 0 || old.pid == 0 || old.live.len() > 8 { return .None }
+    .Some(old)
+}
+
+priv fn interrupted_streams(old: RunStamp) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for d in old.live {
+        if (try check_id(d.id, "destination")).is_err() || (try check_id(d.canvas, "canvas")).is_err() ||
+            !(d.service is "custom" | "twitch" | "youtube" | "facebook" | "kick") || d.at == 0 { continue }
+        let at = isocast.proto.timestamp(d.at)
+        let target = if d.id == "main" { d.service.clone() } else { "${d.id} (${d.service})" }
+        if d.canvas != "main" { target.push(" on canvas ${d.canvas}") }
+        let row = isocast.proto.object([("id", isocast.proto.string(d.id)), ("service", isocast.proto.string(d.service)),
+            ("server", isocast.proto.string("")), ("cut_off_at", isocast.proto.string(at)),
+            ("message", isocast.proto.string("the stream to $target was cut off at $at by an engine crash"))])
+        if d.canvas != "main" { row = assigned(row, "canvas", isocast.proto.string(d.canvas)) }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn begin_run(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let instance = std.enc.hex_32(std.crypto.sha256(s.cfg.socket))
+    s.run_path = "${s.book.dir}/engine-$instance.run"
+    if read_run(s.run_path) is .Some(old) {
+        s.previous_abnormal.push(isocast.proto.object([("launch", isocast.proto.string("${old.started}-${old.pid}")),
+            ("process", isocast.proto.string("isocastd")), ("pid", isocast.proto.value(old.pid))]))
+        s.interrupted_streams = interrupted_streams(old)
+    }
+    s.run = RunStamp { started: Host.wall(), pid: Host.pid() }
+    write_run(s.run_path, s.run)
+}
+
+// A process crash needs atomic replacement, not a disk barrier on the
+// network thread. Close before replacing, including on Windows.
+priv fn write_run(path: str, run: RunStamp) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let nonce = random_text()
+    if nonce.is_empty() { return }
+    let tmp = "$path.$nonce.tmp"
+    let fd = mediaio.Storage.open(tmp, .{ mode: .CreateNew, no_follow: true, file_mode: 0o600 }) ?? return
+    let written = try mediaio.Storage.write_at(mut fd, 0, std.json.encode(run))
+    let closed = try mediaio.Storage.close(move fd)
+    if written.is_err() || closed.is_err() || (try std.sys.Fs.rename(tmp, path)).is_err() {
+        std.sys.Fs.remove(tmp) ?? ()
+    }
+}
+
+// A transition also refreshes the shared heartbeat. Reconnecting routes
+// retain their last live instant; wall time never schedules the next write.
+priv fn refresh_live(mut net: Network, mut run: RunStamp, tick: u64, wall: u64) -> bool {
+    let due = tick >= net.checkpoint_at
+    if !(net.routes.any { d => if d.stop || d.done { d.last_live != 0 } else { d.live && (due || d.last_live == 0) } }) { return false }
+    net.checkpoint_at = tick.saturating_add(5*mediatime.TICKS_PER_SEC)
+    run.live.clear()
+    for d in mut net.routes {
+        if d.done || d.stop { d.last_live = 0; continue }
+        if d.live { d.last_live = wall }
+        if d.last_live == 0 { continue }
+        let service = match d.spec.service {
+            "twitch" | "youtube" | "facebook" | "kick" => d.spec.service.clone(), _ => "custom",
+        }
+        run.live.push(LiveStamp { id: d.id.clone(), canvas: d.canvas.clone(), service, at: d.last_live })
+    }
+    true
+}
+
+test "interrupted destinations use only checked identifiers and the last live timestamp" {
+    let old = RunStamp { started: 1000, pid: 2, live: [
+        LiveStamp { id: "main", canvas: "main", service: "custom", at: 2000 },
+        LiveStamp { id: "backup", canvas: "vertical", service: "kick", at: 3000 },
+        LiveStamp { id: "bad/path", canvas: "main", service: "custom", at: 4000 },
+        LiveStamp { id: "other", canvas: "main", service: "bad/path", at: 5000 }] }
+    let rows = interrupted_streams(old)
+    assert rows.len() == 2 && isocast.proto.get(rows[0], "canvas").is_null()
+    assert isocast.proto.text(rows[0], "server", "missing").is_empty()
+    assert isocast.proto.text(rows[1], "canvas", "") == "vertical"
+    assert isocast.proto.text(rows[1], "message", "").contains("canvas vertical")
+    assert isocast.proto.text(rows[1], "cut_off_at", "") == isocast.proto.timestamp(3000)
+}
+
 priv fn atomic_new(path: str, text: str) needs { mediaio.Storage } fails { mediaio.Error } {
     mediaio.Storage.write_atomic_new(path, text, 0o600)?
 }

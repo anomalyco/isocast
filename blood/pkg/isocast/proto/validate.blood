@@ -253,7 +253,54 @@ priv fn check_audio_filters(mut out: Vec<Problem>, row: std.json.Value, audio: V
     }
 }
 
-pub fn validate(s: Setup) -> Vec<Problem> {
+// Apply this to both the template and the expanded name: a source id can
+// introduce a separator, a control character or a reserved device.
+pub fn portable_stem(name: str) -> bool {
+    if name.is_empty() || name.ends_with(" ") || name.ends_with(".") || name.contains("..") { return false }
+    for c: u32 in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x61c || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) ||
+            c == '/' || c == '\\' || c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' { return false }
+    }
+    let base = name.split(".")[0].trim_end().ascii_lower_str()
+    if (base.starts_with("com") || base.starts_with("lpt")) && base.char_count() == 4 &&
+        "123456789\u{b9}\u{b2}\u{b3}".contains(base[3..base.len()]) { return false }
+    !(base is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$" | "com0" | "lpt0")
+}
+
+// Match the actual canvas id (including vertical and ids containing dots).
+// A source named "filename" must still be validated like any other source.
+priv fn filename_at(s: Setup, path: str) -> std.json.Value {
+    if path == "recording.program.filename" { return get(get(get(s.raw, "recording"), "program"), "filename") }
+    if path == "recording.iso.filename" { return get(s.recording.iso, "filename") }
+    for c in s.canvases {
+        if path == "canvases.${c.id}.recording.filename" { return get(c.recording, "filename") }
+    }
+    .Null
+}
+
+priv fn check_filename(mut out: Vec<Problem>, settings: std.json.Value, path: str, source: str, before: Setup, edit: bool) {
+    let value = get(settings, "filename")
+    if value.is_null() || (edit && value == filename_at(before, path)) { return }
+    let pattern = value.as_str() ?? { issue(mut out, path, "expected a filename template string"); return }
+    if pattern.is_empty() { return }
+    if pattern.len() > 180 { issue(mut out, path, "template exceeds 180 bytes"); return }
+    // For ISO the source is not fixed yet. Count a minimum of one byte;
+    // the writer checks the exact expansion, including Unicode uppercase.
+    let expanded = pattern.replace("{date}", "2000-01-01").replace("{time}", "00-00-00")
+        .replace("{source}", source).replace("{SOURCE}", source)
+    if !portable_stem(pattern) || expanded.len() > 180 {
+        issue(mut out, path, "expected a portable file name inside the recording folder (up to 180 bytes)")
+    }
+}
+
+pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false) }
+
+// Ignore an unchanged legacy template before it consumes a problem slot.
+// Recording starts still use full validation.
+pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true) }
+
+priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if s.version != 1 { issue(mut out, "version", "expected 1") }
     if s.name.is_empty() { issue(mut out, "name", "expected a setup name") }
@@ -285,6 +332,8 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     size(mut out, "canvas", c.width, c.height, c.fps, yuv)
     if c.bit_depth != 8 && c.bit_depth != 10 && c.bit_depth != 16 { issue(mut out, "canvas.bit_depth", "expected 8, 10 or 16") }
     if r.folder.is_empty() { issue(mut out, "recording.folder", "expected a recording folder") }
+    check_filename(mut out, get(get(s.raw, "recording"), "program"), "recording.program.filename", "program", before, edit)
+    check_filename(mut out, r.iso, "recording.iso.filename", "x", before, edit)
     encoder(mut out, "recording.program.encoder", r.codec, r.container, r.bit_depth)
     check_rates(mut out, "recording.program.encoder", r.encoder)
     if r.enabled { size(mut out, "recording.program", r.width, r.height, c.fps, yuv) }
@@ -303,6 +352,7 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     }
     let canvas_ids: Vec<str> = ["main"]
     for extra in s.canvases {
+        check_filename(mut out, extra.recording, "canvases.${extra.id}.recording.filename", "${extra.id}-program", before, edit)
         check_rates(mut out, "canvases.${extra.id}.recording.encoder", get(extra.recording, "encoder"))
         unique(mut out, mut canvas_ids, "canvases", extra.id)
         let path = "canvases.${extra.id}.stream"
@@ -360,6 +410,25 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
     if !s.preview_scene.is_empty() && !scenes.contains(s.preview_scene) { issue(mut out, "preview_scene", "unknown scene") }
     out
+}
+
+test "filename problems are reported on the setting before a take starts" {
+    let raw = r#"{"version":1,"name":"a","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"kind":"test_pattern","id":"bars"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"filename":"{date} {time}"},"iso":{"filename":""}},
+        "canvases":[{"id":"wide","width":320,"height":180,"recording":{"filename":"{SOURCE}"}}]}"#
+    assert validate(parse_setup(raw)?).is_empty()
+    let boundary = "${"x".repeat(166)}{date}{source}"
+    let iso = raw.replace("\"filename\":\"\"", "\"filename\":\"$boundary\"")
+    assert validate(parse_setup(iso)?).is_empty()
+    let oversize = validate(parse_setup(raw.replace("{date} {time}", boundary))?)
+    assert oversize.len() == 1 && oversize[0].path == "recording.program.filename"
+    for (token, bad, path) in [("{date} {time}", "../take", "recording.program.filename"),
+        ("\"filename\":\"\"", "\"filename\":4", "recording.iso.filename"),
+        ("{SOURCE}", "lpt9.mov", "canvases.wide.recording.filename")] {
+        let issues = validate(parse_setup(raw.replace(token, bad))?)
+        assert issues.len() == 1 && issues[0].path == path
+    }
 }
 
 test "setup version 1 roundtrip, keyed patch, RFC 7386, path validation and diff" {

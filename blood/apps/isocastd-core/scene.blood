@@ -145,6 +145,7 @@ priv fn slide_picture(mut layer: compositor.Layer, box: compositor.Rect, shift: 
     let uv = layer.src_crop
     let x = r.x + shift[0]*box.width
     let y = r.y + shift[1]*box.height
+    if !x.is_finite() || !y.is_finite() { layer.visible = false; return }
     let left = std.num.max(box.x, x)
     let top = std.num.max(box.y, y)
     let right = std.num.min(box.x+box.width, x+r.width)
@@ -155,8 +156,11 @@ priv fn slide_picture(mut layer: compositor.Layer, box: compositor.Rect, shift: 
     let end_u = uv.x + uv.width*std.num.clamp((right-x)/r.width, 0.0, 1.0)
     let end_v = uv.y + uv.height*std.num.clamp((bottom-y)/r.height, 0.0, 1.0)
     if end_u <= u || end_v <= v { layer.visible = false; return }
-    layer.src_crop = compositor.Rect.new(u, v, end_u-u, end_v-v)
-    layer.dst_rect = compositor.Rect.new(left, top, right-left, bottom-top)
+    let dst = compositor.Rect.new(left, top, right-left, bottom-top)
+    let crop = compositor.Rect.new(u, v, end_u-u, end_v-v)
+    if !dst.is_finite() || !crop.is_crop() { layer.visible = false; return }
+    layer.src_crop = crop
+    layer.dst_rect = dst
 }
 
 // A clipped picture can have its own centre. Rotate that
@@ -175,6 +179,7 @@ priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32
         if flip_x { layer.dst_rect.x = x+dx }
         if flip_y { layer.dst_rect.y = y+dy }
     }
+    if !layer.dst_rect.is_finite() { layer.dst_rect = r; layer.visible = false; return }
     layer.rotation_rad += angle
     if layer.content is .Surface(_) | .TestPattern { .. } {
         if flip_x { layer.src_crop = layer.src_crop.flip_x() }
@@ -209,6 +214,7 @@ priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: 
         "contain" => compositor.Fit.Contain, "cover" => compositor.Fit.Cover, _ => compositor.Fit.Stretch,
     }
     let (dst, uv) = compositor.resolve_fit(w, h, crop, box, fit)
+    if !dst.is_finite() || !uv.is_crop() { layer.visible = false; return }
     layer.dst_rect = dst
     if procedural { return }
     layer.src_crop = uv
@@ -217,7 +223,9 @@ priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: 
         if fit is .Cover && uv.width > 0.0 && uv.height > 0.0 {
             let width = box.width*crop.width/uv.width
             let height = box.height*crop.height/uv.height
-            layer.dst_rect = compositor.Rect.new(box.x+(box.width-width)*0.5, box.y+(box.height-height)*0.5, width, height)
+            let full = compositor.Rect.new(box.x+(box.width-width)*0.5, box.y+(box.height-height)*0.5, width, height)
+            if !full.is_finite() { layer.visible = false; return }
+            layer.dst_rect = full
             layer.src_crop = crop
         }
         slide_picture(mut layer, box, item.shift)
@@ -937,6 +945,38 @@ test "an overflowing contain rectangle cannot reject the remaining scene" {
     let s = compose(setup, Demand {}, 1, View { width: 1920, height: 1080 }, [], [])
     let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
     assert p.layers.len() == 1 && p.layers[0].dst_rect.width == 80.0
+}
+
+test "nested contain overflow and a collapsed cover crop leave other pictures drawable" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":1920,"height":1080,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[
+        {"id":"parent","items":[{"scene":"child"},{"source":"bars","w":80}]},
+        {"id":"child","items":[{"source":"bars","fit":"contain","rect":{"x":3e38,"width":3e38}},
+            {"source":"bars","fit":"cover","h":1e-36}]}]}"#)?
+    let s = compose(setup, Demand {}, 1, View { width: 1920, height: 1080 }, [], [])
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 1 && p.layers[0].dst_rect.width == 80.0
+}
+
+test "a rotated parent hides an overflowing child without rejecting the frame" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[
+        {"id":"a","items":[{"scene":"b","style":{"transform":{"rotate":45}}},{"source":"bars","w":80}]},
+        {"id":"b","items":[{"source":"bars","x":3e38,"y":3e38}]}]}"#)?
+    let s = compose(setup, Demand {}, 1, View { width: 320, height: 180 }, [], [])
+    assert !s.layers[0].visible && s.layers[0].dst_rect.is_finite()
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 1 && p.layers[0].dst_rect.width == 80.0
+}
+
+test "shifted cover cannot publish infinite overscan even on an invisible layer" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":1920,"height":1080,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"a","items":[
+        {"source":"bars","fit":"cover","w":1e38,"h":3e38}]}]}"#)?
+    setup.scenes[0].items[0].shift = [0.5, 0.0]
+    let s = compose(setup, Demand {}, 1, View { width: 1920, height: 1080 }, [], [])
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert s.layers.len() == 1 && p.layers.is_empty()
 }
 
 test "luma wipes keep mirrored right crops and left crops inside the texture" {
