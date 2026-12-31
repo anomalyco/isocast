@@ -12,7 +12,7 @@ priv struct SrtInput {
     pipe: SrtPipe, demux: mpegts.Demuxer = mpegts.Demuxer.new(.{ max_pes_bytes: 4194304 }),
     video: u64 = 0, audio: u64 = 0, reconnects: u64 = 0, hevc: bool = false,
 }
-priv struct TsBlock { data: Vec<u8>, picture: bool, audio: bool }
+priv struct TsBlock { epoch: u64, data: Vec<u8>, picture: bool, audio: bool }
 priv struct SrtOutput {
     pipe: SrtPipe, mux: mpegts.Muxer, prefix: Vec<u8>, hevc: bool, reset: bool = false,
     audio_bytes: u64 = 0, origin: Option<i64> = .None, audio_origin: Option<i64> = .None,
@@ -151,6 +151,11 @@ priv fn srt_flush(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor 
 priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations, reactor.Reactor, Host } {
     if (try p.session.shutdown(micros())).is_err() { p.rejected += 1 }
     srt_flush(mut io, mut p)
+    dispose_srt(mut io, mut p)
+}
+
+// A retired session must never flush pending datagrams or retransmissions.
+priv fn dispose_srt(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations, reactor.Reactor } {
     if p.group.take() is .Some(g) { g.wipe() }
     if p.cipher.take() is .Some(id) { srt.Associations.close(id) }
     p.url.wipe()
@@ -160,7 +165,9 @@ priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations
 priv fn close_srt(mut io: reactor.Loop, mut net: Network) needs { Host, reactor.Reactor, srt.Associations } {
     if net.listener.take() is .Some(r) { srt_close(mut io, mut r.pipe) }
     for route in mut net.routes {
-        if route.srt_out.take() is .Some(o) { srt_close(mut io, mut o.pipe) }
+        if route.srt_out.take() is .Some(o) {
+            if o.reset { dispose_srt(mut io, mut o.pipe) } else { srt_close(mut io, mut o.pipe) }
+        }
     }
 }
 
@@ -351,7 +358,7 @@ priv fn srt_sample(mut o: SrtOutput, p: Sample, bytes: [u8]) {
     let left = blocks.len()
     for block in blocks {
         left -= 1
-        o.queue.push_back(TsBlock { data: block.clone(), picture: left == 0 && !p.audio, audio: p.audio })
+        o.queue.push_back(TsBlock { epoch: p.epoch, data: block.clone(), picture: left == 0 && !p.audio, audio: p.audio })
     }
 }
 
@@ -370,6 +377,7 @@ priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now:
             while o.pipe.session.next_event() is .Some(event) { if event is .Message(_) { o.pipe.rejected += 1 } }
             for _ in 0..96 {
                 let .Some(block) = o.queue.front() else { break }
+                if block.epoch != d.epoch { o.reset = true; break }
                 let sent = if o.pipe.cipher is .Some(id) { try srt.Associations.send(id, mut o.pipe.session, micros(), block.data) }
                     else { provide { srt.Crypto.Plaintext } { try o.pipe.session.send(micros(), block.data) } }
                 if sent is .Err(.Window) { break }
@@ -384,14 +392,15 @@ priv fn pump_srt_output(mut io: reactor.Loop, mut d: Publish, header: [u8], now:
             d.stats.audio_kbps = 8.0*o.audio_bytes.to_f64()/elapsed
             d.stats.video_kbps = 8.0*(o.pipe.bytes-o.audio_bytes).to_f64()/elapsed
             d.stats.congestion = o.queue.len().to_f64()/1024.0
-            srt_flush(mut io, mut o.pipe)
+            if !o.reset { srt_flush(mut io, mut o.pipe) }
         }
         if !o.reset && (!d.stop || (now < o.until && (!o.queue.is_empty() || o.pipe.session.stats().in_flight > 0))) {
             d.srt_out = .Some(o)
             return
         }
     }
-    srt_close(mut io, mut o.pipe)
+    if o.reset { dispose_srt(mut io, mut o.pipe) }
+    else { srt_close(mut io, mut o.pipe) }
     retry_route(mut d, now)
 }
 

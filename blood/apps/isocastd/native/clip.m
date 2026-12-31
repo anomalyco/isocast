@@ -6,8 +6,13 @@
 #include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/param.h>
+#include <sys/stat.h>
 
 extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 extern int32_t blood_iosurf_unbind(uint64_t);
@@ -48,9 +53,88 @@ extern int32_t blood_iosurf_unbind(uint64_t);
 }
 @end
 
+// Keep AVFoundation on the exact file we checked. It can seek or restart
+// much later, when a directory entry may have been replaced.
+@interface IsoClipFile : NSObject <AVAssetResourceLoaderDelegate> {
+@public
+    int fd;
+    off_t size;
+    NSURL *url;
+    NSString *type;
+}
+@end
+
+@implementation IsoClipFile
+- (void)dealloc { close(fd); }
+- (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
+        shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
+    (void)loader;
+    if (![request.request.URL isEqual:url]) return NO;
+    AVAssetResourceLoadingContentInformationRequest *info = request.contentInformationRequest;
+    info.contentType = type;
+    info.contentLength = size;
+    info.byteRangeAccessSupported = YES;
+    AVAssetResourceLoadingDataRequest *data = request.dataRequest;
+    if (data) {
+        off_t pos = data.currentOffset;
+        off_t start = data.requestedOffset;
+        if (start < 0 || pos < start || pos > size || data.requestedLength < 0) return NO;
+        off_t end = size;
+        if (!data.requestsAllDataToEndOfResource && data.requestedLength < size-start) {
+            end = start + data.requestedLength;
+        }
+        while (pos < end && !request.cancelled) {
+            @autoreleasepool {
+                uint8_t bytes[65536];
+                size_t n = (size_t)MIN(end-pos, (off_t)sizeof(bytes));
+                ssize_t got = pread(fd, bytes, n, pos);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) {
+                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain
+                        code:got < 0 ? errno : EIO userInfo:nil]];
+                    return YES;
+                }
+                [data respondWithData:[NSData dataWithBytes:bytes length:(NSUInteger)got]];
+                pos += got;
+            }
+        }
+    }
+    if (!request.cancelled) [request finishLoading];
+    return YES;
+}
+@end
+
+static IsoClipFile *openClipFile(NSString *name) {
+    NSString *ext = name.pathExtension.lowercaseString;
+    NSString *type = @{@"mov": AVFileTypeQuickTimeMovie, @"mp4": AVFileTypeMPEG4,
+                       @"m4v": AVFileTypeAppleM4V, @"wav": AVFileTypeWAVE}[ext];
+    if (!name.isAbsolutePath || !type) return nil;
+    // Only the installer may resolve links. Open the checked spelling
+    // atomically; never open a path obtained by following it a second time.
+    const char *path = name.fileSystemRepresentation;
+    if (!path) return nil;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY);
+    if (fd < 0) return nil;
+    struct stat st;
+    char actual[MAXPATHLEN], canonical[PATH_MAX];
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || fcntl(fd, F_GETPATH, actual) ||
+        !realpath(path, canonical) || strcmp(canonical, actual)) {
+        close(fd);
+        return nil;
+    }
+    IsoClipFile *file = [IsoClipFile new];
+    file->fd = fd;
+    file->size = st.st_size;
+    file->type = type;
+    file->url = [NSURL URLWithString:[NSString stringWithFormat:@"isocast-clip://local/%@.%@",
+        NSUUID.UUID.UUIDString, ext]];
+    return file;
+}
+
 @interface IsoClip : NSObject {
 @public
     AVURLAsset *asset;
+    IsoClipFile *file;
     IsoTrack *video, *audio;
     CVPixelBufferRef image;
     uint64_t token;
@@ -82,22 +166,23 @@ void iso_clips_close(void) {
     }
 }
 
-// A local URL is opened synchronously on the dedicated media worker.
-// No file access occurs on the control reactor or an AVFoundation callback.
+// Open once on the media worker. A dedicated queue serves descriptor reads.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool loop, bool audio) {
     if (i >= MAX_CLIPS || clips[i] || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
     @autoreleasepool {
         NSString *name = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
-        if (!name.isAbsolutePath || ![@[@"mov", @"mp4", @"m4v", @"wav"] containsObject:name.pathExtension.lowercaseString]) return false;
         IsoClip *c = [IsoClip new];
+        c->file = openClipFile(name);
+        if (!c->file) return false;
         c->speed = speed;
         c->loop = loop;
-        c->asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:name] options:@{
+        c->asset = [AVURLAsset URLAssetWithURL:c->file->url options:@{
             AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll),
             AVURLAssetPreferPreciseDurationAndTimingKey: @YES
         }];
+        [c->asset.resourceLoader setDelegate:c->file queue:dispatch_queue_create("isocast.clip", DISPATCH_QUEUE_SERIAL)];
         CMTime length = c->asset.duration;
         if (!CMTIME_IS_NUMERIC(length)) return false;
         c->length = CMTimeConvertScale(length, 48000, kCMTimeRoundingMethod_Default).value;

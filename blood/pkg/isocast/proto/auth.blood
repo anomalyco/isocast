@@ -1,15 +1,22 @@
 namespace isocast.proto
 
+// Issued by the transport for one dispatch. A reducer cannot consult the
+// filesystem, and nested installers must not acquire authority from JSON.
+pub struct InstallLimits {
+    pub files: Vec<str> = [], pub pages: Vec<std.json.Value> = [],
+    pub hidden: Vec<str> = [], pub no_exclusions: bool = false,
+}
+
 /// Only the transport constructs authority. An envelope may narrow a local
 /// person's privileges to MCP, but can never promote any other caller.
 pub enum Caller {
-    LocalPerson { by: str }, LocalMcp { client: str },
-    RemotePeer { id: str, name: str }, ObsWebsocket { id: str },
-    Plugin { id: str, scopes: Vec<str> },
+    LocalPerson { by: str, limits: InstallLimits = InstallLimits {} }, LocalMcp { client: str, limits: InstallLimits = InstallLimits {} },
+    RemotePeer { id: str, name: str, can_apply: bool = false, limits: InstallLimits = InstallLimits {} }, ObsWebsocket { id: str, limits: InstallLimits = InstallLimits {} },
+    Plugin { id: str, scopes: Vec<str>, limits: InstallLimits = InstallLimits {} },
 }
 
 pub fn attributed(caller: Caller, by: str) -> Caller {
-    if caller is .LocalPerson { by: actor } && (by == "mcp" || by.starts_with("mcp:") || actor == "mcp" || actor.starts_with("mcp:")) {
+    if caller is .LocalPerson { by: actor, .. } && (by == "mcp" || by.starts_with("mcp:") || actor == "mcp" || actor.starts_with("mcp:")) {
         return .LocalMcp { client: by.clone() }
     }
     caller.clone()
@@ -78,6 +85,14 @@ pub fn authorize(caller: Caller, method: str, params: std.json.Value) -> Result<
         method.starts_with("stream_destination_")) && has_server(params) {
         return .Err(denied("server: use the configured stream destination; omit the server override"))
     }
+    if method == "start" && !get(params, "setup").is_null() {
+        if caller is .RemotePeer { can_apply: false, .. } | .ObsWebsocket { .. } {
+            return .Err(denied("start.setup: requires apply permission"))
+        }
+        if caller is .Plugin { scopes, .. } && !scopes.contains("apply") {
+            return .Err(denied("start.setup: plugin needs an apply grant"))
+        }
+    }
     if caller is .Plugin { scopes, .. } && !scopes.contains(method) {
         return .Err(denied("$method: plugin needs a grant for this method"))
     }
@@ -123,9 +138,106 @@ test "authority matrix: person, MCP, peer, websocket and granted plugin" {
     }
 }
 
+/// Inspect the lossless document, including disabled sources, nested items,
+/// secondary layouts, filter assets, transitions and sound-only media.
+priv fn collect_media(v: std.json.Value, at: str, depth: u64, mut out: Vec<(str, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() { collect_media(rows.get(i), "$at[$i]", depth+1, mut out)? }
+    } else if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let child = values.get(i)
+            if child.is_null() { continue }
+            if key == "files" {
+                let paths = strings(child)
+                if !child.is_array() || child.len() != paths.len() { fail invalid("$at.files: expected local file names") }
+                for path in paths { out.push(("$at.files", path.clone())) }
+            } else if child.is_array() || child.is_object() {
+                collect_media(child, "$at.$key", depth+1, mut out)?
+            } else if key == "file" || key == "path" || key == "image" || key == "audio_file" || key == "audio_path" {
+                let path = child.as_str() ?? fail invalid("$at.$key: expected a local file name")
+                if !path.is_empty() { out.push(("$at.$key", path.clone())) }
+            }
+        }
+    }
+}
+
+pub fn media_files(doc: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
+    let out: Vec<(str, str)> = []
+    for key in ["sources", "scenes", "audio", "transition", "transition_presets", "cover"] {
+        collect_media(get(doc, key), key, 0, mut out)?
+    }
+    out
+}
+
+/// A configured file already belongs to the setup, including files the
+/// person selected outside shared folders. Only new paths need authority.
+pub fn added_media(before: std.json.Value, after: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
+    if before == after { return [] }
+    let had = [path.clone() for (_, path) in media_files(before)?]
+    [(field.clone(), path.clone()) for (field, path) in media_files(after)? if !had.contains(path)]
+}
+
+pub fn install_limits(caller: Caller) -> InstallLimits {
+    match caller {
+        .LocalPerson { limits, .. } | .LocalMcp { limits, .. } | .Plugin { limits, .. } |
+        .RemotePeer { limits, .. } | .ObsWebsocket { limits, .. } => limits.clone(),
+    }
+}
+
+/// Keyed edits can also move id within the object. Compare its value separately.
+pub fn same_browser(prior: Vec<std.json.Value>, row: std.json.Value) -> bool {
+    let omit = object([("audio", .Null), ("id", .Null)])
+    prior.any { old => get(old, "id") == get(row, "id") && merge_patch(old, omit) == merge_patch(row, omit) }
+}
+
+priv fn check_inputs(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    let limits = install_limits(caller)
+    if !(caller is .LocalPerson { .. }) {
+        for (field, path) in added_media(before.raw, after.raw)? {
+            if !limits.files.contains(path) { fail denied("$field: expected a regular file in an approved folder") }
+        }
+    }
+    for row in items(get(after.raw, "sources")) {
+        let id = text(row, "id", "")
+        let kind = text(row, "kind", "")
+        if kind == "browser" && !(caller is .LocalPerson { .. }) && !limits.pages.contains(row) &&
+            !same_browser(items(get(before.raw, "sources")), row) {
+            fail denied("sources.$id: check the browser location before installing")
+        }
+        let hidden = items(get(row, "hidden_apps"))
+        if kind == "display" {
+            if !get(row, "hidden_apps").is_null() && !get(row, "hidden_apps").is_array() {
+                fail invalid("sources.$id.hidden_apps: expected a list of apps")
+            }
+            for app in hidden {
+                let name = text(app, "id", "")
+                if name.is_empty() || name.len() > 255 || name.contains("\u{0}") || flag(app, "remove", false) {
+                    fail invalid("sources.$id.hidden_apps: expected an app identifier")
+                }
+            }
+        }
+        if kind == "display" && limits.no_exclusions && !hidden.is_empty() &&
+            !(before.sources.any { src => src.kind == "display" && src.id == id && src.hidden_apps == get(row, "hidden_apps") }) {
+            fail invalid("sources.$id.hidden_apps: available on a Mac only")
+        }
+        for name in limits.hidden {
+            if kind == "display" && !(hidden.any { app =>
+                std.text.eq_ignore_ascii_case(text(app, "id", ""), name) && !flag(app, "remove", false)
+            }) { fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app") }
+            if (kind == "window" || kind == "application") && (std.text.eq_ignore_ascii_case(text(row, "app", ""), name) ||
+                std.text.eq_ignore_ascii_case(text(row, "device", ""), name)) {
+                fail denied("sources.$id.app: Show the app first with unhide_app")
+            }
+        }
+    }
+}
+
 /// Compare effective targets after merging. Clearing a field or replacing an
 /// entire destination array must not bypass the explicit-server guard.
 pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    check_inputs(caller, before, after)?
     if caller is .LocalPerson { .. } { return }
     // A restricted caller can adjust a configured parameter via the helper,
     // but cannot arrange for native code or opaque bytes to be loaded later.
@@ -168,5 +280,28 @@ pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { Rpc
             if before.canvases[i].stream == canvas.stream { continue }
         } else if canvas.stream.is_null() { continue }
         fail denied("canvases.stream: a local person must configure the destination before use")
+    }
+}
+
+test "media authorization includes images, nested content and sound files" {
+    let doc = parse_json(r#"{"sources":[{"kind":"image","path":"/image.png"},{"kind":"media","files":["/one.wav","/two.wav"]}],"scenes":[{"canvases":{"tall":{"items":[{"children":[{"content":{"path":"/art.png"}}]}]}},"filters":[{"kind":"image_mask","path":"/mask.png"}]}],"transition":{"file":"/wipe.mov"}}"#)?
+    let paths = [p.clone() for (_, p) in media_files(doc)?]
+    assert paths == ["/image.png", "/one.wav", "/two.wav", "/art.png", "/mask.png", "/wipe.mov"]
+    assert (try media_files(parse_json(r#"{"sources":[{"files":["/one.wav",null]}]}"#)?)).is_err()
+}
+
+test "existing files and browser rows survive a restricted mixer edit" {
+    let before = parse_setup(r#"{"sources":[{"kind":"image","id":"art","path":"/art.png"},{"kind":"media","id":"clip","files":["/clip.mov"]},{"kind":"browser","id":"page","url":"https://example.invalid"}]}"#)?
+    let caller = Caller.Plugin { id: "midi", scopes: ["apply"] }
+    let mute = parse_json(r#"{"sources":[{"id":"clip","audio":{"muted":true}},{"id":"page","audio":{"muted":true,"gain_db":-6}}]}"#)?
+    authorize_change(caller, before, from_setup(setup_patch(before.raw, mute))?)?
+    for patch in [r#"{"sources":[{"id":"clip","files":["/other.mov"]}]}"#,
+                  r#"{"sources":[{"id":"page","url":"file:///other"}]}"#,
+                  r#"{"sources":[{"id":"page","css":"body{}"}]}"#,
+                  r#"{"sources":[{"id":"page","own":true}]}"#,
+                  r#"{"sources":[{"id":"page","file":"/art.png"}]}"#,
+                  r#"{"sources":[{"id":"art","path":"/other.png"}]}"#] {
+        let after = from_setup(setup_patch(before.raw, parse_json(patch)?))?
+        assert (try authorize_change(caller, before, after)).is_err()
     }
 }

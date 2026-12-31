@@ -9,7 +9,7 @@ namespace isocastd_core
 priv struct RemoteServer {
     listener: u64 = 0, port: u16 = 47470, db: isocast.remote.TrustStore = isocast.remote.TrustStore.new(),
     identity: std.json.Value = .Null, certs: std.json.Value = .Null, ticket: [u8; 16] = [0; 16],
-    until: u64 = 0, attempts: u32 = 0, retry: u64 = 0, error: str = "",
+    until: u64 = 0, expires_at: u64 = 0, attempts: u32 = 0, retry: u64 = 0, error: str = "",
 }
 
 priv linear struct RemoteSlot {
@@ -141,6 +141,25 @@ priv fn remote_clients(s: Server) -> std.json.Value {
     isocast.proto.array(rows)
 }
 
+// The portable dispatcher accepts the legacy empty call. Consume optional
+// binding fields here only after checking the transport and the live ticket.
+priv fn check_cancel(s: Server, caller: isocast.proto.Caller, p: std.json.Value) fails { isocast.proto.RpcError } {
+    if !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("remote_pair_cancel: requires a local person") }
+    if p.is_null() { return }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("params: expected code or expires_at") }
+    for i in 0..keys.len() {
+        let field = keys.get(i)
+        if field != "code" && field != "expires_at" { fail isocast.proto.invalid("params: expected code or expires_at") }
+    }
+    if s.remote.until == 0 { return }
+    if (try p.get("code")) is .Ok(code) && code.as_str() != .Some(std.enc.hex_str(s.remote.ticket)) {
+        fail wrong_state("code: pairing window has changed")
+    }
+    if (try p.get("expires_at")) is .Ok(expiry) && expiry.as_u64() != .Some(s.remote.expires_at) {
+        fail wrong_state("expires_at: pairing window has changed")
+    }
+}
+
 priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json.Value)
     -> std.json.Value needs { secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { isocast.proto.RpcError } {
     let now = micros()/1000000
@@ -184,8 +203,10 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
         Host.random(mut s.remote.ticket)
         if s.remote.ticket == [0u8; 16] { fail wrong_state("remote: secure random unavailable") }
         s.remote.until = now+isocast.remote.MAX_TTL_SECONDS
+        let expiry = Host.wall()+isocast.remote.MAX_TTL_SECONDS*1000
+        s.remote.expires_at = std.num.max(expiry, s.remote.expires_at+1)
         return isocast.proto.object([("address", isocast.proto.string(address)), ("identity", s.remote.identity.clone()), ("code", isocast.proto.string(std.enc.hex_str(s.remote.ticket))),
-            ("expires_in_seconds", isocast.proto.value(isocast.remote.MAX_TTL_SECONDS))])
+            ("expires_at", isocast.proto.value(s.remote.expires_at)), ("expires_in_seconds", isocast.proto.value(isocast.remote.MAX_TTL_SECONDS))])
     }
     if method == "remote_pair_cancel" { cancel_window(mut s.remote) }
     if method == "remote_set_role" {

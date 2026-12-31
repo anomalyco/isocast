@@ -29,11 +29,14 @@ priv fn fixed_sources(raw: std.json.Value) -> Vec<std.json.Value> {
             let files = isocast.proto.strings(isocast.proto.get(row, "files"))
             if files.len() == 1 && files[0].ends_with(".wav") { continue }
         }
-        // A label edit changes the raster, not a device or encoder. Keep
-        // comparing identity, geometry and routing for the text source.
-        let mask = if kind == "text" { isocast.proto.object([("audio", .Null), ("text", .Null)]) }
-            else { isocast.proto.object([("audio", .Null)]) }
-        rows.push(isocast.proto.merge_patch(row, mask))
+        // Keyed patches move id to the end of the row. Compare it in a
+        // stable position so a mixer or label edit cannot look like a new input.
+        let mask = std.json.object()
+        mask.push("id", isocast.proto.get(row, "id"))
+        mask.push("audio", .Null)
+        if kind == "text" { mask.push("text", .Null) }
+        if kind == "media" { mask.push("name", .Null) }
+        rows.push(isocast.proto.merge_patch(row, mask.finish()))
     }
     rows
 }
@@ -215,4 +218,38 @@ pub fn apply_document(mut c: Controller, mut out: Outcome, caller: isocast.proto
         return configure(mut copy, mut scratch, caller, params, true)?
     }
     configure(mut c, mut out, caller, params, true)?
+}
+
+test "indirect setup installs cannot add unchecked files or remove live exclusions" {
+    let c = example()?
+    let out = Outcome { reply: .Immediate("") }
+    let peer = isocast.proto.Caller.RemotePeer { id: "1", name: "admin", can_apply: true,
+        limits: isocast.proto.InstallLimits { files: ["/shared/a.mov"], hidden: ["hidden.app"] } }
+    for patch in [r#"{"sources":[{"id":"movie","kind":"media","files":["/shared/a.mov","/other/b.mov"]}]}"#,
+                  r#"{"sources":[{"id":"desk","kind":"display"}]}"#,
+                  r#"{"sources":[{"id":"win","kind":"window","app":"Hidden.App"}]}"#] {
+        let raw = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(patch)?)
+        assert (try apply_document(mut c, mut out, peer, raw, false)).is_err()
+        assert out.effects.is_empty() && c.revision == 0
+    }
+    let raw = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"movie","kind":"media","files":["/shared/a.mov"]}]}"#)?)
+    let _ = apply_document(mut c, mut out, peer, raw, false)?
+    assert c.revision == 1
+}
+
+test "live keyed media edits preserve the open input regardless of id order" {
+    let c = example()?
+    let local = isocast.proto.Caller.LocalPerson { by: "cli" }
+    let out = Outcome { reply: .Immediate("") }
+    let additions = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","kind":"media","files":["a.mov"],"loop":true}]}"#)?
+    let doc = isocast.proto.setup_patch(c.setup.raw, additions)
+    let _ = apply_document(mut c, mut out, local, doc, false)?
+    let _ = start(mut c, mut out, local, .Null, 0, 1)?
+    let edit = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","name":"Intro","audio":{"muted":true,"gain_db":-4}}]}"#)?
+    let muted = isocast.proto.setup_patch(c.setup.raw, edit)
+    let _ = apply_document(mut c, mut out, local, muted, false)?
+    assert (c.setup.sources.any { src => src.id == "movie" && src.muted && src.name == "Intro" })
+    let files = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","files":["b.mov"]}]}"#)?
+    let swapped = isocast.proto.setup_patch(c.setup.raw, files)
+    assert (try apply_document(mut c, mut out, local, swapped, false)).is_err()
 }

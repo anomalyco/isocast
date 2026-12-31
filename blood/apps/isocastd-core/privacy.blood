@@ -1,7 +1,7 @@
 namespace isocastd_core
 
 priv fn live_output(s: Server) -> bool {
-    s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying || s.demand.watching != 0
+    s.pinned || s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying || s.demand.watching != 0
 }
 
 priv fn screen_used(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
@@ -76,6 +76,170 @@ priv fn preserve_hidden(s: Server, doc: std.json.Value, patch: bool, mut notes: 
     isocast.proto.merge_patch(doc, isocast.proto.object([("sources", isocast.proto.array(sources))]))
 }
 
+// Resolve links only when a person selects a new clip or loads a local
+// document. Never resolve an existing filename again for a mixer edit.
+priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str]) -> std.json.Value needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "media" {
+            for path in isocast.proto.strings(isocast.proto.get(row, "files")) { known.push(path.clone()) }
+        }
+    }
+    let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let changed = false
+    for row in mut sources {
+        if isocast.proto.text(row, "kind", "") != "media" { continue }
+        let files = isocast.proto.items(isocast.proto.get(row, "files"))
+        let resolved = false
+        for file in mut files {
+            let path = file.as_str() ?? continue
+            if !path.starts_with("/") || known.contains(path) || isocast.library.is_within(path, [cfg.plugins.clone()]) { continue }
+            let target = std.sys.Fs.resolve(path) ?? continue
+            if target != path {
+                // A link in a shared folder must not confer access outside that folder.
+                if (roots.any { root => isocast.library.is_within(path, [root.clone()]) && !isocast.library.is_within(target, [root.clone()]) }) { continue }
+                file = isocast.proto.string(target)
+                resolved = true
+            }
+        }
+        if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
+    }
+    if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+}
+
+// A newly saved collection already contains the selected clip targets.
+// Re-following links on restart would bless a post-approval symlink swap.
+priv const RESOLVED_CLIPS: str = "# isocast: resolved clip paths\n"
+
+priv fn marked(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    (std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")).starts_with(RESOLVED_CLIPS)
+}
+
+priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let doc = initial(path)?.raw
+    if s.cfg.os != "macos" || !(caller is .LocalPerson { .. }) || marked(path)? { return doc }
+    local_clips(.Null, doc, s.cfg, s.book.roots.get())
+}
+
+priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs } fails { Fault } {
+    if s.cfg.os != "macos" || !(s.ctl.setup.sources.any { row => row.kind == "media" }) { return }
+    if saved && marked(path)? { return }
+    let doc = local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get())
+    s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
+}
+
+priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { return false }
+    if caller is .Plugin { id, .. } {
+        let i = s.extensions.find_index { ext => ext.enabled && ext.manifest.id == id } ?? return false
+        let ext = s.extensions[i]
+        let base = "${s.cfg.plugins}/$id"
+        let roots: Vec<str> = ["$base/code", "$base/data"]
+        if !ext.recordings.is_empty() && !ext.root.is_empty() { roots.push(ext.root.clone()) }
+        if !isocast.library.is_within(path, roots) { return false }
+    } else if !s.book.roots.allows(path) { return false }
+    // No component may indirectly name another file. The native reader
+    // repeats this constraint atomically when it opens the descriptor.
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    resolved == path && (std.sys.Fs.lstat(path) ?? return false).kind is .File
+}
+
+priv fn collect_limits(s: Server, caller: isocast.proto.Caller, before: std.json.Value, doc: std.json.Value,
+    check_pages: bool, mut limits: isocast.proto.InstallLimits) needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    for (field, path) in isocast.proto.added_media(before, doc)? {
+        if !allowed_media(s, caller, path) {
+            fail isocast.proto.denied("$field: expected a regular file in an approved folder")
+        }
+        limits.files.push(path.clone())
+    }
+    let prior = isocast.proto.items(isocast.proto.get(before, "sources"))
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" || isocast.proto.same_browser(prior, row) { continue }
+        // Direct edits go through validate_browser. A stored or imported
+        // document needs the equivalent check here, before activation.
+        if check_pages {
+            let _ = browser_page(row, s.book.roots, s.cfg, caller is .RemotePeer { .. } | .ObsWebsocket { .. }, caller is .Plugin { .. })
+                ?? fail isocast.proto.denied("sources: invalid browser location")
+            if isocast.proto.flag(row, "own", false) { fail isocast.proto.denied("browser: trusted pages require a local person") }
+        }
+        limits.pages.push(row.clone())
+    }
+}
+
+priv fn target_caller(s: Server, caller: isocast.proto.Caller, doc: std.json.Value)
+    -> isocast.proto.Caller needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } { return caller.clone() }
+    let limits = isocast.proto.install_limits(caller)
+    collect_limits(s, caller, s.ctl.setup.raw, doc, true, mut limits)?
+    with_limits(caller, move limits)
+}
+
+priv fn with_limits(caller: isocast.proto.Caller, move limits: isocast.proto.InstallLimits) -> isocast.proto.Caller {
+    match caller {
+        .LocalPerson { by, .. } => .LocalPerson { by: by.clone(), limits },
+        .LocalMcp { client, .. } => .LocalMcp { client: client.clone(), limits },
+        .Plugin { id, scopes, .. } => .Plugin { id: id.clone(), scopes: scopes.clone(), limits },
+        .RemotePeer { id, name, can_apply, .. } => .RemotePeer { id: id.clone(), name: name.clone(), can_apply, limits },
+        .ObsWebsocket { id, .. } => .ObsWebsocket { id: id.clone(), limits },
+    }
+}
+
+// Check the merged document before project allocation or saving.
+priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
+    -> isocast.proto.Caller needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    match req.method {
+        "apply" | "apply_checked" | "start" | "hide_app" | "unhide_app" | "history_restore" | "history_undo" |
+        "library_switch" | "library_create" | "library_delete" | "library_rename" | "library_import" | "library_import_obs" | "import_obs" | "template_apply" |
+        "init_setup" | "optimize" | "tune" | "hotkeys_set" | "hotkeys_input" | "canvas_add" | "canvas_set" | "canvas_remove" |
+        "stream_destination_add" | "stream_destination_set" | "stream_destination_remove" => {},
+        _ => return caller.clone(),
+    }
+    let change = req.method == "apply" || req.method == "apply_checked"
+    let full = isocast.proto.get(req.params, "setup")
+    let patch = isocast.proto.get(req.params, "patch")
+    let replacement = req.method == "start" && !full.is_null()
+    let direct = change || replacement
+    let limits = isocast.proto.InstallLimits { no_exclusions: s.cfg.os != "macos" && s.cfg.screen_script.is_empty() &&
+        (live_output(s) || !patch.is_null() || req.method == "hide_app") }
+    if live_output(s) && req.method != "unhide_app" {
+        limits.hidden = [isocast.proto.text(app, "id", "") for app in s.hidden]
+    }
+    let doc = s.ctl.setup.raw.clone()
+    if direct {
+        if change && full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
+        doc = if full.is_null() { isocast.proto.setup_patch(doc, patch) } else { full.clone() }
+        if s.cfg.os != "macos" && s.cfg.screen_script.is_empty() && !limits.no_exclusions {
+            for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+                if isocast.proto.text(row, "kind", "") != "display" { continue }
+                for app in isocast.proto.items(isocast.proto.get(row, "hidden_apps")) {
+                    let name = isocast.proto.text(app, "name", isocast.proto.text(app, "id", ""))
+                    notes.push("$name would show here; app exclusions are available on a Mac only")
+                }
+            }
+        }
+        let next = if caller is .LocalPerson { .. } && s.cfg.os == "macos" { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
+        if !limits.hidden.is_empty() { next = preserve_hidden(s, next, !patch.is_null(), mut notes)? }
+        if next != doc {
+            let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
+            req.params = assigned(params, "setup", next)
+        }
+        if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, s.ctl.setup.raw, next, false, mut limits)? }
+    }
+    // Inactive imports have no previous document to inherit permissions from.
+    if req.method == "library_import" {
+        for part in ["setup", "profile", "collection"] {
+            let candidate = isocast.proto.get(req.params, part)
+            if candidate.is_null() { continue }
+            if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, .Null, candidate, true, mut limits)? }
+            else if s.cfg.os == "macos" { req.params = assigned(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get())) }
+        }
+    }
+    if req.method == "library_import_obs" && !(caller is .LocalPerson { .. }) && !isocast.proto.get(req.params, "collection").is_null() {
+        fail isocast.proto.denied("collection: import local OBS files on the engine computer")
+    }
+    with_limits(caller, move limits)
+}
+
 priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
     -> std.json.Value fails { isocast.proto.RpcError } {
     let hide = req.method == "hide_app"
@@ -115,22 +279,122 @@ priv fn excluded_apps(setup: isocast.proto.Setup) -> Vec<(str, str)> {
     filters
 }
 
-priv fn clear_private_queues(mut s: Server) {
-    fence_replay(mut s)
+// Several commands may run before the next I/O pump. Retire old output
+// before publishing the generation or accepting another route.
+priv fn privacy_cut(mut s: Server) needs { Host } {
+    let epoch = s.demand.epoch+1
+    fence_routes(mut s.net, epoch)
+    fence_monitor(mut s.clients, epoch)
     if s.portrait.take() is .Some(u) {
-        u.main_audio.clear()
-        u.clean_audio.clear()
-        u.pending.clear()
-        u.publisher.set_av_epoch(s.demand.epoch)
+        fence_uplink(mut u, epoch)
         s.portrait = .Some(u)
     }
     if s.link.take() is .Some(u) {
-        // Retire unsent packets before another socket write. The
-        // publisher finishes only a chunk already in progress.
-        u.main_audio.clear()
-        u.clean_audio.clear()
-        u.pending.clear()
-        u.publisher.set_av_epoch(s.demand.epoch)
+        fence_uplink(mut u, epoch)
         s.link = .Some(u)
     }
+    s.demand.edge = ticks()
+    s.demand.epoch = epoch
+    fence_replay(mut s)
+    undrawn(mut s, true)
+}
+
+priv fn await_draw(mut s: Server, peer: u64, text: str) needs { Host } {
+    if peer == 0 { return }
+    s.showing.push(Showing { peer, epoch: s.demand.epoch, on: s.demand.covered, when: Host.wall(), text: text.clone() })
+}
+
+// A saved edit remains committed when there is no public picture to draw.
+// Only a superseded Cover result needs the new state in place of the old one.
+priv fn undrawn(mut s: Server, superseded: bool) needs { Host } {
+    while !s.showing.is_empty() {
+        let job = s.showing.try_remove(0) ?? break
+        let reply = std.json.Value.parse(job.text) ?? continue
+        let result = isocast.proto.get(reply, "result")
+        let warnings = isocast.proto.items(isocast.proto.get(result, "warnings"))
+        let note = if superseded { "Superseded before display; the requested change was not confirmed." }
+            else { "Saved, but no output displayed this change." }
+        warnings.push(isocast.proto.string(note))
+        if superseded && !isocast.proto.get(result, "cover").is_null() {
+            let current = isocast.control.status(s.ctl, ticks(), Host.wall())
+            result = assigned(result, "cover", isocast.proto.get(current, "cover"))
+            result = assigned(result, "changed", isocast.proto.value(false))
+        }
+        result = assigned(result, "warnings", isocast.proto.array(warnings))
+        queue(mut s, job.peer, isocast.proto.success(isocast.proto.get(reply, "id"), result))
+    }
+}
+
+priv fn flush_showing(mut s: Server) {
+    while !s.showing.is_empty() {
+        let job = s.showing.try_remove(0) ?? break
+        let reply = std.json.Value.parse(job.text) ?? continue
+        queue(mut s, job.peer, isocast.proto.failure(isocast.proto.get(reply, "id"), wrong_state("media stopped before the requested privacy change was drawn")))
+    }
+}
+
+// The camera can drop a frame even while running. Once the media worker
+// has crossed the cut, only a later successful enqueue on that same
+// generation proves a draw. Read counters on the control thread.
+@derive(Copy)
+priv struct CameraDraw { generation: u64, sent: u64, deadline: u64, next: u64 = 0 }
+
+priv fn camera_sent() -> Option<u64> needs { Host } {
+    let status = os_call("virtual_camera_status", .Null) ?? return .None
+    if isocast.proto.text(status, "state", "") != "running" { return .None }
+    isocast.proto.get(status, "frames_sent").as_u64()
+}
+
+priv fn camera_progress(draw: CameraDraw, generation: u64, frames: Option<u64>, now: u64) -> Option<bool> {
+    if draw.generation != generation { return .Some(false) }
+    let sent = frames ?? return .Some(false)
+    if sent > draw.sent { return .Some(true) }
+    if now >= draw.deadline || sent < draw.sent { return .Some(false) }
+    .None
+}
+
+priv fn check_camera_draw(mut s: Server) needs { Host } {
+    if s.showing.is_empty() { return }
+    let draw = s.showing[0].camera ?? return
+    let now = micros()
+    if now < draw.next { return }
+    draw.next = now+8000
+    s.showing[0].camera = .Some(draw)
+    let visible = camera_progress(draw, s.demand.camera_out.generation, camera_sent(), now) ?? return
+    if !visible { undrawn(mut s, false); return }
+    let epoch = s.showing[0].epoch
+    let on = s.showing[0].on
+    confirm_draw(mut s, epoch, on, true)
+}
+
+priv fn confirm_draw(mut s: Server, epoch: u64, on: bool, drawn: bool) needs { Host } {
+    if epoch != s.demand.epoch || on != s.demand.covered { return }
+    if !drawn {
+        let generation = s.demand.camera_out.generation
+        if generation != 0 && !s.showing.is_empty() && camera_sent() is .Some(sent) {
+            // Allow two frame intervals and at least 100 ms for a busy sink.
+            let fps = std.num.max(1u64, s.ctl.setup.canvas.fps.to_u64())
+            let deadline = micros()+std.num.max(100000u64, 2000000u64/fps)
+            s.showing[0].camera = .Some(CameraDraw { generation, sent, deadline, next: micros()+8000 })
+            return
+        }
+        undrawn(mut s, false)
+        return
+    }
+    while !s.showing.is_empty() && s.showing[0].epoch == epoch && s.showing[0].on == on {
+        let job = s.showing.try_remove(0) ?? break
+        let reply = std.json.Value.parse(job.text) ?? continue
+        let elapsed = std.num.max(1u64, Host.wall().saturating_sub(job.when))
+        let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
+        queue(mut s, job.peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
+    }
+}
+
+test "camera-only privacy draws need a new frame after the cut, on the same feed" {
+    let draw = CameraDraw { generation: 12, sent: 8, deadline: 100 }
+    assert camera_progress(draw, 12, .Some(8), 50).is_none()
+    assert camera_progress(draw, 12, .Some(9), 55) == .Some(true)
+    assert camera_progress(draw, 13, .Some(9), 55) == .Some(false)
+    assert camera_progress(draw, 12, .Some(8), 100) == .Some(false)
+    assert camera_progress(draw, 12, .None, 99) == .Some(false)
 }

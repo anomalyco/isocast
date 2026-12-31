@@ -388,8 +388,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             reconcile_audio(mut ports, next_ports)
             if isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources") {
                 prepare_external(mut external, next, cfg)?
-                let old_media = [src.id.clone() for src in setup.sources if src.kind == "media"]
-                let new_media = [src.id.clone() for src in next.sources if src.kind == "media"]
+                let old_media = media_inputs(setup)
+                let new_media = media_inputs(next)
                 let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
                 let new_keys = sidechains(isocast.proto.items(isocast.proto.get(next.raw, "sources")))
                 if old_media != new_media || old_keys != new_keys {
@@ -525,7 +525,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, d, d.epoch != previous.epoch || d.paused != previous.paused)
         }
         let latency = if setup.cover.is_object() { 11200u64 } else if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if !ports.is_empty() { 4096u64 } else { 0u64 }
-        if d.watching == 0 && ((!route.disk && !d.portrait && !d.replaying && !d.broadcast && (d.paused || ended)) || done && !d.portrait && !d.replaying && !d.broadcast) {
+        // After Stop a pinned preview can still need one privacy draw.
+        let idle = !route.disk && (d.paused || (ended && d.epoch == previous.epoch))
+        if d.watching == 0 && !d.portrait && !d.replaying && !d.broadcast && (idle || done) {
             if d.epoch != previous.epoch {
                 notice(b, .CoverApplied { epoch: d.epoch, drawn: false, active, take, file_slot: frame_no, on: d.covered })
             }
@@ -643,7 +645,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let v = views[next_view]
                 let watch = d.monitors[v.watch]
                 let joining = watch.revision != previous.monitors[v.watch].revision
-                let draw_monitor = watch.viewers != 0 && (joining || slot*watch.fps.to_i64()/fps.to_i64() != (slot-1)*watch.fps.to_i64()/fps.to_i64())
+                let draw_monitor = watch.viewers != 0 && (joining || d.epoch != previous.epoch || slot*watch.fps.to_i64()/fps.to_i64() != (slot-1)*watch.fps.to_i64()/fps.to_i64())
                 if v.monitor && draw_monitor { enc.next_pts = if enc.last_pts >= 0 && due <= enc.last_pts { enc.last_pts + 1 } else { due } }
                 let disabled = !v.stream && !v.source.is_empty() && d.debug && v.source == cfg.stalled
                 if disabled && !cfg.no_picture {
@@ -703,7 +705,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if !d.covered && d.freeze_before && d.epoch == previous.epoch && due < d.changed+d.duration_ticks {
             if d.changed != previous.changed { freeze(mut pinned, clips)? }
         } else if !pinned.is_empty() { thaw(mut pinned) }
-        let scene = program(mut blend, setup, d, due, index, live, clips, pinned)
+        let scene = if d.covered { program(mut blend, setup, d, due, index, [], clips, []) }
+            else { program(mut blend, setup, d, due, index, live, clips, pinned) }
         if !d.covered && motion.text is .Some(surface) {
             let id = scene.layers.len()+1
             let rect = compositor.Rect.new(0.0, 0.0, surface.width.to_f32(), surface.height.to_f32())
@@ -726,14 +729,20 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             // private recording path bypasses the viewer's cover scene.
             if !view.source.is_empty() && !view.stream && !view.monitor { state.covered = false }
             if view.monitor && !watch.program { state.scene = watch.scene }
-            let isolated = compose(setup, state, index, view, live, clips)
+            let isolated = if state.covered { compose(setup, state, index, view, [], clips) }
+                else { compose(setup, state, index, view, live, clips) }
             screens(mut screen, mut isolated, state, setup, view, false)
             let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() } else { duration }
             render(mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
         }
         if route.disk && !source_failed && (view_ids.any { id => !views[id].stream }) { iso_frames += 1 }
         if d.epoch != previous.epoch {
-            notice(b, .CoverApplied { epoch: d.epoch, drawn: true, active, take, file_slot: frame_no, on: d.covered })
+            // Private source ISOs bypass Cover. Shared frames count only
+            // once publication succeeded for this epoch.
+            let drawn = !outputs.is_empty() ||
+                (rings.any { ring => ring.owner != 0 && ring.epoch == d.epoch }) ||
+                (view_ids.any { i => views[i].monitor || views[i].stream || views[i].source.is_empty() })
+            notice(b, .CoverApplied { epoch: d.epoch, drawn, active, take, file_slot: frame_no, on: d.covered })
         }
         for enc in mut encs {
             if enc.restarted != 0 {

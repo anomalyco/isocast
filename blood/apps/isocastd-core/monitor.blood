@@ -59,8 +59,36 @@ priv fn watch_scene(mut s: Server, req: isocast.proto.Request) -> std.json.Value
         ("fps", isocast.proto.value(fps)), ("host_time", isocast.proto.value(time))])
 }
 
+// Only a frames peer has binary records. Plaintext never handed to the
+// transport can be discarded whole. Once a prefix has left the outbox,
+// retire this connection instead of sending an incomplete frame.
+priv fn fence_monitor(mut peers: Vec<Client>, epoch: u64) {
+    for peer in mut peers {
+        if peer.frame_epoch == 0 || peer.frame_epoch == epoch { continue }
+        if peer.frame_started { peer.drop = true }
+        peer.out.consume(peer.out.len()) ?? { peer.drop = true }
+        peer.frame_epoch = 0
+        peer.frame_started = false
+    }
+}
+
+test "privacy cut discards whole monitor records and retires a partial TLS record only" {
+    let peers: Vec<Client> = []
+    for fd in 1u64..5 {
+        let peer = Client { fd, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(1024)?,
+            frame_epoch: if fd == 1 { 0 } else if fd == 4 { 2 } else { 1 }, frame_started: fd == 3, remote: fd == 3 }
+        if fd != 3 { peer.out.try_push("record")? }
+        peers.push(peer)
+    }
+    fence_monitor(mut peers, 2)
+    assert !peers[0].drop && peers[0].out.len() == 6
+    assert !peers[1].drop && peers[1].out.is_empty()
+    assert peers[2].drop && peers[2].out.is_empty()
+    assert !peers[3].drop && peers[3].out.len() == 6
+}
+
 priv fn send_picture(mut s: Server, p: Sample, bytes: [u8]) {
-    if p.epoch < s.demand.epoch || s.frames_peer == 0 || s.frames_id != p.output { return }
+    if p.epoch != s.demand.epoch || s.frames_peer == 0 || s.frames_id != p.output { return }
     let watch = s.demand.monitors[p.output]
     let head: Vec<u8> = []
     head.push_u32_be(bytes.len().to_u32()+20)
@@ -71,7 +99,9 @@ priv fn send_picture(mut s: Server, p: Sample, bytes: [u8]) {
     head.push_u32_be(watch.width)
     head.push_u32_be(watch.height)
     for peer in mut s.clients {
-        if peer.fd != s.frames_peer { continue }
+        if peer.fd != s.frames_peer || peer.drop { continue }
+        if peer.frame_epoch == 0 && !peer.out.is_empty() { peer.frame_started = true }
+        peer.frame_epoch = p.epoch
         if (try peer.out.try_push(head)).is_err() || (try peer.out.try_push(bytes)).is_err() { peer.drop = true }
     }
 }

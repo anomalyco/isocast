@@ -2,6 +2,18 @@ namespace isocastd_core
 
 priv struct Clip { chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None }
 
+priv fn media_inputs(setup: isocast.proto.Setup) -> Vec<std.json.Value> {
+    let media: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "media" { continue }
+        media.push(isocast.proto.array([isocast.proto.get(row, "id"), isocast.proto.get(row, "files"),
+            isocast.proto.value(isocast.proto.get(row, "speed").as_f64() ?? 1.0),
+            isocast.proto.value(isocast.proto.flag(row, "loop", false)),
+            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", false))]))
+    }
+    media
+}
+
 priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Host } fails { Fault } {
     let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
     let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
@@ -17,12 +29,13 @@ priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Host } fails
         if files.len() != 1 || clips.len() >= 8 {
             fail fault("sources.$id: expected one clip, up to eight sources with local media")
         }
-        if !Host.clip_open(clips.len().to_u32(), files[0], speed, isocast.proto.flag(s, "loop", false), sound) {
+        let sound_only = files[0].ascii_lower_str().ends_with(".wav")
+        if !Host.clip_open(clips.len().to_u32(), files[0], speed, isocast.proto.flag(s, "loop", false), sound || sound_only) {
             // A missing mask-only input must never reveal the fill.
             if !sound && !(setup.scenes.any { sc => sc.items.any { row => row.source == id } }) { continue }
             fail fault("sources.$id: cannot open local media or selected audio")
         }
-        clips.push(Clip { id, restart: isocast.proto.flag(s, "restart_on_activate", false), audio: sound, sound_only: files[0].ends_with(".wav") })
+        clips.push(Clip { id, restart: isocast.proto.flag(s, "restart_on_activate", false), audio: sound, sound_only })
     }
     for src in setup.sources {
         if src.kind == "chat" { clips.push(Clip { chat: true, id: src.id.clone(), audio: false, sound_only: false, restart: false }); break }
@@ -97,7 +110,18 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
 priv struct View { watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
 
 priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
-    if d.covered { return layout_scene(setup, d, index, view, [], clips) }
+    if d.covered {
+        let black = compositor.Scene.new(view.width, view.height, d.epoch)
+        let media = isocast.proto.cover_media(setup) ?? return black
+        let safe: Vec<Clip> = []
+        for id in media {
+            let i = clips.find_index { clip => clip.id == id && !clip.chat } ?? return black
+            if clips[i].sound_only { continue }
+            if !(clips[i].frame is .Some(surface) && surface.epoch == d.epoch) { return black }
+            safe.push(clips[i].clone())
+        }
+        return layout_scene(setup, d, index, view, [], safe)
+    }
     layout_scene(setup, d, index, view, live, clips)
 }
 
@@ -322,4 +346,28 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
         }
     }
     scene
+}
+
+test "covered composition is black for unchecked live or missing mask dependencies" {
+    let raw = isocast.proto.parse_json(r##"{"version":1,"name":"test","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"fill","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_source":"desk"}]},{"id":"desk","kind":"display"},{"id":"blue","kind":"color","color":"#0000ff"}],"scenes":[{"id":"safe","items":[{"source":"blue"},{"source":"fill"}]}],"cover":{"scene":"safe"}}"##)?
+    let view = View { width: 320, height: 180 }
+    let d = Demand { covered: true }
+    let setup = isocast.proto.from_setup(raw)?
+    assert compose(setup, d, 0, view, [], []).layers.is_empty()
+    let file = isocast.proto.setup_patch(raw, isocast.proto.parse_json(r#"{"sources":[{"id":"desk","kind":"media"}]}"#)?)
+    assert compose(isocast.proto.from_setup(file)?, d, 0, view, [], []).layers.is_empty()
+    let solid = isocast.proto.setup_patch(raw, isocast.proto.parse_json(r#"{"sources":[{"id":"fill","filters":[]}]}"#)?)
+    assert compose(isocast.proto.from_setup(solid)?, d, 0, view, [], []).layers.len() == 2
+}
+
+test "clip playback identity ignores label and mixer changes" {
+    let doc = isocast.proto.parse_json(r#"{"sources":[{"kind":"media","id":"movie","files":["a.mov"]}]}"#)?
+    let before = media_inputs(isocast.proto.from_setup(doc)?)
+    let renamed = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","name":"Clip","audio":{"gain_db":-6,"muted":true}}]}"#)?
+    assert before == media_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(doc, renamed))?)
+    for change in [r#"{"files":["b.mov"]}"#, r#"{"speed":2}"#, r#"{"loop":true}"#, r#"{"restart_on_activate":true}"#] {
+        let row = assigned(isocast.proto.parse_json(change)?, "id", isocast.proto.string("movie"))
+        let patch = isocast.proto.object([("sources", isocast.proto.array([row]))])
+        assert before != media_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(doc, patch))?)
+    }
 }
