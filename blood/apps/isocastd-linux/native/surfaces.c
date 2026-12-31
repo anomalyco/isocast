@@ -1,5 +1,9 @@
+#define _GNU_SOURCE
 #include "../../../pkg/frame/dmabuf/include/blood_dmabuf.h"
+#include <fcntl.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 // Worker-local cache of the original opaque allocations, held until bank
 // destruction. The registry still validates each new, short-lived token.
@@ -121,7 +125,26 @@ static bool retain(uint64_t dst, const BloodDmaSurface *v) {
 bool iso_alias(uint64_t dst, uint64_t src) {
     const BloodDmaSurface *v = blood_dmabuf_acquire(src);
     if (!v) return false;
-    bool ok = retain(dst, v);
+    BloodDmaSurface view = *v;
+    const BloodDmaPlane *p = &v->image.planes[0];
+    void *map = NULL;
+    // Sealed single-memfd NV12 frames (such as decoded ingress) are not PRIME
+    // DMA-BUFs; snapshot their bytes through the mapped alias path instead.
+    if (!v->mapping && v->image.fourcc == BLOOD_DRM_NV12 && v->image.count == 2 &&
+        !p->opaque_size && v->sizes[0] > 0 && v->sizes[1] <= v->sizes[0] &&
+        fcntl(p->fd, F_GET_SEALS) >= 0) {
+        struct stat a, b;
+        if (fstat(p->fd, &a) || fstat(v->image.planes[1].fd, &b) ||
+            a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+            blood_dmabuf_release(v);
+            return false;
+        }
+        map = mmap(NULL, v->sizes[0], PROT_READ, MAP_PRIVATE, p->fd, 0);
+        if (map == MAP_FAILED) { blood_dmabuf_release(v); return false; }
+        view.mapping = map;
+    }
+    bool ok = retain(dst, &view);
+    if (map) munmap(map, v->sizes[0]);
     blood_dmabuf_release(v);
     return ok;
 }
