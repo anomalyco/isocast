@@ -343,7 +343,60 @@ extern "C" fn shutdown() {
     }
 }
 
+// Only canonical DOS drive paths can be protected by a local sharing lock.
+// A second colon anywhere in the path selects an alternate data stream.
+fn installer_drive(path: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return None;
+    };
+    let rest = parts.as_path().as_os_str().as_encoded_bytes();
+    (rest.starts_with(b"\\") && !rest.contains(&b':')).then_some(drive)
+}
+
+#[cfg(test)]
+#[test]
+fn installer_requires_a_canonical_drive_path_without_streams() {
+    assert_eq!(
+        installer_drive(Path::new(r"\\?\C:\My App\setup.exe")),
+        Some(b'C')
+    );
+    for path in [
+        r"C:\setup.exe",
+        r"\\server\share\setup.exe",
+        r"\\?\UNC\server\share\setup.exe",
+        r"\\.\C:\setup.exe",
+        r"\\?\Volume{1234}\setup.exe",
+        r"\\?\C:setup.exe",
+        r"\\?\C:\file:setup.exe",
+        r"\\?\C:\dir:stream\setup.exe",
+    ] {
+        assert_eq!(installer_drive(Path::new(path)), None, "{path}");
+    }
+}
+
 fn locked_installer(path: &Path) -> Result<File> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetFinalPathNameByHandleW(file: RawHandle, name: *mut u16, size: u32, flags: u32)
+        -> u32;
+    }
+
+    let drive = installer_drive(path)
+        .context("update installer must be a local drive file without streams")?;
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated UTF-16 drive root. Accept only
+    // removable, fixed, optical and RAM disks; a mapped drive can be remote.
+    if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6) {
+        bail!("update installer must be on a local drive");
+    }
     if !path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -354,6 +407,27 @@ fn locked_installer(path: &Path) -> Result<File> {
     // FILE_SHARE_READ permits verification/loader reads, but not replacement
     // or modification between verification and process creation.
     let file = OpenOptions::new().read(true).share_mode(1).open(path)?;
+    // Recheck the resolved name on the lock itself in case a junction
+    // changed between canonicalization and open. Flags 0 request normalized DOS names.
+    let mut name = vec![0u16; 32_768];
+    // SAFETY: file is live and name has room for the stated number of UTF-16 units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0
+        || len >= name.len()
+        || !path
+            .as_os_str()
+            .encode_wide()
+            .eq(name[..len].iter().copied())
+    {
+        bail!("could not confirm the locked installer's local path");
+    }
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 1 << 30 {
         bail!("update file must be a nonempty installer no larger than 1 GiB");
@@ -396,6 +470,7 @@ extern "C" fn run_installer(path: *const u16) -> i32 {
                 }
                 PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)))
             };
+            let path = path.canonicalize()?;
             let _lease = locked_installer(&path)?;
             launch(&path, false)?;
             Ok(())
