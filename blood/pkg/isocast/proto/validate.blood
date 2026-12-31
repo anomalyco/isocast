@@ -153,6 +153,106 @@ pub fn cover_media(s: Setup) -> Vec<str> fails { RpcError } {
     g.media
 }
 
+// Check the submitted value, before defaults in the mixer can hide a wrong
+// type. An omitted field inherits its default; a present null is an error.
+priv fn filter_range(mut out: Vec<Problem>, f: std.json.Value, path: str, field: str, low: i32, high: i32) {
+    let value = f.get(field) ?? return
+    if value.as_f64() is .Some(x) && x.is_finite() && x >= low.to_f64() && x <= high.to_f64() { return }
+    issue(mut out, "$path.$field", "expected a finite number in $low..$high")
+}
+
+priv fn filter_id(id: str) -> bool {
+    let bytes: [u8] = id
+    for b in bytes { if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false } }
+    !id.is_empty()
+}
+
+priv fn check_vst3(mut out: Vec<Problem>, f: std.json.Value, path: str) {
+    for field in ["plugin", "class_id", "plugin_name", "state", "controller_state"] {
+        let v = f.get(field) ?? continue
+        let s = v.as_str() ?? { issue(mut out, "$path.$field", "expected a string"); continue }
+        if field == "plugin" {
+            if s.contains("\0") || !s.ascii_lower_str().ends_with(".vst3") { issue(mut out, "$path.plugin", "expected a .vst3 bundle path") }
+        } else if field == "class_id" {
+            if s.len() != 32 || (try std.enc.hex_decode_vec(s)).is_err() { issue(mut out, "$path.class_id", "expected 32 hexadecimal digits") }
+        } else if field == "plugin_name" {
+            if s.len() > 256 { issue(mut out, "$path.plugin_name", "expected at most 256 bytes") }
+        } else if !s.is_empty() {
+            if s.len() <= 1398104 && s.len()%4 == 0 && (try std.enc.base64_decode_vec(s, .Standard)) is .Ok(bytes) && bytes.len() <= 1048576 { continue }
+            issue(mut out, "$path.$field", "expected standard padded base64, at most 1048576 decoded bytes")
+        }
+    }
+}
+
+priv fn check_audio_filters(mut out: Vec<Problem>, row: std.json.Value, audio: Vec<str>) {
+    let chain = row.get("audio_filters") ?? return
+    let id = text(row, "id", "")
+    let base = "sources.$id.audio_filters"
+    if !chain.is_array() { issue(mut out, base, "expected an array of audio filters"); return }
+    let filters = items(chain)
+    let count = 0u64
+    let keys: Vec<str> = []
+    for i in 0..filters.len() {
+        let f = filters[i]
+        let path = "${base}[$i]"
+        if !f.is_object() { issue(mut out, path, "expected an audio filter object"); continue }
+        if (try f.get("enabled")) is .Ok(on) {
+            if on.as_bool().is_none() { issue(mut out, "$path.enabled", "expected true or false"); continue }
+            if !flag(f, "enabled", true) { continue }
+        }
+        if !audio.contains(id) { issue(mut out, base, "expected a source with audio"); return }
+        let kind = text(f, "kind", "")
+        let key = text(f, "id", kind)
+        if f.get_view("id").is_some() && (!get(f, "id").is_str() || !filter_id(key)) {
+            issue(mut out, "$path.id", "expected lowercase letters, digits and dashes")
+        }
+        if keys.contains(key) { issue(mut out, "$path.id", "give each audio filter a unique id") }
+        keys.push(key.clone())
+        count += 1
+        match kind {
+            "gain" => filter_range(mut out, f, path, "gain_db", -30, 30),
+            "noise_gate" => {
+                for k in ["open_threshold_db", "close_threshold_db"] { filter_range(mut out, f, path, k, -96, 0) }
+                for k in ["attack_ms", "release_ms"] { filter_range(mut out, f, path, k, 1, 10000) }
+                filter_range(mut out, f, path, "hold_ms", 0, 10000)
+                let close = get(f, "close_threshold_db").as_f64() ?? -32.0
+                let open = get(f, "open_threshold_db").as_f64() ?? -26.0
+                if close > open { issue(mut out, "$path.close_threshold_db", "expected -96..0 and no higher than open_threshold_db") }
+            },
+            "compressor" | "expander" | "upward_compressor" | "limiter" => {
+                filter_range(mut out, f, path, "threshold_db", -60, 0)
+                filter_range(mut out, f, path, "release_ms", 1, 1000)
+                let compressor = kind == "compressor"
+                if kind != "limiter" {
+                    filter_range(mut out, f, path, "ratio", 1, if compressor { 32 } else { 20 })
+                    filter_range(mut out, f, path, "attack_ms", 1, if compressor { 500 } else { 100 })
+                    filter_range(mut out, f, path, "output_gain_db", -32, 32)
+                    if !compressor {
+                        if f.get_view("detection").is_some() && !(text(f, "detection", "") is "rms" | "peak") {
+                            issue(mut out, "$path.detection", "expected rms or peak")
+                        }
+                        // Expander make-up gain occupies a separate insert.
+                        if (get(f, "output_gain_db").as_f64() ?? 0.0) != 0.0 { count += 1 }
+                    }
+                }
+            },
+            "equalizer" => { for k in ["low_db", "mid_db", "high_db"] { filter_range(mut out, f, path, k, -20, 20) } },
+            "vst3" => check_vst3(mut out, f, path),
+            "invert_polarity" | "noise_suppression" => {},
+            _ => {
+                if !((try kind.split_once("/")) is .Ok(pair) && filter_id(pair.before) && filter_id(pair.after)) {
+                    issue(mut out, "$path.kind", "expected gain, invert_polarity, noise_gate, noise_suppression, compressor, limiter, expander, upward_compressor, equalizer, vst3 or plugin/filter")
+                }
+            },
+        }
+        if (kind == "compressor" || kind == "vst3" || kind.contains("/")) && f.get_view("sidechain_source").is_some() {
+            let source = text(f, "sidechain_source", "")
+            if source == id || !audio.contains(source) { issue(mut out, "$path.sidechain_source", "expected the id of another audio source") }
+        }
+        if count > 64 { issue(mut out, base, "expected at most 64 enabled audio inserts"); return }
+    }
+}
+
 pub fn validate(s: Setup) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if s.version != 1 { issue(mut out, "version", "expected 1") }
@@ -219,7 +319,14 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     let ids: Vec<str> = []
     let kinds: Vec<str> = ["display", "window", "application", "application_audio", "camera", "mic", "microphone",
         "system_audio", "app_audio", "audio_input", "desktop", "desktop_audio", "test_pattern", "tone", "color", "solid", "ramp10", "image", "slideshow", "text", "media", "browser", "chat", "srt", "rtmp", "whip"]
+    let audio = get(s.raw, "audio")
+    if audio.get_view("pan_law").is_some() && !(text(audio, "pan_law", "") is "sine" | "square" | "linear") {
+        issue(mut out, "audio.pan_law", "expected sine, square or linear")
+    }
+    let sounds = [src.id.clone() for src in s.sources if src.kind is "tone" | "media" | "browser" | "srt" | "mic" | "microphone" |
+        "audio_input" | "system_audio" | "desktop_audio" | "desktop" | "application_audio" | "app_audio"]
     for source in items(get(s.raw, "sources")) {
+        check_audio_filters(mut out, source, sounds)
         if unsafe_srt_source(source) { issue(mut out, "sources.srt", "use a plaintext URL or the separate local listener") }
         let zoom = get(source, "mouse_zoom")
         let amount = get(zoom, "amount")
@@ -452,5 +559,42 @@ test "cover skips non-picture items but never accepts them as masks" {
             let masked = from_setup(setup_patch(doc, parse_json(patch)?))?
             assert (try cover_media(masked)).is_err()
         }
+    }
+}
+
+test "invalid live audio values report the source, filter index and allowed range" {
+    let base = r#"{"version":1,"name":"Mix","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"kind":"tone","id":"bed","audio_filters":[{"kind":"gain","enabled":false,"gain_db":40},FILTER]}]}"#
+    for (json, field, range) in [
+        (r#"{"kind":"gain","gain_db":40}"#, "gain_db", "-30..30"),
+        (r#"{"kind":"gain","gain_db":null}"#, "gain_db", "-30..30"),
+        (r#"{"kind":"gain","gain_db":"6"}"#, "gain_db", "-30..30"),
+        (r#"{"kind":"gain","gain_db":1e999}"#, "gain_db", "-30..30"),
+        (r#"{"kind":"compressor","ratio":32.01}"#, "ratio", "1..32"),
+        (r#"{"kind":"compressor","attack_ms":501}"#, "attack_ms", "1..500"),
+        (r#"{"kind":"expander","detection":null}"#, "detection", "rms or peak"),
+        (r#"{"kind":"expander","ratio":21}"#, "ratio", "1..20"),
+        (r#"{"kind":"upward_compressor","attack_ms":101}"#, "attack_ms", "1..100"),
+        (r#"{"kind":"upward_compressor","output_gain_db":-33}"#, "output_gain_db", "-32..32"),
+        (r#"{"kind":"equalizer","mid_db":false}"#, "mid_db", "-20..20"),
+        (r#"{"kind":"limiter","release_ms":0}"#, "release_ms", "1..1000"),
+        (r#"{"kind":"limiter","threshold_db":-61}"#, "threshold_db", "-60..0"),
+        (r#"{"kind":"noise_gate","close_threshold_db":-25}"#, "close_threshold_db", "open_threshold_db"),
+        (r#"{"kind":"noise_gate","hold_ms":10001}"#, "hold_ms", "0..10000"),
+        (r#"{"kind":"vst3","class_id":"xyz"}"#, "class_id", "32 hexadecimal digits"),
+        (r#"{"kind":"vst3","state":"A=B="}"#, "state", "base64"),
+        (r#"{"kind":"gain","enabled":null}"#, "enabled", "true or false"),
+    ] {
+        let problems = validate(parse_setup(base.replace("FILTER", json))?)
+        assert !problems.is_empty() && problems[0].path == "sources.bed.audio_filters[1].$field"
+        assert problems[0].message.contains(range)
+    }
+}
+
+test "audio defaults and endpoints are valid; pan law must be a known string" {
+    let raw = r#"{"version":1,"name":"Mix","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"audio":{"pan_law":LAW},"sources":[{"kind":"mic","id":"key"},{"kind":"tone","id":"bed","audio_filters":[{"kind":"gain","gain_db":-30},{"kind":"noise_gate","close_threshold_db":-96,"open_threshold_db":0,"attack_ms":1,"hold_ms":0,"release_ms":10000},{"kind":"compressor","ratio":32,"attack_ms":500,"threshold_db":-60,"output_gain_db":32,"sidechain_source":"key"},{"kind":"limiter","threshold_db":0,"release_ms":1},{"kind":"expander","detection":"rms","ratio":20,"attack_ms":100},{"kind":"upward_compressor","detection":"peak","output_gain_db":-32},{"kind":"equalizer","low_db":-20,"high_db":20},{"kind":"invert_polarity"},{"kind":"vst3","plugin":"Mix.vst3","class_id":"0123456789abcdef0123456789ABCDEF","state":"AQID","controller_state":"BA=="},{"kind":"gain/gain","gain_db":1}]}]}"#
+    for law in ["\"sine\"", "\"square\"", "\"linear\""] { assert validate(parse_setup(raw.replace("LAW", law))?).is_empty() }
+    for law in ["\"unknown\"", "null", "1", "false"] {
+        let problems = validate(parse_setup(raw.replace("LAW", law))?)
+        assert problems.len() == 1 && problems[0].path == "audio.pan_law" && problems[0].message.contains("sine, square or linear")
     }
 }

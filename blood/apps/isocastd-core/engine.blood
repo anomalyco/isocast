@@ -48,6 +48,22 @@ priv fn report(b: Bridge, timing: Timing, lost: u64) needs { Host, reactor.React
     notice(b, .Stats(result))
 }
 
+priv fn extra_config(setup: isocast.proto.Setup, view: View, rate: mediatime.Rate) -> codec.VideoConfig fails { Fault } {
+    let output = setup.recording.iso.clone()
+    if !view.canvas.is_empty() {
+        let i = setup.canvases.find_index { c => c.id == view.canvas } ?? fail fault("unknown recording canvas")
+        output = setup.canvases[i].recording.clone()
+    }
+    let enc = isocast.proto.get(output, "encoder")
+    let effective = setup.clone()
+    effective.recording = isocast.control.file_output(setup.recording, enc) catch { e => fail fault(e.message) }
+    effective.recording.width = view.width
+    effective.recording.height = view.height
+    // Start with the codec's own layout, profile and key interval, even
+    // when the program uses a different pixel format or is intra-only.
+    video_config(effective, false, rate)
+}
+
 priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_hw: bool, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
     -> Vec<View> needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
     let hardware = codec.VideoEncoder.capabilities() ?? fail fault("${Host.label(.Video)} discovery")
@@ -80,16 +96,7 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     }
     if extra.len() >= MAX_FILES { fail fault("too many outputs") }
     for i in 0..extra.len() {
-        let config = program.clone()
-        config.width = extra[i].width
-        config.height = extra[i].height
-        let enc = isocast.proto.get(iso, "encoder")
-        if !extra[i].canvas.is_empty() {
-            for c in setup.canvases {
-                if c.id == extra[i].canvas { enc = isocast.proto.get(c.recording, "encoder") }
-            }
-        }
-        if enc.is_object() && !(config.codec is .ProRes) { config.control = recording_control(enc, config.width) }
+        let config = extra_config(setup, extra[i], rate)?
         let sid = subscribe(mut route, config, EXTRA+i)?
         let e = encoder(config, sid, true, software)?
         encs.push_linear(move e)
@@ -195,6 +202,67 @@ priv fn elapsed_us(now: i64, origin: i64) -> u64 {
         mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
 }
 
+// Publish the five paths together. A failed rebuild must leave the running
+// graphs, envelopes, ISO frames and sample cursors exactly where they were.
+priv fn live_remix(mut local: Mixer, mut program: Mixer, mut air: Mixer, mut clean: Mixer, mut voices: Mixer,
+    setup: isocast.proto.Setup, clips: Vec<Clip>, log: str) -> bool needs { std.sys.Fs } {
+    let staged = [local.clone(), program.clone(), air.clone(), clean.clone(), voices.clone()]
+    for m in mut staged {
+        if (try remix(mut m, setup, clips)) is .Err(e) {
+            let row = isocast.proto.object([("level", isocast.proto.string("warn")), ("component", isocast.proto.string("audio")),
+                ("message", isocast.proto.string("Keeping the previous live mix: ${redact.scrub(e.message)}"))]).encode()
+            std.sys.Fs.write("$log/audio-remix.jsonl", std.bytes.of_str("$row\n")) ?? ()
+            return false
+        }
+    }
+    std.mem.swap(mut local, mut staged[0])
+    std.mem.swap(mut program, mut staged[1])
+    std.mem.swap(mut air, mut staged[2])
+    std.mem.swap(mut clean, mut staged[3])
+    std.mem.swap(mut voices, mut staged[4])
+    program.filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+    true
+}
+
+// The controller may have reordered its sounds even though the worker kept
+// the old voices. Never give a retained voice another source's permissions.
+priv fn retained_slots(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>) -> Vec<Option<u64>> {
+    let rows = [(s.id.clone(), s.kind.clone()) for s in next.sources if sound_kind(s.kind)]
+    let slots: Vec<Option<u64>> = Vec.filled(m.voices.len(), .None)
+    for i in 0..m.voices.len() {
+        let v = m.voices[i]
+        let .Some(j) = (rows.find_index { row => row.0 == v.name }) else { continue }
+        if j >= 32 { continue }
+        let kind = rows[j].1
+        let usable = if v.clip is .Some(k) {
+            let n = k.to_u64()
+            kind == "media" && n < clips.len() && clips[n].id == v.name && clips[n].audio
+        } else if v.external < 32 { kind == "browser" && web_slot(next, v.name) == v.external }
+        else if v.external == 32 { kind == "srt" }
+        else if v.live { live_sound(kind) } else { kind == "tone" }
+        if usable { slots[i] = .Some(j) }
+    }
+    slots
+}
+
+priv fn retained_controls(slots: Vec<Option<u64>>, current: [Sound; 32], prior: [Sound; 32]) -> [Sound; 32] {
+    let sounds = [Sound {}; 32]
+    for i in 0..slots.len() {
+        if slots[i] is .Some(j) {
+            sounds[i] = current[j]
+            sounds[i].filter = prior[i].filter
+        }
+    }
+    sounds
+}
+
+priv fn controller_levels(slots: Vec<Option<u64>>, levels: [Level; 32]) -> [Level; 32] {
+    if slots.is_empty() { return levels }
+    let rows = [Level {}; 32]
+    for i in 0..slots.len() { if slots[i] is .Some(j) { rows[j] = levels[i] } }
+    rows
+}
+
 pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, version: u64)
     needs { typeset.Typeset, Host, std.sys.Fs, reactor.Reactor, ipc.Shm, compositor.Compositor, Surfaces,
         codec.VideoEncoder, Codecs, codec.AudioEncoder, capture.Capture, audiograph.AudioIo }
@@ -241,6 +309,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer close_feeds(move feeds)
     let wanted = video_inputs(setup, !cfg.screen_script.is_empty())
     reconcile_video(mut feeds, wanted)
+    camera_policy(mut feeds, setup)
     for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
     let aac = Vec.new_linear<codec.AudioSession>()
     defer { Vec.drain_with(move aac) { move enc => codec.AudioEncoder.close(move enc) } }
@@ -312,6 +381,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let missed = 0u64
     let iso_late = 0u64
     let current = Rates {}
+    let pins = governor_pins(setup)
     let rings = [Ring {}, Ring {}, Ring {}, Ring {}]
     defer { for i in 0..rings.len() { free_ring(mut rings[i], i) } }
     let motion = Motion {}
@@ -331,6 +401,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let holding = false
     // A control edit may land during warm-up. Compare
     // even slot zero against the revision captured alongside the setup.
+    let retained: Vec<Option<u64>> = []
     let previous = Demand { version, roots_rev: std.u64.MAX }
     while !b.halt.load(.Acquire) {
         let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
@@ -364,7 +435,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if !holding || leased { finish_pictures(mut gpu, mut encs, leased)? }
         let draining = Host.mark()
         let d = frame.state
-        if d.changed > due && slot != 0 && d.epoch == previous.epoch {
+        let delayed = d.changed > due && slot != 0 && d.epoch == previous.epoch
+        if delayed {
             d.scene = previous.scene
             d.changed = previous.changed
             d.steps = previous.steps
@@ -390,7 +462,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if !p.spec.id.is_empty() && !next_ports.contains(p.spec) { input_notice(b, p.spec.id, 0) }
             }
             reconcile_audio(mut ports, next_ports)
-            if isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources") {
+            let sources_changed = isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources")
+            if sources_changed {
                 let old_media = media_inputs(setup)
                 let new_media = media_inputs(next)
                 let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
@@ -399,13 +472,17 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     Host.clips_close()
                     clips = open_clips(next)?
                 }
-                Host.filters_close()
-                open_filters(next, cfg)?
-                remix(mut local, next, clips)?
-                remix(mut mix, next, clips)?
-                remix(mut air, next, clips)?
-                remix(mut clean, next, clips)?
-                remix(mut voices, next, clips)?
+            }
+            let filtered = isocast.proto.flag(next.recording.iso, "filtered", false)
+            let refresh = sources_changed || !retained.is_empty()
+            if refresh || filtered != mix.filtered || isocast.proto.get(next.raw, "audio") != isocast.proto.get(setup.raw, "audio") {
+                if live_remix(mut local, mut mix, mut air, mut clean, mut voices, next, clips, cfg.log) {
+                    retained = []
+                    if refresh {
+                        Host.filters_close()
+                        open_filters(next, cfg)?
+                    }
+                } else { retained = retained_slots(mix, next, clips) }
             }
             let next_inputs = video_inputs(next, !cfg.screen_script.is_empty())
             for prior in wanted {
@@ -413,12 +490,15 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             wanted = next_inputs
             reconcile_video(mut feeds, wanted)
+            camera_policy(mut feeds, next)
             for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
+            pins = governor_pins(next)
             setup.raw = next.raw.clone()
             setup.sources = next.sources.clone()
             setup.cover = next.cover.clone()
             setup.scenes = next.scenes.clone()
         }
+        if !delayed && !retained.is_empty() { d.sounds = retained_controls(retained, d.sounds, previous.sounds) }
         // Stop admitting frames before a slow volume can exhaust the queue.
         // Reserve headroom for in-flight pictures, delayed AAC and the trailer.
         let crowded = active && b.queued.load(.Acquire) >= 352
@@ -633,6 +713,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             else if lateness > budget*30 { 4u64 } else if lateness > budget*15 { 2u64 } else { 1u64 }
         let skip_program = !protect && prog_stride > 1 && index%prog_stride != 0
         if start || split || cut || lateness <= budget*8 { iso_late = 0 } else { iso_late += 1 }
+        let preview_fps = preview_limit(current, pins.preview)
         let next_view = 0u64
         let retire_index = 0u64
         for enc in mut encs {
@@ -648,20 +729,20 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let v = views[next_view]
                 let watch = d.monitors[v.watch]
                 let joining = watch.revision != previous.monitors[v.watch].revision
-                let draw_monitor = watch.viewers != 0 && (joining || d.epoch != previous.epoch || slot*watch.fps.to_i64()/fps.to_i64() != (slot-1)*watch.fps.to_i64()/fps.to_i64())
+                let hz = std.num.min(watch.fps, preview_fps).to_i64()
+                let draw_monitor = watch.viewers != 0 && (joining || d.epoch != previous.epoch || slot*hz/fps.to_i64() != (slot-1)*hz/fps.to_i64())
                 if v.monitor && draw_monitor { enc.next_pts = if enc.last_pts >= 0 && due <= enc.last_pts { enc.last_pts + 1 } else { due } }
                 let disabled = !v.stream && !v.source.is_empty() && d.debug && v.source == cfg.stalled
                 if disabled && !cfg.no_picture {
                     retire_index = next_view + (if route.program { 2u64 } else { 1u64 })
                 }
-                let percent = if v.canvas == "vertical" { current.vertical } else { current.iso }
+                let percent = admission(current, pins, v.source, v.canvas)
                 // Source ISOs yield before program under GPU pressure; stagger
                 // surviving pictures and retain original disk slots for exact
                 // gap accounting.
                 let behind = (iso_late >= 6 || lateness > budget*20) && (!route.program || !v.source.is_empty())
                 let iso_stride = if lateness > budget*30 { 16u64 } else if lateness > budget*15 { 8u64 } else { 4u64 }
-                let thin = !protect && ((percent < 100 && frame_no%2 == 1) ||
-                    (behind && (frame_no+next_view)%iso_stride != 0))
+                let thin = !protect && !admit_frame(frame_no, next_view, percent, if behind { iso_stride } else { 1u64 })
                 if thin && !v.stream && !stalled && route.disk && !source_failed && !disabled {
                     enc.next_pts += duration
                     route.lost += 1
@@ -677,7 +758,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 else { outputs.push(target(mut enc)?) }
             }
         }
-        pull_video(b, mut feeds, cfg.os, d.epoch, due.to_u64())
+        pull_video(b, mut feeds, cfg.os, setup, d, due.to_u64())
         let live = pictures(feeds, d.epoch)
         external_pictures(external, mut live, d.epoch, duration)
         advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d.scene)?
@@ -731,6 +812,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             camera_picture(mut gpu, caps, setup, scene, d, index, due, live, clips, mut screen)
         }
         if d.watching != 0 || previous.watching != 0 {
+            for feed in mut d.feeds { feed.fps = std.num.min(feed.fps, preview_fps) }
             share_picture(mut gpu, caps, mut rings, b, setup, scene, d, index, due, live, clips, mut screen)
         }
         render(mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
@@ -780,7 +862,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             total += 1
             if audio { audio_to(b, mut route, mut mix, mut aac, mut shm, ports, d, PROGRAM, samples(frame_no, fps).saturating_sub(latency), false)? }
             if frame_no%6 == 0 { notice(b, .Audible(mix.audible)); mix.audible = false }
-            if frame_no%6 == 0 { notice(b, .Levels { rows: levels(mix, d, mut ports), version: d.version, epoch: d.epoch }) }
+            if frame_no%6 == 0 { notice(b, .Levels { rows: controller_levels(retained, levels(mix, d, mut ports)), version: d.version, epoch: d.epoch }) }
             if frame_no%6 == 0 || (retire_index != 0 && frame_no == 1) {
                 if !enqueue_write(b, .Pulse { frames: frame_no, pending: holding, failed: retire_index }) { fail fault("writer watchdog queue") }
             }
@@ -804,7 +886,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if !route.disk && slot%6 == 0 {
             if d.live || d.portrait_live { notice(b, .Audible(air.audible)) }
-            notice(b, .Levels { rows: levels(air, d, mut ports), version: d.version, epoch: d.epoch })
+            notice(b, .Levels { rows: controller_levels(retained, levels(air, d, mut ports)), version: d.version, epoch: d.epoch })
         }
         if slot%6 == 0 { air.audible = false }
         Host.span(5, audio_start)
@@ -820,4 +902,81 @@ test "deadline lateness floors partial microseconds and clamps an early wake" {
     assert elapsed_us(141119, 0) == 999
     assert elapsed_us(141130, 10) == 1000
     assert elapsed_us(9, 10) == 0
+}
+
+test "ISO and canvas encoders select independent profiles, depths and intervals" {
+    let rate = mediatime.Rate.new(30, 1)?
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","bit_depth":10}}},"recording":{"program":{"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"encoder":{"codec":"h264","bit_depth":8,"container":"mp4"}}}}"#)?
+    let view = View { source: "face", width: 320, height: 180 }
+    for name in ["hevc", "prores422_hq"] {
+        setup.recording.codec = name.clone()
+        let iso = extra_config(setup, view, rate)?
+        assert iso.codec is .H264 && iso.format is .Nv12 && iso.profile == 100 && iso.keyint == 60
+        assert iso.width == 320 && iso.height == 180
+    }
+    setup.recording.codec = "h264"
+    setup.recording.bit_depth = 8
+    let canvas = extra_config(setup, View { canvas: "vertical", width: 360, height: 640 }, rate)?
+    assert canvas.codec is .Hevc && canvas.format is .P010 && canvas.profile == 0
+    setup.recording.iso = isocast.proto.parse_json(r#"{"encoder":{"codec":"prores422_lt"}}"#)?
+    let pro = extra_config(setup, view, rate)?
+    assert pro.codec is .ProRes(.Lt) && pro.keyint == 1 && pro.format is .P010
+    setup.recording.iso = isocast.proto.parse_json(r#"{"encoder":{"codec":"hevc","bit_depth":10}}"#)?
+    assert extra_config(setup, view, rate)?.format is .P010
+    setup.recording.iso = isocast.proto.parse_json(r#"{"encoder":{"codec":"h264","bit_depth":10}}"#)?
+    assert (try extra_config(setup, view, rate)).is_err()
+}
+
+test "a refused live remix logs a warning and keeps the running chain on every output" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"tone","audio_filters":[{"kind":"gain","gain_db":-6}]}],"recording":{"iso":{"filtered":true}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let bad = isocast.proto.parse_setup(raw.replace("-6", "40").replace("true", "false"))?
+    let local = mixer(setup, [], 0)?
+    let program = local.clone()
+    let air = local.clone()
+    let clean = local.clone()
+    let voices = local.clone()
+    program.cursor = 6144
+    provide { std.sys.MemFs, Host.Disabled, reactor.Reactor.Disabled } {
+        std.sys.Fs.make_dir_all("/log")?
+        assert !live_remix(mut local, mut program, mut air, mut clean, mut voices, bad, [], "/log")
+        let log = std.sys.Fs.read("/log/audio-remix.jsonl")?
+        let warning = isocast.proto.parse_json(log.to_str()?)?
+        assert isocast.proto.text(warning, "level", "") == "warn"
+        assert isocast.proto.text(warning, "message", "").contains("gain_db")
+        assert program.filtered && program.cursor == 6144
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let outputs = [local.clone(), program.clone(), air.clone(), clean.clone(), voices.clone()]
+        for m in mut outputs {
+            m.voices[0].raw.samples = [1.0; 256]
+            assert (inserts(b, mut m, 0, Demand {}, 0).samples[127]-0.5011872).abs() < 1e-6
+        }
+        let good = isocast.proto.parse_setup(raw.replace("-6", "-12"))?
+        assert live_remix(mut local, mut program, mut air, mut clean, mut voices, good, [], "/log")
+        program.voices[0].raw.samples = [1.0; 256]
+        assert (inserts(b, mut program, 0, Demand {}, 0).samples[127]-0.25118864).abs() < 1e-6
+        assert program.cursor == 6144
+    }
+}
+
+test "a retained mix follows source ids across removals and keeps a muted clip silent" {
+    let before = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"pad","kind":"tone"},{"id":"bed","kind":"media"},{"id":"tick","kind":"tone"}]}"#)?
+    let after = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","audio":{"muted":true}},{"id":"tick","kind":"tone"}],"recording":{"program":{"audio":["tick"]}}}"#)?
+    let clips: Vec<Clip> = [Clip { id: "bed", restart: false, audio: true, sound_only: false }]
+    let m = mixer(before, clips, 0)?
+    let slots = retained_slots(m, after, clips)
+    let d = Demand {}
+    sound_controls(mut d, isocast.control.Controller.new(after), [])
+    let mapped = retained_controls(slots, d.sounds, [Sound {}; 32])
+    assert !mapped[0].assigned && !mapped[1].active && mapped[1].gain == 0.0 && mapped[2].active
+    assert retained_slots(m, after, [])[1].is_none()
+    let levels = [Level {}; 32]
+    levels[2].present = true
+    let shown = controller_levels(slots, levels)
+    assert !shown[0].present && shown[1].present && !shown[2].present
 }

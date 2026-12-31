@@ -10,6 +10,7 @@ priv struct VideoInput {
 
 priv linear struct VideoFeed {
     spec: VideoInput, stream: Option<capture.Source> = .None, last: Option<frame.SurfaceDesc> = .None,
+    hidden_since: Option<u64> = .None, unload: bool = false, iso: bool = false,
     check_at: u64 = 0, opened: u64 = 0, retry: u64 = 0, state: u32 = 0, reported: u32 = 0,
 }
 
@@ -18,6 +19,7 @@ priv struct LivePicture { id: str, surface: frame.SurfaceDesc }
 priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInput> {
     let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
     let result: Vec<VideoInput> = []
+    let sleeping: Vec<VideoInput> = []
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
         let kind = match src.kind {
@@ -27,7 +29,9 @@ priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInp
             _ => continue,
         }
         let row = rows[i]
-        if !isocast.proto.flag(row, "enabled", true) || !screen_used(setup, src) { continue }
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        let used = screen_used(setup, src)
+        if !used && !(kind is .Camera && isocast.proto.flag(row, "shutdown_when_hidden", false)) { continue }
         let device = src.device.clone()
         if device.is_empty() {
             device = match kind {
@@ -37,9 +41,11 @@ priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInp
             }
         }
         let hidden = [isocast.proto.text(app, "id", "") for app in isocast.proto.items(src.hidden_apps)]
-        result.push(VideoInput { id: src.id.clone(), device, kind, title: isocast.proto.text(row, "title", ""),
-            width: src.width, height: src.height, fps: src.fps, cursor: isocast.proto.flag(row, "cursor", true), hidden })
+        let spec = VideoInput { id: src.id.clone(), device, kind, title: isocast.proto.text(row, "title", ""),
+            width: src.width, height: src.height, fps: src.fps, cursor: isocast.proto.flag(row, "cursor", true), hidden }
+        if used { result.push(spec) } else { sleeping.push(spec) }
     }
+    for spec in sleeping { result.push(spec.clone()) }
     result
 }
 
@@ -78,6 +84,7 @@ priv fn reconcile_video(mut feeds: Vec<VideoFeed>, wanted: Vec<VideoInput>) need
         if found { continue }
         if free < feeds.len() {
             feeds[free].spec = spec.clone()
+            feeds[free].hidden_since = .None
             feeds[free].retry = 0
             feeds[free].state = 0
             feeds[free].reported = 0
@@ -175,10 +182,77 @@ priv fn pictures(feeds: Vec<VideoFeed>, epoch: u64) -> Vec<LivePicture> {
     rows
 }
 
-priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, epoch: u64, now: u64)
+// Policy is not capture identity: editing shutdown_when_hidden must
+// neither interrupt an open device nor discard its last surface.
+priv const HIDDEN_CAMERA: u32 = 10
+
+priv fn camera_policy(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup) {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let iso = setup.recording.iso
+    let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    for f in mut feeds {
+        if !(f.spec.kind is .Camera) || f.spec.id.is_empty() { continue }
+        let i = setup.sources.find_index { src => src.id == f.spec.id } ?? continue
+        f.unload = isocast.proto.flag(rows[i], "shutdown_when_hidden", false)
+        f.iso = setup.sources[i].iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(f.spec.id))
+        if !f.unload { f.hidden_since = .None }
+    }
+}
+
+priv fn camera_shown(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    if d.covered { return false }
+    if web_scene(setup, d.scene, id, 0) || (d.preview is .Some(i) && web_scene(setup, i, id, 0)) { return true }
+    if !setup.canvases.is_empty() && (web_scene(setup, d.vertical, id, 0) ||
+        (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))) { return true }
+    for w in d.monitors {
+        if w.viewers > 0 && !w.program && web_scene(setup, w.scene, id, 0) { return true }
+    }
+    for feed in d.feeds {
+        if feed.owner == 0 || !(feed.mode is .Live) { continue }
+        if feed.source is .Some(i) && i < setup.sources.len() && setup.sources[i].id == id { return true }
+        if feed.scene is .Some(i) && web_scene(setup, i, id, 0) { return true }
+    }
+    let out = d.camera_out
+    if out.generation != 0 {
+        let name = std.text.from_utf8_slice(out.name[0..out.len]) ?? return false
+        if out.view is .Source && name == id { return true }
+        if out.view is .Scene && (setup.scenes.find_index { sc => sc.id == name }) is .Some(i) {
+            return web_scene(setup, i, id, 0)
+        }
+    }
+    false
+}
+
+priv fn park_camera(mut f: VideoFeed, setup: isocast.proto.Setup, d: Demand, now: u64) -> bool needs { capture.Capture } {
+    if !(f.spec.kind is .Camera) || !f.unload || (d.record && f.iso) || camera_shown(setup, d, f.spec.id) ||
+        (!d.covered && setup.sources.any { src => isocast.proto.items(src.filters).any { mask =>
+            isocast.proto.text(mask, "kind", "") == "source_mask" && isocast.proto.text(mask, "mask_source", "") == f.spec.id } && camera_shown(setup, d, src.id) }) {
+        f.hidden_since = .None
+        if f.state == HIDDEN_CAMERA { f.state = 6; f.retry = 0 }
+        return false
+    }
+    // The grace period bridges quick cuts only. Never open a hidden
+    // camera at startup, even briefly, to start its idle timer.
+    if f.stream.is_some() {
+        let since = f.hidden_since ?? now
+        f.hidden_since = .Some(since)
+        if now.saturating_sub(since) < 3*mediatime.TICKS_PER_SEC { return false }
+        stop_feed(mut f)
+    }
+    f.state = HIDDEN_CAMERA
+    f.hidden_since = .None
+    true
+}
+
+priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast.proto.Setup, d: Demand, now: u64)
     needs { capture.Capture, Host, std.sys.Fs, Codecs, reactor.Reactor } {
     for f in mut feeds {
         if f.spec.id.is_empty() { continue }
+        if park_camera(mut f, setup, d, now) {
+            if f.state != f.reported { input_notice(b, f.spec.id, f.state); f.reported = f.state }
+            continue
+        }
+        let epoch = d.epoch
         if f.stream.is_some() && now >= f.retry {
             f.retry = now + 2*mediatime.TICKS_PER_SEC
             let allowed = if f.spec.kind is .Camera { Codecs.camera_allowed() } else { Codecs.screen_allowed(f.spec.kind is .Window) }
@@ -260,5 +334,55 @@ test "multiplexed capture shares sources, separates ISOs and fences private fram
                 assert camera.live() == 0 && windows.live() == 0 && displays.live() == 0
             }
         }
+    }
+}
+
+test "hidden cameras stay closed until needed and release three seconds after the final consumer" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"camera","shutdown_when_hidden":true}],"scenes":[{"id":"away","items":[]},{"id":"face","items":[{"source":"cam"}]}],"recording":{"iso":{"enabled":true,"sources":["cam"]}}}"#)?
+    let camera = capture.Simulation.new(31000, [])
+    defer camera.close()
+    provide { capture.Capture.Sim(camera) } {
+        let feeds = Vec.new_linear<VideoFeed>()
+        defer close_feeds(move feeds)
+        reconcile_video(mut feeds, video_inputs(setup, false))
+        camera_policy(mut feeds, setup)
+        let d = Demand {}
+        assert park_camera(mut feeds[0], setup, d, 0) && camera.live() == 0
+        let masked = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"camera","shutdown_when_hidden":true},{"id":"fill","kind":"color","filters":[{"kind":"source_mask","mask_source":"cam"}]}],"scenes":[{"id":"away","items":[]},{"id":"face","items":[{"source":"fill"}]}]}"#)?
+        assert !park_camera(mut feeds[0], masked, Demand { scene: 1 }, 0)
+        assert park_camera(mut feeds[0], masked, Demand {}, 0)
+        d.preview = .Some(1)
+        assert !park_camera(mut feeds[0], setup, d, 0)
+        start_feed(mut feeds[0], "front", 1)?
+        let changed = isocast.proto.parse_setup(setup.raw.encode().replace("\"shutdown_when_hidden\":true", "\"shutdown_when_hidden\":false"))?
+        reconcile_video(mut feeds, video_inputs(changed, false))
+        camera_policy(mut feeds, changed)
+        assert !feeds[0].unload && camera.live() == 1
+        camera_policy(mut feeds, setup)
+        d.preview = .None
+        d.scene = 1
+        assert !park_camera(mut feeds[0], setup, d, 0)
+        d.scene = 0
+        let grace = 3*mediatime.TICKS_PER_SEC
+        assert !park_camera(mut feeds[0], setup, d, 0)
+        assert !park_camera(mut feeds[0], setup, d, grace-1)
+        d.record = true
+        d.covered = true
+        assert !park_camera(mut feeds[0], setup, d, grace) && camera.live() == 1
+        d.record = false
+        d.covered = false
+        d.camera_out = CameraFeed { generation: 1, view: .Source }
+        d.camera_out.len = std.slice.copy_bytes(mut d.camera_out.name, "cam")
+        assert !park_camera(mut feeds[0], setup, d, 2*grace)
+        d.camera_out = CameraFeed {}
+        assert !park_camera(mut feeds[0], setup, d, 3*grace)
+        assert park_camera(mut feeds[0], setup, d, 4*grace)
+        assert camera.live() == 0 && feeds[0].state == HIDDEN_CAMERA && feeds[0].last.is_none()
+        d.scene = 1
+        assert !park_camera(mut feeds[0], setup, d, 5*grace) && feeds[0].retry == 0
+    }
+    for (enabled, reason) in [(false, "turned off"), (true, "off while not shown")] {
+        let off = camera_off("cam", enabled)
+        assert isocast.proto.text(off, "state", "") == "off" && isocast.proto.text(off, "error", "") == reason
     }
 }

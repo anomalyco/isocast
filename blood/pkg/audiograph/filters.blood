@@ -159,6 +159,174 @@ priv fn dynamics(mut s: Envelope, op: Op, peak: f32) -> (f32, f32) {
     }
 }
 
+// Zero-latency inserts run before the source fader, interleaved with
+// native effects. Keep state per tap: the private ISO may contain samples
+// that must never reach a public detector, crossover or delay line.
+@derive(Copy)
+priv enum Curve {
+    Gate { open: f32, close: f32, attack: f32, hold: u64, release: f32 },
+    Level { threshold: f32, slope: f32, above: bool, upward: bool, attack: f32, release: f32, makeup: f32 },
+    Ceiling(f32),
+    Bands { low: f64, mid: f64, high: f64 },
+}
+
+// Peak fall per frame: exp(-1/480) at 48 kHz.
+pub struct Processor {
+    priv curve: Curve, priv fall: f32 = 0.99791884, priv peak: f32 = 0.0, priv held: u64 = 0,
+    priv level: f32 = 0.0, priv open: bool = false, priv wait: u64 = 0, priv epoch: u64 = 0,
+    priv squares: Vec<f32> = [], priv sum: f64 = 0.0, priv next: u64 = 0,
+    priv sections: Vec<SplitSection> = [],
+}
+
+@derive(Copy)
+pub enum Detection { Peak, Rms }
+
+/// Linked, hard-knee dynamics at 48 kHz. The detector holds peaks for
+/// 10 ms, then decays. RMS uses a sliding 10 ms window instead.
+pub fn Processor.dynamics(filter: Filter, detection: Detection, upward: bool) -> Processor fails { Error } {
+    let op = prepare(filter)?
+    match filter {
+        .Gate(d) => {
+            let .Down { open, close, hold, .. } = op else { fail .InvalidConfig }
+            Processor { curve: .Gate { open, close, hold, attack: 1.0/std.num.max(1.0f32, 48.0*d.attack),
+                release: 1.0/std.num.max(1.0f32, 48.0*d.release) } }
+        },
+        .Expander(d) => {
+            let slope = if upward { 1.0f32-1.0/d.ratio } else { d.ratio-1.0 }
+            Processor { curve: .Level { threshold: d.threshold, slope, above: false, upward, makeup: 1.0,
+                attack: pole(d.attack)?, release: pole(d.release)? }, squares: Vec.filled(if detection is .Rms { 480u64 } else { 0u64 }, 0.0f32) }
+        },
+        .Compressor { knee, sidechain_input, .. } => {
+            let .Compress { threshold, slope, attack, release, makeup, .. } = op else { fail .InvalidConfig }
+            if knee != 0.0 { fail .InvalidConfig }
+            Processor { curve: .Level { threshold, slope, above: true, upward: false, attack, release,
+                makeup: if sidechain_input.is_some() { 1.0 } else { makeup } } }
+        },
+        .Limiter { lookahead_frames: 0, .. } => {
+            let .Limit { ceiling, release, .. } = op else { fail .InvalidConfig }
+            Processor { curve: .Ceiling(ceiling), fall: 1.0-release }
+        },
+        _ => fail .InvalidConfig,
+    }
+}
+
+// Linkwitz-Riley: each branch cascades two Butterworth sections. Match
+// the low branch's phase to the 4 kHz split before summing the bands.
+priv struct SplitSection {
+    b0: f64, b1: f64, b2: f64, a1: f64, a2: f64,
+    z0: [f64; 2] = [0.0; 2], z1: [f64; 2] = [0.0; 2],
+}
+
+priv fn crossover(hz: f64, high: bool, phase: bool) -> SplitSection {
+    let w = std.f64.PI*hz/24000.0
+    let c = std.f64.cos(w)
+    let k = std.f64.sin(w)/std.f64.sqrt(2.0)
+    let a1 = -2.0*c/(1.0+k)
+    let a2 = (1.0-k)/(1.0+k)
+    if phase { return SplitSection { b0: a2, b1: a1, b2: 1.0, a1, a2 } }
+    let b = (if high { 1.0+c } else { 1.0-c })/(2.0*(1.0+k))
+    SplitSection { b0: b, b1: if high { -2.0*b } else { 2.0*b }, b2: b, a1, a2 }
+}
+
+pub fn Processor.equalizer(low: f32, mid: f32, high: f32) -> Processor fails { Error } {
+    for gain in [low, mid, high] { if !valid(gain, -20.0, 20.0) { fail .InvalidConfig } }
+    let l = crossover(250.0, false, false)
+    let rest = crossover(250.0, true, false)
+    let m = crossover(4000.0, false, false)
+    let h = crossover(4000.0, true, false)
+    Processor { curve: .Bands { low: amplitude(low).to_f64(), mid: amplitude(mid).to_f64(), high: amplitude(high).to_f64() },
+        sections: [l.clone(), l, crossover(4000.0, false, true), rest.clone(), rest, m.clone(), m, h.clone(), h] }
+}
+
+@inline
+priv fn split_sample(mut z: SplitSection, ch: u64, x: f64) -> f64 {
+    let y = z.b0*x + z.z0[ch]
+    z.z0[ch] = z.b1*x - z.a1*y + z.z1[ch]
+    z.z1[ch] = z.b2*x - z.a2*y
+    y
+}
+
+@inline
+priv fn branch(mut z: [SplitSection], start: u64, ch: u64, x: f64) -> f64 {
+    let first = split_sample(mut z[start], ch, x)
+    split_sample(mut z[start+1], ch, first)
+}
+
+pub fn Processor.reset(mut p: Processor) {
+    p.level = 0.0; p.peak = 0.0; p.held = 0; p.open = false; p.wait = 0
+    p.sum = 0.0; p.next = 0
+    for x in mut p.squares { x = 0.0 }
+    for z in mut p.sections { z.z0 = [0.0; 2]; z.z1 = [0.0; 2] }
+}
+
+priv fn detect(mut p: Processor, l: f32, r: f32) -> f32 {
+    if !p.squares.is_empty() {
+        let power = (l*l+r*r)*0.5
+        p.sum += power.to_f64()-p.squares[p.next].to_f64()
+        p.squares[p.next] = power
+        p.next = (p.next+1)%480
+        if p.next == 0 {
+            p.sum = 0.0
+            for x in p.squares { p.sum += x.to_f64() }
+        }
+        return std.f64.sqrt(std.num.max(0.0, p.sum)/480.0).to_f32()
+    }
+    let peak = std.num.max(l.abs(), r.abs())
+    if peak >= p.peak { p.peak = peak; p.held = 0 }
+    else if p.held < 480 { p.held += 1 }
+    else { p.peak = clean(std.num.max(peak, p.peak*p.fall)) }
+    p.peak
+}
+
+priv fn response(mut p: Processor, value: f32) -> f32 {
+    match p.curve {
+        .Gate { open, close, attack, hold, release } => {
+            if !p.open && value >= open { p.open = true; p.wait = 0 }
+            else if p.open && value < close {
+                if p.wait >= hold { p.open = false } else { p.wait += 1 }
+            } else { p.wait = 0 }
+            p.level = if p.open { std.num.min(1.0f32, p.level+attack) } else { std.num.max(0.0f32, p.level-release) }
+            p.level
+        },
+        .Level { threshold, slope, above, upward, attack, release, makeup } => {
+            let speed = if value > p.level { attack } else { release }
+            p.level = clean(p.level + speed*(value-p.level))
+            let db = std.num.max(-120.0f32, decibels(p.level))
+            let gain = if above { -std.num.max(0.0f32, db-threshold)*slope }
+                else if upward { std.num.max(0.0f32, threshold-std.num.max(-60.0f32, db))*slope }
+                else { std.num.clamp((db-threshold)*slope, -120.0f32, 0.0f32) }
+            amplitude(gain)*makeup
+        },
+        .Ceiling(cap) => if value > cap { cap/value } else { 1.0 },
+        .Bands { .. } => 1.0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Processor.process(mut p: Processor, epoch: u64, mut block: Block, key: Block) {
+    if p.epoch != epoch { p.reset(); p.epoch = epoch }
+    if p.curve is .Bands { low, mid, high } {
+        for i in 0u64..256 {
+            let ch = i/128
+            let x = clean(block.samples[i]).to_f64()
+            let lower = branch(mut p.sections, 0, ch, x)
+            let l = split_sample(mut p.sections[2], ch, lower)
+            let rest = branch(mut p.sections, 3, ch, x)
+            let m = branch(mut p.sections, 5, ch, rest)
+            let h = branch(mut p.sections, 7, ch, rest)
+            block.samples[i] = clean((l*low+m*mid+h*high).to_f32())
+        }
+        return
+    }
+    let cap = if p.curve is .Ceiling(v) { v } else { 64.0f32 }
+    for i in 0u64..128 {
+        let value = detect(mut p, clean(key.samples[i]), clean(key.samples[i+128]))
+        let gain = response(mut p, value)
+        block.samples[i] = clean(block.samples[i]*gain).clamp(-cap, cap)
+        block.samples[i+128] = clean(block.samples[i+128]*gain).clamp(-cap, cap)
+    }
+}
+
 test "RBJ sections reject DC or preserve the designed passband" {
     let shapes: [Shape; 6] = [.LowPass, .HighPass, .Peaking, .Notch, .LowShelf, .HighShelf]
     for shape in shapes {
@@ -225,4 +393,38 @@ test "bus brickwall caps a +6 dBFS burst at -1 dBFS and delays its leading edge 
     assert e.outputs[0].samples[47] == 0.0 && e.outputs[0].samples[48] == peak
     e.process(0, 0)
     assert e.outputs[0].samples[8] <= peak && e.outputs[0].samples[9] == 0.0
+}
+
+test "10 ms RMS expansion, upward floor, linked gate and three-band split" {
+    let settings = Dynamics { threshold: -20.0, ratio: 2.0, attack: 1.0, release: 1.0, hold: 0.0, hysteresis: 6.0 }
+    for (up, input, expected) in [(false, 0.01f32, 0.001f32), (true, 0.0001f32, 0.001f32)] {
+        let p = Processor.dynamics(.Expander(settings), .Rms, up)?
+        let key = Block { samples: [input; 256] }
+        for _ in 0..16 {
+            let x = key.clone()
+            p.process(1, mut x, key)
+        }
+        let x = key.clone()
+        p.process(1, mut x, key)
+        assert (x.samples[127]-expected).abs() < 0.00001
+    }
+    let gate = Processor.dynamics(.Gate(settings), .Peak, false)?
+    let high = Block { samples: [0.5; 256] }
+    let x = high.clone()
+    gate.process(1, mut x, high)
+    assert (x.samples[0]-0.5/48.0).abs() < 1e-6 && x.samples[127] == 0.5
+    gate.process(2, mut x, Block.silence())
+    assert x.samples[127] == 0.0
+    let eq = Processor.equalizer(6.0, 0.0, -6.0)?
+    let dc = Block { samples: [0.25; 256] }
+    for _ in 0..16 {
+        x = dc.clone()
+        for j in 0u64..64 { x.samples[128+j*2] = -0.25 }
+        eq.process(1, mut x, dc)
+    }
+    assert (x.samples[127]-0.25*amplitude(6.0)).abs() < 1e-5
+    assert (x.samples[255]-0.25*amplitude(-6.0)).abs() < 1e-5
+    x = Block.silence()
+    eq.process(2, mut x, dc)
+    for sample in x.samples { assert sample == 0.0 }
 }

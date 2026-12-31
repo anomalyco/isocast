@@ -115,7 +115,19 @@ priv fn keys(mut degree: [u64], mut next: [Vec<u64>], id: u64, strip: Strip, cou
     }
 }
 
-priv fn schedule(mut p: Plan, strip: Strip, id: u64, start: u64, initial: u64,
+@derive(Copy)
+pub enum PanLaw { Sine, Square, Linear }
+
+priv fn balance(law: PanLaw, pan: f32) -> (f32, f32) {
+    let rest = 1.0 - pan.to_f64().abs()
+    let far = match law {
+        .Sine => std.f64.sqrt(2.0)*std.f64.sin(std.f64.PI*0.25*rest),
+        .Square => std.f64.sqrt(rest),
+        .Linear => rest,
+    }
+    if pan >= 0.0 { (far.to_f32(), 1.0) } else { (1.0, far.to_f32()) }
+}
+priv fn schedule(mut p: Plan, law: PanLaw, strip: Strip, id: u64, start: u64, initial: u64,
                  arrival: [u64], mut slots: [bool]) -> u64 fails { Error } {
     if !valid(strip.gain, -64.0, 64.0) || !valid(strip.pan, -1.0, 1.0) { fail .InvalidConfig }
     let first = p.steps.len()
@@ -143,8 +155,9 @@ priv fn schedule(mut p: Plan, strip: Strip, id: u64, start: u64, initial: u64,
     }
     p.depth = std.num.max(p.depth, p.steps.len() - first)
     let gain = if strip.mute { 0.0f32 } else { strip.gain }
-    let left = gain * (1.0f32 - std.num.max(0.0f32, strip.pan))
-    let right = gain * (1.0f32 + std.num.min(0.0f32, strip.pan))
+    let (l, r) = balance(law, strip.pan)
+    let left = gain*l
+    let right = gain*r
     p.order.push(Node { index: id, start, end: p.sends.len(), first, last: p.steps.len(),
                         left, right, finish: Delay { base: 0, frames: 0 }, latency: at })
     at
@@ -153,7 +166,9 @@ priv fn schedule(mut p: Plan, strip: Strip, id: u64, start: u64, initial: u64,
 /// Signed offsets shift the *virtual* arrival time. A common bias keeps all
 /// path lengths positive. Only the final sinks impose a non-negative horizon.
 /// Bus-to-bus sends tap before sink alignment, including on monitor paths.
-pub fn compile(spec: Spec) -> Plan fails { Error } {
+pub fn compile(spec: Spec) -> Plan fails { Error } { compile_with_pan(spec, .Linear)? }
+
+pub fn compile_with_pan(spec: Spec, law: PanLaw) -> Plan fails { Error } {
     let count = spec.inputs.len()
     let buses = spec.buses.len()
     let size = count + buses
@@ -199,7 +214,7 @@ pub fn compile(spec: Spec) -> Plan fails { Error } {
         if i < count {
             let latency = if p.ports[i].bypass { 0u64 } else { FIR_DELAY }
             let origin = latency + (bias - spec.inputs[i].sync_offset_frames.to_i64()).to_u64()
-            let at = schedule(mut p, spec.inputs[i].strip, i, start, origin, arrival, mut slots)?
+            let at = schedule(mut p, law, spec.inputs[i].strip, i, start, origin, arrival, mut slots)?
             arrival[i] = at
         } else {
             let b = i - count
@@ -209,7 +224,7 @@ pub fn compile(spec: Spec) -> Plan fails { Error } {
                 let delay = reserve(mut p, join - arrival[from[j]])?
                 p.sends.push(Send { source: from[j], gain: spec.routes[j].gain, delay })
             }
-            let at = schedule(mut p, spec.buses[b].strip, i, start, join, arrival, mut slots)?
+            let at = schedule(mut p, law, spec.buses[b].strip, i, start, join, arrival, mut slots)?
             arrival[i] = at
             if !spec.buses[b].low_latency_monitor { horizon = std.num.max(horizon, at) }
         }
@@ -372,4 +387,24 @@ test "a monitor waits for an insert only when routed through that bus" {
             assert e.outputs[0].samples[j] == delayed && e.outputs[2].samples[j] == delayed
         }
     }
+}
+
+test "pan laws keep the near channel at unity and legacy graphs linear" {
+    let s = simple()
+    let x: [f32; 128] = [1.0; 128]
+    for (law, half) in [(PanLaw.Sine, 0.5411961f32), (.Square, 0.70710678f32), (.Linear, 0.5f32)] {
+        for pan in [-1.0f32, -0.5f32, 0.0f32, 0.5f32, 1.0f32] {
+            s.inputs[0].strip.pan = pan
+            let graph = Engine.new(Config.default())?
+            assert apply_plan(mut graph, compile_with_pan(s, law)?).is_ok()
+            graph.push_input(0, 0, 0.0, x)?
+            graph.process(0, 0)
+            let far = if pan == 0.0 { 1.0f32 } else if pan.abs() == 1.0 { 0.0f32 } else { half }
+            let b = graph.outputs[0]
+            assert (b.samples[0] - (if pan > 0.0 { far } else { 1.0f32 })).abs() < 1e-6
+            assert (b.samples[128] - (if pan < 0.0 { far } else { 1.0f32 })).abs() < 1e-6
+        }
+    }
+    s.inputs[0].strip.pan = 0.5
+    assert compile(s)?.order[0].left == 0.5
 }

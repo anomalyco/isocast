@@ -3,6 +3,7 @@ namespace isocastd_core
 priv const ACCOUNT_METHODS: str = "account_status, account_login_begin, account_login_cancel, account_logout, account_sync"
 
 priv struct ProviderSettings {
+    identity: Option<platform.Account> = .None,
     site: str, client: str, secret: secrets.Secret, mock: str, id: str, key: str,
 }
 priv struct Login {
@@ -270,6 +271,27 @@ priv fn save_grant(s: Server, cfg: ProviderSettings, reply: AccountReply, refres
     if raw.len() > 4096 || !persist_secret(s, cfg.key, value, false) { fail wrong_state("account: could not save grant") }
 }
 
+// Only the local status request gets the identity. Watchers receive a
+// refresh signal, never the authorization URL, grant, or provider reply.
+priv fn account_changed(mut s: Server, site: str, status: str) {
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "account", isocast.proto.object([
+        ("provider", isocast.proto.string(site)), ("status", isocast.proto.string(status))]))
+    for ev in out.events {
+        for peer in ev.clients {
+            if (s.clients.any { c => c.fd == peer && !c.remote && c.scope == 0 }) { queue(mut s, peer, ev.json) }
+        }
+    }
+}
+
+priv fn account_name(row: std.json.Value, cfg: ProviderSettings, connected: bool) -> std.json.Value {
+    if !connected { return row.clone() }
+    let .Some(who) = cfg.identity else { return row.clone() }
+    let name = if who.display_name.is_empty() { who.login.clone() } else { who.display_name.clone() }
+    isocast.proto.merge_patch(row, isocast.proto.object([("account", isocast.proto.string(name)),
+        ("name", isocast.proto.string(name)), ("login", isocast.proto.string(who.login))]))
+}
+
 priv fn account_status(s: Server, i: u64) -> std.json.Value
     needs { Host, secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
     let cfg = s.accounts.providers[i]
@@ -284,9 +306,10 @@ priv fn account_status(s: Server, i: u64) -> std.json.Value
     let pending = s.accounts.selected == i && (s.accounts.busy || s.accounts.login.is_some())
     let status = if s.accounts.selected == i && !s.accounts.status.is_empty() { s.accounts.status.clone() }
         else if !configured { "unconfigured" } else if connected { "connected" } else { "disconnected" }
-    isocast.proto.object([("provider", isocast.proto.string(cfg.site)), ("configured", isocast.proto.value(configured)),
+    let row = isocast.proto.object([("provider", isocast.proto.string(cfg.site)), ("configured", isocast.proto.value(configured)),
         ("connected", isocast.proto.value(connected)), ("expired", isocast.proto.value(expired)),
         ("pending", isocast.proto.value(pending)), ("status", isocast.proto.string(status))])
+    account_name(row, cfg, connected)
 }
 
 priv fn account_rpc(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Request)
@@ -313,13 +336,20 @@ priv fn account_rpc(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Requ
         if req.method == "account_logout" && !persist_secret(s, cfg.key, secrets.Secret.new([]), true) {
             fail wrong_state("account: could not delete grant")
         }
-        return account_status(s, i)?
+        if req.method == "account_logout" { s.accounts.providers[i].identity = .None }
+        let row = account_status(s, i)?
+        account_changed(mut s, site, isocast.proto.text(row, "status", ""))
+        return row
     }
     if s.accounts.busy || s.accounts.login.is_some() { fail wrong_state("account: finish or cancel the pending operation") }
     if !valid_mock(cfg.mock) { fail isocast.proto.invalid("account: invalid loopback test origin") }
     s.accounts.selected = i
     s.accounts.status = ""
-    if req.method == "account_login_begin" { return begin_login(mut s.accounts, mut io, cfg)? }
+    if req.method == "account_login_begin" {
+        let reply = begin_login(mut s.accounts, mut io, cfg)?
+        account_changed(mut s, site, "waiting")
+        return reply
+    }
     let token = read_grant(s, cfg)? ?? fail wrong_state("account_sync: sign in first")
     defer token.wipe()
     s.accounts.serial += 1
@@ -331,6 +361,7 @@ priv fn account_rpc(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Requ
     s.accounts.deadline = micros()+30000000
     s.accounts.busy = true
     s.accounts.status = "syncing"
+    account_changed(mut s, site, "syncing")
     .Null
 }
 
@@ -372,7 +403,7 @@ priv fn consume_account(mut s: Server, reply: AccountReply)
     defer cfg.secret.wipe()
     if s.accounts.client == 0 || s.accounts.stage == "refresh" {
         save_grant(s, cfg, reply, s.accounts.client != 0)?
-        if s.accounts.client == 0 { return }
+        if s.accounts.client == 0 { s.accounts.providers[s.accounts.selected].identity = .None; return }
         s.accounts.stage = "refreshed"
     }
     let token = read_grant(s, cfg)? ?? fail wrong_state("account_sync: sign in first")
@@ -382,7 +413,11 @@ priv fn consume_account(mut s: Server, reply: AccountReply)
 
 priv fn pump_accounts(mut s: Server, mut io: reactor.Loop, bus: AccountBus, timeout: i32)
     -> i32 needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
-    let replying = s.accounts.client != 0
+    let pending = s.accounts.login.is_some() || s.accounts.busy
+    if s.accounts.client == 0 && s.accounts.job.is_some() && s.accounts.status == "exchanging" {
+        let site = s.accounts.providers[s.accounts.selected].site.clone()
+        account_changed(mut s, site, "exchanging")
+    }
     let now = micros()
     if (s.accounts.login.is_some() || s.accounts.busy) && now >= s.accounts.deadline {
         finish_account(mut s, "account: request timed out")
@@ -409,9 +444,12 @@ priv fn pump_accounts(mut s: Server, mut io: reactor.Loop, bus: AccountBus, time
     if s.accounts.job.take() is .Some(job) && bus.jobs.try_send(job).is_err() {
         finish_account(mut s, "account: request queue full")
     }
-    // The outer loop flushes client outboxes after poll. Never sleep with
-    // the last reply queued when there are no other sources of wakeups.
-    if replying && s.accounts.client == 0 { return 0 }
+    if pending && !s.accounts.busy && s.accounts.login.is_none() {
+        let site = s.accounts.providers[s.accounts.selected].site.clone()
+        let status = s.accounts.status.clone()
+        account_changed(mut s, site, status)
+        return 0
+    }
     if !s.accounts.busy && s.accounts.login.is_none() { return timeout }
     let limit = if s.accounts.busy { 50i32 } else { 250i32 }
     if timeout < 0 { limit } else { std.num.min(timeout, limit) }

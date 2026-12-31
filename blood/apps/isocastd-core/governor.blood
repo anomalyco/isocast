@@ -5,23 +5,92 @@ namespace isocastd_core
 @derive(Copy)
 priv struct Rates { vertical: u32 = 100, iso: u32 = 100 }
 
+// Keep pressure separate from policy: changing a pin while overloaded
+// must restore just that target, without waiting for a new pressure step.
+priv struct Pins {
+    preview: bool, all_iso: bool, all_canvas: bool,
+    sources: Vec<str> = [], canvases: Vec<str> = [],
+}
+
+priv fn governor_pins(setup: isocast.proto.Setup) -> Pins {
+    let policy = isocast.proto.get(setup.raw, "governor")
+    let fields = isocast.proto.strings(isocast.proto.get(policy, "pins"))
+    let pins = Pins { preview: fields.contains("preview.fps"), all_canvas: fields.contains("vertical.fps"),
+        all_iso: !isocast.proto.flag(policy, "allow_iso_thinning", false) || fields.contains("recording.iso.fps") }
+    for src in setup.sources {
+        if fields.contains("recording.iso.sources.${src.id}.fps") { pins.sources.push(src.id.clone()) }
+    }
+    for c in setup.canvases {
+        if fields.contains("canvases.${c.id}.fps") { pins.canvases.push(c.id.clone()) }
+    }
+    pins
+}
+
 priv fn rates(g: mediagraph.Governor, raw: std.json.Value) -> Rates {
-    let policy = isocast.proto.get(raw, "governor")
-    let value = Rates {}
-    if !isocast.proto.flag(policy, "enabled", false) { return value }
+    if !isocast.proto.flag(isocast.proto.get(raw, "governor"), "enabled", false) { return Rates {} }
     let level = g.level(.EngineH26x)
-    let pinned = isocast.proto.strings(isocast.proto.get(policy, "pins"))
-    if level >= 1 && !pinned.contains("vertical.fps") { value.vertical = 50 }
-    if level >= 2 && isocast.proto.flag(policy, "allow_iso_thinning", false) && !pinned.contains("iso.fps") { value.iso = 50 }
-    value
+    Rates { vertical: if level >= 1 { 50 } else { 100 }, iso: if level >= 2 { 50 } else { 100 } }
+}
+
+priv fn admission(r: Rates, pins: Pins, source: str, canvas: str) -> u32 {
+    if !canvas.is_empty() {
+        if canvas == "main" || pins.all_canvas || pins.canvases.contains(canvas) { return 100 }
+        return r.vertical
+    }
+    if source.is_empty() || pins.all_iso || pins.sources.contains(source) { return 100 }
+    r.iso
+}
+
+// Use one staggered cadence. Intersecting an even-frame governor with
+// an odd ISO's deadline slots can starve that ISO until the watchdog fires.
+priv fn admit_frame(frame: u64, output: u64, percent: u32, deadline_stride: u64) -> bool {
+    let stride = std.num.max(deadline_stride, if percent < 100 { 2u64 } else { 1u64 })
+    (frame+output)%stride == 0
+}
+
+priv fn preview_limit(r: Rates, pinned: bool) -> u32 {
+    if pinned || r.vertical == 100 { return std.u32.MAX }
+    if r.iso < 100 { 5 } else { 15 }
+}
+
+priv fn governor_status(setup: isocast.proto.Setup, d: Demand, pressure: Rates) -> std.json.Value {
+    let enabled = isocast.proto.flag(isocast.proto.get(setup.raw, "governor"), "enabled", false)
+    let r = if enabled { pressure } else { Rates {} }
+    let pins = governor_pins(setup)
+    let reason = if r.vertical < 100 || r.iso < 100 { "encoder pressure" } else { "" }
+    let cap = preview_limit(r, false)
+    let limited = pins.preview && ((d.monitors.any { m => m.viewers > 0 && m.fps > cap }) ||
+        (d.feeds.any { f => f.owner != 0 && f.fps > cap }))
+    let vertical = 100u32
+    let iso = 100u32
+    let targets = isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources"))
+    for src in setup.sources {
+        if isocast.control.audio_only(src.kind) || !(src.iso || (isocast.proto.flag(setup.recording.iso, "enabled", false) && targets.contains(src.id))) { continue }
+        let pct = admission(r, pins, src.id, "")
+        if d.record && pct > r.iso { limited = true }
+        iso = std.num.min(iso, pct)
+    }
+    for c in setup.canvases {
+        if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { continue }
+        let pct = admission(r, pins, "", c.id)
+        if d.record && pct > r.vertical { limited = true }
+        vertical = std.num.min(vertical, pct)
+    }
+    let gov = isocast.proto.object([("enabled", isocast.proto.value(enabled)), ("limited_by_pins", isocast.proto.value(limited)),
+        ("remote_viewers", isocast.proto.value(d.remote)), ("reason", isocast.proto.string(reason)),
+        ("iso_percent", isocast.proto.value(iso)), ("vertical_percent", isocast.proto.value(vertical))])
+    if cap != std.u32.MAX && !pins.preview { return assigned(gov, "preview_fps", isocast.proto.value(cap)) }
+    gov
+}
+
+priv fn camera_off(id: str, enabled: bool) -> std.json.Value {
+    let reason = if enabled { "off while not shown" } else { "turned off" }
+    isocast.proto.object([("source", isocast.proto.string(id)), ("state", isocast.proto.string("off")),
+        ("error", isocast.proto.string(reason))])
 }
 
 priv fn limits_status(s: Server, value: std.json.Value) -> std.json.Value {
-    let enabled = isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "governor"), "enabled", false)
-    let reason = if s.rates.vertical < 100 || s.rates.iso < 100 { "encoder pressure" } else { "" }
-    let gov = isocast.proto.object([("enabled", isocast.proto.value(enabled)),
-        ("remote_viewers", isocast.proto.value(s.demand.remote)), ("reason", isocast.proto.string(reason)),
-        ("iso_percent", isocast.proto.value(s.rates.iso)), ("vertical_percent", isocast.proto.value(s.rates.vertical))])
+    let gov = governor_status(s.ctl.setup, s.demand, s.rates)
     let result = isocast.proto.merge_patch(value, isocast.proto.object([("governor", gov), ("zoomed", isocast.proto.value(zoomed(s)))]))
     if !isocast.proto.get(result, "engine").is_object() { return result }
     // A source with its own status (for example, a chat awaiting its
@@ -31,7 +100,12 @@ priv fn limits_status(s: Server, value: std.json.Value) -> std.json.Value {
     let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
     for i in 0..s.ctl.setup.sources.len() {
         let src = s.ctl.setup.sources[i]
-        if !isocast.proto.flag(raw[i], "enabled", true) { continue }
+        let enabled = isocast.proto.flag(raw[i], "enabled", true)
+        if src.kind == "camera" && (!enabled || (s.inputs.any { row => row.0 == src.id && row.1 == HIDDEN_CAMERA })) {
+            sources.push(camera_off(src.id, enabled))
+            continue
+        }
+        if !enabled { continue }
         if (s.inputs.find_index { r => r.0 == src.id }) is .Some(j) {
             let code = s.inputs[j].1
             let state = if code == 1 || code == 9 { "running" } else if code == 6 { "starting" } else { "failed" }
@@ -50,4 +124,48 @@ priv fn limits_status(s: Server, value: std.json.Value) -> std.json.Value {
         sources.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("state", isocast.proto.string(state))]))
     }
     isocast.proto.merge_patch(result, isocast.proto.object([("engine", isocast.proto.object([("sources", isocast.proto.array(sources))]))]))
+}
+
+test "pressure leaves main and pinned targets alone and reports binding pins" {
+    let s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"recording":{"enabled":true}},"sources":[{"id":"left","kind":"camera"},{"id":"right","kind":"camera"}],"recording":{"iso":{"enabled":true,"sources":["left","right"]}},"governor":{"enabled":true,"allow_iso_thinning":true,"pins":["recording.iso.sources.left.fps","canvases.vertical.fps"]}}"#)?
+    let p = governor_pins(s)
+    let r = Rates { vertical: 50, iso: 50 }
+    let d = Demand { record: true }
+    assert admission(r, p, "left", "") == 100 && admission(r, p, "right", "") == 50
+    assert admission(r, p, "", "vertical") == 100 && admission(r, p, "", "other") == 50
+    assert admission(r, p, "", "main") == 100
+    let v = governor_status(s, d, r)
+    assert isocast.proto.flag(v, "limited_by_pins", false)
+    assert isocast.proto.number(v, "iso_percent", 0) == 50 && isocast.proto.number(v, "vertical_percent", 0) == 100
+    assert isocast.proto.number(v, "preview_fps", 0) == 5
+    assert !isocast.proto.flag(governor_status(s, d, Rates {}), "limited_by_pins", true)
+    s.raw = assigned(s.raw, "governor", isocast.proto.parse_json(r#"{"enabled":true,"allow_iso_thinning":true,"pins":["recording.iso.fps","vertical.fps"]}"#)?)
+    let all = governor_pins(s)
+    assert admission(r, all, "right", "") == 100 && admission(r, all, "", "other") == 100
+    assert isocast.proto.number(governor_status(s, d, r), "iso_percent", 0) == 100
+    s.raw = assigned(s.raw, "governor", isocast.proto.parse_json(r#"{"enabled":true,"allow_iso_thinning":true,"pins":["preview.fps","iso.fps"]}"#)?)
+    assert admission(r, governor_pins(s), "left", "") == 50
+    assert !isocast.proto.flag(governor_status(s, d, r), "limited_by_pins", true)
+    d.monitors[0] = Monitor { viewers: 1, fps: 30 }
+    let preview = governor_status(s, d, r)
+    assert isocast.proto.flag(preview, "limited_by_pins", false) && isocast.proto.get(preview, "preview_fps").is_null()
+    assert preview_limit(Rates { vertical: 50 }, false) == 15
+    s.raw = .Null
+    assert !isocast.proto.flag(governor_status(s, d, r), "enabled", true)
+    assert admission(r, governor_pins(s), "right", "") == 100
+}
+
+test "deadline slots still reach every staggered ISO at half rate" {
+    for output in 0u64..7 {
+        for stride in [1u64, 4u64, 8u64, 16u64] {
+            let full = 0u64
+            let half = 0u64
+            for frame in 0u64..32 {
+                if admit_frame(frame, output, 100, stride) { full += 1 }
+                if admit_frame(frame, output, 50, stride) { half += 1 }
+            }
+            assert full == 32/stride
+            assert half == 32/std.num.max(stride, 2u64)
+        }
+    }
 }
