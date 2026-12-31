@@ -4,6 +4,11 @@ namespace isocast_mcp
 
 priv const MAX_RUN_STDOUT: u64 = 16 * 1024 * 1024
 priv const NS_PER_MS: u64 = 1_000_000
+priv const FULL_CLI_HINT: str = "set ISOCAST_CLI to a distinct full isocast executable"
+
+priv fn delegated() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_bytes("ISOCAST_CTL_DELEGATED").is_some() || std.sys.Env.var_bytes("ISOCAST_MCP_DELEGATED").is_some()
+}
 
 /// Locate the `isocast` CLI under `flavor`: `$ISOCAST_CLI`, sibling `isocast`
 /// (`isocast.exe` on Windows) next to `self_path`, then `$PATH` via
@@ -47,6 +52,10 @@ priv fn find_isocast_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.s
 priv fn exec_delegate(engine: str, mcp_args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
+    if delegated() {
+        std.sys.Stdio.eprintln("isocast-mcp: refusing recursive delegation; $FULL_CLI_HINT")
+        return 127
+    }
     let .Some(cli) = find_isocast_cli() else {
         std.sys.Stdio.eprintln("isocast-mcp: cannot find `isocast` CLI to delegate to (set ISOCAST_CLI or place `isocast` beside isocast-mcp)")
         return 127
@@ -71,7 +80,10 @@ priv fn exec_delegate(engine: str, mcp_args: Vec<str>) -> u8
         ba.push_str(a)
         argv.push(move ba)
     }
-    let cmd = std.sys.RawCommand { argv: move argv, cwd: "", env: .None }
+    let env = std.sys.Env.snapshot().set("ISOCAST_MCP_DELEGATED", "1") catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("isocast-mcp: cannot mark delegation"); return 127 },
+    }
+    let cmd = std.sys.RawCommand { argv: move argv, cwd: "", env: .Some(move env) }
     let opts = std.sys.SpawnOptions {
         stdin: .Inherit,
         stdout: .Inherit,
@@ -153,6 +165,9 @@ priv fn run_js_subprocess(
     let budget_ms: u64 = ((timeout_secs + 5.0) * 1000.0).to_u64()
     let budget_ns: u64 = budget_ms * NS_PER_MS
     let cmd = std.sys.command(cli)
+    let vars: Vec<str> = ["ISOCAST_MCP_DELEGATED=1"]
+    for (key, value) in std.sys.Env.vars() { vars.push("$key=$value") }
+    cmd.env = .Some(move vars)
     // Only a local compact session reaches this path. Pin the child even
     // when --engine local overrode a remote ISOCAST_ENGINE in the parent.
     std.sys.arg(mut cmd, "--engine")
@@ -196,7 +211,7 @@ priv fn run_js_io(
 ) -> Option<str> needs { std.sys.Clock } {
     let wr = try child.write_all(wire)
     if wr is .Err(e) {
-        return .Some("failed to send `run` request to `isocast mcp`: ${e.kind.message()}")
+        return .Some("failed to send `run` request to `isocast mcp`: ${e.kind.message()}; $FULL_CLI_HINT")
     }
     let start = std.sys.Clock.now()
     let buf = std.bytes.Bytes.with_capacity(4096)
@@ -236,7 +251,7 @@ priv fn run_js_io(
                     scanned = 0
                 }
                 if n == 0 {
-                    return .Some("`isocast mcp` exited before replying to `run`")
+                    return .Some("`isocast mcp` exited before replying to `run`; $FULL_CLI_HINT")
                 }
             },
         }
