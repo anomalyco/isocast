@@ -1,0 +1,151 @@
+namespace isocastd_core
+
+// Transport names and filesystem names differ on Windows. Resolve the latter
+// once, before taking the process lock. Only the socket may live in XDG_RUNTIME_DIR.
+pub struct Paths {
+    pub socket: str = "", pub lock: str = "", pub state: str = "", pub home: str = "",
+    pub backup: str = "", pub source: str = "", pub root: str = "", pub dir: str = "", pub setup: str = "",
+    pub plugins: str = "", pub log: str = "", pub cache: str = "",
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat(path) ?? return false).kind is .Dir
+}
+
+priv fn linux_dirs(home: str, legacy: bool, data: str, runtime: str, exists: bool) -> (str, str) {
+    let state = if legacy { "$home/.isocast" } else if data.starts_with("/") { "$data/isocast" } else { "$home/.local/share/isocast" }
+    let dir = if exists && runtime.starts_with("/") { "$runtime/isocast" } else { state.clone() }
+    (state, "$dir/isocastd.sock")
+}
+
+priv fn sibling(path: str, suffix: str) -> str fails { Fault } {
+    std.path.with_extension_in(std.path.host_flavor(), path, suffix) ?? fail fault("expected a file name in $path")
+}
+
+pub fn direct_pipe(path: str) -> bool { std.text.ascii_lower_str(path).starts_with("\\\\.\\pipe\\") }
+
+priv fn local_disk(path: str) -> bool {
+    let name = path.replace("/", "\\")
+    if !name.starts_with("\\\\") { return true }
+    let disk = name.strip_prefix("\\\\?\\") ?? return false
+    disk.len() >= 3 && std.text.is_ascii_alpha(disk.byte(0)) && disk.byte(1) == ':' && disk.byte(2) == '\\'
+}
+
+pub fn paths(os: str, profile: str, local: str) -> Paths needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let win = os == "windows"
+    let home = if win && !profile.is_empty() { profile.clone() } else { std.sys.Env.var_non_empty("HOME") ?? "." }
+    let state = "$home/Library/Application Support/Isocast"
+    let socket = "$state/isocastd.sock"
+    if os == "linux" {
+        let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        let (support, endpoint) = linux_dirs(home, is_dir("$home/.isocast"), data, runtime, runtime.starts_with("/") && is_dir(runtime))
+        state = support
+        socket = endpoint
+    } else if win {
+        state = if local.is_empty() { "$home\\AppData\\Local\\Isocast" } else { "$local\\Isocast" }
+        socket = "$state\\isocastd.sock"
+    }
+    let override = std.sys.Env.var_non_empty("ISOCAST_SOCKET")
+    let isolated = override.is_some()
+    socket = override ?? socket.clone()
+    // A caller supplying a pipe directly has no disk file name. Map its
+    // case-insensitive name into a private namespace for the lock and sidecars.
+    let logical = if win && direct_pipe(socket) {
+        "$state\\pipe-${std.enc.hex_32(std.crypto.sha256(std.text.ascii_lower_str(socket)))}.sock"
+    } else { socket.clone() }
+    if win && !local_disk(logical) { fail fault("ISOCAST_SOCKET: expected a local disk path or named pipe") }
+    let lock = sibling(logical, "lock")?
+    let parent = std.path.parent_in(std.path.host_flavor(), lock) ?? "."
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail fault("ISOCAST_SOCKET: cannot create $parent") }
+    let setup = if isolated { sibling(logical, "setup.toml")? } else if win { "$state\\setup.toml" } else { "$state/setup.toml" }
+    let plugins = std.sys.Env.var_non_empty("ISOCAST_PLUGINS") ?? if isolated { sibling(logical, "plugins")? } else { "$state/plugins" }
+    // Diagnostics deliberately prefer the socket, even when a harness sets both.
+    let log = if isolated { sibling(logical, "logs")? } else {
+        std.sys.Env.var_non_empty("ISOCAST_LOG_DIR") ?? if os == "macos" { "$home/Library/Logs/Isocast" } else { "$state/logs" }
+    }
+    let cache = std.sys.Env.var_non_empty("ISOCAST_CACHE_DIR") ?? if isolated { sibling(logical, "cache")? } else { state.clone() }
+    Paths { socket, lock, state, home, source: setup, plugins, log, cache }
+}
+
+// GetFinalPathNameByHandleW and LCMapStringEx run in the Windows root.
+// This part is byte-for-byte portable: SID bytes and uppercase UTF-16LE,
+// each prefixed with its byte length as a little-endian u64.
+pub fn pipe_name(sid: [u8], folded: [u8]) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes("isocast.local-pipe")
+    bytes.push(0)
+    bytes.push_bytes("v2")
+    bytes.push(0)
+    bytes.push_u64_le(sid.len())
+    bytes.push_bytes(sid)
+    bytes.push_u64_le(folded.len())
+    bytes.push_bytes(folded)
+    "\\\\.\\pipe\\isocast-${std.enc.hex_32(std.crypto.sha256(bytes))}"
+}
+
+priv const PRODUCT: str = "0.0.18"
+
+// The release build number is independent of the product version. The
+// launcher compares exactly these three fields, including provenance.
+priv fn identity(stamp: str) -> std.json.Value {
+    let fields = stamp.split(":")
+    let commit = if fields.len() == 3 && !fields[0].is_empty() { fields[0].clone() } else { "unknown" }
+    let release = fields.len() == 3 && fields[2] == "release"
+    isocast.proto.object([("version", isocast.proto.string(PRODUCT)), ("commit", isocast.proto.string(commit)),
+        ("provenance", isocast.proto.string(if release { "release" } else { "dev" }))])
+}
+
+priv fn daemon_info(cfg: Settings) -> std.json.Value needs { Host } {
+    let fields = cfg.stamp.split(":")
+    let number = if fields.len() == 3 && !fields[1].is_empty() { fields[1].clone() } else { "unknown" }
+    isocast.proto.merge_patch(identity(cfg.stamp), isocast.proto.object([("pid", isocast.proto.value(Host.pid())),
+        ("build", isocast.proto.string(number)), ("executable", isocast.proto.string(cfg.executable))]))
+}
+
+// Decide which tree to use only while holding the instance lock. In particular,
+// a previous process could finish publishing its upgrade during our startup.
+priv fn select_book(mut paths: Paths, wall: u64) needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let toml_path = paths.source
+    let json_path = sibling(toml_path, "json")?
+    let source = std.sys.Env.var_non_empty("ISOCAST_SETUP") ??
+        if !exists(toml_path)? && exists(json_path)? { json_path } else { toml_path.clone() }
+    let root = sibling(source, "")?
+    if root == source { root.push(".d") }
+    let toml_input = std.text.ascii_lower_str(source).ends_with(".toml")
+    let migrated = exists("$root/blood/library.json")?
+    let upgrade = !migrated && !exists("$root/library.json")? &&
+        (exists("$root/current.toml")? || (toml_input && exists(source)?))
+    let dir = if migrated || upgrade { "$root/blood" } else { root.clone() }
+    if upgrade { paths.backup = "$root/backups/pre-blood-$wall" }
+    paths.setup = if migrated || upgrade || toml_input { "$dir/live.json" } else { source.clone() }
+    paths.root = root
+    paths.source = source
+    paths.dir = dir
+}
+
+pub fn locked(result: i32, mut paths: Paths, wall: u64) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if result == 0 {
+        select_book(mut paths, wall) catch { err => { std.sys.Stdio.eprintln("isocastd: ${redact.scrub(err.message)}"); return false } }
+        return true
+    }
+    if result == 1 { std.sys.Stdio.eprintln("isocastd: another isocastd is already running (${paths.lock})") }
+    else { std.sys.Stdio.eprintln("isocastd: cannot open, lock or write PID to ${paths.lock}") }
+    false
+}
+
+test "Linux runtime selection never changes the durable support root" {
+    let (legacy, runtime) = linux_dirs("/me", true, "/data", "/run", true)
+    assert legacy == "/me/.isocast" && runtime == "/run/isocast/isocastd.sock"
+    let (data, fallback) = linux_dirs("/me", false, "/data", "/stale", false)
+    assert data == "/data/isocast" && fallback == "/data/isocast/isocastd.sock"
+    let (default_dir, relative) = linux_dirs("/me", false, "relative", "run", true)
+    assert default_dir == "/me/.local/share/isocast" && relative == "$default_dir/isocastd.sock"
+}
+
+test "Windows pipe v2 matches the binary SID and invariant uppercase UTF-16LE vector" {
+    let sid = std.enc.hex_decode_vec("01020000000000052000000020020000") ?? { assert false; return }
+    let folded = std.enc.hex_decode_vec("5c005c003f005c0043003a005c00550053004500520053005c004100440041005c0041005000500044004100540041005c004c004f00430041004c005c00490053004f0043004100530054005c00490053004f00430041005300540044002e0053004f0043004b00") ?? { assert false; return }
+    assert pipe_name(sid, folded) == "\\\\.\\pipe\\isocast-f9ce13f89a5fc20e164caa9885dafb8e540d143e407fa287c21bab13f4c056ab"
+    assert direct_pipe("\\\\.\\pipe\\test") && !local_disk("\\\\host\\share\\test") && local_disk("\\\\?\\C:\\test")
+}

@@ -81,6 +81,16 @@ try {
     $null = $header.Append("static const Shader shaders[] = {`n" + ($rows -join ",`n") + "`n};`n")
     [IO.File]::WriteAllText("$app\native\shaders.h", $header.ToString(), [Text.Encoding]::ASCII)
 
+    $commit = if ($env:ISOCAST_BUILD_COMMIT) { $env:ISOCAST_BUILD_COMMIT } else { 'unknown' }
+    $number = if ($env:ISOCAST_BUILD_VERSION) { $env:ISOCAST_BUILD_VERSION } else { "$env:ISOCAST_WINDOWS_BUILD_VERSION" }
+    # Qualification builds use a four-part file version, e.g. 0.0.18.1.
+    if ($commit -cnotmatch '\A[A-Za-z0-9._+-]{1,128}\z' -or $number.Length -gt 32 -or
+        $number -cnotmatch '\A(?:[0-9]+(?:\.[0-9]+){0,3})?\z') {
+        throw 'Invalid ISOCAST_BUILD_COMMIT or build number'
+    }
+    $origin = if ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION) { 'release' } else { 'dev' }
+    [IO.File]::WriteAllText("$app\native\build.inc", "`"${commit}:${number}:$origin`"`n", [Text.Encoding]::ASCII)
+
     Push-Location -LiteralPath $work
     try {
         $exe = Join-Path $OutDir 'isocastd-blood.exe'

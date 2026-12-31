@@ -1,0 +1,306 @@
+namespace isocastd_core
+
+// 0.0.18 owns current.toml, collections, profiles and history. Take a
+// byte-for-byte snapshot first, then read only that snapshot. The new writer
+// lives under blood/ (including imports and deletions); library.json is the
+// last atomic publication. An interrupted conversion can safely start over.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.exists(path) ?? fail fault("upgrade: cannot inspect $path")
+}
+
+priv fn directory(path: str, create: bool) needs { std.sys.Fs } fails { Fault } {
+    if create && !exists(path)? {
+        if std.path.host_flavor() is .Windows { std.sys.Fs.make_dir_all(path) ?? fail fault("upgrade: cannot create $path") }
+        else { std.sys.Fs.create_dir_mode(path, 0o700) ?? fail fault("upgrade: cannot create $path") }
+    }
+    let info = std.sys.Fs.lstat(path) ?? fail fault("upgrade: cannot inspect $path")
+    if !(info.kind is .Dir) || (!(std.path.host_flavor() is .Windows) && (info.mode & 0o022) != 0) {
+        fail fault("upgrade: expected a directory protected against other writers: $path")
+    }
+}
+
+priv fn snapshot_file(src: str, dest: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let info = std.sys.Fs.lstat(src) ?? fail fault("upgrade: cannot inspect $src")
+    if !(info.kind is .File) { fail fault("upgrade: expected a regular file: $src") }
+    let bytes = std.sys.Fs.read(src) ?? fail fault("upgrade: cannot read $src")
+    mediaio.Storage.write_atomic(dest, bytes, 0o600) ?? fail fault("upgrade: cannot back up $src")
+    let saved = std.sys.Fs.read(dest) ?? fail fault("upgrade: cannot verify $dest")
+    if !std.bytes.eq(bytes, saved) { fail fault("upgrade: incomplete backup of $src") }
+}
+
+priv fn snapshot_library(paths: Paths) -> str needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let root = paths.root
+    let backup = paths.backup
+    directory(root, true)?
+    directory("$root/backups", true)?
+    if !(std.path.host_flavor() is .Windows) {
+        std.sys.Fs.create_dir_mode(backup, 0o700) ?? fail fault("upgrade: cannot reserve $backup")
+    }
+    directory(backup, false)?
+    let name = std.path.file_name_in(std.path.host_flavor(), paths.source) ?? fail fault("ISOCAST_SETUP: expected a file")
+    let seed = if name == "current.toml" { "$backup/legacy.toml" } else { "$backup/$name" }
+    if exists(paths.source)? { snapshot_file(paths.source, seed)? }
+    if exists("$root/current.toml")? { snapshot_file("$root/current.toml", "$backup/current.toml")? }
+    for sub in ["collections", "profiles", "history", "history/objects"] {
+        let from = "$root/$sub"
+        if !exists(from)? { continue }
+        directory(from, false)?
+        directory("$backup/$sub", true)?
+        let children = mediaio.Storage.list_dir(from) ?? fail fault("upgrade: cannot enumerate $from")
+        for file in children {
+            let keep = match sub {
+                "history" => file.name == "versions.jsonl",
+                "history/objects" => file.name.len() == 64,
+                _ => file.name.ends_with(".toml") || file.name.ends_with(".view.json"),
+            }
+            if keep { snapshot_file("$from/${file.name}", "$backup/$sub/${file.name}")? }
+        }
+    }
+    seed
+}
+
+priv fn document_v1(path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let data = std.sys.Fs.read_text(path) ?? fail fault("upgrade: cannot read $path")
+    let doc = if (try std.json.Value.parse(data)) is .Ok(v) { v } else {
+        let parsed = toml.parse(data) ?? fail fault("upgrade: invalid TOML in $path")
+        std.json.Value.parse(toml.encode_json(parsed, false)) ?? fail fault("upgrade: invalid document in $path")
+    }
+    if isocast.proto.number(doc, "version", 0) != 1 { fail fault("upgrade: expected version 1 in $path") }
+    doc
+}
+
+// The collection owns source routing and canvas layout. The profile owns
+// frame rates, encoders, recording paths, mixing settings and shortcuts.
+priv fn part(doc: std.json.Value, profile: bool) -> std.json.Value {
+    let result = library_part(doc, profile)
+    let rec = isocast.proto.get(doc, "recording")
+    let routing = std.json.object()
+    for group in ["program", "iso"] {
+        let settings = isocast.proto.get(rec, group)
+        if !settings.is_object() { continue }
+        let selected = std.json.object()
+        for key in ["audio", "sources", "source_audio"] {
+            let field = isocast.proto.get(settings, key)
+            if field.is_null() { continue }
+            selected.push(key, field)
+            settings = assigned(settings, key, .Null)
+        }
+        routing.push(group, selected.finish())
+        rec = assigned(rec, group, settings)
+    }
+    result = assigned(result, "recording", if profile { rec } else { routing.finish() })
+    for key in ["vertical", "canvases"] {
+        let rows: Vec<std.json.Value> = []
+        let values: Vec<std.json.Value> = if key == "vertical" { [isocast.proto.get(doc, key)] } else { isocast.proto.items(isocast.proto.get(doc, key)) }
+        for row in values {
+            if !row.is_object() { continue }
+            let output = std.json.object()
+            let layout = row.clone()
+            for field in ["id", "fps", "recording", "stream"] {
+                let value = isocast.proto.get(row, field)
+                if !value.is_null() { output.push(field, value) }
+                if field != "id" { layout = assigned(layout, field, .Null) }
+            }
+            rows.push(if profile { output.finish() } else { layout })
+        }
+        if !rows.is_empty() { result = assigned(result, key, if key == "vertical" { rows[0].clone() } else { isocast.proto.array(rows) }) }
+    }
+    result
+}
+
+priv fn join_parts(col: std.json.Value, profile: std.json.Value) -> std.json.Value {
+    let settings = assigned(profile, "name", .Null)
+    let layouts = isocast.proto.items(isocast.proto.get(col, "canvases"))
+    let outputs = isocast.proto.items(isocast.proto.get(settings, "canvases"))
+    for layout in mut layouts {
+        for output in outputs {
+            let id = isocast.proto.text(output, "id", "")
+            if !id.is_empty() && id == isocast.proto.text(layout, "id", "") {
+                let joined = isocast.proto.merge_patch(layout, output)
+                layout = joined
+                break
+            }
+        }
+    }
+    settings = assigned(settings, "canvases", .Null)
+    if !isocast.proto.get(col, "vertical").is_object() { settings = assigned(settings, "vertical", .Null) }
+    let doc = isocast.proto.merge_patch(col, settings)
+    if !layouts.is_empty() { doc = assigned(doc, "canvases", isocast.proto.array(layouts)) }
+    doc
+}
+
+priv fn switch_profile(doc: std.json.Value, profile: std.json.Value) -> std.json.Value {
+    if isocast.proto.get(isocast.proto.get(profile, "canvas"), "fps").is_null() {
+        // Existing Blood profiles only contain recording and stream overrides.
+        return isocast.proto.merge_patch(doc, assigned(profile, "name", .Null))
+    }
+    join_parts(part(doc, false), profile)
+}
+
+priv fn recording_folder(doc: std.json.Value, cfg: Settings) -> std.json.Value {
+    let rec = isocast.proto.get(doc, "recording")
+    let folder = isocast.proto.text(rec, "folder", "")
+    if folder.is_empty() {
+        folder = if cfg.os == "macos" { "${cfg.home}/Movies/Isocast" } else { "${cfg.home}/Videos/Isocast" }
+    } else if folder.starts_with("~/") || folder.starts_with("~\\") {
+        folder = "${cfg.home}/${folder[2..]}"
+    } else { return doc.clone() }
+    isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("folder", isocast.proto.string(folder))]))]))
+}
+
+priv fn read_entries(backup: str, seed: str, cfg: Settings) -> Vec<isocast.library.LibraryEntry>
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let entries: Vec<isocast.library.LibraryEntry> = []
+    if !exists("$backup/current.toml")? {
+        let doc = recording_folder(document_v1(seed)?, cfg)
+        let name = isocast.proto.text(doc, "name", "Default")
+        entries.push(isocast.library.LibraryEntry { id: "default", kind: .Collection, current: true, name, document: part(doc, false) })
+        entries.push(isocast.library.LibraryEntry { id: "default", kind: .Profile, current: true, name: "Default", document: part(doc, true) })
+        return entries
+    }
+    let active = document_v1("$backup/current.toml")?
+    for kind in [isocast.library.Kind.Collection, isocast.library.Kind.Profile] {
+        let key = if kind == .Collection { "collection" } else { "profile" }
+        let wanted = isocast.proto.text(active, key, "")
+        let dir = "$backup/${key}s"
+        let files = mediaio.Storage.list_dir(dir) ?? fail fault("upgrade: cannot enumerate $dir")
+        for file in files {
+            let id = file.name.strip_suffix(".toml") ?? continue
+            let _ = isocast.library.safe_filename(id) ?? fail fault("upgrade: invalid $key id $id")
+            let doc = document_v1("$dir/${file.name}")?
+            let name = isocast.proto.text(doc, "name", "")
+            if kind == .Profile { doc = recording_folder(doc, cfg) }
+            else if exists("$dir/$id.view.json")? {
+                let text = std.sys.Fs.read_text("$dir/$id.view.json") ?? fail fault("upgrade: unreadable view for $id")
+                let view = std.json.Value.parse(text) ?? fail fault("upgrade: invalid view for $id")
+                for (field, target) in [("scene", "active_scene"), ("preview", "preview_scene")] {
+                    let selected = isocast.proto.text(view, field, "")
+                    if !selected.is_empty() && (isocast.proto.items(isocast.proto.get(doc, "scenes")).any { scene => isocast.proto.text(scene, "id", "") == selected }) {
+                        doc = assigned(doc, target, isocast.proto.string(selected))
+                    }
+                }
+            }
+            entries.push(isocast.library.LibraryEntry { kind, id: id.clone(), name, current: id == wanted, document: doc })
+        }
+        if !(entries.any { e => e.kind == kind && e.current }) { fail fault("upgrade: missing current $key '$wanted'") }
+    }
+    entries
+}
+
+// Convert complete journal rows only. Preserve public version IDs, attribution,
+// checkpoint pins and undo links. A gap or profile change breaks the undo chain.
+priv fn convert_history(paths: Paths) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let old = "${paths.backup}/history"
+    let dir = "${paths.dir}/history"
+    let text = ""
+    if exists("$old/versions.jsonl")? {
+        let bytes = std.sys.Fs.read("$old/versions.jsonl") ?? fail fault("upgrade: cannot read history")
+        let offset = 0u64
+        let log = isocast.history.Journal.new()
+        let profiles: Vec<str> = []
+        while offset < bytes.len() {
+            let end = std.bytes.find_byte(bytes, offset, bytes.len(), '\n')
+            if end == bytes.len() { break }
+            let line = std.text.from_utf8_slice(bytes[offset..end]) ?? fail fault("upgrade: invalid history at byte $offset")
+            let row = std.json.Value.parse(line) ?? fail fault("upgrade: invalid history at byte $offset")
+            let hash = isocast.proto.text(row, "object", "")
+            if hash.len() != 64 || (try std.enc.hex_decode_vec(hash)).is_err() { fail fault("upgrade: invalid history object at byte $offset") }
+            let payload = std.sys.Fs.read_text("$old/objects/$hash") ?? fail fault("upgrade: missing history object $hash")
+            if std.enc.hex_32(std.crypto.sha256(payload)) != hash { fail fault("upgrade: damaged history object $hash") }
+            let value = std.json.Value.parse(payload) ?? fail fault("upgrade: invalid history object $hash")
+            if !value.is_object() { fail fault("upgrade: expected setup object $hash") }
+            let profile = isocast.proto.text(row, "profile", "")
+            if isocast.proto.get(row, "record_sha256").is_str() {
+                if !log.recover_index(line, payload) { fail fault("upgrade: damaged history index at byte $offset") }
+                atomic("$dir/objects/$hash", payload)?
+                text.push("$line\n")
+            } else {
+                let id = isocast.proto.text(row, "id", "")
+                let collection = isocast.proto.text(row, "collection", "")
+                let at = std.time.parse_rfc3339(isocast.proto.text(row, "at", "")) ?? fail fault("upgrade: invalid history timestamp at byte $offset")
+                let revision = isocast.proto.get(row, "revision").as_u64() ?? fail fault("upgrade: missing revision at byte $offset")
+                if id.is_empty() || collection.is_empty() || (try log.entry(id)).is_ok() { fail fault("upgrade: invalid history identity at byte $offset") }
+                let name = isocast.proto.get(row, "name").as_str()
+                let restored = isocast.proto.get(row, "restored_from").as_str()
+                let origin = if name.is_some() { isocast.history.Origin.Checkpoint }
+                    else if isocast.proto.flag(row, "undo", false) { isocast.history.Origin.Undo }
+                    else if restored.is_some() { isocast.history.Origin.Restore } else { isocast.history.Origin.Import }
+                let parent: Option<str> = .None
+                let i = log.len()
+                while i > 0 && !isocast.proto.flag(row, "gap_before", false) {
+                    i -= 1
+                    let previous = log.at(i)
+                    if previous.collection != collection { continue }
+                    if profiles[i] == profile { parent = .Some(previous.id.clone()) }
+                    break
+                }
+                let projected = (project(value, .Null, false) ?? fail fault("upgrade: cannot project $hash")).encode()
+                let digest = std.enc.hex_32(std.crypto.sha256(projected))
+                let entry = isocast.history.Entry { id, collection, revision, parent, origin, pinned: name.is_some(), name,
+                    message: isocast.proto.text(row, "message", ""), by: isocast.proto.text(row, "by", "local"),
+                    ts_ms: std.num.max(at.ns, 0i64).to_u64()/1000000, setup_sha256: digest.clone(), setup_json: projected.clone(),
+                    record_sha256: "", restored_from: restored }
+                let encoded = isocast.history.index_line(entry)
+                if !log.recover_index(encoded.trim(), projected) { fail fault("upgrade: cannot verify history at byte $offset") }
+                atomic("$dir/objects/$digest", projected)?
+                text.push(encoded)
+            }
+            profiles.push(profile)
+            offset = end+1
+        }
+    }
+    atomic("$dir/versions.jsonl", text)?
+}
+
+priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let seed = snapshot_library(paths)?
+    let entries = read_entries(paths.backup, seed, cfg)?
+    let encoded = isocast.proto.object([("entries", isocast.proto.value(entries))]).encode()
+    let lib = isocast.library.Library.from_json(encoded) catch { err => fail fault("upgrade: invalid library: $err") }
+    let profile = lib.get(.Profile, current(lib, .Profile)) ?? fail fault("upgrade: missing active profile")
+    let dir = paths.dir
+    for path in [dir.clone(), "$dir/collections", "$dir/profiles", "$dir/history", "$dir/history/objects"] {
+        directory(path, true)?
+        let info = std.sys.Fs.lstat(path) ?? fail fault("upgrade: cannot inspect $path")
+        if !(std.path.host_flavor() is .Windows) && (info.mode & 0o077) != 0 { fail fault("upgrade: expected a private directory: $path") }
+    }
+    for entry in entries {
+        if entry.kind == .Profile {
+            let _ = isocast.proto.from_setup(entry.document) ?? fail fault("upgrade: invalid profile ${entry.id}")
+            atomic("$dir/profiles/${entry.id}.json", entry.document.encode())?
+            continue
+        }
+        let doc = join_parts(entry.document, profile.document)
+        let setup = isocast.proto.from_setup(doc) ?? fail fault("upgrade: invalid collection ${entry.id}")
+        let problems = isocast.proto.validate(setup)
+        if !problems.is_empty() { fail fault("upgrade: ${entry.id}: ${problems[0].path}: ${problems[0].message}") }
+        let path = "$dir/collections/${entry.id}.toml"
+        atomic(path, collection_text(doc))?
+        let copy = initial(path)?
+        if !isocast.proto.diff(copy, setup).is_empty() { fail fault("upgrade: cannot round-trip collection ${entry.id}") }
+        if entry.current { atomic(paths.setup, doc.encode())? }
+    }
+    convert_history(paths)?
+    atomic("$dir/library.json", lib.to_json())?
+}
+
+priv fn start_setup(paths: Paths, cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let parent = std.path.parent_in(std.path.host_flavor(), paths.source) ?? "."
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail fault("ISOCAST_SETUP: cannot create $parent") }
+    if !paths.backup.is_empty() { migrate(paths, cfg)? }
+    let seed = initial(if exists(paths.setup)? { paths.setup.clone() } else { paths.source.clone() })?
+    isocast.proto.from_setup(recording_folder(seed.raw, cfg)) ?? fail fault("ISOCAST_SETUP: invalid recording settings")
+}
+
+test "profiles keep independent fps, shortcuts and paths without replacing collection audio" {
+    let doc = isocast.proto.parse_json(r#"{"version":1,"name":"Main","canvas":{"width":640,"height":360,"fps":60},"audio":{"pan_law":"linear"},"hotkeys":{"cut":{"keys":"F1"}},"recording":{"folder":"/takes","program":{"audio":["mic"],"encoder":{"codec":"h264"}},"iso":{"sources":["cam"],"audio":["mic"]}},"canvases":[{"id":"extra","width":360,"height":640,"fps":24}]}"#)?
+    let profile = part(doc, true)
+    let joined = join_parts(part(doc, false), profile)
+    assert isocast.proto.diff(isocast.proto.from_setup(doc)?, isocast.proto.from_setup(joined)?).is_empty()
+    let changed = isocast.proto.parse_json(r#"{"name":"Other","canvas":{"fps":30},"recording":{"folder":"/other","program":{"encoder":{"codec":"hevc"}}}}"#)?
+    let next = switch_profile(doc, changed)
+    assert isocast.proto.text(next, "name", "") == "Main"
+    assert isocast.proto.get(next, "hotkeys").is_null()
+    assert isocast.proto.get(isocast.proto.get(isocast.proto.get(next, "recording"), "program"), "audio").len() == 1
+    assert isocast.proto.number(isocast.proto.get(next, "canvas"), "fps", 0) == 30
+}

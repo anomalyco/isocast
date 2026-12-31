@@ -11,7 +11,17 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 # read-only C data; no shader compiler or resources directory at runtime.
 xxd -i < "$out/compositor.metallib" > native/library.inc
 inc="$PWD/native/library.inc"
-trap 'rm -f "$inc"' EXIT
+stamp="$PWD/native/build.inc"
+trap 'rm -f "$inc" "$stamp"' EXIT
+# Keep packaging metadata in the executable, independent of the caller's env.
+commit=${ISOCAST_BUILD_COMMIT:-unknown}
+number=${ISOCAST_BUILD_VERSION:-}
+case "$commit" in *[!A-Za-z0-9._+-]*) echo 'invalid ISOCAST_BUILD_COMMIT' >&2; exit 1 ;; esac
+case "$number" in *[!0-9]*) echo 'invalid ISOCAST_BUILD_VERSION' >&2; exit 1 ;; esac
+[ "${#commit}" -le 128 ] && [ "${#number}" -le 32 ] || { echo 'build identity too long' >&2; exit 1; }
+origin=dev
+if [ -n "${ISOCAST_RELEASE_BUILD:-}$number" ]; then origin=release; fi
+printf '"%s:%s:%s"\n' "$commit" "$number" "$origin" > native/build.inc
 bin="$out/isocastd-blood"
 cd ../..
 if [ ! -f package.lock ]; then "$BLOOD" pkg lock; fi

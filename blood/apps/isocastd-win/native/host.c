@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdio.h>
+#include <shlobj.h>
 
 typedef struct { const WCHAR *name; const uint8_t *data; DWORD len; } Shader;
 #if __has_include("shaders.h")
@@ -25,6 +27,103 @@ static bool wide(const char *s, size_t n, WCHAR *dst, int cap) {
     if (!k) return false;
     dst[k] = 0;
     return true;
+}
+
+uint64_t iso_known_folder(bool profile, char *out, size_t cap) {
+    WCHAR path[MAX_PATH];
+    if (!cap || cap > INT_MAX || FAILED(SHGetFolderPathW(NULL, profile ? CSIDL_PROFILE : CSIDL_LOCAL_APPDATA,
+                                                         NULL, SHGFP_TYPE_CURRENT, path))) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out, (int)cap, NULL, NULL);
+    return n > 0 ? (uint64_t)(n - 1) : 0;
+}
+
+// Only disk paths can participate in the rendezvous. Check before opening
+// the parent, then again after resolving junctions and short names.
+static bool disk_path(const WCHAR *path) {
+    if (!wcsncmp(path, L"\\\\?\\", 4)) path += 4;
+    return ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+           path[1] == ':' && path[2] == '\\';
+}
+
+uint64_t iso_pipe_fields(const char *src, size_t n, uint8_t *sid, size_t sid_cap,
+                         uint8_t *folded, size_t cap) {
+    WCHAR input[4096], absolute[4096], resolved[8192], *leaf = NULL;
+    if (!wide(src, n, input, _countof(input))) return 0;
+    DWORD count = GetFullPathNameW(input, _countof(absolute), absolute, &leaf);
+    if (!count || count >= _countof(absolute) || !disk_path(absolute) || !leaf || !*leaf || wcschr(leaf, ':')) return 0;
+    WCHAR filename[4096];
+    memcpy(filename, leaf, (wcslen(leaf) + 1) * sizeof(WCHAR));
+    *leaf = 0;
+    if (leaf - absolute > 3 && leaf[-2] != ':') leaf[-1] = 0;
+    HANDLE dir = CreateFileW(absolute, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return 0;
+    count = GetFinalPathNameByHandleW(dir, resolved, _countof(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(dir);
+    if (!count || count >= _countof(resolved) || !disk_path(resolved) ||
+        count + 1 + wcslen(filename) >= _countof(resolved)) return 0;
+    if (resolved[count - 1] != '\\') resolved[count++] = '\\';
+    size_t len = wcslen(filename);
+    memcpy(resolved + count, filename, len * sizeof(WCHAR));
+    WCHAR upper[16384];
+    int units = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, resolved, (int)(count + len),
+                              upper, _countof(upper), NULL, NULL, 0);
+    if (!units || (size_t)units * 2 > cap) return 0;
+    HANDLE token;
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    DWORD size;
+    BOOL ok = GetTokenInformation(token, TokenUser, &owner, sizeof owner, &size);
+    CloseHandle(token);
+    if (!ok || !IsValidSid(owner.user.User.Sid)) return 0;
+    DWORD bytes = GetLengthSid(owner.user.User.Sid);
+    if (bytes > sid_cap) return 0;
+    memcpy(sid, owner.user.User.Sid, bytes);
+    memcpy(folded, upper, (size_t)units * 2);
+    return ((uint64_t)bytes << 32) | ((uint64_t)units * 2);
+}
+
+// The non-inheritable handle stays open until the kernel tears down the process.
+int32_t iso_lock(const char *src, size_t n) {
+    WCHAR path[4096];
+    if (!wide(src, n, path, _countof(path))) return -1;
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        info.nNumberOfLinks != 1 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(file);
+        return -1;
+    }
+    OVERLAPPED offset = {0};
+    if (!LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &offset)) {
+        int result = GetLastError() == ERROR_LOCK_VIOLATION ? 1 : -1;
+        CloseHandle(file);
+        return result;
+    }
+    char pid[32];
+    int count = snprintf(pid, sizeof pid, "%lu\n", (unsigned long)GetCurrentProcessId());
+    DWORD written;
+    if (count <= 0 || count >= (int)sizeof pid || !SetEndOfFile(file) ||
+        !WriteFile(file, pid, (DWORD)count, &written, NULL) || written != (DWORD)count) {
+        CloseHandle(file);
+        return -1;
+    }
+    return 0;
+}
+
+uint64_t iso_stamp(char *out, size_t cap) {
+    static const char stamp[] =
+#if __has_include("build.inc")
+#include "build.inc"
+#else
+        "unknown::dev"
+#endif
+    ;
+    if (cap < sizeof stamp - 1) return 0;
+    memcpy(out, stamp, sizeof stamp - 1);
+    return sizeof stamp - 1;
 }
 
 static bool create_file(const WCHAR *path, const uint8_t *data, DWORD n) {
