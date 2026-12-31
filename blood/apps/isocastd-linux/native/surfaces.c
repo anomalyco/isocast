@@ -100,8 +100,8 @@ static bool retain(uint64_t dst, const BloodDmaSurface *v) {
     if (!a) {
         a = alias_for(0);
         if (!a) return false;
-        // The core uses five leased targets per encoder. Clip decoding is disabled.
-        if (v->mapping && blood_dmabuf_alloc_bank(id, 5, im->width, im->height, im->fourcc)) return false;
+        // The core uses ten leased targets per encoder (SURFACES = 10). Clip decoding is disabled.
+        if (v->mapping && blood_dmabuf_alloc_bank(id, 10, im->width, im->height, im->fourcc)) return false;
         if (!v->mapping && blood_dmabuf_import_dmabuf(dst, im)) return false;
         *a = (Alias){id, v->mapping != NULL};
         if (!a->mapped) return true;

@@ -14,7 +14,7 @@ priv fn run_owned(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, version:
 }
 
 priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
-    needs { Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage,
+    needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage,
         reactor.Reactor } fails { Fault } {
     let .Some(i) = (s.clients.find_index { peer => peer.fd == fd }) else { return }
     if s.clients[i].pending || s.clients[i].drop || s.clients[i].out.len() >= 65536 { return }
@@ -82,7 +82,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
 }
 
 priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, snaps: SnapBus)
-    needs { Worker, tlsx.Tls, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
+    needs { srt.Associations, Worker, tlsx.Tls, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
     supervise(mut s, mut io)
     let timeout = -1i32
@@ -105,7 +105,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
         let left = std.num.min(2147483647u64, s.ctl.debug.until_ms.saturating_sub(Host.wall())).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
     }
-    for due in [s.book.settle, s.book.retry] {
+    for due in [s.book.settle, s.book.retry, s.setup_retry] {
         if due > 0 {
             let left = std.num.min(2147483647u64, due.saturating_sub(Host.wall())).to_i32()
             if timeout < 0 || left < timeout { timeout = left }
@@ -147,6 +147,10 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
         e => fail fault("${Host.label(.Reactor)} wait: $e"),
     }
     sample_load(mut s.net)
+    if s.setup_retry > 0 && Host.wall() >= s.setup_retry {
+        let json = isocast.proto.setup_json(s.ctl.setup)
+        persist_setup(mut s, json)
+    }
     if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Host.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
     for i in 0..count {
@@ -237,7 +241,7 @@ priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
 }
 
 priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
-    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         mediaio.Storage }
     fails { Fault } {
     if !s.net.routes.is_empty() { return multistream(mut s, mut io, mut tls)? }
@@ -259,12 +263,8 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
     }
     if s.link.take() is .Some(u) {
         let frame_ticks = mediatime.TICKS_PER_SEC.to_i64() / std.num.max(1u32, s.ctl.setup.canvas.fps).to_i64()
-        if !s.demand.broadcast && !(u.publisher.state() is .Closing | .Offline) && u.close_by == 0 {
-            release_ready(mut u, true, frame_ticks)
-            let _ = (try drive(mut io, mut u, mut tls)).is_ok()
-            u.publisher.close()
-            u.close_by = micros()+500000
-            u.closing_at = Host.wall()
+        if !s.demand.broadcast && !(u.publisher.state() is .Closing | .Offline) {
+            if !finish_publish(mut io, mut u, mut tls, frame_ticks) { s.link = .Some(u); return }
         }
         if !u.flushed && (try drive(mut io, mut u, mut tls)) is .Err(e) {
             u.failed = true
@@ -356,7 +356,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         if item.config { s.header = move bytes }
         else if s.link.take() is .Some(u) {
             if admitted == 0 { u.publisher.on_tick(micros()) }
-            if u.close_by == 0 && item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
+            if u.close_by == 0 && (u.drain_by == 0 || item.audio) && item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
             s.link = .Some(u)
             admitted += 1
             if admitted >= 16 && s.replay_saves.is_empty() {
@@ -399,7 +399,7 @@ priv fn queue_manifest(mut s: Server, b: Bridge) {
 }
 
 priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, snaps: SnapBus, b: Bridge)
-    needs { Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
+    needs { srt.Associations, Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
@@ -408,10 +408,12 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     Host.activity(true)
     defer Host.activity(false)
     let setup = s.ctl.setup.clone()
+    s.vst_bypassed = false
     s.inputs.clear()
     s.levels = [Level {}; 32]
     s.exclusions = excluded_apps(s.ctl.setup)
     let version = s.demand.version
+    let published = version
     if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     cfg.enabled_plugins = [ext.manifest.id.clone() for ext in s.extensions if ext.enabled]
@@ -431,6 +433,11 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
                 queue_manifest(mut s, b)
+                if published != s.demand.version {
+                    let json = isocast.proto.setup_json(s.ctl.setup)
+                    b.setup.with { mut text => text = json.clone() }
+                    published = s.demand.version
+                }
                 if s.reopen { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
@@ -465,7 +472,7 @@ priv fn stop_plugins(s: Server) needs { Host } {
 }
 
 priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
-    needs { Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
+    needs { srt.Associations, Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
@@ -497,8 +504,22 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer Host.ring_close()
     defer { let _ = Host.os_rpc("os_close", "{}") }
     defer { s.key.wipe() }
-    defer { clear_network(mut s.net) }
+    defer { close_srt(mut io, mut s.net); clear_network(mut s.net) }
+    let imported: Vec<SrtSecret> = []
+    defer wipe_srt(mut imported)
+    let doc = import_srt(setup.raw, mut imported) ?? fail fault("stream.server: invalid SRT settings; check passphrase and pbkeylen")
+    if !imported.is_empty() {
+        let clean = isocast.proto.from_setup(doc) ?? fail fault("stream.server: invalid SRT setup")
+        s.ctl = isocast.control.Controller.new(clean)
+    }
     open_book(mut s)?
+    for entry in imported {
+        if !persist_secret(s, entry.account, entry.key, false) { fail fault("srt: cannot save passphrase") }
+    }
+    if !imported.is_empty() {
+        wipe_srt(mut imported)
+        atomic(s.cfg.setup, isocast.proto.setup_json(s.ctl.setup))?
+    }
     let remote = Vec.new_linear<RemoteSlot>()
     for _ in 0..16 { let slot = RemoteSlot {}; remote.push_linear(move slot) }
     defer { Vec.drain_with(move remote) { move slot => dispose_slot(move slot) } }

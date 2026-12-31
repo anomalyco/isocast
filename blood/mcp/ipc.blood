@@ -1,4 +1,4 @@
-/// Lazy, reconnecting JSON-RPC 2.0 client over isocastd's local Unix socket.
+/// Lazy JSON-RPC 2.0 client over a Unix socket or explicit Windows pipe.
 ///
 /// Matches `isocast_protocol::api::socket_path()` and `isocast_client::Client`
 /// framing (one JSON-RPC 2.0 object per `\n`-delimited line, optional envelope
@@ -40,21 +40,33 @@ priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
     st.kind is .Dir
 }
 
-/// Exact match for `isocast_protocol::api::socket_path()`.
+/// The Windows default is a logical disk path. Only the authenticated
+/// platform client can resolve a known folder, fold the canonical path,
+/// read the process SID and verify the server. Never guess a pipe name.
+priv fn windows_endpoint() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ISOCAST_SOCKET") is .Some(p) { return p.clone() }
+    let home = std.sys.home_dir_for(.Windows) ?? ""
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? std.path.join_in(.Windows, home, "AppData\\Local")
+    std.path.join_in(.Windows, local, "Isocast\\isocastd.sock")
+}
+
+/// An explicit local pipe is the Blood daemon's isolated transport. Keep
+/// remote UNC prefixes and the rest of the device namespace out of Fs.
+priv fn direct_pipe(path: str) -> bool {
+    if !std.text.ascii_lower_str(path).starts_with("\\\\.\\pipe\\") || path.len() <= 9 { return false }
+    let name = path[9..path.len()]
+    !name.contains("\\") && !name.contains("/") && !name.contains(":") && name != "." && name != ".."
+}
+
+/// Match `isocast_protocol::api::socket_path()` before pipe resolution.
 priv fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows { return windows_endpoint() }
     if std.sys.Env.var_non_empty("ISOCAST_SOCKET") is .Some(p) {
         return p.clone()
     }
     let home = std.sys.home_dir() ?? ""
     if std.os.macos() {
         return std.path.join(home, "Library/Application Support/Isocast/isocastd.sock")
-    }
-    if std.os.target() is .Windows {
-        let local = match std.sys.Env.var_non_empty("LOCALAPPDATA") {
-            .Some(p) => p.clone(),
-            .None => std.path.join_in(.Windows, home, "AppData\\Local"),
-        }
-        return std.path.join_in(.Windows, std.path.join_in(.Windows, local, "Isocast"), "isocastd.sock")
     }
     if std.os.linux() { return linux_socket(home) }
     std.path.join(home, ".isocast/isocastd.sock")
@@ -136,9 +148,6 @@ priv fn daemon_ensure_connected(mut c: DaemonConn) -> Result<bool, str>
         c.socket_path = resolve_socket_path()
     }
     let path = c.socket_path.clone()
-    if std.os.target() is .Windows {
-        return .Err("isocast-mcp does not support local daemon IPC on Windows yet (isocastd listens on a named pipe for $path, not a Unix socket); run `isocast mcp` instead")
-    }
     let fd = std.sys.Unix.connect(path) catch {
         e => {
             let reason = e.kind.message()
@@ -214,6 +223,36 @@ priv fn daemon_exchange_once(mut c: DaemonConn, mut nl_out: u64, mut err_out: st
     status
 }
 
+/// An explicitly selected byte-mode Windows pipe is duplex, not a Winsock
+/// socket. Open one connection per request so an idle close can never
+/// cause a write to be replayed. The shared parser checks the response id.
+priv fn pipe_exchange(mut c: DaemonConn, mut nl: u64, mut message: str) -> u8
+    needs { std.sys.Fs }
+{
+    let fd = std.sys.Fs.open(c.socket_path, .ReadWrite) catch {
+        e => {
+            message = "cannot open Isocast pipe: ${e.kind.message()}"
+            return if e.kind is .NotFound { 1 } else { 2 }
+        },
+    }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, c.tx.view_of()) catch {
+        e => { message = "writing Isocast pipe: ${e.kind.message()}"; return 2 },
+    }
+    c.rx.clear()
+    while c.rx.len() < MAX_DAEMON_LINE {
+        let prev = c.rx.len()
+        let n = std.sys.Fs.read_some_max(fd, mut c.rx, std.num.min(READ_CHUNK, MAX_DAEMON_LINE - prev)) catch {
+            e => { message = "reading Isocast pipe: ${e.kind.message()}"; return 2 },
+        }
+        if n == 0 { message = "isocastd closed the pipe"; return 2 }
+        nl = std.bytes.find_byte(c.rx.view_of(), prev, c.rx.len(), '\n')
+        if nl < c.rx.len() { return 0 }
+    }
+    message = "isocastd response exceeded 32 MiB"
+    2
+}
+
 /// Call one engine JSON-RPC 2.0 method. `params_raw` is empty for omitted
 /// `params`, otherwise a single valid JSON value (already policy-checked).
 priv fn daemon_call(
@@ -245,6 +284,17 @@ priv fn daemon_call(
     let err_msg = ""
     let ok_line = false
     let not_running = false
+    if std.os.target() is .Windows {
+        if c.socket_path.is_empty() { c.socket_path = resolve_socket_path() }
+        if direct_pipe(c.socket_path) {
+            let status = pipe_exchange(mut c, mut nl, mut err_msg)
+            ok_line = status == 0
+            not_running = status == 1
+        } else {
+            err_msg = "the authenticated Windows pipe for ${c.socket_path} requires isocast.exe; install it beside isocast-mcp or set ISOCAST_CLI"
+        }
+        attempt = 2
+    }
     while attempt < 2 {
         let conn_res = daemon_ensure_connected(mut c)
         let reused = match conn_res {
@@ -346,5 +396,26 @@ test "Linux socket resolution skips empty, relative, missing and non-directory r
             std.sys.Fs.write("/file", [1u8])?
             assert linux_socket("/home") == "/home/.local/share/isocast/isocastd.sock"
         }
+    }
+}
+
+test "Windows logical endpoints, empty path overrides and explicit local pipes" {
+    let env = std.sys.EnvMap.from([("ISOCAST_SOCKET", ""), ("LOCALAPPDATA", "D:\\Local")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert windows_endpoint() == "D:\\Local\\Isocast\\isocastd.sock"
+    }
+    let fallback = std.sys.EnvMap.from([("USERPROFILE", "C:\\Users\\Name"), ("LOCALAPPDATA", "")])?
+    provide { std.sys.Env.Fixed(move fallback) } {
+        assert windows_endpoint() == "C:\\Users\\Name\\AppData\\Local\\Isocast\\isocastd.sock"
+    }
+    let pipe = "\\\\.\\PiPe\\Isocast-test"
+    let explicit = std.sys.EnvMap.from([("ISOCAST_SOCKET", pipe.clone())])?
+    provide { std.sys.Env.Fixed(move explicit) } {
+        assert windows_endpoint() == pipe && direct_pipe(windows_endpoint())
+    }
+    assert !direct_pipe("\\\\host\\pipe\\x") && !direct_pipe("\\\\.\\pipe\\") && !direct_pipe("\\\\.\\pipe\\..\\x")
+    let isolated = std.sys.EnvMap.from([("ISOCAST_SOCKET", "C:\\Isolated\\test.sock")])?
+    provide { std.sys.Env.Fixed(move isolated) } {
+        assert windows_endpoint() == "C:\\Isolated\\test.sock" && !direct_pipe(windows_endpoint())
     }
 }

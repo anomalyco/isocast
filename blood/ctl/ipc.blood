@@ -1,5 +1,5 @@
 /// Minimal Unix-socket JSON-RPC 2.0 client and raw stdio helpers for
-/// isocast-ctl. Uses `std.os.unix_connect` + `std.os.Libc` directly to keep
+/// isocast-ctl. Uses `std.os.unix_connect_nonblocking` + `std.os.Libc` directly to keep
 /// binary size, imports, and startup latency tiny.
 namespace isocast_ctl
 
@@ -131,6 +131,9 @@ priv fn reply_err(code: i64, msg: str, not_running: bool, unreachable: bool) -> 
 
 priv struct Conn {
     pub fd: i32,
+    pub autostart: bool = false,
+    pub explicit_socket: bool = false,
+    pub timeout_ms: u64 = 0,
     pub next_id: u64,
     pub path: str,
     pub tx: std.bytes.Bytes,
@@ -143,6 +146,7 @@ priv fn conn_new(override_path: str) -> Conn {
         fd: -1,
         next_id: 1,
         path: override_path.clone(),
+        explicit_socket: !override_path.is_empty(),
         tx: std.bytes.Bytes.new(),
         rx: std.bytes.Bytes.new(),
         scratch: std.bytes.Bytes.new(),
@@ -159,14 +163,25 @@ priv fn conn_close(mut c: Conn) needs { std.os.Libc } {
 }
 
 priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     if c.fd >= 0 { return .Ok(()) }
     if c.path.is_empty() {
         c.path = resolve_socket("")
     }
+    match conn_connect(mut c) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if !e.not_running || !c.autostart { return .Err(e) }
+            let .Some(exe) = find_helper(true) else { return .Err(e) }
+            launch(mut c, exe)
+        },
+    }
+}
+
+priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { std.os.Libc } {
     let p = c.path.clone()
-    let f = std.os.unix_connect(p) catch {
+    let f = std.os.unix_connect_nonblocking(p) catch {
         e => {
             let nr = e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED
             let msg = "isocastd is not running or unreachable at $p (${e.message()}); start Isocast or run `isocast engine start`"
@@ -174,17 +189,37 @@ priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
         },
     }
     c.fd = std.os.into_raw(move f)
+    std.os.fcntl_nonblocking(c.fd, false) catch {
+        e => { conn_close(mut c); return .Err(start_error("socket mode: ${e.message()}")) },
+    }
     .Ok(())
+}
+
+/// All deadline waits use the monotonic clock, including after interruption
+/// and partial reads. An idle ordinary watch has no deadline.
+priv fn readable(fd: i32, until: u64) -> bool needs { std.os.Libc, std.sys.Clock } fails { CommandError } {
+    if until == 0 { return true }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let ms = std.num.min((until - now + 999999) / 1000000, 2147483647)
+        let batch = std.os.poll_batch(fd, std.os.POLLIN)
+        match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms.to_i32()) {
+            .Ok(n) => if n > 0 { return true },
+            .Err(e) => if e.code != std.os.EINTR { fail failed("waiting for daemon: ${e.message()}") },
+        }
+    }
 }
 
 /// Read one `\n`-terminated line into `out` (without `\n`), keeping any
 /// subsequent bytes buffered in `c.rx`. Returns 0=ok, 1=eof, 2=error.
 priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) -> u8
-    needs { std.os.Libc }
+    needs { std.os.Libc, std.sys.Clock }
 {
     if c.scratch.len() < READ_STEP {
         c.scratch.resize(READ_STEP, 0)
     }
+    let until = if c.timeout_ms == 0 { 0u64 } else { std.sys.Clock.now() + c.timeout_ms * 1000000 }
     let scanned: u64 = 0
     loop {
         if c.rx.len() > scanned {
@@ -204,6 +239,11 @@ priv fn conn_read_line(mut c: Conn, mut out: std.bytes.Bytes, mut err_out: str) 
             return 2
         }
         let want = std.num.min(READ_STEP, MAX_MSG_BYTES - c.rx.len())
+        match try readable(c.fd, until) {
+            .Ok(true) => {},
+            .Ok(false) => { err_out = "timed out waiting for isocastd"; return 2 },
+            .Err(e) => { err_out = e.message.clone(); return 2 },
+        }
         match try std.os.Libc.read(c.fd, mut c.scratch.slice_mut(0, want)) {
             .Ok(n) => {
                 if n == 0 {
@@ -227,7 +267,7 @@ priv fn conn_call(
     params_raw: [u8],
     by: str,
     sensitive: bool,
-) -> RpcReply needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+) -> RpcReply needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if conn_ensure(mut c) is .Err(re) { return re }
     let id = c.next_id
     c.next_id += 1
@@ -301,14 +341,18 @@ priv fn linux_socket(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
             return std.path.join(std.path.join(rt, "isocast"), "isocastd.sock")
         }
     }
+    std.path.join(linux_support(home), "isocastd.sock")
+}
+
+priv fn linux_support(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let legacy = std.path.join(home, ".isocast")
-    if is_dir(legacy) { return std.path.join(legacy, "isocastd.sock") }
+    if is_dir(legacy) { return legacy }
     if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
         if dh.starts_with("/") {
-            return std.path.join(std.path.join(dh, "isocast"), "isocastd.sock")
+            return std.path.join(dh, "isocast")
         }
     }
-    std.path.join(home, ".local/share/isocast/isocastd.sock")
+    std.path.join(home, ".local/share/isocast")
 }
 
 test "Linux socket resolution skips empty, relative, missing and non-directory runtime paths" {

@@ -5,9 +5,14 @@ namespace isocast_ui
 pub const VERSION: str = "0.0.18"
 
 @derive(Copy, Eq, Show) pub enum Mode { Demo, Live }
-@derive(Copy, Eq, Show) pub enum Rec { Idle, Recording, Paused }
-@derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed }
+/// What the engine is recording. Starting and Stopping are asked for and not yet answered.
+@derive(Copy, Eq, Show) pub enum Rec { Idle, Starting, Recording, Paused, Stopping }
+@derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed, Ending }
 @derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides }
+/// Whether there's an engine to talk to: linked, on its way, or not there.
+@derive(Copy, Eq, Show) pub enum Engine { Up, Starting, Down }
+/// Where quitting has got to: asking first, waiting for the files to finish, or for a last edit to land.
+@derive(Copy, Eq, Show) pub enum Leaving { None, Asking, Stopping, Saving }
 
 pub struct Scene { pub id: str, pub name: str }
 pub struct Source { pub id: str, pub name: str, pub kind: str, pub visible: bool = true, pub locked: bool = false, pub opacity: f32 = 1.0 }
@@ -21,7 +26,7 @@ pub struct Edit { pub patch: std.json.Value, pub message: str }
 @derive(Copy)
 pub struct Stats {
     pub fps: Option<f32> = .None, pub cpu: Option<f32> = .None, pub frame_ms: Option<f32> = .None, pub dropped: Option<u32> = .None,
-    pub kbps: Option<u32> = .None, pub disk_free_gb: Option<u32> = .None,
+    pub kbps: Option<u32> = .None, pub rec_kbps: Option<u32> = .None, pub disk_free_gb: Option<u32> = .None,
 }
 
 /// Frames made by a moment of a recording or a stream.
@@ -80,6 +85,13 @@ pub struct Model {
     pub templates: Vec<isocast.templates.TemplateInfo> = []
     pub template: str = ""
     pub undo: Vec<Backup> = []
+    /// What Redo puts back: shows in the sample, versions in the engine's journal live.
+    pub redo: Vec<Backup> = []
+    pub redo_ids: Vec<str> = []
+    /// The revision the last undo or redo left; an edit since then ends redoing.
+    pub redo_at: u64 = 0
+    /// An undo whose version the journal hasn't named yet.
+    pub undid: bool = false
     pub hub: chat.Hub = chat.Hub.new(500)
     pub chat: Vec<ChatLine> = []
     pub chat_api: bool = false
@@ -109,9 +121,33 @@ pub struct Model {
     pub service: Service = Service {}
     pub meter_shm: str = ""
     pub connected: bool = false
+    pub engine: Engine = .Up
+    pub engine_why: str = ""
+    /// The build the engine says it is, and whether it's been compared with the one in this app.
+    pub build: std.json.Value = std.json.Value.Null
+    pub compared: bool = false
+    /// An engine from another version is making way for the one in this app.
+    pub replacing: bool = false
+    /// When the engine last answered, to tell one that keeps falling over.
+    pub up_ms: u64 = 0
+    /// A failure that stays until it's seen to.
+    pub problem: str = ""
+    /// The folder recordings go in, by its own name, and how many sources get a file each.
+    pub folder: str = ""
+    pub isos: u64 = 0
+    pub leaving_app: Leaving = .None
+    pub leaving_ms: u64 = 0
+    /// The window is closed and the app isn't.
+    pub hidden: bool = false
+    /// Whether the app stays in the Dock with its window closed.
+    pub docked: bool = false
+    /// The engine's socket, while a live window shows the sample.
+    pub away_from: str = ""
     pub pending: Vec<Pending> = []
     /// Setup edits waiting for the daemon to answer the one before.
     pub edits: Vec<Edit> = []
+    /// Calls that wait for those edits: a recording has to have them.
+    pub due: Vec<str> = []
     pub next_id: u64 = 1
     pub now_ms: u64 = 0
 }
@@ -127,9 +163,12 @@ pub enum Msg {
     Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
     ConnectTab(ConnectTab), Remote(RemoteMsg), Slide(SlideMsg),
     Reply(str), Readable, Relink, Clock, Poll, Keep, Quit,
+    Redo, Settings, Seen, Wake, Desktop(str), Retry, Sample, Unsample, Hide, QuitAsk, QuitKeep, QuitStop, QuitCancel,
 }
 
-pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Quit }
+/// What the window does for the reducer: call the engine, keep the layouts, start
+/// or find the engine, ask what the one in this app is, and quit.
+pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Engine, Link, Identity, Quit }
 
 pub fn Model.find_scene(m: Model, id: str) -> Option<u64> { m.scenes.find_index { s => s.id == id } }
 pub fn Model.find_source(m: Model, id: str) -> Option<u64> { m.sources.find_index { s => s.id == id } }
@@ -138,9 +177,20 @@ pub fn Model.scene_name(m: Model, id: str) -> str {
     if m.find_scene(id) is .Some(i) { m.scenes[i].name.clone() } else { "No scene" }
 }
 
-
 /// Whether there's a replay buffer to save from.
 pub fn Model.can_replay(m: Model) -> bool { m.mode is .Demo || m.replay_running }
+
+/// Whether a recording is running, held or not.
+pub fn Model.recording(m: Model) -> bool { m.rec is .Recording | .Paused }
+
+/// Whether a stream is up or on its way up or down.
+pub fn Model.on_air(m: Model) -> bool { !(m.stream is .Offline | .Failed) }
+
+/// Whether what the show's buttons do has somewhere to go.
+pub fn Model.ready(m: Model) -> bool { m.mode is .Demo || m.connected }
+
+/// Whether the window is waiting for an engine, or has none.
+pub fn Model.offline(m: Model) -> bool { m.mode is .Live && !(m.engine is .Up) }
 
 pub fn Model.elapsed_ms(m: Model) -> u64 {
     if m.rec is .Recording { m.rec_ms + m.now_ms.saturating_sub(m.rec_since_ms) } else { m.rec_ms }
@@ -173,7 +223,7 @@ pub fn demo_at(now_ms: u64) -> Model {
             Channel { id: "program", name: "Program", level_db: -9.0 },
         ],
         stats: Stats { fps: .Some(60.0), cpu: .Some(7.4), frame_ms: .Some(4.2), dropped: .Some(0u32), kbps: .Some(6000u32), disk_free_gb: .Some(412u32) },
-        setup: demo_setup(),
+        setup: demo_setup(), folder: "Recordings", isos: 2,
         templates: isocast.templates.list(),
         screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(), remote: demo_remote(),
     }
@@ -289,14 +339,23 @@ priv fn take(mut m: Model, mut out: Vec<Cmd>, fade: bool) {
 /// Saves the show for Undo, keeping the last twenty edits.
 pub fn remember(mut m: Model) {
     if m.history_api { return }
+    m.redo.clear()
     if m.undo.len() == 20 { let _ = m.undo.remove(0) ?? return }
-    m.undo.push(Backup { collection: m.collection.clone(), template: m.template.clone(), scenes: m.scenes.clone(),
+    m.undo.push(backup(m))
+}
+
+priv fn backup(m: Model) -> Backup {
+    Backup { collection: m.collection.clone(), template: m.template.clone(), scenes: m.scenes.clone(),
         program: m.program.clone(), preview: m.preview.clone(), sources: m.sources.clone(), channels: m.channels.clone(),
-        setup: m.setup.clone(), screens: m.screens.clone() })
+        setup: m.setup.clone(), screens: m.screens.clone() }
 }
 
 pub fn can_undo(m: Model) -> bool {
     if m.history_api { m.have_previous } else { !m.undo.is_empty() }
+}
+
+pub fn can_redo(m: Model) -> bool {
+    if m.history_api { !m.redo_ids.is_empty() && m.revision == m.redo_at && m.edits.is_empty() } else { !m.redo.is_empty() }
 }
 
 priv fn undo(mut m: Model, mut out: Vec<Cmd>) {
@@ -306,6 +365,25 @@ priv fn undo(mut m: Model, mut out: Vec<Cmd>) {
         return
     }
     let b = m.undo.pop() ?? return
+    m.redo.push(backup(m))
+    put_back(mut m, b)
+    m.note = "Undone"
+}
+
+priv fn redo(mut m: Model, mut out: Vec<Cmd>) {
+    if !can_redo(m) { return }
+    if m.mode is .Live {
+        let id = m.redo_ids[m.redo_ids.len() - 1].clone()
+        call(mut m, mut out, "history_restore", jo([("version", js(id))]))
+        return
+    }
+    let b = m.redo.pop() ?? return
+    m.undo.push(backup(m))
+    put_back(mut m, b)
+    m.note = "Redone"
+}
+
+priv fn put_back(mut m: Model, b: Backup) {
     m.collection = b.collection.clone()
     m.template = b.template.clone()
     m.scenes = b.scenes.clone()
@@ -316,7 +394,6 @@ priv fn undo(mut m: Model, mut out: Vec<Cmd>) {
     m.setup = b.setup.clone()
     m.screens = b.screens.clone()
     refresh_advisor(mut m)
-    m.note = "Undone"
 }
 
 priv fn add_scene(mut m: Model, mut out: Vec<Cmd>) {
@@ -379,24 +456,31 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
     patch(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("audio", audio)])]))]), "Mixer: ${c.name}")
 }
 
+/// Whether a message changes the show, which takes an engine to hear it.
+priv fn for_engine(msg: Msg) -> bool {
+    msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
+        | .Visible(_) | .Opacity { .. } | .Mute(_) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_)
+        | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_)
+}
+
 /// Applies one message and returns the daemon calls to make for it.
 pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     let studio = m.studio
     let note = m.note.clone()
-    let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs
+    let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs | .Desktop(_)
     // With nobody listening, a clock that runs for no recording is worse than a plain no.
-    let orders = msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle
-    if orders && m.mode is .Live && !m.connected {
+    if !m.ready() && for_engine(msg) {
         m.desk.ask = .None
-        m.note = "isocastd is offline"
+        m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         return []
     }
     let out = apply(mut m, move msg)
-    if m.studio && !studio && m.preview != m.program { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+    if m.studio && !studio && m.preview != m.program && m.ready() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
     // A new note shows for a while, then clears itself.
     if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
     if shapes { keep_desk(mut m, mut out) }
+    leave_when_done(mut m, mut out)
     out
 }
 
@@ -450,46 +534,47 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
             if !(m.rec is .Idle) { return out }
-            m.rec = .Recording
+            m.problem = ""
+            m.rec = if m.mode is .Live { .Starting } else { .Recording }
             m.rec_ms = 0
             m.rec_since_ms = m.now_ms
-            call(mut m, mut out, "start", no_params())
+            after_edits(mut m, mut out, "start")
         }
         .StopRecord => {
             m.desk.ask = .None
-            if m.rec is .Idle { return out }
-            m.rec = .Idle
-            m.rec_ms = 0
-            call(mut m, mut out, "stop", no_params())
+            if m.rec is .Idle | .Stopping { return out }
+            // One that never went out is simply not sent.
+            let unsent = m.due.contains("start")
+            m.due = [d.clone() for d in m.due if d != "start"]
+            m.rec_ms = m.elapsed_ms()
+            m.rec = if m.mode is .Live && !unsent { .Stopping } else { .Idle }
+            if m.rec is .Idle { m.rec_ms = 0 } else { call(mut m, mut out, "stop", no_params()) }
         }
         .Pause => {
-            match m.rec {
-                .Recording => {
-                    m.rec_ms = m.elapsed_ms()
-                    m.rec = .Paused
-                    call(mut m, mut out, "pause", no_params())
-                }
-                .Paused => {
-                    m.rec = .Recording
-                    m.rec_since_ms = m.now_ms
-                    call(mut m, mut out, "resume", no_params())
-                }
-                .Idle => {}
-            }
+            if !m.recording() { return out }
+            let held = m.rec is .Paused
+            // Live, the row changes when the engine says it did.
+            if m.mode is .Live { call(mut m, mut out, if held { "resume" } else { "pause" }, no_params()); return out }
+            m.rec_ms = m.elapsed_ms()
+            m.rec_since_ms = m.now_ms
+            m.rec = if held { .Recording } else { .Paused }
         }
-        .Split => { if !(m.rec is .Idle) { m.splits += 1; call(mut m, mut out, "split", no_params()) } }
+        .Split => { if m.recording() { m.splits += 1; call(mut m, mut out, "split", no_params()) } }
         .GoLive => {
             m.desk.ask = .None
-            if !(m.stream is .Offline || m.stream is .Failed) { return out }
+            if m.on_air() { return out }
+            m.problem = ""
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
             m.live_since_ms = m.now_ms
-            call(mut m, mut out, "stream_start", no_params())
+            after_edits(mut m, mut out, "stream_start")
         }
         .EndStream => {
             m.desk.ask = .None
-            if m.stream is .Offline { return out }
-            m.stream = .Offline
-            call(mut m, mut out, "stream_stop", no_params())
+            if !m.on_air() || m.stream is .Ending { return out }
+            let unsent = m.due.contains("stream_start")
+            m.due = [d.clone() for d in m.due if d != "stream_start"]
+            m.stream = if m.mode is .Live && !unsent { .Ending } else { .Offline }
+            if m.stream is .Ending { call(mut m, mut out, "stream_stop", no_params()) }
         }
         .Cover => {
             m.covered = !m.covered
@@ -522,7 +607,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
         .Close => m.sheet = .None
-        .Nop | .Readable | .Relink | .Keep => {}
+        .Nop | .Readable | .Relink | .Keep | .Wake => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
         .Dismiss(key) => {
             if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
@@ -561,8 +646,80 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
+        .Redo => redo(mut m, mut out)
+        .Settings => m.note = "Settings aren't in this version yet"
+        .Seen => m.problem = ""
+        .Desktop(line) => desktop_event(mut m, mut out, line)
+        .Retry => { if m.offline() { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } }
+        .Sample => show_sample(mut m)
+        .Unsample => leave_sample(mut m, mut out)
+        .Hide => { if m.docked { m.hidden = true } else { ask_to_leave(mut m, mut out) } }
+        .QuitAsk => ask_to_leave(mut m, mut out)
+        .QuitKeep => out.push(.Quit)
+        .QuitStop => {
+            m.leaving_app = .Stopping
+            m.leaving_ms = m.now_ms
+            m.problem = ""
+            for x in move apply(mut m, .StopRecord) { out.push(move x) }
+            for x in move apply(mut m, .EndStream) { out.push(move x) }
+        }
+        .QuitCancel => m.leaving_app = .None
     }
     out
+}
+
+/// Whether the engine is busy with something quitting should ask about.
+pub fn Model.busy(m: Model) -> bool { m.mode is .Live && m.connected && (m.recording() || m.rec is .Starting || m.on_air()) }
+
+priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
+    if m.leaving_app is .Asking | .Stopping { m.hidden = false; return }
+    if m.busy() {
+        m.leaving_app = .Asking
+        m.hidden = false
+        m.desk.menu = .None
+        m.desk.ask = .None
+        if m.desk.palette { desk_update(mut m, mut out, .CloseMenu) }
+    } else if saving(m) {
+        m.leaving_app = .Saving
+        m.leaving_ms = m.now_ms
+    } else { out.push(.Quit) }
+}
+
+/// Whether an edit is still on its way to the engine.
+priv fn saving(m: Model) -> bool { m.connected && (!m.edits.is_empty() || editing(m)) }
+
+/// How long quitting waits for a last edit, and how long before it offers to stop waiting for the files.
+pub const LAST_EDIT_MS: u64 = 1000
+pub const FINISH_MS: u64 = 10000
+
+/// Quits once what it waited for has happened.
+priv fn leave_when_done(mut m: Model, mut out: Vec<Cmd>) {
+    let done = match m.leaving_app {
+        .Stopping => m.rec is .Idle && !m.on_air()
+        .Saving => !saving(m) || m.now_ms.saturating_sub(m.leaving_ms) >= LAST_EDIT_MS
+        _ => false
+    }
+    if !done { return }
+    m.leaving_app = .None
+    out.push(.Quit)
+}
+
+/// Shows the sample in a live window that has no engine; its layouts stay as they are.
+priv fn show_sample(mut m: Model) {
+    if !(m.mode is .Live) || m.connected { return }
+    let next = Model { away_from: m.socket.clone(), desk: m.desk.clone(), native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
+    prime(mut next)
+    m = next
+    sync_studio(mut m)
+}
+
+priv fn leave_sample(mut m: Model, mut out: Vec<Cmd>) {
+    if m.away_from.is_empty() { return }
+    let next = Model { mode: .Live, socket: m.away_from.clone(), engine: .Starting, desk: m.desk.clone(), native: m.native, docked: m.docked,
+        templates: m.templates.clone(), now_ms: m.now_ms }
+    m = next
+    sync_studio(mut m)
+    out.push(.Engine)
 }
 
 pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
@@ -650,6 +807,22 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     }
     // The engine reserves a silent input even when there are no voices.
     m.channels.push(Channel { id: "program", name: "Program", meter_row: std.num.max(1u32, row_index) })
+    let r = isocast.proto.get(setup, "recording")
+    let iso = isocast.proto.get(r, "iso")
+    let picked = if isocast.proto.flag(iso, "enabled", false) { isocast.proto.strings(isocast.proto.get(iso, "sources")) } else { [] }
+    m.isos = 0
+    for row in rows {
+        let own = isocast.proto.flag(row, "iso", isocast.proto.flag(isocast.proto.get(row, "audio"), "iso", false))
+        if own || picked.contains(isocast.proto.text(row, "id", "")) { m.isos += 1 }
+    }
+    m.folder = ""
+    for part in isocast.proto.text(r, "folder", "").split("/") { if !part.is_empty() { m.folder = part.clone() } }
+}
+
+/// How many files beside the program a recording makes, and the folder they go in: `2 ISOs · Recordings`.
+pub fn Model.recording_place(m: Model) -> str {
+    let isos = if m.isos == 0 { "" } else if m.isos == 1 { "1 ISO" } else { "${m.isos} ISOs" }
+    if m.folder.is_empty() || isos.is_empty() { "$isos${m.folder}" } else { "$isos · ${m.folder}" }
 }
 
 /// `00:12:34` for a recording clock.

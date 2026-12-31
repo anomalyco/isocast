@@ -10,7 +10,9 @@ build` does not depend on Blood or anything in this directory.
 - `package.blood` — package manifest (`isocast_mcp`, entry `isocast_mcp.main`).
 - `gen_openrpc.py` — stdlib-only Python generator reading `docs/openrpc.json`,
   `docs/scene-design.md`, `Cargo.toml`, `crates/isocast-cli/src/mcp/compact.rs`,
-  and `crates/isocast-cli/src/mcp.rs`.
+  and `crates/isocast-cli/src/mcp.rs`. The same generator writes and
+  checks the complete offline reference in `../ctl/gen_openrpc.blood`
+  when that package is present.
 - `gen_index.blood` — generated read-only packed index (136 methods, 77 `Setup`
   fields, 549 TypeScript types, scene design guide, compact and chat tool
   schemas, `PERSON_ONLY`, streaming, `by`-strip, and `ChatOnly` tables).
@@ -70,7 +72,7 @@ codesign --force --sign - out/isocast-mcp
 isocast-mcp [--tools compact|chat|all] [--engine NAME]
 ```
 
-- Connects to `isocastd` only when a daemon-backed tool is called; policy checks
+- On Unix, connects to `isocastd` only when a daemon-backed tool is called; policy checks
   run before connecting. If `isocastd` is stopped, returns a clean error
   without launching it (`shutdown_if_idle` returns `{"stopped":true}`).
 - `run` delegates to `isocast --engine local mcp`, so QuickJS scripts enforce the
@@ -80,10 +82,14 @@ isocast-mcp [--tools compact|chat|all] [--engine NAME]
   remains required for `snapshot` `hidden_apps`/cover, `apply`
   `recording.folder` and `stream.server`, `history_restore`, and
   `hotkeys_input`.
-- On Windows x64, `isocast-mcp.exe` builds and serves offline `search`,
-  `resources/*`, and delegation to `isocast.exe` (`ISOCAST_CLI`, sibling, or
-  `PATH` via `std.sys.which_for(..., .BinaryOnly)`), and resolves the default
-  endpoint path under `%LOCALAPPDATA%\Isocast\isocastd.sock`. Direct local
-  daemon IPC is not supported on Windows yet because `isocastd` uses
-  authenticated named pipes rather than Unix sockets; run `isocast mcp` for
-  daemon-backed tools.
+- Windows: an empty `ISOCAST_SOCKET` is unset. The default logical path is
+  `%LOCALAPPDATA%\Isocast\isocastd.sock`, falling back to the user profile's
+  `AppData\Local`. For this or another logical path the server uses
+  `isocast.exe` when installed: the platform client owns the SID-bound pipe
+  name and server checks. Without it, offline resources and search remain
+  available and daemon calls give installation guidance.
+- For an explicitly selected trusted local byte-mode pipe
+  (`ISOCAST_SOCKET=\\.\pipe\NAME`), MCP uses `std.sys.Fs` directly, opening
+  one duplex connection per RPC. The override names the endpoint itself;
+  it bypasses logical-path resolution. Remote UNC paths are never opened
+  as files by the pipe transport.

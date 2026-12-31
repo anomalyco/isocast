@@ -3,7 +3,7 @@ namespace isocastd_core
 priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
 priv struct Uplink {
     tls_slot: u64 = std.u64.MAX, prior_bytes: u64 = 0, fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
-    close_by: u64 = 0, awaiting_write: bool = false, flushed: bool = false, closing_at: u64 = 0,
+    drain_by: u64 = 0, close_by: u64 = 0, awaiting_write: bool = false, flushed: bool = false, closing_at: u64 = 0,
     need_key: bool = false, key_at: u64 = 0,
     audio_bytes: u64 = 0, video_bytes: u64 = 0,
     payloads: Vec<Payload> = [], serial: u64 = 0, stats: isocast.control.StreamStats = isocast.control.StreamStats {},
@@ -468,20 +468,32 @@ priv fn choose_routes(s: Server, canvas: str, only: Vec<str>) -> Vec<Publish>
             fail isocast.proto.invalid("destination $id: use shared AAC and the canvas video settings")
         }
         ingest_address(mut st)?
-        let plain = st.server.starts_with("srt://")
+        let transport = st.server.starts_with("srt://")
         let track = track_for(cfg, canvas, id)
-        if track == 0 && stream_hevc(cfg) && !plain { fail isocast.proto.invalid("stream.codec: use H.264 for RTMP(S)") }
-        if plain { validate_srt(st.server)? }
-        let key = if plain { secrets.Secret.new([]) } else { publishing_key(s, canvas, id, st)? }
-        if !plain && !isocast.control.valid_key(key.expose()) {
+        if track == 0 && stream_hevc(cfg) && !transport { fail isocast.proto.invalid("stream.codec: use H.264 for RTMP(S)") }
+        let encrypted = false
+        if transport {
+            let url = validated_srt(st.server)?
+            defer url.wipe()
+            encrypted = url.pbkeylen != 0
+            if !url.passphrase().is_empty() || (encrypted && url.mode != .Caller) {
+                fail isocast.proto.invalid("stream.server: use caller mode and stream_key_set")
+            }
+        }
+        let key = if transport && !encrypted { secrets.Secret.new([]) } else { publishing_key(s, canvas, id, st)? }
+        if encrypted && (key.expose().len() < 10 || key.expose().len() > 79) {
+            key.wipe()
+            fail isocast.proto.invalid("srt: set a 10..79 byte passphrase with stream_key_set")
+        }
+        if !transport && !isocast.control.valid_key(key.expose()) {
             key.wipe()
             fail isocast.proto.invalid(isocast.control.key_hint(canvas, id, st.service))
         }
-        if !plain && rtmp.parse_url(st.server).is_none() {
+        if !transport && rtmp.parse_url(st.server).is_none() {
             key.wipe()
             fail isocast.proto.invalid("destination $id: expected RTMP(S) or SRT URL")
         }
-        let vod = !plain && st.service == "twitch" && (cfg.sources.any { source => !source.vod })
+        let vod = !transport && st.service == "twitch" && (cfg.sources.any { source => !source.vod })
         selected.push(Publish { id: id.clone(), canvas: canvas.clone(), spec: st, key, start: Host.wall(), track, vod })
     }
     for id in only {
@@ -619,14 +631,16 @@ priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
     fence_routes(mut s.net, s.demand.epoch)
     let now = micros()
     for d in mut s.net.routes {
-        if d.stop || d.done || (!p.audio && d.track != track) || (p.archive && !d.vod) { continue }
+        if d.done || (d.stop && (!p.audio || d.up.is_none())) || (!p.audio && d.track != track) || (p.archive && !d.vod) { continue }
         if !d.live {
             if !p.audio && d.since != 0 { d.stats.outage_frames += 1 }
             continue
         }
         if d.up.take() is .Some(u) {
-            u.publisher.on_tick(now)
-            enqueue(mut u, p, bytes.to_vec())
+            if u.close_by == 0 {
+                u.publisher.on_tick(now)
+                enqueue(mut u, p, bytes.to_vec())
+            }
             d.up = .Some(u)
         } else if d.srt_out.take() is .Some(o) {
             if !o.reset { srt_sample(mut o, p, bytes) }
@@ -688,8 +702,32 @@ priv fn route_live(mut d: Publish, now: u64) {
     d.state = "live"
 }
 
+priv fn finish_publish(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Conn>, frame_ticks: i64) -> bool
+    needs { Host, reactor.Reactor, tlsx.Tls } {
+    // A shared encoder can still be running 300 ms behind the video
+    // (Cover holdback). Let it catch up without flushing another route's
+    // AAC, reserving the end of the 500 ms budget for the trailers.
+    if u.drain_by == 0 { u.drain_by = micros()+400000 }
+    if u.close_by == 0 {
+        let aac = mediatime.TICKS_PER_SEC.to_i64()*1024/48000
+        if !u.failed && u.vid >= 0 && u.aud >= 0 && u.aud+aac+aac/2 < u.vid+frame_ticks && micros() < u.drain_by {
+            return false
+        }
+        release_ready(mut u, true, frame_ticks)
+        u.close_by = u.drain_by+100000
+    }
+    // Publisher.close cancels queued media. One drive may stop on
+    // a paced chunk or an outstanding IOCP write. Wait for leases
+    // to be released before asking the publisher for its trailers.
+    if (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
+    if !u.failed && !u.payloads.is_empty() && micros() < u.drain_by { return false }
+    u.publisher.close()
+    u.closing_at = Host.wall()
+    true
+}
+
 priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool)
-    -> u64 needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
     let now = Host.wall()
     if d.done { return std.u64.MAX }
     if d.srt_out.is_some() || d.spec.server.starts_with("srt://") {
@@ -706,12 +744,9 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
         d.up = .Some(u)
     }
     let .Some(u) = d.up.take() else { return std.u64.MAX }
-    if d.stop && u.close_by == 0 {
-        release_ready(mut u, true, mediatime.TICKS_PER_SEC.to_i64()/std.num.max(1u32, fps).to_i64())
-        if (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
-        u.publisher.close()
-        u.close_by = micros()+500000
-        u.closing_at = now
+    if d.stop && u.closing_at == 0 {
+        let frame_ticks = mediatime.TICKS_PER_SEC.to_i64()/std.num.max(1u32, fps).to_i64()
+        if !finish_publish(mut io, mut u, mut tls, frame_ticks) { d.up = .Some(u); return std.u64.MAX }
     }
     if !u.flushed && (try drive(mut io, mut u, mut tls)).is_err() { u.failed = true }
     let state = u.publisher.state()
@@ -745,7 +780,7 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
 }
 
 priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
-    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
     fence_routes(mut s.net, s.demand.epoch)
     let fps = s.ctl.setup.canvas.fps
     let complete = true

@@ -423,7 +423,7 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
 // replaced, that Core Animation transaction has completed and flushed, and
 // IOSurfaceIsInUse says WindowServer has let go of it.
 
-enum { FEED_MAX = 2, RING_MAX = 8, RETIRED_MAX = 24, SHARED_LINE_MAX = 4096, INBOX_CAP = 8192, OUTBOX_CAP = 4096, SIDE_MAX = 8192, PATH_MAX_LEN = 1024 };
+enum { FEED_MAX = 3, RING_MAX = 8, RETIRED_MAX = 24, SHARED_LINE_MAX = 4096, INBOX_CAP = 8192, OUTBOX_CAP = 4096, SIDE_MAX = 8192, PATH_MAX_LEN = 1024 };
 enum { PHASE_IDLE = 0, PHASE_REPLY = 1, PHASE_STREAM = 2, PHASE_BACKOFF = 3 };
 enum { FETCH_OK = 0, FETCH_LOOKUP = 1, FETCH_TIMEOUT = 2, FETCH_REFUSED = 3, FETCH_BAD = 4, FETCH_IO = 5 };
 enum { MSG_REQUEST = 0x1500ca51, MSG_REPLY = 0x1500ca52, MSG_REFUSED = 0x1500ca53 };

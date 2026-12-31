@@ -83,6 +83,54 @@ pub layer Live(s: Session): srt.Crypto needs { Sys } {
     }
 }
 
+priv fn dispose_pool(move sessions: Mutex<Vec<Option<Session>>>) needs { Sys } {
+    let table = Mutex.into_inner(move sessions)
+    Vec.drain_with(move table) { move item => if move item is .Some(s) { s.close() } }
+}
+
+pub layer Pool: srt.Associations needs { Sys } {
+    let sessions: Mutex<Vec<Option<Session>>> = Mutex.new(Vec.new_linear<Option<Session>>())
+    defer dispose_pool(move sessions)
+
+    fn create(caller: bool, size: u8, pass: [u8], seed: [u8]) -> u64 fails { srt.Error } {
+        let pending = if caller { Option.Some(Session.caller(Policy { key_bytes: size }, pass.to_vec(), seed.to_vec())?) }
+            else { Option.Some(Session.listener(size, pass.to_vec())?) }
+        let slot = sessions.with { mut table =>
+            for i in 0..table.len() {
+                if table[i].is_none() {
+                    if std.mem.replace(mut table[i], pending.take()) is .Some(old) { old.close() }
+                    return i
+                }
+            }
+            table.push_linear(pending.take())
+            table.len()-1
+        }
+        if move pending is .Some(unused) { unused.close(); fail .Limit }
+        slot
+    }
+    fn close(slot: u64) {
+        sessions.with { mut table =>
+            if slot < table.len() && table[slot].take() is .Some(s) { s.close() }
+        }
+    }
+    fn input(slot: u64, mut s: srt.Session, now: u64, bytes: [u8]) fails { srt.Error } {
+        let result: Result<(), srt.Error> = sessions.with { mut table =>
+            if slot >= table.len() { return Result.Err(srt.Error.State) }
+            let .Some(cipher) = table[slot] else { return Result.Err(srt.Error.State) }
+            provide { Live(cipher) } { try s.input(now, bytes) }
+        }
+        if result is .Err(e) { fail e }
+    }
+    fn send(slot: u64, mut s: srt.Session, now: u64, bytes: [u8]) fails { srt.Error } {
+        let result: Result<(), srt.Error> = sessions.with { mut table =>
+            if slot >= table.len() { return Result.Err(srt.Error.State) }
+            let .Some(cipher) = table[slot] else { return Result.Err(srt.Error.State) }
+            provide { Live(cipher) } { try s.send(now, bytes) }
+        }
+        if result is .Err(e) { fail e }
+    }
+}
+
 test "RFC 6070 PBKDF2-HMAC-SHA1, 4096 iterations" {
     provide { Sys } {
         assert Sys.vectors(0, "password", "salt", std.enc.hex_decode_vec("4b007901b765489abead49d926f721d065a429c1")?)

@@ -8,6 +8,7 @@ namespace isocast_ui
 
 pub const SLOT_PROGRAM: u32 = 1u32
 pub const SLOT_PREVIEW: u32 = 2u32
+pub const SLOT_VERTICAL: u32 = 3u32
 pub const SLOT_CLOCK: u32 = 10u32
 pub const SLOT_METER: u32 = 20u32
 
@@ -90,11 +91,18 @@ pub layer UiSurfaceHost.Mac: UiSurfaceHost needs { MacSurfaces } {
 /// A monitor the daemon fills over `shared_frames`.
 pub struct Feed { pub slot: u32, pub target: str, pub max_w: u32, pub max_h: u32 }
 
-/// Live mode streams the program, and the preview only while Studio Mode is on.
+/// Whether the open setup has a 9:16 canvas for the Vertical pane to show.
+pub fn Model.has_vertical(m: Model) -> bool {
+    isocast.proto.items(isocast.proto.get(m.raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == "vertical" }
+}
+
+/// Live mode streams the program, the preview while Studio Mode is on, and the vertical
+/// canvas while its pane is on show; nothing while there's no engine or no window.
 pub fn wanted_feeds(m: Model) -> Vec<Feed> {
-    if !(m.mode is .Live) || m.socket.is_empty() || m.sheet is .Templates || !m.installing.is_empty() { return [] }
+    if !(m.mode is .Live) || !m.connected || m.hidden || m.socket.is_empty() || m.sheet is .Templates || !m.installing.is_empty() { return [] }
     let out: Vec<Feed> = [Feed { slot: SLOT_PROGRAM, target: "program", max_w: 1920u32, max_h: 1080u32 }]
     if m.studio { out.push(Feed { slot: SLOT_PREVIEW, target: "preview", max_w: 1280u32, max_h: 720u32 }) }
+    if m.has_vertical() && m.tree().shows(.Vertical) { out.push(Feed { slot: SLOT_VERTICAL, target: "vertical-program", max_w: 720u32, max_h: 1280u32 }) }
     out
 }
 
@@ -107,13 +115,14 @@ pub fn feed_request(f: Feed) -> str {
 /// What each slot shows. Idempotent and cheap, so it runs after every turn.
 pub fn configure_surfaces(m: Model) needs { UiSurfaceHost } {
     let demo = m.mode is .Demo
-    let fed = [false, false]
+    let fed = [false, false, false]
     for f in wanted_feeds(m) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
-    if !fed[0] { UiSurfaceHost.feed_close(SLOT_PROGRAM) }
-    if !fed[1] { UiSurfaceHost.feed_close(SLOT_PREVIEW) }
+    for i in 0u64..3 { if !fed[i] { UiSurfaceHost.feed_close(SLOT_PROGRAM + i.to_u32()) } }
     UiSurfaceHost.feed_cover(SLOT_PROGRAM, m.covered)
+    UiSurfaceHost.feed_cover(SLOT_VERTICAL, m.covered)
     if !fed[0] { UiSurfaceHost.video(SLOT_PROGRAM, if !demo { PICTURE_NONE } else if m.covered { PICTURE_SLATE } else { PICTURE_BARS }) }
     if !fed[1] { UiSurfaceHost.video(SLOT_PREVIEW, if demo { PICTURE_RAMP } else { PICTURE_NONE }) }
+    if !fed[2] { UiSurfaceHost.video(SLOT_VERTICAL, PICTURE_NONE) }
     for i in 0..m.channels.len() { UiSurfaceHost.meter(SLOT_METER + i.to_u32(), if demo { i.to_u32() } else { m.channels[i].meter_row }, m.channels[i].muted, m.desk.daylight) }
     UiSurfaceHost.clock(SLOT_CLOCK, m.rec is .Recording, m.desk.daylight, m.rec_ms, m.rec_since_ms)
 }
@@ -126,11 +135,12 @@ pub fn sync_surfaces(placements: [ui.engine.SurfacePlacement]) needs { UiSurface
     UiSurfaceHost.end_sync()
 }
 
-test "live monitors ask for program, and for preview only in studio mode, each on its own shared_frames line" {
+test "live monitors ask for program, preview in Studio Mode and vertical while it's on show, each on its own shared_frames line" {
     assert wanted_feeds(demo()).is_empty()
     let m = Model { mode: .Live, templates: isocast.templates.list() }
-    assert wanted_feeds(m).is_empty()
     m.socket = "never-opened.sock"
+    assert wanted_feeds(m).is_empty()
+    m.connected = true
     let one = wanted_feeds(m)
     assert one.len() == 1 && one[0].slot == SLOT_PROGRAM && one[0].target == "program" && one[0].max_w == 1920u32
     m.studio = true
@@ -147,4 +157,13 @@ test "live monitors ask for program, and for preview only in studio mode, each o
     m.covered = true
     provide { UiSurfaceHost.Noop } { configure_surfaces(m) }
     assert wanted_feeds(m).len() == 1
+    // The vertical canvas streams only when the setup has one and its pane is on show.
+    let _ = update(mut m, .Desk(.Show(.Vertical)))
+    let _ = update(mut m, .Desk(.Toggle(.Vertical)))
+    assert m.tree().shows(.Vertical) && !m.has_vertical() && wanted_feeds(m).len() == 1
+    m.raw = isocast.proto.parse_json("{\"canvases\":[{\"id\":\"vertical\",\"width\":1080,\"height\":1920}]}")?
+    let tall = wanted_feeds(m)
+    assert tall.len() == 2 && tall[1].slot == SLOT_VERTICAL && tall[1].target == "vertical-program" && tall[1].max_h == 1280u32
+    m.hidden = true
+    assert wanted_feeds(m).is_empty()
 }

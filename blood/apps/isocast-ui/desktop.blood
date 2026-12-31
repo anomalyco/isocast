@@ -1,0 +1,294 @@
+/// The app around the window: the menu bar, the Dock, updates, and starting the
+/// engine when none is running. Whatever happens there comes back as a line of text
+/// on a socket the window's own loop reads, so nothing calls into the app or holds
+/// it up. macOS has a native layer; elsewhere the Noop one leaves the menus out,
+/// and an engine has to be running already.
+namespace isocast_ui
+
+pub const LOOK_EDIT: u32 = 1u32
+pub const LOOK_LOCKED: u32 = 2u32
+pub const LOOK_BUSY: u32 = 4u32
+
+pub service UiDesktop {
+    /// Sends what happens to `events`; true when the app outlives its window.
+    fn open(events: i32) -> bool
+    fn close()
+    /// The app's own resources, and the folder its program is in.
+    fn resources() -> str
+    fn program_folder() -> str
+    /// The version, then a line for each layout.
+    fn menus(words: str)
+    fn look(flags: u32, layout: u32)
+    fn start_engine(socket: str)
+    fn ask_identity()
+}
+
+pub layer UiDesktop.Noop: UiDesktop {
+    fn open(_events: i32) -> bool { false }
+    fn close() {}
+    fn resources() -> str { "" }
+    fn program_folder() -> str { "" }
+    fn menus(_words: str) {}
+    fn look(_flags: u32, _layout: u32) {}
+    fn start_engine(_socket: str) {}
+    fn ask_identity() {}
+}
+
+pub extern service MacDesktop {
+    fn open(events: i32) = "ish_desktop_open"
+    fn close() = "ish_desktop_close"
+    fn folder(which: u32, mut out: [u8]) -> u32 = "ish_desktop_folder"
+    fn menus(words: [u8]) = "ish_desktop_menus"
+    fn look(flags: u32, layout: u32) = "ish_desktop_look"
+    fn start_engine(socket: [u8]) = "ish_engine_start"
+    fn ask_identity() = "ish_engine_identity"
+}
+
+priv fn mac_folder(which: u32) -> str needs { MacDesktop } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = MacDesktop.folder(which, mut buf).to_u64()
+    let path: Vec<u8> = []
+    for i in 0..std.num.min(n, 4096u64) { path.push(buf[i]) }
+    std.sys.decode_utf8_lossy(path)
+}
+
+pub layer UiDesktop.Mac: UiDesktop needs { MacDesktop } {
+    fn open(events: i32) -> bool { MacDesktop.open(events); true }
+    fn close() { MacDesktop.close() }
+    fn resources() -> str { mac_folder(0u32) }
+    fn program_folder() -> str { mac_folder(1u32) }
+    fn menus(words: str) { MacDesktop.menus(words) }
+    fn look(flags: u32, layout: u32) { MacDesktop.look(flags, layout) }
+    fn start_engine(socket: str) { MacDesktop.start_engine(socket) }
+    fn ask_identity() { MacDesktop.ask_identity() }
+}
+
+/// What the View menu lists: the version for About, then the layouts ⌃1 to ⌃9 open.
+pub fn menu_words(m: Model) -> str {
+    let out = VERSION.clone()
+    for i in 0..std.num.min(m.desk.layouts.len(), 9) { out.push("\n${m.desk.layouts[i].name}") }
+    out
+}
+
+/// What the menus tick and grey out, and whether an update has to wait.
+pub fn menu_look(m: Model) -> u32 {
+    (if m.desk.edit { LOOK_EDIT } else { 0u32 }) | (if m.desk.locked { LOOK_LOCKED } else { 0u32 }) | (if m.busy() { LOOK_BUSY } else { 0u32 })
+}
+
+/// One line from the desktop.
+pub fn desktop_event(mut m: Model, mut out: Vec<Cmd>, line: str) {
+    let (what, rest) = if (try std.text.split_once(line, " ")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (line.clone(), "") }
+    match what {
+        "reopen" => m.hidden = false
+        "menu" | "layout" => {
+            // A question about quitting comes first; the menus wait for its answer.
+            m.hidden = false
+            if !(m.leaving_app is .None) { return }
+            match rest {
+                "palette" => desk_update(mut m, mut out, .Palette)
+                "edit" => desk_update(mut m, mut out, .Edit)
+                "lock" => desk_update(mut m, mut out, .Lock)
+                "daylight" => desk_update(mut m, mut out, .Daylight)
+                "settings" => { for x in move apply(mut m, .Settings) { out.push(move x) } }
+                n => {
+                    let at: Option<u64> = try std.num.parse_u64(n)
+                    if at is .Some(i) { desk_update(mut m, mut out, .Open(i)) }
+                }
+            }
+        }
+        "engine" => engine_event(mut m, mut out, rest)
+        "identity" => compare_builds(mut m, mut out, rest)
+        _ => {}
+    }
+}
+
+priv fn engine_event(mut m: Model, mut out: Vec<Cmd>, what: str) {
+    if !(m.mode is .Live) || m.connected { return }
+    if what == "starting" { m.engine = .Starting; m.engine_why = "" }
+    else if what == "up" { out.push(.Link) }
+    else if (try std.text.strip_prefix(what, "down ")) is .Ok(why) { m.engine = .Down; m.engine_why = why; m.replacing = false }
+}
+
+/// An engine left running by another version makes way for the one in this app, once,
+/// and only when nothing is recording or live.
+priv fn compare_builds(mut m: Model, mut out: Vec<Cmd>, line: str) {
+    let mine = isocast.proto.parse_json(line) ?? return
+    if !m.connected || m.replacing || m.busy() || saving(m) { return }
+    if (["version", "commit", "provenance"].all { k => isocast.proto.text(mine, k, "") == isocast.proto.text(m.build, k, "") }) { return }
+    call(mut m, mut out, "shutdown_if_idle", no_params())
+    m.replacing = true
+    m.connected = false
+    m.engine = .Starting
+}
+
+/// How soon after it last came up an engine that goes away counts as one that keeps falling over.
+pub const STEADY_MS: u64 = 20000
+
+/// The connection is gone, and nobody can say what the show is doing now. True when the
+/// engine should be started again.
+pub fn lose_engine(mut m: Model) -> bool {
+    let running = m.recording() || m.rec is .Starting | .Stopping
+    let live = m.on_air()
+    let again = m.replacing || m.up_ms == 0 || m.now_ms.saturating_sub(m.up_ms) >= STEADY_MS
+    if !m.replacing && (running || live) { m.problem = "The engine stopped ${if running { "during a recording" } else { "while live" }}" }
+    if m.leaving_app is .Stopping | .Asking { m.leaving_app = .None }
+    m.pending.clear()
+    m.edits.clear()
+    m.due.clear()
+    m.replacing = false
+    m.connected = false
+    m.engine = if again { .Starting } else { .Down }
+    m.engine_why = if again { "" } else { "It stopped soon after it started" }
+    m.rec = .Idle
+    m.rec_ms = 0
+    m.stream = .Offline
+    m.stats = Stats {}
+    m.meter_shm = ""
+    m.frames.clear()
+    m.rates.clear()
+    for i in 0..m.channels.len() { m.channels[i] = Channel { level_db: -60.0, right_db: -60.0, peak_db: -60.0, peak_ms: 0, ..m.channels[i].clone() } }
+    // Its cues and projectors went with it; what was in the show stays to look at.
+    m.cues.clear()
+    m.screens.clear()
+    m.remote.pair = .None
+    m.installing = ""
+    again
+}
+
+priv fn call_of(cmds: [Cmd], want: str) -> bool { cmds.any { c => c is .Call { method, .. } && method == want } }
+
+priv fn live_model() -> Model {
+    let m = demo()
+    m.mode = .Live
+    m.connected = true
+    m.now_ms = 1000
+    m
+}
+
+test "a menu does what its keys do, brings a closed window back, and waits while quitting is being asked about" {
+    let m = demo()
+    m.docked = true
+    let _ = update(mut m, .Hide)
+    assert m.hidden
+    let kept = update(mut m, .Desktop("layout 3"))
+    assert !m.hidden && m.desk.at == 3 && kept.len() == 1
+    let _ = update(mut m, .Desktop("menu palette"))
+    assert m.desk.palette
+    let _ = update(mut m, .Desk(.Escape))
+    let _ = update(mut m, .Desktop("menu lock"))
+    let _ = update(mut m, .Desktop("menu daylight"))
+    assert m.desk.locked && m.desk.daylight && menu_look(m) == LOOK_LOCKED
+    let _ = update(mut m, .Desktop("menu settings"))
+    assert m.note.starts_with("Settings") && menu_words(m).starts_with("$VERSION\nClassic\n")
+    let _ = update(mut m, .Hide)
+    let _ = update(mut m, .Desktop("reopen"))
+    assert !m.hidden
+    let n = live_model()
+    n.rec = .Recording
+    assert update(mut n, .QuitAsk).is_empty() && n.leaving_app is .Asking && menu_look(n) == LOOK_BUSY
+    let _ = update(mut n, .Desktop("menu edit"))
+    assert !n.desk.edit
+}
+
+test "an engine that isn't there is started, says so, and is tried again when asked" {
+    let m = Model { mode: .Live, socket: "s", engine: .Starting }
+    assert update(mut m, .Record).is_empty() && m.rec is .Idle && m.note == "The engine is still starting"
+    let up = update(mut m, .Desktop("engine up"))
+    assert up.len() == 1 && up[0] is .Link
+    let _ = update(mut m, .Desktop("engine down It isn't answering. Its log is ~/x.log"))
+    assert m.engine is .Down && m.engine_why == "It isn't answering. Its log is ~/x.log" && m.offline()
+    assert update(mut m, .GoLive).is_empty() && m.note == "The engine is offline"
+    let again = update(mut m, .Retry)
+    assert again.len() == 1 && again[0] is .Engine && m.engine is .Starting && m.engine_why.is_empty()
+    let _ = update(mut m, .Desktop("engine down no"))
+    // The sample keeps the window's layouts, and leaves it as it found it.
+    let _ = update(mut m, .Desk(.Open(4)))
+    let _ = update(mut m, .Sample)
+    assert m.mode is .Demo && m.scenes.len() == 6 && m.desk.at == 4 && m.away_from == "s" && update(mut m, .Record).is_empty() && m.rec is .Recording
+    let back = update(mut m, .Unsample)
+    assert back.len() == 1 && back[0] is .Engine && m.mode is .Live && m.socket == "s" && m.rec is .Idle && m.scenes.is_empty() && m.desk.at == 4
+}
+
+test "an engine that goes away is started again, unless it only just came up" {
+    let m = live_model()
+    m.up_ms = 1000
+    m.rec = .Recording
+    m.now_ms = 1000 + STEADY_MS
+    m.edits.push(Edit { patch: jo([]), message: "x" })
+    m.due.push("start")
+    assert lose_engine(mut m) && m.engine is .Starting && m.rec is .Idle && m.edits.is_empty() && m.due.is_empty()
+    assert m.problem == "The engine stopped during a recording"
+    assert m.channels.all { c => c.level_db == -60.0 && c.right_db == -60.0 && c.peak_db == -60.0 } && m.frames.is_empty()
+    // Nothing asked before is asked again.
+    let first = start_live(mut m)
+    assert first.len() == 5 && !call_of(first, "start") && !call_of(first, "apply")
+    m.up_ms = m.now_ms
+    assert !lose_engine(mut m) && m.engine is .Down && !m.engine_why.is_empty()
+}
+
+test "an idle engine from another version makes way once, and one with a show running stays" {
+    let mine = "identity {\"version\":\"2\",\"commit\":\"b\",\"provenance\":\"r\"}"
+    let m = live_model()
+    m.build = isocast.proto.parse_json("{\"version\":\"1\",\"commit\":\"a\",\"provenance\":\"r\"}")?
+    m.rec = .Recording
+    assert update(mut m, .Desktop(mine.clone())).is_empty() && m.connected
+    m.rec = .Idle
+    let asked = update(mut m, .Desktop(mine.clone()))
+    assert call_of(asked, "shutdown_if_idle") && !m.connected && m.engine is .Starting
+    let id = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"shutdown_if_idle: output active; stopped: false\"}}"))
+    assert m.connected && m.engine is .Up && m.note.is_empty() && m.problem.is_empty()
+    let _ = update(mut m, .Desktop(mine.clone()))
+    m.up_ms = m.now_ms
+    assert lose_engine(mut m) && m.problem.is_empty()
+    let same = live_model()
+    same.build = isocast.proto.parse_json("{\"provenance\":\"r\",\"version\":\"2\",\"commit\":\"b\"}")?
+    assert update(mut same, .Desktop(mine.clone())).is_empty()
+}
+
+test "quitting with a show running asks; stopping first waits until the engine says the files are done" {
+    let m = live_model()
+    let plain = update(mut m, .QuitAsk)
+    assert plain.len() == 1 && plain[0] is .Quit
+    m.rec = .Recording
+    m.stream = .Live
+    m.hidden = true
+    assert update(mut m, .QuitAsk).is_empty() && m.leaving_app is .Asking && !m.hidden
+    let _ = update(mut m, .QuitCancel)
+    assert m.leaving_app is .None && m.rec is .Recording
+    let _ = update(mut m, .QuitAsk)
+    let stops = update(mut m, .QuitStop)
+    assert call_of(stops, "stop") && call_of(stops, "stream_stop") && !(stops.any { c => c is .Quit })
+    assert m.rec is .Stopping && m.stream is .Ending
+    let (stop, end) = (m.pending[0].id, m.pending[1].id)
+    let _ = update(mut m, .Reply("{\"id\":$end,\"result\":{}}"))
+    let ask = m.pending[1].id
+    let half_done = update(mut m, .Reply("{\"id\":$ask,\"result\":{\"state\":\"recording\",\"finalizing\":true,\"stream\":{\"state\":\"offline\"}}}"))
+    assert !(half_done.any { c => c is .Quit }) && m.rec is .Stopping && !m.on_air()
+    let _ = update(mut m, .Reply("{\"id\":$stop,\"result\":{}}"))
+    let last = m.pending[0].id
+    let done = update(mut m, .Reply("{\"id\":$last,\"result\":{\"state\":\"idle\",\"stream\":{\"state\":\"offline\"}}}"))
+    assert done.len() == 1 && done[0] is .Quit && m.rec is .Idle
+    // One that can't stop asks again, and says why.
+    let n = live_model()
+    n.rec = .Recording
+    let _ = update(mut n, .QuitAsk)
+    let _ = update(mut n, .QuitStop)
+    let bad = n.pending[0].id
+    let _ = update(mut n, .Reply("{\"id\":$bad,\"error\":{\"code\":-32000,\"message\":\"stop: disk full\"}}"))
+    assert n.leaving_app is .Asking && n.problem == "Can't stop recording: disk full"
+    let keep = update(mut n, .QuitKeep)
+    assert keep.len() == 1 && keep[0] is .Quit
+}
+
+test "quitting waits a moment for the last edit, but not for an engine that never answers" {
+    let m = live_model()
+    let _ = update(mut m, .Mute("mic"))
+    let _ = update(mut m, .Mute("mic"))
+    assert m.edits.len() == 1 && update(mut m, .QuitAsk).is_empty() && m.leaving_app is .Saving
+    let one = m.pending[0].id
+    assert !(update(mut m, .Reply("{\"id\":$one,\"result\":{\"revision\":2}}")).any { c => c is .Quit })
+    m.now_ms += LAST_EDIT_MS
+    let out = update(mut m, .Clock)
+    assert out.len() == 1 && out[0] is .Quit
+}

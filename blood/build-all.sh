@@ -19,8 +19,8 @@ case "$OS" in
   *) BLOOD="${BLOOD:-$BLOOD_DIR/../scripts/b}" ;;
 esac
 
-VALID_NAMES="pkg isocastd isocast-ui vaapi-smoke sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
-DEFAULT_TRACKS="pkg isocastd isocast-ui vaapi-smoke sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
+VALID_NAMES="pkg isocastd isocast-ui isocast-browser vaapi-smoke sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
+DEFAULT_TRACKS="pkg isocastd isocast-ui isocast-browser vaapi-smoke sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
 
 usage() {
   cat <<'EOF'
@@ -71,7 +71,7 @@ add_track() {
 
 select_track() {
   case "$1" in
-    pkg|isocastd|isocast-ui|vaapi-smoke|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
+    pkg|isocastd|isocast-ui|isocast-browser|vaapi-smoke|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
     deck|plugins/deck) add_track deck ;;
     gain-wasm|plugins/gain-wasm) add_track gain-wasm ;;
     plugins) add_track deck; add_track gain-wasm ;;
@@ -191,6 +191,23 @@ verify_darwin_bin() {
     case "$(nm -u "$bin")" in
       *___getdirentries64*) die "$(basename "$bin"): imports private __getdirentries64" ;;
     esac
+  fi
+}
+
+# Pick a C23 #embed-capable Clang (Clang 19+ / Apple Clang 17+) when BLOOD_CC
+# points at an older Homebrew LLVM (e.g. llvm@18 on macos-15 for wasm32).
+select_embed_cc() {
+  local label="$1" embed_probe="$SCRATCH/embed-probe.bin" cand
+  printf 'x' > "$embed_probe"
+  if ! printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "${BLOOD_CC:-clang}" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+    for cand in /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm@21/bin/clang /opt/homebrew/opt/llvm@20/bin/clang /opt/homebrew/opt/llvm@19/bin/clang /usr/bin/clang /Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang; do
+      if [ -x "$cand" ] && printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "$cand" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+        export BLOOD_CC="$cand"
+        export BLOOD_LLVM_BIN="${cand%/*}"
+        echo "$label: using $BLOOD_CC for C23 #embed"
+        break
+      fi
+    done
   fi
 }
 
@@ -435,6 +452,32 @@ run_track() {
       verify_darwin_bin "$stage/isocast-ui-blood" gui
       if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-ui-blood" 0755 "$OUT_DIR"; fi
       note_ran isocast-ui
+      ;;
+    isocast-browser)
+      if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
+        note_skip isocast-browser "macOS arm64 only (Linux/Windows use crates/isocast-browser)"
+        return 0
+      fi
+      echo "==> [isocast-browser]"
+      dir="$SCRATCH/isocast-browser-ws"
+      rm -rf "$dir"
+      cp -R "$BLOOD_DIR/apps/isocast-browser" "$dir"
+      stage="$(stage_dir isocast-browser "$BLOOD_DIR/apps/isocast-browser/out")"
+      (
+        cd "$dir"
+        select_embed_cc isocast-browser
+        BLOOD="$BLOOD" OUT_DIR="$stage" "$dir/build.sh"
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" --all-errors check .
+          "$BLOOD" lint .
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+        fi
+      )
+      verify_darwin_bin "$stage/isocast-browser" gui
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-browser" 0755 "$OUT_DIR"; fi
+      note_ran isocast-browser
       ;;
     vaapi-smoke)
       if [ "$OS" != "Linux" ]; then

@@ -1,5 +1,5 @@
-/// Isocast's desktop window. `isocast-ui` talks to the daemon at
-/// `ISOCAST_SOCKET`; `--demo` shows a sample show without one.
+/// Isocast's desktop window. `isocast-ui` talks to the engine at
+/// `ISOCAST_SOCKET`, starting it when it isn't running; `--demo` shows a sample show without one.
 namespace isocast_ui
 
 pub struct App {
@@ -8,6 +8,9 @@ pub struct App {
     pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Requests the socket had no room for yet.
     pub outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the menus, the Dock and an engine being started say, a line each.
+    pub wake: i32 = -1
+    pub events: std.bytes.Bytes = std.bytes.Bytes.new()
     pub width: f32 = 1280.0
     pub height: f32 = 800.0
     pub cue_at: u64 = 0
@@ -20,98 +23,97 @@ pub struct App {
 
 priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
 
-Opens the Isocast window. With ISOCAST_SOCKET set it controls the isocastd
-daemon listening there; it never starts one. Without it, or with --demo, it
-shows a sample show you can click through.
+Opens the Isocast window on the engine listening at ISOCAST_SOCKET, starting
+one when none is. With --demo it shows a sample show you can click through.
 
-  --demo           Sample show, no daemon.
+  --demo           Sample show, no engine.
   --snapshot DIR   Render the main screens in both themes at 1280x800 and 1440x900 to DIR as PNG,
                    check their layout, list native layer holes in .surfaces
                    files, then exit (1 if any check fails).
   --version        Print the version.
   --help           Print this help.
 
-Environment:
-  ISOCAST_SOCKET   Path of the daemon's control socket.
+Environment (an empty value counts as unset):
+  ISOCAST_SOCKET   Path of the engine's control socket. Defaults to
+                   ~/Library/Application Support/Isocast/isocastd.sock.
+  ISOCAST_DAEMON   The engine to start. Defaults to the one inside the app, else
+                   an isocastd-blood or isocastd beside this program.
   ISOCAST_FONTS    Folder holding the Mona Sans, Hubot Sans and Martian Mono .ttf files.
+                   Defaults to fonts in the app's resources.
   ISOCAST_LAYOUTS  File that keeps your layouts, the open one and the theme. A live
                    window defaults to ~/Library/Application Support/Isocast/layouts.txt;
                    the sample show only keeps them when this is set.
-  ISOCAST_METERS   Meter block to read when the daemon's status names none
+  ISOCAST_METERS   Meter block to read when the engine's status names none
                    (a shared-memory name such as /isocast-meters).
 "
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1000000 }
 
 priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let m = a.model
     sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
-        initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }) } })
-    if a.fd >= 0 { sh.fd(a.fd, Msg.Readable) } else if a.model.mode is .Live { sh.every("relink", std.time.millis(1000), Msg.Relink) }
+        initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }), visible: !m.hidden } })
+    sh.on_close(Msg.Hide)
+    sh.on_quit(Msg.QuitAsk)
+    if a.wake >= 0 { sh.fd(a.wake, Msg.Wake) }
+    if a.fd >= 0 { sh.fd(a.fd, Msg.Readable) }
+    // Looks for an engine that something else started, and notices one that never says hello.
+    if m.mode is .Live && !m.connected && !m.replacing {
+        sh.every("relink", std.time.millis(if a.fd < 0 && m.engine is .Starting { 1000 } else { 5000 }), Msg.Relink)
+    }
     if !a.outbox.is_empty() { sh.every("send", std.time.millis(8), Msg.Readable) }
     // Without a chat source the daemon idles a quiet reader after one minute.
-    if a.fd >= 0 && a.model.chat_api && !isocast.proto.items(isocast.proto.get(isocast.proto.get(a.model.raw, "chat"), "channels")).is_empty() {
+    if a.fd >= 0 && m.chat_api && !isocast.proto.items(isocast.proto.get(isocast.proto.get(m.raw, "chat"), "channels")).is_empty() {
         sh.every("chat", std.time.millis(45000), Msg.ChatRefresh)
     }
-    if a.model.chat_late { sh.every("chat-soon", std.time.millis(CHAT_MS.to_i64()), Msg.ChatRefresh) }
-    let live = !(a.model.stream is .Offline || a.model.stream is .Failed)
-    let on_air = a.model.rec is .Recording || live
-    if a.fd >= 0 && on_air { sh.every("numbers", std.time.millis(1000), Msg.Poll) }
+    if m.chat_late { sh.every("chat-soon", std.time.millis(CHAT_MS.to_i64()), Msg.ChatRefresh) }
+    let busy = !(m.rec is .Idle) || m.on_air()
+    if a.fd >= 0 && busy && !m.hidden { sh.every("numbers", std.time.millis(1000), Msg.Poll) }
+    if m.rec is .Starting || m.leaving_app is .Stopping | .Saving { sh.every("waiting", std.time.millis(250), Msg.Clock) }
     if !a.unsaved.is_empty() { sh.every("keep", std.time.millis(600), Msg.Keep) }
-    if a.model.moving() { sh.every("moving", std.time.millis(16), Msg.Clock) }
-    let due = a.model.next_due()
-    if a.model.tree().shows(.Cues) && due > 0 { sh.every("countdown", std.time.millis(1000), Msg.Clock) }
+    if m.moving() { sh.every("moving", std.time.millis(16), Msg.Clock) }
+    let due = m.next_due()
+    if m.tree().shows(.Cues) && due > 0 { sh.every("countdown", std.time.millis(1000), Msg.Clock) }
     if due > 0 && a.cue_at != due { sh.every("cues", std.time.millis(1000), Msg.Clock) }
-    if a.model.sheet is .Connect && a.model.remote.pair.is_some() { sh.every("pair", std.time.millis(1000), Msg.Clock) }
+    if m.sheet is .Connect && m.remote.pair.is_some() { sh.every("pair", std.time.millis(1000), Msg.Clock) }
 }
 
 priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
 
-priv fn drop_link(mut a: App, mut link: Option<Link>, why: str) needs { std.os.Libc } {
+/// Lets go of a connection that's over, and has the engine started again unless it keeps going away.
+priv fn drop_link(mut a: App, mut link: Option<Link>) needs { std.os.Libc, UiDesktop } {
     a.fd = -1
     a.inbox = std.bytes.Bytes.new()
     a.outbox = std.bytes.Bytes.new()
-    a.model.pending.clear()
-    a.model.edits.clear()
-    match move link.take() {
-        .Some(l) => {
-            let Link { fd, path } = move l
-            a.model.note = "Lost isocastd at $path: $why"
-            if (try std.os.close(move fd)).err() is .Some(e) { a.model.note = "${a.model.note} (close: ${e.message()})" }
-        }
-        .None => {}
-    }
-    a.model.connected = false
-    // Nobody can say what it's doing now, so the clocks stop.
-    a.model.rec = .Idle
-    a.model.stream = .Offline
-    a.model.stats = Stats {}
+    let again = lose_engine(mut a.model)
+    close_link(move link.take())
+    if again { UiDesktop.start_engine(a.model.socket) }
 }
 
-/// Tries the daemon again, so a window opened first or left behind by a restart finds it.
-pub fn relink(mut a: App, mut link: Option<Link>) needs { std.os.Libc } {
-    if link.is_some() || a.model.socket.is_empty() { return }
+/// Connects to an engine that's listening by now: one just started, or one this window outlived.
+pub fn relink(mut a: App, mut link: Option<Link>) needs { std.os.Libc, UiDesktop } {
+    if link.is_some() || !(a.model.mode is .Live) || a.model.socket.is_empty() { return }
     let .Ok(l) = try connect(a.model.socket) else { return }
     a.fd = l.raw()
-    let gone = move link
+    let none = move link
     link = .Some(move l)
-    a.model.note = ""
-    close_link(move gone) catch { e => a.model.note = "Can't close the old link: ${e.message()}" }
+    close_link(move none)
     let out = start_live(mut a.model)
     let _ = send_all(mut a, mut link, move out)
 }
 
-priv fn close_link(move link: Option<Link>) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn close_link(move link: Option<Link>) needs { std.os.Libc } {
     match move link {
         .Some(l) => {
             let Link { fd, .. } = move l
-            std.os.close(move fd)?
+            std.os.close_quiet(move fd)
         }
         .None => {}
     }
 }
 
 /// Runs the reducer's commands; true when one of them asks to quit.
-pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool needs { std.os.Libc } {
+pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool needs { std.os.Libc, UiDesktop } {
     let quit = false
     for c in move out {
         match move c {
@@ -119,6 +121,9 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
                 if link.is_some() { a.outbox.push_str(request_line(id, method, move params)) }
             }
             .Layouts(text) => { if !a.layouts.is_empty() { a.unsaved = text } }
+            .Engine => UiDesktop.start_engine(a.model.socket)
+            .Link => relink(mut a, mut link)
+            .Identity => UiDesktop.ask_identity()
             .Quit => quit = true
         }
     }
@@ -129,13 +134,13 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
 priv const OUTBOX_MAX: u64 = 8388608
 
 /// Sends what's waiting. A daemon too busy to read never holds up a frame: the rest waits its turn.
-pub fn flush(mut a: App, mut link: Option<Link>) needs { std.os.Libc } {
+pub fn flush(mut a: App, mut link: Option<Link>) needs { std.os.Libc, UiDesktop } {
     while !a.outbox.is_empty() {
         let sent: Result<u64, std.os.Errno> = if link is .Some(l) { try std.os.send(l.fd, a.outbox.view_of()) } else { .Ok(a.outbox.len()) }
         match sent {
             .Ok(n) => a.outbox.consume(n)
             .Err(e) => {
-                if e.name() != "EAGAIN" { drop_link(mut a, mut link, e.message()) } else if a.outbox.len() > OUTBOX_MAX { drop_link(mut a, mut link, "it stopped reading") }
+                if e.name() != "EAGAIN" || a.outbox.len() > OUTBOX_MAX { drop_link(mut a, mut link) }
                 return
             }
         }
@@ -161,39 +166,71 @@ pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.rename(fresh, path)?
 }
 
-/// The layout file: ISOCAST_LAYOUTS, or for a live window the one in your
-/// Library. The sample show and snapshots never go near that one.
-pub fn layouts_path(live: bool) -> str needs { std.sys.Env } {
-    let set = std.sys.Env.var("ISOCAST_LAYOUTS") ?? ""
-    if !set.is_empty() || !live { return set }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { "" } else { "$home/Library/Application Support/Isocast/layouts.txt" }
+/// A file of Isocast's: where `set` says, else in your Library, where the app and the
+/// command line share them. Empty when neither says. An empty setting is no setting.
+pub fn file_path(set: Option<str>, home: Option<str>, name: str) -> str {
+    let chosen = set ?? ""
+    let h = home ?? ""
+    if !chosen.is_empty() { chosen.clone() } else if h.is_empty() { "" } else { "$h/Library/Application Support/Isocast/$name" }
 }
 
-/// Drains the socket and feeds each complete line to the reducer.
-pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc } {
-    let closed = ""
+/// The layout file. The sample show and snapshots never go near the one in your Library.
+pub fn layouts_path(live: bool) -> str needs { std.sys.Env } {
+    file_path(std.sys.Env.var("ISOCAST_LAYOUTS"), if live { std.sys.Env.var("HOME") } else { .None }, "layouts.txt")
+}
+
+/// Where the typefaces are: the folder `set` names, the app's own, or the one beside the
+/// program's folder in an app that something else opened. Empty when none has them.
+pub fn fonts_folder(set: str, resources: str, program: str) -> str needs { std.sys.Fs } {
+    if !set.is_empty() { return set.clone() }
+    let first = font_files()[0].file.clone()
+    for dir in ["$resources/fonts", "$program/../Resources/fonts"] { if std.sys.Fs.exists("$dir/$first") ?? false { return dir.clone() } }
+    ""
+}
+
+/// Everything waiting on a socket, into `inbox`; true when nothing more will come.
+priv fn drain(mut inbox: std.bytes.Bytes, link: Option<Link>) -> bool needs { std.os.Libc } {
     loop {
-        let got: Result<u64, std.os.Errno> = if link is .Some(l) { try a.inbox.read_from_fd_upto(l.fd, 65536) } else { .Ok(0) }
+        let got: Result<u64, std.os.Errno> = if link is .Some(l) { try inbox.read_from_fd_upto(l.fd, 65536) } else { .Ok(0) }
         match got {
-            .Ok(n) => { if n == 0 { closed = "the daemon closed the connection"; break } }
-            .Err(e) => { if e.name() != "EAGAIN" { closed = e.message() }; break }
+            .Ok(n) => { if n == 0 { return true } }
+            .Err(e) => return e.name() != "EAGAIN"
         }
     }
+}
+
+/// Drains the engine's socket and feeds each complete line to the reducer.
+pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc, UiDesktop } {
+    let closed = drain(mut a.inbox, link)
     let quit = false
     for line in move take_lines(mut a.inbox) {
         let out = update(mut a.model, .Reply(line))
         quit = send_all(mut a, mut link, move out) || quit
     }
-    if !closed.is_empty() && link.is_some() { drop_link(mut a, mut link, closed) }
+    if closed && link.is_some() { drop_link(mut a, mut link) }
     quit
 }
 
-priv fn step(mut a: App, mut link: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+/// The same for what the menus, the Dock and an engine being started had to say.
+priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) -> bool needs { std.os.Libc, UiDesktop } {
+    if drain(mut a.events, desktop) { a.wake = -1 }
+    let quit = false
+    for line in move take_lines(mut a.events) {
+        let out = update(mut a.model, .Desktop(line))
+        quit = send_all(mut a, mut link, move out) || quit
+    }
+    quit
+}
+
+priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, UiDesktop } {
     a.model.now_ms = wall_ms()
-    let keep = msg is .Keep | .Quit
-    if msg is .Relink { relink(mut a, mut link) }
-    let quit = if msg is .Readable { read_link(mut a, mut link) } else {
+    let keep = msg is .Keep
+    if msg is .Relink {
+        // One that took the call five seconds ago hasn't said a word since.
+        if link.is_some() && !a.model.connected && !a.model.replacing { a.model.engine = .Down; a.model.engine_why = "It's running, but it isn't answering" }
+        relink(mut a, mut link)
+    }
+    let quit = if msg is .Readable { read_link(mut a, mut link) } else if msg is .Wake { read_desktop(mut a, mut link, desktop) } else {
         let out = update(mut a.model, move msg)
         send_all(mut a, mut link, move out)
     }
@@ -227,34 +264,41 @@ priv fn tabular(mut w: ui.Window) needs { ui.WindowHost } {
     for face in [FACE_BODY, FACE_MEDIUM, FACE_BOLD] { let _ = w.font_features(face, "tnum") }
 }
 
-priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost } {
-    let font_dir = std.sys.Env.var("ISOCAST_FONTS") ?? ""
-    let socket = if demo_only { "" } else { std.sys.Env.var("ISOCAST_SOCKET") ?? "" }
-    let a = App { model: if socket.is_empty() { demo_at(wall_ms()) } else { Model { mode: .Live, socket: socket.clone(), templates: isocast.templates.list(), now_ms: wall_ms() } } }
-    if socket.is_empty() { prime(mut a.model) }
-    a.layouts = layouts_path(!socket.is_empty())
-    if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
-    let link: Option<Link> = if socket.is_empty() { .None } else {
-        match try connect(socket) {
-            .Ok(l) => .Some(l)
-            .Err(e) => { a.model.note = "Can't reach isocastd at $socket: ${e.message()}"; .None }
+/// The two ends of the desktop's own line: ours to read, and the one it writes to.
+priv fn desktop_pair() -> (Option<Link>, Option<Link>) needs { std.os.Libc } {
+    match try std.os.unix_pair_nonblocking() {
+        .Ok(pair) => {
+            let (ours, native) = move pair
+            (.Some(Link { fd: move ours, path: "desktop" }), .Some(Link { fd: move native, path: "desktop" }))
         }
+        .Err(_) => (.None, .None)
     }
-    if link is .Some(l) {
-        a.fd = l.raw()
-        let out = start_live(mut a.model)
-        let _ = send_all(mut a, mut link, move out)
-    } else if socket.is_empty() {
-        a.model.note = if demo_only { "Sample show" } else { "Sample show. Set ISOCAST_SOCKET to control isocastd." }
-    }
+}
+
+priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost, UiDesktop } {
+    let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
+    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: file_path(std.sys.Env.var("ISOCAST_SOCKET"), std.sys.Env.var("HOME"), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    if demo_only { prime(mut a.model) }
+    a.layouts = layouts_path(!demo_only)
+    if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
+    let (desktop, theirs) = desktop_pair()
+    if desktop is .Some(l) { a.wake = l.raw() }
+    if theirs is .Some(l) { a.model.docked = UiDesktop.open(l.raw()) }
+    let link: Option<Link> = .None
+    // Before the window opens, so a cold start waits for the slower of the two and not for both.
+    relink(mut a, mut link)
+    if demo_only { a.model.note = "Sample show" }
+    else if a.model.socket.is_empty() { a.model.engine = .Down; a.model.engine_why = "Set HOME or ISOCAST_SOCKET to say where its socket is" }
+    else if link.is_none() { UiDesktop.start_engine(a.model.socket) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_fonts(fonts(font_dir))
     let attached = false
     let meters_env = std.sys.Env.var("ISOCAST_METERS") ?? ""
     let bound = ""
+    let words = ""
     let placed: Vec<Placement> = []
-    while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, move msg, mut cmds) }) {
+    while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, desktop, move msg, mut cmds) }) {
         if !attached && r.is_open(ui.app.MAIN) {
             attached = true
             a.model.native = UiSurfaceHost.attach(r.window_handle(ui.app.MAIN), font_dir)
@@ -262,6 +306,11 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             if a.model.native && a.model.mode is .Demo { let _ = UiSurfaceHost.meter_source("") }
             let _ = r.with_window(ui.app.MAIN) { w => tabular(mut w) }
             r.invalidate(ui.app.MAIN)
+        }
+        if attached {
+            let now = menu_words(a.model)
+            if now != words { UiDesktop.menus(now); words = now }
+            UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
         }
         if !a.model.native { continue }
         bind_meters(mut a.model, meters_env, mut bound)
@@ -279,16 +328,25 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
     }
     keep_layouts(mut a)
+    UiDesktop.close()
     if a.model.native { UiSurfaceHost.detach() }
-    close_link(move link) catch { e => std.sys.Stdio.eprintln("isocast-ui: closing the daemon socket: ${e.message()}") }
+    close_link(move desktop)
+    close_link(move theirs)
+    close_link(move link)
     0u8
 }
 
-/// Points the meter layers at the block the daemon's status names, or at
-/// ISOCAST_METERS when it names none; once per name.
+/// Points the meter layers at the block the engine's status names, or at ISOCAST_METERS
+/// when it names none; once per name. The sample has made-up levels.
 priv fn bind_meters(mut m: Model, env: str, mut bound: str) needs { UiSurfaceHost } {
-    let name = if m.meter_shm.is_empty() { env.clone() } else { m.meter_shm.clone() }
-    if !(m.mode is .Live) || name.is_empty() || name == bound { return }
+    if m.mode is .Demo {
+        if !bound.is_empty() { let _ = UiSurfaceHost.meter_source("") }
+        bound = ""
+        return
+    }
+    // Nobody has a block called this, so its meters stay down.
+    let name = if !m.meter_shm.is_empty() { m.meter_shm.clone() } else if env.is_empty() { "/none" } else { env.clone() }
+    if name == bound { return }
     bound = name.clone()
     if !UiSurfaceHost.meter_source(name) { m.note = "Can't read meters at $name (needs a /name owned by you, mode 0600)" }
 }
@@ -353,6 +411,28 @@ pub fn scenarios() -> Vec<(str, Model)> {
     out.push(("templates", after([.Templates])))
     out.push(("connect", after([.Connect])))
     out.push(("slides", after([.Slides, .Slide(.Go { item: 0, slide: 2 }), .Slide(.Preset("Two minutes"))])))
+    // A cold start, with nothing to show yet; then no engine at all.
+    let cold = Model { mode: .Live, socket: "s", engine: .Starting, templates: isocast.templates.list(), now_ms: 1000 }
+    out.push(("starting", cold.clone()))
+    cold.engine = .Down
+    cold.engine_why = "It isn't answering. Its log is ~/Library/Application Support/Isocast/isocastd.log"
+    out.push(("offline", cold.clone()))
+    // One that went away mid-show leaves the show as it was.
+    let lost = after([.Desk(.Daylight), .Desk(.Open(1)), .Record])
+    lost.mode = .Live
+    lost.up_ms = 1000
+    let _ = lose_engine(mut lost)
+    out.push(("offline-daylight", move lost))
+    let quit = after([.Record])
+    quit.mode = .Live
+    quit.connected = true
+    quit.now_ms = 65000
+    let _ = update(mut quit, .QuitAsk)
+    out.push(("quit", quit.clone()))
+    quit.desk.daylight = true
+    let _ = update(mut quit, .QuitStop)
+    quit.now_ms += FINISH_MS
+    out.push(("quit-daylight", move quit))
     let remote = after([.Connect, .ConnectTab(.Remote), .Remote(.Pair)])
     remote.now_ms = 7000
     out.push(("remote", move remote))
@@ -366,8 +446,8 @@ pub fn scenarios() -> Vec<(str, Model)> {
     out
 }
 
-priv fn snapshots(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
-    let font_dir = std.sys.Env.var("ISOCAST_FONTS") ?? ""
+priv fn snapshots(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, UiDesktop } {
+    let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
     std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("isocast-ui: can't create $dir: $e"); return 1u8 } }
     let failed = 0u64
     let sizes: Vec<(f32, f32)> = [(1280.0, 800.0), (1440.0, 900.0)]
@@ -433,9 +513,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         }
     }
     if !snapshot.is_empty() {
-        return provide { ui.WindowHost, UiSurfaceHost.Noop } { snapshots(snapshot) }
+        return provide { ui.WindowHost, MacDesktop, UiDesktop.Mac } { snapshots(snapshot) }
     }
-    provide { std.os.Libc, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac } { run_app(demo_only) }
+    provide { std.os.Libc, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac } { run_app(demo_only) }
 }
 
 test "request lines are JSON-RPC 2.0 with an id and one newline" {
@@ -454,7 +534,7 @@ test "partial lines wait in the inbox for the rest" {
 }
 
 test "a socket round trip: calls go out as lines and replies update the model" {
-    provide { std.os.Libc, std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host, UiDesktop.Noop } {
         let (near, far) = std.os.unix_pair_nonblocking()?
         let a = App { model: Model { templates: isocast.templates.list() } }
         let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
@@ -472,19 +552,18 @@ test "a socket round trip: calls go out as lines and replies update the model" {
         assert a.model.rec is .Recording && a.model.program == "live" && a.model.connected
         assert (try std.os.close(move far)).is_ok()
         assert !read_link(mut a, mut link)
-        assert link.is_none() && !a.model.connected && a.model.rec is .Idle && a.model.note.starts_with("Lost isocastd")
+        assert link.is_none() && !a.model.connected && a.model.rec is .Idle && a.model.problem == "The engine stopped during a recording"
         // Nothing listens there yet, so it stays offline and says so until something does.
         a.model.socket = "/nonexistent/isocast.sock"
         relink(mut a, mut link)
-        assert link.is_none() && a.fd < 0 && a.model.pending.is_empty() && a.model.note.starts_with("Lost isocastd")
-        a.model.mode = .Live
-        assert update(mut a.model, .Record).is_empty() && a.model.rec is .Idle && a.model.note == "isocastd is offline"
-        assert (try close_link(move link)).is_ok()
+        assert link.is_none() && a.fd < 0 && a.model.pending.is_empty() && a.model.engine is .Starting
+        assert update(mut a.model, .Record).is_empty() && a.model.rec is .Idle && a.model.note == "The engine is still starting"
+        close_link(move link)
     }
 }
 
 test "a daemon that stops reading holds up nothing, and gets every request once it reads again" {
-    provide { std.os.Libc, std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host, UiDesktop.Noop } {
         let (near, far) = std.os.unix_pair_nonblocking()?
         let a = App { model: Model { mode: .Live } }
         let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
@@ -502,7 +581,7 @@ test "a daemon that stops reading holds up nothing, and gets every request once 
         }
         assert n == 3000 && a.outbox.is_empty() && link.is_some()
         assert (try std.os.close(move far)).is_ok()
-        assert (try close_link(move link)).is_ok()
+        close_link(move link)
     }
 }
 
@@ -527,9 +606,27 @@ test "layouts are written whole, for their owner only, and open again as they we
     }
 }
 
+test "an empty setting counts as none, and paths then come from the Library or the app" {
+    for set in [Option<str>.None, .Some("")] {
+        assert file_path(set, .Some("/Users/x"), "isocastd.sock") == "/Users/x/Library/Application Support/Isocast/isocastd.sock"
+        assert file_path(set, .None, "layouts.txt").is_empty() && file_path(set, .Some(""), "layouts.txt").is_empty()
+    }
+    assert file_path(.Some("/t/s.sock"), .Some("/Users/x"), "isocastd.sock") == "/t/s.sock"
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/isocast-ui-fonts-${std.time.wall_ns()}"
+        let program = "$dir/Isocast.app/Contents/MacOS"
+        assert fonts_folder("", "$dir/none", program).is_empty()
+        write_private("$dir/Isocast.app/Contents/Resources/fonts/${font_files()[0].file}", "x")?
+        write_private("$dir/own/fonts/${font_files()[0].file}", "x")?
+        assert fonts_folder("", "$dir/none", "$dir/Isocast.app/Contents/Resources") == "$dir/Isocast.app/Contents/Resources/../Resources/fonts"
+        assert fonts_folder("", "$dir/own", program) == "$dir/own/fonts" && fonts_folder("/f", "$dir/own", program) == "/f"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 32
+    assert s.len() == 37
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live
