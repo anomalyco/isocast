@@ -637,21 +637,51 @@ try {
                 $dst = if ($OutDir) { $OutDir } else { Join-Path $dir 'out' }
                 $built = Join-Path (Join-Path $scratch 'ctl') 'isocast-ctl.exe'
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $built) | Out-Null
-                Push-Location -LiteralPath $dir
+                $ws = Join-Path $scratch 'ctl-ws'
+                $app = Join-Path $ws 'ctl'
+                New-Item -ItemType Directory -Force -Path $app, "$ws\pkg\isocast", "$ws\pkg\secrets" | Out-Null
+                Copy-Item -LiteralPath "$BloodDir\pkg\tlsx" -Destination "$ws\pkg\tlsx" -Recurse
+                Copy-Item -LiteralPath "$BloodDir\pkg\isocast\remote" -Destination "$ws\pkg\isocast\remote" -Recurse
+                Copy-Item -Path "$BloodDir\pkg\secrets\*.blood" -Destination "$ws\pkg\secrets"
+                Copy-Item -LiteralPath "$BloodDir\pkg\secrets\wincred" -Destination "$ws\pkg\secrets\wincred" -Recurse
+                Copy-Item -Path "$dir\*.blood" -Destination $app
+                Copy-Item -LiteralPath "$dir\native" -Destination "$app\native" -Recurse
+                Copy-Item -LiteralPath "$dir\package.lock" -Destination $ws
+                $manifest = [IO.File]::ReadAllText("$dir\package.blood").Replace('secrets.keychain', 'secrets.wincred')
+                [IO.File]::WriteAllText("$app\package.blood", $manifest)
+                [IO.File]::WriteAllText("$ws\workspace.blood", 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "ctl"] }' + "`n")
+                $commit = if ($env:ISOCAST_BUILD_COMMIT) { $env:ISOCAST_BUILD_COMMIT } else { 'unknown' }
+                if ($commit -cnotmatch '\A[A-Za-z0-9._+-]{1,64}\z' -or
+                    ($commit -eq 'unknown' -and ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION))) {
+                    throw 'Invalid or missing ISOCAST_BUILD_COMMIT for Hello'
+                }
+                $stamp = "namespace isocast_ctl`npriv const BUILD_COMMIT: str = `"$commit`"`n" +
+                         "priv bundle Credentials = { secrets.wincred.Sys, secrets.wincred.Live }`n"
+                [IO.File]::WriteAllText("$app\build.blood", $stamp, [Text.Encoding]::ASCII)
+                $prevRepo = $env:BLOOD_PKG_OFFICIAL_REPO
+                $prevLocal = $env:BLOOD_PKG_ALLOW_LOCAL
+                Push-Location -LiteralPath $ws
                 try {
+                    if ($BloodSrc -and (Test-Path -LiteralPath (Join-Path $BloodSrc '.git') -PathType Container)) {
+                        $env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
+                        $env:BLOOD_PKG_ALLOW_LOCAL = '1'
+                    }
+                    Invoke-Native -Exe $bloodExe -Arguments @('pkg', 'fetch') -Label 'ctl pkg fetch'
                     Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'ctl load'
                     if ($Check) {
-                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'ctl check'
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', 'isocast_ctl') -Label 'ctl check'
                         Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, 'lint', '--dead', '--entry', 'isocast_ctl.main') -Label 'ctl lint'
                     }
                     if ($Test) {
-                        Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'ctl test'
+                        Invoke-BloodTest -Db $db -ExtraArgs @('isocast_ctl') -Label 'ctl test'
                     }
                     Invoke-Native -Exe $bloodExe -Arguments @(
                         '--db', $db, 'build', '--release', '--opt', $opt, '--lto', $lto,
                         'isocast_ctl.main', '-o', $built
                     ) -Label 'isocast-ctl.exe build'
                 } finally {
+                    $env:BLOOD_PKG_OFFICIAL_REPO = $prevRepo
+                    $env:BLOOD_PKG_ALLOW_LOCAL = $prevLocal
                     Pop-Location
                 }
                 Install-Artifact -Src $built -DstDir $dst

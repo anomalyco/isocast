@@ -174,6 +174,15 @@ verify_darwin_bin() {
     echo "error: $(basename "$bin"): expected only libSystem.B.dylib, got: $dylibs" >&2
     exit 1
   fi
+  if [ "$kind" = "ctl" ]; then
+    for lib in $dylibs; do
+      case "$lib" in
+        /usr/lib/libSystem.B.dylib|/System/Library/Frameworks/Security.framework/*|/System/Library/Frameworks/CoreFoundation.framework/*) ;;
+        *) die "isocast-ctl: unexpected dependency $lib" ;;
+      esac
+    done
+    case "$(nm -u "$bin")" in *___getdirentries64*) die "isocast-ctl: private directory import" ;; esac
+  fi
   if [ "$kind" = "nometal" ] && printf '%s\n' "$dylibs" | grep -q 'Metal\.framework'; then
     echo "error: $(basename "$bin"): unexpectedly links Metal.framework" >&2
     exit 1
@@ -550,7 +559,45 @@ run_track() {
         note_skip ctl "Unix-only (POSIX signal/execve and Unix socket IPC)"
         return 0
       fi
-      run_simple_bin ctl "$BLOOD_DIR/ctl" isocast_ctl.main isocast-ctl z libsystem
+      echo "==> [ctl]"
+      dir="$SCRATCH/ctl-ws"
+      mkdir -p "$dir/pkg/isocast" "$dir/ctl"
+      cp -R "$BLOOD_DIR/pkg/tlsx" "$BLOOD_DIR/pkg/secrets" "$dir/pkg/"
+      cp -R "$BLOOD_DIR/pkg/isocast/remote" "$dir/pkg/isocast/"
+      prune_pkg_leaves "$dir/pkg"
+      cp -R "$BLOOD_DIR/ctl/native" "$BLOOD_DIR/ctl/"*.blood "$dir/ctl/"
+      cp "$BLOOD_DIR/ctl/package.lock" "$dir/package.lock"
+      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "ctl"] }\n' > "$dir/workspace.blood"
+      (
+        cd "$dir"
+        provider=keychain
+        if [ "$OS" = Linux ]; then provider=secretservice; fi
+        sed "s/secrets.keychain/secrets.$provider/" "$BLOOD_DIR/ctl/package.blood" > ctl/package.blood
+        commit=${ISOCAST_BUILD_COMMIT:-unknown}
+        case "$commit" in *[!A-Za-z0-9._+-]*) die "invalid ISOCAST_BUILD_COMMIT" ;; esac
+        [ "${#commit}" -le 64 ] || die "build commit too long for Hello"
+        if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
+          die "release requires ISOCAST_BUILD_COMMIT"
+        fi
+        printf 'namespace isocast_ctl\npriv const BUILD_COMMIT: str = "%s"\npriv bundle Credentials = { secrets.%s.Sys, secrets.%s.Live }\n' \
+          "$commit" "$provider" "$provider" > ctl/build.blood
+        if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
+          export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC" BLOOD_PKG_ALLOW_LOCAL=1
+        fi
+        "$BLOOD" pkg fetch
+        "$BLOOD" --all-errors load .
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" --all-errors check isocast_ctl
+          "$BLOOD" lint --dead --entry isocast_ctl.main
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast_ctl
+        fi
+        "$BLOOD" build --release --opt "${BLOOD_OPT:-z}" --lto "${BLOOD_LTO:-full}" isocast_ctl.main -o "$dir/isocast-ctl"
+      )
+      finalize_bin "$dir/isocast-ctl" ctl
+      install_file "$dir/isocast-ctl" 0755 "${OUT_DIR:-$BLOOD_DIR/ctl/out}"
+      note_ran ctl
       ;;
     flac)
       if [ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ]; then

@@ -26,6 +26,8 @@ pub struct App {
     pub prefs_due: bool = false
     /// Text on its way to the clipboard.
     pub copy: str = ""
+    /// A pairing invitation on its way there, wiped once it's been handed over.
+    pub invite: str = ""
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
@@ -157,6 +159,7 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
             .Layouts(text) => { if !a.layouts.is_empty() { a.unsaved = text } }
             .Prefs => a.prefs_due = true
             .Copy(text) => a.copy = text
+            .CopyInvite(code) => a.invite = code
             .Engine => UiDesktop.start_engine(a.model.socket)
             .Link => relink(mut a, mut link)
             .Identity => UiDesktop.ask_identity()
@@ -404,6 +407,14 @@ priv fn bind_keys(m: Model, mut w: ui.Window, mut held: Vec<Global>) needs { ui.
     held = want
 }
 
+/// Gives the waiting invitation to `put`, which says whether the clipboard took it, and wipes this copy.
+priv fn copy_invite(mut a: App, put: |str| -> bool) {
+    let code = std.mem.take(mut a.invite)
+    let ok = put(code)
+    invite_copied(mut a.model, code, ok)
+    std.text.zeroize(mut code)
+}
+
 priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host } {
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
     let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
@@ -450,6 +461,14 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         if !a.copy.is_empty() {
             let text = std.mem.take(mut a.copy)
             let _ = r.with_window(ui.app.MAIN) { w => { if !w.clipboard_write(text) { a.model.set.bug.copied = false; a.model.set.failed = "Can't copy the path" } } }
+        }
+        if !a.invite.is_empty() {
+            copy_invite(mut a) { code =>
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN) { w => ok = w.clipboard_write(code) }
+                ok
+            }
+            r.invalidate(ui.app.MAIN)
         }
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
@@ -658,6 +677,21 @@ priv fn answer_screens() -> Vec<(str, Model)> {
     out.push(("pair-cancelling", pair.clone()))
     lose_pair(mut pair)
     out.push(("pair-stuck", move pair))
+    let invite = after([.Connect, .ConnectTab(.Remote)])
+    invite.mode = .Live
+    invite.connected = true
+    invite.now_ms = 7000
+    let code = sample_invitation()
+    invite.remote.pair = .Some(PairWindow { code: code.clone(), until_ms: 120000 })
+    out.push(("pair-invitation", invite.clone()))
+    invite_copied(mut invite, code, false)
+    out.push(("pair-invitation-failed", invite.clone()))
+    invite.desk.daylight = true
+    invite_copied(mut invite, code, true)
+    out.push(("pair-invitation-daylight", invite.clone()))
+    let _ = update(mut invite, .Remote(.CancelPair))
+    lose_pair(mut invite)
+    out.push(("pair-invitation-stuck-daylight", move invite))
     out.push(("settings-search", after([.Settings, .Form(.Typed { to: "find:", text: "bitrate" })])))
     out.push(("settings-search-none", after([.Settings, .Form(.Typed { to: "find:", text: "teleport" })])))
     let sign = after([.Settings, .Set(.Page(.Stream)), .Form(.Typed { to: "account:0/title", text: "Weekly Show #113" })])
@@ -920,6 +954,40 @@ test "a daemon that stops reading holds up nothing, and gets every request once 
     }
 }
 
+test "an invitation is copied whole, a clipboard that won't take it is said by its own window, and cancelling still names it" {
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop } {
+        let a = App { model: Model { mode: .Live, connected: true, now_ms: 1000 } }
+        a.model.remote.enabled = true
+        a.model.set.bug = Bug { path: "/l/isocast-7.zip", copied: true }
+        let link: Option<Link> = .None
+        let code = sample_invitation()
+        let window = jo([("code", js(code)), ("expires_at", jn(1798700000123u64))])
+        apply_pair_window(mut a.model, window)
+        for took in [false, true] {
+            assert !send_all(mut a, mut link, update(mut a.model, .Remote(.CopyInvite))) && a.invite == code && a.copy.is_empty()
+            copy_invite(mut a) { text => text == code && took }
+            assert a.invite.is_empty() && a.model.remote.pair is .Some(w) && w.copied == .Some(took) && w.code == code
+            assert a.model.set.bug.copied && a.model.set.failed.is_empty() && a.model.note.is_empty()
+        }
+        // Another window starts over, and an answer about the one before says nothing about it.
+        apply_pair_window(mut a.model, jo([("code", js("$code="))]))
+        invite_copied(mut a.model, code, true)
+        assert a.model.remote.pair is .Some(w) && w.copied.is_none()
+        apply_pair_window(mut a.model, window)
+        invite_copied(mut a.model, code, true)
+        let cancel = update(mut a.model, .Remote(.CancelPair))
+        assert params_of(cancel, "remote_pair_cancel").encode() == "{\"code\":\"$code\",\"expires_at\":1798700000123}"
+        assert a.model.remote.pair is .Some(w) && w.copied.is_none() && w.closing > 0
+        // Nothing to copy from one being closed, one that wouldn't close, or a code short enough to type.
+        assert update(mut a.model, .Remote(.CopyInvite)).is_empty()
+        lose_pair(mut a.model)
+        assert update(mut a.model, .Remote(.CopyInvite)).is_empty()
+        apply_pair_window(mut a.model, jo([("code", js("482913"))]))
+        assert update(mut a.model, .Remote(.CopyInvite)).is_empty()
+        close_link(move link)
+    }
+}
+
 priv fn private_layout(path: str) -> bool needs { std.sys.Fs, WinPipe } fails { std.sys.IoError } {
     if std.os.target() is .Windows { return WinPipe.is_private(path) }
     (std.sys.Fs.stat(path)?).mode & 0o777u16 == 0o600u16
@@ -1007,7 +1075,7 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 120
+    assert s.len() == 124
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live

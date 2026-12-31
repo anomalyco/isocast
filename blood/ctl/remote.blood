@@ -1,0 +1,220 @@
+/// The public store contains only SPKIs and display metadata. The credential
+/// holds the exact certificate and PKCS#8 returned by the TLS provider.
+namespace isocast_ctl
+
+priv fn certificate_spki(der: Vec<u8>) -> [u8] from { der } fails { CommandError } {
+    let cert = tls.Cert.parse(der) ?? fail failed("invalid X.509 certificate")
+    if !(cert.key is .Ed25519 { .. }) { fail failed("expected an Ed25519 certificate") }
+    der.view_span(cert.spki)
+}
+
+priv fn certificate_pin(der: Vec<u8>) -> isocast.remote.Fingerprint fails { CommandError } {
+    isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(certificate_spki(der)?))
+}
+
+priv fn public_identity(der: Vec<u8>, label: str) -> std.json.Value fails { CommandError } {
+    let spki = certificate_spki(der)?
+    object([("id", js(std.enc.hex_32(std.crypto.sha256(spki)))), ("name", js(label)),
+        ("spki", js(std.enc.base64_str(spki, .Standard)))])
+}
+
+priv fn account_key(path: str) -> secrets.Key needs { std.sys.Fs } fails { CommandError } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    let dir = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent.clone() }) ?? fail failed("invalid client directory")
+    let name = std.path.file_name_in(flavor, path) ?? fail failed("invalid client path")
+    let account = std.enc.hex_32(std.crypto.sha256(std.path.join_in(flavor, dir, name)))
+    secrets.Key.new("dev.isocast.remote.client.v2", account) ?? fail failed("invalid client key account")
+}
+
+// Borrow the literal JSON bytes so the ticket never enters an immutable string.
+// The engine emits unescaped hex and base64. Reject anything else.
+priv fn export_invitation(path: str, window: std.json.DocNode) needs { Native } fails { CommandError } {
+    let node = window.get("code") ?? fail failed("missing pairing invitation")
+    let quoted = node.raw_bytes()
+    if quoted.len() < 2 || quoted[0] != '"' || quoted[quoted.len()-1] != '"' { fail failed("invalid pairing invitation") }
+    let raw = quoted[1..(quoted.len()-1)]
+    let der = invitation(raw) ?? fail failed("invalid pairing invitation")
+    let _ = certificate_pin(der)?
+    let data = std.bytes.Bytes.with_capacity(raw.len()+1)
+    data.push_bytes(raw)
+    data.push_byte('\n')
+    let result = Native.key_create(path, data.view_of())
+    data.zeroize()
+    if result != 0 { fail failed("cannot create private invitation; choose a new local file for --output") }
+}
+
+priv fn file_store() -> bool needs { std.sys.Env } fails { CommandError } {
+    let system = if std.os.windows() { "wincred" } else if std.os.linux() { "secretservice" } else { "keychain" }
+    let store = std.sys.Env.var_non_empty("ISOCAST_SECRET_STORE") ?? system
+    if store == "file" { return true }
+    if store != system { fail failed("ISOCAST_SECRET_STORE must be $system or file") }
+    false
+}
+
+priv fn load_secret(path: str) -> Option<secrets.Secret>
+    needs { Native, std.sys.Env, std.sys.Fs, secrets.Secrets } fails { CommandError }
+{
+    if file_store()? {
+        let data = Vec.filled(2561, 0u8)
+        defer data.zeroize()
+        let n = Native.key_read("$path.key", mut data.view_of_mut())
+        if n < 0 { fail failed("cannot read client key: expected a private, owner-only regular file") }
+        if n == 0 { return .None }
+        return .Some(secrets.Secret.new(data[0..n.to_u64()]))
+    }
+    let key = account_key(path)?
+    secrets.Secrets.get(key) ?? fail failed("cannot read client key from OS store")
+}
+
+priv fn save_identity(path: str, id: tlsx.Identity)
+    needs { Native, std.sys.Env, std.sys.Fs, secrets.Secrets } fails { CommandError }
+{
+    let der = id.cert_chain_der[0]
+    let raw = Vec.with_capacity<u8>(2560)
+    defer raw.zeroize()
+    if 2 + der.len() + id.key_pkcs8_der.expose_bytes().len() > 2560 { fail failed("client identity too large") }
+    raw.push_u16_be(der.len().to_u16())
+    raw.push_bytes(der)
+    raw.push_bytes(id.key_pkcs8_der.expose_bytes())
+    if file_store()? {
+        if Native.key_create("$path.key", raw) != 0 { fail failed("cannot create private client key") }
+        return
+    }
+    let secret = secrets.Secret.new(raw)
+    defer secret.wipe()
+    let key = account_key(path)?
+    secrets.Secrets.set(key, secret) ?? fail failed("cannot save client key to OS store")
+}
+
+priv fn client_identity(path: str, expected: str, create: bool) -> tlsx.Identity
+    needs { Native, std.sys.Env, std.sys.Fs, tlsx.awslc.Sys, secrets.Secrets } fails { CommandError }
+{
+    let saved = load_secret(path)?
+    if move saved is .Some(blob) {
+        defer blob.wipe()
+        let raw = blob.expose()
+        if raw.len() < 4 || raw.len() > 2560 { fail failed("invalid client key") }
+        let end = 2 + std.bytes.load_u16_be(raw, 0).to_u64()
+        if end >= raw.len() { fail failed("invalid client certificate length") }
+        let der = raw[2..end].to_vec()
+        let pin = certificate_pin(der)?
+        if !expected.is_empty() && pin.hex() != expected { fail failed("client key does not match saved identity") }
+        return tlsx.Identity { cert_chain_der: [move der], key_pkcs8_der: std.crypto.Secret.new(raw[end..raw.len()].to_vec()) }
+    }
+    if !create || !expected.is_empty() { fail failed("client key unavailable; no key was replaced") }
+    let id = tlsx.awslc.generate_client_ed25519() ?? fail failed("cannot generate client identity")
+    errdefer id.wipe()
+    save_identity(path, id)?
+    move id
+}
+
+// Validate the key pair in AWS-LC, even for the offline identity command.
+// A missing or corrupt credential must never silently rotate a public id.
+priv fn show_identity(mut ctx: Ctx, path: str) -> std.json.Value
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CommandError }
+{
+    let lock = acquire_lock(sibling_lock(path, "lock"))?
+    defer std.sys.close_quiet(move lock)
+    let store = load_trust(mut ctx, path)?
+    let saved = arg_get(store.other, "identity")
+    let id = client_identity(path, text(saved, "id"), true)?
+    let cfg = tlsx.ServerConfig { identity: move id, min_version: .Tls13 }
+    defer cfg.wipe()
+    let check = tlsx.Tls.open_server(cfg) ?? fail failed("invalid client key pair")
+    tlsx.Tls.close(move check)
+    if !saved.is_null() { return saved }
+    let public = public_identity(cfg.identity.cert_chain_der[0], "Controller")?
+    arg_put(mut store.other, "identity", public)
+    save_trust(path, mut store)?
+    public
+}
+
+priv fn invitation(raw: [u8]) -> Vec<u8> fails { CommandError } {
+    if raw.len() < 34 || raw.len() > 4096 || raw[32] != ':' { fail invalid_arg("expected an isocast/2 invitation on stdin") }
+    for b in raw[0..32] {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') {
+            fail invalid_arg("invalid pairing ticket")
+        }
+    }
+    std.enc.base64_decode_vec(raw[33..raw.len()], .Standard) ?? fail invalid_arg("invalid pairing certificate")
+}
+
+priv fn pair_engine(mut ctx: Ctx, p: Params) -> std.json.Value
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process }
+    fails { CommandError }
+{
+    let host = arg_strval(p, "host")
+    if !arg_has(p, "code_stdin") || host.is_empty() || arg_has(p, "show") {
+        fail invalid_arg("use HOST:PORT --code-stdin [--name NAME] or --show; never put a code in argv")
+    }
+    let address = endpoint_key(object([("address", js(host))]))?
+    let name = if arg_has(p, "name") { arg_strval(p, "name") } else { "Controller" }
+    if arg_has(p, "name") && name.is_empty() { fail invalid_arg("empty device name") }
+    let input = if std.sys.Stdio.is_tty(0) {
+        std.sys.Tty.prompt_no_echo("Pairing code: ", 4096) ?? fail failed("cannot read pairing code")
+    } else {
+        let .Ok(bytes) = read_stdin_bounded(4098) else { fail failed("cannot read pairing code") }
+        bytes
+    }
+    defer input.zeroize()
+    let raw = std.bytes.trim_ascii(input.view_of())
+    let der = invitation(raw)?
+    let pin = certificate_pin(der)?
+    let labels = isocast.remote.TrustStore.new()
+    labels.add(pin, name, .Operator) ?? fail invalid_arg("invalid device name")
+    let path = store_path()
+    let public = show_identity(mut ctx, path)?
+    let lock = acquire_lock(sibling_lock(path, "lock"))?
+    defer std.sys.close_quiet(move lock)
+    let store = load_trust(mut ctx, path)?
+    if text(arg_get(store.other, "identity"), "id") != text(public, "id") { fail failed("client identity changed") }
+    for peer in store.peers {
+        if endpoint_key(peer)? == address && text(peer, "id") != pin.hex() {
+            fail failed("this address has a different pin; explicitly forget the old identity first")
+        }
+    }
+    let id = client_identity(path, text(public, "id"), false)?
+    let conn = open_tunnel(address, der, move id, raw[0..32], name)?
+    // Only an accepted ticket gets a Hello. Ask that authenticated engine
+    // for its own display name; --name labels this controller at the engine.
+    if std.mem.replace(mut ctx.conn.tunnel, .Some(move conn)) is .Some(old) { retire(move old) }
+    let reply = call_no_params(mut ctx, "remote_status")
+    conn_close(mut ctx.conn)
+    if !reply.ok { fail failed("no authenticated pairing confirmation") }
+    let .Ok(doc) = parse_doc(reply.result.view_of()) else { fail failed("invalid pairing confirmation") }
+    let .Some(server) = doc.root().get("identity") else { fail failed("missing engine identity") }
+    if j_str(server, "id") != pin.hex() { fail failed("engine identity mismatch") }
+    let alias = j_str(server, "name")
+    labels.rename(pin, alias) ?? fail failed("invalid engine name")
+    if std.bytes.find(alias, 0, alias.len(), raw[0..32]) < alias.len() { fail failed("invalid engine name") }
+    let peer = public_identity(der, alias)?
+    let row = object([("id", field(peer, "id")), ("name", field(peer, "name")), ("spki", field(peer, "spki")),
+        ("address", js("tls://$address")), ("paired_at", ju(std.time.wall_ns().to_u64() / 1000000000)), ("last_seen", .Null)])
+    store.peers.retain { old => text(old, "id") != pin.hex() }
+    store.peers.push(row.clone())
+    write_private("$path.${pin.hex()}.crt", std.enc.base64_str(der, .Standard))?
+    save_trust(path, mut store)?
+    row
+}
+
+test "remote pairing rejects bare tickets, malformed hex and oversized invitations" {
+    assert (try invitation("1234567890abcdef1234567890abcdef")).is_err()
+    assert (try invitation("1234567890abcdef1234567890abcdeg:AQID")).is_err()
+    assert (try invitation("1234567890abcdef1234567890abcdef:!")).is_err()
+    let raw = [0u8; 4097]
+    assert (try invitation(raw)).is_err()
+    let bad = invitation("1234567890abcdef1234567890abcdef:AQID")?
+    assert (try certificate_pin(bad)).is_err()
+}
+
+test "pinned targets match a normalized saved address and reject ambiguity" {
+    let a = object([("name", js("deck")), ("id", js("a")), ("address", js("tls://Example:47470"))])
+    let b = object([("name", js("Example")), ("id", js("b")), ("address", js("tls://other:47470"))])
+    let store = Trust { peers: [a, b] }
+    assert peer_index(store, "example:047470", false)? == 0
+    assert peer_index(store, "tls://EXAMPLE", false)? == 0
+    assert (try peer_index(store, "Example", false)).is_err()
+    assert (try peer_index(store, "example", true)).is_err()
+    assert (try peer_index(store, "other:8080", false)).is_err()
+}

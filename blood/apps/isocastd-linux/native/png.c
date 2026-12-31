@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -139,11 +140,63 @@ static size_t zlib_deflate(const uint8_t *raw, size_t n, size_t stride,
     return 6 + o.len;
 }
 
+static size_t image_base64(const uint8_t *data, size_t size, uint8_t *out, size_t cap) {
+    if (size > (cap / 4) * 3) return 0;
+    size_t used = 0;
+    for (size_t i = 0; i < size; i += 3) {
+        uint32_t x = (uint32_t)data[i] << 16;
+        if (i + 1 < size) x |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < size) x |= data[i + 2];
+        out[used++] = (uint8_t)alphabet[x >> 18];
+        out[used++] = (uint8_t)alphabet[(x >> 12) & 63];
+        out[used++] = i + 1 < size ? (uint8_t)alphabet[(x >> 6) & 63] : '=';
+        out[used++] = i + 2 < size ? (uint8_t)alphabet[x & 63] : '=';
+    }
+    return used;
+}
+
+// GdkPixbuf also handles JPEG input in media.c. Keep its registered GObject
+// types resident without adding a link-time dependency on the desktop stack.
+static size_t jpeg_base64(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, size_t cap) {
+    void *lib = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    if (!lib) return 0;
+    void *(*create)(const uint8_t *, int, int, int, int, int, int, void (*)(uint8_t *, void *), void *) =
+        dlsym(lib, "gdk_pixbuf_new_from_data");
+    int (*save)(void *, char **, size_t *, const char *, char **, char **, void **) =
+        dlsym(lib, "gdk_pixbuf_save_to_bufferv");
+    void (*unref)(void *) = dlsym(lib, "g_object_unref");
+    void (*release)(void *) = dlsym(lib, "g_free");
+    size_t used = 0, size = 0;
+    if (!create || !save || !unref || !release) goto done;
+    uint8_t *rgb = malloc((size_t)w * h * 3);
+    if (!rgb) goto done;
+    // Discarding alpha from premultiplied BGRA composites onto black.
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        rgb[3*i] = src[4*i+2];
+        rgb[3*i+1] = src[4*i+1];
+        rgb[3*i+2] = src[4*i];
+    }
+    void *pix = create(rgb, 0, 0, 8, (int)w, (int)h, (int)w * 3, NULL, NULL);
+    if (pix) {
+        char *data = NULL;
+        if (save(pix, &data, &size, "jpeg", NULL, NULL, NULL)) {
+            used = image_base64((const uint8_t *)data, size, out, cap);
+            release(data);
+        }
+        unref(pix);
+    }
+    free(rgb);
+done:
+    dlclose(lib);
+    return used;
+}
+
 // PNG with Sub-filtered scanlines and fixed-Huffman DEFLATE (stored fallback when
 // incompressible). The RPC expects base64 bounded by the caller's reply budget.
 uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
                  bool jpeg, uint8_t *out, size_t cap) {
-    if (jpeg || !w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
+    if (!w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
+    if (jpeg) return jpeg_base64(src, w, h, out, cap);
     size_t max_png = (cap / 4) * 3;
     if (max_png < 64) return 0;
     unsigned channels = 3;
@@ -198,7 +251,7 @@ uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
         z = stored_z;
     }
     free(raw);
-    if (!z || 57 + z > max_png || ((57 + z + 2) / 3) * 4 > cap) { free(png); return 0; }
+    if (!z || 57 + z > max_png) { free(png); return 0; }
     size_t size = 57 + z;
     memcpy(png, "\x89PNG\r\n\x1a\n", 8);
     be32(png + 16, w); be32(png + 20, h);
@@ -207,16 +260,7 @@ uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
     chunk(png + 8, "IHDR", 13);
     chunk(png + 33, "IDAT", (uint32_t)z);
     chunk(png + 45 + z, "IEND", 0);
-    size_t used = 0;
-    for (size_t i = 0; i < size; i += 3) {
-        uint32_t x = (uint32_t)png[i] << 16;
-        if (i + 1 < size) x |= (uint32_t)png[i + 1] << 8;
-        if (i + 2 < size) x |= png[i + 2];
-        out[used++] = (uint8_t)alphabet[x >> 18];
-        out[used++] = (uint8_t)alphabet[(x >> 12) & 63];
-        out[used++] = i + 1 < size ? (uint8_t)alphabet[(x >> 6) & 63] : '=';
-        out[used++] = i + 2 < size ? (uint8_t)alphabet[x & 63] : '=';
-    }
+    size_t used = image_base64(png, size, out, cap);
     free(png);
     return used;
 }

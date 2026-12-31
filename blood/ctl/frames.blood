@@ -8,7 +8,7 @@ priv fn fill_frames(mut c: Conn, n: u64, until: u64) -> bool
     needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError }
 {
     while c.rx.len() < n {
-        let got = receive(c.fd, mut c.scratch.slice_mut(0, READ_STEP), until)?
+        let got = conn_read(mut c, READ_STEP, until)?
         if got < 0 { return false }
         if got == 0 { fail failed("lost the frame stream: isocastd closed the connection") }
         c.rx.push_bytes(c.scratch.view_range(0, got.to_u64()))
@@ -139,13 +139,16 @@ priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: 
     }
     let png = format == "png"
     let fps = arg_get(p, "fps").as_u64() ?? 30
-    if png {
+    // The v2 frame and snapshot methods take width; the client paces requests.
+    if png || ctx.conn.target.is_some() {
         let _ = arg_take(mut p, "fps")
+        arg_rename(mut p, "max_width", "width")
+    }
+    if png {
         let target = arg_take(mut p, "target").as_str() ?? "program"
         if target == "preview" { arg_put(mut p, "preview", jb(true)) }
         else if target.starts_with("scene:") { arg_put(mut p, "scene", js(target[6..target.len()].clone())) }
         else if target != "program" { arg_put(mut p, "source", js(target)) }
-        arg_rename(mut p, "max_width", "width")
     }
     let n = 0u64
     while n < limit && std.sys.Clock.now() < until {
@@ -156,12 +159,12 @@ priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: 
         let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
         let reply = call_params(mut ctx, if png { "snapshot" } else { "frame" }, args.view_of(), false)
         if !reply.ok {
-            if std.sys.Clock.now() >= until && reply.err == "timed out waiting for isocastd" { break }
+            if reply.timed_out && std.sys.Clock.now() >= until { break }
             return emit_rpc_err(mut ctx, reply)
         }
         let .Ok(d) = parse_doc(reply.result.view_of()) else { fail failed("unreadable frame") }
         let frame = d.root()
-        if !png && frame.get("seq") is .Some(seq) { arg_put(mut p, "after", seq.to_value()) }
+        if !png && ctx.conn.target.is_none() && frame.get("seq") is .Some(seq) { arg_put(mut p, "after", seq.to_value()) }
         let data = j_str(frame, if png { "png_base64" } else { "jpeg_base64" })
         if data.is_empty() { fail failed("missing frame image") }
         let written = if format == "ndjson" || ctx.g.json {
