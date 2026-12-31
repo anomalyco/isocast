@@ -17,6 +17,14 @@
 #include <string.h>
 #include <stdlib.h>
 
+#if defined(_MSC_VER) && defined(_M_X64)
+// Blood 0.0.28 emits Windows f16 COMDAT helpers without @llvm.compiler.used
+// (anomalyco/blood#13751). Under BLOOD_CPU=generic and --lto full, LLVM 19/20
+// lld-link drops them before codegen lowers pkg/ui's f16 casts.
+#pragma comment(linker, "/include:__truncsfhf2")
+#pragma comment(linker, "/include:__extendhfsf2")
+#endif
+
 extern HWND blood_win_hwnd_for_host(uint64_t);
 extern HANDLE ish_channel(const char *, size_t, DWORD, DWORD *);
 extern bool ish_owned_map(HANDLE);

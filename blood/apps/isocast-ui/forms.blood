@@ -21,7 +21,7 @@ pub enum FormMsg {
 }
 
 /// Whether typing for `to` rests before it goes out, because it changes the show and not a draft.
-priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" }
+priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" | "trim" | "vfx" }
 
 /// How long typing rests before a change to the show goes out.
 pub const TYPING_MS: u64 = 600
@@ -154,9 +154,13 @@ priv fn read_number(text: str) -> Option<std.json.Value> {
 }
 
 /// Sends what's been typed about the show itself; the Settings draft already has its own.
-pub fn commit_typing(mut m: Model, mut out: Vec<Cmd>) {
+pub fn commit_typing(mut m: Model, mut out: Vec<Cmd>) { send_typing(mut m, mut out, false) }
+
+/// The same, where half a color goes too or `waits` for the rest of it.
+priv fn send_typing(mut m: Model, mut out: Vec<Cmd>, stays: bool) {
     let all = std.mem.take(mut m.typing)
     for t in all {
+        if half_color(t) { if stays { m.typing.push(t.clone()) }; continue }
         if t.to.starts_with("set:") { m.typing.push(t.clone()); continue }
         let value = if t.number { read_number(t.text) ?? continue } else { js(t.text) }
         give(mut m, mut out, t.to, value)
@@ -164,7 +168,7 @@ pub fn commit_typing(mut m: Model, mut out: Vec<Cmd>) {
 }
 
 /// Whether something typed is waiting to go out.
-pub fn Model.typing_soon(m: Model) -> bool { m.typing.any { t => !t.to.starts_with("set:") } }
+pub fn Model.typing_soon(m: Model) -> bool { m.typing.any { t => !t.to.starts_with("set:") && !half_color(t) } }
 
 pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
     match move msg {
@@ -176,7 +180,7 @@ pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
             if to.starts_with("set:") && read_number(text) is .Some(x) { give(mut m, mut out, to, x) } else { settle_draft(mut m) }
         }
         .Put { to, value } => { commit_typing(mut m, mut out); give(mut m, mut out, to, value) }
-        .Commit => commit_typing(mut m, mut out)
+        .Commit => send_typing(mut m, mut out, true)
         .Open { to, x, y, w } => {
             let same = m.pick is .Some(k) && k.to == to
             m.pick = .None
@@ -329,6 +333,13 @@ priv fn entry(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, hint: str, value:
     let goes = to.clone()
     v.field(key, hint, shown, ui.FieldSpec { w, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Typed { to: goes.clone(), text: s }) }
     if waits(to) { v.on_key(.Enter, ui.Mods {}, .Form(.Commit)) }
+    keeps_arrows(m, mut v)
+}
+
+/// Up and Down in a field here would go on to the window, and move the picked source. A Mac's fields keep them.
+priv fn keeps_arrows(m: Model, mut v: ui.View<Msg>) {
+    if here() is .MacOs || !m.nudges() { return }
+    for key in [ui.KeyIn.Up, .Down] { for shift in [false, true] { v.on_key(key, ui.Mods { shift }, .Nop) } }
 }
 
 /// A number and its unit.
@@ -341,7 +352,37 @@ priv fn number_or(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, none: str, va
     let goes = to.clone()
     v.field(key, none, shown, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Number { to: goes.clone(), text: s }) }
     v.on_key(.Enter, ui.Mods {}, .Form(.Commit))
+    keeps_arrows(m, mut v)
     if !unit.is_empty() { say(mut v, "$key-unit", unit, body(), p.dim) }
+}
+
+/// A color as text, with what it looks like beside it.
+priv fn tint(m: Model, mut v: ui.View<Msg>, p: Pal, hint: str, value: str, to: str) {
+    entry(m, mut v, p, "field", hint, value, .Fixed { pt: 100.0 }, to)
+    let shown = if typed_in(m, to) is .Some(i) { read_color(m.typing[i].text) } else { read_color(value) }
+    let st = v.style(ui.Style { bg: .Some(if shown is .Some(c) { c.1 } else { p.canvas }), radius: 4.0, border_w: 1.0, border: .Some(p.edge) })
+    v.row("look", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st }) { _v => () }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` as a setup has it and as it looks, whether or not its `#` was typed.
+priv fn read_color(text: str) -> Option<(str, ui.Color)> {
+    let digits = color_digits(text) ?? return .None
+    let full = ""
+    for c in digits.chars() { full.push_char(c); if digits.len() < 5 { full.push_char(c) } }
+    if !(digits.len() is 3 | 4 | 6 | 8) { return .None }
+    let rgba = [255u8; 4]
+    let _ = std.enc.hex_decode(full, mut rgba) ?? return .None
+    .Some(("#$digits", ui.Color.from_rgb((rgba[0].to_u32() << 16) | (rgba[1].to_u32() << 8) | rgba[2].to_u32(), rgba[3].to_f32() / 255.0)))
+}
+priv fn color_digits(text: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(text.trim())
+    let digits = t.strip_prefix("#") ?? t
+    if (std.bytes.of_str(digits).all { b => std.text.is_ascii_digit(b) || b >= 97u8 && b <= 102u8 }) { .Some(digits.clone()) } else { .None }
+}
+
+/// Whether a color is still being typed: what's there can be the start of one and isn't one yet.
+priv fn half_color(t: Typed) -> bool {
+    !t.number && (split_to(t.to).0 is "trim" | "vfx") && read_color(t.text).is_none() && !t.text.trim().is_empty() && color_digits(t.text) is .Some(d) && d.len() < 8
 }
 
 /// A few choices side by side.
