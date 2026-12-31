@@ -3,7 +3,7 @@ namespace isocastd
 priv struct Reader { client: u64, id: std.json.Value, query: chat.Query, until: u64 }
 
 priv struct Room {
-    hub: chat.Hub = chat.Hub.new(10000), irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
+    gaps: Vec<u64> = [], hub: chat.Hub = chat.Hub.new(10000), irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
     site: str = "twitch", channel: str = "", source: str = "", width: u32 = 0, height: u32 = 0, size: u32 = 22,
     state: str = "idle", retry: u64 = 0, started: u64 = 0, activity: u64 = 0,
     joined: bool = false, changed: bool = false, last_emit: u64 = 0, shown: u64 = 0,
@@ -27,14 +27,17 @@ priv fn room_config(mut s: Server) needs { Native } {
     if !s.room.source.is_empty() && s.ctl.session.is_some() { return }
     Native.chat_stop()
     Native.chat_paint([], 0, 0)
-    s.room = Room { site, channel, source, width: isocast.proto.dimension(value, "width", 400),
+    if !s.room.channel.is_empty() { chat_gap(mut s.room, Native.wall()) }
+    let old = s.room.clone()
+    s.room = Room { site, channel, source, hub: old.hub, gaps: old.gaps, next: old.next, shown: old.shown,
+        waiters: old.waiters, activity: old.activity, width: isocast.proto.dimension(value, "width", 400),
         height: isocast.proto.dimension(value, "height", 400), size: isocast.proto.dimension(value, "text_size", 22), changed: true }
 }
 
 priv fn sites(room: Room) -> std.json.Value {
     if room.channel.is_empty() { return isocast.proto.array([]) }
     isocast.proto.array([isocast.proto.object([("site", isocast.proto.string(room.site)), ("channel", isocast.proto.string(room.channel)),
-        ("state", isocast.proto.string(room.state))])])
+        ("messages_per_second", isocast.proto.value(0u64)), ("state", isocast.proto.string(room.state))])])
 }
 
 priv fn source_state(room: Room) -> std.json.Value {
@@ -64,14 +67,29 @@ priv fn page_json(room: Room, query: chat.Query) -> std.json.Value {
     for e in page.entries {
         let row = std.json.Value.parse(chat.to_json(e)) ?? .Null
         if e is .Chat(m) {
-            let name = isocast.proto.object([("name", isocast.proto.string(m.author.display_name))])
-            row = isocast.proto.merge_patch(row, isocast.proto.object([("author", name)]))
-        }
+            let roles: Vec<str> = []
+            if m.author.is_mod { roles.push("moderator") }
+            if m.author.is_sub { roles.push("subscriber") }
+            if m.author.is_vip { roles.push("vip") }
+            if m.author.is_broadcaster { roles.push("broadcaster") }
+            let badges = [b.id.clone() for b in m.author.badges]
+            let name = isocast.proto.object([("name", isocast.proto.string(m.author.display_name)),
+                ("roles", isocast.proto.value(roles)), ("badges", isocast.proto.value(badges))])
+            row = isocast.proto.merge_patch(row, isocast.proto.object([("author", name), ("type", isocast.proto.string("message")),
+                ("at", isocast.proto.string(isocast.proto.timestamp(m.ts_ms)))]))
+        } else if e is .Delete { message_id, .. } {
+            row = isocast.proto.merge_patch(row, isocast.proto.object([("type", isocast.proto.string("removed")),
+                ("why", isocast.proto.string("deleted")), ("ids", isocast.proto.array([isocast.proto.string(message_id)]))]))
+        } else if e is .Clear { seq, user_id, .. } {
+            let why = if user_id.is_some() { "user" } else if room.gaps.contains(seq) { "gap" } else { "cleared" }
+            row = isocast.proto.merge_patch(row, isocast.proto.object([("type", isocast.proto.string("removed")),
+                ("why", isocast.proto.string(why)), ("author", isocast.proto.value(user_id)), ("all", isocast.proto.value(user_id.is_none()))]))
+        } else { continue }
         rows.push(row)
     }
     isocast.proto.object([("entries", isocast.proto.array(rows)), ("note", isocast.proto.string(page.note)),
         ("next", isocast.proto.value(page.last_seq)), ("missed", isocast.proto.value(page.missed != 0)),
-        ("sites", sites(room)), ("has_more", isocast.proto.value(page.has_more))])
+        ("sites", sites(room)), ("more", isocast.proto.value(page.has_more)), ("has_more", isocast.proto.value(page.has_more))])
 }
 
 priv fn read_chat(mut room: Room, req: isocast.proto.Request) -> std.json.Value needs { Native } fails { isocast.proto.RpcError } {
@@ -79,7 +97,7 @@ priv fn read_chat(mut room: Room, req: isocast.proto.Request) -> std.json.Value 
     let wait = isocast.proto.get(p, "wait_seconds").as_f64() ?? 0.0
     if wait < 0.0 || wait > 30.0 { fail isocast.proto.invalid("wait_seconds: expected 0..30") }
     let query = chat.Query { include_events: isocast.proto.flag(p, "include_events", true),
-        include_parts: isocast.proto.flag(p, "include_parts", false), after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
+        include_parts: isocast.proto.flag(p, "include_parts", isocast.proto.flag(p, "parts", false)), after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
     if query.limit == 0 || query.limit > 1000 { fail isocast.proto.invalid("limit: expected 1..1000") }
     for site in isocast.proto.strings(isocast.proto.get(p, "sites")) {
         query.sites.push(match site {
@@ -126,6 +144,13 @@ priv fn insert_chat(mut room: Room, event: chat.Event) {
     if room.hub.push(event) is .Some(seq) { room.next = seq }
 }
 
+priv fn chat_gap(mut room: Room, now: u64) {
+    let site = match room.site { "kick" => chat.Site.Kick, "youtube" => chat.Site.YouTube, _ => chat.Site.Twitch }
+    insert_chat(mut room, .Clear { seq: 0, site, channel: room.channel.clone(), user_id: .None, ts_ms: now })
+    room.gaps = [n for n in room.gaps if n+10000 >= room.next]
+    room.gaps.push(room.next)
+}
+
 priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Native } {
     if room.site == "youtube" {
         let page = chat.youtube.parse_live_chat_response(data, room.channel, now) ?? return
@@ -140,7 +165,7 @@ priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Native } {
         room.irc.on_recv(data)
         let text = std.text.from_utf8_slice(data) ?? ""
         if text.contains(" ROOMSTATE #${room.channel}") && !text.contains(" PRIVMSG ") {
-            if room.joined { insert_chat(mut room, .Clear { seq: 0, site: .Twitch, channel: room.channel.clone(), user_id: .None, ts_ms: now }) }
+            if room.joined { chat_gap(mut room, now) }
         } else {
             while room.irc.poll_event() is .Some(entry) {
                 match entry {
@@ -206,7 +231,7 @@ priv fn room_step(mut room: Room, cfg: Settings, now: u64) needs { Native } {
 }
 
 priv fn pump_chat(mut s: Server) needs { Native, typeset.Typeset } {
-    if s.room.channel.is_empty() { return }
+    if s.room.channel.is_empty() && s.room.waiters.is_empty() && s.room.shown == s.room.next { return }
     let now = Native.wall()
     let prev = s.room.next
     room_step(mut s.room, s.cfg, now)

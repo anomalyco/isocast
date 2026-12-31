@@ -1,7 +1,7 @@
 namespace isocastd
 
 priv struct Mux {
-    committed: u64 = 0, tracks: u64,
+    head: u64 = 0, pictures: u64 = 0, committed: u64 = 0, tracks: u64,
     matroska: Option<mkv.Writer> = .None,
     movie: Option<mp4.Movie> = .None, header: Vec<u8> = [], payload: Vec<Vec<u8>> = [],
     ops: Vec<mp4.IoOp> = [], frames: u64 = 0, samples: u64 = 0, delay: u64 = 0,
@@ -9,14 +9,14 @@ priv struct Mux {
 }
 
 priv linear struct Sink {
-    inode: u64 = 0, file: Option<mediaio.File> = .None, path: str, hint: mediaio.CacheHint, mux: Mux, format: isocast.proto.ManifestFile,
+    reason: u32 = 0, sealed: bool = false, inode: u64 = 0, file: Option<mediaio.File> = .None, path: str, hint: mediaio.CacheHint, mux: Mux, format: isocast.proto.ManifestFile,
 }
 
 priv fn sink(dir: str, fmt: isocast.proto.ManifestFile, delay: u32, header: [u8], video: codec.VideoCodec)
     -> Sink {
     let hint = if video is .ProRes { mediaio.CacheHint.DirectNoCache } else { mediaio.CacheHint.Normal }
-    let tracks = if fmt.kind == "iso" { std.num.max(1u64, fmt.audio.len()) } else { 1u64 }
-    Sink { path: "$dir/${fmt.path}", hint, mux: Mux { delay: delay.to_u64(), header: header.to_vec(), tracks }, format: fmt.clone() }
+    let tracks = if fmt.kind == "iso" { fmt.audio.len() } else { 1u64 }
+    Sink { path: "$dir/${fmt.path}", hint, mux: Mux { delay: if tracks == 0 { 0 } else { delay.to_u64() }, header: header.to_vec(), tracks }, format: fmt.clone() }
 }
 
 priv fn close_sink(move s: Sink) needs { mediaio.Storage } {
@@ -60,11 +60,9 @@ priv fn open_movie(mut s: Sink, video: codec.VideoCodec) needs { Native } fails 
             ?? fail fault("invalid video configuration")
     }
     let aac_entry = mp4.aac_entry(container, 2) ?? fail fault("AAC entry")
-    let tracks: Vec<mp4.Track> = [mp4.Track { video: true, entry, timescale: 48000, skip: 0, fragment_shift: s.mux.delay },
-        mp4.Track { video: false, entry: aac_entry, timescale: 48000, skip: s.mux.delay, fragment_shift: 0 }]
-    for _ in 1..s.mux.tracks {
-        let copy = tracks[1].clone()
-        tracks.push(copy)
+    let tracks: Vec<mp4.Track> = [mp4.Track { video: true, entry, timescale: 48000, skip: 0, fragment_shift: s.mux.delay }]
+    for _ in 0..s.mux.tracks {
+        tracks.push(mp4.Track { video: false, entry: aac_entry.clone(), timescale: 48000, skip: s.mux.delay, fragment_shift: 0 })
     }
     let created = Native.wall()/1000 + 2082844800
     let movie = mp4.begin(.Isw2, container, created, move tracks, mut s.mux.ops) ?? fail fault("MP4 init")
@@ -83,7 +81,7 @@ priv fn add_sample(mut s: Sink, move bytes: Vec<u8>, audio: bool, sync: bool, dt
         let row = mp4.SampleMeta { track_id: if audio { 2+i.to_u32() } else { 1 }, payload_id: s.mux.payload.len(),
             len: bytes.len().to_u32(), dts, duration, sync, cto: 0, epoch: 0 }
         let _ = movie.push_sample(row, mut s.mux.ops) catch { e => fail fault("${e.field}: ${e.reason}") }
-        if seq == 0 && audio && i+1 == count && dts+duration.to_u64() > s.mux.delay {
+        if seq == 0 && (s.mux.tracks == 0 || (audio && i+1 == count && dts+duration.to_u64() > s.mux.delay)) {
             movie.flush_fragment(mut s.mux.ops) ?? fail fault("first A/V fragment")
         }
         let committed = movie.fragments() > seq
@@ -106,6 +104,7 @@ priv fn samples(frames: u64, fps: u32) -> u64 {
 // The edit skips the converter's leading frames. Bound the final AU to the
 // picture boundary, so a short take has the same audio and video duration.
 priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage, Native } fails { Fault } {
+    if s.mux.tracks == 0 { s.mux.samples = samples(s.mux.frames, s.format.fps); s.mux.committed = s.mux.samples; return }
     let end = samples(s.mux.frames, s.format.fps)+s.mux.delay
     while (s.mux.movie.is_some() || s.mux.matroska.is_some()) && s.mux.samples < end {
         let n = std.num.min(1024u64, end-s.mux.samples)
@@ -119,18 +118,37 @@ priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage, Native } fai
 
 priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>, video: codec.VideoCodec)
     needs { mediaio.Storage, Native } fails { Fault } {
+    if s.sealed || (p.audio && s.mux.tracks == 0) { return }
     if data.is_empty() { fail fault("empty encoder packet") }
     if p.audio {
         if !p.config {
-            if s.mux.queued.len() >= 96 { fail fault("AAC queue overflow") }
+            if s.mux.queued.len() >= 544 { fail fault("AAC queue overflow") }
             s.mux.queued.push_back(move data)
         }
     } else if p.config { s.mux.header = move data }
     else {
         if s.mux.movie.is_none() && s.mux.matroska.is_none() {
             if !p.key { fail fault("take must start on a random-access picture") }
+            s.mux.head = p.slot
+            if s.mux.tracks != 0 {
+                let skip = samples(p.slot, s.format.fps)
+                let remaining = skip
+                while remaining >= 1024 && !s.mux.queued.is_empty() {
+                    let _ = s.mux.queued.pop_front()
+                    remaining -= 1024
+                }
+                s.mux.delay += remaining
+            }
             open_movie(mut s, video)?
         }
+        // The high bits of the VT submission tag carry the recording slot.
+        // Restore wraparound without truncating long takes.
+        let slot = ((s.mux.frames+s.mux.head) & 0xffffffffe0000000u64) | p.slot
+        slot = slot.saturating_sub(s.mux.head)
+        if slot < s.mux.frames { slot += 536870912 }
+        if slot-s.mux.frames > 16*s.format.fps.to_u64() { fail fault("invalid recording slot") }
+        s.mux.frames = slot
+        s.mux.pictures += 1
         let t = samples(s.mux.frames, s.format.fps)
         let end = samples(s.mux.frames+1, s.format.fps)
         add_sample(mut s, move data, false, p.key, t, (end-t).to_u32())?
@@ -174,15 +192,34 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
     loop {
         let msg = b.disk.recv() ?? fail fault("writer stopped")
         if msg is .End { split, frames, iso_frames } {
-            let broken = false
-            let actual = 0u64
-            for s in mut sinks {
-                finalize_sink(mut s)?
-                if actual == 0 || s.format.source == "program" { actual = s.mux.frames }
-                if s.mux.frames != (if s.format.kind == "iso" { iso_frames } else { frames }) { broken = true }
+            let rows = [Counts {}; 8]
+            for i in 0..sinks.len() {
+                if !sinks[i].sealed { finalize_sink(mut sinks[i])? }
+                rows[i] = counts(sinks[i])
             }
-            notice(b, .Finished { split, frames: actual, iso: iso_frames, failed: broken })
+            notice(b, .Finished { split, frames, iso: iso_frames, rows })
             return
+        }
+        if msg is .Pulse { frames, pending, failed } {
+            let rows = [Counts {}; 8]
+            for i in 0..sinks.len() {
+                let fps = sinks[i].format.fps.to_u64()
+                let gap = frames.saturating_sub(sinks[i].mux.frames+sinks[i].mux.head)
+                if !sinks[i].sealed && sinks[i].format.kind == "iso" && !iso_done {
+                    if failed == i+1 { sinks[i].reason = 1 }
+                    if pending && gap > fps { sinks[i].reason = 2 }
+                    if gap > 10*fps { sinks[i].reason = 3 }
+                    let why = sinks[i].reason
+                    let ready = sinks[i].mux.samples+sinks[i].mux.queued.len()*1024
+                    if why != 0 && (sinks[i].mux.frames == 0 || sinks[i].mux.tracks == 0 ||
+                                    ready >= samples(sinks[i].mux.frames, sinks[i].format.fps)+sinks[i].mux.delay) {
+                        retire(b, mut sinks[i], take, i, why)?
+                    }
+                }
+                rows[i] = counts(sinks[i])
+            }
+            notice(b, .Progress { take, frames, rows })
+            continue
         }
         if msg is .IsoEnded { iso_done = true; continue }
         let .Data(p) = msg else { fail fault("overlapping takes") }
@@ -206,8 +243,8 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, video: codec.VideoCodec, mu
             for i in 0..sinks.len() { restore_file(b, mut sinks[i], dir, take, i)? }
         }
         let floor = std.u64.MAX
-        for s in mut sinks { floor = std.num.min(floor, s.mux.committed) }
-        if floor > committed {
+        for s in mut sinks { if !s.sealed { floor = std.num.min(floor, s.mux.committed) } }
+        if floor != std.u64.MAX && floor > committed {
             committed = floor
             let index_bytes = 0u64
             for s in mut sinks {

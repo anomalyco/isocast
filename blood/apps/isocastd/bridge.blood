@@ -3,20 +3,23 @@ namespace isocastd
 // All inter-thread messages are plain values. The worker owns native leases;
 // each reader returns a token after copying into its own allocation domain.
 priv struct Demand {
-    monitor: Monitor = Monitor {}, version: u64 = 0, edge: i64 = 0, running: bool = false, record: bool = false, paused: bool = false, broadcast: bool = false,
+    monitors: [Monitor; 6] = [Monitor {}; 6], watching: u32 = 0, remote: u32 = 0, version: u64 = 0, edge: i64 = 0, running: bool = false, record: bool = false, paused: bool = false, broadcast: bool = false,
     portrait: bool = false, portrait_live: bool = false, live: bool = false, covered: bool = false, debug: bool = false, epoch: u64 = 1,
-    take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, scene: u64 = 0, vertical: u64 = 0, sounds: [Sound; 32] = [Sound {}; 32], vod: bool = false, replaying: bool = false,
+    take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, preview: Option<u64> = .None, scene: u64 = 0, vertical: u64 = 0, sounds: [Sound; 32] = [Sound {}; 32], vod: bool = false, replaying: bool = false,
+    feeds: [Feed; 4] = [Feed {}, Feed {}, Feed {}, Feed {}], revision: u64 = 0, cover_time: f64 = 0.0, zoom: u64 = 0, zoom_edges: [u64; 64] = [0; 64], data_version: u64 = 0, values: [u8; 4096] = [0; 4096], data_len: u64 = 0,
+    moving: bool = false, ease: layout.Easing = .Linear, stagger: i64 = 0, freeze_before: bool = false, wipe: bool = false,
     changed: i64 = 0, duration_ticks: i64 = 0, steps: u64 = 0, slide: bool = false,
     idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
 }
 
 @derive(Copy)
 priv struct Sample {
-    monitor: bool = false, token: frame.Token, len: u64, pts: i64, epoch: u64, key: bool, config: bool, audio: bool, output: u64, archive: bool = false, portrait: bool = false,
+    slot: u64 = 0, monitor: bool = false, token: frame.Token, len: u64, pts: i64, epoch: u64, key: bool, config: bool, audio: bool, output: u64, archive: bool = false, portrait: bool = false,
 }
 
 @derive(Copy)
 priv enum Write {
+    Pulse { frames: u64, pending: bool, failed: u64 },
     Begin { take: u64, delay: u32 }, Data(Sample), IsoEnded, End { split: bool, frames: u64, iso_frames: u64 },
 }
 
@@ -40,11 +43,13 @@ priv struct Metrics {
 }
 
 priv enum Notice {
+    Unplugged(bool), Pointer(u64), Zoom { take: u64, index: u64, on: bool, time: f64 },
+    Pressure { vertical: u32, iso: u32 }, Audible(bool), Retired { take: u64, index: u64, row: Counts, reason: u32 },
     Levels { rows: [Level; 32] }, Restored { take: u64, index: u64, number: u64 }, Shown(u64), StreamOrigin { portrait: bool, at: u64 },
     PausedAt { slot: u64, file_slot: u64, paused: bool },
     Committed { take: u64, samples: u64, index_bytes: u64 },
-    Started { origin: i64 }, Ready, Progress { frames: u64, iso: u64 }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
-    Finished { split: bool, frames: u64, iso: u64, failed: bool }, Stats(Metrics), Failed,
+    Started { origin: i64 }, Ready, Progress { take: u64, frames: u64, rows: [Counts; 8] }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
+    Finished { split: bool, frames: u64, iso: u64, rows: [Counts; 8] }, Stats(Metrics), Failed,
 }
 
 priv struct Deadline {
@@ -52,7 +57,7 @@ priv struct Deadline {
 }
 
 priv struct Bridge {
-    slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
+    frames: std.sync.Channel<SharedLine>, voices: std.sync.Channel<VoicePacket>, slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
     desired: std.sync.Mutex<Demand>,
     disk: std.sync.Channel<Write>, wire: std.sync.Channel<Sample>, notes: std.sync.Channel<Notice>,
     written: frame.TokenRing, sent: frame.TokenRing, wake: reactor.Waker,
@@ -62,14 +67,16 @@ priv struct Bridge {
 priv fn bridge(wake: reactor.Waker) -> Bridge fails { Fault } {
     let written = frame.TokenRing.new(512) ?? fail fault("writer ring")
     let sent = frame.TokenRing.new(512) ?? fail fault("network ring")
-    Bridge { slots: std.sync.Channel.new<Deadline>(256), ready: std.sync.Channel.new<u32>(1),
+    Bridge { frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16), slots: std.sync.Channel.new<Deadline>(256), ready: std.sync.Channel.new<u32>(1),
         desired: std.sync.Mutex.new(Demand {}), disk: std.sync.Channel.new<Write>(96),
         wire: std.sync.Channel.new<Sample>(48), notes: std.sync.Channel.new<Notice>(128),
         written, sent, wake, halt: Atomic.new(false), done: Atomic.new(false) }
 }
 
 priv fn release_bridge(move b: Bridge) {
-    let Bridge { desired, disk, wire, notes, slots, ready, .. } = move b
+    let Bridge { desired, frames, voices, disk, wire, notes, slots, ready, .. } = move b
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move voices)
     std.sync.Channel.release(move slots)
     std.sync.Channel.release(move ready)
     let _ = std.sync.Mutex.into_inner(move desired)

@@ -1,0 +1,193 @@
+namespace isocastd
+
+// Capture start poses, including an in-flight pose at the moment of a new
+// edit. Do all text measurement and flex solving once per layout revision.
+priv struct Tween {
+    id: str, item: isocast.proto.Item, from: layout.Pose, to: layout.Pose, current: layout.Pose,
+    delay: i64 = 0, duration: i64 = 0, ease: layout.Easing = .Linear,
+}
+
+priv struct Motion {
+    scene: str = "", version: u64 = 0, revision: u64 = 0, started: i64 = 0, epoch: u64 = 0,
+    active: bool = false, items: Vec<Tween> = [], text: Option<frame.SurfaceDesc> = .None,
+}
+
+priv fn easing(spec: std.json.Value) -> layout.Easing {
+    let spring = isocast.proto.get(spec, "spring")
+    if spring.is_object() {
+        return .Spring { stiffness: (isocast.proto.get(spring, "stiffness").as_f64() ?? 100.0).to_f32(),
+            damping: (isocast.proto.get(spring, "damping").as_f64() ?? 10.0).to_f32(),
+            mass: (isocast.proto.get(spring, "mass").as_f64() ?? 1.0).to_f32() }
+    }
+    match spec.as_str() ?? "" {
+        "ease-in" => .EaseIn, "ease-out" => .EaseOut, "ease-in-out" => .EaseInOut, _ => .Linear,
+    }
+}
+
+priv fn animation_time(spec: std.json.Value) -> i64 {
+    (std.num.min(60000u64, isocast.proto.number(spec, "duration_ms", 0))*141120).to_i64()
+}
+
+priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: std.json.Value, item: isocast.proto.Item) {
+    let id = isocast.proto.text(raw, "id", item.source)
+    let to = layout.Pose { rect: layout.Rect { x: item.x.to_f32(), y: item.y.to_f32(), w: item.w.to_f32(), h: item.h.to_f32() },
+        opacity: if item.visible { item.opacity.to_f32() } else { 0.0 } }
+    let row = Tween { id: id.clone(), item: item.clone(), from: to, to, current: to }
+    if !id.is_empty() && (before.items.find_index { x => x.id == id }) is .Some(i) {
+        let old = before.items[i]
+        if moving {
+            row.duration = d.duration_ticks
+            row.delay = m.items.len().to_i64()*d.stagger
+            row.ease = d.ease
+        } else if m.scene == before.scene {
+            let key = if item.visible == old.item.visible { "animate_changes" } else if item.visible { "enter" } else { "exit" }
+            let options = isocast.proto.get(raw, key)
+            row.duration = animation_time(options)
+            row.ease = easing(isocast.proto.get(options, "easing"))
+        }
+        if row.duration > 0 && old.current != to {
+            row.from = old.current
+            row.current = row.from
+            m.active = true
+        }
+    }
+    m.items.push(row)
+}
+
+priv fn flex_row(mut m: Motion, before: Motion, d: Demand, raw: std.json.Value, parent: isocast.proto.Item,
+    values: std.json.Value, mut doc: typeset.Document) needs { typeset.Typeset } {
+    let container = isocast.proto.get(raw, "layout")
+    let children = isocast.proto.items(isocast.proto.get(raw, "children"))
+    let tree = layout.Tree.new()
+    let nodes: Vec<u64> = []
+    let labels: Vec<typeset.Span> = []
+    for node in children {
+        let spec = isocast.proto.get(node, "layout")
+        let content = isocast.proto.get(node, "content")
+        let text = isocast.proto.text(content, "text", "")
+        let key = isocast.proto.text(content, "data", "")
+        if !key.is_empty() { text = isocast.proto.text(values, key, text) }
+        let size = isocast.proto.dimension(content, "size", 32)
+        let color = chat.parse_hex_color(isocast.proto.text(content, "color", "#ffffff")) ?? 0xffffff
+        let span = typeset.Span { text, size, color: (color<<8)|255 }
+        let w = isocast.proto.dimension(spec, "width", 0)
+        let h = isocast.proto.dimension(spec, "height", size)
+        if w == 0 && !span.text.is_empty() {
+            let measured = typeset.Typeset.measure(typeset.Document.single(doc.width, doc.height, typeset.Paragraph { spans: [span.clone()] })) ?? typeset.Layout {}
+            if !measured.boxes.is_empty() { w = measured.boxes[0].width; h = measured.boxes[0].height }
+        }
+        labels.push(span)
+        nodes.push(tree.add(layout.Node { style: layout.Style { w: .Px(w.to_f32()), h: .Px(h.to_f32()) } }))
+    }
+    let flow = layout.Flex { direction: if isocast.proto.text(container, "direction", "row") == "column" { .Column } else { .Row },
+        align: if isocast.proto.text(container, "align_items", "") == "center" { .Center } else { .Start },
+        gap: isocast.proto.number(container, "gap", 0).to_f32() }
+    let root = tree.add(layout.Node { layout: .Flex(flow), children: nodes })
+    let frames = tree.solve(root, parent.w.to_f32(), parent.h.to_f32()) ?? return
+    for i in 0..children.len() {
+        let r = frames[i]
+        let item = parent.clone()
+        item.x += r.x.to_f64()
+        item.y += r.y.to_f64()
+        item.w = r.w.to_f64()
+        item.h = r.h.to_f64()
+        if item.w <= 0.0 || item.h <= 0.0 { continue }
+        item.source = isocast.proto.text(children[i], "source", "")
+        item.background = isocast.proto.text(isocast.proto.get(children[i], "style"), "background", "")
+        if !labels[i].text.is_empty() && item.x >= 0.0 && item.y >= 0.0 {
+            doc.boxes.push(typeset.Paragraph { x: item.x.to_u32(), y: item.y.to_u32(), spans: [labels[i].clone()] })
+        }
+        track_item(mut m, before, false, d, children[i], item)
+    }
+    m.active = true
+}
+
+priv fn free_text(mut m: Motion) needs { frame.iosurface.Registry } {
+    if m.text.take() is .Some(surface) {
+        frame.iosurface.Registry.deactivate(surface.token) ?? ()
+        frame.iosurface.Registry.free_bank(19602) ?? ()
+    }
+}
+
+priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, due: i64)
+    needs { typeset.Typeset, frame.iosurface.Registry } {
+    if d.covered || d.scene >= setup.scenes.len() { free_text(mut m); m = Motion {}; return }
+    if m.version != d.version || m.revision != d.data_version || m.epoch != d.epoch || m.scene != setup.scenes[d.scene].id {
+        free_text(mut m)
+        let before = std.mem.replace(mut m, Motion { scene: setup.scenes[d.scene].id.clone(), version: d.version,
+            revision: d.data_version, epoch: d.epoch, started: due })
+        let moving = d.moving && before.scene != m.scene && before.epoch == d.epoch
+        if moving { m.started = d.changed }
+        let raw = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+        if d.scene >= raw.len() { return }
+        let scene = isocast.proto.scene(raw[d.scene], setup.canvas)
+        let rows = isocast.proto.items(isocast.proto.get(raw[d.scene], "items"))
+        let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
+        for i in 0..scene.items.len() {
+            let row = rows[i]
+            let style = isocast.proto.get(row, "layout")
+            let item = scene.items[i].clone()
+            if style.is_object() {
+                item.x = isocast.proto.get(style, "left").as_f64() ?? item.x
+                item.y = isocast.proto.get(style, "top").as_f64() ?? item.y
+                item.w = isocast.proto.get(style, "width").as_f64() ?? item.w
+                item.h = isocast.proto.get(style, "height").as_f64() ?? item.h
+                m.active = true
+            }
+            if isocast.proto.text(style, "display", "") == "flex" && isocast.proto.get(row, "children").is_array() {
+                let values = std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
+                flex_row(mut m, before, d, row, item, values, mut doc)
+            } else { track_item(mut m, before, moving, d, row, item) }
+        }
+        setup.scenes[d.scene].items = scene.items.clone()
+        if !doc.boxes.is_empty() && doc.width.to_u64()*doc.height.to_u64() <= 16777216 {
+            let bitmap = typeset.Typeset.rasterize(doc) ?? return
+            let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            let token = frame.Token.new(19602, 0, 1)
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(19602, 1, doc.width, doc.height, .Bgra8, color)) ?? return
+            frame.iosurface.Registry.activate(token) ?? { frame.iosurface.Registry.free_bank(19602) ?? (); return }
+            m.text = .Some(frame.SurfaceDesc { width: doc.width, height: doc.height, format: .Bgra8, color, token,
+                pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+            frame.iosurface.Registry.write_plane(token, 0, bitmap.pixels, bitmap.stride) ?? { free_text(mut m) }
+        }
+    }
+    if !m.active { return }
+    let items: Vec<isocast.proto.Item> = []
+    for t in mut m.items {
+        let p = if t.duration == 0 { 1.0f32 } else { ((due-m.started-t.delay).to_f64()/t.duration.to_f64()).to_f32() }
+        let u = t.ease.sample(p)
+        let a = t.from.rect
+        let b = t.to.rect
+        let r = layout.Rect { x: a.x+u*(b.x-a.x), y: a.y+u*(b.y-a.y), w: a.w+u*(b.w-a.w), h: a.h+u*(b.h-a.h) }
+        let opacity = std.num.clamp(t.from.opacity+u*(t.to.opacity-t.from.opacity), 0.0, 1.0)
+        t.current = layout.Pose { rect: r, opacity }
+        let item = t.item.clone()
+        item.x = r.x.to_f64()
+        item.y = r.y.to_f64()
+        item.w = r.w.to_f64()
+        item.h = r.h.to_f64()
+        item.opacity = opacity.to_f64()
+        item.visible = opacity > 0.0
+        items.push(item)
+    }
+    setup.scenes[d.scene].items = items
+}
+
+priv fn thaw(mut pinned: Vec<Clip>) needs { frame.iosurface.Registry } {
+    for clip in pinned { if clip.frame is .Some(surface) { frame.iosurface.Registry.unbind(surface.token) ?? () } }
+    pinned.clear()
+}
+
+priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>) needs { frame.iosurface.Registry } fails { Fault } {
+    thaw(mut pinned)
+    for i in 0..clips.len() {
+        let copy = clips[i].clone()
+        if copy.frame.take() is .Some(desc) {
+            let alias = frame.Token.new(19100, i.to_u16(), desc.token.gen())
+            frame.iosurface.Registry.alias_external(alias, desc.token) ?? fail fault("freeze: retain outgoing frame")
+            desc.token = alias
+            copy.frame = .Some(desc)
+        }
+        pinned.push(copy)
+    }
+}

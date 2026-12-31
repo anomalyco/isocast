@@ -1,0 +1,246 @@
+namespace osc
+
+pub const MAX_PACKET: u64 = 65507
+pub const IMMEDIATE: u64 = 1
+@derive(Copy, Eq) pub enum Error {
+    Size, Truncated, Padding, BadString, BadAddress, BadTags, TooManyArgs,
+    Depth, BadElement, TrailingData, BadEscape,
+}
+
+/// IEEE-754 arguments preserve all bits, including signed zero and NaN payloads.
+/// Midi stores port, status, data1, data2. Time values are raw NTP 32.32.
+pub enum Arg {
+    Int(i32), Float(f32), String(str), Blob(Vec<u8>), Long(i64), Time(u64),
+    Double(f64), True, False, Nil, Impulse, Rgba(u32), Midi([u8; 4]),
+}
+pub struct Message { pub address: str, pub args: Vec<Arg> = [] }
+pub struct Bundle { pub timetag: u64 = IMMEDIATE, pub elements: Vec<Packet> = [] }
+pub enum Packet { Message(Message), Bundle(Bundle) }
+
+priv fn address_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > MAX_PACKET || s.byte(0) != '/' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == '#' { return false }
+    }
+    true
+}
+
+priv fn padding(mut r: std.bytes.Reader, count: u64) fails { Error } {
+    let .Some(pad) = r.take(count) else { fail .Truncated }
+    for b in pad { if b != 0 { fail .Padding } }
+}
+
+priv fn read_string(mut r: std.bytes.Reader) -> str fails { Error } {
+    let d = r.view_of()
+    let start = r.pos()
+    let end = std.bytes.find_byte(d, start, d.len(), 0)
+    if end == d.len() { fail .Truncated }
+    let .Ok(s) = try std.bytes.to_str(d[start..end]) else { fail .BadString }
+    let .Some(_) = r.skip(end - start) else { fail .Truncated }
+    padding(mut r, 4 - (end % 4))?
+    s
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(n) = r.u32_be() else { fail .Truncated }
+    n
+}
+
+priv fn wide(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u64_be() else { fail .Truncated }
+    n
+}
+
+priv fn read_arg(mut r: std.bytes.Reader, tag: u8) -> Arg fails { Error } {
+    match tag {
+        'i' => .Int(word(mut r)?.to_i32()),
+        'f' => .Float(std.f32.from_bits(word(mut r)?)),
+        's' => .String(read_string(mut r)?),
+        'b' => {
+            let size = word(mut r)?.to_u64()
+            if size > MAX_PACKET { fail .Size }
+            let .Some(bytes) = r.take(size) else { fail .Truncated }
+            let data = bytes.to_vec()
+            padding(mut r, (4 - size % 4) % 4)?
+            .Blob(data)
+        },
+        'h' => .Long(wide(mut r)?.to_i64()),
+        't' => .Time(wide(mut r)?),
+        'd' => .Double(std.f64.from_bits(wide(mut r)?)),
+        'T' => .True, 'F' => .False, 'N' => .Nil, 'I' => .Impulse,
+        'r' => .Rgba(word(mut r)?),
+        'm' => {
+            let .Some(d) = r.take(4) else { fail .Truncated }
+            .Midi([d[0], d[1], d[2], d[3]])
+        },
+        _ => fail .BadTags,
+    }
+}
+
+priv fn packet(bytes: [u8], depth: u8) -> Packet fails { Error } {
+    if bytes.len() == 0 || bytes.len() % 4 != 0 || bytes.len() > MAX_PACKET { fail .Size }
+    let r = std.bytes.Reader.new(bytes)
+    let address = read_string(mut r)?
+    if address == "#bundle" {
+        if depth >= 8 { fail .Depth }
+        let bundle = Bundle { timetag: wide(mut r)? }
+        while !r.is_empty() {
+            let n = word(mut r)?.to_u64()
+            if n == 0 || n % 4 != 0 || n > r.remaining() { fail .BadElement }
+            let .Some(child) = r.take(n) else { fail .Truncated }
+            bundle.elements.push(packet(child, depth + 1)?)
+        }
+        return .Bundle(bundle)
+    }
+    if !address_ok(address) { fail .BadAddress }
+    let tags = read_string(mut r)?
+    if tags.len() == 0 || tags.byte(0) != ',' { fail .BadTags }
+    if tags.len() > 65 { fail .TooManyArgs }
+    let args: Vec<Arg> = []
+    for i in 1..tags.len() { args.push(read_arg(mut r, tags.byte(i))?) }
+    if !r.is_empty() { fail .TrailingData }
+    .Message(Message { address, args })
+}
+
+pub fn decode(bytes: [u8]) -> Packet fails { Error } { packet(bytes, 0)? }
+
+priv fn tag(a: Arg) -> u8 {
+    match a {
+        .Int(_) => 'i', .Float(_) => 'f', .String(_) => 's', .Blob(_) => 'b',
+        .Long(_) => 'h', .Time(_) => 't', .Double(_) => 'd', .True => 'T',
+        .False => 'F', .Nil => 'N', .Impulse => 'I', .Rgba(_) => 'r', .Midi(_) => 'm',
+    }
+}
+
+priv fn padded(mut out: Vec<u8>, data: [u8], nul: bool) fails { Error } {
+    if data.len() > MAX_PACKET || out.len() + data.len() > MAX_PACKET { fail .Size }
+    if nul && std.bytes.find_byte(data, 0, data.len(), 0) != data.len() { fail .BadString }
+    out.push_bytes(data)
+    if nul { out.push(0) }
+    while out.len() % 4 != 0 { out.push(0) }
+    if out.len() > MAX_PACKET { fail .Size }
+}
+
+priv fn write_arg(mut out: Vec<u8>, a: Arg) fails { Error } {
+    match a {
+        .Int(n) => out.push_u32_be(n.to_u32()),
+        .Float(n) => out.push_u32_be(n.to_bits()),
+        .String(s) => padded(mut out, s, true)?,
+        .Blob(d) => {
+            out.push_u32_be(d.len().to_u32())
+            padded(mut out, d, false)?
+        },
+        .Long(n) => out.push_u64_be(n.to_u64()),
+        .Time(t) => out.push_u64_be(t),
+        .Double(n) => out.push_u64_be(n.to_bits()),
+        .Rgba(n) => out.push_u32_be(n),
+        .Midi(d) => out.push_bytes(d),
+        .True | .False | .Nil | .Impulse => {},
+    }
+    if out.len() > MAX_PACKET { fail .Size }
+}
+
+priv fn write_packet(mut out: Vec<u8>, p: Packet, depth: u8) fails { Error } {
+    match p {
+        .Message(m) => {
+            if !address_ok(m.address) { fail .BadAddress }
+            if m.args.len() > 64 { fail .TooManyArgs }
+            padded(mut out, m.address, true)?
+            let tags: Vec<u8> = [',']
+            for a in m.args { tags.push(tag(a)) }
+            padded(mut out, tags, true)?
+            for a in m.args { write_arg(mut out, a)? }
+        },
+        .Bundle(b) => {
+            if depth >= 8 { fail .Depth }
+            if out.len() + 16 > MAX_PACKET { fail .Size }
+            out.push_bytes(b"#bundle\x00")
+            out.push_u64_be(b.timetag)
+            for e in b.elements {
+                let at = out.len()
+                out.push_u32_be(0)
+                write_packet(mut out, e, depth + 1)?
+                out.put_u32_be(at, (out.len() - at - 4).to_u32())
+            }
+        },
+    }
+}
+
+pub fn encode(p: Packet) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    write_packet(mut out, p, 0)?
+    out
+}
+
+test "independent big endian message and bundle vectors" {
+    let wire: Vec<u8> = [47, 120, 0, 0, 44, 105, 102, 0, 255, 255, 255, 254, 63, 128, 0, 0]
+    let msg = Packet.Message(Message { address: "/x", args: [.Int(-2), .Float(1.0)] })
+    assert encode(msg)? == wire
+    let frame: Vec<u8> = b"#bundle\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10"
+    frame.push_bytes(wire)
+    assert encode(.Bundle(Bundle { elements: [msg] }))? == frame
+    let .Bundle(b) = decode(frame)? else { assert false; return }
+    assert b.timetag == IMMEDIATE && b.elements.len() == 1
+    assert encode(b.elements[0])? == wire
+}
+
+test "every tag, signed extrema, UTF-8, NaN payload, signed zero and raw timetag" {
+    let m = Message { address: "/器/1", args: [
+        .Int(std.i32.MIN), .Float(std.f32.from_bits(0x7fc01234)), .String("hé"), .Blob([0, 128, 255]),
+        .Long(std.i64.MIN), .Time(std.u64.MAX), .Double(std.f64.from_bits(0x8000000000000000)),
+        .True, .False, .Nil, .Impulse, .Rgba(0xaabbccdd), .Midi([1, 0x90, 42, 127]),
+    ] }
+    let raw = encode(.Message(m))?
+    assert encode(decode(raw)?)? == raw
+    let .Message(back) = decode(raw)? else { assert false; return }
+    assert back.args.len() == 13 && back.args[4] is .Long(std.i64.MIN)
+    let .Float(f) = back.args[1] else { assert false; return }
+    assert f.to_bits() == 0x7fc01234
+    let .Double(d) = back.args[6] else { assert false; return }
+    assert d.to_bits() == 0x8000000000000000
+}
+
+test "reject malformed boundaries, strings, padding, tags and element lengths" {
+    assert (try decode([47, 120, 0, 1, 44, 0, 0, 0])) is .Err(.Padding)
+    assert (try decode([47, 255, 0, 0, 44, 0, 0, 0])) is .Err(.BadString)
+    assert (try decode([47, 120, 0, 0, 44, 122, 0, 0])) is .Err(.BadTags)
+    assert (try decode([47, 120, 0, 0, 44, 105, 0, 0])) is .Err(.Truncated)
+    assert (try decode([47, 120, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0])) is .Err(.TrailingData)
+    assert (try decode([47, 120, 0, 0, 44, 98, 0, 0, 0, 0, 0, 1, 1, 0, 2, 0])) is .Err(.Padding)
+    assert (try encode(.Message(Message { address: "noSlash" }))) is .Err(.BadAddress)
+    let broken = encode(.Bundle(Bundle {}))?
+    broken.push_u32_be(0xffff_fffc)
+    assert (try decode(broken)) is .Err(.BadElement)
+    assert (try decode(Vec.filled<u8>(MAX_PACKET + 1, 0))) is .Err(.Size)
+}
+
+test "eight nested bundles and 64 arguments are inclusive limits" {
+    let msg = Message { address: "/go", args: Vec.filled<Arg>(64, .True) }
+    let too_many = msg.clone()
+    too_many.args.push(.Nil)
+    assert (try encode(.Message(too_many))) is .Err(.TooManyArgs)
+    let p = Packet.Message(msg)
+    for _ in 0u64..8 { p = .Bundle(Bundle { elements: [p] }) }
+    let good = encode(p)?
+    assert encode(decode(good)?)? == good
+    assert (try encode(.Bundle(Bundle { elements: [p] }))) is .Err(.Depth)
+    let bad = encode(.Bundle(Bundle {}))?
+    bad.push_u32_be(good.len().to_u32())
+    bad.push_bytes(good)
+    assert (try decode(bad)) is .Err(.Depth)
+}
+
+test "decode and encode enforce the same argument and datagram caps" {
+    let tags = std.text.repeat("T", 65)
+    let message: Vec<u8> = b"/x\x00\x00"
+    padded(mut message, ",$tags", true)?
+    assert (try decode(message)) is .Err(.TooManyArgs)
+    let interior = std.bytes.to_str([97, 0, 98])?
+    assert (try encode(.Message(Message { address: "/x", args: [.String(interior)] }))) is .Err(.BadString)
+    let full = Message { address: "/x", args: [.Blob(Vec.filled<u8>(65492, 0))] }
+    let big = encode(.Message(full))?
+    assert big.len() == 65504 && encode(decode(big)?)? == big
+    let over = Message { address: "/x", args: [.Blob(Vec.filled<u8>(65493, 0))] }
+    assert (try encode(.Message(over))) is .Err(.Size)
+}

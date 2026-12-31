@@ -1,7 +1,7 @@
 /// Linux VA-API community hardware check. No display server required.
 namespace vaapi_smoke
 
-priv const HELP: str = "Usage: vaapi-smoke [--frames N] [--out DIR] [--keep] [--4k] [--json] [--require-hw]\nEncode 120 frames of 1080p60 H.264 and HEVC where supported. --4k adds 60 Main10 frames.\n--out defaults to TMPDIR or /tmp. Files are removed unless --keep is set.\nSet BLOOD_VAAPI_DEVICE to select a render node. --require-hw fails if unavailable.\n--version  Show version\n--help     Show this help\n"
+priv const HELP: str = "Usage: vaapi-smoke [--frames N] [--out DIR] [--keep] [--4k] [--json] [--require-hw]\nEncode 120 frames of 1080p60 H.264 and HEVC where supported. --4k adds 60 Main10 frames.\n--out defaults to TMPDIR or /tmp. Use --keep to retain successful recordings.\nSet BLOOD_VAAPI_DEVICE to select a render node. --require-hw fails if unavailable.\n--version  Show version\n--help     Show this help\n"
 
 priv struct Options {
     frames: u32 = 120, out: str, keep: bool = false, json: bool = false,
@@ -17,6 +17,7 @@ priv struct ResultRow {
 @derive(std.Json)
 priv struct Report {
     status: str, message: str, render_node: str, profiles: Vec<str> = [], results: Vec<ResultRow> = [],
+    errors: Vec<str> = [],
 }
 
 @derive(std.Show, Copy)
@@ -79,11 +80,13 @@ priv fn pattern(mut y: Vec<u8>, stride: u32, step: u32, index: u32) {
 }
 
 priv fn open(mut c: codec.VideoConfig) -> codec.VideoSession needs { codec.VideoEncoder } fails { Failure } {
+    let kbps = if c.format == .P010 { 20000u32 } else { 8000u32 }
+    let peak = if c.format == .P010 { 30000u32 } else { 16000u32 }
     for profile in [100u32, 77, 66] {
         if c.codec == .Hevc && profile != 100 { break }
         c.profile = if c.codec == .Hevc { 0 } else { profile }
-        for mode in [codec.RateControl.Cbr { kbps: 8000 }, codec.RateControl.Cqp { qp_i: 22, qp_p: 24, qp_b: 26 },
-                     codec.RateControl.Vbr { target_kbps: 8000, max_kbps: 16000 }] {
+        for mode in [codec.RateControl.Cbr { kbps }, codec.RateControl.Cqp { qp_i: 22, qp_p: 24, qp_b: 26 },
+                     codec.RateControl.Vbr { target_kbps: kbps, max_kbps: peak }] {
             c.control = mode
             match try codec.VideoEncoder.open(c) {
                 .Ok(s) => return move s,
@@ -94,7 +97,7 @@ priv fn open(mut c: codec.VideoConfig) -> codec.VideoSession needs { codec.Video
     fail .Open
 }
 
-priv fn run(o: Options, pass: u32) -> ResultRow
+priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) -> ResultRow
     needs { std.sys.Fs, mediaio.Storage, codec.VideoEncoder, codec.vaapi.Sys, codec.vaapi.Scope,
             frame.dmabuf.Registry } fails { Failure } {
     let ten = pass == 2
@@ -109,12 +112,15 @@ priv fn run(o: Options, pass: u32) -> ResultRow
     defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
     let session = open(mut c)?
     defer codec.VideoEncoder.close(move session)
-    let profile = if ten { "HEVC Main10" } else if pass == 1 { "HEVC Main" }
-        else { match c.profile { 100 => "H.264 High", 77 => "H.264 Main", _ => "H.264 Constrained Baseline" } }
+    errdefer { status = .Some(codec.vaapi.last_status(session)) }
+    if pass == 0 {
+        profile = match c.profile { 100 => "H.264 High", 77 => "H.264 Main", _ => "H.264 Constrained Baseline" }
+    }
     std.sys.Fs.make_dir_all(o.out) ?? fail .File
     let path = std.path.join(o.out, "vaapi-$pass-${std.perf.now_ns()}.mp4")
     let file = mediaio.Storage.open(path, .{ mode: .CreateNew }) ?? fail .File
-    defer { if !o.keep { std.sys.Fs.remove(path) ?? () } }
+    let done = false
+    defer { if !o.keep || !done { std.sys.Fs.remove(path) ?? () } }
     defer { mediaio.Storage.close(move file) ?? () }
     let stride = if ten { w * 2 } else { w }
     let y = Vec.filled(stride.to_u64() * h.to_u64(), 0u8)
@@ -175,7 +181,8 @@ priv fn run(o: Options, pass: u32) -> ResultRow
     let header = [0u8; 36]
     if (mediaio.Storage.read_at(file, 0, mut header) ?? fail .File) != 36 ||
         header[4..12] != b"ftypmp42" || header[32..36] != b"isw2" { fail .Verify }
-    ResultRow { profile, width: w, height: h, frames, wall_ms: (ns + 500000) / 1000000,
+    done = true
+    ResultRow { profile: profile.clone(), width: w, height: h, frames, wall_ms: (ns + 500000) / 1000000,
         fps: frames.to_u64() * 1000000000 / ns, encoded_bytes: total, keyframes: keys, path: path.clone(), kept: o.keep }
 }
 
@@ -212,10 +219,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             for pass in 0u32..3 {
                 if (pass == 0 && !caps.video.contains(.H264)) || (pass == 1 && !caps.video.contains(.Hevc)) ||
                     (pass == 2 && (!o.uhd || !caps.ten_bit)) { continue }
-                match try run(o, pass) {
+                let profile = if pass == 0 { "H.264" } else if pass == 1 { "HEVC Main" } else { "HEVC Main10" }
+                let status: Option<i32> = .None
+                match try run(o, pass, mut profile, mut status) {
                     .Ok(row) => report.results.push(move row),
-                    .Err(e) => { report.status = "error"; report.message = "Pass $pass failed: $e"; break },
+                    .Err(e) => {
+                        let detail = if status is .Some(code) { " (va_status=$code)" } else { "" }
+                        report.errors.push("$profile: $e$detail")
+                    },
                 }
+            }
+            if !report.errors.is_empty() {
+                report.status = "error"
+                report.message = "Failed: ${report.errors.len()}. Passed: ${report.results.len()}."
             }
         }
     }
@@ -223,6 +239,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     else {
         std.sys.Stdio.write_out("${report.status}: ${report.message}\nRender nodes: ${report.render_node}\n") ?? return 1
         for profile in report.profiles { std.sys.Stdio.write_out("  $profile\n") ?? return 1 }
+        for error in report.errors { std.sys.Stdio.write_out("  $error\n") ?? return 1 }
         for r in report.results {
             let state = if r.kept { "kept" } else { "removed" }
             std.sys.Stdio.write_out("${r.profile} ${r.width}x${r.height}: ${r.frames} frames, ${r.wall_ms} ms, ${r.fps} fps, ${r.encoded_bytes} bytes, ${r.keyframes} keyframes\n${r.path} ($state)\n") ?? return 1
@@ -233,6 +250,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
 
 test "bounded counts and moving NV12 and P010 luma" {
     assert options([], "/tmp")?.frames == 120
+    let o = options(["--4k", "--keep", "--json", "--frames", "1"], "/tmp")?
+    assert o.uhd && o.keep && o.json && o.frames == 1
+    assert (try options(["--frames", "36001"], "/tmp")).is_err()
     assert (try options(["--frames", "0"], "/tmp")).is_err()
     assert (try options(["--frames"], "/tmp")).is_err()
     let y = Vec.filled(384, 0u8)

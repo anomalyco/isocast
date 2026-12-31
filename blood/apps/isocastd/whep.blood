@@ -1,0 +1,298 @@
+namespace isocastd
+
+// One signalling socket owns one ICE transport and its pinned DTLS session.
+// All sockets are local. The UDP sender uses only the nominated, authenticated
+// path; no address from the offered SDP is ever dialled.
+@derive(Copy)
+priv struct Sender {
+    pt: u8 = 0, ssrc: u32 = 0, seq: u16 = 0, packets: u32 = 0, octets: u32 = 0,
+}
+
+priv struct Viewer {
+    fd: u64, owner: u64, key: u64, pwd: str, ice: webrtc.IceLite, born: u64,
+    video: Sender, audio: Sender, ready: bool = false, synced: bool = false,
+    wall_origin: u64, next_report: u64 = 0, last_key: u64 = 0, peer: Option<std.sys.SocketAddr> = .None,
+}
+
+priv linear struct Transport {
+    viewer: Option<Viewer> = .None, tls: Option<tlsx.Conn> = .None, crypto: Option<rtp.awslc.Session> = .None,
+}
+
+priv fn dispose_transport(move t: Transport) needs { tlsx.Tls, rtp.awslc.Sys } {
+    let Transport { tls, crypto, .. } = move t
+    if move tls is .Some(c) { tlsx.Tls.close(move c) }
+    if move crypto is .Some(c) { c.close() }
+}
+
+priv fn disconnect(mut s: Server, mut io: reactor.Loop, mut t: Transport)
+    needs { reactor.Reactor, tlsx.Tls, rtp.awslc.Sys } {
+    if t.viewer.take() is .Some(v) {
+        reactor.Reactor.close_handle(mut io, v.fd) ?? ()
+        std.text.zeroize(mut v.pwd)
+        s.demand.remote -= 1
+        leave_monitor(mut s, v.key)
+    }
+    if t.tls.take() is .Some(c) { tlsx.Tls.close(move c) }
+    if t.crypto.take() is .Some(c) { c.close() }
+}
+
+priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: isocast.proto.Request)
+    -> std.json.Value needs { Native, reactor.Reactor, tlsx.Tls, tlsx.awslc.Sys, audiograph.coreaudio.Sys }
+    fails { isocast.proto.RpcError } {
+    let offer = isocast.proto.text(req.params, "sdp", "")
+    if offer.is_empty() || offer.len() > 65536 { fail isocast.proto.invalid("sdp: expected 1..65536 bytes") }
+    let desc = webrtc.parse_sdp(offer) catch { e => fail isocast.proto.invalid("sdp: invalid offer ($e)") }
+    let identity = tlsx.awslc.generate_self_signed_p256() ?? fail isocast.proto.invalid("whep: DTLS certificate failed")
+    let config = tlsx.DtlsConfig { role: .Server, identity: move identity }
+    defer config.wipe()
+    let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 0) ?? fail isocast.proto.invalid("whep: loopback UDP unavailable")
+    errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let .Ip(address) = (reactor.Reactor.local_addr(io, fd) ?? fail isocast.proto.invalid("whep: missing endpoint"))
+        else { fail isocast.proto.invalid("whep: expected UDP") }
+    let random = [0u8; 32]
+    Native.random(mut random)
+    let ufrag = std.enc.hex_str(random[0..6])
+    let pwd = std.enc.hex_str(random[6..22])
+    let id = std.enc.hex_str(random[22..32])
+    let candidate = webrtc.Candidate { foundation: "1", priority: 2130706431, address }
+    let local = webrtc.Config { ufrag: ufrag.clone(), pwd: pwd.clone(), video: [.H264],
+        fingerprint: std.crypto.sha256(config.identity.cert_chain_der[0].view_of()),
+        candidates: [candidate], video_ssrc: .Some(300001), audio_ssrc: .Some(300002), session_id: fd }
+    let chosen: Option<webrtc.Answer> = .None
+    for profile in ["64001f", "42e01f", "42001f"] {
+        local.h264_profile_level_id = profile.clone()
+        if (try webrtc.answer_whep_offer(offer, local)) is .Ok(ans) { chosen = .Some(ans); break }
+    }
+    let .Some(answer) = chosen else { fail isocast.proto.invalid("sdp: expected bundled H.264 mode 1 and Opus") }
+    if answer.setup != .Passive { fail isocast.proto.invalid("sdp: peer must initiate DTLS") }
+    let video = Sender { ssrc: 300001 }
+    let audio = Sender { ssrc: 300002 }
+    for track in answer.tracks {
+        if track.kind == .Video { video.pt = track.format.pt } else { audio.pt = track.format.pt }
+    }
+    if video.pt == 0 { fail isocast.proto.invalid("sdp: missing H.264 track") }
+    let response = answer.sdp.clone()
+    for m in desc.media {
+        for f in m.formats {
+            if f.pt == video.pt && !std.text.ascii_lower_str(f.fmtp).contains("profile-level-id") {
+                response = response.replace(";profile-level-id=42e01f", "")
+            }
+        }
+    }
+    let ice = webrtc.IceLite.new(ufrag, answer.peer_ufrag) ?? fail isocast.proto.invalid("sdp: invalid ICE credentials")
+    config.expected_peer_fingerprint_sha256 = .Some(answer.peer_fingerprint)
+    let dtls = tlsx.Tls.open_dtls(config) ?? fail isocast.proto.invalid("whep: DTLS unavailable")
+    errdefer tlsx.Tls.close(move dtls)
+    let key = join_monitor(mut s, 960, 30, local.h264_profile_level_id != "64001f", "program")?
+    if std.mem.replace(mut t.tls, .Some(move dtls)) is .Some(old) { tlsx.Tls.close(move old) }
+    t.viewer = .Some(Viewer { fd, owner: req.client_id, key, pwd, ice, video, audio, wall_origin: Native.wall(), born: micros()/1000 })
+    s.demand.remote += 1
+    isocast.proto.object([("session", isocast.proto.string(id)), ("sdp", isocast.proto.string(response))])
+}
+
+priv fn rtc_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, req: isocast.proto.Request)
+    -> std.json.Value needs { Native, reactor.Reactor, tlsx.Tls, tlsx.awslc.Sys, rtp.awslc.Sys, audiograph.coreaudio.Sys }
+    fails { isocast.proto.RpcError } {
+    for t in mut slots {
+        if t.viewer is .Some(v) && v.owner == req.client_id {
+            if req.method != "whep_close" { fail isocast.proto.invalid("whep: viewer already open") }
+            disconnect(mut s, mut io, mut t)
+            return isocast.proto.object([("closed", isocast.proto.value(true))])
+        }
+    }
+    if req.method == "whep_close" { fail isocast.proto.invalid("whep: no viewer on this connection") }
+    for t in mut slots { if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req)? } }
+    fail isocast.proto.invalid("whep: at most three viewers")
+}
+
+priv fn outgoing(mut io: reactor.Loop, fd: u64, peer: std.sys.SocketAddr, data: [u8]) needs { reactor.Reactor } {
+    let _ = reactor.Reactor.send_to(mut io, fd, .Ip(peer), data) ?? reactor.IoStatus.WouldBlock
+}
+
+priv fn secure(c: tlsx.Conn) -> rtp.awslc.Session needs { tlsx.Tls, rtp.awslc.Sys } fails { Fault } {
+    let info = tlsx.Tls.peer_info(c) ?? fail fault("DTLS authentication failed")
+    let profile = match info.srtp_profile {
+        .Some(.AeadAes128Gcm) => rtp.SrtpProfile.AeadAes128Gcm,
+        .Some(.Aes128CmSha180) => rtp.SrtpProfile.Aes128CmSha180,
+        _ => fail fault("missing DTLS SRTP profile"),
+    }
+    let size = if profile == .AeadAes128Gcm { 56u64 } else { 60u64 }
+    let material = [0u8; 60]
+    defer std.mem.volatile_zero(mut material)
+    tlsx.Tls.export_keying_material(c, "EXTRACTOR-dtls_srtp", [], mut material[0..size]) ?? fail fault("DTLS exporter")
+    let keys = rtp.split_dtls_srtp_material(material[0..size], profile) ?? fail fault("invalid SRTP material")
+    rtp.awslc.Session.open(profile, false, move keys) ?? fail fault("SRTP open")
+}
+
+priv fn sender_report(sender: Sender, pts: i64, ntp: u64, hz: u64) -> rtp.Control {
+    let timestamp = clock_rtp(pts, hz)
+    rtp.Control.Sr { ssrc: sender.ssrc, sender: rtp.Sender { ntp, timestamp, packets: sender.packets, octets: sender.octets }, reports: [] }
+}
+
+priv fn clock_rtp(pts: i64, hz: u64) -> u32 {
+    let n = mediatime.rescale(pts, hz, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    (n.to_u64() & 0xffffffff).to_u32()
+}
+
+priv fn rtc_report(mut io: reactor.Loop, v: Viewer, peer: std.sys.SocketAddr, now: u64)
+    needs { reactor.Reactor, rtp.Srtp } {
+    let millis = now
+    let wall = v.wall_origin + now.saturating_sub(v.born)
+    let ntp = ((wall/1000+2208988800) << 32) + ((wall%1000) << 32)/1000
+    let at = (millis*141120).to_i64()
+    for packet in [sender_report(v.video, at, ntp, 90000), sender_report(v.audio, at, ntp, 48000)] {
+        let raw = rtp.build_rtcp([packet.clone()]) ?? continue
+        let data = rtp.Srtp.protect_rtcp(raw) ?? continue
+        outgoing(mut io, v.fd, peer, data)
+    }
+}
+
+priv fn handshake(mut io: reactor.Loop, mut t: Transport, mut v: Viewer, peer: std.sys.SocketAddr, data: [u8])
+    needs { reactor.Reactor, tlsx.Tls, rtp.awslc.Sys } fails { Fault } {
+    let .Some(c) = t.tls.take() else { fail fault("missing DTLS handle") }
+    errdefer tlsx.Tls.close(move c)
+    if !data.is_empty() { tlsx.Tls.feed_datagram(mut c, data) ?? fail fault("DTLS input") }
+    else { let _ = tlsx.Tls.handle_timeout(mut c) ?? false }
+    let buf = [0u8; 1500]
+    for _ in 0..8 {
+        let step = tlsx.Tls.step(mut c) catch { e => fail fault("DTLS handshake: $e") }
+        loop {
+            let n = tlsx.Tls.take_datagram(mut c, mut buf) ?? fail fault("DTLS output")
+            if n == 0 { break }
+            outgoing(mut io, v.fd, peer, buf[0..n])
+        }
+        if step == .Ready && !v.ready {
+            let session = secure(c)?
+            if std.mem.replace(mut t.crypto, .Some(move session)) is .Some(old) { old.close() }
+            v.ready = true
+        }
+        if step != .WantWrite { break }
+    }
+    if std.mem.replace(mut t.tls, .Some(move c)) is .Some(old) { tlsx.Tls.close(move old) }
+}
+
+priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v: Viewer)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, webrtc.Mac, rtp.awslc.Sys, tlsx.Tls } fails { Fault } {
+    let now = micros()/1000
+    let buf = [0u8; 2048]
+    for _ in 0..48 {
+        let (status, src) = reactor.Reactor.recv_from(mut io, v.fd, mut buf) ?? break
+        let .Bytes(n) = status else { break }
+        let .Some(.Ip(from)) = src else { continue }
+        let data = buf[0..n]
+        let kind = rtp.classify_datagram(data)
+        if kind == .Stun {
+            let response = v.ice.respond(data, from, v.pwd, now) ?? continue
+            outgoing(mut io, v.fd, from, response)
+            v.peer = v.ice.peer(now)
+        } else if v.ice.peer(now) == .Some(from) {
+            if kind == .Dtls {
+                let before = v.ready
+                handshake(mut io, mut t, mut v, from, data)?
+                if v.ready && !before { s.demand.monitors[v.key].revision += 1 }
+            } else if kind == .Rtcp && t.crypto is .Some(session) {
+                provide { rtp.awslc.Live(session) } {
+                    let raw = rtp.Srtp.unprotect_rtcp(data) ?? continue
+                    for item in rtp.parse_rtcp(raw) ?? [] {
+                        if item is .Pli { .. } | .Fir { .. } && now >= v.last_key+250 {
+                            v.last_key = now
+                            s.demand.monitors[v.key].revision += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.peer = v.ice.peer(now)
+    if v.peer is .Some(peer) {
+        if !v.ready { handshake(mut io, mut t, mut v, peer, [])? }
+        if v.ready && now >= v.next_report && t.crypto is .Some(session) {
+            provide { rtp.awslc.Live(session) } { rtc_report(mut io, v, peer, now) }
+            v.next_report = now + 500
+        }
+    }
+    if (!v.ready && now > v.born+12000) || (v.ready && v.peer.is_none()) { fail fault("viewer timed out") }
+}
+
+priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>)
+    needs { Native, audiograph.coreaudio.Sys, reactor.Reactor, webrtc.Mac, rtp.awslc.Sys, tlsx.Tls, tlsx.awslc.Sys, std.sys.Stdio } {
+    for t in mut slots {
+        let .Some(v) = t.viewer.take() else { continue }
+        let alive = !s.ctl.shutdown_requested && (s.clients.any { c => c.fd == v.owner && !c.drop })
+        let failed = false
+        if alive && (try poll_viewer(mut s, mut io, mut t, mut v)) is .Err(e) {
+            std.sys.Stdio.eprintln("viewer: ${e.message}")
+            failed = true
+        }
+        t.viewer = .Some(v)
+        if !alive || failed { disconnect(mut s, mut io, mut t) }
+    }
+    let requests = std.mem.replace(mut s.offers, [])
+    for req in requests {
+        let id = req.client_id
+        if !(s.clients.any { c => c.fd == id && !c.drop }) { continue }
+        match try rtc_rpc(mut s, mut io, mut slots, req) {
+            .Ok(value) => queue(mut s, id, isocast.proto.success(req.id, value)),
+            .Err(e) => queue(mut s, id, isocast.proto.failure(req.id, e)),
+        }
+    }
+}
+
+priv fn send_payload(mut io: reactor.Loop, fd: u64, peer: std.sys.SocketAddr, mut sender: Sender,
+    timestamp: u32, marker: bool, payload: [u8]) needs { reactor.Reactor, rtp.Srtp } {
+    if sender.pt == 0 { return }
+    let packet = rtp.Packet { ssrc: sender.ssrc, payload_type: sender.pt, seq: sender.seq, marker, timestamp, payload: payload.to_vec() }
+    let raw = packet.serialize() ?? return
+    let data = rtp.Srtp.protect_rtp(raw) ?? return
+    outgoing(mut io, fd, peer, data)
+    sender.seq = ((sender.seq.to_u32()+1)&65535).to_u16()
+    sender.packets = ((sender.packets.to_u64()+1)&0xffffffff).to_u32()
+    sender.octets = ((sender.octets.to_u64()+payload.len())&0xffffffff).to_u32()
+}
+
+priv fn send_voice(mut io: reactor.Loop, mut slots: Vec<Transport>, p: VoicePacket) needs { reactor.Reactor, rtp.awslc.Sys } {
+    for t in mut slots {
+        let .Some(session) = t.crypto else { continue }
+        let .Some(v) = t.viewer.take() else { continue }
+        if v.peer is .Some(peer) {
+            provide { rtp.awslc.Live(session) } {
+                let marker = v.audio.packets == 0
+                send_payload(mut io, v.fd, peer, mut v.audio, clock_rtp(p.pts, 48000), marker, p.data[0..p.n.to_u64()])
+            }
+        }
+        t.viewer = .Some(v)
+    }
+}
+
+priv fn send_video(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, p: Sample, bytes: [u8])
+    needs { reactor.Reactor, rtp.awslc.Sys } {
+    if p.epoch < s.demand.epoch { return }
+    if p.config {
+        s.parameter_sets[p.output] = bytes.to_vec()
+        return
+    }
+    if s.demand.remote == 0 { return }
+    let nals: Vec<Vec<u8>> = []
+    if p.key {
+        let header = h264.Avcc.parse(s.parameter_sets[p.output]) ?? return
+        for data in header.sps { nals.push(data.clone()) }
+        for data in header.pps { nals.push(data.clone()) }
+    }
+    let iter = h264.avcc(bytes, 4) ?? return
+    while (iter.next() ?? return) is .Some(unit) { nals.push(unit.to_vec()) }
+    let fragments = rtp.packetize_video(.H264, nals, 1130) ?? return
+    let timestamp = clock_rtp(p.pts, 90000)
+    for t in mut slots {
+        let .Some(session) = t.crypto else { continue }
+        let .Some(v) = t.viewer.take() else { continue }
+        if v.key == p.output && (v.synced || p.key) && v.peer is .Some(peer) {
+            v.synced = true
+            provide { rtp.awslc.Live(session) } {
+                for i in 0..fragments.len() {
+                    send_payload(mut io, v.fd, peer, mut v.video, timestamp, i+1 == fragments.len(), fragments[i])
+                }
+            }
+        }
+        t.viewer = .Some(v)
+    }
+}

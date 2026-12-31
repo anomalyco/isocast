@@ -59,7 +59,9 @@ typedef struct {
     VAContextID context;
     VAProfile profile;
     VAEntrypoint entry;
-    unsigned format, packed, frame_num, idr_id, head, ctu_log2, min_cb;
+    unsigned format, packed, frame_num, idr_id, head;
+    unsigned width, height, ctu_log2, min_cb, min_tb, max_tb, depth_inter, depth_intra;
+    bool amp, smoothing, sao, cu_qp_delta;
     bool allocated, retune;
     VASurfaceID surfaces[RING + RECON];
     Job jobs[RING];
@@ -149,6 +151,49 @@ uint32_t blood_vaapi_probe(uint32_t *width, uint32_t *height) {
     return mask;
 }
 
+static bool hevc_feature(unsigned value) {
+    return value == VA_FEATURE_SUPPORTED || value == VA_FEATURE_REQUIRED;
+}
+
+static bool hevc_setup(Driver *d, const Settings *c) {
+    d->ctu_log2 = 6;
+    d->min_cb = 3;
+    d->min_tb = 2;
+    d->max_tb = 5;
+    d->depth_inter = d->depth_intra = 2;
+    uint32_t raw = attr(d, VAConfigAttribEncHEVCBlockSizes);
+    if (raw != VA_ATTRIB_NOT_SUPPORTED && raw) {
+        VAConfigAttribValEncHEVCBlockSizes sizes = { .value = raw };
+        d->ctu_log2 = 3 + sizes.bits.log2_max_coding_tree_block_size_minus3;
+        d->min_cb = 3 + sizes.bits.log2_min_luma_coding_block_size_minus3;
+        d->min_tb = 2 + sizes.bits.log2_min_luma_transform_block_size_minus2;
+        d->max_tb = 2 + sizes.bits.log2_max_luma_transform_block_size_minus2;
+        if (d->max_tb > d->ctu_log2) d->max_tb = d->ctu_log2;
+        if (d->ctu_log2 < 4 || d->ctu_log2 < 3u + sizes.bits.log2_min_coding_tree_block_size_minus3 ||
+            d->ctu_log2 < d->min_cb || d->min_tb >= d->min_cb || d->max_tb < d->min_tb) return false;
+        unsigned depth = d->ctu_log2 - d->min_tb;
+        d->depth_inter = sizes.bits.max_max_transform_hierarchy_depth_inter;
+        d->depth_intra = sizes.bits.max_max_transform_hierarchy_depth_intra;
+        if (d->depth_inter > depth) d->depth_inter = depth;
+        if (d->depth_intra > depth) d->depth_intra = depth;
+        if (d->depth_inter < sizes.bits.min_max_transform_hierarchy_depth_inter ||
+            d->depth_intra < sizes.bits.min_max_transform_hierarchy_depth_intra) return false;
+    }
+    unsigned mask = (1u << d->min_cb) - 1;
+    d->width = (c->width + mask) & ~mask;
+    d->height = (c->height + mask) & ~mask;
+    raw = attr(d, VAConfigAttribEncHEVCFeatures);
+    if (raw != VA_ATTRIB_NOT_SUPPORTED) {
+        VAConfigAttribValEncHEVCFeatures f = { .value = raw };
+        d->amp = hevc_feature(f.bits.amp);
+        d->smoothing = hevc_feature(f.bits.strong_intra_smoothing);
+        d->sao = hevc_feature(f.bits.sao);
+        d->cu_qp_delta = f.bits.cu_qp_delta == VA_FEATURE_REQUIRED ||
+                         (c->mode != CQP && f.bits.cu_qp_delta == VA_FEATURE_SUPPORTED);
+    }
+    return true;
+}
+
 static int start(Session *s) {
     const Settings *c = &s->c;
     if (c->num > UINT16_MAX || c->den > UINT16_MAX || c->bframes ||
@@ -163,15 +208,16 @@ static int start(Session *s) {
     uint32_t packed = attr(d, VAConfigAttribEncPackedHeaders);
     if (c->codec == AVC && packed != VA_ATTRIB_NOT_SUPPORTED)
         d->packed = packed & (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE);
-    d->ctu_log2 = 6;
-    d->min_cb = 3;
+    d->width = c->width;
+    d->height = c->height;
     if (c->codec == HEVC) {
-        uint32_t raw = attr(d, VAConfigAttribEncHEVCBlockSizes);
-        if (raw != VA_ATTRIB_NOT_SUPPORTED && raw) {
-            VAConfigAttribValEncHEVCBlockSizes sizes = { .value = raw };
-            d->ctu_log2 = 3 + sizes.bits.log2_max_coding_tree_block_size_minus3;
-            d->min_cb = 3 + sizes.bits.log2_min_luma_coding_block_size_minus3;
-            if (d->ctu_log2 < d->min_cb || d->ctu_log2 < 4) return DISABLED;
+        if (!hevc_setup(d, c) || (w && d->width > w) || (h && d->height > h)) return DISABLED;
+        if (packed != VA_ATTRIB_NOT_SUPPORTED) {
+            unsigned sets = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE;
+            d->packed = packed & sets;
+            /* VCN needs a slice in the packed list to emit the preceding headers.
+             * Its firmware builds the final slice from the parsed fields. */
+            if (d->packed == sets) d->packed |= packed & VA_ENC_PACKED_HEADER_SLICE;
         }
     }
     VAConfigAttrib attrs[] = { {VAConfigAttribRTFormat, d->format}, {VAConfigAttribRateControl, rc_mode(c)},
@@ -180,12 +226,12 @@ static int start(Session *s) {
                         &d->config)) return DISABLED;
     VASurfaceAttrib pixel = { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
         .value = { .type = VAGenericValueTypeInteger, .value.i = (int)c->format } };
-    if (va.CreateSurfaces(d->display, d->format, c->width, c->height, d->surfaces, RING + RECON, &pixel, 1))
+    if (va.CreateSurfaces(d->display, d->format, d->width, d->height, d->surfaces, RING + RECON, &pixel, 1))
         return FAULT;
     d->allocated = true;
-    if (va.CreateContext(d->display, d->config, c->width, c->height, VA_PROGRESSIVE,
+    if (va.CreateContext(d->display, d->config, d->width, d->height, VA_PROGRESSIVE,
                          d->surfaces, RING + RECON, &d->context)) return FAULT;
-    size_t bytes = (size_t)c->width * c->height * 3 + 65536;
+    size_t bytes = (size_t)d->width * d->height * 3 + 65536;
     if (bytes > MAX_SAMPLE) bytes = MAX_SAMPLE;
     for (unsigned i = 0; i < RING; ++i) {
         if (va.CreateBuffer(d->display, d->context, VAEncCodedBufferType, bytes, 1, NULL, &d->jobs[i].coded))
@@ -271,7 +317,7 @@ static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool d
             rc = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
             for (int i = 0; i < n && i < max; ++i) {
                 if (formats[i].fourcc == im->fourcc) {
-                    rc = va.CreateImage(d->display, &formats[i], im->width, im->height, &image);
+                    rc = va.CreateImage(d->display, &formats[i], d->width, d->height, &image);
                     break;
                 }
             }
@@ -282,24 +328,31 @@ static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool d
     void *ptr = NULL;
     rc = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
     if (image.format.fourcc != im->fourcc || image.num_planes < 2) goto done;
-    size_t row = im->width * (im->fourcc == BLOOD_DRM_P010 ? 2 : 1);
+    size_t pixel = im->fourcc == BLOOD_DRM_P010 ? 2 : 1;
+    size_t visible = im->width * pixel, row = d->width * pixel;
     for (unsigned p = 0; p < 2; ++p) {
-        size_t lines = im->height >> p;
+        size_t lines = d->height >> p;
         if (image.pitches[p] < row ||
             image.offsets[p] + (lines - 1) * image.pitches[p] + row > image.data_size) goto done;
     }
     rc = va.MapBuffer(d->display, image.buf, &ptr);
     if (rc) goto done;
+    /* The conformance window hides these samples, but the encoder still
+     * reads them. Extend the last luma or interleaved chroma sample. */
     for (unsigned p = 0; p < 2; ++p) {
         BloodDmaPlane src = im->planes[p];
-        for (size_t y = 0; y < (im->height >> p); ++y)
-            memcpy((uint8_t *)ptr + image.offsets[p] + y * image.pitches[p],
-                   v->mapping + src.offset + y * src.stride, row);
+        size_t unit = pixel << p, lines = im->height >> p;
+        for (size_t y = 0; y < (d->height >> p); ++y) {
+            uint8_t *dst = (uint8_t *)ptr + image.offsets[p] + y * image.pitches[p];
+            size_t sy = y < lines ? y : lines - 1;
+            memcpy(dst, v->mapping + src.offset + sy * src.stride, visible);
+            for (size_t x = visible; x < row; x += unit) memcpy(dst + x, dst + visible - unit, unit);
+        }
     }
     rc = va.UnmapBuffer(d->display, image.buf);
     if (!derive && !rc)
-        rc = va.PutImage(d->display, j->target, image.image_id, 0, 0, im->width, im->height,
-                         0, 0, im->width, im->height);
+        rc = va.PutImage(d->display, j->target, image.image_id, 0, 0, d->width, d->height,
+                         0, 0, d->width, d->height);
 done:
     va.DestroyImage(d->display, image.image_id);
     return rc;
@@ -487,27 +540,169 @@ static VAStatus avc_params(Driver *d, Job *j, const Settings *c, unsigned cur, u
     return VA_STATUS_SUCCESS;
 }
 
+/* H.265 7.3.1: layer 0, temporal ID 0. Each libva buffer holds one Annex B NAL. */
+static Bits hevc_nal(unsigned type) {
+    Bits b = nal(type << 1);
+    bits(&b, 8, 1);
+    return b;
+}
+
+static VAStatus hevc_packed(Driver *d, Job *j, unsigned type, Bits *b) {
+    end_rbsp(b); /* byte_alignment() has the same stop bit for a slice header */
+    if (b->n > sizeof(b->bytes) * 8) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    uint8_t data[sizeof(b->bytes)];
+    unsigned n = 6; /* leave the four-byte prefix and two-byte NAL header intact */
+    memcpy(data, b->bytes, n);
+    for (unsigned i = n; i < b->n / 8; ++i) {
+        uint8_t byte = b->bytes[i];
+        if (!data[n-2] && !data[n-1] && byte <= 3) {
+            if (n == sizeof(data)) return VA_STATUS_ERROR_INVALID_PARAMETER;
+            data[n++] = 3;
+        }
+        if (n == sizeof(data)) return VA_STATUS_ERROR_INVALID_PARAMETER;
+        data[n++] = byte;
+    }
+    VAEncPackedHeaderParameterBuffer p = { .type = type, .bit_length = n * 8, .has_emulation_bytes = 1 };
+    PARAM(VAEncPackedHeaderParameterBufferType, p);
+    return parameter(d, j, VAEncPackedHeaderDataBufferType, data, n);
+}
+
+static void hevc_profile(Bits *b, const VAEncSequenceParameterBufferHEVC *seq) {
+    bits(b, 2, 0); bits(b, 1, seq->general_tier_flag); bits(b, 5, seq->general_profile_idc);
+    /* A.3.2: Main streams are also compatible with Main 10. */
+    bits(b, 32, seq->general_profile_idc == 1 ? 0x60000000 : 0x20000000);
+    bits(b, 4, 0xb); /* progressive, non-packed, frame-only */
+    bits(b, 32, 0); bits(b, 12, 0);
+    bits(b, 8, seq->general_level_idc);
+}
+
+static void hevc_ordering(Bits *b) {
+    bits(b, 1, 0); /* one sub-layer */
+    ue(b, 1); ue(b, 0); ue(b, 0); /* current + previous picture, no reordering */
+}
+
+static VAStatus hevc_vps(Driver *d, Job *j, const VAEncSequenceParameterBufferHEVC *seq) {
+    Bits b = hevc_nal(32);
+    bits(&b, 4, 0); bits(&b, 2, 3); /* VPS 0, internal base layer available */
+    bits(&b, 6, 0); bits(&b, 3, 0); bits(&b, 1, 1); bits(&b, 16, 0xffff);
+    hevc_profile(&b, seq);
+    hevc_ordering(&b);
+    bits(&b, 6, 0); ue(&b, 0); /* max layer ID, additional layer sets */
+    bits(&b, 2, 0); /* timing lives in the SPS; no extension */
+    return hevc_packed(d, j, VAEncPackedHeaderHEVC_VPS, &b);
+}
+
+enum { HEVC_POC_BITS = 16 };
+
+static VAStatus hevc_sps(Driver *d, Job *j, const Settings *c, const VAEncSequenceParameterBufferHEVC *seq) {
+    Bits b = hevc_nal(33);
+    bits(&b, 4, 0); bits(&b, 3, 0); bits(&b, 1, 1);
+    hevc_profile(&b, seq);
+    ue(&b, 0); ue(&b, seq->seq_fields.bits.chroma_format_idc);
+    unsigned w = seq->pic_width_in_luma_samples, h = seq->pic_height_in_luma_samples;
+    ue(&b, w); ue(&b, h);
+    bool crop = w != c->width || h != c->height;
+    bits(&b, 1, crop);
+    if (crop) {
+        ue(&b, 0); ue(&b, (w - c->width) / 2);
+        ue(&b, 0); ue(&b, (h - c->height) / 2);
+    }
+    ue(&b, seq->seq_fields.bits.bit_depth_luma_minus8);
+    ue(&b, seq->seq_fields.bits.bit_depth_chroma_minus8);
+    ue(&b, HEVC_POC_BITS - 4);
+    hevc_ordering(&b);
+    ue(&b, seq->log2_min_luma_coding_block_size_minus3);
+    ue(&b, seq->log2_diff_max_min_luma_coding_block_size);
+    ue(&b, seq->log2_min_transform_block_size_minus2);
+    ue(&b, seq->log2_diff_max_min_transform_block_size);
+    ue(&b, seq->max_transform_hierarchy_depth_inter);
+    ue(&b, seq->max_transform_hierarchy_depth_intra);
+    bits(&b, 1, 0); /* no scaling lists */
+    bits(&b, 1, seq->seq_fields.bits.amp_enabled_flag);
+    bits(&b, 1, seq->seq_fields.bits.sample_adaptive_offset_enabled_flag);
+    bits(&b, 1, 0); /* no PCM */
+    ue(&b, 1); /* one short-term RPS: use only POC - 1 */
+    ue(&b, 1); ue(&b, 0); ue(&b, 0); bits(&b, 1, 1);
+    bits(&b, 2, 0); /* no long-term references or temporal MVP */
+    bits(&b, 1, seq->seq_fields.bits.strong_intra_smoothing_enabled_flag);
+    bits(&b, 1, 1); /* VUI, Annex E */
+    bits(&b, 2, 0); /* no aspect ratio or overscan */
+    bits(&b, 1, 1); bits(&b, 3, 5); bits(&b, 1, c->full); bits(&b, 1, 1);
+    bits(&b, 8, c->primaries); bits(&b, 8, c->transfer); bits(&b, 8, c->matrix);
+    bits(&b, 5, 0); /* chroma location, neutral chroma, fields, frame info, display window */
+    bits(&b, 1, 1); bits(&b, 32, seq->vui_num_units_in_tick); bits(&b, 32, seq->vui_time_scale);
+    bits(&b, 4, 0); /* proportional timing, HRD, restrictions, SPS extension */
+    return hevc_packed(d, j, VAEncPackedHeaderHEVC_SPS, &b);
+}
+
+static VAStatus hevc_pps(Driver *d, Job *j, const VAEncPictureParameterBufferHEVC *pic) {
+    Bits b = hevc_nal(34);
+    ue(&b, pic->slice_pic_parameter_set_id); ue(&b, 0);
+    bits(&b, 7, 0); /* dependent slices, output, extra bits, sign hiding, CABAC init */
+    ue(&b, pic->num_ref_idx_l0_default_active_minus1);
+    ue(&b, pic->num_ref_idx_l1_default_active_minus1);
+    se(&b, (int)pic->pic_init_qp - 26);
+    bits(&b, 2, 0); /* constrained intra, transform skip */
+    bits(&b, 1, pic->pic_fields.bits.cu_qp_delta_enabled_flag);
+    if (pic->pic_fields.bits.cu_qp_delta_enabled_flag) ue(&b, pic->diff_cu_qp_delta_depth);
+    se(&b, pic->pps_cb_qp_offset); se(&b, pic->pps_cr_qp_offset);
+    bits(&b, 6, 0); /* slice chroma offsets, weighting, bypass, tiles, WPP */
+    bits(&b, 1, pic->pic_fields.bits.pps_loop_filter_across_slices_enabled_flag);
+    bits(&b, 3, 0); /* default deblocking, no scaling lists or list modifications */
+    ue(&b, pic->log2_parallel_merge_level_minus2);
+    bits(&b, 2, 0); /* no slice header or PPS extensions */
+    return hevc_packed(d, j, VAEncPackedHeaderHEVC_PPS, &b);
+}
+
+static VAStatus hevc_slice(Driver *d, Job *j, const VAEncPictureParameterBufferHEVC *pic,
+                           const VAEncSliceParameterBufferHEVC *slice) {
+    Bits b = hevc_nal(pic->nal_unit_type);
+    bool idr = pic->pic_fields.bits.idr_pic_flag;
+    bits(&b, 1, 1); /* first and only slice */
+    if (idr) bits(&b, 1, pic->pic_fields.bits.no_output_of_prior_pics_flag);
+    ue(&b, slice->slice_pic_parameter_set_id); ue(&b, slice->slice_type);
+    if (!idr) {
+        bits(&b, HEVC_POC_BITS, pic->decoded_curr_pic.pic_order_cnt);
+        bits(&b, 1, 1); /* use the SPS reference set */
+    }
+    if (d->sao) {
+        bits(&b, 1, slice->slice_fields.bits.slice_sao_luma_flag);
+        bits(&b, 1, slice->slice_fields.bits.slice_sao_chroma_flag);
+    }
+    if (!idr) {
+        bits(&b, 1, 0); /* use the default L0 count */
+        ue(&b, 5 - slice->max_num_merge_cand);
+    }
+    se(&b, slice->slice_qp_delta);
+    return hevc_packed(d, j, VAEncPackedHeaderHEVC_Slice, &b);
+}
+
 static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, unsigned prev) {
     bool idr = !d->frame_num, ten = c->format == BLOOD_DRM_P010;
     unsigned ctu = 1u << d->ctu_log2;
     if (idr) {
         VAEncSequenceParameterBufferHEVC seq = {
             .general_profile_idc = ten ? 2 : 1,
-            .general_level_idc = c->level ? c->level : c->width * c->height <= 2228224 ? 123 : 153,
+            .general_level_idc = c->level ? c->level : d->width * d->height <= 2228224 ? 123 : 153,
             .intra_period = c->keyint, .intra_idr_period = c->keyint, .ip_period = 1,
-            .bits_per_second = c->kbps * 1000, .pic_width_in_luma_samples = c->width,
-            .pic_height_in_luma_samples = c->height,
+            .bits_per_second = c->kbps * 1000, .pic_width_in_luma_samples = d->width,
+            .pic_height_in_luma_samples = d->height,
             .seq_fields.bits = { .chroma_format_idc = 1, .bit_depth_luma_minus8 = ten ? 2 : 0,
-                .bit_depth_chroma_minus8 = ten ? 2 : 0, .strong_intra_smoothing_enabled_flag = 1,
-                .amp_enabled_flag = 1, .low_delay_seq = 1 },
+                .bit_depth_chroma_minus8 = ten ? 2 : 0, .strong_intra_smoothing_enabled_flag = d->smoothing,
+                .amp_enabled_flag = d->amp, .sample_adaptive_offset_enabled_flag = d->sao, .low_delay_seq = 1 },
             .log2_min_luma_coding_block_size_minus3 = d->min_cb - 3,
             .log2_diff_max_min_luma_coding_block_size = d->ctu_log2 - d->min_cb,
-            .log2_diff_max_min_transform_block_size = d->ctu_log2 >= 5 ? 3 : 2,
-            .max_transform_hierarchy_depth_inter = 2, .max_transform_hierarchy_depth_intra = 2,
+            .log2_min_transform_block_size_minus2 = d->min_tb - 2,
+            .log2_diff_max_min_transform_block_size = d->max_tb - d->min_tb,
+            .max_transform_hierarchy_depth_inter = d->depth_inter, .max_transform_hierarchy_depth_intra = d->depth_intra,
             .vui_parameters_present_flag = 1, .vui_fields.bits.vui_timing_info_present_flag = 1,
             .vui_num_units_in_tick = c->den, .vui_time_scale = c->num
         };
         PARAM(VAEncSequenceParameterBufferType, seq);
+        if (d->packed & VA_ENC_PACKED_HEADER_SEQUENCE) {
+            TRY(hevc_vps(d, j, &seq));
+            TRY(hevc_sps(d, j, c, &seq));
+        }
     }
     if (idr || d->retune) TRY(rate_control(d, j, c));
     VAPictureHEVC invalid = { .picture_id = VA_INVALID_SURFACE, .flags = VA_PICTURE_HEVC_INVALID };
@@ -516,12 +711,13 @@ static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, 
         .coded_buf = j->coded, .collocated_ref_pic_index = 0xff, .pic_init_qp = 26,
         .nal_unit_type = idr ? 19 : 1,
         .pic_fields.bits = { .idr_pic_flag = idr, .coding_type = idr ? 1 : 2, .reference_pic_flag = 1,
-                             .cu_qp_delta_enabled_flag = c->mode != CQP }
+                             .cu_qp_delta_enabled_flag = d->cu_qp_delta }
     };
     VAEncSliceParameterBufferHEVC slice = {
-        .num_ctu_in_slice = ((c->width + ctu - 1) / ctu) * ((c->height + ctu - 1) / ctu),
+        .num_ctu_in_slice = ((d->width + ctu - 1) / ctu) * ((d->height + ctu - 1) / ctu),
         .slice_type = idr ? 2 : 1, .max_num_merge_cand = 5, .slice_qp_delta = qp_delta(c, idr),
-        .slice_fields.bits.last_slice_of_pic_flag = 1
+        .slice_fields.bits = { .last_slice_of_pic_flag = 1, .slice_sao_luma_flag = d->sao,
+                               .slice_sao_chroma_flag = d->sao }
     };
     for (unsigned i = 0; i < 15; ++i)
         pic.reference_frames[i] = slice.ref_pic_list0[i] = slice.ref_pic_list1[i] = invalid;
@@ -531,7 +727,9 @@ static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, 
         };
     }
     PARAM(VAEncPictureParameterBufferType, pic);
+    if (idr && (d->packed & VA_ENC_PACKED_HEADER_PICTURE)) TRY(hevc_pps(d, j, &pic));
     PARAM(VAEncSliceParameterBufferType, slice);
+    if (d->packed & VA_ENC_PACKED_HEADER_SLICE) TRY(hevc_slice(d, j, &pic, &slice));
     return VA_STATUS_SUCCESS;
 }
 

@@ -7,10 +7,18 @@ priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { 
     if expected != c.revision { fail isocast.proto.conflict(expected, c.revision) }
 }
 
-priv fn fixed_sources(raw: std.json.Value) -> Vec<std.json.Value> {
+priv fn fixed_sources(raw: std.json.Value, scripted: bool) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
     for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
+        if kind == "display" {
+            if scripted { continue }
+            let name = isocast.proto.text(row, "id", "")
+            let screens = isocast.proto.items(isocast.proto.get(raw, "scenes"))
+            let iso = isocast.proto.get(isocast.proto.get(raw, "recording"), "iso")
+            if !(screens.any { sc => isocast.proto.items(isocast.proto.get(sc, "items")).any { item => isocast.proto.text(item, "source", "") == name } }) &&
+                !isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(name) && !isocast.proto.flag(row, "iso", false) { continue }
+        }
         if kind == "tone" || kind == "solid" || kind == "color" || kind == "chat" { continue }
         if kind == "media" {
             let files = isocast.proto.strings(isocast.proto.get(row, "files"))
@@ -33,11 +41,13 @@ priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup)
         // Layer composition and mix controls can change without replacing
         // the running video devices, writer, clock or encoder configuration.
         let allowed = c.setup.raw.clone()
-        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null),
+        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("audio", isocast.proto.object([("alerts", .Null)])), ("governor", .Null),
             ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", .Null)]))]))])
-        if isocast.proto.merge_patch(allowed, mask) == isocast.proto.merge_patch(setup.raw, mask) {
-            let before = fixed_sources(allowed)
-            let after = fixed_sources(setup.raw)
+        let prior = isocast.proto.setup_result(c.setup)
+        let next = isocast.proto.setup_result(setup)
+        if isocast.proto.merge_patch(prior, mask) == isocast.proto.merge_patch(next, mask) {
+            let before = fixed_sources(prior, c.scripted)
+            let after = fixed_sources(next, c.scripted)
             if before == after { allowed = setup.raw.clone() }
         }
         // A pinned preview can retain its renderer across a destination
@@ -78,6 +88,8 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     if isocast.proto.text(params, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 characters") }
     if isocast.proto.text(params, "message", "").len() > 500 { fail isocast.proto.invalid("message: maximum 500 characters") }
     let doc = if full.is_null() { isocast.proto.setup_patch(c.setup.raw, patch) } else { full.clone() }
+    let channels = isocast.proto.get(isocast.proto.get(doc, "chat"), "channels")
+    if channels.is_array() && channels.len() == 0 { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("chat", .Null)])) }
     let next = isocast.proto.from_setup(doc)?
     let problems = isocast.proto.validate(next)
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
@@ -106,7 +118,14 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
         emit(c, mut out, "scene_changed", result)
         return result
     }
-    let transition = params.get("transition") ?? c.setup.transition.clone()
+    let transition = c.setup.transition.clone()
+    for scene in isocast.proto.items(isocast.proto.get(c.setup.raw, "scenes")) {
+        if isocast.proto.text(scene, "id", "") != id { continue }
+        if (try scene.get("transition")) is .Ok(value) { transition = value.clone() }
+        let overrides = isocast.proto.get(scene, "transition_from")
+        if (try overrides.get(c.scene)) is .Ok(value) { transition = value.clone() }
+    }
+    if (try params.get("transition")) is .Ok(value) { transition = value.clone() }
     let take = std.json.Value.Null
     let time = std.json.Value.Null
     if preview { c.preview = id.clone() }
@@ -117,7 +136,8 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
             let at = seconds(media_tick(s, tick))
             take = isocast.proto.value(s.manifest.take_index)
             time = isocast.proto.value(at)
-            s.manifest.scenes.push(isocast.proto.SceneChange { scene: id.clone(), time_seconds: at })
+            let saved = if isocast.proto.text(transition, "kind", "cut") == "cut" { std.json.Value.Null } else { transition.clone() }
+            s.manifest.scenes.push(isocast.proto.SceneChange { scene: id.clone(), time_seconds: at, transition: saved })
             out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
             c.session = .Some(s)
         }
@@ -167,6 +187,7 @@ priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, m
     let on = enabled.as_bool() ?? c.debug.enabled
     c.debug = Debug { enabled: on, auto_off_hours: hours,
         until_ms: if hours == 0 || !on { 0 } else { ms.saturating_add(hours.saturating_mul(3600000)) } }
+    c.setup.raw = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("developer", isocast.proto.object([("enabled", isocast.proto.value(on))]))]))
     out.effects.push(.SetDebug(c.debug))
     debug_status(c)
 }

@@ -1,0 +1,454 @@
+namespace slides
+
+pub const MAX_TEXT: u64 = 65536
+pub const MAX_SLIDES: u64 = 512
+pub const MAX_ITEMS: u64 = 128
+priv const JSON_LIMIT: u64 = 2097152
+@derive(Eq, Show) pub enum Error {
+    TooLarge, TooManySlides, TooManyItems, InvalidText, InvalidDeck, InvalidPosition,
+    InvalidLines, InvalidJson, UnknownSection { id: str, valid: Vec<str> },
+}
+
+@derive(Copy, Eq, std.Json) pub enum Footer { First, Last, All, None }
+@derive(Eq, std.Json) pub struct Metadata {
+    pub title: str = "", pub artist: str = "", pub key: str = "",
+    pub ccli: str = "", pub copyright: str = "",
+}
+
+/// UTF-8 byte offset in the clean text; several chords may share an anchor.
+@derive(Eq, std.Json) pub struct Chord { pub at: u64, pub symbol: str }
+@derive(Eq, std.Json) pub struct Slide {
+    pub text: str = "", pub section: str = "", pub notes: str = "", pub chords: Vec<Chord> = [],
+}
+@derive(Eq, std.Json) pub struct Section {
+    pub id: str, pub label: str, pub slides: Vec<Slide> = [],
+}
+@derive(Eq, std.Json) pub struct Deck {
+    pub sections: Vec<Section> = [], pub meta: Metadata = Metadata {}, pub footer: Footer = .None,
+}
+
+/// Empty order means source order. Expanded cues point into the original deck;
+/// repeating a chorus never duplicates its text or chords.
+@derive(Eq, std.Json) pub struct Arrangement { pub order: Vec<str> = [] }
+@derive(Copy, Eq) pub struct Cue { pub section: u64, pub slide: u64 }
+
+priv fn check_deck(deck: Deck) fails { Error } {
+    if deck.sections.len() == 0 { fail .InvalidDeck }
+    if deck.sections.len() > MAX_SLIDES { fail .TooManySlides }
+    let size: u64 = 0
+    let m = deck.meta
+    let fields: [view str; 5] = [m.title, m.artist, m.key, m.ccli, m.copyright]
+    for field in fields {
+        check_text(field)?
+        size += field.len()
+    }
+    let count: u64 = 0
+    for i in 0..deck.sections.len() {
+        let section = deck.sections[i]
+        if section.id.len() == 0 || section.id.len() > 64 || section.label.len() > 64
+            || section.slides.len() == 0 { fail .InvalidDeck }
+        check_text(section.id)?
+        check_text(section.label)?
+        for j in 0..i { if section.id == deck.sections[j].id { fail .InvalidDeck } }
+        count += section.slides.len()
+        if count > MAX_SLIDES { fail .TooManySlides }
+        for s in section.slides {
+            if s.section != section.label { fail .InvalidDeck }
+            check_text(s.text)?
+            check_text(s.notes)?
+            size += s.text.len() + s.notes.len()
+            let last: u64 = 0
+            for c in s.chords {
+                if c.at < last || c.at > s.text.len() || !s.text.is_char_boundary(c.at)
+                    || !is_chord(c.symbol) { fail .InvalidDeck }
+                size += c.symbol.len() + 2
+                last = c.at
+            }
+        }
+    }
+    if size > MAX_TEXT { fail .TooLarge }
+}
+
+pub fn Arrangement.expand(a: Arrangement, deck: Deck) -> Vec<Cue> fails { Error } {
+    check_deck(deck)?
+    if a.order.len() > MAX_SLIDES { fail .TooManySlides }
+    let ids = [s.id.clone() for s in deck.sections]
+    let out: Vec<Cue> = []
+    let n = if a.order.len() == 0 { ids.len() } else { a.order.len() }
+    for i in 0..n {
+        let index = i
+        if a.order.len() != 0 {
+            index = 0
+            while index < ids.len() && ids[index] != a.order[i] { index += 1 }
+            if index == ids.len() { fail .UnknownSection { id: a.order[i].clone(), valid: ids } }
+        }
+        for j in 0..deck.sections[index].slides.len() {
+            if out.len() >= MAX_SLIDES { fail .TooManySlides }
+            out.push(Cue { section: index, slide: j })
+        }
+    }
+    out
+}
+
+pub fn to_json(deck: Deck) -> str { std.json.encode(deck) }
+
+/// JSON has a separate envelope allowance for escaped text and chord anchors.
+pub fn from_json(input: str) -> Deck fails { Error } {
+    if input.len() > JSON_LIMIT { fail .TooLarge }
+    let .Ok(deck) = try std.json.decode<Deck>(input) else { fail .InvalidJson }
+    check_deck(deck)?
+    deck
+}
+
+/// Clean KeyAlpha pages only: neither notes nor chord anchors leave the stage.
+pub fn split_lines(s: Slide, max_lines: u64) -> Vec<Slide> fails { Error } {
+    if max_lines == 0 { fail .InvalidLines }
+    check_text(s.text)?
+    if s.section.len() > 64 { fail .InvalidDeck }
+    let out: Vec<Slide> = []
+    let start: u64 = 0
+    let lines: u64 = 1
+    for i in 0..=s.text.len() {
+        if i < s.text.len() && s.text.byte(i) != '\n' { continue }
+        if lines == max_lines || i == s.text.len() {
+            out.push(Slide { text: s.text[start..i].clone(), section: s.section.clone() })
+            start = i + 1
+            lines = 1
+        } else { lines += 1 }
+    }
+    out
+}
+
+/// Scripture carries reference and body. Headers group the playlist and are
+/// skipped on air. Blank is a real cue and can be selected or previewed.
+@derive(Eq, std.Json) pub enum Item {
+    Song(Deck, Arrangement), Scripture(str, str), Announcement(str), Blank, Header(str),
+}
+pub struct ServiceOrder {
+    priv items: Vec<Item> = [], priv sequences: Vec<Vec<Cue>> = [],
+}
+
+pub fn ServiceOrder.new() -> ServiceOrder { ServiceOrder {} }
+pub fn ServiceOrder.len(order: ServiceOrder) -> u64 { order.items.len() }
+pub fn ServiceOrder.item(order: ServiceOrder, i: u64) -> Option<view Item> {
+    order.items.get_view(i)
+}
+
+pub fn ServiceOrder.push(mut order: ServiceOrder, move item: Item) fails { Error } {
+    if order.items.len() >= MAX_ITEMS { fail .TooManyItems }
+    let seq: Vec<Cue> = match item {
+        .Song(deck, a) => a.expand(deck)?,
+        .Header(label) => { check_text(label)?; [] },
+        .Scripture(reference, body) => {
+            if reference.len() > 64 { fail .InvalidText }
+            check_text(reference)?
+            check_text(body)?
+            [Cue { section: 0, slide: 0 }]
+        },
+        .Announcement(text) => { check_text(text)?; [Cue { section: 0, slide: 0 }] },
+        .Blank => [Cue { section: 0, slide: 0 }],
+    }
+    order.items.push(item)
+    order.sequences.push(seq)
+}
+
+pub fn ServiceOrder.to_json(order: ServiceOrder) -> str { std.json.encode(order.items) }
+
+/// Rebuild cue indexes from the source items. Never trust serialized indexes.
+pub fn ServiceOrder.from_json(input: str) -> ServiceOrder fails { Error } {
+    if input.len() > (JSON_LIMIT + 1) * MAX_ITEMS + 2 { fail .TooLarge }
+    let reader = std.json.Pull.new(input)
+    let .Ok(_) = try reader.enter_array() else { fail .InvalidJson }
+    let order = ServiceOrder.new()
+    loop {
+        let .Ok(kind) = try reader.next_elem_kind() else { fail .InvalidJson }
+        if kind is .None { break }
+        if order.len() >= MAX_ITEMS { fail .TooManyItems }
+        let .Ok(raw) = try reader.read_raw() else { fail .InvalidJson }
+        if raw.len() > JSON_LIMIT { fail .TooLarge }
+        let .Ok(item) = try std.json.decode_bytes<Item>(raw) else { fail .InvalidJson }
+        order.push(move item)?
+    }
+    if !reader.at_end() { fail .InvalidJson }
+    order
+}
+
+@derive(Copy, Eq) pub enum Layer { Live, ClearText, ClearAll, Blackout, Logo }
+/// Caller-supplied clock; negative milliseconds indicate overrun.
+@derive(Eq) pub struct Timer { pub remaining_ms: i64, pub label: str = "" }
+pub struct Audience { pub layer: Layer, pub text: str = "", pub footer: str = "" }
+/// KeyAlpha output. Empty text means fully transparent. Page is zero-based.
+pub struct LowerThird {
+    pub text: str = "", pub section: str = "", pub page: u64 = 0, pub pages: u64 = 0,
+}
+pub struct Stage {
+    pub visible: bool = false, pub current: str = "", pub next: Option<str> = .None,
+    pub section: str = "", pub progress: str = "", pub section_progress: str = "",
+    pub notes: str = "", pub message: Option<str> = .None, pub timer: Option<Timer> = .None,
+}
+pub struct View {
+    pub item: u64, pub slide: u64, pub audience: Audience, pub lower_third: LowerThird, pub stage: Stage,
+}
+
+pub struct Presenter {
+    priv order: ServiceOrder, priv item: u64 = 0, priv slide: u64 = 0,
+    priv current: Slide = Slide {}, priv preview: Option<Slide> = .None,
+    priv pages: Vec<Slide> = [], priv page: u64 = 0, priv layer: Layer = .Live,
+    priv chords: bool = true, priv transpose_by: i32 = 0,
+    priv message: Option<str> = .None, priv timer: Option<Timer> = .None,
+}
+
+priv fn slide_at(order: ServiceOrder, item: u64, slide: u64) -> Slide {
+    let cue = order.sequences[item][slide]
+    match order.items[item] {
+        .Song(deck, _) => deck.sections[cue.section].slides[cue.slide].clone(),
+        .Scripture(reference, body) => Slide { text: body.clone(), section: reference.clone() },
+        .Announcement(text) => Slide { text: text.clone() },
+        .Blank | .Header(_) => Slide {},
+    }
+}
+
+priv fn following(order: ServiceOrder, item: u64, slide: u64) -> Option<(u64, u64)> {
+    if slide + 1 < order.sequences[item].len() { return .Some((item, slide + 1)) }
+    for i in item + 1..order.len() {
+        if order.sequences[i].len() != 0 { return .Some((i, 0)) }
+    }
+    .None
+}
+
+pub fn Presenter.new(move order: ServiceOrder) -> Presenter fails { Error } {
+    let p = Presenter { order }
+    for i in 0..p.order.len() {
+        if p.order.sequences[i].len() != 0 {
+            p.go(i, 0)?
+            return p
+        }
+    }
+    fail .InvalidPosition
+}
+
+/// Positions are zero-based. Validate and split before committing the change.
+pub fn Presenter.go(mut p: Presenter, item: u64, slide: u64) fails { Error } {
+    if item >= p.order.len() || slide >= p.order.sequences[item].len() { fail .InvalidPosition }
+    let current = slide_at(p.order, item, slide)
+    let pages = split_lines(current, 2)?
+    p.preview = match following(p.order, item, slide) {
+        .Some(pos) => .Some(slide_at(p.order, pos.0, pos.1)),
+        .None => .None,
+    }
+    p.item = item
+    p.slide = slide
+    p.current = current
+    p.pages = pages
+    p.page = 0
+}
+
+pub fn Presenter.next(mut p: Presenter) -> bool fails { Error } {
+    let .Some(pos) = following(p.order, p.item, p.slide) else { return false }
+    p.go(pos.0, pos.1)?
+    true
+}
+
+pub fn Presenter.prev(mut p: Presenter) -> bool fails { Error } {
+    if p.slide > 0 { p.go(p.item, p.slide - 1)?; return true }
+    let i = p.item
+    while i > 0 {
+        i -= 1
+        let n = p.order.sequences[i].len()
+        if n != 0 { p.go(i, n - 1)?; return true }
+    }
+    false
+}
+
+priv fn section_start(order: ServiceOrder, item: u64, id: str) -> u64 fails { Error } {
+    let valid: Vec<str> = []
+    if order.items[item] is .Song(deck, _) {
+        for i in 0..order.sequences[item].len() {
+            let cue = order.sequences[item][i]
+            if cue.slide != 0 { continue }
+            let name = deck.sections[cue.section].id
+            if name == id { return i }
+            if !valid.any({ option => option == name }) { valid.push(name.clone()) }
+        }
+    }
+    fail .UnknownSection { id: id.clone(), valid }
+}
+
+/// Jump to the first occurrence in the active arrangement.
+pub fn Presenter.jump_section(mut p: Presenter, id: str) fails { Error } {
+    let i = section_start(p.order, p.item, id)?
+    p.go(p.item, i)?
+}
+
+/// Page the stream independently while the room stays on the same slide.
+pub fn Presenter.set_lower_page(mut p: Presenter, page: u64) fails { Error } {
+    if page >= p.pages.len() { fail .InvalidPosition }
+    p.page = page
+}
+
+pub fn Presenter.set_layer(mut p: Presenter, layer: Layer) { p.layer = layer }
+pub fn Presenter.set_chords(mut p: Presenter, show: bool, steps: i32) {
+    p.chords = show
+    p.transpose_by = steps
+}
+pub fn Presenter.set_stage_message(mut p: Presenter, move msg: Option<str>) { p.message = msg }
+pub fn Presenter.set_timer(mut p: Presenter, move timer: Option<Timer>) { p.timer = timer }
+
+priv fn footer(p: Presenter) -> str {
+    let item = p.order.items[p.item]
+    if item is .Scripture(reference, _) { return reference.clone() }
+    let .Song(d, _) = item else { return "" }
+    if d.footer == .None || (d.footer == .First && p.slide != 0)
+        || (d.footer == .Last && p.slide + 1 != p.order.sequences[p.item].len()) { return "" }
+    let line = d.meta.copyright.clone()
+    if d.meta.ccli.len() != 0 {
+        if line.len() != 0 { line.push(" · ") }
+        line.push("CCLI #${d.meta.ccli}")
+    }
+    line
+}
+
+priv fn stage_text(p: Presenter, s: Slide) -> str {
+    if p.chords && s.chords.len() > 0 { musician(s, p.transpose_by) } else { s.text.clone() }
+}
+
+pub fn Presenter.snapshot(p: Presenter) -> View {
+    let v = View { item: p.item, slide: p.slide, audience: Audience { layer: p.layer },
+        lower_third: LowerThird {}, stage: Stage {} }
+    if p.layer == .ClearAll { return v }
+    if p.layer == .Live {
+        v.audience.text = p.current.text.clone()
+        v.audience.footer = footer(p)
+        v.lower_third = LowerThird { text: p.pages[p.page].text.clone(),
+            section: p.current.section.clone(), page: p.page, pages: p.pages.len() }
+    }
+    let seq = p.order.sequences[p.item]
+    let cue = seq[p.slide]
+    let total = match p.order.items[p.item] {
+        .Song(deck, _) => deck.sections[cue.section].slides.len(), _ => 1,
+    }
+    let preview: Option<str> = match p.preview {
+        .Some(s) => .Some(stage_text(p, s)), .None => .None,
+    }
+    v.stage = Stage { visible: true, current: stage_text(p, p.current), next: preview,
+        section: p.current.section.clone(), progress: "${p.slide + 1}/${seq.len()}",
+        section_progress: "${cue.slide + 1}/$total", notes: p.current.notes.clone(),
+        message: p.message.clone(), timer: p.timer.clone() }
+    v
+}
+
+test "arrangement repeats cues by index and reports the valid song sections" {
+    let d = parse("[Verse 1]\nA\n\nB\n[Chorus]\nC\n[Verse 2]\nD\n[Bridge]\nE")?
+    let a = Arrangement { order: ["v1", "c", "v2", "c", "b", "c"] }
+    let seq = a.expand(d)?
+    assert seq.len() == 7 && seq[1].slide == 1 && seq[2] == seq[4] && seq[4] == seq[6]
+    let bad = Arrangement { order: ["v3"] }
+    let err = try bad.expand(d)
+    assert err == .Err(.UnknownSection { id: "v3", valid: ["v1", "c", "v2", "b"] })
+    let huge = Arrangement { order: Vec.filled<str>(257, "v1") }
+    assert (try huge.expand(d)) is .Err(.TooManySlides)
+}
+
+test "split keeps UTF-8 boundaries, empty lines and labels but no private notes" {
+    let s = Slide { text: "Café\n灯\n\n🌅", section: "Verse 1", notes: "Quiet" }
+    let halves = split_lines(s, 2)?
+    assert halves.len() == 2 && halves[0].text == "Café\n灯" && halves[1].text == "\n🌅"
+    assert halves[1].section == "Verse 1" && halves[0].notes == ""
+    assert (try split_lines(s, 0)) is .Err(.InvalidLines)
+}
+
+test "three outputs share a cue; stage survives masking and keeps the next preview" {
+    let d = parse_chordpro("{sov}\n{comment: Solo}\n[G]One\nDeux\n三\nFour\n---\n[Am7]Five\n{soc}\n[C/E]Six")?
+    d.meta.copyright = "© 2026"
+    d.meta.ccli = "1234"
+    d.footer = .First
+    let order = ServiceOrder.new()
+    order.push(.Song(d, Arrangement { order: ["v1", "c", "c"] }))?
+    let p = Presenter.new(move order)?
+    p.set_stage_message(.Some("Stand by"))
+    p.set_timer(.Some(Timer { remaining_ms: 22000 }))
+    let v = p.snapshot()
+    assert v.audience.text == "One\nDeux\n三\nFour" && v.audience.footer == "© 2026 · CCLI #1234"
+    assert v.lower_third.text == "One\nDeux" && v.lower_third.pages == 2
+    assert v.stage.current == "[G]One\nDeux\n三\nFour" && v.stage.next == .Some("[Am7]Five")
+    assert v.stage.notes == "Solo" && v.stage.section_progress == "1/2" && v.stage.progress == "1/4"
+    p.set_lower_page(1)?
+    assert (try p.set_lower_page(2)) is .Err(.InvalidPosition)
+    assert p.snapshot().lower_third.text == "三\nFour" && p.snapshot().slide == 0
+    for layer in [Layer.ClearText, .Blackout, .Logo, .ClearAll] {
+        p.set_layer(layer)
+        let hidden = p.snapshot()
+        assert hidden.audience.layer == layer && hidden.audience.text == "" && hidden.audience.footer == ""
+        assert hidden.lower_third.text == "" && hidden.lower_third.pages == 0
+        if layer == .ClearAll {
+            assert !hidden.stage.visible && hidden.stage.current == "" && hidden.stage.message is .None
+        } else {
+            assert hidden.stage.visible && hidden.stage.current == v.stage.current
+            assert hidden.stage.message == .Some("Stand by") && hidden.stage.timer == v.stage.timer
+        }
+    }
+    p.set_layer(.Live)
+    p.set_chords(true, 2)
+    assert p.snapshot().stage.next == .Some("[Bm7]Five")
+    assert p.next()?
+    assert p.snapshot().lower_third.page == 0 && p.snapshot().audience.footer == ""
+    p.jump_section("c")?
+    assert p.snapshot().slide == 2 && p.snapshot().stage.current == "[D/F#]Six"
+    assert (try p.jump_section("x")) == .Err(.UnknownSection { id: "x", valid: ["v1", "c"] })
+    p.set_chords(false, 0)
+    p.set_timer(.None)
+    p.set_stage_message(.None)
+    assert p.snapshot().stage.current == "Six" && p.snapshot().stage.message is .None
+    assert p.prev()? && p.snapshot().slide == 1
+}
+
+test "order round-trip, headers, item boundaries and atomic position errors" {
+    let order = ServiceOrder.new()
+    order.push(.Header("Opening"))?
+    order.push(.Announcement("Welcome"))?
+    order.push(.Header("Reading"))?
+    order.push(.Scripture("Reference 1:2", "Body"))?
+    order.push(.Blank)?
+    order.push(.Song(parse("End")?, Arrangement {}))?
+    let restored = ServiceOrder.from_json(order.to_json())?
+    assert restored.to_json() == order.to_json() && restored.len() == 6
+    let p = Presenter.new(move restored)?
+    assert !p.prev()? && p.snapshot().item == 1 && p.snapshot().stage.next == .Some("Body")
+    assert p.next()? && p.snapshot().item == 3 && p.snapshot().audience.footer == "Reference 1:2"
+    assert (try p.go(2, 0)) is .Err(.InvalidPosition)
+    assert (try p.go(0, std.u64.MAX)) is .Err(.InvalidPosition)
+    assert p.snapshot().item == 3
+    assert p.next()? && p.snapshot().audience.text == "" && p.snapshot().stage.next == .Some("End")
+    p.go(5, 0)?
+    assert !p.next()? && p.snapshot().stage.next is .None
+    assert p.prev()? && p.snapshot().item == 4
+    for _ in order.len()..MAX_ITEMS { order.push(.Blank)? }
+    assert (try order.push(.Blank)) is .Err(.TooManyItems)
+}
+
+test "footer policy follows arranged positions, including repeated sections" {
+    for policy in [Footer.First, .Last, .All, .None] {
+        let deck = parse("[Chorus]\nHi")?
+        deck.footer = policy
+        deck.meta.ccli = "17"
+        let order = ServiceOrder.new()
+        order.push(.Song(deck, Arrangement { order: ["c", "c", "c"] }))?
+        let p = Presenter.new(move order)?
+        for i in 0u64..3 {
+            p.go(0, i)?
+            let show = policy == .All || (policy == .First && i == 0) || (policy == .Last && i == 2)
+            assert (p.snapshot().audience.footer == "CCLI #17") == show
+        }
+    }
+}
+
+test "order JSON limits apply per item and before decoding excess entries" {
+    let order = ServiceOrder.new()
+    for _ in 0u64..33 { order.push(.Announcement(std.text.repeat("x", MAX_TEXT)))? }
+    assert ServiceOrder.from_json(order.to_json())?.len() == 33
+    let one = std.json.encode(Item.Blank)
+    let extra = "[${std.text.repeat("$one,", MAX_ITEMS)}$one]"
+    assert (try ServiceOrder.from_json(extra)) is .Err(.TooManyItems)
+    assert (try ServiceOrder.from_json("[]{}")) is .Err(.InvalidJson)
+    assert (try Presenter.new(ServiceOrder.new())) is .Err(.InvalidPosition)
+}

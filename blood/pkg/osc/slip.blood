@@ -1,0 +1,94 @@
+namespace osc
+
+/// RFC 1055. Leading END flushes a partial previous frame. Empty frames
+/// are ignored by the receiver.
+pub fn slip_encode(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() == 0 || data.len() > MAX_PACKET { fail .Size }
+    let out: Vec<u8> = [0xc0]
+    for b in data {
+        match b {
+            0xc0 => out.push_bytes([0xdb, 0xdc]),
+            0xdb => out.push_bytes([0xdb, 0xdd]),
+            _ => out.push(b),
+        }
+    }
+    out.push(0xc0)
+    out
+}
+
+pub struct Slip {
+    priv data: Vec<u8> = [], priv escaped: bool = false, priv dropping: bool = false,
+}
+
+pub fn Slip.new() -> Slip { Slip {} }
+
+/// Feed bytes across arbitrary read boundaries. Signal a malformed frame
+/// once, then discard to END so its tail cannot be interpreted as a command.
+pub fn Slip.feed(mut s: Slip, byte: u8) -> Option<Vec<u8>> fails { Error } {
+    if byte == 0xc0 {
+        s.dropping = false
+        if s.escaped {
+            s.escaped = false
+            s.data.clear()
+            fail .BadEscape
+        }
+        if s.data.len() == 0 { return .None }
+        return .Some(std.mem.take(mut s.data))
+    }
+    if s.dropping { return .None }
+    let value = byte
+    if s.escaped {
+        s.escaped = false
+        if byte != 0xdc && byte != 0xdd {
+            s.data.clear()
+            s.dropping = true
+            fail .BadEscape
+        }
+        value = if byte == 0xdc { 0xc0 } else { 0xdb }
+    } else if byte == 0xdb {
+        s.escaped = true
+        return .None
+    }
+    if s.data.len() >= MAX_PACKET {
+        s.data.clear()
+        s.dropping = true
+        fail .Size
+    }
+    s.data.push(value)
+    .None
+}
+
+test "SLIP escapes, invalid tails, oversize frames and resynchronization" {
+    let frame = slip_encode([0xc0, 0xdb, 3])?
+    assert frame == [0xc0, 0xdb, 0xdc, 0xdb, 0xdd, 3, 0xc0]
+    let s = Slip.new()
+    assert s.feed(0xdb)? is .None
+    assert (try s.feed(4)) is .Err(.BadEscape)
+    assert s.feed(1)? is .None && s.feed(0xc0)? is .None
+    for _ in 0..MAX_PACKET { assert s.feed(1)? is .None }
+    assert (try s.feed(1)) is .Err(.Size)
+    assert s.feed(0xc0)? is .None
+    let last: Option<Vec<u8>> = .None
+    for b in frame { last = s.feed(b)? }
+    assert last == .Some([0xc0, 0xdb, 3])
+}
+
+test "fuzz OSC decoder, patterns and bytewise SLIP" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(96)
+    let live = Slip.new()
+    for byte in raw { let _ = try live.feed(byte) }
+    if (try decode(raw)) is .Ok(p) { assert encode(p)? == raw }
+    let m = Message { address: "/x", args: [.Blob(raw), .Time(seed)] }
+    let wire = encode(.Bundle(Bundle { elements: [.Message(m)] }))?
+    let reader = Slip.new()
+    let end: Option<Vec<u8>> = .None
+    for b in slip_encode(wire)? { end = reader.feed(b)? }
+    assert end == .Some(wire.clone())
+    assert encode(decode(wire)?)? == wire
+    wire[t.pick(wire.len())] = t.draw<u8>()
+    if (try decode(wire)) is .Ok(other) { assert encode(other)? == wire }
+    let pattern = "/${t.ascii(32)}*[!0-9]{a,b}"
+    let path = "/${t.utf8(24)}"
+    let _ = matches(pattern, path)
+    assert !matches("/*", "$path/x")
+}
