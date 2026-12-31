@@ -4,6 +4,7 @@ namespace isocastd_core
 // returns that lease immediately. Ring tokens index only owner-local bytes.
 priv struct Buffer {
     ring: replay.Ring, payload: Map<u64, Vec<u8>>, serial: u64 = 0,
+    max_bytes: u64, memory_limited: bool = false,
     seconds: u64, video_end: i64 = 0, audio_end: i64 = 0, saves: u64 = 0,
 }
 
@@ -32,7 +33,13 @@ priv fn buffer_packet(mut buf: Buffer, item: Sample, data: [u8], fps: u32) {
     let desc = frame.PacketDesc { token: frame.Token.from_bits(buf.serial), pts, dts: pts, duration, kind,
         epoch: item.epoch, len: data.len(), track: if item.audio { 1u32 } else { 0u32 } }
     buf.payload.insert(buf.serial, data.to_vec())
+    let over = buf.ring.bytes_used().saturating_add(desc.len) > buf.max_bytes
     let released = buf.ring.push(desc)
+    // Evicting a GOP from the keyframe slack alone need not shorten a save.
+    if over && buf.ring.duration_ticks() < buf.seconds.to_i64()*mediatime.TICKS_PER_SEC.to_i64() &&
+        ((released.any { a => a is .EvictedGop { .. } }) || buf.ring.packets_used() == 0) {
+        buf.memory_limited = true
+    }
     free_packets(mut buf, released)
     if item.audio { buf.audio_end = pts+duration } else { buf.video_end = pts+duration }
 }
@@ -68,12 +75,12 @@ priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isoc
         if p.kind is .Config { continue }
         let data = buf.payload.get_cloned(p.token.bits()) ?? fail fault("replay: expired picture")
         let item = Sample { slot: target.mux.frames, token: p.token, pts: p.pts, len: p.len, key: p.kind is .Key, epoch: p.epoch, config: false, audio: false, output: 0 }
-        accept_sample(mut target, item, move data, .H264)?
+        accept_sample(mut target, item, move data)?
         while j < plan.packets.len() && (j-a)*1024 < samples(target.mux.frames, fps)+lead.to_u64() {
             let q = plan.packets[j]
             j += 1
             let audio = buf.payload.get_cloned(q.token.bits()) ?? fail fault("replay: expired audio")
-            accept_sample(mut target, Sample { audio: true, ..item }, move audio, .H264)?
+            accept_sample(mut target, Sample { audio: true, ..item }, move audio)?
         }
     }
     finalize_sink(mut target)?
@@ -99,10 +106,17 @@ priv fn save_replay(mut buf: Buffer, header: [u8], setup: isocast.proto.Setup) -
     value
 }
 
+priv fn replay_bytes(cfg: std.json.Value) -> u64 fails { isocast.proto.RpcError } {
+    let mb = if (try cfg.get("max_memory_mb")) is .Ok(v) { v.as_u64() ?? 0 } else { 1024u64 }
+    if mb < 16 || mb > 8192 { fail isocast.proto.invalid("recording.replay.max_memory_mb: choose 16..8192") }
+    mb*1024*1024
+}
+
 priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Value
     needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     if name == "replay_start" && s.buffer.is_none() {
         let cfg = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "replay")
+        let max_bytes = replay_bytes(cfg)?
         let seconds = isocast.proto.number(p, "seconds", isocast.proto.number(cfg, "seconds", 30))
         if seconds == 0 || seconds > 600 { fail isocast.proto.invalid("replay.seconds: choose 1..600") }
         if !cfg.is_object() && !s.ctl.setup.stream.enabled && s.demand.running {
@@ -111,9 +125,9 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
         let span = seconds + s.ctl.setup.stream.keyint_sec.to_u64() + 1
         let rate = mediatime.Rate.new(48000, 1) ?? fail isocast.proto.invalid("replay: invalid clock")
         let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: span.to_i64()*mediatime.TICKS_PER_SEC.to_i64(),
-            max_bytes: 268435456, max_packets: 131072, max_gops: 1024, spill_threshold_bytes: .None }, 4096, rate)
+            max_bytes, max_packets: 131072, max_gops: 1024, spill_threshold_bytes: .None }, 4096, rate)
             ?? fail isocast.proto.invalid("replay: invalid budget")
-        s.buffer = .Some(Buffer { ring, seconds, payload: Map.new<u64, Vec<u8>>() })
+        s.buffer = .Some(Buffer { ring, seconds, max_bytes, payload: Map.new<u64, Vec<u8>>() })
         s.demand.replaying = true
     }
     if name == "replay_save" {
@@ -125,11 +139,47 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
     let bytes = 0u64
     let saves = 0u64
     let seconds = 0u64
-    if s.buffer is .Some(buf) { bytes = buf.ring.bytes_used(); saves = buf.saves; seconds = buf.seconds }
+    let limit = 0u64
+    let limited = false
+    let buffered = 0.0
+    if s.buffer is .Some(buf) {
+        bytes = buf.ring.bytes_used(); saves = buf.saves; seconds = buf.seconds
+        limit = buf.max_bytes; limited = buf.memory_limited
+        buffered = buf.ring.duration_ticks().to_f64()/mediatime.TICKS_PER_SEC.to_f64()
+    }
     if name == "replay_stop" { s.buffer = .None; s.demand.replaying = false }
     let on = s.demand.replaying
     isocast.proto.object([("state", isocast.proto.string(if on { "running" } else { "off" })), ("seconds", isocast.proto.value(seconds)),
         ("shared_encoder", isocast.proto.value(on && s.demand.broadcast)), ("saves", isocast.proto.value(saves)),
+        ("buffered_seconds", isocast.proto.value(if on { buffered } else { 0.0 })),
+        ("max_memory_bytes", isocast.proto.value(if on { limit } else { 0u64 })), ("memory_limited", isocast.proto.value(on && limited)),
         ("memory_bytes", isocast.proto.value(if on { bytes } else { 0u64 })), ("dropped_frames", isocast.proto.value(s.metrics.shed)),
         ("program_missed_frames", isocast.proto.value(0u64))])
+}
+
+test "replay budget is binary MB, bounded before multiplication" {
+    assert replay_bytes(.Null)? == 1073741824
+    assert replay_bytes(isocast.proto.parse_json(r#"{"max_memory_mb":32}"#)?)? == 33554432
+    for mb in [16u64, 8192u64] {
+        assert replay_bytes(isocast.proto.object([("max_memory_mb", isocast.proto.value(mb))]))? == mb*1048576
+    }
+    for mb in [0u64, 8u64, 15u64, 8193u64, std.u64.MAX] {
+        let result = try replay_bytes(isocast.proto.object([("max_memory_mb", isocast.proto.value(mb))]))
+        assert result is .Err(e) && e.message == "recording.replay.max_memory_mb: choose 16..8192"
+    }
+    let bad = isocast.proto.parse_json(r#"{"max_memory_mb":-1}"#)?
+    assert (try replay_bytes(bad)).is_err()
+}
+
+test "a byte-bound GOP eviction marks a short replay and frees payloads" {
+    let rate = mediatime.Rate.new(48000, 1)?
+    let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: 10*mediatime.TICKS_PER_SEC.to_i64(),
+        max_bytes: 7, max_packets: 16, max_gops: 8, spill_threshold_bytes: .None }, 4096, rate)?
+    let buf = Buffer { ring, seconds: 5, max_bytes: 7, payload: Map.new<u64, Vec<u8>>() }
+    let item = Sample { token: frame.Token.from_bits(1), len: 4, pts: 0, key: true,
+        epoch: 1, audio: false, config: false, output: 0 }
+    buffer_packet(mut buf, item, b"data", 30)
+    assert !buf.memory_limited && buf.ring.bytes_used() == 4
+    buffer_packet(mut buf, Sample { pts: mediatime.TICKS_PER_SEC.to_i64(), ..item }, b"more", 30)
+    assert buf.memory_limited && buf.ring.bytes_used() == 4 && buf.payload.len() == 1
 }

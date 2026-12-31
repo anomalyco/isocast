@@ -20,7 +20,8 @@ priv fn sidechains(rows: Vec<std.json.Value>) -> Vec<str> {
         if !isocast.proto.flag(row, "enabled", true) { continue }
         for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
             let id = isocast.proto.text(f, "sidechain_source", "")
-            if vst_filter(f) && !id.is_empty() && !keys.contains(id) { keys.push(id.clone()) }
+            let duck = isocast.proto.text(f, "kind", "") == "compressor" && isocast.proto.flag(f, "enabled", true)
+            if (duck || vst_filter(f)) && !id.is_empty() && id != isocast.proto.text(row, "id", "") && !keys.contains(id) { keys.push(id.clone()) }
         }
     }
     keys
@@ -128,12 +129,13 @@ priv fn open_filters(setup: isocast.proto.Setup, cfg: Settings) needs { Host, st
     }
 }
 
-priv enum Insert { Gain(f32), Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
+priv enum Insert { Gain(f32), Builtin { index: u64, key: Option<u64> }, Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
 
 priv struct Voice {
     iso_raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     inserts: Vec<Insert> = [], raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
-    audible: bool = false,
+    audible: bool = false, processed: bool = false, keys: Vec<u64> = [],
+    effects: Vec<audiograph.Processor> = [], private_fx: Vec<audiograph.Processor> = [],
     name: str = "", live: bool = false, last: f32 = 0.0, attack: bool = false,
     clip: Option<u32> = .None, began: u64 = 0, active: bool = false, restart: bool = false,
     external: u32 = 33,
@@ -159,6 +161,56 @@ priv struct Mixer {
     opus_cursor: u64 = 0, public_from: u64 = 0, audible: bool = false,
     graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
     tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
+}
+
+priv fn pan_law(setup: isocast.proto.Setup) -> audiograph.PanLaw fails { Fault } {
+    match isocast.proto.text(isocast.proto.get(setup.raw, "audio"), "pan_law", "sine") {
+        "sine" => .Sine, "linear" => .Linear, "square" => .Square,
+        _ => fail fault("audio.pan_law: choose sine, square or linear"),
+    }
+}
+
+priv fn setting(f: std.json.Value, field: str, fallback: f32, low: f32, high: f32) -> f32 fails { Fault } {
+    let value = f.get(field) ?? return fallback
+    if value.as_f64() is .Some(n) && n >= low.to_f64() && n <= high.to_f64() { return n.to_f32() }
+    fail fault("audio_filters.$field: choose $low..$high")
+}
+
+priv fn builtin(f: std.json.Value, kind: str, key: Option<u64>) -> audiograph.Processor fails { Fault } {
+    if kind == "equalizer" {
+        let low = setting(f, "low_db", 0.0, -20.0, 20.0)?
+        let mid = setting(f, "mid_db", 0.0, -20.0, 20.0)?
+        let high = setting(f, "high_db", 0.0, -20.0, 20.0)?
+        return audiograph.Processor.equalizer(low, mid, high) ?? fail fault("audio_filters.equalizer: invalid bands")
+    }
+    let detection = audiograph.Detection.Peak
+    let filter: audiograph.Filter = match kind {
+        "noise_gate" => {
+            let open = setting(f, "open_threshold_db", -26.0, -96.0, 0.0)?
+            let close = setting(f, "close_threshold_db", -32.0, -96.0, 0.0)?
+            if close > open { fail fault("audio_filters.close_threshold_db: must not exceed open_threshold_db") }
+            .Gate(audiograph.Dynamics { threshold: open, hysteresis: open-close, ratio: 1.0,
+                attack: setting(f, "attack_ms", 25.0, 1.0, 10000.0)?, hold: setting(f, "hold_ms", 200.0, 0.0, 10000.0)?,
+                release: setting(f, "release_ms", 150.0, 1.0, 10000.0)? })
+        },
+        "expander" | "upward_compressor" => {
+            let mode = isocast.proto.text(f, "detection", "rms")
+            if mode != "rms" && mode != "peak" { fail fault("audio_filters.detection: choose rms or peak") }
+            if mode == "rms" { detection = .Rms }
+            let threshold = if kind == "expander" { -40.0f32 } else { -20.0f32 }
+            .Expander(audiograph.Dynamics { threshold: setting(f, "threshold_db", threshold, -60.0, 0.0)?,
+                ratio: setting(f, "ratio", 2.0, 1.0, 20.0)?, attack: setting(f, "attack_ms", 10.0, 1.0, 100.0)?,
+                release: setting(f, "release_ms", 50.0, 1.0, 1000.0)?, hold: 0.0, hysteresis: 0.0 })
+        },
+        "limiter" => .Limiter { ceiling_db: setting(f, "threshold_db", -6.0, -60.0, 0.0)?, lookahead_frames: 0,
+            release: setting(f, "release_ms", 60.0, 1.0, 1000.0)? },
+        "compressor" => .Compressor { threshold: setting(f, "threshold_db", -18.0, -60.0, 0.0)?,
+            ratio: setting(f, "ratio", 10.0, 1.0, 32.0)?, knee: 0.0, attack: setting(f, "attack_ms", 6.0, 1.0, 500.0)?,
+            release: setting(f, "release_ms", 60.0, 1.0, 1000.0)?, makeup: setting(f, "output_gain_db", 0.0, -32.0, 32.0)?,
+            sidechain_input: if key is .Some(k) { .Some(k.to_u16()) } else { .None } },
+        _ => fail fault("audio_filters.kind: unknown dynamics filter"),
+    }
+    audiograph.Processor.dynamics(filter, detection, kind == "upward_compressor") ?? fail fault("audio_filters.$kind: invalid settings")
 }
 
 priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer fails { Fault } {
@@ -187,29 +239,51 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
         voices.push(Voice {})
     }
     let slot = 0u32
+    let depth = 0u64
+    let filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         let name = isocast.proto.text(row, "id", "")
         let .Some(i) = (voices.find_index { v => v.name == name }) else { continue }
         for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
             if !isocast.proto.flag(f, "enabled", true) { continue }
-            if isocast.proto.text(f, "kind", "") == "gain" {
-                let db = isocast.proto.get(f, "gain_db").as_f64() ?? 0.0
-                voices[i].inserts.push(.Gain(std.f64.pow(10.0, std.num.clamp(db, -120.0, 24.0)/20.0).to_f32()))
+            let kind = isocast.proto.text(f, "kind", "")
+            let id = isocast.proto.text(f, "sidechain_source", "")
+            // A missing or self key is silent, never a self compressor.
+            let key: Option<u64> = if (kind == "compressor" || vst_filter(f)) && !id.is_empty() {
+                .Some(voices.find_index { v => v.name == id && id != name } ?? 32)
+            } else { .None }
+            if key is .Some(k) && k < voices.len() && !voices[i].keys.contains(k) { voices[i].keys.push(k) }
+            if kind == "gain" {
+                let db = setting(f, "gain_db", 0.0, -30.0, 30.0)?
+                voices[i].inserts.push(.Gain(std.f32.pow(10.0, db/20.0)))
+            } else if kind == "invert_polarity" {
+                voices[i].inserts.push(.Gain(-1.0))
             } else if vst_filter(f) {
-                let id = isocast.proto.text(f, "sidechain_source", "")
-                let key = voices.find_index { v => v.name == id }
                 voices[i].inserts.push(.Vst { slot, config: f.encode(), key, side: !id.is_empty() })
                 slot += 1
+            } else if kind is "noise_gate" | "compressor" | "limiter" | "expander" | "upward_compressor" | "equalizer" {
+                let processor = builtin(f, kind, key)?
+                let index = voices[i].effects.len()
+                voices[i].inserts.push(.Builtin { index, key })
+                if filtered { voices[i].private_fx.push(processor.clone()) }
+                voices[i].effects.push(processor)
+                if kind == "expander" || kind == "upward_compressor" {
+                    let db = setting(f, "output_gain_db", 0.0, -32.0, 32.0)?
+                    if db != 0.0 { voices[i].inserts.push(.Gain(std.f32.pow(10.0, db/20.0))) }
+                }
             }
+            depth = std.num.max(depth, voices[i].inserts.len())
+            if depth > 64 { fail fault("audio_filters: at most 64 inserts per input") }
         }
     }
-    let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: 1, delay_frames: 4096 }
+    let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: depth.to_u16(), delay_frames: 4096 }
     let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
-    let plan = audiograph.compile(spec) ?? fail fault("audio plan")
+    let law = pan_law(setup)?
+    let plan = audiograph.compile_with_pan(spec, law) ?? fail fault("audio plan")
     if audiograph.apply_plan(mut graph, move plan) is .Err(_) { fail fault("audio plan capacity") }
     let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
     let frame = audiograph.Framer.new(1024, rate, 0, 1) ?? fail fault("AAC framer")
-    Mixer { graph, frame, voices, delay, filtered: isocast.proto.flag(setup.recording.iso, "filtered", false) }
+    Mixer { graph, frame, voices, delay, filtered }
 }
 
 // Gate capture and presentation separately. Only live inputs need the
@@ -272,6 +346,7 @@ priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bo
                 captured(ports, m.voices[j].name, start.to_i64()-ctl.offset, true)
             } else { raw.clone() }
         }
+        m.voices[j].processed = false
         m.voices[j].raw = raw
         m.voices[j].audible = public
     }
@@ -288,9 +363,25 @@ priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiogr
     for insert in m.voices[j].inserts {
         match insert {
             .Gain(gain) => { for i in 0u64..256 { block.samples[i] *= gain } },
+            .Builtin { index, key } => {
+                let detector = block.clone()
+                let unavailable = false
+                if key is .Some(k) {
+                    // A filtered file has a private chain with no other input's key.
+                    unavailable = bus == 5 || !public_key(m, d, k)
+                    detector = if unavailable { audiograph.Block.silence() } else { m.voices[k].raw.clone() }
+                }
+                if bus == 5 {
+                    if unavailable { m.voices[j].private_fx[index].reset() }
+                    m.voices[j].private_fx[index].process(0, mut block, detector)
+                } else {
+                    if unavailable { m.voices[j].effects[index].reset() }
+                    m.voices[j].effects[index].process(d.epoch, mut block, detector)
+                }
+            },
             .Vst { slot, config, key, side } => {
                 let key_block = audiograph.Block.silence()
-                if bus != 5 && side && key is .Some(k) && d.sounds[k].key && m.voices[k].audible {
+                if bus != 5 && side && key is .Some(k) && public_key(m, d, k) {
                     key_block = m.voices[k].raw.clone()
                 }
                 let count = if bus != 5 && side { 256u64 } else { 0u64 }
@@ -305,12 +396,32 @@ priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiogr
     block
 }
 
+priv fn public_key(m: Mixer, d: Demand, k: u64) -> bool {
+    !d.covered && k < m.voices.len() && d.sounds[k].key && m.voices[k].audible
+}
+
+// Mark before descending. Each voice runs at most once per quantum (32
+// voices max); a cycle's back edge hears this quantum's unfiltered key.
+priv fn filter_voice(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) needs { Host, reactor.Reactor } {
+    if m.voices[j].processed { return }
+    m.voices[j].processed = true
+    for i in 0..m.voices[j].keys.len() {
+        let k = m.voices[j].keys[i]
+        if public_key(m, d, k) { filter_voice(b, mut m, k, d, bus) }
+    }
+    if !m.voices[j].inserts.is_empty() || d.sounds[j].filter < 32 {
+        let wet = inserts(b, mut m, j, d, bus)
+        m.voices[j].raw = wet
+    }
+}
+
 priv fn mix_block(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiograph.Block
     needs { Host, reactor.Reactor } {
     let ctl = d.sounds[j]
     let active = if bus == 3 { ctl.monitor } else { ctl.active }
     if !active || !m.voices[j].audible || ctl.gain == 0.0 || (bus == 2 && !ctl.vod) { return audiograph.Block.silence() }
-    let block = inserts(b, mut m, j, d, bus)
+    filter_voice(b, mut m, j, d, bus)
+    let block = m.voices[j].raw.clone()
     fader(mut block, ctl)
     block
 }
@@ -440,5 +551,134 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
         m.public_from = 0
         m.cursor = 0
         m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
+    }
+}
+
+test "ordered dynamics and EQ filter a private ISO independently of the raw tap and fader" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"tone","audio_filters":[{"kind":"noise_gate"},{"kind":"expander","detection":"peak","output_gain_db":6},{"kind":"equalizer","low_db":6},{"kind":"limiter"},{"kind":"invert_polarity"},{"kind":"gain","gain_db":-6}]}],"recording":{"iso":{"filtered":true}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let m = mixer(setup, [], 0)?
+        let d = Demand {}
+        m.voices[0].iso_raw.samples = [0.001; 256]
+        let quiet = inserts(b, mut m, 0, d, 5)
+        for sample in quiet.samples { assert sample == 0.0 }
+        m.voices[0].iso_raw.samples = [0.25; 256]
+        let last = 0.0f32
+        for _ in 0..32 {
+            let wet = inserts(b, mut m, 0, d, 5)
+            last = wet.samples[127]
+            assert wet.samples[255] == last
+        }
+        assert (last+0.25118864).abs() < 0.0001
+        assert m.voices[0].iso_raw.samples[127] == 0.25
+        m.voices[0].raw.samples = [0.001; 256]
+        assert inserts(b, mut m, 0, d, 0).samples[127] == 0.0
+    }
+}
+
+test "a keyed compressor ducks after source filters, never from a muted or covered microphone" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"music","kind":"media","audio_filters":[{"kind":"compressor","sidechain_source":"voice","attack_ms":1,"output_gain_db":12}]},{"id":"voice","kind":"mic","audio_filters":[{"kind":"gain","gain_db":20}]}],"scenes":[{"id":"live","items":[{"source":"music"}]},{"id":"brb","items":[{"source":"music"}]}],"active_scene":"live","cover":{"scene":"brb"},"recording":{"program":{"audio":["music"]},"iso":{"filtered":true}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let c = isocast.control.Controller.new(setup)
+        let m = mixer(setup, [], 0)?
+        let d = Demand {}
+        assert audio_ports(setup).len() == 1
+        for j in 0u64..5 {
+            c.cover.on = j == 1
+            c.setup.sources[1].muted = j == 3
+            d.covered = c.cover.on
+            if j == 1 || j == 2 { d.epoch += 1 }
+            sound_controls(mut d, c, [])
+            assert d.sounds[0].active && d.sounds[0].cover_safe && !d.sounds[1].active
+            assert d.sounds[1].key == (j != 1 && j != 3)
+            for v in mut m.voices { v.processed = false; v.audible = true }
+            m.voices[0].raw.samples = [0.5; 256]
+            // Even an old loud block in a private capture must be ignored.
+            m.voices[1].raw.samples = [0.1; 256]
+            m.voices[1].iso_raw.samples = [1.0; 256]
+            if j == 2 { m.voices[1].audible = false }
+            m.voices[0].iso_raw.samples = [0.5; 256]
+            assert inserts(b, mut m, 0, d, 5).samples[127] == 0.5
+            let out = mix_block(b, mut m, 0, d, 0)
+            if j == 0 || j == 4 { assert out.samples[127] < 0.1 }
+            else { for sample in out.samples { assert sample == 0.5 } }
+        }
+    }
+}
+
+test "sidechain cycles use a bounded raw back edge and self keys stay silent" {
+    let s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"a","audio_filters":[{"kind":"compressor","attack_ms":1,"sidechain_source":"b"}]},{"kind":"tone","id":"b","audio_filters":[{"kind":"compressor","attack_ms":1,"sidechain_source":"a"}]},{"kind":"tone","id":"c","audio_filters":[{"kind":"compressor","sidechain_source":"c"},{"kind":"compressor","enabled":false,"sidechain_source":"missing"}]}],"recording":{"program":{"audio":["a","b","c"]}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let m = mixer(s, [], 0)?
+        let d = Demand {}
+        sound_controls(mut d, isocast.control.Controller.new(s), [])
+        assert d.sounds[0].key && d.sounds[1].key && !d.sounds[2].key
+        for v in mut m.voices { v.raw.samples = [1.0; 256]; v.audible = true }
+        let a = mix_block(b, mut m, 0, d, 0)
+        let other = mix_block(b, mut m, 1, d, 0)
+        assert a.samples[127].is_finite() && other.samples[127] < 0.3
+        assert mix_block(b, mut m, 2, d, 0).samples[127] == 1.0
+    }
+}
+
+test "setup pan law defaults to sine and updates on remix" {
+    let s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"a","audio":{"balance":0.5}}]}"#)?
+    let m = mixer(s, [], 0)?
+    let x: [f32; 256] = [1.0; 256]
+    for (law, half) in [("", 0.5411961f32), ("linear", 0.5f32), ("square", 0.70710678f32)] {
+        if !law.is_empty() {
+            s.raw = assigned(s.raw, "audio", isocast.proto.object([("pan_law", isocast.proto.string(law))]))
+            remix(mut m, s, [])?
+        }
+        m.graph.push_input(0, 1, 0.0, x)?
+        m.graph.process(1, 0)
+        let out = m.graph.bus(0) ?? fail audiograph.Error.InvalidRoute
+        assert (out.samples[127]-half).abs() < 1e-6 && out.samples[255] == 1.0
+    }
+    let bad = isocast.proto.parse_json(r#"{"ratio":33}"#)?
+    assert (try builtin(bad, "compressor", .None)).is_err()
+}
+
+test "Cover edges preserve a filtered ISO gate and reset the public gate" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"bed","audio_filters":[{"kind":"noise_gate","attack_ms":1,"hold_ms":100}]}],"recording":{"iso":{"filtered":true}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let m = mixer(setup, [], 0)?
+        let d = Demand {}
+        m.voices[0].iso_raw.samples = [0.5; 256]
+        m.voices[0].raw.samples = [0.5; 256]
+        assert inserts(b, mut m, 0, d, 5).samples[127] == 0.5
+        assert inserts(b, mut m, 0, d, 0).samples[127] == 0.5
+        m.voices[0].iso_raw.samples = [0.001; 256]
+        m.voices[0].raw.samples = [0.001; 256]
+        for covered in [true, false] {
+            d.covered = covered
+            d.epoch += 1
+            assert inserts(b, mut m, 0, d, 5).samples[127] == 0.001
+            assert inserts(b, mut m, 0, d, 0).samples[127] == 0.0
+        }
     }
 }

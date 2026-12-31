@@ -29,11 +29,37 @@ pub fn iso_inputs(s: isocast.proto.Setup) -> Vec<str> {
     ids
 }
 
-priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, h: u32, fps: u32, ext: str, audio: std.json.Value) {
+// Resolve the format once for both the encoder and the take manifest. When
+// replacing the codec, a missing depth must not inherit an incompatible one.
+pub fn file_output(program: isocast.proto.Output, enc: std.json.Value) -> isocast.proto.Output fails { isocast.proto.RpcError } {
+    let r = program.clone()
+    if enc.is_object() {
+        r.encoder = enc.clone()
+        r.codec = isocast.proto.text(enc, "codec", program.codec)
+        let fallback = if r.codec == "hevc" && isocast.proto.text(enc, "quality", "") == "incredible" { 10u32 }
+            else if !isocast.proto.get(enc, "codec").is_null() { 8u32 } else { program.bit_depth }
+        r.bit_depth = isocast.proto.dimension(enc, "bit_depth", fallback)
+        r.container = isocast.proto.text(enc, "container", if r.codec.starts_with("prores") { "mov" } else { program.container.clone() })
+    }
+    if r.codec.starts_with("prores") {
+        if r.container != "mov" { fail isocast.proto.invalid("encoder.container: use mov for ProRes") }
+        r.bit_depth = 10
+    }
+    if !(r.codec is "h264" | "hevc" | "prores" | "prores422" | "prores422_proxy" | "prores422_lt" | "prores422_hq" | "prores4444") {
+        fail isocast.proto.invalid("encoder.codec: choose h264, hevc or ProRes")
+    }
+    if !(r.container is "mov" | "mp4" | "mkv") { fail isocast.proto.invalid("encoder.container: choose mov, mp4 or mkv") }
+    if r.codec == "h264" && r.bit_depth != 8 { fail isocast.proto.invalid("encoder.bit_depth: H.264 requires 8") }
+    if r.bit_depth != 8 && r.bit_depth != 10 { fail isocast.proto.invalid("encoder.bit_depth: choose 8 or 10") }
+    r
+}
+
+priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, h: u32, fps: u32, format: isocast.proto.Output, audio: std.json.Value) {
     let tracks = [isocast.proto.Audio { source: id.clone() } for id in isocast.proto.strings(audio)]
-    let suffix = match ext { "mp4" => "mp4", "mkv" => "mkv", _ => "mov" }
+    let suffix = match format.container { "mp4" => "mp4", "mkv" => "mkv", _ => "mov" }
     let path = "take-${m.take_index}-${m.files.len()}-$kind.$suffix"
-    m.files.push(isocast.proto.ManifestFile { path, source: source.clone(), kind: kind.clone(), width: w, height: h, fps, audio: tracks })
+    m.files.push(isocast.proto.ManifestFile { path, source: source.clone(), kind: kind.clone(), width: w, height: h, fps,
+        codec: format.codec.clone(), bit_depth: if format.codec.starts_with("prores") { 10 } else { format.bit_depth }, audio: tracks })
 }
 
 priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i64, ms: u64) -> Prepared fails { isocast.proto.RpcError } {
@@ -43,20 +69,25 @@ priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i
         started_at: isocast.proto.timestamp(ms), host_time_ns: host }
     let r = s.recording
     let program = isocast.proto.get(isocast.proto.get(s.raw, "recording"), "program")
-    if r.enabled { add_file(mut m, "program", "program", r.width, r.height, s.canvas.fps, r.container, isocast.proto.get(program, "audio")) }
+    if r.enabled { add_file(mut m, "program", "program", r.width, r.height, s.canvas.fps, r, isocast.proto.get(program, "audio")) }
     let ids = isocast.proto.strings(isocast.proto.get(r.iso, "sources"))
-    let ext = isocast.proto.text(isocast.proto.get(r.iso, "encoder"), "container", r.container)
-    for src in s.sources {
+    let rows = isocast.proto.items(isocast.proto.get(s.raw, "sources"))
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
         if audio_only(src.kind) { continue }
         if src.iso || (isocast.proto.flag(r.iso, "enabled", false) && ids.contains(src.id)) {
-            add_file(mut m, src.id, "iso", src.width, src.height, src.fps, ext, isocast.proto.value(iso_tracks(s, src)))
+            if src.kind == "camera" && !isocast.proto.flag(rows[i], "enabled", true) {
+                fail isocast.proto.invalid("recording.iso.sources: camera ${src.id} is turned off")
+            }
+            let format = file_output(r, isocast.proto.get(r.iso, "encoder"))?
+            add_file(mut m, src.id, "iso", src.width, src.height, src.fps, format, isocast.proto.value(iso_tracks(s, src)))
         }
     }
     for extra in s.canvases {
         let v = extra.recording
         if v.is_object() && isocast.proto.flag(v, "enabled", true) {
             add_file(mut m, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
-                isocast.proto.dimension(v, "height", extra.height), extra.fps, isocast.proto.text(isocast.proto.get(v, "encoder"), "container", r.container), isocast.proto.get(v, "audio"))
+                isocast.proto.dimension(v, "height", extra.height), extra.fps, file_output(r, isocast.proto.get(v, "encoder"))?, isocast.proto.get(v, "audio"))
         }
     }
     if m.files.is_empty() { fail isocast.proto.invalid("recording: enable the program or at least one ISO") }
@@ -266,4 +297,17 @@ test "replacement start needs effective apply before installing or saving" {
     let admin = isocast.proto.Caller.RemotePeer { id: "1", name: "paired", can_apply: true }
     let out = handle_rpc(mut c, admin, req, 0, 0)
     assert c.revision == 1 && (out.effects.any { e => e is .SaveSetupAtomic { .. } })
+}
+
+test "file encoder settings survive a manifest round trip; a disabled ISO camera refuses Start" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"camera","id":"face"}],"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","bit_depth":10,"container":"mov"}}},"recording":{"program":{"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"enabled":true,"sources":["face"],"encoder":{"codec":"h264","bit_depth":8,"container":"mp4"}}}}"#)?
+    let plan = prepare(setup, "session", "/takes", 1, 0, 0)?
+    let m = std.json.decode<isocast.proto.Manifest>(isocast.proto.manifest_json(plan.manifest))?
+    assert m.files.len() == 3
+    assert m.files[0].codec == "hevc" && m.files[0].bit_depth == 10
+    assert m.files[1].codec == "h264" && m.files[1].bit_depth == 8 && m.files[1].path.ends_with(".mp4")
+    assert m.files[2].codec == "hevc" && m.files[2].bit_depth == 10 && m.files[2].path.ends_with(".mov")
+    let disabled = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"camera","id":"face","enabled":false}],"recording":{"iso":{"enabled":true,"sources":["face"]}}}"#)?
+    let rejected = try prepare(disabled, "session", "/takes", 1, 0, 0)
+    assert rejected is .Err(e) && e.message.contains("turned off")
 }
