@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <bcrypt.h>
 #include <aclapi.h>
+#include <psapi.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -188,7 +189,13 @@ void iso_remove_shaders(const char *s, size_t n) {
 }
 
 static HANDLE self_pipe = INVALID_HANDLE_VALUE;
+static WCHAR signal_name[256];
 static HANDLE wake;
+
+static HANDLE open_signal_pipe(void) {
+    return CreateFileW(signal_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+}
 
 static BOOL WINAPI control(DWORD code) {
     if (code != CTRL_C_EVENT && code != CTRL_BREAK_EVENT && code != CTRL_CLOSE_EVENT &&
@@ -196,26 +203,50 @@ static BOOL WINAPI control(DWORD code) {
     static const char msg[] = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n";
     DWORD written;
     SetEvent(wake);
-    return WriteFile(self_pipe, msg, sizeof msg - 1, &written, NULL) && written == sizeof msg - 1;
+    HANDLE pipe = self_pipe;
+    if (pipe == INVALID_HANDLE_VALUE) pipe = open_signal_pipe();
+    if (pipe == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = WriteFile(pipe, msg, sizeof msg - 1, &written, NULL) && written == sizeof msg - 1;
+    if (pipe != self_pipe) CloseHandle(pipe);
+    return ok;
 }
 
 bool iso_signals(const char *path, size_t len) {
-    WCHAR name[256];
-    if (!wide(path, len, name, _countof(name)) || _wcsnicmp(name, L"\\\\.\\pipe\\", 9)) return false;
+    if (!wide(path, len, signal_name, _countof(signal_name)) || _wcsnicmp(signal_name, L"\\\\.\\pipe\\", 9)) return false;
     wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!wake) return false;
-    self_pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
-    return self_pipe != INVALID_HANDLE_VALUE && SetConsoleCtrlHandler(control, TRUE);
+    /* An external client can claim the first instance before the reactor
+     * starts polling. Waiting here would block the next accept. */
+    self_pipe = open_signal_pipe();
+    if (self_pipe == INVALID_HANDLE_VALUE && GetLastError() != ERROR_PIPE_BUSY) return false;
+    /* An SSH parent can pass down its ignore-Ctrl+C setting. */
+    SetConsoleCtrlHandler(NULL, FALSE);
+    return SetConsoleCtrlHandler(control, TRUE);
 }
 
 void iso_finish(void) {
+    SetConsoleCtrlHandler(control, FALSE);
     if (self_pipe != INVALID_HANDLE_VALUE) {
-        SetConsoleCtrlHandler(control, FALSE);
         CloseHandle(self_pipe);
         self_pipe = INVALID_HANDLE_VALUE;
     }
     if (wake) { CloseHandle(wake); wake = NULL; }
+}
+
+/* WARP and the synchronous MFTs commit outside the runtime arena. The
+ * measured 360p -> 720p increase is about 330 bytes per output pixel.
+ * Reserve fixed graph costs and round up for alignment and first GOP. */
+bool iso_media_budget(uint64_t pixels) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job = {0};
+    if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &job, sizeof job, NULL)) return true;
+    DWORD flags = job.BasicLimitInformation.LimitFlags;
+    if (!(flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY))) return true;
+    PROCESS_MEMORY_COUNTERS_EX counters = {0};
+    uint64_t needed = 128u * 1024u * 1024u + pixels * 352u;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof counters))
+        needed += counters.PrivateUsage;
+    return (!(flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) || job.ProcessMemoryLimit >= needed) &&
+           (!(flags & JOB_OBJECT_LIMIT_JOB_MEMORY) || job.JobMemoryLimit >= needed);
 }
 
 void iso_delay(uint32_t ms) { if (ms) Sleep(1); }

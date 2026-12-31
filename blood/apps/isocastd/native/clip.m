@@ -3,6 +3,7 @@
 // AVAssetReader has no playback device and never asks for capture access.
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -190,6 +191,7 @@ static _Thread_local void *activity;
 void iso_activity(bool start) {
     @autoreleasepool {
         if (start && !activity) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             id token = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
                 reason:@"Real-time video encoding"];
@@ -197,6 +199,7 @@ void iso_activity(bool start) {
         } else if (!start && activity) {
             [[NSProcessInfo processInfo] endActivity:CFBridgingRelease(activity)];
             activity = NULL;
+            pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
         }
     }
 }

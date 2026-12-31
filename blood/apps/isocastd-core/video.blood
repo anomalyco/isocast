@@ -46,9 +46,11 @@ priv fn send_packet(b: Bridge, mut route: Router, sink: u64, p: frame.PacketDesc
         }
     } else if item.config || (if audio { route.disk } else { (p.track & 1) != 0 && (sink < EXTRA || route.iso) }) {
         let start = Host.mark()
-        let sent = b.disk.try_send(.Data(item)).is_ok()
+        let _ = b.queued.fetch_add(1, .AcqRel)
+        let sent = enqueue_write(b, .Data(item))
         Host.span(6, start)
         if sent { return }
+        let _ = b.queued.fetch_sub(1, .AcqRel)
         recycle(mut route, p.token, false)
         fail fault("recording writer queue full")
     }
@@ -73,15 +75,15 @@ priv fn dispatch(b: Bridge, mut route: Router)
     if overflow { fail fault("recording writer queue full") }
 }
 
-priv const SURFACES: u64 = 5
+priv const SURFACES: u64 = 10
 
 @derive(Copy)
-priv struct Picture { token: frame.Token, duration: i64, epoch: u64, fence: u64, force: bool }
+priv struct Picture { token: frame.Token, pts: i64 = 0, duration: i64, epoch: u64, fence: u64, force: bool, destinations: u32 = 0 }
 
 priv linear struct Encoder {
-    pending: Option<Picture> = .None, destinations: u32 = 0,
+    pending: std.VecDeque<Picture> = std.VecDeque.new<Picture>(), destinations: u32 = 0,
     video: codec.VideoSession, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
-    next_pts: i64 = 0, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
+    next_pts: i64 = 0, last_pts: i64 = -1, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
 }
 
 priv fn program_codec(name: str) -> codec.VideoCodec {
@@ -120,6 +122,7 @@ priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.R
         c.height = st.height
         c.control = .Cbr { kbps: st.video_bitrate_kbps.to_u32() }
         c.keyint = st.keyint_sec * setup.canvas.fps
+        c.latency = .UltraLow
     } else {
         c.codec = program_codec(r.codec)
         if c.codec is .ProRes {
@@ -135,6 +138,7 @@ priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.R
         }
         c.control = recording_control(r.encoder, c.width)
         c.keyint = r.keyint_sec * setup.canvas.fps
+        if c.b_frames == 0 { c.latency = .UltraLow }
     }
     c
 }
@@ -190,13 +194,9 @@ priv fn target(mut e: Encoder) -> compositor.OutputSpec needs { Host, Surfaces }
     compositor.OutputSpec.new(e.session.to_u32(), c.width, c.height, c.format, c.color, token)
 }
 
-priv fn submit(mut e: Encoder, token: frame.Token, duration: i64, epoch: u64, force: bool)
+priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64, force: bool)
     needs { Host, codec.VideoEncoder, Codecs } fails { Fault } {
     let c = e.config
-    // A parked encoder has no media time. Feeding a wall clock gap after its
-    // warm-up key lets the encoder spend several seconds of CBR credit on one frame.
-    let pts = e.next_pts
-    e.next_pts += duration
     let desc = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
         token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
     let code = e.inject
@@ -206,6 +206,7 @@ priv fn submit(mut e: Encoder, token: frame.Token, duration: i64, epoch: u64, fo
         let result = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: force, track: e.destinations })
         if result is .Ok(_) { return }
         code = Codecs.last_status(e.video)
+        if code == 0 && result is .Err(err) { fail fault("${Host.label(.Video)} submit: $err") }
     }
     // Retry a rejected input once, never an input already accepted by the encoder.
     // Replacing the session with older surfaces outstanding would lose the

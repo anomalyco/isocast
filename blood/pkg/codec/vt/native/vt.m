@@ -111,7 +111,7 @@ static uint64_t read_ref(CFTypeRef ref, uint8_t *dst, size_t capacity) {
     if (!ref) return 0;
     size_t n = length(ref);
     if (capacity) {
-        if (capacity < n) return 0;
+        if (!dst || capacity < n) return 0;
         if (CFGetTypeID(ref) == CFDataGetTypeID()) {
             CFDataGetBytes(ref, CFRangeMake(0, n), dst);
         } else {
@@ -333,7 +333,8 @@ static OSStatus configure(Session *s, const uint8_t *mdcv, size_t mlen, const ui
         REQUIRE(set(s, kVTCompressionPropertyKey_HDRMetadataInsertionMode, (__bridge NSString *)kVTHDRMetadataInsertionMode_Auto));
     if (mlen) REQUIRE(set(s, kVTCompressionPropertyKey_MasteringDisplayColorVolume, [NSData dataWithBytes:mdcv length:mlen]));
     if (clen) REQUIRE(set(s, kVTCompressionPropertyKey_ContentLightLevelInfo, [NSData dataWithBytes:clli length:clen]));
-    set(s, kVTCompressionPropertyKey_MaxFrameDelayCount, @(c.bframes ? c.bframes : c.limit - 1));
+    uint32_t max_delay = c.bframes ? c.bframes : (c.limit > 2 ? 2u : c.limit - 1u);
+    set(s, kVTCompressionPropertyKey_MaxFrameDelayCount, @(max_delay));
     if (c.fast) REQUIRE(hint(s, true));
 #undef REQUIRE
     return 0;
@@ -342,8 +343,8 @@ static OSStatus configure(Session *s, const uint8_t *mdcv, size_t mlen, const ui
 int32_t blood_vt_open(const Settings *c, const uint8_t *mdcv, size_t mlen, const uint8_t *clli,
                       size_t clen, uint64_t *id) {
     @autoreleasepool {
-        if (!c->num || !c->den || !c->limit || c->limit > INPUTS || c->primaries > 3 || c->transfer > 4 ||
-            c->matrix > 3 || (mlen && mlen != 24) || (clen && clen != 4)) return INVALID;
+        if (!c || !id || !c->num || !c->den || !c->limit || c->limit > INPUTS || c->primaries > 3 || c->transfer > 4 ||
+            c->matrix > 3 || (mlen && (!mdcv || mlen != 24)) || (clen && (!clli || clen != 4))) return INVALID;
         pthread_once(&once, initialize);
         for (unsigned i = 0; i < SESSIONS; ++i) {
             Entry *e = &entries[i];

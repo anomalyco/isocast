@@ -10,7 +10,7 @@ priv struct Demand {
     feeds: [Feed; 4] = [Feed {}, Feed {}, Feed {}, Feed {}], revision: u64 = 0, cover_time: f64 = 0.0, zoom: u64 = 0, zoom_edges: [u64; 64] = [0; 64], data_version: u64 = 0, values: [u8; 4096] = [0; 4096], data_len: u64 = 0,
     moving: bool = false, ease: layout.Easing = .Linear, stagger: i64 = 0, freeze_before: bool = false, wipe: bool = false,
     changed: i64 = 0, duration_ticks: i64 = 0, steps: u64 = 0, slide: bool = false,
-    idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
+    reserve_bytes: f64 = 0.0, idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
 }
 
 @derive(Copy)
@@ -20,8 +20,8 @@ priv struct Sample {
 
 @derive(Copy)
 priv enum Write {
-    Pulse { frames: u64, pending: bool, failed: u64 },
-    Begin { take: u64, delay: u32 }, Data(Sample), IsoEnded, End { split: bool, frames: u64, iso_frames: u64 },
+    Persist, Pulse { frames: u64, pending: bool, failed: u64 },
+    Begin { take: u64, delay: u32, reserve: f64, audio: bool }, Data(Sample), IsoEnded, End { split: bool, frames: u64, iso_frames: u64 },
 }
 
 @derive(std.Json)
@@ -44,20 +44,26 @@ priv struct Metrics {
 }
 
 priv enum Notice {
+    DiskLow, DiskLimit { take: u64, space: bool }, ManifestFailed(u64),
     Unplugged(bool), Pointer(u64), Zoom { take: u64, index: u64, on: bool, time: f64 },
     Pressure { vertical: u32, iso: u32 }, Audible(bool), Retired { take: u64, index: u64, row: Counts, reason: u32 },
-    Levels { rows: [Level; 32] }, Restored { take: u64, index: u64, number: u64 }, Shown(u64), StreamOrigin { portrait: bool, at: u64 },
+    Levels { rows: [Level; 32] }, Restored { take: u64, index: u64, number: u64 },
+    CoverApplied { epoch: u64, drawn: bool, active: bool, take: u64, file_slot: u64, on: bool },
+    StreamOrigin { portrait: bool, at: u64 },
     PausedAt { slot: u64, file_slot: u64, paused: bool },
     Committed { take: u64, samples: u64, index_bytes: u64 },
     Started { origin: i64 }, Ready, Progress { take: u64, frames: u64, rows: [Counts; 8] }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
-    Finished { split: bool, frames: u64, iso: u64, rows: [Counts; 8] }, Stats(Metrics), Failed,
+    Finished { split: bool, frames: u64, iso: u64, rows: [Counts; 8] }, Stats(Metrics), Failed { bytes: [u8; 256], len: u64, disk: bool },
 }
 
 priv struct Deadline {
     slot: i64, due: i64, late: u64, slept: bool, wait_us: u64, rt: bool, reset: bool, state: Demand,
 }
 
+priv struct ManifestUpdate { path: str, json: str }
+
 pub struct Bridge {
+    queued: Atomic<u64>, manifest: std.sync.Mutex<Option<ManifestUpdate>>,
     probe: std.sync.Channel<Probe>,
     frames: std.sync.Channel<SharedLine>, voices: std.sync.Channel<VoicePacket>, slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
     desired: std.sync.Mutex<Demand>,
@@ -69,14 +75,17 @@ pub struct Bridge {
 priv fn bridge(wake: reactor.Waker) -> Bridge fails { Fault } {
     let written = frame.TokenRing.new(512) ?? fail fault("writer ring")
     let sent = frame.TokenRing.new(512) ?? fail fault("network ring")
-    Bridge { probe: std.sync.Channel.new<Probe>(1), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16), slots: std.sync.Channel.new<Deadline>(256), ready: std.sync.Channel.new<u32>(1),
-        desired: std.sync.Mutex.new(Demand {}), disk: std.sync.Channel.new<Write>(96),
+    Bridge { queued: Atomic.new(0u64), manifest: std.sync.Mutex.new<Option<ManifestUpdate>>(.None),
+        probe: std.sync.Channel.new<Probe>(1), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16),
+        slots: std.sync.Channel.new<Deadline>(64), ready: std.sync.Channel.new<u32>(1),
+        desired: std.sync.Mutex.new(Demand {}), disk: std.sync.Channel.new<Write>(512),
         wire: std.sync.Channel.new<Sample>(48), notes: std.sync.Channel.new<Notice>(128),
         written, sent, wake, halt: Atomic.new(false), done: Atomic.new(false) }
 }
 
 priv fn release_bridge(move b: Bridge) {
-    let Bridge { desired, frames, voices, disk, wire, notes, slots, ready, probe, .. } = move b
+    let Bridge { manifest, desired, frames, voices, disk, wire, notes, slots, ready, probe, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move manifest)
     std.sync.Channel.release(move probe)
     std.sync.Channel.release(move frames)
     std.sync.Channel.release(move voices)
@@ -86,6 +95,28 @@ priv fn release_bridge(move b: Bridge) {
     std.sync.Channel.release(move disk)
     std.sync.Channel.release(move wire)
     std.sync.Channel.release(move notes)
+}
+
+// A busy volume can briefly block a fragment write (e.g. another writer
+// filling the disk). Preserve packet order and the finalization message
+// through that stall. Never wait indefinitely on an abandoned writer.
+priv fn enqueue_write(b: Bridge, item: Write) -> bool needs { Host } {
+    if b.disk.try_send(item).is_ok() { return true }
+    let deadline = Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC)
+    while !b.halt.load(.Acquire) && !b.disk.is_closed() {
+        let now = Host.now_ticks()
+        if now >= deadline { break }
+        if !Host.sleep_until(now + mediatime.TICKS_PER_SEC/1000) { break }
+        if b.disk.try_send(item).is_ok() { return true }
+    }
+    false
+}
+
+priv fn failure(message: str, disk: bool) -> Notice {
+    let bytes = [0u8; 256]
+    // Pass only bounded, owned data between worker allocation domains.
+    let len = if message.len() <= bytes.len() { std.slice.copy_bytes(mut bytes, message) } else { 0u64 }
+    .Failed { bytes, len, disk }
 }
 
 priv fn notice(b: Bridge, message: Notice) needs { reactor.Reactor } {

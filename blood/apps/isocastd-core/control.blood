@@ -2,15 +2,18 @@ namespace isocastd_core
 
 priv struct Client {
     remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
-    pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, drop: bool = false, pending: bool = false }
+    pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, deferred: Vec<u8> = [], drop: bool = false, pending: bool = false }
 priv struct Server {
+    dirty: bool = false, progress_at: u64 = 0,
+    snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0,
+    cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
     staged: std.json.Value = .Null,
     ws: WebSocketServer = WebSocketServer {}, remote: RemoteServer = RemoteServer {},
     preview_id: str = "", report_body: str = "", calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
-    unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [],
+    unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
     silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
     reopen: bool = false, showing: Vec<(u64, u64, u64, str)> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
@@ -18,7 +21,8 @@ priv struct Server {
     buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "",
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
-    index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
+    splitting: Option<(u64, str)> = .None,
+    low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
     link: Option<Uplink> = .None, key: secrets.Secret, incident: Option<isocast.proto.Incident> = .None,
 }
@@ -39,20 +43,29 @@ priv fn save_manifest(m: isocast.proto.Manifest) needs { mediaio.Storage } fails
     atomic(isocast.proto.manifest_path(m), isocast.proto.manifest_json(m))?
 }
 
-priv fn answer_start(mut s: Server, ok: bool) {
+priv fn answer_start(mut s: Server, ok: bool, reason: str) {
     if s.starting.take() is .Some(pending) {
         let (client, text) = pending
         if ok { queue(mut s, client, text) }
         else {
             let obj = isocast.proto.parse_json(text) ?? .Null
             queue(mut s, client, isocast.proto.failure(isocast.proto.get(obj, "id"),
-                isocast.proto.invalid("start: no complete audio/video fragment")))
+                isocast.proto.invalid(if reason.is_empty() { "start: no complete audio/video fragment" } else { "start: $reason" })))
         }
     }
 }
 
+priv fn manifest_error(text: str) -> str {
+    if text.is_empty() { return "" }
+    let obj = isocast.proto.parse_json(text) ?? .Null
+    isocast.proto.failure(isocast.proto.get(obj, "id"),
+        isocast.proto.invalid("recording: cannot save take manifest; check free space and file permissions"))
+}
+
 priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let manifest_failed = false
+    let unsaved = false
     for effect in out.effects {
         match effect {
             .SaveSetupAtomic { json, .. } => {
@@ -83,6 +96,9 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 // Do not acknowledge a new recording until every output has
                 // published its first recoverable audio/video fragment.
                 if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())) }
+                s.low_space = false
+                s.progress_at = Host.wall()
+                s.cover_edges.clear()
                 s.demand.record = true
                 s.demand.paused = false
                 s.demand.session = s.ctl.sequence
@@ -103,12 +119,38 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 }
             },
             .SplitRecording(plan) => {
-                save_manifest(plan.manifest)?
-                s.demand.split_at = plan.at_tick
+                // The writer must be able to read the next manifest before we
+                // arm the cut. Roll back only the uncommitted plan on error.
+                // Defer the split reply until the new take commits its first
+                // recoverable fragment so a concurrent stop cannot return a
+                // nonexistent movie path.
+                if (try save_manifest(plan.manifest)).is_err() {
+                    if s.ctl.session.take() is .Some(session) {
+                        session.next = .None
+                        s.ctl.session = .Some(session)
+                    }
+                    unsaved = true
+                } else {
+                    if out.reply is .Immediate(reply) && !reply.is_empty() { s.splitting = .Some((client, reply.clone())) }
+                    s.demand.split_at = plan.at_tick
+                }
             },
-            .SaveManifestAtomic(m) => save_manifest(m)?,
+            .SaveManifestAtomic(m) => {
+                // Coalesce in-progress manifest updates off the reactor thread
+                // via the writer; final manifests write synchronously with
+                // non-fatal error reporting.
+                if m.status == "recording" {
+                    if s.demand.running { s.dirty = true }
+                    else if (try save_manifest(m)).is_err() { unsaved = true }
+                } else if (try save_manifest(m)).is_err() {
+                    let errors = isocast.proto.items(isocast.proto.get(s.ctl.last, "errors"))
+                    errors.push(isocast.proto.string("Failed to save the final recording manifest; check free space and folder permissions"))
+                    s.ctl.last = isocast.proto.merge_patch(s.ctl.last, isocast.proto.object([("errors", isocast.proto.array(errors))]))
+                    manifest_failed = true
+                }
+            },
             .PauseRecording(_) => s.demand.paused = true,
-            .ResumeRecording(_) => s.demand.paused = false,
+            .ResumeRecording(_) => { s.demand.paused = false; s.progress_at = Host.wall() },
             .StopRecording => s.demand.record = false,
             .StartStream { .. } => { s.retry_at = 0; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
             .StopStream => { s.demand.broadcast = false; s.demand.live = false },
@@ -130,17 +172,21 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
             .SetCover(c) => {
                 s.demand.covered = c.on
                 s.demand.cover_time = 0.0
-                if s.ctl.session is .Some(take) && !take.manifest.covers.is_empty() {
-                    let span = take.manifest.covers[take.manifest.covers.len()-1]
-                    s.demand.cover_time = span.end_seconds ?? span.start_seconds
-                }
                 s.demand.edge = ticks()
                 s.demand.epoch += 1
+                if s.ctl.session is .Some(take) && !take.manifest.covers.is_empty() {
+                    let idx = take.manifest.covers.len()-1
+                    let span = take.manifest.covers[idx]
+                    s.demand.cover_time = span.end_seconds ?? span.start_seconds
+                    if s.demand.running {
+                        s.cover_edges.push((s.demand.epoch, c.on, take.manifest.take_index, idx))
+                    }
+                }
                 let kept = "${s.book.dir}.cover.json"
                 if c.on {
-                    atomic(kept, isocast.proto.object([("since", isocast.proto.value(c.since)), ("revision", isocast.proto.value(c.revision)),
-                        ("reason", isocast.proto.string(c.reason))]).encode())?
-                    if s.demand.running && out.reply is .Immediate(text) && !text.is_empty() {
+                    if (try atomic(kept, isocast.proto.object([("since", isocast.proto.value(c.since)), ("revision", isocast.proto.value(c.revision)),
+                        ("reason", isocast.proto.string(c.reason))]).encode())).is_err() { unsaved = true }
+                    if !unsaved && s.demand.running && out.reply is .Immediate(text) && !text.is_empty() {
                         s.showing.push((client, s.demand.epoch, Host.wall(), text.clone()))
                     }
                 } else { std.sys.Fs.remove(kept) ?? () }
@@ -170,12 +216,22 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 if account == current_account(s) { s.key.wipe(); s.key = secrets.Secret.new(key); s.env_key = false; s.account = account.clone() }
             },
             .ClearSecret(account) => { if account == current_account(s) { s.key.wipe(); s.env_key = false; s.account = account.clone() } },
-            .Respond { client: dest, json, .. } => queue(mut s, dest, json),
+            .Respond { client: dest, json, .. } => {
+                if manifest_failed {
+                    let reply = std.json.Value.parse(json) ?? .Null
+                    queue(mut s, dest, isocast.proto.success(isocast.proto.get(reply, "id"), s.ctl.last))
+                } else if unsaved { queue(mut s, dest, manifest_error(json)) }
+                else { queue(mut s, dest, json) }
+            },
             .Exit => { s.demand.portrait = false; s.pinned = false; s.exit = true },
             _ => {},
         }
     }
-    if out.reply is .Immediate(text) && !(s.showing.any { job => job.0 == client && job.3 == text }) && !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) { queue(mut s, client, text) }
+    if out.reply is .Immediate(text) && !(s.showing.any { job => job.0 == client && job.3 == text }) &&
+        !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) &&
+        !(s.splitting is .Some(cut) && cut.0 == client && cut.1 == text) {
+        queue(mut s, client, if unsaved { manifest_error(text) } else { text.clone() })
+    }
     for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
     s.demand.revision = s.ctl.revision
     let staged = isocast.proto.text(s.staged, "vertical", "")
@@ -183,7 +239,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     s.demand.preview = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.preview }
     s.demand.scene = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
     s.demand.vertical = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.vertical } ?? (if isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "vertical"), "follow_main", true) { s.demand.scene } else { s.ctl.setup.scenes.find_index { row => row.id == s.ctl.setup.active_scene } ?? 0 })
-    sound_controls(mut s.demand, s.ctl)
+    sound_controls(mut s.demand, s.ctl, enabled_plugin_ids(s))
     program_watch(mut s, false, false)
     remember_hidden(mut s)
     s.demand.running = s.pinned || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
@@ -230,20 +286,53 @@ priv fn file_counts(s: Server, frames: u64, counts: [Counts; 8], final: bool) ->
     rows
 }
 
-priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], failed: bool)
+priv fn cover_slot_seconds(slot: u64, fps: u32) -> f64 {
+    samples(slot, fps).to_f64() / 48000.0
+}
+
+priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], reason: str)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    // Clamp any unacknowledged Cover transitions for the finishing take to the
+    // exact take end so bright tail frames never appear inside a declared span
+    // and split_covers carries unapplied cover starts cleanly to the next take.
+    let cut_sec = cover_slot_seconds(frames, s.ctl.setup.canvas.fps)
+    if s.ctl.session.take() is .Some(current) {
+        let kept: Vec<(u64, bool, u64, u64)> = []
+        for edge in s.cover_edges {
+            if edge.2 != current.manifest.take_index { kept.push(edge); continue }
+            if edge.3 < current.manifest.covers.len() {
+                if edge.1 {
+                    current.manifest.covers[edge.3].start_seconds = cut_sec
+                    if current.manifest.covers[edge.3].end_seconds is .Some(e) && e < cut_sec {
+                        current.manifest.covers[edge.3].end_seconds = .Some(cut_sec)
+                    }
+                } else {
+                    let st = current.manifest.covers[edge.3].start_seconds
+                    current.manifest.covers[edge.3].end_seconds = .Some(std.num.max(st, cut_sec))
+                }
+            }
+        }
+        s.cover_edges = kept
+        s.ctl.session = .Some(current)
+    }
     let .Some(session) = s.ctl.session else { return }
     let m = session.manifest
     let files = file_counts(s, frames, counts, true)
     let elapsed = mediatime.rescale(frames.to_i64(), mediatime.TICKS_PER_SEC, s.ctl.setup.canvas.fps.to_u64(), .HalfUp, 0) ?? 0
-    let end = if (try session.clock.to_host(elapsed)) is .Ok(pos) { pos.tick } else { ticks() }
+    let end = if session.frozen.is_some() { ticks() }
+        else if (try session.clock.to_host(elapsed)) is .Ok(pos) { pos.tick } else { ticks() }
     let report = isocast.control.Report { session: m.session.clone(), take: m.take_index, files, end_tick: .Some(end) }
     if !split && session.next is .Some(next) {
         let canceled = next.manifest.clone()
+        if s.splitting.take() is .Some(cut) {
+            let obj = isocast.proto.parse_json(cut.1) ?? .Null
+            queue(mut s, cut.0, isocast.proto.failure(isocast.proto.get(obj, "id"),
+                isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "split: stopped before the scheduled cut" }))
+        }
         canceled.status = "failed"
         canceled.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
         canceled.errors.push("Stopped before the scheduled split")
-        save_manifest(canceled)?
+        if (try save_manifest(canceled)).is_err() { report.warnings.push("Could not save canceled split manifest") }
     }
     for inc in m.video_recovery.incidents {
         if inc.scope == "output" && inc.state == "ended_early" {
@@ -252,28 +341,69 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], f
             report.incidents.push(end_row)
         }
     }
-    if failed { report.errors.push("media pipeline failed; inspect the daemon log") }
+    if !reason.is_empty() { report.errors.push(reason.clone()) }
+    else if !split && s.low_space {
+        report.errors.push("Recording stopped early at the disk reserve (recording.keep_free_gb). The files finished and are playable.")
+    }
     if s.incident.take() is .Some(row) {
         if row.state == "ended_early" { row.end_slot_exclusive = std.num.max(frames, row.first_lost_slot+1) }
         report.incidents.push(row)
     }
-    answer_start(mut s, !failed && frames > 0)
+    answer_start(mut s, reason.is_empty() && frames > 0, reason)
     s.committed = 0
     s.demand.split_at = 0
     if split {
         s.demand.take += 1
         notify(mut s, .SplitCompleted(report))?
+        // Like start, return paths only after the new take is recoverable.
+        s.starting = s.splitting.take()
     } else {
         s.demand.record = false
         s.demand.session = 0
         s.demand.paused = false
+        s.cover_edges.clear()
         notify(mut s, .RecordingStopped(report))?
+    }
+}
+
+priv fn flush_showing(mut s: Server) needs { Host } {
+    while !s.showing.is_empty() {
+        let (peer, _, when, text) = s.showing.try_remove(0) ?? break
+        let reply = std.json.Value.parse(text) ?? continue
+        let elapsed = std.num.max(1u64, Host.wall().saturating_sub(when))
+        let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
+        queue(mut s, peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
     }
 }
 
 priv fn message(mut s: Server, msg: Notice)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
     match msg {
+        .DiskLow => {
+            if s.demand.record {
+                s.low_space = true
+                notify(mut s, .DiskLow)?
+            }
+        },
+        .DiskLimit { take, space } => {
+            if s.ctl.session.take() is .Some(current) {
+                if current.manifest.take_index == take {
+                    s.demand.record = false
+                    current.manifest.warnings.push(if space { "Recording stopped early: free space limit" }
+                        else { "Recording stopped early: storage cannot keep up" })
+                }
+                s.ctl.session = .Some(current)
+            }
+        },
+        .ManifestFailed(take) => {
+            if s.ctl.session.take() is .Some(current) {
+                let why = "Recording manifest update failed; check free space and folder permissions"
+                if current.manifest.take_index == take && !current.manifest.warnings.contains(why) {
+                    current.manifest.warnings.push(why)
+                }
+                s.ctl.session = .Some(current)
+            }
+        },
         .Unplugged(failed) => s.unplugged = failed,
         .Pointer(take) => {
             if s.ctl.session.take() is .Some(current) {
@@ -298,14 +428,34 @@ priv fn message(mut s: Server, msg: Notice)
         .Levels { rows } => s.levels = rows,
         .Pressure { vertical, iso } => s.rates = Rates { vertical, iso },
         .Audible(sound) => program_watch(mut s, true, sound),
-        .Restored { take, index, number } => restored(mut s, take, index, number)?,
+        .Restored { take, index, number } => restored(mut s, take, index, number),
         .StreamOrigin { portrait, at } => {
             let offset = at.to_f64()/s.ctl.setup.canvas.fps.to_f64()
             if portrait { s.portrait_offset = offset } else { s.ctl.stream_offset = offset }
         },
-        .Shown(epoch) => {
+        .CoverApplied { epoch, drawn, active, take, file_slot, .. } => {
+            let at = cover_slot_seconds(file_slot, s.ctl.setup.canvas.fps)
+            while !s.cover_edges.is_empty() && s.cover_edges[0].0 <= epoch {
+                let (_, edge_on, edge_take, idx) = s.cover_edges.try_remove(0) ?? break
+                if active && s.ctl.session.take() is .Some(current) {
+                    if current.manifest.take_index == take && edge_take == take && idx < current.manifest.covers.len() {
+                        if edge_on {
+                            current.manifest.covers[idx].start_seconds = at
+                            if current.manifest.covers[idx].end_seconds is .Some(e) && e < at {
+                                current.manifest.covers[idx].end_seconds = .Some(at)
+                            }
+                        } else {
+                            let st = current.manifest.covers[idx].start_seconds
+                            current.manifest.covers[idx].end_seconds = .Some(std.num.max(st, at))
+                        }
+                        s.dirty = true
+                    }
+                    s.ctl.session = .Some(current)
+                }
+            }
             while !s.showing.is_empty() && s.showing[0].1 <= epoch {
                 let (peer, _, when, text) = s.showing.try_remove(0) ?? break
+                if !drawn { queue(mut s, peer, text); continue }
                 let reply = std.json.Value.parse(text) ?? continue
                 let elapsed = std.num.max(1u64, Host.wall().saturating_sub(when))
                 let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
@@ -316,7 +466,8 @@ priv fn message(mut s: Server, msg: Notice)
             if s.ctl.session is .Some(current) && current.manifest.take_index == take {
                 s.index_bytes = index_bytes
                 s.committed = samples
-                answer_start(mut s, true)
+                s.progress_at = Host.wall()
+                answer_start(mut s, true, "")
             }
         },
         .PausedAt { slot, file_slot, paused } => {
@@ -339,7 +490,7 @@ priv fn message(mut s: Server, msg: Notice)
             if s.ctl.session is .Some(session) {
                 let id = session.manifest.session.clone()
                 if s.ctl.session.take() is .Some(current) {
-                    if current.frozen.is_none() && current.manifest.markers.is_empty() && current.next.is_none() {
+                    if current.frozen.is_none() && current.manifest.markers.is_empty() && current.manifest.covers.is_empty() && current.next.is_none() {
                         current.origin = origin
                         current.clock = mediatime.PauseMap.new(origin)
                         current.manifest.host_time_ns = mediatime.rescale(origin, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? current.manifest.host_time_ns
@@ -353,11 +504,12 @@ priv fn message(mut s: Server, msg: Notice)
             s.metrics = metrics.clone()
             s.ctl.snapshot.engine = isocast.proto.value(metrics)
         },
-        .Retired { take, index, row, reason } => stopped_output(mut s, take, index, row, reason)?,
+        .Retired { take, index, row, reason } => stopped_output(mut s, take, index, row, reason),
         .Progress { take, frames, rows } => {
             if s.ctl.session is .Some(session) {
                 let m = session.manifest
                 if take != m.take_index { return }
+                s.progress_at = Host.wall()
                 let sig = isocast.control.Signal.Progress { session: m.session.clone(), take: m.take_index,
                     files: file_counts(s, frames, rows, false), ledger: mediagraph.FrameLedger {} }
                 notify(mut s, sig)?
@@ -377,14 +529,20 @@ priv fn message(mut s: Server, msg: Notice)
             let sig = isocast.control.Signal.EncoderIncident { session: m.session.clone(), take: m.take_index, incident: row }
             notify(mut s, sig)?
         },
-        .Finished { split, frames, rows, .. } => finished(mut s, split, frames, rows, false)?,
-        .Failed => {
-            stop_camera(mut s)
-            s.pinned = false
-            s.demand.broadcast = false
-            s.demand.live = false
-            finished(mut s, false, 0, [Counts {}; 8], true)?
-            s.demand.running = false
+        .Finished { split, frames, rows, .. } => finished(mut s, split, frames, rows, "")?,
+        .Failed { bytes, len, disk } => {
+            let reason = scrub(s, std.text.from_utf8_slice(bytes[0..len]) ?? "")
+            // A disk failure ends only the take. Keep the encoder graph and
+            // packet return path alive while another output still owns them.
+            if !disk {
+                stop_camera(mut s)
+                s.pinned = false
+                s.demand.broadcast = false
+                s.demand.live = false
+                flush_showing(mut s)
+            }
+            finished(mut s, false, 0, [Counts {}; 8], if reason.is_empty() { "media pipeline failed; inspect the daemon log" } else { reason.clone() })?
+            if !disk { s.demand.running = false }
         },
     }
 }
@@ -395,12 +553,28 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
         if rtmp.parse_url(s.ctl.setup.stream.server).is_none() { fail fault("stream.server: expected RTMP(S) URL") }
         if s.key.expose().is_empty() { fail fault("stream key required") }
     }
+    // Do not block the control loop on another synchronous filesystem
+    // transaction if the writer has stopped reporting progress.
+    let writing = s.ctl.session.is_some() && !s.demand.paused
+    let pulse_limit = std.num.max(250u64, 18000u64/std.num.max(1u64, s.ctl.setup.canvas.fps.to_u64()))
+    let late = Host.wall().saturating_sub(s.progress_at) > pulse_limit
+    if (req.method == "split" || req.method == "replay_save") && writing &&
+        (!s.demand.record || late) {
+        fail fault("${req.method}: recording storage is behind; retry when writes resume")
+    }
     if req.method != "start" || s.ctl.session.is_some() { return }
     if s.demand.running && !isocast.proto.get(req.params, "setup").is_null() { fail fault("stop the engine before replacing its setup") }
     // A project passed explicitly as folder receives the next free numbered
     // take. Count symlinks and partials as occupied, even if dangling.
     s.ctl.append_project = .None
     let target = isocast.proto.text(req.params, "folder", "")
+    let replacement = isocast.proto.get(req.params, "setup")
+    let configured = if replacement.is_null() { s.ctl.setup.recording.folder.clone() }
+        else { (isocast.proto.from_setup(replacement) ?? fail fault("start: invalid setup")).recording.folder.clone() }
+    let root = isocast.proto.text(req.params, "folder", configured)
+    if !root.is_empty() && (isocast.library.has_traversal(root) || (s.cfg.os != "windows" && !root.starts_with("/"))) {
+        fail fault("folder: expected an absolute recording path without parent components")
+    }
     if !target.is_empty() && caller is .LocalPerson { .. } {
         let project = isocast.proto.text(project_info(target), "id", "")
         if !project.is_empty() {
@@ -453,7 +627,8 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             }
             let dir = std.path.parent_in(std.path.host_flavor(), manifest.folder) ?? fail fault("invalid recording folder")
             if manifest.folder.len() > 960 { fail fault("recording folder too long") }
-            preflight(mut s.ctl, preview.setup, dir)?
+            let seconds = isocast.proto.get(req.params, "seconds").as_f64() ?? 0.0
+            s.demand.reserve_bytes = preflight(mut s.ctl, preview.setup, dir, manifest, seconds)?
         }
     }
 }
@@ -475,7 +650,7 @@ priv fn command_tick(mut s: Server, method: str) -> i64 needs { Host } {
 }
 
 priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
-    needs { Worker, secrets.Secrets, reactor.Reactor, typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs,
+    needs { Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
     let .Some(peer) = (s.clients.find_index { c => c.fd == id }) else { return }
     if !s.clients[peer].remote && ring_control(mut s, id, line) { return }
@@ -546,8 +721,14 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         return
     }
     if req.method == "whep_offer" || req.method == "whep_close" {
-        if scope == 0 && !req.notification && s.offers.len() < 16 { s.offers.push(req.clone()) }
-        else { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("whep: local viewer required"))) }
+        if req.notification { return }
+        if scope != 0 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("whep: local viewer required"))); return }
+        if s.offers.len() >= 16 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("whep: too many pending requests"))); return }
+        s.offers.push(req.clone())
+        return
+    }
+    if req.method == "pause" && s.starting.is_some() {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, wrong_state("pause: wait for the recording to commit its first fragment"))) }
         return
     }
     if req.method.starts_with("plugin_") || req.method == "rpc.discover" {
@@ -586,6 +767,9 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             req.params = isocast.proto.merge_patch(params, isocast.proto.object([("setup", kept)]))
         }
     }
+    // A session boundary is transactional: a rejected project or split must
+    // leave the previous take usable, including its command waiters.
+    let checkpoint: Option<isocast.control.Controller> = if req.method == "start" || req.method == "split" { .Some(s.ctl.clone()) } else { .None }
     let old_keys = s.ctl.keys.clone()
     let out = isocast.control.Outcome { reply: .Immediate("") }
     let canvas = isocast.proto.text(req.params, "canvas", "main")
@@ -691,7 +875,14 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             out.reply = .Immediate(isocast.proto.failure(req.id, isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) }))
         }
     }
-    handle(mut s, id, out)?
+    if (try handle(mut s, id, out)) is .Err(e) {
+        let .Some(before) = checkpoint else { fail e.clone() }
+        s.ctl = before
+        if !req.notification {
+            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, e.message))))
+        }
+        return
+    }
     sync_key(mut s)
     s.scene_tick = 0
 }

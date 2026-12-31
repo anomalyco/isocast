@@ -1,4 +1,5 @@
 #include <AudioToolbox/AudioToolbox.h>
+#include <math.h>
 #include <string.h>
 
 typedef struct {
@@ -28,7 +29,7 @@ static OSStatus input(AudioConverterRef ref, UInt32 *packets, AudioBufferList *d
 // Push one planar graph block. The sender timestamps a packet by its
 // first sample, compensating for the codec's lookahead at the receiver.
 uint32_t iso_opus(const float *src, size_t n, uint8_t *bytes, size_t cap) {
-    if (n != 256 || cap < 1276) return 0;
+    if (!src || !bytes || n != 256 || cap < 1276) return 0;
     if (!state.codec) {
         AudioStreamBasicDescription pcm = {48000, kAudioFormatLinearPCM,
             kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 8, 1, 8, 2, 32, 0};
@@ -38,13 +39,15 @@ uint32_t iso_opus(const float *src, size_t n, uint8_t *bytes, size_t cap) {
         AudioConverterSetProperty(state.codec, kAudioConverterEncodeBitRate, sizeof rate, &rate);
     }
     uint32_t size = 0;
+    UInt32 out_cap = cap > 65536 ? 65536u : (UInt32)cap;
     for (unsigned i = 0; i < 128; ++i) {
-        state.stereo[state.used++] = src[i];
-        state.stereo[state.used++] = src[128+i];
+        float l = src[i], r = src[128+i];
+        state.stereo[state.used++] = isfinite(l) ? l : 0.0f;
+        state.stereo[state.used++] = isfinite(r) ? r : 0.0f;
         if (state.used < 1920) continue;
         state.used = 0;
         state.handed = false;
-        AudioBufferList out = {1, {{2, (UInt32)cap, bytes}}};
+        AudioBufferList out = {1, {{2, out_cap, bytes}}};
         AudioStreamPacketDescription packet = {0};
         UInt32 count = 1;
         if (AudioConverterFillComplexBuffer(state.codec, input, NULL, &count, &out, &packet) == 0 && count)

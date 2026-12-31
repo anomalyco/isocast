@@ -5,6 +5,7 @@
 #import <JavaScriptCore/JavaScriptCore.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include <math.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -53,10 +54,58 @@ static NSData *core(NSData *component) {
     return nil;
 }
 
+static bool bounded_wasm_memory(NSData *mod) {
+    const uint8_t *p = mod.bytes;
+    size_t size = mod.length, i = 8;
+    if (size < 8 || memcmp(p, "\0asm", 4) || p[4] != 1) return false;
+    while (i < size) {
+        uint8_t sec = p[i++];
+        uint64_t n = 0;
+        for (int shift = 0;; shift += 7) {
+            if (i == size || shift > 28) return false;
+            uint8_t b = p[i++];
+            n |= (uint64_t)(b & 127) << shift;
+            if (!(b & 128)) break;
+        }
+        if (n > size - i) return false;
+        if (sec == 5) {
+            size_t j = i, end = i + n;
+            uint64_t count = 0;
+            for (int shift = 0;; shift += 7) {
+                if (j >= end || shift > 28) return false;
+                uint8_t b = p[j++];
+                count |= (uint64_t)(b & 127) << shift;
+                if (!(b & 128)) break;
+            }
+            for (uint64_t m = 0; m < count; m++) {
+                if (j >= end) return false;
+                uint8_t flags = p[j++];
+                uint64_t initial = 0;
+                for (int shift = 0;; shift += 7) {
+                    if (j >= end || shift > 28) return false;
+                    uint8_t b = p[j++];
+                    initial |= (uint64_t)(b & 127) << shift;
+                    if (!(b & 128)) break;
+                }
+                if (initial > 1024) return false; // Cap initial Wasm memory at 64 MiB.
+                if (flags & 1) {
+                    for (int shift = 0;; shift += 7) {
+                        if (j >= end || shift > 28) return false;
+                        if (!(p[j++] & 128)) break;
+                    }
+                }
+            }
+        }
+        i += n;
+    }
+    return true;
+}
+
 uint8_t iso_filter_guest(void) {
     @autoreleasepool {
-        NSData *module = core(receive(16u << 20)), *config = receive(65536);
-        if (!module || !config) return 1;
+        __attribute__((objc_precise_lifetime)) NSData *module = core(receive(16u << 20));
+        NSData *config = receive(65536);
+        if (!module || !config || !bounded_wasm_memory(module)) return 1;
         JSContext *ctx = [JSContext new];
         JSGlobalContextRef ref = ctx.JSGlobalContextRef;
         JSObjectRef bytes = JSObjectMakeTypedArrayWithBytesNoCopy(ref, kJSTypedArrayTypeUint8Array,
@@ -65,9 +114,11 @@ uint8_t iso_filter_guest(void) {
         ctx[@"bytes"] = [JSValue valueWithJSValueRef:bytes inContext:ctx];
         ctx[@"params"] = [NSJSONSerialization JSONObjectWithData:config options:0 error:nil];
         JSValue *ready = [ctx evaluateScript:
-            @"const guest=new WebAssembly.Instance(new WebAssembly.Module(bytes),"
+            @"const MAX_MEM=64*1024*1024;"
+             "const guest=new WebAssembly.Instance(new WebAssembly.Module(bytes),"
              "{'isocast:plugin/host@1.0.0':{log(){}}}).exports;"
              "const alloc=(n,a)=>guest.cabi_realloc(0,0,a,n), mem=()=>guest.memory.buffer;"
+             "if(mem().byteLength>MAX_MEM)throw new Error('memory limit');"
              "function string(s,at){const t=unescape(encodeURIComponent(s)),p=alloc(t.length,1);"
              " const b=new Uint8Array(mem(),p,t.length);for(let j=0;j<t.length;++j)b[j]=t.charCodeAt(j);"
              " new Uint32Array(mem(),at,2).set([p,t.length]);}"
@@ -78,14 +129,15 @@ uint8_t iso_filter_guest(void) {
              " else if(typeof v==='boolean'){d.setUint8(p+8,2);d.setUint8(p+16,+v)}"
              " else {d.setUint8(p+8,3);string(String(v),p+16)}}"
              "const r=guest.configure(48000,1,base,keys.length);"
+             "if(mem().byteLength>MAX_MEM)throw new Error('memory limit');"
              "const good=new Uint8Array(mem())[r]===0;guest.cabi_post_configure(r);"
-             "function filter(){const ptr=alloc(512,4);new Float32Array(mem(),ptr,128).set(pcm);"
-             " const ret=guest.process(ptr,128,0,0,0),a=new Uint32Array(mem(),ret,2);"
+             "function filter(){const ptr=alloc(512,4);if(mem().byteLength>MAX_MEM)return false;"
+             " new Float32Array(mem(),ptr,128).set(pcm);"
+             " const ret=guest.process(ptr,128,0,0,0);if(mem().byteLength>MAX_MEM)return false;"
+             " const a=new Uint32Array(mem(),ret,2);"
              " if(a[1]!==128)return false;pcm.set(new Float32Array(mem(),a[0],128));"
              " guest.cabi_post_process(ret);return true;}good && guest.latency()===0;"];
         if (!ready.toBool || ctx.exception) return 1;
-        __attribute__((objc_precise_lifetime)) NSData *hold = module;
-        (void)hold;
         float pcm[128];
         JSObjectRef buffer = JSObjectMakeTypedArrayWithBytesNoCopy(ref, kJSTypedArrayTypeFloat32Array,
             pcm, sizeof pcm, NULL, NULL, NULL);
@@ -129,23 +181,41 @@ bool iso_filter_open(uint32_t index, const uint8_t *data, size_t n, const uint8_
     uint32_t cap = sizeof path;
     int pair[2];
     if (_NSGetExecutablePath(path, &cap) || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
-    char *args[] = {path, "--audio-component", NULL};
-    char *env[] = {"ISOCAST_SECRET_STORE=file", NULL};
-    pid_t pid = 0;
-    posix_spawnattr_t attr;
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_init(&attr);
-    posix_spawn_file_actions_init(&fa);
-    int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) ||
-        posix_spawn_file_actions_adddup2(&fa, pair[1], 0) ||
-        posix_spawn_file_actions_adddup2(&fa, pair[1], 1) ||
-        posix_spawn(&pid, path, &fa, &attr, args, env);
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pair[1]);
-    if (rc) { close(pair[0]); return false; }
-    *f = (Filter){pair[0],pid};
-    deadline(f->fd, 2000);
+    @autoreleasepool {
+        char resolved[PATH_MAX];
+        NSString *exe = realpath(path, resolved) ? [NSString stringWithUTF8String:resolved]
+            : [[NSString stringWithUTF8String:path] stringByResolvingSymlinksInPath];
+        NSString *escaped = [[exe stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+            stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+        NSString *policy = [NSString stringWithFormat:
+            @"(version 1)\n(allow default)\n(deny network*)\n"
+             "(deny file-write* file-link)\n(allow file-write* (literal \"/dev/null\"))\n"
+             "(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\")"
+             " (subpath \"/private/var\") (subpath \"/private/etc\"))\n"
+             "(allow file-read-metadata)\n"
+             "(allow file-read* (literal \"%@\") (subpath \"/System\") (subpath \"/usr\")"
+             " (subpath \"/dev\") (literal \"/private/etc/localtime\")"
+             " (subpath \"/private/var/db/timezone\") (subpath \"/private/var/db/dyld\"))\n"
+             "(deny process-exec*)\n(allow process-exec* (literal \"%@\"))\n"
+             "(deny signal process-info* (target others))\n", escaped, escaped];
+        char *args[] = {"/usr/bin/sandbox-exec", "-p", (char *)policy.UTF8String, (char *)exe.fileSystemRepresentation, "--audio-component", NULL};
+        char *env[] = {"ISOCAST_SECRET_STORE=file", NULL};
+        pid_t pid = 0;
+        posix_spawnattr_t attr;
+        posix_spawn_file_actions_t fa;
+        posix_spawnattr_init(&attr);
+        posix_spawn_file_actions_init(&fa);
+        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) ||
+            posix_spawn_file_actions_adddup2(&fa, pair[1], 0) ||
+            posix_spawn_file_actions_adddup2(&fa, pair[1], 1) ||
+            posix_spawn(&pid, args[0], &fa, &attr, args, env);
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&fa);
+        close(pair[1]);
+        if (rc) { close(pair[0]); return false; }
+        *f = (Filter){pair[0],pid};
+    }
+    deadline(f->fd, 1500);
     uint32_t size = (uint32_t)n, len = (uint32_t)m;
     uint8_t ok = 0;
     if (!transfer(f->fd, &size, 4, true) || !transfer(f->fd, (void *)data, n, true) ||
@@ -161,6 +231,10 @@ void iso_filter_pcm(uint32_t index, float *block, size_t n) {
     if (!f->pid) return;
     float out[128];
     if (!transfer(f->fd, block, sizeof out, true) || !transfer(f->fd, out, sizeof out, false)) { stop(f); return; }
-    for (size_t i = 0; i < n; ++i) if (!isfinite(out[i])) { stop(f); return; }
+    for (size_t i = 0; i < n; ++i) {
+        float v = out[i];
+        if (!isfinite(v) || fabsf(v) > 64.0f) { stop(f); return; }
+        if (fabsf(v) < 1e-30f) out[i] = 0.0f;
+    }
     memcpy(block, out, sizeof out);
 }

@@ -113,15 +113,65 @@ priv fn unpublished(path: str) -> bool needs { mediaio.Storage } {
     !std.bytes.eq(tail[4..8], b"moov") || std.bytes.load_u32_be(tail, 0).to_u64() != n-p-size
 }
 
-priv fn preflight(mut ctl: isocast.control.Controller, setup: isocast.proto.Setup, dir: str)
-    needs { std.sys.Fs, mediaio.Storage, Host } fails { Fault } {
+// Estimate the whole take, including isolated files and secondary canvases.
+// Quality-based rates follow the recording estimator's bits per pixel;
+// ProRes nominal rates are for 1080p at 29.97 frames per second.
+priv fn recording_rate(setup: isocast.proto.Setup, m: isocast.proto.Manifest) -> f64 {
+    let r = setup.recording
+    let total = 0.0
+    for f in m.files {
+        let enc = r.encoder.clone()
+        if f.kind == "iso" {
+            let spec = isocast.proto.get(r.iso, "encoder")
+            if spec.is_object() { enc = spec }
+        } else {
+            for c in setup.canvases {
+                if f.source == "${c.id}-program" {
+                    let spec = isocast.proto.get(c.recording, "encoder")
+                    if spec.is_object() { enc = spec }
+                }
+            }
+        }
+        let pixels = f.width.to_f64()*f.height.to_f64()*f.fps.to_f64()
+        let q = isocast.proto.encoder_quality(enc).to_f64()/100.0
+        let bits = pixels*(0.02+0.3*q*q*q)
+        if r.codec.starts_with("prores") {
+            let mbps = match r.codec {
+                "prores422_proxy" => 45.0, "prores422_lt" => 102.0,
+                "prores422_hq" => 220.0, "prores4444" => 330.0, _ => 147.0,
+            }
+            bits = pixels*mbps*1e6/(1920.0*1080.0*29.97)
+        } else {
+            if r.codec == "h264" { bits *= 1.5 }
+            match recording_control(enc, f.width) {
+                .Cbr { kbps } => bits = kbps.to_f64()*1000.0,
+                .Vbr { max_kbps, .. } | .Qvbr { max_kbps, .. } => bits = max_kbps.to_f64()*1000.0,
+                _ => {},
+            }
+        }
+        total += bits/8.0 + f.audio.len().to_f64()*32000.0
+    }
+    total
+}
+
+priv fn preflight(mut ctl: isocast.control.Controller, setup: isocast.proto.Setup, dir: str, manifest: isocast.proto.Manifest, seconds: f64)
+    -> f64 needs { std.sys.Fs, mediaio.Storage, Host } fails { Fault } {
     if dir.is_empty() { fail fault("recording.folder is required") }
     std.sys.Fs.make_dir_all(dir) ?? fail fault("recording.folder: cannot create directory")
     let vol = mediaio.Storage.probe_volume(dir) ?? fail fault("recording.folder: cannot probe volume")
+    if vol.is_read_only { fail fault("recording.folder: read-only volume") }
     let r = isocast.proto.get(setup.raw, "recording")
     let floor = isocast.proto.get(r, "keep_free_gb").as_f64() ?? 1.0
-    if vol.is_read_only || vol.avail_bytes.to_f64() < floor*1e9 + 16777216.0 {
-        fail fault("recording.folder: insufficient free space or read-only volume")
+    if floor < 0.0 { fail fault("recording.keep_free_gb: expected a nonnegative number") }
+    let rate = recording_rate(setup, manifest)
+    // Reserve finalization headroom proportional to the user's configured floor
+    // so small test volumes with a tiny floor still admit starts while large
+    // timed takes fail before exhausting the reserve.
+    let headroom = std.num.max(524288.0, std.num.min(floor*1e9*0.1, rate*5.0))
+    let reserve = floor*1e9 + headroom
+    if vol.avail_bytes.to_f64() < reserve + std.num.max(16777216.0, seconds*rate) {
+        fail fault("recording.keep_free_gb: insufficient space to finish the requested recording and retain the reserve")
     }
     recover_folder(mut ctl, dir, true)
+    reserve
 }

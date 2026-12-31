@@ -210,19 +210,32 @@ priv fn pull(mut feeds: Vec<capture.Source>, mut current: Option<frame.SurfaceDe
     }
 }
 
-// Submit a completed surface to the encoder once, before consuming control changes
-// for the next slot. The GPU can run while audio is mixed and the worker
-// waits for that slot. Boundary frames still complete synchronously.
-priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>)
+// Drain completed GPU surfaces without stalling on the latest render unless
+// pipelining depth reaches 3 or a hard boundary requires synchronization.
+priv fn finish_one(mut gpu: compositor.Engine, mut enc: Encoder, drain_all: bool)
+    needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs } fails { Fault } {
+    while enc.pending.front() is .Some(head) {
+        let fence_id = head.fence
+        if !drain_all && enc.pending.len() < 3 {
+            let ready = compositor.Compositor.poll_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+            if !ready { break }
+        } else {
+            let fence = Host.mark()
+            compositor.Compositor.wait_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+            Host.span(10, fence)
+        }
+        let .Some(p) = enc.pending.pop_front() else { break }
+        enc.destinations = p.destinations
+        let submission = Host.mark()
+        submit(mut enc, p.token, p.pts, p.duration, p.epoch, p.force)?
+        Host.span(4, submission)
+    }
+}
+
+priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>, drain_all: bool)
     needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs } fails { Fault } {
     for enc in mut encs {
-        let .Some(p) = enc.pending.take() else { continue }
-        let fence = Host.mark()
-        compositor.Compositor.wait_fence(mut gpu, p.fence) ?? fail fault("${Host.label(.Gpu)} fence")
-        Host.span(10, fence)
-        let submission = Host.mark()
-        submit(mut enc, p.token, p.duration, p.epoch, p.force)?
-        Host.span(4, submission)
+        finish_one(mut gpu, mut enc, drain_all)?
     }
 }
 
@@ -250,11 +263,14 @@ priv fn render(mut gpu: compositor.Engine, caps: compositor.BackendCaps, scene: 
                 Surfaces.alias_external(alias, source_token) ?? fail fault("capture passthrough")
                 token = alias
             }
+            let pts = enc.next_pts
+            enc.last_pts = pts
+            enc.next_pts += duration
             if result.fence != 0 && !force {
-                enc.pending = .Some(Picture { token, duration, epoch: scene.epoch, fence: result.fence, force: forced == enc.session })
+                enc.pending.push_back(Picture { token, pts, duration, epoch: scene.epoch, fence: result.fence, force: forced == enc.session, destinations: enc.destinations })
             } else {
                 let submission = Host.mark()
-                submit(mut enc, token, duration, scene.epoch, force || forced == enc.session)?
+                submit(mut enc, token, pts, duration, scene.epoch, force || forced == enc.session)?
                 Host.span(4, submission)
             }
         }

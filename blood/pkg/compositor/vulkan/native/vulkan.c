@@ -75,12 +75,25 @@ CORE(DECLARE)
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static bool available;
 
+/* Probes and sessions share one loader instance. Recreating it for every
+ * probe and open eventually breaks external-memory imports on some drivers.
+ * Logical devices, queues, buffers and synchronization remain per engine. */
+static VkInstance instance;
+
+static void close_instance(void) {
+    vkDestroyInstance(instance, NULL);
+}
+
 static void load(void) {
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
 #define RESOLVE(name) if (!(vk##name = dlsym(lib, "vk" #name))) return;
     CORE(RESOLVE)
 #undef RESOLVE
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+    VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    if (vkCreateInstance(&ci, NULL, &instance)) return;
+    if (atexit(close_instance)) { close_instance(); return; }
     available = true;
 }
 
@@ -119,7 +132,6 @@ typedef struct {
 } Frame;
 
 typedef struct {
-    VkInstance instance;
     VkPhysicalDevice physical;
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties memory;
@@ -200,14 +212,11 @@ static bool suitable(VkPhysicalDevice gpu, uint32_t *family, uint32_t *bits) {
 static int discover(Engine *e) {
     pthread_once(&once, load);
     if (!available) return DISABLED;
-    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
-    VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-    if (vkCreateInstance(&ci, NULL, &e->instance)) return DISABLED;
     uint32_t n = 0;
-    if (vkEnumeratePhysicalDevices(e->instance, &n, NULL) || !n) return DISABLED;
+    if (vkEnumeratePhysicalDevices(instance, &n, NULL) || !n) return DISABLED;
     VkPhysicalDevice *devices = calloc(n, sizeof(*devices));
     if (!devices) return FAULT;
-    if (vkEnumeratePhysicalDevices(e->instance, &n, devices)) { free(devices); return DISABLED; }
+    if (vkEnumeratePhysicalDevices(instance, &n, devices)) { free(devices); return DISABLED; }
     unsigned best = 0;
     for (uint32_t i = 0; i < n; ++i) {
         VkPhysicalDeviceProperties p;
@@ -237,7 +246,6 @@ int32_t blood_vk_probe(uint32_t *limit) {
     if (!e) return FAULT;
     int rc = discover(e);
     *limit = e->limit;
-    if (e->instance) vkDestroyInstance(e->instance, NULL);
     free(e);
     return rc;
 }
@@ -1085,7 +1093,6 @@ static void destroy(Engine *e) {
         }
         vkDestroyDevice(e->device, NULL);
     }
-    if (e->instance) vkDestroyInstance(e->instance, NULL);
     free(e);
 }
 
