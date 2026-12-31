@@ -2,6 +2,8 @@
 // io(). No Blood pointer escapes a call. Static slots outlive HAL stop/destroy;
 // a failed destroy quarantines the slot rather than recycling callback state.
 #include <CoreAudio/CoreAudio.h>
+#include <CoreAudio/AudioHardwareTapping.h>
+#include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -16,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { Q = 128, DEPTH = 16, SLOTS = 64, TICKS = 141120000 };
+enum { Q = 128, DEPTH = 64, SLOTS = 64, TICKS = 141120000 };
 typedef struct { int64_t pts; float pcm[2*Q]; } Block;
 typedef struct {
     _Alignas(128) _Atomic uint64_t head;
@@ -108,7 +110,7 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
 }
 
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp;
+    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing;
     char uid[512], name[512];
 } Device;
 
@@ -169,14 +171,56 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
     return text(id, kAudioDevicePropertyDeviceUID, d->uid) && text(id, kAudioObjectPropertyName, d->name);
 }
 
+extern AudioObjectID blood_ca_tap_device(const AudioObjectID *, size_t, bool, AudioObjectID *);
+
+static bool process(AudioObjectID id, pid_t *pid, char *bundle) {
+    return get(id, kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, pid, sizeof(*pid)) &&
+           *pid > 0 && text(id, kAudioProcessPropertyBundleID, bundle) && bundle[0];
+}
+
+static AudioObjectID open_tap(const uint8_t *uid, size_t len, bool system, AudioObjectID *tap) {
+    size_t count, n = 0;
+    AudioObjectID *ids_ = ids(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList,
+                              kAudioObjectPropertyScopeGlobal, &count);
+    for (size_t i = 0; i < count; ++i) {
+        char bundle[512];
+        pid_t pid;
+        if (system) {
+            if (!get(ids_[i], kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, &pid, sizeof(pid)) ||
+                pid != getpid()) continue;
+        } else if (!process(ids_[i], &pid, bundle) || pid == getpid() ||
+                   strlen(bundle) != len-4 || memcmp(bundle, uid+4, len-4)) continue;
+        ids_[n++] = ids_[i];
+    }
+    AudioObjectID device = blood_ca_tap_device(ids_, n, system, tap);
+    free(ids_);
+    return device;
+}
+
+extern void blood_ca_destroy_tap(AudioObjectID device, AudioObjectID tap);
+
 uint64_t blood_ca_list(Device *dst, size_t capacity) {
     size_t n, used = 0;
     AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, &n);
     for (size_t j = 0; j < n; j++) for (int input = 0; input <= 1; input++) {
         Device d;
-        if (!describe(v[j], input, &d, false)) continue;
+        if (!describe(v[j], input, &d, false) || !strncmp(d.uid, "isocast.tap.", 12)) continue;
         if (used < capacity) dst[used] = d;
         used++;
+    }
+    free(v);
+    v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, &n);
+    for (size_t i = 0; i < n; ++i) {
+        Device d = {.input = 1, .channels = 2, .rate = 48000};
+        pid_t pid;
+        if (!process(v[i], &pid, d.name) || pid == getpid() || strlen(d.name) >= sizeof(d.uid)-4) continue;
+        d.pid = (uint32_t)pid;
+        get(v[i], kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal,
+            &d.playing, sizeof(d.playing));
+        memcpy(d.uid, "app:", 4);
+        memcpy(d.uid+4, d.name, strlen(d.name));
+        if (used < capacity) dst[used] = d;
+        ++used;
     }
     free(v);
     return used;
@@ -184,7 +228,7 @@ uint64_t blood_ca_list(Device *dst, size_t capacity) {
 
 typedef struct {
     Endpoint endpoint;
-    AudioObjectID id;
+    AudioObjectID id, tap;
     AudioDeviceIOProcID proc;
     uint32_t generation;
     _Atomic uint64_t tag;
@@ -215,13 +259,20 @@ uint64_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, bool ster
             (len ? (strlen(d.uid) == len && !memcmp(uid, d.uid, len)) : d.preferred)) { id = v[i]; break; }
     }
     free(v);
-    if (!id || first >= d.channels || (stereo && d.channels-first < 2)) return 0;
+    AudioObjectID tap = 0;
+    bool system = len == 7 && !memcmp(uid, "system:", 7);
+    if (input && (system || (len > 4 && !memcmp(uid, "app:", 4)))) {
+        id = open_tap(uid, len, system, &tap);
+        if (!id || !describe(id, true, &d, true)) { blood_ca_destroy_tap(id, tap); return 0; }
+    }
+    if (!id || first >= d.channels || (stereo && d.channels-first < 2)) { blood_ca_destroy_tap(id, tap); return 0; }
     uint64_t h = 0;
     os_unfair_lock_lock(&control);
     for (uint32_t i = 0; i < SLOTS; i++) {
         Slot *s = &slots[i];
         if (s->proc || s->generation == INT32_MAX) continue;
         s->id = id;
+        s->tap = tap;
         Endpoint *e = &s->endpoint;
         memset(e, 0, sizeof(*e));
         e->input = input; e->stereo = stereo; e->first = first; e->rate = d.rate; e->hfp = d.hfp;
@@ -236,6 +287,7 @@ uint64_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, bool ster
         break;
     }
     os_unfair_lock_unlock(&control);
+    if (!h) blood_ca_destroy_tap(id, tap);
     return h;
 }
 
@@ -248,7 +300,11 @@ void blood_ca_close(uint64_t h) {
         uint64_t expect = h;
         if (atomic_compare_exchange_strong(&s->tag, &expect, 0)) {
             AudioDeviceStop(s->id, s->proc);
-            if (!AudioDeviceDestroyIOProcID(s->id, s->proc)) s->proc = NULL;
+            if (!AudioDeviceDestroyIOProcID(s->id, s->proc)) {
+                s->proc = NULL;
+                blood_ca_destroy_tap(s->id, s->tap);
+                s->tap = 0;
+            }
             break;
         }
         if (expect != (h|BUSY)) break;

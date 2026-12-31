@@ -394,9 +394,12 @@ static SCContentFilter *filterFor(SCShareableContent *list, NSString *uid, BOOL 
         [excluded addObject:@(own)];
         if (owner > 0) [excluded addObject:@(owner)];
     }
-    for (SCRunningApplication *app in list.applications)
-        if (app.bundleIdentifier.length && [bundles containsObject:app.bundleIdentifier])
-            [excluded addObject:@(app.processID)];
+    for (SCRunningApplication *app in list.applications) {
+        for (NSString *bundle in bundles) {
+            if (app.bundleIdentifier.length && [bundle caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame)
+                [excluded addObject:@(app.processID)];
+        }
+    }
     NSMutableArray *hidden = [NSMutableArray array];
     for (SCRunningApplication *app in list.applications) {
         pid_t pid = app.processID;
@@ -417,8 +420,19 @@ static SCContentFilter *filterFor(SCShareableContent *list, NSString *uid, BOOL 
         }
     } else {
         for (SCDisplay *d in list.displays)
-            if ([uid isEqualToString:@(d.displayID).stringValue])
+            if ([uid isEqualToString:@(d.displayID).stringValue]) {
+                if (bundles.count) {
+                    // A PID denylist becomes unsafe when an excluded app
+                    // relaunches. Only admit processes in this snapshot.
+                    NSMutableArray *visible = [NSMutableArray array];
+                    for (SCRunningApplication *app in list.applications)
+                        if (app.bundleIdentifier.length && ![excluded containsObject:@(app.processID)])
+                            [visible addObject:app];
+                    if (!visible.count) return nil;
+                    return [[SCContentFilter alloc] initWithDisplay:d includingApplications:visible exceptingWindows:@[]];
+                }
                 return [[SCContentFilter alloc] initWithDisplay:d excludingApplications:hidden exceptingWindows:@[]];
+            }
     }
     return nil;
 }

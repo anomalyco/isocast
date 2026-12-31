@@ -5,13 +5,14 @@ priv struct Clip { chat: bool = false, id: str, restart: bool, active: bool = fa
 priv fn open_clips(setup: isocast.proto.Setup) -> Vec<Clip> needs { Host } fails { Fault } {
     let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
     let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let iso = isocast.control.iso_inputs(setup)
     let clips: Vec<Clip> = []
     for s in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         if isocast.proto.text(s, "kind", "") != "media" { continue }
         let id = isocast.proto.text(s, "id", "")
         let files = isocast.proto.strings(isocast.proto.get(s, "files"))
         let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
-        let sound = audio.contains(id)
+        let sound = audio.contains(id) || iso.contains(id) || isocast.proto.text(isocast.proto.get(s, "audio"), "monitor", "off") != "off"
         if files.len() != 1 || clips.len() >= 8 {
             fail fault("sources.$id: expected one clip, up to eight sources with local media")
         }
@@ -64,7 +65,7 @@ priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
 }
 
 priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
-    rect: compositor.Rect, index: u64, opacity: f32, radius: f32, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) {
+    rect: compositor.Rect, index: u64, opacity: f32, radius: f32, live: Vec<LivePicture>, clips: Vec<Clip>) {
     let id = scene.layers.len()+1
     let z = id.to_i32()
     let layer = match src.kind {
@@ -77,8 +78,8 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
             compositor.Layer.surface(id, surface, rect, z)
         },
         "display" | "window" | "camera" => {
-            let .Some(surface) = camera else { return }
-            compositor.Layer.surface(id, surface, rect, z)
+            let .Some(i) = (live.find_index { row => row.id == src.id && row.surface.epoch == scene.epoch }) else { return }
+            compositor.Layer.surface(id, live[i].surface, rect, z)
         },
         _ => return,
     }
@@ -94,11 +95,17 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
 
 priv struct View { watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
 
-priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>) -> compositor.Scene {
+priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
+    if d.covered { return layout_scene(setup, d, index, view, [], clips) }
+    layout_scene(setup, d, index, view, live, clips)
+}
+
+priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
     let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
     let iso = view.source
     let scene = compositor.Scene.new(view.width, view.height, d.epoch)
     if d.covered {
+        // A nested layer, mask or secondary layout must not bypass Cover.
         let safe = isocast.proto.text(setup.cover, "scene", "")
         if safe.is_empty() || !iso.is_empty() { return scene }
         selected = setup.scenes.find_index { row => row.id == safe } ?? return scene
@@ -107,7 +114,7 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
         for src in setup.sources {
             if src.id == iso {
                 let rect = compositor.Rect.full(src.width, src.height)
-                add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, camera, clips)
+                add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
             }
         }
     } else if selected < setup.scenes.len() {
@@ -124,7 +131,7 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
                         (isocast.proto.get(r, "width").as_f64() ?? view.width.to_f64()).to_f32(),
                         (isocast.proto.get(r, "height").as_f64() ?? view.height.to_f64()).to_f32())
                     for src in setup.sources {
-                        if src.id == name { add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, camera, clips) }
+                        if src.id == name { add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips) }
                     }
                 }
                 return scene
@@ -138,7 +145,7 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
             if !item.scene.is_empty() {
                 let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
                     (scale*item.w).to_f32(), (scale*item.h).to_f32())
-                nested(mut scene, setup, item.scene, rect, index, item.opacity.to_f32(), camera, clips)
+                nested(mut scene, setup, item.scene, rect, index, item.opacity.to_f32(), live, clips)
                 continue
             }
             if !item.background.is_empty() {
@@ -156,58 +163,11 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, c
                 if src.id != item.source { continue }
                 let rect = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
                     (scale*item.w).to_f32(), (scale*item.h).to_f32())
-                add_layer(mut scene, setup, src, rect, index, item.opacity.to_f32(), item.corner_radius.to_f32(), camera, clips)
+                add_layer(mut scene, setup, src, rect, index, item.opacity.to_f32(), item.corner_radius.to_f32(), live, clips)
             }
         }
     }
     scene
-}
-
-priv fn open_capture(setup: isocast.proto.Setup, scripted: bool, rate: mediatime.Rate) -> Vec<capture.Source>
-    needs { capture.Capture, Codecs } fails { Fault } {
-    let inputs = Vec.new_linear<capture.Source>()
-    errdefer { Vec.drain_with(move inputs) { move src => capture.Capture.close(move src) } }
-    for src in setup.sources {
-        if src.kind != "display" && src.kind != "window" && src.kind != "camera" { continue }
-        if !screen_used(setup, src) { continue }
-        if scripted { if src.kind == "display" { continue }; fail fault("scripted input requires a display") }
-        if !isocast.proto.items(src.hidden_apps).is_empty() { fail fault("sources.${src.id}: screen exclusion unavailable; capture disabled") }
-        if inputs.len() > 0 { fail fault("only one live video input is supported") }
-        let kind = match src.kind {
-            "camera" => {
-                if !Codecs.camera_allowed() { fail fault("camera permission required") }
-                capture.Kind.Camera
-            },
-            _ => {
-                if !Codecs.screen_allowed() { fail fault("screen recording permission required") }
-                if src.kind == "display" { capture.Kind.Display } else { capture.Kind.Window }
-            },
-        }
-        let cfg = capture.Config { device_id: src.device.clone(), kind, width: src.width, height: src.height,
-            rate, format: .Nv12, color: frame.ColorInfo.bt709(), epoch: 1 }
-        let input = capture.Capture.open(cfg) ?? fail fault("cannot open capture device")
-        inputs.push_linear(move input)
-    }
-    move inputs
-}
-
-priv fn pull(mut feeds: Vec<capture.Source>, mut current: Option<frame.SurfaceDesc>, epoch: u64)
-    needs { capture.Capture } fails { Fault } {
-    for source in mut feeds {
-        if current is .Some(last) && last.epoch != epoch {
-            capture.Capture.release(mut source, last.token) ?? fail fault("release capture")
-            current = .None
-        }
-        capture.Capture.set_epoch(mut source, epoch) ?? fail fault("capture epoch")
-        for _ in 0..3 {
-            let next = capture.Capture.poll(mut source) ?? fail fault("capture poll")
-            let .Some(item) = next else { break }
-            if item is .Video(surface) {
-                if current is .Some(old) { capture.Capture.release(mut source, old.token) ?? fail fault("return capture") }
-                current = .Some(surface.clone())
-            } else if item is .Disconnected(_) { fail fault("capture disconnected") }
-        }
-    }
 }
 
 // Drain completed GPU surfaces without stalling on the latest render unless
@@ -286,7 +246,7 @@ priv struct Dissolve {
 }
 
 priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
-    camera: Option<frame.SurfaceDesc>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
+    live: Vec<LivePicture>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
     let view = View { width: setup.canvas.width, height: setup.canvas.height }
     let amount = if d.duration_ticks > 0 {
         std.num.clamp((due-d.changed).to_f64()/d.duration_ticks.to_f64(), 0.0, 1.0)
@@ -297,7 +257,7 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
         mix.steps[0] = BlendStep { scene: d.scene }
         mix.start = d.changed
         mix.epoch = d.epoch
-        return compose(setup, d, index, view, camera, clips)
+        return compose(setup, d, index, view, live, clips)
     }
     if mix.start != d.changed {
         // Bound rapid switch bursts. Discard the least visible intermediate
@@ -314,13 +274,13 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
     mix.steps[mix.count-1] = BlendStep { scene: d.scene, amount: amount.to_f32(), slide: d.slide }
     let current = d.clone()
     current.scene = mix.steps[0].scene
-    let scene = if !pinned.is_empty() { compose(setup, current, index, view, camera, pinned) }
-        else { compose(setup, current, index, view, camera, clips) }
+    let scene = if !pinned.is_empty() { compose(setup, current, index, view, live, pinned) }
+        else { compose(setup, current, index, view, live, clips) }
     for i in 1..mix.count {
         let step = mix.steps[i]
         if step.amount <= 0.0 { continue }
         current.scene = step.scene
-        let next = compose(setup, current, index, view, camera, clips)
+        let next = compose(setup, current, index, view, live, clips)
         if d.wipe {
             let boundary = step.amount*view.width.to_f32()
             let layers: Vec<compositor.Layer> = []

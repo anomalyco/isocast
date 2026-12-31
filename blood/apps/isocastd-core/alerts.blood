@@ -4,15 +4,19 @@ namespace isocastd_core
 // source kind or from the number of packets written by the AAC encoder.
 priv fn program_watch(mut s: Server, measured: bool, audible: bool) needs { Host } {
     let audio = isocast.proto.get(s.ctl.setup.raw, "audio")
-    let limit = isocast.proto.number(isocast.proto.get(audio, "alerts"), "silent_program_seconds", 0)
-    let active = limit > 0 && s.ctl.rec_state is .Recording && !s.ctl.cover.on && s.demand.record && !s.demand.paused
+    let limit = isocast.proto.number(isocast.proto.get(audio, "alerts"), "silent_program_seconds", 30)
+    let active = limit > 0 && watching_audio(s)
     let now = Host.wall()
     if !active || audible { s.quiet_from = 0 }
     else if measured && s.quiet_from == 0 { s.quiet_from = now }
     let alarm = s.quiet_from != 0 && now.saturating_sub(s.quiet_from)/1000 >= limit
     if alarm == s.silent { return }
     s.silent = alarm
-    let event = isocast.proto.object([("kind", isocast.proto.string("silent_program")), ("source", isocast.proto.string("program")),
+    alert(mut s, "silent_program", "program", alarm, now)
+}
+
+priv fn alert(mut s: Server, kind: str, source: str, alarm: bool, now: u64) {
+    let event = isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
         ("state", isocast.proto.string(if alarm { "raised" } else { "cleared" })), ("at", isocast.proto.string(isocast.proto.timestamp(now)))])
     if alarm && s.ctl.show.take() is .Some(show) {
         show.alerts.push(isocast.proto.object([("kind", isocast.proto.string("audio_alert")), ("data", event.clone())]))
@@ -23,8 +27,90 @@ priv fn program_watch(mut s: Server, measured: bool, audible: bool) needs { Host
     for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
 }
 
+priv fn watching_audio(s: Server) -> bool {
+    !s.ctl.cover.on && ((s.ctl.rec_state is .Recording && s.demand.record && !s.demand.paused) ||
+        s.demand.live || s.demand.portrait_live)
+}
+
+priv struct MicWatch {
+    id: str, kind: str = "", since: u64 = 0, last: u64 = 0,
+    low: f32 = 1.0, high: f32 = 0.0, hits: u32 = 0, muted: bool = false,
+}
+
+priv fn mic_alarm(mut w: MicWatch, m: Level, muted: bool, now: u64, timeout: u64) -> str {
+    if w.muted != muted { w = MicWatch { id: w.id.clone(), muted } }
+    if !muted {
+        if m.peak > 0.000001 || timeout == 0 { w.since = 0; return "" }
+        if w.since == 0 { w.since = now }
+        return if now.saturating_sub(w.since)/1000 >= timeout { "dead_mic" } else { "" }
+    }
+    // Require several voiced intervals with a varying envelope. A single
+    // key click or steady background level must not raise the alert.
+    if now.saturating_sub(w.last) > 900 {
+        w.hits = 0
+        w.low = 1.0
+        w.high = 0.0
+        w.since = now
+    }
+    if m.rms >= 0.005 {
+        w.last = now
+        w.hits = w.hits.saturating_add(1)
+        w.low = std.num.min(w.low, m.rms)
+        w.high = std.num.max(w.high, m.rms)
+    }
+    if w.hits >= 3 && w.high > 1.6*w.low && now.saturating_sub(w.since) >= 350 { return "talking_while_muted" }
+    ""
+}
+
+priv fn mic_watch(mut s: Server, measured: bool) needs { Host } {
+    if s.microphones.is_empty() && !measured { return }
+    let now = Host.wall()
+    let settings = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "audio"), "alerts")
+    let timeout = isocast.proto.number(settings, "dead_mic_seconds", 10)
+    let muted_watch = isocast.proto.flag(settings, "talking_while_muted", true)
+    let next: Vec<MicWatch> = []
+    let j = 0u64
+    if watching_audio(s) {
+        for src in s.ctl.setup.sources {
+            if !sound_kind(src.kind) { continue }
+            if j >= s.levels.len() { break }
+            let ctl = s.demand.sounds[j]
+            let m = s.levels[j]
+            j += 1
+            if !mic_kind(src.kind) || !ctl.active || (src.muted && !muted_watch) || (measured && !m.present) { continue }
+            let i = s.microphones.find_index { w => w.id == src.id && w.muted == src.muted }
+            let w = if i is .Some(k) { s.microphones[k].clone() } else { MicWatch { id: src.id.clone(), muted: src.muted, since: now } }
+            if measured { w.kind = mic_alarm(mut w, m, src.muted, now, timeout) }
+            next.push(w)
+        }
+    }
+    let prior = std.mem.replace(mut s.microphones, next.clone())
+    for w in prior {
+        if !w.kind.is_empty() && !(next.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, false, now) }
+    }
+    for w in next {
+        if !w.kind.is_empty() && !(prior.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, true, now) }
+    }
+}
+
 priv fn audio_status(s: Server, value: std.json.Value) -> std.json.Value {
-    if !s.silent { return value.clone() }
-    let item = isocast.proto.object([("kind", isocast.proto.string("silent_program")), ("source", isocast.proto.string("program"))])
-    isocast.proto.merge_patch(value, isocast.proto.object([("audio_alerts", isocast.proto.array([item]))]))
+    let rows: Vec<std.json.Value> = []
+    if s.silent { rows.push(isocast.proto.object([("kind", isocast.proto.string("silent_program")), ("source", isocast.proto.string("program"))])) }
+    for w in s.microphones {
+        if !w.kind.is_empty() { rows.push(isocast.proto.object([("kind", isocast.proto.string(w.kind)), ("source", isocast.proto.string(w.id))])) }
+    }
+    if rows.is_empty() { return value.clone() }
+    assigned(value, "audio_alerts", isocast.proto.array(rows))
+}
+
+test "microphone alarms distinguish actual silence, steady noise, and a varying muted input" {
+    let w = MicWatch { id: "voice" }
+    let silent = Level { present: true }
+    assert mic_alarm(mut w, silent, false, 1, 1).is_empty()
+    assert mic_alarm(mut w, silent, false, 1001, 1) == "dead_mic"
+    let signal = Level { present: true, rms: 0.01, peak: 0.03 }
+    assert mic_alarm(mut w, signal, false, 1100, 1).is_empty()
+    for i in 0u64..5 { assert mic_alarm(mut w, signal, true, 1200+i*200, 1).is_empty() }
+    assert mic_alarm(mut w, Level { rms: 0.1, ..signal }, true, 2200, 1) == "talking_while_muted"
+    assert mic_alarm(mut w, silent, true, 3300, 1).is_empty()
 }

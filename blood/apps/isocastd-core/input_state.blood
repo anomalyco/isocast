@@ -1,0 +1,82 @@
+namespace isocastd_core
+
+priv fn input_notice(b: Bridge, id: str, state: u32) needs { reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, id)
+    notice(b, .Input { bytes, len, state })
+}
+
+priv fn input_problem(state: u32) -> str {
+    match state {
+        2 => "Permission required. Check permissions before retrying.",
+        3 => "Device unavailable or disconnected. Retrying.",
+        4 => "The requested exclusion is unavailable. Capture is blocked.",
+        5 => "Unsupported channel layout, sample rate or selector.",
+        7 => "Capture limit reached (16 simultaneous video sources).",
+        9 => "Channel layout changed. Program recovered; the fixed ISO track stays silent until the next recording.",
+        8 => "Monitor output unavailable or would feed back into capture.",
+        _ => "",
+    }
+}
+
+priv fn track_loss(mut f: isocast.proto.ManifestFile, id: str, state: u32, at: f64) {
+    let .Some(index) = (f.audio.find_index { tr => tr.source == id }) else { return }
+    let iso = f.kind == "iso"
+    let resumed = state == 1 || (state == 9 && !iso)
+    for loss in mut f.audio_stops {
+        if loss.source != id || loss.resumed_seconds.is_some() { continue }
+        if resumed { loss.resumed_seconds = .Some(std.num.max(loss.time_seconds, at)) }
+        else if state == 9 { loss.reason = input_problem(state) }
+        return
+    }
+    if !resumed && f.audio_stops.len() < 1024 {
+        f.audio_stops.push(isocast.proto.AudioStop { source: id.clone(), track: if iso { index.to_u32() } else { 0 },
+            time_seconds: at, reason: input_problem(state) })
+    }
+}
+
+// Input notices and the writer's end-of-take notice travel independently.
+// During a split, move events after the cut and carry open losses at zero.
+priv fn split_losses(mut file: isocast.proto.ManifestFile, mut next: isocast.proto.ManifestFile, cut: f64) {
+    let kept: Vec<isocast.proto.AudioStop> = []
+    for loss in file.audio_stops {
+        let ended = loss.resumed_seconds is .Some(at) && at <= cut
+        if loss.time_seconds < cut {
+            let old = loss.clone()
+            if !ended { old.resumed_seconds = .None }
+            kept.push(old)
+        }
+        if ended { continue }
+        let .Some(track) = (next.audio.find_index { tr => tr.source == loss.source }) else { continue }
+        let row = loss.clone()
+        row.track = if next.kind == "iso" { track.to_u32() } else { 0 }
+        row.time_seconds = std.num.max(0.0, row.time_seconds-cut)
+        if row.resumed_seconds is .Some(at) { row.resumed_seconds = .Some(at-cut) }
+        next.audio_stops.push(row)
+    }
+    file.audio_stops = kept
+}
+
+priv fn input_state(mut s: Server, id: str, state: u32) needs { Host } {
+    s.inputs = [r.clone() for r in s.inputs if r.0 != id]
+    if state == 0 { return }
+    s.inputs.push((id.clone(), state))
+    let reason = input_problem(state)
+    if state == 6 { return }
+    let message = "$id: $reason"
+    // Once Stop detaches disk routes, the preview can still announce a
+    // healthy device. It cannot resume an ISO that the writer is draining.
+    if s.demand.record && s.ctl.session.take() is .Some(session) {
+        if (s.ctl.setup.sources.any { src => src.id == id && live_sound(src.kind) }) {
+            let at = isocast.control.media_tick(session, ticks()).to_f64()/mediatime.TICKS_PER_SEC.to_f64()
+            for f in mut session.manifest.files { track_loss(mut f, id, state, at) }
+            s.dirty = true
+        }
+        if !reason.is_empty() && !session.manifest.warnings.contains(message) { session.manifest.warnings.push(message.clone()); s.dirty = true }
+        s.ctl.session = .Some(session)
+    }
+    if reason.is_empty() { return }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(message))]))
+    for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+}

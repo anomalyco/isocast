@@ -3,6 +3,7 @@ namespace audiograph
 pub struct Device {
     pub uid: str, pub name: str, pub input: bool, pub channels: u32, pub sample_rate: u32,
     pub is_default: bool, pub transport: u32, pub is_bluetooth_hfp: bool,
+    pub pid: u32 = 0, pub playing: bool = false,
 }
 
 /// Empty UID follows the direction's default at open time.
@@ -24,7 +25,7 @@ pub fn Stream.Issuer.next() -> Stream.Issuer {
 pub fn Stream.Issuer.id(i: Stream.Issuer) -> u64 { i.id }
 
 pub linear struct Stream {
-    priv issuer: u64, priv handle: u64, priv input: bool, priv position: u64,
+    priv issuer: u64, priv handle: u64, priv input: bool, priv position: u64, priv sim_rate: u32 = SAMPLE_RATE,
 }
 
 pub fn Stream.mint(issuer: Stream.Issuer, handle: u64, input: bool) -> Stream {
@@ -67,7 +68,12 @@ pub layer AudioIo.Disabled: AudioIo {
 }
 
 @derive(Copy)
-pub struct Tone { pub hz: f64, pub amplitude: f32, pub beep_frames: u32 }
+pub struct Tone {
+    pub hz: f64, pub amplitude: f32, pub beep_frames: u32,
+    // Optional paired clock: a mono 44.1 kHz source and a 48 kHz
+    // stereo source with opposite polarity. Zero means no disconnect.
+    pub paired: bool = false, pub disconnect: u64 = 0,
+}
 
 /// A 10 ms burst on every integer second. Set beep_frames to 48000 for a steady tone.
 pub fn Tone.beep() -> Tone { Tone { hz: 1000.0, amplitude: 0.5, beep_frames: 480 } }
@@ -78,30 +84,41 @@ priv fn simulated(input: bool) -> Device {
 }
 
 priv fn open_sim(issuer: Stream.Issuer, input: bool, config: Open, tone: Tone) -> Stream fails { Error } {
-    if (config.uid != "" && config.uid != "tone") || config.first_channel >= 2 ||
+    let mono = tone.paired && input && config.uid == "mono"
+    if (mono && (config.stereo || config.first_channel != 0)) ||
+       (!mono && config.uid != "" && config.uid != "tone") || config.first_channel >= 2 ||
        (config.first_channel > 0 && config.stereo) || !(tone.hz >= 0.0 && tone.hz <= 24000.0) ||
        !valid(tone.amplitude, 0.0, 64.0) || tone.beep_frames > SAMPLE_RATE { fail .InvalidConfig }
-    Stream.mint(issuer, std.sync.next_unique_id(), input)
+    let s = Stream.mint(issuer, std.sync.next_unique_id(), input)
+    if mono { s.sim_rate = 44100 }
+    move s
 }
 
 pub layer AudioIo.Sim(tone: Tone): AudioIo {
     let issuer: Stream.Issuer = Stream.Issuer.next()
 
-    fn list_devices() -> Vec<Device> { [simulated(true), simulated(false)] }
+    fn list_devices() -> Vec<Device> {
+        let devices = [simulated(true), simulated(false)]
+        if tone.paired { devices.push(Device { uid: "mono", name: "Mono", channels: 1,
+            sample_rate: 44100, is_default: false, ..simulated(true) }) }
+        devices
+    }
     fn open_input(config: Open) -> Stream fails { Error } { open_sim(issuer, true, config, tone)? }
     fn open_output(config: Open) -> Stream fails { Error } { open_sim(issuer, false, config, tone)? }
     fn read_block(mut s: Stream) -> TimedBlock fails { Error } {
         if s.parts(issuer).is_none() || !s.input { fail .Stale }
         if s.position > std.i64.MAX.to_u64()/2940 { fail .Capacity }
-        let pts = (s.position*2940).to_i64()
+        if tone.disconnect != 0 && s.position >= tone.disconnect { fail .Device }
+        let pts = mediatime.rescale(s.position.to_i64(), mediatime.TICKS_PER_SEC, s.sim_rate.to_u64(), .HalfUp, 0) ?? fail .Capacity
         let audio = Block.silence()
         for j in 0u64..128 {
-            let sample = (s.position+j)%48000
+            let sample = (s.position+j)%s.sim_rate.to_u64()
             if sample < tone.beep_frames.to_u64() {
                 let phase = if tone.beep_frames == SAMPLE_RATE { s.position+j } else { sample }
-                let x = tone.amplitude*std.f64.sin(2.0*std.f64.PI*tone.hz*phase.to_f64()/48000.0).to_f32()
+                let hz = if tone.paired && s.sim_rate == 44100 { tone.hz*0.5 } else { tone.hz }
+                let x = tone.amplitude*std.f64.sin(2.0*std.f64.PI*hz*phase.to_f64()/s.sim_rate.to_f64()).to_f32()
                 audio.samples[j] = x
-                audio.samples[j+128] = x
+                audio.samples[j+128] = if tone.paired && s.sim_rate == 48000 { -x } else { x }
             }
         }
         s.position += QUANTUM
@@ -114,7 +131,7 @@ pub layer AudioIo.Sim(tone: Tone): AudioIo {
     }
     fn stats(s: Stream) -> Stats fails { Error } {
         if s.parts(issuer).is_none() { fail .Stale }
-        Stats { xruns: 0, frames: s.position, sample_rate: SAMPLE_RATE, is_bluetooth_hfp: false }
+        Stats { xruns: 0, frames: s.position, sample_rate: s.sim_rate, is_bluetooth_hfp: false }
     }
     fn close(move s: Stream) { s.abandon() }
 }

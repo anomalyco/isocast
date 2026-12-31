@@ -4,6 +4,7 @@ priv struct Client {
     remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
     pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, deferred: Vec<u8> = [], drop: bool = false, pending: bool = false }
 priv struct Server {
+    inputs: Vec<(str, u32)> = [], exclusions: Vec<(str, str)> = [],
     dirty: bool = false, progress_at: u64 = 0,
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0,
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
@@ -15,7 +16,7 @@ priv struct Server {
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
-    silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], project_root: str = "", project_path: str = "",
+    microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
     reopen: bool = false, showing: Vec<(u64, u64, u64, str)> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
@@ -73,6 +74,17 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 atomic(s.cfg.setup, json)?
                 let _ = Host.os_rpc("sync_vst3", json)
                 s.demand.version += 1
+                s.levels = [Level {}; 32]
+                let filters = excluded_apps(s.ctl.setup)
+                if filters != s.exclusions && s.demand.running {
+                    s.demand.epoch += 1
+                    s.demand.edge = ticks()
+                    clear_private_queues(mut s)
+                    if out.reply is .Immediate(text) && !text.is_empty() {
+                        s.showing.push((client, s.demand.epoch, Host.wall(), text.clone()))
+                    }
+                }
+                s.exclusions = filters
                 s.staged = .Null
                 room_config(mut s)
                 save_collection(s)?
@@ -93,6 +105,15 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 if manifest.take_index == 1 { atomic("$dir/.isocast-project.json", s.project_json)? }
                 else { s.project_json = project_info(dir).encode() }
                 save_manifest(manifest)?
+                // A capture may already be down when a take begins (pinned
+                // preview or stream). Carry only the open losses.
+                if s.ctl.session.take() is .Some(current) {
+                    for (id, state) in s.inputs {
+                        if state == 6 || input_problem(state).is_empty() || state == 9 { continue }
+                        for f in mut current.manifest.files { track_loss(mut f, id, state, 0.0) }
+                    }
+                    s.ctl.session = .Some(current)
+                }
                 s.demand.len = std.slice.copy_bytes(mut s.demand.folder, dir)
                 s.committed = 0
                 // Do not acknowledge a new recording until every output has
@@ -193,23 +214,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                         s.showing.push((client, s.demand.epoch, Host.wall(), text.clone()))
                     }
                 } else { std.sys.Fs.remove(kept) ?? () }
-                fence_replay(mut s)
-                if s.portrait.take() is .Some(u) {
-                    u.main_audio.clear()
-                    u.clean_audio.clear()
-                    u.pending.clear()
-                    u.publisher.set_av_epoch(s.demand.epoch)
-                    s.portrait = .Some(u)
-                }
-                if s.link.take() is .Some(u) {
-                    // Retire unsent packets before another socket write. The
-                    // publisher finishes only a chunk already in progress.
-                    u.main_audio.clear()
-                    u.clean_audio.clear()
-                    u.pending.clear()
-                    u.publisher.set_av_epoch(s.demand.epoch)
-                    s.link = .Some(u)
-                }
+                s.levels = [Level {}; 32]
+                clear_private_queues(mut s)
             },
             .SetDebug(debug) => {
                 s.demand.debug = debug.enabled
@@ -244,6 +250,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     s.demand.vertical = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.vertical } ?? (if isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "vertical"), "follow_main", true) { s.demand.scene } else { s.ctl.setup.scenes.find_index { row => row.id == s.ctl.setup.active_scene } ?? 0 })
     sound_controls(mut s.demand, s.ctl, enabled_plugin_ids(s))
     program_watch(mut s, false, false)
+    mic_watch(mut s, false)
     remember_hidden(mut s)
     s.demand.running = s.pinned || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
     // A stop response may precede the final worker join. Once no output
@@ -281,7 +288,7 @@ priv fn file_counts(s: Server, frames: u64, counts: [Counts; 8], final: bool) ->
             let c = counts[i]
             let length = if final && c.stopped { frames } else { c.slots+c.head }
             rows.push(isocast.control.FileStats { source: f.source.clone(), frames: c.pictures,
-                dropped_frames: length.saturating_sub(c.pictures), start_offset_seconds: c.head.to_f64()/f.fps.to_f64(), output_active: !c.stopped,
+                audio_dropouts: f.audio_stops.len(), dropped_frames: length.saturating_sub(c.pictures), start_offset_seconds: c.head.to_f64()/f.fps.to_f64(), output_active: !c.stopped,
                 committed_seconds: if s.committed > 0 { .Some(s.committed.to_f64()/48000.0) } else { .None },
                 duration_seconds: c.slots.to_f64()/f.fps.to_f64() })
         }
@@ -316,6 +323,14 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], r
             }
         }
         s.cover_edges = kept
+        if split && current.next.take() is .Some(plan) {
+            for f in mut current.manifest.files {
+                for dest in mut plan.manifest.files {
+                    if f.source == dest.source && f.kind == dest.kind { split_losses(mut f, mut dest, cut_sec); break }
+                }
+            }
+            current.next = .Some(plan)
+        }
         s.ctl.session = .Some(current)
     }
     let .Some(session) = s.ctl.session else { return }
@@ -407,6 +422,7 @@ priv fn message(mut s: Server, msg: Notice)
                 s.ctl.session = .Some(current)
             }
         },
+        .Input { bytes, len, state } => input_state(mut s, std.text.from_utf8_lossy(bytes[0..len]), state),
         .Unplugged(failed) => s.unplugged = failed,
         .Pointer(take) => {
             if s.ctl.session.take() is .Some(current) {
@@ -428,7 +444,12 @@ priv fn message(mut s: Server, msg: Notice)
                 s.ctl.session = .Some(current)
             }
         },
-        .Levels { rows } => s.levels = rows,
+        .Levels { rows, version, epoch } => {
+            if version == s.demand.version && epoch == s.demand.epoch {
+                s.levels = rows
+                mic_watch(mut s, true)
+            }
+        },
         .Pressure { vertical, iso } => s.rates = Rates { vertical, iso },
         .Audible(sound) => program_watch(mut s, true, sound),
         .Restored { take, index, number } => restored(mut s, take, index, number),
@@ -608,16 +629,9 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
                     fail fault("recording: use the program codec for each canvas")
                 }
             }
-            // More than one ISO audio track can share the same encoded AU
-            // only if the input signals are identical.
-            let audio = isocast.proto.strings(isocast.proto.get(r.iso, "audio"))
-            if audio.len() > 1 && isocast.proto.flag(r.iso, "enabled", false) {
-                for src in preview.setup.sources {
-                    if audio.contains(src.id) && (src.kind != "tone" || src.muted || src.gain_db != 0.0 || src.pan != 0.0) {
-                        fail fault("recording.iso.audio: independent mixes are not supported")
-                    }
-                }
-            }
+            if isocast.control.iso_inputs(preview.setup).len() > 13 { fail fault("recording.iso.audio: at most 13 independent tracks") }
+            let inputs = [src.id.clone() for src in preview.setup.sources if sound_kind(src.kind)]
+            if inputs.len() > 32 { fail fault("sources: at most 32 audio inputs") }
             if r.codec == "h264" && r.bit_depth != 8 { fail fault("recording.program.encoder.bit_depth: H.264 requires 8") }
             for f in manifest.files {
                 if f.path.ends_with(".mkv") && r.codec.starts_with("prores") { fail fault("recording: use mov for ProRes") }
@@ -757,6 +771,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     let prior = if idle_preview && (req.method == "apply" || req.method == "apply_checked" || PORTABLE_METHODS.split(", ").contains(req.method)) {
         output_spec(s.ctl.setup.raw)
     } else { std.json.Value.Null }
+    if req.method == "devices" || req.method == "init_setup" { refresh_inventory(mut s) }
     let tick = command_tick(mut s, req.method)
     let privacy_notes: Vec<str> = []
     if req.method == "apply" && live_output(s) && !s.hidden.is_empty() {
@@ -858,6 +873,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
                 _ => isocast.proto.object([("advisor", isocast.proto.parse_json(isocast.advisor.to_json(isocast.control.advise(s.ctl))) ?? .Null)]),
             }
             let updated = isocast.proto.merge_patch(value, patch)
+            if req.method == "doctor" { updated = device_checks(s, req.params, updated) }
             if req.method == "status" { updated = limits_status(s, output_status(s, audio_status(s, room_status(s, updated)))) }
             if req.method == "hello" { updated = isocast.proto.merge_patch(updated, isocast.proto.object([("capabilities", isocast.proto.value(methods()))])) }
             if req.method == "status" { updated = publish_status(s, updated) }

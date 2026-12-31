@@ -225,7 +225,9 @@ int32_t blood_pwcap_list_devices(int32_t fd, Device *rows, size_t cap) {
 }
 
 uint32_t blood_pwcap_permission_status(void) {
-    return blood_pwcap_list_devices(-1, NULL, 0) == 0;
+    // With capacity zero, FULL means the registry has at least one node.
+    int rc = blood_pwcap_list_devices(-1, NULL, 0);
+    return rc == 0 || rc == FULL;
 }
 
 static unsigned row_bytes(const Capture *c) {
