@@ -81,7 +81,7 @@ static BOOL sameDirectory(int fd, const char *path) {
                @"webp":@"image/webp", @"svg":@"image/svg+xml", @"avif":@"image/avif",
                @"woff":@"font/woff", @"woff2":@"font/woff2", @"ttf":@"font/ttf", @"otf":@"font/otf",
                @"mp3":@"audio/mpeg", @"m4a":@"audio/mp4", @"wav":@"audio/wav",
-               @"mp4":@"video/mp4", @"webm":@"video/webm", @"wasm":@"application/wasm"};
+               @"mp4":@"video/mp4", @"mov":@"video/quicktime", @"webm":@"video/webm", @"wasm":@"application/wasm"};
     return self;
 }
 
@@ -103,21 +103,49 @@ static BOOL sameDirectory(int fd, const char *path) {
         return;
     }
     [_active addObject:task];
+    NSString *rangeHeader = [task.request valueForHTTPHeaderField:@"Range"];
     dispatch_async(_io, ^{
-        off_t size = 0;
-        int fd = regular(self->_root, relative, &size);
+        off_t total = 0;
+        int fd = regular(self->_root, relative, &total);
         NSFileHandle *file = fd < 0 ? nil : [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
         NSString *mime = self->_types[relative.pathExtension.lowercaseString] ?: @"application/octet-stream";
-        NSURLResponse *reply = [[NSURLResponse alloc] initWithURL:url MIMEType:mime expectedContentLength:size textEncodingName:nil];
+        off_t start = 0, end = total > 0 ? total - 1 : 0;
+        NSInteger status = 200;
+        if (file && total > 0 && [rangeHeader hasPrefix:@"bytes="]) {
+            NSString *spec = [[rangeHeader substringFromIndex:6] componentsSeparatedByString:@","].firstObject;
+            NSArray<NSString *> *bounds = [spec componentsSeparatedByString:@"-"];
+            if (bounds.count == 2) {
+                long long s = bounds[0].length ? bounds[0].longLongValue : -1;
+                long long e = bounds[1].length ? bounds[1].longLongValue : total - 1;
+                if (s < 0 && bounds[1].length && e > 0) { s = MAX(0LL, (long long)total - e); e = total - 1; }
+                if (s >= 0 && s < total) {
+                    start = (off_t)s;
+                    end = (off_t)MIN((long long)total - 1, e < s ? total - 1 : e);
+                    status = 206;
+                }
+            }
+        }
+        off_t remaining = (file && total > 0 && end >= start) ? (end - start + 1) : 0;
+        if (file && start > 0) [file seekToFileOffset:(unsigned long long)start];
+        NSMutableDictionary<NSString *, NSString *> *headers = [@{
+            @"Content-Type": mime,
+            @"Accept-Ranges": @"bytes",
+            @"Content-Length": [NSString stringWithFormat:@"%lld", (long long)remaining],
+        } mutableCopy];
+        if (status == 206) {
+            headers[@"Content-Range"] = [NSString stringWithFormat:@"bytes %lld-%lld/%lld",
+                (long long)start, (long long)end, (long long)total];
+        }
+        NSURLResponse *reply = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
         __block BOOL active = NO;
         dispatch_sync(dispatch_get_main_queue(), ^{
             active = [self->_active containsObject:task];
             if (active && file) [task didReceiveResponse:reply];
         });
-        while (active && file && size > 0) @autoreleasepool {
-            NSData *data = [file readDataUpToLength:MIN(size, 256 * 1024) error:nil];
+        while (active && file && remaining > 0) @autoreleasepool {
+            NSData *data = [file readDataUpToLength:MIN(remaining, 256 * 1024) error:nil];
             if (!data.length) break;
-            size -= data.length;
+            remaining -= data.length;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 active = [self->_active containsObject:task];
                 if (active) [task didReceiveData:data];
@@ -126,7 +154,7 @@ static BOOL sameDirectory(int fd, const char *path) {
         dispatch_sync(dispatch_get_main_queue(), ^{
             if (![self->_active containsObject:task]) return;
             [self->_active removeObject:task];
-            if (!file || size) [task didFailWithError:denied];
+            if (!file || remaining) [task didFailWithError:denied];
             else [task didFinish];
         });
     });

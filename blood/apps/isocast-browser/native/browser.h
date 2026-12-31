@@ -19,5 +19,6 @@ void endInput(void);
 @property(nonatomic, readonly) BOOL pendingFrame;
 - (void)send:(NSData *)data;
 - (void)frame:(NSMutableData *)data captured:(uint64_t)when;
+- (void)clearFrame;
 - (void)fail:(NSString *)reason;
 @end

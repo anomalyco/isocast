@@ -134,7 +134,7 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
 priv struct SnapJob {
     client: u64, req_id_json: str, notification: bool,
     cover_epoch: u64, covered: bool, epoch: u64,
-    scene: str, width: u32, height: u32, vertical: bool, jpeg: bool,
+    scene: str, source: str, ready_browsers: Vec<str>, width: u32, height: u32, vertical: bool, jpeg: bool,
     cache: str, shader: str, setup_json: str, doc: typeset.Document,
 }
 
@@ -187,19 +187,46 @@ priv fn build_text_doc(s: Server, scene: str) -> typeset.Document {
     doc
 }
 
+priv fn live_browsers(setup: isocast.proto.Setup, ready: Vec<str>, covered: bool, epoch: u64) -> Vec<LivePicture> needs { Surfaces } {
+    let out: Vec<LivePicture> = []
+    if covered { return out }
+    let slot = 0u32
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let s = slot
+        slot += 1
+        let id = isocast.proto.text(row, "id", "")
+        if s >= 32 || !isocast.proto.flag(row, "enabled", true) || !ready.contains(id) { continue }
+        let token = frame.Token.new((19700u32+s).to_u16(), 0, 1)
+        if (try Surfaces.stride(token, 0)).is_err() { continue }
+        let w = isocast.proto.dimension(row, "width", 800)
+        let h = isocast.proto.dimension(row, "height", 600)
+        let surface = frame.SurfaceDesc { width: w, height: h, format: .Bgra8, token,
+            color: frame.ColorInfo.bt709(), pts: 1, duration: 1, epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        out.push(LivePicture { id, surface })
+    }
+    out
+}
+
+priv struct SnapTarget { scene: str, source: str, ready_browsers: Vec<str> }
+
 priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, cache: str, shader: str,
-    scene: str, width: u32, height: u32, vertical: bool, covered: bool, epoch: u64, out_bank: u16, text_bank: u16)
+    target_view: SnapTarget, width: u32, height: u32, vertical: bool, covered: bool, epoch: u64, out_bank: u16, text_bank: u16)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
-    let idx = if covered {
+    let scene = target_view.scene
+    let source = target_view.source
+    let idx = if !source.is_empty() || covered {
         if scene.is_empty() { setup.scenes.len() }
         else { setup.scenes.find_index { sc => sc.id == scene } ?? setup.scenes.len() }
     } else { setup.scenes.find_index { sc => sc.id == scene } ?? fail fault("snapshot: unknown scene") }
     let d = Demand { scene: idx, vertical: idx, epoch, covered }
-    let view = View { width, height, canvas: if vertical { "vertical" } else { "" } }
-    let layers = compose(setup, d, 0, view, [], [])
+    let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" } }
+    let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
+    let layers = compose(setup, d, 0, view, live, [])
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
     let text_token = frame.Token.new(text_bank, 0, 1)
-    let text = !doc.boxes.is_empty() && !vertical
+    let text = source.is_empty() && !doc.boxes.is_empty() && !vertical
     if text {
         if doc.width.to_u64()*doc.height.to_u64() > 16777216 { fail fault("snapshot: text canvas too large") }
         Surfaces.alloc_bank(text_bank, 1, doc.width, doc.height, .Bgra8, color) ?? fail fault("snapshot: text surface")
@@ -238,14 +265,15 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     compact
 }
 
-priv fn scene_pixels(s: Server, scene: str, width: u32, height: u32, vertical: bool)
+priv fn scene_pixels(s: Server, scene: str, source: str, width: u32, height: u32, vertical: bool)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
     let doc = build_text_doc(s, scene)
-    render_scene_pixels(s.ctl.setup, doc, s.cfg.cache, s.cfg.shader, scene, width, height, vertical,
+    let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
+    render_scene_pixels(s.ctl.setup, doc, s.cfg.cache, s.cfg.shader, SnapTarget { scene: scene.clone(), source: source.clone(), ready_browsers }, width, height, vertical,
         s.ctl.cover.on, s.demand.epoch, 19600, 19601)?
 }
 
-priv fn encode_picture(pixels: [u8], scene: str, width: u32, height: u32, jpeg: bool, file: bool)
+priv fn encode_picture(pixels: [u8], scene: str, source: str, width: u32, height: u32, jpeg: bool, file: bool)
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     // PNG snapshots can exceed the default outbox. Leave room for the
     // JSON envelope in the same bounded large reply used by queue().
@@ -253,48 +281,73 @@ priv fn encode_picture(pixels: [u8], scene: str, width: u32, height: u32, jpeg: 
     let n = Host.png(pixels, width, height, jpeg, mut bytes)
     if n == 0 { fail isocast.proto.invalid("snapshot: image exceeds reply limit") }
     let image = std.text.from_utf8_slice(bytes[0..n]) ?? fail isocast.proto.invalid("snapshot: invalid image encoding")
+    let label_key = if source.is_empty() { "scene" } else { "source" }
+    let label_val = if source.is_empty() { scene } else { source }
     isocast.proto.object([(if jpeg { "jpeg_base64" } else { "png_base64" }, isocast.proto.string(image)),
-        ("scene", isocast.proto.string(scene)), ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))])
+        (label_key, isocast.proto.string(label_val)), ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))])
 }
 
 priv fn picture(s: Server, p: std.json.Value, jpeg: bool, file: bool) -> std.json.Value
     needs { typeset.Typeset, Host, compositor.Compositor, Surfaces } fails { isocast.proto.RpcError } {
     let vertical = isocast.proto.text(p, "canvas", "") == "vertical"
+    let source = isocast.proto.text(p, "source", "")
+    let scene_arg = isocast.proto.text(p, "scene", "")
+    if !source.is_empty() && !scene_arg.is_empty() { fail isocast.proto.invalid("snapshot: give a source or a scene, not both") }
     let canvas = if vertical { isocast.proto.get(s.ctl.setup.raw, "vertical") } else { isocast.proto.get(s.ctl.setup.raw, "canvas") }
     let w = isocast.proto.dimension(canvas, "width", s.ctl.setup.canvas.width)
     let h = isocast.proto.dimension(canvas, "height", s.ctl.setup.canvas.height)
+    if !source.is_empty() {
+        let .Some(idx) = (s.ctl.setup.sources.find_index { src => src.id == source }) else { fail isocast.proto.invalid("snapshot: unknown source") }
+        let src = s.ctl.setup.sources[idx]
+        if src.width > 0 && src.height > 0 { w = src.width; h = src.height }
+    }
     let width = isocast.proto.dimension(p, "width", if jpeg { std.num.min(640u32, w) } else { w })
     if width == 0 || width > 8192 || w == 0 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
     let height = (width.to_u64()*h.to_u64()+w.to_u64()/2)/w.to_u64()
     if height == 0 || height > 8192 || height*width.to_u64() > 16777216 { fail isocast.proto.invalid("snapshot: canvas too large") }
-    let selected = if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
+    let selected = if isocast.proto.flag(p, "preview", false) && !s.ctl.preview.is_empty() { s.ctl.preview.clone() }
+        else if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
     let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
-    let pixels = scene_pixels(s, scene, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
-    encode_picture(pixels, scene, width, height.to_u32(), jpeg, file)?
+    let pixels = scene_pixels(s, scene, source, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
+    encode_picture(pixels, scene, source, width, height.to_u32(), jpeg, file)?
 }
 
-priv fn queue_picture(mut s: Server, req: isocast.proto.Request, jpeg: bool) -> std.json.Value
+priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request, jpeg: bool) -> std.json.Value
     fails { isocast.proto.RpcError } {
     let p = req.params
     let vertical = isocast.proto.text(p, "canvas", "") == "vertical"
+    let source = isocast.proto.text(p, "source", "")
+    let scene_arg = isocast.proto.text(p, "scene", "")
+    let preview = isocast.proto.flag(p, "preview", false)
+    if !source.is_empty() && !scene_arg.is_empty() { fail isocast.proto.invalid("snapshot: give a source or a scene, not both") }
+    if s.ctl.cover.on && !(caller is .LocalPerson { .. }) && (!source.is_empty() || !scene_arg.is_empty() || preview) {
+        fail isocast.proto.denied("snapshot: refused while covered")
+    }
     let canvas = if vertical { isocast.proto.get(s.ctl.setup.raw, "vertical") } else { isocast.proto.get(s.ctl.setup.raw, "canvas") }
     let w = isocast.proto.dimension(canvas, "width", s.ctl.setup.canvas.width)
     let h = isocast.proto.dimension(canvas, "height", s.ctl.setup.canvas.height)
+    if !source.is_empty() {
+        let .Some(idx) = (s.ctl.setup.sources.find_index { src => src.id == source }) else { fail isocast.proto.invalid("snapshot: unknown source") }
+        let src = s.ctl.setup.sources[idx]
+        if src.width > 0 && src.height > 0 { w = src.width; h = src.height }
+    }
     let width = isocast.proto.dimension(p, "width", if jpeg { std.num.min(640u32, w) } else { w })
     if width == 0 || width > 8192 || w == 0 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
     let height = (width.to_u64()*h.to_u64()+w.to_u64()/2)/w.to_u64()
     if height == 0 || height > 8192 || height*width.to_u64() > 16777216 { fail isocast.proto.invalid("snapshot: canvas too large") }
-    let selected = if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
+    let selected = if preview && !s.ctl.preview.is_empty() { s.ctl.preview.clone() }
+        else if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
     let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
-    if !s.ctl.cover.on && (s.ctl.setup.scenes.find_index { sc => sc.id == scene }) is .None {
+    if source.is_empty() && !s.ctl.cover.on && (s.ctl.setup.scenes.find_index { sc => sc.id == scene }) is .None {
         fail isocast.proto.invalid("snapshot: unknown scene")
     }
-    let doc = build_text_doc(s, scene)
+    let doc = if source.is_empty() { build_text_doc(s, scene) } else { typeset.Document { width: w, height: h, boxes: [] } }
     if s.snap_queue.len() + s.snap_inflight >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
+    let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
     let job = SnapJob {
         client: req.client_id, req_id_json: req.id.encode(), notification: req.notification,
         cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, epoch: s.demand.epoch,
-        scene, width, height: height.to_u32(), vertical, jpeg,
+        scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
         cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(),
         setup_json: s.ctl.setup.raw.encode(), doc,
     }
@@ -310,9 +363,9 @@ priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
         let answer = try {
             let raw = std.json.Value.parse(job.setup_json) ?? fail isocast.proto.invalid("snapshot: setup decode")
             let setup = isocast.proto.from_setup(raw)?
-            let pixels = render_scene_pixels(setup, job.doc, job.cache, job.shader, job.scene,
+            let pixels = render_scene_pixels(setup, job.doc, job.cache, job.shader, SnapTarget { scene: job.scene.clone(), source: job.source.clone(), ready_browsers: job.ready_browsers.clone() },
                 job.width, job.height, job.vertical, job.covered, job.epoch, 19604, 19605) catch { e => fail isocast.proto.invalid(e.message) }
-            encode_picture(pixels, job.scene, job.width, job.height, job.jpeg, false)?
+            encode_picture(pixels, job.scene, job.source, job.width, job.height, job.jpeg, false)?
         }
         let reply = match answer {
             .Ok(v) => SnapReply { client: job.client, req_id_json: job.req_id_json.clone(),

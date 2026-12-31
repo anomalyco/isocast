@@ -111,6 +111,9 @@ static int create_sealed_memfd(size_t bytes) {
     if (rc < 0) { close(fd); return -1; }
     do { rc = fallocate(fd, 0, 0, (off_t)bytes); } while (rc < 0 && errno == EINTR);
     if (rc < 0 && errno != EOPNOTSUPP && errno != ENOSYS) { close(fd); return -1; }
+    // Imported planes have no persistent mapping. blood_dmabuf_write_plane
+    // creates writable shared mappings on demand. F_SEAL_FUTURE_WRITE
+    // would also prevent the daemon from publishing subsequent frames.
     int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     if (fcntl(fd, F_ADD_SEALS, seals) < 0) { close(fd); return -1; }
     return fd;

@@ -278,8 +278,12 @@ priv struct Publish {
     start: u64, connected_by: u64 = 0, retry: u64 = 0, attempts: u64 = 0,
     since: u64 = 0, live: bool = false, stop: bool = false, done: bool = false, idr: u64 = 0,
 }
+priv struct StreamWait {
+    client: u64, req_id_json: str, canvas: str, ids: Vec<str>, deadline: u64,
+}
 priv struct Network {
     routes: Vec<Publish> = [], headers: Vec<Vec<u8>> = [], epoch: u64 = 0,
+    start_wait: Option<StreamWait> = .None, stop_wait: Option<StreamWait> = .None,
     listener: Option<SrtInput> = .None, controls: ShowInputs = ShowInputs {},
     sampled: u64 = 0, cpu_time: Option<u64> = .None, cpu: Option<f64> = .None, volume: str = "",
     whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0,
@@ -337,17 +341,21 @@ priv fn track_for(cfg: isocast.proto.Setup, canvas: str, id: str) -> u64 {
     0
 }
 
-priv fn publish_row(d: Publish, fps: u32, now: u64) -> std.json.Value {
+priv fn publish_row(d: Publish, fps: u32, now: u64, vod_excluded: bool) -> std.json.Value {
     let t = d.stats
     let spec = d.spec
     let elapsed = if d.done { t.elapsed_seconds } else { now.saturating_sub(d.start).to_f64()/1000.0 }
     let outage = t.outage_seconds + (if d.since != 0 && !d.done { now.saturating_sub(d.since).to_f64()/1000.0 } else { 0.0 })
+    let unsafe_vod = !d.vod && spec.service == "twitch" && vod_excluded
     let result = isocast.proto.object([("id", isocast.proto.string(d.id)), ("canvas", isocast.proto.string(d.canvas)),
         ("service", isocast.proto.string(spec.service)), ("state", isocast.proto.string(d.state)),
         ("enabled", isocast.proto.value(true)), ("key_set", isocast.proto.value(!d.key.expose().is_empty())),
         ("width", isocast.proto.value(spec.width)), ("height", isocast.proto.value(spec.height)), ("fps", isocast.proto.value(fps)),
-        ("target_video_kbps", isocast.proto.value(spec.video_bitrate_kbps)), ("target_audio_kbps", isocast.proto.value(spec.audio_bitrate_kbps)),
-        ("vod_track", isocast.proto.value(d.vod)), ("frames_sent", isocast.proto.value(t.frames_sent)),
+        ("target_video_kbps", isocast.proto.value(spec.video_bitrate_kbps)),
+        ("target_audio_kbps", isocast.proto.value(spec.audio_bitrate_kbps*(if d.vod { 2u64 } else { 1u64 }))),
+        ("vod_track", isocast.proto.value(d.vod)),
+        ("vod_warning", isocast.proto.string(if unsafe_vod { "Excluded audio IS going into the VOD until the next stream start" } else { "" })),
+        ("frames_sent", isocast.proto.value(t.frames_sent)),
         ("dropped_frames", isocast.proto.value(t.dropped_frames)), ("audio_dropouts", isocast.proto.value(t.audio_dropouts)),
         ("bytes_sent", isocast.proto.value(t.bytes_sent)), ("reconnects", isocast.proto.value(t.reconnects)),
         ("outage_seconds", isocast.proto.value(outage)), ("outage_frames", isocast.proto.value(t.outage_frames)),
@@ -361,7 +369,8 @@ priv fn publish_row(d: Publish, fps: u32, now: u64) -> std.json.Value {
 
 priv fn publish_rows(s: Server) -> Vec<std.json.Value> needs { Host } {
     let now = Host.wall()
-    [publish_row(d, s.ctl.setup.canvas.fps, now) for d in s.net.routes]
+    let vod_excluded = s.ctl.setup.sources.any { src => !src.vod }
+    [publish_row(d, s.ctl.setup.canvas.fps, now, vod_excluded) for d in s.net.routes]
 }
 
 priv fn publish_result(s: Server) -> std.json.Value needs { Host } {
@@ -564,30 +573,134 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
         }
         fence_routes(mut s.net, s.demand.epoch)
         for route in mut routes { route.epoch = s.demand.epoch }
+        let started_ids = [d.id.clone() for d in routes]
         s.net.routes.retain { d => !(d.done && d.canvas == canvas && (routes.any { row => row.id == d.id })) }
         while !routes.is_empty() { let d = routes.try_remove(0) ?? break; s.net.routes.push(d) }
         s.ctl.vod = s.net.routes.any { d => d.vod }
         s.demand.vod = s.ctl.vod
         s.demand.portrait = s.net.routes.any { d => d.track != 0 }
-    } else {
-        for id in only {
-            if !(s.net.routes.any { d => d.canvas == canvas && d.id == id && !d.stop }) { fail isocast.proto.invalid("only: expected active destination ids") }
+        let value = publish_result(s)
+        if started_ids.len() > 1 && !req.notification {
+            finish_start_wait(mut s, true)
+            s.net.start_wait = .Some(StreamWait { client: req.client_id, req_id_json: req.id.encode(),
+                canvas: canvas.clone(), ids: started_ids, deadline: Host.wall()+12000 })
+            out.reply = .Immediate("")
+        } else if !req.notification {
+            out.reply = .Immediate(isocast.proto.success(req.id, silence_notes(s, value)))
         }
-        if !(s.net.routes.any { d => d.canvas == canvas }) { fail wrong_state("canvas: no active stream") }
-        for d in mut s.net.routes {
-            if d.canvas == canvas && (only.is_empty() || only.contains(d.id)) { d.stop = true; d.state = "stopping" }
-        }
-        if !(s.net.routes.any { d => !d.stop && !d.done }) {
-            s.demand.portrait = false
-            s.demand.portrait_live = false
-            return isocast.control.handle_rpc(mut s.ctl, caller, control, ticks(), Host.wall())
+        out.events.clear()
+        isocast.control.emit(s.ctl, mut out, "stream", isocast.proto.object([("stream", value)]))
+        return out
+    }
+    for id in only {
+        if !(s.net.routes.any { d => d.canvas == canvas && d.id == id && !d.stop }) { fail isocast.proto.invalid("only: expected active destination ids") }
+    }
+    if !(s.net.routes.any { d => d.canvas == canvas }) { fail wrong_state("canvas: no active stream") }
+    let stopping_ids: Vec<str> = []
+    for d in mut s.net.routes {
+        if d.canvas == canvas && (only.is_empty() || only.contains(d.id)) {
+            d.stop = true
+            d.state = "stopping"
+            stopping_ids.push(d.id.clone())
         }
     }
+    finish_start_wait(mut s, true)
+    if !(s.net.routes.any { d => !d.stop && !d.done }) {
+        finish_stop_wait(mut s, true)
+        s.demand.portrait = false
+        s.demand.portrait_live = false
+        return isocast.control.handle_rpc(mut s.ctl, caller, control, ticks(), Host.wall())
+    }
     let value = publish_result(s)
-    if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, if start { silence_notes(s, value) } else { value.clone() })) }
+    if !req.notification {
+        finish_stop_wait(mut s, true)
+        s.net.stop_wait = .Some(StreamWait { client: req.client_id, req_id_json: req.id.encode(),
+            canvas: canvas.clone(), ids: stopping_ids, deadline: Host.wall()+3000 })
+        out.reply = .Immediate("")
+    }
     out.events.clear()
     isocast.control.emit(s.ctl, mut out, "stream", isocast.proto.object([("stream", value)]))
     out
+}
+
+priv fn record_canvas_clock(mut s: Server, d: Publish) {
+    let clock_id = "${d.canvas}:${d.id}"
+    if s.ctl.show.take() is .Some(show) {
+        if !(show.clocks.any { row => isocast.proto.text(row, "id", "") == clock_id }) {
+            show.clocks.push(isocast.proto.object([("id", isocast.proto.string(clock_id)), ("kind", isocast.proto.string("stream")),
+                ("start_offset_seconds", isocast.proto.value(s.portrait_offset)), ("frames_sent", isocast.proto.value(d.stats.frames_sent))]))
+        }
+        s.ctl.show = .Some(show)
+    }
+}
+
+priv fn finish_stop_wait(mut s: Server, force: bool) needs { Host } {
+    let .Some(w) = s.net.stop_wait.take() else { return }
+    let now = Host.wall()
+    let settled = force || now >= w.deadline || s.ctl.shutdown_requested
+    if !settled {
+        settled = true
+        for id in w.ids {
+            if (s.net.routes.any { d => d.canvas == w.canvas && d.id == id && !d.done }) {
+                settled = false
+                break
+            }
+        }
+    }
+    if !settled { s.net.stop_wait = .Some(w); return }
+    let vod_excluded = s.ctl.setup.sources.any { src => !src.vod }
+    let fps = s.ctl.setup.canvas.fps
+    let rows: Vec<std.json.Value> = []
+    for d in s.net.routes {
+        if d.canvas == w.canvas && w.ids.contains(d.id) {
+            if d.canvas != "main" { record_canvas_clock(mut s, d) }
+            rows.push(assigned(publish_row(d, fps, now, vod_excluded), "state", isocast.proto.string("offline")))
+        }
+    }
+    let reply = if rows.is_empty() { isocast.proto.object([("state", isocast.proto.string("offline"))]) }
+        else { assigned(rows[0].clone(), "destinations", isocast.proto.array(rows)) }
+    let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+    queue(mut s, w.client, isocast.proto.success(req_id, reply))
+}
+
+priv fn finish_start_wait(mut s: Server, force: bool) needs { Host } {
+    let .Some(w) = s.net.start_wait.take() else { return }
+    let now = Host.wall()
+    let settled = force || now >= w.deadline || s.ctl.shutdown_requested
+    if !settled {
+        settled = true
+        for id in w.ids {
+            if (s.net.routes.any { d => d.canvas == w.canvas && d.id == id && d.state == "connecting" }) {
+                settled = false
+                break
+            }
+        }
+    }
+    if !settled { s.net.start_wait = .Some(w); return }
+    let failed: Vec<str> = []
+    let notes: Vec<str> = []
+    for id in w.ids {
+        for d in s.net.routes {
+            if d.canvas != w.canvas || d.id != id || d.state != "failed" { continue }
+            failed.push(d.id.clone())
+            let safe = if (try d.spec.server.split_once("?")) is .Ok(parts) { parts.before.clone() } else { d.spec.server.clone() }
+            let address = if safe.contains("@") { "[private endpoint]" } else { safe.clone() }
+            notes.push("${d.id}: failed to connect: $address")
+            if s.ctl.show.take() is .Some(show) {
+                show.warnings.push(isocast.proto.object([("message", isocast.proto.string("${d.id}: failed to connect"))]))
+                s.ctl.show = .Some(show)
+            }
+        }
+    }
+    let base = silence_notes(s, publish_result(s))
+    let all_notes = isocast.proto.items(isocast.proto.get(base, "notes"))
+    for note in notes { all_notes.push(isocast.proto.string(note)) }
+    let reply = isocast.proto.merge_patch(base, isocast.proto.object([
+        ("failed", isocast.proto.value(failed)),
+        ("notes", isocast.proto.array(all_notes)),
+    ]))
+    let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+    queue(mut s, w.client, isocast.proto.success(req_id, reply))
 }
 
 priv fn protocol_timeout(s: Server, old: i32) -> i32 {
@@ -846,8 +959,11 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
     s.demand.live = live
     s.demand.portrait = portrait
     s.demand.portrait_live = portrait && live
+    finish_start_wait(mut s, complete)
+    finish_stop_wait(mut s, complete)
     let stats = s.net.routes[0].stats.clone()
     if complete {
+        for d in s.net.routes { if d.canvas != "main" { record_canvas_clock(mut s, d) } }
         let final = if s.demand.broadcast { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
         s.demand.broadcast = false
         stats.destinations = publish_rows(s)
@@ -861,7 +977,7 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             stats.destinations = publish_rows(s)
             notify(mut s, .StreamStateChanged { state: next, stats })?
         } else { s.ctl.stream_stats = stats }
-        s.net.routes.retain { d => !(d.done && d.stop) }
+        if s.net.stop_wait.is_none() { s.net.routes.retain { d => !(d.done && d.stop) } }
     }
 }
 

@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +53,7 @@ typedef struct {
 
 enum {
     DBUS_BUS_SESSION = 0,
+    DBUS_MESSAGE_TYPE_METHOD_RETURN = 2,
     DBUS_TYPE_INVALID = 0,
     DBUS_TYPE_BOOLEAN = 'b',
     DBUS_TYPE_INT32 = 'i',
@@ -70,18 +72,19 @@ static struct {
     bool ok;
     void (*error_init)(DBusError *);
     void (*error_free)(DBusError *);
-    dbus_bool_t (*error_is_set)(const DBusError *);
     DBusConnection *(*bus_get_private)(int, DBusError *);
     void (*connection_set_exit_on_disconnect)(DBusConnection *, dbus_bool_t);
     void (*connection_close)(DBusConnection *);
     void (*connection_unref)(DBusConnection *);
     const char *(*bus_get_unique_name)(DBusConnection *);
-    void (*bus_add_match)(DBusConnection *, const char *, DBusError *);
-    void (*bus_remove_match)(DBusConnection *, const char *, DBusError *);
     DBusMessage *(*message_new_method_call)(const char *, const char *, const char *, const char *);
     void (*message_unref)(DBusMessage *);
-    DBusMessage *(*connection_send_with_reply_and_block)(DBusConnection *, DBusMessage *, int, DBusError *);
-    dbus_bool_t (*connection_read_write_dispatch)(DBusConnection *, int);
+    dbus_bool_t (*connection_send)(DBusConnection *, DBusMessage *, uint32_t *);
+    void (*message_set_no_reply)(DBusMessage *, dbus_bool_t);
+    const char *(*message_get_sender)(DBusMessage *);
+    uint32_t (*message_get_reply_serial)(DBusMessage *);
+    int (*message_get_type)(DBusMessage *);
+    dbus_bool_t (*validate_utf8)(const char *, DBusError *);
     dbus_bool_t (*connection_read_write)(DBusConnection *, int);
     DBusMessage *(*connection_pop_message)(DBusConnection *);
     dbus_bool_t (*message_is_signal)(DBusMessage *, const char *, const char *);
@@ -105,18 +108,19 @@ static void load_dbus(void) {
 #define SYM(field, name) if (!(db.field = dlsym(db.lib, name))) { dlclose(db.lib); db.lib = NULL; return; }
     SYM(error_init, "dbus_error_init");
     SYM(error_free, "dbus_error_free");
-    SYM(error_is_set, "dbus_error_is_set");
     SYM(bus_get_private, "dbus_bus_get_private");
     SYM(connection_set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
     SYM(connection_close, "dbus_connection_close");
     SYM(connection_unref, "dbus_connection_unref");
     SYM(bus_get_unique_name, "dbus_bus_get_unique_name");
-    SYM(bus_add_match, "dbus_bus_add_match");
-    SYM(bus_remove_match, "dbus_bus_remove_match");
     SYM(message_new_method_call, "dbus_message_new_method_call");
     SYM(message_unref, "dbus_message_unref");
-    SYM(connection_send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
-    SYM(connection_read_write_dispatch, "dbus_connection_read_write_dispatch");
+    SYM(connection_send, "dbus_connection_send");
+    SYM(message_set_no_reply, "dbus_message_set_no_reply");
+    SYM(message_get_sender, "dbus_message_get_sender");
+    SYM(message_get_reply_serial, "dbus_message_get_reply_serial");
+    SYM(message_get_type, "dbus_message_get_type");
+    SYM(validate_utf8, "dbus_validate_utf8");
     SYM(connection_read_write, "dbus_connection_read_write");
     SYM(connection_pop_message, "dbus_connection_pop_message");
     SYM(message_is_signal, "dbus_message_is_signal");
@@ -140,53 +144,83 @@ static uint64_t portal_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-// Active portal sessions (either awaiting claim after screen_pick, or live).
-enum { PORTAL_MAX = 16 };
+extern void iso_random(uint8_t *, size_t);
+
+enum { PORTAL_MAX = 16, MAX_RESTORES = 4, MAX_FAILED = 256, HANDOFF_MS = 60000 };
 typedef struct {
-    bool used;
-    bool claimed;
-    uint64_t id;
-    char key[160];
+    uint64_t id, expires;
+    char key[160], owner[64], session_path[256];
     DBusConnection *conn;
-    char session_path[256];
     int pw_fd;
-    uint32_t node_id;
-    uint32_t width;
-    uint32_t height;
+    uint32_t node_id, width, height;
 } PortalSession;
 
-static pthread_mutex_t portal_lock = PTHREAD_MUTEX_INITIALIZER;
-static PortalSession portal_sessions[PORTAL_MAX];
-static uint64_t portal_seq = 1;
+typedef struct {
+    enum { IDLE, QUEUED, RUNNING, DONE, REPLY } state;
+    pthread_t thread;
+    atomic_bool cancel;
+    char key[160], source[128], state_dir[PATH_MAX];
+    uint32_t types;
+    bool cursor;
+    char token[256], replacement[256];
+    PortalSession session;
+    uint64_t handoff_id;
+    int code;
+    char error[192], reply[768];
+} PortalJob;
 
-static void close_dbus_session(DBusConnection *conn, const char *session_path) {
-    if (!conn) return;
-    if (session_path && session_path[0] && db.ok) {
-        DBusMessage *msg = db.message_new_method_call(
-            "org.freedesktop.portal.Desktop", session_path,
-            "org.freedesktop.portal.Session", "Close");
-        if (msg) {
-            DBusError err;
-            db.error_init(&err);
-            DBusMessage *rep = db.connection_send_with_reply_and_block(conn, msg, 1000, &err);
-            if (rep) db.message_unref(rep);
-            db.error_free(&err);
-            db.message_unref(msg);
-        }
+static const char desktop[] = "org.freedesktop.portal.Desktop";
+static const char bus[] = "org.freedesktop.DBus";
+static const char request_iface[] = "org.freedesktop.portal.Request";
+
+static bool object_path(const char *p) {
+    if (!p || p[0] != '/' || strlen(p) >= 256) return false;
+    for (size_t i = 1; p[i]; ++i) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '/') {
+            if (p[i-1] == '/' || !p[i+1]) return false;
+        } else if (!(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9'))) return false;
     }
-    db.connection_close(conn);
-    db.connection_unref(conn);
+    return true;
 }
 
-static void drop_session_locked(PortalSession *s) {
-    if (!s->used) return;
+static bool unique_name(const char *p) {
+    return p && !strncmp(p, ":1.", 3) && p[3] && strlen(p) < 64 &&
+           strspn(p + 3, "0123456789") == strlen(p + 3);
+}
+
+static void random_token(char token[33]) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t bytes[16];
+    iso_random(bytes, sizeof bytes);
+    for (size_t i = 0; i < sizeof bytes; ++i) {
+        token[2*i] = hex[bytes[i] >> 4];
+        token[2*i+1] = hex[bytes[i] & 15];
+    }
+    token[32] = 0;
+}
+
+// Never wait for Close. Closing this private connection also tears down the
+// request and session if the bus cannot accept the final write.
+static void send_close(PortalSession *s, const char *path, const char *iface) {
+    if (!object_path(path) || !unique_name(s->owner)) return;
+    DBusMessage *msg = db.message_new_method_call(s->owner, path, iface, "Close");
+    if (!msg) return;
+    db.message_set_no_reply(msg, 1);
+    db.connection_send(s->conn, msg, NULL);
+    db.message_unref(msg);
+    db.connection_read_write(s->conn, 0);
+}
+
+static void drop_session(PortalSession *s) {
     if (s->pw_fd >= 0) close(s->pw_fd);
-    DBusConnection *conn = s->conn;
-    char spath[256];
-    memcpy(spath, s->session_path, sizeof spath);
-    memset(s, 0, sizeof *s);
-    s->pw_fd = -1;
-    if (conn) close_dbus_session(conn, spath);
+    if (s->conn) {
+        send_close(s, s->session_path, "org.freedesktop.portal.Session");
+        db.connection_close(s->conn);
+        db.connection_unref(s->conn);
+    }
+    *s = (PortalSession){ .pw_fd = -1 };
 }
 
 static void append_dict_str(DBusMessageIter *dict, const char *k, const char *v) {
@@ -219,45 +253,95 @@ static void append_dict_bool(DBusMessageIter *dict, const char *k, dbus_bool_t v
     db.message_iter_close_container(dict, &entry);
 }
 
-static void make_request_path(DBusConnection *conn, const char *token, char *out, size_t cap) {
-    const char *uniq = db.bus_get_unique_name(conn);
-    char sender[128] = {0};
-    size_t j = 0;
-    if (uniq) {
-        for (size_t i = (uniq[0] == ':' ? 1u : 0u); uniq[i] && j + 1 < sizeof sender; ++i) {
-            sender[j++] = (uniq[i] == '.' || uniq[i] == '-') ? '_' : uniq[i];
-        }
-    }
-    snprintf(out, cap, "/org/freedesktop/portal/desktop/request/%s/%s", sender, token);
-}
+// One private connection per flow. Pop messages ourselves: dispatching through
+// libdbus would consume Response, which can even precede the method return.
+// Bound both waits (including AddMatch) and check cancellation on every turn.
+static DBusMessage *exchange(PortalJob *job, DBusMessage *call, const char *sender,
+                             const char *request, int timeout_ms) {
+    PortalSession *s = &job->session;
+    uint32_t serial = 0;
+    bool sent = !atomic_load(&job->cancel) && db.connection_send(s->conn, call, &serial);
+    db.message_unref(call);
+    if (!sent) return NULL;
 
-static DBusMessage *wait_portal_response(DBusConnection *conn, const char *req_path,
-                                         int timeout_ms, uint32_t *out_code) {
-    uint64_t deadline = portal_now_ms() + (uint64_t)timeout_ms;
-    while (portal_now_ms() < deadline) {
-        DBusMessage *msg = db.connection_pop_message(conn);
+    uint64_t deadline = portal_now_ms() + 5000;
+    DBusMessage *response = NULL;
+    bool returned = false;
+    while (!atomic_load(&job->cancel)) {
+        uint64_t now = portal_now_ms();
+        if (now >= deadline) break;
+        DBusMessage *msg = db.connection_pop_message(s->conn);
         if (!msg) {
-            int left = (int)(deadline - portal_now_ms());
-            if (left > 250) left = 250;
-            if (left < 1) left = 1;
-            if (!db.connection_read_write(conn, left)) return NULL;
+            int slice = deadline - now > 50 ? 50 : (int)(deadline - now);
+            if (!db.connection_read_write(s->conn, slice)) break;
             continue;
         }
-        const char *mpath = db.message_get_path(msg);
-        if (db.message_is_signal(msg, "org.freedesktop.portal.Request", "Response") &&
-            mpath && strcmp(mpath, req_path) == 0) {
-            DBusMessageIter it;
-            if (db.message_iter_init(msg, &it) &&
-                db.message_iter_get_arg_type(&it) == DBUS_TYPE_UINT32) {
-                db.message_iter_get_basic(&it, out_code);
-                return msg;
-            }
+        const char *from = db.message_get_sender(msg);
+        if (!from || strcmp(from, sender)) {
             db.message_unref(msg);
-            return NULL;
+            continue;
         }
-        db.message_unref(msg);
+        const char *path = db.message_get_path(msg);
+        if (!returned && db.message_get_reply_serial(msg) == serial) {
+            if (db.message_get_type(msg) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+                db.message_unref(msg);
+                break;
+            }
+            if (!request) return msg;
+            DBusMessageIter it;
+            const char *handle = NULL;
+            if (db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_OBJECT_PATH)
+                db.message_iter_get_basic(&it, &handle);
+            bool valid = handle && object_path(handle) && !strcmp(handle, request);
+            db.message_unref(msg);
+            if (!valid) break;
+            returned = true;
+            deadline = portal_now_ms() + (uint64_t)timeout_ms;
+        } else if (request && !response && db.message_is_signal(msg, request_iface, "Response") &&
+                   path && !strcmp(path, request)) {
+            response = msg;
+        } else {
+            db.message_unref(msg);
+        }
+        if (returned && response) return response;
     }
+    if (response) db.message_unref(response);
+    if (request) send_close(s, request, request_iface);
     return NULL;
+}
+
+static DBusMessage *bus_call(PortalJob *job, const char *method, const char *arg) {
+    DBusMessage *call = db.message_new_method_call(bus, "/org/freedesktop/DBus", bus, method);
+    if (!call) return NULL;
+    DBusMessageIter it;
+    db.message_iter_init_append(call, &it);
+    db.message_iter_append_basic(&it, DBUS_TYPE_STRING, &arg);
+    if (!strcmp(method, "StartServiceByName")) {
+        uint32_t flags = 0;
+        db.message_iter_append_basic(&it, DBUS_TYPE_UINT32, &flags);
+    }
+    return exchange(job, call, bus, NULL, 0);
+}
+
+// Pin one unique owner for all calls and signals on this session. GetNameOwner
+// does not auto-activate a stopped portal, so allow one activation and refresh.
+static bool resolve_owner(PortalJob *job) {
+    DBusMessage *rep = bus_call(job, "GetNameOwner", desktop);
+    if (!rep && !atomic_load(&job->cancel)) {
+        rep = bus_call(job, "StartServiceByName", desktop);
+        if (!rep) return false;
+        db.message_unref(rep);
+        rep = bus_call(job, "GetNameOwner", desktop);
+    }
+    if (!rep) return false;
+    const char *owner = NULL;
+    DBusMessageIter it;
+    if (db.message_iter_init(rep, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_STRING)
+        db.message_iter_get_basic(&it, &owner);
+    bool valid = unique_name(owner);
+    if (valid) strcpy(job->session.owner, owner);
+    db.message_unref(rep);
+    return valid;
 }
 
 static bool extract_dict_str(DBusMessage *msg, const char *want_key, char *out, size_t cap) {
@@ -278,8 +362,8 @@ static bool extract_dict_str(DBusMessage *msg, const char *want_key, char *out, 
                 if (t == DBUS_TYPE_STRING || t == DBUS_TYPE_OBJECT_PATH) {
                     const char *v = NULL;
                     db.message_iter_get_basic(&var, &v);
-                    if (v) {
-                        snprintf(out, cap, "%s", v);
+                    if (v && strlen(v) < cap) {
+                        strcpy(out, v);
                         return true;
                     }
                 }
@@ -354,7 +438,7 @@ static bool json_str_field(const char *s, size_t n, const char *key, char *out, 
     int pl = snprintf(pat, sizeof pat, "\"%s\"", key);
     if (pl <= 0 || (size_t)pl >= sizeof pat) return false;
     const char *p = s, *end = s + n;
-    while (p + pl < end) {
+    while ((size_t)(end - p) > (size_t)pl) {
         const char *hit = memmem(p, (size_t)(end - p), pat, (size_t)pl);
         if (!hit) return false;
         const char *q = hit + pl;
@@ -388,8 +472,8 @@ static bool json_bool_field(const char *s, size_t n, const char *key, bool def) 
     if (!hit) return def;
     const char *q = hit + pl, *end = s + n;
     while (q < end && (*q == ' ' || *q == '\t' || *q == ':')) ++q;
-    if (q + 4 <= end && memcmp(q, "true", 4) == 0) return true;
-    if (q + 5 <= end && memcmp(q, "false", 5) == 0) return false;
+    if (end - q >= 4 && memcmp(q, "true", 4) == 0) return true;
+    if (end - q >= 5 && memcmp(q, "false", 5) == 0) return false;
     return def;
 }
 
@@ -398,454 +482,530 @@ static size_t portal_json_escape(const char *src, char *dst, size_t cap) {
     for (size_t i = 0; src && src[i] && j + 2 < cap; ++i) {
         unsigned char c = (unsigned char)src[i];
         if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
-        else if (c >= 0x20 && c < 0x7f) dst[j++] = (char)c;
+        else if (c >= 0x20) dst[j++] = (char)c;
     }
     dst[j] = '\0';
     return j;
 }
 
-static bool load_restore_token(const char *state_dir, const char *key, char *out, size_t cap) {
-    if (!state_dir || !state_dir[0] || !key || !key[0]) return false;
-    char path[PATH_MAX];
-    int n = snprintf(path, sizeof path, "%s/portal-grants.json", state_dir);
-    if (n <= 0 || (size_t)n >= sizeof path) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    char buf[16384];
-    ssize_t r = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (r <= 0) return false;
-    buf[r] = '\0';
-    return json_str_field(buf, (size_t)r, key, out, cap) && out[0] != '\0';
+// Only the supervisor reads or rewrites this flat map. A restore consumes its
+// single-use grant *before* showing a dialog, even if the daemon exits mid-flow.
+// A new grant is saved only after OpenPipeWireRemote succeeds.
+static const char *end_quote(const char *s) {
+    while (*s && *s != '"') {
+        if (*s == '\\' && s[1]) ++s;
+        ++s;
+    }
+    return *s ? s : NULL;
 }
 
-static void save_restore_token(const char *state_dir, const char *key, const char *token) {
-    if (!state_dir || !state_dir[0] || !key || !key[0] || !token || !token[0]) return;
-    char path[PATH_MAX], tmp[PATH_MAX + 16];
-    int n = snprintf(path, sizeof path, "%s/portal-grants.json", state_dir);
-    if (n <= 0 || (size_t)n >= sizeof path) return;
-    // Read existing flat map entries if any (preserve other keys).
-    char existing[16384] = {0};
-    int rfd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    ssize_t rlen = 0;
-    if (rfd >= 0) {
-        rlen = read(rfd, existing, sizeof existing - 1);
-        close(rfd);
-        if (rlen < 0) rlen = 0;
-        existing[rlen] = '\0';
-    }
-    char out_buf[16384];
-    size_t pos = 0;
-    out_buf[pos++] = '{';
-    // Copy existing entries except `key`.
-    const char *p = existing;
-    bool first = true;
-    while (p && *p) {
-        const char *q1 = strchr(p, '"');
-        if (!q1) break;
-        const char *q2 = strchr(q1 + 1, '"');
-        if (!q2) break;
-        const char *colon = strchr(q2 + 1, ':');
-        if (!colon) break;
-        const char *v1 = strchr(colon + 1, '"');
-        if (!v1) break;
-        const char *v2 = strchr(v1 + 1, '"');
-        if (!v2) break;
-        size_t kl = (size_t)(q2 - (q1 + 1));
-        size_t vl = (size_t)(v2 - (v1 + 1));
-        if (!(kl == strlen(key) && memcmp(q1 + 1, key, kl) == 0) &&
-            pos + kl + vl + 8 < sizeof out_buf - 512) {
-            if (!first) out_buf[pos++] = ',';
-            first = false;
-            out_buf[pos++] = '"';
-            memcpy(out_buf + pos, q1 + 1, kl); pos += kl;
-            out_buf[pos++] = '"'; out_buf[pos++] = ':'; out_buf[pos++] = '"';
-            memcpy(out_buf + pos, v1 + 1, vl); pos += vl;
-            out_buf[pos++] = '"';
-        }
-        p = v2 + 1;
-    }
-    char ke[256], te[512];
+static bool grant(const char *dir, const char *key, const char *token, char *take) {
+    char path[PATH_MAX], tmp[PATH_MAX + 16], ke[320], te[512];
+    int n = snprintf(path, sizeof path, "%s/portal-grants.json", dir);
+    if (!*dir || !*key || n <= 0 || (size_t)n >= sizeof path) return false;
     portal_json_escape(key, ke, sizeof ke);
     portal_json_escape(token, te, sizeof te);
-    if (pos + strlen(ke) + strlen(te) + 10 < sizeof out_buf) {
-        if (!first) out_buf[pos++] = ',';
-        pos += (size_t)snprintf(out_buf + pos, sizeof out_buf - pos, "\"%s\":\"%s\"", ke, te);
+    char existing[16384] = {0}, out[16384];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && errno != ENOENT) return false;
+    if (fd >= 0) {
+        struct stat st;
+        bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                     (uint64_t)st.st_size < sizeof existing &&
+                     read(fd, existing, (size_t)st.st_size) == st.st_size;
+        close(fd);
+        if (!valid) return false;
     }
-    out_buf[pos++] = '}';
-    out_buf[pos] = '\0';
-
+    size_t pos = 1;
+    out[0] = '{';
+    bool found = false;
+    const char *p = existing;
+    while ((p = strchr(p, '"'))) {
+        const char *k = end_quote(p + 1);
+        const char *colon = k ? strchr(k + 1, ':') : NULL;
+        const char *v = colon ? strchr(colon + 1, '"') : NULL;
+        const char *end = v ? end_quote(v + 1) : NULL;
+        if (!end) return false;
+        if (strlen(ke) == (size_t)(k - p - 1) && !memcmp(p + 1, ke, strlen(ke))) {
+            found = true;
+            if (take) {
+                size_t len = 0;
+                for (++v; v < end && len < 255; ++v) {
+                    if (*v == '\\') ++v;
+                    take[len++] = *v;
+                }
+                take[len] = 0;
+                if (v != end) take[0] = 0;
+            }
+        } else {
+            size_t len = (size_t)(end - p + 1);
+            if (pos + len + 3 > sizeof out) return false;
+            if (pos > 1) out[pos++] = ',';
+            memcpy(out + pos, p, len);
+            pos += len;
+        }
+        p = end + 1;
+    }
+    if (!found && !*te) return !take;
+    if (*te) {
+        n = snprintf(out + pos, sizeof out - pos, "%s\"%s\":\"%s\"", pos > 1 ? "," : "", ke, te);
+        if (n < 0 || (size_t)n + 2 > sizeof out - pos) return false;
+        pos += (size_t)n;
+    }
+    out[pos++] = '}';
     snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
-    int fd = mkostemp(tmp, O_CLOEXEC);
-    if (fd < 0) return;
+#ifdef __linux__
+    fd = mkostemp(tmp, O_CLOEXEC);
+#else
+    fd = mkstemp(tmp);
+#endif
+    if (fd < 0) return false;
     (void)fchmod(fd, 0600);
     size_t wrote = 0;
     while (wrote < pos) {
-        ssize_t w = write(fd, out_buf + wrote, pos - wrote);
+        ssize_t w = write(fd, out + wrote, pos - wrote);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         wrote += (size_t)w;
     }
-    if (close(fd) == 0 && wrote == pos) {
-        if (rename(tmp, path) != 0) unlink(tmp);
+    if (close(fd) == 0 && wrote == pos && rename(tmp, path) == 0) return true;
+    unlink(tmp);
+    return false;
+}
+
+enum Step { CREATE, SELECT_SOURCES, START, OPEN_REMOTE };
+
+static DBusMessage *portal_call(PortalJob *job, enum Step step) {
+    static const char *const methods[] = {"CreateSession", "SelectSources", "Start", "OpenPipeWireRemote"};
+    PortalSession *s = &job->session;
+    char token[33], request[256], rule[512];
+    if (step != CREATE && !object_path(s->session_path)) return NULL;
+    if (step != OPEN_REMOTE) {
+        const char *name = db.bus_get_unique_name(s->conn);
+        if (!unique_name(name)) return NULL;
+        random_token(token);
+        snprintf(request, sizeof request, "/org/freedesktop/portal/desktop/request/1_%s/%s", name + 3, token);
+        if (!object_path(request)) return NULL;
+        int n = snprintf(rule, sizeof rule,
+            "type='signal',sender='%s',interface='%s',member='Response',path='%s'",
+            s->owner, request_iface, request);
+        if (n < 0 || (size_t)n >= sizeof rule) return NULL;
+        DBusMessage *added = bus_call(job, "AddMatch", rule);
+        if (!added) return NULL;
+        db.message_unref(added);
+    }
+    DBusMessage *call = db.message_new_method_call(s->owner, "/org/freedesktop/portal/desktop",
+                                                   "org.freedesktop.portal.ScreenCast", methods[step]);
+    if (!call) return NULL;
+    DBusMessageIter it, dict;
+    db.message_iter_init_append(call, &it);
+    if (step != CREATE) {
+        const char *path = s->session_path;
+        db.message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &path);
+    }
+    if (step == START) {
+        const char *parent = "";
+        db.message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
+    }
+    db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    if (step != OPEN_REMOTE) append_dict_str(&dict, "handle_token", token);
+    if (step == CREATE) {
+        char session_token[33];
+        random_token(session_token);
+        append_dict_str(&dict, "session_handle_token", session_token);
+    } else if (step == SELECT_SOURCES) {
+        append_dict_u32(&dict, "types", job->types);
+        append_dict_bool(&dict, "multiple", 0);
+        append_dict_u32(&dict, "cursor_mode", job->cursor ? 2u : 1u);
+        append_dict_u32(&dict, "persist_mode", 2u);
+        if (*job->token) append_dict_str(&dict, "restore_token", job->token);
+    }
+    db.message_iter_close_container(&it, &dict);
+    int timeout = step == START ? (*job->token ? 15000 : 180000) : 5000;
+    DBusMessage *msg = exchange(job, call, s->owner, step == OPEN_REMOTE ? NULL : request, timeout);
+    if (step == OPEN_REMOTE) return msg;
+    // Match rules belong to this private connection and die with it.
+    uint32_t code = 2;
+    if (msg && db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UINT32)
+        db.message_iter_get_basic(&it, &code);
+    if (code == 0) return msg;
+    if (msg) db.message_unref(msg);
+    if (code == 1) strcpy(job->error, "sharing dialog cancelled");
+    return NULL;
+}
+
+static void portal_run_flow(PortalJob *job) {
+    PortalSession *s = &job->session;
+    job->code = -32002;
+    strcpy(job->error, "libdbus-1.so.3 unavailable on this system");
+    pthread_once(&db_once, load_dbus);
+    if (!db.ok || atomic_load(&job->cancel)) return;
+    if (*job->token && !db.validate_utf8(job->token, NULL)) return;
+
+    DBusError err;
+    db.error_init(&err);
+    s->conn = db.bus_get_private(DBUS_BUS_SESSION, &err);
+    db.error_free(&err);
+    strcpy(job->error, "desktop ScreenCast portal unavailable");
+    if (!s->conn) return;
+    db.connection_set_exit_on_disconnect(s->conn, 0);
+    if (!resolve_owner(job)) return;
+
+    strcpy(job->error, "ScreenCast CreateSession failed");
+    DBusMessage *msg = portal_call(job, CREATE);
+    if (!msg) return;
+    bool valid = extract_dict_str(msg, "session_handle", s->session_path, sizeof s->session_path) &&
+                 object_path(s->session_path);
+    db.message_unref(msg);
+    if (!valid) return;
+
+    job->code = -32000;
+    strcpy(job->error, "SelectSources failed");
+    msg = portal_call(job, SELECT_SOURCES);
+    if (!msg) return;
+    db.message_unref(msg);
+
+    strcpy(job->error, "ScreenCast Start failed or timed out");
+    msg = portal_call(job, START);
+    if (!msg) return;
+    valid = extract_first_stream(msg, &s->node_id, &s->width, &s->height);
+    extract_dict_str(msg, "restore_token", job->replacement, sizeof job->replacement);
+    db.message_unref(msg);
+    if (!valid) { strcpy(job->error, "desktop portal returned no PipeWire stream"); return; }
+
+    strcpy(job->error, "OpenPipeWireRemote failed");
+    msg = portal_call(job, OPEN_REMOTE);
+    if (!msg) return;
+    DBusMessageIter it;
+    if (db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UNIX_FD)
+        db.message_iter_get_basic(&it, &s->pw_fd);
+    db.message_unref(msg);
+    if (s->pw_fd < 0) return;
+    (void)fcntl(s->pw_fd, F_SETFD, FD_CLOEXEC);
+    strcpy(s->key, job->key);
+    job->code = 0;
+}
+
+// The reactor and renderer only copy requests/results under this lock. A
+// supervisor serializes grant-file updates and joins completed workers; no
+// file I/O, D-Bus calls or joins run under portal_lock. Slot zero is reserved
+// for the interactive picker, even when all restore workers are busy.
+static pthread_mutex_t portal_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_t supervisor;
+static bool started, stopping;
+static PortalJob jobs[1 + MAX_RESTORES];
+static PortalSession sessions[PORTAL_MAX];
+static uint64_t next_id = 1;
+static char failed[MAX_FAILED][160];
+static size_t failed_count;
+
+static size_t failed_index(const char *key) {
+    for (size_t i = 0; i < failed_count; ++i)
+        if (!strcmp(failed[i], key)) return i;
+    return failed_count;
+}
+
+static PortalJob *restoring(const char *key) {
+    for (int i = 1; i <= MAX_RESTORES; ++i)
+        if (jobs[i].state != IDLE && !strcmp(jobs[i].key, key)) return &jobs[i];
+    return NULL;
+}
+
+static void *iso_portal_pick(void *arg) {
+    PortalJob *job = arg;
+    portal_run_flow(job);
+    pthread_mutex_lock(&portal_lock);
+    job->state = DONE;
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&portal_lock);
+    return NULL;
+}
+
+static PortalSession *handoff_slot(const char *key) {
+    PortalSession *slot = NULL;
+    for (int i = 0; i < PORTAL_MAX; ++i) {
+        PortalSession *s = &sessions[i];
+        if (!s->id) slot = s;
+        else if (s->pw_fd >= 0 && !strcmp(s->key, key)) return s;
+    }
+    return slot;
+}
+
+// Called by the supervisor with the lock held. Keep the job busy until
+// persistence and handoff agree. Only this thread installs or removes slots.
+static void finish_job(PortalJob *job) {
+    bool pick = job == jobs;
+    PortalSession discard = { .pw_fd = -1 };
+    PortalSession *slot = NULL;
+    bool remembered = false;
+    if (!job->code && !atomic_load(&job->cancel)) {
+        slot = handoff_slot(job->key);
+        if (!slot) {
+            job->code = -32000;
+            strcpy(job->error, "too many active portal sessions");
+        } else {
+            pthread_mutex_unlock(&portal_lock);
+            remembered = grant(job->state_dir, job->key, job->replacement, NULL) && *job->replacement;
+            pthread_mutex_lock(&portal_lock);
+        }
+    }
+    bool cancelled = atomic_load(&job->cancel);
+    size_t index = failed_index(job->key);
+    if (slot && !cancelled) {
+        if (slot->id) discard = *slot;
+        *slot = job->session;
+        slot->id = next_id++;
+        slot->expires = portal_now_ms() + HANDOFF_MS;
+        if (pick) {
+            if (index < failed_count) {
+                --failed_count;
+                if (index != failed_count) strcpy(failed[index], failed[failed_count]);
+            }
+            char source[256];
+            portal_json_escape(job->source, source, sizeof source);
+            snprintf(job->reply, sizeof job->reply,
+                "{\"source\":\"%s\",\"width\":%u,\"height\":%u,\"remembered\":%s,\"after_recording\":[]}",
+                source, slot->width, slot->height, remembered ? "true" : "false");
+        }
     } else {
-        unlink(tmp);
+        discard = job->session;
+        if (!pick && index == failed_count && failed_count < MAX_FAILED)
+            strcpy(failed[failed_count++], job->key);
+        if (pick && !cancelled)
+            snprintf(job->reply, sizeof job->reply, "{\"code\":%d,\"message\":\"screen_pick: %s\"}",
+                     job->code, job->error);
+    }
+    job->session = (PortalSession){ .pw_fd = -1 };
+    if (slot && !cancelled) job->handoff_id = slot->id;
+    if (remembered && cancelled) {
+        pthread_mutex_unlock(&portal_lock);
+        grant(job->state_dir, job->key, "", NULL);
+        pthread_mutex_lock(&portal_lock);
+    }
+    job->state = pick && !cancelled ? REPLY : IDLE;
+    pthread_mutex_unlock(&portal_lock);
+    drop_session(&discard);
+    pthread_mutex_lock(&portal_lock);
+}
+
+static void start_job(PortalJob *job) {
+    pthread_mutex_unlock(&portal_lock);
+    bool ready = job == jobs || (grant(job->state_dir, job->key, "", job->token) && *job->token);
+    bool launched = ready && !atomic_load(&job->cancel) &&
+                    !pthread_create(&job->thread, NULL, iso_portal_pick, job);
+    pthread_mutex_lock(&portal_lock);
+    if (!launched) {
+        job->code = -32000;
+        strcpy(job->error, "could not start portal worker");
+        finish_job(job);
     }
 }
 
-static bool portal_run_flow(const char *key, uint32_t source_types, bool cursor,
-                            const char *restore_in, const char *state_dir,
-                            int timeout_ms, PortalSession *out,
-                            bool *out_remembered, int *out_code, char *err_msg, size_t err_cap) {
-    pthread_once(&db_once, load_dbus);
-    if (!db.ok) {
-        *out_code = -32002;
-        snprintf(err_msg, err_cap, "screen_pick: libdbus-1.so.3 unavailable on this system");
-        return false;
+static void wait_for_change(uint64_t deadline) {
+    if (deadline == UINT64_MAX) {
+        pthread_cond_wait(&changed, &portal_lock);
+        return;
     }
-    DBusError err;
-    db.error_init(&err);
-    DBusConnection *conn = db.bus_get_private(DBUS_BUS_SESSION, &err);
-    if (!conn || db.error_is_set(&err)) {
-        *out_code = -32002;
-        snprintf(err_msg, err_cap, "screen_pick: desktop ScreenCast portal unavailable (%s)",
-            err.message ? err.message : "no D-Bus session bus");
-        db.error_free(&err);
-        if (conn) { db.connection_close(conn); db.connection_unref(conn); }
-        return false;
-    }
-    db.connection_set_exit_on_disconnect(conn, 0);
+#ifdef __linux__
+    struct timespec ts = { (time_t)(deadline / 1000), (long)(deadline % 1000) * 1000000L };
+    pthread_cond_clockwait(&changed, &portal_lock, CLOCK_MONOTONIC, &ts);
+#else
+    uint64_t now = portal_now_ms();
+    if (now >= deadline) return;
+    uint64_t ms = deadline - now;
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    pthread_cond_timedwait_relative_np(&changed, &portal_lock, &ts);
+#endif
+}
 
-    static uint32_t tok_seq = 1;
-    uint32_t seq = __sync_fetch_and_add(&tok_seq, 1);
-    char htok[64], stok[64], req_path[256], match_rule[384], session_path[256] = {0};
+static void *supervise(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&portal_lock);
+    for (;;) {
+        // A disconnect can race completion, before the reactor accepts the
+        // reply. Revoke the unpublished grant and close its handoff as well.
+        PortalJob *pick = jobs;
+        if (pick->state == REPLY && atomic_load(&pick->cancel)) {
+            if (pick->handoff_id) {
+                for (int i = 0; i < PORTAL_MAX; ++i)
+                    if (sessions[i].id == pick->handoff_id) sessions[i].expires = 0;
+                pthread_mutex_unlock(&portal_lock);
+                grant(pick->state_dir, pick->key, "", NULL);
+                pthread_mutex_lock(&portal_lock);
+            }
+            pick->state = IDLE;
+            continue;
+        }
+        uint64_t next = UINT64_MAX, now = portal_now_ms();
+        PortalSession *expired = NULL;
+        for (int i = 0; i < PORTAL_MAX; ++i) {
+            PortalSession *s = &sessions[i];
+            if (!s->id) continue;
+            if (stopping || s->expires <= now) { expired = s; break; }
+            if (s->expires < next) next = s->expires;
+        }
+        if (expired) {
+            if (jobs[0].state == REPLY && jobs[0].handoff_id == expired->id)
+                strcpy(jobs[0].reply, "{\"code\":-32000,\"message\":\"screen_pick: handoff expired\"}");
+            PortalSession old = *expired;
+            *expired = (PortalSession){0};
+            pthread_mutex_unlock(&portal_lock);
+            drop_session(&old);
+            pthread_mutex_lock(&portal_lock);
+            continue;
+        }
+        bool active = false;
+        PortalJob *ready = NULL;
+        for (int i = 0; i <= MAX_RESTORES; ++i) {
+            PortalJob *job = &jobs[i];
+            if (job->state == IDLE || job->state == REPLY) continue;
+            active = true;
+            if (job->state == DONE) { ready = job; break; }
+            // A fresh choice supersedes a restore. Finish disposing of the
+            // old single-use grant before installing a new one for this key.
+            if (job->state == QUEUED && (i || !restoring(job->key))) ready = job;
+        }
+        if (!ready) {
+            if (stopping && !active) break;
+            wait_for_change(next);
+        } else if (ready->state == DONE) {
+            pthread_mutex_unlock(&portal_lock);
+            pthread_join(ready->thread, NULL);
+            pthread_mutex_lock(&portal_lock);
+            finish_job(ready);
+        } else {
+            ready->state = RUNNING;
+            start_job(ready);
+        }
+    }
+    pthread_mutex_unlock(&portal_lock);
+    return NULL;
+}
 
-    // 1. CreateSession
-    snprintf(htok, sizeof htok, "iso_cs_%u_%u", (unsigned)getpid(), seq);
-    snprintf(stok, sizeof stok, "iso_s_%u_%u", (unsigned)getpid(), seq);
-    make_request_path(conn, htok, req_path, sizeof req_path);
-    snprintf(match_rule, sizeof match_rule,
-        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", req_path);
-    db.bus_add_match(conn, match_rule, &err);
-    if (db.error_is_set(&err)) {
-        *out_code = -32002;
-        snprintf(err_msg, err_cap, "screen_pick: D-Bus match failed (%s)", err.message ? err.message : "");
-        db.error_free(&err);
-        db.connection_close(conn); db.connection_unref(conn);
-        return false;
+static bool enqueue(PortalJob *job, const char *key, const char *dir, uint32_t types, bool cursor) {
+    if (stopping) return false;
+    if (!started) {
+        if (pthread_create(&supervisor, NULL, supervise, NULL)) return false;
+        started = true;
     }
-    DBusMessage *call = db.message_new_method_call(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.ScreenCast", "CreateSession");
-    DBusMessageIter it, dict;
-    db.message_iter_init_append(call, &it);
-    db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
-    append_dict_str(&dict, "handle_token", htok);
-    append_dict_str(&dict, "session_handle_token", stok);
-    db.message_iter_close_container(&it, &dict);
-    DBusMessage *rep = db.connection_send_with_reply_and_block(conn, call, 5000, &err);
-    db.message_unref(call);
-    if (!rep || db.error_is_set(&err)) {
-        *out_code = -32002;
-        snprintf(err_msg, err_cap, "screen_pick: ScreenCast CreateSession failed (%s)",
-            err.message ? err.message : "portal not running");
-        db.error_free(&err);
-        if (rep) db.message_unref(rep);
-        db.bus_remove_match(conn, match_rule, NULL);
-        db.connection_close(conn); db.connection_unref(conn);
-        return false;
-    }
-    db.message_unref(rep);
-
-    uint32_t resp_code = 2;
-    DBusMessage *sig = wait_portal_response(conn, req_path, 5000, &resp_code);
-    db.bus_remove_match(conn, match_rule, NULL);
-    if (!sig || resp_code != 0 || !extract_dict_str(sig, "session_handle", session_path, sizeof session_path)) {
-        if (sig) db.message_unref(sig);
-        *out_code = -32002;
-        snprintf(err_msg, err_cap, "screen_pick: ScreenCast CreateSession rejected (response %u)", resp_code);
-        db.connection_close(conn); db.connection_unref(conn);
-        return false;
-    }
-    db.message_unref(sig);
-
-    // 2. SelectSources
-    seq = __sync_fetch_and_add(&tok_seq, 1);
-    snprintf(htok, sizeof htok, "iso_ss_%u_%u", (unsigned)getpid(), seq);
-    make_request_path(conn, htok, req_path, sizeof req_path);
-    snprintf(match_rule, sizeof match_rule,
-        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", req_path);
-    db.bus_add_match(conn, match_rule, &err);
-    db.error_free(&err);
-
-    call = db.message_new_method_call(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.ScreenCast", "SelectSources");
-    const char *spath_ptr = session_path;
-    db.message_iter_init_append(call, &it);
-    db.message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &spath_ptr);
-    db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
-    append_dict_str(&dict, "handle_token", htok);
-    append_dict_u32(&dict, "types", source_types);
-    append_dict_bool(&dict, "multiple", 0);
-    append_dict_u32(&dict, "cursor_mode", cursor ? 2u : 1u);
-    append_dict_u32(&dict, "persist_mode", 2u);
-    if (restore_in && restore_in[0]) append_dict_str(&dict, "restore_token", restore_in);
-    db.message_iter_close_container(&it, &dict);
-    rep = db.connection_send_with_reply_and_block(conn, call, 5000, &err);
-    db.message_unref(call);
-    if (!rep || db.error_is_set(&err)) {
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: SelectSources failed (%s)", err.message ? err.message : "");
-        db.error_free(&err);
-        if (rep) db.message_unref(rep);
-        db.bus_remove_match(conn, match_rule, NULL);
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    db.message_unref(rep);
-
-    resp_code = 2;
-    sig = wait_portal_response(conn, req_path, 5000, &resp_code);
-    db.bus_remove_match(conn, match_rule, NULL);
-    if (!sig || resp_code != 0) {
-        if (sig) db.message_unref(sig);
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: SelectSources rejected (response %u)", resp_code);
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    db.message_unref(sig);
-
-    // 3. Start
-    seq = __sync_fetch_and_add(&tok_seq, 1);
-    snprintf(htok, sizeof htok, "iso_st_%u_%u", (unsigned)getpid(), seq);
-    make_request_path(conn, htok, req_path, sizeof req_path);
-    snprintf(match_rule, sizeof match_rule,
-        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", req_path);
-    db.bus_add_match(conn, match_rule, &err);
-    db.error_free(&err);
-
-    call = db.message_new_method_call(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.ScreenCast", "Start");
-    const char *parent_win = "";
-    db.message_iter_init_append(call, &it);
-    db.message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &spath_ptr);
-    db.message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent_win);
-    db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
-    append_dict_str(&dict, "handle_token", htok);
-    db.message_iter_close_container(&it, &dict);
-    rep = db.connection_send_with_reply_and_block(conn, call, 5000, &err);
-    db.message_unref(call);
-    if (!rep || db.error_is_set(&err)) {
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: Start failed (%s)", err.message ? err.message : "");
-        db.error_free(&err);
-        if (rep) db.message_unref(rep);
-        db.bus_remove_match(conn, match_rule, NULL);
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    db.message_unref(rep);
-
-    resp_code = 2;
-    sig = wait_portal_response(conn, req_path, timeout_ms, &resp_code);
-    db.bus_remove_match(conn, match_rule, NULL);
-    if (!sig || resp_code != 0) {
-        if (sig) db.message_unref(sig);
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "%s", resp_code == 1
-            ? "screen_pick: sharing dialog cancelled"
-            : "screen_pick: ScreenCast Start failed or timed out");
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    uint32_t node_id = 0, w = 0, h = 0;
-    bool got_stream = extract_first_stream(sig, &node_id, &w, &h);
-    char new_token[256] = {0};
-    bool got_token = extract_dict_str(sig, "restore_token", new_token, sizeof new_token) && new_token[0] != '\0';
-    db.message_unref(sig);
-    if (!got_stream) {
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: desktop portal returned no PipeWire stream");
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    if (got_token && state_dir && state_dir[0]) save_restore_token(state_dir, key, new_token);
-    *out_remembered = got_token;
-
-    // 4. OpenPipeWireRemote
-    call = db.message_new_method_call(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote");
-    db.message_iter_init_append(call, &it);
-    db.message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &spath_ptr);
-    db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
-    db.message_iter_close_container(&it, &dict);
-    rep = db.connection_send_with_reply_and_block(conn, call, 5000, &err);
-    db.message_unref(call);
-    if (!rep || db.error_is_set(&err)) {
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: OpenPipeWireRemote failed (%s)", err.message ? err.message : "");
-        db.error_free(&err);
-        if (rep) db.message_unref(rep);
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    int pw_fd = -1;
-    if (db.message_iter_init(rep, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UNIX_FD) {
-        db.message_iter_get_basic(&it, &pw_fd);
-    }
-    db.message_unref(rep);
-    if (pw_fd < 0) {
-        *out_code = -32000;
-        snprintf(err_msg, err_cap, "screen_pick: OpenPipeWireRemote returned no PipeWire descriptor");
-        close_dbus_session(conn, session_path);
-        return false;
-    }
-    (void)fcntl(pw_fd, F_SETFD, FD_CLOEXEC);
-
-    memset(out, 0, sizeof *out);
-    out->used = true;
-    out->claimed = false;
-    snprintf(out->key, sizeof out->key, "%s", key);
-    out->conn = conn;
-    snprintf(out->session_path, sizeof out->session_path, "%s", session_path);
-    out->pw_fd = pw_fd;
-    out->node_id = node_id;
-    out->width = w;
-    out->height = h;
+    memset(job, 0, sizeof *job);
+    atomic_init(&job->cancel, false);
+    job->session.pw_fd = -1;
+    job->state = QUEUED;
+    strcpy(job->key, key);
+    strcpy(job->state_dir, dir);
+    job->types = types;
+    job->cursor = cursor;
+    pthread_cond_signal(&changed);
     return true;
 }
 
-uint64_t iso_portal_pick(const uint8_t *args, size_t alen, uint8_t *out, size_t cap) {
+uint64_t iso_portal_pick_start(const uint8_t *args, size_t alen, uint8_t *out, size_t cap) {
     if (!args || !out || cap < 128) return 0;
-    char source[128] = {0}, kind[32] = {0}, key[160] = {0}, state_dir[PATH_MAX] = {0};
-    (void)json_str_field((const char *)args, alen, "source", source, sizeof source);
-    (void)json_str_field((const char *)args, alen, "kind", kind, sizeof kind);
-    (void)json_str_field((const char *)args, alen, "key", key, sizeof key);
-    (void)json_str_field((const char *)args, alen, "state_dir", state_dir, sizeof state_dir);
-    bool cursor = json_bool_field((const char *)args, alen, "cursor", true);
-    uint32_t types = strcmp(kind, "window") == 0 ? 2u : 1u;
-
-    PortalSession sess;
-    bool remembered = false;
-    int code = -32002;
-    char errmsg[384] = {0};
-    if (!portal_run_flow(key, types, cursor, NULL, state_dir, 180000, &sess, &remembered, &code, errmsg, sizeof errmsg)) {
-        char esc[512];
-        portal_json_escape(errmsg, esc, sizeof esc);
-        int n = snprintf((char *)out, cap, "{\"code\":%d,\"message\":\"%s\"}", code, esc);
-        return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
-    }
-
+    char source[128], kind[32], key[160], dir[PATH_MAX];
+    const char *json = (const char *)args;
+    if (!json_str_field(json, alen, "source", source, sizeof source) ||
+        !json_str_field(json, alen, "kind", kind, sizeof kind) ||
+        !json_str_field(json, alen, "key", key, sizeof key) || !*key ||
+        !json_str_field(json, alen, "state_dir", dir, sizeof dir))
+        return snprintf((char *)out, cap, "{\"code\":-32602,\"message\":\"screen_pick: invalid source or path\"}");
+    bool cursor = json_bool_field(json, alen, "cursor", true);
+    const char *reply = "{}";
     pthread_mutex_lock(&portal_lock);
-    // Replace any unclaimed handoff for the same key.
-    int slot = -1;
-    for (int i = 0; i < PORTAL_MAX; ++i) {
-        if (portal_sessions[i].used && !portal_sessions[i].claimed &&
-            strcmp(portal_sessions[i].key, key) == 0) {
-            drop_session_locked(&portal_sessions[i]);
-            slot = i;
-            break;
-        }
+    if (jobs[0].state != IDLE) {
+        reply = "{\"code\":-32001,\"message\":\"screen_pick: another sharing dialog is already open\"}";
+    } else if (enqueue(jobs, key, dir, !strcmp(kind, "window") ? 2u : 1u, cursor)) {
+        strcpy(jobs[0].source, source);
+        PortalJob *other = restoring(key);
+        if (other) atomic_store(&other->cancel, true);
+    } else {
+        reply = "{\"code\":-32000,\"message\":\"screen_pick: could not start portal supervisor\"}";
     }
-    if (slot < 0) {
-        for (int i = 0; i < PORTAL_MAX; ++i) {
-            if (!portal_sessions[i].used) { slot = i; break; }
-        }
-    }
-    if (slot < 0) {
-        pthread_mutex_unlock(&portal_lock);
-        close(sess.pw_fd);
-        close_dbus_session(sess.conn, sess.session_path);
-        int n = snprintf((char *)out, cap, "{\"code\":-32000,\"message\":\"screen_pick: too many active portal sessions\"}");
-        return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
-    }
-    sess.id = portal_seq++;
-    portal_sessions[slot] = sess;
     pthread_mutex_unlock(&portal_lock);
+    return snprintf((char *)out, cap, "%s", reply);
+}
 
-    char src_esc[256];
-    portal_json_escape(source, src_esc, sizeof src_esc);
-    int n = snprintf((char *)out, cap,
-        "{\"source\":\"%s\",\"width\":%u,\"height\":%u,\"remembered\":%s,\"after_recording\":[]}",
-        src_esc, sess.width, sess.height, remembered ? "true" : "false");
-    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+uint64_t iso_portal_pick_poll(uint8_t *out, size_t cap) {
+    if (!out || cap < sizeof jobs[0].reply) return 0;
+    pthread_mutex_lock(&portal_lock);
+    bool done = jobs[0].state == REPLY && !atomic_load(&jobs[0].cancel);
+    int n = snprintf((char *)out, cap, "%s", done ? jobs[0].reply : "null");
+    if (done) jobs[0].state = IDLE;
+    pthread_mutex_unlock(&portal_lock);
+    return (uint64_t)n;
+}
+
+void iso_portal_pick_cancel(void) {
+    pthread_mutex_lock(&portal_lock);
+    if (jobs[0].state != IDLE) atomic_store(&jobs[0].cancel, true);
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&portal_lock);
 }
 
 bool iso_portal_claim(const uint8_t *key_b, size_t klen, uint32_t kind, bool cursor,
                       const uint8_t *dir_b, size_t dlen,
                       int32_t *out_fd, uint32_t *out_node, uint64_t *out_session) {
-    if (!key_b || !klen || klen >= 160 || !out_fd || !out_node || !out_session) return false;
-    char key[160], state_dir[PATH_MAX] = {0};
+    if (!key_b || !klen || klen >= 160 || memchr(key_b, 0, klen) ||
+        !dir_b || dlen >= PATH_MAX || memchr(dir_b, 0, dlen) ||
+        !out_fd || !out_node || !out_session) return false;
+    char key[160], dir[PATH_MAX];
     memcpy(key, key_b, klen);
-    key[klen] = '\0';
-    if (dir_b && dlen > 0 && dlen < sizeof state_dir) {
-        memcpy(state_dir, dir_b, dlen);
-        state_dir[dlen] = '\0';
-    }
+    key[klen] = 0;
+    memcpy(dir, dir_b, dlen);
+    dir[dlen] = 0;
 
-    // 1. Try an unclaimed handoff from screen_pick.
+    bool claimed = false;
     pthread_mutex_lock(&portal_lock);
+    if (stopping || (jobs[0].state != IDLE && !strcmp(jobs[0].key, key)) || restoring(key)) goto done;
     for (int i = 0; i < PORTAL_MAX; ++i) {
-        PortalSession *s = &portal_sessions[i];
-        if (s->used && !s->claimed && strcmp(s->key, key) == 0 && s->pw_fd >= 0) {
-            s->claimed = true;
-            *out_fd = s->pw_fd;
-            s->pw_fd = -1; // caller owns and closes after capture.pipewire.open
-            *out_node = s->node_id;
-            *out_session = s->id;
-            pthread_mutex_unlock(&portal_lock);
-            return true;
-        }
+        PortalSession *s = &sessions[i];
+        if (!s->id || s->pw_fd < 0 || strcmp(s->key, key) || s->expires <= portal_now_ms()) continue;
+        *out_fd = s->pw_fd;
+        *out_node = s->node_id;
+        *out_session = s->id;
+        s->pw_fd = -1; // caller closes the FD after PipeWire duplicates it
+        s->expires = UINT64_MAX;
+        claimed = true;
+        goto done;
     }
+    // Fail closed if the negative cache is full. Fresh picks still work.
+    if (failed_count == MAX_FAILED || failed_index(key) != failed_count || !handoff_slot(key)) goto done;
+    for (int i = 1; i <= MAX_RESTORES; ++i) {
+        if (jobs[i].state != IDLE) continue;
+        enqueue(&jobs[i], key, dir, kind == 1u ? 2u : 1u, cursor);
+        break;
+    }
+done:
     pthread_mutex_unlock(&portal_lock);
-
-    // 2. Otherwise try restoring silently from a saved restore_token.
-    char saved_token[256] = {0};
-    if (!load_restore_token(state_dir, key, saved_token, sizeof saved_token)) return false;
-
-    PortalSession sess;
-    bool remembered = false;
-    int code = 0;
-    char errmsg[256] = {0};
-    uint32_t types = (kind == 1u) ? 2u : 1u; // 0=display, 1=window
-    if (!portal_run_flow(key, types, cursor, saved_token, state_dir, 15000, &sess, &remembered, &code, errmsg, sizeof errmsg)) {
-        return false;
-    }
-    pthread_mutex_lock(&portal_lock);
-    int slot = -1;
-    for (int i = 0; i < PORTAL_MAX; ++i) {
-        if (!portal_sessions[i].used) { slot = i; break; }
-    }
-    if (slot < 0) {
-        pthread_mutex_unlock(&portal_lock);
-        close(sess.pw_fd);
-        close_dbus_session(sess.conn, sess.session_path);
-        return false;
-    }
-    sess.claimed = true;
-    sess.id = portal_seq++;
-    *out_fd = sess.pw_fd;
-    sess.pw_fd = -1;
-    *out_node = sess.node_id;
-    *out_session = sess.id;
-    portal_sessions[slot] = sess;
-    pthread_mutex_unlock(&portal_lock);
-    return true;
+    return claimed;
 }
 
-void iso_portal_release(uint64_t session_id) {
-    if (!session_id) return;
+void iso_portal_release(uint64_t id) {
+    if (!id) return;
     pthread_mutex_lock(&portal_lock);
     for (int i = 0; i < PORTAL_MAX; ++i) {
-        if (portal_sessions[i].used && portal_sessions[i].id == session_id) {
-            drop_session_locked(&portal_sessions[i]);
+        if (sessions[i].id == id) {
+            sessions[i].expires = 0;
+            pthread_cond_signal(&changed);
             break;
         }
     }
+    pthread_mutex_unlock(&portal_lock);
+}
+
+void iso_portal_shutdown(void) {
+    pthread_mutex_lock(&portal_lock);
+    stopping = true;
+    for (int i = 0; i <= MAX_RESTORES; ++i)
+        if (jobs[i].state != IDLE) atomic_store(&jobs[i].cancel, true);
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&portal_lock);
+    if (started) pthread_join(supervisor, NULL);
+    pthread_mutex_lock(&portal_lock);
+    jobs[0].state = IDLE;
+    failed_count = 0;
+    started = stopping = false;
     pthread_mutex_unlock(&portal_lock);
 }
 
