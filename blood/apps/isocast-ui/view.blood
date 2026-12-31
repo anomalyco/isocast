@@ -19,13 +19,15 @@ pub fn window(m: Model, mut v: ui.View<Msg>, wide: f32, tall: f32) {
         v.col("main", ui.Box { h: .Fill }) { mut v =>
             titlebar(m, mut v, p)
             hairline(mut v, "title-line", p.line)
-            desk_view(m, mut v, p, wide, tall - CHROME)
+            desk_view(m, mut v, p, wide - m.side(), tall - CHROME)
             hairline(mut v, "status-line", p.line)
             status_bar(m, mut v, p)
         }
-        menus(m, mut v, p, wide, tall)
+        inspector(m, mut v, p, wide, tall)
+        menus(m, mut v, p, wide - m.side(), tall)
         palette(m, mut v, p, wide)
         if !(m.sheet is .None) { modal(m, mut v, p) }
+        pick_list(m, mut v, p, wide, tall)
         quit_card(m, mut v, p, wide, tall)
     }
     keys(m, mut v)
@@ -35,6 +37,10 @@ priv fn keys(m: Model, mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     // While quitting is being asked about, only its answers have keys.
     if m.leaving_app is .Asking | .Stopping { return }
+    // A hotkey being recorded gets every key first.
+    if !m.set.recording.is_empty() { return }
+    v.key(.Char { ch: 44u32 }, cmd, .Settings)
+    hotkeys(m, mut v, m.sheet is .None && m.pick.is_none())
     v.key(.Char { ch: 122u32 }, cmd, .Undo)
     v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, .Redo)
     v.key(.Char { ch: 107u32 }, cmd, .Desk(.Palette))
@@ -43,22 +49,27 @@ priv fn keys(m: Model, mut v: ui.View<Msg>) {
     if m.studio { v.key(.Enter, cmd, .Take) }
     for i in 0..std.num.min(m.scenes.len(), 9) { v.key(.Char { ch: 49u32 + i.to_u32() }, cmd, .Select(m.scenes[i].id.clone())) }
     for i in 0..std.num.min(m.desk.layouts.len(), 9) { v.key(.Char { ch: 49u32 + i.to_u32() }, ui.Mods { ctrl: true }, .Desk(.Open(i))) }
-    if m.sheet is .None { v.key(.Escape, ui.Mods {}, .Desk(.Escape)) }
+    if m.sheet is .None && m.pick.is_none() { v.key(.Escape, ui.Mods {}, if !m.ed.ask.is_empty() { .Ed(.Ask("")) } else if !m.ed.open.is_empty() && !m.desk.palette && m.desk.menu is .None { .Ed(.Shut) } else { .Desk(.Escape) }) }
 }
 
 /// The scrim under the titlebar: a click on it closes the sheet, Escape too.
 priv fn modal(m: Model, mut v: ui.View<Msg>, p: Pal) {
     v.col("layer", ui.Box { h: .Fill, pad: ui.Insets { top: DESK_Y } }) { mut v =>
-        let scrim = v.style(ui.Style { bg: .Some(p.canvas.with_alpha(0.86)), overlay: true, blocks_input: true })
+        let scrim = v.style(ui.Style { bg: .Some(p.canvas.with_alpha(0.82)), overlay: true, blocks_input: true })
         v.stack("scrim", ui.Box { h: .Fill, style: scrim }) { mut v =>
             block(mut v, "backdrop", .Fill, .Fill, ui.Color.clear(), 0.0)
             v.on_click(.Close)
             v.decorative()
-            if m.leaving_app is .None { v.key(.Escape, ui.Mods {}, .Close) }
+            if m.leaving_app is .None && m.pick.is_none() && m.set.recording.is_empty() { v.key(.Escape, ui.Mods {}, .Close) }
             match m.sheet {
                 .Templates => templates_sheet(m, mut v, p)
                 .Connect => connect_sheet(m, mut v, p)
                 .Slides => slides_sheet(m, mut v, p)
+                .Settings => settings_sheet(m, mut v, p)
+                .Wizard => wizard_sheet(m, mut v, p)
+                .AddSource => add_sheet(m, mut v, p)
+                .History => history_sheet(m, mut v, p)
+                .Takes => takes_sheet(m, mut v, p)
                 .None => {}
             }
         }
@@ -70,12 +81,14 @@ priv fn titlebar(m: Model, mut v: ui.View<Msg>, p: Pal) {
     v.stack("title", ui.Box { h: .Fixed { pt: TITLE }, style: bar }) { mut v =>
         v.row("left", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: LIGHTS_CLEAR } }) { mut v =>
             say(mut v, "collection", if m.offline() && m.scenes.is_empty() { "Isocast" } else { m.collection }, strong(), p.ink)
-            if m.mode is .Live && m.connected { say(mut v, "link", "Connected", small(), p.faint) }
+            if m.offline() { say(mut v, "link", if m.engine is .Down { "Offline" } else { "Starting…" }, small(), p.dim) }
         }
         v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => switcher(m, mut v, p) }
         v.row("right", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 2.0, pad: ui.Insets { right: 5.0 } }) { mut v =>
             symbol(mut v, p, "theme", if m.desk.daylight { "moon" } else { "sun.max" }, p.dim, .Desk(.Daylight))
             symbol(mut v, p, "find", "command", p.dim, .Desk(.Palette))
+            symbol(mut v, p, "settings", "gearshape", p.dim, .Settings)
+            v.describe_label("Settings")
             v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
             button(mut v, p, "edit", if m.desk.edit { "Done" } else { "Edit layout" }, if m.desk.edit { .Blue } else { .Plain }, .Fixed { pt: 80.0 }, 22.0, !m.desk.locked, .Desk(.Edit))
         }
@@ -944,7 +957,13 @@ test "Cmd+Z undoes an added source, and a fader drags, commits and resets on dou
         let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
         settle(mut w, m, mut sh)
         assert click(mut w, mut m, mut sh, dock_id(m, .Sources).child("list").child("foot").child("add"))
-        assert m.sources.len() == 6 && findings(w) == 0
+        assert m.sheet is .AddSource && findings(w) == 0
+        let sheet = at(["app", "layer", "scrim", "center", "sheet", "body"])
+        assert click(mut w, mut m, mut sh, sheet.child("kinds").index(8)) && m.ed.kind == "text"
+        press(mut w, mut m, mut sh, [ui.Input.Commit { text: "Welcome" }])
+        assert m.ed.text == "Welcome" && findings(w) == 0
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Enter, mods: ui.Mods {} }])
+        assert m.sheet is .None && m.sources.len() == 6 && findings(w) == 0
         press(mut w, mut m, mut sh, [ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }])
         assert m.sources.len() == 5 && m.undo.is_empty()
         let .Some(f) = w.rect_of(dock_id(m, .Mixer).child("mixer").child("rows").child("r").index(0).index(0).child("strip").child("fader")) else { assert false; return }

@@ -1,0 +1,437 @@
+/// Setup values by path, and the controls that read and change them: the rows,
+/// fields, segments and pop-up lists Settings, the wizard and the inspector share.
+/// A path has `/` between its steps, like `recording/program/encoder/codec`; a step
+/// like `sources@mic` is the row with that id in a list the setup patch keys.
+/// Every control says where its value goes with one string, `set:PATH` for the
+/// Settings draft or `edit:PATH` for the show itself; `give` is the one place that
+/// knows them all.
+namespace isocast_ui
+
+/// The last answer to a call, for the views that show it.
+pub struct Answer { pub method: str, pub value: std.json.Value }
+/// What's in a field that hasn't gone anywhere yet, or doesn't read as a number.
+pub struct Typed { pub to: str, pub text: str, pub number: bool = false }
+pub struct Choice { pub label: str, pub value: std.json.Value, pub on: bool = false, pub grave: bool = false }
+/// The open pop-up list, hanging from the control that opened it.
+pub struct Pick { pub to: str, pub list: Vec<Choice>, pub x: f32, pub y: f32, pub w: f32, pub sel: u64 = 0 }
+
+pub enum FormMsg {
+    Typed { to: str, text: str }, Number { to: str, text: str }, Put { to: str, value: std.json.Value }, Commit,
+    Open { to: str, x: f32, y: f32, w: f32 }, Choose(u64), Step(i64), Take, Shut,
+}
+
+/// Whether typing for `to` rests before it goes out, because it changes the show and not a draft.
+priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" }
+
+/// How long typing rests before a change to the show goes out.
+pub const TYPING_MS: u64 = 600
+
+pub fn Model.told(m: Model, method: str) -> std.json.Value {
+    if (m.answers.find_index { a => a.method == method }) is .Some(i) { m.answers[i].value.clone() } else { std.json.Value.Null }
+}
+
+pub fn learn(mut m: Model, method: str, value: std.json.Value) {
+    if (m.answers.find_index { a => a.method == method }) is .Some(i) { m.answers[i].value = value.clone() } else { m.answers.push(Answer { method: method.clone(), value: value.clone() }) }
+}
+
+/// Whether the engine says it can do `method`. The sample can do them all.
+pub fn Model.can(m: Model, method: str) -> bool { m.mode is .Demo || m.caps.contains(method) }
+
+priv fn row_key(list: str) -> str { match list { "sources" | "scenes" | "canvases" | "destinations" => "id", "items" => "source", _ => "" } }
+
+priv fn step_into(v: std.json.Value, step: str) -> std.json.Value {
+    if (try std.text.split_once(step, "@")) is .Ok(p) {
+        let key = row_key(p.before)
+        for row in isocast.proto.items(isocast.proto.get(v, p.before)) { if isocast.proto.text(row, key, "") == p.after { return row.clone() } }
+        return std.json.Value.Null
+    }
+    isocast.proto.get(v, step)
+}
+
+pub fn look_up(v: std.json.Value, path: str) -> std.json.Value {
+    let steps = path.split("/")
+    let at = step_into(v, steps[0])
+    for i in 1..steps.len() { at = step_into(at, steps[i]) }
+    at
+}
+
+/// `value` at `path`, as a patch.
+pub fn nest(path: str, value: std.json.Value) -> std.json.Value {
+    let steps = path.split("/")
+    let v = value.clone()
+    for back in 0..steps.len() {
+        let step = steps[steps.len() - 1 - back]
+        v = if (try std.text.split_once(step, "@")) is .Ok(p) { jo([(p.before.clone(), ja([with_id(row_key(p.before), p.after, v)]))]) } else { jo([(step.clone(), v)]) }
+    }
+    v
+}
+
+/// `row` with its id first. Nulls stay: in a patch they mean something.
+priv fn with_id(key: str, id: str, row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, js(id))
+    if row is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != key { out.push(keys.get(i), values.get(i)) } } }
+    out.finish()
+}
+
+/// One patch that does what `a` and then `b` would.
+pub fn compose(a: std.json.Value, b: std.json.Value, field: str) -> std.json.Value {
+    let key = row_key(field)
+    if !key.is_empty() && a.is_array() && b.is_array() && b.len() > 0 {
+        let rows = isocast.proto.items(a)
+        for r in isocast.proto.items(b) {
+            let id = isocast.proto.text(r, key, "")
+            if (rows.find_index { x => isocast.proto.text(x, key, "") == id }) is .Some(i) { rows[i] = if isocast.proto.flag(r, "remove", false) { r.clone() } else { compose(rows[i], r, "") } } else { rows.push(r.clone()) }
+        }
+        return ja(rows)
+    }
+    let .Object { keys: old, values: had } = a else { return b.clone() }
+    let .Object { keys, values } = b else { return b.clone() }
+    let out = std.json.object()
+    for i in 0..old.len() {
+        let k = old.get(i)
+        if b.get_view(k).is_none() { out.push(k, had.get(i)) } else { out.push(k, compose(had.get(i), isocast.proto.get(b, k), k)) }
+    }
+    for i in 0..keys.len() { if a.get_view(keys.get(i)).is_none() { out.push(keys.get(i), values.get(i)) } }
+    out.finish()
+}
+
+/// The part of a patch that would change `base`; `.None` when it wouldn't.
+pub fn news(base: std.json.Value, p: std.json.Value, field: str) -> Option<std.json.Value> {
+    let key = row_key(field)
+    if !key.is_empty() && p.is_array() && base.is_array() && p.len() > 0 {
+        let rows: Vec<std.json.Value> = []
+        for r in isocast.proto.items(p) {
+            let id = isocast.proto.text(r, key, "")
+            let was = (isocast.proto.items(base).find { x => isocast.proto.text(x, key, "") == id }) ?? std.json.Value.Null
+            if isocast.proto.flag(r, "remove", false) || was.is_null() { if !was.is_null() || !isocast.proto.flag(r, "remove", false) { rows.push(r.clone()) } }
+            else if news(was, r, "") is .Some(x) { rows.push(with_id(key, id, x)) }
+        }
+        return if rows.is_empty() { .None } else { .Some(ja(rows)) }
+    }
+    if p is .Object { keys, values } {
+        let out = std.json.object()
+        let n = 0u64
+        for i in 0..keys.len() { if news(isocast.proto.get(base, keys.get(i)), values.get(i), keys.get(i)) is .Some(x) { out.push(keys.get(i), x); n += 1 } }
+        return if n == 0 { .None } else { .Some(out.finish()) }
+    }
+    if p == base { .None } else { .Some(p.clone()) }
+}
+
+priv fn split_to(to: str) -> (str, str) { if (try std.text.split_once(to, ":")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (to.clone(), "") } }
+
+priv fn put_msg(to: str, move value: std.json.Value) -> Msg { .Form(.Put { to: to.clone(), value }) }
+/// A button that makes one call, for its answer or for what it does.
+priv fn call_msg(method: str, move params: std.json.Value) -> Msg { .Form(.Put { to: "call:$method", value: params }) }
+
+/// A value as a field shows it: 60, not 60.0.
+priv fn plain(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.is_null() { return "" }
+    let text = v.encode()
+    if text.ends_with(".0") { text[0..(text.len() - 2)].clone() } else { text }
+}
+
+/// Points on a canvas, which are whole.
+priv fn whole(n: f64) -> std.json.Value { jn(n.round().to_i64()) }
+
+priv fn typed_in(m: Model, to: str) -> Option<u64> { m.typing.find_index { t => t.to == to } }
+
+priv fn keep_typing(mut m: Model, to: str, text: str, number: bool) {
+    let t = Typed { to: to.clone(), text: text.clone(), number }
+    if typed_in(m, to) is .Some(i) { m.typing[i] = t } else { m.typing.push(t) }
+    m.typed_ms = std.num.max(m.now_ms, 1)
+}
+
+/// What a field's text means: a number, or nothing at all when it's empty.
+priv fn read_number(text: str) -> Option<std.json.Value> {
+    let t = text.trim().clone()
+    if t.is_empty() { return .Some(std.json.Value.Null) }
+    let whole: Option<i64> = try std.num.parse_i64(t)
+    if whole is .Some(n) { return .Some(jn(n)) }
+    let real: Option<f64> = try std.num.parse_f64(t)
+    if real is .Some(x) { .Some(jn(x)) } else { .None }
+}
+
+/// Sends what's been typed about the show itself; the Settings draft already has its own.
+pub fn commit_typing(mut m: Model, mut out: Vec<Cmd>) {
+    let all = std.mem.take(mut m.typing)
+    for t in all {
+        if t.to.starts_with("set:") { m.typing.push(t.clone()); continue }
+        let value = if t.number { read_number(t.text) ?? continue } else { js(t.text) }
+        give(mut m, mut out, t.to, value)
+    }
+}
+
+/// Whether something typed is waiting to go out.
+pub fn Model.typing_soon(m: Model) -> bool { m.typing.any { t => !t.to.starts_with("set:") } }
+
+pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
+    match move msg {
+        .Typed { to, text } => {
+            if waits(to) { keep_typing(mut m, to, text, false) } else { give(mut m, mut out, to, js(text)) }
+        }
+        .Number { to, text } => {
+            keep_typing(mut m, to, text, true)
+            if to.starts_with("set:") && read_number(text) is .Some(x) { give(mut m, mut out, to, x) } else { settle_draft(mut m) }
+        }
+        .Put { to, value } => { commit_typing(mut m, mut out); give(mut m, mut out, to, value) }
+        .Commit => commit_typing(mut m, mut out)
+        .Open { to, x, y, w } => {
+            let same = m.pick is .Some(k) && k.to == to
+            m.pick = .None
+            if same { return }
+            commit_typing(mut m, mut out)
+            let list = choices(m, to)
+            let sel = (list.find_index { c => c.on }) ?? 0
+            if !list.is_empty() { m.pick = .Some(Pick { to, list, x, y, w, sel }) }
+        }
+        .Choose(i) => choose(mut m, mut out, i)
+        .Take => { let i = if m.pick is .Some(k) { k.sel } else { return }; choose(mut m, mut out, i) }
+        .Step(by) => {
+            let .Some(k) = m.pick.clone() else { return }
+            let n = k.list.len().to_i64()
+            m.pick = .Some(Pick { sel: ((k.sel.to_i64() + by + n) % n).to_u64(), ..k })
+        }
+        .Shut => m.pick = .None
+    }
+}
+
+priv fn choose(mut m: Model, mut out: Vec<Cmd>, i: u64) {
+    let .Some(k) = m.pick.clone() else { return }
+    m.pick = .None
+    if i < k.list.len() { give(mut m, mut out, k.to, k.list[i].value) }
+}
+
+/// Sends one value where its control says it goes.
+pub fn give(mut m: Model, mut out: Vec<Cmd>, to: str, value: std.json.Value) {
+    let (kind, rest) = split_to(to)
+    match kind {
+        "set" => draft(mut m, rest, value)
+        "edit" => edit_show(mut m, mut out, rest, value)
+        "wiz" => wizard_put(mut m, rest, value)
+        "call" => {
+            if m.mode is .Demo { sample_call(mut m, rest, value); return }
+            if !m.connected { m.note = "The engine is offline"; return }
+            settings_call(mut m, mut out, rest, value)
+        }
+        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "secret" => settings_put(mut m, mut out, kind, rest, value)
+        _ => editor_put(mut m, mut out, kind, rest, value)
+    }
+}
+
+/// What a pop-up list offers.
+pub fn choices(m: Model, to: str) -> Vec<Choice> {
+    let (kind, rest) = split_to(to)
+    match kind {
+        "set" => value_choices(m, rest, look_up(m.set.draft, rest))
+        "edit" => value_choices(m, rest, look_up(m.raw, rest))
+        "wiz" => wizard_choices(m, rest)
+        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" => settings_choices(m, kind, rest)
+        _ => editor_choices(m, kind, rest)
+    }
+}
+
+priv fn choice(label: str, value: std.json.Value, now: std.json.Value) -> Choice { Choice { label: label.clone(), value: value.clone(), on: value == now } }
+
+/// The things in one of the `devices` lists, by the id a setup keeps for them.
+priv fn device_choices(m: Model, group: str, now: std.json.Value) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for d in isocast.proto.items(isocast.proto.get(m.told("devices"), group)) {
+        let id = isocast.proto.text(d, "id", isocast.proto.text(d, "bundle_id", ""))
+        if id.is_empty() { continue }
+        out.push(choice(isocast.proto.text(d, "name", id), js(id), now))
+    }
+    out
+}
+
+/// The name of a device a setup names by id, or the id when it isn't here now.
+priv fn device_name(m: Model, group: str, id: str, none: str) -> str {
+    if id.is_empty() { return none.clone() }
+    for c in device_choices(m, group, js(id)) { if c.on { return c.label.clone() } }
+    if group != "displays" && !m.told("devices").is_null() { "Not connected" } else { id.clone() }
+}
+
+pub const SIZES: [(str, u32, u32); 6] = [("5120 × 2880", 5120u32, 2880u32), ("3840 × 2160", 3840u32, 2160u32), ("2560 × 1440", 2560u32, 1440u32), ("1920 × 1080", 1920u32, 1080u32), ("1280 × 720", 1280u32, 720u32), ("1080 × 1920", 1080u32, 1920u32)]
+priv const LEVELS: [(str, str); 5] = [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Very high", "very_high"), ("Incredible", "incredible")]
+pub const SERVICES: [(str, str); 5] = [("Twitch", "twitch"), ("YouTube", "youtube"), ("Kick", "kick"), ("Facebook", "facebook"), ("Custom", "custom")]
+priv const FITS: [(str, str); 3] = [("Fit inside", "contain"), ("Fill and crop", "cover"), ("Stretch", "stretch")]
+
+priv fn size_of(w: std.json.Value, h: std.json.Value) -> std.json.Value { jo([("width", w.clone()), ("height", h.clone())]) }
+
+/// The choices for one setup value, by what it's called.
+priv fn value_choices(m: Model, path: str, now: std.json.Value) -> Vec<Choice> {
+    let steps = path.split("/")
+    let last = steps[steps.len() - 1].clone()
+    let out: Vec<Choice> = []
+    match last {
+        "codec" => {
+            for c in isocast.proto.items(m.told("encoder_options")) {
+                let id = isocast.proto.text(c, "codec", "")
+                out.push(choice(isocast.proto.text(c, "label", id), js(id), now))
+            }
+        }
+        "quality" => { for (label, id) in LEVELS { out.push(choice(label, js(id), now)) } }
+        "program" | "stream" => {
+            let size = size_of(isocast.proto.get(now, "width"), isocast.proto.get(now, "height"))
+            out.push(choice("Same as the canvas", size_of(.Null, .Null), size))
+            for (label, w, h) in SIZES { if last == "program" || w <= 4096u32 && h <= 4096u32 { out.push(choice(label, size_of(jn(w), jn(h)), size)) } }
+        }
+        "monitoring_device" => {
+            out.push(choice("System default", std.json.Value.Null, now))
+            for c in device_choices(m, "audio_outputs", now) { out.push(c.clone()) }
+        }
+        "scene" => {
+            out.push(choice("Black", std.json.Value.Null, now))
+            for s in m.scenes { out.push(choice(s.name, js(s.id), now)) }
+        }
+        "fit" => { for (label, id) in FITS { out.push(choice(label, js(id), now)) } }
+        "app" => { for c in device_choices(m, "audio_apps", now) { out.push(c.clone()) } }
+        "display" => { for c in device_choices(m, "displays", now) { out.push(c.clone()) } }
+        "device" => {
+            let row = look_up(m.raw, steps[0])
+            for c in device_choices(m, if isocast.proto.text(row, "kind", "") == "camera" { "cameras" } else { "microphones" }, now) { out.push(c.clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+// The controls.
+
+pub const FIELD_H: f32 = 26.0
+
+/// A field's hint is dimmer than what's typed over it.
+priv fn field_style(mut v: ui.View<Msg>, p: Pal, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.canvas), radius: 5.0, border_w: 1.0, border: .Some(p.edge), pad: ui.Insets.xy(8.0, 5.0), color: .Some(if empty { p.dim } else { p.ink }), caret_ink: .Some(p.blue), font: body() })
+}
+
+/// One line of text that goes to `to` as it's typed.
+priv fn entry(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, hint: str, value: str, w: ui.Sizing, to: str) {
+    let shown = if typed_in(m, to) is .Some(i) { m.typing[i].text.clone() } else { value.clone() }
+    let st = field_style(mut v, p, shown.is_empty())
+    let goes = to.clone()
+    v.field(key, hint, shown, ui.FieldSpec { w, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Typed { to: goes.clone(), text: s }) }
+    if waits(to) { v.on_key(.Enter, ui.Mods {}, .Form(.Commit)) }
+}
+
+/// A number and its unit.
+priv fn number(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, value: std.json.Value, w: f32, unit: str, to: str) {
+    let shown = if typed_in(m, to) is .Some(i) { m.typing[i].text.clone() } else { plain(value) }
+    let st = field_style(mut v, p, false)
+    let goes = to.clone()
+    v.field(key, "", shown, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Number { to: goes.clone(), text: s }) }
+    v.on_key(.Enter, ui.Mods {}, .Form(.Commit))
+    if !unit.is_empty() { say(mut v, "$key-unit", unit, body(), p.dim) }
+}
+
+/// A few choices side by side.
+priv fn segments(mut v: ui.View<Msg>, p: Pal, key: str, w: ui.Sizing, options: [(str, std.json.Value)], now: std.json.Value, to: str) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(p.control) })
+    v.row(key, ui.Box { w, h: .Fixed { pt: FIELD_H }, gap: 2.0, pad: ui.Insets.all(2.0), style: st }) { mut v =>
+        for i in 0..options.len {
+            let value = options[i].1.clone()
+            half_key(mut v, p, "k$i", options[i].0, value == now, FIELD_H - 4.0, put_msg(to, value.clone()))
+        }
+    }
+}
+
+/// A button that opens a list of choices under itself.
+priv fn pop(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, to: str) {
+    let g = glow(mut v, v.scope_id().child(key), "hot-$key")
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.mix_srgb(p.control, p.control_hot, g)) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H }, align: .Center, gap: GAP, pad: ui.Insets { left: 9.0, right: 7.0 }, style: st }) { mut v =>
+        one_line(mut v, "t", label, w - 16.0 - 10.0 - GAP, body(), p.ink)
+        v.system_symbol("more", "chevron.up.chevron.down", 10.0, 9.0, 5u8, .Color { color: p.dim })
+    }
+    opens(mut v, to)
+}
+
+/// Makes the element before it open a list on the press, as menus do.
+priv fn opens(mut v: ui.View<Msg>, to: str) {
+    let goes = to.clone()
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+        .Down { .. } => ui.Reply.Send(Msg.Form(.Open { to: goes.clone(), x: e.rect.x, y: e.rect.y + e.rect.h + 4.0, w: e.rect.w }))
+        _ => .Pass
+    } }
+}
+
+priv fn toggle_to(mut v: ui.View<Msg>, p: Pal, key: str, on: bool, to: str) {
+    switch(mut v, p, key, on, put_msg(to, jn(!on)))
+    v.describe_switch(on)
+}
+
+/// A label and what goes beside it.
+priv fn form_row(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, tall: f32, inside: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: tall }, align: .Center, gap: GAP }) { mut v =>
+        let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+        v.text_box("label", label, .Fixed { pt: w }, .Hug, st)
+        inside(mut v)
+    }
+}
+
+priv const PICK_ROW: f32 = 28.0
+priv const PICK_MOST: u64 = 12
+
+/// The open list, over everything, where its control is.
+priv fn pick_list(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
+    let .Some(k) = m.pick else { return }
+    let w = k.w
+    for c in k.list { w = std.num.max(w, v.measure_text(c.label, body()).ceil() + 46.0) }
+    w = std.num.min(w, 420.0)
+    let n = std.num.min(k.list.len(), PICK_MOST)
+    let h = n.to_f32() * PICK_ROW + 12.0
+    let x = std.num.clamp(k.x, 8.0, std.num.max(wide - w - 8.0, 8.0))
+    let y = if k.y + h > tall - 8.0 { std.num.max(k.y - FIELD_H - 8.0 - h, 8.0) } else { k.y }
+    let first = if k.sel < PICK_MOST { 0 } else { k.sel + 1 - PICK_MOST }
+    v.stack("pick", ui.Box { h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+        v.stack("away", ui.Box { h: .Fill, style: clear }) { mut v => block(mut v, "b", .Fill, .Fill, ui.Color.clear(), 0.0); v.on_click(.Form(.Shut)); v.decorative() }
+        let st = floating(mut v, p, 1.0, true)
+        put_at(mut v, "list", x, y, w, h, st) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+                for i in first..k.list.len() {
+                    let c = k.list[i]
+                    let fill = row_fill(mut v, p, v.scope_id().index(i), "hot$i", i == k.sel)
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: PICK_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(10.0, 0.0), style: fill }) { mut v =>
+                        v.system_symbol("on", "checkmark", 10.0, 8.0, 7u8, .Color { color: if c.on { p.ink } else { ui.Color.clear() } })
+                        one_line(mut v, "t", c.label, w - 20.0 - 10.0 - GAP - 2.0, body(), if c.grave { p.red_ink } else { p.ink })
+                    }
+                    v.on_click(.Form(.Choose(i)))
+                }
+            }
+        }
+    }
+    v.key(.Down, ui.Mods {}, .Form(.Step(1)))
+    v.key(.Up, ui.Mods {}, .Form(.Step(-1)))
+    v.key(.Enter, ui.Mods {}, .Form(.Take))
+    v.key(.Escape, ui.Mods {}, .Form(.Shut))
+}
+
+/// A sheet with its own footer: `body` in `w` by `h`.
+priv fn tray(mut v: ui.View<Msg>, p: Pal, w: f32, h: ui.Sizing, body: |mut ui.View<Msg>| -> ()) {
+    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(GAP) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(p.pane), border_w: 1.0, border: .Some(p.edge), radius: 7.0, clip_children: true, blocks_input: true })
+        v.col("sheet", ui.Box { w: .Fixed { pt: w }, h, pad: ui.Insets.all(1.0), style: st }) { mut v => body(mut v) }
+    }
+}
+
+test "a path reads and writes one value, keyed rows included, and nulls survive" {
+    let v = isocast.proto.parse_json("{\"recording\":{\"program\":{\"encoder\":{\"codec\":\"hevc\"}}},\"scenes\":[{\"id\":\"a\",\"items\":[{\"source\":\"cam\",\"rect\":{\"x\":4}}]}]}")?
+    assert plain(look_up(v, "recording/program/encoder/codec")) == "hevc" && plain(look_up(v, "scenes@a/items@cam/rect/x")) == "4"
+    assert look_up(v, "scenes@b/items@cam").is_null()
+    assert nest("scenes@a/items@cam/rect", jo([("x", jn(9u64))])).encode() == "{\"scenes\":[{\"id\":\"a\",\"items\":[{\"source\":\"cam\",\"rect\":{\"x\":9}}]}]}"
+    let clear = nest("cover/scene", std.json.Value.Null)
+    assert clear.encode() == "{\"cover\":{\"scene\":null}}" && news(v, clear, "").is_none()
+}
+
+test "patches compose, and only what changes is left of them" {
+    let base = isocast.proto.parse_json("{\"a\":{\"x\":1,\"y\":2},\"sources\":[{\"id\":\"m\",\"audio\":{\"gain_db\":0}}]}")?
+    let all = compose(compose(nest("a/x", jn(5u64)), nest("a/x", jn(1u64)), ""), nest("sources@m/audio/gain_db", jn(-3i64)), "")
+    let left = news(base, all, "") ?? std.json.Value.Null
+    assert left.encode() == "{\"sources\":[{\"id\":\"m\",\"audio\":{\"gain_db\":-3}}]}"
+    assert news(base, nest("a/x", jn(1u64)), "").is_none() && news(base, nest("a/x", std.json.Value.Null), "").is_some()
+    let two = compose(nest("sources@m/iso", jn(true)), nest("sources@n/iso", jn(true)), "")
+    assert isocast.proto.items(isocast.proto.get(two, "sources")).len() == 2
+    assert read_number("60") == .Some(jn(60i64)) && read_number("").is_some() && read_number("6o").is_none()
+}

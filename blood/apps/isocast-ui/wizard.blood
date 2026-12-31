@@ -1,0 +1,361 @@
+/// The setup guide: how to start, what to start with, then go. It opens by itself once,
+/// on an engine nobody has set up, and from the palette or Settings any time after.
+namespace isocast_ui
+
+@derive(Copy, Eq, Show) pub enum How { Guided, Template, Obs, Blank }
+
+pub struct Wizard {
+    pub step: u64 = 0
+    pub how: How = .Guided
+    pub template: str = ""
+    /// Devices by id. Empty is the usual one, and `none` goes without.
+    pub camera: str = ""
+    pub mic: str = ""
+    pub screen: str = ""
+    pub folder: str = ""
+    /// The OBS scene collection to bring over; empty is the first one.
+    pub obs: str = ""
+    pub failed: str = ""
+    pub starting: bool = false
+    /// It has had its one chance to open by itself.
+    pub offered: bool = false
+    /// The show it's about to replace.
+    pub revision: u64 = 0
+}
+
+@derive(Copy) pub enum WizMsg { Open, How(How), Next, Back, Start, Folder }
+
+/// Whether the engine's show is the one it starts with, before anybody has touched it.
+pub fn untouched(m: Model) -> bool {
+    m.mode is .Live && m.revision == 0 && !m.raw.is_null() && (rows_of(m.raw, "sources").all { s => isocast.proto.text(s, "kind", "") is "test_pattern" | "tone" })
+}
+
+/// Opens the guide over an untouched show, the first time the window sees one.
+pub fn offer_wizard(mut m: Model, mut out: Vec<Cmd>) {
+    if m.wiz.offered { return }
+    m.wiz.offered = true
+    if untouched(m) && m.sheet is .None && m.leaving_app is .None { wizard_update(mut m, mut out, .Open) }
+}
+
+/// The device a choice comes to, and its name.
+priv fn chosen(m: Model, group: str, want: str) -> (str, str) {
+    if want == "none" { return ("none", "None") }
+    let all = rows_of(m.told("devices"), group)
+    if all.is_empty() { return ("none", if m.told("devices").is_null() { "Looking…" } else { "None connected" }) }
+    let at = 0u64
+    for i in 0..all.len() { if isocast.proto.flag(all[i], "main", false) || isocast.proto.flag(all[i], "default", false) { at = i } }
+    for i in 0..all.len() { if isocast.proto.text(all[i], "id", "") == want { at = i } }
+    let id = isocast.proto.text(all[at], "id", "")
+    (id.clone(), isocast.proto.text(all[at], "name", id))
+}
+
+priv fn obs_collections(m: Model) -> Vec<str> { [isocast.proto.text(c, "name", "") for c in rows_of(m.told("obs_discover"), "collections")] }
+
+priv fn obs_choice(m: Model) -> str {
+    let all = obs_collections(m)
+    if !m.wiz.obs.is_empty() || all.is_empty() { m.wiz.obs.clone() } else { all[0].clone() }
+}
+
+priv fn template_name(m: Model) -> str { for t in m.templates { if t.id == m.wiz.template { return t.name.clone() } }; "" }
+
+/// The devices the guide asks about: what they're called, their list, the permission they take and the choice.
+priv fn wizard_devices(m: Model) -> Vec<(str, str, str, str, str)> {
+    if m.wiz.how is .Obs | .Blank { return [] }
+    [("Camera", "camera", "cameras", "camera", m.wiz.camera.clone()), ("Microphone", "mic", "microphones", "microphone", m.wiz.mic.clone()), ("Screen", "screen", "displays", "screen_recording", m.wiz.screen.clone())]
+}
+
+pub fn wizard_put(mut m: Model, rest: str, value: std.json.Value) {
+    let text = plain(value)
+    m.wiz.failed = ""
+    match rest {
+        "template" => { m.wiz.template = text; m.wiz.how = .Template }
+        "obs" => { m.wiz.obs = text; m.wiz.how = .Obs }
+        "camera" => m.wiz.camera = text
+        "mic" => m.wiz.mic = text
+        "screen" => m.wiz.screen = text
+        "folder" => m.wiz.folder = text
+        _ => {}
+    }
+}
+
+pub fn wizard_choices(m: Model, rest: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if rest == "template" { for t in m.templates { out.push(Choice { label: t.name.clone(), value: js(t.id), on: t.id == m.wiz.template }) }; return out }
+    if rest == "obs" { for c in obs_collections(m) { out.push(Choice { label: c.clone(), value: js(c), on: c == obs_choice(m) }) }; return out }
+    for (_, key, group, _, want) in wizard_devices(m) {
+        if key != rest { continue }
+        let (now, _) = chosen(m, group, want)
+        for c in device_choices(m, group, js(now)) { out.push(c.clone()) }
+        out.push(Choice { label: "None", value: js("none"), on: now == "none" })
+    }
+    out
+}
+
+/// Whether there's enough to go on from this step.
+priv fn can_go_on(m: Model) -> bool { !(m.wiz.how is .Obs) || !obs_choice(m).is_empty() }
+
+pub fn wizard_update(mut m: Model, mut out: Vec<Cmd>, move msg: WizMsg) {
+    match move msg {
+        .Open => {
+            if m.sheet is .Settings { commit_typing(mut m, mut out); leave_settings(mut m) }
+            m.wiz = Wizard { offered: true, revision: m.revision, folder: plain(look_up(m.raw, "recording/folder")), template: if m.templates.is_empty() { "" } else { m.templates[0].id.clone() } }
+            m.sheet = .Wizard
+            m.ed.open = ""
+            m.pick = .None
+            wonder(mut m, mut out, "devices", no_params())
+            wonder(mut m, mut out, "permissions", no_params())
+        }
+        .How(h) => {
+            m.wiz.how = h
+            m.wiz.failed = ""
+            if h is .Obs && m.told("obs_discover").is_null() { wonder(mut m, mut out, "obs_discover", jo([])) }
+        }
+        .Next => { if can_go_on(m) && m.wiz.step < 2 { m.wiz.step += 1 } }
+        .Back => { m.wiz.step = m.wiz.step.saturating_sub(1); m.wiz.failed = "" }
+        .Folder => out.push(.Choose { to: "wiz:folder", folder: true })
+        .Start => start_wizard(mut m, mut out)
+    }
+}
+
+priv fn start_wizard(mut m: Model, mut out: Vec<Cmd>) {
+    if m.wiz.starting { return }
+    m.wiz.failed = ""
+    if !m.ready() { m.wiz.failed = "The engine is offline"; return }
+    // Someone may have been changing the show from somewhere else all along.
+    if m.mode is .Live && m.revision != m.wiz.revision { m.wiz.revision = m.revision; m.wiz.failed = "The show changed meanwhile. Start again to replace it"; return }
+    let folder = m.wiz.folder.trim().clone()
+    let (camera, _) = chosen(m, "cameras", m.wiz.camera)
+    let (mic, _) = chosen(m, "microphones", m.wiz.mic)
+    let (screen, _) = chosen(m, "displays", m.wiz.screen)
+    let sample = m.mode is .Demo
+    match m.wiz.how {
+        .Guided | .Obs => {
+            if sample { m.sheet = .None; m.note = "The sample show has no engine to do that"; return }
+            if m.wiz.how is .Obs { call(mut m, mut out, "library_import_obs", jo([("collection", js(obs_choice(m))), ("stream_key", jn(false)), ("switch", jn(true))])) } else {
+                let ask: Vec<(str, std.json.Value)> = [("apply", jn(true)), ("camera", js(camera)), ("display", js(screen)), ("microphone", js(mic)), ("system_audio", jn(screen != "none"))]
+                if !folder.is_empty() { ask.push(("folder", js(folder))) }
+                call(mut m, mut out, "init_setup", jo(ask))
+            }
+        }
+        .Template => {
+            let id = m.wiz.template.clone()
+            if sample { for x in move update(mut m, .UseTemplate(id)) { out.push(move x) }; return }
+            let options: Vec<(str, std.json.Value)> = []
+            if !folder.is_empty() { options.push(("recording_folder", js(folder))) }
+            for (key, value) in [("camera", camera), ("microphone", mic), ("screen", screen)] { if value != "none" { options.push((key.clone(), js(value))) } }
+            m.installing = id.clone()
+            call(mut m, mut out, "template_apply", jo([("template", js(id)), ("revision", jn(m.revision)), ("options", jo(options))]))
+        }
+        .Blank => {
+            if !edit_now(mut m, mut out, blank_patch(m, folder), "Start with an empty show") { m.wiz.failed = m.note.clone(); return }
+            if sample { m.sheet = .None; m.program = if m.scenes.is_empty() { "" } else { m.scenes[0].id.clone() }; m.preview = m.program.clone(); return }
+        }
+    }
+    m.wiz.starting = true
+}
+
+/// Takes everything out of the show and leaves one empty scene.
+priv fn blank_patch(m: Model, folder: str) -> std.json.Value {
+    let gone = [jo([("id", js(isocast.proto.text(s, "id", ""))), ("remove", jn(true))]) for s in rows_of(m.raw, "sources")]
+    let scenes: Vec<std.json.Value> = []
+    for i in 0..m.scenes.len() { let s = m.scenes[i]; scenes.push(if i == 0 { jo([("id", js(s.id)), ("name", js("Scene 1")), ("items", ja([]))]) } else { jo([("id", js(s.id)), ("remove", jn(true))]) }) }
+    if scenes.is_empty() { scenes.push(jo([("id", js("scene-1")), ("name", js("Scene 1")), ("items", ja([]))])) }
+    let p = jo([("scenes", ja(scenes)), ("recording", jo([("program", jo([("audio", ja([]))]))]))])
+    if !gone.is_empty() { p = compose(p, jo([("sources", ja(gone))]), "") }
+    if !rows_of(look_up(m.raw, "recording/iso"), "sources").is_empty() { p = compose(p, nest("recording/iso/sources", ja([])), "") }
+    if !isocast.proto.text(look_up(m.raw, "cover"), "scene", "").is_empty() { p = compose(p, nest("cover/scene", .Null), "") }
+    if !rows_of(m.raw, "failover_rules").is_empty() { p = compose(p, nest("failover_rules", ja([])), "") }
+    if folder.is_empty() { p } else { compose(p, nest("recording/folder", js(folder)), "") }
+}
+
+/// The engine did what the guide asked.
+pub fn wizard_done(mut m: Model, mut out: Vec<Cmd>, method: str) {
+    if !m.wiz.starting || !(method is "init_setup" | "template_apply" | "library_import_obs" | "apply") { return }
+    m.wiz.starting = false
+    m.sheet = .None
+    m.pick = .None
+    let folder = m.wiz.folder.trim().clone()
+    if method == "library_import_obs" && !folder.is_empty() { patch(mut m, mut out, nest("recording/folder", js(folder)), "Choose the recordings folder") }
+    if method != "library_import_obs" { m.note = "Ready to record" }
+}
+
+pub fn wizard_failed(mut m: Model, method: str, why: str) {
+    if !m.wiz.starting || !(method is "init_setup" | "template_apply" | "library_import_obs" | "apply") { return }
+    m.wiz.starting = false
+    m.wiz.failed = why.clone()
+}
+
+// The sheet.
+
+priv const WIZ_W: f32 = 560.0
+priv const WIZ_LABEL: f32 = 104.0
+priv const WIZ_LINE: f32 = 40.0
+priv const WAYS: [(How, str); 4] = [(How.Guided, "Your screen, camera and microphone"), (How.Template, "A template"), (How.Obs, "Your scenes from OBS"), (How.Blank, "An empty show")]
+
+/// What the last step says is about to happen.
+priv fn wizard_facts(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Start with", match m.wiz.how { .Guided => "Your own devices", .Template => template_name(m), .Obs => "${obs_choice(m)}, from OBS", .Blank => "An empty scene" })]
+    for (label, _, group, _, want) in wizard_devices(m) { out.push((label.clone(), chosen(m, group, want).1.clone())) }
+    out.push(("Recordings", if m.wiz.folder.trim().is_empty() { "Your Movies folder" } else { m.wiz.folder.clone() }))
+    out
+}
+
+/// The devices that still need a permission, by their key.
+priv fn wizard_needs(m: Model) -> Vec<str> {
+    [key.clone() for (_, key, group, needs, want) in wizard_devices(m) if chosen(m, group, want).0 != "none" && !permission(m, needs).1.is_empty()]
+}
+
+priv fn wizard_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let needs = wizard_needs(m)
+    let facts = wizard_facts(m)
+    let replaces = m.wiz.step == 2 && !untouched(m)
+    let rows = match m.wiz.step { 0 => WAYS.len.to_f32(), 1 => wizard_devices(m).len().to_f32() + 1.0 + needs.len().to_f32() * 0.8, _ => facts.len().to_f32() }
+    let extra = (if replaces { 28.0 } else { 0.0 }) + (if m.wiz.failed.is_empty() { 0.0 } else { 28.0 })
+    // Each step is as tall as what's in it, and the tray grows or shrinks to that.
+    let tall = v.spring("guide", 2.0 + 48.0 + rows * WIZ_LINE + extra + GAP + 1.0 + 48.0, SWAP)
+    let next: Msg = if m.wiz.step == 2 { .Wiz(.Start) } else { .Wiz(.Next) }
+    tray(mut v, p, WIZ_W, .Fixed { pt: half(tall) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD + 4.0, right: PAD } }) { mut v =>
+            fill_text(mut v, "t", match m.wiz.step { 0 => "How do you want to start?", 1 => if m.wiz.how is .Obs | .Blank { "Where should recordings go?" } else { "What are you recording with?" }, _ => "Ready" }, heading(), p.ink)
+            say(mut v, "at", "${m.wiz.step + 1} of 3", small(), p.dim)
+            symbol(mut v, p, "close", "xmark", p.dim, .Close)
+            v.describe_label("Close")
+        }
+        v.col("step", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD + 4.0, 0.0) }) { mut v =>
+            match m.wiz.step {
+                0 => wizard_ways(m, mut v, p)
+                1 => wizard_kit(m, mut v, p, needs)
+                _ => { for i in 0..facts.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v => wizard_label(mut v, p, facts[i].0); one_line(mut v, "fact", facts[i].1, 400.0, body(), p.ink) } } }
+            }
+            if replaces { v.row("replaces", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "This replaces your scenes and sources. Undo brings them back.", body(), p.amber_ink) } }
+            if !m.wiz.failed.is_empty() { v.row("bad", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => one_line(mut v, "t", m.wiz.failed, WIZ_W - 40.0, body(), p.red_ink) } }
+        }
+        hairline(mut v, "line", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+            if m.wiz.step > 0 { button(mut v, p, "back", "Back", .Quiet, .Hug, 26.0, !m.wiz.starting, .Wiz(.Back)) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, p, "next", if m.wiz.step < 2 { "Continue" } else if m.wiz.starting { "Setting up…" } else { "Start" }, .Solid, .Fixed { pt: if m.wiz.starting { 96.0 } else { 82.0 } }, 26.0, can_go_on(m) && !m.wiz.starting, next.clone())
+        }
+    }
+    if m.pick.is_none() { v.key(.Enter, ui.Mods {}, next) }
+}
+
+priv fn wizard_label(mut v: ui.View<Msg>, p: Pal, text: str) {
+    let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+    v.text_box("label", text, .Fixed { pt: WIZ_LABEL }, .Hug, st)
+}
+
+priv fn wizard_ways(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    for i in 0..WAYS.len {
+        let (how, label) = WAYS[i]
+        let on = how == m.wiz.how
+        let g = glow(mut v, v.scope_id().index(i), "hot$i")
+        v.row_ix(i, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
+            v.system_symbol("on", if on { "largecircle.fill.circle" } else { "circle" }, 16.0, 13.0, 4u8, .Color { color: if on { p.ink } else { ui.Color.mix_srgb(p.faint, p.ink, g) } })
+            fill_text(mut v, "t", label, if on { strong() } else { body() }, if on { p.ink } else { ui.Color.mix_srgb(p.dim, p.ink, g) })
+            if !on { return }
+            match how {
+                .Template => pop(mut v, p, "pick", template_name(m), 200.0, "wiz:template")
+                .Obs => {
+                    let all = obs_collections(m)
+                    if all.is_empty() { say(mut v, "none", if m.told("obs_discover").is_null() { "Looking…" } else { "No OBS on this Mac" }, body(), p.dim) } else { pop(mut v, p, "pick", obs_choice(m), 200.0, "wiz:obs") }
+                }
+                _ => {}
+            }
+        }
+        v.on_click(.Wiz(.How(how)))
+        v.describe_radio(on)
+    }
+}
+
+priv fn wizard_kit(m: Model, mut v: ui.View<Msg>, p: Pal, needs: [str]) {
+    for (label, key, group, permit, want) in wizard_devices(m) {
+        v.row(key, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
+            wizard_label(mut v, p, label)
+            pop(mut v, p, "pick", chosen(m, group, want).1, 300.0, "wiz:$key")
+        }
+        if (needs.any { x => x == key }) {
+            v.row("$key-need", ui.Box { h: .Fixed { pt: WIZ_LINE * 0.8 }, gap: GAP, align: .Start, pad: ui.Insets { left: WIZ_LABEL + GAP } }) { mut v =>
+                v.row("say", ui.Box { h: .Fixed { pt: FIELD_H }, align: .Center, gap: GAP }) { mut v =>
+                    fill_text(mut v, "t", if permission(m, permit).0 == "Not allowed" { "macOS isn't letting Isocast use it" } else { "macOS asks before Isocast can use it" }, body(), p.amber_ink)
+                    permission_tools(m, mut v, p, permit)
+                }
+            }
+        }
+    }
+    v.row("folder", ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
+        wizard_label(mut v, p, "Recordings")
+        entry(m, mut v, p, "path", "~/Movies/Isocast", m.wiz.folder, .Fill, "wiz:folder")
+        button(mut v, p, "choose", "Choose…", .Plain, .Hug, FIELD_H, true, .Wiz(.Folder))
+    }
+}
+
+/// An engine nobody has set up, as it first answers.
+priv fn fresh() -> Model {
+    let m = Model { mode: .Live, connected: true, templates: isocast.templates.list(), caps: ["devices", "permissions", "obs_discover", "init_setup"] }
+    m.pending.push(Pending { id: 1, method: "get" })
+    m.next_id = 2
+    let _ = update(mut m, .Reply("{\"id\":1,\"result\":{\"revision\":0,\"setup\":{\"version\":1,\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":30},\"sources\":[{\"id\":\"bars\",\"kind\":\"test_pattern\"},{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\"}]}],\"recording\":{\"folder\":\"/r/Isocast\",\"program\":{\"audio\":[\"tone\"],\"encoder\":{\"codec\":\"h264\"}}}}}}"))
+    learn(mut m, "devices", isocast.proto.get(isocast.proto.parse_json(DEMO_ANSWERS) ?? .Null, "devices"))
+    m
+}
+
+test "the setup guide opens by itself once, over a new engine and nothing else" {
+    let m = fresh()
+    assert m.sheet is .Wizard && m.wiz.step == 0 && m.wiz.folder == "/r/Isocast"
+    let _ = update(mut m, .Close)
+    assert m.sheet is .None
+    let out: Vec<Cmd> = []
+    offer_wizard(mut m, mut out)
+    assert m.sheet is .None && out.is_empty()
+    let _ = update(mut m, .Wiz(.Open))
+    assert m.sheet is .Wizard
+    // Never over the sample, a show with a source of its own, or one that's been changed.
+    let sample = demo()
+    offer_wizard(mut sample, mut out)
+    assert sample.sheet is .None
+    let own = live_model()
+    offer_wizard(mut own, mut out)
+    assert own.sheet is .None
+    let later = fresh()
+    later.revision = 1
+    assert !untouched(later)
+}
+
+test "the guide's three steps end in the call that fits the way chosen" {
+    let m = fresh()
+    let _ = update(mut m, .Wiz(.Next))
+    let _ = update(mut m, .Form(.Put { to: "wiz:mic", value: js("none") }))
+    let _ = update(mut m, .Wiz(.Next))
+    assert m.wiz.step == 2 && wizard_facts(m).len() == 5
+    m.pending.clear()
+    let guided = params_of(update(mut m, .Wiz(.Start)), "init_setup")
+    assert isocast.proto.flag(guided, "apply", false) && isocast.proto.text(guided, "camera", "") == "camera-1" && isocast.proto.text(guided, "microphone", "") == "none" && isocast.proto.text(guided, "folder", "") == "/r/Isocast"
+    assert m.wiz.starting && m.sheet is .Wizard
+    let id = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"camera: in use\"}}"))
+    assert !m.wiz.starting && m.wiz.failed.contains("in use") && m.sheet is .Wizard
+    let _ = update(mut m, .Wiz(.Start))
+    let next = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$next,\"result\":{\"revision\":1}}"))
+    assert m.sheet is .None
+    let t = fresh()
+    let _ = update(mut t, .Form(.Put { to: "wiz:template", value: js("church-venue") }))
+    for _i in 0u64..2 { let _ = update(mut t, .Wiz(.Next)) }
+    t.pending.clear()
+    let p = params_of(update(mut t, .Wiz(.Start)), "template_apply")
+    assert isocast.proto.text(p, "template", "") == "church-venue" && isocast.proto.number(p, "revision", 9) == 0
+    let b = fresh()
+    let was = b.raw.clone()
+    let _ = update(mut b, .Wiz(.How(.Blank)))
+    for _i in 0u64..2 { let _ = update(mut b, .Wiz(.Next)) }
+    b.pending.clear()
+    assert !params_of(update(mut b, .Wiz(.Start)), "apply").is_null()
+    assert rows_of(b.raw, "sources").is_empty() && b.scenes.len() == 1 && first_problem(was, b.raw).is_empty()
+    // Someone else changed the show while the guide was open.
+    let c = fresh()
+    for _i in 0u64..2 { let _ = update(mut c, .Wiz(.Next)) }
+    c.revision = 3
+    c.pending.clear()
+    assert update(mut c, .Wiz(.Start)).is_empty() && !c.wiz.failed.is_empty() && !c.wiz.starting
+}
