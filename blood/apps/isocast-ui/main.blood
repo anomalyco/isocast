@@ -19,7 +19,11 @@ pub struct App {
     pub layouts: str = ""
     /// Layouts waiting to be written, once nothing has changed for a moment.
     pub unsaved: str = ""
+    /// Files to pick and to show in the Finder.
+    pub asks: Vec<Wish> = []
 }
+
+pub enum Wish { Choose { to: str, folder: bool }, Reveal(str) }
 
 priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
 
@@ -65,6 +69,12 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     // Without a chat source the daemon idles a quiet reader after one minute.
     if a.fd >= 0 && m.chat_api && !isocast.proto.items(isocast.proto.get(isocast.proto.get(m.raw, "chat"), "channels")).is_empty() {
         sh.every("chat", std.time.millis(45000), Msg.ChatRefresh)
+    }
+    if m.typing_soon() {
+        // Another letter is another timer, so nothing goes out until the typing rests.
+        let all = "typed"
+        for t in m.typing { all.push(" ${t.to} ${t.text}") }
+        sh.every(all, std.time.millis(TYPING_MS.to_i64()), Msg.Form(.Commit))
     }
     if m.chat_late { sh.every("chat-soon", std.time.millis(CHAT_MS.to_i64()), Msg.ChatRefresh) }
     let busy = !(m.rec is .Idle) || m.on_air()
@@ -124,6 +134,10 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
             .Engine => UiDesktop.start_engine(a.model.socket)
             .Link => relink(mut a, mut link)
             .Identity => UiDesktop.ask_identity()
+            // Both wait for the person, so they're left for the loop to do between frames.
+            .Choose { to, folder } => a.asks.push(Wish.Choose { to, folder })
+            .Reveal(path) => a.asks.push(Wish.Reveal(path))
+            .Updates => UiDesktop.updates()
             .Quit => quit = true
         }
     }
@@ -222,8 +236,32 @@ priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) 
     quit
 }
 
-priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, UiDesktop } {
+/// Asks for the files the reducer wants, and puts what's picked where it goes.
+pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, UiDesktop, ui.desktop.Host } {
+    for x in std.mem.take(mut a.asks) {
+        match x {
+            .Choose { to, folder } => {
+                let now = if (typed_in(a.model, to)) is .Some(i) { a.model.typing[i].text.clone() } else { "" }
+                let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choose"), directory: if now.starts_with("/") { .Some(now) } else { .None }, can_choose_files: !folder, can_choose_directories: folder })
+                match move got {
+                    .Ok(files) => {
+                        if move files is .Some(all) && !all.is_empty() {
+                            let out = update(mut a.model, .Form(.Put { to: to.clone(), value: js(all[0]) }))
+                            let _ = send_all(mut a, mut link, move out)
+                        }
+                    }
+                    .Err(e) => a.model.note = "Can't ask for a file: $e"
+                }
+            }
+            .Reveal(path) => { if (try ui.desktop.reveal_file(path)) is .Err(e) { a.model.note = "Can't show $path: $e" } }
+        }
+    }
+}
+
+priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, UiDesktop, ui.desktop.Host } {
     a.model.now_ms = wall_ms()
+    // The typing can have gone out with something else before its timer got here.
+    if msg is .Form(.Commit) && !a.model.typing_soon() { return }
     let keep = msg is .Keep
     if msg is .Relink {
         // One that took the call five seconds ago hasn't said a word since.
@@ -234,6 +272,7 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         let out = update(mut a.model, move msg)
         send_all(mut a, mut link, move out)
     }
+    grant(mut a, mut link)
     flush(mut a, mut link)
     if quit { cmds.quit() }
     if keep { keep_layouts(mut a) }
@@ -275,7 +314,18 @@ priv fn desktop_pair() -> (Option<Link>, Option<Link>) needs { std.os.Libc } {
     }
 }
 
-priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost, UiDesktop } {
+/// Has the bound keys work with another app in front, and only those: a change lets go of the old ones first.
+priv fn bind_keys(m: Model, mut w: ui.Window, mut held: Vec<Global>) needs { ui.WindowHost } {
+    let want = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
+    let same = want.len() == held.len()
+    for i in 0..std.num.min(want.len(), held.len()) { if want[i].id != held[i].id || want[i].code != held[i].code || want[i].mods != held[i].mods { same = false } }
+    if same { return }
+    for x in held { let _ = w.unregister_hotkey(x.id) }
+    for x in want { let _ = w.register_hotkey(x.id, x.code, x.mods) }
+    held = want
+}
+
+priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host } {
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
     let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: file_path(std.sys.Env.var("ISOCAST_SOCKET"), std.sys.Env.var("HOME"), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
     if demo_only { prime(mut a.model) }
@@ -298,6 +348,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let bound = ""
     let words = ""
     let placed: Vec<Placement> = []
+    let held: Vec<Global> = []
     while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, desktop, move msg, mut cmds) }) {
         if !attached && r.is_open(ui.app.MAIN) {
             attached = true
@@ -309,14 +360,16 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         if attached {
             let now = menu_words(a.model)
-            if now != words { UiDesktop.menus(now); words = now }
+            if now != words { UiDesktop.menus(now); words = now; a.model.set.updates = UiDesktop.can_update() }
             UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
+            let _ = r.with_window(ui.app.MAIN) { mut w => bind_keys(a.model, mut w, mut held) }
         }
         if !a.model.native { continue }
         bind_meters(mut a.model, meters_env, mut bound)
         configure_surfaces(a.model)
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
+                a.model.desk.room = lw.session.scene.vp()
                 let now = [Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible }
                     for p in lw.session.scene.surfaces()]
                 if !same_places(now, placed) {
@@ -415,7 +468,7 @@ pub fn scenarios() -> Vec<(str, Model)> {
     let cold = Model { mode: .Live, socket: "s", engine: .Starting, templates: isocast.templates.list(), now_ms: 1000 }
     out.push(("starting", cold.clone()))
     cold.engine = .Down
-    cold.engine_why = "It isn't answering. Its log is ~/Library/Application Support/Isocast/isocastd.log"
+    cold.engine_why = "It isn't answering. Its log is ~/Library/Logs/Isocast"
     out.push(("offline", cold.clone()))
     // One that went away mid-show leaves the show as it was.
     let lost = after([.Desk(.Daylight), .Desk(.Open(1)), .Record])
@@ -443,6 +496,37 @@ pub fn scenarios() -> Vec<(str, Model)> {
             out.push(("$name-daylight", move m))
         }
     }
+    for (name, m) in move editing_screens() {
+        let day = m.clone()
+        day.desk.daylight = true
+        out.push((name.clone(), move m))
+        out.push(("$name-daylight", move day))
+    }
+    out
+}
+
+/// Settings, the setup guide and everything that changes the show.
+priv fn editing_screens() -> Vec<(str, Model)> {
+    let out: Vec<(str, Model)> = []
+    for g in PAGES { out.push(("settings-${std.text.ascii_lower_str(g.title())}", after([.Settings, .Set(.Page(g))]))) }
+    out.push(("settings-changed", after([.Settings, .Form(.Put { to: "set:recording/program/encoder/codec", value: js("h264") }), .Form(.Open { to: "set:recording/program/encoder/quality", x: 662.0, y: 441.0, w: 232.0 })])))
+    let guide: Vec<Msg> = [.Wiz(.Open)]
+    out.push(("wizard", after(guide)))
+    guide.push(.Wiz(.Next))
+    out.push(("wizard-devices", after(guide)))
+    guide.push(.Wiz(.Next))
+    out.push(("wizard-ready", after(guide)))
+    out.push(("add-source", after([.AddSource])))
+    out.push(("add-source-browser", after([.AddSource, .Ed(.Kind("browser")), .Form(.Typed { to: "add:text", text: "weekly.show/lower-third" })])))
+    out.push(("inspector", after([.PickSource("camera"), .Ed(.Open("camera"))])))
+    out.push(("inspector-sound", after([.Ed(.Open("mic"))])))
+    out.push(("inspector-page", after([.PickSource("lower"), .Ed(.Open("lower")), .Ed(.Ask("scene:brb"))])))
+    out.push(("naming", after([.AddScene])))
+    out.push(("removing", after([.PickSource("lower"), .RemoveSource])))
+    let past = after([.Ed(.Versions)])
+    past.now_ms = 1798711200000
+    out.push(("history", move past))
+    out.push(("takes", after([.Ed(.Takes)])))
     out
 }
 
@@ -515,7 +599,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     if !snapshot.is_empty() {
         return provide { ui.WindowHost, MacDesktop, UiDesktop.Mac } { snapshots(snapshot) }
     }
-    provide { std.os.Libc, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac } { run_app(demo_only) }
+    provide { std.os.Libc, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only) }
 }
 
 test "request lines are JSON-RPC 2.0 with an id and one newline" {
@@ -626,7 +710,7 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 37
+    assert s.len() == 79
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live

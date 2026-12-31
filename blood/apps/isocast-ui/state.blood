@@ -8,7 +8,7 @@ pub const VERSION: str = "0.0.18"
 /// What the engine is recording. Starting and Stopping are asked for and not yet answered.
 @derive(Copy, Eq, Show) pub enum Rec { Idle, Starting, Recording, Paused, Stopping }
 @derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed, Ending }
-@derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides }
+@derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides, Settings, Wizard, AddSource, History, Takes }
 /// Whether there's an engine to talk to: linked, on its way, or not there.
 @derive(Copy, Eq, Show) pub enum Engine { Up, Starting, Down }
 /// Where quitting has got to: asking first, waiting for the files to finish, or for a last edit to land.
@@ -35,7 +35,7 @@ pub struct Stats {
 /// What Undo puts back in the sample show; a live daemon keeps its own history.
 pub struct Backup {
     pub collection: str, pub template: str, pub scenes: Vec<Scene>, pub program: str, pub preview: str,
-    pub sources: Vec<Source>, pub channels: Vec<Channel>, pub setup: isocast.advisor.Snapshot, pub screens: Vec<Screen>,
+    pub sources: Vec<Source>, pub channels: Vec<Channel>, pub setup: isocast.advisor.Snapshot, pub screens: Vec<Screen>, pub raw: std.json.Value,
 }
 
 pub struct Model {
@@ -90,6 +90,8 @@ pub struct Model {
     pub redo_ids: Vec<str> = []
     /// The revision the last undo or redo left; an edit since then ends redoing.
     pub redo_at: u64 = 0
+    /// An edit that leaves the scene alone has gone out, and the engine may have moved off it.
+    pub keep: bool = false
     /// An undo whose version the journal hasn't named yet.
     pub undid: bool = false
     pub hub: chat.Hub = chat.Hub.new(500)
@@ -150,6 +152,16 @@ pub struct Model {
     pub due: Vec<str> = []
     pub next_id: u64 = 1
     pub now_ms: u64 = 0
+    /// What the engine says it can do, and the last answer to each question about this Mac.
+    pub caps: Vec<str> = []
+    pub answers: Vec<Answer> = []
+    /// The open pop-up list, and what's been typed and not sent.
+    pub pick: Option<Pick> = .None
+    pub typing: Vec<Typed> = []
+    pub typed_ms: u64 = 0
+    pub set: Settings = Settings {}
+    pub wiz: Wizard = Wizard {}
+    pub ed: Editor = Editor {}
 }
 
 pub enum Msg {
@@ -163,12 +175,14 @@ pub enum Msg {
     Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
     ConnectTab(ConnectTab), Remote(RemoteMsg), Slide(SlideMsg),
     Reply(str), Readable, Relink, Clock, Poll, Keep, Quit,
+    Form(FormMsg), Set(SetMsg), Wiz(WizMsg), Ed(EdMsg), ConnectPhone,
     Redo, Settings, Seen, Wake, Desktop(str), Retry, Sample, Unsample, Hide, QuitAsk, QuitKeep, QuitStop, QuitCancel,
 }
 
 /// What the window does for the reducer: call the engine, keep the layouts, start
-/// or find the engine, ask what the one in this app is, and quit.
-pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Engine, Link, Identity, Quit }
+/// or find the engine, ask what the one in this app is, have a file picked or shown,
+/// look for updates, and quit.
+pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Engine, Link, Identity, Choose { to: str, folder: bool }, Reveal(str), Updates, Quit }
 
 pub fn Model.find_scene(m: Model, id: str) -> Option<u64> { m.scenes.find_index { s => s.id == id } }
 pub fn Model.find_source(m: Model, id: str) -> Option<u64> { m.sources.find_index { s => s.id == id } }
@@ -203,30 +217,15 @@ pub fn demo() -> Model { demo_at(0) }
 pub fn demo_at(now_ms: u64) -> Model {
     let m = Model {
         collection: "Weekly Show", now_ms,
-        scenes: [
-            Scene { id: "starting", name: "Starting soon" }, Scene { id: "live", name: "Live" },
-            Scene { id: "camera", name: "Camera" }, Scene { id: "screen", name: "Screen and camera" },
-            Scene { id: "brb", name: "Be right back" }, Scene { id: "ending", name: "Audio edit" },
-        ],
         program: "live", preview: "screen",
-        sources: [
-            Source { id: "display", name: "Studio Display", kind: "Display" },
-            Source { id: "camera", name: "FaceTime HD Camera", kind: "Camera" },
-            Source { id: "lower", name: "Lower third", kind: "Browser" },
-            Source { id: "logo", name: "Logo", kind: "Image", locked: true },
-            Source { id: "bed", name: "Music bed", kind: "Media", visible: false },
-        ],
-        channels: [
-            Channel { id: "mic", name: "Microphone", gain_db: 0.0, level_db: -14.0 },
-            Channel { id: "desktop", name: "Desktop audio", gain_db: -6.0, level_db: -22.0 },
-            Channel { id: "music", name: "Music", gain_db: -18.0, level_db: -28.0 },
-            Channel { id: "program", name: "Program", level_db: -9.0 },
-        ],
         stats: Stats { fps: .Some(60.0), cpu: .Some(7.4), frame_ms: .Some(4.2), dropped: .Some(0u32), kbps: .Some(6000u32), disk_free_gb: .Some(412u32) },
-        setup: demo_setup(), folder: "Recordings", isos: 2,
+        setup: demo_setup(),
         templates: isocast.templates.list(),
         screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(), remote: demo_remote(),
     }
+    sample_setup(mut m)
+    let levels = [-14.0f32, -22.0f32, -28.0f32, -9.0f32]
+    for i in 0..levels.len { m.channels[i].level_db = levels[i] }
     refresh_advisor(mut m)
     for e in demo_chat() { let _ = m.hub.push(e) }
     sync_chat(mut m)
@@ -347,7 +346,7 @@ pub fn remember(mut m: Model) {
 priv fn backup(m: Model) -> Backup {
     Backup { collection: m.collection.clone(), template: m.template.clone(), scenes: m.scenes.clone(),
         program: m.program.clone(), preview: m.preview.clone(), sources: m.sources.clone(), channels: m.channels.clone(),
-        setup: m.setup.clone(), screens: m.screens.clone() }
+        setup: m.setup.clone(), screens: m.screens.clone(), raw: m.raw.clone() }
 }
 
 pub fn can_undo(m: Model) -> bool {
@@ -393,44 +392,18 @@ priv fn put_back(mut m: Model, b: Backup) {
     m.channels = b.channels.clone()
     m.setup = b.setup.clone()
     m.screens = b.screens.clone()
+    m.raw = b.raw.clone()
+    m.ed.scene = m.edited()
     refresh_advisor(mut m)
+    rebase_draft(mut m)
 }
 
-priv fn add_scene(mut m: Model, mut out: Vec<Cmd>) {
-    let n = m.scenes.len() + 1
-    let id = "scene-$n"
-    while m.find_scene(id).is_some() { m.added += 1; id = "scene-$n-${m.added}" }
-    remember(mut m)
-    m.scenes.push(Scene { id: id.clone(), name: "Scene $n" })
-    patch(mut m, mut out, jo([("scenes", ja([jo([("id", js(id)), ("name", js("Scene $n")), ("items", ja([]))])]))]), "Add Scene $n")
-}
-
-priv fn add_source(mut m: Model, mut out: Vec<Cmd>) {
-    let kinds: Vec<str> = ["text", "color", "image", "browser"]
-    let kind = kinds[m.added % 4].clone()
-    m.added += 1
-    let id = "$kind-${m.added}"
-    let name = "${title_case(kind)} ${m.added}"
-    remember(mut m)
-    m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
-    m.source_sel = id.clone()
-    let row = jo([("id", js(id)), ("kind", js(kind)), ("name", js(name))])
-    patch(mut m, mut out, isocast.proto.merge_patch(jo([("sources", ja([row]))]), item_patch(m, id, jo([("visible", jn(true))]))), "Add $name")
-}
-
-priv fn remove_source(mut m: Model, mut out: Vec<Cmd>) {
+/// Asks in the row before the picked source goes.
+priv fn ask_drop(mut m: Model) {
     let .Some(i) = m.find_source(m.source_sel) else { return }
     if m.sources[i].locked { m.note = "Unlock ${m.sources[i].name} to remove it"; return }
-    remember(mut m)
-    let s = m.sources.remove(i) ?? Source { id: "", name: "", kind: "" }
-    m.source_sel = ""
-    let scenes: Vec<std.json.Value> = []
-    for sc in isocast.proto.items(isocast.proto.get(m.raw, "scenes")) {
-        if (isocast.proto.items(isocast.proto.get(sc, "items")).any { it => isocast.proto.text(it, "source", "") == s.id }) {
-            scenes.push(jo([("id", js(isocast.proto.text(sc, "id", ""))), ("items", ja([jo([("source", js(s.id)), ("remove", jn(true))])]))]))
-        }
-    }
-    patch(mut m, mut out, jo([("sources", ja([jo([("id", js(s.id)), ("remove", jn(true))])])), ("scenes", ja(scenes))]), "Remove ${s.name}")
+    reveal(mut m, .Sources, false)
+    m.ed.ask = "source:${m.source_sel}"
 }
 
 priv fn set_source(mut m: Model, mut out: Vec<Cmd>, id: str, visible: Option<bool>, opacity: Option<f32>, commit: bool) {
@@ -459,7 +432,7 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
 /// Whether a message changes the show, which takes an engine to hear it.
 priv fn for_engine(msg: Msg) -> bool {
     msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
-        | .Visible(_) | .Opacity { .. } | .Mute(_) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_)
+        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_)
         | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_)
 }
 
@@ -475,7 +448,16 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         return []
     }
-    let out = apply(mut m, move msg)
+    let out: Vec<Cmd> = []
+    // A number typed for this scene has to land before the scene changes.
+    if m.typing_soon() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .GoLive | .Undo | .Redo | .PickSource(_) | .Cover | .QuitAsk | .Hide) { commit_typing(mut m, mut out) }
+    if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .AddSource | .Record) { editor_update(mut m, mut out, .Named) }
+    if msg is .Select(_) | .PickSource(_) | .Take | .Cut | .Studio { m.ed.ask = "" }
+    for x in move apply(mut m, move msg) { out.push(move x) }
+    if m.ed.scene != m.edited() && m.raw.is_object() {
+        m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@"))]
+        list_sources(mut m)
+    }
     if m.studio && !studio && m.preview != m.program && m.ready() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
     // A new note shows for a while, then clears itself.
     if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
@@ -520,16 +502,30 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.fades = on
             patch(mut m, mut out, jo([("transition", transition(m, on))]), if on { "Fade between scenes" } else { "Cut between scenes" })
         }
-        .AddScene => add_scene(mut m, mut out)
+        .AddScene => editor_update(mut m, mut out, .NewScene)
         .Visible(id) => {
             let shown = if m.find_source(id) is .Some(i) { m.sources[i].visible } else { return out }
             set_source(mut m, mut out, id, .Some(!shown), .None, true)
         }
-        .Lock(id) => { for s in mut m.sources { if s.id == id { s.locked = !s.locked } } }
-        .PickSource(id) => m.source_sel = if m.source_sel == id { "" } else { id.clone() }
+        .Lock(id) => {
+            let .Some(i) = m.find_source(id) else { return out }
+            let on = !m.sources[i].locked
+            remember(mut m)
+            m.sources[i].locked = on
+            patch(mut m, mut out, item_patch(m, id, jo([("locked", jn(on))])), "${if on { "Lock" } else { "Unlock" }} ${m.sources[i].name}")
+        }
+        .PickSource(id) => {
+            m.source_sel = if m.source_sel == id { "" } else { id.clone() }
+            if !m.ed.open.is_empty() && !m.source_sel.is_empty() { m.ed.open = id; m.ed.plugin = "" }
+        }
         .Opacity { id, value, commit } => set_source(mut m, mut out, id, .None, .Some(value), commit)
-        .AddSource => add_source(mut m, mut out)
-        .RemoveSource => remove_source(mut m, mut out)
+        .AddSource => { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) }
+        .RemoveSource => ask_drop(mut m)
+        .Form(x) => form_update(mut m, mut out, move x)
+        .Set(x) => settings_update(mut m, mut out, move x)
+        .Wiz(x) => wizard_update(mut m, mut out, move x)
+        .Ed(x) => editor_update(mut m, mut out, move x)
+        .ConnectPhone => { m.sheet = .Connect; m.connect_tab = .Phone }
         .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
@@ -606,7 +602,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
-        .Close => m.sheet = .None
+        .Close => close_sheet(mut m, mut out)
         .Nop | .Readable | .Relink | .Keep | .Wake => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
         .Dismiss(key) => {
@@ -647,7 +643,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
         .Redo => redo(mut m, mut out)
-        .Settings => m.note = "Settings aren't in this version yet"
+        .Settings => open_settings(mut m, mut out)
         .Seen => m.problem = ""
         .Desktop(line) => desktop_event(mut m, mut out, line)
         .Retry => { if m.offline() { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } }
@@ -670,6 +666,15 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
 
 /// Whether the engine is busy with something quitting should ask about.
 pub fn Model.busy(m: Model) -> bool { m.mode is .Live && m.connected && (m.recording() || m.rec is .Starting || m.on_air()) }
+
+/// Closes the open sheet, unless it holds something that would be lost.
+priv fn close_sheet(mut m: Model, mut out: Vec<Cmd>) {
+    match m.sheet {
+        .Settings => settings_update(mut m, mut out, .Away)
+        .Wizard => { if !m.wiz.starting { m.sheet = .None; m.pick = .None; commit_typing(mut m, mut out) } }
+        _ => { m.sheet = .None; m.pick = .None; m.ed.failed = "" }
+    }
+}
 
 priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
     if m.leaving_app is .Asking | .Stopping { m.hidden = false; return }
@@ -731,12 +736,13 @@ priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
     if option >= m.findings[i].fixes.len() { return }
     let choice = m.findings[i].fixes[option].clone()
     remember(mut m)
-    if fix_patch(m, choice.fix) is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
+    let change = fix_patch(m, choice.fix)
     m.note = match isocast.advisor.apply(mut m.setup, choice.fix) {
         .Applied => "Applied: ${tidy(choice.label)}"
         .NeedsControl => "${tidy(choice.label)} needs a change outside Isocast"
         .Stale => "That fix no longer matches the setup"
     }
+    if change is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
     refresh_advisor(mut m)
 }
 
@@ -747,13 +753,13 @@ priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templa
         call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("revision", jn(m.revision))]))
         return
     }
-    m.collection = built.name.clone()
     m.template = built.id.clone()
     m.scenes = [Scene { id: s.id.clone(), name: s.name.clone() } for s in built.scenes]
     m.program = if m.scenes.len() > 0 { m.scenes[0].id.clone() } else { "" }
     m.preview = next_preview(m)
     let setup = isocast.proto.parse_json(built.setup_json) ?? std.json.Value.Null
-    apply_sources(mut m, setup)
+    apply_show(mut m, setup)
+    m.collection = built.name.clone()
     m.screens = screens_from(setup)
     m.setup = built.advisor_snapshot
     refresh_advisor(mut m)
@@ -781,32 +787,47 @@ pub fn title_case(id: str) -> str {
     out
 }
 
-/// Scenes, sources and mixer channels from a setup document (a template or `get`).
+/// Everything the window draws from a setup: its name, scenes, sources, mixer and folder.
+pub fn apply_show(mut m: Model, setup: std.json.Value) {
+    m.collection = isocast.proto.text(setup, "name", m.collection)
+    let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
+    if !scenes.is_empty() {
+        m.scenes = [Scene { id: isocast.proto.text(s, "id", ""), name: isocast.proto.text(s, "name", isocast.proto.text(s, "id", "")) } for s in scenes]
+    }
+    apply_sources(mut m, setup)
+}
+
+/// Whether anybody could hear this source: every kind with sound but a page that keeps its own to itself.
+priv fn in_mixer(setup: std.json.Value, row: std.json.Value, kind: str) -> bool {
+    if kind != "browser" { return sound_kind(kind) || is_audio(kind) }
+    isocast.proto.flag(row, "control_audio", false) || isocast.proto.strings(look_up(setup, "recording/program/audio")).contains(isocast.proto.text(row, "id", ""))
+}
+
+/// Sources and mixer channels from a setup document (a template or `get`).
 pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     let rows = isocast.proto.items(isocast.proto.get(setup, "sources"))
+    let had = std.mem.take(mut m.channels)
     let row_index = 0u32
-    m.sources = []
-    m.channels = []
-    m.source_sel = ""
     m.raw = setup.clone()
     for row in rows {
         let id = isocast.proto.text(row, "id", "")
-        if id.is_empty() { continue }
         let kind = isocast.proto.text(row, "kind", "source")
-        let name = isocast.proto.text(row, "name", title_case(id))
         let audio = isocast.proto.get(row, "audio")
-        if is_audio(kind) || kind == "tone" || kind == "media" {
-            let measured = kind == "tone" || kind == "media"
-            m.channels.push(Channel { id: id.clone(), name: name.clone(), meter_row: if measured { row_index } else { std.u32.MAX },
+        // The engine keeps a row of meters for each of these in setup order, heard or not.
+        let measured = sound_kind(kind)
+        if !id.is_empty() && in_mixer(setup, row, kind) {
+            let was = if (had.find_index { c => c.id == id }) is .Some(i) { had[i].clone() } else { Channel { id: id.clone(), name: "" } }
+            m.channels.push(Channel { name: isocast.proto.text(row, "name", title_case(id)), meter_row: if measured { row_index } else { std.u32.MAX },
                 muted: isocast.proto.flag(audio, "muted", isocast.proto.flag(row, "muted", false)),
-                gain_db: (isocast.proto.get(audio, "gain_db").as_f64() ?? isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32() })
-            if measured { row_index += 1 }
-            if kind != "media" { continue }
+                gain_db: (isocast.proto.get(audio, "gain_db").as_f64() ?? isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32(), ..was })
         }
-        m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
+        if measured { row_index += 1 }
     }
-    // The engine reserves a silent input even when there are no voices.
-    m.channels.push(Channel { id: "program", name: "Program", meter_row: std.num.max(1u32, row_index) })
+    // Program comes after them; with none, the engine keeps one silent row in their place.
+    let last = if (had.find_index { c => c.id == "program" }) is .Some(i) { had[i].clone() } else { Channel { id: "program", name: "Program" } }
+    m.channels.push(Channel { meter_row: std.num.max(1u32, row_index), ..last })
+    list_sources(mut m)
+    if !m.ed.open.is_empty() && look_up(setup, "sources@${m.ed.open}").is_null() { m.ed.open = "" }
     let r = isocast.proto.get(setup, "recording")
     let iso = isocast.proto.get(r, "iso")
     let picked = if isocast.proto.flag(iso, "enabled", false) { isocast.proto.strings(isocast.proto.get(iso, "sources")) } else { [] }
@@ -1033,19 +1054,31 @@ test "demo mode never produces daemon calls" {
     }
 }
 
+/// A scene the way a person makes one: New scene, then Enter on the name it suggests.
+priv fn new_scene(mut m: Model) { let _ = update(mut m, .AddScene); let _ = update(mut m, .Ed(.Named)) }
+
+/// Words the way a person puts them in: Add source, Text, some typing, then Add.
+priv fn new_words(mut m: Model, words: str) {
+    let _ = update(mut m, .AddSource)
+    let _ = update(mut m, .Ed(.Kind("text")))
+    let _ = update(mut m, .Form(.Typed { to: "add:text", text: words.clone() }))
+    let _ = update(mut m, .Ed(.Typed))
+}
+
 test "sources and scenes add, select, fade, hide and remove, and locked ones stay put" {
     let m = demo()
-    let _ = update(mut m, .AddScene)
-    assert m.scenes.len() == 7 && m.scenes[6].name == "Scene 7"
-    let _ = update(mut m, .AddSource)
+    new_words(mut m, "Welcome back")
     let id = m.source_sel.clone()
-    assert m.sources.len() == 6 && id == "text-1" && m.sources[5].name == "Text 1"
+    assert m.sheet is .None && m.sources.len() == 6 && id == "text" && m.sources[5].name == "Welcome back"
     let _ = update(mut m, .Opacity { id: id.clone(), value: 0.4, commit: false })
-    assert m.sources[5].opacity == 0.4 && m.undo.len() == 3
+    assert m.sources[5].opacity == 0.4 && m.undo.len() == 2
     let _ = update(mut m, .Visible(id.clone()))
     assert !m.sources[5].visible
+    // It asks where the row is before it goes.
     let _ = update(mut m, .RemoveSource)
-    assert m.sources.len() == 5 && m.source_sel.is_empty()
+    assert m.sources.len() == 6 && m.ed.ask == "source:text"
+    let _ = update(mut m, .Ed(.DropSource(id)))
+    assert m.sources.len() == 5 && m.source_sel.is_empty() && m.ed.ask.is_empty()
     let _ = update(mut m, .PickSource("logo"))
     let _ = update(mut m, .RemoveSource)
     assert m.sources.len() == 5 && m.note.starts_with("Unlock Logo")
@@ -1053,6 +1086,24 @@ test "sources and scenes add, select, fade, hide and remove, and locked ones sta
     assert m.channels[0].gain_db == 6.0
     let _ = update(mut m, .Mute("mic"))
     assert m.channels[0].muted
+    // A new scene is named first, and is on screen once it is.
+    let _ = update(mut m, .AddScene)
+    assert m.scenes.len() == 6 && m.ed.naming == "+" && m.ed.name == "Scene 7"
+    let _ = update(mut m, .Ed(.Unname))
+    assert m.scenes.len() == 6 && m.ed.naming.is_empty()
+    new_scene(mut m)
+    assert m.scenes.len() == 7 && m.scenes[6].name == "Scene 7" && m.edited() == m.scenes[6].id && m.sources.is_empty()
+}
+
+test "every source with sound keeps its row of meters, heard or not, and Program's comes after them" {
+    let m = Model { mode: .Live, connected: true }
+    let setup = "{\"sources\":[{\"id\":\"sys\",\"kind\":\"system_audio\",\"enabled\":false},{\"id\":\"page\",\"kind\":\"browser\"},{\"id\":\"tone\",\"kind\":\"tone\"},{\"id\":\"cam\",\"kind\":\"camera\"},{\"id\":\"phone\",\"kind\":\"srt\"}],\"recording\":{\"program\":{\"audio\":[\"tone\"]}}}"
+    apply_sources(mut m, isocast.proto.parse_json(setup)?)
+    let rows = ["${c.id} ${c.meter_row}" for c in m.channels]
+    // The page isn't in the mixer, and still has its row.
+    assert rows.len() == 4 && rows[0] == "sys 0" && rows[1] == "tone 2" && rows[2] == "phone 3" && rows[3] == "program 4"
+    apply_sources(mut m, isocast.proto.parse_json("{\"sources\":[{\"id\":\"cam\",\"kind\":\"camera\"}]}")?)
+    assert m.channels.len() == 1 && m.channels[0].meter_row == 1
 }
 
 test "number formats" {

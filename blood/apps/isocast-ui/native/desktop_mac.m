@@ -210,6 +210,16 @@ static NSString *engine_run(NSString *program, NSString *app, NSString *log, con
     return engine_answers(path) ? nil : @"It isn't answering";
 }
 
+// Where the engine says why it couldn't start: with its other logs, or beside a socket
+// that isn't the usual one.
+static NSString *engine_log(NSString *stem) {
+    NSString *home = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
+    NSString *folder = desk_env("ISOCAST_LOG_DIR") ?: [home stringByAppendingPathComponent:@"Logs/Isocast"];
+    if (![stem isEqualToString:[home stringByAppendingPathComponent:@"Application Support/Isocast/isocastd"]]) return [stem stringByAppendingString:@".log"];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
+    return [folder stringByAppendingPathComponent:@"launch.log"];
+}
+
 // Starts the engine for `socket` unless one answers there. Every app and command
 // line that wants the engine takes the same lock first, and nobody removes the file:
 // they must all be holding the same one.
@@ -219,7 +229,7 @@ static NSString *engine_start(NSString *socket) {
     if (engine_answers(path)) return nil;
     NSString *app = nil, *program = engine_find(&app);
     if (!engine_runs(program)) return @"This copy of Isocast has no engine in it";
-    NSString *stem = socket.stringByDeletingPathExtension, *log = [stem stringByAppendingString:@".log"], *lock = [stem stringByAppendingString:@".launch.lock"];
+    NSString *stem = socket.stringByDeletingPathExtension, *log = engine_log(stem), *lock = [stem stringByAppendingString:@".launch.lock"];
     NSError *error = nil;
     if (![NSFileManager.defaultManager createDirectoryAtPath:socket.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error]) return error.localizedDescription;
     int guard = open(lock.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -457,6 +467,14 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
 void ish_desktop_look(uint32_t flags, uint32_t layout) {
     g_look = flags;
     g_layout = layout;
+}
+
+// Whether this app can look for a newer one; with `now`, it does.
+uint32_t ish_desktop_updates(uint32_t now) {
+    @autoreleasepool {
+        if (now && g_updates.updater.canCheckForUpdates) [g_updates checkForUpdates:nil];
+        return g_updates ? 1 : 0;
+    }
 }
 
 // Starts the engine for `socket` in the background unless a start is already under way.

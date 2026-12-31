@@ -13,6 +13,7 @@ pub fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.
     if !(m.mode is .Live) { return }
     let id = m.next_id
     m.next_id += 1
+    if edits_setup(method) && !(method is "template_apply" | "init_setup" || method.starts_with("library_")) { m.keep = true }
     m.pending.push(Pending { id, method: method.clone() })
     out.push(.Call { id, method: method.clone(), params })
 }
@@ -43,11 +44,41 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
 /// waits for the first one's answer, which says what revision to build on.
 pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str) {
     m.redo_ids.clear()
+    show_patch(mut m, p)
+    if !(m.mode is .Live) { return }
     m.edits.push(Edit { patch: p, message: message.clone() })
     next_edit(mut m, mut out)
 }
 
-priv fn edits_setup(method: str) -> bool { method is "apply" | "template_apply" | "history_undo" | "history_restore" }
+/// Draws an edit before the engine has answered it. The setup that comes back after says what it came to.
+priv fn show_patch(mut m: Model, p: std.json.Value) {
+    if !m.raw.is_object() { return }
+    let was = m.raw.clone()
+    let next = isocast.proto.setup_patch(was, p)
+    apply_show(mut m, next)
+    if !(m.mode is .Demo) { return }
+    // The sample's advisor has more to go on than its setup; only the canvases can change under it.
+    for c in mut m.setup.canvases {
+        let at = if c.id == "main" { "canvas" } else { "canvases@${c.id}" }
+        let (old, row) = (look_up(was, at), look_up(next, at))
+        let size = (isocast.proto.number(row, "width", 0), isocast.proto.number(row, "height", 0))
+        if size.0 == 0 || size.1 == 0 || size == (isocast.proto.number(old, "width", 0), isocast.proto.number(old, "height", 0)) { continue }
+        c.width = size.0.to_u32()
+        c.height = size.1.to_u32()
+    }
+    refresh_advisor(mut m)
+}
+
+/// The calls that leave the engine with another setup than the one here.
+priv fn edits_setup(method: str) -> bool {
+    method is "apply" | "template_apply" | "history_undo" | "history_restore" | "init_setup" | "optimize" | "hotkeys_set" | "hide_app" | "unhide_app" | "library_switch" | "library_delete" | "library_import_obs"
+        || method.starts_with("canvas_") || method.starts_with("stream_destination_")
+}
+
+/// The questions about this Mac: one that fails leaves its place empty instead of saying so.
+priv fn looks(method: str) -> bool {
+    method is "devices" | "hotkeys_get" | "permissions" | "encoder_options" | "library" | "plugin_list" | "doctor" | "logs" | "machine_profile" | "estimate_capacity" | "obs_discover" | "list_projects" | "vst3_list" | "websocket_status" | "osc_status" | "virtual_camera_status"
+}
 priv fn asked(m: Model, method: str) -> bool { m.pending.any { p => p.method == method } }
 pub fn editing(m: Model) -> bool { m.pending.any { p => edits_setup(p.method) } }
 
@@ -68,9 +99,9 @@ pub fn after_edits(mut m: Model, mut out: Vec<Cmd>, method: str) {
     next_edit(mut m, mut out)
 }
 
-/// A change to one source's item in the program scene.
+/// A change to one source's item in the scene being edited.
 pub fn item_patch(m: Model, source: str, fields: std.json.Value) -> std.json.Value {
-    jo([("scenes", ja([jo([("id", js(m.program)), ("items", ja([merge(jo([("source", js(source))]), fields)]))])]))])
+    jo([("scenes", ja([jo([("id", js(m.edited())), ("items", ja([merge(jo([("source", js(source))]), fields)]))])]))])
 }
 
 priv fn canvas_patch(id: str, fields: std.json.Value) -> std.json.Value {
@@ -208,6 +239,13 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if method is "history_undo" | "history_restore" { m.redo_ids.clear() }
         let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
         let why = isocast.proto.text(err, "message", "failed")
+        let said = if missing { "This engine can't do that yet" } else if why.contains("stop outputs before") { "Stop recording and streaming to change this" } else { why.replace("$method: ", "") }
+        if looks(method) { if m.told(method).is_null() { learn(mut m, method, jo([])) }; if method != "obs_discover" { return } }
+        if edits_setup(method) { draft_refused(mut m, said) }
+        wizard_failed(mut m, method, said)
+        if m.sheet is .Wizard { return }
+        if m.sheet is .Settings { m.set.failed = if method == "obs_discover" { "" } else { said }; return }
+        if m.sheet is .Takes | .AddSource | .History { m.ed.failed = said; if m.sheet is .Takes | .AddSource { return } }
         let failed = failure(method)
         if !failed.is_empty() {
             // Said until it's seen to: nobody should find out later that it isn't recording.
@@ -223,6 +261,15 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
     if method == "get" || edits_setup(method) {
         m.revision = isocast.proto.number(result, "revision", m.revision)
     }
+    if method == "apply" { m.set.sent = std.json.Value.Null }
+    wizard_done(mut m, mut out, method)
+    if settings_reply(mut m, mut out, method, result) {
+        if !edits_setup(method) { return }
+        // An answer without a revision leaves the next edit to wait for the setup.
+        if !isocast.proto.get(result, "revision").is_null() { next_edit(mut m, mut out) }
+        if !editing(m) { ask(mut m, mut out, "get") }
+        return
+    }
     match method {
         "hello" => {
             m.connected = true
@@ -233,6 +280,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if !m.compared { m.compared = true; out.push(.Identity) }
             if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
             let caps = isocast.proto.items(isocast.proto.get(result, "capabilities"))
+            m.caps = isocast.proto.strings(isocast.proto.get(result, "capabilities"))
             m.remote_api = caps.any { c => c == js("remote_status") }
             m.projector_api = caps.any { c => c == js("projector_list") }
             if m.projector_api { ask(mut m, mut out, "projector_list") }
@@ -250,19 +298,27 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             sync_projectors(mut m)
         }
         "replay_status" | "replay_start" | "replay_stop" => m.replay_running = isocast.proto.text(result, "state", "") == "running"
-        "status" => apply_status(mut m, result)
+        "status" => {
+            keep_scene(mut m, mut out, result)
+            apply_status(mut m, result)
+        }
         "get" => {
             // While edits are on their way this setup is already old; the last one asks again.
             next_edit(mut m, mut out)
             if editing(m) { return }
             apply_setup(mut m, result)
+            if look_up(m.raw, "hotkeys").is_object() && m.told("hotkeys_get").is_null() { wonder(mut m, mut out, "hotkeys_get", no_params()) }
+            rebase_draft(mut m)
+            offer_wizard(mut m, mut out)
             // A fresh daemon can have no journal until the first edit.
             if m.history_api {
-                call(mut m, mut out, "history_list", jo([("limit", jn(2u64))]))
+                call(mut m, mut out, "history_list", jo([("limit", jn(if m.sheet is .History { 50u64 } else { 2u64 }))]))
             }
+            if m.keep { ask(mut m, mut out, "status") }
         }
         "history_list" => {
             let versions = isocast.proto.items(isocast.proto.get(result, "versions"))
+            learn(mut m, method, result)
             m.have_previous = versions.len() > 1
             // The version under an undo is the one it left.
             if m.undid && versions.len() > 1 { m.redo_ids.push(isocast.proto.text(versions[1], "id", "")) }
@@ -277,17 +333,18 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         "remote_clients" | "remote_revoke" => apply_remote_clients(mut m, result)
         "remote_pair_begin" => apply_pair_window(mut m, result)
         "remote_set_role" => ask(mut m, mut out, "remote_clients")
-        "apply" | "template_apply" | "history_undo" | "history_restore" => {
+        "apply" | "template_apply" | "history_undo" | "history_restore" | "init_setup" => {
             if method == "template_apply" {
                 m.template = m.installing.clone()
                 m.installing = ""
                 m.sheet = .None
                 apply_setup(mut m, result)
+                rebase_draft(mut m)
                 m.note = "Using the ${m.collection} template"
                 ask(mut m, mut out, "status")
             }
             if method == "history_undo" { m.template = ""; m.undid = true; m.note = "Undone" }
-            if method == "history_restore" { let _ = m.redo_ids.pop() ?? ""; m.note = "Redone" }
+            if method == "history_restore" { m.note = if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; let _ = m.redo_ids.pop() ?? "" }
             if method is "history_undo" | "history_restore" { m.redo_at = m.revision }
             next_edit(mut m, mut out)
             if !editing(m) { ask(mut m, mut out, "get") }
@@ -431,16 +488,35 @@ priv fn apply_recording(mut m: Model, v: std.json.Value) {
     }
 }
 
+/// An engine at rest answers an edit by going back to the setup's own scene. The one being
+/// worked on is put back, or the next source added would land in another scene.
+priv fn keep_scene(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
+    if !m.keep || editing(m) || asked(m, "get") || !m.edits.is_empty() { return }
+    m.keep = false
+    let there = isocast.proto.text(v, "scene", "")
+    if !there.is_empty() && there != m.program && m.rec is .Idle && !m.on_air() && (m.scenes.any { s => s.id == m.program }) {
+        call(mut m, mut out, "switch_scene", jo([("scene", js(m.program)), ("transition", transition(m, false))]))
+    }
+    if m.studio && !m.preview.is_empty() && isocast.proto.text(v, "preview", "") != m.preview && (m.scenes.any { s => s.id == m.preview }) {
+        call(mut m, mut out, "preview", jo([("scene", js(m.preview))]))
+    }
+}
+
 /// A status written before the engine heard our last command would undo it on screen, so
 /// what that command changes waits for its answer, which asks for the status again.
 pub fn apply_status(mut m: Model, v: std.json.Value) {
     let waits = m.due.contains("start") || asked(m, "start") || asked(m, "stop") || asked(m, "pause") || asked(m, "resume")
     if !waits { apply_recording(mut m, v) }
-    if !(asked(m, "switch_scene") || asked(m, "take") || asked(m, "preview")) {
+    if !(m.keep || asked(m, "switch_scene") || asked(m, "take") || asked(m, "preview")) {
         let scene = isocast.proto.text(v, "scene", "")
         if !scene.is_empty() { m.program = scene }
         let preview = isocast.proto.text(v, "preview", "")
         if isocast.proto.get(v, "preview").is_str() { m.preview = preview }
+    }
+    if !(asked(m, "stream_key_set") || asked(m, "stream_key_clear")) {
+        let row = isocast.proto.get(v, "stream")
+        if row.is_object() { has_key(mut m, "main", isocast.proto.flag(row, "key_set", false)) }
+        for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
     }
     if !asked(m, "cover") { m.covered = isocast.proto.flag(isocast.proto.get(v, "cover"), "on", false) }
     if !(m.due.contains("stream_start") || asked(m, "stream_start") || asked(m, "stream_stop")) {
@@ -513,13 +589,7 @@ priv fn trail(mut points: Vec<f32>, x: f32) {
 /// Scenes, sources, projectors and the advisor from a `get` reply.
 pub fn apply_setup(mut m: Model, result: std.json.Value) {
     let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
-    m.collection = isocast.proto.text(setup, "name", m.collection)
-    let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
-    if !scenes.is_empty() {
-        m.scenes = [Scene { id: isocast.proto.text(s, "id", ""), name: isocast.proto.text(s, "name", isocast.proto.text(s, "id", "")) } for s in scenes]
-    }
-    apply_sources(mut m, setup)
-    m.raw = setup.clone()
+    apply_show(mut m, setup)
     let change = isocast.proto.get(setup, "transition")
     if change.is_object() { m.fades = isocast.proto.text(change, "kind", "cut") != "cut" }
     let ms = isocast.proto.number(change, "duration_ms", 300)
@@ -730,13 +800,13 @@ test "a recording waits for the edits made before it, and goes ahead when one of
 
 test "Redo brings back what Undo took away until something else changes, in the sample and live" {
     let s = demo()
-    let _ = update(mut s, .AddScene)
+    new_scene(mut s)
     let _ = update(mut s, .Undo)
     assert s.scenes.len() == 6 && can_redo(s)
     let _ = update(mut s, .Redo)
     assert s.scenes.len() == 7 && !can_redo(s) && can_undo(s)
     let _ = update(mut s, .Undo)
-    let _ = update(mut s, .AddScene)
+    new_scene(mut s)
     assert !can_redo(s)
     let m = Model { mode: .Live, connected: true, history_api: true, have_previous: true, revision: 7 }
     assert call_of(update(mut m, .Undo), "history_undo") && !can_redo(m)
@@ -878,7 +948,7 @@ test "Outputs targets the projector assigned to Program, even when another clien
 test "Slides leaves the setup revision intact for mixer edits and live Undo uses the journal" {
     let m = Model { mode: .Live, connected: true, history_api: true, revision: 7 }
     apply_sources(mut m, isocast.proto.parse_json("{\"sources\":[{\"id\":\"aux\",\"kind\":\"mic\"},{\"id\":\"test\",\"kind\":\"tone\"},{\"id\":\"clip\",\"kind\":\"media\"}]}")?)
-    assert m.channels.len() == 4 && m.channels[1].meter_row == 0 && m.channels[2].meter_row == 1 && m.channels[3].meter_row == 2
+    assert m.channels.len() == 4 && m.channels[0].meter_row == 0 && m.channels[1].meter_row == 1 && m.channels[2].meter_row == 2 && m.channels[3].meter_row == 3
     assert m.sources.len() == 1 && m.sources[0].id == "clip"
     m.pending.push(Pending { id: 8, method: "data_set" })
     let _ = update(mut m, .Reply("{\"id\":8,\"result\":{\"revision\":1700000000000}}"))
@@ -956,4 +1026,30 @@ test "every advisor fix becomes a setup patch that adds no validation problems, 
     assert size.encode() == "{\"canvases\":[{\"id\":\"clips\",\"width\":1920,\"height\":1080}]}"
     let rate = fix_patch(m, .SetOutputVideo { output_id: "main", video: v }) ?? std.json.Value.Null
     assert isocast.proto.number(isocast.proto.get(rate, "stream"), "video_bitrate_kbps", 0) == 8000
+}
+
+priv fn answered(id: u64, move result: std.json.Value) -> str { jo([("id", jn(id)), ("result", result)]).encode() }
+
+test "an engine that leaves the scene being worked on after an edit is put back on it, once" {
+    let m = demo()
+    m.mode = .Live
+    m.connected = true
+    let _ = update(mut m, .Select("camera"))
+    m.pending.clear()
+    let out: Vec<Cmd> = []
+    call(mut m, mut out, "apply", jo([("patch", jo([]))]))
+    assert m.keep
+    let setup = m.raw.clone()
+    let _ = update(mut m, .Reply(answered(m.pending[0].id, jo([("revision", jn(3u64))]))))
+    assert m.pending.len() == 1 && m.pending[0].method == "get"
+    let _ = update(mut m, .Reply(answered(m.pending[0].id, jo([("revision", jn(3u64)), ("setup", setup)]))))
+    let .Some(i) = m.pending.find_index { p => p.method == "status" } else { assert false; return }
+    let idle = jo([("state", js("idle")), ("scene", js("opening"))])
+    let back = update(mut m, .Reply(answered(m.pending[i].id, idle.clone())))
+    assert call_of(back, "switch_scene") && m.program == "camera" && !m.keep
+    // Someone else moving to another scene afterwards is followed.
+    m.pending.clear()
+    let _ = ask(mut m, mut out, "status")
+    let after = update(mut m, .Reply(answered(m.pending[0].id, idle)))
+    assert !call_of(after, "switch_scene") && m.program == "opening"
 }
