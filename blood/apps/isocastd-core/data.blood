@@ -1,43 +1,113 @@
 namespace isocastd_core
 
-priv fn data_rpc(mut s: Server, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    let plugin_read: Option<Vec<str>> = .None
+    let plugin_write: Option<Vec<str>> = .None
+    let plugin_id = ""
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$method: plugin not enabled")
+        plugin_id = ext.manifest.id.clone()
+        plugin_read = .Some(ext.manifest.permissions.data_read.clone())
+        plugin_write = .Some(ext.manifest.permissions.data_write.clone())
+    }
     let store = s.data.clone()
     let changed: Vec<str> = []
     if method == "data_set" {
         let .Object { keys, values } = isocast.proto.get(p, "values") else { fail isocast.proto.invalid("values: expected key/value object") }
+        if plugin_write is .Some(allowed) {
+            if allowed.is_empty() {
+                fail isocast.proto.denied("data_write: $plugin_id has no data_write prefixes")
+            }
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if !isocast.library.data_prefix_allows(allowed.view_of(), key) {
+                    fail isocast.proto.denied("data_write; params.values[$key]: $plugin_id may not write this key")
+                }
+            }
+        }
         for i in 0..keys.len() {
             let key = keys.get(i)
             let encoded = values.get(i).encode()
             if store.get(key) != .Some(encoded.clone()) { changed.push(key.clone()) }
             store.set(key, encoded) ?? fail isocast.proto.invalid("values: invalid key, value or capacity")
         }
-    } else if method == "data_delete" {
+        let encoded_store = store.to_json()
+        if encoded_store.len() > 245760 { fail isocast.proto.invalid("values: exceeds store limit") }
+        s.data = store
+        if !changed.is_empty() {
+            s.demand.data_version += 1
+            s.demand.data_len = 0
+            if encoded_store.len() <= s.demand.values.len() {
+                for i in 0..encoded_store.len() { s.demand.values[i] = encoded_store.byte(i) }
+                s.demand.data_len = encoded_store.len()
+            }
+        }
+        return isocast.proto.object([("revision", isocast.proto.value(s.demand.data_version)), ("changed", isocast.proto.value(changed))])
+    }
+    if method == "data_delete" {
         let keys = isocast.proto.strings(isocast.proto.get(p, "keys"))
         if isocast.proto.get(p, "key").as_str() is .Some(key) { keys.push(key.clone()) }
         if keys.is_empty() { fail isocast.proto.invalid("keys: expected one or more keys") }
+        if plugin_write is .Some(allowed) {
+            if allowed.is_empty() {
+                fail isocast.proto.denied("data_write: $plugin_id has no data_write prefixes")
+            }
+            for i in 0..keys.len() {
+                if !isocast.library.data_prefix_allows(allowed.view_of(), keys[i]) {
+                    fail isocast.proto.denied("data_write; params.keys[$i]: $plugin_id may not delete this key")
+                }
+            }
+        }
         for key in keys { if store.delete(key) { changed.push(key.clone()) } }
+        let encoded_store = store.to_json()
+        s.data = store
+        if !changed.is_empty() {
+            s.demand.data_version += 1
+            s.demand.data_len = 0
+            if encoded_store.len() <= s.demand.values.len() {
+                for i in 0..encoded_store.len() { s.demand.values[i] = encoded_store.byte(i) }
+                s.demand.data_len = encoded_store.len()
+            }
+        }
+        return isocast.proto.object([("revision", isocast.proto.value(s.demand.data_version)), ("changed", isocast.proto.value(changed))])
     }
     let include = isocast.proto.strings(isocast.proto.get(p, "keys"))
     if isocast.proto.get(p, "key").as_str() is .Some(key) { include.push(key.clone()) }
+    let prefix_val = isocast.proto.get(p, "prefix")
+    let req_prefix = if prefix_val.is_null() { "" } else { prefix_val.as_str() ?? fail isocast.proto.invalid("prefix: expected a string") }
+    if plugin_read is .Some(allowed) {
+        if allowed.is_empty() {
+            fail isocast.proto.denied("data_read: $plugin_id has no data_read prefixes")
+        }
+        for i in 0..include.len() {
+            if !isocast.library.data_prefix_allows(allowed.view_of(), include[i]) {
+                fail isocast.proto.denied("data_read; params.keys[$i]: $plugin_id may not read this key")
+            }
+        }
+        if !prefix_val.is_null() {
+            if !isocast.library.data_prefix_allows_prefix(allowed.view_of(), req_prefix) {
+                fail isocast.proto.denied("data_read; params.prefix: $plugin_id may not read this prefix")
+            }
+        } else if include.is_empty() {
+            fail isocast.proto.denied("data_read; give keys or a prefix: $plugin_id requires scoped data_get")
+        }
+    }
     let output = std.json.object()
     for row in store.list() {
-        if method != "data_get" || include.is_empty() || include.contains(row.key) {
-            output.push(row.key, std.json.Value.parse(row.value_json) ?? fail isocast.proto.invalid("values: invalid stored data"))
+        let matched = if !include.is_empty() {
+            include.contains(row.key)
+        } else if !prefix_val.is_null() {
+            if req_prefix.is_empty() { true } else { isocast.library.data_key_under(row.key, req_prefix) }
+        } else {
+            true
         }
+        if !matched { continue }
+        if plugin_read is .Some(allowed) && !isocast.library.data_prefix_allows(allowed.view_of(), row.key) { continue }
+        output.push(row.key, std.json.Value.parse(row.value_json) ?? fail isocast.proto.invalid("values: invalid stored data"))
     }
     let values = output.finish()
     if values.encode().len() > 245760 { fail isocast.proto.invalid("values: exceeds reply limit") }
-    s.data = store
-    if !changed.is_empty() {
-        s.demand.data_version += 1
-        let encoded = values.encode()
-        s.demand.data_len = 0
-        if encoded.len() <= s.demand.values.len() {
-            for i in 0..encoded.len() { s.demand.values[i] = encoded.byte(i) }
-            s.demand.data_len = encoded.len()
-        }
-    }
-    isocast.proto.object([("values", values), ("revision", isocast.proto.value(s.demand.data_version)), ("changed", isocast.proto.value(changed))])
+    isocast.proto.object([("values", values), ("revision", isocast.proto.value(s.demand.data_version))])
 }
 
 priv fn text_source(sources: [std.json.Value], item: std.json.Value) -> std.json.Value {

@@ -41,9 +41,57 @@ pub fn validate_plugin_id(id: str) fails { Error } {
     if !valid_id(id, 40) || device_name(id) { fail .Invalid("id: expected 1–40 lowercase letters, digits or dashes") }
 }
 
+pub fn valid_data_prefix(prefix: str) -> bool {
+    if prefix.is_empty() || prefix.len() > 128 || has_control(prefix) { return false }
+    let core = prefix.strip_suffix(".") ?? prefix.clone()
+    if core.is_empty() { return false }
+    for part in core.split(".") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+            if b >= 'A' && b <= 'Z' { return false }
+        }
+    }
+    true
+}
+
+/// Whether key is covered by prefix: "score" covers "score" and "score.home"
+/// (not "scoreboard"); "score." covers "score.home" (not "score"). Empty denies all.
+pub fn data_key_under(key: str, prefix: str) -> bool {
+    if prefix.is_empty() { return false }
+    if prefix.ends_with(".") {
+        return key.len() > prefix.len() && key.starts_with(prefix)
+    }
+    key == prefix || (key.len() > prefix.len() && key.starts_with(prefix) && key.byte(prefix.len()) == '.')
+}
+
+pub fn data_prefix_allows(granted: [str], key: str) -> bool {
+    for prefix in granted { if data_key_under(key, prefix) { return true } }
+    false
+}
+
+pub fn data_prefix_allows_prefix(granted: [str], requested: str) -> bool {
+    if requested.is_empty() { return false }
+    let clean = requested.strip_suffix(".") ?? requested.clone()
+    for prefix in granted {
+        if prefix.is_empty() { continue }
+        if prefix.ends_with(".") {
+            if requested.starts_with(prefix) { return true }
+        } else if !clean.is_empty() && data_key_under(clean, prefix) {
+            return true
+        }
+    }
+    false
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-pub struct Permissions { pub methods: Vec<str> = [] }
+pub struct Permissions {
+    pub methods: Vec<str> = [],
+    pub data_read: Vec<str> = [],
+    pub data_write: Vec<str> = [],
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -104,12 +152,31 @@ priv fn check_scopes(scopes: Vec<str>) fails { Error } {
     }
 }
 
+priv fn check_data_prefixes(field: str, prefixes: Vec<str>) fails { Error } {
+    if prefixes.len() > 128 { fail .Full("permissions.$field") }
+    let seen: Vec<str> = []
+    for prefix in prefixes {
+        if !valid_data_prefix(prefix) { fail .Invalid("permissions.$field: invalid data key prefix") }
+        if seen.contains(prefix) { fail .Duplicate("permissions.$field: $prefix") }
+        seen.push(prefix.clone())
+    }
+}
+
 pub fn PluginManifest.validate(m: PluginManifest) fails { Error } {
     validate_plugin_id(m.id)?
     if m.name.trim().is_empty() || m.name.len() > 256 || has_control(m.name) { fail .Invalid("name") }
     if !valid_version(m.version) { fail .Invalid("version: expected MAJOR.MINOR.PATCH") }
     if m.api != 1 { fail .Invalid("api: expected 1") }
     check_scopes(m.permissions.methods)?
+    check_data_prefixes("data_read", m.permissions.data_read)?
+    check_data_prefixes("data_write", m.permissions.data_write)?
+    if m.permissions.methods.contains("data_get") && m.permissions.data_read.is_empty() {
+        fail .Invalid("permissions.data_read: explicit key prefixes required for data_get")
+    }
+    if (m.permissions.methods.contains("data_set") || m.permissions.methods.contains("data_delete")) &&
+        m.permissions.data_write.is_empty() {
+        fail .Invalid("permissions.data_write: explicit key prefixes required for data_set or data_delete")
+    }
     if m.process is .Some(p) {
         if p.command.is_empty() || p.command.len() > 64 { fail .Invalid("process.command") }
         for arg in p.command {
@@ -285,6 +352,23 @@ test "plugin parser rejects invalid ids, duplicate keys, invalid versions and ex
     m.id = "extra"
     assert (try p.add(m, [])) is .Err(.Full(_))
     assert p.list().len() == 128
+}
+
+test "plugin data prefixes enforce segment boundaries and reject unscoped data grants" {
+    assert data_key_under("score", "score") && data_key_under("score.home", "score")
+    assert !data_key_under("scoreboard", "score") && !data_key_under("score", "")
+    assert data_key_under("score.home", "score.") && !data_key_under("score", "score.")
+    assert data_prefix_allows_prefix(["score"], "score") && data_prefix_allows_prefix(["score"], "score.home")
+    assert !data_prefix_allows_prefix(["score"], "scoreboard")
+    assert data_prefix_allows_prefix(["score."], "score.") && data_prefix_allows_prefix(["score."], "score.home")
+    assert !data_prefix_allows_prefix(["score."], "score")
+    let head = "id=\"board\"\nname=\"Board\"\nversion=\"0.1.0\"\napi=1\n[permissions]\n"
+    assert (try PluginManifest.parse("${head}methods=[\"data_set\"]")) is .Err(.Invalid(_))
+    assert (try PluginManifest.parse("${head}methods=[\"data_get\"]")) is .Err(.Invalid(_))
+    assert (try PluginManifest.parse("${head}methods=[\"data_set\"]\ndata_write=[\"\"]")) is .Err(.Invalid(_))
+    assert (try PluginManifest.parse("${head}methods=[\"data_set\"]\ndata_write=[\"Bad\"]")) is .Err(.Invalid(_))
+    let ok = PluginManifest.parse("${head}methods=[\"data_get\",\"data_set\"]\ndata_read=[\"score\"]\ndata_write=[\"score.home\"]")?
+    assert ok.permissions.data_read == ["score"] && ok.permissions.data_write == ["score.home"]
 }
 
 test "fuzz plugins manifest inputs cannot confer reserved scopes" (seed: u64, mut t: std.Tape) {

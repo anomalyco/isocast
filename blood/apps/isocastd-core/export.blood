@@ -1,7 +1,7 @@
 namespace isocastd_core
 
-priv fn take_path(request: str) -> str needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let path = std.sys.Fs.resolve(request) ?? fail isocast.proto.invalid("take: expected a manifest or project folder")
+priv fn take_path(s: Server, request: str) -> str needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let path = resolve_local_path(s, request, "take")?
     let info = std.sys.Fs.stat(path) ?? fail isocast.proto.invalid("take: file not found")
     if info.kind is .File && path.ends_with(".session.json") { return path }
     if !(info.kind is .Dir) { fail isocast.proto.invalid("take: expected a manifest or project folder") }
@@ -16,9 +16,33 @@ priv fn take_path(request: str) -> str needs { std.sys.Fs, mediaio.Storage } fai
     "$path/$name"
 }
 
-priv fn export_take(p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let path = take_path(isocast.proto.text(p, "take", ""))?
+priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let path = take_path(s, isocast.proto.text(p, "take", ""))?
     let dir = std.path.parent_in(std.path.host_flavor(), path) ?? fail isocast.proto.invalid("take: missing folder")
+    let plugin_out_roots: Vec<str> = []
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("take_export_nle: plugin not enabled")
+        if ext.recordings != "read" && ext.recordings != "write" {
+            fail isocast.proto.denied("take_export_nle: plugin needs recordings read or write grant")
+        }
+        let rec_roots = all_recording_roots(s)
+        if !isocast.library.is_within(dir, rec_roots) {
+            fail isocast.proto.denied("take: outside recording folders")
+        }
+        let pdata = plugin_data_dir(s, ext.manifest.id)
+        if !pdata.is_empty() { plugin_out_roots.push(pdata) }
+        if ext.recordings == "write" {
+            for r in rec_roots { plugin_out_roots.push(r.clone()) }
+        }
+    } else if !(caller is .LocalPerson { .. }) {
+        let allowed = [r.clone() for r in s.book.roots.get()]
+        if caller is .LocalMcp { .. } {
+            for r in all_recording_roots(s) { allowed.push(r.clone()) }
+        }
+        if !isocast.library.is_within(dir, allowed) {
+            fail isocast.proto.denied("take: outside allowed folders")
+        }
+    }
     let m = std.json.decode<isocast.proto.Manifest>(std.sys.Fs.read_text(path) ?? "") ?? fail isocast.proto.invalid("take: unreadable manifest")
     if m.files.is_empty() || m.status == "recording" { fail isocast.proto.invalid("take: expected a finished recording") }
     let fmt = isocast.proto.text(p, "format", "fcpxml")
@@ -44,7 +68,10 @@ priv fn export_take(p: std.json.Value) -> std.json.Value needs { std.sys.Fs, med
         let f = files[i]
         if has_separator(f.path) || f.path.is_empty() || f.path == ".." { fail isocast.proto.invalid("take: invalid file path") }
         let media = "$dir/${f.path}"
-        if !(std.sys.Fs.exists(media) ?? false) { fail isocast.proto.invalid("take: missing media") }
+        let resolved_media = std.sys.Fs.resolve(media) ?? fail isocast.proto.invalid("take: missing media")
+        if !isocast.library.is_within(resolved_media, [dir.clone()]) {
+            fail isocast.proto.denied("take: media file escapes take folder")
+        }
         let start = f.start_offset_seconds ?? 0.0
         let length = std.num.min(f.duration_seconds ?? seconds, seconds-start)
         if length <= 0.0 || start < 0.0 || seconds > 864000.0 { fail isocast.proto.invalid("take: invalid time range") }
@@ -71,16 +98,51 @@ priv fn export_take(p: std.json.Value) -> std.json.Value needs { std.sys.Fs, med
     let .Ok(text) = rendered else { fail isocast.proto.invalid("take: unsupported timeline") }
     let folder = isocast.proto.text(p, "folder", dir)
     let tag = std.enc.hex_32(std.crypto.sha256(path))
-    let dest = isocast.proto.text(p, "path", "$folder/take-${m.take_index}-${tag[0..12]}-$app.$ext")
-    if !std.path.is_abs_in(std.path.host_flavor(), dest) || !dest.ends_with(".$ext") { fail isocast.proto.invalid("path: expected an absolute .$ext path") }
-    let parent = std.path.parent_in(std.path.host_flavor(), dest) ?? fail isocast.proto.invalid("path: missing parent")
-    std.sys.Fs.make_dir_all(parent) ?? fail isocast.proto.invalid("path: cannot create folder")
-    if std.sys.Fs.exists(dest) ?? true {
-        if !isocast.proto.flag(p, "replace", false) && (std.sys.Fs.read_text(dest) ?? "") != text {
-            fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+    let raw_dest = isocast.proto.text(p, "path", "$folder/take-${m.take_index}-${tag[0..12]}-$app.$ext")
+    let checked_dest = validate_raw_local_path(s, raw_dest, "path")?
+    if !checked_dest.ends_with(".$ext") { fail isocast.proto.invalid("path: expected an absolute .$ext path") }
+    let raw_parent = std.path.parent_in(std.path.host_flavor(), checked_dest) ?? fail isocast.proto.invalid("path: missing parent")
+    let fname = std.path.file_name_in(std.path.host_flavor(), checked_dest) ?? fail isocast.proto.invalid("path: invalid filename")
+    let bound_parent = if caller is .LocalPerson { .. } {
+        std.sys.Fs.make_dir_all(raw_parent) ?? fail isocast.proto.invalid("path: cannot create folder")
+        resolve_local_path(s, raw_parent, "path")?
+    } else if caller is .Plugin { .. } {
+        authorize_output_dir(s, raw_parent, plugin_out_roots, "path", false)?
+    } else {
+        let allowed = [r.clone() for r in s.book.roots.get()]
+        if caller is .LocalMcp { .. } {
+            for r in all_recording_roots(s) { allowed.push(r.clone()) }
+        }
+        authorize_output_dir(s, raw_parent, allowed, "path", true)?
+    }
+    let dest = "$bound_parent/$fname"
+    let want_replace = isocast.proto.flag(p, "replace", false)
+    if want_replace {
+        if !(caller is .LocalPerson { .. }) {
+            fail isocast.proto.denied("take_export_nle: replace requires a local person")
+        }
+        atomic(dest, text) ?? fail isocast.proto.invalid("path: export failed")
+    } else {
+        match try atomic_new(dest, text) {
+            .Ok(_) => {},
+            .Err(.AlreadyExists) => {
+                let fd = mediaio.Storage.open(dest, .{ mode: .ReadOnly, no_follow: true, no_follow_any: true })
+                    ?? fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+                defer { mediaio.Storage.close(move fd) ?? () }
+                let sz = mediaio.Storage.size(fd) ?? fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+                let expected: [u8] = text
+                if sz != expected.len() {
+                    fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+                }
+                let cur = Vec.zeroed_u8(sz)
+                let got = if sz == 0 { 0u64 } else { mediaio.Storage.read_at(fd, 0, mut cur) ?? 0 }
+                if got != sz || !std.bytes.eq(cur, expected) {
+                    fail isocast.proto.invalid("path: file exists; use replace to overwrite")
+                }
+            },
+            .Err(_) => fail isocast.proto.invalid("path: export failed"),
         }
     }
-    atomic(dest, text) ?? fail isocast.proto.invalid("path: export failed")
     isocast.proto.object([("take", isocast.proto.string(path)), ("path", isocast.proto.string(dest)), ("app", isocast.proto.string(app)), ("format", isocast.proto.string(fmt)),
         ("duration_seconds", isocast.proto.value(seconds)), ("video_tracks", isocast.proto.array(tracks)), ("notes", isocast.proto.array([]))])
 }

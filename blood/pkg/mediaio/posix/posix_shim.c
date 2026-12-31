@@ -24,6 +24,10 @@
 #else
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 #endif
 
 // Negative statuses are portable; positive ones preserve the original errno.
@@ -54,6 +58,73 @@ static int path_copy(char *out, const uint8_t *p, size_t n) {
     memcpy(out, p, n);
     out[n] = 0;
     return 0;
+}
+
+static int open_dir_strict(const char *path) {
+#ifdef __APPLE__
+    int fd;
+    do fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    return fd;
+#else
+    if (path[0] != '/') { errno = EINVAL; return -1; }
+    int cur;
+    do cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    while (cur < 0 && errno == EINTR);
+    if (cur < 0) return -1;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen >= NAME_MAX + 1 || (clen == 2 && p[0] == '.' && p[1] == '.')) {
+            close(cur);
+            errno = EINVAL;
+            return -1;
+        }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, clen);
+        comp[clen] = 0;
+        int next;
+        do next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        while (next < 0 && errno == EINTR);
+        int e = errno;
+        close(cur);
+        if (next < 0) { errno = e; return -1; }
+        cur = next;
+        p += clen;
+    }
+    return cur;
+#endif
+}
+
+static int open_file_strict(const char *path, int flags, mode_t perm) {
+#ifdef __APPLE__
+    int fd;
+    do fd = open(path, flags | O_NOFOLLOW_ANY, perm);
+    while (fd < 0 && errno == EINTR);
+    return fd;
+#else
+    if (path[0] != '/') { errno = EINVAL; return -1; }
+    char copy[PATH_MAX];
+    size_t len = strlen(path);
+    if (!len || len >= sizeof(copy)) { errno = ENAMETOOLONG; return -1; }
+    memcpy(copy, path, len + 1);
+    char *slash = strrchr(copy, '/');
+    const char *name = slash ? slash + 1 : copy;
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { errno = EINVAL; return -1; }
+    *slash = 0;
+    int dir = open_dir_strict(*copy ? copy : "/");
+    if (dir < 0) return -1;
+    int fd;
+    do fd = openat(dir, name, flags | O_NOFOLLOW, perm);
+    while (fd < 0 && errno == EINTR);
+    int e = errno;
+    close(dir);
+    errno = e;
+    return fd;
+#endif
 }
 
 enum { SLOTS = 512 };
@@ -167,8 +238,12 @@ int blood_mediaio_open(uint64_t owner, const uint8_t *p, size_t n, int mode, int
     int flags = (s->writable ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOCTTY;
     if (mode <= 1) flags |= O_CREAT;
     if (mode == 0) flags |= O_EXCL;
-    if (nofollow) flags |= O_NOFOLLOW;
-    do s->fd = open(path, flags, (mode_t)perm); while (s->fd < 0 && errno == EINTR);
+    if (nofollow & 2) {
+        s->fd = open_file_strict(path, flags, (mode_t)perm);
+    } else {
+        if (nofollow & 1) flags |= O_NOFOLLOW;
+        do s->fd = open(path, flags, (mode_t)perm); while (s->fd < 0 && errno == EINTR);
+    }
     if (s->fd < 0) return finish(s, error(errno), 1);
     struct stat st;
     if (fstat(s->fd, &st) < 0) return finish(s, error(errno), 1);
@@ -312,18 +387,55 @@ static void hex(char *dst, uint64_t v) {
     dst[16] = 0;
 }
 
-int blood_mediaio_atomic(const uint8_t *p, size_t n, const uint8_t *data, size_t size, uint32_t perm) {
+static int publish_noreplace(int dir, const char *temp, const char *name,
+                             const uint8_t *data, size_t size, uint32_t perm) {
+#ifdef __APPLE__
+    if (renameatx_np(dir, temp, dir, name, RENAME_EXCL) == 0) return 0;
+    int e = errno;
+    if (e != ENOTSUP) return error(e);
+#elif defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, dir, temp, dir, name, RENAME_NOREPLACE) == 0) return 0;
+    int e = errno;
+    if (e != ENOSYS && e != EINVAL && e != EOPNOTSUPP && e != ENOTSUP) return error(e);
+#endif
+    if (linkat(dir, temp, dir, name, 0) == 0) {
+        (void)unlinkat(dir, temp, 0);
+        return 0;
+    }
+    int le = errno;
+    if (le != ENOTSUP && le != EOPNOTSUPP && le != EPERM && le != EXDEV) return error(le);
+    // Filesystems without exclusive rename or hard links (e.g. exFAT): create
+    // destination exclusively with O_CREAT|O_EXCL|O_NOFOLLOW, flush, then remove temp.
+    int dst;
+    do dst = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)perm);
+    while (dst < 0 && errno == EINTR);
+    if (dst < 0) return error(errno);
+    struct iovec v = {(void *)data, size};
+    int rc = write_all(dst, 0, &v, 1);
+    if (!rc) rc = flush(dst, 1);
+    if (close(dst) < 0 && !rc) rc = error(errno);
+    if (rc) (void)unlinkat(dir, name, 0);
+    (void)unlinkat(dir, temp, 0);
+    return rc;
+}
+
+static int atomic_write(const uint8_t *p, size_t n, const uint8_t *data, size_t size, uint32_t perm, int allow_replace) {
     char path[PATH_MAX];
     if (perm > 0777 || path_copy(path, p, n)) return INVALID;
     char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
     if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return INVALID;
     if (slash) *slash = 0;
-    int dir = open(slash ? (*path ? path : "/") : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const char *parent = slash ? (*path ? path : "/") : ".";
+    int dir = allow_replace
+        ? open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        : open_dir_strict(parent);
     if (dir < 0) return error(errno);
     struct stat st;
     if (!fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) {
-        if (!S_ISREG(st.st_mode)) return sync_parent(dir, S_ISLNK(st.st_mode) ? LINK : SPECIAL);
+        if (S_ISLNK(st.st_mode)) return sync_parent(dir, LINK);
+        if (!allow_replace) return sync_parent(dir, EXISTS);
+        if (!S_ISREG(st.st_mode)) return sync_parent(dir, SPECIAL);
     } else if (errno != ENOENT) return sync_parent(dir, error(errno));
 
     static _Atomic uint64_t sequence;
@@ -342,9 +454,23 @@ int blood_mediaio_atomic(const uint8_t *p, size_t n, const uint8_t *data, size_t
     int rc = write_all(fd, 0, &v, 1);
     if (!rc) rc = flush(fd, 1);
     if (close(fd) < 0 && !rc) rc = error(errno);
-    if (!rc && renameat(dir, temp, dir, name) < 0) rc = error(errno);
+    if (!rc) {
+        if (allow_replace) {
+            if (renameat(dir, temp, dir, name) < 0) rc = error(errno);
+        } else {
+            rc = publish_noreplace(dir, temp, name, data, size, perm);
+        }
+    }
     if (rc) (void)unlinkat(dir, temp, 0);
     return sync_parent(dir, rc);
+}
+
+int blood_mediaio_atomic(const uint8_t *p, size_t n, const uint8_t *data, size_t size, uint32_t perm) {
+    return atomic_write(p, n, data, size, perm, 1);
+}
+
+int blood_mediaio_atomic_new(const uint8_t *p, size_t n, const uint8_t *data, size_t size, uint32_t perm) {
+    return atomic_write(p, n, data, size, perm, 0);
 }
 
 int blood_mediaio_next(uint64_t key, uint8_t *dst, size_t cap, uint64_t *len, int *kind) {

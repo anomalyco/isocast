@@ -327,10 +327,11 @@ int blood_mediaio_win_sync_dir(const uint8_t *p, size_t n) {
     return rc;
 }
 
-static int replace(const WCHAR *path, const uint8_t *data, size_t n) {
+static int publish_atomic(const WCHAR *path, const uint8_t *data, size_t n, int allow_replace) {
     DWORD a = GetFileAttributesW(path);
     if (a != INVALID_FILE_ATTRIBUTES) {
         if (a & FILE_ATTRIBUTE_REPARSE_POINT) return LINK;
+        if (!allow_replace) return EXISTS;
         if (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) return SPECIAL;
     } else {
         DWORD e = GetLastError();
@@ -343,6 +344,7 @@ static int replace(const WCHAR *path, const uint8_t *data, size_t n) {
     memcpy(temp + len, L".tmp-", 5 * sizeof(WCHAR));
     static volatile LONG serial;
     int rc = EXISTS;
+    DWORD flags = MOVEFILE_WRITE_THROUGH | (allow_replace ? MOVEFILE_REPLACE_EXISTING : 0);
     for (int i = 0; i < 64; ++i) {
         uint64_t id = ((uint64_t)GetCurrentProcessId() << 32) | (DWORD)InterlockedIncrement(&serial);
         for (unsigned j = 0; j < 16; ++j) {
@@ -360,7 +362,7 @@ static int replace(const WCHAR *path, const uint8_t *data, size_t n) {
         rc = write_all(h, 0, data, n);
         if (!rc && !FlushFileBuffers(h)) rc = error(GetLastError());
         if (!CloseHandle(h) && !rc) rc = error(GetLastError());
-        if (!rc && !MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        if (!rc && !MoveFileExW(temp, path, flags))
             rc = error(GetLastError());
         if (rc) DeleteFileW(temp);
         break;
@@ -375,7 +377,18 @@ int blood_mediaio_win_atomic(const uint8_t *p, size_t n, const uint8_t *data, si
     WCHAR *path;
     int rc = wide(p, n, &path);
     if (rc) return rc;
-    rc = replace(path, data, size);
+    rc = publish_atomic(path, data, size, 1);
+    free(path);
+    return rc;
+}
+
+int blood_mediaio_win_atomic_new(const uint8_t *p, size_t n, const uint8_t *data, size_t size, uint32_t perm) {
+    if (perm > 0777) return BAD;
+    if (size > INT64_MAX) return LARGE;
+    WCHAR *path;
+    int rc = wide(p, n, &path);
+    if (rc) return rc;
+    rc = publish_atomic(path, data, size, 0);
     free(path);
     return rc;
 }

@@ -24,6 +24,7 @@ pub shareable extern service Sys {
     priv fn sync(key: u64, full: i32) -> i32 = "blood_mediaio_sync"
     priv fn sync_dir(path: [u8]) -> i32 = "blood_mediaio_sync_dir"
     priv fn atomic(path: [u8], data: [u8], perm: u32) -> i32 = "blood_mediaio_atomic"
+    priv fn atomic_new(path: [u8], data: [u8], perm: u32) -> i32 = "blood_mediaio_atomic_new"
     priv fn next(key: u64, mut dst: [u8], mut n: u64, mut kind: i32) -> i32 = "blood_mediaio_next"
     priv fn probe(path: [u8], mut volume: Volume) -> i32 = "blood_mediaio_probe"
 }
@@ -73,7 +74,8 @@ pub layer Live: mediaio.Storage needs { Sys } {
     fn open(path: str, options: mediaio.OpenOptions) -> mediaio.File fails { mediaio.Error } {
         let mode: i32 = match options.mode { .CreateNew => 0, .CreateTruncate => 1, .ReadWrite => 2, .ReadOnly => 3 }
         let raw = 0u64
-        check(Sys.open(issuer.id(), path, mode, flag(options.no_follow), flag(options.cache_hint == .DirectNoCache),
+        let nf = flag(options.no_follow) | (if options.no_follow_any { 2 } else { 0 })
+        check(Sys.open(issuer.id(), path, mode, nf, flag(options.cache_hint == .DirectNoCache),
             options.file_mode, options.preallocate_bytes, mut raw))?
         mediaio.File.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
     }
@@ -110,6 +112,9 @@ pub layer Live: mediaio.Storage needs { Sys } {
     }
     fn write_atomic(path: str, data: [u8], file_mode: u32) fails { mediaio.Error } {
         check(Sys.atomic(path, data, file_mode))?
+    }
+    fn write_atomic_new(path: str, data: [u8], file_mode: u32) fails { mediaio.Error } {
+        check(Sys.atomic_new(path, data, file_mode))?
     }
     fn probe_volume(path: str) -> mediaio.VolumeInfo fails { mediaio.Error } {
         let v = Volume.default()
@@ -196,7 +201,27 @@ test "atomic manifest, directory types, no-follow, FIFO rejection and device ide
         assert (try mediaio.Storage.write_at(mut followed, 0, b"x")) is .Err(.PermissionDenied)
         assert (try open_close(root, .ReadOnly)) is .Err(.NotRegularFile)
         assert (try open_close(fifo, .ReadOnly)) is .Err(.NotRegularFile)
+        let real_root = std.sys.Fs.resolve(root)?
+        let real_path = std.path.join(real_root, "session.json")
+        let real_link = std.path.join(real_root, "link")
         assert (try mediaio.Storage.write_atomic(link, b"x", 0o600)) is .Err(.IsSymlink)
+        assert (try mediaio.Storage.write_atomic_new(real_link, b"x", 0o600)) is .Err(.IsSymlink)
+        assert (try mediaio.Storage.write_atomic_new(real_path, b"clobber", 0o600)) is .Err(.AlreadyExists)
+        let fresh = std.path.join(real_root, "exclusive.json")
+        mediaio.Storage.write_atomic_new(fresh, b"first", 0o600)?
+        assert (try mediaio.Storage.write_atomic_new(fresh, b"second", 0o600)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.read_text(fresh)? == "first"
+        std.sys.Fs.remove(fresh)?
+        let dir_link = std.path.join(real_root, "dirlink")
+        std.sys.Fs.symlink(std.path.join(real_root, "takes"), dir_link)?
+        assert (try mediaio.Storage.write_atomic_new(std.path.join(dir_link, "esc.json"), b"no", 0o600)) is .Err(.IsSymlink)
+        let strict_res = try mediaio.Storage.open(std.path.join(dir_link, "esc2.json"), .{ mode: .CreateNew, no_follow_any: true })
+        match move strict_res {
+            .Ok(f) => { let _ = try mediaio.Storage.close(move f); assert false },
+            .Err(.IsSymlink) => {},
+            .Err(_) => assert false,
+        }
+        std.sys.Fs.remove(dir_link)?
         let f = mediaio.Storage.open(path, .{ mode: .ReadOnly })?
         defer mediaio.Storage.close(move f)?
         let buf = [0u8; 8]

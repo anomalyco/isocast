@@ -5,12 +5,199 @@ namespace isocastd_core
 priv struct CueInfo {
     id: str, by: str, words: str, guard: str, target: str = "", target_name: str = "",
     source: str = "", scene: str = "", length: u64 = 0, due: u64 = 0,
+    caller: isocast.proto.Caller = .LocalPerson { by: "local" },
+    grant_gen: u64 = 0, shot_parent: str = "",
+    action: isocast.cues.Action = .StopRecord,
 }
-priv struct Shot { id: str, by: str, path: str, epoch: u64, scene: str, image: str = "" }
+priv struct Shot {
+    id: str, by: str, path: str, epoch: u64, scene: str, image: str = "",
+    caller: isocast.proto.Caller = .LocalPerson { by: "local" },
+    grant_gen: u64 = 0, parent: str = "",
+}
 priv struct Plan {
-    busy: bool = false,
+    busy: bool = false, grant_epoch: u64 = 1, roots_dirty: bool = true,
     queue: isocast.cues.CueQueue = isocast.cues.CueQueue.new(),
     info: Vec<CueInfo> = [], recent: Vec<std.json.Value> = [], lost: str = "",
+}
+
+priv fn validate_screenshot_dest(s: Server, caller: isocast.proto.Caller, ext: Option<Extension>, raw: str, field: str, bound_parent: str)
+    -> (str, str) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if raw.len() > 4096 { fail isocast.proto.invalid("$field: path too long") }
+    let checked = validate_raw_local_path(s, raw, field)?
+    if !std.text.ascii_lower_str(checked).ends_with(".png") {
+        fail isocast.proto.invalid("$field: expected an absolute PNG path")
+    }
+    let flavor = std.path.host_flavor()
+    let raw_parent = std.path.parent_in(flavor, checked) ?? fail isocast.proto.invalid("$field: missing parent folder")
+    let name = std.path.file_name_in(flavor, checked) ?? fail isocast.proto.invalid("$field: invalid filename")
+    if name.is_empty() || name == "." || name == ".." || has_separator(name) {
+        fail isocast.proto.invalid("$field: invalid filename")
+    }
+    let resolved_parent = resolve_local_path(s, raw_parent, field)?
+    if !((std.sys.Fs.stat(resolved_parent) ?? fail isocast.proto.invalid("$field: parent folder not found")).kind is .Dir) {
+        fail isocast.proto.invalid("$field: parent must be an existing directory")
+    }
+    if !bound_parent.is_empty() && resolved_parent != bound_parent {
+        fail isocast.proto.denied("$field: destination parent changed")
+    }
+    if caller is .Plugin { .. } {
+        let .Some(e) = ext else { fail isocast.proto.denied("$field: plugin not enabled") }
+        let allowed: Vec<str> = []
+        let pdata = plugin_data_dir(s, e.manifest.id)
+        if !pdata.is_empty() { allowed.push(pdata) }
+        if e.recordings == "write" {
+            for r in all_recording_roots(s) { allowed.push(r.clone()) }
+        }
+        if !isocast.library.is_within(resolved_parent, allowed) {
+            fail isocast.proto.denied("$field: outside allowed plugin folders")
+        }
+    } else if !(caller is .LocalPerson { .. }) {
+        if !s.book.roots.allows(resolved_parent) {
+            fail isocast.proto.denied("$field: outside shared folders")
+        }
+    }
+    for entry in mediaio.Storage.list_dir(resolved_parent) ?? fail isocast.proto.invalid("$field: parent folder unreadable") {
+        if entry.name == name {
+            fail isocast.proto.invalid("$field: destination already exists")
+        }
+    }
+    ("$resolved_parent/$name", resolved_parent)
+}
+
+priv fn authorize_cue_action(s: Server, caller: isocast.proto.Caller, grant_gen: u64, action: isocast.cues.Action, field: str, bound_parent: str)
+    -> (isocast.proto.Caller, str, str) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let req = cue_command(action, s.ctl.revision)
+    let method = if action is .Screenshot { .. } { "snapshot" } else { req.method.clone() }
+    let params = if action is .Screenshot { .. } { isocast.proto.object([]) } else { req.params.clone() }
+    if method.is_empty() { fail isocast.proto.denied("$field: unsupported cue action") }
+    let live_caller = caller.clone()
+    let ext_opt: Option<Extension> = .None
+    match caller {
+        .LocalPerson { .. } => {},
+        .LocalMcp { .. } => {
+            isocast.proto.authorize(caller, "cue_set", .Null)?
+            isocast.proto.authorize(caller, method, params)?
+        },
+        .RemotePeer { id, .. } => {
+            if !s.remote.db.is_enabled() { fail isocast.proto.denied("$field: remote access disabled") }
+            let pin = isocast.remote.Fingerprint.parse(id) ?? fail isocast.proto.denied("$field: remote client revoked")
+            let .Some(device) = s.remote.db.get(pin) else { fail isocast.proto.denied("$field: remote client revoked") }
+            if !isocast.remote.Policy.MethodOnly.may_call(device.role, "cue_set") ||
+                !isocast.remote.Policy.MethodOnly.may_call(device.role, method) {
+                fail isocast.proto.denied("$field: remote client not permitted for $method")
+            }
+            isocast.proto.authorize(caller, method, params)?
+        },
+        .ObsWebsocket { .. } => {
+            if s.ws.listener == 0 { fail isocast.proto.denied("$field: websocket disabled") }
+            isocast.proto.authorize(caller, "cue_set", .Null)?
+            isocast.proto.authorize(caller, method, params)?
+        },
+        .Plugin { id, .. } => {
+            let .Some(k) = (s.extensions.find_index { e => e.manifest.id == id && e.enabled }) else {
+                fail isocast.proto.denied("$field: plugin disabled or removed")
+            }
+            let e = s.extensions[k]
+            if grant_gen != 0 && e.grant_gen != grant_gen {
+                fail isocast.proto.denied("$field: plugin grants changed")
+            }
+            let grants = e.manifest.permissions.methods
+            if !isocast.library.may_call(grants, "cue_set") || !isocast.library.may_call(grants, method) {
+                fail isocast.proto.denied("$field: plugin needs a grant for $method")
+            }
+            live_caller = .Plugin { id: e.manifest.id.clone(), scopes: grants.clone() }
+            isocast.proto.authorize(live_caller, method, params)?
+            ext_opt = .Some(e.clone())
+        },
+    }
+    if action is .Screenshot { path } {
+        let (bound, parent) = validate_screenshot_dest(s, live_caller, ext_opt, path, field, bound_parent)?
+        return (live_caller, bound, parent)
+    }
+    (live_caller, "", "")
+}
+
+priv fn cancel_cues_for_plugin(mut s: Server, plugin_id: str, reason: str) needs { mediaio.Storage } {
+    let changed = false
+    let keep_info: Vec<CueInfo> = []
+    for info in s.plan.info {
+        if info.caller is .Plugin { id, .. } && id == plugin_id {
+            let _ = s.plan.queue.cancel(.Id(info.id.clone()))
+            remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(info.id)),
+                ("by", isocast.proto.string(info.by)), ("words", isocast.proto.string(info.words)),
+                ("outcome", isocast.proto.string("cancelled")), ("why", isocast.proto.string(reason))]))
+            changed = true
+        } else { keep_info.push(info.clone()) }
+    }
+    s.plan.info = keep_info
+    let keep_shots: Vec<Shot> = []
+    for shot in s.shots {
+        if shot.caller is .Plugin { id, .. } && id == plugin_id {
+            let _ = s.plan.queue.record_outcome(shot.id, .Failed(reason.clone()))
+            remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(shot.id)),
+                ("by", isocast.proto.string(shot.by)), ("outcome", isocast.proto.string("cancelled")),
+                ("why", isocast.proto.string(reason))]))
+            changed = true
+        } else { keep_shots.push(shot.clone()) }
+    }
+    s.shots = keep_shots
+    if changed { save_cues(s.book.dir, s.plan) ?? () }
+}
+
+priv fn caller_revoked_reason(s: Server, caller: isocast.proto.Caller, grant_gen: u64) -> str {
+    match caller {
+        .Plugin { id, .. } => {
+            let .Some(k) = (s.extensions.find_index { e => e.manifest.id == id && e.enabled }) else {
+                return "plugin disabled or removed"
+            }
+            if grant_gen != 0 && s.extensions[k].grant_gen != grant_gen { return "plugin grants changed" }
+            ""
+        },
+        .RemotePeer { id, .. } => {
+            if !s.remote.db.is_enabled() { return "remote access disabled" }
+            let pin = isocast.remote.Fingerprint.parse(id) ?? return "remote client revoked"
+            let .Some(device) = s.remote.db.get(pin) else { return "remote client revoked" }
+            if !isocast.remote.Policy.MethodOnly.may_call(device.role, "cue_set") { return "remote client role changed" }
+            ""
+        },
+        .ObsWebsocket { .. } => if s.ws.listener == 0 { "websocket disabled" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn prune_revoked_cues(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    if s.plan.info.is_empty() && s.shots.is_empty() { return }
+    let changed = false
+    let keep_info: Vec<CueInfo> = []
+    for info in s.plan.info {
+        let why = caller_revoked_reason(s, info.caller, info.grant_gen)
+        if why.is_empty() {
+            if (try authorize_cue_action(s, info.caller, info.grant_gen, info.action, "cues", info.shot_parent)) is .Err(err) {
+                why = err.message.clone()
+            }
+        }
+        if !why.is_empty() {
+            let _ = s.plan.queue.cancel(.Id(info.id.clone()))
+            remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(info.id)),
+                ("by", isocast.proto.string(info.by)), ("words", isocast.proto.string(info.words)),
+                ("outcome", isocast.proto.string("cancelled")), ("why", isocast.proto.string(why))]))
+            changed = true
+        } else { keep_info.push(info.clone()) }
+    }
+    s.plan.info = keep_info
+    let keep_shots: Vec<Shot> = []
+    for shot in s.shots {
+        let why = caller_revoked_reason(s, shot.caller, shot.grant_gen)
+        if !why.is_empty() {
+            let _ = s.plan.queue.record_outcome(shot.id, .Failed(why.clone()))
+            remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(shot.id)),
+                ("by", isocast.proto.string(shot.by)), ("outcome", isocast.proto.string("cancelled")),
+                ("why", isocast.proto.string(why))]))
+            changed = true
+        } else { keep_shots.push(shot.clone()) }
+    }
+    s.shots = keep_shots
+    if changed { save_cues(s.book.dir, s.plan) ?? () }
 }
 
 priv fn scene_label(setup: isocast.proto.Setup, id: str) -> str {
@@ -146,7 +333,8 @@ priv fn recover_cues(mut s: Server) needs { std.sys.Fs } {
 }
 
 priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, name: str, p: std.json.Value) -> std.json.Value
-    needs { mediaio.Storage, Host } fails { isocast.proto.RpcError } {
+    needs { mediaio.Storage, std.sys.Fs, Host } fails { isocast.proto.RpcError } {
+    prune_revoked_cues(mut s)
     let now = micros()/1000
     let plan = s.plan.clone()
     if name == "cue_list" { return cue_view(plan, s.ctl.setup, now) }
@@ -181,9 +369,18 @@ priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         if rows.is_empty() || rows.len() > 64 { fail isocast.proto.invalid("cues: expected 1..64 cues") }
         let cues: Vec<isocast.cues.Cue> = []
         let replacing = isocast.proto.flag(p, "replace", false)
+        let grant_gen = if live_plugin(s, caller) is .Some(ext) { ext.grant_gen } else { 0u64 }
         if replacing { plan.info.clear() }
         for i in 0..rows.len() {
             let (cue, info) = plan_cue(s.ctl.setup, rows[i], by, i)?
+            let (live_caller, bound_path, bound_parent) = authorize_cue_action(s, caller, grant_gen, cue.action, "cues[$i].do", "")?
+            if !bound_path.is_empty() {
+                cue.action = isocast.cues.Action.Screenshot { path: bound_path.clone() }
+                info.shot_parent = bound_parent.clone()
+            }
+            info.caller = live_caller
+            info.grant_gen = grant_gen
+            info.action = cue.action.clone()
             cues.push(cue)
             plan.info.push(info)
         }
@@ -235,6 +432,7 @@ priv fn cue_command(action: isocast.cues.Action, revision: u64) -> isocast.proto
 }
 
 priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    prune_revoked_cues(mut s)
     if s.plan.info.is_empty() || s.ctl.shutdown_requested { return }
     let now = micros()/1000
     let visible = on_air(s.ctl)
@@ -269,25 +467,34 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
         if why.is_empty() {
             let .Some(k) = (ready.find_index { f => f.id == id }) else { continue }
             late = ready[k].late_ms
-            if ready[k].action is .Screenshot { path } {
-                if s.shots.len() < 4 {
-                    s.shots.push(Shot { id: id.clone(), by: info.by.clone(), path: path.clone(), epoch: s.ctl.cover.epoch, scene: air.clone() })
-                    continue
-                }
-                why = "Screenshot workers busy"
-            } else {
-            let req = cue_command(ready[k].action, s.ctl.revision)
-            req.notification = false
-            let caller = isocast.proto.Caller.LocalPerson { by: info.by.clone() }
-            let tick = command_tick(mut s, req.method)
-            let command = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall())
-            if command.reply is .Immediate(text) {
-                let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
-                if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
-            }
-            if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, req.params) }
-            handle(mut s, 0, command)?
-            s.scene_tick = 0
+            match try authorize_cue_action(s, info.caller, info.grant_gen, ready[k].action, "cues", info.shot_parent) {
+                .Err(err) => why = scrub(s, err.message),
+                .Ok(auth) => {
+                    let (verified_caller, bound_path, bound_parent) = auth
+                    if ready[k].action is .Screenshot { .. } {
+                        if s.shots.len() < 4 {
+                            s.shots.push(Shot { id: id.clone(), by: info.by.clone(), path: bound_path, epoch: s.ctl.cover.epoch,
+                                scene: air.clone(), caller: verified_caller, grant_gen: info.grant_gen, parent: bound_parent })
+                            continue
+                        }
+                        why = "Screenshot workers busy"
+                    } else {
+                        let req = cue_command(ready[k].action, s.ctl.revision)
+                        req.notification = false
+                        let dispatch_caller = if verified_caller is .LocalPerson { .. } {
+                            isocast.proto.Caller.LocalPerson { by: info.by.clone() }
+                        } else { verified_caller }
+                        let tick = command_tick(mut s, req.method)
+                        let command = isocast.control.handle_rpc(mut s.ctl, dispatch_caller, req, tick, Host.wall())
+                        if command.reply is .Immediate(text) {
+                            let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
+                            if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
+                        }
+                        if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, req.params) }
+                        handle(mut s, 0, command)?
+                        s.scene_tick = 0
+                    }
+                },
             }
         }
         let ok = why.is_empty()
@@ -311,16 +518,29 @@ priv fn process_shots(mut s: Server)
     let why = ""
     if shot.epoch != s.ctl.cover.epoch { why = "Cover changed during capture" }
     else if shot.image.is_empty() {
-        let params = isocast.proto.object([("scene", isocast.proto.string(shot.scene))])
-        match try picture(s, params, false, true) {
-            .Ok(value) => {
-                shot.image = isocast.proto.text(value, "png_base64", "")
-                s.shots.push(shot)
-                return
+        match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
+            .Err(err) => why = scrub(s, err.message),
+            .Ok(_) => {
+                let params = isocast.proto.object([("scene", isocast.proto.string(shot.scene))])
+                match try picture(s, params, false, true) {
+                    .Ok(value) => {
+                        shot.image = isocast.proto.text(value, "png_base64", "")
+                        s.shots.push(shot)
+                        return
+                    },
+                    .Err(err) => why = err.message.clone(),
+                }
             },
-            .Err(err) => why = err.message.clone(),
         }
-    } else if !Host.save_png(shot.path, shot.image) { why = "Cannot create screenshot" }
+    } else {
+        match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
+            .Err(err) => why = scrub(s, err.message),
+            .Ok(auth) => {
+                let (_, bound_path, _) = auth
+                if !Host.save_png(bound_path, shot.image) { why = "Cannot create screenshot" }
+            },
+        }
+    }
     let ok = why.is_empty()
     let _ = s.plan.queue.record_outcome(shot.id, if ok { .Succeeded } else { .Failed(why.clone()) })
     let result = isocast.proto.object([("id", isocast.proto.string(shot.id)), ("by", isocast.proto.string(shot.by)),

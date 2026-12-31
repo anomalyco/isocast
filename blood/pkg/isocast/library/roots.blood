@@ -31,11 +31,37 @@ priv fn invalid_component(name: str) -> bool {
     false
 }
 
+priv fn is_drive_qualified(raw: str) -> bool {
+    raw.len() >= 3 && std.text.is_ascii_alpha(raw.byte(0)) &&
+        raw.byte(1) == ':' && (raw.byte(2) == '/' || raw.byte(2) == '\\')
+}
+
+priv fn is_unc_or_device_prefix(raw: str) -> bool {
+    raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("\\/") ||
+        raw.starts_with("/\\") || raw.starts_with("\\??\\") || raw.starts_with("/??/")
+}
+
+/// Host-aware raw-path check to run before any filesystem call (such as Fs.resolve).
+/// Rejects UNC paths, Windows device namespaces, raw parent traversal and paths
+/// that are not drive-qualified on Windows or slash-rooted on POSIX.
+pub fn validate_local_path(raw: str, windows: bool) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 32768 || has_control(raw) { fail .Invalid("path") }
+    if is_unc_or_device_prefix(raw) { fail .Invalid("path: UNC and device paths are not allowed") }
+    if windows {
+        if !is_drive_qualified(raw) { fail .Invalid("path: expected a drive-qualified local path") }
+    } else {
+        if !raw.starts_with("/") || raw.contains("\\") {
+            fail .Invalid("path: expected an absolute local path")
+        }
+    }
+    normalize_path(raw)?
+}
+
 /// Lexical checks only. The caller must resolve symlinks in both paths and roots first.
 pub fn normalize_path(raw: str) -> str fails { Error } {
     if raw.is_empty() || raw.len() > 32768 || has_control(raw) { fail .Invalid("path") }
-    let windows = raw.len() >= 3 && std.text.is_ascii_alpha(raw.byte(0)) &&
-        raw.byte(1) == ':' && (raw.byte(2) == '/' || raw.byte(2) == '\\')
+    if is_unc_or_device_prefix(raw) { fail .Invalid("path: UNC and device paths are not allowed") }
+    let windows = is_drive_qualified(raw)
     if !windows && (!raw.starts_with("/") || raw.starts_with("//") || raw.contains("\\")) {
         fail .Invalid("path: expected an absolute local path")
     }
@@ -45,7 +71,7 @@ pub fn normalize_path(raw: str) -> str fails { Error } {
     let tail = path[start..path.len()].clone()
     for part in tail.split("/") {
         if part.is_empty() || part == "." { continue }
-        if part == ".." || (windows && invalid_component(part)) || (!windows && device_name(part)) {
+        if part == ".." || (windows && invalid_component(part)) {
             fail .Invalid("path: parent traversal or device")
         }
         if !out.ends_with("/") { out.push("/") }
@@ -157,6 +183,18 @@ test "roots reject traversal, UNC, drive-relative and device paths" {
     }
     assert normalize_path("D:\\a\\.\\//b/")? == "d:/a/b"
     assert !has_traversal("/a/b..txt") && !has_traversal("C:\\")
+    for bad in ["\\\\host\\share", "//host/share", "\\\\?\\C:\\clip", "\\\\.\\NUL",
+                "\\??\\C:\\clip", "/??/C:/clip", "/foo/bar", "\\foo", "C:rel", "C:\\a\\..\\b"] {
+        assert (try validate_local_path(bad, true)) is .Err(_)
+    }
+    assert validate_local_path("C:\\Users\\a\\clips", true)? == "c:/users/a/clips"
+    assert validate_local_path("D:/clips/take", true)? == "d:/clips/take"
+    for bad in ["\\\\host\\share", "//host/share", "\\\\?\\C:\\clip", "\\\\.\\NUL",
+                "\\??\\C:\\clip", "/??/etc/passwd", "C:/clips", "/a/../b", "relative/path"] {
+        assert (try validate_local_path(bad, false)) is .Err(_)
+    }
+    assert validate_local_path("/Users/a/clips", false)? == "/Users/a/clips"
+    assert validate_local_path("/tmp/aux/con/nul", false)? == "/tmp/aux/con/nul"
 }
 
 test "files list hides dotfiles and keeps folders ahead of sorted matching files" {
