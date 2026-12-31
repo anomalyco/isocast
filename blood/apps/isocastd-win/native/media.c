@@ -4,16 +4,237 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <objidl.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <stdbool.h>
 #include <string.h>
+#include <wchar.h>
 #include <stdlib.h>
 #include <math.h>
 #include "../../../pkg/frame/dxgi/include/blood_dxgi.h"
 
 enum { LIMIT = 8, CACHE = 65536 };
+// The clip and each MF cursor own a share of one validated disk handle.
+// A delayed MF release must never reach back into the worker's TLS.
+typedef struct {
+    HANDLE handle;
+    LONG refs;
+    int64_t size;
+    const WCHAR *name, *mime;
+} ClipFile;
+
+static void release_file(ClipFile *file) {
+    if (!InterlockedDecrement(&file->refs)) {
+        CloseHandle(file->handle);
+        free(file);
+    }
+}
+
+static bool local_drive(const WCHAR *path) {
+    if (!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) ||
+        path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
+    WCHAR root[] = {path[0], ':', '\\', 0};
+    UINT drive = GetDriveTypeW(root);
+    return drive != DRIVE_REMOTE && drive != DRIVE_UNKNOWN && drive != DRIVE_NO_ROOT_DIR;
+}
+
+static ClipFile *open_file(const WCHAR *path, const WCHAR *name, const WCHAR *mime) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    WCHAR absolute[4096], final[4100];
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+        info.nFileSizeHigh > INT32_MAX) goto fail;
+    // Compare the opened target with the lexical DOS path. A redirected
+    // parent (including a junction to a share) must not change the target.
+    DWORD n = GetFinalPathNameByHandleW(h, final, ARRAYSIZE(final), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n || n >= ARRAYSIZE(final)) goto fail;
+    const WCHAR *disk = !wcsncmp(final, L"\\\\?\\", 4) ? final + 4 : final;
+    n = GetFullPathNameW(path, ARRAYSIZE(absolute), absolute, NULL);
+    if (!n || n >= ARRAYSIZE(absolute) || !local_drive(disk) ||
+        CompareStringOrdinal(absolute, -1, disk, -1, TRUE) != CSTR_EQUAL) goto fail;
+    ClipFile *file = malloc(sizeof(*file));
+    if (!file) goto fail;
+    int64_t size = ((int64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    *file = (ClipFile){h, 1, size, name, mime};
+    return file;
+fail:
+    CloseHandle(h);
+    return NULL;
+}
+
+typedef struct {
+    IStream iface;
+    LONG refs;
+    ClipFile *file;
+    SRWLOCK lock;
+    int64_t pos;
+} ClipStream;
+
+static IStream *new_stream(ClipFile *file, int64_t pos);
+
+static ULONG STDMETHODCALLTYPE stream_add(IStream *self) {
+    return (ULONG)InterlockedIncrement(&((ClipStream *)self)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE stream_release(IStream *self) {
+    ClipStream *s = (ClipStream *)self;
+    ULONG n = (ULONG)InterlockedDecrement(&s->refs);
+    if (!n) {
+        release_file(s->file);
+        free(s);
+    }
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_query(IStream *self, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_ISequentialStream) &&
+        !IsEqualIID(iid, &IID_IStream)) return E_NOINTERFACE;
+    stream_add(self);
+    *out = self;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_read(IStream *self, void *buf, ULONG len, ULONG *read) {
+    ClipStream *s = (ClipStream *)self;
+    if (read) *read = 0;
+    if (!len) return S_OK;
+    if (!buf) return STG_E_INVALIDPOINTER;
+    AcquireSRWLockExclusive(&s->lock);
+    DWORD got = 0;
+    HRESULT hr = S_FALSE;
+    if (s->pos < s->file->size) {
+        // This synchronous handle waits for completion. Always supply the
+        // offset; neither reader depends on the kernel's file pointer.
+        OVERLAPPED at = {0};
+        at.Offset = (DWORD)s->pos;
+        at.OffsetHigh = (DWORD)(s->pos >> 32);
+        DWORD want = (DWORD)min(s->file->size - s->pos, len);
+        if (ReadFile(s->file->handle, buf, want, &got, &at)) {
+            s->pos += got;
+            if (read) *read = got;
+            if (got == len) hr = S_OK;
+        } else {
+            DWORD err = GetLastError();
+            if (err != ERROR_HANDLE_EOF) hr = HRESULT_FROM_WIN32(err);
+        }
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_seek(IStream *self, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *out) {
+    ClipStream *s = (ClipStream *)self;
+    if (origin != STREAM_SEEK_SET && origin != STREAM_SEEK_CUR && origin != STREAM_SEEK_END)
+        return STG_E_INVALIDFUNCTION;
+    AcquireSRWLockExclusive(&s->lock);
+    int64_t base = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? s->pos : s->file->size;
+    bool valid = move.QuadPart >= -base && move.QuadPart <= INT64_MAX - base;
+    if (valid) {
+        s->pos = base + move.QuadPart;
+        if (out) out->QuadPart = (uint64_t)s->pos;
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    return valid ? S_OK : STG_E_INVALIDFUNCTION;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_stat(IStream *self, STATSTG *stat, DWORD flags) {
+    if (!stat) return STG_E_INVALIDPOINTER;
+    ClipFile *file = ((ClipStream *)self)->file;
+    *stat = (STATSTG){0};
+    stat->type = STGTY_STREAM;
+    stat->grfMode = STGM_READ | STGM_SHARE_DENY_WRITE;
+    stat->cbSize.QuadPart = (uint64_t)file->size;
+    if (!(flags & STATFLAG_NONAME)) {
+        size_t bytes = (wcslen(file->name) + 1) * sizeof(WCHAR);
+        stat->pwcsName = CoTaskMemAlloc(bytes);
+        if (!stat->pwcsName) return E_OUTOFMEMORY;
+        memcpy(stat->pwcsName, file->name, bytes);
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_clone(IStream *self, IStream **out) {
+    if (!out) return E_POINTER;
+    ClipStream *s = (ClipStream *)self;
+    AcquireSRWLockExclusive(&s->lock);
+    int64_t pos = s->pos;
+    ReleaseSRWLockExclusive(&s->lock);
+    *out = new_stream(s->file, pos);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_write(IStream *self, const void *buf, ULONG len, ULONG *written) {
+    (void)self; (void)buf; (void)len;
+    if (written) *written = 0;
+    return STG_E_ACCESSDENIED;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_resize(IStream *self, ULARGE_INTEGER size) {
+    (void)self; (void)size;
+    return STG_E_ACCESSDENIED;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_copy(IStream *self, IStream *dst, ULARGE_INTEGER n,
+                                              ULARGE_INTEGER *read, ULARGE_INTEGER *written) {
+    (void)self; (void)dst; (void)n; (void)read; (void)written;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_commit(IStream *self, DWORD flags) {
+    (void)self; (void)flags;
+    return STG_E_ACCESSDENIED;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_revert(IStream *self) {
+    (void)self;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE stream_region(IStream *self, ULARGE_INTEGER off, ULARGE_INTEGER len, DWORD kind) {
+    (void)self; (void)off; (void)len; (void)kind;
+    return E_NOTIMPL;
+}
+
+static IStream *new_stream(ClipFile *file, int64_t pos) {
+    static IStreamVtbl methods = {
+        stream_query, stream_add, stream_release, stream_read, stream_write, stream_seek,
+        stream_resize, stream_copy, stream_commit, stream_revert, stream_region, stream_region,
+        stream_stat, stream_clone
+    };
+    ClipStream *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->iface.lpVtbl = &methods;
+    s->refs = 1;
+    InitializeSRWLock(&s->lock);
+    InterlockedIncrement(&file->refs);
+    s->file = file;
+    s->pos = pos;
+    return &s->iface;
+}
+
+static bool open_reader(ClipFile *file, IMFAttributes *attrs, IMFSourceReader **reader) {
+    IStream *stream = new_stream(file, 0);
+    if (!stream) return false;
+    IMFByteStream *bytes = NULL;
+    IMFAttributes *meta = NULL;
+    bool ok = SUCCEEDED(MFCreateMFByteStreamOnStream(stream, &bytes)) &&
+              SUCCEEDED(IMFByteStream_QueryInterface(bytes, &IID_IMFAttributes, (void **)&meta)) &&
+              SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_ORIGIN_NAME, file->name)) &&
+              SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_CONTENT_TYPE, file->mime)) &&
+              SUCCEEDED(MFCreateSourceReaderFromByteStream(bytes, attrs, reader));
+    if (meta) IMFAttributes_Release(meta);
+    if (bytes) IMFByteStream_Release(bytes);
+    IStream_Release(stream);
+    return ok;
+}
+
 // One outstanding read per track. MF owns a callback reference while the
 // read is pending; a late completion never touches a released clip or TLS.
 typedef struct {
@@ -91,6 +312,7 @@ typedef struct {
 } Layout;
 
 typedef struct {
+    ClipFile *file;
     Track video, audio;
     int64_t length, from, until;
     double speed;
@@ -114,6 +336,7 @@ static void close_clip(Clip *c) {
     if (c->image) ID3D11Texture2D_Release(c->image);
     close_track(&c->audio);
     close_track(&c->video);
+    if (c->file) release_file(c->file);
     free(c->pcm);
     if (c->mf) MFShutdown();
     if (c->com) CoUninitialize();
@@ -168,7 +391,7 @@ done:
     return ok;
 }
 
-static bool open_track(Clip *c, const WCHAR *path, bool video) {
+static bool open_track(Clip *c, bool video) {
     Track *t = video ? &c->video : &c->audio;
     DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     IMFAttributes *attrs = NULL;
@@ -185,7 +408,7 @@ static bool open_track(Clip *c, const WCHAR *path, bool video) {
         FAILED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&t->read->iface)) ||
         FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE)) ||
         (video && FAILED(IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE))) ||
-        FAILED(MFCreateSourceReaderFromURL(path, attrs, &t->reader)) ||
+        !open_reader(c->file, attrs, &t->reader) ||
         FAILED(IMFSourceReader_SetStreamSelection(t->reader, MF_SOURCE_READER_ALL_STREAMS, FALSE)) ||
         FAILED(IMFSourceReader_SetStreamSelection(t->reader, stream, TRUE)) ||
         FAILED(IMFSourceReader_GetPresentationAttribute(t->reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &length)) ||
@@ -218,20 +441,28 @@ bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loo
     int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path)-1);
     if (len < 4 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
     path[len] = 0;
-    WCHAR root[] = {path[0], ':', '\\', 0};
     const WCHAR *ext = wcsrchr(path, '.');
-    if (!ext || wcschr(path+2, ':') || GetDriveTypeW(root) == DRIVE_REMOTE ||
-        (GetFileAttributesW(path) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    if (!ext || wcschr(path+2, ':') || !local_drive(path)) return false;
     bool wav = !_wcsicmp(ext, L".wav");
-    if (wav ? !audio : (_wcsicmp(ext, L".mp4") && _wcsicmp(ext, L".mov") && _wcsicmp(ext, L".m4v"))) return false;
+    const WCHAR *name, *mime;
+    if (wav && audio) { name = L"clip.wav"; mime = L"audio/wav"; }
+    else if (!_wcsicmp(ext, L".mp4")) { name = L"clip.mp4"; mime = L"video/mp4"; }
+    else if (!_wcsicmp(ext, L".mov")) { name = L"clip.mov"; mime = L"video/quicktime"; }
+    else if (!_wcsicmp(ext, L".m4v")) { name = L"clip.m4v"; mime = L"video/mp4"; }
+    else return false;
     Clip *c = &clips[i];
+    c->file = open_file(path, name, mime);
+    if (!c->file) return false;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        close_clip(c);
+        return false;
+    }
     c->com = SUCCEEDED(hr);
     c->mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
     c->speed = speed;
     c->loop = loop;
-    if (!c->mf || (!wav && !open_track(c, path, true)) || (audio && !open_track(c, path, false))) {
+    if (!c->mf || (!wav && !open_track(c, true)) || (audio && !open_track(c, false))) {
         close_clip(c);
         return false;
     }
