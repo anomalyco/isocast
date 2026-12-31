@@ -4,7 +4,65 @@ namespace isocast_ui
 
 pub struct Link { pub fd: std.os.Fd, pub path: str }
 
-pub fn connect(path: str) -> Link needs { std.os.Libc } fails { std.os.Errno } {
+// Keep the owning descriptor linear on both platforms. On Windows these
+// descriptors belong to the CRT; the native pipe adapter owns all I/O.
+pub extern service WinPipe {
+    @target(os: "windows") fn save(path: [u8], text: [u8]) -> u32 = "ish_save"
+    @target(os: "windows") fn is_private(path: [u8]) -> bool = "ish_private"
+    @target(os: "windows") fn open(path: [u8]) -> i32 = "ish_pipe_open"
+    @target(os: "windows") fn pair(mut other: i32) -> i32 = "ish_pipe_pair"
+    @target(os: "windows") fn read(fd: i32, mut bytes: [u8]) -> i32 = "ish_pipe_read"
+    @target(os: "windows") fn write(fd: i32, bytes: [u8]) -> i32 = "ish_pipe_write"
+    @target(os: "windows") fn close(fd: i32) -> i32 = "ish_pipe_close"
+}
+
+priv fn local_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let b = -1i32
+        let a = WinPipe.pair(mut b)
+        if a < 0 { fail std.os.Errno { code: std.os.EIO } }
+        return (std.os.from_raw(a), std.os.from_raw(b))
+    }
+    std.os.unix_pair_nonblocking()?
+}
+
+priv fn local_close(move fd: std.os.Fd) needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let n = WinPipe.close(std.os.into_raw(move fd))
+        if n != 0 { fail std.os.Errno { code: std.os.EIO } }
+        return
+    }
+    std.os.close(move fd)?
+}
+
+priv fn count_io(n: i32) -> u64 fails { std.os.Errno } {
+    if n < 0 { fail std.os.Errno { code: if n == -2 { std.os.EAGAIN } else { std.os.EIO } } }
+    n.to_u64()
+}
+
+priv fn local_send(fd: std.os.Fd, data: [u8]) -> u64 needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return count_io(WinPipe.write(fd.borrow().raw_fd(), data))?
+    }
+    std.os.send(fd, data)?
+}
+
+priv fn local_read(mut inbox: std.bytes.Bytes, fd: std.os.Fd) -> u64 needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let buf = [0u8; 16384]
+        let n = count_io(WinPipe.read(fd.borrow().raw_fd(), mut buf))?
+        inbox.push_bytes(buf[0..n])
+        return n
+    }
+    inbox.read_from_fd_upto(fd, 65536)?
+}
+
+pub fn connect(path: str) -> Link needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let fd = WinPipe.open(path)
+        if fd < 0 { fail std.os.Errno { code: std.os.EIO } }
+        return Link { fd: std.os.from_raw(fd), path: path.clone() }
+    }
     Link { fd: std.os.unix_connect_nonblocking(path)?, path: path.clone() }
 }
 

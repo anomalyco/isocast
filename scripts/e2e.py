@@ -595,6 +595,13 @@ def _build_dev_app(app, daemon):
         command(["codesign", "--force", "--sign", "-", vst3_dst])
     elif vst3_dst.exists():
         vst3_dst.unlink()
+    browser_src = Path(daemon).with_name("isocast-browser")
+    browser_dst = binary.with_name("isocast-browser")
+    if browser_src.is_file():
+        shutil.copy2(browser_src, browser_dst)
+        command(["codesign", "--force", "--sign", "-", "--options", "runtime", browser_dst])
+    elif browser_dst.exists():
+        browser_dst.unlink()
     shutil.copy2(REPO / "crates/isocast-daemon/Info.plist", app / "Contents/Info.plist")
     command(["codesign", "--force", "--sign", "-", app])
     command(["codesign", "--verify", app])
@@ -606,7 +613,9 @@ def _dev_app_stamp(app):
     pst = (app / "Contents/Info.plist").stat()
     vst3 = app / "Contents/MacOS/isocast-vst3"
     vst = [vst3.stat().st_mtime_ns, vst3.stat().st_size] if vst3.is_file() else [0, 0]
-    return [bst.st_mtime_ns, bst.st_size, pst.st_mtime_ns, pst.st_size, *vst]
+    browser = app / "Contents/MacOS/isocast-browser"
+    br = [browser.stat().st_mtime_ns, browser.stat().st_size] if browser.is_file() else [0, 0]
+    return [bst.st_mtime_ns, bst.st_size, pst.st_mtime_ns, pst.st_size, *vst, *br]
 
 
 def _dev_app_matches(app, stamp_path):

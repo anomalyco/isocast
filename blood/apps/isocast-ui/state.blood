@@ -71,6 +71,9 @@ pub struct Model {
     pub cover: CoverState = .Off
     pub cover_want: bool = false
     pub cover_ms: u64 = 0
+    /// The pending command, then the earliest status that can confirm what happened.
+    pub cover_id: u64 = 0
+    pub cover_revision: u64 = 0
     pub markers: u64 = 0
     pub splits: u64 = 0
     pub replay_running: bool = false
@@ -245,12 +248,39 @@ pub fn cover_is(mut m: Model, on: bool) {
     m.cover = if on { .On } else { .Off }
 }
 
-/// The engine's word on Cover. While an ask is on its way, only the answer to that ask counts;
-/// one that comes back the other way round wasn't done.
-pub fn cover_told(mut m: Model, on: bool) {
-    let settled = m.cover is .On | .Off
-    if !settled && on != m.cover_want && asked(m, "cover") { return }
-    if m.cover_waits() && on != m.cover_want { m.covered = on; m.cover = .Unknown } else { cover_is(mut m, on) }
+/// Never let the local monitor keep hiding a possibly live program.
+priv fn cover_unknown(mut m: Model) {
+    m.covered = false
+    m.cover = .Unknown
+    m.cover_id = m.next_id
+}
+
+/// A status may report the new revision before the engine has drawn it.
+/// Remember it, but only the command reply can settle a pending change.
+priv fn cover_told(mut m: Model, result: std.json.Value, command: bool) {
+    let cover = isocast.proto.get(result, "cover")
+    let rev = isocast.proto.number(cover, "revision", 0)
+    let on = isocast.proto.get(cover, "on").as_bool()
+    if !command && m.cover_waits() {
+        if on.is_some() { m.cover_revision = std.num.max(m.cover_revision, rev) }
+        return
+    }
+    if rev < m.cover_revision {
+        if command { cover_unknown(mut m) }
+        return
+    }
+    let .Some(confirmed) = on else {
+        if command || m.covered { cover_unknown(mut m) }
+        return
+    }
+    m.cover_revision = rev
+    // An undrawn or superseded change can still be a successful RPC.
+    if command && (confirmed != m.cover_want || m.now_ms.saturating_sub(m.cover_ms) >= COVER_MS ||
+        !isocast.proto.items(isocast.proto.get(result, "warnings")).is_empty()) {
+        cover_unknown(mut m)
+        return
+    }
+    cover_is(mut m, confirmed)
 }
 /// Whether the window is waiting for an engine, or has none.
 pub fn Model.offline(m: Model) -> bool { m.mode is .Live && !(m.engine is .Up) }
@@ -626,6 +656,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if !(m.mode is .Live) { cover_is(mut m, !m.covered); return out }
             if m.cover is .PendingOn { return out }
             // The picture changes when the engine says it did, and not a moment before.
+            if on { m.covered = false }
+            m.cover_id = m.next_id
             m.cover = if on { .PendingOn } else { .PendingOff }
             m.cover_want = on
             m.cover_ms = m.now_ms
@@ -697,7 +729,10 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.now_ms.saturating_sub(m.fade_ms) >= m.fade_len { m.leaving = "" }
             tick_cues(mut m)
             expire_pair(mut m)
-            if m.cover_waits() && m.now_ms.saturating_sub(m.cover_ms) >= COVER_MS { m.cover = .Unknown; ask(mut m, mut out, "status") }
+            if m.cover_waits() && m.now_ms.saturating_sub(m.cover_ms) >= COVER_MS {
+                cover_unknown(mut m)
+                call(mut m, mut out, "status", no_params())
+            }
         }
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
@@ -1204,10 +1239,13 @@ test "live, Cover waits for the engine's word: the monitors change when it's con
     assert m.cover is .PendingOn
     m.now_ms += 1
     assert call_of(update(mut m, .Clock), "status")
-    assert m.cover is .Unknown && m.covered && m.cover_warning() == "Cover not confirmed — check engine"
+    assert m.cover is .Unknown && !m.covered && m.cover_warning() == "Cover not confirmed — check engine"
     let three = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$three,\"result\":{\"cover\":{\"on\":true}}}"))
     assert m.cover is .On && m.cover_warning().is_empty()
+    // An already confirmed picture cannot stay hidden across a lost connection.
+    let _ = lose_engine(mut m)
+    assert m.cover is .Unknown && !m.covered
 }
 
 test "a Cover that's turned down or loses its engine is never shown as on" {
@@ -1237,6 +1275,37 @@ test "a Cover that's turned down or loses its engine is never shown as on" {
     let four = covering.id
     let _ = update(mut m, .Reply("{\"id\":$four,\"result\":{\"changed\":false,\"cover\":{\"on\":false}}}"))
     assert !m.covered && m.cover is .Unknown
+    // A matching poll can precede the media fence. A timed-out reply cannot blank the monitor.
+    let pending = live_model()
+    let _ = update(mut pending, .Cover)
+    let _ = update(mut pending, .Poll)
+    let _ = update(mut pending, .Reply("{\"id\":2,\"result\":{\"cover\":{\"on\":true,\"revision\":7}}}"))
+    assert !pending.covered && pending.cover is .PendingOn
+    pending.now_ms += COVER_MS
+    let _ = update(mut pending, .Clock)
+    let _ = update(mut pending, .Reply("{\"id\":1,\"result\":{\"cover\":{\"on\":true,\"revision\":7}}}"))
+    assert !pending.covered && pending.cover is .Unknown
+    let _ = update(mut pending, .Reply("{\"id\":3,\"result\":{\"cover\":{\"on\":false,\"revision\":8}}}"))
+    let _ = update(mut pending, .Poll)
+    let _ = update(mut pending, .Reply("{\"id\":4,\"result\":{\"cover\":{\"on\":true,\"revision\":7}}}"))
+    assert !pending.covered && pending.cover is .Off
+    // A successful reply can carry a warning or be overtaken by another revision.
+    let warned = live_model()
+    let _ = update(mut warned, .Cover)
+    let _ = update(mut warned, .Reply("{\"id\":1,\"result\":{\"cover\":{\"on\":true,\"revision\":9},\"warnings\":[\"Saved, but no output displayed this change.\"]}}"))
+    assert !warned.covered && warned.cover is .Unknown
+    let _ = update(mut warned, .Reply("{\"id\":2,\"result\":{\"cover\":{\"on\":false,\"revision\":10}}}"))
+    let _ = update(mut warned, .Cover)
+    let _ = update(mut warned, .Poll)
+    let _ = update(mut warned, .Reply("{\"id\":4,\"result\":{\"cover\":{\"on\":false,\"revision\":12}}}"))
+    let _ = update(mut warned, .Reply("{\"id\":3,\"result\":{\"cover\":{\"on\":true,\"revision\":11}}}"))
+    assert !warned.covered && warned.cover is .Unknown
+    // Delivery can beat the timer tick but still miss the deadline.
+    let late = live_model()
+    let _ = update(mut late, .Cover)
+    late.now_ms += COVER_MS
+    let _ = update(mut late, .Reply("{\"id\":1,\"result\":{\"cover\":{\"on\":true}}}"))
+    assert !late.covered && late.cover is .Unknown
     // One at rest that loses its engine has nothing to worry about.
     let n = live_model()
     let _ = lose_engine(mut n)

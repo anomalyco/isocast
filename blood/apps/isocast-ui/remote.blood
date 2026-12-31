@@ -30,6 +30,8 @@ pub struct Remote {
     pub identity: str = ""
     pub devices: Vec<RemoteDevice> = []
     pub pair: Option<PairWindow> = .None
+    /// A status requested before this window opened cannot close it.
+    pub status_from: u64 = 0
     pub store: isocast.remote.TrustStore = isocast.remote.TrustStore.new()
     pub problem: str = ""
 }
@@ -118,7 +120,7 @@ pub fn remote_update(mut m: Model, mut out: Vec<Cmd>, move msg: RemoteMsg) {
         }
         .Pair => {
             if !m.remote.enabled { return }
-            if live { call(mut m, mut out, "remote_pair_begin", no_params()); return }
+            if live { ask(mut m, mut out, "remote_pair_begin"); return }
             m.remote.pair = .Some(PairWindow { code: demo_code(m.now_ms), until_ms: m.now_ms + PAIR_SECONDS * 1000 })
         }
         .CancelPair => {
@@ -128,7 +130,8 @@ pub fn remote_update(mut m: Model, mut out: Vec<Cmd>, move msg: RemoteMsg) {
             // The code works until the engine says it doesn't, so its window stays until then.
             m.remote.pair = .Some(PairWindow { closing: m.next_id, stuck: false, ..w.clone() })
             // Naming the window keeps this from closing one that's been opened since, here or elsewhere.
-            call(mut m, mut out, "remote_pair_cancel", if w.expires_at > 0 { jo([("code", js(w.code)), ("expires_at", jn(w.expires_at))]) } else { jo([]) })
+            let params = if w.expires_at > 0 { jo([("code", js(w.code)), ("expires_at", jn(w.expires_at))]) } else { jo([("code", js(w.code))]) }
+            call(mut m, mut out, "remote_pair_cancel", move params)
         }
         .Revoke(id) => {
             if live { call(mut m, mut out, "remote_revoke", jo([("client_id", js(id))])); return }
@@ -158,7 +161,7 @@ pub fn expire_pair(mut m: Model) {
 pub fn cancel_done(mut m: Model, id: u64, status: std.json.Value) {
     let .Some(w) = m.remote.pair.clone() else { return }
     if w.closing != id { return }
-    if isocast.proto.flag(status, "pairing_open", false) { cancel_failed(mut m, id) } else { m.remote.pair = .None }
+    if isocast.proto.get(status, "pairing_open").as_bool() == .Some(false) { m.remote.pair = .None } else { cancel_failed(mut m, id) }
 }
 
 /// The window call `id` was closing is still open, and its code still works.
@@ -189,13 +192,12 @@ pub fn Model.pair_left_s(m: Model) -> u64 {
 
 /// `remote_status`, `remote_enable` and `remote_disable` all answer with the status.
 pub fn apply_remote_status(mut m: Model, v: std.json.Value) {
-    m.remote.enabled = isocast.proto.flag(v, "enabled", false)
+    m.remote.enabled = isocast.proto.flag(v, "enabled", m.remote.enabled)
     m.remote.address = isocast.proto.text(v, "address", "")
     m.remote.identity = short_pin(isocast.proto.text(isocast.proto.get(v, "identity"), "id", ""))
     m.remote.problem = isocast.proto.text(v, "error", "")
-    // Answers come in the order they were asked for, so this is about the window that's on show.
-    let open = isocast.proto.get(v, "pairing_open")
-    if !m.remote.enabled || !open.is_null() && !isocast.proto.flag(v, "pairing_open", false) { m.remote.pair = .None }
+    if m.remote.pair is .Some(w) && w.closing > 0 { return }
+    if isocast.proto.get(v, "enabled").as_bool() == .Some(false) || isocast.proto.get(v, "pairing_open").as_bool() == .Some(false) { m.remote.pair = .None }
 }
 
 /// `remote_clients` and `remote_revoke` both answer with the paired devices.
@@ -218,6 +220,7 @@ pub fn apply_pair_window(mut m: Model, v: std.json.Value) {
     let code = isocast.proto.text(v, "code", "")
     if code.is_empty() { return }
     let secs = std.num.min(isocast.proto.number(v, "expires_in_seconds", PAIR_SECONDS), PAIR_SECONDS)
+    m.remote.status_from = m.next_id
     m.remote.pair = .Some(PairWindow { code, until_ms: m.now_ms + secs * 1000, expires_at: isocast.proto.number(v, "expires_at", 0) })
 }
 
@@ -262,9 +265,11 @@ test "live, the Remote tab speaks remote_status, remote_clients, remote_pair_beg
     assert spaced_code(w.code) == "482 913"
     // The window stays until the engine has closed it, and asks only once.
     let cancel = update(mut m, .Remote(.CancelPair))
-    assert cancel.len() == 1 && call_of(cancel, "remote_pair_cancel") && params_of(cancel, "remote_pair_cancel").encode() == "{}"
+    assert cancel.len() == 1 && call_of(cancel, "remote_pair_cancel") && params_of(cancel, "remote_pair_cancel").encode() == "{\"code\":\"482913\"}"
     assert update(mut m, .Remote(.CancelPair)).is_empty()
     assert m.remote.pair is .Some(w) && w.closing == 4 && w.code == "482913"
+    apply_remote_status(mut m, isocast.proto.parse_json("{\"enabled\":true,\"pairing_open\":false}")?)
+    assert m.remote.pair is .Some(w) && w.closing == 4 && m.pair_left_s() == 120
     let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"enabled\":true,\"pairing_open\":false}}"))
     assert m.remote.pair.is_none()
     let role = update(mut m, .Remote(.Role { id: "feedfacecafebeef00", role: .Viewer }))
@@ -331,4 +336,17 @@ test "a cancel names its window when the engine does, and only a replaced one go
     apply_pair_window(mut m, isocast.proto.parse_json("{\"code\":\"22ee33\",\"expires_at\":1798700000124,\"expires_in_seconds\":120}")?)
     let _ = update(mut m, .Reply("{\"id\":$three,\"error\":{\"code\":-32001,\"message\":\"expires_at: pairing window has changed\"}}"))
     assert m.remote.pair is .Some(w) && w.code == "22ee33" && !w.stuck
+    // No explicit confirmation, and then a stale status about the previous window.
+    let _ = update(mut m, .Remote(.CancelPair))
+    let four = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$four,\"result\":{}}"))
+    assert m.remote.pair is .Some(w) && w.stuck && w.code == "22ee33"
+    let out: Vec<Cmd> = []
+    ask(mut m, mut out, "remote_status")
+    let old = m.pending[0].id
+    apply_pair_window(mut m, isocast.proto.parse_json(named)?)
+    let _ = update(mut m, .Reply("{\"id\":$old,\"result\":{\"pairing_open\":false}}"))
+    assert m.remote.pair is .Some(w) && w.code == "00ff11" && !w.stuck
+    let refresh = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"remote_paired\"}}"))
+    assert call_of(refresh, "remote_status") && m.remote.pair is .Some(w) && w.code == "00ff11"
 }

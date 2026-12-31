@@ -1,0 +1,592 @@
+// The UI and the frame reader use the same authenticated local endpoint.
+// Windows has no Unix socket pair or fd watch in the window runner.
+#define WIN32_LEAN_AND_MEAN
+#define _CRT_SECURE_NO_WARNINGS
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <aclapi.h>
+#include <bcrypt.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <io.h>
+#include <fcntl.h>
+#include <ctype.h>
+
+/* Match the daemon's DOS path canonicalization and invariant case mapping. */
+static bool wide(const char *s, size_t n, WCHAR *dst, int cap) {
+    if (!n || n > INT_MAX || memchr(s, 0, n)) return false;
+    int k = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)n, dst, cap - 1);
+    if (!k) return false;
+    dst[k] = 0;
+    return true;
+}
+
+static bool disk_path(const WCHAR *path) {
+    if (!wcsncmp(path, L"\\\\?\\", 4)) path += 4;
+    return ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+           path[1] == ':' && path[2] == '\\';
+}
+
+static uint64_t pipe_fields(const char *src, size_t n, uint8_t *sid, size_t sid_cap,
+                         uint8_t *folded, size_t cap) {
+    WCHAR input[4096], absolute[4096], resolved[8192], *leaf = NULL;
+    if (!wide(src, n, input, _countof(input))) return 0;
+    DWORD count = GetFullPathNameW(input, _countof(absolute), absolute, &leaf);
+    if (!count || count >= _countof(absolute) || !disk_path(absolute) || !leaf || !*leaf || wcschr(leaf, ':')) return 0;
+    WCHAR filename[4096];
+    memcpy(filename, leaf, (wcslen(leaf) + 1) * sizeof(WCHAR));
+    *leaf = 0;
+    if (leaf - absolute > 3 && leaf[-2] != ':') leaf[-1] = 0;
+    HANDLE dir = CreateFileW(absolute, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dir == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? UINT64_MAX : 0;
+    }
+    count = GetFinalPathNameByHandleW(dir, resolved, _countof(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(dir);
+    if (!count || count >= _countof(resolved) || !disk_path(resolved) ||
+        count + 1 + wcslen(filename) >= _countof(resolved)) return 0;
+    if (resolved[count - 1] != '\\') resolved[count++] = '\\';
+    size_t len = wcslen(filename);
+    memcpy(resolved + count, filename, len * sizeof(WCHAR));
+    WCHAR upper[16384];
+    int units = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, resolved, (int)(count + len),
+                              upper, _countof(upper), NULL, NULL, 0);
+    if (!units || (size_t)units * 2 > cap) return 0;
+    HANDLE token;
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    DWORD size;
+    BOOL ok = GetTokenInformation(token, TokenUser, &owner, sizeof owner, &size);
+    CloseHandle(token);
+    if (!ok || !IsValidSid(owner.user.User.Sid)) return 0;
+    DWORD bytes = GetLengthSid(owner.user.User.Sid);
+    if (bytes > sid_cap) return 0;
+    memcpy(sid, owner.user.User.Sid, bytes);
+    memcpy(folded, upper, (size_t)units * 2);
+    return ((uint64_t)bytes << 32) | ((uint64_t)units * 2);
+}
+
+/* Verify the endpoint owner and the live server process before sending bytes.
+ * Keep the process pinned across both server PID checks. */
+typedef union {
+    TOKEN_USER user;
+    BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+} Identity;
+
+static PSID token_user(HANDLE token, Identity *out) {
+    DWORD bytes = 0;
+    BOOL ok = GetTokenInformation(token, TokenUser, out, sizeof(*out), &bytes);
+    CloseHandle(token);
+    if (!ok || bytes < sizeof(TOKEN_USER) || bytes > sizeof(*out)) return NULL;
+    PSID sid = out->user.User.Sid;
+    uintptr_t off = (uintptr_t)sid - (uintptr_t)out;
+    if (off < sizeof(TOKEN_USER) || off > bytes - offsetof(SID, SubAuthority) ||
+        off % _Alignof(SID) != 0) return NULL;
+    size_t len = offsetof(SID, SubAuthority) + ((SID *)sid)->SubAuthorityCount * sizeof(DWORD);
+    if (len > bytes - off || !IsValidSid(sid) || GetLengthSid(sid) != len) return NULL;
+    return sid;
+}
+
+static PSID process_user(HANDLE process, Identity *out) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return NULL;
+    return token_user(token, out);
+}
+
+static BOOL owned(HANDLE h, SE_OBJECT_TYPE type, PSID me) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PSID owner = NULL;
+    DWORD rc = GetSecurityInfo(h, type, OWNER_SECURITY_INFORMATION, &owner,
+                               NULL, NULL, NULL, &descriptor);
+    BOOL ok = rc == ERROR_SUCCESS && owner && IsValidSid(owner) && EqualSid(me, owner);
+    if (descriptor) LocalFree(descriptor);
+    return ok;
+}
+
+/* Accept only a local, single-component pipe path. This check also protects
+ * direct C callers from accidentally dialing a remote UNC endpoint. */
+static BOOL pipe_name(const WCHAR *path) {
+    if (!path || _wcsnicmp(path, L"\\\\.\\pipe\\", 9)) return FALSE;
+    const WCHAR *s = path + 9;
+    if (!*s || !wcscmp(s, L".") || !wcscmp(s, L"..")) return FALSE;
+    for (; *s; ++s) {
+        WCHAR c = *s;
+        if (s - path >= 255 || !((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'_' || c == L'-' || c == L'.')) return FALSE;
+    }
+    return TRUE;
+}
+
+static HANDLE peer_process(HANDLE pipe, PSID me, DWORD *pid) {
+    ULONG id, again;
+    if (!(GetNamedPipeServerProcessId(pipe, &id)))
+        return NULL;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
+    if (!h) return NULL;
+    Identity peer;
+    PSID sid = process_user(h, &peer);
+    if (!sid || !EqualSid(me, sid) || WaitForSingleObject(h, 0) != WAIT_TIMEOUT ||
+        !(GetNamedPipeServerProcessId(pipe, &again)) ||
+        again != id) {
+        CloseHandle(h);
+        return NULL;
+    }
+    *pid = id;
+    return h;
+}
+
+
+// Windows stat synthesizes 0644. Restrict access at creation and verify the
+// security descriptor on the open file, including on elevated desktops.
+static bool private_acl(HANDLE file,PSID me) {
+    PSECURITY_DESCRIPTOR sd=NULL;
+    PSID owner=NULL;
+    PACL acl=NULL;
+    ACCESS_ALLOWED_ACE *ace=NULL;
+    bool ok=GetSecurityInfo(file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+                            &owner,NULL,&acl,NULL,&sd)==ERROR_SUCCESS && owner && EqualSid(owner,me) &&
+            acl && acl->AceCount==1 && GetAce(acl,0,(void **)&ace) &&
+            ace->Header.AceType==ACCESS_ALLOWED_ACE_TYPE && EqualSid(&ace->SidStart,me) &&
+            (ace->Mask&FILE_READ_DATA) && (ace->Mask&FILE_WRITE_DATA);
+    if (sd) LocalFree(sd);
+    return ok;
+}
+
+bool ish_private(const char *name,size_t n) {
+    WCHAR path[4096];
+    Identity self;
+    PSID me=process_user(GetCurrentProcess(),&self);
+    if (!me || !wide(name,n,path,4096)) return false;
+    HANDLE h=CreateFileW(path,READ_CONTROL,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (h==INVALID_HANDLE_VALUE) return false;
+    bool ok=private_acl(h,me);
+    CloseHandle(h);
+    return ok;
+}
+
+uint32_t ish_save(const char *name,size_t n,const BYTE *text,size_t len) {
+    WCHAR path[4096],temp[4150];
+    Identity self;
+    PSID me=process_user(GetCurrentProcess(),&self);
+    DWORD buf[(sizeof(ACL)+sizeof(ACCESS_ALLOWED_ACE)+SECURITY_MAX_SID_SIZE+3)/4];
+    PACL acl=(PACL)buf;
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa={sizeof sa,&sd,FALSE};
+    uint64_t nonce;
+    if (!me || !wide(name,n,path,4096) || len>MAXDWORD ||
+        BCryptGenRandom(NULL,(PUCHAR)&nonce,sizeof nonce,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0 ||
+        !InitializeAcl(acl,sizeof buf,ACL_REVISION) || !AddAccessAllowedAce(acl,ACL_REVISION,FILE_ALL_ACCESS,me) ||
+        !InitializeSecurityDescriptor(&sd,SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&sd,me,FALSE) || !SetSecurityDescriptorDacl(&sd,TRUE,acl,FALSE) ||
+        !SetSecurityDescriptorControl(&sd,SE_DACL_PROTECTED,SE_DACL_PROTECTED)) return ERROR_ACCESS_DENIED;
+    swprintf(temp,ARRAYSIZE(temp),L"%ls.%016llx.new",path,(unsigned long long)nonce);
+    HANDLE h=CreateFileW(temp,GENERIC_WRITE|READ_CONTROL,0,&sa,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (h==INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD done=0;
+    bool ok=private_acl(h,me) && WriteFile(h,text,(DWORD)len,&done,NULL) && done==len && FlushFileBuffers(h);
+    DWORD error=ok?ERROR_SUCCESS:GetLastError();
+    CloseHandle(h);
+    if (ok && MoveFileExW(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return 0;
+    if (ok) error=GetLastError();
+    DeleteFileW(temp);
+    return error?error:ERROR_WRITE_FAULT;
+}
+
+static bool digest(const void *p, size_t n, WCHAR hex[65]) {
+    BYTE bytes[32];
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)p, (ULONG)n, bytes, sizeof bytes) < 0) return false;
+    for (size_t i=0; i<sizeof bytes; i++) swprintf(hex+2*i, 3, L"%02x", bytes[i]);
+    return true;
+}
+
+static bool endpoint(const char *s, size_t n, WCHAR path[256]) {
+    if (n >= 9 && !_strnicmp(s, "\\\\.\\pipe\\", 9))
+        return wide(s, n, path, 256) && pipe_name(path);
+    BYTE sid[80], folded[32768], buf[33000];
+    uint64_t count = pipe_fields(s,n,sid,sizeof sid,folded,sizeof folded);
+    if (!count || count == UINT64_MAX) return false;
+    uint64_t a = count>>32, b = (uint32_t)count;
+    const char domain[] = "isocast.local-pipe\0v2";
+    size_t pos = sizeof domain;
+    memcpy(buf, domain, pos);
+    memcpy(buf+pos, &a, 8); pos+=8;
+    memcpy(buf+pos, sid, a); pos+=a;
+    memcpy(buf+pos, &b, 8); pos+=8;
+    memcpy(buf+pos, folded, b); pos+=b;
+    WCHAR hash[65];
+    return digest(buf, pos, hash) && swprintf(path, 256, L"\\\\.\\pipe\\isocast-%ls", hash) > 0;
+}
+
+bool ish_owned_map(HANDLE map) {
+    Identity self;
+    PSID me = process_user(GetCurrentProcess(), &self);
+    return me && owned(map, SE_KERNEL_OBJECT, me);
+}
+
+HANDLE ish_channel(const char *s, size_t n, DWORD expected, DWORD *server) {
+    WCHAR path[256];
+    if (!endpoint(s,n,path)) return NULL;
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                          SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    Identity self;
+    PSID me = process_user(GetCurrentProcess(), &self);
+    HANDLE pin = me && owned(h, SE_FILE_OBJECT, me) ? peer_process(h, me, server) : NULL;
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    bool ok = pin && (!expected || expected == *server) && SetNamedPipeHandleState(h, &mode, NULL, NULL);
+    if (pin) CloseHandle(pin);
+    if (!ok) { CloseHandle(h); return NULL; }
+    return h;
+}
+
+static int descriptor(HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) return -1;
+    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_RDWR | _O_NOINHERIT);
+    if (fd < 0) CloseHandle(h);
+    return fd;
+}
+
+int32_t ish_pipe_open(const char *s, size_t n) {
+    DWORD pid;
+    return descriptor(ish_channel(s,n,0,&pid));
+}
+
+int32_t ish_pipe_close(int32_t fd) { return _close(fd); }
+
+int32_t ish_pipe_pair(int32_t *out) {
+    WCHAR path[128];
+    uint64_t key[2];
+    if (!out || BCryptGenRandom(NULL, (PUCHAR)key, sizeof key, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return -1;
+    swprintf(path, ARRAYSIZE(path), L"\\\\.\\pipe\\isocast-ui-%016llx%016llx",
+             (unsigned long long)key[0], (unsigned long long)key[1]);
+    HANDLE a = CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 16384, 16384, 0, NULL);
+    if (a == INVALID_HANDLE_VALUE) return -1;
+    HANDLE b = CreateFileW(path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    ULONG peer;
+    DWORD mode = PIPE_NOWAIT;
+    if (b == INVALID_HANDLE_VALUE || !GetNamedPipeClientProcessId(a,&peer) || peer != GetCurrentProcessId() ||
+        !SetNamedPipeHandleState(b, &mode, NULL, NULL)) {
+        if (b != INVALID_HANDLE_VALUE) CloseHandle(b);
+        CloseHandle(a);
+        return -1;
+    }
+    int first = descriptor(a);
+    *out = descriptor(b);
+    if (first >= 0 && *out >= 0) return first;
+    if (first >= 0) _close(first);
+    if (*out >= 0) _close(*out);
+    return -1;
+}
+
+int32_t ish_pipe_read(int32_t fd, BYTE *buf, size_t n) {
+    DWORD got = 0;
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (ReadFile(h, buf, (DWORD)min(n,65536), &got, NULL)) return (int32_t)got;
+    DWORD e = GetLastError();
+    return e == ERROR_NO_DATA ? -2 : e == ERROR_BROKEN_PIPE ? 0 : -1;
+}
+
+int32_t ish_pipe_write(int32_t fd, const BYTE *buf, size_t n) {
+    DWORD sent = 0;
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (WriteFile(h, buf, (DWORD)min(n,16384), &sent, NULL)) return sent ? (int32_t)sent : -2;
+    return GetLastError() == ERROR_PIPE_BUSY ? -2 : -1;
+}
+
+static int events = -1;
+static HANDLE worker, quit, wake;
+static SRWLOCK lock = SRWLOCK_INIT;
+static char pending[16384];
+static bool identity;
+static HWND window;
+static HMENU menu;
+static unsigned entries;
+
+static void say(const char *line) {
+    if (events < 0) return;
+    AcquireSRWLockExclusive(&lock);
+    ish_pipe_write(events, (const BYTE *)line, strlen(line));
+    ReleaseSRWLockExclusive(&lock);
+}
+
+static bool program_dir(WCHAR path[4096]) {
+    DWORD n = GetModuleFileNameW(NULL, path, 4096);
+    if (!n || n >= 4096) return false;
+    WCHAR *last = wcsrchr(path, '\\');
+    if (!last) return false;
+    *last = 0;
+    return true;
+}
+
+static bool state_dir(WCHAR path[4096]) {
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, 4096);
+    if (!n && FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, path))) return false;
+    if (n >= 4096 || wcslen(path) > 4086) return false;
+    wcscat(path,L"\\Isocast");
+    return SHCreateDirectoryExW(NULL,path,NULL) == ERROR_SUCCESS || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Resources (including fonts\) are next to the executable.
+uint32_t ish_desktop_folder(uint32_t which, char *out, size_t cap) {
+    WCHAR path[4096];
+    if (!cap || cap > INT_MAX || !(which == 2 ? state_dir(path) : program_dir(path))) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out, (int)cap, NULL, NULL);
+    return n > 0 ? (uint32_t)n-1 : 0;
+}
+
+// Allow drive-rooted paths and full UNC file names. Never resolve a
+// drive-relative name, a rooted name on the current drive, or a device.
+static bool engine_path(const WCHAR *path) {
+    if (wcschr(path, L'"')) return false;
+    if (disk_path(path)) return true;
+    if (wcsncmp(path, L"\\\\", 2)) return false;
+    const WCHAR *server = path + 2;
+    if (!wcsncmp(server, L"?\\UNC\\", 6)) server += 6;
+    if (!*server || *server == L'.' || *server == L'?' || wcschr(server, L'/') || wcschr(server, L':')) return false;
+    const WCHAR *share = wcschr(server, L'\\');
+    if (!share || share == server) return false;
+    const WCHAR *file = wcschr(share + 1, L'\\');
+    return file && file > share + 1 && file[1];
+}
+
+static bool engine(WCHAR path[4096]) {
+    DWORD n = GetEnvironmentVariableW(L"ISOCAST_DAEMON", path, 4096);
+    if (n) return n < 4096 && engine_path(path);
+    if (!program_dir(path) || wcslen(path) > 4070) return false;
+    size_t len = wcslen(path);
+    wcscpy(path+len,L"\\isocastd-blood.exe");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) wcscpy(path+len,L"\\isocastd.exe");
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void ask_identity(void) {
+    WCHAR path[4096], args[4200];
+    if (!engine(path)) return;
+    swprintf(args, ARRAYSIZE(args), L"\"%ls\" --build-identity", path);
+    SECURITY_ATTRIBUTES sa = {sizeof sa,NULL,TRUE};
+    HANDLE rx, tx;
+    if (!CreatePipe(&rx,&tx,&sa,4096)) return;
+    STARTUPINFOEXW si = {0};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = tx;
+    PROCESS_INFORMATION pi = {0};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL,1,0,&size);
+    si.lpAttributeList = malloc(size);
+    bool init = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size);
+    if (init && UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,&tx,sizeof tx,NULL,NULL))
+        CreateProcessW(path,args,NULL,NULL,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi);
+    if (init) DeleteProcThreadAttributeList(si.lpAttributeList);
+    free(si.lpAttributeList);
+    CloseHandle(tx);
+    if (pi.hProcess) {
+        HANDLE wait[] = {quit, pi.hProcess};
+        DWORD code, n = 0;
+        if (WaitForMultipleObjects(2,wait,FALSE,4000) != WAIT_OBJECT_0+1) TerminateProcess(pi.hProcess,1);
+        else if (GetExitCodeProcess(pi.hProcess,&code) && !code && PeekNamedPipe(rx,NULL,0,NULL,&n,NULL) && n && n < 2000) {
+            char line[2048] = "identity ";
+            if (ReadFile(rx,line+9,n,&n,NULL)) {
+                line[9+n] = 0;
+                size_t end = strcspn(line,"\r\n");
+                line[end] = '\n'; line[end+1] = 0;
+                say(line);
+            }
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(rx);
+}
+
+static HANDLE launch_lock(const char *socket) {
+    WCHAR path[4096];
+    if (!wide(socket,strlen(socket),path,4096)) return NULL;
+    if (pipe_name(path)) {
+        WCHAR dir[4096], hash[65];
+        char lower[256];
+        size_t n = strlen(socket);
+        if (n >= sizeof lower || !state_dir(dir)) return NULL;
+        for (size_t i=0;i<n;i++) lower[i] = (char)tolower((unsigned char)socket[i]);
+        if (!digest(lower,n,hash) || wcslen(dir) > 4000) return NULL;
+        swprintf(path,ARRAYSIZE(path),L"%ls\\pipe-%ls.sock",dir,hash);
+    }
+    for (WCHAR *p=path; *p; p++) if (*p == '/') *p = '\\';
+    if (!disk_path(path) || wcslen(path) > 4070) return NULL;
+    WCHAR *leaf = wcsrchr(path,'\\');
+    if (!leaf || !leaf[1]) return NULL;
+    *leaf = 0;
+    if (leaf > path+2) SHCreateDirectoryExW(NULL,path,NULL);
+    *leaf = '\\';
+    WCHAR *ext = wcsrchr(leaf,'.');
+    wcscpy(ext ? ext : path+wcslen(path), L".launch.lock");
+    HANDLE h = CreateFileW(path,GENERIC_READ | GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    OVERLAPPED off = {0};
+    if (GetFileInformationByHandle(h,&info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        info.nNumberOfLinks == 1 && LockFileEx(h,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,MAXDWORD,MAXDWORD,&off))
+        return h;
+    CloseHandle(h);
+    return NULL;
+}
+
+static void launch(const char *socket) {
+    say("engine starting\n");
+    HANDLE file = launch_lock(socket);
+    if (!file) return; // A concurrent launcher holds the lock; relink will retry.
+    WCHAR path[4096], args[4100];
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof si;
+    const char *outcome = "engine down The local engine did not answer\n";
+    for (unsigned attempt=0;attempt<400 && WaitForSingleObject(quit,0)==WAIT_TIMEOUT;attempt++) {
+        DWORD pid;
+        HANDLE h = ish_channel(socket,strlen(socket),0,&pid);
+        if (h) { CloseHandle(h); outcome="engine up\n"; break; }
+        if (!attempt) {
+            if (!engine(path)) {
+                outcome = GetEnvironmentVariableW(L"ISOCAST_DAEMON", NULL, 0)
+                    ? "engine down ISOCAST_DAEMON must be an absolute path to an executable\n"
+                    : "engine down Cannot find the engine beside Isocast\n";
+                break;
+            }
+            swprintf(args,ARRAYSIZE(args),L"\"%ls\"",path);
+            if (!CreateProcessW(path,args,NULL,NULL,FALSE,DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP,
+                                NULL,NULL,&si,&pi)) { outcome="engine down Cannot start the local engine\n"; break; }
+            CloseHandle(pi.hThread);
+        }
+        if (WaitForSingleObject(pi.hProcess,50) != WAIT_TIMEOUT) break;
+    }
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    CloseHandle(file);
+    say(outcome);
+}
+
+static DWORD WINAPI dispatch(void *unused) {
+    (void)unused;
+    HANDLE wait[] = {quit,wake};
+    while (WaitForMultipleObjects(2,wait,FALSE,INFINITE)==WAIT_OBJECT_0+1) {
+        char socket[sizeof pending];
+        AcquireSRWLockExclusive(&lock);
+        strcpy(socket,pending);
+        *pending = 0;
+        bool check = identity;
+        identity = false;
+        ReleaseSRWLockExclusive(&lock);
+        if (*socket) launch(socket);
+        if (check) ask_identity();
+    }
+    return 0;
+}
+
+void ish_engine_identity(void) {
+    if (!worker) return;
+    AcquireSRWLockExclusive(&lock);
+    identity = true;
+    ReleaseSRWLockExclusive(&lock);
+    SetEvent(wake);
+}
+
+void ish_engine_start(const char *socket,size_t n) {
+    if (!worker || !n || n>=sizeof pending || memchr(socket,0,n)) return;
+    AcquireSRWLockExclusive(&lock);
+    memcpy(pending,socket,n);
+    pending[n] = 0;
+    ReleaseSRWLockExclusive(&lock);
+    SetEvent(wake);
+}
+
+static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
+    (void)data;
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd,menu_proc,id);
+        window = NULL;
+        menu = NULL;
+    }
+    if (msg == WM_SYSCOMMAND && w >= 0x1100 && w < 0x1100+16*entries) {
+        unsigned pos = (unsigned)(w-0x1100)/16;
+        static const char *commands[] = {"menu palette\n","menu edit\n","menu lock\n","menu daylight\n","menu settings\n"};
+        if (pos < ARRAYSIZE(commands)) say(commands[pos]);
+        else {
+            char line[32];
+            snprintf(line,sizeof line,"layout %u\n", pos-(unsigned)ARRAYSIZE(commands));
+            say(line);
+        }
+        return 0;
+    }
+    return DefSubclassProc(hwnd,msg,w,l);
+}
+
+void ish_desktop_window(HWND hwnd) {
+    if (window && IsWindow(window)) {
+        RemoveWindowSubclass(window,menu_proc,1);
+        GetSystemMenu(window,TRUE);
+    }
+    window = hwnd;
+    menu = NULL;
+    if (window && SetWindowSubclass(window,menu_proc,1,0)) {
+        menu = CreatePopupMenu();
+        if (!AppendMenuW(GetSystemMenu(window,FALSE),MF_POPUP,(UINT_PTR)menu,L"Isocast")) {
+            if (menu) DestroyMenu(menu);
+            menu = NULL;
+        }
+    }
+}
+
+void ish_desktop_menus(const char *words,size_t n) {
+    if (!menu) return;
+    while (GetMenuItemCount(menu)>0) DeleteMenu(menu,0,MF_BYPOSITION);
+    static const WCHAR *names[] = {L"Commands",L"Edit layout",L"Lock layout",L"Daylight",L"Settings"};
+    for (entries=0;entries<ARRAYSIZE(names);entries++) AppendMenuW(menu,MF_STRING,0x1100+16*entries,names[entries]);
+    const char *end = words+n, *p = memchr(words,'\n',n);
+    while (p && entries<14) {
+        p++;
+        const char *q = memchr(p,'\n',(size_t)(end-p));
+        WCHAR label[256];
+        if (!wide(p,(size_t)((q?q:end)-p),label,256)) break;
+        AppendMenuW(menu,MF_STRING,0x1100+16*entries++,label);
+        p = q;
+    }
+    // No updater is bundled. Never report an update check as successful.
+    AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"Updates unavailable in this build");
+}
+
+// No updater is loaded on this host.
+uint32_t ish_desktop_updates(uint32_t now) { (void)now; return 0; }
+
+void ish_desktop_look(uint32_t flags,uint32_t layout) {
+    if (!menu) return;
+    for (unsigned i=1;i<=2;i++) CheckMenuItem(menu,i,MF_BYPOSITION|((flags&(1u<<(i-1)))?MF_CHECKED:MF_UNCHECKED));
+    if (entries > 5 && layout < entries-5) CheckMenuRadioItem(menu,5,entries-1,5+layout,MF_BYPOSITION);
+}
+
+void ish_desktop_close(void) {
+    if (worker) { SetEvent(quit); WaitForSingleObject(worker,INFINITE); CloseHandle(worker); }
+    if (quit) CloseHandle(quit);
+    if (wake) CloseHandle(wake);
+    worker = quit = wake = NULL;
+    events = -1;
+    ish_desktop_window(NULL);
+}
+
+void ish_desktop_open(int32_t fd) {
+    events = fd;
+    quit = CreateEventW(NULL,TRUE,FALSE,NULL);
+    wake = CreateEventW(NULL,FALSE,FALSE,NULL);
+    if (quit && wake) worker = CreateThread(NULL,0,dispatch,NULL,0,NULL);
+    if (!worker) ish_desktop_close();
+}

@@ -399,8 +399,20 @@ run_track() {
       note_ran isocastd
       ;;
     isocast-ui)
-      if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
-        note_skip isocast-ui "macOS arm64 only (Linux/Windows surface host pending)"
+      if [ "$OS" = "Linux" ]; then
+        # The UI needs both WebGPU headers and the matching native library.
+        # wgpuGetVersion packs the major version into the high byte.
+        if [ ! -f /usr/include/wayland-client.h ] || [ ! -f /usr/include/harfbuzz/hb.h ] ||
+           ! printf '%s\n' '#include <webgpu/webgpu.h>' '#include <webgpu/wgpu.h>' \
+             'int main(void) { return (wgpuGetVersion() >> 24) != 29; }' |
+             "${BLOOD_CC:-clang}" -x c - -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib \
+               -lwgpu_native -o "$SCRATCH/wgpu-version" >/dev/null 2>&1 ||
+           ! "$SCRATCH/wgpu-version" >/dev/null 2>&1; then
+          note_skip isocast-ui "Linux requires wgpu-native v29 (/usr/local/{include/webgpu,lib}) and Wayland/HarfBuzz dev headers"
+          return 0
+        fi
+      elif [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
+        note_skip isocast-ui "macOS arm64 and Linux only (Windows uses build-windows.ps1)"
         return 0
       fi
       echo "==> [isocast-ui]"
@@ -427,9 +439,11 @@ run_track() {
         # chosen for wasm32), pick a #embed-capable compiler for this track.
         embed_probe="$SCRATCH/embed-probe.bin"
         printf 'x' > "$embed_probe"
-        if ! printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "${BLOOD_CC:-clang}" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
-          for cand in /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm@21/bin/clang /opt/homebrew/opt/llvm@20/bin/clang /opt/homebrew/opt/llvm@19/bin/clang /usr/bin/clang /Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang; do
-            if [ -x "$cand" ] && printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "$cand" -x objective-c -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+        embed_lang="objective-c"
+        if [ "$OS" = "Linux" ]; then embed_lang="c"; fi
+        if ! printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "${BLOOD_CC:-clang}" -x "$embed_lang" -std=c23 -fsyntax-only - >/dev/null 2>&1; then
+          for cand in /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm@21/bin/clang /opt/homebrew/opt/llvm@20/bin/clang /opt/homebrew/opt/llvm@19/bin/clang /usr/bin/clang-20 /usr/bin/clang-19 /usr/bin/clang /Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang; do
+            if [ -x "$cand" ] && printf 'static const unsigned char b[] = {\n#embed "%s" suffix(,)\n0};\n' "$embed_probe" | "$cand" -x "$embed_lang" -std=c23 -fsyntax-only - >/dev/null 2>&1; then
               export BLOOD_CC="$cand"
               export BLOOD_LLVM_BIN="${cand%/*}"
               echo "isocast-ui: using $BLOOD_CC for C23 #embed"
