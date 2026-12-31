@@ -34,6 +34,30 @@ priv fn layout_result(v: std.json.Value) -> std.json.Value {
     merge_patch(v, object([("items", array(rows))]))
 }
 
+// Fail closed on a legacy encrypted source: removing just the password
+// would silently turn an encrypted caller into a plaintext one.
+priv fn public_source(row: std.json.Value) -> std.json.Value {
+    if !unsafe_srt_source(row) { return row.clone() }
+    let safe = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let field = key.ascii_lower_str()
+            if field == "passphrase" || field == "pbkeylen" || field == "url" || field == "enabled" { continue }
+            safe.push(key, values.get(i).clone())
+        }
+    }
+    safe.push("enabled", value(false))
+    safe.finish()
+}
+
+pub fn saved_setup(doc: std.json.Value) -> std.json.Value {
+    let sources = get(doc, "sources")
+    if !sources.is_array() { return doc.clone() }
+    let rows = [public_source(row) for row in items(sources)]
+    merge_patch(doc, object([("sources", array(rows))]))
+}
+
 pub fn setup_result(s: Setup) -> std.json.Value {
     let r = get(s.raw, "recording")
     let program = get(r, "program")
@@ -53,7 +77,7 @@ pub fn setup_result(s: Setup) -> std.json.Value {
             let audio = fill(get(src, "audio"), "{\"gain_db\":0,\"muted\":false,\"offset_ms\":0,\"balance\":0,\"monitor\":\"off\"}")
             row = merge_patch(row, object([("audio", audio)]))
         }
-        sources.push(row)
+        sources.push(public_source(row))
     }
     let scenes: Vec<std.json.Value> = []
     for scene in items(get(s.raw, "scenes")) {
@@ -96,4 +120,20 @@ pub fn plan_result(s: Setup, revision: u64, changes: [Difference], problems: [Pr
 
 pub fn applied(revision: u64, changes: Vec<Difference>) -> std.json.Value {
     object([("revision", value(revision)), ("changes", value(changes)), ("notes", array([]))])
+}
+
+test "SRT input credentials never enter a shared setup, even when disabled" {
+    for option in [r#""passphrase":"a-long-phrase""#, r#""pbkeylen":16"#,
+        r#""url":"srt://127.0.0.1:9000?mode=listener&passphrase=a-long-phrase&pbkeylen=24""#,
+        r#""url":"srt://user:a-long-phrase@127.0.0.1:9000""#,
+        r#""url":"srt://127.0.0.1:9000?pbkeylen=16""#] {
+        let doc = parse_json("{\"sources\":[{\"id\":\"cam\",\"kind\":\"srt\",\"enabled\":false,$option}]}")?
+        assert (try from_setup(doc)).is_err()
+        let clean = from_setup(saved_setup(doc))?
+        let result = setup_result(clean).encode()
+        assert !result.contains("a-long-phrase") && !result.contains("pbkeylen") && !result.contains("passphrase")
+        assert !flag(items(get(clean.raw, "sources"))[0], "enabled", true)
+    }
+    let ok = parse_json(r#"{"sources":[{"id":"cam","kind":"srt","url":"srt://127.0.0.1:9000?mode=listener"}]}"#)?
+    assert saved_setup(ok) == ok && (try from_setup(ok)).is_ok()
 }

@@ -131,6 +131,7 @@ priv fn open_filters(setup: isocast.proto.Setup, cfg: Settings) needs { Host, st
 priv enum Insert { Gain(f32), Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
 
 priv struct Voice {
+    iso_raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     inserts: Vec<Insert> = [], raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     audible: bool = false,
     name: str = "", live: bool = false, last: f32 = 0.0, attack: bool = false,
@@ -211,14 +212,12 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
     Mixer { graph, frame, voices, delay, filtered: isocast.proto.flag(setup.recording.iso, "filtered", false) }
 }
 
-// Gate capture time (including source offsets) and presentation time
-// separately. At uncover, the mixer still owes up to 300 ms of covered
-// output. Keep it silent through the actual picture cut plus AAC overlap,
-// even for a local clip or a source shifted earlier by a negative offset.
+// Gate capture and presentation separately. Only live inputs need the
+// additional overlap hold; generated tones and clips follow the cut.
 priv fn audio_floor(mut m: Mixer, d: Demand, due: i64, index: u64, fps: u32) {
     let at = samples(index, fps)
     m.floor = if d.edge == 0 { -480000i64 } else { at.to_i64()+(d.edge-due)/2940 }
-    if m.epoch != 0 && m.epoch != d.epoch { m.public_from = std.num.max(0i64, m.floor).to_u64() }
+    if m.epoch != 0 && m.epoch != d.epoch { m.public_from = at+2048 }
 }
 
 priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
@@ -230,7 +229,7 @@ priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Ve
     if v.external <= 32 {
         Host.browser_pcm(v.external, pos, mut block.samples)
     } else if v.live {
-        block = captured(ports, v.name, pos)
+        block = captured(ports, v.name, pos, false)
     } else if v.clip is .Some(id) {
         if pos < 0 { return block }
         // The Windows reader supplies both planes. Other readers deliver mono.
@@ -251,7 +250,7 @@ priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Ve
     block
 }
 
-// Read once before any strip controls. Only the private tap may cross the
+// Read before strip controls. Only the private tap may cross the
 // public privacy floor. Source sync offsets stay on both taps.
 priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool)
     needs { Host } fails { Fault } {
@@ -260,10 +259,19 @@ priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bo
         let start = if !m.voices[j].live && m.voices[j].clip.is_none() {
             (m.tone_base+m.cursor.to_i64()+48000000).to_u64()%48000
         } else { m.origin+m.cursor }
-        let public = running && (ctl.cover_safe || (m.cursor >= m.public_from && m.cursor.to_i64()-ctl.offset >= m.floor))
+        let device = m.voices[j].live && m.voices[j].external > 32
+        let at = m.cursor.to_i64()
+        let past = at >= m.floor && at-ctl.offset >= m.floor
+        let public = running && (ctl.cover_safe || past)
+        if m.voices[j].live { public = public && !d.covered && m.cursor >= m.public_from }
         let active = if local { ctl.monitor } else { ctl.active }
-        let read = (running && disk && ctl.isolated) || (public && (active || ctl.key))
+        let read = (!device && running && disk && ctl.isolated) || (public && (active || ctl.key))
         let raw = raw_block(mut m.voices[j], ctl, start, read, ports)?
+        if disk && ctl.isolated {
+            m.voices[j].iso_raw = if device && running {
+                captured(ports, m.voices[j].name, start.to_i64()-ctl.offset, true)
+            } else { raw.clone() }
+        }
         m.voices[j].raw = raw
         m.voices[j].audible = public
     }
@@ -271,7 +279,7 @@ priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bo
 
 priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiograph.Block
     needs { Host, reactor.Reactor } {
-    let block = m.voices[j].raw.clone()
+    let block = if bus == 5 { m.voices[j].iso_raw.clone() } else { m.voices[j].raw.clone() }
     let ctl = d.sounds[j]
     if ctl.filter < 32 {
         Host.filter_pcm(if bus == 5 { ctl.filter+32 } else { ctl.filter }, mut block.samples[0..128])
@@ -374,7 +382,10 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let session = if dest == PROGRAM { 0u64 } else if dest == STREAM { 1u64 } else { 2u64 }
     if m.epoch != d.epoch {
-        if dest != PROGRAM || !(d.sounds.any { snd => snd.cover_safe && snd.active }) { m.frame.silence_pending() }
+        // The delayed program mix can still owe public audio entirely
+        // before the edge. Keep that prefix for continuous cover music.
+        let safe = d.sounds.any { snd => snd.cover_safe && snd.active }
+        if dest != PROGRAM || !safe || m.cursor.to_i64() > m.floor { m.frame.silence_pending() }
         m.tail = 0.0
         m.epoch = d.epoch
     }
@@ -384,7 +395,7 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
         source_blocks(mut m, d, ports, m.cursor < end, dest == PROGRAM, false)?
         for j in 0..m.voices.len() {
             if dest == PROGRAM && d.sounds[j].isolated {
-                let raw = if m.filtered { inserts(b, mut m, j, d, 5) } else { m.voices[j].raw.clone() }
+                let raw = if m.filtered { inserts(b, mut m, j, d, 5) } else { m.voices[j].iso_raw.clone() }
                 for tr in mut m.isos { if tr.id == m.voices[j].name && !tr.incompatible { tr.block = raw.clone() } }
             }
             let block = mix_block(b, mut m, j, d, session.to_u32())
