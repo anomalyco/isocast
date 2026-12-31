@@ -51,10 +51,16 @@ priv fn seed_drain(mut sr: SeedReader, mut store: SecretStore) needs { std.os.Li
                     return
                 }
                 let hdr = pkt.byte(0)
-                if n > 1 {
-                    seed_feed_packet(mut sr, hdr, pkt.view_range(1, n), mut store)
+                if hdr == SEED_BARRIER && n == 1 {
+                    // One outstanding barrier per private socket. Acknowledge
+                    // only after every earlier datagram has been installed.
+                    sr.acked = seed_complete(sr)
+                    let reply: [u8; 1] = [if sr.acked { SEED_BARRIER } else { SEED_REJECT }]
+                    if write_all_raw(sr.fd, reply) is .Err(_) || !sr.acked {
+                        sr.failed = true
+                    }
                 } else {
-                    seed_feed_packet(mut sr, hdr, pkt.view_range(0, 0), mut store)
+                    seed_feed_packet(mut sr, hdr, pkt.view_range(1, n), mut store)
                 }
                 pkt.zeroize()
                 pkt.resize(SEED_PKT_CAP, 0)
@@ -64,7 +70,11 @@ priv fn seed_drain(mut sr: SeedReader, mut store: SecretStore) needs { std.os.Li
                 sr.pkt = move pkt
                 if e.code == std.os.EINTR { continue }
                 if e.code == std.os.EAGAIN { return }
-                seed_close(mut sr)
+                if e.code == std.os.ECONNRESET {
+                    seed_hangup(mut sr)
+                } else {
+                    seed_close(mut sr)
+                }
                 return
             },
         }
@@ -104,11 +114,12 @@ priv fn handle_line(mut st: RelayState, line: [u8]) -> Result<(), std.os.Errno>
     }
     if mk == 2 {
         seed_drain(mut st.seeds, mut st.red.secrets)
-        st.closed = false
+        st.closed = !seed_ready(mut st.seeds, st.cfg.seed_ack)
         return .Ok(())
     }
     let ts = std.sys.Clock.wall()
-    format_record(st.cfg, mut st.tc, mut st.red, ts, st.closed, line, mut st.writer.rec)
+    let closed = st.closed || !seed_complete(st.seeds)
+    format_record(st.cfg, mut st.tc, mut st.red, ts, closed, line, mut st.writer.rec)
     writer_commit_rec(mut st.writer)
 }
 
@@ -121,6 +132,27 @@ priv fn emit_overlong(mut st: RelayState) -> Result<(), std.os.Errno>
     res
 }
 
+/// Keep at most one marker of overlap when discarding an oversized line.
+/// A logger prefix can push the opening past the normal 16 KiB line cap.
+priv fn observe_overlong(mut st: RelayState, part: [u8], last: bool) {
+    st.pending.push_bytes(part)
+    observe_pem(mut st.red, st.pending.view_of())
+    let n = st.pending.len()
+    if !last {
+        // Five dashes, BEGIN, four 16-byte words, label and closing dashes.
+        let start = if n > 96 { n - 96 } else { 0 }
+        st.red.buf_b.clear()
+        st.red.buf_b.push_bytes(st.pending.view_range(start, n))
+    }
+    st.pending.zeroize()
+    st.pending.clear()
+    if !last {
+        st.pending.push_bytes(st.red.buf_b.view_of())
+        st.red.buf_b.zeroize()
+        st.red.buf_b.clear()
+    }
+}
+
 priv fn feed_chunk(mut st: RelayState, chunk: [u8]) -> Result<(), std.os.Errno>
     needs { std.os.Libc, std.sys.Clock, std.sys.Random }
 {
@@ -130,19 +162,12 @@ priv fn feed_chunk(mut st: RelayState, chunk: [u8]) -> Result<(), std.os.Errno>
         let nl = std.bytes.find_byte(chunk, pos, n, '\n')
         if nl < n {
             let seg_len = nl - pos
-            if st.overlong {
+            if st.overlong || st.pending.len() + seg_len > MAX_LINE_BYTES {
+                observe_overlong(mut st, chunk[pos..nl], true)
                 st.overlong = false
                 if emit_overlong(mut st) is .Err(e) { return .Err(e) }
             } else if st.pending.is_empty() {
-                if seg_len > MAX_LINE_BYTES {
-                    if emit_overlong(mut st) is .Err(e) { return .Err(e) }
-                } else {
-                    if handle_line(mut st, chunk[pos..nl + 1]) is .Err(e) { return .Err(e) }
-                }
-            } else if st.pending.len() + seg_len > MAX_LINE_BYTES {
-                st.pending.zeroize()
-                st.pending.clear()
-                if emit_overlong(mut st) is .Err(e) { return .Err(e) }
+                if handle_line(mut st, chunk[pos..nl + 1]) is .Err(e) { return .Err(e) }
             } else {
                 st.pending.push_bytes(chunk[pos..nl + 1])
                 let p = std.mem.replace(mut st.pending, std.bytes.Bytes.new())
@@ -154,14 +179,11 @@ priv fn feed_chunk(mut st: RelayState, chunk: [u8]) -> Result<(), std.os.Errno>
             pos = nl + 1
         } else {
             let rem = n - pos
-            if !st.overlong {
-                if st.pending.len() + rem > MAX_LINE_BYTES {
-                    st.pending.zeroize()
-                    st.pending.clear()
-                    st.overlong = true
-                } else {
-                    st.pending.push_bytes(chunk[pos..n])
-                }
+            if st.overlong || st.pending.len() + rem > MAX_LINE_BYTES {
+                observe_overlong(mut st, chunk[pos..n], false)
+                st.overlong = true
+            } else {
+                st.pending.push_bytes(chunk[pos..n])
             }
             break
         }
@@ -250,8 +272,10 @@ priv fn run_relay() -> u8
         let r1 = fds.items[1].revents
         if r0 != 0 && st.seeds.open {
             seed_drain(mut st.seeds, mut st.red.secrets)
-            if (r0 & (std.os.POLLHUP | std.os.POLLERR | POLLNVAL)) != 0 {
+            if (r0 & (std.os.POLLERR | POLLNVAL)) != 0 {
                 seed_close(mut st.seeds)
+            } else if (r0 & std.os.POLLHUP) != 0 {
+                seed_hangup(mut st.seeds)
             }
         }
         if r1 == 0 { continue }
@@ -290,7 +314,7 @@ priv fn run_relay() -> u8
         if st.seeds.open {
             seed_drain(mut st.seeds, mut st.red.secrets)
         }
-        if !st.pending.is_empty() {
+        if !st.overlong && !st.pending.is_empty() {
             let p = std.mem.replace(mut st.pending, std.bytes.Bytes.new())
             if handle_line(mut st, p.view_of()) is .Err(_) { failed = true }
             p.zeroize()
@@ -376,21 +400,31 @@ test "seed datagram fragmentation, owned tuple, and overflow bound" {
         let p1 = bytes_from_str("[\"svc\",\"acc\",")
         let p2 = bytes_from_str("\"frag_secret_99\"]")
         seed_feed_packet(mut sr, 2, p1.view_of(), mut store)
+        assert !seed_complete(sr)
         seed_feed_packet(mut sr, 3, p2.view_of(), mut store)
-        let big = std.bytes.Bytes.with_capacity(1024)
-        big.resize(1024, 'A')
-        for _ in 0..70 {
-            seed_feed_packet(mut sr, 0, big.view_of(), mut store)
-        }
-        assert sr.overflow && sr.acc.is_empty()
-        seed_feed_packet(mut sr, 1, big.view_of(), mut store)
-        assert !sr.overflow
-        let l1 = bytes_from_str("after_ovf_77")
-        seed_feed_packet(mut sr, 1, l1.view_of(), mut store)
-        let src = bytes_from_str("x frag_secret_99 y after_ovf_77")
+        assert seed_ready(mut sr, false)
+        let src = bytes_from_str("x frag_secret_99 y")
         let dst = std.bytes.Bytes.new()
         assert secrets_replace_into(store, src.view_of(), mut dst)
-        assert dst.to_str()? == "x [redacted] y [redacted]"
+        assert dst.to_str()? == "x [redacted] y"
+        let big = std.bytes.Bytes.with_capacity(1024)
+        big.resize(1024, 'A')
+        for _ in 0..65 {
+            seed_feed_packet(mut sr, 0, big.view_of(), mut store)
+        }
+        assert sr.failed && sr.acc.is_empty()
+        seed_feed_packet(mut sr, 1, big.view_of(), mut store)
+        assert !seed_ready(mut sr, false)
+        let partial = seed_reader_new(-1)
+        seed_feed_packet(mut partial, 2, p1.view_of(), mut store)
+        assert !seed_ready(mut partial, false)
+        seed_feed_packet(mut partial, 3, p2.view_of(), mut store)
+        assert !seed_ready(mut partial, false)
+        let invalid = seed_reader_new(-1)
+        seed_feed_packet(mut invalid, 3, p2.view_of(), mut store)
+        assert !seed_ready(mut invalid, false)
+        let unconfirmed = seed_reader_new(-1)
+        assert !seed_ready(mut unconfirmed, true)
         secrets_clear(mut store)
     }
 }
@@ -418,7 +452,7 @@ test "steady-state format_record makes zero heap allocations" {
         }
         let tc = time_cache_new()
         let red = redactor_new(std.crypto.SipKey.random()?, "/home/tester")
-        secrets_remember(mut red.secrets, "svc", "main", "super_secret_key_12345")
+        assert secrets_remember(mut red.secrets, "svc", "main", "super_secret_key_12345")
         let rec = std.bytes.Bytes.with_capacity(4096)
         let l1 = bytes_from_str("VideoToolbox: encoded frame 42 pts=123456\n")
         let l2 = bytes_from_str("err super_secret_key_12345 at rtmps://u:p@h/app/k password=pw /home/tester/a\n")

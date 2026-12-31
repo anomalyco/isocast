@@ -6,6 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 app_target="${ISOCAST_APP_TARGET:-isocast-rune}"
+engine_target="${ISOCAST_ENGINE_TARGET:-isocastd}"
+cli_target="${ISOCAST_CLI_TARGET:-isocast}"
+blood_bundle="${ISOCAST_BLOOD_BUNDLE-0}"
 identity="${ISOCAST_SIGN_IDENTITY:-Developer ID Application: Ryan Vogel (9G68SMNHEU)}"
 keychain="${ISOCAST_SIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 target="${CARGO_TARGET_DIR:-$root/target}"
@@ -72,7 +75,12 @@ Developer ID builds embed the virtual camera extension and need its two Develope
 provisioning profiles: ISOCAST_ENGINE_PROFILE (dev.isocast.isocastd, System Extension
 capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
-ISOCAST_APP_TARGET selects the desktop app target (only isocast-rune).
+ISOCAST_APP_TARGET=isocast-rune, ISOCAST_ENGINE_TARGET=isocastd and
+ISOCAST_CLI_TARGET=isocast are the macOS 14.0 defaults. Opt in separately to
+isocast-ui-blood, isocastd-blood (includes isocast-browser) or isocast-ctl
+for macOS 14.4+. Keep target selections the same across build and sign.
+ISOCAST_BLOOD_BUNDLE=1 includes the macOS 14.4+ log relay, projector and
+standalone isocast-mcp. Set it for both --build-only and --sign-only.
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -97,7 +105,7 @@ run_clean() {
                 unsets+=(-u "$name")
                 ;;
         esac
-    done < <(compgen -e)
+    done <<<"$(compgen -e)"
     run env ${unsets[@]+"${unsets[@]}"} "$@"
 }
 # release-finalize.py needs Python 3.11+ (hashlib.file_digest); macOS's
@@ -130,8 +138,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$app_target" in
-    isocast-rune) app_executable=isocast-ui ;;
-    *) die "ISOCAST_APP_TARGET: only isocast-rune is supported, not $app_target" ;;
+    isocast-rune|isocast-ui-blood) app_executable=isocast-ui ;;
+    *) die "ISOCAST_APP_TARGET: expected isocast-rune or isocast-ui-blood, got $app_target" ;;
+esac
+case "$engine_target" in
+    isocastd|isocastd-blood) ;;
+    *) die "ISOCAST_ENGINE_TARGET: expected isocastd or isocastd-blood, got $engine_target" ;;
+esac
+case "$cli_target" in
+    isocast|isocast-ctl) ;;
+    *) die "ISOCAST_CLI_TARGET: expected isocast or isocast-ctl, got $cli_target" ;;
 esac
 [ "$build_only:$sign_only" != 1:1 ] || die 'choose --build-only or --sign-only, not both'
 if [ "$build_only:$sign_only" != 0:0 ]; then
@@ -161,6 +177,11 @@ if [ "$notarize:$draft:$runtime" != 0:0:0 ]; then
 fi
 [ "${#extra[@]}" = 0 ] || die 'finalization options need --notarize, --draft-release or --verify-runtime'
 
+case "$blood_bundle" in
+    0|1) ;;
+    *) die 'ISOCAST_BLOOD_BUNDLE must be 0 or 1' ;;
+esac
+
 # One version source; reading it does not build or resolve dependencies in dry runs.
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'workspace.package.version must be X.Y.Z'
@@ -171,16 +192,27 @@ case "$output" in /*) ;; *) output="$root/$output" ;; esac
 app="$output/Isocast.app"
 engine="$app/Contents/Helpers/Isocast Engine.app"
 # The engine's executable (#83): macOS names it in prompts such as the camera
-# extension's approval alert. Cargo still builds it as isocastd.
+# extension's approval alert. Its installed name is independent of the target.
 engine_executable="Isocast Engine"
 dmg="$output/Isocast-$version-arm64.dmg"
 entitlements="$root/scripts/release-entitlements.plist"
 app_entitlements="$root/scripts/release-app-entitlements.plist"
+# Blood has no Wasmtime JIT. Start with just camera/audio; vcam-package
+# adds the engine's app group and, for Developer ID, its profile grants.
+if [ "$engine_target" = isocastd-blood ]; then entitlements="$app_entitlements"; fi
 vst3_entitlements="$root/scripts/release-vst3-entitlements.plist"
 camera_id=dev.isocast.isocastd.camera
 extension="$engine/Contents/Library/SystemExtensions/$camera_id.systemextension"
 camera_work="$output/work/camera"
 dsym_dir="$output/dSYMs"
+# The daemon looks beside its own executable. The UI prefers Contents/Helpers;
+# MCP needs to find its full CLI sibling for delegated commands.
+relay="$engine/Contents/MacOS/isocast-log-relay"
+projector="$app/Contents/Helpers/isocast-projector"
+mcp="$app/Contents/MacOS/isocast-mcp"
+companions=("$relay" "$projector" "$mcp")
+# web_helper resolves ../Helpers from the nested engine's MacOS directory.
+browser="$engine/Contents/Helpers/isocast-browser"
 
 verify_app() {
     run codesign --verify --deep --strict --verbose=2 "$app"
@@ -207,29 +239,36 @@ verify_app() {
         /usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$bundle/Contents/Info.plist" 2>/dev/null | grep -qx '[[:space:]]*_isocast._tcp' ||
             die "$bundle doesn't declare _isocast._tcp in NSBonjourServices; finding remote engines would fail"
     done
-    local cli="$app/Contents/MacOS/isocast" vst3="$app/Contents/MacOS/isocast-vst3" bin info cli_entitlements
-    for bin in "$cli" "$vst3"; do
+    local cli="$app/Contents/MacOS/isocast" vst3="$app/Contents/MacOS/isocast-vst3" bin info signed
+    local hardened=("$cli" "$vst3")
+    if [ "$blood_bundle" = 1 ]; then hardened+=("${companions[@]}"); fi
+    if [ "$engine_target" = isocastd-blood ]; then hardened+=("$browser"); fi
+    for bin in "${hardened[@]}"; do
+        codesign --verify --strict "$bin" || die "invalid signature: $bin"
         info="$(codesign -dvv "$bin" 2>&1)" ||
             die "could not inspect signature on $bin"
         printf '%s\n' "$info" | grep -E 'flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' >/dev/null ||
             die "$bin is missing the hardened runtime flag"
+        # Only the VST3 host may load third-party plug-ins. The CLI and
+        # companions need no entitlements (capture runs in the engine).
+        if [ "$bin" != "$vst3" ]; then
+            signed="$(codesign -d --entitlements - --xml "$bin" 2>/dev/null)" ||
+                die "could not inspect entitlements on $bin"
+            [[ "$signed" != *'<key>'* ]] || die "unexpected entitlements: $bin"
+        fi
     done
     codesign -d --entitlements - --xml "$vst3" 2>/dev/null | "$py" -c 'import plistlib,sys
 entitlements=plistlib.loads(sys.stdin.buffer.read())
 sys.exit(entitlements != {"com.apple.security.cs.disable-library-validation": True})' ||
         die "$vst3 must carry only the library validation exception"
-    # The CLI runs no engine, Wasmtime or capture devices in-process (record
-    # launches Isocast Engine.app via IsolatedDaemon and disclaims TCC
-    # responsibility), so it keeps the hardened runtime with no entitlements.
-    cli_entitlements="$(codesign -d --entitlements - --xml "$cli" 2>/dev/null)" ||
-        die "could not inspect entitlements on $cli"
-    case "$cli_entitlements" in
-        *'<key>'*) die "$cli must not carry hardened-runtime entitlements: $cli_entitlements" ;;
-    esac
     # Every stripped, signed Rust binary must keep its saved .dSYM's LC_UUID so
     # crash reports remain symbolicatable.
     local dsym bin_uuid dsym_uuid
-    for bin in "$app/Contents/MacOS/$app_executable" "$cli" "$vst3" "$engine/Contents/MacOS/$engine_executable"; do
+    local rust_bins=("$cli" "$vst3")
+    if [ "$cli_target" = isocast-ctl ]; then rust_bins=("$vst3"); fi
+    if [ "$app_target" = isocast-rune ]; then rust_bins+=("$app/Contents/MacOS/$app_executable"); fi
+    if [ "$engine_target" = isocastd ]; then rust_bins+=("$engine/Contents/MacOS/$engine_executable"); fi
+    for bin in "${rust_bins[@]}"; do
         dsym="$dsym_dir/$(basename "$bin").dSYM/Contents/Resources/DWARF/$(basename "$bin")"
         bin_uuid="$(xcrun dwarfdump --uuid "$bin" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
         dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
@@ -258,8 +297,8 @@ if [ "$dry_run" = 0 ]; then
             xcrun --find "$xtool" >/dev/null || die "Xcode $xtool is required to archive .dSYM bundles and strip binaries"
         done
     else
-        [ -d "$app" ] && [ -f "$app/Contents/Info.plist" ] && [ -f "$camera_work/Camera.entitlements" ] && [ -d "$dsym_dir" ] ||
-            die "--sign-only needs an unsigned --build-only output at $output (Isocast.app, dSYMs, work/camera/Camera.entitlements)"
+        [ -d "$app" ] && [ -f "$app/Contents/Info.plist" ] && [ -d "$dsym_dir" ] ||
+            die "--sign-only needs an unsigned --build-only output at $output (Isocast.app, dSYMs)"
         [ ! -e "$output/release.json" ] && [ ! -e "$dmg" ] ||
             die "output is already signed: $output (existing artifacts are never overwritten)"
     fi
@@ -336,25 +375,33 @@ run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Res
 # deduplication pass (rustc invokes cc without -O*, skipping it; -O2 is a
 # standard driver flag across Xcode versions and matches -Wl,-deduplicate).
 # With --target set, Cargo keeps these flags off host build scripts and
-# proc-macros, and the macOS build has no cdylib targets. Build only the four
-# shipped bins (skip the Linux-only isocast-vst2 stub): isocast-rune with
+# proc-macros, and the macOS build has no cdylib targets. The four default
+# binaries (skipping the Linux-only isocast-vst2 stub) are isocast-rune with
 # --no-default-features to drop rune/tooling (headless dev flags and loopback
 # OTLP auto-enable), isocastd and isocast-vst3 with --profile dist (ThinLTO),
 # and isocast with --profile dist-cli (panic = "abort", fat LTO, no daemon
 # feature unification).
 target_rustflags="-C target-cpu=apple-m1 -C link-arg=-O2 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
+if [ "$app_target" = isocast-rune ]; then
+    run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+        nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
+        -p "$app_target" --bin "$app_target" --no-default-features
+fi
+dist_bins=(-p isocast-vst3 --bin isocast-vst3)
+if [ "$engine_target" = isocastd ]; then
+    dist_bins=(-p isocast-daemon --bin isocastd "${dist_bins[@]}")
+fi
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p "$app_target" --bin "$app_target" --no-default-features
-run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
-    nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p isocast-daemon --bin isocastd -p isocast-vst3 --bin isocast-vst3
-run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
-    nice -n 10 cargo build --locked --profile dist-cli --target aarch64-apple-darwin \
-    -p isocast-cli --bin isocast
+    "${dist_bins[@]}"
+if [ "$cli_target" = isocast ]; then
+    run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+        nice -n 10 cargo build --locked --profile dist-cli --target aarch64-apple-darwin \
+        -p isocast-cli --bin isocast
+fi
 binary_dir="$target/aarch64-apple-darwin/dist"
 cli_binary_dir="$target/aarch64-apple-darwin/dist-cli"
 # Archive each .dSYM that rustc's dsymutil produced (split-debuginfo = "packed"
@@ -411,17 +458,54 @@ print(f"archived {dsym} (UUID {u_dsym}, __debug_line {int(m.group(1),16)} bytes)
             "$name" "$(wc -c <"$src" | tr -d '[:space:]')" "$(wc -c <"$dest" | tr -d '[:space:]')"
     fi
 }
-stage_binary "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
-stage_binary "$cli_binary_dir/isocast" "$app/Contents/MacOS/isocast"
+# Blood produces stripped binaries without Cargo dSYMs. Keep the installed
+# names stable for the launcher, camera extension and update framework.
+stage_target() {
+    local name="$1" dest="$2" commit
+    case "$name" in
+        isocast) stage_binary "$cli_binary_dir/$name" "$dest" ;;
+        isocast-rune|isocastd) stage_binary "$binary_dir/$name" "$dest" ;;
+        isocast-ui-blood|isocastd-blood|isocast-ctl)
+            local tracks=(--only "${name%-blood}")
+            if [ "$name" = isocast-ctl ]; then tracks=(--only ctl); fi
+            if [ "$name" = isocastd-blood ]; then tracks+=(--only isocast-browser); fi
+            commit="$(git rev-parse HEAD)"
+            run_clean MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD="$root/scripts/b" PYTHON="$py" \
+                ISOCAST_BUILD_VERSION="$build_version" ISOCAST_BUILD_COMMIT="$commit" ISOCAST_RELEASE_BUILD=1 \
+                "$root/blood/build-all.sh" "${tracks[@]}" --check --out "$output/work/blood"
+            run mv "$output/work/blood/$name" "$dest"
+            ;;
+    esac
+}
+stage_target "$app_target" "$app/Contents/MacOS/$app_executable"
+stage_target "$cli_target" "$app/Contents/MacOS/isocast"
 stage_binary "$binary_dir/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"
-stage_binary "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
+stage_target "$engine_target" "$engine/Contents/MacOS/$engine_executable"
+if [ "$engine_target" = isocastd-blood ]; then
+    run mkdir -p "$engine/Contents/Helpers"
+    run mv "$output/work/blood/isocast-browser" "$browser"
+fi
+if [ "$blood_bundle" = 1 ]; then
+    # build-all strips and ad-hoc signs its own outputs. Never run a compiler
+    # in --sign-only, and never pass these through Cargo's dSYM staging.
+    run_clean MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD="$root/scripts/b" PYTHON="$py" \
+        "$root/blood/build-all.sh" --only log-relay --only projector --only mcp \
+        --check --out "$output/work/companions"
+    for bin in "${companions[@]}"; do
+        run mv "$output/work/companions/${bin##*/}" "$bin"
+    done
+fi
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
 # that activates it (OSSystemExtensionRequest on the first Start).
 run_clean MACOSX_DEPLOYMENT_TARGET=14.0 sh scripts/build-camera-extension.sh "$camera_work"
 run ditto "$camera_work/$camera_id.systemextension" "$extension"
 run "$py" -c 'import plistlib,sys
 from pathlib import Path
-app,engine,version,executable,build_version,bundle_id,feed,key,engine_executable,lsenv=sys.argv[1:]
+app,engine,version,executable,build_version,bundle_id,feed,key,engine_executable,lsenv,ui,daemon,cli=sys.argv[1:]
+# A 14.4-only engine also raises the outer minimum: older Macs must not
+# be offered an app that cannot start its bundled engine.
+engine_min="14.4" if daemon=="isocastd-blood" else "14.0"
+app_min="14.4" if ui=="isocast-ui-blood" or cli=="isocast-ctl" else engine_min
 usage={"NSCameraUsageDescription":"Isocast records cameras and capture cards into your scenes and recordings.",
        "NSMicrophoneUsageDescription":"Isocast records microphones and audio interfaces into your scenes and recordings.",
        "NSScreenCaptureUsageDescription":"Isocast captures the displays, windows and desktop audio you select for scenes and recordings.",
@@ -441,7 +525,7 @@ for source,dest,identifier,name,binary in [
     p.update(usage)
     p.update(CFBundleIdentifier=identifier,CFBundleName=name,CFBundleDisplayName=name,
              CFBundleExecutable=binary,CFBundleShortVersionString=version,CFBundleVersion=build_version,
-             LSMinimumSystemVersion="14.0",LSArchitecturePriority=["arm64"])
+             LSMinimumSystemVersion=app_min if dest==app else engine_min,LSArchitecturePriority=["arm64"])
     if dest==app and key:
         # Sparkle (src/update.rs): a daily check, asking before every install
         # (no silent install-on-quit), EdDSA-verified archive and feed.
@@ -458,11 +542,15 @@ ext=Path(engine,"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.s
 p=plistlib.loads(ext.read_bytes())
 p.update(CFBundleShortVersionString=version,CFBundleVersion=build_version)
 ext.write_bytes(plistlib.dumps(p))' "$app" "$engine" "$version" "$app_executable" "$build_version" "$bundle_id" "$feed_url" "$sparkle_key" \
-    "$engine_executable" "${update_test:+${ISOCAST_UPDATE_TEST_ENV:-}}"
+    "$engine_executable" "${update_test:+${ISOCAST_UPDATE_TEST_ENV:-}}" "$app_target" "$engine_target" "$cli_target"
 run xcrun actool "$root/assets/Isocast.icon" --compile "$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
     --output-partial-info-plist "$output/work/icon.plist"
 run ditto "$app/Contents/Resources" "$engine/Contents/Resources"
+if [ "$app_target" = isocast-ui-blood ]; then
+    run mkdir -p "$app/Contents/Resources/fonts"
+    run cp assets/fonts/*.ttf assets/fonts/LICENSE-* "$app/Contents/Resources/fonts/"
+fi
 run cp docs/install.md "$app/Contents/Resources/INSTALL.md"
 run cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 if [ -n "$sparkle_key" ]; then
@@ -492,6 +580,66 @@ print(bv)' "$app/Contents/Info.plist" "$version" "$app_executable" "$bundle_id")
     fi
 fi
 
+# The unsigned archive carries work/ across jobs. Check both the build's
+# selection and the actual payload before signing anything.
+run "$py" -c 'import re,subprocess,sys
+from pathlib import Path
+bundle,sign_only,output,ui,daemon,cli,browser=sys.argv[1:8]
+app=Path(output)/"Isocast.app"
+saved=Path(output)/"work/blood-bundle"
+selection=bundle
+if ui=="isocast-ui-blood" or daemon=="isocastd-blood":
+    selection+=f" {ui} {daemon}"
+if cli=="isocast-ctl":
+    selection+=f" {cli}"
+if sign_only=="1":
+    if saved.is_symlink() or not saved.is_file() or saved.read_text().strip()!=selection:
+        sys.exit("ISOCAST_BLOOD_BUNDLE, ISOCAST_APP_TARGET, ISOCAST_ENGINE_TARGET and ISOCAST_CLI_TARGET must match --build-only")
+
+def regular(p):
+    if any(q.is_symlink() for q in (p,*p.parents) if q.is_relative_to(app)):
+        sys.exit(f"bundle path must not be a symlink: {p}")
+
+def check_blood(p):
+    regular(p)
+    if not p.is_file() or not (p.stat().st_mode & 0o111):
+        sys.exit(f"missing executable: {p}")
+    def read(*args):
+        return subprocess.check_output([*args,str(p)],text=True)
+    if read("lipo","-archs").strip()!="arm64":
+        sys.exit(f"expected an arm64 executable: {p}")
+    if re.findall(r"^\s*minos\s+(\S+)",read("otool","-l"),re.M)!=["14.4"]:
+        sys.exit(f"expected macOS 14.4 deployment target: {p}")
+    if re.search(r"___(?:getdirentries64|ulock_)",read("nm","-u")):
+        sys.exit(f"unexpected private import: {p}")
+
+for name in sys.argv[8:]:
+    p=Path(name)
+    if bundle=="1":
+        check_blood(p)
+    else:
+        regular(p)
+        if p.exists():
+            sys.exit(f"unexpected companion: {p}; check ISOCAST_BLOOD_BUNDLE")
+if ui=="isocast-ui-blood":
+    check_blood(app/"Contents/MacOS/isocast-ui")
+    for src in Path("assets/fonts").glob("*.ttf"):
+        dst=app/"Contents/Resources/fonts"/src.name
+        regular(dst)
+        if not dst.is_file() or dst.read_bytes()!=src.read_bytes():
+            sys.exit(f"missing or changed bundled font: {dst}")
+if cli=="isocast-ctl":
+    check_blood(app/"Contents/MacOS/isocast")
+regular(Path(browser))
+if daemon=="isocastd-blood":
+    check_blood(app/"Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine")
+    check_blood(Path(browser))
+elif Path(browser).exists():
+    sys.exit(f"unexpected browser helper: {browser}; check ISOCAST_ENGINE_TARGET")
+if sign_only=="0":
+    saved.write_text(selection+"\n")' "$blood_bundle" "$sign_only" "$output" "$app_target" "$engine_target" \
+    "$cli_target" "$browser" "${companions[@]}"
+
 # Check every shipped Mach-O: arm64 only, and no Homebrew/build-machine dylibs.
 run "$py" -c 'import subprocess,sys
 from pathlib import Path
@@ -519,6 +667,17 @@ try: subprocess.run(sys.argv[1:],check=True,timeout=90)
 except subprocess.TimeoutExpired:
     sys.exit("codesign waited 90s: approve the login-keychain prompt, then retry the printed signing command. No password was read or stored.")' codesign "$@"
 }
+# Both combined and sign-only builds must validate the actual app before
+# the first codesign invocation. Ad-hoc builds have no updater.
+if [ "$dry_run" = 0 ] || [ -f "$app/Contents/Info.plist" ]; then
+    "$py" -c 'import plistlib,runpy,sys
+from pathlib import Path
+check=runpy.run_path("scripts/release-finalize.py")["check_update_policy"]
+try: check(plistlib.loads(Path(sys.argv[1]).read_bytes()),sys.argv[2],sys.argv[3])
+except ValueError as error: sys.exit(f"release: {error}")' \
+        "$app/Contents/Info.plist" "$feed_url" "$sparkle_key"
+fi
+
 if [ "$ad_hoc" = 1 ]; then
     sign_args=(--force --sign - --timestamp=none --options runtime)
 else
@@ -539,13 +698,28 @@ if [ -n "$sparkle_key" ]; then
     sign "${sign_args[@]}" "$sparkle/Versions/B/Updater.app"
     sign "${sign_args[@]}" "$sparkle"
 fi
+# Sign nested code before its containing bundle, including the engine sibling.
+if [ "$engine_target" = isocastd-blood ]; then
+    sign "${sign_args[@]}" "$browser"
+fi
+if [ "$blood_bundle" = 1 ]; then
+    for bin in "${companions[@]}"; do
+        sign "${sign_args[@]}" "$bin"
+    done
+fi
 # The camera extension, then the engine that contains it. Developer ID: each
 # gets its Developer ID profile and the id/team entitlements it grants;
 # ad-hoc: no profiles and no restricted entitlements (never activatable).
-run "$py" scripts/vcam-package.py release-entitlements "$camera_work/Camera.entitlements" \
-    "$output/work/camera.entitlements" "$camera_id" ${ad_hoc_flag:+"$ad_hoc_flag"}
+# Neither templates nor generated signing inputs belong to the unsigned archive.
+signing_inputs="$output/signing-inputs"
+if [ "$dry_run" = 0 ]; then
+    signing_inputs="$(mktemp -d "${TMPDIR:-/tmp}/isocast-entitlements.XXXXXXXX")"
+    trap 'rm -rf "$signing_inputs"' EXIT
+fi
+run "$py" scripts/vcam-package.py release-entitlements "$root/camera-extension/Camera.entitlements" \
+    "$signing_inputs/camera.entitlements" "$camera_id" ${ad_hoc_flag:+"$ad_hoc_flag"}
 run "$py" scripts/vcam-package.py release-entitlements "$entitlements" \
-    "$output/work/engine.entitlements" dev.isocast.isocastd ${ad_hoc_flag:+"$ad_hoc_flag"}
+    "$signing_inputs/engine.entitlements" dev.isocast.isocastd ${ad_hoc_flag:+"$ad_hoc_flag"}
 if [ "$ad_hoc" = 0 ]; then
     run cp "$camera_profile" "$extension/Contents/embedded.provisionprofile"
     run cp "$engine_profile" "$engine/Contents/embedded.provisionprofile"
@@ -557,8 +731,8 @@ if [ "$ad_hoc" = 0 ]; then
             "$engine/Contents/embedded.provisionprofile" 2>/dev/null || true
     fi
 fi
-sign "${sign_args[@]}" --entitlements "$output/work/camera.entitlements" "$extension"
-sign "${sign_args[@]}" --entitlements "$output/work/engine.entitlements" "$engine"
+sign "${sign_args[@]}" --entitlements "$signing_inputs/camera.entitlements" "$extension"
+sign "${sign_args[@]}" --entitlements "$signing_inputs/engine.entitlements" "$engine"
 sign "${sign_args[@]}" "$app/Contents/MacOS/isocast"
 sign "${sign_args[@]}" --entitlements "$vst3_entitlements" "$app/Contents/MacOS/isocast-vst3"
 sign "${sign_args[@]}" --entitlements "$app_entitlements" "$app"
@@ -589,14 +763,22 @@ paths=[f"Contents/MacOS/{executable}","Contents/MacOS/isocast","Contents/MacOS/i
        f"{engine}/MacOS/{sys.argv[9]}",f"{engine}/Info.plist",
        f"{camera}/MacOS/IsocastCamera",f"{camera}/Info.plist"]
 if sys.argv[3]!="ad-hoc": paths+=[f"{engine}/embedded.provisionprofile",f"{camera}/embedded.provisionprofile"]
+if sys.argv[11]=="isocastd-blood":
+    paths.append(f"{engine}/Helpers/isocast-browser")
+if sys.argv[10]=="1":
+    paths.extend(str(Path(p).relative_to(app)) for p in sys.argv[13:])
+if target=="isocast-ui-blood":
+    paths.extend(str(p.relative_to(app)) for p in sorted((app/"Contents/Resources/fonts").glob("*.ttf")))
 hashes={p:hashlib.sha256((app/p).read_bytes()).hexdigest() for p in paths}
 r=dict(schema=1,version=sys.argv[2],signing=sys.argv[3],app_target=target,
        build_version=sys.argv[5],source_commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
        app_files=hashes,dmg_sha256=hashlib.sha256(Path(sys.argv[6]).read_bytes()).hexdigest())
+if sys.argv[11]!="isocastd": r["engine_target"]=sys.argv[11]
+if sys.argv[12]!="isocast": r["cli_target"]=sys.argv[12]
 if sys.argv[7]: r["sparkle"]=dict(feed=sys.argv[7],public_key=sys.argv[8])
 (w/"release.json").write_text(json.dumps(r,indent=2)+"\n")' \
     "$output" "$version" "$mode" "$app_target" "$build_version" "$dmg" "${sparkle_key:+$feed_url}" "$sparkle_key" \
-    "$engine_executable"
+    "$engine_executable" "$blood_bundle" "$engine_target" "$cli_target" "${companions[@]}"
 if [ "$ad_hoc" = 0 ]; then
     run "$py" -c 'import subprocess,sys
 for args in [["--type","execute",sys.argv[1]],["--type","open","--context","context:primary-signature",sys.argv[2]]]:

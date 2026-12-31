@@ -144,20 +144,43 @@ pub fn pinned_count() -> usize {
 }
 
 #[cfg(unix)]
-pub(crate) type KnownSecret = (String, Option<(String, String)>);
+pub(crate) fn owner_count() -> usize {
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .owners
+        .len()
+}
+
+// A reseed spans multiple bounded batches. Do not clone the entire registry
+// or resume by index in a different revision (owners can sort before it).
+// The visitor only queues bytes; socket I/O happens after releasing the lock.
 #[cfg(unix)]
-pub(crate) fn known_secrets() -> Vec<KnownSecret> {
+pub(crate) fn visit_seeds(
+    cursor: &mut (u64, usize),
+    mut enqueue: impl FnMut(&str, Option<(&str, &str)>) -> bool,
+) -> bool {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
-    state
-        .values
+    let revision = REVISION.load(Ordering::Relaxed);
+    if cursor.0 != revision {
+        *cursor = (revision, 0);
+    }
+    let learned = state.values.iter().map(|s| (s.as_str(), None));
+    let owned = state
+        .owners
         .iter()
-        .map(|s| (s.clone(), None))
-        .chain(
-            state.owners.iter().flat_map(|(owner, values)| {
-                values.iter().map(|s| (s.clone(), Some(owner.clone())))
-            }),
-        )
-        .collect()
+        .flat_map(|((service, account), values)| {
+            values
+                .iter()
+                .map(move |s| (s.as_str(), Some((service.as_str(), account.as_str()))))
+        });
+    for (secret, owner) in learned.chain(owned).skip(cursor.1) {
+        if !enqueue(secret, owner) {
+            return false;
+        }
+        cursor.1 += 1;
+    }
+    true
 }
 
 pub fn sensitive(key: &str) -> bool {

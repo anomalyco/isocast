@@ -7,7 +7,10 @@ priv const SEGMENT_BYTES: u64 = 4 * 1024 * 1024
 priv const MAX_RETAINED_SEGMENTS: u64 = 10
 priv const MAX_LINE_BYTES: u64 = 16384
 priv const MAX_SEED_BYTES: u64 = 65536
-priv const SEED_PKT_CAP: u64 = 2048
+priv const SEED_FRAGMENT: u64 = 1024
+priv const SEED_PKT_CAP: u64 = SEED_FRAGMENT + 2
+priv const SEED_BARRIER: u8 = 4
+priv const SEED_REJECT: u8 = 5
 priv const OUT_FLUSH_BYTES: u64 = 65536
 priv const PRIVATE_MODE: u32 = 384 // 0o600
 priv const MARKER_PENDING: str = "\x1eisocast-seed-pending\n"
@@ -19,6 +22,7 @@ priv struct RelayConfig {
     pub folder: str,
     pub prefix: str,
     pub boot_pending: bool,
+    pub seed_ack: bool,
     pub pending_marker: str,
     pub ready_marker: str,
     pub rec_head: std.bytes.Bytes,
@@ -123,6 +127,7 @@ priv fn parse_relay_config(raw: str, relay_pid: u32) -> Result<RelayConfig, str>
         folder: folder.clone(),
         prefix: move prefix,
         boot_pending,
+        seed_ack: if root.get("seed_ack") is .Some(av) { av.as_bool() ?? false } else { false },
         pending_marker: move pending_marker,
         ready_marker: move ready_marker,
         rec_head: move head,
@@ -209,7 +214,9 @@ priv fn push_rfc3339_utc(mut tc: TimeCache, ts: std.time.Timestamp, mut out: std
 priv struct SeedReader {
     pub fd: i32,
     pub open: bool,
-    pub overflow: bool,
+    pub failed: bool,
+    pub owned: bool,
+    pub acked: bool,
     pub pkt: std.bytes.Bytes,
     pub acc: std.bytes.Bytes,
 }
@@ -220,63 +227,82 @@ priv fn seed_reader_new(fd: i32) -> SeedReader {
     SeedReader {
         fd,
         open: fd >= 0,
-        overflow: false,
+        failed: false,
+        owned: false,
+        acked: false,
         pkt: move pkt,
         acc: std.bytes.Bytes.with_capacity(1024),
     }
 }
 
 priv fn seed_close(mut sr: SeedReader) needs { std.os.Libc } {
+    sr.failed = true
+    seed_hangup(mut sr)
+}
+
+/// On producer exit, stderr may still contain READY and the last crash
+/// records. Preserve the acknowledgement, but never discard a partial seed
+/// as if it had been installed.
+priv fn seed_hangup(mut sr: SeedReader) needs { std.os.Libc } {
     if sr.open && sr.fd >= 0 {
         std.os.close_quiet(std.os.from_raw(sr.fd))
     }
     sr.fd = -1
     sr.open = false
-    sr.overflow = false
+    if !sr.acc.is_empty() { sr.failed = true }
     sr.acc.zeroize()
     sr.acc.clear()
     sr.pkt.zeroize()
 }
 
-priv fn seed_feed_packet(mut sr: SeedReader, hdr: u8, payload: [u8], mut store: SecretStore) {
-    if (hdr & 0xfc) != 0 { return }
-    let is_last = (hdr & 1) != 0
-    let is_owned = (hdr & 2) != 0
-    if !sr.overflow {
-        if sr.acc.len() + payload.len() > MAX_SEED_BYTES {
-            sr.acc.zeroize()
-            sr.acc.clear()
-            sr.overflow = true
-        } else {
-            sr.acc.push_bytes(payload)
-        }
+priv fn seed_accept(view: [u8], owned: bool, mut store: SecretStore) -> bool {
+    if owned {
+        let opts = std.json.ParseOptions { max_depth: 4, surrogates: .Reject }
+        let .Ok(doc) = try std.json.Doc.parse_bytes_with(view, opts) else { return false }
+        let root = doc.root()
+        if !root.is_array() || root.len() != 3 { return false }
+        let .Some(n0) = root.at(0) else { return false }
+        let .Some(n1) = root.at(1) else { return false }
+        let .Some(n2) = root.at(2) else { return false }
+        let .Some(svc) = n0.as_str() else { return false }
+        let .Some(acct) = n1.as_str() else { return false }
+        let .Some(key) = n2.as_str() else { return false }
+        let accepted = secrets_remember(mut store, svc, acct, key)
+        std.text.zeroize(mut key)
+        return accepted
     }
-    if !is_last { return }
-    if !sr.overflow {
-        let acc = std.mem.replace(mut sr.acc, std.bytes.Bytes.new())
-        let view = acc.view_of()
-        if (try std.bytes.validate_utf8(view)) is .Ok(_) {
-            if is_owned {
-                let opts = std.json.ParseOptions { max_depth: 4, surrogates: .Reject }
-                if (try std.json.Doc.parse_bytes_with(view, opts)) is .Ok(doc) {
-                    let root = doc.root()
-                    if root.is_array() && root.len() == 3 {
-                        if root.at(0) is .Some(n0) && root.at(1) is .Some(n1) && root.at(2) is .Some(n2) {
-                            if n0.as_str() is .Some(svc) && n1.as_str() is .Some(acct) && n2.as_str() is .Some(key) {
-                                secrets_remember(mut store, svc, acct, key)
-                                std.text.zeroize(mut key)
-                            }
-                        }
-                    }
-                }
-            } else if (try std.text.from_utf8_slice(view)) is .Ok(sec) {
-                secrets_learn(mut store, sec)
-                std.text.zeroize(mut sec)
-            }
-        }
-        sr.acc = move acc
+    let .Ok(sec) = try std.text.from_utf8_slice(view) else { return false }
+    let accepted = secrets_learn(mut store, sec)
+    std.text.zeroize(mut sec)
+    accepted
+}
+
+priv fn seed_feed_packet(mut sr: SeedReader, hdr: u8, payload: [u8], mut store: SecretStore) {
+    if sr.failed { return }
+    let owned = (hdr & 2) != 0
+    // One extra receive byte makes truncated datagrams distinguishable from
+    // maximal fragments. A partial or rejected generation cannot be repaired
+    // by a later successful seed or READY; only a new relay starts clean.
+    if hdr > 3 || payload.len() == 0 || payload.len() > SEED_FRAGMENT
+        || (!sr.acc.is_empty() && sr.owned != owned)
+        || sr.acc.len() + payload.len() > MAX_SEED_BYTES {
+        sr.failed = true
+    } else {
+        sr.owned = owned
+        sr.acc.push_bytes(payload)
+        if (hdr & 1) == 0 { return }
+        sr.failed = !seed_accept(sr.acc.view_of(), owned, mut store)
     }
     sr.acc.zeroize()
     sr.acc.clear()
-    sr.overflow = false
+}
+
+priv fn seed_complete(sr: SeedReader) -> bool {
+    !sr.failed && sr.acc.is_empty()
+}
+
+priv fn seed_ready(mut sr: SeedReader, require_ack: bool) -> bool {
+    if !seed_complete(sr) || (require_ack && !sr.acked) { sr.failed = true }
+    sr.acked = false
+    !sr.failed
 }

@@ -120,7 +120,7 @@ jobs:
               out.write(f'tag={tag}\nversion={version}\nproceed={str(proceed).lower()}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               if proceed:
-                  out.write(f'## {tag}\n\nNot published yet (`{sha[:12]}`, ancestor of `main`); unsigned builds run now and the release job signs after approval.\n')
+                  out.write(f'## {tag}\n\nNot published yet (`{sha[:12]}`, ancestor of `main`); unsigned builds run now and signing and drafting use the protected release environment.\n')
               else:
                   out.write(f'## {tag}\n\nAlready published: {release["html_url"]}\n\nNothing to build or draft; a published release is never changed.\n')
           if not proceed:
@@ -150,6 +150,7 @@ jobs:
       unsigned_sha256: ${{ steps.pack.outputs.sha256 }}
     env:
       ISOCAST_APP_TARGET: isocast-rune
+      ISOCAST_BLOOD_BUNDLE: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -216,7 +217,14 @@ jobs:
       # No Rust cache here or in windows-package: GitHub doesn't share caches
       # between tags, so it never hit, and shipped binaries stay cold builds.
       - name: Build unsigned native app and archive dSYMs
-        run: scripts/release.sh --build-only --output "$RELEASE_OUTPUT"
+        env:
+          BLOOD_MIN_FREE_GB: '3'
+          BLOOD_TOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
+          export BLOOD_BIN
+          scripts/release.sh --build-only --output "$RELEASE_OUTPUT"
       # Crash-symbolication bundles for the stripped macOS binaries; never a
       # release file (attach-packages downloads only Linux and Windows packages
       # by name). Uploaded before signing and runtime verification so a crash
@@ -243,7 +251,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  release:
+  macos-sign:
     needs: [preflight, macos-build]
     if: needs.preflight.outputs.proceed == 'true'
     runs-on: macos-26
@@ -253,25 +261,33 @@ jobs:
     environment: release
     permissions:
       id-token: write
-      contents: write
+      contents: read
+    outputs:
+      signed_sha256: ${{ steps.signed.outputs.sha256 }}
+      signed_name: ${{ steps.signed.outputs.artifact_name }}
+      team_id: ${{ steps.signing.outputs.team_id }}
     env:
       ISOCAST_APP_TARGET: isocast-rune
+      ISOCAST_BLOOD_BUNDLE: '1'
       TAG: ${{ needs.preflight.outputs.tag }}
       VERSION: ${{ needs.preflight.outputs.version }}
       COMMIT: ${{ needs.preflight.outputs.commit }}
     steps:
       - *macos-scratch-and-xcode
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &release-checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - &release-python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       # Verify the pinned commit, tag target, main ancestry, and release/draft
       # state before installing tools or fetching any secret (the tag or main
       # could have moved while waiting for environment approval).
-      - name: Check release source, tag, main ancestry and release state
+      - &release-source-check
+        name: Check release source, tag, main ancestry and release state
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -333,18 +349,11 @@ jobs:
           env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
           python3 -m pip install --disable-pip-version-check --no-deps
           --only-binary=:all: --require-hashes -r scripts/dmg/requirements.txt
-      - name: Fetch pinned Sparkle tools
+      - &release-sparkle-tools
+        name: Fetch pinned Sparkle tools
         run: >-
           env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
           scripts/sparkle/sparkle.sh path >/dev/null
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: release-brew-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/release.yml') }}
-      - name: Runtime verification tools
-        run: >-
-          brew list ffmpeg >/dev/null 2>&1 ||
-          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN brew install ffmpeg
       - name: Download unsigned macOS app bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -495,7 +504,7 @@ jobs:
                '--identity', identities[0], '--keychain', keychain],
               check=True, env=clean_env, timeout=60)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write(f'keychain={keychain}\nidentity={identities[0]}\n')
+              out.write(f'keychain={keychain}\nidentity={identities[0]}\nteam_id={team}\n')
               out.write(f'engine_profile={engine_profile}\ncamera_profile={camera_profile}\n')
           PY
       - name: Check the Sparkle update signing key
@@ -593,8 +602,7 @@ jobs:
               p8_path.unlink(missing_ok=True)
           sys.exit(rc)
           PY
-      # Delete the temporary keychain, profiles and API key before launching the
-      # bundled app for runtime verification (and on any earlier failure).
+      # Clean up even if notarization fails. Only the stapled release travels.
       - name: Remove temporary signing material
         if: always()
         run: |
@@ -618,14 +626,99 @@ jobs:
           if errors: raise SystemExit('; '.join(errors))
           print('Temporary keychain, API key and certificate removed')
           PY
+      - name: Pack the signed and stapled release
+        id: signed
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/isocast-macos-arm64-signed.tar"
+          # Preserve bundle modes, symlinks and stapling metadata. Include the
+          # notary receipts and submitted bytes required by verify_final.
+          tar -C "$RELEASE_OUTPUT" -cf "$archive" release.json notarized
+          sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          printf 'sha256=%s\nartifact_name=isocast-macos-arm64-signed-%s\n' "$sha" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Upload signed release for independent verification and drafting
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.signed.outputs.artifact_name }}
+          path: ${{ runner.temp }}/isocast-macos-arm64-signed.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # This is the only job allowed to launch the mounted executables. Its
+  # workspace, files and step outputs are never consumed by the publisher.
+  macos-runtime:
+    needs: [preflight, macos-sign]
+    if: needs.preflight.outputs.proceed == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - *macos-scratch-and-xcode
+      - *release-checkout
+      - *release-python
+      - name: Runtime verification tools
+        run: brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+      - &download-signed
+        name: Download the signing job's archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.macos-sign.outputs.signed_name }}
+          path: ${{ runner.temp }}/signed-artifact
+      - &verify-signed
+        name: Check signed archive digest, commit and version
+        env:
+          EXPECTED_SHA: ${{ needs.macos-sign.outputs.signed_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          archive="$RUNNER_TEMP/signed-artifact/isocast-macos-arm64-signed.tar"
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$EXPECTED_SHA"
+          mkdir "$RELEASE_OUTPUT"
+          tar -C "$RELEASE_OUTPUT" -xf "$archive"
+          rm "$archive"
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          meta = json.loads((Path(os.environ['RELEASE_OUTPUT']) / 'release.json').read_text())
+          if meta['source_commit'] != os.environ['COMMIT'] or meta['version'] != os.environ['VERSION']:
+              sys.exit('signed release does not match the approved source')
+          PY
       - name: Verify mounted runtime
         timeout-minutes: 20
         env:
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-        run: >-
-          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
-          scripts/release.sh --verify-runtime --hosted --output "$RELEASE_OUTPUT"
-      # Fresh 15-minute session: notarization can outlive the signing session.
+          # The public team identifier was validated in the signing job.
+          APPLE_TEAM_ID: ${{ needs.macos-sign.outputs.team_id }}
+        run: scripts/release.sh --verify-runtime --hosted --output "$RELEASE_OUTPUT"
+
+  # A separate protected job checks out the approved commit again. Keep the
+  # release job id: attachment and readiness depend on the unpublished draft.
+  release:
+    needs: [preflight, macos-sign, macos-runtime]
+    if: needs.preflight.outputs.proceed == 'true' && needs.macos-runtime.result == 'success'
+    runs-on: macos-26
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      id-token: write
+      contents: write
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+    steps:
+      - *macos-scratch-and-xcode
+      - *release-checkout
+      - *release-python
+      - *release-source-check
+      - *download-signed
+      - *verify-signed
+      - *release-sparkle-tools
       - name: Configure AWS credentials for appcast signing
         id: aws-sparkle
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0

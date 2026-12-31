@@ -34,10 +34,13 @@ mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/isocast" \
   "$root/usr/share/applications" "$root/usr/share/icons"
 
 # All helpers must come from the same distribution build as isocastd.
+scripts/package-linux.sh --stage-blood "$work/blood" "$root/usr/share/isocast/fonts"
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
+if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp"; fi
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
+  if [ -f "$work/blood/$exe" ]; then src=$work/blood/$exe; fi
   test -x "$src" || { echo "package-deb: no $src" >&2; exit 1; }
   # Before stripping: OpenH264's entry points defined in a binary mean it
   # was compiled in. (The tarball's binaries arrive stripped, checked the
@@ -137,6 +140,10 @@ case $shlibs in
 *) echo "package-deb: isocast-browser is packaged but Depends lacks libwebkitgtk-6.0-4: $shlibs" >&2; exit 1 ;;
 esac
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
+# Loaded on demand: visual-only setups can run without AAC, and Opus is
+# used for streaming. Neither library is visible to dpkg-shlibdeps.
+audio=
+if [ "${ISOCAST_ENGINE_TARGET:-isocastd}" = isocastd-blood ]; then audio=", libvo-aacenc0, libopus0"; fi
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: isocast
 Version: $debversion
@@ -144,7 +151,7 @@ Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $size
 Depends: $shlibs, $runtime
-Recommends: $pw (>= 1.0.5), pipewire, wireplumber, xdg-desktop-portal, xdg-utils, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav
+Recommends: $pw (>= 1.0.5), pipewire, wireplumber, xdg-desktop-portal, xdg-utils, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav$audio
 Section: video
 Priority: optional
 Homepage: https://isocast.com

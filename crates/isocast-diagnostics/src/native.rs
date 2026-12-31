@@ -19,13 +19,20 @@ mod unix {
     // Darwin's default maxdgram/SO_SNDBUF is only 2048 bytes, independent of
     // the receive budget. Leave room for the fragment header on both OSes.
     const SEED_FRAGMENT: usize = 1024;
+    const MAX_SEED_BYTES: usize = 65536;
+    const MAX_OWNERS: usize = 1024;
+    const SEED_BARRIER: u8 = 4;
+    const SEED_REJECT: u8 = 5;
     const MAX_PENDING_BYTES: usize = 4 << 20;
     struct Seeds {
         socket: Option<UnixDatagram>,
         pending: VecDeque<Vec<u8>>,
         pending_bytes: usize,
         in_fragment: bool,
-        needs_reseed: bool,
+        needs_reseed: Option<(u64, usize)>,
+        need_ack: bool,
+        awaiting_ack: Option<std::time::Instant>,
+        rejected: bool,
         withheld: bool,
         dropped: u64,
         pending_record: Vec<u8>,
@@ -67,6 +74,15 @@ mod unix {
         record.push(b'\n');
         record.extend_from_slice(marker);
         record
+    }
+    fn silence_stderr() {
+        // Avoid EPIPE in native producers while no reader exists. Never
+        // redirect unsanitized text to a persistent log.
+        if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+            unsafe {
+                libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO);
+            }
+        }
     }
     enum MarkerWrite {
         Written,
@@ -191,16 +207,54 @@ mod unix {
             removed
         }
         fn want_withheld(&self) -> bool {
-            !self.pending.is_empty() || self.needs_reseed
+            self.rejected
+                || self.needs_reseed.is_some()
+                || !self.pending.is_empty()
+                || self.need_ack
+                || self.awaiting_ack.is_some()
         }
         fn needs_retry(&self) -> bool {
-            self.socket.is_some() && (self.want_withheld() || self.withheld)
+            self.socket.is_some()
+                && if self.rejected {
+                    !self.withheld
+                } else {
+                    self.want_withheld() || self.withheld
+                }
+        }
+        fn reject(&mut self) {
+            self.dropped += 1;
+            self.rejected = true;
+            // A full stderr pipe may delay PENDING. Also poison the private
+            // seed channel so later text cannot race a permanent rejection.
+            if !self.withheld
+                && let Some(socket) = &self.socket
+            {
+                let _ = socket.send(&[SEED_REJECT]);
+            }
+            self.needs_reseed = None;
+            self.need_ack = false;
+            self.awaiting_ack = None;
+            self.clear_pending();
+            self.sync_stats();
         }
         fn disconnected(&mut self) {
+            // Unlike process exit, a live disconnect leaves a writer on the
+            // stderr pipe. Close the gate in stream order before dropping tx.
+            if let Some(socket) = &self.socket
+                && !self.withheld
+                && !matches!(write_marker(&self.pending_record), MarkerWrite::Written)
+                && !matches!(socket.send(&[SEED_REJECT]), Ok(1))
+            {
+                // Neither channel can signal the relay. End this pipe so the
+                // supervisor can restart it with the gate closed.
+                silence_stderr();
+            }
             self.socket = None;
             self.dropped += self.pending.len() as u64;
             self.clear_pending();
-            self.needs_reseed = false;
+            self.needs_reseed = None;
+            self.awaiting_ack = None;
+            self.need_ack = false;
             self.withheld = true;
             self.sync_stats();
         }
@@ -235,21 +289,70 @@ mod unix {
             }
             true
         }
-        fn flush(&mut self) {
-            if self.socket.is_none() || !self.send_pending() {
-                return;
-            }
-            if self.pending.is_empty() && self.needs_reseed {
-                self.needs_reseed = false;
-                for (secret, owner) in crate::redact::known_secrets() {
-                    let owner = owner.as_ref().map(|(s, a)| (s.as_str(), a.as_str()));
-                    if !self.enqueue_raw(&secret, owner, false) {
-                        break;
+        // Only one barrier may be outstanding on a relay's private datagram
+        // socket. New seeds wait behind it and require a fresh acknowledgement.
+        fn deliver(&mut self) {
+            let Some(socket) = &self.socket else { return };
+            if let Some(since) = self.awaiting_ack {
+                let mut reply = [0; 2];
+                match socket.recv(&mut reply) {
+                    Ok(1) if reply[0] == SEED_BARRIER => self.awaiting_ack = None,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) && since.elapsed() < std::time::Duration::from_secs(120) =>
+                    {
+                        return;
                     }
+                    _ => return self.reject(),
                 }
-                if !self.send_pending() {
+            }
+            if self.pending.is_empty()
+                && let Some(mut cursor) = self.needs_reseed
+            {
+                if crate::redact::owner_count() > MAX_OWNERS {
+                    return self.reject();
+                }
+                let complete = crate::redact::visit_seeds(&mut cursor, |secret, owner| {
+                    self.enqueue_raw(secret, owner, false)
+                });
+                if self.rejected {
                     return;
                 }
+                self.needs_reseed = (!complete).then_some(cursor);
+                self.need_ack = true;
+            }
+            if !self.send_pending() {
+                return;
+            }
+            if !self.pending.is_empty() || self.needs_reseed.is_some() {
+                self.need_ack = true;
+                return;
+            }
+            if self.need_ack
+                && let Some(socket) = &self.socket
+            {
+                match socket.send(&[SEED_BARRIER]) {
+                    Ok(1) => {
+                        self.need_ack = false;
+                        self.awaiting_ack = Some(std::time::Instant::now());
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) || e.raw_os_error() == Some(libc::ENOBUFS) => {}
+                    _ => self.reject(),
+                }
+            }
+        }
+        fn flush(&mut self) {
+            if !self.rejected {
+                self.deliver();
+            }
+            if self.socket.is_none() {
+                return;
             }
             self.sync_stats();
             let withheld = self.want_withheld();
@@ -270,7 +373,19 @@ mod unix {
             }
         }
         fn enqueue(&mut self, secret: &str, owner: Option<(&str, &str)>) {
-            let _ = self.enqueue_raw(secret, owner, true);
+            if self.rejected {
+                return;
+            }
+            if owner.is_some() && crate::redact::owner_count() > MAX_OWNERS {
+                return self.reject();
+            }
+            if self.needs_reseed.is_some() {
+                // The registry already contains this update. visit_seeds will
+                // restart on its new revision instead of interleaving deltas.
+                return;
+            }
+            self.need_ack |= self.withheld;
+            self.enqueue_raw(secret, owner, true);
         }
         fn enqueue_raw(
             &mut self,
@@ -283,6 +398,12 @@ mod unix {
                 self.sync_stats();
                 return false;
             }
+            if secret.len() > MAX_SEED_BYTES
+                || owner.is_some_and(|(s, a)| s.len() > MAX_SEED_BYTES || a.len() > MAX_SEED_BYTES)
+            {
+                self.reject();
+                return false;
+            }
             let mut payload = owner
                 .map(|(service, account)| serde_json::to_vec(&(service, account, secret)).unwrap());
             let raw = payload.as_deref().unwrap_or(secret.as_bytes());
@@ -291,12 +412,11 @@ mod unix {
             }
             let count = raw.len().div_ceil(SEED_FRAGMENT);
             let total = raw.len().saturating_add(count);
-            if total > MAX_PENDING_BYTES {
+            if raw.len() > MAX_SEED_BYTES || (owner.is_none() && raw.len() > 4096) {
                 if let Some(buf) = payload.as_mut() {
                     wipe_vec(buf);
                 }
-                self.dropped += 1;
-                self.sync_stats();
+                self.reject();
                 return false;
             }
             if self.pending_bytes.saturating_add(total) > MAX_PENDING_BYTES {
@@ -306,9 +426,7 @@ mod unix {
                 if allow_reseed {
                     let evicted = self.drop_queued_after_inflight();
                     self.dropped += evicted as u64 + 1;
-                    self.needs_reseed = true;
-                } else {
-                    self.dropped += 1;
+                    self.needs_reseed = Some((0, 0));
                 }
                 self.sync_stats();
                 return false;
@@ -344,7 +462,10 @@ mod unix {
                 pending: VecDeque::new(),
                 pending_bytes: 0,
                 in_fragment: false,
-                needs_reseed: false,
+                needs_reseed: None,
+                need_ack: false,
+                awaiting_ack: None,
+                rejected: false,
                 withheld: true,
                 dropped: 0,
                 pending_record: framed_marker(PENDING),
@@ -387,11 +508,7 @@ mod unix {
                 {
                     let mut seeds = queue.0.lock().unwrap_or_else(|p| p.into_inner());
                     seeds.disconnected();
-                    // Avoid EPIPE in native producers while no reader exists;
-                    // never redirect unsanitized text to a persistent log.
-                    if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
-                        unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO); }
-                    }
+                    silence_stderr();
                 }
                 if SHUTTING_DOWN.load(Ordering::Acquire) {
                     return;
@@ -622,7 +739,7 @@ mod unix {
             String::new()
         };
         let (pending_marker, ready_marker) = marker_pair(&marker);
-        let context = json!({"folder":folder,"launch":launch,"process":process,"pid":std::process::id(),"generation":generation,"boot_pending":true,"marker":marker});
+        let context = json!({"folder":folder,"launch":launch,"process":process,"pid":std::process::id(),"generation":generation,"boot_pending":true,"seed_ack":true,"marker":marker});
         let current = std::env::current_exe()?;
         let relay = relay_executable(
             &current,
@@ -744,17 +861,14 @@ mod unix {
         drop(pipe_w);
         PID.store(child.id(), Ordering::Relaxed);
         seeds.clear_pending();
-        seeds.needs_reseed = false;
+        seeds.needs_reseed = Some((0, 0));
+        seeds.awaiting_ack = None;
+        seeds.need_ack = true;
+        seeds.rejected = false;
         seeds.socket = Some(tx);
         seeds.withheld = true;
         seeds.pending_record = framed_marker(&pending_marker);
         seeds.ready_record = framed_marker(&ready_marker);
-        for (secret, owner) in crate::redact::known_secrets() {
-            seeds.enqueue(
-                &secret,
-                owner.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
-            );
-        }
         seeds.flush();
         if seeds.needs_retry() {
             queue.1.notify_one();
@@ -793,37 +907,43 @@ mod unix {
         let mut bytes = 0;
         let mut file = crate::private_file(&folder.join(format!("{prefix}-{segment:04}.jsonl")))?;
         let mut buffer = [0; 4096];
-        let mut credential = Vec::new();
+        let require_ack = context["seed_ack"] == true;
+        let mut credential = SeedInput::default();
         let mut pending = Vec::new();
         let mut overlong = false;
         let (pending_marker, ready_marker) =
             marker_pair(context["marker"].as_str().unwrap_or_default());
         let mut closed = context["boot_pending"].as_bool().unwrap_or(false);
         let mut redactor = crate::redact::Redactor::default();
-        let mut rx_open = true;
+        let mut rx_state = SeedState::Open;
         let mut write = |line: &[u8],
-                         credential: &mut Vec<u8>,
-                         rx_open: &mut bool|
+                         credential: &mut SeedInput,
+                         rx_state: &mut SeedState|
          -> std::io::Result<()> {
-            if *rx_open && !drain_seeds(&rx, credential) {
-                *rx_open = false;
+            if *rx_state == SeedState::Open {
+                *rx_state = drain_seeds(&rx, credential, 0);
             }
             if line == pending_marker.as_slice() {
                 closed = true;
                 return Ok(());
             }
             if line == ready_marker.as_slice() {
-                closed = false;
+                if !credential.bytes.is_empty() || (require_ack && !credential.acked) {
+                    *rx_state = SeedState::Failed;
+                }
+                credential.acked = false;
+                closed = *rx_state == SeedState::Failed;
                 return Ok(());
             }
             if line == b"\n" {
                 return Ok(());
             }
-            let message = if closed {
-                "[native text withheld: credential seed delivery pending]".into()
-            } else {
-                redactor.text(String::from_utf8_lossy(line).trim())
-            };
+            let message =
+                if closed || *rx_state == SeedState::Failed || !credential.bytes.is_empty() {
+                    "[native text withheld: credential seed delivery pending]".into()
+                } else {
+                    redactor.text(String::from_utf8_lossy(line).trim())
+                };
             let record = json!({"time":chrono::Utc::now().to_rfc3339(),"process":context["process"],"pid":context["pid"],"launch":launch,"thread":"native relay","component":"native","level":"info","message":message,"fields":{"relay_pid":std::process::id()}});
             let line = record.to_string() + "\n";
             if bytes + line.len() > 4 << 20 {
@@ -841,7 +961,11 @@ mod unix {
         loop {
             let mut fds = [
                 libc::pollfd {
-                    fd: if rx_open { rx.as_raw_fd() } else { -1 },
+                    fd: if rx_state == SeedState::Open {
+                        rx.as_raw_fd()
+                    } else {
+                        -1
+                    },
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -860,11 +984,8 @@ mod unix {
             }
             // A seed-only wakeup must drain immediately, without waiting for a
             // native line. Use the same receiver before processing each line.
-            if rx_open
-                && (!drain_seeds(&rx, &mut credential)
-                    || fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
-            {
-                rx_open = false;
+            if rx_state == SeedState::Open {
+                rx_state = drain_seeds(&rx, &mut credential, fds[0].revents);
             }
             if fds[1].revents == 0 {
                 continue;
@@ -887,11 +1008,11 @@ mod unix {
                         write(
                             b"[native line omitted: exceeds 16 KiB]",
                             &mut credential,
-                            &mut rx_open,
+                            &mut rx_state,
                         )?;
                     } else {
                         pending.push(*byte);
-                        write(&pending, &mut credential, &mut rx_open)?;
+                        write(&pending, &mut credential, &mut rx_state)?;
                     }
                     pending.clear();
                     overlong = false;
@@ -906,55 +1027,112 @@ mod unix {
             }
         }
         if !pending.is_empty() {
-            write(&pending, &mut credential, &mut rx_open)?;
+            write(&pending, &mut credential, &mut rx_state)?;
         }
         if overlong {
             write(
                 b"[native line omitted: exceeds 16 KiB]",
                 &mut credential,
-                &mut rx_open,
+                &mut rx_state,
             )?;
         }
-        wipe_vec(&mut credential);
+        wipe_vec(&mut credential.bytes);
         file.sync_all()
     }
 
-    fn drain_seeds(rx: &UnixDatagram, credential: &mut Vec<u8>) -> bool {
-        let mut packet = [0u8; SEED_FRAGMENT + 1];
-        let mut open = true;
-        loop {
-            match rx.recv(&mut packet) {
-                Ok(0) => {
-                    open = false;
-                    break;
-                }
-                Ok(n) => {
-                    credential.extend_from_slice(&packet[1..n]);
-                    if packet[0] & 1 != 0 {
-                        if let Ok(secret) = std::str::from_utf8(credential) {
-                            if packet[0] & 2 != 0 {
-                                if let Ok((service, account, key)) =
-                                    serde_json::from_str::<(String, String, String)>(secret)
-                                {
-                                    crate::redact::remember_secret(&service, &account, &key);
-                                }
-                            } else {
-                                crate::redact::learn_secret(secret);
-                            }
-                        }
-                        wipe_vec(credential);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    open = false;
-                    break;
-                }
+    #[derive(Default)]
+    struct SeedInput {
+        bytes: Vec<u8>,
+        owned: bool,
+        acked: bool,
+    }
+
+    impl SeedInput {
+        fn accept(&mut self, packet: &[u8]) -> bool {
+            if !(2..=SEED_FRAGMENT + 1).contains(&packet.len())
+                || packet[0] > 3
+                || self.bytes.len() + packet.len() - 1 > MAX_SEED_BYTES
+            {
+                return false;
             }
+            let owned = packet[0] & 2 != 0;
+            if !self.bytes.is_empty() && self.owned != owned {
+                return false;
+            }
+            self.owned = owned;
+            self.bytes.extend_from_slice(&packet[1..]);
+            if packet[0] & 1 == 0 {
+                return true;
+            }
+            let Ok(secret) = std::str::from_utf8(&self.bytes) else {
+                return false;
+            };
+            if owned {
+                let Ok((service, account, key)) =
+                    serde_json::from_str::<(String, String, String)>(secret)
+                else {
+                    return false;
+                };
+                if key.is_empty() || key == "[redacted]" {
+                    return false;
+                }
+                crate::redact::remember_secret(&service, &account, &key);
+                if crate::redact::owner_count() > MAX_OWNERS {
+                    return false;
+                }
+            } else if secret.len() <= 4096 && secret != "[redacted]" {
+                crate::redact::learn_secret(secret);
+            } else {
+                return false;
+            }
+            wipe_vec(&mut self.bytes);
+            true
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SeedState {
+        Open,
+        HungUp,
+        Failed,
+    }
+
+    fn drain_seeds(rx: &UnixDatagram, input: &mut SeedInput, events: libc::c_short) -> SeedState {
+        let mut packet = [0u8; SEED_FRAGMENT + 2];
+        let mut state = loop {
+            match rx.recv(&mut packet) {
+                Ok(1) if packet[0] == SEED_BARRIER && input.bytes.is_empty() => {
+                    if !matches!(rx.send(&[SEED_BARRIER]), Ok(1)) {
+                        break SeedState::Failed;
+                    }
+                    input.acked = true;
+                }
+                Ok(n) if !input.accept(&packet[..n]) => break SeedState::Failed,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break SeedState::Open,
+                // Darwin reports peer exit as ECONNRESET. READY and the last
+                // native records can still be queued on the separate pipe.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    break SeedState::HungUp;
+                }
+                Err(_) => break SeedState::Failed,
+            }
+        };
+        if state == SeedState::Open && events & libc::POLLHUP != 0 {
+            state = SeedState::HungUp;
+        }
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0
+            || (state == SeedState::HungUp && !input.bytes.is_empty())
+        {
+            state = SeedState::Failed;
+        }
+        if state == SeedState::Failed {
+            wipe_vec(&mut input.bytes);
+            let _ = rx.send(&[SEED_REJECT]);
         }
         wipe_slice(&mut packet);
-        open
+        state
     }
 }
 #[cfg(target_os = "macos")]

@@ -348,16 +348,33 @@ def release_profiles(engine_profile, camera_profile, identity, keychain):
     check_release_profile(camera_profile, EXTENSION, certificate)
 
 
-def release_entitlements(base, output, expected, team_ids=True):
-    """Signed entitlements: base (+ Xcode's id/team keys that the profile grants)."""
+CAMERA_TEMPLATE = Path(__file__).resolve().parents[1] / "camera-extension/Camera.entitlements"
+
+
+def release_policy(base, expected, team_ids):
+    """The extension's entire policy comes from the signing checkout."""
+    if expected == EXTENSION:
+        base = CAMERA_TEMPLATE
     data = plistlib.loads(base.read_bytes().replace(b"TEAMID", TEAM.encode()))
     if expected == HOST:
-        data["com.apple.developer.system-extension.install"] = True
         data["com.apple.security.application-groups"] = [GROUP]
+        if team_ids:
+            data["com.apple.developer.system-extension.install"] = True
     if team_ids:
         data["com.apple.application-identifier"] = f"{TEAM}.{expected}"
         data["com.apple.developer.team-identifier"] = TEAM
-    output.write_bytes(plistlib.dumps(data))
+    return data
+
+
+def release_entitlements(base, output, expected, team_ids=True):
+    output.write_bytes(plistlib.dumps(release_policy(base, expected, team_ids)))
+
+
+def verify_camera_entitlements(signed, ad_hoc):
+    expected = release_policy(CAMERA_TEMPLATE, EXTENSION, not ad_hoc)
+    # Canonical plist comparison also distinguishes true from the integer 1.
+    require(plistlib.dumps(signed) == plistlib.dumps(expected),
+            f"{EXTENSION}: signed entitlements differ from the checkout camera policy")
 
 
 def leaf_digest(bundle):
@@ -394,7 +411,7 @@ def verify_release(engine, ad_hoc):
         signed = plistlib.loads(command("/usr/bin/codesign", "-d", "--entitlements", ":-", str(bundle)).stdout or plistlib.dumps({}))
         require(signed.get("com.apple.security.application-groups") == [GROUP], f"{expected}: signed app group must be [{GROUP}]")
         if expected == EXTENSION:
-            require(signed.get("com.apple.security.app-sandbox") is True, f"{expected}: missing com.apple.security.app-sandbox")
+            verify_camera_entitlements(signed, ad_hoc)
         profile_path = bundle / "Contents/embedded.provisionprofile"
         details = command("/usr/bin/codesign", "-dv", "--verbose=4", str(bundle)).stderr.decode()
         if ad_hoc:
@@ -511,14 +528,7 @@ def main():
     elif args.action == "release-profiles":
         release_profiles(args.engine_profile, args.camera_profile, args.identity, args.keychain)
     elif args.action == "release-entitlements":
-        if args.ad_hoc:
-            # Restricted entitlements without a profile make macOS kill the
-            # process; an ad-hoc engine keeps only the ordinary ones.
-            data = plistlib.loads(args.base.read_bytes().replace(b"TEAMID", TEAM.encode()))
-            if args.bundle == HOST: data["com.apple.security.application-groups"] = [GROUP]
-            args.output.write_bytes(plistlib.dumps(data))
-        else:
-            release_entitlements(args.base, args.output, args.bundle)
+        release_entitlements(args.base, args.output, args.bundle, team_ids=not args.ad_hoc)
     elif args.action == "verify-release": verify_release(args.engine, args.ad_hoc)
     elif args.action == "wait": wait_for_daemon(args.socket)
     elif args.action == "shutdown": control(args.socket, "shutdown")

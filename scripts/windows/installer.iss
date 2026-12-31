@@ -47,6 +47,9 @@ SignedUninstaller=yes
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion notimestamp
+#ifdef BundledFonts
+Source: "{#PayloadDir}\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion notimestamp
+#endif
 
 [Icons]
 Name: "{userprograms}\Isocast"; Filename: "{app}\isocast-ui.exe"; WorkingDir: "{app}"
