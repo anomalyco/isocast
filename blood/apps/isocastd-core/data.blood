@@ -133,7 +133,7 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
 
 priv struct SnapJob {
     client: u64, req_id_json: str, notification: bool,
-    cover_epoch: u64, covered: bool, epoch: u64, version: u64, wait_until: u64,
+    cover_epoch: u64, covered: bool, epoch: u64, version: u64, wait_until: u64, cover_sig: str = "",
     scene: str, source: str, ready_browsers: Vec<str>, width: u32, height: u32, vertical: bool, jpeg: bool,
     cache: str, shader: str, setup_json: str, doc: typeset.Document,
 }
@@ -218,13 +218,33 @@ priv fn live_browsers(setup: isocast.proto.Setup, ready: Vec<str>, covered: bool
 // The snapshot worker has no decoder of its own. Retain only the current
 // Cover graph's media; compose() still checks every dependency and epoch.
 // Each worker owns a separate bank, so neither holds the lock while drawing.
-priv struct CoverFrames { version: u64 = 0, epoch: u64 = 0, clips: Vec<Clip> = [] }
+priv struct CoverFrames { version: u64 = 0, epoch: u64 = 0, sig: str = "", clips: Vec<Clip> = [] }
+
+priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
+    let ids = isocast.proto.cover_media(setup) ?? return ""
+    if ids.is_empty() { return "" }
+    let rows: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "media" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !ids.contains(id) { continue }
+        rows.push(isocast.proto.array([isocast.proto.string(id), isocast.proto.get(row, "files"),
+            isocast.proto.value(isocast.proto.get(row, "speed").as_f64() ?? 1.0),
+            isocast.proto.value(isocast.proto.flag(row, "loop", false)),
+            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", false))]))
+    }
+    isocast.proto.array(rows).encode()
+}
+
+priv fn cover_frames_match(cur_version: u64, cur_epoch: u64, cur_sig: str, version: u64, epoch: u64, sig: str) -> bool {
+    cur_epoch == epoch && (cur_version == version || (!sig.is_empty() && cur_sig == sig))
+}
 
 priv fn snapshot_clips(bus: SnapBus, job: SnapJob) -> Vec<Clip> needs { Surfaces } {
     if !job.covered || !job.source.is_empty() { return [] }
     bus.cover_frames.with_mutex { mut current =>
         let clips: Vec<Clip> = []
-        if current.version == job.version && current.epoch == job.epoch &&
+        if cover_frames_match(current.version, current.epoch, current.sig, job.version, job.epoch, job.cover_sig) &&
             (try freeze(mut clips, current.clips, 19607)).is_err() { thaw(mut clips) }
         clips
     }
@@ -365,12 +385,13 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let doc = if source.is_empty() { build_text_doc(s, scene) } else { typeset.Document { width: w, height: h, boxes: [] } }
     if s.snap_queue.len() + s.snap_inflight >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
+    let cover_sig = if s.ctl.cover.on && source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" }
     let wait_until = if s.ctl.cover.on && s.demand.running && source.is_empty() &&
-        !(isocast.proto.cover_media(s.ctl.setup) ?? []).is_empty() { micros()+750000 } else { 0u64 }
+        !cover_sig.is_empty() { micros()+750000 } else { 0u64 }
     let job = SnapJob {
         client: req.client_id, req_id_json: req.id.encode(), notification: req.notification,
         cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, epoch: s.demand.epoch, version: s.demand.version,
-        wait_until, scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
+        wait_until, cover_sig, scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
         cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(),
         setup_json: s.ctl.setup.raw.encode(), doc,
     }
@@ -413,7 +434,7 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host } {
         if job.wait_until != 0 && s.demand.running && job.version == s.demand.version &&
             job.epoch == s.demand.epoch && micros() < job.wait_until {
             let ready = bus.cover_frames.with_mutex { mut current =>
-                current.version == job.version && current.epoch == job.epoch
+                cover_frames_match(current.version, current.epoch, current.sig, job.version, job.epoch, job.cover_sig)
             }
             if !ready { break }
         }
@@ -437,4 +458,21 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host } {
             queue(mut s, reply.client, isocast.proto.failure(id, isocast.proto.invalid(scrub(s, reply.payload))))
         }
     }
+}
+
+test "cover_frames_match preserves identical cover media across collection switches and fails closed on change" {
+    let base = isocast.proto.parse_json(r##"{"version":1,"name":"First","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"blue","kind":"color","color":"#2040a0"},{"id":"music","kind":"media","files":["/tmp/music.mov"],"loop":true,"speed":0.5}],"scenes":[{"id":"brb","items":[{"source":"blue"},{"source":"music"}]}],"cover":{"scene":"brb"}}"##)?
+    let renamed = isocast.proto.setup_patch(base, isocast.proto.parse_json(r#"{"name":"Second"}"#)?)
+    let changed = isocast.proto.setup_patch(base, isocast.proto.parse_json(r#"{"sources":[{"id":"music","files":["/tmp/other.mov"]}]}"#)?)
+    let uncovered = isocast.proto.merge_patch(base, isocast.proto.parse_json(r#"{"cover":null}"#)?)
+    let sig_base = cover_media_sig(isocast.proto.from_setup(base)?)
+    let sig_renamed = cover_media_sig(isocast.proto.from_setup(renamed)?)
+    let sig_changed = cover_media_sig(isocast.proto.from_setup(changed)?)
+    let sig_uncovered = cover_media_sig(isocast.proto.from_setup(uncovered)?)
+    assert !sig_base.is_empty() && sig_base == sig_renamed
+    assert sig_changed != sig_base && sig_uncovered.is_empty()
+    assert cover_frames_match(2, 5, sig_base, 3, 5, sig_renamed)
+    assert !cover_frames_match(2, 5, sig_base, 3, 6, sig_renamed)
+    assert !cover_frames_match(2, 5, sig_base, 3, 5, sig_changed)
+    assert !cover_frames_match(2, 5, sig_base, 3, 5, "")
 }

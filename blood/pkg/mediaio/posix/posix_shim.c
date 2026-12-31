@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sys/file.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -237,6 +238,16 @@ static int preallocate(int fd, uint64_t n, int exclusive) {
     return 0;
 }
 
+static int can_hard_link(int fd) {
+#ifdef __APPLE__
+    long n = fpathconf(fd, _PC_LINK_MAX);
+    return n != 0 && n != 1;
+#else
+    (void)fd;
+    return 1;
+#endif
+}
+
 int blood_mediaio_open(uint64_t owner, const uint8_t *p, size_t n, int mode, int nofollow,
                        int direct, uint32_t perm, uint64_t reserve_bytes, uint64_t *key) {
     char path[PATH_MAX];
@@ -264,6 +275,23 @@ int blood_mediaio_open(uint64_t owner, const uint8_t *p, size_t n, int mode, int
     struct stat st;
     if (fstat(s->fd, &st) < 0) return finish(s, error(errno), 1);
     if (!S_ISREG(st.st_mode)) return finish(s, SPECIAL, 1);
+    if (s->writable) {
+        int fl;
+        do fl = flock(s->fd, LOCK_EX | LOCK_NB); while (fl < 0 && errno == EINTR);
+        if (fl < 0) {
+            int e = errno;
+            if (!(mode <= 1 && (e == ENOLCK || e == ENOTSUP || e == EOPNOTSUPP))) {
+                return finish(s, error(e), 1);
+            }
+        }
+        if (mode == 2) {
+            if (fstat(s->fd, &st) < 0) return finish(s, error(errno), 1);
+            if (!S_ISREG(st.st_mode)) return finish(s, SPECIAL, 1);
+            if (st.st_nlink == 0 || (st.st_nlink > 1 && can_hard_link(s->fd))) {
+                return finish(s, FORBIDDEN, 1);
+            }
+        }
+    }
     int rc = direct ? cache(s, 1) : 0;
     if (!rc && mode == 1 && ftruncate(s->fd, 0) < 0) rc = error(errno);
     if (!rc && s->writable) rc = preallocate(s->fd, reserve_bytes, mode == 0);

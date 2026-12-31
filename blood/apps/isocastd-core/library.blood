@@ -106,7 +106,13 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     lib.set_locked(s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying)
     let dir = s.book.dir
     if method == "library" {
-        return isocast.proto.object([("collections", isocast.proto.value(lib.list(.Collection))), ("profiles", isocast.proto.value(lib.list(.Profile)))])
+        return isocast.proto.object([
+            ("collection", isocast.proto.string(current(lib, .Collection))),
+            ("profile", isocast.proto.string(current(lib, .Profile))),
+            ("collections", isocast.proto.value(lib.list(.Collection))),
+            ("profiles", isocast.proto.value(lib.list(.Profile))),
+            ("folder", isocast.proto.string(dir)),
+        ])
     }
     let kind = match isocast.proto.text(p, "kind", if isocast.proto.get(p, "profile").is_str() { "profile" } else { "collection" }) {
         "collection" => isocast.library.Kind.Collection, "profile" => isocast.library.Kind.Profile,
@@ -117,10 +123,26 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     if method == "library_get" {
         let entry = lib.get(kind, id) catch { err => fail library_error(err) }
         let doc = if kind == .Collection {
-            (initial("$dir/collections/$id.toml") ?? fail isocast.proto.invalid("collection unavailable")).raw
-        } else { std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$id.json") ?? "") ?? .Null }
-        entry.document = isocast.proto.saved_setup(doc)
-        return isocast.proto.value(entry)
+            let path = "$dir/collections/$id.toml"
+            let raw = if id == old { s.ctl.setup.raw.clone() }
+                else if std.sys.Fs.exists(path) ?? false {
+                    (initial(path) ?? fail isocast.proto.invalid("collection unavailable")).raw
+                } else { fail isocast.proto.invalid("collection unavailable") }
+            assigned(part(isocast.proto.saved_setup(raw), false), "name", isocast.proto.string(entry.name))
+        } else {
+            let raw = if id == old {
+                part(s.ctl.setup.raw, true)
+            } else {
+                let text = std.sys.Fs.read_text("$dir/profiles/$id.json") ?? ""
+                if !text.is_empty() { std.json.Value.parse(text) ?? std.json.Value.Null } else { std.json.Value.Null }
+            }
+            if !raw.is_object() { fail isocast.proto.invalid("profile unavailable") }
+            assigned(isocast.proto.saved_setup(raw), "name", isocast.proto.string(entry.name))
+        }
+        entry.document = doc.clone()
+        let field = if kind == .Collection { "collection" } else { "profile" }
+        let other = if kind == .Collection { "profile" } else { "collection" }
+        return isocast.proto.object([("entry", isocast.proto.value(entry)), (field, doc), (other, .Null)])
     }
     match method {
         "library_create" => {
@@ -186,6 +208,51 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         std.sys.Fs.remove(path) ?? ()
     }
     isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
+}
+
+test "library_get exports live unsaved current items and rejects missing inactive files" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"LiveDesk","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"custom","kind":"color","color":"#112233"}],"scenes":[{"id":"desk","items":[{"source":"custom"}]}],"recording":{"keep_free_gb":4,"program":{"encoder":{"codec":"h264"}}}}"##)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let col_id = s.book.lib.create(isocast.library.Create { kind: .Collection, name: "MissingCol" })?
+        let prof_id = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "MissingProf" })?
+        // Current collection has no file on disk; must return live setup, not default bars-and-tone.
+        let cur_col = library(mut s, mut out, person, "library_get", isocast.proto.parse_json(r#"{"kind":"collection","id":"default"}"#)?)?
+        let col_doc = isocast.proto.get(cur_col, "collection")
+        assert col_doc.is_object() && isocast.proto.get(cur_col, "profile").is_null()
+        assert col_doc.encode().contains("custom") && !col_doc.encode().contains("bars")
+        assert isocast.proto.get(isocast.proto.get(cur_col, "entry"), "document") == col_doc
+        // Non-current collection with missing file must fail closed.
+        let get_col = isocast.proto.object([("kind", isocast.proto.string("collection")), ("id", isocast.proto.string(col_id))])
+        assert (try library(mut s, mut out, person, "library_get", get_col.clone())) is .Err(e) && e.message.contains("collection unavailable")
+        // Current profile has no file on disk; must return live profile part.
+        let cur_prof = library(mut s, mut out, person, "library_get", isocast.proto.parse_json(r#"{"kind":"profile","id":"default"}"#)?)?
+        let prof_doc = isocast.proto.get(cur_prof, "profile")
+        assert prof_doc.is_object() && isocast.proto.get(cur_prof, "collection").is_null()
+        assert isocast.proto.number(isocast.proto.get(prof_doc, "recording"), "keep_free_gb", 0) == 4
+        // Non-current profile with missing file must fail closed.
+        let get_prof = isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(prof_id))])
+        assert (try library(mut s, mut out, person, "library_get", get_prof.clone())) is .Err(e) && e.message.contains("profile unavailable")
+        // Saved non-current collection and profile load from disk and scrub legacy SRT secrets.
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.write_text("/book/collections/$col_id.toml", collection_text(isocast.proto.parse_json(r##"{"version":1,"name":"Saved","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"saved_src","kind":"color","color":"#223344"},{"id":"legacy","kind":"srt","passphrase":"topsecret1234"}],"scenes":[{"id":"s1","items":[{"source":"saved_src"}]}]}"##)?))?
+        let saved_col = library(mut s, mut out, person, "library_get", get_col)?
+        assert isocast.proto.get(saved_col, "collection").encode().contains("saved_src")
+        assert !isocast.proto.get(saved_col, "collection").encode().contains("topsecret1234")
+        assert isocast.proto.text(isocast.proto.get(saved_col, "collection"), "name", "") == "MissingCol"
+        std.sys.write_text("/book/profiles/$prof_id.json", r#"{"name":"OldName","recording":{"keep_free_gb":9}}"#)?
+        let saved_prof = library(mut s, mut out, person, "library_get", get_prof)?
+        assert isocast.proto.number(isocast.proto.get(isocast.proto.get(saved_prof, "profile"), "recording"), "keep_free_gb", 0) == 9
+        assert isocast.proto.text(isocast.proto.get(saved_prof, "profile"), "name", "") == "MissingProf"
+    }
 }
 
 priv fn expand_home_path(s: Server, raw: str) -> str {
