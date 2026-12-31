@@ -1,0 +1,136 @@
+/// The sample show's moving parts: meters with real ballistics, and the numbers
+/// Stats draws. A live daemon supplies all of this itself; everything here is a
+/// function of the clock, so a run repeats exactly.
+namespace isocast_ui
+
+/// A repeatable random number in 0..1.
+priv fn dice(i: u64, seed: u64) -> f32 {
+    let x = (i.wrapping_add(1u64)).wrapping_mul(0x9e3779b97f4a7c15u64) ^ seed.wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = (x ^ (x >> 30)).wrapping_mul(0x94d049bb133111ebu64)
+    x = x ^ (x >> 31)
+    (x % 10007).to_f32() / 10006.0
+}
+
+/// Smooth noise in 0..1 at `hz` changes a second.
+priv fn drift(ms: u64, hz: f32, seed: u64) -> f32 {
+    let at = ms.to_f32() / 1000.0 * hz
+    let i = at.floor()
+    let f = at - i
+    let e = f * f * (3.0 - 2.0 * f)
+    let a = dice(i.to_u64(), seed)
+    a + (dice(i.to_u64() + 1, seed) - a) * e
+}
+
+/// What each sample channel is putting out right now, in dBFS before its fader.
+priv fn signal(i: u64, ms: u64) -> (f32, f32) {
+    match i {
+        // Speech: syllables inside phrases, with gaps for breath.
+        0 => {
+            let phrase = drift(ms, 0.9, 11)
+            let word = drift(ms, 7.5, 12)
+            let open = std.num.clamp((phrase - 0.24) * 4.0, 0.0, 1.0)
+            let db = -46.0 + open * (24.0 + 16.0 * word)
+            (db, db - 0.8 + drift(ms, 9.0, 13))
+        }
+        // Engines: steady with a slow swell.
+        1 => { let db = -18.0 + 9.0 * drift(ms, 1.6, 21) + 4.0 * drift(ms, 11.0, 22); (db, db - 3.0 + 5.0 * drift(ms, 2.1, 23)) }
+        // Music: a beat every 500 ms.
+        _ => {
+            let beat = (ms % 500).to_f32() / 500.0
+            let hit = (1.0 - beat) * (1.0 - beat)
+            let db = -17.0 + 9.0 * hit + 4.0 * drift(ms, 6.0, 31)
+            (db, db - 1.5 + 3.0 * drift(ms, 8.0, 32))
+        }
+    }
+}
+
+priv const FALL_DB_S: f32 = 26.0
+
+/// Advances the sample meters to `m.now_ms`: instant attack, 26 dB a second of
+/// fall, and a peak line that waits 1.2 s before it follows.
+pub fn sample_meters(mut m: Model, dt_ms: f32) {
+    let sum = [0.0f32, 0.0f32]
+    let last = m.channels.len()
+    for i in 0..last {
+        let (l, r) = if i + 1 == last {
+            (10.0 * std.f32.log10(sum[0] + 0.000001), 10.0 * std.f32.log10(sum[1] + 0.000001))
+        } else {
+            let (a, b) = signal(i, m.now_ms)
+            (a + m.channels[i].gain_db, b + m.channels[i].gain_db)
+        }
+        let c = m.channels[i].clone()
+        if i + 1 < last && !c.muted {
+            sum[0] += std.f32.pow(10.0, l / 10.0)
+            sum[1] += std.f32.pow(10.0, r / 10.0)
+        }
+        let fall = FALL_DB_S * dt_ms / 1000.0
+        let left = std.num.clamp(std.num.max(l, c.level_db - fall), -60.0, 0.0)
+        let right = std.num.clamp(std.num.max(r, c.right_db - fall), -60.0, 0.0)
+        let top = std.num.max(left, right)
+        m.channels[i].level_db = left
+        m.channels[i].right_db = right
+        if top >= c.peak_db { m.channels[i].peak_db = top; m.channels[i].peak_ms = m.now_ms }
+        else if m.now_ms.saturating_sub(c.peak_ms) > 1200 { m.channels[i].peak_db = std.num.max(top, c.peak_db - fall) }
+    }
+}
+
+pub const TRACE: u64 = 121
+pub const TRACE_MS: u64 = 50
+
+/// The frame-time and bitrate traces at `m.now_ms`, a sample every 50 ms.
+pub fn sample_stats(mut m: Model) {
+    let end = m.now_ms / TRACE_MS + 4000
+    m.frames = []
+    m.rates = []
+    for k in 0..TRACE {
+        let i = end + k - TRACE
+        let spike = if dice(i / 3, 41) > 0.93 { 1.6 * dice(i, 42) } else { 0.0 }
+        m.frames.push(3.7 + 0.9 * dice(i, 43) + spike)
+        m.rates.push(5940.0 + 120.0 * drift(i * TRACE_MS, 1.3, 44) + 26.0 * dice(i, 45))
+    }
+    // The readouts change four times a second, not every frame.
+    let q = end / 5 * 5
+    m.stats.frame_ms = .Some(3.9 + 0.8 * dice(q, 43))
+    m.stats.cpu = .Some(7.0 + 1.1 * drift(q * TRACE_MS, 0.7, 46))
+    m.stats.kbps = .Some(5940u32 + (120.0 * drift(q * TRACE_MS, 1.3, 44)).to_u32())
+}
+
+/// Moves the sample show on by `dt_ms`.
+pub fn sample_step(mut m: Model, dt_ms: f32) {
+    sample_meters(mut m, dt_ms)
+    sample_stats(mut m)
+}
+
+/// Runs the sample show for the four seconds before now, so a first frame looks mid-show.
+pub fn prime(mut m: Model) {
+    let now = m.now_ms
+    for i in 0u64..240 {
+        m.now_ms = now.saturating_sub((240 - i) * 1000 / 60)
+        sample_meters(mut m, 16.667)
+    }
+    m.now_ms = now
+    sample_step(mut m, 16.667)
+}
+
+test "meters rise at once, fall 26 dB a second, and mute takes a channel out of the program bus" {
+    let m = demo_at(100000)
+    for i in 0u64..120 { m.now_ms = 100000 + i * 17; sample_step(mut m, 17.0) }
+    let last = m.channels.len() - 1
+    let before = m.channels[last].level_db
+    assert before > -30.0 && before <= 0.0 && m.frames.len() == TRACE && m.rates.len() == TRACE
+    for c in mut m.channels { c.muted = true }
+    m.now_ms += 100
+    sample_step(mut m, 100.0)
+    let after = m.channels[last].level_db
+    assert (before - after - 2.6).abs() < 0.05
+    assert m.channels[last].peak_db >= after
+}
+
+test "the same clock always gives the same picture" {
+    let a = demo_at(5000)
+    let b = demo_at(5000)
+    sample_step(mut a, 16.0)
+    sample_step(mut b, 16.0)
+    for i in 0..a.channels.len() { assert a.channels[i].level_db == b.channels[i].level_db }
+    assert a.frames[10] == b.frames[10]
+}

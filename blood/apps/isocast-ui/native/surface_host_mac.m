@@ -1,7 +1,7 @@
 // Native surfaces for the Isocast window: IOSurface video monitors, AGM1 audio
-// meters and the recording clock, as CALayers over the pkg/ui Metal chrome. The
-// chrome lays out the holes; this file fills them, so live video, meters and the
-// clock never make the chrome draw a frame.
+// meters and the recording clock, as CALayers behind the pkg/ui Metal chrome. The
+// chrome cuts holes; this file fills them, so live video, meters and the clock
+// never make the chrome draw a frame, and menus drawn over a monitor cover it.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
@@ -35,10 +35,13 @@ static CGColorRef ish_rgb(uint32_t rgb, CGFloat a) {
 @end
 @implementation IshView
 - (NSView *)hitTest:(NSPoint)p { (void)p; return nil; }
+// AppKit sets the hosted layer's geometry from this, whatever the layer says.
+- (BOOL)isFlipped { return YES; }
 @end
 
 @interface IshSlot : NSObject
-@property(nonatomic) uint32_t kind, row, muted, seen, visible;
+@property(nonatomic) uint32_t kind, row, muted, day, seen, visible;
+@property(nonatomic) CGSize size;
 @property(nonatomic, strong) CALayer *layer;
 @property(nonatomic, strong) NSArray<CALayer *> *parts;
 @end
@@ -54,8 +57,7 @@ static NSMutableDictionary<NSNumber *, IshSlot *> *g_slots;
 static IshTicker *g_ticker;
 static CADisplayLink *g_link;
 static NSMutableArray *g_surfaces;
-static CTFontRef g_mono;
-static uint32_t g_hidden;
+static CTFontRef g_digits;
 static const uint8_t *g_shm;
 static size_t g_shm_size;
 static uint64_t g_ticks;
@@ -202,6 +204,9 @@ static float ish_db(float amp) { return amp > 0.000001f ? 20.0f * log10f(amp) : 
 static char g_meter_path[32];
 static double g_meter_check;
 static uint64_t g_meter_seq;
+static int g_meter_stopped;
+
+static uint64_t ish_meter_seq(void) { return atomic_load_explicit((const _Atomic uint64_t *)(g_shm + 16), memory_order_acquire); }
 
 static void ish_unmap_meters(void) {
     if (g_shm) munmap((void *)g_shm, g_shm_size);
@@ -229,16 +234,24 @@ static int ish_open_meters(void) {
 static void ish_check_meters(double t) {
     if (!g_meter_path[0] || t < g_meter_check) return;
     g_meter_check = t + 0.5;
+    uint64_t was = g_meter_seq;
     if (g_shm) {
-        uint64_t seq = atomic_load_explicit((const _Atomic uint64_t *)(g_shm + 16), memory_order_acquire);
-        if (seq != g_meter_seq) { g_meter_seq = seq; return; }
+        g_meter_seq = ish_meter_seq();
+        if (g_meter_seq != was) return;
         ish_unmap_meters();
     }
-    ish_open_meters();
+    if (!ish_open_meters() || !g_shm) return;
+    // The same block, unmoved: a daemon that died leaves its last levels behind, so read them as silence.
+    g_meter_seq = ish_meter_seq();
+    g_meter_stopped = was > 0 && g_meter_seq == was;
 }
 
 static void ish_sample_meters(double t) {
     ish_check_meters(t);
+    if (g_meter_stopped && g_shm) {
+        if (ish_meter_seq() == g_meter_seq) return;
+        g_meter_stopped = 0;
+    }
     static uint8_t buf[32 + AGM_ROW * AGM_ROWS];
     uint32_t len = 0;
     if (ish_read_agm(buf, sizeof buf, &len) && len >= 32) {
@@ -271,53 +284,53 @@ static CALayer *ish_plain(uint32_t rgb, CGFloat a) {
     return l;
 }
 
+// The chrome's colours, dark then daylight: meter zones, muted, the empty bar; the status bar and its text.
+static const uint32_t ISH_ZONE[2][3] = { { 0x22c55e, 0xeab308, 0xef4444 }, { 0x16a34a, 0xca8a04, 0xdc2626 } };
+static const uint32_t ISH_MUTED[2] = { 0x4a4a52, 0xb4b4af }, ISH_GROOVE[2] = { 0x2b2b30, 0xd3d3cf };
+static const uint32_t ISH_BAR[2] = { 0x17171a, 0xeaeae8 }, ISH_INK[2] = { 0xf4f4f5, 0x141416 };
+
+// Fills a slot for its theme, at once.
+static void ish_theme(IshSlot *s, uint32_t day, const uint32_t fill[2]) {
+    if (s.layer.backgroundColor && s.day == day) return;
+    s.day = day;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    s.layer.backgroundColor = ish_rgb(fill[day], 1);
+    [CATransaction commit];
+}
+
 static NSArray<CALayer *> *ish_meter_parts(CALayer *host) {
     NSMutableArray *parts = [NSMutableArray array];
-    for (int ch = 0; ch < 2; ch++) {
-        CALayer *track = ish_plain(0x0b0b0b, 1);
-        [host addSublayer:track];
-        [parts addObject:track];
-        for (int z = 0; z < 6; z++) {
-            uint32_t zone = (z % 3) == 0 ? 0x3dcb63 : (z % 3) == 1 ? 0xf2c14e : 0xff4d43;
-            CALayer *fill = ish_plain(zone, z < 3 ? 1.0 : 0.35);
-            [host addSublayer:fill];
-            [parts addObject:fill];
-        }
+    for (int i = 0; i < 14; i++) {
+        CALayer *part = ish_plain(0, 0);
+        [host addSublayer:part];
+        [parts addObject:part];
     }
-    CALayer *dot = ish_plain(0x242424, 1);
-    [host addSublayer:dot];
-    [parts addObject:dot];
     return parts;
 }
 
+// Two bars, lying down or, in a slot taller than it is wide, standing up. Each is
+// a clip light under six fills: green, amber and red up to the RMS level, and the
+// same paler up to the peak.
 static void ish_meter_layout(IshSlot *s, double t) {
-    CGSize sz = s.layer.bounds.size;
-    CGFloat bar_h = floor((sz.height - 2) / 2), dot = 6, w = sz.width - dot - 4;
-    if (w <= 0 || bar_h <= 0) return;
+    CGSize sz = s.size;
+    BOOL up = sz.height > sz.width;
+    CGFloat len = up ? sz.height : sz.width, thick = floor(((up ? sz.width : sz.height) - 1) / 2);
+    if (len <= 0 || thick <= 0) return;
     static const float silence[4] = { -120, -120, -120, -120 };
     const float *v = s.row < AGM_ROWS ? g_rows[s.row] : silence;
-    static const float edge[2] = { -12.0f, -3.0f };
+    const CGFloat cut[4] = { 0, len * 48 / 60, len * 57 / 60, len };
+    BOOL clipped = s.row < AGM_ROWS && t < g_clip_until[s.row];
     for (int ch = 0; ch < 2; ch++) {
-        CGFloat y = ch * (bar_h + 2);
-        s.parts[ch * 7].frame = CGRectMake(0, y, w, bar_h);
-        float levels[2] = { v[2 + ch], v[ch] };
-        for (int pass = 0; pass < 2; pass++) {
-            CGFloat to = w * fmin(fmax((levels[pass] + 60.0) / 60.0, 0.0), 1.0);
-            CGFloat from = pass == 0 ? 0 : w * fmin(fmax((levels[0] + 60.0) / 60.0, 0.0), 1.0);
-            CGFloat cut[4] = { 0, w * (edge[0] + 60) / 60, w * (edge[1] + 60) / 60, w };
-            for (int z = 0; z < 3; z++) {
-                CGFloat a = fmax(cut[z], from), b = fmin(cut[z + 1], to);
-                CALayer *fill = s.parts[ch * 7 + 1 + pass * 3 + z];
-                fill.frame = CGRectMake(a, y, fmax(b - a, 0), bar_h);
-                if (s.muted) fill.backgroundColor = ish_rgb(0x555555, pass == 0 ? 1.0 : 0.35);
-                else fill.backgroundColor = ish_rgb(z == 0 ? 0x3dcb63 : z == 1 ? 0xf2c14e : 0xff4d43, pass == 0 ? 1.0 : 0.35);
-            }
+        CGFloat at = ch * (thick + 1), rms = len * fmin(fmax((v[2 + ch] + 60.0) / 60.0, 0.0), 1.0), peak = len * fmin(fmax((v[ch] + 60.0) / 60.0, 0.0), 1.0);
+        for (int k = 0; k < 7; k++) {
+            int z = (k + 2) % 3;
+            CGFloat a = k == 0 ? 0 : fmax(cut[z], k < 4 ? 0 : rms), b = k == 0 ? len : fmax(fmin(cut[z + 1], k < 4 ? rms : peak), a);
+            CALayer *part = s.parts[ch * 7 + k];
+            part.frame = up ? CGRectMake(at, len - b, thick, b - a) : CGRectMake(a, at, b - a, thick);
+            part.backgroundColor = ish_rgb(s.muted && k > 0 ? ISH_MUTED[s.day] : ISH_ZONE[s.day][k == 0 ? 2 : z], k == 0 ? (clipped ? 0.3 : 0) : k < 4 ? 1 : 0.35);
         }
     }
-    CALayer *d = s.parts[14];
-    d.frame = CGRectMake(sz.width - dot, (sz.height - dot) / 2, dot, dot);
-    d.cornerRadius = dot / 2;
-    d.backgroundColor = ish_rgb(s.row < AGM_ROWS && t < g_clip_until[s.row] ? 0xff4d43 : 0x242424, 1);
 }
 
 // The clock is drawn once a second into a bitmap with its digits centred on the
@@ -330,17 +343,18 @@ static void ish_timer_text(IshSlot *s) {
     CGSize sz = s.layer.bounds.size;
     CGFloat scale = s.layer.contentsScale;
     size_t pw = (size_t)ceil(sz.width * scale), ph = (size_t)ceil(sz.height * scale);
-    if (!g_mono || pw == 0 || ph == 0) return;
+    if (!g_digits || pw == 0 || ph == 0) return;
     g_timer_shown = sec;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef cg = CGBitmapContextCreate(NULL, pw, ph, 8, 0, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(cs);
     if (!cg) return;
     CGContextScaleCTM(cg, scale, scale);
+    CGContextSetShouldSmoothFonts(cg, false);
     NSString *text = [NSString stringWithFormat:@"%02llu:%02llu:%02llu", sec / 3600, sec / 60 % 60, sec % 60];
-    NSDictionary *a = @{ (id)kCTFontAttributeName: (__bridge id)g_mono, (id)kCTForegroundColorAttributeName: (__bridge id)ish_rgb(0xff6f67, 1) };
+    NSDictionary *a = @{ (id)kCTFontAttributeName: (__bridge id)g_digits, (id)kCTForegroundColorAttributeName: (__bridge id)ish_rgb(ISH_INK[s.day], 1), (id)kCTKernAttributeName: @0.2 };
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:text attributes:a]);
-    CGContextSetTextPosition(cg, 0, round((sz.height - CTFontGetCapHeight(g_mono)) / 2 * scale) / scale);
+    CGContextSetTextPosition(cg, 0, round((sz.height - CTFontGetCapHeight(g_digits)) / 2 * scale) / scale);
     CTLineDraw(line, cg);
     CFRelease(line);
     CGImageRef img = CGBitmapContextCreateImage(cg);
@@ -936,20 +950,26 @@ uint32_t ish_attach(uint64_t host, const uint8_t *fonts, size_t fonts_len) {
     g_view = [[IshView alloc] initWithFrame:cv.bounds];
     g_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     g_root = [CALayer layer];
-    g_root.geometryFlipped = YES;
+    g_root.backgroundColor = ish_rgb(0x0b0b0c, 1);
     g_view.layer = g_root;
     g_view.wantsLayer = YES;
-    [cv addSubview:g_view positioned:NSWindowAbove relativeTo:nil];
+    NSView *chrome = nil;
+    for (NSView *v in cv.subviews) if ([v.layer isKindOfClass:CAMetalLayer.class]) chrome = v;
+    [cv addSubview:g_view positioned:chrome ? NSWindowBelow : NSWindowAbove relativeTo:chrome];
     g_slots = [NSMutableDictionary dictionary];
     for (int i = 0; i < AGM_ROWS; i++) for (int k = 0; k < 4; k++) g_rows[i][k] = -120.0f;
     if (fonts_len > 0 && fonts_len < 1024) {
         NSString *dir = [[NSString alloc] initWithBytes:fonts length:fonts_len encoding:NSUTF8StringEncoding];
-        NSURL *url = dir ? [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"MartianMono-ExtraLight.ttf"]] : nil;
+        NSURL *url = dir ? [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"MonaSans-Medium.ttf"]] : nil;
         CFArrayRef descs = url ? CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url) : NULL;
-        if (descs && CFArrayGetCount(descs) > 0) g_mono = CTFontCreateWithFontDescriptor(CFArrayGetValueAtIndex(descs, 0), 11, NULL);
+        if (descs && CFArrayGetCount(descs) > 0) {
+            CTFontDescriptorRef even = CTFontDescriptorCreateCopyWithFeature(CFArrayGetValueAtIndex(descs, 0), (__bridge CFNumberRef)@(kNumberSpacingType), (__bridge CFNumberRef)@(kMonospacedNumbersSelector));
+            g_digits = CTFontCreateWithFontDescriptor(even, 11, NULL);
+            CFRelease(even);
+        }
         if (descs) CFRelease(descs);
     }
-    if (!g_mono) g_mono = CTFontCreateWithName(CFSTR("Menlo"), 11, NULL);
+    if (!g_digits) g_digits = (CTFontRef)CFBridgingRetain([NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium]);
     ish_make_surfaces();
     g_ticker = [IshTicker new];
     g_link = [g_view displayLinkWithTarget:g_ticker selector:@selector(tick:)];
@@ -970,8 +990,8 @@ void ish_detach(void) {
     g_slots = nil;
     g_meter_path[0] = 0;
     ish_unmap_meters();
-    if (g_mono) CFRelease(g_mono);
-    g_mono = NULL;
+    if (g_digits) CFRelease(g_digits);
+    g_digits = NULL;
 }
 
 uint32_t ish_meter_source(const uint8_t *name, size_t len) {
@@ -998,17 +1018,21 @@ void ish_video(uint32_t slot, uint32_t picture) {
     [CATransaction commit];
 }
 
-void ish_meter(uint32_t slot, uint32_t row, uint32_t muted) {
+// `look`: 1 muted, 2 daylight.
+void ish_meter(uint32_t slot, uint32_t row, uint32_t look) {
     IshSlot *s = ish_slot(slot, KIND_METER);
     if (!s) return;
     s.row = row;
-    s.muted = muted;
+    s.muted = look & 1;
+    ish_theme(s, look >> 1 & 1, ISH_GROOVE);
 }
 
-void ish_timer(uint32_t slot, uint32_t running, uint64_t base_ms, uint64_t since_ms) {
+// `look`: 1 running, 2 daylight.
+void ish_timer(uint32_t slot, uint32_t look, uint64_t base_ms, uint64_t since_ms) {
     IshSlot *s = ish_slot(slot, KIND_TIMER);
     if (!s) return;
-    g_timer_running = running;
+    ish_theme(s, look >> 1 & 1, ISH_BAR);
+    g_timer_running = look & 1;
     g_timer_base_ms = base_ms;
     g_timer_since_ms = since_ms;
     g_timer_shown = UINT64_MAX;
@@ -1029,21 +1053,25 @@ void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, 
     s.visible = visible;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, CGSizeMake(w, h));
-    s.layer.frame = CGRectMake(x, y, w, h);
+    // Grown to whole pixels, so nothing shows between a layer and the edge of its hole.
+    CGFloat px = g_view.window.backingScaleFactor ?: 1, l = floor(x * px) / px, t = floor(y * px) / px;
+    CGRect f = CGRectMake(l, t, ceil((x + w) * px) / px - l, ceil((y + h) * px) / px - t);
+    BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, f.size);
+    s.size = CGSizeMake(w, h);
+    s.layer.frame = f;
+    s.layer.bounds = CGRectMake(l - x, t - y, f.size.width, f.size.height);
     if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
     s.layer.cornerRadius = radius;
     s.layer.masksToBounds = radius > 0;
-    s.layer.hidden = !visible || g_hidden;
+    s.layer.hidden = !visible;
     if (s.kind == KIND_METER && visible) ish_meter_layout(s, ish_now());
     [CATransaction commit];
 }
 
-void ish_sync_end(uint32_t hidden) {
-    g_hidden = hidden;
+void ish_sync_end(void) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (IshSlot *s in g_slots.allValues) s.layer.hidden = !s.seen || !s.visible || hidden;
+    for (IshSlot *s in g_slots.allValues) s.layer.hidden = !s.seen || !s.visible;
     [CATransaction commit];
     ish_update_link();
 }

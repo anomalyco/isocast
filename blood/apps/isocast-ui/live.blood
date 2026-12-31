@@ -35,9 +35,19 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
     out
 }
 
-/// One edit as a setup patch against the revision the window last saw.
+/// One edit as a setup patch against the revision the window last saw. A quick second edit
+/// waits for the first one's answer, which says what revision to build on.
 pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str) {
-    call(mut m, mut out, "apply", jo([("patch", p), ("revision", jn(m.revision)), ("message", js(message))]))
+    m.edits.push(Edit { patch: p, message: message.clone() })
+    next_edit(mut m, mut out)
+}
+
+priv fn editing(m: Model) -> bool { m.pending.any { p => p.method is "apply" | "template_apply" | "history_undo" } }
+
+priv fn next_edit(mut m: Model, mut out: Vec<Cmd>) {
+    if m.edits.is_empty() || editing(m) { return }
+    let Edit { patch, message } = m.edits.remove(0) ?? return
+    call(mut m, mut out, "apply", jo([("patch", patch), ("revision", jn(m.revision)), ("message", js(message))]))
 }
 
 /// A change to one source's item in the program scene.
@@ -172,7 +182,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if method is "apply" | "history_undo" { ask(mut m, mut out, "get") }
         if method is "preview" | "take" | "switch_scene" | "start" | "pause" | "resume" | "stop" | "cover" { ask(mut m, mut out, "status") }
         let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
-        m.note = if missing { "This isocastd has no ${method.replace("_", " ")} yet" } else { "$method: ${isocast.proto.text(err, "message", "failed")}" }
+        let why = isocast.proto.text(err, "message", "failed")
+        m.note = if missing { "This isocastd has no ${method.replace("_", " ")} yet" } else if why.starts_with("$method:") { why } else { "$method: $why" }
         return
     }
     let result = isocast.proto.get(v, "result")
@@ -201,8 +212,12 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             sync_projectors(mut m)
         }
         "replay_status" | "replay_start" | "replay_stop" => m.replay_running = isocast.proto.text(result, "state", "") == "running"
-        "status" => apply_status(mut m, result)
+        // One the daemon wrote before it heard our last command would undo it on screen: ask again.
+        "status" => { if (m.pending.any { p => changes_show(p.method) }) { ask(mut m, mut out, "status") } else { apply_status(mut m, result) } }
         "get" => {
+            // While edits are on their way this setup is already old; the last one asks again.
+            next_edit(mut m, mut out)
+            if editing(m) { return }
             apply_setup(mut m, result)
             // A fresh daemon can have no journal until the first edit.
             if m.history_api {
@@ -228,7 +243,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 ask(mut m, mut out, "status")
             }
             if method == "history_undo" { m.template = ""; m.note = "Undone" }
-            ask(mut m, mut out, "get")
+            next_edit(mut m, mut out)
+            if !editing(m) { ask(mut m, mut out, "get") }
         }
         _ => ask(mut m, mut out, "status")
     }
@@ -237,13 +253,14 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
 priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
     if chat_event(p) is .Some(e) { let _ = m.hub.push(e); sync_chat(mut m); return }
     let kind = isocast.proto.text(p, "type", "")
-    // The 10 Hz status event only carries recording progress. State edges
-    // arrive separately; the native clock interpolates between them.
+    // The 10 Hz status event only carries recording progress. State edges arrive
+    // separately, and the window asks for the numbers once a second.
     if kind == "status" && isocast.proto.get(p, "live").is_object() { return }
     if kind == "projectors" { projector_list(mut m, p); return }
     if kind == "chat_changed" {
         m.chat_until = isocast.proto.number(p, "next", m.chat_after)
-        if m.chat_until != m.chat_after { read_chat(mut m, mut out) }
+        if m.chat_until == m.chat_after { return }
+        read_chat_soon(mut m, mut out)
         return
     }
     if kind.starts_with("remote_") {
@@ -265,12 +282,21 @@ priv fn projector_list(mut m: Model, result: std.json.Value) {
     sync_projectors(mut m)
 }
 
+/// The shortest gap between two reads of chat.
+pub const CHAT_MS: u64 = 100
+
 /// chat_changed is a cursor notification. Only one page can be in flight;
 /// remember notifications arriving before that page comes back.
 pub fn read_chat(mut m: Model, mut out: Vec<Cmd>) {
     if (m.pending.any { p => p.method == "chat_read" }) { return }
     m.chat_until = 0
+    m.chat_ms = m.now_ms
     call(mut m, mut out, "chat_read", jo([("after", jn(m.chat_after)), ("limit", jn(100u64)), ("include_events", jn(true))]))
+}
+
+/// Reads chat now, or on the next beat when it was read a moment ago.
+priv fn read_chat_soon(mut m: Model, mut out: Vec<Cmd>) {
+    if m.chat_ms > 0 && m.now_ms.saturating_sub(m.chat_ms) < CHAT_MS { m.chat_late = true } else { read_chat(mut m, mut out) }
 }
 
 priv fn chat_page(mut m: Model, mut out: Vec<Cmd>, result: std.json.Value) {
@@ -282,7 +308,7 @@ priv fn chat_page(mut m: Model, mut out: Vec<Cmd>, result: std.json.Value) {
     sync_chat(mut m)
     let advanced = next != m.chat_after
     m.chat_after = next
-    if (advanced && isocast.proto.flag(result, "has_more", false)) || next < m.chat_until { read_chat(mut m, mut out) }
+    if (advanced && isocast.proto.flag(result, "has_more", false)) { read_chat(mut m, mut out) } else if next < m.chat_until { read_chat_soon(mut m, mut out) }
 }
 
 priv fn site_of(s: str) -> Option<chat.Site> {
@@ -321,12 +347,19 @@ pub fn chat_event(p: std.json.Value) -> Option<chat.Event> {
     }
 }
 
+priv fn changes_show(method: str) -> bool { method is "start" | "stop" | "pause" | "resume" | "switch_scene" | "preview" | "take" | "cover" }
+
 pub fn apply_status(mut m: Model, v: std.json.Value) {
     let live = isocast.proto.get(v, "live")
     let was = m.rec
     m.rec = if isocast.proto.text(v, "state", "idle") != "recording" { .Idle }
         else if isocast.proto.flag(live, "paused", false) { .Paused } else { .Recording }
-    if was is .Idle && m.rec is .Recording { m.rec_ms = 0; m.rec_since_ms = m.now_ms }
+    if !(m.rec is .Idle) {
+        // Follow the daemon's clock when ours is over a second off, as after joining a recording.
+        let told = std.num.max((isocast.proto.get(live, "elapsed_seconds").as_f64() ?? 0.0) * 1000.0, 0.0).to_u64()
+        let ours = m.elapsed_ms()
+        if was is .Idle || told > ours + 1000 || ours > told + 1000 { m.rec_ms = told; m.rec_since_ms = m.now_ms }
+    }
     let scene = isocast.proto.text(v, "scene", "")
     if !scene.is_empty() { m.program = scene }
     let preview = isocast.proto.text(v, "preview", "")
@@ -337,6 +370,49 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
     }
     m.meter_shm = isocast.proto.text(v, "meter_shm", m.meter_shm)
     m.connected = true
+    read_numbers(mut m, v)
+}
+
+/// The numbers in a status reply. The frame rate is frames made since the last
+/// reading; what the daemon doesn't say stays empty.
+priv fn read_numbers(mut m: Model, v: std.json.Value) {
+    let live = isocast.proto.get(v, "live")
+    let stream = isocast.proto.get(v, "stream")
+    let streaming = m.stream is .Live | .Reconnecting
+    if m.rec is .Idle && !streaming {
+        m.stats = Stats {}
+        m.counted = []
+        return
+    }
+    let files = isocast.proto.items(isocast.proto.get(live, "files"))
+    let frames = isocast.proto.number(stream, "frames_sent", 0)
+    let clock = isocast.proto.get(stream, "elapsed_seconds").as_f64() ?? 0.0
+    let lost = isocast.proto.number(stream, "dropped_frames", 0)
+    for f in files { lost += isocast.proto.number(f, "dropped_frames", 0) }
+    if !files.is_empty() {
+        frames = isocast.proto.number(files[0], "frames", 0)
+        clock = isocast.proto.get(live, "elapsed_seconds").as_f64() ?? 0.0
+    }
+    // Over the last few seconds: the counts come in lumps, and one second's worth jumps about.
+    if (m.counted.any { x => frames < x.frames || clock < x.secs }) { m.counted = [] }
+    if !(m.counted.any { x => clock - x.secs < 0.5 }) { m.counted.push(Counted { frames, secs: clock }) }
+    if m.counted.len() > 6 { let _ = m.counted.remove(0) ?? Counted {} }
+    let was = m.counted[0]
+    if clock - was.secs >= 0.5 { m.stats.fps = .Some(((frames - was.frames).to_f64() / (clock - was.secs)).to_f32()) }
+    m.stats.dropped = .Some(lost.to_u32())
+    m.stats.kbps = if streaming { .Some((isocast.proto.get(stream, "total_kbps").as_f64() ?? 0.0).round().to_u32()) } else { .None }
+    // Drawing on the processor and the GPU, the slowest one in a hundred.
+    let made = isocast.proto.get(v, "metrics")
+    let (cpu, gpu) = (isocast.proto.get(made, "render_p99_us").as_f64(), isocast.proto.get(made, "gpu_p99_ns").as_f64())
+    m.stats.frame_ms = if cpu is .Some(us) && gpu is .Some(ns) { .Some((us / 1000.0 + ns / 1000000.0).to_f32()) } else { .None }
+    if m.stats.frame_ms is .Some(ms) { trail(mut m.frames, ms) }
+    if m.stats.kbps is .Some(k) { trail(mut m.rates, k.to_f32()) }
+}
+
+/// Adds a reading to a trace, letting the oldest go.
+priv fn trail(mut points: Vec<f32>, x: f32) {
+    if points.len() >= TRACE { let _ = points.remove(0) ?? 0.0 }
+    points.push(x)
 }
 
 /// Scenes, sources, projectors and the advisor from a `get` reply.
@@ -349,6 +425,10 @@ pub fn apply_setup(mut m: Model, result: std.json.Value) {
     }
     apply_sources(mut m, setup)
     m.raw = setup.clone()
+    let change = isocast.proto.get(setup, "transition")
+    if change.is_object() { m.fades = isocast.proto.text(change, "kind", "cut") != "cut" }
+    let ms = isocast.proto.number(change, "duration_ms", 300)
+    if m.fades && ms > 0 { m.fade_len = ms }
     sync_projectors(mut m)
     m.setup = snapshot_from_setup(setup)
     refresh_advisor(mut m)
@@ -427,6 +507,7 @@ pub fn apply_cues(mut m: Model, r: std.json.Value) {
 test "live mode turns actions into daemon calls and replies into state" {
     let m = demo()
     m.mode = .Live
+    m.connected = true
     let cmds = update(mut m, .Select("camera"))
     assert cmds.len() == 1
     if cmds[0] is .Call { method, params, .. } {
@@ -446,9 +527,38 @@ test "live mode turns actions into daemon calls and replies into state" {
     assert m.note.starts_with("Daemon sent bad JSON")
 }
 
+test "a status written before our last command doesn't undo it, and the clock follows a recording already running" {
+    let m = demo()
+    m.mode = .Live
+    m.connected = true
+    m.rec = .Idle
+    m.now_ms = 1000
+    let poll = update(mut m, .Poll)
+    assert poll.len() == 1
+    let start = update(mut m, .Record)
+    assert start.len() == 1
+    let again = update(mut m, .Reply("{\"id\":1,\"result\":{\"state\":\"idle\",\"scene\":\"main\"}}"))
+    assert m.rec is .Recording && again.len() == 1
+    let _ = update(mut m, .Reply("{\"id\":2,\"result\":{}}"))
+    m.now_ms = 1500
+    let _ = update(mut m, .Reply("{\"id\":3,\"result\":{\"state\":\"recording\",\"live\":{\"elapsed_seconds\":0.2}}}"))
+    assert m.elapsed_ms() == 500
+    let _ = update(mut m, .Poll)
+    let _ = update(mut m, .Reply("{\"id\":4,\"result\":{\"state\":\"recording\",\"live\":{\"elapsed_seconds\":90.5}}}"))
+    assert m.elapsed_ms() == 90500
+    // The daemon counts frames in lumps; the rate shown doesn't jump with them.
+    for (id, secs, frames) in [(5u64, 100u64, 6000u64), (6u64, 101u64, 6054u64), (7u64, 102u64, 6120u64), (8u64, 103u64, 6174u64), (9u64, 104u64, 6240u64)] {
+        let _ = update(mut m, .Poll)
+        let _ = update(mut m, .Reply("{\"id\":$id,\"result\":{\"state\":\"recording\",\"live\":{\"elapsed_seconds\":$secs,\"files\":[{\"frames\":$frames}]}}}"))
+        if m.stats.fps is .Some(x) { assert (x - 60.0).abs() < 1.6 }
+    }
+    assert m.stats.fps == .Some(60.0f32)
+}
+
 test "live edits carry the revision, Take sends a transition object, and missing methods read plainly" {
     let m = demo()
     m.mode = .Live
+    m.connected = true
     m.pending.push(Pending { id: 9, method: "get" })
     m.next_id = 10
     let doc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"revision\":7,\"setup\":{\"name\":\"Desk\",\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":60},\"scenes\":[{\"id\":\"a\",\"name\":\"Alpha\",\"items\":[{\"source\":\"cam\"}]}],\"sources\":[{\"id\":\"cam\",\"kind\":\"camera\"},{\"id\":\"mic\",\"kind\":\"mic\",\"audio\":{\"gain_db\":-3.0}}]}}}"
@@ -463,8 +573,14 @@ test "live edits carry the revision, Take sends a transition object, and missing
     }
     let drag = update(mut m, .Gain { id: "mic", db: -9.0, commit: false })
     assert drag.is_empty() && m.channels[0].gain_db == -9.0
-    let done = update(mut m, .Gain { id: "mic", db: -9.0, commit: true })
-    assert done.len() == 1
+    // A second edit waits for the first one's revision, and a setup read in between doesn't undo it.
+    assert update(mut m, .Gain { id: "mic", db: -9.0, commit: true }).is_empty() && m.edits.len() == 1
+    m.pending.push(Pending { id: 90, method: "get" })
+    assert update(mut m, .Reply("{\"id\":90,\"result\":{\"revision\":7,\"setup\":{\"name\":\"Old\"}}}")).is_empty() && m.collection == "Desk"
+    let first = m.pending[0].id
+    let done = update(mut m, .Reply("{\"id\":$first,\"result\":{\"revision\":8}}"))
+    assert done.len() == 1 && m.edits.is_empty()
+    if done[0] is .Call { method, params, .. } { assert method == "apply" && isocast.proto.number(params, "revision", 0) == 8 }
     m.preview = "x"
     m.scenes.push(Scene { id: "x", name: "X" })
     let take = update(mut m, .Take)
@@ -506,6 +622,25 @@ test "chat cursor notifications share one read and apply removals to the display
     if page[0] is .Call { params, .. } { assert isocast.proto.number(params, "after", 0) == 1 }
     let _ = update(mut m, .Reply("{\"id\":2,\"result\":{\"entries\":[{\"type\":\"removed\",\"seq\":2,\"site\":\"twitch\",\"channel\":\"desk\",\"message_id\":\"a1\",\"why\":\"deleted\"}],\"next\":2}}"))
     assert m.chat.is_empty() && m.chat_after == 2 && m.pending.is_empty()
+}
+
+test "a burst of chat and state events asks the daemon once, not once each" {
+    let m = Model { mode: .Live, now_ms: 5000 }
+    let asked = 0u64
+    let chats = 0u64
+    for i in 1u64..200 {
+        m.now_ms = 5000 + i
+        for c in update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"chat_changed\",\"next\":$i}}")) { if c is .Call { .. } { chats += 1 } }
+        for c in update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"scene_changed\"}}")) { if c is .Call { .. } { asked += 1 } }
+        if i % 20 == 0 && (m.pending.find_index { p => p.method == "chat_read" }) is .Some(at) {
+            let id = m.pending[at].id
+            let _ = update(mut m, .Reply("{\"id\":$id,\"result\":{\"entries\":[],\"next\":$i}}"))
+        }
+    }
+    assert asked == 1 && chats <= 3
+    m.chat_late = true
+    m.now_ms = 9000
+    assert update(mut m, .ChatRefresh).len() <= 1 && !m.chat_late
 }
 
 test "Outputs targets the projector assigned to Program, even when another client opened it" {

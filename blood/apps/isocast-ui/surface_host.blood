@@ -1,5 +1,6 @@
-/// Native layers over the pkg/ui chrome: video monitors, meter strips and the
-/// recording clock. macOS hosts them as CALayers and streams the daemon's
+/// Native layers behind the pkg/ui chrome: video monitors, meter strips and the
+/// recording clock, seen through holes the chrome cuts, so menus and drags draw
+/// over them. macOS hosts them as CALayers and streams the daemon's
 /// program and preview into the monitors itself, so live frames never pass
 /// through the reducer; elsewhere (headless, Linux, Windows, Wasm) the Noop
 /// layer leaves the chrome to draw still stand-ins.
@@ -24,11 +25,11 @@ pub service UiSurfaceHost {
     fn attach(window: u64, fonts_dir: str) -> bool
     fn meter_source(shm_name: str) -> bool
     fn video(slot: u32, picture: u32)
-    fn meter(slot: u32, row: u32, muted: bool)
-    fn clock(slot: u32, running: bool, base_ms: u64, since_ms: u64)
+    fn meter(slot: u32, row: u32, muted: bool, day: bool)
+    fn clock(slot: u32, running: bool, day: bool, base_ms: u64, since_ms: u64)
     fn begin_sync()
     fn place(p: Placement)
-    fn end_sync(hidden: bool)
+    fn end_sync()
     fn ticks() -> u64
     fn detach()
     fn feed(slot: u32, socket: str, request: str) -> bool
@@ -40,11 +41,11 @@ pub layer UiSurfaceHost.Noop: UiSurfaceHost {
     fn attach(_window: u64, _fonts_dir: str) -> bool { false }
     fn meter_source(_shm_name: str) -> bool { false }
     fn video(_slot: u32, _picture: u32) {}
-    fn meter(_slot: u32, _row: u32, _muted: bool) {}
-    fn clock(_slot: u32, _running: bool, _base_ms: u64, _since_ms: u64) {}
+    fn meter(_slot: u32, _row: u32, _muted: bool, _day: bool) {}
+    fn clock(_slot: u32, _running: bool, _day: bool, _base_ms: u64, _since_ms: u64) {}
     fn begin_sync() {}
     fn place(_p: Placement) {}
-    fn end_sync(_hidden: bool) {}
+    fn end_sync() {}
     fn ticks() -> u64 { 0 }
     fn detach() {}
     fn feed(_slot: u32, _socket: str, _request: str) -> bool { false }
@@ -56,11 +57,11 @@ pub extern service MacSurfaces {
     fn attach(host: u64, fonts: [u8]) -> u32 = "ish_attach"
     fn meter_source(name: [u8]) -> u32 = "ish_meter_source"
     fn video(slot: u32, picture: u32) = "ish_video"
-    fn meter(slot: u32, row: u32, muted: u32) = "ish_meter"
-    fn clock(slot: u32, running: u32, base_ms: u64, since_ms: u64) = "ish_timer"
+    fn meter(slot: u32, row: u32, look: u32) = "ish_meter"
+    fn clock(slot: u32, look: u32, base_ms: u64, since_ms: u64) = "ish_timer"
     fn begin_sync() = "ish_sync_begin"
     fn place(slot: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, visible: u32) = "ish_place"
-    fn end_sync(hidden: u32) = "ish_sync_end"
+    fn end_sync() = "ish_sync_end"
     fn ticks() -> u64 = "ish_ticks"
     fn detach() = "ish_detach"
     fn feed(slot: u32, socket: [u8], request: [u8]) -> u32 = "ish_feed"
@@ -74,11 +75,11 @@ pub layer UiSurfaceHost.Mac: UiSurfaceHost needs { MacSurfaces } {
     fn attach(window: u64, fonts_dir: str) -> bool { MacSurfaces.attach(window, fonts_dir) == 1u32 }
     fn meter_source(shm_name: str) -> bool { MacSurfaces.meter_source(shm_name) == 1u32 }
     fn video(slot: u32, picture: u32) { MacSurfaces.video(slot, picture) }
-    fn meter(slot: u32, row: u32, muted: bool) { MacSurfaces.meter(slot, row, flag(muted)) }
-    fn clock(slot: u32, running: bool, base_ms: u64, since_ms: u64) { MacSurfaces.clock(slot, flag(running), base_ms, since_ms) }
+    fn meter(slot: u32, row: u32, muted: bool, day: bool) { MacSurfaces.meter(slot, row, flag(muted) | flag(day) << 1) }
+    fn clock(slot: u32, running: bool, day: bool, base_ms: u64, since_ms: u64) { MacSurfaces.clock(slot, flag(running) | flag(day) << 1, base_ms, since_ms) }
     fn begin_sync() { MacSurfaces.begin_sync() }
     fn place(p: Placement) { MacSurfaces.place(p.slot, p.x, p.y, p.w, p.h, p.radius, flag(p.visible)) }
-    fn end_sync(hidden: bool) { MacSurfaces.end_sync(flag(hidden)) }
+    fn end_sync() { MacSurfaces.end_sync() }
     fn ticks() -> u64 { MacSurfaces.ticks() }
     fn detach() { MacSurfaces.detach() }
     fn feed(slot: u32, socket: str, request: str) -> bool { MacSurfaces.feed(slot, socket, request) == 1u32 }
@@ -100,7 +101,7 @@ pub fn wanted_feeds(m: Model) -> Vec<Feed> {
 /// The `shared_frames` request a feed's own connection opens with.
 pub fn feed_request(f: Feed) -> str {
     request_line(1, "shared_frames", jo([("target", js(f.target)), ("max_width", jn(f.max_w)), ("max_height", jn(f.max_h)),
-        ("fps", jn(30u32)), ("slots", jn(4u32))]))
+        ("fps", jn(60u32)), ("slots", jn(4u32))]))
 }
 
 /// What each slot shows. Idempotent and cheap, so it runs after every turn.
@@ -113,20 +114,16 @@ pub fn configure_surfaces(m: Model) needs { UiSurfaceHost } {
     UiSurfaceHost.feed_cover(SLOT_PROGRAM, m.covered)
     if !fed[0] { UiSurfaceHost.video(SLOT_PROGRAM, if !demo { PICTURE_NONE } else if m.covered { PICTURE_SLATE } else { PICTURE_BARS }) }
     if !fed[1] { UiSurfaceHost.video(SLOT_PREVIEW, if demo { PICTURE_RAMP } else { PICTURE_NONE }) }
-    for i in 0..m.channels.len() { UiSurfaceHost.meter(SLOT_METER + i.to_u32(), if demo { i.to_u32() } else { m.channels[i].meter_row }, m.channels[i].muted) }
-    UiSurfaceHost.clock(SLOT_CLOCK, m.rec is .Recording, m.rec_ms, m.rec_since_ms)
+    for i in 0..m.channels.len() { UiSurfaceHost.meter(SLOT_METER + i.to_u32(), if demo { i.to_u32() } else { m.channels[i].meter_row }, m.channels[i].muted, m.desk.daylight) }
+    UiSurfaceHost.clock(SLOT_CLOCK, m.rec is .Recording, m.desk.daylight, m.rec_ms, m.rec_since_ms)
 }
 
-/// Moves the native layers onto the holes the chrome laid out. While a sheet's
-/// scrim covers the window below the titlebar, only the titlebar clock stays
-/// (the host has no z-order between its layers and the chrome).
-pub fn sync_surfaces(placements: [ui.engine.SurfacePlacement], covered: bool) needs { UiSurfaceHost } {
+/// Moves the native layers onto the holes the chrome cut. The chrome clips them
+/// and draws over them, so nothing has to step aside for it.
+pub fn sync_surfaces(placements: [ui.engine.SurfacePlacement]) needs { UiSurfaceHost } {
     UiSurfaceHost.begin_sync()
-    for p in placements {
-        UiSurfaceHost.place(Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl,
-            visible: p.visible && (!covered || p.slot_id == SLOT_CLOCK) })
-    }
-    UiSurfaceHost.end_sync(false)
+    for p in placements { UiSurfaceHost.place(Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible }) }
+    UiSurfaceHost.end_sync()
 }
 
 test "live monitors ask for program, and for preview only in studio mode, each on its own shared_frames line" {
@@ -145,7 +142,7 @@ test "live monitors ask for program, and for preview only in studio mode, each o
     assert isocast.proto.text(req, "method", "") == "shared_frames" && isocast.proto.text(req, "by", "") == "isocast-ui"
     let p = isocast.proto.get(req, "params")
     assert isocast.proto.text(p, "target", "") == "program" && isocast.proto.number(p, "max_width", 0) == 1920
-    assert isocast.proto.number(p, "fps", 0) == 30 && isocast.proto.number(p, "slots", 0) == 4
+    assert isocast.proto.number(p, "fps", 0) == 60 && isocast.proto.number(p, "slots", 0) == 4
     m.studio = false
     m.covered = true
     provide { UiSurfaceHost.Noop } { configure_surfaces(m) }

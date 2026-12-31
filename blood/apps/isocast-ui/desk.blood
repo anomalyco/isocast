@@ -1,0 +1,559 @@
+/// The workbench around the show: the open layout, what's being dragged, the
+/// menus, the command palette and the theme. Everything here is local to this
+/// window; the daemon never hears about it.
+namespace isocast_ui
+
+/// What an in-place confirmation is asking, and which button asked.
+@derive(Copy, Eq, Show) pub enum Ask { None, Live, EndLive, Stop }
+@derive(Copy, Eq, Show) pub enum Place { Bar, Pane }
+@derive(Copy, Eq, Show) pub enum Menu { None, Layouts, Add }
+/// What the name being typed is for.
+@derive(Copy, Eq, Show) pub enum Naming { None, New, Rename }
+
+@derive(Copy) pub struct Drag { pub dock: Dock, pub x: f32, pub y: f32 }
+@derive(Copy) pub struct Grip { pub node: u64, pub at: u64, pub a: f32, pub b: f32, pub total: f32 }
+/// Where a menu hangs from, in window points; it stays there however the panes move.
+@derive(Copy) pub struct Hang { pub x: f32, pub y: f32 }
+
+pub struct Desk {
+    pub layouts: Vec<Layout> = []
+    pub at: u64 = 0
+    /// Counts layout changes. Panes only travel within one count; across it the
+    /// new layout is simply there.
+    pub epoch: u64 = 0
+    /// The tree before the last change, for the panes still closing.
+    pub old: Tree = Tree {}
+    pub edit: bool = false
+    /// Nothing can be dragged, split or closed until it's unlocked.
+    pub locked: bool = false
+    pub focus: u64 = 0
+    pub drag: Option<Drag> = .None
+    pub grip: Option<Grip> = .None
+    pub menu: Menu = .None
+    /// Where the Add menu puts what you pick, what was on show when it opened, and
+    /// where it hangs: the palette's place when nothing was clicked.
+    pub spot: Target = Target { pane: 0 }
+    pub there: Vec<Dock> = []
+    pub hang: Option<Hang> = .None
+    pub naming: Naming = .None
+    pub draft: str = ""
+    pub palette: bool = false
+    /// The palette is asking for a name instead of listing commands.
+    pub titling: bool = false
+    pub query: str = ""
+    /// What the palette lists. It stops changing when the palette closes, so it fades out as it was.
+    pub list: Vec<Command> = []
+    pub sel: u64 = 0
+    /// The layout Escape goes back to.
+    pub back: u64 = 0
+    pub daylight: bool = false
+    pub ask: Ask = .None
+    pub place: Place = .Bar
+    pub note_ms: u64 = 0
+    /// A field that should take the keyboard on the next frame.
+    pub focus_next: bool = false
+    /// The layout file as last written.
+    pub kept: str = ""
+}
+
+pub enum DeskMsg {
+    Show(Dock), Focus(u64),
+    Drag { dock: Dock, x: f32, y: f32 }, Drop(Option<Target>),
+    Grab { node: u64, at: u64, total: f32 }, Slide(f32), Release,
+    Edit, Lock, Layouts, Add { spot: Target, hang: Option<Hang> }, CloseMenu,
+    Pick { dock: Dock, share: f32 }, Toggle(Dock), Remove(Dock),
+    Open(u64), Save, Revert, Reset, Forget, Name, Rename, Draft(str), Named,
+    Palette, Query(str), Step(i64), Run(u64), Enter, Escape,
+    Daylight, Ask { ask: Ask, place: Place }, Never,
+}
+
+pub fn new_desk() -> Desk {
+    let d = Desk { layouts: preset_layouts() }
+    d.kept = d.text()
+    d
+}
+
+pub fn Model.tree(m: Model) -> Tree { m.desk.layouts[m.desk.at].tree.clone() }
+
+/// The layout file: what's open, the theme and the lock, then a line for each
+/// layout that isn't as it shipped. A line is its name, its saved tree and, when
+/// that has unsaved changes, the tree on screen.
+pub fn Desk.text(d: Desk) -> str {
+    let out = "@open\t${d.layouts[d.at].name}\n@theme\t${if d.daylight { "daylight" } else { "dark" }}\n"
+    if d.locked { out.push("@lock\ton\n") }
+    for l in d.layouts {
+        let (saved, tree) = (l.saved.text(), l.tree.text())
+        if l.home == saved && tree == saved { continue }
+        out.push("${l.name}\t$saved")
+        if tree != saved { out.push("\t$tree") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Reads a layout file over the presets. Lines that don't read are skipped, so
+/// a damaged or empty file still opens on Classic.
+pub fn load_layouts(mut m: Model, src: str) {
+    let open = ""
+    for line in src.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { continue }
+        match f[0] {
+            "@open" => open = f[1].clone()
+            "@theme" => m.desk.daylight = f[1] == "daylight"
+            "@lock" => m.desk.locked = f[1] == "on"
+            _ => {
+                let name = clean_name(f[0])
+                let .Ok(saved) = try parse_tree(f[1]) else { continue }
+                let tree = if f.len() > 2 { parse_tree(f[2]) ?? saved.clone() } else { saved.clone() }
+                if (m.desk.layouts.find_index { l => l.name == name }) is .Some(i) {
+                    m.desk.layouts[i].saved = saved
+                    m.desk.layouts[i].tree = tree
+                } else if !name.is_empty() && m.desk.layouts.len() < LAYOUTS_MAX { m.desk.layouts.push(Layout { name, saved, tree }) }
+            }
+        }
+    }
+    m.desk.at = m.desk.layouts.find_index { l => l.name == open } ?? 0
+    m.desk.old = m.tree()
+    m.desk.kept = m.desk.text()
+    sync_studio(mut m)
+}
+
+/// Writes the layout file when something in it changed, but not mid-gesture.
+pub fn keep_desk(mut m: Model, mut out: Vec<Cmd>) {
+    if m.desk.drag.is_some() || m.desk.grip.is_some() || m.desk.palette { return }
+    let text = m.desk.text()
+    if text == m.desk.kept { return }
+    m.desk.kept = text.clone()
+    out.push(.Layouts(text))
+}
+
+/// Studio Mode is on exactly while the layout has a Preview pane.
+pub fn sync_studio(mut m: Model) {
+    let on = m.desk.layouts[m.desk.at].tree.has(.Preview)
+    if on == m.studio { return }
+    m.studio = on
+    if on && (m.preview.is_empty() || m.preview == m.program) { m.preview = next_preview(m) }
+}
+
+/// Changes the open layout in place, so its panes travel to where they go.
+priv fn change(mut m: Model, edit: |mut Tree| -> bool) -> bool {
+    let before = m.desk.layouts[m.desk.at].tree.clone()
+    let changed = edit(mut m.desk.layouts[m.desk.at].tree)
+    if changed { m.desk.old = before }
+    changed
+}
+
+/// Shows the open layout as a whole new one: every pane where it belongs at once.
+priv fn renew(mut m: Model) {
+    m.desk.old = m.tree()
+    m.desk.epoch += 1
+    m.desk.grip = .None
+    m.desk.drag = .None
+}
+
+priv fn open_layout(mut m: Model, i: u64) {
+    if i >= m.desk.layouts.len() || i == m.desk.at { return }
+    m.desk.at = i
+    renew(mut m)
+}
+
+priv fn focus_on(mut m: Model, d: Dock) {
+    let t = m.desk.layouts[m.desk.at].tree
+    if t.leaf_of(d) is .Some(i) { m.desk.focus = t.nodes[i].id }
+}
+
+/// The pane in use, or the first one when it isn't in this layout.
+priv fn focused(m: Model) -> u64 {
+    let t = m.desk.layouts[m.desk.at].tree
+    if t.leaf(m.desk.focus).is_some() { m.desk.focus } else { t.nodes[t.order()[0]].id }
+}
+
+/// Puts Preview beside Program, or takes it away again.
+pub fn toggle_studio(mut m: Model) {
+    let on = m.studio
+    let _ = change(mut m) { mut t =>
+        if on { t.remove(.Preview) } else {
+            let id = if t.leaf_of(.Program) is .Some(i) { t.nodes[i].id } else { t.nodes[t.order()[0]].id }
+            t.split(.Preview, id, .Left, 0.5)
+        }
+    }
+    sync_studio(mut m)
+}
+
+/// A name the layout file can hold: one line, no tabs, not a setting.
+priv fn clean_name(want: str) -> str {
+    let out = ""
+    for c in want.replace("\t", " ").replace("\n", " ").trim().chars() {
+        if out.is_empty() && (c == '@' || c == ' ') { continue }
+        if out.len() >= 40 { break }
+        out.push_char(c)
+    }
+    out.trim().clone()
+}
+
+/// `want`, with a number after it when another layout has that name.
+priv fn free_name(m: Model, want: str, but: Option<u64>) -> str {
+    let base = clean_name(want)
+    if base.is_empty() { base = "Layout ${m.desk.layouts.len() + 1}" }
+    let name = base.clone()
+    let n = 2u64
+    while (m.desk.layouts.find_index { l => l.name == name }) is .Some(i) && but != .Some(i) { name = "$base $n"; n += 1 }
+    name
+}
+
+priv fn ask_name(mut m: Model, what: Naming, name: str) {
+    m.desk.naming = what
+    m.desk.draft = name.clone()
+    m.desk.titling = m.desk.palette
+    m.desk.focus_next = true
+}
+
+/// Gives the typed name to what's on screen. A new layout leaves the one it came from as it was saved.
+priv fn named(mut m: Model) {
+    let at = m.desk.at
+    if m.desk.naming is .Rename {
+        if m.desk.layouts[at].home.is_empty() && !clean_name(m.desk.draft).is_empty() { m.desk.layouts[at].name = free_name(m, m.desk.draft, .Some(at)) }
+    } else if m.desk.layouts.len() < LAYOUTS_MAX {
+        let name = free_name(m, m.desk.draft, .None)
+        let tree = m.tree()
+        m.desk.layouts[at].tree = m.desk.layouts[at].saved.clone()
+        m.desk.layouts.push(Layout { name, saved: tree.clone(), tree })
+        m.desk.at = m.desk.layouts.len() - 1
+    } else { m.note = "Delete a layout to make room for another" }
+    m.desk.naming = .None
+    m.desk.palette = false
+}
+
+pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
+    let fixed = m.desk.locked
+    match move msg {
+        .Show(d) => { let _ = change(mut m) { mut t => t.show(d) }; focus_on(mut m, d) }
+        .Focus(id) => m.desk.focus = id
+        .Drag { dock, x, y } => { if !fixed { m.desk.drag = .Some(Drag { dock, x, y }); m.desk.menu = .None } }
+        .Drop(to) => {
+            let .Some(d) = m.desk.drag else { return }
+            m.desk.drag = .None
+            if to is .Some(target) && (change(mut m) { mut t => t.land(d.dock, target) }) { focus_on(mut m, d.dock) }
+        }
+        .Grab { node, at, total } => {
+            let t = m.desk.layouts[m.desk.at].tree
+            if !fixed && node < t.nodes.len() && at + 1 < t.nodes[node].sizes.len() {
+                m.desk.grip = .Some(Grip { node, at, a: t.nodes[node].sizes[at], b: t.nodes[node].sizes[at + 1], total })
+            }
+        }
+        .Slide(by) => { if m.desk.grip is .Some(g) { m.desk.layouts[m.desk.at].tree.resize(g.node, g.at, g.a, g.b, by, g.total) } }
+        .Release => m.desk.grip = .None
+        .Edit => {
+            m.desk.menu = .None
+            if fixed { m.note = "The layout is locked" } else { m.desk.edit = !m.desk.edit }
+        }
+        .Lock => { m.desk.locked = !fixed; m.desk.edit = false }
+        .Layouts => { m.desk.menu = if m.desk.menu is .Layouts { .None } else { .Layouts }; m.desk.palette = false; m.desk.naming = .None }
+        .Add { spot, hang } => {
+            if fixed { return }
+            m.desk.menu = if m.desk.menu is .Add && m.desk.spot == spot { .None } else { .Add }
+            m.desk.palette = false
+            m.desk.spot = spot
+            m.desk.there = [d for d in DOCKS if m.desk.layouts[m.desk.at].tree.has(d)]
+            m.desk.hang = hang
+        }
+        .CloseMenu => {
+            m.desk.menu = .None
+            m.desk.naming = .None
+            if m.desk.palette { let back = m.desk.back; open_layout(mut m, back); m.desk.palette = false }
+        }
+        .Pick { dock: d, share } => {
+            let spot = Target { share, ..m.desk.spot }
+            m.desk.menu = .None
+            let _ = change(mut m) { mut t => t.land(d, spot) }
+            focus_on(mut m, d)
+        }
+        .Toggle(d) => { if !fixed { reveal(mut m, d, true) } }
+        .Remove(d) => { if !fixed { let _ = change(mut m) { mut t => t.remove(d) } } }
+        .Open(i) => { open_layout(mut m, i); m.desk.menu = .None; m.desk.naming = .None; m.desk.palette = false }
+        .Save => m.desk.layouts[m.desk.at].saved = m.tree()
+        .Revert => { m.desk.layouts[m.desk.at].tree = m.desk.layouts[m.desk.at].saved.clone(); renew(mut m) }
+        .Reset => {
+            let home = parse_tree(m.desk.layouts[m.desk.at].home) ?? return
+            m.desk.layouts[m.desk.at].saved = home.clone()
+            m.desk.layouts[m.desk.at].tree = home
+            renew(mut m)
+        }
+        .Forget => {
+            let i = m.desk.at
+            if !m.desk.layouts[i].home.is_empty() { return }
+            let _ = m.desk.layouts.remove(i) ?? return
+            m.desk.at = 0
+            m.desk.back = 0
+            renew(mut m)
+        }
+        .Name => ask_name(mut m, .New, "")
+        .Rename => {
+            let l = m.desk.layouts[m.desk.at].clone()
+            if l.home.is_empty() { ask_name(mut m, .Rename, l.name) }
+        }
+        .Draft(s) => m.desk.draft = s
+        .Named => named(mut m)
+        .Palette => {
+            if m.desk.palette { let back = m.desk.back; open_layout(mut m, back); m.desk.palette = false; return }
+            m.desk.palette = true
+            m.desk.titling = false
+            m.desk.naming = .None
+            m.desk.menu = .None
+            m.desk.back = m.desk.at
+            m.desk.query = ""
+            m.desk.sel = 0
+            m.desk.list = commands(m, "")
+            m.desk.focus_next = true
+        }
+        .Query(q) => {
+            m.desk.list = commands(m, q)
+            m.desk.query = q
+            m.desk.sel = 0
+            // Only the arrows try a layout on: typing past one shouldn't rearrange the window.
+            let back = m.desk.back
+            open_layout(mut m, back)
+        }
+        .Step(by) => {
+            let n = m.desk.list.len().to_i64()
+            if n > 0 { m.desk.sel = ((m.desk.sel.to_i64() + by + n) % n).to_u64() }
+            // The window behind wears the selected layout.
+            let to = if m.desk.sel < m.desk.list.len() { m.desk.list[m.desk.sel].layout ?? m.desk.back } else { m.desk.back }
+            open_layout(mut m, to)
+        }
+        .Run(i) => { m.desk.sel = i; run_command(mut m, mut out) }
+        .Enter => { if m.desk.naming is .None { run_command(mut m, mut out) } else { named(mut m) } }
+        .Escape => {
+            if m.desk.drag.is_some() { m.desk.drag = .None }
+            else if !(m.desk.naming is .None) { m.desk.naming = .None; m.desk.titling = false; m.desk.focus_next = m.desk.palette }
+            else if m.desk.palette { let back = m.desk.back; open_layout(mut m, back); m.desk.palette = false }
+            else if !(m.desk.menu is .None) { m.desk.menu = .None }
+            else if !(m.desk.ask is .None) { m.desk.ask = .None }
+            else { m.desk.edit = false }
+        }
+        .Daylight => m.desk.daylight = !m.desk.daylight
+        .Ask { ask, place } => { m.desk.ask = ask; m.desk.place = place }
+        .Never => m.desk.ask = .None
+    }
+    sync_studio(mut m)
+}
+
+/// The field that was just opened, once; the host gives it the keyboard.
+pub fn take_focus(mut m: Model, app: ui.Id) -> Option<ui.Id> {
+    if !m.desk.focus_next { return .None }
+    m.desk.focus_next = false
+    let row = if m.desk.palette { app.child("palette").child("box").child("in").child("top") } else { app.child("layouts").child("box").child("in").child("acts") }
+    .Some(row.child("field"))
+}
+
+/// Shows a dock wherever it is, or adds it as a tab of the pane in use; with
+/// `toggle`, a dock already on show closes instead.
+pub fn reveal(mut m: Model, d: Dock, toggle: bool) {
+    let t = m.tree()
+    let near = if t.leaf(m.desk.focus).is_some() { m.desk.focus } else { t.pane_of(.Program) }
+    let _ = change(mut m) { mut t => if !t.has(d) { t.settle(d, near) } else if toggle { t.remove(d) } else { t.show(d) } }
+    sync_studio(mut m)
+}
+
+priv fn run_command(mut m: Model, mut out: Vec<Cmd>) {
+    if m.desk.sel >= m.desk.list.len() { return }
+    let c = m.desk.list[m.desk.sel].clone()
+    let to = c.layout ?? m.desk.back
+    open_layout(mut m, to)
+    m.desk.palette = c.stays
+    if c.msg is .Nop { return }
+    for x in move update(mut m, c.msg.clone()) { out.push(move x) }
+}
+
+/// One row of the command palette.
+pub struct Command { pub title: str, pub kind: str = "", pub symbol: str = "", pub keys: str = "", pub layout: Option<u64> = .None, pub msg: Msg = Msg.Nop, pub stays: bool = false }
+
+priv fn cmd(title: str, symbol: str, keys: str, move msg: Msg) -> Command { Command { title: title.clone(), symbol: symbol.clone(), keys: keys.clone(), msg } }
+
+/// Everything the palette can do, filtered by `query`: whole words first, then
+/// anything containing it. Layouts lead when nothing is typed.
+pub fn commands(m: Model, query: str) -> Vec<Command> {
+    let all: Vec<Command> = []
+    // The layout you're in comes first, so an arrow or two reaches its neighbours.
+    let count = m.desk.layouts.len()
+    let from = if m.desk.palette { m.desk.back } else { m.desk.at }
+    for k in 0..count {
+        let i = (k + from) % count
+        all.push(Command { title: m.desk.layouts[i].name.clone(), kind: "Layout", keys: if i < 9 { "⌃${i + 1}" } else { "" }, layout: .Some(i) })
+    }
+    let l = m.desk.layouts[from]
+    if l.edited() {
+        all.push(cmd("Save layout", "square.and.arrow.down", "", .Desk(.Save)))
+        all.push(cmd("Revert layout", "arrow.uturn.backward", "", .Desk(.Revert)))
+    }
+    all.push(Command { stays: true, ..cmd("Save layout as…", "square.and.arrow.down", "", .Desk(.Name)) })
+    if l.home.is_empty() {
+        all.push(Command { stays: true, ..cmd("Rename layout…", "pencil", "", .Desk(.Rename)) })
+        all.push(cmd("Delete layout", "trash", "", .Desk(.Forget)))
+    } else if l.saved.text() != l.home { all.push(cmd("Reset ${l.name} layout", "arrow.counterclockwise", "", .Desk(.Reset))) }
+    if !m.desk.locked {
+        all.push(cmd(if m.desk.edit { "Finish editing layout" } else { "Edit layout" }, "square.grid.2x2", "⌘E", .Desk(.Edit)))
+        let pane = focused(m)
+        all.push(cmd("Split pane right", "rectangle.split.2x1", "", .Desk(.Add { spot: Target { pane, zone: .Right }, hang: .None })))
+        all.push(cmd("Split pane down", "rectangle.split.1x2", "", .Desk(.Add { spot: Target { pane, zone: .Bottom }, hang: .None })))
+    }
+    all.push(cmd(if m.desk.locked { "Unlock layout" } else { "Lock layout" }, if m.desk.locked { "lock.open" } else { "lock" }, "", .Desk(.Lock)))
+    all.push(cmd("Toggle Daylight theme", "sun.max", "", .Desk(.Daylight)))
+    let recording = !(m.rec is .Idle)
+    all.push(cmd(if recording { "Stop recording" } else { "Start recording" }, "record.circle", "⌘R", if recording { .StopRecord } else { .Record }))
+    if recording { all.push(cmd(if m.rec is .Paused { "Resume recording" } else { "Pause recording" }, "pause", "", .Pause)) }
+    let live = !(m.stream is .Offline || m.stream is .Failed)
+    all.push(cmd(if live { "End stream" } else { "Go live" }, "dot.radiowaves.left.and.right", "", .Desk(.Ask { ask: if live { .EndLive } else { .Live }, place: .Bar })))
+    all.push(cmd(if m.covered { "Uncover program" } else { "Cover program" }, "eye.slash", "", .Cover))
+    if m.can_replay() { all.push(cmd("Save replay", "gobackward.30", "", .Replay)) }
+    if m.mode is .Live { all.push(cmd(if m.replay_running { "Stop replay buffer" } else { "Start replay buffer" }, "gobackward.30", "", .ReplayToggle)) }
+    all.push(cmd(if m.fades { "Cut between scenes" } else { "Fade between scenes" }, "square.on.square", "", .Fades(!m.fades)))
+    all.push(cmd(if m.studio { "Leave Studio Mode" } else { "Studio Mode" }, "rectangle.on.rectangle", "", .Studio))
+    if m.studio { all.push(cmd("Take", "arrow.right", "⌘↩", .Take)) }
+    for i in 0..m.scenes.len() {
+        all.push(Command { kind: "Scene", ..cmd("Switch scene: ${m.scenes[i].name}", "square.stack", if i < 9 { "⌘${i + 1}" } else { "" }, .Select(m.scenes[i].id.clone())) })
+    }
+    if !m.desk.locked {
+        for d in DOCKS { if !l.tree.has(d) { all.push(Command { kind: "Pane", ..cmd("Add ${d.title()}", d.symbol(), "", .Desk(.Toggle(d))) }) } }
+    }
+    all.push(cmd("Slides operator", "rectangle.stack", "", .Slides))
+    all.push(cmd("Connect accounts, phones and remotes", "link", "", .Connect))
+    all.push(cmd("Browse templates", "square.on.square.dashed", "", .Templates))
+    if can_undo(m) { all.push(cmd("Undo", "arrow.uturn.backward", "⌘Z", .Undo)) }
+    let words = [w.clone() for w in std.text.ascii_lower_str(query).split(" ") if !w.is_empty()]
+    if words.is_empty() { return all }
+    let best: Vec<Command> = []
+    let rest: Vec<Command> = []
+    for c in all {
+        let text = " ${std.text.ascii_lower_str(c.title)} ${std.text.ascii_lower_str(c.kind)}"
+        if !(words.all { w => text.contains(w) }) { continue }
+        if (words.all { w => text.contains(" $w") }) { best.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    for c in rest { best.push(c.clone()) }
+    best
+}
+
+test "a window opens on Classic, and layouts open whole with Studio Mode following the Preview pane" {
+    let m = demo()
+    assert !m.studio && m.desk.layouts.len() == 6 && m.desk.layouts[m.desk.at].name == "Classic"
+    let _ = update(mut m, .Desk(.Open(2)))
+    assert m.studio && m.preview != m.program && m.desk.epoch == 1 && m.desk.old.text() == m.tree().text()
+    let _ = update(mut m, .Studio)
+    assert !m.studio && !m.tree().has(.Preview) && m.desk.epoch == 1
+    let _ = update(mut m, .Desk(.Revert))
+    assert m.studio && !m.desk.layouts[2].edited()
+}
+
+test "layouts save under a name, rename, reset and delete, and presets always stay" {
+    let m = demo()
+    let _ = update(mut m, .Desk(.Add { spot: Target { pane: Dock.Program.ix(), zone: .Right }, hang: .None }))
+    assert m.desk.menu is .Add
+    let _ = update(mut m, .Desk(.Pick { dock: .Vertical, share: 0.24 }))
+    assert m.desk.menu is .None && m.tree().shows(.Vertical) && m.desk.layouts[0].edited()
+    let _ = update(mut m, .Desk(.Name))
+    let _ = update(mut m, .Desk(.Draft(" @Two\tup ")))
+    let out = update(mut m, .Desk(.Named))
+    assert m.desk.at == 6 && m.desk.layouts[6].name == "Two up" && !m.desk.layouts[6].edited() && !m.desk.layouts[0].edited()
+    assert !m.desk.layouts[0].tree.has(.Vertical) && out.len() == 1
+    let _ = update(mut m, .Desk(.Rename))
+    assert m.desk.draft == "Two up"
+    let _ = update(mut m, .Desk(.Draft("Studio")))
+    let _ = update(mut m, .Desk(.Named))
+    assert m.desk.layouts[6].name == "Studio 2" && m.desk.layouts.len() == 7
+    let _ = update(mut m, .Desk(.Forget))
+    assert m.desk.layouts.len() == 6 && m.desk.at == 0
+    let _ = update(mut m, .Desk(.Forget))
+    let _ = update(mut m, .Desk(.Rename))
+    assert m.desk.layouts.len() == 6 && m.desk.naming is .None
+    let _ = update(mut m, .Desk(.Remove(.Chat)))
+    let _ = update(mut m, .Desk(.Save))
+    assert !m.desk.layouts[0].edited() && !m.tree().has(.Chat)
+    let _ = update(mut m, .Desk(.Reset))
+    assert m.tree().has(.Chat) && m.tree().text() == m.desk.layouts[0].home
+}
+
+test "the layout file brings back the open layout, unsaved changes, the theme and the lock" {
+    let m = demo()
+    assert update(mut m, .Desk(.Open(1))).len() == 1 && update(mut m, .Desk(.Focus(3))).is_empty()
+    let _ = update(mut m, .Desk(.Name))
+    let _ = update(mut m, .Desk(.Draft("Church late")))
+    let _ = update(mut m, .Desk(.Named))
+    let _ = update(mut m, .Desk(.Remove(.Slides)))
+    let _ = update(mut m, .Desk(.Daylight))
+    let _ = update(mut m, .Desk(.Lock))
+    let again = demo()
+    load_layouts(mut again, m.desk.kept)
+    assert again.desk.at == 6 && again.desk.daylight && again.desk.locked && again.desk.layouts[6].edited()
+    assert again.tree().text() == m.tree().text() && again.desk.text() == m.desk.kept
+    let bad = demo()
+    load_layouts(mut bad, "junk\n@open\tGone\nMine\trow{50 chat; 50 nonsense}\n\tchat\n")
+    assert bad.desk.at == 0 && bad.desk.layouts.len() == 6 && bad.desk.kept == demo().desk.kept
+}
+
+test "a locked layout can't be dragged, split or closed, but its tabs and layouts still switch" {
+    let m = demo()
+    let _ = update(mut m, .Desk(.Lock))
+    let before = m.tree().text()
+    let moves: Vec<DeskMsg> = [DeskMsg.Drag { dock: .Chat, x: 1.0, y: 1.0 }, DeskMsg.Grab { node: m.tree().root, at: 0, total: 800.0 }, DeskMsg.Slide(90.0), DeskMsg.Remove(.Chat),
+        DeskMsg.Toggle(.Mixer), DeskMsg.Edit, DeskMsg.Add { spot: Target { pane: 0, zone: .Right }, hang: .None }]
+    for x in move moves { let _ = update(mut m, .Desk(move x)) }
+    assert m.tree().text() == before && m.desk.drag.is_none() && m.desk.grip.is_none() && !m.desk.edit && m.desk.menu is .None
+    assert commands(m, "split pane").is_empty() && commands(m, "unlock")[0].title == "Unlock layout"
+    let _ = update(mut m, .Desk(.Show(.Stats)))
+    assert m.tree().shows(.Stats)
+    let _ = update(mut m, .Desk(.Open(3)))
+    assert m.desk.at == 3
+}
+
+test "a pane opened from a menu never covers the Program" {
+    for i in 0..6 {
+        for d in [Dock.Outputs, Dock.Advisor, Dock.Slides, Dock.Vertical, Dock.Preview] {
+            let m = demo()
+            let _ = update(mut m, .Desk(.Open(i)))
+            reveal(mut m, d, false)
+            assert m.tree().shows(d) && m.tree().shows(.Program)
+        }
+    }
+}
+
+test "the palette filters as you type, wears the layout you're on, and closes looking as it did" {
+    let m = demo()
+    let _ = update(mut m, .Desk(.Palette))
+    let _ = update(mut m, .Desk(.Step(1)))
+    assert m.desk.at == 1
+    let _ = update(mut m, .Desk(.Query("ven")))
+    assert m.desk.at == 0 && m.desk.list[0].layout == .Some(5)
+    let _ = update(mut m, .Desk(.Query("")))
+    let _ = update(mut m, .Desk(.Step(2)))
+    let _ = update(mut m, .Desk(.Enter))
+    assert !m.desk.palette && m.desk.at == 2 && m.desk.sel == 2 && m.desk.list[2].layout == .Some(2)
+    let _ = update(mut m, .Desk(.Palette))
+    let _ = update(mut m, .Desk(.Step(1)))
+    let _ = update(mut m, .Desk(.Escape))
+    assert !m.desk.palette && m.desk.at == 2
+    for (typed, want) in [("day", "Toggle Daylight theme"), ("split right", "Split pane right"), ("save lay", "Save layout as…"), ("start rec", "Start recording"), ("scene cam", "Switch scene: Camera")] {
+        let got = commands(m, typed)
+        assert !got.is_empty() && got[0].title == want
+    }
+    assert commands(m, "zzz").is_empty()
+    let _ = update(mut m, .Desk(.Layouts))
+    let _ = update(mut m, .Desk(.Palette))
+    assert m.desk.menu is .None
+    let _ = update(mut m, .Desk(.Query("save layout")))
+    let _ = update(mut m, .Desk(.Enter))
+    assert m.desk.palette && m.desk.titling
+    let _ = update(mut m, .Desk(.Draft("Mine")))
+    let _ = update(mut m, .Desk(.Enter))
+    assert !m.desk.palette && m.desk.titling && m.desk.layouts[m.desk.at].name == "Mine"
+}
+
+test "the last pane stays, and a tab dropped outside every pane goes home" {
+    let m = demo()
+    for d in DOCKS { let _ = update(mut m, .Desk(.Remove(d))) }
+    assert m.tree().order().len() == 1
+    let before = m.tree().text()
+    let _ = update(mut m, .Desk(.Drag { dock: .Advisor, x: 1.0, y: 1.0 }))
+    let _ = update(mut m, .Desk(.Drop(.None)))
+    assert m.desk.drag.is_none() && m.tree().text() == before
+}

@@ -7,19 +7,25 @@ pub const VERSION: str = "0.0.18"
 @derive(Copy, Eq, Show) pub enum Mode { Demo, Live }
 @derive(Copy, Eq, Show) pub enum Rec { Idle, Recording, Paused }
 @derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed }
-@derive(Copy, Eq, Show) pub enum Sheet { None, Advisor, Templates, Outputs, Connect, Slides }
+@derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides }
 
 pub struct Scene { pub id: str, pub name: str }
 pub struct Source { pub id: str, pub name: str, pub kind: str, pub visible: bool = true, pub locked: bool = false, pub opacity: f32 = 1.0 }
-pub struct Channel { pub meter_row: u32 = 0, pub id: str, pub name: str, pub gain_db: f32 = 0.0, pub muted: bool = false, pub level_db: f32 = -60.0 }
+pub struct Channel { pub meter_row: u32 = 0, pub id: str, pub name: str, pub gain_db: f32 = 0.0, pub muted: bool = false,
+    pub level_db: f32 = -60.0, pub right_db: f32 = -60.0, pub peak_db: f32 = -60.0, pub peak_ms: u64 = 0 }
 pub struct ChatLine { pub id: str, pub site: str, pub author: str, pub color: u32, pub text: str }
 pub struct Pending { pub id: u64, pub method: str }
+pub struct Edit { pub patch: std.json.Value, pub message: str }
 
+/// The show's numbers; one the daemon doesn't report stays empty.
 @derive(Copy)
 pub struct Stats {
-    pub fps: f32 = 60.0, pub cpu: f32 = 0.0, pub dropped: u64 = 0, pub frames: u64 = 0,
-    pub kbps: u64 = 0, pub disk_free_gb: u64 = 0, pub disk_minutes: u64 = 0,
+    pub fps: Option<f32> = .None, pub cpu: Option<f32> = .None, pub frame_ms: Option<f32> = .None, pub dropped: Option<u32> = .None,
+    pub kbps: Option<u32> = .None, pub disk_free_gb: Option<u32> = .None,
 }
+
+/// Frames made by a moment of a recording or a stream.
+@derive(Copy) pub struct Counted { pub frames: u64 = 0, pub secs: f64 = 0.0 }
 
 /// What Undo puts back in the sample show; a live daemon keeps its own history.
 pub struct Backup {
@@ -44,6 +50,13 @@ pub struct Model {
     pub rec_ms: u64 = 0
     pub rec_since_ms: u64 = 0
     pub stream: Stream = .Offline
+    pub live_since_ms: u64 = 0
+    /// The scene a transition is leaving, and when it started.
+    pub leaving: str = ""
+    pub fade_ms: u64 = 0
+    /// Whether scenes fade into each other, and for how long.
+    pub fades: bool = true
+    pub fade_len: u64 = 300
     pub covered: bool = false
     pub markers: u64 = 0
     pub splits: u64 = 0
@@ -51,6 +64,12 @@ pub struct Model {
     pub replays: u64 = 0
     pub added: u64 = 0
     pub stats: Stats = Stats {}
+    /// Recent frame times and bitrates, newest last.
+    pub frames: Vec<f32> = []
+    pub rates: Vec<f32> = []
+    /// The frame count and clock at the last reading, for the rate between two.
+    pub counted: Vec<Counted> = []
+    pub desk: Desk = new_desk()
     pub setup: isocast.advisor.Snapshot = isocast.advisor.Snapshot {}
     pub raw: std.json.Value = std.json.Value.Null
     pub revision: u64 = 0
@@ -68,6 +87,9 @@ pub struct Model {
     pub have_previous: bool = false
     pub chat_after: u64 = 0
     pub chat_until: u64 = 0
+    /// When chat was last asked for; a burst waits for the next turn instead of asking per message.
+    pub chat_ms: u64 = 0
+    pub chat_late: bool = false
     pub pinned: str = ""
     pub screens: Vec<Screen> = []
     pub projector_api: bool = false
@@ -88,6 +110,8 @@ pub struct Model {
     pub meter_shm: str = ""
     pub connected: bool = false
     pub pending: Vec<Pending> = []
+    /// Setup edits waiting for the daemon to answer the one before.
+    pub edits: Vec<Edit> = []
     pub next_id: u64 = 1
     pub now_ms: u64 = 0
 }
@@ -96,16 +120,16 @@ pub enum Msg {
     Studio, Select(str), Take, Cut, AddScene,
     Visible(str), Lock(str), PickSource(str), Opacity { id: str, value: f32, commit: bool }, AddSource, RemoveSource,
     Mute(str), Gain { id: str, db: f32, commit: bool },
-    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, ReplayToggle, Undo,
-    Advisor, Templates, Outputs, Connect, Slides, Close, Nop, Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
+    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, ReplayToggle, Fades(bool), Undo,
+    Advisor, Templates, Outputs, Connect, Slides, Close, Nop, Desk(DeskMsg), Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
     Chat(chat.Event), ChatRefresh, Pin(str), Unpin,
     ScreenMode { id: str, mode: display.Mode }, Projector(str), KeepRunning, CueFire(str), CueHold, CueCancel(str),
     Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
     ConnectTab(ConnectTab), Remote(RemoteMsg), Slide(SlideMsg),
-    Reply(str), Readable, Clock, Quit,
+    Reply(str), Readable, Relink, Clock, Poll, Keep, Quit,
 }
 
-pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Quit }
+pub enum Cmd { Call { id: u64, method: str, params: std.json.Value }, Layouts(str), Quit }
 
 pub fn Model.find_scene(m: Model, id: str) -> Option<u64> { m.scenes.find_index { s => s.id == id } }
 pub fn Model.find_source(m: Model, id: str) -> Option<u64> { m.sources.find_index { s => s.id == id } }
@@ -114,7 +138,9 @@ pub fn Model.scene_name(m: Model, id: str) -> str {
     if m.find_scene(id) is .Some(i) { m.scenes[i].name.clone() } else { "No scene" }
 }
 
-pub fn Model.on_air(m: Model) -> bool { !(m.rec is .Idle) || m.stream is .Live }
+
+/// Whether there's a replay buffer to save from.
+pub fn Model.can_replay(m: Model) -> bool { m.mode is .Demo || m.replay_running }
 
 pub fn Model.elapsed_ms(m: Model) -> u64 {
     if m.rec is .Recording { m.rec_ms + m.now_ms.saturating_sub(m.rec_since_ms) } else { m.rec_ms }
@@ -130,7 +156,7 @@ pub fn demo_at(now_ms: u64) -> Model {
         scenes: [
             Scene { id: "starting", name: "Starting soon" }, Scene { id: "live", name: "Live" },
             Scene { id: "camera", name: "Camera" }, Scene { id: "screen", name: "Screen and camera" },
-            Scene { id: "brb", name: "Be right back" }, Scene { id: "ending", name: "Ending" },
+            Scene { id: "brb", name: "Be right back" }, Scene { id: "ending", name: "Audio edit" },
         ],
         program: "live", preview: "screen",
         sources: [
@@ -143,10 +169,10 @@ pub fn demo_at(now_ms: u64) -> Model {
         channels: [
             Channel { id: "mic", name: "Microphone", gain_db: 0.0, level_db: -14.0 },
             Channel { id: "desktop", name: "Desktop audio", gain_db: -6.0, level_db: -22.0 },
-            Channel { id: "music", name: "Music", gain_db: -18.0, muted: true },
+            Channel { id: "music", name: "Music", gain_db: -18.0, level_db: -28.0 },
             Channel { id: "program", name: "Program", level_db: -9.0 },
         ],
-        stats: Stats { fps: 60.0, cpu: 7.4, kbps: 6000, disk_free_gb: 412, disk_minutes: 581 },
+        stats: Stats { fps: .Some(60.0), cpu: .Some(7.4), frame_ms: .Some(4.2), dropped: .Some(0u32), kbps: .Some(6000u32), disk_free_gb: .Some(412u32) },
         setup: demo_setup(),
         templates: isocast.templates.list(),
         screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(), remote: demo_remote(),
@@ -155,6 +181,7 @@ pub fn demo_at(now_ms: u64) -> Model {
     for e in demo_chat() { let _ = m.hub.push(e) }
     sync_chat(mut m)
     demo_cues(mut m)
+    open_service(mut m)
     m
 }
 
@@ -199,6 +226,12 @@ pub fn demo_chat() -> Vec<chat.Event> {
         line("c3", .Twitch, "pixelfern", 0x3dcb63u32, "audio is perfect today"),
         line("c4", .Kick, "rtz", 0xff8f3fu32, "is the VOD going up tonight?"),
         line("c5", .Twitch, "mara_k", 0x9a7dffu32, "pin the schedule pls"),
+        line("c6", .YouTube, "Jonas B", 0xf2a65au32, "how are you capturing the second machine?"),
+        line("c7", .Twitch, "softclip", 0xff7ab2u32, "that crossfade was clean"),
+        line("c8", .Twitch, "pixelfern", 0x3dcb63u32, "clip that"),
+        line("c9", .YouTube, "Ines Rocha", 0x54d3c2u32, "watching from Porto, hi everyone"),
+        line("c10", .Kick, "rtz", 0xff8f3fu32, "team 27 all the way"),
+        line("c11", .Twitch, "halfstop", 0x9fc75au32, "what lens is on the desk cam?"),
     ]
 }
 
@@ -213,24 +246,44 @@ pub fn sync_chat(mut m: Model) {
     for e in page.entries {
         if e is .Chat(msg) {
             m.chat.push(ChatLine { id: msg.id.clone(), site: msg.site.label(), author: msg.author.display_name.clone(),
-                color: msg.author.color_rgb ?? DIM, text: msg.text.clone() })
+                color: msg.author.color_rgb ?? 0xbbbbbbu32, text: msg.text.clone() })
         }
     }
     m.pinned = if m.hub.pinned() is .Some(p) { p.id.clone() } else { "" }
 }
 
-priv fn next_preview(m: Model) -> str {
+pub fn next_preview(m: Model) -> str {
     for s in m.scenes { if s.id != m.program { return s.id.clone() } }
     m.program.clone()
 }
 
-priv fn take(mut m: Model, mut out: Vec<Cmd>, transition: str) {
+priv fn leave(mut m: Model, scene: str) {
+    if !m.fades { return }
+    m.leaving = scene.clone()
+    m.fade_ms = m.now_ms
+}
+
+/// How far a transition into the program scene has got, 0 to 1.
+pub fn Model.fade_t(m: Model) -> f32 {
+    if m.leaving.is_empty() { return 1.0 }
+    std.num.min(m.now_ms.saturating_sub(m.fade_ms).to_f32() / std.num.max(m.fade_len, 1).to_f32(), 1.0)
+}
+
+priv fn transition(m: Model, fade: bool) -> std.json.Value { jo([("kind", js(if fade { "fade" } else { "cut" })), ("duration_ms", jn(if fade { m.fade_len } else { 0 }))]) }
+
+/// Whether the setup says how to get to this scene, so the daemon should decide.
+priv fn has_change(m: Model, id: str) -> bool {
+    if isocast.proto.get(m.raw, "transition").is_object() { return true }
+    isocast.proto.items(isocast.proto.get(m.raw, "scenes")).any { s => isocast.proto.text(s, "id", "") == id && (!isocast.proto.get(s, "transition").is_null() || !isocast.proto.get(s, "transition_from").is_null()) }
+}
+
+priv fn take(mut m: Model, mut out: Vec<Cmd>, fade: bool) {
     if m.preview.is_empty() || m.preview == m.program { return }
     let old = m.program.clone()
     m.program = m.preview.clone()
+    if fade { leave(mut m, old) }
     m.preview = old
-    let ms = if transition == "fade" { 300u64 } else { 0u64 }
-    call(mut m, mut out, "take", jo([("transition", jo([("kind", js(transition)), ("duration_ms", jn(ms))]))]))
+    call(mut m, mut out, "take", jo([("transition", transition(m, fade))]))
 }
 
 /// Saves the show for Undo, keeping the last twenty edits.
@@ -326,28 +379,63 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
     patch(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("audio", audio)])]))]), "Mixer: ${c.name}")
 }
 
+/// Applies one message and returns the daemon calls to make for it.
 pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
+    let studio = m.studio
+    let note = m.note.clone()
+    let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs
+    // With nobody listening, a clock that runs for no recording is worse than a plain no.
+    let orders = msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle
+    if orders && m.mode is .Live && !m.connected {
+        m.desk.ask = .None
+        m.note = "isocastd is offline"
+        m.desk.note_ms = std.num.max(m.now_ms, 1)
+        return []
+    }
+    let out = apply(mut m, move msg)
+    if m.studio && !studio && m.preview != m.program { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+    // A new note shows for a while, then clears itself.
+    if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
+    if shapes { keep_desk(mut m, mut out) }
+    out
+}
+
+pub const NOTE_MS: u64 = 4000
+
+/// How much of a timed note's time is left, 1 to 0; 0 when it isn't timed.
+pub fn Model.note_left(m: Model) -> f32 {
+    if m.desk.note_ms == 0 || m.note.is_empty() { return 0.0 }
+    1.0 - std.num.min(m.now_ms.saturating_sub(m.desk.note_ms).to_f32() / NOTE_MS.to_f32(), 1.0)
+}
+
+/// Whether the window needs a frame clock: a timed note or a transition is running.
+pub fn Model.moving(m: Model) -> bool { m.desk.note_ms > 0 || !m.leaving.is_empty() }
+
+priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     let out: Vec<Cmd> = []
     match move msg {
-        .Studio => {
-            m.studio = !m.studio
-            if m.studio && (m.preview.is_empty() || m.preview == m.program) {
-                m.preview = next_preview(m)
-                if m.preview != m.program { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
-            }
-        }
+        .Studio => toggle_studio(mut m)
+        .Desk(d) => desk_update(mut m, mut out, move d)
         .Select(id) => {
             if m.find_scene(id).is_none() { return out }
             if m.studio {
                 m.preview = id.clone()
                 call(mut m, mut out, "preview", jo([("scene", js(id))]))
-            } else {
+            } else if id != m.program {
+                let old = m.program.clone()
+                leave(mut m, old)
                 m.program = id.clone()
-                call(mut m, mut out, "switch_scene", jo([("scene", js(id))]))
+                let to = jo([("scene", js(id))])
+                if !has_change(m, id) { to = merge(to, jo([("transition", transition(m, m.fades))])) }
+                call(mut m, mut out, "switch_scene", to)
             }
         }
-        .Take => take(mut m, mut out, "fade")
-        .Cut => take(mut m, mut out, "cut")
+        .Take => { let fade = m.fades; take(mut m, mut out, fade) }
+        .Cut => take(mut m, mut out, false)
+        .Fades(on) => {
+            m.fades = on
+            patch(mut m, mut out, jo([("transition", transition(m, on))]), if on { "Fade between scenes" } else { "Cut between scenes" })
+        }
         .AddScene => add_scene(mut m, mut out)
         .Visible(id) => {
             let shown = if m.find_source(id) is .Some(i) { m.sources[i].visible } else { return out }
@@ -368,6 +456,7 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             call(mut m, mut out, "start", no_params())
         }
         .StopRecord => {
+            m.desk.ask = .None
             if m.rec is .Idle { return out }
             m.rec = .Idle
             m.rec_ms = 0
@@ -390,11 +479,14 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .Split => { if !(m.rec is .Idle) { m.splits += 1; call(mut m, mut out, "split", no_params()) } }
         .GoLive => {
+            m.desk.ask = .None
             if !(m.stream is .Offline || m.stream is .Failed) { return out }
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
+            m.live_since_ms = m.now_ms
             call(mut m, mut out, "stream_start", no_params())
         }
         .EndStream => {
+            m.desk.ask = .None
             if m.stream is .Offline { return out }
             m.stream = .Offline
             call(mut m, mut out, "stream_stop", no_params())
@@ -409,12 +501,12 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .ReplayToggle => call(mut m, mut out, if m.replay_running { "replay_stop" } else { "replay_start" }, no_params())
         .Replay => {
-            if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved" }
+            if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved, last 30 seconds"; m.desk.note_ms = std.num.max(m.now_ms, 1) }
         }
         .Undo => undo(mut m, mut out)
-        .Advisor => m.sheet = if m.sheet is .Advisor { .None } else { .Advisor }
+        .Advisor => reveal(mut m, .Advisor, false)
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
-        .Outputs => m.sheet = if m.sheet is .Outputs { .None } else { .Outputs }
+        .Outputs => reveal(mut m, .Outputs, false)
         .Connect => {
             m.sheet = if m.sheet is .Connect { .None } else { .Connect }
             if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
@@ -430,7 +522,7 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
         .Close => m.sheet = .None
-        .Nop | .Readable => {}
+        .Nop | .Readable | .Relink | .Keep => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
         .Dismiss(key) => {
             if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
@@ -442,7 +534,8 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
                 .Err(e) => m.note = e.message.clone()
             }
         }
-        .ChatRefresh => read_chat(mut m, mut out)
+        .ChatRefresh => { m.chat_late = false; read_chat(mut m, mut out) }
+        .Poll => ask(mut m, mut out, "status")
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
         .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
         .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
@@ -461,6 +554,8 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .IrlUrl(text) => m.irl.url = text.clone()
         .IrlAdd => add_phone(mut m, mut out)
         .Clock => {
+            if m.desk.note_ms > 0 && m.now_ms.saturating_sub(m.desk.note_ms) >= NOTE_MS { m.desk.note_ms = 0; m.note = "" }
+            if m.now_ms.saturating_sub(m.fade_ms) >= m.fade_len { m.leaving = "" }
             tick_cues(mut m)
             expire_pair(mut m)
         }
@@ -730,14 +825,14 @@ test "templates leave nothing for the advisor to flag, and Undo puts the show ba
         assert m.scenes.len() > 0 && m.find_scene(m.program).is_some()
         let _ = update(mut m, .Undo)
         assert m.template.is_empty() && m.collection == "Weekly Show" && m.findings.len() == 2 && m.screens.len() == 3
-        assert m.undo.is_empty() && m.note == "Undone"
+        assert m.undo.is_empty() && m.note == "Undone" && m.desk.note_ms > 0
     }
     assert demo().templates.len() == 7
 }
 
 test "chat pins in one click and a deleted message takes its pin with it" {
     let m = demo()
-    assert m.chat.len() == 5
+    assert m.chat.len() == 11
     let _ = update(mut m, .Pin("c5"))
     assert m.pinned == "c5"
     let _ = update(mut m, .Unpin)
@@ -751,7 +846,7 @@ test "chat pins in one click and a deleted message takes its pin with it" {
 
 test "chat text is sanitized before it reaches the dock" {
     let m = demo()
-    let _ = update(mut m, .Chat(line("c9", .Twitch, "x", 0xffffffu32, "hi\u{202e}there\u{0007}")))
+    let _ = update(mut m, .Chat(line("c99", .Twitch, "x", 0xffffffu32, "hi\u{202e}there\u{0007}")))
     let last = m.chat[m.chat.len() - 1].text.clone()
     assert !last.contains("\u{202e}") && !last.contains("\u{0007}")
 }
