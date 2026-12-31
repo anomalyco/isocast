@@ -7,7 +7,7 @@ priv struct Client {
 priv struct Server {
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
     inputs: Vec<(str, u32)> = [], exclusions: Vec<(str, str)> = [],
-    vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0,
+    vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0,
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
@@ -105,9 +105,10 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
             },
-            .StartEngine => s.pinned = true,
-            .StopEngine => s.pinned = false,
+            .StartEngine => { s.pinned = true; s.idle_until = 0 },
+            .StopEngine => { s.pinned = false; s.idle_until = 0 },
             .StartRecording { manifest, origin, deadline } => {
+                s.idle_until = 0
                 let dir = manifest.folder
                 if dir.len() >= 1024 { fail fault("recording folder too long") }
                 if manifest.take_index == 1 { std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail fault("create project folder: $dir") }
@@ -246,7 +247,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 } else if unsaved { queue(mut s, dest, manifest_error(json)) }
                 else { queue(mut s, dest, json) }
             },
-            .Exit => { flush_showing(mut s); s.demand.portrait = false; s.pinned = false; s.exit = true },
+            .Exit => { flush_showing(mut s); s.demand.portrait = false; s.pinned = false; s.idle_until = 0; s.exit = true },
             _ => {},
         }
     }
@@ -272,7 +273,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     program_watch(mut s, false, false)
     mic_watch(mut s, false)
     remember_hidden(mut s)
-    s.demand.running = s.pinned || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
+    s.demand.running = s.pinned || (s.idle_until != 0 && !s.ctl.shutdown_requested) || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
     // A stop response may precede the final worker join. Once no output
     // owns the graph the retiring worker cannot put a new scene on air.
     if !s.demand.running && s.ctl.engine_state is .Running { s.ctl.engine_state = .Stopping }
@@ -400,6 +401,9 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 8], r
         s.demand.session = 0
         s.demand.paused = false
         s.cover_edges.clear()
+        if !s.ctl.shutdown_requested && (s.ctl.setup.sources.any { src => src.kind == "browser" }) {
+            s.idle_until = Host.wall()+1000
+        }
         notify(mut s, .RecordingStopped(report))?
     }
 }
@@ -886,6 +890,11 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(key_save_error(s, req.params))))
             return
         }
+    }
+    if req.method == "engine" && isocast.proto.flag(req.params, "running", false) && !(out.reply is .Immediate(text) && text.contains("\"error\"")) {
+        s.pinned = true
+        s.idle_until = 0
+        if s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Starting }
     }
     book_rpc(mut s, mut out, caller, req)
     if !privacy_notes.is_empty() && out.reply is .Immediate(text) {

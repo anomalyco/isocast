@@ -187,6 +187,11 @@ static BOOL writeAll(int fd, NSData *record) {
     [self drain];
 }
 
+- (void)clearFrame {
+    _frame = nil;
+    _captured = 0;
+}
+
 - (void)fail:(NSString *)reason {
     if (_failed) return;
     _failed = YES;

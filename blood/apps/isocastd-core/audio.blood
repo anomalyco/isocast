@@ -6,7 +6,7 @@ namespace isocastd_core
 priv struct Sound {
     filter: u32 = 32, gain: f32 = 0.0, vod: bool = true, active: bool = false, offset: i64 = 0,
     monitor: bool = false, isolated: bool = false, mono: bool = false,
-    key: bool = false, hz: f64 = 0.0, assigned: bool = false,
+    key: bool = false, cover_safe: bool = false, hz: f64 = 0.0, assigned: bool = false,
 }
 
 priv fn vst_filter(row: std.json.Value) -> bool {
@@ -28,6 +28,7 @@ priv fn sidechains(rows: Vec<std.json.Value>) -> Vec<str> {
 
 priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plugins: Vec<str>) {
     let selected = on_air(c)
+    let cover_scene = isocast.proto.text(c.setup.cover, "scene", "")
     let raw = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
     let keys = sidechains(raw)
     let program = isocast.proto.get(isocast.proto.get(c.setup.raw, "recording"), "program")
@@ -58,12 +59,17 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plu
         }
         let isolated = enabled && iso.contains(src.id)
         let monitor = enabled && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
+        let cover_safe = false
         if src.kind == "media" {
             let placed = false
             let visible = false
             for sc in c.setup.scenes {
                 for it in sc.items {
-                    if it.source == src.id { placed = true; if sc.id == selected && it.visible { visible = true } }
+                    if it.source == src.id {
+                        placed = true
+                        if sc.id == selected && it.visible { visible = true }
+                        if !cover_scene.is_empty() && sc.id == cover_scene && it.visible { cover_safe = true }
+                    }
                 }
             }
             // Under Cover, only a visible item in the safe scene can
@@ -72,7 +78,7 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plu
             monitor = monitor && (visible || !placed)
         } else if c.cover.on { active = false }
         let key = enabled && !c.cover.on && !src.muted && keys.contains(src.id)
-        d.sounds[k] = Sound { key, filter: slot, monitor, isolated, mono: src.mono, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
+        d.sounds[k] = Sound { key, cover_safe, filter: slot, monitor, isolated, mono: src.mono, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
             offset: (std.num.clamp(offset, -10000.0, 10000.0)*48.0).to_i64(),
             hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true }
         k += 1
@@ -212,7 +218,7 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
 priv fn audio_floor(mut m: Mixer, d: Demand, due: i64, index: u64, fps: u32) {
     let at = samples(index, fps)
     m.floor = if d.edge == 0 { -480000i64 } else { at.to_i64()+(d.edge-due)/2940 }
-    if m.epoch != 0 && m.epoch != d.epoch { m.public_from = at+2048 }
+    if m.epoch != 0 && m.epoch != d.epoch { m.public_from = std.num.max(0i64, m.floor).to_u64() }
 }
 
 priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
@@ -254,7 +260,7 @@ priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bo
         let start = if !m.voices[j].live && m.voices[j].clip.is_none() {
             (m.tone_base+m.cursor.to_i64()+48000000).to_u64()%48000
         } else { m.origin+m.cursor }
-        let public = running && m.cursor >= m.public_from && m.cursor.to_i64()-ctl.offset >= m.floor
+        let public = running && (ctl.cover_safe || (m.cursor >= m.public_from && m.cursor.to_i64()-ctl.offset >= m.floor))
         let active = if local { ctl.monitor } else { ctl.active }
         let read = (running && disk && ctl.isolated) || (public && (active || ctl.key))
         let raw = raw_block(mut m.voices[j], ctl, start, read, ports)?
@@ -368,7 +374,7 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let session = if dest == PROGRAM { 0u64 } else if dest == STREAM { 1u64 } else { 2u64 }
     if m.epoch != d.epoch {
-        m.frame.silence_pending()
+        if dest != PROGRAM || !(d.sounds.any { snd => snd.cover_safe && snd.active }) { m.frame.silence_pending() }
         m.tail = 0.0
         m.epoch = d.epoch
     }

@@ -215,6 +215,8 @@ void endInput(void) {
             _generation++;
             _loaded = NO;
             _loadingSince = nowUS();
+            [out clearFrame];
+            [out send:record("REDY", 0)];
             if (entryURL(_web.URL, _entry)) [_web reloadFromOrigin];
             else [_web loadRequest:[NSURLRequest requestWithURL:_entry cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60]];
             break;

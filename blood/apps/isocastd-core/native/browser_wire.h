@@ -38,7 +38,8 @@ typedef struct {
     unsigned head, count, reloads;
     uint8_t message[4096];
     size_t message_len;
-    int64_t healthy_since;
+    int64_t healthy_since, lag_ema, av_lag;
+    unsigned lag_n;
     bool started, loaded, stopped, failed;
 } Web;
 static Web pages[WEB_COUNT];
@@ -191,7 +192,7 @@ typedef struct {
     uint8_t header[8], *body;
     size_t have, need;
     int64_t when, wall, beat;
-    bool loaded;
+    bool loaded, reloading;
 } WebReader;
 static bool tag(const WebReader *r,const char *s) { return !memcmp(r->header,s,4); }
 static bool web_header(Web *p, WebReader *r) {
@@ -209,7 +210,8 @@ static bool web_body(Web *p, WebReader *r) {
     uint8_t *d=r->body;
     r->beat=web_now();
     if (tag(r,"FAIL")) return false;
-    if (tag(r,"REDY")) return true;
+    if (tag(r,"REDY")) { r->reloading=false; return true; }
+    if (r->reloading) return true;
     if (tag(r,"PAGE")) {
         if (r->loaded && (p->options&2) && r->need) {
             web_lock(p);
@@ -276,7 +278,7 @@ static const char *web_command(Web *p, WebReader *r) {
     if (r->loaded!=p->loaded) {
         r->loaded=p->loaded;
         cmd=r->loaded?"load\n":"unload\n";
-    } else if (r->loaded && p->reloads) { p->reloads--; cmd="reload\n"; }
+    } else if (r->loaded && p->reloads) { p->reloads--; r->reloading=true; cmd="reload\n"; }
     web_unlock(p);
     if (cmd) { web_finish(p); r->beat=web_now(); }
     return cmd;
@@ -352,13 +354,23 @@ int64_t iso_browser_frame(uint32_t i,uint32_t op,uint8_t *pixels,size_t size) {
         web_unlock(p);
         return (int64_t)n;
     }
-    if (op==WEB_RELOAD && p->reloads<16) p->reloads++;
+    if (op==WEB_RELOAD) {
+        if (p->reloads<16) p->reloads++;
+        free(p->image); p->image=NULL;
+        p->lag_n=0; p->lag_ema=0; p->av_lag=0;
+        if (p->pcm) memset(p->pcm,0,HISTORY*sizeof(Stereo));
+    }
     if (op==WEB_UNLOAD || op==WEB_LOAD) p->loaded=op==WEB_LOAD;
     int64_t at=p->failed || !p->loaded ? -1 : 0;
     if (!op && !at && p->image && size==4u*p->w*p->h) {
         uint8_t *data=p->image;
         p->image=NULL;
         unsigned offset=p->offset;
+        int64_t lag=frame_pos(web_now()-p->stamp);
+        if (lag<0) lag=0;
+        if (lag>12000) lag=12000;
+        if (p->lag_n==0) { p->lag_ema=lag; p->av_lag=lag; p->lag_n=1; }
+        else if (p->lag_n<16) { p->lag_ema+=(lag-p->lag_ema)/4; p->av_lag=p->lag_ema; p->lag_n++; }
         int64_t delta=p->stamp-p->start_ns;
         at=p->origin+delta/100000*14112+delta%100000*14112/100000;
         web_unlock(p);
@@ -380,9 +392,13 @@ void iso_browser_pcm(uint32_t i,int64_t pos,float *dst,size_t n) {
     if (i>=WEB_COUNT || !pages[i].started || !pages[i].pcm || n!=256) return;
     Web *p=&pages[i];
     web_lock(p);
-    for (int j=0;j<128;j++,pos++) if (pos>=0) {
-        Stereo f=p->pcm[pos%HISTORY];
-        if (f.where==pos+1) { dst[j]=f.l; dst[j+128]=f.r; }
+    int64_t base=pos-p->av_lag;
+    for (int j=0;j<128;j++) {
+        int64_t q=base+j;
+        if (q>=0) {
+            Stereo f=p->pcm[q%HISTORY];
+            if (f.where==q+1) { dst[j]=f.l; dst[j+128]=f.r; }
+        }
     }
     web_unlock(p);
 }
