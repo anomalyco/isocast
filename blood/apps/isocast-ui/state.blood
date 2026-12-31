@@ -25,7 +25,9 @@ pub struct Channel { pub meter_row: u32 = 0, pub id: str, pub name: str, pub gai
     pub level_db: f32 = -60.0, pub right_db: f32 = -60.0, pub peak_db: f32 = -60.0, pub peak_ms: u64 = 0 }
 pub struct ChatLine { pub id: str, pub site: str, pub author: str, pub color: u32, pub text: str }
 pub struct Pending { pub id: u64, pub method: str }
-pub struct Edit { pub patch: std.json.Value, pub message: str }
+/// A setup edit on its way. Live ones come quickly and end up as one version; those of a `run`
+/// replace one of the same that hasn't gone out.
+pub struct Edit { pub patch: std.json.Value, pub message: str, pub live: bool = false, pub run: str = "" }
 
 /// The show's numbers; one the daemon doesn't report stays empty.
 @derive(Copy)
@@ -189,6 +191,7 @@ pub struct Model {
     pub set: Settings = Settings {}
     pub wiz: Wizard = Wizard {}
     pub ed: Editor = Editor {}
+    pub canvas: Canvas = Canvas {}
 }
 
 pub enum Msg {
@@ -202,7 +205,7 @@ pub enum Msg {
     Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
     ConnectTab(ConnectTab), Remote(RemoteMsg), Slide(SlideMsg),
     Reply(str), Readable, Relink, Clock, Poll, Keep, Quit,
-    Form(FormMsg), Set(SetMsg), Wiz(WizMsg), Ed(EdMsg), ConnectPhone,
+    Form(FormMsg), Set(SetMsg), Wiz(WizMsg), Ed(EdMsg), Canvas(CanvasMsg), ConnectPhone,
     Redo, Settings, Seen, Wake, Desktop(str), Retry, Sample, Unsample, Hide, QuitAsk, QuitKeep, QuitStop, QuitCancel,
 }
 
@@ -487,8 +490,16 @@ priv fn put_back(mut m: Model, b: Backup) {
     m.screens = b.screens.clone()
     m.raw = b.raw.clone()
     m.ed.scene = m.edited()
+    m.canvas.nudged = ""
+    measure(mut m, look_up(m.raw, "scenes@${m.ed.scene}"))
     refresh_advisor(mut m)
     rebase_draft(mut m)
+}
+
+/// Picks a source, or none. An open inspector goes along to it.
+pub fn pick_source(mut m: Model, id: str) {
+    m.source_sel = id.clone()
+    if !m.ed.open.is_empty() && !id.is_empty() && m.ed.open != id { m.ed.open = id.clone(); m.ed.plugin = "" }
 }
 
 /// Asks in the row before the picked source goes.
@@ -542,15 +553,18 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         return []
     }
     let out: Vec<Cmd> = []
+    // A drag that hasn't ended isn't an edit to go back on yet.
+    if m.canvas.grip.is_some() && (msg is .Undo | .Redo) { return out }
     // A number typed for this scene has to land before the scene changes.
-    if m.typing_soon() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .GoLive | .Undo | .Redo | .PickSource(_) | .Cover | .QuitAsk | .Hide) { commit_typing(mut m, mut out) }
-    if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .AddSource | .Record) { editor_update(mut m, mut out, .Named) }
-    if msg is .Select(_) | .PickSource(_) | .Take | .Cut | .Studio { m.ed.ask = "" }
+    if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .GoLive | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide) { commit_typing(mut m, mut out) }
+    if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .AddSource | .Record) { editor_update(mut m, mut out, .Named) }
+    if msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Take | .Cut | .Studio { m.ed.ask = "" }
     for x in move apply(mut m, move msg) { out.push(move x) }
     if m.ed.scene != m.edited() && m.raw.is_object() {
         m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@"))]
         list_sources(mut m)
     }
+    canvas_after(mut m, mut out)
     if m.studio && !studio && m.preview != m.program && m.ready() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
     // A new note shows for a while, then clears itself.
     if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
@@ -607,10 +621,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.sources[i].locked = on
             patch(mut m, mut out, item_patch(m, id, jo([("locked", jn(on))])), "${if on { "Lock" } else { "Unlock" }} ${m.sources[i].name}")
         }
-        .PickSource(id) => {
-            m.source_sel = if m.source_sel == id { "" } else { id.clone() }
-            if !m.ed.open.is_empty() && !m.source_sel.is_empty() { m.ed.open = id; m.ed.plugin = "" }
-        }
+        .PickSource(id) => pick_source(mut m, if m.source_sel == id { "" } else { id })
         .Opacity { id, value, commit } => set_source(mut m, mut out, id, .None, .Some(value), commit)
         .AddSource => { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) }
         .RemoveSource => ask_drop(mut m)
@@ -618,6 +629,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Set(x) => settings_update(mut m, mut out, move x)
         .Wiz(x) => wizard_update(mut m, mut out, move x)
         .Ed(x) => editor_update(mut m, mut out, move x)
+        .Canvas(x) => canvas_update(mut m, mut out, move x)
         .ConnectPhone => { m.sheet = .Connect; m.connect_tab = .Phone }
         .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)

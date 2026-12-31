@@ -19,9 +19,12 @@ pub struct Editor {
     pub text: str = ""
     pub css: str = ""
     pub failed: str = ""
-    /// The plugin whose controls are out, as `SOURCE/INDEX`, and the one being dragged.
+    /// The plugin whose controls are out, as `SOURCE/INDEX`, and the one being dragged. A picture's
+    /// filter is `SOURCE/vINDEX`.
     pub plugin: str = ""
     pub dial: Option<Dial> = .None
+    /// Where the picture filter's slider that's held sends its number.
+    pub slide: str = ""
 }
 
 @derive(Copy) pub struct Dial { pub id: u64, pub value: f32 }
@@ -31,6 +34,7 @@ pub enum EdMsg {
     Page(Page), Kind(str), Add { label: str, fields: std.json.Value }, Typed, Browse,
     Open(str), Shut, Raise, Lower, DropSource(str), Snap(str),
     Versions, Takes, Restore(str), Reveal(str), Plugin(str), Turn { id: u64, value: f32, commit: bool },
+    Slide { to: str, at: f32, commit: bool },
 }
 
 /// The scene the Sources pane and the inspector change: the preview in Studio Mode, else the program.
@@ -76,6 +80,7 @@ pub fn list_sources(mut m: Model) {
     }
     m.sources = out
     if m.find_source(m.source_sel).is_none() { m.source_sel = "" }
+    measure(mut m, scene)
 }
 
 /// Makes a change if the setup it leaves is one the engine takes; says what's wrong otherwise.
@@ -391,6 +396,7 @@ priv fn restack(mut m: Model, mut out: Vec<Cmd>, up: bool) {
 
 /// The inspected source's box on the canvas; one without a box covers it.
 priv fn place_of(m: Model, id: str) -> (f64, f64, f64, f64) {
+    if m.canvas.grip is .Some(g) && g.id == id { return (g.now.x, g.now.y, g.now.w, g.now.h) }
     let (w, h) = canvas_size(m)
     let r = look_up(m.raw, "scenes@${m.edited()}/items@$id/rect")
     (isocast.proto.get(r, "x").as_f64() ?? 0.0, isocast.proto.get(r, "y").as_f64() ?? 0.0, isocast.proto.get(r, "width").as_f64() ?? w, isocast.proto.get(r, "height").as_f64() ?? h)
@@ -413,7 +419,7 @@ priv const OWN_FILTERS: [(str, str); 8] = [("Gain", "gain"), ("Noise gate", "noi
     ("Compressor", "compressor"), ("Limiter", "limiter"), ("Equalizer", "equalizer"), ("Invert polarity", "invert_polarity")]
 
 /// One number of a filter: its field, its name here and unit, what it starts at and how far it goes.
-pub struct Knob { pub field: str, pub label: str, pub unit: str, pub start: f64, pub low: f64, pub high: f64 }
+pub struct Knob { pub field: str, pub label: str, pub unit: str, pub start: f64, pub low: f64, pub high: f64, pub whole: bool = false }
 
 priv fn knob(field: str, label: str, unit: str, start: f64, low: f64, high: f64) -> Knob { Knob { field: field.clone(), label: label.clone(), unit: unit.clone(), start, low, high } }
 
@@ -429,8 +435,30 @@ pub fn knobs(kind: str) -> Vec<Knob> {
             knob("attack_ms", "Attack", "ms", 10.0, 1.0, 100.0), knob("release_ms", "Release", "ms", 50.0, 1.0, 1000.0), knob("output_gain_db", "Output", "dB", 0.0, -32.0, 32.0)]
         "limiter" => [knob("threshold_db", "Threshold", "dB", -6.0, -60.0, 0.0), knob("release_ms", "Release", "ms", 60.0, 1.0, 1000.0)]
         "equalizer" => [knob("low_db", "Low", "dB", 0.0, -20.0, 20.0), knob("mid_db", "Mid", "dB", 0.0, -20.0, 20.0), knob("high_db", "High", "dB", 0.0, -20.0, 20.0)]
+        "color_correction" => [knob("gamma", "Gamma", "", 0.0, -3.0, 3.0), knob("contrast", "Contrast", "", 0.0, -4.0, 4.0), knob("brightness", "Brightness", "", 0.0, -1.0, 1.0),
+            knob("saturation", "Saturation", "", 0.0, -1.0, 5.0), knob("hue_shift", "Hue shift", "", 0.0, -180.0, 180.0), knob("opacity", "Opacity", "", 1.0, 0.0, 1.0)]
+        "chroma_key" | "color_key" => {
+            let chroma = kind == "chroma_key"
+            let out = [thousandths("similarity", "Similarity", if chroma { 400.0 } else { 80.0 }), thousandths("smoothness", "Smoothness", if chroma { 80.0 } else { 50.0 })]
+            if chroma { out.push(thousandths("spill", "Spill", 100.0)) }
+            for k in [knob("opacity", "Opacity", "", 1.0, 0.0, 1.0), knob("contrast", "Contrast", "", 0.0, -4.0, 4.0), knob("brightness", "Brightness", "", 0.0, -1.0, 1.0), knob("gamma", "Gamma", "", 0.0, -1.0, 1.0)] { out.push(k.clone()) }
+            out
+        }
+        "luma_key" => [knob("luma_min", "Luma min", "", 0.0, 0.0, 1.0), knob("luma_min_smooth", "Min smooth", "", 0.0, 0.0, 1.0),
+            knob("luma_max", "Luma max", "", 1.0, 0.0, 1.0), knob("luma_max_smooth", "Max smooth", "", 0.0, 0.0, 1.0)]
         _ => []
     }
+}
+
+/// How near a color counts as the key's: a whole number from 1 to 1000.
+priv fn thousandths(field: str, label: str, start: f64) -> Knob { Knob { whole: true, ..knob(field, label, "", start, 1.0, 1000.0) } }
+
+/// Where a knob's slider stands for `n`, and the number at `t` along it. It rests at where the knob starts.
+priv fn Knob.along(k: Knob, n: f64) -> f32 { std.num.clamp((n - k.low) / (k.high - k.low), 0.0, 1.0).to_f32() }
+priv fn Knob.at(k: Knob, t: f32) -> f64 {
+    let n = k.low + (k.high - k.low) * std.num.clamp(t.to_f64(), 0.0, 1.0)
+    if (n - k.start).abs() < (k.high - k.low) * 0.012 { return k.start }
+    if k.high - k.low > 100.0 { n.round() } else { (n * 100.0).round() / 100.0 }
 }
 
 /// A number as short as it can be written.
@@ -439,7 +467,8 @@ priv fn brief(n: f64) -> std.json.Value { if n == n.round() { whole(n) } else { 
 /// What's typed for a knob, brought within its limits; nothing at all goes back to where it starts.
 priv fn Knob.settle(k: Knob, value: std.json.Value) -> std.json.Value {
     let n = value.as_f64() ?? k.start
-    brief(if n.is_finite() { std.num.clamp(n, k.low, k.high) } else { k.start })
+    let kept = if n.is_finite() { std.num.clamp(n, k.low, k.high) } else { k.start }
+    brief(if k.whole { kept.round() } else { kept })
 }
 
 /// A new filter of the engine's own, called something no other on the source is.
@@ -453,8 +482,53 @@ priv fn new_filter(rows: Vec<std.json.Value>, kind: str) -> std.json.Value {
     }
     for k in knobs(kind) { out.push((k.field.clone(), brief(k.start))) }
     if hears_two_ways(kind) { out.push(("detection", js("rms"))) }
+    if keys_color(kind) { out.push(("key_color_type", js("green"))) }
     jo(out)
 }
+
+/// What's done to a source's picture, apart from its sound.
+priv fn effects_of(m: Model, id: str) -> Vec<std.json.Value> { rows_of(look_up(m.raw, "sources@$id"), "filters") }
+
+/// The engine's own picture filters, by what the setup calls them. It uses one color correction and
+/// one key on a source, the first of each that's on.
+priv const PICTURE_FILTERS: [(str, str); 4] = [("Color correction", "color_correction"), ("Chroma key", "chroma_key"), ("Color key", "color_key"), ("Luma key", "luma_key")]
+priv const KEY_COLORS: [(str, str); 4] = [("Green", "green"), ("Blue", "blue"), ("Magenta", "magenta"), ("Custom", "custom")]
+/// What a picture filter's color is until it's set; nothing for what isn't one.
+priv fn first_tint(field: str) -> str { match field { "key_color" => "#00ff00", "color_multiply" => "#ffffff", "color_add" => "#000000", _ => "" } }
+
+priv fn is_key(kind: str) -> bool { kind is "chroma_key" | "color_key" | "luma_key" }
+priv fn keys_color(kind: str) -> bool { kind is "chroma_key" | "color_key" }
+
+/// Whether the engine uses filter `i`, going by the ones before it that are on.
+priv fn effect_used(rows: Vec<std.json.Value>, i: u64) -> bool {
+    let kind = isocast.proto.text(rows[i], "kind", "")
+    if !(is_key(kind) || kind == "color_correction") { return false }
+    for k in 0..i { if isocast.proto.flag(rows[k], "enabled", true) && is_key(isocast.proto.text(rows[k], "kind", "")) == is_key(kind) && (PICTURE_FILTERS.any { f => f.1 == isocast.proto.text(rows[k], "kind", "") }) { return false } }
+    true
+}
+
+/// The picture filters there's still a place for.
+priv fn effects_left(rows: Vec<std.json.Value>) -> Vec<(str, str)> {
+    [(label.clone(), id.clone()) for (label, id) in PICTURE_FILTERS if !(rows.any { f => is_key(isocast.proto.text(f, "kind", "")) == is_key(id) && (is_key(id) || isocast.proto.text(f, "kind", "") == id) })]
+}
+
+/// Changes one thing about picture filter `i`, or none when it isn't one.
+priv fn tune_effect(m: Model, rows: Vec<std.json.Value>, i: u64, field: str, value: std.json.Value) -> std.json.Value {
+    let kind = isocast.proto.text(rows[i], "kind", "")
+    let set = if (knobs(kind).find { k => k.field == field }) is .Some(k) { k.settle(value) } else { value.clone() }
+    let row = merge(rows[i], jo([(field.clone(), set)]))
+    // With its floor above its ceiling a luma key would take everything, so the other goes along.
+    let (low, high) = (isocast.proto.get(row, "luma_min").as_f64() ?? 0.0, isocast.proto.get(row, "luma_max").as_f64() ?? 1.0)
+    if kind == "luma_key" && low > high { row = merge(row, jo([if field == "luma_min" { ("luma_max", brief(low)) } else { ("luma_min", brief(high)) }])) }
+    ja([if n == i { row.clone() } else { rows[n].clone() } for n in 0..rows.len()])
+}
+
+/// A border's color and a shadow, as each starts.
+priv const BORDER_INK: str = "#eeeae2"
+priv const SHADOW_INK: str = "#00000099"
+/// How far a border or a shadow goes, in canvas pixels.
+priv const TRIM_MOST: f64 = 65536.0
+priv const NOT_A_COLOR: str = "A color looks like #1d4ed8"
 
 /// Whether a filter can go by the average level or the peaks, and whether by another source's sound.
 priv fn hears_two_ways(kind: str) -> bool { kind is "expander" | "upward_compressor" }
@@ -536,6 +610,49 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
             }
             edit_show(mut m, mut out, "sources@${parts[0]}/audio_filters", ja(rows))
         }
+        "vfxadd" => {
+            let rows = effects_of(m, rest)
+            let new = plain(value)
+            if !(effects_left(rows).any { f => f.1 == new }) { return }
+            rows.push(new_filter(rows, new))
+            m.ed.plugin = "$rest/v${rows.len() - 1}"
+            edit_show(mut m, mut out, "sources@$rest/filters", ja(rows))
+        }
+        "vfx" => {
+            if parts.len() < 3 { return }
+            let i = std.num.parse_u64(parts[1]) ?? return
+            let rows = effects_of(m, parts[0])
+            if i >= rows.len() { return }
+            let to = "sources@${parts[0]}/filters"
+            if parts[2] == "remove" { let _ = rows.remove(i) ?? return; m.ed.plugin = ""; edit_show(mut m, mut out, to, ja(rows)); return }
+            let set = value.clone()
+            if !first_tint(parts[2]).is_empty() {
+                let .Some(c) = read_color(if plain(value).trim().is_empty() { first_tint(parts[2]) } else { plain(value) }) else { m.note = NOT_A_COLOR; return }
+                set = js(c.0)
+            }
+            edit_show(mut m, mut out, to, tune_effect(m, rows, i, parts[2], set))
+        }
+        "trim" => {
+            if parts.len() < 3 { return }
+            let to = "scenes@${m.edited()}/items@${parts[0]}/style/${parts[1]}"
+            let now = look_up(m.raw, to)
+            if parts[2] == "on" {
+                edit_show(mut m, mut out, to, if value == jn(true) { jo([("x", jn(0u64)), ("y", jn(8u64)), ("blur", jn(24u64)), ("color", js(SHADOW_INK))]) } else { .Null })
+                return
+            }
+            let set = value.clone()
+            if parts[2] == "color" {
+                let .Some(c) = read_color(if plain(value).trim().is_empty() { if parts[1] == "border" { BORDER_INK } else { SHADOW_INK } } else { plain(value) }) else { m.note = NOT_A_COLOR; return }
+                set = js(c.0)
+            } else {
+                let n = value.as_f64() ?? 0.0
+                set = brief(if n.is_finite() { std.num.clamp(n, if parts[2] is "x" | "y" { 0.0 - TRIM_MOST } else { 0.0 }, TRIM_MOST) } else { 0.0 })
+            }
+            // A border with no width is none.
+            if parts[1] == "border" && parts[2] == "width" && set == jn(0i64) { if !now.is_null() { edit_show(mut m, mut out, to, .Null) }; return }
+            if now.is_null() && parts[2] != "width" { return }
+            edit_show(mut m, mut out, to, merge(if now.is_null() { jo([("color", js(BORDER_INK))]) } else { now }, jo([(parts[2].clone(), set)])))
+        }
         // The two that can be empty: a filter that goes by its own sound, and every input.
         "channels" => edit_show(mut m, mut out, "sources@$rest/channels", value)
         "fxside" => {
@@ -602,6 +719,13 @@ pub fn editor_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
         "fxadd" => {
             for (label, id) in OWN_FILTERS { out.push(Choice { label: label.clone(), value: js(id) }) }
             for x in rows_of(m.told("vst3_list"), "plugins") { out.push(Choice { label: isocast.proto.text(x, "name", ""), value: isocast.proto.get(x, "class_id") }) }
+        }
+        "vfxadd" => { for (label, id) in effects_left(effects_of(m, rest)) { out.push(Choice { label: label.clone(), value: js(id) }) } }
+        "vfx" => {
+            let parts = rest.split("/")
+            let rows = effects_of(m, parts[0])
+            let i = if parts.len() < 3 { rows.len() } else { std.num.parse_u64(parts[1]) ?? rows.len() }
+            if i < rows.len() { for (label, id) in KEY_COLORS { out.push(Choice { label: label.clone(), value: js(id), on: id == isocast.proto.text(rows[i], "key_color_type", "green") }) } }
         }
         "fxside" => {
             let parts = rest.split("/")
@@ -704,6 +828,22 @@ pub fn editor_update(mut m: Model, mut out: Vec<Cmd>, move msg: EdMsg) {
             let rows = [if isocast.proto.number(x, "id", 0) == id { merge(x, jo([("value", jn(value.to_f64())), ("display", js("${(value * 100.0).round().to_u64()}%"))])) } else { x.clone() } for x in rows_of(now, "params")]
             learn(mut m, "vst3_params", merge(now, jo([("params", ja(rows))])))
             ask_plugin(mut m, mut out, "vst3_set_param", jo([("param_id", jn(id)), ("value", jn(value.to_f64()))]))
+        }
+        .Slide { to, at, commit } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let held = m.ed.slide == to
+            if commit { m.ed.slide = "" }
+            let parts = split_to(to).1.split("/")
+            if parts.len() < 3 || !m.ready() { return }
+            let rows = effects_of(m, parts[0])
+            let i = std.num.parse_u64(parts[1]) ?? return
+            if i >= rows.len() { return }
+            let .Some(k) = knobs(isocast.proto.text(rows[i], "kind", "")).find { k => k.field == parts[2] } else { return }
+            let p = nest("sources@${parts[0]}/filters", tune_effect(m, rows, i, parts[2], brief(k.at(at))))
+            if news(m.raw, p, "").is_none() { return }
+            if !held { remember(mut m) }
+            if !commit { m.ed.slide = to.clone() }
+            patch_live(mut m, mut out, p, "Edit ${kind_label(m, parts[0])}", to)
         }
     }
 }
@@ -891,6 +1031,7 @@ priv fn inspector(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
                     side_row(mut v, p, "name", "Name") { mut v => entry(m, mut v, p, "field", title_case(id), isocast.proto.text(row, "name", title_case(id)), .Fill, "edit:sources@$id/name") }
                     source_rows(m, mut v, p, id, row, kind)
                     if look_up(m.raw, "scenes@${m.edited()}/items@$id").is_object() { place_rows(m, mut v, p, id) }
+                    if !sound_only(kind) { effect_rows(m, mut v, p, id) }
                     if !sound_only(kind) { side_name(mut v, p, "files", "Recording"); side_row(mut v, p, "iso", "Own file") { mut v =>
                         let own = isocast.proto.flag(row, "iso", false) || isocast.proto.strings(look_up(m.raw, "recording/iso/sources")).contains(id)
                         toggle_to(mut v, p, "on", own, "iso:$id")
@@ -949,9 +1090,9 @@ priv fn source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.jso
         "text" => {
             side_row(mut v, p, "text", "Text") { mut v => entry(m, mut v, p, "field", "Text", isocast.proto.text(row, "text", ""), .Fill, "edit:$at/text") }
             side_row(mut v, p, "size", "Size") { mut v => number(m, mut v, p, "n", isocast.proto.get(row, "size"), 60.0, "px", "edit:$at/size") }
-            side_row(mut v, p, "color", "Color") { mut v => entry(m, mut v, p, "field", "#ffffff", isocast.proto.text(row, "color", ""), .Fixed { pt: 100.0 }, "edit:$at/color") }
+            side_row(mut v, p, "color", "Color") { mut v => tint(m, mut v, p, "#ffffff", isocast.proto.text(row, "color", ""), "edit:$at/color") }
         }
-        "color" | "solid" => side_row(mut v, p, "color", "Color") { mut v => entry(m, mut v, p, "field", "#000000", isocast.proto.text(row, "color", ""), .Fixed { pt: 100.0 }, "edit:$at/color") }
+        "color" | "solid" => side_row(mut v, p, "color", "Color") { mut v => tint(m, mut v, p, "#000000", isocast.proto.text(row, "color", ""), "edit:$at/color") }
         "srt" | "rtmp" | "whip" => side_row(mut v, p, "url", "Address") { mut v => entry(m, mut v, p, "field", "srt://", isocast.proto.text(row, "url", ""), .Fill, "edit:$at/url") }
         "tone" => side_row(mut v, p, "tone", "Frequency") { mut v => number(m, mut v, p, "n", isocast.proto.get(row, "frequency"), 60.0, "Hz", "edit:$at/frequency") }
         _ => {}
@@ -1008,6 +1149,20 @@ priv fn place_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
     side_row(mut v, p, "blend", "Blending") { mut v => let now = isocast.proto.text(it, "blend", "normal"); pop(mut v, p, "pick", name_in(BLENDS, now, now), SIDE_PICK, "edit:$item/blend") }
     let round = round_step(m)
     side_row(mut v, p, "corners", "Corners") { mut v => number(m, mut v, p, "n", whole(look_up(it, "style/$round").as_f64() ?? 0.0), 52.0, "px round", "edit:$item/style/$round") }
+    side_row(mut v, p, "border", "Border") { mut v =>
+        let edge = look_up(it, "style/border")
+        number(m, mut v, p, "n", brief(isocast.proto.get(edge, "width").as_f64() ?? 0.0), 52.0, "px", "trim:$id/border/width")
+        if edge.is_object() { tint(m, mut v, p, BORDER_INK, isocast.proto.text(edge, "color", BORDER_INK), "trim:$id/border/color") }
+    }
+    let shade = look_up(it, "style/shadow")
+    side_row(mut v, p, "shadow", "Shadow") { mut v =>
+        toggle_to(mut v, p, "on", shade.is_object(), "trim:$id/shadow/on")
+        if shade.is_object() { tint(m, mut v, p, SHADOW_INK, isocast.proto.text(shade, "color", SHADOW_INK), "trim:$id/shadow/color") }
+    }
+    if shade.is_object() {
+        side_row(mut v, p, "shadow-xy", "Offset") { mut v => for way in ["x", "y"] { pair(m, mut v, p, way, brief(isocast.proto.get(shade, way).as_f64() ?? 0.0), way, "trim:$id/shadow/$way") } }
+        side_row(mut v, p, "shadow-blur", "Blur") { mut v => number(m, mut v, p, "n", brief(isocast.proto.get(shade, "blur").as_f64() ?? 0.0), 52.0, "px", "trim:$id/shadow/blur") }
+    }
     for (way, label) in [("show", "Appears"), ("hide", "Leaves")] {
         side_row(mut v, p, way, label) { mut v =>
             let now = isocast.proto.get(it, tween_keys(way == "show").0)
@@ -1019,6 +1174,55 @@ priv fn place_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
 
 /// What this engine calls how round an item's corners are.
 priv fn round_step(m: Model) -> str { if m.can("remote_pair_cancel") { "corner_radius" } else { "radius" } }
+
+/// What's done to the source's picture wherever it's shown.
+priv fn effect_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
+    side_name(mut v, p, "effects", "Effect filters")
+    let rows = effects_of(m, id)
+    for i in 0..rows.len() {
+        let f = rows[i]
+        let kind = isocast.proto.text(f, "kind", "")
+        let own = !knobs(kind).is_empty()
+        let open = m.ed.plugin == "$id/v$i"
+        let on = isocast.proto.flag(f, "enabled", true)
+        let idle = on && !effect_used(rows, i)
+        v.row_at("effect", i, ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
+            one_line(mut v, "name", name_in(PICTURE_FILTERS, kind, title_case(kind)), 296.0 - 22.0 - 34.0 - (if own { 44.0 + GAP } else { 0.0 }) - (if idle { 54.0 + GAP } else { 0.0 }) - 2.0 * GAP, body(), if on { p.ink } else { p.dim })
+            if idle { aside(mut v, "idle", "Not used", 54.0, small(), p.amber_ink) }
+            if own { button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/v$i"))) }
+            toggle_to(mut v, p, "on", on, "vfx:$id/$i/enabled")
+            symbol(mut v, p, "remove", .Trash, p.dim, put_msg("vfx:$id/$i/remove", .Null))
+            v.describe_label("Remove")
+        }
+        if open && own { v.col_at("tune", i, ui.Box {}) { mut v => effect_dials(m, mut v, p, "vfx:$id/$i", f, kind) } }
+    }
+    v.row("effect-add", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center }) { mut v =>
+        if effects_left(rows).is_empty() { fill_text(mut v, "full", "One color correction and one key at a time", small(), p.dim) }
+        else { pop(mut v, p, "pick", "Add a filter", 116.0, "vfxadd:$id") }
+    }
+}
+
+priv fn effect_dials(m: Model, mut v: ui.View<Msg>, p: Pal, to: str, f: std.json.Value, kind: str) {
+    if keys_color(kind) {
+        let now = isocast.proto.text(f, "key_color_type", "green")
+        side_row(mut v, p, "key", "Key color") { mut v => pop(mut v, p, "pick", name_in(KEY_COLORS, now, "Green"), SIDE_PICK, "$to/key_color_type") }
+        if now == "custom" { side_row(mut v, p, "custom", "") { mut v => tint(m, mut v, p, first_tint("key_color"), isocast.proto.text(f, "key_color", first_tint("key_color")), "$to/key_color") } }
+    }
+    for k in knobs(kind) {
+        side_row(mut v, p, k.field, k.label) { mut v =>
+            let now = isocast.proto.get(f, k.field).as_f64() ?? k.start
+            let goes = "$to/${k.field}"
+            track(mut v, p, "slider", SIDE_CONTROL - 52.0 - GAP, k.along(now), true)
+            v.on_drag { e => .Some(Msg.Ed(.Slide { to: goes.clone(), at: drag_t(e, 6.0), commit: e.kind is .End || e.kind is .Cancel })) }
+            number(m, mut v, p, "n", brief(now), 52.0, "", "$to/${k.field}")
+        }
+    }
+    if kind == "color_correction" {
+        for (label, field) in [("Multiply", "color_multiply"), ("Add", "color_add")] {
+            side_row(mut v, p, field, label) { mut v => tint(m, mut v, p, first_tint(field), isocast.proto.text(f, field, first_tint(field)), "$to/$field") }
+        }
+    }
+}
 
 /// How many inputs the device behind a microphone has, when the engine has said.
 priv fn channels_of(m: Model, row: std.json.Value) -> u64 {
@@ -1046,7 +1250,7 @@ priv fn sound_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json
         for (name, way) in MONITORS { if way == now { label = name.clone() } }
         pop(mut v, p, "pick", label, 140.0, "edit:$at/monitor")
     }
-    side_name(mut v, p, "fx", "Filters")
+    side_name(mut v, p, "fx", "Audio filters")
     let rows = filters_of(m, id)
     for i in 0..rows.len() {
         let f = rows[i]
@@ -1464,4 +1668,158 @@ test "a camera that's off says so in the list, whether it was turned off or noth
     assert !m.sources[i].off
     apply_status(mut m, camera_said("live", ""))
     assert !m.sources[i].off && m.asleep.is_empty()
+}
+
+priv fn trims(m: Model, id: str, what: str) -> std.json.Value { look_up(m.raw, "scenes@live/items@$id/style/$what") }
+priv fn starts(kind: str) -> Vec<str> { [plain(brief(k.start)) for k in knobs(kind)] }
+priv fn effect(kind: str, on: bool) -> std.json.Value { jo([("kind", js(kind)), ("enabled", jn(on))]) }
+priv fn typed(mut m: Model, to: str, text: str, number: bool) {
+    let _ = update(mut m, if number { .Form(.Number { to: to.clone(), text: text.clone() }) } else { .Form(.Typed { to: to.clone(), text: text.clone() }) })
+    let _ = update(mut m, .Form(.Commit))
+}
+
+test "a border has a width and a color or isn't there, and a shadow falls where it's put" {
+    let m = demo()
+    let was = m.raw.clone()
+    assert trims(m, "camera", "border").is_null()
+    // A color without a width has nothing to be on.
+    typed(mut m, "trim:camera/border/color", "#ff0000", false)
+    assert m.raw == was
+    for (text, kept) in [("6", "6"), ("2.5", "2.5"), ("99999999", "65536")] {
+        typed(mut m, "trim:camera/border/width", text, true)
+        assert plain(isocast.proto.get(trims(m, "camera", "border"), "width")) == kept && sound_show(m, was)
+    }
+    assert isocast.proto.text(trims(m, "camera", "border"), "color", "") == BORDER_INK
+    for (text, kept) in [("#1D4ED8", "#1d4ed8"), ("f80", "#f80"), ("#1a38", "#1a38"), (" #00000080 ", "#00000080"), ("nonsense", "#00000080"), ("#123456789", "#00000080"), ("", BORDER_INK)] {
+        m.note = ""
+        typed(mut m, "trim:camera/border/color", text, false)
+        assert isocast.proto.text(trims(m, "camera", "border"), "color", "") == kept && m.note.is_empty() != (text is "nonsense" | "#123456789") && sound_show(m, was)
+    }
+    // Half a color waits for the rest of it, and goes with what it was for.
+    typed(mut m, "trim:camera/border/color", "#1d4ed", false)
+    assert m.typing.len() == 1 && !m.typing_soon() && isocast.proto.text(trims(m, "camera", "border"), "color", "") == BORDER_INK
+    typed(mut m, "trim:camera/border/color", "#1d4ed8", false)
+    assert m.typing.is_empty() && isocast.proto.text(trims(m, "camera", "border"), "color", "") == "#1d4ed8"
+    typed(mut m, "trim:camera/border/color", "#1d", false)
+    let _ = update(mut m, .Select("camera"))
+    assert m.typing.is_empty()
+    let _ = update(mut m, .Select("live"))
+    // What else the item's style says stays, and no width is no border.
+    let _ = update(mut m, .Form(.Put { to: "edit:scenes@live/items@camera/style/corner_radius", value: jn(24u64) }))
+    for text in ["0", "-4", ""] {
+        typed(mut m, "trim:camera/border/width", "3", true)
+        assert trims(m, "camera", "border").is_object()
+        typed(mut m, "trim:camera/border/width", text, true)
+        assert trims(m, "camera", "border").is_null() && plain(trims(m, "camera", "corner_radius")) == "24"
+    }
+    let _ = update(mut m, .Form(.Put { to: "trim:camera/shadow/on", value: jn(true) }))
+    assert trims(m, "camera", "shadow").encode() == "{\"x\":0,\"y\":8,\"blur\":24,\"color\":\"#00000099\"}" && sound_show(m, was)
+    for (field, text, kept) in [("x", "-12", "-12"), ("y", "4.5", "4.5"), ("x", "-70000", "-65536"), ("y", "70000", "65536"), ("blur", "-3", "0"), ("blur", "80000", "65536"), ("y", "", "0")] {
+        typed(mut m, "trim:camera/shadow/$field", text, true)
+        assert plain(isocast.proto.get(trims(m, "camera", "shadow"), field)) == kept && sound_show(m, was)
+    }
+    typed(mut m, "trim:camera/shadow/color", "#0af", false)
+    assert isocast.proto.text(trims(m, "camera", "shadow"), "color", "") == "#0af"
+    let _ = update(mut m, .Form(.Put { to: "trim:camera/shadow/on", value: jn(false) }))
+    assert trims(m, "camera", "shadow").is_null()
+    // With none there's nothing to move.
+    typed(mut m, "trim:camera/shadow/x", "9", true)
+    assert trims(m, "camera", "shadow").is_null()
+    // On its way to the engine it's one item's style and no more.
+    let l = live_model()
+    let sent = params_of(update(mut l, .Form(.Put { to: "trim:camera/shadow/on", value: jn(true) })), "apply")
+    assert look_up(sent, "patch/scenes@live/items@camera").encode() == "{\"source\":\"camera\",\"style\":{\"shadow\":{\"x\":0,\"y\":8,\"blur\":24,\"color\":\"#00000099\"}}}"
+    assert isocast.proto.get(look_up(sent, "patch/scenes@live"), "name").is_null()
+}
+
+test "every picture filter adds with what the engine starts it at, and its numbers keep to their limits" {
+    assert [c.label.clone() for c in choices(demo(), "vfxadd:camera")] == ["Color correction", "Chroma key", "Color key", "Luma key"]
+    for (_, kind) in PICTURE_FILTERS {
+        let m = demo()
+        let was = m.raw.clone()
+        let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js(kind) }))
+        let row = effects_of(m, "camera")[0]
+        assert filter_key(row) == kind && m.ed.plugin == "camera/v0" && sound_show(m, was) && look_up(m.raw, "sources@camera/audio_filters").is_null()
+        assert (isocast.proto.text(row, "key_color_type", "") == "green") == keys_color(kind)
+        for k in knobs(kind) {
+            assert isocast.proto.get(row, k.field).as_f64() == .Some(k.start) && k.at(k.along(k.start)) == k.start && k.at(0.0) == k.low && k.at(1.0) == k.high
+            for (n, kept) in [(k.low, k.low), (k.high, k.high), (k.low - 1.0, k.low), (k.high + 5.0, k.high)] {
+                typed(mut m, "vfx:camera/0/${k.field}", "$n", true)
+                assert isocast.proto.get(effects_of(m, "camera")[0], k.field).as_f64() == .Some(kept) && sound_show(m, was)
+            }
+            typed(mut m, "vfx:camera/0/${k.field}", "", true)
+            assert isocast.proto.get(effects_of(m, "camera")[0], k.field).as_f64() == .Some(k.start)
+        }
+    }
+    assert starts("chroma_key") == ["400", "80", "100", "1", "0", "0", "0"] && starts("color_key") == ["80", "50", "1", "0", "0", "0"] && starts("luma_key") == ["0", "0", "1", "0"]
+    let k = knobs("chroma_key")[0]
+    assert k.settle(jn(412.6f64)) == jn(413i64) && k.settle(jn(0u64)) == jn(1i64)
+}
+
+test "a picture has one color correction and one key, and a filter that isn't used says so" {
+    let m = demo()
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("luma_key") }))
+    assert [c.label.clone() for c in choices(m, "vfxadd:camera")] == ["Color correction"]
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("chroma_key") }))
+    assert effects_of(m, "camera").len() == 1
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("color_correction") }))
+    assert effects_of(m, "camera").len() == 2 && choices(m, "vfxadd:camera").is_empty()
+    // A luma key's floor stays under its ceiling.
+    typed(mut m, "vfx:camera/0/luma_max", "0.4", true)
+    typed(mut m, "vfx:camera/0/luma_min", "0.7", true)
+    assert plain(isocast.proto.get(effects_of(m, "camera")[0], "luma_max")) == "0.7"
+    typed(mut m, "vfx:camera/0/luma_max", "0.2", true)
+    assert plain(isocast.proto.get(effects_of(m, "camera")[0], "luma_min")) == "0.2"
+    // The colors: a key's own four, and one of any kind.
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/0/remove", value: .Null }))
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("chroma_key") }))
+    assert m.ed.plugin == "camera/v1" && [plain(c.value) for c in choices(m, "vfx:camera/1/key_color_type")] == ["green", "blue", "magenta", "custom"]
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/1/key_color_type", value: js("custom") }))
+    typed(mut m, "vfx:camera/1/key_color", "8010FF", false)
+    typed(mut m, "vfx:camera/0/color_multiply", "#fc8", false)
+    typed(mut m, "vfx:camera/0/color_add", "blue", false)
+    let rows = effects_of(m, "camera")
+    assert isocast.proto.text(rows[1], "key_color_type", "") == "custom" && isocast.proto.text(rows[1], "key_color", "") == "#8010ff"
+    assert isocast.proto.text(rows[0], "color_multiply", "") == "#fc8" && isocast.proto.get(rows[0], "color_add").is_null() && m.note == NOT_A_COLOR
+    // A show from elsewhere can have more. The first of each that's on is used.
+    let all: Vec<std.json.Value> = [effect("sharpen", true), effect("chroma_key", false), effect("luma_key", true), effect("color_correction", true), effect("color_key", true), effect("color_correction", true)]
+    assert [effect_used(all, i) for i in 0..all.len()] == [false, true, true, true, false, false]
+    m.raw = isocast.proto.setup_patch(m.raw, nest("sources@camera/filters", ja(all)))
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        let _ = update(mut m, .Select("starting"))
+        let _ = update(mut m, .Ed(.Open("camera")))
+        settle(mut w, m, mut sh)
+        let list = at(["app", "side", "box", "in", "col", "rows"])
+        assert [w.rect_of(list.child("effect").index(i).child("idle")).is_some() for i in 0..all.len()] == [true, false, false, false, true, true]
+        assert w.rect_of(list.child("effect-add").child("full")).is_some() && w.rect_of(list.child("effect").index(0).child("dials")).is_none() && findings(w) == 0
+        // A sound has no picture to change.
+        let _ = update(mut m, .Ed(.Open("mic")))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("effect-add")).is_none() && w.rect_of(list.child("add")).is_some()
+    }
+}
+
+test "a picture filter's slider moves the number as it goes, asks the engine for one step at a time, and is one edit" {
+    let m = live_model()
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("chroma_key") }))
+    let ask = (m.pending.find_index { p => p.method == "apply" }) ?? 0
+    let _ = update(mut m, .Reply("{\"id\":${m.pending[ask].id},\"result\":{\"revision\":2}}"))
+    let to = "vfx:camera/0/similarity"
+    let first = update(mut m, .Ed(.Slide { to: to.clone(), at: 0.5, commit: false }))
+    assert isocast.proto.flag(params_of(first, "apply"), "live", false) && plain(isocast.proto.get(effects_of(m, "camera")[0], "similarity")) == "501"
+    for i in 0u64..20 { assert update(mut m, .Ed(.Slide { to: to.clone(), at: 0.5 + i.to_f32() * 0.02, commit: false })).is_empty() }
+    let _ = update(mut m, .Ed(.Slide { to: to.clone(), at: 0.9, commit: true }))
+    assert m.edits.len() == 1 && plain(isocast.proto.get(effects_of(m, "camera")[0], "similarity")) == "900" && m.ed.slide.is_empty()
+    let i = (m.pending.find_index { p => p.method == "apply" }) ?? 0
+    let last = params_of(update(mut m, .Reply("{\"id\":${m.pending[i].id},\"result\":{\"revision\":3}}")), "apply")
+    assert isocast.proto.flag(last, "live", false) && plain(isocast.proto.get(rows_of(look_up(last, "patch/sources@camera"), "filters")[0], "similarity")) == "900" && m.edits.is_empty()
+    let d = demo()
+    let _ = update(mut d, .Form(.Put { to: "vfxadd:camera", value: js("color_correction") }))
+    let n = d.undo.len()
+    for i in 0u64..9 { let _ = update(mut d, .Ed(.Slide { to: "vfx:camera/0/hue_shift", at: 0.5 + 0.05 * i.to_f32(), commit: i == 8 })) }
+    assert d.undo.len() == n + 1 && plain(isocast.proto.get(effects_of(d, "camera")[0], "hue_shift")) == "144"
+    let _ = update(mut d, .Undo)
+    assert plain(isocast.proto.get(effects_of(d, "camera")[0], "hue_shift")) == "0"
 }

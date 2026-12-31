@@ -31,6 +31,7 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
     m.pending.clear()
     m.edits.clear()
     m.due.clear()
+    m.canvas.grip = .None
     m.account_told = false
     let out: Vec<Cmd> = []
     call(mut m, mut out, "hello", no_params())
@@ -43,12 +44,32 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
 
 /// One edit as a setup patch against the revision the window last saw. A quick second edit
 /// waits for the first one's answer, which says what revision to build on.
-pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str) {
+pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str) { queue(mut m, mut out, Edit { patch: p, message: message.clone() }) }
+
+/// The same for one of a quick row of edits, which the engine keeps as a single version. An edit
+/// of the same `run` that's still waiting makes way for this one.
+pub fn patch_live(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str, run: str) { queue(mut m, mut out, Edit { patch: p, message: message.clone(), live: true, run: run.clone() }) }
+
+priv fn queue(mut m: Model, mut out: Vec<Cmd>, move e: Edit) {
     m.redo_ids.clear()
-    show_patch(mut m, p)
+    show_patch(mut m, e.patch)
     if !(m.mode is .Live) { return }
-    m.edits.push(Edit { patch: p, message: message.clone() })
+    let n = m.edits.len()
+    if n > 0 && !e.run.is_empty() && m.edits[n - 1].run == e.run { m.edits[n - 1] = move e } else { m.edits.push(move e) }
     next_edit(mut m, mut out)
+}
+
+/// Sends a live edit. One made in Studio Mode is of the preview, which a running engine lets go
+/// of with every edit, so it's asked for again in the same breath and the monitor never blinks.
+pub fn live_apply(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value, message: str) {
+    call(mut m, mut out, "apply", jo([("patch", p.clone()), ("revision", jn(m.revision)), ("message", js(message)), ("live", jn(true))]))
+    if m.studio && !m.preview.is_empty() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+}
+
+/// Asks for what the engine has by now, after a drag kept it waiting.
+pub fn catch_up(mut m: Model, mut out: Vec<Cmd>) {
+    ask(mut m, mut out, "get")
+    ask(mut m, mut out, "status")
 }
 
 /// Draws an edit before the engine has answered it. The setup that comes back after says what it came to.
@@ -86,8 +107,8 @@ pub fn editing(m: Model) -> bool { m.pending.any { p => edits_setup(p.method) } 
 priv fn next_edit(mut m: Model, mut out: Vec<Cmd>) {
     if editing(m) { return }
     if !m.edits.is_empty() {
-        let Edit { patch, message } = m.edits.remove(0) ?? return
-        call(mut m, mut out, "apply", jo([("patch", patch), ("revision", jn(m.revision)), ("message", js(message))]))
+        let e = m.edits.remove(0) ?? return
+        if e.live { live_apply(mut m, mut out, e.patch, e.message) } else { call(mut m, mut out, "apply", jo([("patch", e.patch), ("revision", jn(m.revision)), ("message", js(e.message))])) }
         return
     }
     for method in std.mem.take(mut m.due) { call(mut m, mut out, method, no_params()) }
@@ -386,8 +407,10 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if method == "history_restore" { m.note = if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; let _ = m.redo_ids.pop() ?? "" }
             if method is "history_undo" | "history_restore" { m.redo_at = m.revision }
             next_edit(mut m, mut out)
-            if !editing(m) { ask(mut m, mut out, "get") }
+            // Mid-drag the window is ahead of the engine, so its setup waits.
+            if m.canvas.grip.is_some() { m.canvas.late = true; canvas_step(mut m, mut out) } else if !editing(m) { ask(mut m, mut out, "get") }
         }
+        "preview" => { if m.canvas.grip.is_some() { m.canvas.late = true } else { ask(mut m, mut out, "status") } }
         _ => ask(mut m, mut out, "status")
     }
 }
@@ -417,7 +440,11 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         return
     }
     if kind == "setup_changed" {
-        m.revision = isocast.proto.number(p, "revision", m.revision)
+        let now = isocast.proto.number(p, "revision", m.revision)
+        // The steps of a drag come back as news too. Anybody else's are looked at even so.
+        let ours = m.canvas.grip is .Some(g) && g.sent.is_some() && (editing(m) || now <= m.revision)
+        m.revision = now
+        if ours { m.canvas.late = true; return }
         ask(mut m, mut out, "get")
     } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
     ask(mut m, mut out, "status")
@@ -534,7 +561,7 @@ priv fn apply_recording(mut m: Model, v: std.json.Value) {
 /// An engine at rest answers an edit by going back to the setup's own scene. The one being
 /// worked on is put back, or the next source added would land in another scene.
 priv fn keep_scene(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
-    if !m.keep || editing(m) || asked(m, "get") || !m.edits.is_empty() { return }
+    if !m.keep || editing(m) || asked(m, "get") || !m.edits.is_empty() || m.canvas.grip.is_some() { return }
     m.keep = false
     let there = isocast.proto.text(v, "scene", "")
     if !there.is_empty() && there != m.program && m.rec is .Idle && !m.on_air() && (m.scenes.any { s => s.id == m.program }) {

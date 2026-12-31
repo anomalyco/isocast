@@ -1,0 +1,768 @@
+/// Moving and resizing sources on the picture itself. A `Sight` says where the canvas is in
+/// its monitor; past that everything is in canvas pixels. Each step of a drag is worked out
+/// from where the drag began, so nothing drifts, and the window shows it before the engine
+/// has it.
+namespace isocast_ui
+
+@derive(Copy, Eq, Show) pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+@derive(Copy, Eq, Show) pub struct Area { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+/// A box turned about its middle.
+@derive(Copy, Eq, Show) pub struct Turned { pub at: Area, pub cos: f64 = 1.0, pub sin: f64 = 0.0 }
+
+/// One source's box in the scene being edited.
+pub struct Shape { pub id: str, pub on: Turned, pub visible: bool = true, pub locked: bool = false }
+
+/// The lines a drag snaps to, across the canvas and down it, and the ones it's on now.
+pub struct Lines { pub x: Vec<f64> = [], pub y: Vec<f64> = [] }
+@derive(Copy, Eq, Show) pub struct Guides { pub x: Option<f64> = .None, pub y: Option<f64> = .None }
+
+/// A source being dragged.
+pub struct Hold {
+    pub scene: str, pub id: str
+    /// The handle that's held; none while the whole of it moves.
+    pub side: Option<u64> = .None
+    pub from: Spot
+    pub was: Turned
+    /// Its box as the setup had it, to put back.
+    pub had: std.json.Value
+    pub lines: Lines
+    /// Whether the pointer has gone far enough to mean it.
+    pub off: bool = false
+    pub now: Area
+    pub guides: Guides = Guides {}
+    /// What the engine was last sent.
+    pub sent: Option<Area> = .None
+}
+
+pub struct Canvas {
+    /// The boxes of the sources listed, the lowest first.
+    pub shapes: Vec<Shape> = []
+    pub grip: Option<Hold> = .None
+    /// The handle under the pointer.
+    pub over: Option<u64> = .None
+    /// The engine has news that waits for the drag to end.
+    pub late: bool = false
+    /// The source last moved by the arrows, and when. A run of presses is one edit.
+    pub nudged: str = ""
+    pub nudged_ms: u64 = 0
+}
+
+@derive(Copy) pub enum CanvasMsg {
+    Over(Option<u64>), Press { at: Spot, side: Option<u64> }, Drag { at: Spot, zoom: f64, shift: bool, free: bool, done: bool }, Stop,
+    Nudge { x: f64, y: f64 },
+}
+
+/// The eight handles, from the top left and clockwise. Corners are the even ones.
+priv const SIDES: [(f64, f64); 8] = [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)]
+/// How small a drag makes a source, in canvas pixels. One that's smaller already only grows.
+priv const LEAST: f64 = 16.0
+/// How far the pointer goes, in points, before a press is a drag.
+priv const SLACK: f64 = 3.0
+/// How near a handle's middle takes hold of it, and half its size with the line around it, in points.
+priv const REACH: f64 = 6.0
+priv const KNOB: f32 = 4.5
+/// How long the engine waits after a live edit before it's a version of the show.
+priv const SETTLE_MS: u64 = 250
+
+// Boxes.
+
+priv fn Turned.middle(t: Turned) -> Spot { Spot { x: t.at.x + t.at.w / 2.0, y: t.at.y + t.at.h / 2.0 } }
+/// So far along the box's own two sides, as it lies on the canvas.
+priv fn Turned.along(t: Turned, x: f64, y: f64) -> Spot { Spot { x: x * t.cos - y * t.sin, y: x * t.sin + y * t.cos } }
+/// A way across the canvas, along the box's own two sides.
+priv fn Turned.inward(t: Turned, s: Spot) -> Spot { Spot { x: s.x * t.cos + s.y * t.sin, y: s.y * t.cos - s.x * t.sin } }
+
+pub fn Turned.handle(t: Turned, i: u64) -> Spot {
+    let (c, d) = (t.middle(), t.along(SIDES[i].0 * t.at.w / 2.0, SIDES[i].1 * t.at.h / 2.0))
+    Spot { x: c.x + d.x, y: c.y + d.y }
+}
+
+/// Whether `s` is in the middle `part` of the box; 1 is all of it.
+priv fn Turned.holds(t: Turned, s: Spot, part: f64) -> bool {
+    let c = t.middle()
+    let d = t.inward(Spot { x: s.x - c.x, y: s.y - c.y })
+    d.x.abs() <= t.at.w * part / 2.0 && d.y.abs() <= t.at.h * part / 2.0
+}
+
+/// The two edges and the middle of the room it takes on the canvas, across and down.
+priv fn Turned.lines(t: Turned) -> ([f64; 3], [f64; 3]) {
+    let c = t.middle()
+    let (w, h) = ((t.at.w * t.cos.abs() + t.at.h * t.sin.abs()) / 2.0, (t.at.w * t.sin.abs() + t.at.h * t.cos.abs()) / 2.0)
+    ([c.x - w, c.x, c.x + w], [c.y - h, c.y, c.y + h])
+}
+
+/// The closest of `lines` within `reach` of one of `spots`: how far off it is, and where.
+priv fn nearest(lines: [f64], spots: [f64], reach: f64) -> Option<(f64, f64)> {
+    let best: Option<(f64, f64)> = .None
+    if reach <= 0.0 { return best }
+    let least = reach
+    for s in spots { for l in lines { let far = (l - s).abs(); if far < least || far == least && best.is_none() { best = .Some((l - s, l)); least = far } } }
+    best
+}
+
+/// The box moved by `by`, along one axis only when `straight`.
+pub fn Turned.moved(t: Turned, by: Spot, straight: bool, lines: Lines, reach: f64) -> (Area, Guides) {
+    let (xs, ys) = t.lines()
+    let across = by.x.abs() > by.y.abs()
+    let g = Guides {}
+    let (dx, dy) = (if straight && !across { 0.0 } else { by.x }, if straight && across { 0.0 } else { by.y })
+    if !(straight && !across) && nearest(lines.x, [x + dx for x in xs], reach) is .Some(n) { dx += n.0; g.x = .Some(n.1) }
+    if !(straight && across) && nearest(lines.y, [y + dy for y in ys], reach) is .Some(n) { dy += n.0; g.y = .Some(n.1) }
+    (Area { x: (t.at.x + dx).round(), y: (t.at.y + dy).round(), w: t.at.w.round(), h: t.at.h.round() }, g)
+}
+
+/// The box with handle `i` dragged by `by` and the far side left where it is, turned or not.
+pub fn Turned.resized(t: Turned, by: Spot, i: u64, keep: bool, lines: Lines, reach: f64) -> (Area, Guides) {
+    let d = t.inward(by)
+    let side = [SIDES[i].0, SIDES[i].1]
+    let was = [t.at.w, t.at.h]
+    let least = [std.num.min(was[0], LEAST), std.num.min(was[1], LEAST)]
+    let size = [std.num.max(was[0] + d.x * side[0], least[0]), std.num.max(was[1] + d.y * side[1], least[1])]
+    if keep {
+        let k = if side[1] == 0.0 { size[0] / was[0] } else if side[0] == 0.0 { size[1] / was[1] } else { std.num.max(size[0] / was[0], size[1] / was[1]) }
+        k = std.num.max(k, std.num.max(least[0] / was[0], least[1] / was[1]))
+        size = [was[0] * k, was[1] * k]
+    }
+    let g = Guides {}
+    let c = t.middle()
+    for n in 0u64..2 {
+        // Only an edge that lies along an axis can meet a line.
+        let (ax, ay) = if n == 0 { (t.cos, t.sin) } else { (0.0 - t.sin, t.cos) }
+        let down = ay.abs() > ax.abs()
+        let way = side[n] * (if down { ay } else { ax })
+        if way == 0.0 || (if down { ax.abs() } else { ay.abs() }) > 0.00001 { continue }
+        let at = (if down { c.y } else { c.x }) + way * (size[n] - was[n] / 2.0)
+        let .Some(hit) = nearest(if down { lines.y } else { lines.x }, [at], reach) else { continue }
+        let to = size[n] + hit.0 / way
+        let other = if keep { to * was[1 - n] / was[n] } else { size[1 - n] }
+        if to < least[n] || other < least[1 - n] { continue }
+        size[n] = to
+        size[1 - n] = other
+        if down { g.y = .Some(hit.1) } else { g.x = .Some(hit.1) }
+        if keep { break }
+    }
+    let (w, h) = (std.num.max(size[0].round(), 1.0), std.num.max(size[1].round(), 1.0))
+    let shift = t.along(side[0] * (w - was[0]) / 2.0, side[1] * (h - was[1]) / 2.0)
+    (Area { x: (t.at.x + shift.x + (was[0] - w) / 2.0).round(), y: (t.at.y + shift.y + (was[1] - h) / 2.0).round(), w, h }, g)
+}
+
+// The picture in its monitor.
+
+/// Where the canvas's top left is in the monitor, and how many points a pixel of it is.
+@derive(Copy) pub struct Sight { pub x: f64, pub y: f64, pub zoom: f64, pub w: f64, pub h: f64 }
+
+/// The whole canvas inside a monitor `w` by `h`, whatever its shape, as the picture is.
+pub fn sight(m: Model, w: f32, h: f32) -> Sight {
+    let (cw, ch) = canvas_size(m)
+    let (cw, ch) = (std.num.max(cw, 1.0), std.num.max(ch, 1.0))
+    let (pw, ph) = snug(w, h)
+    let zoom = std.num.max(std.num.min(pw.to_f64() / cw, ph.to_f64() / ch), 0.0001)
+    Sight { x: (w.to_f64() - cw * zoom) / 2.0, y: (h.to_f64() - ch * zoom) / 2.0, zoom, w: w.to_f64(), h: h.to_f64() }
+}
+
+pub fn Sight.spot(s: Sight, x: f32, y: f32) -> Spot { Spot { x: (x.to_f64() - s.x) / s.zoom, y: (y.to_f64() - s.y) / s.zoom } }
+
+/// The middle of handle `i` in the monitor. One on the monitor's edge is drawn just inside it,
+/// and one out of sight isn't drawn; nor are the ones between corners that are close together.
+priv fn Sight.knob(s: Sight, t: Turned, i: u64) -> Option<(f64, f64)> {
+    let (ax, ay) = SIDES[i]
+    if (if ax == 0.0 { t.at.w * s.zoom < 30.0 } else { ay == 0.0 && t.at.h * s.zoom < 30.0 }) { return .None }
+    let c = t.handle(i)
+    let turned = t.sin.abs() > 0.00001
+    let (x, y) = (s.x + c.x * s.zoom, s.y + c.y * s.zoom)
+    if !turned { x -= ax * t.cos * 0.5; y -= ay * t.cos * 0.5 }
+    let k = KNOB.to_f64() + 0.5
+    if x < 0.0 - k || y < 0.0 - k || x > s.w + k || y > s.h + k { return .None }
+    .Some((std.num.clamp(x, k, std.num.max(s.w - k, k)).floor() + 0.5, std.num.clamp(y, k, std.num.max(s.h - k, k)).floor() + 0.5))
+}
+
+/// The handle of the picked source at `x`, `y` in the monitor. The middle of a small one still moves it.
+pub fn handle_at(m: Model, s: Sight, x: f32, y: f32) -> Option<u64> {
+    let .Some(on) = m.held() else { return .None }
+    if on.locked || on.on.holds(s.spot(x, y), 0.5) { return .None }
+    let best: Option<(u64, f64)> = .None
+    for i in 0..SIDES.len {
+        let .Some(k) = s.knob(on.on, i) else { continue }
+        let far = std.num.max((k.0 - x.to_f64()).abs(), (k.1 - y.to_f64()).abs())
+        if far <= REACH && !(best is .Some(b) && b.1 <= far) { best = .Some((i, far)) }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+// The scene being edited.
+
+/// Takes the boxes of the sources listed from their scene. One the scene gives no box covers the
+/// canvas; one laid out by its styles has none to drag.
+priv fn measure(mut m: Model, scene: std.json.Value) {
+    let (cw, ch) = canvas_size(m)
+    let out: Vec<Shape> = []
+    for it in rows_of(scene, "items") {
+        let id = isocast.proto.text(it, "source", "")
+        let .Some(i) = m.find_source(id) else { continue }
+        let r = isocast.proto.get(it, "rect")
+        if !r.is_object() && !isocast.proto.get(it, "layout").is_null() || (out.any { s => s.id == id }) { continue }
+        let at = Area { x: isocast.proto.get(r, "x").as_f64() ?? 0.0, y: isocast.proto.get(r, "y").as_f64() ?? 0.0, w: isocast.proto.get(r, "width").as_f64() ?? cw, h: isocast.proto.get(r, "height").as_f64() ?? ch }
+        if !(at.w > 0.0 && at.h > 0.0 && at.x.is_finite() && at.y.is_finite() && at.w.is_finite() && at.h.is_finite()) { continue }
+        let turn = (look_up(it, "style/transform/rotate").as_f64() ?? 0.0) * 0.017453292519943295
+        if !turn.is_finite() { turn = 0.0 }
+        out.push(Shape { id, on: Turned { at, cos: std.f64.cos(turn), sin: std.f64.sin(turn) }, visible: m.sources[i].visible, locked: m.sources[i].locked })
+    }
+    m.canvas.shapes = out
+}
+
+/// The monitor sources can be moved in now: the one that shows the scene being edited, while
+/// nothing is in front of it. In Studio Mode the program is only ever looked at.
+pub fn Model.canvas_dock(m: Model) -> Option<Dock> {
+    let away = !m.ready() || m.offline() || !m.raw.is_object() || !(m.sheet is .None) || !(m.leaving_app is .None) || m.desk.edit || m.desk.palette || m.covered || !(m.cover is .Off)
+    if away || m.studio && m.preview.is_empty() { .None } else if m.studio { .Some(.Preview) } else { .Some(.Program) }
+}
+
+/// The picked source as it's shown now, if it is.
+pub fn Model.held(m: Model) -> Option<Shape> {
+    let .Some(i) = m.canvas.shapes.find_index { s => s.id == m.source_sel && s.visible } else { return .None }
+    let s = m.canvas.shapes[i].clone()
+    if m.canvas.grip is .Some(g) && g.id == s.id { s.on.at = g.now }
+    .Some(s)
+}
+
+/// The topmost source at `s`, if there's one. Beside the picture there's nothing to see.
+pub fn Model.topmost(m: Model, s: Spot) -> str {
+    let (cw, ch) = canvas_size(m)
+    if s.x < 0.0 || s.y < 0.0 || s.x > cw || s.y > ch { return "" }
+    let n = m.canvas.shapes.len()
+    for k in 0..n { let x = m.canvas.shapes[n - 1 - k]; if x.visible && x.on.holds(s, 1.0) { return x.id.clone() } }
+    ""
+}
+
+/// What a drag of `id` snaps to: the canvas's edges and middle, and those of what else is shown.
+priv fn lines_for(m: Model, id: str) -> Lines {
+    let (cw, ch) = canvas_size(m)
+    let out = Lines { x: [0.0, cw / 2.0, cw], y: [0.0, ch / 2.0, ch] }
+    for s in m.canvas.shapes {
+        if !s.visible || s.id == id { continue }
+        let (xs, ys) = s.on.lines()
+        for i in 0..xs.len { out.x.push(xs[i]); out.y.push(ys[i]) }
+    }
+    out
+}
+
+/// What the pointer says it would do. There's no slanted one to ask for, so a corner's handle
+/// lights up and leaves the arrow alone.
+pub fn Model.pointer(m: Model) -> ui.PointerCursor {
+    let at = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
+    let .Some(i) = at else { return .Default }
+    let .Some(s) = m.held() else { return .Default }
+    if m.canvas_dock().is_none() || s.locked { return .Default }
+    let d = s.on.along(SIDES[i].0, SIDES[i].1)
+    if d.y.abs() < d.x.abs() * 0.4142 { .ResizeEW } else if d.x.abs() < d.y.abs() * 0.4142 { .ResizeNS } else { .Default }
+}
+
+/// Whether the arrows move the picked source.
+pub fn Model.nudges(m: Model) -> bool {
+    m.canvas_dock().is_some() && m.canvas.grip.is_none() && m.pick.is_none() && m.desk.menu is .None && m.ed.naming.is_empty() && m.held() is .Some(s) && !s.locked
+}
+
+priv fn rect_patch(scene: str, id: str, rect: std.json.Value) -> std.json.Value { nest("scenes@$scene/items@$id/rect", rect) }
+priv fn Area.json(a: Area) -> std.json.Value { rect_of(a.x, a.y, a.w, a.h) }
+
+pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
+    match move msg {
+        .Over(side) => m.canvas.over = side
+        .Press { at, side } => {
+            let .Some(d) = m.canvas_dock() else { return }
+            let t = m.tree()
+            if t.leaf_of(d) is .Some(leaf) { m.desk.focus = t.nodes[leaf].id }
+            let_go(mut m, mut out, true)
+            let side: Option<u64> = if side.is_some() && m.held() is .Some(s) && !s.locked { side } else { .None }
+            m.canvas.over = side
+            if side.is_none() { let id = m.topmost(at); pick_source(mut m, id) }
+            let .Some(s) = m.held() else { return }
+            if s.locked { return }
+            let had = look_up(m.raw, "scenes@${m.edited()}/items@${s.id}/rect")
+            m.canvas.grip = .Some(Hold { scene: m.edited(), id: s.id.clone(), side, from: at, was: s.on, had, lines: lines_for(m, s.id), now: s.on.at })
+        }
+        .Drag { at, zoom, shift, free, done } => {
+            let .Some(g) = m.canvas.grip.take() else { return }
+            let by = Spot { x: at.x - g.from.x, y: at.y - g.from.y }
+            if !g.off && std.f64.sqrt(by.x * by.x + by.y * by.y) * zoom >= SLACK { g.off = true }
+            if g.off && by.x.is_finite() && by.y.is_finite() {
+                let reach = if free || !m.prefs.snapping { 0.0 } else { m.prefs.snap_distance.to_f64() / zoom }
+                let (now, guides) = if g.side is .Some(i) { g.was.resized(by, i, (i % 2 == 0) != shift, g.lines, reach) } else { g.was.moved(by, shift, g.lines, reach) }
+                g.now = now
+                g.guides = guides
+            }
+            m.canvas.grip = .Some(g)
+            if done { let_go(mut m, mut out, true) } else { canvas_step(mut m, mut out) }
+        }
+        .Stop => let_go(mut m, mut out, false)
+        .Nudge { x, y } => {
+            if !m.nudges() { return }
+            let .Some(s) = m.held() else { return }
+            if m.canvas.nudged != s.id || m.now_ms.saturating_sub(m.canvas.nudged_ms) >= SETTLE_MS { remember(mut m) }
+            m.canvas.nudged = s.id.clone()
+            m.canvas.nudged_ms = m.now_ms
+            let to = Area { x: s.on.at.x + x, y: s.on.at.y + y, ..s.on.at }
+            patch_live(mut m, mut out, rect_patch(m.edited(), s.id, to.json()), "Move ${kind_label(m, s.id)}", "nudge:${s.id}")
+        }
+    }
+}
+
+/// Sends where the source is by now, once the engine has answered for where it was.
+pub fn canvas_step(mut m: Model, mut out: Vec<Cmd>) {
+    let .Some(g) = m.canvas.grip.clone() else { return }
+    if !(m.mode is .Live) || editing(m) || !m.edits.is_empty() || g.now == (g.sent ?? g.was.at) { return }
+    live_apply(mut m, mut out, rect_patch(g.scene, g.id, g.now.json()), grip_words(m, g))
+    m.canvas.grip = .Some(Hold { sent: .Some(g.now), ..g })
+}
+
+priv fn grip_words(m: Model, g: Hold) -> str { "${if g.side.is_some() { "Resize" } else { "Move" }} ${kind_label(m, g.id)}" }
+
+/// Ends the drag: the source stays where it is as one edit, or goes back to where it was.
+priv fn let_go(mut m: Model, mut out: Vec<Cmd>, stay: bool) {
+    let .Some(g) = m.canvas.grip.take() else { return }
+    let late = std.mem.take(mut m.canvas.late)
+    let there = m.ready() && !look_up(m.raw, "scenes@${g.scene}/items@${g.id}").is_null()
+    let moved = stay && g.now != g.was.at
+    let words = grip_words(m, g)
+    if there && (moved || g.sent.is_some()) {
+        if moved { remember(mut m) }
+        // After live steps the last is one too, so that all of them are a single version.
+        let p = rect_patch(g.scene, g.id, if moved { g.now.json() } else { g.had.clone() })
+        if g.sent.is_some() { patch_live(mut m, mut out, p, words, "") } else { patch(mut m, mut out, p, words) }
+    } else if late { catch_up(mut m, mut out) }
+}
+
+/// Ends a drag that something else has come in front of or taken the source from.
+pub fn canvas_after(mut m: Model, mut out: Vec<Cmd>) {
+    if m.canvas.over.is_some() && m.canvas_dock().is_none() { m.canvas.over = .None }
+    let .Some(g) = m.canvas.grip else { return }
+    if m.canvas_dock().is_none() || g.scene != m.edited() || !(m.canvas.shapes.any { s => s.id == g.id && s.visible && !s.locked }) { let_go(mut m, mut out, true) }
+}
+
+// The monitor.
+
+/// Everything over the picture: what's picked, what it's lined up with, and the pointer.
+priv fn canvas_layer(m: Model, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let s = sight(m, w, h)
+    v.stack("canvas", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => canvas_marks(m, mut v, s, w, h) }
+    let mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Leave)
+    v.on_input_masked(mask) { move e => canvas_input(m, s, e) }
+}
+
+priv fn canvas_input(m: Model, s: Sight, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let at = s.spot(e.x, e.y)
+    let held = m.canvas.grip.is_some()
+    if held && (e.kind is .Move | .Up { .. }) { return .Send(.Canvas(.Drag { at, zoom: s.zoom, shift: e.mods.shift, free: e.mods.cmd || e.mods.ctrl, done: !(e.kind is .Move) })) }
+    match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.Canvas(.Press { at, side: handle_at(m, s, e.x, e.y) })) } else { .Pass }
+        .Move => {
+            let over = handle_at(m, s, e.x, e.y)
+            if over == m.canvas.over { .Pass } else { .Send(.Canvas(.Over(over))) }
+        }
+        .Cancel => if held { .Send(.Canvas(.Stop)) } else { .Pass }
+        .Leave => if !held && m.canvas.over.is_some() { .Send(.Canvas(.Over(.None))) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn canvas_marks(m: Model, mut v: ui.View<Msg>, s: Sight, w: f32, h: f32) {
+    let .Some(on) = m.held() else { return }
+    // The well is dark in both themes.
+    let p = dark()
+    let (cw, ch) = canvas_size(m)
+    let (left, top) = (s.x.to_f32(), s.y.to_f32())
+    let (wide, tall) = ((cw * s.zoom).to_f32(), (ch * s.zoom).to_f32())
+    let guides = if m.canvas.grip is .Some(g) { g.guides } else { Guides {} }
+    let lit = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
+    v.canvas_static("marks", ui.Size { w, h }) { mut c =>
+        if guides.x is .Some(x) { let at = std.num.min((s.x + x * s.zoom).to_f32().round(), left + wide - 1.0); bar(mut c, at, top, 1.0, tall, p.blue) }
+        if guides.y is .Some(y) { let at = std.num.min((s.y + y * s.zoom).to_f32().round(), top + tall - 1.0); bar(mut c, left, at, wide, 1.0, p.blue) }
+        frame(mut c, s, on.on, if on.locked { p.dim } else { p.blue })
+        if on.locked { return }
+        for i in 0..SIDES.len {
+            let .Some(k) = s.knob(on.on, i) else { continue }
+            // Two strokes, each as long as it's wide, along the box's own side.
+            for (size, ink) in [(2.0 * KNOB, p.well), (2.0 * KNOB - 2.0, if lit == .Some(i) { p.blue } else { rgb(0xffffffu32) })] {
+                let d = on.on.along(size.to_f64() / 2.0, 0.0)
+                c.line(ui.canvas.Pt.new((k.0 - d.x).to_f32(), (k.1 - d.y).to_f32()), ui.canvas.Pt.new((k.0 + d.x).to_f32(), (k.1 + d.y).to_f32()), ui.canvas.StrokeStyle { width: size, ink })
+            }
+        }
+    }
+}
+
+/// A filled strip, on whole points.
+priv fn bar(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    if w >= h { c.line(ui.canvas.Pt.new(x, y + h / 2.0), ui.canvas.Pt.new(x + w, y + h / 2.0), ui.canvas.StrokeStyle { width: h, ink }) }
+    else { c.line(ui.canvas.Pt.new(x + w / 2.0, y), ui.canvas.Pt.new(x + w / 2.0, y + h), ui.canvas.StrokeStyle { width: w, ink }) }
+}
+
+/// A box's outline, a point wide and inside its edges.
+priv fn frame(mut c: ui.canvas.Ctx, s: Sight, t: Turned, ink: ui.Color) {
+    let at = [t.handle(0), t.handle(2), t.handle(4), t.handle(6)]
+    if t.sin.abs() > 0.00001 {
+        for i in 0..at.len {
+            let (a, b) = (at[i], at[(i + 1) % at.len])
+            c.line(ui.canvas.Pt.new((s.x + a.x * s.zoom).to_f32(), (s.y + a.y * s.zoom).to_f32()), ui.canvas.Pt.new((s.x + b.x * s.zoom).to_f32(), (s.y + b.y * s.zoom).to_f32()), ui.canvas.StrokeStyle { width: 1.0, ink, caps: ui.CAP_ROUND })
+        }
+        return
+    }
+    let (x0, x1) = ((s.x + t.at.x * s.zoom).to_f32().round(), (s.x + (t.at.x + t.at.w) * s.zoom).to_f32().round())
+    let (y0, y1) = ((s.y + t.at.y * s.zoom).to_f32().round(), (s.y + (t.at.y + t.at.h) * s.zoom).to_f32().round())
+    bar(mut c, x0, y0, x1 - x0, 1.0, ink)
+    bar(mut c, x0, y1 - 1.0, x1 - x0, 1.0, ink)
+    bar(mut c, x0, y0 + 1.0, 1.0, y1 - y0 - 2.0, ink)
+    bar(mut c, x1 - 1.0, y0 + 1.0, 1.0, y1 - y0 - 2.0, ink)
+}
+
+priv const STAGE: str = r#"{"version":1,"name":"Stage","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"back","kind":"color"},{"id":"cam","kind":"camera","name":"Desk camera"},{"id":"logo","kind":"image","path":"/x.png"},{"id":"mic","kind":"mic"},{"id":"art","kind":"image","path":"/y.png"}],
+"scenes":[{"id":"a","name":"A","items":[{"source":"back"},{"source":"cam","fit":"cover","rect":{"x":400,"y":300,"width":640,"height":360}},{"source":"logo","locked":true,"rect":{"x":1500,"y":100,"width":160,"height":100}},{"source":"mic"},{"source":"art","visible":false,"rect":{"x":0,"y":0,"width":1920,"height":1080}}]},
+{"id":"b","name":"B","items":[{"source":"back"},{"source":"cam","rect":{"x":0,"y":0,"width":960,"height":540}}]}]}"#
+
+/// A small show with a camera to drag about, live or not.
+priv fn staged(live: bool) -> Model {
+    let m = if live { live_model() } else { demo() }
+    apply_show(mut m, isocast.proto.parse_json(STAGE) ?? std.json.Value.Null)
+    m.program = "a"
+    m.preview = "b"
+    list_sources(mut m)
+    m
+}
+
+priv fn drag_to(mut m: Model, x: f64, y: f64, done: bool) -> Vec<Cmd> { update(mut m, .Canvas(.Drag { at: Spot { x, y }, zoom: 0.5, shift: false, free: true, done })) }
+priv fn grab(mut m: Model, side: Option<u64>) { let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side })) }
+priv fn box_of(m: Model, id: str) -> Area { let (x, y, w, h) = place_of(m, id); Area { x, y, w, h } }
+priv fn applies(cmds: [Cmd]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for c in cmds { if c is .Call { method, params, .. } && method == "apply" { out.push(params.clone()) } }
+    out
+}
+priv fn answer(mut m: Model, method: str, result: str) -> Vec<Cmd> {
+    let i = (m.pending.find_index { p => p.method == method }) ?? return []
+    update(mut m, .Reply("{\"id\":${m.pending[i].id},\"result\":$result}"))
+}
+priv fn sent_x(p: std.json.Value) -> i64 { look_up(p, "patch/scenes@a/items@cam/rect/x").as_i64() ?? -1 }
+priv fn across(r: ui.Rect, s: Sight, x: f64) -> f32 { r.x + (s.x + x * s.zoom).to_f32() }
+priv fn down(r: ui.Rect, s: Sight, y: f64) -> f32 { r.y + (s.y + y * s.zoom).to_f32() }
+priv fn layer_id(m: Model, d: Dock) -> ui.Id { dock_id(m, d).child("monitor").child("canvas") }
+
+test "the canvas is mapped onto its picture at any shape, bars and all" {
+    let m = staged(false)
+    for (cw, ch, w, h, x, y, zoom) in [(1920u32, 1080u32, 960.0f32, 540.0f32, 0.0f64, 0.0f64, 0.5f64), (1920u32, 1080u32, 1000.0f32, 540.0f32, 20.0f64, 0.0f64, 0.5f64), (1920u32, 1080u32, 960.0f32, 740.0f32, 0.0f64, 100.0f64, 0.5f64),
+        (1080u32, 1920u32, 960.0f32, 540.0f32, 328.125f64, 0.0f64, 0.28125f64), (1000u32, 1000u32, 960.0f32, 540.0f32, 210.0f64, 0.0f64, 0.54f64)] {
+        m.raw = merge(m.raw, jo([("canvas", jo([("width", jn(cw)), ("height", jn(ch))]))]))
+        let s = sight(m, w, h)
+        assert (s.x - x).abs() < 0.001 && (s.y - y).abs() < 0.001 && (s.zoom - zoom).abs() < 0.0001
+        let mid = s.spot(w / 2.0, h / 2.0)
+        assert (mid.x - cw.to_f64() / 2.0).abs() < 0.01 && (mid.y - ch.to_f64() / 2.0).abs() < 0.01
+        // The bars are beside the canvas, where there's nothing to hit.
+        if x > 0.0 { assert s.spot(1.0, h / 2.0).x < 0.0 && m.topmost(s.spot(1.0, h / 2.0)).is_empty() }
+    }
+}
+
+test "a press finds what's on top, a locked source only shows, and a hidden one isn't there" {
+    let m = staged(false)
+    for (x, y, id) in [(500.0f64, 400.0f64, "cam"), (100.0f64, 100.0f64, "back"), (1550.0f64, 150.0f64, "logo"), (-4.0f64, 400.0f64, ""), (500.0f64, 1084.0f64, "")] {
+        let _ = update(mut m, .Canvas(.Press { at: Spot { x, y }, side: .None }))
+        assert m.source_sel == id && m.canvas.grip.is_some() == (id is "cam" | "back")
+        let _ = drag_to(mut m, x, y, true)
+        assert m.canvas.grip.is_none() && m.undo.is_empty()
+    }
+    // Handles come first, and only the picked source has them. In a small one its middle still moves it.
+    let s = sight(m, 960.0, 540.0)
+    assert handle_at(m, s, 200.0, 150.0).is_none()
+    let _ = update(mut m, .PickSource("cam"))
+    for (x, y, i) in [(200.0f32, 150.0f32, 0u64), (360.0f32, 150.0f32, 1u64), (525.0f32, 146.0f32, 2u64), (520.0f32, 240.0f32, 3u64), (515.0f32, 334.0f32, 4u64), (360.0f32, 330.0f32, 5u64), (200.0f32, 330.0f32, 6u64), (194.5f32, 240.0f32, 7u64)] { assert handle_at(m, s, x, y) == .Some(i) }
+    assert handle_at(m, s, 210.0, 160.0).is_none() && handle_at(m, s, 360.0, 240.0).is_none()
+    m.canvas.shapes[1].on.at = Area { x: 400.0, y: 300.0, w: 20.0, h: 20.0 }
+    assert handle_at(m, s, 205.0, 155.0).is_none() && handle_at(m, s, 199.0, 149.0) == .Some(0u64)
+    let _ = update(mut m, .PickSource("logo"))
+    assert handle_at(m, s, 750.0, 50.0).is_none() && m.pointer() is .Default && !m.nudges()
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 1500.0, y: 100.0 }, side: .Some(0u64) }))
+    assert m.source_sel == "logo" && m.canvas.grip.is_none()
+    let _ = update(mut m, .PickSource("art"))
+    assert m.source_sel == "art" && m.held().is_none() && handle_at(m, s, 1.0, 1.0).is_none() && !m.nudges()
+}
+
+test "only the scene being edited can be touched, and nothing under a cover, a sheet or the layout editor" {
+    let m = staged(false)
+    assert m.canvas_dock() == .Some(Dock.Program)
+    m.studio = true
+    assert m.canvas_dock() == .Some(Dock.Preview)
+    list_sources(mut m)
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 100.0, y: 100.0 }, side: .None }))
+    let _ = drag_to(mut m, 300.0, 100.0, true)
+    assert plain(look_up(m.raw, "scenes@b/items@cam/rect/x")) == "200" && plain(look_up(m.raw, "scenes@a/items@cam/rect/x")) == "400"
+    // With nothing in the preview there's nothing that isn't on air.
+    m.preview = ""
+    assert m.canvas_dock().is_none()
+    m.studio = false
+    for msg in [Msg.Cover, .Settings, .Templates, .Desk(.Edit), .Desk(.Palette)] {
+        let n = staged(false)
+        let _ = update(mut n, .PickSource("cam"))
+        let _ = update(mut n, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+        let _ = drag_to(mut n, 600.0, 400.0, false)
+        assert n.nudges() == false && n.canvas.grip.is_some()
+        // One that opens over a drag leaves the source where it had got to.
+        let _ = update(mut n, msg.clone())
+        assert n.canvas_dock().is_none() && n.canvas.grip.is_none() && box_of(n, "cam").x == 500.0 && n.undo.len() == 1
+        let _ = update(mut n, .Canvas(.Press { at: Spot { x: 700.0, y: 400.0 }, side: .None }))
+        assert n.canvas.grip.is_none()
+    }
+    let n = staged(true)
+    n.cover = .PendingOff
+    assert n.canvas_dock().is_none()
+    n.cover = .Off
+    n.connected = false
+    assert n.canvas_dock().is_none()
+}
+
+test "every handle pulls its own edges, keeps the shape when it should, and stops at 16 pixels" {
+    let t = Turned { at: Area { x: 400.0, y: 300.0, w: 640.0, h: 360.0 } }
+    let none = Lines {}
+    // By 64 across and 36 down: each edge that's held goes along and the others stay.
+    for (i, want) in [(0u64, Area { x: 464.0, y: 336.0, w: 576.0, h: 324.0 }), (1u64, Area { x: 400.0, y: 336.0, w: 640.0, h: 324.0 }), (2u64, Area { x: 400.0, y: 336.0, w: 704.0, h: 324.0 }), (3u64, Area { x: 400.0, y: 300.0, w: 704.0, h: 360.0 }),
+        (4u64, Area { x: 400.0, y: 300.0, w: 704.0, h: 396.0 }), (5u64, Area { x: 400.0, y: 300.0, w: 640.0, h: 396.0 }), (6u64, Area { x: 464.0, y: 300.0, w: 576.0, h: 396.0 }), (7u64, Area { x: 464.0, y: 300.0, w: 576.0, h: 360.0 })] {
+        assert t.resized(Spot { x: 64.0, y: 36.0 }, i, false, none, 0.0).0 == want
+    }
+    let (kept, _) = t.resized(Spot { x: 160.0, y: 0.0 }, 4, true, none, 0.0)
+    assert kept == Area { x: 400.0, y: 300.0, w: 800.0, h: 450.0 }
+    // Turned or not, across itself and far past it, the far corner stays and nothing gets too small.
+    for deg in [0.0f64, 30.0, 90.0, 180.0, 212.5] {
+        let a = deg * 0.017453292519943295
+        let r = Turned { cos: std.f64.cos(a), sin: std.f64.sin(a), ..t }
+        for i in 0u64..8 { for keep in [false, true] { for (x, y) in [(5000.0f64, 5000.0f64), (-5000.0f64, -5000.0f64), (-77.0f64, 41.0f64), (0.0f64, 0.0f64)] {
+            let (b, _) = r.resized(Spot { x, y }, i, keep, none, 0.0)
+            assert b.w >= 16.0 && b.h >= 16.0 && b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite()
+            if keep { assert (b.w / b.h - 640.0 / 360.0).abs() < 0.06 }
+            let (was, now) = (r.handle((i + 4) % 8), Turned { at: b, ..r }.handle((i + 4) % 8))
+            assert (was.x - now.x).abs() < 1.5 && (was.y - now.y).abs() < 1.5
+        } } }
+    }
+    let tiny = Turned { at: Area { x: 0.0, y: 0.0, w: 6.0, h: 4.0 } }
+    assert tiny.resized(Spot { x: -50.0, y: -50.0 }, 4, false, none, 0.0).0 == tiny.at
+}
+
+test "a drag snaps to the canvas, its middle and other sources, and not when told not to" {
+    let m = staged(false)
+    let _ = update(mut m, .PickSource("cam"))
+    // 8 points are 16 pixels here. The camera is 640 by 360 at 400, 300.
+    for (dx, dy, x, y, gx, gy) in [(-390.0f64, 0.0f64, 0.0f64, 300.0f64, 0.0f64, -1.0f64), (250.0f64, 0.0f64, 640.0f64, 300.0f64, 960.0f64, -1.0f64), (0.0f64, 70.0f64, 400.0f64, 360.0f64, -1.0f64, 540.0f64),
+        (876.0f64, 0.0f64, 1280.0f64, 300.0f64, 1920.0f64, -1.0f64), (470.0f64, 0.0f64, 860.0f64, 300.0f64, 1500.0f64, -1.0f64), (30.0f64, -205.0f64, 430.0f64, 100.0f64, -1.0f64, 100.0f64), (100.0f64, 40.0f64, 500.0f64, 340.0f64, -1.0f64, -1.0f64)] {
+        for (free, on) in [(false, true), (true, true), (false, false)] {
+            m.prefs.snapping = on
+            grab(mut m, .None)
+            let _ = update(mut m, .Canvas(.Drag { at: Spot { x: 500.0 + dx, y: 400.0 + dy }, zoom: 0.5, shift: false, free, done: false }))
+            let .Some(g) = m.canvas.grip.clone() else { assert false; return }
+            if free || !on { assert g.now.x == 400.0 + dx && g.now.y == 300.0 + dy && g.guides == Guides {} }
+            else { assert g.now.x == x && g.now.y == y && (g.guides.x ?? -1.0) == gx && (g.guides.y ?? -1.0) == gy }
+            let _ = update(mut m, .Canvas(.Stop))
+        }
+    }
+    // An edge that's pulled snaps too, and takes the other side with it when the shape is kept.
+    m.prefs.snapping = true
+    for (i, dx, keep, w, h) in [(3u64, 455.0f64, false, 1100.0f64, 360.0f64), (4u64, 875.0f64, true, 1520.0f64, 855.0f64)] {
+        grab(mut m, .Some(i))
+        let _ = update(mut m, .Canvas(.Drag { at: Spot { x: 500.0 + dx, y: 400.0 }, zoom: 0.5, shift: (i % 2 == 0) != keep, free: false, done: false }))
+        let .Some(g) = m.canvas.grip.clone() else { assert false; return }
+        assert g.now.w == w && g.now.h == h && g.guides.x == .Some(400.0 + w)
+        let _ = update(mut m, .Canvas(.Stop))
+    }
+    // A shorter reach lets go sooner, and Shift keeps a move on one line.
+    m.prefs.snap_distance = 2u32
+    grab(mut m, .None)
+    let _ = update(mut m, .Canvas(.Drag { at: Spot { x: 110.0, y: 420.0 }, zoom: 0.5, shift: true, free: false, done: false }))
+    assert box_of(m, "cam") == Area { x: 10.0, y: 300.0, w: 640.0, h: 360.0 }
+}
+
+test "a drag is one step to undo, and Escape or nothing at all is none" {
+    let m = staged(false)
+    let start = m.raw.clone()
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    // A shaky click isn't a drag.
+    let _ = drag_to(mut m, 503.0, 402.0, true)
+    assert m.raw == start && m.undo.is_empty() && m.source_sel == "cam"
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    for i in 0u64..40 { let _ = drag_to(mut m, 500.0 + i.to_f64() * 3.0, 400.0, false) }
+    assert box_of(m, "cam").x == 517.0 && m.undo.is_empty()
+    let _ = update(mut m, .Undo)
+    assert m.canvas.grip.is_some()
+    let _ = update(mut m, .Canvas(.Stop))
+    assert m.raw == start && m.canvas.grip.is_none() && box_of(m, "cam").x == 400.0 && m.undo.is_empty()
+    // The pointer goes on moving after Escape, and nothing follows it.
+    let _ = drag_to(mut m, 900.0, 400.0, false)
+    assert box_of(m, "cam").x == 400.0
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    for i in 0u64..40 { let _ = drag_to(mut m, 500.0 + i.to_f64() * 3.0, 400.0, false) }
+    let _ = drag_to(mut m, 560.0, 380.0, true)
+    assert box_of(m, "cam") == Area { x: 460.0, y: 280.0, w: 640.0, h: 360.0 } && m.undo.len() == 1
+    assert isocast.proto.text(look_up(m.raw, "scenes@a/items@cam"), "fit", "") == "cover"
+    let _ = update(mut m, .Undo)
+    assert m.raw == start && box_of(m, "cam").x == 400.0 && m.held() is .Some(s) && s.on.at.x == 400.0
+}
+
+test "live steps wait their turn, the last is what stays, and older news never pulls the source back" {
+    let m = staged(true)
+    m.revision = 7
+    let start = m.raw.clone()
+    // A question asked before the drag, whose answer will be old by the time it comes.
+    catch_up(mut m, mut [])
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    let first = applies(drag_to(mut m, 520.0, 400.0, false))
+    assert first.len() == 1 && sent_x(first[0]) == 420 && isocast.proto.flag(first[0], "live", false) && isocast.proto.number(first[0], "revision", 0) == 7
+    assert isocast.proto.text(first[0], "message", "") == "Move Desk camera"
+    for i in 1u64..30 { assert drag_to(mut m, 520.0 + i.to_f64() * 5.0, 400.0, false).is_empty() }
+    assert box_of(m, "cam").x == 565.0
+    let old = "{\"revision\":7,\"setup\":${start.encode()}}"
+    let _ = answer(mut m, "get", old)
+    assert box_of(m, "cam").x == 565.0
+    // Its own echo asks for nothing, and the answer sends only where the source is by now.
+    assert update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":8}}")).is_empty()
+    let next = answer(mut m, "apply", "{\"revision\":8}")
+    assert next.len() == 1 && sent_x(applies(next)[0]) == 565 && isocast.proto.number(applies(next)[0], "revision", 0) == 8
+    assert drag_to(mut m, 700.0, 400.0, false).is_empty() && drag_to(mut m, 710.0, 400.0, true).is_empty()
+    assert m.canvas.grip.is_none() && box_of(m, "cam").x == 610.0 && m.edits.len() == 1
+    let last = answer(mut m, "apply", "{\"revision\":9}")
+    assert last.len() == 1 && sent_x(applies(last)[0]) == 610 && isocast.proto.flag(applies(last)[0], "live", false)
+    // Letting go doesn't bring the old place back either, whatever arrives in between.
+    let _ = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":9}}"))
+    let _ = answer(mut m, "get", "{\"revision\":9,\"setup\":${isocast.proto.setup_patch(start, isocast.proto.get(applies(next)[0], "patch")).encode()}}")
+    assert box_of(m, "cam").x == 610.0
+    assert applies(answer(mut m, "apply", "{\"revision\":10}")).is_empty() && call_of(answer(mut m, "status", "{\"scene\":\"a\"}"), "nothing") == false && m.edits.is_empty()
+    // One that's let go before any step went out is an ordinary edit.
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 700.0, y: 400.0 }, side: .Some(3u64) }))
+    let quick = applies(drag_to(mut m, 750.0, 400.0, true))
+    assert quick.len() == 1 && isocast.proto.get(quick[0], "live").is_null() && isocast.proto.text(quick[0], "message", "") == "Resize Desk camera"
+    assert look_up(quick[0], "patch/scenes@a/items@cam/rect/width").as_i64() == .Some(690)
+}
+
+test "Escape puts a live drag back, a refusal doesn't repeat itself, and a source that went is let go" {
+    let m = staged(true)
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 100.0, y: 100.0 }, side: .None }))
+    assert m.source_sel == "back" && applies(drag_to(mut m, 140.0, 100.0, false)).len() == 1
+    let _ = answer(mut m, "apply", "{\"revision\":1}")
+    // It had no box of its own, and has none again.
+    let back = applies(update(mut m, .Canvas(.Stop)))
+    assert back.len() == 1 && isocast.proto.get(look_up(back[0], "patch/scenes@a/items@back"), "rect").is_null() && back[0].encode().contains("\"rect\":null")
+    let _ = answer(mut m, "apply", "{\"revision\":2}")
+    let _ = answer(mut m, "get", "{\"revision\":2,\"setup\":${m.raw.encode()}}")
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    let _ = drag_to(mut m, 540.0, 400.0, false)
+    let i = (m.pending.find_index { p => p.method == "apply" }) ?? 0
+    let after = update(mut m, .Reply("{\"id\":${m.pending[i].id},\"error\":{\"code\":-32602,\"message\":\"apply: stale revision\"}}"))
+    assert applies(after).is_empty() && call_of(after, "get") && box_of(m, "cam").x == 440.0
+    let gone = isocast.proto.setup_patch(m.raw, nest("scenes@a/items", ja([jo([("source", js("cam")), ("remove", jn(true))])])))
+    assert applies(answer(mut m, "get", "{\"revision\":5,\"setup\":${gone.encode()}}")).is_empty()
+    assert m.canvas.grip.is_none() && m.held().is_none() && m.revision == 5
+}
+
+test "in Studio Mode a live step asks for the preview again, and the program is left alone" {
+    let m = staged(true)
+    m.studio = true
+    list_sources(mut m)
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 100.0, y: 100.0 }, side: .None }))
+    let out = drag_to(mut m, 200.0, 100.0, false)
+    assert out.len() == 2 && applies(out)[0].encode().contains("\"id\":\"b\"") && !applies(out)[0].encode().contains("\"id\":\"a\"")
+    assert out[1] is .Call { method, params, .. } && method == "preview" && isocast.proto.text(params, "scene", "") == "b"
+    // Taking it mid-drag ends the drag in the scene it was in.
+    let _ = answer(mut m, "apply", "{\"revision\":1}")
+    let on = update(mut m, .Take)
+    assert m.program == "b" && m.canvas.grip.is_none() && applies(on).len() == 1 && look_up(applies(on)[0], "patch/scenes@b/items@cam/rect/x").as_i64() == .Some(100)
+}
+
+test "the arrows move the picked source a pixel, ten with Shift, and a run of them is one edit" {
+    let m = staged(true)
+    assert update(mut m, .Canvas(.Nudge { x: 1.0, y: 0.0 })).is_empty()
+    let _ = update(mut m, .PickSource("cam"))
+    let one = applies(update(mut m, .Canvas(.Nudge { x: 1.0, y: 0.0 })))
+    assert one.len() == 1 && sent_x(one[0]) == 401 && isocast.proto.flag(one[0], "live", false)
+    for _i in 0u64..5 { assert applies(update(mut m, .Canvas(.Nudge { x: 10.0, y: 0.0 }))).is_empty() }
+    assert m.edits.len() == 1 && box_of(m, "cam").x == 451.0
+    assert sent_x(applies(answer(mut m, "apply", "{\"revision\":1}"))[0]) == 451 && m.edits.is_empty()
+    let d = staged(false)
+    d.now_ms = 1000
+    let _ = update(mut d, .PickSource("cam"))
+    for _i in 0u64..4 { d.now_ms += 100; let _ = update(mut d, .Canvas(.Nudge { x: 0.0, y: -1.0 })) }
+    assert box_of(d, "cam").y == 296.0 && d.undo.len() == 1
+    d.now_ms += 900
+    let _ = update(mut d, .Canvas(.Nudge { x: 0.0, y: 10.0 }))
+    assert d.undo.len() == 2
+    let _ = update(mut d, .Undo)
+    let _ = update(mut d, .Undo)
+    assert box_of(d, "cam").y == 300.0
+}
+
+test "the pointer drags sources in the window, over a picture nothing covers, and rests without redrawing" {
+    provide { std.sys.Host } {
+        for (native, wide) in [(false, 1440.0f32), (true, 1280.0f32)] {
+            let m = staged(false)
+            m.native = native
+            m.prefs.snapping = false
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, wide, 900.0)
+            settle(mut w, m, mut sh)
+            let .Some(r) = w.rect_of(layer_id(m, .Program)) else { assert false; return }
+            let s = sight(m, r.w, r.h)
+            assert w.rect_of(layer_id(m, .Program).child("marks")).is_none()
+            press(mut w, mut m, mut sh, [ui.Input.Down { x: across(r, s, 500.0), y: down(r, s, 400.0) }, ui.Input.Up { x: across(r, s, 500.0), y: down(r, s, 400.0) }])
+            assert m.source_sel == "cam" && w.rect_of(layer_id(m, .Program).child("marks")).is_some() && findings(w) == 0
+            // The arrow turns over an edge, once, and a pointer going nowhere new draws nothing.
+            press(mut w, mut m, mut sh, [ui.Input.Move { x: across(r, s, 1040.0), y: down(r, s, 480.0) }])
+            assert m.pointer() is .ResizeEW
+            let shown = sh.presented
+            press(mut w, mut m, mut sh, [ui.Input.Move { x: across(r, s, 1040.0) + 1.0, y: down(r, s, 480.0) }])
+            for _i in 0u64..5 { assert w.step_with(m, mut sh, ui.OutlineText {}, view) is .Idle }
+            assert sh.presented == shown
+            press(mut w, mut m, mut sh, [ui.Input.Down { x: across(r, s, 1040.0), y: down(r, s, 480.0) }, ui.Input.Move { x: across(r, s, 1140.0), y: down(r, s, 480.0) }])
+            assert m.canvas.grip.is_some() && (box_of(m, "cam").w - 740.0).abs() <= 1.0 && findings(w) == 0
+            // Past the window's edge it still has hold of it.
+            press(mut w, mut m, mut sh, [ui.Input.Move { x: 2.0, y: down(r, s, 480.0) }])
+            assert box_of(m, "cam").w == 16.0
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .Escape }])
+            assert m.canvas.grip.is_none() && box_of(m, "cam").w == 640.0
+            press(mut w, mut m, mut sh, [ui.Input.Move { x: across(r, s, 1200.0), y: down(r, s, 480.0) }, ui.Input.Up { x: across(r, s, 1200.0), y: down(r, s, 480.0) }])
+            assert box_of(m, "cam").w == 640.0 && m.undo.is_empty()
+            press(mut w, mut m, mut sh, [ui.Input.Down { x: across(r, s, 600.0), y: down(r, s, 500.0) }, ui.Input.Move { x: across(r, s, 700.0), y: down(r, s, 500.0) }, ui.Input.Up { x: across(r, s, 700.0), y: down(r, s, 550.0) }])
+            assert (box_of(m, "cam").x - 500.0).abs() <= 1.0 && (box_of(m, "cam").y - 350.0).abs() <= 1.0 && m.undo.len() == 1
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .Right }, ui.Input.Key { key: .Down, mods: ui.Mods { shift: true } }])
+            assert (box_of(m, "cam").x - 501.0).abs() <= 1.0 && (box_of(m, "cam").y - 360.0).abs() <= 1.0
+            // Beside the picture there's nothing to pick.
+            if s.y > 4.0 || s.x > 4.0 {
+                let at = if s.y > 4.0 { (r.x + r.w / 2.0, r.y + 2.0) } else { (r.x + 2.0, r.y + r.h / 2.0) }
+                press(mut w, mut m, mut sh, [ui.Input.Down { x: at.0, y: at.1 }, ui.Input.Up { x: at.0, y: at.1 }])
+                assert m.source_sel.is_empty()
+            }
+        }
+    }
+}
+
+test "in Studio Mode only the preview takes the pointer, and a field that's being typed in keeps the arrows" {
+    provide { std.sys.Host } {
+        let m = opened(2)
+        apply_show(mut m, isocast.proto.parse_json(STAGE)?)
+        m.program = "a"
+        m.preview = "b"
+        list_sources(mut m)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        settle(mut w, m, mut sh)
+        assert m.studio && w.rect_of(layer_id(m, .Program)).is_none()
+        let .Some(live) = w.rect_of(dock_id(m, .Program)) else { assert false; return }
+        press(mut w, mut m, mut sh, [ui.Input.Down { x: live.x + live.w / 2.0, y: live.y + live.h / 2.0 }, ui.Input.Move { x: live.x + 40.0, y: live.y + 40.0 }, ui.Input.Up { x: live.x + 40.0, y: live.y + 40.0 }])
+        assert m.source_sel.is_empty() && m.undo.is_empty()
+        let .Some(r) = w.rect_of(layer_id(m, .Preview)) else { assert false; return }
+        let s = sight(m, r.w, r.h)
+        let (x, y) = (r.x + (s.x + 300.0 * s.zoom).to_f32(), r.y + (s.y + 300.0 * s.zoom).to_f32())
+        press(mut w, mut m, mut sh, [ui.Input.Down { x, y }, ui.Input.Up { x, y }])
+        assert m.source_sel == "cam" && findings(w) == 0
+        let _ = update(mut m, .Ed(.Open("cam")))
+        redraw(mut w, m, mut sh)
+        let name = at(["app", "side", "box", "in", "col", "rows", "name", "field"])
+        assert click(mut w, mut m, mut sh, name)
+        for key in [ui.KeyIn.Left, .Right, .Up, .Down] { press(mut w, mut m, mut sh, [ui.Input.Key { key }]) }
+        assert box_of(m, "cam").x == 0.0 && box_of(m, "cam").y == 0.0
+        press(mut w, mut m, mut sh, [ui.Input.Down { x, y }, ui.Input.Up { x, y }, ui.Input.Key { key: .Right }])
+        assert box_of(m, "cam").x == 1.0
+    }
+}
