@@ -140,12 +140,14 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
     if !resume.is_empty() { timeout = 0 }
     pump_snapshots(mut s, snaps)
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
+    timeout = protocol_timeout(s, timeout)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
     let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
         reactor.Error.Reset | reactor.Error.Denied | reactor.Error.Capacity => return,
         e => fail fault("${Host.label(.Reactor)} wait: $e"),
     }
+    sample_load(mut s.net)
     if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Host.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
     for i in 0..count {
@@ -154,6 +156,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
             .Connected { conn } | .Readable { conn } | .Writable { conn } | .Closed { conn, .. } => conn,
             _ => 0u64,
         }
+        if route_event(mut s, mut io, event, fd) { continue }
         if fd != 0 && s.portrait is .Some(link) && link.fd == fd {
             if s.portrait.take() is .Some(u) {
                 if event is .Connected { .. } { u.connected = true }
@@ -223,6 +226,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, s
     pump_snapshots(mut s, snaps)
     pump_remote(mut s, mut io, mut remote)
     pump_chat(mut s)
+    show_pump(mut s, mut io)
     fire_cues(mut s)?
     process_shots(mut s)?
     ws_flush(mut s, mut io)?
@@ -237,6 +241,7 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
     needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         mediaio.Storage }
     fails { Fault } {
+    if !s.net.routes.is_empty() { return multistream(mut s, mut io, mut tls)? }
     portrait_network(mut s, mut io)?
     if s.demand.broadcast && s.link.is_none() && !s.header.is_empty() && Host.wall() >= s.retry_at {
         let result = try dial(mut io, mut tls, s.ctl.setup, s.header, s.key, s.demand.vod)
@@ -333,6 +338,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         let bytes = copy_packet(item)
         if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
         if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); continue }
+        fanout(mut s, item, bytes)
         if item.portrait && item.config { s.portrait_header = move bytes; continue }
         if (item.portrait || (item.audio && !item.archive)) && item.epoch >= s.demand.epoch {
             if s.portrait.take() is .Some(u) {
@@ -407,6 +413,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     cfg.enabled_plugins = [ext.manifest.id.clone() for ext in s.extensions if ext.enabled]
+    stream_graph(mut setup)
     let video = program_codec(setup.recording.codec)
     b.desired.with { mut v => v = s.demand.clone() }
     let error: Option<Fault> = .None
@@ -439,6 +446,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     flush_showing(mut s)
     if error is .Some(e) { fail e.clone() }
     if s.demand.watching == 0 { s.demand.monitors = [Monitor {}; 6] }
+    s.net.headers.clear()
     s.portrait_header.clear()
     s.rates = Rates {}
     s.header.clear()
@@ -487,6 +495,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer Host.ring_close()
     defer { let _ = Host.os_rpc("os_close", "{}") }
     defer { s.key.wipe() }
+    defer { clear_network(mut s.net) }
     open_book(mut s)?
     let remote = Vec.new_linear<RemoteSlot>()
     for _ in 0..16 { let slot = RemoteSlot {}; remote.push_linear(move slot) }
@@ -519,6 +528,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     sync_key(mut s)
     if env_key { s.ctl.keys.push("main") }
     let dest = s.ctl.setup.recording.folder.clone()
+    cache_volume(mut s.net, if dest.is_empty() { s.book.dir.clone() } else { dest.clone() })
     if !dest.is_empty() { recover_folder(mut s.ctl, dest, true) }
     let snap_wake = io.waker()
     let loop_err: Option<Fault> = .None

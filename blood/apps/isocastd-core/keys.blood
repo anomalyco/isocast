@@ -15,15 +15,23 @@ priv fn file_for(s: Server, account: str) -> str {
     "${s.book.dir}/keys/$suffix"
 }
 
-priv fn saved_secret(s: Server, account: str) -> Option<secrets.Secret> needs { std.sys.Fs, secrets.Secrets } {
+priv fn stored(s: Server, account: str) -> Option<secrets.Secret>
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
     if account.is_empty() { return .None }
     if s.cfg.file_keys {
-        let data = std.sys.Fs.read(file_for(s, account)) ?? return .None
+        let path = file_for(s, account)
+        if !(std.sys.Fs.exists(path) ?? fail fault("cannot check credentials")) { return .None }
+        let data = std.sys.Fs.read(path) ?? fail fault("cannot read credentials")
         defer data.zeroize()
+        if data.is_empty() || data.len() > 4096 { fail fault("invalid credential") }
         return .Some(secrets.Secret.new(data))
     }
-    let key = secrets.Key.new(s.cfg.service, account) ?? return .None
-    secrets.Secrets.get(key) ?? .None
+    let key = secrets.Key.new(s.cfg.service, account) ?? fail fault("invalid account")
+    secrets.Secrets.get(key) ?? fail fault("cannot read credentials")
+}
+
+priv fn saved_secret(s: Server, account: str) -> Option<secrets.Secret> needs { std.sys.Fs, secrets.Secrets } {
+    stored(s, account) ?? .None
 }
 
 priv fn persist_secret(s: Server, account: str, value: secrets.Secret, clear: bool) -> bool
@@ -52,4 +60,39 @@ priv fn sync_key(mut s: Server) needs { std.sys.Fs, secrets.Secrets } {
     s.key = saved_secret(s, s.account) ?? secrets.Secret.new([])
     s.ctl.keys = [k.clone() for k in s.ctl.keys if k != "main"]
     if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
+}
+
+// The process override is explicit and applies to every destination, as in
+// the CLI test harness. Saved keys are scoped to one canvas and destination.
+priv fn publishing_key(s: Server, canvas: str, id: str, st: isocast.proto.Stream) -> secrets.Secret
+    needs { secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
+    if s.env_key { return secrets.Secret.new(s.key.expose()) }
+    let account = isocast.control.canvas_account(canvas, id, isocast.control.key_account(st.service, st.server))
+    let saved = stored(s, account) ?? fail wrong_state("${isocast.control.key_hint(canvas, id, st.service)}; ${store_hint(s)}")
+    saved ?? secrets.Secret.new([])
+}
+
+priv fn key_save_error(s: Server, p: std.json.Value) -> str {
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    let id = isocast.proto.text(p, "destination", "main")
+    let st = if canvas == "main" { isocast.proto.get(s.ctl.setup.raw, "stream") }
+        else { isocast.proto.get(extra_canvas(s.ctl.setup.raw, canvas), "stream") }
+    let service = isocast.proto.text(st, "service", "custom")
+    for row in isocast.proto.items(isocast.proto.get(st, "destinations")) {
+        if isocast.proto.text(row, "id", "") == id { service = isocast.proto.text(row, "service", service) }
+    }
+    "${isocast.control.key_hint(canvas, id, isocast.proto.text(p, "service", service))}; ${store_hint(s)}"
+}
+
+priv fn websocket_hint(s: Server) -> str {
+    "OBS WebSocket: cannot read the saved password; ${store_hint(s)}, then retry websocket_enable or supply a new password"
+}
+
+priv fn store_hint(s: Server) -> str {
+    if s.cfg.file_keys { return "check permissions on the setup's keys directory" }
+    match s.cfg.os {
+        "macos" => "unlock the login keychain and allow Isocast access",
+        "windows" => "check Windows Credential Manager access for this user",
+        _ => "unlock the Secret Service collection for this user",
+    }
 }

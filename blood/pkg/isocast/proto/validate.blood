@@ -101,6 +101,15 @@ pub fn validate(s: Setup) -> Vec<Problem> {
     for extra in s.canvases {
         check_rates(mut out, "canvases.${extra.id}.recording.encoder", get(extra.recording, "encoder"))
         unique(mut out, mut canvas_ids, "canvases", extra.id)
+        let path = "canvases.${extra.id}.stream"
+        validate_stream(mut out, extra.stream, path)
+        let destinations = items(get(extra.stream, "destinations"))
+        if destinations.len() > 7 { issue(mut out, "$path.destinations", "at most eight destinations including main") }
+        let targets: Vec<str> = ["main"]
+        for dest in destinations {
+            unique(mut out, mut targets, "$path.destinations", text(dest, "id", ""))
+            validate_stream(mut out, dest, "$path.destinations")
+        }
         size(mut out, "canvases.${extra.id}", extra.width, extra.height, extra.fps, true)
     }
     let ids: Vec<str> = []
@@ -205,16 +214,32 @@ priv fn validate_stream(mut out: Vec<Problem>, s: std.json.Value, path: str) {
         }
     }
     let server = text(s, "server", "")
-    if !get(s, "server").is_null() && !valid_server(server) && !(path == "stream.destinations" && destination_url(server)) {
-        issue(mut out, "$path.server", "expected an RTMP or RTMPS server URL without credentials")
+    let service = text(s, "service", "custom")
+    if !(service == "custom" || service == "twitch" || service == "youtube" || service == "facebook" || service == "kick") {
+        issue(mut out, "$path.service", "expected twitch, youtube, facebook, kick or custom")
     }
+    let codec = text(s, "codec", "h264")
+    if codec != "h264" && !(codec == "hevc" && path == "stream" && server.starts_with("srt://")) {
+        issue(mut out, "$path.codec", "expected h264, or hevc for a main SRT stream")
+    }
+    for field in ["passphrase", "pbkeylen", "encryption", "crypto"] {
+        if !get(s, field).is_null() { issue(mut out, "$path.$field", "encrypted SRT unavailable; never put credentials in the setup") }
+    }
+    if !get(s, "server").is_null() && !valid_server(server) && !(path.ends_with(".destinations") && destination_url(server)) {
+        issue(mut out, "$path.server", "expected an RTMP, RTMPS or plaintext SRT server URL without credentials")
+    }
+    let reconnect = get(s, "reconnect")
+    let delay = number(reconnect, "delay_seconds", 1)
+    if delay == 0 || delay > 300 { issue(mut out, "$path.reconnect.delay_seconds", "expected 1..300 seconds") }
+    if number(reconnect, "max_retries", 0) > 1000 { issue(mut out, "$path.reconnect.max_retries", "expected 0..1000 attempts") }
     let rate = number(s, "video_bitrate_kbps", 6000)
     if rate < 200 || rate > 50000 { issue(mut out, "$path.video_bitrate_kbps", "expected 200..50000 kbps") }
 }
 
 // A secondary endpoint can carry non-secret routing metadata. Never
 // accept publish credentials, encoded argument names or fragments here.
-priv fn destination_url(server: str) -> bool {
+pub fn destination_url(server: str) -> bool {
+    if server.starts_with("srt://") { return false }
     let parts = server.split_once("?") ?? return false
     if server.len() > 4096 || !valid_server(parts.before) || parts.after.is_empty() { return false }
     for field in parts.after.split("&") {
@@ -232,7 +257,12 @@ priv fn destination_url(server: str) -> bool {
 }
 
 pub fn valid_server(server: str) -> bool {
-    if server.len() > 4096 || server.contains("@") || server.contains("#") ||
+    if server.starts_with("srt://") {
+        let url = srt.parse_url(server) ?? return false
+        defer url.wipe()
+        return url.passphrase().is_empty() && url.pbkeylen == 0 && url.mode != .Rendezvous && url.host == "127.0.0.1" && url.latency <= 4000
+    }
+    if server.len() > 4096 || server.contains("passphrase=") || server.contains("@") || server.contains("#") ||
         (server.contains("?") && !server.ends_with("/live2?backup=1")) { return false }
     let bytes: [u8] = server
     for b in bytes { if b <= 32 || b == 127 { return false } }
@@ -266,6 +296,7 @@ priv fn shape(mut out: Vec<Problem>, v: std.json.Value) {
     }
     let stream = get(v, "stream")
     validate_stream(mut out, stream, "stream")
+    if items(get(stream, "destinations")).len() > 7 { issue(mut out, "stream.destinations", "at most eight destinations including main") }
     let ids: Vec<str> = ["main"]
     for dest in items(get(stream, "destinations")) {
         unique(mut out, mut ids, "stream.destinations", text(dest, "id", ""))

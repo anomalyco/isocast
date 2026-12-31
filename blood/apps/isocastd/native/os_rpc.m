@@ -1109,7 +1109,13 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             return 0;
         }
         NSDictionary *result;
-        if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
+        if ([method isEqual:@"process_usage"]) {
+            struct timespec cpu;
+            if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu)) return 0;
+            result = @{@"cpu_us": @((uint64_t)cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000),
+                       @"cores": @(NSProcessInfo.processInfo.activeProcessorCount)};
+        }
+        else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);
         else result = permissionCall(method, args);
         NSData *body = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingWithoutEscapingSlashes error:NULL];

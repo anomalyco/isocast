@@ -9,7 +9,7 @@ priv struct Sender {
 }
 
 priv struct Viewer {
-    fd: u64, owner: u64, key: u64, pwd: str, ice: webrtc.IceLite, born: u64,
+    ingress: Option<Ingress> = .None, fd: u64, owner: u64, key: u64, pwd: str, ice: webrtc.IceLite, born: u64,
     video: Sender, audio: Sender, ready: bool = false, synced: bool = false,
     wall_origin: u64, next_report: u64 = 0, last_key: u64 = 0, peer: Option<std.sys.SocketAddr> = .None,
 }
@@ -29,8 +29,8 @@ priv fn disconnect(mut s: Server, mut io: reactor.Loop, mut t: Transport)
     if t.viewer.take() is .Some(v) {
         reactor.Reactor.close_handle(mut io, v.fd) ?? ()
         std.text.zeroize(mut v.pwd)
-        s.demand.remote -= 1
-        leave_monitor(mut s, v.key)
+        if v.ingress.is_some() { s.net.whips -= 1 }
+        else { s.demand.remote -= 1; leave_monitor(mut s, v.key) }
     }
     if t.tls.take() is .Some(c) { tlsx.Tls.close(move c) }
     if t.crypto.take() is .Some(c) { close_association(move c) }
@@ -39,16 +39,17 @@ priv fn disconnect(mut s: Server, mut io: reactor.Loop, mut t: Transport)
 priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: isocast.proto.Request)
     -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc }
     fails { isocast.proto.RpcError } {
+    let ingest = req.method == "whip_offer"
     let offer = isocast.proto.text(req.params, "sdp", "")
     if offer.is_empty() || offer.len() > 65536 { fail isocast.proto.invalid("sdp: expected 1..65536 bytes") }
     let desc = webrtc.parse_sdp(offer) catch { e => fail isocast.proto.invalid("sdp: invalid offer ($e)") }
-    let identity = Rtc.identity() ?? fail isocast.proto.invalid("whep: DTLS certificate failed")
+    let identity = Rtc.identity() ?? fail isocast.proto.invalid("rtc: DTLS certificate failed")
     let config = tlsx.DtlsConfig { role: .Server, identity: move identity }
     defer config.wipe()
-    let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 0) ?? fail isocast.proto.invalid("whep: loopback UDP unavailable")
+    let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 0) ?? fail isocast.proto.invalid("rtc: loopback UDP unavailable")
     errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
-    let .Ip(address) = (reactor.Reactor.local_addr(io, fd) ?? fail isocast.proto.invalid("whep: missing endpoint"))
-        else { fail isocast.proto.invalid("whep: expected UDP") }
+    let .Ip(address) = (reactor.Reactor.local_addr(io, fd) ?? fail isocast.proto.invalid("rtc: missing endpoint"))
+        else { fail isocast.proto.invalid("rtc: expected UDP") }
     let random = [0u8; 32]
     Host.random(mut random)
     let ufrag = std.enc.hex_str(random[0..6])
@@ -61,7 +62,8 @@ priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: is
     let chosen: Option<webrtc.Answer> = .None
     for profile in ["64001f", "42e01f", "42001f"] {
         local.h264_profile_level_id = profile.clone()
-        if (try webrtc.answer_whep_offer(offer, local)) is .Ok(ans) { chosen = .Some(ans); break }
+        let choice = if ingest { try webrtc.answer_whip_offer(offer, local) } else { try webrtc.answer_whep_offer(offer, local) }
+        if choice is .Ok(ans) { chosen = .Some(ans); break }
     }
     let .Some(answer) = chosen else { fail isocast.proto.invalid("sdp: expected bundled H.264 mode 1 and Opus") }
     if answer.setup != .Passive { fail isocast.proto.invalid("sdp: peer must initiate DTLS") }
@@ -81,20 +83,22 @@ priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: is
     }
     let ice = webrtc.IceLite.new(ufrag, answer.peer_ufrag) ?? fail isocast.proto.invalid("sdp: invalid ICE credentials")
     config.expected_peer_fingerprint_sha256 = .Some(answer.peer_fingerprint)
-    let dtls = tlsx.Tls.open_dtls(config) ?? fail isocast.proto.invalid("whep: DTLS unavailable")
+    let dtls = tlsx.Tls.open_dtls(config) ?? fail isocast.proto.invalid("rtc: DTLS unavailable")
     errdefer tlsx.Tls.close(move dtls)
-    let key = join_monitor(mut s, 960, 30, local.h264_profile_level_id != "64001f", "program")?
+    let key = if ingest { 0u64 } else { join_monitor(mut s, 960, 30, local.h264_profile_level_id != "64001f", "program")? }
     if std.mem.replace(mut t.tls, .Some(move dtls)) is .Some(old) { tlsx.Tls.close(move old) }
-    t.viewer = .Some(Viewer { fd, owner: req.client_id, key, pwd, ice, video, audio, wall_origin: Host.wall(), born: micros()/1000 })
-    s.demand.remote += 1
+    let ingress: Option<Ingress> = if ingest { .Some(Ingress { session: id.clone() }) } else { .None }
+    t.viewer = .Some(Viewer { fd, owner: req.client_id, key, pwd, ice, video, audio, ingress, wall_origin: Host.wall(), born: micros()/1000 })
+    if ingest { s.net.whips += 1 } else { s.demand.remote += 1 }
     isocast.proto.object([("session", isocast.proto.string(id)), ("sdp", isocast.proto.string(response))])
 }
 
 priv fn rtc_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, req: isocast.proto.Request)
     -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc }
     fails { isocast.proto.RpcError } {
+    if req.method.starts_with("whip_") { return whip_rpc(mut s, mut io, mut slots, req)? }
     for t in mut slots {
-        if t.viewer is .Some(v) && v.owner == req.client_id {
+        if t.viewer is .Some(v) && v.ingress is .None && v.owner == req.client_id {
             if req.method != "whep_close" { fail isocast.proto.invalid("whep: viewer already open") }
             disconnect(mut s, mut io, mut t)
             return isocast.proto.object([("closed", isocast.proto.value(true))])
@@ -189,11 +193,13 @@ priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v
             if kind == .Dtls {
                 let before = v.ready
                 handshake(mut io, mut t, mut v, from, data)?
-                if v.ready && !before { s.demand.monitors[v.key].revision += 1 }
+                if v.ready && !before && v.ingress.is_none() { s.demand.monitors[v.key].revision += 1 }
+            } else if kind == .Rtp && v.ingress.is_some() && t.crypto is .Some(session) {
+                whip_receive(mut v, session.slot, data, now)
             } else if kind == .Rtcp && t.crypto is .Some(session) {
                 let raw = Rtc.unprotect_rtcp(session.slot, data) ?? continue
                 for item in rtp.parse_rtcp(raw) ?? [] {
-                    if item is .Pli { .. } | .Fir { .. } && now >= v.last_key+250 {
+                    if v.ingress.is_none() && item is .Pli { .. } | .Fir { .. } && now >= v.last_key+250 {
                         v.last_key = now
                         s.demand.monitors[v.key].revision += 1
                     }
@@ -204,11 +210,12 @@ priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v
     v.peer = v.ice.peer(now)
     if v.peer is .Some(peer) {
         if !v.ready { handshake(mut io, mut t, mut v, peer, [])? }
-        if v.ready && now >= v.next_report && t.crypto is .Some(session) {
+        if v.ingress.is_none() && v.ready && now >= v.next_report && t.crypto is .Some(session) {
             rtc_report(session, mut io, v, peer, now)
             v.next_report = now + 500
         }
     }
+    if v.ingress is .Some(rx) && now.saturating_sub(std.num.max(v.born, rx.last_media)) > 30000 { fail fault("whip: media timeout") }
     if (!v.ready && now > v.born+12000) || (v.ready && v.peer.is_none()) { fail fault("viewer timed out") }
 }
 
@@ -250,6 +257,7 @@ priv fn send_payload(session: Association, mut io: reactor.Loop, fd: u64, peer: 
 
 priv fn send_voice(mut io: reactor.Loop, mut slots: Vec<Transport>, p: VoicePacket) needs { reactor.Reactor, Rtc } {
     for t in mut slots {
+        if t.viewer is .Some(owner) && owner.ingress is .Some(_) { continue }
         let .Some(session) = t.crypto else { continue }
         let .Some(v) = t.viewer.take() else { continue }
         if v.peer is .Some(peer) {
@@ -279,6 +287,7 @@ priv fn send_video(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport
     let fragments = rtp.packetize_video(.H264, nals, 1130) ?? return
     let timestamp = clock_rtp(p.pts, 90000)
     for t in mut slots {
+        if t.viewer is .Some(owner) && owner.ingress is .Some(_) { continue }
         let .Some(session) = t.crypto else { continue }
         let .Some(v) = t.viewer.take() else { continue }
         if v.key == p.output && (v.synced || p.key) && v.peer is .Some(peer) {

@@ -1,4 +1,4 @@
-// The FFI boundary carries complete UTF-8 WebSocket frames. Parse providers,
+// The FFI boundary carries complete UTF-8 WebSocket frames and bounded JSON pages. Parse providers,
 // apply moderation and own cursors on the control thread.
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
@@ -8,13 +8,14 @@
 extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 extern int32_t blood_iosurf_unbind(uint64_t);
 
-@interface IsoChat : NSObject <NSURLSessionTaskDelegate> {
+@interface IsoChat : NSObject <NSURLSessionDataDelegate> {
 @public
     NSURLSession *session;
     NSURLSessionWebSocketTask *socket;
     NSMutableArray<NSData *> *messages;
     BOOL failed;
     NSUInteger total;
+    NSMutableData *page;
 }
 - (void)receive;
 @end
@@ -25,6 +26,28 @@ extern int32_t blood_iosurf_unbind(uint64_t);
     completionHandler:(void (^)(NSURLRequest *))complete {
     (void)s; (void)task; (void)response; (void)request;
     complete(nil);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)task
+    didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))complete {
+    (void)s; (void)task;
+    BOOL ok = [r isKindOfClass:NSHTTPURLResponse.class] &&
+        [(NSHTTPURLResponse *)r statusCode] == 200 && r.expectedContentLength <= 1048576;
+    if (ok) page = [NSMutableData data];
+    complete(ok ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    (void)s;
+    if (data.length > 1048576 - page.length) { [task cancel]; page = nil; return; }
+    [page appendData:data];
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    (void)s;
+    if (task == socket) return;
+    @synchronized(self) {
+        if (error || !page.length) failed = YES;
+        else { [messages addObject:page]; total = page.length; }
+        page = nil;
+    }
 }
 - (void)receive {
     [socket receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
@@ -54,15 +77,28 @@ bool iso_chat_begin(const char *data, size_t len) {
     @autoreleasepool {
         NSString *address = [[NSString alloc] initWithBytes:data length:len encoding:NSUTF8StringEncoding];
         NSURL *url = [NSURL URLWithString:address];
-        if (![url.scheme isEqual:@"ws"] || ![url.host isEqual:@"127.0.0.1"] ||
-            !url.port || url.user || url.password || url.port.integerValue <= 0 || url.port.integerValue > 65535) return false;
+        BOOL local = [url.host isEqual:@"127.0.0.1"] && url.port &&
+            url.port.integerValue > 0 && url.port.integerValue <= 65535;
+        BOOL rest = [url.scheme isEqual:@"https"] || [url.scheme isEqual:@"http"];
+        BOOL publicWS = [address isEqual:@"wss://irc-ws.chat.twitch.tv/"] ||
+            [address isEqual:@"wss://eventsub.wss.twitch.tv/ws"] ||
+            [address isEqual:@"wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false"];
+        BOOL publicAPI = [address hasPrefix:@"https://www.googleapis.com/youtube/v3/liveChat/messages?"];
+        if (!url || url.user || url.password || url.fragment ||
+            !(publicWS || publicAPI || (local && ([url.scheme isEqual:@"ws"] || [url.scheme isEqual:@"http"])))) return false;
         iso_chat_stop();
         feed = [IsoChat new];
         feed->messages = [NSMutableArray array];
         NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         cfg.connectionProxyDictionary = @{};
         cfg.HTTPShouldSetCookies = NO;
+        cfg.timeoutIntervalForRequest = 10;
+        cfg.URLCredentialStorage = nil;
         feed->session = [NSURLSession sessionWithConfiguration:cfg delegate:feed delegateQueue:nil];
+        if (rest) {
+            [[feed->session dataTaskWithURL:url] resume];
+            return true;
+        }
         feed->socket = [feed->session webSocketTaskWithURL:url];
         feed->socket.maximumMessageSize = 65536;
         [feed->socket resume];
