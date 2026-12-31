@@ -1,0 +1,102 @@
+/// Setup::quick records each video independently, with the same audio tracks.
+/// A pattern determines the canvas only when it is the first video source.
+namespace isocast_ctl
+
+priv fn quick_setup(specs: [std.json.Value], cwd: str) -> std.json.Value fails { CommandError } {
+    let sources: Vec<std.json.Value> = []
+    let video: Vec<std.json.Value> = []
+    let audio: Vec<std.json.Value> = []
+    let width = 1920u64
+    let height = 1080u64
+    let fps = 60u64
+    for spec in specs {
+        let raw = spec.as_str() ?? ""
+        let (name, arg, has_arg) = if (try std.text.split_once(raw, ":")) is .Ok(pair) {
+            (pair.before.clone(), pair.after.clone(), true)
+        } else { (raw.clone(), "", false) }
+        let count = 0u64
+        for source in sources { if text(source, "id").starts_with(name) { count += 1 } }
+        let id = if count == 0 { name.clone() } else { "$name-${count + 1}" }
+        let row = Params {}
+        arg_put(mut row, "id", js(id))
+        let sound = false
+        let kind = match name {
+            "screen" | "display" => {
+                if name == "screen" && has_arg { fail invalid_arg("use display:NAME_OR_ID") }
+                arg_put(mut row, "display", js(if has_arg { arg } else { "main" }))
+                arg_put(mut row, "cursor", jb(true))
+                "display"
+            },
+            "window" | "app-audio" => {
+                if arg.is_empty() { fail invalid_arg("expected $name:APP") }
+                arg_put(mut row, "app", js(arg))
+                sound = name == "app-audio"
+                if !sound { arg_put(mut row, "cursor", jb(true)) }
+                if sound { "application_audio" } else { "window" }
+            },
+            "camera" | "mic" => {
+                if name == "camera" && arg.is_empty() { fail invalid_arg("expected camera:NAME_OR_ID") }
+                arg_put(mut row, "device", js(if has_arg { arg } else { "default" }))
+                sound = name == "mic"
+                if sound { "microphone" } else { "camera" }
+            },
+            "system-audio" => {
+                if has_arg {
+                    let apps = arg.strip_prefix("except=") ?? fail invalid_arg("expected system-audio:except=APP[,APP]")
+                    if apps.trim().is_empty() { fail invalid_arg("expected at least one excluded app") }
+                    let excluded: Vec<std.json.Value> = []
+                    for app in apps.split(",") { excluded.push(js(app.trim())) }
+                    arg_put(mut row, "exclude", array(excluded.view_of()))
+                }
+                sound = true
+                "system_audio"
+            },
+            "tone" => {
+                let hz = if has_arg { unsigned_arg("tone", arg, "u32")? } else { 1000u64 }
+                if hz < 20 || hz > 20000 { fail invalid_arg("tone: expected 20 to 20000 Hz") }
+                arg_put(mut row, "frequency", ju(hz))
+                sound = true
+                "tone"
+            },
+            "test-pattern" => {
+                arg_put(mut row, "size", js(if has_arg { arg } else { "1920x1080" }))
+                dimensions(mut row, "size", true)?
+                let w = arg_get(row, "width").as_u64() ?? 0
+                let h = arg_get(row, "height").as_u64() ?? 0
+                let rate = arg_get(row, "fps").as_u64() ?? 60
+                if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 || w > 8192 || h > 8192 || rate < 1 || rate > 240 {
+                    fail invalid_arg("test-pattern: even dimensions from 2 to 8192 and 1 to 240 fps required")
+                }
+                arg_put(mut row, "fps", ju(rate))
+                if video.is_empty() {
+                    width = std.num.max(w, 16)
+                    height = std.num.max(h, 16)
+                    fps = rate
+                }
+                "test_pattern"
+            },
+            _ => fail invalid_arg("--source: choose screen, display, window, camera, mic, system-audio, app-audio, test-pattern or tone"),
+        }
+        arg_put(mut row, "kind", js(kind))
+        sources.push(object(row.fields.view_of()))
+        if sound { audio.push(js(id)) } else { video.push(js(id)) }
+    }
+    let canvas = object([("width", ju(width)), ("height", ju(height)), ("fps", ju(fps))])
+    let encoder = object([("codec", js(if std.os.linux() { "h264" } else { "hevc" }))])
+    let program = object([("enabled", jb(false)), ("encoder", encoder)])
+    let iso = object([("enabled", jb(true)), ("sources", array(video.view_of())), ("audio", array(audio.view_of()))])
+    let recording = object([("folder", js(cwd)), ("program", program), ("iso", iso)])
+    object([("version", ju(1)), ("name", js("Quick recording")), ("canvas", canvas),
+        ("sources", array(sources.view_of())), ("scenes", array([])), ("recording", recording)])
+}
+
+test "quick sources split tracks and validate the pattern canvas" {
+    let setup = quick_setup([js("test-pattern:640x480@24"), js("screen"), js("mic"), js("mic:USB"), js("tone:440")], "/out")?
+    let iso = field(field(setup, "recording"), "iso")
+    assert std.json.encode(field(iso, "sources")) == r#"["test-pattern","screen"]"#
+    assert std.json.encode(field(iso, "audio")) == r#"["mic","mic-2","tone"]"#
+    assert field(field(setup, "canvas"), "fps") == ju(24)
+    assert offline_issue(setup)?.is_empty()
+    assert (try quick_setup([js("test-pattern:15x100")], ".")) is .Err(_)
+    assert (try quick_setup([js("tone:0")], ".")) is .Err(_)
+}

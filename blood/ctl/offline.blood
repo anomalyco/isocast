@@ -1,0 +1,245 @@
+/// Local diagnostics are read-only. Never put historical free text into
+/// a disconnected report: only the live engine knows all previous secrets.
+namespace isocast_ctl
+
+priv fn log_directory(ctx: Ctx) -> str needs { std.sys.Env, std.sys.Fs } {
+    let socket = if !ctx.g.socket.is_empty() { ctx.g.socket.clone() } else { std.sys.Env.var_non_empty("ISOCAST_SOCKET") ?? "" }
+    if !socket.is_empty() {
+        let dir = sibling_lock(disk_endpoint(socket), "logs")
+        if is_dir(dir) || std.sys.Env.var_non_empty("ISOCAST_LOG_DIR").is_none() { return dir }
+    }
+    if std.sys.Env.var_non_empty("ISOCAST_LOG_DIR") is .Some(dir) { return dir }
+    let home = std.sys.home_dir() ?? ""
+    if std.os.macos() { return std.path.join_in(std.path.host_flavor(), home, "Library/Logs/Isocast") }
+    let state = if std.os.windows() { windows_state(home) } else { linux_support(home) }
+    std.path.join_in(std.path.host_flavor(), state, "logs")
+}
+
+priv fn log_files(dir: str, ext: str) -> Vec<str> needs { CtlHost, std.sys.Fs } fails { CommandError } {
+    let files: Vec<str> = []
+    if std.os.target() is .MacOs {
+        let names = std.bytes.Bytes.zeroed(1048576)
+        let count = CtlHost.log_names(dir, mut names.slice_mut(0, 1048576))
+        if count == -2 { fail failed("$dir: log file names exceed 1 MiB") }
+        if count < 0 { fail failed("$dir: cannot list logs") }
+        let size = count.to_u64()
+        let pos = 0u64
+        while pos < size {
+            let end = std.bytes.find_byte(names.view_of(), pos, size, 0)
+            let name = std.bytes.to_str(names.view_range(pos, end)) ?? ""
+            pos = end + 1
+            if name.ends_with(ext) { files.push(std.path.join_in(std.path.host_flavor(), dir, name)) }
+        }
+        files.sort()
+        return files
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => {
+            if e.kind is .NotFound { return files }
+            fail failed("$dir: ${e.kind.message()}")
+        },
+    }
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(ext) {
+            files.push(std.path.join_in(std.path.host_flavor(), dir, entry.name))
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn log_rank(level: str) -> i32 {
+    match level { "debug" => 0, "info" => 1, "warn" => 2, "error" => 3, _ => -1 }
+}
+
+priv fn log_tail(path: str, offset: u64, budget: u64) -> (std.bytes.Bytes, u64)
+    needs { std.sys.Fs } fails { CommandError }
+{
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail failed("cannot open log")
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail failed("cannot stat log")
+    if !(stat.kind is .File) { fail failed("not a regular log file") }
+    let start = if offset > stat.len { 0u64 } else { offset }
+    let gap = stat.len - start > budget
+    if gap { start = stat.len - budget }
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, start, stat.len - start, mut data) ?? fail failed("cannot read log")
+    if gap {
+        let end = std.bytes.find_byte(data.view_of(), 0, n, '\n')
+        let skip = std.num.min(end + 1, n)
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(data.view_range(skip, n))
+        return (move tail, start + skip)
+    }
+    (move data, start)
+}
+
+priv fn offline_logs(mut ctx: Ctx, p: Params) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { CommandError }
+{
+    let dir = log_directory(ctx)
+    let level = log_rank(arg_get(p, "level").as_str() ?? "debug")
+    if level < 0 { fail invalid_arg("--level: choose debug, info, warn or error") }
+    let component = arg_strval(p, "component")
+    let follow = arg_has(p, "follow")
+    let cursor = Params {}
+    scrubber_seed_env(mut ctx.scrub)
+    loop {
+        let files = log_files(dir, ".jsonl")?
+        let next = Params {}
+        let records: Vec<str> = []
+        let remaining = 16777216u64
+        let first = if files.len() > 64 { files.len() - 64 } else { 0u64 }
+        // Scan newest segments first and reverse once when emitting.
+        let index = files.len()
+        while index > first {
+            index -= 1
+            let path = files[index]
+            let old = arg_get(cursor, path).as_u64() ?? 0
+            let .Ok((data, start)) = try log_tail(path, old, std.num.min(remaining, 2097152)) else { continue }
+            remaining -= data.len()
+            let end = data.len()
+            if follow {
+                while end > 0 && data.view_of()[end - 1] != '\n' { end -= 1 }
+            }
+            arg_put(mut next, path, ju(start + end))
+            while end > 0 && records.len() < 200 {
+                if data.view_of()[end - 1] == '\n' { end -= 1 }
+                let pos = end
+                while pos > 0 && data.view_of()[pos - 1] != '\n' { pos -= 1 }
+                let line = data.view_range(pos, end)
+                end = pos
+                if line.len() == 0 || line.len() > 262144 { continue }
+                let .Ok(d) = parse_doc(line) else { continue }
+                let row = d.root()
+                if !row.is_object() || log_rank(j_str(row, "level")) < level { continue }
+                if !component.is_empty() && j_str(row, "component") != component { continue }
+                if check_and_learn_json(mut ctx.scrub, row, false, 0).is_err() { continue }
+                let clean = std.bytes.Bytes.new()
+                write_scrubbed_node(ctx.scrub, row, false, mut clean)
+                records.push(clean.to_str() ?? fail failed("invalid log record"))
+            }
+        }
+        cursor = move next
+        let n = records.len()
+        while n > 0 {
+            n -= 1
+            let d = std.json.Doc.parse(records[n]) ?? fail failed("invalid log record")
+            if !write_log(mut ctx, d.root())? { return EXIT_OK }
+        }
+        if !follow { return EXIT_OK }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+/// A small ZIP32 archive with stored UTF-8 files, no external archiver.
+/// Only fixed, trusted member names and bounded summaries reach this writer.
+priv fn zip_summary(files: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for (name, contents) in files {
+        let offset = out.len().to_u32()
+        let size = contents.len().to_u32()
+        let header = std.bytes.Bytes.new()
+        header.push_u16_le(20)
+        header.push_u16_le(2048)
+        header.push_u16_le(0)
+        header.push_u16_le(0)
+        header.push_u16_le(33)
+        header.push_u32_le(std.hash.crc32(contents))
+        header.push_u32_le(size)
+        header.push_u32_le(size)
+        header.push_u16_le(name.len().to_u16())
+        header.push_u16_le(0)
+        out.push_u32_le(0x04034b50)
+        out.push_bytes(header.view_of())
+        out.push_str(name)
+        out.push_str(contents)
+        directory.push_u32_le(0x02014b50)
+        directory.push_u16_le(0x0314)
+        directory.push_bytes(header.view_of())
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u32_le(0o100600u32 << 16)
+        directory.push_u32_le(offset)
+        directory.push_str(name)
+    }
+    let at = out.len().to_u32()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(at)
+    out.push_u16_le(0)
+    out
+}
+
+priv fn launch_markers(dir: str, limit: u64, mut files: Vec<(str, str)>) needs { CtlHost, std.sys.Fs } fails { CommandError } {
+    let paths = log_files(dir, ".run")?
+    let counts = Params {}
+    let i = paths.len()
+    while i > 0 && paths.len() - i < 256 {
+        i -= 1
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(paths[i], 65536) ?? continue
+        let text = bytes.to_str() ?? continue
+        let lines = text.split("\n")
+        if lines.is_empty() { continue }
+        let .Ok(d) = try std.json.Doc.parse(lines[0]) else { continue }
+        let process = j_str(d.root(), "process")
+        match process {
+            "isocast" | "isocastd" | "isocast-ui" | "isocast-app" | "isocast-rune" | "isocast-vst3" => {},
+            _ => continue,
+        }
+        let count = arg_get(counts, process).as_u64() ?? 0
+        if count >= limit { continue }
+        arg_put(mut counts, process, ju(count + 1))
+        let summary = object([("process", js(process)), ("pid", ju(j_u64(d.root(), "pid", 0))),
+            ("ready_marker", jb(lines.contains("{\"ready\":true}"))), ("clean_exit_marker", jb(lines.contains("{\"clean\":true}")))])
+        files.push(("logs/$process-$count.json", std.json.encode(summary)))
+    }
+}
+
+priv fn offline_report(mut ctx: Ctx, p: Params) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CommandError }
+{
+    let dir = log_directory(ctx)
+    let count = arg_get(p, "launches").as_u64() ?? 3
+    if count == 0 || count > 10 { fail invalid_arg("--launches: choose 1 to 10") }
+    let description = arg_strval(p, "describe")
+    if std.text.char_count(description) > 8000 { fail invalid_arg("--describe: maximum 8000 characters") }
+    scrubber_seed_env(mut ctx.scrub)
+    let os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
+    let note = "The local engine could not be reached. Full logs and live checks need the engine."
+    let details = if arg_has(p, "hash_paths") && !description.is_empty() { "[private description]" } else { scrub_text(ctx.scrub, description) }
+    let body = "Isocast $CTL_VERSION ($os)\n\n$details\n\n$note\n"
+    let snapshot = object([("environment", object([("os", js(os))])), ("build", object([("version", js(CTL_VERSION))])),
+        ("status", object([("state", js("engine unavailable"))])), ("diagnostics", object([("note", js(note))]))])
+    let files: Vec<(str, str)> = [("ISSUE.md", body.clone()), ("snapshot.json", std.json.encode(snapshot))]
+    launch_markers(dir, count, mut files)?
+    let names: Vec<std.json.Value> = []
+    let sizes = std.json.object()
+    for (name, contents) in files { names.push(js(name)); sizes.push(name, ju(contents.len())) }
+    let archive = std.json.Value.Null
+    if arg_has(p, "preview") { ctx.g.json = true }
+    else {
+        let folder = if arg_has(p, "out") { arg_strval(p, "out") }
+            else if std.sys.Env.var_non_empty("ISOCAST_LOG_DIR").is_some() || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || !ctx.g.socket.is_empty() {
+                sibling_lock(dir, "reports")
+            } else { std.path.join_in(std.path.host_flavor(), std.sys.home_dir() ?? fail failed("missing home"), "Downloads/Isocast Reports") }
+        std.sys.Fs.make_dir_all(folder) catch { e => fail failed("$folder: ${e.kind.message()}") }
+        let (pid, seed) = std.sys.Fs.temp_seed("report")
+        let path = std.path.join_in(std.path.host_flavor(), folder, "isocast-report-$seed-$pid.zip")
+        let zip = zip_summary(files.view_of())
+        save_document(path, zip.view_of())?
+        archive = js(path)
+    }
+    let error = if arg_has(p, "submit") { js("offline submission requires the full client") } else { std.json.Value.Null }
+    let result = object([("archive", archive), ("issue_body", js(body)), ("files", array(names.view_of())),
+        ("file_sizes", sizes.finish()), ("preview_id", .Null), ("redaction", object([("offline", jb(true))])),
+        ("repository_url", .Null), ("submitted", .Null), ("submit_error", error)])
+    stderr_line(note)
+    emit_value(mut ctx, "report", result, false)
+}

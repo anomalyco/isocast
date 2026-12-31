@@ -9,7 +9,7 @@ priv fn may_start(words: [str]) -> bool {
         | "report-file" | "machine cancel" | "stream" | "stream stop" | "stream status"
         | "vcam stop" | "websocket disable" | "engine stop" | "engine shutdown"
         | "restart" | "shutdown" | "logs" | "engines" | "mcp" => false,
-        "record" => words.len() > 1 && words[1] == "start",
+        "record" => words.len() == 1 || !is_record_verb(words[1]) || words[1] == "start",
         "replay" => words.len() > 1 && words[1] == "start",
         "call" => words.len() > 1 && match words[1] {
             "status" | "shutdown" | "shutdown_if_idle" | "replay_status" | "stream_status"
@@ -25,19 +25,19 @@ priv fn may_start(words: [str]) -> bool {
 priv fn find_helper(daemon: bool) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let own = std.sys.Process.self_path() ?? return .None
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own)) ?? return .None
-    let dir = std.path.parent(own) ?? return .None
+    let dir = std.path.parent_in(std.path.host_flavor(), own) ?? return .None
     let paths: Vec<str> = []
     if !daemon {
-        paths.push(std.path.join(dir, "isocast-mcp"))
+        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocast-mcp.exe" } else { "isocast-mcp" }))
     } else if std.sys.Env.var_non_empty("ISOCAST_DAEMON") is .Some(p) {
         // An explicit override is authoritative even if it went missing.
-        paths.push(if p.contains("/") { p.clone() } else { "./$p" })
+        paths.push(if p.contains("/") || p.contains("\\") { p.clone() } else { "./$p" })
     } else {
         if std.os.macos() {
-            paths.push(std.path.join(dir, "../Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine"))
+            paths.push(std.path.join_in(std.path.host_flavor(), dir, "../Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine"))
         }
-        paths.push(std.path.join(dir, "isocastd-blood"))
-        paths.push(std.path.join(dir, "isocastd"))
+        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocastd-blood.exe" } else { "isocastd-blood" }))
+        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocastd.exe" } else { "isocastd" }))
     }
     for p in paths {
         if is_exec_not_self(p, true, st.dev, st.inode) { return .Some(p.clone()) }
@@ -81,7 +81,7 @@ priv fn launch_command(exe: str, socket: str, explicit: bool) -> std.sys.Command
     } else if explicit && std.sys.Env.var_non_empty("ISOCAST_SOCKET") != .Some(socket.clone()) {
         let vars: Vec<str> = []
         for (key, value) in std.sys.Env.vars() {
-            if key != "ISOCAST_SOCKET" { vars.push("$key=$value") }
+            if !eq_ci(key, "ISOCAST_SOCKET") { vars.push("$key=$value") }
         }
         vars.push("ISOCAST_SOCKET=$socket")
         cmd.env = .Some(move vars)
@@ -119,7 +119,7 @@ priv fn sibling_lock(socket: str, suffix: str) -> str {
 priv fn acquire_lock(path: str) -> std.os.Fd
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { CommandError }
 {
-    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { e => fail failed("$dir: ${e.kind.message()}") }
     }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) catch {
@@ -151,7 +151,7 @@ priv fn engine_busy(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
 }
 
 priv fn launch_locked(mut c: Conn, exe: str) -> Result<(), RpcReply>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     let until = std.sys.Clock.now() + 5000000000
     let launched = false
@@ -163,7 +163,7 @@ priv fn launch_locked(mut c: Conn, exe: str) -> Result<(), RpcReply>
         if std.sys.Clock.now() >= until {
             return .Err(start_error("isocastd did not start listening at ${c.path} within 5 seconds"))
         }
-        if !launched && !engine_busy(c.path) {
+        if !launched && !engine_busy(disk_endpoint(c.path)) {
             if spawn_daemon(exe, c.path, c.explicit_socket || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()) is .Err(e) { return .Err(e) }
             launched = true
         }
@@ -172,9 +172,9 @@ priv fn launch_locked(mut c: Conn, exe: str) -> Result<(), RpcReply>
 }
 
 priv fn launch(mut c: Conn, exe: str) -> Result<(), RpcReply>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
-    let lock = acquire_lock(sibling_lock(c.path, "launch.lock")) catch {
+    let lock = acquire_lock(sibling_lock(disk_endpoint(c.path), "launch.lock")) catch {
         e => return .Err(start_error(e.message)),
     }
     let result = launch_locked(mut c, exe)
@@ -183,7 +183,7 @@ priv fn launch(mut c: Conn, exe: str) -> Result<(), RpcReply>
 }
 
 priv fn restart(mut ctx: Ctx, force: bool) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { CommandError }
 {
     if ctx.g.no_start || std.sys.Env.var_non_empty("ISOCAST_NO_AUTOSTART") == .Some("1") {
@@ -194,7 +194,7 @@ priv fn restart(mut ctx: Ctx, force: bool) -> u8
         fail CommandError { code: EXIT_UNREACHABLE, message: "cannot find isocastd; set ISOCAST_DAEMON" }
     }
     ctx.conn.path = resolve_socket(ctx.g.socket)
-    let lock = acquire_lock(sibling_lock(ctx.conn.path, "launch.lock"))?
+    let lock = acquire_lock(sibling_lock(disk_endpoint(ctx.conn.path), "launch.lock"))?
     defer std.sys.close_quiet(move lock)
     match conn_connect(mut ctx.conn) {
         .Ok(_) => {
@@ -230,6 +230,86 @@ priv fn restart(mut ctx: Ctx, force: bool) -> u8
     let .Ok(doc) = parse_doc(hello.result.view_of()) else { fail failed("invalid hello response") }
     if !doc.root().is_object() { fail failed("invalid hello response") }
     stdout_str(if ctx.g.json { "{\"restarted\":true}\n" } else { "isocastd restarted\n" })
+}
+
+priv fn remove_workspace(dir: str) needs { CtlHost, std.sys.Fs } fails { CommandError } {
+    if std.os.target() is .MacOs {
+        if CtlHost.remove_workspace(dir) != 0 { fail failed("cannot remove private workspace $dir") }
+    } else {
+        std.sys.Fs.remove_tree(dir) catch { e => fail failed("removing $dir: ${e.kind.message()}") }
+    }
+}
+
+/// A private endpoint must never inherit the caller's live setup path.
+/// Keep the child handle until a finalized stop and an idle-only shutdown.
+/// The Blood daemon accepts no lifetime-pipe argument, so cleanup uses RPC.
+priv fn isolated_record(mut ctx: Ctx, mut p: Params) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+    fails { CommandError }
+{
+    if !ctx.conn.autostart { fail invalid_arg("isolated recording requires launch; auto-start is disabled") }
+    if !arg_has(p, "setup") { fail invalid_arg("isolated recording requires a setup or --source") }
+    let exe = find_helper(true) ?? fail failed("cannot find isocastd; set ISOCAST_DAEMON")
+    let (_, seed) = std.sys.Fs.temp_seed("record")
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "iso-${std.text.fmt_hex_u64(seed, 16)}")
+    let endpoint = std.path.join_in(std.path.host_flavor(), dir, "r.sock")
+    if !std.os.windows() && endpoint.len() >= 104 { fail failed("TMPDIR too long for an isolated socket") }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail failed("private workspace: ${e.kind.message()}") }
+    let vars: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        match std.text.ascii_upper_str(key) {
+            "ISOCAST_SOCKET" | "ISOCAST_SETUP" | "ISOCAST_PLUGINS" | "ISOCAST_LOG_DIR"
+            | "ISOCAST_CACHE_DIR" | "ISOCAST_BOOTSTRAP_LOG" => {},
+            _ => vars.push("$key=$value"),
+        }
+    }
+    vars.push("ISOCAST_SOCKET=$endpoint")
+    for (key, leaf) in [("SETUP", "setup.toml"), ("LOG_DIR", "r.logs"), ("PLUGINS", "plugins"), ("CACHE_DIR", "cache")] {
+        vars.push("ISOCAST_$key=${std.path.join_in(std.path.host_flavor(), dir, leaf)}")
+    }
+    let command = std.sys.command(exe)
+    command.env = .Some(move vars)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        e => {
+            remove_workspace(dir) catch { cleanup => stderr_line(cleanup.message) }
+            fail failed("cannot launch $exe: ${e.kind.message()}")
+        },
+    }
+    ctx.conn = conn_new(endpoint)
+    let until = std.sys.Clock.now() + 5000000000
+    loop {
+        match conn_connect(mut ctx.conn) {
+            .Ok(_) => break,
+            .Err(e) => if !e.not_running || std.sys.Clock.now() >= until {
+                // No start has been sent to the private child.
+                child.abort()
+                fail failed("isolated engine did not start; diagnostics retained in $dir")
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let rc = record_request(mut ctx, "start", mut p, true)
+    ctx.conn.timeout_ms = 5000
+    let shutdown = call_no_params(mut ctx, "shutdown_if_idle")
+    conn_close(mut ctx.conn)
+    if (try child.wait_within(5000000000)) is .Ok(.Some(_)) {
+        let status = child.close_exit() ?? fail failed("cannot reap isolated engine; retained $dir")
+        if rc == EXIT_OK && shutdown.ok && status is .Code(0) {
+            remove_workspace(dir)?
+            return rc
+        }
+    } else {
+        // Never terminate a process that could still be finalizing files.
+        if child.detach() is .Err(e) {
+            let std.sys.IoDetachError { child: pending, error: _ } = move e
+            let _ = pending.close_exit() ?? fail failed("cannot reap isolated engine; retained $dir")
+        }
+    }
+    fail failed("isolated recording or shutdown failed; diagnostics retained in $dir")
 }
 
 test "launch policy keeps idle probes and controls offline" {

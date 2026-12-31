@@ -1,0 +1,442 @@
+/// TOML for JSON-shaped setup, library, manifest and client documents.
+/// Keep node indices stable while appending rows to an array of tables.
+/// Spans let the config editor change two values without reprinting the file.
+namespace isocast_ctl
+
+priv struct TomlNode {
+    pub kind: str,
+    pub keys: Vec<str> = [],
+    pub links: Vec<u64> = [],
+    pub scalar: std.json.Value = .Null,
+}
+
+priv struct TomlSpan {
+    pub table: u64,
+    pub key: str,
+    pub start: u64,
+    pub value: u64,
+    pub end: u64,
+    pub header: bool,
+}
+
+priv struct Toml {
+    pub at: u64 = 0,
+    pub line: u64 = 1,
+    pub nodes: Vec<TomlNode> = [],
+    pub spans: Vec<TomlSpan> = [],
+}
+
+priv fn toml_error(t: Toml, message: str) -> CommandError {
+    failed("TOML line ${t.line}: $message")
+}
+
+priv fn peek_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn toml_take(mut t: Toml, s: str, ch: u8) -> bool {
+    if peek_at(s, t.at) != ch { return false }
+    t.at += 1
+    if ch == '\n' { t.line += 1 }
+    true
+}
+
+priv fn toml_newline(mut t: Toml, s: str) -> bool fails { CommandError } {
+    let cr = toml_take(mut t, s, '\r')
+    if toml_take(mut t, s, '\n') { return true }
+    if cr { fail toml_error(t, "expected LF after CR") }
+    false
+}
+
+priv fn toml_space(mut t: Toml, s: str, lines: bool) fails { CommandError } {
+    loop {
+        while toml_take(mut t, s, ' ') || toml_take(mut t, s, '\t') {}
+        if !lines { return }
+        if toml_take(mut t, s, '#') {
+            while t.at < s.len() && s.byte(t.at) != '\n' && s.byte(t.at) != '\r' { t.at += 1 }
+        }
+        if !toml_newline(mut t, s)? { return }
+    }
+}
+
+priv fn toml_digit(b: u8) -> u64 {
+    if is_digit_b(b) { return (b - '0').to_u64() }
+    let lower = lower_b(b)
+    if lower >= 'a' && lower <= 'f' { return 10 + (lower - 'a').to_u64() }
+    16
+}
+
+priv fn toml_string(mut t: Toml, s: str, key: bool) -> str fails { CommandError } {
+    let quote = s.byte(t.at)
+    t.at += 1
+    let multi = !key && peek_at(s, t.at) == quote && peek_at(s, t.at + 1) == quote
+    if multi { t.at += 2; let _ = toml_newline(mut t, s)? }
+    let out = std.bytes.Bytes.new()
+    while t.at < s.len() {
+        let b = s.byte(t.at)
+        if b == quote {
+            t.at += 1
+            if multi {
+                if peek_at(s, t.at) != quote || peek_at(s, t.at + 1) != quote {
+                    out.push_byte(quote)
+                    continue
+                }
+                t.at += 2
+                for _ in 0..2 { if toml_take(mut t, s, quote) { out.push_byte(quote) } }
+            }
+            return out.to_str() ?? fail toml_error(t, "invalid UTF-8")
+        }
+        if b == '\n' || b == '\r' {
+            if !multi { fail toml_error(t, "newline in single-line string") }
+            let _ = toml_newline(mut t, s)?
+            out.push_byte('\n')
+            continue
+        }
+        t.at += 1
+        if b != '\\' || quote != '"' { out.push_byte(b); continue }
+        if multi {
+            if peek_at(s, t.at) == ' ' || peek_at(s, t.at) == '\t' || peek_at(s, t.at) == '\n' || peek_at(s, t.at) == '\r' {
+                toml_space(mut t, s, false)?
+                if !toml_newline(mut t, s)? { fail toml_error(t, "expected line continuation") }
+                loop {
+                    toml_space(mut t, s, false)?
+                    if !toml_newline(mut t, s)? { break }
+                }
+                continue
+            }
+        }
+        let esc = peek_at(s, t.at)
+        t.at += 1
+        match esc {
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            '"' | '\\' => out.push_byte(esc),
+            'u' | 'U' => {
+                let count: u64 = if esc == 'u' { 4 } else { 8 }
+                let cp = 0u64
+                for _ in 0..count {
+                    let digit = toml_digit(peek_at(s, t.at))
+                    if digit == 16 { fail toml_error(t, "invalid Unicode escape") }
+                    cp = cp * 16 + digit
+                    t.at += 1
+                }
+                if cp > 1114111 || (cp >= 55296 && cp <= 57343) { fail toml_error(t, "invalid Unicode scalar") }
+                let _ = out.push_scalar(cp.to_u32())
+            },
+            _ => fail toml_error(t, "unknown escape"),
+        }
+    }
+    fail toml_error(t, "unterminated string")
+}
+
+priv fn toml_key(mut t: Toml, s: str) -> Vec<str> fails { CommandError } {
+    let keys: Vec<str> = []
+    loop {
+        toml_space(mut t, s, false)?
+        let b = peek_at(s, t.at)
+        if b == '"' || b == 39 {
+            keys.push(toml_string(mut t, s, true)?)
+        } else {
+            let start = t.at
+            while t.at < s.len() {
+                let c = s.byte(t.at)
+                if !is_alnum_b(c) && c != '-' && c != '_' { break }
+                t.at += 1
+            }
+            if t.at == start { fail toml_error(t, "expected a key") }
+            keys.push(s[start..t.at].clone())
+        }
+        if keys.len() > 32 { fail toml_error(t, "key nesting exceeds 32") }
+        toml_space(mut t, s, false)?
+        if !toml_take(mut t, s, '.') { return keys }
+    }
+}
+
+priv fn toml_scalar(mut t: Toml, s: str) -> std.json.Value fails { CommandError } {
+    let start = t.at
+    while t.at < s.len() {
+        let b = s.byte(t.at)
+        if !(is_alnum_b(b) || b == '.' || b == '-' || b == '+' || b == '_') { break }
+        t.at += 1
+    }
+    if t.at == start || t.at - start > 128 { fail toml_error(t, "expected a value") }
+    let raw = s[start..t.at].clone()
+    if raw == "true" || raw == "false" { return jb(raw == "true") }
+    let base = if raw.starts_with("0x") { 16u64 } else if raw.starts_with("0o") { 8u64 }
+        else if raw.starts_with("0b") { 2u64 } else { 10u64 }
+    let skip = if base == 10 { 0u64 } else { 2u64 }
+    for i in skip..raw.len() {
+        if raw.byte(i) == '_' && (i == skip || toml_digit(raw.byte(i - 1)) >= base || toml_digit(peek_at(raw, i + 1)) >= base) {
+            fail toml_error(t, "misplaced numeric separator")
+        }
+    }
+    let token = raw.replace("_", "")
+    if base != 10 {
+        if token.len() < 3 { fail toml_error(t, "missing integer digits") }
+        let n = 0u64
+        for i in 2..token.len() {
+            let d = toml_digit(token.byte(i))
+            if d >= base || n > (9223372036854775807 - d) / base { fail toml_error(t, "invalid or overflowing integer") }
+            n = n * base + d
+        }
+        return ju(n)
+    }
+    let decimal = token.strip_prefix("+") ?? token.clone()
+    if token.starts_with("+-") { fail toml_error(t, "invalid number") }
+    let d = std.json.Doc.parse(decimal) ?? fail toml_error(t, "invalid number or unsupported value")
+    let n = d.root()
+    if !n.is_number() { fail toml_error(t, "expected a number or boolean") }
+    if decimal.contains(".") || decimal.contains("e") || decimal.contains("E") {
+        if !std.f64.is_finite(n.as_f64() ?? fail toml_error(t, "float out of range")) { fail toml_error(t, "float out of range") }
+    } else if n.as_i64().is_none() { fail toml_error(t, "integer out of range") }
+    n.to_value()
+}
+
+priv fn toml_new(mut t: Toml, kind: str) -> u64 fails { CommandError } {
+    let id = t.nodes.len()
+    if id >= 65536 { fail toml_error(t, "document exceeds 65536 values") }
+    t.nodes.push(TomlNode { kind: kind.clone() })
+    id
+}
+
+priv fn toml_lookup(t: Toml, id: u64, key: str) -> Option<u64> {
+    for i in 0..t.nodes[id].keys.len() {
+        if t.nodes[id].keys[i] == key { return .Some(t.nodes[id].links[i]) }
+    }
+    .None
+}
+
+priv fn toml_link(mut t: Toml, id: u64, key: str, child: u64) fails { CommandError } {
+    if t.nodes[id].keys.len() >= 4096 { fail toml_error(t, "table exceeds 4096 keys") }
+    t.nodes[id].keys.push(key.clone())
+    t.nodes[id].links.push(child)
+}
+
+/// An explicit header may promote an implicit parent once. Dotted keys
+/// define their parents; inline tables and ordinary arrays are sealed.
+priv fn toml_path(mut t: Toml, parent: u64, keys: [str], header: bool, many: bool) -> u64 fails { CommandError } {
+    let id = parent
+    for i in 0..keys.len() {
+        let last = i + 1 == keys.len()
+        if last && !header { break }
+        let key = keys[i]
+        let next = if toml_lookup(t, id, key) is .Some(found) {
+            let kind = t.nodes[found].kind.clone()
+            if last && !many && kind == "parent" { t.nodes[found].kind = "table" }
+            else if last && (!many || kind != "rows") { fail toml_error(t, "duplicate table or key") }
+            else if kind != "rows" && kind != "table" && kind != "dotted" && kind != "parent" {
+                fail toml_error(t, "cannot extend a value or inline table")
+            }
+            if !header && (kind == "table" || kind == "rows") { fail toml_error(t, "cannot redefine a table using a dotted key") }
+            if !header && kind == "parent" { t.nodes[found].kind = "dotted" }
+            found
+        } else {
+            let kind = if !header { "dotted" } else if !last { "parent" } else if many { "rows" } else { "table" }
+            let created = toml_new(mut t, kind)?
+            toml_link(mut t, id, key, created)?
+            created
+        }
+        id = next
+        if t.nodes[id].kind == "rows" {
+            if last {
+                let row = toml_new(mut t, "table")?
+                t.nodes[id].links.push(row)
+            }
+            let n = t.nodes[id].links.len()
+            id = t.nodes[id].links[n - 1]
+        }
+    }
+    id
+}
+
+priv fn toml_assignment(mut t: Toml, s: str, table: u64, depth: u64) fails { CommandError } {
+    let start = t.at
+    let keys = toml_key(mut t, s)?
+    if !toml_take(mut t, s, '=') { fail toml_error(t, "expected '=' after key") }
+    toml_space(mut t, s, false)?
+    let parent = toml_path(mut t, table, keys.view_of(), false, false)?
+    let key = keys[keys.len() - 1]
+    if toml_lookup(t, parent, key).is_some() { fail toml_error(t, "duplicate key") }
+    let value = t.at
+    let child = toml_value(mut t, s, depth)?
+    toml_link(mut t, parent, key, child)?
+    if depth == 0 {
+        let end = t.at
+        t.spans.push(TomlSpan { table: parent, key: key.clone(), start, value, end, header: false })
+    }
+}
+
+priv fn toml_value(mut t: Toml, s: str, depth: u64) -> u64 fails { CommandError } {
+    if depth >= 32 { fail toml_error(t, "value nesting exceeds 32") }
+    let ch = peek_at(s, t.at)
+    if ch != '[' && ch != '{' {
+        let v = if ch == '"' || ch == 39 { js(toml_string(mut t, s, false)?) } else { toml_scalar(mut t, s)? }
+        let id = toml_new(mut t, "value")?
+        t.nodes[id].scalar = move v
+        return id
+    }
+    t.at += 1
+    let list = ch == '['
+    let end: u8 = if list { ']' } else { '}' }
+    let id = toml_new(mut t, if list { "array" } else { "inline" })?
+    toml_space(mut t, s, list)?
+    if toml_take(mut t, s, end) { return id }
+    loop {
+        if list {
+            let child = toml_value(mut t, s, depth + 1)?
+            t.nodes[id].links.push(child)
+        } else { toml_assignment(mut t, s, id, depth + 1)? }
+        toml_space(mut t, s, list)?
+        if toml_take(mut t, s, end) { return id }
+        if !toml_take(mut t, s, ',') { fail toml_error(t, "expected a comma or closing delimiter") }
+        toml_space(mut t, s, list)?
+        if list && toml_take(mut t, s, end) { return id }
+    }
+}
+
+priv fn parse_toml(s: str) -> Toml fails { CommandError } {
+    let t = Toml {}
+    if s.len() > 8388608 { fail toml_error(t, "document exceeds 8 MiB") }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\t' && b != '\r' && b != '\n') || b == 127 { fail toml_error(t, "invalid control character") }
+        if b == '\n' { t.line += 1 }
+    }
+    t.line = 1
+    let table = toml_new(mut t, "table")?
+    loop {
+        toml_space(mut t, s, true)?
+        if t.at == s.len() { return t }
+        let start = t.at
+        if toml_take(mut t, s, '[') {
+            let many = toml_take(mut t, s, '[')
+            let keys = toml_key(mut t, s)?
+            if !toml_take(mut t, s, ']') || (many && !toml_take(mut t, s, ']')) { fail toml_error(t, "unterminated table header") }
+            table = toml_path(mut t, 0, keys.view_of(), true, many)?
+            let end = t.at
+            t.spans.push(TomlSpan { table, key: "", start, value: start, end, header: true })
+        } else { toml_assignment(mut t, s, table, 0)? }
+        toml_space(mut t, s, false)?
+        let ch = peek_at(s, t.at)
+        if ch != 0 && ch != '#' && ch != '\r' && ch != '\n' { fail toml_error(t, "unexpected text after statement") }
+    }
+}
+
+priv fn toml_tree(t: Toml, id: u64, depth: u64) -> std.json.Value fails { CommandError } {
+    if depth > 60 { fail toml_error(t, "document nesting exceeds 60") }
+    let node = t.nodes[id]
+    if node.kind == "value" { return node.scalar.clone() }
+    if node.kind == "array" || node.kind == "rows" {
+        let rows = std.buf.new<std.json.Value>()
+        for child in node.links { rows.push(toml_tree(t, child, depth + 1)?) }
+        return .List { items: rows }
+    }
+    let obj = std.json.object()
+    for i in 0..node.keys.len() { obj.push(node.keys[i], toml_tree(t, node.links[i], depth + 1)?) }
+    obj.finish()
+}
+
+priv fn toml_json(s: str) -> std.json.Value fails { CommandError } {
+    let parsed = parse_toml(s)?
+    toml_tree(parsed, 0, 0)?
+}
+
+test "TOML distinguishes dotted keys, rows, inline tables and multiline strings" {
+    let text = "[[sources]]\nid = 'a'\nfilters = [{kind='crop', a.b=+1.5e2}] # comment\n[sources.audio]\ngain=0x1_f\n[[sources]]\nid=\"\"\"\nline\\\n   two\\u0021\"\"\"\n"
+    let parsed = toml_json(text)?
+    assert std.json.encode(parsed) == r#"{"sources":[{"id":"a","filters":[{"kind":"crop","a":{"b":150.0}}],"audio":{"gain":31}},{"id":"linetwo!"}]}"#
+    for bad in ["a=1\na=2", "[a]\n[a]", "a={x=1}\na.y=true", "x=012", "x=[1,,2]", "s=\"\\uD800\"", "a=1__0", "a=1e", "x=true false", "x=9223372036854775808"] {
+        assert (try toml_json(bad)) is .Err(_)
+    }
+}
+/// Bare keys when unambiguous; quoted keys retain dots and spaces. Null
+/// optional fields are absent in TOML. Never shorten arrays to skip nulls.
+priv fn toml_quote(s: str) -> str {
+    std.json.encode(js(s)).replace("\u{7f}", "\\u007F")
+}
+
+priv fn key_text(key: str) -> str {
+    if key.is_empty() { return "\"\"" }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !is_alnum_b(c) && c != '_' && c != '-' { return toml_quote(key) }
+    }
+    key.clone()
+}
+
+priv fn rows_of_tables(n: std.json.DocNode) -> bool {
+    if !n.is_array() || n.len() == 0 { return false }
+    let it = n.elems()
+    while it.next(n) is .Some(v) { if !v.is_object() { return false } }
+    true
+}
+
+priv fn toml_inline(n: std.json.DocNode, mut out: str) fails { CommandError } {
+    if out.len() > MAX_MSG_BYTES { fail failed("TOML output exceeds 32 MiB") }
+    if n.is_null() { fail failed("TOML arrays cannot represent null") }
+    if n.is_object() {
+        out.push("{ ")
+        let it = n.fields()
+        let first = true
+        while it.next(n) is .Some(f) {
+            if f.value.is_null() { continue }
+            if !first { out.push(", ") }
+            first = false
+            out.push("${key_text(f.key_str())} = ")
+            toml_inline(f.value, mut out)?
+        }
+        out.push(" }")
+    } else if n.is_array() {
+        out.push("[")
+        let it = n.elems()
+        let first = true
+        while it.next(n) is .Some(row) {
+            if !first { out.push(", ") }
+            first = false
+            toml_inline(row, mut out)?
+        }
+        out.push("]")
+    } else if n.as_str() is .Some(s) { out.push(toml_quote(s)) }
+    else { out.push(std.json.encode(n.to_value())) }
+}
+
+priv fn toml_table(n: std.json.DocNode, path: str, mut out: str) fails { CommandError } {
+    if !n.is_object() { fail failed("expected an object for TOML export") }
+    for nested in [false, true] {
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            if f.value.is_null() { continue }
+            let many = rows_of_tables(f.value)
+            if (many || f.value.is_object()) != nested { continue }
+            let key = key_text(f.key_str())
+            if !nested {
+                out.push("$key = ")
+                toml_inline(f.value, mut out)?
+                out.push("\n")
+                continue
+            }
+            let name = if path.is_empty() { key.clone() } else { "$path.$key" }
+            if many {
+                let rows = f.value.elems()
+                while rows.next(f.value) is .Some(row) {
+                    out.push("\n[[$name]]\n")
+                    toml_table(row, name, mut out)?
+                }
+            } else {
+                out.push("\n[$name]\n")
+                toml_table(f.value, name, mut out)?
+            }
+            if out.len() > MAX_MSG_BYTES { fail failed("TOML output exceeds 32 MiB") }
+        }
+    }
+}
+
+test "TOML output round trips nested rows, mixed arrays and literal dotted keys" {
+    let d = std.json.Doc.parse(r#"{"name":"Stage\n\"one\"","audio.level":[true,2,["x",{"y":1}]],"scenes":[{"id":"a","items":[{"source":"cam"}]},{"id":"b","items":[]}]}"#)?
+    let out = ""
+    toml_table(d.root(), "", mut out)?
+    assert toml_json(out)? == d.root().to_value()
+}

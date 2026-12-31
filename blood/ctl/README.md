@@ -1,10 +1,10 @@
 # `blood/ctl` — Standalone `isocast-ctl` (Blood v0.0.28)
 
-An optional, standalone, `libSystem.B.dylib`-only thin local CLI for Isocast,
-built for hotkeys, Stream Deck / Creator Micro, scripts, and daily control.
-Written in Blood `v0.0.28` using only Blood `std` (zero external packages, zero
-C sources, zero frameworks, zero entitlements, zero log files created). `cargo
-build` does not depend on Blood or this directory.
+An optional standalone local CLI for hotkeys, Stream Deck / Creator Micro,
+scripts, and daily control. Blood `v0.0.28` and small platform C hooks use
+only system libraries (`libSystem.B.dylib` on macOS). No external packages,
+frameworks, entitlements or automatic log files. `cargo build` does not depend
+on Blood or this directory.
 
 ## Layout
 
@@ -13,12 +13,14 @@ build` does not depend on Blood or this directory.
 - `main.blood` — fast-path `--version`/`--help` (before reading env, opening
   files, seeding randomness, or touching sockets), dispatch, and inline tests.
 - `args.blood` — global flag parsing (`--json`, `--pretty`, `--socket`, `--by`,
-  `--engine`, `--no-start`, `-h`, `-V`), `CanvasId` / `EventKind` validation, and `execve`
+  `--engine`, `--no-start`, `-h`, `-V`), `CanvasId` / `EventKind` validation, and full-client
   delegation to sibling `isocast` (`ISOCAST_CLI`, sibling binary, then `PATH`,
   skipping self by `dev`/`inode`).
-- `ipc.blood` — minimal Unix-socket newline-delimited JSON-RPC 2.0 client via
-  `std.os.unix_connect_nonblocking` + `std.os.Libc` (32 MiB cap, preserves trailing
-  buffered lines for `watch`, quiet exit 0 on stdout `EPIPE`).
+- `ipc.blood`, `platform.blood`, `native/` - newline-delimited JSON-RPC 2.0
+  on Unix sockets or authenticated Windows named pipes. Replies are bounded
+  at 32 MiB. Watch preserves buffered lines and handles closed stdout quietly.
+  Windows accepts a local pipe or derives a name from the user's SID and
+  resolved logical socket path. The pipe and server must match the user.
 - `launch.blood` — helper discovery, detached spawn, persistent launch lock,
   readiness checks and local `restart`. `--force` asks for unconditional
   shutdown, even with outputs active. The default asks for idle shutdown.
@@ -38,9 +40,11 @@ build` does not depend on Blood or this directory.
   `.default` suffix. An explicit engine or socket overrides the preference.
   `engines --discover [--watch]` browses `_isocast._tcp.local` via IPv4
   multicast on the default interface. Advertisements never establish trust.
-- `mcp.blood` — run the sibling `isocast-mcp` over stdio; `mcp status`
-  checks its presence. `mcp config [CLIENT]` and `mcp install CLIENT
-  --print` emit config snippets without editing settings.
+- `mcp.blood`, `install.blood`, `config.blood` - serve compact or chat tools
+  through the sibling `isocast-mcp`. `mcp install CLIENT` and `mcp uninstall
+  CLIENT` edit OpenCode, Claude Code, Cursor and Codex settings atomically.
+  `--print` shows the config without writing it. `--no-skill` skips the
+  optional scene guide for OpenCode and Claude Code.
 - `scrub.blood` — lazy `std.SecureMap`-backed duplicate-key validator and
   secret scrubber (seeds `ISOCAST_STREAM_KEY` and `ISOCAST_WEBSOCKET_PASSWORD`,
   learns sensitive request fields, zeroizes sensitive buffers, never prints
@@ -52,16 +56,28 @@ build` does not depend on Blood or this directory.
   typed options, conflicts and repeatable fields. `cmds_rpc.blood` and
   `translate.blood` map those arguments to named engine parameters.
 - `cmds_setup.blood`, `setup_input.blood`, `images.blood`, `library.blood` —
-  status, overview, get, cover, plan, JSON setup/patch changes, checked apply,
-  contact sheets, snapshots, frames and JSON collection/profile I/O.
+  status, overview, get, cover, plan, setup/patch changes, checked apply,
+  contact sheets, snapshots, frames and collection/profile I/O.
+- `toml.blood`, `schema.blood` - read TOML or JSON setups and libraries,
+  write TOML, and check a setup through `plan` when connected. Offline
+  checks use the embedded structural schema. `setup schema` includes the
+  referenced components. TOML supports finite numbers, strings, booleans,
+  arrays and tables; date/time literals have no setup equivalent.
+- `local_changes.blood`, `offline.blood` - merge unoccupied default hotkeys,
+  read plugin grants, tail local logs and create offline diagnostic archives.
+  Offline reports include a summary and launch markers, omitting raw logs.
 - `cmds_scene.blood`, `cmds_source.blood`, `live.blood`, `cues.blood` —
   scene, preview, take, source controls, revision-guarded audio and chat
   edits, cue schedules and actions. Use `scene -- list` for a scene named
   `list` (likewise `switch`, `preview` or `take`).
 - `cmds_rec.blood`, `cmds_stream.blood`, `cmds_feed.blood` — recording
   verbs at root and under `record`, streaming, replay, chat, watch and
-  raw unary `call`. `stop` falls back to blocking stop only on RPC error
-  `-32601`, preserving the requested session.
+  raw unary `call`. `quick.blood` builds a setup from repeated `--source`
+  options. `record` waits for Ctrl-C or `--duration` / `--seconds`, stops
+  the session it started and prints the final report. `start --isolated`
+  runs a setup or quick sources in a private engine and waits for shutdown.
+  `stop` falls back to blocking stop only on RPC error `-32601`, preserving
+  the requested session.
 - `results.blood` and `*_output.blood` — command-specific text and exits.
 
 ## Delegation & exit codes
@@ -73,22 +89,13 @@ forms. Use `isocast-ctl COMMAND --help` for the supported arguments.
 The full `isocast` executable is still needed for:
 
 - Remote engine operations and unknown top-level names. Offline reference,
-  trust management and MCP config queries stay local; `restart` rejects a
+  trust management and MCP config edits stay local; `restart` rejects a
   remote selection.
-- `frames --shared` and its GPU checks, MCP config edits and uninstall,
-  `mcp --tools all`, compact `run`, or MCP stdio without the sibling server.
-- Foreground `record`, isolated recording, `start --source`, and setup
-  files other than `.json` or JSON stdin (`-`) for `start`, `plan`, `apply`,
-  `doctor`, `tune` and `capacity`.
-- `setup check` and `setup schema`; TOML generation by `setup init` or
-  `setup import-obs` (including either `--output`); non-JSON library files
-  and TOML exports to stdout. `setup init --apply` runs locally without
-  `--output`. Both setup generators support native JSON stdout.
-- `remote identity`, pairing beyond `remote pair --show`,
-  `debug advertise`, `plugin add --allow`, and `hotkeys defaults` without
-  `--replace`.
-- Offline `logs` and `report` fallback when the daemon is absent. Disabling
-  startup also prevents `report` from launching through that fallback.
+- `frames --shared` and its GPU checks, `mcp --tools all`, compact `run`,
+  or MCP stdio without the sibling server. The sibling's transport for
+  Windows logical endpoints also needs the full client.
+- `remote identity`, pairing beyond `remote pair --show`, and `debug
+  advertise`. Pairing with a host requires the dedicated TLS exchange.
 
 `stream key set` and `websocket enable --password` accept bounded input
 on stdin. Terminal prompts disable echo and restore the terminal on exit.

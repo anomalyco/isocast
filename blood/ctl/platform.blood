@@ -1,0 +1,108 @@
+/// Platform hooks not covered by the portable process, file and TTY APIs.
+namespace isocast_ctl
+
+priv extern service CtlHost {
+    @target(os: "macos") fn log_names(path: [u8], mut names: [u8]) -> i64 = "ctl_log_names"
+    @target(os: "macos") fn remove_workspace(path: [u8]) -> i32 = "ctl_remove_workspace"
+    fn signals() -> i32 = "ctl_record_signals"
+    fn interrupted() -> i32 = "ctl_record_interrupted"
+    @target(os: "windows") fn fields(path: [u8], mut sid: [u8], mut folded: [u8]) -> u64 = "ctl_pipe_fields"
+    @target(os: "windows") fn connect(path: [u8]) -> i32 = "ctl_pipe_open"
+    @target(os: "windows") fn read(mut data: [u8], ms: u32) -> i64 = "ctl_pipe_read"
+    @target(os: "windows") fn write(data: [u8]) -> i64 = "ctl_pipe_write"
+    @target(os: "windows") fn close() = "ctl_pipe_close"
+}
+
+priv fn windows_state(home: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? std.path.join_in(.Windows, home, "AppData\\Local")
+    std.path.join_in(.Windows, base, "Isocast")
+}
+
+priv fn direct_pipe(path: str) -> bool { std.text.ascii_lower_str(path).starts_with("\\\\.\\pipe\\") }
+
+priv fn pipe_name(sid: [u8], folded: [u8]) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes("isocast.local-pipe")
+    bytes.push(0)
+    bytes.push_bytes("v2")
+    bytes.push(0)
+    bytes.push_u64_le(sid.len())
+    bytes.push_bytes(sid)
+    bytes.push_u64_le(folded.len())
+    bytes.push_bytes(folded)
+    "\\\\.\\pipe\\isocast-${std.enc.hex_32(std.crypto.sha256(bytes))}"
+}
+
+priv fn disk_endpoint(path: str) -> str needs { std.sys.Env } {
+    if !std.os.windows() || !direct_pipe(path) { return path.clone() }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.text.ascii_lower_str(path)))
+    std.path.join_in(.Windows, windows_state(std.sys.home_dir() ?? ""), "pipe-$hash.sock")
+}
+
+priv fn read_input(mut data: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    std.os.read(stdin, mut data)?.to_i64()
+}
+
+priv fn receive(fd: i32, mut data: [u8], until: u64) -> i64
+    needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError }
+{
+    if std.os.target() is .Windows {
+        let ms = 0u32
+        if until != 0 {
+            let now = std.sys.Clock.now()
+            if now >= until { return -1 }
+            ms = std.num.min((until - now + 999999) / 1000000, 2147483647).to_u32()
+        }
+        let n = CtlHost.read(mut data, ms)
+        if n == -2 { return -1 }
+        if n < 0 { fail failed("named pipe read failed") }
+        return n
+    }
+    loop {
+        if !readable(fd, until)? { return -1 }
+        match try std.os.Libc.read(fd, mut data) {
+            .Ok(n) => return n,
+            .Err(e) => if e.code != std.os.EINTR { fail failed("reading from daemon: ${e.message()}") },
+        }
+    }
+}
+
+priv fn send_request(fd: i32, data: [u8]) -> Result<(), std.os.Errno> needs { CtlHost, std.os.Libc } {
+    if std.os.target() is .Windows {
+        let offset = 0u64
+        while offset < data.len() {
+            let count = CtlHost.write(data[offset..data.len()])
+            if count <= 0 { return .Err(std.os.Errno { code: std.os.EIO }) }
+            offset += count.to_u64()
+        }
+        return .Ok(())
+    }
+    write_fd_all(fd, data)
+}
+
+test "logical pipe v2 uses byte lengths for the SID and folded UTF-16LE path" {
+    let sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]
+    let path = r#"C:\ISOS\DEMO.SOCK"#
+    let folded: Vec<u8> = []
+    for i in 0..path.len() { folded.push(path.byte(i)); folded.push(0) }
+    let expected = r#"\\.\pipe\isocast-ee778315707c6f8c53205a9893fd26245eae521fad4514b07c355755e7c2b0b6"#
+    assert pipe_name(sid, folded.view_of()) == expected
+    assert direct_pipe(expected) && !direct_pipe(path)
+}
+
+test "Windows endpoint defaults, explicit pipe and empty socket overrides" {
+    let env = std.sys.EnvMap.from([("LOCALAPPDATA", r#"D:\User Local"#), ("ISOCAST_SOCKET", "")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert windows_state("") == r#"D:\User Local\Isocast"#
+        if std.os.windows() { assert resolve_socket("") == r#"D:\User Local\Isocast\isocastd.sock"# }
+    }
+    let direct = r#"\\.\pipe\isocast-explicit"#
+    let vars = std.sys.EnvMap.from([("ISOCAST_SOCKET", direct.clone())])?
+    provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } {
+        assert windows_state(r#"C:\Users\Demo"#) == r#"C:\Users\Demo\AppData\Local\Isocast"#
+        assert resolve_socket("") == direct
+        assert resolve_socket("override") == "override"
+    }
+}

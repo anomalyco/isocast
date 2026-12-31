@@ -1,0 +1,126 @@
+/// MCP config updates use private sibling files, fsync and rename. Follow
+/// an existing leaf symlink to edit its target without replacing the link.
+namespace isocast_ctl
+
+priv fn config_target(path: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    let dest = path.clone()
+    for _ in 0..32 {
+        let st = std.sys.Fs.stat(dest) catch {
+            e => {
+                if e.kind is .NotFound { return dest }
+                fail failed("$dest: ${e.kind.message()}")
+            },
+        }
+        if !(st.kind is .Symlink) { return dest }
+        let link = std.sys.Fs.read_link(dest) ?? fail failed("cannot follow $dest")
+        dest = if std.path.OsPath.from_str(link).is_absolute() { link.clone() }
+            else { std.path.join_in(std.path.host_flavor(), std.path.parent_in(std.path.host_flavor(), dest) ?? ".", link) }
+    }
+    fail failed("$path: too many symbolic links")
+}
+
+priv fn client_read(path: str) -> Option<str> needs { std.sys.Fs } fails { CommandError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8388608) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail failed("reading $path: ${e.kind.message()}")
+        },
+    }
+    defer bytes.zeroize()
+    .Some(bytes.to_str() ?? fail failed("$path: expected UTF-8"))
+}
+
+priv fn client_write(path: str, body: str) needs { std.os.Libc, std.sys.Fs } fails { CommandError } {
+    if body.len() > 8388608 { fail failed("edited config exceeds 8 MiB") }
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail failed("creating $dir: ${e.kind.message()}") }
+    }
+    let mode = 0o600u32
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && !std.os.windows() { mode = st.mode.to_u32() & 0o777 }
+    let dest = std.sys.AtomicFile.create(path, 0o600) catch { e => fail failed("$path: ${e.kind.message()}") }
+    dest.write_all(body) catch {
+        e => { dest.abort(); fail failed("writing $path: ${e.kind.message()}") },
+    }
+    if !std.os.windows() {
+        std.os.fchmod(dest.borrow_fd().raw_fd(), mode) catch {
+            e => { dest.abort(); fail failed("permissions on $path: ${e.message()}") },
+        }
+    }
+    dest.commit_durable(.Stable) catch { e => fail failed("replacing $path: ${e.kind.message()}") }
+}
+
+priv const SKILL_MARK: str = "<!-- Written by `isocast mcp install`; `isocast mcp uninstall` removes it unless you change it. "
+
+/// The reference installer uses FNV-1a to recognize its own unedited skills.
+priv fn fingerprint(head: str, body: str) -> str {
+    let hash = 14695981039346656037u64
+    for part in [head.clone(), body.clone()] {
+        for i in 0..part.len() { hash = std.u64.wrapping_mul(hash ^ part.byte(i).to_u64(), 1099511628211) }
+    }
+    std.text.fmt_hex_u64(hash, 16)
+}
+
+priv fn untouched_skill(text: str) -> bool {
+    let first = std.text.split_once(text, SKILL_MARK) ?? return false
+    let rest = std.text.split_once(first.after, " -->\n") ?? return false
+    rest.before == fingerprint(first.before, rest.after)
+}
+
+priv fn skill_text() -> str {
+    let head = "---\nname: isocast-scenes\ndescription: >-\n  Rules for building or changing Isocast scenes so they look designed, not generated. Read it before making or editing any scene in Isocast: a starting soon or be right back screen, a lower third or name plate, a camera, screen or chat layout, an overlay, or a vertical (TikTok, Shorts, Reels) layout, even when nobody says how it should look.\n---\n\n"
+    let body = "\n# Scene design guide\n\nHow to make someone's Isocast scenes look made by a good designer who knows them.\nLess is more. Numbers are pixels at 1920\u{d7}1080, or 1080\u{d7}1920 when vertical; scale\nthem for other sizes.\n\n## Their look comes first\n\n1. `call` the method `get` with `{\"resolved\": true}` for places, fonts and\n   colours. `snapshot` each scene and the logo, and look at them.\n2. Take the look from them:\n   - **Background:** the one in their other scenes, else the darkest plain tone\n     in their screen, overlay or logo.\n   - **Typeface and weight:** those of their text, else the closest installed\n     to their logo's lettering.\n   - **Accent:** the colour of their logo or border.\n   - Their logo in its usual corner, their borders and margins too. Leave the\n     scenes they made as they are unless they ask.\n3. Someone with nothing yet gets `#121212`, `#f2f2f2`, Helvetica Neue 700, and\n   one accent that suits what they do.\n4. Make what they asked for, not more, from facts you were given. No invented\n   handle, slogan, schedule or countdown length.\n\n## Rules\n\n- **Few things.** A name plate is the name. An empty area can stay empty. To tidy\n  a scene, keep only what they named.\n- **One idea on a full-screen card**, so it is theirs and not a template. One of\n  these, never two:\n  - the line much larger than anything else, up to 280\n  - their logo large, the line at 96\n  - with no logo, the card filled with their accent, the line in `#121212`\n  - one detail in their accent, made from what they do or their logo and part of\n    the line, not beside it\n- **One typeface, two sizes:** 96 or more for what is read first, 40 to 56 for\n  the rest.\n- **Nothing under 36, chat not under 28.**\n- **Real margins.** Theirs, or 48 from every edge; 24 between things, edges\n  exactly in line. Left-align text, or centre it alone.\n- **Text over video sits on a plain, solid panel**, at 4.5:1 or more.\n- **The main picture is as large as it goes.** A game or a camera fills the\n  canvas. A camera on top of it has a 4 px border, in the one of their colours\n  that shows, in a corner the game's bars and map leave free. Code gets a column\n  beside it. `fit: \"contain\"` for screens, `\"cover\"` for cameras.\n- **Calm motion or none:** a fade when something comes in\n  (`\"show_transition\": {\"kind\": \"fade\", \"duration_ms\": 300}`), nothing that loops.\n\n## Don't\n\n- gradients, glows, blurs, glass, vignettes, particles, shadows, outlines\n- rounded cards, panels inside panels\n- pills, badges, dots, \"LIVE\" stickers, small all-caps labels, emoji, icons\n- dashes, side bars, dividers and brackets as decoration\n- captions that say what is there (\"Twitch chat\"), filler (\"Grab a coffee\")\n\n## Shapes\n\nPut their values in for `THEIR_\u{2026}`. Two starting screens, one idea each: examples,\nnot shapes to copy. Their logo, if it stays sharp:\n\n```json\n{\"id\": \"starting-soon\", \"name\": \"Starting soon\", \"items\": [\n  {\"id\": \"background\", \"rect\": {\"x\": 0, \"y\": 0, \"width\": 1920, \"height\": 1080},\n   \"style\": {\"background\": \"THEIR_BACKGROUND\"}},\n  {\"source\": \"THEIR_LOGO\", \"fit\": \"contain\", \"align\": \"left\",\n   \"rect\": {\"x\": 48, \"y\": 400, \"width\": 1100, \"height\": 240}},\n  {\"id\": \"message\", \"layout\": {\"position\": \"absolute\", \"left\": 48, \"bottom\": 48},\n   \"content\": {\"kind\": \"text\", \"text\": \"Starting soon\", \"font\": \"THEIR_FONT\",\n               \"size\": 96, \"weight\": \"THEIR_WEIGHT\", \"color\": \"THEIR_TEXT\"}}]}\n```\n\nThe line, on `\"background\": \"THEIR_ACCENT\"` (`padding` keeps tight lines whole):\n\n```json\n{\"id\": \"message\", \"layout\": {\"position\": \"absolute\", \"left\": 8, \"bottom\": 0},\n \"content\": {\"kind\": \"text\", \"text\": \"Starting\\nsoon\", \"size\": 280, \"padding\": 40,\n             \"weight\": \"THEIR_WEIGHT\", \"line_height\": 1, \"color\": \"#121212\"}}\n```\n\nA name on a camera, in `#121212` or `#f2f2f2`, whichever reads better:\n\n```json\n{\"id\": \"name-plate\", \"style\": {\"background\": \"THEIR_ACCENT\"},\n \"layout\": {\"position\": \"absolute\", \"left\": 48, \"bottom\": 48, \"display\": \"flex\",\n            \"padding\": [16, 28]},\n \"children\": [{\"id\": \"name\", \"layout\": {},\n   \"content\": {\"kind\": \"text\", \"text\": \"THEIR NAME\", \"size\": 56}}]}\n```\n\nCode, camera and chat, on their background. Screen and column both run from 135\nto 945: the chat gets what the camera leaves, in its source and its rect. Mirror\nit to have the camera on its usual side:\n\n```json\n{\"sources\": [{\"id\": \"chat\", \"kind\": \"chat\", \"channel\": \"THEIRS\",\n              \"width\": 360, \"height\": 516, \"text_size\": 28}],\n \"scenes\": [{\"id\": \"coding\", \"items\": [\n   {\"source\": \"screen\", \"fit\": \"contain\",\n    \"rect\": {\"x\": 48, \"y\": 135, \"width\": 1440, \"height\": 810}},\n   {\"source\": \"camera\", \"fit\": \"cover\",\n    \"rect\": {\"x\": 1512, \"y\": 135, \"width\": 360, \"height\": 270}},\n   {\"source\": \"chat\", \"fit\": \"none\",\n    \"rect\": {\"x\": 1512, \"y\": 429, \"width\": 360, \"height\": 516}}]}]}\n```\n\n## Vertical (TikTok, Shorts, Reels)\n\nThe apps draw over the top 270, the bottom 670 and the right 130, and show the\ntitle, name and chat themselves: leave those out. The top 270 is plain background,\nthe screen starts there, and the camera runs from under it to the bottom edge with\nthe whole face above 1250:\n\n```json\n{\"vertical\": {\"width\": 1080, \"height\": 1920, \"follow_main\": true},\n \"scenes\": [{\"id\": \"coding\", \"vertical\": {\"items\": [\n   {\"id\": \"background\", \"rect\": {\"x\": 0, \"y\": 0, \"width\": 1080, \"height\": 1920},\n    \"style\": {\"background\": \"THEIR_BACKGROUND\"}},\n   {\"source\": \"screen\", \"fit\": \"cover\", \"crop\": {\"left\": 340, \"right\": 760},\n    \"rect\": {\"x\": 0, \"y\": 270, \"width\": 1080, \"height\": 480}},\n   {\"source\": \"camera\", \"fit\": \"cover\",\n    \"rect\": {\"x\": 0, \"y\": 750, \"width\": 1080, \"height\": 1170}}]}}]}\n```\n\nGive every scene one. `crop` cuts source pixels before `fit`: crop the screen\nuntil its text is 28 or larger, and the camera until the face is high enough.\n`snapshot` shows it with `\"canvas\": \"vertical\"`.\n\n## Before you say it's done\n\n1. `snapshot` at full width and read every word. Remove each item you wouldn't\n   miss.\n2. Fix what `look` in the reply lists: it was measured on the picture.\n3. Say briefly what you made, and what you left out because you didn't know it.\n"
+    "$head$SKILL_MARK${fingerprint(head, body)} -->\n$body"
+}
+
+priv fn client_skill(dir: str, remove: bool) -> str needs { std.os.Libc, std.sys.Fs } fails { CommandError } {
+    let path = std.path.join_in(std.path.host_flavor(), dir, "skills/isocast-scenes/SKILL.md")
+    let existing = client_read(path)?
+    if existing is .Some(text) && !untouched_skill(text) { return "Left $path as it is: it isn't the one Isocast wrote\n" }
+    if remove {
+        if existing.is_none() { return "" }
+        std.sys.Fs.remove(path) catch { e => fail failed("removing $path: ${e.kind.message()}") }
+        return "Removed the scene design skill at $path\n"
+    }
+    let skill = skill_text()
+    if existing != .Some(skill.clone()) { client_write(path, skill)? }
+    "Added the scene design skill at $path\n"
+}
+
+priv fn install_client(client: str, exe: str, remove: bool, skill: bool) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { CommandError }
+{
+    let home = std.sys.home_dir() ?? fail failed("cannot locate home directory")
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    let config = if std.path.OsPath.from_str(xdg).is_absolute() { xdg.clone() } else { std.path.join_in(std.path.host_flavor(), home, ".config") }
+    let folder = std.path.join_in(std.path.host_flavor(), config, "opencode")
+    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? std.path.join_in(std.path.host_flavor(), home, ".codex")
+    let (label, path) = match client {
+        "opencode" => {
+            let jsonc = std.path.join_in(std.path.host_flavor(), folder, "opencode.jsonc")
+            ("OpenCode", if (try std.sys.Fs.stat(jsonc)).is_ok() { jsonc } else { std.path.join_in(std.path.host_flavor(), folder, "opencode.json") })
+        },
+        "claude" => ("Claude Code", std.path.join_in(std.path.host_flavor(), home, ".claude.json")),
+        "cursor" => ("Cursor", std.path.join_in(std.path.host_flavor(), home, ".cursor/mcp.json")),
+        "codex" => ("Codex", std.path.join_in(std.path.host_flavor(), codex, "config.toml")),
+        _ => fail invalid_arg("unknown client"),
+    }
+    let target = config_target(path)?
+    let before = client_read(target)? ?? ""
+    let updated = if client == "codex" { edit_codex(before, exe, remove)? } else { edit_json(before, client, exe, remove)? }
+    if before != updated { client_write(target, updated)? }
+    let message = if !remove { "Installed Isocast MCP for $label in $path\n" }
+        else if before == updated { "No Isocast MCP for $label in $path\n" }
+        else { "Took Isocast MCP for $label out of $path\n" }
+    if skill && (client == "opencode" || client == "claude") {
+        let dir = if client == "opencode" { folder } else { std.path.join_in(std.path.host_flavor(), home, ".claude") }
+        message.push(client_skill(dir, remove)?)
+    }
+    stdout_str(message)
+}
+
+test "only unedited scene skills belong to the installer" {
+    let saved = skill_text()
+    assert untouched_skill(saved)
+    assert !untouched_skill("$saved\nmanual change")
+    assert fingerprint("", "") == "cbf29ce484222325"
+}

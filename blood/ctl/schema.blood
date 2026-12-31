@@ -1,0 +1,181 @@
+/// Read the same schema graph served by `api spec`. Keep component references
+/// resolvable when `setup schema` is piped into a standalone validator.
+namespace isocast_ctl
+
+priv fn setup_schema(pretty: bool) -> u8 needs { std.os.Libc } fails { CommandError } {
+    let data = offline_spec()?
+    let doc = std.json.Doc.parse_bytes(data) ?? fail failed("invalid API spec")
+    let components = doc.root().get("components") ?? fail failed("missing components")
+    let schemas = components.get("schemas") ?? fail failed("missing schemas")
+    let setup = schemas.get("Setup") ?? fail failed("missing Setup schema")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"title\":\"Setup\",\"components\":{\"schemas\":")
+    out.push_bytes(schemas.raw_bytes())
+    out.push_str("},")
+    let raw = setup.raw_bytes()
+    out.push_bytes(raw[1..raw.len()])
+    spec_json(out.view_of(), pretty)?
+}
+
+priv fn schema_type(n: std.json.DocNode, kind: str) -> bool {
+    match kind {
+        "integer" => n.as_i64().is_some() || n.as_u64().is_some(),
+        "number" => n.is_number(),
+        "object" => n.is_object(),
+        "array" => n.is_array(),
+        "string" => n.is_str(),
+        "boolean" => n.is_bool(),
+        "null" => n.is_null(),
+        _ => false,
+    }
+}
+
+/// Validate the structural subset used in Setup: references, tagged and
+/// nullable unions, required members, enums, constants, bounds and arrays.
+/// Stop at the first error. A running engine supplies semantic issues instead.
+priv fn structural(n: std.json.DocNode, rule: std.json.DocNode, schemas: std.json.DocNode,
+    path: str, depth: u64, mut budget: u64) -> str
+{
+    if depth > 128 || budget == 0 { return "$path: validation limit exceeded" }
+    budget -= 1
+    if rule.as_bool() is .Some(ok) { return if ok { "" } else { "$path: unexpected field" } }
+    if rule.get(r#"$ref"#) is .Some(reference) {
+        let key = (reference.as_str() ?? "").strip_prefix("#/components/schemas/") ?? return "$path: unsupported reference"
+        let target = schemas.get(key) ?? return "$path: missing schema $key"
+        return structural(n, target, schemas, path, depth + 1, mut budget)
+    }
+    if rule.get("type") is .Some(kind) {
+        let valid = schema_type(n, kind.as_str() ?? "")
+        if kind.is_array() {
+            let it = kind.elems()
+            while it.next(kind) is .Some(k) { if schema_type(n, k.as_str() ?? "") { valid = true; break } }
+        }
+        if !valid { return "$path: expected ${std.json.encode(kind.to_value())}" }
+    }
+    if rule.get("const") is .Some(v) && n.to_value() != v.to_value() { return "$path: invalid constant" }
+    if rule.get("enum") is .Some(options) {
+        let it = options.elems()
+        let found = false
+        while it.next(options) is .Some(v) { if v.to_value() == n.to_value() { found = true; break } }
+        if !found { return "$path: expected one of ${std.json.encode(options.to_value())}" }
+    }
+    if n.as_f64() is .Some(number) {
+        if rule.get("minimum") is .Some(lo) && lo.as_f64() is .Some(low) && number < low { return "$path: below minimum" }
+        if rule.get("maximum") is .Some(hi) && hi.as_f64() is .Some(high) && number > high { return "$path: above maximum" }
+    }
+    if n.is_object() {
+        if rule.get("required") is .Some(keys) {
+            let it = keys.elems()
+            while it.next(keys) is .Some(k) {
+                let key = k.as_str() ?? ""
+                if n.get(key).is_none() { return "$path.$key: required" }
+            }
+        }
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let key = f.key_str()
+            if rule.get("properties") is .Some(props) && props.get(key) is .Some(child) {
+                let issue = structural(f.value, child, schemas, "$path.$key", depth + 1, mut budget)
+                if !issue.is_empty() { return issue }
+            } else if rule.get("additionalProperties") is .Some(extra) {
+                let issue = structural(f.value, extra, schemas, "$path.$key", depth + 1, mut budget)
+                if !issue.is_empty() { return issue }
+            }
+        }
+    } else if n.is_array() && rule.get("items") is .Some(child) {
+        let it = n.elems()
+        let i = 0u64
+        while it.next(n) is .Some(v) {
+            let issue = structural(v, child, schemas, "$path[$i]", depth + 1, mut budget)
+            if !issue.is_empty() { return issue }
+            i += 1
+        }
+    }
+    for op in ["allOf", "anyOf", "oneOf"] {
+        if rule.get(op) is .Some(variants) {
+            let it = variants.elems()
+            let passed = false
+            while it.next(variants) is .Some(v) {
+                let issue = structural(n, v, schemas, path, depth + 1, mut budget)
+                if op == "allOf" && !issue.is_empty() { return issue }
+                if op != "allOf" && issue.is_empty() { passed = true; break }
+            }
+            if op != "allOf" && !passed { return "$path: invalid kind or fields" }
+        }
+    }
+    ""
+}
+
+priv fn offline_issue(setup: std.json.Value) -> str fails { CommandError } {
+    let data = offline_spec()?
+    let doc = std.json.Doc.parse_bytes(data) ?? fail failed("invalid API spec")
+    let components = doc.root().get("components") ?? fail failed("missing components")
+    let schemas = components.get("schemas") ?? fail failed("missing schemas")
+    let rule = schemas.get("Setup") ?? fail failed("missing Setup schema")
+    let d = std.json.Doc.parse(std.json.encode(setup)) ?? fail failed("invalid setup")
+    let budget = 500000u64
+    let issue = structural(d.root(), rule, schemas, "setup", 0, mut budget)
+    if !issue.is_empty() { return issue }
+    if j_u64(d.root(), "version", 0) != 1 { return "setup.version: expected 1" }
+    if d.root().get("canvas") is .Some(c) {
+        for key in ["width", "height"] {
+            let n = j_u64(c, key, 0)
+            if n < 16 || n > 8192 || n % 2 != 0 { return "setup.canvas.$key: expected an even size from 16 to 8192" }
+        }
+        let fps = j_u64(c, "fps", 0)
+        if fps == 0 || fps > 240 { return "setup.canvas.fps: expected 1 to 240" }
+    }
+    ""
+}
+
+priv fn setup_check(mut ctx: Ctx, path: str) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CommandError }
+{
+    ctx.conn.autostart = false
+    let issues: Vec<std.json.Value> = []
+    let setup = change_input(mut ctx, "setup", path) catch {
+        e => {
+            issues.push(object([("path", js(path)), ("message", js(e.message))]))
+            std.json.Value.Null
+        },
+    }
+    if issues.is_empty() {
+        match conn_ensure(mut ctx.conn) {
+            .Ok(_) => {
+                let p = Params {}
+                arg_put(mut p, "setup", setup)
+                let r = rpc_request(mut ctx, "plan", p, "")?
+                if r.ok {
+                    let d = std.json.Doc.parse_bytes(r.result.view_of()) ?? fail failed("unreadable plan")
+                    if d.root().get("problems") is .Some(problems) { issues = items(problems.to_value()) }
+                    else if d.root().get("issues") is .Some(found) { issues = items(found.to_value()) }
+                    else { fail failed("plan: missing problems") }
+                } else { issues.push(object([("path", js(path)), ("message", js(r.err))])) }
+            },
+            .Err(_) => {
+                let issue = offline_issue(setup)?
+                if !issue.is_empty() { issues.push(object([("path", js(path)), ("message", js(issue))])) }
+            },
+        }
+    }
+    let valid = issues.is_empty()
+    if ctx.g.json {
+        let result = object([("valid", jb(valid)), ("issues", array(issues.view_of())), ("setup", setup), ("capacity", .Null)])
+        let rc = emit_json(mut ctx, std.bytes.of_str(std.json.encode(result)).view_of(), false)
+        if rc != EXIT_OK { return rc }
+    } else if valid {
+        let canvas = field(setup, "canvas")
+        return emit_text(mut ctx, "${text(setup, "name")} - ${field(canvas, "width")}x${field(canvas, "height")} @ ${field(canvas, "fps")} fps\n")
+    } else {
+        for issue in issues { stderr_line(scrub_text(ctx.scrub, "${text(issue, "path")}: ${text(issue, "message")}")) }
+    }
+    if valid { EXIT_OK } else { EXIT_ERR }
+}
+
+test "offline checks use the embedded Setup schema including references and tagged source kinds" {
+    let good = std.json.Doc.parse(r#"{"version":1,"name":"Demo","canvas":{"width":640,"height":480,"fps":24},"sources":[{"id":"test","kind":"test_pattern"}],"recording":{"folder":".","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert offline_issue(good.root().to_value())?.is_empty()
+    let bad = std.json.Doc.parse(std.json.encode(good.root().to_value()).replace("test_pattern", "unknown_kind"))?
+    assert !offline_issue(bad.root().to_value())?.is_empty()
+}
