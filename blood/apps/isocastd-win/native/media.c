@@ -1,0 +1,416 @@
+// Local clips are pulled by the media worker. Separate readers let the
+// picture and the mixer advance independently, with one picture of lookahead
+// and a short PCM history shared by the program and stream mixers.
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include "../../../pkg/frame/dxgi/include/blood_dxgi.h"
+
+enum { LIMIT = 8, CACHE = 65536 };
+// One outstanding read per track. MF owns a callback reference while the
+// read is pending; a late completion never touches a released clip or TLS.
+typedef struct {
+    IMFSourceReaderCallback iface;
+    LONG refs;
+    HANDLE ready;
+    HRESULT status;
+    DWORD flags;
+    LONGLONG pts;
+    IMFSample *sample;
+} Completion;
+
+static ULONG STDMETHODCALLTYPE retain(IMFSourceReaderCallback *self) {
+    return (ULONG)InterlockedIncrement(&((Completion *)self)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE drop(IMFSourceReaderCallback *self) {
+    Completion *r = (Completion *)self;
+    ULONG n = (ULONG)InterlockedDecrement(&r->refs);
+    if (!n) {
+        if (r->sample) IMFSample_Release(r->sample);
+        if (r->ready) CloseHandle(r->ready);
+        free(r);
+    }
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE query(IMFSourceReaderCallback *self, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IMFSourceReaderCallback)) return E_NOINTERFACE;
+    retain(self);
+    *out = self;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE complete(IMFSourceReaderCallback *self, HRESULT hr, DWORD stream,
+                                          DWORD flags, LONGLONG pts, IMFSample *sample) {
+    (void)stream;
+    Completion *r = (Completion *)self;
+    if (sample) IMFSample_AddRef(sample);
+    r->status = hr;
+    r->flags = flags;
+    r->pts = pts;
+    r->sample = sample;
+    SetEvent(r->ready);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE flushed(IMFSourceReaderCallback *self, DWORD stream) {
+    (void)self;
+    (void)stream;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE event(IMFSourceReaderCallback *self, DWORD stream, IMFMediaEvent *e) {
+    (void)self;
+    (void)stream;
+    (void)e;
+    return S_OK;
+}
+
+static IMFSourceReaderCallbackVtbl callbacks = {query, retain, drop, complete, flushed, event};
+
+typedef struct {
+    IMFSourceReader *reader;
+    Completion *read;
+    IMFSample *next;
+    int64_t at, last;
+    bool eof;
+} Track;
+typedef struct {
+    UINT w, h, x, y, rows;
+    LONG stride;
+} Layout;
+
+typedef struct {
+    Track video, audio;
+    int64_t length, from, until;
+    double speed;
+    bool loop, com, mf;
+    UINT w, h;
+    Layout layout;
+    uint64_t token;
+    ID3D11Texture2D *image;
+    float *pcm;
+} Clip;
+static _Thread_local Clip clips[LIMIT];
+
+static void close_track(Track *t) {
+    if (t->next) IMFSample_Release(t->next);
+    if (t->reader) IMFSourceReader_Release(t->reader);
+    if (t->read) drop(&t->read->iface);
+}
+
+static void close_clip(Clip *c) {
+    if (c->token) blood_dxgi_unbind(c->token);
+    if (c->image) ID3D11Texture2D_Release(c->image);
+    close_track(&c->audio);
+    close_track(&c->video);
+    free(c->pcm);
+    if (c->mf) MFShutdown();
+    if (c->com) CoUninitialize();
+    *c = (Clip){0};
+}
+
+void iso_clips_close(void) {
+    for (unsigned i=0; i<LIMIT; i++) close_clip(&clips[i]);
+    blood_dxgi_free_bank(19000);
+}
+
+static bool checked_format(Clip *c, bool video) {
+    IMFMediaType *actual = NULL;
+    Track *t = video ? &c->video : &c->audio;
+    DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+    if (FAILED(IMFSourceReader_GetCurrentMediaType(t->reader, stream, &actual))) return false;
+    bool ok = false;
+    GUID sub;
+    if (FAILED(IMFMediaType_GetGUID(actual, &MF_MT_SUBTYPE, &sub))) goto done;
+    if (video) {
+        UINT64 size;
+        UINT32 pitch;
+        if (!IsEqualGUID(&sub, &MFVideoFormat_RGB32) || FAILED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_SIZE, &size))) goto done;
+        // The first decode can report a padded coded size (e.g. 180 to
+        // 192 lines). Honor the visible aperture instead of scaling padding.
+        UINT w = (UINT)(size>>32), h = (UINT)size;
+        if (!w || !h || w > 8192 || h > 8192 || (uint64_t)w*h > 16777216) goto done;
+        Layout layout = {w, h, 0, 0, h, -(LONG)(4*w)};
+        if (SUCCEEDED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &pitch))) layout.stride = (LONG)pitch;
+        MFVideoArea area;
+        UINT32 bytes;
+        if (SUCCEEDED(IMFMediaType_GetBlob(actual, &MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&area, sizeof area, &bytes)) ||
+            SUCCEEDED(IMFMediaType_GetBlob(actual, &MF_MT_GEOMETRIC_APERTURE, (BYTE *)&area, sizeof area, &bytes))) {
+            if (bytes != sizeof area || area.OffsetX.value < 0 || area.OffsetY.value < 0 ||
+                area.Area.cx < 1 || area.Area.cy < 1) goto done;
+            layout.x = (UINT)area.OffsetX.value;
+            layout.y = (UINT)area.OffsetY.value;
+            layout.w = (UINT)area.Area.cx;
+            layout.h = (UINT)area.Area.cy;
+            if (layout.x+layout.w > w || layout.y+layout.h > h) goto done;
+        }
+        c->layout = layout;
+    } else {
+        UINT32 rate, channels;
+        if (!IsEqualGUID(&sub, &MFAudioFormat_Float) ||
+            FAILED(IMFMediaType_GetUINT32(actual, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate)) || rate != 48000 ||
+            FAILED(IMFMediaType_GetUINT32(actual, &MF_MT_AUDIO_NUM_CHANNELS, &channels)) || channels != 2) goto done;
+    }
+    ok = true;
+done:
+    IMFMediaType_Release(actual);
+    return ok;
+}
+
+static bool open_track(Clip *c, const WCHAR *path, bool video) {
+    Track *t = video ? &c->video : &c->audio;
+    DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+    IMFAttributes *attrs = NULL;
+    IMFMediaType *type = NULL;
+    PROPVARIANT length = {0};
+    bool ok = false;
+    t->last = -1;
+    t->read = calloc(1, sizeof(*t->read));
+    if (!t->read) return false;
+    t->read->iface.lpVtbl = &callbacks;
+    t->read->refs = 1;
+    t->read->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!t->read->ready || FAILED(MFCreateAttributes(&attrs, 3)) ||
+        FAILED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&t->read->iface)) ||
+        FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE)) ||
+        (video && FAILED(IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE))) ||
+        FAILED(MFCreateSourceReaderFromURL(path, attrs, &t->reader)) ||
+        FAILED(IMFSourceReader_SetStreamSelection(t->reader, MF_SOURCE_READER_ALL_STREAMS, FALSE)) ||
+        FAILED(IMFSourceReader_SetStreamSelection(t->reader, stream, TRUE)) ||
+        FAILED(IMFSourceReader_GetPresentationAttribute(t->reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &length)) ||
+        length.vt != VT_UI8 || !length.uhVal.QuadPart || length.uhVal.QuadPart > (INT64_MAX-5000000)/48000 ||
+        FAILED(MFCreateMediaType(&type))) goto done;
+    c->length = (int64_t)((length.uhVal.QuadPart*48000+5000000)/10000000);
+    if (!c->length || FAILED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, video ? &MFMediaType_Video : &MFMediaType_Audio)) ||
+        FAILED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, video ? &MFVideoFormat_RGB32 : &MFAudioFormat_Float))) goto done;
+    if (!video) {
+        if (FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, 2)) ||
+            FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)) ||
+            FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 32)) ||
+            FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)) ||
+            FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 384000))) goto done;
+    }
+    if (FAILED(IMFSourceReader_SetCurrentMediaType(t->reader, stream, NULL, type)) || !checked_format(c, video)) goto done;
+    if (!video && !(c->pcm = calloc(CACHE, 2*sizeof(float)))) goto done;
+    ok = true;
+done:
+    PropVariantClear(&length);
+    if (attrs) IMFAttributes_Release(attrs);
+    if (type) IMFMediaType_Release(type);
+    return ok;
+}
+
+bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loop, bool audio) {
+    WCHAR path[4096];
+    if (i >= LIMIT || clips[i].mf || !src || n < 4 || n > 16384 || memchr(src, 0, n) ||
+        !(speed > 0 && speed <= 8)) return false;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path)-1);
+    if (len < 4 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
+    path[len] = 0;
+    WCHAR root[] = {path[0], ':', '\\', 0};
+    const WCHAR *ext = wcsrchr(path, '.');
+    if (!ext || wcschr(path+2, ':') || GetDriveTypeW(root) == DRIVE_REMOTE ||
+        (GetFileAttributesW(path) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    bool wav = !_wcsicmp(ext, L".wav");
+    if (wav ? !audio : (_wcsicmp(ext, L".mp4") && _wcsicmp(ext, L".mov") && _wcsicmp(ext, L".m4v"))) return false;
+    Clip *c = &clips[i];
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
+    c->com = SUCCEEDED(hr);
+    c->mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
+    c->speed = speed;
+    c->loop = loop;
+    if (!c->mf || (!wav && !open_track(c, path, true)) || (audio && !open_track(c, path, false))) {
+        close_clip(c);
+        return false;
+    }
+    return true;
+}
+
+static bool seek(Track *t, int64_t pos) {
+    PROPVARIANT v = {0};
+    v.vt = VT_I8;
+    v.hVal.QuadPart = pos*10000000/48000;
+    if (t->next) IMFSample_Release(t->next);
+    t->next = NULL;
+    t->eof = false;
+    return SUCCEEDED(IMFSourceReader_SetCurrentPosition(t->reader, &GUID_NULL, &v));
+}
+
+static bool pull(Clip *c, Track *t, DWORD stream) {
+    for (int k=0; k<16 && !t->eof && !t->next; k++) {
+        // Synchronous ReadSample can wait forever on the media thread.
+        // A missed completion must unwind the take so stop can finish.
+        Completion *r = t->read;
+        if (FAILED(IMFSourceReader_ReadSample(t->reader, stream, 0, NULL, NULL, NULL, NULL)) ||
+            WaitForSingleObject(r->ready, 1000) != WAIT_OBJECT_0 || FAILED(r->status)) return false;
+        DWORD flags = r->flags;
+        LONGLONG pts = r->pts;
+        t->next = r->sample;
+        r->sample = NULL;
+        if ((flags & MF_SOURCE_READERF_ERROR) ||
+            ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !checked_format(c, t == &c->video)) ||
+            pts < -100000000 || pts > (INT64_MAX-5000000)/48000) return false;
+        t->eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+        t->at = (pts*48000+5000000)/10000000;
+    }
+    return t->next || t->eof;
+}
+
+static void advance(Track *t) {
+    IMFSample_Release(t->next);
+    t->next = NULL;
+}
+
+// MF RGB32 is BGRX. Normalize bottom-up DIBs, padding and the undefined
+// alpha byte before handing an immutable frame to the compositor.
+static bool upload(Clip *c, IMFSample *sample, Layout src) {
+    IMFMediaBuffer *buf = NULL;
+    IMF2DBuffer2 *plane = NULL;
+    BYTE *top = NULL, *base = NULL, *pixels = NULL;
+    LONG stride = src.stride;
+    DWORD len = 0;
+    bool ok = false, locked = false;
+    if (FAILED(IMFSample_ConvertToContiguousBuffer(sample, &buf))) return false;
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&plane))) {
+        if (FAILED(IMF2DBuffer2_Lock2DSize(plane, MF2DBuffer_LockFlags_Read, &top, &stride, &base, &len))) goto done;
+        locked = true;
+    } else {
+        if (FAILED(IMFMediaBuffer_Lock(buf, &base, NULL, &len))) goto done;
+        locked = true;
+        if (llabs((long long)stride)*src.rows > len) goto done;
+        top = stride < 0 ? base-(ptrdiff_t)(src.rows-1)*stride : base;
+    }
+    if (!base || !top || (uintptr_t)top < (uintptr_t)base ||
+        (uintptr_t)top-(uintptr_t)base >= len || llabs((long long)stride) < 4*(src.x+src.w) ||
+        llabs((long long)stride) > 65536) goto done;
+    int64_t first = (int64_t)((uintptr_t)top-(uintptr_t)base)+(int64_t)src.y*stride+src.x*4;
+    int64_t last = first+(int64_t)(src.h-1)*stride;
+    if (min(first,last) < 0 || max(first,last)+4*src.w > len) goto done;
+    pixels = malloc((size_t)src.w*src.h*4);
+    if (!pixels) goto done;
+    for (UINT y=0; y<src.h; y++) {
+        BYTE *row = pixels+(size_t)y*src.w*4;
+        memcpy(row, base+first+(ptrdiff_t)y*stride, (size_t)src.w*4);
+        for (UINT x=0; x<src.w; x++) row[x*4+3] = 255;
+    }
+    ID3D11Device *dev;
+    ID3D11DeviceContext *ctx;
+    if (blood_dxgi_acquire(0, &dev, &ctx)) goto done;
+    D3D11_TEXTURE2D_DESC desc = {src.w, src.h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0},
+        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA data = {pixels, 4*src.w, 0};
+    ID3D11Texture2D *tex = NULL;
+    ok = SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, &data, &tex));
+    blood_dxgi_release();
+    if (ok) {
+        if (c->image) ID3D11Texture2D_Release(c->image);
+        c->image = tex;
+        c->w = src.w;
+        c->h = src.h;
+    }
+done:
+    if (locked && plane) IMF2DBuffer2_Unlock2D(plane);
+    else if (locked) IMFMediaBuffer_Unlock(buf);
+    if (plane) IMF2DBuffer2_Release(plane);
+    IMFMediaBuffer_Release(buf);
+    free(pixels);
+    return ok;
+}
+
+bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w, UINT *h) {
+    if (i >= LIMIT || !fps || !w || !h || !clips[i].video.reader || slot > UINT32_MAX) return false;
+    Clip *c = &clips[i];
+    Track *t = &c->video;
+    int64_t pos = (int64_t)((slot+0.5)*48000*c->speed/fps);
+    pos = c->loop ? pos%c->length : min(pos,c->length-1);
+    if (pos < t->last || pos-t->last > 48000) {
+        if (!seek(t, pos)) return false;
+        // Do not hold the last frame of a prior loop during decoder preroll.
+        if (c->image) ID3D11Texture2D_Release(c->image);
+        c->image = NULL;
+    }
+    t->last = pos;
+    IMFSample *best = NULL;
+    Layout layout = {0};
+    bool ok = true;
+    for (int k=0; k<256; k++) {
+        if (!pull(c, t, MF_SOURCE_READER_FIRST_VIDEO_STREAM)) { ok = false; break; }
+        if (!t->next || (t->at > pos && (best || c->image))) break;
+        if (best) IMFSample_Release(best);
+        best = t->next;
+        layout = c->layout;
+        t->next = NULL;
+    }
+    if (ok && best) ok = upload(c, best, layout);
+    if (best) IMFSample_Release(best);
+    if (!ok || !c->image) return false;
+    if (c->token) blood_dxgi_unbind(c->token);
+    c->token = 0;
+    if (blood_dxgi_bind_external(token, c->image)) return false;
+    c->token = token;
+    *w = c->w;
+    *h = c->h;
+    return true;
+}
+
+static bool fill(Clip *c, int64_t pos) {
+    Track *t = &c->audio;
+    if (pos < c->from || pos-c->until > 48000) {
+        if (!seek(t, pos)) return false;
+        c->from = c->until = pos;
+    }
+    for (int k=0; k<256; k++) {
+        if (!pull(c, t, MF_SOURCE_READER_FIRST_AUDIO_STREAM)) return false;
+        if (!t->next || t->at > pos) return true;
+        IMFMediaBuffer *buf = NULL;
+        if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
+        BYTE *p = NULL;
+        DWORD len = 0;
+        HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
+        bool ok = SUCCEEDED(hr) && len && len%8 == 0 && len <= 16*1024*1024;
+        int64_t end = t->at+len/8;
+        if (ok && pos < end) {
+            int64_t base = max(t->at, pos-2048);
+            if (llabs(t->at-c->until) > 1 || base > c->until) c->from = base;
+            c->until = min(end,base+CACHE);
+            c->from = max(c->from,c->until-CACHE);
+            for (int64_t j=base; j<c->until; j++) {
+                memcpy(&c->pcm[2*((uint64_t)j%CACHE)], p+(j-t->at)*8, 8);
+            }
+        }
+        if (SUCCEEDED(hr)) IMFMediaBuffer_Unlock(buf);
+        IMFMediaBuffer_Release(buf);
+        if (!ok) return false;
+        if (pos >= end || c->until >= end) advance(t);
+        if (pos < end) return true;
+    }
+    return false;
+}
+
+// The graph uses two planes, the decoder produces interleaved stereo.
+bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
+    if (i >= LIMIT || !out || n != 256 || !clips[i].audio.reader || start > UINT64_C(1000000000000)) return false;
+    Clip *c = &clips[i];
+    for (size_t j=0; j<128; j++) {
+        int64_t pos = (int64_t)((start+j)*c->speed);
+        if (c->loop) pos %= c->length;
+        if (pos < c->length && (pos < c->from || pos >= c->until) && !fill(c, pos)) return false;
+        for (unsigned ch=0; ch<2; ch++) {
+            float value = pos >= c->from && pos < c->until && pos < c->length ? c->pcm[2*(pos%CACHE)+ch] : 0;
+            out[ch*128+j] = isfinite(value) ? value : 0;
+        }
+    }
+    return true;
+}

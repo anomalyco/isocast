@@ -1,6 +1,21 @@
 namespace isocastd_win
 
 priv shareable extern service Native {
+    fn ring_open(name: [u8]) -> bool = "iso_ring_open"
+    fn ring_receive() = "iso_ring_receive"
+    fn ring_close() = "iso_ring_close"
+    fn ring_alloc(bank: u16, slots: u16, w: u32, h: u32) -> bool = "iso_ring_alloc"
+    fn ring_offer(index: u32, pid: u64, ticket: [u8], slots: u16) -> bool = "iso_ring_offer"
+    fn ring_write(token: u64, begin: bool) -> bool = "iso_ring_write"
+    fn camera_start(generation: u64, width: u32, height: u32, fps: u32) -> bool = "iso_camera_start"
+    fn camera_status(mut sent: u64, mut dropped: u64) -> u64 = "iso_camera_status"
+    fn camera_stop() = "iso_camera_stop"
+    fn camera_unbind() = "iso_camera_unbind"
+    fn camera_frame(generation: u64, token: u64, pts: i64) -> bool = "iso_camera_frame"
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool = "iso_clip_open"
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool = "iso_clip_frame"
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool = "iso_clip_pcm"
+    fn clips_close() = "iso_clips_close"
     fn browser_open(i: u32, w: u32, h: u32, fps: u32, flags: u32, page: [u8], origin: i64, now: i64) -> bool = "iso_browser_open"
     fn browser_frame(i: u32, op: u32, mut pixels: [u8]) -> i64 = "iso_browser_frame"
     fn browser_pcm(i: u32, pos: i64, mut dst: [f32]) = "iso_browser_pcm"
@@ -36,7 +51,7 @@ priv shareable extern service Native {
     fn signals(path: [u8]) -> bool = "iso_signals"
 }
 
-priv layer Live: isocastd_core.Host needs { Native, capture.mf.Sys, capture.wgc.Sys, capture.dxgi.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
+priv layer Live: isocastd_core.Host needs { Native, frame.dxgi.Sys, capture.mf.Sys, capture.wgc.Sys, capture.dxgi.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
         if cameras {
@@ -56,7 +71,32 @@ priv layer Live: isocastd_core.Host needs { Native, capture.mf.Sys, capture.wgc.
     }
     fn os_rpc(method: str, params: str) -> str {
         if method == "permissions" || method == "request_permissions" { return std.json.encode(Native.os_probe(0)) }
-        if method == "virtual_camera_status" { return std.json.encode(Native.os_probe(1)) }
+        if method == "virtual_camera_status" || method == "virtual_camera_start" || method == "virtual_camera_stop" {
+            let args = std.json.Value.parse(params) ?? .Null
+            if method == "virtual_camera_stop" { Native.camera_stop() }
+            if method == "virtual_camera_start" {
+                if !isocast.proto.flag(args, "local", false) {
+                    return "{\"code\":-32000,\"message\":\"Start the camera from a local connection.\"}"
+                }
+                if !Native.camera_start(isocast.proto.number(args, "generation", 0), isocast.proto.dimension(args, "width", 0),
+                    isocast.proto.dimension(args, "height", 0), isocast.proto.dimension(args, "fps", 0)) {
+                    return "{\"code\":-32000,\"message\":\"Cannot create the NV12 camera mapping. Check the frame size and rate.\"}"
+                }
+            }
+            let sent = 0u64
+            let dropped = 0u64
+            let generation = Native.camera_status(mut sent, mut dropped)
+            let flags = Native.os_probe(1)
+            let info = isocast.proto.object([
+                ("transport", isocast.proto.string("shm-win")), ("state", isocast.proto.string(if generation == 0 { "stopped" } else { "running" })),
+                ("frames_sent", isocast.proto.value(sent)), ("frames_dropped", isocast.proto.value(dropped)),
+                ("directshow_registered", isocast.proto.value(flags == 3)),
+                ("mapping", isocast.proto.string(if generation == 0 { "" } else { "Local\\isocast-vcam-${Native.pid()}-$generation" })),
+                ("unavailable_reason", isocast.proto.string(if flags == 3 { "DirectShow registration found; filter compatibility is unverified." }
+                    else { "The DirectShow camera is not registered for both architectures. Only the shared-memory publisher is available." })),
+            ])
+            return info.encode()
+        }
         if method != "open_permission_settings" { return "" }
         let permission = isocast.proto.text(std.json.Value.parse(params) ?? .Null, "permission", "")
         let action = match permission {
@@ -65,11 +105,10 @@ priv layer Live: isocastd_core.Host needs { Native, capture.mf.Sys, capture.wgc.
         }
         std.json.encode(Native.os_probe(action))
     }
-    fn camera_frame(_generation: u64, _token: u64, _pts: i64) -> bool { false }
-    // Shared handles need a trusted requester and revocation protocol.
-    fn ring_open(_name: [u8]) -> bool { false }
-    fn ring_close() { () }
-    fn ring_receive() { () }
+    fn camera_frame(generation: u64, token: u64, pts: i64) -> bool { Native.camera_frame(generation, token, pts) }
+    fn ring_open(name: [u8]) -> bool { Native.ring_open(name) }
+    fn ring_close() { Native.ring_close() }
+    fn ring_receive() { Native.ring_receive() }
     // Scripted display injection is separate from live DXGI capture.
     fn screen_bind(_token: u64, _config: [u8], mut _width: u32, mut _height: u32) -> bool { false }
     // No Opus encoder for viewer audio.
@@ -100,11 +139,14 @@ priv layer Live: isocastd_core.Host needs { Native, capture.mf.Sys, capture.wgc.
     fn browser_pcm(i: u32, pos: i64, mut dst: [f32]) { Native.browser_pcm(i, pos, mut dst) }
     fn browser_public(host: [u8]) -> bool { Native.browser_public(host) }
     fn decode(_kind: u32, _stream: u32, _stamp: i64, _data: [u8], _token: u64) -> u64 { 0 }
-    // No local clip decoder or PCM reader.
-    fn clip_open(_i: u32, _path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool { false }
-    fn clip_frame(_i: u32, _token: u64, _slot: u64, _fps: u32, mut _width: u32, mut _height: u32) -> bool { false }
-    fn clip_pcm(_i: u32, _start: u64, mut _dst: [f32]) -> bool { false }
-    fn clips_close() { () }
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool {
+        Native.clip_open(i, path, speed, looping, audio)
+    }
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
+        Native.clip_frame(i, token, slot, fps, mut width, mut height)
+    }
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool { Native.clip_pcm(i, start, mut dst) }
+    fn clips_close() { Native.clips_close() }
     fn publish(source: [u8], dest: [u8]) -> bool { Native.publish(source, dest) }
     fn save_png(path: [u8], data: [u8]) -> bool {
         let text = std.text.from_utf8_slice(data) ?? return false
@@ -134,7 +176,7 @@ priv layer Live: isocastd_core.Host needs { Native, capture.mf.Sys, capture.wgc.
         Native.wake(slot, us, slept, wait_us, media_us)
     }
     fn policy_default() -> bool { false }
-    fn activity(_start: bool) { () }
+    fn activity(start: bool) { if !start { let _ = frame.dxgi.Sys.free_bank(19804) } }
     fn gpu(ns: u64) { Native.gpu(ns) }
     fn quantile(stage: u32, percentile: u32) -> u64 { Native.quantile(stage, percentile) }
     fn unlink(path: [u8]) { Native.unlink(path) }
