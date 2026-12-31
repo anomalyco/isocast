@@ -1,0 +1,91 @@
+namespace isocastd_linux
+
+// The surface service is issued before the core opens Vulkan. Defer each
+// opaque allocation to the first execute, when the borrowed engine is live.
+// Subsequent generations import duplicates of the same allocation.
+priv layer Direct(issuer: compositor.Engine.Issuer): compositor.Compositor
+    needs { compositor.vulkan.Sys, std.sys.Fs, frame.dmabuf.Registry } {
+    fn capabilities() -> compositor.BackendCaps fails { compositor.Error } {
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.capabilities()? }
+    }
+    fn open(config: compositor.Config) -> compositor.Engine fails { compositor.Error } {
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.open(config)? }
+    }
+    fn execute(mut e: compositor.Engine, plan: compositor.FramePlan) -> compositor.FrameResult fails { compositor.Error } {
+        for out in plan.outputs {
+            let spec = out.spec
+            if out.route is .Passthrough { continue }
+            if spec.format != .Nv12 && spec.format != .P010 { continue }
+            if (try frame.dmabuf.Registry.plane_info(spec.target_token, 0)).is_err() {
+                compositor.vulkan.export_surface(mut e, issuer, spec.target_token, spec.width, spec.height, spec.format, .OpaqueFd)?
+            }
+        }
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.execute(mut e, plan)? }
+    }
+    fn poll_fence(mut e: compositor.Engine, fence: u64) -> bool fails { compositor.Error } {
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.poll_fence(mut e, fence)? }
+    }
+    fn wait_fence(mut e: compositor.Engine, fence: u64) fails { compositor.Error } {
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.wait_fence(mut e, fence)? }
+    }
+    fn close(move e: compositor.Engine) {
+        provide { compositor.vulkan.LiveIssued(issuer) } { compositor.Compositor.close(move e) }
+    }
+}
+
+priv layer Gpu(issuer: compositor.Engine.Issuer, kind: Driver): isocastd_core.Surfaces
+    needs { Native, frame.dmabuf.Registry, compositor.Compositor, compositor.vulkan.Sys } {
+    fn alloc_bank(bank: u16, slots: u16, w: u32, h: u32, format: frame.PixelFormat, color: frame.ColorInfo) fails { isocastd_core.SurfaceError } {
+        if kind is .Nv && (format == .Nv12 || format == .P010) {
+            if !Native.reserve(bank, slots) { fail .Unavailable }
+            return
+        }
+        frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, slots, w, h, format, color)) ?? fail .Unavailable
+    }
+    fn free_bank(bank: u16) fails { isocastd_core.SurfaceError } {
+        if !Native.free_bank(bank) { fail .Unavailable }
+    }
+    fn activate(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        if !Native.activate(token.bits()) { fail .Unavailable }
+    }
+    fn deactivate(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        if !Native.deactivate(token.bits()) { fail .Unavailable }
+    }
+    fn unbind(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        if !Native.unbind(token.bits()) { fail .Unavailable }
+    }
+    fn alias_external(dst: frame.Token, src: frame.Token) fails { isocastd_core.SurfaceError } {
+        if !Native.alias(dst.bits(), src.bits()) { fail .Unavailable }
+    }
+    fn stride(token: frame.Token, plane: u32) -> u32 fails { isocastd_core.SurfaceError } {
+        let info = frame.dmabuf.Registry.plane_info(token, plane) ?? fail .Unavailable
+        info.bytes_per_row
+    }
+    fn read_plane(token: frame.Token, plane: u32, mut pixels: [u8]) fails { isocastd_core.SurfaceError } {
+        let _ = frame.dmabuf.Registry.read_plane(token, plane, mut pixels) ?? fail .Unavailable
+    }
+    fn write_plane(token: frame.Token, plane: u32, pixels: [u8], pitch: u32) fails { isocastd_core.SurfaceError } {
+        frame.dmabuf.Registry.write_plane(token, plane, pixels, pitch) ?? fail .Unavailable
+    }
+    fn ring_offer(_index: u32, _pid: u64, _ticket: [u8], _bank: u16, _slots: u16) fails { isocastd_core.Fault } {
+        fail isocastd_core.fault("shared_frames: memfd export unavailable")
+    }
+    fn open_gpu(cache: str, shader: str) -> compositor.Engine fails { isocastd_core.Fault } {
+        let tmp = [0u8; 4096]
+        let path = shader.clone()
+        if path.is_empty() {
+            let n = Native.embed(cache, mut tmp)
+            if n == 0 { fail isocastd_core.fault("cannot extract Vulkan shaders") }
+            path = std.text.from_utf8_slice(tmp[0..n]) ?? fail isocastd_core.fault("shader path")
+        }
+        defer { if shader.is_empty() { Native.cleanup(path) } }
+        let config = compositor.Config { shader_library_path: path.clone(), pipeline_cache_path: "${cache}/vulkan-pso.bin",
+            ..compositor.Config.default() }
+        compositor.Compositor.open(config) ?? fail isocastd_core.fault("Vulkan initialization")
+    }
+    fn stats(gpu: compositor.Engine) -> isocastd_core.GpuStats fails { compositor.Error } {
+        let s = compositor.vulkan.stats(gpu, issuer)?
+        isocastd_core.GpuStats { last_gpu_ns: s.last_gpu_ns, cmd_buffers_submitted: s.cmd_buffers_submitted,
+            pso_build_ns: 0, pso_warm_loaded: s.pso_warm_loaded }
+    }
+}

@@ -69,7 +69,7 @@ priv fn video_id(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Err
     (gen.to_u64() << 32) | slot.to_u64()
 }
 
-/// Discovery only. AV1 encoding is not advertised by the H.26x layer.
+/// Discovery is independent of whether a specific AV1 configuration can open.
 pub fn av1_available() -> bool needs { Sys } { Sys.probe() & 0x808 != 0 }
 
 priv fn capabilities_for(video_only: bool) -> codec.Capabilities needs { Sys } fails { codec.Error } {
@@ -79,12 +79,13 @@ priv fn capabilities_for(video_only: bool) -> codec.Capabilities needs { Sys } f
     if video_only {
         if mask & 0x202 != 0 { video.push(.H264) }
         if mask & 0x404 != 0 { video.push(.Hevc) }
+        if mask & 0x808 != 0 { video.push(.Av1) }
         if video.is_empty() { fail .Disabled }
     } else {
         if mask & 1 == 0 { fail .Disabled }
         audio.push(.AacLc)
     }
-    let hardware = video_only && mask & 0x600 != 0
+    let hardware = video_only && mask & 0xe00 != 0
     codec.Capabilities { video, audio, engine: if hardware { .H26x } else { .Software },
         max_width: if video_only { 8192 } else { 0 }, max_height: if video_only { 8192 } else { 0 },
         max_fps: 0, max_sessions: 16, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
@@ -130,7 +131,23 @@ priv fn hevc_header(data: [u8]) -> Vec<u8> fails { hevc.Error } {
     hevc.Hvcc.from_sps(hevc.Sps.parse(sps)?, move arrays)?.build()?
 }
 
+priv fn av1_header(data: [u8]) -> Vec<u8> fails { av1.Error } {
+    if !data.is_empty() && data[0] == 0x81 { return av1.Av1c.parse(data)?.build()? }
+    let it = av1.obus(data)
+    while it.next()? is .Some(obu) {
+        if obu.obu_type == 1 {
+            let seq = av1.SequenceHeader.parse(obu.payload)?
+            return av1.Av1c.from_sequence(seq, obu.bytes.to_vec()).build()?
+        }
+    }
+    fail .Malformed
+}
+
 priv fn convert(p: Output, data: [u8]) -> Vec<u8> fails { codec.Error } {
+    if p.codec == 3 {
+        if p.kind == 3 { return av1_header(data) catch { _ => fail .Fault } }
+        return av1.strip_temporal_delimiters(data) catch { _ => fail .Fault }
+    }
     if p.codec == 1 {
         if p.kind == 3 { return avc_header(data) catch { _ => fail .Fault } }
         return h264.annexb_to_avcc(data, h264.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
@@ -243,7 +260,7 @@ pub layer Video: codec.VideoEncoder needs { Sys, Scope } {
     fn capabilities() -> codec.Capabilities fails { codec.Error } { capabilities_for(true)? }
     fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
         c.validate()?
-        let codec_id = match c.codec { .H264 => 1u32, .Hevc => 2u32, _ => fail .Disabled }
+        let codec_id = match c.codec { .H264 => 1u32, .Hevc => 2u32, .Av1 => 3u32, _ => fail .Disabled }
         if c.format != .Nv12 || c.b_frames != 0 || c.color != frame.ColorInfo.bt709() ||
            c.rate.num() > 0xffffffff || c.rate.den() > 0xffffffff { fail .InvalidConfig }
         let (mode, kbps, peak, quality) = match c.control {

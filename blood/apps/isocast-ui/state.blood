@@ -7,11 +7,11 @@ pub const VERSION: str = "0.0.18"
 @derive(Copy, Eq, Show) pub enum Mode { Demo, Live }
 @derive(Copy, Eq, Show) pub enum Rec { Idle, Recording, Paused }
 @derive(Copy, Eq, Show) pub enum Stream { Offline, Connecting, Live, Reconnecting, Failed }
-@derive(Copy, Eq, Show) pub enum Sheet { None, Advisor, Templates, Outputs, Connect }
+@derive(Copy, Eq, Show) pub enum Sheet { None, Advisor, Templates, Outputs, Connect, Slides }
 
 pub struct Scene { pub id: str, pub name: str }
 pub struct Source { pub id: str, pub name: str, pub kind: str, pub visible: bool = true, pub locked: bool = false, pub opacity: f32 = 1.0 }
-pub struct Channel { pub id: str, pub name: str, pub gain_db: f32 = 0.0, pub muted: bool = false, pub level_db: f32 = -60.0 }
+pub struct Channel { pub meter_row: u32 = 0, pub id: str, pub name: str, pub gain_db: f32 = 0.0, pub muted: bool = false, pub level_db: f32 = -60.0 }
 pub struct ChatLine { pub id: str, pub site: str, pub author: str, pub color: u32, pub text: str }
 pub struct Pending { pub id: u64, pub method: str }
 
@@ -29,6 +29,7 @@ pub struct Backup {
 
 pub struct Model {
     pub mode: Mode = .Demo
+    pub socket: str = ""
     pub native: bool = false
     pub collection: str = "Untitled"
     pub scenes: Vec<Scene> = []
@@ -46,6 +47,7 @@ pub struct Model {
     pub covered: bool = false
     pub markers: u64 = 0
     pub splits: u64 = 0
+    pub replay_running: bool = false
     pub replays: u64 = 0
     pub added: u64 = 0
     pub stats: Stats = Stats {}
@@ -61,8 +63,17 @@ pub struct Model {
     pub undo: Vec<Backup> = []
     pub hub: chat.Hub = chat.Hub.new(500)
     pub chat: Vec<ChatLine> = []
+    pub chat_api: bool = false
+    pub history_api: bool = false
+    pub have_previous: bool = false
+    pub chat_after: u64 = 0
+    pub chat_until: u64 = 0
     pub pinned: str = ""
     pub screens: Vec<Screen> = []
+    pub projector_api: bool = false
+    pub remote_api: bool = true
+    pub projectors: Vec<std.json.Value> = []
+    pub installing: str = ""
     pub keep_running: bool = true
     pub cueq: isocast.cues.CueQueue = isocast.cues.CueQueue.new()
     pub cue_book: Vec<CueRow> = []
@@ -71,6 +82,9 @@ pub struct Model {
     pub title: str = ""
     pub accounts: Vec<Account> = []
     pub irl: Irl = Irl {}
+    pub connect_tab: ConnectTab = .Accounts
+    pub remote: Remote = Remote {}
+    pub service: Service = Service {}
     pub meter_shm: str = ""
     pub connected: bool = false
     pub pending: Vec<Pending> = []
@@ -82,11 +96,12 @@ pub enum Msg {
     Studio, Select(str), Take, Cut, AddScene,
     Visible(str), Lock(str), PickSource(str), Opacity { id: str, value: f32, commit: bool }, AddSource, RemoveSource,
     Mute(str), Gain { id: str, db: f32, commit: bool },
-    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, Undo,
-    Advisor, Templates, Outputs, Connect, Close, Nop, Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
-    Chat(chat.Event), Pin(str), Unpin,
-    ScreenMode { id: str, mode: display.Mode }, KeepRunning, CueFire(str), CueHold, CueCancel(str),
+    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, ReplayToggle, Undo,
+    Advisor, Templates, Outputs, Connect, Slides, Close, Nop, Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
+    Chat(chat.Event), ChatRefresh, Pin(str), Unpin,
+    ScreenMode { id: str, mode: display.Mode }, Projector(str), KeepRunning, CueFire(str), CueHold, CueCancel(str),
     Account(u64), AccountChat(u64), Latency(u16), Bond(srt.Strategy), IrlAudio, Fallback, IrlUrl(str), IrlAdd,
+    ConnectTab(ConnectTab), Remote(RemoteMsg), Slide(SlideMsg),
     Reply(str), Readable, Clock, Quit,
 }
 
@@ -134,7 +149,7 @@ pub fn demo_at(now_ms: u64) -> Model {
         stats: Stats { fps: 60.0, cpu: 7.4, kbps: 6000, disk_free_gb: 412, disk_minutes: 581 },
         setup: demo_setup(),
         templates: isocast.templates.list(),
-        screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(),
+        screens: demo_screens(), title: "Weekly Show #112", accounts: demo_accounts(), irl: demo_irl(), remote: demo_remote(),
     }
     refresh_advisor(mut m)
     for e in demo_chat() { let _ = m.hub.push(e) }
@@ -193,7 +208,7 @@ pub fn refresh_advisor(mut m: Model) {
 }
 
 pub fn sync_chat(mut m: Model) {
-    let page = m.hub.read(chat.Query { include_events: false, limit: 200 })
+    let page = m.hub.read(chat.Query { include_events: false, limit: 500 })
     m.chat = []
     for e in page.entries {
         if e is .Chat(msg) {
@@ -220,19 +235,24 @@ priv fn take(mut m: Model, mut out: Vec<Cmd>, transition: str) {
 
 /// Saves the show for Undo, keeping the last twenty edits.
 pub fn remember(mut m: Model) {
+    if m.history_api { return }
     if m.undo.len() == 20 { let _ = m.undo.remove(0) ?? return }
     m.undo.push(Backup { collection: m.collection.clone(), template: m.template.clone(), scenes: m.scenes.clone(),
         program: m.program.clone(), preview: m.preview.clone(), sources: m.sources.clone(), channels: m.channels.clone(),
         setup: m.setup.clone(), screens: m.screens.clone() })
 }
 
+pub fn can_undo(m: Model) -> bool {
+    if m.history_api { m.have_previous } else { !m.undo.is_empty() }
+}
+
 priv fn undo(mut m: Model, mut out: Vec<Cmd>) {
-    if m.undo.is_empty() { return }
-    let b = m.undo.pop() ?? return
+    if !can_undo(m) { return }
     if m.mode is .Live {
         call(mut m, mut out, "history_undo", jo([("steps", jn(1u64))]))
         return
     }
+    let b = m.undo.pop() ?? return
     m.collection = b.collection.clone()
     m.template = b.template.clone()
     m.scenes = b.scenes.clone()
@@ -311,7 +331,10 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     match move msg {
         .Studio => {
             m.studio = !m.studio
-            if m.studio && (m.preview.is_empty() || m.preview == m.program) { m.preview = next_preview(m) }
+            if m.studio && (m.preview.is_empty() || m.preview == m.program) {
+                m.preview = next_preview(m)
+                if m.preview != m.program { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+            }
         }
         .Select(id) => {
             if m.find_scene(id).is_none() { return out }
@@ -384,6 +407,7 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.markers += 1
             call(mut m, mut out, "marker", jo([("label", js("Marker ${m.markers}"))]))
         }
+        .ReplayToggle => call(mut m, mut out, if m.replay_running { "replay_stop" } else { "replay_start" }, no_params())
         .Replay => {
             if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved" }
         }
@@ -391,7 +415,20 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Advisor => m.sheet = if m.sheet is .Advisor { .None } else { .Advisor }
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
         .Outputs => m.sheet = if m.sheet is .Outputs { .None } else { .Outputs }
-        .Connect => m.sheet = if m.sheet is .Connect { .None } else { .Connect }
+        .Connect => {
+            m.sheet = if m.sheet is .Connect { .None } else { .Connect }
+            if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
+        }
+        .Slides => {
+            open_service(mut m)
+            m.sheet = if m.sheet is .Slides { .None } else { .Slides }
+        }
+        .ConnectTab(t) => {
+            m.connect_tab = t
+            if t is .Remote { ask_remote(mut m, mut out) }
+        }
+        .Remote(r) => remote_update(mut m, mut out, move r)
+        .Slide(s) => slide_update(mut m, mut out, move s)
         .Close => m.sheet = .None
         .Nop | .Readable => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
@@ -405,10 +442,12 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
                 .Err(e) => m.note = e.message.clone()
             }
         }
+        .ChatRefresh => read_chat(mut m, mut out)
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
         .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
         .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
-        .ScreenMode { id, mode } => set_screen_mode(mut m, id, mode)
+        .ScreenMode { id, mode } => projector_action(mut m, mut out, id, .Some(mode))
+        .Projector(id) => projector_action(mut m, mut out, id, .None)
         .KeepRunning => keep_running(mut m, mut out, !m.keep_running)
         .CueFire(id) => fire_cue(mut m, id)
         .CueHold => hold_cues(mut m, mut out)
@@ -421,7 +460,10 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Fallback => m.irl.fallback = cycle([s.id.clone() for s in m.scenes], m.irl.fallback)
         .IrlUrl(text) => m.irl.url = text.clone()
         .IrlAdd => add_phone(mut m, mut out)
-        .Clock => tick_cues(mut m)
+        .Clock => {
+            tick_cues(mut m)
+            expire_pair(mut m)
+        }
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
     }
@@ -447,6 +489,12 @@ priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
 }
 
 priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templates.BuiltTemplate) {
+    if m.mode is .Live {
+        // Keep the previews disconnected until the daemon accepts replacement.
+        m.installing = built.id.clone()
+        call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("revision", jn(m.revision))]))
+        return
+    }
     m.collection = built.name.clone()
     m.template = built.id.clone()
     m.scenes = [Scene { id: s.id.clone(), name: s.name.clone() } for s in built.scenes]
@@ -459,7 +507,6 @@ priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templa
     refresh_advisor(mut m)
     m.sheet = .None
     m.note = "Using the ${built.name} template"
-    call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("revision", jn(m.revision))]))
 }
 
 priv fn is_audio(kind: str) -> bool {
@@ -485,7 +532,7 @@ pub fn title_case(id: str) -> str {
 /// Scenes, sources and mixer channels from a setup document (a template or `get`).
 pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     let rows = isocast.proto.items(isocast.proto.get(setup, "sources"))
-    if rows.is_empty() { return }
+    let row_index = 0u32
     m.sources = []
     m.channels = []
     m.source_sel = ""
@@ -496,14 +543,18 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
         let kind = isocast.proto.text(row, "kind", "source")
         let name = isocast.proto.text(row, "name", title_case(id))
         let audio = isocast.proto.get(row, "audio")
-        if is_audio(kind) {
-            m.channels.push(Channel { id: id.clone(), name: name.clone(), muted: isocast.proto.flag(audio, "muted", isocast.proto.flag(row, "muted", false)),
+        if is_audio(kind) || kind == "tone" || kind == "media" {
+            let measured = kind == "tone" || kind == "media"
+            m.channels.push(Channel { id: id.clone(), name: name.clone(), meter_row: if measured { row_index } else { std.u32.MAX },
+                muted: isocast.proto.flag(audio, "muted", isocast.proto.flag(row, "muted", false)),
                 gain_db: (isocast.proto.get(audio, "gain_db").as_f64() ?? isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32() })
-        } else {
-            m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
+            if measured { row_index += 1 }
+            if kind != "media" { continue }
         }
+        m.sources.push(Source { id: id.clone(), name: name.clone(), kind: title_case(kind) })
     }
-    m.channels.push(Channel { id: "program", name: "Program" })
+    // The engine reserves a silent input even when there are no voices.
+    m.channels.push(Channel { id: "program", name: "Program", meter_row: std.num.max(1u32, row_index) })
 }
 
 /// `00:12:34` for a recording clock.

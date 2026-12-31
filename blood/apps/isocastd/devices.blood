@@ -1,0 +1,123 @@
+namespace isocastd
+
+priv fn drop_ports(ports: Vec<u32>) needs { frame.iosurface.Registry } {
+    for right in ports { frame.iosurface.Registry.deallocate_mach_port(right) ?? () }
+}
+
+priv layer Gpu(issuer: compositor.Engine.Issuer): isocastd_core.Surfaces
+    needs { Native, frame.iosurface.Registry, compositor.Compositor, compositor.metal.Sys } {
+    fn alloc_bank(bank: u16, slots: u16, w: u32, h: u32, format: frame.PixelFormat, color: frame.ColorInfo) fails { isocastd_core.SurfaceError } {
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(bank, slots, w, h, format, color)) ?? fail .Unavailable
+    }
+    fn free_bank(bank: u16) fails { isocastd_core.SurfaceError } {
+        frame.iosurface.Registry.free_bank(bank) ?? fail .Unavailable
+    }
+    fn activate(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        let bank = token.bank()
+        if bank >= 19800 && bank < 19804 {
+            if !Native.ring_bind((bank - 19800).to_u32(), token.slot().to_u32(), token.bits()) { fail .Unavailable }
+            return
+        }
+        frame.iosurface.Registry.activate(token) ?? fail .Unavailable
+    }
+    fn deactivate(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        let bank = token.bank()
+        if bank >= 19800 && bank < 19804 {
+            frame.iosurface.Registry.unbind(token) ?? fail .Unavailable
+            return
+        }
+        frame.iosurface.Registry.deactivate(token) ?? fail .Unavailable
+    }
+    fn unbind(token: frame.Token) fails { isocastd_core.SurfaceError } {
+        frame.iosurface.Registry.unbind(token) ?? fail .Unavailable
+    }
+    fn alias_external(dst: frame.Token, src: frame.Token) fails { isocastd_core.SurfaceError } {
+        frame.iosurface.Registry.alias_external(dst, src) ?? fail .Unavailable
+    }
+    fn stride(token: frame.Token, plane: u32) -> u32 fails { isocastd_core.SurfaceError } {
+        let info = frame.iosurface.Registry.plane_info(token, plane) ?? fail .Unavailable
+        info.bytes_per_row
+    }
+    fn read_plane(token: frame.Token, plane: u32, mut pixels: [u8]) fails { isocastd_core.SurfaceError } {
+        let _ = frame.iosurface.Registry.read_plane(token, plane, mut pixels) ?? fail .Unavailable
+    }
+    fn write_plane(token: frame.Token, plane: u32, pixels: [u8], pitch: u32) fails { isocastd_core.SurfaceError } {
+        frame.iosurface.Registry.write_plane(token, plane, pixels, pitch) ?? fail .Unavailable
+    }
+    fn ring_offer(index: u32, pid: u64, ticket: [u8], bank: u16, slots: u16) fails { isocastd_core.Fault } {
+        let ports: Vec<u32> = []
+        errdefer drop_ports(ports)
+        for k in 0..slots.to_u64() {
+            let token = frame.Token.new(bank, k.to_u16(), 1)
+            frame.iosurface.Registry.activate(token) ?? fail isocastd_core.fault("shared_frames: slot activation failed")
+            let port = frame.iosurface.Registry.create_mach_port(token) ?? fail isocastd_core.fault("shared_frames: export failed")
+            ports.push(port)
+        }
+        Native.ring_offer(index, pid, ticket, ports)
+        ports.clear()
+        // Drop the allocating CVPixelBuffers so WindowServer can release the
+        // global IOSurface use count; draws bind the retained surface briefly.
+        if slots > 0 {
+            frame.iosurface.Registry.free_bank(bank) ?? fail isocastd_core.fault("shared_frames: releasing pixel buffers failed")
+        }
+    }
+    fn open_gpu(cache: str, shader: str) -> compositor.Engine fails { isocastd_core.Fault } {
+        let tmp = [0u8; 1024]
+        let path = shader.clone()
+        if path.is_empty() {
+            let n = Native.embed(cache, mut tmp)
+            if n == 0 { fail isocastd_core.fault("cannot extract embedded metallib") }
+            path = std.text.from_utf8_slice(tmp[0..n]) ?? fail isocastd_core.fault("shader path")
+        }
+        let config = compositor.Config { shader_library_path: path.clone(), pipeline_cache_path: "${cache}/metal-pso.bin",
+            ..compositor.Config.default() }
+        let opened = try compositor.Compositor.open(config)
+        if shader.is_empty() { Native.unlink(path) }
+        let .Ok(gpu) = move opened else { fail isocastd_core.fault("Metal initialization") }
+        move gpu
+    }
+    fn stats(gpu: compositor.Engine) -> isocastd_core.GpuStats fails { compositor.Error } {
+        let s = compositor.metal.stats(gpu, issuer)?
+        isocastd_core.GpuStats { last_gpu_ns: s.last_gpu_ns, cmd_buffers_submitted: s.cmd_buffers_submitted,
+            pso_build_ns: s.pso_build_ns, pso_warm_loaded: s.pso_warm_loaded }
+    }
+}
+
+priv layer Encoders: isocastd_core.Codecs
+    needs { codec.vt.Sys, codec.vt.Scope, codec.audiotoolbox.Sys, codec.audiotoolbox.Scope, capture.sck.Sys, capture.avf.Sys } {
+    fn open_video(config: codec.VideoConfig, software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
+        codec.vt.open_with(config, codec.vt.Options { allow_software: software, max_inflight: limit })?
+    }
+    fn released_surface(s: codec.VideoSession) -> Option<frame.Token> { codec.vt.released_surface(s) }
+    fn wait_surface(s: codec.VideoSession, ms: u32) -> bool { codec.vt.wait_surface(s, ms) }
+    fn last_status(s: codec.VideoSession) -> i32 { codec.vt.last_osstatus(s) }
+    fn needs_restart(status: i32) -> bool { codec.vt.needs_restart(status) }
+    fn invalid_session_status() -> i32 { -12903 }
+    fn release_video_packet(token: frame.Token) { codec.vt.release_packet(token) }
+    fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
+        codec.audiotoolbox.open_with(config, .Constant)?
+    }
+    fn priming_frames(s: codec.AudioSession) -> u32 { codec.audiotoolbox.priming_frames(s) }
+    fn submit_pcm(mut s: codec.AudioSession, samples: [f32], frames: u32, channels: u8, pts: i64, epoch: u64) fails { codec.Error } {
+        codec.audiotoolbox.submit_pcm(mut s, samples, frames, channels, pts, epoch)?
+    }
+    fn release_audio_packet(token: frame.Token) { codec.audiotoolbox.release_packet(token) }
+    fn camera_allowed() -> bool { capture.avf.permission_status() is .Authorized }
+    fn screen_allowed() -> bool { capture.sck.permission_status() }
+}
+
+priv layer Devices: isocastd_core.Worker
+    needs { isocastd_core.Host, std.sys.Fs, reactor.Reactor, ipc.Shm, Native, typeset.coretext.Sys, compositor.metal.Sys,
+        frame.iosurface.Sys, codec.vt.Sys, codec.audiotoolbox.Sys, capture.sck.Sys, capture.avf.Sys } {
+    fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64, camera: bool) fails { isocastd_core.Fault } {
+        let issuer = compositor.Engine.Issuer.next()
+        provide { typeset.coretext.Live, compositor.metal.LiveIssued(issuer), frame.iosurface.Live, Gpu(issuer),
+            codec.vt.Live, codec.audiotoolbox.Live, Encoders } {
+            if camera {
+                provide { capture.avf.Live } { isocastd_core.run_media(b, cfg, setup, version)? }
+            } else {
+                provide { capture.sck.Live } { isocastd_core.run_media(b, cfg, setup, version)? }
+            }
+        }
+    }
+}

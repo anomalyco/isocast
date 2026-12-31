@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $PinnedRev = 'c3b7430d145ebedb7248e0b92a86780d14c8c211' # anomalyco/blood tag v0.0.28
 $BloodDir = $PSScriptRoot
-$DefaultTracks = @('pkg', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
-$ValidNames = 'pkg, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
+$DefaultTracks = @('pkg', 'isocastd', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
+$ValidNames = 'pkg, isocastd, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
 
 function Invoke-Native {
     param(
@@ -329,7 +329,7 @@ foreach ($raw in $Only) {
         $t = $item.Trim()
         if (-not $t) { continue }
         switch ($t) {
-            { $_ -in @('pkg', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
+            { $_ -in @('pkg', 'isocastd', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
             { $_ -in @('deck', 'plugins/deck') } { Add-Track 'deck' }
             { $_ -in @('gain-wasm', 'plugins/gain-wasm') } { Add-Track 'gain-wasm' }
             'plugins' { Add-Track 'deck'; Add-Track 'gain-wasm' }
@@ -488,6 +488,28 @@ try {
                     Pop-Location
                 }
                 $ran.Add('pkg')
+            }
+
+            'isocastd' {
+                Write-Host '==> [isocastd]'
+                $dir = Join-Path $BloodDir 'apps\isocastd-win'
+                $stage = if ($OutDir) { Join-Path $scratch 'isocastd' } else { Join-Path $dir 'out' }
+                $prevRepo = $env:BLOOD_PKG_OFFICIAL_REPO
+                $prevLocal = $env:BLOOD_PKG_ALLOW_LOCAL
+                try {
+                    if ($BloodSrc -and (Test-Path -LiteralPath (Join-Path $BloodSrc '.git') -PathType Container)) {
+                        $env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
+                        $env:BLOOD_PKG_ALLOW_LOCAL = '1'
+                    }
+                    & (Join-Path $dir 'build.ps1') -Blood $bloodExe -OutDir $stage -Check:$Check -Test:$Test
+                } finally {
+                    $env:BLOOD_PKG_OFFICIAL_REPO = $prevRepo
+                    $env:BLOOD_PKG_ALLOW_LOCAL = $prevLocal
+                }
+                if ($OutDir) {
+                    Install-Artifact -Src (Join-Path $stage 'isocastd-blood.exe') -DstDir $OutDir
+                }
+                $ran.Add('isocastd')
             }
 
             'sdk' {

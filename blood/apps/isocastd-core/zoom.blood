@@ -1,0 +1,394 @@
+namespace isocastd_core
+
+// Integrate a critically damped spring over the actual media time elapsed
+// between pointer readings. Both position and velocity survive reversals.
+@derive(Copy)
+priv struct Axis { value: f64 = 0.0, velocity: f64 = 0.0 }
+
+priv fn approach(a: Axis, goal: f64, rate: f64, dt: f64) -> Axis {
+    let error = a.value-goal
+    let carry = a.velocity+rate*error
+    let weight = (-rate*dt).exp()
+    Axis { value: goal+(error+carry*dt)*weight, velocity: (a.velocity-rate*carry*dt)*weight }
+}
+
+@derive(Copy)
+priv struct Point { time: f64, x: f64 = -1.0, y: f64 = -1.0 }
+
+priv struct Lens {
+    index: u64, base: compositor.Rect, bounds: compositor.Rect, updated: f64 = -1.0, on: bool = false,
+    depth: Axis = Axis {}, x: Axis = Axis {}, y: Axis = Axis {}, gx: f64 = 0.5, gy: f64 = 0.5,
+    view: compositor.Rect = compositor.Rect.unit(),
+}
+
+priv fn advance_lens(mut l: Lens, now: f64, pointer: Point, on: bool, amount: f64, follow: bool, snap: bool) {
+    if l.updated == now { return }
+    let dt = now-l.updated
+    let begin = l.updated < 0.0 || dt > 0.5
+    let a = l.base
+    let b = l.bounds
+    let dx = a.width.to_f64()/2.0
+    let dy = a.height.to_f64()/2.0
+    let cx = a.x.to_f64()+dx
+    let cy = a.y.to_f64()+dy
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let right = bx+b.width.to_f64()
+    let bottom = by+b.height.to_f64()
+    if !begin {
+        l.depth = approach(l.depth, if l.on { 1.0 } else { 0.0 }, 16.0, dt)
+        l.x = approach(l.x, l.gx, 7.0, dt)
+        l.y = approach(l.y, l.gy, 7.0, dt)
+    }
+    if begin || (on && !l.on) {
+        l.gx = if pointer.x < 0.0 { cx } else { pointer.x }
+        l.gy = if pointer.y < 0.0 { cy } else { pointer.y }
+    } else if follow && on && pointer.x >= 0.0 {
+        let sx = dx*0.5/amount
+        let sy = dy*0.5/amount
+        l.gx = std.num.clamp(l.gx, pointer.x-sx, pointer.x+sx)
+        l.gy = std.num.clamp(l.gy, pointer.y-sy, pointer.y+sy)
+    }
+    l.gx = std.num.clamp(l.gx, bx+dx/amount, right-dx/amount)
+    l.gy = std.num.clamp(l.gy, by+dy/amount, bottom-dy/amount)
+    if begin || snap || (on && !l.on && l.depth.value < 0.0001) {
+        l.x = Axis { value: l.gx }
+        l.y = Axis { value: l.gy }
+    }
+    if begin { l.depth = Axis { value: if l.on { 1.0 } else { 0.0 } } }
+    l.updated = now
+    l.on = on
+    let scale = (amount.ln()*l.depth.value).exp()
+    let f = (1.0-1.0/scale)/(1.0-1.0/amount)
+    let x = std.num.clamp(cx+(l.x.value-cx)*f-dx/scale, bx, std.num.max(bx, right-2.0*dx/scale))
+    let y = std.num.clamp(cy+(l.y.value-cy)*f-dy/scale, by, std.num.max(by, bottom-2.0*dy/scale))
+    l.view = compositor.Rect.new(x.to_f32(), y.to_f32(), (2.0*dx/scale).to_f32(), (2.0*dy/scale).to_f32())
+}
+
+priv struct Screen {
+    id: str, index: u64, frame: frame.SurfaceDesc, amount: f64, follow: bool, clicks: bool, configured: bool,
+    left: f64 = 0.0, right: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0,
+}
+
+priv struct StandIn {
+    doc: std.json.Value = .Null, screens: Vec<Screen> = [], path: Vec<Point> = [], clicks: Vec<f64> = [],
+    gone: f64 = -1.0, back: f64 = -1.0, failed: bool = false, version: u64 = 0,
+    recent: Vec<(Point, u64)> = [],
+    at: Point = Point { time: 0.0 }, when: f64 = 0.0, lenses: Vec<Lens> = [], marks: Vec<std.json.Value> = [],
+    tail: Vec<(f64, str)> = [], edge: f64 = 0.0, epoch: u64 = 0, history: str = "", recorded: u64 = 0, last: f64 = -1.0, sampling: u64 = 0,
+}
+
+priv fn load_screen(cfg: Settings, setup: isocast.proto.Setup) -> StandIn needs { std.sys.Fs } fails { Fault } {
+    let p = StandIn {}
+    if cfg.screen_script.is_empty() { return p }
+    if !isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) { fail fault("test screen requires developer mode") }
+    let raw = std.sys.Fs.read_text(cfg.screen_script) ?? fail fault("test screen: unreadable script")
+    if raw.len() > 2097152 { fail fault("test screen: script too large") }
+    p.doc = std.json.Value.parse(raw) ?? fail fault("test screen: invalid script")
+    for row in isocast.proto.items(isocast.proto.get(p.doc, "pointer")) {
+        let xs = isocast.proto.items(row)
+        if xs.is_empty() { continue }
+        let t = xs[0].as_f64() ?? continue
+        let point = Point { time: t }
+        if xs.len() == 3 { point.x = xs[1].as_f64() ?? -1.0; point.y = xs[2].as_f64() ?? -1.0 }
+        p.path.push(point)
+    }
+    for click in isocast.proto.items(isocast.proto.get(p.doc, "clicks")) {
+        let t = click.as_f64() ?? continue
+        p.clicks.push(t)
+    }
+    let gap = isocast.proto.items(isocast.proto.get(p.doc, "unplugged"))
+    if gap.len() == 2 { p.gone = gap[0].as_f64() ?? -1.0; p.back = gap[1].as_f64() ?? -1.0 }
+    p
+}
+
+priv fn release_screens(mut p: StandIn) needs { Surfaces } {
+    for screen in p.screens { Surfaces.unbind(screen.frame.token) ?? () }
+    p.screens.clear()
+}
+
+priv fn refresh_screens(mut p: StandIn, setup: isocast.proto.Setup, d: Demand)
+    needs { Host, Surfaces } fails { Fault } {
+    if p.doc.is_null() || (p.version == d.version && !p.screens.is_empty()) { return }
+    release_screens(mut p)
+    p.version = d.version
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.kind != "display" || i >= 64 { continue }
+        let spec = isocast.proto.get(rows[i], "mouse_zoom")
+        let token = frame.Token.new(19700, i.to_u16(), (d.version%4294967295+1).to_u32())
+        let width = 0u32
+        let height = 0u32
+        let doc = isocast.proto.object([("picture", isocast.proto.get(p.doc, "picture")), ("windows", isocast.proto.get(p.doc, "windows")),
+            ("hidden_apps", src.hidden_apps.clone()), ("filters", src.filters.clone())])
+        if !Host.screen_bind(token.bits(), doc.encode(), mut width, mut height) { fail fault("test screen: image unavailable") }
+        let surface = frame.SurfaceDesc { width, height, format: .Bgra8, token, color: frame.ColorInfo.bt709(),
+            pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        let screen = Screen { id: src.id.clone(), index: i, frame: surface, amount: isocast.proto.get(spec, "amount").as_f64() ?? 2.0,
+            configured: spec.is_object(), clicks: isocast.proto.flag(spec, "clicks", false), follow: isocast.proto.flag(spec, "follow", true) }
+        for f in isocast.proto.items(src.filters) {
+            if isocast.proto.text(f, "kind", "") != "crop_pad" { continue }
+            screen.left = isocast.proto.number(f, "left", 0).to_f64()
+            screen.top = isocast.proto.number(f, "top", 0).to_f64()
+            screen.right = isocast.proto.number(f, "right", 0).to_f64()
+            screen.bottom = isocast.proto.number(f, "bottom", 0).to_f64()
+        }
+        p.screens.push(screen)
+    }
+}
+
+priv fn read_at(path: Vec<Point>, time: f64) -> Point {
+    let a = Point { time }
+    for b in path {
+        if b.time > time {
+            if a.x >= 0.0 && b.x >= 0.0 && b.time > a.time {
+                let u = (time-a.time)/(b.time-a.time)
+                return Point { time, x: a.x+u*(b.x-a.x), y: a.y+u*(b.y-a.y) }
+            }
+            break
+        }
+        a = b
+    }
+    a.time = time
+    a
+}
+
+priv fn record_point(t: f64, v: Point) -> std.json.Value {
+    if v.x < 0.0 { return isocast.proto.array([isocast.proto.value(t), .Null, .Null]) }
+    let xy: Vec<f64> = [t, v.x, v.y]
+    isocast.proto.value(xy)
+}
+
+priv fn sample_screen(mut p: StandIn, b: Bridge, d: Demand, take: u64, now: f64, at: f64, disk: bool)
+    needs { reactor.Reactor } {
+    if disk && d.epoch != p.epoch {
+        p.epoch = d.epoch
+        if d.covered {
+            // The reactor may have committed a cover just after we sampled
+            // the previous deadline. Retire its unpublished tail as well.
+            if d.cover_time > 0.0 {
+                while !p.tail.is_empty() && p.tail[p.tail.len()-1].0 >= d.cover_time {
+                    let _ = p.tail.pop() ?? break
+                }
+            }
+        }
+        p.edge = d.cover_time
+    }
+    p.when = now
+    p.marks.clear()
+    let failed = now >= p.gone && now < p.back
+    if p.failed != failed { notice(b, .Unplugged(failed)); p.failed = failed }
+    let point = read_at(p.path, now)
+    if !failed && !d.covered && point.x >= 0.0 { p.at = point }
+    let latest = p.at
+    latest.time = now
+    p.recent.push((latest, d.zoom))
+    while p.recent.len() > 1 && p.recent[1].0.time <= now-0.5 {
+        let _ = p.recent.try_remove(0)
+    }
+    if disk {
+        for screen in p.screens {
+            let bit = 1u64 << screen.index
+            let on = (d.zoom & bit) != 0
+            if (p.recorded & bit) != (d.zoom & bit) {
+                notice(b, .Zoom { take, index: screen.index, on, time: at })
+                p.sampling |= bit
+            }
+            if d.covered || at < p.edge || failed || (!screen.configured && (p.sampling & bit) == 0) { continue }
+            let clicks: Vec<std.json.Value> = []
+            if screen.clicks && p.last >= 0.0 {
+                for t in p.clicks {
+                    if t <= p.last || t > now || at+t-now < p.edge { continue }
+                    let click = read_at(p.path, t)
+                    if click.x >= 0.0 { clicks.push(record_point(at+t-now, click)) }
+                }
+            }
+            let row = isocast.proto.object([("source", isocast.proto.string(screen.id)), ("points", isocast.proto.array([record_point(at, point)])),
+                ("clicks", isocast.proto.array(clicks))])
+            if p.history.len() < 33554432 { p.tail.push((at, "${row.encode()}\n")) }
+        }
+        p.recorded = d.zoom
+    }
+    if p.tail.len() > 240 {
+        for i in 0..120 { p.history.push(p.tail[i].1) }
+        p.tail = [p.tail[i].clone() for i in 120..p.tail.len()]
+    }
+    p.last = if d.covered || failed || !disk { -1.0 } else { now }
+}
+
+priv fn finish_path(mut p: StandIn, b: Bridge, d: Demand, take: u64) needs { reactor.Reactor, std.sys.Fs } fails { Fault } {
+    for event in p.tail { p.history.push(event.1) }
+    p.tail.clear()
+    p.edge = 0.0
+    if !p.history.is_empty() {
+        let dir = std.text.from_utf8_slice(d.folder[0..d.len]) ?? fail fault("pointer path: invalid folder")
+        let bytes: [u8] = p.history
+        std.sys.Fs.write("$dir/take-$take.pointer.jsonl", bytes.to_vec()) ?? fail fault("pointer path: write failed")
+        notice(b, .Pointer(take))
+    }
+    p.sampling = 0
+    p.recorded = 0
+    p.last = -1.0
+    p.history = ""
+}
+
+priv fn same_box(a: compositor.Rect, b: compositor.Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+priv fn display_point(src: Screen, raw: Point) -> Point {
+    let point = raw
+    if point.x >= 0.0 {
+        let w = src.frame.width.to_f64()
+        let h = src.frame.height.to_f64()
+        point.x = (point.x*(src.left+src.right+w)-src.left)/w
+        point.y = (point.y*(src.top+src.bottom+h)-src.top)/h
+    }
+    point
+}
+
+// Reconstruct a newly visible crop from recent pointer and toggle samples.
+// A switch may have arrived before this view's very first picture. Reusing
+// the last visible depth here would restart or reverse the spring.
+priv fn follow_lens(mut l: Lens, src: Screen, recent: Vec<(Point, u64)>, now: f64, failed: bool) {
+    if l.updated == now || recent.is_empty() { return }
+    if failed {
+        if l.updated >= 0.0 { l.updated = now }
+        return
+    }
+    let bit = 1u64 << src.index
+    let first = l.updated < 0.0 || now-l.updated > 0.5
+    let settled = first && (recent[0].1 & bit) != 0
+    if first {
+        l.updated = -1.0
+        l.on = settled
+    }
+    for (raw, switches) in recent {
+        if raw.time <= l.updated { continue }
+        let on = (switches & bit) != 0
+        advance_lens(mut l, raw.time, display_point(src, raw), on, src.amount, src.follow, settled && on && raw.time == now)
+    }
+}
+
+priv fn draw_display(mut p: StandIn, mut scene: compositor.Scene, d: Demand, src: Screen,
+    item: std.json.Value, rect: compositor.Rect, name: str, report: bool, iso: bool) {
+    let surface = src.frame.clone()
+    surface.epoch = d.epoch
+    let id = scene.layers.len()+1
+    let layer = compositor.Layer.surface(id, surface, rect, id.to_i32())
+    if !iso {
+        let crop = isocast.proto.get(item, "crop")
+        let w = surface.width.to_f32()
+        let h = surface.height.to_f32()
+        let left = isocast.proto.number(crop, "left", 0).to_f32()/w
+        let top = isocast.proto.number(crop, "top", 0).to_f32()/h
+        let width = 1.0-left-isocast.proto.number(crop, "right", 0).to_f32()/w
+        let height = 1.0-top-isocast.proto.number(crop, "bottom", 0).to_f32()/h
+        if width <= 0.0 || height <= 0.0 { return }
+        let bounds = compositor.Rect.new(left, top, width, height)
+        let fit = match isocast.proto.text(item, "fit", "contain") {
+            "cover" => compositor.Fit.Cover, "stretch" => compositor.Fit.Stretch, _ => compositor.Fit.Contain,
+        }
+        let (dst, base) = compositor.resolve_fit(surface.width, surface.height, bounds, rect, fit)
+        let i = p.lenses.find_index { row => row.index == src.index && same_box(row.bounds, bounds) && same_box(row.base, base) } ?? p.lenses.len()
+        if i == p.lenses.len() {
+            if i >= 256 { return }
+            p.lenses.push(Lens { index: src.index, base, bounds })
+        }
+        let on = (d.zoom & (1u64 << src.index)) != 0
+        follow_lens(mut p.lenses[i], src, p.recent, p.when, p.failed)
+        let uv = p.lenses[i].view
+        layer.src_crop = uv
+        layer.dst_rect = dst
+        let transform = isocast.proto.get(isocast.proto.get(item, "style"), "transform")
+        let rotation = isocast.proto.get(transform, "rotate").as_f64() ?? 0.0
+        if isocast.proto.flag(transform, "flip_horizontal", false) && isocast.proto.flag(transform, "flip_vertical", false) { rotation += 180.0 }
+        layer.rotation_rad = (rotation*0.017453292519943295).to_f32()
+        if report && on {
+            let coords: Vec<f32> = [uv.x, uv.y, uv.x+uv.width, uv.y+uv.height]
+            p.marks.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("item", isocast.proto.string(name)),
+                ("shows", isocast.proto.value(coords))]))
+        }
+    }
+    scene.layers.push(layer)
+}
+
+priv fn display_items(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: isocast.proto.Setup,
+    items: std.json.Value, parent: compositor.Rect, sx: f32, sy: f32, prefix: str, depth: u32, report: bool) {
+    if depth >= 8 { return }
+    for row in isocast.proto.items(items) {
+        if !isocast.proto.flag(row, "visible", true) { continue }
+        let r = isocast.proto.get(row, "rect")
+        let rect = compositor.Rect.new(parent.x+sx*(isocast.proto.get(r, "x").as_f64() ?? 0.0).to_f32(),
+            parent.y+sy*(isocast.proto.get(r, "y").as_f64() ?? 0.0).to_f32(),
+            sx*(isocast.proto.get(r, "width").as_f64() ?? (parent.width/sx).to_f64()).to_f32(),
+            sy*(isocast.proto.get(r, "height").as_f64() ?? (parent.height/sy).to_f64()).to_f32())
+        if rect.width <= 0.0 || rect.height <= 0.0 { continue }
+        let key = isocast.proto.text(row, "source", "")
+        let name = prefix.clone()
+        name.push(isocast.proto.text(row, "id", key))
+        let inner = isocast.proto.text(row, "scene", "")
+        if !inner.is_empty() {
+            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+                if isocast.proto.text(sc, "id", "") == inner {
+                    display_items(mut p, mut scene, d, setup, isocast.proto.get(sc, "items"), rect,
+                        rect.width/setup.canvas.width.to_f32(), rect.height/setup.canvas.height.to_f32(), "$name/", depth+1, report)
+                }
+            }
+        } else if isocast.proto.get(row, "children").is_array() {
+            display_items(mut p, mut scene, d, setup, isocast.proto.get(row, "children"), rect, sx, sy, "$name/", depth+1, report)
+        } else if (p.screens.find_index { screen => screen.id == key }) is .Some(i) {
+            let src = p.screens[i].clone()
+            draw_display(mut p, mut scene, d, src, row, rect, name, report, false)
+        }
+    }
+}
+
+priv fn screens(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: isocast.proto.Setup, view: View, report: bool) {
+    if d.covered || p.screens.is_empty() { return }
+    let rect = compositor.Rect.full(view.width, view.height)
+    if !view.source.is_empty() {
+        if (p.screens.find_index { screen => screen.id == view.source }) is .Some(i) {
+            let src = p.screens[i].clone()
+            draw_display(mut p, mut scene, d, src, .Null, rect, "", false, true)
+        }
+        return
+    }
+    let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let index = if view.canvas == "vertical" { d.vertical } else { d.scene }
+    if index >= scenes.len() { return }
+    let doc = scenes[index].clone()
+    let sx = rect.width/setup.canvas.width.to_f32()
+    let sy = rect.height/setup.canvas.height.to_f32()
+    if !view.canvas.is_empty() && isocast.proto.get(doc, view.canvas).is_object() {
+        doc = isocast.proto.get(doc, view.canvas)
+        sx = 1.0
+        sy = 1.0
+    }
+    display_items(mut p, mut scene, d, setup, isocast.proto.get(doc, "items"), rect, sx, sy, "", 0, report)
+}
+
+priv fn zoomed(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.ctl.setup.sources.len() {
+        if i < 64 && (s.demand.zoom & (1u64 << i)) != 0 { out.push(s.ctl.setup.sources[i].id.clone()) }
+    }
+    out
+}
+
+priv fn zoom_rpc(mut s: Server, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+    let id = isocast.proto.text(p, "source", "")
+    let names = [src.id.clone() for src in s.ctl.setup.sources if src.kind == "display"]
+    let index = s.ctl.setup.sources.find_index { src => src.id == id && src.kind == "display" } ?? 64
+    if index >= 64 { fail isocast.proto.invalid("source: expected one of ${std.text.join(names, ", ")}") }
+    if s.cfg.screen_script.is_empty() { fail isocast.proto.invalid("mouse_zoom: no scripted pointer") }
+    let bit = 1u64 << index
+    let old = (s.demand.zoom & bit) != 0
+    let on = isocast.proto.flag(p, "on", !old)
+    if on != old {
+        s.demand.zoom ^= bit
+        s.demand.zoom_edges[index] += 1
+    }
+    isocast.proto.object([("source", isocast.proto.string(id)), ("on", isocast.proto.value(on)), ("changed", isocast.proto.value(on != old))])
+}

@@ -1,0 +1,81 @@
+namespace isocastd_core
+
+pub struct Fault { priv message: str }
+pub fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+priv fn ticks() -> i64 needs { Host } { Host.now_ticks().to_i64() }
+priv fn micros() -> u64 needs { Host } {
+    (mediatime.rescale(ticks(), 1000000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+}
+
+pub struct Settings {
+    os: str, ring_transport: str, ring_service: str,
+    service: str, enabled_plugins: Vec<str> = [], plugins: str, file_keys: bool,
+    report_to: str, twitch: str, youtube: str, kick: str,
+    stalled: str, no_picture: bool, gpu_fault: str, screen_script: str,
+    socket: str, setup: str, cache: str, meter: str, shader: str, inject: str, hold: str, log: str, require_hw: bool,
+}
+
+priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { Fault } {
+    let socket = platform.socket.clone()
+    let dir = if platform.state_dir.is_empty() {
+        std.path.parent_in(std.path.host_flavor(), socket) ?? fail fault("ISOCAST_SOCKET: expected an absolute socket path")
+    } else { platform.state_dir.clone() }
+    let cache = std.sys.Env.var("ISOCAST_CACHE_DIR") ?? dir.clone()
+    if platform.service.is_empty() { fail fault("invalid bundle identifier") }
+    Settings { service: platform.service.clone(), os: platform.os.clone(),
+        ring_service: platform.ring_service.clone(), ring_transport: platform.ring_transport.clone(),
+        stalled: std.sys.Env.var("ISOCAST_TEST_ISO_TIMEOUT") ?? "", no_picture: (std.sys.Env.var("ISOCAST_TEST_ISO_NO_PICTURE") ?? "") == "1",
+        gpu_fault: std.sys.Env.var("ISOCAST_GPU_FAULT") ?? "", screen_script: std.sys.Env.var("ISOCAST_TEST_SCREEN") ?? "",
+        plugins: std.sys.Env.var("ISOCAST_PLUGINS") ?? "$dir/plugins", file_keys: (std.sys.Env.var("ISOCAST_SECRET_STORE") ?? "") == "file",
+        report_to: std.sys.Env.var("ISOCAST_REPORT_ENDPOINT") ?? "", twitch: std.sys.Env.var("ISOCAST_TEST_TWITCH_CHAT") ?? "", youtube: std.sys.Env.var("ISOCAST_TEST_YOUTUBE_CHAT") ?? "",
+        kick: std.sys.Env.var("ISOCAST_TEST_KICK_CHAT") ?? "", socket, setup: std.sys.Env.var("ISOCAST_SETUP") ?? "$dir/setup.json", cache,
+        log: std.sys.Env.var("ISOCAST_LOG_DIR") ?? "$dir/logs",
+        meter: platform.meter.clone(), require_hw: platform.require_hw, shader: platform.shader.clone(),
+        hold: std.sys.Env.var("ISOCAST_DEBUG_PICTURE_HOLD") ?? "",
+        inject: std.sys.Env.var("ISOCAST_TEST_PATTERN_FAIL_AFTER") ?? "" }
+}
+
+priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
+    let data = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) ?? fail fault("ISOCAST_SETUP: cannot read $path")
+    } else {
+        r#"{"version":1,"name":"Isocast","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#
+    }
+    if (try isocast.proto.parse_setup(data)) is .Ok(setup) { return setup }
+    let doc = toml.parse(data) ?? fail fault("ISOCAST_SETUP: expected JSON or TOML in $path")
+    isocast.proto.parse_setup(toml.encode_json(doc, false)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
+}
+
+pub fn run(platform: Platform) -> u8
+    needs { Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
+        tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Env.arg(0) is .Some(arg) {
+        if std.sys.Env.arg(1).is_none() {
+            if arg == "--audio-component" { return Host.filter_guest() }
+            if arg == "-V" || arg == "--version" {
+                std.sys.Stdio.write_out("isocastd 0.0.18 (blood)\n") ?? return 1
+                return 0
+            }
+            if arg == "-h" || arg == "--help" {
+                std.sys.Stdio.write_out("Usage: isocastd [-h|--help|-V|--version|--native-log-relay]\nEnvironment: ISOCAST_SOCKET, ISOCAST_SETUP (JSON or TOML), ISOCAST_LOG_DIR, ISOCAST_STREAM_KEY, ISOCAST_METER_SHM, ISOCAST_CACHE_DIR, ISOCAST_TLS_CA_DER, ISOCAST_NATIVE_RELAY${platform.extra_env}\n") ?? return 1
+                return 0
+            }
+            if arg == "--native-log-relay" {
+                relay() catch { err => { std.sys.Stdio.eprintln("isocastd: ${redact.scrub(err.message)}"); return 1 } }
+                return 0
+            }
+        }
+        std.sys.Stdio.eprintln("isocastd: use --help for valid options")
+        return 2
+    }
+    try {
+        let cfg = settings(platform)?
+        let setup = initial(cfg.setup)?
+        serve(cfg, setup, platform)?
+        0u8
+    } catch {
+        Fault { message } => { std.sys.Stdio.eprintln("isocastd: ${redact.scrub(message)}"); 1u8 }
+    }
+}

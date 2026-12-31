@@ -1,0 +1,79 @@
+namespace isocastd_core
+
+priv fn project_info(dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let path = "$dir/.isocast-project.json"
+    let info = std.sys.Fs.stat(path) ?? return .Null
+    if !(info.kind is .File) || info.len > 65536 { return .Null }
+    std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+}
+
+priv fn project_row(folder: str, id: str, name: str, manifests: Vec<isocast.proto.Manifest>) -> std.json.Value {
+    let files: Vec<str> = []
+    let takes: Vec<str> = []
+    for m in manifests {
+        let row = m.clone()
+        row.folder = folder.clone()
+        takes.push(isocast.proto.manifest_path(row))
+        for file in isocast.proto.paths(row) { files.push(file.clone()) }
+    }
+    isocast.proto.object([("folder", isocast.proto.string(folder)), ("id", isocast.proto.string(id)), ("name", isocast.proto.string(name)),
+        ("takes", isocast.proto.value(takes)), ("files", isocast.proto.value(files))])
+}
+
+priv fn projects(s: Server, mut out: isocast.control.Outcome, method: str, p: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let root = s.ctl.setup.recording.folder
+    let all = mediaio.Storage.list_dir(root) ?? []
+    let rows: Vec<std.json.Value> = []
+    let rename = method == "rename_project"
+    let target = isocast.proto.text(p, "project", "")
+    if rename && s.ctl.session is .Some(session) && session.manifest.session == target {
+        fail isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "project: stop recording before renaming" }
+    }
+    for folder in all {
+        if !(folder.kind is .Dir) { continue }
+        let dir = "$root/${folder.name}"
+        let info = project_info(dir)
+        let id = isocast.proto.text(info, "id", "")
+        if id.is_empty() || (rename && target != id) { continue }
+        let prefix = isocast.proto.text(info, "prefix", "")
+        let name = folder.name.strip_prefix(prefix) ?? folder.name.clone()
+        let index = isocast.library.Projects.new()
+        let takes: Vec<isocast.proto.Manifest> = []
+        for entry in mediaio.Storage.list_dir(dir) ?? [] {
+            if !(entry.kind is .File) || !entry.name.ends_with(".session.json") { continue }
+            let bytes = std.sys.Fs.read_text("$dir/${entry.name}") ?? continue
+            let m = std.json.decode<isocast.proto.Manifest>(bytes) ?? continue
+            if m.session != id || entry.name != "take-${m.take_index}.session.json" { continue }
+            if (m.files.any { f => has_separator(f.path) || f.path == ".." }) { continue }
+            index.index_session(bytes, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone() }) ?? continue
+            takes.push(m)
+        }
+        if takes.is_empty() { continue }
+        takes.sort_by { a, b => a.take_index.cmp(b.take_index) }
+        if !rename {
+            if std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(isocast.proto.text(p, "query", ""))) {
+                rows.push(project_row(dir, id, name, takes))
+            }
+            continue
+        }
+        let new_name = isocast.proto.text(p, "name", "")
+        index.rename_project(id, new_name) catch { err => fail library_error(err) }
+        if has_separator(prefix) || prefix.contains("..") { fail isocast.proto.invalid("project: invalid folder prefix") }
+        let dest = "$root/$prefix$new_name"
+        let suffix = 1u64
+        while dest != dir && (std.sys.Fs.exists(dest) ?? fail isocast.proto.invalid("project: cannot inspect destination")) {
+            suffix += 1
+            dest = "$root/$prefix$new_name $suffix"
+        }
+        if dest != dir { std.sys.Fs.rename(dir, dest) ?? fail isocast.proto.invalid("project: cannot rename directory") }
+        let row = project_row(dest, id, new_name, takes)
+        let result = isocast.proto.object([("project", row), ("old_folder", isocast.proto.string(dir)), ("old_name", isocast.proto.string(name))])
+        isocast.control.emit(s.ctl, mut out, "project_renamed", result)
+        return result
+    }
+    if rename { fail isocast.proto.invalid("project: unknown id") }
+    rows.sort_by { x, y => isocast.proto.text(y, "folder", "").cmp(isocast.proto.text(x, "folder", "")) }
+    rows.truncate(std.num.min(rows.len(), isocast.proto.number(p, "limit", 2000)))
+    isocast.proto.object([("projects", isocast.proto.array(rows))])
+}

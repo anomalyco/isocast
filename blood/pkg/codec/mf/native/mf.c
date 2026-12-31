@@ -510,7 +510,7 @@ static int attach(Session *s) {
 
 int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
     *id = 0;
-    if (cfg->codec > HEVC) return DISABLED;
+    if (cfg->codec > AV1) return DISABLED;
     if (!cfg->kbps || cfg->kbps > UINT32_MAX / 1000 || cfg->peak > UINT32_MAX / 1000) return BAD;
     if (!cfg->codec) {
         if ((cfg->rate != 44100 && cfg->rate != 48000) || !cfg->channels || cfg->channels > 2 ||
@@ -685,9 +685,13 @@ broken:
  * references or previously signalled asynchronous output events. */
 static int ready(Session *s, uint64_t epoch) {
     if (s->started && epoch < s->epoch) return EPOCH;
-    if (s->draining || s->fault) return FAULT;
-    if (s->started && epoch > s->epoch) {
-        clear_queue(s);
+    if ((s->draining && !s->drained) || s->fault) return FAULT;
+    /* Warm-up and split are fences, not the end of the session. A drained
+     * MFT cannot take another sample until it has been restarted. Keep
+     * queued output unless a privacy cut invalidates the old epoch. */
+    if (s->drained || (s->started && epoch > s->epoch)) {
+        if (epoch > s->epoch) clear_queue(s);
+        s->draining = s->drained = false;
         detach(s);
         s->sent = s->received = s->credits = s->samples = 0;
         s->units = 0;

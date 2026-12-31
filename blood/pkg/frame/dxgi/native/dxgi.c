@@ -13,7 +13,7 @@ typedef struct {
 typedef struct {
     Slot slots[BLOOD_DXGI_MAX_SLOTS];
     ID3D11Texture2D *staging[2];
-    uint16_t count;
+    uint16_t name, count;
     BOOL external;
 } Bank;
 
@@ -192,17 +192,30 @@ static int allocate(BloodDxgiSurface *s, UINT w, UINT h, DXGI_FORMAT f, BOOL sha
     return 0;
 }
 
+// The upper word of a frame token is a logical name. Limit the number of
+// live banks, not the names the engine may choose. Caller holds registry.
+static Bank *named_bank(uint16_t name) {
+    Bank *empty = NULL;
+    for (unsigned i = 0; i < BLOOD_DXGI_MAX_BANKS; ++i) {
+        Bank *b = &banks[i];
+        if (b->count && b->name == name) return b;
+        if (!b->count && !empty) empty = b;
+    }
+    return empty;
+}
+
 int32_t blood_dxgi_alloc_bank(uint16_t n, uint16_t count, uint32_t w, uint32_t h,
                               uint32_t format, uint32_t flags, uint64_t luid) {
     DXGI_FORMAT f = (DXGI_FORMAT)format;
     if (!supported(f)) return BLOOD_DXGI_UNSUPPORTED;
-    if (n >= BLOOD_DXGI_MAX_BANKS || !count || count > BLOOD_DXGI_MAX_SLOTS ||
+    if (!count || count > BLOOD_DXGI_MAX_SLOTS ||
         !w || !h || w > 16384 || h > 16384 || (flags & ~BLOOD_DXGI_SHARED) ||
         (planar(f) && ((w | h) & 1))) return BLOOD_DXGI_INVALID;
     AcquireSRWLockExclusive(&registry);
-    Bank *b = &banks[n];
-    int rc = b->count ? BLOOD_DXGI_IN_USE : pin(luid);
+    Bank *b = named_bank(n);
+    int rc = !b || b->count ? BLOOD_DXGI_IN_USE : pin(luid);
     if (!rc) {
+        b->name = n;
         b->count = count;
         for (unsigned i = 0; i < count; ++i) {
             rc = allocate(&b->slots[i].surface, w, h, f, flags & BLOOD_DXGI_SHARED);
@@ -217,17 +230,16 @@ int32_t blood_dxgi_alloc_bank(uint16_t n, uint16_t count, uint32_t w, uint32_t h
 }
 
 int32_t blood_dxgi_free_bank(uint16_t n) {
-    if (n >= BLOOD_DXGI_MAX_BANKS) return BLOOD_DXGI_INVALID;
     AcquireSRWLockExclusive(&registry);
-    int rc = banks[n].count ? 0 : BLOOD_DXGI_STALE;
-    if (!rc) reset_bank(&banks[n]);
+    Bank *b = named_bank(n);
+    int rc = b && b->count ? 0 : BLOOD_DXGI_STALE;
+    if (!rc) reset_bank(b);
     ReleaseSRWLockExclusive(&registry);
     return rc;
 }
 
 static Bank *bank_for(uint64_t t) {
-    return (t >> 48) < BLOOD_DXGI_MAX_BANKS && (uint16_t)(t >> 32) < BLOOD_DXGI_MAX_SLOTS &&
-           (uint32_t)t ? &banks[t >> 48] : NULL;
+    return (uint16_t)(t >> 32) < BLOOD_DXGI_MAX_SLOTS && (uint32_t)t ? named_bank((uint16_t)(t >> 48)) : NULL;
 }
 
 static Slot *lookup(uint64_t t) {
@@ -282,6 +294,7 @@ static int bind(uint64_t t, BloodDxgiSurface surface) {
     if (b->count && !b->external) return BLOOD_DXGI_IN_USE;
     if (!b->count) {
         ++pins;
+        b->name = (uint16_t)(t >> 48);
         b->external = TRUE;
         b->count = BLOOD_DXGI_MAX_SLOTS;
     }
@@ -391,7 +404,7 @@ int32_t blood_dxgi_close_shared_handle(uint64_t h) {
 }
 
 int32_t blood_dxgi_import_shared_handle(uint64_t t, uint64_t h) {
-    if (!h || !bank_for(t)) return BLOOD_DXGI_INVALID;
+    if (!h || (uint16_t)(t >> 32) >= BLOOD_DXGI_MAX_SLOTS || !(uint32_t)t) return BLOOD_DXGI_INVALID;
     AcquireSRWLockExclusive(&registry);
     int rc = pin(0);
     if (!rc) {

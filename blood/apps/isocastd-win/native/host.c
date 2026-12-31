@@ -1,0 +1,307 @@
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <bcrypt.h>
+#include <aclapi.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <wchar.h>
+
+typedef struct { const WCHAR *name; const uint8_t *data; DWORD len; } Shader;
+#if __has_include("shaders.h")
+#include "shaders.h"
+#else
+// Allow native workspace checks before running build.ps1. Never open an
+// engine without a complete shader set or an explicit external directory.
+static const Shader shaders[] = {{NULL, NULL, 0}};
+#endif
+
+static bool wide(const char *s, size_t n, WCHAR *dst, int cap) {
+    if (!n || n > INT_MAX || memchr(s, 0, n)) return false;
+    int k = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)n, dst, cap - 1);
+    if (!k) return false;
+    dst[k] = 0;
+    return true;
+}
+
+static bool create_file(const WCHAR *path, const uint8_t *data, DWORD n) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(h, data, n, &written, NULL) && written == n;
+    if (!CloseHandle(h) || !ok) { DeleteFileW(path); return false; }
+    return true;
+}
+
+bool iso_publish(const char *from, size_t n, const char *to, size_t m) {
+    WCHAR src[4096], dst[4096];
+    return wide(from, n, src, _countof(src)) && wide(to, m, dst, _countof(dst)) &&
+           MoveFileExW(src, dst, MOVEFILE_WRITE_THROUGH);
+}
+
+bool iso_save_png(const char *name, size_t len, const uint8_t *data, size_t count) {
+    WCHAR path[4096];
+    if (count > UINT32_MAX || count < 8 || memcmp(data, "\x89PNG\r\n\x1a\n", 8) ||
+        !wide(name, len, path, _countof(path))) return false;
+    size_t n = wcslen(path);
+    return n > 7 && path[1] == ':' && (path[2] == '\\' || path[2] == '/') &&
+           !wcschr(path + 2, ':') && !_wcsicmp(path + n - 4, L".png") &&
+           create_file(path, data, (DWORD)count);
+}
+
+void iso_unlink(const char *name, size_t n) {
+    WCHAR path[4096];
+    if (wide(name, n, path, _countof(path))) DeleteFileW(path);
+}
+
+uint64_t iso_inode(const char *name, size_t n) {
+    WCHAR path[4096];
+    if (!wide(name, n, path, _countof(path))) return 0;
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    uint64_t id = GetFileInformationByHandle(h, &info)
+        ? ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow : 0;
+    CloseHandle(h);
+    return id;
+}
+
+uint64_t iso_pid(void) { return GetCurrentProcessId(); }
+uint64_t iso_wall(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    return (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000 - 11644473600000ULL;
+}
+void iso_random(uint8_t *dst, size_t n) {
+    // Host.random has no failure result. Never hand a caller partial entropy.
+    while (n) {
+        ULONG chunk = n > 65536 ? 65536 : (ULONG)n;
+        if (BCryptGenRandom(NULL, dst, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) { Sleep(1); continue; }
+        dst += chunk;
+        n -= chunk;
+    }
+}
+
+// Protect the directory before the first file exists. Its children inherit
+// full control for this token's user, including when TEMP is shared.
+static bool private_dir(const WCHAR *dir) {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+    DWORD n;
+    BOOL ok = GetTokenInformation(token, TokenUser, &owner, sizeof owner, &n);
+    CloseHandle(token);
+    union { ACL acl; BYTE bytes[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE]; } access;
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa = {sizeof sa, &sd, FALSE};
+    return ok && InitializeAcl(&access.acl, sizeof access, ACL_REVISION) &&
+           AddAccessAllowedAceEx(&access.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                 FILE_ALL_ACCESS, owner.user.User.Sid) &&
+           InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+           SetSecurityDescriptorDacl(&sd, TRUE, &access.acl, FALSE) &&
+           SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) &&
+           CreateDirectoryW(dir, &sa);
+}
+
+// POSIX mode bits do not describe a Windows directory. Accept an existing
+// book only when it has the same private, inheritable user ACL we create.
+// Never take over an existing directory or follow a junction.
+bool iso_private(const char *path, size_t n) {
+    WCHAR dir[4096];
+    if (!wide(path, n, dir, _countof(dir))) return false;
+    if (private_dir(dir)) return true;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    HANDLE h = CreateFileW(dir, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE token;
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+    DWORD len;
+    bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    if (ok) {
+        ok = GetTokenInformation(token, TokenUser, &owner, sizeof owner, &len);
+        CloseHandle(token);
+    }
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL acl = NULL;
+    void *p = NULL;
+    ok = ok && GetFileInformationByHandle(h, &info) &&
+         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY &&
+         GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &sd) == ERROR_SUCCESS &&
+         acl && acl->AceCount == 1 && GetAce(acl, 0, &p);
+    if (ok) {
+        ACCESS_ALLOWED_ACE *ace = p;
+        ok = ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+             ace->Header.AceFlags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) &&
+             EqualSid(&ace->SidStart, owner.user.User.Sid) && ace->Mask == FILE_ALL_ACCESS;
+    }
+    if (sd) LocalFree(sd);
+    CloseHandle(h);
+    return ok;
+}
+
+static void remove_dir(WCHAR *dir, unsigned count) {
+    size_t n = wcslen(dir);
+    dir[n] = '\\';
+    for (unsigned i = 0; i < count; ++i) {
+        memcpy(dir + n + 1, shaders[i].name, (wcslen(shaders[i].name) + 1) * sizeof(WCHAR));
+        DeleteFileW(dir);
+    }
+    dir[n] = 0;
+    RemoveDirectoryW(dir);
+}
+
+uint64_t embed_shader_path(char *dst, size_t cap) {
+    WCHAR dir[1024];
+    DWORD n = GetTempPathW(_countof(dir), dir);
+    if (!n || n > _countof(dir) - 64 || _countof(shaders) != 7 || cap > INT_MAX) return 0;
+    uint8_t id[16];
+    iso_random(id, sizeof id);
+    for (unsigned i = 0; i < sizeof id; ++i) {
+        dir[n++] = L"0123456789abcdef"[id[i] >> 4];
+        dir[n++] = L"0123456789abcdef"[id[i] & 15];
+    }
+    dir[n] = 0;
+    int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, dir, (int)n, dst, (int)cap, NULL, NULL);
+    if (!len || !private_dir(dir)) return 0;
+    dir[n] = '\\';
+    for (unsigned i = 0; i < _countof(shaders); ++i) {
+        memcpy(dir + n + 1, shaders[i].name, (wcslen(shaders[i].name) + 1) * sizeof(WCHAR));
+        if (!create_file(dir, shaders[i].data, shaders[i].len)) {
+            dir[n] = 0;
+            remove_dir(dir, i);
+            return 0;
+        }
+    }
+    return (uint64_t)len;
+}
+
+// D3D11 consumes all blobs synchronously. Remove them before serving frames,
+// including if opening the compositor failed. No files persist during a take.
+void iso_remove_shaders(const char *s, size_t n) {
+    WCHAR dir[1024];
+    if (wide(s, n, dir, _countof(dir) - 32)) remove_dir(dir, _countof(shaders));
+}
+
+static HANDLE self_pipe = INVALID_HANDLE_VALUE;
+static HANDLE wake;
+
+static BOOL WINAPI control(DWORD code) {
+    if (code != CTRL_C_EVENT && code != CTRL_BREAK_EVENT && code != CTRL_CLOSE_EVENT &&
+        code != CTRL_SHUTDOWN_EVENT && code != CTRL_LOGOFF_EVENT) return FALSE;
+    static const char msg[] = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n";
+    DWORD written;
+    SetEvent(wake);
+    return WriteFile(self_pipe, msg, sizeof msg - 1, &written, NULL) && written == sizeof msg - 1;
+}
+
+bool iso_signals(const char *path, size_t len) {
+    WCHAR name[256];
+    if (!wide(path, len, name, _countof(name)) || _wcsnicmp(name, L"\\\\.\\pipe\\", 9)) return false;
+    wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!wake) return false;
+    self_pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    return self_pipe != INVALID_HANDLE_VALUE && SetConsoleCtrlHandler(control, TRUE);
+}
+
+void iso_finish(void) {
+    if (self_pipe != INVALID_HANDLE_VALUE) {
+        SetConsoleCtrlHandler(control, FALSE);
+        CloseHandle(self_pipe);
+        self_pipe = INVALID_HANDLE_VALUE;
+    }
+    if (wake) { CloseHandle(wake); wake = NULL; }
+}
+
+void iso_delay(uint32_t ms) { if (ms) Sleep(1); }
+
+// One timer per pacing task. The i32 handle in Host is a success tag, never
+// a narrowed Windows HANDLE. The clock epoch is the same QPC as WASAPI.
+static _Thread_local HANDLE pacing;
+int32_t iso_timer(void) {
+    pacing = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!pacing) pacing = CreateWaitableTimerW(NULL, FALSE, NULL);
+    return pacing ? 1 : -1;
+}
+void iso_timer_close(int32_t fd) {
+    if (fd >= 0 && pacing) { CloseHandle(pacing); pacing = NULL; }
+}
+bool iso_wait(int32_t fd, uint64_t due) {
+    if (fd < 0 || !pacing) return false;
+    HANDLE events[] = {pacing, wake};
+    LARGE_INTEGER hz, now, relative;
+    if (!QueryPerformanceFrequency(&hz)) return false;
+    const uint64_t rate = 141120000, freq = hz.QuadPart;
+    for (;;) {
+        if (!QueryPerformanceCounter(&now)) return false;
+        uint64_t t = now.QuadPart / freq * rate + now.QuadPart % freq * rate / freq;
+        if (t >= due) return true;
+        if (due - t > rate * 60) return false;
+        relative.QuadPart = -(LONGLONG)(((due - t) * 10000000 + rate - 1) / rate);
+        if (!SetWaitableTimer(pacing, &relative, 0, NULL, NULL, FALSE)) return false;
+        DWORD result = WaitForMultipleObjects(wake ? 2 : 1, events, FALSE, INFINITE);
+        if (result != WAIT_OBJECT_0) return result == WAIT_OBJECT_0 + 1;
+    }
+}
+
+// Per-worker timing histograms; separate timer jitter from missed deadlines.
+enum { stages = 13, bins = 4096 };
+typedef struct { uint32_t n, counts[bins]; uint64_t max, at; } Histogram;
+static _Thread_local struct {
+    Histogram h[stages];
+    uint64_t slot;
+    LARGE_INTEGER hz;
+} timings;
+
+void iso_begin_times(void) {
+    memset(&timings, 0, sizeof timings);
+    QueryPerformanceFrequency(&timings.hz);
+}
+
+static void observe(unsigned stage, uint64_t us) {
+    if (stage >= stages) return;
+    Histogram *h = &timings.h[stage];
+    if (us > h->max) { h->max = us; h->at = timings.slot; }
+    unsigned shift = us < 256 ? 0 : 56 - __builtin_clzll(us);
+    unsigned index = (unsigned)(us >> shift) + 128 * shift;
+    ++h->counts[index < bins ? index : bins - 1];
+    ++h->n;
+}
+
+uint64_t iso_mark(void) {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+}
+void iso_span(uint32_t stage, uint64_t start) {
+    uint64_t hz = timings.hz.QuadPart;
+    if (hz) observe(stage, ((iso_mark() - start) * 1000000 + hz / 2) / hz);
+}
+void iso_wake(uint64_t slot, uint64_t us, bool slept, uint64_t wait_us, uint64_t media_us) {
+    timings.slot = slot;
+    observe(0, us);
+    if (slept) { observe(1, us); observe(2, wait_us); }
+    observe(9, media_us);
+}
+void iso_gpu(uint64_t ns) { observe(8, (ns+500)/1000); }
+uint64_t iso_quantile(uint32_t stage, uint32_t pct) {
+    if (stage >= stages) return 0;
+    const Histogram *h = &timings.h[stage];
+    if (pct == 102) return h->n;
+    if (!h->n || pct == 100) return h->max;
+    if (pct == 101) return h->at;
+    uint64_t target = (uint64_t)h->n * pct / 100;
+    for (unsigned i = 0; i < bins; ++i) {
+        if (target < h->counts[i]) {
+            unsigned shift = i < 256 ? 0 : i/128 - 1;
+            return ((uint64_t)i - 128*shift) << shift;
+        }
+        target -= h->counts[i];
+    }
+    return h->max;
+}

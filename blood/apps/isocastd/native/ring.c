@@ -7,6 +7,10 @@
 #include <string.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
+
+extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 
 enum { REQUEST = 0x1500ca51, REPLY = 0x1500ca52, REFUSED = 0x1500ca53 };
 typedef struct { mach_msg_header_t header; uint8_t token[16]; } Request;
@@ -22,11 +26,19 @@ typedef struct {
     uint64_t pid;
 } Offer;
 static Offer offers[4];
+// Keep the IOSurface, not the allocating CVPixelBuffer: the latter holds
+// the global use count above zero even after WindowServer is done.
+static IOSurfaceRef kept[4][8];
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static mach_port_t receiver = MACH_PORT_NULL;
 static void clear(Offer *item) {
     for (unsigned i=0; i<item->count; i++) mach_port_deallocate(mach_task_self(),item->rights[i]);
     memset(item,0,sizeof(*item));
+}
+static void clear_kept(uint32_t index) {
+    for (unsigned i=0; i<8; i++) {
+        if (kept[index][i]) { CFRelease(kept[index][i]); kept[index][i] = NULL; }
+    }
 }
 bool iso_ring_open(const uint8_t *name, size_t n) {
     if (receiver) return true;
@@ -56,7 +68,9 @@ bool iso_ring_open(const uint8_t *name, size_t n) {
 void iso_ring_close(void) {
     if (receiver) mach_port_mod_refs(mach_task_self(), receiver, MACH_PORT_RIGHT_RECEIVE, -1);
     receiver = MACH_PORT_NULL;
-    for (unsigned i=0; i<4; i++) clear(&offers[i]);
+    os_unfair_lock_lock(&lock);
+    for (unsigned i=0; i<4; i++) { clear(&offers[i]); clear_kept(i); }
+    os_unfair_lock_unlock(&lock);
 }
 void iso_ring_offer(uint32_t index, uint64_t pid, const uint8_t *key, size_t n,
                     const uint32_t *ports, size_t count) {
@@ -64,11 +78,30 @@ void iso_ring_offer(uint32_t index, uint64_t pid, const uint8_t *key, size_t n,
     os_unfair_lock_lock(&lock);
     Offer *o = &offers[index];
     clear(o);
+    clear_kept(index);
     o->pid = pid;
     memcpy(o->token,key,n);
     o->count = (unsigned)count;
-    for (size_t i=0; i<count; i++) o->rights[i] = ports[i];
+    for (size_t i=0; i<count; i++) {
+        o->rights[i] = ports[i];
+        kept[index][i] = IOSurfaceLookupFromMachPort(ports[i]);
+    }
     os_unfair_lock_unlock(&lock);
+}
+bool iso_ring_bind(uint32_t index, uint32_t slot, uint64_t token) {
+    if (index >= 4 || slot >= 8) return false;
+    os_unfair_lock_lock(&lock);
+    IOSurfaceRef s = kept[index][slot];
+    if (s) CFRetain(s);
+    os_unfair_lock_unlock(&lock);
+    if (!s) return false;
+    CVPixelBufferRef pb = NULL;
+    CVReturn cr = CVPixelBufferCreateWithIOSurface(NULL, s, NULL, &pb);
+    CFRelease(s);
+    if (cr || !pb) return false;
+    int32_t rc = blood_iosurf_bind_external(token, pb);
+    CVPixelBufferRelease(pb);
+    return rc == 0;
 }
 void iso_ring_receive(void) {
     if (!receiver) return;

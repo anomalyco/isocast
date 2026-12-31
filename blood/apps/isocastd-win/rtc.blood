@@ -1,0 +1,56 @@
+namespace isocastd_win
+
+// The native session is linear and cannot cross the package boundary as
+// an integer handle. Keep it here, borrowing it for one operation at a time.
+priv fn close_sessions(move sessions: Mutex<Vec<Option<rtp.awslc.Session>>>) needs { rtp.awslc.Sys } {
+    let table = Mutex.into_inner(move sessions)
+    Vec.drain_with(move table) { move item => if move item is .Some(s) { s.close() } }
+}
+
+priv layer Secure: isocastd_core.Rtc needs { rtp.awslc.Sys, tlsx.awslc.Sys } {
+    let sessions: Mutex<Vec<Option<rtp.awslc.Session>>> = Mutex.new(Vec.new_linear<Option<rtp.awslc.Session>>())
+    defer close_sessions(move sessions)
+
+    fn identity() -> tlsx.Identity fails { tlsx.Error } { tlsx.awslc.generate_self_signed_p256()? }
+    fn open(profile: rtp.SrtpProfile, move keys: rtp.SrtpKeys) -> u64 fails { rtp.Error } {
+        let pending = Option.Some(rtp.awslc.Session.open(profile, false, move keys)?)
+        let slot = sessions.with { mut table =>
+            for i in 0..table.len() {
+                if table[i].is_none() {
+                    if std.mem.replace(mut table[i], pending.take()) is .Some(old) { old.close() }
+                    return i
+                }
+            }
+            table.push_linear(pending.take())
+            table.len()-1
+        }
+        if move pending is .Some(unused) { unused.close(); fail .Exhausted }
+        slot
+    }
+    fn close(slot: u64) {
+        sessions.with { mut table =>
+            if table[slot].take() is .Some(session) { session.close() }
+        }
+    }
+    fn protect_rtp(slot: u64, packet: [u8]) -> Vec<u8> fails { rtp.Error } {
+        let result: Result<Vec<u8>, rtp.Error> = sessions.with { mut table =>
+            let .Some(session) = table[slot] else { return Result.Err(rtp.Error.Disabled) }
+            provide { rtp.awslc.Live(session) } { try rtp.Srtp.protect_rtp(packet) }
+        }
+        match move result { .Ok(bytes) => move bytes, .Err(err) => fail err }
+    }
+    fn protect_rtcp(slot: u64, packet: [u8]) -> Vec<u8> fails { rtp.Error } {
+        let result: Result<Vec<u8>, rtp.Error> = sessions.with { mut table =>
+            let .Some(session) = table[slot] else { return Result.Err(rtp.Error.Disabled) }
+            provide { rtp.awslc.Live(session) } { try rtp.Srtp.protect_rtcp(packet) }
+        }
+        match move result { .Ok(bytes) => move bytes, .Err(err) => fail err }
+    }
+    fn unprotect_rtcp(slot: u64, packet: [u8]) -> Vec<u8> fails { rtp.Error } {
+        let result: Result<Vec<u8>, rtp.Error> = sessions.with { mut table =>
+            let .Some(session) = table[slot] else { return Result.Err(rtp.Error.Disabled) }
+            provide { rtp.awslc.Live(session) } { try rtp.Srtp.unprotect_rtcp(packet) }
+        }
+        match move result { .Ok(bytes) => move bytes, .Err(err) => fail err }
+    }
+}

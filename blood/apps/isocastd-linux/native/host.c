@@ -1,0 +1,257 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#if __has_include("shaders.inc")
+#include "shaders.inc"
+#else
+// Native checks may link before the offline shader build. Opening must fail.
+static const uint8_t layer_vert[1], layer_frag[1], pack_comp[1];
+#endif
+
+static const struct { const char *name; const uint8_t *data; size_t size; } shaders[] = {
+    {"layer.vert.spv", layer_vert, sizeof layer_vert},
+    {"layer.frag.spv", layer_frag, sizeof layer_frag},
+    {"pack.comp.spv", pack_comp, sizeof pack_comp},
+};
+
+static bool path_copy(char *out, const char *src, size_t n) {
+    if (!n || n >= PATH_MAX || memchr(src, 0, n)) return false;
+    memcpy(out, src, n);
+    out[n] = 0;
+    return true;
+}
+
+void iso_defaults(void) {
+    // The core's file store creates a 0700 directory and writes 0600 files.
+    // An explicit desktop Secret Service selection never falls back silently.
+    (void)setenv("ISOCAST_SECRET_STORE", "file", 0);
+}
+
+void iso_shader_cleanup(const char *src, size_t n) {
+    char path[PATH_MAX];
+    if (!path_copy(path, src, n)) return;
+    int dir = open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return;
+    for (size_t i = 0; i < sizeof shaders / sizeof *shaders; i++) unlinkat(dir, shaders[i].name, 0);
+    close(dir);
+    rmdir(path);
+}
+
+uint64_t embed_shader_path(const char *parent, size_t n, char *out, size_t cap) {
+    static const char suffix[] = "/.shaders-XXXXXX";
+    if (sizeof layer_vert < 4 || n > PATH_MAX - sizeof suffix ||
+        n + sizeof suffix > cap || !path_copy(out, parent, n)) return 0;
+    memcpy(out + n, suffix, sizeof suffix);
+    if (!mkdtemp(out)) return 0;
+    int dir = open(out, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) { rmdir(out); return 0; }
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof shaders / sizeof *shaders; i++) {
+        int fd = openat(dir, shaders[i].name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) { ok = false; break; }
+        size_t pos = 0;
+        while (pos < shaders[i].size) {
+            ssize_t k = write(fd, shaders[i].data + pos, shaders[i].size - pos);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            pos += (size_t)k;
+        }
+        ok = close(fd) == 0 && pos == shaders[i].size;
+    }
+    close(dir);
+    if (!ok) { iso_shader_cleanup(out, strlen(out)); return 0; }
+    return strlen(out);
+}
+
+void iso_unlink(const char *src, size_t n) {
+    char path[PATH_MAX];
+    if (path_copy(path, src, n)) unlink(path);
+}
+
+bool iso_publish(const char *src, size_t n, const char *dst, size_t m) {
+    char a[PATH_MAX], b[PATH_MAX];
+    if (!path_copy(a, src, n) || !path_copy(b, dst, m)) return false;
+    // Linking a completed temporary file is atomic and never clobbers a take.
+    if (link(a, b)) return false;
+    unlink(a);
+    return true;
+}
+
+uint64_t iso_inode(const char *src, size_t n) {
+    char path[PATH_MAX];
+    struct stat s;
+    if (!path_copy(path, src, n) || lstat(path, &s)) return 0;
+    uint64_t id = s.st_ino ^ (uint64_t)s.st_dev * UINT64_C(0x9e3779b97f4a7c15);
+    return id ? id : 1;
+}
+
+uint64_t iso_wall(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+uint64_t iso_pid(void) { return getpid(); }
+
+void iso_random(uint8_t *dst, size_t len) {
+    while (len) {
+        ssize_t n = getrandom(dst, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { arc4random_buf(dst, len); return; }
+        dst += n;
+        len -= (size_t)n;
+    }
+}
+
+// Read one native stderr block or one credential datagram. Seed material
+// stays out of logs. The relay drains the producer through EOF on shutdown.
+int32_t iso_relay_read(void *dst, size_t cap) {
+    static int seed = -2;
+    if (seed == -2) {
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
+        int type = 0;
+        socklen_t len = sizeof type;
+        seed = (!getsockopt(3, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_DGRAM) ? 3 : -1;
+    }
+    for (;;) {
+        struct pollfd p[2] = {{seed, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+        if (poll(p, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (p[0].revents) {
+            ssize_t n = recv(seed, dst, cap, MSG_DONTWAIT);
+            if (n > 0) return (int32_t)n + 4096;
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            seed = -1;
+            continue;
+        }
+        ssize_t n = read(STDIN_FILENO, dst, cap);
+        if (n < 0 && errno == EINTR) continue;
+        return (int32_t)n;
+    }
+}
+
+// Both descriptors are process lifetime. Only async-signal-safe writes here.
+// The local RPC wakes epoll; eventfd also interrupts an outstanding media wait.
+static volatile sig_atomic_t control = -1, wakeup = -1;
+static void terminate(int sig) {
+    (void)sig;
+    int saved = errno;
+    static const char msg[] = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n";
+    const uint64_t one = 1;
+    if (control >= 0) (void)write(control, msg, sizeof msg - 1);
+    if (wakeup >= 0) (void)write(wakeup, &one, sizeof one);
+    errno = saved;
+}
+
+bool iso_signals(const char *path, size_t len) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (!len || len >= sizeof addr.sun_path || memchr(path, 0, len)) return false;
+    memcpy(addr.sun_path, path, len);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr)) { close(fd); return false; }
+    int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (ev < 0) { close(fd); return false; }
+    control = fd;
+    wakeup = ev;
+    struct sigaction a = {.sa_handler = SIG_IGN};
+    sigemptyset(&a.sa_mask);
+    if (sigaction(SIGPIPE, &a, NULL)) return false;
+    a.sa_handler = terminate;
+    return !sigaction(SIGINT, &a, NULL) && !sigaction(SIGTERM, &a, NULL);
+}
+
+int32_t iso_timer(void) { return timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK); }
+void iso_timer_close(int32_t fd) { if (fd >= 0) close(fd); }
+
+bool iso_wait(int32_t fd, uint64_t ticks) {
+    const uint64_t hz = 141120000;
+    if (fd < 0 || !ticks) return false;
+    struct itimerspec at = {.it_value = {
+        .tv_sec = ticks / hz, .tv_nsec = ((ticks % hz) * 1000000000 + hz - 1) / hz
+    }};
+    if (timerfd_settime(fd, TFD_TIMER_ABSTIME, &at, NULL)) return false;
+    struct pollfd p[] = {{fd, POLLIN, 0}, {wakeup, POLLIN, 0}};
+    int rc;
+    do { rc = poll(p, 2, -1); } while (rc < 0 && errno == EINTR);
+    if (rc <= 0) return false;
+    uint64_t n;
+    if (p[1].revents) { (void)read(p[1].fd, &n, sizeof n); return false; }
+    return read(fd, &n, sizeof n) == sizeof n;
+}
+
+// Per-worker histogram with exact maxima, 1 us buckets up to 256 us and
+// 128 buckets per octave above that. No allocator or sorting on the pacer.
+
+enum { stages = 13, bins = 4096 };
+typedef struct { uint32_t n, counts[bins]; uint64_t max, at; } Histogram;
+static _Thread_local struct {
+    Histogram h[stages];
+    uint64_t slot;
+} timings;
+
+void iso_begin_times(void) {
+    memset(&timings, 0, sizeof timings);
+}
+
+static void observe(unsigned stage, uint64_t us) {
+    if (stage >= stages) return;
+    Histogram *h = &timings.h[stage];
+    if (us > h->max) { h->max = us; h->at = timings.slot; }
+    unsigned shift = us < 256 ? 0 : 56 - __builtin_clzll(us);
+    unsigned index = (unsigned)(us >> shift) + 128 * shift;
+    ++h->counts[index < bins ? index : bins - 1];
+    ++h->n;
+}
+
+uint64_t iso_mark(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+void iso_span(uint32_t stage, uint64_t start) {
+    observe(stage, (iso_mark() - start + 500) / 1000);
+}
+void iso_wake(uint64_t slot, uint64_t us, bool slept, uint64_t wait_us, uint64_t media_us) {
+    timings.slot = slot;
+    observe(0, us);
+    if (slept) { observe(1, us); observe(2, wait_us); }
+    observe(9, media_us);
+}
+void iso_gpu(uint64_t ns) { observe(8, (ns+500)/1000); }
+uint64_t iso_quantile(uint32_t stage, uint32_t pct) {
+    if (stage >= stages) return 0;
+    const Histogram *h = &timings.h[stage];
+    if (pct == 102) return h->n;
+    if (!h->n || pct == 100) return h->max;
+    if (pct == 101) return h->at;
+    uint64_t target = (uint64_t)h->n * pct / 100;
+    for (unsigned i = 0; i < bins; ++i) {
+        if (target < h->counts[i]) {
+            unsigned shift = i < 256 ? 0 : i/128 - 1;
+            return ((uint64_t)i - 128*shift) << shift;
+        }
+        target -= h->counts[i];
+    }
+    return h->max;
+}
