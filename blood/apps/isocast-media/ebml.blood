@@ -1,0 +1,188 @@
+namespace isocast_media
+
+priv const EBML_ID_HEADER: u64 = 0x1A45DFA3
+priv const EBML_ID_SEGMENT: u64 = 0x18538067
+priv const EBML_ID_INFO: u64 = 0x1549A966
+priv const EBML_ID_DURATION: u64 = 0x4489
+
+@derive(Copy)
+priv struct Vint {
+    value: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct EbmlElem {
+    id: u64
+    body: u64
+    end: u64
+}
+
+priv fn leading_zeros_u8(b: u8) -> u64 {
+    if b == 0u8 { return 8 }
+    let n: u64 = 0
+    let m: u8 = 0x80u8
+    while (b & m) == 0u8 {
+        n += 1
+        m = m >> 1u8
+    }
+    n
+}
+
+priv fn read_vint(data: [u8], at: u64, keep_marker: bool) -> Option<Vint> {
+    if at >= data.len() { return .None }
+    let first = data[at]
+    let len = leading_zeros_u8(first) + 1
+    if len > 8 || at + len > data.len() { return .None }
+    let value: u64 = if keep_marker {
+        first.to_u64()
+    } else {
+        first.to_u64() & (0xFFu64 >> len)
+    }
+    for i in 1..len {
+        value = (value << 8u64) | data[at + i].to_u64()
+    }
+    .Some(Vint { value, len })
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn read_ebml_elem(data: [u8], at: u64) -> Option<EbmlElem> {
+    let .Some(id) = read_vint(data, at, true) else { return .None }
+    let .Some(sz) = read_vint(data, at + id.len, false) else { return .None }
+    let body = at + id.len + sz.len
+    let unknown_mask = (1u64 << (7u64 * sz.len)) - 1u64
+    let end = if id.value == EBML_ID_SEGMENT && sz.value == unknown_mask {
+        data.len()
+    } else {
+        sat_add_u64(body, sz.value)
+    }
+    .Some(EbmlElem { id: id.value, body, end })
+}
+
+priv fn be_f32_positive_finite(b: [u8]) -> bool {
+    let bits: u32 = (b[0].to_u32() << 24u32)
+        | (b[1].to_u32() << 16u32)
+        | (b[2].to_u32() << 8u32)
+        | b[3].to_u32()
+    let sign = bits >> 31u32
+    let exp = (bits >> 23u32) & 0xFFu32
+    let mant = bits & 0x7FFFFFu32
+    sign == 0u32 && exp != 0xFFu32 && (exp != 0u32 || mant != 0u32)
+}
+
+priv fn be_f64_positive_finite(b: [u8]) -> bool {
+    let hi: u64 = (b[0].to_u64() << 24u64)
+        | (b[1].to_u64() << 16u64)
+        | (b[2].to_u64() << 8u64)
+        | b[3].to_u64()
+    let lo: u64 = (b[4].to_u64() << 24u64)
+        | (b[5].to_u64() << 16u64)
+        | (b[6].to_u64() << 8u64)
+        | b[7].to_u64()
+    let bits = (hi << 32u64) | lo
+    let sign = bits >> 63u64
+    let exp = (bits >> 52u64) & 0x7FFu64
+    let mant = bits & 0x000FFFFFFFFFFFFFu64
+    sign == 0u64 && exp != 0x7FFu64 && (exp != 0u64 || mant != 0u64)
+}
+
+/// Walk EBML top-level Segment children (never scan raw bytes for IDs).
+/// Returns Some(true) only for a positive finite Duration in Segment Info.
+priv fn ebml_info_has_duration(data: [u8]) -> Option<bool> {
+    let .Some(hdr) = read_ebml_elem(data, 0) else { return .None }
+    if hdr.id != EBML_ID_HEADER { return .None }
+    let .Some(seg) = read_ebml_elem(data, hdr.end) else { return .None }
+    if seg.id != EBML_ID_SEGMENT { return .None }
+    let at = seg.body
+    while at < seg.end {
+        let .Some(el) = read_ebml_elem(data, at) else { return .None }
+        if el.id == EBML_ID_INFO {
+            let child = el.body
+            while child < el.end {
+                let .Some(sub) = read_ebml_elem(data, child) else { return .None }
+                if sub.end > el.end || sub.end > seg.end { return .None }
+                if sub.id == EBML_ID_DURATION {
+                    if sub.end > data.len() { return .None }
+                    let span = sub.end - sub.body
+                    if span == 4 {
+                        return .Some(be_f32_positive_finite(data[sub.body..sub.end]))
+                    } else if span == 8 {
+                        return .Some(be_f64_positive_finite(data[sub.body..sub.end]))
+                    } else {
+                        return .Some(false)
+                    }
+                }
+                child = sub.end
+            }
+            return .Some(false)
+        }
+        at = el.end
+    }
+    .None
+}
+
+test "ebml parser matches matroska header duration rules" {
+    let base = std.bytes.Bytes.with_capacity(64)
+    // EBML header (empty) + unknown-size Segment
+    base.push_bytes([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x80u8])
+    base.push_bytes([0x18u8, 0x53u8, 0x80u8, 0x67u8, 0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    let prefix = base.into_vec()
+
+    // SeekHead containing Info ID as data, followed by Info with 4-byte float 1.0
+    let seek: [u8; 9] = [0x11u8, 0x4Du8, 0x9Bu8, 0x74u8, 0x84u8, 0x15u8, 0x49u8, 0xA9u8, 0x66u8]
+    let info4: [u8; 12] = [0x15u8, 0x49u8, 0xA9u8, 0x66u8, 0x87u8, 0x44u8, 0x89u8, 0x84u8, 0x3Fu8, 0x80u8, 0x00u8, 0x00u8]
+    let b1 = std.bytes.Bytes.with_capacity(64)
+    b1.push_bytes(prefix)
+    b1.push_bytes(seek)
+    b1.push_bytes(info4)
+    assert ebml_info_has_duration(b1.view_of()) == .Some(true)
+
+    // 8-byte float placeholders: 0.0, -1.0, NaN, +Inf must be Some(false)
+    let info8_hdr: [u8; 8] = [0x15u8, 0x49u8, 0xA9u8, 0x66u8, 0x8Bu8, 0x44u8, 0x89u8, 0x88u8]
+    let bad_f64: [[u8; 8]; 4] = [
+        [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // 0.0
+        [0xBFu8, 0xF0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // -1.0
+        [0x7Fu8, 0xF8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // NaN
+        [0x7Fu8, 0xF0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // +Inf
+    ]
+    for ticks in bad_f64 {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_bytes(prefix)
+        b.push_bytes(info8_hdr)
+        b.push_bytes(ticks)
+        assert ebml_info_has_duration(b.view_of()) == .Some(false)
+    }
+
+    // Valid 8-byte 1000.0 (0x408F400000000000) and truncated version
+    let ok_f64: [u8; 8] = [0x40u8, 0x8Fu8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let b_ok = std.bytes.Bytes.with_capacity(64)
+    b_ok.push_bytes(prefix)
+    b_ok.push_bytes(info8_hdr)
+    b_ok.push_bytes(ok_f64)
+    let ok_vec = b_ok.into_vec()
+    assert ebml_info_has_duration(ok_vec) == .Some(true)
+    assert ebml_info_has_duration(ok_vec.view_of()[0..ok_vec.len() - 4]) == .None
+
+    // Empty Info -> Some(false)
+    let b_empty = std.bytes.Bytes.with_capacity(32)
+    b_empty.push_bytes(prefix)
+    b_empty.push_bytes([0x15u8, 0x49u8, 0xA9u8, 0x66u8, 0x80u8])
+    assert ebml_info_has_duration(b_empty.view_of()) == .Some(false)
+
+    // SeekHead alone -> None
+    let b_seek = std.bytes.Bytes.with_capacity(32)
+    b_seek.push_bytes(prefix)
+    b_seek.push_bytes(seek)
+    assert ebml_info_has_duration(b_seek.view_of()) == .None
+
+    // Hostile / truncated headers -> None
+    let b_bad = std.bytes.Bytes.with_capacity(32)
+    b_bad.push_bytes(prefix)
+    b_bad.push_bytes([0x15u8, 0x49u8, 0xA9u8, 0x66u8, 0xFFu8, 0x00u8])
+    assert ebml_info_has_duration(b_bad.view_of()) == .None
+    assert ebml_info_has_duration([0x1Au8, 0x45u8, 0xDFu8]) == .None
+    assert ebml_info_has_duration([0u8; 64]) == .None
+}

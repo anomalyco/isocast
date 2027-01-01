@@ -1,0 +1,327 @@
+namespace isocast_media
+
+priv const VERSION: str = "media-v3"
+priv const MAX_TEXT: u64 = 65536
+priv const MAX_PATH: u64 = 4096
+priv const MAX_AUDIO: u64 = 16777216
+priv const MAX_SIDE: u64 = 8192
+priv const SAMPLE_RATE: u64 = 48000
+
+@derive(Copy, Eq)
+priv enum Header {
+    Path(u32)
+    Check(u32)
+    Info(u32)
+    Initialized
+    Ready
+    Next
+    End
+    Fail(u32)
+    Video { ns: u64, w: u32, h: u32, bytes: u32 }
+    Audio { ns: u64, bytes: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum HeaderParse {
+    Ok { header: Header, consumed: u64 }
+    Eof
+    Invalid
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8u32)
+        | (b[at + 2].to_u32() << 16u32)
+        | (b[at + 3].to_u32() << 24u32)
+}
+
+priv fn u64_le(b: [u8], at: u64) -> u64 {
+    u32_le(b, at).to_u64() | (u32_le(b, at + 4).to_u64() << 32u64)
+}
+
+priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_le(mut dst: [u8], at: u64, v: u64) {
+    put_u32_le(mut dst, at, (v & 0xFFFFFFFFu64).to_u32())
+    put_u32_le(mut dst, at + 4, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn tag_eq(b: [u8], tag: [u8; 4]) -> bool {
+    b[0] == tag[0] && b[1] == tag[1] && b[2] == tag[2] && b[3] == tag[3]
+}
+
+priv fn parse_header_base(h: [u8]) -> HeaderParse {
+    if h.len() < 8 { return .Eof }
+    let n = u32_le(h, 4)
+    let nu = n.to_u64()
+    if tag_eq(h, b"PATH") && nu <= MAX_PATH { return .Ok { header: .Path(n), consumed: 8 } }
+    if tag_eq(h, b"INFO") && nu >= 1 && nu <= MAX_TEXT { return .Ok { header: .Info(n), consumed: 8 } }
+    if tag_eq(h, b"CHCK") && nu >= 1 && nu <= MAX_TEXT { return .Ok { header: .Check(n), consumed: 8 } }
+    if tag_eq(h, b"FAIL") && nu >= 1 && nu <= MAX_TEXT { return .Ok { header: .Fail(n), consumed: 8 } }
+    if tag_eq(h, b"INIT") && n == 0 { return .Ok { header: .Initialized, consumed: 8 } }
+    if tag_eq(h, b"REDY") && n == 0 { return .Ok { header: .Ready, consumed: 8 } }
+    if tag_eq(h, b"NEXT") && n == 0 { return .Ok { header: .Next, consumed: 8 } }
+    if tag_eq(h, b"END!") && n == 0 { return .Ok { header: .End, consumed: 8 } }
+    if tag_eq(h, b"VBGR") && nu >= 20 {
+        if h.len() < 24 { return .Eof }
+        let ns = u64_le(h, 8)
+        let w = u32_le(h, 16)
+        let hh = u32_le(h, 20)
+        let wu = w.to_u64()
+        let hu = hh.to_u64()
+        if wu < 1 || wu > MAX_SIDE || hu < 1 || hu > MAX_SIDE { return .Invalid }
+        let payload = nu - 16
+        if payload != wu * hu * 4 { return .Invalid }
+        return .Ok { header: .Video { ns, w, h: hh, bytes: payload.to_u32() }, consumed: 24 }
+    }
+    if tag_eq(h, b"AF32") && nu >= 16 && (nu - 8) <= MAX_AUDIO && (nu & 7) == 0 {
+        if h.len() < 16 { return .Eof }
+        let ns = u64_le(h, 8)
+        return .Ok { header: .Audio { ns, bytes: (nu - 8).to_u32() }, consumed: 16 }
+    }
+    .Invalid
+}
+
+priv fn build_record_head(tag: [u8; 4], body_len: u32) -> [u8; 8] {
+    let head = [0u8; 8]
+    head[0] = tag[0]
+    head[1] = tag[1]
+    head[2] = tag[2]
+    head[3] = tag[3]
+    put_u32_le(mut head, 4, body_len)
+    head
+}
+
+priv fn build_video_head(ns: u64, w: u32, h: u32, pixel_bytes: u32) -> [u8; 24] {
+    let head = [0u8; 24]
+    head[0] = b"VBGR"[0]
+    head[1] = b"VBGR"[1]
+    head[2] = b"VBGR"[2]
+    head[3] = b"VBGR"[3]
+    put_u32_le(mut head, 4, pixel_bytes + 16u32)
+    put_u64_le(mut head, 8, ns)
+    put_u32_le(mut head, 16, w)
+    put_u32_le(mut head, 20, h)
+    head
+}
+
+priv fn build_audio_head(ns: u64, pcm_bytes: u32) -> [u8; 16] {
+    let head = [0u8; 16]
+    head[0] = b"AF32"[0]
+    head[1] = b"AF32"[1]
+    head[2] = b"AF32"[2]
+    head[3] = b"AF32"[3]
+    put_u32_le(mut head, 4, pcm_bytes + 8u32)
+    put_u64_le(mut head, 8, ns)
+    head
+}
+
+/// Truncate UTF-8 bytes at or below `limit` on a valid char boundary.
+priv fn truncate_utf8(s: str, limit: u64) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let end = if raw.len() <= limit { raw.len() } else { limit }
+    // Walk back over UTF-8 continuation bytes (10xxxxxx).
+    while end > 0 && end < raw.len() && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1
+    }
+    let out = Vec.with_capacity<u8>(end)
+    for i in 0..end { out.push(raw[i]) }
+    out
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn encode_info_json(has_video: bool, w: u32, h: u32, has_audio: bool, duration_ns: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    if has_video {
+        out.push_byte('[')
+        out.push_u64(w.to_u64())
+        out.push_byte(',')
+        out.push_u64(h.to_u64())
+        out.push_byte(']')
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(',')
+    if has_audio { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte(',')
+    out.push_u64(duration_ns)
+    out.push_byte(']')
+    out.into_vec()
+}
+
+priv fn encode_check_json(name: str, ok_status: bool, detail: str, fix: Option<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"name\":")
+    push_json_str(mut out, name)
+    out.push_str(",\"status\":")
+    if ok_status { out.push_str("\"ok\"") } else { out.push_str("\"warning\"") }
+    out.push_str(",\"detail\":")
+    push_json_str(mut out, detail)
+    if fix is .Some(f) {
+        out.push_str(",\"fix\":")
+        push_json_str(mut out, f)
+    }
+    out.push_byte('}')
+    out.into_vec()
+}
+
+
+test "opening and terminal records keep boundaries" {
+    let wire = std.bytes.Bytes.with_capacity(128)
+    let tags: [[u8; 4]; 8] = [b"INIT", b"PATH", b"INFO", b"CHCK", b"REDY", b"NEXT", b"FAIL", b"END!"]
+    let bodies: [Vec<u8>; 8] = [
+        Vec.new<u8>(),
+        { let v = Vec.new<u8>(); v.push(47u8); v.push(120u8); v.push(255u8); v },
+        std.bytes.of_str("[]"),
+        std.bytes.of_str("{}"),
+        Vec.new<u8>(),
+        Vec.new<u8>(),
+        std.bytes.of_str("bad"),
+        Vec.new<u8>(),
+    ]
+    let expected: [Header; 8] = [
+        .Initialized,
+        .Path(3u32),
+        .Info(2u32),
+        .Check(2u32),
+        .Ready,
+        .Next,
+        .Fail(3u32),
+        .End,
+    ]
+    for i in 0..8 {
+        let head = build_record_head(tags[i], bodies[i].len().to_u32())
+        wire.push_bytes(head)
+        wire.push_bytes(bodies[i])
+    }
+    let data = wire.into_vec()
+    let at: u64 = 0
+    for i in 0..8 {
+        let parsed = parse_header_base(data.view_of()[at..])
+        match parsed {
+            .Ok { header, consumed } => {
+                assert header == expected[i]
+                at += consumed
+                let blen = bodies[i].len()
+                assert data.view_of()[at..at + blen] == bodies[i].view_of()
+                at += blen
+            }
+            _ => { assert false }
+        }
+    }
+    assert at == data.len()
+    assert parse_header_base(data.view_of()[at..]) == .Eof
+}
+
+test "rejects unknown tags bad lengths and truncated metadata" {
+    let bad_tags: [[u8; 4]; 12] = [
+        b"JUNK", b"INIT", b"END!", b"NEXT", b"REDY", b"PATH",
+        b"INFO", b"FAIL", b"CHCK", b"AF32", b"AF32", b"AF32",
+    ]
+    let bad_lens: [u32; 12] = [
+        0u32, 1u32, 1u32, 1u32, 1u32, 4097u32,
+        0u32, 65537u32, 0xFFFFFFFFu32, 8u32, 17u32, 16777232u32,
+    ]
+    for i in 0..12 {
+        let h = build_record_head(bad_tags[i], bad_lens[i])
+        assert parse_header_base(h) == .Invalid
+    }
+    let af = build_audio_head(0u64, 8u32)
+    for end in 0..16 {
+        assert parse_header_base(af[0..end]) == .Eof
+    }
+    let vb = build_video_head(0u64, 1u32, 1u32, 4u32)
+    for end in 0..24 {
+        assert parse_header_base(vb[0..end]) == .Eof
+    }
+    let bad_dims: [(u32, u32); 4] = [
+        (0u32, 1u32),
+        (8193u32, 1u32),
+        (1u32, 0xFFFFFFFFu32),
+        (0xFFFFFFFFu32, 0xFFFFFFFFu32),
+    ]
+    for pair in bad_dims {
+        let bad = build_video_head(0u64, pair.0, pair.1, 4u32)
+        assert parse_header_base(bad) == .Invalid
+    }
+}
+
+test "seeded timed samples round trip and corrupt sizes fail" {
+    let seed: u64 = 0x9e3779b9u64
+    for i in 0..512 {
+        seed = (seed * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let hi = seed
+        seed = (seed * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let lo = seed
+        let ns = (hi << 32u64) | lo
+        seed = (seed * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let w = 1u32 + (seed % 32u64).to_u32()
+        seed = (seed * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let hh = 1u32 + (seed % 32u64).to_u32()
+        if (i & 1) == 0 {
+            let bytes = w * hh * 4u32
+            let head = build_video_head(ns, w, hh, bytes)
+            assert parse_header_base(head) == .Ok { header: .Video { ns, w, h: hh, bytes }, consumed: 24 }
+            head[4] = head[4] ^ 1u8
+            assert parse_header_base(head) == .Invalid
+        } else {
+            let bytes = (1u32 + w) * 8u32
+            let head = build_audio_head(ns, bytes)
+            assert parse_header_base(head) == .Ok { header: .Audio { ns, bytes }, consumed: 16 }
+            head[4] = head[4] ^ 1u8
+            assert parse_header_base(head) == .Invalid
+        }
+    }
+}
+
+test "json encoders and utf8 truncation" {
+    let info1 = encode_info_json(true, 320u32, 240u32, true, 2000000000u64)
+    assert info1 == std.bytes.of_str("[[320,240],true,2000000000]")
+    let info2 = encode_info_json(false, 0u32, 0u32, true, 1000000000u64)
+    assert info2 == std.bytes.of_str("[null,true,1000000000]")
+    let ch1 = encode_check_json("media decoders (GStreamer)", true, "ok \"x\"", .None)
+    assert ch1 == std.bytes.of_str("{\"name\":\"media decoders (GStreamer)\",\"status\":\"ok\",\"detail\":\"ok \\\"x\\\"\"}")
+    let ch2 = encode_check_json("m", false, "d", .Some("install pkg"))
+    assert ch2 == std.bytes.of_str("{\"name\":\"m\",\"status\":\"warning\",\"detail\":\"d\",\"fix\":\"install pkg\"}")
+    // "a\u00e9b" is 4 bytes (61, C3, A9, 62); truncating at 2 keeps only "a".
+    let t = truncate_utf8("a\u{00e9}b", 2)
+    assert t == std.bytes.of_str("a")
+}
