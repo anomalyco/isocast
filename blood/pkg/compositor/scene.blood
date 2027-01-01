@@ -62,7 +62,7 @@ pub fn Rect.flip_x(r: Rect) -> Rect { Rect.new(r.x + r.width, r.y, -r.width, r.h
 pub fn Rect.flip_y(r: Rect) -> Rect { Rect.new(r.x, r.y + r.height, r.width, -r.height) }
 
 @derive(std.Eq, Copy)
-pub enum Fit { Stretch, Contain, Cover }
+pub enum Fit { Stretch, Contain, Cover, Width, Height, ScaleDown, None }
 
 @derive(std.Eq, Copy)
 pub enum Blend { Normal, Additive, Multiply, Subtract, Screen, Lighten, Darken }
@@ -118,6 +118,41 @@ pub enum LayerContent {
     TestPattern { frame_index: u64, seed: u32 },
 }
 
+// A parent scene item can show just a window onto its children. Map a
+// child's centred UVs into parent pixels before the parent's transform.
+// Using local coordinates keeps the clip attached to a moving layer.
+@repr(C)
+@derive(Copy)
+pub struct ParentClip {
+    pub x: [f32; 4] = [0.0; 4],
+    pub y: [f32; 4] = [0.0; 4],
+    pub corners: [f32; 4] = [0.0; 4],
+    pub window: [f32; 4] = [0.0; 4],
+}
+
+pub fn ParentClip.new(dst: Rect, rotation: f32, box: Rect, window: Rect, radii: [f32; 4],
+    flip: [bool; 2]) -> ParentClip {
+    let (sn, cs) = rotation.to_f64().sin_cos()
+    let s = sn.to_f32()
+    let c = cs.to_f32()
+    let w = if flip[0] { -dst.width } else { dst.width }
+    let h = if flip[1] { -dst.height } else { dst.height }
+    let cx = box.x+box.width*0.5
+    let cy = box.y+box.height*0.5
+    // The parent already smooths its outer edge. Only clip the picture
+    // edges that lie inside it, e.g. after cropping a letterboxed scene.
+    let far = 1e9f32
+    ParentClip {
+        x: [w*c, -h*s, dst.x+dst.width*0.5-cx, box.width*0.5],
+        y: [w*s, h*c, dst.y+dst.height*0.5-cy, box.height*0.5],
+        corners: radii,
+        window: [if window.x > box.x+0.001 { window.x-cx } else { -far },
+            if window.y > box.y+0.001 { window.y-cy } else { -far },
+            if window.x+window.width < box.x+box.width-0.001 { window.x+window.width-cx } else { far },
+            if window.y+window.height < box.y+box.height-0.001 { window.y+window.height-cy } else { far }],
+    }
+}
+
 pub struct Layer {
     pub id: u64,
     pub content: LayerContent,
@@ -131,6 +166,9 @@ pub struct Layer {
     pub rotation_rad: f32,
     pub z: i32,
     pub filter_tag: u32,
+    pub corners: Option<[f32; 4]> = .None,
+    pub clip: Option<ParentClip> = .None,
+    pub passes: Vec<FilterPass> = [],
     pub border: Option<Border> = .None,
     // Standalone nested-scene edges may yield to pictures in a busy transition.
     pub border_overlay: bool = false,
@@ -257,11 +295,21 @@ pub fn resolve_fit(
     let eff_h = src_height.to_f32() * src_crop.height.abs()
     let src_aspect = eff_w / eff_h
     let dst_aspect = dst_rect.width / dst_rect.height
-    if (src_aspect - dst_aspect).abs() <= 1.0e-4f32 {
+    if (fit is .Contain | .Cover) && (src_aspect - dst_aspect).abs() <= 1.0e-4f32 {
         return (dst_rect, src_crop)
     }
     match fit {
         .Stretch => (dst_rect, src_crop),
+        .Width | .Height | .ScaleDown | .None => {
+            let r = place(fit, [0.5, 0.5], dst_rect.width, dst_rect.height, eff_w, eff_h)
+            let x = std.num.max(r.x, 0.0f32)
+            let y = std.num.max(r.y, 0.0f32)
+            let w = std.num.min(r.x+r.width, dst_rect.width)-x
+            let h = std.num.min(r.y+r.height, dst_rect.height)-y
+            let uv = Rect.new(src_crop.x+src_crop.width*((x-r.x)/r.width), src_crop.y+src_crop.height*((y-r.y)/r.height),
+                src_crop.width*(w/r.width), src_crop.height*(h/r.height))
+            (Rect.new(dst_rect.x+x, dst_rect.y+y, w, h), uv)
+        },
         .Contain => {
             if src_aspect > dst_aspect {
                 let h = dst_rect.width / src_aspect
@@ -287,4 +335,32 @@ pub fn resolve_fit(
             }
         },
     }
+}
+
+// Fit in the item's own pixels, before the view scale and item transform.
+// The caller clips overscan after applying the visibility slide.
+pub fn place(fit: Fit, align: [f32; 2], w: f32, h: f32, sw: f32, sh: f32) -> Rect {
+    let across = w/sw
+    let down = h/sh
+    let scale = match fit {
+        .Stretch => return Rect.new(0.0, 0.0, w, h),
+        .Contain => std.num.min(across, down),
+        .Cover => std.num.max(across, down),
+        .Width => across, .Height => down,
+        .ScaleDown => std.num.min(1.0f32, std.num.min(across, down)),
+        .None => 1.0f32,
+    }
+    let width = sw*scale
+    let height = sh*scale
+    Rect.new(((w-width)*align[0]).to_f64().round().to_f32(), ((h-height)*align[1]).to_f64().round().to_f32(), width, height)
+}
+
+pub fn fit_corners(radii: [f32; 4], width: f32, height: f32) -> [f32; 4] {
+    let factor = 1.0f32
+    for i in 0..4 {
+        let side = if i%2 == 0 { width } else { height }
+        let sum = radii[i]+radii[(i+1)%4]
+        if sum > side { factor = std.num.min(factor, side/sum) }
+    }
+    [radii[0]*factor, radii[1]*factor, radii[2]*factor, radii[3]*factor]
 }

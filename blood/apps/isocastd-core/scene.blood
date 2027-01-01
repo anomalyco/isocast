@@ -137,11 +137,127 @@ priv struct ImageNotices {
     changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
 }
 
+// These slots contain times only. They travel with the frame's input
+// batch, so extra outputs built at engine startup see the same tick as
+// program. No source pixels or tokens survive a privacy boundary.
+priv struct FrameTime { id: str, age: u64, sample: std.cell.Cell<FilterTime> }
+
+priv struct FilterTrack {
+    id: str, source: u64, first: Option<u64> = .None, age: u64 = 0,
+    sample: FilterTime = FilterTime { clock: 0.0, shown: 0.0 },
+}
+
+priv struct VideoFilters {
+    tracks: Vec<FilterTrack> = [], origin: Option<i64> = .None,
+    pending: ImageNotices = ImageNotices {},
+    issues: Vec<(str, u32)> = [],
+    recording: bool = false, take: u64 = 0,
+}
+
+// Keep metadata on the first reusable input slot. A setup with only
+// generated sources can borrow a vacant slot (no device, lease or id);
+// reconcile_video reuses it as soon as a real capture needs it.
+priv fn filter_inputs(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup) {
+    let tracks: Vec<FilterTrack> = []
+    let issues: Vec<(str, u32)> = []
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.filters.len() == 0 { continue }
+        let problem = filter_problem(src, feeds.any { f => f.spec.id == src.id && f.oversized })
+        if problem != 0 { issues.push((src.id.clone(), problem)) }
+        if !tracked_source(src) { continue }
+        let t = FilterTrack { id: src.id.clone(), source: i }
+        if !feeds.is_empty() {
+            for old in feeds[0].filters.tracks { if old.id == src.id { t.first = old.first; break } }
+        }
+        tracks.push(t)
+    }
+    if feeds.is_empty() {
+        if tracks.is_empty() && issues.is_empty() { return }
+        feeds.push_linear(VideoFeed { spec: VideoInput { id: "", device: "", title: "", hidden: [],
+            kind: .Display, width: 0, height: 0, fps: 0, cursor: false } })
+    }
+    feeds[0].filters.tracks = tracks
+    feeds[0].filters.issues = issues
+    filter_changes(mut feeds[0].filters, false)
+}
+
+priv fn filter_changes(mut f: VideoFilters, repeat: bool) {
+    f.pending.changes.clear()
+    for (id, state) in f.issues {
+        if repeat || f.pending.sent.get_cloned(id) != .Some(state) { f.pending.changes.insert(id.clone(), state) }
+    }
+    for (id, _) in f.pending.sent.entries_cloned() {
+        if !(f.issues.any { issue => issue.0 == id }) { f.pending.changes.insert(id.clone(), FILTER_RESTORED) }
+    }
+}
+
+// pull_video runs before program even on a Cover tick. Only private
+// filtered ISOs can draw live input on such a tick. Prime their time
+// here: the covered program intentionally gets an empty live batch.
+priv fn sample_private(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup, d: Demand, now: i64) {
+    if feeds.is_empty() { return }
+    if feeds[0].filters.origin is .None { feeds[0].filters.origin = .Some(now) }
+    if feeds[0].filters.tracks.is_empty() || !isocast.proto.flag(setup.recording.iso, "filtered", false) { return }
+    let slot = elapsed_slots(setup.canvas.fps, now, feeds[0].filters.origin ?? now)
+    for i in 0..feeds[0].filters.tracks.len() {
+        let row = feeds[0].filters.tracks[i].source
+        if row >= setup.sources.len() { continue }
+        let src = setup.sources[row]
+        if !filtered_iso(setup, src) { continue }
+        if feeds[0].filters.tracks[i].first is .None {
+            if !filter_drawn(setup, d, src) { continue }
+            if (src.kind == "camera" || src.kind == "display" || src.kind == "window") &&
+                !(feeds.any { f => f.spec.id == src.id && f.last is .Some(v) && v.epoch == d.epoch }) { continue }
+            feeds[0].filters.tracks[i].first = .Some(slot)
+        }
+        let first = feeds[0].filters.tracks[i].first ?? slot
+        let fps = std.num.max(1u32, setup.canvas.fps).to_f64()
+        let age = slot.saturating_sub(first)
+        feeds[0].filters.tracks[i].age = age
+        feeds[0].filters.tracks[i].sample = FilterTime { clock: slot.to_f64()/fps, shown: age.to_f64()/fps }
+    }
+}
+
+priv fn refresh_filter_sizes(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup) {
+    // An open window can outgrow (or shrink back below) the filter
+    // maximum without any setup edit.
+    let changed = false
+    for f in mut feeds {
+        let large = f.last is .Some(v) && too_large([v.width, v.height])
+        if f.oversized != large { f.oversized = large; changed = true }
+    }
+    if changed { filter_inputs(mut feeds, setup) }
+}
+
+priv fn report_filters(b: Bridge, mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup, d: Demand, now: u64) needs { reactor.Reactor } {
+    refresh_filter_sizes(mut feeds, setup)
+    sample_private(mut feeds, setup, d, now.to_i64())
+    if d.record && (!feeds[0].filters.recording || feeds[0].filters.take != d.take) { filter_changes(mut feeds[0].filters, true) }
+    feeds[0].filters.take = d.take
+    feeds[0].filters.recording = d.record
+    report_images(b, mut feeds[0].filters.pending)
+}
+
+priv fn frame_times(mut rows: Vec<LivePicture>, tracks: Vec<FilterTrack>) {
+    if tracks.is_empty() { return }
+    if rows.is_empty() {
+        // The epoch-zero row is an empty batch header, never a source.
+        rows.push(LivePicture { id: "", surface: frame.SurfaceDesc {
+            width: 0, height: 0, epoch: 0, pts: 0, duration: 0, token: frame.Token.new(0, 0, 0),
+            color: frame.ColorInfo.bt709(), format: .Bgra8,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } } })
+    }
+    for t in tracks {
+        rows[0].times.push(FrameTime { id: t.id.clone(), age: t.age, sample: std.cell.Cell.new(t.sample) })
+    }
+}
+
 priv fn report_images(b: Bridge, mut pending: ImageNotices) needs { reactor.Reactor } {
     while !pending.changes.is_empty() && b.notes.len() < 64 {
         let (id, state) = pending.changes.pop_first() ?? return
         input_notice(b, id, state)
-        if state == 0 { let _ = pending.sent.remove(id) }
+        if state == 0 || state == FILTER_RESTORED { let _ = pending.sent.remove(id) }
         else { pending.sent.insert(id, state) }
     }
 }
@@ -291,27 +407,25 @@ priv fn picture_crop(crop: std.json.Value, w: u32, h: u32) -> Option<compositor.
 
 // Slide the picture inside the fixed box; clipping the UVs prevents a
 // partially visible source from squeezing into the remaining space.
-priv fn slide_picture(mut layer: compositor.Layer, box: compositor.Rect, shift: [f32; 2]) {
-    let r = layer.dst_rect
-    let uv = layer.src_crop
+priv fn slide_picture(r: compositor.Rect, uv: compositor.Rect, box: compositor.Rect, shift: [f32; 2])
+    -> Option<(compositor.Rect, compositor.Rect)> {
     let x = r.x + shift[0]*box.width
     let y = r.y + shift[1]*box.height
-    if !x.is_finite() || !y.is_finite() { layer.visible = false; return }
+    if !x.is_finite() || !y.is_finite() { return .None }
     let left = std.num.max(box.x, x)
     let top = std.num.max(box.y, y)
     let right = std.num.min(box.x+box.width, x+r.width)
     let bottom = std.num.min(box.y+box.height, y+r.height)
-    if right <= left || bottom <= top { layer.visible = false; return }
+    if right <= left || bottom <= top { return .None }
     let u = uv.x + uv.width*std.num.clamp((left-x)/r.width, 0.0, 1.0)
     let v = uv.y + uv.height*std.num.clamp((top-y)/r.height, 0.0, 1.0)
     let end_u = uv.x + uv.width*std.num.clamp((right-x)/r.width, 0.0, 1.0)
     let end_v = uv.y + uv.height*std.num.clamp((bottom-y)/r.height, 0.0, 1.0)
-    if end_u <= u || end_v <= v { layer.visible = false; return }
+    if end_u <= u || end_v <= v { return .None }
     let dst = compositor.Rect.new(left, top, right-left, bottom-top)
     let crop = compositor.Rect.new(u, v, end_u-u, end_v-v)
-    if !dst.is_finite() || !crop.is_crop() { layer.visible = false; return }
-    layer.src_crop = crop
-    layer.dst_rect = dst
+    if !dst.is_finite() || !crop.is_crop() { return .None }
+    .Some((dst, crop))
 }
 
 // A clipped picture can have its own centre. Rotate that
@@ -332,7 +446,7 @@ priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32
     }
     if !layer.dst_rect.is_finite() { layer.dst_rect = r; layer.visible = false; return }
     layer.rotation_rad += angle
-    if layer.content is .Surface(_) | .TestPattern { .. } {
+    if !layer.passes.is_empty() || (layer.content is .Surface(_) | .TestPattern { .. }) {
         if flip_x { layer.src_crop = layer.src_crop.flip_x() }
         if flip_y { layer.src_crop = layer.src_crop.flip_y() }
     }
@@ -342,6 +456,12 @@ priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32
         if flip_y { inset.y = 1.0-(inset.y+inset.height) }
         layer.picture = .Some(inset)
     }
+    if layer.corners is .Some(radii) {
+        let r = radii
+        if flip_x { r = [r[1], r[0], r[3], r[2]] }
+        if flip_y { r = [r[3], r[2], r[1], r[0]] }
+        layer.corners = .Some(r)
+    }
     if layer.shadow is .Some(shadow) {
         let s = shadow
         if flip_x { s.x = -s.x }
@@ -350,37 +470,133 @@ priv fn place_part(mut layer: compositor.Layer, box: compositor.Rect, angle: f32
     }
 }
 
-priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: isocast.proto.Source) {
-    // A nested mask may already have a signed crop of its own.
-    if item.crop.is_null() && item.fit == "stretch" && item.shift[0] == 0.0 && item.shift[1] == 0.0 { return }
-    let w = src.width
-    let h = src.height
-    if layer.content is .Surface(frame) { w = frame.width; h = frame.height }
-    let box = layer.dst_rect
-    // Only the diagnostic 10-bit ramp is screen-space.
-    let procedural = layer.content is .Ramp10Bit
-    let crop = if procedural { compositor.Rect.unit() }
-        else { picture_crop(item.crop, w, h) ?? { layer.visible = false; return } }
+priv fn picture_size(layer: compositor.Layer, src: isocast.proto.Source) -> [u32; 2] {
+    if !layer.passes.is_empty() { return layer.passes[layer.passes.len()-1].size() }
+    if layer.content is .Surface(frame) { return [frame.width, frame.height] }
+    [src.width, src.height]
+}
+
+priv fn align_factors(name: str) -> [f32; 2] {
+    let x = match name {
+        "top_left" | "left" | "bottom_left" => 0.0f32,
+        "top_right" | "right" | "bottom_right" => 1.0f32, _ => 0.5f32,
+    }
+    let y = match name {
+        "top_left" | "top" | "top_right" => 0.0f32,
+        "bottom_left" | "bottom" | "bottom_right" => 1.0f32, _ => 0.5f32,
+    }
+    [x, y]
+}
+
+// The compact Item projection retains the style but omits top-level
+// alignment and the distinction between rect and CSS sizing.
+@derive(Copy)
+priv struct Placement { align: [f32; 2] = [0.5, 0.5], native: bool = false }
+
+priv fn placement(row: std.json.Value, item: isocast.proto.Item) -> Option<Placement> {
+    if isocast.proto.text(row, "source", "") != item.source || isocast.proto.text(row, "scene", "") != item.scene {
+        return .None
+    }
+    .Some(Placement { align: align_factors(isocast.proto.text(row, "align", "center")),
+        native: item.fit == "none" && isocast.proto.get(row, "rect").is_object() && !isocast.proto.get(row, "layout").is_object() })
+}
+
+priv fn item_placement(setup: isocast.proto.Setup, selected: u64, canvas: str, i: u64, count: u64,
+    item: isocast.proto.Item) -> Placement {
+    let center = Placement {}
+    if item.fit == "stretch" { return center }
+    let scenes = setup.raw.get_view("scenes") ?? return center
+    let raw = scenes.at_view(selected) ?? return center
+    let layout = if canvas.is_empty() { raw } else {
+        raw.get_view(canvas) ?? (raw.get_view("canvases") ?? return center).get_view(canvas) ?? return center
+    }
+    let rows = layout.get_view("items") ?? return center
+    if rows.len() == count && rows.at_view(i) is .Some(row) && placement(row, item) is .Some(p) { return p }
+    // A flex row projects to its children, even when there is just one.
+    // Check the source and scene before associating a projected row.
+    let at = i
+    for j in 0..rows.len() {
+        let parent = rows.at_view(j) ?? continue
+        if parent.get_view("children") is .Some(children) &&
+            isocast.proto.text(isocast.proto.get(parent, "layout"), "display", "") == "flex" {
+            if at < children.len() { return placement(children.at_view(at) ?? return center, item) ?? center }
+            at -= children.len()
+        } else if at == 0 { return placement(parent, item) ?? center }
+        else { at -= 1 }
+    }
+    center
+}
+
+// A no-bounds rect follows the cropped, filtered source. Its top left
+// stays fixed; its new centre is the pivot for scale, flip and rotation.
+priv fn native_box(mut item: isocast.proto.Item, base: compositor.Rect, size: [u32; 2]) -> compositor.Rect {
+    let sx = base.width.to_f64()/item.w
+    let sy = base.height.to_f64()/item.h
+    let w = size[0].to_u64().saturating_sub(isocast.proto.number(item.crop, "left", 0))
+    let h = size[1].to_u64().saturating_sub(isocast.proto.number(item.crop, "top", 0))
+    item.w = std.num.max(1u64, w.saturating_sub(isocast.proto.number(item.crop, "right", 0))).to_f64()
+    item.h = std.num.max(1u64, h.saturating_sub(isocast.proto.number(item.crop, "bottom", 0))).to_f64()
+    transformed_box(item, compositor.Rect.new(base.x, base.y, (item.w*sx).to_f32(), (item.h*sy).to_f32()))
+}
+
+priv fn fitted(item: isocast.proto.Item, size: [u32; 2], box: compositor.Rect, align: [f32; 2])
+    -> Option<(compositor.Rect, compositor.Rect)> {
+    if item.crop.is_null() && item.fit == "stretch" && item.shift[0] == 0.0 && item.shift[1] == 0.0 {
+        return .Some((box, compositor.Rect.unit()))
+    }
+    if size[0] == 0 || size[1] == 0 { return .None }
+    let crop = picture_crop(item.crop, size[0], size[1]) ?? return .None
     let fit = match item.fit {
-        "contain" => compositor.Fit.Contain, "cover" => compositor.Fit.Cover, _ => compositor.Fit.Stretch,
+        "contain" => compositor.Fit.Contain, "cover" => compositor.Fit.Cover,
+        "width" => compositor.Fit.Width, "height" => compositor.Fit.Height,
+        "scale_down" => compositor.Fit.ScaleDown, "none" => compositor.Fit.None, _ => compositor.Fit.Stretch,
     }
-    let (dst, uv) = compositor.resolve_fit(w, h, crop, box, fit)
-    if !dst.is_finite() || !uv.is_crop() { layer.visible = false; return }
+    let w = item.w.to_f32()
+    let h = item.h.to_f32()
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { return .None }
+    let r = compositor.place(fit, align, w, h, crop.width*size[0].to_f32(), crop.height*size[1].to_f32())
+    let dx = box.width/w
+    let dy = box.height/h
+    let dst = compositor.Rect.new(box.x+r.x*dx, box.y+r.y*dy, r.width*dx, r.height*dy)
+    if !dst.is_finite() || dst.width <= 0.0 || dst.height <= 0.0 || !crop.is_crop() { return .None }
+    if item.shift[0] != 0.0 || item.shift[1] != 0.0 || r.x < 0.0 || r.y < 0.0 || r.x+r.width > w || r.y+r.height > h {
+        return slide_picture(dst, crop, box, item.shift)
+    }
+    .Some((dst, crop))
+}
+
+priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: isocast.proto.Source, align: [f32; 2]) {
+    if !layer.visible { return }
+    let (dst, crop) = fitted(item, picture_size(layer, src), layer.dst_rect, align) ?? { layer.visible = false; return }
     layer.dst_rect = dst
-    if procedural { return }
-    layer.src_crop = uv
-    if item.shift[0] != 0.0 || item.shift[1] != 0.0 {
-        // Cover clips after the shift. Recover the overscanned picture first.
-        if fit is .Cover && uv.width > 0.0 && uv.height > 0.0 {
-            let width = box.width*crop.width/uv.width
-            let height = box.height*crop.height/uv.height
-            let full = compositor.Rect.new(box.x+(box.width-width)*0.5, box.y+(box.height-height)*0.5, width, height)
-            if !full.is_finite() { layer.visible = false; return }
-            layer.dst_rect = full
-            layer.src_crop = crop
-        }
-        slide_picture(mut layer, box, item.shift)
+    layer.src_crop = crop
+}
+
+priv fn transformed_box(item: isocast.proto.Item, box: compositor.Rect) -> compositor.Rect {
+    let t = isocast.proto.get(item.style, "transform")
+    if !t.is_object() { return box }
+    let scale = effect_number(t, "scale", 0.0, 1000.0, 1.0)
+    let offset = isocast.proto.items(isocast.proto.get(t, "translate"))
+    let dx = 0.0f32
+    let dy = 0.0f32
+    if offset.len() == 2 {
+        dx = ((offset[0].as_f64() ?? 0.0)*box.width.to_f64()/item.w).to_f32()
+        dy = ((offset[1].as_f64() ?? 0.0)*box.height.to_f64()/item.h).to_f32()
     }
+    compositor.Rect.new(box.x+dx+box.width*(1.0-scale)*0.5, box.y+dy+box.height*(1.0-scale)*0.5,
+        box.width*scale, box.height*scale)
+}
+
+priv fn item_corners(item: isocast.proto.Item, box: compositor.Rect) -> Option<[f32; 4]> {
+    let r = isocast.proto.get(item.style, "radius")
+    if !r.is_array() || r.len() != 4 { return .None }
+    let scale = std.num.min(box.width.to_f64()/item.w, box.height.to_f64()/item.h)
+    let values = [0.0f32; 4]
+    for i in 0..4 {
+        let n = (r.at_view(i) ?? return .None).as_f64() ?? return .None
+        values[i] = std.num.clamp(n*scale, 0.0, 65536.0).to_f32()
+    }
+    .Some(compositor.fit_corners(values, box.width, box.height))
 }
 
 // Bound in f64 before conversion. Malformed optional values use the
@@ -401,48 +617,124 @@ priv fn key_color(row: std.json.Value) -> compositor.Rgba {
     }
 }
 
-// One enabled correction and one enabled key in source order, fused into
-// the picture draw. Source ISOs bypass placement and keep the raw picture.
-priv fn source_filters(mut layer: compositor.Layer, filters: std.json.Value) {
-    for f in isocast.proto.items(filters) {
+priv fn read_correction(f: std.json.Value) -> compositor.ColorCorrection {
+    compositor.ColorCorrection {
+        gamma: effect_number(f, "gamma", -3.0, 3.0, 0.0),
+        contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
+        brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
+        saturation: effect_number(f, "saturation", -1.0, 5.0, 0.0),
+        hue_shift: effect_number(f, "hue_shift", -180.0, 180.0, 0.0),
+        opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
+        color_multiply: item_color(isocast.proto.text(f, "color_multiply", "")) ?? compositor.Rgba.new(1.0, 1.0, 1.0, 1.0),
+        color_add: item_color(isocast.proto.text(f, "color_add", "")) ?? compositor.Rgba.black(),
+    }
+}
+
+priv fn read_key(f: std.json.Value, kind: str) -> compositor.VideoKey {
+    if kind == "luma_key" {
+        return compositor.VideoKey { kind: .Luma,
+            luma_max: effect_number(f, "luma_max", 0.0, 1.0, 1.0),
+            luma_max_smooth: effect_number(f, "luma_max_smooth", 0.0, 1.0, 0.0),
+            luma_min: effect_number(f, "luma_min", 0.0, 1.0, 0.0),
+            luma_min_smooth: effect_number(f, "luma_min_smooth", 0.0, 1.0, 0.0),
+        }
+    }
+    let chroma = kind == "chroma_key"
+    compositor.VideoKey {
+        kind: if chroma { compositor.KeyKind.Chroma } else { compositor.KeyKind.Color },
+        color: key_color(f),
+        similarity: effect_number(f, "similarity", 1.0, 1000.0, if chroma { 400.0 } else { 80.0 }),
+        smoothness: effect_number(f, "smoothness", 1.0, 1000.0, if chroma { 80.0 } else { 50.0 }),
+        spill: effect_number(f, "spill", 1.0, 1000.0, 100.0),
+        opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
+        contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
+        brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
+        gamma: effect_number(f, "gamma", -1.0, 1.0, 0.0),
+    }
+}
+
+priv const IMAGE_MASK_HIDDEN: u32 = 13
+priv const GRADIENT_MASK_HIDDEN: u32 = 14
+
+priv const FILTER_TOO_LARGE: u32 = 15
+priv const FILTER_RESTORED: u32 = 16
+
+priv fn too_large(size: [u32; 2]) -> bool {
+    size[0] > compositor.MAX_FILTER_SIDE || size[1] > compositor.MAX_FILTER_SIDE
+}
+
+// Decide once whether the simple correction/key shader can draw this
+// chain, and whether the whole picture has to be hidden.
+priv fn filter_policy(rows: Vec<std.json.Value>, oversized: bool) -> (bool, u32) {
+    let keys = 0u64
+    let corrections = 0u64
+    let canvas = false
+    for f in rows {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        match isocast.proto.text(f, "kind", "") {
+            "image_mask" => return (true, IMAGE_MASK_HIDDEN),
+            "gradient_mask" => return (true, GRADIENT_MASK_HIDDEN),
+            "color_correction" => { corrections += 1 },
+            "chroma_key" | "color_key" | "luma_key" => { keys += 1 },
+            "shape_mask" | "crop_pad" | "scaling" | "scroll" => { canvas = true },
+            _ => (),
+        }
+    }
+    canvas = canvas || keys > 1 || corrections > 1
+    (canvas, if canvas && oversized { FILTER_TOO_LARGE } else { 0u32 })
+}
+
+priv fn filter_problem(src: isocast.proto.Source, oversized: bool) -> u32 {
+    filter_policy(isocast.proto.items(src.filters), oversized || too_large([src.width, src.height])).1
+}
+
+priv fn source_filters(mut layer: compositor.Layer, src: isocast.proto.Source, time: FilterTime) {
+    let rows = isocast.proto.items(src.filters)
+    let size = picture_size(layer, src)
+    let (extended, problem) = filter_policy(rows, too_large(size) || too_large([src.width, src.height]))
+    if problem != 0 { layer.visible = false; return }
+    let mask = false
+    let barrier = false
+    for f in rows {
         if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
-        if kind == "color_correction" && layer.correction is .None {
-            layer.correction_first = layer.key is .None
-            layer.correction = .Some(compositor.ColorCorrection {
-                gamma: effect_number(f, "gamma", -3.0, 3.0, 0.0),
-                contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
-                brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
-                saturation: effect_number(f, "saturation", -1.0, 5.0, 0.0),
-                hue_shift: effect_number(f, "hue_shift", -180.0, 180.0, 0.0),
-                opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
-                color_multiply: item_color(isocast.proto.text(f, "color_multiply", "")) ?? compositor.Rgba.new(1.0, 1.0, 1.0, 1.0),
-                color_add: item_color(isocast.proto.text(f, "color_add", "")) ?? compositor.Rgba.black(),
-            })
-        } else if layer.key is .None {
-            if kind == "luma_key" {
-                layer.key = .Some(compositor.VideoKey { kind: .Luma,
-                    luma_max: effect_number(f, "luma_max", 0.0, 1.0, 1.0),
-                    luma_max_smooth: effect_number(f, "luma_max_smooth", 0.0, 1.0, 0.0),
-                    luma_min: effect_number(f, "luma_min", 0.0, 1.0, 0.0),
-                    luma_min_smooth: effect_number(f, "luma_min_smooth", 0.0, 1.0, 0.0),
-                })
-            } else if kind == "chroma_key" || kind == "color_key" {
-                let chroma = kind == "chroma_key"
-                layer.key = .Some(compositor.VideoKey {
-                    kind: if chroma { compositor.KeyKind.Chroma } else { compositor.KeyKind.Color },
-                    color: key_color(f),
-                    similarity: effect_number(f, "similarity", 1.0, 1000.0, if chroma { 400.0 } else { 80.0 }),
-                    smoothness: effect_number(f, "smoothness", 1.0, 1000.0, if chroma { 80.0 } else { 50.0 }),
-                    spill: effect_number(f, "spill", 1.0, 1000.0, 100.0),
-                    opacity: effect_number(f, "opacity", 0.0, 1.0, 1.0),
-                    contrast: effect_number(f, "contrast", -4.0, 4.0, 0.0),
-                    brightness: effect_number(f, "brightness", -1.0, 1.0, 0.0),
-                    gamma: effect_number(f, "gamma", -1.0, 1.0, 0.0),
-                })
-            }
+        let pass = match kind {
+            "shape_mask" => shape_pass(f, size, time),
+            "crop_pad" => crop_pass(f, size),
+            "scaling" => scaling_pass(f, size) ?? continue,
+            "scroll" => compositor.FilterPass.scroll(size, isocast.proto.dimension(f, "width", size[0]),
+                isocast.proto.dimension(f, "height", size[1]),
+                effect_number(f, "horizontal_speed", -10000.0, 10000.0, 0.0).to_f64()*time.shown,
+                effect_number(f, "vertical_speed", -10000.0, 10000.0, 0.0).to_f64()*time.shown,
+                isocast.proto.flag(f, "loop", true)),
+            "color_correction" => {
+                let cc = read_correction(f)
+                if !extended {
+                    layer.correction_first = layer.key is .None
+                    layer.correction = .Some(cc)
+                    continue
+                }
+                compositor.FilterPass.correction(size, cc)
+            },
+            "chroma_key" | "color_key" | "luma_key" => {
+                let key = read_key(f, kind)
+                if !extended { layer.key = .Some(key); continue }
+                compositor.FilterPass.key(size, key)
+            },
+            _ => {
+                // Unsupported enabled operators still end the mask run.
+                // Only materialize a boundary if another mask follows.
+                barrier = mask
+                continue
+            },
         }
-        if layer.key is .Some(_) && layer.correction is .Some(_) { break }
+        mask = kind == "shape_mask"
+        if barrier && mask {
+            layer.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection {}))
+        }
+        barrier = false
+        size = pass.size()
+        layer.passes.push(pass)
     }
 }
 
@@ -450,6 +742,7 @@ priv fn style_picture(mut layer: compositor.Layer, item: isocast.proto.Item, box
     if !item.style.is_object() && item.background.is_empty() && layer.corner_radius == 0.0 { return }
     let scale = std.num.min(box.width.to_f64()/item.w, box.height.to_f64()/item.h).to_f32()
     if !scale.is_finite() || scale <= 0.0 { return }
+    layer.corners = item_corners(item, box)
     layer.background = item_color(item.background)
     let border = isocast.proto.get(item.style, "border")
     if border.is_object() && item_color(isocast.proto.text(border, "color", "")) is .Some(color) {
@@ -465,10 +758,11 @@ priv fn style_picture(mut layer: compositor.Layer, item: isocast.proto.Item, box
             layer.shadow = .Some(compositor.Shadow { color, x, y, blur })
         }
     }
-    if layer.border is .None && layer.background is .None && layer.shadow is .None && layer.corner_radius == 0.0 { return }
+    if layer.border is .None && layer.background is .None && layer.shadow is .None && layer.corner_radius == 0.0 && layer.corners is .None { return }
     if !layer.visible {
         if layer.border is .None && layer.background is .None { return }
         layer.content = .Solid(compositor.Rgba.transparent())
+        layer.passes.clear()
         layer.marker = false
         layer.visible = true
         layer.dst_rect = box
@@ -513,28 +807,74 @@ priv fn item_transform(item: isocast.proto.Item) -> (f32, bool, bool) {
 }
 
 priv fn place_picture(mut scene: compositor.Scene, start: u64, item: isocast.proto.Item, src: isocast.proto.Source,
-    box: compositor.Rect, transform: (f32, bool, bool), blend: compositor.Blend) {
+    base: compositor.Rect, bounds: compositor.Rect, transform: (f32, bool, bool), blend: compositor.Blend,
+    spec: Placement, time: FilterTime) {
     if scene.layers.len() == start { return }
     let (angle, flip_x, flip_y) = transform
-    fit_picture(mut scene.layers[start], item, src)
-    if src.filters.is_array() { source_filters(mut scene.layers[start], src.filters) }
-    style_picture(mut scene.layers[start], item, box)
+    if src.filters.is_array() {
+        for i in start..scene.layers.len() { source_filters(mut scene.layers[i], src, time) }
+    }
+    let box = bounds
+    if spec.native {
+        let natural = item.clone()
+        box = native_box(mut natural, base, picture_size(scene.layers[start], src))
+        if !box.is_finite() || box.width <= 0.0 || box.height <= 0.0 {
+            for i in start..scene.layers.len() { scene.layers[i].visible = false }
+            return
+        }
+        scene.layers[start].dst_rect = box
+        fit_picture(mut scene.layers[start], natural, src, spec.align)
+        style_picture(mut scene.layers[start], natural, box)
+    } else {
+        fit_picture(mut scene.layers[start], item, src, spec.align)
+        style_picture(mut scene.layers[start], item, box)
+    }
     for i in start..scene.layers.len() {
         scene.layers[i].blend = blend
         place_part(mut scene.layers[i], box, angle, flip_x, flip_y)
     }
 }
 
+// This renderer flattens a nested canvas. Share its rounded box when
+// the child fills it. Other children may cross the crop or letterbox;
+// clip them in the parent's own space, including their shadows.
+priv fn parent_clip(mut layer: compositor.Layer, box: compositor.Rect, window: compositor.Rect,
+    corners: Option<[f32; 4]>, radius: f32, flip_x: bool, flip_y: bool) {
+    let r = layer.dst_rect
+    let whole = window.x == box.x && window.y == box.y && window.width == box.width && window.height == box.height
+    let flat = layer.rotation_rad == 0.0 && layer.shadow is .None
+    if flat && whole && r.x == box.x && r.y == box.y && r.width == box.width && r.height == box.height {
+        let child = layer.corner_radius
+        layer.corner_radius = std.num.max(child, radius)
+        if corners is .Some(_) || layer.corners is .Some(_) {
+            let rs = layer.corners ?? [child; 4]
+            let parent = corners ?? [radius; 4]
+            for k in 0..4 { rs[k] = std.num.max(rs[k], parent[k]) }
+            layer.corners = .Some(rs)
+        }
+        return
+    }
+    if flat && corners is .None && radius == 0.0 && r.x >= window.x && r.y >= window.y &&
+        r.x+r.width <= window.x+window.width && r.y+r.height <= window.y+window.height { return }
+    layer.clip = .Some(compositor.ParentClip.new(r, layer.rotation_rad, box, window, corners ?? [radius; 4], [flip_x, flip_y]))
+    // Reflect the child's axes as well as its centre.
+    if flip_x != flip_y { layer.rotation_rad = -layer.rotation_rad }
+}
+
 priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, items: Vec<isocast.proto.Item>,
-    canvas: isocast.proto.Canvas, index: u64, live: Vec<LivePicture>, clips: Vec<Clip>) {
+    canvas: isocast.proto.Canvas, index: u64, live: Vec<LivePicture>, clips: Vec<Clip>,
+    selected: u64, layout_name: str, view: View) {
     if canvas.width == 0 || canvas.height == 0 { return }
     let scale = std.num.min(scene.logical_width.to_f64()/canvas.width.to_f64(), scene.logical_height.to_f64()/canvas.height.to_f64())
     let dx = (scene.logical_width.to_f64()-scale*canvas.width.to_f64())/2.0
     let dy = (scene.logical_height.to_f64()-scale*canvas.height.to_f64())/2.0
-    for item in items {
+    for row in 0..items.len() {
+        let item = items[row]
         if !item.visible || item.opacity <= 0.0 || item.w <= 0.0 || item.h <= 0.0 { continue }
-        let box = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
+        let base = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
             (scale*item.w).to_f32(), (scale*item.h).to_f32())
+        let spec = item_placement(setup, selected, layout_name, row, items.len(), item)
+        let box = transformed_box(item, base)
         let transform = item_transform(item)
         let (angle, flip_x, flip_y) = transform
         let blend = item_blend(item.blend)
@@ -542,32 +882,39 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
         if !(box.x.abs()+box.width).is_finite() || !(box.y.abs()+box.height).is_finite() { continue }
         let opacity = std.num.clamp(item.opacity, 0.0, 1.0).to_f32()
         let radius = if item.corner_radius.is_finite() {
-            std.num.clamp(scale*item.corner_radius, 0.0, 65536.0).to_f32()
+            std.num.clamp((box.width.to_f64()/item.w)*item.corner_radius, 0.0, 65536.0).to_f32()
         } else { 0.0f32 }
         if !item.scene.is_empty() {
+            let size = [setup.canvas.width, setup.canvas.height]
+            let parent = item.clone()
+            if spec.native {
+                box = native_box(mut parent, base, size)
+                if !box.is_finite() || box.width <= 0.0 || box.height <= 0.0 { continue }
+            }
+            let corners = item_corners(parent, box)
             if item_color(item.background) is .Some(color) {
                 let id = scene.layers.len()+1
                 let layer = compositor.Layer.solid(id, color, box, id.to_i32())
                 layer.opacity = opacity
                 layer.corner_radius = radius
-                layer.rotation_rad = angle
+                layer.corners = corners
+                place_part(mut layer, box, angle, flip_x, flip_y)
                 layer.blend = blend
                 scene.layers.push(layer)
             }
-            let start = scene.layers.len()
-            nested(mut scene, setup, item.scene, box, index, opacity, live, clips)
-            let factor = std.num.min(box.width/setup.canvas.width.to_f32(), box.height/setup.canvas.height.to_f32())
-            for i in start..scene.layers.len() {
-                scene.layers[i].corner_radius *= factor
-                // The border overlay cannot erase a full-size child's square corners.
-                // Coincident boxes share a mask before applying the parent transform.
-                let r = scene.layers[i].dst_rect
-                if radius > 0.0 && scene.layers[i].rotation_rad == 0.0 &&
-                    r.x == box.x && r.y == box.y && r.width == box.width && r.height == box.height {
-                    scene.layers[i].corner_radius = std.num.max(scene.layers[i].corner_radius, radius)
+            if fitted(parent, size, box, spec.align) is .Some((window, uv)) {
+                let w = window.width/uv.width
+                let h = window.height/uv.height
+                let full = compositor.Rect.new(window.x-uv.x*w, window.y-uv.y*h, w, h)
+                if full.is_finite() && w > 0.0 && h > 0.0 {
+                    let start = scene.layers.len()
+                    nested(mut scene, setup, item.scene, full, index, opacity, live, clips, view)
+                    for i in start..scene.layers.len() {
+                        parent_clip(mut scene.layers[i], box, window, corners, radius, flip_x, flip_y)
+                        scene.layers[i].blend = blend
+                        place_part(mut scene.layers[i], box, angle, flip_x, flip_y)
+                    }
                 }
-                scene.layers[i].blend = blend
-                place_part(mut scene.layers[i], box, angle, flip_x, flip_y)
             }
             // The group is flattened. Paint its edge last without repeating
             // the background or casting a shadow over its own children.
@@ -577,7 +924,7 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
                 edge.opacity = opacity
                 edge.corner_radius = radius
                 edge.blend = blend
-                style_picture(mut edge, item, box)
+                style_picture(mut edge, parent, box)
                 edge.background = .None
                 edge.shadow = .None
                 edge.border_overlay = true
@@ -589,7 +936,7 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
             if (setup.sources.find_index { s => s.id == item.source }) is .Some(at) {
                 let src = setup.sources[at]
                 add_layer(mut scene, setup, src, box, index, opacity, radius, live, clips)
-                place_picture(mut scene, start, item, src, box, transform, blend)
+                place_picture(mut scene, start, item, src, base, box, transform, blend, spec, view_time(setup, src.id, index, view, live))
             }
             // A missing picture or a fill-only item can still have style.
             if scene.layers.len() == start && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
@@ -605,7 +952,23 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
     }
 }
 
-priv struct View { watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
+priv fn extra_scene(setup: isocast.proto.Setup, selected: u64, canvas: isocast.proto.Canvas) -> Option<isocast.proto.Scene> {
+    let scenes = setup.raw.get_view("scenes") ?? return .None
+    let raw = scenes.at_view(selected) ?? return .None
+    let layout = raw.get_view(canvas.id) ?? (raw.get_view("canvases") ?? return .None).get_view(canvas.id) ?? return .None
+    if !isocast.proto.get(layout, "items").is_array() { return .None }
+    .Some(isocast.proto.scene(layout, canvas))
+}
+
+priv struct View { slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false }
+
+priv fn view_time(setup: isocast.proto.Setup, id: str, index: u64, view: View, live: Vec<LivePicture>) -> FilterTime {
+    if view.slot is .Some(slot) { return filter_time(setup, id, slot, view.starts) }
+    if !live.is_empty() {
+        for i in 0..live[0].times.len() { if live[0].times[i].id == id { return live[0].times[i].sample.get() } }
+    }
+    filter_time(setup, id, index, [])
+}
 
 priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
     if d.covered {
@@ -637,27 +1000,32 @@ priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: Vi
         for src in setup.sources {
             if src.id == iso {
                 let rect = compositor.Rect.full(view.width, view.height)
-                add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
+                // Source snapshots use a stopped Demand at frame zero. The
+                // recorder supplies a running demand, including on frame zero.
+                let still = view.filtered.is_none() && !d.running && !d.record && index == 0
+                let iso_filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+                if still || (view.filtered ?? iso_filtered) {
+                    add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
+                    let time = view_time(setup, src.id, index, view, live)
+                    for layer in mut scene.layers { source_filters(mut layer, src, time) }
+                } else {
+                    raw_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
+                }
             }
         }
     } else if selected < setup.scenes.len() {
         if !view.canvas.is_empty() {
-            let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-            if selected >= scenes.len() { return scene }
-            let raw = scenes[selected]
-            let layout = isocast.proto.get(raw, view.canvas)
-            if !layout.is_object() { layout = isocast.proto.get(isocast.proto.get(raw, "canvases"), view.canvas) }
-            if isocast.proto.get(layout, "items").is_array() {
-                let canvas = setup.canvas.clone()
-                canvas.width = view.width
-                canvas.height = view.height
-                for c in setup.canvases { if c.id == view.canvas { canvas = c.clone(); break } }
-                let extra = isocast.proto.scene(layout, canvas)
-                draw_items(mut scene, setup, extra.items, canvas, index, live, clips)
+            let canvas = setup.canvas.clone()
+            canvas.id = view.canvas.clone()
+            canvas.width = view.width
+            canvas.height = view.height
+            for c in setup.canvases { if c.id == view.canvas { canvas = c.clone(); break } }
+            if extra_scene(setup, selected, canvas) is .Some(extra) {
+                draw_items(mut scene, setup, extra.items, canvas, index, live, clips, selected, view.canvas, view)
                 return scene
             }
         }
-        draw_items(mut scene, setup, setup.scenes[selected].items, setup.canvas, index, live, clips)
+        draw_items(mut scene, setup, setup.scenes[selected].items, setup.canvas, index, live, clips, selected, "", view)
     }
     scene
 }
@@ -734,6 +1102,7 @@ priv fn render(mut gpu: compositor.Engine, caps: compositor.BackendCaps, scene: 
 @derive(Copy)
 priv struct BlendStep { scene: u64 = 0, amount: f32 = 1.0, slide: bool = false }
 priv struct Dissolve {
+    starts: Vec<FirstDraw> = [], origin: Option<i64> = .None, initial: u64 = 0,
     steps: [BlendStep; 8] = [BlendStep {}; 8], count: u64 = 0, start: i64 = 0, epoch: u64 = 0,
 }
 
@@ -747,6 +1116,15 @@ priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
     if a == r.x && b == r.x+r.width { return true }
     layer.dst_rect.x = a
     layer.dst_rect.width = b-a
+    if layer.clip is .Some(c) {
+        let clip = c
+        let shift = ((a-r.x)+(b-r.x))/(2.0*r.width)-0.5
+        clip.x[2] += clip.x[0]*shift
+        clip.y[2] += clip.y[0]*shift
+        clip.x[0] *= (b-a)/r.width
+        clip.y[0] *= (b-a)/r.width
+        layer.clip = .Some(clip)
+    }
     let inset = layer.picture ?? compositor.Rect.unit()
     let px = r.x+inset.x*r.width
     let pw = inset.width*r.width
@@ -774,14 +1152,145 @@ priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
     layer.picture = .None
     layer.marker = false
     layer.key = .None
+    layer.passes.clear()
     layer.correction = .None
     layer.correction_first = false
     true
 }
 
+// Static sources do not need a first-draw timestamp.
+priv fn tracked_source(src: isocast.proto.Source) -> bool {
+    if src.filters.len() == 0 { return false }
+    for f in isocast.proto.items(src.filters) {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "scroll" || (kind == "shape_mask" && isocast.proto.get(f, "animations").len() != 0) { return true }
+    }
+    false
+}
+
+priv fn elapsed_slots(fps: u32, due: i64, origin: i64) -> u64 {
+    let elapsed = due.saturating_sub(origin)
+    let frames = mediatime.rescale(elapsed, fps.to_u64(), mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    std.num.max(0i64, frames).to_u64()
+}
+
+// Time on the media clock is monotonic even when the recording index
+// resets. Item/keyframe animation and test patterns keep their own index.
+priv fn filter_slot(mut mix: Dissolve, fps: u32, due: i64, index: u64) -> u64 {
+    if mix.origin is .None {
+        mix.origin = .Some(due)
+        mix.initial = index
+    }
+    mix.initial.saturating_add(elapsed_slots(fps, due, mix.origin ?? due))
+}
+
+priv fn filter_visible(setup: isocast.proto.Setup, items: Vec<isocast.proto.Item>, id: str) -> bool {
+    for item in items {
+        if !item.visible || item.opacity <= 0.0 { continue }
+        if item.source == id { return true }
+        if !item.scene.is_empty() {
+            for child in setup.scenes {
+                if child.id == item.scene && (child.items.any { row => row.visible && row.opacity > 0.0 && row.source == id }) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn filtered_iso(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
+    let iso = setup.recording.iso
+    isocast.proto.flag(iso, "filtered", false) && (src.iso ||
+        (isocast.proto.flag(iso, "enabled", false) && isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(src.id)))
+}
+
+priv fn filter_drawn(setup: isocast.proto.Setup, d: Demand, src: isocast.proto.Source) -> bool {
+    if d.record && filtered_iso(setup, src) { return true }
+    if d.covered {
+        let safe = isocast.proto.text(setup.cover, "scene", "")
+        return !safe.is_empty() && (setup.scenes.any { sc => sc.id == safe && filter_visible(setup, sc.items, src.id) })
+    }
+    if d.scene < setup.scenes.len() && filter_visible(setup, setup.scenes[d.scene].items, src.id) { return true }
+    let camera = d.camera_out
+    if camera.generation != 0 && !(camera.view is .Source | .Program) {
+        let name = std.text.from_utf8_slice(camera.name[0..camera.len]) ?? ""
+        if camera.view is .Canvas {
+            for c in setup.canvases {
+                if c.id == name && layout_uses(setup, if name == "vertical" { d.vertical } else { d.scene }, c, src.id) { return true }
+            }
+        } else {
+            let at = if camera.view is .Preview { d.preview ?? d.scene }
+                else { setup.scenes.find_index { sc => sc.id == name } ?? setup.scenes.len() }
+            if at < setup.scenes.len() && filter_visible(setup, setup.scenes[at].items, src.id) { return true }
+        }
+    }
+    for feed in d.feeds {
+        if feed.owner == 0 { continue }
+        if feed.filtered && feed.source is .Some(i) && i < setup.sources.len() && setup.sources[i].id == src.id { return true }
+        if feed.source.is_some() || feed.canvas.is_some() { continue }
+        let at = if feed.preview { d.preview ?? d.scene } else { feed.scene ?? d.scene }
+        if at < setup.scenes.len() && filter_visible(setup, setup.scenes[at].items, src.id) { return true }
+    }
+    for m in d.monitors {
+        if m.viewers != 0 && !m.program && m.scene < setup.scenes.len() &&
+           filter_visible(setup, setup.scenes[m.scene].items, src.id) { return true }
+    }
+    for i in 0..setup.canvases.len() {
+        let c = setup.canvases[i]
+        let selected = if c.id == "vertical" { d.vertical } else { d.scene }
+        if ((d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)) ||
+            (d.portrait && c.id == "vertical")) && layout_uses(setup, selected, c, src.id) { return true }
+        for f in d.feeds {
+            if f.owner == 0 || f.canvas != .Some(i) || f.source.is_some() { continue }
+            let at = if f.preview { (if c.id == "vertical" { d.vertical_preview } else { d.preview }) ?? selected }
+                else { f.scene ?? selected }
+            if layout_uses(setup, at, c, src.id) { return true }
+        }
+    }
+    false
+}
+
+priv fn layout_uses(setup: isocast.proto.Setup, at: u64, c: isocast.proto.Canvas, id: str) -> bool {
+    if at >= setup.scenes.len() { return false }
+    if extra_scene(setup, at, c) is .Some(extra) { return filter_visible(setup, extra.items, id) }
+    filter_visible(setup, setup.scenes[at].items, id)
+}
+
+priv fn start_filters(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, slot: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>) {
+    if !mix.starts.is_empty() {
+        mix.starts.retain { row => setup.sources.any { src => src.id == row.id && src.filters.len() > 0 } }
+    }
+    for src in setup.sources {
+        if src.filters.len() == 0 || (mix.starts.any { s => s.id == src.id }) || !tracked_source(src) { continue }
+        if src.kind != "color" && src.kind != "solid" && src.kind != "test_pattern" && src.kind != "ramp10" {
+            let captured = live.any { v => v.id == src.id && v.surface.epoch == d.epoch }
+            if !captured && !(clips.any { c => c.id == src.id && c.frame is .Some(f) && f.epoch == d.epoch }) { continue }
+        }
+        let start = slot
+        // A private filtered capture can have become ready for the
+        // first time while the program was covered.
+        if !live.is_empty() && (src.kind == "camera" || src.kind == "display" || src.kind == "window") {
+            for k in 0..live[0].times.len() {
+                if live[0].times[k].id == src.id { start = slot.saturating_sub(live[0].times[k].age); break }
+            }
+        }
+        if start < slot || filter_drawn(setup, d, src) { mix.starts.push(FirstDraw { id: src.id.clone(), slot: start }) }
+    }
+    if !live.is_empty() {
+        for i in 0..live[0].times.len() {
+            live[0].times[i].sample.set(filter_time(setup, live[0].times[i].id, slot, mix.starts))
+        }
+    }
+}
+
 priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
     live: Vec<LivePicture>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
-    let view = View { width: setup.canvas.width, height: setup.canvas.height }
+    let slot = filter_slot(mut mix, setup.canvas.fps, due, index)
+    start_filters(mut mix, setup, d, slot, live, clips)
+    let view = View { width: setup.canvas.width, height: setup.canvas.height, slot: .Some(slot), starts: mix.starts.clone() }
     let amount = if d.duration_ticks > 0 {
         std.num.clamp((due-d.changed).to_f64()/d.duration_ticks.to_f64(), 0.0, 1.0)
     } else { 1.0 }
@@ -987,7 +1496,7 @@ test "source filter order, defaults and scaled decoration survive layout; ISO st
         "sources":[{"id":"a","kind":"color","color":"#1a38","filters":[{"kind":"color_key","enabled":false},
         {"kind":"color_correction","gamma":1,"contrast":2,"brightness":0.2,"saturation":-0.5,"hue_shift":120,
          "opacity":0.25,"color_multiply":"#ff008080","color_add":"#0088ff40"},
-        {"kind":"sharpen"},{"kind":"chroma_key"},{"kind":"color_key"},{"kind":"color_correction","gamma":2}]},
+        {"kind":"sharpen"},{"kind":"chroma_key"}]},
         {"id":"b","kind":"color","filters":[{"kind":"color_key","key_color_type":"custom","key_color":"#8010ff",
          "gamma":-0.5,"brightness":0.5,"contrast":-1,"opacity":0.8},{"kind":"color_correction"}]},
         {"id":"c","kind":"color","filters":[{"kind":"luma_key","luma_max":0.9,"luma_max_smooth":0.3,
@@ -1009,7 +1518,10 @@ test "source filter order, defaults and scaled decoration survive layout; ISO st
         b.similarity == 80.0 && b.smoothness == 50.0 && b.contrast == -1.0 && b.gamma == -0.5 && b.brightness == 0.5 && b.opacity == 0.8
     assert s.layers[2].key is .Some(c) && c.kind is .Luma && c.luma_max == 0.9 && c.luma_max_smooth == 0.3 &&
         c.luma_min == 0.2 && c.luma_min_smooth == 0.1
-    let iso = compose(setup, Demand {}, 1, View { width: 200, height: 100, source: "a" }, [], [])
+    let view = View { width: 200, height: 100, source: "a" }
+    let still = compose(setup, Demand {}, 0, view, [], [])
+    assert still.layers[0].correction_first && still.layers[0].key is .Some(_)
+    let iso = compose(setup, Demand { running: true, record: true }, 0, view, [], [])
     assert iso.layers.len() == 1 && iso.layers[0].key is .None && iso.layers[0].correction is .None
     let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
     assert p.layers.len() == 4 && p.layers[0].fx.flags == 32 && p.layers[0].fx.width == 6.0
@@ -1215,4 +1727,84 @@ test "oversized rotations reduce to finite radians before planning" {
     for l in scene.layers { assert l.rotation_rad.is_finite() && l.rotation_rad.abs() <= 6.283186 }
     assert (scene.layers[2].rotation_rad+1.5707963).abs() < 0.00001
     let _ = compositor.plan(scene, [], 1, .None, compositor.BackendCaps.apple_metal())?
+}
+
+test "fit alignment precedes centered scale and translation; flips permute corner radii" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":100,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff","width":40,"height":20}],
+        "scenes":[{"id":"main","items":[
+        {"source":"a","fit":"width","align":"bottom"},
+        {"source":"a","fit":"height","align":"right"},
+        {"source":"a","fit":"scale_down","align":"bottom_right"},
+        {"source":"a","fit":"none","align":"top_left","style":{"radius":[1,2,3,4],
+         "transform":{"translate":[10,-5],"scale":2,"flip_horizontal":true}}},
+        {"source":"a","fit":"none","align":"bottom_right","w":20,"h":10}]}]}"##)?
+    let s = compose(setup, Demand {}, 0, View { width: 100, height: 100 }, [], [])
+    assert s.layers[0].dst_rect.y == 50.0 && s.layers[0].dst_rect.height == 50.0
+    assert s.layers[1].src_crop.x == 0.5 && s.layers[1].src_crop.width == 0.5
+    assert s.layers[2].dst_rect.x == 60.0 && s.layers[2].dst_rect.y == 80.0
+    let placed = s.layers[3]
+    assert placed.dst_rect.x == -40.0 && placed.dst_rect.y == -55.0 && placed.dst_rect.width == 200.0
+    assert placed.picture is .Some(pic) && pic.x == 0.6 && pic.y == 0.0 && pic.width == 0.4 && pic.height == 0.2
+    assert placed.corners is .Some(r) && r[0] == 4.0 && r[1] == 2.0 && r[2] == 8.0 && r[3] == 6.0
+    assert s.layers[4].src_crop.x == 0.5 && s.layers[4].src_crop.y == 0.5
+}
+
+test "ordered keys and corrections change the digest and a ninth filter still draws" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":100,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff","filters":[{"kind":"color_key","enabled":false},
+            {"kind":"color_correction","brightness":0.2},{"kind":"chroma_key"},{"kind":"color_key"},
+            {"kind":"color_correction","gamma":2},{"kind":"luma_key"},{"kind":"shape_mask"},
+            {"kind":"crop_pad","left":10,"right":-10},{"kind":"shape_mask","combine":"subtract"}]},
+            {"id":"b","kind":"color","color":"#fff","filters":[{"kind":"color_correction"},
+            {"kind":"color_key"},{"kind":"luma_key"},{"kind":"luma_key"},{"kind":"luma_key"},
+            {"kind":"luma_key"},{"kind":"luma_key"},{"kind":"luma_key"},{"kind":"shape_mask"}]}],
+        "scenes":[{"id":"s","items":[{"source":"a"},{"source":"b"}]}]}"##)?
+    let scene = compose(setup, Demand {}, 0, View { width: 100, height: 100 }, [], [])
+    let caps = compositor.BackendCaps.apple_metal()
+    let out = compositor.OutputSpec.new(1, 100, 100, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let p = compositor.plan(scene, [out.clone()], 1, .None, caps)?
+    assert p.layers.len() == 2 && p.layers[0].fx.flags == 1024 && p.layers[1].passes.len() == 9
+    assert p.stages.len() == 19 && p.stages[18].op.head[0] == 5.0
+    let ops = p.layers[0].passes
+    assert ops[0].head[0] == 4.0 && ops[0].a[2] == 0.2 && ops[1].head[0] == 1.0 && ops[2].head[0] == 2.0
+    assert ops[3].head[0] == 4.0 && (ops[3].a[0]-0.3333333).abs() < 0.00001 && ops[4].head[0] == 3.0
+    assert ops[6].a[0] == 100.0 && ops[6].a[2] == 10.0 && ops[7].head[3] == 2.0
+    scene.layers[0].passes[7].a[0] += 1.0
+    let changed = compositor.plan(scene, [out], 1, .Some(p.digest), caps)?
+    assert changed.digest != p.digest && !(changed.path is .SkipStatic)
+}
+
+test "no-bounds rect follows its filtered and cropped picture; layout retains its box" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":192,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff","width":160,"height":64,"filters":[
+            {"kind":"scaling","width":120,"height":80}]}],
+        "scenes":[{"id":"s","items":[
+            {"source":"a","rect":{"x":13,"y":6,"width":320,"height":192},"fit":"none","align":"right",
+                "style":{"transform":{"scale":0.5,"translate":[-10,14]}},"crop":{"left":12,"top":4,"right":8}},
+            {"source":"a","fit":"none","align":"bottom_right","layout":{"width":320,"height":192}}]}]}"##)?
+    let s = compose(setup, Demand {}, 0, View { width: 320, height: 192 }, [], [])
+    let r = s.layers[0].dst_rect
+    assert r.x == 28.0 && r.y == 39.0 && (r.width-50.0).abs() < 0.001 && r.height == 38.0
+    let c = s.layers[1].dst_rect
+    assert c.x == 200.0 && c.y == 112.0 && c.width == 120.0 && c.height == 80.0
+    assert compose(setup, Demand { covered: true }, 1, View { source: "a", width: 320, height: 192 }, [], []).layers.is_empty()
+}
+
+test "a scene item fits its canvas, clips overscan after a flip and includes its parent clip in the digest" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff"}],"scenes":[{"id":"s","items":[
+        {"scene":"child","fit":"width","align":"bottom","rect":{"width":100,"height":100}},
+        {"scene":"child","fit":"cover","align":"right","rect":{"x":100,"width":100,"height":100},
+         "style":{"transform":{"flip_horizontal":true},"radius":[10,20,30,40]}}]},
+        {"id":"child","items":[{"source":"a"}]}]}"##)?
+    let s = compose(setup, Demand {}, 0, View { width: 200, height: 100 }, [], [])
+    assert s.layers.len() == 2 && s.layers[0].dst_rect.y == 50.0 && s.layers[0].dst_rect.height == 50.0
+    let p = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 2 && p.layers[0].fx.flags == 0 && p.layers[1].fx.flags == 2048
+    let c = p.layers[1].fx.clip
+    assert c.x[0] == -200.0 && c.x[2] == -50.0 && c.x[3] == 50.0 && c.corners[1] == 20.0
+    s.layers[1].clip = .None
+    let without = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.digest != without.digest
 }

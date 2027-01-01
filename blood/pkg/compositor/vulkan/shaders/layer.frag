@@ -3,6 +3,8 @@
 #extension GL_EXT_shader_8bit_storage : require
 #include "layer.glsl"
 layout(location = 0) in vec2 uv;
+layout(binding = 3) uniform sampler2D sourceCanvas;
+layout(binding = 4) uniform sampler2D maskBase;
 layout(location = 0) out vec4 color;
 layout(std430, binding = 0) readonly buffer Pixels { uint8_t pixels[]; };
 layout(std430, binding = 1) readonly buffer Chroma { uint8_t chroma[]; };
@@ -99,25 +101,25 @@ vec3 adjust_color(vec3 rgb, vec4 p) {
     return (lifted - 0.5) * p.y + 0.5 + p.z;
 }
 
-vec4 correct_color(vec4 c, LayerEffects fx) {
-    vec3 rgb = adjust_color(c.rgb, fx.correction);
+vec4 correct_color(vec4 c, vec4 correction, vec4 hue, vec4 multiply, vec4 add_rgb) {
+    vec3 rgb = adjust_color(c.rgb, correction);
     float y = luma709(rgb);
-    rgb = mix(vec3(y, y, y), rgb, fx.correction.w);
-    vec3 h = fx.hue.xyz;
+    rgb = mix(vec3(y, y, y), rgb, correction.w);
+    vec3 h = hue.xyz;
     rgb = vec3(dot(h, rgb), dot(h.zxy, rgb), dot(h.yzx, rgb));
-    rgb = rgb * fx.multiply.rgb + fx.add.rgb;
-    return clamp(vec4(rgb, c.a * fx.multiply.a * fx.hue.w), 0.0, 1.0);
+    rgb = rgb * multiply.rgb + add_rgb.rgb;
+    return clamp(vec4(rgb, c.a * multiply.a * hue.w), 0.0, 1.0);
 }
 
-vec4 key_pixel(vec4 c, uint mode, LayerEffects fx) {
-    vec4 k = fx.key_color;
+vec4 key_pixel(vec4 c, uint mode, vec4 key_color, vec4 key_range, vec4 key_adjust) {
+    vec4 k = key_color;
     float y = luma709(c.rgb);
     if (mode == 3u) {
         float below = k.y > 0.0 ? smoothstep(0.0, max(k.y, 1e-8), k.x - y) : step(y, k.x);
         float above = k.w > 0.0 ? smoothstep(0.0, max(k.w, 1e-8), y - k.z) : step(k.z, y);
         return vec4(c.rgb, c.a * below * above);
     }
-    vec4 limits = fx.key_range;
+    vec4 limits = key_range;
     vec3 rgb = c.rgb;
     float d;
     if (mode == 1u) {
@@ -136,33 +138,241 @@ vec4 key_pixel(vec4 c, uint mode, LayerEffects fx) {
         d = distance(rgb, k.rgb);
     }
     float keep = smoothstep(limits.x, limits.x + limits.y, d);
-    return clamp(vec4(adjust_color(rgb, fx.key_adjust), c.a * keep * limits.w), 0.0, 1.0);
+    return clamp(vec4(adjust_color(rgb, key_adjust), c.a * keep * limits.w), 0.0, 1.0);
+}
+
+vec4 read_picture(vec2 st, float screen_x) {
+    vec4 col;
+    if (l.kind == 0) col = l.solid;
+    else if (l.kind == 1 || l.kind == 6) col = samplePlane(st, false);
+    else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(st), 1);
+    else if (l.kind == 4) col = vec4(vec3(clamp((screen_x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
+    else col = vec4(pattern(st), 1);
+    return col;
+}
+
+float corner_at(vec2 q, vec4 corners) {
+    if (q.y < 0.0) return q.x < 0.0 ? corners.x : corners.y;
+    return q.x < 0.0 ? corners.w : corners.z;
+}
+
+// A fitted picture and a flattened child each have a window within the
+// enclosing item. The item's own rounded edges are smoothed separately.
+float window_coverage(vec2 p, vec4 edges) {
+    vec2 outside = max(edges.xy - p, p - edges.zw);
+    vec2 across = clamp(0.5 - outside / max(fwidth(p), 1e-8), 0.0, 1.0);
+    return across.x * across.y;
+}
+
+float parent_coverage(vec2 uv0, vec4 x, vec4 y, vec4 radii, vec4 edges) {
+    vec3 v = vec3(uv0 - 0.5, 1.0);
+    vec2 p = vec2(dot(x.xyz, v), dot(y.xyz, v));
+    float d = box_distance(p, vec2(x.w, y.w), corner_at(p, radii));
+    return coverage(d) * window_coverage(p, edges);
+}
+
+// Evaluate in the input picture's pixels, before the item's own crop,
+// mirror, fit or rotation. Polygon and star sectors use upward-positive Y.
+float shape_coverage(FilterPass op, vec2 st) {
+    vec2 px = st * op.head.yz - op.a.xy;
+    vec2 q = vec2(dot(px, op.b.xy), px.y * op.b.x - px.x * op.b.y);
+    vec2 ab = op.a.zw;
+    float shape = op.b.z;
+    float big = op.d.w;
+    float d;
+    if (shape == 0.0) {
+        d = box_distance(q, ab, corner_at(q, op.c));
+    } else if (shape == 1.0) {
+        vec2 r = max(ab, vec2(0.001, 0.001));
+        float k0 = length(q / r);
+        float k1 = length(q / (r * r));
+        d = k1 < 1e-6 ? -min(r.x, r.y) : k0 * (k0 - 1.0) / max(k1, 1e-6);
+    } else if (shape == 2.0) {
+        d = length(q) - big;
+    } else {
+        q = (q - op.e.xy) * vec2(1.0, -1.0);
+        if (shape == 5.0) {
+            vec2 u = vec2(q.x + q.y, q.y - q.x) * 0.70710678;
+            float h = 0.5 * big;
+            float square_d = box_distance(u, vec2(h, h), 0.0);
+            float lobe = length(vec2(abs(q.x), q.y) - h * 0.70710678) - h;
+            d = min(square_d, lobe);
+        } else {
+            float sector = 6.2831853 / op.d.x;
+            float mid = sector * 0.5;
+            float angle = dot(q, q) == 0.0 ? 0.0 : atan(q.x, q.y);
+            if (shape == 3.0) angle -= mid;
+            angle -= sector * round(angle / sector);
+            vec2 f = length(q) * vec2(abs(sin(angle)), cos(angle));
+            float r = min(op.c.x, big * 0.9);
+            if (shape == 3.0) {
+                float reach = max(big - r / cos(mid), 0.0);
+                vec2 diff = f - reach * vec2(sin(mid), cos(mid));
+                d = (diff.y < 0.0 ? diff.y : length(vec2(max(diff.x, 0.0), diff.y))) - r;
+            } else {
+                vec2 tip = vec2(0.0, max(big - r, 0.0));
+                vec2 edge = max(op.d.y * big - r, 0.0) * vec2(sin(mid), cos(mid)) - tip;
+                vec2 v = f - tip;
+                float t = clamp(dot(v, edge) / max(dot(edge, edge), 1e-6), 0.0, 1.0);
+                float dist = length(v - edge * t);
+                d = (edge.x * v.y < edge.y * v.x ? -dist : dist) - r;
+            }
+        }
+    }
+    float m = clamp(0.5 - d / op.d.z, 0.0, 1.0);
+    return op.b.w > 0.5 ? 1.0 - m : m;
+}
+
+float kernel_weight(float x, float method) {
+    float a = abs(x);
+    if (method == 1.0) return max(1.0 - a, 0.0);
+    if (method == 3.0) {
+        if (a < 1e-5) return 1.0;
+        float t = 3.14159265 * a;
+        return a >= 3.0 ? 0.0 : 3.0 * sin(t) * sin(t / 3.0) / (t * t);
+    }
+    if (a < 1.0) return (1.5 * a - 2.5) * a * a + 1.0;
+    return a < 2.0 ? ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0 : 0.0;
+}
+
+// Only the top-left logical extent of a pooled texture belongs to this
+// stage. Clamp every load to it, including the outer taps and wrap seam.
+vec4 canvas_load(vec2 at, vec2 dims) {
+    ivec2 p = ivec2(clamp(at, vec2(0.0, 0.0), dims - 1.0));
+    return texelFetch(sourceCanvas, p, 0);
+}
+
+vec4 canvas_linear(vec2 at, vec2 dims, bool repeat_uv) {
+    vec2 low = floor(at - 0.5);
+    vec2 high = low + 1.0;
+    vec2 f = at - 0.5 - low;
+    if (repeat_uv) {
+        low = low - floor(low / dims) * dims;
+        high = high - floor(high / dims) * dims;
+    }
+    vec4 a = mix(canvas_load(low, dims), canvas_load(vec2(high.x, low.y), dims), f.x);
+    vec4 b = mix(canvas_load(vec2(low.x, high.y), dims), canvas_load(high, dims), f.x);
+    return mix(a, b, f.y);
+}
+
+vec4 scale_canvas(FilterPass op, vec2 st) {
+    vec2 dims = op.head.yz;
+    if (op.a.z < 1.0) {
+        float x = st.x * 2.0 - 1.0;
+        st.x = (op.a.z * x + (1.0 - op.a.z) * x * x * x + 1.0) * 0.5;
+    }
+    vec2 at = st * dims;
+    float method = op.head.w;
+    vec2 reach = dims / op.a.xy * 0.5;
+    if (method == 0.0) return canvas_load(floor(at), dims);
+    if (method == 1.0 || (method == 4.0 && max(reach.x, reach.y) <= 0.5))
+        return canvas_linear(at, dims, false);
+
+    vec4 sum = vec4(0.0, 0.0, 0.0, 0.0);
+    float weight = 0.0;
+    if (method == 4.0) {
+        vec2 lo = at - reach, hi = at + reach;
+        vec2 first = floor(lo);
+        ivec2 count = ivec2(clamp(ceil(hi) - first, 1.0, 64.0));
+        for (int j = 0; j < count.y; ++j) {
+            float y = first.y + float(j);
+            float wy = min(y + 1.0, hi.y) - max(y, lo.y);
+            for (int i = 0; i < count.x; ++i) {
+                float x = first.x + float(i);
+                float w = wy * (min(x + 1.0, hi.x) - max(x, lo.x));
+                sum += canvas_load(vec2(x, y), dims) * w;
+                weight += w;
+            }
+        }
+        return sum / max(weight, 1e-6);
+    }
+    int taps = method == 3.0 ? 3 : 2;
+    vec2 first = floor(at - 0.5);
+    vec2 f = at - 0.5 - first;
+    for (int j = 1 - taps; j <= taps; ++j) {
+        float wy = kernel_weight(float(j) - f.y, method);
+        for (int i = 1 - taps; i <= taps; ++i) {
+            float w = kernel_weight(float(i) - f.x, method) * wy;
+            sum += canvas_load(first + vec2(float(i), float(j)), dims) * w;
+            weight += w;
+        }
+    }
+    sum /= max(weight, 1e-6);
+    float alpha = clamp(sum.a, 0.0, 1.0);
+    return vec4(clamp(sum.rgb, 0.0, alpha), alpha);
+}
+
+// Each invocation reads only already materialized premultiplied pixels.
+// Colour operators alone need straight RGB.
+vec4 filter_stage(FilterPass op, vec2 pos) {
+    vec2 dims = op.head.yz;
+    float code = op.head.x;
+    if (code == 7.0) return scale_canvas(op, pos / op.a.xy);
+    if (code == 8.0) {
+        vec2 uv0 = pos / dims + op.a.zw;
+        if (op.head.w > 0.5) return canvas_linear(fract(uv0) * dims, dims, true);
+        if (uv0.x < 0.0 || uv0.y < 0.0 || uv0.x > 1.0 || uv0.y > 1.0)
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        return canvas_linear(uv0 * dims, dims, false);
+    }
+    if (code == 6.0) {
+        vec2 at = floor(pos) + op.a.zw;
+        if (at.x < 0.0 || at.y < 0.0 || at.x >= dims.x || at.y >= dims.y)
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        return canvas_load(at, dims);
+    }
+    vec4 c = canvas_load(floor(pos), dims);
+    if (code == 5.0) {
+        float m = shape_coverage(op, pos / dims);
+        if (op.head.w == 0.0) return c * m;
+        ivec2 p = ivec2(clamp(floor(pos), vec2(0.0, 0.0), dims - 1.0));
+        vec4 b = texelFetch(maskBase, p, 0);
+        float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
+        return b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
+    }
+    c.rgb /= max(c.a, 1e-6);
+    if (code == 4.0) c = correct_color(c, op.a, op.b, op.c, op.d);
+    else c = key_pixel(c, uint(code), op.a, op.b, op.c);
+    return vec4(c.rgb * c.a, c.a);
+}
+
+vec4 sample_canvas(vec2 st, vec2 dims, vec4 bounds) {
+    vec2 a = bounds.xy * dims;
+    vec2 b = (bounds.xy + bounds.zw) * dims;
+    vec2 lo = floor(min(a, b) + 0.0001) + 0.5;
+    vec2 hi = ceil(max(a, b) - 0.0001) - 0.5;
+    vec4 c = canvas_linear(clamp(st * dims, lo, max(lo, hi)), dims, false);
+    return vec4(c.rgb / max(c.a, 1e-6), c.a);
 }
 
 void main() {
     uint flags = l.flags;
+    if ((flags & 4096u) != 0u) {
+        color = filter_stage(effects[l.fxIndex].stage, gl_FragCoord.xy);
+        return;
+    }
     vec2 local_uv = uv;
     vec2 dims = l.dst.zw;
     vec2 picture_uv = local_uv;
     float inset = 1.0;
     if ((flags & 128u) != 0u) {
         vec4 rect = effects[l.fxIndex].picture;
-        vec2 outside = max(rect.xy - local_uv, local_uv - rect.xy - rect.zw);
-        vec2 across = clamp(0.5 - outside / max(fwidth(local_uv), 1e-8), 0.0, 1.0);
-        inset = across.x * across.y;
+        vec4 edges = vec4(rect.xy, rect.xy + rect.zw);
+        if (edges.x * dims.x <= 0.001) edges.x = -1e9;
+        if (edges.y * dims.y <= 0.001) edges.y = -1e9;
+        if ((1.0 - edges.z) * dims.x <= 0.001) edges.z = 1e9;
+        if ((1.0 - edges.w) * dims.y <= 0.001) edges.w = 1e9;
+        inset = window_coverage(local_uv, edges);
         picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
     }
     vec2 st = l.crop.xy + picture_uv * l.crop.zw;
     vec4 col;
-    if (l.kind == 0) col = l.solid;
-    else if (l.kind == 1 || l.kind == 6) col = samplePlane(st, false);
-    else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(st), 1);
-    else if (l.kind == 4) col = vec4(vec3(clamp((gl_FragCoord.x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
-    else col = vec4(pattern(st), 1);
+    if ((flags & 1024u) != 0u) col = sample_canvas(st, effects[l.fxIndex].stage.head.yz, l.crop);
+    else col = read_picture(st, gl_FragCoord.x);
 
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
-    if ((flags & 255u) == 0u && l.radius <= 0.0) {
+    if ((flags & 3839u) == 0u && l.radius <= 0.0) {
         float alpha = clamp(col.a, 0.0, 1.0) * l.opacity;
         col = vec4(col.rgb * alpha, alpha);
         if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
@@ -171,12 +381,12 @@ void main() {
     }
 
     // Source filters operate on straight decoded colour, before item style.
-    if ((flags & 64u) != 0u && st.y >= 0.75) col = vec4(1.0, 1.0, 1.0, 1.0);
+    if ((flags & 1088u) == 64u && st.y >= 0.75) col = vec4(1.0, 1.0, 1.0, 1.0);
     if ((flags & 7u) != 0u) {
-        if ((flags & 8u) != 0u) col = correct_color(col, effects[l.fxIndex]);
+        if ((flags & 8u) != 0u) col = correct_color(col, effects[l.fxIndex].correction, effects[l.fxIndex].hue, effects[l.fxIndex].multiply, effects[l.fxIndex].add);
         uint mode = flags & 3u;
-        if (mode != 0u) col = key_pixel(col, mode, effects[l.fxIndex]);
-        if ((flags & 12u) == 4u) col = correct_color(col, effects[l.fxIndex]);
+        if (mode != 0u) col = key_pixel(col, mode, effects[l.fxIndex].key_color, effects[l.fxIndex].key_range, effects[l.fxIndex].key_adjust);
+        if ((flags & 12u) == 4u) col = correct_color(col, effects[l.fxIndex].correction, effects[l.fxIndex].hue, effects[l.fxIndex].multiply, effects[l.fxIndex].add);
     }
     col.a = clamp(col.a, 0.0, 1.0);
     col.rgb *= col.a;
@@ -184,19 +394,26 @@ void main() {
         col *= inset;
         col += effects[l.fxIndex].background * (1.0 - col.a);
     }
-    if (l.radius > 0.0 || (flags & 48u) != 0u) {
+    if (l.radius > 0.0 || (flags & 560u) != 0u) {
         vec2 p = (local_uv - 0.5) * dims;
         vec2 extent = 0.5 * dims;
-        float d = box_distance(p, extent, l.radius);
+        float r = l.radius;
+        if ((flags & 512u) != 0u) r = corner_at(p, effects[l.fxIndex].corners);
+        float d = box_distance(p, extent, r);
         float inside = coverage(d);
         if ((flags & 32u) != 0u) {
             vec2 offset_px = vec2(effects[l.fxIndex].offset_x, effects[l.fxIndex].offset_y);
-            float shifted = box_distance(p - offset_px, extent, l.radius);
+            if ((flags & 512u) != 0u) r = corner_at(p - offset_px, effects[l.fxIndex].corners);
+            float shifted = box_distance(p - offset_px, extent, r);
             col *= shadow_alpha(shifted, effects[l.fxIndex].width) * (1.0 - inside);
         } else {
             if ((flags & 16u) != 0u) col = mix(effects[l.fxIndex].border, col, coverage(d + effects[l.fxIndex].width));
             col *= inside;
         }
+    }
+    if ((flags & 2048u) != 0u) {
+        col *= parent_coverage(local_uv, effects[l.fxIndex].clip_x, effects[l.fxIndex].clip_y,
+            effects[l.fxIndex].clip_radius, effects[l.fxIndex].clip_window);
     }
     col *= l.opacity;
     if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;

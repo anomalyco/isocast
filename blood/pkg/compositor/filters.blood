@@ -1,0 +1,266 @@
+namespace compositor
+
+// Same side limit as geometry filters. Bound the three allocations independently of chain length.
+pub const MAX_FILTER_SIDE: u32 = 8192
+
+@derive(Copy)
+pub enum Shape { Rectangle, Ellipse, Circle, Polygon, Star, Heart }
+
+@derive(Copy)
+pub enum Combine { Intersect, Add, Subtract }
+
+@derive(Copy)
+pub struct ShapeMask {
+    pub shape: Shape = .Rectangle, pub x: f32 = 0.5, pub y: f32 = 0.5,
+    pub width: f32 = 0.8, pub height: f32 = 0.8, pub rotation_rad: f32 = 0.0,
+    pub radius: [f32; 4] = [0.0; 4], pub sides: u32 = 6, pub points: u32 = 5,
+    pub inner_radius: f32 = 0.5, pub feather: f32 = 0.0, pub invert: bool = false,
+    pub combine: Combine = .Intersect,
+}
+
+@derive(Copy)
+pub enum Resample { Point, Bilinear, Bicubic, Lanczos, Area }
+
+// head: opcode, input width and height in pixels, sampler mode.
+// 1..3 key, 4 correction, 5 shape, 6 crop/pad, 7 scale, 8 scroll.
+// Geometry writes its output dimensions in a.xy; the following filter
+// and item crop/fit then operate in that space, including transparent pad.
+@repr(C)
+pub struct FilterPass {
+    pub head: [f32; 4] = [0.0; 4],
+    pub a: [f32; 4] = [0.0; 4], pub b: [f32; 4] = [0.0; 4],
+    pub c: [f32; 4] = [0.0; 4], pub d: [f32; 4] = [0.0; 4],
+    pub e: [f32; 4] = [0.0; 4],
+}
+
+pub fn FilterPass.size(p: FilterPass) -> [u32; 2] {
+    if p.head[0] >= 6.0 && p.head[0] <= 8.0 { [p.a[0].to_u32(), p.a[1].to_u32()] }
+    else { [p.head[1].to_u32(), p.head[2].to_u32()] }
+}
+
+priv fn pass_head(op: f32, size: [u32; 2], mode: f32) -> [f32; 4] {
+    [op, size[0].to_f32(), size[1].to_f32(), mode]
+}
+
+pub fn FilterPass.crop_pad(size: [u32; 2], x: i64, y: i64, width: i64, height: i64) -> FilterPass {
+    FilterPass { head: pass_head(6.0, size, 0.0),
+        a: [std.num.clamp(width, 1, MAX_FILTER_SIDE.to_i64()).to_f32(), std.num.clamp(height, 1, MAX_FILTER_SIDE.to_i64()).to_f32(), x.to_f32(), y.to_f32()] }
+}
+
+pub fn FilterPass.scaling(size: [u32; 2], width: u32, height: u32, method: Resample, undistort: bool) -> FilterPass {
+    let mode = match method { .Point => 0.0f32, .Bilinear => 1.0, .Bicubic => 2.0, .Lanczos => 3.0, .Area => 4.0 }
+    let w = std.num.clamp(width, 1, MAX_FILTER_SIDE).to_f32()
+    let h = std.num.clamp(height, 1, MAX_FILTER_SIDE).to_f32()
+    let slope = if undistort && size[0] > 0 {
+        std.num.min(1.0f32, (size[1].to_f32()/h)*(w/size[0].to_f32()))
+    } else { 1.0f32 }
+    FilterPass { head: pass_head(7.0, size, mode), a: [w, h, slope, 0.0] }
+}
+
+priv fn scroll_shift(distance: f64, pixels: u32, repeat: bool) -> f32 {
+    let n = distance/std.num.max(1u32, pixels).to_f64()
+    if repeat { (n-n.floor()).to_f32() } else { std.num.clamp(n, -16384.0, 16384.0).to_f32() }
+}
+
+pub fn FilterPass.scroll(size: [u32; 2], width: u32, height: u32, dx: f64, dy: f64, repeat: bool) -> FilterPass {
+    FilterPass { head: pass_head(8.0, size, if repeat { 1.0 } else { 0.0 }),
+        a: [std.num.clamp(width, 1, MAX_FILTER_SIDE).to_f32(), std.num.clamp(height, 1, MAX_FILTER_SIDE).to_f32(),
+            scroll_shift(-dx, size[0], repeat), scroll_shift(dy, size[1], repeat)] }
+}
+
+pub fn FilterPass.correction(size: [u32; 2], color: ColorCorrection) -> FilterPass {
+    let p = ShaderParams {}
+    pack_correction(mut p, color)
+    FilterPass { head: pass_head(4.0, size, 0.0), a: p.correction, b: p.hue, c: p.multiply, d: p.add }
+}
+
+pub fn FilterPass.key(size: [u32; 2], key: VideoKey) -> FilterPass {
+    let p = ShaderParams {}
+    pack_key(mut p, key)
+    FilterPass { head: pass_head(p.flags.to_f32(), size, 0.0), a: p.key_color, b: p.key_range, c: p.key_adjust }
+}
+
+// Fit the actual vertices, including a star's notches. For odd point
+// counts the bounding-box centre and the circumcentre do not coincide.
+priv fn polygon_fit(n: u32, inner: f32, w: f32, h: f32) -> (f32, f32, f32) {
+    let left = 0.0f32
+    let right = 0.0f32
+    let top = 0.0f32
+    let bottom = 0.0f32
+    for i in 0..n.to_u64()*2 {
+        let (s, c) = (3.141592653589793*i.to_f64()/n.to_f64()).sin_cos()
+        let reach = if i%2 == 0 { 1.0f32 } else { inner }
+        let x = reach*s.to_f32()
+        let y = -reach*c.to_f32()
+        left = std.num.min(left, x)
+        right = std.num.max(right, x)
+        top = std.num.min(top, y)
+        bottom = std.num.max(bottom, y)
+    }
+    let r = std.num.min(2.0*w/(right-left), 2.0*h/(bottom-top))
+    (r, -0.5*(left+right)*r, -0.5*(top+bottom)*r)
+}
+
+pub fn FilterPass.shape(size: [u32; 2], mask: ShapeMask) -> FilterPass {
+    let kind = match mask.shape {
+        .Rectangle => 0.0f32, .Ellipse => 1.0, .Circle => 2.0, .Polygon => 3.0, .Star => 4.0, .Heart => 5.0,
+    }
+    let combine = match mask.combine { .Intersect => 0.0f32, .Add => 1.0, .Subtract => 2.0 }
+    let w = std.num.max(0.0f32, mask.width*size[0].to_f32()*0.5)
+    let h = std.num.max(0.0f32, mask.height*size[1].to_f32()*0.5)
+    let count = std.num.clamp(if mask.shape is .Star { mask.points } else { mask.sides }, 3, 64)
+    let inner = mask.inner_radius.clamp(0.01, 1.0)
+    let (r, dx, dy) = match mask.shape {
+        .Polygon | .Star => polygon_fit(count, if mask.shape is .Star { inner } else { 0.0 }, w, h),
+        .Heart => {
+            let side = std.num.min(w/0.85355339, 2.0*h/1.56066017)
+            (side, 0.0f32, 0.073223305*side)
+        },
+        _ => (std.num.min(w, h), 0.0f32, 0.0f32),
+    }
+    let (s, c) = mask.rotation_rad.to_f64().sin_cos()
+    let radii = mask.radius
+    for i in 0..4 { radii[i] = std.num.max(0.0f32, radii[i]) }
+    FilterPass { head: pass_head(5.0, size, combine),
+        a: [mask.x*size[0].to_f32(), mask.y*size[1].to_f32(), w, h],
+        b: [c.to_f32(), s.to_f32(), kind, if mask.invert { 1.0 } else { 0.0 }],
+        c: radii, d: [count.to_f32(), inner, std.num.max(1.0f32, mask.feather), r],
+        e: [dx, dy, 0.0, 0.0] }
+}
+
+priv fn valid_pass(p: FilterPass) -> bool {
+    for row in [p.head, p.a, p.b, p.c, p.d, p.e] {
+        for v in row { if !v.is_finite() { return false } }
+    }
+    let op = p.head[0]
+    if op < 1.0 || op > 8.0 || op != op.floor() { return false }
+    for n in [p.head[1], p.head[2]] {
+        if n < 1.0 || n > MAX_FILTER_SIDE.to_f32() || n != n.floor() { return false }
+    }
+    let mode = p.head[3]
+    if mode != mode.floor() || mode < 0.0 { return false }
+    if op == 5.0 {
+        return mode <= 2.0 && p.d[0] >= 3.0 && p.d[0] <= 64.0 && p.d[2] >= 1.0 &&
+            p.b[2] >= 0.0 && p.b[2] <= 5.0 && p.b[2] == p.b[2].floor()
+    }
+    if op == 7.0 && mode > 4.0 { return false }
+    if op == 8.0 && mode > 1.0 { return false }
+    op < 6.0 || (p.a[0] >= 1.0 && p.a[1] >= 1.0 && p.a[0] <= MAX_FILTER_SIDE.to_f32() && p.a[1] <= MAX_FILTER_SIDE.to_f32() &&
+        p.a[0] == p.a[0].floor() && p.a[1] == p.a[1].floor())
+}
+
+priv fn valid_chain(passes: Vec<FilterPass>) -> bool {
+    for i in 0..passes.len() {
+        let pass = passes[i]
+        if !valid_pass(pass) { return false }
+        if i > 0 {
+            let size = passes[i-1].size()
+            if size[0].to_f32() != pass.head[1] || size[1].to_f32() != pass.head[2] { return false }
+        }
+    }
+    true
+}
+
+// Each layer's first stage decodes the source into a premultiplied canvas.
+// Subsequent stages sample only the preceding result and, for a mask run,
+// its preserved base. A slot may back a larger allocation: width and height
+// always describe the current draw's viewport and valid sampling region.
+@repr(C)
+pub struct CanvasPass {
+    pub layer: u32, pub width: u32, pub height: u32,
+    pub target: u32, pub base: u32, pub op: FilterPass,
+}
+
+// Keep a source, the start of a mask run, and a destination alive at most.
+// Composite the last result before the next layer reuses any of the slots.
+priv fn schedule_filters(layers: Vec<PlannedLayer>) -> Vec<CanvasPass> {
+    let stages: Vec<CanvasPass> = []
+    for i in 0..layers.len() {
+        let ops = layers[i].passes
+        if ops.is_empty() { continue }
+        let layer = i.to_u32()
+        let first = ops[0].head
+        stages.push(CanvasPass { layer, width: first[1].to_u32(), height: first[2].to_u32(),
+            target: 0, base: 0, op: FilterPass {} })
+        let previous = 0u32
+        let base = 0u32
+        let in_run = false
+        for op in ops {
+            let mask = op.head[0] == 5.0
+            if !mask || !in_run { base = previous }
+            in_run = mask
+            let target = if previous != 0 && base != 0 { 0u32 }
+                else if previous != 1 && base != 1 { 1u32 } else { 2u32 }
+            let size = op.size()
+            stages.push(CanvasPass { layer, width: size[0], height: size[1], target, base, op: op.clone() })
+            previous = target
+        }
+    }
+    stages
+}
+
+// Pool allocations across sources, views and in-flight frames on one
+// serial GPU queue. Never pool the *contents*. Retain the high-water mark
+// of one short window to avoid thrashing between program and ISO sizes.
+// At an epoch change discard the old sizes immediately.
+@repr(C)
+@derive(Copy)
+pub struct CanvasPool {
+    pub width: [u32; 3] = [0; 3], pub height: [u32; 3] = [0; 3],
+}
+
+@derive(Copy)
+priv struct CanvasCache {
+    allocated: CanvasPool = CanvasPool {}, recent: CanvasPool = CanvasPool {},
+    epoch: u64 = 0, draws: u32 = 0,
+}
+
+pub fn Engine.has_filter_pool(e: Engine) -> bool {
+    // Stage zero always writes the first slot.
+    e.pool.allocated.width[0] != 0
+}
+
+pub fn Engine.filter_pool(mut e: Engine, plan: FramePlan) -> CanvasPool {
+    if plan.stages.is_empty() && !e.has_filter_pool() { return CanvasPool {} }
+    if e.pool.epoch != plan.epoch { e.pool = CanvasCache { epoch: plan.epoch } }
+    for s in plan.stages {
+        let i = s.target.to_u64()
+        e.pool.recent.width[i] = std.num.max(e.pool.recent.width[i], s.width)
+        e.pool.recent.height[i] = std.num.max(e.pool.recent.height[i], s.height)
+    }
+    e.pool.draws += 1
+    if e.pool.draws == 16 {
+        e.pool.allocated = e.pool.recent
+        e.pool.recent = CanvasPool {}
+        e.pool.draws = 0
+    } else {
+        for i in 0..3 {
+            e.pool.allocated.width[i] = std.num.max(e.pool.allocated.width[i], e.pool.recent.width[i])
+            e.pool.allocated.height[i] = std.num.max(e.pool.allocated.height[i], e.pool.recent.height[i])
+        }
+    }
+    e.pool.allocated
+}
+
+test "filter cache reuses sizes across views, retires idle slots and cuts its high water mark at Cover" {
+    let issuer = Engine.Issuer.next()
+    let e = Engine.mint(issuer, 1, 1)
+    defer e.abandon()
+    let scene = Scene.new(128, 96, 1)
+    let l = Layer.solid(1, Rgba.black(), Rect.full(128, 96), 0)
+    l.passes.push(FilterPass.shape([128, 96], ShapeMask {}))
+    l.passes.push(FilterPass.shape([128, 96], ShapeMask { combine: .Add }))
+    scene.layers.push(l)
+    let out = OutputSpec.new(1, 128, 96, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let caps = BackendCaps.apple_metal()
+    let used = plan(scene, [out.clone()], 1, .None, caps)?
+    let sizes = e.filter_pool(used)
+    assert sizes.width[0] == 128 && sizes.width[1] == 128 && sizes.width[2] == 128
+    let empty = plan(Scene.new(128, 96, 1), [out.clone()], 1, .None, caps)?
+    assert e.filter_pool(empty).height[1] == 96
+    for _ in 0..30 { let _ = e.filter_pool(empty) }
+    assert !e.has_filter_pool()
+    let _ = e.filter_pool(used)
+    let cover = plan(Scene.new(128, 96, 2), [out], 2, .None, caps)?
+    assert e.filter_pool(cover).height[2] == 0 && !e.has_filter_pool()
+}

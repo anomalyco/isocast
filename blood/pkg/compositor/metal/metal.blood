@@ -118,6 +118,7 @@ pub shareable extern service Sys {
         gen: u32,
         hdr: RawPlanHeader,
         layers: [RawLayer],
+        pool: compositor.CanvasPool, stages: [compositor.CanvasPass],
         outputs: [RawOutput],
         mut out_fence: u64,
         mut out_gpu_ns: u64,
@@ -306,7 +307,8 @@ priv fn do_execute(mut e: compositor.Engine, plan: compositor.FramePlan, issuer:
 
     let fence = 0u64
     let gpu_ns = 0u64
-    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
+    let pool = e.filter_pool(plan)
+    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), pool, plan.stages.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
     compositor.FrameResult {
         gpu_ns,
         path_used: plan.path,
@@ -1088,6 +1090,310 @@ test "sampled correction, chroma spill, RGB and luma keys, source order and inva
         for i in 0..expected.len() {
             let at = 8*stride+(16*i+8)*4
             for c in 0..4 { assert (bytes[at+c].to_i32()-expected[i][c].to_i32()).abs() <= 1 }
+        }
+    }
+}
+
+test "source-space shape coverage, mask combine, crop/pad, scroll, resampling, corners and ordered colour" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys, Live } {
+        if !test_device()? { return }
+        let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+        let eng = compositor.Compositor.open(cfg)?
+        defer compositor.Compositor.close(move eng)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(59, 1, 64, 32, .Bgra8, rgb))?
+        defer { frame.iosurface.Registry.free_bank(59) ?? () }
+        frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(60, 1, 512, 128, .Bgra8, rgb))?
+        defer { frame.iosurface.Registry.free_bank(60) ?? () }
+        let src = frame.Token.new(59, 0, 1)
+        let dst = frame.Token.new(60, 0, 1)
+        for t in [src, dst] { frame.iosurface.Registry.activate(t)? }
+        let pixels = Vec.filled<u8>(64*32*4, 255u8)
+        for y in 0..32 {
+            for x in 0..64 {
+                let at = (y*64+x)*4
+                pixels[at] = (x*4).to_u8()
+                pixels[at+1] = (y*8).to_u8()
+            }
+        }
+        frame.iosurface.Registry.write_plane(src, 0, pixels.view_of(), 256)?
+        let desc = frame.SurfaceDesc { width: 64, height: 32, format: .Bgra8, color: rgb,
+            token: src, pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let scene = compositor.Scene.new(512, 128, 1)
+        scene.background = compositor.Rgba.transparent()
+        let size = [64u32, 32]
+        let shapes = [compositor.Shape.Rectangle, compositor.Shape.Ellipse, compositor.Shape.Circle,
+            compositor.Shape.Polygon, compositor.Shape.Star, compositor.Shape.Heart]
+        let methods = [compositor.Resample.Point, compositor.Resample.Bilinear, compositor.Resample.Bicubic,
+            compositor.Resample.Lanczos, compositor.Resample.Area]
+        for i in 0..32 {
+            let box = compositor.Rect.new((i%8).to_f32()*64.0, (i/8).to_f32()*32.0, 64.0, 32.0)
+            let l = compositor.Layer.surface(i+1, desc, box, 0)
+            if i < 6 {
+                let shape = compositor.ShapeMask { shape: shapes[i], width: 0.75, height: 0.75, sides: 3 }
+                if i == 0 { shape.radius = [8.0, 0.0, 0.0, 0.0] }
+                l.passes.push(compositor.FilterPass.shape(size, shape))
+            } else if i == 6 {
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask {
+                    x: 0.25, width: 0.25, height: 1.0, rotation_rad: 1.57079632679 }))
+            } else if i == 7 {
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { width: 0.5, feather: 8.0, invert: true }))
+            } else if i == 8 {
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { width: 0.5 }))
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { shape: .Circle, combine: .Subtract }))
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { width: 0.125, combine: .Add }))
+            } else if i == 9 {
+                l.passes.push(compositor.FilterPass.crop_pad(size, 16, 0, 32, 32))
+            } else if i == 10 {
+                l.passes.push(compositor.FilterPass.crop_pad(size, -16, 0, 64, 32))
+            } else if i == 11 || i == 12 {
+                l.passes.push(compositor.FilterPass.scroll(size, 64, 32, 16.0, 8.0, i == 11))
+            } else if i == 13 {
+                l.passes.push(compositor.FilterPass.scroll(size, 64, 32, 0.5, 0.0, true))
+            } else if i == 14 {
+                l.passes.push(compositor.FilterPass.crop_pad(size, 16, 0, 32, 32))
+                l.passes.push(compositor.FilterPass.shape([32, 32], compositor.ShapeMask { shape: .Ellipse, width: 0.5 }))
+            } else if i == 15 {
+                l.corners = .Some([16.0, 0.0, 16.0, 0.0])
+            } else if i < 22 {
+                l.dst_rect.width = 32.0
+                l.dst_rect.height = 16.0
+                l.passes.push(compositor.FilterPass.scaling(size, 32, if i == 21 { 32 } else { 16 },
+                    if i == 21 { compositor.Resample.Bilinear } else { methods[i-16] }, i == 21))
+            } else if i < 24 {
+                l.content = .Solid(compositor.Rgba.new(0.25, 0.25, 0.25, 1.0))
+                let key = compositor.VideoKey { kind: .Luma, luma_min: 0.4 }
+                if i == 22 { l.passes.push(compositor.FilterPass.key(size, key)) }
+                l.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection { brightness: 0.25 }))
+                if i == 23 { l.passes.push(compositor.FilterPass.key(size, key)) }
+                l.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection { brightness: 0.125 }))
+                l.passes.push(compositor.FilterPass.key(size, compositor.VideoKey { kind: .Color }))
+            } else if i < 28 {
+                l.dst_rect.width = 48.0
+                l.dst_rect.height = 32.0
+                l.fit = match i { 24 => compositor.Fit.Width, 25 => compositor.Fit.Height,
+                    26 => compositor.Fit.ScaleDown, _ => compositor.Fit.None }
+            } else if i == 28 {
+                let r = compositor.place(.None, [1.0, 1.0], 64.0, 32.0, 32.0, 16.0)
+                l.dst_rect = compositor.Rect.new(box.x+r.x, box.y+r.y, r.width, r.height)
+            } else if i == 29 {
+                l.src_crop = compositor.Rect.unit().flip_x()
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { x: 0.25, width: 0.5 }))
+            } else {
+                l.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask {
+                    x: if i == 30 { 0.25 } else { 0.75 }, width: 0.25 }))
+                if i == 31 {
+                    let parent = compositor.Rect.new(box.x+36.0, box.y+2.0, 20.0, 28.0)
+                    let window = compositor.Rect.new(box.x+36.0, box.y+4.0, 14.0, 24.0)
+                    l.clip = .Some(compositor.ParentClip.new(box, 0.0, parent, window, [0.0; 4], [false, false]))
+                }
+            }
+            scene.layers.push(l)
+        }
+        let out = compositor.OutputSpec.new(1, 512, 128, .Bgra8, rgb, dst)
+        let p = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+        assert p.layers.len() == 32
+        let result = compositor.Compositor.execute(mut eng, p)?
+        compositor.Compositor.wait_fence(mut eng, result.fence)?
+        let stride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+        let bytes = Vec.filled<u8>(stride*128, 0u8)
+        let _ = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+        for i in 0..6 {
+            assert bytes[16*stride+(64*i+32)*4+3] == 255 && bytes[stride+(64*i+1)*4+3] == 0
+        }
+        let probes: Vec<(u64, u64, u64, u64, i32)> = [
+            // Cell, x, y, BGRA channel, expected value.
+            (0,8,4,3,0), (0,55,4,3,255), (1,13,16,3,255), (2,13,16,3,0),
+            (3,23,8,3,0), (3,23,26,3,255), (4,32,5,3,182), (4,38,6,3,0), (5,32,26,3,255),
+            (6,25,16,3,255), (6,16,3,3,0), (7,16,16,3,112), (7,32,16,3,0),
+            (8,32,16,3,255), (8,40,16,3,0), (8,46,16,3,255), (9,0,16,0,64), (9,63,16,0,188),
+            (10,8,16,3,0), (10,20,16,0,16), (11,4,26,0,208), (11,4,26,1,16), (12,4,26,3,0),
+            (12,20,4,0,16), (13,0,16,0,126), (14,10,16,3,0), (14,32,16,3,255),
+            (15,1,1,3,0), (15,62,1,3,255), (15,1,30,3,255), (15,62,30,3,0),
+            (16,8,8,0,68), (17,8,8,0,66), (18,8,8,0,66), (19,8,8,0,66), (20,8,8,0,66),
+            (21,8,8,0,89), (22,20,16,3,0), (23,20,16,0,159), (23,20,16,3,255),
+            (24,5,1,3,0), (25,5,1,0,52), (26,5,1,3,0), (27,5,1,0,52),
+            (28,20,20,3,0), (28,50,20,3,255), (29,8,16,3,0), (29,48,16,3,255),
+            (30,16,16,3,255), (31,16,16,3,0), (31,46,16,3,255), (31,52,16,3,0),
+        ]
+        for (i, x, y, channel, expected) in probes {
+            let at = (i/8*32+y)*stride+(i%8*64+x)*4+channel
+            let actual = bytes[at].to_i32()
+            assert (actual-expected).abs() <= 1
+        }
+    }
+}
+
+test "area blur survives later resampling; masks beyond eight, pool reuse and epoch cuts keep hidden pixels out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            let caps = compositor.Compositor.capabilities()?
+            let timings = std.sys.Env.var_non_empty("BLOOD_FILTER_TIMINGS")
+            let report = ""
+            for mult in [1u32, 2u32] {
+                if mult == 2 && timings.is_none() { break }
+                let w = 1920*mult
+                let h = 1080*mult
+                let size = [w, h]
+                frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(61, 2, w, h, .Bgra8, rgb))?
+                defer { frame.iosurface.Registry.free_bank(61) ?? () }
+                let src = frame.Token.new(61, 0, 1)
+                let dst = frame.Token.new(61, 1, 1)
+                for t in [src, dst] { frame.iosurface.Registry.activate(t)? }
+                let pixels = Vec.filled<u8>((w*h*4).to_u64(), 255u8)
+                for y in 0..h.to_u64() {
+                    for x in 0..w.to_u64() {
+                        if x/(12*mult.to_u64())%2 == 0 {
+                            let at = (y*w.to_u64()+x)*4
+                            pixels[at] = 0
+                            pixels[at+1] = 0
+                            pixels[at+2] = 0
+                        }
+                    }
+                }
+                frame.iosurface.Registry.write_plane(src, 0, pixels.view_of(), w*4)?
+                let desc = frame.SurfaceDesc { width: w, height: h, format: .Bgra8, color: rgb,
+                    token: src, pts: 0, duration: 1, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+                let rect = compositor.Rect.full(w, h)
+                let out = compositor.OutputSpec.new(1, w, h, .Bgra8, rgb, dst)
+                for row in 0..8 {
+                    if timings.is_none() && row < 5 { continue }
+                    let layer = compositor.Layer.surface(1, desc, rect, 0)
+                    if row <= 1 {
+                        let method = if row == 0 { compositor.Resample.Bicubic } else { compositor.Resample.Lanczos }
+                        layer.passes.push(compositor.FilterPass.scaling(size, 1600*mult, 900*mult, method, false))
+                        layer.passes.push(compositor.FilterPass.scaling([1600*mult, 900*mult], 1280*mult, 720*mult, method, false))
+                    } else if row == 3 || row == 4 {
+                        let small = if row == 3 { [64u32, 36] } else { [30u32, 17] }
+                        layer.passes.push(compositor.FilterPass.scaling(size, small[0]*mult, small[1]*mult, .Area, false))
+                    } else if row == 7 {
+                        for _ in 0..8 { layer.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection {})) }
+                        layer.passes.push(compositor.FilterPass.shape(size, compositor.ShapeMask { width: 0.5 }))
+                    } else {
+                        let tiny = [48*mult, 27*mult]
+                        layer.passes.push(compositor.FilterPass.scaling(size, tiny[0], tiny[1], .Area, false))
+                        let method = if row == 5 { compositor.Resample.Bilinear }
+                            else if row == 6 { compositor.Resample.Bicubic } else { compositor.Resample.Point }
+                        layer.passes.push(compositor.FilterPass.scaling(tiny, w, h, method, false))
+                        if row == 5 {
+                            layer.passes.push(compositor.FilterPass.scroll(size, 1280*mult, 720*mult, 0.0, 0.0, true))
+                            layer.passes.push(compositor.FilterPass.scaling([1280*mult, 720*mult], 640*mult, 360*mult, .Bicubic, false))
+                        } else if row == 6 {
+                            layer.passes.push(compositor.FilterPass.scaling(size, 96*mult, 54*mult, .Area, false))
+                        }
+                    }
+                    let scene = compositor.Scene.new(w, h, 1)
+                    scene.background = compositor.Rgba.transparent()
+                    scene.layers.push(layer)
+                    let p = compositor.plan(scene, [out.clone()], 1, .None, caps)?
+                    let n = if timings.is_some() && row < 7 { 35u64 } else { 1u64 }
+                    for i in 0..n {
+                        let result = compositor.Compositor.execute(mut eng, p)?
+                        compositor.Compositor.wait_fence(mut eng, result.fence)?
+                        if i >= 5 {
+                            let s = stats(eng, issuer)?
+                            report.push("$w $row ${s.last_gpu_ns} ${s.phys_footprint_bytes}\n")
+                        }
+                    }
+                    if row < 5 { continue }
+                    let stride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+                    let bytes = Vec.filled<u8>(stride*h.to_u64(), 0u8)
+                    let _ = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+                    let mid = h.to_u64()/2*stride
+                    if row == 7 {
+                        assert bytes[mid+3] == 0 && bytes[mid+w.to_u64()*2+3] == 255
+                    } else {
+                        let lo = 255u8
+                        let hi = 0u8
+                        for x in 0..w.to_u64() {
+                            let b = bytes[mid+4*x]
+                            lo = std.num.min(lo, b)
+                            hi = std.num.max(hi, b)
+                            assert bytes[mid+4*x+3] == 255
+                        }
+                        assert lo >= 90 && hi <= 165 && hi > lo+10
+                        report.push("stripe $w $row $lo $hi\n")
+                    }
+                }
+                // Reuse a formerly striped backing for a tiny transparent pad,
+                // then change privacy generation with the stale source attached.
+                let old = compositor.Layer.surface(1, desc, rect, 0)
+                old.passes.push(compositor.FilterPass.crop_pad(size, 0, 0, 32, 16))
+                for epoch in [1u64, 2u64] {
+                    let scene = compositor.Scene.new(w, h, epoch)
+                    if epoch == 2 { scene.layers.push(old.clone()) }
+                    let tiny = compositor.Layer.solid(2, compositor.Rgba.black(), rect, 1)
+                    tiny.passes.push(compositor.FilterPass.crop_pad([8, 4], -8, -4, 24, 12))
+                    tiny.passes.push(compositor.FilterPass.scaling([24, 12], 80, 40, .Lanczos, false))
+                    scene.layers.push(tiny)
+                    let p = compositor.plan(scene, [out.clone()], epoch, .None, caps)?
+                    assert p.layers.len() == 1 && p.stages.len() == 3
+                    let result = compositor.Compositor.execute(mut eng, p)?
+                    compositor.Compositor.wait_fence(mut eng, result.fence)?
+                    let stride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+                    let bytes = Vec.filled<u8>(stride*h.to_u64(), 0u8)
+                    let _ = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+                    for y in [0u64, h.to_u64()/2, h.to_u64()-1] {
+                        for x in 0..w.to_u64() { assert bytes[y*stride+4*x] == 0 }
+                    }
+                }
+            }
+            if timings is .Some(path) { std.sys.write_text(path, report)? }
+        }
+    }
+}
+
+test "long chain preserves a blurred mask over an earlier layer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(62, 1, 64, 32, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(62) ?? () }
+            let dst = frame.Token.new(62, 0, 1)
+            frame.iosurface.Registry.activate(dst)?
+            let rect = compositor.Rect.full(64, 32)
+            let scene = compositor.Scene.new(64, 32, 1)
+            scene.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+            let l = compositor.Layer.solid(2, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 1)
+            // Half a white tile repeated four times, averaged to half-alpha.
+            // Cross a descriptor page, then apply two masks sharing a base.
+            l.passes.push(compositor.FilterPass.shape([24, 32], compositor.ShapeMask { x: 0.25, width: 0.5, height: 1.0 }))
+            l.passes.push(compositor.FilterPass.scroll([24, 32], 96, 32, 0.0, 0.0, true))
+            l.passes.push(compositor.FilterPass.scaling([96, 32], 2, 1, .Area, false))
+            for _ in 0..250 { l.passes.push(compositor.FilterPass.correction([2, 1], compositor.ColorCorrection {})) }
+            l.passes.push(compositor.FilterPass.scaling([2, 1], 64, 32, .Bilinear, false))
+            l.passes.push(compositor.FilterPass.scroll([64, 32], 64, 32, 0.0, 0.0, true))
+            l.passes.push(compositor.FilterPass.scaling([64, 32], 32, 16, .Bicubic, false))
+            l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.375, width: 0.25 }))
+            l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.625, width: 0.25, combine: .Add }))
+            scene.layers.push(l)
+            let out = compositor.OutputSpec.new(1, 64, 32, .Bgra8, rgb, dst)
+            let p = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+            assert p.stages.len() == 259
+            let r = compositor.Compositor.execute(mut eng, p)?
+            compositor.Compositor.wait_fence(mut eng, r.fence)?
+            let stride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+            let bytes = Vec.filled<u8>(stride*32, 0u8)
+            let info = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+            for x in [0u64, 20u64, 44u64, 63u64] {
+                let off = 16*info.bytes_per_row.to_u64()+4*x
+                let expected = if x == 20 || x == 44 { 128i32 } else { 0i32 }
+                assert (bytes[off].to_i32()-expected).abs() <= 2 && (bytes[off+1].to_i32()-expected).abs() <= 2
+                assert bytes[off+2] == 255 && bytes[off+3] == 255
+            }
         }
     }
 }

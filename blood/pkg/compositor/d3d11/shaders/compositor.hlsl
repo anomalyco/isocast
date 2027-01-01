@@ -1,4 +1,7 @@
-// One register for flags and geometry, then ten colour / filter registers.
+struct FilterPass {
+    float4 head, a, b, c, d, e;
+};
+
 // See compositor.ShaderParams for the shared bit assignments and units.
 struct LayerEffects {
     uint flags;
@@ -15,9 +18,12 @@ struct LayerEffects {
     float4 key_color;
     float4 key_range;
     float4 key_adjust;
+    float4 corners;
+    FilterPass stage;
+    float4 clip_x, clip_y, clip_radius, clip_window;
 };
 
-// Shader Model 5. The 19 registers match Constants in d3d11.c.
+// Shader Model 5. The 30 registers match Constants in d3d11.c.
 cbuffer Params : register(b0) {
     float4 dst;
     float4 crop;
@@ -34,6 +40,7 @@ cbuffer Params : register(b0) {
 
 Texture2D<float4> source : register(t0);
 Texture2D<float2> chroma : register(t1);
+Texture2D<float4> mask_base : register(t2);
 SamplerState linear_clamp : register(s0);
 
 struct Vertex {
@@ -46,7 +53,7 @@ Vertex vs_layer(uint id : SV_VertexID) {
     v.uv = float2(id & 1, id >> 1);
     // Grow geometry without stretching the local mask or source UVs.
     uint flags = layer_fx.flags;
-    float margin = radius > 0.0 || (flags & 16u) != 0u ? 2.0 : 0.0;
+    float margin = radius > 0.0 || (flags & 528u) != 0u ? 2.0 : 0.0;
     if ((flags & 32u) != 0u) {
         margin = 2.0 + 1.5 * layer_fx.width + max(abs(layer_fx.offset_x), abs(layer_fx.offset_y));
     }
@@ -231,25 +238,25 @@ float3 adjust_color(float3 rgb, float4 p) {
     return (lifted - 0.5) * p.y + 0.5 + p.z;
 }
 
-float4 correct_color(float4 c, LayerEffects fx) {
-    float3 rgb = adjust_color(c.rgb, fx.correction);
+float4 correct_color(float4 c, float4 correction, float4 hue, float4 multiply, float4 add_rgb) {
+    float3 rgb = adjust_color(c.rgb, correction);
     float y = luma709(rgb);
-    rgb = lerp(float3(y, y, y), rgb, fx.correction.w);
-    float3 h = fx.hue.xyz;
+    rgb = lerp(float3(y, y, y), rgb, correction.w);
+    float3 h = hue.xyz;
     rgb = float3(dot(h, rgb), dot(h.zxy, rgb), dot(h.yzx, rgb));
-    rgb = rgb * fx.multiply.rgb + fx.add.rgb;
-    return clamp(float4(rgb, c.a * fx.multiply.a * fx.hue.w), 0.0, 1.0);
+    rgb = rgb * multiply.rgb + add_rgb.rgb;
+    return clamp(float4(rgb, c.a * multiply.a * hue.w), 0.0, 1.0);
 }
 
-float4 key_pixel(float4 c, uint mode, LayerEffects fx) {
-    float4 k = fx.key_color;
+float4 key_pixel(float4 c, uint mode, float4 key_color, float4 key_range, float4 key_adjust) {
+    float4 k = key_color;
     float y = luma709(c.rgb);
     if (mode == 3u) {
         float below = k.y > 0.0 ? smoothstep(0.0, max(k.y, 1e-8), k.x - y) : step(y, k.x);
         float above = k.w > 0.0 ? smoothstep(0.0, max(k.w, 1e-8), y - k.z) : step(k.z, y);
         return float4(c.rgb, c.a * below * above);
     }
-    float4 limits = fx.key_range;
+    float4 limits = key_range;
     float3 rgb = c.rgb;
     float d;
     if (mode == 1u) {
@@ -268,23 +275,10 @@ float4 key_pixel(float4 c, uint mode, LayerEffects fx) {
         d = distance(rgb, k.rgb);
     }
     float keep = smoothstep(limits.x, limits.x + limits.y, d);
-    return clamp(float4(adjust_color(rgb, fx.key_adjust), c.a * keep * limits.w), 0.0, 1.0);
+    return clamp(float4(adjust_color(rgb, key_adjust), c.a * keep * limits.w), 0.0, 1.0);
 }
 
-float4 ps_layer(Vertex v) : SV_Target {
-    uint flags = layer_fx.flags;
-    float2 local_uv = v.uv;
-    float2 dims = dst.zw;
-    float2 picture_uv = local_uv;
-    float inset = 1.0;
-    if ((flags & 128u) != 0u) {
-        float4 rect = layer_fx.picture;
-        float2 outside = max(rect.xy - local_uv, local_uv - rect.xy - rect.zw);
-        float2 across = clamp(0.5 - outside / max(fwidth(local_uv), 1e-8), 0.0, 1.0);
-        inset = across.x * across.y;
-        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
-    }
-    float2 st = crop.xy + picture_uv * crop.zw;
+float4 read_picture(float2 st, float screen_x) {
     float4 col = solid;
     if (kind == 1) {
         col = source.SampleLevel(linear_clamp, st, 0);
@@ -298,15 +292,246 @@ float4 ps_layer(Vertex v) : SV_Target {
         cc /= full_range ? full : 224.0 * scale;
         col = float4(ycbcr_to_rgb(y, cc.x, cc.y, matrix_id), 1);
     } else if (kind == 4) {
-        float grey = saturate((v.pos.x - 0.5) / max(canvas.x - 1.0, 1.0));
+        float grey = saturate((screen_x - 0.5) / max(canvas.x - 1.0, 1.0));
         col = float4(grey.xxx, 1);
     } else if (kind == 5) {
         col = float4(eval_test_pattern(st, frame_low, frame_high, pattern_seed), 1);
     }
+    return col;
+}
+
+float corner_at(float2 q, float4 corners) {
+    if (q.y < 0.0) return q.x < 0.0 ? corners.x : corners.y;
+    return q.x < 0.0 ? corners.w : corners.z;
+}
+
+// A fitted picture and a flattened child each have a window within the
+// enclosing item. The item's own rounded edges are smoothed separately.
+float window_coverage(float2 p, float4 edges) {
+    float2 outside = max(edges.xy - p, p - edges.zw);
+    float2 across = clamp(0.5 - outside / max(fwidth(p), 1e-8), 0.0, 1.0);
+    return across.x * across.y;
+}
+
+float parent_coverage(float2 uv0, float4 x, float4 y, float4 radii, float4 edges) {
+    float3 v = float3(uv0 - 0.5, 1.0);
+    float2 p = float2(dot(x.xyz, v), dot(y.xyz, v));
+    float d = box_distance(p, float2(x.w, y.w), corner_at(p, radii));
+    return coverage(d) * window_coverage(p, edges);
+}
+
+// Evaluate in the input picture's pixels, before the item's own crop,
+// mirror, fit or rotation. Polygon and star sectors use upward-positive Y.
+float shape_coverage(FilterPass op, float2 st) {
+    float2 px = st * op.head.yz - op.a.xy;
+    float2 q = float2(dot(px, op.b.xy), px.y * op.b.x - px.x * op.b.y);
+    float2 ab = op.a.zw;
+    float shape = op.b.z;
+    float big = op.d.w;
+    float d;
+    if (shape == 0.0) {
+        d = box_distance(q, ab, corner_at(q, op.c));
+    } else if (shape == 1.0) {
+        float2 r = max(ab, float2(0.001, 0.001));
+        float k0 = length(q / r);
+        float k1 = length(q / (r * r));
+        d = k1 < 1e-6 ? -min(r.x, r.y) : k0 * (k0 - 1.0) / max(k1, 1e-6);
+    } else if (shape == 2.0) {
+        d = length(q) - big;
+    } else {
+        q = (q - op.e.xy) * float2(1.0, -1.0);
+        if (shape == 5.0) {
+            float2 u = float2(q.x + q.y, q.y - q.x) * 0.70710678;
+            float h = 0.5 * big;
+            float square_d = box_distance(u, float2(h, h), 0.0);
+            float lobe = length(float2(abs(q.x), q.y) - h * 0.70710678) - h;
+            d = min(square_d, lobe);
+        } else {
+            float sector = 6.2831853 / op.d.x;
+            float mid = sector * 0.5;
+            float angle = dot(q, q) == 0.0 ? 0.0 : atan2(q.x, q.y);
+            if (shape == 3.0) angle -= mid;
+            angle -= sector * round(angle / sector);
+            float2 f = length(q) * float2(abs(sin(angle)), cos(angle));
+            float r = min(op.c.x, big * 0.9);
+            if (shape == 3.0) {
+                float reach = max(big - r / cos(mid), 0.0);
+                float2 diff = f - reach * float2(sin(mid), cos(mid));
+                d = (diff.y < 0.0 ? diff.y : length(float2(max(diff.x, 0.0), diff.y))) - r;
+            } else {
+                float2 tip = float2(0.0, max(big - r, 0.0));
+                float2 edge = max(op.d.y * big - r, 0.0) * float2(sin(mid), cos(mid)) - tip;
+                float2 v = f - tip;
+                float t = clamp(dot(v, edge) / max(dot(edge, edge), 1e-6), 0.0, 1.0);
+                float dist = length(v - edge * t);
+                d = (edge.x * v.y < edge.y * v.x ? -dist : dist) - r;
+            }
+        }
+    }
+    float m = clamp(0.5 - d / op.d.z, 0.0, 1.0);
+    return op.b.w > 0.5 ? 1.0 - m : m;
+}
+
+float kernel_weight(float x, float method) {
+    float a = abs(x);
+    if (method == 1.0) return max(1.0 - a, 0.0);
+    if (method == 3.0) {
+        if (a < 1e-5) return 1.0;
+        float t = 3.14159265 * a;
+        return a >= 3.0 ? 0.0 : 3.0 * sin(t) * sin(t / 3.0) / (t * t);
+    }
+    if (a < 1.0) return (1.5 * a - 2.5) * a * a + 1.0;
+    return a < 2.0 ? ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0 : 0.0;
+}
+
+// Only the top-left logical extent of a pooled texture belongs to this
+// stage. Clamp every load to it, including the outer taps and wrap seam.
+float4 canvas_load(float2 at, float2 dims) {
+    int2 p = int2(clamp(at, float2(0.0, 0.0), dims - 1.0));
+    return source.Load(int3(p, 0));
+}
+
+float4 canvas_linear(float2 at, float2 dims, bool repeat_uv) {
+    float2 low = floor(at - 0.5);
+    float2 high = low + 1.0;
+    float2 f = at - 0.5 - low;
+    if (repeat_uv) {
+        low = low - floor(low / dims) * dims;
+        high = high - floor(high / dims) * dims;
+    }
+    float4 a = lerp(canvas_load(low, dims), canvas_load(float2(high.x, low.y), dims), f.x);
+    float4 b = lerp(canvas_load(float2(low.x, high.y), dims), canvas_load(high, dims), f.x);
+    return lerp(a, b, f.y);
+}
+
+float4 scale_canvas(FilterPass op, float2 st) {
+    float2 dims = op.head.yz;
+    if (op.a.z < 1.0) {
+        float x = st.x * 2.0 - 1.0;
+        st.x = (op.a.z * x + (1.0 - op.a.z) * x * x * x + 1.0) * 0.5;
+    }
+    float2 at = st * dims;
+    float method = op.head.w;
+    float2 reach = dims / op.a.xy * 0.5;
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
+    if (method == 0.0) {
+        result = canvas_load(floor(at), dims);
+    } else if (method == 1.0 || (method == 4.0 && max(reach.x, reach.y) <= 0.5)) {
+        result = canvas_linear(at, dims, false);
+    } else if (method == 4.0) {
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        float weight = 0.0;
+        float2 lo = at - reach, hi = at + reach;
+        float2 first = floor(lo);
+        int2 count = int2(clamp(ceil(hi) - first, 1.0, 64.0));
+        [loop] for (int j = 0; j < count.y; ++j) {
+            float y = first.y + float(j);
+            float wy = min(y + 1.0, hi.y) - max(y, lo.y);
+            [loop] for (int i = 0; i < count.x; ++i) {
+                float x = first.x + float(i);
+                float w = wy * (min(x + 1.0, hi.x) - max(x, lo.x));
+                sum += canvas_load(float2(x, y), dims) * w;
+                weight += w;
+            }
+        }
+        result = sum / max(weight, 1e-6);
+    } else {
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        float weight = 0.0;
+        int taps = method == 3.0 ? 3 : 2;
+        float2 first = floor(at - 0.5);
+        float2 f = at - 0.5 - first;
+        [loop] for (int j = 1 - taps; j <= taps; ++j) {
+            float wy = kernel_weight(float(j) - f.y, method);
+            [loop] for (int i = 1 - taps; i <= taps; ++i) {
+                float w = kernel_weight(float(i) - f.x, method) * wy;
+                sum += canvas_load(first + float2(float(i), float(j)), dims) * w;
+                weight += w;
+            }
+        }
+        sum /= max(weight, 1e-6);
+        float alpha = clamp(sum.a, 0.0, 1.0);
+        result = float4(clamp(sum.rgb, 0.0, alpha), alpha);
+    }
+    return result;
+}
+
+// Each invocation reads only already materialized premultiplied pixels.
+// Colour operators alone need straight RGB.
+float4 filter_stage(FilterPass op, float2 pos) {
+    float2 dims = op.head.yz;
+    float code = op.head.x;
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
+    if (code == 7.0) {
+        result = scale_canvas(op, pos / op.a.xy);
+    } else if (code == 8.0) {
+        float2 uv0 = pos / dims + op.a.zw;
+        if (op.head.w > 0.5) {
+            result = canvas_linear(frac(uv0) * dims, dims, true);
+        } else if (!(uv0.x < 0.0 || uv0.y < 0.0 || uv0.x > 1.0 || uv0.y > 1.0)) {
+            result = canvas_linear(uv0 * dims, dims, false);
+        }
+    } else if (code == 6.0) {
+        float2 at = floor(pos) + op.a.zw;
+        if (!(at.x < 0.0 || at.y < 0.0 || at.x >= dims.x || at.y >= dims.y)) {
+            result = canvas_load(at, dims);
+        }
+    } else {
+        float4 c = canvas_load(floor(pos), dims);
+        if (code == 5.0) {
+            float m = shape_coverage(op, pos / dims);
+            if (op.head.w == 0.0) {
+                result = c * m;
+            } else {
+                int2 p = int2(clamp(floor(pos), float2(0.0, 0.0), dims - 1.0));
+                float4 b = mask_base.Load(int3(p, 0));
+                float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
+                result = b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
+            }
+        } else {
+            c.rgb /= max(c.a, 1e-6);
+            if (code == 4.0) c = correct_color(c, op.a, op.b, op.c, op.d);
+            else c = key_pixel(c, uint(code), op.a, op.b, op.c);
+            result = float4(c.rgb * c.a, c.a);
+        }
+    }
+    return result;
+}
+
+float4 sample_canvas(float2 st, float2 dims, float4 bounds) {
+    float2 a = bounds.xy * dims;
+    float2 b = (bounds.xy + bounds.zw) * dims;
+    float2 lo = floor(min(a, b) + 0.0001) + 0.5;
+    float2 hi = ceil(max(a, b) - 0.0001) - 0.5;
+    float4 c = canvas_linear(clamp(st * dims, lo, max(lo, hi)), dims, false);
+    return float4(c.rgb / max(c.a, 1e-6), c.a);
+}
+
+float4 ps_layer(Vertex v) : SV_Target {
+    uint flags = layer_fx.flags;
+    [branch] if ((flags & 4096u) != 0u) return filter_stage(layer_fx.stage, v.pos.xy);
+    float2 local_uv = v.uv;
+    float2 dims = dst.zw;
+    float2 picture_uv = local_uv;
+    float inset = 1.0;
+    if ((flags & 128u) != 0u) {
+        float4 rect = layer_fx.picture;
+        float4 edges = float4(rect.xy, rect.xy + rect.zw);
+        if (edges.x * dims.x <= 0.001) edges.x = -1e9;
+        if (edges.y * dims.y <= 0.001) edges.y = -1e9;
+        if ((1.0 - edges.z) * dims.x <= 0.001) edges.z = 1e9;
+        if ((1.0 - edges.w) * dims.y <= 0.001) edges.w = 1e9;
+        inset = window_coverage(local_uv, edges);
+        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
+    }
+    float2 st = crop.xy + picture_uv * crop.zw;
+    float4 col;
+    [branch] if ((flags & 1024u) != 0u) col = sample_canvas(st, layer_fx.stage.head.yz, crop);
+    else col = read_picture(st, v.pos.x);
 
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
-    [branch] if ((flags & 255u) == 0u && radius <= 0.0) {
+    [branch] if ((flags & 3839u) == 0u && radius <= 0.0) {
         float alpha = clamp(col.a, 0.0, 1.0) * opacity;
         col = float4(col.rgb * alpha, alpha);
         if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
@@ -314,12 +539,12 @@ float4 ps_layer(Vertex v) : SV_Target {
     }
 
     // Source filters operate on straight decoded colour, before item style.
-    if ((flags & 64u) != 0u && st.y >= 0.75) col = float4(1.0, 1.0, 1.0, 1.0);
+    if ((flags & 1088u) == 64u && st.y >= 0.75) col = float4(1.0, 1.0, 1.0, 1.0);
     if ((flags & 7u) != 0u) {
-        if ((flags & 8u) != 0u) col = correct_color(col, layer_fx);
+        if ((flags & 8u) != 0u) col = correct_color(col, layer_fx.correction, layer_fx.hue, layer_fx.multiply, layer_fx.add);
         uint mode = flags & 3u;
-        if (mode != 0u) col = key_pixel(col, mode, layer_fx);
-        if ((flags & 12u) == 4u) col = correct_color(col, layer_fx);
+        if (mode != 0u) col = key_pixel(col, mode, layer_fx.key_color, layer_fx.key_range, layer_fx.key_adjust);
+        if ((flags & 12u) == 4u) col = correct_color(col, layer_fx.correction, layer_fx.hue, layer_fx.multiply, layer_fx.add);
     }
     col.a = clamp(col.a, 0.0, 1.0);
     col.rgb *= col.a;
@@ -327,19 +552,26 @@ float4 ps_layer(Vertex v) : SV_Target {
         col *= inset;
         col += layer_fx.background * (1.0 - col.a);
     }
-    if (radius > 0.0 || (flags & 48u) != 0u) {
+    if (radius > 0.0 || (flags & 560u) != 0u) {
         float2 p = (local_uv - 0.5) * dims;
         float2 extent = 0.5 * dims;
-        float d = box_distance(p, extent, radius);
+        float r = radius;
+        if ((flags & 512u) != 0u) r = corner_at(p, layer_fx.corners);
+        float d = box_distance(p, extent, r);
         float inside = coverage(d);
         if ((flags & 32u) != 0u) {
             float2 offset_px = float2(layer_fx.offset_x, layer_fx.offset_y);
-            float shifted = box_distance(p - offset_px, extent, radius);
+            if ((flags & 512u) != 0u) r = corner_at(p - offset_px, layer_fx.corners);
+            float shifted = box_distance(p - offset_px, extent, r);
             col *= shadow_alpha(shifted, layer_fx.width) * (1.0 - inside);
         } else {
             if ((flags & 16u) != 0u) col = lerp(layer_fx.border, col, coverage(d + layer_fx.width));
             col *= inside;
         }
+    }
+    if ((flags & 2048u) != 0u) {
+        col *= parent_coverage(local_uv, layer_fx.clip_x, layer_fx.clip_y,
+            layer_fx.clip_radius, layer_fx.clip_window);
     }
     col *= opacity;
     if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;

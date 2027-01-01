@@ -7,7 +7,7 @@ void main() {
     uv = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
     // Grow geometry without stretching the local mask or source UVs.
     uint flags = l.flags;
-    float margin = l.radius > 0.0 || (flags & 16u) != 0u ? 2.0 : 0.0;
+    float margin = l.radius > 0.0 || (flags & 528u) != 0u ? 2.0 : 0.0;
     if ((flags & 32u) != 0u) {
         margin = 2.0 + 1.5 * effects[l.fxIndex].width + max(abs(effects[l.fxIndex].offset_x), abs(effects[l.fxIndex].offset_y));
     }

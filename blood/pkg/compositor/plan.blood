@@ -17,7 +17,7 @@ pub enum OutputRoute {
     Render,
 }
 
-/// Eleven 16-byte registers shared by the three native backends. Flags:
+/// Shader registers shared by the three native backends. Flags:
 /// low two bits select chroma (1), RGB (2) or luma (3); 4 corrects colour,
 /// 8 corrects before keying, 16 borders, 32 draws only a shadow, 64 flashes
 /// the pattern rail, 128 frames an inset, 256 completes Darken over white.
@@ -36,9 +36,15 @@ pub struct ShaderParams {
     pub key_color: [f32; 4] = [0.0; 4],
     pub key_range: [f32; 4] = [0.0; 4],
     pub key_adjust: [f32; 4] = [0.0; 4],
+    // 512: per-corner coverage. 2048: the enclosing scene item clip.
+    // 1024: sample the last canvas. 4096: render one offscreen operation.
+    pub corners: [f32; 4] = [0.0; 4],
+    pub stage: FilterPass = FilterPass {},
+    pub clip: ParentClip = ParentClip {},
 }
 
 pub struct PlannedLayer {
+    pub passes: Vec<FilterPass> = [],
     pub fx: ShaderParams = ShaderParams {},
     pub id: u64,
     pub content: LayerContent,
@@ -59,6 +65,7 @@ pub struct PlannedOutput {
 }
 
 pub struct FramePlan {
+    pub stages: Vec<CanvasPass> = [],
     pub path: ExecutionPath,
     pub logical_width: u32,
     pub logical_height: u32,
@@ -189,9 +196,43 @@ priv fn thousandths(v: f32, fallback: f32) -> f32 {
     if v == 0.0 { fallback/1000.0 } else { bounded(v, 1.0, 1000.0, fallback)/1000.0 }
 }
 
+priv fn pack_correction(mut p: ShaderParams, c: ColorCorrection) {
+    p.flags |= 4
+    p.correction = adjustments(c.gamma, c.contrast, c.brightness, 3.0, 1.0+bounded(c.saturation, -1.0, 5.0, 0.0))
+    // Circulant rotation about grey: the other rows are zxy and yzx.
+    let angle = bounded(c.hue_shift, -180.0, 180.0, 0.0)
+    let (sin, cos) = (angle.to_f64()*0.017453292519943295).sin_cos()
+    let base = (1.0-cos)/3.0
+    let delta = sin*0.5773502691896258
+    p.hue = [(cos+base).to_f32(), (base-delta).to_f32(), (base+delta).to_f32(), unit(c.opacity, 1.0)]
+    p.multiply = rgba(c.color_multiply, Rgba.new(1.0, 1.0, 1.0, 1.0))
+    p.add = premul(c.color_add)
+}
+
+priv fn pack_key(mut p: ShaderParams, k: VideoKey) {
+    if k.kind is .Luma {
+        p.flags |= 3
+        p.key_color = [unit(k.luma_max, 1.0), unit(k.luma_max_smooth, 0.0),
+            unit(k.luma_min, 0.0), unit(k.luma_min_smooth, 0.0)]
+    } else {
+        let chroma = k.kind is .Chroma
+        p.flags |= if chroma { 1u32 } else { 2u32 }
+        let rgb = rgba(k.color, Rgba.new(0.0, 1.0, 0.0, 1.0))
+        p.key_color = rgb
+        if chroma {
+            let y = 0.2126f32*rgb[0]+0.7152f32*rgb[1]+0.0722f32*rgb[2]
+            p.key_color = [(rgb[2]-y)/1.8556, (rgb[0]-y)/1.5748, 0.0, 0.0]
+        }
+        p.key_range = [thousandths(k.similarity, if chroma { 400.0 } else { 80.0 }),
+            thousandths(k.smoothness, if chroma { 80.0 } else { 50.0 }),
+            thousandths(k.spill, 100.0), unit(k.opacity, 1.0)]
+        p.key_adjust = adjustments(k.gamma, k.contrast, k.brightness, 1.0, 0.0)
+    }
+}
+
 // Validate again at the public compositor boundary. A malformed optional
 // effect never rejects the frame or sends a non-finite parameter to a GPU.
-priv fn shader_params(l: Layer) -> ShaderParams {
+priv fn shader_params(l: Layer, dst: Rect) -> ShaderParams {
     let p = ShaderParams {}
     if l.blend is .Darken { p.flags = 256 }
     if l.marker && l.content is .TestPattern { .. } { p.flags |= 64 }
@@ -208,49 +249,54 @@ priv fn shader_params(l: Layer) -> ShaderParams {
             p.background = premul(l.background ?? Rgba.transparent())
         }
     }
+    if l.corners is .Some(radii) {
+        p.flags |= 512
+        p.corners = radii
+    } else if l.corner_radius == 0.0 && l.border is .None &&
+        (l.rotation_rad != 0.0 || dst.x != dst.x.floor() || dst.y != dst.y.floor() ||
+         dst.width != dst.width.floor() || dst.height != dst.height.floor()) {
+        // A square-cornered picture can also cover a fraction of an
+        // edge pixel. Whole-pixel unrotated quads keep the simple shader.
+        p.flags |= 512
+    }
+    if l.clip is .Some(clip) {
+        p.flags |= 2048
+        p.clip = clip
+    }
+    if !l.passes.is_empty() {
+        p.flags |= 1024
+        let size = l.passes[l.passes.len()-1].size()
+        p.stage.head = [0.0, size[0].to_f32(), size[1].to_f32(), 0.0]
+    }
     if l.correction is .Some(c) {
-        p.flags |= 4
+        pack_correction(mut p, c)
         if l.correction_first && l.key is .Some(_) { p.flags |= 8 }
-        p.correction = adjustments(c.gamma, c.contrast, c.brightness, 3.0, 1.0+bounded(c.saturation, -1.0, 5.0, 0.0))
-        // Circulant rotation about grey: the other rows are zxy and yzx.
-        let angle = bounded(c.hue_shift, -180.0, 180.0, 0.0)
-        let (sin, cos) = (angle.to_f64()*0.017453292519943295).sin_cos()
-        let base = (1.0-cos)/3.0
-        let delta = sin*0.5773502691896258
-        p.hue = [(cos+base).to_f32(), (base-delta).to_f32(), (base+delta).to_f32(), unit(c.opacity, 1.0)]
-        p.multiply = rgba(c.color_multiply, Rgba.new(1.0, 1.0, 1.0, 1.0))
-        p.add = premul(c.color_add)
     }
-    if l.key is .Some(k) {
-        if k.kind is .Luma {
-            p.flags |= 3
-            p.key_color = [unit(k.luma_max, 1.0), unit(k.luma_max_smooth, 0.0),
-                unit(k.luma_min, 0.0), unit(k.luma_min_smooth, 0.0)]
-        } else {
-            let chroma = k.kind is .Chroma
-            p.flags |= if chroma { 1u32 } else { 2u32 }
-            let rgb = rgba(k.color, Rgba.new(0.0, 1.0, 0.0, 1.0))
-            p.key_color = rgb
-            if chroma {
-                let y = 0.2126f32*rgb[0]+0.7152f32*rgb[1]+0.0722f32*rgb[2]
-                p.key_color = [(rgb[2]-y)/1.8556, (rgb[0]-y)/1.5748, 0.0, 0.0]
-            }
-            p.key_range = [thousandths(k.similarity, if chroma { 400.0 } else { 80.0 }),
-                thousandths(k.smoothness, if chroma { 80.0 } else { 50.0 }),
-                thousandths(k.spill, 100.0), unit(k.opacity, 1.0)]
-            p.key_adjust = adjustments(k.gamma, k.contrast, k.brightness, 1.0, 0.0)
-        }
-    }
+    if l.key is .Some(k) { pack_key(mut p, k) }
     p
 }
 
-priv fn mix_params(h: u64, p: ShaderParams) -> u64 {
+priv fn mix_params(h: u64, p: ShaderParams, passes: Vec<FilterPass>) -> u64 {
     let hash = mix_u64(h, p.flags.to_u64())
     if p.flags == 0 { return hash }
     hash = mix_f32(mix_f32(mix_f32(hash, p.width), p.offset_x), p.offset_y)
     for row in [p.border, p.background, p.picture, p.correction, p.hue, p.multiply,
                 p.add, p.key_color, p.key_range, p.key_adjust] {
         for v in row { hash = mix_f32(hash, v) }
+    }
+    if (p.flags & 512u32) != 0 {
+        for v in p.corners { hash = mix_f32(hash, v) }
+    }
+    if (p.flags & 2048u32) != 0 {
+        for row in [p.clip.x, p.clip.y, p.clip.corners, p.clip.window] {
+            for v in row { hash = mix_f32(hash, v) }
+        }
+    }
+    hash = mix_u64(hash, passes.len())
+    for pass in passes {
+        for row in [pass.head, pass.a, pass.b, pass.c, pass.d, pass.e] {
+            for v in row { hash = mix_f32(hash, v) }
+        }
     }
     hash
 }
@@ -277,7 +323,7 @@ priv fn compute_digest(
         h = mix_f32(h, l.opacity)
         h = mix_f32(h, l.rotation_rad)
         h = mix_u64(h, l.filter_tag.to_u64())
-        h = mix_params(h, l.fx)
+        h = mix_params(h, l.fx, l.passes)
         h = mix_u64(h, 1 + l.blend.code().to_u64())
         match l.content {
             .Surface(d) => {
@@ -378,6 +424,14 @@ pub fn plan(
         if !l.visible || l.opacity <= 0.0f32 || l.dst_rect.width <= 0.0f32 || l.dst_rect.height <= 0.0f32 {
             continue
         }
+        if !valid_chain(l.passes) { continue }
+        if l.clip is .Some(c) {
+            let valid = for row in [c.x, c.y, c.corners, c.window] {
+                if (row.any { v => !v.is_finite() }) { break false }
+            } else { true }
+            if !valid { continue }
+        }
+        if l.corners is .Some(radii) && (radii.any { r => !r.is_finite() || r < 0.0 }) { continue }
         let (eff_dst, eff_uv) = match l.content {
             .Surface(desc) => {
                 if !frame.is_current(desc.epoch, min_epoch) {
@@ -385,7 +439,8 @@ pub fn plan(
                     continue
                 }
                 if desc.width == 0 || desc.height == 0 { fail .InvalidScene }
-                resolve_fit(desc.width, desc.height, l.src_crop, l.dst_rect, l.fit)
+                let size = if l.passes.is_empty() { [desc.width, desc.height] } else { l.passes[l.passes.len()-1].size() }
+                resolve_fit(size[0], size[1], l.src_crop, l.dst_rect, l.fit)
             },
             .Solid(c) => {
                 if !c.is_finite() { fail .InvalidScene }
@@ -404,7 +459,7 @@ pub fn plan(
             rotation_rad: l.rotation_rad,
             z: l.z,
             filter_tag: l.filter_tag,
-            fx: shader_params(l),
+            fx: shader_params(l, eff_dst), passes: l.passes.clone(),
         }
         // Budget once for the whole composed scene, including all sides of
         // a dissolve. Decorations must never displace a real picture.
@@ -414,7 +469,9 @@ pub fn plan(
             let shadow = pl.clone()
             shadow.content = .Solid(Rgba.new(color[0], color[1], color[2], color[3]))
             shadow.filter_tag = 0
-            shadow.fx = ShaderParams { flags: 32u32 | (pl.fx.flags & 256u32),
+            shadow.passes.clear()
+            shadow.fx = ShaderParams { flags: 32u32 | (pl.fx.flags & 2816u32),
+                clip: pl.fx.clip, corners: pl.fx.corners,
                 width: std.num.min(s.blur, 65536.0), offset_x: s.x.clamp(-65536.0, 65536.0),
                 offset_y: s.y.clamp(-65536.0, 65536.0) }
             indexed.push((l.z, i, move shadow))
@@ -581,7 +638,10 @@ pub fn plan(
 
     // 7. Path A (TileSinglePass) vs Path B-RT (RenderPyramid).
     let use_tile = false
-    if rendered_count == 1 && caps.supports_tile_shader {
+    // A filtered layer can suspend the main render pass. A memoryless
+    // attachment cannot survive that boundary.
+    let stages = schedule_filters(layers)
+    if rendered_count == 1 && caps.supports_tile_shader && stages.is_empty() {
         for po in planned_outputs {
             if po.route is .Render {
                 let o = po.spec
@@ -624,6 +684,10 @@ pub fn plan(
 
     // 9. Estimated DRAM traffic (source reads + intermediate + output writes).
     let dram = 0u64
+    for stage in stages {
+        let bytes = surface_bytes_safe(.Rgba16Float, stage.width, stage.height)
+        dram = dram.saturating_add(bytes.saturating_mul(2))
+    }
     for l in layers {
         if l.content is .Surface(d) {
             dram = dram.saturating_add(surface_bytes_safe(d.format, d.width, d.height))
@@ -649,7 +713,7 @@ pub fn plan(
     }
 
     FramePlan {
-        path,
+        path, stages,
         logical_width: scene.logical_width,
         logical_height: scene.logical_height,
         render_width: render_w,
@@ -665,4 +729,31 @@ pub fn plan(
         digest,
         estimated_dram_bytes: dram,
     }
+}
+
+test "all stages use their own resolution, keep a mask base and reject broken dependencies" {
+    let scene = Scene.new(64, 64, 1)
+    let layer = Layer.solid(1, Rgba.black(), Rect.full(64, 64), 0)
+    layer.passes.push(FilterPass.scaling([1920, 1080], 48, 27, .Area, false))
+    layer.passes.push(FilterPass.scaling([48, 27], 1920, 1080, .Bilinear, false))
+    layer.passes.push(FilterPass.scroll([1920, 1080], 1280, 720, 1.0, 0.0, true))
+    layer.passes.push(FilterPass.scaling([1280, 720], 640, 360, .Bicubic, false))
+    for _ in 0..17 { layer.passes.push(FilterPass.shape([640, 360], ShapeMask {})) }
+    scene.layers.push(layer)
+    let caps = BackendCaps.apple_metal()
+    let out = OutputSpec.new(1, 64, 64, .Nv12, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let p = plan(scene, [out], 1, .None, caps)?
+    assert p.path is .RenderPyramid && p.stages.len() == 22
+    assert p.stages[0].width == 1920 && p.stages[1].width == 48 && p.stages[1].height == 27
+    assert p.stages[2].height == 1080 && p.stages[3].width == 1280 && p.stages[4].height == 360
+    for i in 5..p.stages.len() {
+        let stage = p.stages[i]
+        assert stage.base == p.stages[4].target && stage.target != stage.base
+        assert stage.target < 3 && stage.target != p.stages[i-1].target
+    }
+    scene.layers[0].passes[1].head[1] = 140.0
+    assert plan(scene, [], 1, .None, caps)?.layers.is_empty()
+    scene.layers[0].passes[1].head[1] = 48.0
+    scene.layers[0].passes[0].a[2] = std.f32.NAN
+    assert plan(scene, [], 1, .None, caps)?.layers.is_empty()
 }
