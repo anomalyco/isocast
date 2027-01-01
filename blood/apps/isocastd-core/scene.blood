@@ -1,11 +1,15 @@
 namespace isocastd_core
 
-priv struct Clip { image: bool = false, path: str = "", offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None }
+priv struct Clip { image: bool = false, bank_pic: bool = false, path: str = "", offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None, fade_frame: Option<frame.SurfaceDesc> = .None, fade_t: f32 = 0.0 }
 
 priv fn clip_key(row: std.json.Value) -> std.json.Value {
     let id = isocast.proto.get(row, "id")
     match isocast.proto.text(row, "kind", "") {
-        "image" => isocast.proto.array([id, isocast.proto.get(row, "path")]),
+        "image" => isocast.proto.array([id, isocast.proto.get(row, "path"), isocast.proto.get(row, "width"), isocast.proto.get(row, "height")]),
+        "slideshow" => isocast.proto.array([id, isocast.proto.get(row, "files"),
+            isocast.proto.get(row, "slide_ms"), isocast.proto.get(row, "transition"),
+            isocast.proto.get(row, "loop"), isocast.proto.get(row, "shuffle"),
+            isocast.proto.get(row, "width"), isocast.proto.get(row, "height")]),
         "media" => isocast.proto.array([id, isocast.proto.get(row, "files"),
             isocast.proto.value(isocast.proto.get(row, "speed").as_f64() ?? 1.0),
             isocast.proto.value(isocast.proto.flag(row, "loop", false)),
@@ -33,7 +37,7 @@ priv fn picture_refs(v: std.json.Value, depth: u64, mut ids: std.BTreeSet<str>) 
 
 priv fn picture_inputs(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
     let ids = std.BTreeSet.new<str>()
-    if !(setup.sources.any { src => src.kind == "image" }) { return ids }
+    if !(setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }) { return ids }
     for key in ["scenes", "vertical", "canvases", "cover"] {
         picture_refs(isocast.proto.get(setup.raw, key), 0, mut ids)
     }
@@ -62,17 +66,7 @@ priv fn image_inputs(setup: isocast.proto.Setup) -> Vec<(str, str)> {
 
 // Restricted installs already require approved absolute paths. Expand local
 // setup paths lexically before selection and the native no-follow open.
-priv fn image_path(raw: str, cfg: Settings) -> str {
-    let lower = raw.ascii_lower_str()
-    if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") { return "" }
-    let win = cfg.os == "windows"
-    let path = if raw.starts_with("~/") || (win && raw.starts_with("~\\")) { "${cfg.home}/${raw[2..]}" }
-        else if std.path.is_abs_in(std.path.host_flavor(), raw) { raw.clone() }
-        else if !cfg.setup_dir.is_empty() { "${cfg.setup_dir}/$raw" }
-        else { return "" }
-    let _ = isocast.library.validate_local_path(path, win) ?? return ""
-    path
-}
+priv fn image_path(raw: str, cfg: Settings) -> str { picture_path(raw, cfg) }
 
 // Chat has no native reader. Move only chat when its index is needed;
 // movie indices also address mixer voices and must stay fixed.
@@ -300,8 +294,9 @@ priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: Image
     -> Vec<Clip> needs { Host } fails { Fault } {
     let clips: Vec<Clip> = []
     // Reserve media slots first, regardless of source order.
+    let _ = cfg.os.len()
+    let _ = pending.changes.len()
     open_media(mut clips, setup, false)?
-    sync_images(mut clips, setup, cfg, mut pending)
     for src in setup.sources {
         if src.kind == "chat" { clips.push(Clip { chat: true, id: src.id.clone(), audio: false, sound_only: false, restart: false }); break }
     }
@@ -311,7 +306,7 @@ priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: Image
 priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64, setup: isocast.proto.Setup, scene: u64)
     needs { Host } fails { Fault } {
     for i in 0..clips.len() {
-        if clips[i].offline || clips[i].sound_only { continue }
+        if clips[i].offline || clips[i].sound_only || clips[i].bank_pic { continue }
         if clips[i].restart {
             let id = clips[i].id
             let visible = scene < setup.scenes.len() && (setup.scenes[scene].items.any { row => row.visible && row.source == id })
@@ -351,7 +346,7 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
         "test_pattern" => compositor.Layer.test_pattern(id, index, 42, rect, z),
         "ramp10" => compositor.Layer.ramp10(id, rect, z),
         "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
-        "chat" | "media" | "image" => {
+        "chat" | "media" | "image" | "slideshow" => {
             let .Some(i) = (clips.find_index { v => v.id == src.id }) else { return }
             let .Some(surface) = clips[i].frame else { return }
             compositor.Layer.surface(id, surface, rect, z)
@@ -367,6 +362,21 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
     layer.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
     // Keep the white sync field in pattern UV space, including on ISOs.
     layer.marker = src.kind == "test_pattern" && setup.canvas.fps > 0 && index % setup.canvas.fps.to_u64() == 0
+    if src.kind == "slideshow" {
+        if (clips.find_index { v => v.id == src.id }) is .Some(ci) && clips[ci].fade_frame is .Some(next_surf) && clips[ci].fade_t > 0.0 {
+            let t = clips[ci].fade_t.clamp(0.0, 1.0)
+            let op = layer.opacity
+            let denom = 1.0f32 - op * t
+            layer.opacity = if denom > 1e-6f32 { (op * (1.0f32 - t) / denom).clamp(0.0, 1.0) } else { 0.0f32 }
+            scene.layers.push(layer)
+            let id2 = scene.layers.len() + 1
+            let layer2 = compositor.Layer.surface(id2, next_surf, rect, id2.to_i32())
+            layer2.opacity = (op * t).clamp(0.0, 1.0)
+            layer2.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
+            scene.layers.push(layer2)
+            return
+        }
+    }
     scene.layers.push(layer)
 }
 
@@ -822,12 +832,16 @@ priv fn place_picture(mut scene: compositor.Scene, start: u64, item: isocast.pro
             for i in start..scene.layers.len() { scene.layers[i].visible = false }
             return
         }
-        scene.layers[start].dst_rect = box
-        fit_picture(mut scene.layers[start], natural, src, spec.align)
-        style_picture(mut scene.layers[start], natural, box)
+        for i in start..scene.layers.len() {
+            scene.layers[i].dst_rect = box
+            fit_picture(mut scene.layers[i], natural, src, spec.align)
+            style_picture(mut scene.layers[i], natural, box)
+        }
     } else {
-        fit_picture(mut scene.layers[start], item, src, spec.align)
-        style_picture(mut scene.layers[start], item, box)
+        for i in start..scene.layers.len() {
+            fit_picture(mut scene.layers[i], item, src, spec.align)
+            style_picture(mut scene.layers[i], item, box)
+        }
     }
     for i in start..scene.layers.len() {
         scene.layers[i].blend = blend
