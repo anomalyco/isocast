@@ -295,7 +295,7 @@ finalize_bin() {
     codesign --force --sign - "$bin"
     verify_darwin_bin "$bin" "$kind"
   elif [ "$IS_WIN" -eq 0 ]; then
-    strip --strip-unneeded "$bin" || true
+    true
   fi
 }
 

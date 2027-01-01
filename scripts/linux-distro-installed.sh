@@ -27,7 +27,17 @@ if [[ ${ISOCAST_RELEASE_PAYLOAD:-} == blood ]]; then
   dnf --disablerepo='*cisco*' install -y python3
   scripts/package-linux.sh --verify-blood /usr/bin
   test -s /usr/share/isocast/fonts/MonaSans-Regular.ttf
-  ldd /usr/bin/isocastd | grep -F '/usr/lib64/isocast/libvo-aacenc.so.0'
+  test -s /usr/lib64/isocast/libvo-aacenc.so.0
+  test -s /usr/lib64/isocast/NOTICE-vo-aacenc
+  aac_libs=$(ldd -r /usr/lib64/isocast/libvo-aacenc.so.0 2>&1)
+  if grep -Eq 'not found|undefined symbol' <<< "$aac_libs"; then echo "$aac_libs" >&2; exit 1; fi
+  python3 -c 'import ctypes; ctypes.CDLL("/usr/lib64/isocast/libvo-aacenc.so.0").voGetAACEncAPI'
+  # A missing bundled AAC library must remain fatal on startup.
+  tmp=$(mktemp -d)
+  cp /usr/bin/isocastd "$tmp/isocastd"
+  if "$tmp/isocastd" >"$tmp/out" 2>&1; then rm -rf "$tmp"; exit 1; fi
+  grep -F 'libvo-aacenc.so.0' "$tmp/out"
+  rm -rf "$tmp"
 else
   /usr/bin/isocast-ui --version | grep -F '(Rune)'
 fi

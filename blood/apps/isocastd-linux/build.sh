@@ -33,5 +33,5 @@ if [ ! -f package.lock ]; then cp apps/isocastd-linux/package.lock package.lock;
 "$BLOOD" pkg fetch
 "$BLOOD" load .
 "$BLOOD" build --release --opt z --lto full isocastd_linux.main -o "$bin"
-strip "$bin"
+true
 echo "stripped bytes: $(wc -c < "$bin")"
