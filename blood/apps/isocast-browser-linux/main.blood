@@ -1,0 +1,253 @@
+namespace isocast_browser_linux
+
+priv struct Problem { code: u8, message: str, os_error: i32 = 0 }
+priv fn invalid(message: str) -> Problem { Problem { code: 2, message: message.clone() } }
+priv fn startup(message: str) -> Problem { Problem { code: 3, message: message.clone() } }
+
+@derive(Copy)
+priv struct Pacer {
+    start: u64
+    due: u64
+    load_started: u64
+    last_beat: u64
+    loaded: bool = true
+    busy: bool = false
+    discard: bool = false
+    captured: u64 = 0
+    warned: bool = false
+    errors: u32 = 0
+    changed: bool = true
+    until: u64 = 0
+}
+
+// Absolute monotonic microseconds. Skip missed ticks without a catch-up
+// burst. Keeping the fractional period in the quotient avoids clock drift.
+priv fn next_at(start: u64, fps: u32, now: u64) -> u64 {
+    let n = ((now - start + 1) * fps.to_u64() + 999999) / 1000000
+    start + n * 1000000 / fps.to_u64()
+}
+
+priv fn begin(c: Config, now: u64) -> Pacer {
+    Pacer { start: now, due: next_at(now, c.fps, now), load_started: now, last_beat: now }
+}
+
+priv fn paint(mut p: Pacer, s: str, now: u64) -> bool {
+    let ms = s.strip_prefix("paint ") ?? return false
+    let .Some(duration) = number(ms.trim()) else { return false }
+    p.until = std.num.max(p.until, now + std.num.min(10000u64, duration.to_u64()) * 1000)
+    p.changed = true
+    true
+}
+
+priv fn should_draw(mut p: Pacer, own: bool, loading: bool, now: u64) -> bool fails { Problem } {
+    if !p.loaded { return false }
+    if loading {
+        if now - p.load_started > 60000000 {
+            fail Problem { code: 5, message: "the page didn't finish loading within 60 s" }
+        }
+        return false
+    }
+    if p.busy || (own && !p.changed && now > p.until) { return false }
+    // Take one final settled picture after the paint interval.
+    p.changed = now <= p.until
+    true
+}
+
+priv fn tick(mut p: Pacer, mut q: Output, c: Config, now: u64) needs { Host } fails { Problem } {
+    if !p.loaded || now < p.due { return }
+    p.due = next_at(p.start, c.fps, now)
+    let loading = Host.loading()
+    if should_draw(mut p, c.own, loading, now)? {
+        p.busy = true
+        p.captured = Host.now()
+        Host.snapshot()
+    } else if (loading || (!p.busy && p.errors == 0)) && now - p.last_beat >= 1000000 {
+        p.last_beat = now
+        q.beat = true
+    }
+}
+
+priv fn command(mut p: Pacer, mut q: Output, c: Config, t: Target, line: str) -> bool needs { Host } {
+    match line.trim() {
+        "quit" => return false
+        "unload" if p.loaded => {
+            p.loaded = false
+            p.discard = p.busy
+            p.errors = 0
+            Host.clear()
+            prepare_frame(mut q, c, 0)
+        }
+        "load" if !p.loaded => {
+            let now = Host.now()
+            p.loaded = true
+            p.start = now
+            p.due = next_at(now, c.fps, now)
+            p.load_started = now
+            p.last_beat = now
+            p.changed = true
+            Host.load(t.uri)
+        }
+        "reload" if p.loaded => {
+            p.discard = p.busy
+            q.pending = false
+            // The daemon drops records until REDY after a reload, including
+            // fast reloads which never reach the first loading heartbeat.
+            q.beat = true
+            p.load_started = Host.now()
+            p.last_beat = p.load_started
+            p.changed = true
+            Host.reload()
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn controls(mut p: Pacer, mut q: Output, c: Config, t: Target, mut input: std.bytes.Bytes) -> bool needs { Host } {
+    let at = 0u64
+    while at < input.len() {
+        let nl = std.bytes.find_byte(input, at, input.len(), '\n')
+        if nl - at > 256 { return false }
+        if nl == input.len() { break }
+        let line = input.to_str_range(at, nl) ?? return false
+        if !command(mut p, mut q, c, t, line) { return false }
+        at = nl + 1
+    }
+    input.consume(at)
+    true
+}
+
+priv fn event_text(size: u64) -> str needs { Host } {
+    let bytes = std.bytes.Bytes.zeroed(size)
+    Host.text(mut bytes.slice_mut(0, size))
+    std.bytes.Bytes.into_str(move bytes) ?? ""
+}
+
+priv fn handle_event(mut p: Pacer, mut q: Output, c: Config, t: Target)
+    needs { Host, std.sys.Stdio } fails { Problem } {
+    let n = 0u64
+    let kind = Host.event(mut n)
+    if kind == 0 { return }
+    defer Host.release()
+    match kind {
+        1 | 2 => {
+            p.busy = false
+            if std.mem.replace(mut p.discard, false) || !p.loaded { return }
+            if kind == 2 {
+                p.changed = true
+                p.errors += 1
+                let message = "snapshot failed: ${event_text(n)}"
+                if !p.warned { std.sys.Stdio.eprintln(message); p.warned = true }
+                if p.errors >= 30 { fail Problem { code: 4, message } }
+                return
+            }
+            prepare_frame(mut q, c, p.captured)
+            let end = q.next.len()
+            Host.download(mut q.next.slice_mut(20, end))
+            p.errors = 0
+            p.last_beat = Host.now()
+        }
+        3 => {
+            // This includes page-initiated navigations.
+            p.load_started = Host.now()
+            p.errors = 0
+            p.changed = true
+        }
+        4 => fail Problem { code: 4, message: "the page's web process ${event_text(n)}" }
+        5 => Host.decide(n <= PAGE_LIMIT && allows(t, event_text(n)))
+        6 => request(t, if n <= PAGE_LIMIT { event_text(n) } else { "" })
+        7 if c.audio && n <= PAGE_LIMIT => {
+            if audio_record(event_text(n)) is .Some(bytes) { send_audio(mut q, move bytes) }
+        }
+        8 if c.own && n <= 4096 => {
+            let s = event_text(n)
+            if !paint(mut p, s, Host.now()) { send_page(mut q, s) }
+        }
+        _ => {}
+    }
+}
+
+priv fn serve(mut q: Output, mut input: std.bytes.Bytes, c: Config, t: Target)
+    needs { Host, std.sys.Stdio } fails { Problem } {
+    let p = begin(c, Host.now())
+    Host.load(t.uri)
+    q.beat = true
+    if !flush(mut q) { return }
+    let buf = [0u8; 8192]
+    while !Host.stopped() {
+        if !input.is_empty() && !controls(mut p, mut q, c, t, mut input) { return }
+        handle_event(mut p, mut q, c, t)?
+        tick(mut p, mut q, c, Host.now())?
+        if !flush(mut q) { return }
+        let now = Host.now()
+        let ms = if !p.loaded { 20 } else if p.due <= now { 0 } else {
+            std.num.min(20u64, (p.due - now + 999) / 1000).to_i32()
+        }
+        let ready = Host.poll(ms, q.pending || q.writing_frame || !q.item.is_empty())
+        if ready < 0 { return }
+        if ready > 0 {
+            let n = Host.read(mut buf)
+            if n <= 0 { return }
+            input.push_bytes(buf[..n.to_u64()])
+        }
+    }
+}
+
+priv fn run(mut q: Output, args: [str]) needs { Host, std.sys.Stdio } fails { Problem } {
+    let input = std.bytes.Bytes.new()
+    let page = read_page(mut input)?
+    let c = options(args)?
+    if sandbox_blocked() {
+        fail startup("WebKit's sandbox is required: $RESTRICTED; install Isocast's Ubuntu .deb with its AppArmor profile")
+    }
+    let target = resolve(page, c.own)?
+    defer Host.close(target.dir)
+    defer Host.cleanup()
+    start_display()?
+    defer Host.destroy()
+    match Host.init(c.w, c.h, target.dir >= 0, c.audio, c.own, page.css.trim()) {
+        0 => {}
+        1 => fail startup("GTK could not start on its private display")
+        3 => fail startup("WebKit could not register the page audio handler")
+        4 => fail startup("WebKit could not register the page's message handler")
+        _ => fail startup("WebKit could not create an ephemeral browser session")
+    }
+    serve(mut q, mut input, c, target)?
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, Host } {
+        if !Host.set("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "") { return 3 }
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "--sandbox-status" {
+            let status = if sandbox_blocked() { "sandbox off: $RESTRICTED\n" } else { "sandbox on\n" }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(status) ?? return 1
+            return 0
+        }
+        if !Host.isolate() { return 3 }
+        let q = Output {}
+        run(mut q, args) catch { e => return report(mut q, e) }
+        0
+    }
+}
+
+test "absolute schedule skips stalls without accumulating rounding error" {
+    assert next_at(0, 30, 0) == 33333
+    assert next_at(0, 30, 33333) == 66666
+    assert next_at(0, 30, 999999) == 1000000
+    assert next_at(0, 30, 250000) == 266666
+    assert next_at(100, 240, 1000100) == 1004266
+}
+
+test "trusted pages paint through the final settled picture and time out while loading" {
+    let p = begin(Config { fps: 30 }, 1)
+    assert should_draw(mut p, true, false, 2)?
+    assert !should_draw(mut p, true, false, 3)?
+    assert !paint(mut p, "ready", 4)
+    assert paint(mut p, "paint 12000", 4) && p.until == 10000004
+    assert should_draw(mut p, true, false, 5)?
+    assert should_draw(mut p, true, false, 10000005)?
+    assert !should_draw(mut p, true, false, 10000006)?
+    assert !should_draw(mut p, false, true, 60000001)?
+    assert (try should_draw(mut p, false, true, 60000002)) is .Err(e) && e.code == 5
+}

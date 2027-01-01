@@ -1,0 +1,92 @@
+namespace isocast_browser_linux
+
+priv const RESTRICTED: str = "this system restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1) and isocast-browser has no AppArmor profile allowing them"
+
+priv fn attribute(path: str) -> Option<str> needs { Host } {
+    let raw = [0u8; 4096]
+    let n = Host.get(path, mut raw)
+    if n < 0 { return .None }
+    .Some(std.bytes.to_str(raw[..n.to_u64()]) ?? return .None)
+}
+
+priv fn blocked(restricted: bool, label: str) -> bool {
+    if !restricted { return false }
+    let s = label.trim()
+    let profile = "isocast-browser"
+    if !s.starts_with(profile) { return true }
+    s.len() > profile.len() && !(s.byte(profile.len()) is ' ' | '\t' | '\n' | '\r')
+}
+
+priv fn sandbox_blocked() -> bool needs { Host } {
+    let value = attribute("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") ?? ""
+    let label = attribute("/proc/self/attr/apparmor/current") ?? attribute("/proc/self/attr/current") ?? ""
+    blocked(value.trim() == "1", label)
+}
+
+priv fn decimal(text: str) -> bool {
+    if text.is_empty() { return false }
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_digit(c) { return false } }
+    true
+}
+
+priv fn sweep() needs { Host } {
+    let buf = [0u8; 256]
+    loop {
+        let n = Host.sweep_next(mut buf)
+        if n <= 0 { break }
+        let name = std.bytes.to_str(buf[..n.to_u64()]) ?? continue
+        if name.starts_with("broadway") && name.ends_with(".socket") && name.len() > 15 &&
+            decimal(name[8..name.len()-7]) {
+            Host.sweep(true)
+        } else if (try name.strip_prefix("isocast-browser-")) is .Ok(s) && decimal(s) {
+            let pid = std.num.parse_u32(s) ?? continue
+            let comm = attribute("/proc/$pid/comm") ?? ""
+            if comm.trim() != "isocast-browser" { Host.sweep(false) }
+        }
+    }
+}
+
+// Configure both processes before GTK/GIO can cache a runtime directory or
+// start threads. The HTTP side of Broadway only has a private Unix socket.
+priv fn start_display() needs { Host, std.sys.Stdio } fails { Problem } {
+    if !Host.set("GDK_BACKEND", "broadway") || !Host.set("GSK_RENDERER", "cairo") {
+        fail startup("could not select the private GTK display")
+    }
+    let runtime = Host.base()
+    if runtime < 0 { fail startup("no usable runtime or temporary folder") }
+    sweep()
+    if !Host.folder() { fail startup("cannot create a private browser folder; refusing to use it") }
+    if runtime == 0 {
+        std.sys.Stdio.eprintln("XDG_RUNTIME_DIR isn't a usable runtime folder; the page's display uses a private one")
+    }
+    let start = Host.pid() % 800
+    let exited = 0u32
+    for i in 0u32..800 {
+        if Host.stopped() { fail startup("browser helper stopped") }
+        let rc = Host.spawn(100 + (start+i) % 800)
+        if rc == 0 { continue }
+        if rc == -2 { fail startup("gtk4-broadwayd is not installed: install libgtk-4-bin (Debian/Ubuntu), gtk4 (Fedora) or gtk4 (Arch)") }
+        if rc < 0 { fail startup("gtk4-broadwayd: ${io_error(rc)}") }
+        let until = Host.now() + 10000000
+        while Host.now() < until && !Host.stopped() {
+            let result = Host.ready()
+            if result == 1 { return }
+            if result < 0 {
+                exited += 1
+                if exited >= 3 { fail startup("gtk4-broadwayd exits at once") }
+                break
+            }
+            Host.sleep(20)
+        }
+        Host.stop()
+    }
+    fail startup("no free GTK Broadway display (gtk4-broadwayd did not start)")
+}
+
+test "restricted kernels require the exact installed AppArmor profile" {
+    assert !blocked(false, "unconfined")
+    assert blocked(true, "") && blocked(true, "unconfined\n")
+    assert blocked(true, "isocast-browser-other (enforce)\n")
+    assert !blocked(true, "isocast-browser (unconfined)\n")
+}
