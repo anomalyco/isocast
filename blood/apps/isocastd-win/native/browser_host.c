@@ -3,12 +3,23 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <psapi.h>
+#include <inttypes.h>
 #include <wchar.h>
 
 typedef SRWLOCK WebLock;
 typedef HANDLE WebThread;
 #include "../../isocastd-core/native/browser_wire.h"
 #include "../../isocastd-core/native/browser_address.h"
+
+#define WEB_SECOND_NS INT64_C(1000000000)
+#define WEB_START_NS (30 * WEB_SECOND_NS)
+#define WEB_MEM_INTERVAL_NS (2 * WEB_SECOND_NS)
+#define WEB_DEFAULT_CAP_MB UINT64_C(1536)
+#define WEB_MIN_CAP_MB UINT64_C(128)
+#define WEB_INITIAL_JOB_PIDS 256u
+#define WEB_MAX_JOB_PIDS 4096u
+#define WEB_MAX_JOB_TRIES 8u
 
 static int64_t web_now(void) {
     LARGE_INTEGER n,f;
@@ -35,6 +46,82 @@ static bool web_start(Web *p) {
 static void web_join(Web *p) {
     WaitForSingleObject(p->thread,INFINITE);
     CloseHandle(p->thread);
+}
+
+static uint64_t web_cap_mb(void) {
+    wchar_t raw[64];
+    DWORD n=GetEnvironmentVariableW(L"ISOCAST_BROWSER_MEMORY_MB",raw,64);
+    if (!n || n>=64) return WEB_DEFAULT_CAP_MB;
+    uint64_t v=0;
+    for (DWORD i=0;i<n;i++) {
+        if (raw[i]<L'0' || raw[i]>L'9') return WEB_DEFAULT_CAP_MB;
+        if (v>(UINT64_MAX-9)/10) return WEB_DEFAULT_CAP_MB;
+        v=v*10+(uint64_t)(raw[i]-L'0');
+    }
+    return v>=WEB_MIN_CAP_MB ? v : WEB_DEFAULT_CAP_MB;
+}
+
+// Private working set via PROCESS_MEMORY_COUNTERS_EX2 (avoids double-counting
+// shared WebView2 DLLs), falling back to EX::PrivateUsage on older Windows.
+static uint64_t web_process_private_bytes(HANDLE process) {
+    PROCESS_MEMORY_COUNTERS_EX2 ex2;
+    memset(&ex2,0,sizeof ex2);
+    ex2.cb=sizeof ex2;
+    if (K32GetProcessMemoryInfo(process,(PPROCESS_MEMORY_COUNTERS)&ex2,sizeof ex2)) {
+        if (ex2.cb>=sizeof ex2 && (ex2.PrivateWorkingSetSize>0 || ex2.WorkingSetSize==0))
+            return (uint64_t)ex2.PrivateWorkingSetSize;
+        if (ex2.cb>=sizeof(PROCESS_MEMORY_COUNTERS_EX))
+            return (uint64_t)ex2.PrivateUsage;
+    }
+    PROCESS_MEMORY_COUNTERS_EX ex;
+    memset(&ex,0,sizeof ex);
+    ex.cb=sizeof ex;
+    if (K32GetProcessMemoryInfo(process,(PPROCESS_MEMORY_COUNTERS)&ex,sizeof ex))
+        return (uint64_t)ex.PrivateUsage;
+    return 0;
+}
+
+// Sum private memory of every process in the kill-on-close job (in MiB).
+// Returns false on transient query error; sets *used to UINT64_MAX if the job
+// exceeds WEB_MAX_JOB_PIDS so runaway process trees cannot bypass the cap.
+static bool web_job_mb(HANDLE job, uint64_t *used) {
+    *used=0;
+    size_t capacity=WEB_INITIAL_JOB_PIDS;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list=NULL;
+    DWORD count=0;
+    for (unsigned tries=0;;tries++) {
+        size_t bytes=offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST,ProcessIdList)+capacity*sizeof(ULONG_PTR);
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *next=realloc(list,bytes);
+        if (!next) { free(list); return false; }
+        list=next;
+        memset(list,0,bytes);
+        if (QueryInformationJobObject(job,JobObjectBasicProcessIdList,list,(DWORD)bytes,NULL)) {
+            count=list->NumberOfProcessIdsInList;
+            if (count>capacity) count=(DWORD)capacity;
+            break;
+        }
+        if (GetLastError()!=ERROR_MORE_DATA) { free(list); return false; }
+        size_t assigned=list->NumberOfAssignedProcesses;
+        if (assigned>WEB_MAX_JOB_PIDS || capacity>=WEB_MAX_JOB_PIDS || tries+1>=WEB_MAX_JOB_TRIES) {
+            free(list);
+            *used=UINT64_MAX;
+            return true;
+        }
+        capacity*=2;
+        if (capacity<assigned+16) capacity=assigned+16;
+        if (capacity>WEB_MAX_JOB_PIDS) capacity=WEB_MAX_JOB_PIDS;
+    }
+    uint64_t total=0;
+    for (DWORD i=0;i<count;i++) {
+        HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,(DWORD)list->ProcessIdList[i]);
+        if (!proc) continue;
+        uint64_t bytes=web_process_private_bytes(proc);
+        CloseHandle(proc);
+        total=(bytes>UINT64_MAX-total) ? UINT64_MAX : total+bytes;
+    }
+    free(list);
+    *used=total/(1024u*1024u);
+    return true;
 }
 
 static bool executable(wchar_t *path) {
@@ -73,13 +160,38 @@ static bool web_environment(wchar_t *out,size_t cap) {
 }
 static void drop(HANDLE h) { if (h && h!=INVALID_HANDLE_VALUE) CloseHandle(h); }
 
+// WEB_STOP joins the page thread from the media thread, so the clean-exit
+// wait must happen elsewhere. Only these two handles cross over.
+typedef struct { HANDLE job, process; } WebReap;
+static DWORD WINAPI web_reap(LPVOID arg) {
+    WebReap *r=arg;
+    WaitForSingleObject(r->process,1000);
+    CloseHandle(r->job); // Kill-on-close ends whatever is left.
+    CloseHandle(r->process);
+    free(r);
+    return 0;
+}
+// Takes ownership of both handles.
+static void web_retire(HANDLE job,HANDLE process,bool force) {
+    WebReap *r=!force && process ? malloc(sizeof *r) : NULL;
+    if (r) {
+        *r=(WebReap){job,process};
+        HANDLE thread=CreateThread(NULL,0,web_reap,r,0,NULL);
+        if (thread) { CloseHandle(thread); return; }
+        free(r);
+    }
+    drop(job);
+    if (process) WaitForSingleObject(process,2000);
+    drop(process);
+}
+
 static bool web_session(Web *p) {
     wchar_t path[4096],args[4352],environment[32768];
     if (!executable(path) || !web_environment(environment,32768)) return false;
     int n=swprintf(args,4352,L"\"%ls\" --width %u --height %u --fps %u%ls%ls",path,
         p->w,p->h,p->fps,(p->options&1)?L" --audio":L"",(p->options&2)?L" --own":L"");
     if (n<0 || n>=4352) return false;
-    WebReader r={.loaded=true,.beat=web_now()};
+    WebReader r={.loaded=true,.beat=0};
     SECURITY_ATTRIBUTES sa={sizeof sa,NULL,TRUE};
     HANDLE in=NULL,out=NULL,childIn=NULL,childOut=NULL;
     HANDLE job=CreateJobObjectW(NULL,NULL);
@@ -90,6 +202,7 @@ static bool web_session(Web *p) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit={0};
     limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     bool initialized=false;
+    bool force=false;
     SIZE_T bytes=0;
     DWORD mode=PIPE_NOWAIT;
     if (!job || err==INVALID_HANDLE_VALUE ||
@@ -112,11 +225,31 @@ static bool web_session(Web *p) {
         goto cleanup;
     }
     drop(childIn); childIn=NULL; drop(childOut); childOut=NULL;
+    const uint64_t cap=web_cap_mb();
+    int64_t start=web_now(), check=start+WEB_MEM_INTERVAL_NS;
+    int misses=0;
     const char *line=p->line;
     size_t left=p->length;
     while (!web_stopped(p)) {
-        if (r.loaded && web_now()-r.beat>BEAT_NS) break;
-        if (!left && (line=web_command(p,&r))) left=strlen(line);
+        int64_t now=web_now();
+        if (now>=check) {
+            check=now+WEB_MEM_INTERVAL_NS;
+            uint64_t used=0;
+            if (web_job_mb(job,&used)) misses=0;
+            else if (++misses>=3) {
+                fprintf(stderr,"isocast-browser: cannot measure helper tree memory\n");
+                force=true; break;
+            }
+            if (used>cap) {
+                fprintf(stderr,"isocast-browser: it used %" PRIu64 " MB, over the %" PRIu64 " MB cap\n",used,cap);
+                force=true; break;
+            }
+        }
+        if (!r.beat ? now-start>WEB_START_NS : (r.loaded && now-r.beat>BEAT_NS)) {
+            fprintf(stderr,"isocast-browser: %s\n",r.beat?"no record for 10 s":"no first record within 30 s");
+            force=true; break;
+        }
+        if (r.beat && !left && (line=web_command(p,&r))) left=strlen(line);
         DWORD ready=0,done=0;
         if (left) {
             if (!WriteFile(in,line,(DWORD)(left>4096?4096:left),&done,NULL) && GetLastError()!=ERROR_NO_DATA) break;
@@ -134,9 +267,8 @@ cleanup:
     if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
     free(si.lpAttributeList);
     drop(childIn); drop(childOut); drop(in); drop(out); drop(err);
-    drop(job);
-    if (pi.hProcess) WaitForSingleObject(pi.hProcess,2000);
-    drop(pi.hProcess); drop(pi.hThread);
+    web_retire(job,pi.hProcess,force);
+    drop(pi.hThread);
     free(r.body);
     return pi.hProcess!=NULL;
 }

@@ -81,7 +81,7 @@ if [ -d "$work/blood" ]; then
   if [ -d "$work/blood/lib64/isocast" ]; then echo '%{_libdir}/isocast' >> "$work/blood.spec"; fi
   if [ -d "$work/blood/share/isocast" ]; then echo '%{_datadir}/isocast' >> "$work/blood.spec"; fi
   if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then
-    printf '%s\n' '%{_bindir}/isocast-log-relay' '%{_bindir}/isocast-mcp' '%{_bindir}/isocast-run' >> "$work/blood.spec"
+    printf '%s\n' '%{_bindir}/isocast-log-relay' '%{_bindir}/isocast-mcp' '%{_bindir}/isocast-run' '%{_bindir}/isocast-projector' >> "$work/blood.spec"
   fi
   mv "$work/blood.spec" "$work/isocast.spec"
 fi

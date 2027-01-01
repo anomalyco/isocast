@@ -257,6 +257,7 @@ checks='isocast isocastd'
 graphics='libvulkan.so.1 libpipewire-0.3.so.0'
 if [ "$engine_only" = 0 ]; then
   exes="$exes isocast-ui"
+  if [ -f "$here/isocast-projector" ]; then exes="$exes isocast-projector"; fi
   if [ -f "$here/isocastd-blood" ]; then
     graphics="$graphics libdbus-1.so.3 libsecret-1.so.0 libglib-2.0.so.0 libgobject-2.0.so.0 libgdk_pixbuf-2.0.so.0 libpango-1.0.so.0 libpangocairo-1.0.so.0 libpangoft2-1.0.so.0 libcairo.so.2 libfontconfig.so.1 libva.so.2 libva-drm.so.2 libopus.so.0"
   fi

@@ -11,11 +11,28 @@
 typedef int32_t Result;
 typedef uint8_t UID[16];
 typedef uint16_t Text[128];
+#ifdef _WIN32
+// Windows COM HRESULT values matching vst3 0.3.0 (src/support.rs).
+enum {
+    OK = 0,
+    REFUSED = 1,
+    INVALID = (int32_t)0x80070057u,
+    UNIMPLEMENTED = (int32_t)0x80004001u,
+    NO_MEMORY = (int32_t)0x8007000Eu,
+    NO_INTERFACE = (int32_t)0x80004002u
+};
+// Windows COM GUID order: a is LE u32, b is two LE u16s, c and d are BE u32s.
+#define IID(name,a,b,c,d) static const UID name = { \
+    (uint8_t)((a) & 255), (uint8_t)(((a) >> 8) & 255), (uint8_t)(((a) >> 16) & 255), (uint8_t)(((a) >> 24) & 255), \
+    (uint8_t)(((b) >> 16) & 255), (uint8_t)(((b) >> 24) & 255), (uint8_t)((b) & 255), (uint8_t)(((b) >> 8) & 255), \
+    (uint8_t)(((c) >> 24) & 255), (uint8_t)(((c) >> 16) & 255), (uint8_t)(((c) >> 8) & 255), (uint8_t)((c) & 255), \
+    (uint8_t)(((d) >> 24) & 255), (uint8_t)(((d) >> 16) & 255), (uint8_t)(((d) >> 8) & 255), (uint8_t)((d) & 255) }
+#else
 enum { OK = 0, REFUSED = 1, INVALID = 2, UNIMPLEMENTED = 3, NO_MEMORY = 6, NO_INTERFACE = -1 };
-
 // Linux and macOS store all four words most significant byte first.
 #define WORD(x) ((x) >> 24), (((x) >> 16) & 255), (((x) >> 8) & 255), ((x) & 255)
 #define IID(name,a,b,c,d) static const UID name = { WORD(a), WORD(b), WORD(c), WORD(d) }
+#endif
 IID(FUnknown, 0x00000000, 0x00000000, 0xC0000000, 0x00000046);
 IID(IBStream, 0xC3BF6EA2, 0x30994752, 0x9B6BF990, 0x1EE33E9B);
 IID(IPlugFrame, 0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
@@ -42,8 +59,13 @@ IID(IEventHandler, 0x561E65C9, 0x13A0496F, 0x813A2C35, 0x654D7983);
 IID(IRunLoop, 0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389);
 IID(ITimerHandler, 0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9);
 #endif
+#ifdef _WIN32
+IID(IPlugViewContentScaleSupport, 0x65ED9690, 0x8AC44525, 0x8AADEF7A, 0x72EA703F);
+#endif
 #undef IID
+#ifdef WORD
 #undef WORD
+#endif
 
 typedef struct { char vendor[64], url[256], email[128]; int32_t flags; } FactoryInfo;
 typedef struct { UID cid; int32_t cardinality; char category[32], name[64]; } ClassInfo;
@@ -182,6 +204,9 @@ typedef struct {
     Result (*register_timer)(void *, void *, uint64_t);
     Result (*unregister_timer)(void *, void *);
 } RunLoop;
+#endif
+#ifdef _WIN32
+typedef struct { Unknown base; Result (*set_scale)(void *, float); } ContentScale;
 #endif
 typedef struct {
     Unknown base;

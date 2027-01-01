@@ -12,6 +12,7 @@ priv struct CoverDeps {
     has_audio: bool = false,
     has_media: bool = false,
     has_picture: bool = false,
+    has_filter_file: bool = false,
 }
 
 priv fn push_unique_id(mut xs: Vec<str>, v: str) {
@@ -62,7 +63,11 @@ priv fn collect_filter_deps(raw_scenes: [std.json.Value], raw_sources: [std.json
     if depth > 64 { return }
     for f in items(filters) {
         collect_animations(mut deps, get(f, "animations"))
-        if text(f, "kind", "") != "source_mask" { continue }
+        let fk = text(f, "kind", "")
+        if flag(f, "enabled", true) && (fk == "image_mask" || fk == "lut") && !text(f, "path", "").trim().is_empty() {
+            deps.has_filter_file = true
+        }
+        if fk != "source_mask" { continue }
         let ms = text(f, "mask_source", "")
         let msc = text(f, "mask_scene", "")
         if !ms.is_empty() { visit_cover_source(raw_scenes, raw_sources, mut deps, ms, depth + 1) }
@@ -413,6 +418,22 @@ pub fn slideshow_display_policy(setup: Setup, id: str) -> (u32, u32, bool) {
     (std.num.clamp(max_w, 1u32, MAX_SLIDESHOW_DIMENSION), std.num.clamp(max_h, 1u32, MAX_SLIDESHOW_DIMENSION), need_single)
 }
 
+priv fn total_filter_file_slots(setup: Setup) -> u64 {
+    let unique: Vec<(bool, str)> = []
+    for src in setup.sources {
+        for f in items(src.filters) {
+            if !flag(f, "enabled", true) { continue }
+            let fk = text(f, "kind", "")
+            if fk != "image_mask" && fk != "lut" { continue }
+            let p = text(f, "path", "").trim()
+            if p.is_empty() { continue }
+            let key = (fk == "lut", p)
+            if !unique.contains(key) { unique.push(key) }
+        }
+    }
+    unique.len()
+}
+
 priv fn cover_sound_slots_ok(setup: Setup, cover_sources: [str]) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
     let k = 0u64
@@ -522,6 +543,11 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
             ("single_fade", value(single)),
         ]))
     }
+    let filter_ok = if deps.has_filter_file {
+        value(total_filter_file_slots(setup) <= 32)
+    } else {
+        std.json.Value.Null
+    }
     let chat_source = std.json.Value.Null
     if deps.has_chat {
         for row in raw_sources {
@@ -545,6 +571,7 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
         ("clip_slots_ok", media_ok),
         ("picture_slots_ok", picture_ok),
         ("slideshow_policies", array(slideshow_policies)),
+        ("filter_slots_ok", filter_ok),
         ("chat_source", chat_source),
     ])
 }
@@ -825,5 +852,22 @@ test "cover commit guard blocks restricted changes to cover output while allowin
     for caller in restricted {
         assert (try authorize_cover_commit(caller, true, black, attached)) is .Err(e) && e.code == NOT_PERMITTED
         assert (try authorize_cover_commit(caller, true, black, black_obj)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // Adding 32 filter files on non-Cover sources cannot exhaust filter slots while Cover uses one.
+    let filt_base_doc = setup_patch(base, parse_json(
+        r#"{"sources":[{"id":"blue","filters":[{"kind":"image_mask","enabled":true,"path":"/assets/cov.png"}]}]}"#
+    )?)
+    let filt_before = from_setup(filt_base_doc)?
+    let filt_sources: Vec<std.json.Value> = []
+    for k in 0..32u64 {
+        filt_sources.push(object([
+            ("id", string("fsrc-$k")), ("kind", string("color")),
+            ("filters", array([object([("kind", string("lut")), ("path", string("/assets/l-$k.cube"))])])),
+        ]))
+    }
+    let filt_flooded = from_setup(setup_patch(filt_base_doc, object([("sources", array(filt_sources))])))?
+    for caller in restricted {
+        assert (try authorize_cover_commit(caller, true, filt_before, filt_flooded)) is .Err(e) && e.code == NOT_PERMITTED
     }
 }

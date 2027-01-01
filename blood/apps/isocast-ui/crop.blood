@@ -1,0 +1,230 @@
+/// Cropping a source on the picture: with Option or Alt held, a handle takes the edge off the
+/// source instead of squeezing it, so what's left stays where it was and as big as it was.
+namespace isocast_ui
+
+/// What's cut from each side, in the source's own pixels.
+@derive(Copy, Eq, Show) pub struct Cut4 { pub left: f64 = 0.0, pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0 }
+
+/// A crop being dragged: what it was and as the setup had it, what it is now and what the engine was
+/// last sent, and how big the source is.
+pub struct Cropping { pub was: Cut4, pub had: std.json.Value, pub now: Cut4, pub sent: Option<Cut4> = .None, pub wide: f64, pub tall: f64 }
+
+pub fn Cut4.json(c: Cut4) -> std.json.Value { jo([("top", whole(c.top)), ("left", whole(c.left)), ("bottom", whole(c.bottom)), ("right", whole(c.right))]) }
+
+priv fn read_crop(v: std.json.Value) -> Cut4 {
+    Cut4 { left: cut_side(v, "left"), top: cut_side(v, "top"), right: cut_side(v, "right"), bottom: cut_side(v, "bottom") }
+}
+priv fn cut_side(v: std.json.Value, side: str) -> f64 { std.num.max(isocast.proto.get(v, side).as_f64() ?? 0.0, 0.0) }
+
+/// What's cut from the source now, a drag included.
+pub fn crop_of(m: Model, id: str) -> Cut4 {
+    if m.canvas.grip is .Some(g) && g.id == id && g.crop is .Some(c) { return c.now }
+    read_crop(look_up(m.raw, "scenes@${m.edited()}/items@$id/crop"))
+}
+
+/// How big a source's picture is, when the engine or the setup says.
+priv fn own_size(m: Model, id: str) -> Option<(f64, f64)> {
+    let told = (rows_of(m.told("engine"), "sources").find { x => isocast.proto.text(x, "source", "") == id }) ?? std.json.Value.Null
+    let row = look_up(m.raw, "sources@$id")
+    for v in [told, row.clone()] {
+        let (w, h) = (isocast.proto.get(v, "width").as_f64() ?? 0.0, isocast.proto.get(v, "height").as_f64() ?? 0.0)
+        if w > 0.0 && h > 0.0 { return .Some((w, h)) }
+    }
+    if isocast.proto.text(row, "kind", "") is "color" | "solid" { .Some(canvas_size(m)) } else { .None }
+}
+
+/// Where a source that's fitted inside its box is drawn: the part of the box it fills. Its edges are what a crop takes from.
+priv fn fitted(m: Model, id: str, t: Turned) -> Turned {
+    let item = look_up(m.raw, "scenes@${m.edited()}/items@$id")
+    if isocast.proto.text(item, "fit", "") != "contain" { return t }
+    let .Some((wide, tall)) = own_size(m, id) else { return t }
+    let cut = read_crop(isocast.proto.get(item, "crop"))
+    let (seen_w, seen_h) = (wide - cut.left - cut.right, tall - cut.top - cut.bottom)
+    if seen_w < 1.0 || seen_h < 1.0 { return t }
+    let k = std.num.min(t.at.w / seen_w, t.at.h / seen_h)
+    let (w, h) = (seen_w * k, seen_h * k)
+    if t.at.w - w < 1.0 && t.at.h - h < 1.0 { return t }
+    // It's in the middle of the room left over, unless it was put to a side.
+    let side = isocast.proto.text(item, "align", "center")
+    let (x, y): (f64, f64) = (if side.contains("left") { -0.5 } else if side.contains("right") { 0.5 } else { 0.0 }, if side.contains("top") { -0.5 } else if side.contains("bottom") { 0.5 } else { 0.0 })
+    let off = t.along((t.at.w - w) * x, (t.at.h - h) * y)
+    let mid = t.middle()
+    Turned { at: Area { x: (mid.x + off.x - w / 2.0).round(), y: (mid.y + off.y - h / 2.0).round(), w: w.round(), h: h.round() }, ..t }
+}
+
+/// The start of a crop. A source that hasn't said how big it is counts as big as it's shown.
+priv fn begin_crop(m: Model, id: str, at: Area) -> Cropping {
+    let had = look_up(m.raw, "scenes@${m.edited()}/items@$id/crop")
+    let was = read_crop(had)
+    let (wide, tall) = own_size(m, id) ?? (at.w + was.left + was.right, at.h + was.top + was.bottom)
+    Cropping { was, had, now: was, wide, tall }
+}
+
+/// The box and what's cut with handle `i` dragged by `by`. The far side stays, and there's always a pixel left.
+pub fn Turned.cropped(t: Turned, by: Spot, i: u64, c: Cropping) -> (Area, Cut4) {
+    let d = t.inward(by)
+    let side = [SIDES[i].0, SIDES[i].1]
+    let pull = [d.x, d.y]
+    let full = [c.wide, c.tall]
+    let was = [t.at.w, t.at.h]
+    let size = [t.at.w, t.at.h]
+    // Left and top, then right and bottom.
+    let cut = [c.was.left, c.was.top, c.was.right, c.was.bottom]
+    for n in 0u64..2 {
+        if side[n] == 0.0 || was[n] <= 0.0 { continue }
+        let k = if side[n] > 0.0 { n + 2 } else { n }
+        let seen = std.num.max(full[n] - cut[n] - cut[n + 2], 1.0)
+        let per = seen / was[n]
+        let more = std.num.clamp((0.0 - side[n] * pull[n] * per).round(), 0.0 - cut[k], seen - 1.0)
+        cut[k] += more
+        size[n] = std.num.max((was[n] - more / per).round(), 1.0)
+    }
+    let shift = t.along(side[0] * (size[0] - was[0]) / 2.0, side[1] * (size[1] - was[1]) / 2.0)
+    (Area { x: (t.at.x + shift.x + (was[0] - size[0]) / 2.0).round(), y: (t.at.y + shift.y + (was[1] - size[1]) / 2.0).round(), w: size[0], h: size[1] },
+        Cut4 { left: cut[0], top: cut[1], right: cut[2], bottom: cut[3] })
+}
+
+/// What a drag sends for where it's got to, and for putting it back.
+priv fn grip_patch(g: Hold, back: bool) -> std.json.Value {
+    let rect = if back { g.had.clone() } else { g.now.json() }
+    let .Some(c) = g.crop else { return rect_patch(g.scene, g.id, rect) }
+    nest("scenes@${g.scene}/items@${g.id}", jo([("rect", rect), ("crop", if back { c.had.clone() } else { c.now.json() })]))
+}
+
+/// Whether the source isn't where it was when the drag began, or where the engine was last told it is.
+priv fn grip_moved(g: Hold, sent: bool) -> bool {
+    if sent && g.sent is .Some(s) { return g.now != s || g.crop is .Some(c) && !(c.sent is .Some(k) && k == c.now) }
+    g.now != g.was.at || g.crop is .Some(c) && c.now != c.was
+}
+
+/// How a corner's pointer slants: 1 from the top left down, 2 from the bottom left up, and 0 when it doesn't.
+pub fn Model.slant(m: Model) -> u32 {
+    let at = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
+    let .Some(i) = at else { return 0u32 }
+    let .Some(s) = m.held() else { return 0u32 }
+    if m.canvas_dock().is_none() || s.locked || !(m.pointer() is .Default) { return 0u32 }
+    let d = s.on.along(SIDES[i].0, SIDES[i].1)
+    if d.x * d.y > 0.0 { 1u32 } else { 2u32 }
+}
+
+priv fn cut_by(t: Turned, x: f64, y: f64, i: u64, c: Cropping) -> (Area, Cut4) { t.cropped(Spot { x, y }, i, c) }
+
+test "a cropped edge comes off the source's own pixels, and what's left stays put" {
+    let t = Turned { at: Area { x: 100.0, y: 100.0, w: 640.0, h: 360.0 } }
+    // The source is twice as big as it's shown, and has some off its left already.
+    let c = Cropping { was: Cut4 { left: 20.0 }, had: .Null, now: Cut4 { left: 20.0 }, wide: 1300.0, tall: 720.0 }
+    for (i, x, y, box, cut) in [(7u64, 64.0f64, 0.0f64, Area { x: 164.0, y: 100.0, w: 576.0, h: 360.0 }, Cut4 { left: 148.0 }), (3u64, -64.0f64, 9.0f64, Area { x: 100.0, y: 100.0, w: 576.0, h: 360.0 }, Cut4 { left: 20.0, right: 128.0 }),
+        (2u64, -64.0f64, 36.0f64, Area { x: 100.0, y: 136.0, w: 576.0, h: 324.0 }, Cut4 { left: 20.0, right: 128.0, top: 72.0 }), (5u64, 50.0f64, -36.0f64, Area { x: 100.0, y: 100.0, w: 640.0, h: 324.0 }, Cut4 { left: 20.0, bottom: 72.0 }),
+        // Only what was cut comes back, and there's always something left.
+        (7u64, -500.0f64, 0.0f64, Area { x: 90.0, y: 100.0, w: 650.0, h: 360.0 }, Cut4 {}), (4u64, 50.0f64, 50.0f64, Area { x: 100.0, y: 100.0, w: 640.0, h: 360.0 }, Cut4 { left: 20.0 })] {
+        assert cut_by(t, x, y, i, c) == (box, cut)
+    }
+    let (least, most) = cut_by(t, 9000.0, 9000.0, 0, c)
+    assert least.w >= 1.0 && least.h >= 1.0 && most.left == 1299.0 && most.top == 719.0
+    // Turned a quarter, its own left side is at the top.
+    let quarter = Turned { at: t.at, cos: 0.0, sin: 1.0 }
+    let (box, cut) = cut_by(quarter, 0.0, 64.0, 7, c)
+    let (was, now) = (quarter.handle(3), Turned { at: box, ..quarter }.handle(3))
+    assert cut.left == 148.0 && (was.x - now.x).abs() < 1.5 && (was.y - now.y).abs() < 1.5 && box.w == 576.0
+}
+
+priv fn cropping(mut m: Model, side: u64) { let _ = update(mut m, .Canvas(.Crop { at: Spot { x: 400.0, y: 480.0 }, side })) }
+
+test "Option on a handle crops in one step to undo, Escape puts it back, and a locked source isn't touched" {
+    let m = staged(false)
+    let _ = update(mut m, .PickSource("cam"))
+    let start = m.raw.clone()
+    cropping(mut m, 7)
+    for i in 0u64..20 { let _ = drag_to(mut m, 400.0 + i.to_f64() * 5.0, 480.0, false) }
+    assert crop_of(m, "cam").left == 95.0 && box_of(m, "cam") == Area { x: 495.0, y: 300.0, w: 545.0, h: 360.0 } && m.undo.is_empty()
+    let _ = drag_to(mut m, 500.0, 480.0, true)
+    assert m.undo.len() == 1 && look_up(m.raw, "scenes@a/items@cam/crop").encode() == "{\"top\":0,\"left\":100,\"bottom\":0,\"right\":0}" && plain(look_up(m.raw, "scenes@a/items@cam/rect/x")) == "500"
+    // Cropped again, it goes on from there.
+    let _ = update(mut m, .Canvas(.Crop { at: Spot { x: 500.0, y: 480.0 }, side: 7 }))
+    let _ = drag_to(mut m, 450.0, 480.0, true)
+    assert crop_of(m, "cam").left == 50.0 && m.undo.len() == 2
+    for _i in 0u64..2 { let _ = update(mut m, .Undo) }
+    assert m.raw == start
+    cropping(mut m, 7)
+    let _ = drag_to(mut m, 600.0, 480.0, false)
+    let _ = update(mut m, .Canvas(.Stop))
+    assert m.raw == start && m.undo.is_empty() && crop_of(m, "cam") == Cut4 {}
+    let _ = update(mut m, .PickSource("logo"))
+    let _ = update(mut m, .Canvas(.Crop { at: Spot { x: 1550.0, y: 150.0 }, side: 7 }))
+    assert m.source_sel == "logo" && m.canvas.grip.is_none()
+}
+
+test "a picture that doesn't fill its box is cropped from its own edges, so what's left of it stays put" {
+    for (align, y) in [("center", 440.0f64), ("top_left", 300.0f64), ("bottom", 580.0f64)] {
+        let m = staged(false)
+        learn(mut m, "engine", isocast.proto.parse_json("{\"sources\":[{\"source\":\"cam\",\"width\":1280,\"height\":720}]}")?)
+        let raw = isocast.proto.setup_patch(m.raw, nest("scenes@a/items@cam", jo([("fit", js("contain")), ("align", js(align)), ("rect", rect_of(400.0, 300.0, 640.0, 640.0))])))
+        apply_show(mut m, raw)
+        let _ = update(mut m, .PickSource("cam"))
+        let start = m.raw.clone()
+        // A press that goes nowhere changes nothing.
+        cropping(mut m, 7)
+        let _ = drag_to(mut m, 400.0, 480.0, true)
+        assert m.raw == start && m.undo.is_empty()
+        cropping(mut m, 7)
+        let _ = drag_to(mut m, 464.0, 480.0, true)
+        assert box_of(m, "cam") == Area { x: 464.0, y, w: 576.0, h: 360.0 } && crop_of(m, "cam") == Cut4 { left: 128.0 }
+        // What's left has the box's shape, so the next crop starts from the box itself.
+        cropping(mut m, 7)
+        let _ = drag_to(mut m, 368.0, 480.0, true)
+        assert box_of(m, "cam") == Area { x: 432.0, y, w: 608.0, h: 360.0 } && crop_of(m, "cam") == Cut4 { left: 64.0 }
+        for _i in 0u64..2 { let _ = update(mut m, .Undo) }
+        assert m.raw == start
+    }
+    // Turned a quarter, its own left is at the top of the canvas.
+    let m = staged(false)
+    learn(mut m, "engine", isocast.proto.parse_json("{\"sources\":[{\"source\":\"cam\",\"width\":720,\"height\":1280}]}")?)
+    let raw = isocast.proto.setup_patch(m.raw, nest("scenes@a/items@cam", jo([("fit", js("contain")), ("align", js("left")), ("rect", rect_of(400.0, 300.0, 640.0, 640.0))])))
+    apply_show(mut m, raw)
+    let t = fitted(m, "cam", Turned { at: Area { x: 400.0, y: 300.0, w: 640.0, h: 640.0 }, cos: 0.0, sin: 1.0 })
+    assert t.at.w == 360.0 && t.at.h == 640.0 && t.middle() == Spot { x: 720.0, y: 480.0 }
+}
+
+test "a live crop sends its box and its edges together, and Escape clears what it had sent" {
+    let m = staged(true)
+    m.engine_os = "macos"
+    learn(mut m, "engine", isocast.proto.parse_json("{\"sources\":[{\"source\":\"cam\",\"width\":1280,\"height\":720}]}")?)
+    let _ = update(mut m, .PickSource("cam"))
+    cropping(mut m, 7)
+    let first = applies(drag_to(mut m, 420.0, 480.0, false))
+    assert first.len() == 1 && isocast.proto.text(first[0], "message", "") == "Crop Desk camera" && isocast.proto.flag(first[0], "live", false)
+    assert look_up(first[0], "patch/scenes@a/items@cam/crop").encode() == "{\"top\":0,\"left\":40,\"bottom\":0,\"right\":0}" && sent_x(first[0]) == 420
+    let _ = answer(mut m, "apply", "{\"revision\":1}")
+    let back = applies(update(mut m, .Canvas(.Stop)))
+    assert back.len() == 1 && back[0].encode().contains("\"crop\":null") && sent_x(back[0]) == 400
+}
+
+test "a corner's pointer slants the way the corner goes, turned or not, and only over a corner" {
+    let m = staged(false)
+    let _ = update(mut m, .PickSource("cam"))
+    for (i, way) in [(0u64, 1u32), (1u64, 0u32), (2u64, 2u32), (3u64, 0u32), (4u64, 1u32), (6u64, 2u32)] { let _ = update(mut m, .Canvas(.Over(.Some(i)))); assert m.slant() == way }
+    let _ = update(mut m, .Canvas(.Over(.None)))
+    assert m.slant() == 0u32
+    let _ = update(mut m, .Form(.Put { to: "edit:scenes@a/items@cam/style/transform/rotate", value: jn(90i64) }))
+    let _ = update(mut m, .Canvas(.Over(.Some(0u64))))
+    assert m.slant() == 2u32
+    // At an eighth of a turn a corner points straight up and the sides are what slants.
+    let _ = update(mut m, .Form(.Put { to: "edit:scenes@a/items@cam/style/transform/rotate", value: jn(45i64) }))
+    assert m.pointer() is .ResizeNS && m.slant() == 0u32
+    let _ = update(mut m, .Canvas(.Over(.Some(3u64))))
+    assert m.pointer() is .Default && m.slant() == 1u32
+}
+
+/// What the canvas makes of a press at `x`, `y` on the monitor.
+priv fn pressed_at(m: Model, s: Sight, x: f32, y: f32, mods: ui.Mods) -> Option<(bool, u64)> {
+    let r = canvas_input(m, s, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: ui.Rect.new(0.0, 0.0, 960.0, 540.0), mods, time_ns: 0 })
+    if r is .Send(msg) { if msg is .Canvas(.Crop { side, .. }) { return .Some((true, side)) }; if msg is .Canvas(.Press { side, .. }) { return .Some((false, side ?? 99)) } }
+    .None
+}
+
+test "Option only means a crop on a handle; anywhere else a press is a press" {
+    let m = staged(false)
+    let _ = update(mut m, .PickSource("cam"))
+    let s = sight(m, 960.0, 540.0)
+    for (x, y, opt, want) in [(520.0f32, 240.0f32, true, (true, 3u64)), (520.0f32, 240.0f32, false, (false, 3u64)), (200.0f32, 150.0f32, true, (true, 0u64)), (360.0f32, 240.0f32, true, (false, 99u64))] { assert pressed_at(m, s, x, y, ui.Mods { opt }) == .Some(want) }
+}

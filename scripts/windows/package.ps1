@@ -80,6 +80,7 @@ if ($CliTarget -eq 'isocast-ctl') { $executables['isocast.exe'] = "$BloodDir\$Cl
 if ($BloodBundle -eq '1') {
     $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe"
     $executables['isocast-run.exe'] = "$BloodDir\isocast-run.exe"
+    $executables['isocast-projector.exe'] = "$BloodDir\isocast-projector.exe"
 }
 if ($AppTarget -eq 'isocast-ui-blood') {
     $executables['isocast-ui.exe'] = "$BloodDir\$AppTarget.exe"
@@ -185,6 +186,9 @@ if ($sign) {
 }
 foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES')) {
     Copy-Item "$repo\$name" $payload
+}
+if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+    Copy-Item -LiteralPath "$repo\blood\apps\isocast-browser-win\LICENSE-WebView2" -Destination "$payload\LICENSE-WebView2"
 }
 $files = @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object {
     [ordered]@{ name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
