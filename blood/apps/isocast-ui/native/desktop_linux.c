@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -400,7 +401,10 @@ void ish_desktop_open(int32_t fd) {
     pthread_mutex_unlock(&g_out_lock);
 }
 
+void ish_proc_stop_all(void);
+
 void ish_desktop_close(void) {
+    ish_proc_stop_all();
     pthread_mutex_lock(&g_out_lock);
     g_out = -1;
     pthread_mutex_unlock(&g_out_lock);
@@ -481,4 +485,395 @@ void ish_engine_identity(void) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     (void)pthread_create(&th, &attr, engine_identity_worker, NULL);
     pthread_attr_destroy(&attr);
+}
+// --- Projector child process primitives (portable ABI with macOS & Windows). ---
+
+enum { ISH_PROC_MAX = 32 };
+
+typedef struct {
+    int32_t handle;
+    pid_t pid;
+    int stdin_fd;
+    bool active;
+    bool exited;
+    bool stopping;
+    int32_t exit_code;
+} IshProc;
+
+static IshProc g_procs[ISH_PROC_MAX];
+static uint32_t g_proc_gen = 1;
+static pthread_mutex_t g_proc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static IshProc *proc_find_locked(int32_t handle) {
+    if (handle <= 0) return NULL;
+    uint32_t idx = (uint32_t)((handle - 1) & 63);
+    if (idx >= ISH_PROC_MAX) return NULL;
+    IshProc *p = &g_procs[idx];
+    return (p->active && p->handle == handle) ? p : NULL;
+}
+
+uint32_t ish_proc_executable(const uint8_t *path, size_t len) {
+    if (!path || len == 0 || len >= PATH_MAX || memchr(path, 0, len)) return 0u;
+    char buf[PATH_MAX];
+    memcpy(buf, path, len);
+    buf[len] = '\0';
+    return exe_runs(buf) ? 1u : 0u;
+}
+
+typedef struct {
+    int32_t handle;
+    pid_t pid;
+} ProcWaitArg;
+
+static void *proc_reap_worker(void *arg) {
+    ProcWaitArg *wa = (ProcWaitArg *)arg;
+    int32_t handle = wa->handle;
+    pid_t pid = wa->pid;
+    free(wa);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    int32_t code = WIFEXITED(st) ? (int32_t)WEXITSTATUS(st)
+                 : (WIFSIGNALED(st) ? (int32_t)(128 + WTERMSIG(st)) : 1);
+    bool notify = false;
+    int fd_to_close = -1;
+    pthread_mutex_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p) {
+        fd_to_close = p->stdin_fd;
+        p->stdin_fd = -1;
+        p->exited = true;
+        p->exit_code = code;
+        if (p->stopping) p->active = false;
+        else notify = true;
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    if (fd_to_close >= 0) close(fd_to_close);
+    if (notify) {
+        char line[64];
+        snprintf(line, sizeof line, "projector-exit %d %d", handle, code);
+        desk_say(line);
+    }
+    return NULL;
+}
+
+static void *proc_stop_worker(void *arg) {
+    ProcWaitArg *wa = (ProcWaitArg *)arg;
+    int32_t handle = wa->handle;
+    pid_t pid = wa->pid;
+    free(wa);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 25000000 };
+    for (int step = 0; step < 80; step++) {
+        bool gone = false;
+        pthread_mutex_lock(&g_proc_lock);
+        IshProc *q = proc_find_locked(handle);
+        gone = (!q || q->exited);
+        pthread_mutex_unlock(&g_proc_lock);
+        if (gone) return NULL;
+        nanosleep(&ts, NULL);
+    }
+    bool kill_now = false;
+    pthread_mutex_lock(&g_proc_lock);
+    IshProc *q = proc_find_locked(handle);
+    kill_now = (q && !q->exited && q->pid == pid);
+    pthread_mutex_unlock(&g_proc_lock);
+    if (kill_now) kill(pid, SIGKILL);
+    return NULL;
+}
+
+static char *dup_kv(const char *k, const uint8_t *v, size_t vlen) {
+    size_t klen = strlen(k);
+    char *out = malloc(klen + 1u + vlen + 1u);
+    if (!out) return NULL;
+    memcpy(out, k, klen);
+    out[klen] = '=';
+    if (vlen > 0) memcpy(out + klen + 1u, v, vlen);
+    out[klen + 1u + vlen] = '\0';
+    return out;
+}
+
+static void proc_free_vec(char **v) {
+    if (!v) return;
+    for (size_t i = 0; v[i]; i++) free(v[i]);
+    free(v);
+}
+
+static char **proc_build_env(
+    const uint8_t *id, size_t id_len,
+    const uint8_t *sock, size_t sock_len,
+    const uint8_t *prefs, size_t prefs_len)
+{
+    size_t count = 0;
+    if (environ) while (environ[count]) count++;
+    char **envp = calloc(count + 4u, sizeof *envp);
+    if (!envp) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *e = environ[i];
+        if (!strncmp(e, "ISOCAST_ENGINE=", 15)) continue;
+        if (!strncmp(e, "ISOCAST_PROJECTOR_ID=", 21)) continue;
+        if (sock_len > 0 && !strncmp(e, "ISOCAST_SOCKET=", 15)) continue;
+        if (prefs_len > 0 && !strncmp(e, "ISOCAST_UI_PREFS=", 17)) continue;
+        if (!strncmp(e, "ISOCAST_", 8)) {
+            const char *eq = strchr(e, '=');
+            if (eq && eq[1] == '\0') continue;
+        }
+        envp[out] = strdup(e);
+        if (!envp[out]) { proc_free_vec(envp); return NULL; }
+        out++;
+    }
+    if (id_len > 0) {
+        envp[out] = dup_kv("ISOCAST_PROJECTOR_ID", id, id_len);
+        if (!envp[out]) { proc_free_vec(envp); return NULL; }
+        out++;
+    }
+    if (sock_len > 0) {
+        envp[out] = dup_kv("ISOCAST_SOCKET", sock, sock_len);
+        if (!envp[out]) { proc_free_vec(envp); return NULL; }
+        out++;
+    }
+    if (prefs_len > 0) {
+        envp[out] = dup_kv("ISOCAST_UI_PREFS", prefs, prefs_len);
+        if (!envp[out]) { proc_free_vec(envp); return NULL; }
+        out++;
+    }
+    envp[out] = NULL;
+    return envp;
+}
+
+int32_t ish_proc_spawn(
+    const uint8_t *exe, size_t exe_len,
+    const uint8_t *args_nul, size_t args_len,
+    const uint8_t *id, size_t id_len,
+    const uint8_t *socket, size_t socket_len,
+    const uint8_t *prefs, size_t prefs_len)
+{
+    if (!exe || exe_len == 0 || memchr(exe, 0, exe_len)) return 0;
+    if ((id_len > 0 && (!id || memchr(id, 0, id_len))) ||
+        (socket_len > 0 && (!socket || memchr(socket, 0, socket_len))) ||
+        (prefs_len > 0 && (!prefs || memchr(prefs, 0, prefs_len)))) return 0;
+
+    char *exe_s = malloc(exe_len + 1u);
+    if (!exe_s) return 0;
+    memcpy(exe_s, exe, exe_len);
+    exe_s[exe_len] = '\0';
+
+    char *argv_buf[20];
+    size_t argc = 0;
+    argv_buf[argc++] = exe_s;
+    if (args_nul && args_len > 0) {
+        size_t pos = 0;
+        while (pos < args_len && argc < 19) {
+            size_t end = pos;
+            while (end < args_len && args_nul[end] != 0) end++;
+            size_t part = end - pos;
+            char *arg = malloc(part + 1u);
+            if (!arg) {
+                for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+                return 0;
+            }
+            if (part > 0) memcpy(arg, args_nul + pos, part);
+            arg[part] = '\0';
+            argv_buf[argc++] = arg;
+            pos = (end < args_len) ? (end + 1u) : args_len;
+        }
+    }
+    argv_buf[argc] = NULL;
+
+    char **envp = proc_build_env(id, id_len, socket, socket_len, prefs, prefs_len);
+    if (!envp) {
+        for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+        return 0;
+    }
+
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        proc_free_vec(envp);
+        for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+        return 0;
+    }
+    fcntl(sv[1], F_SETFL, fcntl(sv[1], F_GETFL) | O_NONBLOCK);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]); close(sv[1]);
+        proc_free_vec(envp);
+        for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(sv[1]);
+        if (dup2(sv[0], 0) < 0) _exit(127);
+        if (sv[0] > 2) close(sv[0]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, 1);
+            if (devnull > 2) close(devnull);
+        }
+        // Close any inherited descriptors >= 3 that lacked O_CLOEXEC.
+        DIR *dfd = opendir("/proc/self/fd");
+        if (dfd) {
+            int dir_fd = dirfd(dfd);
+            struct dirent *de;
+            while ((de = readdir(dfd)) != NULL) {
+                char *end = NULL;
+                long fd = strtol(de->d_name, &end, 10);
+                if (end && *end == '\0' && fd >= 3 && fd != dir_fd) close((int)fd);
+            }
+            closedir(dfd);
+        } else {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        }
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        execve(exe_s, argv_buf, envp);
+        _exit(127);
+    }
+
+    close(sv[0]);
+    proc_free_vec(envp);
+    for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+
+    int32_t handle = 0;
+    pthread_mutex_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (!g_procs[i].active) {
+            uint32_t gen = g_proc_gen++;
+            if (gen == 0 || gen >= 0x1000000u) { gen = 1; g_proc_gen = 2; }
+            handle = (int32_t)((gen << 6) | i) + 1;
+            g_procs[i] = (IshProc){
+                .handle = handle,
+                .pid = pid,
+                .stdin_fd = sv[1],
+                .active = true,
+                .exited = false,
+                .stopping = false,
+                .exit_code = 0,
+            };
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    if (handle == 0) {
+        close(sv[1]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+
+    ProcWaitArg *wa = malloc(sizeof *wa);
+    if (wa) {
+        wa->handle = handle;
+        wa->pid = pid;
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, proc_reap_worker, wa) != 0) free(wa);
+        pthread_attr_destroy(&attr);
+    }
+    return handle;
+}
+
+uint32_t ish_proc_write(int32_t handle, const uint8_t *data, size_t len) {
+    if (handle <= 0 || (!data && len > 0)) return 0u;
+    if (len == 0) return 1u;
+    pthread_mutex_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    int fd = (p && !p->exited && !p->stopping) ? p->stdin_fd : -1;
+    size_t at = 0;
+    bool ok = (fd >= 0);
+    while (ok && at < len) {
+        ssize_t n = send(fd, data + at, len - at, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) at += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else ok = false;
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    return ok ? 1u : 0u;
+}
+
+int32_t ish_proc_poll_exit(int32_t handle) {
+    if (handle <= 0) return -1;
+    int32_t result = -1;
+    pthread_mutex_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p && p->exited) {
+        result = p->exit_code;
+        p->active = false;
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    return result;
+}
+
+void ish_proc_stop(int32_t handle) {
+    if (handle <= 0) return;
+    int fd = -1;
+    pid_t pid = 0;
+    bool already_exited = false;
+    pthread_mutex_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p) {
+        fd = p->stdin_fd;
+        p->stdin_fd = -1;
+        p->stopping = true;
+        pid = p->pid;
+        already_exited = p->exited;
+        if (already_exited) p->active = false;
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    if (fd >= 0) close(fd);
+    if (pid > 0 && !already_exited) {
+        ProcWaitArg *wa = malloc(sizeof *wa);
+        if (wa) {
+            wa->handle = handle;
+            wa->pid = pid;
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, proc_stop_worker, wa) != 0) free(wa);
+            pthread_attr_destroy(&attr);
+        }
+    }
+}
+
+void ish_proc_stop_all(void) {
+    int fds[ISH_PROC_MAX];
+    size_t nfds = 0;
+    pthread_mutex_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (!g_procs[i].active) continue;
+        g_procs[i].stopping = true;
+        if (g_procs[i].stdin_fd >= 0) {
+            fds[nfds++] = g_procs[i].stdin_fd;
+            g_procs[i].stdin_fd = -1;
+        }
+        if (g_procs[i].exited) g_procs[i].active = false;
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    for (size_t i = 0; i < nfds; i++) close(fds[i]);
+
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 25000000 };
+    for (int step = 0; step < 80; step++) {
+        bool any = false;
+        pthread_mutex_lock(&g_proc_lock);
+        for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+            if (g_procs[i].active && !g_procs[i].exited) { any = true; break; }
+        }
+        pthread_mutex_unlock(&g_proc_lock);
+        if (!any) return;
+        nanosleep(&ts, NULL);
+    }
+
+    pthread_mutex_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (g_procs[i].active && !g_procs[i].exited && g_procs[i].pid > 0) {
+            kill(g_procs[i].pid, SIGKILL);
+        }
+    }
+    pthread_mutex_unlock(&g_proc_lock);
 }

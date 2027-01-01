@@ -21,9 +21,13 @@ pub struct Wizard {
     pub offered: bool = false
     /// The show it's about to replace.
     pub revision: u64 = 0
+    /// Screen chosen through the Linux portal during setup.
+    pub picked: bool = false
+    pub picked_w: u32 = 0
+    pub picked_h: u32 = 0
 }
 
-@derive(Copy) pub enum WizMsg { Open, How(How), Next, Back, Start, Folder }
+@derive(Copy) pub enum WizMsg { Open, How(How), Next, Back, Start, Folder, PickScreen }
 
 /// Whether the engine's show is the one it starts with, before anybody has touched it.
 pub fn untouched(m: Model) -> bool {
@@ -114,7 +118,27 @@ pub fn wizard_update(mut m: Model, mut out: Vec<Cmd>, move msg: WizMsg) {
         .Back => { m.wiz.step = m.wiz.step.saturating_sub(1); m.wiz.failed = "" }
         .Folder => out.push(.Choose { to: "wiz:folder", folder: true })
         .Start => start_wizard(mut m, mut out)
+        .PickScreen => {
+            let src = screen_source_id(m)
+            if !src.is_empty() { request_screen_pick(mut m, mut out, src) }
+        }
     }
+}
+
+/// First display or window source in the live setup, for Linux `screen_pick`.
+pub fn screen_source_id(m: Model) -> str {
+    for src in rows_of(m.raw, "sources") {
+        let kind = isocast.proto.text(src, "kind", "")
+        if kind == "display" || kind == "window" {
+            let id = isocast.proto.text(src, "id", "")
+            if !id.is_empty() { return id }
+        }
+    }
+    ""
+}
+
+priv fn wizard_shows_picker(m: Model) -> bool {
+    m.on_linux() && !m.remote_engine && !screen_source_id(m).is_empty()
 }
 
 priv fn start_wizard(mut m: Model, mut out: Vec<Cmd>) {
@@ -209,7 +233,8 @@ priv fn wizard_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let needs = wizard_needs(m)
     let facts = wizard_facts(m)
     let replaces = m.wiz.step == 2 && !untouched(m)
-    let rows = match m.wiz.step { 0 => WAYS.len.to_f32(), 1 => wizard_devices(m).len().to_f32() + 1.0 + needs.len().to_f32() * 0.8, _ => facts.len().to_f32() }
+    let pick_row = if m.wiz.step == 1 && wizard_shows_picker(m) { 1.0f32 } else { 0.0f32 }
+    let rows = match m.wiz.step { 0 => WAYS.len.to_f32(), 1 => wizard_devices(m).len().to_f32() + 1.0 + pick_row + needs.len().to_f32() * 0.8, _ => facts.len().to_f32() }
     let extra = (if replaces { 28.0 } else { 0.0 }) + (if m.wiz.failed.is_empty() { 0.0 } else { 28.0 })
     // Each step is as tall as what's in it, and the tray grows or shrinks to that.
     let tall = v.spring("guide", 2.0 + 48.0 + rows * WIZ_LINE + extra + GAP + 1.0 + 48.0, SWAP)
@@ -281,6 +306,19 @@ priv fn wizard_kit(m: Model, mut v: ui.View<Msg>, p: Pal, needs: [str]) {
                     permission_tools(m, mut v, p, permit)
                 }
             }
+        }
+    }
+    if wizard_shows_picker(m) {
+        let src = screen_source_id(m)
+        let status = if m.ed.picking == src { "Waiting for a screen\u{2026}" }
+            else if m.wiz.picked && m.wiz.picked_w > 0 && m.wiz.picked_h > 0 { "Sharing ${m.wiz.picked_w}\u{00d7}${m.wiz.picked_h}" }
+            else if m.wiz.picked { "Screen selected" }
+            else { "Choose what to share before testing screen capture." }
+        let tint = if m.wiz.picked && m.ed.picking.is_empty() { p.ink } else { p.dim }
+        v.row("share", ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
+            wizard_label(mut v, p, "Sharing")
+            fill_text(mut v, "say", status, body(), tint)
+            button(mut v, p, "pick-screen", "Choose screen\u{2026}", .Plain, .Hug, FIELD_H, m.ready() && !m.wiz.starting && m.ed.picking.is_empty(), .Wiz(.PickScreen))
         }
     }
     v.row("folder", ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
@@ -358,4 +396,31 @@ test "the guide's three steps end in the call that fits the way chosen" {
     c.revision = 3
     c.pending.clear()
     assert update(mut c, .Wiz(.Start)).is_empty() && !c.wiz.failed.is_empty() && !c.wiz.starting
+}
+
+test "Linux setup guide offers Choose screen when a display or window source exists" {
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        let m = live_model()
+        m.engine_os = "linux"
+        let _ = update(mut m, .Wiz(.Open))
+        let _ = update(mut m, .Wiz(.Next))
+        redraw(mut w, m, mut sh)
+        let step = ui.key("app").child("layer").child("scrim").child("center").child("sheet").child("step")
+        assert w.rect_of(step.child("share").child("pick-screen")).is_some() && findings(w) == 0
+
+        let out = update(mut m, .Wiz(.PickScreen))
+        assert m.ed.picking == "display" && isocast.proto.text(params_of(out, "screen_pick"), "source", "") == "display"
+        let rid = m.pending[m.pending.len() - 1].id
+        let _ = update(mut m, .Reply("{\"id\":$rid,\"result\":{\"source\":\"display\",\"width\":2560,\"height\":1440,\"after_recording\":[]}}"))
+        assert m.ed.picking.is_empty() && m.wiz.picked && m.wiz.picked_w == 2560 && m.wiz.picked_h == 1440
+        redraw(mut w, m, mut sh)
+        assert findings(w) == 0
+
+        // Hidden on non-Linux or remote engines.
+        m.engine_os = "macos"
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(step.child("share")).is_none() && findings(w) == 0
+    }
 }

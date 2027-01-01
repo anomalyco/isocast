@@ -25,6 +25,8 @@ pub struct Editor {
     pub dial: Option<Dial> = .None
     /// Where the picture filter's slider that's held sends its number.
     pub slide: str = ""
+    /// Source currently waiting for the Linux desktop screen-sharing dialog.
+    pub picking: str = ""
 }
 
 @derive(Copy) pub struct Dial { pub id: u64, pub value: f32 }
@@ -32,7 +34,7 @@ pub struct Editor {
 pub enum EdMsg {
     NewScene, Rename(str), Named, Unname, Duplicate(str), DropScene(str), Ask(str),
     Page(Page), Kind(str), Add { label: str, fields: std.json.Value }, Typed, Browse,
-    Open(str), Shut, Raise, Lower, DropSource(str), Snap(str),
+    Open(str), Shut, Raise, Lower, DropSource(str), Snap(str), ScreenPick(str),
     Versions, Takes, Restore(str), Reveal(str), Plugin(str), Turn { id: u64, value: f32, commit: bool },
     Slide { to: str, at: f32, commit: bool },
 }
@@ -282,7 +284,8 @@ priv fn add_source(mut m: Model, mut out: Vec<Cmd>, label: str, fields: std.json
     if sound_kind(kind) && kind != "browser" { p = compose(p, hear(m, id, true), "") }
     if !edit_now(mut m, mut out, p, "Add $name") { return }
     m.sheet = .None
-    m.source_sel = if sound_only(kind) { "" } else { id }
+    m.source_sel = if sound_only(kind) { "" } else { id.clone() }
+    if m.on_linux() && (kind == "display" || kind == "window") { m.ed.open = id.clone() }
     m.note = "Added $name"
 }
 
@@ -809,6 +812,7 @@ pub fn editor_update(mut m: Model, mut out: Vec<Cmd>, move msg: EdMsg) {
         .Lower => restack(mut m, mut out, false)
         .DropSource(id) => drop_source(mut m, mut out, id)
         .Snap(to) => { commit_typing(mut m, mut out); snap(mut m, mut out, to) }
+        .ScreenPick(id) => request_screen_pick(mut m, mut out, id)
         .Versions => { m.sheet = .History; m.ed.failed = ""; versions(mut m, mut out) }
         .Takes => { m.sheet = .Takes; m.ed.failed = ""; cut_seen(mut m); wonder(mut m, mut out, "list_projects", jo([("limit", jn(50u64))])) }
         .Restore(id) => { if m.mode is .Demo { m.note = "The sample show has no engine to do that" } else if !editing(m) { m.redo_ids.clear(); m.undid = false; call(mut m, mut out, "history_restore", jo([("version", js(id))])) } }
@@ -963,6 +967,18 @@ priv fn need_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
 }
 
 priv fn device_rows(m: Model, mut v: ui.View<Msg>, p: Pal, kind: str, group: str) {
+    if m.on_linux() && (kind == "display" || kind == "window") && rows_of(m.told("devices"), group).is_empty() {
+        let label = if kind == "window" { "Window" } else { "Display" }
+        let detail = if kind == "window" { "Choose window after adding" } else { "Choose screen after adding" }
+        let fields = if kind == "window" { jo([("app", js(""))]) } else { jo([("display", js("main"))]) }
+        let st = row_fill(mut v, p, v.scope_id().child("portal"), "hot-portal", false)
+        v.row("portal", ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+            one_line(mut v, "name", label, 320.0, body(), p.ink)
+            say(mut v, "about", detail, body(), p.dim)
+        }
+        v.on_click(.Ed(.Add { label: label.clone(), fields }))
+        return
+    }
     let all = m.told("devices")
     let rows = rows_of(all, group)
     if rows.is_empty() {
@@ -1061,11 +1077,22 @@ priv fn source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.jso
         }
         "mic" | "microphone" | "audio_input" => side_row(mut v, p, "device", "Input") { mut v => pop(mut v, p, "pick", device_name(m, "microphones", isocast.proto.text(row, "device", ""), "System default"), SIDE_CONTROL, "edit:$at/device") }
         "display" => {
+            if m.on_linux() { linux_share_row(m, mut v, p, id, false) }
             let key = if isocast.proto.text(row, "device", "").is_empty() { "display" } else { "device" }
-            side_row(mut v, p, "device", "Display") { mut v => pop(mut v, p, "pick", device_name(m, "displays", isocast.proto.text(row, key, ""), "Main display"), SIDE_CONTROL, "display:$id/$key") }
+            if !m.on_linux() || !rows_of(m.told("devices"), "displays").is_empty() {
+                side_row(mut v, p, "device", "Display") { mut v => pop(mut v, p, "pick", device_name(m, "displays", isocast.proto.text(row, key, ""), "Main display"), SIDE_CONTROL, "display:$id/$key") }
+            }
             side_row(mut v, p, "cursor", "Pointer") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "cursor", true), "edit:$at/cursor") }
         }
-        "window" => side_row(mut v, p, "device", "Window") { mut v => pop(mut v, p, "pick", isocast.proto.text(row, "title", isocast.proto.text(row, "app", "Pick a window")), SIDE_CONTROL, "window:$id") }
+        "window" => {
+            if m.on_linux() { linux_share_row(m, mut v, p, id, true) }
+            else {
+                let win_lbl = isocast.proto.text(row, "title", "")
+                if win_lbl.is_empty() { win_lbl = isocast.proto.text(row, "app", "") }
+                if win_lbl.is_empty() { win_lbl = "Pick a window" }
+                side_row(mut v, p, "device", "Window") { mut v => pop(mut v, p, "pick", win_lbl, SIDE_CONTROL, "window:$id") }
+            }
+        }
         "application_audio" | "app_audio" => side_row(mut v, p, "device", "App") { mut v => pop(mut v, p, "pick", device_name(m, "audio_apps", isocast.proto.text(row, "app", ""), "Pick an app"), SIDE_CONTROL, "edit:$at/app") }
         "browser" => {
             side_row(mut v, p, "page", "Address") { mut v => entry(m, mut v, p, "field", "example.com", isocast.proto.text(row, "url", isocast.proto.text(row, "file", "")), .Fill, "page:$id") }
@@ -1822,4 +1849,77 @@ test "a picture filter's slider moves the number as it goes, asks the engine for
     assert d.undo.len() == n + 1 && plain(isocast.proto.get(effects_of(d, "camera")[0], "hue_shift")) == "144"
     let _ = update(mut d, .Undo)
     assert plain(isocast.proto.get(effects_of(d, "camera")[0], "hue_shift")) == "0"
+}
+
+/// Starts the Linux desktop sharing dialog (`screen_pick`) for a display or window source.
+pub fn request_screen_pick(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if id.is_empty() { return }
+    if m.remote_engine { m.note = "Choose on the engine's desktop."; return }
+    if !m.ed.picking.is_empty() { return }
+    if m.mode is .Demo { m.note = "Screen sharing needs a live Linux engine"; return }
+    if !m.connected { m.note = "The engine is offline"; return }
+    m.ed.picking = id.clone()
+    call(mut m, mut out, "screen_pick", jo([("source", js(id))]))
+}
+
+priv fn linux_share_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, is_window: bool) {
+    let label = if is_window { "Choose window\u{2026}" } else { "Choose screen\u{2026}" }
+    side_row(mut v, p, "share", "Sharing") { mut v =>
+        if m.remote_engine {
+            fill_text(mut v, "say", "Choose on the engine's desktop.", body(), p.dim)
+        } else if m.ed.picking == id {
+            fill_text(mut v, "say", "Waiting for the sharing dialog\u{2026}", body(), p.dim)
+        } else {
+            button(mut v, p, "pick", label, .Plain, .Hug, FIELD_H, m.ready() && m.ed.picking.is_empty(), .Ed(.ScreenPick(id.clone())))
+        }
+    }
+}
+
+test "Linux display and window sources offer screen_pick in the inspector and handle replies" {
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        let m = live_model()
+        m.engine_os = "linux"
+        m.raw = isocast.proto.setup_patch(m.raw, jo([
+            ("sources", ja([jo([("id", js("win-1")), ("kind", js("window")), ("name", js("Editor")), ("app", js(""))])])),
+            ("scenes", ja([jo([("id", js(m.edited())), ("items", ja([jo([("source", js("win-1")), ("visible", jn(true))])]))])])),
+        ]))
+        let _ = update(mut m, .Ed(.Open("display")))
+        redraw(mut w, m, mut sh)
+        let list = ui.key("app").child("side").child("box").child("in").child("col").child("rows")
+        assert w.rect_of(list.child("share").child("pick")).is_some() && findings(w) == 0
+
+        // Clicking Choose screen sends screen_pick and enters waiting state.
+        let out = update(mut m, .Ed(.ScreenPick("display")))
+        assert m.ed.picking == "display" && out.len() == 1
+        assert isocast.proto.text(params_of(out, "screen_pick"), "source", "") == "display"
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("share").child("say")).is_some() && findings(w) == 0
+
+        // Reply with dimensions clears picking and refreshes status.
+        let rid = m.pending[m.pending.len() - 1].id
+        let done = update(mut m, .Reply("{\"id\":$rid,\"result\":{\"source\":\"display\",\"width\":1920,\"height\":1080,\"after_recording\":[]}}"))
+        assert m.ed.picking.is_empty() && m.note == "Sharing 1920\u{00d7}1080" && done.any { c => c is .Call { method: "status", .. } }
+
+        // Window source also offers the sharing button; after_recording shows toast.
+        let _ = update(mut m, .Ed(.Open("win-1")))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("share").child("pick")).is_some() && findings(w) == 0
+        let _ = update(mut m, .Ed(.ScreenPick("win-1")))
+        let wid = m.pending[m.pending.len() - 1].id
+        let _ = update(mut m, .Reply("{\"id\":$wid,\"result\":{\"source\":\"win-1\",\"after_recording\":[\"win-1\"]}}"))
+        assert m.ed.picking.is_empty() && m.note == "The source will switch when recording stops."
+
+        // Remote engine shows plain desktop hint instead of an active button.
+        m.remote_engine = true
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("share").child("pick")).is_none() && w.rect_of(list.child("share").child("say")).is_some() && findings(w) == 0
+
+        // Non-Linux engines do not show the Linux sharing row.
+        m.remote_engine = false
+        m.engine_os = "macos"
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("share")).is_none() && findings(w) == 0
+    }
 }

@@ -117,6 +117,9 @@ priv struct App {
     win_h: u32 = 540
     is_fullscreen: bool = false
     is_minimized: bool = false
+    window_visible: bool = true
+    atlas_mode: bool = false
+    atlas_fallback: bool = false
     has_initial_geom: bool = false
     resize_at_ns: u64 = 0
     away_at_ns: u64 = 0
@@ -269,9 +272,68 @@ priv fn App.sync_tiles(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
     }
     MacHost.relayout()
 
+    let use_atlas = multi && !a.atlas_fallback
+    a.atlas_mode = use_atlas
+    if use_atlas {
+        let atlas_target = if !a.cfg.spec.id.is_empty() {
+            "projector:${a.cfg.spec.id}"
+        } else {
+            "multiview:${a.cfg.spec.layout.name()}"
+        }
+        let atlas_fb = if !a.cfg.spec.id.is_empty() { "__multiview__" } else { "" }
+        let max_fps: u32 = 15
+        for i in 0..count {
+            if a.plans[i].fps > max_fps { max_fps = a.plans[i].fps }
+            MacHost.tile_set_message(i.to_u32(), a.plans[i].placeholder)
+            if (a.plans[i].role is .Empty) || a.plans[i].target.is_empty() {
+                MacHost.tile_set_surface(i.to_u32(), 0)
+            }
+        }
+        let packed = MacHost.window_pixel_size()
+        let pw = (packed >> 32).to_u32()
+        let ph_px = (packed & 0xFFFFFFFF).to_u32()
+        let f0 = std.mem.replace(mut a.feeds[0], Feed.new(0, a.cfg.slots, a.cfg.color_space))
+        f0.is_program = true
+        f0.want_w = if pw < 16 { 16 } else { pw }
+        f0.want_h = if ph_px < 16 { 16 } else { ph_px }
+        f0.want_fps = max_fps
+        if f0.target != atlas_target {
+            f0.close(true)
+            for k in 1..count { MacHost.tile_set_surface(k.to_u32(), 0) }
+            f0.target = atlas_target
+            f0.fallback_target = atlas_fb
+            f0.is_atlas = false
+            f0.atlas_refused = false
+            f0.backoff_ms = 0
+            f0.retry_at_ns = 0
+            f0.ever_presented = false
+            f0.ever_connected = false
+            f0.last_error = ""
+            if !a.paused {
+                f0.connect(a.cfg.socket, now_ns, mut a.stats)
+            }
+        } else if !a.paused {
+            f0.send_want_updates(now_ns, mut a.stats)
+        }
+        a.feeds[0] = f0
+        for i in 1..MAX_TILES {
+            let f = std.mem.replace(mut a.feeds[i], Feed.new(i.to_u32(), a.cfg.slots, a.cfg.color_space))
+            if !f.target.is_empty() || f.fd >= 0 {
+                f.close(false)
+                f.target = ""
+                f.fallback_target = ""
+            }
+            a.feeds[i] = f
+        }
+        return
+    }
+
     for i in 0..MAX_TILES {
         if i < count {
-            let target = a.plans[i].target.clone()
+            let raw_target = a.plans[i].target.clone()
+            let owned_single = !multi && i == 0 && !a.cfg.spec.id.is_empty() && !raw_target.is_empty()
+            let target = if owned_single { "projector:${a.cfg.spec.id}" } else { raw_target.clone() }
+            let fb = if owned_single { raw_target.clone() } else { "" }
             let is_prog = a.plans[i].is_program
             let fps = a.plans[i].fps
             let ph = a.plans[i].placeholder.clone()
@@ -280,12 +342,15 @@ priv fn App.sync_tiles(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
             let ph_px = (packed & 0xFFFFFFFF).to_u32()
             let f = std.mem.replace(mut a.feeds[i], Feed.new(i.to_u32(), a.cfg.slots, a.cfg.color_space))
             f.is_program = is_prog
+            f.is_atlas = false
             f.want_w = if pw < 16 { 16 } else { pw }
             f.want_h = if ph_px < 16 { 16 } else { ph_px }
             f.want_fps = fps
-            if f.target != target {
+            let same_feed = f.target == target || (!fb.is_empty() && f.target == fb && f.fallback_target.is_empty())
+            if !same_feed {
                 f.close(true)
                 f.target = target
+                f.fallback_target = fb
                 f.backoff_ms = 0
                 f.retry_at_ns = 0
                 f.ever_presented = false
@@ -306,6 +371,7 @@ priv fn App.sync_tiles(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
             if !f.target.is_empty() || f.fd >= 0 {
                 f.close(true)
                 f.target = ""
+                f.fallback_target = ""
                 f.set_message("")
             }
             a.feeds[i] = f
@@ -320,8 +386,8 @@ priv fn App.apply_resize(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost }
     let count = a.plans.len()
     for f in mut a.feeds {
         let i = f.tile_idx.to_u64()
-        if i >= count || f.target.is_empty() { continue }
-        let packed = MacHost.tile_pixel_size(f.tile_idx)
+        if (a.atlas_mode && i > 0) || (!a.atlas_mode && i >= count) || f.target.is_empty() { continue }
+        let packed = if a.atlas_mode { MacHost.window_pixel_size() } else { MacHost.tile_pixel_size(f.tile_idx) }
         let pw = (packed >> 32).to_u32()
         let ph = (packed & 0xFFFFFFFF).to_u32()
         f.want_w = if pw < 16 { 16 } else { pw }
@@ -331,18 +397,74 @@ priv fn App.apply_resize(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost }
     a.stats = st
 }
 
+priv fn App.clear_all_tiles(mut a: App) needs { std.os.Libc, MacHost } {
+    let st = std.mem.replace(mut a.stats, Stats {})
+    for i in 0..a.plans.len() {
+        MacHost.tile_set_surface(i.to_u32(), 0)
+    }
+    for f in mut a.feeds {
+        f.discard_staged(mut st)
+    }
+    a.stats = st
+    a.flush_next_tx = true
+}
+
+priv fn feed_follows_cover(f: Feed) -> bool {
+    if f.is_program || f.has_cover_tags || f.is_atlas { return true }
+    f.target.starts_with("scene:") || f.target.contains("-scene:")
+}
+
+/// Clears only feeds that follow Cover. For daemons without per-frame cover
+/// tags (the Rust engine), closes and reconnects cleared feeds so any queued
+/// pre-Cover frames are discarded AND a still Cover scene immediately sends a
+/// first frame, while still preview and source feeds stay visible untouched.
+priv fn App.clear_cover_feeds(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if a.atlas_mode {
+        a.clear_all_tiles()
+        return
+    }
+    let st = std.mem.replace(mut a.stats, Stats {})
+    let sock = a.cfg.socket.clone()
+    let paused = a.paused
+    let cleared_any = false
+    for f in mut a.feeds {
+        if f.target.is_empty() || !feed_follows_cover(f) { continue }
+        cleared_any = true
+        if f.has_cover_tags {
+            MacHost.tile_set_surface(f.tile_idx, 0)
+            f.discard_staged(mut st)
+        } else {
+            f.close(true)
+            if !paused {
+                f.backoff_ms = 0
+                f.retry_at_ns = 0
+                f.connect(sock, now_ns, mut st)
+            }
+        }
+    }
+    a.stats = st
+    if cleared_any { a.flush_next_tx = true }
+}
+
 priv fn App.pause_feeds(mut a: App, clear_program: bool) needs { std.os.Libc, MacHost } {
     a.away_at_ns = 0
     a.commit_at_ns = 0
     if a.paused {
         if clear_program {
-            for f in mut a.feeds {
-                if f.is_program { MacHost.tile_set_surface(f.tile_idx, 0) }
+            if a.atlas_mode {
+                for i in 0..a.plans.len() { MacHost.tile_set_surface(i.to_u32(), 0) }
+            } else {
+                for f in mut a.feeds {
+                    if f.is_program { MacHost.tile_set_surface(f.tile_idx, 0) }
+                }
             }
         }
         return
     }
     a.paused = true
+    if clear_program && a.atlas_mode {
+        for i in 0..a.plans.len() { MacHost.tile_set_surface(i.to_u32(), 0) }
+    }
     for f in mut a.feeds {
         if f.fd >= 0 || !(f.phase is .Idle) {
             f.close(clear_program && f.is_program)
@@ -359,8 +481,8 @@ priv fn App.resume_feeds(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost }
     let count = a.plans.len()
     for f in mut a.feeds {
         let i = f.tile_idx.to_u64()
-        if i >= count || f.target.is_empty() { continue }
-        let packed = MacHost.tile_pixel_size(f.tile_idx)
+        if (a.atlas_mode && i > 0) || (!a.atlas_mode && i >= count) || f.target.is_empty() { continue }
+        let packed = if a.atlas_mode { MacHost.window_pixel_size() } else { MacHost.tile_pixel_size(f.tile_idx) }
         let pw = (packed >> 32).to_u32()
         let ph = (packed & 0xFFFFFFFF).to_u32()
         f.want_w = if pw < 16 { 16 } else { pw }
@@ -384,6 +506,10 @@ priv fn App.on_cover_changed(mut a: App, rev: u64, on: bool, scene: str, now_ns:
             a.cover_on_ns = now_ns
             a.cover_blanked_ns = 0
             a.cover_cycled = false
+            // Clear only Cover-following feeds immediately (and reconnect feeds
+            // without cover_tags so still Cover scenes always send a first frame
+            // while still preview and source feeds stay visible).
+            a.clear_cover_feeds(now_ns)
         }
         a.flush_next_tx = true
         if a.paused || a.away_at_ns != 0 {
@@ -537,9 +663,17 @@ priv fn App.on_rpc_line(mut a: App, line: [u8], now_ns: u64) -> bool needs { std
         let c = std.json.Cursor.new(line)
         let .Some(res) = c.opt_field("result")? else { return false }
         if kind is .Status {
+            let was_cover = a.session.cover_on
             let ok = apply_status_result(mut a.session, res)
             if ok {
                 a.has_status = true
+                if a.session.cover_on && !was_cover {
+                    a.cover_urgent_until_ns = now_ns + COVER_URGENT_NS
+                    a.cover_on_ns = now_ns
+                    a.cover_blanked_ns = 0
+                    a.cover_cycled = false
+                    a.clear_cover_feeds(now_ns)
+                }
                 if a.session.cover_on && (a.paused || a.away_at_ns != 0) {
                     a.pause_feeds(true)
                     a.flush_next_tx = true
@@ -603,12 +737,23 @@ priv fn App.on_rpc_readable(mut a: App, now_ns: u64) needs { std.os.Libc, std.sy
 
 priv fn App.apply_controller(mut a: App, move upd: ControllerUpdate, now_ns: u64) needs { std.os.Libc, std.sys.Fs, MacHost } {
     let first = !a.has_spec
+    let old_mode = a.cfg.spec.mode
     let moved = first || a.cfg.spec.placement != upd.spec.placement
     let content_changed = first || !a.cfg.spec.same_content(upd.spec)
     let need_report = moved || !upd.spec.shown
     a.display_ids = upd.display_ids
     a.cfg.spec = upd.spec
     a.has_spec = true
+    let want_keep = a.cfg.cli_keep_running || a.cfg.spec.keep_running_when_hidden
+    a.cfg.keep_running_when_hidden = want_keep
+    if want_keep && a.paused {
+        a.resume_feeds(now_ns)
+    } else if !want_keep && !a.window_visible && !a.paused {
+        a.pause_feeds(a.session.cover_on)
+    }
+    if ((a.cfg.spec.mode is .Blackout | .Clear) && (first || old_mode != a.cfg.spec.mode)) || (content_changed && a.atlas_mode) {
+        a.clear_all_tiles()
+    }
     if moved {
         if !a.cfg.spec.placement.fullscreen {
             let _ = MacHost.set_fullscreen(0, "", 1)
@@ -681,15 +826,16 @@ priv fn App.report_placement(mut a: App, now_ns: u64) needs { std.os.Libc, MacHo
     let is_fs = a.place_rect[4] > 0.5
     let raw_disp: [u8] = a.place_disp
     let disp = std.bytes.to_str(raw_disp[0..dn]) ?? ""
-    // Preserve daemon's display id spelling when present.
+    // Preserve daemon's display id spelling when present (matches ColorSync UUIDs
+    // and decimal CoreGraphics display IDs from the Blood engine).
     for i in 0..a.display_ids.len() {
-        if std.text.eq_ignore_ascii_case(a.display_ids[i], disp) {
+        if std.text.eq_ignore_ascii_case(a.display_ids[i], disp) || MacHost.match_display(a.display_ids[i]) != 0 {
             disp = a.display_ids[i].clone()
             break
         }
     }
     if is_fs && a.cfg.spec.placement.fullscreen && !a.cfg.spec.placement.display.is_empty() {
-        if !std.text.eq_ignore_ascii_case(disp, a.cfg.spec.placement.display) {
+        if !std.text.eq_ignore_ascii_case(disp, a.cfg.spec.placement.display) && MacHost.match_display(a.cfg.spec.placement.display) == 0 {
             return
         }
     }
@@ -810,6 +956,7 @@ priv fn App.handle_event(mut a: App, kind: u64, ea: u64, eb: u64, ec: u64, now_n
             }
         }
     } else if kind == EV_VISIBILITY {
+        a.window_visible = ea != 0
         // Only suppress visibility-driven suspension; Cover and quit stay live.
         if a.cfg.keep_running_when_hidden { return }
         if ea == 0 {
@@ -906,9 +1053,13 @@ priv fn App.cycle_cover_pinned(mut a: App, committed_seq: u64, now_ns: u64) need
     }
     if !any_pinned { return }
     if need_blank_wait && a.cover_blanked_ns == 0 {
-        for f in a.feeds {
-            if f.is_program && f.last_present_ns < cov_ns {
-                MacHost.tile_set_surface(f.tile_idx, 0)
+        if a.atlas_mode {
+            for i in 0..a.plans.len() { MacHost.tile_set_surface(i.to_u32(), 0) }
+        } else {
+            for f in a.feeds {
+                if f.is_program && f.last_present_ns < cov_ns {
+                    MacHost.tile_set_surface(f.tile_idx, 0)
+                }
             }
         }
         a.stats.commits = MacHost.tx_commit(1)
@@ -991,9 +1142,13 @@ priv fn App.maybe_commit(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost }
     let any_presented = false
     let st = std.mem.replace(mut a.stats, Stats {})
     for f in mut a.feeds {
-        if f.has_staged && f.flush_staged(now_ns, mut st) {
-            any_presented = true
+        if !f.has_staged { continue }
+        let ok = if a.atlas_mode && f.tile_idx == 0 && f.is_atlas {
+            f.flush_staged_atlas(a.plans, now_ns, mut st)
+        } else {
+            f.flush_staged(now_ns, mut st)
         }
+        if ok { any_presented = true }
     }
     a.stats = st
     let post_tx = MacHost.tx_pending()
@@ -1062,22 +1217,34 @@ priv fn App.run(mut a: App) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, MacH
         if (rmask & (1 << TAG_RPC.to_u64())) != 0 { a.on_rpc_readable(now_ns) }
 
         let update_aspect = a.has_spec && (a.cfg.spec.view is .Source)
+        let cover_on = a.session.cover_on
+        let proj_mode = a.cfg.spec.mode
         let st = std.mem.replace(mut a.stats, Stats {})
         let paused = a.paused
         let need_tick = false
+        let fall_back_atlas = false
         for f in mut a.feeds {
             if f.target.is_empty() { continue }
             let bit: u64 = 1 << f.tile_idx.to_u64()
             if (wmask & bit) != 0 { f.on_writable(now_ns, mut st) }
             if !f.retired.is_empty() { f.reap_retired(committed_seq, now_ns, mut st) }
             if (rmask & bit) != 0 {
-                f.on_readable(update_aspect, now_ns, mut st)
+                f.on_readable(FeedReadOpts { update_aspect, cover_on, mode: proj_mode }, now_ns, mut st)
+                if f.atlas_refused {
+                    f.atlas_refused = false
+                    fall_back_atlas = true
+                }
             }
             if !paused && ((f.phase is .Idle) || (f.phase is .Backoff && now_ns >= f.retry_at_ns) || (f.withdrawn_gen != 0 && now_ns >= f.withdrawn_at_ns + WITHDRAWN_TIMEOUT_NS)) {
                 need_tick = true
             }
         }
         a.stats = st
+        if fall_back_atlas && a.atlas_mode {
+            a.atlas_fallback = true
+            a.atlas_mode = false
+            a.sync_tiles(now_ns)
+        }
 
         a.tick_control(now_ns)
         if a.session.cover_on && !a.paused && !a.cover_cycled && a.cover_on_ns > 0 && now_ns >= a.cover_on_ns + COVER_PIN_WAIT_NS {

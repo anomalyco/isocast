@@ -28,6 +28,8 @@ pub struct App {
     pub copy: str = ""
     /// A pairing invitation on its way there, wiped once it's been handed over.
     pub invite: str = ""
+    /// Supervised local projector helper windows.
+    pub proj: ProjectorSupervisor = ProjectorSupervisor {}
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
@@ -117,17 +119,18 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
 
 /// Lets go of a connection that's over, and has the engine started again unless it keeps going away.
-priv fn drop_link(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop } {
+priv fn drop_link(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     a.fd = -1
     a.inbox = std.bytes.Bytes.new()
     a.outbox = std.bytes.Bytes.new()
+    stop_projectors_async(mut a.proj)
     let again = lose_engine(mut a.model)
     close_link(move link.take())
     if again { UiDesktop.start_engine(a.model.socket) }
 }
 
 /// Connects to an engine that's listening by now: one just started, or one this window outlived.
-pub fn relink(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop } {
+pub fn relink(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     if link.is_some() || !(a.model.mode is .Live) || a.model.socket.is_empty() { return }
     let .Ok(l) = try connect(a.model.socket) else { return }
     a.fd = l.raw()
@@ -149,7 +152,7 @@ priv fn close_link(move link: Option<Link>) needs { std.os.Libc, WinPipe } {
 }
 
 /// Runs the reducer's commands; true when one of them asks to quit.
-pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool needs { std.os.Libc, WinPipe, UiDesktop } {
+pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     let quit = false
     for c in move out {
         match move c {
@@ -178,7 +181,7 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
 priv const OUTBOX_MAX: u64 = 8388608
 
 /// Sends what's waiting. A daemon too busy to read never holds up a frame: the rest waits its turn.
-pub fn flush(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop } {
+pub fn flush(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     while !a.outbox.is_empty() {
         let sent: Result<u64, std.os.Errno> = if link is .Some(l) { try local_send(l.fd, a.outbox.view_of()) } else { .Ok(a.outbox.len()) }
         match sent {
@@ -200,12 +203,15 @@ pub fn keep_layouts(mut a: App) needs { std.sys.Fs, WinPipe } {
 
 /// Puts changed preferences in their file, for a projector to read at once. A file that can't be
 /// read as preferences is left as it is.
-pub fn keep_prefs(mut a: App) needs { std.sys.Fs, WinPipe } {
-    if !a.prefs_due { return }
+pub fn keep_prefs(mut a: App) -> Vec<Cmd> needs { std.sys.Fs, std.sys.Env, WinPipe, UiDesktop, ProjectorHost } {
+    let out: Vec<Cmd> = []
+    if !a.prefs_due { return out }
     a.prefs_due = false
-    if a.prefs.is_empty() { return }
+    if a.prefs.is_empty() { return out }
     let why = try save_prefs(a.prefs, a.model.prefs)
     if why is .Err(e) { a.model.set.failed = "Can't save to $PREFS_FILE: ${e.message}" }
+    else { sync_projector_windows(mut a.proj, mut a.model, mut out, a.prefs, true) }
+    out
 }
 
 priv fn save_prefs(path: str, p: Prefs) needs { std.sys.Fs, WinPipe } fails { isocast.proto.RpcError } {
@@ -293,7 +299,7 @@ priv fn drain(mut inbox: std.bytes.Bytes, link: Option<Link>) -> bool needs { st
 }
 
 /// Drains the engine's socket and feeds each complete line to the reducer.
-pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop } {
+pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     let closed = drain(mut a.inbox, link)
     let quit = false
     for line in move take_lines(mut a.inbox) {
@@ -305,10 +311,16 @@ pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc
 }
 
 /// The same for what the menus, the Dock and an engine being started had to say.
-priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop } {
+priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
     if drain(mut a.events, desktop) { a.wake = -1 }
     let quit = false
     for line in move take_lines(mut a.events) {
+        if parse_projector_exit(line) is .Some((h, code)) {
+            let out: Vec<Cmd> = []
+            handle_projector_exit(mut a.proj, mut a.model, mut out, h, code)
+            quit = send_all(mut a, mut link, move out) || quit
+            continue
+        }
         let out = update(mut a.model, .Desktop(line))
         quit = send_all(mut a, mut link, move out) || quit
     }
@@ -316,7 +328,7 @@ priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) 
 }
 
 /// Asks for the files the reducer wants, and puts what's picked where it goes.
-pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ui.desktop.Host } {
+pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ui.desktop.Host, ProjectorHost } {
     for x in std.mem.take(mut a.asks) {
         match x {
             .Choose { to, folder } => {
@@ -339,7 +351,7 @@ pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, U
     }
 }
 
-priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, WinPipe, std.sys.Clock, std.sys.Fs, UiDesktop, ui.desktop.Host } {
+priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, WinPipe, std.sys.Clock, std.sys.Env, std.sys.Fs, UiDesktop, ui.desktop.Host, ProjectorHost } {
     a.model.now_ms = wall_ms()
     // The typing can have gone out with something else before its timer got here.
     if msg is .Form(.Commit) && !a.model.typing_soon() { return }
@@ -353,8 +365,15 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         let out = update(mut a.model, move msg)
         send_all(mut a, mut link, move out)
     }
+    let polled: Vec<Cmd> = []
+    poll_projector_exits(mut a.proj, mut a.model, mut polled)
+    if !polled.is_empty() { quit = send_all(mut a, mut link, move polled) || quit }
     grant(mut a, mut link)
-    keep_prefs(mut a)
+    let pref_cmds = keep_prefs(mut a)
+    if !pref_cmds.is_empty() { quit = send_all(mut a, mut link, move pref_cmds) || quit }
+    let proj_cmds: Vec<Cmd> = []
+    sync_projector_windows(mut a.proj, mut a.model, mut proj_cmds, a.prefs, false)
+    if !proj_cmds.is_empty() { quit = send_all(mut a, mut link, move proj_cmds) || quit }
     flush(mut a, mut link)
     if quit { cmds.quit() }
     if keep { keep_layouts(mut a) }
@@ -415,9 +434,11 @@ priv fn copy_invite(mut a: App, put: |str| -> bool) {
     std.text.zeroize(mut code)
 }
 
-priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host } {
+priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host, ProjectorHost } {
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
-    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), engine: .Starting, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    let eng_env = std.sys.Env.var("ISOCAST_ENGINE") ?? ""
+    let is_remote = !eng_env.is_empty() && eng_env != "local"
+    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), engine: .Starting, remote_engine: is_remote, templates: isocast.templates.list(), now_ms: wall_ms() } } }
     if demo_only { prime(mut a.model) }
     a.layouts = layouts_path(!demo_only)
     if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
@@ -494,6 +515,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
     }
+    stop_all_projectors(mut a.proj)
     keep_layouts(mut a)
     UiDesktop.close()
     if a.model.native { UiSurfaceHost.detach() }
@@ -752,6 +774,9 @@ priv fn detail_screens() -> Vec<(str, Model)> {
     out.push(("camera-off", off.clone()))
     off.desk.daylight = true
     out.push(("camera-off-daylight", move off))
+    let linux_share = after([.PickSource("display"), .Ed(.Open("display"))])
+    linux_share.engine_os = "linux"
+    out.push(("linux-share", move linux_share))
     out
 }
 
@@ -884,7 +909,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     if !snapshot.is_empty() {
         return provide { ui.WindowHost, MacDesktop, UiDesktop.Mac } { snapshots(snapshot) }
     }
-    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only) }
+    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ProjectorHost.Native, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only) }
 }
 
 test "request lines are JSON-RPC 2.0 with an id and one newline" {
@@ -903,7 +928,7 @@ test "partial lines wait in the inbox for the rest" {
 }
 
 test "a socket round trip: calls go out as lines and replies update the model" {
-    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop } {
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop } {
         let (near, far) = local_pair()?
         let a = App { model: Model { templates: isocast.templates.list() } }
         let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
@@ -932,7 +957,7 @@ test "a socket round trip: calls go out as lines and replies update the model" {
 }
 
 test "a daemon that stops reading holds up nothing, and gets every request once it reads again" {
-    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop } {
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop } {
         let (near, far) = local_pair()?
         let a = App { model: Model { mode: .Live } }
         let link: Option<Link> = .Some(Link { fd: near, path: "pair" })
@@ -955,7 +980,7 @@ test "a daemon that stops reading holds up nothing, and gets every request once 
 }
 
 test "an invitation is copied whole, a clipboard that won't take it is said by its own window, and cancelling still names it" {
-    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop } {
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop } {
         let a = App { model: Model { mode: .Live, connected: true, now_ms: 1000 } }
         a.model.remote.enabled = true
         a.model.set.bug = Bug { path: "/l/isocast-7.zip", copied: true }
@@ -1014,15 +1039,15 @@ test "layouts are written whole, for their owner only, and open again as they we
     }
 }
 
-priv fn pick_pref(mut a: App, key: str, value: str) needs { std.os.Libc, std.sys.Fs, WinPipe, UiDesktop } {
+priv fn pick_pref(mut a: App, key: str, value: str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, WinPipe, UiDesktop, ProjectorHost } {
     let link: Option<Link> = .None
     let _ = send_all(mut a, mut link, update(mut a.model, .Form(.Put { to: "prefs:$key", value: js(value) })))
     close_link(move link)
-    keep_prefs(mut a)
+    let _ = keep_prefs(mut a)
 }
 
 test "preferences are written at once for the projector, and a file they can't be put in is left alone" {
-    provide { std.os.Libc, std.sys.Host, WinPipe, UiDesktop.Noop } {
+    provide { std.os.Libc, std.sys.Host, WinPipe, UiDesktop.Noop, ProjectorHost.Noop } {
         let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/isocast-ui-prefs-${std.time.wall_ns()}"
         let a = App { model: demo(), prefs: "$dir/deep/$PREFS_FILE" }
         pick_pref(mut a, "projector_rate", "15")
@@ -1075,7 +1100,7 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 124
+    assert s.len() == 125
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live

@@ -314,8 +314,10 @@ static NSScreen *find_screen(NSString *spec, bool strict_id) {
         CGDirectDisplayID did = screen_display_id(s);
         NSString *uuid = display_uuid_string(did);
         NSString *tag = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+        NSString *dec = [NSString stringWithFormat:@"%u", (unsigned)did];
         if ([uuid caseInsensitiveCompare:spec] == NSOrderedSame ||
-            [tag caseInsensitiveCompare:spec] == NSOrderedSame) {
+            [tag caseInsensitiveCompare:spec] == NSOrderedSame ||
+            [dec isEqualToString:spec]) {
             if (found) return nil; // ambiguous
             found = s;
         }
@@ -1131,6 +1133,38 @@ uint32_t isoproj_window_has_display(const uint8_t *display, size_t display_len, 
     }
 }
 
+uint32_t isoproj_window_match_display(const uint8_t *display, size_t display_len) {
+    @autoreleasepool {
+        if (!g_win || !display || display_len == 0) return 0u;
+        CGDirectDisplayID did = screen_display_id(g_win.screen);
+        if (did == 0) return 0u;
+        NSString *spec = ns_from_bytes(display, display_len);
+        if ([spec caseInsensitiveCompare:@"main"] == NSOrderedSame) {
+            return (did == CGMainDisplayID()) ? 1u : 0u;
+        }
+        NSString *uuid = display_uuid_string(did);
+        NSString *tag = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+        NSString *dec = [NSString stringWithFormat:@"%u", (unsigned)did];
+        if ([uuid caseInsensitiveCompare:spec] == NSOrderedSame ||
+            [tag caseInsensitiveCompare:spec] == NSOrderedSame ||
+            [dec isEqualToString:spec]) {
+            return 1u;
+        }
+        return 0u;
+    }
+}
+
+uint64_t isoproj_window_pixel_size(void) {
+    @autoreleasepool {
+        if (!g_view) return 0;
+        NSRect vb = [(NSView *)g_view bounds];
+        double scale = current_scale();
+        uint32_t pw = (uint32_t)fmax(16.0, round(vb.size.width * scale));
+        uint32_t ph = (uint32_t)fmax(16.0, round(vb.size.height * scale));
+        return ((uint64_t)pw << 32) | (uint64_t)ph;
+    }
+}
+
 // Writes [x, y, w, h, fullscreen, minimized] (y-down global content rect in pt)
 // into out_rect, and the current display's ColorSync UUID into out_disp.
 // Returns bytes written to out_disp.
@@ -1327,13 +1361,14 @@ void isoproj_tile_set_message(uint32_t idx, const uint8_t *msg, size_t msg_len) 
     }
 }
 
-void isoproj_tile_set_surface(uint32_t idx, uint32_t handle) {
+void isoproj_tile_set_surface_rect(uint32_t idx, uint32_t handle, double ux, double uy, double uw, double uh) {
     if (idx >= ISOPROJ_MAX_TILES || !g_root) return;
     TileNode *t = &g_tiles[idx];
     if (handle == 0) {
         if (t->video && t->last_handle != 0) {
             ensure_tx();
             t->video.contents = nil;
+            t->video.contentsRect = CGRectMake(0.0, 0.0, 1.0, 1.0);
             t->last_handle = 0;
             g_tx_has_surface = true;
             g_tx_has_clear = true;
@@ -1345,10 +1380,18 @@ void isoproj_tile_set_surface(uint32_t idx, uint32_t handle) {
         if (!ref) return;
         ensure_tx();
         ensure_video_layer(t);
+        CGRect want = CGRectMake(ux, uy, uw, uh);
+        if (!CGRectEqualToRect(t->video.contentsRect, want)) {
+            t->video.contentsRect = want;
+        }
         t->video.contents = (__bridge id)ref;
         t->last_handle = handle;
         g_tx_has_surface = true;
     }
+}
+
+void isoproj_tile_set_surface(uint32_t idx, uint32_t handle) {
+    isoproj_tile_set_surface_rect(idx, handle, 0.0, 0.0, 1.0, 1.0);
 }
 
 void isoproj_relayout(void) {

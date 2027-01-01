@@ -637,7 +637,10 @@ void ish_desktop_look(uint32_t flags,uint32_t layout) {
     if (entries > 5 && layout < entries-5) CheckMenuRadioItem(menu,5,entries-1,5+layout,MF_BYPOSITION);
 }
 
+void ish_proc_stop_all(void);
+
 void ish_desktop_close(void) {
+    ish_proc_stop_all();
     if (worker) SetEvent(quit);
     // Mark updates off and join SDK callbacks before closing worker or wake.
     ish_update_close();
@@ -655,4 +658,368 @@ void ish_desktop_open(int32_t fd) {
     wake = CreateEventW(NULL,FALSE,FALSE,NULL);
     if (quit && wake) worker = CreateThread(NULL,0,dispatch,NULL,0,NULL);
     if (!worker) ish_desktop_close();
+}
+// --- Projector child process primitives (portable ABI with macOS & Linux). ---
+
+enum { ISH_PROC_MAX = 32 };
+
+typedef struct {
+    int32_t handle;
+    HANDLE proc;
+    HANDLE stdin_wr;
+    bool active;
+    bool exited;
+    bool stopping;
+    int32_t exit_code;
+} IshProc;
+
+static IshProc g_procs[ISH_PROC_MAX];
+static uint32_t g_proc_gen = 1;
+static SRWLOCK g_proc_lock = SRWLOCK_INIT;
+
+static IshProc *proc_find_locked(int32_t handle) {
+    if (handle <= 0) return NULL;
+    uint32_t idx = (uint32_t)((handle - 1) & 63);
+    if (idx >= ISH_PROC_MAX) return NULL;
+    IshProc *p = &g_procs[idx];
+    return (p->active && p->handle == handle) ? p : NULL;
+}
+
+uint32_t ish_proc_executable(const char *path, size_t len) {
+    WCHAR wpath[4096];
+    if (!path || !wide(path, len, wpath, (int)ARRAYSIZE(wpath))) return 0u;
+    DWORD attr = GetFileAttributesW(wpath);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1u : 0u;
+}
+
+static bool append_quoted_arg(WCHAR *dst, size_t cap, size_t *pos, const WCHAR *arg) {
+    if (*pos > 0) {
+        if (*pos + 1 >= cap) return false;
+        dst[(*pos)++] = L' ';
+    }
+    if (*pos + 1 >= cap) return false;
+    dst[(*pos)++] = L'"';
+    size_t slashes = 0;
+    for (const WCHAR *p = arg; *p; p++) {
+        if (*p == L'\\') {
+            slashes++;
+        } else if (*p == L'"') {
+            if (*pos + slashes * 2 + 2 >= cap) return false;
+            for (size_t i = 0; i < slashes * 2 + 1; i++) dst[(*pos)++] = L'\\';
+            dst[(*pos)++] = L'"';
+            slashes = 0;
+        } else {
+            if (*pos + slashes + 1 >= cap) return false;
+            for (size_t i = 0; i < slashes; i++) dst[(*pos)++] = L'\\';
+            dst[(*pos)++] = *p;
+            slashes = 0;
+        }
+    }
+    if (*pos + slashes * 2 + 2 >= cap) return false;
+    for (size_t i = 0; i < slashes * 2; i++) dst[(*pos)++] = L'\\';
+    dst[(*pos)++] = L'"';
+    dst[*pos] = 0;
+    return true;
+}
+
+static WCHAR *proc_build_env_w(const WCHAR *id, const WCHAR *sock, const WCHAR *prefs) {
+    LPWCH base = GetEnvironmentStringsW();
+    if (!base) return NULL;
+    size_t cap = 4096;
+    for (const WCHAR *p = base; *p; p += wcslen(p) + 1) cap += wcslen(p) + 1;
+    cap += (id ? wcslen(id) : 0) + (sock ? wcslen(sock) : 0) + (prefs ? wcslen(prefs) : 0) + 128;
+    WCHAR *block = calloc(cap, sizeof(WCHAR));
+    if (!block) { FreeEnvironmentStringsW(base); return NULL; }
+    size_t pos = 0;
+    for (const WCHAR *p = base; *p; p += wcslen(p) + 1) {
+        if (!_wcsnicmp(p, L"ISOCAST_ENGINE=", 15)) continue;
+        if (!_wcsnicmp(p, L"ISOCAST_PROJECTOR_ID=", 21)) continue;
+        if (sock && *sock && !_wcsnicmp(p, L"ISOCAST_SOCKET=", 15)) continue;
+        if (prefs && *prefs && !_wcsnicmp(p, L"ISOCAST_UI_PREFS=", 17)) continue;
+        size_t n = wcslen(p) + 1;
+        if (pos + n + 1 >= cap) break;
+        memcpy(block + pos, p, n * sizeof(WCHAR));
+        pos += n;
+    }
+    FreeEnvironmentStringsW(base);
+    if (id && *id) {
+        int n = swprintf(block + pos, cap - pos - 1, L"ISOCAST_PROJECTOR_ID=%ls", id);
+        if (n > 0) pos += (size_t)n + 1;
+    }
+    if (sock && *sock) {
+        int n = swprintf(block + pos, cap - pos - 1, L"ISOCAST_SOCKET=%ls", sock);
+        if (n > 0) pos += (size_t)n + 1;
+    }
+    if (prefs && *prefs) {
+        int n = swprintf(block + pos, cap - pos - 1, L"ISOCAST_UI_PREFS=%ls", prefs);
+        if (n > 0) pos += (size_t)n + 1;
+    }
+    block[pos] = 0;
+    return block;
+}
+
+typedef struct {
+    int32_t handle;
+    HANDLE proc;
+} WinProcWait;
+
+static DWORD WINAPI win_proc_reaper(LPVOID param) {
+    WinProcWait *w = (WinProcWait *)param;
+    int32_t handle = w->handle;
+    HANDLE proc = w->proc;
+    free(w);
+    WaitForSingleObject(proc, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(proc, &code);
+    bool notify = false;
+    HANDLE wr = NULL;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p) {
+        wr = p->stdin_wr;
+        p->stdin_wr = NULL;
+        p->proc = NULL;
+        p->exited = true;
+        p->exit_code = (int32_t)code;
+        if (p->stopping) p->active = false;
+        else notify = true;
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    if (wr) CloseHandle(wr);
+    CloseHandle(proc);
+    if (notify) {
+        char line[64];
+        snprintf(line, sizeof line, "projector-exit %d %d\n", handle, (int32_t)code);
+        say(line);
+    }
+    return 0;
+}
+
+static DWORD WINAPI win_proc_stopper(LPVOID param) {
+    int32_t handle = (int32_t)(intptr_t)param;
+    for (int step = 0; step < 80; step++) {
+        bool gone = false;
+        AcquireSRWLockExclusive(&g_proc_lock);
+        IshProc *q = proc_find_locked(handle);
+        gone = (!q || q->exited);
+        ReleaseSRWLockExclusive(&g_proc_lock);
+        if (gone) return 0;
+        Sleep(25);
+    }
+    AcquireSRWLockExclusive(&g_proc_lock);
+    IshProc *q = proc_find_locked(handle);
+    if (q && !q->exited && q->proc) TerminateProcess(q->proc, 1);
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    return 0;
+}
+
+int32_t ish_proc_spawn(
+    const char *exe, size_t exe_len,
+    const char *args_nul, size_t args_len,
+    const char *id, size_t id_len,
+    const char *socket, size_t socket_len,
+    const char *prefs, size_t prefs_len)
+{
+    WCHAR wexe[4096], wid[256] = {0}, wsock[4096] = {0}, wprefs[4096] = {0}, cmdline[16384] = {0};
+    if (!exe || !wide(exe, exe_len, wexe, (int)ARRAYSIZE(wexe))) return 0;
+    if (id_len > 0 && (!id || !wide(id, id_len, wid, (int)ARRAYSIZE(wid)))) return 0;
+    if (socket_len > 0 && (!socket || !wide(socket, socket_len, wsock, (int)ARRAYSIZE(wsock)))) return 0;
+    if (prefs_len > 0 && (!prefs || !wide(prefs, prefs_len, wprefs, (int)ARRAYSIZE(wprefs)))) return 0;
+
+    size_t cpos = 0;
+    if (!append_quoted_arg(cmdline, ARRAYSIZE(cmdline), &cpos, wexe)) return 0;
+    if (args_nul && args_len > 0) {
+        size_t pos = 0;
+        while (pos < args_len) {
+            size_t end = pos;
+            while (end < args_len && args_nul[end] != 0) end++;
+            WCHAR warg[4096] = {0};
+            if (end > pos && !wide(args_nul + pos, end - pos, warg, (int)ARRAYSIZE(warg))) return 0;
+            if (!append_quoted_arg(cmdline, ARRAYSIZE(cmdline), &cpos, warg)) return 0;
+            pos = (end < args_len) ? (end + 1u) : args_len;
+        }
+    }
+
+    WCHAR *env_block = proc_build_env_w(wid, wsock, wprefs);
+    if (!env_block) return 0;
+
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { free(env_block); return 0; }
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE err_h = GetStdHandle(STD_ERROR_HANDLE);
+
+    HANDLE inherit_list[3];
+    DWORD inherit_n = 0;
+    inherit_list[inherit_n++] = rd;
+    HANDLE std_out = (nul_out != INVALID_HANDLE_VALUE) ? nul_out : NULL;
+    if (std_out) inherit_list[inherit_n++] = std_out;
+    HANDLE std_err = (err_h && err_h != INVALID_HANDLE_VALUE) ? err_h : NULL;
+    DWORD err_flags = 0;
+    if (std_err && (!GetHandleInformation(std_err, &err_flags) || !(err_flags & HANDLE_FLAG_INHERIT))) {
+        std_err = NULL;
+    }
+    if (std_err && std_err != rd && std_err != std_out) inherit_list[inherit_n++] = std_err;
+
+    STARTUPINFOEXW si = {0};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = rd;
+    si.StartupInfo.hStdOutput = std_out;
+    si.StartupInfo.hStdError = std_err ? std_err : std_out;
+    PROCESS_INFORMATION pi = {0};
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    si.lpAttributeList = malloc(attr_size);
+    bool attr_ok = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size);
+    BOOL ok = FALSE;
+    if (attr_ok && UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                             inherit_list, inherit_n * sizeof(HANDLE), NULL, NULL)) {
+        DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        ok = CreateProcessW(wexe, cmdline, NULL, NULL, TRUE, flags, env_block, NULL, &si.StartupInfo, &pi);
+    }
+    if (attr_ok) DeleteProcThreadAttributeList(si.lpAttributeList);
+    free(si.lpAttributeList);
+    free(env_block);
+    CloseHandle(rd);
+    if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+    if (!ok) {
+        CloseHandle(wr);
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+
+    int32_t handle = 0;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (!g_procs[i].active) {
+            uint32_t gen = g_proc_gen++;
+            if (gen == 0 || gen >= 0x1000000u) { gen = 1; g_proc_gen = 2; }
+            handle = (int32_t)((gen << 6) | i) + 1;
+            g_procs[i] = (IshProc){
+                .handle = handle,
+                .proc = pi.hProcess,
+                .stdin_wr = wr,
+                .active = true,
+                .exited = false,
+                .stopping = false,
+                .exit_code = 0,
+            };
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    if (handle == 0) {
+        CloseHandle(wr);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+
+    WinProcWait *w = malloc(sizeof *w);
+    if (w) {
+        w->handle = handle;
+        w->proc = pi.hProcess;
+        HANDLE th = CreateThread(NULL, 0, win_proc_reaper, w, 0, NULL);
+        if (th) CloseHandle(th);
+        else free(w);
+    }
+    return handle;
+}
+
+uint32_t ish_proc_write(int32_t handle, const BYTE *data, size_t len) {
+    if (handle <= 0 || (!data && len > 0)) return 0u;
+    if (len == 0) return 1u;
+    HANDLE dup = NULL;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    HANDLE wr = (p && !p->exited && !p->stopping) ? p->stdin_wr : NULL;
+    if (wr) {
+        if (!DuplicateHandle(GetCurrentProcess(), wr, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            dup = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    if (!dup) return 0u;
+    size_t at = 0;
+    bool ok = true;
+    while (ok && at < len) {
+        DWORD chunk = (len - at > 65536u) ? 65536u : (DWORD)(len - at);
+        DWORD wrote = 0;
+        if (WriteFile(dup, data + at, chunk, &wrote, NULL) && wrote > 0) at += (size_t)wrote;
+        else ok = false;
+    }
+    CloseHandle(dup);
+    return ok ? 1u : 0u;
+}
+
+int32_t ish_proc_poll_exit(int32_t handle) {
+    if (handle <= 0) return -1;
+    int32_t result = -1;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p && p->exited) {
+        result = p->exit_code;
+        p->active = false;
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    return result;
+}
+
+void ish_proc_stop(int32_t handle) {
+    if (handle <= 0) return;
+    HANDLE wr = NULL;
+    bool need_wait = false;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p) {
+        wr = p->stdin_wr;
+        p->stdin_wr = NULL;
+        p->stopping = true;
+        if (p->exited) p->active = false;
+        else need_wait = true;
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    if (wr) CloseHandle(wr);
+    if (need_wait) {
+        HANDLE th = CreateThread(NULL, 0, win_proc_stopper, (LPVOID)(intptr_t)handle, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+}
+
+void ish_proc_stop_all(void) {
+    HANDLE wrs[ISH_PROC_MAX];
+    size_t nwrs = 0;
+    AcquireSRWLockExclusive(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (!g_procs[i].active) continue;
+        g_procs[i].stopping = true;
+        if (g_procs[i].stdin_wr) {
+            wrs[nwrs++] = g_procs[i].stdin_wr;
+            g_procs[i].stdin_wr = NULL;
+        }
+        if (g_procs[i].exited) g_procs[i].active = false;
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
+    for (size_t i = 0; i < nwrs; i++) CloseHandle(wrs[i]);
+
+    for (int step = 0; step < 80; step++) {
+        bool any = false;
+        AcquireSRWLockExclusive(&g_proc_lock);
+        for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+            if (g_procs[i].active && !g_procs[i].exited) { any = true; break; }
+        }
+        ReleaseSRWLockExclusive(&g_proc_lock);
+        if (!any) return;
+        Sleep(25);
+    }
+
+    AcquireSRWLockExclusive(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (g_procs[i].active && !g_procs[i].exited && g_procs[i].proc) {
+            TerminateProcess(g_procs[i].proc, 1);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_proc_lock);
 }
