@@ -1,0 +1,221 @@
+namespace isocast_vst3
+
+@derive(std.Json)
+priv struct ClassInfo {
+    class_id: str, name: str, vendor: str, version: str, subcategories: Vec<str>,
+    main_inputs: i32, main_outputs: i32, sidechain_inputs: i32, has_sidechain: bool,
+}
+
+@derive(Eq)
+priv struct Layout {
+    inputs: Vec<i32>, outputs: Vec<i32>, input: i32, output: i32, aux: i32,
+}
+
+priv struct Effect { info: ClassInfo, layout: Layout }
+
+priv fn check(code: i32, method: str) fails { Problem } {
+    if code != 0 { fail error("VST3 $method failed ($code)") }
+}
+
+// Narrow fields are UTF-8, wide fields are UTF-16. Replace incomplete pairs,
+// including an unmatched high surrogate in the final slot of a fixed field.
+priv fn wide(data: [u8]) -> str {
+    let s = ""
+    let i = 0u64
+    while i + 1 < data.len() {
+        let c = std.bytes.load_u16_le(data, i).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < data.len() {
+            let low = std.bytes.load_u16_le(data, i).to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                c = 65536 + (c - 0xd800) * 1024 + (low - 0xdc00)
+                i += 2
+            }
+        }
+        if c >= 0xd800 && c < 0xe000 { c = 0xfffd }
+        std.text.push_scalar(mut s, c)
+    }
+    s
+}
+
+priv fn field(index: u32) -> str needs { Host } {
+    let data = [0u8; 1024]
+    let n = Host.field(index, mut data)
+    if n < 0 { wide(data[..(-n).to_u64()]) } else { std.text.from_utf8_lossy(data[..n.to_u64()]) }
+}
+
+priv fn bus_count(media: i32, direction: i32) -> i32 needs { Host } fails { Problem } {
+    let n = Host.buses(media, direction)
+    if n < 0 || n > 64 { fail error("invalid VST3 bus count $n") }
+    n
+}
+
+priv fn inspect(direction: i32) -> (Vec<i32>, i32, i32) needs { Host } fails { Problem } {
+    let counts: Vec<i32> = []
+    let main_bus = -1i32
+    let aux = -1i32
+    let count = bus_count(0, direction)?
+    for i in 0i32..count {
+        let info = [0i32; 2]
+        check(Host.bus(direction, i, mut info), "getBusInfo")?
+        let n = info[0]
+        if n < 0 || n > 64 { fail error("invalid VST3 channel count $n") }
+        counts.push(n)
+        if n > 0 && info[1] == 0 && main_bus < 0 { main_bus = i }
+        if n > 0 && info[1] == 1 && aux < 0 { aux = i }
+    }
+    if main_bus < 0 {
+        fail error(if direction == 0 { "no main VST3 audio input" } else { "no main VST3 audio output" })
+    }
+    (counts, main_bus, aux)
+}
+
+priv fn layout(validate: bool) -> Layout needs { Host } fails { Problem } {
+    let (inputs, input, aux) = inspect(0)?
+    let (outputs, output, _) = inspect(1)?
+    if validate && (inputs[input.to_u64()] > 2 || outputs[output.to_u64()] > 2) {
+        fail error("the VST3 main input and output must each be mono or stereo")
+    }
+    Layout { inputs, outputs, input, output, aux }
+}
+
+priv const MONO: u64 = 524288
+priv const STEREO: u64 = 3
+
+priv fn arrangements(counts: [i32], direction: i32) -> Vec<u64> needs { Host } {
+    let a: Vec<u64> = []
+    for i in 0u64..counts.len() {
+        let fallback = match counts[i] { 1 => MONO, 2 => STEREO, _ => 0 }
+        a.push(Host.arrangement(direction, i.to_i32(), fallback))
+    }
+    a
+}
+
+priv fn negotiate() -> Layout needs { Host } fails { Problem } {
+    let l = layout(false)?
+    let inputs = arrangements(l.inputs, 0)
+    let outputs = arrangements(l.outputs, 1)
+    let aux = if l.aux < 0 { 0u64 } else { inputs[l.aux.to_u64()] }
+    let alternate = if aux == STEREO || aux == 0 { MONO } else { aux }
+    for attempt in 0u64..4 {
+        if attempt == 1 && l.aux < 0 { continue }
+        let a = inputs.clone()
+        let b = outputs.clone()
+        a[l.input.to_u64()] = if attempt < 2 { STEREO } else { MONO }
+        b[l.output.to_u64()] = if attempt < 3 { STEREO } else { MONO }
+        if l.aux >= 0 {
+            a[l.aux.to_u64()] = match attempt { 0 => STEREO, 1 => alternate, _ => aux }
+        }
+        if Host.arrange(mut a, mut b) { break }
+    }
+    // A plugin can change its layout even when declining every request.
+    layout(true)?
+}
+
+priv fn configure(l: Layout, side: bool) needs { Host } fails { Problem } {
+    for dir in 0i32..2 {
+        let n = if dir == 0 { l.inputs.len() } else { l.outputs.len() }
+        for i in 0i32..n.to_i32() {
+            let on = if dir == 0 { i == l.input || (side && i == l.aux) } else { i == l.output }
+            let code = Host.activate(0, dir, i, on)
+            if on { check(code, "activateBus")? }
+        }
+        let events = bus_count(1, dir)?
+        for i in 0i32..events { let _ = Host.activate(1, dir, i, false) }
+    }
+    Host.sidechain(side)
+    check(Host.setup(l.inputs, l.outputs, l.input, l.output, l.aux, RATE, FRAMES), "setupProcessing")?
+}
+
+priv fn activate() needs { Host } fails { Problem } {
+    check(Host.active(true), "setActive")?
+    check(Host.running(true), "setProcessing")?
+    let _ = Host.update_latency(RATE)
+}
+
+priv fn effect(id: str) -> Effect needs { Host } fails { Problem } {
+    if !Host.create() { fail error(field(0)) }
+    let l = negotiate()?
+    let categories: Vec<str> = []
+    for item in field(4).split("|") {
+        let text = item.trim()
+        if !text.is_empty() { categories.push(text.clone()) }
+    }
+    let vendor = field(2)
+    let info = ClassInfo {
+        class_id: id.clone(), name: field(1), vendor: if vendor.is_empty() { field(5) } else { vendor },
+        version: field(3), subcategories: categories,
+        main_inputs: l.inputs[l.input.to_u64()], main_outputs: l.outputs[l.output.to_u64()],
+        sidechain_inputs: if l.aux < 0 { 0 } else { l.inputs[l.aux.to_u64()] }, has_sidechain: l.aux >= 0,
+    }
+    Effect { info, layout: l }
+}
+
+priv fn describe(i: i32) -> Option<str> needs { Host } {
+    let cid = [0u8; 16]
+    if !Host.describe(i, mut cid) || field(6) != "Audio Module Class" { return .None }
+    .Some(std.enc.hex_str_in(cid, .Upper))
+}
+
+priv fn probe(path: str) -> str needs { Host } {
+    if !Host.load(path) { return failure(field(0)) }
+    let out = "{\"status\":\"ok\",\"classes\":["
+    let count = Host.count()
+    for i in 0i32..count {
+        let .Some(id) = describe(i) else { continue }
+        let result = try effect(id)
+        Host.release()
+        if result is .Ok(item) {
+            if !out.ends_with("[") { out.push(",") }
+            out.push(std.json.encode(item.info))
+            if out.len() + 2 > LIMIT { return failure("VST3 control frame too large") }
+        }
+    }
+    out.push("]}")
+    out
+}
+
+priv fn select_effect(cid: Option<str>) -> Effect needs { Host } fails { Problem } {
+    let count = Host.count()
+    if cid is .Some(hex) {
+        if hex.len() != 32 || (try std.enc.hex_decode_vec(hex)).is_err() {
+            fail error("class_id must be a 32-digit hexadecimal VST3 UID")
+        }
+        let target = std.text.ascii_upper_str(hex)
+        for i in 0i32..count {
+            if describe(i) is .Some(id) && id == target { return effect(id)? }
+        }
+        fail error("no VST3 audio class $hex in bundle")
+    }
+    let first = -1i32
+    let many = for i in 0i32..count {
+        if describe(i).is_none() { continue }
+        if first >= 0 { break true }
+        first = i
+    } else { false }
+    if first < 0 { fail error("bundle has no VST3 audio effect classes") }
+    if many {
+        let names = ""
+        let found = 0u64
+        for i in 0i32..count {
+            let .Some(id) = describe(i) else { continue }
+            let result = try effect(id)
+            Host.release()
+            if result is .Ok(item) {
+                if found > 0 { names.push(", ") }
+                names.push("${item.info.name} ($id)")
+                if names.len() > LIMIT { fail error("VST3 control frame too large") }
+                found += 1
+                first = i
+            }
+        }
+        if found != 1 { fail error("expected exactly one supported VST3 audio effect; found $found. Specify class_id from: $names") }
+    }
+    let .Some(id) = describe(first) else { fail error("VST3 class disappeared") }
+    effect(id)?
+}
+
+test "wide strings tolerate broken surrogate pairs" {
+    assert wide([0, 216, 0, 220]) == std.text.from_scalar(65536)
+    assert wide([0, 216, 65, 0, 0, 220]) == "${std.text.from_scalar(65533)}A${std.text.from_scalar(65533)}"
+}

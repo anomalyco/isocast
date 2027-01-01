@@ -710,13 +710,17 @@ static int acceptChannel(int server, pid_t expected, uint8_t role, NSString *tok
     return -1;
 }
 
+static NSDictionary *parseMessage(NSData *data) {
+    id doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [doc isKindOfClass:NSDictionary.class] ? doc : nil;
+}
+
 static NSDictionary *readMessage(int fd, uint64_t deadline) {
     uint32_t len = 0;
     if (!transfer(fd, &len, sizeof len, false, deadline) || !len || len > maxFrame) return nil;
     NSMutableData *data = [NSMutableData dataWithLength:len];
     if (!transfer(fd, data.mutableBytes, len, false, deadline)) return nil;
-    id doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    return [doc isKindOfClass:NSDictionary.class] ? doc : nil;
+    return parseMessage(data);
 }
 
 static bool writeMessage(int fd, NSDictionary *message, uint64_t deadline) {
@@ -752,13 +756,28 @@ static pid_t spawnHelper(NSString *exe, int input) {
     return pid;
 }
 
+static bool number(id v);
+static BOOL copyState(NSMutableDictionary *dst, NSDictionary *src);
+
 @interface IsoVstHost : NSObject {
 @public
     pid_t pid;
     int input, ctrl, audio;
     uint64_t sequence;
     NSDictionary *ready, *config, *pending;
+@private
+    // After the initial hello there is exactly one reader. The only handoff
+    // to the control thread is a reply paired with the edits preceding it.
+    dispatch_queue_t controlQueue;
+    dispatch_source_t reader;
+    dispatch_semaphore_t received;
+    uint32_t frameSize;
+    size_t frameUsed;
+    NSMutableData *payload;
+    NSNumber *expected;
+    NSDictionary *latest, *answer, *editsAtReply;
 }
+- (BOOL)startReader:(BOOL)commands;
 - (void)stop;
 - (BOOL)launch:(NSString *)exe mode:(NSDictionary *)mode until:(uint64_t)deadline;
 - (NSDictionary *)command:(NSDictionary *)cmd;
@@ -771,6 +790,7 @@ static pid_t spawnHelper(NSString *exe, int input) {
 }
 - (void)dealloc { [self stop]; }
 - (void)stop {
+    if (reader) dispatch_source_cancel(reader);
     if (ctrl >= 0) {
         if (audio >= 0) writeMessage(ctrl, @{@"cmd": @"shutdown", @"id": @(++sequence)}, nanos() + 20000000);
         close(ctrl);
@@ -833,22 +853,103 @@ static pid_t spawnHelper(NSString *exe, int input) {
     if (!ready) { [self stop]; return NO; }
     return YES;
 }
+- (BOOL)deliver:(NSDictionary *)message {
+    if ([message[@"kind"] isEqual:@"event"]) {
+        // In v1 all parameter edits arrive as full state_changed snapshots.
+        // get_params re-reads values, editor status and latency. Audio-only
+        // instances have no settings to save, but must still drain the wire.
+        if (received && [message[@"event"] isEqual:@"state_changed"]) {
+            NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+            if (!copyState(snapshot, message)) return NO;
+            latest = snapshot;
+        }
+        return YES;
+    }
+    id tag = message[@"id"];
+    NSDictionary *result = message[@"result"];
+    if (![message[@"kind"] isEqual:@"reply"] || !number(tag) ||
+        CFNumberIsFloatType((__bridge CFNumberRef)tag) || ![expected isEqual:tag] ||
+        ![result isKindOfClass:NSDictionary.class]) return NO;
+    expected = nil;
+    answer = result;
+    if (![result[@"status"] isEqual:@"err"]) {
+        editsAtReply = latest;
+        latest = nil;
+    }
+    dispatch_semaphore_signal(received);
+    return YES;
+}
+
+// Keep one bounded frame across readiness callbacks. Yield after a frame
+// or a short burst of reads so a busy peer cannot starve command setup.
+- (BOOL)readControl:(int)fd {
+    for (unsigned i = 0; i < 32; i++) {
+        uint8_t *dst = payload ? payload.mutableBytes : (uint8_t *)&frameSize;
+        size_t size = payload ? frameSize : sizeof frameSize;
+        ssize_t n = blood_recv_bytes(fd, dst + frameUsed, size - frameUsed, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return YES;
+        if (n <= 0) return NO;
+        frameUsed += (size_t)n;
+        if (frameUsed < size) continue;
+        frameUsed = 0;
+        if (payload) {
+            NSDictionary *message = parseMessage(payload);
+            payload = nil;
+            return [self deliver:message];
+        }
+        if (!frameSize || frameSize > maxFrame) return NO;
+        payload = [NSMutableData dataWithLength:frameSize];
+    }
+    return YES;
+}
+
+- (BOOL)startReader:(BOOL)commands {
+    // Cancellation is asynchronous. Own a separate descriptor until the
+    // last callback returns, even if stop closes ctrl and its number is reused.
+    int fd = fcntl(ctrl, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return NO;
+    controlQueue = dispatch_queue_create("dev.isocast.vst-control", DISPATCH_QUEUE_SERIAL);
+    reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, controlQueue);
+    if (!reader) { close(fd); return NO; }
+    if (commands) received = dispatch_semaphore_create(0);
+    __weak IsoVstHost *owner = self;
+    dispatch_source_set_cancel_handler(reader, ^{ close(fd); });
+    dispatch_source_set_event_handler(reader, ^{
+        @autoreleasepool {
+            IsoVstHost *host = owner;
+            if (host && ![host readControl:fd]) {
+                dispatch_source_cancel(host->reader);
+                shutdown(fd, SHUT_RDWR);
+                if (host->expected) dispatch_semaphore_signal(host->received);
+            }
+        }
+    });
+    dispatch_activate(reader);
+    return YES;
+}
+
 - (NSDictionary *)command:(NSDictionary *)cmd {
     uint64_t deadline = nanos() + 10 * NSEC_PER_SEC;
     NSMutableDictionary *request = [cmd mutableCopy];
-    request[@"id"] = @(++sequence);
-    if (!writeMessage(ctrl, request, deadline)) return nil;
-    for (int i = 0; i < 128; i++) {
-        NSDictionary *message = readMessage(ctrl, deadline);
-        if ([message[@"kind"] isEqual:@"event"]) {
-            if ([message[@"event"] isEqual:@"state_changed"]) pending = message;
-            continue;
+    NSNumber *tag = @(++sequence);
+    request[@"id"] = tag;
+    // Only the control thread issues commands, one at a time. Arm the
+    // receiver before writing and keep the original end-to-end timeout.
+    __block BOOL armed = NO;
+    dispatch_sync(controlQueue, ^{
+        if (!dispatch_source_testcancel(self->reader) && !self->expected) {
+            self->expected = tag;
+            armed = YES;
         }
-        if (![message[@"kind"] isEqual:@"reply"] || ![message[@"id"] isEqual:request[@"id"]] ||
-            ![message[@"result"] isKindOfClass:NSDictionary.class]) return nil;
-        return message[@"result"];
-    }
-    return nil;
+    });
+    if (!armed || !writeMessage(ctrl, request, deadline)) return nil;
+    uint64_t now = nanos();
+    if (now >= deadline || dispatch_semaphore_wait(received, dispatch_time(DISPATCH_TIME_NOW, deadline - now))) return nil;
+    NSDictionary *result = answer;
+    pending = editsAtReply;
+    answer = editsAtReply = nil;
+    return result;
 }
 @end
 
@@ -927,11 +1028,11 @@ static IsoVstHost *audioHost(NSData *data, bool isolated) {
     if (![hello[@"kind"] isEqual:@"ready"] || !validClass(hello[@"class"]) ||
         !validU32(hello[@"latency_samples"]) || [hello[@"latency_samples"] unsignedIntValue] > 48000 ||
         (mode[@"class_id"] && ![mode[@"class_id"] isEqual:hello[@"class"][@"class_id"]])) return nil;
-    return host;
+    return [host startReader:NO] ? host : nil;
 }
 
-// The media task owns staging and playout. The serial queue owns launch,
-// both sockets and teardown. A slot is handed off once per 480 frames. Late
+// The media task owns staging and playout. The audio queue owns launch,
+// audio transfers and teardown. A slot is handed off once per 480 frames. Late
 // replies can never move to another slot, bus or privacy generation.
 enum { vstFrames = 480, vstDelay = 4, vstDepth = 8, vstBuses = 6 };
 typedef struct {
@@ -1224,6 +1325,7 @@ static NSDictionary *vstCall(NSString *method, NSDictionary *args) {
             NSString *error = text(hello[@"message"]);
             return failure(-32000, error.length ? error : @"isocast-vst3: invalid ready message");
         }
+        if (![host startReader:YES]) return failure(-32000, @"isocast-vst3: cannot start control reader");
         host->config = filter;
         hosts[key] = host;
     }
