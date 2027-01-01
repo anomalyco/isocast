@@ -27,11 +27,6 @@ priv fn ipv4_allowed(b: [u8; 4], allow_lan: bool) -> bool {
 }
 
 priv fn ipv6_allowed(b: [u8; 16], allow_lan: bool) -> bool {
-    let prefix_zero = true
-    for i in 0..10 { if b[i] != 0 { prefix_zero = false } }
-    if prefix_zero && b[10] == 255 && b[11] == 255 {
-        return ipv4_allowed([b[12], b[13], b[14], b[15]], allow_lan)
-    }
     if b == std.sys.Ipv6Addr.LOCALHOST.octets() { return true }
     allow_lan && (b == [0; 16] || (b[0] & 254) == 252 || (b[0] == 254 && (b[1] & 192) == 128))
 }
@@ -39,7 +34,7 @@ priv fn ipv6_allowed(b: [u8; 16], allow_lan: bool) -> bool {
 pub fn TrustStore.enable(mut s: TrustStore, address: str, allow_lan: bool) fails { Error } {
     if address.is_empty() || address.len() > 45 { fail .InvalidBind }
     let ip = std.sys.IpAddr.parse(address) ?? fail Error.InvalidBind
-    let allowed = match ip {
+    let allowed = match unmap(ip) {
         .V4(v) => ipv4_allowed(v.octets(), allow_lan)
         .V6(v) => ipv6_allowed(v.octets(), allow_lan)
     }
@@ -52,12 +47,25 @@ pub fn TrustStore.enable(mut s: TrustStore, address: str, allow_lan: bool) fails
     s.enabled = true
 }
 
+/// The daemon verifies the numeric address with the kernel's bind, so a
+/// globally addressed local interface is valid here. Peer admission still
+/// requires lan_peer; binding an address never grants trust.
+pub fn TrustStore.enable_bound(mut s: TrustStore, ip: std.sys.IpAddr) {
+    s.remember_bind(ip)
+    s.enabled = true
+}
+
+/// Restoring an interface choice never enables a disabled listener.
+pub fn TrustStore.remember_bind(mut s: TrustStore, ip: std.sys.IpAddr) {
+    s.bind = ip.text()
+    s.allow_lan = !loopback(ip)
+}
+
 /// The transport closes all current connections when disabling a listener.
 pub fn TrustStore.disable(mut s: TrustStore, mut pairing: Pairing) {
     pairing.cancel()
+    // Remember the selected interface for a later local re-enable.
     s.enabled = false
-    s.bind = "127.0.0.1"
-    s.allow_lan = false
 }
 
 priv fn peer_index(s: TrustStore, pin: Fingerprint) -> Option<u64> {
@@ -78,11 +86,17 @@ pub fn TrustStore.add(mut s: TrustStore, pin: Fingerprint, label: str, role: Rol
     s.peers.push(Peer { pin, label: device_label(label)?, role })
 }
 
-/// Even a duplicate or full directory consumes a valid ticket.
+/// A full directory still consumes a valid ticket.
 pub fn TrustStore.pair(mut s: TrustStore, mut p: Pairing, observed: Fingerprint,
                        ticket: [u8], now: u64) fails { Error } {
     if !s.enabled { p.cancel(); fail .Disabled }
     let peer = p.consume(observed, ticket, now)?
+    // A lost Hello can leave only the engine's half saved. A new ticket
+    // for the same authenticated key refreshes that record, never its role.
+    if peer_index(s, peer.pin) is .Some(i) {
+        s.peers[i].label = peer.label
+        return
+    }
     s.add(peer.pin, peer.label, peer.role)?
 }
 
@@ -147,8 +161,11 @@ pub fn TrustStore.from_json(text: str) -> TrustStore fails { Error } {
     let allow_lan = bool_field(root, "allow_lan")?
     let bind = string_field(root, "bind")?
     let s = TrustStore.new()
-    if enabled { s.enable(bind, allow_lan)? }
-    else if allow_lan || bind != s.bind { fail .InvalidBind }
+    if allow_lan {
+        if bind.len() > 45 { fail .InvalidBind }
+        s.enable_bound(std.sys.IpAddr.parse(bind) ?? fail Error.InvalidBind)
+    } else { s.enable(bind, false)? }
+    s.enabled = enabled
     let .Some(peers) = root.get("peers") else { fail .InvalidJson }
     if !peers.is_array() { fail .InvalidJson }
     if peers.len() > MAX_PEERS { fail .Full }
@@ -160,6 +177,20 @@ pub fn TrustStore.from_json(text: str) -> TrustStore fails { Error } {
         s.add(pin, string_field(node, "label")?, role)?
     }
     s
+}
+
+test "disabled listeners retain the locally selected numeric bind across restart" {
+    for host in ["127.0.0.1", "0.0.0.0", "::", "fd12::1", "2001:db8::3"] {
+        let s = TrustStore.new()
+        s.enable_bound(std.sys.IpAddr.parse(host)?)
+        let live = TrustStore.from_json(s.to_json())?
+        assert live.is_enabled() && live.bind_address() == host
+        let p = Pairing.new()
+        defer p.close()
+        s.disable(mut p)
+        let off = TrustStore.from_json(s.to_json())?
+        assert !off.is_enabled() && off.bind_address() == host
+    }
 }
 
 test "listen is opt-in and the address policy also applies on restore" {
@@ -178,6 +209,21 @@ test "listen is opt-in and the address policy also applies on restore" {
     }
     assert s.to_json() == before
     assert (try TrustStore.from_json(r#"{"schema":1,"enabled":true,"bind":"::","allow_lan":false,"peers":[]}"#)) is .Err(.LanDisabled)
+}
+
+test "a fresh ticket recovers the same pin without resetting its role" {
+    let s = TrustStore.new()
+    s.enable("127.0.0.1", false)?
+    let p = Pairing.new()
+    defer p.close()
+    let pin = Fingerprint.from_bytes([7; 32])
+    s.add(pin, "Tablet", .Viewer)?
+    p.begin([1; 16], pin, "Renamed", .Operator, 1, 120)?
+    assert (try s.pair(mut p, pin, [2; 16], 2)) is .Err(.Rejected)
+    assert s.list()[0].label == "Tablet"
+    s.pair(mut p, pin, [1; 16], 4)?
+    assert s.list().len() == 1 && s.list()[0].role == .Viewer && s.list()[0].label == "Renamed"
+    assert (try s.pair(mut p, pin, [1; 16], 5)) is .Err(.Closed)
 }
 
 test "bounded peer directory updates by pin and round trips at capacity" {

@@ -1,0 +1,615 @@
+/// Native `frames --shared` reader for macOS (Mach IOSurface), Linux
+/// (abstract-socket memfd-unix), and Windows (DXGI shared texture / section),
+/// matching the Rust CLI's protocol, checks, and output. Refuses remote engines.
+namespace isocast_ctl
+
+priv const SHARED_GRID: u32 = 8
+priv const SHARED_BLACK: u8 = 24
+priv const SHARED_TOLERANCE: u8 = 12
+
+priv struct SharedExpected {
+    pub spec: str,
+    pub fx: f64,
+    pub fy: f64,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+@derive(Copy)
+priv struct SharedRingEntry {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub at_s: f64,
+}
+
+@derive(Copy)
+priv struct SharedRevEntry {
+    pub has_rev: bool,
+    pub rev: u64,
+    pub at_s: f64,
+}
+
+@derive(Copy)
+priv struct SharedRevCount {
+    pub has_rev: bool,
+    pub rev: u64,
+    pub matched: u64,
+    pub read: u64,
+}
+
+priv struct SharedMatchStat {
+    pub matched: u64 = 0,
+    pub last_rgba: [u8; 4] = [0u8; 4],
+    pub by_rev: Vec<SharedRevCount> = [],
+}
+
+priv struct SharedStats {
+    pub count: u64 = 0,
+    pub has_first: bool = false,
+    pub first_s: f64 = 0.0,
+    pub has_last: bool = false,
+    pub last_s: f64 = 0.0,
+    pub lags: Vec<u64> = [],
+    pub intervals: Vec<u64> = [],
+    pub rings: Vec<SharedRingEntry> = [],
+    pub revisions: Vec<SharedRevEntry> = [],
+    pub checked: u64 = 0,
+    pub black: Vec<f64> = [],
+    pub undrawn: Vec<f64> = [],
+    pub matched: Vec<SharedMatchStat> = [],
+    pub has_centre: bool = false,
+    pub centre: [u8; 4] = [0u8; 4],
+}
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return 10 + (b - 'a').to_i32() }
+    if b >= 'A' && b <= 'F' { return 10 + (b - 'A').to_i32() }
+    -1
+}
+
+priv fn hex_byte(s: str, at: u64) -> Option<u8> {
+    if at + 2 > s.len() { return .None }
+    let hi = hex_digit(s.byte(at))
+    let lo = hex_digit(s.byte(at + 1))
+    if hi < 0 || lo < 0 { return .None }
+    .Some(((hi << 4) | lo).to_u8())
+}
+
+priv fn decode_hex16(hex: str) -> Option<[u8; 16]> {
+    if hex.len() != 32 { return .None }
+    let out = [0u8; 16]
+    for i in 0..16 {
+        let b = hex_byte(hex, i * 2) ?? return .None
+        out[i] = b
+    }
+    .Some(out)
+}
+
+priv fn hex_rgb(rgb: [u8; 4]) -> str {
+    "#${std.enc.hex_str([rgb[0], rgb[1], rgb[2]])}"
+}
+
+priv fn parse_shared_expected(spec: str) -> SharedExpected fails { CommandError } {
+    let usage = "expect: give X,Y=#RRGGBB, with X and Y fractions of the picture's width and height from 0 to 1 (like 0.5,0.5=#bfbfbf for its centre)"
+    let eq = std.text.split_once(spec, "=") ?? fail invalid_arg("$usage; got \"$spec\"")
+    let xy = std.text.split_once(eq.before, ",") ?? fail invalid_arg("$usage; got \"$spec\"")
+    let fx = std.num.parse_f64(xy.before.trim()) ?? fail invalid_arg("$usage; got \"$spec\"")
+    let fy = std.num.parse_f64(xy.after.trim()) ?? fail invalid_arg("$usage; got \"$spec\"")
+    if !std.f64.is_finite(fx) || fx < 0.0 || fx > 1.0 { fail invalid_arg("$usage; $fx is outside 0 to 1") }
+    if !std.f64.is_finite(fy) || fy < 0.0 || fy > 1.0 { fail invalid_arg("$usage; $fy is outside 0 to 1") }
+    let c = eq.after.trim()
+    let hex = c.strip_prefix("#") ?? c.clone()
+    if hex.len() != 6 { fail invalid_arg("$usage; \"$c\" is not a #RRGGBB colour") }
+    let r = hex_byte(hex, 0) ?? fail invalid_arg("$usage; \"$c\" is not a #RRGGBB colour")
+    let g = hex_byte(hex, 2) ?? fail invalid_arg("$usage; \"$c\" is not a #RRGGBB colour")
+    let b = hex_byte(hex, 4) ?? fail invalid_arg("$usage; \"$c\" is not a #RRGGBB colour")
+    SharedExpected { spec: spec.clone(), fx, fy, r, g, b }
+}
+
+priv fn clamp_coord(frac: f64, dim: u32) -> u32 {
+    if dim == 0 { return 0 }
+    let v = (frac * dim.to_f64()).to_u32()
+    if v >= dim { dim - 1 } else { v }
+}
+
+priv fn shared_grid_coords(width: u32, height: u32, expected: [SharedExpected]) -> Vec<u32> {
+    let coords: Vec<u32> = []
+    for row in 0..SHARED_GRID {
+        for col in 0..SHARED_GRID {
+            let fx = (col.to_f64() + 0.5) / SHARED_GRID.to_f64()
+            let fy = (row.to_f64() + 0.5) / SHARED_GRID.to_f64()
+            coords.push(clamp_coord(fx, width))
+            coords.push(clamp_coord(fy, height))
+        }
+    }
+    coords.push(clamp_coord(0.5, width))
+    coords.push(clamp_coord(0.5, height))
+    for want in expected {
+        coords.push(clamp_coord(want.fx, width))
+        coords.push(clamp_coord(want.fy, height))
+    }
+    coords
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn record_shared_frame(mut stats: SharedStats, gen: u64, width: u32, height: u32,
+                            has_rev: bool, rev: u64, at_s: f64, lag_ns: u64)
+{
+    stats.count += 1
+    if !stats.has_first { stats.has_first = true; stats.first_s = at_s }
+    if stats.has_last {
+        let dt_ns = ((at_s - stats.last_s) * 1000000000.0).to_u64()
+        stats.intervals.push(dt_ns)
+    }
+    stats.has_last = true
+    stats.last_s = at_s
+    stats.lags.push(lag_ns)
+    let new_ring = stats.rings.is_empty() || stats.rings[stats.rings.len() - 1].generation != gen
+    if new_ring {
+        stats.rings.push(SharedRingEntry { generation: gen, width, height, at_s })
+    }
+    let new_rev = stats.revisions.is_empty()
+        || stats.revisions[stats.revisions.len() - 1].has_rev != has_rev
+        || (has_rev && stats.revisions[stats.revisions.len() - 1].rev != rev)
+    if new_rev {
+        stats.revisions.push(SharedRevEntry { has_rev, rev, at_s })
+    }
+}
+
+priv fn check_shared_pixels(mut stats: SharedStats, rgba: [u8], expected: [SharedExpected],
+                            has_rev: bool, rev: u64, at_s: f64)
+{
+    let grid = (SHARED_GRID * SHARED_GRID).to_u64()
+    if rgba.len() < (grid + 1 + expected.len()) * 4 { return }
+    stats.checked += 1
+    let any_undrawn = false
+    let all_black = true
+    for i in 0..grid {
+        let off = i * 4
+        if rgba[off + 3] != 255 { any_undrawn = true }
+        if rgba[off] > SHARED_BLACK || rgba[off + 1] > SHARED_BLACK || rgba[off + 2] > SHARED_BLACK {
+            all_black = false
+        }
+    }
+    if any_undrawn { stats.undrawn.push(at_s) }
+    else if all_black { stats.black.push(at_s) }
+    let coff = grid * 4
+    stats.has_centre = true
+    stats.centre = [rgba[coff], rgba[coff + 1], rgba[coff + 2], rgba[coff + 3]]
+    while stats.matched.len() < expected.len() { stats.matched.push(SharedMatchStat {}) }
+    for idx in 0..expected.len() {
+        let want = expected[idx]
+        let off = (grid + 1 + idx) * 4
+        let got = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        let close = abs_diff_u8(want.r, got[0]) <= SHARED_TOLERANCE
+            && abs_diff_u8(want.g, got[1]) <= SHARED_TOLERANCE
+            && abs_diff_u8(want.b, got[2]) <= SHARED_TOLERANCE
+        if close { stats.matched[idx].matched += 1 }
+        stats.matched[idx].last_rgba = got
+        let found = for k in 0..stats.matched[idx].by_rev.len() {
+            let entry = stats.matched[idx].by_rev[k]
+            if entry.has_rev == has_rev && (!has_rev || entry.rev == rev) {
+                if close { stats.matched[idx].by_rev[k].matched += 1 }
+                stats.matched[idx].by_rev[k].read += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            stats.matched[idx].by_rev.push(SharedRevCount {
+                has_rev, rev, matched: if close { 1 } else { 0 }, read: 1,
+            })
+        }
+    }
+}
+
+priv fn shared_spread(values: Vec<u64>) -> std.json.Value {
+    let sorted = values.clone()
+    sorted.sort_u64()
+    object([
+        ("median", lag_ms(sorted, 50)),
+        ("p90", lag_ms(sorted, 90)),
+        ("p99", lag_ms(sorted, 99)),
+        ("max", lag_ms(sorted, 100)),
+    ])
+}
+
+priv fn shared_stream_problem(count: u64, ended: str) -> str {
+    if count == 0 {
+        if !ended.is_empty() { return "no frames arrived: $ended" }
+        return "no frames arrived"
+    }
+    if !ended.is_empty() { return "the stream ended early: $ended" }
+    ""
+}
+
+priv fn shared_send_release(mut c: Conn, gen: u64, slot: u64) needs { CtlHost, std.os.Libc } {
+    if c.fd < 0 { return }
+    let line = "{\"release\":{\"generation\":$gen,\"slot\":$slot}}\n"
+    let _ = send_request(c.fd, std.bytes.of_str(line).view_of())
+}
+
+priv fn shared_touch(socket: str, by: str) -> u64
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { CommandError }
+{
+    let c = conn_new(socket)
+    defer { conn_close(mut c); dispose_conn(move c) }
+    let r1 = conn_call(mut c, "get", [], by, false, "")
+    if !r1.ok { fail failed("touch get failed: ${r1.err}") }
+    let .Ok(d1) = parse_doc(r1.result.view_of()) else { fail failed("touch: unreadable get reply") }
+    let rev = j_u64(d1.root(), "revision", 0)
+    let apply_body = "{\"patch\":{},\"revision\":$rev,\"live\":true}"
+    let r2 = conn_call(mut c, "apply", std.bytes.of_str(apply_body).view_of(), by, false, "")
+    if !r2.ok { fail failed("touch apply failed: ${r2.err}") }
+    let .Ok(d2) = parse_doc(r2.result.view_of()) else { fail failed("touch: unreadable apply reply") }
+    j_u64(d2.root(), "revision", rev + 1)
+}
+
+priv fn shared_frames_command(mut ctx: Ctx, mut p: Params) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock }
+    fails { CommandError }
+{
+    if ctx.conn.target.is_some() {
+        fail invalid_arg("--shared requires --engine local; omit --shared for remote H.264 or image feeds")
+    }
+    let _ = arg_take(mut p, "shared")
+    for key in ["output", "profile", "format", "count"] {
+        if arg_has(p, key) { fail invalid_arg("--$key cannot be used with --shared") }
+    }
+    let check = arg_take(mut p, "check").as_bool() ?? false
+    let touch = arg_take(mut p, "touch").as_bool() ?? false
+    let expect_vals = items(arg_take(mut p, "expect"))
+    if !check && (!expect_vals.is_empty() || touch) {
+        fail invalid_arg("--expect and --touch require --check")
+    }
+    let expected: Vec<SharedExpected> = []
+    for item in expect_vals {
+        expected.push(parse_shared_expected(item.as_str() ?? "")?)
+    }
+    let seconds = arg_take(mut p, "seconds").as_f64() ?? 5.0
+    if seconds <= 0.0 || seconds > 2592000.0 { fail invalid_arg("--seconds: expected more than 0 and at most 2592000") }
+    let length_ns = (seconds * 1000000000.0).to_u64()
+    if arg_get(p, "fps").as_u64() is .Some(rate) && (rate < 1 || rate > 60) { fail invalid_arg("--fps: expected 1 to 60") }
+    if arg_get(p, "slots").as_u64() is .Some(slots) && (slots < 2 || slots > 8) { fail invalid_arg("--slots: expected 2 to 8") }
+
+    let (target, canvas) = normalize_target_canvas(mut p)?
+    if canvas != "main" {
+        if target != "program" && target != "preview" {
+            fail invalid_arg("--canvas: use program or preview; omit --canvas for a source")
+        }
+        target = "$canvas-$target"
+    }
+    arg_put(mut p, "target", js(target))
+    arg_rename(mut p, "width", "max_width")
+    arg_rename(mut p, "height", "max_height")
+
+    let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
+    ctx.conn.timeout_ms = 10000
+    let r = call_params(mut ctx, "shared_frames", args.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid shared_frames reply") }
+    let info_root = doc.root()
+    let info_target = j_str(info_root, "target")
+    let info_transport = j_str(info_root, "transport")
+    let info_service = j_str(info_root, "service")
+    let info_format = j_str(info_root, "format")
+    let info_slots = j_u64(info_root, "slots", 0)
+    let host_time = j_u64(info_root, "host_time", 0)
+    if info_service.is_empty() || info_slots < 2 || info_slots > 8 {
+        fail failed("invalid shared_frames stream metadata")
+    }
+    let reply_bgra = if info_format == "rgba8unorm" { 0u32 } else { 1u32 }
+
+    defer Native.shared_close()
+    let connected = std.sys.Clock.now()
+    let stats = SharedStats {}
+    let cur_gen = 0u64
+    let cur_slots = 0u32
+    let cur_w = 0u32
+    let cur_h = 0u32
+    let showing = false
+    let show_gen = 0u64
+    let show_slot = 0u64
+    let touched = false
+    let touch_rev = 0u64
+    let touch_at_s = 0.0
+    let ended = ""
+    let line = std.bytes.Bytes.new()
+    let em = ""
+
+    loop {
+        let now = std.sys.Clock.now()
+        let elapsed_ns = now - connected
+        if elapsed_ns >= length_ns { break }
+        if touch && !touched && elapsed_ns >= length_ns / 2 {
+            touch_rev = shared_touch(ctx.g.socket, ctx.g.by)?
+            touch_at_s = (std.sys.Clock.now() - connected).to_f64() / 1000000000.0
+            touched = true
+        }
+        let left_ns = length_ns - elapsed_ns
+        let wait_ms = std.num.max(1u64, std.num.min(left_ns, 250000000u64) / 1000000)
+        ctx.conn.timeout_ms = wait_ms
+        let st = conn_read_line(mut ctx.conn, mut line, mut em, 0)
+        if st == 3 { continue }
+        if st == 1 { ended = "lost the shared frame stream: isocastd closed the connection"; break }
+        if st != 0 { ended = em.clone(); break }
+        let .Ok(ldoc) = parse_doc(line.view_of()) else { ended = "invalid shared frame message"; break }
+        let lroot = ldoc.root()
+        if lroot.get("end") is .Some(ev) {
+            ended = ev.as_str() ?? "stream ended"
+            break
+        }
+        if lroot.get("ring") is .Some(rv) {
+            let gen = j_u64(rv, "generation", 0)
+            let slots = j_u64(rv, "slots", 0).to_u32()
+            let rw = j_u64(rv, "width", 0).to_u32()
+            let rh = j_u64(rv, "height", 0).to_u32()
+            let tok_hex = j_str(rv, "token")
+            let .Some(tok) = decode_hex16(tok_hex) else { ended = "invalid shared ring token"; break }
+            if showing {
+                shared_send_release(mut ctx.conn, show_gen, show_slot)
+                showing = false
+            }
+            let meta = [rw, rh, reply_bgra]
+            let rc = Native.shared_open(std.bytes.of_str(info_service).view_of(), tok, slots, reply_bgra, mut meta)
+            if rc != 0 {
+                ended = match rc {
+                    -2 => "timed out redeeming shared surfaces",
+                    -3 => "engine refused shared surface token",
+                    -4 => "engine returned invalid shared surfaces",
+                    _ => "failed to open shared surfaces",
+                }
+                break
+            }
+            cur_gen = gen
+            cur_slots = slots
+            cur_w = meta[0]
+            cur_h = meta[1]
+            continue
+        }
+        if lroot.get("frame") is .Some(fv) {
+            let gen = j_u64(fv, "generation", 0)
+            let slot = j_u64(fv, "slot", 99)
+            let ftime = j_u64(fv, "time", 0)
+            let rev_node = fv.get("revision")
+            let has_rev = rev_node is .Some(rn) && rn.as_u64().is_some()
+            let rev = if rev_node is .Some(rn) { rn.as_u64() ?? 0 } else { 0 }
+            if gen != cur_gen || slot >= cur_slots.to_u64() || cur_w == 0 || cur_h == 0 {
+                shared_send_release(mut ctx.conn, gen, slot)
+                continue
+            }
+            let arrived = std.sys.Clock.now()
+            let at_s = (arrived - connected).to_f64() / 1000000000.0
+            let engine_now = host_time.saturating_add(arrived - connected)
+            let lag_ns = engine_now.saturating_sub(ftime)
+            record_shared_frame(mut stats, gen, cur_w, cur_h, has_rev, rev, at_s, lag_ns)
+            if check {
+                let coords = shared_grid_coords(cur_w, cur_h, expected.view_of())
+                let pts = coords.len() / 2
+                let rgba = Vec.zeroed_u8(pts * 4)
+                let src = Native.shared_sample(slot.to_u32(), coords.view_of(), mut rgba.view_of_mut())
+                if src != 0 {
+                    shared_send_release(mut ctx.conn, gen, slot)
+                    ended = "could not read shared surface pixels back"
+                    break
+                }
+                check_shared_pixels(mut stats, rgba.view_of(), expected.view_of(), has_rev, rev, at_s)
+            }
+            if showing { shared_send_release(mut ctx.conn, show_gen, show_slot) }
+            showing = true
+            show_gen = gen
+            show_slot = slot
+        }
+    }
+    if showing { shared_send_release(mut ctx.conn, show_gen, show_slot) }
+
+    let elapsed = std.num.max(1000000u64, std.sys.Clock.now() - connected).to_f64() / 1000000000.0
+    let fps = if stats.has_first && stats.has_last && stats.count > 1 && stats.last_s > stats.first_s {
+        (stats.count - 1).to_f64() / (stats.last_s - stats.first_s)
+    } else {
+        stats.count.to_f64() / elapsed
+    }
+    let last_w = if !stats.rings.is_empty() { stats.rings[stats.rings.len() - 1].width } else { 0u32 }
+    let last_h = if !stats.rings.is_empty() { stats.rings[stats.rings.len() - 1].height } else { 0u32 }
+    let has_touch_shown = false
+    let touch_shown_ms = 0.0
+    if touched {
+        for r in stats.revisions {
+            if r.has_rev && r.rev == touch_rev && r.at_s >= touch_at_s {
+                has_touch_shown = true
+                touch_shown_ms = (r.at_s - touch_at_s) * 1000.0
+                break
+            }
+        }
+    }
+
+    let problems: Vec<str> = []
+    let end_prob = shared_stream_problem(stats.count, ended)
+    if !end_prob.is_empty() { problems.push(end_prob) }
+    if check {
+        if !stats.undrawn.is_empty() {
+            problems.push("${counted(stats.undrawn.len(), "frame")} had pixels the daemon never drew (alpha below 255)")
+        }
+        if !stats.black.is_empty() {
+            let bl = if stats.black.len() == 1 { "1 frame was black" } else { "${stats.black.len()} frames were black" }
+            problems.push(bl)
+        }
+        for i in 0..expected.len() {
+            let m = if i < stats.matched.len() { stats.matched[i].matched } else { 0 }
+            let got = if i < stats.matched.len() { stats.matched[i].last_rgba } else { [0u8; 4] }
+            if m == 0 {
+                problems.push("${expected[i].spec}: no frame had that colour (last read ${hex_rgb(got)})")
+            }
+        }
+        if touched && !has_touch_shown {
+            problems.push("no frame showed the revision of the empty change")
+        }
+    }
+
+    let rc = if ctx.g.json {
+        let jrings: Vec<std.json.Value> = []
+        for ring in stats.rings {
+            jrings.push(object([
+                ("generation", ju(ring.generation)),
+                ("width", ju(ring.width.to_u64())),
+                ("height", ju(ring.height.to_u64())),
+                ("at_s", std.json.Value.from_f64(ring.at_s)),
+            ]))
+        }
+        let jrevs: Vec<std.json.Value> = []
+        for rev in stats.revisions {
+            jrevs.push(object([
+                ("revision", if rev.has_rev { ju(rev.rev) } else { .Null }),
+                ("at_s", std.json.Value.from_f64(rev.at_s)),
+            ]))
+        }
+        let jtouch: std.json.Value = if touched {
+            object([
+                ("revision", ju(touch_rev)),
+                ("at_s", std.json.Value.from_f64(touch_at_s)),
+                ("shown_after_ms", if has_touch_shown { std.json.Value.from_f64(touch_shown_ms) } else { .Null }),
+            ])
+        } else { .Null }
+        let jcheck: std.json.Value = if check {
+            let jblack: Vec<std.json.Value> = []
+            for t in stats.black { jblack.push(std.json.Value.from_f64(t)) }
+            let jcentre: std.json.Value = if stats.has_centre {
+                array([ju(stats.centre[0].to_u64()), ju(stats.centre[1].to_u64()),
+                    ju(stats.centre[2].to_u64()), ju(stats.centre[3].to_u64())])
+            } else { .Null }
+            let jexp: Vec<std.json.Value> = []
+            for i in 0..expected.len() {
+                let m = if i < stats.matched.len() { stats.matched[i].matched } else { 0 }
+                let got = if i < stats.matched.len() { stats.matched[i].last_rgba } else { [0u8; 4] }
+                let jby: Vec<std.json.Value> = []
+                if i < stats.matched.len() {
+                    for br in stats.matched[i].by_rev {
+                        jby.push(object([
+                            ("revision", if br.has_rev { ju(br.rev) } else { .Null }),
+                            ("frames_matching", ju(br.matched)),
+                            ("frames", ju(br.read)),
+                        ]))
+                    }
+                }
+                jexp.push(object([
+                    ("spec", js(expected[i].spec)),
+                    ("frames_matching", ju(m)),
+                    ("last_rgba", array([ju(got[0].to_u64()), ju(got[1].to_u64()), ju(got[2].to_u64()), ju(got[3].to_u64())])),
+                    ("by_revision", array(jby.view_of())),
+                ]))
+            }
+            object([
+                ("frames_read_back", ju(stats.checked)),
+                ("samples_per_frame", ju((SHARED_GRID * SHARED_GRID).to_u64())),
+                ("black_frames", ju(stats.black.len())),
+                ("black_at_s", array(jblack.view_of())),
+                ("undrawn_frames", ju(stats.undrawn.len())),
+                ("centre_rgba", jcentre),
+                ("expected", array(jexp.view_of())),
+            ])
+        } else { .Null }
+        let jprobs: Vec<std.json.Value> = []
+        for prob in problems { jprobs.push(js(prob)) }
+        let payload = object([
+            ("target", js(info_target)),
+            ("transport", js(info_transport)),
+            ("service", js(info_service)),
+            ("format", js(info_format)),
+            ("slots", ju(info_slots)),
+            ("width", ju(last_w.to_u64())),
+            ("height", ju(last_h.to_u64())),
+            ("frames", ju(stats.count)),
+            ("seconds", std.json.Value.from_f64(elapsed)),
+            ("fps", std.json.Value.from_f64(fps)),
+            ("lag_ms", shared_spread(stats.lags)),
+            ("interval_ms", shared_spread(stats.intervals)),
+            ("rings", array(jrings.view_of())),
+            ("revisions", array(jrevs.view_of())),
+            ("touch", jtouch),
+            ("check", jcheck),
+            ("ended", if ended.is_empty() { .Null } else { js(ended) }),
+            ("problems", array(jprobs.view_of())),
+            ("ok", jb(problems.is_empty())),
+        ])
+        emit_value(mut ctx, "frames", payload, false)
+    } else {
+        let out = "Received ${counted(stats.count, "frame")} of $info_target through $info_slots shared ${last_w}x${last_h} surfaces ($info_transport), ${fmt_f1(fps)} fps\n"
+        stats.lags.sort_u64()
+        let med = lag_ms(stats.lags, 50)
+        let p90 = lag_ms(stats.lags, 90)
+        let mx = lag_ms(stats.lags, 100)
+        if med.as_f64() is .Some(m) && p90.as_f64() is .Some(n) && mx.as_f64() is .Some(x) {
+            out.push("Frames arrived ${fmt_f1(m)} ms after their time (median; 90% within ${fmt_f1(n)} ms, max ${fmt_f1(x)} ms)\n")
+        }
+        if stats.rings.len() > 1 {
+            out.push("Rings: ${stats.rings.len()} (the size changed)\n")
+        }
+        let rev_parts: Vec<str> = []
+        for rev in stats.revisions {
+            if rev.has_rev { rev_parts.push("${rev.rev} at ${fmt_f2(rev.at_s)} s") }
+            else { rev_parts.push("none at ${fmt_f2(rev.at_s)} s") }
+        }
+        out.push("Setup revisions shown: ${std.text.join(rev_parts, ", ")}\n")
+        if touched {
+            if has_touch_shown {
+                out.push("An empty change at ${fmt_f2(touch_at_s)} s made revision $touch_rev; frames showed it ${fmt_f1(touch_shown_ms)} ms later\n")
+            } else {
+                out.push("An empty change at ${fmt_f2(touch_at_s)} s made revision $touch_rev; no frame showed it\n")
+            }
+        }
+        if check {
+            let where = if std.os.linux() { "from shared memory" }
+                else if std.os.macos() { "from shared IOSurface" }
+                else { "through this process's GPU" }
+            out.push("Read back ${counted(stats.checked, "frame")} $where (${SHARED_GRID * SHARED_GRID} pixels each): ${stats.black.len()} black, ${stats.undrawn.len()} not drawn\n")
+            if stats.has_centre {
+                out.push("Centre pixel of the last frame: ${hex_rgb(stats.centre)} (alpha ${stats.centre[3]})\n")
+            }
+            for i in 0..expected.len() {
+                let m = if i < stats.matched.len() { stats.matched[i].matched } else { 0 }
+                let got = if i < stats.matched.len() { stats.matched[i].last_rgba } else { [0u8; 4] }
+                out.push("${expected[i].spec}: $m of ${counted(stats.checked, "frame")} matched (last read ${hex_rgb(got)})\n")
+            }
+        }
+        if !ended.is_empty() { out.push("The stream ended: $ended\n") }
+        for prob in problems { out.push("Problem: $prob\n") }
+        emit_text(mut ctx, out)
+    }
+    if problems.is_empty() { rc } else { EXIT_ERR }
+}
+
+test "shared_frames expected parser, grid sampling, and pixel checks" {
+    let e = parse_shared_expected("0.25,0.5=#2050c0")?
+    assert e.r == 32 && e.g == 80 && e.b == 192
+    assert (try parse_shared_expected("0.5=#fff")).is_err()
+    assert (try parse_shared_expected("2,0=#ffffff")).is_err()
+    assert decode_hex16("00112233445566778899aabbccddeeff") is .Some(t) && t[0] == 0 && t[15] == 255
+    assert decode_hex16("short").is_none()
+
+    let coords = shared_grid_coords(100, 50, [e.clone()])
+    assert coords.len() == (64 + 1 + 1) * 2
+    assert coords[128] == 50 && coords[129] == 25
+    assert coords[130] == 25 && coords[131] == 25
+
+    // Non-black drawn frame with matching expected pixel
+    let rgba = Vec.zeroed_u8((64 + 1 + 1) * 4)
+    for i in 0..66 {
+        rgba[i * 4 + 0] = 32
+        rgba[i * 4 + 1] = 80
+        rgba[i * 4 + 2] = 192
+        rgba[i * 4 + 3] = 255
+    }
+    let st = SharedStats {}
+    check_shared_pixels(mut st, rgba.view_of(), [e], true, 3, 0.5)
+    assert st.checked == 1 && st.black.is_empty() && st.undrawn.is_empty()
+    assert st.matched.len() == 1 && st.matched[0].matched == 1
+    assert shared_stream_problem(10, "").is_empty()
+    assert shared_stream_problem(0, "") == "no frames arrived"
+    assert shared_stream_problem(5, "eof") == "the stream ended early: eof"
+}

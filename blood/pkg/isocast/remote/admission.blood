@@ -1,0 +1,71 @@
+namespace isocast.remote
+
+pub const HANDSHAKE_MS: u64 = 2000
+priv const RATE_MS: u64 = 10000
+priv const RATE_IPS: u64 = 1024
+
+@derive(Copy)
+priv struct Rate {
+    priv ip: std.sys.IpAddr, priv start: u64, priv attempts: u32 = 0, priv pairs: u32 = 0,
+}
+
+/// Counts start at accept, before any attacker-controlled framing. The
+/// caller counts in-flight handshakes from its live slots, so every close
+/// and every successful Hello returns credit without a separate release.
+pub struct Admission { priv rates: Vec<Rate> = [], priv pairing: Vec<u64> = [] }
+pub fn Admission.new() -> Admission { Admission {} }
+
+pub fn Admission.handshake(mut a: Admission, peer: std.sys.IpAddr, active: u64, same: u64, now: u64) -> bool {
+    if active >= 8 || same >= 4 { return false }
+    if (a.rates.find_index { r => r.ip == peer }) is .Some(i) {
+        if now.saturating_sub(a.rates[i].start) >= RATE_MS { a.rates[i] = Rate { ip: peer, start: now } }
+        if a.rates[i].attempts >= 128 { return false }
+        a.rates[i].attempts += 1
+        return true
+    }
+    if a.rates.len() == RATE_IPS {
+        a.rates.retain { r => now.saturating_sub(r.start) < RATE_MS }
+        if a.rates.len() == RATE_IPS { return false }
+    }
+    a.rates.push(Rate { ip: peer, start: now, attempts: 1 })
+    true
+}
+
+/// A PAIR preface can supply a new certificate, so limit it separately
+/// before buffering or parsing it. Keep two rolling starts globally, plus
+/// a per-IP budget. A reconnect with a saved pin does not spend this credit.
+pub fn Admission.pair(mut a: Admission, peer: std.sys.IpAddr, now: u64) -> bool {
+    let .Some(i) = (a.rates.find_index { r => r.ip == peer }) else { return false }
+    a.pairing.retain { start => now.saturating_sub(start) < HANDSHAKE_MS }
+    if a.pairing.len() >= 2 || a.rates[i].pairs >= MAX_FAILURES { return false }
+    a.rates[i].pairs += 1
+    a.pairing.push(now)
+    true
+}
+
+test "handshake admission caps active slots, source bursts and rate table memory" {
+    let a = Admission.new()
+    let peer = std.sys.IpAddr.parse("10.0.0.1")?
+    assert !a.handshake(peer, 8, 0, 0) && !a.handshake(peer, 4, 4, 0)
+    for _ in 0..128 { assert a.handshake(peer, 7, 3, 1) }
+    assert !a.handshake(peer, 0, 0, 10000)
+    for i in 1..RATE_IPS {
+        assert a.handshake(.V4(std.sys.Ipv4Addr.from_bits(i.to_u32())), 0, 0, 2)
+    }
+    let other = std.sys.IpAddr.parse("10.0.0.2")?
+    assert !a.handshake(other, 0, 0, 10000)
+    assert a.handshake(other, 0, 0, 10001)
+    assert a.handshake(peer, 0, 0, 10002)
+}
+
+test "pairing limits are shared across IPs and independent of pinned reconnects" {
+    let a = Admission.new()
+    let first = std.sys.IpAddr.parse("::1")?
+    let second = std.sys.IpAddr.parse("10.0.0.2")?
+    assert a.handshake(first, 0, 0, 0) && a.handshake(second, 1, 0, 0)
+    assert a.pair(first, 0) && a.pair(first, 1) && !a.pair(second, 1999)
+    assert a.handshake(first, 2, 2, 1999) && a.pair(second, 2000)
+    assert a.pair(first, 2500) && a.pair(first, 4500) && a.pair(first, 4501)
+    assert !a.pair(first, 8000) && a.pair(second, 8000)
+    assert a.handshake(first, 0, 0, 10000) && a.pair(first, 10000)
+}

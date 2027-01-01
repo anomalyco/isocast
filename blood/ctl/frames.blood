@@ -3,6 +3,7 @@
 namespace isocast_ctl
 
 priv const MAX_RECORD: u64 = 64 * 1024 * 1024
+priv const FRAME_START_TIMEOUT_NS: u64 = 10000000000
 
 priv fn fill_frames(mut c: Conn, n: u64, until: u64) -> bool
     needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError }
@@ -47,21 +48,27 @@ priv fn annex_b(mut data: [u8]) fails { CommandError } {
     }
 }
 
+priv fn frame_deadline(connected: u64, first_frame: u64, duration: u64, startup_ns: u64) -> u64 {
+    if first_frame == 0 { connected + startup_ns } else { first_frame + duration }
+}
+
 priv struct Capture {
-    pub keys: u64 = 0, pub bytes: u64 = 0,
+    pub keys: u64 = 0, pub bytes: u64 = 0, pub written: u64 = 0,
     pub width: u64 = 0, pub height: u64 = 0,
     pub lag: Vec<u64> = [], pub ended: std.json.Value = .Null,
     pub seconds: f64 = 0.0,
 }
 
-priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64) -> Capture
+priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64, mut stats: Capture)
     needs { CtlHost, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { CommandError }
 {
-    let start = std.sys.Clock.now()
-    let until = start + duration
+    let connected = std.sys.Clock.now()
+    let first_frame = 0u64
     let sets = std.bytes.Bytes.new()
-    let stats = Capture {}
-    while std.sys.Clock.now() < until && fill_frames(mut c, 4, until)? {
+    loop {
+        let until = frame_deadline(connected, first_frame, duration, FRAME_START_TIMEOUT_NS)
+        if std.sys.Clock.now() >= until { break }
+        if !fill_frames(mut c, 4, until)? { break }
         let size = std.bytes.load_u32_be(c.rx.view_of(), 0).to_u64()
         if size < 20 || size > MAX_RECORD { fail failed("invalid $size-byte frame record") }
         let end = size + 4
@@ -70,8 +77,10 @@ priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64) -> Cap
         if kind == 1 {
             parameter_sets(c.rx.view_range(24, end), mut sets)?
         } else if kind == 2 || kind == 3 {
+            let arrived = std.sys.Clock.now()
+            if first_frame == 0 { first_frame = arrived }
             let seq = std.bytes.load_u64_be(c.rx.view_of(), 8)
-            let now = host.saturating_add(std.sys.Clock.now() - start)
+            let now = host.saturating_add(arrived - connected)
             stats.lag.push(now.saturating_sub(seq))
             stats.width = std.bytes.load_u32_be(c.rx.view_of(), 16).to_u64()
             stats.height = std.bytes.load_u32_be(c.rx.view_of(), 20).to_u64()
@@ -82,6 +91,7 @@ priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64) -> Cap
                 std.sys.Fs.write_all(fd, sets.view_of()) catch { e => fail failed("write parameter sets: ${e.kind.message()}") }
             }
             std.sys.Fs.write_all(fd, c.rx.view_range(24, end)) catch { e => fail failed("write frame: ${e.kind.message()}") }
+            stats.written += 1
             stats.bytes += end - 24
         } else if kind == 4 {
             stats.ended = js(std.text.from_utf8_lossy(c.rx.view_range(24, end)))
@@ -90,10 +100,12 @@ priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64) -> Cap
         // Revision and future kinds are length-delimited too.
         c.rx.consume(end)
     }
-    stats.seconds = std.num.max(1000000u64, std.sys.Clock.now() - start).to_f64() / 1000000000.0
+    let base = if first_frame != 0 { first_frame } else { connected }
+    stats.seconds = std.num.max(1000000u64, std.sys.Clock.now() - base).to_f64() / 1000000000.0
     stats.lag.sort_u64()
-    stats
 }
+
+priv fn should_remove_capture(written: u64) -> bool { written == 0 }
 
 priv fn lag_ms(lags: Vec<u64>, percent: u64) -> std.json.Value {
     if lags.is_empty() { return .Null }
@@ -128,6 +140,36 @@ priv fn capture_result(mut ctx: Ctx, stats: Capture, target: str, path: str) -> 
     if !stats.ended.is_null() { EXIT_ERR } else { result }
 }
 
+/// Prepare `frames --format png|jpeg|ndjson` parameters matching what
+/// `blood/pkg/isocast/proto/rpc.blood` accepts and `data.blood` honours.
+priv fn prepare_image_feed_params(mut p: Params, png: bool) fails { CommandError } {
+    let (target, canvas) = normalize_target_canvas(mut p)?
+    let _ = arg_take(mut p, "fps")
+    if canvas != "main" && canvas != "vertical" {
+        fail invalid_arg("--canvas: image feeds support main or vertical")
+    }
+    if png {
+        if canvas == "vertical" && target == "preview" {
+            fail invalid_arg("--canvas vertical only supports program or scene:ID for PNG feeds")
+        }
+        if target == "preview" {
+            arg_put(mut p, "preview", jb(true))
+        } else if target.starts_with("scene:") {
+            arg_put(mut p, "scene", js(target[6..target.len()].clone()))
+        } else if target != "program" {
+            if canvas != "main" { fail invalid_arg("--canvas: omit --canvas for a source") }
+            arg_put(mut p, "source", js(target))
+        }
+        if canvas != "main" { arg_put(mut p, "canvas", js(canvas)) }
+    } else {
+        if target != "program" {
+            fail invalid_arg("JPEG/NDJSON frames only support the program target on this engine; use --format png or H.264 for preview, scene:ID or a source")
+        }
+        arg_put(mut p, "target", js("program"))
+        if canvas != "main" { arg_put(mut p, "canvas", js(canvas)) }
+    }
+}
+
 /// Additional image feeds use the existing frame / snapshot APIs. Do not
 /// mix progress text or pretty-printed JSON into binary or NDJSON stdout.
 priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: u64) -> u8
@@ -139,17 +181,7 @@ priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: 
     }
     let png = format == "png"
     let fps = arg_get(p, "fps").as_u64() ?? 30
-    // The v2 frame and snapshot methods take width; the client paces requests.
-    if png || ctx.conn.target.is_some() {
-        let _ = arg_take(mut p, "fps")
-        arg_rename(mut p, "max_width", "width")
-    }
-    if png {
-        let target = arg_take(mut p, "target").as_str() ?? "program"
-        if target == "preview" { arg_put(mut p, "preview", jb(true)) }
-        else if target.starts_with("scene:") { arg_put(mut p, "scene", js(target[6..target.len()].clone())) }
-        else if target != "program" { arg_put(mut p, "source", js(target)) }
-    }
+    prepare_image_feed_params(mut p, png)?
     let n = 0u64
     while n < limit && std.sys.Clock.now() < until {
         let start = std.sys.Clock.now()
@@ -164,7 +196,6 @@ priv fn image_feed(mut ctx: Ctx, mut p: Params, format: str, until: u64, limit: 
         }
         let .Ok(d) = parse_doc(reply.result.view_of()) else { fail failed("unreadable frame") }
         let frame = d.root()
-        if !png && ctx.conn.target.is_none() && frame.get("seq") is .Some(seq) { arg_put(mut p, "after", seq.to_value()) }
         let data = j_str(frame, if png { "png_base64" } else { "jpeg_base64" })
         if data.is_empty() { fail failed("missing frame image") }
         let written = if format == "ndjson" || ctx.g.json {
@@ -202,17 +233,14 @@ priv fn frames_command(mut ctx: Ctx, mut p: Params) -> u8
     let duration = (seconds * 1000000000.0).to_u64()
     if arg_get(p, "fps").as_u64() is .Some(rate) && (rate < 1 || rate > 60) { fail invalid_arg("--fps: expected 1 to 60") }
     let format = arg_take(mut p, "format").as_str() ?? "h264"
-    if format == "png" && (arg_get(p, "canvas").as_str() ?? "main") != "main" {
-        fail invalid_arg("PNG snapshots use the main canvas; use --format jpeg for other canvases")
-    }
-    frame_target(mut p)?
-    let target = arg_strval(p, "target")
     if format != "h264" {
         let count = arg_take(mut p, "count").as_u64() ?? std.u64.MAX
         if count == 0 { fail invalid_arg("--count: expected a positive integer") }
         return image_feed(mut ctx, mut p, format, std.sys.Clock.now() + duration, count)?
     }
     if arg_has(p, "count") { fail invalid_arg("--count is for image feeds; use --seconds for h264") }
+    frame_target(mut p)?
+    let target = arg_strval(p, "target")
     let dest = arg_take(mut p, "output").as_str() ?? "${image_stem(target)}.h264"
     let path = local_path(dest, false)?
     let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
@@ -223,11 +251,24 @@ priv fn frames_command(mut ctx: Ctx, mut p: Params) -> u8
     if j_str(doc.root(), "codec") != "h264" { fail failed("expected an H.264 stream") }
     let host = j_u64(doc.root(), "host_time", 0)
     let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail failed("cannot open $path: ${e.kind.message()}") }
-    let result = try read_frames(mut ctx.conn, fd, host, duration)
+    let stats = Capture {}
+    let result = try read_frames(mut ctx.conn, fd, host, duration, mut stats)
     std.sys.Fs.close(move fd) catch { e => fail failed("closing $path: ${e.kind.message()}") }
     match result {
-        .Ok(stats) => capture_result(mut ctx, stats, target, path),
-        .Err(e) => fail e,
+        .Ok(_) => {
+            if should_remove_capture(stats.written) && stats.ended.is_null() {
+                std.sys.Fs.remove(path) ?? ()
+                fail failed("no H.264 frames arrived within 10 s")
+            }
+            capture_result(mut ctx, stats, target, path)
+        },
+        .Err(e) => {
+            if should_remove_capture(stats.written) {
+                std.sys.Fs.remove(path) ?? ()
+                fail e
+            }
+            fail failed("${e.message} (kept partial capture at $path)")
+        },
     }
 }
 
@@ -242,4 +283,35 @@ test "AVCC conversion validates every length and writes Annex B start codes" {
     bytes[3] = 30
     assert (try annex_b(mut bytes)).is_err()
     assert lag_ms([], 50).is_null() && lag_ms([1000000, 3000000], 50).as_f64() == .Some(3.0)
+    // First-frame timing starts counting at first_frame, bounded by startup timeout before that.
+    assert frame_deadline(100, 0, 2000, 10000) == 10100
+    assert frame_deadline(100, 1500, 2000, 10000) == 3500
+    assert should_remove_capture(0) && !should_remove_capture(1)
+}
+
+test "image feed params honour engine schemas and reject unsupported targets" {
+    let png = Params {}
+    arg_put(mut png, "target", js("scene:intro"))
+    arg_put(mut png, "canvas", js("vertical"))
+    arg_put(mut png, "width", ju(320))
+    arg_put(mut png, "fps", ju(10))
+    prepare_image_feed_params(mut png, true)?
+    assert arg_strval(png, "scene") == "intro" && arg_strval(png, "canvas") == "vertical"
+    assert arg_get(png, "width").as_u64() == .Some(320) && !arg_has(png, "fps") && !arg_has(png, "target")
+
+    let jpeg = Params {}
+    arg_put(mut jpeg, "canvas", js("vertical"))
+    arg_put(mut jpeg, "width", ju(480))
+    prepare_image_feed_params(mut jpeg, false)?
+    assert arg_strval(jpeg, "target") == "program" && arg_strval(jpeg, "canvas") == "vertical"
+    assert arg_get(jpeg, "width").as_u64() == .Some(480) && !arg_has(jpeg, "max_width")
+
+    let bad_jpeg = Params {}
+    arg_put(mut bad_jpeg, "target", js("preview"))
+    assert (try prepare_image_feed_params(mut bad_jpeg, false)).is_err()
+
+    let bad_png = Params {}
+    arg_put(mut bad_png, "target", js("preview"))
+    arg_put(mut bad_png, "canvas", js("vertical"))
+    assert (try prepare_image_feed_params(mut bad_png, true)).is_err()
 }

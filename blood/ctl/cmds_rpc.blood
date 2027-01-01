@@ -160,6 +160,29 @@ priv fn confirm_exit(fd: i32) needs { CtlHost, std.os.Libc, std.sys.Clock } fail
     if n != 0 { fail failed("expected EOF after shutdown") }
 }
 
+/// Pre-check the invitation export destination before opening a pairing window
+/// (missing parent directory, existing file or dangling symlink, or Windows
+/// network drive). Exclusive creation inside export_invitation remains the
+/// final authority.
+priv fn check_export_dest(file: str) needs { Native, std.sys.Fs } fails { CommandError } {
+    if std.os.target() is .Windows {
+        let rc = Native.key_dest_ok(file)
+        if rc == -1 { fail failed("--output already exists; choose a new file") }
+        if rc == -2 { fail failed("--output parent directory does not exist") }
+        if rc != 0 { fail failed("--output requires a new file on a local drive") }
+        return
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), file) ?? ""
+    if !parent.is_empty() && !is_dir(parent) {
+        fail failed("--output parent directory does not exist: $parent")
+    }
+    // Fs.stat does not follow symlinks (lstat), so dangling links are caught too.
+    match try std.sys.Fs.stat(file) {
+        .Ok(_) => fail failed("--output already exists; choose a new file"),
+        .Err(e) => if !(e.kind is .NotFound) { fail failed("--output: ${e.kind.message()}") },
+    }
+}
+
 priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
     needs { CtlHost, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Tty }
     fails { CommandError }
@@ -169,8 +192,9 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
         return engines_command(mut ctx, path, p)?
     }
     if path == "mcp" || path.starts_with("mcp ") { return mcp_command(mut ctx, path, p)? }
+    if path == "debug advertise" { return debug_advertise_command(mut ctx, p)? }
     if path == "frames" {
-        if arg_has(p, "shared") { return delegate_exec(ctx.g) }
+        if arg_has(p, "shared") { return shared_frames_command(mut ctx, mut p)? }
         return frames_command(mut ctx, mut p)?
     }
     if arg_has(p, "output") && (path == "setup init" || path == "setup import-obs" || path == "profile export" || path == "collection export") {
@@ -194,9 +218,7 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
         let dest = arg_strval(p, "output")
         if dest == "-" { fail invalid_arg("--output requires a new file; cannot print a pairing invitation") }
         let file = local_path(dest, false)?
-        // Avoid replacing a live ticket on an ordinary retry. Exclusive creation
-        // below is the authority even if the directory changes after this check.
-        if (try std.sys.Fs.stat(file)).is_ok() { fail failed("--output already exists; choose a new file") }
+        check_export_dest(file)?
         let by = ctx.g.by.clone()
         let reply = conn_call(mut ctx.conn, "remote_pair_begin", [], by, false, file)
         if !reply.ok { return emit_rpc_err(mut ctx, reply) }
