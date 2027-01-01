@@ -1,0 +1,168 @@
+namespace isocast_vst3
+
+priv const LIMIT: u64 = 4194304
+priv const CHUNK: u64 = 1048576
+priv const PARAMS: i32 = 4096
+priv const RATE: u32 = 48000
+priv const FRAMES: u32 = 480
+priv const SAMPLES_BYTES: u64 = 3840
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Init {
+    version: u32
+    token: str
+    ctrl_endpoint: str
+    audio_endpoint: Option<str>
+    mode: Mode
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+priv enum Mode {
+    Probe { bundle_path: str },
+    Host {
+        bundle_path: str, class_id: Option<str>, sample_rate: u32, max_block_size: u32,
+        sidechain_enabled: bool = false, state: Option<str>, controller_state: Option<str>, title: str = "",
+    },
+}
+
+@derive(std.Json, Copy)
+priv struct Sequence { id: u64 }
+
+@derive(std.Json)
+@std.Json(tag: "cmd", rename_all: "snake_case")
+priv enum Command {
+    GetParams,
+    SetParam { param_id: u32, value: f64 },
+    GetState,
+    SetState { state: Option<str>, controller_state: Option<str> },
+    SetSidechain { enabled: bool },
+    OpenEditor { title: Option<str> },
+    CloseEditor,
+    Shutdown,
+}
+
+@derive(std.Json, Eq)
+priv struct Snapshot {
+    @std.Json(omit_empty) state: Option<str> = .None
+    @std.Json(omit_empty) controller_state: Option<str> = .None
+}
+
+priv struct Problem { message: str }
+priv fn error(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn parse_init(bytes: [u8]) -> Option<Init> {
+    if bytes.len() > LIMIT { return .None }
+    let init = std.json.decode_bytes<Init>(bytes) ?? return .None
+    if init.version != 1 || init.token.len() != 32 { return .None }
+    .Some(init)
+}
+
+priv fn first_line() -> Option<Init> needs { Host } {
+    let buf = [0u8; 8192]
+    let line = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let read = Host.stdin(mut buf)
+        if read <= 0 { return .None }
+        let n = std.bytes.find_byte(buf, 0, read.to_u64(), '\n')
+        if line.len() + n > LIMIT { return .None }
+        line.push_bytes(buf[..n])
+        if n < read.to_u64() { return parse_init(line.view_of()) }
+    }
+}
+
+priv fn hello(role: u8, token: str) -> Vec<u8> {
+    let data = std.bytes.of_str("IV3H")
+    data.push_u32_le(1)
+    data.push(role)
+    for b in std.bytes.of_str(token) { data.push(b) }
+    data
+}
+
+priv fn send(text: str) -> bool needs { Host } {
+    if text.is_empty() || text.len() > LIMIT { return false }
+    let header = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut header, 0, text.len().to_u32())
+    Host.write(header) && Host.write(text)
+}
+
+priv fn frame_size(header: [u8]) -> Option<u64> {
+    if header.len() != 4 { return .None }
+    let n = std.bytes.load_u32_le(header, 0).to_u64()
+    if n > 0 && n <= LIMIT { .Some(n) } else { .None }
+}
+
+priv fn audio_flags(header: [u8]) -> Option<u32> {
+    if header.len() != 16 || std.bytes.load_u32_le(header, 0) != 0x51413356 { return .None }
+    let flags = std.bytes.load_u32_le(header, 12)
+    if flags <= 3 { .Some(flags) } else { .None }
+}
+
+// V3AQ: magic, u64 block number, flags, one or two interleaved stereo blocks.
+// V3AR: preserve all 64 sequence bits and the original dry samples on bypass.
+// reset remains pending across a pause or a rejected setProcessing transition.
+priv fn audio_loop() needs { Audio } {
+    let head = [0u8; 16]
+    let side = [0u8; 3840]
+    let reply = [0u8; 3860]
+    std.bytes.store_u32_le_slice(mut reply, 0, 0x52413356)
+    let reset = false
+    while Audio.read(mut head) {
+        let .Some(flags) = audio_flags(head) else { break }
+        let aux = if (flags & 1) != 0 { SAMPLES_BYTES } else { 0 }
+        if !Audio.read(mut reply[20..]) || (aux != 0 && !Audio.read(mut side)) { break }
+        reset = reset || (flags & 2) != 0
+        let code = Audio.process(mut reply[20..], side[..aux], reset)
+        reset = reset && code < 0
+        for i in 4u64..12 { reply[i] = head[i] }
+        std.bytes.store_u32_le_slice(mut reply, 12, Audio.latency())
+        std.bytes.store_u32_le_slice(mut reply, 16, if code == 0 { 0 } else { 1 })
+        if !Audio.write(reply) { break }
+    }
+}
+
+priv fn decode_chunk(text: Option<str>) -> Vec<u8> fails { Problem } {
+    let .Some(s) = text else { return [] }
+    if s.len() > ((CHUNK + 2) / 3) * 4 { fail error("VST3 state exceeds $CHUNK bytes") }
+    let bytes = std.enc.base64_decode_vec(s, .Standard) ?? fail error("invalid VST3 state base64")
+    if bytes.len() > CHUNK { fail error("VST3 state exceeds $CHUNK bytes") }
+    bytes
+}
+
+test "bounded init and strict mode schema" {
+    let prefix = "{\"version\":1,\"token\":\"0123456789abcdef0123456789abcdef\",\"ctrl_endpoint\":\"/a\",\"mode\":"
+    assert parse_init("${prefix}{\"kind\":\"probe\",\"bundle_path\":\"x\"}}").is_some()
+    assert parse_init("${prefix}{\"kind\":\"host\",\"bundle_path\":\"x\",\"sample_rate\":48000,\"max_block_size\":480}}").is_some()
+    for bad in ["{}", "{\"kind\":\"probe\",\"bundle_path\":\"x\",\"extra\":true}", "{\"kind\":\"host\",\"bundle_path\":\"x\"}", "{\"kind\":\"probe\",\"kind\":\"probe\",\"bundle_path\":\"x\"}"] {
+        assert parse_init("$prefix$bad}").is_none()
+    }
+    assert parse_init([0xffu8, 0]).is_none()
+    assert parse_init(std.Vec.filled<u8>(LIMIT + 1, 32)).is_none()
+    assert hello(2, "0123456789abcdef0123456789abcdef").len() == 41
+}
+
+test "control and audio frame limits" {
+    assert frame_size([0, 0, 0, 0]).is_none()
+    assert frame_size([0, 0, 64, 0]) == .Some(LIMIT)
+    assert frame_size([1, 0, 64, 0]).is_none()
+    assert frame_size([255, 255, 255, 255]).is_none()
+    let head = [0u8; 16]
+    assert audio_flags(head).is_none()
+    std.bytes.store_u32_le_slice(mut head, 0, 0x51413356)
+    head[12] = 3
+    assert audio_flags(head) == .Some(3)
+    head[15] = 1
+    assert audio_flags(head).is_none()
+    assert (try std.json.decode<Command>("{\"cmd\":\"set_param\",\"param_id\":4294967296,\"value\":0}")).is_err()
+    assert (try std.json.decode<Command>("{\"cmd\":\"set_param\",\"param_id\":7,\"value\":1e999}")).is_err()
+}
+
+test "state enforces canonical padding and decoded size independently" {
+    for bad in ["?", "aQ", "aR==", "aQ==\n"] {
+        assert (try decode_chunk(.Some(bad.clone()))).is_err()
+    }
+    let bytes = std.Vec.filled<u8>(CHUNK + 1, 0)
+    assert (try decode_chunk(.Some(std.enc.base64_str(bytes, .Standard)))).is_err()
+    assert (decode_chunk(.Some(std.enc.base64_str(bytes[..CHUNK], .Standard))) ?? []).len() == CHUNK
+}

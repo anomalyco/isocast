@@ -1,0 +1,291 @@
+namespace isocast_vst3
+
+priv struct Session {
+    layout: Layout, split: bool, side: bool, title: str, last: Snapshot,
+    editor: bool = false, dirty: u64 = 0, next_output: u64 = 0,
+}
+
+priv fn failure(message: str) -> str {
+    "{\"status\":\"err\",\"message\":${std.json.encode(message)}}"
+}
+
+priv fn restore(split: bool, component: [u8], controller: [u8], initial: bool) needs { Host } fails { Problem } {
+    if !component.is_empty() {
+        check(Host.set_state(0, component, CHUNK), "component.setState")?
+        if split { check(Host.set_state(1, component, CHUNK), "controller.setComponentState")? }
+    } else if initial && split {
+        // Synchronizing the controller to default processor state is optional.
+        let buf = std.Vec.filled<u8>(CHUNK, 0)
+        let n = Host.get_state(false, mut buf)
+        if n > 0 { let _ = Host.set_state(1, buf[..n.to_u64()], CHUNK) }
+    }
+    if split && !controller.is_empty() { check(Host.set_state(2, controller, CHUNK), "controller.setState")? }
+}
+
+priv fn read_chunk(controller: bool) -> Vec<u8> needs { Host } fails { Problem } {
+    let data = std.Vec.filled<u8>(CHUNK, 0)
+    let n = Host.get_state(controller, mut data)
+    if n < 0 {
+        let what = if controller { "controller" } else { "component" }
+        fail error("$what state: ${field(0)}")
+    }
+    data.truncate(n.to_u64())
+    data
+}
+
+priv fn encode_chunk(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() { .None } else { .Some(std.enc.base64_str(bytes, .Standard)) }
+}
+
+// Release the DSP lock before encoding up to two independent MiB chunks.
+priv fn capture(split: bool) -> (Vec<u8>, Vec<u8>) needs { Host } fails { Problem } {
+    check(Host.flush(), "process")?
+    let data = read_chunk(false)?
+    let other = if split { read_chunk(true)? } else { [] }
+    (data, other)
+}
+
+priv fn snapshot(split: bool) -> Snapshot needs { Host } fails { Problem } {
+    Host.pause()
+    let result = try capture(split)
+    Host.resume()
+    let (data, other) = result?
+    Snapshot { state: encode_chunk(data), controller_state: encode_chunk(other) }
+}
+
+priv fn state_message(prefix: str, state: Snapshot) -> str {
+    let json = std.json.encode(state)
+    if json == "{}" { "$prefix}" } else { "$prefix,${json[1..]}" }
+}
+
+priv fn emit(mut s: Session, force: bool) needs { Host } {
+    let dirty = Host.dirty()
+    if !dirty && s.dirty == 0 && !force { return }
+    s.dirty = 0
+    let state = snapshot(s.split) ?? return
+    if state != s.last && send(state_message("{\"kind\":\"event\",\"event\":\"state_changed\"", state)) {
+        s.last = state
+    }
+}
+
+priv fn close_editor(mut s: Session) needs { Host } {
+    if !s.editor { return }
+    Host.close_editor()
+    s.editor = false
+    emit(mut s, true)
+    let _ = send("{\"kind\":\"event\",\"event\":\"editor_closed\"}")
+}
+
+@derive(std.Json)
+priv struct Param {
+    id: u32, title: str, short_title: str, units: str, value: f64, default_value: f64,
+    display: str, step_count: i32, automatable: bool, read_only: bool, is_bypass: bool, is_list: bool, hidden: bool,
+}
+
+priv fn normalize(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+priv fn param(info: [u32; 3]) -> Param needs { Host } {
+    let id = info[0]
+    let flags = info[2]
+    let value = normalize(Host.value(id))
+    Host.display(id, value)
+    Param {
+        id, title: field(7), short_title: field(8), units: field(9), value,
+        default_value: normalize(Host.default_value()), display: field(10),
+        step_count: info[1].to_i32(), automatable: (flags & 1) != 0, read_only: (flags & 2) != 0,
+        is_bypass: (flags & 65536) != 0, is_list: (flags & 8) != 0, hidden: (flags & 16) != 0,
+    }
+}
+
+priv fn apply_output(mut s: Session) needs { Host } {
+    if Host.apply_output() { s.next_output = std.perf.now_ns() + 33000000 }
+}
+
+priv fn param_count() -> i32 needs { Host } { std.num.max(0, std.num.min(Host.param_count(), PARAMS)) }
+
+priv fn params(mut s: Session) -> str needs { Host, Audio } {
+    apply_output(mut s)
+    let rows: Vec<Param> = []
+    let count = param_count()
+    for i in 0i32..count {
+        let info = [0u32; 3]
+        if Host.param(i, mut info) { rows.push(param(info)) }
+    }
+    "{\"status\":\"params\",\"editor_open\":${s.editor},\"latency_samples\":${Audio.latency()},\"params\":${std.json.encode(rows)}}"
+}
+
+priv fn edit(mut s: Session, id: u32, value: f64) -> (Vec<u8>, Vec<u8>) needs { Host } fails { Problem } {
+    Host.pause()
+    defer { Host.resume() }
+    apply_output(mut s)
+    check(Host.set_param(id, value), "setParamNormalized")?
+    if !Host.enqueue(id, value) { fail error("too many pending VST3 parameters") }
+    // Clear before getState so an edit during capture survives.
+    let _ = Host.dirty()
+    s.dirty = std.perf.now_ns() + 300000000
+    let result = capture(s.split)?
+    s.dirty = 0
+    result
+}
+
+priv fn set_param(mut s: Session, id: u32, value: f64) -> str needs { Host } fails { Problem } {
+    if !value.is_finite() || value < 0.0 || value > 1.0 { fail error("value must be finite and in 0..=1") }
+    let count = param_count()
+    for i in 0i32..count {
+        let info = [0u32; 3]
+        if !Host.param(i, mut info) || info[0] != id { continue }
+        if (info[2] & 2) != 0 { fail error("VST3 param_id $id is read-only") }
+        let (component, controller) = edit(mut s, id, value)?
+        s.last = Snapshot { state: encode_chunk(component), controller_state: encode_chunk(controller) }
+        apply_output(mut s)
+        return "{\"status\":\"param_set\",\"param\":${std.json.encode(param(info))},\"snapshot\":${std.json.encode(s.last)}}"
+    }
+    fail error("unknown VST3 param_id $id")
+}
+
+// The component must be inactive while switching buses. Even if the change
+// is refused, put the previous configuration back into service before replying.
+priv fn restart(mut s: Session, change: Option<bool>, inspect_io: bool) needs { Host, Audio } fails { Problem } {
+    if change is .Some(side) && (s.layout.aux < 0 || side == s.side) { return }
+    let old = Audio.latency()
+    Host.pause()
+    let result = try reconfigure(mut s, change, inspect_io)
+    Host.resume()
+    if old != Audio.latency() {
+        let _ = send("{\"kind\":\"event\",\"event\":\"latency_changed\",\"latency_samples\":${Audio.latency()}}")
+    }
+    result?
+}
+
+priv fn reconfigure(mut s: Session, change: Option<bool>, inspect_io: bool) needs { Host } fails { Problem } {
+    check(Host.running(false), "setProcessing")?
+    let deactivate = Host.active(false)
+    if deactivate != 0 {
+        let _ = Host.running(true)
+        check(deactivate, "setActive(false)")?
+    }
+    let code = 0i32
+    if change is .Some(side) {
+        code = Host.activate(0, 0, s.layout.aux, side)
+        if code == 0 {
+            s.side = side
+            Host.sidechain(side)
+        }
+    }
+    if inspect_io {
+        let next = layout(true)?
+        if next != s.layout {
+            configure(next, s.side)?
+            s.layout = next
+        }
+    }
+    activate()?
+    check(code, "activateBus(sidechain)")?
+}
+
+priv const OK: str = "{\"status\":\"ok\"}"
+
+priv fn command(mut s: Session, cmd: Command) -> str needs { Host, Audio } fails { Problem } {
+    match cmd {
+        .GetParams => params(mut s),
+        .SetParam { param_id, value } => set_param(mut s, param_id, value)?,
+        .GetState => state_message("{\"status\":\"state\"", snapshot(s.split)?),
+        .SetState { state, controller_state } => {
+            let component = decode_chunk(state)?
+            let controller = decode_chunk(controller_state)?
+            Host.pause()
+            Host.clear_values()
+            let result = try restore(s.split, component, controller, false)
+            Host.resume()
+            result?
+            s.last = Snapshot { state: state.clone(), controller_state: controller_state.clone() }
+            let _ = Host.dirty()
+            s.dirty = 0
+            OK
+        },
+        .SetSidechain { enabled } => {
+            restart(mut s, .Some(enabled), false)?
+            OK
+        },
+        .OpenEditor { title } => {
+            let text = title ?? ""
+            let name = if text.is_empty() { s.title.clone() } else { text.clone() }
+            let size = [0i32; 2]
+            if !Host.open_editor(name, mut size) { fail error(field(0)) }
+            s.editor = true
+            "{\"status\":\"editor\",\"open\":true,\"width\":${size[0]},\"height\":${size[1]}}"
+        },
+        .CloseEditor => {
+            close_editor(mut s)
+            "{\"status\":\"editor\",\"open\":false}"
+        },
+        .Shutdown => {
+            close_editor(mut s)
+            emit(mut s, false)
+            OK
+        },
+    }
+}
+
+priv fn tick(mut s: Session) -> bool needs { Host, Audio } {
+    let flags = Host.callbacks()
+    if (flags & 11) != 0 && (try restart(mut s, .None, (flags & 3) != 0)).is_err() { return false }
+    let now = std.perf.now_ns()
+    if Host.dirty() || (flags & 1) != 0 || ((flags & 4) != 0 && s.split && !Host.editing()) {
+        s.dirty = now + 300000000
+    }
+    if now >= s.next_output { apply_output(mut s) }
+    if s.editor && Host.close_requested() { close_editor(mut s) }
+    if s.dirty != 0 && now >= s.dirty && !Host.editing() { emit(mut s, false) }
+    true
+}
+
+// The native pump wakes for socket activity, window events and plugin
+// callbacks. Bound the idle wait by the next automation or edit deadline.
+priv fn timeout(s: Session) -> u32 needs { Host } {
+    let now = std.perf.now_ns()
+    let deadline = now + 250000000
+    if s.next_output > now { deadline = std.num.min(deadline, s.next_output) }
+    if s.dirty != 0 && !Host.editing() { deadline = std.num.min(deadline, s.dirty) }
+    ((deadline.saturating_sub(now) + 999999) / 1000000).to_u32()
+}
+
+priv fn reply(mut s: Session, bytes: [u8]) -> bool needs { Host, Audio } {
+    let seq = std.json.decode_bytes<Sequence>(bytes) ?? return false
+    let cmd = std.json.decode_bytes<Command>(bytes) ?? return false
+    let result = match try command(mut s, cmd) {
+        .Ok(text) => text,
+        .Err(e) => failure(e.message),
+    }
+    let prefix = "{\"kind\":\"reply\",\"id\":${seq.id},\"result\":"
+    let size = prefix.len() + result.len() + 1
+    let body = if size > LIMIT { failure("VST3 control frame too large ($size bytes, max $LIMIT)") } else { result }
+    send("$prefix$body}") && !(cmd is .Shutdown)
+}
+
+// Read incrementally so a partial frame never blocks the native editor loop.
+// The socket itself provides backpressure: only one bounded frame is buffered.
+priv fn serve(mut s: Session) needs { Host, Audio } {
+    let frame = std.Vec.filled<u8>(4, 0)
+    let header = true
+    let pos = 0u64
+    loop {
+        let n = Host.read(mut frame[pos..])
+        if n < 0 { return }
+        pos += n.to_u64()
+        if pos == frame.len() {
+            if header {
+                let .Some(len) = frame_size(frame) else { return }
+                frame = std.Vec.filled<u8>(len, 0)
+            } else {
+                if !reply(mut s, frame) { return }
+                frame = std.Vec.filled<u8>(4, 0)
+            }
+            pos = 0
+            header = !header
+        }
+        if !tick(mut s) || !Host.pump(if n == 0 { timeout(s) } else { 0 }) { return }
+    }
+}
