@@ -61,6 +61,10 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
                 s.clients[i].pending = !drained
             }
         }
+        if s.clients[i].snap_bytes != 0 && s.clients[i].out.is_empty() {
+            s.clients[i].snap_bytes = 0
+            s.clients[i].out = ipc.Outbox.new(262144) ?? { s.clients[i].drop = true; continue }
+        }
         if s.clients[i].drop {
             for j in 0..s.demand.feeds.len() {
                 if s.demand.feeds[j].owner != fd { continue }
@@ -448,7 +452,11 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Fault } {
-    if !sync_listener(mut s, mut io) { return ingress_failed(mut s, mut io)? }
+    let srt_open = false
+    if (s.demand.watching & SNAP_ONLY) == 0 || snap_needs_srt(s) {
+        if !sync_listener(mut s, mut io) { return ingress_failed(mut s, mut io)? }
+        srt_open = true
+    }
     defer { if s.auto_srt { let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? .Null } }
     // Elevate reactor QoS while media outputs are running so RTMP writes and
     // control RPCs are not preempted behind heavy CPU workloads.
@@ -462,7 +470,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
             Host.random(mut s.demand.feeds[i].ticket)
         }
     }
-    if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
+    if s.ctl.engine_state is .Idle | .Stopping { s.ctl.engine_state = .Starting }
+    if (s.demand.watching & SNAP_ONLY) == 0 { s.engine_started_ms = Host.wall() }
     let setup = s.ctl.setup.clone()
     s.vst_bypassed = false
     s.inputs.clear()
@@ -482,6 +491,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     scope {
         let disk = fork { writer(b, video, cfg) }
         let clock = fork { pace(b) }
+        let pics = fork { picture_worker(b, cfg) }
         let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
             let result = try {
@@ -492,15 +502,21 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
                 queue_manifest(mut s, b)
-                if published != s.demand.version || roots_rev != s.demand.roots_rev {
-                    if !sync_listener(mut s, mut io) {
-                        message(mut s, failure("sources.srt.url: cannot switch listener", false))?
-                        b.halt.store(true, .Release)
-                        continue
+                let need_srt = s.demand.running && !s.reopen && !optimize_holding_media(s) && ((s.demand.watching & SNAP_ONLY) == 0 || snap_needs_srt(s))
+                if published != s.demand.version || roots_rev != s.demand.roots_rev || (need_srt && !srt_open) {
+                    if need_srt {
+                        if !sync_listener(mut s, mut io) {
+                            message(mut s, failure("sources.srt.url: cannot switch listener", false))?
+                            b.halt.store(true, .Release)
+                            continue
+                        }
+                        srt_open = true
                     }
-                    publish_setup(b, s)
-                    roots_rev = s.demand.roots_rev
-                    published = s.demand.version
+                    if published != s.demand.version || roots_rev != s.demand.roots_rev {
+                        publish_setup(b, s)
+                        roots_rev = s.demand.roots_rev
+                        published = s.demand.version
+                    }
                 }
                 if s.reopen || optimize_holding_media(s) { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
@@ -512,6 +528,10 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
             }
         }
         media.join_ok()
+        b.pic_stop.store(true, .Release)
+        b.pic_reqs.close()
+        pics.join_ok()
+        drain_stopped_pictures(b)
         clock.join_ok()
         disk.join_ok()
     }
@@ -524,6 +544,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.portrait_header.clear()
     s.rates = Rates {}
     s.header.clear()
+    s.engine_started_ms = 0
+    s.metrics = Metrics {}
     notify(mut s, .EngineStopped)?
     s.reopen = false
     flush_clients(mut s, mut io)
@@ -590,6 +612,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer { Vec.drain_with(move remote) { move slot => dispose_slot(move slot) } }
     defer { cancel_window(mut s.remote); s.remote.key.wipe() }
     restore_remote(mut s, mut io)?
+    if (cfg.os == "macos" || cfg.os == "linux") && !cfg.executable.is_empty() && !cfg.log.is_empty() {
+        let _ = Host.os_rpc("relay_start", isocast.proto.object([("folder", isocast.proto.string(cfg.log)), ("exe", isocast.proto.string(cfg.executable))]).encode())
+    }
     restore_websocket(mut s, mut io, platform.paths.source)
     defer { ws_stop(mut s.ws, mut io); s.ws.password.wipe() }
     let text = std.sys.Fs.read_text("${s.book.dir}/calibration.json") ?? ""
@@ -620,7 +645,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     if env_key { s.ctl.keys.push("main") }
     let dest = s.ctl.setup.recording.folder.clone()
     cache_volume(mut s.net, if dest.is_empty() { s.book.dir.clone() } else { dest.clone() })
-    if !dest.is_empty() { recover_folder(mut s.ctl, dest, true) }
+    recover_startup(mut s.ctl, s.recording_roots, dest)
     begin_run(mut s)
     let snap_wake = io.waker()
     let links = RemoteNetworks {}

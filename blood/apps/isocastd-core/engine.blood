@@ -30,6 +30,7 @@ priv fn report(b: Bridge, timing: Timing, lost: u64) needs { Host, reactor.React
     result.sleep_p99_us = Host.quantile(2, 99)
     result.sleep_max_us = Host.quantile(2, 100)
     result.sleep_max_slot = Host.quantile(2, 101)
+    result.render_p50_us = Host.quantile(3, 50)
     result.render_p99_us = Host.quantile(3, 99)
     result.render_max_us = Host.quantile(3, 100)
     result.render_max_slot = Host.quantile(3, 101)
@@ -311,14 +312,22 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     open_filters(setup, cfg)?
     defer { let _ = Host.chat_frame(0) }
     let images = ImageNotices {}
+    let pic_bank = PictureBank {}
+    defer { b.pic_stop.store(true, .Release); close_pictures(mut pic_bank) }
+    let full_mode = initial_full_mode(b.desired.with { mut v => v.clone() })
+    let saved_pages: Vec<PageSpec> = []
     let clips = open_clips(setup, cfg, mut images)?
+    if full_mode {
+        report_images(b, mut images)
+        sync_pictures(mut pic_bank, b, setup, cfg, true)
+    }
     let screen = load_screen(cfg, setup)?
     defer release_screens(mut screen)
     let external = External {}
     defer close_external(mut external)
     let feeds = Vec.new_linear<VideoFeed>()
     defer close_feeds(move feeds)
-    let wanted = video_inputs(setup, !cfg.screen_script.is_empty())
+    let wanted: Vec<VideoInput> = if full_mode { video_inputs(setup, !cfg.screen_script.is_empty()) } else { [] }
     reconcile_video(mut feeds, wanted)
     camera_policy(mut feeds, setup)
     for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
@@ -339,7 +348,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let clean = mixer(setup, clips, if audio { Codecs.priming_frames(aac[2]) } else { 0 })?
     let ports = Vec.new_linear<Endpoint>()
     defer close_audio(move ports)
-    reconcile_audio(mut ports, audio_ports(setup))
+    if full_mode { reconcile_audio(mut ports, audio_ports(setup)) }
     let vod_frames = 0u64
     let mix = mixer(setup, clips, if audio { Codecs.priming_frames(aac[0]) } else { 0 })?
     if audio && (views.any { v => !v.source.is_empty() }) {
@@ -400,7 +409,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer free_text(mut motion)
     let pinned: Vec<Clip> = []
     defer thaw(mut pinned)
-    defer { b.cover_frames.with_mutex { mut current => thaw(mut current.clips); current = CoverFrames {} } }
+    let tap = SnapTap {}
+    defer discard_snapshot(mut tap, mut gpu)
     let blend = Dissolve {}
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
@@ -426,6 +436,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         timing.info.realtime = frame.rt
         if frame.reset { timing.info.rt_policy_default += 1 }
+        timing.info.wakes += 1
+        if frame.late > 1000000u64/fps.to_u64() { timing.info.late_wakes += 1 }
         Host.wake(slot.to_u64(), frame.late, frame.slept, frame.wait_us, elapsed_us(ticks(), due))
         let age = Host.wall().saturating_sub(born)
         let was_held = holding
@@ -446,6 +458,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // returned. Quiesce all readers before polling or replacing a feed.
         let leased = !feeds.is_empty() || !external.pages.is_empty() || !external.inputs.is_empty()
         if !holding || leased { finish_pictures(mut gpu, mut encs, leased)? }
+        if tap.pending.is_some() { finish_snapshot(mut tap, b, mut gpu, frame.state.epoch) }
         let draining = Host.mark()
         let d = frame.state
         let delayed = false
@@ -468,6 +481,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 d.sounds = previous.sounds
             }
         }
+        let setup_applied = false
+        let upgraded = false
         if d.version != previous.version || d.roots_rev != previous.roots_rev {
             let update = b.setup.with { mut current => current.clone() }
             // The reactor may already have coalesced another install onto b.setup
@@ -506,14 +521,24 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             if update.version == d.version && update.roots_rev == d.roots_rev && (d.version != previous.version || d.roots_rev != previous.roots_rev) {
                 if caught_up { caught = std.num.max(caught, snap_at) }
-                let next = isocast.proto.parse_setup(update.json) ?? fail fault("invalid setup update")
-                prepare_external(mut external, next, cfg, update.pages)?
-                if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
-                let next_ports = audio_ports(next)
-                for p in ports {
-                    if !p.spec.id.is_empty() && !next_ports.contains(p.spec) { input_notice(b, p.spec.id, 0) }
+                if !full_mode && d.running && (d.watching & SNAP_ONLY) == 0 {
+                    full_mode = true
+                    upgraded = true
                 }
-                reconcile_audio(mut ports, next_ports)
+                let next = isocast.proto.parse_setup(update.json) ?? fail fault("invalid setup update")
+                saved_pages = update.pages.clone()
+                setup_applied = true
+                if tap.pending.is_some() { discard_snapshot(mut tap, mut gpu) }
+                if !full_mode || upgraded { reset_snap_tap(mut tap) }
+                if full_mode {
+                    prepare_external(mut external, next, cfg, update.pages)?
+                    if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
+                    let next_ports = audio_ports(next)
+                    for p in ports {
+                        if !p.spec.id.is_empty() && !next_ports.contains(p.spec) { input_notice(b, p.spec.id, 0) }
+                    }
+                    reconcile_audio(mut ports, next_ports)
+                } else { close_external(mut external) }
                 let sources_changed = isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources")
                 let inputs_changed = media_inputs(setup) != media_inputs(next)
                 if inputs_changed {
@@ -522,10 +547,11 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 } else if sources_changed {
                     let old_keys = sidechains(isocast.proto.items(isocast.proto.get(setup.raw, "sources")))
                     let new_keys = sidechains(isocast.proto.items(isocast.proto.get(next.raw, "sources")))
-                    if old_keys != new_keys { open_media(mut clips, next, true)? }
+                    if old_keys != new_keys { open_media(mut clips, next, true, mut images)? }
                 }
-                if !inputs_changed && image_inputs(setup) != image_inputs(next) {
-                    sync_images(mut clips, next, cfg, mut images)
+                if full_mode {
+                    report_images(b, mut images)
+                    sync_pictures(mut pic_bank, b, next, cfg, false)
                 }
                 let filtered = isocast.proto.flag(next.recording.iso, "filtered", false)
                 let refresh = sources_changed || inputs_changed || !retained.is_empty()
@@ -538,7 +564,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         }
                     } else { retained = retained_slots(mix, next, clips) }
                 }
-                let next_inputs = video_inputs(next, !cfg.screen_script.is_empty())
+                let next_inputs: Vec<VideoInput> = if full_mode { video_inputs(next, !cfg.screen_script.is_empty()) } else { [] }
                 for prior in wanted {
                     if !next_inputs.contains(prior) { input_notice(b, prior.id, 0) }
                 }
@@ -546,6 +572,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 reconcile_video(mut feeds, wanted)
                 camera_policy(mut feeds, next)
                 for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
+                if upgraded && !screen.doc.is_null() { release_screens(mut screen) }
                 pins = governor_pins(next)
                 setup.raw = next.raw.clone()
                 setup.sources = next.sources.clone()
@@ -559,7 +586,25 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 delayed = true
             }
         }
+        if !full_mode && d.running && (d.watching & SNAP_ONLY) == 0 {
+            full_mode = true
+            upgraded = true
+        }
+        if upgraded && !setup_applied {
+            if tap.pending.is_some() { discard_snapshot(mut tap, mut gpu) }
+            reset_snap_tap(mut tap)
+            prepare_external(mut external, setup, cfg, saved_pages)?
+            reconcile_audio(mut ports, audio_ports(setup))
+            report_images(b, mut images)
+            sync_pictures(mut pic_bank, b, setup, cfg, false)
+            wanted = video_inputs(setup, !cfg.screen_script.is_empty())
+            reconcile_video(mut feeds, wanted)
+            camera_policy(mut feeds, setup)
+            for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
+            if !screen.doc.is_null() { release_screens(mut screen) }
+        }
         report_images(b, mut images)
+        report_pictures(b, mut pic_bank)
         if !delayed && !retained.is_empty() { d.sounds = retained_controls(retained, d.sounds, previous.sounds) }
         // Stop admitting frames before a slow volume can exhaust the queue.
         // Reserve headroom for in-flight pictures, delayed AAC and the trailer.
@@ -567,7 +612,16 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if crowded { notice(b, .DiskLimit { take, space: false }) }
         let split = active && !crowded && d.take == take && d.split_at > 0 && due >= d.split_at && d.record
         let done = active && (crowded || !d.record || (d.limit != 0 && total >= d.limit))
-        let ready = poll_external(b, mut external, setup, d, clock.origin, due, !active)?
+        let snapshot = if (d.watching & SNAP_VIEWER) != 0 && tap.pending.is_none() { snapshot_request(b, d, setup) } else { Option<SnapRequest>.None }
+        if tap.pending.is_none() && (snapshot.is_some() || tap.key != 0) {
+            snapshot_inputs(mut tap, snapshot, full_mode, setup, d, cfg, mut pic_bank, b, mut feeds, wanted, mut external, saved_pages, mut screen)?
+        }
+        let has_live = (feeds.any { f => !f.spec.id.is_empty() }) || !external.pages.is_empty() || !external.inputs.is_empty()
+        let keep_lease = has_live && snapshot_reading(tap)
+        let ready = if keep_lease { false }
+            else if !full_mode {
+                if tap.external && tap.inputs is .Some(inputs) { poll_external(b, mut external, inputs, d, clock.origin, due, !active)? } else { true }
+            } else { poll_external(b, mut external, setup, d, clock.origin, due, !active)? }
         let start = d.session > 0 && d.session != session && ready
         // The debug incident ends an ISO or restarts the program encoder.
         let arm = d.debug && !cfg.inject.is_empty() && !injected && active && frame_no > 0 && !d.paused && !done && !split
@@ -833,26 +887,15 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 else { outputs.push(target(mut enc)?) }
             }
         }
-        pull_video(b, mut feeds, cfg.os, setup, d, due.to_u64())
+        if !keep_lease {
+            if !full_mode && tap.video && tap.inputs is .Some(inputs) { pull_video(b, mut feeds, cfg.os, inputs, d, due.to_u64()) }
+            else { pull_video(b, mut feeds, cfg.os, setup, d, due.to_u64()) }
+        }
         let live = pictures(feeds, d.epoch)
         external_pictures(external, mut live, d.epoch, duration)
-        advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d.scene)?
-        if d.covered {
-            let ids = isocast.proto.cover_media(setup) ?? []
-            let safe = [clip.clone() for clip in clips if !clip.chat && ids.contains(clip.id)]
-            let sig = cover_media_sig(setup)
-            let changed = b.cover_frames.with_mutex { mut current =>
-                let diff = current.version != d.version || current.epoch != d.epoch || current.sig != sig
-                current.version = d.version
-                current.epoch = d.epoch
-                current.sig = sig
-                if (try freeze(mut current.clips, safe, 19606)).is_err() { thaw(mut current.clips) }
-                diff
-            }
-            if changed { reactor.Reactor.signal(b.wake) ?? () }
-        } else if previous.covered {
-            b.cover_frames.with_mutex { mut current => thaw(mut current.clips); current = CoverFrames {} }
-        }
+        advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d.scene, mut images)
+        if full_mode { report_images(b, mut images) }
+        advance_pictures(mut pic_bank, mut clips, b, setup, d, d.epoch, pts, duration, due)
         if d.replaying && !previous.replaying {
             for enc in encs {
                 if enc.session == route.stream { route.audio_shift = enc.next_pts - (samples(broadcast_frames, fps)*2940).to_i64() }
@@ -860,7 +903,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if d.idr != previous.idr && d.live { route.forced = route.stream }
         if !screen.doc.is_null() {
-            refresh_screens(mut screen, setup, d)?
+            if !full_mode {
+                if tap.scripted && tap.inputs is .Some(inputs) { refresh_screens(mut screen, inputs, d)? }
+            } else { refresh_screens(mut screen, setup, d)? }
             // A pair of toggles between deadlines leaves the desired bit
             // unchanged. Consume one edge per picture so the compositor and
             // take metadata observe the same sequence, even for a rapid tap.
@@ -910,6 +955,11 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             screens(mut screen, mut isolated, state, setup, view, false)
             let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() } else { duration }
             render(mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
+        }
+        // Submit only after the recording and live outputs. Let them catch
+        // up before spending another GPU pass on a waiting viewer.
+        if snapshot is .Some(r) && (!(route.disk || route.live) || (depth == 0 && elapsed_us(ticks(), due) < budget)) {
+            draw_snapshot(mut tap, mut gpu, caps, r, full_mode, setup, d, index, due, scene, live, clips, pic_bank, feeds, external, mut screen, !cfg.screen_script.is_empty())
         }
         if route.disk && !source_failed && (view_ids.any { id => !views[id].stream }) { iso_frames += 1 }
         if d.epoch != previous.epoch {
