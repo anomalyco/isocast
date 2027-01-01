@@ -1,0 +1,834 @@
+/// Earlier versions of the show: what made each, what going back to it would change, all
+/// of it or one source or scene, and the ones kept under a name. The engine keeps them and
+/// checks every restore, so what it won't do is always said in its words.
+namespace isocast_ui
+
+pub struct Past {
+    /// The version picked, and whether that was by hand. Until then it's the newest.
+    pub sel: str = ""
+    pub chosen: bool = false
+    /// What going back to a version would change, as `{version, revision, changes, notes, refused}`.
+    pub check: std.json.Value = std.json.Value.Null
+    /// The version being asked about, and the setup it's compared with.
+    pub asking: str = ""
+    pub asking_at: u64 = 0
+    /// Whether every collection's versions are listed.
+    pub all: bool = false
+    /// Whether the show as it is now is being given a name, and what's typed for it.
+    pub naming: bool = false
+    pub name: str = ""
+    pub note: str = ""
+    /// The show picked in Past shows, the stream or take its times are on, and when it was last asked for.
+    pub show: str = ""
+    pub clock: str = ""
+    pub show_ms: u64 = 0
+    pub trouble: str = ""
+    /// What the shows that have been looked at turned out to be.
+    pub seen: Vec<Seen> = []
+}
+
+pub enum PastMsg {
+    Version(str), Step(i64), All(bool), Older, Back(str), Name, Unname, Named(str), Noted(str), Keep,
+    Shows, Show(str), ShowStep(i64), Clock(str), CopyChapters, Again,
+}
+
+priv const PAST_PAGE: u64 = 50
+/// What the engine takes for a checkpoint.
+priv const NAME_MOST: u64 = 80
+priv const NOTE_MOST: u64 = 500
+
+// The list.
+
+/// The collection in use, when the engine has said. A version of another can be looked at and not restored.
+priv fn collection_now(m: Model) -> str { isocast.proto.text(m.told("library"), "collection", "") }
+priv fn is_here(m: Model, x: std.json.Value) -> bool {
+    let (now, of) = (collection_now(m), isocast.proto.text(x, "collection", ""))
+    now.is_empty() || of.is_empty() || now == of
+}
+priv fn collection_name(m: Model, id: str) -> str {
+    for c in rows_of(m.told("library"), "collections") { if isocast.proto.text(c, "id", "") == id { return isocast.proto.text(c, "name", id) } }
+    id.clone()
+}
+
+priv fn list_params(m: Model, before: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("limit", jn(PAST_PAGE))]
+    let now = collection_now(m)
+    if !m.past.all && !now.is_empty() { fields.push(("collection", js(now))) }
+    if !before.is_empty() { fields.push(("before", js(before))) }
+    jo(fields)
+}
+
+/// What the window asks of its history: the sheet's own list while it's open, else enough to know there's an undo.
+pub fn history_params(m: Model) -> std.json.Value { if m.sheet is .History { list_params(m, "") } else { jo([("limit", jn(2u64))]) } }
+
+priv fn versions_of(m: Model) -> Vec<std.json.Value> { rows_of(m.told("history_list"), "versions") }
+priv fn picked_version(m: Model) -> std.json.Value { (versions_of(m).find { x => isocast.proto.text(x, "id", "") == m.past.sel }) ?? std.json.Value.Null }
+/// The version in use: the newest of the collection that's open.
+priv fn version_now(m: Model) -> str { isocast.proto.text((versions_of(m).find { x => is_here(m, x) }) ?? std.json.Value.Null, "id", "") }
+
+pub fn open_history(mut m: Model, mut out: Vec<Cmd>) {
+    m.sheet = .History
+    m.ed.failed = ""
+    m.past = Past { all: m.past.all }
+    wonder(mut m, mut out, "library", no_params())
+    // One may be on its way already, and it's only for the two newest.
+    let want = history_params(m)
+    if m.can("history_list") && m.connected { call(mut m, mut out, "history_list", want) }
+    settle_past(mut m, mut out)
+}
+
+/// The newest versions as they are now, and after them the older ones that had been loaded. With versions missing
+/// between the two, or none of the old ones left, it's the newest alone.
+pub fn with_older(m: Model, result: std.json.Value) -> std.json.Value {
+    if !(m.sheet is .History) { return result.clone() }
+    let (rows, had) = (rows_of(result, "versions"), versions_of(m))
+    if rows.is_empty() { return result.clone() }
+    let last = isocast.proto.text(rows[rows.len() - 1], "id", "")
+    let i = (had.find_index { x => isocast.proto.text(x, "id", "") == last }) ?? return result.clone()
+    if i + 1 == had.len() { return result.clone() }
+    // Ones of another collection may have come before the engine said which this is.
+    for x in had[i + 1..had.len()] { if m.past.all || is_here(m, x) { rows.push(x.clone()) } }
+    jo([("versions", ja(rows)), ("more", isocast.proto.get(m.told("history_list"), "more"))])
+}
+
+/// Keeps a version picked, and asks what going back to it would change.
+pub fn settle_past(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.sheet is .History) { return }
+    let all = versions_of(m)
+    if !m.past.chosen || !(all.any { x => isocast.proto.text(x, "id", "") == m.past.sel }) { m.past.sel = if all.is_empty() { "" } else { isocast.proto.text(all[0], "id", "") } }
+    look_back(mut m, mut out)
+}
+
+/// Asks about the picked version, one question at a time: a held arrow passes many and wants the last.
+priv fn look_back(mut m: Model, mut out: Vec<Cmd>) {
+    let v = picked_version(m)
+    let id = m.past.sel.clone()
+    if v.is_null() || !is_here(m, v) || editing(m) { return }
+    if isocast.proto.text(m.past.check, "version", "") == id && isocast.proto.number(m.past.check, "revision", 0) == m.revision { return }
+    if m.mode is .Demo {
+        m.past.check = laid_over(jo([("version", js(id)), ("revision", jn(m.revision))]), isocast.proto.get(m.told("history_check"), id))
+        return
+    }
+    if !m.past.asking.is_empty() || !m.connected { return }
+    m.past.asking = id.clone()
+    m.past.asking_at = m.revision
+    // It's a question, so nothing should wait for it as it would for an edit.
+    call_as(mut m, mut out, "history_check", "history_restore", jo([("version", js(id)), ("dry_run", jn(true))]))
+}
+
+/// Calls `method`, and hears the answer as `name`.
+priv fn call_as(mut m: Model, mut out: Vec<Cmd>, name: str, method: str, params: std.json.Value) {
+    if !(m.mode is .Live) { return }
+    let id = m.next_id
+    m.next_id += 1
+    m.pending.push(Pending { id, method: name.clone() })
+    out.push(.Call { id, method: method.clone(), params: params.clone() })
+}
+
+priv fn checked(mut m: Model, mut out: Vec<Cmd>, answer: std.json.Value) {
+    m.past.check = merge(jo([("version", js(m.past.asking)), ("revision", jn(m.past.asking_at))]), answer)
+    m.past.asking = ""
+    settle_past(mut m, mut out)
+}
+
+/// Whether what's shown is what going back to the picked version would change in the show as it is now.
+priv fn looked_at(m: Model) -> bool { isocast.proto.text(m.past.check, "version", "") == m.past.sel && isocast.proto.number(m.past.check, "revision", 0) == m.revision }
+
+/// Puts a version back: all of it, or only the source or scene at `place`.
+priv fn put_version(mut m: Model, mut out: Vec<Cmd>, place: str) {
+    if m.mode is .Demo { m.note = "The sample show has no engine to do that"; return }
+    let v = picked_version(m)
+    if v.is_null() || !is_here(m, v) || editing(m) || !m.connected || !looked_at(m) { return }
+    let fields: Vec<(str, std.json.Value)> = [("version", js(m.past.sel))]
+    // It doesn't go back onto a show that somebody has changed since this was looked at.
+    let now = version_now(m)
+    if !now.is_empty() { fields.push(("expected", js(now))) }
+    let (kind, id) = split_to(place)
+    if kind is "sources" | "scenes" { fields.push(("only", jo([(kind, ja([js(id)]))]))) }
+    m.redo_ids.clear()
+    m.undid = false
+    m.ed.failed = ""
+    call(mut m, mut out, "history_restore", jo(fields))
+}
+
+priv fn letters(text: str) -> u64 { let n = 0u64; for _c in text.trim().chars() { n += 1 }; n }
+
+/// What's wrong with a checkpoint's name or note, if anything.
+priv fn name_trouble(m: Model) -> str {
+    if letters(m.past.name) > NAME_MOST { "Use a name of up to $NAME_MOST characters" } else if letters(m.past.note) > NOTE_MOST { "Use a note of up to $NOTE_MOST characters" } else { "" }
+}
+
+priv fn keep_checkpoint(mut m: Model, mut out: Vec<Cmd>) {
+    let (name, note) = (m.past.name.trim().clone(), m.past.note.trim().clone())
+    m.ed.failed = name_trouble(m)
+    if !m.past.naming || name.is_empty() || !m.ed.failed.is_empty() || asked(m, "history_checkpoint") { return }
+    if m.mode is .Demo { m.past.naming = false; m.note = "The sample show has no engine to do that"; return }
+    let fields: Vec<(str, std.json.Value)> = [("name", js(name))]
+    if !note.is_empty() { fields.push(("note", js(note))) }
+    call(mut m, mut out, "history_checkpoint", jo(fields))
+}
+
+/// Which of `rows` is `by` along from the one picked.
+priv fn beside(rows: [std.json.Value], id: str, by: i64) -> str {
+    let i = (rows.find_index { x => isocast.proto.text(x, "id", "") == id }) ?? return id.clone()
+    isocast.proto.text(rows[std.num.clamp(i.to_i64() + by, 0i64, rows.len.to_i64() - 1).to_u64()], "id", "")
+}
+
+priv fn pick_version(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.past.sel != id { m.ed.failed = "" }
+    m.past.sel = id.clone()
+    m.past.chosen = true
+    look_back(mut m, mut out)
+}
+
+pub fn past_update(mut m: Model, mut out: Vec<Cmd>, move msg: PastMsg) {
+    match move msg {
+        .Version(id) => pick_version(mut m, mut out, id)
+        .Step(by) => { let to = beside(versions_of(m), m.past.sel, by); pick_version(mut m, mut out, to) }
+        .All(on) => { m.past.all = on; let want = history_params(m); call_as(mut m, mut out, "history_scope", "history_list", want) }
+        .Older => {
+            let all = versions_of(m)
+            if all.is_empty() || asked(m, "history_older") { return }
+            let want = list_params(m, isocast.proto.text(all[all.len() - 1], "id", ""))
+            call_as(mut m, mut out, "history_older", "history_list", want)
+        }
+        .Back(place) => put_version(mut m, mut out, place)
+        .Name => {
+            m.past.naming = true
+            m.past.name = ""
+            m.past.note = ""
+            m.ed.failed = ""
+            m.desk.focus_at = .Some(ui.key("app").child("layer").child("scrim").child("center").child("sheet").child("foot").child("name"))
+        }
+        .Unname => { m.past.naming = false; m.ed.failed = "" }
+        .Named(text) => { m.past.name = text; m.ed.failed = name_trouble(m) }
+        .Noted(text) => { m.past.note = text; m.ed.failed = name_trouble(m) }
+        .Keep => keep_checkpoint(mut m, mut out)
+        .Shows => open_shows(mut m, mut out)
+        .Show(id) => pick_show(mut m, mut out, id)
+        .ShowStep(by) => { let to = beside(rows_of(m.told("show_list"), "shows"), m.past.show, by); pick_show(mut m, mut out, to) }
+        .Clock(id) => { if m.past.clock != id { m.past.clock = id; ask_chapters(mut m, mut out) } }
+        .CopyChapters => {
+            let text = isocast.proto.text(m.told("show_chapters"), "text", "")
+            if text.is_empty() { return }
+            out.push(.Copy(text))
+            m.note = "Chapters copied"
+        }
+        .Again => { m.past.trouble = ""; if rows_of(m.told("show_list"), "shows").is_empty() { ask_shows(mut m, mut out) } else { ask_show(mut m, mut out) } }
+    }
+}
+
+/// Takes the answers that are about the past; false for anything else.
+pub fn past_reply(mut m: Model, mut out: Vec<Cmd>, method: str, v: std.json.Value) -> bool {
+    let (err, result) = (isocast.proto.get(v, "error"), isocast.proto.get(v, "result"))
+    let why = if err.is_null() { "" } else if (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND { "This engine can't do that yet" } else { plain_refusal(isocast.proto.text(err, "message", "That didn't work")) }
+    match method {
+        "history_check" => {
+            if why.is_empty() { checked(mut m, mut out, jo([("changes", ja(rows_of(result, "changes"))), ("notes", isocast.proto.get(result, "notes"))])); return true }
+            // It won't all go back, and one source of it might. What's different is still worth knowing.
+            m.past.check = jo([("refused", js(why))])
+            let from = jo([("from", js(m.past.asking))])
+            call_as(mut m, mut out, "history_compare", "history_diff", from)
+        }
+        "history_compare" => {
+            // That's from the version to now, and this is about the way back.
+            let rows = [jo([("path", isocast.proto.get(x, "path")), ("before", isocast.proto.get(x, "after")), ("after", isocast.proto.get(x, "before"))]) for x in rows_of(result, "changes")]
+            let refused = isocast.proto.get(m.past.check, "refused")
+            checked(mut m, mut out, jo([("changes", ja(rows)), ("refused", refused)]))
+        }
+        // Another list altogether, so nothing of the one before stays.
+        "history_scope" => { if !why.is_empty() { m.ed.failed = why; return true }; learn(mut m, "history_list", result); settle_past(mut m, mut out) }
+        "history_older" => {
+            if !why.is_empty() { m.ed.failed = why; return true }
+            let rows = versions_of(m)
+            for x in rows_of(result, "versions") { rows.push(x.clone()) }
+            learn(mut m, "history_list", jo([("versions", ja(rows)), ("more", isocast.proto.get(result, "more"))]))
+        }
+        "history_checkpoint" => {
+            if !why.is_empty() { m.ed.failed = why; if !(m.sheet is .History) { m.note = "Can't save the checkpoint: ${m.ed.failed}" }; return true }
+            m.past.naming = false
+            m.past.sel = isocast.proto.text(result, "version", "")
+            m.past.chosen = true
+            m.note = "Checkpoint saved"
+            let want = history_params(m)
+            call(mut m, mut out, "history_list", want)
+        }
+        "show_list" | "show_get" | "show_chapters" => show_reply(mut m, mut out, method, result, why)
+        _ => return false
+    }
+    true
+}
+
+/// Why a version couldn't be put back.
+pub fn restore_refused(text: str) -> str {
+    if text.contains("newest") || text.contains("stale") || text.contains("has changed") { "The show just changed. Look at what it would change now" } else { plain_refusal(text) }
+}
+
+/// What the engine won't do, for someone who didn't write the setup: why, and not where.
+priv fn plain_refusal(text: str) -> str {
+    if text.contains("omits private data") || text.contains("private data unavailable") { return "Part of this version was private, like a key in a web address, so history didn't keep it. Restore only the other sources and scenes" }
+    let out = ""
+    for line in text.replace("the change leaves problems, so nothing was applied:", "").split("\n") {
+        let l = line.trim().clone()
+        if l.is_empty() { continue }
+        let said = if (try std.text.split_once(l, ": ")) is .Ok(p) && !p.before.contains(" ") { p.after.clone() } else { l }
+        if !out.is_empty() { out.push(". ") }
+        out.push(first_up(said))
+    }
+    out
+}
+
+// What the engine says changed, in the words the panes use.
+
+/// One step of a path like `scenes[live].items[cam].rect.x`.
+priv struct Hop { name: str, id: str }
+
+/// A path's steps. Ids can hold dots.
+priv fn hops(path: str) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    let name = ""
+    let id = ""
+    let inside = false
+    for c in path.chars() {
+        if inside { if c == ']' { inside = false } else { id.push_char(c) } }
+        else if c == '[' { inside = true }
+        else if c == '.' { out.push(Hop { name: std.mem.take(mut name), id: std.mem.take(mut id) }) }
+        else { name.push_char(c) }
+    }
+    if !name.is_empty() || !id.is_empty() { out.push(Hop { name, id }) }
+    out
+}
+
+priv fn first_up(text: str) -> str { if text.is_empty() || text.byte(0) > 127u8 { text.clone() } else { std.text.ascii_upper_str(text[0..1].clone()).concat(text[1..text.len()].clone()) } }
+/// The same for the middle of a sentence, except for initials like ISO.
+priv fn first_down(text: str) -> str { if text.is_empty() || text.byte(0) > 127u8 || text.len() > 1 && text.byte(1) >= 65u8 && text.byte(1) <= 90u8 { text.clone() } else { std.text.ascii_lower_str(text[0..1].clone()).concat(text[1..text.len()].clone()) } }
+
+/// What the inspector and the mixer call a setting, when it isn't what the setup calls it.
+priv const SETTINGS: [(str, str); 22] = [("audio.gain_db", "Volume"), ("gain", "Volume"), ("audio.muted", "Mute"), ("audio.offset_ms", "Sync offset"), ("audio.monitor", "Listen"), ("rect.x", "Position x"), ("rect.y", "Position y"),
+    ("rect.width", "Width"), ("rect.height", "Height"), ("rect", "Place"), ("style.radius", "Corners"), ("style.corner_radius", "Corners"), ("style.transform.rotate", "Rotation"), ("style.opacity", "Opacity"), ("iso", "Own file"),
+    ("filters", "Effect filters"), ("audio_filters", "Audio filters"), ("items", "Layer order"), ("children", "Layer order"), ("url", "Address"), ("css", "CSS"), ("blend", "Blending")]
+
+priv fn setting_name(at: [Hop]) -> str {
+    let path = std.text.join([s.name.clone() for s in at], ".")
+    for (known, label) in SETTINGS { if known == path { return label.clone() } }
+    let out = ""
+    for i in 0..at.len {
+        let s = at[i]
+        // The group a setting sits in says nothing by itself.
+        if i + 1 < at.len && (s.name is "audio" | "style" | "transform" | "content") { continue }
+        let word = s.name.replace("_", " ")
+        // Where it is in a list is no name for it.
+        if !s.id.is_empty() && !counts(s.id) { word = if s.name is "filters" | "audio_filters" { "${s.id.replace("_", " ").replace("-", " ")} filter" } else { "$word ${s.id}" } }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    first_up(out)
+}
+
+/// Whether an id is only a place in a list.
+priv fn counts(id: str) -> bool { !id.is_empty() && (std.bytes.of_str(id).all { b => std.text.is_ascii_digit(b) }) }
+/// Whether a value is more than can be said on a line.
+priv fn deep(v: std.json.Value) -> bool { v.is_object() || v.is_array() && (isocast.proto.items(v).any { x => !x.is_str() }) }
+
+/// What a source or a scene is called, now or in the version that still has it.
+priv fn named_in(m: Model, list: str, id: str, saved: std.json.Value) -> str {
+    let name = isocast.proto.text(look_up(m.raw, "$list@$id"), "name", "")
+    if name.is_empty() { isocast.proto.text(saved, "name", title_case(id)) } else { name }
+}
+
+/// A value as it's read, with its unit. `other` is what it goes from or to.
+priv fn said_as(m: Model, name: str, v: std.json.Value, other: std.json.Value) -> str {
+    // A setup leaves out what's off.
+    if v.is_null() { return if other == jn(true) { "Off" } else if other.is_object() || other.is_array() { "None" } else { "Not set" } }
+    if v.as_bool() is .Some(on) { return if on { "On" } else { "Off" } }
+    if v.as_str() is .Some(s) {
+        // Only the plugin can read what it saved.
+        if name is "state" | "controller_state" { return if other.is_null() { "Saved" } else { "Changed" } }
+        if (name is "audio" | "sources" | "source" | "mask_source" | "sidechain_source") { return named_in(m, "sources", s, .Null) }
+        // One engine keeps an address only as proof of whether it's still the same.
+        if s.starts_with("[private:") { return if other.is_null() { "Set" } else { "Changed" } }
+        return if s.is_empty() { "Empty" } else { first_line(s) }
+    }
+    if v.as_f64() is .Some(n) {
+        let unit = if name.ends_with("_db") { " dB" } else if name.ends_with("_ms") { " ms" } else if name.ends_with("_kbps") { " kb/s" } else if name.ends_with("_seconds") { " s" } else if name.ends_with("_gb") { " GB" } else { "" }
+        return "${plain(hundredth(n)).replace("-", "\u{2212}")}$unit"
+    }
+    let all = isocast.proto.items(v)
+    if v.is_array() && all.is_empty() { return "None" }
+    if v.is_array() && (all.all { x => x.is_str() }) { return std.text.join([named_in(m, "sources", x, .Null) for x in isocast.proto.strings(v)], ", ") }
+    "Changed"
+}
+
+priv fn first_line(text: str) -> str {
+    let line = text.trim().split("\n")[0].trim().clone()
+    if line.is_empty() { "Changed" } else { line }
+}
+
+/// One thing going back would change, and the source or scene that and others belong to.
+pub struct Change { pub label: str, pub before: str = "", pub after: str = "" }
+pub struct Changes { pub place: str, pub name: str, pub rows: Vec<Change> = [] }
+
+/// The other half of where something is, or of how big, what the two are called, and what goes between them.
+priv fn other_half(at: [Hop]) -> (str, str, str) {
+    if at.len != 2 || at[0].name != "rect" { return ("", "", "") }
+    match at[1].name { "x" => ("y", "Position", ", "), "width" => ("height", "Size", " \u{00d7} "), _ => ("", "", "") }
+}
+
+/// What would change, by source and scene. `before` is the show as it is.
+pub fn changes_by(m: Model, all: Vec<std.json.Value>) -> Vec<Changes> {
+    let out: Vec<Changes> = []
+    let done: Vec<str> = []
+    for x in all {
+        let path = isocast.proto.text(x, "path", "")
+        if path.is_empty() || done.contains(path) { continue }
+        let way = hops(path)
+        let (before, after) = (isocast.proto.get(x, "before"), isocast.proto.get(x, "after"))
+        let saved = if after.is_null() { before.clone() } else { after.clone() }
+        let (top, id) = (way[0].name.clone(), way[0].id.clone())
+        let mine = (top is "sources" | "scenes") && !id.is_empty()
+        let (place, name) = if mine { ("$top:$id", named_in(m, top, id, if way.len() == 1 { saved.clone() } else { .Null })) }
+            else if top == "canvases" && !id.is_empty() { ("canvas:$id", "${title_case(id)} canvas") } else { ("rest:$top", first_up(top.replace("_", " "))) }
+        // An item is called what its source is.
+        let item = ""
+        let at: Vec<Hop> = []
+        for i in 1..way.len() {
+            let s = way[i]
+            if (s.name is "items" | "children") && !s.id.is_empty() { item = named_in(m, "sources", s.id, .Null) } else { at.push(Hop { name: s.name.clone(), id: s.id.clone() }) }
+        }
+        let t = Change { label: "" }
+        if at.is_empty() && (mine || !item.is_empty()) {
+            t.label = if !item.is_empty() { item.clone() } else if top == "scenes" { "Scene" } else { "Source" }
+            t.after = if after.is_null() { "Removed" } else if before.is_null() { "Added back" } else { "Changed" }
+        } else {
+            let last = if at.is_empty() { top.clone() } else { at[at.len() - 1].name.clone() }
+            t.label = if at.is_empty() { name.clone() } else { setting_name(at) }
+            let listed = !at.is_empty() && counts(at[at.len() - 1].id)
+            if deep(saved) || listed && (before.is_null() || after.is_null()) {
+                let what = if listed && !deep(saved) { " ${said_as(m, last, saved, .Null)}" } else { "" }
+                t.after = "${if after.is_null() { "Removed" } else if before.is_null() { "Added" } else { "Changed" }}$what"
+            } else {
+                t.before = said_as(m, last, before, after)
+                t.after = said_as(m, last, after, before)
+            }
+            let (half, label, between) = other_half(at)
+            let pair = if half.is_empty() { "" } else { "${path[0..(path.len() - last.len())]}$half" }
+            if !half.is_empty() && (all.find { c => isocast.proto.text(c, "path", "") == pair }) is .Some(c) {
+                let (b, a) = (isocast.proto.get(c, "before"), isocast.proto.get(c, "after"))
+                t.label = label
+                t.before = "${t.before}$between${said_as(m, half, b, a)}"
+                t.after = "${t.after}$between${said_as(m, half, a, b)}"
+                done.push(pair)
+            }
+            if !item.is_empty() { t.label = "$item ${first_down(t.label)}" }
+            // Two lists, or two long values, can read the same.
+            if t.before == t.after { t.before = "" }
+        }
+        if (out.find_index { g => g.place == place }) is .Some(i) { out[i].rows.push(t) } else { out.push(Changes { place, name, rows: [t] }) }
+    }
+    out
+}
+
+/// What an item is called in a line of the engine's account, and the setting the rest of its path is.
+priv fn read_path(m: Model, path: str) -> (str, Vec<Hop>) {
+    let item = ""
+    let at: Vec<Hop> = []
+    for s in hops(path) { if (s.name is "items" | "children") && !s.id.is_empty() { item = named_in(m, "sources", s.id, .Null) } else { at.push(Hop { name: s.name.clone(), id: s.id.clone() }) } }
+    (item, at)
+}
+
+/// Where a path ends: at a space or a colon that isn't part of a name in brackets.
+priv fn path_end(text: str) -> u64 {
+    let inside = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '[' { inside = true } else if b == ']' { inside = false } else if !inside && (b == ' ' || b == ':') { return i }
+    }
+    text.len()
+}
+
+/// A name without the id after it: `Lo-fi (late) mix (music)` is `Lo-fi (late) mix`.
+priv fn bare_name(label: str) -> str {
+    let parts = label.split(" (")
+    if parts.len() < 2 || !label.ends_with(")") { return label.clone() }
+    std.text.join([parts[i].clone() for i in 0..parts.len() - 1], " (")
+}
+
+/// A line of the engine's own account by the names the panes use. They read `Main (main): items[cam].rect.x 10 -> 20`,
+/// with a verb in front when something came or went; one in any other shape stays as it came.
+priv fn line_said(m: Model, line: str) -> str {
+    let verb = ""
+    for v in ["Added", "Removed", "Changed"] { if line.starts_with("$v ") { verb = v.clone() } }
+    let rest = if verb.is_empty() { line.clone() } else { line[verb.len() + 1..line.len()].clone() }
+    if !verb.is_empty() && (["source ", "scene ", "canvas "].any { k => rest.starts_with(k) }) { return "$verb ${bare_name(rest)}" }
+    let (who, what) = if (try std.text.split_once(rest, "): ")) is .Ok(p) { (bare_name("${p.before})"), p.after.clone()) } else { ("", rest.clone()) }
+    let end = path_end(what)
+    let (path, tail) = (what[0..end].clone(), what[end..what.len()].clone())
+    if who.is_empty() && !path.contains(".") && !path.contains("[") { return line.clone() }
+    let (item, at) = read_path(m, path)
+    if at.is_empty() { return if item.is_empty() || verb.is_empty() { line.clone() } else { "$verb $item ${if verb == "Added" { "to" } else { "from" }} $who" } }
+    if !item.is_empty() && at[0].name == "rect" { return "${if at[at.len() - 1].name is "x" | "y" { "Moved" } else { "Resized" }} $item in $who" }
+    let set = if tail.starts_with(": ") { tail[2..tail.len()].clone() } else { "" }
+    let value = if set.is_empty() { tail.clone() } else if set is "on" | "off" { " $set" } else { " set to $set" }
+    let doing = match verb { "Added" => "added ", "Removed" => "cleared ", "Changed" => "changed ", _ => "" }
+    let name = setting_name(at)
+    if who.is_empty() { return first_up("$doing${if doing.is_empty() { name } else { first_down(name) }}$value") }
+    "${if item.is_empty() { who } else { "$item in $who" }}: $doing${first_down(name)}$value"
+}
+
+/// What a version did, a line for each thing. A drag changes four numbers and is one thing.
+pub fn account(m: Model, x: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let back = "Version ${isocast.proto.text(x, "restored_from", "")}"
+    for l in isocast.proto.strings(isocast.proto.get(x, "summary")) {
+        // One engine only says which version it went back to, by an id nobody knows.
+        if l == back { continue }
+        let said = line_said(m, l)
+        let n = out.len()
+        let (verb, what) = if (try std.text.split_once(said, " ")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { ("", "") }
+        let both = "Moved and resized $what"
+        if n > 0 && (verb is "Moved" | "Resized") && (["Moved $what", "Resized $what", both.clone()].any { k => k == out[n - 1] }) { if out[n - 1] != said { out[n - 1] = both }; continue }
+        if !out.contains(said) { out.push(said) }
+    }
+    out
+}
+
+/// What a version is called: its name, why it was made, or what it did.
+pub fn version_title(m: Model, x: std.json.Value) -> str {
+    let name = isocast.proto.text(x, "name", "")
+    if !name.is_empty() { return name }
+    let from = isocast.proto.text(x, "restored_from", "")
+    if !from.is_empty() {
+        let old = (versions_of(m).find { y => isocast.proto.text(y, "id", "") == from }) ?? std.json.Value.Null
+        let called = isocast.proto.text(old, "name", "")
+        return if called.is_empty() { "Restored an earlier version" } else { "Restored $called" }
+    }
+    let why = isocast.proto.text(x, "message", "")
+    if !why.is_empty() { return first_line(why) }
+    let lines = account(m, x)
+    if lines.is_empty() { "Change" } else { lines[0].clone() }
+}
+
+/// Who made a version. Only the engine says where a change came from, so a paired computer never reads as this one.
+pub fn version_by(m: Model, x: std.json.Value) -> str {
+    let by = isocast.proto.text(x, "by", "")
+    let origin = isocast.proto.text(x, "origin", "")
+    if origin == "obs-websocket" || by.starts_with("obs-websocket") { return "obs-websocket app" }
+    let away = origin == "remote"
+    if (by is "app" | "isocast-ui") && !away && !m.remote_engine { return "You" }
+    if by is "" | "app" | "isocast-ui" | "engine" | "local" { return if away { "A paired computer" } else if m.remote_engine { "The engine's computer" } else { "This ${computer(here())}" } }
+    let who = match by { "cli" | "ctl" => "Command line", "mcp" => "An agent", _ => if by.starts_with("mcp:") { by[4..by.len()].clone() } else { by.clone() } }
+    if away { "$who on a paired computer" } else { who }
+}
+
+// The sheet.
+
+priv const PAST_W: f32 = 860.0
+priv const PAST_H: f32 = 540.0
+priv const PAST_LIST: f32 = 320.0
+priv const PAST_ROW: f32 = 46.0
+priv const PAST_ABOUT: f32 = PAST_W - 2.0 - PAST_LIST - 1.0 - 40.0
+
+/// A list beside what's picked in it, with a row under both for what can be done.
+priv fn past_frame(mut v: ui.View<Msg>, p: Pal, list: |mut ui.View<Msg>| -> (), about: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed { pt: PAST_LIST }, h: .Fill }) { mut v => v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => list(mut v) } }
+        upright(mut v, "edge", p.line)
+        v.col("what", ui.Box { h: .Fill }) { mut v => v.scroll("about", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, top: 14.0, bottom: PAD } }) { mut v => about(mut v) } }
+    }
+    hairline(mut v, "foot-line", p.line)
+    v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v => foot(mut v) }
+}
+
+/// What one of a list says: what it is, who made it or how long it was, when, and how it stands.
+priv struct PastRow { what: str, who: str, when: str, state: str = "", ink: ui.Color }
+
+priv fn past_row(mut v: ui.View<Msg>, p: Pal, i: u64, on: bool, r: PastRow, move msg: Msg) {
+    let st = row_fill(mut v, p, v.scope_id().index(i), "hot$i", on)
+    v.row_ix(i, ui.Box { h: .Fixed { pt: PAST_ROW }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD }, style: st }) { mut v =>
+        let side = 86.0
+        let w = PAST_LIST - 16.0 - PAD - side - GAP
+        v.col("text", ui.Box { w: .Fixed { pt: w }, gap: 1.0 }) { mut v =>
+            one_line(mut v, "what", r.what, w, body(), p.ink)
+            one_line(mut v, "who", r.who, w, small(), p.dim)
+        }
+        v.col("end", ui.Box { w: .Fixed { pt: side }, gap: 1.0 }) { mut v =>
+            aside(mut v, "when", r.when, side, small(), p.dim)
+            aside(mut v, "state", r.state, side, small(), r.ink)
+        }
+    }
+    v.on_click(move msg)
+    v.describe_label("${r.what}${if r.who.is_empty() { "" } else { ", ${r.who}" }}, ${r.when}")
+}
+
+priv fn past_note(mut v: ui.View<Msg>, key: str, text: str, c: ui.Color) { v.row(key, ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => fill_text(mut v, "t", text, body(), c) } }
+
+/// Facts under a name, with what can be done about them beside it.
+priv fn past_group(mut v: ui.View<Msg>, p: Pal, key: str, name: str, tools: |mut ui.View<Msg>| -> (), rows: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { pad: ui.Insets { top: PAD } }) { mut v =>
+        hairline(mut v, "line", p.line)
+        v.row("name", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: GAP }) { mut v => fill_text(mut v, "t", name, small_strong(), p.ink); tools(mut v) }
+        rows(mut v)
+    }
+}
+
+priv fn change_row(mut v: ui.View<Msg>, p: Pal, i: u64, t: Change) {
+    v.row_ix(i, ui.Box { gap: GAP, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => fill_text(mut v, "t", t.label, body(), p.dim) }
+        v.row("value", ui.Box {}) { mut v => fill_text(mut v, "t", if t.before.is_empty() { t.after } else { "${t.before} \u{2192} ${t.after}" }, body(), p.ink) }
+    }
+}
+
+priv fn history_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    tray(mut v, p, PAST_W, .Fixed { pt: PAST_H }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v =>
+            fill_text(mut v, "t", "History", heading(), p.ink)
+            button(mut v, p, "undo", "Undo", .Plain, .Hug, 24.0, can_undo(m), .Undo)
+            button(mut v, p, "redo", "Redo", .Plain, .Hug, 24.0, can_redo(m), .Redo)
+            symbol(mut v, p, "close", .Close, p.dim, .Close)
+            v.describe_label("Close")
+        }
+        hairline(mut v, "line", p.line)
+        let all = versions_of(m)
+        if all.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: PAST_ROW }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => fill_text(mut v, "t", if asked(m, "history_list") { "Looking\u{2026}" } else { "No changes yet" }, body(), p.dim) }
+            return
+        }
+        past_frame(mut v, p, { mut v => version_rows(m, mut v, p, all) }, { mut v => version_about(m, mut v, p) }, { mut v => version_foot(m, mut v, p) })
+    }
+    if m.past.naming || !(m.leaving_app is .None) { return }
+    for (key, by) in [(ui.KeyIn.Up, -1i64), (ui.KeyIn.Down, 1i64)] { v.key(key, ui.Mods {}, .Past(.Step(by))) }
+}
+
+priv fn version_rows(m: Model, mut v: ui.View<Msg>, p: Pal, all: [std.json.Value]) {
+    let now = version_now(m)
+    for i in 0..all.len {
+        let x = all[i]
+        let id = isocast.proto.text(x, "id", "")
+        let who = if is_here(m, x) { version_by(m, x) } else { collection_name(m, isocast.proto.text(x, "collection", "")) }
+        let current = id == now
+        let state = if current { "Current" } else if isocast.proto.text(x, "name", "").is_empty() { "" } else { "Checkpoint" }
+        past_row(mut v, p, i, id == m.past.sel, PastRow { what: version_title(m, x), who, when: when(x, m.now_ms), state, ink: if current { p.green_ink } else { p.dim } }, .Past(.Version(id.clone())))
+    }
+    if isocast.proto.flag(m.told("history_list"), "more", false) {
+        v.row("more", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: GAP } }) { mut v => button(mut v, p, "older", if asked(m, "history_older") { "Looking\u{2026}" } else { "Older versions" }, .Quiet, .Hug, 24.0, m.ready(), .Past(.Older)) }
+    }
+}
+
+priv fn version_about(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let x = picked_version(m)
+    if x.is_null() { return }
+    let title = version_title(m, x)
+    fill_text(mut v, "title", title, heading(), p.ink)
+    past_note(mut v, "who", "${version_by(m, x)}, ${first_down(when(x, m.now_ms))}", p.dim)
+    // A checkpoint's message is why it was kept; anything else has done what its lines say.
+    let named = !isocast.proto.text(x, "name", "").is_empty()
+    let lines: Vec<str> = if named { [isocast.proto.text(x, "message", "")] } else { account(m, x) }
+    for i in 0..lines.len() { if !lines[i].is_empty() && lines[i] != title { v.row_at("did", i, ui.Box {}) { mut v => fill_text(mut v, "t", lines[i], body(), p.ink) } } }
+    if !m.ed.failed.is_empty() && !m.past.naming { past_note(mut v, "failed", m.ed.failed, p.red_ink) }
+    if !is_here(m, x) { past_note(mut v, "away", "Switch to ${collection_name(m, isocast.proto.text(x, "collection", ""))} to restore it", p.dim); return }
+    let c = m.past.check
+    if isocast.proto.text(c, "version", "") != m.past.sel { if !m.past.asking.is_empty() { past_note(mut v, "wait", "Checking what it would change\u{2026}", p.dim) }; return }
+    let refused = isocast.proto.text(c, "refused", "")
+    if !refused.is_empty() { past_note(mut v, "refused", refused, p.red_ink) }
+    let notes = isocast.proto.strings(isocast.proto.get(c, "notes"))
+    if !notes.is_empty() { past_note(mut v, "notes", std.text.join(notes, ". "), p.dim) }
+    let groups = changes_by(m, rows_of(c, "changes"))
+    if groups.is_empty() && refused.is_empty() { past_note(mut v, "same", if m.past.sel == version_now(m) { "This is the show as it is now" } else { "The show is the same as this now" }, p.dim) }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let alone = groups.len() == 1 || !(split_to(g.place).0 is "sources" | "scenes")
+        past_group(mut v, p, "group$i", g.name, { mut v => if !alone { button(mut v, p, "only", "Restore only this", .Quiet, .Hug, 22.0, m.ready() && !editing(m) && looked_at(m), .Past(.Back(g.place.clone()))) } }, { mut v => for k in 0..g.rows.len() { change_row(mut v, p, k, g.rows[k]) } })
+    }
+}
+
+priv fn past_field(mut v: ui.View<Msg>, p: Pal, key: str, hint: str, text: str, w: ui.Sizing) {
+    let st = field_style(mut v, p, text.is_empty())
+    let named = key == "name"
+    v.field(key, hint, text, ui.FieldSpec { w, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => if named { Msg.Past(.Named(s)) } else { Msg.Past(.Noted(s)) } }
+    v.on_key(.Enter, ui.Mods {}, .Past(.Keep))
+    v.on_key(.Escape, ui.Mods {}, .Past(.Unname))
+}
+
+priv fn version_foot(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if m.past.naming {
+        past_field(mut v, p, "name", "Checkpoint name", m.past.name, .Fixed { pt: 220.0 })
+        past_field(mut v, p, "note", "Why it's worth keeping", m.past.note, .Fill)
+        if !m.ed.failed.is_empty() { one_line(mut v, "bad", m.ed.failed, 240.0, body(), p.red_ink) }
+        button(mut v, p, "cancel", "Cancel", .Quiet, .Hug, 26.0, true, .Past(.Unname))
+        button(mut v, p, "keep", if asked(m, "history_checkpoint") { "Saving\u{2026}" } else { "Save" }, .Solid, .Fixed { pt: 64.0 }, 26.0, m.ready() && !m.past.name.trim().is_empty() && name_trouble(m).is_empty(), .Past(.Keep))
+        return
+    }
+    button(mut v, p, "checkpoint", "Save checkpoint\u{2026}", .Plain, .Hug, 26.0, m.ready(), .Past(.Name))
+    if m.mode is .Live && rows_of(m.told("library"), "collections").len() > 1 {
+        switch(mut v, p, "all", m.past.all, .Past(.All(!m.past.all)))
+        v.describe_label("All scene collections")
+        say(mut v, "all-t", "All scene collections", body(), p.dim)
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+    let c = m.past.check
+    let can = m.ready() && !editing(m) && looked_at(m) && isocast.proto.text(c, "refused", "").is_empty() && !rows_of(c, "changes").is_empty()
+    button(mut v, p, "restore", if asked(m, "history_restore") { "Restoring\u{2026}" } else { "Restore" }, .Solid, .Hug, 26.0, can, .Past(.Back("")))
+}
+
+priv fn told_lines(m: Model, lines: [str]) -> Vec<str> { account(m, jo([("summary", ja([js(l) for l in lines]))])) }
+priv fn row_words(m: Model, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in changes_by(m, isocast.proto.items(isocast.proto.parse_json(text) ?? std.json.Value.Null)) { for t in g.rows { out.push("${g.name} / ${t.label}: ${t.before} > ${t.after}") } }
+    out
+}
+
+test "the engine's account reads as the panes name things, and a drag is one line" {
+    let m = demo()
+    assert told_lines(m, ["Live (live): items[camera].rect.height 270 -> 506", "Live (live): items[camera].rect.x 1392 -> 48", "Live (live): items[camera].rect.y 4 -> 8", "Live (live): items[camera].style.radius 18 -> 40", "Removed Live (live): items[lower]", "Added Live (live): items[logo]"])
+        == ["Moved and resized FaceTime HD Camera in Live", "FaceTime HD Camera in Live: corners 18 -> 40", "Removed Lower third from Live", "Added Logo to Live"]
+    assert told_lines(m, ["Microphone (mic): gain -3.5 -> 6 dB", "Microphone (mic): audio.mono: on", "Removed Microphone (mic): audio.mono", "Slides (slides): name: Deck: two", "Added source Lo-fi (late) mix (music)", "Changed recording.program.audio", "canvas.fps 30 -> 60", "Camera (camera): filters[source mask].scale 1 -> 2"])
+        == ["Microphone: volume -3.5 -> 6 dB", "Microphone: mono on", "Microphone: cleared mono", "Slides: name set to Deck: two", "Added source Lo-fi (late) mix", "Changed recording program audio", "Canvas fps 30 -> 60", "Camera: source mask filter scale 1 -> 2"]
+    // One it has no words for stays as it came.
+    for odd in ["Initial setup: 4 sources, 3 scenes", "2 more changes", "Edit setup", ""] { let said = told_lines(m, [odd.clone()]); assert said.len() == 1 && said[0] == odd }
+    for (by, origin, who) in [("app", "local", "You"), ("isocast-ui", "", "You"), ("cli", "local", "Command line"), ("mcp:Show notes", "local", "Show notes"), ("mcp:Show notes", "remote", "Show notes on a paired computer"), ("app", "remote", "A paired computer"), ("obs-websocket client 1", "obs-websocket", "obs-websocket app"), ("engine", "local", "This ${computer(here())}")] {
+        assert version_by(m, jo([("by", js(by)), ("origin", js(origin))])) == who
+    }
+    m.remote_engine = true
+    assert version_by(m, jo([("by", js("app"))])) == "The engine's computer"
+    assert plain_refusal("the change leaves problems, so nothing was applied:\n  canvas: the canvas stays 1920\n  sources[2].device: not connected") == "The canvas stays 1920. Not connected" && plain_refusal("no setup loaded") == "No setup loaded"
+    for said in ["history: private data unavailable for url", "sources[page].url omits private data"] { assert plain_refusal(said).starts_with("Part of this version was private") }
+}
+
+test "what going back would change is told by source and scene, in plain values" {
+    let m = demo()
+    assert row_words(m, "[{\"path\":\"recording.program.audio\",\"before\":[\"mic\",\"gone\"],\"after\":[]},{\"path\":\"scenes[live].items[camera].rect.x\",\"before\":48,\"after\":1392},{\"path\":\"scenes[live].items[camera].rect.y\",\"before\":-4,\"after\":704},{\"path\":\"scenes[live].items[camera].rect.width\",\"before\":900,\"after\":480},{\"path\":\"scenes[live].items[old]\",\"before\":null,\"after\":{\"source\":\"old\"}}]")
+        == ["Recording / Program audio: Microphone, Gone > None", "Live / FaceTime HD Camera position: 48, \u{2212}4 > 1392, 704", "Live / FaceTime HD Camera width: 900 > 480", "Live / Old:  > Added back"]
+    // An address one engine keeps only as proof of whether it's the same.
+    assert row_words(m, "[{\"path\":\"sources[web].url\",\"before\":\"[private:0a]\",\"after\":\"[private:1b]\"},{\"path\":\"sources[mic].url\",\"before\":null,\"after\":\"[private:1b]\"}]") == ["Web / Address:  > Changed", "Microphone / Address: Not set > Set"]
+    assert row_words(m, "[{\"path\":\"sources[mic].audio.gain_db\",\"before\":12,\"after\":-3.5},{\"path\":\"sources[mic].audio.mono\",\"before\":true,\"after\":null},{\"path\":\"sources[lofi]\",\"before\":{\"id\":\"lofi\",\"name\":\"Lo-fi\"},\"after\":null},{\"path\":\"sources[mic].audio_filters[vst3].state\",\"before\":\"AAA\",\"after\":\"BBB\"},{\"path\":\"canvases[clips].fps\",\"before\":60,\"after\":30},{\"path\":\"recording.program.audio[2]\",\"before\":\"desktop\",\"after\":null},{\"path\":\"sources[desktop].audio\",\"before\":{\"gain_db\":1},\"after\":null}]")
+        == ["Microphone / Volume: 12 dB > \u{2212}3.5 dB", "Microphone / Mono: On > Off", "Microphone / Vst3 filter state:  > Changed", "Lo-fi / Source:  > Removed", "Clips canvas / Fps: 60 > 30", "Recording / Program audio:  > Removed Desktop audio", "Desktop audio / Audio:  > Removed"]
+}
+
+/// A live model with three versions and the newest looked at.
+priv fn with_past() -> Model {
+    let m = live_model()
+    m.caps = ["history_list", "library"]
+    m.history_api = true
+    m.revision = 7
+    for x in ["history_list", "history_check"] { learn(mut m, x, .Null) }
+    learn(mut m, "library", .Null)
+    let _ = update(mut m, .Ed(.Versions))
+    let _ = answer(mut m, "library", "{\"collection\":\"main\",\"collections\":[{\"id\":\"main\",\"name\":\"Main show\"},{\"id\":\"road\",\"name\":\"On the road\"}]}")
+    let _ = answer(mut m, "history_list", "{\"versions\":[{\"id\":\"c\",\"collection\":\"main\"},{\"id\":\"b\",\"collection\":\"main\"},{\"id\":\"r\",\"collection\":\"road\"},{\"id\":\"a\",\"collection\":\"main\",\"name\":\"Old look\"}],\"more\":true}")
+    m
+}
+
+test "a version is looked at before it's put back, one question at a time, and only onto the show that was looked at" {
+    let m = with_past()
+    assert m.sheet is .History && m.past.sel == "c" && m.past.asking == "c" && !editing(m)
+    // Two arrows while the first answer is out ask only about where they stopped.
+    assert update(mut m, .Past(.Step(1))).is_empty() && update(mut m, .Past(.Step(2))).is_empty() && m.past.sel == "a"
+    let asks = answer(mut m, "history_check", "{\"applied\":false,\"changes\":[]}")
+    assert params_of(asks, "history_restore").encode() == "{\"version\":\"a\",\"dry_run\":true}"
+    let _ = answer(mut m, "history_check", "{\"changes\":[{\"path\":\"sources[mic].audio.gain_db\",\"before\":0,\"after\":3},{\"path\":\"scenes[live].name\",\"before\":\"Live\",\"after\":\"On air\"}],\"notes\":[\"Microphone stays muted\"]}")
+    assert rows_of(m.past.check, "changes").len() == 2 && isocast.proto.text(m.past.check, "version", "") == "a"
+    let one = params_of(update(mut m, .Past(.Back("scenes:live"))), "history_restore")
+    assert one.encode() == "{\"version\":\"a\",\"expected\":\"c\",\"only\":{\"scenes\":[\"live\"]}}" && editing(m)
+    // Nothing else goes back while that's on its way, and a show that has moved on is looked at again.
+    assert update(mut m, .Past(.Back(""))).is_empty()
+    let i = (m.pending.find_index { p => p.method == "history_restore" }) ?? 0
+    let _ = update(mut m, .Reply("{\"id\":${m.pending[i].id},\"error\":{\"code\":-32602,\"message\":\"history: expected c, newest d: cli: sources\"}}"))
+    assert m.ed.failed == "The show just changed. Look at what it would change now" && m.sheet is .History
+    let all = params_of(update(mut m, .Past(.Back(""))), "history_restore")
+    assert all.encode() == "{\"version\":\"a\",\"expected\":\"c\"}"
+    // Another collection's can be read and not restored.
+    let n = with_past()
+    n.pending.clear()
+    n.past.asking = ""
+    assert update(mut n, .Past(.Version("r"))).is_empty() && update(mut n, .Past(.Back(""))).is_empty()
+    let more = params_of(update(mut n, .Past(.Older)), "history_list")
+    assert more.encode() == "{\"limit\":50,\"collection\":\"main\",\"before\":\"a\"}"
+    let _ = answer(mut n, "history_older", "{\"versions\":[{\"id\":\"0\",\"collection\":\"main\"}],\"more\":false}")
+    assert versions_of(n).len() == 5 && !isocast.proto.flag(n.told("history_list"), "more", true)
+    assert isocast.proto.get(params_of(update(mut n, .Past(.All(true))), "history_list"), "collection").is_null()
+}
+
+test "older versions stay listed and picked when the show changes, and go when the list is for something else" {
+    let m = with_past()
+    let _ = update(mut m, .Past(.Older))
+    let _ = answer(mut m, "history_older", "{\"versions\":[{\"id\":\"0\",\"collection\":\"main\"},{\"id\":\"00\",\"collection\":\"main\"}],\"more\":false}")
+    let _ = update(mut m, .Past(.Version("0")))
+    m.revision = 8
+    call(mut m, mut [], "history_list", no_params())
+    let _ = answer(mut m, "history_list", "{\"versions\":[{\"id\":\"d\",\"collection\":\"main\"},{\"id\":\"c\",\"collection\":\"main\"},{\"id\":\"b\",\"collection\":\"main\"}],\"more\":true}")
+    // The one of another collection came before the engine had said which this is.
+    assert [isocast.proto.text(x, "id", "") for x in versions_of(m)] == ["d", "c", "b", "a", "0", "00"] && m.past.sel == "0" && !isocast.proto.flag(m.told("history_list"), "more", true)
+    // More new ones than a page holds leave a gap, so it starts again from the top.
+    call(mut m, mut [], "history_list", no_params())
+    let _ = answer(mut m, "history_list", "{\"versions\":[{\"id\":\"z\",\"collection\":\"main\"},{\"id\":\"y\",\"collection\":\"main\"}],\"more\":true}")
+    assert versions_of(m).len() == 2 && m.past.sel == "z"
+    let _ = update(mut m, .Past(.All(true)))
+    let _ = answer(mut m, "history_scope", "{\"versions\":[{\"id\":\"z\",\"collection\":\"main\"}],\"more\":false}")
+    assert versions_of(m).len() == 1
+}
+
+test "a restore waits until what's shown is about the show as it is now" {
+    let m = with_past()
+    let _ = answer(mut m, "history_check", "{\"changes\":[{\"path\":\"sources[mic].audio.gain_db\",\"before\":0,\"after\":3}]}")
+    // The list is new and the answer about it isn't here yet.
+    m.revision = 8
+    call(mut m, mut [], "history_list", no_params())
+    let asks = answer(mut m, "history_list", "{\"versions\":[{\"id\":\"d\",\"collection\":\"main\"},{\"id\":\"c\",\"collection\":\"main\"}],\"more\":false}")
+    assert call_of(asks, "history_restore") && m.past.asking == "d" && !looked_at(m) && update(mut m, .Past(.Back(""))).is_empty() && update(mut m, .Past(.Back("sources:mic"))).is_empty()
+    let _ = answer(mut m, "history_check", "{\"changes\":[{\"path\":\"sources[mic].audio.gain_db\",\"before\":1,\"after\":3}]}")
+    assert looked_at(m) && params_of(update(mut m, .Past(.Back(""))), "history_restore").encode() == "{\"version\":\"d\",\"expected\":\"d\"}"
+}
+
+test "a version the engine won't put back says why, and still what's different" {
+    let m = with_past()
+    let i = (m.pending.find_index { p => p.method == "history_check" }) ?? 0
+    let next = update(mut m, .Reply("{\"id\":${m.pending[i].id},\"error\":{\"code\":-32602,\"message\":\"the change leaves problems, so nothing was applied:\\n  canvas: the canvas stays 1920 by 1080 while recording\"}}"))
+    assert params_of(next, "history_diff").encode() == "{\"from\":\"c\"}"
+    let _ = answer(mut m, "history_compare", "{\"changes\":[{\"path\":\"canvas.width\",\"before\":1280,\"after\":1920}]}")
+    assert isocast.proto.text(m.past.check, "refused", "") == "The canvas stays 1920 by 1080 while recording"
+    assert changes_by(m, rows_of(m.past.check, "changes"))[0].rows[0].before == "1920"
+    // The setup moving on asks again.
+    m.revision = 8
+    assert call_of(answer(mut m, "nothing", "{}"), "nothing") == false
+    settle_past(mut m, mut [])
+    assert m.past.asking == "c" && m.past.asking_at == 8
+}
+
+test "a checkpoint needs a name that fits, and is the version picked once it's there" {
+    let m = with_past()
+    let _ = update(mut m, .Past(.Name))
+    assert m.past.naming && m.desk.focus_at.is_some() && update(mut m, .Past(.Keep)).is_empty()
+    let long = ""
+    for _i in 0u64..81 { long.push("\u{00e9}") }
+    let _ = update(mut m, .Past(.Named(long)))
+    assert m.ed.failed.contains("80") && update(mut m, .Past(.Keep)).is_empty()
+    let _ = update(mut m, .Past(.Named("  Before the gala ")))
+    let _ = update(mut m, .Past(.Noted("")))
+    let sent = update(mut m, .Past(.Keep))
+    assert params_of(sent, "history_checkpoint").encode() == "{\"name\":\"Before the gala\"}" && update(mut m, .Past(.Keep)).is_empty()
+    let after = answer(mut m, "history_checkpoint", "{\"version\":\"k\"}")
+    assert !m.past.naming && m.past.sel == "k" && call_of(after, "history_list")
+}
+
+test "history and past shows lay out cleanly at both sizes, and their buttons go where they say" {
+    provide { std.sys.Host } {
+        for (w0, h0) in sizes() {
+            let m = demo()
+            m.now_ms = 1798711200000
+            let _ = update(mut m, .Ed(.Versions))
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, w0, h0)
+            settle(mut w, m, mut sh)
+            let sheet = at(["app", "layer", "scrim", "center", "sheet"])
+            let rows = sheet.child("body").child("side").child("rows")
+            assert findings(w) == 0 && click(mut w, mut m, mut sh, rows.index(3)) && m.past.sel == "v3"
+            assert w.rect_of(sheet.child("body").child("what").child("about").child("group0").child("name").child("only")).is_some() && findings(w) == 0
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .Up }])
+            assert m.past.sel == "v4"
+            assert click(mut w, mut m, mut sh, sheet.child("foot").child("checkpoint")) && m.past.naming && findings(w) == 0
+            let _ = update(mut m, .Past(.Shows))
+            redraw(mut w, m, mut sh)
+            assert findings(w) == 0 && m.past.show == "s3" && click(mut w, mut m, mut sh, rows.index(2)) && m.past.show == "s1" && findings(w) == 0
+        }
+    }
+}

@@ -487,6 +487,9 @@ priv fn poll_external(b: Bridge, mut x: External, setup: isocast.proto.Setup, d:
     for p in mut x.pages {
         if !p.started {
             p.opened = due
+            // Adopt the slot's current reload generation so a newly opened or
+            // replaced page is never told to reload from an older refresh.
+            p.generation = d.reload[p.slot.to_u64()]
             p.started = Host.browser_open(p.slot, p.spec.width, p.spec.height, p.spec.fps, p.spec.flags, p.spec.line, origin, ticks())
             if !p.started { fail fault("browser: cannot start reader") }
         }
@@ -609,6 +612,46 @@ test "hidden shutdown considers nested scenes, staged preview, extra layouts, IS
     assert web_visible(setup, d, p)
     d.covered = true
     assert !web_visible(setup, d, p)
+}
+
+@derive(Copy)
+priv struct BrowserSpyState { opens: u32 = 0, reloads: u32 = 0 }
+
+priv layer BrowserSpy(state: std.sync.Shared<std.sync.Mutex<BrowserSpyState>>): Host needs { Host } {
+    fn browser_open(_i: u32, _w: u32, _h: u32, _fps: u32, _flags: u32, _page: [u8], _origin: i64, _now: i64) -> bool {
+        state.with_mutex { mut st => st.opens += 1 }
+        true
+    }
+    fn browser_frame(_i: u32, op: u32, mut _pixels: [u8]) -> i64 {
+        if op == 1 { state.with_mutex { mut st => st.reloads += 1 } }
+        0
+    }
+    ..
+}
+
+test "newly opened browser page adopts slot reload generation without stray reload" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"page","url":"https://example.invalid/"}],"scenes":[{"id":"main","items":[{"source":"page"}]}],"recording":{"program":{"enabled":true}}}"#)?
+    let spy = std.sync.Shared.new_mutex(BrowserSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, BrowserSpy(spy), Surfaces.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "page url 68747470733a2f2f6578616d706c652e696e76616c69642f \n", unload: false, refresh: false, iso: false }
+        let x = External { pages: [WebPage { spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
+        let d = Demand {}
+        d.reload[0] = 2
+        let _ = poll_external(b, mut x, setup, d, 0, 1000, false)?
+        let st1 = spy.with_mutex { st => st }
+        assert st1.opens == 1 && st1.reloads == 0 && x.pages[0].generation == 2
+        d.reload[0] = 3
+        let _ = poll_external(b, mut x, setup, d, 0, 2000, false)?
+        let st2 = spy.with_mutex { st => st }
+        assert st2.opens == 1 && st2.reloads == 1 && x.pages[0].generation == 3
+    }
 }
 
 test "remote browser admission checks the final rows before scheduling a single DNS batch" {

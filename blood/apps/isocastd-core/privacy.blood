@@ -120,24 +120,41 @@ priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, 
 
 priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
     -> std.json.Value needs { std.sys.Fs } {
+    selected_clips_flags(before, doc, cfg, roots, media, true, true, true)
+}
+
+priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str],
+    media: bool, resolve_images: bool, resolve_filters: bool, resolve_transitions: bool) -> std.json.Value needs { std.sys.Fs } {
     if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
     let known: Vec<str> = []
     let images: Vec<str> = []
     for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
-        if kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
-        if kind == "slideshow" {
+        if resolve_images && kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
+        if resolve_images && kind == "slideshow" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { images.push(path.clone()) }
         }
         if media && kind == "media" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { known.push(path.clone()) }
         }
     }
+    let before_sources = isocast.proto.items(isocast.proto.get(before, "sources"))
     let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
     let changed = false
     for row in mut sources {
+        let rid = isocast.proto.text(row, "id", "")
+        let prev_row = std.json.Value.Null
+        if !rid.is_empty() {
+            for pr in before_sources {
+                if isocast.proto.text(pr, "id", "") == rid { prev_row = pr.clone(); break }
+            }
+        }
+        if resolve_filters {
+            let (frow, fchanged) = selected_filter_files(prev_row, row, cfg, roots)
+            if fchanged { row = frow; changed = true }
+        }
         let kind = isocast.proto.text(row, "kind", "")
-        if kind == "image" {
+        if resolve_images && kind == "image" {
             let raw = isocast.proto.text(row, "path", "")
             if images.contains(raw) { continue }
             let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
@@ -146,7 +163,7 @@ priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Setting
             changed = true
             continue
         }
-        if kind == "slideshow" {
+        if resolve_images && kind == "slideshow" {
             let files = isocast.proto.items(isocast.proto.get(row, "files"))
             let resolved = false
             for file in mut files {
@@ -174,19 +191,24 @@ priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Setting
         }
         if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
     }
-    if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+    let out = if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+    if resolve_transitions { resolve_doc_transitions(before, out, cfg, roots) } else { out }
 }
 
-// Keep the original marker first. An older marked collection needs only
-// the image pass; its media paths must never be resolved again.
+// Keep the original markers first. An older marked collection needs only
+// the newer passes; previously resolved paths must never be resolved again.
 priv const RESOLVED_CLIPS: str = "# isocast: resolved clip paths\n"
 priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
+priv const RESOLVED_FILTERS: str = "# isocast: resolved filter paths\n"
+priv const RESOLVED_TRANSITIONS: str = "# isocast: resolved transition paths\n"
 
 priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
     let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
-    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES") { return (doc.clone(), false) }
+    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS") { return (doc.clone(), false) }
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && !text.starts_with(RESOLVED_CLIPS)
-    (selected_clips(.Null, doc, s.cfg, s.book.roots.get(), media), true)
+    let images = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES")
+    let filters = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS")
+    (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, true), true)
 }
 
 priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
@@ -198,12 +220,14 @@ priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> st
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" }
+    let filters = has_filter_files(s.ctl.setup)
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && (s.ctl.setup.sources.any { row => row.kind == "media" })
-    if s.cfg.os == "windows" || (!images && !media) { return }
+    let trans = has_transition_media(s.ctl.setup.raw)
+    if s.cfg.os == "windows" || (!images && !media && !filters && !trans) { return }
     let (doc, upgrade) = if saved { stored_clips(s, s.ctl.setup.raw, path)? }
         else { (local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get()), false) }
     s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
-    if (images || media) && upgrade { atomic(path, collection_text(doc)) ?? () }
+    if (images || media || filters || trans) && upgrade { atomic(path, collection_text(doc)) ?? () }
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {

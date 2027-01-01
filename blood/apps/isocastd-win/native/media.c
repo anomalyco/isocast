@@ -21,7 +21,7 @@
 extern void iso_random(uint8_t *, size_t);
 
 enum {
-    LIMIT = 8,
+    LIMIT = 16,
     CACHE = 65536,
     CLIP_VIDEO_MIN_STEP = 200,
     CLIP_VIDEO_EXCESS_STEPS = 16,
@@ -533,7 +533,9 @@ done:
 
 bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loop, bool audio) {
     WCHAR path[4096];
-    if (i >= LIMIT || !src || n < 4 || n > 16384 || memchr(src, 0, n) ||
+    if (i >= LIMIT) return false;
+    if (n == 0) { close_clip(&clips[i]); return false; }
+    if (!src || n < 4 || n > 16384 || memchr(src, 0, n) ||
         !(speed > 0 && speed <= 8)) return false;
     int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path)-1);
     if (len < 4 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
@@ -892,7 +894,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
 }
 
 // --- Atomic no-follow picture file handles & immutable D3D11 still textures ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 136, STILL_BIND_SLOTS = 72 };
 
 static SRWLOCK pic_file_lock = SRWLOCK_INIT;
 static HANDLE pic_handles[PIC_FILE_SLOTS];

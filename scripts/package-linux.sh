@@ -44,7 +44,7 @@ if [ "${1:-}" = --build-blood ]; then
   export BLOOD_BIN
   blood/build-all.sh --only isocastd --only ctl --only isocast-ui --only isocast-media \
     --only isocast-browser-linux --only isocast-vst2 --only isocast-vst3 --only log-relay \
-    --only mcp --only isocast-run --check --out "$ISOCAST_BLOOD_DIR"
+    --only mcp --only isocast-run --only projector --check --out "$ISOCAST_BLOOD_DIR"
   grep -aFq "$commit" "$ISOCAST_BLOOD_DIR/isocast-ctl" || die 'CLI is missing the release commit'
   # Preserve the SDK's MIT notice alongside the app and its fonts.
   notice="$ISOCAST_BLOOD_DIR/LICENSE-wgpu-native"
@@ -66,12 +66,13 @@ fi
 if [ "${1:-}" = --verify-blood ]; then
   [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] || die 'expected the Blood release payload'
   dir=${2:?missing installed binary directory}
-  for name in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3 isocast-log-relay isocast-mcp isocast-run; do
+  for name in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3 isocast-log-relay isocast-mcp isocast-run isocast-projector; do
     test -x "$dir/$name" || die "missing installed executable: $name"
     libs=$(ldd -r "$dir/$name" 2>&1) || die "$name: $libs"
     if echo "$libs" | grep -Eq 'not found|undefined symbol|libwgpu_native'; then die "$name: $libs"; fi
   done
   LD_BIND_NOW=1 "$dir/isocast-ui" --version | grep -F '(blood)'
+  LD_BIND_NOW=1 "$dir/isocast-projector" --version | grep -F 'isocast-projector'
   python3 - <<'PY'
 from ctypes import CDLL
 for name in ("libpipewire-0.3.so.0", "libdbus-1.so.3", "libsecret-1.so.0",
@@ -119,6 +120,7 @@ stage_blood() {
     stage_exe isocast-log-relay "$1" isocast-log-relay
     stage_exe isocast-mcp "$1" isocast-mcp
     stage_exe isocast-run "$1" isocast-run
+    stage_exe isocast-projector "$1" isocast-projector
   fi
 }
 # CLI and desktop prefer this adjacent launcher. The native engine loads a
@@ -183,7 +185,7 @@ rm -rf "$out" "dist/$name.tar.gz"
 mkdir -p "$out"
 stage_blood "$out" "$out/fonts"
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
-if [ "$bundle" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run"; fi
+if [ "$bundle" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run isocast-projector"; fi
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
