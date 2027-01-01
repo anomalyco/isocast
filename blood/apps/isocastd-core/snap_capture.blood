@@ -3,17 +3,32 @@ namespace isocastd_core
 // Only the media worker touches the pending GPU fence. A request either
 // consumes the actual program draw list or composes a different view of
 // the very same input leases, at the same media clock and privacy epoch.
+priv struct SnapLayoutCache {
+    valid: bool = false,
+    version: u64 = 0,
+    data_version: u64 = 0,
+    file_ver: u64 = 0,
+    scene: str = "",
+    canvas: str = "",
+    data_read: Vec<str> = [],
+    ok: bool = false,
+    solves: u64 = 0,
+    setup: Option<isocast.proto.Setup> = .None,
+}
+
 priv struct SnapTap {
     pending: Option<SnapFrame> = .None,
     key: u64 = 0, inputs: Option<isocast.proto.Setup> = .None,
-    images: bool = false, video: bool = false, scripted: bool = false, external: bool = false,
+    images: bool = false, texts: bool = false, video: bool = false, scripted: bool = false, external: bool = false,
     first_frame_us: u64 = 0,
+    layout_cache: SnapLayoutCache = SnapLayoutCache {},
 }
 
 priv fn reset_snap_tap(mut tap: SnapTap) {
     tap.key = 0
     tap.inputs = .None
     tap.images = false
+    tap.texts = false
     tap.video = false
     tap.scripted = false
     tap.external = false
@@ -194,10 +209,13 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
     pic_setup.recording.iso = isocast.proto.object([("enabled", isocast.proto.value(false))])
     for i in 0..pic_setup.sources.len() {
         let src = pic_setup.sources[i]
-        let keep = (src.kind == "image" || src.kind == "slideshow") &&
-            keep_ids.contains(src.id) && source_enabled(setup, src.id)
-        pic_setup.sources[i].iso = keep
-        if !keep { pic_setup.sources[i].filters = .Null }
+        let in_keep = keep_ids.contains(src.id) && source_enabled(setup, src.id)
+        let has_pic = src.kind == "image" || src.kind == "slideshow"
+        let has_fasset = in_keep && isocast.proto.items(src.filters).any { f =>
+            isocast.proto.flag(f, "enabled", true) && (isocast.proto.text(f, "kind", "") is "image_mask" | "lut")
+        }
+        pic_setup.sources[i].iso = in_keep && (has_pic || has_fasset)
+        if !in_keep { pic_setup.sources[i].filters = .Null }
     }
     pic_setup.raw = assigned(pic_setup.raw, "scenes", isocast.proto.array([]))
     pic_setup.raw = assigned(pic_setup.raw, "vertical", .Null)
@@ -213,12 +231,13 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
 // PNG snapshot (full_mode == false) opens capture/browser/picture/ingress
 // inputs strictly limited to snapshot_refs (or cover_media when covered).
 priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mode: bool, setup: isocast.proto.Setup,
-    d: Demand, cfg: Settings, mut pic_bank: PictureBank, b: Bridge, mut feeds: Vec<VideoFeed>,
+    d: Demand, cfg: Settings, mut pic_bank: PictureBank, mut text_bank: TextBank, b: Bridge, mut feeds: Vec<VideoFeed>,
     wanted: Vec<VideoInput>, mut external: External, saved_pages: Vec<PageSpec>, mut screen: StandIn)
-    needs { Host, Surfaces, capture.Capture, reactor.Reactor } fails { Fault } {
+    needs { Host, Surfaces, capture.Capture, reactor.Reactor, typeset.Typeset } fails { Fault } {
     let key = if request is .Some(r) { r.key } else { 0u64 }
     if tap.key == key { return }
     let had_images = tap.images
+    let had_texts = tap.texts
     if tap.video { reconcile_video(mut feeds, wanted); camera_policy(mut feeds, setup) }
     if tap.external { close_external(mut external) }
     if tap.scripted { release_screens(mut screen) }
@@ -229,35 +248,54 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             if full_mode { sync_pictures(mut pic_bank, b, setup, cfg, false) }
             else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>()), cfg, false) }
         }
+        if had_texts {
+            if full_mode { sync_texts(mut text_bank, b, setup, d, cfg, false) }
+            else { sync_texts_list(mut text_bank, b, [], .Null, d.data_version, d.covered, false, false) }
+        }
         return
     }
     if r.covered {
         if full_mode {
             if had_images { sync_pictures(mut pic_bank, b, setup, cfg, false) }
+            if had_texts { sync_texts(mut text_bank, b, setup, d, cfg, false) }
             return
         }
-        let cover_ids = std.BTreeSet.new<str>()
+        let cover_ids = cover_source_ids(setup)
         for id in isocast.proto.cover_media(setup) ?? [] { let _ = cover_ids.insert(id.clone()) }
-        let has_cover_pic = setup.sources.any { src =>
+        let has_cover_pic = (setup.sources.any { src =>
             (src.kind == "image" || src.kind == "slideshow") && cover_ids.contains(src.id) && source_enabled(setup, src.id)
-        }
+        }) || sources_have_filter_assets(setup, cover_ids)
         if has_cover_pic || had_images {
             sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids), cfg, false)
             tap.images = has_cover_pic
+        }
+        let cover_texts = collect_snapshot_text_wants(setup, r, d, cfg)
+        if !cover_texts.is_empty() || had_texts {
+            let vals = parse_data_values(b, d)
+            text_bank.last_data_ver = d.data_version
+            text_bank.cached_values = vals.clone()
+            sync_texts_list(mut text_bank, b, cover_texts, vals, d.data_version, true, false, false)
+            tap.texts = !cover_texts.is_empty()
         }
         return
     }
     let refs = snapshot_refs(setup, r, d)
     if full_mode {
-        // Standalone PNG of an unplaced local image or slideshow decodes off-RT
-        // via picture_worker; frame and all capture/browser/ingress sources use
-        // running inputs only.
+        // Standalone PNG of an unplaced local image, slideshow or text source
+        // renders off-RT via picture_worker / text_worker; frame and all
+        // capture/browser/ingress sources use running inputs only.
         let added = false
+        let added_text = false
         if !r.jpeg && !r.source.is_empty() {
             for i in 0..setup.sources.len() {
                 let src = setup.sources[i]
-                if (src.kind == "image" || src.kind == "slideshow") && src.id == r.source && source_enabled(setup, src.id) &&
-                    !(pic_bank.slots.any { s => s.id == src.id }) {
+                if src.id != r.source || !source_enabled(setup, src.id) { continue }
+                let need_pic = (src.kind == "image" || src.kind == "slideshow") && !(pic_bank.slots.any { s => s.id == src.id })
+                let one_id = std.BTreeSet.new<str>()
+                let _ = one_id.insert(src.id.clone())
+                let need_fa = sources_have_filter_assets(setup, one_id) &&
+                    !(pic_bank.filter_watch.any { w => w.source_id == src.id })
+                if need_pic || need_fa {
                     let img_setup = setup.clone()
                     img_setup.sources[i].iso = true
                     sync_pictures(mut pic_bank, b, img_setup, cfg, false)
@@ -265,9 +303,23 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
                     added = true
                     break
                 }
+                if src.kind == "text" && src.id == r.source && source_enabled(setup, src.id) &&
+                    !(text_bank.slots.any { s => s.id == src.id }) {
+                    let txt_setup = setup.clone()
+                    txt_setup.sources[i].iso = true
+                    sync_texts(mut text_bank, b, txt_setup, d, cfg, false)
+                    tap.texts = true
+                    added_text = true
+                    break
+                }
             }
         }
+        if !added_text && r.filter_text && add_filtered_snapshot_texts(mut text_bank, b, setup, r, d, cfg) {
+            tap.texts = true
+            added_text = true
+        }
         if !added && had_images { sync_pictures(mut pic_bank, b, setup, cfg, false) }
+        if !added_text && had_texts { sync_texts(mut text_bank, b, setup, d, cfg, false) }
         return
     }
     let pic_refs = std.BTreeSet.new<str>()
@@ -277,8 +329,14 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
         if !refs.contains(src.id) || !source_enabled(setup, src.id) { continue }
-        if src.kind == "image" || src.kind == "slideshow" {
+        let has_fa = isocast.proto.items(src.filters).any { f =>
+            isocast.proto.flag(f, "enabled", true) && (isocast.proto.text(f, "kind", "") is "image_mask" | "lut")
+        }
+        if src.kind == "image" || src.kind == "slideshow" || has_fa {
             let _ = pic_refs.insert(src.id.clone())
+        }
+        if src.kind == "image" || src.kind == "slideshow" {
+            continue
         } else if src.kind == "display" && !cfg.screen_script.is_empty() {
             need_scripted = true
         } else if live_capture_kind(src.kind) {
@@ -290,6 +348,14 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     if !pic_refs.is_empty() || had_images {
         sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs), cfg, false)
         tap.images = !pic_refs.is_empty()
+    }
+    let text_wants = collect_snapshot_text_wants(setup, r, d, cfg)
+    if !text_wants.is_empty() || had_texts {
+        let vals = parse_data_values(b, d)
+        text_bank.last_data_ver = d.data_version
+        text_bank.cached_values = vals.clone()
+        sync_texts_list(mut text_bank, b, text_wants, vals, d.data_version, false, false, false)
+        tap.texts = !text_wants.is_empty()
     }
     if !need_video && !need_scripted && !need_ext { return }
     let only = snap_only_setup(setup, d, refs)
@@ -347,12 +413,57 @@ priv fn snapshot_isolated(r: SnapRequest, setup: isocast.proto.Setup, d: Demand,
     compose_bounded(setup, d, index, view, live, clips, max_layers)
 }
 
-priv fn snapshot_scene(r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64,
-    live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn, max_layers: u64) -> compositor.Scene fails { Fault } {
+priv fn pick_filtered_setup(use_cache: bool, opt: Option<isocast.proto.Setup>, fallback: isocast.proto.Setup)
+    -> view isocast.proto.Setup from { opt, fallback } {
+    if use_cache && opt is .Some(s) { return s }
+    fallback
+}
+
+priv fn resolve_filtered_snap_setup(mut cache: SnapLayoutCache, r: SnapRequest, setup: isocast.proto.Setup, d: Demand,
+    text_values: std.json.Value, file_texts: std.BTreeMap<str, str>, file_ver: u64)
+    -> bool needs { typeset.Typeset } fails { Fault } {
+    if cache.valid && cache.version == d.version && cache.data_version == d.data_version &&
+        cache.file_ver == file_ver &&
+        cache.scene == r.scene && cache.canvas == r.canvas && cache.data_read == r.data_read {
+        return cache.ok
+    }
+    let filtered_raw = strip_setup_for_prefixes(setup.raw, r.data_read.view_of())
+    let filtered = isocast.proto.from_setup(filtered_raw) ?? fail fault("snapshot: invalid filtered setup")
+    filtered.canvas = setup.canvas.clone()
+    filtered.canvases = setup.canvases.clone()
+    let values = if text_values.is_object() {
+        text_values.clone()
+    } else {
+        std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
+    }
+    let (solved, ok, _) = solve_scene_layout_setup_files(filtered, r.scene, .Some(r.canvas.clone()), values, file_texts, false)
+    cache.valid = true
+    cache.version = d.version
+    cache.data_version = d.data_version
+    cache.file_ver = file_ver
+    cache.scene = r.scene.clone()
+    cache.canvas = r.canvas.clone()
+    cache.data_read = r.data_read.clone()
+    cache.ok = ok
+    cache.solves += 1
+    cache.setup = if ok { .Some(solved) } else { .None }
+    ok
+}
+
+priv fn snapshot_scene(mut cache: SnapLayoutCache, r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn, max_layers: u64)
+    -> compositor.Scene needs { typeset.Typeset } fails { Fault } {
+    snapshot_scene_with(mut cache, r, full_mode, setup, d, index, live, clips, .Null, std.BTreeMap.new<str, str>(), 0u64, mut screen, max_layers)?
+}
+
+priv fn snapshot_scene_with(mut cache: SnapLayoutCache, r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>, text_values: std.json.Value, file_texts: std.BTreeMap<str, str>, file_ver: u64,
+    mut screen: StandIn, max_layers: u64)
+    -> compositor.Scene needs { typeset.Typeset } fails { Fault } {
     let state = d.clone()
     let view = View { slot: if full_mode { .None } else { .Some(0u64) }, filtered: .Some(!r.jpeg),
         width: setup.canvas.width, height: setup.canvas.height,
-        canvas: r.canvas.clone(), source: r.source.clone(), monitor: true }
+        canvas: r.canvas.clone(), source: r.source.clone(), monitor: true, still: true }
     if !r.canvas.is_empty() {
         let i = setup.canvases.find_index { c => c.id == r.canvas } ?? fail fault("snapshot: unknown canvas")
         view.width = setup.canvases[i].width
@@ -368,19 +479,26 @@ priv fn snapshot_scene(r: SnapRequest, full_mode: bool, setup: isocast.proto.Set
         state.scene = i
         state.vertical = i
     }
-    let scene = if d.covered { compose_bounded(setup, state, index, view, [], clips, max_layers) }
-        else if source is .Some(i) { snapshot_isolated(r, setup, state, index, view, i, live, clips, max_layers) }
-        else { compose_bounded(setup, state, index, view, live, clips, max_layers) }
+    let use_filtered = !d.covered && source.is_none() && r.filter_text
+    if use_filtered {
+        if !resolve_filtered_snap_setup(mut cache, r, setup, d, text_values, file_texts, file_ver)? {
+            return compositor.Scene.new(view.width, view.height, state.epoch)
+        }
+    }
+    let compose_setup = pick_filtered_setup(use_filtered, cache.setup, setup)
+    let scene = if d.covered { compose_bounded(compose_setup, state, index, view, [], clips, max_layers) }
+        else if source is .Some(i) { snapshot_isolated(r, compose_setup, state, index, view, i, live, clips, max_layers) }
+        else { compose_bounded(compose_setup, state, index, view, live, clips, max_layers) }
     if !d.covered && !screen.screens.is_empty() && !r.canvas.is_empty() && source.is_none() {
         // Scripted displays have the same nested named layouts as the
         // compositor. The stand-in normally checks only the vertical key.
-        let rows = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+        let rows = isocast.proto.items(isocast.proto.get(compose_setup.raw, "scenes"))
         if state.scene < rows.len() && isocast.proto.get(snapshot_layout(rows[state.scene], r.canvas), "items").is_array() {
             let layout = snapshot_layout(rows[state.scene], r.canvas)
-            display_items(mut screen, mut scene, state, setup, isocast.proto.get(layout, "items"),
+            display_items(mut screen, mut scene, state, compose_setup, isocast.proto.get(layout, "items"),
                 compositor.Rect.full(view.width, view.height), 1.0, 1.0, "", 0, false)
-        } else { screens(mut screen, mut scene, state, setup, view, false) }
-    } else { screens(mut screen, mut scene, state, setup, view, false) }
+        } else { screens(mut screen, mut scene, state, compose_setup, view, false) }
+    } else { screens(mut screen, mut scene, state, compose_setup, view, false) }
     if !d.covered && source is .Some(i) {
         let src = setup.sources[i]
         if scene.layers.is_empty() && src.kind != "text" { fail fault("snapshot: no picture for source") }
@@ -447,19 +565,24 @@ priv fn picture_reason(bank: PictureBank, id: str) -> str {
 priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, due: i64,
     scene: compositor.Scene, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
+    text_bank: TextBank, cfg: Settings,
     feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool)
-    needs { Host, compositor.Compositor, Surfaces } {
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } {
     let seq = (mediatime.rescale(due, 1000000000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
     let now = micros()
     if seq <= r.after || now >= r.until { return }
     let notes: Vec<str> = []
     if d.covered {
-        // Wait for asynchronously decoded Cover images/slideshows before drawing.
+        tap.layout_cache = SnapLayoutCache {}
+        // Wait for asynchronously decoded Cover images/slideshows, filter assets, and text before drawing.
         for id in isocast.proto.cover_media(setup) ?? [] {
+            if (clips.any { c => c.id == id && c.opening && !c.offline }) && now < r.settle { return }
             if !(setup.sources.any { src => src.id == id && (src.kind == "image" || src.kind == "slideshow") }) { continue }
             if (clips.any { c => c.id == id && !c.offline && c.frame.is_some() }) { continue }
             if picture_reason(pic_bank, id).is_empty() && now < r.settle { return }
         }
+        if filter_assets_pending(pic_bank, cover_source_ids(setup)) && now < r.settle { return }
+        if snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { return }
     } else {
         let refs = snapshot_refs(setup, r, d)
         let waiting = false
@@ -519,7 +642,26 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                     if !r.source.is_empty() { standalone_err = "snapshot: ${src.id}: $reason" }
                     else if !r.jpeg { notes.push("${src.id}: omitted from picture ($reason)") }
                 }
+            } else if src.kind == "text" {
+                if text_id_blocked(src.id, r.blocked_text) { continue }
+                let restrict = r.restricted_caller || d.covered
+                let has_frame = clips.any { c => c.id == src.id && !c.offline && c.frame.is_some() && !(restrict && c.holding_old) }
+                if !has_frame || text_slot_must_wait(text_bank, src.id, restrict) {
+                    let reason = text_reason(text_bank, src.id, restrict)
+                    if reason.is_empty() {
+                        let limit = if !r.source.is_empty() { r.until.saturating_sub(250000) } else { r.settle }
+                        if now < limit { waiting = true }
+                        else { reason = "timed out rendering text" }
+                    }
+                    if !reason.is_empty() {
+                        if !r.source.is_empty() { standalone_err = "snapshot: ${src.id}: $reason" }
+                        else if !r.jpeg { notes.push("${src.id}: omitted from picture ($reason)") }
+                    }
+                }
             } else if src.kind is "media" | "chat" {
+                let opening = clips.any { c => c.id == src.id && c.opening && !c.offline }
+                let limit = if !r.source.is_empty() { r.until.saturating_sub(250000) } else { r.settle }
+                if opening && now < limit { waiting = true; continue }
                 if !(clips.any { c => c.id == src.id && !c.offline && c.frame.is_some() }) {
                     if !r.jpeg && r.source.is_empty() {
                         notes.push("${src.id}: omitted from picture (no frames delivered by source)")
@@ -527,6 +669,8 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                 }
             }
         }
+        if filter_assets_pending(pic_bank, refs) && now < r.settle { waiting = true }
+        if !waiting && snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { waiting = true }
         if waiting { return }
         if !standalone_err.is_empty() {
             tap.pending = .Some(SnapFrame { key: r.key, epoch: r.epoch, error: standalone_err })
@@ -541,10 +685,14 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
         setup.scenes[d.scene].id.clone()
     } else { r.scene.clone() }
     let answer = try {
-        if r.canvas.is_empty() && r.program && !r.filter_text {
+        if r.canvas.is_empty() && r.program && !r.filter_text && !r.restricted_caller {
             snapshot_submit(mut gpu, caps, r, scene, label, seq, d.revision, notes)?
         } else {
-            let pic = snapshot_scene(r, full_mode, setup, d, index, live, clips, mut screen, caps.max_layers.to_u64())?
+            let snap_clips = filter_text_clips(clips, r.blocked_text, r.restricted_caller || d.covered)
+            if r.filter_text && !d.covered {
+                snap_clips.retain { c => !(c.text_layer && c.id.starts_with("\u{0001}text:") && c.id.contains("@")) }
+            }
+            let pic = snapshot_scene_with(mut tap.layout_cache, r, full_mode, setup, d, index, live, snap_clips, text_bank.cached_values, text_bank.file_texts, text_bank.file_ver, mut screen, caps.max_layers.to_u64())?
             snapshot_submit(mut gpu, caps, r, pic, label, seq, d.revision, notes)?
         }
     }
@@ -636,7 +784,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
         stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
         cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
     let fake_page = PageSpec { id: "web1", width: 320, height: 180, fps: 30, flags: 0, line: "https://example.com", unload: false, refresh: false, iso: false }
-    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled, capture.Capture.Sim(camera), capture.CameraPort } {
+    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled, typeset.Typeset.Sim, capture.Capture.Sim(camera), capture.CameraPort } {
         provide { capture.Capture.Sim(windows), capture.WindowPort } {
             provide { capture.Capture.Sim(displays), capture.Multiplex } {
                 let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
@@ -648,6 +796,8 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 let tap = SnapTap {}
                 let pic_bank = PictureBank {}
                 defer close_pictures(mut pic_bank)
+                let text_bank = TextBank {}
+                defer close_texts(mut text_bank)
                 let feeds = Vec.new_linear<VideoFeed>()
                 defer close_feeds(move feeds)
                 let external = External {}
@@ -655,7 +805,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 1. Idle snapshot of color scene opens zero capture, picture, browser, ingress or audio inputs.
                 let r_img = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "img", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_img), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_img), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() }) && !tap.video && !tap.external && !tap.images
                 assert !(pic_bank.slots.any { s => !s.id.is_empty() })
@@ -663,7 +813,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 2. Idle snapshot of scene p1 queues async decode ONLY for pic1 (never pic2, slide1 or cameras).
                 let r_p1 = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "p1", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_p1), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_p1), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 let pic_ids = [s.id.clone() for s in pic_bank.slots if !s.id.is_empty()]
                 assert pic_ids == ["pic1"] && tap.images && !tap.video && !tap.external
@@ -671,25 +821,212 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 3. Idle snapshot of scene s1 opens ONLY cam1 (releases pic1, never cam2/cam_off/pic2/web1/srt1).
                 let r_s1 = SnapRequest { key: 3, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "s1", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_s1), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_s1), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 let opened = [f.spec.id.clone() for f in feeds if !f.spec.id.is_empty()]
                 assert opened == ["cam1"] && tap.video && !tap.external && !tap.images
                 assert !(pic_bank.slots.any { s => !s.id.is_empty() })
                 assert external.pages.is_empty() && external.inputs.is_empty()
                 // Releasing the idle request clears cam1 back to empty.
-                snapshot_inputs(mut tap, .None, false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .None, false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() })
                 // 4. In full_mode, snapshot_inputs never mutates feeds, external or screen,
                 //    and queues unplaced slideshows asynchronously on picture_worker.
                 let r_slide = SnapRequest { key: 4, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "", source: "slide1", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_slide), true, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_slide), true, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() }) && !tap.video && !tap.external && !tap.scripted && tap.images
                 assert pic_bank.slots.any { s => s.id == "slide1" && s.is_slideshow && s.in_flight }
+                // 5. In full_mode, a filtered snapshot (r.filter_text) queues missing unsized inline text
+                //    at priority 1 without releasing existing priority 2/3 text slots and sets tap.texts.
+                let filt_doc = isocast.proto.parse_json(r##"{
+                    "version":1,"name":"f","canvas":{"width":320,"height":180,"fps":20},
+                    "sources":[{"id":"bg","kind":"color","color":"#2030ee"}],
+                    "scenes":[{"id":"live","layout":{"display":"flex","direction":"row"},
+                      "items":[
+                        {"id":"sec","content":{"kind":"text","size":24,"data":"secret.k"},"layout":{"height":40}},
+                        {"id":"pub","content":{"kind":"text","size":24,"text":"Hello"},"layout":{"flex_grow":1,"height":40}},
+                        {"id":"bg","source":"bg","layout":{"width":20,"height":40}}
+                      ]}],
+                    "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}
+                }"##)?
+                let filt_setup = isocast.proto.from_setup(filt_doc)?
+                let sec_base = isocast.proto.text_content_key(isocast.proto.parse_json(r#"{"kind":"text","size":24,"data":"secret.k"}"#)?, 0, 0)
+                let pub_base = isocast.proto.text_content_key(isocast.proto.parse_json(r#"{"kind":"text","size":24,"text":"Hello"}"#)?, 0, 0)
+                let live_tb = TextBank {}
+                for _ in 0..MAX_TEXT_SLOTS { live_tb.slots.push(TextSlot {}) }
+                live_tb.slots[0] = TextSlot { id: "${pub_base}@200x40", base_key: pub_base.clone(), layout_path: "live/pub", key: "${pub_base}@200x40", is_content: true, is_layout_content: true, priority: 2u8, ready: true }
+                let r_filt = SnapRequest { key: 5, epoch: 1, version: 1, covered: false, cover_sig: "",
+                    scene: "live", source: "", canvas: "", program: true, jpeg: false, width: 320, after: 0, until: 1000, settle: 500,
+                    filter_text: true, blocked_text: [sec_base.clone()], restricted_caller: true, data_read: [] }
+                let ftap = SnapTap {}
+                snapshot_inputs(mut ftap, .Some(r_filt), true, filt_setup, Demand { scene: 0 }, cfg, mut pic_bank, mut live_tb, b,
+                    mut feeds, [], mut external, [], mut screen)?
+                assert ftap.texts
+                assert live_tb.slots[0].id == "${pub_base}@200x40"
+                assert live_tb.slots.any { s => s.id == pub_base && !s.is_layout_content && s.priority == 1u8 }
+                assert !(live_tb.slots.any { s => s.id == sec_base })
             }
         }
+    }
+}
+
+test "restricted plugin snapshots solve geometry without unreadable bound data across program, scene, extra canvas and nested scenes" {
+    provide { typeset.Typeset.Sim, Surfaces.Disabled } {
+        let doc = isocast.proto.parse_json(r##"{
+            "canvas":{"width":320,"height":180,"fps":20},
+            "vertical":{"width":180,"height":320,"fps":20},
+            "canvases":[{"id":"canvases","width":200,"height":200,"fps":20}],
+            "sources":[
+                {"id":"blue","kind":"color","color":"#2030ee"},
+                {"id":"green","kind":"color","color":"#20ee20"},
+                {"id":"secret_src","kind":"text","size":32,"color":"#000000","data":"other.title"}
+            ],
+            "scenes":[
+                {"id":"live","layout":{"display":"flex","direction":"row","align_items":"start"},
+                 "items":[
+                    {"id":"label","content":{"kind":"text","size":32,"color":"#000000","data":"other.title"},"layout":{"height":64}},
+                    {"id":"score","content":{"kind":"text","size":32,"color":"#000000","data":"score.home"},"layout":{"height":64}},
+                    {"id":"marker","source":"blue","layout":{"width":28,"height":64,"flex_shrink":0}},
+                    {"id":"title","content":{"kind":"text","size":32,"color":"#000000","text":"Title"},"layout":{"flex_grow":1,"height":64}}
+                 ],
+                 "vertical":{
+                    "layout":{"display":"flex","direction":"row","align_items":"start"},
+                    "items":[
+                        {"id":"vlabel","source":"secret_src","layout":{"height":64}},
+                        {"id":"vmarker","source":"green","layout":{"width":28,"height":64,"flex_shrink":0}}
+                    ]
+                 },
+                 "canvases":{
+                    "layout":{"display":"flex","direction":"row","align_items":"start"},
+                    "items":[
+                        {"id":"clabel","content":{"kind":"text","size":32,"color":"#000000","data":"other.title"},"layout":{"height":64}},
+                        {"id":"cmarker","source":"green","layout":{"width":28,"height":64,"flex_shrink":0}}
+                    ]
+                 }},
+                {"id":"wrapper","items":[
+                    {"scene":"live","rect":{"x":0,"y":0,"width":320,"height":180}}
+                ]}
+            ]
+        }"##)?
+        let setup = isocast.proto.from_setup(doc)?
+        let m = Motion {}
+        let screen = StandIn {}
+        let cache = SnapLayoutCache {}
+        let req_denied = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: "", program: true, jpeg: false, width: 320,
+            after: 0, until: 1000, settle: 500, filter_text: true, data_read: [] }
+        let req_score = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: "", program: false, jpeg: false, width: 320,
+            after: 0, until: 1000, settle: 500, filter_text: true, data_read: ["score"] }
+        let req_local = SnapRequest { key: 3, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: "", program: false, jpeg: false, width: 320,
+            after: 0, until: 1000, settle: 500, filter_text: false, data_read: [] }
+        let req_vert = SnapRequest { key: 4, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: "vertical", program: false, jpeg: false, width: 180,
+            after: 0, until: 1000, settle: 500, filter_text: true, data_read: [] }
+        let req_nest = SnapRequest { key: 5, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "wrapper", source: "", canvas: "", program: false, jpeg: false, width: 320,
+            after: 0, until: 1000, settle: 500, filter_text: true, data_read: [] }
+        let req_canvases = SnapRequest { key: 6, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: "canvases", program: false, jpeg: false, width: 200,
+            after: 0, until: 1000, settle: 500, filter_text: true, data_read: [] }
+
+        let title_content = isocast.proto.parse_json(r##"{"kind":"text","size":32,"color":"#000000","text":"Title"}"##)?
+        let title_base = isocast.proto.text_content_key(title_content, 0, 0)
+        let score_x_i = -1.0f32
+        let local_x_i = -1.0f32
+        let local_x_w = -1.0f32
+        let denied_title_rect = compositor.Rect.new(-1.0, -1.0, -1.0, -1.0)
+        let denied_title_sw = 0u32
+        let denied_title_sh = 0u32
+        let score_title_rect = compositor.Rect.new(-1.0, -1.0, -1.0, -1.0)
+        let score_title_sw = 0u32
+        let score_title_sh = 0u32
+        let vals = [
+            (1u64, r#"{"other.title":"I","score.home":"7"}"#),
+            (2u64, r#"{"other.title":"WWWWWW","score.home":"7"}"#),
+            (3u64, r#"{"other.title":"","score.home":"7"}"#),
+        ]
+        for (rev, payload) in vals {
+            let d = Demand { version: 1, scene: 0, epoch: 1, data_version: rev }
+            for i in 0..payload.len() { d.values[i] = payload.byte(i) }
+            d.data_len = payload.len()
+            // Live motion solves full unfiltered geometry on shared setup.
+            scene_motion(mut m, mut setup, d, rev.to_i64() * 10)
+            // Build both a live-sized clip for `title` (whose width depends on hidden `other.title`)
+            // and the constant unsized clip for filtered plugin snapshots.
+            let live_clips: Vec<Clip> = []
+            for need in m.layout_texts {
+                if need.base_key != title_base { continue }
+                let lsd = frame.SurfaceDesc {
+                    width: need.box_w, height: need.box_h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                    token: frame.Token.new(TEXT_BANK_ID, 0, rev.to_u32()), pts: 0, duration: 1, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+                }
+                live_clips.push(Clip { text_layer: true, id: need.key.clone(), restart: false, audio: false, sound_only: false, frame: .Some(lsd) })
+            }
+            let unsized_sd = frame.SurfaceDesc {
+                width: 80, height: 38, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                token: frame.Token.new(TEXT_BANK_ID, 1, rev.to_u32()), pts: 0, duration: 1, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+            }
+            let all_clips = live_clips.clone()
+            all_clips.push(Clip { text_layer: true, id: title_base.clone(), restart: false, audio: false, sound_only: false, frame: .Some(unsized_sd) })
+
+            // Without the unsized clip, a filtered snapshot must NEVER fall back to the live-sized @WxH clip.
+            let live_only_filtered = live_clips.clone()
+            live_only_filtered.retain { c => !(c.text_layer && c.id.starts_with("\u{0001}text:") && c.id.contains("@")) }
+            let p_no_unsized = snapshot_scene(mut cache, req_denied, true, setup, d, 0, [], live_only_filtered, mut screen, 64)?
+            assert p_no_unsized.layers.len() == 1 && p_no_unsized.layers[0].dst_rect.x == 0.0
+
+            // With the unsized clip ready and live-sized @WxH clips stripped, flex_grow: 1 title renders
+            // with identical surface size and dst_rect across "I", "WWWWWW", and "".
+            let filtered_clips = all_clips.clone()
+            filtered_clips.retain { c => !(c.text_layer && c.id.starts_with("\u{0001}text:") && c.id.contains("@")) }
+            let p_denied = snapshot_scene(mut cache, req_denied, true, setup, d, 0, [], filtered_clips, mut screen, 64)?
+            let solves_before = cache.solves
+            let p_denied_cached = snapshot_scene(mut cache, req_denied, true, setup, d, 0, [], filtered_clips, mut screen, 64)?
+            assert cache.solves == solves_before && p_denied_cached.layers.len() == 2 && p_denied_cached.layers[0].dst_rect.x == 0.0
+            let p_score = snapshot_scene(mut cache, req_score, true, setup, d, 0, [], filtered_clips, mut screen, 64)?
+            let p_local = snapshot_scene(mut cache, req_local, true, setup, d, 0, [], all_clips, mut screen, 64)?
+            let p_vert = snapshot_scene(mut cache, req_vert, true, setup, d, 0, [], [], mut screen, 64)?
+            let p_nest = snapshot_scene(mut cache, req_nest, true, setup, d, 0, [], filtered_clips, mut screen, 64)?
+            let p_canvases = snapshot_scene(mut cache, req_canvases, true, setup, d, 0, [], [], mut screen, 64)?
+            // Plugin with no data_read sees marker fixed at x=0 and flex_grow title constant on main & nested scenes.
+            assert p_denied.layers.len() == 2 && p_denied.layers[0].dst_rect.x == 0.0
+            assert p_denied.layers[1].content is .Surface(d_surf) && d_surf.width == 80 && d_surf.height == 38
+            if denied_title_sw == 0 {
+                denied_title_sw = 80; denied_title_sh = 38; denied_title_rect = p_denied.layers[1].dst_rect
+            } else {
+                assert p_denied.layers[1].dst_rect.x == denied_title_rect.x &&
+                    p_denied.layers[1].dst_rect.y == denied_title_rect.y &&
+                    p_denied.layers[1].dst_rect.width == denied_title_rect.width &&
+                    p_denied.layers[1].dst_rect.height == denied_title_rect.height
+            }
+            assert p_vert.layers.len() == 1 && p_vert.layers[0].dst_rect.x == 0.0
+            assert p_canvases.layers.len() == 1 && p_canvases.layers[0].dst_rect.x == 0.0
+            assert p_nest.layers.len() == 2 && p_nest.layers[0].dst_rect.x == 0.0
+            // Plugin with data_read=["score"] sees constant x and constant flex_grow title size/rect, unaffected by other.title.
+            assert p_score.layers.len() == 2 && p_score.layers[0].dst_rect.x > 0.0
+            assert p_score.layers[1].content is .Surface(s_surf) && s_surf.width == 80 && s_surf.height == 38
+            if score_x_i < 0.0 {
+                score_x_i = p_score.layers[0].dst_rect.x
+                score_title_sw = 80; score_title_sh = 38; score_title_rect = p_score.layers[1].dst_rect
+            } else {
+                assert p_score.layers[0].dst_rect.x == score_x_i
+                assert p_score.layers[1].dst_rect.x == score_title_rect.x &&
+                    p_score.layers[1].dst_rect.y == score_title_rect.y &&
+                    p_score.layers[1].dst_rect.width == score_title_rect.width &&
+                    p_score.layers[1].dst_rect.height == score_title_rect.height
+            }
+            // Local person retains full data-driven layout (live-sized title clip).
+            assert p_local.layers.len() == 2
+            if rev == 1 { local_x_i = p_local.layers[0].dst_rect.x }
+            if rev == 2 { local_x_w = p_local.layers[0].dst_rect.x }
+        }
+        assert local_x_w > local_x_i && local_x_i > score_x_i && denied_title_sw == 80 && denied_title_sh == 38 && score_title_sw == 80 && score_title_sh == 38
     }
 }

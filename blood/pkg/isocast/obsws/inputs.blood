@@ -7,8 +7,8 @@ pub fn resolve_scene(w: World, d: std.json.Value) -> std.json.Value fails { Fail
     if name.is_none() && id.is_none() { fail missing_field("sceneName` or `sceneUuid") }
     if w.find_scene(name, id) is .Some(sc) { return sc }
     let label = if id.is_some() { "uuid" } else { "name" }
-    let given = id ?? name ?? ""
-    let all = [w.scene_name(isocast.proto.text(s, "id", "")) for s in w.scenes()]
+    let given = cap_text_utf8(id ?? name ?? "", 128)
+    let all = w.scene_names_sample(17)
     fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No scene was found by the $label `$given`. Scenes: ${names_list(all)}." }
 }
 
@@ -18,8 +18,8 @@ pub fn resolve_input(w: World, d: std.json.Value) -> std.json.Value fails { Fail
     if name.is_none() && id.is_none() { fail missing_field("inputName` or `inputUuid") }
     if w.find_input(name, id) is .Some(src) { return src }
     let label = if id.is_some() { "uuid" } else { "name" }
-    let given = id ?? name ?? ""
-    let all = [w.input_name(isocast.proto.text(s, "id", "")) for s in w.sources()]
+    let given = cap_text_utf8(id ?? name ?? "", 128)
+    let all = w.input_names_sample(17)
     fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No input was found by the $label `$given`. Inputs: ${names_list(all)}." }
 }
 
@@ -53,8 +53,8 @@ pub fn resolve_filter_source(w: World, d: std.json.Value) -> std.json.Value fail
         return src
     }
     let label = if id.is_some() { "uuid" } else { "name" }
-    let given = id ?? name ?? ""
-    let all = [w.input_name(isocast.proto.text(s, "id", "")) for s in w.sources()]
+    let given = cap_text_utf8(id ?? name ?? "", 128)
+    let all = w.input_names_sample(17)
     fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No source with filters was found by the $label `$given` (scenes have none in Isocast). Sources: ${names_list(all)}." }
 }
 
@@ -63,9 +63,11 @@ pub fn find_filter(source: std.json.Value, name: str) -> (u64, std.json.Value) f
     for i in 0..filters.len() {
         if filter_key(filters[i]) == name { return (i, filters[i].clone()) }
     }
-    let all = [filter_key(f) for f in filters]
-    let sid = isocast.proto.text(source, "id", "")
-    fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No filter was found by the name `$name`. Filters of `$sid`: ${names_list(all)}." }
+    let all: Vec<str> = []
+    for i in 0..std.num.min(filters.len(), 17u64) { all.push(filter_key(filters[i])) }
+    let sid = cap_text_utf8(isocast.proto.text(source, "id", ""), 128)
+    let given = cap_text_utf8(name, 128)
+    fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No filter was found by the name `$given`. Filters of `$sid`: ${names_list(all)}." }
 }
 
 pub fn inputs_native_kind(kind: str) -> str fails { Fail } {
@@ -147,6 +149,7 @@ pub fn inputs_create(mut w: World, d: std.json.Value) -> (std.json.Value, std.js
     let canvas_id = inputs_canvas(w, d)?
     let target = resolve_scene(w, d)?
     let name = data_need_str(d, "inputName")?
+    check_new_name("inputName", name)?
     let kind = data_need_str(d, "inputKind")?
     let enabled = data_opt_bool(d, "sceneItemEnabled")? ?? true
     if w.find_input(.Some(name.clone()), .None).is_some() || w.find_scene(.Some(name.clone()), .None).is_some() {
@@ -375,6 +378,7 @@ pub fn inputs_edit_filter(w: World, d: std.json.Value, request_type: str) -> std
         fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The source went away." }
     let filters = isocast.proto.items(isocast.proto.get(sources[src_idx], "filters"))
     if request_type == "CreateSourceFilter" {
+        check_new_name("filterName", name)?
         let kind = data_need_str(d, "filterKind")?
         if !filter_kinds().contains(kind) {
             fail Fail { code: CODE_INVALID_FILTER_KIND, comment: "filterKind: `$kind` isn't an Isocast filter kind. Kinds: ${std.text.join(filter_kinds(), ", ")}." }
@@ -409,6 +413,7 @@ pub fn inputs_edit_filter(w: World, d: std.json.Value, request_type: str) -> std
             "RemoveSourceFilter" => { let _ = filters.try_remove(from) },
             "SetSourceFilterName" => {
                 let new_name = data_need_str(d, "newFilterName")?
+                check_new_name("newFilterName", new_name)?
                 if new_name != name {
                     if (filters.any { f => filter_key(f) == new_name }) {
                         fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A filter already exists by the name `$new_name`." }
@@ -472,57 +477,51 @@ pub fn inputs_edit_filter(w: World, d: std.json.Value, request_type: str) -> std
     ])
 }
 
-pub fn inputs_properties_reply(source: std.json.Value, property: str, devices: std.json.Value) -> std.json.Value fails { Fail } {
+priv fn push_property_item(mut items: Vec<std.json.Value>, mut b: SizeBudget, name: str, val: str, enabled: bool) fails { Fail } {
+    let sep = if items.is_empty() { 0u64 } else { 1u64 }
+    let row_bytes = sep + 56u64 + std.json.str_encoded_len(name) + std.json.str_encoded_len(val)
+    b.charge(row_bytes)?
+    items.push(isocast.proto.object([
+        ("itemName", isocast.proto.string(name)),
+        ("itemValue", isocast.proto.string(val)),
+        ("itemEnabled", isocast.proto.value(enabled)),
+    ]))
+}
+
+pub fn inputs_properties_reply(source: std.json.Value, property: str, devices: std.json.Value, budget: u64) -> std.json.Value fails { Fail } {
     let kind = isocast.proto.text(source, "kind", "")
+    let b = SizeBudget.new(budget)
+    b.charge(24u64)?
     let items: Vec<std.json.Value> = []
     if (kind == "display" || kind == "application") && property == "display" {
         for d in isocast.proto.items(isocast.proto.get(devices, "displays")) {
-            items.push(isocast.proto.object([
-                ("itemName", isocast.proto.string(isocast.proto.text(d, "name", ""))),
-                ("itemValue", isocast.proto.string(isocast.proto.text(d, "id", ""))),
-                ("itemEnabled", isocast.proto.value(true)),
-            ]))
+            push_property_item(mut items, mut b, isocast.proto.text(d, "name", ""), isocast.proto.text(d, "id", ""), true)?
         }
     } else if kind == "camera" && property == "device" {
         for d in isocast.proto.items(isocast.proto.get(devices, "cameras")) {
-            items.push(isocast.proto.object([
-                ("itemName", isocast.proto.string(isocast.proto.text(d, "name", ""))),
-                ("itemValue", isocast.proto.string(isocast.proto.text(d, "id", ""))),
-                ("itemEnabled", isocast.proto.value(!isocast.proto.flag(d, "suspended", false))),
-            ]))
+            push_property_item(mut items, mut b, isocast.proto.text(d, "name", ""), isocast.proto.text(d, "id", ""), !isocast.proto.flag(d, "suspended", false))?
         }
     } else if (kind == "microphone" || kind == "mic") && property == "device" {
         for d in isocast.proto.items(isocast.proto.get(devices, "microphones")) {
-            items.push(isocast.proto.object([
-                ("itemName", isocast.proto.string(isocast.proto.text(d, "name", ""))),
-                ("itemValue", isocast.proto.string(isocast.proto.text(d, "id", ""))),
-                ("itemEnabled", isocast.proto.value(true)),
-            ]))
+            push_property_item(mut items, mut b, isocast.proto.text(d, "name", ""), isocast.proto.text(d, "id", ""), true)?
         }
     } else if kind == "application_audio" && property == "app" {
         for app in isocast.proto.items(isocast.proto.get(devices, "audio_apps")) {
             let name = isocast.proto.text(app, "name", "")
             let id = isocast.proto.text(app, "id", "")
             let val = if !id.is_empty() { id } else { isocast.proto.text(app, "bundle_id", name) }
-            items.push(isocast.proto.object([
-                ("itemName", isocast.proto.string(name)),
-                ("itemValue", isocast.proto.string(val)),
-                ("itemEnabled", isocast.proto.value(true)),
-            ]))
+            push_property_item(mut items, mut b, name, val, true)?
         }
     } else if (kind == "window" || kind == "application") && property == "app" {
+        let seen = std.BTreeSet.new<str>()
         let apps: Vec<str> = []
         for win in isocast.proto.items(isocast.proto.get(devices, "windows")) {
             let app = isocast.proto.text(win, "app", "")
-            if !app.is_empty() && !apps.contains(app) { apps.push(app) }
+            if !app.is_empty() && seen.insert(app.clone()) { apps.push(app) }
         }
         apps.sort_by { a, b => a.cmp(b) }
         for app in apps {
-            items.push(isocast.proto.object([
-                ("itemName", isocast.proto.string(app)),
-                ("itemValue", isocast.proto.string(app)),
-                ("itemEnabled", isocast.proto.value(true)),
-            ]))
+            push_property_item(mut items, mut b, app, app, true)?
         }
     } else {
         fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "propertyName: `$property` isn't a list property of a $kind input in Isocast." }
@@ -600,13 +599,18 @@ pub fn video_patch(setup: std.json.Value, d: std.json.Value) -> std.json.Value f
     patch
 }
 
-pub fn monitor_list(displays: Vec<std.json.Value>) -> Vec<std.json.Value> {
+pub fn monitor_list(displays: Vec<std.json.Value>, budget: u64) -> Vec<std.json.Value> fails { Fail } {
+    let b = SizeBudget.new(budget)
+    b.charge(20u64)?
     let out: Vec<std.json.Value> = []
     for i in 0..displays.len() {
         let disp = displays[i]
         let name = isocast.proto.text(disp, "name", "")
+        let label = "$name($i)"
+        let sep = if i > 0 { 1u64 } else { 0u64 }
+        b.charge(sep + 160u64 + std.json.str_encoded_len(label))?
         out.push(isocast.proto.object([
-            ("monitorName", isocast.proto.string("$name($i)")),
+            ("monitorName", isocast.proto.string(label)),
             ("monitorIndex", isocast.proto.value(i)),
             ("monitorWidth", isocast.proto.value(isocast.proto.number(disp, "width", 0))),
             ("monitorHeight", isocast.proto.value(isocast.proto.number(disp, "height", 0))),

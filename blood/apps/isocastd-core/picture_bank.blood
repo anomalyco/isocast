@@ -16,7 +16,10 @@ priv enum PictureReq {
     SlideInit { slot: u64, seq: u64, id: str, first_path: str, req_w: u32, req_h: u32, disp_w: u32, disp_h: u32 },
     SlideLoad { slot: u64, seq: u64, index: u64, path: str, width: u32, height: u32, disp_w: u32, disp_h: u32 },
     SlideBlend { slot: u64, seq: u64, cur_idx: u64, next_idx: u64, step: u32, steps: u32, sig: u64 },
+    FilterAsset { slot: u64, seq: u64, lut: bool, path: str },
     ClearSlot { slot: u64 },
+    WipeImage { slot: u64, seq: u64, path: str },
+    ProbeStinger { seq: u64, path: str },
 }
 
 priv enum PictureReply {
@@ -27,6 +30,9 @@ priv enum PictureReply {
     SlideInitErr { slot: u64, seq: u64, id: str },
     SlideLoaded { slot: u64, seq: u64, index: u64, still_id: u64, opaque: bool, warning: Option<str> },
     SlideBlended { slot: u64, seq: u64, sig: u64, still_id: u64 },
+    FilterOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64,
+               lut_size: u32, lut_cols: u32, domain_min: [f32; 3], domain_max: [f32; 3], warning: Option<str> },
+    FilterErr { slot: u64, seq: u64, reason: str },
 }
 
 /// Expand local setup picture paths lexically (absolute, ~/..., or setup-dir relative)
@@ -52,10 +58,10 @@ priv fn drop_reply_still(reply: PictureReply) needs { Host } {
     match reply {
         .ImageOk { still_id, .. } | .GifFrameOk { still_id, .. } |
         .SlideInitOk { still_id, .. } | .SlideLoaded { still_id, .. } |
-        .SlideBlended { still_id, .. } => {
+        .SlideBlended { still_id, .. } | .FilterOk { still_id, .. } => {
             if still_id != 0 { Host.still_drop(still_id) }
         },
-        .ImageErr { .. } | .SlideInitErr { .. } => {},
+        .ImageErr { .. } | .SlideInitErr { .. } | .FilterErr { .. } => {},
     }
 }
 
@@ -64,6 +70,7 @@ priv fn drain_stopped_pictures(b: Bridge) needs { Host } {
     while b.pic_done.try_recv() is .Ok(reply) {
         drop_reply_still(reply)
     }
+    drain_stopped_wipes(b)
 }
 
 priv fn bgra_is_opaque(bgra: [u8]) -> bool {
@@ -307,6 +314,51 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 }
                 .Some(PictureReply.SlideBlended { slot, seq, sig, still_id })
             },
+            .FilterAsset { slot, seq, lut, path } => {
+                match try decode_filter_asset_host(path, lut, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(dec) => {
+                        if worker_stopping(b) { break }
+                        let still_id = Host.still_stage(dec.bgra.view_of(), dec.width, dec.height, true)
+                        if still_id == 0 {
+                            .Some(PictureReply.FilterErr { slot, seq, reason: "could not stage filter texture" })
+                        } else {
+                            .Some(PictureReply.FilterOk {
+                                slot, seq, width: dec.width, height: dec.height, still_id,
+                                lut_size: dec.lut_size, lut_cols: dec.lut_cols,
+                                domain_min: dec.domain_min, domain_max: dec.domain_max,
+                                warning: dec.warning,
+                            })
+                        }
+                    },
+                    .Err(e) => .Some(PictureReply.FilterErr { slot, seq, reason: e.message.clone() }),
+                }
+            },
+            .WipeImage { slot, seq, path } => {
+                let reply = match try load_picture_host(path, .None, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(loaded) => {
+                        if worker_stopping(b) { break }
+                        let w = loaded.frames[0].picture.width
+                        let h = loaded.frames[0].picture.height
+                        let bgra = loaded.frames[0].picture.to_bgra()
+                        let still_id = Host.still_stage(bgra.view_of(), w, h, true)
+                        if still_id == 0 { WipeReply.WipeErr { slot, seq } }
+                        else { WipeReply.WipeOk { slot, seq, width: w, height: h, still_id } }
+                    },
+                    .Err(_) => WipeReply.WipeErr { slot, seq },
+                }
+                if worker_stopping(b) { drop_wipe_reply_still(reply); break }
+                if b.wipe_done.try_send(reply.clone()).is_err() { drop_wipe_reply_still(reply) }
+                .None
+            },
+            .ProbeStinger { seq, path } => {
+                let dur_ms = probe_stinger_host(path, b.halt, b.pic_stop)
+                if worker_stopping(b) { break }
+                let val = match dur_ms { .Some(ms) => ms.to_i64(), .None => -1i64 }
+                b.stinger_meta.with { mut map => map.insert(path.clone(), val) }
+                b.stinger_rev.fetch_add(1u64, .Release)
+                let _ = b.wipe_done.try_send(.StingerProbed { seq, path, duration_ms: dur_ms })
+                .None
+            },
         }
         if reply_opt is .Some(reply) {
             if worker_stopping(b) {
@@ -371,6 +423,11 @@ priv struct PictureBank {
     warnings: Vec<str> = [],
     sent_warnings: Vec<str> = [],
     shuffle_seed: u64 = 1,
+    filter_slots: Vec<FilterAssetSlot> = [],
+    filter_watch: Vec<FilterSourceWatch> = [],
+    filter_owners: Vec<FilterOwnerPath> = [],
+    filter_mask_sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    filter_mask_changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
 }
 
 priv fn drop_slot_stills(mut s: PictureSlot, slot_idx: u64) needs { Host } {
@@ -404,6 +461,7 @@ priv fn close_pictures(mut bank: PictureBank) needs { Host } {
         drop_slot_stills(mut bank.slots[i], i)
         bank.slots[i].delays_ms.clear()
     }
+    close_filter_assets(mut bank)
     let w = 0u32
     let h = 0u32
     let _ = Host.still_bind(0xffff_ffffu32, 0u64, 0u64, mut w, mut h)
@@ -569,6 +627,12 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                 bank.slots[slot].still_id = still_id
                 bank.slots[slot].slide_blend_sig = sig
             },
+            .FilterOk { slot, seq, width, height, still_id, lut_size, lut_cols, domain_min, domain_max, warning } => {
+                handle_filter_ok(mut bank, slot, seq, width, height, still_id, lut_size, lut_cols, domain_min, domain_max, warning)
+            },
+            .FilterErr { slot, seq, reason } => {
+                handle_filter_err(mut bank, slot, seq, reason)
+            },
         }
     }
 }
@@ -589,6 +653,14 @@ priv struct WantedPicture {
 priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<WantedPicture> {
     let used = picture_inputs(setup)
     let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let slide_ids: Vec<str> = []
+    for row in rows {
+        if isocast.proto.text(row, "kind", "") != "slideshow" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if used.contains(id) { slide_ids.push(id) }
+    }
+    let slide_policies = isocast.proto.slideshow_display_policies(setup, slide_ids.view_of())
+    let slide_pos = 0u64
     let out: Vec<WantedPicture> = []
     for row in rows {
         let kind = isocast.proto.text(row, "kind", "")
@@ -615,7 +687,13 @@ priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<Wanted
             spec.files = move resolved
             let rw = spec.width ?? 0u32
             let rh = spec.height ?? 0u32
-            let (disp_w, disp_h, force_single_fade) = isocast.proto.slideshow_display_policy(setup, id)
+            let (disp_w, disp_h, force_single_fade) = if slide_pos < slide_policies.len() {
+                let p = slide_policies[slide_pos]
+                slide_pos += 1
+                p
+            } else {
+                isocast.proto.slideshow_display_policy(setup, id)
+            }
             out.push(WantedPicture {
                 id, key, is_slideshow: true, path: "", req_w: rw, req_h: rh,
                 disp_w, disp_h, force_single_fade, slide: move spec,
@@ -726,15 +804,21 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
             try_send_slot_init(mut bank.slots[idx], idx, b.pic_reqs)
         }
     }
+    sync_filter_assets(mut bank, b, setup, cfg)
     if wait_initial {
         let deadline = Host.now_ticks().saturating_add(INITIAL_PICTURE_WAIT_TICKS)
-        while (bank.slots.any { s => s.in_flight || s.needs_send }) && !b.halt.load(.Acquire) {
+        while ((bank.slots.any { s => s.in_flight || s.needs_send }) ||
+               (bank.filter_slots.any { s => s.in_flight || s.needs_send })) && !b.halt.load(.Acquire) {
             drain_picture_replies(mut bank, b)
             report_pictures(b, mut bank)
             for i in 0..bank.slots.len() {
                 if bank.slots[i].needs_send { try_send_slot_init(mut bank.slots[i], i, b.pic_reqs) }
             }
-            if !(bank.slots.any { s => s.in_flight || s.needs_send }) { break }
+            for i in 0..bank.filter_slots.len() {
+                if bank.filter_slots[i].needs_send { try_send_filter_slot(mut bank.filter_slots[i], i, b.pic_reqs) }
+            }
+            if !(bank.slots.any { s => s.in_flight || s.needs_send }) &&
+               !(bank.filter_slots.any { s => s.in_flight || s.needs_send }) { break }
             let now = Host.now_ticks()
             if now >= deadline { break }
             if !Host.sleep_until(now + mediatime.TICKS_PER_SEC / 500) { break }
@@ -773,12 +857,12 @@ priv fn source_directly_shown(setup: isocast.proto.Setup, d: Demand, id: str) ->
     if !setup.canvases.is_empty() && (web_scene(setup, d.vertical, id, 0) ||
         (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))) { return true }
     for w in d.monitors {
-        if w.viewers > 0 && !w.program && web_scene(setup, w.scene, id, 0) { return true }
+        if w.viewers > 0 && monitor_scene_index(setup, w) is .Some(i) && web_scene(setup, i, id, 0) { return true }
     }
     for feed in d.feeds {
         if feed.owner == 0 || !(feed.mode is .Live) { continue }
-        if feed.source is .Some(i) && i < setup.sources.len() && setup.sources[i].id == id { return true }
-        if feed.scene is .Some(i) && web_scene(setup, i, id, 0) { return true }
+        if feed_source_index(setup, feed) is .Some(i) && setup.sources[i].id == id { return true }
+        if feed_scene_index(setup, feed) is .Some(i) && web_scene(setup, i, id, 0) { return true }
         if feed.multiview != 0 {
             for si in 0..setup.scenes.len() {
                 if web_scene(setup, si, id, 0) { return true }
@@ -980,11 +1064,13 @@ priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge,
             fade_frame, fade_t,
         })
     }
+    advance_filter_assets(mut bank, mut kept, b)
     clips = move kept
 }
 
 /// Deliver pending picture error/recovery notices and non-fatal warnings to the reactor.
 priv fn report_pictures(b: Bridge, mut bank: PictureBank) needs { reactor.Reactor } {
+    report_filter_masks(b, mut bank)
     while !bank.changes.is_empty() && b.notes.len() < 64 {
         let (id, state) = bank.changes.pop_first() ?? break
         input_notice(b, id, state)
@@ -1053,4 +1139,72 @@ test "gif_frame_index, exact blend, display policy, late slide hold, and mask_sc
         assert slot.busy
         std.sync.Channel.release(move reqs)
     }
+}
+
+test "wanted_pictures batches slideshow display policies on dense DAGs and display_items bounds cyclic/DAG walks" {
+    let scenes: Vec<std.json.Value> = [
+        isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([
+            isocast.proto.object([("source", isocast.proto.string("s1")), ("rect", isocast.proto.object([("width", isocast.proto.value(200u64)), ("height", isocast.proto.value(100u64))]))]),
+            isocast.proto.object([("source", isocast.proto.string("s2")), ("style", isocast.proto.object([("border", isocast.proto.object([("width", isocast.proto.value(2u64)), ("color", isocast.proto.string("#ffffff"))]))]))]),
+        ]))]),
+    ]
+    for lv in 0..7u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(isocast.proto.object([("scene", isocast.proto.string("nest${lv + 1}")), ("visible", isocast.proto.value(false)),
+                ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]))
+        }
+        scenes.push(isocast.proto.object([("id", isocast.proto.string("nest$lv")), ("items", isocast.proto.array(refs))]))
+    }
+    scenes.push(isocast.proto.object([("id", isocast.proto.string("nest7")), ("items", isocast.proto.array([
+        isocast.proto.object([("source", isocast.proto.string("s1")), ("visible", isocast.proto.value(false)),
+            ("rect", isocast.proto.object([("width", isocast.proto.value(480u64)), ("height", isocast.proto.value(270u64))]))]),
+    ]))]))
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("pb-dag")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("out")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+        ("sources", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("s1")), ("kind", isocast.proto.string("slideshow")), ("files", isocast.proto.array([isocast.proto.string("/tmp/a.png")]))]),
+            isocast.proto.object([("id", isocast.proto.string("s2")), ("kind", isocast.proto.string("slideshow")), ("files", isocast.proto.array([isocast.proto.string("/tmp/b.png")]))]),
+        ])),
+        ("scenes", isocast.proto.array(scenes)),
+    ])
+    let setup = isocast.proto.from_setup(doc)?
+    let wanted = wanted_pictures(setup, Settings { os: "linux", home: "/tmp", obs_folder: "", ring_transport: "", ring_service: "", service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "", stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "", cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false })
+    assert wanted.len() == 2
+    assert wanted[0].id == "s1" && wanted[0].disp_w == 480 && wanted[0].disp_h == 270 && !wanted[0].force_single_fade
+    assert wanted[1].id == "s2" && wanted[1].disp_w == 320 && wanted[1].disp_h == 180 && wanted[1].force_single_fade
+
+    // Verify display_items terminates quickly on a visible 7-level x 8-wide DAG and a self-cycle.
+    let vis_scenes: Vec<std.json.Value> = []
+    for lv in 0..7u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(isocast.proto.object([("scene", isocast.proto.string("v${lv + 1}")), ("visible", isocast.proto.value(true)),
+                ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]))
+        }
+        vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("v$lv")), ("items", isocast.proto.array(refs))]))
+    }
+    vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("v7")), ("items", isocast.proto.array([]))]))
+    vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("cyc")), ("items", isocast.proto.array([
+        isocast.proto.object([("scene", isocast.proto.string("cyc")), ("visible", isocast.proto.value(true)),
+            ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]),
+    ]))]))
+    let vis_setup = isocast.proto.from_setup(isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("zoom-dag")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("out")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array(vis_scenes)),
+    ]))?
+    let standin = StandIn {}
+    let comp_scene = compositor.Scene.new(320, 180, 1)
+    let rect = compositor.Rect.full(320, 180)
+    let raw_scenes = isocast.proto.items(isocast.proto.get(vis_setup.raw, "scenes"))
+    display_items(mut standin, mut comp_scene, Demand { scene: 0 }, vis_setup,
+        isocast.proto.get(raw_scenes[0], "items"), rect, 1.0, 1.0, "", 0, false)
+    display_items(mut standin, mut comp_scene, Demand { scene: 8 }, vis_setup,
+        isocast.proto.get(raw_scenes[8], "items"), rect, 1.0, 1.0, "", 0, false)
+    assert comp_scene.layers.is_empty()
 }

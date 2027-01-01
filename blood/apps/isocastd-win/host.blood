@@ -61,9 +61,36 @@ priv shareable extern service Native {
     fn random(mut dst: [u8]) = "iso_random"
     fn signals(path: [u8]) -> bool = "iso_signals"
     fn hotkeys_rpc(method: [u8], params: [u8], mut dst: [u8]) -> u64 = "iso_hotkeys_rpc"
+    fn vst_init() = "iso_vst_init"
+    fn vst_env(which: u32, mut out: [u8]) -> i64 = "iso_vst_env"
+    fn vst_cache_get(mut out: [u8]) -> u64 = "iso_vst_cache_get"
+    fn vst_cache_set(data: [u8]) = "iso_vst_cache_set"
+    fn vst_exe_trusted(path: [u8]) -> bool = "iso_vst_exe_trusted"
+    fn vst_resolve(path: [u8], mut out: [u8]) -> u64 = "iso_vst_resolve"
+    fn vst3_pipe_endpoints(hosting: bool, mut ctrl: [u8], mut audio: [u8], mut clen: u64, mut alen: u64) -> bool = "iso_vst3_pipe_endpoints"
+    fn vst_peer_read(peer: i32, mut buf: [u8], timeout_ms: i64) -> i32 = "iso_vst_peer_read"
+    fn vst_peer_write(peer: i32, buf: [u8], timeout_ms: i64) -> i32 = "iso_vst_peer_write"
+    fn vst_peer_close(peer: i32) = "iso_vst_peer_close"
+    fn vst3_probe(exe: [u8], ctrl_ep: [u8], init: [u8], token: [u8], timeout_ms: u64, mut out: [u8]) -> u64 = "iso_vst3_probe"
+    fn vst3_ctl_find(src: [u8], flt: [u8]) -> i32 = "iso_vst3_ctl_find"
+    fn vst3_ctl_alive(slot: i32) -> bool = "iso_vst3_ctl_alive"
+    fn vst3_ctl_count() -> u32 = "iso_vst3_ctl_count"
+    fn vst3_ctl_slot_key(slot: i32, mut sout: [u8], mut fout: [u8], mut slen: u64, mut flen: u64) -> bool = "iso_vst3_ctl_slot_key"
+    fn vst3_ctl_get_ready(slot: i32, mut out: [u8]) -> u64 = "iso_vst3_ctl_get_ready"
+    fn vst3_ctl_get_config(slot: i32, mut out: [u8]) -> u64 = "iso_vst3_ctl_get_config"
+    fn vst3_ctl_set_config(slot: i32, cfg: [u8]) -> bool = "iso_vst3_ctl_set_config"
+    fn vst3_ctl_open(src: [u8], flt: [u8], exe: [u8], ctrl_ep: [u8], audio_ep: [u8], init: [u8], token: [u8], timeout_ms: u64) -> i32 = "iso_vst3_ctl_open"
+    fn vst3_ctl_next_seq(slot: i32) -> u64 = "iso_vst3_ctl_next_seq"
+    fn vst3_ctl_cmd(slot: i32, tag: u64, cmd: [u8], timeout_ms: u64, mut rep: [u8], mut ed: [u8], mut ed_len: u64) -> i64 = "iso_vst3_ctl_cmd"
+    fn vst3_ctl_close(slot: i32) = "iso_vst3_ctl_close"
+    fn vst3_ctl_close_all() = "iso_vst3_ctl_close_all"
+    fn vst3_ctl_test_pair(mut peer: i32) -> i32 = "iso_vst3_ctl_test_pair"
+    fn vst3_audio_step(id: u32, bus: u32, epoch: u64, at: u64, cfg: [u8], mut block: [f32], side: [f32]) -> i32 = "iso_vst3_audio_step"
+    fn vst3_audio_close(bus: u32) = "iso_vst3_audio_close"
+    fn vst3_audio_wait() = "iso_vst3_audio_wait"
 }
 
-priv layer Live: isocastd_core.Host needs { Native, frame.dxgi.Sys, capture.mf.Sys, capture.wgc.Sys, capture.dxgi.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
+priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, capture.mf.Sys, capture.wgc.Sys, capture.dxgi.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
         if cameras {
@@ -92,7 +119,17 @@ priv layer Live: isocastd_core.Host needs { Native, frame.dxgi.Sys, capture.mf.S
             let n = Native.hotkeys_rpc(method, params, mut buf)
             return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
         }
+        if method == "sync_vst3" {
+            vst3_reconcile_hosts(params)
+            return ""
+        }
+        if method.starts_with("vst3_") {
+            return vst3_rpc_call(method, params).encode()
+        }
         if method == "os_close" {
+            Native.vst3_audio_wait()
+            Native.vst3_ctl_close_all()
+            Native.vst_cache_set([])
             let empty = [0u8; 8]
             let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut empty)
             return ""
@@ -181,9 +218,11 @@ priv layer Live: isocastd_core.Host needs { Native, frame.dxgi.Sys, capture.mf.S
     fn filter_open(_i: u32, _data: [u8], _params: [u8]) -> bool { false }
     fn filter_guest() -> u8 { 1 }
     fn filter_pcm(_i: u32, mut _block: [f32]) { () }
-    fn vst_pcm(_id: u32, _bus: u32, _epoch: u64, _at: u64, _config: [u8], mut _block: [f32], _side: [f32]) -> bool { false }
-    fn vst_close(_bus: u32) { () }
-    fn filters_close() { () }
+    fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
+        vst3_pcm(id, bus, epoch, at, config, mut block, side)
+    }
+    fn vst_close(bus: u32) { Native.vst3_audio_close(bus) }
+    fn filters_close() { Native.vst3_audio_close(VST3_BUSES) }
     // No isolated plugin launcher; never copy or execute a guest.
     fn plugin_copy(_src: [u8], _dest: [u8]) -> bool { false }
     fn plugin_erase(_path: [u8]) { () }
@@ -352,4 +391,44 @@ priv fn jpeg_scan(data: [u8], w: u64, h: u64) -> bool {
         at = end
     }
     false
+}
+
+test "still pool stages, binds, drops and re-stages all 384 slots without id collisions" {
+    provide { Native, frame.dxgi.Sys } {
+        // Pin the shared DXGI device across the test (at runtime the compositor holds a pin).
+        assert frame.dxgi.Sys.alloc_bank(19205u16, 1u16, 1u32, 1u32, 87u32, 0u32, 0u64) == 0
+        defer { let _ = frame.dxgi.Sys.free_bank(19205u16) }
+        let px = [255u8, 128u8, 64u8, 255u8]
+        let seen = std.BTreeSet.new<u64>()
+        let w = 0u32
+        let h = 0u32
+        defer {
+            let _ = Native.still_bind(0xffff_ffffu32, 0u64, 0u64, mut w, mut h)
+        }
+        let gen = 1u32
+        for round in 0u64..2 {
+            let ids: Vec<u64> = []
+            for _ in 0u64..384 {
+                let id = Native.still_stage(px, 1u32, 1u32, true)
+                assert id != 0
+                assert seen.insert(id)
+                ids.push(id)
+            }
+            // Pool is full at 384: 385th stage fails cleanly without clobbering existing slots.
+            assert Native.still_stage(px, 1u32, 1u32, true) == 0
+            for i in 0u64..ids.len() {
+                let tok = frame.Token.new(19200u16, 0u16, gen)
+                gen += 1
+                w = 0; h = 0
+                assert Native.still_bind(0u32, ids[i], tok.bits(), mut w, mut h)
+                assert w == 1 && h == 1
+                Native.still_drop(ids[i])
+                // Dropping releases the slot: re-binding the dropped id must fail.
+                let tok2 = frame.Token.new(19200u16, 0u16, gen)
+                gen += 1
+                assert !Native.still_bind(0u32, ids[i], tok2.bits(), mut w, mut h)
+            }
+            let _ = round
+        }
+    }
 }

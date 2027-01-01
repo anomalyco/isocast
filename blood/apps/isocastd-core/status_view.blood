@@ -103,6 +103,8 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         let out = std.json.object()
         out.push("source", isocast.proto.string(src.id))
         out.push("state", isocast.proto.string(isocast.proto.text(row, "state", "running")))
+        let rfps = isocast.proto.get(row, "received_fps")
+        if !rfps.is_null() { out.push("received_fps", rfps) }
         for opt in ["detail", "warning", "error"] {
             let t = isocast.proto.text(row, opt, "")
             if !t.is_empty() { out.push(opt, isocast.proto.string(t)) }
@@ -826,11 +828,27 @@ priv fn make_check(c: CheckEntry) -> std.json.Value {
 priv fn check_doctor_folder(s: Server, caller: isocast.proto.Caller, raw: str, field: str)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     if raw.is_empty() { return }
-    let resolved = resolve_local_path(s, raw, field) ?? fail isocast.proto.denied("$field: outside shared folders")
-    if !s.book.roots.allows(resolved) { fail isocast.proto.denied("$field: outside shared folders") }
+    let shared = [r.clone() for r in s.book.roots.get()]
+    let resolved = authorize_input_path(s, raw, shared, field, "$field: outside shared folders") catch {
+        _ => fail isocast.proto.denied("$field: outside shared folders"),
+    }
+    // Reject any dangling or broken symlink along an uncreated tail inside a shared root.
+    let flavor = std.path.host_flavor()
+    let cur = expand_home_path(s, raw)
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        if (try std.sys.Fs.resolve(cur)) is .Ok(_) { break }
+        if (try std.sys.Fs.lstat(cur)) is .Ok(st) && (st.kind is .Symlink) {
+            fail isocast.proto.denied("$field: outside shared folders")
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, cur) else { break }
+        if parent == cur || parent.is_empty() { break }
+        cur = parent
+    }
     if caller is .Plugin { .. } {
         let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$field: plugin not enabled")
-        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, all_recording_roots(s)) {
+        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
             fail isocast.proto.denied("$field: plugin needs recordings grant")
         }
     }
@@ -849,7 +867,10 @@ priv fn check_doctor_caller(s: Server, caller: isocast.proto.Caller, params: std
         if !setup_val.is_object() { fail isocast.proto.invalid("setup: expected a setup object") }
         let limits = isocast.proto.InstallLimits {}
         collect_limits(s, caller, s.ctl.setup.raw, setup_val, true, mut limits)?
-        let rec_folder = isocast.proto.text(isocast.proto.get(setup_val, "recording"), "folder", "")
+        // Authorize the effective parsed recording folder using the same alias precedence
+        // as setup decoding (recording, record, output) before any disk probe runs.
+        let parsed = isocast.proto.from_setup(setup_val)?
+        let rec_folder = parsed.recording.folder
         if !rec_folder.is_empty() && rec_folder != s.ctl.setup.recording.folder {
             check_doctor_folder(s, caller, rec_folder, "recording.folder")?
         }
@@ -1031,7 +1052,7 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
     // 7. Disk check
     let folder = isocast.proto.text(params, "folder", setup.recording.folder)
     if !folder.is_empty() {
-        let probe_dir = folder.clone()
+        let probe_dir = expand_home_path(s, folder)
         if !(std.sys.Fs.exists(probe_dir) ?? false) {
             probe_dir = std.path.parent_in(std.path.host_flavor(), probe_dir) ?? probe_dir
         }
@@ -1468,6 +1489,36 @@ test "status_view preserves explicit governor nulls, omits unmeasured counters, 
         assert (try check_doctor_caller(s, mcp, isocast.proto.object([("setup", probe_setup)]))).is_err()
         // Local person is allowed
         check_doctor_caller(s, .LocalPerson { by: "local" }, isocast.proto.object([("folder", isocast.proto.string("/etc"))]))?
+
+        // Doctor authorizes legacy record/output folder aliases identically to recording.folder
+        // with one uniform refusal outside shared folders, and hides stored profile folders from ungranted plugins.
+        for d in ["/shared", "/shared/inactive-rec", "/unshared", "/unshared/dir", "/b/profiles"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.write_text("/unshared/file", "canary")?
+        let stale_prof = r#"{"name":"Alt","recording":{"folder":"/shared/inactive-rec"}}"#
+        std.sys.write_text("/b/profiles/alt.json", stale_prof)?
+        atomic("/b/profiles/alt.json", stale_prof)?
+        s.book.roots.set(["/shared"])?
+
+        for section in ["recording", "record", "output"] {
+            for cand in ["/unshared", "/unshared/file/child/grandchild", "/unshared/missing/child/grandchild", "/unshared/dir/child/grandchild"] {
+                let candidate_setup = isocast.proto.parse_json("{\"version\":1,\"name\":\"Probe\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[],\"scenes\":[{\"id\":\"main\",\"items\":[]}],\"$section\":{\"folder\":\"$cand\",\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"}}}}")?
+                assert (try check_doctor_caller(s, mcp, isocast.proto.object([("setup", candidate_setup)]))) is .Err(e) &&
+                    e.code == isocast.proto.NOT_PERMITTED && e.message == "recording.folder: outside shared folders"
+            }
+            let ok_setup = isocast.proto.parse_json("{\"version\":1,\"name\":\"Probe\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[],\"scenes\":[{\"id\":\"main\",\"items\":[]}],\"$section\":{\"folder\":\"/shared/new-child\",\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"}}}}")?
+            check_doctor_caller(s, mcp, isocast.proto.object([("setup", ok_setup)]))?
+        }
+
+        let pm = isocast.library.PluginManifest.parse(r#"{"id":"probe","name":"Probe","version":"1.0.0","api":1,"permissions":{"methods":["doctor"]}}"#)?
+        s.extensions.push(Extension { manifest: pm, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "probe", scopes: ["doctor"] }
+        for section in ["recording", "record", "output"] {
+            let hidden_setup = isocast.proto.parse_json("{\"version\":1,\"name\":\"Probe\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[],\"scenes\":[{\"id\":\"main\",\"items\":[]}],\"$section\":{\"folder\":\"/shared/inactive-rec\",\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"}}}}")?
+            assert (try check_doctor_caller(s, plugin, isocast.proto.object([("setup", hidden_setup)]))) is .Err(e) &&
+                e.code == isocast.proto.NOT_PERMITTED && e.message == "recording.folder: plugin needs recordings grant"
+        }
     }
 }
 test "round 3: key cache refills after destination edit, vcam tracks camera_out, and SNAP_ONLY hides engine" {
@@ -1533,5 +1584,11 @@ test "round 3: key cache refills after destination edit, vcam tracks camera_out,
         assert engine_running(s)
         let eng_held = build_engine_info(s, [])
         assert isocast.proto.strings(isocast.proto.get(eng_held, "outputs")) == ["held"]
+
+        // Reported per-source status (e.g. still chat) preserves received_fps
+        let chat_rep = isocast.proto.parse_json(r#"{"source":"bars","state":"running","received_fps":0}"#)?
+        let chat_eng = build_engine_info(s, [chat_rep])
+        let chat_rows = isocast.proto.items(isocast.proto.get(chat_eng, "sources"))
+        assert chat_rows.len() == 1 && isocast.proto.get(chat_rows[0], "received_fps").as_u64() == .Some(0)
     }
 }

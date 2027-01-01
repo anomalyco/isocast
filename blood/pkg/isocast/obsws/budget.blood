@@ -1,0 +1,157 @@
+/// Pre-construction size budgets, name bounds for new edits, and comment caps
+/// for obs-websocket responses and events.
+namespace isocast.obsws
+
+pub const MAX_OBS_NAME_BYTES: u64 = 1024
+pub const MAX_CHAPTER_NAME_BYTES: u64 = 4096
+pub const MAX_COMMENT_BYTES: u64 = 1024
+pub const MAX_DATA_RESPONSE_BYTES: u64 = 4194304
+pub const MAX_RESPONSE_BYTES: u64 = obsws.MAX_RESPONSE_BYTES
+pub const MAX_EVENT_BYTES: u64 = obsws.MAX_EVENT_BYTES
+pub const MAX_DIFF_EVENTS: u64 = 256
+pub const MAX_DIFF_EVENT_BYTES: u64 = 2097152
+pub const MAX_GROUPS: u64 = 1024
+pub const MAX_GROUP_DEPTH: u64 = 32
+pub const LIST_CHUNK_ITEMS: u64 = 64
+
+pub fn response_too_large() -> Fail {
+    Fail {
+        code: CODE_REQUEST_PROCESSING_FAILED,
+        comment: "Response exceeds the maximum obs-websocket message size.",
+    }
+}
+
+pub fn check_new_name(field: str, value: str) fails { Fail } {
+    if value.len() > MAX_OBS_NAME_BYTES {
+        fail Fail {
+            code: CODE_INVALID_REQUEST_FIELD,
+            comment: "`$field` must be at most $MAX_OBS_NAME_BYTES bytes.",
+        }
+    }
+}
+
+pub fn check_chapter_name(field: str, value: str) fails { Fail } {
+    if value.len() > MAX_CHAPTER_NAME_BYTES {
+        fail Fail {
+            code: CODE_INVALID_REQUEST_FIELD,
+            comment: "`$field` must be at most $MAX_CHAPTER_NAME_BYTES bytes.",
+        }
+    }
+}
+
+/// Truncate UTF-8 text on a scalar boundary so error comments stay compact.
+pub fn cap_text_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes < 4 { return "" }
+    let cut = max_bytes - 3
+    while cut > 0 && (s.byte(cut) & 0xc0) == 0x80 { cut -= 1 }
+    "${s[0..cut]}..."
+}
+
+priv fn json_encoded_len_at(v: std.json.Value, mut total: u64, limit: u64, depth: u64) -> bool {
+    if depth > 128 || total > limit { return false }
+    match v {
+        .Null => { total = total.saturating_add(4) },
+        .Bool { value } => { total = total.saturating_add(if value { 4 } else { 5 }) },
+        .Number { value } => { total = total.saturating_add(value.text.len()) },
+        .Str { value } => { total = total.saturating_add(std.json.str_encoded_len(value)) },
+        .List { items } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..items.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                if total > limit { return false }
+                if !json_encoded_len_at(items.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..keys.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                total = total.saturating_add(std.json.str_encoded_len(keys.get(i))).saturating_add(1)
+                if total > limit { return false }
+                if !json_encoded_len_at(values.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+    }
+    total <= limit
+}
+
+/// Exact JSON-encoded byte count with zero allocations, aborting above `limit`.
+pub fn json_encoded_len(v: std.json.Value, limit: u64) -> Option<u64> {
+    let total = 0u64
+    if json_encoded_len_at(v, mut total, limit, 0) { .Some(total) } else { .None }
+}
+
+pub fn encode_value_bounded(v: std.json.Value, limit: u64) -> str fails { Fail } {
+    if json_encoded_len(v, limit).is_none() { fail response_too_large() }
+    v.encode()
+}
+
+@derive(Copy)
+pub struct SizeBudget {
+    pub used: u64 = 0
+    pub limit: u64 = MAX_DATA_RESPONSE_BYTES
+}
+
+pub fn SizeBudget.new(limit: u64) -> SizeBudget {
+    SizeBudget { used: 0, limit }
+}
+
+pub fn SizeBudget.remaining(b: SizeBudget) -> u64 {
+    b.limit.saturating_sub(b.used)
+}
+
+pub fn SizeBudget.try_charge(mut b: SizeBudget, bytes: u64) -> bool {
+    if bytes > b.remaining() { return false }
+    b.used += bytes
+    true
+}
+
+pub fn SizeBudget.charge(mut b: SizeBudget, bytes: u64) fails { Fail } {
+    if !b.try_charge(bytes) { fail response_too_large() }
+}
+
+pub fn SizeBudget.charge_str(mut b: SizeBudget, s: str) fails { Fail } {
+    b.charge(std.json.str_encoded_len(s))?
+}
+
+pub fn SizeBudget.try_charge_value(mut b: SizeBudget, v: std.json.Value) -> bool {
+    let .Some(n) = json_encoded_len(v, b.remaining()) else { return false }
+    b.used += n
+    true
+}
+
+pub fn SizeBudget.charge_value(mut b: SizeBudget, v: std.json.Value) fails { Fail } {
+    if !b.try_charge_value(v) { fail response_too_large() }
+}
+
+test "json_encoded_len matches encoded bytes across escapes, control chars and nesting" {
+    let ctrl = "a\"b\\c\n\r\t\u{0001}\u{001f}\u{00e9}"
+    let obj = isocast.proto.object([
+        ("s", isocast.proto.string(ctrl)),
+        ("n", isocast.proto.value(12345u64)),
+        ("f", isocast.proto.value(1.5f64)),
+        ("b", isocast.proto.value(true)),
+        ("z", .Null),
+        ("arr", isocast.proto.array([isocast.proto.string("x"), isocast.proto.value(false)])),
+    ])
+    let enc = obj.encode()
+    assert json_encoded_len(obj, enc.len()) == .Some(enc.len())
+    assert json_encoded_len(obj, enc.len() - 1).is_none()
+    assert (try encode_value_bounded(obj, enc.len())).is_ok()
+    assert (try encode_value_bounded(obj, enc.len() - 1)) is .Err(Fail { code: 702, .. })
+
+    let b = SizeBudget.new(20)
+    b.charge_str("abcd")?
+    assert b.used == 6
+    assert (try b.charge_str("\"\"\"\"\"\"\"\"")).is_err()
+
+    check_new_name("sceneName", "a".repeat(MAX_OBS_NAME_BYTES))?
+    assert (try check_new_name("sceneName", "a".repeat(MAX_OBS_NAME_BYTES + 1))) is .Err(Fail { code: 400, .. })
+    // UTF-8 safe truncation never splits a multi-byte scalar.
+    let uni = "\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}"
+    let cut = cap_text_utf8(uni, 6)
+    assert cut.len() <= 6 && cut.ends_with("...") && cut == "\u{00e9}..."
+}

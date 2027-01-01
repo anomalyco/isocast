@@ -217,6 +217,8 @@ priv fn retained(s: Server) -> bool {
 
 priv fn fill_multiview_canvases(mut f: Feed, entry: std.json.Value, setup_canvases: [isocast.proto.Canvas]) {
     f.mv_canvases = [255u8; 4]
+    f.mv_lo = [0u64; 4]
+    f.mv_hi = [0u64; 4]
     f.mv_count = 0u8
     if f.multiview == 0u8 { return }
     let cap = multiview_max_canvases(f.multiview)
@@ -228,7 +230,11 @@ priv fn fill_multiview_canvases(mut f: Feed, entry: std.json.Value, setup_canvas
     for cid in want {
         if f.mv_count.to_u64() >= cap || f.mv_count >= 4u8 { break }
         if (setup_canvases.find_index { row => row.id == cid }) is .Some(ix) && ix < 255 {
-            f.mv_canvases[f.mv_count.to_u64()] = ix.to_u8()
+            let k = f.mv_count.to_u64()
+            let (lo, hi) = sound_id_digest(cid)
+            f.mv_canvases[k] = ix.to_u8()
+            f.mv_lo[k] = lo
+            f.mv_hi[k] = hi
             f.mv_count += 1u8
         }
     }
@@ -448,6 +454,121 @@ priv struct Feed {
     canvas: Option<u64> = .None, preview: bool = false, scene: Option<u64> = .None, source: Option<u64> = .None,
     mode: display.Mode = .Live, releases: [u64; 8] = [0; 8],
     multiview: u8 = 0, mv_canvases: [u8; 4] = [255; 4], mv_count: u8 = 0,
+    canvas_lo: u64 = 0, canvas_hi: u64 = 0,
+    scene_lo: u64 = 0, scene_hi: u64 = 0,
+    source_lo: u64 = 0, source_hi: u64 = 0,
+    mv_lo: [u64; 4] = [0; 4], mv_hi: [u64; 4] = [0; 4],
+}
+
+priv fn feed_canvas_index(setup: isocast.proto.Setup, f: Feed) -> Option<u64> {
+    if f.canvas.is_none() { return .None }
+    if f.canvas_lo != 0 || f.canvas_hi != 0 {
+        return find_canvas_by_digest(setup, f.canvas_lo, f.canvas_hi)
+    }
+    if f.canvas is .Some(i) && i < setup.canvases.len() { .Some(i) } else { .None }
+}
+
+priv fn feed_scene_index(setup: isocast.proto.Setup, f: Feed) -> Option<u64> {
+    if f.scene.is_none() { return .None }
+    if f.scene_lo != 0 || f.scene_hi != 0 {
+        return find_scene_by_digest(setup, f.scene_lo, f.scene_hi)
+    }
+    if f.scene is .Some(i) && i < setup.scenes.len() { .Some(i) } else { .None }
+}
+
+priv fn feed_source_index(setup: isocast.proto.Setup, f: Feed) -> Option<u64> {
+    if f.source.is_none() { return .None }
+    if f.source_lo != 0 || f.source_hi != 0 {
+        return find_source_by_digest(setup, f.source_lo, f.source_hi)
+    }
+    if f.source is .Some(i) && i < setup.sources.len() { .Some(i) } else { .None }
+}
+
+priv fn feed_mv_canvas_index(setup: isocast.proto.Setup, f: Feed, k: u64) -> Option<u64> {
+    if k >= 4 || k >= f.mv_count.to_u64() { return .None }
+    if f.mv_lo[k] != 0 || f.mv_hi[k] != 0 {
+        return find_canvas_by_digest(setup, f.mv_lo[k], f.mv_hi[k])
+    }
+    let ix = f.mv_canvases[k].to_u64()
+    if ix < setup.canvases.len() { .Some(ix) } else { .None }
+}
+
+// Reconcile open shared-frame feeds and scene monitors against the current
+// setup by stable id. Reordered targets follow their id; open projector
+// entries stay open and missing targets resolve to blank black frames rather
+// than closing windows or showing another target.
+priv fn sync_target_views(mut s: Server) {
+    for i in 0..s.demand.feeds.len() {
+        let f = s.demand.feeds[i].clone()
+        if f.owner == 0 { continue }
+        if i < s.shared.len() && (try s.shared[i].strip_prefix("projector:")) is .Ok(key) {
+            if (s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == key }) is .Some(pi) {
+                let row = s.projectors.entries[pi]
+                if isocast.proto.text(row, "view", "") == "multiview" {
+                    fill_multiview_canvases(mut s.demand.feeds[i], row, s.ctl.setup.canvases)
+                    f = s.demand.feeds[i].clone()
+                }
+            }
+        }
+        if f.canvas.is_some() {
+            s.demand.feeds[i].canvas = .Some(feed_canvas_index(s.ctl.setup, f) ?? s.ctl.setup.canvases.len())
+        }
+        if f.scene.is_some() {
+            s.demand.feeds[i].scene = .Some(feed_scene_index(s.ctl.setup, f) ?? s.ctl.setup.scenes.len())
+        }
+        if f.source.is_some() {
+            s.demand.feeds[i].source = .Some(feed_source_index(s.ctl.setup, f) ?? s.ctl.setup.sources.len())
+        }
+        if f.multiview != 0u8 {
+            for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
+                let ix = feed_mv_canvas_index(s.ctl.setup, f, k)
+                s.demand.feeds[i].mv_canvases[k] = if ix is .Some(n) && n < 255 { n.to_u8() } else { 255u8 }
+            }
+        }
+    }
+    for i in 0..s.demand.monitors.len() {
+        let watch = s.demand.monitors[i]
+        if watch.viewers == 0 || watch.program { continue }
+        let next_scene = monitor_scene_index(s.ctl.setup, watch) ?? s.ctl.setup.scenes.len()
+        if next_scene != watch.scene {
+            s.demand.monitors[i].scene = next_scene
+            s.demand.monitors[i].revision += 1
+        }
+    }
+}
+
+// Resolve target ids once per media tick. Later lookups on this tick read the
+// index; an out-of-range index stays blank.
+priv fn resolve_target_views(mut d: Demand, setup: isocast.proto.Setup) {
+    for i in 0..d.monitors.len() {
+        let w = d.monitors[i]
+        if w.viewers == 0 || w.program { continue }
+        w.scene = monitor_scene_index(setup, w) ?? setup.scenes.len()
+        w.scene_lo = 0
+        w.scene_hi = 0
+        d.monitors[i] = w
+    }
+    for i in 0..d.feeds.len() {
+        let f = d.feeds[i].clone()
+        if f.owner == 0 { continue }
+        let next = f.clone()
+        if f.canvas.is_some() { next.canvas = .Some(feed_canvas_index(setup, f) ?? setup.canvases.len()) }
+        if f.scene.is_some() { next.scene = .Some(feed_scene_index(setup, f) ?? setup.scenes.len()) }
+        if f.source.is_some() { next.source = .Some(feed_source_index(setup, f) ?? setup.sources.len()) }
+        for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
+            let ix = feed_mv_canvas_index(setup, f, k)
+            next.mv_canvases[k] = if ix is .Some(n) && n < 255 { n.to_u8() } else { 255u8 }
+        }
+        next.canvas_lo = 0
+        next.canvas_hi = 0
+        next.scene_lo = 0
+        next.scene_hi = 0
+        next.source_lo = 0
+        next.source_hi = 0
+        next.mv_lo = [0u64; 4]
+        next.mv_hi = [0u64; 4]
+        d.feeds[i] = next
+    }
 }
 
 priv struct Ring {
@@ -508,7 +629,11 @@ priv fn share(mut s: Server, peer: u64, p: std.json.Value) -> std.json.Value
             let cap = multiview_max_canvases(code)
             for ix in 0..s.ctl.setup.canvases.len() {
                 if f.mv_count.to_u64() >= cap || f.mv_count >= 4u8 || ix >= 255 { break }
-                f.mv_canvases[f.mv_count.to_u64()] = ix.to_u8()
+                let slot_i = f.mv_count.to_u64()
+                let (mlo, mhi) = sound_id_digest(s.ctl.setup.canvases[ix].id)
+                f.mv_canvases[slot_i] = ix.to_u8()
+                f.mv_lo[slot_i] = mlo
+                f.mv_hi[slot_i] = mhi
                 f.mv_count += 1u8
             }
         }
@@ -530,15 +655,24 @@ priv fn share(mut s: Server, peer: u64, p: std.json.Value) -> std.json.Value
             width = s.ctl.setup.canvases[k].width
             height = s.ctl.setup.canvases[k].height
             f.canvas = .Some(k)
+            let (clo, chi) = sound_id_digest(canvas)
+            f.canvas_lo = clo
+            f.canvas_hi = chi
         }
         if target == "preview" { f.preview = true }
         else if (try target.strip_prefix("scene:")) is .Ok(name) {
             f.scene = s.ctl.setup.scenes.find_index { row => row.id == name }
             if f.scene.is_none() { fail isocast.proto.invalid("target: unknown scene") }
+            let (slo, shi) = sound_id_digest(name)
+            f.scene_lo = slo
+            f.scene_hi = shi
         } else if target != "program" {
             let sid = target.strip_prefix("source:") ?? target
             let k = s.ctl.setup.sources.find_index { row => row.id == sid } ?? fail isocast.proto.invalid("target: expected program, preview, scene:ID, multiview or a source")
             f.source = .Some(k)
+            let (slo, shi) = sound_id_digest(sid)
+            f.source_lo = slo
+            f.source_hi = shi
             width = s.ctl.setup.sources[k].width
             height = s.ctl.setup.sources[k].height
         }
@@ -739,13 +873,13 @@ priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: composito
 }
 
 priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, f: Feed,
-    slot: u64, live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn) -> compositor.Scene {
+    slot: u64, time_ns: i64, live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn) -> compositor.Scene {
     let atlas = compositor.Scene.new(f.width, f.height, d.epoch)
+    atlas.time_ns = time_ns
     let rects = multiview_rects(f.multiview)
     let extras: Vec<u64> = []
     for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
-        let ix = f.mv_canvases[k].to_u64()
-        if ix < setup.canvases.len() && !extras.contains(ix) { extras.push(ix) }
+        if feed_mv_canvas_index(setup, f, k) is .Some(ix) && !extras.contains(ix) { extras.push(ix) }
     }
     let first_extra = if extras.len() <= rects.len() { rects.len() - extras.len() } else { rects.len() }
     let surfaces = 0u64
@@ -766,7 +900,7 @@ priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.
                 let st = d.clone()
                 st.scene = sc
                 st.vertical = sc
-                let view = View { width: setup.canvas.width, height: setup.canvas.height }
+                let view = View { width: setup.canvas.width, height: setup.canvas.height, time_ns }
                 let pic = compose(setup, st, slot, view, live, clips)
                 screens(mut screen, mut pic, st, setup, view, false)
                 blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
@@ -775,7 +909,7 @@ priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.
             blit_tile(mut atlas, mut surfaces, program_scene, cx, cy, cw, ch)
         } else if i >= first_extra {
             let canvas = setup.canvases[extras[i - first_extra]]
-            let view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone() }
+            let view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone(), time_ns }
             let pic = compose(setup, d, slot, view, live, clips)
             screens(mut screen, mut pic, d, setup, view, false)
             blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
@@ -785,7 +919,7 @@ priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.
                 let st = d.clone()
                 st.scene = si
                 st.vertical = si
-                let view = View { width: setup.canvas.width, height: setup.canvas.height }
+                let view = View { width: setup.canvas.width, height: setup.canvas.height, time_ns }
                 let pic = compose(setup, st, slot, view, live, clips)
                 screens(mut screen, mut pic, st, setup, view, false)
                 blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
@@ -853,31 +987,45 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps, 
             if f.mode is .Freeze || now.saturating_sub(rings[i].last)+1000 < 1000000000u64/f.fps.to_u64() { continue }
         }
         if f.multiview != 0u8 {
-            let atlas = compose_multiview(setup, program_scene, d, f, slot, live, clips, mut screen)
+            let atlas = compose_multiview(setup, program_scene, d, f, slot, now.to_i64(), live, clips, mut screen)
             publish_shared(mut gpu, caps, mut rings[i], i, f, b, atlas, now, d.revision, [], d.covered) ?? ()
         } else if f.canvas.is_none() && f.scene.is_none() && f.source.is_none() && !f.preview {
             publish_shared(mut gpu, caps, mut rings[i], i, f, b, program_scene, now, d.revision, screen.marks, d.covered) ?? ()
         } else {
+            let missing = false
             let state = d.clone()
             let view = View { width: setup.canvas.width, height: setup.canvas.height }
-            if f.canvas is .Some(row) {
-                if row >= setup.canvases.len() { continue }
-                let canvas = setup.canvases[row]
-                view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone() }
+            if f.canvas.is_some() {
+                if feed_canvas_index(setup, f) is .Some(row) {
+                    let canvas = setup.canvases[row]
+                    view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone() }
+                } else { missing = true }
             }
-            if f.source is .Some(source) {
-                if source >= setup.sources.len() { continue }
-                let src = setup.sources[source]
-                view = View { width: src.width, height: src.height, source: src.id.clone(), filtered: .Some(f.filtered) }
+            if !missing && f.source.is_some() {
+                if feed_source_index(setup, f) is .Some(source) {
+                    let src = setup.sources[source]
+                    view = View { width: src.width, height: src.height, source: src.id.clone(), filtered: .Some(f.filtered) }
+                } else { missing = true }
             }
-            if f.scene is .Some(sc) { state.scene = sc; state.vertical = sc }
-            if f.preview {
-                let sc = if view.canvas == "vertical" { d.vertical_preview ?? d.vertical } else { d.preview ?? d.scene }
-                state.scene = sc
-                state.vertical = sc
+            if !missing && f.scene.is_some() {
+                if feed_scene_index(setup, f) is .Some(sc) {
+                    state.scene = sc
+                    state.vertical = sc
+                } else { missing = true }
             }
-            let pic = compose(setup, state, slot, view, live, clips)
-            screens(mut screen, mut pic, state, setup, view, false)
+            view.time_ns = now.to_i64()
+            let pic = if missing {
+                compositor.Scene.new(f.width, f.height, d.epoch)
+            } else {
+                if f.preview {
+                    let sc = if view.canvas == "vertical" { d.vertical_preview ?? d.vertical } else { d.preview ?? d.scene }
+                    state.scene = sc
+                    state.vertical = sc
+                }
+                let composed = compose(setup, state, slot, view, live, clips)
+                screens(mut screen, mut composed, state, setup, view, false)
+                composed
+            }
             publish_shared(mut gpu, caps, mut rings[i], i, f, b, pic, now, d.revision, [], d.covered) ?? ()
         }
     }
@@ -952,7 +1100,8 @@ test "multiview atlas clips layers to tile bounds and respects Cover" {
     let d = Demand { scene: 0, vertical: 1, preview: .Some(1), epoch: 3 }
     let screen = StandIn {}
     let prog = compose(s.ctl.setup, d, 0, View { width: 1920, height: 1080 }, [], [])
-    let atlas = compose_multiview(s.ctl.setup, prog, d, f, 0, [], [], mut screen)
+    let atlas = compose_multiview(s.ctl.setup, prog, d, f, 0, 123_000_000, [], [], mut screen)
+    assert atlas.time_ns == 123_000_000
     // 2x2 with preview, program, scene 0, and vertical canvas: each tile stays inside atlas bounds.
     assert atlas.logical_width == 1280 && atlas.logical_height == 720 && atlas.layers.len() >= 4
     for layer in atlas.layers {
@@ -963,7 +1112,7 @@ test "multiview atlas clips layers to tile bounds and respects Cover" {
     // Under Cover (no cover scene), program and all tiles compose to black with zero source layers.
     let cov = Demand { covered: true, epoch: 4, ..d }
     let cov_prog = compose(s.ctl.setup, cov, 0, View { width: 1920, height: 1080 }, [], [])
-    let cov_atlas = compose_multiview(s.ctl.setup, cov_prog, cov, f, 0, [], [], mut screen)
+    let cov_atlas = compose_multiview(s.ctl.setup, cov_prog, cov, f, 0, 0, [], [], mut screen)
     // Only solid black tile backgrounds (one per populated tile), zero scene source layers.
     assert cov_atlas.layers.len() == 4
 }
@@ -1022,4 +1171,66 @@ test "multiview atlas keeps rotation, skips off-tile rotated layers, and recalcu
     assert (clipped.src_crop.x - 0.0f32).abs() < 0.001f32 && (clipped.src_crop.width - 0.5f32).abs() < 0.001f32
     let .Some(ins) = clipped.picture else { assert false; return }
     assert (ins.x - 0.5f32).abs() < 0.001f32 && (ins.width - 0.5f32).abs() < 0.001f32
+}
+
+test "projectors and shared feeds follow scene, source and canvas ids across reorders and close or blank when gone" {
+    provide { Host.Disabled } {
+        let s = proj_test_server()?
+        s.ctl.watchers.push(isocast.control.Watcher { client: 10, kinds: ["projectors"], except: [] })
+        let ps = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"scene","scene":"s2"}"#)?)?
+        let ps_id = isocast.proto.text(ps, "id", "")
+        let psrc = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"source","source":"blue"}"#)?)?
+        let psrc_id = isocast.proto.text(psrc, "id", "")
+        assert s.projectors.entries.len() == 2
+
+        // Bind shared feeds directly to scene, source, canvas and multiview targets.
+        let (s2_lo, s2_hi) = sound_id_digest("s2")
+        let (b_lo, b_hi) = sound_id_digest("blue")
+        let (w_lo, w_hi) = sound_id_digest("wide")
+        s.demand.feeds[0] = Feed { owner: 10, scene: .Some(1), scene_lo: s2_lo, scene_hi: s2_hi }
+        s.shared[0] = "projector:$ps_id"
+        s.demand.feeds[1] = Feed { owner: 10, source: .Some(1), source_lo: b_lo, source_hi: b_hi }
+        s.shared[1] = "projector:$psrc_id"
+        s.demand.feeds[2] = Feed { owner: 10, canvas: .Some(1), canvas_lo: w_lo, canvas_hi: w_hi, preview: false }
+        s.shared[2] = "wide-program"
+        let mv_lo = [w_lo, 0u64, 0u64, 0u64]
+        let mv_hi = [w_hi, 0u64, 0u64, 0u64]
+        s.demand.feeds[3] = Feed { owner: 10, multiview: 3u8, mv_canvases: [1u8, 255u8, 255u8, 255u8], mv_count: 1u8, mv_lo, mv_hi }
+        s.shared[3] = "multiview"
+
+        // Reorder scenes, sources and canvases: every projector stays open and every feed tracks its target id.
+        let reordered = s.ctl.setup.clone()
+        reordered.scenes = [s.ctl.setup.scenes[1].clone(), s.ctl.setup.scenes[0].clone()]
+        reordered.sources = [s.ctl.setup.sources[1].clone(), s.ctl.setup.sources[0].clone()]
+        reordered.canvases = [s.ctl.setup.canvases[1].clone(), s.ctl.setup.canvases[0].clone()]
+        s.ctl.setup = reordered
+        sync_target_views(mut s)
+        assert s.projectors.entries.len() == 2 && !s.clients[0].drop
+        assert s.demand.feeds[0].scene == .Some(0) && feed_scene_index(s.ctl.setup, s.demand.feeds[0]) == .Some(0)
+        assert s.demand.feeds[1].source == .Some(0) && feed_source_index(s.ctl.setup, s.demand.feeds[1]) == .Some(0)
+        assert s.demand.feeds[2].canvas == .Some(0) && feed_canvas_index(s.ctl.setup, s.demand.feeds[2]) == .Some(0)
+        assert s.demand.feeds[3].mv_canvases[0] == 0u8 && feed_mv_canvas_index(s.ctl.setup, s.demand.feeds[3], 0) == .Some(0)
+
+        // Removing scene s2, source blue and canvas wide keeps the projector entries and client open,
+        // while every feed resolves to none (blank black, never falling back to program or another target).
+        let trimmed = s.ctl.setup.clone()
+        trimmed.scenes = [s.ctl.setup.scenes[1].clone()]
+        trimmed.sources = [s.ctl.setup.sources[1].clone()]
+        trimmed.canvases = [s.ctl.setup.canvases[1].clone()]
+        s.ctl.setup = trimmed
+        sync_target_views(mut s)
+        assert s.projectors.entries.len() == 2 && !s.clients[0].drop
+        assert s.demand.feeds[0].scene.is_some() && feed_scene_index(s.ctl.setup, s.demand.feeds[0]).is_none()
+        assert s.demand.feeds[1].source.is_some() && feed_source_index(s.ctl.setup, s.demand.feeds[1]).is_none()
+        assert s.demand.feeds[2].canvas.is_some() && feed_canvas_index(s.ctl.setup, s.demand.feeds[2]).is_none()
+        assert s.demand.feeds[3].mv_canvases[0] == 255u8 && feed_mv_canvas_index(s.ctl.setup, s.demand.feeds[3], 0).is_none()
+
+        // resolve_target_views resolves once per media tick and clears digests while keeping missing targets blank.
+        let tick_d = s.demand.clone()
+        resolve_target_views(mut tick_d, s.ctl.setup)
+        assert tick_d.feeds[0].scene_lo == 0 && tick_d.feeds[0].scene_hi == 0 && feed_scene_index(s.ctl.setup, tick_d.feeds[0]).is_none()
+        assert tick_d.feeds[1].source_lo == 0 && tick_d.feeds[1].source_hi == 0 && feed_source_index(s.ctl.setup, tick_d.feeds[1]).is_none()
+        assert tick_d.feeds[2].canvas_lo == 0 && tick_d.feeds[2].canvas_hi == 0 && feed_canvas_index(s.ctl.setup, tick_d.feeds[2]).is_none()
+        assert tick_d.feeds[3].mv_lo[0] == 0 && tick_d.feeds[3].mv_hi[0] == 0 && feed_mv_canvas_index(s.ctl.setup, tick_d.feeds[3], 0).is_none()
+    }
 }

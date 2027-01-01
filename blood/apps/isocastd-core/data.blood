@@ -60,7 +60,11 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
                 }
             }
         }
-        for key in keys { if store.delete(key) { changed.push(key.clone()) } }
+        let seen_del = std.BTreeSet.new<str>()
+        for key in keys {
+            if !seen_del.insert(key.clone()) { continue }
+            if store.delete(key) { changed.push(key.clone()) }
+        }
         isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
         let encoded_store = store.to_json()
         s.data = store
@@ -96,10 +100,12 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
             fail isocast.proto.denied("data_read; give keys or a prefix: $plugin_id requires scoped data_get")
         }
     }
+    let include_set = std.BTreeSet.new<str>()
+    for key in include { let _ = include_set.insert(key.clone()) }
     let output = std.json.object()
     for row in store.list() {
-        let matched = if !include.is_empty() {
-            include.contains(row.key)
+        let matched = if !include_set.is_empty() {
+            include_set.contains(row.key)
         } else if !prefix_val.is_null() {
             if req_prefix.is_empty() { true } else { isocast.library.data_key_under(row.key, req_prefix) }
         } else {
@@ -125,14 +131,32 @@ priv fn text_source(sources: [std.json.Value], item: std.json.Value) -> std.json
 }
 
 priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.json.Value, label: str) {
-    let color = chat.parse_hex_color(isocast.proto.text(content, "color", "#ffffff")) ?? 0xffffff
-    let span = typeset.Span { text: label.clone(), size: isocast.proto.dimension(content, "size", isocast.proto.dimension(content, "text_size", 32)), color: (color << 8) | 255 }
+    let spec = parse_text_spec(content, true)
+    let (font_sz, line_px) = text_font_px(spec)
+    let (_, _, outline_px, sx, sy) = text_surround(spec)
     let x = isocast.proto.dimension(rect, "x", 0)
     let y = isocast.proto.dimension(rect, "y", 0)
     if x >= doc.width || y >= doc.height { return }
-    doc.boxes.push(typeset.Paragraph { x, y,
-        width: std.num.min(doc.width-x, isocast.proto.dimension(rect, "width", 0)),
-        height: std.num.min(doc.height-y, isocast.proto.dimension(rect, "height", 0)), spans: [span] })
+    let w = std.num.min(doc.width - x, isocast.proto.dimension(rect, "width", spec.width ?? 0))
+    let h = std.num.min(doc.height - y, isocast.proto.dimension(rect, "height", spec.height ?? 0))
+    let (clean, _) = sanitize_and_truncate_text(label)
+    let span = typeset.Span {
+        text: clean, family: spec.font, size: font_sz, weight: spec.weight,
+        italic: spec.italic, color: spec.color,
+    }
+    doc.boxes.push(typeset.Paragraph {
+        x, y, width: w, height: h,
+        wrap_width: spec.wrap_width ?? 0u32,
+        no_wrap: spec.wrap_width.is_none(),
+        exact_line_height: true,
+        line_height: line_px,
+        horizontal: spec.align,
+        background: if spec.has_background { spec.background } else { 0u32 },
+        padding: spec.padding,
+        stroke: if spec.has_outline { typeset.Stroke { width: outline_px, color: spec.outline_color } } else { typeset.Stroke {} },
+        shadow: if spec.has_shadow { typeset.Shadow { x: sx, y: sy, color: spec.shadow_color } } else { typeset.Shadow {} },
+        spans: [span],
+    })
 }
 
 // One request at a time owns a private output. The waiting queue
@@ -141,6 +165,8 @@ priv struct SnapRequest {
     key: u64, epoch: u64, version: u64, covered: bool, cover_sig: str,
     scene: str, source: str, canvas: str, program: bool, jpeg: bool,
     width: u32, after: u64, until: u64, settle: u64, filter_text: bool = false,
+    blocked_text: Vec<str> = [], restricted_caller: bool = false,
+    data_read: Vec<str> = [],
 }
 
 priv struct SnapJob {
@@ -223,8 +249,9 @@ priv fn build_text_doc(s: Server, caller: isocast.proto.Caller, scene: str, canv
             let rect = isocast.proto.get(item, "rect")
             let label = isocast.proto.text(content, "text", "")
             if isocast.proto.get(content, "data").as_str() is .Some(key) {
-                let raw = s.data.get(key) ?? "\"\""
-                label = (std.json.Value.parse(raw) ?? .Null).as_str() ?? raw.clone()
+                label = server_data_text(s.data, key)
+            } else if isocast.proto.get(content, "countdown_seconds").as_u64() is .Some(secs) && secs > 0 {
+                label = countdown_text(std.num.min(secs, 86400u64) * 1_000_000_000u64)
             }
             add_text(mut doc, content, rect, label)
         }
@@ -256,11 +283,22 @@ priv fn live_browsers(setup: isocast.proto.Setup, ready: Vec<str>, covered: bool
 
 priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
     let ids = isocast.proto.cover_media(setup) ?? return ""
-    if ids.is_empty() { return "" }
+    let cov_all = cover_source_ids(setup)
     let rows: Vec<std.json.Value> = []
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
-        if ids.contains(isocast.proto.text(row, "id", "")) { rows.push(clip_key(row)) }
+        let sid = isocast.proto.text(row, "id", "")
+        if ids.contains(sid) { rows.push(clip_key(row)) }
+        if cov_all.contains(sid) {
+            for f in isocast.proto.items(isocast.proto.get(row, "filters")) {
+                if !isocast.proto.flag(f, "enabled", true) { continue }
+                let fk = isocast.proto.text(f, "kind", "")
+                if fk == "image_mask" || fk == "lut" {
+                    rows.push(isocast.proto.array([isocast.proto.string(sid), isocast.proto.string(fk), isocast.proto.get(f, "path")]))
+                }
+            }
+        }
     }
+    if rows.is_empty() { return "" }
     isocast.proto.array(rows).encode()
 }
 
@@ -281,10 +319,17 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
         else { setup.scenes.find_index { sc => sc.id == scene } ?? setup.scenes.len() }
     } else { setup.scenes.find_index { sc => sc.id == scene } ?? fail fault("snapshot: unknown scene") }
     let d = Demand { scene: idx, vertical: idx, epoch, covered }
-    let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" } }
+    let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" }, still: true }
     let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
-    let layers = compose(setup, d, 0, view, live, target_view.clips)
-    scene_bitmap(mut layers, doc, cache, shader, source.is_empty() && !vertical, width, height, out_bank, text_bank)?
+    let show_overlay = source.is_empty() && !vertical
+    let layers = if covered {
+        let (resolved, ok, _) = solve_cover_setup(setup)
+        if !ok { show_overlay = false }
+        compose(resolved, d, 0, view, live, target_view.clips)
+    } else {
+        compose(setup, d, 0, view, live, target_view.clips)
+    }
+    scene_bitmap(mut layers, doc, cache, shader, show_overlay, width, height, out_bank, text_bank)?
 }
 
 priv fn scene_bitmap(mut layers: compositor.Scene, doc: typeset.Document, cache: str, shader: str, overlay: bool,
@@ -340,11 +385,45 @@ priv fn snapshot_pixels(target: frame.Token, width: u32, height: u32)
     compact
 }
 
+priv fn build_chat_doc(s: Server, caller: isocast.proto.Caller, scene: str, canvas: str) -> typeset.Document {
+    let setup = s.ctl.setup
+    let raw = render_setup_raw(s, caller)
+    let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
+    if s.room.source.is_empty() { return doc }
+    for row in isocast.proto.items(isocast.proto.get(raw, "scenes")) {
+        if isocast.proto.text(row, "id", "") != scene { continue }
+        let layout = snapshot_layout(row, canvas)
+        if isocast.proto.get(layout, "items").is_array() {
+            for c in setup.canvases {
+                if c.id == canvas { doc.width = c.width; doc.height = c.height; break }
+            }
+        } else { layout = row.clone() }
+        for item in isocast.proto.items(isocast.proto.get(layout, "items")) {
+            if !isocast.proto.flag(item, "visible", true) { continue }
+            let id = isocast.proto.text(item, "source", "")
+            if !id.is_empty() && id == s.room.source {
+                let r = isocast.proto.get(item, "rect")
+                chat_lines(mut doc, s.room, isocast.proto.dimension(r, "x", 0), isocast.proto.dimension(r, "y", 0))
+            }
+        }
+    }
+    doc
+}
+
 priv fn scene_pixels(s: Server, caller: isocast.proto.Caller, scene: str, source: str, width: u32, height: u32, vertical: bool)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
-    let doc = build_text_doc(s, caller, scene, "")
+    let doc = build_chat_doc(s, caller, scene, if vertical { "vertical" } else { "" })
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
-    render_scene_pixels(s.ctl.setup, doc, s.cfg.cache, s.cfg.shader, SnapTarget { scene: scene.clone(), source: source.clone(), ready_browsers }, width, height, vertical,
+    let raw = render_setup_raw(s, caller)
+    let setup = isocast.proto.from_setup(raw) ?? s.ctl.setup.clone()
+    let (clips, sync_res) = render_text_clips_sync(s, caller, scene, source, vertical, s.demand.epoch, 19610)
+    defer free_sync_text_resources(sync_res)
+    let cue_banks: Vec<u16> = []
+    let target = SnapTarget { scene: scene.clone(), source: source.clone(), ready_browsers }
+    load_cue_filter_assets(setup, target.clone(), vertical, s.ctl.cover.on, s.cfg, mut clips, mut cue_banks)
+    defer free_cue_filter_banks(cue_banks.view_of())
+    target.clips = move clips
+    render_scene_pixels(setup, doc, s.cfg.cache, s.cfg.shader, target, width, height, vertical,
         s.ctl.cover.on, s.demand.epoch, 19600, 19601)?
 }
 
@@ -438,4 +517,19 @@ test "frame notifications skip snapshot work and remote callers cannot fill the 
         assert queue_picture(mut s, local, req_loc, true)?.is_null()
         assert s.snap_queue.len() == 6
     }
+}
+
+test "duplicate data_get and data_delete keys deduplicate before scanning the store" {
+    let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+    defer s.key.wipe()
+    let local = isocast.proto.Caller.LocalPerson { by: "local" }
+    let _ = data_rpc(mut s, local, "data_set", isocast.proto.parse_json(r#"{"values":{"alpha":1,"beta":2}}"#)?)?
+    let dup: Vec<std.json.Value> = []
+    for _ in 0..4096 { dup.push(isocast.proto.string("alpha")) }
+    let got = data_rpc(mut s, local, "data_get", isocast.proto.object([("keys", isocast.proto.array(dup.clone()))]))?
+    let vals = isocast.proto.get(got, "values")
+    assert isocast.proto.number(vals, "alpha", 0) == 1 && isocast.proto.get(vals, "beta").is_null()
+    let del = data_rpc(mut s, local, "data_delete", isocast.proto.object([("keys", isocast.proto.array(dup))]))?
+    assert isocast.proto.strings(isocast.proto.get(del, "changed")) == ["alpha"]
+    assert s.data.get("alpha").is_none() && s.data.get("beta").is_some()
 }

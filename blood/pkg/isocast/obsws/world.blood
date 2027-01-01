@@ -62,11 +62,81 @@ pub fn unique_name(all: [(str, Option<str>)], id: str) -> str {
     name
 }
 
+/// Precomputed unique OBS names, escaped lengths and id indices built once per
+/// World snapshot so listing, lookup and diffing stay linear instead of cloning
+/// setup arrays per row.
+priv struct NameIndex {
+    rows: Vec<std.json.Value> = []
+    ids: Vec<str> = []
+    by_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    names: Vec<str> = []
+    name_lens: Vec<u64> = []
+    kinds: Vec<str> = []
+}
+
+priv fn build_name_index(move rows: Vec<std.json.Value>, with_kinds: bool) -> NameIndex {
+    let ids: Vec<str> = []
+    let labels: Vec<str> = []
+    let by_id = std.BTreeMap.new<str, u64>()
+    let all_labels = std.BTreeSet.new<str>()
+    let kinds: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let id = isocast.proto.text(r, "id", "")
+        let label = entry_label(id, isocast.proto.get(r, "name").as_str())
+        ids.push(id.clone())
+        labels.push(label.clone())
+        if !by_id.contains(id) { by_id.insert(id, i) }
+        let _ = all_labels.insert(label)
+        if with_kinds { kinds.push(input_kind(r)) }
+    }
+    let first_seen = std.BTreeSet.new<str>()
+    let names: Vec<str> = []
+    let name_lens: Vec<u64> = []
+    for i in 0..rows.len() {
+        let id = ids[i]
+        let base = labels[i]
+        let resolved = base.clone()
+        if by_id.get_cloned(id) is .Some(prev) && prev < i {
+            resolved = names[prev].clone()
+        } else if !first_seen.contains(base) {
+            let _ = first_seen.insert(base.clone())
+        } else {
+            resolved = "$base [$id]"
+            let guard = 0u64
+            while all_labels.contains(resolved) && guard <= rows.len() {
+                resolved = "$resolved [$id]"
+                guard += 1
+            }
+        }
+        name_lens.push(std.json.str_encoded_len(resolved))
+        names.push(resolved)
+    }
+    NameIndex { rows, ids, by_id, names, name_lens, kinds }
+}
+
 pub struct World {
     pub revision: u64 = 0
     pub setup: std.json.Value = .Null
     pub program: Option<str> = .None
     pub preview: Option<str> = .None
+    priv scene_idx: NameIndex = NameIndex {}
+    priv source_idx: NameIndex = NameIndex {}
+    priv indexed: bool = false
+}
+
+priv fn World.rebuild_index(mut w: World) {
+    if !w.setup.is_object() {
+        w.scene_idx = NameIndex {}
+        w.source_idx = NameIndex {}
+        w.indexed = true
+        return
+    }
+    let sc = isocast.proto.items(isocast.proto.get(w.setup, "scenes"))
+    let src = isocast.proto.items(isocast.proto.get(w.setup, "sources"))
+    w.scene_idx = build_name_index(move sc, false)
+    w.source_idx = build_name_index(move src, true)
+    w.indexed = true
 }
 
 priv fn opt_nonempty(v: std.json.Value, key: str) -> Option<str> {
@@ -74,32 +144,53 @@ priv fn opt_nonempty(v: std.json.Value, key: str) -> Option<str> {
     if s.is_empty() { .None } else { .Some(s) }
 }
 
+pub fn World.from_parts(revision: u64, setup: std.json.Value, program: Option<str>, preview: Option<str>) -> World {
+    let w = World { revision, setup: setup.clone(), program: program.clone(), preview: preview.clone() }
+    w.rebuild_index()
+    w
+}
+
+pub fn World.set_setup(mut w: World, setup: std.json.Value) {
+    w.setup = setup.clone()
+    w.rebuild_index()
+}
+
 pub fn World.new(live: std.json.Value, status: Option<std.json.Value>) -> World {
     let rev = isocast.proto.number(live, "revision", 0)
     let setup = isocast.proto.get(live, "setup")
     let program: Option<str> = if status is .Some(st) { opt_nonempty(st, "scene") } else { .None }
     let preview: Option<str> = if status is .Some(st) { opt_nonempty(st, "preview") } else { .None }
-    World { revision: rev, setup, program, preview }
+    World.from_parts(rev, setup, program, preview)
 }
 
 pub fn World.has_setup(w: World) -> bool { w.setup.is_object() }
 
 pub fn World.scenes(w: World) -> Vec<std.json.Value> {
+    if w.indexed { return w.scene_idx.rows.clone() }
     if !w.setup.is_object() { return [] }
     isocast.proto.items(isocast.proto.get(w.setup, "scenes"))
 }
 
 pub fn World.sources(w: World) -> Vec<std.json.Value> {
+    if w.indexed { return w.source_idx.rows.clone() }
     if !w.setup.is_object() { return [] }
     isocast.proto.items(isocast.proto.get(w.setup, "sources"))
 }
 
 pub fn World.scene(w: World, id: str) -> Option<std.json.Value> {
+    if w.indexed {
+        let .Some(i) = w.scene_idx.by_id.get_cloned(id) else { return .None }
+        return .Some(w.scene_idx.rows[i].clone())
+    }
     for sc in w.scenes() { if isocast.proto.text(sc, "id", "") == id { return .Some(sc.clone()) } }
     .None
 }
 
 pub fn World.source(w: World, id: str) -> Option<std.json.Value> {
+    if w.indexed {
+        let .Some(i) = w.source_idx.by_id.get_cloned(id) else { return .None }
+        return .Some(w.source_idx.rows[i].clone())
+    }
     for src in w.sources() { if isocast.proto.text(src, "id", "") == id { return .Some(src.clone()) } }
     .None
 }
@@ -115,13 +206,69 @@ priv fn pairs_of(rows: Vec<std.json.Value>) -> Vec<(str, Option<str>)> {
 }
 
 pub fn World.scene_name(w: World, id: str) -> str {
+    if w.indexed {
+        if w.scene_idx.by_id.get_cloned(id) is .Some(i) { return w.scene_idx.names[i].clone() }
+        return id.clone()
+    }
     let pairs = pairs_of(w.scenes())
     unique_name(pairs.view_of(), id)
 }
 
+pub fn World.scene_name_len(w: World, id: str) -> u64 {
+    if w.indexed {
+        if w.scene_idx.by_id.get_cloned(id) is .Some(i) { return w.scene_idx.name_lens[i] }
+        return std.json.str_encoded_len(id)
+    }
+    std.json.str_encoded_len(w.scene_name(id))
+}
+
 pub fn World.input_name(w: World, id: str) -> str {
+    if w.indexed {
+        if w.source_idx.by_id.get_cloned(id) is .Some(i) { return w.source_idx.names[i].clone() }
+        return id.clone()
+    }
     let pairs = pairs_of(w.sources())
     unique_name(pairs.view_of(), id)
+}
+
+pub fn World.input_name_len(w: World, id: str) -> u64 {
+    if w.indexed {
+        if w.source_idx.by_id.get_cloned(id) is .Some(i) { return w.source_idx.name_lens[i] }
+        return std.json.str_encoded_len(id)
+    }
+    std.json.str_encoded_len(w.input_name(id))
+}
+
+pub fn World.scene_names_all(w: World) -> Vec<str> {
+    if w.indexed { return w.scene_idx.names.clone() }
+    [w.scene_name(isocast.proto.text(s, "id", "")) for s in w.scenes()]
+}
+
+pub fn World.input_names_all(w: World) -> Vec<str> {
+    if w.indexed { return w.source_idx.names.clone() }
+    [w.input_name(isocast.proto.text(s, "id", "")) for s in w.sources()]
+}
+
+pub fn World.scene_names_sample(w: World, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.indexed {
+        for i in 0..std.num.min(w.scene_idx.names.len(), limit) { out.push(w.scene_idx.names[i].clone()) }
+        return out
+    }
+    let sc = w.scenes()
+    for i in 0..std.num.min(sc.len(), limit) { out.push(w.scene_name(isocast.proto.text(sc[i], "id", ""))) }
+    out
+}
+
+pub fn World.input_names_sample(w: World, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.indexed {
+        for i in 0..std.num.min(w.source_idx.names.len(), limit) { out.push(w.source_idx.names[i].clone()) }
+        return out
+    }
+    let srcs = w.sources()
+    for i in 0..std.num.min(srcs.len(), limit) { out.push(w.input_name(isocast.proto.text(srcs[i], "id", ""))) }
+    out
 }
 
 pub fn World.scene_ref(w: World, id: Option<str>) -> (std.json.Value, std.json.Value) {
@@ -130,6 +277,23 @@ pub fn World.scene_ref(w: World, id: Option<str>) -> (std.json.Value, std.json.V
 }
 
 pub fn World.find_scene(w: World, name: Option<str>, wanted_uuid: Option<str>) -> Option<std.json.Value> {
+    if w.indexed {
+        if wanted_uuid is .Some(u) {
+            for i in 0..w.scene_idx.ids.len() {
+                if uuid("scene", w.scene_idx.ids[i]) == u { return .Some(w.scene_idx.rows[i].clone()) }
+            }
+            return .None
+        }
+        let .Some(wanted) = name else { return .None }
+        for i in 0..w.scene_idx.names.len() {
+            if w.scene_idx.names[i] == wanted { return .Some(w.scene_idx.rows[i].clone()) }
+        }
+        if w.scene_idx.by_id.get_cloned(wanted) is .Some(i) { return .Some(w.scene_idx.rows[i].clone()) }
+        for i in 0..w.scene_idx.rows.len() {
+            if isocast.proto.get(w.scene_idx.rows[i], "name").as_str() == .Some(wanted.clone()) { return .Some(w.scene_idx.rows[i].clone()) }
+        }
+        return .None
+    }
     let scenes = w.scenes()
     if wanted_uuid is .Some(u) {
         for sc in scenes { if uuid("scene", isocast.proto.text(sc, "id", "")) == u { return .Some(sc.clone()) } }
@@ -143,6 +307,23 @@ pub fn World.find_scene(w: World, name: Option<str>, wanted_uuid: Option<str>) -
 }
 
 pub fn World.find_input(w: World, name: Option<str>, wanted_uuid: Option<str>) -> Option<std.json.Value> {
+    if w.indexed {
+        if wanted_uuid is .Some(u) {
+            for i in 0..w.source_idx.ids.len() {
+                if uuid("input", w.source_idx.ids[i]) == u { return .Some(w.source_idx.rows[i].clone()) }
+            }
+            return .None
+        }
+        let .Some(wanted) = name else { return .None }
+        for i in 0..w.source_idx.names.len() {
+            if w.source_idx.names[i] == wanted { return .Some(w.source_idx.rows[i].clone()) }
+        }
+        if w.source_idx.by_id.get_cloned(wanted) is .Some(i) { return .Some(w.source_idx.rows[i].clone()) }
+        for i in 0..w.source_idx.rows.len() {
+            if isocast.proto.get(w.source_idx.rows[i], "name").as_str() == .Some(wanted.clone()) { return .Some(w.source_idx.rows[i].clone()) }
+        }
+        return .None
+    }
     let sources = w.sources()
     if wanted_uuid is .Some(u) {
         for src in sources { if uuid("input", isocast.proto.text(src, "id", "")) == u { return .Some(src.clone()) } }
@@ -177,28 +358,73 @@ pub fn World.input_entry(w: World, source: std.json.Value) -> std.json.Value {
     ])
 }
 
+pub fn World.input_entry_bytes(w: World, source: std.json.Value) -> u64 {
+    let id = isocast.proto.text(source, "id", "")
+    let kind = input_kind(source)
+    let unv = unversioned(kind)
+    144u64 + w.input_name_len(id) + std.json.str_encoded_len(kind) + std.json.str_encoded_len(unv)
+}
+
 /// Bottom-up scene list: sceneIndex 0 is the last scene in setup.scenes.
 pub fn World.scene_list(w: World) -> Vec<std.json.Value> {
-    let scenes = w.scenes()
-    let count = scenes.len()
+    let b = SizeBudget.new(MAX_RESPONSE_BYTES)
+    w.try_scene_list_bounded(mut b) ?? []
+}
+
+pub fn World.try_scene_list_bounded(w: World, mut b: SizeBudget) -> Option<Vec<std.json.Value>> {
+    let count = if w.indexed { w.scene_idx.ids.len() } else { w.scenes().len() }
     let out: Vec<std.json.Value> = []
+    if !b.try_charge(2u64) { return .None }
+    let scenes_fallback = if w.indexed { [] } else { w.scenes() }
     let k = count
     while k > 0 {
         k -= 1
-        let sc = scenes[k]
-        let id = isocast.proto.text(sc, "id", "")
+        let id = if w.indexed { w.scene_idx.ids[k].clone() } else { isocast.proto.text(scenes_fallback[k], "id", "") }
+        let name_len = if w.indexed { w.scene_idx.name_lens[k] } else { w.scene_name_len(id) }
+        let sep = if out.is_empty() { 0u64 } else { 1u64 }
+        // {"sceneIndex":N,"sceneName":...,"sceneUuid":"36-chars"}
+        if !b.try_charge(sep + 96u64 + name_len) { return .None }
+        let name = if w.indexed { w.scene_idx.names[k].clone() } else { w.scene_name(id) }
         out.push(isocast.proto.object([
             ("sceneIndex", isocast.proto.value(count - 1 - k)),
-            ("sceneName", isocast.proto.string(w.scene_name(id))),
+            ("sceneName", isocast.proto.string(name)),
             ("sceneUuid", isocast.proto.string(uuid("scene", id))),
         ]))
     }
-    out
+    .Some(out)
+}
+
+pub fn World.scene_list_bounded(w: World, mut b: SizeBudget) -> Vec<std.json.Value> fails { Fail } {
+    w.try_scene_list_bounded(mut b) ?? fail response_too_large()
+}
+
+/// Zero-allocation exact escaped lengths for an item's sourceName and inputKind.
+pub fn World.item_source_lens(w: World, item: std.json.Value) -> (u64, u64) {
+    if isocast.proto.get(item, "source").as_str() is .Some(src_id) {
+        let kind_len = if w.indexed {
+            if w.source_idx.by_id.get_cloned(src_id) is .Some(i) {
+                std.json.str_encoded_len(w.source_idx.kinds[i])
+            } else { 4u64 }
+        } else if w.source(src_id) is .Some(s) {
+            std.json.str_encoded_len(input_kind(s))
+        } else { 4u64 }
+        return (w.input_name_len(src_id), kind_len)
+    }
+    if isocast.proto.get(item, "scene").as_str() is .Some(sc_id) {
+        return (w.scene_name_len(sc_id), 4u64)
+    }
+    let children = isocast.proto.items(isocast.proto.get(item, "children"))
+    let name = isocast.proto.get(item, "id").as_str() ?? (if children.is_empty() { "content" } else { "group" })
+    (std.json.str_encoded_len(name), if children.is_empty() { 17u64 } else { 4u64 })
 }
 
 pub fn World.item_source(w: World, item: std.json.Value) -> (str, str, str, std.json.Value) {
     if isocast.proto.get(item, "source").as_str() is .Some(src_id) {
-        let kind: std.json.Value = if w.source(src_id) is .Some(s) { isocast.proto.string(input_kind(s)) } else { .Null }
+        let kind: std.json.Value = if w.indexed {
+            if w.source_idx.by_id.get_cloned(src_id) is .Some(i) {
+                isocast.proto.string(w.source_idx.kinds[i])
+            } else { .Null }
+        } else if w.source(src_id) is .Some(s) { isocast.proto.string(input_kind(s)) } else { .Null }
         return (w.input_name(src_id), uuid("input", src_id), "OBS_SOURCE_TYPE_INPUT", kind)
     }
     if isocast.proto.get(item, "scene").as_str() is .Some(sc_id) {

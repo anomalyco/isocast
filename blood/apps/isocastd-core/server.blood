@@ -66,31 +66,10 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
             s.clients[i].out = ipc.Outbox.new(262144) ?? { s.clients[i].drop = true; continue }
         }
         if s.clients[i].drop {
-            for j in 0..s.demand.feeds.len() {
-                if s.demand.feeds[j].owner != fd { continue }
-                s.demand.feeds[j] = Feed {}
-                s.shared[j] = ""
-                s.demand.watching -= 1
-                if !live_output(s) && !s.pinned && !retained(s) { s.demand.running = false }
-            }
-            if s.dns.pending is .Some(call) && call.fd == fd { s.dns.pending = .None }
-            if fd == s.submission.client { s.submission.client = 0 }
             if fd == s.accounts.client { account_cancel(mut s.accounts, mut io) }
-            if s.pick is .Some(req) && req.client_id == fd { cancel_pick(mut s) }
-            if fd == s.frames_peer {
-                let key = s.frames_id
-                s.frames_peer = 0
-                leave_monitor(mut s, key)
-            }
-            s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
-            s.showing = [r.clone() for r in s.showing if r.peer != fd]
-            s.inv.waiters = [w.clone() for w in s.inv.waiters if w.client != fd]
-            if s.starting is .Some(reply) && reply.0 == fd { s.starting = .None }
-            if s.splitting is .Some(cut) && cut.0 == fd { s.splitting = .None }
-            hotkeys_client_disconnected(mut s, fd)
+            drop_client_pending_work(mut s, fd)
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.clients.swap_remove(i) ?? break
-            let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(fd), ticks(), Host.wall())
         } else { i += 1 }
     }
 }
@@ -429,20 +408,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         }
     }
     drain_notices(mut s, b)?
-    if !s.replay_saves.is_empty() {
-        let pending = std.mem.replace(mut s.replay_saves, [])
-        for req in pending {
-            let id = req.client_id
-            if !ws_target_alive(s, id) { continue }
-            match try replay_rpc(mut s, req.method, req.params) {
-                .Ok(v) => {
-                    if req.method == "replay_save" { ws_observe_replay_saved(mut s, v) }
-                    if !req.notification { queue(mut s, id, isocast.proto.success(req.id, v)) }
-                },
-                .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) } },
-            }
-        }
-    }
+    pump_replay_saves(mut s)
 }
 
 // Only the current take is mutable. Coalesce rapid scene and marker changes;
@@ -496,9 +462,11 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.exclusions = excluded_apps(s.ctl.setup)
     let version = s.demand.version
     let published = version
+    let published_data = s.demand.data_version
     if s.demand.replaying { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     let roots_rev = s.demand.roots_rev
+    b.data_store.with { mut cur => cur = (s.demand.data_version, s.data.to_json()) }
     publish_setup(b, s)
     let grant_epoch = s.plan.grant_epoch
     s.wasm_status.clear()
@@ -518,6 +486,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         let disk = fork { writer(b, video, cfg) }
         let clock = fork { pace(b) }
         let pics = fork { picture_worker(b, cfg) }
+        let texts = fork { text_worker(b, cfg) }
         let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
             let result = try {
@@ -525,6 +494,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 offer_chat(s.room, b.paint, mut next_paint)
                 viewers(mut s, mut io, mut slots, routes)
                 inbox(mut s, mut io, mut slots, b)?
+                sync_server_stinger_meta(mut s, b)
                 check_camera_draw(mut s)
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
@@ -551,6 +521,10 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                         published = s.demand.version
                     }
                 }
+                if published_data != s.demand.data_version {
+                    b.data_store.with { mut cur => cur = (s.demand.data_version, s.data.to_json()) }
+                    published_data = s.demand.data_version
+                }
                 if s.reopen || optimize_holding_media(s) { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
@@ -571,6 +545,10 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         b.pic_reqs.close()
         pics.join_ok()
         drain_stopped_pictures(b)
+        b.text_stop.store(true, .Release)
+        b.text_reqs.close()
+        texts.join_ok()
+        drain_stopped_texts(b)
         clock.join_ok()
         disk.join_ok()
     }
@@ -586,6 +564,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.engine_started_ms = 0
     s.wasm_status.clear()
     s.metrics = Metrics {}
+    s.stinger_probed.clear()
+    s.stinger_rev = 0
     notify(mut s, .EngineStopped)?
     s.reopen = false
     flush_clients(mut s, mut io)

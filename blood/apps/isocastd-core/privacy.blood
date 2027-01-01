@@ -72,6 +72,7 @@ priv fn preserve_hidden_for(s: Server, caller: isocast.proto.Caller, doc: std.js
         let kind = isocast.proto.text(row, "kind", "")
         if kind != "display" { continue }
         let apps = isocast.proto.items(isocast.proto.get(row, "hidden_apps"))
+        let _ = keep_live_hidden_labels_in_apps(live, caller, mut apps, !patch)
         for app in live {
             if hidden_in(apps, app.id) { continue }
             let label = isocast.proto.text(row, "name", id)
@@ -120,24 +121,45 @@ priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, 
 
 priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
     -> std.json.Value needs { std.sys.Fs } {
+    selected_clips_flags(before, doc, cfg, roots, media, true, true, true, true)
+}
+
+priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str],
+    media: bool, resolve_images: bool, resolve_filters: bool, resolve_transitions: bool, resolve_texts: bool) -> std.json.Value needs { std.sys.Fs } {
     if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
     let known: Vec<str> = []
     let images: Vec<str> = []
     for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
-        if kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
-        if kind == "slideshow" {
+        if resolve_images && kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
+        if resolve_texts && kind == "text" {
+            let tf = isocast.proto.text(row, "file", "")
+            if !tf.is_empty() { images.push(tf) }
+        }
+        if resolve_images && kind == "slideshow" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { images.push(path.clone()) }
         }
         if media && kind == "media" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { known.push(path.clone()) }
         }
     }
+    let before_sources = isocast.proto.items(isocast.proto.get(before, "sources"))
     let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
     let changed = false
     for row in mut sources {
+        let rid = isocast.proto.text(row, "id", "")
+        let prev_row = std.json.Value.Null
+        if !rid.is_empty() {
+            for pr in before_sources {
+                if isocast.proto.text(pr, "id", "") == rid { prev_row = pr.clone(); break }
+            }
+        }
+        if resolve_filters {
+            let (frow, fchanged) = selected_filter_files(prev_row, row, cfg, roots)
+            if fchanged { row = frow; changed = true }
+        }
         let kind = isocast.proto.text(row, "kind", "")
-        if kind == "image" {
+        if resolve_images && kind == "image" {
             let raw = isocast.proto.text(row, "path", "")
             if images.contains(raw) { continue }
             let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
@@ -146,7 +168,16 @@ priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Setting
             changed = true
             continue
         }
-        if kind == "slideshow" {
+        if resolve_texts && kind == "text" {
+            let raw = isocast.proto.text(row, "file", "")
+            if raw.is_empty() || images.contains(raw) { continue }
+            let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
+            if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+            row = assigned(row, "file", isocast.proto.string(target))
+            changed = true
+            continue
+        }
+        if resolve_images && kind == "slideshow" {
             let files = isocast.proto.items(isocast.proto.get(row, "files"))
             let resolved = false
             for file in mut files {
@@ -174,19 +205,33 @@ priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Setting
         }
         if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
     }
-    if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+    let out = if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+    if resolve_transitions { out = resolve_doc_transitions(before, out, cfg, roots) }
+    if resolve_texts {
+        let known_content: Vec<str> = []
+        collect_known_text_files(isocast.proto.get(before, "scenes"), 0, mut known_content)
+        let (next_scenes, sc_changed) = resolve_text_content_files(isocast.proto.get(out, "scenes"), known_content, cfg, roots, 0)
+        if sc_changed { out = assigned(out, "scenes", next_scenes) }
+    }
+    out
 }
 
-// Keep the original marker first. An older marked collection needs only
-// the image pass; its media paths must never be resolved again.
+// Keep the original markers first. An older marked collection needs only
+// the newer passes; previously resolved paths must never be resolved again.
 priv const RESOLVED_CLIPS: str = "# isocast: resolved clip paths\n"
 priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
+priv const RESOLVED_FILTERS: str = "# isocast: resolved filter paths\n"
+priv const RESOLVED_TRANSITIONS: str = "# isocast: resolved transition paths\n"
+priv const RESOLVED_TEXTS: str = "# isocast: resolved text paths\n"
 
 priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
     let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
-    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES") { return (doc.clone(), false) }
+    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS$RESOLVED_TEXTS") { return (doc.clone(), false) }
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && !text.starts_with(RESOLVED_CLIPS)
-    (selected_clips(.Null, doc, s.cfg, s.book.roots.get(), media), true)
+    let images = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES")
+    let filters = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS")
+    let transitions = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS")
+    (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, transitions, true), true)
 }
 
 priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
@@ -197,13 +242,16 @@ priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> st
 }
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
-    let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" }
+    let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" || row.kind == "text" } ||
+        !isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes")).is_empty()
+    let filters = has_filter_files(s.ctl.setup)
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && (s.ctl.setup.sources.any { row => row.kind == "media" })
-    if s.cfg.os == "windows" || (!images && !media) { return }
+    let trans = has_transition_media(s.ctl.setup.raw)
+    if s.cfg.os == "windows" || (!images && !media && !filters && !trans) { return }
     let (doc, upgrade) = if saved { stored_clips(s, s.ctl.setup.raw, path)? }
         else { (local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get()), false) }
     s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
-    if (images || media) && upgrade { atomic(path, collection_text(doc)) ?? () }
+    if (images || media || filters || trans) && upgrade { atomic(path, collection_text(doc)) ?? () }
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
@@ -383,7 +431,7 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         let next = if caller is .LocalPerson { .. } { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
         if !limits.hidden.is_empty() || !limits.hidden_apps.is_empty() {
             check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, next, limits.hidden_apps, windows)?
-            next = preserve_hidden_for(s, caller, next, !patch.is_null(), mut notes)?
+            next = preserve_hidden_for(s, with_limits(caller, limits.clone()), next, !patch.is_null(), mut notes)?
         }
         if next != doc || kept_hk {
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
@@ -437,7 +485,7 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     let key = isocast.proto.text(req.params, "source", "")
     if !hide && !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("unhide_app: requires a local person") }
     if id.is_empty() || id.len() > 255 || id.contains("\u{0}") { fail isocast.proto.invalid("app: expected a bundle identifier") }
-    let resolved_name = if hide { resolve_hide_app_name(s.cfg.os, id) } else { "" }
+    let resolved_name = if hide { resolve_hide_app_name_for(s, caller, id) } else { "" }
     let entry = hidden_json_value(isocast.proto.HiddenApp { id: id.clone(), name: resolved_name.clone() })
     let changed: Vec<std.json.Value> = []
     let rows: Vec<std.json.Value> = []
@@ -506,9 +554,9 @@ priv fn privacy_cut(mut s: Server) needs { Host } {
     undrawn(mut s, true)
 }
 
-priv fn await_draw(mut s: Server, peer: u64, text: str) needs { Host } {
+priv fn await_draw(mut s: Server, peer: u64, text: str, method: str) needs { Host } {
     if peer == 0 { return }
-    s.showing.push(Showing { peer, epoch: s.demand.epoch, on: s.demand.covered, when: Host.wall(), text: text.clone() })
+    s.showing.push(Showing { peer, epoch: s.demand.epoch, on: s.demand.covered, when: Host.wall(), text: text.clone(), method: method.clone() })
 }
 
 // A saved edit remains committed when there is no public picture to draw.
@@ -528,7 +576,7 @@ priv fn undrawn(mut s: Server, superseded: bool) needs { Host } {
             result = assigned(result, "changed", isocast.proto.value(false))
         }
         result = assigned(result, "warnings", isocast.proto.array(warnings))
-        queue(mut s, job.peer, isocast.proto.success(isocast.proto.get(reply, "id"), result))
+        queue_deferred_result(mut s, job.peer, isocast.proto.get(reply, "id"), job.method, deferred_showing_params(job), result)
     }
 }
 
@@ -536,7 +584,8 @@ priv fn flush_showing(mut s: Server) {
     while !s.showing.is_empty() {
         let job = s.showing.try_remove(0) ?? break
         let reply = std.json.Value.parse(job.text) ?? continue
-        queue(mut s, job.peer, isocast.proto.failure(isocast.proto.get(reply, "id"), wrong_state("media stopped before the requested privacy change was drawn")))
+        queue_deferred_error(mut s, job.peer, isocast.proto.get(reply, "id"), job.method, deferred_showing_params(job),
+            wrong_state("media stopped before the requested privacy change was drawn"))
     }
 }
 
@@ -593,7 +642,8 @@ priv fn confirm_draw(mut s: Server, epoch: u64, on: bool, drawn: bool) needs { H
         let reply = std.json.Value.parse(job.text) ?? continue
         let elapsed = std.num.max(1u64, Host.wall().saturating_sub(job.when))
         let extra = isocast.proto.object([("shown_after_ms", isocast.proto.value(elapsed))])
-        queue(mut s, job.peer, isocast.proto.success(isocast.proto.get(reply, "id"), isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)))
+        let merged = isocast.proto.merge_patch(isocast.proto.get(reply, "result"), extra)
+        queue_deferred_result(mut s, job.peer, isocast.proto.get(reply, "id"), job.method, deferred_showing_params(job), merged)
     }
 }
 

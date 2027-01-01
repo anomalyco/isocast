@@ -1,6 +1,11 @@
 namespace isocast.proto
 
 priv const MAX_SLIDESHOW_DIMENSION: u32 = 8192
+priv const MAX_COVER_GRAPH_NODES: u64 = 4096
+priv const MAX_COVER_ITEM_DEPTH: u64 = MAX_LAYOUT_DEPTH
+priv const MAX_COVER_JSON_DEPTH: u64 = 128
+priv const MAX_COVER_WORK: u64 = 131072
+priv const MAX_COVER_JSON_WORK: u64 = 262144
 
 priv struct CoverDeps {
     scenes: Vec<str> = [],
@@ -12,20 +17,56 @@ priv struct CoverDeps {
     has_audio: bool = false,
     has_media: bool = false,
     has_picture: bool = false,
+    has_filter_file: bool = false,
+    has_text: bool = false,
+    truncated: bool = false,
 }
 
-priv fn push_unique_id(mut xs: Vec<str>, v: str) {
-    if !v.is_empty() && !xs.contains(v) { xs.push(v.clone()) }
+priv struct IdIndex {
+    slot: std.BTreeMap<str, u64>,
+    groups: Vec<Vec<u64>>,
+}
+
+priv fn index_rows_by_id(rows: [std.json.Value]) -> IdIndex {
+    let slot = std.BTreeMap.new<str, u64>()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..rows.len() {
+        let id = text(rows[i], "id", "")
+        if id.is_empty() { continue }
+        match slot.get_cloned(id) {
+            .Some(g) => groups[g].push(i),
+            .None => {
+                let g = groups.len()
+                let _ = slot.insert(id, g)
+                groups.push([i])
+            },
+        }
+    }
+    IdIndex { slot, groups }
 }
 
 /// Normalize object key order only. Preserve exact number tokens (so 100 and
 /// 100.0 remain distinct) and explicit null members (which shadow fallbacks).
+/// Fail closed via `truncated` if nesting depth or JSON node budget is exceeded.
 priv fn canonical_json(v: std.json.Value, depth: u64) -> std.json.Value {
-    if depth > 64 { return v.clone() }
+    let work = 0u64
+    let truncated = false
+    canonical_json_checked(v, depth, mut work, mut truncated)
+}
+
+priv fn canonical_json_checked(v: std.json.Value, depth: u64, mut work: u64, mut truncated: bool) -> std.json.Value {
+    if truncated { return .Null }
+    work += 1
+    if depth > MAX_COVER_JSON_DEPTH || work > MAX_COVER_JSON_WORK {
+        truncated = true
+        return .Null
+    }
     if v is .Object { keys, values } {
         let pairs: Vec<(str, std.json.Value)> = []
         for i in 0..keys.len() {
-            pairs.push((keys.get(i).clone(), canonical_json(values.get(i), depth + 1)))
+            let val = canonical_json_checked(values.get(i), depth + 1, mut work, mut truncated)
+            if truncated { return .Null }
+            pairs.push((keys.get(i).clone(), val))
         }
         pairs.sort_by { a, b => a.0.cmp(b.0) }
         let out = std.json.object()
@@ -34,7 +75,11 @@ priv fn canonical_json(v: std.json.Value, depth: u64) -> std.json.Value {
     }
     if v is .List { items: xs } {
         let out = std.buf.new<std.json.Value>()
-        for i in 0..xs.len() { out.push(canonical_json(xs.get(i), depth + 1)) }
+        for i in 0..xs.len() {
+            let val = canonical_json_checked(xs.get(i), depth + 1, mut work, mut truncated)
+            if truncated { return .Null }
+            out.push(val)
+        }
         return .List { items: out }
     }
     v.clone()
@@ -51,89 +96,160 @@ priv fn strip_keys(v: std.json.Value, skip: [str]) -> std.json.Value {
     out.finish()
 }
 
-priv fn collect_animations(mut deps: CoverDeps, anims: std.json.Value) {
-    for a in items(anims) {
-        push_unique_id(mut deps.keyframes, text(a, "keyframes", ""))
+priv struct CoverWalk {
+    scene_queue: Vec<str> = [],
+    source_queue: Vec<str> = [],
+    slideshows: Vec<str> = [],
+    keyframes: Vec<str> = [],
+    data_keys: Vec<str> = [],
+    seen_scenes: std.BTreeSet<str>,
+    seen_sources: std.BTreeSet<str>,
+    seen_slideshows: std.BTreeSet<str>,
+    seen_keyframes: std.BTreeSet<str>,
+    seen_data_keys: std.BTreeSet<str>,
+    has_chat: bool = false,
+    has_audio: bool = false,
+    has_media: bool = false,
+    has_picture: bool = false,
+    has_filter_file: bool = false,
+    has_text: bool = false,
+    work: u64 = 0,
+    truncated: bool = false,
+}
+
+priv fn walk_tick(mut w: CoverWalk) -> bool {
+    if w.truncated { return false }
+    w.work += 1
+    if w.work > MAX_COVER_WORK {
+        w.truncated = true
+        return false
+    }
+    true
+}
+
+priv fn enqueue_scene(mut w: CoverWalk, id: str) {
+    if w.truncated || id.is_empty() || w.seen_scenes.contains(id) { return }
+    if w.scene_queue.len() + w.source_queue.len() >= MAX_COVER_GRAPH_NODES {
+        w.truncated = true
+        return
+    }
+    let _ = w.seen_scenes.insert(id.clone())
+    w.scene_queue.push(id.clone())
+}
+
+priv fn enqueue_source(mut w: CoverWalk, id: str) {
+    if w.truncated || id.is_empty() || w.seen_sources.contains(id) { return }
+    if w.scene_queue.len() + w.source_queue.len() >= MAX_COVER_GRAPH_NODES {
+        w.truncated = true
+        return
+    }
+    let _ = w.seen_sources.insert(id.clone())
+    w.source_queue.push(id.clone())
+}
+
+priv fn record_slideshow(mut w: CoverWalk, id: str) {
+    if !id.is_empty() && w.seen_slideshows.insert(id.clone()) {
+        w.slideshows.push(id.clone())
     }
 }
 
-priv fn collect_filter_deps(raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
-    mut deps: CoverDeps, filters: std.json.Value, depth: u64) {
-    if depth > 64 { return }
+priv fn record_keyframe(mut w: CoverWalk, id: str) {
+    if !id.is_empty() && w.seen_keyframes.insert(id.clone()) {
+        w.keyframes.push(id.clone())
+    }
+}
+
+priv fn record_data_key(mut w: CoverWalk, key: str) {
+    if !key.is_empty() && w.seen_data_keys.insert(key.clone()) {
+        w.data_keys.push(key.clone())
+    }
+}
+
+priv fn scan_animation_obj(mut w: CoverWalk, anim: std.json.Value) {
+    if w.truncated || !anim.is_object() { return }
+    if !walk_tick(mut w) { return }
+    record_keyframe(mut w, text(anim, "keyframes", ""))
+}
+
+priv fn scan_animations(mut w: CoverWalk, anims: std.json.Value) {
+    if w.truncated { return }
+    for a in items(anims) {
+        if !walk_tick(mut w) { return }
+        record_keyframe(mut w, text(a, "keyframes", ""))
+    }
+}
+
+priv fn scan_filters(mut w: CoverWalk, filters: std.json.Value) {
+    if w.truncated { return }
     for f in items(filters) {
-        collect_animations(mut deps, get(f, "animations"))
-        if text(f, "kind", "") != "source_mask" { continue }
+        if !walk_tick(mut w) { return }
+        scan_animations(mut w, get(f, "animations"))
+        if w.truncated { return }
+        let fk = text(f, "kind", "")
+        if flag(f, "enabled", true) && (fk == "image_mask" || fk == "lut") && !text(f, "path", "").trim().is_empty() {
+            w.has_filter_file = true
+        }
         let ms = text(f, "mask_source", "")
         let msc = text(f, "mask_scene", "")
-        if !ms.is_empty() { visit_cover_source(raw_scenes, raw_sources, mut deps, ms, depth + 1) }
-        if !msc.is_empty() { visit_cover_scene(raw_scenes, raw_sources, mut deps, msc, depth + 1) }
+        if !ms.is_empty() { enqueue_source(mut w, ms) }
+        if !msc.is_empty() { enqueue_scene(mut w, msc) }
     }
 }
 
-priv fn collect_item_deps(raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
-    mut deps: CoverDeps, rows: std.json.Value, depth: u64) {
-    if depth > 64 { return }
-    for row in items(rows) {
-        let src = text(row, "source", "")
-        let sc = text(row, "scene", "")
-        if !src.is_empty() { visit_cover_source(raw_scenes, raw_sources, mut deps, src, depth + 1) }
-        if !sc.is_empty() { visit_cover_scene(raw_scenes, raw_sources, mut deps, sc, depth + 1) }
-        collect_filter_deps(raw_scenes, raw_sources, mut deps, get(row, "filters"), depth + 1)
-        collect_animations(mut deps, get(row, "animations"))
-        if get(row, "data").as_str() is .Some(key) { push_unique_id(mut deps.data_keys, key) }
-        let content = get(row, "content")
-        if content.is_object() {
-            if get(content, "data").as_str() is .Some(key) { push_unique_id(mut deps.data_keys, key) }
-            if text(content, "kind", "") == "slides" { push_unique_id(mut deps.data_keys, "slides.index") }
-            let csrc = text(content, "source", "")
-            let csc = text(content, "scene", "")
-            if !csrc.is_empty() { visit_cover_source(raw_scenes, raw_sources, mut deps, csrc, depth + 1) }
-            if !csc.is_empty() { visit_cover_scene(raw_scenes, raw_sources, mut deps, csc, depth + 1) }
+/// Iteratively walk item arrays and nested `children` within one layout,
+/// failing closed on item-nesting or work limits.
+priv fn scan_items_iter(mut w: CoverWalk, root_rows: std.json.Value) {
+    if w.truncated || !root_rows.is_array() { return }
+    let stack: Vec<(std.json.Value, u64)> = [(root_rows.clone(), 0u64)]
+    while (try stack.pop()) is .Ok(frame) {
+        let (rows_val, depth) = frame
+        if w.truncated { return }
+        if depth >= MAX_COVER_ITEM_DEPTH {
+            w.truncated = true
+            return
         }
-        let children = get(row, "children")
-        if !children.is_null() { collect_item_deps(raw_scenes, raw_sources, mut deps, children, depth + 1) }
-    }
-}
-
-priv fn collect_layout_deps(raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
-    mut deps: CoverDeps, layout: std.json.Value, depth: u64) {
-    collect_item_deps(raw_scenes, raw_sources, mut deps, get(layout, "items"), depth)
-    collect_filter_deps(raw_scenes, raw_sources, mut deps, get(layout, "filters"), depth)
-}
-
-priv fn find_all_raw_by_id(rows: [std.json.Value], id: str) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    for row in rows {
-        if text(row, "id", "") == id { out.push(row.clone()) }
-    }
-    out
-}
-
-priv fn visit_cover_scene(raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
-    mut deps: CoverDeps, id: str, depth: u64) {
-    if id.is_empty() || depth > 64 || deps.scenes.contains(id) { return }
-    deps.scenes.push(id.clone())
-    for row in find_all_raw_by_id(raw_scenes, id) {
-        collect_layout_deps(raw_scenes, raw_sources, mut deps, row, depth + 1)
-        if row is .Object { keys, values } {
-            for i in 0..keys.len() {
-                let k = keys.get(i)
-                if k == "canvases" { continue }
-                let child = values.get(i)
-                if child.is_object() && (!get(child, "items").is_null() || !get(child, "filters").is_null()) {
-                    collect_layout_deps(raw_scenes, raw_sources, mut deps, child, depth + 1)
-                }
+        for row in items(rows_val) {
+            if !walk_tick(mut w) { return }
+            let src = text(row, "source", "")
+            let sc = text(row, "scene", "")
+            if !src.is_empty() { enqueue_source(mut w, src) }
+            if !sc.is_empty() { enqueue_scene(mut w, sc) }
+            scan_filters(mut w, get(row, "filters"))
+            scan_animations(mut w, get(row, "animations"))
+            scan_animation_obj(mut w, get(row, "enter"))
+            scan_animation_obj(mut w, get(row, "exit"))
+            if get(row, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
+            let content = get(row, "content")
+            if content.is_object() {
+                if get(content, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
+                if text(content, "kind", "") == "slides" { record_data_key(mut w, "slides.index") }
+                if text(content, "kind", "") == "text" { w.has_text = true }
+                let csrc = text(content, "source", "")
+                let csc = text(content, "scene", "")
+                if !csrc.is_empty() { enqueue_source(mut w, csrc) }
+                if !csc.is_empty() { enqueue_scene(mut w, csc) }
+                scan_filters(mut w, get(content, "filters"))
+                scan_animations(mut w, get(content, "animations"))
             }
-        }
-        if get(row, "canvases") is .Object { values, .. } {
-            for i in 0..values.len() {
-                let child = values.get(i)
-                if child.is_object() {
-                    collect_layout_deps(raw_scenes, raw_sources, mut deps, child, depth + 1)
+            if w.truncated { return }
+            let children = get(row, "children")
+            if children.is_array() && children.len() > 0 {
+                if depth + 1 >= MAX_COVER_ITEM_DEPTH {
+                    w.truncated = true
+                    return
                 }
+                stack.push((children, depth + 1))
             }
         }
     }
+}
+
+priv fn scan_layout(mut w: CoverWalk, layout: std.json.Value) {
+    if w.truncated || !layout.is_object() { return }
+    if !walk_tick(mut w) { return }
+    scan_items_iter(mut w, get(layout, "items"))
+    scan_filters(mut w, get(layout, "filters"))
+    scan_animations(mut w, get(layout, "animations"))
 }
 
 priv fn is_cover_audio_kind(kind: str) -> bool {
@@ -143,86 +259,204 @@ priv fn is_cover_audio_kind(kind: str) -> bool {
         kind == "browser" || kind == "srt"
 }
 
-priv fn visit_cover_source(raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
-    mut deps: CoverDeps, id: str, depth: u64) {
-    if id.is_empty() || depth > 64 || deps.sources.contains(id) { return }
-    deps.sources.push(id.clone())
-    for row in find_all_raw_by_id(raw_sources, id) {
-        let kind = text(row, "kind", "")
-        if kind == "chat" { deps.has_chat = true }
-        if is_cover_audio_kind(kind) { deps.has_audio = true }
-        if kind == "media" { deps.has_media = true }
-        if kind == "image" || kind == "slideshow" { deps.has_picture = true }
-        if kind == "slideshow" { push_unique_id(mut deps.slideshows, id) }
-        if get(row, "data").as_str() is .Some(key) { push_unique_id(mut deps.data_keys, key) }
-        if kind == "slides" { push_unique_id(mut deps.data_keys, "slides.index") }
-        collect_filter_deps(raw_scenes, raw_sources, mut deps, get(row, "filters"), depth + 1)
+/// Complete, linear, visit-order-independent transitive closure of every scene,
+/// source, slideshow, keyframe sequence, and data key reachable from Cover.
+/// Every enqueued scene and source is expanded in full; hitting any node,
+/// nesting, or work budget sets `truncated = true` so callers fail closed.
+priv fn collect_cover_deps_indexed(
+    setup: Setup,
+    raw_scenes: [std.json.Value],
+    raw_sources: [std.json.Value],
+    scene_idx: IdIndex,
+    source_idx: IdIndex,
+) -> CoverDeps {
+    let w = CoverWalk {
+        seen_scenes: std.BTreeSet.new<str>(),
+        seen_sources: std.BTreeSet.new<str>(),
+        seen_slideshows: std.BTreeSet.new<str>(),
+        seen_keyframes: std.BTreeSet.new<str>(),
+        seen_data_keys: std.BTreeSet.new<str>(),
+    }
+    if raw_scenes.len() > MAX_COVER_WORK || raw_sources.len() > MAX_COVER_WORK {
+        return CoverDeps { truncated: true }
+    }
+    let cover_scene = text(setup.cover, "scene", "")
+    if !cover_scene.is_empty() {
+        enqueue_scene(mut w, cover_scene)
+    }
+    if !flag(setup.cover, "mute", true) {
+        for row in raw_sources {
+            if !walk_tick(mut w) { break }
+            let kind = text(row, "kind", "")
+            if kind == "microphone" || kind == "mic" || kind == "audio_input" || kind == "tone" {
+                enqueue_source(mut w, text(row, "id", ""))
+            }
+        }
+    }
+
+    let scene_head = 0u64
+    let source_head = 0u64
+    while !w.truncated && (scene_head < w.scene_queue.len() || source_head < w.source_queue.len()) {
+        if scene_head < w.scene_queue.len() {
+            let id = w.scene_queue[scene_head].clone()
+            scene_head += 1
+            if !walk_tick(mut w) { break }
+            if scene_idx.slot.get_cloned(id) is .Some(g) {
+                for row_i in scene_idx.groups[g] {
+                    if w.truncated { break }
+                    let row = raw_scenes[row_i]
+                    scan_layout(mut w, row)
+                    if row is .Object { values, .. } {
+                        for i in 0..values.len() {
+                            if w.truncated { break }
+                            let child = values.get(i)
+                            if child.is_object() && (!get(child, "items").is_null() ||
+                                !get(child, "filters").is_null() || !get(child, "animations").is_null()) {
+                                scan_layout(mut w, child)
+                            }
+                        }
+                    }
+                    if get(row, "canvases") is .Object { values, .. } {
+                        for i in 0..values.len() {
+                            if w.truncated { break }
+                            let child = values.get(i)
+                            if child.is_object() {
+                                scan_layout(mut w, child)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let id = w.source_queue[source_head].clone()
+            source_head += 1
+            if !walk_tick(mut w) { break }
+            if source_idx.slot.get_cloned(id) is .Some(g) {
+                for row_i in source_idx.groups[g] {
+                    if w.truncated { break }
+                    let row = raw_sources[row_i]
+                    let kind = text(row, "kind", "")
+                    if kind == "chat" { w.has_chat = true }
+                    if is_cover_audio_kind(kind) { w.has_audio = true }
+                    if kind == "media" { w.has_media = true }
+                    if kind == "image" || kind == "slideshow" { w.has_picture = true }
+                    if kind == "text" { w.has_text = true }
+                    if kind == "slideshow" { record_slideshow(mut w, id) }
+                    if get(row, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
+                    if kind == "slides" { record_data_key(mut w, "slides.index") }
+                    scan_filters(mut w, get(row, "filters"))
+                    scan_animations(mut w, get(row, "animations"))
+                }
+            }
+        }
+    }
+
+    let scenes = w.scene_queue
+    let sources = w.source_queue
+    let slideshows = w.slideshows
+    let keyframes = w.keyframes
+    let data_keys = w.data_keys
+    scenes.sort_by { a, b => a.cmp(b) }
+    sources.sort_by { a, b => a.cmp(b) }
+    slideshows.sort_by { a, b => a.cmp(b) }
+    keyframes.sort_by { a, b => a.cmp(b) }
+    data_keys.sort_by { a, b => a.cmp(b) }
+    CoverDeps {
+        scenes,
+        sources,
+        slideshows,
+        keyframes,
+        data_keys,
+        has_chat: w.has_chat,
+        has_audio: w.has_audio,
+        has_media: w.has_media,
+        has_picture: w.has_picture,
+        has_filter_file: w.has_filter_file,
+        has_text: w.has_text,
+        truncated: w.truncated,
     }
 }
 
 priv fn collect_cover_deps(setup: Setup) -> CoverDeps {
-    let deps = CoverDeps {}
     let raw_scenes = items(get(setup.raw, "scenes"))
     let raw_sources = items(get(setup.raw, "sources"))
-    let cover_scene = text(setup.cover, "scene", "")
-    if !cover_scene.is_empty() {
-        visit_cover_scene(raw_scenes.view_of(), raw_sources.view_of(), mut deps, cover_scene, 0)
+    if raw_scenes.len() > MAX_COVER_WORK || raw_sources.len() > MAX_COVER_WORK {
+        return CoverDeps { truncated: true }
     }
-    if !flag(setup.cover, "mute", true) {
-        for row in raw_sources {
-            let kind = text(row, "kind", "")
-            if kind == "microphone" || kind == "mic" || kind == "tone" {
-                visit_cover_source(raw_scenes.view_of(), raw_sources.view_of(), mut deps, text(row, "id", ""), 0)
-            }
-        }
-    }
-    deps.scenes.sort_by { a, b => a.cmp(b) }
-    deps.sources.sort_by { a, b => a.cmp(b) }
-    deps.keyframes.sort_by { a, b => a.cmp(b) }
-    deps.data_keys.sort_by { a, b => a.cmp(b) }
-    deps
+    let scene_idx = index_rows_by_id(raw_scenes.view_of())
+    let source_idx = index_rows_by_id(raw_sources.view_of())
+    collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx)
 }
 
-priv fn canvas_recording_audio_view(rec: std.json.Value, cover_sources: [str]) -> std.json.Value {
+priv fn canvas_recording_audio_view(rec: std.json.Value, cover_sources: [str],
+    mut work: u64, mut truncated: bool) -> std.json.Value {
     if cover_sources.is_empty() { return .Null }
-    if !rec.is_object() { return canonical_json(rec, 0) }
+    if !rec.is_object() { return canonical_json_checked(rec, 0, mut work, mut truncated) }
     if rec.get_view("audio").is_none() { return string("absent") }
     let raw_audio = get(rec, "audio")
     if raw_audio.is_null() { return .Null }
     if raw_audio.is_array() {
         let listed = strings(raw_audio)
         if listed.len() == raw_audio.len() {
-            return value([id.clone() for id in cover_sources if listed.contains(id)])
+            let listed_set = std.BTreeSet.new<str>()
+            for id in listed { let _ = listed_set.insert(id.clone()) }
+            return value([id.clone() for id in cover_sources if listed_set.contains(id)])
         }
     }
-    canonical_json(raw_audio, 0)
+    canonical_json_checked(raw_audio, 0, mut work, mut truncated)
 }
 
-priv fn canvas_raw_view(row: std.json.Value, cover_sources: [str]) -> std.json.Value {
-    if !row.is_object() { return canonical_json(row, 0) }
-    let visual = canonical_json(strip_keys(row, ["name", "follow_main", "stream", "recording"]), 0)
+priv fn canvas_raw_view(row: std.json.Value, cover_sources: [str],
+    mut work: u64, mut truncated: bool) -> std.json.Value {
+    if !row.is_object() { return canonical_json_checked(row, 0, mut work, mut truncated) }
+    let visual = canonical_json_checked(strip_keys(row, ["name", "follow_main", "stream", "recording"]), 0, mut work, mut truncated)
     let rec_audio = if row.get_view("recording").is_some() {
-        canvas_recording_audio_view(get(row, "recording"), cover_sources)
+        canvas_recording_audio_view(get(row, "recording"), cover_sources, mut work, mut truncated)
     } else {
         string("no_recording")
     }
     object([("visual", visual), ("recording_audio", rec_audio)])
 }
 
-priv fn collect_picture_refs(v: std.json.Value, depth: u64, mut ids: Vec<str>) {
-    if depth > 64 { return }
+priv fn collect_picture_refs_checked(v: std.json.Value, depth: u64, mut work: u64, mut truncated: bool, mut ids: std.BTreeSet<str>) {
+    if truncated { return }
+    work += 1
+    if depth > MAX_COVER_JSON_DEPTH || work > MAX_COVER_JSON_WORK {
+        truncated = true
+        return
+    }
     if v is .List { items: rows } {
-        for i in 0..rows.len() { collect_picture_refs(rows.get(i), depth + 1, mut ids) }
+        for i in 0..rows.len() {
+            collect_picture_refs_checked(rows.get(i), depth + 1, mut work, mut truncated, mut ids)
+            if truncated { return }
+        }
     } else if v is .Object { keys, values } {
         for i in 0..keys.len() {
             let child = values.get(i)
             if child.is_object() || child.is_array() {
-                collect_picture_refs(child, depth + 1, mut ids)
+                collect_picture_refs_checked(child, depth + 1, mut work, mut truncated, mut ids)
+                if truncated { return }
             } else if keys.get(i) == "source" || keys.get(i) == "mask_source" {
-                if child.as_str() is .Some(id) { push_unique_id(mut ids, id) }
+                if child.as_str() is .Some(id) && !id.is_empty() { let _ = ids.insert(id.clone()) }
             }
         }
     }
+}
+
+priv fn picture_refs_within_limits(setup: Setup, mut work: u64) -> bool {
+    let has_picture = setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }
+    if !has_picture { return true }
+    let refs = std.BTreeSet.new<str>()
+    let truncated = false
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+        if truncated { return false }
+    }
+    for src in setup.sources {
+        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+        if truncated { return false }
+    }
+    !truncated
 }
 
 priv fn total_media_slots(setup: Setup) -> u64 {
@@ -233,20 +467,80 @@ priv fn total_media_slots(setup: Setup) -> u64 {
     media_count
 }
 
-priv fn total_picture_slots(setup: Setup) -> u64 {
-    let has_picture = setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }
-    if !has_picture { return 0 }
-    let refs: Vec<str> = []
+priv fn collect_text_content_keys_checked(v: std.json.Value, depth: u64, mut work: u64,
+    mut truncated: bool, mut keys: std.BTreeSet<str>) {
+    if truncated { return }
+    if depth > MAX_COVER_JSON_DEPTH { truncated = true; return }
+    work += 1
+    if work > MAX_COVER_JSON_WORK { truncated = true; return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_text_content_keys_checked(rows.get(i), depth + 1, mut work, mut truncated, mut keys)
+            if truncated { return }
+        }
+    } else if v is .Object { keys: ks, values: vs } {
+        let src = text(v, "source", "")
+        let sc = text(v, "scene", "")
+        let content = get(v, "content")
+        if src.is_empty() && sc.is_empty() && content.is_object() && text(content, "kind", "") == "text" {
+            let k = text_content_key(content, 0, 0)
+            if !k.is_empty() { let _ = keys.insert(k) }
+        }
+        for i in 0..ks.len() {
+            let child = vs.get(i)
+            if child.is_object() || child.is_array() {
+                collect_text_content_keys_checked(child, depth + 1, mut work, mut truncated, mut keys)
+                if truncated { return }
+            }
+        }
+    }
+}
+
+priv fn total_text_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> u64 {
+    let refs = std.BTreeSet.new<str>()
     for key in ["scenes", "vertical", "canvases", "cover"] {
-        collect_picture_refs(get(setup.raw, key), 0, mut refs)
+        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+        if truncated { return 0 }
     }
     for src in setup.sources {
-        collect_picture_refs(src.filters, 0, mut refs)
-        if src.iso { push_unique_id(mut refs, src.id) }
+        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+        if truncated { return 0 }
+        if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
     }
     let iso = get(get(setup.raw, "recording"), "iso")
     if flag(iso, "enabled", false) {
-        for id in strings(get(iso, "sources")) { push_unique_id(mut refs, id) }
+        for id in strings(get(iso, "sources")) {
+            if !id.is_empty() { let _ = refs.insert(id.clone()) }
+        }
+    }
+    let count = 0u64
+    for src in setup.sources {
+        if src.kind == "text" && refs.contains(src.id) { count += 1 }
+    }
+    let content_keys = std.BTreeSet.new<str>()
+    collect_text_content_keys_checked(get(setup.raw, "scenes"), 0, mut work, mut truncated, mut content_keys)
+    if truncated { return 0 }
+    count + content_keys.len()
+}
+
+priv fn total_picture_slots(setup: Setup) -> u64 {
+    let has_picture = setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }
+    if !has_picture { return 0 }
+    let refs = std.BTreeSet.new<str>()
+    let work = 0u64
+    let truncated = false
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+    }
+    for src in setup.sources {
+        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+        if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
+    }
+    let iso = get(get(setup.raw, "recording"), "iso")
+    if flag(iso, "enabled", false) {
+        for id in strings(get(iso, "sources")) {
+            if !id.is_empty() { let _ = refs.insert(id.clone()) }
+        }
     }
     let picture_count = 0u64
     for src in setup.sources {
@@ -255,162 +549,545 @@ priv fn total_picture_slots(setup: Setup) -> u64 {
     picture_count
 }
 
-priv fn slideshow_scene_uses_source(setup: Setup, i: u64, id: str, depth: u32) -> bool {
-    if depth > 1 || i >= setup.scenes.len() { return false }
-    for item in setup.scenes[i].items {
-        if !item.visible { continue }
-        if item.source == id { return true }
-        if depth == 0 && !item.scene.is_empty() && (setup.scenes.find_index { sc => sc.id == item.scene }) is .Some(j) {
-            if slideshow_scene_uses_source(setup, j, id, depth + 1) { return true }
-        }
-    }
-    if depth == 0 && !setup.canvases.is_empty() {
-        let scenes = items(get(setup.raw, "scenes"))
-        if i >= scenes.len() { return false }
-        for c in setup.canvases {
-            let layout = get(scenes[i], c.id)
-            for item in items(get(layout, "items")) {
-                if flag(item, "visible", true) && text(item, "source", "") == id { return true }
-            }
-        }
-    }
-    false
+priv const MAX_SLIDESHOW_WORK: u64 = 262144
+
+@derive(Copy)
+priv struct MergedSlideEdge {
+    target: u64,
+    const_w: u32,
+    scale_w: f64,
+    const_h: u32,
+    scale_h: f64,
+    force_single: bool,
 }
 
-/// Inspect scene items (and nested scenes) to determine whether a slideshow needs
-/// single-layer blended fades and its maximum displayed pixel size.
-priv fn scan_slideshow_items(setup: Setup, v: std.json.Value, id: str, depth: u64,
-    cw: u32, ch: u32, parent_single: bool, mut max_w: u32, mut max_h: u32, mut need_single: bool) {
-    if depth > 16 { return }
+@derive(Copy)
+priv struct SlideUse {
+    slide_idx: u64,
+    full_dim: bool,
+    explicit_w: u32,
+    scale_w: f64,
+    explicit_h: u32,
+    scale_h: f64,
+    force_single: bool,
+}
+
+priv fn slide_item_dim_rule(explicit: Option<f64>, eff_scale: f64) -> (u32, f64) {
+    match explicit {
+        .Some(val) => {
+            let r = val * eff_scale
+            if r.is_finite() && r > 0.0 {
+                (std.num.clamp(r.ceil(), 1.0, MAX_SLIDESHOW_DIMENSION.to_f64()).to_u32(), 0.0)
+            } else {
+                (0u32, 1.0)
+            }
+        },
+        .None => (0u32, eff_scale),
+    }
+}
+
+priv fn slide_apply_dim(const_d: u32, scale_d: f64, incoming: u32) -> u32 {
+    let out = const_d
+    if scale_d > 0.0 {
+        let scaled = if scale_d <= 1.0 {
+            incoming
+        } else {
+            let r = incoming.to_f64() * scale_d
+            if r.is_finite() && r > 0.0 {
+                std.num.clamp(r.ceil(), 1.0, MAX_SLIDESHOW_DIMENSION.to_f64()).to_u32()
+            } else {
+                incoming
+            }
+        }
+        if scaled > out { out = scaled }
+    }
+    out
+}
+
+priv fn slide_item_has_radius(v: std.json.Value, style: std.json.Value) -> bool {
+    let rv = get(style, "radius")
+    if rv.is_array() {
+        items(rv).any { el =>
+            let c = el.as_f64() ?? 0.0
+            c.is_finite() && c > 0.0
+        }
+    } else {
+        let radius = rv.as_f64()
+            ?? (get(style, "corner_radius").as_f64()
+            ?? (get(v, "corner_radius").as_f64() ?? 0.0))
+        radius.is_finite() && radius > 0.0
+    }
+}
+
+priv fn merge_slide_edge(mut edges: Vec<MergedSlideEdge>, mut edge_pos: std.BTreeMap<u64, u64>,
+    target: u64, cw: u32, sw: f64, ch: u32, sh: f64, force_single: bool) {
+    match edge_pos.get_cloned(target) {
+        .Some(pos) => {
+            if cw > edges[pos].const_w { edges[pos].const_w = cw }
+            if sw > edges[pos].scale_w { edges[pos].scale_w = sw }
+            if ch > edges[pos].const_h { edges[pos].const_h = ch }
+            if sh > edges[pos].scale_h { edges[pos].scale_h = sh }
+            if force_single { edges[pos].force_single = true }
+        },
+        .None => {
+            let pos = edges.len()
+            let _ = edge_pos.insert(target, pos)
+            edges.push(MergedSlideEdge {
+                target, const_w: cw, scale_w: sw, const_h: ch, scale_h: sh, force_single,
+            })
+        },
+    }
+}
+
+/// Extract direct slideshow placements and deduplicated nested-scene edges for a
+/// scene's main layout in a single linear walk over its item tree.
+priv fn collect_main_slideshow_layout(v: std.json.Value, id_map: std.BTreeMap<str, u64>,
+    scene_index: std.BTreeMap<str, u64>, depth: u64, anc_single: bool, mut budget: u64,
+    mut budget_hit: bool, mut edges: Vec<MergedSlideEdge>, mut edge_pos: std.BTreeMap<u64, u64>,
+    mut uses: Vec<SlideUse>) {
+    if depth > MAX_LAYOUT_DEPTH || budget_hit { return }
     if v is .List { items: rows } {
         for i in 0..rows.len() {
-            scan_slideshow_items(setup, rows.get(i), id, depth + 1, cw, ch, parent_single, mut max_w, mut max_h, mut need_single)
+            if budget_hit { return }
+            collect_main_slideshow_layout(rows.get(i), id_map, scene_index, depth + 1, anc_single,
+                mut budget, mut budget_hit, mut edges, mut edge_pos, mut uses)
         }
     } else if v is .Object { .. } {
+        if budget >= MAX_SLIDESHOW_WORK { budget_hit = true; return }
+        budget += 1
         let blend = text(v, "blend", "normal")
         let non_normal = !blend.is_empty() && blend != "normal"
         let style = get(v, "style")
         let has_border = get(style, "border").is_object()
         let has_shadow = get(style, "shadow").is_object()
         let has_bg = !text(style, "background", "").is_empty()
-        let rv = get(style, "radius")
-        let has_radius = if rv.is_array() {
-            items(rv).any { el =>
-                let c = el.as_f64() ?? 0.0
-                c.is_finite() && c > 0.0
-            }
-        } else {
-            let radius = rv.as_f64()
-                ?? (get(style, "corner_radius").as_f64()
-                ?? (get(v, "corner_radius").as_f64() ?? 0.0))
-            radius.is_finite() && radius > 0.0
-        }
+        let has_radius = slide_item_has_radius(v, style)
         let tf = get(style, "transform")
         let tscale = get(tf, "scale").as_f64() ?? 1.0
         let eff_scale = if tscale.is_finite() && tscale > 1.0 { std.num.min(tscale, 16.0) } else { 1.0 }
         let rect = get(v, "rect")
-        let rw = (get(rect, "width").as_f64() ?? (get(v, "w").as_f64() ?? cw.to_f64())) * eff_scale
-        let rh = (get(rect, "height").as_f64() ?? (get(v, "h").as_f64() ?? ch.to_f64())) * eff_scale
-        let iw = if rw.is_finite() && rw > 0.0 { std.num.clamp(rw.ceil().to_u32(), 1u32, MAX_SLIDESHOW_DIMENSION) } else { cw }
-        let ih = if rh.is_finite() && rh > 0.0 { std.num.clamp(rh.ceil().to_u32(), 1u32, MAX_SLIDESHOW_DIMENSION) } else { ch }
-        if text(v, "source", "") == id {
-            let fit = text(v, "fit", "stretch")
-            if !get(v, "crop").is_null() || fit == "none" || fit == "scale_down" {
-                // Pixel crop and native/scale_down sizing read surface dimensions directly.
-                max_w = MAX_SLIDESHOW_DIMENSION
-                max_h = MAX_SLIDESHOW_DIMENSION
-            } else {
-                if iw > max_w { max_w = iw }
-                if ih > max_h { max_h = ih }
-            }
-            if parent_single || non_normal || has_border || has_shadow || has_bg || has_radius {
-                need_single = true
+        let (ew, sw) = slide_item_dim_rule(match get(rect, "width").as_f64() { .Some(x) => .Some(x), .None => get(v, "w").as_f64() }, eff_scale)
+        let (eh, sh) = slide_item_dim_rule(match get(rect, "height").as_f64() { .Some(x) => .Some(x), .None => get(v, "h").as_f64() }, eff_scale)
+        let src = text(v, "source", "")
+        if !src.is_empty() {
+            if id_map.get_cloned(src) is .Some(sidx) {
+                let fit = text(v, "fit", "stretch")
+                let full_dim = !get(v, "crop").is_null() || fit == "none" || fit == "scale_down"
+                let force_single = anc_single || non_normal || has_border || has_shadow || has_bg || has_radius
+                uses.push(SlideUse {
+                    slide_idx: sidx, full_dim, explicit_w: ew, scale_w: sw,
+                    explicit_h: eh, scale_h: sh, force_single,
+                })
             }
         }
         let nested_scene = text(v, "scene", "")
         if !nested_scene.is_empty() {
-            let child_single = parent_single || non_normal || has_radius
-            for sc in items(get(setup.raw, "scenes")) {
-                if text(sc, "id", "") == nested_scene {
-                    scan_slideshow_items(setup, get(sc, "items"), id, depth + 1, iw, ih, child_single, mut max_w, mut max_h, mut need_single)
-                    break
-                }
+            if scene_index.get_cloned(nested_scene) is .Some(target) {
+                let child_single = anc_single || non_normal || has_radius
+                merge_slide_edge(mut edges, mut edge_pos, target, ew, sw, eh, sh, child_single)
             }
         }
         let children = get(v, "children")
         if !children.is_null() {
-            scan_slideshow_items(setup, children, id, depth + 1, cw, ch, parent_single || non_normal, mut max_w, mut max_h, mut need_single)
+            collect_main_slideshow_layout(children, id_map, scene_index, depth + 1,
+                anc_single || non_normal, mut budget, mut budget_hit, mut edges, mut edge_pos, mut uses)
         }
     }
 }
 
-pub fn slideshow_display_policy(setup: Setup, id: str) -> (u32, u32, bool) {
-    let cw = std.num.max(setup.canvas.width, 1u32)
-    let ch = std.num.max(setup.canvas.height, 1u32)
-    let max_w = 0u32
-    let max_h = 0u32
-    let need_single = false
-    for sc in items(get(setup.raw, "scenes")) {
-        scan_slideshow_items(setup, get(sc, "items"), id, 0, cw, ch, false, mut max_w, mut max_h, mut need_single)
+/// Evaluate a non-main canvas layout (vertical or extra canvas): apply direct slideshow
+/// placements and seed incoming bounds for any nested scenes it references.
+priv fn scan_extra_slideshow_layout(v: std.json.Value, id_map: std.BTreeMap<str, u64>,
+    scene_index: std.BTreeMap<str, u64>, depth: u64, cw: u32, ch: u32, anc_single: bool,
+    mut budget: u64, mut budget_hit: bool, mut in_w: Vec<u32>, mut in_h: Vec<u32>,
+    mut in_single: Vec<bool>, mut max_w: Vec<u32>, mut max_h: Vec<u32>, mut need_single: Vec<bool>) {
+    if depth > MAX_LAYOUT_DEPTH || budget_hit { return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            if budget_hit { return }
+            scan_extra_slideshow_layout(rows.get(i), id_map, scene_index, depth + 1, cw, ch, anc_single,
+                mut budget, mut budget_hit, mut in_w, mut in_h, mut in_single, mut max_w, mut max_h, mut need_single)
+        }
+    } else if v is .Object { .. } {
+        if budget >= MAX_SLIDESHOW_WORK { budget_hit = true; return }
+        budget += 1
+        let blend = text(v, "blend", "normal")
+        let non_normal = !blend.is_empty() && blend != "normal"
+        let style = get(v, "style")
+        let has_border = get(style, "border").is_object()
+        let has_shadow = get(style, "shadow").is_object()
+        let has_bg = !text(style, "background", "").is_empty()
+        let has_radius = slide_item_has_radius(v, style)
+        let tf = get(style, "transform")
+        let tscale = get(tf, "scale").as_f64() ?? 1.0
+        let eff_scale = if tscale.is_finite() && tscale > 1.0 { std.num.min(tscale, 16.0) } else { 1.0 }
+        let rect = get(v, "rect")
+        let (ew, sw) = slide_item_dim_rule(match get(rect, "width").as_f64() { .Some(x) => .Some(x), .None => get(v, "w").as_f64() }, eff_scale)
+        let (eh, sh) = slide_item_dim_rule(match get(rect, "height").as_f64() { .Some(x) => .Some(x), .None => get(v, "h").as_f64() }, eff_scale)
+        let iw = slide_apply_dim(ew, sw, cw)
+        let ih = slide_apply_dim(eh, sh, ch)
+        let src = text(v, "source", "")
+        if !src.is_empty() {
+            if id_map.get_cloned(src) is .Some(sidx) {
+                let fit = text(v, "fit", "stretch")
+                if !get(v, "crop").is_null() || fit == "none" || fit == "scale_down" {
+                    max_w[sidx] = MAX_SLIDESHOW_DIMENSION
+                    max_h[sidx] = MAX_SLIDESHOW_DIMENSION
+                } else {
+                    if iw > max_w[sidx] { max_w[sidx] = iw }
+                    if ih > max_h[sidx] { max_h[sidx] = ih }
+                }
+                if anc_single || non_normal || has_border || has_shadow || has_bg || has_radius {
+                    need_single[sidx] = true
+                }
+            }
+        }
+        let nested_scene = text(v, "scene", "")
+        if !nested_scene.is_empty() {
+            if scene_index.get_cloned(nested_scene) is .Some(target) {
+                if iw > in_w[target] { in_w[target] = iw }
+                if ih > in_h[target] { in_h[target] = ih }
+                if anc_single || non_normal || has_radius { in_single[target] = true }
+            }
+        }
+        let children = get(v, "children")
+        if !children.is_null() {
+            scan_extra_slideshow_layout(children, id_map, scene_index, depth + 1, cw, ch,
+                anc_single || non_normal, mut budget, mut budget_hit, mut in_w, mut in_h, mut in_single,
+                mut max_w, mut max_h, mut need_single)
+        }
+    }
+}
+
+/// Compute `(disp_w, disp_h, need_single)` for every slideshow id in `ids` in one
+/// linear O(V + E + items + sources) pass by propagating monotone width/height/single
+/// bounds over strongly connected components in topological order.
+pub fn slideshow_display_policies(setup: Setup, ids: [str]) -> Vec<(u32, u32, bool)> {
+    if ids.is_empty() { return [] }
+    let cw = std.num.clamp(std.num.max(setup.canvas.width, 1u32), 1u32, MAX_SLIDESHOW_DIMENSION)
+    let ch = std.num.clamp(std.num.max(setup.canvas.height, 1u32), 1u32, MAX_SLIDESHOW_DIMENSION)
+
+    let id_map = std.BTreeMap.new<str, u64>()
+    let out_slot: Vec<u64> = []
+    let unique_count = 0u64
+    for id in ids {
+        match id_map.get_cloned(id) {
+            .Some(slot) => out_slot.push(slot),
+            .None => {
+                let slot = unique_count
+                unique_count += 1
+                let _ = id_map.insert(id.clone(), slot)
+                out_slot.push(slot)
+            },
+        }
+    }
+
+    let canvas_dims = std.BTreeMap.new<str, (u32, u32)>()
+    for c in setup.canvases {
+        if c.width > 0 && c.height > 0 && canvas_dims.get_cloned(c.id).is_none() {
+            let w = std.num.clamp(c.width, 1u32, MAX_SLIDESHOW_DIMENSION)
+            let h = std.num.clamp(c.height, 1u32, MAX_SLIDESHOW_DIMENSION)
+            let _ = canvas_dims.insert(c.id.clone(), (w, h))
+        }
+    }
+
+    let raw_scenes = items(get(setup.raw, "scenes"))
+    let n = raw_scenes.len()
+    let scene_index = std.BTreeMap.new<str, u64>()
+    for i in 0..n {
+        let sid = text(raw_scenes[i], "id", "")
+        if !sid.is_empty() && scene_index.get_cloned(sid).is_none() {
+            let _ = scene_index.insert(sid, i)
+        }
+    }
+
+    let max_w = Vec.filled(unique_count, 0u32)
+    let max_h = Vec.filled(unique_count, 0u32)
+    let need_single = Vec.filled(unique_count, false)
+    let in_w = Vec.filled(n, cw)
+    let in_h = Vec.filled(n, ch)
+    let in_single = Vec.filled(n, false)
+    let scene_edges: Vec<Vec<MergedSlideEdge>> = []
+    let graph_adj: Vec<Vec<u64>> = []
+    let scene_uses: Vec<Vec<SlideUse>> = []
+    let budget = 0u64
+    let budget_hit = false
+
+    for i in 0..n {
+        let sc = raw_scenes[i]
+        let edges: Vec<MergedSlideEdge> = []
+        let edge_pos = std.BTreeMap.new<u64, u64>()
+        let uses: Vec<SlideUse> = []
+        collect_main_slideshow_layout(get(sc, "items"), id_map, scene_index, 0, false,
+            mut budget, mut budget_hit, mut edges, mut edge_pos, mut uses)
+        let adj: Vec<u64> = [e.target for e in edges]
+        scene_edges.push(move edges)
+        graph_adj.push(move adj)
+        scene_uses.push(move uses)
+
+        let checked_extra: Vec<str> = []
         let vert = get(sc, "vertical")
         if vert.is_object() {
-            let vw = cw
-            let vh = ch
-            for c in setup.canvases {
-                if c.id == "vertical" && c.width > 0 && c.height > 0 { vw = c.width; vh = c.height; break }
-            }
-            scan_slideshow_items(setup, get(vert, "items"), id, 0, vw, vh, false, mut max_w, mut max_h, mut need_single)
+            checked_extra.push("vertical")
+            let (vw, vh) = canvas_dims.get_cloned("vertical") ?? (cw, ch)
+            scan_extra_slideshow_layout(get(vert, "items"), id_map, scene_index, 0, vw, vh, false,
+                mut budget, mut budget_hit, mut in_w, mut in_h, mut in_single,
+                mut max_w, mut max_h, mut need_single)
         }
         let canvases = get(sc, "canvases")
         if canvases is .Object { keys, values } {
-            for i in 0..values.len() {
-                let ecw = cw
-                let ech = ch
-                if i < keys.len() {
-                    let cname = keys[i]
-                    for c in setup.canvases {
-                        if c.id == cname && c.width > 0 && c.height > 0 { ecw = c.width; ech = c.height; break }
-                    }
+            for j in 0..values.len() {
+                let (ecw, ech) = if j < keys.len() {
+                    let cname = keys.get(j)
+                    if !checked_extra.contains(cname) { checked_extra.push(cname.clone()) }
+                    canvas_dims.get_cloned(cname) ?? (cw, ch)
+                } else { (cw, ch) }
+                scan_extra_slideshow_layout(get(values.get(j), "items"), id_map, scene_index, 0, ecw, ech, false,
+                    mut budget, mut budget_hit, mut in_w, mut in_h, mut in_single,
+                    mut max_w, mut max_h, mut need_single)
+            }
+        }
+        for c in setup.canvases {
+            if checked_extra.contains(c.id) { continue }
+            let direct = get(sc, c.id)
+            if direct.is_object() && !get(direct, "items").is_null() {
+                checked_extra.push(c.id.clone())
+                let (dcw, dch) = canvas_dims.get_cloned(c.id) ?? (cw, ch)
+                scan_extra_slideshow_layout(get(direct, "items"), id_map, scene_index, 0, dcw, dch, false,
+                    mut budget, mut budget_hit, mut in_w, mut in_h, mut in_single,
+                    mut max_w, mut max_h, mut need_single)
+            }
+        }
+        if budget_hit { break }
+    }
+
+    if budget_hit {
+        let safe_out: Vec<(u32, u32, bool)> = []
+        for _ in 0..ids.len() {
+            safe_out.push((MAX_SLIDESHOW_DIMENSION, MAX_SLIDESHOW_DIMENSION, true))
+        }
+        return safe_out
+    }
+
+    // Propagate monotone (in_w, in_h, in_single) bounds in topological order across SCCs.
+    let decomp = tarjan_sccs(graph_adj)
+    let c_rem = decomp.nodes.len()
+    while c_rem > 0 {
+        c_rem -= 1
+        let cid = c_rem
+        let members = decomp.nodes[cid]
+        let cyclic = members.len() > 1
+        if !cyclic && members.len() == 1 {
+            let u = members[0]
+            for e in scene_edges[u] {
+                if e.target == u { cyclic = true; break }
+            }
+        }
+        if !cyclic && members.len() == 1 {
+            let u = members[0]
+            let uw = in_w[u]
+            let uh = in_h[u]
+            let us = in_single[u]
+            for e in scene_edges[u] {
+                let nw = slide_apply_dim(e.const_w, e.scale_w, uw)
+                let nh = slide_apply_dim(e.const_h, e.scale_h, uh)
+                if nw > in_w[e.target] { in_w[e.target] = nw }
+                if nh > in_h[e.target] { in_h[e.target] = nh }
+                if us || e.force_single { in_single[e.target] = true }
+            }
+        } else {
+            // Unvalidated cyclic component: compute a linear-time monotone fixed point.
+            let sw = 0u32
+            let sh = 0u32
+            let ss = false
+            for u in members {
+                if in_w[u] > sw { sw = in_w[u] }
+                if in_h[u] > sh { sh = in_h[u] }
+                if in_single[u] { ss = true }
+            }
+            for u in members {
+                for e in scene_edges[u] {
+                    if decomp.scc[e.target] != cid { continue }
+                    if e.const_w > sw { sw = e.const_w }
+                    if e.const_h > sh { sh = e.const_h }
+                    if e.scale_w > 1.0 { sw = MAX_SLIDESHOW_DIMENSION }
+                    if e.scale_h > 1.0 { sh = MAX_SLIDESHOW_DIMENSION }
+                    if e.force_single { ss = true }
                 }
-                scan_slideshow_items(setup, get(values.get(i), "items"), id, 0, ecw, ech, false, mut max_w, mut max_h, mut need_single)
+            }
+            for u in members {
+                in_w[u] = sw
+                in_h[u] = sh
+                in_single[u] = ss
+            }
+            for u in members {
+                for e in scene_edges[u] {
+                    if decomp.scc[e.target] == cid { continue }
+                    let nw = slide_apply_dim(e.const_w, e.scale_w, sw)
+                    let nh = slide_apply_dim(e.const_h, e.scale_h, sh)
+                    if nw > in_w[e.target] { in_w[e.target] = nw }
+                    if nh > in_h[e.target] { in_h[e.target] = nh }
+                    if ss || e.force_single { in_single[e.target] = true }
+                }
             }
         }
     }
-    let iso_enabled = flag(setup.recording.iso, "enabled", false) &&
-        strings(get(setup.recording.iso, "sources")).contains(id)
+
+    // Apply propagated scene bounds to every direct slideshow placement.
+    for i in 0..n {
+        let iw_scene = in_w[i]
+        let ih_scene = in_h[i]
+        let is_scene = in_single[i]
+        for u in scene_uses[i] {
+            if u.full_dim {
+                max_w[u.slide_idx] = MAX_SLIDESHOW_DIMENSION
+                max_h[u.slide_idx] = MAX_SLIDESHOW_DIMENSION
+            } else {
+                let w = slide_apply_dim(u.explicit_w, u.scale_w, iw_scene)
+                let h = slide_apply_dim(u.explicit_h, u.scale_h, ih_scene)
+                if w > max_w[u.slide_idx] { max_w[u.slide_idx] = w }
+                if h > max_h[u.slide_idx] { max_h[u.slide_idx] = h }
+            }
+            if is_scene || u.force_single { need_single[u.slide_idx] = true }
+        }
+    }
+
+    // Apply source filters, ISO sizing, and deduplicated mask_source / mask_scene checks.
+    let iso_set = std.BTreeSet.new<str>()
+    if flag(setup.recording.iso, "enabled", false) {
+        for sid in strings(get(setup.recording.iso, "sources")) {
+            let _ = iso_set.insert(sid.clone())
+        }
+    }
+    let parsed_scene_index = std.BTreeMap.new<str, u64>()
+    for i in 0..setup.scenes.len() {
+        let sid = setup.scenes[i].id
+        if !sid.is_empty() && parsed_scene_index.get_cloned(sid).is_none() {
+            let _ = parsed_scene_index.insert(sid.clone(), i)
+        }
+    }
+    let mask_roots = Vec.filled(setup.scenes.len(), false)
+    let mask_children = Vec.filled(setup.scenes.len(), false)
+
     for src in setup.sources {
-        if src.id == id {
+        if id_map.get_cloned(src.id) is .Some(sidx) {
             for f in items(src.filters) {
                 if !flag(f, "enabled", true) { continue }
-                need_single = true
+                need_single[sidx] = true
                 let fk = text(f, "kind", "")
                 if fk == "shape_mask" || fk == "crop_pad" || fk == "scroll" || fk == "scaling" {
                     // Pixel-space filters read surface dimensions directly, so preserve full slide size.
-                    max_w = MAX_SLIDESHOW_DIMENSION
-                    max_h = MAX_SLIDESHOW_DIMENSION
+                    max_w[sidx] = MAX_SLIDESHOW_DIMENSION
+                    max_h[sidx] = MAX_SLIDESHOW_DIMENSION
                 }
             }
-            if src.iso || iso_enabled {
-                if cw > max_w { max_w = cw }
-                if ch > max_h { max_h = ch }
+            if src.iso || iso_set.contains(src.id) {
+                if cw > max_w[sidx] { max_w[sidx] = cw }
+                if ch > max_h[sidx] { max_h[sidx] = ch }
             }
         }
         for f in items(src.filters) {
             if text(f, "kind", "") != "source_mask" { continue }
-            if text(f, "mask_source", "") == id { need_single = true }
+            let msrc = text(f, "mask_source", "")
+            if !msrc.is_empty() {
+                if id_map.get_cloned(msrc) is .Some(sidx) { need_single[sidx] = true }
+            }
             let ms = text(f, "mask_scene", "")
             if !ms.is_empty() {
-                if (setup.scenes.find_index { sc => sc.id == ms }) is .Some(mi) && slideshow_scene_uses_source(setup, mi, id, 0) {
-                    need_single = true
+                if parsed_scene_index.get_cloned(ms) is .Some(mi) {
+                    mask_roots[mi] = true
                 }
             }
         }
     }
-    if max_w == 0 || max_h == 0 {
-        max_w = cw
-        max_h = ch
+    for mi in 0..setup.scenes.len() {
+        if !mask_roots[mi] { continue }
+        for item in setup.scenes[mi].items {
+            if !item.visible { continue }
+            if !item.source.is_empty() {
+                if id_map.get_cloned(item.source) is .Some(sidx) { need_single[sidx] = true }
+            }
+            if !item.scene.is_empty() {
+                if parsed_scene_index.get_cloned(item.scene) is .Some(j) { mask_children[j] = true }
+            }
+        }
+        if !setup.canvases.is_empty() && mi < raw_scenes.len() {
+            for c in setup.canvases {
+                let layout = get(raw_scenes[mi], c.id)
+                for item in items(get(layout, "items")) {
+                    if !flag(item, "visible", true) { continue }
+                    let src_id = text(item, "source", "")
+                    if !src_id.is_empty() {
+                        if id_map.get_cloned(src_id) is .Some(sidx) { need_single[sidx] = true }
+                    }
+                }
+            }
+        }
     }
-    (std.num.clamp(max_w, 1u32, MAX_SLIDESHOW_DIMENSION), std.num.clamp(max_h, 1u32, MAX_SLIDESHOW_DIMENSION), need_single)
+    for j in 0..setup.scenes.len() {
+        if !mask_children[j] { continue }
+        for item in setup.scenes[j].items {
+            if !item.visible { continue }
+            if !item.source.is_empty() {
+                if id_map.get_cloned(item.source) is .Some(sidx) { need_single[sidx] = true }
+            }
+        }
+    }
+
+    let out: Vec<(u32, u32, bool)> = []
+    for slot in out_slot {
+        let w = max_w[slot]
+        let h = max_h[slot]
+        if w == 0 || h == 0 {
+            w = cw
+            h = ch
+        }
+        out.push((
+            std.num.clamp(w, 1u32, MAX_SLIDESHOW_DIMENSION),
+            std.num.clamp(h, 1u32, MAX_SLIDESHOW_DIMENSION),
+            need_single[slot],
+        ))
+    }
+    out
+}
+
+pub fn slideshow_display_policy(setup: Setup, id: str) -> (u32, u32, bool) {
+    let res = slideshow_display_policies(setup, [id.clone()])
+    if res.is_empty() {
+        let cw = std.num.clamp(std.num.max(setup.canvas.width, 1u32), 1u32, MAX_SLIDESHOW_DIMENSION)
+        let ch = std.num.clamp(std.num.max(setup.canvas.height, 1u32), 1u32, MAX_SLIDESHOW_DIMENSION)
+        (cw, ch, false)
+    } else {
+        res[0]
+    }
+}
+
+priv fn total_filter_file_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> u64 {
+    let unique = std.BTreeSet.new<str>()
+    for src in setup.sources {
+        work += 1
+        if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+        for f in items(src.filters) {
+            work += 1
+            if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+            if !flag(f, "enabled", true) { continue }
+            let fk = text(f, "kind", "")
+            if fk != "image_mask" && fk != "lut" { continue }
+            let p = text(f, "path", "").trim()
+            if p.is_empty() { continue }
+            let prefix = if fk == "lut" { "L:" } else { "M:" }
+            let _ = unique.insert("$prefix$p")
+        }
+    }
+    unique.len()
+}
+
+priv fn total_audio_slots(setup: Setup) -> u64 {
+    let count = 0u64
+    for src in setup.sources {
+        if is_cover_audio_kind(src.kind) { count += 1 }
+    }
+    count
 }
 
 priv fn cover_sound_slots_ok(setup: Setup, cover_sources: [str]) -> Vec<std.json.Value> {
@@ -428,40 +1105,57 @@ priv fn cover_sound_slots_ok(setup: Setup, cover_sources: [str]) -> Vec<std.json
 
 /// Canonical projection of every setup field that affects what the Cover
 /// output shows or plays on any canvas. Equal projections mean Cover output
-/// is invariant across the edit.
-priv fn cover_projection(setup: Setup) -> std.json.Value {
-    let deps = collect_cover_deps(setup)
+/// is invariant across the edit. Returns `.None` when any graph, nesting, or
+/// JSON work limit is exceeded so callers fail closed.
+priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
     let raw_scenes = items(get(setup.raw, "scenes"))
     let raw_sources = items(get(setup.raw, "sources"))
     let raw_keyframes = items(get(setup.raw, "keyframes"))
+    if raw_scenes.len() > MAX_COVER_WORK || raw_sources.len() > MAX_COVER_WORK || raw_keyframes.len() > MAX_COVER_WORK {
+        return .None
+    }
+    let scene_idx = index_rows_by_id(raw_scenes.view_of())
+    let source_idx = index_rows_by_id(raw_sources.view_of())
+    let kf_idx = index_rows_by_id(raw_keyframes.view_of())
+    let deps = collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx)
+    if deps.truncated { return .None }
+
+    let json_work = 0u64
+    let truncated = false
 
     // Preserve exact Cover settings and key presence (engine branches on cover.is_object()).
     let cover_view = object([
         ("present", value(setup.raw.get_view("cover").is_some())),
-        ("value", canonical_json(get(setup.raw, "cover"), 0)),
+        ("value", canonical_json_checked(get(setup.raw, "cover"), 0, mut json_work, mut truncated)),
     ])
+    if truncated { return .None }
 
     // Preserve exact main canvas, vertical slot, and canvases array order.
     let main_canvas = object([
         ("present", value(setup.raw.get_view("canvas").is_some())),
-        ("value", canonical_json(get(setup.raw, "canvas"), 0)),
+        ("value", canonical_json_checked(get(setup.raw, "canvas"), 0, mut json_work, mut truncated)),
     ])
     let vertical_canvas = if setup.raw.get_view("vertical").is_some() {
-        object([("present", value(true)), ("value", canvas_raw_view(get(setup.raw, "vertical"), deps.sources.view_of()))])
+        object([("present", value(true)), ("value", canvas_raw_view(get(setup.raw, "vertical"), deps.sources.view_of(), mut json_work, mut truncated))])
     } else {
         object([("present", value(false))])
     }
     let extra_canvases = if setup.raw.get_view("canvases").is_some() {
         let raw_list = get(setup.raw, "canvases")
         if raw_list.is_array() {
-            let rows = [canvas_raw_view(row, deps.sources.view_of()) for row in items(raw_list)]
+            let rows: Vec<std.json.Value> = []
+            for row in items(raw_list) {
+                rows.push(canvas_raw_view(row, deps.sources.view_of(), mut json_work, mut truncated))
+                if truncated { return .None }
+            }
             object([("present", value(true)), ("list", array(rows))])
         } else {
-            object([("present", value(true)), ("raw", canonical_json(raw_list, 0))])
+            object([("present", value(true)), ("raw", canonical_json_checked(raw_list, 0, mut json_work, mut truncated))])
         }
     } else {
         object([("present", value(false))])
     }
+    if truncated { return .None }
 
     // Strip scene metadata keys only when no canvas uses that key as an id.
     let canvas_ids = [c.id.clone() for c in setup.canvases]
@@ -472,33 +1166,58 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
 
     let scene_rows: Vec<std.json.Value> = []
     for id in deps.scenes {
-        let matches = [canonical_json(strip_keys(row, scene_skip.view_of()), 0)
-            for row in find_all_raw_by_id(raw_scenes.view_of(), id)]
+        let matches: Vec<std.json.Value> = []
+        if scene_idx.slot.get_cloned(id) is .Some(g) {
+            for row_i in scene_idx.groups[g] {
+                matches.push(canonical_json_checked(strip_keys(raw_scenes[row_i], scene_skip.view_of()), 0, mut json_work, mut truncated))
+                if truncated { return .None }
+            }
+        }
         scene_rows.push(object([("id", string(id)), ("rows", array(matches))]))
     }
     let source_rows: Vec<std.json.Value> = []
     for id in deps.sources {
-        let matches = [canonical_json(strip_keys(row, ["name"]), 0)
-            for row in find_all_raw_by_id(raw_sources.view_of(), id)]
+        let matches: Vec<std.json.Value> = []
+        if source_idx.slot.get_cloned(id) is .Some(g) {
+            for row_i in source_idx.groups[g] {
+                matches.push(canonical_json_checked(strip_keys(raw_sources[row_i], ["name"]), 0, mut json_work, mut truncated))
+                if truncated { return .None }
+            }
+        }
         source_rows.push(object([("id", string(id)), ("rows", array(matches))]))
     }
     let keyframe_rows: Vec<std.json.Value> = []
     for id in deps.keyframes {
-        let matches = [canonical_json(row, 0)
-            for row in find_all_raw_by_id(raw_keyframes.view_of(), id)]
+        let matches: Vec<std.json.Value> = []
+        if kf_idx.slot.get_cloned(id) is .Some(g) {
+            for row_i in kf_idx.groups[g] {
+                matches.push(canonical_json_checked(raw_keyframes[row_i], 0, mut json_work, mut truncated))
+                if truncated { return .None }
+            }
+        }
         keyframe_rows.push(object([("id", string(id)), ("rows", array(matches))]))
     }
 
     // Match audio.blood: read recording.program.audio directly from "recording".
-    let prog_audio = strings(get(get(get(setup.raw, "recording"), "program"), "audio"))
-    let cover_audio = [id.clone() for id in deps.sources if prog_audio.contains(id)]
+    let prog_audio_set = std.BTreeSet.new<str>()
+    for id in strings(get(get(get(setup.raw, "recording"), "program"), "audio")) {
+        let _ = prog_audio_set.insert(id.clone())
+    }
+    let cover_audio = [id.clone() for id in deps.sources if prog_audio_set.contains(id)]
     let pan = if deps.has_audio {
-        canonical_json(get(get(setup.raw, "audio"), "pan_law"), 0)
+        canonical_json_checked(get(get(setup.raw, "audio"), "pan_law"), 0, mut json_work, mut truncated)
     } else {
         std.json.Value.Null
     }
     let sound_slots = if deps.has_audio {
         array(cover_sound_slots_ok(setup, deps.sources.view_of()))
+    } else {
+        std.json.Value.Null
+    }
+    if truncated { return .None }
+    if deps.has_picture && !picture_refs_within_limits(setup, mut json_work) { return .None }
+    let audio_ok = if deps.has_audio {
+        value(total_audio_slots(setup) <= 32)
     } else {
         std.json.Value.Null
     }
@@ -512,15 +1231,30 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
     } else {
         std.json.Value.Null
     }
+    let text_ok = if deps.has_text {
+        let n = total_text_slots_checked(setup, mut json_work, mut truncated)
+        if truncated { return .None }
+        value(n <= 64)
+    } else {
+        std.json.Value.Null
+    }
     let slideshow_policies: Vec<std.json.Value> = []
-    for id in deps.slideshows {
-        let (dw, dh, single) = slideshow_display_policy(setup, id)
+    let policies = slideshow_display_policies(setup, deps.slideshows.view_of())
+    for i in 0..deps.slideshows.len() {
+        let (dw, dh, single) = policies[i]
         slideshow_policies.push(object([
-            ("id", string(id)),
+            ("id", string(deps.slideshows[i])),
             ("disp_w", value(dw)),
             ("disp_h", value(dh)),
             ("single_fade", value(single)),
         ]))
+    }
+    let filter_ok = if deps.has_filter_file {
+        let n = total_filter_file_slots_checked(setup, mut json_work, mut truncated)
+        if truncated { return .None }
+        value(n <= 32)
+    } else {
+        std.json.Value.Null
     }
     let chat_source = std.json.Value.Null
     if deps.has_chat {
@@ -531,7 +1265,7 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
             }
         }
     }
-    object([
+    .Some(object([
         ("cover", cover_view),
         ("canvas", main_canvas),
         ("vertical", vertical_canvas),
@@ -542,43 +1276,336 @@ priv fn cover_projection(setup: Setup) -> std.json.Value {
         ("program_audio", value(cover_audio)),
         ("pan_law", pan),
         ("sound_slots", sound_slots),
+        ("audio_slots_ok", audio_ok),
         ("clip_slots_ok", media_ok),
         ("picture_slots_ok", picture_ok),
+        ("text_slots_ok", text_ok),
         ("slideshow_policies", array(slideshow_policies)),
+        ("filter_slots_ok", filter_ok),
         ("chat_source", chat_source),
-    ])
+    ]))
 }
 
 /// True when source `id` is part of the active Cover scene graph (or an unmuted
-/// microphone when cover.mute is false).
+/// microphone when cover.mute is false). Fails closed (`true`) when the graph
+/// walk hits a resource limit.
 pub fn cover_uses_source(setup: Setup, id: str) -> bool {
-    !id.is_empty() && collect_cover_deps(setup).sources.contains(id)
+    if id.is_empty() { return false }
+    let deps = collect_cover_deps(setup)
+    deps.truncated || deps.sources.contains(id)
 }
 
-/// Every data store key bound anywhere in the active Cover scene graph.
-pub fn cover_data_keys(setup: Setup) -> Vec<str> {
-    collect_cover_deps(setup).data_keys
+/// Every data store key bound anywhere in the active Cover scene graph,
+/// or `.None` when the dependency walk hits a resource limit.
+priv fn cover_data_keys(setup: Setup) -> Option<Vec<str>> {
+    let deps = collect_cover_deps(setup)
+    if deps.truncated { return .None }
+    .Some(deps.data_keys)
 }
 
 /// While Cover is on, only a local person may commit a setup change that alters
-/// what the Cover output shows or plays.
+/// what the Cover output shows or plays. Fails closed if either setup exceeds
+/// traversal or JSON limits.
 pub fn authorize_cover_commit(caller: Caller, covered: bool, before: Setup, after: Setup) fails { RpcError } {
     if !covered || caller is .LocalPerson { .. } { return }
-    if cover_projection(before) != cover_projection(after) {
+    let .Some(prior) = cover_projection(before) else {
+        fail denied("cover: cannot verify Cover dependencies while Cover is on; uncover or make the change locally")
+    }
+    let .Some(next) = cover_projection(after) else {
+        fail denied("cover: cannot verify Cover dependencies while Cover is on; uncover or make the change locally")
+    }
+    if prior != next {
         fail denied("cover: cannot change what Cover shows or plays while Cover is on; uncover or make the change locally")
     }
 }
 
 /// While Cover is on, only a local person may mutate data store keys rendered
-/// by the Cover output.
+/// by the Cover output. Fails closed if the dependency walk exceeds its limits.
 pub fn authorize_cover_data(caller: Caller, covered: bool, setup: Setup, keys: Vec<str>) fails { RpcError } {
     if !covered || caller is .LocalPerson { .. } || keys.is_empty() { return }
-    let protected = cover_data_keys(setup)
+    let deps = collect_cover_deps(setup)
+    if deps.truncated {
+        fail denied("data: cannot verify Cover data dependencies while Cover is on; uncover or make the change locally")
+    }
     for key in keys {
-        if protected.contains(key) {
+        if deps.data_keys.contains(key) {
             fail denied("data.$key: cannot change data shown while Cover is on; uncover or make the change locally")
         }
     }
+}
+
+test "cover dependency walk is complete, linear, and visit-order-independent across deep mask chains and cycles" {
+    let mcp = Caller.LocalMcp { client: "agent" }
+    let person = Caller.LocalPerson { by: "cli" }
+
+    // 1. Deep disabled source_mask chain reaching a shared nested scene before a shallow visible edge.
+    let sources_a: Vec<std.json.Value> = [
+        object([("id", string("blue")), ("kind", string("color")), ("color", string("#2030ee"))]),
+        object([("id", string("card-art")), ("kind", string("color")), ("color", string("#2030ee")),
+            ("filters", array([object([("id", string("cc")), ("kind", string("color_correction")), ("opacity", value(0u64))])]))]),
+        object([("id", string("card-label")), ("kind", string("text")), ("text", string("BRB")), ("data", string("cover.deep"))]),
+    ]
+    for i in 0..80u64 {
+        let filt = if i < 79 {
+            object([("kind", string("source_mask")), ("enabled", value(false)), ("mask_source", string("link${i + 1}"))])
+        } else {
+            object([("kind", string("source_mask")), ("enabled", value(false)), ("mask_scene", string("card"))])
+        }
+        sources_a.push(object([("id", string("link$i")), ("kind", string("color")), ("color", string("#ffffff")), ("filters", array([filt]))]))
+    }
+    let card_scene = object([("id", string("card")), ("items", array([
+        object([("source", string("blue"))]),
+        object([("source", string("card-art"))]),
+        object([("source", string("card-label"))]),
+    ]))])
+    let deep_first_doc = object([
+        ("version", value(1u64)), ("name", string("OrderA")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array(sources_a.clone())),
+        ("scenes", array([
+            card_scene.clone(),
+            object([("id", string("safe")), ("items", array([
+                object([("source", string("link0")), ("visible", value(false))]),
+                object([("scene", string("card"))]),
+            ]))]),
+        ])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let shallow_first_doc = object([
+        ("version", value(1u64)), ("name", string("OrderB")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array(sources_a)),
+        ("scenes", array([
+            card_scene,
+            object([("id", string("safe")), ("items", array([
+                object([("scene", string("card"))]),
+                object([("source", string("link0")), ("visible", value(false))]),
+            ]))]),
+        ])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let deep_first = from_setup(deep_first_doc)?
+    let shallow_first = from_setup(shallow_first_doc)?
+    let d1 = collect_cover_deps(deep_first)
+    let d2 = collect_cover_deps(shallow_first)
+    assert !d1.truncated && !d2.truncated
+    assert d1.scenes == d2.scenes && d1.sources == d2.sources && d1.data_keys == d2.data_keys
+    assert cover_uses_source(deep_first, "card-art")
+    assert cover_uses_source(deep_first, "card-label")
+    assert cover_data_keys(deep_first) == .Some(["cover.deep"])
+    assert (try authorize_cover_data(mcp, true, deep_first, ["cover.deep"])) is .Err(e) && e.code == NOT_PERMITTED
+
+    for patch in [
+        r#"{"sources":[{"id":"card-art","kind":"image","color":null,"path":"/private/slide.png"}]}"#,
+        r#"{"sources":[{"id":"card-art","filters":[{"id":"cc","kind":"color_correction","opacity":1}]}]}"#,
+    ] {
+        let after = from_setup(setup_patch(deep_first_doc, parse_json(patch)?))?
+        assert (try authorize_cover_commit(mcp, true, deep_first, after)) is .Err(e) && e.code == NOT_PERMITTED
+        authorize_cover_commit(person, true, deep_first, after)?
+    }
+
+    // 2. Deep disabled source_mask chain reaching a masked source whose mask_scene is edited.
+    let sources_b: Vec<std.json.Value> = [
+        object([("id", string("blue")), ("kind", string("color")), ("color", string("#2030ee"))]),
+        object([("id", string("slide")), ("kind", string("image")), ("path", string("/private/slide.png"))]),
+        object([("id", string("white")), ("kind", string("color")), ("color", string("#ffffff")),
+            ("filters", array([object([("kind", string("source_mask")), ("mask_scene", string("matte"))])]))]),
+    ]
+    for i in 0..80u64 {
+        let next_id = if i < 79 { "ml${i + 1}" } else { "white" }
+        sources_b.push(object([("id", string("ml$i")), ("kind", string("color")), ("color", string("#ffffff")),
+            ("filters", array([object([("kind", string("source_mask")), ("enabled", value(false)), ("mask_source", string(next_id))])]))]))
+    }
+    let mask_doc = object([
+        ("version", value(1u64)), ("name", string("MaskChain")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array(sources_b)),
+        ("scenes", array([
+            object([("id", string("matte")), ("items", array([object([("source", string("blue"))])]))]),
+            object([("id", string("safe")), ("items", array([
+                object([("source", string("ml0")), ("visible", value(false))]),
+                object([("source", string("white"))]),
+            ]))]),
+        ])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let mask_before = from_setup(mask_doc)?
+    let mask_after = from_setup(setup_patch(mask_doc, parse_json(r#"{"scenes":[{"id":"matte","items":[{"source":"slide"}]}]}"#)?))?
+    assert (try authorize_cover_commit(mcp, true, mask_before, mask_after)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // 3. Cyclic scene and source_mask references terminate linearly and still protect downstream sources.
+    let cyc_doc = parse_json(r##"{
+        "version": 1, "name": "Cycle",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [
+            {"id": "a", "kind": "color", "color": "#111111", "filters": [{"kind": "source_mask", "enabled": false, "mask_source": "b"}]},
+            {"id": "b", "kind": "color", "color": "#222222", "filters": [{"kind": "source_mask", "enabled": false, "mask_source": "a"}, {"kind": "source_mask", "enabled": false, "mask_scene": "leaf"}]},
+            {"id": "hidden_target", "kind": "color", "color": "#2030ee"}
+        ],
+        "scenes": [
+            {"id": "safe", "items": [{"source": "a", "visible": false}, {"scene": "loop"}]},
+            {"id": "loop", "items": [{"scene": "safe"}]},
+            {"id": "leaf", "items": [{"source": "hidden_target"}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let cyc_before = from_setup(cyc_doc)?
+    assert !collect_cover_deps(cyc_before).truncated && cover_uses_source(cyc_before, "hidden_target")
+    let cyc_after = from_setup(setup_patch(cyc_doc, parse_json(r##"{"sources":[{"id":"hidden_target","color":"#ff0000"}]}"##)?))?
+    assert (try authorize_cover_commit(mcp, true, cyc_before, cyc_after)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // 4. Enter/exit keyframe animations, unmuted audio_input sources, and slideshow ordering stay protected and canonical.
+    let extra_refs_doc = parse_json(r##"{
+        "version": 1, "name": "ExtraRefs",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+        "keyframes": [
+            {"id": "enter_kf", "frames": [{"at": 0, "opacity": 0}, {"at": 1, "opacity": 1}]},
+            {"id": "exit_kf", "frames": [{"at": 0, "opacity": 1}, {"at": 1, "opacity": 0}]}
+        ],
+        "sources": [
+            {"id": "blue", "kind": "color", "color": "#2030ee"},
+            {"id": "line_in", "kind": "audio_input", "audio": {"muted": false}},
+            {"id": "s_b", "kind": "slideshow", "files": ["/b.png"]},
+            {"id": "s_a", "kind": "slideshow", "files": ["/a.png"]}
+        ],
+        "scenes": [
+            {"id": "safe", "items": [
+                {"source": "blue", "enter": {"keyframes": "enter_kf", "duration_ms": 200}, "exit": {"keyframes": "exit_kf", "duration_ms": 200}},
+                {"source": "s_b"},
+                {"source": "s_a"}
+            ]}
+        ],
+        "cover": {"scene": "safe", "mute": false}
+    }"##)?
+    let extra_before = from_setup(extra_refs_doc)?
+    assert collect_cover_deps(extra_before).slideshows == ["s_a", "s_b"]
+    assert cover_uses_source(extra_before, "line_in")
+    for patch in [
+        r#"{"keyframes":[{"id":"enter_kf","frames":[{"at":0,"opacity":0.5}]}]}"#,
+        r#"{"keyframes":[{"id":"exit_kf","frames":[{"at":0,"opacity":0.5}]}]}"#,
+        r#"{"sources":[{"id":"line_in","audio":{"gain_db":6}}]}"#,
+    ] {
+        let after = from_setup(setup_patch(extra_refs_doc, parse_json(patch)?))?
+        assert (try authorize_cover_commit(mcp, true, extra_before, after)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // 5. Wide layered Cover DAG (8 levels x 8 parallel edges = 8^8 paths) completes linearly and protects leaf.
+    let dag_scenes: Vec<std.json.Value> = []
+    for lv in 0..8u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(object([("scene", string("d${lv + 1}")), ("visible", value(false))]))
+        }
+        dag_scenes.push(object([("id", string("d$lv")), ("items", array(refs))]))
+    }
+    dag_scenes.push(object([("id", string("d8")), ("items", array([object([("source", string("leaf"))])]))]))
+    let dag_doc = object([
+        ("version", value(1u64)), ("name", string("WideDag")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("leaf")), ("kind", string("color")), ("color", string("#2030ee"))])])),
+        ("scenes", array(dag_scenes)),
+        ("cover", object([("scene", string("d0"))])),
+    ])
+    let dag_before = from_setup(dag_doc)?
+    assert !collect_cover_deps(dag_before).truncated && cover_uses_source(dag_before, "leaf")
+    let dag_after = from_setup(setup_patch(dag_doc, parse_json(r##"{"sources":[{"id":"leaf","color":"#ee2020"}]}"##)?))?
+    assert (try authorize_cover_commit(mcp, true, dag_before, dag_after)) is .Err(e) && e.code == NOT_PERMITTED
+}
+
+test "cover guard fails closed when item nesting, graph node, or JSON depth limits are exceeded" {
+    let mcp = Caller.LocalMcp { client: "agent" }
+    let person = Caller.LocalPerson { by: "cli" }
+
+    // 1. Item children nesting beyond MAX_COVER_ITEM_DEPTH fails closed everywhere.
+    let nested = object([("source", string("leaf"))])
+    for _ in 0..(MAX_COVER_ITEM_DEPTH + 2) {
+        nested = object([("children", array([nested]))])
+    }
+    let deep_items_doc = object([
+        ("version", value(1u64)), ("name", string("DeepChildren")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("leaf")), ("kind", string("color")), ("color", string("#2030ee"))])])),
+        ("scenes", array([object([("id", string("safe")), ("items", array([nested]))])])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let deep_items = from_setup(deep_items_doc)?
+    assert collect_cover_deps(deep_items).truncated
+    assert cover_uses_source(deep_items, "any_source")
+    assert cover_data_keys(deep_items).is_none()
+    assert (try authorize_cover_data(mcp, true, deep_items, ["unrelated.key"])) is .Err(e) && e.code == NOT_PERMITTED
+    // Equal over-limit setups must still be refused for restricted callers, never compared equal.
+    assert (try authorize_cover_commit(mcp, true, deep_items, deep_items)) is .Err(e) && e.code == NOT_PERMITTED
+    authorize_cover_commit(person, true, deep_items, deep_items)?
+    authorize_cover_commit(mcp, false, deep_items, deep_items)?
+
+    // 2. Exceeding MAX_COVER_GRAPH_NODES fails closed.
+    let many_sources: Vec<std.json.Value> = []
+    let count = MAX_COVER_GRAPH_NODES + 8
+    for i in 0..count {
+        let flt = if i + 1 < count {
+            array([object([("kind", string("source_mask")), ("enabled", value(false)), ("mask_source", string("n${i + 1}"))])])
+        } else { array([]) }
+        many_sources.push(object([("id", string("n$i")), ("kind", string("color")), ("color", string("#ffffff")), ("filters", flt)]))
+    }
+    let many_doc = object([
+        ("version", value(1u64)), ("name", string("ManyNodes")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array(many_sources)),
+        ("scenes", array([object([("id", string("safe")), ("items", array([object([("source", string("n0"))])]))])])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let many = from_setup(many_doc)?
+    assert collect_cover_deps(many).truncated
+    assert cover_uses_source(many, "other")
+    assert (try authorize_cover_commit(mcp, true, many, many)) is .Err(e) && e.code == NOT_PERMITTED
+    assert (try authorize_cover_data(mcp, true, many, ["k"])) is .Err(e) && e.code == NOT_PERMITTED
+    authorize_cover_commit(person, true, many, many)?
+
+    // 3. Exceeding MAX_COVER_JSON_DEPTH during canonicalization fails closed.
+    let deep_val = string("leaf")
+    for _ in 0..(MAX_COVER_JSON_DEPTH + 4) {
+        deep_val = object([("nested", deep_val)])
+    }
+    let deep_json_doc = object([
+        ("version", value(1u64)), ("name", string("DeepJson")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("blue")), ("kind", string("color")), ("color", string("#2030ee")), ("extra", deep_val)])])),
+        ("scenes", array([object([("id", string("safe")), ("items", array([object([("source", string("blue"))])]))])])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let deep_json = from_setup(deep_json_doc)?
+    assert !collect_cover_deps(deep_json).truncated
+    assert (try authorize_cover_commit(mcp, true, deep_json, deep_json)) is .Err(e) && e.code == NOT_PERMITTED
+    authorize_cover_commit(person, true, deep_json, deep_json)?
+
+    // 4. Exceeding MAX_COVER_JSON_DEPTH during picture-slot scan in an unrelated scene fails closed when Cover uses a picture.
+    let deep_pic_node = object([("source", string("pic"))])
+    for _ in 0..(MAX_COVER_JSON_DEPTH + 4) {
+        deep_pic_node = object([("wrap", deep_pic_node)])
+    }
+    let deep_pic_doc = object([
+        ("version", value(1u64)), ("name", string("DeepPic")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(20u64))])),
+        ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("pic")), ("kind", string("image")), ("path", string("/assets/card.png"))])])),
+        ("scenes", array([
+            object([("id", string("safe")), ("items", array([object([("source", string("pic"))])]))]),
+            object([("id", string("other")), ("items", array([deep_pic_node]))]),
+        ])),
+        ("cover", object([("scene", string("safe"))])),
+    ])
+    let deep_pic = from_setup(deep_pic_doc)?
+    assert (try authorize_cover_commit(mcp, true, deep_pic, deep_pic)) is .Err(e) && e.code == NOT_PERMITTED
+    authorize_cover_commit(person, true, deep_pic, deep_pic)?
 }
 
 test "cover commit guard blocks restricted changes to cover output while allowing unrelated edits" {
@@ -624,7 +1651,7 @@ test "cover commit guard blocks restricted changes to cover output while allowin
     assert cover_uses_source(before, "music") && cover_uses_source(before, "label")
     assert !cover_uses_source(before, "red") && !cover_uses_source(before, "mic") && !cover_uses_source(before, "card")
     let keys = cover_data_keys(before)
-    assert keys == ["cover.line", "cover.sub"]
+    assert keys == .Some(["cover.line", "cover.sub"])
 
     // Restricted changes that alter Cover visuals, nested graphs, masks, canvas overrides, keyframes, audio,
     // integer-vs-fractional tokens, or null shadowing must fail.
@@ -769,6 +1796,46 @@ test "cover commit guard blocks restricted changes to cover output while allowin
         assert (try authorize_cover_commit(caller, true, tr_before, tr_override)) is .Err(e) && e.code == NOT_PERMITTED
     }
 
+    // A canvas whose id is "canvases" stores its direct layout at scene.canvases.items and must be walked.
+    let cv_raw = parse_json(r##"{
+        "version": 1, "name": "CanvasesId",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "canvases": [{"id": "canvases", "width": 180, "height": 320, "fps": 20}],
+        "keyframes": [{"id": "cv_kf", "frames": [{"at": 0, "opacity": 1}]}],
+        "sources": [
+            {"id": "blue", "kind": "color", "color": "#2030ee"},
+            {"id": "decoy", "kind": "color", "color": "#2030ee"}
+        ],
+        "scenes": [{
+            "id": "safe",
+            "items": [{"source": "blue"}],
+            "canvases": {
+                "items": [
+                    {"source": "decoy", "animations": [{"keyframes": "cv_kf", "duration_ms": 500}]},
+                    {"content": {"kind": "text", "data": "cover.canvases"}}
+                ]
+            }
+        }],
+        "cover": {"scene": "safe"},
+        "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
+    }"##)?
+    let cv_before = from_setup(cv_raw)?
+    assert cover_uses_source(cv_before, "decoy")
+    assert cover_data_keys(cv_before) == .Some(["cover.canvases"])
+    for patch in [
+        r#"{"sources":[{"id":"decoy","kind":"image","color":null,"path":"/assets/card.png"}]}"#,
+        r#"{"keyframes":[{"id":"cv_kf","frames":[{"at":0,"opacity":0}]}]}"#,
+    ] {
+        let cv_after = from_setup(setup_patch(cv_raw, parse_json(patch)?))?
+        authorize_cover_commit(person, true, cv_before, cv_after)?
+        for caller in restricted {
+            assert (try authorize_cover_commit(caller, true, cv_before, cv_after)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+    }
+    for caller in restricted {
+        assert (try authorize_cover_data(caller, true, cv_before, ["cover.canvases"])) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
     // Exhausting the eight media clip slots when Cover uses media is refused for restricted callers.
     let flood_sources: Vec<std.json.Value> = []
     for i in 0..8 {
@@ -826,4 +1893,212 @@ test "cover commit guard blocks restricted changes to cover output while allowin
         assert (try authorize_cover_commit(caller, true, black, attached)) is .Err(e) && e.code == NOT_PERMITTED
         assert (try authorize_cover_commit(caller, true, black, black_obj)) is .Err(e) && e.code == NOT_PERMITTED
     }
+
+    // Adding 32 filter files on non-Cover sources cannot exhaust filter slots while Cover uses one.
+    let filt_base_doc = setup_patch(base, parse_json(
+        r#"{"sources":[{"id":"blue","filters":[{"kind":"image_mask","enabled":true,"path":"/assets/cov.png"}]}]}"#
+    )?)
+    let filt_before = from_setup(filt_base_doc)?
+    let filt_sources: Vec<std.json.Value> = []
+    for k in 0..32u64 {
+        filt_sources.push(object([
+            ("id", string("fsrc-$k")), ("kind", string("color")),
+            ("filters", array([object([("kind", string("lut")), ("path", string("/assets/l-$k.cube"))])])),
+        ]))
+    }
+    let filt_flooded = from_setup(setup_patch(filt_base_doc, object([("sources", array(filt_sources))])))?
+    for caller in restricted {
+        assert (try authorize_cover_commit(caller, true, filt_before, filt_flooded)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // Exceeding the 32-voice audio mixer cap while Cover has audio is refused for restricted callers.
+    let tone_flood: Vec<std.json.Value> = []
+    for i in 0..32 {
+        tone_flood.push(object([("id", string("tone-$i")), ("kind", string("tone"))]))
+    }
+    let audio_flooded = from_setup(setup_patch(base, object([("sources", array(tone_flood))])))?
+    for caller in restricted {
+        assert (try authorize_cover_commit(caller, true, before, audio_flooded)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+}
+
+test "slideshow display policy scales linearly on wide DAGs and cycles while preserving nested sizing" {
+    // 7-level x 8-wide hidden DAG plus a nested scaled chain with radius propagation.
+    let scenes: Vec<std.json.Value> = [
+        object([("id", string("main")), ("items", array([
+            object([("source", string("s1")), ("rect", object([("width", value(160u64)), ("height", value(90u64))]))]),
+            object([("scene", string("scaled")), ("rect", object([("width", value(400u64)), ("height", value(200u64))])), ("style", object([("radius", value(8u64))]))]),
+        ]))]),
+        object([("id", string("scaled")), ("items", array([
+            object([("source", string("s2")), ("style", object([("transform", object([("scale", value(2.0f64))]))]))]),
+        ]))]),
+        object([("id", string("mscene")), ("items", array([
+            object([("source", string("s3"))]),
+        ]))]),
+    ]
+    for lv in 0..7u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(object([("scene", string("nest${lv + 1}")), ("visible", value(false)),
+                ("rect", object([("x", value(0u64)), ("y", value(0u64)), ("width", value(320u64)), ("height", value(180u64))]))]))
+        }
+        scenes.push(object([("id", string("nest$lv")), ("items", array(refs))]))
+    }
+    scenes.push(object([("id", string("nest7")), ("items", array([
+        object([("source", string("s1")), ("visible", value(false)), ("rect", object([("width", value(640u64)), ("height", value(360u64))]))]),
+    ]))]))
+    let doc = object([
+        ("version", value(1u64)), ("name", string("slide-dag")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([
+            object([("id", string("s1")), ("kind", string("slideshow")), ("files", array([string("/a.png")]))]),
+            object([("id", string("s2")), ("kind", string("slideshow")), ("files", array([string("/b.png")]))]),
+            object([("id", string("s3")), ("kind", string("slideshow")), ("files", array([string("/c.png")]))]),
+            object([("id", string("masked")), ("kind", string("color")), ("filters", array([
+                object([("kind", string("source_mask")), ("mask_scene", string("mscene"))]),
+            ]))]),
+        ])),
+        ("scenes", array(scenes)),
+    ])
+    let setup = from_setup(doc)?
+    let batch = slideshow_display_policies(setup, ["s1", "s2", "s3"])
+    assert batch.len() == 3
+    // s1 sees 640x360 through nest7 without single-fade requirements.
+    assert batch[0] == (640u32, 360u32, false)
+    // s2 inherits 400x200 from scaled parent, multiplied by scale 2.0 => 800x400, plus parent radius => single.
+    assert batch[1] == (800u32, 400u32, true)
+    // s3 is used inside mscene referenced by source_mask => single.
+    assert batch[2] == (320u32, 180u32, true)
+    assert slideshow_display_policy(setup, "s1") == batch[0]
+    assert slideshow_display_policy(setup, "s2") == batch[1]
+    assert slideshow_display_policy(setup, "s3") == batch[2]
+
+    // Unvalidated cyclic graph finishes immediately without stalling.
+    let cyc_refs: Vec<std.json.Value> = []
+    for _ in 0..10u64 { cyc_refs.push(object([("scene", string("loop")), ("visible", value(false))])) }
+    let cyc_doc = object([
+        ("version", value(1u64)), ("name", string("slide-cyc")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("s1")), ("kind", string("slideshow")), ("files", array([string("/a.png")]))])])),
+        ("scenes", array([
+            object([("id", string("main")), ("items", array([object([("source", string("s1"))])]))]),
+            object([("id", string("loop")), ("items", array(cyc_refs))]),
+        ])),
+    ])
+    let cyc_setup = from_setup(cyc_doc)?
+    assert slideshow_display_policy(cyc_setup, "s1") == (320u32, 180u32, false)
+}
+
+test "slideshow display policy matches nested canvas, children, filter, ISO, mask, and parallel-edge semantics" {
+    let doc = parse_json(r##"{
+        "version": 1, "name": "equiv",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "vertical": {"width": 180, "height": 320, "fps": 30},
+        "canvases": [{"id": "square", "width": 500, "height": 500, "fps": 30}],
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}, "iso": {"enabled": true, "sources": ["s_iso"]}},
+        "sources": [
+            {"id": "s_vert", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_grp", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_crop", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_flt", "kind": "slideshow", "files": ["/a.png"], "filters": [{"kind": "color_correction", "enabled": true}]},
+            {"id": "s_px", "kind": "slideshow", "files": ["/a.png"], "filters": [{"kind": "crop_pad", "enabled": true}]},
+            {"id": "s_dis", "kind": "slideshow", "files": ["/a.png"], "filters": [{"kind": "crop_pad", "enabled": false}]},
+            {"id": "s_iso", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_msrc", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_mnest", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_par", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "s_unused", "kind": "slideshow", "files": ["/a.png"]},
+            {"id": "carrier1", "kind": "color", "filters": [{"kind": "source_mask", "mask_source": "s_msrc"}]},
+            {"id": "carrier2", "kind": "color", "filters": [{"kind": "source_mask", "mask_scene": "m_outer"}]}
+        ],
+        "scenes": [
+            {"id": "main",
+             "items": [
+                 {"source": "s_crop", "rect": {"width": 100, "height": 50}, "crop": {"left": 10}},
+                 {"source": "s_flt", "rect": {"width": 120, "height": 60}},
+                 {"source": "s_px", "rect": {"width": 120, "height": 60}},
+                 {"source": "s_dis", "rect": {"width": 120, "height": 60}},
+                 {"source": "s_iso", "rect": {"width": 100, "height": 50}},
+                 {"source": "s_msrc", "rect": {"width": 100, "height": 50}},
+                 {"scene": "par_child", "rect": {"width": 500, "height": 100}},
+                 {"scene": "par_child", "style": {"transform": {"scale": 2.0}}}
+             ],
+             "vertical": {"items": [
+                 {"scene": "v_inner", "rect": {"width": 180, "height": 320}, "blend": "screen"}
+             ]},
+             "canvases": {"square": {"items": [
+                 {"id": "grp", "blend": "multiply", "children": [{"source": "s_grp"}]}
+             ]}}},
+            {"id": "v_inner", "items": [{"source": "s_vert"}]},
+            {"id": "par_child", "items": [{"source": "s_par"}]},
+            {"id": "m_outer", "items": [{"scene": "m_inner"}]},
+            {"id": "m_inner", "items": [{"source": "s_mnest", "rect": {"width": 100, "height": 50}}]}
+        ]
+    }"##)?
+    let setup = from_setup(doc)?
+    let all = slideshow_display_policies(setup, [
+        "s_vert", "s_grp", "s_crop", "s_flt", "s_px", "s_dis",
+        "s_iso", "s_msrc", "s_mnest", "s_par", "s_unused",
+    ])
+    // s_vert: 320x180 from v_inner root + 180x320 screen from main.vertical => 320x320, single=true.
+    assert all[0] == (320u32, 320u32, true)
+    // s_grp: inherits 500x500 from square canvas inside multiply group => 500x500, single=true.
+    assert all[1] == (500u32, 500u32, true)
+    // s_crop: pixel crop forces full slide size.
+    assert all[2] == (MAX_SLIDESHOW_DIMENSION, MAX_SLIDESHOW_DIMENSION, false)
+    // s_flt: enabled non-pixel filter sets single without expanding size.
+    assert all[3] == (120u32, 60u32, true)
+    // s_px: enabled pixel-space filter forces full slide size and single.
+    assert all[4] == (MAX_SLIDESHOW_DIMENSION, MAX_SLIDESHOW_DIMENSION, true)
+    // s_dis: disabled filter leaves size and single unaffected.
+    assert all[5] == (120u32, 60u32, false)
+    // s_iso: ISO recording raises bounds to at least main canvas size.
+    assert all[6] == (320u32, 180u32, false)
+    // s_msrc: referenced as mask_source => single=true.
+    assert all[7] == (100u32, 50u32, true)
+    // s_mnest: referenced via mask_scene -> 1-level nested scene => single=true.
+    assert all[8] == (100u32, 50u32, true)
+    // s_par: parallel edges 500x100 and (320*2)x(180*2)=640x360 => max 640x360.
+    assert all[9] == (640u32, 360u32, false)
+    // s_unused: not placed anywhere => falls back to main canvas size.
+    assert all[10] == (320u32, 180u32, false)
+
+    // Cyclic unvalidated self-edge with scale > 1 saturates cleanly without looping.
+    let scale_cyc = from_setup(parse_json(r#"{
+        "version": 1, "name": "scyc",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "s1", "kind": "slideshow", "files": ["/a.png"]}],
+        "scenes": [{"id": "loop", "items": [
+            {"scene": "loop", "style": {"transform": {"scale": 2.0}}},
+            {"source": "s1"}
+        ]}]
+    }"#)? )?
+    assert slideshow_display_policy(scale_cyc, "s1") == (MAX_SLIDESHOW_DIMENSION, MAX_SLIDESHOW_DIMENSION, false)
+
+    // Hidden alignment-guide mask arrangements stay linear and preserve slideshow display policy.
+    let guide_doc = parse_json(r##"{
+        "version": 1, "name": "guide-slide",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [
+            {"id": "shape", "kind": "color"},
+            {"id": "slides", "kind": "slideshow", "files": ["/a.png"],
+             "filters": [{"kind": "source_mask", "mask_scene": "matte"}]}
+        ],
+        "scenes": [
+            {"id": "main", "items": [{"source": "slides", "rect": {"width": 240, "height": 135}}]},
+            {"id": "matte", "items": [
+                {"source": "shape"},
+                {"scene": "main", "visible": false, "rect": {"width": 400, "height": 225}},
+                {"source": "slides", "visible": false, "rect": {"width": 160, "height": 90}}
+            ]}
+        ]
+    }"##)?
+    let guide_setup = from_setup(guide_doc)?
+    assert validate(guide_setup).is_empty()
+    assert slideshow_display_policy(guide_setup, "slides") == (240u32, 135u32, true)
+    let _ = collect_cover_deps(guide_setup)
 }

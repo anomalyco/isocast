@@ -1,0 +1,2820 @@
+namespace isocastd_core
+
+// Scene transitions for the Blood daemon: fade, swipe, slide, fade_to_color,
+// luma_wipe (12 built-in patterns + external off-RT decoded mask image),
+// stinger (video + alpha / side-by-side or stacked matte + program audio),
+// move (via motion.blood with live incoming scene) and keyframes, with
+// universal freeze_before and seamless mid-flight interruption.
+
+priv const TR_CUT: u8 = 0
+priv const TR_FADE: u8 = 1
+priv const TR_SWIPE: u8 = 2
+priv const TR_SLIDE: u8 = 3
+priv const TR_FADE_TO_COLOR: u8 = 4
+priv const TR_LUMA_WIPE: u8 = 5
+priv const TR_STINGER: u8 = 6
+priv const TR_MOVE: u8 = 7
+priv const TR_KEYFRAMES: u8 = 8
+
+priv const DIR_LEFT: u8 = 0
+priv const DIR_RIGHT: u8 = 1
+priv const DIR_UP: u8 = 2
+priv const DIR_DOWN: u8 = 3
+
+priv const TRANSITION_CANVAS_BANK: u16 = 19150
+priv const TRANSITION_MEDIA_BANK: u16 = 19160
+priv const TRANSITION_WIPE_BANK: u16 = 19170
+priv const TRANSITION_CLIP_BASE: u32 = 8
+priv const TRANSITION_CLIP_SLOTS: u64 = 8
+priv const TRANSITION_STILL_BASE: u32 = 64
+priv const TRANSITION_WIPE_SLOTS: u64 = 8
+priv const MAX_TRANSITION_MS: u64 = 10000
+priv const MAX_STINGER_MS: u64 = 300000
+priv const MAX_PROBE_FILE_BYTES: u64 = 4294967296
+priv const MAX_PROBE_BOX_BYTES: u64 = 8388608
+priv const MAX_PROBE_SCAN_BYTES: u64 = 4294967296
+priv const DEMAND_WAIT_TICKS: u64 = 21168000 // 150 ms
+
+@derive(Copy)
+priv struct StingerCue {
+    slot: u32 = 0,
+    start: i64 = 0,
+    len: u64 = 0,
+}
+
+priv enum WipeReply {
+    WipeOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64 },
+    WipeErr { slot: u64, seq: u64 },
+    StingerProbed { seq: u64, path: str, duration_ms: Option<u64> },
+}
+
+priv fn drop_wipe_reply_still(reply: WipeReply) needs { Host } {
+    if reply is .WipeOk { still_id, .. } && still_id != 0 {
+        Host.still_drop(still_id)
+    }
+}
+
+priv fn drain_stopped_wipes(b: Bridge) needs { Host } {
+    while b.wipe_done.try_recv() is .Ok(reply) {
+        drop_wipe_reply_still(reply)
+    }
+}
+
+priv fn next_monotonic_gen() -> u32 {
+    (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+}
+
+priv struct TransitionSpec {
+    kind: u8 = TR_CUT,
+    direction: u8 = DIR_LEFT,
+    swipe_in: bool = true,
+    pattern: u8 = 0,
+    invert: bool = false,
+    has_matte: bool = false,
+    matte_stacked: bool = false,
+    matte_invert: bool = false,
+    probe_pending: bool = false,
+    easing: layout.Easing = .Linear,
+    color_r: f32 = 0.0,
+    color_g: f32 = 0.0,
+    color_b: f32 = 0.0,
+    switch_point: f32 = 50.0,
+    softness: f32 = 0.03,
+    cut_point_ms: i64 = -1,
+    file: [u8; 512] = [0; 512],
+    file_len: u64 = 0,
+    exit_id: [u8; 128] = [0; 128],
+    exit_len: u64 = 0,
+    enter_id: [u8; 128] = [0; 128],
+    enter_len: u64 = 0,
+}
+
+priv fn spec_file(tr: TransitionSpec) -> str {
+    if tr.file_len == 0 || tr.file_len > tr.file.len() { return "" }
+    std.text.from_utf8_slice(tr.file[0..tr.file_len]) ?? ""
+}
+
+priv fn spec_exit(tr: TransitionSpec) -> str {
+    if tr.exit_len == 0 || tr.exit_len > tr.exit_id.len() { return "" }
+    std.text.from_utf8_slice(tr.exit_id[0..tr.exit_len]) ?? ""
+}
+
+priv fn spec_enter(tr: TransitionSpec) -> str {
+    if tr.enter_len == 0 || tr.enter_len > tr.enter_id.len() { return "" }
+    std.text.from_utf8_slice(tr.enter_id[0..tr.enter_len]) ?? ""
+}
+
+priv fn parse_direction(name: str) -> u8 {
+    match name {
+        "right" => DIR_RIGHT,
+        "up" => DIR_UP,
+        "down" => DIR_DOWN,
+        _ => DIR_LEFT,
+    }
+}
+
+priv fn dir_vec(dir: u8) -> (f32, f32) {
+    if dir == DIR_RIGHT { return (1.0f32, 0.0f32) }
+    if dir == DIR_UP { return (0.0f32, -1.0f32) }
+    if dir == DIR_DOWN { return (0.0f32, 1.0f32) }
+    (-1.0f32, 0.0f32)
+}
+
+priv fn parse_luma_pattern(name: str) -> u8 {
+    match name {
+        "vertical" => 1,
+        "diagonal" => 2,
+        "barn_door_horizontal" => 3,
+        "barn_door_vertical" => 4,
+        "box" => 5,
+        "circle" => 6,
+        "diamond" => 7,
+        "clock" => 8,
+        "blinds_horizontal" => 9,
+        "blinds_vertical" => 10,
+        "checkerboard" => 11,
+        _ => 0,
+    }
+}
+
+// --- Lexical path normalization and one-time local selection resolution ---
+
+priv fn transition_ext_allowed(path: str, os: str, stinger: bool) -> bool {
+    let low = path.ascii_lower_str()
+    if !stinger {
+        return low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") ||
+            low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".bmp") ||
+            low.ends_with(".tga") || low.ends_with(".svg")
+    }
+    if low.ends_with(".mov") || low.ends_with(".mp4") || low.ends_with(".m4v") { return true }
+    if os == "linux" && (low.ends_with(".webm") || low.ends_with(".mkv")) { return true }
+    false
+}
+
+// Pure lexical normalization only: never calls Fs.resolve. Local callers
+// resolve symlinks once at selection time (selected_clips / prepare_switch_transition).
+priv fn transition_path(raw: str, cfg: Settings, stinger: bool) -> str {
+    let path = picture_path(raw, cfg)
+    if path.is_empty() || !transition_ext_allowed(path, cfg.os, stinger) { return "" }
+    path
+}
+
+priv fn record_transition_obj(v: std.json.Value, cfg: Settings, mut images: Vec<str>, mut stingers: Vec<str>) {
+    if !v.is_object() { return }
+    let kind = isocast.proto.text(v, "kind", "")
+    if kind == "luma_wipe" {
+        let p = transition_path(isocast.proto.text(v, "image", ""), cfg, false)
+        if !p.is_empty() && !images.contains(p) { images.push(p) }
+    } else if kind == "stinger" {
+        let p = transition_path(isocast.proto.text(v, "file", ""), cfg, true)
+        if !p.is_empty() && !stingers.contains(p) { stingers.push(p) }
+    }
+}
+
+priv fn setup_transition_files(setup: isocast.proto.Setup, cfg: Settings) -> (Vec<str>, Vec<str>) {
+    let images: Vec<str> = []
+    let stingers: Vec<str> = []
+    record_transition_obj(isocast.proto.get(setup.raw, "transition"), cfg, mut images, mut stingers)
+    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        record_transition_obj(isocast.proto.get(sc, "transition"), cfg, mut images, mut stingers)
+        let from = isocast.proto.get(sc, "transition_from")
+        if from is .Object { values, .. } {
+            for i in 0..values.len() { record_transition_obj(values.get(i), cfg, mut images, mut stingers) }
+        }
+    }
+    let presets = isocast.proto.get(setup.raw, "transition_presets")
+    if presets is .Object { values, .. } {
+        for i in 0..values.len() { record_transition_obj(values.get(i), cfg, mut images, mut stingers) }
+    }
+    let hotkeys = isocast.proto.get(setup.raw, "hotkeys")
+    if hotkeys is .Object { values, .. } {
+        for i in 0..values.len() {
+            let args = isocast.proto.get(values.get(i), "args")
+            record_transition_obj(isocast.proto.get(args, "transition"), cfg, mut images, mut stingers)
+        }
+    }
+    (images, stingers)
+}
+
+priv fn collect_one_known_transition(v: std.json.Value, mut known_images: Vec<str>, mut known_files: Vec<str>) {
+    if !v.is_object() { return }
+    let img = isocast.proto.text(v, "image", "")
+    if !img.is_empty() && !known_images.contains(img) { known_images.push(img) }
+    let f = isocast.proto.text(v, "file", "")
+    if !f.is_empty() && !known_files.contains(f) { known_files.push(f) }
+}
+
+priv fn collect_known_transition_paths(doc: std.json.Value, mut known_images: Vec<str>, mut known_files: Vec<str>) {
+    collect_one_known_transition(isocast.proto.get(doc, "transition"), mut known_images, mut known_files)
+    for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+        collect_one_known_transition(isocast.proto.get(sc, "transition"), mut known_images, mut known_files)
+        let from = isocast.proto.get(sc, "transition_from")
+        if from is .Object { values, .. } {
+            for i in 0..values.len() { collect_one_known_transition(values.get(i), mut known_images, mut known_files) }
+        }
+    }
+    let presets = isocast.proto.get(doc, "transition_presets")
+    if presets is .Object { values, .. } {
+        for i in 0..values.len() { collect_one_known_transition(values.get(i), mut known_images, mut known_files) }
+    }
+    let hotkeys = isocast.proto.get(doc, "hotkeys")
+    if hotkeys is .Object { values, .. } {
+        for i in 0..values.len() {
+            collect_one_known_transition(isocast.proto.get(isocast.proto.get(values.get(i), "args"), "transition"), mut known_images, mut known_files)
+        }
+    }
+}
+
+priv fn has_transition_media(doc: std.json.Value) -> bool {
+    let images: Vec<str> = []
+    let files: Vec<str> = []
+    collect_known_transition_paths(doc, mut images, mut files)
+    !images.is_empty() || !files.is_empty()
+}
+
+priv fn resolve_transition_obj(
+    v: std.json.Value,
+    known_images: Vec<str>,
+    known_files: Vec<str>,
+    cfg: Settings,
+    roots: [str],
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
+    if !v.is_object() { return (v.clone(), false) }
+    let out = v.clone()
+    let changed = false
+    if isocast.proto.get(out, "image").as_str() is .Some(raw) && !raw.is_empty() && !known_images.contains(raw) {
+        let expanded = picture_path(raw, cfg)
+        if !expanded.is_empty() {
+            if selected_file(expanded, cfg, roots, true) is .Some(target) {
+                if target != raw && !picture_path(target, cfg).is_empty() &&
+                   ((try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind is .File) {
+                    out = assigned(out, "image", isocast.proto.string(target))
+                    changed = true
+                }
+            }
+        }
+    }
+    if isocast.proto.get(out, "file").as_str() is .Some(raw) && !raw.is_empty() && !known_files.contains(raw) {
+        let expanded = picture_path(raw, cfg)
+        if !expanded.is_empty() {
+            if selected_file(expanded, cfg, roots, false) is .Some(target) {
+                if target != raw && !picture_path(target, cfg).is_empty() &&
+                   ((try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind is .File) {
+                    out = assigned(out, "file", isocast.proto.string(target))
+                    changed = true
+                }
+            }
+        }
+    }
+    (out, changed)
+}
+
+priv fn resolve_doc_transitions(
+    before: std.json.Value,
+    doc: std.json.Value,
+    cfg: Settings,
+    roots: [str],
+) -> std.json.Value needs { std.sys.Fs } {
+    if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
+    let known_images: Vec<str> = []
+    let known_files: Vec<str> = []
+    collect_known_transition_paths(before, mut known_images, mut known_files)
+    let out = doc.clone()
+    let top = isocast.proto.get(out, "transition")
+    let (next_top, top_ch) = resolve_transition_obj(top, known_images, known_files, cfg, roots)
+    if top_ch { out = assigned(out, "transition", next_top) }
+
+    let scenes = isocast.proto.items(isocast.proto.get(out, "scenes"))
+    let scenes_ch = false
+    for sc in mut scenes {
+        let (nt, ch) = resolve_transition_obj(isocast.proto.get(sc, "transition"), known_images, known_files, cfg, roots)
+        if ch { sc = assigned(sc, "transition", nt); scenes_ch = true }
+        let from = isocast.proto.get(sc, "transition_from")
+        if from is .Object { keys, values } {
+            let from_ch = false
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                let (nv, vch) = resolve_transition_obj(values.get(i), known_images, known_files, cfg, roots)
+                if vch { from_ch = true }
+                pairs.push((keys.get(i).clone(), nv))
+            }
+            if from_ch {
+                sc = assigned(sc, "transition_from", isocast.proto.object(pairs.view_of()))
+                scenes_ch = true
+            }
+        }
+    }
+    if scenes_ch { out = assigned(out, "scenes", isocast.proto.array(scenes)) }
+
+    let presets = isocast.proto.get(out, "transition_presets")
+    if presets is .Object { keys, values } {
+        let p_ch = false
+        let pairs: Vec<(str, std.json.Value)> = []
+        for i in 0..keys.len() {
+            let (nv, vch) = resolve_transition_obj(values.get(i), known_images, known_files, cfg, roots)
+            if vch { p_ch = true }
+            pairs.push((keys.get(i).clone(), nv))
+        }
+        if p_ch { out = assigned(out, "transition_presets", isocast.proto.object(pairs.view_of())) }
+    }
+
+    let hotkeys = isocast.proto.get(out, "hotkeys")
+    if hotkeys is .Object { keys, values } {
+        let hk_ch = false
+        let pairs: Vec<(str, std.json.Value)> = []
+        for i in 0..keys.len() {
+            let row = values.get(i).clone()
+            let args = isocast.proto.get(row, "args")
+            let tr = isocast.proto.get(args, "transition")
+            let (nt, vch) = resolve_transition_obj(tr, known_images, known_files, cfg, roots)
+            if vch {
+                let next_args = assigned(args, "transition", nt)
+                row = assigned(row, "args", next_args)
+                hk_ch = true
+            }
+            pairs.push((keys.get(i).clone(), row))
+        }
+        if hk_ch { out = assigned(out, "hotkeys", isocast.proto.object(pairs.view_of())) }
+    }
+    out
+}
+
+priv fn effective_switch_transition(s: Server, req: isocast.proto.Request) -> std.json.Value {
+    let explicit = isocast.proto.get(req.params, "transition")
+    if explicit.is_object() { return explicit }
+    let target = if req.method == "take" { s.ctl.preview.clone() } else { isocast.proto.text(req.params, "scene", "") }
+    let transition = s.ctl.setup.transition.clone()
+    for sc in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes")) {
+        if isocast.proto.text(sc, "id", "") != target { continue }
+        if (try sc.get("transition")) is .Ok(v) { transition = v.clone() }
+        let overrides = isocast.proto.get(sc, "transition_from")
+        if (try overrides.get(s.ctl.scene)) is .Ok(v) { transition = v.clone() }
+    }
+    transition
+}
+
+// Authorize and (for local person only) resolve once any per-call transition
+// files BEFORE dispatch to handle_rpc. Never does blocking file probing on
+// the control thread so Cover cannot be delayed; rejects known-unreadable
+// stingers before they are written to the manifest.
+priv fn prepare_switch_transition(
+    s: Server,
+    caller: isocast.proto.Caller,
+    mut req: isocast.proto.Request,
+) needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let tr = isocast.proto.get(req.params, "transition")
+    if tr.is_object() {
+        let stored = [path.clone() for (_, path) in isocast.proto.media_files(s.ctl.setup.raw)?]
+        if caller is .LocalPerson { .. } {
+            if s.cfg.os == "macos" || s.cfg.os == "linux" {
+                let (next_tr, ch) = resolve_transition_obj(tr, stored, stored, s.cfg, s.book.roots.get())
+                if ch { req.params = assigned(req.params, "transition", next_tr) }
+            }
+        } else {
+            for field in ["file", "image"] {
+                let val = isocast.proto.get(tr, field)
+                if val.is_null() { continue }
+                let path = val.as_str() ?? fail isocast.proto.invalid("transition.$field: expected a local file name")
+                if path.is_empty() { continue }
+                if !stored.contains(path) && !allowed_media(s, caller, path) {
+                    fail isocast.proto.denied("transition.$field: expected a regular file in an approved folder")
+                }
+            }
+        }
+    }
+    let canvas = isocast.proto.text(req.params, "canvas", "main")
+    if canvas != "main" { return }
+    let eff = effective_switch_transition(s, req)
+    if eff.is_object() && isocast.proto.text(eff, "kind", "") == "stinger" {
+        let raw = isocast.proto.text(eff, "file", "")
+        let path = transition_path(raw, s.cfg, true)
+        if path.is_empty() {
+            fail isocast.proto.invalid("transition.file: expected a supported local stinger video")
+        }
+        if s.stinger_probed.get_cloned(path) == .Some(-1i64) {
+            fail isocast.proto.invalid("transition.file: stinger video cannot be read")
+        }
+    }
+}
+
+priv fn sync_server_stinger_meta(mut s: Server, b: Bridge) {
+    let rev = b.stinger_rev.load(.Acquire)
+    if rev == s.stinger_rev { return }
+    s.stinger_probed = b.stinger_meta.with { map => map.clone() }
+    s.stinger_rev = rev
+}
+
+// --- Pure-Blood overflow-safe container duration parsers (ISO BMFF + EBML) ---
+
+priv fn box_matches(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off <= data.len() && data.len() - off >= 4 &&
+        data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+priv fn duration_ms_from_ticks(dur: u64, scale: u64) -> Option<u64> {
+    if scale == 0 || dur == 0 { return .None }
+    let q = dur / scale
+    let r = dur % scale
+    if q >= MAX_STINGER_MS / 1000 { return .Some(MAX_STINGER_MS) }
+    let ms = q * 1000 + (r.saturating_mul(1000) + scale / 2) / scale
+    .Some(std.num.clamp(ms, 1u64, MAX_STINGER_MS))
+}
+
+priv fn parse_mvhd_ms(body: [u8]) -> Option<u64> {
+    if body.len() < 20 { return .None }
+    let ver = body[0]
+    if ver == 0 {
+        if body.len() < 20 { return .None }
+        let scale = std.bytes.load_u32_be(body, 12).to_u64()
+        let dur = std.bytes.load_u32_be(body, 16).to_u64()
+        return duration_ms_from_ticks(dur, scale)
+    }
+    if ver == 1 {
+        if body.len() < 32 { return .None }
+        let scale = std.bytes.load_u32_be(body, 20).to_u64()
+        let dur = std.bytes.load_u64_be(body, 24)
+        return duration_ms_from_ticks(dur, scale)
+    }
+    .None
+}
+
+priv fn parse_mdia_ms(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let pos = 0u64
+    let steps = 0u32
+    while pos <= n && n - pos >= 8 && steps < 64 {
+        steps += 1
+        let sz = std.bytes.load_u32_be(data, pos).to_u64()
+        let hdr = 8u64
+        if sz == 1 {
+            if n - pos < 16 { break }
+            sz = std.bytes.load_u64_be(data, pos + 8)
+            hdr = 16
+        } else if sz == 0 {
+            sz = n - pos
+        }
+        if sz < hdr || sz > n - pos { break }
+        // 'mdhd'
+        if box_matches(data, pos + 4, 109, 100, 104, 100) {
+            return parse_mvhd_ms(data[pos + hdr..pos + sz])
+        }
+        pos += sz
+    }
+    .None
+}
+
+priv fn parse_moov_ms(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let pos = 0u64
+    let best = 0u64
+    let steps = 0u32
+    while pos <= n && n - pos >= 8 && steps < 128 {
+        steps += 1
+        let sz = std.bytes.load_u32_be(data, pos).to_u64()
+        let hdr = 8u64
+        if sz == 1 {
+            if n - pos < 16 { break }
+            sz = std.bytes.load_u64_be(data, pos + 8)
+            hdr = 16
+        } else if sz == 0 {
+            sz = n - pos
+        }
+        if sz < hdr || sz > n - pos { break }
+        // 'mvhd'
+        if box_matches(data, pos + 4, 109, 118, 104, 100) {
+            if parse_mvhd_ms(data[pos + hdr..pos + sz]) is .Some(ms) {
+                if ms > best { best = ms }
+            }
+        } else if box_matches(data, pos + 4, 116, 114, 97, 107) {
+            // 'trak' -> search 'mdia'
+            let tpos = pos + hdr
+            let tend = pos + sz
+            let tsteps = 0u32
+            while tpos <= tend && tend - tpos >= 8 && tsteps < 64 {
+                tsteps += 1
+                let tsz = std.bytes.load_u32_be(data, tpos).to_u64()
+                let thdr = 8u64
+                if tsz == 1 {
+                    if tend - tpos < 16 { break }
+                    tsz = std.bytes.load_u64_be(data, tpos + 8)
+                    thdr = 16
+                } else if tsz == 0 {
+                    tsz = tend - tpos
+                }
+                if tsz < thdr || tsz > tend - tpos { break }
+                // 'mdia'
+                if box_matches(data, tpos + 4, 109, 100, 105, 97) {
+                    if parse_mdia_ms(data[tpos + thdr..tpos + tsz]) is .Some(ms) {
+                        if ms > best { best = ms }
+                    }
+                }
+                tpos += tsz
+            }
+        }
+        pos += sz
+    }
+    if best > 0 { .Some(best) } else { .None }
+}
+
+priv fn parse_ebml_info_ms(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let pos = 0u64
+    let scale = 1000000u64
+    let duration: Option<f64> = .None
+    let steps = 0u32
+    while pos < n && steps < 128 {
+        steps += 1
+        let id = mkv.read_vint(data[pos..], .Id) ?? break
+        pos += id.width
+        if pos >= n { break }
+        let sz = mkv.read_vint(data[pos..], .Size) ?? break
+        pos += sz.width
+        if sz.unknown || sz.value > n - pos { break }
+        let body = data[pos..pos + sz.value]
+        if id.value == 0x2ad7b1u64 {
+            let v = mkv.read_uint(body) ?? 0u64
+            if v > 0 { scale = v }
+        } else if id.value == 0x4489u64 {
+            if (try mkv.read_float(body)) is .Ok(d) && d.is_finite() && d > 0.0 {
+                duration = .Some(d)
+            }
+        }
+        pos += sz.value
+    }
+    let .Some(d) = duration else { return .None }
+    let ms = (d * scale.to_f64() / 1000000.0).round()
+    if !ms.is_finite() || ms < 1.0 { return .Some(1u64) }
+    .Some(std.num.clamp(ms.to_u64(), 1u64, MAX_STINGER_MS))
+}
+
+priv fn probe_ebml_bytes(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let pos = 0u64
+    let steps = 0u32
+    while pos < n && steps < 64 {
+        steps += 1
+        let id = mkv.read_vint(data[pos..], .Id) ?? break
+        pos += id.width
+        if pos >= n { break }
+        let sz = mkv.read_vint(data[pos..], .Size) ?? break
+        pos += sz.width
+        if id.value == 0x18538067u64 {
+            let seg_end = if sz.unknown || sz.value > n - pos { n } else { pos + sz.value }
+            let cur = pos
+            let csteps = 0u32
+            while cur < seg_end && csteps < 128 {
+                csteps += 1
+                let cid = mkv.read_vint(data[cur..seg_end], .Id) ?? break
+                cur += cid.width
+                if cur >= seg_end { break }
+                let csz = mkv.read_vint(data[cur..seg_end], .Size) ?? break
+                cur += csz.width
+                if csz.unknown || csz.value > seg_end - cur { break }
+                if cid.value == 0x1549a966u64 {
+                    return parse_ebml_info_ms(data[cur..cur + csz.value])
+                }
+                cur += csz.value
+            }
+            return .None
+        }
+        if sz.unknown || sz.value > n - pos { break }
+        pos += sz.value
+    }
+    .None
+}
+
+priv fn probe_isobmff_bytes(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let pos = 0u64
+    let steps = 0u32
+    while pos <= n && n - pos >= 8 && steps < 128 {
+        steps += 1
+        let sz = std.bytes.load_u32_be(data, pos).to_u64()
+        let hdr = 8u64
+        if sz == 1 {
+            if n - pos < 16 { break }
+            sz = std.bytes.load_u64_be(data, pos + 8)
+            hdr = 16
+        } else if sz == 0 {
+            sz = n - pos
+        }
+        if sz < hdr || sz > n - pos { break }
+        if box_matches(data, pos + 4, 109, 111, 111, 118) {
+            let body_len = sz - hdr
+            if body_len == 0 || body_len > MAX_PROBE_BOX_BYTES { return .None }
+            return parse_moov_ms(data[pos + hdr..pos + sz])
+        }
+        pos += sz
+    }
+    .None
+}
+
+priv fn stream_read_into(
+    handle: i64,
+    mut dst: [u8],
+    halt: Atomic<bool>,
+    stop: Atomic<bool>,
+) -> bool needs { Host } {
+    let off = 0u64
+    while off < dst.len() {
+        if halt.load(.Acquire) || stop.load(.Acquire) { return false }
+        let got = Host.picture_read(handle, mut dst[off..])
+        if got <= 0 { return false }
+        off += got.to_u64()
+    }
+    true
+}
+
+priv fn stream_skip(
+    handle: i64,
+    count: u64,
+    mut pos: u64,
+    file_len: u64,
+    mut scanned: u64,
+    mut scratch: [u8],
+    halt: Atomic<bool>,
+    stop: Atomic<bool>,
+) -> bool needs { Host } {
+    if count > file_len - pos || count > MAX_PROBE_SCAN_BYTES - scanned { return false }
+    let left = count
+    while left > 0 {
+        if halt.load(.Acquire) || stop.load(.Acquire) { return false }
+        let chunk = std.num.min(left, scratch.len())
+        let got = Host.picture_read(handle, mut scratch[0..chunk])
+        if got <= 0 { return false }
+        let n = got.to_u64()
+        left -= n
+        pos += n
+        scanned += n
+    }
+    true
+}
+
+// Atomic no-follow sequential container duration probe using Host.picture_open.
+// Runs exclusively off the control and RT media threads on picture_worker.
+priv fn probe_stinger_host(path: str, halt: Atomic<bool>, stop: Atomic<bool>) -> Option<u64> needs { Host } {
+    if path.is_empty() { return .None }
+    let file_len = 0u64
+    let handle = Host.picture_open(path, MAX_PROBE_FILE_BYTES, mut file_len)
+    if handle < 0 { return .None }
+    defer Host.picture_close(handle)
+    if file_len < 16 { return .None }
+    let head = [0u8; 8]
+    if !stream_read_into(handle, mut head, halt, stop) { return .None }
+    let pos = 8u64
+    let scanned = 8u64
+    // EBML header magic: 0x1A 0x45 0xDF 0xA3
+    if head[0] == 0x1au8 && head[1] == 0x45u8 && head[2] == 0xdfu8 && head[3] == 0xa3u8 {
+        let want = std.num.min(file_len, MAX_PROBE_BOX_BYTES)
+        let buf = Vec.zeroed_u8(want)
+        let bv = buf.view_of_mut()
+        for i in 0u64..8 { bv[i] = head[i] }
+        if want > 8 && !stream_read_into(handle, mut bv[8..want], halt, stop) { return .None }
+        return probe_ebml_bytes(buf.view_of())
+    }
+    // ISO BMFF (.mov / .mp4 / .m4v) top-level box scan with subtraction-safe bounds.
+    let scratch = Vec.zeroed_u8(65536)
+    let first = true
+    let steps = 0u32
+    while steps < 128 {
+        steps += 1
+        let box_start = 0u64
+        if first {
+            box_start = 0
+            first = false
+        } else {
+            if file_len - pos < 8 { break }
+            box_start = pos
+            if !stream_read_into(handle, mut head, halt, stop) { break }
+            pos += 8
+            scanned += 8
+        }
+        let sz = std.bytes.load_u32_be(head, 0).to_u64()
+        let hdr = 8u64
+        if sz == 1 {
+            if file_len - pos < 8 { break }
+            let ext = [0u8; 8]
+            if !stream_read_into(handle, mut ext, halt, stop) { break }
+            pos += 8
+            scanned += 8
+            sz = std.bytes.load_u64_be(ext, 0)
+            hdr = 16
+        } else if sz == 0 {
+            sz = file_len - box_start
+        }
+        if sz < hdr || sz > file_len - box_start { break }
+        let body_len = sz - hdr
+        // 'moov'
+        if box_matches(head, 4, 109, 111, 111, 118) {
+            if body_len == 0 || body_len > MAX_PROBE_BOX_BYTES || body_len > file_len - pos { return .None }
+            let moov = Vec.zeroed_u8(body_len)
+            if !stream_read_into(handle, mut moov.view_of_mut(), halt, stop) { return .None }
+            return parse_moov_ms(moov.view_of())
+        }
+        if !stream_skip(handle, body_len, mut pos, file_len, mut scanned, mut scratch.view_of_mut(), halt, stop) {
+            break
+        }
+    }
+    .None
+}
+
+priv fn copy_into_fixed(src: str, mut dst: [u8]) -> u64 {
+    if src.is_empty() || src.len() > dst.len() { return 0 }
+    std.slice.copy_bytes(mut dst, src)
+}
+
+// Pure transition specification parser (zero filesystem I/O, safe on control thread).
+priv fn parse_transition_spec(
+    transition: std.json.Value,
+    cfg: Settings,
+    probed: std.BTreeMap<str, i64>,
+) -> (TransitionSpec, u64) {
+    let spec = TransitionSpec {}
+    if !transition.is_object() { return (spec, 0u64) }
+    let kind_str = isocast.proto.text(transition, "kind", "cut")
+    let kind = match kind_str {
+        "fade" => TR_FADE,
+        "swipe" => TR_SWIPE,
+        "slide" => TR_SLIDE,
+        "fade_to_color" => TR_FADE_TO_COLOR,
+        "luma_wipe" => TR_LUMA_WIPE,
+        "stinger" => TR_STINGER,
+        "move" => TR_MOVE,
+        "keyframes" => TR_KEYFRAMES,
+        _ => TR_CUT,
+    }
+    if kind == TR_CUT { return (spec, 0u64) }
+    let ms = 0u64
+    if kind == TR_STINGER {
+        let path = transition_path(isocast.proto.text(transition, "file", ""), cfg, true)
+        if path.is_empty() { return (spec, 0u64) }
+        match probed.get_cloned(path) {
+            .Some(v) => {
+                if v <= 0 { return (spec, 0u64) }
+                ms = std.num.clamp(v.to_u64(), 1u64, MAX_STINGER_MS)
+            },
+            .None => {
+                spec.probe_pending = true
+                ms = 0
+            },
+        }
+        spec.file_len = copy_into_fixed(path, mut spec.file)
+        if spec.file_len == 0 { return (TransitionSpec {}, 0u64) }
+        let cut = isocast.proto.get(transition, "cut_point_ms")
+        if cut.as_u64() is .Some(cms) { spec.cut_point_ms = std.num.min(cms, MAX_STINGER_MS).to_i64() }
+        let matte = isocast.proto.get(transition, "matte")
+        if matte.is_object() {
+            spec.has_matte = true
+            spec.matte_stacked = isocast.proto.text(matte, "layout", "side_by_side") == "stacked"
+            spec.matte_invert = isocast.proto.flag(matte, "invert", false)
+        }
+    } else {
+        ms = std.num.min(MAX_TRANSITION_MS, isocast.proto.number(transition, "duration_ms", 300))
+        if ms == 0 { return (spec, 0u64) }
+    }
+    spec.kind = kind
+    let ease_json = isocast.proto.get(transition, "easing")
+    if kind == TR_FADE || kind == TR_LUMA_WIPE {
+        spec.easing = if ease_json.is_null() { layout.Easing.Linear } else { easing(ease_json) }
+    } else if kind == TR_SWIPE || kind == TR_SLIDE || kind == TR_MOVE || kind == TR_KEYFRAMES {
+        spec.easing = if ease_json.is_null() { layout.Easing.EaseInOut } else { easing(ease_json) }
+    }
+    if kind == TR_SWIPE || kind == TR_SLIDE {
+        spec.direction = parse_direction(isocast.proto.text(transition, "direction", "left"))
+        spec.swipe_in = isocast.proto.flag(transition, "swipe_in", true)
+    } else if kind == TR_FADE_TO_COLOR {
+        let col = item_color(isocast.proto.text(transition, "color", "#000000")) ?? compositor.Rgba.black()
+        spec.color_r = col.r
+        spec.color_g = col.g
+        spec.color_b = col.b
+        let sp = isocast.proto.get(transition, "switch_point").as_f64() ?? 50.0
+        spec.switch_point = if sp.is_finite() { std.num.clamp(sp, 0.0, 100.0).to_f32() } else { 50.0f32 }
+    } else if kind == TR_LUMA_WIPE {
+        spec.pattern = parse_luma_pattern(isocast.proto.text(transition, "pattern", "horizontal"))
+        let soft = isocast.proto.get(transition, "softness").as_f64() ?? 0.03
+        spec.softness = if soft.is_finite() { std.num.clamp(soft, 0.0, 1.0).to_f32() } else { 0.03f32 }
+        spec.invert = isocast.proto.flag(transition, "invert", false)
+        let img = transition_path(isocast.proto.text(transition, "image", ""), cfg, false)
+        if !img.is_empty() { spec.file_len = copy_into_fixed(img, mut spec.file) }
+    } else if kind == TR_KEYFRAMES {
+        spec.exit_len = copy_into_fixed(isocast.proto.text(transition, "exit", ""), mut spec.exit_id)
+        spec.enter_len = copy_into_fixed(isocast.proto.text(transition, "enter", ""), mut spec.enter_id)
+    }
+    (spec, ms)
+}
+
+priv fn apply_transition_demand(
+    mut d: Demand,
+    transition: std.json.Value,
+    _setup: isocast.proto.Setup,
+    cfg: Settings,
+    scene_tick: i64,
+    probed: std.BTreeMap<str, i64>,
+) needs { Host } {
+    let (spec, ms) = parse_transition_spec(transition, cfg, probed)
+    d.changed = if scene_tick > 0 { scene_tick } else { ticks() }
+    d.duration_ticks = (mediatime.TICKS_PER_SEC / 1000).to_i64() * ms.to_i64()
+    d.steps = std.num.min(1000u64, isocast.proto.number(isocast.proto.get(transition, "easing"), "steps", 0))
+    d.moving = spec.kind == TR_MOVE
+    d.slide = spec.kind == TR_SLIDE || (spec.kind == TR_KEYFRAMES && spec_enter(spec) == "slide-in-right")
+    d.wipe = spec.kind == TR_LUMA_WIPE
+    d.ease = spec.easing
+    d.stagger = (std.num.min(60000u64, isocast.proto.number(transition, "stagger_ms", 0)) * 141120).to_i64()
+    d.freeze_before = isocast.proto.flag(transition, "freeze_before", false)
+    d.tr = spec
+}
+
+// --- Media-thread transition state, canvas pool, stinger clip pool & wipe still pool ---
+
+priv struct TransitionStinger {
+    path: str = "",
+    has_audio: bool = false,
+    open: bool = false,
+    opening: bool = false,
+    tried_audio: bool = false,
+    waited: bool = false,
+    played: i64 = -1,
+    idle_at: u64 = 0,
+    bound: Option<frame.Token> = .None,
+    last_used: u64 = 0,
+}
+
+priv struct TransitionWipe {
+    path: str = "",
+    seq: u64 = 0,
+    still_id: u64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    ready: bool = false,
+    failed: bool = false,
+    in_flight: bool = false,
+    bound: bool = false,
+    last_used: u64 = 0,
+}
+
+priv struct TransitionState {
+    epoch: u64 = 0,
+    shown_scene: u64 = 0,
+    has_shown: bool = false,
+    from_scene: u64 = 0,
+    began: i64 = 0,
+    cut_changed: i64 = 0,
+    was_active: bool = false,
+    frozen_began: i64 = -1,
+    probed_began: i64 = 0,
+    probed_dur_ticks: i64 = 0,
+
+    // Offscreen canvas bank (19150, 3 slots: before / after / scratch).
+    canvases_allocated: bool = false,
+    canvas_w: u32 = 0,
+    canvas_h: u32 = 0,
+    canvas_fmt: frame.PixelFormat = .Bgra8,
+    slot_before: u16 = 0,
+    slot_after: u16 = 1,
+    slot_scratch: u16 = 2,
+    active_before: bool = false,
+    active_after: bool = false,
+    active_scratch: bool = false,
+    before_desc: Option<frame.SurfaceDesc> = .None,
+    after_desc: Option<frame.SurfaceDesc> = .None,
+
+    // Last rendered transition snapshot for seamless mid-flight interruption.
+    prev_spec: TransitionSpec = TransitionSpec {},
+    prev_progress: f32 = 0.0,
+    prev_elapsed_ticks: i64 = 0,
+    prev_duration_ticks: i64 = 0,
+    prev_media_desc: Option<frame.SurfaceDesc> = .None,
+
+    // Dedicated stinger video slots (native clip slots 8..15, bank 19160).
+    stingers: Vec<TransitionStinger> = [],
+    stinger_failed: Vec<str> = [],
+    // Dedicated wipe image slots (still_bind slots 64..71, bank 19170).
+    wipes: Vec<TransitionWipe> = [],
+    wipe_waited: i64 = 0,
+    use_clock: u64 = 0,
+    req_seq: u64 = 1,
+    probed_local: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(),
+    probe_inflight: Vec<str> = [],
+    active_stinger_slot: Option<u32> = .None,
+    active_stinger_audio: bool = false,
+    active_stinger_path: str = "",
+    active_wipe_path: str = "",
+}
+
+priv fn effective_transition_duration(st: TransitionState, d: Demand) -> i64 {
+    if d.duration_ticks > 0 { return d.duration_ticks }
+    if d.tr.kind == TR_STINGER && d.tr.probe_pending && st.probed_began == d.changed && st.probed_dur_ticks > 0 {
+        return st.probed_dur_ticks
+    }
+    0
+}
+
+priv fn free_transition_canvases(mut st: TransitionState) needs { Surfaces } {
+    if st.canvases_allocated {
+        if st.active_before {
+            if st.before_desc is .Some(b) { Surfaces.deactivate(b.token) ?? () }
+            st.active_before = false
+        }
+        if st.active_after {
+            if st.after_desc is .Some(a) { Surfaces.deactivate(a.token) ?? () }
+            st.active_after = false
+        }
+        Surfaces.free_bank(TRANSITION_CANVAS_BANK) ?? ()
+        st.canvases_allocated = false
+        st.canvas_w = 0
+        st.canvas_h = 0
+    }
+    st.slot_before = 0
+    st.slot_after = 1
+    st.slot_scratch = 2
+    st.active_before = false
+    st.active_after = false
+    st.active_scratch = false
+    st.before_desc = .None
+    st.after_desc = .None
+    st.prev_media_desc = .None
+    st.frozen_began = -1
+}
+
+priv fn unbind_transition_stingers(mut st: TransitionState) needs { Surfaces } {
+    for m in mut st.stingers {
+        if m.bound is .Some(tok) { Surfaces.unbind(tok) ?? (); m.bound = .None }
+    }
+}
+
+priv fn invalidate_transition_stingers(mut st: TransitionState) needs { Surfaces } {
+    unbind_transition_stingers(mut st)
+    st.stingers.clear()
+    st.active_stinger_slot = .None
+    st.active_stinger_audio = false
+    st.active_stinger_path = ""
+}
+
+priv fn drop_wipe_slot(mut w: TransitionWipe, idx: u64) needs { Host } {
+    if w.bound {
+        let dw = 0u32
+        let dh = 0u32
+        let _ = Host.still_bind((TRANSITION_STILL_BASE + idx.to_u32()), 0u64, 0u64, mut dw, mut dh)
+        w.bound = false
+    }
+    if w.still_id != 0 {
+        Host.still_drop(w.still_id)
+        w.still_id = 0
+    }
+    w.path = ""
+    w.ready = false
+    w.failed = false
+    w.in_flight = false
+    w.width = 0
+    w.height = 0
+}
+
+priv fn release_transitions(mut st: TransitionState) needs { Host, Surfaces } {
+    free_transition_canvases(mut st)
+    for i in 0..st.stingers.len() {
+        if st.stingers[i].bound is .Some(tok) { Surfaces.unbind(tok) ?? () }
+        if st.stingers[i].open {
+            let _ = Host.clip_open(TRANSITION_CLIP_BASE + i.to_u32(), "", 1.0, false, false)
+        }
+    }
+    st.stingers.clear()
+    st.stinger_failed.clear()
+    for i in 0..st.wipes.len() {
+        drop_wipe_slot(mut st.wipes[i], i)
+    }
+    st.wipes.clear()
+    st.wipe_waited = 0
+    st.active_stinger_slot = .None
+    st.active_stinger_audio = false
+    st.active_stinger_path = ""
+    st.active_wipe_path = ""
+}
+
+priv fn reset_transitions(mut st: TransitionState, scene: u64, epoch: u64, cut_changed: i64) needs { Surfaces } {
+    free_transition_canvases(mut st)
+    st.epoch = epoch
+    st.shown_scene = scene
+    st.has_shown = true
+    st.from_scene = scene
+    st.began = cut_changed
+    st.cut_changed = cut_changed
+    st.was_active = false
+    st.probed_began = 0
+    st.probed_dur_ticks = 0
+    st.wipe_waited = 0
+    st.active_stinger_slot = .None
+    st.active_stinger_audio = false
+    st.active_stinger_path = ""
+    st.active_wipe_path = ""
+}
+
+priv fn ensure_pool_vecs(mut st: TransitionState) {
+    if st.stingers.is_empty() {
+        for _ in 0..TRANSITION_CLIP_SLOTS { st.stingers.push(TransitionStinger {}) }
+    }
+    if st.wipes.is_empty() {
+        for _ in 0..TRANSITION_WIPE_SLOTS { st.wipes.push(TransitionWipe {}) }
+    }
+}
+
+priv fn drain_transition_replies(mut st: TransitionState, b: Bridge) needs { Host } {
+    ensure_pool_vecs(mut st)
+    while b.wipe_done.try_recv() is .Ok(reply) {
+        match move reply {
+            .WipeOk { slot, seq, width, height, still_id } => {
+                if slot >= st.wipes.len() || st.wipes[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                st.wipes[slot].in_flight = false
+                if still_id == 0 {
+                    st.wipes[slot].ready = false
+                    st.wipes[slot].failed = true
+                    continue
+                }
+                if st.wipes[slot].still_id != 0 { Host.still_drop(st.wipes[slot].still_id) }
+                st.wipes[slot].still_id = still_id
+                st.wipes[slot].width = width
+                st.wipes[slot].height = height
+                st.wipes[slot].ready = true
+                st.wipes[slot].failed = false
+            },
+            .WipeErr { slot, seq } => {
+                if slot >= st.wipes.len() || st.wipes[slot].seq != seq { continue }
+                st.wipes[slot].in_flight = false
+                st.wipes[slot].ready = false
+                st.wipes[slot].failed = true
+            },
+            .StingerProbed { path, duration_ms, .. } => {
+                let v = match duration_ms { .Some(ms) => ms.to_i64(), .None => -1i64 }
+                st.probed_local.insert(path.clone(), v)
+                st.probe_inflight.retain { p => p != path }
+            },
+        }
+    }
+}
+
+priv fn rewind_transition_stinger(mut st: TransitionState, idx: u64) needs { Host, Surfaces } {
+    if idx >= st.stingers.len() || !st.stingers[idx].open { return }
+    if st.stingers[idx].bound is .Some(tok) { Surfaces.unbind(tok) ?? (); st.stingers[idx].bound = .None }
+    let path = st.stingers[idx].path.clone()
+    let audio = st.stingers[idx].has_audio
+    if !Host.clip_open(TRANSITION_CLIP_BASE + idx.to_u32(), path, 1.0, false, audio) {
+        fail_transition_stinger(mut st, idx)
+        return
+    }
+    st.stingers[idx].opening = true
+    st.stingers[idx].tried_audio = audio
+    st.stingers[idx].waited = false
+    st.stingers[idx].played = -1
+}
+
+priv fn poll_all_transition_stingers(mut st: TransitionState) needs { Host, Surfaces } {
+    let now = Host.now_ticks()
+    for i in 0..st.stingers.len() {
+        if !st.stingers[i].open { continue }
+        if st.stingers[i].opening {
+            let _ = poll_transition_stinger(mut st, i)
+        } else if st.stingers[i].played != -1 &&
+            st.stingers[i].path != st.active_stinger_path &&
+            now.saturating_sub(st.stingers[i].idle_at) >= mediatime.TICKS_PER_SEC {
+            rewind_transition_stinger(mut st, i)
+        }
+    }
+}
+
+priv fn queue_stinger_probe(mut st: TransitionState, b: Bridge, path: str) {
+    if path.is_empty() || st.probed_local.contains(path) || st.probe_inflight.contains(path) { return }
+    st.req_seq += 1
+    if b.pic_reqs.try_send(.ProbeStinger { seq: st.req_seq, path: path.clone() }).is_ok() {
+        st.probe_inflight.push(path.clone())
+    }
+}
+
+// Preload or demand-load a stinger video slot (8..15).
+// When allow_evict is false (sync path), never evicts an occupied slot.
+priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict: bool) -> Option<u64>
+    needs { Host, Surfaces } {
+    if path.is_empty() { return .None }
+    ensure_pool_vecs(mut st)
+    if st.stinger_failed.contains(path) { return .None }
+    st.use_clock += 1
+    let now = st.use_clock
+    for i in 0..st.stingers.len() {
+        if st.stingers[i].open && st.stingers[i].path == path {
+            st.stingers[i].last_used = now
+            return .Some(i)
+        }
+    }
+    let pick: Option<u64> = .None
+    for i in 0..st.stingers.len() {
+        if !st.stingers[i].open { pick = .Some(i); break }
+    }
+    if pick.is_none() {
+        if !allow_evict { return .None }
+        let best = 0u64
+        let best_ts = std.u64.MAX
+        for i in 0..st.stingers.len() {
+            if st.stingers[i].path == st.active_stinger_path && !st.active_stinger_path.is_empty() { continue }
+            if st.stingers[i].last_used < best_ts {
+                best_ts = st.stingers[i].last_used
+                best = i
+            }
+        }
+        pick = .Some(best)
+    }
+    let .Some(slot) = pick else { return .None }
+    if st.stingers[slot].bound is .Some(tok) {
+        Surfaces.unbind(tok) ?? ()
+        st.stingers[slot].bound = .None
+    }
+    let clip_slot = TRANSITION_CLIP_BASE + slot.to_u32()
+    let has_audio = false
+    let tried_audio = false
+    let ok = Host.clip_open(clip_slot, path, 1.0, false, true)
+    if ok {
+        has_audio = true
+        tried_audio = true
+    } else {
+        ok = Host.clip_open(clip_slot, path, 1.0, false, false)
+    }
+    if !ok {
+        st.stingers[slot].open = false
+        st.stingers[slot].opening = false
+        st.stingers[slot].tried_audio = false
+        st.stingers[slot].waited = false
+        st.stingers[slot].played = -1
+        st.stingers[slot].idle_at = 0
+        st.stingers[slot].path = ""
+        st.stingers[slot].has_audio = false
+        if !st.stinger_failed.contains(path) { st.stinger_failed.push(path.clone()) }
+        return .None
+    }
+    st.stingers[slot] = TransitionStinger {
+        path: path.clone(), has_audio, open: true, opening: true, tried_audio, waited: false, played: -1, idle_at: 0, bound: .None, last_used: now,
+    }
+    .Some(slot)
+}
+
+priv fn fail_transition_stinger(mut st: TransitionState, idx: u64) needs { Host, Surfaces } {
+    if idx >= st.stingers.len() { return }
+    let path = st.stingers[idx].path.clone()
+    if st.stingers[idx].bound is .Some(old_tok) {
+        Surfaces.unbind(old_tok) ?? ()
+        st.stingers[idx].bound = .None
+    }
+    let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
+    let _ = Host.clip_open(clip_slot, "", 1.0, false, false)
+    st.stingers[idx].open = false
+    st.stingers[idx].opening = false
+    st.stingers[idx].tried_audio = false
+    st.stingers[idx].waited = false
+    st.stingers[idx].played = -1
+    st.stingers[idx].idle_at = 0
+    st.stingers[idx].path = ""
+    st.stingers[idx].has_audio = false
+    if !path.is_empty() && !st.stinger_failed.contains(path) { st.stinger_failed.push(path) }
+}
+
+// Poll an asynchronously opening stinger slot (8..15).
+// Returns 1 when ready, 0 while still opening (including video-only audio=false retry), -1 on hard failure.
+priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs { Host, Surfaces } {
+    if idx >= st.stingers.len() || !st.stingers[idx].open { return -1 }
+    if !st.stingers[idx].opening { return 1 }
+    let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
+    let pw = 0u32
+    let ph = 0u32
+    if Host.clip_frame(clip_slot, 0u64, 0u64, 0u32, mut pw, mut ph) {
+        if pw == 5u32 {
+            // Sound-only file has no video track and cannot act as a stinger.
+            fail_transition_stinger(mut st, idx)
+            return -1
+        }
+        st.stingers[idx].opening = false
+        st.stingers[idx].waited = false
+        return 1
+    }
+    if pw == 3u32 { return 0 }
+    if pw == 4u32 && st.stingers[idx].tried_audio {
+        // Video-only stinger failed async open with want_audio=true; retry once without audio.
+        let path = st.stingers[idx].path.clone()
+        st.stingers[idx].tried_audio = false
+        st.stingers[idx].has_audio = false
+        if Host.clip_open(clip_slot, path, 1.0, false, false) {
+            return 0
+        }
+        fail_transition_stinger(mut st, idx)
+        return -1
+    }
+    if pw == 4u32 {
+        fail_transition_stinger(mut st, idx)
+        return -1
+    }
+    st.stingers[idx].opening = false
+    st.stingers[idx].waited = false
+    1
+}
+
+// Preload or demand-load a luma-wipe image slot (still_bind 32..39) off-RT via picture_worker.
+// When allow_evict is false (sync path), never evicts an occupied slot.
+priv fn request_transition_wipe(mut st: TransitionState, b: Bridge, path: str, allow_evict: bool) -> Option<u64>
+    needs { Host } {
+    if path.is_empty() { return .None }
+    ensure_pool_vecs(mut st)
+    st.use_clock += 1
+    let now = st.use_clock
+    for i in 0..st.wipes.len() {
+        if st.wipes[i].path == path {
+            st.wipes[i].last_used = now
+            return .Some(i)
+        }
+    }
+    let pick: Option<u64> = .None
+    for i in 0..st.wipes.len() {
+        if st.wipes[i].path.is_empty() { pick = .Some(i); break }
+    }
+    if pick.is_none() {
+        if !allow_evict { return .None }
+        let best = 0u64
+        let best_ts = std.u64.MAX
+        for i in 0..st.wipes.len() {
+            if st.wipes[i].path == st.active_wipe_path && !st.active_wipe_path.is_empty() { continue }
+            if st.wipes[i].last_used < best_ts {
+                best_ts = st.wipes[i].last_used
+                best = i
+            }
+        }
+        pick = .Some(best)
+    }
+    let .Some(slot) = pick else { return .None }
+    drop_wipe_slot(mut st.wipes[slot], slot)
+    st.req_seq += 1
+    let seq = st.req_seq
+    st.wipes[slot].path = path.clone()
+    st.wipes[slot].seq = seq
+    st.wipes[slot].last_used = now
+    if b.pic_reqs.try_send(.WipeImage { slot, seq, path: path.clone() }).is_ok() {
+        st.wipes[slot].in_flight = true
+    } else {
+        st.wipes[slot].failed = true
+    }
+    .Some(slot)
+}
+
+// Reconcile setup transition media:
+// 1. Drop removed setup files (unless currently active).
+// 2. Preload at most 8 wipe images and at most 8 stinger videos into FREE slots only
+//    (never evicting during sync, so >8 transition files never thrash on setup edits).
+priv fn sync_transition_media(
+    mut st: TransitionState,
+    b: Bridge,
+    setup: isocast.proto.Setup,
+    cfg: Settings,
+    wait_initial: bool,
+) needs { Host, Surfaces } {
+    ensure_pool_vecs(mut st)
+    drain_transition_replies(mut st, b)
+    let (wanted_images, wanted_stingers) = setup_transition_files(setup, cfg)
+    st.stinger_failed.retain { p => wanted_stingers.contains(p) }
+
+    // 1. Release stinger slots for files removed from setup (unless currently playing).
+    let meta_removed = false
+    for i in 0..st.stingers.len() {
+        let p = st.stingers[i].path.clone()
+        if !st.stingers[i].open || p.is_empty() { continue }
+        if !wanted_stingers.contains(p) && p != st.active_stinger_path {
+            if st.stingers[i].bound is .Some(tok) {
+                Surfaces.unbind(tok) ?? ()
+                st.stingers[i].bound = .None
+            }
+            let _ = Host.clip_open(TRANSITION_CLIP_BASE + i.to_u32(), "", 1.0, false, false)
+            st.stingers[i].open = false
+            st.stingers[i].opening = false
+            st.stingers[i].tried_audio = false
+            st.stingers[i].waited = false
+            st.stingers[i].played = -1
+            st.stingers[i].idle_at = 0
+            st.stingers[i].path = ""
+            st.stingers[i].has_audio = false
+            let _ = st.probed_local.remove(p)
+            meta_removed = true
+        }
+    }
+    // Also prune removed paths from the shared stinger duration cache.
+    b.stinger_meta.with { mut map =>
+        let drop_keys = [k.clone() for (k, _) in map.entries_cloned() if !wanted_stingers.contains(k) && k != st.active_stinger_path]
+        for k in drop_keys {
+            let _ = map.remove(k)
+            meta_removed = true
+        }
+    }
+    if meta_removed { b.stinger_rev.fetch_add(1u64, .Release) }
+
+    // 2. Release wipe image slots for files removed from setup (unless currently playing).
+    for i in 0..st.wipes.len() {
+        let p = st.wipes[i].path.clone()
+        if p.is_empty() { continue }
+        if !wanted_images.contains(p) && p != st.active_wipe_path {
+            drop_wipe_slot(mut st.wipes[i], i)
+        }
+    }
+
+    // 3. Preload at most 8 wipe images and at most 8 stinger videos; NEVER evict during sync.
+    let img_limit = std.num.min(wanted_images.len(), TRANSITION_WIPE_SLOTS)
+    for i in 0..img_limit {
+        let _ = request_transition_wipe(mut st, b, wanted_images[i], false)
+    }
+    let st_limit = std.num.min(wanted_stingers.len(), TRANSITION_CLIP_SLOTS)
+    for i in 0..st_limit {
+        let p = wanted_stingers[i]
+        let _ = open_transition_stinger(mut st, p, false)
+        queue_stinger_probe(mut st, b, p)
+    }
+
+    if wait_initial {
+        let deadline = Host.now_ticks().saturating_add(INITIAL_PICTURE_WAIT_TICKS)
+        while !b.halt.load(.Acquire) && !b.pic_stop.load(.Acquire) {
+            drain_transition_replies(mut st, b)
+            poll_all_transition_stingers(mut st)
+            let pending_wipes = st.wipes.any { w => !w.path.is_empty() && w.in_flight }
+            let pending_stingers = st.stingers.any { s => s.open && s.opening }
+            if !pending_wipes && !pending_stingers && st.probe_inflight.is_empty() { break }
+            let now = Host.now_ticks()
+            if now >= deadline { break }
+            if !Host.sleep_until(std.num.min(deadline, now + 141120)) { break }
+        }
+    }
+}
+
+priv fn wait_for_wipe_slot(mut st: TransitionState, b: Bridge, idx: u64) needs { Host } {
+    if idx >= st.wipes.len() || !st.wipes[idx].in_flight { return }
+    let deadline = Host.now_ticks().saturating_add(DEMAND_WAIT_TICKS)
+    while st.wipes[idx].in_flight && !b.halt.load(.Acquire) && !b.pic_stop.load(.Acquire) {
+        drain_transition_replies(mut st, b)
+        if !st.wipes[idx].in_flight { break }
+        let now = Host.now_ticks()
+        if now >= deadline { break }
+        if !Host.sleep_until(std.num.min(deadline, now + 141120)) { break }
+    }
+}
+
+priv fn wait_for_stinger_probe(mut st: TransitionState, b: Bridge, path: str) -> Option<u64> needs { Host } {
+    drain_transition_replies(mut st, b)
+    if st.probed_local.get_cloned(path) is .Some(v) {
+        return if v > 0 { .Some(v.to_u64()) } else { .None }
+    }
+    if (b.stinger_meta.with { map => map.get_cloned(path) }) is .Some(v) {
+        st.probed_local.insert(path.clone(), v)
+        return if v > 0 { .Some(v.to_u64()) } else { .None }
+    }
+    queue_stinger_probe(mut st, b, path)
+    let deadline = Host.now_ticks().saturating_add(DEMAND_WAIT_TICKS)
+    while st.probe_inflight.contains(path) && !b.halt.load(.Acquire) && !b.pic_stop.load(.Acquire) {
+        drain_transition_replies(mut st, b)
+        if st.probed_local.get_cloned(path) is .Some(v) {
+            return if v > 0 { .Some(v.to_u64()) } else { .None }
+        }
+        let now = Host.now_ticks()
+        if now >= deadline { break }
+        if !Host.sleep_until(std.num.min(deadline, now + 141120)) { break }
+    }
+    if st.probed_local.get_cloned(path) is .Some(v) && v > 0 { .Some(v.to_u64()) } else { .None }
+}
+
+priv fn decode_transition_wipe(
+    mut st: TransitionState,
+    b: Bridge,
+    path: str,
+    epoch: u64,
+) -> Option<frame.SurfaceDesc> needs { Host } {
+    let .Some(idx) = request_transition_wipe(mut st, b, path, true) else { return .None }
+    if st.wipes[idx].in_flight && st.wipe_waited != st.began {
+        st.wipe_waited = st.began
+        wait_for_wipe_slot(mut st, b, idx)
+    }
+    if !st.wipes[idx].ready || st.wipes[idx].failed || st.wipes[idx].still_id == 0 { return .None }
+    let bind_slot = TRANSITION_STILL_BASE + idx.to_u32()
+    let gen = next_monotonic_gen()
+    let token = frame.Token.new(TRANSITION_WIPE_BANK, idx.to_u16(), gen)
+    let w = 0u32
+    let h = 0u32
+    if !Host.still_bind(bind_slot, st.wipes[idx].still_id, token.bits(), mut w, mut h) || w == 0 || h == 0 {
+        return .None
+    }
+    st.wipes[idx].bound = true
+    st.active_wipe_path = path.clone()
+    .Some(frame.SurfaceDesc {
+        width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token, pts: 0, duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    })
+}
+
+priv fn wait_for_stinger_open(mut st: TransitionState, b: Bridge, idx: u64) -> i32 needs { Host, Surfaces } {
+    let state = poll_transition_stinger(mut st, idx)
+    if state != 0 { return state }
+    let deadline = Host.now_ticks().saturating_add(DEMAND_WAIT_TICKS)
+    while !b.halt.load(.Acquire) && !b.pic_stop.load(.Acquire) {
+        state = poll_transition_stinger(mut st, idx)
+        if state != 0 { return state }
+        let now = Host.now_ticks()
+        if now >= deadline { break }
+        if !Host.sleep_until(std.num.min(deadline, now + 141120)) { break }
+    }
+    poll_transition_stinger(mut st, idx)
+}
+
+priv fn decode_transition_stinger(
+    mut st: TransitionState,
+    path: str,
+    frame_slot: u64,
+    fps: u32,
+    epoch: u64,
+) -> Option<frame.SurfaceDesc> needs { Host, Surfaces } {
+    let .Some(idx) = open_transition_stinger(mut st, path, true) else {
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        return .None
+    }
+    if !st.stingers[idx].opening && st.stingers[idx].played != -1 && st.stingers[idx].played != st.began {
+        rewind_transition_stinger(mut st, idx)
+        if !st.stingers[idx].open {
+            st.active_stinger_slot = .None
+            st.active_stinger_audio = false
+            st.active_stinger_path = ""
+            return .None
+        }
+    }
+    if st.stingers[idx].opening && poll_transition_stinger(mut st, idx) <= 0 {
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        return .None
+    }
+    decode_transition_stinger_frame(mut st, idx, path, frame_slot, fps, epoch)
+}
+
+priv fn decode_transition_stinger_with(
+    mut st: TransitionState,
+    b: Bridge,
+    path: str,
+    frame_slot: u64,
+    fps: u32,
+    epoch: u64,
+    allow_wait: bool,
+) -> Option<frame.SurfaceDesc> needs { Host, Surfaces } {
+    let .Some(idx) = open_transition_stinger(mut st, path, true) else {
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        return .None
+    }
+    if !st.stingers[idx].opening && st.stingers[idx].played != -1 && st.stingers[idx].played != st.began {
+        rewind_transition_stinger(mut st, idx)
+        if !st.stingers[idx].open {
+            st.active_stinger_slot = .None
+            st.active_stinger_audio = false
+            st.active_stinger_path = ""
+            return .None
+        }
+    }
+    if st.stingers[idx].opening {
+        let ready_state = if allow_wait && !st.stingers[idx].waited {
+            st.stingers[idx].waited = true
+            wait_for_stinger_open(mut st, b, idx)
+        } else {
+            poll_transition_stinger(mut st, idx)
+        }
+        if ready_state <= 0 {
+            st.active_stinger_slot = .None
+            st.active_stinger_audio = false
+            st.active_stinger_path = ""
+            return .None
+        }
+    }
+    decode_transition_stinger_frame(mut st, idx, path, frame_slot, fps, epoch)
+}
+
+priv fn decode_transition_stinger_frame(
+    mut st: TransitionState,
+    idx: u64,
+    path: str,
+    frame_slot: u64,
+    fps: u32,
+    epoch: u64,
+) -> Option<frame.SurfaceDesc> needs { Host, Surfaces } {
+    let gen = next_monotonic_gen()
+    let token = frame.Token.new(TRANSITION_MEDIA_BANK, idx.to_u16(), gen)
+    let w = 0u32
+    let h = 0u32
+    let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
+    if !Host.clip_frame(clip_slot, token.bits(), frame_slot, std.num.max(1u32, fps), mut w, mut h) || w == 0 || h == 0 {
+        if w == 3u32 {
+            // Async open or async restart still in flight: do not close or blacklist.
+            if !st.stingers[idx].opening {
+                st.active_stinger_slot = .Some(clip_slot)
+                st.active_stinger_audio = st.stingers[idx].has_audio
+                st.active_stinger_path = path.clone()
+            } else {
+                st.active_stinger_slot = .None
+                st.active_stinger_audio = false
+                st.active_stinger_path = ""
+            }
+            return .None
+        }
+        if w == 4u32 && st.stingers[idx].tried_audio {
+            st.stingers[idx].tried_audio = false
+            st.stingers[idx].has_audio = false
+            if Host.clip_open(clip_slot, path, 1.0, false, false) {
+                st.stingers[idx].opening = true
+                st.active_stinger_slot = .None
+                st.active_stinger_audio = false
+                st.active_stinger_path = ""
+                return .None
+            }
+        }
+        fail_transition_stinger(mut st, idx)
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        return .None
+    }
+    st.stingers[idx].bound = .Some(token)
+    st.stingers[idx].played = st.began
+    st.stingers[idx].idle_at = Host.now_ticks()
+    st.active_stinger_slot = .Some(clip_slot)
+    st.active_stinger_audio = st.stingers[idx].has_audio
+    st.active_stinger_path = path.clone()
+    .Some(frame.SurfaceDesc {
+        width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token, pts: 0, duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    })
+}
+
+// --- Offscreen canvas allocation and rendering ---
+
+priv fn ensure_transition_canvases(mut st: TransitionState, w: u32, h: u32, fmt: frame.PixelFormat)
+    -> bool needs { Surfaces } {
+    if st.canvases_allocated && st.canvas_w == w && st.canvas_h == h && st.canvas_fmt == fmt {
+        return true
+    }
+    free_transition_canvases(mut st)
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    if (try Surfaces.alloc_bank(TRANSITION_CANVAS_BANK, 3, w, h, fmt, color)).is_err() {
+        return false
+    }
+    st.canvases_allocated = true
+    st.canvas_w = w
+    st.canvas_h = h
+    st.canvas_fmt = fmt
+    true
+}
+
+priv fn next_canvas_token(slot: u16, prev: Option<frame.SurfaceDesc>, mut active: bool)
+    -> Option<frame.Token> needs { Surfaces } {
+    if active {
+        if prev is .Some(d) { Surfaces.deactivate(d.token) ?? () }
+        active = false
+    }
+    let tok = frame.Token.new(TRANSITION_CANVAS_BANK, slot, next_monotonic_gen())
+    if (try Surfaces.activate(tok)).is_err() { return .None }
+    active = true
+    .Some(tok)
+}
+
+priv fn render_offscreen(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    scene: compositor.Scene,
+    target: frame.Token,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+) -> bool needs { compositor.Compositor } {
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    let out = compositor.OutputSpec.new(9001, w, h, fmt, color, target)
+    let .Ok(plan) = (try compositor.plan(scene, [out], scene.epoch, .None, caps)) else { return false }
+    let .Ok(res) = (try compositor.Compositor.execute(mut gpu, plan)) else { return false }
+    if res.fence != 0 {
+        if (try compositor.Compositor.wait_fence(mut gpu, res.fence)).is_err() { return false }
+    }
+    true
+}
+
+priv fn render_scene_into_slot(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut scene: compositor.Scene,
+    target: frame.Token,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+) -> Option<frame.SurfaceDesc> needs { compositor.Compositor } {
+    if !render_offscreen(mut gpu, caps, scene, target, w, h, fmt) {
+        let blank = compositor.Scene.new(w, h, scene.epoch)
+        if !render_offscreen(mut gpu, caps, blank, target, w, h, fmt) { return .None }
+    }
+    .Some(frame.SurfaceDesc {
+        width: w, height: h, format: fmt,
+        color: frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() },
+        token: target, pts: 0, duration: 1, epoch: scene.epoch,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    })
+}
+
+// --- Keyframe transition evaluation (per-property tracks matching Rust CompiledAnim) ---
+
+@derive(Copy)
+priv struct CanvasPose {
+    tx: f32 = 0.0,
+    ty: f32 = 0.0,
+    sx: f32 = 1.0,
+    sy: f32 = 1.0,
+    rot: f32 = 0.0,
+    opacity: f32 = 1.0,
+}
+
+@derive(Copy)
+priv struct KfStop {
+    at: f32,
+    val: f32,
+    ease: layout.Easing,
+}
+
+priv fn parse_kf_len(v: std.json.Value, basis: f32) -> Option<f32> {
+    if v.as_f64() is .Some(n) && n.is_finite() {
+        let f = n.to_f32()
+        return if f.is_finite() { .Some(f) } else { .None }
+    }
+    if v.as_str() is .Some(s) {
+        if (try s.strip_suffix("%")) is .Ok(pct) {
+            if (try std.num.parse_f64(pct)) is .Ok(p) && p.is_finite() {
+                let f = (p * basis.to_f64() / 100.0).to_f32()
+                return if f.is_finite() { .Some(f) } else { .None }
+            }
+        }
+        if (try s.strip_suffix("px")) is .Ok(px) {
+            if (try std.num.parse_f64(px)) is .Ok(p) && p.is_finite() {
+                let f = p.to_f32()
+                return if f.is_finite() { .Some(f) } else { .None }
+            }
+        }
+    }
+    .None
+}
+
+priv fn eval_builtin_kf(name: str, t: f32, w: f32, h: f32) -> Option<CanvasPose> {
+    match name {
+        "fade-in" => .Some(CanvasPose { opacity: t.clamp(0.0, 1.0) }),
+        "fade-out" => .Some(CanvasPose { opacity: (1.0f32 - t).clamp(0.0, 1.0) }),
+        "slide-in-left" => .Some(CanvasPose { tx: -w * (1.0f32 - t) }),
+        "slide-in-right" => .Some(CanvasPose { tx: w * (1.0f32 - t) }),
+        "slide-in-up" => .Some(CanvasPose { ty: -h * (1.0f32 - t) }),
+        "slide-in-down" => .Some(CanvasPose { ty: h * (1.0f32 - t) }),
+        "slide-out-left" => .Some(CanvasPose { tx: -w * t }),
+        "slide-out-right" => .Some(CanvasPose { tx: w * t }),
+        "slide-out-up" => .Some(CanvasPose { ty: -h * t }),
+        "slide-out-down" => .Some(CanvasPose { ty: h * t }),
+        _ => .None,
+    }
+}
+
+// Extract one property from a custom keyframe stop, returning None if omitted
+// so missing properties interpolate across stops instead of snapping to default.
+// prop: 0=tx, 1=ty, 2=sx, 3=sy, 4=rot_rad, 5=opacity.
+priv fn stop_prop(row: std.json.Value, prop: u8, w: f32, h: f32) -> Option<f32> {
+    if prop == 0 || prop == 1 {
+        let tr = isocast.proto.items(isocast.proto.get(row, "translate"))
+        if tr.len() == 2 {
+            return if prop == 0 { parse_kf_len(tr[0], w) } else { parse_kf_len(tr[1], h) }
+        }
+        return .None
+    }
+    if prop == 2 || prop == 3 {
+        let sc = isocast.proto.get(row, "scale")
+        if sc.as_f64() is .Some(s) && s.is_finite() {
+            let f = s.to_f32()
+            return if f.is_finite() { .Some(f) } else { .None }
+        }
+        if sc.is_array() {
+            let pair = isocast.proto.items(sc)
+            if pair.len() == 2 {
+                let raw = if prop == 2 { pair[0] } else { pair[1] }
+                if raw.as_f64() is .Some(s) && s.is_finite() {
+                    let f = s.to_f32()
+                    return if f.is_finite() { .Some(f) } else { .None }
+                }
+            }
+        }
+        return .None
+    }
+    if prop == 4 {
+        if isocast.proto.get(row, "rotate").as_f64() is .Some(deg) && deg.is_finite() {
+            let rad = (deg * 0.017453292519943295).to_f32()
+            return if rad.is_finite() { .Some(rad) } else { .None }
+        }
+        return .None
+    }
+    if isocast.proto.get(row, "opacity").as_f64() is .Some(op) && op.is_finite() {
+        return .Some(op.to_f32().clamp(0.0, 1.0))
+    }
+    .None
+}
+
+priv fn eval_kf_track(
+    frames: Vec<std.json.Value>,
+    prop: u8,
+    default_val: f32,
+    ease: layout.Easing,
+    p: f32,
+    w: f32,
+    h: f32,
+) -> f32 {
+    let stops: Vec<KfStop> = []
+    for row in frames {
+        let .Some(at_f64) = isocast.proto.get(row, "at").as_f64() else { continue }
+        if !at_f64.is_finite() { continue }
+        let at = at_f64.to_f32().clamp(0.0, 1.0)
+        let .Some(val) = stop_prop(row, prop, w, h) else { continue }
+        let row_ease = if isocast.proto.get(row, "easing").is_null() { ease } else { easing(isocast.proto.get(row, "easing")) }
+        stops.push(KfStop { at, val, ease: row_ease })
+    }
+    if stops.is_empty() { return default_val }
+    // Sort stops by `at` (insertion sort; tiny arrays).
+    for i in 1..stops.len() {
+        let key = stops[i]
+        let j = i
+        while j > 0 && stops[j - 1].at > key.at {
+            stops[j] = stops[j - 1]
+            j -= 1
+        }
+        stops[j] = key
+    }
+    // Add implicit 0.0 and 1.0 endpoints at default value, matching Rust CompiledAnim.
+    if stops[0].at > 0.0 {
+        let expanded: Vec<KfStop> = [KfStop { at: 0.0, val: default_val, ease }]
+        for s in stops { expanded.push(s) }
+        stops = expanded
+    }
+    if stops[stops.len() - 1].at < 1.0 {
+        stops.push(KfStop { at: 1.0, val: default_val, ease })
+    }
+    if p <= stops[0].at { return stops[0].val }
+    let last = stops.len() - 1
+    if p >= stops[last].at { return stops[last].val }
+    for i in 0..last {
+        let a = stops[i]
+        let b = stops[i + 1]
+        if p >= a.at && p <= b.at {
+            if b.at <= a.at { return b.val }
+            let local = ((p - a.at) / (b.at - a.at)).clamp(0.0, 1.0)
+            let t = a.ease.sample(local)
+            return a.val + (b.val - a.val) * t
+        }
+    }
+    stops[last].val
+}
+
+priv fn eval_keyframe_canvas(setup: isocast.proto.Setup, name: str, ease: layout.Easing, raw_p: f32, w: f32, h: f32) -> CanvasPose {
+    if name.is_empty() { return CanvasPose {} }
+    let p = raw_p.clamp(0.0, 1.0)
+    for seq in isocast.proto.items(isocast.proto.get(setup.raw, "keyframes")) {
+        if isocast.proto.text(seq, "id", "") != name { continue }
+        let frames = isocast.proto.items(isocast.proto.get(seq, "frames"))
+        if frames.is_empty() { return CanvasPose {} }
+        return CanvasPose {
+            tx: eval_kf_track(frames, 0, 0.0, ease, p, w, h),
+            ty: eval_kf_track(frames, 1, 0.0, ease, p, w, h),
+            sx: eval_kf_track(frames, 2, 1.0, ease, p, w, h),
+            sy: eval_kf_track(frames, 3, 1.0, ease, p, w, h),
+            rot: eval_kf_track(frames, 4, 0.0, ease, p, w, h),
+            opacity: eval_kf_track(frames, 5, 1.0, ease, p, w, h).clamp(0.0, 1.0),
+        }
+    }
+    eval_builtin_kf(name, ease.sample(p), w, h) ?? CanvasPose {}
+}
+
+priv fn apply_canvas_pose(mut layer: compositor.Layer, pose: CanvasPose, w: f32, h: f32) {
+    if !pose.tx.is_finite() || !pose.ty.is_finite() || !pose.sx.is_finite() ||
+       !pose.sy.is_finite() || !pose.rot.is_finite() || !pose.opacity.is_finite() {
+        layer.visible = false
+        return
+    }
+    let sw = w * pose.sx
+    let sh = h * pose.sy
+    let dx = (w - sw) * 0.5f32 + pose.tx
+    let dy = (h - sh) * 0.5f32 + pose.ty
+    if !sw.is_finite() || !sh.is_finite() || !dx.is_finite() || !dy.is_finite() ||
+       !(dx.abs() + sw.abs()).is_finite() || !(dy.abs() + sh.abs()).is_finite() ||
+       sw <= 0.0 || sh <= 0.0 {
+        layer.visible = false
+        return
+    }
+    layer.dst_rect = compositor.Rect.new(dx, dy, sw, sh)
+    layer.rotation_rad = pose.rot
+    layer.opacity = pose.opacity.clamp(0.0, 1.0)
+}
+
+priv fn shifted_canvas_layer(id: u64, desc: frame.SurfaceDesc, w: u32, h: u32, ox: f32, oy: f32, z: i32) -> compositor.Layer {
+    let layer = compositor.Layer.surface(id, desc, compositor.Rect.full(w, h), z)
+    if ox != 0.0 || oy != 0.0 {
+        let dx = ox.to_f64() * w.to_f64()
+        let dy = -oy.to_f64() * h.to_f64()
+        layer.passes.push(compositor.FilterPass.scroll([w, h], w, h, dx, dy, false))
+    }
+    layer
+}
+
+// Pure scene builder for all canvas-level transitions, given already-rendered
+// `before` and `after` canvases plus optional transition media (`image` / `stinger`).
+priv fn build_transition_scene(
+    setup: isocast.proto.Setup,
+    tr: TransitionSpec,
+    raw_p: f32,
+    elapsed_ticks: i64,
+    duration_ticks: i64,
+    w: u32,
+    h: u32,
+    epoch: u64,
+    before: frame.SurfaceDesc,
+    after: frame.SurfaceDesc,
+    media: Option<frame.SurfaceDesc>,
+) -> compositor.Scene {
+    let scene = compositor.Scene.new(w, h, epoch)
+    let full = compositor.Rect.full(w, h)
+    let p = raw_p.clamp(0.0, 1.0)
+    if tr.kind == TR_FADE {
+        let t = tr.easing.sample(p).clamp(0.0, 1.0)
+        scene.layers.push(compositor.Layer.surface(1, before, full, 1))
+        let top = compositor.Layer.surface(2, after, full, 2)
+        top.opacity = t
+        scene.layers.push(top)
+    } else if tr.kind == TR_FADE_TO_COLOR {
+        let switch_at = tr.switch_point.clamp(0.0, 100.0) / 100.0f32
+        let col = compositor.Rgba.new(tr.color_r, tr.color_g, tr.color_b, 1.0)
+        if p < switch_at && switch_at > 0.0 {
+            let t = (p / switch_at).clamp(0.0, 1.0)
+            scene.layers.push(compositor.Layer.surface(1, before, full, 1))
+            let tint = compositor.Layer.solid(2, col, full, 2)
+            tint.opacity = t
+            scene.layers.push(tint)
+        } else {
+            let rest = std.num.max(1.0f32 - switch_at, 0.000001f32)
+            let t = ((p - switch_at) / rest).clamp(0.0, 1.0)
+            scene.layers.push(compositor.Layer.solid(1, col, full, 1))
+            let top = compositor.Layer.surface(2, after, full, 2)
+            top.opacity = t
+            scene.layers.push(top)
+        }
+    } else if tr.kind == TR_SWIPE {
+        let t = tr.easing.sample(p).clamp(0.0, 1.0)
+        let (wx, wy) = dir_vec(tr.direction)
+        if tr.swipe_in {
+            scene.layers.push(compositor.Layer.surface(1, before, full, 1))
+            scene.layers.push(shifted_canvas_layer(2, after, w, h, -wx * (1.0f32 - t), -wy * (1.0f32 - t), 2))
+        } else {
+            scene.layers.push(compositor.Layer.surface(1, after, full, 1))
+            scene.layers.push(shifted_canvas_layer(2, before, w, h, wx * t, wy * t, 2))
+        }
+    } else if tr.kind == TR_SLIDE {
+        let t = tr.easing.sample(p).clamp(0.0, 1.0)
+        let (wx, wy) = dir_vec(tr.direction)
+        scene.layers.push(shifted_canvas_layer(1, before, w, h, wx * t, wy * t, 1))
+        scene.layers.push(shifted_canvas_layer(2, after, w, h, -wx * (1.0f32 - t), -wy * (1.0f32 - t), 2))
+    } else if tr.kind == TR_LUMA_WIPE {
+        let t = tr.easing.sample(p).clamp(0.0, 1.0)
+        scene.layers.push(compositor.Layer.surface(1, before, full, 1))
+        let top = compositor.Layer.surface(2, after, full, 2)
+        if media is .Some(img) {
+            top.mask = .Some(img)
+            top.mask_crop = compositor.Rect.unit()
+            top.passes.push(compositor.FilterPass.luma_wipe([w, h], t, tr.softness, tr.invert, -1))
+        } else {
+            top.passes.push(compositor.FilterPass.luma_wipe([w, h], t, tr.softness, tr.invert, tr.pattern.to_i32()))
+        }
+        scene.layers.push(top)
+    } else if tr.kind == TR_STINGER {
+        if tr.has_matte && media is .Some(sd) {
+            let (pic_crop, matte_crop) = if tr.matte_stacked {
+                let hv = (sd.height / 2).to_f32() / std.num.max(1u32, sd.height).to_f32()
+                (compositor.Rect.new(0.0, 0.0, 1.0, hv), compositor.Rect.new(0.0, hv, 1.0, 1.0f32 - hv))
+            } else {
+                let hu = (sd.width / 2).to_f32() / std.num.max(1u32, sd.width).to_f32()
+                (compositor.Rect.new(0.0, 0.0, hu, 1.0), compositor.Rect.new(hu, 0.0, 1.0f32 - hu, 1.0))
+            }
+            scene.layers.push(compositor.Layer.surface(1, before, full, 1))
+            let top = compositor.Layer.surface(2, after, full, 2)
+            top.mask = .Some(sd.clone())
+            top.mask_crop = matte_crop
+            top.passes.push(compositor.FilterPass.matte([w, h], tr.matte_invert))
+            scene.layers.push(top)
+            let ov = compositor.Layer.surface(3, sd, full, 3)
+            ov.src_crop = pic_crop
+            scene.layers.push(ov)
+        } else {
+            let cut_ticks = if tr.cut_point_ms >= 0 {
+                tr.cut_point_ms.saturating_mul((mediatime.TICKS_PER_SEC / 1000).to_i64())
+            } else {
+                duration_ticks / 2
+            }
+            let base = if elapsed_ticks >= cut_ticks { after } else { before }
+            scene.layers.push(compositor.Layer.surface(1, base, full, 1))
+            if media is .Some(sd) {
+                scene.layers.push(compositor.Layer.surface(2, sd, full, 2))
+            }
+        }
+    } else if tr.kind == TR_KEYFRAMES {
+        let wf = w.to_f32()
+        let hf = h.to_f32()
+        let exit_name = spec_exit(tr)
+        let enter_name = spec_enter(tr)
+        let bl = compositor.Layer.surface(1, before, full, 1)
+        let al = compositor.Layer.surface(2, after, full, 2)
+        if !exit_name.is_empty() {
+            apply_canvas_pose(mut bl, eval_keyframe_canvas(setup, exit_name, tr.easing, p, wf, hf), wf, hf)
+        }
+        if !enter_name.is_empty() {
+            apply_canvas_pose(mut al, eval_keyframe_canvas(setup, enter_name, tr.easing, p, wf, hf), wf, hf)
+        }
+        if !exit_name.is_empty() && enter_name.is_empty() {
+            al.id = 1; al.z = 1
+            bl.id = 2; bl.z = 2
+            if al.visible { scene.layers.push(al) }
+            if bl.visible { scene.layers.push(bl) }
+        } else {
+            if bl.visible { scene.layers.push(bl) }
+            if al.visible { scene.layers.push(al) }
+        }
+    } else {
+        scene.layers.push(compositor.Layer.surface(1, after, full, 1))
+    }
+    scene
+}
+
+priv fn decorate_scene(
+    mut scene: compositor.Scene,
+    d: Demand,
+    setup: isocast.proto.Setup,
+    view: View,
+    text: Option<frame.SurfaceDesc>,
+    mut screen: StandIn,
+    with_text: bool,
+) {
+    if with_text && !d.covered && text is .Some(surface) {
+        let id = scene.layers.len() + 1
+        let rect = compositor.Rect.new(0.0, 0.0, surface.width.to_f32(), surface.height.to_f32())
+        scene.layers.push(compositor.Layer.surface(id, surface, rect, id.to_i32()))
+    }
+    screens(mut screen, mut scene, d, setup, view, true)
+}
+
+// Program composition entry point for the media thread. Handles Cover hard cuts,
+// epoch-change cuts (without resuming onto self), steady-state idle canvas
+// release, Move (live incoming scene), and canvas-backed transitions with
+// universal freeze_before and seamless mid-flight interruption.
+priv fn program_frame(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    b: Bridge,
+    mut mix: Dissolve,
+    mut st: TransitionState,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    due: i64,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    outgoing: Vec<Clip>,
+    text: Option<frame.SurfaceDesc>,
+    mut screen: StandIn,
+    max_layers: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor } {
+    drain_transition_replies(mut st, b)
+    poll_all_transition_stingers(mut st)
+    let slot = filter_slot(mut mix, setup.canvas.fps, due, index)
+    start_filters(mut mix, setup, d, slot, live, clips)
+    let w = setup.canvas.width
+    let h = setup.canvas.height
+    let view = View { width: w, height: h, slot: .Some(slot), starts: mix.starts.clone(),
+        time_ns: due_to_ns(due), still: (d.watching & SNAP_ONLY) != 0 }
+    let screen_view = View { width: w, height: h }
+
+    // Cover and any privacy epoch change cut immediately and remember d.changed
+    // so an interrupted transition never resumes from the new scene onto itself.
+    if d.covered || st.epoch != d.epoch {
+        reset_transitions(mut st, d.scene, d.epoch, d.changed)
+        mix.count = 1
+        mix.steps[0] = BlendStep { scene: d.scene }
+        mix.start = d.changed
+        mix.epoch = d.epoch
+        let sc = if d.covered { compose_bounded(setup, d, index, view, [], clips, max_layers) }
+            else { compose_bounded(setup, d, index, view, live, clips, max_layers) }
+        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, !d.covered)
+        return sc
+    }
+
+    // Move transitions animate item geometry inside motion.blood directly with
+    // live incoming clips and live index (never freezing the incoming scene).
+    if d.moving {
+        if st.canvases_allocated { free_transition_canvases(mut st) }
+        st.was_active = false
+        st.frozen_began = -1
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        st.active_wipe_path = ""
+        st.shown_scene = d.scene
+        st.has_shown = true
+        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+        return sc
+    }
+
+    // Resolve duration for an on-demand stinger whose probe wasn't cached yet.
+    let dur_ticks = effective_transition_duration(st, d)
+    if d.tr.kind == TR_STINGER && d.tr.probe_pending && dur_ticks == 0 && d.changed != st.cut_changed && st.has_shown {
+        let fpath = spec_file(d.tr)
+        if wait_for_stinger_probe(mut st, b, fpath) is .Some(ms) {
+            st.probed_began = d.changed
+            st.probed_dur_ticks = (mediatime.TICKS_PER_SEC / 1000).to_i64() * ms.to_i64()
+            dur_ticks = st.probed_dur_ticks
+        } else {
+            st.cut_changed = d.changed
+        }
+    }
+
+    let elapsed_ticks = due - d.changed
+    let active = st.has_shown && d.tr.kind != TR_CUT && d.changed != st.cut_changed &&
+        dur_ticks > 0 && elapsed_ticks < dur_ticks
+    if !active {
+        if st.canvases_allocated { free_transition_canvases(mut st) }
+        st.was_active = false
+        st.frozen_began = -1
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        st.active_wipe_path = ""
+        st.shown_scene = d.scene
+        st.has_shown = true
+        mix.count = 1
+        mix.steps[0] = BlendStep { scene: d.scene }
+        mix.start = d.changed
+        mix.epoch = d.epoch
+        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+        return sc
+    }
+
+    let fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
+    if !ensure_transition_canvases(mut st, w, h, fmt) {
+        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+        return sc
+    }
+
+    let raw_p = std.num.clamp(elapsed_ticks.to_f64() / dur_ticks.to_f64(), 0.0, 1.0).to_f32()
+    if !st.was_active || st.began != d.changed {
+        if st.was_active && st.before_desc is .Some(prev_b) && st.after_desc is .Some(prev_a) {
+            // Interrupted mid-flight: bake the previous composite into scratch
+            // and freeze it as `before` so rapid switches never flash.
+            let baked = build_transition_scene(
+                setup, st.prev_spec, st.prev_progress, st.prev_elapsed_ticks, st.prev_duration_ticks,
+                w, h, d.epoch, prev_b, prev_a, st.prev_media_desc.clone(),
+            )
+            if next_canvas_token(st.slot_scratch, .None, mut st.active_scratch) is .Some(stok) &&
+               render_scene_into_slot(mut gpu, caps, mut baked, stok, w, h, fmt) is .Some(sdesc) {
+                let sb = st.slot_before; st.slot_before = st.slot_scratch; st.slot_scratch = sb
+                st.active_before = true
+                Surfaces.deactivate(prev_b.token) ?? ()
+                st.active_scratch = false
+                st.before_desc = .Some(sdesc)
+                st.frozen_began = d.changed
+            } else {
+                st.frozen_began = -1
+            }
+        } else {
+            st.frozen_began = -1
+        }
+        st.from_scene = st.shown_scene
+        st.began = d.changed
+    }
+
+    let merged_delays: Vec<u64> = []
+    // Render `before` unless already frozen for this transition (freeze_before or interrupted).
+    if st.frozen_began != d.changed || st.before_desc.is_none() {
+        let before_d = d.clone()
+        before_d.scene = st.from_scene
+        let before_clips = if !outgoing.is_empty() { outgoing } else { clips }
+        let before_scene = compose_bounded(setup, before_d, index, view, live, before_clips, max_layers)
+        if before_scene.active_delays is .Some(ds) {
+            for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
+        }
+        before_scene.active_delays = .None
+        decorate_scene(mut before_scene, before_d, setup, screen_view, .None, mut screen, false)
+        let .Some(btok) = next_canvas_token(st.slot_before, st.before_desc.clone(), mut st.active_before) else {
+            let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+            decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+            return sc
+        }
+        let .Some(bdesc) = render_scene_into_slot(mut gpu, caps, mut before_scene, btok, w, h, fmt) else {
+            let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+            decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+            return sc
+        }
+        st.before_desc = .Some(bdesc)
+        if d.freeze_before { st.frozen_began = d.changed }
+    }
+
+    // Always render `after` live on every tick.
+    let after_scene = compose_bounded(setup, d, index, view, live, clips, max_layers)
+    if after_scene.active_delays is .Some(ds) {
+        for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
+    }
+    after_scene.active_delays = .None
+    decorate_scene(mut after_scene, d, setup, screen_view, text, mut screen, true)
+    let .Some(atok) = next_canvas_token(st.slot_after, st.after_desc.clone(), mut st.active_after) else {
+        return after_scene
+    }
+    let .Some(adesc) = render_scene_into_slot(mut gpu, caps, mut after_scene, atok, w, h, fmt) else {
+        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
+        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
+        return sc
+    }
+    st.after_desc = .Some(adesc)
+
+    // Decode optional luma wipe image (off-RT PictureBank still) or stinger video frame.
+    let media_desc: Option<frame.SurfaceDesc> = .None
+    let file_path = spec_file(d.tr)
+    if d.tr.kind == TR_LUMA_WIPE && !file_path.is_empty() {
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        media_desc = decode_transition_wipe(mut st, b, file_path, d.epoch)
+    } else if d.tr.kind == TR_STINGER && !file_path.is_empty() {
+        st.active_wipe_path = ""
+        let stinger_slot = elapsed_slots(setup.canvas.fps, due, d.changed)
+        media_desc = decode_transition_stinger_with(mut st, b, file_path, stinger_slot, setup.canvas.fps, d.epoch, st.probed_began != d.changed)
+    } else {
+        st.active_stinger_slot = .None
+        st.active_stinger_audio = false
+        st.active_stinger_path = ""
+        st.active_wipe_path = ""
+    }
+
+    st.was_active = true
+    st.shown_scene = d.scene
+    st.prev_spec = d.tr.clone()
+    st.prev_progress = raw_p
+    st.prev_elapsed_ticks = std.num.max(0i64, elapsed_ticks)
+    st.prev_duration_ticks = dur_ticks
+    st.prev_media_desc = media_desc.clone()
+
+    let .Some(bdesc) = st.before_desc else { return compose_bounded(setup, d, index, view, live, clips, max_layers) }
+    let .Some(adesc) = st.after_desc else { return compose_bounded(setup, d, index, view, live, clips, max_layers) }
+    let out_scene = build_transition_scene(
+        setup, d.tr, raw_p, std.num.max(0i64, elapsed_ticks), dur_ticks,
+        w, h, d.epoch, bdesc, adesc, media_desc,
+    )
+    out_scene.time_ns = view.time_ns
+    if !view.still && st.frozen_began != d.changed { out_scene.active_delays = .Some(merged_delays) }
+    out_scene
+}
+
+// --- Stinger audio lifecycle (2-entry cue queue, auto-clear, split rebase) ---
+
+priv fn clear_stinger_cues(mut m: Mixer) {
+    m.stinger_cur = .None
+    m.stinger_next = .None
+}
+
+priv fn rebase_one_cue(opt: Option<StingerCue>, split_samples: u64) -> Option<StingerCue> {
+    let .Some(c) = opt else { return .None }
+    let new_start = c.start.saturating_sub(split_samples.to_i64())
+    let new_end = new_start.saturating_add(c.len.to_i64())
+    if new_end <= 0 { return .None }
+    .Some(StingerCue { slot: c.slot, start: new_start, len: c.len })
+}
+
+priv fn rebase_stinger_cues(mut m: Mixer, cur: Option<StingerCue>, next: Option<StingerCue>, split_samples: u64) {
+    let c1 = rebase_one_cue(cur, split_samples)
+    let c2 = rebase_one_cue(next, split_samples)
+    if c1.is_some() {
+        m.stinger_cur = c1
+        m.stinger_next = c2
+    } else {
+        m.stinger_cur = c2
+        m.stinger_next = .None
+    }
+}
+
+priv fn advance_stinger_cues(mut m: Mixer) {
+    let cur_pos = m.cursor.to_i64()
+    if m.stinger_cur is .Some(c) && cur_pos >= c.start.saturating_add(c.len.to_i64()) {
+        m.stinger_cur = m.stinger_next
+        m.stinger_next = .None
+    }
+    if m.stinger_cur is .Some(c) && cur_pos >= c.start.saturating_add(c.len.to_i64()) {
+        m.stinger_cur = .None
+    }
+}
+
+priv fn sync_stinger_audio(mut m: Mixer, st: TransitionState, d: Demand, due: i64, index: u64, fps: u32) {
+    if d.covered || (m.stinger_epoch != 0 && m.stinger_epoch != d.epoch) {
+        clear_stinger_cues(mut m)
+        m.stinger_epoch = d.epoch
+        return
+    }
+    let dur_ticks = effective_transition_duration(st, d)
+    if d.tr.kind == TR_STINGER && st.active_stinger_audio && st.active_stinger_slot is .Some(slot) &&
+       dur_ticks > 0 && d.changed != st.cut_changed && due < d.changed.saturating_add(dur_ticks) {
+        if m.stinger_last_changed != d.changed || m.stinger_epoch != d.epoch {
+            m.stinger_last_changed = d.changed
+            m.stinger_epoch = d.epoch
+            let new_start = samples(index, fps).to_i64() + (d.changed - due) / 2940
+            let new_len = std.num.max(0i64, dur_ticks / 2940).to_u64()
+            let next_cue = StingerCue { slot, start: new_start, len: new_len }
+            if m.stinger_cur is .Some(prev) && m.cursor.to_i64() < new_start && prev.start < new_start {
+                // Keep the first stinger's unmixed prefix inside the latency window,
+                // clipped cleanly at the second stinger's exact start sample.
+                let clipped = (new_start - prev.start).to_u64()
+                m.stinger_cur = .Some(StingerCue { slot: prev.slot, start: prev.start, len: std.num.min(prev.len, clipped) })
+                m.stinger_next = .Some(next_cue)
+            } else {
+                m.stinger_cur = .Some(next_cue)
+                m.stinger_next = .None
+            }
+        }
+    } else if m.stinger_last_changed != d.changed && m.stinger_cur.is_some() {
+        let switch_sample = samples(index, fps).to_i64() + (d.changed - due) / 2940
+        if m.stinger_cur is .Some(prev) {
+            let clipped = std.num.max(0i64, switch_sample - prev.start).to_u64()
+            let nlen = std.num.min(prev.len, clipped)
+            if m.cursor.to_i64() >= prev.start.saturating_add(nlen.to_i64()) {
+                clear_stinger_cues(mut m)
+            } else {
+                m.stinger_cur = .Some(StingerCue { slot: prev.slot, start: prev.start, len: nlen })
+                m.stinger_next = .None
+            }
+        }
+    }
+}
+
+priv fn mix_stinger_pcm(mut block: audiograph.Block, cursor: u64, cue: StingerCue) needs { Host } {
+    if cue.len == 0 { return }
+    let block_start = cursor.to_i64()
+    let block_end = block_start + 128
+    let end = cue.start.saturating_add(cue.len.to_i64())
+    if block_end <= cue.start || block_start >= end { return }
+    let from = std.num.max(block_start, cue.start)
+    let until = std.num.min(block_end, end)
+    let skip = (from - block_start).to_u64()
+    let count = (until - from).to_u64()
+    let pos = (from - cue.start).to_u64()
+    let scratch = audiograph.Block.silence()
+    if std.os.windows() {
+        if !Host.clip_pcm(cue.slot, pos, mut scratch.samples) { return }
+        for i in 0u64..count {
+            let l = scratch.samples[i]
+            let r = scratch.samples[128 + i]
+            if l.is_finite() { block.samples[skip + i] += l }
+            if r.is_finite() { block.samples[128 + skip + i] += r }
+        }
+    } else {
+        if !Host.clip_pcm(cue.slot, pos, mut scratch.samples[0..count]) { return }
+        for i in 0u64..count {
+            let s = scratch.samples[i]
+            if s.is_finite() {
+                block.samples[skip + i] += s
+                block.samples[128 + skip + i] += s
+            }
+        }
+    }
+}
+
+priv fn mix_stinger_cues(m: Mixer, mut block: audiograph.Block) needs { Host } {
+    if m.stinger_cur is .Some(c1) { mix_stinger_pcm(mut block, m.cursor, c1) }
+    if m.stinger_next is .Some(c2) { mix_stinger_pcm(mut block, m.cursor, c2) }
+}
+
+// --- Inline unit tests covering all Round 2 fixes and parity behaviors ---
+
+priv fn test_trans_cfg(home: str, setup_dir: str, plugins: str) -> Settings {
+    Settings {
+        os: "macos", home: home.clone(), setup_dir: setup_dir.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+        service: "isocast", plugins: plugins.clone(), file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.toml",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false,
+    }
+}
+
+test "transition parsing honors kinds, defaults, easing, clamping and cut degradation" {
+    let cfg = test_trans_cfg("/tmp", "/tmp", "")
+    let probed = std.BTreeMap.new<str, i64>()
+    probed.insert("/tmp/stinger.mov", 1200i64)
+    probed.insert("/tmp/bad.mov", -1i64)
+
+    let (f_spec, f_ms) = parse_transition_spec(isocast.proto.parse_json(r#"{"kind":"fade"}"#)?, cfg, probed)
+    assert f_spec.kind == TR_FADE && f_ms == 300 && f_spec.easing is .Linear
+
+    let (sw_spec, sw_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r#"{"kind":"swipe","direction":"up","swipe_in":false,"duration_ms":99999}"#)?,
+        cfg, probed,
+    )
+    assert sw_spec.kind == TR_SWIPE && sw_ms == 10000 && sw_spec.direction == DIR_UP && !sw_spec.swipe_in && sw_spec.easing is .EaseInOut
+
+    let (fc_spec, fc_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r##"{"kind":"fade_to_color","color":"#ff0080","switch_point":25,"duration_ms":600}"##)?,
+        cfg, probed,
+    )
+    assert fc_spec.kind == TR_FADE_TO_COLOR && fc_ms == 600 && (fc_spec.switch_point - 25.0).abs() < 0.01 && fc_spec.color_r > 0.99
+
+    let (lw_spec, lw_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r#"{"kind":"luma_wipe","pattern":"checkerboard","softness":0.15,"invert":true,"image":"/tmp/m.webp"}"#)?,
+        cfg, probed,
+    )
+    assert lw_spec.kind == TR_LUMA_WIPE && lw_ms == 300 && lw_spec.pattern == 11 && lw_spec.invert && lw_spec.easing is .Linear && spec_file(lw_spec) == "/tmp/m.webp"
+
+    let (st_spec, st_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r#"{"kind":"stinger","file":"/tmp/stinger.mov","cut_point_ms":450,"matte":{"layout":"stacked","invert":true}}"#)?,
+        cfg, probed,
+    )
+    assert st_spec.kind == TR_STINGER && st_ms == 1200 && st_spec.cut_point_ms == 450 && st_spec.has_matte && st_spec.matte_stacked && st_spec.matte_invert && !st_spec.probe_pending
+
+    let (bad_spec, bad_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r#"{"kind":"stinger","file":"/tmp/bad.mov"}"#)?,
+        cfg, probed,
+    )
+    assert bad_spec.kind == TR_CUT && bad_ms == 0
+
+    let (pend_spec, pend_ms) = parse_transition_spec(
+        isocast.proto.parse_json(r#"{"kind":"stinger","file":"/tmp/new.mov"}"#)?,
+        cfg, probed,
+    )
+    assert pend_spec.kind == TR_STINGER && pend_spec.probe_pending && pend_ms == 0
+
+    let (sh_spec, sh_ms) = parse_transition_spec(isocast.proto.parse_json(r#"{"kind":"shader","duration_ms":500}"#)?, cfg, probed)
+    assert sh_spec.kind == TR_CUT && sh_ms == 0
+}
+
+test "blocker 1 and 2: MCP and hotkey transition paths enforce folder roots and never re-resolve" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        std.sys.Fs.make_dir_all("/book")?
+        std.sys.Fs.make_dir_all("/shared")?
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.write_text("/shared/ok.mov", "ok")?
+        std.sys.write_text("/shared/wipe.png", "ok")?
+        std.sys.write_text("/private/secret.mov", "secret")?
+        std.sys.write_text("/private/secret.png", "secret")?
+        let cfg = test_trans_cfg("/tmp", "/book", "/plugins")
+        let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"Sec","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"a","kind":"color","color":"#ff0000"}],"scenes":[{"id":"s1","items":[{"source":"a"}]},{"id":"s2","items":[{"source":"a"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let roots = isocast.library.Roots.new()
+        roots.set(["/shared"])?
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots, ready: true }
+        let s = Server { local: 0, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "x" }
+
+        // Blocker 1a: MCP switch_scene with private stinger or wipe image is denied.
+        let req_st = isocast.proto.Request {
+            id: .Null, method: "switch_scene", by: "mcp:x", notification: false, client_id: 1,
+            params: isocast.proto.parse_json(r#"{"scene":"s2","transition":{"kind":"stinger","file":"/private/secret.mov"}}"#)?,
+        }
+        assert (try prepare_switch_transition(s, mcp, mut req_st)) is .Err(_)
+
+        let req_lw = isocast.proto.Request {
+            id: .Null, method: "switch_scene", by: "mcp:x", notification: false, client_id: 1,
+            params: isocast.proto.parse_json(r#"{"scene":"s2","transition":{"kind":"luma_wipe","image":"/private/secret.png"}}"#)?,
+        }
+        assert (try prepare_switch_transition(s, mcp, mut req_lw)) is .Err(_)
+
+        // MCP switch_scene with file inside approved folder succeeds.
+        let req_ok = isocast.proto.Request {
+            id: .Null, method: "switch_scene", by: "mcp:x", notification: false, client_id: 1,
+            params: isocast.proto.parse_json(r#"{"scene":"s2","transition":{"kind":"stinger","file":"/shared/ok.mov"}}"#)?,
+        }
+        assert (try prepare_switch_transition(s, mcp, mut req_ok)) is .Ok(_)
+
+        // Blocker 1b & R2-B3: hotkeys transition files are captured by auth.media_files,
+        // while program.screenshot output args.path is excluded.
+        let hk_doc = isocast.proto.parse_json(r#"{"hotkeys":{"k1":{"keys":"f13","action":"transition.take_with","args":{"transition":{"kind":"stinger","file":"/private/secret.mov"}}},"shot":{"keys":"f14","action":"program.screenshot","args":{"path":"/private/shot.png"}}}}"#)?
+        let found = isocast.proto.media_files(hk_doc)?
+        assert found.any { pair => pair.1 == "/private/secret.mov" }
+        assert !(found.any { pair => pair.1 == "/private/shot.png" })
+
+        // Known-unreadable stinger is rejected before handle_rpc records it.
+        s.stinger_probed.insert("/shared/ok.mov", -1i64)
+        let req_unreadable = isocast.proto.Request {
+            id: .Null, method: "switch_scene", by: "local", notification: false, client_id: 1,
+            params: isocast.proto.parse_json(r#"{"scene":"s2","transition":{"kind":"stinger","file":"/shared/ok.mov"}}"#)?,
+        }
+        assert (try prepare_switch_transition(s, .LocalPerson { by: "local" }, mut req_unreadable)) is .Err(_)
+    }
+}
+
+test "blocker 3: 32-byte extended-size overflow .mov and EBML overflow never trap" {
+    // Exact 32-byte repro: 16-byte ftyp box + 16-byte box with size=1 and extended_size=u64::MAX.
+    let crafted: Vec<u8> = [
+        0u8, 0, 0, 16, 102, 116, 121, 112, 113, 116, 32, 32, 0, 0, 0, 0,
+        0, 0, 0, 1, 109, 111, 111, 118, 255, 255, 255, 255, 255, 255, 255, 255,
+    ]
+    assert probe_isobmff_bytes(crafted.view_of()).is_none()
+
+    // Nested moov / mdia extended-size u64::MAX overflow repros.
+    let bad_moov: Vec<u8> = [
+        0u8, 0, 0, 1, 116, 114, 97, 107, 255, 255, 255, 255, 255, 255, 255, 255,
+    ]
+    assert parse_moov_ms(bad_moov.view_of()).is_none()
+    assert parse_mdia_ms(bad_moov.view_of()).is_none()
+
+    // Valid ISO BMFF mvhd v0 + valid EBML Info still parse exact durations.
+    let mvhd_v0: Vec<u8> = [
+        0u8, 0, 0, 28, 109, 118, 104, 100,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 3, 232, 0, 0, 5, 220,
+    ]
+    assert parse_moov_ms(mvhd_v0.view_of()) == .Some(1500u64)
+
+    let info_ebml: Vec<u8> = [
+        0x2au8, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40,
+        0x44, 0x89, 0x84, 0x44, 0x54, 0x80, 0x00,
+    ]
+    assert parse_ebml_info_ms(info_ebml.view_of()) == .Some(850u64)
+}
+
+test "custom keyframes interpolate missing properties across stops and reject non-finite poses" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"a"},{"id":"b"}],"keyframes":[
+        {"id":"sparse","frames":[{"at":0.0,"opacity":0.0,"translate":["-100%","0px"]},{"at":0.5,"translate":["0px","0px"]},{"at":1.0,"opacity":1.0}]},
+        {"id":"huge","frames":[{"at":0.0,"scale":1e38},{"at":1.0,"scale":1e38}]}
+    ]}"##)?
+    // At p=0.5, opacity is omitted at the 0.5 stop so it interpolates 0.0 -> 1.0 = 0.5 (not snapping to default 1.0).
+    let mid = eval_keyframe_canvas(setup, "sparse", .Linear, 0.5, 320.0, 180.0)
+    assert (mid.opacity - 0.5f32).abs() < 0.01 && mid.tx.abs() < 0.1
+
+    // Huge scale overflows f32 (320 * 1e38 = inf) -> layer marked invisible with finite dst_rect.
+    let huge = eval_keyframe_canvas(setup, "huge", .Linear, 0.5, 320.0, 180.0)
+    let layer = compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(320, 180), 1)
+    apply_canvas_pose(mut layer, huge, 320.0, 180.0)
+    assert !layer.visible && layer.dst_rect.is_finite()
+}
+
+test "blocker 5: stinger audio clears on end, stop and pause, rebases across splits, and preserves interrupted prefix" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"a"},{"id":"b"}]}"#)?
+    let m = mixer(setup, [], 0)?
+    let st = TransitionState { active_stinger_slot: .Some(8u32), active_stinger_audio: true }
+    let d = Demand { epoch: 1, changed: 141120000, duration_ticks: 141120000, tr: TransitionSpec { kind: TR_STINGER } }
+
+    // 1. Arm at frame 300 (10s = 480000 samples) for 1s (48000 samples).
+    sync_stinger_audio(mut m, st, d, 141120000, 300, 30)
+    assert m.stinger_cur is .Some(c) && c.slot == 8 && c.start == 480000 && c.len == 48000
+
+    // 2. Advancing cursor past end auto-clears the cue (never replays in take 2).
+    m.cursor = 528000
+    advance_stinger_cues(mut m)
+    assert m.stinger_cur.is_none()
+
+    // 3. Rebase across a split: stinger starts at 45000 (len 48000), split at 48000 -> start=-3000 in take 2.
+    let mid_cue = StingerCue { slot: 8, start: 45000, len: 48000 }
+    rebase_stinger_cues(mut m, .Some(mid_cue), .None, 48000)
+    assert m.stinger_cur is .Some(r) && r.start == -3000 && r.len == 48000
+    // Already-finished stinger before split is dropped completely.
+    rebase_stinger_cues(mut m, .Some(StingerCue { slot: 8, start: 0, len: 48000 }), .None, 48000)
+    assert m.stinger_cur.is_none()
+
+    // 4. Stinger B interrupting stinger A inside mix delay keeps A's unmixed prefix and queues B.
+    m.cursor = 1000
+    m.stinger_last_changed = 0
+    let d1 = Demand { epoch: 1, changed: 1000000, duration_ticks: 141120000, tr: TransitionSpec { kind: TR_STINGER } }
+    sync_stinger_audio(mut m, st, d1, 1000000, 1, 30) // start=1600
+    let st2 = TransitionState { active_stinger_slot: .Some(9u32), active_stinger_audio: true }
+    let d2 = Demand { epoch: 1, changed: 2000000, duration_ticks: 141120000, tr: TransitionSpec { kind: TR_STINGER } }
+    sync_stinger_audio(mut m, st2, d2, 2000000, 2, 30) // start=3200
+    assert m.stinger_cur is .Some(a) && a.slot == 8 && a.start == 1600 && a.len == 1600
+    assert m.stinger_next is .Some(b) && b.slot == 9 && b.start == 3200 && b.len == 48000
+
+    // 5. R2-B4: recording pause clears the recording mixer via clear_stinger_cues,
+    // while stream/archive mixers keep arming and playing stingers with d.paused == true.
+    clear_stinger_cues(mut m)
+    assert m.stinger_cur.is_none() && m.stinger_next.is_none()
+    let m_stream = mixer(setup, [], 0)?
+    let dp = d2.clone()
+    dp.paused = true
+    sync_stinger_audio(mut m_stream, st2, dp, 2000000, 3, 30)
+    assert m_stream.stinger_cur is .Some(sc) && sc.slot == 9 && sc.len == 48000
+}
+
+priv struct MockTransState {
+    opens: u64 = 0,
+    fail_open: bool = false,
+    fail_frame: bool = false,
+    sleep_calls: u64 = 0,
+    gens: Vec<u32> = [],
+    free_banks: u64 = 0,
+    active_slots: Vec<u16> = [],
+    probe_bytes: Vec<u8> = [],
+    probe_pos: u64 = 0,
+}
+
+priv layer MockTransHost(st: std.sync.Shared<std.sync.Mutex<MockTransState>>): Host needs { Host } {
+    fn clip_open(_i: u32, path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool {
+        if path.len() == 0 { return false }
+        st.with_mutex { mut s => s.opens += 1; !s.fail_open }
+    }
+    fn clip_frame(_i: u32, token: u64, _slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool {
+        if token == 0 && fps == 0 {
+            let fail_it = st.with_mutex { s => s.fail_frame }
+            if fail_it { w = 4; h = 0; return false }
+            w = 0; h = 0; return true
+        }
+        let fail_it = st.with_mutex { mut s => s.gens.push((token & 0xffffffffu64).to_u32()); s.fail_frame }
+        if fail_it { return false }
+        w = 320; h = 180; true
+    }
+    fn sleep_until(_t: u64) -> bool {
+        st.with_mutex { mut s => s.sleep_calls += 1 }
+        false
+    }
+    fn picture_open(_path: [u8], _max: u64, mut size: u64) -> i64 {
+        let len = st.with_mutex { mut s => s.probe_pos = 0; s.probe_bytes.len() }
+        if len == 0 { return -1 }
+        size = len
+        1
+    }
+    fn picture_read(handle: i64, mut dst: [u8]) -> i64 {
+        if handle != 1 { return -1 }
+        st.with_mutex { mut s =>
+            if s.probe_pos >= s.probe_bytes.len() { return 0 }
+            let avail = s.probe_bytes.len() - s.probe_pos
+            let take = std.num.min(avail, dst.len())
+            for k in 0..take { dst[k] = s.probe_bytes[s.probe_pos + k] }
+            s.probe_pos += take
+            take.to_i64()
+        }
+    }
+    fn picture_close(_handle: i64) {}
+    ..
+}
+
+priv layer MockTransSurfaces(st: std.sync.Shared<std.sync.Mutex<MockTransState>>): Surfaces {
+    fn open_gpu(_cache: str, _shader: str) -> compositor.Engine fails { Fault } { fail fault("unused") }
+    fn alloc_bank(_bank: u16, _slots: u16, _w: u32, _h: u32, _fmt: frame.PixelFormat, _color: frame.ColorInfo) fails { SurfaceError } {}
+    fn free_bank(_bank: u16) fails { SurfaceError } {
+        st.with_mutex { mut s => s.free_banks += 1; s.active_slots.clear() }
+    }
+    fn activate(token: frame.Token) fails { SurfaceError } {
+        let slot = token.slot()
+        let clash = st.with_mutex { mut s =>
+            if s.active_slots.contains(slot) { true } else { s.active_slots.push(slot); false }
+        }
+        if clash { fail .Unavailable }
+    }
+    fn deactivate(token: frame.Token) fails { SurfaceError } {
+        let slot = token.slot()
+        st.with_mutex { mut s => s.active_slots.retain { x => x != slot } }
+    }
+    fn alias_external(_dst: frame.Token, _src: frame.Token) fails { SurfaceError } {}
+    fn unbind(_token: frame.Token) fails { SurfaceError } {}
+    fn stride(_token: frame.Token, _plane: u32) -> u32 fails { SurfaceError } { 0 }
+    fn read_plane(_token: frame.Token, _plane: u32, mut _dst: [u8]) fails { SurfaceError } {}
+    fn write_plane(_token: frame.Token, _plane: u32, _src: [u8], _stride: u32) fails { SurfaceError } {}
+    fn ring_offer(_index: u32, _pid: u64, _ticket: [u8], _bank: u16, _slots: u16) fails { Fault } {}
+    fn stats(_gpu: compositor.Engine) -> GpuStats fails { compositor.Error } { fail .Disabled }
+}
+
+test "blockers 3, 4 and 6: host probe handles 32-byte overflow, monotonic gens survive reset, and >8 files never thrash" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {
+        probe_bytes: [
+            0u8, 0, 0, 16, 102, 116, 121, 112, 113, 116, 32, 32, 0, 0, 0, 0,
+            0, 0, 0, 1, 109, 111, 111, 118, 255, 255, 255, 255, 255, 255, 255, 255,
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), reactor.Reactor.Disabled } {
+        // Blocker 3 via Host.picture_open stream path: never traps.
+        let halt = Atomic.new(false)
+        let stop = Atomic.new(false)
+        assert probe_stinger_host("/tmp/overflow.mov", halt, stop).is_none()
+
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let cfg = test_trans_cfg("/tmp", "/tmp", "")
+
+        // Blocker 6: 10 stinger files -> sync preloads 8, subsequent syncs open 0!
+        let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"a"},{"id":"b"}],
+            "transition_presets":{
+                "p0":{"kind":"stinger","file":"/tmp/s0.mov"},"p1":{"kind":"stinger","file":"/tmp/s1.mov"},
+                "p2":{"kind":"stinger","file":"/tmp/s2.mov"},"p3":{"kind":"stinger","file":"/tmp/s3.mov"},
+                "p4":{"kind":"stinger","file":"/tmp/s4.mov"},"p5":{"kind":"stinger","file":"/tmp/s5.mov"},
+                "p6":{"kind":"stinger","file":"/tmp/s6.mov"},"p7":{"kind":"stinger","file":"/tmp/s7.mov"},
+                "p8":{"kind":"stinger","file":"/tmp/s8.mov"},"p9":{"kind":"stinger","file":"/tmp/s9.mov"}
+            }}"#)?
+        let st = TransitionState {}
+        sync_transition_media(mut st, b, setup, cfg, false)
+        assert mock.with_mutex { s => s.opens } == 8
+        sync_transition_media(mut st, b, setup, cfg, false)
+        sync_transition_media(mut st, b, setup, cfg, false)
+        assert mock.with_mutex { s => s.opens } == 8
+
+        // Blocker 4: generations stay strictly monotonic across invalidate/reset!
+        let d1 = decode_transition_stinger(mut st, "/tmp/s0.mov", 0, 30, 1)
+        assert d1.is_some()
+        let g1 = mock.with_mutex { s => s.gens[0] }
+        invalidate_transition_stingers(mut st)
+        let d2 = decode_transition_stinger(mut st, "/tmp/s0.mov", 0, 30, 1)
+        assert d2.is_some()
+        let g2 = mock.with_mutex { s => s.gens[1] }
+        assert g2 > g1
+        release_transitions(mut st)
+    }
+}
+
+test "blocker 7, epoch-cut and idle-canvas-release in program_frame" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"tp","kind":"test_pattern"},{"id":"blue","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"a","items":[{"source":"tp"}]},{"id":"b","items":[{"source":"tp"},{"source":"blue"}]}]}"##)?
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let blend = Dissolve {}
+        let st = TransitionState {}
+        let screen = StandIn {}
+
+        // Steady state on scene a.
+        let d0 = Demand { epoch: 1, scene: 0 }
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, d0, 0, 0, [], [], [], .None, mut screen, 64)
+        assert st.has_shown && !st.canvases_allocated
+
+        // Blocker 7: Move with freeze_before=true keeps incoming scene live (uses live index 5, not frozen index 0).
+        let dm = Demand { epoch: 1, scene: 1, moving: true, freeze_before: true, changed: 1000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_MOVE } }
+        let sm = program_frame(mut gpu, caps, b, mut blend, mut st, setup, dm, 2000, 5, [], [], [], .None, mut screen, 64)
+        assert sm.layers.len() == 2 && sm.layers[0].content is .TestPattern { frame_index: 5, .. }
+
+        // Start a slide transition, then bump epoch mid-transition (e.g. hiding an app):
+        // must cut and NOT resume the slide onto itself on the next frame!
+        let ds = Demand { epoch: 1, scene: 0, changed: 20000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_SLIDE } }
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds, 22000, 6, [], [], [], .None, mut screen, 64)
+        assert st.was_active && st.canvases_allocated
+
+        let ds_ep = ds.clone()
+        ds_ep.epoch = 2
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds_ep, 24000, 7, [], [], [], .None, mut screen, 64)
+        assert !st.was_active && !st.canvases_allocated && st.cut_changed == 20000
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds_ep, 26000, 8, [], [], [], .None, mut screen, 64)
+        assert !st.was_active && !st.canvases_allocated
+
+        // After a normal transition finishes, canvases are freed immediately on the idle tick.
+        let df = Demand { epoch: 2, scene: 1, changed: 30000, duration_ticks: 5000, tr: TransitionSpec { kind: TR_FADE } }
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, df, 32000, 9, [], [], [], .None, mut screen, 64)
+        assert st.was_active && st.canvases_allocated
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, df, 36000, 10, [], [], [], .None, mut screen, 64)
+        assert !st.was_active && !st.canvases_allocated
+
+        // R2-B1: four consecutive mid-flight interruptions keep baking into scratch without SlotInUse.
+        let t0 = 50000i64
+        for step in 0u64..5 {
+            let di = Demand { epoch: 2, scene: step % 2, changed: t0 + step.to_i64() * 1000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_FADE } }
+            let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, di, t0 + step.to_i64() * 1000 + 500, 20 + step, [], [], [], .None, mut screen, 64)
+            assert st.was_active && !st.active_scratch
+            if step > 0 { assert st.frozen_began == di.changed }
+        }
+    }
+}
+
+test "round 2b B2 and B5: failed stinger opens remembered, wipe waits once per switch, 4 GiB probe limit" {
+    assert MAX_PROBE_FILE_BYTES == 4294967296u64 && MAX_PROBE_SCAN_BYTES == 4294967296u64
+    assert TRANSITION_STILL_BASE == 64u32 && TRANSITION_WIPE_BANK == 19170u16
+    let mock = std.sync.Shared.new_mutex(MockTransState { fail_open: true })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let st = TransitionState {}
+        // Failed stinger open is attempted once (audio + video fallback = 2 calls), then remembered.
+        assert open_transition_stinger(mut st, "/tmp/audio-only.mov", true).is_none()
+        let first_opens = mock.with_mutex { s => s.opens }
+        assert first_opens == 2
+        for _ in 0..10 { assert open_transition_stinger(mut st, "/tmp/audio-only.mov", true).is_none() }
+        assert mock.with_mutex { s => s.opens } == first_opens
+
+        // Failed clip_frame closes the slot and records the path in stinger_failed.
+        mock.with_mutex { mut s => s.fail_open = false; s.fail_frame = true }
+        assert decode_transition_stinger(mut st, "/tmp/bad-frame.mov", 0, 30, 1).is_none()
+        let after_bad = mock.with_mutex { s => s.opens }
+        assert decode_transition_stinger(mut st, "/tmp/bad-frame.mov", 1, 30, 1).is_none()
+        assert mock.with_mutex { s => s.opens } == after_bad && st.stinger_failed.contains("/tmp/bad-frame.mov")
+
+        // Wipe image still in flight waits at most once per switch (st.began).
+        st.began = 12345
+        assert decode_transition_wipe(mut st, b, "/tmp/slow-wipe.png", 1).is_none()
+        let w1 = mock.with_mutex { s => s.sleep_calls }
+        assert w1 == 1 && st.wipe_waited == 12345
+        for _ in 0..5 { assert decode_transition_wipe(mut st, b, "/tmp/slow-wipe.png", 1).is_none() }
+        assert mock.with_mutex { s => s.sleep_calls } == w1
+        release_transitions(mut st)
+    }
+}
+
+@derive(Copy)
+priv struct MockReplayState {
+    now_ticks: u64 = 1_000_000_000,
+    opens: u64 = 0,
+    still_opening: bool = false,
+    sleep_calls: u64 = 0,
+}
+
+priv layer MockReplayHost(st: std.sync.Shared<std.sync.Mutex<MockReplayState>>): Host needs { Host } {
+    fn now_ticks() -> u64 { st.with_mutex { s => s.now_ticks } }
+    fn sleep_until(t: u64) -> bool {
+        st.with_mutex { mut s =>
+            s.sleep_calls += 1
+            if t > s.now_ticks { s.now_ticks = t }
+        }
+        true
+    }
+    fn clip_open(_i: u32, path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool {
+        if path.len() == 0 { return false }
+        st.with_mutex { mut s => s.opens += 1 }
+        true
+    }
+    fn clip_frame(_i: u32, token: u64, _slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool {
+        let opening = st.with_mutex { s => s.still_opening }
+        if opening { w = 3; h = 0; return false }
+        if token == 0 && fps == 0 { w = 0; h = 0; return true }
+        w = 320; h = 180; true
+    }
+    ..
+}
+
+test "stinger replay rewinds idle and quick reuses and caps open waits" {
+    let mock = std.sync.Shared.new_mutex(MockReplayState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let surf = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move surf)
+    provide { Host.Disabled, MockReplayHost(mock), MockTransSurfaces(surf), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let st = TransitionState { began: 100 }
+
+        // 1. First play opens once and records played=100.
+        assert decode_transition_stinger_with(mut st, b, "/tmp/mat.mov", 0, 30, 1, true).is_some()
+        assert mock.with_mutex { s => s.opens } == 1
+        assert st.stingers[0].played == 100
+
+        // 2. Quick replay (< 1 s idle, new began=200) rewinds by reopening the slot.
+        st.began = 200
+        assert decode_transition_stinger_with(mut st, b, "/tmp/mat.mov", 0, 30, 1, true).is_some()
+        assert mock.with_mutex { s => s.opens } == 2
+        assert st.stingers[0].played == 200
+
+        // 3. Idle >= 1 s after transition finishes rewinds proactively in poll_all_transition_stingers.
+        st.active_stinger_path = ""
+        mock.with_mutex { mut s => s.now_ticks += mediatime.TICKS_PER_SEC / 2 }
+        poll_all_transition_stingers(mut st)
+        assert mock.with_mutex { s => s.opens } == 2
+        mock.with_mutex { mut s => s.now_ticks += mediatime.TICKS_PER_SEC }
+        poll_all_transition_stingers(mut st)
+        assert mock.with_mutex { s => s.opens } == 3 && st.stingers[0].opening && st.stingers[0].played == -1
+        poll_all_transition_stingers(mut st)
+        assert !st.stingers[0].opening
+        // Next play after idle rewind reuses the already-rewound slot with 0 extra opens.
+        st.began = 300
+        assert decode_transition_stinger_with(mut st, b, "/tmp/mat.mov", 0, 30, 1, true).is_some()
+        assert mock.with_mutex { s => s.opens } == 3
+
+        // 4. Stinger wait cap: probe-tick (allow_wait=false) skips wait; slow opening file waits once across switches.
+        mock.with_mutex { mut s => s.still_opening = true; s.sleep_calls = 0 }
+        st.began = 400
+        assert decode_transition_stinger_with(mut st, b, "/tmp/slow.mov", 0, 30, 1, false).is_none()
+        assert mock.with_mutex { s => s.sleep_calls } == 0
+        assert decode_transition_stinger_with(mut st, b, "/tmp/slow.mov", 0, 30, 1, true).is_none()
+        let sleeps_once = mock.with_mutex { s => s.sleep_calls }
+        assert sleeps_once > 0 && st.stingers[1].waited
+        // Switching again while still opening must NOT wait a second time.
+        st.began = 500
+        assert decode_transition_stinger_with(mut st, b, "/tmp/slow.mov", 0, 30, 1, true).is_none()
+        assert mock.with_mutex { s => s.sleep_calls } == sleeps_once
+        release_transitions(mut st)
+    }
+}

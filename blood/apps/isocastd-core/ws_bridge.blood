@@ -5,7 +5,12 @@
 namespace isocastd_core
 
 priv const WS_RPC_BIT: u64 = 0x8000000000000000
+priv const WS_BASE_OUTBOX: u64 = 262144
 priv const WS_MAX_OUTBOX: u64 = 16777280
+priv const WS_LARGE_LAN_BUDGET: u64 = 41943040
+priv const WS_LARGE_TOTAL_BUDGET: u64 = 67108864
+priv const WS_MAX_PENDING_EVENTS: u64 = 512
+priv const WS_MAX_PAUSED_LISTS_LAN: u64 = 8
 
 priv struct WsPeerState {
     fd: u64,
@@ -14,7 +19,10 @@ priv struct WsPeerState {
     sleep_budget_ms: u64 = isocast.obsws.MAX_SLEEP_MS,
     task: Option<isocast.obsws.RequestTask> = .None,
     waiting_rpc: bool = false,
+    yielding: bool = false,
     sleep_until_ms: Option<u64> = .None,
+    pic_epoch: Option<u64> = .None,
+    pic_stale: bool = false,
 }
 
 priv struct WsBridge {
@@ -27,6 +35,7 @@ priv struct WsBridge {
     captured_reply: str = "",
     last_meters_ms: u64 = 0,
     seen_version: u64 = 0,
+    last_epoch: u64 = 0,
 }
 
 priv fn ws_rpc_id(fd: u64) -> u64 { fd | WS_RPC_BIT }
@@ -40,37 +49,49 @@ priv fn ws_peer_state_idx(mut b: WsBridge, fd: u64) -> u64 {
 
 priv fn ws_peer_waiting(b: WsBridge, fd: u64) -> bool {
     if (b.peers.find_index { p => p.fd == fd }) is .Some(idx) {
-        return b.peers[idx].waiting_rpc || b.peers[idx].sleep_until_ms.is_some()
+        return b.peers[idx].waiting_rpc || b.peers[idx].sleep_until_ms.is_some() || b.peers[idx].yielding
     }
     false
 }
 
 priv fn ws_bridge_deadline(b: WsBridge, peer: WsPeer) -> Option<u64> {
     let waiting = false
+    let yielding = false
     let sleep_at: Option<u64> = .None
     if (b.peers.find_index { p => p.fd == peer.fd }) is .Some(idx) {
         let st = b.peers[idx]
         waiting = st.waiting_rpc || st.sleep_until_ms.is_some()
+        yielding = st.yielding
         sleep_at = st.sleep_until_ms
     }
-    if waiting {
-        // Leave the session's idle deadline out while waiting: ws_read will not
-        // advance the session until the Sleep or pending RPC completes.
-        if peer.write_until != 0 {
+    if peer.drop || peer.closing {
+        return if peer.write_until != 0 { .Some(peer.write_until) } else { .None }
+    }
+    if peer.write_until != 0 {
+        if waiting {
             if sleep_at is .Some(at) { return .Some(std.num.min(peer.write_until, at)) }
             return .Some(peer.write_until)
         }
+        let due = peer.session.next_deadline_ms()
+        return .Some(std.num.min(due ?? peer.write_until, peer.write_until))
+    }
+    if yielding { return .Some(0) }
+    if waiting {
+        // Leave the session's idle deadline out while waiting: ws_read will not
+        // advance the session until the Sleep or pending RPC completes.
         return sleep_at
     }
-    let due = peer.session.next_deadline_ms()
-    if peer.write_until != 0 { return .Some(std.num.min(due ?? peer.write_until, peer.write_until)) }
-    if !peer.closing && (peer.session.request().is_some() || !peer.deferred.is_empty()) { return .Some(0) }
-    due
+    if peer.session.has_pending() || !peer.deferred.is_empty() || peer.readable { return .Some(0) }
+    peer.session.next_deadline_ms()
 }
 
 priv fn ws_bridge_timeout(s: Server, timeout: i32) -> i32 {
     if s.ws.listener == 0 { return timeout }
     if !s.ws_bridge.completions.is_empty() || !s.ws_bridge.pending_events.is_empty() { return 0 }
+    for p in s.ws_bridge.peers {
+        if !p.yielding { continue }
+        if (s.ws.clients.any { c => c.fd == p.fd && !c.drop && !c.closing && c.write_until == 0 }) { return 0 }
+    }
     timeout
 }
 
@@ -100,13 +121,95 @@ priv fn ws_push_out(mut peer: WsPeer, bytes: [u8]) -> bool {
     if (try peer.out.try_push(bytes)).is_ok() { return true }
     let total = peer.out.len() + bytes.len()
     if total > WS_MAX_OUTBOX { return false }
-    let existing = peer.out.peek().to_vec()
     let grown = ipc.Outbox.new((total + 64).to_u32()) ?? return false
-    if !existing.is_empty() && (try grown.try_push(existing)).is_err() { return false }
-    if (try grown.try_push(bytes)).is_err() { return false }
-    peer.out = grown
+    let old = std.mem.replace(mut peer.out, move grown)
+    while !old.is_empty() {
+        let span = old.peek()
+        let n = span.len()
+        if (try peer.out.try_push(span)).is_err() || (try old.consume(n)).is_err() { return false }
+    }
+    if (try peer.out.try_push(bytes)).is_err() { return false }
     peer.grown_out = true
     true
+}
+
+priv fn ws_peer_extra(c: WsPeer) -> u64 {
+    c.out.len().saturating_sub(WS_BASE_OUTBOX)
+}
+
+/// Maximum frame bytes peer `i` may enqueue right now without another peer's
+/// backlog ever starving its guaranteed 256 KiB base outbox or loopback reserve.
+priv fn ws_peer_reply_room(ws: WebSocketServer, i: u64) -> u64 {
+    let cur = ws.clients[i].out.len()
+    if cur >= WS_MAX_OUTBOX { return 0 }
+    let max_peer = WS_MAX_OUTBOX - cur
+    let base_room = WS_BASE_OUTBOX.saturating_sub(cur)
+    let total_extra = 0u64
+    let lan_extra = 0u64
+    for c in ws.clients {
+        let ex = ws_peer_extra(c)
+        total_extra = total_extra.saturating_add(ex)
+        if !loopback_ip(c.group) { lan_extra = lan_extra.saturating_add(ex) }
+    }
+    let total_rem = WS_LARGE_TOTAL_BUDGET.saturating_sub(total_extra)
+    let growth_rem = if loopback_ip(ws.clients[i].group) {
+        total_rem
+    } else {
+        std.num.min(total_rem, WS_LARGE_LAN_BUDGET.saturating_sub(lan_extra))
+    }
+    std.num.min(max_peer, std.num.max(4096u64, base_room.saturating_add(growth_rem)))
+}
+
+priv fn ws_can_push(ws: WebSocketServer, i: u64, add_bytes: u64) -> bool {
+    if add_bytes == 0 { return true }
+    let cur = ws.clients[i].out.len()
+    if cur.saturating_add(add_bytes) <= WS_BASE_OUTBOX { return true }
+    add_bytes <= ws_peer_reply_room(ws, i)
+}
+
+priv fn ws_push_client(mut ws: WebSocketServer, i: u64, bytes: [u8]) -> bool {
+    if bytes.is_empty() { return true }
+    if !ws_can_push(ws, i, bytes.len()) { return false }
+    ws_push_out(mut ws.clients[i], bytes)
+}
+
+priv fn ws_deliver_frame(mut s: Server, i: u64, bytes: [u8], is_write: bool) -> bool {
+    let pic_ep = s.ws.clients[i].session.take_write_pic_epoch()
+    if is_write && pic_ep is .Some(ep) {
+        if ep != s.demand.epoch || s.ctl.cover.on { return false }
+        s.ws.clients[i].pic_epoch = .Some(ep)
+    }
+    ws_push_client(mut s.ws, i, bytes)
+}
+
+priv fn ws_paused_lan_lists(s: Server, exclude_fd: u64) -> u64 {
+    let n = 0u64
+    for p in s.ws_bridge.peers {
+        if !p.yielding || p.fd == exclude_fd { continue }
+        if (s.ws.clients.any { c => c.fd == p.fd && !c.drop && !c.closing && !loopback_ip(c.group) }) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Discard unsent OBS screenshots held in pending batches or outboxes whenever
+/// a privacy cut advances s.demand.epoch, retiring peers whose framed picture
+/// has already entered the wire buffer.
+priv fn ws_privacy_cut(mut s: Server) {
+    let epoch = s.demand.epoch
+    s.ws_bridge.last_epoch = epoch
+    for c in mut s.ws.clients {
+        c.session.fence_pictures(epoch)
+        if c.pic_epoch is .Some(ep) && ep != epoch {
+            c.drop = true
+            c.out.consume(c.out.len()) ?? ()
+            c.pic_epoch = .None
+        }
+    }
+    for p in mut s.ws_bridge.peers {
+        if p.pic_epoch is .Some(ep) && ep != epoch { p.pic_stale = true }
+    }
 }
 
 priv fn ws_note_frame_in(mut s: Server, fd: u64) {
@@ -125,12 +228,7 @@ priv fn ws_has_identified(s: Server) -> bool {
 
 priv fn ws_bridge_closed(mut s: Server, fd: u64) needs { Host } {
     let rpc_id = ws_rpc_id(fd)
-    if s.starting is .Some(pending) && pending.0 == rpc_id { s.starting = .None }
-    if s.splitting is .Some(cut) && cut.0 == rpc_id { s.splitting = .None }
-    if s.dns.pending is .Some(call) && call.fd == rpc_id { s.dns.pending = .None }
-    s.inv.waiters = [w.clone() for w in s.inv.waiters if w.client != rpc_id]
-    s.showing = [r.clone() for r in s.showing if r.peer != rpc_id]
-    let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(rpc_id), ticks(), Host.wall())
+    drop_client_pending_work(mut s, rpc_id)
     if (s.ws_bridge.peers.find_index { p => p.fd == fd }) is .Some(idx) {
         let _ = s.ws_bridge.peers.try_remove(idx)
     }
@@ -192,7 +290,7 @@ priv fn ws_status_snapshot(s: Server) -> std.json.Value needs { Host } {
 
 priv fn ws_redact_reply(reply: obsws.Reply) -> obsws.Reply {
     let out = reply.clone()
-    if out.data_json.contains("://") {
+    if !out.picture && out.data_json.contains("://") {
         out.data_json = match try std.json.Value.parse(out.data_json) {
             .Ok(v) => redact_shared_value(v).encode(),
             .Err(_) => redact_text_urls(out.data_json),
@@ -216,23 +314,30 @@ priv fn ws_ensure_tracker(mut s: Server) needs { Host } {
 }
 
 priv fn ws_emit_obs_event(mut s: Server, ev: isocast.obsws.ObsEvent) {
+    let wanted = s.ws.clients.any { c => !c.drop && !c.closing && c.session.wants_event(ev.subscription, ev.kind) }
+    if !wanted { return }
+    if !ev.data.is_null() && isocast.obsws.json_encoded_len(ev.data, obsws.MAX_EVENT_BYTES - 128).is_none() { return }
     let payload = if ev.data.is_null() { "" } else { shared_browser_data(ev.data).encode() }
+    let .Ok(bytes) = try obsws.event_frame(ev.subscription, ev.kind, payload) else { return }
     for i in 0..s.ws.clients.len() {
-        if !s.ws.clients[i].session.identified() || s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
-        if (s.ws.clients[i].session.emit_event(ev.subscription, ev.kind, payload) ?? .None) is .Some(bytes) {
-            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true }
-            else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
-        }
+        if s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
+        if !s.ws.clients[i].session.wants_event(ev.subscription, ev.kind) { continue }
+        if !ws_can_push(s.ws, i, bytes.len()) { continue }
+        if !ws_push_out(mut s.ws.clients[i], bytes.view_of()) { s.ws.clients[i].drop = true }
+        else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
     }
 }
 
 priv fn ws_broadcast_custom(mut s: Server, data_json: str) {
+    let wanted = s.ws.clients.any { c => !c.drop && !c.closing && c.session.wants_event(obsws.GENERAL, "CustomEvent") }
+    if !wanted { return }
+    let .Ok(bytes) = try obsws.event_frame(obsws.GENERAL, "CustomEvent", data_json) else { return }
     for i in 0..s.ws.clients.len() {
-        if !s.ws.clients[i].session.identified() || s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
-        if (s.ws.clients[i].session.emit_event(obsws.GENERAL, "CustomEvent", data_json) ?? .None) is .Some(bytes) {
-            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true }
-            else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
-        }
+        if s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
+        if !s.ws.clients[i].session.wants_event(obsws.GENERAL, "CustomEvent") { continue }
+        if !ws_can_push(s.ws, i, bytes.len()) { continue }
+        if !ws_push_out(mut s.ws.clients[i], bytes.view_of()) { s.ws.clients[i].drop = true }
+        else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
     }
 }
 
@@ -252,7 +357,9 @@ priv fn ws_observe_events(mut s: Server, events: Vec<isocast.control.WatchEvent>
         let msg = std.json.Value.parse(ev.json) ?? .Null
         let params = isocast.proto.get(msg, "params")
         for obs in s.ws_bridge.tracker.translate(ev.kind, params, live, status) {
-            s.ws_bridge.pending_events.push(obs.clone())
+            if s.ws_bridge.pending_events.len() < WS_MAX_PENDING_EVENTS {
+                s.ws_bridge.pending_events.push(obs.clone())
+            }
         }
     }
 }
@@ -347,11 +454,22 @@ priv fn ws_step_task(mut s: Server, mut io: reactor.Loop, i: u64, move task_in: 
         match step {
             .Done(reply) => {
                 let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                let pic_ep = s.ws_bridge.peers[idx].pic_epoch.take()
+                let stale = s.ws_bridge.peers[idx].pic_stale
+                s.ws_bridge.peers[idx].pic_stale = false
                 s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
                 s.ws_bridge.peers[idx].task = .None
                 s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].yielding = false
                 s.ws_bridge.peers[idx].sleep_until_ms = .None
-                return .Some(ws_redact_reply(reply))
+                let final_reply = reply.clone()
+                if final_reply.picture {
+                    if stale || s.ctl.cover.on || pic_ep != .Some(s.demand.epoch) {
+                        return .Some(obsws.Reply.failure(.CannotAct, "Cover changed during capture; ask again."))
+                    }
+                    final_reply.picture_epoch = .Some(s.demand.epoch)
+                }
+                return .Some(ws_redact_reply(final_reply))
             },
             .BroadcastCustom(payload) => {
                 ws_broadcast_custom(mut s, payload)
@@ -359,14 +477,36 @@ priv fn ws_step_task(mut s: Server, mut io: reactor.Loop, i: u64, move task_in: 
                 s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
                 s.ws_bridge.peers[idx].task = .None
                 s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].yielding = false
                 s.ws_bridge.peers[idx].sleep_until_ms = .None
+                s.ws_bridge.peers[idx].pic_epoch = .None
+                s.ws_bridge.peers[idx].pic_stale = false
                 return .Some(obsws.Reply {})
+            },
+            .Yield => {
+                if !loopback_ip(s.ws.clients[i].group) && ws_paused_lan_lists(s, fd) >= WS_MAX_PAUSED_LISTS_LAN {
+                    let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                    s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                    s.ws_bridge.peers[idx].task = .None
+                    s.ws_bridge.peers[idx].waiting_rpc = false
+                    s.ws_bridge.peers[idx].yielding = false
+                    s.ws_bridge.peers[idx].sleep_until_ms = .None
+                    return .Some(obsws.Reply.failure(.RequestProcessingFailed, "Too many scene item lists in progress; retry shortly."))
+                }
+                let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                s.ws_bridge.peers[idx].task = .Some(move task)
+                s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].yielding = true
+                s.ws_bridge.peers[idx].sleep_until_ms = .None
+                return .None
             },
             .SleepMs(ms) => {
                 let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
                 s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
                 s.ws_bridge.peers[idx].task = .Some(move task)
                 s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].yielding = false
                 s.ws_bridge.peers[idx].sleep_until_ms = .Some((micros() / 1000).saturating_add(ms))
                 return .None
             },
@@ -383,6 +523,7 @@ priv fn ws_step_task(mut s: Server, mut io: reactor.Loop, i: u64, move task_in: 
                         s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
                         s.ws_bridge.peers[idx].task = .Some(move task)
                         s.ws_bridge.peers[idx].waiting_rpc = true
+                        s.ws_bridge.peers[idx].yielding = false
                         s.ws_bridge.peers[idx].sleep_until_ms = .None
                         return .None
                     },
@@ -406,12 +547,20 @@ priv fn ws_bridge_dispatch(mut s: Server, mut io: reactor.Loop, i: u64) -> Optio
         s.ws_bridge.peers[idx].sleep_budget_ms = isocast.obsws.MAX_SLEEP_MS
         s.ws_bridge.peers[idx].incoming += 1
     }
+    if req_type == "GetSourceScreenshot" {
+        s.ws_bridge.peers[idx].pic_epoch = .Some(s.demand.epoch)
+        s.ws_bridge.peers[idx].pic_stale = false
+    } else {
+        s.ws_bridge.peers[idx].pic_epoch = .None
+        s.ws_bridge.peers[idx].pic_stale = false
+    }
     let info = isocast.obsws.RequestInfo {
         platform: s.cfg.os.clone(),
         isocast_version: PRODUCT.clone(),
         incoming: s.ws_bridge.peers[idx].incoming,
         outgoing: s.ws_bridge.peers[idx].outgoing,
         last_replay_path: s.ws_bridge.last_replay_path.clone(),
+        response_budget: s.ws.clients[i].session.response_budget(),
     }
     let data = if data_json.is_empty() || data_json == "null" {
         isocast.proto.object([])
@@ -425,9 +574,9 @@ priv fn ws_bridge_dispatch(mut s: Server, mut io: reactor.Loop, i: u64) -> Optio
     ws_step_task(mut s, mut io, i, move task, move step)?
 }
 
-priv fn ws_continue_session(mut s: Server, mut io: reactor.Loop, i: u64, reply: obsws.Reply)
+priv fn ws_continue_session(mut s: Server, mut io: reactor.Loop, i: u64, reply: obsws.Reply, mut turn: WsTurnBudget)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
-    let action = s.ws.clients[i].session.respond(reply)
+    let action = s.ws.clients[i].session.respond_within(reply, ws_peer_reply_room(s.ws, i))
     if action is .Dispatch {
         // Yield until the next loop turn with read interest restored so a client
         // disconnect during Sleep or an async RPC stops the remaining batch.
@@ -436,31 +585,39 @@ priv fn ws_continue_session(mut s: Server, mut io: reactor.Loop, i: u64, reply: 
     }
     match action {
         .Write(bytes) | .Close { bytes, .. } => {
-            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true; return }
+            if !ws_deliver_frame(mut s, i, bytes, action is .Write(_)) { s.ws.clients[i].drop = true; return }
             if action is .Write(_) { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
             if action is .Close { .. } { s.ws.clients[i].closing = true; return }
         },
         .Closed => { s.ws.clients[i].drop = true; return },
         _ => {},
     }
-    if !s.ws.clients[i].deferred.is_empty() && !s.ws.clients[i].drop && !s.ws.clients[i].closing {
+    if !s.ws.clients[i].deferred.is_empty() && !s.ws.clients[i].drop && !s.ws.clients[i].closing && ws_turn_open(turn, micros()) {
         let bytes = std.mem.take(mut s.ws.clients[i].deferred)
-        ws_feed(mut s, mut io, i, bytes)?
+        ws_feed(mut s, mut io, i, bytes, mut turn)?
     }
 }
 
-priv fn ws_bridge_flush(mut s: Server, mut io: reactor.Loop)
+priv fn ws_bridge_flush(mut s: Server, mut io: reactor.Loop, mut turn: WsTurnBudget, resume_yields: bool)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+    if s.demand.epoch != s.ws_bridge.last_epoch { ws_privacy_cut(mut s) }
     ws_ensure_tracker(mut s)
-    // 1. Drain completed async engine RPCs.
+    // 1. Drain completed async engine RPCs within the turn budget.
     if !s.ws_bridge.completions.is_empty() {
         let done = std.mem.replace(mut s.ws_bridge.completions, [])
-        for (fd, raw) in done {
+        let kept: Vec<(u64, str)> = []
+        for idx in 0..done.len() {
+            let (fd, raw) = done[idx].clone()
+            if idx > 0 && !ws_turn_open(turn, micros()) {
+                kept.push((fd, raw))
+                continue
+            }
             let .Some(ci) = (s.ws.clients.find_index { c => c.fd == fd && !c.drop && !c.closing }) else { continue }
             let .Some(pi) = (s.ws_bridge.peers.find_index { p => p.fd == fd }) else { continue }
             if !s.ws_bridge.peers[pi].waiting_rpc { continue }
             let .Some(task) = s.ws_bridge.peers[pi].task.take() else { continue }
             s.ws_bridge.peers[pi].waiting_rpc = false
+            turn.requests += 1
             let parsed = ws_parse_rpc_reply(raw)
             if parsed is .Ok(v) && !isocast.proto.text(v, "path", "").is_empty() && isocast.proto.get(v, "duration_seconds").is_number() {
                 ws_observe_replay_saved(mut s, v)
@@ -468,27 +625,61 @@ priv fn ws_bridge_flush(mut s: Server, mut io: reactor.Loop)
             let bytes = if parsed is .Ok(v) && isocast.proto.get(v, "files").is_array() { ws_record_bytes(v) } else { 0u64 }
             let step = task.resume_rpc(parsed, bytes)
             if ws_step_task(mut s, mut io, ci, move task, move step)? is .Some(reply) {
-                ws_continue_session(mut s, mut io, ci, reply)?
+                ws_continue_session(mut s, mut io, ci, reply, mut turn)?
             }
         }
+        for rem in kept { s.ws_bridge.completions.push(rem.clone()) }
     }
-    // 2. Wake completed Sleep timers.
+    // 2. Wake completed Sleep timers within the turn budget.
     let now = micros() / 1000
     let pi = 0u64
-    while pi < s.ws_bridge.peers.len() {
+    while pi < s.ws_bridge.peers.len() && ws_turn_open(turn, micros()) {
         let .Some(due) = s.ws_bridge.peers[pi].sleep_until_ms else { pi += 1; continue }
         if now < due { pi += 1; continue }
         let fd = s.ws_bridge.peers[pi].fd
         s.ws_bridge.peers[pi].sleep_until_ms = .None
         let .Some(task) = s.ws_bridge.peers[pi].task.take() else { pi += 1; continue }
         let .Some(ci) = (s.ws.clients.find_index { c => c.fd == fd && !c.drop && !c.closing }) else { pi += 1; continue }
+        turn.requests += 1
         let step = task.resume_sleep()
         if ws_step_task(mut s, mut io, ci, move task, move step)? is .Some(reply) {
-            ws_continue_session(mut s, mut io, ci, reply)?
+            ws_continue_session(mut s, mut io, ci, reply, mut turn)?
         }
         pi += 1
     }
-    // 3. Sync state changes (collections/profiles/replay/vcam/setup diffs) and emit pending OBS events.
+    // 3. Advance at most one chunk of each yielding list task per reactor turn.
+    if resume_yields {
+        let yi = 0u64
+        while yi < s.ws_bridge.peers.len() && ws_turn_open(turn, micros()) {
+            if !s.ws_bridge.peers[yi].yielding { yi += 1; continue }
+            let fd = s.ws_bridge.peers[yi].fd
+            let .Some(ci) = (s.ws.clients.find_index { c => c.fd == fd && !c.drop && !c.closing }) else {
+                s.ws_bridge.peers[yi].yielding = false
+                s.ws_bridge.peers[yi].task = .None
+                yi += 1
+                continue
+            }
+            if s.ws.clients[ci].write_until != 0 { yi += 1; continue }
+            let .Some(task) = s.ws_bridge.peers[yi].task.take() else {
+                s.ws_bridge.peers[yi].yielding = false
+                yi += 1
+                continue
+            }
+            s.ws_bridge.peers[yi].yielding = false
+            turn.requests += 1
+            let step = task.resume_yield()
+            if step is .Done(r) && r.status is .Success && task.completed_list_revision() is .Some(rev) && rev != s.ctl.revision {
+                if task.restart_list_once() is .Some(retry_step) {
+                    step = move retry_step
+                }
+            }
+            if ws_step_task(mut s, mut io, ci, move task, move step)? is .Some(reply) {
+                ws_continue_session(mut s, mut io, ci, reply, mut turn)?
+            }
+            yi += 1
+        }
+    }
+    // 4. Sync state changes (collections/profiles/replay/vcam/setup diffs) and emit pending OBS events.
     if !ws_has_identified(s) {
         if s.ws_bridge.tracker.initialized {
             s.ws_bridge.tracker = isocast.obsws.Tracker {}
@@ -510,11 +701,25 @@ priv fn ws_bridge_flush(mut s: Server, mut io: reactor.Loop)
             let synced = s.ws_bridge.tracker.sync_state(
                 ws_live_snapshot(s), .Null, col, prof, s.demand.replaying, vcam,
             )
-            for ev in synced { s.ws_bridge.pending_events.push(ev.clone()) }
+            for ev in synced {
+                if s.ws_bridge.pending_events.len() < WS_MAX_PENDING_EVENTS {
+                    s.ws_bridge.pending_events.push(ev.clone())
+                }
+            }
         }
         if !s.ws_bridge.pending_events.is_empty() {
             let queued = std.mem.replace(mut s.ws_bridge.pending_events, [])
-            for ev in queued { ws_emit_obs_event(mut s, ev) }
+            let sent = 0u64
+            let rest: Vec<isocast.obsws.ObsEvent> = []
+            for idx in 0..queued.len() {
+                if sent > 0 && (sent >= 16 || !ws_turn_open(turn, micros())) {
+                    rest.push(queued[idx].clone())
+                    continue
+                }
+                ws_emit_obs_event(mut s, queued[idx])
+                sent += 1
+            }
+            for r in rest { s.ws_bridge.pending_events.push(r.clone()) }
         }
     }
 }
@@ -809,4 +1014,135 @@ test "ws_bridge refuses duplicate keys, deep nesting, oversized arrays, scrubs e
         ws_stop(mut s, mut io)
         assert s.ws_bridge.peers.is_empty() && !s.ws_bridge.tracker.initialized && s.dns.pending.is_none()
     }
+}
+test "ws_bridge fences buffered screenshots on privacy cut and yields chunked scene item lists" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, Surfaces.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 262144, max_write: 262144 }), ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        let items_json: Vec<str> = []
+        for k in 0..140u64 { items_json.push("{\"id\":\"b-$k\",\"source\":\"bg\"}") }
+        let joined_items = std.text.join(items_json, ",")
+        let doc = "{\"version\":1,\"name\":\"WsFence\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"/book/rec\",\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"bg\",\"name\":\"Backdrop\",\"kind\":\"color\",\"color\":\"#112233\"}],\"scenes\":[{\"id\":\"main\",\"name\":\"Main\",\"items\":[$joined_items]}]}"
+        let s = hotkeys_test_server(doc)?
+        let lfd = reactor.Reactor.listen_tcp(mut io, "127.0.0.1", 4456)?
+        s.ws.listener = lfd
+        s.ws.settings = WsSettings { enabled: true, bind: "127.0.0.1", port: 4456, auth: false }
+        let client_fd = reactor.Reactor.connect_tcp(mut io, "127.0.0.1", 4456, reactor.SocketOptions {})?
+        let evs = [reactor.Event.Timeout; 4]
+        let srv_fd = 0u64
+        for _ in 0..8u64 {
+            let _ = reactor.Reactor.poll(mut io, 0, mut evs)?
+            if evs[0] is .Accepted { conn, .. } { srv_fd = conn; break }
+            if evs[0] is .Timeout { break }
+        }
+        assert srv_fd != 0 && ws_accept(mut s, io, srv_fd)
+        let _ = reactor.Reactor.write(mut io, client_fd, ws_test_handshake_bytes())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        let drain = [0u8; 4096]
+        let _ = reactor.Reactor.read(mut io, client_fd, mut drain)?
+        let ident = ws_test_frame("{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":0}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, ident.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        let _ = ws_test_read_text(mut io, client_fd)
+
+        // 1. Chunked GetSceneItemList yields across ws_flush turns before delivering all 140 rows.
+        let list_req = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemList\",\"requestId\":\"chunked\",\"requestData\":{\"sceneName\":\"Main\"}}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, list_req.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        assert ws_peer_waiting(s.ws_bridge, srv_fd) && ws_bridge_timeout(s, 100) == 0
+        ws_flush(mut s, mut io)?
+        assert ws_peer_waiting(s.ws_bridge, srv_fd)
+        ws_flush(mut s, mut io)?
+        assert !ws_peer_waiting(s.ws_bridge, srv_fd)
+        let list_txt = ws_test_read_text(mut io, client_fd)
+        assert list_txt.contains("\"requestId\":\"chunked\"") && list_txt.contains("\"code\":100")
+
+        // 2. A framed screenshot still sitting in peer.out is discarded and retired on privacy cut.
+        s.demand.epoch = 4
+        s.ws.clients[0].pic_epoch = .Some(4u64)
+        assert ws_push_client(mut s.ws, 0, "stale-png-bytes")
+        assert !s.ws.clients[0].out.is_empty()
+        s.demand.epoch = 5
+        ws_privacy_cut(mut s)
+        assert s.ws.clients[0].drop && s.ws.clients[0].out.is_empty() && s.ws.clients[0].pic_epoch.is_none()
+        ws_stop(mut s, mut io)
+    }
+}
+
+test "stalled LAN OBS backlogs preserve loopback reserve and answer 702 without dropping peers" {
+    let local_ip = std.sys.IpAddr.parse("127.0.0.1")?
+    let lan_ip = std.sys.IpAddr.parse("10.0.0.20")?
+    let local_addr = std.sys.SocketAddr.from_ip(local_ip, 50010)
+    let lan_addr = std.sys.SocketAddr.from_ip(lan_ip, 50011)
+    let s = hotkeys_test_server(r##"{"version":1,"name":"ObsIsol","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    // Three stalled LAN clients fill the entire 40 MiB LAN extra growth share (15 + 15 + 10 MiB beyond 256 KiB).
+    let fills: Vec<u64> = [WS_BASE_OUTBOX + 15728640, WS_BASE_OUTBOX + 15728640, WS_BASE_OUTBOX + 10485760]
+    for k in 0..fills.len() {
+        let p = WsPeer { fd: 100 + k, peer: lan_addr, group: lan_ip, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(262144)? }
+        assert ws_push_out(mut p, Vec.filled(fills[k], 65u8).view_of())
+        s.ws.clients.push(p)
+    }
+    // Peer 3: fresh 4th LAN client (empty outbox, identified).
+    let lan4 = WsPeer { fd: 104, peer: lan_addr, group: lan_ip, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(262144)? }
+    let used = 0u64
+    let _ = lan4.session.read(ws_test_handshake_bytes(), 1, mut used)
+    let _ = lan4.session.read(ws_test_frame("{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":4095}}").view_of(), 2, mut used)
+    s.ws.clients.push(lan4)
+    // Peer 4: fresh loopback client (empty outbox, identified).
+    let loop_peer = WsPeer { fd: 105, peer: local_addr, group: local_ip, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(262144)? }
+    let _ = loop_peer.session.read(ws_test_handshake_bytes(), 1, mut used)
+    let _ = loop_peer.session.read(ws_test_frame("{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":4095}}").view_of(), 2, mut used)
+    s.ws.clients.push(loop_peer)
+
+    // Both 4th LAN client and loopback client still receive normal events without dropping.
+    ws_emit_obs_event(mut s, isocast.obsws.ObsEvent { subscription: obsws.SCENES, kind: "SceneCreated", data: isocast.proto.object([("sceneName", isocast.proto.string("S"))]) })
+    assert !s.ws.clients[3].drop && !s.ws.clients[3].out.is_empty()
+    assert !s.ws.clients[4].drop && !s.ws.clients[4].out.is_empty()
+    s.ws.clients[3].out.consume(s.ws.clients[3].out.len())?
+    s.ws.clients[4].out.consume(s.ws.clients[4].out.len())?
+
+    // Loopback still has its 24 MiB reserve (up to WS_MAX_OUTBOX per peer); 4th LAN has its 256 KiB base.
+    assert ws_peer_reply_room(s.ws, 4) == WS_MAX_OUTBOX
+    assert ws_peer_reply_room(s.ws, 3) == WS_BASE_OUTBOX
+
+    // 4th LAN client sending a large (> 256 KiB) reply receives 702 on an OPEN connection instead of being dropped.
+    let req_frame = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemList\",\"requestId\":\"lan-big\"}}")
+    assert s.ws.clients[3].session.read(req_frame.view_of(), 3, mut used) is .Dispatch
+    let big_reply = obsws.Reply.success("{\"sceneItems\":[\"${"x".repeat(400000)}\"]}")
+    let assert .Write(lan_bytes) = s.ws.clients[3].session.respond_within(big_reply, ws_peer_reply_room(s.ws, 3))
+    assert ws_deliver_frame(mut s, 3, lan_bytes.view_of(), true)
+    assert !s.ws.clients[3].drop
+    let lan_txt = ws_test_decode_frames(s.ws.clients[3].out.peek())
+    assert lan_txt.contains("\"requestId\":\"lan-big\"") && lan_txt.contains("\"code\":702")
+
+    // Loopback client succeeds with the exact same 400 KiB reply (using loopback reserve).
+    let lreq = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemList\",\"requestId\":\"loop-big\"}}")
+    assert s.ws.clients[4].session.read(lreq.view_of(), 3, mut used) is .Dispatch
+    let assert .Write(loop_bytes) = s.ws.clients[4].session.respond_within(big_reply, ws_peer_reply_room(s.ws, 4))
+    assert ws_deliver_frame(mut s, 4, loop_bytes.view_of(), true)
+    assert !s.ws.clients[4].drop
+    let loop_txt = ws_test_decode_frames(s.ws.clients[4].out.peek())
+    assert loop_txt.contains("\"requestId\":\"loop-big\"") && loop_txt.contains("\"code\":100")
+
+    // Even if loopback also fills the remaining 24 MiB (64 MiB total), another loopback client still gets
+    // small replies/events and gets 702 on a large reply without being dropped.
+    let loop_stall = WsPeer { fd: 106, peer: local_addr, group: local_ip, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(262144)? }
+    assert ws_push_out(mut loop_stall, Vec.filled(WS_BASE_OUTBOX + 12582912, 66u8).view_of())
+    let loop_stall2 = WsPeer { fd: 107, peer: local_addr, group: local_ip, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(262144)? }
+    assert ws_push_out(mut loop_stall2, Vec.filled(WS_BASE_OUTBOX + 12582912, 67u8).view_of())
+    s.ws.clients.push(loop_stall)
+    s.ws.clients.push(loop_stall2)
+    s.ws.clients[4].out.consume(s.ws.clients[4].out.len())?
+    assert ws_peer_reply_room(s.ws, 4) == WS_BASE_OUTBOX
+    let lreq2 = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemList\",\"requestId\":\"loop-busy\"}}")
+    assert s.ws.clients[4].session.read(lreq2.view_of(), 4, mut used) is .Dispatch
+    let assert .Write(busy_bytes) = s.ws.clients[4].session.respond_within(obsws.Reply.success("{\"sceneItems\":[\"${"y".repeat(400000)}\"]}"), ws_peer_reply_room(s.ws, 4))
+    assert ws_deliver_frame(mut s, 4, busy_bytes.view_of(), true)
+    assert !s.ws.clients[4].drop
+    let busy_txt = ws_test_decode_frames(s.ws.clients[4].out.peek())
+    assert busy_txt.contains("\"requestId\":\"loop-busy\"") && busy_txt.contains("\"code\":702")
 }

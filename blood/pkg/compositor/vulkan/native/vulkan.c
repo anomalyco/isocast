@@ -17,15 +17,18 @@
 
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
-enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, CACHE_LIMIT = 64 << 20 };
-enum { STILLS = 16, STILL_LIMIT = 512 << 20 };
+enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 512, CACHE_LIMIT = 64 << 20 };
+enum { STILLS = 128, STILL_LIMIT = 512 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
  * width x height valid pixels, regardless of the backing slot capacity. */
 typedef struct {
     uint32_t layer, width, height, target, base;
-    float op[6][4];
+    uint32_t aux_width, aux_height, delay_write, delay_read, pad0;
+    uint64_t aux_token;
+    float op[7][4];
 } CanvasPass;
+typedef struct { uint32_t slot, width, height, pad0; } DelaySpec;
 typedef struct { uint32_t width[3], height[3]; } CanvasPool;
 /* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
 typedef struct {
@@ -34,7 +37,7 @@ typedef struct {
     float border[4], background[4], picture[4];
     float correction[4], hue[4], multiply[4], add[4];
     float key_color[4], key_range[4], key_adjust[4];
-    float corners[4], stage[6][4], clip[4][4];
+    float corners[4], stage[7][4], clip[4][4];
 } LayerEffects;
 
 typedef struct {
@@ -43,6 +46,9 @@ typedef struct {
     float dst[4], crop[4], solid[4], radius, opacity, rotation;
     uint32_t seed;
     LayerEffects fx;
+    uint64_t mask_token;
+    uint32_t mask_kind, mask_matrix, mask_range, mask_width, mask_height, mask_pad;
+    float mask_crop[4];
 } Layer;
 typedef struct {
     uint32_t width, height, format, matrix, range, site, transfer, filter, key, pad;
@@ -57,8 +63,9 @@ typedef struct {
     uint32_t warm, errors, high_requested, high_granted, timestamps, opaque, dma, pad;
 } Stats;
 
-_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 116 && offsetof(CanvasPass, op) == 20, "filter ABI");
-_Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0 &&
+_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 160 && offsetof(CanvasPass, aux_token) == 40 &&
+               offsetof(CanvasPass, op) == 48 && sizeof(DelaySpec) == 16, "filter ABI");
+_Static_assert(sizeof(LayerEffects) == 368 && offsetof(LayerEffects, flags) == 0 &&
                offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
                offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
                offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
@@ -66,7 +73,7 @@ _Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0
                offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
                offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
                offsetof(LayerEffects, key_adjust) == 160 && offsetof(LayerEffects, corners) == 176 &&
-               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 288, "layer effects ABI");
+               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 304, "layer effects ABI");
 
 /* Push constant layouts match layer.glsl and pack.comp. */
 typedef struct { uint32_t pitch, uv_pitch, offset, uv_offset; } Layout;
@@ -81,7 +88,7 @@ typedef struct {
     Layout layout;
 } Pack;
 
-_Static_assert(sizeof(Layer) == 456 && offsetof(Layer, fx) == 104, "layer ABI");
+_Static_assert(sizeof(Layer) == 520 && offsetof(Layer, fx) == 104 && offsetof(Layer, mask_token) == 472, "layer ABI");
 _Static_assert(sizeof(Draw) == 124 && sizeof(Draw) <= 128 && sizeof(Pack) == 52 &&
                offsetof(Draw, dst) == 0 && offsetof(Draw, crop) == 16 && offsetof(Draw, solid) == 32 &&
                offsetof(Draw, canvas) == 48 && offsetof(Draw, radius) == 56 && offsetof(Draw, opacity) == 60 &&
@@ -109,7 +116,7 @@ _Static_assert(sizeof(Draw) == 124 && sizeof(Draw) <= 128 && sizeof(Pack) == 52 
     F(CreateFence) F(DestroyFence) F(ResetFences) F(WaitForFences) F(GetFenceStatus) F(QueueSubmit) \
     F(CreateQueryPool) F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdResetQueryPool) F(CmdWriteTimestamp) \
     F(CmdPipelineBarrier) F(CmdBeginRendering) F(CmdEndRendering) F(CmdSetViewport) F(CmdSetScissor) \
-    F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdPushConstants) F(CmdDraw) F(CmdDispatch) F(CmdCopyBuffer)
+    F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdPushConstants) F(CmdDraw) F(CmdDispatch) F(CmdCopyBuffer) F(CmdBlitImage)
 
 #define DECLARE(name) static PFN_vk##name vk##name;
 CORE(DECLARE)
@@ -217,8 +224,8 @@ typedef struct {
     VkPipeline blends[7], pack;
     VkSampler sampler;
     Buffer dummy;
-    Canvas filters[3], blank;
-    bool blank_ready;
+    Canvas filters[3], blank, delays[MAX_DELAY_SLOTS];
+    bool blank_ready, delay_ready[MAX_DELAY_SLOTS];
     PFN_vkGetMemoryFdKHR get_fd;
     PFN_vkGetMemoryFdPropertiesKHR fd_props;
     bool foreign;
@@ -992,13 +999,13 @@ static void drop_canvas(Engine *e, Canvas *f) {
     f->width = f->height = 0;
 }
 
-static int resize_canvas(Engine *e, Canvas *f, uint32_t w, uint32_t h) {
+static int resize_canvas_fmt(Engine *e, Canvas *f, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) {
     if (w == f->width && h == f->height) return 0;
     drop_canvas(e, f);
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+        .format = fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
+        .usage = usage };
     if (vkCreateImage(e->device, &ci, NULL, &f->canvas)) return FAULT;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(e->device, f->canvas, &req);
@@ -1015,6 +1022,61 @@ static int resize_canvas(Engine *e, Canvas *f, uint32_t w, uint32_t h) {
     f->width = w;
     f->height = h;
     return 0;
+}
+
+static int resize_canvas(Engine *e, Canvas *f, uint32_t w, uint32_t h) {
+    return resize_canvas_fmt(e, f, w, h, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+
+static int resize_delay(Engine *e, Canvas *f, uint32_t w, uint32_t h) {
+    return resize_canvas_fmt(e, f, w, h, VK_FORMAT_B8G8R8A8_UNORM,
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+}
+
+static void image_barrier(Frame *f, VkImage img, VkImageLayout old_layout, VkImageLayout new_layout,
+                          VkAccessFlags src_access, VkAccessFlags dst_access,
+                          VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = src_access, .dstAccessMask = dst_access,
+        .oldLayout = old_layout, .newLayout = new_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(f->cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static void delay_blit(Frame *f, VkImage src, VkImageLayout src_before, VkImageLayout src_after,
+                       VkAccessFlags src_in_access, VkPipelineStageFlags src_in_stage,
+                       VkAccessFlags src_out_access, VkPipelineStageFlags src_out_stage,
+                       VkImage dst, VkImageLayout dst_before, VkImageLayout dst_after,
+                       VkAccessFlags dst_out_access, VkPipelineStageFlags dst_out_stage,
+                       uint32_t w, uint32_t h) {
+    if (src_before != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+        image_barrier(f, src, src_before, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      src_in_access, VK_ACCESS_TRANSFER_READ_BIT, src_in_stage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+    /* Match begin_canvas: wait for prior fragment reads or color writes before overwriting dst. */
+    image_barrier(f, dst, dst_before, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  dst_before == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT : 0,
+                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageBlit region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .srcOffsets = { {0, 0, 0}, {(int32_t)w, (int32_t)h, 1} },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstOffsets = { {0, 0, 0}, {(int32_t)w, (int32_t)h, 1} },
+    };
+    vkCmdBlitImage(f->cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    if (src_after != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+        image_barrier(f, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_after,
+                      VK_ACCESS_TRANSFER_READ_BIT, src_out_access, VK_PIPELINE_STAGE_TRANSFER_BIT, src_out_stage);
+    }
+    image_barrier(f, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_after,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, dst_out_access, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_out_stage);
 }
 
 static void free_pages(Engine *e, DrawPage **head) {
@@ -1152,8 +1214,9 @@ static int draw(Engine *e, Frame *f, Draw *d, const LayerEffects *fx, unsigned b
     return 0;
 }
 
-static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, size_t count, Surface **sources,
-                   const CanvasPass *stages, size_t stage_count) {
+static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, size_t count,
+                   Surface **sources, Surface **masks, const CanvasPass *stages, size_t stage_count,
+                   Surface **aux_sources) {
     float sx = (float)h->width / h->logical_w, sy = (float)h->height / h->logical_h;
     size_t next = 0;
     bool active = false, load = false;
@@ -1178,13 +1241,61 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
                 active = false;
                 load = true;
             }
+            size_t stage_idx = next;
             const CanvasPass *p = &stages[next++];
             if (p->target >= 3 || p->base >= 3) return INVALID;
-            bool decode = input == &e->blank;
             Canvas *target = &e->filters[p->target];
+            if (p->width > target->width || p->height > target->height) return INVALID;
+            bool decode_mask = input != &e->blank && p->op[0][0] == 21.0f;
+            if (decode_mask) {
+                if (!masks[i] || !l->mask_kind || target == input) return INVALID;
+                Draw stage = { .dst = { 0, 0, (float)p->width, (float)p->height },
+                    .canvas = { (float)p->width, (float)p->height }, .opacity = 1.0f,
+                    .kind = l->mask_kind, .matrix = l->mask_matrix, .range = l->mask_range,
+                    .width = l->mask_width, .height = l->mask_height, .layout = surface_layout(masks[i]) };
+                memcpy(stage.crop, l->mask_crop, sizeof(stage.crop));
+                LayerEffects op = { .flags = 0u };
+                begin_canvas(f, target, p->width, p->height, NULL, false);
+                int rc = draw(e, f, &stage, &op, 0, masks[i], &e->blank, &e->blank);
+                end_canvas(f, target, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                if (rc) return rc;
+                continue;
+            }
+            bool decode = input == &e->blank;
             Canvas *base = decode ? &e->blank : &e->filters[p->base];
-            if (target == input || target == base || !base->view ||
-                p->width > target->width || p->height > target->height) return INVALID;
+            if (target == input || target == base || !base->view) return INVALID;
+            if (!decode && p->op[0][0] == 13.0f) {
+                if (p->delay_write > 0u) {
+                    if (p->delay_write > MAX_DELAY_SLOTS) return INVALID;
+                    Canvas *wtex = &e->delays[p->delay_write - 1];
+                    if (!wtex->canvas || p->width > wtex->width || p->height > wtex->height) return INVALID;
+                    VkImageLayout prev_l = e->delay_ready[p->delay_write - 1] ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                    delay_blit(f, input->canvas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               wtex->canvas, prev_l, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, p->width, p->height);
+                    e->delay_ready[p->delay_write - 1] = true;
+                }
+                if (p->delay_read > 0u) {
+                    if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
+                    Canvas *rtex = &e->delays[p->delay_read - 1];
+                    if (!rtex->canvas || !e->delay_ready[p->delay_read - 1] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                    delay_blit(f, rtex->canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               target->canvas, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, p->width, p->height);
+                } else {
+                    delay_blit(f, input->canvas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               target->canvas, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, p->width, p->height);
+                }
+                input = target;
+                continue;
+            }
             Draw stage = d;
             stage.dst[0] = stage.dst[1] = 0;
             stage.dst[2] = stage.canvas[0] = p->width;
@@ -1192,10 +1303,20 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
             stage.crop[0] = stage.crop[1] = 0;
             stage.crop[2] = stage.crop[3] = stage.opacity = 1;
             stage.radius = stage.rotation = 0;
+            Surface *draw_src = sources[i];
+            if (!decode && p->aux_token != 0ull) {
+                Surface *aux = aux_sources ? aux_sources[stage_idx] : NULL;
+                if (!aux) return INVALID;
+                stage.kind = 1;
+                stage.width = p->aux_width;
+                stage.height = p->aux_height;
+                stage.layout = surface_layout(aux);
+                draw_src = aux;
+            }
             LayerEffects op = { .flags = decode ? l->fx.flags & 64u : 4096u };
             memcpy(op.stage, p->op, sizeof(p->op));
             begin_canvas(f, target, p->width, p->height, NULL, false);
-            int rc = draw(e, f, &stage, &op, 0, sources[i], input, base);
+            int rc = draw(e, f, &stage, &op, 0, draw_src, input, base);
             end_canvas(f, target, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
             if (rc) return rc;
             input = target;
@@ -1220,7 +1341,7 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
 
 static int ensure_surfaces(Frame *f, size_t need) {
     if (need <= f->surfaces_cap) return 0;
-    if (need > LAYERS + OUTPUTS) return INVALID;
+    if (need > 2 * LAYERS + OUTPUTS + MAX_AUX_SURFACES) return INVALID;
     Surface *next = realloc(f->surfaces, need * sizeof(Surface));
     if (!next) return FAULT;
     memset(next + f->surfaces_cap, 0, (need - f->surfaces_cap) * sizeof(Surface));
@@ -1236,27 +1357,58 @@ static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, siz
     size_t surface_need = no;
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
-        if (l->blend >= 7 || l->kind > 6) return INVALID;
+        if (l->blend >= 7 || l->kind > 6 || l->mask_kind > 6) return INVALID;
         if (l->kind && l->kind != 4 && l->kind != 5) ++surface_need;
+        if (l->mask_kind && l->mask_kind != 4 && l->mask_kind != 5) ++surface_need;
     }
-    int rc = ensure_surfaces(f, surface_need);
+    size_t aux_need = 0;
+    for (size_t i = 0; i < stage_count; ++i) {
+        if (stages[i].aux_token != 0ull) ++aux_need;
+    }
+    if (aux_need > MAX_AUX_SURFACES) return INVALID;
+    int rc = ensure_surfaces(f, surface_need + aux_need);
     if (rc) return rc;
     Surface *local_src[PAGE_DRAWS];
-    Surface **src = nl <= PAGE_DRAWS ? local_src : calloc(nl, sizeof(Surface *));
+    Surface *local_masks[PAGE_DRAWS];
+    Surface **src = nl <= PAGE_DRAWS ? local_src : calloc(2 * nl, sizeof(Surface *));
     if (!src) return FAULT;
-    if (src == local_src && nl) memset(local_src, 0, nl * sizeof(Surface *));
+    Surface **masks = nl <= PAGE_DRAWS ? local_masks : src + nl;
+    if (src == local_src && nl) {
+        memset(local_src, 0, nl * sizeof(Surface *));
+        memset(local_masks, 0, nl * sizeof(Surface *));
+    }
+    Surface *aux_local[64];
+    Surface **aux = NULL;
+    if (aux_need) {
+        aux = stage_count <= 64 ? aux_local : calloc(stage_count, sizeof(Surface *));
+        if (!aux) { rc = FAULT; goto done; }
+        if (aux == aux_local && stage_count) memset(aux_local, 0, stage_count * sizeof(Surface *));
+    }
     Surface *dst[OUTPUTS];
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
-        if (!l->kind || l->kind == 4 || l->kind == 5) continue;
-        uint32_t fmt = l->kind == 1 ? BGRA : l->kind == 2 ? NV12 : l->kind == 3 ? P010 : HALF;
-        rc = acquire(e, f, l->token, l->width, l->height, fmt, false, &src[i]);
-        if (rc) goto done;
+        if (l->kind && l->kind != 4 && l->kind != 5) {
+            uint32_t fmt = l->kind == 1 ? BGRA : l->kind == 2 ? NV12 : l->kind == 3 ? P010 : HALF;
+            rc = acquire(e, f, l->token, l->width, l->height, fmt, false, &src[i]);
+            if (rc) goto done;
+        }
+        if (l->mask_kind && l->mask_kind != 4 && l->mask_kind != 5) {
+            uint32_t mfmt = l->mask_kind == 1 ? BGRA : l->mask_kind == 2 ? NV12 : l->mask_kind == 3 ? P010 : HALF;
+            rc = acquire(e, f, l->mask_token, l->mask_width, l->mask_height, mfmt, false, &masks[i]);
+            if (rc) goto done;
+        }
     }
     for (size_t i = 0; i < no; ++i) {
         const Output *o = &outputs[i];
         rc = acquire(e, f, o->token, o->width, o->height, o->format, true, &dst[i]);
         if (rc) goto done;
+    }
+    if (aux) {
+        for (size_t i = 0; i < stage_count; ++i) {
+            if (stages[i].aux_token == 0ull) continue;
+            rc = acquire(e, f, stages[i].aux_token, stages[i].aux_width, stages[i].aux_height, BGRA, false, &aux[i]);
+            if (rc) goto done;
+        }
     }
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1266,7 +1418,7 @@ static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, siz
         vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f->queries, 0);
     }
     ownership(e, f, false);
-    rc = compose(e, f, h, layers, nl, src, stages, stage_count);
+    rc = compose(e, f, h, layers, nl, src, masks, stages, stage_count, aux);
     free_pages(e, &f->page->next);
     if (rc) goto done;
     vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->pack);
@@ -1283,6 +1435,7 @@ static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, siz
     if (f->queries) vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->queries, 1);
     if (vkEndCommandBuffer(f->cmd)) rc = FAULT;
 done:
+    if (aux && aux != aux_local) free(aux);
     if (src != local_src) free(src);
     return rc;
 }
@@ -1329,14 +1482,39 @@ static int prepare_filters(Engine *e, const CanvasPool *pool) {
     return 0;
 }
 
+static int prepare_delays(Engine *e, const DelaySpec *delays, size_t delay_count) {
+    bool drained = false;
+    for (size_t i = 0; i < delay_count; ++i) {
+        uint32_t s = delays[i].slot;
+        if (s == 0 || s > MAX_DELAY_SLOTS) return INVALID;
+        Canvas *c = &e->delays[s - 1];
+        uint32_t w = delays[i].width, h = delays[i].height;
+        if (w == c->width && h == c->height) continue;
+        if (w > e->limit || h > e->limit) return FORMAT;
+        if (c->canvas && !drained) {
+            if (retire(e, e->stats.submitted, true)) return FAULT;
+            drained = true;
+        }
+        e->delay_ready[s - 1] = false;
+        if (!w || !h) drop_canvas(e, c);
+        else if (resize_delay(e, c, w, h)) return FAULT;
+    }
+    return 0;
+}
+
 int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer *layers, size_t nl,
                          const CanvasPool *pool, const CanvasPass *stages, size_t stage_count,
+                         const DelaySpec *delays, size_t delay_count,
                          const Output *outputs, size_t no, uint64_t *fence, uint64_t *gpu_ns) {
-    if (!pool || (stage_count && !stages)) return INVALID;
+    if (!pool || (stage_count && !stages) || (delay_count && !delays)) return INVALID;
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
-    /* Idle passthrough/skip plans can retire the pool without a submission. */
-    if (!no && !nl && !stage_count) return unlock(id, prepare_filters(e, pool));
+    /* Idle passthrough/skip plans can retire the pool and delays without a submission. */
+    if (!no && !nl && !stage_count) {
+        int prc = prepare_filters(e, pool);
+        if (!prc) prc = prepare_delays(e, delays, delay_count);
+        return unlock(id, prc);
+    }
     if (!h->logical_w || !h->logical_h || !h->width || !h->height || h->width > e->limit || h->height > e->limit ||
         !no || nl > LAYERS || no > OUTPUTS || e->stats.submitted == UINT64_MAX) return unlock(id, INVALID);
     int rc = retire(e, e->stats.submitted, false);
@@ -1345,6 +1523,7 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
     if (rc) return unlock(id, rc);
     Frame *f = &e->frames[e->stats.submitted % e->depth];
     rc = prepare_filters(e, pool);
+    if (!rc) rc = prepare_delays(e, delays, delay_count);
     if (!rc) rc = record(e, f, h, layers, nl, stages, stage_count, outputs, no);
     if (!rc) {
         VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1407,6 +1586,7 @@ static void destroy(Engine *e) {
         }
         drop_canvas(e, &e->blank);
         for (unsigned i = 0; i < 3; ++i) drop_canvas(e, &e->filters[i]);
+        for (unsigned i = 0; i < MAX_DELAY_SLOTS; ++i) drop_canvas(e, &e->delays[i]);
         for (unsigned i = 0; i < OUTPUTS; ++i) drop_export(e, &e->exports[i]);
         for (unsigned i = 0; i < STILLS; ++i) drop_still(e, &e->stills[i]);
         buffer_drop(e, &e->dummy);
