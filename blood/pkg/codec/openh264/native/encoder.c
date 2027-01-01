@@ -57,6 +57,14 @@ static bool bind_handle(Api *api, Library lib) {
     Version v = {0};
     api->version(&v);
     if (v.major != 2 || (v.minor != 5 && v.minor != 6)) goto bad;
+    // Reject stub libraries such as Fedora's noopenh264, which export the
+    // symbols and report version 2.6 but cannot create an encoder.
+    Encoder *probe = NULL;
+    if (api->create(&probe) || !probe || !*probe) {
+        if (probe) api->destroy(probe);
+        goto bad;
+    }
+    api->destroy(probe);
     api->lib = lib;
     api->minor = v.minor;
     return true;

@@ -13,6 +13,24 @@ uint word(uint i) {
     return uint(pixels[i]) | (uint(pixels[i + 1]) << 8);
 }
 
+// Decode IEEE-754 binary16 in integer/float32 math instead of unpackHalf2x16.
+// Mesa 22.3 lavapipe on aarch64 (LLVM 15) miscompiles or aborts in JIT
+// instruction selection (fp_extend of v4i16) when lowering unpackHalf2x16.
+float half_to_float(uint h) {
+    uint s = (h & 0x8000u) << 16;
+    uint e = (h >> 10) & 0x1fu;
+    uint m = h & 0x03ffu;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(s);
+        float v = float(m) * (1.0 / 16777216.0);
+        return s != 0u ? -v : v;
+    }
+    if (e == 31u) {
+        return uintBitsToFloat(s | 0x7f800000u | (m != 0u ? (0x00400000u | (m << 13)) : 0u));
+    }
+    return uintBitsToFloat(s | ((e + 112u) << 23) | (m << 13));
+}
+
 vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     uvec2 q = uvec2(clamp(xy, ivec2(0), size - 1));
     bool ten = l.kind == 3;
@@ -30,8 +48,8 @@ vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     }
     if (l.kind == 6) {
         i += q.x * 8;
-        return vec4(unpackHalf2x16(word(i) | (word(i + 2) << 16)),
-                    unpackHalf2x16(word(i + 4) | (word(i + 6) << 16)));
+        return vec4(half_to_float(word(i)), half_to_float(word(i + 2)),
+                    half_to_float(word(i + 4)), half_to_float(word(i + 6)));
     }
     return vec4(ten ? float(word(i + q.x * 2)) / 64.0 : float(uint(pixels[i + q.x])));
 }
