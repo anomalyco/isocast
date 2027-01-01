@@ -718,8 +718,69 @@ void ish_engine_start(const char *socket,size_t n) {
     SetEvent(wake);
 }
 
+// How the pointer slants over a corner's handle, and whether number pad and media keys are listened for.
+static uint32_t slant;
+static bool listening, quiet;
+
+// The number pad says its digits as arrows and the like with Num Lock off. Those have no
+// extended bit, which the keys they're named after do.
+static const char *spare_key(WPARAM key, LPARAM l) {
+    static const char *const digits[] = {"numpad_0","numpad_1","numpad_2","numpad_3","numpad_4","numpad_5","numpad_6","numpad_7","numpad_8","numpad_9"};
+    const bool extended = (l & (1L<<24)) != 0;
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return digits[key-VK_NUMPAD0];
+    switch (key) {
+        case VK_DECIMAL: return "numpad_decimal";
+        case VK_MULTIPLY: return "numpad_multiply";
+        case VK_ADD: return "numpad_plus";
+        case VK_SUBTRACT: return "numpad_minus";
+        case VK_DIVIDE: return "numpad_divide";
+        case VK_RETURN: return extended ? "numpad_enter" : NULL;
+        case VK_MEDIA_PLAY_PAUSE: return "media_play_pause";
+        case VK_MEDIA_NEXT_TRACK: return "media_next";
+        case VK_MEDIA_PREV_TRACK: return "media_previous";
+        case VK_VOLUME_UP: return "media_volume_up";
+        case VK_VOLUME_DOWN: return "media_volume_down";
+        case VK_VOLUME_MUTE: return "media_mute";
+    }
+    if (extended) return NULL;
+    switch (key) {
+        case VK_INSERT: return digits[0];
+        case VK_END: return digits[1];
+        case VK_DOWN: return digits[2];
+        case VK_NEXT: return digits[3];
+        case VK_LEFT: return digits[4];
+        case VK_CLEAR: return digits[5];
+        case VK_RIGHT: return digits[6];
+        case VK_HOME: return digits[7];
+        case VK_UP: return digits[8];
+        case VK_PRIOR: return digits[9];
+        case VK_DELETE: return "numpad_decimal";
+    }
+    return NULL;
+}
+
+static bool heard(UINT msg, WPARAM w, LPARAM l) {
+    // The character a key that was taken would have typed comes right after it.
+    if (msg == WM_CHAR || msg == WM_SYSCHAR) { const bool was = quiet; quiet = false; return was; }
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return false;
+    quiet = false;
+    const char *name = listening ? spare_key(w,l) : NULL;
+    if (!name) return false;
+    const int mods = (GetKeyState(VK_CONTROL) < 0 ? 1 : 0)|(GetKeyState(VK_MENU) < 0 ? 2 : 0)|(GetKeyState(VK_SHIFT) < 0 ? 4 : 0)|(GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 ? 8 : 0);
+    char line[48];
+    snprintf(line,sizeof line,"key %s %d\n",name,mods);
+    say(line);
+    quiet = true;
+    return true;
+}
+
 static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
     (void)data;
+    if (slant && msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+        SetCursor(LoadCursorW(NULL,slant == 1 ? IDC_SIZENWSE : IDC_SIZENESW));
+        return TRUE;
+    }
+    if (heard(msg,w,l)) return 0;
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd,menu_proc,id);
         window = NULL;
@@ -738,6 +799,15 @@ static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_
     }
     return DefSubclassProc(hwnd,msg,w,l);
 }
+
+// `way`: 1 from the top left down, 2 from the bottom left up, 0 the window's own pointer again.
+void ish_desktop_slant(uint32_t way) {
+    if (way == slant) return;
+    slant = way;
+    if (window) PostMessageW(window,WM_SETCURSOR,(WPARAM)window,MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));
+}
+
+void ish_desktop_listen(uint32_t on) { listening = on != 0; }
 
 void ish_desktop_window(HWND hwnd) {
     if (window && IsWindow(window)) {

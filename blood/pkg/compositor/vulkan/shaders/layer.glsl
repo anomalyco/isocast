@@ -1,5 +1,5 @@
 struct FilterPass {
-    vec4 head, a, b, c, d, e;
+    vec4 head, a, b, c, d, e, f;
 };
 
 // See compositor.ShaderParams for the shared bit assignments and units.
