@@ -37,11 +37,21 @@ pub struct StreamInfo {
     pub transport: str = ""
     pub service: str = ""
     pub format: str = ""
+    pub is_rgba: bool = false
     pub fps: u32 = 0
     pub slots: u32 = 0
     pub color_space: i32 = -1
     pub atlas: bool = false
     pub cover_tags: bool = false
+}
+
+pub fn expected_transport(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "iosurface-mach"
+        .Linux => "memfd-unix"
+        .Windows => "dxgi-nt"
+        _ => "memfd-unix"
+    }
 }
 
 priv fn hex_nibble(b: u8) -> i32 {
@@ -176,7 +186,7 @@ pub fn parse_shared_event(line: [u8]) -> SharedEvent {
     }
 }
 
-pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
+pub fn parse_stream_reply_for(line: [u8], want_transport: str) -> Result<StreamInfo, str> {
     try {
         let c = std.json.Cursor.new(line)
         if c.opt_field("error")? is .Some(err) {
@@ -186,10 +196,13 @@ pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
         let .Some(res) = c.opt_field("result")? else {
             return .Err("shared_frames: missing result")
         }
+        let fmt = res.str_or("format", "")?
+        let is_rgba = std.text.eq_ignore_ascii_case(fmt, "rgba8unorm")
         let info = StreamInfo {
             transport: res.str_or("transport", "")?,
             service: res.str_or("service", "")?,
-            format: res.str_or("format", "")?,
+            format: fmt,
+            is_rgba,
             fps: res.u64_or("fps", 30)?.to_u32(),
             slots: res.u64_or("slots", 4)?.to_u32(),
             atlas: res.bool_or("atlas", false)?,
@@ -198,17 +211,21 @@ pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
         if res.opt_str_raw("color_space")? is .Some(cs) {
             info.color_space = parse_cs_raw(cs)
         }
-        if info.transport != "iosurface-mach" {
+        if info.transport != want_transport {
             let tr = info.transport
-            return .Err("unsupported transport '$tr' (expected iosurface-mach)")
+            return .Err("unsupported transport '$tr' (expected $want_transport)")
         }
         if info.service.is_empty() {
-            return .Err("shared_frames: empty Mach service name")
+            return .Err("shared_frames: empty surface service name")
         }
         .Ok(move info)
     } catch {
         std.json.Bad { .. } => .Err("shared_frames: malformed reply JSON")
     }
+}
+
+pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
+    parse_stream_reply_for(line, expected_transport(std.os.target()))
 }
 
 // --- Zero-alloc encoders into a caller-owned Bytes buffer ---
@@ -647,7 +664,16 @@ test "parse_projectors_line validates id, placement, mode and hidden policy" {
     let wm = parse_watch_line(ev, mut s)
     assert wm is .CanvasScene { canvas: "vertical", scene: "other" }
 
-    let sr: str = "{\"result\":{\"transport\":\"iosurface-mach\",\"service\":\"dev.isocast.test\",\"format\":\"bgra8unorm\",\"fps\":30,\"slots\":4,\"atlas\":true}}"
-    let .Ok(info) = parse_stream_reply(sr) else { assert false; return }
-    assert info.atlas
+    let sr_mac: str = "{\"result\":{\"transport\":\"iosurface-mach\",\"service\":\"dev.isocast.test\",\"format\":\"bgra8unorm\",\"fps\":30,\"slots\":4,\"atlas\":true}}"
+    let .Ok(info_mac) = parse_stream_reply_for(sr_mac, expected_transport(.MacOs)) else { assert false; return }
+    assert info_mac.atlas && !info_mac.is_rgba
+
+    let sr_lin: str = "{\"result\":{\"transport\":\"memfd-unix\",\"service\":\"@isocast-surfaces-1-aa\",\"format\":\"rgba8unorm\",\"fps\":30,\"slots\":4,\"atlas\":true,\"cover_tags\":true}}"
+    let .Ok(info_lin) = parse_stream_reply_for(sr_lin, expected_transport(.Linux)) else { assert false; return }
+    assert info_lin.atlas && info_lin.cover_tags && info_lin.is_rgba
+
+    let sr_win: str = "{\"result\":{\"transport\":\"dxgi-nt\",\"service\":\"isocast-ring-42\",\"format\":\"bgra8unorm\",\"fps\":60,\"slots\":4,\"cover_tags\":true}}"
+    let .Ok(info_win) = parse_stream_reply_for(sr_win, expected_transport(.Windows)) else { assert false; return }
+    assert info_win.cover_tags && !info_win.is_rgba
+    assert parse_stream_reply_for(sr_win, expected_transport(.Linux)).is_err()
 }

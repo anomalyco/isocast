@@ -44,7 +44,14 @@ bool v3_describe(int32_t i, uint8_t *id, size_t n) {
         memset(&narrow, 0, sizeof narrow);
         if (VT(Factory,factory)->basic(factory, i, &narrow.basic)) return false;
     }
-    memcpy(id, unicode ? wide.cid : narrow.basic.cid, n);
+    const uint8_t *src = unicode ? wide.cid : narrow.basic.cid;
+#ifdef _WIN32
+    // Canonical big-endian FUID::toString order (matches crates/isocast-vst3-protocol).
+    static const uint8_t map[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    for (size_t k = 0; k < 16; ++k) id[k] = src[map[k]];
+#else
+    memcpy(id, src, n);
+#endif
     return true;
 }
 

@@ -45,6 +45,7 @@ pub struct ShaderParams {
 
 pub struct PlannedLayer {
     pub passes: Vec<FilterPass> = [],
+    pub pass_bindings: Vec<PassBinding> = [],
     pub fx: ShaderParams = ShaderParams {},
     pub id: u64,
     pub content: LayerContent,
@@ -56,6 +57,8 @@ pub struct PlannedLayer {
     pub rotation_rad: f32,
     pub z: i32,
     pub filter_tag: u32,
+    pub mask: Option<frame.SurfaceDesc> = .None,
+    pub mask_crop: Rect = Rect.unit(),
 }
 
 @derive(std.Eq)
@@ -66,6 +69,9 @@ pub struct PlannedOutput {
 
 pub struct FramePlan {
     pub stages: Vec<CanvasPass> = [],
+    pub stage_delays: Vec<DelayPassMeta> = [],
+    pub time_ns: i64 = 0,
+    pub active_delays: Option<Vec<u64>> = .None,
     pub path: ExecutionPath,
     pub logical_width: u32,
     pub logical_height: u32,
@@ -277,7 +283,7 @@ priv fn shader_params(l: Layer, dst: Rect) -> ShaderParams {
     p
 }
 
-priv fn mix_params(h: u64, p: ShaderParams, passes: Vec<FilterPass>) -> u64 {
+priv fn mix_params(h: u64, p: ShaderParams, passes: Vec<FilterPass>, bindings: Vec<PassBinding>) -> u64 {
     let hash = mix_u64(h, p.flags.to_u64())
     if p.flags == 0 { return hash }
     hash = mix_f32(mix_f32(mix_f32(hash, p.width), p.offset_x), p.offset_y)
@@ -295,9 +301,14 @@ priv fn mix_params(h: u64, p: ShaderParams, passes: Vec<FilterPass>) -> u64 {
     }
     hash = mix_u64(hash, passes.len())
     for pass in passes {
-        for row in [pass.head, pass.a, pass.b, pass.c, pass.d, pass.e] {
+        for row in [pass.head, pass.a, pass.b, pass.c, pass.d, pass.e, pass.f] {
             for v in row { hash = mix_f32(hash, v) }
         }
+    }
+    hash = mix_u64(hash, bindings.len())
+    for b in bindings {
+        hash = mix_u64(mix_u64(mix_u64(hash, b.pass_index.to_u64()), b.aux_token), b.delay_id)
+        hash = mix_u64(mix_u64(mix_u64(hash, b.aux_width.to_u64()), b.aux_height.to_u64()), b.delay_ms.to_u64())
     }
     hash
 }
@@ -324,7 +335,8 @@ priv fn compute_digest(
         h = mix_f32(h, l.opacity)
         h = mix_f32(h, l.rotation_rad)
         h = mix_u64(h, l.filter_tag.to_u64())
-        h = mix_params(h, l.fx, l.passes)
+        h = mix_params(h, l.fx, l.passes, l.pass_bindings)
+        if (l.passes.any { pass => pass.head[0] == 13.0 }) { h = mix_u64(h, scene.time_ns.to_u64()) }
         h = mix_u64(h, 1 + l.blend.code().to_u64())
         match l.content {
             .Surface(d) => {
@@ -348,6 +360,16 @@ priv fn compute_digest(
                 h = mix_u64(h, frame_index)
                 h = mix_u64(h, seed.to_u64())
             },
+        }
+        if l.mask is .Some(md) {
+            h = mix_u64(h, 0x505u64)
+            h = mix_u64(h, md.token.bits())
+            h = mix_u64(h, md.width.to_u64())
+            h = mix_u64(h, md.height.to_u64())
+            h = mix_u64(h, format_tag(md.format))
+            h = mix_color(h, md.color)
+            h = mix_u64(h, md.epoch)
+            h = mix_rect(h, l.mask_crop)
         }
     }
     h = mix_u64(h, outputs.len())
@@ -427,7 +449,16 @@ pub fn plan(
         if !l.visible || l.opacity <= 0.0f32 || l.dst_rect.width <= 0.0f32 || l.dst_rect.height <= 0.0f32 {
             continue
         }
-        if !valid_chain(l.passes) { continue }
+        let mask_desc: Option<frame.SurfaceDesc> = .None
+        if l.mask is .Some(md) {
+            if !frame.is_current(md.epoch, min_epoch) {
+                dropped_stale += 1
+                continue
+            }
+            if md.width == 0 || md.height == 0 || !l.mask_crop.is_crop() { fail .InvalidScene }
+            mask_desc = .Some(md.clone())
+        }
+        if !valid_chain(l.passes, l.pass_bindings, mask_desc.is_some()) { continue }
         if l.clip is .Some(c) {
             let valid = for row in [c.x, c.y, c.corners, c.window] {
                 if (row.any { v => !v.is_finite() }) { break false }
@@ -462,7 +493,8 @@ pub fn plan(
             rotation_rad: l.rotation_rad,
             z: l.z,
             filter_tag: l.filter_tag,
-            fx: shader_params(l, eff_dst), passes: l.passes.clone(),
+            fx: shader_params(l, eff_dst), passes: l.passes.clone(), pass_bindings: l.pass_bindings.clone(),
+            mask: mask_desc, mask_crop: l.mask_crop,
         }
         // Budget once for the whole composed scene, including all sides of
         // a dissolve. Decorations must never displace a real picture.
@@ -473,6 +505,8 @@ pub fn plan(
             shadow.content = .Solid(Rgba.new(color[0], color[1], color[2], color[3]))
             shadow.filter_tag = 0
             shadow.passes.clear()
+            shadow.pass_bindings.clear()
+            shadow.mask = .None
             shadow.fx = ShaderParams { flags: 32u32 | (pl.fx.flags & 2816u32),
                 clip: pl.fx.clip, corners: pl.fx.corners,
                 width: std.num.min(s.blur, 65536.0), offset_x: s.x.clamp(-65536.0, 65536.0),
@@ -565,6 +599,8 @@ pub fn plan(
             render_height: 0,
             intermediate_format: .Bgra8,
             background: scene.background,
+            time_ns: scene.time_ns,
+            active_delays: scene.active_delays.clone(),
             epoch: scene.epoch,
             layers,
             outputs: planned_outs,
@@ -641,6 +677,8 @@ pub fn plan(
             render_height: 0,
             intermediate_format: .Bgra8,
             background: scene.background,
+            time_ns: scene.time_ns,
+            active_delays: scene.active_delays.clone(),
             epoch: scene.epoch,
             layers,
             outputs: planned_outputs,
@@ -681,7 +719,7 @@ pub fn plan(
     let use_tile = false
     // A filtered layer can suspend the main render pass. A memoryless
     // attachment cannot survive that boundary.
-    let stages = schedule_filters(layers)
+    let (stages, stage_delays) = schedule_filters(layers)
     if rendered_count == 1 && caps.supports_tile_shader && stages.is_empty() {
         for po in planned_outputs {
             if po.route is .Render {
@@ -733,6 +771,9 @@ pub fn plan(
         if l.content is .Surface(d) {
             dram = dram.saturating_add(surface_bytes_safe(d.format, d.width, d.height))
         }
+        if l.mask is .Some(md) {
+            dram = dram.saturating_add(surface_bytes_safe(md.format, md.width, md.height))
+        }
     }
     if path is .RenderPyramid {
         let canvas_bytes = surface_bytes_safe(intermediate_format, render_w, render_h)
@@ -754,7 +795,9 @@ pub fn plan(
     }
 
     FramePlan {
-        path, stages,
+        path, stages, stage_delays,
+        time_ns: scene.time_ns,
+        active_delays: scene.active_delays.clone(),
         logical_width: scene.logical_width,
         logical_height: scene.logical_height,
         render_width: render_w,

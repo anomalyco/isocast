@@ -893,7 +893,7 @@ run_track() {
       note_ran gain-wasm
       ;;
     projector)
-      if [ "$OS" != "Darwin" ]; then note_skip projector "macOS-only"; return 0; fi
+      if [ "$OS" != "Darwin" ] && [ "$OS" != "Linux" ]; then note_skip projector "macOS and Linux only (Windows uses build-windows.ps1)"; return 0; fi
       run_simple_bin projector "$BLOOD_DIR/projector" projector.main isocast-projector 3 nometal
       ;;
     take-qa)

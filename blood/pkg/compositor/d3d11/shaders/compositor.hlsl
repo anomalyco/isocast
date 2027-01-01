@@ -1,5 +1,5 @@
 struct FilterPass {
-    float4 head, a, b, c, d, e;
+    float4 head, a, b, c, d, e, f;
 };
 
 // See compositor.ShaderParams for the shared bit assignments and units.
@@ -456,6 +456,103 @@ float4 scale_canvas(FilterPass op, float2 st) {
     return result;
 }
 
+float gradient_ramp(float t, FilterPass op) {
+    int count = int(op.b.w + 0.5);
+    float2 stops[8];
+    stops[0] = op.c.xy; stops[1] = op.c.zw;
+    stops[2] = op.d.xy; stops[3] = op.d.zw;
+    stops[4] = op.e.xy; stops[5] = op.e.zw;
+    stops[6] = op.f.xy; stops[7] = op.f.zw;
+    float2 last = stops[0];
+    float out_val = last.y;
+    bool done = (t <= last.x);
+    [unroll] for (int k = 1; k < 8; ++k) {
+        if (!done && k < count) {
+            float2 stop = stops[k];
+            if (t <= stop.x) {
+                float span = stop.x - last.x;
+                out_val = (span <= 0.0) ? stop.y : lerp(last.y, stop.y, (t - last.x) / span);
+                done = true;
+            } else {
+                last = stop;
+                out_val = last.y;
+            }
+        }
+    }
+    return out_val;
+}
+
+float gradient_coverage(FilterPass op, float2 pos) {
+    float2 px = pos - op.a.xy;
+    int si = int(op.b.z + 0.5);
+    bool radial = (si == 1 || si == 3);
+    bool inv = (si >= 2);
+    float t = radial ? (length(px) / op.b.x) : (dot(px, op.a.zw) / op.b.x + 0.5);
+    float m = gradient_ramp(t, op);
+    if (op.b.y > 0.0) {
+        float spread = op.b.y / op.b.x;
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < 5; ++k) {
+            sum += gradient_ramp(t + (float(k) / 4.0 - 0.5) * spread, op);
+        }
+        m = sum / 5.0;
+    }
+    return inv ? 1.0 - m : m;
+}
+
+float4 aux_load(float2 at, float2 dims) {
+    int2 p = int2(clamp(at, float2(0.0, 0.0), dims - 1.0));
+    return mask_base.Load(int3(p, 0));
+}
+
+float4 aux_linear(float2 at, float2 dims) {
+    float2 low = floor(at - 0.5);
+    float2 high = low + 1.0;
+    float2 f = at - 0.5 - low;
+    float4 a = lerp(aux_load(low, dims), aux_load(float2(high.x, low.y), dims), f.x);
+    float4 b = lerp(aux_load(float2(low.x, high.y), dims), aux_load(high, dims), f.x);
+    return lerp(a, b, f.y);
+}
+
+float3 lut_texel(uint r, uint g, uint b, uint n, uint cols) {
+    uint ty = b / cols;
+    uint tx = b - ty * cols;
+    return mask_base.Load(int3(int(tx * n + r), int(ty * n + g), 0)).rgb;
+}
+
+float luma_wipe_level(int pattern_kind, float2 uv0, float2 size) {
+    float2 d = abs(uv0 - 0.5);
+    float level = uv0.x;
+    if (pattern_kind == 1) {
+        level = uv0.y;
+    } else if (pattern_kind == 2) {
+        level = (uv0.x + uv0.y) * 0.5;
+    } else if (pattern_kind == 3) {
+        level = d.x * 2.0;
+    } else if (pattern_kind == 4) {
+        level = d.y * 2.0;
+    } else if (pattern_kind == 5) {
+        level = max(d.x, d.y) * 2.0;
+    } else if (pattern_kind == 6) {
+        level = length((uv0 - 0.5) * size) / max(length(size * 0.5), 1e-6);
+    } else if (pattern_kind == 7) {
+        level = d.x + d.y;
+    } else if (pattern_kind == 8) {
+        float2 p = (uv0 - 0.5) * size;
+        level = dot(p, p) == 0.0 ? 0.0 : frac(atan2(p.x, -p.y) / 6.28318530718 + 1.0);
+    } else if (pattern_kind == 9) {
+        level = frac(uv0.y * 8.0);
+    } else if (pattern_kind == 10) {
+        level = frac(uv0.x * 8.0);
+    } else if (pattern_kind >= 11) {
+        float2 cells = float2(8.0, max(round(8.0 * size.y / max(size.x, 1.0)), 1.0));
+        float2 cell = floor(uv0 * cells);
+        int odd = (int(cell.x) + int(cell.y)) & 1;
+        level = (frac(uv0.x * cells.x) + float(odd)) * 0.5;
+    }
+    return level;
+}
+
 // Each invocation reads only already materialized premultiplied pixels.
 // Colour operators alone need straight RGB.
 float4 filter_stage(FilterPass op, float2 pos) {
@@ -477,17 +574,109 @@ float4 filter_stage(FilterPass op, float2 pos) {
             result = canvas_load(at, dims);
         }
     } else {
-        float4 c = canvas_load(floor(pos), dims);
-        if (code == 5.0) {
-            float m = shape_coverage(op, pos / dims);
+        float2 at = floor(pos);
+        float4 c = canvas_load(at, dims);
+        if (code == 13.0) {
+            result = c;
+        } else if (code == 14.0) {
+            int ch = int(op.a.x + 0.5);
+            float v = ch == 0 ? dot(c.rgb, float3(0.2126, 0.7152, 0.0722))
+                    : ch == 1 ? c.a
+                    : ch == 2 ? c.r
+                    : ch == 3 ? c.g
+                    : c.b;
+            float m = v >= op.a.y ? 1.0 : 0.0;
+            if (op.a.z > 0.0) m = clamp((v - (op.a.y - op.a.z * 0.5)) / op.a.z, 0.0, 1.0);
+            if (op.a.w > 0.5) m = 1.0 - m;
+            float out_a = clamp(op.b.a * m, 0.0, 1.0);
+            result = float4(op.b.rgb * out_a, out_a);
+        } else if (code == 9.0) {
+            float4 around = canvas_load(at + float2(1.0, 0.0), dims)
+                          + canvas_load(at - float2(1.0, 0.0), dims)
+                          + canvas_load(at + float2(0.0, 1.0), dims)
+                          + canvas_load(at - float2(0.0, 1.0), dims);
+            float3 sharp = c.rgb + (c.rgb * around.a - around.rgb * c.a) * op.a.x;
+            result = float4(clamp(sharp, float3(0.0, 0.0, 0.0), float3(c.a, c.a, c.a)), c.a);
+        } else if (code == 5.0 || code == 10.0) {
+            float m = code == 5.0 ? shape_coverage(op, pos / dims) : gradient_coverage(op, pos);
             if (op.head.w == 0.0) {
                 result = c * m;
             } else {
-                int2 p = int2(clamp(floor(pos), float2(0.0, 0.0), dims - 1.0));
+                int2 p = int2(clamp(at, float2(0.0, 0.0), dims - 1.0));
                 float4 b = mask_base.Load(int3(p, 0));
                 float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
                 result = b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
             }
+        } else if (code == 11.0) {
+            float4 sc = c.a > 0.0 ? float4(c.rgb / c.a, c.a) : float4(0.0, 0.0, 0.0, 0.0);
+            float2 uv_m = (pos / dims - 0.5) * op.a.yz + 0.5;
+            float4 m = aux_linear(uv_m * op.c.xy, op.c.xy);
+            int mode = int(op.head.w + 0.5);
+            float strength = op.a.x;
+            float3 rgb = sc.rgb;
+            float a = sc.a;
+            if (mode == 0) {
+                float3 weights = op.b.rgb / max(dot(op.b.rgb, float3(1.0, 1.0, 1.0)), 1e-6);
+                a = a * (1.0 - strength * (1.0 - dot(m.rgb, weights)));
+            } else if (mode == 1) {
+                a = a * (1.0 - strength * (1.0 - m.a));
+            } else {
+                float3 tint = m.rgb * op.b.rgb;
+                if (mode == 2) {
+                    rgb = rgb * (float3(1.0, 1.0, 1.0) * (1.0 - strength * m.a) + tint * strength);
+                } else if (mode == 3) {
+                    rgb = rgb + tint * strength;
+                } else {
+                    rgb = rgb - tint * strength;
+                }
+            }
+            float4 clamped = clamp(float4(rgb, a), 0.0, 1.0);
+            result = float4(clamped.rgb * clamped.a, clamped.a);
+        } else if (code == 12.0) {
+            float4 sc = c.a > 0.0 ? float4(c.rgb / c.a, c.a) : float4(0.0, 0.0, 0.0, 0.0);
+            uint n = uint(op.a.y + 0.5);
+            uint cols = uint(op.a.z + 0.5);
+            float3 span = max(op.c.xyz - op.b.xyz, float3(1e-6, 1e-6, 1e-6));
+            float3 t = clamp((sc.rgb - op.b.xyz) / span, 0.0, 1.0);
+            float3 coord = t * float(n - 1u);
+            uint3 i0 = uint3(floor(coord));
+            uint3 i1 = min(i0 + uint3(1u, 1u, 1u), uint3(n - 1u, n - 1u, n - 1u));
+            float3 f = coord - float3(i0);
+            float3 c000 = lut_texel(i0.x, i0.y, i0.z, n, cols);
+            float3 c100 = lut_texel(i1.x, i0.y, i0.z, n, cols);
+            float3 c010 = lut_texel(i0.x, i1.y, i0.z, n, cols);
+            float3 c110 = lut_texel(i1.x, i1.y, i0.z, n, cols);
+            float3 c001 = lut_texel(i0.x, i0.y, i1.z, n, cols);
+            float3 c101 = lut_texel(i1.x, i0.y, i1.z, n, cols);
+            float3 c011 = lut_texel(i0.x, i1.y, i1.z, n, cols);
+            float3 c111 = lut_texel(i1.x, i1.y, i1.z, n, cols);
+            float3 c00 = lerp(c000, c100, f.x);
+            float3 c10 = lerp(c010, c110, f.x);
+            float3 c01 = lerp(c001, c101, f.x);
+            float3 c11 = lerp(c011, c111, f.x);
+            float3 c0 = lerp(c00, c10, f.y);
+            float3 c1 = lerp(c01, c11, f.y);
+            float3 graded = lerp(c0, c1, f.z);
+            float4 clamped = clamp(float4(lerp(sc.rgb, graded, op.a.x), sc.a), 0.0, 1.0);
+            result = float4(clamped.rgb * clamped.a, clamped.a);
+        } else if (code == 20.0) {
+            float mode = op.head.w;
+            float level = 0.0;
+            if (mode < 0.5) {
+                level = luma_wipe_level(int(op.a.w), pos / dims, dims);
+            } else {
+                int2 p = int2(clamp(floor(pos), float2(0.0, 0.0), dims - 1.0));
+                float4 m = mask_base.Load(int3(p, 0));
+                float3 mrgb = mode < 1.5 ? (m.rgb / max(m.a, 1e-6)) : m.rgb;
+                level = luma709(mrgb);
+            }
+            level = clamp(op.a.z > 0.5 ? 1.0 - level : level, 0.0, 1.0);
+            float shown = level;
+            if (mode <= 1.5) {
+                float t = op.a.x * (1.0 + op.a.y);
+                shown = op.a.y > 0.0 ? clamp((t - level) / op.a.y, 0.0, 1.0) : (level < t ? 1.0 : 0.0);
+            }
+            result = c * shown;
         } else {
             c.rgb /= max(c.a, 1e-6);
             if (code == 4.0) c = correct_color(c, op.a, op.b, op.c, op.d);

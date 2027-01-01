@@ -449,7 +449,36 @@ try {
     foreach ($track in $tracks) {
         switch ($track) {
             'chat-hud' { Note-Skip 'chat-hud' 'macOS-only'; continue }
-            'projector' { Note-Skip 'projector' 'macOS-only'; continue }
+
+            'projector' {
+                Write-Host '==> [projector]'
+                $dir = Join-Path $BloodDir 'projector'
+                $db = Join-Path $dbRoot 'projector'
+                $opt = if ($env:BLOOD_OPT) { $env:BLOOD_OPT } else { '3' }
+                $lto = if ($env:BLOOD_LTO) { $env:BLOOD_LTO } else { 'full' }
+                $dst = if ($OutDir) { $OutDir } else { Join-Path $dir 'out' }
+                $built = Join-Path (Join-Path $scratch 'projector') 'isocast-projector.exe'
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $built) | Out-Null
+                Push-Location -LiteralPath $dir
+                try {
+                    Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'projector load'
+                    if ($Check) {
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'projector check'
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, 'lint', '--dead', '--entry', 'projector.main') -Label 'projector lint'
+                    }
+                    if ($Test) {
+                        Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'projector test'
+                    }
+                    Invoke-Native -Exe $bloodExe -Arguments @(
+                        '--db', $db, 'build', '--release', '--opt', $opt, '--lto', $lto,
+                        'projector.main', '-o', $built
+                    ) -Label 'isocast-projector.exe build'
+                } finally {
+                    Pop-Location
+                }
+                Install-Artifact -Src $built -DstDir $dst
+                $ran.Add('projector')
+            }
             { $_ -in 'isocast-browser', 'isocast-vst3' } {
                 $script = Join-Path $BloodDir $helpers[$track]
                 $dir = Split-Path -Parent $script

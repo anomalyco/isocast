@@ -33,6 +33,8 @@ pub struct Hold {
     pub guides: Guides = Guides {}
     /// What the engine was last sent.
     pub sent: Option<Area> = .None
+    /// What's being cut from it, when its edges are and not its size.
+    pub crop: Option<Cropping> = .None
 }
 
 pub struct Canvas {
@@ -49,7 +51,7 @@ pub struct Canvas {
 }
 
 @derive(Copy) pub enum CanvasMsg {
-    Over(Option<u64>), Press { at: Spot, side: Option<u64> }, Drag { at: Spot, zoom: f64, shift: bool, free: bool, done: bool }, Stop,
+    Over(Option<u64>), Press { at: Spot, side: Option<u64> }, Crop { at: Spot, side: u64 }, Drag { at: Spot, zoom: f64, shift: bool, free: bool, done: bool }, Stop,
     Nudge { x: f64, y: f64 },
 }
 
@@ -67,11 +69,11 @@ priv const SETTLE_MS: u64 = 250
 
 // Boxes.
 
-priv fn Turned.middle(t: Turned) -> Spot { Spot { x: t.at.x + t.at.w / 2.0, y: t.at.y + t.at.h / 2.0 } }
+pub fn Turned.middle(t: Turned) -> Spot { Spot { x: t.at.x + t.at.w / 2.0, y: t.at.y + t.at.h / 2.0 } }
 /// So far along the box's own two sides, as it lies on the canvas.
-priv fn Turned.along(t: Turned, x: f64, y: f64) -> Spot { Spot { x: x * t.cos - y * t.sin, y: x * t.sin + y * t.cos } }
+pub fn Turned.along(t: Turned, x: f64, y: f64) -> Spot { Spot { x: x * t.cos - y * t.sin, y: x * t.sin + y * t.cos } }
 /// A way across the canvas, along the box's own two sides.
-priv fn Turned.inward(t: Turned, s: Spot) -> Spot { Spot { x: s.x * t.cos + s.y * t.sin, y: s.y * t.cos - s.x * t.sin } }
+pub fn Turned.inward(t: Turned, s: Spot) -> Spot { Spot { x: s.x * t.cos + s.y * t.sin, y: s.y * t.cos - s.x * t.sin } }
 
 pub fn Turned.handle(t: Turned, i: u64) -> Spot {
     let (c, d) = (t.middle(), t.along(SIDES[i].0 * t.at.w / 2.0, SIDES[i].1 * t.at.h / 2.0))
@@ -247,8 +249,7 @@ priv fn lines_for(m: Model, id: str) -> Lines {
     out
 }
 
-/// What the pointer says it would do. There's no slanted one to ask for, so a corner's handle
-/// lights up and leaves the arrow alone.
+/// What the pointer says it would do. The window has no slanted one to ask for, so a corner's comes from `slant`.
 pub fn Model.pointer(m: Model) -> ui.PointerCursor {
     let at = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
     let .Some(i) = at else { return .Default }
@@ -264,7 +265,7 @@ pub fn Model.nudges(m: Model) -> bool {
 }
 
 priv fn rect_patch(scene: str, id: str, rect: std.json.Value) -> std.json.Value { nest("scenes@$scene/items@$id/rect", rect) }
-priv fn Area.json(a: Area) -> std.json.Value { rect_of(a.x, a.y, a.w, a.h) }
+pub fn Area.json(a: Area) -> std.json.Value { rect_of(a.x, a.y, a.w, a.h) }
 
 pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
     match move msg {
@@ -282,11 +283,22 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
             let had = look_up(m.raw, "scenes@${m.edited()}/items@${s.id}/rect")
             m.canvas.grip = .Some(Hold { scene: m.edited(), id: s.id.clone(), side, from: at, was: s.on, had, lines: lines_for(m, s.id), now: s.on.at })
         }
+        .Crop { at, side } => {
+            canvas_update(mut m, mut out, .Press { at, side: .Some(side) })
+            let .Some(g) = m.canvas.grip.take() else { return }
+            if g.side.is_none() { m.canvas.grip = .Some(g); return }
+            let was = fitted(m, g.id, g.was)
+            m.canvas.grip = .Some(Hold { crop: .Some(begin_crop(m, g.id, was.at)), was, now: was.at, ..g })
+        }
         .Drag { at, zoom, shift, free, done } => {
             let .Some(g) = m.canvas.grip.take() else { return }
             let by = Spot { x: at.x - g.from.x, y: at.y - g.from.y }
             if !g.off && std.f64.sqrt(by.x * by.x + by.y * by.y) * zoom >= SLACK { g.off = true }
-            if g.off && by.x.is_finite() && by.y.is_finite() {
+            if g.off && by.x.is_finite() && by.y.is_finite() && g.side is .Some(i) && g.crop.clone() is .Some(c) {
+                let (now, cut) = g.was.cropped(by, i, c)
+                g.now = now
+                g.crop = .Some(Cropping { now: cut, ..c })
+            } else if g.off && by.x.is_finite() && by.y.is_finite() {
                 let reach = if free || !m.prefs.snapping { 0.0 } else { m.prefs.snap_distance.to_f64() / zoom }
                 let (now, guides) = if g.side is .Some(i) { g.was.resized(by, i, (i % 2 == 0) != shift, g.lines, reach) } else { g.was.moved(by, shift, g.lines, reach) }
                 g.now = now
@@ -311,24 +323,25 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
 /// Sends where the source is by now, once the engine has answered for where it was.
 pub fn canvas_step(mut m: Model, mut out: Vec<Cmd>) {
     let .Some(g) = m.canvas.grip.clone() else { return }
-    if !(m.mode is .Live) || editing(m) || !m.edits.is_empty() || g.now == (g.sent ?? g.was.at) { return }
-    live_apply(mut m, mut out, rect_patch(g.scene, g.id, g.now.json()), grip_words(m, g))
-    m.canvas.grip = .Some(Hold { sent: .Some(g.now), ..g })
+    if !(m.mode is .Live) || editing(m) || !m.edits.is_empty() || !grip_moved(g, true) { return }
+    live_apply(mut m, mut out, grip_patch(g, false), grip_words(m, g))
+    let crop: Option<Cropping> = if g.crop is .Some(c) { .Some(Cropping { sent: .Some(c.now), ..c }) } else { .None }
+    m.canvas.grip = .Some(Hold { sent: .Some(g.now), crop, ..g })
 }
 
-priv fn grip_words(m: Model, g: Hold) -> str { "${if g.side.is_some() { "Resize" } else { "Move" }} ${kind_label(m, g.id)}" }
+priv fn grip_words(m: Model, g: Hold) -> str { "${if g.crop.is_some() { "Crop" } else if g.side.is_some() { "Resize" } else { "Move" }} ${kind_label(m, g.id)}" }
 
 /// Ends the drag: the source stays where it is as one edit, or goes back to where it was.
 priv fn let_go(mut m: Model, mut out: Vec<Cmd>, stay: bool) {
     let .Some(g) = m.canvas.grip.take() else { return }
     let late = std.mem.take(mut m.canvas.late)
     let there = m.ready() && !look_up(m.raw, "scenes@${g.scene}/items@${g.id}").is_null()
-    let moved = stay && g.now != g.was.at
+    let moved = stay && grip_moved(g, false)
     let words = grip_words(m, g)
     if there && (moved || g.sent.is_some()) {
         if moved { remember(mut m) }
         // After live steps the last is one too, so that all of them are a single version.
-        let p = rect_patch(g.scene, g.id, if moved { g.now.json() } else { g.had.clone() })
+        let p = grip_patch(g, !moved)
         if g.sent.is_some() { patch_live(mut m, mut out, p, words, "") } else { patch(mut m, mut out, p, words) }
     } else if late { catch_up(mut m, mut out) }
 }
@@ -355,7 +368,11 @@ priv fn canvas_input(m: Model, s: Sight, e: ui.InputEvent) -> ui.Reply<Msg> {
     let held = m.canvas.grip.is_some()
     if held && (e.kind is .Move | .Up { .. }) { return .Send(.Canvas(.Drag { at, zoom: s.zoom, shift: e.mods.shift, free: e.mods.cmd || e.mods.ctrl, done: !(e.kind is .Move) })) }
     match e.kind {
-        .Down { button, .. } => if button is .Left { .Send(.Canvas(.Press { at, side: handle_at(m, s, e.x, e.y) })) } else { .Pass }
+        .Down { button, .. } => {
+            if !(button is .Left) { return .Pass }
+            let side = handle_at(m, s, e.x, e.y)
+            .Send(.Canvas(if side is .Some(i) && e.mods.opt { .Crop { at, side: i } } else { .Press { at, side } }))
+        }
         .Move => {
             let over = handle_at(m, s, e.x, e.y)
             if over == m.canvas.over { .Pass } else { .Send(.Canvas(.Over(over))) }
