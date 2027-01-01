@@ -100,11 +100,14 @@ priv fn push_unique_root(mut list: Vec<str>, home: str, os: str, raw: str) needs
     } else if raw == "~" { home.clone() } else { raw.clone() }
     if (try isocast.library.validate_local_path(expanded, os == "windows")).is_err() { return }
     let canon = canonical_root_path(expanded)
-    if (try isocast.library.validate_local_path(canon, os == "windows")).is_err() { return }
+    let .Ok(norm) = try isocast.library.validate_local_path(canon, os == "windows") else { return }
+    if norm == "/" || (os == "windows" && norm.len() <= 3) { return }
     if !list.contains(canon) { list.push(canon) }
 }
 
-priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
+// Approved recording roots only (persisted approved roots, active setup,
+// active project root and platform default). Used for granting access.
+priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs } {
     let list: Vec<str> = []
     let home = s.cfg.home
     let os = s.cfg.os
@@ -115,12 +118,25 @@ priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediaio.S
         let def_sub = if os == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
         push_unique_root(mut list, home, os, "$home/$def_sub")
     }
+    list.sort()
+    list
+}
+
+// Deny-side recording roots for plugins without a recordings grant: includes
+// approved roots plus every stored profile's recording folder so recording
+// folders stay hidden wherever they are.
+priv fn hidden_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
+    let list = all_recording_roots(s)
+    let home = s.cfg.home
+    let os = s.cfg.os
     let prof_dir = "${s.book.dir}/profiles"
     for entry in mediaio.Storage.list_dir(prof_dir) ?? [] {
         if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
         let doc = std.json.Value.parse(std.sys.Fs.read_text("$prof_dir/${entry.name}") ?? "") ?? .Null
-        let folder = isocast.proto.text(isocast.proto.get(doc, "recording"), "folder", "")
-        if !folder.is_empty() { push_unique_root(mut list, home, os, folder) }
+        for section in ["recording", "record", "output"] {
+            let folder = isocast.proto.text(isocast.proto.get(doc, section), "folder", "")
+            if !folder.is_empty() { push_unique_root(mut list, home, os, folder) }
+        }
     }
     list.sort()
     list
@@ -151,6 +167,7 @@ priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage 
     if !s.ctl.setup.recording.folder.is_empty() {
         note_recording_root(mut s, s.ctl.setup.recording.folder)
     }
+    s.plan.roots_dirty = true
 }
 
 priv fn next_grant_epoch(mut s: Server) -> u64 {
@@ -281,7 +298,7 @@ priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { H
     let .Some(proc) = item.manifest.process else { return }
     if !item.enabled || !proc.autostart { return }
     let dir = "${s.cfg.plugins}/${item.manifest.id}"
-    let roots = all_recording_roots(s)
+    let roots = if item.recordings.is_empty() { hidden_recording_roots(s) } else { all_recording_roots(s) }
     let root = if !s.project_root.is_empty() { canonical_root_path(s.project_root) }
         else if !s.ctl.setup.recording.folder.is_empty() { canonical_root_path(expand_home_path(s, s.ctl.setup.recording.folder)) }
         else if !roots.is_empty() { roots[0].clone() }
@@ -313,11 +330,15 @@ priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { H
 
 priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } {
     if !s.plan.roots_dirty || s.extensions.is_empty() || s.starting.is_some() { return }
-    let roots = all_recording_roots(s)
+    let approved = all_recording_roots(s)
+    let hidden = hidden_recording_roots(s)
     for i in 0..s.extensions.len() {
         let item = s.extensions[i]
         if item.pid == 0 { continue }
-        let same_roots = item.roots == roots
+        let expected = if item.recordings.is_empty() { hidden.view_of() } else { approved.view_of() }
+        let same_roots = item.roots.len() == expected.len() && (for j in 0..expected.len() {
+            if item.roots[j] != expected[j] { break false }
+        } else { true })
         let same_project = item.recordings != "write" || item.project == s.project_path
         if same_roots && same_project { continue }
         revoke(mut s, mut io, i)
@@ -325,6 +346,7 @@ priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
             s.extensions[i].enabled = false
             s.extensions[i].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled")
+            refresh_binding_views(mut s)
         }
     }
     s.plan.roots_dirty = false
@@ -358,6 +380,7 @@ priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Rea
             s.extensions[i].retry_at = 0
             s.extensions[i].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled after repeated crashes")
+            refresh_binding_views(mut s)
             save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
         } else {
             s.extensions[i].retry_at = s.extensions[i].began+(1000u64 << (failures.len()-1))
@@ -422,6 +445,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             fail err.clone()
         }
         keep = true
+        refresh_binding_views(mut s)
     } else {
         let id = isocast.proto.text(p, "id", "")
         index = s.extensions.find_index { ext => ext.manifest.id == id } ?? fail isocast.proto.invalid("id: plugin not installed")
@@ -432,12 +456,15 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             cancel_cues_for_plugin(mut s, id, "plugin removed")
             Host.plugin_erase("$base/$id")
             sound_controls(mut s.demand, s.ctl, enabled_plugin_ids(s))
+            refresh_binding_views(mut s)
+            apply_hotkey_holds(mut s)
             return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
         }
         if name == "plugin_grant" {
             check_grant(s.extensions[index], isocast.proto.get(p, "grant"))?
             s.extensions[index].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, id, "plugin grants changed")
+            refresh_binding_views(mut s)
         } else {
             let enabled = match name {
                 "plugin_enable" => true, "plugin_disable" => false,
@@ -459,6 +486,8 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                     }
                 }
                 sound_controls(mut s.demand, s.ctl, enabled_plugin_ids(s))
+                refresh_binding_views(mut s)
+                apply_hotkey_holds(mut s)
             }
         }
         save_plugin(base, s.extensions[index])?
@@ -487,4 +516,40 @@ priv fn dispatch_extension(mut s: Server, mut io: reactor.Loop, req: isocast.pro
     }
     if req.method != "plugin_list" && !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("${req.method}: requires a local person") }
     plugin_rpc(mut s, mut io, req.method, req.params)?
+}
+
+test "recording roots grant only approved folders while hiding stored profile folders from ungranted plugins" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Desk","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        for d in ["/book/profiles", "/takes", "/shared", "/shared/inactive-takes"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/shared/inactive-takes/clip.mov", "data")?
+        atomic("/shared/inactive-takes/clip.mov", "data")?
+        let stale_json = r#"{"name":"Stale","recording":{"folder":"/shared/inactive-takes"}}"#
+        std.sys.write_text("/book/profiles/stale.json", stale_json)?
+        atomic("/book/profiles/stale.json", stale_json)?
+        s.book.roots.set(["/shared"])?
+        load_recording_roots(mut s)
+
+        let granted = all_recording_roots(s)
+        assert granted.contains("/takes")
+        assert !granted.contains("/shared/inactive-takes")
+
+        let hidden = hidden_recording_roots(s)
+        assert hidden.contains("/takes")
+        assert hidden.contains("/shared/inactive-takes")
+
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"browser","name":"Browser","version":"1.0.0","api":1,"permissions":{"methods":["files_list"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "browser", scopes: ["files_list"] }
+        let req = isocast.proto.object([("path", isocast.proto.string("/shared/inactive-takes"))])
+        assert (try files(mut s, plugin, "files_list", req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let parent_list = files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/shared"))]))?
+        assert isocast.proto.items(isocast.proto.get(parent_list, "entries")).is_empty()
+    }
 }

@@ -82,7 +82,9 @@ typedef struct {
     uint64_t owner;
     uint32_t gen;
     HANDLE h;
-    int dir, first, writable;
+    int dir, first, writable, is_dir, hlist, list_more, list_restart;
+    uint8_t *list_buf;
+    size_t list_off;
     WIN32_FIND_DATAW entry;
 } Slot;
 static Slot slots[SLOTS];
@@ -118,8 +120,12 @@ static int done(Slot *s, int rc) {
 }
 
 static int drop(Slot *s, int rc) {
-    if (s->h != INVALID_HANDLE_VALUE && !(s->dir ? FindClose(s->h) : CloseHandle(s->h)) && !rc)
+    if (s->list_buf) { free(s->list_buf); s->list_buf = NULL; }
+    int was_find = s->dir;
+    s->dir = 0; s->is_dir = 0; s->hlist = 0; s->list_off = 0; s->list_more = 0; s->list_restart = 0;
+    if (s->h != INVALID_HANDLE_VALUE && !(was_find ? FindClose(s->h) : CloseHandle(s->h)) && !rc)
         rc = error(GetLastError());
+    s->h = INVALID_HANDLE_VALUE;
     s->owner = 0;
     return done(s, rc);
 }
@@ -209,6 +215,37 @@ int blood_mediaio_win_open(uint64_t owner, const uint8_t *p, size_t n, int mode,
 int blood_mediaio_win_next(uint64_t key, uint8_t *dst, size_t cap, uint64_t *len, int *kind) {
     Slot *s = pin(key);
     if (!s) return STALE;
+    if (s->hlist) {
+        *len = 0;
+        for (;;) {
+            if (!s->list_more) {
+                FILE_INFO_BY_HANDLE_CLASS cls = s->list_restart ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo;
+                s->list_restart = 0;
+                memset(s->list_buf, 0, 65536);
+                if (!GetFileInformationByHandleEx(s->h, cls, s->list_buf, 65536)) {
+                    DWORD e = GetLastError();
+                    return done(s, e == ERROR_NO_MORE_FILES ? 0 : error(e));
+                }
+                s->list_off = 0;
+                s->list_more = 1;
+            }
+            FILE_FULL_DIR_INFO *fi = (FILE_FULL_DIR_INFO *)(s->list_buf + s->list_off);
+            DWORD next_off = fi->NextEntryOffset;
+            DWORD flen = fi->FileNameLength;
+            DWORD attrs = fi->FileAttributes;
+            size_t wchars = flen / 2;
+            WCHAR tmp[1025];
+            if (next_off == 0) s->list_more = 0;
+            else s->list_off += next_off;
+            if (wchars == 0 || wchars > 1024) return done(s, BAD);
+            memcpy(tmp, fi->FileName, wchars * sizeof(WCHAR));
+            tmp[wchars] = 0;
+            if (!wcscmp(tmp, L".") || !wcscmp(tmp, L"..")) continue;
+            *kind = attrs & FILE_ATTRIBUTE_REPARSE_POINT ? 3 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 2 :
+                    attrs & FILE_ATTRIBUTE_DEVICE ? 0 : 1;
+            return done(s, utf8(tmp, dst, cap, len));
+        }
+    }
     if (!s->dir) return done(s, BAD);
     *len = 0;
     while (s->h != INVALID_HANDLE_VALUE) {
@@ -436,4 +473,323 @@ int blood_mediaio_win_probe(const uint8_t *p, size_t n, Volume *out) {
     rc = volume(path, out);
     free(path);
     return rc;
+}
+
+typedef LONG (WINAPI *PFN_NtCreateFile)(
+    PHANDLE, ACCESS_MASK, PVOID, PVOID, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef LONG (WINAPI *PFN_NtSetInformationFile)(HANDLE, PVOID, PVOID, ULONG, ULONG);
+typedef ULONG (WINAPI *PFN_RtlNtStatusToDosError)(LONG);
+
+typedef struct { USHORT Length; USHORT MaximumLength; PWSTR Buffer; } NT_UNICODE_STRING;
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NT_UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} NT_OBJECT_ATTRIBUTES;
+typedef struct { union { LONG Status; PVOID Pointer; } u; ULONG_PTR Information; } NT_IO_STATUS_BLOCK;
+typedef struct {
+    ULONG Flags;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[1];
+} NT_FILE_RENAME_INFO;
+
+enum {
+    NT_OBJ_CASE_INSENSITIVE = 0x00000040,
+    NT_FILE_OPEN = 1,
+    NT_FILE_CREATE = 2,
+    NT_FILE_OPEN_IF = 3,
+    NT_FILE_DIRECTORY_FILE = 0x00000001,
+    NT_FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020,
+    NT_FILE_NON_DIRECTORY_FILE = 0x00000040,
+    NT_FILE_OPEN_REPARSE_POINT = 0x00200000,
+    NT_RENAME_CLASS_EX = 65,
+    NT_RENAME_CLASS_LEGACY = 10,
+    NT_RENAME_REPLACE = 0x00000001,
+    NT_RENAME_POSIX = 0x00000002
+};
+
+static int nt_procs(PFN_NtCreateFile *create_fn, PFN_NtSetInformationFile *set_fn, PFN_RtlNtStatusToDosError *err_fn) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return DENIED;
+    *create_fn = (PFN_NtCreateFile)(void *)GetProcAddress(nt, "NtCreateFile");
+    *set_fn = (PFN_NtSetInformationFile)(void *)GetProcAddress(nt, "NtSetInformationFile");
+    *err_fn = (PFN_RtlNtStatusToDosError)(void *)GetProcAddress(nt, "RtlNtStatusToDosError");
+    return (*create_fn && *set_fn && *err_fn) ? 0 : DENIED;
+}
+
+static int leaf_wide(const uint8_t *s, size_t n, WCHAR **out, size_t *wlen) {
+    if (!n || n > 1024 || memchr(s, 0, n) || memchr(s, '/', n) || memchr(s, '\\', n) || memchr(s, ':', n))
+        return BAD;
+    if ((n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return BAD;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, NULL, 0);
+    if (len <= 0 || len > 1024) return BAD;
+    WCHAR *w = malloc(((size_t)len + 1) * sizeof(WCHAR));
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, w, len)) {
+        free(w);
+        return BAD;
+    }
+    w[len] = 0;
+    *out = w;
+    *wlen = (size_t)len;
+    return 0;
+}
+
+static int nt_open_rel(HANDLE root, const WCHAR *name, size_t wlen, ACCESS_MASK access,
+                       ULONG share, ULONG disp, ULONG opts, HANDLE *out, ULONG_PTR *info_out) {
+    PFN_NtCreateFile create_fn;
+    PFN_NtSetInformationFile set_fn;
+    PFN_RtlNtStatusToDosError err_fn;
+    int prc = nt_procs(&create_fn, &set_fn, &err_fn);
+    if (prc) return prc;
+    NT_UNICODE_STRING u = { (USHORT)(wlen * 2), (USHORT)(wlen * 2), (PWSTR)name };
+    NT_OBJECT_ATTRIBUTES oa = { sizeof(oa), root, &u, NT_OBJ_CASE_INSENSITIVE, NULL, NULL };
+    NT_IO_STATUS_BLOCK iosb = {0};
+    HANDLE h = INVALID_HANDLE_VALUE;
+    LONG st = create_fn(&h, access, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, share, disp, opts, NULL, 0);
+    if (st < 0) return error(err_fn(st));
+    *out = h;
+    if (info_out) *info_out = iosb.Information;
+    return 0;
+}
+
+int blood_mediaio_win_open_dir(uint64_t owner, const uint8_t *p, size_t n, int nofollow, uint64_t *key) {
+    if (!owner) return BAD;
+    WCHAR *path;
+    int rc = wide(p, n, &path);
+    if (rc) return rc;
+    Slot *s = reserve(owner, key);
+    if (!s) { free(path); return ERROR_TOO_MANY_OPEN_FILES; }
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    if (nofollow) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    s->h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, flags, NULL);
+    free(path);
+    if (s->h == INVALID_HANDLE_VALUE) return drop(s, error(GetLastError()));
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(s->h, &info)) return drop(s, error(GetLastError()));
+    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return drop(s, LINK);
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return drop(s, SPECIAL);
+    s->is_dir = 1;
+    return done(s, 0);
+}
+
+int blood_mediaio_win_open_sub_dir(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n, uint64_t *key) {
+    if (!owner) return BAD;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    Slot *child = reserve(owner, key);
+    if (!child) { free(leaf); return ERROR_TOO_MANY_OPEN_FILES; }
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return drop(child, STALE);
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    rc = nt_open_rel(ds->h, leaf, wlen, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NT_FILE_OPEN,
+                     NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                     &h, NULL);
+    (void)done(ds, 0);
+    free(leaf);
+    if (rc) return drop(child, rc);
+    child->h = h;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(child->h, &info)) return drop(child, error(GetLastError()));
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return drop(child, LINK);
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return drop(child, SPECIAL);
+    child->is_dir = 1;
+    return done(child, 0);
+}
+
+int blood_mediaio_win_list_open(uint64_t owner, uint64_t dir_key, uint64_t *key) {
+    if (!owner) return BAD;
+    Slot *iter = reserve(owner, key);
+    if (!iter) return ERROR_TOO_MANY_OPEN_FILES;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        return drop(iter, STALE);
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int rc = nt_open_rel(ds->h, L"", 0, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NT_FILE_OPEN,
+                         NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+                         &h, NULL);
+    (void)done(ds, 0);
+    if (rc) return drop(iter, rc);
+    uint8_t *buf = malloc(65536);
+    if (!buf) { CloseHandle(h); return drop(iter, ERROR_NOT_ENOUGH_MEMORY); }
+    iter->h = h;
+    iter->hlist = 1;
+    iter->list_buf = buf;
+    iter->list_off = 0;
+    iter->list_more = 0;
+    iter->list_restart = 1;
+    return done(iter, 0);
+}
+
+int blood_mediaio_win_open_at(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n, int mode,
+                              int nofollow, int direct, uint32_t perm, uint64_t reserve_bytes, uint64_t *key) {
+    (void)direct;
+    if (!owner || perm > 0777 || mode < 0 || mode > 3) return BAD;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    Slot *child = reserve(owner, key);
+    if (!child) { free(leaf); return ERROR_TOO_MANY_OPEN_FILES; }
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return drop(child, STALE);
+    }
+    child->writable = mode != 3;
+    ACCESS_MASK access = FILE_GENERIC_READ | SYNCHRONIZE | (child->writable ? FILE_GENERIC_WRITE : 0);
+    ULONG share = FILE_SHARE_READ | FILE_SHARE_DELETE | (child->writable ? 0 : FILE_SHARE_WRITE);
+    ULONG disp = mode == 0 ? NT_FILE_CREATE : mode == 1 ? NT_FILE_OPEN_IF : NT_FILE_OPEN;
+    ULONG opts = NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | (nofollow ? NT_FILE_OPEN_REPARSE_POINT : 0);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ULONG_PTR opened_info = 0;
+    rc = nt_open_rel(ds->h, leaf, wlen, access, share, disp, opts, &h, &opened_info);
+    (void)done(ds, 0);
+    free(leaf);
+    if (rc) return drop(child, rc);
+    child->h = h;
+    if (GetFileType(child->h) != FILE_TYPE_DISK) return drop(child, SPECIAL);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(child->h, &info)) return drop(child, error(GetLastError()));
+    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return drop(child, LINK);
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return drop(child, SPECIAL);
+    int truncate_existing = mode == 1 && opened_info == 1;
+    if ((mode == 2 || truncate_existing) && info.nNumberOfLinks != 1) return drop(child, FORBIDDEN);
+    if (truncate_existing) {
+        FILE_END_OF_FILE_INFO end = {0};
+        if (!SetFileInformationByHandle(child->h, FileEndOfFileInfo, &end, sizeof(end)))
+            return drop(child, error(GetLastError()));
+    }
+    if (mode <= 1 && reserve_bytes && reserve_bytes <= INT64_MAX) {
+        FILE_ALLOCATION_INFO alloc;
+        alloc.AllocationSize.QuadPart = (LONGLONG)reserve_bytes;
+        (void)SetFileInformationByHandle(child->h, FileAllocationInfo, &alloc, sizeof(alloc));
+    }
+    return done(child, 0);
+}
+
+int blood_mediaio_win_atomic_at(uint64_t dir_key, const uint8_t *p, size_t n,
+                                const uint8_t *data, size_t size, uint32_t perm) {
+    if (perm > 0777) return BAD;
+    if (size > INT64_MAX) return LARGE;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    PFN_NtCreateFile create_fn;
+    PFN_NtSetInformationFile set_fn;
+    PFN_RtlNtStatusToDosError err_fn;
+    rc = nt_procs(&create_fn, &set_fn, &err_fn);
+    if (rc) { free(leaf); return rc; }
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return STALE;
+    }
+    /* Refuse existing reparse point or non-regular target under this pinned dir. */
+    HANDLE existing = INVALID_HANDLE_VALUE;
+    int exist_rc = nt_open_rel(ds->h, leaf, wlen, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NT_FILE_OPEN, NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                               &existing, NULL);
+    int replace = 0;
+    if (exist_rc == 0) {
+        BY_HANDLE_FILE_INFORMATION einfo;
+        if (!GetFileInformationByHandle(existing, &einfo)) {
+            rc = error(GetLastError());
+            CloseHandle(existing);
+            free(leaf);
+            return done(ds, rc);
+        }
+        CloseHandle(existing);
+        if (einfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { free(leaf); return done(ds, LINK); }
+        if (einfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) { free(leaf); return done(ds, SPECIAL); }
+        replace = 1;
+    } else if (exist_rc != MISSING) {
+        free(leaf);
+        return done(ds, exist_rc);
+    }
+    static volatile LONG serial;
+    WCHAR temp[40];
+    HANDLE th = INVALID_HANDLE_VALUE;
+    rc = EXISTS;
+    for (int i = 0; i < 64; ++i) {
+        uint64_t id = ((uint64_t)GetCurrentProcessId() << 32) | (DWORD)InterlockedIncrement(&serial);
+        memcpy(temp, L".mediaio-", 9 * sizeof(WCHAR));
+        for (unsigned j = 0; j < 16; ++j) {
+            temp[9 + j] = L"0123456789abcdef"[id & 15];
+            id >>= 4;
+        }
+        memcpy(temp + 25, L".partial", 9 * sizeof(WCHAR));
+        rc = nt_open_rel(ds->h, temp, 33, FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+                         0, NT_FILE_CREATE,
+                         NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                         &th, NULL);
+        if (rc == 0) break;
+        if (rc != EXISTS) break;
+    }
+    if (rc == 0) {
+        rc = write_all(th, 0, data, size);
+        if (!rc && !FlushFileBuffers(th)) rc = error(GetLastError());
+        if (!rc) {
+            size_t rbytes = sizeof(NT_FILE_RENAME_INFO) + wlen * sizeof(WCHAR);
+            NT_FILE_RENAME_INFO *ri = calloc(1, rbytes);
+            if (!ri) {
+                rc = ERROR_NOT_ENOUGH_MEMORY;
+            } else {
+                ri->Flags = replace ? (NT_RENAME_REPLACE | NT_RENAME_POSIX) : 0;
+                ri->RootDirectory = ds->h;
+                ri->FileNameLength = (ULONG)(wlen * sizeof(WCHAR));
+                memcpy(ri->FileName, leaf, wlen * sizeof(WCHAR));
+                NT_IO_STATUS_BLOCK iosb = {0};
+                LONG st = set_fn(th, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_EX);
+                if (st == (LONG)0xC0000003L || st == (LONG)0xC000000DL || st == (LONG)0xC00000BBL
+                    || st == (LONG)0xC0000010L || st == (LONG)0xC0000002L) {
+                    ri->Flags = 0;
+                    ((unsigned char *)&ri->Flags)[0] = (unsigned char)(replace ? 1 : 0);
+                    st = set_fn(th, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_LEGACY);
+                }
+                if (st < 0) rc = error(err_fn(st));
+                free(ri);
+            }
+        }
+        if (rc) {
+            FILE_DISPOSITION_INFO di = { TRUE };
+            (void)SetFileInformationByHandle(th, FileDispositionInfo, &di, sizeof(di));
+        } else {
+            (void)FlushFileBuffers(th);
+        }
+        if (!CloseHandle(th) && !rc) rc = error(GetLastError());
+    }
+    free(leaf);
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_sync_dir_fd(uint64_t dir_key) {
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        return STALE;
+    }
+    return done(ds, 0);
 }

@@ -148,7 +148,7 @@ enum { SLOTS = 512 };
 typedef struct {
     uint64_t owner;
     uint32_t gen;
-    int fd, busy, direct, writable;
+    int fd, busy, direct, writable, is_dir;
     DIR *dir;
 } Slot;
 
@@ -607,4 +607,201 @@ int blood_mediaio_probe(const uint8_t *p, size_t n, Volume *out) {
     if (out->length > sizeof(out->name)) return INVALID;
     memcpy(out->name, name, out->length);
     return 0;
+}
+
+static int leaf_copy(char *out, const uint8_t *p, size_t n) {
+    if (!n || n >= NAME_MAX + 1 || memchr(p, 0, n) || memchr(p, '/', n)) return INVALID;
+    memcpy(out, p, n);
+    out[n] = 0;
+    if (!strcmp(out, ".") || !strcmp(out, "..")) return INVALID;
+    return 0;
+}
+
+static int validate_opened_file(Slot *s, int mode, int direct, uint64_t reserve_bytes) {
+    struct stat st;
+    if (fstat(s->fd, &st) < 0) return error(errno);
+    if (!S_ISREG(st.st_mode)) return SPECIAL;
+    if (s->writable) {
+        int fl;
+        do fl = flock(s->fd, LOCK_EX | LOCK_NB); while (fl < 0 && errno == EINTR);
+        if (fl < 0) {
+            int e = errno;
+            if (!(mode <= 1 && (e == ENOLCK || e == ENOTSUP || e == EOPNOTSUPP))) {
+                return error(e);
+            }
+        }
+        if (mode == 2) {
+            if (fstat(s->fd, &st) < 0) return error(errno);
+            if (!S_ISREG(st.st_mode)) return SPECIAL;
+            if (st.st_nlink == 0 || (st.st_nlink > 1 && can_hard_link(s->fd))) {
+                return FORBIDDEN;
+            }
+        }
+    }
+    int rc = direct ? cache(s, 1) : 0;
+    if (!rc && mode == 1 && ftruncate(s->fd, 0) < 0) rc = error(errno);
+    if (!rc && s->writable) rc = preallocate(s->fd, reserve_bytes, mode == 0);
+    return rc;
+}
+
+int blood_mediaio_open_dir(uint64_t owner, const uint8_t *p, size_t n, int nofollow, uint64_t *key) {
+    char path[PATH_MAX];
+    if (!owner || path_copy(path, p, n)) return INVALID;
+    Slot *s = reserve(owner, key);
+    if (!s) return EMFILE;
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
+    int fd;
+    do fd = open(path, flags); while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        if (nofollow && e == ENOTDIR) {
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) e = ELOOP;
+        }
+        return finish(s, error(e), 1);
+    }
+    s->fd = fd;
+    s->is_dir = 1;
+    return finish(s, 0, 0);
+}
+
+int blood_mediaio_open_sub_dir(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n, uint64_t *key) {
+    char leaf[NAME_MAX + 1];
+    if (!owner || leaf_copy(leaf, p, n)) return INVALID;
+    Slot *child = reserve(owner, key);
+    if (!child) return EMFILE;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->fd < 0) {
+        if (ds) (void)finish(ds, 0, 0);
+        return finish(child, BAD_HANDLE, 1);
+    }
+    int fd;
+    do fd = openat(ds->fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    int e = errno;
+    if (fd < 0 && e == ENOTDIR) {
+        struct stat st;
+        if (fstatat(ds->fd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) e = ELOOP;
+    }
+    (void)finish(ds, 0, 0);
+    if (fd < 0) return finish(child, error(e), 1);
+    child->fd = fd;
+    child->is_dir = 1;
+    return finish(child, 0, 0);
+}
+
+int blood_mediaio_list_open(uint64_t owner, uint64_t dir_key, uint64_t *key) {
+    if (!owner) return INVALID;
+    Slot *iter = reserve(owner, key);
+    if (!iter) return EMFILE;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->fd < 0) {
+        if (ds) (void)finish(ds, 0, 0);
+        return finish(iter, BAD_HANDLE, 1);
+    }
+    int dup_fd = fcntl(ds->fd, F_DUPFD_CLOEXEC, 0);
+    int e = errno;
+    (void)finish(ds, 0, 0);
+    if (dup_fd < 0) return finish(iter, error(e), 1);
+    (void)lseek(dup_fd, 0, SEEK_SET);
+    DIR *d = fdopendir(dup_fd);
+    if (!d) {
+        e = errno;
+        (void)close(dup_fd);
+        return finish(iter, error(e), 1);
+    }
+    iter->dir = d;
+    iter->fd = dirfd(d);
+    return finish(iter, 0, 0);
+}
+
+int blood_mediaio_open_at(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n, int mode,
+                          int nofollow, int direct, uint32_t perm, uint64_t reserve_bytes, uint64_t *key) {
+    char leaf[NAME_MAX + 1];
+    if (!owner || perm > 0777 || mode < 0 || mode > 3 || leaf_copy(leaf, p, n)) return INVALID;
+    Slot *child = reserve(owner, key);
+    if (!child) return EMFILE;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->fd < 0) {
+        if (ds) (void)finish(ds, 0, 0);
+        return finish(child, BAD_HANDLE, 1);
+    }
+    child->writable = mode != 3;
+    int flags = (child->writable ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOCTTY;
+    if (mode <= 1) flags |= O_CREAT;
+    if (mode == 0) flags |= O_EXCL;
+    if (nofollow) flags |= O_NOFOLLOW;
+    int fd;
+    do fd = openat(ds->fd, leaf, flags, (mode_t)perm);
+    while (fd < 0 && errno == EINTR);
+    int e = errno;
+    (void)finish(ds, 0, 0);
+    if (fd < 0) return finish(child, error(e), 1);
+    child->fd = fd;
+    int rc = validate_opened_file(child, mode, direct, reserve_bytes);
+    return finish(child, rc, rc != 0);
+}
+
+static int atomic_write_in(int dir, const char *name, const uint8_t *data, size_t size, uint32_t perm, int allow_replace) {
+    struct stat st;
+    if (!fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (S_ISLNK(st.st_mode)) return LINK;
+        if (!allow_replace) return EXISTS;
+        if (!S_ISREG(st.st_mode)) return SPECIAL;
+    } else if (errno != ENOENT) return error(errno);
+
+    static _Atomic uint64_t sequence;
+    char temp[27] = ".mediaio-";
+    int fd = -1;
+    for (int i = 0; i < 64; i++) {
+        hex(temp + 9, ((uint64_t)getpid() << 32) ^ atomic_fetch_add(&sequence, 1));
+        if (!strcmp(temp, name)) continue;
+        fd = openat(dir, temp, O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_WRONLY, (mode_t)perm);
+        if (fd >= 0) break;
+        int e = errno;
+        if (e != EEXIST) return error(e);
+    }
+    if (fd < 0) return EXISTS;
+    struct iovec v = {(void *)data, size};
+    int rc = write_all(fd, 0, &v, 1);
+    if (!rc) rc = flush(fd, 1);
+    if (close(fd) < 0 && !rc) rc = error(errno);
+    if (!rc) {
+        if (allow_replace) {
+            if (renameat(dir, temp, dir, name) < 0) rc = error(errno);
+        } else {
+            rc = publish_noreplace(dir, temp, name, data, size, perm);
+        }
+    }
+    if (rc) (void)unlinkat(dir, temp, 0);
+    if (!rc) {
+        int r;
+        do r = fsync(dir); while (r < 0 && errno == EINTR);
+        if (r < 0) rc = error(errno);
+    }
+    return rc;
+}
+
+int blood_mediaio_atomic_at(uint64_t dir_key, const uint8_t *p, size_t n,
+                            const uint8_t *data, size_t size, uint32_t perm) {
+    char leaf[NAME_MAX + 1];
+    if (perm > 0777 || leaf_copy(leaf, p, n)) return INVALID;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->fd < 0) {
+        if (ds) (void)finish(ds, 0, 0);
+        return BAD_HANDLE;
+    }
+    int rc = atomic_write_in(ds->fd, leaf, data, size, perm, 1);
+    return finish(ds, rc, 0);
+}
+
+int blood_mediaio_sync_dir_fd(uint64_t dir_key) {
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->fd < 0) {
+        if (ds) (void)finish(ds, 0, 0);
+        return BAD_HANDLE;
+    }
+    int r;
+    do r = fsync(ds->fd); while (r < 0 && errno == EINTR);
+    return finish(ds, r < 0 ? error(errno) : 0, 0);
 }

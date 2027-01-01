@@ -1,0 +1,296 @@
+namespace isocast.proto
+
+@derive(std.Eq)
+pub struct HiddenApp { pub id: str, pub name: str = "" }
+
+pub fn hidden_label(app: HiddenApp) -> str {
+    if app.name.is_empty() { app.id.clone() } else { app.name.clone() }
+}
+
+pub fn hidden_app_is(app: HiddenApp, id: str) -> bool {
+    !app.id.is_empty() && std.text.eq_ignore_ascii_case(app.id, id)
+}
+
+/// Whether the request was signed by a person in the app or CLI.
+/// Agents (`mcp`), plugins, obs-websocket, remote peers and unsigned local
+/// calls are not exempt from hidden-app window checks.
+pub fn by_person(caller: Caller) -> bool {
+    caller is .LocalPerson { by, .. } && (by == "app" || by == "cli" || by == "ctl" || by == "isocast-ui")
+}
+
+/// Raw capture handles (`window:<id>`, `hwnd:<hex>`) are ephemeral and must
+/// not be supplied directly in a window or application selector.
+pub fn is_raw_window_handle(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low.starts_with("window:") || low.starts_with("hwnd:")
+}
+
+/// Bundle-family match: `candidate` equals `hidden_id` or extends it with a
+/// dot segment (for example `com.google.Chrome.app.xyz` under
+/// `com.google.Chrome`), ignoring ASCII case.
+pub fn bundle_belongs(hidden_id: str, candidate: str) -> bool {
+    let h: [u8] = hidden_id.trim()
+    let c: [u8] = candidate.trim()
+    if h.is_empty() || c.len() < h.len() { return false }
+    for i in 0..h.len() {
+        if std.text.ascii_lower(c[i]) != std.text.ascii_lower(h[i]) { return false }
+    }
+    c.len() == h.len() || c[h.len()] == '.'
+}
+
+priv fn ends_with_exe(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    n > 4 && b[n - 4] == '.' && std.text.ascii_lower(b[n - 3]) == 'e' &&
+        std.text.ascii_lower(b[n - 2]) == 'x' && std.text.ascii_lower(b[n - 1]) == 'e'
+}
+
+pub fn executable_file_name(path: str) -> str {
+    let norm = path.trim().replace("\\", "/")
+    let i = norm.len()
+    while i > 0 {
+        if norm.byte(i - 1) == '/' { return norm[i..norm.len()].clone() }
+        i -= 1
+    }
+    norm
+}
+
+pub fn executable_stem(name: str) -> str {
+    if ends_with_exe(name) { return name[0..name.len() - 4].clone() }
+    name.clone()
+}
+
+pub fn is_path_id(id: str) -> bool {
+    id.contains("\\") || id.contains("/") || ends_with_exe(id.trim())
+}
+
+/// Whether a window or application selector `query` matches a hidden app at
+/// authorization time (matching Rust's `hidden_apps::captures`): exact bundle
+/// id, bundle-family child, executable path/file/stem, or a case-insensitive
+/// substring of the app's name.
+pub fn selector_captures_hidden(query: str, app: HiddenApp) -> bool {
+    let q = query.trim()
+    if q.is_empty() || q.contains("\u{0}") { return false }
+    if bundle_belongs(app.id, q) { return true }
+    let q_low = std.text.lower(q)
+    if !app.name.is_empty() && std.text.lower(app.name).contains(q_low) { return true }
+    if is_path_id(app.id) {
+        let h_norm = std.text.lower(app.id.trim().replace("\\", "/"))
+        let q_norm = std.text.lower(q.replace("\\", "/"))
+        if h_norm == q_norm { return true }
+        let fname = executable_file_name(app.id)
+        let fname_low = std.text.lower(fname)
+        let stem_low = std.text.lower(executable_stem(fname))
+        if !fname_low.is_empty() && fname_low == q_norm { return true }
+        if !stem_low.is_empty() && (stem_low == q_low || stem_low.contains(q_low)) { return true }
+    }
+    false
+}
+
+pub fn parse_hidden_apps(v: std.json.Value) -> Vec<HiddenApp> {
+    let out: Vec<HiddenApp> = []
+    for app in items(v) {
+        if flag(app, "remove", false) { continue }
+        let id = text(app, "id", "").trim()
+        if id.is_empty() { continue }
+        let name = text(app, "name", "").trim()
+        if (out.find_index { prev => hidden_app_is(prev, id) }) is .Some(i) {
+            if out[i].name.is_empty() && !name.is_empty() { out[i].name = name }
+        } else {
+            out.push(HiddenApp { id, name })
+        }
+    }
+    out
+}
+
+pub fn effective_hidden(limits: InstallLimits) -> Vec<HiddenApp> {
+    let out: Vec<HiddenApp> = []
+    for app in limits.hidden_apps {
+        if app.id.trim().is_empty() && app.name.trim().is_empty() { continue }
+        out.push(app.clone())
+    }
+    for id in limits.hidden {
+        let trimmed = id.trim()
+        if trimmed.is_empty() { continue }
+        if !(out.any { app => hidden_app_is(app, trimmed) }) {
+            out.push(HiddenApp { id: trimmed, name: "" })
+        }
+    }
+    out
+}
+
+pub fn validate_window_selector(mut out: Vec<Problem>, row: std.json.Value, id: str) {
+    let kind = text(row, "kind", "")
+    if kind != "window" && kind != "application" { return }
+    let path = "sources.$id"
+    if !get(row, "device").is_null() {
+        issue(mut out, "$path.device", "select a window or application by app, not device")
+    }
+    let app = text(row, "app", "")
+    if app.contains("\u{0}") {
+        issue(mut out, "$path.app", "app name must not contain NUL")
+    } else if is_raw_window_handle(app) {
+        issue(mut out, "$path.app", "give the app name or bundle id, not a window handle")
+    }
+}
+
+priv fn raw_source(raw: std.json.Value, id: str) -> Option<std.json.Value> {
+    for row in items(get(raw, "sources")) {
+        if text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn selector_changed(before: Option<std.json.Value>, after: std.json.Value) -> bool {
+    let .Some(was) = before else { return true }
+    let kind = text(after, "kind", "")
+    if text(was, "kind", "") != kind { return true }
+    text(was, "app", "") != text(after, "app", "") ||
+        text(was, "title", "") != text(after, "title", "") ||
+        text(was, "display", "") != text(after, "display", "") ||
+        text(was, "device", "") != text(after, "device", "")
+}
+
+priv fn row_captures_id(row: std.json.Value, id: str, apps: Vec<HiddenApp>) -> bool {
+    let kind = text(row, "kind", "")
+    if kind != "window" && kind != "application" { return false }
+    let app_q = text(row, "app", "")
+    apps.any { entry => hidden_app_is(entry, id) && selector_captures_hidden(app_q, entry) }
+}
+
+pub fn check_hidden_sources(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    let limits = install_limits(caller)
+    let all = effective_hidden(limits)
+    let person = by_person(caller)
+    let floor_ids: Vec<str> = []
+    for id in limits.hidden {
+        let trimmed = id.trim()
+        if !trimmed.is_empty() && !(floor_ids.any { prev => std.text.eq_ignore_ascii_case(prev, trimmed) }) {
+            floor_ids.push(trimmed)
+        }
+    }
+    if floor_ids.is_empty() {
+        for app in limits.hidden_apps {
+            let trimmed = app.id.trim()
+            if !trimmed.is_empty() && !(floor_ids.any { prev => std.text.eq_ignore_ascii_case(prev, trimmed) }) {
+                floor_ids.push(trimmed)
+            }
+        }
+    }
+    for row in items(get(after.raw, "sources")) {
+        let id = text(row, "id", "")
+        let kind = text(row, "kind", "")
+        if kind == "display" {
+            let hidden = items(get(row, "hidden_apps"))
+            for name in floor_ids {
+                if !(hidden.any { app =>
+                    std.text.eq_ignore_ascii_case(text(app, "id", ""), name) && !flag(app, "remove", false)
+                }) { fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app") }
+            }
+            continue
+        }
+        if kind != "window" && kind != "application" { continue }
+        if !get(row, "device").is_null() {
+            fail denied("sources.$id.device: select a window or application by app, not device")
+        }
+        let query = text(row, "app", "")
+        if is_raw_window_handle(query) {
+            fail denied("sources.$id.app: give the app name or bundle id, not a window handle")
+        }
+        if person || all.is_empty() { continue }
+        let was = raw_source(before.raw, id)
+        if !selector_changed(was, row) { continue }
+        for entry in all {
+            if !selector_captures_hidden(query, entry) { continue }
+            if was is .Some(prev) && row_captures_id(prev, entry.id, all) { continue }
+            let label = hidden_label(entry)
+            fail denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
+        }
+    }
+}
+
+test "hidden app selector rules enforce bundle families, names, paths, person exemption and raw handles" {
+    assert bundle_belongs("com.chat", "com.chat")
+    assert bundle_belongs("com.chat", "COM.chat")
+    assert bundle_belongs("com.chat", "com.chat.popup")
+    assert !bundle_belongs("com.chat", "com.chatter")
+    assert !bundle_belongs("", "com.chat")
+    assert is_raw_window_handle("window:314159")
+    assert is_raw_window_handle("  HWND:1a2b ")
+    assert !is_raw_window_handle("Secret")
+
+    let chat = HiddenApp { id: "com.chat", name: "chat" }
+    let talk = HiddenApp { id: "com.chat", name: "Talk" }
+    let mail = HiddenApp { id: "com.mail", name: "mail" }
+    let win_secret = HiddenApp { id: "C:\\Program Files\\Secret\\Secret.exe", name: "Secret" }
+    assert selector_captures_hidden("Chat", chat)
+    assert selector_captures_hidden("tal", talk)
+    assert selector_captures_hidden("COM.chat", chat)
+    assert selector_captures_hidden("com.chat.popup", chat)
+    assert !selector_captures_hidden("com.chatter", chat)
+    assert !selector_captures_hidden("Notes", chat)
+    assert !selector_captures_hidden("   ", chat)
+    assert selector_captures_hidden("Secret.exe", win_secret)
+    assert selector_captures_hidden("c:/program files/secret/secret.exe", win_secret)
+    assert selector_captures_hidden("sec", win_secret)
+
+    let base = parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.chat","name":"chat"},{"id":"com.mail","name":"mail"}]}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let limits = InstallLimits { hidden: ["com.chat", "com.mail"], hidden_apps: [chat, talk, mail] }
+    let mcp = Caller.LocalMcp { client: "test", limits: limits.clone() }
+    let unsigned = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "")
+    let cli = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "cli")
+    let ctl = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "ctl")
+    let app_caller = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "app")
+    let ui_caller = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "isocast-ui")
+    assert !by_person(mcp) && !by_person(unsigned) && by_person(cli) && by_person(ctl) && by_person(app_caller) && by_person(ui_caller)
+
+    for caller in [mcp.clone(), unsigned] {
+        for (id, kind, app, refused) in [
+            ("new", "window", "Chat", true),
+            ("new", "window", "tal", true),
+            ("new", "application", "COM.chat", true),
+            ("new", "application", "com.chat.popup", true),
+            ("desk", "window", "com.mail", true),
+            ("new", "window", "com.chatter", false),
+            ("new", "application", "Notes", false),
+            ("new", "application_audio", "chat", false),
+        ] {
+            let patch = parse_json("{\"sources\":[{\"id\":\"$id\",\"kind\":\"$kind\",\"app\":\"$app\"}]}")?
+            let next = from_setup(setup_patch(base.raw, patch))?
+            let res = try authorize_change(caller, base, next)
+            if refused {
+                assert res is .Err(e) && e.code == NOT_PERMITTED && e.message.contains("sources.$id.app") && e.message.contains("unhide_app")
+            } else {
+                assert res.is_ok()
+            }
+        }
+    }
+
+    // Requests signed by the app or CLI may add a window source of a hidden app on air,
+    // while still refusing display exclusion removal and raw device handles.
+    let add_chat = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"new","kind":"window","app":"com.chat"}]}"#)?))?
+    let drop_hidden = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"desk","hidden_apps":[]}]}"#)?))?
+    for person in [cli, ctl, app_caller, ui_caller] {
+        authorize_change(person, base, add_chat)?
+        assert (try authorize_change(person, base, drop_hidden)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // Reject device and raw window handles on window/application sources in both validate and auth.
+    for bad in [
+        r#"{"sources":[{"id":"obs","kind":"window","app":"Other","device":"window:314159"}]}"#,
+        r#"{"sources":[{"id":"obs","kind":"application","app":"Other","device":"hwnd:1a2b"}]}"#,
+        r#"{"sources":[{"id":"obs","kind":"window","app":"window:314159"}]}"#,
+        r#"{"sources":[{"id":"obs","kind":"window","app":"hwnd:deadbeef"}]}"#,
+    ] {
+        let next = from_setup(setup_patch(base.raw, parse_json(bad)?))?
+        assert !validate(next).is_empty()
+        assert (try authorize_change(mcp, base, next)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // An existing window of a hidden app can stay on that app, but cannot retarget to another hidden app.
+    let existing = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"chat"}]}"#)?))?
+    let same = from_setup(setup_patch(existing.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat"}]}"#)?))?
+    let other = from_setup(setup_patch(existing.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"mail"}]}"#)?))?
+    authorize_change(mcp, existing, same)?
+    assert (try authorize_change(mcp, existing, other)) is .Err(e) && e.code == NOT_PERMITTED
+}

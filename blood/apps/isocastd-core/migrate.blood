@@ -252,6 +252,31 @@ priv fn convert_history(paths: Paths) needs { std.sys.Fs, mediaio.Storage } fail
     atomic("$dir/versions.jsonl", text)?
 }
 
+priv fn read_rust_recording_folders(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if !(info.kind is .File) || info.len > 65536 { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let parsed = std.json.Value.parse(text) ?? return .None
+    if !parsed.is_array() { return .None }
+    let rows = isocast.proto.strings(parsed)
+    if rows.len() != parsed.len() { return .None }
+    .Some(rows)
+}
+
+priv fn migrate_recording_roots(root_prefix: str, saved_roots: std.json.Value, cfg: Settings) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in isocast.proto.strings(isocast.proto.get(saved_roots, "recording_folders")) {
+        push_unique_root(mut out, cfg.home, cfg.os, r)
+    }
+    let remembered = read_rust_recording_folders("$root_prefix.recording-folders.json") ??
+        read_rust_recording_folders("$root_prefix.recording-folders.json.bak") ?? []
+    for r in remembered {
+        push_unique_root(mut out, cfg.home, cfg.os, r)
+    }
+    while out.len() > 64 { let _ = out.try_remove(0) }
+    out
+}
+
 priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let seed = snapshot_library(paths)?
     let entries = read_entries(paths.backup, seed, cfg)?
@@ -264,11 +289,12 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
         let info = std.sys.Fs.lstat(path) ?? fail fault("upgrade: cannot inspect $path")
         if !(std.path.host_flavor() is .Windows) && (info.mode & 0o077) != 0 { fail fault("upgrade: expected a private directory: $path") }
     }
-    let saved: std.json.Value = if cfg.os == "macos" || cfg.os == "linux" { std.json.Value.parse(std.sys.Fs.read_text("${paths.root}.roots.json") ?? "{}") ?? .Null } else { .Null }
-    let roots = isocast.proto.strings(isocast.proto.get(saved, "folders"))
+    let saved: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("${paths.root}.roots.json") ?? "{}") ?? .Null
+    let roots = if cfg.os == "macos" || cfg.os == "linux" { isocast.proto.strings(isocast.proto.get(saved, "folders")) } else { [] }
+    let migrated_rec = migrate_recording_roots(paths.root, saved, cfg)
     for entry in entries {
         if entry.kind == .Profile {
-            let _ = isocast.proto.from_setup(entry.document) ?? fail fault("upgrade: invalid profile ${entry.id}")
+            let _ = isocast.proto.from_setup(isocast.proto.saved_setup(entry.document)) ?? fail fault("upgrade: invalid profile ${entry.id}")
             atomic("$dir/profiles/${entry.id}.json", entry.document.encode())?
             continue
         }
@@ -283,6 +309,9 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
         if entry.current { atomic(paths.setup, doc.encode())? }
     }
     convert_history(paths)?
+    if !migrated_rec.is_empty() {
+        atomic("$dir/recording_roots.json", std.json.encode(migrated_rec))?
+    }
     atomic("$dir/library.json", lib.to_json())?
 }
 
@@ -337,4 +366,28 @@ test "profiles keep independent fps, shortcuts and paths without replacing colle
     assert isocast.proto.get(next, "hotkeys").is_null()
     assert isocast.proto.get(isocast.proto.get(isocast.proto.get(next, "recording"), "program"), "audio").len() == 1
     assert isocast.proto.number(isocast.proto.get(next, "canvas"), "fps", 0) == 30
+}
+
+test "upgrade merges previous recording_folders and recording-folders registry without seeding from profiles" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        for d in ["/state", "/takes-a", "/takes-b", "/takes-c", "/never-used"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/state/setup.roots.json", r#"{"folders":["/takes-a"],"recording_folders":["/takes-b"]}"#)?
+        std.sys.write_text("/state/setup.recording-folders.json", "{corrupt")?
+        std.sys.write_text("/state/setup.recording-folders.json.bak", r#"["/takes-c"]"#)?
+        let saved = std.json.Value.parse(std.sys.Fs.read_text("/state/setup.roots.json")?)?
+        let merged = migrate_recording_roots("/state/setup", saved, cfg)
+        assert merged.contains("/takes-b")
+        assert merged.contains("/takes-c")
+        assert !merged.contains("/never-used")
+
+        std.sys.write_text("/state/setup.recording-folders.json", r#"["/takes-a"]"#)?
+        let primary = migrate_recording_roots("/state/setup", saved, cfg)
+        assert primary.contains("/takes-a")
+        assert primary.contains("/takes-b")
+        assert !primary.contains("/takes-c")
+    }
 }

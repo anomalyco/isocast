@@ -781,13 +781,16 @@ pub fn chord_text(keys: str) -> str {
 pub fn global_hotkeys(m: Model) -> Vec<Global> {
     let out: Vec<Global> = []
     let told = m.told("hotkeys_get")
-    if !m.set.recording.is_empty() || told.is_null() { return out }
-    // An engine that listens for some of them itself would answer each press twice.
-    let taken = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations") if isocast.proto.flag(r, "global", false)]
+    if !m.set.recording.is_empty() || told.is_null() || isocast.proto.flag(told, "pending", false) { return out }
+    // The engine owns OS registration for every binding it reports (whether active,
+    // waiting on a desktop portal, or failed/declined) and disables rejected bindings.
+    let owned = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations")]
+    let active = look_up(told, "bindings")
     let all = hotkey_actions(m)
     for i in 0..all.len() {
         let (id, keys) = binding_of(m, all[i])
-        if keys.is_empty() || taken.contains(id) { continue }
+        if keys.is_empty() || owned.contains(id) { continue }
+        if active.is_object() && look_up(active, id).is_null() { continue }
         let (mods, key) = split_chord(keys)
         if !mods.cmd && !mods.ctrl && !mods.opt && !(key.starts_with("f") && key.len() > 1) { continue }
         if key_code(key) is .Some(code) { out.push(Global { id: i.to_u32() + 1u32, code, mods }) }
@@ -795,15 +798,31 @@ pub fn global_hotkeys(m: Model) -> Vec<Global> {
     out
 }
 
-/// What the registered keys send from anywhere, and the bound ones while the window is in front with nothing open over it.
+/// Whether the live engine has a warning-free OS-global grab for binding `id`.
+/// A global binding with a warning (such as Hyprland's unassigned shortcut note)
+/// keeps focused input active in the window so keys never go dead.
+priv fn engine_owns_global(m: Model, id: str) -> bool {
+    if !(m.mode is .Live) || !m.connected { return false }
+    let told = m.told("hotkeys_get")
+    rows_of(told, "registrations").any { r =>
+        isocast.proto.text(r, "binding", "") == id &&
+            isocast.proto.flag(r, "global", false) &&
+            isocast.proto.text(r, "warning", "").is_empty()
+    }
+}
+
+/// What the app's fallback keys send from anywhere, and focused bindings while the window is in front.
+/// Engine-registered global bindings are skipped here so a single key press never fires twice.
 priv fn hotkeys(m: Model, mut v: ui.View<Msg>, front: bool) {
+    let app_globals = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
     let all = hotkey_actions(m)
     for i in 0..all.len() {
-        let (_, keys) = binding_of(m, all[i])
+        let (id, keys) = binding_of(m, all[i])
         if keys.is_empty() { continue }
+        let hid = i.to_u32() + 1u32
         let (mods, key) = split_chord(keys)
-        v.key(.Hotkey { id: i.to_u32() + 1u32 }, ui.Mods {}, all[i].msg.clone())
-        if front && key_in(key) is .Some(k) { v.key(k, mods, all[i].msg.clone()) }
+        if (app_globals.any { g => g.id == hid }) { v.key(.Hotkey { id: hid }, ui.Mods {}, all[i].msg.clone()) }
+        if front && !engine_owns_global(m, id) && key_in(key) is .Some(k) { v.key(k, mods, all[i].msg.clone()) }
     }
 }
 
@@ -1898,7 +1917,24 @@ test "a hotkey takes the next keys, Escape leaves it alone, and only safe ones w
     learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
     let all = global_hotkeys(m)
     assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift
-    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true))])]))]))
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
+    assert global_hotkeys(m).is_empty() && engine_owns_global(m, record)
+    // A global binding with a warning (e.g. Hyprland unassigned note) is not re-registered
+    // by the app, while focused input stays active until the desktop confirms the grab.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", js("the desktop doesn't say which keys it uses"))])]))]))
+    assert global_hotkeys(m).is_empty() && !engine_owns_global(m, record)
+    // Engine-owned bindings that are waiting/failed/pending are not re-registered by the app,
+    // while focused input stays active when global is false.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(false)), ("warning", js("waiting"))])]))]))
+    assert global_hotkeys(m).is_empty() && !engine_owns_global(m, record)
+    // Portal stop warning triggers a hotkeys_get refresh so focused input recovers immediately.
+    m.caps.push("hotkeys_get")
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"warning\",\"message\":\"GlobalShortcuts stopped (portal closed the shortcut session); released held keys, focused input still works until hotkeys are re-registered\"}}"))
+    assert m.pending.any { p => p.method == "hotkeys_get" }
+    learn(mut m, "hotkeys_get", jo([("pending", jn(true)), ("registrations", ja([]))]))
+    assert global_hotkeys(m).is_empty()
+    learn(mut m, "hotkeys_get", jo([("bindings", jo([])), ("registrations", ja([]))]))
     assert global_hotkeys(m).is_empty()
     // Fixed rows emit canonical Rust action names and marker args, and match legacy saved rows.
     let m2 = live_model()

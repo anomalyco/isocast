@@ -24,6 +24,22 @@
 #include <sys/resource.h>
 #include <time.h>
 
+enum {
+    CLIP_CACHE_SAMPLES = 65536,
+    CLIP_VIDEO_MIN_STEP = 200,
+    CLIP_VIDEO_EXCESS_STEPS = 16,
+    CLIP_VIDEO_EXCESS_BYTES = 32 * 1024 * 1024,
+    CLIP_VIDEO_EXCESS_US = 8000,
+    CLIP_AUDIO_WIN_US = 30000,
+    CLIP_AUDIO_WIN_MAX_US = 12000,
+    CLIP_AUDIO_WIN_MAX_STEPS = 64,
+    CLIP_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
+};
+
+static uint64_t clipNowUs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000u;
+}
+
 extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 extern int32_t blood_iosurf_unbind(uint64_t);
 extern int32_t blood_iosurf_free_bank(uint16_t);
@@ -153,14 +169,19 @@ static IsoClipFile *openClipFile(NSString *name) {
     double speed;
     int64_t length;
     BOOL loop;
-    float cache[16384];
+    float *cache;
     int64_t cachedFrom, cachedEnd;
+    int64_t audioEpoch, audioMax;
+    uint64_t audioWinStart, audioWinUs;
+    unsigned audioWinSteps;
+    size_t audioWinBytes;
 }
 @end
 @implementation IsoClip
 - (void)dealloc {
     if (token) blood_iosurf_unbind(token);
     if (image) CVPixelBufferRelease(image);
+    free(cache);
 }
 @end
 
@@ -261,6 +282,7 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
         }
         c->speed = speed;
         c->loop = loop;
+        c->audioMax = -1;
         c->asset = [AVURLAsset URLAssetWithURL:c->file->url options:@{
             AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll),
             AVURLAssetPreferPreciseDurationAndTimingKey: @YES
@@ -281,6 +303,8 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
             if (![c->video restart]) return false;
         } else if (!audio || ![name.pathExtension.lowercaseString isEqual:@"wav"]) return false;
         if (audio) {
+            c->cache = calloc(CLIP_CACHE_SAMPLES, sizeof(float));
+            if (!c->cache) return false;
             c->audio = [IsoTrack new];
             c->audio->track = [c->asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
             c->audio->settings = @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000,
@@ -294,6 +318,11 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
 }
 #pragma clang diagnostic pop
 
+static int64_t samplePos(CMSampleBufferRef sb) {
+    return CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sb), 48000,
+                              kCMTimeRoundingMethod_Default).value;
+}
+
 bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uint32_t *w, uint32_t *h) {
     @autoreleasepool {
         IsoClip *c = clip(i);
@@ -304,47 +333,241 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
         if (c->loop) due %= c->length;
         if (due < v->last && ![v restart]) return false;
         v->last = due;
-        while (v->next && CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(v->next), CMTimeMake(due, 48000)) <= 0) {
+
+        // Let ordinary advancing catch-up behave as in base; cap only non-advancing
+        // or overly dense pictures and hold the current picture when hit.
+        unsigned excessSteps = 0;
+        size_t excessBytes = 0;
+        uint64_t excessUs = 0;
+        bool hasMaxPts = false;
+        int64_t maxPts = 0;
+
+        while (v->next && (samplePos(v->next) <= due || !c->image)) {
+            int64_t nextPos = samplePos(v->next);
+            bool advancing = !hasMaxPts || nextPos >= maxPts + CLIP_VIDEO_MIN_STEP;
+            if (!advancing && c->image &&
+                (excessSteps >= CLIP_VIDEO_EXCESS_STEPS ||
+                 excessBytes >= CLIP_VIDEO_EXCESS_BYTES ||
+                 excessUs >= CLIP_VIDEO_EXCESS_US)) {
+                break;
+            }
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(v->next);
             if (!pb) return false;
+            size_t frameBytes = CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb);
             if (c->image) CVPixelBufferRelease(c->image);
             c->image = CVPixelBufferRetain(pb);
+            uint64_t t0 = clipNowUs();
             if (![v step] && v->reader.status == AVAssetReaderStatusFailed) return false;
+            uint64_t t1 = clipNowUs();
+            if (advancing) {
+                maxPts = nextPos;
+                hasMaxPts = true;
+            } else {
+                excessSteps++;
+                excessBytes += frameBytes;
+                if (t1 > t0) excessUs += t1 - t0;
+            }
         }
         return bindImage(c, token, w, h);
     }
 }
 
+static void clipZeroRange(IsoClip *c, int64_t from, int64_t to) {
+    if (!c->cache || to <= from) return;
+    int64_t start = from;
+    if (to - start > CLIP_CACHE_SAMPLES) start = to - CLIP_CACHE_SAMPLES;
+    for (int64_t p = start; p < to; ++p) {
+        c->cache[(uint64_t)p % CLIP_CACHE_SAMPLES] = 0.0f;
+    }
+    if (c->cachedEnd <= c->cachedFrom || start > c->cachedEnd) {
+        c->cachedFrom = start;
+        c->cachedEnd = to;
+    } else {
+        if (to > c->cachedEnd) c->cachedEnd = to;
+        if (c->cachedEnd - c->cachedFrom > CLIP_CACHE_SAMPLES) {
+            c->cachedFrom = c->cachedEnd - CLIP_CACHE_SAMPLES;
+        }
+    }
+}
+
+static bool clipAppendBlock(IsoClip *c, CMBlockBufferRef data, int64_t srcOffsetSamples,
+                            int64_t uBase, int64_t count) {
+    if (!c->cache || !data || count <= 0) return true;
+    int64_t uEnd = uBase + count;
+    if (c->cachedEnd > c->cachedFrom && uBase > c->cachedEnd) {
+        if (uBase - c->cachedEnd <= CLIP_CACHE_SAMPLES / 2) {
+            clipZeroRange(c, c->cachedEnd, uBase);
+        } else {
+            c->cachedFrom = uBase;
+            c->cachedEnd = uBase;
+        }
+    }
+    int64_t start = uBase;
+    if (uEnd - start > CLIP_CACHE_SAMPLES) {
+        srcOffsetSamples += (uEnd - CLIP_CACHE_SAMPLES) - start;
+        start = uEnd - CLIP_CACHE_SAMPLES;
+    }
+    int64_t total = uEnd - start;
+    size_t idx = (size_t)((uint64_t)start % CLIP_CACHE_SAMPLES);
+    size_t first = CLIP_CACHE_SAMPLES - idx;
+    if ((size_t)total <= first) {
+        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * sizeof(float),
+                                       (size_t)total * sizeof(float), c->cache + idx)) return false;
+    } else {
+        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * sizeof(float),
+                                       first * sizeof(float), c->cache + idx)) return false;
+        if (CMBlockBufferCopyDataBytes(data, ((size_t)srcOffsetSamples + first) * sizeof(float),
+                                       ((size_t)total - first) * sizeof(float), c->cache)) return false;
+    }
+    if (c->cachedEnd <= c->cachedFrom) {
+        c->cachedFrom = start;
+        c->cachedEnd = uEnd;
+    } else {
+        if (start < c->cachedFrom) c->cachedFrom = start;
+        if (uEnd > c->cachedEnd) c->cachedEnd = uEnd;
+        if (c->cachedEnd - c->cachedFrom > CLIP_CACHE_SAMPLES) {
+            c->cachedFrom = c->cachedEnd - CLIP_CACHE_SAMPLES;
+        }
+    }
+    return true;
+}
+
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
     @autoreleasepool {
         IsoClip *c = clip(i);
-        if (!c || !c->audio) return false;
+        if (!c || !c->audio || !c->cache) return false;
         IsoTrack *a = c->audio;
-        // A short decoded window lets simultaneous program, stream and
-        // archive readers share PCM even when their blocks are out of phase.
+        // Charge the discard budget only for packets wholly before the requested sample.
+        uint64_t callStart = clipNowUs();
+        if (c->audioWinStart == 0 || callStart < c->audioWinStart ||
+            callStart - c->audioWinStart >= CLIP_AUDIO_WIN_US) {
+            c->audioWinStart = callStart;
+            c->audioWinUs = 0;
+            c->audioWinSteps = 0;
+            c->audioWinBytes = 0;
+        }
+        bool discardExhausted = (c->audioWinSteps >= CLIP_AUDIO_WIN_MAX_STEPS ||
+                                 c->audioWinBytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
+                                 c->audioWinUs >= CLIP_AUDIO_WIN_MAX_US);
+        // A 65,536-sample unwrapped ring lets simultaneous program, stream,
+        // archive and monitor readers share PCM without restarting the reader.
         for (size_t j = 0; j < n; ++j) {
-            int64_t pos = (int64_t)((start+j)*c->speed);
-            if (c->loop) pos %= c->length;
-            if (pos < c->cachedFrom || pos >= c->cachedEnd) {
-                if (pos < a->last && ![a restart]) return false;
-                a->last = pos;
-                while (a->next) {
-                    int64_t base = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(a->next), 48000,
-                                                     kCMTimeRoundingMethod_Default).value;
-                    int64_t end = base + CMSampleBufferGetNumSamples(a->next);
-                    if (pos >= end) { [a step]; continue; }
-                    if (pos < base) break;
-                    int64_t from = MAX(base, pos-2048);
-                    int64_t count = MIN(16384, end-from);
-                    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
-                    if (!data || CMBlockBufferCopyDataBytes(data, (from-base)*sizeof(float), count*sizeof(float), c->cache)) return false;
-                    c->cachedFrom = from;
-                    c->cachedEnd = from+count;
+            int64_t rawPos = (int64_t)((start+j)*c->speed);
+            if (!c->loop && rawPos >= c->length) {
+                dst[j] = 0;
+                continue;
+            }
+            if (rawPos >= c->cachedFrom && rawPos < c->cachedEnd) {
+                dst[j] = c->cache[(uint64_t)rawPos % CLIP_CACHE_SAMPLES];
+                continue;
+            }
+            if (c->audioMax >= 0 && rawPos < c->audioMax) {
+                if (c->audioMax - rawPos <= CLIP_CACHE_SAMPLES) {
+                    dst[j] = 0;
+                    continue;
+                }
+                int64_t targetEpoch = c->loop ? (rawPos / c->length) : 0;
+                c->cachedFrom = rawPos;
+                c->cachedEnd = rawPos;
+                c->audioEpoch = targetEpoch;
+                c->audioMax = rawPos;
+                if (![a restart]) return false;
+            }
+            if (rawPos > c->audioMax) c->audioMax = rawPos;
+
+            int64_t targetEpoch = c->loop ? (rawPos / c->length) : 0;
+
+            if (targetEpoch > c->audioEpoch) {
+                if (c->cachedEnd > c->cachedFrom && targetEpoch == c->audioEpoch + 1) {
+                    int64_t boundary = targetEpoch * c->length;
+                    if (boundary > c->cachedEnd && boundary - c->cachedEnd <= CLIP_CACHE_SAMPLES / 2) {
+                        clipZeroRange(c, c->cachedEnd, boundary);
+                    }
+                }
+                c->audioEpoch = targetEpoch;
+                if (![a restart]) return false;
+            }
+
+            while (a->next) {
+                int64_t base = samplePos(a->next);
+                int64_t num = CMSampleBufferGetNumSamples(a->next);
+                int64_t uBase = c->audioEpoch * c->length + base;
+                int64_t uEnd = uBase + num;
+                if (c->loop) {
+                    int64_t epochEnd = (c->audioEpoch + 1) * c->length;
+                    if (uBase >= epochEnd) { break; }
+                    if (uEnd > epochEnd) uEnd = epochEnd;
+                }
+                if (rawPos >= uEnd) {
+                    if (uEnd > c->cachedEnd && rawPos - uEnd < CLIP_CACHE_SAMPLES) {
+                        CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
+                        if (data) {
+                            int64_t sliceFrom = (c->cachedEnd > uBase && c->cachedEnd < uEnd) ? c->cachedEnd : uBase;
+                            if (uEnd - sliceFrom > CLIP_CACHE_SAMPLES / 2) sliceFrom = uEnd - CLIP_CACHE_SAMPLES / 2;
+                            if (!clipAppendBlock(c, data, sliceFrom - uBase, sliceFrom, uEnd - sliceFrom)) return false;
+                        }
+                    }
+                    if (discardExhausted ||
+                        c->audioWinSteps >= CLIP_AUDIO_WIN_MAX_STEPS ||
+                        c->audioWinBytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
+                        c->audioWinUs >= CLIP_AUDIO_WIN_MAX_US) {
+                        discardExhausted = true;
+                        break;
+                    }
+                    uint64_t t0 = clipNowUs();
+                    [a step];
+                    uint64_t t1 = clipNowUs();
+                    if (!a->next && a->reader.status == AVAssetReaderStatusFailed) return false;
+                    int64_t newEnd = a->next
+                        ? (c->audioEpoch * c->length + samplePos(a->next) + CMSampleBufferGetNumSamples(a->next))
+                        : (rawPos + 1);
+                    if (c->loop && newEnd > (c->audioEpoch + 1) * c->length) newEnd = (c->audioEpoch + 1) * c->length;
+                    if (rawPos >= newEnd) {
+                        size_t stepBytes = a->next ? CMSampleBufferGetTotalSampleSize(a->next) : 0;
+                        if (t1 > t0) c->audioWinUs += t1 - t0;
+                        c->audioWinSteps++;
+                        c->audioWinBytes += stepBytes;
+                    }
+                    continue;
+                }
+                if (rawPos < uBase) {
+                    if (uBase - rawPos <= CLIP_CACHE_SAMPLES / 2) {
+                        int64_t fillTo = rawPos + (int64_t)(n - j);
+                        if (fillTo > uBase) fillTo = uBase;
+                        int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd <= rawPos) ? c->cachedEnd : rawPos;
+                        clipZeroRange(c, fillFrom, fillTo);
+                    }
                     break;
                 }
-                if (!a->next && a->reader.status == AVAssetReaderStatusFailed) return false;
+                CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
+                if (!data) return false;
+                int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd > uBase && c->cachedEnd <= rawPos)
+                    ? c->cachedEnd : uBase;
+                int64_t fillTo = uEnd;
+                if (fillTo - fillFrom > CLIP_CACHE_SAMPLES / 2) {
+                    fillTo = rawPos + 16384;
+                    if (fillTo > uEnd) fillTo = uEnd;
+                    if (fillTo - fillFrom > CLIP_CACHE_SAMPLES / 2) fillFrom = fillTo - CLIP_CACHE_SAMPLES / 2;
+                }
+                if (!clipAppendBlock(c, data, fillFrom - uBase, fillFrom, fillTo - fillFrom)) return false;
+                break;
             }
-            dst[j] = pos >= c->cachedFrom && pos < c->cachedEnd ? c->cache[pos-c->cachedFrom] : 0;
+            if (!a->next && a->reader.status == AVAssetReaderStatusFailed) return false;
+            if (!a->next && rawPos >= c->cachedEnd) {
+                int64_t fillTo = rawPos + (int64_t)(n - j);
+                if (c->loop) {
+                    int64_t epochEnd = (c->audioEpoch + 1) * c->length;
+                    if (fillTo > epochEnd) fillTo = epochEnd;
+                } else if (fillTo > c->length) {
+                    fillTo = c->length;
+                }
+                if (fillTo > rawPos) {
+                    int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd <= rawPos) ? c->cachedEnd : rawPos;
+                    clipZeroRange(c, fillFrom, fillTo);
+                }
+            }
+            dst[j] = rawPos >= c->cachedFrom && rawPos < c->cachedEnd
+                ? c->cache[(uint64_t)rawPos % CLIP_CACHE_SAMPLES] : 0;
         }
         return true;
     }

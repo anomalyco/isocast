@@ -7,8 +7,11 @@ priv shareable extern service Native {
     fn browser_public(host: [u8]) -> bool = "iso_browser_public"
     fn decode(kind: u32, stream: u32, stamp: i64, data: [u8], token: u64) -> u64 = "iso_decode"
     fn lock(path: [u8]) -> i32 = "iso_lock"
+    fn raise_nofile() = "iso_raise_nofile"
     fn stamp(mut out: [u8]) -> u64 = "iso_stamp"
     fn os_rpc(method: [u8], params: [u8], mut dst: [u8]) -> u64 = "iso_os_rpc"
+    fn hotkeys_rpc(method: [u8], params: [u8], mut dst: [u8]) -> u64 = "iso_hotkeys_rpc"
+    fn hotkeys_test_fire(binding: [u8], press: bool) -> bool = "iso_hotkeys_test_fire"
     fn camera_frame(generation: u64, token: u64, pts: i64) -> bool = "iso_camera_frame"
     fn ring_open(name: [u8]) -> bool = "iso_ring_open"
     fn ring_close() = "iso_ring_close"
@@ -83,6 +86,21 @@ priv layer Live: isocastd_core.Host needs { Native, capture.avf.Sys, capture.sck
         isocastd_core.inventory(video, devices)
     }
     fn os_rpc(method: str, params: str) -> str {
+        if method.starts_with("hotkeys_") {
+            if method == "hotkeys_poll" {
+                let peek = [0u8; 8]
+                if Native.hotkeys_rpc("hotkeys_peek", "{}", mut peek) == 0 { return "" }
+            }
+            let cap = if method == "hotkeys_wait" { 32u64 } else { 262144u64 }
+            let dst = Vec.zeroed_u8(cap)
+            let n = Native.hotkeys_rpc(method, params, mut dst)
+            if n == 0 || n > dst.len() { return "" }
+            return std.text.from_utf8_slice(dst[0..n]) ?? ""
+        }
+        if method == "os_close" {
+            let empty = [0u8; 8]
+            let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut empty)
+        }
         let dst = Vec.zeroed_u8(if method.starts_with("vst3_") { 4194304u64 } else { 32768u64 })
         let n = Native.os_rpc(method, params, mut dst)
         if n == 0 || n > dst.len() { return "" }
@@ -196,5 +214,41 @@ test "deadline waits exclude missed slots and retain separate worker maxima" {
         assert Native.quantile(9, 101) == 100
         Native.begin_times()
         assert Native.quantile(0, 100) == 0 && Native.quantile(9, 100) == 0
+    }
+}
+
+test "macOS Carbon global hotkey briefly registers an unusual chord and drives press/release edges locally" {
+    provide { Native } {
+        let dst = Vec.zeroed_u8(65536u64)
+        defer {
+            let cleanup = [0u8; 64]
+            let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut cleanup)
+        }
+        let req = r#"{"generation":7,"keys":[{"binding":"probe","canonical":"ctrl+alt+shift+f19","key":"f19","modifiers":7,"hold":false,"cover":false,"cover_on":false}]}"#
+        let n = Native.hotkeys_rpc("hotkeys_replace", req, mut dst)
+        let reg_text = std.text.from_utf8_slice(dst[0..n]) ?? ""
+        let reg = isocast.proto.parse_json(reg_text)?
+        assert isocast.proto.text(reg, "state", "") == "settled"
+        let rows = isocast.proto.items(isocast.proto.get(reg, "registrations"))
+        assert rows.len() == 1 && isocast.proto.text(rows[0], "binding", "") == "probe"
+        let registered_global = isocast.proto.flag(rows[0], "global", false)
+        let warn = isocast.proto.text(rows[0], "warning", "")
+        assert registered_global || warn.contains("-9878")
+        if registered_global {
+            // Drive the installed Carbon handler directly via an in-process EventRef
+            // (no system-wide keystrokes, no TCC permissions requested).
+            assert Native.hotkeys_test_fire("probe", true)
+            assert Native.hotkeys_test_fire("probe", false)
+            let pn = Native.hotkeys_rpc("hotkeys_poll", "{}", mut dst)
+            let polled = isocast.proto.parse_json(std.text.from_utf8_slice(dst[0..pn]) ?? "")?
+            let edges = isocast.proto.items(isocast.proto.get(polled, "edges"))
+            assert edges.len() == 2
+            assert isocast.proto.text(edges[0], "binding", "") == "probe" && isocast.proto.number(edges[0], "generation", 0) == 7 && isocast.proto.text(edges[0], "phase", "") == "press"
+            assert isocast.proto.text(edges[1], "binding", "") == "probe" && isocast.proto.number(edges[1], "generation", 0) == 7 && isocast.proto.text(edges[1], "phase", "") == "release"
+        }
+        // Unregister immediately.
+        let cn = Native.hotkeys_rpc("hotkeys_replace", r#"{"generation":8,"keys":[]}"#, mut dst)
+        let cleared = isocast.proto.parse_json(std.text.from_utf8_slice(dst[0..cn]) ?? "")?
+        assert isocast.proto.items(isocast.proto.get(cleared, "registrations")).is_empty()
     }
 }

@@ -18,7 +18,28 @@
 #include <math.h>
 #include "../../../pkg/frame/dxgi/include/blood_dxgi.h"
 
-enum { LIMIT = 8, CACHE = 65536 };
+extern void iso_random(uint8_t *, size_t);
+
+enum {
+    LIMIT = 8,
+    CACHE = 65536,
+    CLIP_VIDEO_MIN_STEP = 200,
+    CLIP_VIDEO_EXCESS_STEPS = 16,
+    CLIP_VIDEO_EXCESS_BYTES = 32 * 1024 * 1024,
+    CLIP_VIDEO_EXCESS_US = 8000,
+    CLIP_AUDIO_WIN_US = 30000,
+    CLIP_AUDIO_WIN_MAX_US = 12000,
+    CLIP_AUDIO_WIN_MAX_STEPS = 64,
+    CLIP_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_HARD_WAIT_US = 1000000,
+};
+
+static uint64_t clip_now_us(void) {
+    LARGE_INTEGER n, f;
+    if (!QueryPerformanceCounter(&n) || !QueryPerformanceFrequency(&f) || !f.QuadPart) return 0;
+    return (uint64_t)(n.QuadPart / f.QuadPart) * 1000000u +
+           (uint64_t)(n.QuadPart % f.QuadPart) * 1000000u / (uint64_t)f.QuadPart;
+}
 // The clip and each MF cursor own a share of one validated disk handle.
 // A delayed MF release must never reach back into the worker's TLS.
 typedef struct {
@@ -330,6 +351,10 @@ typedef struct {
     uint64_t token;
     ID3D11Texture2D *image;
     float *pcm;
+    int64_t audio_epoch, audio_max;
+    uint64_t audio_win_start, audio_win_us;
+    unsigned audio_win_steps;
+    size_t audio_win_bytes;
 } Clip;
 static _Thread_local Clip clips[LIMIT];
 
@@ -545,6 +570,7 @@ bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loo
     c->mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
     c->speed = speed;
     c->loop = loop;
+    c->audio_max = -1;
     if (!c->mf || (!wav && !open_track(c, true)) || (audio && !open_track(c, false))) {
         close_clip(c);
         return false;
@@ -562,13 +588,17 @@ static bool seek(Track *t, int64_t pos) {
     return SUCCEEDED(IMFSourceReader_SetCurrentPosition(t->reader, &GUID_NULL, &v));
 }
 
-static bool pull(Clip *c, Track *t, DWORD stream) {
+static bool pull(Clip *c, Track *t, DWORD stream, uint64_t deadline_us) {
     for (int k=0; k<16 && !t->eof && !t->next; k++) {
         // Synchronous ReadSample can wait forever on the media thread.
         // A missed completion must unwind the take so stop can finish.
+        uint64_t now = clip_now_us();
+        if (now >= deadline_us) return false;
+        uint64_t rem_ms = (deadline_us - now + 999u) / 1000u;
+        DWORD wait_ms = rem_ms > 1000u ? 1000u : (DWORD)rem_ms;
         Completion *r = t->read;
         if (FAILED(IMFSourceReader_ReadSample(t->reader, stream, 0, NULL, NULL, NULL, NULL)) ||
-            WaitForSingleObject(r->ready, 1000) != WAIT_OBJECT_0 || FAILED(r->status)) return false;
+            WaitForSingleObject(r->ready, wait_ms) != WAIT_OBJECT_0 || FAILED(r->status)) return false;
         DWORD flags = r->flags;
         LONGLONG pts = r->pts;
         t->next = r->sample;
@@ -647,73 +677,214 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
     if (!t->reader) return bind_image(c, token, w, h);
     int64_t pos = (int64_t)((slot+0.5)*48000*c->speed/fps);
     pos = c->loop ? pos%c->length : min(pos,c->length-1);
-    if (pos < t->last || pos-t->last > 48000) {
+    if (pos < t->last || pos - t->last > 48000) {
         if (!seek(t, pos)) return false;
         // Do not hold the last frame of a prior loop during decoder preroll.
         if (c->image) ID3D11Texture2D_Release(c->image);
         c->image = NULL;
     }
     t->last = pos;
+    // Let ordinary advancing catch-up behave as in base; cap only non-advancing
+    // or overly dense pictures and hold the current picture when hit.
+    uint64_t hard_deadline = clip_now_us() + CLIP_HARD_WAIT_US;
+    unsigned excess_steps = 0;
+    size_t excess_bytes = 0;
+    uint64_t excess_us = 0;
+    bool has_max_pts = false;
+    int64_t max_pts = 0;
     IMFSample *best = NULL;
     Layout layout = {0};
     bool ok = true;
-    for (int k=0; k<256; k++) {
-        if (!pull(c, t, MF_SOURCE_READER_FIRST_VIDEO_STREAM)) { ok = false; break; }
+    for (int k = 0; k < 256; k++) {
+        uint64_t t0 = clip_now_us();
+        if (!pull(c, t, MF_SOURCE_READER_FIRST_VIDEO_STREAM, hard_deadline)) { ok = false; break; }
+        uint64_t t1 = clip_now_us();
         if (!t->next || (t->at > pos && (best || c->image))) break;
+        bool advancing = !has_max_pts || t->at >= max_pts + CLIP_VIDEO_MIN_STEP;
+        if (!advancing && (best || c->image) &&
+            (excess_steps >= CLIP_VIDEO_EXCESS_STEPS ||
+             excess_bytes >= CLIP_VIDEO_EXCESS_BYTES ||
+             excess_us >= CLIP_VIDEO_EXCESS_US)) {
+            break;
+        }
+        int64_t accepted_pts = t->at;
         if (best) IMFSample_Release(best);
         best = t->next;
         layout = c->layout;
         t->next = NULL;
+        size_t frame_bytes = (size_t)layout.w * (size_t)layout.h * 4u;
+        if (advancing) {
+            max_pts = accepted_pts;
+            has_max_pts = true;
+        } else {
+            excess_steps++;
+            excess_bytes += frame_bytes;
+            if (t1 > t0) excess_us += t1 - t0;
+        }
     }
     if (ok && best) ok = upload(c, best, layout);
     if (best) IMFSample_Release(best);
     return ok && bind_image(c, token, w, h);
 }
 
-static bool fill(Clip *c, int64_t pos) {
-    Track *t = &c->audio;
-    if (pos < c->from || pos-c->until > 48000) {
-        if (!seek(t, pos)) return false;
-        c->from = c->until = pos;
+static void pcm_zero_range(Clip *c, int64_t from, int64_t to) {
+    if (!c->pcm || to <= from) return;
+    int64_t start = from;
+    if (to - start > CACHE) start = to - CACHE;
+    for (int64_t p = start; p < to; p++) {
+        size_t idx = (size_t)((uint64_t)p % CACHE) * 2u;
+        c->pcm[idx] = 0.0f;
+        c->pcm[idx + 1u] = 0.0f;
     }
-    for (int k=0; k<256; k++) {
-        if (!pull(c, t, MF_SOURCE_READER_FIRST_AUDIO_STREAM)) return false;
-        if (!t->next || t->at > pos) return true;
+    if (c->until <= c->from || start > c->until) {
+        c->from = start;
+        c->until = to;
+    } else {
+        if (to > c->until) c->until = to;
+        if (c->until - c->from > CACHE) c->from = c->until - CACHE;
+    }
+}
+
+static void pcm_append_stereo(Clip *c, int64_t u_base, const BYTE *src, int64_t src_off, int64_t count) {
+    if (!c->pcm || !src || count <= 0) return;
+    int64_t u_end = u_base + count;
+    if (c->until > c->from && u_base > c->until) {
+        if (u_base - c->until <= CACHE / 2) {
+            pcm_zero_range(c, c->until, u_base);
+        } else {
+            c->from = u_base;
+            c->until = u_base;
+        }
+    }
+    int64_t start = u_base;
+    if (u_end - start > CACHE) start = u_end - CACHE;
+    for (int64_t j = start; j < u_end; j++) {
+        memcpy(&c->pcm[2 * ((uint64_t)j % CACHE)], src + (src_off + (j - u_base)) * 8, 8);
+    }
+    if (c->until <= c->from) {
+        c->from = start;
+        c->until = u_end;
+    } else {
+        if (start < c->from) c->from = start;
+        if (u_end > c->until) c->until = u_end;
+        if (c->until - c->from > CACHE) c->from = c->until - CACHE;
+    }
+}
+
+static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard_exhausted) {
+    Track *t = &c->audio;
+    int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
+    int64_t file_pos = c->loop ? (raw_pos % c->length) : raw_pos;
+
+    if (target_epoch > c->audio_epoch) {
+        if (c->until > c->from && target_epoch == c->audio_epoch + 1) {
+            int64_t boundary = target_epoch * c->length;
+            if (boundary > c->until && boundary - c->until <= CACHE / 2) {
+                pcm_zero_range(c, c->until, boundary);
+            }
+        }
+        c->audio_epoch = target_epoch;
+        if (!seek(t, file_pos)) return false;
+    }
+
+    for (;;) {
+        uint64_t t0 = clip_now_us();
+        if (!pull(c, t, MF_SOURCE_READER_FIRST_AUDIO_STREAM, hard_deadline)) return false;
+        uint64_t t1 = clip_now_us();
+        if (!t->next) return true;
+        int64_t u_base = c->audio_epoch * c->length + t->at;
+        if (c->loop && u_base >= (c->audio_epoch + 1) * c->length) {
+            advance(t);
+            return true;
+        }
+        if (raw_pos < u_base) return true;
+
         IMFMediaBuffer *buf = NULL;
         if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
         BYTE *p = NULL;
         DWORD len = 0;
         HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
         bool ok = SUCCEEDED(hr) && len && len%8 == 0 && len <= 16*1024*1024;
-        int64_t end = t->at+len/8;
-        if (ok && pos < end) {
-            int64_t base = max(t->at, pos-2048);
-            if (llabs(t->at-c->until) > 1 || base > c->until) c->from = base;
-            c->until = min(end,base+CACHE);
-            c->from = max(c->from,c->until-CACHE);
-            for (int64_t j=base; j<c->until; j++) {
-                memcpy(&c->pcm[2*((uint64_t)j%CACHE)], p+(j-t->at)*8, 8);
+        int64_t u_end = u_base + (int64_t)(len / 8);
+        if (c->loop && u_end > (c->audio_epoch + 1) * c->length) u_end = (c->audio_epoch + 1) * c->length;
+        if (ok) {
+            if (raw_pos < u_end) {
+                int64_t fill_from = (c->until > c->from && c->until > u_base && c->until <= raw_pos) ? c->until : u_base;
+                int64_t fill_to = u_end;
+                if (fill_to - fill_from > CACHE / 2) {
+                    fill_to = raw_pos + 16384;
+                    if (fill_to > u_end) fill_to = u_end;
+                    if (fill_to - fill_from > CACHE / 2) fill_from = fill_to - CACHE / 2;
+                }
+                pcm_append_stereo(c, fill_from, p, fill_from - u_base, fill_to - fill_from);
+            } else if (u_end > c->until && raw_pos - u_end < CACHE) {
+                int64_t slice_from = (c->until > u_base && c->until < u_end) ? c->until : u_base;
+                if (u_end - slice_from > CACHE / 2) slice_from = u_end - CACHE / 2;
+                pcm_append_stereo(c, slice_from, p, slice_from - u_base, u_end - slice_from);
             }
         }
         if (SUCCEEDED(hr)) IMFMediaBuffer_Unlock(buf);
         IMFMediaBuffer_Release(buf);
         if (!ok) return false;
-        if (pos >= end || c->until >= end) advance(t);
-        if (pos < end) return true;
+        if (raw_pos >= u_end || c->until >= u_end) advance(t);
+        if (raw_pos < u_end) return true;
+        // Charge the discard budget only for packets wholly before raw_pos.
+        if (t1 > t0) c->audio_win_us += t1 - t0;
+        c->audio_win_steps++;
+        c->audio_win_bytes += len;
+        if (*discard_exhausted ||
+            c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
+            c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
+            c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US) {
+            *discard_exhausted = true;
+            return true;
+        }
     }
-    return false;
 }
 
 // The graph uses two planes, the decoder produces interleaved stereo.
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
     if (i >= LIMIT || !out || n != 256 || !clips[i].audio.reader || start > UINT64_C(1000000000000)) return false;
     Clip *c = &clips[i];
+    // Charge the discard budget only for packets wholly before the requested sample.
+    uint64_t call_start = clip_now_us();
+    if (c->audio_win_start == 0 || call_start < c->audio_win_start ||
+        call_start - c->audio_win_start >= CLIP_AUDIO_WIN_US) {
+        c->audio_win_start = call_start;
+        c->audio_win_us = 0;
+        c->audio_win_steps = 0;
+        c->audio_win_bytes = 0;
+    }
+    uint64_t hard_deadline = call_start + CLIP_HARD_WAIT_US;
+    bool discard_exhausted = (c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
+                              c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
+                              c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US);
     for (size_t j=0; j<128; j++) {
-        int64_t pos = (int64_t)((start+j)*c->speed);
-        if (c->loop) pos %= c->length;
-        if (pos < c->length && (pos < c->from || pos >= c->until) && !fill(c, pos)) return false;
+        int64_t raw_pos = (int64_t)((start+j)*c->speed);
+        if (!c->loop && raw_pos >= c->length) {
+            out[j] = 0;
+            out[128 + j] = 0;
+            continue;
+        }
+        if (raw_pos < c->from || raw_pos >= c->until) {
+            if (c->audio_max >= 0 && raw_pos < c->audio_max) {
+                if (c->audio_max - raw_pos <= CACHE) {
+                    out[j] = 0;
+                    out[128 + j] = 0;
+                    continue;
+                }
+                int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
+                int64_t file_pos = c->loop ? (raw_pos % c->length) : raw_pos;
+                c->from = c->until = raw_pos;
+                c->audio_epoch = target_epoch;
+                c->audio_max = raw_pos;
+                if (!seek(&c->audio, file_pos)) return false;
+            }
+            if (raw_pos > c->audio_max) c->audio_max = raw_pos;
+            if (!discard_exhausted && !fill(c, raw_pos, hard_deadline, &discard_exhausted)) return false;
+        }
         for (unsigned ch=0; ch<2; ch++) {
-            float value = pos >= c->from && pos < c->until && pos < c->length ? c->pcm[2*(pos%CACHE)+ch] : 0;
+            float value = raw_pos >= c->from && raw_pos < c->until ? c->pcm[2*((uint64_t)raw_pos%CACHE)+ch] : 0;
             out[ch*128+j] = isfinite(value) ? value : 0;
         }
     }
@@ -928,16 +1099,16 @@ static SRWLOCK svg_proc_lock = SRWLOCK_INIT;
 static SvgProcSlot svg_procs[SVG_PROC_SLOTS];
 
 static void svg_slot_kill_reap(SvgProcSlot *s) {
+    if (s->job) {
+        TerminateJobObject(s->job, 1);
+    } else if (s->proc) {
+        TerminateProcess(s->proc, 1);
+    }
     if (s->read_pending && s->out_rd) {
         CancelIoEx(s->out_rd, &s->ov);
         DWORD dummy = 0;
         (void)GetOverlappedResult(s->out_rd, &s->ov, &dummy, TRUE);
         s->read_pending = false;
-    }
-    if (s->job) {
-        TerminateJobObject(s->job, 1);
-    } else if (s->proc) {
-        TerminateProcess(s->proc, 1);
     }
     if (s->out_rd) { CloseHandle(s->out_rd); s->out_rd = NULL; }
     if (s->ev) { CloseHandle(s->ev); s->ev = NULL; }
@@ -962,7 +1133,11 @@ static bool svg_create_reply_pipe(HANDLE *out_rd, HANDLE *out_wr, HANDLE *ev_out
     *ev_out = NULL;
     WCHAR pipe_name[96];
     LONG seq = InterlockedIncrement(&svg_pipe_seq);
-    swprintf(pipe_name, 96, L"\\\\.\\pipe\\isocast-svg-%lu-%ld", (unsigned long)GetCurrentProcessId(), (long)seq);
+    uint64_t nonce[2] = {0, 0};
+    iso_random((uint8_t *)nonce, sizeof nonce);
+    swprintf(pipe_name, 96, L"\\\\.\\pipe\\isocast-svg-%lu-%ld-%016llx%016llx",
+             (unsigned long)GetCurrentProcessId(), (long)seq,
+             (unsigned long long)nonce[0], (unsigned long long)nonce[1]);
     HANDLE rd = CreateNamedPipeW(
         pipe_name,
         PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -1236,16 +1411,22 @@ int64_t iso_svg_poll(int64_t handle, uint8_t *dst, size_t cap) {
     }
     DWORD w = WaitForSingleObject(s->ev, 10);
     if (w == WAIT_TIMEOUT) return 0;
-    s->read_pending = false;
+    if (w != WAIT_OBJECT_0) {
+        svg_slot_kill_reap(s);
+        return -2;
+    }
     DWORD got = 0;
     if (!GetOverlappedResult(s->out_rd, &s->ov, &got, FALSE)) {
         DWORD err = GetLastError();
+        if (err == ERROR_IO_INCOMPLETE) return 0;
+        s->read_pending = false;
         if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) {
             return svg_finish_eof(s);
         }
         svg_slot_kill_reap(s);
         return -2;
     }
+    s->read_pending = false;
     if (got == 0) return svg_finish_eof(s);
     size_t take = (size_t)got < cap ? (size_t)got : cap;
     memcpy(dst, s->read_buf, take);

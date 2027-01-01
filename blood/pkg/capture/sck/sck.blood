@@ -4,9 +4,10 @@ namespace capture.sck
 @repr(C)
 pub struct RawDevice {
     pub width: u32 = 0, pub height: u32 = 0, pub num: u32 = 0, pub den: u32 = 0,
-    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0, pub bundle_len: u32 = 0,
+    pub flags: u32 = 0, pub pid: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub bundle_len: u32 = 0, pub app_len: u32 = 0,
     pub uid: [u8; 512] = [0u8; 512], pub name: [u8; 512] = [0u8; 512],
-    pub bundle: [u8; 256] = [0u8; 256],
+    pub bundle: [u8; 256] = [0u8; 256], pub app: [u8; 256] = [0u8; 256],
 }
 
 @repr(C)
@@ -28,7 +29,7 @@ pub shareable extern service Sys {
     fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_sck_list_devices"
     fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, fourcc: u32,
             capacity: u16, epoch: u64, window: u32, exclude_self: u32, cursor: u32,
-            excluded: [u8], mut key: u64) -> i32 = "blood_sck_open"
+            excluded: [u8], expected_owner: [u8], expected_pid: u32, mut key: u64) -> i32 = "blood_sck_open"
     fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_sck_poll"
     fn release(key: u64, token: u64) -> i32 = "blood_sck_release"
     fn health(key: u64, mut out: RawHealth) -> i32 = "blood_sck_health"
@@ -64,11 +65,15 @@ priv fn devices() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
 
 priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
     if d.id_len == 0 || d.id_len > 512 || d.name_len > 512 { fail .InvalidConfig }
+    if d.bundle_len > 256 || d.app_len > 256 { fail .Overflow }
     let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
-    let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+    let app_name = std.text.from_utf8_lossy(d.app[0..d.app_len.to_u64()])
+    let name = if d.name_len > 0 { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+        else if !app_name.is_empty() { app_name.clone() }
+        else { id.clone() }
     let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
-    if d.bundle_len > 256 { fail .Overflow }
-    capture.DeviceInfo { id, name, bundle_id: std.text.from_utf8_lossy(d.bundle[0..d.bundle_len.to_u64()]), kind: if (d.flags & 2) != 0 { .Window } else { .Display }, width: d.width, height: d.height, rate,
+    capture.DeviceInfo { id, name, bundle_id: std.text.from_utf8_lossy(d.bundle[0..d.bundle_len.to_u64()]),
+        app_name, pid: d.pid, kind: if (d.flags & 2) != 0 { .Window } else { .Display }, width: d.width, height: d.height, rate,
         formats: [.Nv12, .P010, .Bgra8], is_default: (d.flags & 1) != 0, is_network: false, is_hdr: false,
         is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
 }
@@ -118,16 +123,18 @@ pub layer Live: capture.Capture needs { Sys } {
            (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
         if config.format.is_yuv() && (config.color.range is .Full ||
            config.width % 2 != 0 || config.height % 2 != 0) { fail .InvalidConfig }
+        if config.expected_owner.contains("\n") || config.expected_owner.contains("\u{0}") { fail .InvalidConfig }
         let code = frame.iosurface.fourcc_for(config.format, config.color.range) catch { _ => fail .InvalidConfig }
         for bundle in config.excluded_app_ids {
-            if bundle.is_empty() || bundle.contains("\n") { fail .InvalidConfig }
+            if bundle.is_empty() || bundle.contains("\n") || bundle.contains("\u{0}") { fail .InvalidConfig }
         }
         let excluded = std.text.join(config.excluded_app_ids, "\n")
         let handle = 0u64
         checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
             config.rate.den().to_u32(), code, config.max_inflight, config.epoch,
             if config.kind is .Window { 1 } else { 0 }, if config.exclude_self { 1 } else { 0 },
-            if config.show_cursor { 1 } else { 0 }, excluded, mut handle))?
+            if config.show_cursor { 1 } else { 0 }, excluded, config.expected_owner,
+            config.expected_pid, mut handle))?
         state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
         capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
     }
@@ -176,6 +183,15 @@ pub layer Live: capture.Capture needs { Sys } {
 
 @target(os: "macos")
 test "sck discovery is passive and rejects invalid capture handles" {
+    let raw = RawDevice { width: 800, height: 600, num: 60, den: 1, flags: 2, pid: 4242 }
+    raw.id_len = std.slice.copy_bytes(mut raw.uid, "window:77").to_u32()
+    raw.name_len = std.slice.copy_bytes(mut raw.name, "Inbox").to_u32()
+    raw.bundle_len = std.slice.copy_bytes(mut raw.bundle, "com.example.secret").to_u32()
+    raw.app_len = std.slice.copy_bytes(mut raw.app, "Secret").to_u32()
+    let info = describe(raw)?
+    assert info.kind is .Window && info.id == "window:77" && info.name == "Inbox"
+    assert info.bundle_id == "com.example.secret" && info.app_name == "Secret" && info.pid == 4242
+
     provide { Sys, Live } {
         let granted = permission_status()
         assert granted == (Sys.permission_status() != 0)
@@ -191,6 +207,13 @@ test "sck discovery is passive and rejects invalid capture handles" {
             rate: mediatime.Rate.new(30, 1)?, format: .Nv12, color: frame.ColorInfo.bt709(), max_inflight: 0 }
         let refused = try capture.Capture.open(cfg)
         match move refused {
+            .Err(e) => assert e is .InvalidConfig,
+            .Ok(s) => { capture.Capture.close(move s); assert false },
+        }
+        let bad_owner = capture.Config { device_id: "window:1", kind: .Window, width: 640, height: 360,
+            rate: mediatime.Rate.new(30, 1)?, format: .Nv12, color: frame.ColorInfo.bt709(),
+            expected_owner: "bad\nowner" }
+        match move (try capture.Capture.open(bad_owner)) {
             .Err(e) => assert e is .InvalidConfig,
             .Ok(s) => { capture.Capture.close(move s); assert false },
         }

@@ -11,6 +11,7 @@ priv struct VideoInput {
 priv linear struct VideoFeed {
     filters: VideoFilters = VideoFilters {}, oversized: bool = false,
     spec: VideoInput, stream: Option<capture.Source> = .None, last: Option<frame.SurfaceDesc> = .None,
+    bound_owner: str = "", bound_app: str = "",
     hidden_since: Option<u64> = .None, unload: bool = false, iso: bool = false,
     check_at: u64 = 0, opened: u64 = 0, retry: u64 = 0, state: u32 = 0, reported: u32 = 0,
 }
@@ -33,15 +34,22 @@ priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInp
         if !isocast.proto.flag(row, "enabled", true) { continue }
         let used = screen_used(setup, src)
         if !used && !(kind is .Camera && isocast.proto.flag(row, "shutdown_when_hidden", false)) { continue }
-        let device = src.device.clone()
-        if device.is_empty() {
-            device = match kind {
-                .Display => isocast.proto.text(row, "display", "main"),
-                .Window => isocast.proto.text(row, "app", ""),
-                _ => "default",
-            }
+        let device = if kind is .Window {
+            // Window sources select strictly by app (never by a raw device handle).
+            let raw_app = isocast.proto.text(row, "app", "")
+            if !src.device.is_empty() || isocast.proto.is_raw_window_handle(raw_app) { "" } else { raw_app }
+        } else {
+            let d = src.device.clone()
+            if d.is_empty() {
+                match kind {
+                    .Display => isocast.proto.text(row, "display", "main"),
+                    _ => "default",
+                }
+            } else { d }
         }
-        let hidden = [isocast.proto.text(app, "id", "") for app in isocast.proto.items(src.hidden_apps)]
+        let hidden = if kind is .Display {
+            [isocast.proto.text(app, "id", "") for app in isocast.proto.items(src.hidden_apps)]
+        } else { [] }
         let spec = VideoInput { id: src.id.clone(), device, kind, title: isocast.proto.text(row, "title", ""),
             width: src.width, height: src.height, fps: src.fps, cursor: isocast.proto.flag(row, "cursor", true), hidden }
         if used { result.push(spec) } else { sleeping.push(spec) }
@@ -51,9 +59,24 @@ priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInp
 }
 
 priv fn stop_feed(mut f: VideoFeed) needs { capture.Capture } {
+    f.bound_owner = ""
+    f.bound_app = ""
     if f.stream.take() is .Some(s) {
         if f.last.take() is .Some(v) { capture.Capture.release(mut s, v.token) ?? () }
         capture.Capture.close(move s)
+    }
+}
+
+priv fn enforce_window_hidden(mut feeds: Vec<VideoFeed>, live_hidden: Vec<isocast.proto.HiddenApp>, os: str)
+    needs { capture.Capture } {
+    if live_hidden.is_empty() || os == "linux" { return }
+    for f in mut feeds {
+        if !(f.spec.kind is .Window) || f.stream.is_none() { continue }
+        if window_owner_disallowed(f.spec.device, f.bound_owner, f.bound_app, live_hidden, os) {
+            stop_feed(mut f)
+            f.state = 3
+            f.retry = 0
+        }
     }
 }
 
@@ -104,30 +127,23 @@ priv fn resolve_video(spec: VideoInput, os: str) -> str needs { Host, std.sys.Fs
         return if spec.kind is .Window { "portal:window:${spec.id}" } else { "portal:display:${if key.is_empty() { "main" } else { key.clone() }}" }
     }
     if spec.kind is .Window {
-        if key.starts_with("window:") || key.starts_with("hwnd:") { return key.clone() }
-        if key.is_empty() { return "" }
-        let devices = discover(os, false, false, true)
-        for row in isocast.proto.items(isocast.proto.get(devices, "windows")) {
-            let title = std.text.ascii_lower_str(isocast.proto.text(row, "title", ""))
-            let app = std.text.ascii_lower_str(isocast.proto.text(row, "app", ""))
-            let target = std.text.ascii_lower_str(key)
-            if (app.contains(target) || (app.is_empty() && title.contains(target))) &&
-                title.contains(std.text.ascii_lower_str(spec.title)) { return isocast.proto.text(row, "device", "") }
-        }
-        return ""
+        let win = resolve_window_feed(spec, [], os) ?? return ""
+        return win.device
     }
     let camera = spec.kind is .Camera
     let devices = discover(os, camera, false, !camera)
     init_device(devices, if camera { "cameras" } else { "displays" }, key) ?? ""
 }
 
-priv fn start_feed(mut f: VideoFeed, device: str, epoch: u64) needs { capture.Capture } fails { capture.Error } {
+priv fn start_feed(mut f: VideoFeed, device: str, excluded: Vec<str>, expected_owner: str, expected_pid: u32, epoch: u64)
+    needs { capture.Capture } fails { capture.Error } {
     if device.is_empty() { fail .InvalidSource }
     let spec = f.spec
     let rate = mediatime.Rate.new(spec.fps.to_u64(), 1) ?? fail .InvalidConfig
     let config = capture.Config { device_id: device.clone(), kind: spec.kind.clone(), width: spec.width,
         height: spec.height, rate, format: .Nv12, color: frame.ColorInfo.bt709(), epoch,
-        excluded_app_ids: spec.hidden.clone(), show_cursor: spec.cursor }
+        excluded_app_ids: excluded.clone(), expected_owner: expected_owner.clone(),
+        expected_pid, show_cursor: spec.cursor }
     let s = capture.Capture.open(config)?
     if std.mem.replace(mut f.stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
 }
@@ -247,7 +263,8 @@ priv fn park_camera(mut f: VideoFeed, setup: isocast.proto.Setup, d: Demand, now
     true
 }
 
-priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast.proto.Setup, d: Demand, now: u64)
+priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast.proto.Setup, d: Demand, now: u64,
+    live_hidden: Vec<isocast.proto.HiddenApp>)
     needs { capture.Capture, Host, std.sys.Fs, Codecs, reactor.Reactor } {
     for f in mut feeds {
         if f.spec.id.is_empty() { continue }
@@ -265,10 +282,22 @@ priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast
             f.retry = now + 2*mediatime.TICKS_PER_SEC
             let allowed = if f.spec.kind is .Camera { Codecs.camera_allowed() } else { Codecs.screen_allowed(f.spec.kind is .Window) }
             if !allowed { f.state = 2 }
-            else if !f.spec.hidden.is_empty() && os != "macos" { f.state = 4 }
-            else {
+            else if f.spec.kind is .Display && !f.spec.hidden.is_empty() && os != "macos" { f.state = 4 }
+            else if f.spec.kind is .Window && os != "linux" {
+                if resolve_window_feed(f.spec, live_hidden, os) is .Some(win) {
+                    let excluded = excluded_for_window(f.spec.device, live_hidden, os)
+                    if (try start_feed(mut f, win.device, excluded, win.owner, win.pid, epoch)).is_err() { f.state = 3 }
+                    else {
+                        f.bound_owner = win.owner.clone()
+                        f.bound_app = win.app_name.clone()
+                        f.opened = now
+                        f.check_at = now+mediatime.TICKS_PER_SEC/2
+                    }
+                } else { f.state = 3 }
+            } else {
                 let device = resolve_video(f.spec, os)
-                if (try start_feed(mut f, device, epoch)).is_err() { f.state = 3 }
+                let excluded = f.spec.hidden.clone()
+                if (try start_feed(mut f, device, excluded, "", 0, epoch)).is_err() { f.state = 3 }
                 else { f.opened = now; f.check_at = now+mediatime.TICKS_PER_SEC/2 }
             }
         }
@@ -299,7 +328,7 @@ test "multiplexed capture shares sources, separates ISOs and fences private fram
                 reconcile_video(mut feeds, wanted)
                 for i in 0..feeds.len() {
                     let spec = wanted[i]
-                    start_feed(mut feeds[i], spec.device, 1)?
+                    start_feed(mut feeds[i], spec.device, spec.hidden, "", 0, 1)?
                     let .Some(s) = feeds[i].stream.take() else { fail capture.Error.InvalidSource }
                     let token = frame.Token.new((32000+i).to_u16(), 0, 1)
                     let item = capture.Item.Video(frame.SurfaceDesc { width: 640, height: 360, token, format: .Nv12,
@@ -357,7 +386,7 @@ test "hidden cameras stay closed until needed and release three seconds after th
         assert park_camera(mut feeds[0], masked, Demand {}, 0)
         d.preview = .Some(1)
         assert !park_camera(mut feeds[0], setup, d, 0)
-        start_feed(mut feeds[0], "front", 1)?
+        start_feed(mut feeds[0], "front", [], "", 0, 1)?
         let changed = isocast.proto.parse_setup(setup.raw.encode().replace("\"shutdown_when_hidden\":true", "\"shutdown_when_hidden\":false"))?
         reconcile_video(mut feeds, video_inputs(changed, false))
         camera_policy(mut feeds, changed)
@@ -389,4 +418,15 @@ test "hidden cameras stay closed until needed and release three seconds after th
         let off = camera_off("cam", enabled)
         assert isocast.proto.text(off, "state", "") == "off" && isocast.proto.text(off, "error", "") == reason
     }
+}
+
+test "window feeds reject raw device handles and keep capture identity independent of hidden apps" {
+    let base = isocast.proto.parse_setup(r#"{"version":1,"name":"show","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display"},{"id":"win","kind":"window","app":"Notes"},{"id":"raw","kind":"window","app":"Other","device":"window:314159"}],"scenes":[{"id":"main","items":[{"source":"desk"},{"source":"win"},{"source":"raw"}]}]}"#)?
+    let hidden_doc = isocast.proto.parse_setup(r#"{"version":1,"name":"show","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret","name":"Secret"}]},{"id":"win","kind":"window","app":"Notes"},{"id":"raw","kind":"window","app":"Other","device":"window:314159"}],"scenes":[{"id":"main","items":[{"source":"desk"},{"source":"win"},{"source":"raw"}]}]}"#)?
+    let a = video_inputs(base, false)
+    let b = video_inputs(hidden_doc, false)
+    assert a.len() == 3 && b.len() == 3
+    assert a[0] != b[0]
+    assert a[1] == b[1] && a[1].device == "Notes" && a[1].hidden.is_empty()
+    assert a[2].device.is_empty() && b[2].device.is_empty()
 }

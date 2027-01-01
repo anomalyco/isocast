@@ -1,0 +1,520 @@
+namespace isocastd_core
+
+// Shared URL redaction, exact write-back restoration, restricted event
+// filtering and connection-bound authorship for isocastd.
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn decode_percent(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_nibble(raw.byte(i + 1)) is .Some(hi) && hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c >= 32 && c < 127 {
+                    std.text.push_byte(mut out, c)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    out
+}
+
+// Treat percent-encoded %5Bredacted%5D (from URL builders) as [redacted]
+// without disturbing unrelated percent-escapes in the string.
+priv fn normalize_redacted_placeholders(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    let changed = false
+    while i < n {
+        if i + 14 <= n && raw.byte(i) == '%' && raw.byte(i + 1) == '5'
+            && (raw.byte(i + 2) == 'B' || raw.byte(i + 2) == 'b')
+            && raw.matches_at(i + 3, "redacted")
+            && raw.byte(i + 11) == '%' && raw.byte(i + 12) == '5'
+            && (raw.byte(i + 13) == 'D' || raw.byte(i + 13) == 'd') {
+            out.push("[redacted]")
+            changed = true
+            i += 14
+            continue
+        }
+        let b = raw.byte(i)
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    if changed { out } else { raw.clone() }
+}
+
+priv fn is_redacted_placeholder(raw_val: str) -> bool {
+    raw_val == "[redacted]" || normalize_redacted_placeholders(raw_val) == "[redacted]"
+}
+
+priv fn is_credential_param_name(raw_key: str) -> bool {
+    let decoded = decode_percent(raw_key)
+    if decoded.is_empty() || decoded.len() > 128 { return false }
+    let key = std.text.ascii_lower_str(decoded)
+    if redact.is_sensitive_key(key) { return true }
+    match key {
+        "oauth" | "bearer" | "jwt" | "session" | "sessionid" | "sid" | "pass" | "pwd" | "pw"
+        | "pin" | "cred" | "creds" | "credentials" | "cookies" | "hmac" | "idtoken"
+        | "access_code" | "auth_code" | "oauth_code" => return true,
+        _ => {},
+    }
+    if key.ends_with("token") || key.ends_with("secret") || key.ends_with("password")
+        || key.ends_with("passwd") || key.ends_with("passphrase") || key.ends_with("apikey")
+        || key.ends_with("streamkey") || key.ends_with("privatekey") || key.ends_with("accesskey")
+        || key.ends_with("secretkey") || key.ends_with("sessionid") || key.ends_with("credential")
+        || key.ends_with("credentials") || key.ends_with("cookie") || key.ends_with("signature") {
+        return true
+    }
+    let start = 0u64
+    let n = key.len()
+    let last = ""
+    for i in 0..(n + 1) {
+        let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.'
+        if !sep { continue }
+        let seg = key[start..i].clone()
+        last = seg.clone()
+        if seg is "token" | "secret" | "password" | "passwd" | "passphrase" | "auth" | "oauth"
+            | "bearer" | "jwt" | "credential" | "credentials" | "cookie" | "cookies"
+            | "signature" | "sig" | "hmac" | "streamid" | "apikey" | "sessionid" {
+            return true
+        }
+        start = i + 1
+    }
+    last is "key" | "pass" | "pwd" | "pw" | "sid" | "cred" | "creds" | "pin" | "authorization"
+}
+
+priv fn looks_like_secret_value(raw_val: str) -> bool {
+    let val = decode_percent(raw_val)
+    if val.len() >= 16 && val.starts_with("live_") { return true }
+    if std.text.ascii_lower_str(val).starts_with("bearer ") { return true }
+    if val.len() >= 20 && val.starts_with("eyJ") {
+        let dots = 0u64
+        for i in 0..val.len() {
+            if val.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    false
+}
+
+priv fn is_credential_param(raw_key: str, raw_val: str) -> bool {
+    is_credential_param_name(raw_key) || looks_like_secret_value(raw_val)
+}
+
+priv fn has_url_scheme(raw: str) -> bool {
+    let pos = raw.find("://") ?? return false
+    if pos == 0 || pos > 12 { return false }
+    let scheme = std.text.ascii_lower_str(raw[0..pos].clone())
+    scheme is "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps" | "rtsp" | "rtsps" | "srt"
+}
+
+priv fn split_url_parts(raw: str) -> (str, Option<str>, Option<str>) {
+    let n = raw.len()
+    let hash = raw.find("#") ?? n
+    let before_hash = raw[0..hash].clone()
+    let frag: Option<str> = if hash < n { .Some(raw[(hash + 1)..n].clone()) } else { .None }
+    if (try before_hash.find("?")) is .Ok(q) {
+        return (before_hash[0..q].clone(), .Some(before_hash[(q + 1)..before_hash.len()].clone()), frag)
+    }
+    (before_hash, .None, frag)
+}
+
+priv fn authority_has_at(raw: str) -> bool {
+    let pos = raw.find("://") ?? return false
+    let i = pos + 3
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '/' || b == '?' || b == '#' { return false }
+        if b == '@' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn redact_param_list(raw: str) -> (str, bool) {
+    let out = std.text.with_capacity(raw.len() + 16)
+    let changed = false
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let start = i
+        while i < n && raw.byte(i) != '&' && raw.byte(i) != ';' { i += 1 }
+        let seg = raw[start..i].clone()
+        if (try seg.split_once("=")) is .Ok(pair) {
+            if !pair.after.is_empty() && !is_redacted_placeholder(pair.after) && is_credential_param(pair.before, pair.after) {
+                out.push(pair.before)
+                out.push("=[redacted]")
+                changed = true
+            } else {
+                out.push(seg)
+            }
+        } else {
+            out.push(seg)
+        }
+        if i < n {
+            out.push(if raw.byte(i) == '&' { "&" } else { ";" })
+            i += 1
+        }
+    }
+    (out, changed)
+}
+
+priv fn redact_fragment(frag: str) -> (str, bool) {
+    if (try frag.split_once("?")) is .Ok(pair) {
+        let (head, ch1) = if pair.before.contains("=") { redact_param_list(pair.before) } else { (pair.before.clone(), false) }
+        let (tail, ch2) = redact_param_list(pair.after)
+        return ("$head?$tail", ch1 || ch2)
+    }
+    if frag.contains("=") { return redact_param_list(frag) }
+    if looks_like_secret_value(frag) { return ("[redacted]", true) }
+    (frag.clone(), false)
+}
+
+priv fn redact_url(raw: str) -> str {
+    if !has_url_scheme(raw) { return raw.clone() }
+    let u = std.url.parse(raw) ?? {
+        if raw.contains("@") || raw.contains("?") || raw.contains("#") { return "[private]" }
+        return raw.clone()
+    }
+    if !u.userinfo.is_empty() || authority_has_at(raw) { return "[private]" }
+    let (base, q_opt, f_opt) = split_url_parts(raw)
+    let changed = false
+    let new_q: Option<str> = .None
+    if q_opt is .Some(q) {
+        let (rq, ch) = redact_param_list(q)
+        if ch { changed = true }
+        new_q = .Some(rq)
+    }
+    let new_f: Option<str> = .None
+    if f_opt is .Some(f) {
+        let (rf, ch) = redact_fragment(f)
+        if ch { changed = true }
+        new_f = .Some(rf)
+    }
+    if !changed { return raw.clone() }
+    let out = base.clone()
+    if new_q is .Some(q) { out.push("?"); out.push(q) }
+    if new_f is .Some(f) { out.push("#"); out.push(f) }
+    out
+}
+
+priv fn is_url_stop_byte(b: u8) -> bool {
+    b <= 32 || b == 127 || b == '"' || b == '\'' || b == '<' || b == '>' || b == ',' || b == ')' || b == '}'
+}
+
+priv fn is_bare_url(text: str) -> bool {
+    if !has_url_scheme(text) { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 || b == '"' || b == '\'' || b == '<' || b == '>' { return false }
+    }
+    true
+}
+
+priv fn redact_text_urls(text: str) -> str {
+    if !text.contains("://") { return text.clone() }
+    let trimmed = text.trim()
+    if is_bare_url(trimmed) {
+        let red = redact_url(trimmed)
+        if red == trimmed { return text.clone() }
+        return red
+    }
+    let out = std.text.with_capacity(text.len())
+    let changed = false
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let found = text.find_from("://", i) ?? n
+        if found == n {
+            out.push(text[i..n])
+            break
+        }
+        let s = found
+        while s > i {
+            let b = text.byte(s - 1)
+            if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { break }
+            s -= 1
+        }
+        out.push(text[i..s])
+        let end = found + 3
+        while end < n && !is_url_stop_byte(text.byte(end)) { end += 1 }
+        let span = text[s..end].clone()
+        let red = redact_url(span)
+        if red != span { changed = true }
+        out.push(red)
+        i = end
+    }
+    if changed { out } else { text.clone() }
+}
+
+priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let result = std.json.object()
+        for i in 0..keys.len() { result.push(keys.get(i), redact_shared_value(values.get(i))) }
+        return result.finish()
+    }
+    if v.is_array() { return isocast.proto.array([redact_shared_value(x) for x in isocast.proto.items(v)]) }
+    if v.as_str() is .Some(text) && text.contains("://") {
+        let red = redact_text_urls(text)
+        if red != text { return isocast.proto.string(red) }
+    }
+    v.clone()
+}
+
+// Single write-back rule for every field: match array rows by id (or source/scene
+// when unnamed), and restore any string holding a redaction placeholder only if
+// redacting the live value produces the exact incoming string (treating
+// %5Bredacted%5D as equal). Otherwise refuse.
+priv fn holds_redacted_placeholder(text: str, field: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed == "[private]" { return true }
+    let normalized = normalize_redacted_placeholders(text)
+    if (field == "url" || field == "server") && normalized.trim() == "[redacted]" { return true }
+    text.contains("://") && normalized.contains("[redacted]")
+}
+
+priv fn match_live_row(live_rows: [std.json.Value], item: std.json.Value, index: u64) -> std.json.Value {
+    if item.is_object() {
+        let id = isocast.proto.text(item, "id", "")
+        if !id.is_empty() {
+            for row in live_rows {
+                if isocast.proto.text(row, "id", "") == id { return row.clone() }
+            }
+            return .Null
+        }
+        let src = isocast.proto.text(item, "source", "")
+        if !src.is_empty() {
+            if index < live_rows.len() && isocast.proto.text(live_rows[index], "source", "") == src {
+                return live_rows[index].clone()
+            }
+            for row in live_rows {
+                if isocast.proto.text(row, "source", "") == src { return row.clone() }
+            }
+            return .Null
+        }
+        let sc = isocast.proto.text(item, "scene", "")
+        if !sc.is_empty() {
+            if index < live_rows.len() && isocast.proto.text(live_rows[index], "scene", "") == sc {
+                return live_rows[index].clone()
+            }
+            for row in live_rows {
+                if isocast.proto.text(row, "scene", "") == sc { return row.clone() }
+            }
+            return .Null
+        }
+    }
+    if index < live_rows.len() { live_rows[index].clone() } else { .Null }
+}
+
+priv fn restore_redacted_value(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    if incoming is .Object { keys, values } {
+        let out = std.json.object()
+        let changed = false
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let cur = isocast.proto.get(live, k)
+            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let next = restore_redacted_value(cur, v, child_path, k)?
+            if next != v { changed = true }
+            out.push(k, next)
+        }
+        return if changed { out.finish() } else { incoming.clone() }
+    }
+    if incoming.is_array() {
+        let live_rows = isocast.proto.items(live)
+        let rows = isocast.proto.items(incoming)
+        let out: Vec<std.json.Value> = []
+        let changed = false
+        for i in 0..rows.len() {
+            let item = rows[i]
+            let peer = match_live_row(live_rows, item, i)
+            let id = isocast.proto.text(item, "id", "")
+            let label = if !id.is_empty() { "$path[$id]" } else { "$path[$i]" }
+            let next = restore_redacted_value(peer, item, label, "")?
+            if next != item { changed = true }
+            out.push(next)
+        }
+        return if changed { isocast.proto.array(out) } else { incoming.clone() }
+    }
+    if incoming.as_str() is .Some(text) && holds_redacted_placeholder(text, field) {
+        let normalized = normalize_redacted_placeholders(text)
+        if live.as_str() is .Some(live_s) {
+            let redacted = redact_text_urls(live_s)
+            if redacted == normalized && (redacted != live_s || live_s == text) {
+                return isocast.proto.string(live_s)
+            }
+        }
+        fail isocast.proto.denied("$path: redacted value must match the stored entry unchanged")
+    }
+    incoming.clone()
+}
+
+priv fn same_browser_target(old: std.json.Value, row: std.json.Value) -> bool {
+    isocast.proto.get(old, "id") == isocast.proto.get(row, "id")
+        && isocast.proto.text(old, "kind", "") == isocast.proto.text(row, "kind", "")
+        && isocast.proto.get(old, "url") == isocast.proto.get(row, "url")
+        && isocast.proto.get(old, "file") == isocast.proto.get(row, "file")
+        && isocast.proto.flag(old, "own", false) == isocast.proto.flag(row, "own", false)
+        && isocast.proto.text(old, "css", "") == isocast.proto.text(row, "css", "")
+        && isocast.proto.flag(old, "enabled", true) == isocast.proto.flag(row, "enabled", true)
+        && isocast.proto.flag(old, "control_audio", false) == isocast.proto.flag(row, "control_audio", false)
+        && isocast.proto.flag(old, "iso", false) == isocast.proto.flag(row, "iso", false)
+}
+
+// Event delivery redacts URLs for restricted watchers without affecting local
+// person subscribers.
+priv fn client_is_restricted(s: Server, id: u64) -> bool {
+    for peer in s.clients {
+        if peer.fd == id { return peer.remote || peer.scope != 0 || peer.restricted }
+    }
+    false
+}
+
+priv fn redact_event_json(raw: str) -> str {
+    if !raw.contains("://") { return raw.clone() }
+    let msg = std.json.Value.parse(raw) ?? return redact_text_urls(raw)
+    redact_shared_value(msg).encode()
+}
+
+priv fn queue_events(mut s: Server, events: Vec<isocast.control.WatchEvent>) {
+    for ev in events {
+        let redacted = ""
+        for id in ev.clients {
+            if client_is_restricted(s, id) && ev.json.contains("://") {
+                if redacted.is_empty() { redacted = redact_event_json(ev.json) }
+                queue(mut s, id, redacted)
+            } else {
+                queue(mut s, id, ev.json)
+            }
+        }
+    }
+}
+
+// Derive audit authorship from the connection for every restricted caller.
+// Local person calls may still supply an explicit label on methods that permit it.
+priv fn sanitize_author(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.text.with_capacity(std.num.min(trimmed.len(), 80u64))
+    let i = 0u64
+    let n = trimmed.len()
+    while i < n && out.len() < 80 {
+        let b = trimmed.byte(i)
+        if b < 32 || b == 127 { i += 1; continue }
+        let width = if b < 128 { 1u64 } else if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+        if i + width > n || out.len() + width > 80 { break }
+        out.push(trimmed[i..(i + width)])
+        i += width
+    }
+    let clean = out.trim()
+    if clean.is_empty() { "local" } else { clean }
+}
+
+priv fn caller_author(s: Server, caller: isocast.proto.Caller, params: std.json.Value) -> str {
+    let raw = match caller {
+        .LocalMcp { client, .. } => if client.is_empty() { "mcp" } else { client.clone() },
+        .RemotePeer { id, name, .. } => if name.is_empty() { "remote:$id" } else { name.clone() },
+        .Plugin { id, .. } => if id.is_empty() { "plugin" } else { "plugin $id" },
+        .ObsWebsocket { id, .. } => if id.is_empty() { "obs-websocket" } else { "obs-websocket $id" },
+        .LocalPerson { by, .. } => {
+            let supplied = isocast.proto.text(params, "by", "").trim()
+            if !supplied.is_empty() { supplied } else if !by.is_empty() { by.clone() } else { "local" }
+        },
+    }
+    let scrubbed = if raw.len() < 4 { redact.scrub(raw) } else { scrub(s, raw) }
+    sanitize_author(scrubbed)
+}
+
+test "URL redaction hides credential query and fragment parameters and keeps benign parameters" {
+    assert redact_url("http://test:secret@127.0.0.1:9/page") == "[private]"
+    assert redact_url("http://127.0.0.1:9/page?access_token=abc123&theme=dark")
+        == "http://127.0.0.1:9/page?access_token=[redacted]&theme=dark"
+    assert redact_url("https://overlay.test/w?api%5Fkey=k99&width=320#token=frag99&tab=2")
+        == "https://overlay.test/w?api%5Fkey=[redacted]&width=320#token=[redacted]&tab=2"
+    assert redact_url("https://overlay.test/#/chat?secret=s1&lang=en")
+        == "https://overlay.test/#/chat?secret=[redacted]&lang=en"
+    assert redact_url("https://overlay.test/w?theme=dark&hotkey=f1#section1")
+        == "https://overlay.test/w?theme=dark&hotkey=f1#section1"
+    let msg = "failed loading https://overlay.test/w?token=topsecret#auth=xyz now"
+    assert redact_text_urls(msg) == "failed loading https://overlay.test/w?token=[redacted]#auth=[redacted] now"
+}
+
+test "redacted write-back restores exact matches across all fields and refuses any mutation" {
+    let live = isocast.proto.parse_json(r#"{"sources":[
+        {"id":"web","kind":"browser","url":"http://127.0.0.1:9/page?address=127.0.0.1&password=S1&theme=dark#token=F1&tab=1"},
+        {"id":"login","kind":"browser","url":"http://u:p@127.0.0.1:9/admin"},
+        {"id":"quiz","kind":"text","text":"Join at https://quiz.example/?pin=123456"}
+    ],"scenes":[
+        {"id":"main","items":[{"source":"quiz","content":{"text":"Go to https://quiz.example/?pin=654321"}}]}
+    ],"stream":{"service":"custom","server":"srt://127.0.0.1:9000?streamid=pub123"}}"#)?
+    let shared = redact_shared_value(live)
+    assert !shared.encode().contains("S1") && !shared.encode().contains("F1") && !shared.encode().contains("123456") && !shared.encode().contains("654321") && !shared.encode().contains("pub123")
+    let restored = restore_redacted_value(live, shared, "setup", "")?
+    assert restored == live
+
+    // Percent-encoded %5Bredacted%5D on an unchanged URL also restores.
+    let encoded_patch = isocast.proto.parse_json(r#"{"sources":[{"id":"web","url":"http://127.0.0.1:9/page?address=127.0.0.1&password=%5Bredacted%5D&theme=dark#token=%5Bredacted%5D&tab=1"}]}"#)?
+    let restored_patch = restore_redacted_value(live, encoded_patch, "patch", "")?
+    let p_rows = isocast.proto.items(isocast.proto.get(restored_patch, "sources"))
+    assert isocast.proto.text(p_rows[0], "url", "") == "http://127.0.0.1:9/page?address=127.0.0.1&password=S1&theme=dark#token=F1&tab=1"
+
+    // Changing any host, path, or sibling parameter while holding a placeholder is refused.
+    for bad_url in [
+        "http://other.test:9/page?address=127.0.0.1&password=[redacted]&theme=dark#token=[redacted]&tab=1",
+        "http://127.0.0.1:9/page?address=attacker.example&password=[redacted]&theme=dark#token=[redacted]&tab=1",
+        "http://127.0.0.1:9/page?address=127.0.0.1&password=[redacted]&theme=light#token=[redacted]&tab=1",
+        "https://127.0.0.1:9/page?address=127.0.0.1&password=[redacted]&theme=dark#token=[redacted]&tab=1",
+        "http://127.0.0.1:9/other?address=127.0.0.1&password=[redacted]&theme=dark#token=[redacted]&tab=1",
+        "[private]",
+    ] {
+        let bad = isocast.proto.parse_json("{\"sources\":[{\"id\":\"web\",\"url\":\"$bad_url\"}]}")?
+        assert (try restore_redacted_value(live, bad, "patch", "")).is_err()
+    }
+    let wrong_source = isocast.proto.parse_json(r#"{"sources":[{"id":"other","url":"http://127.0.0.1:9/page?address=127.0.0.1&password=[redacted]&theme=dark#token=[redacted]&tab=1"}]}"#)?
+    assert (try restore_redacted_value(live, wrong_source, "patch", "")).is_err()
+    let bad_import = isocast.proto.parse_json(r#"{"sources":[{"id":"quiz","text":"Join at https://quiz.example/?pin=[redacted]"}]}"#)?
+    assert (try restore_redacted_value(.Null, bad_import, "collection", "")).is_err()
+}
+
+test "connection author ignores params.by for restricted callers" {
+    let s = hotkeys_test_server(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"c","kind":"color"}],"scenes":[{"id":"m","items":[{"source":"c"}]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"}}}}"#)?
+    let forged = isocast.proto.parse_json(r#"{"by":"mcp:victim"}"#)?
+    assert caller_author(s, .LocalMcp { client: "mcp:lane" }, forged) == "mcp:lane"
+    assert caller_author(s, .RemotePeer { id: "abc", name: "ipad" }, forged) == "ipad"
+    assert caller_author(s, .Plugin { id: "deck", scopes: [] }, forged) == "plugin deck"
+    assert caller_author(s, .ObsWebsocket { id: "7" }, forged) == "obs-websocket 7"
+    assert caller_author(s, .LocalPerson { by: "cli" }, .Null) == "cli"
+    assert caller_author(s, .LocalPerson { by: "local" }, isocast.proto.parse_json(r#"{"by":"setup-test"}"#)?) == "setup-test"
+}
