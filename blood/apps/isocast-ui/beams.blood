@@ -1,0 +1,223 @@
+/// The Projectors sheet: what's open now, where the next one goes, and everything that can
+/// be put in a window of its own.
+namespace isocast_ui
+
+/// Where the next projector goes: full screen or not, on which display, and of which canvas.
+pub struct Beam { pub full: bool = false, pub display: str = "", pub canvas: str = "" }
+
+pub enum BeamMsg { Show, Open { view: str, what: str }, CloseAll }
+
+priv const GRIDS: [(str, str); 3] = [("Top 8", "top-8"), ("3\u{00d7}3", "3x3"), ("2\u{00d7}2", "2x2")]
+
+/// The canvases besides the main one, by what they're called here.
+priv fn more_canvases(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if isocast.proto.get(m.raw, "vertical").is_object() { out.push(("Vertical", "vertical")) }
+    for c in rows_of(m.raw, "canvases") {
+        let id = isocast.proto.text(c, "id", "")
+        if !id.is_empty() && id != "main" && !(out.any { x => x.1 == id }) { out.push((isocast.proto.text(c, "name", title_case(id)), id)) }
+    }
+    out
+}
+priv fn canvas_named(m: Model, id: str) -> str { if (more_canvases(m).find { c => c.1 == id }) is .Some(c) { c.0.clone() } else { "Main" } }
+
+/// The projectors of this window's own engine; a paired computer looks after its own.
+pub fn own_projectors(m: Model) -> Vec<std.json.Value> {
+    [x.clone() for x in m.projectors if !isocast.proto.text(x, "id", "").is_empty() && isocast.proto.text(x, "owner", "").is_empty()]
+}
+
+/// Why no projector can be opened here; empty when one can.
+priv fn no_beams(m: Model) -> str {
+    if m.mode is .Demo { "" } else if !m.connected { "Projectors need an engine to show" } else if !m.projector_api { "This engine can't do that yet" }
+    else if m.remote_engine { "Projectors open only for a local engine" } else { m.projector_unavailable.clone() }
+}
+
+/// What opening one asks for. `what` is the scene, the source or the grid, by the view.
+pub fn beam_params(m: Model, view: str, what: str, canvas: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("view", js(view))]
+    // Only an engine that can change it later takes it now.
+    if m.can("projector_set_policy") { fields.push(("keep_running_when_hidden", jn(m.keep_running))) }
+    if (view is "program" | "preview" | "scene") && !canvas.is_empty() && canvas != "main" { fields.push(("canvas", js(canvas))) }
+    if view is "scene" | "source" { fields.push((view.clone(), js(what))) }
+    if view == "multiview" {
+        if !what.is_empty() { fields.push(("layout", js(what))) }
+        // The last tiles go to the other canvases.
+        let extras = [js(c.1) for c in more_canvases(m)]
+        let most = if what == "2x2" { 1u64 } else if what == "3x3" { 3u64 } else { 4u64 }
+        if extras.len() > most { extras.truncate(most) }
+        fields.push(("canvases", ja(extras)))
+    }
+    jo(fields)
+}
+
+pub fn beam_update(mut m: Model, mut out: Vec<Cmd>, move msg: BeamMsg) {
+    match move msg {
+        .Show => {
+            m.sheet = .Projectors
+            m.ed.failed = ""
+            m.beam.canvas = ""
+            if m.projector_api { ask(mut m, mut out, "projector_list") }
+        }
+        .Open { view, what } => {
+            if m.mode is .Demo { m.note = "The sample show has no engine to do that"; return }
+            if !no_beams(m).is_empty() { return }
+            let p = merge(beam_params(m, view, what, m.beam.canvas), jo([("fullscreen", jn(m.beam.full))]))
+            if m.beam.full && has_display(m) { p = merge(p, jo([("display", js(m.beam.display))])) }
+            call(mut m, mut out, "projector_open", p)
+            m.sheet = .None
+        }
+        // One by one: all at once would also close the ones of paired computers.
+        .CloseAll => { for x in own_projectors(m) { close_projector_id(mut m, mut out, isocast.proto.text(x, "id", "")) } }
+    }
+}
+
+/// Whether the display that was picked is still connected. One that isn't doesn't send the next projector somewhere else.
+priv fn has_display(m: Model) -> bool { m.projector_displays.any { d => isocast.proto.text(d, "id", "") == m.beam.display } }
+
+priv fn display_words(d: std.json.Value) -> str { "${isocast.proto.text(d, "name", "Display")}, ${isocast.proto.number(d, "width", 0)} \u{00d7} ${isocast.proto.number(d, "height", 0)}" }
+
+pub fn beam_put(mut m: Model, field: str, value: std.json.Value) {
+    match field { "full" => m.beam.full = value == jn(true), "display" => m.beam.display = plain(value), "canvas" => m.beam.canvas = plain(value), _ => {} }
+}
+
+pub fn beam_choices(m: Model, field: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if field == "display" {
+        for d in m.projector_displays {
+            let id = isocast.proto.text(d, "id", "")
+            out.push(Choice { label: display_words(d), value: js(id), on: id == m.beam.display || !has_display(m) && isocast.proto.flag(d, "main", false) })
+        }
+    }
+    if field == "canvas" {
+        out.push(Choice { label: "Main", value: js(""), on: m.beam.canvas.is_empty() })
+        for (label, id) in more_canvases(m) { out.push(Choice { label: label.clone(), value: js(id), on: id == m.beam.canvas }) }
+    }
+    out
+}
+
+/// What the display's button says: the one picked, or the main one until there is.
+priv fn display_label(m: Model) -> str { if (beam_choices(m, "display").find { c => c.on }) is .Some(c) { c.label.clone() } else { "Main display" } }
+
+// The sheet.
+
+priv const BEAM_W: f32 = 560.0
+priv const BEAM_H: f32 = 520.0
+priv const BEAM_LABEL: f32 = 76.0
+
+/// A name over what it's about, split from what's before it.
+priv fn beam_name(mut v: ui.View<Msg>, p: Pal, key: str, label: str, tools: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v =>
+        hairline(mut v, "line", p.line)
+        v.row("name", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v => fill_text(mut v, "t", label, small_strong(), p.ink); tools(mut v) }
+    }
+}
+
+/// Something that opens with a click.
+priv fn beam_row(mut v: ui.View<Msg>, p: Pal, key: str, i: u64, sign: Icon, name: str, view: str, what: str) {
+    let st = row_fill(mut v, p, v.scope_id().child(key).index(i), "hot-$key$i", false)
+    v.row_at(key, i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+        icon(mut v, "s", sign, 16.0, p.dim)
+        one_line(mut v, "name", name, BEAM_W - 2.0 - 32.0 - 16.0 - GAP, body(), p.ink)
+    }
+    v.on_click(.Beam(.Open { view: view.clone(), what: what.clone() }))
+    v.describe_label("Open $name")
+}
+
+priv fn projectors_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let why = no_beams(m)
+    tray(mut v, p, BEAM_W, if why.is_empty() { .Fixed { pt: BEAM_H } } else { .Hug }) { mut v =>
+        sheet_head(mut v, p, "Projectors")
+        hairline(mut v, "line", p.line)
+        if !why.is_empty() { v.row("none", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => fill_text(mut v, "t", why, body(), p.dim) }; return }
+        v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, GAP) }) { mut v =>
+            v.col("where", ui.Box { pad: ui.Insets.xy(16.0, 0.0) }) { mut v => beam_where(m, mut v, p) }
+            let open = own_projectors(m)
+            if !open.is_empty() {
+                beam_name(mut v, p, "open", "Open now", { mut v => if open.len() > 1 { button(mut v, p, "all", "Close all", .Quiet, .Hug, 22.0, true, .Beam(.CloseAll)) } })
+                for i in 0..open.len() { open_row(m, mut v, p, i, open[i]) }
+            }
+            beam_name(mut v, p, "show", "Program and preview", { mut _v => () })
+            beam_row(mut v, p, "view", 0, .Program, "Program", "program", "")
+            beam_row(mut v, p, "view", 1, .Studio, "Preview", "preview", "")
+            if !m.scenes.is_empty() { beam_name(mut v, p, "scenes", "Scenes", { mut _v => () }) }
+            for i in 0..m.scenes.len() { beam_row(mut v, p, "scene", i, .Scenes, m.scenes[i].name, "scene", m.scenes[i].id) }
+            let seen = [(isocast.proto.text(s, "id", ""), isocast.proto.text(s, "kind", "")) for s in rows_of(m.raw, "sources") if !sound_only(isocast.proto.text(s, "kind", ""))]
+            if !seen.is_empty() { beam_name(mut v, p, "sources", "Sources", { mut _v => () }) }
+            for i in 0..seen.len() { beam_row(mut v, p, "source", i, kind_symbol(seen[i].1), kind_label(m, seen[i].0), "source", seen[i].0) }
+        }
+    }
+}
+
+priv fn beam_where(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    form_row(mut v, p, "in", "Open in", BEAM_LABEL, 36.0) { mut v => segments(mut v, p, "pick", .Fixed { pt: 180.0 }, [("A window", jn(false)), ("Full screen", jn(true))], jn(m.beam.full), "beam:full") }
+    if m.beam.full && m.projector_displays.len() > 1 { form_row(mut v, p, "display", "Display", BEAM_LABEL, 36.0) { mut v => pop(mut v, p, "pick", display_label(m), 260.0, "beam:display") } }
+    if !more_canvases(m).is_empty() { form_row(mut v, p, "canvas", "Canvas", BEAM_LABEL, 36.0) { mut v => pop(mut v, p, "pick", canvas_named(m, m.beam.canvas), 180.0, "beam:canvas") } }
+    form_row(mut v, p, "grid", "Multiview", BEAM_LABEL, 36.0) { mut v =>
+        for i in 0..GRIDS.len { button(mut v, p, "g$i", GRIDS[i].0, .Plain, .Hug, FIELD_H, true, .Beam(.Open { view: "multiview", what: GRIDS[i].1.clone() })) }
+    }
+}
+
+priv fn open_row(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64, x: std.json.Value) {
+    let state = if !isocast.proto.flag(x, "shown", false) { "Opening\u{2026}" } else if isocast.proto.flag(isocast.proto.get(x, "placement"), "fullscreen", false) { "Full screen" } else { "Window" }
+    v.row_at("now", i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v =>
+        fill_text(mut v, "name", projector_label(m, x), body(), p.ink)
+        say(mut v, "state", state, body(), p.dim)
+        button(mut v, p, "close", "Close", .Quiet, .Hug, 22.0, true, .ProjectorClose(isocast.proto.text(x, "id", "")))
+    }
+}
+
+priv fn asked_open(mut m: Model, view: str, what: str) -> str {
+    let _ = update(mut m, .Beam(.Show))
+    m.beam.canvas = if view == "scene" { "clips" } else { "" }
+    params_of(update(mut m, .Beam(.Open { view: view.clone(), what: what.clone() })), "projector_open").encode()
+}
+
+test "a projector opens what was clicked where it was told to, in words each engine takes" {
+    for blood in [true, false] {
+        let m = live_model()
+        m.projector_api = true
+        m.caps = if blood { ["projector_list", "projector_set_policy", "projector_set_mode"] } else { ["projector_list"] }
+        m.projector_displays = [jo([("id", js("1")), ("name", js("Desk")), ("main", jn(true)), ("width", jn(1920u64)), ("height", jn(1080u64))]), jo([("id", js("2")), ("name", js("Wall")), ("width", jn(3840u64)), ("height", jn(2160u64))])]
+        // Only one of them knows whether a hidden projector keeps running, and the other refuses to hear of it.
+        let keep = if blood { ",\"keep_running_when_hidden\":true" } else { "" }
+        assert asked_open(mut m, "program", "") == "{\"view\":\"program\"$keep,\"fullscreen\":false}" && m.sheet is .None
+        assert asked_open(mut m, "scene", "brb") == "{\"view\":\"scene\"$keep,\"canvas\":\"clips\",\"scene\":\"brb\",\"fullscreen\":false}"
+        assert asked_open(mut m, "source", "camera") == "{\"view\":\"source\"$keep,\"source\":\"camera\",\"fullscreen\":false}"
+        assert asked_open(mut m, "multiview", "2x2") == "{\"view\":\"multiview\"$keep,\"layout\":\"2x2\",\"canvases\":[\"clips\"],\"fullscreen\":false}"
+        let _ = update(mut m, .Form(.Put { to: "beam:full", value: jn(true) }))
+        assert display_label(m) == "Desk, 1920 \u{00d7} 1080" && asked_open(mut m, "preview", "") == "{\"view\":\"preview\"$keep,\"fullscreen\":true}"
+        let _ = update(mut m, .Form(.Put { to: "beam:display", value: js("2") }))
+        assert display_label(m) == "Wall, 3840 \u{00d7} 2160" && asked_open(mut m, "preview", "") == "{\"view\":\"preview\"$keep,\"fullscreen\":true,\"display\":\"2\"}"
+        // One that's unplugged isn't asked for.
+        m.projector_displays.truncate(1)
+        assert asked_open(mut m, "preview", "") == "{\"view\":\"preview\"$keep,\"fullscreen\":true}"
+    }
+}
+
+test "the sheet lists this window's own projectors, and closes those and no others" {
+    provide { std.sys.Host } {
+        for (w0, h0) in sizes() {
+            let m = live_model()
+            m.projector_api = true
+            m.caps = ["projector_list"]
+            for (id, owner) in [("projector-1", ""), ("projector-2", "ipad"), ("projector-3", "")] { m.projectors.push(jo([("id", js(id)), ("view", js("program")), ("owner", js(owner)), ("shown", jn(true))])) }
+            let _ = update(mut m, .Beam(.Show))
+            assert [isocast.proto.text(x, "id", "") for x in own_projectors(m)] == ["projector-1", "projector-3"]
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, w0, h0)
+            settle(mut w, m, mut sh)
+            let rows = at(["app", "layer", "scrim", "center", "sheet", "rows"])
+            assert findings(w) == 0 && w.rect_of(rows.child("now").index(1)).is_some() && w.rect_of(rows.child("now").index(2)).is_none() && w.rect_of(rows.child("where").child("display")).is_none()
+            let shut = update(mut m, .Beam(.CloseAll))
+            assert shut.len() == 2 && shut[1] is .Call { method, params, .. } && method == "projector_close" && isocast.proto.text(params, "id", "") == "projector-3"
+            assert click(mut w, mut m, mut sh, rows.child("view").index(0)) && m.sheet is .None
+            // Nothing opens through an engine on another computer, and the sheet says so.
+            m.remote_engine = true
+            let _ = update(mut m, .Beam(.Show))
+            redraw(mut w, m, mut sh)
+            let sheet = at(["app", "layer", "scrim", "center", "sheet"])
+            assert w.rect_of(sheet.child("none")).is_some() && w.rect_of(rows.child("where")).is_none() && findings(w) == 0 && w.rect_of(sheet) is .Some(r) && r.h < 120.0
+            assert !call_of(update(mut m, .Beam(.Open { view: "program", what: "" })), "projector_open")
+        }
+    }
+}

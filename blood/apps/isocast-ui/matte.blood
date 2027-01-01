@@ -1,0 +1,89 @@
+/// Another source's or scene's picture as a mask: what can be one, and how it's used.
+namespace isocast_ui
+
+priv const MATTE_READS: [(str, str); 5] = [("Brightness", "luminance"), ("Opacity", "alpha"), ("Red", "red"), ("Green", "green"), ("Blue", "blue")]
+priv const MATTE_FITS: [(str, str); 4] = [("Stretch", "stretch"), ("Fit inside", "contain"), ("Fill and crop", "cover"), ("Its own size", "none")]
+/// How deep masks and scenes go inside each other before it's called a loop.
+priv const MATTE_DEEP: u64 = 16
+
+/// The numbers of a source mask.
+priv fn matte_knobs() -> Vec<Knob> {
+    [knob("threshold", "Turns at", "", 0.5, 0.0, 1.0), knob("softness", "Softness", "", 1.0, 0.0, 1.0), swept("scale", "Scale", 1.0, 0.01, 100.0, 0.01, 3.0),
+        swept("x", "Center x", 0.5, -10.0, 10.0, 0.0, 1.0), swept("y", "Center y", 0.5, -10.0, 10.0, 0.0, 1.0)]
+}
+
+/// Whether drawing `what`, as `source:ID` or `scene:ID`, takes the picture of source `id`, which then can't be masked by it.
+priv fn draws_on(m: Model, what: str, id: str, deep: u64) -> bool {
+    let (kind, at) = split_to(what)
+    if kind == "source" && at == id || deep >= MATTE_DEEP { return true }
+    if kind == "scene" { return items_draw_on(m, rows_of(look_up(m.raw, "scenes@$at"), "items"), id, deep) }
+    effects_of(m, at).any { f => isocast.proto.text(f, "kind", "") == "source_mask" && !matte_of(f).is_empty() && draws_on(m, matte_of(f), id, deep + 1) }
+}
+priv fn items_draw_on(m: Model, items: [std.json.Value], id: str, deep: u64) -> bool {
+    if deep >= MATTE_DEEP { return true }
+    items.any { it =>
+        let (source, scene) = (isocast.proto.text(it, "source", ""), isocast.proto.text(it, "scene", ""))
+        !source.is_empty() && draws_on(m, "source:$source", id, deep + 1) || !scene.is_empty() && draws_on(m, "scene:$scene", id, deep + 1) || items_draw_on(m, rows_of(it, "children"), id, deep + 1)
+    }
+}
+
+/// What masks, as `source:ID` or `scene:ID`; nothing until it's picked.
+priv fn matte_of(f: std.json.Value) -> str {
+    let (source, scene) = (isocast.proto.text(f, "mask_source", ""), isocast.proto.text(f, "mask_scene", ""))
+    if !source.is_empty() { "source:$source" } else if !scene.is_empty() { "scene:$scene" } else { "" }
+}
+
+/// What source `id` can be masked by: anything with a picture that doesn't need this one's.
+pub fn mattes(m: Model, id: str, now: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for s in rows_of(m.raw, "sources") {
+        let what = "source:${isocast.proto.text(s, "id", "")}"
+        if !sound_only(isocast.proto.text(s, "kind", "")) && !draws_on(m, what, id, 0) { out.push(Choice { label: isocast.proto.text(s, "name", title_case(isocast.proto.text(s, "id", ""))), value: js(what), on: what == now }) }
+    }
+    for s in m.scenes { let what = "scene:${s.id}"; if !draws_on(m, what, id, 0) { out.push(Choice { label: "Scene: ${s.name}", value: js(what), on: what == now }) } }
+    out
+}
+
+priv fn matte_fields(what: str) -> std.json.Value {
+    let (kind, id) = split_to(what)
+    if kind == "scene" { jo([("mask_scene", js(id)), ("mask_source", .Null)]) } else { jo([("mask_source", js(id)), ("mask_scene", .Null)]) }
+}
+
+priv fn matte_label(m: Model, what: str) -> str {
+    let (kind, id) = split_to(what)
+    if what.is_empty() { "Pick one" } else if kind == "scene" { "Scene: ${m.scene_name(id)}" } else { kind_label(m, id) }
+}
+
+priv fn matte_rows(m: Model, mut v: ui.View<Msg>, p: Pal, to: str, f: std.json.Value) {
+    side_row(mut v, p, "mask", "Mask with") { mut v => pop(mut v, p, "pick", matte_label(m, matte_of(f)), SIDE_CONTROL, "$to/mask") }
+    word_row(mut v, p, to, f, "channel", "Goes by")
+    word_row(mut v, p, to, f, "fit", "Fit")
+}
+
+test "a source is masked by anything with a picture that doesn't need its own" {
+    let m = live_model()
+    let was = m.raw.clone()
+    // The logo is masked by the camera, and one scene has the logo in it, so neither can mask the camera.
+    m.raw = isocast.proto.setup_patch(m.raw, nest("sources@logo/filters", ja([jo([("kind", js("source_mask")), ("mask_source", js("camera"))])])))
+    let all = [plain(c.value) for c in mattes(m, "camera", "")]
+    assert all == ["source:display", "source:lower", "source:bed", "scene:brb", "scene:ending"]
+    with_effect(mut m, "source_mask")
+    assert effects_of(m, "camera")[0].encode() == "{\"kind\":\"source_mask\",\"threshold\":0.5,\"softness\":1,\"scale\":1,\"x\":0.5,\"y\":0.5,\"mask_source\":\"display\",\"enabled\":false}" && sound_show(m, was)
+    let scene = put_effect(mut m, "mask", js("scene:brb"))
+    assert isocast.proto.text(scene, "mask_scene", "") == "brb" && isocast.proto.get(scene, "mask_source").is_null() && sound_show(m, was) && matte_label(m, matte_of(scene)) == "Scene: Be right back"
+    assert (choices(m, "vfx:camera/0/mask").find { c => c.on }) is .Some(c) && c.label == "Scene: Be right back"
+    let _ = put_effect(mut m, "channel", js("alpha"))
+    let _ = put_effect(mut m, "fit", js("none"))
+    let back = put_effect(mut m, "mask", js("source:lower"))
+    assert isocast.proto.text(back, "mask_source", "") == "lower" && isocast.proto.get(back, "mask_scene").is_null() && isocast.proto.text(back, "channel", "") == "alpha" && isocast.proto.text(back, "fit", "") == "none" && sound_show(m, was)
+}
+
+test "a show with nothing else to mask with says so, and one that goes round in circles ends" {
+    let m = live_model()
+    m.raw = isocast.proto.parse_json("{\"version\":1,\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":60},\"sources\":[{\"id\":\"camera\",\"kind\":\"camera\"},{\"id\":\"mic\",\"kind\":\"mic\"}],\"scenes\":[{\"id\":\"a\",\"items\":[{\"source\":\"camera\"}]}]}")?
+    let raw = m.raw.clone()
+    apply_show(mut m, raw)
+    assert !call_of(update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("source_mask") })), "apply") && m.note.contains("first")
+    m.raw = isocast.proto.parse_json("{\"sources\":[{\"id\":\"x\",\"kind\":\"image\"}],\"scenes\":[{\"id\":\"a\",\"items\":[{\"scene\":\"b\"}]},{\"id\":\"b\",\"items\":[{\"scene\":\"a\"}]}]}")?
+    assert draws_on(m, "scene:a", "x", 0)
+}

@@ -288,6 +288,8 @@ priv struct Mixer {
     opus_cursor: u64 = 0, public_from: u64 = 0, audible: bool = false,
     graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
     tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
+    stinger_cur: Option<StingerCue> = .None, stinger_next: Option<StingerCue> = .None,
+    stinger_last_changed: i64 = 0, stinger_epoch: u64 = 0,
 }
 
 priv fn pan_law(setup: isocast.proto.Setup) -> audiograph.PanLaw fails { Fault } {
@@ -425,6 +427,8 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
                 voices[i].inserts.push(.Wasm(voices[i].guests.len()))
                 voices[i].guests.push(WasmTap { order: voices[i].guests.len(), key })
             } else if vst_filter(f) {
+                // Windows returns VST3 audio six 480-frame blocks later (VST3_DELAY in vst_os.c).
+                if std.os.windows() && slot < 16 { voices[i].latency += 2880 }
                 voices[i].inserts.push(.Vst { slot, config: f.encode(), key, side: !id.is_empty() })
                 slot += 1
             } else if kind is "noise_gate" | "compressor" | "limiter" | "expander" | "upward_compressor" | "equalizer" {
@@ -1123,6 +1127,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         if dest != PROGRAM || !safe || m.cursor.to_i64() > m.floor { m.frame.silence_pending() }
         m.tail = 0.0
         m.epoch = d.epoch
+        clear_stinger_cues(mut m)
     }
     let target = audio_target(m, d, ports, dest, end, drain, final)
     let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
@@ -1152,6 +1157,9 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         }
         m.graph.process(d.epoch, 0)
         let mixed = m.graph.bus(0) ?? fail fault("program bus")
+        if !d.covered && m.stinger_cur.is_some() {
+            mix_stinger_cues(m, mut mixed)
+        }
         if (dest == PROGRAM || dest == STREAM) && !m.audible {
             for sample in mixed.samples { if sample > 0.0001 || sample < -0.0001 { m.audible = true; break } }
         }
@@ -1161,6 +1169,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
             submit_audio(b, mut route, mut aac[3+k], mut m.isos[k].frame, block, m.cursor, m.generation, ISO_AUDIO+k, d.epoch)?
         }
         m.cursor += 128
+        advance_stinger_cues(mut m)
     }
     if drain && !final { clear_align(mut m) }
     let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
@@ -1176,6 +1185,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         m.generation += 1
         m.public_from = 0
         m.cursor = 0
+        clear_stinger_cues(mut m)
         clear_align(mut m)
         m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
     }
@@ -1989,4 +1999,205 @@ test "key_used follows multi-hop sidechain chains and terminates cleanly on cycl
     c.setup.sources[1].muted = true
     sound_controls(mut d, c, [])
     assert !key_used(m, d, 1, false, false) && !key_used(m, d, 2, false, false)
+}
+
+priv struct VstDelayState {
+    // 4 slots x 6-block (2880-frame) stereo planar delay ring mimicking Windows VST3_DELAY=6.
+    ring: Vec<f32> = [],
+    pos: [u64; 4] = [0; 4],
+    next_at: [i64; 4] = [-1; 4],
+    epoch: [u64; 4] = [0; 4],
+    buffered: [u64; 4] = [0; 4],
+}
+
+priv layer VstDelaySpy(state: std.sync.Shared<std.sync.Mutex<VstDelayState>>): Host needs { Host } {
+    fn vst_pcm(id: u32, _bus: u32, epoch: u64, at: u64, _config: [u8], mut block: [f32], _side: [f32]) -> bool {
+        let s = id.to_u64()
+        if s >= 4 { return true }
+        state.with_mutex { mut st =>
+            let base = s * 2880 * 2
+            if st.epoch[s] != epoch || (st.next_at[s] >= 0 && st.next_at[s] != at.to_i64()) {
+                st.epoch[s] = epoch
+                st.pos[s] = 0
+                st.buffered[s] = 0
+            }
+            st.next_at[s] = at.to_i64() + 128
+            for j in 0u64..128 {
+                let p = st.pos[s]
+                let in_l = block[j] * 0.5f32
+                let in_r = block[128 + j] * 0.5f32
+                let out_l = if st.buffered[s] >= 2880 { st.ring[base + p * 2] } else { 0.0f32 }
+                let out_r = if st.buffered[s] >= 2880 { st.ring[base + p * 2 + 1] } else { 0.0f32 }
+                st.ring[base + p * 2] = in_l
+                st.ring[base + p * 2 + 1] = in_r
+                block[j] = out_l
+                block[128 + j] = out_r
+                st.pos[s] = (p + 1) % 2880
+                if st.buffered[s] < 2880 { st.buffered[s] += 1 }
+            }
+        }
+        true
+    }
+    ..
+}
+
+priv fn first_onset(pcm: [f32], start: u64, end: u64, thresh: f32) -> Option<u64> {
+    let hi = std.num.min(end, pcm.len())
+    for i in start..hi {
+        if pcm[i].abs() >= thresh { return .Some(i) }
+    }
+    .None
+}
+
+test "Windows VST3 6-block latency compensation aligns tone, live input and Cover transitions" {
+    let three = r#"[{"id":"a","kind":"vst3","plugin":"g.vst3"},{"id":"b","kind":"vst3","plugin":"g.vst3"},{"id":"c","kind":"vst3","plugin":"g.vst3"}]"#
+    let raw3 = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"t\",\"kind\":\"tone\",\"audio_filters\":$three}],\"recording\":{\"program\":{\"audio\":[\"t\"]}}}"
+    let raw0 = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"t","kind":"tone"}],"recording":{"program":{"audio":["t"]}}}"#
+    let s3 = isocast.proto.parse_setup(raw3)?
+    let s0 = isocast.proto.parse_setup(raw0)?
+    let m3_chk = mixer(s3, [], 0)?
+    if !std.os.windows() {
+        assert m3_chk.voices[0].latency == 0
+        return
+    }
+    assert m3_chk.voices[0].latency == 3 * 2880 && m3_chk.voices[0].comp_latency == 3 * 2880
+
+    // Cap at 16 VST3 slots (matching VST3_MAX_HOSTS).
+    let many = "["
+    for idx in 0u64..18 {
+        if idx > 0 { many.push(",") }
+        many.push("{\"id\":\"f$idx\",\"kind\":\"vst3\",\"plugin\":\"g.vst3\"}")
+    }
+    many.push("]")
+    let sm = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"t\",\"kind\":\"tone\",\"audio_filters\":$many}],\"recording\":{\"program\":{\"audio\":[\"t\"]}}}")?
+    assert mixer(sm, [], 0)?.voices[0].latency == 16 * 2880
+
+    let vst_state = std.sync.Shared.new_mutex(VstDelayState { ring: Vec.filled(4 * 2880 * 2, 0.0f32) })
+    defer std.sync.Shared.release_mutex(move vst_state)
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        provide { VstDelaySpy(vst_state) } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let ports = Vec.new_linear<Endpoint>()
+            defer close_audio(move ports)
+
+            // 1. Tone: 0 filters vs 3 chained VST3 filters (180 ms raw delay) align within 10 ms.
+            let m0 = mixer(s0, [], 0)?
+            let m3 = mixer(s3, [], 0)?
+            let d0 = Demand { epoch: 1 }; sound_controls(mut d0, isocast.control.Controller.new(s0), [])
+            let d3 = Demand { epoch: 1 }; sound_controls(mut d3, isocast.control.Controller.new(s3), [])
+            let out0: Vec<f32> = []
+            let out3: Vec<f32> = []
+            for q in 0u64..800 {
+                m0.cursor = q * 128
+                source_blocks(mut m0, d0, ports, true, false, false)?
+                let b0 = mix_block(b, mut m0, 0, d0, 0)
+                for k in 0u64..128 { out0.push(b0.samples[k]) }
+                m3.cursor = q * 128
+                source_blocks(mut m3, d3, ports, true, false, false)?
+                let b3 = mix_block(b, mut m3, 0, d3, 0)
+                for k in 0u64..128 { out3.push(b3.samples[k]) }
+            }
+            let on0 = first_onset(out0, 40000, 60000, 0.05f32) ?? { assert false; 0u64 }
+            let on3 = first_onset(out3, 40000, 60000, 0.005f32) ?? { assert false; 0u64 }
+            let diff = if on3 >= on0 { on3 - on0 } else { on0 - on3 }
+            assert diff <= 480
+
+            // 2. Live mic input + Cover on/off: 0 vs 3 VST3 filters stay aligned within 10 ms.
+            vst_state.with_mutex { mut st =>
+                for i in 0u64..4 { st.pos[i] = 0; st.next_at[i] = -1; st.epoch[i] = 0; st.buffered[i] = 0 }
+            }
+            let lraw0 = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"mic"}],"recording":{"program":{"audio":["mic"]}}}"#
+            let lraw3 = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"mic\",\"kind\":\"mic\",\"audio_filters\":$three}],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}"
+            let ls0 = isocast.proto.parse_setup(lraw0)?
+            let ls3 = isocast.proto.parse_setup(lraw3)?
+            let lm0 = mixer(ls0, [], 0)?
+            let lm3 = mixer(ls3, [], 0)?
+            let ld0 = Demand { epoch: 1 }; sound_controls(mut ld0, isocast.control.Controller.new(ls0), [])
+            let ld3 = Demand { epoch: 1 }; sound_controls(mut ld3, isocast.control.Controller.new(ls3), [])
+            assert live_lead(lm3, ld3) == lead_frames(3 * 2880) && live_lead(lm3, ld3) <= MAX_LIVE_COMP
+
+            // Build 3.0 s live PCM with distinct pulses at 0.5 s (24000), 1.4 s (67200, covered) and 2.2 s (105600).
+            let total = 144000u64
+            let pcm_in = Vec.filled(total, 0.0f32)
+            for p_at in [24000u64, 67200u64, 105600u64] {
+                for k in 0u64..4800 { pcm_in[p_at + k] = 0.4f32 }
+            }
+            let p0 = Vec.new_linear<Endpoint>(); defer close_audio(move p0)
+            let p3 = Vec.new_linear<Endpoint>(); defer close_audio(move p3)
+            let pair0 = input_pair(48000, 1, 32768, false)?
+            let pair3 = input_pair(48000, 1, 32768, false)?
+            p0.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "mic", query: "" }, pcm: .Some(pair0), state: 1 })
+            p3.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "mic", query: "" }, pcm: .Some(pair3), state: 1 })
+
+            let lout0: Vec<f32> = []
+            let lout3: Vec<f32> = []
+            let pushed = 0u64
+            let hold0 = live_hold(4096, 0, 30)
+            let hold3 = live_hold(4096, live_lead(lm3, ld3), 30)
+            for slot in 0u64..95 {
+                // Turn Cover ON at slot 36 (~1.2 s) and OFF at slot 54 (~1.8 s).
+                let cov = slot >= 36 && slot < 54
+                if cov != ld0.covered {
+                    ld0.covered = cov; ld0.epoch += 1
+                    ld3.covered = cov; ld3.epoch += 1
+                    ld0.sounds[0].active = !cov
+                    ld3.sounds[0].active = !cov
+                }
+                let due_s = samples(slot, 30)
+                while pushed + 512 + 1440 <= due_s && pushed + 512 <= total {
+                    if p0[0].pcm.take() is .Some(pa) {
+                        for bi in 0u64..4 {
+                            let at = pushed + bi * 128
+                            let blk = audiograph.Block.silence()
+                            for k in 0u64..128 { blk.samples[k] = pcm_in[at + k]; blk.samples[128 + k] = pcm_in[at + k] }
+                            capture_block(mut pa, audiograph.TimedBlock { pts: at.to_i64() * 2940, audio: blk }, 0, 0, false)?
+                        }
+                        p0[0].pcm = .Some(pa)
+                    }
+                    if p3[0].pcm.take() is .Some(pb) {
+                        for bi in 0u64..4 {
+                            let at = pushed + bi * 128
+                            let blk = audiograph.Block.silence()
+                            for k in 0u64..128 { blk.samples[k] = pcm_in[at + k]; blk.samples[128 + k] = pcm_in[at + k] }
+                            capture_block(mut pb, audiograph.TimedBlock { pts: at.to_i64() * 2940, audio: blk }, 0, 0, false)?
+                        }
+                        p3[0].pcm = .Some(pb)
+                    }
+                    pushed += 512
+                }
+                let end0 = capture_ready_end(lm0, ld0, p0, samples(slot + 1, 30).saturating_sub(hold0), true, false, false)
+                while lm0.cursor < end0 {
+                    source_blocks(mut lm0, ld0, p0, true, true, false)?
+                    let gb = mix_block(b, mut lm0, 0, ld0, 0)
+                    for k in 0u64..128 { lout0.push(gb.samples[k]) }
+                    lm0.cursor += 128
+                }
+                let end3 = capture_ready_end(lm3, ld3, p3, samples(slot + 1, 30).saturating_sub(hold3), true, false, false)
+                while lm3.cursor < end3 {
+                    source_blocks(mut lm3, ld3, p3, true, true, false)?
+                    let gb = mix_block(b, mut lm3, 0, ld3, 0)
+                    for k in 0u64..128 { lout3.push(gb.samples[k]) }
+                    lm3.cursor += 128
+                }
+            }
+            // Pulse 1 (0.5 s, uncovered) and Pulse 3 (2.2 s, post-Cover) align within 10 ms.
+            let lon0_a = first_onset(lout0, 20000, 32000, 0.05f32) ?? { assert false; 0u64 }
+            let lon3_a = first_onset(lout3, 20000, 32000, 0.005f32) ?? { assert false; 0u64 }
+            let da = if lon3_a >= lon0_a { lon3_a - lon0_a } else { lon0_a - lon3_a }
+            assert da <= 480
+            // Covered pulse at 1.4 s stays silent on both.
+            assert first_onset(lout0, 65000, 75000, 0.02f32).is_none()
+            assert first_onset(lout3, 65000, 75000, 0.005f32).is_none()
+            // Post-Cover pulse at 2.2 s returns and aligns within 10 ms.
+            let lon0_b = first_onset(lout0, 100000, 118000, 0.05f32) ?? { assert false; 0u64 }
+            let lon3_b = first_onset(lout3, 100000, 118000, 0.005f32) ?? { assert false; 0u64 }
+            let db = if lon3_b >= lon0_b { lon3_b - lon0_b } else { lon0_b - lon3_b }
+            assert db <= 480
+        }
+    }
 }

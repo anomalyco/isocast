@@ -16,7 +16,10 @@ priv enum PictureReq {
     SlideInit { slot: u64, seq: u64, id: str, first_path: str, req_w: u32, req_h: u32, disp_w: u32, disp_h: u32 },
     SlideLoad { slot: u64, seq: u64, index: u64, path: str, width: u32, height: u32, disp_w: u32, disp_h: u32 },
     SlideBlend { slot: u64, seq: u64, cur_idx: u64, next_idx: u64, step: u32, steps: u32, sig: u64 },
+    FilterAsset { slot: u64, seq: u64, lut: bool, path: str },
     ClearSlot { slot: u64 },
+    WipeImage { slot: u64, seq: u64, path: str },
+    ProbeStinger { seq: u64, path: str },
 }
 
 priv enum PictureReply {
@@ -27,6 +30,9 @@ priv enum PictureReply {
     SlideInitErr { slot: u64, seq: u64, id: str },
     SlideLoaded { slot: u64, seq: u64, index: u64, still_id: u64, opaque: bool, warning: Option<str> },
     SlideBlended { slot: u64, seq: u64, sig: u64, still_id: u64 },
+    FilterOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64,
+               lut_size: u32, lut_cols: u32, domain_min: [f32; 3], domain_max: [f32; 3], warning: Option<str> },
+    FilterErr { slot: u64, seq: u64, reason: str },
 }
 
 /// Expand local setup picture paths lexically (absolute, ~/..., or setup-dir relative)
@@ -52,10 +58,10 @@ priv fn drop_reply_still(reply: PictureReply) needs { Host } {
     match reply {
         .ImageOk { still_id, .. } | .GifFrameOk { still_id, .. } |
         .SlideInitOk { still_id, .. } | .SlideLoaded { still_id, .. } |
-        .SlideBlended { still_id, .. } => {
+        .SlideBlended { still_id, .. } | .FilterOk { still_id, .. } => {
             if still_id != 0 { Host.still_drop(still_id) }
         },
-        .ImageErr { .. } | .SlideInitErr { .. } => {},
+        .ImageErr { .. } | .SlideInitErr { .. } | .FilterErr { .. } => {},
     }
 }
 
@@ -64,6 +70,7 @@ priv fn drain_stopped_pictures(b: Bridge) needs { Host } {
     while b.pic_done.try_recv() is .Ok(reply) {
         drop_reply_still(reply)
     }
+    drain_stopped_wipes(b)
 }
 
 priv fn bgra_is_opaque(bgra: [u8]) -> bool {
@@ -307,6 +314,51 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 }
                 .Some(PictureReply.SlideBlended { slot, seq, sig, still_id })
             },
+            .FilterAsset { slot, seq, lut, path } => {
+                match try decode_filter_asset_host(path, lut, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(dec) => {
+                        if worker_stopping(b) { break }
+                        let still_id = Host.still_stage(dec.bgra.view_of(), dec.width, dec.height, true)
+                        if still_id == 0 {
+                            .Some(PictureReply.FilterErr { slot, seq, reason: "could not stage filter texture" })
+                        } else {
+                            .Some(PictureReply.FilterOk {
+                                slot, seq, width: dec.width, height: dec.height, still_id,
+                                lut_size: dec.lut_size, lut_cols: dec.lut_cols,
+                                domain_min: dec.domain_min, domain_max: dec.domain_max,
+                                warning: dec.warning,
+                            })
+                        }
+                    },
+                    .Err(e) => .Some(PictureReply.FilterErr { slot, seq, reason: e.message.clone() }),
+                }
+            },
+            .WipeImage { slot, seq, path } => {
+                let reply = match try load_picture_host(path, .None, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(loaded) => {
+                        if worker_stopping(b) { break }
+                        let w = loaded.frames[0].picture.width
+                        let h = loaded.frames[0].picture.height
+                        let bgra = loaded.frames[0].picture.to_bgra()
+                        let still_id = Host.still_stage(bgra.view_of(), w, h, true)
+                        if still_id == 0 { WipeReply.WipeErr { slot, seq } }
+                        else { WipeReply.WipeOk { slot, seq, width: w, height: h, still_id } }
+                    },
+                    .Err(_) => WipeReply.WipeErr { slot, seq },
+                }
+                if worker_stopping(b) { drop_wipe_reply_still(reply); break }
+                if b.wipe_done.try_send(reply.clone()).is_err() { drop_wipe_reply_still(reply) }
+                .None
+            },
+            .ProbeStinger { seq, path } => {
+                let dur_ms = probe_stinger_host(path, b.halt, b.pic_stop)
+                if worker_stopping(b) { break }
+                let val = match dur_ms { .Some(ms) => ms.to_i64(), .None => -1i64 }
+                b.stinger_meta.with { mut map => map.insert(path.clone(), val) }
+                b.stinger_rev.fetch_add(1u64, .Release)
+                let _ = b.wipe_done.try_send(.StingerProbed { seq, path, duration_ms: dur_ms })
+                .None
+            },
         }
         if reply_opt is .Some(reply) {
             if worker_stopping(b) {
@@ -371,6 +423,11 @@ priv struct PictureBank {
     warnings: Vec<str> = [],
     sent_warnings: Vec<str> = [],
     shuffle_seed: u64 = 1,
+    filter_slots: Vec<FilterAssetSlot> = [],
+    filter_watch: Vec<FilterSourceWatch> = [],
+    filter_owners: Vec<FilterOwnerPath> = [],
+    filter_mask_sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    filter_mask_changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
 }
 
 priv fn drop_slot_stills(mut s: PictureSlot, slot_idx: u64) needs { Host } {
@@ -404,6 +461,7 @@ priv fn close_pictures(mut bank: PictureBank) needs { Host } {
         drop_slot_stills(mut bank.slots[i], i)
         bank.slots[i].delays_ms.clear()
     }
+    close_filter_assets(mut bank)
     let w = 0u32
     let h = 0u32
     let _ = Host.still_bind(0xffff_ffffu32, 0u64, 0u64, mut w, mut h)
@@ -569,6 +627,12 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                 bank.slots[slot].still_id = still_id
                 bank.slots[slot].slide_blend_sig = sig
             },
+            .FilterOk { slot, seq, width, height, still_id, lut_size, lut_cols, domain_min, domain_max, warning } => {
+                handle_filter_ok(mut bank, slot, seq, width, height, still_id, lut_size, lut_cols, domain_min, domain_max, warning)
+            },
+            .FilterErr { slot, seq, reason } => {
+                handle_filter_err(mut bank, slot, seq, reason)
+            },
         }
     }
 }
@@ -726,15 +790,21 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
             try_send_slot_init(mut bank.slots[idx], idx, b.pic_reqs)
         }
     }
+    sync_filter_assets(mut bank, b, setup, cfg)
     if wait_initial {
         let deadline = Host.now_ticks().saturating_add(INITIAL_PICTURE_WAIT_TICKS)
-        while (bank.slots.any { s => s.in_flight || s.needs_send }) && !b.halt.load(.Acquire) {
+        while ((bank.slots.any { s => s.in_flight || s.needs_send }) ||
+               (bank.filter_slots.any { s => s.in_flight || s.needs_send })) && !b.halt.load(.Acquire) {
             drain_picture_replies(mut bank, b)
             report_pictures(b, mut bank)
             for i in 0..bank.slots.len() {
                 if bank.slots[i].needs_send { try_send_slot_init(mut bank.slots[i], i, b.pic_reqs) }
             }
-            if !(bank.slots.any { s => s.in_flight || s.needs_send }) { break }
+            for i in 0..bank.filter_slots.len() {
+                if bank.filter_slots[i].needs_send { try_send_filter_slot(mut bank.filter_slots[i], i, b.pic_reqs) }
+            }
+            if !(bank.slots.any { s => s.in_flight || s.needs_send }) &&
+               !(bank.filter_slots.any { s => s.in_flight || s.needs_send }) { break }
             let now = Host.now_ticks()
             if now >= deadline { break }
             if !Host.sleep_until(now + mediatime.TICKS_PER_SEC / 500) { break }
@@ -980,11 +1050,13 @@ priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge,
             fade_frame, fade_t,
         })
     }
+    advance_filter_assets(mut bank, mut kept, b)
     clips = move kept
 }
 
 /// Deliver pending picture error/recovery notices and non-fatal warnings to the reactor.
 priv fn report_pictures(b: Bridge, mut bank: PictureBank) needs { reactor.Reactor } {
+    report_filter_masks(b, mut bank)
     while !bank.changes.is_empty() && b.notes.len() < 64 {
         let (id, state) = bank.changes.pop_first() ?? break
         input_notice(b, id, state)
