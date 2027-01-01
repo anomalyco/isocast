@@ -2,6 +2,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#include <libproc.h>
 #include <stdint.h>
 #include <time.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -16,8 +17,8 @@ extern int32_t blood_iosurf_unbind(uint64_t);
 
 enum { Slots = 64, External = 2, FirstBank = 0xf000, Ticks = 141120000 };
 typedef struct {
-    uint32_t width, height, num, den, flags, idLen, nameLen, bundleLen;
-    uint8_t uid[512], name[512], bundle[256];
+    uint32_t width, height, num, den, flags, pid, idLen, nameLen, bundleLen, appLen;
+    uint8_t uid[512], name[512], bundle[256], app[256];
 } Device;
 typedef struct {
     uint64_t token, epoch;
@@ -43,6 +44,106 @@ static uint32_t text(NSString *s, uint8_t *dst, size_t cap) {
 }
 
 uint32_t blood_sck_permission_status(void) { return CGPreflightScreenCaptureAccess() ? 1 : 0; }
+
+/* An embedded helper and its responsible GUI process can have different PIDs.
+ * This optional Darwin entry point is unavailable on some hosts. */
+extern pid_t responsibility_get_pid_responsible_for_pid(pid_t) __attribute__((weak_import));
+
+static BOOL bundle_belongs_ns(NSString *hidden, NSString *candidate) {
+    if (!hidden.length || candidate.length < hidden.length) return NO;
+    NSRange prefix = NSMakeRange(0, hidden.length);
+    if ([candidate compare:hidden options:NSCaseInsensitiveSearch range:prefix] != NSOrderedSame)
+        return NO;
+    return candidate.length == hidden.length || [candidate characterAtIndex:hidden.length] == '.';
+}
+
+static BOOL any_bundle_belongs(NSSet<NSString *> *bundles, NSString *candidate) {
+    if (!candidate.length) return NO;
+    for (NSString *bundle in bundles) {
+        if (bundle_belongs_ns(bundle, candidate)) return YES;
+    }
+    return NO;
+}
+
+static BOOL path_is_guarded(NSString *path) {
+    if ([path hasPrefix:@"/Volumes"]) return YES;
+    NSString *home = NSHomeDirectory();
+    if (!home.length) return NO;
+    NSString *prefix = [home hasSuffix:@"/"] ? home : [home stringByAppendingString:@"/"];
+    if (![path hasPrefix:prefix]) return NO;
+    NSString *rest = [path substringFromIndex:prefix.length];
+    NSArray<NSString *> *protectedDirs = @[
+        @"Desktop", @"Documents", @"Downloads",
+        @"Library/Mobile Documents", @"Library/CloudStorage"
+    ];
+    for (NSString *dir in protectedDirs) {
+        if ([rest isEqualToString:dir] || [rest hasPrefix:[dir stringByAppendingString:@"/"]])
+            return YES;
+    }
+    return NO;
+}
+
+static NSString *enclosing_bundle_id(pid_t pid, NSSet<NSString *> *checkBundles, BOOL *matchedHidden) {
+    if (pid <= 0) return nil;
+    char buf[PROC_PIDPATHINFO_MAXSIZE];
+    int n = proc_pidpath(pid, buf, sizeof(buf));
+    if (n <= 0) return nil;
+    NSString *path = [[NSString alloc] initWithBytes:buf length:(size_t)n encoding:NSUTF8StringEncoding];
+    if (!path.length) return nil;
+    NSString *nearest = nil;
+    NSString *cur = path.stringByDeletingLastPathComponent;
+    for (int depth = 0; depth < 32 && cur.length > 1; ++depth) {
+        NSString *ext = cur.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"app"] || [ext isEqualToString:@"xpc"] ||
+            [ext isEqualToString:@"appex"] || [ext isEqualToString:@"bundle"]) {
+            if (!path_is_guarded(cur)) {
+                NSString *bid = [NSBundle bundleWithPath:cur].bundleIdentifier;
+                if (bid.length) {
+                    if (!nearest && [ext isEqualToString:@"app"]) nearest = bid;
+                    if (matchedHidden && checkBundles.count && any_bundle_belongs(checkBundles, bid))
+                        *matchedHidden = YES;
+                }
+            }
+        }
+        NSString *next = cur.stringByDeletingLastPathComponent;
+        if ([next isEqualToString:cur]) break;
+        cur = next;
+    }
+    return nearest;
+}
+
+static NSString *effective_bundle_id(SCRunningApplication *app) {
+    if (!app) return @"";
+    if (app.bundleIdentifier.length) return app.bundleIdentifier;
+    return enclosing_bundle_id(app.processID, nil, NULL) ?: @"";
+}
+
+/* Check the process's own bundle identifier and its enclosing .app/.xpc/.appex/.bundle
+ * directories only; never walk parent PIDs, so apps launched from a hidden terminal or
+ * editor stay capturable. */
+static BOOL app_bundle_is_hidden(pid_t pid, NSString *directBundle, NSSet<NSString *> *bundles) {
+    if (!bundles.count) return NO;
+    if (any_bundle_belongs(bundles, directBundle)) return YES;
+    BOOL hit = NO;
+    enclosing_bundle_id(pid, bundles, &hit);
+    return hit;
+}
+
+static BOOL parse_window_uid(NSString *uid, CGWindowID *outId) {
+    if (![uid hasPrefix:@"window:"]) return NO;
+    NSString *rest = [uid substringFromIndex:7];
+    if (!rest.length || rest.length > 10) return NO;
+    uint64_t val = 0;
+    for (NSUInteger i = 0; i < rest.length; ++i) {
+        unichar c = [rest characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+        val = val * 10 + (uint64_t)(c - '0');
+        if (val > UINT32_MAX) return NO;
+    }
+    if (val == 0) return NO;
+    *outId = (CGWindowID)val;
+    return YES;
+}
 
 static SCShareableContent *content(void) {
     if (!CGPreflightScreenCaptureAccess()) return nil;
@@ -89,17 +190,26 @@ int32_t blood_sck_list_devices(Device *out, size_t cap) {
             refresh(d, mode ? CGDisplayModeGetRefreshRate(mode) : 0);
             if (mode) CGDisplayModeRelease(mode);
         }
+        pid_t own = getpid(), owner = own;
+        if (responsibility_get_pid_responsible_for_pid)
+            owner = responsibility_get_pid_responsible_for_pid(own);
         for (SCWindow *w in content().windows) {
             if (!w.windowID || w.windowLayer != 0 || CGRectIsEmpty(w.frame)) continue;
+            SCRunningApplication *app = w.owningApplication;
+            if (!app || app.processID <= 0 || app.processID == own ||
+                (owner > 0 && app.processID == owner)) continue;
             if (n >= cap) return -3;
             Device *d = out + n++;
             *d = (Device){0};
             d->flags = 2;
+            d->pid = (uint32_t)app.processID;
             NSString *uid = [@"window:" stringByAppendingString:@(w.windowID).stringValue];
-            NSString *name = w.title.length ? w.title : w.owningApplication.applicationName;
+            NSString *name = w.title.length ? w.title : app.applicationName;
+            NSString *bundle = effective_bundle_id(app);
             d->idLen = text(uid, d->uid, sizeof d->uid);
             d->nameLen = text(name, d->name, sizeof d->name);
-            d->bundleLen = text(w.owningApplication.bundleIdentifier, d->bundle, sizeof d->bundle);
+            d->bundleLen = text(bundle, d->bundle, sizeof d->bundle);
+            d->appLen = text(app.applicationName, d->app, sizeof d->app);
             d->width = (uint32_t)ceil(w.frame.size.width);
             d->height = (uint32_t)ceil(w.frame.size.height);
             refresh(d, 60);
@@ -380,77 +490,98 @@ void blood_sck_close(uint64_t key) {
     }
 }
 
-/* An embedded helper and its responsible GUI process can have different PIDs.
- * This optional Darwin entry point is unavailable on some hosts. */
-extern pid_t responsibility_get_pid_responsible_for_pid(pid_t) __attribute__((weak_import));
-
 static SCContentFilter *filterFor(SCShareableContent *list, NSString *uid, BOOL window,
-                                  BOOL excludeSelf, NSSet<NSString *> *bundles) {
+                                  BOOL excludeSelf, NSSet<NSString *> *bundles,
+                                  NSString *expectedOwner, uint32_t expectedPid) {
     pid_t own = getpid(), owner = own;
     if (excludeSelf && responsibility_get_pid_responsible_for_pid)
         owner = responsibility_get_pid_responsible_for_pid(own);
-    NSMutableSet *excluded = [NSMutableSet set];
+    if (window) {
+        CGWindowID target = 0;
+        if (!parse_window_uid(uid, &target)) return nil;
+        SCWindow *matched = nil;
+        NSUInteger hits = 0;
+        for (SCWindow *w in list.windows) {
+            if (w.windowID != target) continue;
+            matched = w;
+            ++hits;
+        }
+        if (hits != 1 || !matched || matched.windowLayer != 0 || CGRectIsEmpty(matched.frame))
+            return nil;
+        SCRunningApplication *app = matched.owningApplication;
+        if (!app || app.processID <= 0) return nil;
+        if (excludeSelf && (app.processID == own || (owner > 0 && app.processID == owner)))
+            return nil;
+        if (app_bundle_is_hidden(app.processID, app.bundleIdentifier, bundles))
+            return nil;
+        if (expectedPid != 0 && (uint32_t)app.processID != expectedPid) return nil;
+        if (expectedOwner.length) {
+            NSString *actual = effective_bundle_id(app);
+            if (!actual.length || [expectedOwner caseInsensitiveCompare:actual] != NSOrderedSame)
+                return nil;
+        }
+        return [[SCContentFilter alloc] initWithDesktopIndependentWindow:matched];
+    }
+
+    NSMutableSet<NSNumber *> *excluded = [NSMutableSet set];
     if (excludeSelf) {
         [excluded addObject:@(own)];
         if (owner > 0) [excluded addObject:@(owner)];
     }
     for (SCRunningApplication *app in list.applications) {
-        for (NSString *bundle in bundles) {
-            if (app.bundleIdentifier.length && [bundle caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame)
-                [excluded addObject:@(app.processID)];
-        }
+        if (app_bundle_is_hidden(app.processID, app.bundleIdentifier, bundles) && app.processID > 0)
+            [excluded addObject:@(app.processID)];
     }
-    NSMutableArray *hidden = [NSMutableArray array];
+    NSMutableArray<SCRunningApplication *> *hidden = [NSMutableArray array];
     for (SCRunningApplication *app in list.applications) {
         pid_t pid = app.processID;
-        pid_t parent = excluded.count && responsibility_get_pid_responsible_for_pid ?
+        pid_t resp = excluded.count && responsibility_get_pid_responsible_for_pid ?
             responsibility_get_pid_responsible_for_pid(pid) : pid;
-        if ([excluded containsObject:@(pid)] || [excluded containsObject:@(parent)]) {
+        if ([excluded containsObject:@(pid)] || [excluded containsObject:@(resp)]) {
             [hidden addObject:app];
             [excluded addObject:@(pid)];
         }
     }
-    if (window) {
-        for (SCWindow *w in list.windows) {
-            if (![uid isEqualToString:[@"window:" stringByAppendingString:@(w.windowID).stringValue]]) continue;
-            SCRunningApplication *app = w.owningApplication;
-            if (!app || [excluded containsObject:@(app.processID)] ||
-                (app.bundleIdentifier.length && [bundles containsObject:app.bundleIdentifier])) return nil;
-            return [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
-        }
-    } else {
-        for (SCDisplay *d in list.displays)
-            if ([uid isEqualToString:@(d.displayID).stringValue]) {
-                if (bundles.count) {
-                    // A PID denylist becomes unsafe when an excluded app
-                    // relaunches. Only admit processes in this snapshot.
-                    NSMutableArray *visible = [NSMutableArray array];
-                    for (SCRunningApplication *app in list.applications)
-                        if (app.bundleIdentifier.length && ![excluded containsObject:@(app.processID)])
-                            [visible addObject:app];
-                    if (!visible.count) return nil;
-                    return [[SCContentFilter alloc] initWithDisplay:d includingApplications:visible exceptingWindows:@[]];
-                }
-                return [[SCContentFilter alloc] initWithDisplay:d excludingApplications:hidden exceptingWindows:@[]];
+    for (SCDisplay *d in list.displays)
+        if ([uid isEqualToString:@(d.displayID).stringValue]) {
+            if (bundles.count) {
+                // A PID denylist becomes unsafe when an excluded app
+                // relaunches. Only admit processes in this snapshot.
+                NSMutableArray *visible = [NSMutableArray array];
+                for (SCRunningApplication *app in list.applications)
+                    if (app.bundleIdentifier.length && ![excluded containsObject:@(app.processID)])
+                        [visible addObject:app];
+                if (!visible.count) return nil;
+                return [[SCContentFilter alloc] initWithDisplay:d includingApplications:visible exceptingWindows:@[]];
             }
-    }
+            return [[SCContentFilter alloc] initWithDisplay:d excludingApplications:hidden exceptingWindows:@[]];
+        }
     return nil;
 }
 
 int32_t blood_sck_open(const uint8_t *device, size_t len, uint32_t width, uint32_t height,
                        uint32_t num, uint32_t den, uint32_t format, uint16_t capacity, uint64_t epoch,
                        uint32_t window, uint32_t excludeSelf, uint32_t cursor,
-                       const uint8_t *excluded, size_t bytes, uint64_t *key) {
+                       const uint8_t *excluded, size_t bytes,
+                       const uint8_t *expectedOwner, size_t expectedOwnerLen,
+                       uint32_t expectedPid, uint64_t *key) {
     @autoreleasepool {
         if (!key || !len || !num || num > INT32_MAX || !den || !width || !height ||
             !capacity || capacity > Slots) return -2;
+        if ((bytes && !excluded) || (expectedOwnerLen && !expectedOwner)) return -2;
         SCShareableContent *list = content();
         if (!list) return -4;
         NSString *uid = [[NSString alloc] initWithBytes:device length:len encoding:NSUTF8StringEncoding];
-        NSString *ids = [[NSString alloc] initWithBytes:excluded length:bytes encoding:NSUTF8StringEncoding];
-        if (!uid || !ids) return -2;
-        NSSet *bundles = bytes ? [NSSet setWithArray:[ids componentsSeparatedByString:@"\n"]] : [NSSet set];
-        SCContentFilter *filter = filterFor(list, uid, window, excludeSelf, bundles);
+        NSString *ids = bytes ? [[NSString alloc] initWithBytes:excluded length:bytes encoding:NSUTF8StringEncoding] : @"";
+        NSString *ownerStr = expectedOwnerLen ? [[NSString alloc] initWithBytes:expectedOwner length:expectedOwnerLen encoding:NSUTF8StringEncoding] : @"";
+        if (!uid || !ids || !ownerStr) return -2;
+        NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+        if (bytes) {
+            for (NSString *entry in [ids componentsSeparatedByString:@"\n"]) {
+                if (entry.length) [bundles addObject:entry];
+            }
+        }
+        SCContentFilter *filter = filterFor(list, uid, window, excludeSelf, bundles, ownerStr, expectedPid);
         if (!filter) return -1;
         SCStreamConfiguration *cfg = [SCStreamConfiguration new];
         cfg.width = width;

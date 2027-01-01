@@ -1,0 +1,251 @@
+namespace isocastd_core
+
+priv fn cover_state_path(s: Server) -> str {
+    "${s.book.dir}.cover.json"
+}
+
+priv fn cover_mediaio_detail(err: mediaio.Error) -> str {
+    match err {
+        .NotFound => "not found",
+        .AlreadyExists => "already exists",
+        .PermissionDenied => "permission denied",
+        .NotPermitted => "not permitted",
+        .NoSpace => "no space left on device",
+        .FileTooLarge => "file too large",
+        .ReadOnly => "read-only filesystem",
+        .IsSymlink => "path is a symlink",
+        .NotRegularFile => "path is not a regular file",
+        .Disconnected => "storage disconnected",
+        .InvalidHandle => "invalid handle",
+        .InvalidArg => "invalid path",
+        .Io { code } => "I/O error $code",
+    }
+}
+
+priv fn cover_save_warning(path: str, detail: str) -> str {
+    "couldn't save cover state; the picture or microphone mute may differ after a restart: $path: $detail"
+}
+
+priv fn remove_cover_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => if info.kind is .Dir { return .Some(cover_save_warning(path, "path is a directory")) },
+        .Err(e) => if e.kind is .NotFound { return .None } else { return .Some(cover_save_warning(path, e.kind.message())) },
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => .None,
+        .Err(e) => if e.kind is .NotFound { .None } else { .Some(cover_save_warning(path, e.kind.message())) },
+    }
+}
+
+priv fn persist_cover(kept: str, c: isocast.control.CoverState) -> Option<str> needs { std.sys.Fs, mediaio.Storage } {
+    if c.on {
+        let body = isocast.proto.object([
+            ("since", isocast.proto.value(c.since)),
+            ("revision", isocast.proto.value(c.revision)),
+            ("reason", isocast.proto.string(c.reason)),
+        ]).encode()
+        return match try mediaio.Storage.write_atomic(kept, body, 0o600) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(cover_save_warning(kept, cover_mediaio_detail(e))),
+        }
+    }
+    for path in ["$kept.partial", kept.clone()] {
+        if remove_cover_path(path) is .Some(msg) { return .Some(msg) }
+    }
+    .None
+}
+
+priv fn attach_cover_warning(mut s: Server, mut out: isocast.control.Outcome, msg: str) {
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
+        ("message", isocast.proto.string("cover: $msg")),
+    ]))
+    if out.reply is .Immediate(text) && !text.is_empty() {
+        let reply = std.json.Value.parse(text) ?? return
+        let result = isocast.proto.get(reply, "result")
+        if !result.is_object() { return }
+        let warnings = isocast.proto.items(isocast.proto.get(result, "warnings"))
+        warnings.push(isocast.proto.string(msg))
+        result = assigned(result, "warnings", isocast.proto.array(warnings))
+        out.reply = .Immediate(isocast.proto.success(isocast.proto.get(reply, "id"), result))
+    }
+}
+
+priv fn apply_cover_persist(mut s: Server, mut out: isocast.control.Outcome, c: isocast.control.CoverState)
+    needs { std.sys.Fs, mediaio.Storage } {
+    if persist_cover(cover_state_path(s), c) is .Some(msg) {
+        attach_cover_warning(mut s, mut out, msg)
+    }
+}
+
+priv fn read_cover_file(path: str) -> (bool, str) needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => (true, std.text.from_utf8_slice(bytes.view_of()) ?? ""),
+        .Err(e) => if e.kind is .NotFound { (false, "") } else { (true, "") },
+    }
+}
+
+priv fn read_cover_state(path: str) -> Option<str> needs { std.sys.Fs } {
+    let (found_partial, partial_text) = read_cover_file("$path.partial")
+    if found_partial { return .Some(partial_text) }
+    let (found, text) = read_cover_file(path)
+    if found { return .Some(text) }
+    .None
+}
+
+priv fn restore_cover(mut s: Server) needs { Host, std.sys.Fs } {
+    let .Some(raw) = read_cover_state(cover_state_path(s)) else { return }
+    let value = std.json.Value.parse(raw) ?? .Null
+    let since = isocast.proto.number(value, "since", 0)
+    if since == 0 { since = Host.wall() }
+    let rev = isocast.proto.number(value, "revision", 1)
+    if rev == 0 { rev = 1 }
+    s.ctl.cover = isocast.control.CoverState {
+        on: true,
+        epoch: 1,
+        restored: true,
+        since,
+        revision: rev,
+        reason: isocast.proto.text(value, "reason", ""),
+    }
+    s.demand.covered = true
+    s.demand.epoch = 2
+}
+
+priv fn cover_test_server(setup_json: str) -> Server fails { isocast.proto.RpcError } {
+    let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.json",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: "/book/setup", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(),
+        roots: isocast.library.Roots.new(), ready: true }
+    let setup = isocast.proto.parse_setup(setup_json)?
+    Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+}
+
+test "cover persistence warns without failing live cover, retries on repeat and restores closed" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let base = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"blue","kind":"color","color":"#2030ee"},{"id":"mic","kind":"tone"}],"scenes":[{"id":"safe","items":[{"source":"blue"}]}],"cover":{"scene":"safe"},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}}"##
+        let s = cover_test_server(base)?
+        let kept = cover_state_path(s)
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        // First On under storage fault: Cover engages live and reports a warning rather than an RPC error.
+        mediaio.SimControl.configure(.{ no_space_after: .Some(0) })
+        let req_on = isocast.proto.Request { id: isocast.proto.value(1u64), method: "cover",
+            params: isocast.proto.parse_json(r#"{"on":true,"reason":"private"}"#)? }
+        let out1 = isocast.control.handle_rpc(mut s.ctl, person, req_on, 0, 1000)
+        assert s.ctl.cover.on && s.ctl.cover.revision == 1 && s.ctl.cover.since == 1000 && s.ctl.cover.reason == "private"
+        apply_cover_persist(mut s, mut out1, s.ctl.cover)
+        assert out1.reply is .Immediate(r1) && r1.contains("\"changed\":true") && r1.contains("couldn't save cover state")
+        assert out1.events.any { ev => ev.kind == "warning" && ev.json.contains("cover: couldn't save cover state") }
+        assert (try mediaio.SimControl.crash_snapshot(kept, [])).is_err()
+
+        // Repeat On while still obstructed keeps the warning without changing revision, since or reason.
+        let req_retry = isocast.proto.Request { id: isocast.proto.value(2u64), method: "cover",
+            params: isocast.proto.parse_json(r#"{"on":true,"reason":"other"}"#)? }
+        let out2 = isocast.control.handle_rpc(mut s.ctl, person, req_retry, 0, 2000)
+        assert out2.effects.len() == 1 && out2.effects[0] is .PersistCover(_)
+        assert !(out2.events.any { ev => ev.kind == "cover_changed" })
+        assert s.ctl.cover.revision == 1 && s.ctl.cover.since == 1000 && s.ctl.cover.reason == "private"
+        apply_cover_persist(mut s, mut out2, s.ctl.cover)
+        assert out2.reply is .Immediate(r2) && r2.contains("\"changed\":false") && r2.contains("couldn't save cover state")
+
+        // Once storage recovers, repeat On persists cleanly with no warning.
+        mediaio.SimControl.configure(.{})
+        let out3 = isocast.control.handle_rpc(mut s.ctl, person, req_retry, 0, 3000)
+        apply_cover_persist(mut s, mut out3, s.ctl.cover)
+        assert out3.reply is .Immediate(r3) && r3.contains("\"changed\":false") && !r3.contains("warnings")
+        let saved = mediaio.SimControl.crash_snapshot(kept, [])?
+        std.sys.Fs.make_dir_all("/book")?
+        std.sys.Fs.write(kept, saved)?
+
+        // Restart restores covered state with saved metadata.
+        let restarted = cover_test_server(base)?
+        restore_cover(mut restarted)
+        assert restarted.ctl.cover.on && restarted.ctl.cover.restored && restarted.demand.covered
+        assert restarted.ctl.cover.since == 1000 && restarted.ctl.cover.revision == 1 && restarted.ctl.cover.reason == "private"
+
+        // Torn state file and partial file both fail closed on restart.
+        std.sys.Fs.write(kept, b"{\"since\":")?
+        let torn = cover_test_server(base)?
+        restore_cover(mut torn)
+        assert torn.ctl.cover.on && torn.ctl.cover.restored && torn.demand.covered
+        std.sys.Fs.remove(kept)?
+        std.sys.Fs.write("$kept.partial", b"{")?
+        let partial = cover_test_server(base)?
+        restore_cover(mut partial)
+        assert partial.ctl.cover.on && partial.ctl.cover.restored && partial.demand.covered
+
+        // Off clears both partial and main files; failed removal warns until removed.
+        let req_off = isocast.proto.Request { id: isocast.proto.value(3u64), method: "cover",
+            params: isocast.proto.parse_json(r#"{"on":false}"#)? }
+        let out_off = isocast.control.handle_rpc(mut partial.ctl, person, req_off, 0, 4000)
+        apply_cover_persist(mut partial, mut out_off, partial.ctl.cover)
+        assert out_off.reply is .Immediate(ro) && ro.contains("\"changed\":true") && !ro.contains("warnings")
+        assert !(std.sys.Fs.exists("$kept.partial") ?? true) && !(std.sys.Fs.exists(kept) ?? true)
+        let clean = cover_test_server(base)?
+        restore_cover(mut clean)
+        assert !clean.ctl.cover.on && !clean.demand.covered
+
+        // Failed Off removal (obstructed by a directory) warns on Off and repeat Off until cleared.
+        let s2 = cover_test_server(base)?
+        let _ = isocast.control.handle_rpc(mut s2.ctl, person, req_on, 0, 5000)
+        std.sys.Fs.make_dir_all(kept)?
+        let off_fail = isocast.control.handle_rpc(mut s2.ctl, person, req_off, 0, 6000)
+        apply_cover_persist(mut s2, mut off_fail, s2.ctl.cover)
+        assert off_fail.reply is .Immediate(rf1) && rf1.contains("\"changed\":true") && rf1.contains("couldn't save cover state")
+        assert off_fail.events.any { ev => ev.kind == "warning" && ev.json.contains("cover: couldn't save cover state") }
+        let off_retry = isocast.control.handle_rpc(mut s2.ctl, person, req_off, 0, 7000)
+        apply_cover_persist(mut s2, mut off_retry, s2.ctl.cover)
+        assert off_retry.reply is .Immediate(rf2) && rf2.contains("\"changed\":false") && rf2.contains("couldn't save cover state")
+        std.sys.Fs.remove(kept)?
+        let off_ok = isocast.control.handle_rpc(mut s2.ctl, person, req_off, 0, 8000)
+        apply_cover_persist(mut s2, mut off_ok, s2.ctl.cover)
+        assert off_ok.reply is .Immediate(rf3) && rf3.contains("\"changed\":false") && !rf3.contains("warnings")
+    }
+}
+
+test "cover protects bound data keys and vst3 parameters from restricted callers while covered" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let base = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"blue","kind":"color","color":"#2030ee"},{"id":"music","kind":"media","files":["/a.wav"],"audio_filters":[{"id":"fx","kind":"vst3","plugin":"/x.vst3"}]},{"id":"mic","kind":"tone","audio_filters":[{"id":"fx","kind":"vst3","plugin":"/x.vst3"}]},{"id":"txt","kind":"text","data":"cover.title"}],"scenes":[{"id":"safe","items":[{"source":"blue"},{"source":"music"},{"source":"txt"}]}],"cover":{"scene":"safe"},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["music","mic"]}}}"##
+        let s = cover_test_server(base)?
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"cover.title":"Safe","other.key":"A"}}"#)?)?
+        s.ctl.cover.on = true
+        // Restricted callers cannot mutate or delete Cover-bound keys, but unrelated keys still work.
+        assert (try data_rpc(mut s, mcp, "data_set", isocast.proto.parse_json(r#"{"values":{"cover.title":"Changed"}}"#)?)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try data_rpc(mut s, mcp, "data_delete", isocast.proto.parse_json(r#"{"keys":["cover.title"]}"#)?)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert s.data.get("cover.title") == .Some("\"Safe\"")
+        let _ = data_rpc(mut s, mcp, "data_set", isocast.proto.parse_json(r#"{"values":{"other.key":"B"}}"#)?)?
+        assert s.data.get("other.key") == .Some("\"B\"")
+        // Local person keeps full control.
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"cover.title":"Updated"}}"#)?)?
+        assert s.data.get("cover.title") == .Some("\"Updated\"")
+        // Restricted caller cannot tweak VST3 params on a Cover audio source while covered.
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let cover_vst = isocast.proto.parse_json(r#"{"source":"music","filter":"fx","param_id":1,"value":0.5}"#)?
+        assert (try vst_rpc(mut s, mut out, false, "vst3_set_param", cover_vst)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Unrelated audio source reaches the platform check rather than Cover denial.
+        let mic_vst = isocast.proto.parse_json(r#"{"source":"mic","filter":"fx","param_id":1,"value":0.5}"#)?
+        assert (try vst_rpc(mut s, mut out, false, "vst3_set_param", mic_vst)) is .Err(e) && e.code == isocast.proto.UNSUPPORTED
+    }
+}
+test "local MIDI can still adjust cover audio while covered; unauthenticated OSC cannot mutate cover data" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let base = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"blue","kind":"color","color":"#2030ee"},{"id":"music","kind":"media","files":["/a.wav"],"audio":{"muted":false,"gain_db":0}},{"id":"deck","kind":"text","data":"slides.index"}],"scenes":[{"id":"safe","items":[{"source":"blue"},{"source":"music"},{"source":"deck"}]}],"cover":{"scene":"safe"},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["music"]}}}"##
+        let s = cover_test_server(base)?
+        s.net.controls.allow = ["/isocast/slides/next"]
+        s.ctl.cover.on = true
+        // Local MIDI retains full control over Cover break music mute and gain.
+        assert show_action(mut s, "/isocast/audio/music/mute", .Some(1.0), "", true)
+        assert s.ctl.setup.sources[1].muted
+        assert show_action(mut s, "/isocast/audio/music/gain", .Some(0.5), "", true)
+        assert (s.ctl.setup.sources[1].gain_db - (-24.0)).abs() < 0.01
+        // Unauthenticated OSC cannot advance slides.index while bound in Cover, but works when uncovered.
+        assert !show_action(mut s, "/isocast/slides/next", .None, "", false)
+        assert s.data.get("slides.index").is_none()
+        s.ctl.cover.on = false
+        assert show_action(mut s, "/isocast/slides/next", .None, "", false)
+        assert s.data.get("slides.index") == .Some("1")
+    }
+}

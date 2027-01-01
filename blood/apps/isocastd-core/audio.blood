@@ -14,8 +14,8 @@ priv fn vst_filter(row: std.json.Value) -> bool {
         !isocast.proto.text(row, "plugin", "").is_empty()
 }
 
-priv fn sidechains(rows: Vec<std.json.Value>) -> Vec<str> {
-    let keys: Vec<str> = []
+priv fn sidechains(rows: Vec<std.json.Value>, extras: Vec<str>) -> Vec<str> {
+    let keys = extras.clone()
     for row in rows {
         if !isocast.proto.flag(row, "enabled", true) { continue }
         for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
@@ -27,11 +27,11 @@ priv fn sidechains(rows: Vec<std.json.Value>) -> Vec<str> {
     keys
 }
 
-priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plugins: Vec<str>) {
+priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Vec<WasmSpec>) {
     let selected = on_air(c)
     let cover_scene = isocast.proto.text(c.setup.cover, "scene", "")
     let raw = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
-    let keys = sidechains(raw)
+    let keys = sidechains(raw, wasm_keys(filters))
     let program = isocast.proto.get(isocast.proto.get(c.setup.raw, "recording"), "program")
     let names = isocast.proto.strings(isocast.proto.get(program, "audio"))
     let iso = isocast.control.iso_inputs(c.setup)
@@ -44,12 +44,7 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plu
         let item = raw[i]
         let offset = isocast.proto.get(isocast.proto.get(item, "audio"), "offset_ms").as_f64() ?? 0.0
         let gain_db = src.gain_db
-        let slot = 32u32
-        for f in isocast.proto.items(isocast.proto.get(item, "audio_filters")) {
-            let kind = isocast.proto.text(f, "kind", "")
-            if !isocast.proto.flag(f, "enabled", true) { continue }
-            if (try kind.split_once("/")) is .Ok(pair) && enabled_plugins.contains(pair.before) { slot = k.to_u32() }
-        }
+        let slot = if (filters.any { f => f.source == src.id && f.conflict.is_empty() }) { k.to_u32() } else { 32u32 }
         let gain = std.f64.pow(10.0, std.num.clamp(gain_db, -120.0, 24.0)/20.0).to_f32()
         let routing = isocast.proto.get(item, "audio")
         let mode = isocast.proto.text(routing, "monitor", "off")
@@ -83,49 +78,6 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, enabled_plu
             offset: (std.num.clamp(offset, -10000.0, 10000.0)*48.0).to_i64(),
             hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true }
         k += 1
-    }
-}
-
-priv fn open_filters(setup: isocast.proto.Setup, cfg: Settings) needs { Host, std.sys.Fs } fails { Fault } {
-    let index = 0u32
-    let iso = isocast.control.iso_inputs(setup)
-    let filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
-    for src in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
-        let kind = isocast.proto.text(src, "kind", "")
-        if !sound_kind(kind) { continue }
-        for filter in isocast.proto.items(isocast.proto.get(src, "audio_filters")) {
-            if !isocast.proto.flag(filter, "enabled", true) { continue }
-            let name = isocast.proto.text(filter, "kind", "")
-            let pair = name.split_once("/") ?? continue
-            if !cfg.enabled_plugins.contains(pair.before) { continue }
-            let dir = "${cfg.plugins}/${pair.before}/code"
-            let ext = manifest_at(dir) ?? fail fault("audio_filters: invalid installed component")
-            let .Some(i) = (ext.filters.find_index { f => isocast.proto.text(f, "id", "") == pair.after }) else { continue }
-            let module = isocast.proto.text(ext.filters[i], "component", "")
-            let path = "$dir/$module"
-            let info = std.sys.Fs.stat(path) ?? fail fault("audio_filters: cannot locate $name")
-            if !(info.kind is .File) || info.len > 16777216 { fail fault("audio_filters: component exceeds 16 MiB") }
-            let data = std.sys.Fs.read(path) ?? fail fault("audio_filters: cannot read $name")
-            let schema = isocast.proto.get(ext.filters[i], "params")
-            let values: Vec<(str, std.json.Value)> = []
-            if schema is .Object { keys, .. } {
-                for j in 0..keys.len() {
-                    let key = keys.get(j)
-                    let field = isocast.proto.get(filter, key)
-                    let value = if field.is_null() { isocast.proto.get(isocast.proto.get(schema, key), "default") } else { field.clone() }
-                    values.push((key.clone(), value))
-                }
-            }
-            let params = isocast.proto.object(values).encode()
-            if !Host.filter_open(index, data, params) { fail fault("audio_filters: cannot configure $name") }
-            // A stateful guest processing private samples must never feed
-            // its delay line back into a public bus after Cover.
-            if filtered && iso.contains(isocast.proto.text(src, "id", "")) && !Host.filter_open(index+32, data, params) {
-                fail fault("audio_filters: cannot configure ISO $name")
-            }
-            break
-        }
-        index += 1
     }
 }
 
@@ -298,9 +250,10 @@ priv fn raw_delay_clear(mut rd: RawDelay) {
     rd.front_abs = .None
 }
 
-priv enum Insert { Gain(f32), Builtin { index: u64, key: Option<u64> }, Suppress(u64), Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
+priv enum Insert { Gain(f32), Builtin { index: u64, key: Option<u64> }, Suppress(u64), Wasm(u64), Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
 
 priv struct Voice {
+    guests: Vec<WasmTap> = [],
     iso_raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     inserts: Vec<Insert> = [], raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     audible: bool = false, processed: bool = false, keys: Vec<u64> = [],
@@ -330,6 +283,7 @@ priv fn pin_iso(mut tr: IsoAudio, stereo: bool) -> bool {
 }
 
 priv struct Mixer {
+    wasm_role: u8 = 0, wasm_serial: u64 = 0,
     filtered: bool = false, vst_warned: bool = false, isos: Vec<IsoAudio> = [], epoch: u64 = 0,
     opus_cursor: u64 = 0, public_from: u64 = 0, audible: bool = false,
     graph: audiograph.Engine, frame: audiograph.Framer, cursor: u64 = 0, generation: u64 = 1,
@@ -430,10 +384,10 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
             sig.push("$kind:$fid|")
             let id = isocast.proto.text(f, "sidechain_source", "")
             // A missing or self key is silent, never a self compressor.
-            let key: Option<u64> = if (kind == "compressor" || vst_filter(f)) && !id.is_empty() {
+            let key: Option<u64> = if (kind == "compressor" || vst_filter(f) || kind.contains("/")) && !id.is_empty() {
                 .Some(voices.find_index { v => v.name == id && id != name } ?? 32)
             } else { .None }
-            if key is .Some(k) && k < voices.len() && !voices[i].keys.contains(k) { voices[i].keys.push(k) }
+            if !kind.contains("/") && key is .Some(k) && k < voices.len() && !voices[i].keys.contains(k) { voices[i].keys.push(k) }
             if kind == "gain" {
                 let db = setting(f, "gain_db", 0.0, -30.0, 30.0)?
                 voices[i].inserts.push(.Gain(std.f32.pow(10.0, db/20.0)))
@@ -446,6 +400,9 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
                 if filtered { voices[i].private_suppressors.push(sup.clone()) }
                 voices[i].suppressors.push(sup)
                 voices[i].latency += DENOISE_LATENCY
+            } else if kind.contains("/") {
+                voices[i].inserts.push(.Wasm(voices[i].guests.len()))
+                voices[i].guests.push(WasmTap { order: voices[i].guests.len(), key })
             } else if vst_filter(f) {
                 voices[i].inserts.push(.Vst { slot, config: f.encode(), key, side: !id.is_empty() })
                 slot += 1
@@ -464,20 +421,7 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
             if depth > 64 { fail fault("audio_filters: at most 64 inserts per input") }
         }
         voices[i].sup_sig = sig
-        if voices[i].latency > 0 {
-            let comp = if voices[i].live { std.num.min(voices[i].latency, MAX_LIVE_COMP) } else { voices[i].latency }
-            voices[i].comp_latency = comp
-            let n = lead_frames(comp) / 128
-            voices[i].pub_align.prime = Vec.filled(n, audiograph.Block.silence())
-            voices[i].pub_align.prime.clear()
-            if filtered {
-                voices[i].iso_align.prime = Vec.filled(n, audiograph.Block.silence())
-                voices[i].iso_align.prime.clear()
-            }
-            if !voices[i].live {
-                voices[i].raw_delay.blocks = Vec.filled(n, audiograph.Block.silence())
-            }
-        }
+        if voices[i].latency > 0 { set_latency(mut voices[i], filtered) }
     }
     let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: depth.to_u16(), delay_frames: 4096 }
     let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
@@ -682,6 +626,12 @@ priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bo
 priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool,
     vod_only: bool, end_limit: Option<u64>) needs { Host } fails { Fault } {
     for j in 0..m.voices.len() {
+        source_voice_block(mut m, j, d, ports, running, disk, local, vod_only, end_limit)?
+    }
+}
+
+priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool,
+    vod_only: bool, end_limit: Option<u64>) needs { Host } fails { Fault } {
         let ctl = d.sounds[j]
         let device = m.voices[j].live && m.voices[j].external > 32
         let at = m.cursor.to_i64()
@@ -701,7 +651,7 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
             m.voices[j].processed = false
             m.voices[j].raw = raw
             m.voices[j].audible = public
-            continue
+            return
         }
 
         // Latency-bearing filter chain: read ahead by lead = align_up_128(comp_latency)
@@ -804,7 +754,7 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
                 }
 
                 if need_filter_pub {
-                    let epoch_changed = !m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch
+                    let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch)
                     let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
                     m.voices[j].pub_align.prime.clear()
                     m.voices[j].pub_align.reset = need_prime
@@ -831,7 +781,7 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
 
             m.voices[j].processed = false
             m.voices[j].audible = public
-            continue
+            return
         }
 
         // Live voices (mic, system audio, app audio, browser, SRT) keep public and private
@@ -865,7 +815,7 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
 
         if want_pub {
             m.voices[j].active = true
-            let epoch_changed = !m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch
+            let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch)
             let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
             m.voices[j].pub_align.prime.clear()
             m.voices[j].pub_align.reset = need_prime
@@ -888,18 +838,13 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
 
         m.voices[j].processed = false
         m.voices[j].audible = public
-    }
 }
 
 priv fn run_chain(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32, at: u64, mut block: audiograph.Block)
     needs { Host, reactor.Reactor } {
-    let ctl = d.sounds[j]
-    if ctl.filter < 32 {
-        Host.filter_pcm(if bus == 5 { ctl.filter+32 } else { ctl.filter }, mut block.samples[0..128])
-        if !m.voices[j].live { for i in 0u64..128 { block.samples[i+128] = block.samples[i] } }
-    }
-    for insert in m.voices[j].inserts {
-        match insert {
+    for n in 0..m.voices[j].inserts.len() {
+        match m.voices[j].inserts[n] {
+            .Wasm(index) => wasm_insert(b.wasm, mut m, j, index, d, bus, at, mut block),
             .Gain(gain) => { for i in 0u64..256 { block.samples[i] *= gain } },
             .Builtin { index, key } => {
                 let detector = block.clone()
@@ -925,6 +870,8 @@ priv fn run_chain(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32, at: u64,
                 }
             },
             .Vst { slot, config, key, side } => {
+                // Feed mixers never share VST3 buses with outputs.
+                if m.wasm_role != 0 { continue }
                 let key_block = audiograph.Block.silence()
                 if bus != 5 && side && key is .Some(k) && public_key(m, d, k) {
                     key_block = m.voices[k].raw.clone()
@@ -1036,7 +983,7 @@ priv fn filter_voice(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) needs
         let k = m.voices[j].keys[i]
         if public_key(m, d, k) { filter_voice(b, mut m, k, d, bus) }
     }
-    if !m.voices[j].inserts.is_empty() || d.sounds[j].filter < 32 {
+    if !m.voices[j].inserts.is_empty() {
         let wet = inserts(b, mut m, j, d, bus)
         m.voices[j].raw = wet
     }
@@ -1123,6 +1070,7 @@ priv fn audio_target(m: Mixer, d: Demand, ports: Vec<Endpoint>, dest: u64, end: 
 
 priv fn clear_align(mut m: Mixer) {
     for v in mut m.voices {
+        for tap in mut v.guests { tap.public.next_abs = .None; tap.private.next_abs = .None; tap.pub_fade = false; tap.iso_fade = false }
         v.pub_align.next_abs = .None
         v.pub_align.prime.clear()
         v.iso_align.next_abs = .None
@@ -1252,7 +1200,7 @@ test "a keyed compressor ducks after source filters, never from a muted or cover
         let c = isocast.control.Controller.new(setup)
         let m = mixer(setup, [], 0)?
         let d = Demand {}
-        assert audio_ports(setup).len() == 1
+        assert audio_ports(setup, []).len() == 1
         for j in 0u64..5 {
             c.cover.on = j == 1
             c.setup.sources[1].muted = j == 3

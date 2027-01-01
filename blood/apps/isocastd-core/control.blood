@@ -5,9 +5,10 @@ priv const HEARTBEAT_US: u64 = 2000000
 priv struct Client {
     heartbeat_at: u64 = 0,
     frame_epoch: u64 = 0, frame_started: bool = false, snap_peer: u64 = 0, snap_bytes: u64 = 0,
-    remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
+    remote: bool = false, restricted: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
     pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, deferred: Vec<u8> = [], drop: bool = false, pending: bool = false }
 priv struct Server {
+    wasm_status: Vec<std.json.Value> = [],
     upload: UploadCalls = UploadCalls {},
     run_path: str = "", run: RunStamp = RunStamp { started: 0, pid: 0 },
     engine_started_ms: u64 = 0, governor_steps: u64 = 0, data_writes: u64 = 0,
@@ -19,8 +20,11 @@ priv struct Server {
     vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
+    binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false,
     ingress: Inputs = Inputs {},
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0, snap_next: u64 = 0,
+    inv: InventoryCache = InventoryCache {}, os_cache: OsProbeCache = OsProbeCache {},
+    pending_manifests: PendingManifests = PendingManifests {},
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
     staged: std.json.Value = .Null,
@@ -37,11 +41,11 @@ priv struct Server {
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
     buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "",
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
-    held: Vec<str> = [], book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
+    held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
-    link: Option<Uplink> = .None, key: secrets.Secret, incident: Option<isocast.proto.Incident> = .None,
+    link: Option<Uplink> = .None, key: secrets.Secret, pins: CredentialPins = CredentialPins {}, incident: Option<isocast.proto.Incident> = .None,
 }
 
 priv fn queue(mut s: Server, client: u64, text: str) {
@@ -62,10 +66,15 @@ priv fn save_manifest(m: isocast.proto.Manifest) needs { mediaio.Storage } fails
     atomic(isocast.proto.manifest_path(m), isocast.proto.manifest_json(m))?
 }
 
-priv fn answer_start(mut s: Server, ok: bool, reason: str) {
+priv fn answer_start(mut s: Server, ok: bool, reason: str) needs { Host, std.sys.Fs, mediaio.Storage } {
     if s.starting.take() is .Some(pending) {
         let (client, text) = pending
-        if ok { queue(mut s, client, text) }
+        if ok {
+            retry_final_manifests(mut s)
+            let session_id = if s.ctl.session is .Some(cur) { cur.manifest.session.clone() } else { "" }
+            let final_reply = annotate_split_reply(text, unresolved_manifest_errors(s.pending_manifests, session_id))
+            queue(mut s, client, final_reply)
+        }
         else {
             let obj = isocast.proto.parse_json(text) ?? .Null
             queue(mut s, client, isocast.proto.failure(isocast.proto.get(obj, "id"),
@@ -88,9 +97,12 @@ priv fn persist_setup(mut s: Server, json: str) needs { Host, std.sys.Fs, mediai
     if s.page_files_dirty {
         s.page_files_dirty = (try atomic("${s.book.dir}/browser-files.json", std.json.encode(s.page_files))).is_err()
     }
+    if s.binding_grants_dirty {
+        s.binding_grants_dirty = (try atomic("${s.book.dir}/data-bindings.json", std.json.encode(s.binding_grants))).is_err()
+    }
     let saved = (try atomic(s.cfg.setup, json)).is_ok()
     let collection = (try save_collection(s)).is_ok()
-    s.setup_retry = if saved && collection && !s.page_files_dirty { 0u64 } else { Host.wall()+500 }
+    s.setup_retry = if saved && collection && !s.page_files_dirty && !s.binding_grants_dirty { 0u64 } else { Host.wall()+500 }
 }
 
 priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
@@ -98,6 +110,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     let manifest_failed = false
     let setup_failed = false
     let unsaved = false
+    let delivery = isocast.control.Outcome { reply: out.reply.clone(), events: out.events.clone() }
     for effect in out.effects {
         match effect {
             .SaveSetupAtomic { json, .. } => {
@@ -124,6 +137,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.plan.roots_dirty = true
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
+                prune_hotkey_holds(mut s)
+                refresh_hotkeys(mut s, false)
             },
             .StartEngine => { s.pinned = true; s.idle_until = 0; s.engine_retry_at = 0; s.engine_retry_step = 0; s.engine_warned = "" },
             .StopEngine => { s.pinned = false; s.idle_until = 0 },
@@ -226,11 +241,14 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 if m.status == "recording" {
                     if s.demand.running { s.dirty = true }
                     else if (try save_manifest(m)).is_err() { unsaved = true }
-                } else if (try save_manifest(m)).is_err() {
-                    let errors = isocast.proto.items(isocast.proto.get(s.ctl.last, "errors"))
-                    errors.push(isocast.proto.string("Failed to save the final recording manifest; check free space and folder permissions"))
-                    s.ctl.last = isocast.proto.merge_patch(s.ctl.last, isocast.proto.object([("errors", isocast.proto.array(errors))]))
-                    manifest_failed = true
+                } else {
+                    let saved = save_final_manifest(mut s, m)
+                    retry_final_manifests(mut s)
+                    let pending_errs = unresolved_manifest_errors(s.pending_manifests, m.session)
+                    if !saved || !pending_errs.is_empty() {
+                        s.ctl.last = merge_manifest_errors(s.ctl.last, pending_errs)
+                        manifest_failed = true
+                    }
                 }
             },
             .PauseRecording(_) => s.demand.paused = true,
@@ -265,16 +283,13 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                         s.cover_edges.push((s.demand.epoch, c.on, take.manifest.take_index, idx))
                     }
                 }
-                let kept = "${s.book.dir}.cover.json"
-                if c.on {
-                    if (try atomic(kept, isocast.proto.object([("since", isocast.proto.value(c.since)), ("revision", isocast.proto.value(c.revision)),
-                        ("reason", isocast.proto.string(c.reason))]).encode())).is_err() { unsaved = true }
-                    if !unsaved && s.demand.running && out.reply is .Immediate(text) && !text.is_empty() {
-                        await_draw(mut s, client, text)
-                    }
-                } else { std.sys.Fs.remove(kept) ?? () }
+                apply_cover_persist(mut s, mut delivery, c)
+                if c.on && s.demand.running && delivery.reply is .Immediate(text) && !text.is_empty() {
+                    await_draw(mut s, client, text)
+                }
                 s.levels = [Level {}; 32]
             },
+            .PersistCover(c) => apply_cover_persist(mut s, mut delivery, c),
             .SetDebug(debug) => s.demand.debug = debug.enabled,
             .StoreSecret { key, account } => {
                 if account == current_account(s) { s.key.wipe(); s.key = secrets.Secret.new(key); if s.env_key { s.env_key = false; s.keys_sig = "" }; s.account = account.clone() }
@@ -287,11 +302,11 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 } else if unsaved { queue(mut s, dest, manifest_error(json)) }
                 else { queue(mut s, dest, json) }
             },
-            .Exit => { flush_showing(mut s); s.demand.portrait = false; s.pinned = false; s.idle_until = 0; s.exit = true },
+            .Exit => { flush_showing(mut s); clear_hotkey_holds(mut s); s.demand.portrait = false; s.pinned = false; s.idle_until = 0; s.exit = true },
             _ => {},
         }
     }
-    if out.reply is .Immediate(text) && !(s.showing.any { job => job.peer == client && job.text == text }) &&
+    if delivery.reply is .Immediate(text) && !(s.showing.any { job => job.peer == client && job.text == text }) &&
         !(s.starting is .Some(pending) && pending.0 == client && pending.1 == text) &&
         !(s.splitting is .Some(cut) && cut.0 == client && cut.1 == text) {
         let reply = if unsaved { manifest_error(text) } else { text.clone() }
@@ -302,8 +317,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
         }
         queue(mut s, client, reply)
     }
-    for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
-    ws_observe_events(mut s, out.events)
+    queue_events(mut s, delivery.events)
+    ws_observe_events(mut s, delivery.events)
     fence_inputs(mut s)
     s.demand.revision = s.ctl.revision
     let staged = isocast.proto.text(s.staged, "vertical", "")
@@ -311,7 +326,8 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     s.demand.preview = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.preview }
     s.demand.scene = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
     s.demand.vertical = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.vertical } ?? (if isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "vertical"), "follow_main", true) { s.demand.scene } else { s.ctl.setup.scenes.find_index { row => row.id == s.ctl.setup.active_scene } ?? 0 })
-    sound_controls(mut s.demand, s.ctl, enabled_plugin_ids(s))
+    sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
+    apply_hotkey_holds(mut s)
     program_watch(mut s, false, false)
     mic_watch(mut s, false)
     remember_hidden(mut s)
@@ -429,7 +445,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         canceled.status = "failed"
         canceled.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
         canceled.errors.push("Stopped before the scheduled split")
-        if (try save_manifest(canceled)).is_err() { report.warnings.push("Could not save canceled split manifest") }
+        if !save_final_manifest(mut s, canceled) { report.warnings.push("Could not save canceled split manifest; retrying") }
     }
     for inc in m.video_recovery.incidents {
         if inc.scope == "output" && inc.state == "ended_early" {
@@ -462,6 +478,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         if !s.ctl.shutdown_requested && (s.ctl.setup.sources.any { src => src.kind == "browser" }) {
             s.idle_until = Host.wall()+1000
         }
+        retry_final_manifests(mut s)
         notify(mut s, .RecordingStopped(report))?
     }
 }
@@ -507,7 +524,7 @@ priv fn message(mut s: Server, msg: Notice)
             }
             let out = isocast.control.Outcome { reply: .Immediate("") }
             isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
-            for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+            queue_events(mut s, out.events)
         },
         .Unplugged(failed) => s.unplugged = failed,
         .Pointer(take) => {
@@ -541,19 +558,20 @@ priv fn message(mut s: Server, msg: Notice)
             if vertical != s.rates.vertical || iso != s.rates.iso { s.governor_steps += 1 }
             s.rates = Rates { vertical, iso }
         },
+        .Warning { bytes, len } => daemon_warning(mut s, std.text.from_utf8_lossy(bytes[0..len])),
         .VstBypass => {
             s.vst_bypassed = true
             let out = isocast.control.Outcome { reply: .Immediate("") }
             isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
                 ("message", isocast.proto.string("VST3 bypassed: helper unavailable, failed or timed out"))]))
-            for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+            queue_events(mut s, out.events)
         },
         .Warn { bytes, len } => {
             let text = std.text.from_utf8_lossy(bytes[0..len])
             let out = isocast.control.Outcome { reply: .Immediate("") }
             isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
                 ("message", isocast.proto.string(text))]))
-            for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+            queue_events(mut s, out.events)
         },
         .Audible(sound) => program_watch(mut s, true, sound),
         .Restored { take, index, number } => restored(mut s, take, index, number),
@@ -674,7 +692,7 @@ priv fn message(mut s: Server, msg: Notice)
                     let out = isocast.control.Outcome { reply: .Immediate("") }
                     isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
                         ("message", isocast.proto.string(detail))]))
-                    for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+                    queue_events(mut s, out.events)
                 }
             }
             finished(mut s, false, 0, [Counts {}; 18], detail)?
@@ -868,7 +886,7 @@ priv enum DispatchResult { Handled { replied: bool }, Deferred, Failed(isocast.p
 
 priv fn authorize_client_method(s: Server, peer: u64, scope: u64, caller: isocast.proto.Caller, req: isocast.proto.Request)
     -> Option<isocast.proto.RpcError> {
-    if s.clients[peer].remote {
+    if req.client_id != 0 && peer < s.clients.len() && s.clients[peer].remote {
         let .Some(access) = s.clients[peer].access else { return .Some(isocast.proto.denied("remote: method not permitted")) }
         let policy = if req.method == "vst3_list" { isocast.remote.Policy.Vst3List(isocast.proto.flag(req.params, "rescan", false)) } else { isocast.remote.Policy.MethodOnly }
         if !access.may_call(s.remote.db, req.method, policy) ||
@@ -896,79 +914,7 @@ priv fn dispatch_hotkeys_input(
     caller: isocast.proto.Caller, req: isocast.proto.Request, line: str,
 ) needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs,
     mediaio.Storage } fails { Fault } {
-    if (try isocast.proto.check_params(.HotkeysInput, req.params)) is .Err(e) {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
-        return
-    }
-    let keys = isocast.library.normalize_chord(isocast.proto.text(req.params, "keys", "")) catch { err => {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, library_error(err))) }
-        return
-    } }
-    let phase = isocast.proto.text(req.params, "phase", "")
-    if phase != "press" && phase != "release" {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("phase: expected press or release"))) }
-        return
-    }
-    let parsed = isocast.library.parse_configured_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"))
-    if phase == "release" {
-        // Always release the held chord first so a profile switch cannot leave it stuck.
-        s.held.retain { chord => chord != keys }
-        let .Some(hit) = find_hotkey_binding(parsed.bindings, keys) else {
-            if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(false))]))) }
-            return
-        }
-        if isocast.library.is_hold_action(hit.0) {
-            if !req.notification {
-                queue(mut s, id, isocast.proto.failure(req.id, unavailable("action: ${hit.0} binding is preserved; hold/release mute override requires daemon held_sources state")))
-            }
-            return
-        }
-        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))) }
-        return
-    }
-    let .Some(hit) = find_hotkey_binding(parsed.bindings, keys) else {
-        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(false))]))) }
-        return
-    }
-    if s.held.contains(keys) {
-        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))) }
-        return
-    }
-    let steps = resolve_hotkey_requests(s, hit.0, hit.1) catch { err => {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) })) }
-        return
-    } }
-    for step in steps {
-        let check_req = isocast.proto.Request { id: req.id.clone(), method: step.0.clone(), params: step.1.clone(),
-            by: req.by.clone(), notification: req.notification, client_id: id }
-        if authorize_client_method(s, peer, scope, caller, check_req) is .Some(err) {
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) })) }
-            return
-        }
-    }
-    for i in 0..steps.len() {
-        let is_last = i + 1 == steps.len()
-        let sub = isocast.proto.Request { id: req.id.clone(), method: steps[i].0.clone(), params: steps[i].1.clone(),
-            by: req.by.clone(), notification: req.notification, client_id: id }
-        let queued_json = if is_last && !req.notification {
-            isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))
-        } else { "" }
-        match dispatch_request(mut s, mut io, id, peer, scope, caller, sub, line, true, queued_json)? {
-            .Deferred => return,
-            .Failed(err) => {
-                if !req.notification {
-                    queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
-                }
-                return
-            },
-            .Handled { replied } => {
-                if is_last {
-                    if !s.held.contains(keys) { s.held.push(keys.clone()) }
-                    if !replied && !queued_json.is_empty() { queue(mut s, id, queued_json) }
-                }
-            },
-        }
-    }
+    dispatch_focused_hotkey(mut s, mut io, id, peer, scope, caller, req, line)?
 }
 
 priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
@@ -982,6 +928,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     } }
     req.client_id = id
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
+    if !(caller is .LocalPerson { .. }) { s.clients[peer].restricted = true }
     if s.clients[peer].remote {
         let .Some(access) = s.clients[peer].access else { s.clients[peer].drop = true; return }
         let pin = isocast.remote.Fingerprint.parse(s.clients[peer].remote_id) ?? { s.clients[peer].drop = true; return }
@@ -992,39 +939,42 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             return
         }
     }
+    let hold_release = req.method == "hotkeys_input" && is_hold_release_request(s, req.params)
     let scope = s.clients[peer].scope
     if scope != 0 {
-        let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else { s.clients[peer].drop = true; return }
+        let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else {
+            if hold_release {
+                dispatch_hotkeys_input(mut s, mut io, id, peer, scope, caller, req, line)?
+                return
+            }
+            s.clients[peer].drop = true
+            return
+        }
         let ext = s.extensions[k]
         let grants = ext.manifest.permissions.methods
-        caller = .Plugin { id: ext.manifest.id.clone(), scopes: grants.clone() }
-        if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
-            queue(mut s, id, isocast.proto.failure(req.id, err))
-            return
+        caller = .Plugin { id: ext.manifest.id.clone(), scopes: grants.clone(), limits: isocast.proto.InstallLimits { data_read: ext.manifest.permissions.data_read.clone() } }
+        if !hold_release {
+            if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
+                queue(mut s, id, isocast.proto.failure(req.id, err))
+                return
+            }
         }
         if req.method == "list_projects" {
             let rows: Vec<std.json.Value> = []
             if !ext.recordings.is_empty() && !s.project_path.is_empty() &&
                 (ext.root == s.project_root || ext.roots.contains(canonical_root_path(s.project_root))) {
-                let info = project_info(s.project_path)
-                let project = isocast.proto.text(info, "id", "")
-                let takes: Vec<isocast.proto.Manifest> = []
-                for file in mediaio.Storage.list_dir(s.project_path) ?? [] {
-                    if !(file.kind is .File) || !file.name.ends_with(".session.json") { continue }
-                    let data = std.sys.Fs.read_text("${s.project_path}/${file.name}") ?? continue
-                    let m = std.json.decode<isocast.proto.Manifest>(data) ?? continue
-                    if m.session == project && !(m.files.any { f => has_separator(f.path) || f.path == ".." }) { takes.push(m) }
-                }
-                rows.push(project_row(s.project_path, project, std.path.file_name_in(std.path.host_flavor(), s.project_path) ?? "", takes))
+                if plugin_project_row(s.project_path) is .Some(row) { rows.push(row) }
             }
             queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("projects", isocast.proto.array(rows))])))
             return
         }
     }
     if req.method == "hotkeys_input" {
-        if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
-            return
+        if !hold_release {
+            if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
+                if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
+                return
+            }
         }
         dispatch_hotkeys_input(mut s, mut io, id, peer, scope, caller, req, line)?
         return
@@ -1136,7 +1086,7 @@ priv fn dispatch_request(
         }
     }
     let privacy_notes: Vec<str> = []
-    caller = prepare_install(s, caller, mut req, mut privacy_notes) catch { e => {
+    caller = prepare_install_live(s, caller, mut req, mut privacy_notes) catch { e => {
         if hotkey { return .Failed(e) }
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
         return .Handled { replied: true }
@@ -1214,7 +1164,8 @@ priv fn dispatch_request(
     let prior = if idle_preview && (reopen_method(req.method) || (req.method == "start" && supplied_setup)) {
         output_spec(s.ctl.setup)
     } else { std.json.Value.Null }
-    if req.method == "devices" || req.method == "init_setup" { refresh_inventory(mut s) }
+    if req.method == "devices" && dispatch_devices(mut s, id, req, !(caller is .LocalPerson { .. } | .LocalMcp { .. })) { return .Handled { replied: true } }
+    if req.method == "init_setup" { refresh_inventory_if_stale(mut s) }
     let tick = command_tick(mut s, req.method)
     let imported: Vec<SrtSecret> = []
     defer wipe_srt(mut imported)
@@ -1244,6 +1195,9 @@ priv fn dispatch_request(
     let prior_srt: Option<isocast.control.Controller> = if !imported.is_empty() { .Some(s.ctl.clone()) } else { .None }
     let old_keys = s.ctl.keys.clone()
     let before_pages = if source_edits.is_empty() { [] } else { browser_file_keys(s.book.collection, s.ctl.setup.raw) }
+    let before_bindings_raw = s.ctl.setup.raw.clone()
+    let before_bindings_col = s.book.collection.clone()
+    let before_grants = s.binding_grants.clone()
     let out = isocast.control.Outcome { reply: .Immediate("") }
     let canvas = isocast.proto.text(req.params, "canvas", "main")
     if req.method == "take" && canvas == "vertical" {
@@ -1319,6 +1273,7 @@ priv fn dispatch_request(
     } else { out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall()) }
     if prior_srt is .Some(before) && (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         for entry in imported {
+            if saved_secret(s, entry.account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, entry.account, prev.expose()) }
             if !persist_secret(s, entry.account, entry.key, false) {
                 s.ctl = before.clone()
                 let err = wrong_state("srt: cannot save passphrase")
@@ -1327,6 +1282,7 @@ priv fn dispatch_request(
                 return .Handled { replied: true }
             }
         }
+        for entry in imported { pin_credential(mut s.pins, entry.account, entry.key.expose()) }
         s.account = ""
         s.keys_sig = ""
     }
@@ -1335,6 +1291,7 @@ priv fn dispatch_request(
         let account = match effect { .StoreSecret { account, .. } | .ClearSecret(account) => account.clone(), _ => continue }
         let secret = if effect is .StoreSecret { key, .. } { secrets.Secret.new(key) } else { secrets.Secret.new([]) }
         defer secret.wipe()
+        if saved_secret(s, account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, account, prev.expose()) }
         if !persist_secret(s, account, secret, clear) {
             s.ctl.keys = old_keys
             let err = isocast.proto.invalid(key_save_error(s, req.params))
@@ -1342,6 +1299,7 @@ priv fn dispatch_request(
             queue(mut s, id, isocast.proto.failure(req.id, err))
             return .Handled { replied: true }
         }
+        if !clear { pin_credential(mut s.pins, account, secret.expose()) }
     }
     if req.method == "engine" && isocast.proto.flag(req.params, "running", false) && !(out.reply is .Immediate(text) && text.contains("\"error\"")) {
         s.pinned = true
@@ -1380,6 +1338,9 @@ priv fn dispatch_request(
     // filters and event envelope without replaying them to existing clients.
     if req.method == "watch" && out.reply is .Immediate(raw) &&
         isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result").is_object() {
+        if caller is .Plugin { scopes, .. } && !isocast.library.may_call(scopes, "get") {
+            out.reply = .Immediate(isocast.proto.success(req.id, isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision))])))
+        }
         if s.clients[peer].remote { s.clients[peer].heartbeat_at = micros() + HEARTBEAT_US }
         for old in s.previous_abnormal {
             let launch = isocast.proto.text(old, "launch", "")
@@ -1431,18 +1392,29 @@ priv fn dispatch_request(
     }
     if hotkey { out.reply = .Immediate(queued_json.clone()) }
     let person = caller is .LocalPerson { .. }
-    if !hotkey && !person && out.reply is .Immediate(raw) && raw.contains("@") && raw.contains("://") {
+    if !hotkey && !person && out.reply is .Immediate(raw) && raw.contains("://") {
         let msg = std.json.Value.parse(raw) ?? .Null
         let result = isocast.proto.get(msg, "result")
-        if !result.is_null() { out.reply = .Immediate(isocast.proto.success(req.id, shared_browser_data(result))) }
+        if !result.is_null() { out.reply = .Immediate(isocast.proto.success(req.id, redact_shared_value(result))) }
     }
-    if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) &&
-        remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits, before_pages) {
-        s.page_files_dirty = true
+    if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
+        if remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits, before_pages) {
+            s.page_files_dirty = true
+        }
+        if s.book.collection == before_bindings_col && req.method != "library_import" && req.method != "library_import_obs" && req.method != "library_create" {
+            if remember_binding_grants(mut s.binding_grants, s.book.collection, before_bindings_raw, s.ctl.setup.raw, caller) {
+                s.binding_grants_dirty = true
+            }
+        }
     }
     if (try handle(mut s, id, out)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }
         s.ctl = before
+        if !same_binding_grants(s.binding_grants.view_of(), before_grants.view_of()) {
+            s.binding_grants = before_grants
+            save_binding_grants(mut s)
+        }
+        if s.binding_grants_dirty && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
         let err = isocast.proto.invalid(scrub(s, e.message))
         if hotkey { return .Failed(err) }
         if !req.notification {
@@ -1450,6 +1422,7 @@ priv fn dispatch_request(
         }
         return .Handled { replied: true }
     }
+    if s.binding_grants_dirty && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
     sync_key(mut s)
     s.scene_tick = 0
     .Handled { replied: !hotkey || !queued_json.is_empty() }

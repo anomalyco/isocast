@@ -294,80 +294,22 @@ priv fn check_filename(mut out: Vec<Problem>, settings: std.json.Value, path: st
     }
 }
 
-pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false) }
+pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false, true) }
 
-// Ignore an unchanged legacy template before it consumes a problem slot.
-// Recording starts still use full validation.
+// Ignore unchanged legacy templates and legacy scenes before they consume a problem slot.
+pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true, true) }
 
-pub const MAX_SCENE_NESTING: u32 = 8
-
-priv fn collect_scene_targets(items_val: std.json.Value, ids: Vec<str>, mut out: Vec<u64>) {
-    let stack = items(items_val)
-    while (try stack.pop()) is .Ok(it) {
-        if get(it, "scene").as_str() is .Some(target) {
-            if (ids.find_index { id => id == target }) is .Some(idx) {
-                if !out.contains(idx) { out.push(idx) }
-            }
-        }
-        for ch in items(get(it, "children")) { stack.push(ch.clone()) }
+// Recording starts run full validation for active settings and check scene complexity
+// only for the scenes that will actually be shown.
+pub fn validate_shown(s: Setup, shown: Vec<(str, str)>) -> Vec<Problem> {
+    let out = validate_setup(s, s, false, false)
+    for pair in shown {
+        check_scene_into(mut out, s, pair.0, pair.1, MAX_SCENE_LAYERS)
     }
+    out
 }
 
-/// Check every scene for cycles and nesting deeper than MAX_SCENE_NESTING (8)
-/// in O(V + E) time using deduplicated adjacency lists and memoized DFS.
-pub fn check_scene_graph(scenes: Vec<std.json.Value>) -> Option<(str, str)> {
-    let n = scenes.len()
-    if n == 0 { return .None }
-    let ids: Vec<str> = [text(sc, "id", "") for sc in scenes]
-    let edges: Vec<Vec<u64>> = []
-    for i in 0..n {
-        let out: Vec<u64> = []
-        collect_scene_targets(get(scenes[i], "items"), ids, mut out)
-        edges.push(out)
-    }
-    let state: Vec<u8> = Vec.filled(n, 0u8)
-    let depth: Vec<u32> = Vec.filled(n, 0u32)
-    let call: Vec<(u64, u64)> = []
-    for root in 0..n {
-        if state[root] != 0 { continue }
-        state[root] = 1
-        call.push((root, 0))
-        while !call.is_empty() {
-            let top = call.len() - 1
-            let frame = call[top]
-            let v = frame.0
-            let ei = frame.1
-            if ei < edges[v].len() {
-                call[top] = (v, ei + 1)
-                let w = edges[v][ei]
-                if state[w] == 1 {
-                    return .Some((ids[v].clone(), "nested scene cycle"))
-                } else if state[w] == 0 {
-                    state[w] = 1
-                    call.push((w, 0))
-                } else {
-                    let cand = depth[w].saturating_add(1)
-                    if cand > depth[v] { depth[v] = cand }
-                }
-            } else {
-                if (try call.pop()).is_err() { break }
-                state[v] = 2
-                if depth[v] > MAX_SCENE_NESTING {
-                    return .Some((ids[v].clone(), "scenes nest more than $MAX_SCENE_NESTING deep"))
-                }
-                if !call.is_empty() {
-                    let p = call[call.len() - 1].0
-                    let cand = depth[v].saturating_add(1)
-                    if cand > depth[p] { depth[p] = cand }
-                }
-            }
-        }
-    }
-    .None
-}
-pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true) }
-
-priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
+priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bool) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if s.version != 1 { issue(mut out, "version", "expected 1") }
     if s.name.is_empty() { issue(mut out, "name", "expected a setup name") }
@@ -443,6 +385,7 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
     let sounds = [src.id.clone() for src in s.sources if src.kind is "tone" | "media" | "browser" | "srt" | "mic" | "microphone" |
         "audio_input" | "system_audio" | "desktop_audio" | "desktop" | "application_audio" | "app_audio"]
     for source in items(get(s.raw, "sources")) {
+        validate_window_selector(mut out, source, text(source, "id", ""))
         check_audio_filters(mut out, source, sounds)
         if unsafe_srt_source(source) { issue(mut out, "sources.srt", "use a plaintext URL or the separate local listener") }
         let zoom = get(source, "mouse_zoom")
@@ -496,9 +439,7 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
             if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
         }
     }
-    if check_scene_graph(items(get(s.raw, "scenes"))) is .Some((bad, why)) {
-        issue(mut out, "scenes.$bad", why)
-    }
+    if check_all_scenes { validate_scene_limits(mut out, s, before, edit) }
     if (try cover_media(s)) is .Err(e) { issue(mut out, "cover.scene", e.message) }
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
     if !s.preview_scene.is_empty() && !scenes.contains(s.preview_scene) { issue(mut out, "preview_scene", "unknown scene") }
@@ -602,13 +543,29 @@ priv fn validate_stream(mut out: Vec<Problem>, s: std.json.Value, path: str) {
     if codec != "h264" && !(codec == "hevc" && path == "stream" && server.starts_with("srt://")) {
         issue(mut out, "$path.codec", "expected h264, or hevc for a main SRT stream")
     }
-    for field in ["passphrase", "pbkeylen", "encryption", "crypto"] {
-        if !get(s, field).is_null() { issue(mut out, "$path.$field", "use the SRT server URL and stream_key_set separately") }
+    let dest = path.ends_with(".destinations")
+    if s is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let field = keys.get(i)
+            if field is "passphrase" | "pbkeylen" | "encryption" | "crypto" {
+                if !get(s, field).is_null() { issue(mut out, "$path.$field", "use the SRT server URL and stream_key_set separately") }
+            } else if is_stream_credential_field(field) {
+                issue(mut out, "$path.$field", "credential field not permitted in stream settings; use stream_key_set separately")
+            }
+        }
     }
-    if !get(s, "server").is_null() && !valid_server(server) && !(path.ends_with(".destinations") && destination_url(server)) {
+    if !get(s, "server").is_null() && !valid_server(server) && !(dest && destination_url(server)) {
         issue(mut out, "$path.server", "expected an RTMP, RTMPS or loopback SRT server URL without credentials")
     }
     let reconnect = get(s, "reconnect")
+    if !dest && reconnect is .Object { keys: rkeys, .. } {
+        for i in 0..rkeys.len() {
+            let rk = rkeys.get(i)
+            if is_stream_credential_field(rk) {
+                issue(mut out, "$path.reconnect.$rk", "credential field not permitted in stream settings; use stream_key_set separately")
+            }
+        }
+    }
     let delay = number(reconnect, "delay_seconds", 1)
     if delay == 0 || delay > 300 { issue(mut out, "$path.reconnect.delay_seconds", "expected 1..300 seconds") }
     if number(reconnect, "max_retries", 0) > 1000 { issue(mut out, "$path.reconnect.max_retries", "expected 0..1000 attempts") }

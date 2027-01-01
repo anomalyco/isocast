@@ -220,6 +220,7 @@ priv fn do_capabilities() -> compositor.BackendCaps needs { Sys } fails { compos
     compositor.BackendCaps {
         max_width: raw.max_width,
         max_height: raw.max_height,
+        max_layers: compositor.MAX_LAYERS,
         supports_tile_shader: raw.supports_tile_shader != 0,
         preferred_tile_size: raw.preferred_tile_size.to_u16(),
         supports_fp16: raw.supports_fp16 != 0,
@@ -1394,6 +1395,54 @@ test "long chain preserves a blurred mask over an earlier layer" {
                 assert (bytes[off].to_i32()-expected).abs() <= 2 && (bytes[off+1].to_i32()-expected).abs() <= 2
                 assert bytes[off+2] == 255 && bytes[off+3] == 255
             }
+        }
+    }
+}
+
+test "metal retains and composites scenes with more than 64 surface layers up to max_layers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let caps = compositor.Compositor.capabilities()?
+            assert caps.max_layers == compositor.MAX_LAYERS
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(63, 2, 16, 16, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(63) ?? () }
+            let src = frame.Token.new(63, 0, 1)
+            let dst = frame.Token.new(63, 1, 1)
+            frame.iosurface.Registry.activate(src)?
+            frame.iosurface.Registry.activate(dst)?
+            let pixels = Vec.filled<u8>(16 * 16 * 4, 0u8)
+            for i in 0..16u64 * 16 {
+                pixels[i * 4 + 1] = 255
+                pixels[i * 4 + 3] = 255
+            }
+            frame.iosurface.Registry.write_plane(src, 0, pixels.view_of(), 16 * 4)?
+            let desc = frame.SurfaceDesc {
+                width: 16, height: 16, format: .Bgra8, color: rgb,
+                token: src, pts: 1, duration: 1, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+            }
+            let scene = compositor.Scene.new(16, 16, 1)
+            for i in 0..96u64 {
+                scene.layers.push(compositor.Layer.surface(i + 1, desc.clone(), compositor.Rect.new(0.0, 0.0, 8.0, 8.0), i.to_i32()))
+            }
+            for i in 96..320u64 {
+                scene.layers.push(compositor.Layer.solid(i + 1, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), compositor.Rect.new(8.0, 8.0, 8.0, 8.0), i.to_i32()))
+            }
+            let out = compositor.OutputSpec.new(1, 16, 16, .Bgra8, rgb, dst)
+            let p = compositor.plan(scene, [out], 1, .None, caps)?
+            assert p.layers.len() == 320 && p.truncated_layers == 0
+            let r = compositor.Compositor.execute(mut eng, p)?
+            compositor.Compositor.wait_fence(mut eng, r.fence)?
+            let stride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+            let bytes = Vec.filled<u8>(stride * 16, 0u8)
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+            assert bytes[0] == 0 && bytes[1] == 255 && bytes[2] == 0 && bytes[3] == 255
         }
     }
 }

@@ -78,7 +78,7 @@ try {
     $app = Join-Path $work 'apps\isocast-ui'
     $null = New-Item -ItemType Directory -Path "$app\native" -Force
     foreach ($rel in @('audiograph','chat','codec','display','frame','isocast\advisor','isocast\cues',
-            'isocast\handoff','isocast\proto','isocast\remote','isocast\templates','layout','mediatime','platform','secrets','slides','srt')) {
+            'isocast\handoff','isocast\library','isocast\proto','isocast\remote','isocast\templates','layout','mediatime','platform','secrets','slides','srt')) {
         $dir = Join-Path $work "pkg\$rel"
         $null = New-Item -ItemType Directory -Path $dir -Force
         Copy-Item "$root\pkg\$rel\*.blood" $dir

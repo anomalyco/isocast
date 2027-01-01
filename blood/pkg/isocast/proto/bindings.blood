@@ -1,0 +1,278 @@
+namespace isocast.proto
+
+pub struct DataBinding {
+    pub slot: str,
+    pub scope: str,
+    pub base_label: str,
+    pub key: str,
+    pub field: str,
+    pub named: bool,
+    pub raw_sig: str,
+}
+
+/// Prefix match on dot-separated data keys: "score" covers "score" and
+/// "score.home" (not "scoreboard"); "score." covers "score.home" (not "score").
+pub fn data_key_under(key: str, prefix: str) -> bool {
+    if prefix.is_empty() { return false }
+    if prefix.ends_with(".") {
+        return key.len() > prefix.len() && key.starts_with(prefix)
+    }
+    key == prefix || (key.len() > prefix.len() && key.starts_with(prefix) && key.byte(prefix.len()) == '.')
+}
+
+pub fn data_prefix_allows(granted: [str], key: str) -> bool {
+    for prefix in granted { if data_key_under(key, prefix) { return true } }
+    false
+}
+
+/// Disambiguate duplicate sibling labels: first gets `label`, second `label#2`, etc.
+pub fn next_sibling_segment(mut seen: Vec<(str, u64)>, label: str) -> str {
+    for i in 0..seen.len() {
+        if seen[i].0 == label {
+            let n = seen[i].1 + 1
+            seen[i] = (label.clone(), n)
+            return "$label#$n"
+        }
+    }
+    seen.push((label.clone(), 1))
+    label.clone()
+}
+
+/// First source matching `source_id`, matching text_source lookup order.
+priv fn find_first_source(sources: [std.json.Value], source_id: str) -> Option<std.json.Value> {
+    if source_id.is_empty() { return .None }
+    for row in sources {
+        if text(row, "id", "") == source_id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+/// Effective bound text data key that the renderers actually read for `row`.
+/// Returns (key, from_source) or empty key when the item is not data-bound text.
+pub fn effective_item_binding(sources: [std.json.Value], row: std.json.Value) -> (str, bool) {
+    let src_id = text(row, "source", "")
+    let (eff, from_source) = match find_first_source(sources, src_id) {
+        .Some(src) => (src, true),
+        .None => (get(row, "content"), false),
+    }
+    if !eff.is_object() || text(eff, "kind", "") != "text" { return ("", from_source) }
+    if get(eff, "data").as_str() is .Some(key) && !key.is_empty() {
+        return (key.clone(), from_source)
+    }
+    ("", from_source)
+}
+
+priv fn collect_item_bindings(
+    rows: [std.json.Value], sources: [std.json.Value],
+    scope: str, parent_path: str, at: str, depth: u64,
+    mut out: Vec<DataBinding>,
+) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: scene items nested too deeply") }
+    let seen_labels: Vec<(str, u64)> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let base_label = text(row, "id", text(row, "source", ""))
+        let named = !base_label.is_empty()
+        let seg = if named { next_sibling_segment(mut seen_labels, base_label) } else { "#$i" }
+        let item_path = "$parent_path/$seg"
+        let (key, from_source) = effective_item_binding(sources, row)
+        if !key.is_empty() {
+            let suffix = if from_source { "source" } else { "content.data" }
+            out.push(DataBinding {
+                slot: item_path.clone(), scope: scope.clone(), base_label: base_label.clone(),
+                key, field: "$at[$i].$suffix", named, raw_sig: row.encode(),
+            })
+        }
+        let children = get(row, "children")
+        if children.is_array() {
+            collect_item_bindings(items(children).view_of(), sources, scope, item_path, "$at[$i].children", depth + 1, mut out)?
+        }
+    }
+}
+
+/// Collect every effective text data binding across sources and scenes
+/// (including nested layout children and per-canvas overrides), recording only
+/// the binding each renderer reads.
+pub fn data_bindings(doc: std.json.Value) -> Vec<DataBinding> fails { RpcError } {
+    let out: Vec<DataBinding> = []
+    if !doc.is_object() { return out }
+    let sources = items(get(doc, "sources"))
+    let seen_sources: Vec<(str, u64)> = []
+    for i in 0..sources.len() {
+        let row = sources[i]
+        let id = text(row, "id", "")
+        let named = !id.is_empty()
+        let seg = if named { next_sibling_segment(mut seen_sources, id) } else { "#$i" }
+        if text(row, "kind", "") == "text" {
+            if get(row, "data").as_str() is .Some(key) && !key.is_empty() {
+                out.push(DataBinding {
+                    slot: "source:$seg", scope: "source", base_label: id,
+                    key: key.clone(), field: "sources[$i].data", named, raw_sig: row.encode(),
+                })
+            }
+        }
+    }
+    let scenes = items(get(doc, "scenes"))
+    for i in 0..scenes.len() {
+        let sc = scenes[i]
+        let sid = text(sc, "id", "")
+        collect_item_bindings(items(get(sc, "items")).view_of(), sources.view_of(), "$sid/main", "$sid/main", "scenes[$i].items", 0, mut out)?
+        let vert = get(sc, "vertical")
+        if vert.is_object() {
+            collect_item_bindings(items(get(vert, "items")).view_of(), sources.view_of(), "$sid/vertical", "$sid/vertical", "scenes[$i].vertical.items", 0, mut out)?
+        }
+        let canvases = get(sc, "canvases")
+        if canvases is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let cid = keys.get(j)
+                let cobj = values.get(j)
+                if cobj.is_object() {
+                    let sc_scope = "$sid/canvases/$cid"
+                    collect_item_bindings(items(get(cobj, "items")).view_of(), sources.view_of(), sc_scope, sc_scope, "scenes[$i].canvases.$cid.items", 0, mut out)?
+                }
+            }
+        }
+        if sc is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let k = keys.get(j)
+                if k == "id" || k == "name" || k == "items" || k == "vertical" || k == "canvases" ||
+                    k == "layout" || k == "style" || k == "filters" || k == "transition" || k == "animations" { continue }
+                let v = values.get(j)
+                if v.is_object() && get(v, "items").is_array() {
+                    let sc_scope = "$sid/$k"
+                    collect_item_bindings(items(get(v, "items")).view_of(), sources.view_of(), sc_scope, sc_scope, "scenes[$i].$k.items", 0, mut out)?
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Match bindings in `next` to prior bindings in `prior` using three passes:
+/// 1) exact slot + key (plus exact item JSON for unnamed items),
+/// 2) moved/shifted within the same scope (by base label for named items, or exact JSON for unnamed),
+/// 3) restyled unnamed item in the same scope with the same key.
+pub fn match_bindings(prior: [DataBinding], next: [DataBinding]) -> Vec<Option<u64>> {
+    let matched: Vec<Option<u64>> = Vec.filled(next.len(), .None)
+    let used = Vec.filled(prior.len(), false)
+    for ni in 0..next.len() {
+        let b = next[ni]
+        for pi in 0..prior.len() {
+            if !used[pi] && prior[pi].slot == b.slot && prior[pi].key == b.key &&
+                (b.named || prior[pi].raw_sig == b.raw_sig) {
+                used[pi] = true
+                matched[ni] = .Some(pi)
+                break
+            }
+        }
+    }
+    for ni in 0..next.len() {
+        if matched[ni].is_some() { continue }
+        let b = next[ni]
+        for pi in 0..prior.len() {
+            if used[pi] || prior[pi].scope != b.scope || prior[pi].key != b.key { continue }
+            let ok = if b.named {
+                prior[pi].named && prior[pi].base_label == b.base_label
+            } else {
+                !prior[pi].named && prior[pi].raw_sig == b.raw_sig
+            }
+            if ok {
+                used[pi] = true
+                matched[ni] = .Some(pi)
+                break
+            }
+        }
+    }
+    for ni in 0..next.len() {
+        if matched[ni].is_some() || next[ni].named { continue }
+        let b = next[ni]
+        for pi in 0..prior.len() {
+            if !used[pi] && !prior[pi].named && prior[pi].scope == b.scope && prior[pi].key == b.key {
+                used[pi] = true
+                matched[ni] = .Some(pi)
+                break
+            }
+        }
+    }
+    matched
+}
+
+/// Bindings added or retargeted relative to `before`.
+pub fn added_data_bindings(before: std.json.Value, after: std.json.Value) -> Vec<DataBinding> fails { RpcError } {
+    if before == after { return [] }
+    let prior = data_bindings(before)?
+    let next = data_bindings(after)?
+    let matched = match_bindings(prior.view_of(), next.view_of())
+    let added: Vec<DataBinding> = []
+    for i in 0..next.len() {
+        if matched[i].is_none() { added.push(next[i].clone()) }
+    }
+    added
+}
+
+/// Enforce a plugin's `data_read` prefixes on every added or retargeted binding.
+pub fn authorize_data_bindings(caller: Caller, before: std.json.Value, after: std.json.Value) fails { RpcError } {
+    if caller is .Plugin { id, limits, .. } {
+        if limits.stored_collection { return }
+        for b in added_data_bindings(before, after)? {
+            if !data_prefix_allows(limits.data_read.view_of(), b.key) {
+                fail denied("data_read; ${b.field}: plugin $id may not bind data key ${b.key}")
+            }
+        }
+    }
+}
+
+test "plugin data bindings require data_read while unchanged bindings survive" {
+    let before = parse_setup(r##"{"version":1,"canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#111111"},{"id":"secret_src","kind":"text","data":"other.title"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"user_title","content":{"kind":"text","data":"other.title"},"rect":{"x":0,"y":0,"width":200,"height":40}},{"content":{"kind":"text","data":"other.subtitle"},"rect":{"x":0,"y":40,"width":200,"height":40}}]}]}"##)?
+    let plugin = Caller.Plugin {
+        id: "board", scopes: ["apply", "apply_checked"],
+        limits: InstallLimits { data_read: ["score"] },
+    }
+    // Allowed prefix added alongside unchanged named and unnamed user bindings.
+    let allowed_patch = parse_json(r##"{"scenes":[{"id":"live","items":[{"id":"score_lbl","content":{"kind":"text","data":"score.home"},"rect":{"x":0,"y":80,"width":200,"height":40}},{"source":"bg"},{"id":"user_title","content":{"kind":"text","data":"other.title"},"rect":{"x":0,"y":0,"width":200,"height":40}},{"content":{"kind":"text","data":"other.subtitle"},"rect":{"x":0,"y":40,"width":200,"height":40}}]}]}"##)?
+    let allowed = from_setup(setup_patch(before.raw, allowed_patch))?
+    authorize_change(plugin, before, allowed)?
+
+    // New scene binding an ungranted key is denied.
+    let ungranted_scene = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"id":"l","content":{"kind":"text","data":"other.title"}}]}]}"#)?))?
+    assert (try authorize_change(plugin, before, ungranted_scene)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Prefix boundary: "scoreboard.home" is not covered by "score".
+    let boundary = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"id":"l","content":{"kind":"text","data":"scoreboard.home"}}]}]}"#)?))?
+    assert (try authorize_change(plugin, before, boundary)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Referencing an existing user text source in a new scene is denied.
+    let ref_src = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"id":"l","source":"secret_src"}]}]}"#)?))?
+    assert (try authorize_change(plugin, before, ref_src)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Retargeting an existing text source or item to an ungranted key is denied.
+    let retarget = from_setup(setup_patch(allowed.raw, parse_json(r##"{"scenes":[{"id":"live","items":[{"id":"score_lbl","content":{"kind":"text","data":"other.title"}}]}]}"##)?))?
+    assert (try authorize_change(plugin, allowed, retarget)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Duplicating an existing unnamed user binding is denied.
+    let dup_unnamed = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"user_title","content":{"kind":"text","data":"other.title"}},{"content":{"kind":"text","data":"other.subtitle"}},{"content":{"kind":"text","data":"other.subtitle"}}]}]}"#)?))?
+    assert (try authorize_change(plugin, before, dup_unnamed)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Nested layout child and per-canvas override are checked.
+    let nested = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"children":[{"content":{"kind":"text","data":"other.title"}}]}]}]}"#)?))?
+    assert (try authorize_change(plugin, before, nested)) is .Err(e) && e.code == NOT_PERMITTED
+    let vert = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[],"vertical":{"items":[{"content":{"kind":"text","data":"other.title"}}]}}]}"#)?))?
+    assert (try authorize_change(plugin, before, vert)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Two-step activation (inert non-text or shadowed content turned into active text binding) is denied.
+    let inert_step1 = from_setup(setup_patch(before.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"id":"s","source":"bg","content":{"kind":"text","data":"other.title"}}]}]}"#)?))?
+    authorize_change(plugin, before, inert_step1)?
+    let inert_step2 = from_setup(setup_patch(inert_step1.raw, parse_json(r#"{"scenes":[{"id":"probe","items":[{"id":"s","source":null,"content":{"kind":"text","data":"other.title"}}]}]}"#)?))?
+    assert (try authorize_change(plugin, inert_step1, inert_step2)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Stored collection switch exemption allows switching to existing collections.
+    let stored = Caller.Plugin {
+        id: "board", scopes: ["library_switch"],
+        limits: InstallLimits { data_read: ["score"], stored_collection: true },
+    }
+    authorize_change(stored, before, ungranted_scene)?
+
+    // Plugin with no data_read prefixes cannot bind any key.
+    let no_read = Caller.Plugin { id: "plain", scopes: ["apply"] }
+    assert (try authorize_change(no_read, before, allowed)) is .Err(e) && e.code == NOT_PERMITTED
+}
