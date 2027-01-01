@@ -7,6 +7,11 @@ priv fn project_info(dir: str) -> std.json.Value needs { std.sys.Fs } {
     std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
 }
 
+priv fn project_row_paths(folder: str, id: str, name: str, takes: Vec<str>, files: Vec<str>) -> std.json.Value {
+    isocast.proto.object([("folder", isocast.proto.string(folder)), ("id", isocast.proto.string(id)), ("name", isocast.proto.string(name)),
+        ("takes", isocast.proto.value(takes)), ("files", isocast.proto.value(files))])
+}
+
 priv fn project_row(folder: str, id: str, name: str, manifests: Vec<isocast.proto.Manifest>) -> std.json.Value {
     let files: Vec<str> = []
     let takes: Vec<str> = []
@@ -39,21 +44,41 @@ priv fn projects(s: Server, mut out: isocast.control.Outcome, method: str, p: st
         let prefix = isocast.proto.text(info, "prefix", "")
         let name = folder.name.strip_prefix(prefix) ?? folder.name.clone()
         let index = isocast.library.Projects.new()
-        let takes: Vec<isocast.proto.Manifest> = []
+        let takes: Vec<(str, str, u64, Vec<str>)> = []
+        let next_legacy = 1_000_000u64
         for entry in mediaio.Storage.list_dir(dir) ?? [] {
-            if !(entry.kind is .File) || !entry.name.ends_with(".session.json") { continue }
-            let bytes = std.sys.Fs.read_text("$dir/${entry.name}") ?? continue
-            let m = std.json.decode<isocast.proto.Manifest>(bytes) ?? continue
-            if m.session != id || entry.name != "take-${m.take_index}.session.json" { continue }
-            if (m.files.any { f => has_separator(f.path) || f.path == ".." }) { continue }
-            index.index_session(bytes, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone() }) ?? continue
-            takes.push(m)
+            if !(entry.kind is .File) || entry.name.starts_with(".") || !entry.name.ends_with(".session.json") { continue }
+            let bytes = read_bounded_regular("$dir/${entry.name}", MAX_MANIFEST_BYTES) ?? continue
+            let doc = std.json.Value.parse(bytes) ?? continue
+            if !doc.is_object() || isocast.proto.get(doc, "version").as_u64() != .Some(1) { continue }
+            let sess = isocast.proto.text(doc, "session", "")
+            let take_num = isocast.proto.get(doc, "take_index").as_u64() ?? 0
+            if !sess.is_empty() {
+                if sess != id || entry.name != "take-$take_num.session.json" { continue }
+            } else {
+                take_num = next_legacy; next_legacy += 1
+            }
+            let frows = isocast.proto.items(isocast.proto.get(doc, "files"))
+            let bad = for f in frows {
+                let fp = isocast.proto.text(f, "path", "")
+                if fp.is_empty() || has_separator(fp) || fp == ".." || fp == "." { break true }
+            } else { false }
+            if bad { continue }
+            index.index_session(bytes, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone(), take_index: .Some(take_num) }) ?? continue
+            let fpaths = [isocast.proto.text(f, "path", "") for f in frows]
+            takes.push((entry.name.clone(), isocast.proto.text(doc, "started_at", ""), take_num, move fpaths))
         }
         if takes.is_empty() { continue }
-        takes.sort_by { a, b => a.take_index.cmp(b.take_index) }
+        takes.sort_by { a, b =>
+            let c = a.1.cmp(b.1)
+            if c != .Equal { c } else if a.2 != b.2 { a.2.cmp(b.2) } else { a.0.cmp(b.0) }
+        }
         if !rename {
             if std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(isocast.proto.text(p, "query", ""))) {
-                rows.push(project_row(dir, id, name, takes))
+                let tpaths = ["$dir/${t.0}" for t in takes]
+                let fpaths: Vec<str> = []
+                for t in takes { for fp in t.3 { fpaths.push("$dir/$fp") } }
+                rows.push(project_row_paths(dir, id, name, tpaths, fpaths))
             }
             continue
         }
@@ -67,7 +92,10 @@ priv fn projects(s: Server, mut out: isocast.control.Outcome, method: str, p: st
             dest = "$root/$prefix$new_name $suffix"
         }
         if dest != dir { std.sys.Fs.rename(dir, dest) ?? fail isocast.proto.invalid("project: cannot rename directory") }
-        let row = project_row(dest, id, new_name, takes)
+        let tpaths = ["$dest/${t.0}" for t in takes]
+        let fpaths: Vec<str> = []
+        for t in takes { for fp in t.3 { fpaths.push("$dest/$fp") } }
+        let row = project_row_paths(dest, id, new_name, tpaths, fpaths)
         let result = isocast.proto.object([("project", row), ("old_folder", isocast.proto.string(dir)), ("old_name", isocast.proto.string(name))])
         isocast.control.emit(s.ctl, mut out, "project_renamed", result)
         return result

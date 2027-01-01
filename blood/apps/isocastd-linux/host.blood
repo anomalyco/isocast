@@ -29,6 +29,10 @@ priv shareable extern service Native {
     fn pid() -> u64 = "iso_pid"
     fn random(mut dst: [u8]) = "iso_random"
     fn relay_read(mut dst: [u8]) -> i32 = "iso_relay_read"
+    fn relay_start(folder: [u8], exe: [u8]) -> bool = "iso_relay_start"
+    fn relay_stop() = "iso_relay_stop"
+    fn relay_write_orig(msg: [u8]) = "iso_relay_write_orig"
+    fn os_info(method: [u8], mut dst: [u8]) -> u64 = "iso_os_info"
     fn signals(path: [u8]) -> bool = "iso_signals"
     fn embed(dir: [u8], mut path: [u8]) -> u64 = "embed_shader_path"
     fn cleanup(path: [u8]) = "iso_shader_cleanup"
@@ -59,6 +63,12 @@ priv shareable extern service Native {
     fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool = "iso_clip_frame"
     fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool = "iso_clip_pcm"
     fn clips_close() = "iso_clips_close"
+    fn picture_open(path: [u8], max_bytes: u64, mut size: u64) -> i64 = "iso_picture_open"
+    fn picture_read(handle: i64, mut dst: [u8]) -> i64 = "iso_picture_read"
+    fn picture_close(handle: i64) = "iso_picture_close"
+    fn still_stage(pixels: [u8], width: u32, height: u32, cacheable: bool) -> u64 = "iso_still_stage"
+    fn still_bind(slot: u32, still_id: u64, token: u64, mut width: u32, mut height: u32) -> bool = "iso_still_bind"
+    fn still_drop(still_id: u64) = "iso_still_drop"
     fn vcam_rpc(method: [u8], args: [u8], mut out: [u8]) -> u64 = "iso_vcam_rpc"
     fn camera_frame(generation: u64, token: u64, pts: i64) -> bool = "iso_camera_frame"
     fn vcam_unbind(token: u64) -> bool = "iso_vcam_unbind"
@@ -84,6 +94,55 @@ priv layer Live: isocastd_core.Host needs { Native, capture.pipewire.Sys, audiog
         isocastd_core.inventory(video, devices)
     }
     fn os_rpc(method: str, params: str) -> str {
+        if method == "relay_start" {
+            let args = std.json.Value.parse(params) ?? .Null
+            let folder = isocast.proto.text(args, "folder", "")
+            let exe = isocast.proto.text(args, "exe", "")
+            let ok = !folder.is_empty() && !exe.is_empty() && Native.relay_start(folder, exe)
+            return isocast.proto.object([("ok", isocast.proto.value(ok))]).encode()
+        }
+        if method == "stderr_orig" {
+            let args = std.json.Value.parse(params) ?? .Null
+            let msg = isocast.proto.text(args, "message", "")
+            if !msg.is_empty() { Native.relay_write_orig(msg) }
+            return isocast.proto.object([("ok", isocast.proto.value(true))]).encode()
+        }
+        if method == "machine_info" {
+            let buf = [0u8; 4096]
+            let n = Native.os_info(method, mut buf)
+            let base: std.json.Value = if n > 0 && n <= buf.len() { std.json.Value.parse(std.text.from_utf8_slice(buf[0..n]) ?? "") ?? .Null } else { .Null }
+            if !base.is_object() { return "" }
+            let hw: Vec<str> = []
+            let sw: Vec<str> = []
+            provide { codec.nvenc.Live } {
+                if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                    if caps.video.contains(.H264) { hw.push("NVIDIA NVENC (H.264)") }
+                    if caps.video.contains(.Hevc) { hw.push("NVIDIA NVENC (HEVC)") }
+                    if caps.video.contains(.Av1) { hw.push("NVIDIA NVENC (AV1)") }
+                }
+            }
+            provide { codec.vaapi.Live } {
+                if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                    if caps.video.contains(.H264) { hw.push("VA-API (H.264)") }
+                    if caps.video.contains(.Hevc) { hw.push("VA-API (HEVC)") }
+                    if caps.video.contains(.Av1) { hw.push("VA-API (AV1)") }
+                }
+            }
+            provide { codec.openh264.Live } {
+                if (try codec.VideoEncoder.capabilities()).is_ok() { sw.push("OpenH264 (software)") }
+            }
+            let out = isocast.proto.merge_patch(base, isocast.proto.object([
+                ("hardware_encoders", isocast.proto.value(hw)),
+                ("software_encoders", isocast.proto.value(sw)),
+                ("encoders_probed", isocast.proto.value(true)),
+            ]))
+            return out.encode()
+        }
+        if method == "process_usage" || method == "native_relay_status" {
+            let buf = [0u8; 4096]
+            let n = Native.os_info(method, mut buf)
+            return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
+        }
         if method == "permissions" || method == "request_permissions" {
             return std.json.encode(Native.os_probe(0))
         }
@@ -98,7 +157,7 @@ priv layer Live: isocastd_core.Host needs { Native, capture.pipewire.Sys, audiog
             return if n > 0 { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
         }
         if method == "screen_pick_cancel" { Native.portal_pick_cancel() }
-        if method == "os_close" { Native.portal_shutdown() }
+        if method == "os_close" { Native.relay_stop(); Native.portal_shutdown() }
         ""
     }
     fn camera_frame(generation: u64, token: u64, pts: i64) -> bool {
@@ -190,6 +249,12 @@ priv layer Live: isocastd_core.Host needs { Native, capture.pipewire.Sys, audiog
         Native.clip_pcm(i, start, mut dst)
     }
     fn clips_close() { Native.clips_close() }
+    fn picture_open(path: [u8], max_bytes: u64, mut size: u64) -> i64 { Native.picture_open(path, max_bytes, mut size) }
+    fn picture_read(handle: i64, mut dst: [u8]) -> i64 { Native.picture_read(handle, mut dst) }
+    fn picture_close(handle: i64) { Native.picture_close(handle) }
+    fn still_stage(pixels: [u8], width: u32, height: u32, cacheable: bool) -> u64 { Native.still_stage(pixels, width, height, cacheable) }
+    fn still_bind(slot: u32, still_id: u64, token: u64, mut width: u32, mut height: u32) -> bool { Native.still_bind(slot, still_id, token, mut width, mut height) }
+    fn still_drop(still_id: u64) { Native.still_drop(still_id) }
     fn policy_default() -> bool { false }
     fn activity(_start: bool) { () }
 }

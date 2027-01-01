@@ -1,0 +1,845 @@
+/// Pure-Blood raster image decoding to straight-alpha RGBA8, matching
+/// crates/isocast-engine/src/picture.rs: PNG, JPEG (EXIF oriented), animated
+/// GIF, WebP, BMP, and TGA (1.0 and 2.0). SVG decoding plugs in through the
+/// `decode_svg_host` / `decode_svg_file` seam.
+namespace isocastd_core
+
+pub const MAX_PICTURE_DIMENSION: u32 = 8192
+pub const MAX_DECODE_DIMENSION: u32 = 65536
+pub const MAX_DECODE_RGBA_BYTES: u64 = 268_435_456
+pub const MAX_DECODE_PIXELS: u64 = 67_108_864
+pub const MAX_RASTER_FILE_BYTES: u64 = 268_435_456
+pub const MAX_SVG_BYTES: u64 = 16_777_216
+pub const MAX_GIF_FRAMES: u64 = 512
+pub const MAX_GIF_BYTES: u64 = 268_435_456
+priv const MAX_DECODE_CHUNKS: u64 = 65536
+priv const MAX_JPEG_SCANS: u64 = 64
+priv const RESAMPLE_DEFAULT_MAX_PIXELS: u64 = 32_000_000
+
+/// A decoded image in tightly packed straight-alpha RGBA8.
+pub struct DecodedPicture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// One decoded frame and its display delay in milliseconds (0 for stills).
+pub struct DecodedFrame {
+    pub picture: DecodedPicture,
+    pub delay_ms: u32,
+}
+
+/// Decoded frames plus any non-fatal warning (such as downscaling over 8,192 px).
+pub struct LoadedPicture {
+    pub frames: Vec<DecodedFrame>,
+    pub warning: Option<str> = .None,
+}
+
+/// If width x height exceeds MAX_PICTURE_DIMENSION on either side, return
+/// the proportional dimensions that fit within the limit (at least 1 px each).
+pub fn scale_to_limit(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width <= MAX_PICTURE_DIMENSION && height <= MAX_PICTURE_DIMENSION {
+        return .None
+    }
+    let max_f = MAX_PICTURE_DIMENSION.to_f64()
+    let sw = max_f / std.num.max(width, 1u32).to_f64()
+    let sh = max_f / std.num.max(height, 1u32).to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    let w = std.num.clamp((width.to_f64() * scale).round().to_u32(), 1u32, MAX_PICTURE_DIMENSION)
+    let h = std.num.clamp((height.to_f64() * scale).round().to_u32(), 1u32, MAX_PICTURE_DIMENSION)
+    .Some((w, h))
+}
+
+priv fn scale_warning(path: str, from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> str {
+    "image $path was ${from_w}\u{00d7}${from_h} px, over the 8,192 px limit; scaled down to ${to_w}\u{00d7}${to_h} px"
+}
+
+priv fn picture_caps() -> image.Caps {
+    image.Caps { max_pixels: MAX_DECODE_PIXELS, max_chunks: MAX_DECODE_CHUNKS }
+}
+
+priv fn check_decode_dimensions(path: str, width: u32, height: u32) fails { Fault } {
+    if width == 0 || height == 0 { fail fault("$path: it has no size") }
+    if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        fail fault("$path: ${width}\u{00d7}${height} px exceeds the ${MAX_DECODE_DIMENSION} px decode limit")
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > MAX_DECODE_PIXELS {
+        fail fault("$path: ${width}\u{00d7}${height} px is over the 256 MiB decoded limit")
+    }
+}
+
+/// Pure-Blood two-pass separable bilinear resizer supporting rasters up to MAX_DECODE_PIXELS
+/// (67,108,864 px), avoiding image.resample's 32M-pixel cap for 48-64 MP photos.
+priv fn bilinear_resize_large(pic: DecodedPicture, out_w: u32, out_h: u32) -> DecodedPicture {
+    let sw = pic.width.to_u64()
+    let sh = pic.height.to_u64()
+    let dw = out_w.to_u64()
+    let dh = out_h.to_u64()
+    let src = pic.rgba.view_of()
+    let tmp = Vec.zeroed_u8(dw * sh * 4)
+    let tmp_m = tmp.view_of_mut()
+    let x_scale = sw.to_f64() / dw.to_f64()
+    let x0_tbl = Vec.with_capacity<u64>(dw)
+    let x1_tbl = Vec.with_capacity<u64>(dw)
+    let xf_tbl = Vec.with_capacity<u32>(dw)
+    for x in 0..dw {
+        let sx = (x.to_f64() + 0.5) * x_scale - 0.5
+        let clamped = std.num.clamp(sx, 0.0, (sw - 1).to_f64())
+        let i0 = clamped.floor().to_u64()
+        let i1 = std.num.min(i0 + 1, sw - 1)
+        let frac = ((clamped - i0.to_f64()) * 256.0 + 0.5).to_u32()
+        x0_tbl.push(i0 * 4)
+        x1_tbl.push(i1 * 4)
+        xf_tbl.push(std.num.min(frac, 256u32))
+    }
+    let src_stride = sw * 4
+    let tmp_stride = dw * 4
+    for y in 0..sh {
+        let srow = y * src_stride
+        let trow = y * tmp_stride
+        for x in 0..dw {
+            let p0 = srow + x0_tbl[x]
+            let p1 = srow + x1_tbl[x]
+            let w1 = xf_tbl[x]
+            let w0 = 256u32 - w1
+            let di = trow + x * 4
+            tmp_m[di] = ((src[p0].to_u32() * w0 + src[p1].to_u32() * w1 + 128u32) >> 8).to_u8()
+            tmp_m[di + 1] = ((src[p0 + 1].to_u32() * w0 + src[p1 + 1].to_u32() * w1 + 128u32) >> 8).to_u8()
+            tmp_m[di + 2] = ((src[p0 + 2].to_u32() * w0 + src[p1 + 2].to_u32() * w1 + 128u32) >> 8).to_u8()
+            tmp_m[di + 3] = ((src[p0 + 3].to_u32() * w0 + src[p1 + 3].to_u32() * w1 + 128u32) >> 8).to_u8()
+        }
+    }
+    let out = Vec.zeroed_u8(dw * dh * 4)
+    let out_m = out.view_of_mut()
+    let tmp_v = tmp.view_of()
+    let y_scale = sh.to_f64() / dh.to_f64()
+    for y in 0..dh {
+        let sy = (y.to_f64() + 0.5) * y_scale - 0.5
+        let clamped = std.num.clamp(sy, 0.0, (sh - 1).to_f64())
+        let y0 = clamped.floor().to_u64()
+        let y1 = std.num.min(y0 + 1, sh - 1)
+        let w1 = std.num.min(((clamped - y0.to_f64()) * 256.0 + 0.5).to_u32(), 256u32)
+        let w0 = 256u32 - w1
+        let r0 = y0 * tmp_stride
+        let r1 = y1 * tmp_stride
+        let dr = y * tmp_stride
+        for i in 0..tmp_stride {
+            out_m[dr + i] = ((tmp_v[r0 + i].to_u32() * w0 + tmp_v[r1 + i].to_u32() * w1 + 128u32) >> 8).to_u8()
+        }
+    }
+    DecodedPicture { width: out_w, height: out_h, rgba: move out }
+}
+
+/// Resize straight-alpha RGBA8 using bilinear (triangle) resampling, supporting up to
+/// MAX_DECODE_PIXELS (67,108,864 px) for both input and output.
+pub fn picture_resize(pic: DecodedPicture, width: u32, height: u32) -> DecodedPicture fails { Fault } {
+    if pic.width == width && pic.height == height { return pic.clone() }
+    if pic.width == 0 || pic.height == 0 || width == 0 || height == 0 {
+        fail fault("picture: invalid resize dimensions")
+    }
+    let in_px = pic.width.to_u64() * pic.height.to_u64()
+    let out_px = width.to_u64() * height.to_u64()
+    if in_px > MAX_DECODE_PIXELS || out_px > MAX_DECODE_PIXELS {
+        fail fault("picture: resize exceeds 256 MiB decoded limit")
+    }
+    if in_px <= RESAMPLE_DEFAULT_MAX_PIXELS && out_px <= RESAMPLE_DEFAULT_MAX_PIXELS {
+        let src = image.Image { w: pic.width, h: pic.height, pixels: pic.rgba.clone() }
+        if (try image.resample(src, width, height, .Bilinear)) is .Ok(resized) {
+            return DecodedPicture { width: resized.w, height: resized.h, rgba: move resized.pixels }
+        }
+    } else {
+        let src = image.Image { w: pic.width, h: pic.height, pixels: pic.rgba.clone() }
+        if (try image.resize_with_cap(src, width, height, MAX_DECODE_PIXELS)) is .Ok(resized) {
+            return DecodedPicture { width: resized.w, height: resized.h, rgba: move resized.pixels }
+        }
+    }
+    bilinear_resize_large(pic, width, height)
+}
+
+/// Fit `pic` inside `width` x `height` preserving aspect ratio, centred on transparent.
+pub fn DecodedPicture.fit(pic: DecodedPicture, width: u32, height: u32) -> DecodedPicture fails { Fault } {
+    if pic.width == width && pic.height == height { return pic.clone() }
+    if pic.width == 0 || pic.height == 0 || width == 0 || height == 0 {
+        return DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) }
+    }
+    let sw = width.to_f64() / pic.width.to_f64()
+    let sh = height.to_f64() / pic.height.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    let w = std.num.clamp((pic.width.to_f64() * scale).round().to_u32(), 1u32, width)
+    let h = std.num.clamp((pic.height.to_f64() * scale).round().to_u32(), 1u32, height)
+    let resized = picture_resize(pic, w, h)?
+    let out_bytes = width.to_u64() * height.to_u64() * 4
+    let out = Vec.zeroed_u8(out_bytes)
+    let ox = ((width - w) / 2).to_u64()
+    let oy = ((height - h) / 2).to_u64()
+    let dst_stride = width.to_u64() * 4
+    let src_stride = w.to_u64() * 4
+    let src_view = resized.rgba.view_of()
+    for y in 0..h.to_u64() {
+        let src_off = y * src_stride
+        let dst_off = (oy + y) * dst_stride + ox * 4
+        let dst_row = out.slice_mut(dst_off, dst_off + src_stride)
+        let _ = std.slice.copy_bytes(mut dst_row, src_view[src_off..src_off + src_stride])
+    }
+    DecodedPicture { width, height, rgba: move out }
+}
+
+/// Linearly blend `pic` toward `other` (same dimensions) by `t` in [0, 1].
+pub fn DecodedPicture.blend(pic: DecodedPicture, other: DecodedPicture, t: f32) -> DecodedPicture {
+    let n = std.num.min(pic.rgba.len(), other.rgba.len())
+    let out = Vec.zeroed_u8(n)
+    let a = pic.rgba.view_of()
+    let b = other.rgba.view_of()
+    let d = out.view_of_mut()
+    for i in 0..n {
+        let av = a[i].to_f32()
+        let bv = b[i].to_f32()
+        let v = (av + (bv - av) * t).round()
+        d[i] = std.num.clamp(v, 0.0f32, 255.0f32).to_u8()
+    }
+    DecodedPicture { width: pic.width, height: pic.height, rgba: move out }
+}
+
+/// Copy straight-alpha RGBA8 into a BGRA8 buffer with `stride` bytes per row.
+pub fn DecodedPicture.write_bgra(pic: DecodedPicture, mut out: [u8], stride: u64) {
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    let row_bytes = w * 4
+    let src = pic.rgba.view_of()
+    for y in 0..h {
+        let src_row = y * row_bytes
+        let dst_row = y * stride
+        let x: u64 = 0
+        while x < row_bytes {
+            out[dst_row + x] = src[src_row + x + 2]
+            out[dst_row + x + 1] = src[src_row + x + 1]
+            out[dst_row + x + 2] = src[src_row + x]
+            out[dst_row + x + 3] = src[src_row + x + 3]
+            x += 4
+        }
+    }
+}
+
+/// Convert tightly packed straight-alpha RGBA8 to tightly packed straight-alpha BGRA8.
+pub fn DecodedPicture.to_bgra(pic: DecodedPicture) -> Vec<u8> {
+    let n = pic.width.to_u64() * pic.height.to_u64() * 4
+    let out = Vec.zeroed_u8(n)
+    pic.write_bgra(mut out.view_of_mut(), pic.width.to_u64() * 4)
+    move out
+}
+
+// --- EXIF orientation parsing and application (JPEG APP1, PNG eXIf, WebP EXIF) ---
+
+priv fn rd_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn rd_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+priv fn rd_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn rd_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn exif_orientation_tiff(tiff: [u8]) -> u16 {
+    if tiff.len() < 8 { return 1 }
+    let le = if tiff[0] == 'I' && tiff[1] == 'I' && tiff[2] == 42 && tiff[3] == 0 { true }
+        else if tiff[0] == 'M' && tiff[1] == 'M' && tiff[2] == 0 && tiff[3] == 42 { false }
+        else { return 1 }
+    let ifd = (if le { rd_u32_le(tiff, 4) } else { rd_u32_be(tiff, 4) }).to_u64()
+    if ifd > tiff.len() || tiff.len() - ifd < 2 { return 1 }
+    let count = std.num.min((if le { rd_u16_le(tiff, ifd) } else { rd_u16_be(tiff, ifd) }).to_u64(), 512u64)
+    let pos = ifd + 2
+    for _ in 0..count {
+        if pos > tiff.len() || tiff.len() - pos < 12 { break }
+        let tag = if le { rd_u16_le(tiff, pos) } else { rd_u16_be(tiff, pos) }
+        let typ = if le { rd_u16_le(tiff, pos + 2) } else { rd_u16_be(tiff, pos + 2) }
+        let cnt = if le { rd_u32_le(tiff, pos + 4) } else { rd_u32_be(tiff, pos + 4) }
+        if tag == 0x0112u16 && typ == 3u16 && cnt >= 1u32 {
+            let val = if le { rd_u16_le(tiff, pos + 8) } else { rd_u16_be(tiff, pos + 8) }
+            return if val >= 1 && val <= 8 { val } else { 1 }
+        }
+        pos += 12
+    }
+    1
+}
+
+priv fn exif_orientation_jpeg(bytes: [u8]) -> u16 {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 1 }
+    let i: u64 = 2
+    let segs: u64 = 0
+    while i + 2 <= bytes.len() && segs < 256 {
+        segs += 1
+        while i < bytes.len() && bytes[i] == 0xff { i += 1 }
+        if i >= bytes.len() { break }
+        let marker = bytes[i]
+        i += 1
+        if marker == 0xd9 || marker == 0xda { break }
+        if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 { continue }
+        if i + 2 > bytes.len() { break }
+        let seg_len = rd_u16_be(bytes, i).to_u64()
+        if seg_len < 2 || seg_len > bytes.len() - i { break }
+        if marker == 0xe1 && seg_len >= 8 {
+            let p = i + 2
+            if bytes[p] == 'E' && bytes[p + 1] == 'x' && bytes[p + 2] == 'i' &&
+                bytes[p + 3] == 'f' && bytes[p + 4] == 0 && bytes[p + 5] == 0 {
+                return exif_orientation_tiff(bytes[p + 6..i + seg_len])
+            }
+        }
+        i += seg_len
+    }
+    1
+}
+
+priv fn exif_orientation_png(bytes: [u8]) -> u16 {
+    if bytes.len() < 8 { return 1 }
+    let i: u64 = 8
+    let chunks: u64 = 0
+    while i + 12 <= bytes.len() && chunks < MAX_DECODE_CHUNKS {
+        chunks += 1
+        let len = rd_u32_be(bytes, i).to_u64()
+        if len > bytes.len() - i - 12 { break }
+        if bytes[i + 4] == 'e' && bytes[i + 5] == 'X' && bytes[i + 6] == 'I' && bytes[i + 7] == 'f' {
+            return exif_orientation_tiff(bytes[i + 8..i + 8 + len])
+        }
+        if bytes[i + 4] == 'I' && bytes[i + 5] == 'E' && bytes[i + 6] == 'N' && bytes[i + 7] == 'D' { break }
+        i += 12 + len
+    }
+    1
+}
+
+priv fn exif_orientation_webp(bytes: [u8]) -> u16 {
+    if bytes.len() < 12 { return 1 }
+    let i: u64 = 12
+    let chunks: u64 = 0
+    while i + 8 <= bytes.len() && chunks < 256 {
+        chunks += 1
+        let len = rd_u32_le(bytes, i + 4).to_u64()
+        if len > bytes.len() - i - 8 { break }
+        if bytes[i] == 'E' && bytes[i + 1] == 'X' && bytes[i + 2] == 'I' && bytes[i + 3] == 'F' {
+            let payload = bytes[i + 8..i + 8 + len]
+            if payload.len() >= 6 && payload[0] == 'E' && payload[1] == 'x' && payload[2] == 'i' &&
+                payload[3] == 'f' && payload[4] == 0 && payload[5] == 0 {
+                return exif_orientation_tiff(payload[6..payload.len()])
+            }
+            return exif_orientation_tiff(payload)
+        }
+        let step = 8 + len + (len & 1)
+        if step > bytes.len() - i { break }
+        i += step
+    }
+    1
+}
+
+/// Apply EXIF orientation 1..=8 matching image::DynamicImage::apply_orientation.
+pub fn apply_exif_orientation(move pic: DecodedPicture, orient: u16) -> DecodedPicture {
+    if orient <= 1 || orient > 8 { return pic }
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    let swap = orient >= 5
+    let out_w = if swap { pic.height } else { pic.width }
+    let out_h = if swap { pic.width } else { pic.height }
+    let ow = out_w.to_u64()
+    let out = Vec.zeroed_u8(w * h * 4)
+    let src = pic.rgba.view_of()
+    let dst = out.view_of_mut()
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orient {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            }
+            let si = (y * w + x) * 4
+            let di = (dy * ow + dx) * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+        }
+    }
+    DecodedPicture { width: out_w, height: out_h, rgba: move out }
+}
+
+// --- Safe regular-file reading (std.sys.Fs for standalone API; Host atomic no-follow for daemon) ---
+
+priv fn open_regular_bytes(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { _ => fail fault("$path: could not open it") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail fault("$path: could not open it") }
+    if !(st.kind is .File) { fail fault("$path: not a regular file") }
+    if st.len > max_bytes {
+        fail fault("$path: file is ${st.len} bytes, over the ${max_bytes / 1_048_576} MiB limit")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) catch {
+        _ => fail fault("$path: file is over the ${max_bytes / 1_048_576} MiB limit")
+    }
+    bytes.into_vec()
+}
+
+/// Read a local picture file through the host's atomic no-follow open (O_NOFOLLOW_ANY on macOS,
+/// component-wise openat(O_NOFOLLOW) on Linux, GetFinalPathNameByHandleW + local_drive on Windows).
+priv fn open_host_bytes(path: str, max_bytes: u64, halt: Atomic<bool>, stop: Atomic<bool>) -> Vec<u8>
+    needs { Host } fails { Fault } {
+    let fsize = 0u64
+    let handle = Host.picture_open(path, max_bytes, mut fsize)
+    if handle < 0 { fail fault("$path: could not open it") }
+    defer Host.picture_close(handle)
+    if fsize > max_bytes {
+        fail fault("$path: file is $fsize bytes, over the ${max_bytes / 1_048_576} MiB limit")
+    }
+    let init_cap = std.num.min(fsize, 16_777_216u64)
+    let out = Vec.with_capacity_u8(init_cap)
+    let chunk = [0u8; 65536]
+    loop {
+        if halt.load(.Acquire) || stop.load(.Acquire) { fail fault("$path: cancelled") }
+        let rem = (max_bytes + 1) - out.len()
+        let want = std.num.min(65536u64, rem)
+        let got = Host.picture_read(handle, mut chunk[0..want])
+        if got < 0 { fail fault("$path: could not read it") }
+        if got == 0 { break }
+        out.push_bytes(chunk[0..got.to_u64()])
+        if out.len() > max_bytes {
+            fail fault("$path: file is over the ${max_bytes / 1_048_576} MiB limit")
+        }
+    }
+    move out
+}
+
+// --- SVG plug-in seam (disabled in raster-only build; implemented by p29b-svg) ---
+
+priv fn decode_svg_host(path: str, _size: Option<(u32, u32)>, _exe: str, _halt: Atomic<bool>, _stop: Atomic<bool>) -> LoadedPicture fails { Fault } {
+    fail fault("$path: unsupported image format")
+}
+
+priv fn decode_svg_file(path: str, _size: Option<(u32, u32)>) -> LoadedPicture fails { Fault } {
+    fail fault("$path: unsupported image format")
+}
+
+// --- Animated GIF decoding (checks stop flag between frames) ---
+
+priv fn load_gif_bytes_stop(path: str, bytes: [u8], max_frames: u64, max_bytes: u64, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture fails { Fault } {
+    let caps = picture_caps()
+    let hdr = image.inspect(bytes, caps) catch {
+        e => match e {
+            .PixelLimit { w, h } => {
+                check_decode_dimensions(path, w, h)?
+                fail fault("$path: ${w}\u{00d7}${h} px is over the 256 MiB decoded limit")
+            },
+            _ => fail fault("$path: invalid GIF image"),
+        }
+    }
+    if !(hdr.format is .Gif) { fail fault("$path: expected GIF image") }
+    check_decode_dimensions(path, hdr.w, hdr.h)?
+    let reader = image.gif_open(bytes, caps) catch { _ => fail fault("$path: invalid GIF stream") }
+    let frames: Vec<DecodedFrame> = []
+    let warning: Option<str> = .None
+    let total_bytes: u64 = 0
+    while !halt.load(.Acquire) && !stop.load(.Acquire) {
+        let step = image.gif_next(bytes, mut reader) catch { _ => fail fault("$path: malformed GIF frame") }
+        let .Some(gf) = step else { break }
+        if frames.len() >= max_frames {
+            fail fault("$path: GIF has more than the ${max_frames}-frame limit")
+        }
+        let ms = gf.delay_ms
+        let delay_ms = if ms <= 10u32 { 100u32 } else if ms < 20u32 { 20u32 } else { ms }
+        let cur = reader.frame()
+        let w = cur.w
+        let h = cur.h
+        let (out_w, out_h) = scale_to_limit(w, h) ?? (w, h)
+        let frame_bytes = out_w.to_u64() * out_h.to_u64() * 4
+        if frame_bytes > max_bytes || total_bytes > max_bytes - frame_bytes {
+            fail fault("$path: GIF exceeds the ${max_bytes / 1_048_576} MiB decoded limit")
+        }
+        total_bytes += frame_bytes
+        let raw_pic = DecodedPicture { width: w, height: h, rgba: cur.pixels.clone() }
+        let picture = if out_w != w || out_h != h {
+            if warning.is_none() { warning = .Some(scale_warning(path, w, h, out_w, out_h)) }
+            picture_resize(raw_pic, out_w, out_h)?
+        } else {
+            move raw_pic
+        }
+        frames.push(DecodedFrame { picture: move picture, delay_ms })
+    }
+    if halt.load(.Acquire) || stop.load(.Acquire) { fail fault("$path: cancelled") }
+    if frames.is_empty() { fail fault("$path: it has no frames") }
+    LoadedPicture { frames: move frames, warning }
+}
+
+/// Decode all frames of a GIF stream with Rust's delay clamping and frame/memory budgets.
+pub fn load_gif_bytes(path: str, bytes: [u8], max_frames: u64, max_bytes: u64) -> LoadedPicture fails { Fault } {
+    load_gif_bytes_stop(path, bytes, max_frames, max_bytes, Atomic.new(false), Atomic.new(false))?
+}
+
+// --- Raster decoding (PNG, JPEG, WebP, BMP, TGA, single-frame GIF) ---
+
+priv fn path_ext_lower(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { return "" }
+        if c == '.' { let ext = path[i + 1..n].clone(); return std.text.ascii_lower_str(ext) }
+    }
+    ""
+}
+
+/// Count SOS (0xFF 0xDA) scans in the primary JPEG stream (stopping at EOI 0xFF 0xD9
+/// so trailing metadata after EOI is ignored) and reject streams above MAX_JPEG_SCANS
+/// before allocating coefficient buffers.
+priv fn check_jpeg_scan_limit(path: str, bytes: [u8]) fails { Fault } {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return }
+    let i: u64 = 2
+    let scans: u64 = 0
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xff { i += 1 }
+        while i < bytes.len() && bytes[i] == 0xff { i += 1 }
+        if i >= bytes.len() { break }
+        let marker = bytes[i]
+        i += 1
+        if marker == 0xd9 { break }
+        if marker == 0x00 || (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 { continue }
+        if i + 2 > bytes.len() { break }
+        let seg_len = rd_u16_be(bytes, i).to_u64()
+        if seg_len < 2 || seg_len > bytes.len() - i { break }
+        i += seg_len
+        if marker == 0xda {
+            scans += 1
+            if scans > MAX_JPEG_SCANS {
+                fail fault("$path: JPEG exceeds the ${MAX_JPEG_SCANS}-scan limit")
+            }
+            // Skip entropy-coded scan data (0xFF 0x00 stuffed, 0xFF 0xD0..0xD7 restart markers).
+            while i + 1 < bytes.len() {
+                if bytes[i] != 0xff { i += 1; continue }
+                let next_b = bytes[i + 1]
+                if next_b == 0x00 || (next_b >= 0xd0 && next_b <= 0xd7) { i += 2; continue }
+                if next_b == 0xff { i += 1; continue }
+                break
+            }
+        }
+    }
+}
+
+/// Decode raster bytes (PNG, JPEG, WebP, BMP, TGA, GIF). Refuses QOI, PPM, TIFF.
+/// Accepts JPEGs with trailing metadata after EOI (matching Rust) while still rejecting truncated scans.
+pub fn load_raster_bytes(path: str, ext: str, bytes: [u8]) -> LoadedPicture fails { Fault } {
+    let caps = picture_caps()
+    let probed = try image.inspect(bytes, caps)
+    let (decoded, orient) = match probed {
+        .Ok(hdr) => {
+            match hdr.format {
+                .Qoi | .Ppm | .Tiff => fail fault("$path: unsupported image format"),
+                .Png | .Jpeg | .Gif | .Webp | .Bmp | .Tga => {},
+            }
+            check_decode_dimensions(path, hdr.w, hdr.h)?
+            if hdr.format is .Jpeg { check_jpeg_scan_limit(path, bytes)? }
+            let img = image.decode(bytes, caps) catch {
+                e => match e {
+                    .PixelLimit { w, h } => fail fault("$path: ${w}\u{00d7}${h} px is over the 256 MiB decoded limit"),
+                    .Unsupported => fail fault("$path: unsupported image format"),
+                    .Malformed => fail fault("$path: malformed or truncated image"),
+                }
+            }
+            let orientation = match hdr.format {
+                .Jpeg => exif_orientation_jpeg(bytes),
+                .Png => exif_orientation_png(bytes),
+                .Webp => exif_orientation_webp(bytes),
+                _ => 1u16,
+            }
+            (DecodedPicture { width: img.w, height: img.h, rgba: move img.pixels }, orientation)
+        },
+        .Err(.PixelLimit { w, h }) => {
+            check_decode_dimensions(path, w, h)?
+            fail fault("$path: ${w}\u{00d7}${h} px is over the 256 MiB decoded limit")
+        },
+        .Err(.Unsupported) => {
+            if ext != "tga" { fail fault("$path: unsupported image format") }
+            let hdr = image.tga_inspect(bytes, caps) catch {
+                e => match e {
+                    .PixelLimit { w, h } => {
+                        check_decode_dimensions(path, w, h)?
+                        fail fault("$path: ${w}\u{00d7}${h} px is over the 256 MiB decoded limit")
+                    },
+                    _ => fail fault("$path: malformed or unsupported TGA image"),
+                }
+            }
+            check_decode_dimensions(path, hdr.w, hdr.h)?
+            let img = image.tga_decode(bytes, caps) catch { _ => fail fault("$path: malformed or truncated TGA image") }
+            (DecodedPicture { width: img.w, height: img.h, rgba: move img.pixels }, 1u16)
+        },
+        .Err(.Malformed) => fail fault("$path: malformed or truncated image"),
+    }
+    let oriented = apply_exif_orientation(move decoded, orient)
+    let orig_w = oriented.width
+    let orig_h = oriented.height
+    let warning: Option<str> = .None
+    let final_pic = match scale_to_limit(orig_w, orig_h) {
+        .Some((nw, nh)) => {
+            warning = .Some(scale_warning(path, orig_w, orig_h, nw, nh))
+            picture_resize(oriented, nw, nh)?
+        },
+        .None => move oriented,
+    }
+    LoadedPicture { frames: [DecodedFrame { picture: move final_pic, delay_ms: 0 }], warning }
+}
+
+/// Load a picture file via Host's atomic no-follow open (used by the daemon picture worker).
+priv fn load_picture_host(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
+    needs { Host } fails { Fault } {
+    let ext = path_ext_lower(path)
+    if ext == "svg" || ext == "svgz" {
+        return decode_svg_host(path, size, exe, halt, stop)?
+    }
+    if ext == "gif" {
+        let bytes = open_host_bytes(path, MAX_RASTER_FILE_BYTES, halt, stop)?
+        return load_gif_bytes_stop(path, bytes.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES, halt, stop)?
+    }
+    let bytes = open_host_bytes(path, MAX_RASTER_FILE_BYTES, halt, stop)?
+    load_raster_bytes(path, ext, bytes.view_of())?
+}
+
+/// Load a picture file matching crates/isocast-engine/src/picture.rs::load.
+pub fn load_picture(path: str, size: Option<(u32, u32)>) -> LoadedPicture needs { std.sys.Fs } fails { Fault } {
+    let ext = path_ext_lower(path)
+    if ext == "svg" || ext == "svgz" {
+        return decode_svg_file(path, size)?
+    }
+    if ext == "gif" {
+        let bytes = open_regular_bytes(path, MAX_RASTER_FILE_BYTES)?
+        return load_gif_bytes(path, bytes.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES)?
+    }
+    let bytes = open_regular_bytes(path, MAX_RASTER_FILE_BYTES)?
+    load_raster_bytes(path, ext, bytes.view_of())?
+}
+
+// --- Inline tests ---
+
+priv fn make_test_gif(side: u32, delays_cs: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    out.push((side & 0xff).to_u8()); out.push(((side >> 8) & 0xff).to_u8())
+    out.push((side & 0xff).to_u8()); out.push(((side >> 8) & 0xff).to_u8())
+    out.push(0x80u8)
+    out.push(0u8); out.push(0u8)
+    out.push(255u8); out.push(0u8); out.push(0u8)
+    out.push(0u8); out.push(255u8); out.push(0u8)
+    for k in 0..delays_cs.len() {
+        let d = delays_cs[k]
+        out.push(0x21u8); out.push(0xf9u8); out.push(4u8); out.push(0u8)
+        out.push((d & 0xff).to_u8()); out.push(((d >> 8) & 0xff).to_u8())
+        out.push(0u8); out.push(0u8)
+        out.push(0x2cu8)
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+        out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+        out.push(0u8)
+        let idx = (k % 2).to_u32()
+        let bits = 4u32 | (idx << 3) | (5u32 << 6)
+        out.push(2u8); out.push(2u8)
+        out.push((bits & 0xff).to_u8())
+        out.push(((bits >> 8) & 0xff).to_u8())
+        out.push(0u8)
+    }
+    out.push(0x3bu8)
+    move out
+}
+
+priv fn inject_jpeg_exif(jpeg: [u8], orient: u16, little_endian: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(jpeg[0]); out.push(jpeg[1])
+    out.push(0xffu8); out.push(0xe1u8); out.push(0u8); out.push(34u8)
+    out.push_bytes(b"Exif\0\0")
+    if little_endian {
+        out.push_bytes(b"II")
+        out.push(42u8); out.push(0u8)
+        out.push(8u8); out.push(0u8); out.push(0u8); out.push(0u8)
+        out.push(1u8); out.push(0u8)
+        out.push(0x12u8); out.push(0x01u8)
+        out.push(3u8); out.push(0u8)
+        out.push(1u8); out.push(0u8); out.push(0u8); out.push(0u8)
+        out.push((orient & 0xff).to_u8()); out.push(((orient >> 8) & 0xff).to_u8()); out.push(0u8); out.push(0u8)
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    } else {
+        out.push_bytes(b"MM")
+        out.push(0u8); out.push(42u8)
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(8u8)
+        out.push(0u8); out.push(1u8)
+        out.push(0x01u8); out.push(0x12u8)
+        out.push(0u8); out.push(3u8)
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(1u8)
+        out.push(((orient >> 8) & 0xff).to_u8()); out.push((orient & 0xff).to_u8()); out.push(0u8); out.push(0u8)
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    }
+    out.push_bytes(jpeg[2..jpeg.len()])
+    move out
+}
+
+test "picture decodes PNG, JPEG, GIF, WebP, BMP and TGA and refuses QOI, PPM, TIFF and SVG" {
+    let img = image.Image {
+        w: 2, h: 2,
+        pixels: [
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   128, 64, 32, 128,
+        ],
+    }
+    let opaque = image.Image {
+        w: 2, h: 2,
+        pixels: [
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   200, 100, 50, 255,
+        ],
+    }
+    let png = image.png_encode(img)?
+    let lp = load_raster_bytes("a.png", "png", png.view_of())?
+    assert lp.frames.len() == 1 && lp.frames[0].picture.width == 2 && lp.frames[0].picture.rgba == img.pixels
+
+    let jpg = image.jpeg_encode(opaque, 95)?
+    let lj = load_raster_bytes("a.jpg", "jpg", jpg.view_of())?
+    assert lj.frames.len() == 1 && lj.frames[0].picture.width == 2 && lj.frames[0].picture.height == 2
+    let trailing = jpg.clone()
+    trailing.push_bytes(b"MPF-TRAILING-DATA")
+    assert load_raster_bytes("phone.jpg", "jpg", trailing.view_of())?.frames[0].picture.width == 2
+
+    let webp = image.webp_encode(img)?
+    let lw = load_raster_bytes("a.webp", "webp", webp.view_of())?
+    assert lw.frames[0].picture.rgba == img.pixels
+
+    let bmp = image.bmp_encode(img)?
+    let lb = load_raster_bytes("a.bmp", "bmp", bmp.view_of())?
+    assert lb.frames[0].picture.rgba == img.pixels
+
+    let tga = image.tga_encode(img)?
+    let lt = load_raster_bytes("a.tga", "tga", tga.view_of())?
+    assert lt.frames[0].picture.rgba == img.pixels
+    let tga1 = tga[0..tga.len() - 26]
+    let lt1 = load_raster_bytes("old.tga", "tga", tga1)?
+    assert lt1.frames[0].picture.width == 2 && lt1.frames[0].picture.height == 2
+
+    let qoi = image.qoi_encode(img)?
+    assert (try load_raster_bytes("a.qoi", "qoi", qoi.view_of())) is .Err(_)
+    let ppm = image.ppm_encode(opaque)?
+    assert (try load_raster_bytes("a.ppm", "ppm", ppm.view_of())) is .Err(_)
+    let tiff = image.tiff_encode(img)?
+    assert (try load_raster_bytes("a.tiff", "tiff", tiff.view_of())) is .Err(_)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.svg", b"<svg width=\"4\" height=\"4\"/>".to_vec())?
+        assert (try load_picture("/a.svg", .None)) is .Err(_)
+    }
+}
+
+test "EXIF orientation 1..8 and JPEG APP1 LE/BE match Rust apply_orientation" {
+    let base = DecodedPicture {
+        width: 2, height: 3,
+        rgba: [
+            10, 0, 0, 255,   20, 0, 0, 255,
+            11, 0, 0, 255,   21, 0, 0, 255,
+            12, 0, 0, 255,   22, 0, 0, 255,
+        ],
+    }
+    let o6 = apply_exif_orientation(base.clone(), 6)
+    assert o6.width == 3 && o6.height == 2
+    assert o6.rgba[0] == 12 && o6.rgba[4] == 11 && o6.rgba[8] == 10
+    assert o6.rgba[12] == 22 && o6.rgba[16] == 21 && o6.rgba[20] == 20
+    let o8 = apply_exif_orientation(base.clone(), 8)
+    assert o8.width == 3 && o8.height == 2
+    assert o8.rgba[0] == 20 && o8.rgba[4] == 21 && o8.rgba[8] == 22
+    let o3 = apply_exif_orientation(base.clone(), 3)
+    assert o3.width == 2 && o3.height == 3 && o3.rgba[0] == 22 && o3.rgba[20] == 10
+    let o5 = apply_exif_orientation(base.clone(), 5)
+    assert o5.width == 3 && o5.height == 2 && o5.rgba[0] == 10 && o5.rgba[4] == 11 && o5.rgba[8] == 12
+    let o7 = apply_exif_orientation(base.clone(), 7)
+    assert o7.width == 3 && o7.height == 2 && o7.rgba[0] == 22 && o7.rgba[4] == 21 && o7.rgba[8] == 20
+
+    let jpg = image.jpeg_encode(image.Image { w: 4, h: 2, pixels: Vec.filled<u8>(32, 200) }, 90)?
+    let rot_le = inject_jpeg_exif(jpg.view_of(), 6, true)
+    let rot_be = inject_jpeg_exif(jpg.view_of(), 8, false)
+    assert exif_orientation_jpeg(rot_le.view_of()) == 6
+    assert exif_orientation_jpeg(rot_be.view_of()) == 8
+    let dec = load_raster_bytes("rot.jpg", "jpg", rot_le.view_of())?
+    assert dec.frames[0].picture.width == 2 && dec.frames[0].picture.height == 4
+}
+
+test "GIF delays clamp <=10ms to 100ms, frame cap 512, byte cap, stop cancel, and huge header rejected" {
+    let gif = make_test_gif(1, [0u16, 1u16, 2u16, 5u16])
+    let loaded = load_gif_bytes("delays.gif", gif.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES)?
+    assert loaded.frames.len() == 4
+    assert loaded.frames[0].delay_ms == 100 && loaded.frames[1].delay_ms == 100
+    assert loaded.frames[2].delay_ms == 20 && loaded.frames[3].delay_ms == 50
+
+    // Stop flag cancels GIF decode cleanly between frames.
+    let cancelled = try load_gif_bytes_stop("delays.gif", gif.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES, Atomic.new(false), Atomic.new(true))
+    assert cancelled is .Err(e) && e.message.contains("cancelled")
+
+    let ok_delays = Vec.filled<u16>(MAX_GIF_FRAMES, 2u16)
+    let at_cap = make_test_gif(1, ok_delays.view_of())
+    assert load_gif_bytes("cap.gif", at_cap.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES)?.frames.len() == MAX_GIF_FRAMES
+    let over_delays = Vec.filled<u16>(MAX_GIF_FRAMES + 1, 2u16)
+    let over_cap = make_test_gif(1, over_delays.view_of())
+    let err = try load_gif_bytes("over.gif", over_cap.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES)
+    assert err is .Err(e) && e.message.contains("frame limit")
+
+    let small = make_test_gif(4, [2u16, 2u16, 2u16, 2u16])
+    assert (try load_gif_bytes("small.gif", small.view_of(), MAX_GIF_FRAMES, 256)).is_ok()
+    let over_b = try load_gif_bytes("small.gif", small.view_of(), MAX_GIF_FRAMES, 200)
+    assert over_b is .Err(e) && e.message.contains("decoded limit")
+
+    let huge = make_test_gif(1, [2u16])
+    huge[6] = (20000u32 & 0xffu32).to_u8(); huge[7] = (20000u32 >> 8u32).to_u8()
+    huge[8] = (20000u32 & 0xffu32).to_u8(); huge[9] = (20000u32 >> 8u32).to_u8()
+    let err_h = try load_gif_bytes("huge.gif", huge.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES)
+    assert err_h is .Err(e) && e.message.contains("decoded limit")
+}
+
+test "oversized PNG (>32MP and strip) downscales cleanly; truncated files and bombs rejected" {
+    let png = image.png_encode(image.Image { w: 4, h: 4, pixels: Vec.filled<u8>(64, 255) })?
+    assert (try load_raster_bytes("trunc.png", "png", png[0..png.len() - 8])) is .Err(_)
+    let jpg = image.jpeg_encode(image.Image { w: 4, h: 4, pixels: Vec.filled<u8>(64, 255) }, 80)?
+    assert (try load_raster_bytes("trunc.jpg", "jpg", jpg[0..jpg.len() - 4])) is .Err(_)
+
+    // Over-32-megapixel resize works (6000x6000 = 36 MP -> 160x160).
+    let big = DecodedPicture { width: 6000, height: 6000, rgba: Vec.filled<u8>(6000u64 * 6000u64 * 4, 200u8) }
+    let shrunk = picture_resize(big, 160, 160)?
+    assert shrunk.width == 160 && shrunk.height == 160 && shrunk.rgba[0] == 200u8
+
+    // Oversized 40,000x100 PNG downscales to 8,192x20 with warning.
+    let wide_px = Vec.filled<u8>(40_000 * 100 * 4, 255u8)
+    let wide_png = image.png_encode(image.Image { w: 40_000, h: 100, pixels: move wide_px })?
+    let lw = load_raster_bytes("wide.png", "png", wide_png.view_of())?
+    assert lw.frames[0].picture.width == 8192 && lw.frames[0].picture.height == 20
+    assert lw.warning is .Some(msg) && msg.contains("40000") && msg.contains("8,192")
+
+    // Decompression bomb header: 10,000x10,000 Luma8 PNG rejected before decode (>256 MiB RGBA8).
+    let bomb: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x27, 0x10, 0x00, 0x00, 0x27, 0x10,
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let crc = std.hash.crc32(bomb[12..29])
+    bomb[29] = ((crc >> 24) & 0xff).to_u8()
+    bomb[30] = ((crc >> 16) & 0xff).to_u8()
+    bomb[31] = ((crc >> 8) & 0xff).to_u8()
+    bomb[32] = (crc & 0xff).to_u8()
+    let bomb_err = try load_raster_bytes("bomb.png", "png", bomb.view_of())
+    assert bomb_err is .Err(e) && e.message.contains("decoded limit")
+
+    // Progressive JPEG exceeding MAX_JPEG_SCANS is rejected before decode work.
+    let many_scans: Vec<u8> = [0xff, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00]
+    for _ in 0..70u64 {
+        many_scans.push_bytes([0xffu8, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00, 0x00])
+    }
+    many_scans.push_bytes([0xffu8, 0xd9])
+    let scan_err = try check_jpeg_scan_limit("many.jpg", many_scans.view_of())
+    assert scan_err is .Err(e) && e.message.contains("scan limit")
+}
