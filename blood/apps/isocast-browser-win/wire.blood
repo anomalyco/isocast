@@ -1,0 +1,355 @@
+namespace isocast_browser_win
+
+priv const PAGE_LIMIT: u64 = 2097152
+priv const BAD_PAGE: str = "expected \"page url|file <hex> <hex>\" on stdin"
+
+@derive(Copy)
+priv struct Config {
+    w: u32 = 0
+    h: u32 = 0
+    fps: u32 = 0
+    audio: bool = false
+    own: bool = false
+}
+
+priv struct Page {
+    file: bool
+    location: Vec<u8>
+    css: str
+}
+
+priv fn decimal(text: str) -> bool {
+    if text.is_empty() { return false }
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_digit(c) { return false } }
+    true
+}
+
+priv fn unsigned(s: str) -> Option<u64> {
+    let digits = s.strip_prefix("+") ?? s.clone()
+    if !decimal(digits) { return .None }
+    .Some(std.num.parse_u64(digits) ?? return .None)
+}
+
+priv fn number(s: str) -> Option<u32> {
+    let n = unsigned(s)?
+    if n > 4294967295 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn options(args: [str]) -> Config fails { Problem } {
+    let c = Config {}
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--audio" { c.audio = true; continue }
+        if key == "--own" { c.own = true; continue }
+        if !(key is "--width" | "--height" | "--fps") { fail invalid("unknown argument \"$key\"") }
+        if i == args.len() { fail invalid("$key needs a value") }
+        let n = number(args[i]) ?? fail invalid("$key: a number")
+        match key {
+            "--width" => c.w = n
+            "--height" => c.h = n
+            _ => c.fps = n
+        }
+        i += 1
+    }
+    if c.w == 0 || c.w > 8192 || c.h == 0 || c.h > 8192 || c.fps == 0 || c.fps > 240 {
+        fail invalid("bad size or rate: ${c.w}x${c.h} at ${c.fps} fps")
+    }
+    c
+}
+
+priv fn parse_page(line: str) -> Option<Page> {
+    let file = line.starts_with("page file ")
+    let raw = if file { line[10..].clone() } else { line.strip_prefix("page url ") ?? return .None }
+    let pair = raw.split_once(" ") ?? return .None
+    let location = std.enc.hex_decode_vec(pair.before) ?? return .None
+    let css = std.bytes.to_str(std.enc.hex_decode_vec(pair.after) ?? return .None) ?? return .None
+    if location.is_empty() || location.contains(0) || css.contains("\0") { return .None }
+    if !file && (try std.bytes.validate_utf8(location)).is_err() { return .None }
+    .Some(Page { file, location, css })
+}
+
+// Never echo the first line: it can contain credentials. Keep any trailing
+// bytes that arrived in the same read so early commands are not lost.
+priv fn read_page(mut tail: std.bytes.Bytes) -> Page needs { Host } fails { Problem } {
+    let chunk = [0u8; 8192]
+    let line = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let count = Host.read_stdin(mut chunk)
+        if count < 0 { fail invalid("reading the page from stdin: I/O error") }
+        let n = count.to_u64()
+        let nl = std.bytes.find_byte(chunk, 0, n, '\n')
+        if line.len() + nl > PAGE_LIMIT { fail invalid("browser input line exceeds its size limit") }
+        line.push_bytes(chunk[..nl])
+        if nl < n { tail.push_bytes(chunk[nl+1..n]); break }
+        if n == 0 { break }
+    }
+    let end = line.len()
+    while end > 0 && line.byte(end-1) == '\r' { end -= 1 }
+    let s = line.to_str_range(0, end) ?? fail invalid(BAD_PAGE)
+    parse_page(s) ?? fail invalid(BAD_PAGE)
+}
+
+priv fn header(tag: str, len: u64) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(8 + len)
+    bytes.push_bytes(tag)
+    bytes.push_u32_le(len.to_u32())
+    bytes
+}
+
+priv fn record(tag: str, text: str) -> Vec<u8> {
+    let bytes = header(tag, text.len())
+    bytes.push_bytes(text)
+    bytes
+}
+
+priv fn failure(reason: str) -> Vec<u8> {
+    let end = std.num.min(4000u64, reason.len())
+    while end < reason.len() && (reason.byte(end) & 192) == 128 { end -= 1 }
+    record("FAIL", reason[..end])
+}
+
+// The page can submit arbitrary text. Validate the claimed rate and the
+// encoded size before allocating samples, then require whole stereo f32s.
+priv fn audio_record(message: str) -> Option<Vec<u8>> {
+    let pair = message.split_once(":") ?? return .None
+    let head = pair.before
+    let marker = if head.contains("@") { "@" } else { "+" }
+    let timing = try head.split_once(marker)
+    let rate = if timing is .Ok(t) { number(t.before)? } else { number(head)? }
+    if rate < 8000 || rate > 192000 { return .None }
+    let end = if timing is .Ok(t) { unsigned(t.after)? } else { 0u64 }
+    let second = rate.to_u64() * 8
+    if pair.after.len() % 4 != 0 || pair.after.len() > (second + 2) / 3 * 4 { return .None }
+    let samples = std.enc.base64_decode_vec(pair.after, .Standard) ?? return .None
+    if samples.len() > second || samples.len() % 8 != 0 { return .None }
+    let timed = timing.is_ok() && !samples.is_empty()
+    let rec = if timed { header("AUDT", 13 + samples.len()) } else { header("AUDI", 4 + samples.len()) }
+    rec.push_u32_le(rate)
+    if timed {
+        rec.push(if marker == "+" { 1 } else { 0 })
+        rec.push_u64_le(end)
+    }
+    rec.push_bytes(samples)
+    .Some(rec)
+}
+
+// Prioritized, nonblocking output scheduler. The OS pipe writer owns one
+// active WriteFile buffer; Blood keeps one replaceable latest picture, a
+// coalesced heartbeat, and two bounded control FIFOs.
+priv struct Output {
+    beat: bool = false
+    audio: Vec<Vec<u8>> = []
+    audio_bytes: u64 = 0
+    pages: Vec<Vec<u8>> = []
+    next: std.bytes.Bytes = std.bytes.Bytes.new()
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: bool = false
+    timed: bool = false
+    captured: u64 = 0
+    base_age: u64 = 0
+    item: Vec<u8> = []
+    sending_frame: bool = false
+}
+
+priv fn send_audio(mut q: Output, move bytes: Vec<u8>) {
+    while !q.audio.is_empty() && (q.audio.len() >= 128 || q.audio_bytes + bytes.len() > 4194304) {
+        // Keep 12-byte document resets (`48000:`) ordered ahead of samples.
+        let at = 0u64
+        while at < q.audio.len() && q.audio[at].len() == 12 { at += 1 }
+        if at == q.audio.len() { at = 0 }
+        let dropped = q.audio.remove(at) ?? return
+        q.audio_bytes -= dropped.len()
+    }
+    q.audio_bytes += bytes.len()
+    q.audio.push(move bytes)
+}
+
+priv fn send_page(mut q: Output, message: str) {
+    if message.len() > 4096 { return }
+    if q.pages.len() >= 64 { let _ = q.pages.remove(0) ?? return }
+    q.pages.push(record("PAGE", message))
+}
+
+priv fn clear_media(mut q: Output) {
+    q.audio.clear()
+    q.audio_bytes = 0
+    q.pages.clear()
+    q.pending = false
+}
+
+priv fn ensure_timed_scratch(mut q: Output, c: Config) {
+    let size = c.w.to_u64() * c.h.to_u64() * 4 + 20
+    if q.scratch.len() != size {
+        q.scratch.clear()
+        q.scratch.push_str("FRMT")
+        q.scratch.push_u32_le((size - 8).to_u32())
+        q.scratch.push_u32_le(c.w)
+        q.scratch.push_u32_le(c.h)
+        q.scratch.push_u32_le(0)
+        q.scratch.resize(size, 0)
+    } else {
+        q.scratch.put_u32_le(16, 0)
+    }
+}
+
+// Publish the picture written into `q.scratch` as the latest unsent frame.
+// Returns true when an older unsent picture was replaced.
+priv fn commit_timed_frame(mut q: Output, captured: u64, base_age: u64) -> bool {
+    std.mem.swap(mut q.scratch, mut q.next)
+    let replaced = q.pending
+    q.pending = true
+    q.timed = true
+    q.captured = captured
+    q.base_age = base_age
+    replaced
+}
+
+// Publish a transparent `FRAM` picture (for `unload` or empty-page fallback).
+priv fn prepare_blank_frame(mut q: Output, c: Config) -> bool {
+    let size = c.w.to_u64() * c.h.to_u64() * 4 + 16
+    q.next.clear()
+    q.next.push_str("FRAM")
+    q.next.push_u32_le((size - 8).to_u32())
+    q.next.push_u32_le(c.w)
+    q.next.push_u32_le(c.h)
+    q.next.resize(size, 0)
+    let replaced = q.pending
+    q.pending = true
+    q.timed = false
+    q.captured = 0
+    q.base_age = 0
+    replaced
+}
+
+priv fn promote(mut q: Output, now: u64) -> bool {
+    q.sending_frame = false
+    q.item.clear()
+    if q.beat {
+        q.beat = false
+        q.item = header("REDY", 0)
+    } else if !q.audio.is_empty() {
+        q.item = q.audio.remove(0) ?? return false
+        q.audio_bytes -= q.item.len()
+    } else if !q.pages.is_empty() {
+        q.item = q.pages.remove(0) ?? return false
+    } else if q.pending {
+        if q.timed {
+            let elapsed = if now > q.captured { now - q.captured } else { 0 }
+            let age = std.num.min(500000u64, q.base_age + elapsed)
+            q.next.put_u32_le(16, age.to_u32())
+        }
+        q.pending = false
+        q.sending_frame = true
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn flush(mut q: Output) -> bool needs { Host } {
+    loop {
+        if Host.out_closed() { return false }
+        if Host.out_busy() { return true }
+        if !promote(mut q, Host.now()) { return true }
+        let ok = if q.sending_frame {
+            Host.out_submit(q.next.view_range(0, q.next.len()))
+        } else {
+            Host.out_submit(q.item.view_of())
+        }
+        q.sending_frame = false
+        q.item.clear()
+        if !ok { return false }
+    }
+}
+
+priv fn report(mut q: Output, e: Problem) -> u8 needs { Host } {
+    let _ = q.beat
+    let _ = Host.out_fail(failure(e.message), 1000)
+    e.code
+}
+
+test "helper arguments and page encoding match the daemon" {
+    let c = options(["--width", "8192", "--height", "1", "--fps", "240", "--own", "--audio"])?
+    assert c.w == 8192 && c.h == 1 && c.fps == 240 && c.own && c.audio
+    for n in ["0", "-1", "241", "1.0", "99999999999999999999"] {
+        assert (try options(["--width", "1", "--fps", n.clone(), "--height", "1"])).is_err()
+    }
+    assert (try options(["--width", "8193", "--height", "1", "--fps", "1"])).is_err()
+    assert (try options(["--width", "1", "--height", "1", "--fps"])).is_err()
+    let .Some(p) = parse_page("page url 687474703a2f2f612f ") else { assert false; return }
+    assert !p.file && p.location.view_of() == b"http://a/" && p.css.is_empty()
+    assert parse_page("page file 433a5c612e68746d6c 626F64797B7D").is_some()
+    for bad in ["", "page ftp 61 ", "page url zz ", "page url ff ", "page file 00 ", "page file 61", "page file 61 ff", "page url 61  62", "page file 6 "] {
+        assert parse_page(bad).is_none()
+    }
+}
+
+test "audio timing, reset markers and malicious messages" {
+    let .Some(reset) = audio_record("48000:") else { assert false; return }
+    assert reset.view_of() == b"AUDI\x04\0\0\0\x80\xbb\0\0"
+    let .Some(chunk) = audio_record("48000+12500:AAAAPwAAAL8=") else { assert false; return }
+    assert chunk.view_of()[..13] == b"AUDT\x15\0\0\0\x80\xbb\0\0\x01"
+    assert chunk.view_of()[13..21] == b"\xd4\x30\0\0\0\0\0\0"
+    assert chunk.view_of()[21..] == b"\0\0\0\x3f\0\0\0\xbf"
+    assert audio_record("44100@42:AAAAAAAAAAA=").is_some()
+    for bad in ["48000@bad:", "8000:AA==", "48000:@@", "7999:", "192001:", "8000:AAAAAAAAAAA", "8000:AAAAAAAAAAB=", "48000@18446744073709551616:"] {
+        assert audio_record(bad).is_none()
+    }
+    let raw = std.bytes.Bytes.zeroed(64000)
+    assert audio_record("8000:${std.enc.base64_str(raw, .Standard)}").is_some()
+    raw.resize(64008, 0)
+    assert audio_record("8000:${std.enc.base64_str(raw, .Standard)}").is_none()
+}
+
+test "priority, reset preservation, latest picture, age cap and unload" {
+    let q = Output {}
+    let c = Config { w: 2, h: 1, fps: 30 }
+    ensure_timed_scratch(mut q, c)
+    assert !commit_timed_frame(mut q, 1, 1000)
+    ensure_timed_scratch(mut q, c)
+    assert commit_timed_frame(mut q, 1000000, 1200)
+    send_page(mut q, "hello")
+    send_audio(mut q, move header("AUDI", 0))
+    let reset = header("AUDI", 4)
+    reset.push_u32_le(48000)
+    send_audio(mut q, move reset)
+    for _ in 0..127 { send_audio(mut q, move record("AUDI", "000000000000")) }
+    assert q.audio.len() == 128 && q.audio[0].len() == 12
+    q.beat = true
+    assert promote(mut q, 1000100) && q.item.view_of() == b"REDY\0\0\0\0"
+    for _ in 0..128 {
+        assert promote(mut q, 1000100) && q.item.view_of()[..4] == b"AUDI"
+    }
+    assert promote(mut q, 1000100) && q.item.view_of() == b"PAGE\x05\0\0\0hello"
+    assert promote(mut q, 1000100) && q.sending_frame
+    assert q.next.view_range(0, 8) == b"FRMT\x14\0\0\0"
+    // base_age 1200 + elapsed 100 = 1300 = 0x0514
+    assert q.next.view_range(16, 20) == b"\x14\x05\0\0"
+    ensure_timed_scratch(mut q, c)
+    let _ = commit_timed_frame(mut q, 1, 400000)
+    assert promote(mut q, 999999) && q.next.view_range(16, 20) == b"\x20\xa1\x07\0"
+    let _ = prepare_blank_frame(mut q, c)
+    assert promote(mut q, 999999) && q.sending_frame && q.next.len() == 24
+    assert q.next.view_range(0, 8) == b"FRAM\x10\0\0\0"
+    assert q.next.view_range(16, 24) == b"\0\0\0\0\0\0\0\0"
+}
+
+test "text record UTF-8 boundaries and bounded page output" {
+    let text = ""
+    for _ in 0..3999 { text.push_byte('a') }
+    text.push("\u{20ac}")
+    let error = failure(text)
+    assert error.len() == 4007
+    assert error.view_of()[..8] == b"FAIL\x9f\x0f\0\0"
+    assert std.bytes.to_str(error.view_of()[8..])? == text[..3999]
+    let q = Output {}
+    send_page(mut q, "$text$text")
+    assert q.pages.is_empty()
+    for i in 0..65 { send_page(mut q, "$i") }
+    assert q.pages.len() == 64
+    assert q.pages[0].view_of() == b"PAGE\x01\0\0\0\x31"
+}

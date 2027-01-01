@@ -1,0 +1,368 @@
+/// Pure-Blood filter asset decoding (`image_mask` via the `image` package in
+/// `picture.blood`, `.cube` 3D LUTs via streaming line scanning, and `.png`
+/// LUT tables) for off-RT decoding on `picture_worker`.
+namespace isocastd_core
+
+pub const MAX_CUBE_BYTES: u64 = 128 * 1024 * 1024
+pub const MAX_CUBE_SIZE: u32 = 129
+pub const MAX_PNG_LUT_SIZE: u32 = 256
+
+/// A ready filter texture staged as an immutable native surface on bank 19200.
+priv struct FilterAssetRef {
+    lut: bool = false,
+    path: str = "",
+    raw_paths: Vec<str> = [],
+    token: frame.Token = frame.Token.new(0, 0, 0),
+    width: u32 = 0,
+    height: u32 = 0,
+    lut_size: u32 = 0,
+    lut_cols: u32 = 0,
+    domain_min: [f32; 3] = [0.0; 3],
+    domain_max: [f32; 3] = [1.0; 3],
+}
+
+/// Decoded filter asset ready for immutable native staging (`Host.still_stage`).
+priv struct DecodedFilterAsset {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    lut_size: u32 = 0,
+    lut_cols: u32 = 0,
+    domain_min: [f32; 3] = [0.0; 3],
+    domain_max: [f32; 3] = [1.0; 3],
+    warning: Option<str> = .None,
+}
+
+/// Expand and validate a local `image_mask` or `lut` file path using the same
+/// lexical expansion and path-confinement rules as image sources.
+priv fn filter_asset_path(raw: str, cfg: Settings, lut: bool) -> str {
+    let path = picture_path(raw, cfg)
+    if path.is_empty() { return "" }
+    let ext = path_ext_lower(path)
+    if lut {
+        if ext != "cube" && ext != "png" { return "" }
+    } else {
+        if !(ext is "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tga" | "svg" | "svgz") {
+            return ""
+        }
+    }
+    path
+}
+
+/// Convert straight-alpha RGBA8 to premultiplied BGRA8 with exact rounding
+/// `(c * a + 127) / 255` matching Rust `image_mask` upload.
+priv fn premultiply_rgba_to_bgra(pic: DecodedPicture) -> Vec<u8> {
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    let total = w * h * 4
+    let out = Vec.zeroed_u8(total)
+    let src = pic.rgba.view_of()
+    let dst = out.view_of_mut()
+    let i: u64 = 0
+    while i + 4 <= total {
+        let a = src[i + 3].to_u32()
+        let r = (src[i].to_u32() * a + 127u32) / 255u32
+        let g = (src[i + 1].to_u32() * a + 127u32) / 255u32
+        let b = (src[i + 2].to_u32() * a + 127u32) / 255u32
+        dst[i] = b.to_u8()
+        dst[i + 1] = g.to_u8()
+        dst[i + 2] = r.to_u8()
+        dst[i + 3] = a.to_u8()
+        i += 4
+    }
+    move out
+}
+
+/// Compute 2D tile grid `(cols, rows, tex_w, tex_h)` for an `n^3` 3D LUT.
+priv fn lut_tile_layout(n: u32) -> Option<(u32, u32, u32, u32)> {
+    if n < 2 || n > MAX_PNG_LUT_SIZE { return .None }
+    let cols = n.to_f64().sqrt().ceil().to_u32()
+    if cols == 0 { cols = 1 }
+    let rows = (n + cols - 1) / cols
+    let tw = cols.to_u64() * n.to_u64()
+    let th = rows.to_u64() * n.to_u64()
+    if tw == 0 || th == 0 || tw > MAX_PICTURE_DIMENSION.to_u64() || th > MAX_PICTURE_DIMENSION.to_u64() {
+        return .None
+    }
+    .Some((cols, rows, tw.to_u32(), th.to_u32()))
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn trim_ascii_bounds(bytes: [u8], s0: u64, e0: u64) -> (u64, u64) {
+    let s = s0
+    let e = e0
+    while s < e && is_ascii_ws(bytes[s]) { s += 1 }
+    while e > s && is_ascii_ws(bytes[e - 1]) { e -= 1 }
+    (s, e)
+}
+
+priv fn next_ascii_tok(bytes: [u8], pos0: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let pos = pos0
+    while pos < end && is_ascii_ws(bytes[pos]) { pos += 1 }
+    if pos >= end { return .None }
+    let start = pos
+    while pos < end && !is_ascii_ws(bytes[pos]) { pos += 1 }
+    .Some((start, pos, pos))
+}
+
+priv fn slice_eq_ascii(bytes: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len() { return false }
+    for i in 0..lb.len() {
+        if bytes[s + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn parse_tok_f32(bytes: [u8], s: u64, e: u64) -> Option<f32> {
+    let text = std.text.from_utf8_slice(bytes[s..e]) ?? return .None
+    let v = std.num.parse_f64(text) ?? return .None
+    if !v.is_finite() { return .None }
+    let f = v.to_f32()
+    if !f.is_finite() { return .None }
+    .Some(f)
+}
+
+priv fn parse_tok_u32(bytes: [u8], s: u64, e: u64) -> Option<u32> {
+    if s >= e || e - s > 10 { return .None }
+    let acc = 0u64
+    for i in s..e {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_u64()
+        if acc > 4294967295 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn quantize_lut_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0f32, 1.0f32)
+    (c * 255.0f32).round().clamp(0.0f32, 255.0f32).to_u8()
+}
+
+/// Stream-parse an Adobe `.cube` 3D LUT line by line directly over `bytes`
+/// (zero per-line string allocations) and pack into a 2D tiled BGRA8 texture.
+priv fn parse_cube_lut_bytes(path: str, bytes: [u8], halt: Atomic<bool>, stop: Atomic<bool>)
+    -> DecodedFilterAsset fails { Fault } {
+    if bytes.len() > MAX_CUBE_BYTES {
+        fail fault("$path: LUT exceeds 128 MiB limit")
+    }
+    let pos: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    let n = 0u32
+    let cols = 0u32
+    let tex_w = 0u32
+    let tex_h = 0u32
+    let domain_min = [0.0f32; 3]
+    let domain_max = [1.0f32; 3]
+    let bgra: Vec<u8> = []
+    let expected = 0u64
+    let count = 0u64
+    let lines = 0u64
+
+    while pos < bytes.len() {
+        lines += 1
+        if (lines & 4095u64) == 0 && (halt.load(.Acquire) || stop.load(.Acquire)) {
+            fail fault("$path: cancelled")
+        }
+        let line_start = pos
+        while pos < bytes.len() && bytes[pos] != '\n' { pos += 1 }
+        let line_end = pos
+        if pos < bytes.len() && bytes[pos] == '\n' { pos += 1 }
+        let (s, e) = trim_ascii_bounds(bytes, line_start, line_end)
+        if s >= e || bytes[s] == '#' { continue }
+
+        let .Some((t0s, t0e, p1)) = next_ascii_tok(bytes, s, e) else { continue }
+        if slice_eq_ascii(bytes, t0s, t0e, "TITLE") { continue }
+        if slice_eq_ascii(bytes, t0s, t0e, "LUT_1D_SIZE") {
+            fail fault("$path: 1D LUTs are not supported")
+        }
+        if slice_eq_ascii(bytes, t0s, t0e, "LUT_3D_SIZE") {
+            if n != 0 { fail fault("$path: duplicate LUT_3D_SIZE") }
+            let .Some((t1s, t1e, p2)) = next_ascii_tok(bytes, p1, e) else { fail fault("$path: missing LUT_3D_SIZE") }
+            if next_ascii_tok(bytes, p2, e).is_some() { fail fault("$path: trailing LUT_3D_SIZE tokens") }
+            let sz = parse_tok_u32(bytes, t1s, t1e) ?? fail fault("$path: invalid LUT_3D_SIZE")
+            if sz < 2 || sz > MAX_CUBE_SIZE {
+                fail fault("$path: LUT_3D_SIZE $sz outside 2..$MAX_CUBE_SIZE")
+            }
+            let (c, _, tw, th) = lut_tile_layout(sz) ?? fail fault("$path: LUT dimensions exceed texture limit")
+            n = sz
+            cols = c
+            tex_w = tw
+            tex_h = th
+            expected = sz.to_u64() * sz.to_u64() * sz.to_u64()
+            bgra = Vec.zeroed_u8(tw.to_u64() * th.to_u64() * 4)
+            continue
+        }
+        if slice_eq_ascii(bytes, t0s, t0e, "DOMAIN_MIN") || slice_eq_ascii(bytes, t0s, t0e, "DOMAIN_MAX") {
+            let is_min = slice_eq_ascii(bytes, t0s, t0e, "DOMAIN_MIN")
+            let .Some((a0, a1, pa)) = next_ascii_tok(bytes, p1, e) else { fail fault("$path: invalid domain") }
+            let .Some((b0, b1, pb)) = next_ascii_tok(bytes, pa, e) else { fail fault("$path: invalid domain") }
+            let .Some((c0, c1, pc)) = next_ascii_tok(bytes, pb, e) else { fail fault("$path: invalid domain") }
+            if next_ascii_tok(bytes, pc, e).is_some() { fail fault("$path: invalid domain") }
+            let v0 = parse_tok_f32(bytes, a0, a1) ?? fail fault("$path: invalid domain float")
+            let v1 = parse_tok_f32(bytes, b0, b1) ?? fail fault("$path: invalid domain float")
+            let v2 = parse_tok_f32(bytes, c0, c1) ?? fail fault("$path: invalid domain float")
+            if is_min { domain_min = [v0, v1, v2] } else { domain_max = [v0, v1, v2] }
+            continue
+        }
+
+        // Data row: R G B (red fastest, green middle, blue slowest).
+        if n == 0 { fail fault("$path: LUT data before LUT_3D_SIZE") }
+        let .Some((g0, g1, pg)) = next_ascii_tok(bytes, p1, e) else { fail fault("$path: malformed LUT entry") }
+        let .Some((b0, b1, pb)) = next_ascii_tok(bytes, pg, e) else { fail fault("$path: malformed LUT entry") }
+        if next_ascii_tok(bytes, pb, e).is_some() { fail fault("$path: trailing data on LUT entry") }
+        let rf = parse_tok_f32(bytes, t0s, t0e) ?? fail fault("$path: invalid LUT value")
+        let gf = parse_tok_f32(bytes, g0, g1) ?? fail fault("$path: invalid LUT value")
+        let bf = parse_tok_f32(bytes, b0, b1) ?? fail fault("$path: invalid LUT value")
+        if count >= expected { fail fault("$path: too many LUT entries") }
+        let nu = n.to_u64()
+        let cu = cols.to_u64()
+        let r_idx = count % nu
+        let g_idx = (count / nu) % nu
+        let b_idx = count / (nu * nu)
+        let tx = b_idx % cu
+        let ty = b_idx / cu
+        let px = tx * nu + r_idx
+        let py = ty * nu + g_idx
+        let off = (py * tex_w.to_u64() + px) * 4
+        let dst = bgra.view_of_mut()
+        dst[off] = quantize_lut_u8(bf)
+        dst[off + 1] = quantize_lut_u8(gf)
+        dst[off + 2] = quantize_lut_u8(rf)
+        dst[off + 3] = 255u8
+        count += 1
+    }
+
+    if n == 0 { fail fault("$path: missing LUT_3D_SIZE") }
+    if count != expected { fail fault("$path: expected $expected entries, got $count") }
+    if domain_min[0] >= domain_max[0] || domain_min[1] >= domain_max[1] || domain_min[2] >= domain_max[2] {
+        fail fault("$path: invalid LUT domain")
+    }
+    DecodedFilterAsset { bgra: move bgra, width: tex_w, height: tex_h, lut_size: n, lut_cols: cols, domain_min, domain_max }
+}
+
+/// Decode a `.png` 3D LUT using the official `image` package without downscaling
+/// strips (e.g. 4096x64 or 16384x128), then pack into our 2D tiled BGRA8 layout.
+priv fn decode_png_lut_bytes(path: str, bytes: [u8]) -> DecodedFilterAsset fails { Fault } {
+    let caps = picture_caps()
+    let hdr = image.inspect(bytes, caps) catch { _ => fail fault("$path: malformed or unsupported PNG LUT") }
+    if !(hdr.format is .Png) { fail fault("$path: expected PNG LUT") }
+    check_decode_dimensions(path, hdr.w, hdr.h)?
+    let w = hdr.w
+    let h = hdr.h
+    let pixels = w.to_u64() * h.to_u64()
+    let size = pixels.to_f64().cbrt().round().to_u32()
+    if size < 2 || size > MAX_PNG_LUT_SIZE ||
+        size.to_u64() * size.to_u64() * size.to_u64() != pixels ||
+        w % size != 0 || h % size != 0 {
+        fail fault("$path: ${w}x${h} holds no cube of colors")
+    }
+    let (cols, _, tex_w, tex_h) = lut_tile_layout(size) ?? fail fault("$path: LUT dimensions exceed texture limit")
+    let img = image.decode(bytes, caps) catch { _ => fail fault("$path: malformed PNG LUT") }
+    if img.w != w || img.h != h { fail fault("$path: PNG LUT size mismatch") }
+    let need = pixels * 4
+    if img.pixels.len() < need { fail fault("$path: truncated PNG LUT data") }
+
+    let across = (w / size).to_u64()
+    let nu = size.to_u64()
+    let cu = cols.to_u64()
+    let src = img.pixels.view_of()
+    let bgra = Vec.zeroed_u8(tex_w.to_u64() * tex_h.to_u64() * 4)
+    let dst = bgra.view_of_mut()
+    for b in 0..nu {
+        let sx0 = (b % across) * nu
+        let sy0 = (b / across) * nu
+        let dx0 = (b % cu) * nu
+        let dy0 = (b / cu) * nu
+        for g in 0..nu {
+            let srow = (sy0 + g) * w.to_u64() + sx0
+            let drow = (dy0 + g) * tex_w.to_u64() + dx0
+            for r in 0..nu {
+                let si = (srow + r) * 4
+                let di = (drow + r) * 4
+                dst[di] = src[si + 2]
+                dst[di + 1] = src[si + 1]
+                dst[di + 2] = src[si]
+                dst[di + 3] = 255u8
+            }
+        }
+    }
+    DecodedFilterAsset { bgra: move bgra, width: tex_w, height: tex_h, lut_size: size, lut_cols: cols }
+}
+
+/// Decode one `image_mask` or `lut` file off the media thread via `Host.picture_open`
+/// (atomic no-follow-any on macOS, Linux, and Windows) and the official `image` package.
+priv fn decode_filter_asset_host(path: str, lut: bool, exe: str, halt: Atomic<bool>, stop: Atomic<bool>)
+    -> DecodedFilterAsset needs { Host } fails { Fault } {
+    if !lut {
+        let loaded = load_picture_host(path, .None, exe, halt, stop)?
+        if loaded.frames.is_empty() { fail fault("$path: image has no frames") }
+        let pic = loaded.frames[0].picture.clone()
+        let bgra = premultiply_rgba_to_bgra(pic)
+        return DecodedFilterAsset {
+            bgra: move bgra, width: loaded.frames[0].picture.width, height: loaded.frames[0].picture.height,
+            warning: loaded.warning,
+        }
+    }
+    let ext = path_ext_lower(path)
+    if ext == "cube" {
+        let bytes = open_host_bytes(path, MAX_CUBE_BYTES, halt, stop)?
+        return parse_cube_lut_bytes(path, bytes.view_of(), halt, stop)?
+    }
+    if ext == "png" {
+        let bytes = open_host_bytes(path, MAX_RASTER_FILE_BYTES, halt, stop)?
+        return decode_png_lut_bytes(path, bytes.view_of())?
+    }
+    fail fault("$path: unsupported LUT format")
+}
+
+test "streaming cube parser handles BOM, domain, blank-line floods and rejects 1D/truncated" {
+    let cube = "\u{feff}# sample\nTITLE \"Swap\"\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\nLUT_3D_SIZE 2\n"
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                cube.push("${b}.0 ${g}.0 ${r}.0\n")
+            }
+        }
+    }
+    let bytes: [u8] = cube
+    let dec = parse_cube_lut_bytes("swap.cube", bytes, Atomic.new(false), Atomic.new(false))?
+    assert dec.lut_size == 2 && dec.lut_cols == 2 && dec.width == 4 && dec.height == 2
+    // Entry (r=1, g=0, b=0) -> RGB=(0,0,1) -> BGRA=(255,0,0,255) at pixel (1, 0).
+    assert dec.bgra[4] == 255u8 && dec.bgra[5] == 0u8 && dec.bgra[6] == 0u8 && dec.bgra[7] == 255u8
+
+    // 100k blank lines stream without allocating per-line strings.
+    let blanks = Vec.with_capacity_u8(100_064)
+    for _ in 0..100_000 { blanks.push('\n') }
+    let tail: [u8] = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    blanks.push_bytes(tail)
+    let ok_blank = parse_cube_lut_bytes("blank.cube", blanks.view_of(), Atomic.new(false), Atomic.new(false))?
+    assert ok_blank.lut_size == 2
+
+    let bad1d: [u8] = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+    assert (try parse_cube_lut_bytes("1d.cube", bad1d, Atomic.new(false), Atomic.new(false))).is_err()
+    let trunc: [u8] = "LUT_3D_SIZE 2\n0 0 0\n"
+    assert (try parse_cube_lut_bytes("short.cube", trunc, Atomic.new(false), Atomic.new(false))).is_err()
+}
+
+test "premultiply_rgba_to_bgra rounds half-up and PNG LUT decodes strips cleanly" {
+    let pic = DecodedPicture { width: 2, height: 1, rgba: [200u8, 100u8, 50u8, 128u8, 255u8, 0u8, 0u8, 0u8] }
+    let bgra = premultiply_rgba_to_bgra(pic)
+    // (50*128+127)/255=25, (100*128+127)/255=50, (200*128+127)/255=100
+    assert bgra == [25u8, 50u8, 100u8, 128u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Build a valid 4x2 (size=2) strip PNG using image.encode_png and decode as PNG LUT.
+    let strip = image.Image { w: 4, h: 2, pixels: [
+        0u8, 0u8, 0u8, 255u8,     255u8, 0u8, 0u8, 255u8,   0u8, 0u8, 255u8, 255u8,   255u8, 0u8, 255u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,   255u8, 255u8, 0u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    ] }
+    let encoded = image.png_encode(strip)?
+    let lut = decode_png_lut_bytes("strip.png", encoded.view_of())?
+    assert lut.lut_size == 2 && lut.lut_cols == 2 && lut.width == 4 && lut.height == 2
+    // Pixel (r=1, g=1, b=1) -> (x=3, y=1) -> white (255,255,255,255)
+    let off = (1u64 * 4u64 + 3u64) * 4u64
+    assert lut.bgra[off] == 255u8 && lut.bgra[off + 1] == 255u8 && lut.bgra[off + 2] == 255u8 && lut.bgra[off + 3] == 255u8
+}

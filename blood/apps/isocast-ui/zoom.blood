@@ -1,0 +1,118 @@
+/// Zoom to the mouse: a screen enlarged around the pointer and following it, and back. What's
+/// zoomed is the engine's to say; how far and how is the source's own setting.
+namespace isocast_ui
+
+pub struct Zoom {
+    /// The sources zoomed in now.
+    pub on: Vec<str> = []
+    /// The first status that can know about the last change.
+    pub from: u64 = 0
+}
+
+priv const AMOUNTS: [f64; 5] = [1.5, 2.0, 2.5, 3.0, 4.0]
+
+/// Whether this engine can zoom a source: a whole screen, on a Mac.
+pub fn Model.zooms(m: Model, id: str) -> bool {
+    let mac = if m.engine_os.is_empty() { here() is .MacOs } else { m.engine_os == "macos" }
+    mac && m.offers("mouse_zoom") && (isocast.proto.text(look_up(m.raw, "sources@$id"), "kind", "") is "display" | "application")
+}
+pub fn Model.zoomed(m: Model, id: str) -> bool { m.zoom.on.contains(id) }
+priv fn zoom_words(m: Model, id: str) -> str { if m.zoomed(id) { "Zoom out" } else { "Zoom to the mouse" } }
+
+pub fn press_zoom(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if !m.zooms(id) { return }
+    let on = !m.zoomed(id)
+    if m.mode is .Demo { zoom_is(mut m, id, on); return }
+    call(mut m, mut out, "mouse_zoom", jo([("source", js(id)), ("on", jn(on))]))
+}
+
+priv fn zoom_is(mut m: Model, id: str, on: bool) {
+    m.zoom.on = [x.clone() for x in m.zoom.on if x != id]
+    if on { m.zoom.on.push(id.clone()) }
+}
+
+/// The engine's answer to one press, or why not.
+pub fn zoom_reply(mut m: Model, v: std.json.Value) {
+    m.zoom.from = m.next_id
+    let (err, result) = (isocast.proto.get(v, "error"), isocast.proto.get(v, "result"))
+    if !err.is_null() { m.note = "Can't zoom: ${isocast.proto.text(err, "message", "the engine didn't say why").replace("mouse_zoom: ", "")}"; return }
+    zoom_is(mut m, isocast.proto.text(result, "source", ""), isocast.proto.flag(result, "on", false))
+}
+
+/// A hotkey or another window can zoom too, and only the status says so.
+pub fn read_zoom(mut m: Model, id: u64, status: std.json.Value) { if id >= m.zoom.from && !asked(m, "mouse_zoom") { m.zoom.on = isocast.proto.strings(isocast.proto.get(status, "zoomed")) } }
+
+priv fn zoom_of(m: Model, id: str) -> std.json.Value { laid_over(jo([("amount", jn(2u64)), ("follow", jn(true)), ("clicks", jn(false))]), look_up(m.raw, "sources@$id/mouse_zoom")) }
+/// What's set, over what it is until then. A null patch would take everything away.
+priv fn laid_over(base: std.json.Value, set: std.json.Value) -> std.json.Value { if set.is_object() { merge(base, set) } else { base.clone() } }
+priv fn amount_text(n: f64) -> str { "${plain(brief(n))}\u{00d7}" }
+
+/// Changes how a source zooms, as `SOURCE/FIELD`. All of it goes along, so what was left out is said too.
+pub fn zoom_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    let parts = rest.split("/")
+    if parts.len() < 2 { return }
+    edit_show(mut m, mut out, "sources@${parts[0]}/mouse_zoom", merge(zoom_of(m, parts[0]), jo([(parts[1].clone(), value.clone())])))
+}
+
+pub fn zoom_choices(m: Model, rest: str) -> Vec<Choice> {
+    let now = isocast.proto.get(zoom_of(m, rest.split("/")[0]), "amount").as_f64() ?? 2.0
+    let all: Vec<f64> = [x for x in AMOUNTS]
+    if !(all.any { x => x == now }) { all.push(now); all.sort_by { a, b => a.cmp(b) } }
+    [Choice { label: amount_text(x), value: brief(x), on: x == now } for x in all]
+}
+
+priv fn zoom_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
+    if !m.zooms(id) { return }
+    let now = zoom_of(m, id)
+    side_row(mut v, p, "zoom", "Zoom") { mut v =>
+        button(mut v, p, "press", zoom_words(m, id), .Plain, .Hug, FIELD_H, m.ready(), .Zoom(id.clone()))
+        pop(mut v, p, "pick", amount_text(isocast.proto.get(now, "amount").as_f64() ?? 2.0), 64.0, "zoom:$id/amount")
+    }
+    for (field, about) in [("follow", "Follow the mouse"), ("clicks", "Show clicks")] {
+        side_row(mut v, p, "zoom-$field", "") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(now, field, false), "zoom:$id/$field"); say(mut v, "t", about, body(), p.dim) }
+    }
+}
+
+priv fn zooming() -> Model {
+    let m = live_model()
+    m.caps = ["mouse_zoom"]
+    m.engine_os = "macos"
+    m
+}
+
+test "only a whole screen on a Mac whose engine can do it is zoomed, and the sample and the newer engine don't offer it" {
+    let m = zooming()
+    assert m.zooms("display") && !m.zooms("camera") && !m.zooms("nobody")
+    assert (commands(m, "zoom mouse").any { c => c.title == "Zoom to the mouse in Studio Display" })
+    for os in ["linux", "windows"] { m.engine_os = os.clone(); assert !m.zooms("display") && update(mut m, .Zoom("display")).is_empty() }
+    m.engine_os = "macos"
+    m.caps = ["mouse_zoom", "remote_pair_cancel"]
+    assert !m.zooms("display") && !demo().zooms("display")
+}
+
+test "a zoom is what the engine last said, whoever asked for it" {
+    let m = zooming()
+    m.zoom.from = m.next_id
+    assert params_of(update(mut m, .Zoom("display")), "mouse_zoom").encode() == "{\"source\":\"display\",\"on\":true}" && !m.zoomed("display")
+    // A status asked for before the press doesn't undo it.
+    read_zoom(mut m, 1, jo([("zoomed", ja([]))]))
+    let _ = answer(mut m, "mouse_zoom", "{\"source\":\"display\",\"on\":true,\"changed\":true}")
+    assert m.zoomed("display")
+    read_zoom(mut m, m.zoom.from - 1, jo([]))
+    assert m.zoomed("display") && params_of(update(mut m, .Zoom("display")), "mouse_zoom").encode() == "{\"source\":\"display\",\"on\":false}"
+    let i = (m.pending.find_index { p => p.method == "mouse_zoom" }) ?? 0
+    let _ = update(mut m, .Reply("{\"id\":${m.pending[i].id},\"error\":{\"code\":-32000,\"message\":\"mouse_zoom: not allowed to read the pointer\"}}"))
+    assert m.zoomed("display") && m.note == "Can't zoom: not allowed to read the pointer"
+    read_zoom(mut m, m.next_id, jo([]))
+    assert !m.zoomed("display")
+}
+
+test "how a source zooms is kept whole, and an amount nobody offers stays in the list" {
+    let m = zooming()
+    let was = m.raw.clone()
+    let _ = update(mut m, .Form(.Put { to: "zoom:display/clicks", value: jn(true) }))
+    assert look_up(m.raw, "sources@display/mouse_zoom").encode() == "{\"amount\":2,\"follow\":true,\"clicks\":true}" && sound_show(m, was)
+    m.raw = isocast.proto.setup_patch(m.raw, nest("sources@display/mouse_zoom/amount", jn(2.25f64)))
+    let all = choices(m, "zoom:display/amount")
+    assert [c.label.clone() for c in all] == ["1.5\u{00d7}", "2\u{00d7}", "2.25\u{00d7}", "2.5\u{00d7}", "3\u{00d7}", "4\u{00d7}"] && all[2].on
+}

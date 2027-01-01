@@ -294,7 +294,10 @@ static OSStatus bitrate(Session *s, uint32_t kbps, uint32_t peak, bool initial) 
 
 static OSStatus hint(Session *s, bool fast) {
     OSStatus rc = set(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, fast ? @YES : @NO);
-    if (fast) set(s, CFSTR("LookAheadFrames"), @0);
+    // LookAheadFrames=0 is HEVC-only: on H.264 it emits a half-rate SPS VUI,
+    // and with DataRateLimits VT rejects PrepareToEncodeFrames (-17691).
+    if (fast && s->settings.codec == 'hvc1' && (s->constant || s->settings.mode == QUALITY || !s->settings.peak))
+        set(s, CFSTR("LookAheadFrames"), @0);
     return rc == kVTPropertyNotSupportedErr || rc == kVTParameterErr || rc == kVTPropertyReadOnlyErr ? 0 : rc;
 }
 

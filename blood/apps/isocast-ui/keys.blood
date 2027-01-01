@@ -1,0 +1,109 @@
+/// Keys the window has no names for: the number pad's own and the media keys. The desktop
+/// says which was pressed while a hotkey is being recorded, and the engine is what acts on them.
+namespace isocast_ui
+
+/// No place on a keyboard for a key to be watched from here.
+pub const NO_CODE: u32 = 0xffffffffu32
+
+/// What the setup calls each, what it's called here, and where it is on a Mac's keyboard.
+priv const SPARE: [(str, str, u32); 24] = [
+    ("numpad_0", "Num 0", 82u32), ("numpad_1", "Num 1", 83u32), ("numpad_2", "Num 2", 84u32), ("numpad_3", "Num 3", 85u32), ("numpad_4", "Num 4", 86u32), ("numpad_5", "Num 5", 87u32),
+    ("numpad_6", "Num 6", 88u32), ("numpad_7", "Num 7", 89u32), ("numpad_8", "Num 8", 91u32), ("numpad_9", "Num 9", 92u32), ("numpad_decimal", "Num .", 65u32), ("numpad_multiply", "Num *", 67u32),
+    ("numpad_plus", "Num +", 69u32), ("numpad_clear", "Num Clear", 71u32), ("numpad_divide", "Num /", 75u32), ("numpad_enter", "Num Enter", 76u32), ("numpad_minus", "Num -", 78u32), ("numpad_equal", "Num =", 81u32),
+    ("media_play_pause", "Play/Pause", NO_CODE), ("media_next", "Next track", NO_CODE), ("media_previous", "Previous track", NO_CODE),
+    ("media_volume_up", "Volume up", NO_CODE), ("media_volume_down", "Volume down", NO_CODE), ("media_mute", "Mute", NO_CODE),
+]
+
+priv fn spare_name(id: str) -> Option<str> { for (key, label, _) in SPARE { if key == id { return .Some(label.clone()) } }; .None }
+priv fn spare_code(id: str) -> Option<u32> { for (key, _, code) in SPARE { if key == id && code != NO_CODE { return .Some(code) } }; .None }
+
+/// Whether the desktop should say those keys: a hotkey is being recorded, its row has the keyboard, and nothing is over it.
+pub fn Model.hears_keys(m: Model) -> bool {
+    !m.set.recording.is_empty() && m.set.hears && m.sheet is .Settings && !m.desk.palette && m.pick.is_none() && m.leaving_app is .None
+}
+
+/// Where the keyboard is now. A hotkey is recorded only while its own row has it, so moving on ends that.
+/// True when it did, and the row has to be drawn again.
+pub fn keys_at(mut m: Model, at: ui.Id) -> bool {
+    if m.set.recording.is_empty() { m.set.hears = false; return false }
+    if m.set.row is .Some(row) && row == at { m.set.hears = true; return false }
+    // Until the row has had it once, it's on its way there.
+    if !m.set.hears { return false }
+    stop_keys(mut m)
+    true
+}
+
+priv fn stop_keys(mut m: Model) { m.set.recording = ""; m.set.hears = false }
+
+/// A key the desktop heard while a hotkey was being recorded, as `NAME MODS`: 1 is Control, 2 Option or Alt,
+/// 4 Shift, and 8 Command or the Windows key.
+pub fn spare_key(mut m: Model, mut out: Vec<Cmd>, line: str) {
+    let parts = line.split(" ")
+    if parts.len() != 2 || !m.hears_keys() || spare_name(parts[0]).is_none() { return }
+    let bits = std.num.parse_u32(parts[1]) ?? return
+    let held: Vec<str> = []
+    for (bit, name) in [(1u32, "ctrl"), (2u32, "alt"), (4u32, "shift"), (8u32, "cmd")] { if bits & bit != 0u32 { held.push(name.clone()) } }
+    take_keys(mut m, mut out, parts[0], read_mods(here(), held))
+}
+
+test "a number pad or media key is recorded as the setup calls it, and nothing is listened to otherwise" {
+    let m = live_model()
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Page(.Hotkeys)))
+    assert update(mut m, .Desktop("key numpad_1 0")).is_empty()
+    for (line, keys, said) in [("key numpad_1 1", "ctrl+numpad_1", "Num 1"), ("key media_play_pause 0", "media_play_pause", "Play/Pause"), ("key numpad_enter 6", "alt+shift+numpad_enter", "Num Enter")] {
+        m.pending.clear()
+        let _ = update(mut m, .Set(.Record("record")))
+        // Nothing until the row has the keyboard.
+        assert update(mut m, .Desktop(line.clone())).is_empty() && m.set.recording == "record"
+        m.set.hears = true
+        assert update(mut m, .Desktop("key f99 0")).is_empty() && update(mut m, .Desktop("key numpad_1")).is_empty() && m.set.recording == "record"
+        let sent = params_of(update(mut m, .Desktop(line.clone())), "hotkeys_set")
+        assert look_up(sent, "patch/record/keys") == js(keys) && m.set.recording.is_empty() && chord_text(keys).ends_with(said)
+    }
+    assert key_code("numpad_0") == .Some(82u32) && key_code("media_next").is_none() && key_code("numpad_x").is_none()
+    for (id, label, _) in SPARE { assert !label.is_empty() && spare_name(id).is_some() }
+}
+
+test "a hotkey is recorded only while its row has the keyboard: Search, another page or the palette ends it" {
+    provide { std.sys.Host } {
+        for (w0, h0) in sizes() {
+            let m = live_model()
+            let _ = update(mut m, .Settings)
+            let _ = update(mut m, .Set(.Page(.Hotkeys)))
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, w0, h0)
+            settle(mut w, m, mut sh)
+            let (first, next) = (settings_body(.Hotkeys).child("key").index(0).child("chord"), settings_body(.Hotkeys).child("key").index(1).child("chord"))
+            let find = at(["app", "layer", "scrim", "center", "sheet", "cols", "nav", "find", "field"])
+            assert click(mut w, mut m, mut sh, first) && !m.set.recording.is_empty() && w.focused() == first
+            assert !keys_at(mut m, w.focused()) && m.hears_keys()
+            // The next row's own takes over from it.
+            let was = m.set.recording.clone()
+            assert click(mut w, mut m, mut sh, next) && !m.set.recording.is_empty() && m.set.recording != was && !m.hears_keys()
+            assert !keys_at(mut m, w.focused()) && m.hears_keys()
+            // With the pointer on its way to Search the row hears that it lost the keyboard; the digit is for Search, and nothing is bound to it.
+            press(mut w, mut m, mut sh, [ui.Input.Move { x: 5.0, y: 5.0 }])
+            assert m.hears_keys() && click(mut w, mut m, mut sh, find) && w.focused() == find && m.set.recording.is_empty() && !m.hears_keys()
+            assert update(mut m, .Desktop("key numpad_1 0")).is_empty() && look_up(m.raw, "hotkeys").encode() == look_up(live_model().raw, "hotkeys").encode()
+            press(mut w, mut m, mut sh, [ui.Input.Commit { text: "1" }])
+            assert m.set.find == "1"
+            let _ = update(mut m, .Set(.Find("")))
+            redraw(mut w, m, mut sh)
+            // Where the keyboard is says the same when the row wasn't told.
+            assert click(mut w, mut m, mut sh, first) && !keys_at(mut m, w.focused()) && m.hears_keys()
+            assert keys_at(mut m, find) && m.set.recording.is_empty() && !call_of(update(mut m, .Desktop("key numpad_1 0")), "hotkeys_set")
+            redraw(mut w, m, mut sh)
+            // Opened from the menu bar, the palette is over the row before it has the keyboard.
+            assert click(mut w, mut m, mut sh, first) && !keys_at(mut m, w.focused()) && m.hears_keys()
+            let _ = update(mut m, .Desk(.Palette))
+            assert !m.hears_keys() && !call_of(update(mut m, .Desktop("key numpad_1 0")), "hotkeys_set")
+            assert keys_at(mut m, take_focus(mut m, ui.key("app")) ?? first) && m.set.recording.is_empty()
+            let _ = update(mut m, .Desk(.Escape))
+            redraw(mut w, m, mut sh)
+            assert click(mut w, mut m, mut sh, first) && !keys_at(mut m, w.focused()) && m.hears_keys()
+            let _ = update(mut m, .Set(.Page(.Audio)))
+            assert !call_of(update(mut m, .Desktop("key numpad_1 0")), "hotkeys_set")
+        }
+    }
+}

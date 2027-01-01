@@ -1,0 +1,482 @@
+namespace isocast_browser_win
+
+priv const RUNTIME_LINK: str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+priv const BEAT_US: u64 = 1000000
+priv const LOAD_TIMEOUT_US: u64 = 60000000
+priv const BLANK_AFTER_LOAD_US: u64 = 350000
+priv const REPORT_INTERVAL_US: u64 = 10000000
+priv const MAX_CAPTURE_ERRORS: u32 = 30
+
+priv const EVT_NAV_STARTING: u32 = 1
+priv const EVT_NAV_COMPLETED: u32 = 2
+priv const EVT_PROCESS_FAILED: u32 = 3
+priv const EVT_WEB_MESSAGE: u32 = 4
+
+priv struct Problem { code: u8, message: str, os_error: i32 = 0 }
+priv fn invalid(message: str) -> Problem { Problem { code: 2, message: message.clone() } }
+priv fn startup(message: str) -> Problem { Problem { code: 3, message: message.clone() } }
+
+@derive(Copy)
+priv struct Pacer {
+    start: u64
+    fps: u32
+    tick: u64 = 0
+}
+
+// Drift-free absolute monotonic microsecond schedule.
+priv fn pacer_due(p: Pacer) -> u64 {
+    p.start + (p.tick + 1) * 1000000 / p.fps.to_u64()
+}
+
+priv fn pacer_advance(mut p: Pacer, now: u64, frame_woke: bool) {
+    if frame_woke {
+        p.start = now
+        p.tick = 0
+        return
+    }
+    p.tick += 1
+    if now >= pacer_due(p) {
+        let elapsed = if now > p.start { now - p.start } else { 0 }
+        let ticks = elapsed * p.fps.to_u64() / 1000000
+        p.tick = ticks
+        while now >= pacer_due(p) { p.tick += 1 }
+    }
+}
+
+priv struct State {
+    pacer: Pacer
+    loaded: bool = true
+    cleared: bool = false
+    has_picture: bool = false
+    warned: bool = false
+    capture_errors: u32 = 0
+    waiting_for_frame: bool = false
+    frame_woke: bool = false
+
+    loading: bool = true
+    has_loaded_once: bool = false
+    awaiting_start: bool = true
+    has_nav_id: bool = false
+    nav_id: u64 = 0
+    load_started: u64 = 0
+    completed_at: u64 = 0
+    has_completed_at: bool = false
+
+    last_sent: u64 = 0
+    reported: u64 = 0
+    pictures: u64 = 0
+    behind: u64 = 0
+    unchanged: u64 = 0
+    failed_msg: str = ""
+    own_stage_dir: str = ""
+}
+
+priv fn reload_uses_navigate(s: State) -> bool { !s.has_loaded_once }
+
+priv fn begin_navigation(mut s: State, now: u64) {
+    s.loading = true
+    s.awaiting_start = true
+    s.has_nav_id = false
+    s.nav_id = 0
+    s.load_started = now
+    s.completed_at = 0
+    s.has_completed_at = false
+}
+
+priv fn next_wait_due(s: State) -> u64 {
+    if s.waiting_for_frame && !s.loading && s.capture_errors == 0 {
+        let next = std.num.min(s.last_sent + BEAT_US, s.reported + REPORT_INTERVAL_US)
+        if !s.has_picture && s.has_completed_at {
+            return std.num.min(next, s.completed_at + BLANK_AFTER_LOAD_US)
+        }
+        return next
+    }
+    pacer_due(s.pacer)
+}
+
+priv fn event_text(size: u64) -> str needs { Host } {
+    if size == 0 { return "" }
+    let bytes = std.bytes.Bytes.zeroed(size)
+    Host.event_text(mut bytes.slice_mut(0, size))
+    std.bytes.Bytes.into_str(move bytes) ?? ""
+}
+
+priv fn drain_events(mut s: State, mut q: Output, c: Config) needs { Host } {
+    loop {
+        let arg = 0u64
+        let size = 0u64
+        let kind = Host.event(mut arg, mut size)
+        if kind == 0 { break }
+        defer Host.event_release()
+        match kind {
+            EVT_NAV_STARTING => {
+                s.loading = true
+                s.awaiting_start = false
+                s.has_nav_id = size != 0
+                s.nav_id = arg
+                s.load_started = Host.now()
+                s.completed_at = 0
+                s.has_completed_at = false
+            }
+            EVT_NAV_COMPLETED => {
+                if s.awaiting_start { continue }
+                if s.has_nav_id && size != 0 && arg != s.nav_id { continue }
+                if s.loading {
+                    s.loading = false
+                    if s.loaded { s.has_loaded_once = true }
+                    s.completed_at = Host.now()
+                    s.has_completed_at = true
+                }
+            }
+            EVT_PROCESS_FAILED => {
+                if s.failed_msg.is_empty() {
+                    s.failed_msg = event_text(size)
+                }
+            }
+            EVT_WEB_MESSAGE => {
+                let text = event_text(size)
+                let consumed_audio = false
+                if c.audio {
+                    if audio_record(text) is .Some(bytes) {
+                        send_audio(mut q, move bytes)
+                        consumed_audio = true
+                    }
+                }
+                if c.own && !consumed_audio && !text.starts_with("paint ") && text.len() <= 4096 {
+                    send_page(mut q, text)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn handle_command(mut s: State, mut q: Output, c: Config, t: Target, line: str) -> bool
+    needs { Host, std.sys.Stdio } {
+    match line.trim() {
+        "quit" => return false
+        "reload" if s.loaded => {
+            if t.single_file && !s.own_stage_dir.is_empty() {
+                stage_own_page(t.entry, s.own_stage_dir, t.entry_name) catch { e =>
+                    std.sys.Stdio.eprintln("warning: ${e.message}")
+                }
+            }
+            let now = Host.now()
+            Host.capture_clear()
+            clear_media(mut q)
+            begin_navigation(mut s, now)
+            s.has_picture = false
+            s.waiting_for_frame = false
+            s.frame_woke = false
+            s.capture_errors = 0
+            s.last_sent = now
+            // Release the Blood daemon's reloading gate even on fast local reloads.
+            // If the initial navigation never completed, navigate to the target URL
+            // instead of reloading an empty starting document.
+            q.beat = true
+            if reload_uses_navigate(s) {
+                let _ = Host.navigate(t.url)
+            } else {
+                Host.reload()
+            }
+        }
+        "unload" if s.loaded => {
+            s.loaded = false
+            s.has_loaded_once = false
+            s.cleared = false
+            s.has_picture = false
+            s.waiting_for_frame = false
+            s.frame_woke = false
+            s.capture_errors = 0
+            clear_media(mut q)
+            Host.capture_clear()
+            Host.set_visible(false)
+            let _ = Host.navigate("about:blank")
+        }
+        "load" if !s.loaded => {
+            let now = Host.now()
+            s.loaded = true
+            s.has_picture = false
+            s.waiting_for_frame = false
+            s.frame_woke = false
+            s.capture_errors = 0
+            clear_media(mut q)
+            Host.capture_clear()
+            begin_navigation(mut s, now)
+            s.pacer = Pacer { start: now, fps: c.fps, tick: 0 }
+            s.last_sent = now
+            s.reported = now
+            if t.single_file && !s.own_stage_dir.is_empty() {
+                stage_own_page(t.entry, s.own_stage_dir, t.entry_name) catch { e =>
+                    std.sys.Stdio.eprintln("warning: ${e.message}")
+                }
+            }
+            Host.set_visible(true)
+            let _ = Host.navigate(t.url)
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn drain_commands(mut s: State, mut q: Output, c: Config, t: Target) -> bool
+    needs { Host, std.sys.Stdio } {
+    let buf = [0u8; 260]
+    loop {
+        let n = Host.poll_cmd(mut buf)
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let line = std.bytes.to_str(buf[..n.to_u64()]) ?? return false
+        if !handle_command(mut s, mut q, c, t, line) { return false }
+    }
+}
+
+priv fn err_text(buf: [u8], len: u64, fallback: str) -> str {
+    if len == 0 { return fallback.clone() }
+    std.text.from_utf8_lossy(buf[..std.num.min(len, buf.len())])
+}
+
+priv fn serve(mut q: Output, tail: std.bytes.Bytes, c: Config, t: Target, own_stage: str)
+    needs { Host, std.sys.Stdio } fails { Problem } {
+    let start_now = Host.now()
+    let s = State {
+        pacer: Pacer { start: start_now, fps: c.fps, tick: 0 },
+        load_started: start_now,
+        last_sent: start_now,
+        reported: start_now,
+        own_stage_dir: own_stage.clone(),
+    }
+    begin_navigation(mut s, start_now)
+    let nav_rc = Host.navigate(t.url)
+    if nav_rc != 0 { fail startup("opening the page (HRESULT $nav_rc)") }
+    q.beat = true
+    if !flush(mut q) { return }
+    if !Host.start_in(tail.view_range(0, tail.len())) {
+        fail startup("starting the input thread")
+    }
+
+    let err_buf = [0u8; 512]
+    loop {
+        s.frame_woke = false
+        loop {
+            Host.pump()
+            if Host.out_closed() { return }
+            drain_events(mut s, mut q, c)
+            if !drain_commands(mut s, mut q, c, t) { return }
+            if !flush(mut q) { return }
+            if !s.failed_msg.is_empty() {
+                fail Problem { code: 4, message: s.failed_msg.clone() }
+            }
+            if !s.loaded && !s.cleared {
+                let _ = prepare_blank_frame(mut q, c)
+                s.cleared = true
+                if !flush(mut q) { return }
+            }
+            if !s.loaded {
+                let _ = Host.wait(0, false, true)
+                continue
+            }
+            let now = Host.now()
+            let due = next_wait_due(s)
+            if s.frame_woke || now >= due { break }
+            let wait_us = due - now
+            if Host.wait(wait_us, s.waiting_for_frame, false) == 1 {
+                s.frame_woke = true
+            }
+        }
+
+        let now = Host.now()
+        pacer_advance(mut s.pacer, now, s.frame_woke)
+
+        if s.loading && now - s.load_started > LOAD_TIMEOUT_US {
+            fail Problem { code: 5, message: "the page didn't finish loading within 60 s" }
+        }
+        if now - s.reported >= REPORT_INTERVAL_US {
+            s.reported = now
+            std.sys.Stdio.eprintln("last 10 s: ${s.pictures} pictures, ${s.behind} dropped (isocastd behind), ${s.unchanged} ticks unchanged")
+            s.pictures = 0
+            s.behind = 0
+            s.unchanged = 0
+        }
+
+        let sent = false
+        let errored = false
+        let err_len = 0u64
+        if s.loading {
+            let rc = Host.capture_drain(mut err_buf, mut err_len)
+            if rc == 0 {
+                s.waiting_for_frame = false
+            } else {
+                errored = true
+                s.waiting_for_frame = false
+                s.capture_errors += 1
+                let msg = err_text(err_buf, err_len, "reading the page's picture")
+                if !s.warned { s.warned = true; std.sys.Stdio.eprintln(msg) }
+                if rc == 2 || s.capture_errors >= MAX_CAPTURE_ERRORS {
+                    fail Problem { code: 4, message: msg }
+                }
+                let h_len = 0u64
+                if !Host.capture_health(mut err_buf, mut h_len) {
+                    fail Problem { code: 4, message: err_text(err_buf, h_len, "the page's capture stopped") }
+                }
+            }
+        } else {
+            ensure_timed_scratch(mut q, c)
+            let end = q.scratch.len()
+            let base_age = 0u64
+            let rc = Host.capture_read(mut q.scratch.slice_mut(20, end), mut base_age, mut err_buf, mut err_len)
+            if rc == 1 {
+                s.capture_errors = 0
+                s.waiting_for_frame = false
+                s.has_picture = true
+                let replaced = commit_timed_frame(mut q, Host.now(), base_age)
+                if replaced { s.behind += 1 } else { s.pictures += 1 }
+                if !flush(mut q) { return }
+                sent = true
+            } else if rc == 0 {
+                s.waiting_for_frame = true
+                if !s.has_picture && s.capture_errors == 0 && s.has_completed_at &&
+                    Host.now() - s.completed_at >= BLANK_AFTER_LOAD_US {
+                    let replaced = prepare_blank_frame(mut q, c)
+                    if replaced { s.behind += 1 } else { s.pictures += 1 }
+                    if !flush(mut q) { return }
+                    s.has_picture = true
+                    sent = true
+                } else {
+                    s.unchanged += 1
+                }
+            } else {
+                errored = true
+                s.waiting_for_frame = false
+                s.capture_errors += 1
+                let msg = err_text(err_buf, err_len, "reading the page's picture")
+                if !s.warned { s.warned = true; std.sys.Stdio.eprintln(msg) }
+                if rc == 3 || s.capture_errors >= MAX_CAPTURE_ERRORS {
+                    fail Problem { code: 4, message: msg }
+                }
+                let h_len = 0u64
+                if !Host.capture_health(mut err_buf, mut h_len) {
+                    fail Problem { code: 4, message: err_text(err_buf, h_len, "the page's capture stopped") }
+                }
+            }
+        }
+
+        if sent {
+            s.last_sent = Host.now()
+        } else if !errored && s.capture_errors == 0 && Host.now() - s.last_sent >= BEAT_US {
+            let h_len = 0u64
+            if !Host.capture_health(mut err_buf, mut h_len) {
+                fail Problem { code: 4, message: err_text(err_buf, h_len, "the page's capture stopped") }
+            }
+            s.last_sent = Host.now()
+            q.beat = true
+            if !flush(mut q) { return }
+        }
+    }
+}
+
+priv fn run(mut q: Output, args: [str]) needs { Host, std.sys.Stdio } fails { Problem } {
+    let tail = std.bytes.Bytes.new()
+    let page = read_page(mut tail)?
+    let c = options(args)?
+    let target = resolve_target(page, c.own, user_home())?
+    if !target.warning.is_empty() {
+        std.sys.Stdio.eprintln("warning: browser source loads from ~/${target.warning}; the page can read sibling files there (move the overlay into its own subfolder to isolate it)")
+    }
+    if !Host.start_out() { fail startup("starting the output writer thread") }
+
+    let ver_buf = [0u8; 256]
+    let ver_n = Host.runtime_version(mut ver_buf)
+    if ver_n <= 0 {
+        fail startup("browser sources need the Microsoft Edge WebView2 Runtime, which isn't installed: get it from $RUNTIME_LINK")
+    }
+    let version = std.text.from_utf8_lossy(ver_buf[..ver_n.to_u64()])
+    std.sys.Stdio.eprintln("WebView2 Runtime $version")
+
+    let prof_buf = [0u8; 4096]
+    let prof_n = Host.profile_create(mut prof_buf)
+    if prof_n <= 0 {
+        fail startup("creating browser profile folder: ${io_error(prof_n)}")
+    }
+    defer Host.profile_cleanup()
+    let profile = std.bytes.to_str(prof_buf[..prof_n.to_u64()]) ?? fail startup("profile folder path is not UTF-8")
+
+    let webview_data = profile.clone()
+    let mapped_folder = if target.has_file { target.folder.clone() } else { "" }
+    let own_stage = ""
+    if target.has_file && target.single_file {
+        webview_data = win_join(profile, "webview")
+        let mk = Host.mkdir(webview_data)
+        if mk < 0 { fail startup("creating browser profile folder $webview_data: ${io_error(mk)}") }
+        own_stage = win_join(profile, "own-page")
+        stage_own_page(target.entry, own_stage, target.entry_name)?
+        mapped_folder = own_stage.clone()
+    }
+
+    let css_js = if page.css.trim().is_empty() { "" } else { css_script(page.css) }
+    let err_buf = [0u8; 512]
+    let err_len = 0u64
+    defer Host.destroy()
+    let init_rc = Host.init(
+        c.w, c.h,
+        webview_data, mapped_folder,
+        target.nav_kind, target.entry_name,
+        c.audio, c.own, css_js,
+        mut err_buf, mut err_len
+    )
+    if init_rc != 0 {
+        fail startup(err_text(err_buf, err_len, "starting WebView2"))
+    }
+    serve(mut q, tail, c, target, own_stage)?
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, Host } {
+        // Transparent default background before any threads or COM start.
+        let _ = Host.set_env("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0")
+        if !Host.isolate() {
+            std.sys.Stdio.eprintln("duplicating stdout failed")
+            return 3
+        }
+        defer Host.stop_io()
+        let q = Output {}
+        run(mut q, std.os.args()) catch { e => return report(mut q, e) }
+        0
+    }
+}
+
+test "pacer advances without catch-up burst and phase-aligns on frame wake" {
+    let p = Pacer { start: 1000, fps: 30, tick: 0 }
+    assert pacer_due(p) == 34333
+    pacer_advance(mut p, 34333, false)
+    assert p.tick == 1 && pacer_due(p) == 67666
+    pacer_advance(mut p, 250000, false)
+    assert pacer_due(p) > 250000 && pacer_due(p) <= 284000
+    pacer_advance(mut p, 300000, true)
+    assert p.start == 300000 && p.tick == 0 && pacer_due(p) == 333333
+}
+
+test "wait deadline respects beat, report and blank-after-load fallback" {
+    let s = State {
+        pacer: Pacer { start: 0, fps: 30, tick: 0 },
+        loading: false,
+        waiting_for_frame: true,
+        has_picture: false,
+        has_completed_at: true,
+        completed_at: 100000,
+        last_sent: 0,
+        reported: 0,
+    }
+    assert next_wait_due(s) == 450000
+    s.has_picture = true
+    assert next_wait_due(s) == 1000000
+    s.waiting_for_frame = false
+    assert next_wait_due(s) == 33333
+}
+
+test "reload before first completed load falls back to navigate" {
+    let s = State { pacer: Pacer { start: 0, fps: 30, tick: 0 } }
+    assert reload_uses_navigate(s)
+    s.has_loaded_once = true
+    assert !reload_uses_navigate(s)
+}

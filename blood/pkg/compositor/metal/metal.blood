@@ -43,6 +43,15 @@ pub struct RawLayer {
     pub rotation_rad: f32,
     pub pad0: f32,
     pub fx: compositor.ShaderParams,
+    pub mask_token: u64 = 0,
+    pub mask_kind: u32 = 0,
+    pub mask_matrix: u32 = 0,
+    pub mask_range: u32 = 0,
+    pub mask_pad: u32 = 0,
+    pub mask_u: f32 = 0.0,
+    pub mask_v: f32 = 0.0,
+    pub mask_uw: f32 = 1.0,
+    pub mask_vh: f32 = 1.0,
 }
 
 @repr(C)
@@ -119,6 +128,7 @@ pub shareable extern service Sys {
         hdr: RawPlanHeader,
         layers: [RawLayer],
         pool: compositor.CanvasPool, stages: [compositor.CanvasPass],
+        delays: [compositor.DelaySpec],
         outputs: [RawOutput],
         mut out_fence: u64,
         mut out_gpu_ns: u64,
@@ -179,6 +189,21 @@ priv fn output_format_code(f: frame.PixelFormat) -> u32 fails { compositor.Error
 }
 
 priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.Error } {
+    let mtok = 0u64
+    let mkind = 0u32
+    let mmat = 0u32
+    let mrng = 0u32
+    if l.mask is .Some(md) {
+        mkind = match md.format {
+            .Bgra8 | .Rgba8 | .Rgba16Float | .Gray8 => 1u32,
+            .Nv12 => 2u32,
+            .P010 => 3u32,
+            .Rgb10A2 | .P210 | .Uyvy | .V210 | .I420 | .I444 => fail .UnsupportedFormat,
+        }
+        mtok = md.token.bits()
+        mmat = matrix_code(md.color.matrix)
+        mrng = range_code(md.color.range)
+    }
     let base = RawLayer {
         fx: l.fx.clone(),
         kind: 0, blend: l.blend.code(), matrix: 0, range: 0,
@@ -187,6 +212,8 @@ priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.
         src_u: l.src_uv.x, src_v: l.src_uv.y, src_uw: l.src_uv.width, src_vh: l.src_uv.height,
         r: 0.0, g: 0.0, b: 0.0, a: 1.0,
         corner_radius: l.corner_radius, opacity: l.opacity, rotation_rad: l.rotation_rad, pad0: 0.0,
+        mask_token: mtok, mask_kind: mkind, mask_matrix: mmat, mask_range: mrng, mask_pad: 0,
+        mask_u: l.mask_crop.x, mask_v: l.mask_crop.y, mask_uw: l.mask_crop.width, mask_vh: l.mask_crop.height,
     }
     match l.content {
         .Solid(c) => RawLayer { kind: 0, r: c.r, g: c.g, b: c.b, a: c.a, ..base },
@@ -309,7 +336,8 @@ priv fn do_execute(mut e: compositor.Engine, plan: compositor.FramePlan, issuer:
     let fence = 0u64
     let gpu_ns = 0u64
     let pool = e.filter_pool(plan)
-    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), pool, plan.stages.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
+    let (delays, stages) = e.prepare_delays(plan)
+    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), pool, stages.view_of(), delays.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
     compositor.FrameResult {
         gpu_ns,
         path_used: plan.path,
@@ -1443,6 +1471,279 @@ test "metal retains and composites scenes with more than 64 surface layers up to
             let bytes = Vec.filled<u8>(stride * 16, 0u8)
             let _ = frame.iosurface.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
             assert bytes[0] == 0 && bytes[1] == 255 && bytes[2] == 0 && bytes[3] == 255
+        }
+    }
+}
+
+test "sharpen, gradient_mask, image_mask, lut and render_delay match analytic expectations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let caps = compositor.Compositor.capabilities()?
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(63, 1, 64, 32, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(63) ?? () }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(64, 1, 64, 32, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(64) ?? () }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(65, 1, 4, 4, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(65) ?? () }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(66, 1, 4, 2, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(66) ?? () }
+
+            let src_tok = frame.Token.new(63, 0, 1)
+            let dst_tok = frame.Token.new(64, 0, 1)
+            let mask_tok = frame.Token.new(65, 0, 1)
+            let lut_tok = frame.Token.new(66, 0, 1)
+            frame.iosurface.Registry.activate(src_tok)?
+            frame.iosurface.Registry.activate(dst_tok)?
+            frame.iosurface.Registry.activate(mask_tok)?
+            frame.iosurface.Registry.activate(lut_tok)?
+
+            // Source: left half gray (80,80,80), right half gray (180,180,180)
+            let src_buf = Vec.filled<u8>(64 * 32 * 4, 0u8)
+            for y in 0u64..32u64 {
+                for x in 0u64..64u64 {
+                    let v: u8 = if x < 32 { 80 } else { 180 }
+                    let o = (y * 64 + x) * 4
+                    src_buf[o] = v; src_buf[o + 1] = v; src_buf[o + 2] = v; src_buf[o + 3] = 255
+                }
+            }
+            frame.iosurface.Registry.write_plane(src_tok, 0, src_buf.view_of(), 64 * 4)?
+
+            // Mask 4x4: left 2 cols white (255,255,255,255), right 2 cols half-alpha red premul (0,0,128,128)
+            let mask_buf = Vec.filled<u8>(4 * 4 * 4, 0u8)
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 {
+                    let o = (y * 4 + x) * 4
+                    if x < 2 {
+                        mask_buf[o] = 255; mask_buf[o + 1] = 255; mask_buf[o + 2] = 255; mask_buf[o + 3] = 255
+                    } else {
+                        mask_buf[o] = 0; mask_buf[o + 1] = 0; mask_buf[o + 2] = 128; mask_buf[o + 3] = 128
+                    }
+                }
+            }
+            frame.iosurface.Registry.write_plane(mask_tok, 0, mask_buf.view_of(), 4 * 4)?
+
+            // 2x2x2 LUT (size=2, cols=2, 4x2 BGRA): swaps R and B channels (r,g,b) -> (b,g,r).
+            let lut_buf = Vec.filled<u8>(4 * 2 * 4, 0u8)
+            for b in 0u64..2u64 {
+                for g in 0u64..2u64 {
+                    for r in 0u64..2u64 {
+                        let tx = b * 2 + r
+                        let ty = g
+                        let o = (ty * 4 + tx) * 4
+                        // BGRA bytes for output (R=b*255, G=g*255, B=r*255, A=255):
+                        lut_buf[o] = (r * 255).to_u8()
+                        lut_buf[o + 1] = (g * 255).to_u8()
+                        lut_buf[o + 2] = (b * 255).to_u8()
+                        lut_buf[o + 3] = 255
+                    }
+                }
+            }
+            frame.iosurface.Registry.write_plane(lut_tok, 0, lut_buf.view_of(), 4 * 4)?
+
+            let rect = compositor.Rect.full(64, 32)
+            let out = compositor.OutputSpec.new(1, 64, 32, .Bgra8, rgb, dst_tok)
+            let stride = frame.iosurface.Registry.plane_info(dst_tok, 0)?.bytes_per_row.to_u64()
+            let read = Vec.filled<u8>(stride * 32, 0u8)
+
+            // 1. Sharpen boosts the step edge at x=31 (darkened) and x=32 (brightened), leaves interior flat.
+            let s1 = compositor.Scene.new(64, 32, 1)
+            let desc = frame.SurfaceDesc { width: 64, height: 32, format: .Bgra8, color: rgb, token: src_tok,
+                pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+            let l1 = compositor.Layer.surface(1, desc, rect, 0)
+            l1.passes.push(compositor.FilterPass.sharpen([64, 32], 0.5))
+            s1.layers.push(l1)
+            let r1 = compositor.Compositor.execute(mut eng, compositor.plan(s1, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r1.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            assert read[16 * stride + 10 * 4] == 80 && read[16 * stride + 50 * 4] == 180
+            assert read[16 * stride + 31 * 4] < 60 && read[16 * stride + 32 * 4] > 200
+
+            // 2. Gradient mask (linear 0->1 left-to-right, plus combine: Add with shape_mask).
+            let s2 = compositor.Scene.new(64, 32, 1)
+            let l2 = compositor.Layer.solid(1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 0)
+            l2.passes.push(compositor.FilterPass.shape([64, 32], compositor.ShapeMask { x: 0.875, width: 0.25, height: 1.0 }))
+            l2.passes.push(compositor.FilterPass.gradient([64, 32], compositor.GradientMask {
+                combine: .Add,
+                stops: [compositor.GradientStop { at: 0.0, opacity: 1.0 }, compositor.GradientStop { at: 0.5, opacity: 0.0 }],
+            }))
+            s2.layers.push(l2)
+            let r2 = compositor.Compositor.execute(mut eng, compositor.plan(s2, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r2.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            assert (read[16 * stride + 1 * 4 + 2].to_i32() - 243).abs() <= 1 && read[16 * stride + 36 * 4 + 2] <= 2 && read[16 * stride + 60 * 4 + 2] >= 253
+
+            // 3. Image mask (alpha_mask_alpha stretched over white solid).
+            let s3 = compositor.Scene.new(64, 32, 1)
+            let l3 = compositor.Layer.solid(1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 0)
+            l3.add_image_mask([64, 32], compositor.ImageMask {
+                mode: .AlphaMaskAlpha, opacity: 1.0, stretch: true, mask_width: 4, mask_height: 4,
+            }, mask_tok)
+            s3.layers.push(l3)
+            let r3 = compositor.Compositor.execute(mut eng, compositor.plan(s3, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r3.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            assert read[16 * stride + 4 * 4 + 2] >= 254
+            assert (read[16 * stride + 56 * 4 + 2].to_i32() - 128).abs() <= 2
+
+            // 4. LUT (R<->B swap on orange (0.8, 0.4, 0.2) -> (0.2, 0.4, 0.8) at amount=1.0).
+            let s4 = compositor.Scene.new(64, 32, 1)
+            let l4 = compositor.Layer.solid(1, compositor.Rgba.new(0.8, 0.4, 0.2, 1.0), rect, 0)
+            l4.add_lut([64, 32], compositor.LutParams {
+                amount: 1.0, size: 2, cols: 2, tex_width: 4, tex_height: 2,
+                domain_min: [0.0, 0.0, 0.0], domain_max: [1.0, 1.0, 1.0],
+            }, lut_tok)
+            s4.layers.push(l4)
+            let r4 = compositor.Compositor.execute(mut eng, compositor.plan(s4, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r4.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            let p4 = 16 * stride + 32 * 4
+            assert (read[p4].to_i32() - 204).abs() <= 2 && (read[p4 + 1].to_i32() - 102).abs() <= 2 && (read[p4 + 2].to_i32() - 51).abs() <= 2
+
+            // 5. Render delay: 100 ms delay at 50 ms steps + epoch wipe.
+            let colors: Vec<compositor.Rgba> = [
+                compositor.Rgba.new(1.0, 0.0, 0.0, 1.0),
+                compositor.Rgba.new(0.0, 1.0, 0.0, 1.0),
+                compositor.Rgba.new(0.0, 0.0, 1.0, 1.0),
+                compositor.Rgba.new(1.0, 1.0, 0.0, 1.0),
+            ]
+            for step in 0u64..4u64 {
+                let sd = compositor.Scene.new(64, 32, 1)
+                sd.time_ns = (step * 50_000_000).to_i64()
+                let ld = compositor.Layer.solid(1, colors[step], rect, 0)
+                ld.add_render_delay([64, 32], 100, 999)
+                sd.layers.push(ld)
+                let rd = compositor.Compositor.execute(mut eng, compositor.plan(sd, [out.clone()], 1, .None, caps)?)?
+                compositor.Compositor.wait_fence(mut eng, rd.fence)?
+                let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+                let off = 16 * stride + 32 * 4
+                if step < 3 {
+                    // Red (B=0, G=0, R=255) held until 150ms (due=50ms -> frame 1 green).
+                    assert read[off] <= 2 && read[off + 1] <= 2 && read[off + 2] >= 253
+                } else {
+                    assert read[off] <= 2 && read[off + 1] >= 253 && read[off + 2] <= 2
+                }
+            }
+            // Epoch change (Cover) clears held history immediately: blue shows on first frame of epoch 2.
+            let sc = compositor.Scene.new(64, 32, 2)
+            sc.time_ns = 200_000_000
+            let lc = compositor.Layer.solid(1, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), rect, 0)
+            lc.add_render_delay([64, 32], 100, 999)
+            sc.layers.push(lc)
+            let rc = compositor.Compositor.execute(mut eng, compositor.plan(sc, [out.clone()], 2, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, rc.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            let off_c = 16 * stride + 32 * 4
+            assert read[off_c] >= 253 && read[off_c + 1] <= 2 && read[off_c + 2] <= 2
+
+            // 6. source_matte (opcode 14): alpha channel on opaque red/blue matte -> pure white (no RGB leak).
+            let s6 = compositor.Scene.new(64, 32, 2)
+            let l6 = compositor.Layer.solid(1, compositor.Rgba.new(0.85, 0.12, 0.19, 1.0), rect, 0)
+            l6.passes.push(compositor.FilterPass.source_matte([64, 32], 1, 0.5, 1.0, false, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0)))
+            s6.layers.push(l6)
+            let r6 = compositor.Compositor.execute(mut eng, compositor.plan(s6, [out.clone()], 2, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r6.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            assert read[off_c] >= 254 && read[off_c + 1] >= 254 && read[off_c + 2] >= 254
+
+            // Luminance channel on pure blue (0, 0, 1) -> 0.0722 white (~18/255) on all RGB channels.
+            let s7 = compositor.Scene.new(64, 32, 2)
+            let l7 = compositor.Layer.solid(1, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), rect, 0)
+            l7.passes.push(compositor.FilterPass.source_matte([64, 32], 0, 0.5, 1.0, false, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0)))
+            s7.layers.push(l7)
+            let r7 = compositor.Compositor.execute(mut eng, compositor.plan(s7, [out], 2, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r7.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut read.view_of_mut())?
+            assert (read[off_c].to_i32() - 18).abs() <= 2 && (read[off_c + 1].to_i32() - 18).abs() <= 2 &&
+                (read[off_c + 2].to_i32() - 18).abs() <= 2
+        }
+    }
+}
+
+test "luma wipe built-in patterns, image mask and stinger matte match exact pixel levels on Metal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let caps = compositor.Compositor.capabilities()?
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            let w = 64u32
+            let h = 36u32
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(63, 2, w, h, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(63) ?? () }
+            let dst = frame.Token.new(63, 0, 1)
+            let mask_tok = frame.Token.new(63, 1, 1)
+            frame.iosurface.Registry.activate(dst)?
+            frame.iosurface.Registry.activate(mask_tok)?
+
+            // Fill mask surface: left half (0..32) = white (255), right half (32..64) = mid-gray (128) top / black (0) bottom.
+            let mstride = frame.iosurface.Registry.plane_info(mask_tok, 0)?.bytes_per_row
+            let mpix = Vec.filled<u8>(mstride.to_u64() * h.to_u64(), 0u8)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let v = if x < 32 { 255u8 } else if y < 18 { 128u8 } else { 0u8 }
+                    let o = y * mstride.to_u64() + 4 * x
+                    mpix[o] = v; mpix[o + 1] = v; mpix[o + 2] = v; mpix[o + 3] = 255u8
+                }
+            }
+            let _ = frame.iosurface.Registry.write_plane(mask_tok, 0, mpix.view_of(), mstride)?
+            let mask_desc = frame.SurfaceDesc { width: w, height: h, format: .Bgra8, color: rgb, token: mask_tok,
+                pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let rect = compositor.Rect.full(w, h)
+            let out = compositor.OutputSpec.new(1, w, h, .Bgra8, rgb, dst)
+            let dstride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+            let buf = Vec.filled<u8>(dstride * h.to_u64(), 0u8)
+
+            // 1. Built-in horizontal wipe with softness=0.25 at p=0.5 (t=0.625): red before -> blue after.
+            let s1 = compositor.Scene.new(w, h, 1)
+            s1.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+            let a1 = compositor.Layer.solid(2, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), rect, 1)
+            a1.passes.push(compositor.FilterPass.luma_wipe([w, h], 0.5, 0.25, false, 0))
+            s1.layers.push(a1)
+            let r1 = compositor.Compositor.execute(mut eng, compositor.plan(s1, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r1.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            assert buf[18 * dstride + 4 * 4] == 255 && buf[18 * dstride + 4 * 4 + 2] == 0
+            assert buf[18 * dstride + 4 * 32] > 105 && buf[18 * dstride + 4 * 32] < 135
+            assert buf[18 * dstride + 4 * 60] == 0 && buf[18 * dstride + 4 * 60 + 2] == 255
+
+            // 2. Built-in checkerboard on 16:9 (64x36): rint(8*36/64) = rint(4.5) = 4 rows.
+            let s2 = compositor.Scene.new(w, h, 1)
+            s2.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+            let a2 = compositor.Layer.solid(2, compositor.Rgba.new(0.0, 1.0, 0.0, 1.0), rect, 1)
+            a2.passes.push(compositor.FilterPass.luma_wipe([w, h], 0.5, 0.0, false, 11))
+            s2.layers.push(a2)
+            let r2 = compositor.Compositor.execute(mut eng, compositor.plan(s2, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r2.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            assert buf[4 * dstride + 4 * 4 + 1] == 255 && buf[4 * dstride + 4 * 12 + 2] == 255 && buf[13 * dstride + 4 * 4 + 2] == 255
+
+            // 3. External mask stinger matte (opcode 20 mode 2 + opcode 21 mask decode).
+            let s3 = compositor.Scene.new(w, h, 1)
+            s3.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+            let a3 = compositor.Layer.solid(2, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), rect, 1)
+            a3.mask = .Some(mask_desc.clone())
+            a3.mask_crop = compositor.Rect.new(0.5, 0.0, 0.5, 1.0)
+            a3.passes.push(compositor.FilterPass.matte([w, h], false))
+            s3.layers.push(a3)
+            let p3 = compositor.plan(s3, [out], 1, .None, caps)?
+            assert p3.stages.len() == 3 && p3.stages[1].op.head[0] == 21.0 && p3.stages[2].op.head[0] == 20.0
+            let r3 = compositor.Compositor.execute(mut eng, p3)?
+            compositor.Compositor.wait_fence(mut eng, r3.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            let top_b = buf[4 * dstride + 4 * 32].to_i32()
+            let top_r = buf[4 * dstride + 4 * 32 + 2].to_i32()
+            assert (top_b - 128).abs() <= 2 && (top_r - 127).abs() <= 2
+            assert buf[28 * dstride + 4 * 32] == 0 && buf[28 * dstride + 4 * 32 + 2] == 255
         }
     }
 }

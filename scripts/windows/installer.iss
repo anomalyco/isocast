@@ -134,7 +134,8 @@ begin
     Result := not FileInUse(ExpandConstant('{app}\isocast-ui.exe')) and
               not FileInUse(ExpandConstant('{app}\isocast.exe')) and
               not FileInUse(ExpandConstant('{app}\isocast-mcp.exe')) and
-              not FileInUse(ExpandConstant('{app}\isocast-run.exe'));
+              not FileInUse(ExpandConstant('{app}\isocast-run.exe')) and
+              not FileInUse(ExpandConstant('{app}\isocast-projector.exe'));
     if Result then Exit;
   end;
 end;

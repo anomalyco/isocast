@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 typedef struct {
@@ -1184,7 +1185,7 @@ uint32_t isoproj_window_get_placement(double *out_rect, size_t rect_len, uint8_t
         const char *u = uuid.UTF8String;
         if (!u || !out_disp || disp_len == 0) return 0;
         size_t n = strlen(u);
-        if (n > disp_len) n = disp_len;
+        if (n > disp_len) return 0;
         memcpy(out_disp, u, n);
         return (uint32_t)n;
     }
@@ -1404,4 +1405,67 @@ void isoproj_relayout(void) {
 uint64_t isoproj_tile_pixel_size(uint32_t idx) {
     if (idx >= ISOPROJ_MAX_TILES) return 0;
     return ((uint64_t)g_tiles[idx].pic_px_w << 32) | (uint64_t)g_tiles[idx].pic_px_h;
+}
+
+int32_t isoproj_ipc_connect(const uint8_t *sock_path, size_t sock_len) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (!sock_path || sock_len == 0 || sock_len >= sizeof(addr.sun_path) ||
+        memchr(sock_path, 0, sock_len) != NULL) {
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, sock_len);
+    addr.sun_path[sock_len] = '\0';
+    if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0 &&
+        errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void isoproj_ipc_close(int32_t handle) {
+    if (handle >= 0) close(handle);
+}
+
+int32_t isoproj_ipc_read(int32_t handle, uint8_t *buf, size_t cap) {
+    if (handle < 0 || !buf || cap == 0) return -2;
+    size_t want = (cap > 65536u) ? 65536u : cap;
+    for (int tries = 0; tries < 4; tries++) {
+        ssize_t n = read(handle, buf, want);
+        if (n >= 0) return (int32_t)n;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+        return -2;
+    }
+    return -1;
+}
+
+int32_t isoproj_stdin_read(uint8_t *buf, size_t cap) {
+    return isoproj_ipc_read(0, buf, cap);
+}
+
+int32_t isoproj_ipc_write(int32_t handle, const uint8_t *data, size_t len) {
+    if (handle < 0 || !data || len == 0) return -2;
+    size_t want = (len > 65536u) ? 65536u : len;
+    for (int tries = 0; tries < 4; tries++) {
+        ssize_t n = write(handle, data, want);
+        if (n > 0) return (int32_t)n;
+        if (n == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+        return -2;
+    }
+    return -1;
 }

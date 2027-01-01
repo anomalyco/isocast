@@ -488,15 +488,46 @@ class PipeConnection:
     """A named-pipe client with the socket calls the harness uses."""
 
     def __init__(self, name, timeout):
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        k32.WaitNamedPipeW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.CancelIoEx.restype = wintypes.BOOL
+        self._k32 = k32
+        invalid = wintypes.HANDLE(-1).value
+        # Match isocast-ipc and Blood winpipe: cap impersonation at Identification.
+        flags = 0x00100000 | 0x00010000  # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
         deadline = time.monotonic() + timeout
         while True:
-            try:
-                self.file = open(name, "r+b", buffering=0)
+            handle = k32.CreateFileW(name, 0xC0000000, 0, None, 3, flags, None)
+            if handle not in (None, invalid):
                 break
-            except OSError:  # busy (ERROR_PIPE_BUSY) or not listening yet
-                if time.monotonic() > deadline:
-                    raise
+            err = ctypes.get_last_error()
+            if time.monotonic() > deadline:
+                raise ctypes.WinError(err)
+            if err == 231:  # ERROR_PIPE_BUSY
+                k32.WaitNamedPipeW(name, 100)
+            else:
                 time.sleep(0.02)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        except Exception:
+            k32.CloseHandle(handle)
+            raise
+        try:
+            self.file = os.fdopen(fd, "r+b", buffering=0)
+        except Exception:
+            os.close(fd)
+            raise
 
     def settimeout(self, _):
         pass  # the worker's own timeout bounds a stuck read
@@ -507,6 +538,15 @@ class PipeConnection:
     def makefile(self, _mode):
         import io
         return io.BufferedReader(self.file)
+
+    def cancel(self):
+        from ctypes import wintypes
+        import msvcrt
+        try:
+            handle = msvcrt.get_osfhandle(self.file.fileno())
+            self._k32.CancelIoEx(wintypes.HANDLE(handle), None)
+        except (OSError, ValueError):
+            pass
 
     def close(self):
         try:
@@ -4976,6 +5016,7 @@ class Watch:
         import threading
         self.events = []
         self.stop_after = stop_after
+        self._closed = False
         self.sock = engine_connection(engine.sock)
         self.sock.sendall((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "watch",
                                        "params": {"kinds": kinds}}) + "\n").encode())
@@ -4988,18 +5029,32 @@ class Watch:
         self.thread.start()
 
     def read(self):
-        for line in self.reader:
-            message = json.loads(line)
-            if message.get("method") == "event":
-                self.events.append(message["params"])
-                if message["params"]["type"] == self.stop_after:
+        try:
+            for line in self.reader:
+                if self._closed:
                     break
+                message = json.loads(line)
+                if message.get("method") == "event":
+                    self.events.append(message["params"])
+                    if message["params"]["type"] == self.stop_after:
+                        break
+        except (OSError, ValueError):
+            if not self._closed:
+                raise
 
     def of(self, kind):
         return [event for event in self.events if event["type"] == kind]
 
     def close(self):
-        if not WINDOWS:
+        self._closed = True
+        if WINDOWS:
+            # Unblock a synchronous ReadFile before CloseHandle to avoid deadlock.
+            for _ in range(10):
+                self.sock.cancel()
+                self.thread.join(timeout=0.2)
+                if not self.thread.is_alive():
+                    break
+        else:
             # makefile() keeps the socket alive while the reader is blocked.
             with contextlib.suppress(OSError):
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -10624,7 +10679,15 @@ def chat_clients(e, marker, cursor):
         finally:
             follow.terminate()
 
+    ver = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=10)
+    is_blood_ctl = ver.returncode == 0 and ver.stdout.strip().startswith("isocast-ctl ")
     for mode in ("chat", "all", "compact"):
+        if mode == "all" and is_blood_ctl:
+            retired = subprocess.run([cli, "mcp", "--tools", "all"], env=e.env, cwd=e.root,
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            require(retired.returncode == 2 and "retired" in retired.stderr.lower(),
+                    f"expected isocast-ctl mcp --tools all retirement (exit 2), got rc={retired.returncode}: {retired.stderr.strip()}")
+            continue
         with subprocess.Popen([cli, "mcp", "--tools", mode], env=e.env, cwd=e.root,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=e.log) as server:
             def send(method, params, number=None):
@@ -12667,6 +12730,9 @@ def summary(report):
         entries.append(("Suite accounted losses", f"{suite['dropped']} dropped + {suite['held']} held + "
                                                   f"{suite['late_start_slots']} late / {suite['slots']} slots "
                                                   f"({suite['ratio']:.2%})"))
+    excluded = report.get("harness", {}).get("excluded")
+    if excluded:
+        entries.append(("Excluded scenarios", ", ".join(excluded)))
     for name, value in entries:
         lines.append(f"| {name} | {cell(value)} |")
     qualification = caps.get("qualification")
@@ -12711,6 +12777,8 @@ def main():
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", action="extend", type=lambda s: s.split(","), metavar="SCENARIO[,SCENARIO...]",
                         help="run only the named scenarios (repeatable; see --list)")
+    parser.add_argument("--exclude", action="extend", type=lambda s: s.split(","), metavar="SCENARIO[,SCENARIO...]",
+                        help="skip the named scenarios (repeatable; see --list)")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--keep-failures", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -12744,6 +12812,11 @@ def main():
     for name in args.only or []:
         if name not in SCENARIOS:
             parser.error(f"unknown --only scenario {name!r}; choose from {', '.join(SCENARIOS)}")
+    for name in args.exclude or []:
+        if name not in SCENARIOS:
+            parser.error(f"unknown --exclude scenario {name!r}; choose from {', '.join(SCENARIOS)}")
+    if args.exclude and (args.only or args.quick):
+        parser.error("--exclude cannot be combined with --only or --quick")
     if args.linux_profile and not LINUX:
         parser.error("--linux-profile is only for Linux synthetic recording checks")
     if args.windows_profile and not WINDOWS:
@@ -12784,19 +12857,27 @@ def main():
             print(f"FAIL selftest: {exc}")
             return 1
         return 0
-    cli_name = "isocast.exe" if WINDOWS else "isocast"
-    if args.cli is None and (args.daemon.parent / cli_name).is_file():
-        args.cli = args.daemon.parent / cli_name
+    cli_names = ("isocast.exe", "isocast-ctl.exe") if WINDOWS else ("isocast", "isocast-ctl")
+    if args.cli is None:
+        for cli_name in cli_names:
+            if (args.daemon.parent / cli_name).is_file():
+                args.cli = args.daemon.parent / cli_name
+                break
     if args.quick:
         if args.only or args.full:
             parser.error("--quick runs its own scenarios; not with --only or --full")
         args.only = list(QUICK)
+    excluded = set(args.exclude or [])
+    selected_scenarios = [name for name in (args.only or SCENARIOS) if name not in excluded]
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
+    harness_info = {"e2e_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    "scenarios": selected_scenarios}
+    if excluded:
+        harness_info["excluded"] = sorted(excluded)
     report = {"version": 1, "scenarios": [], "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               # Which harness ran which scenarios (a merge check must run the merged one).
-              "harness": {"e2e_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                          "scenarios": list(args.only or SCENARIOS)}}
+              "harness": harness_info}
     root = None
     shared_dir = None
     try:
@@ -12857,7 +12938,7 @@ def main():
             write_json(root / "capabilities.json", report["capabilities"])
             report["work"] = str(root)
             qualify = args.hosted and not args.capabilities_from
-            selected = list(args.only or SCENARIOS)
+            selected = list(selected_scenarios)
             skip_qualify = qualify and not args.capabilities and scenarios_check_capacity(selected, sys.platform)
             if not (WINDOWS or LINUX):
                 shared_dir = root / ".shared-app"

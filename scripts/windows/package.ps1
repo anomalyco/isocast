@@ -80,6 +80,7 @@ if ($CliTarget -eq 'isocast-ctl') { $executables['isocast.exe'] = "$BloodDir\$Cl
 if ($BloodBundle -eq '1') {
     $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe"
     $executables['isocast-run.exe'] = "$BloodDir\isocast-run.exe"
+    $executables['isocast-projector.exe'] = "$BloodDir\isocast-projector.exe"
 }
 if ($AppTarget -eq 'isocast-ui-blood') {
     $executables['isocast-ui.exe'] = "$BloodDir\$AppTarget.exe"
