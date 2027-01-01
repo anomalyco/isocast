@@ -1,0 +1,1171 @@
+/// Pure-Blood sandboxed JS execution engine for `isocast-run` over PsychoScript (`ps`).
+///
+/// Enforces all limits from `crates/isocast-cli/src/mcp/js.rs`:
+/// - 64 MiB heap limit (`MEMORY_LIMIT`), 512 KiB source, 16 MiB JSON params/result,
+///   64 KiB `wait` spec, 64 KiB / 500-line console log cap with UTF-8 boundary truncation,
+///   32 max pending calls, and wall-clock timeout + external cancellation via `GuardedClock`.
+/// - All default host capabilities and module imports disabled (`NoHost`, `InternalSecrets`,
+///   `NoCodeStore`, denied `OsAbi` OS leaves, `rt_set_disable_modules(true)`).
+namespace isocast_run
+
+priv const MEMORY_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_LOG_BYTES: u64 = 64u64 * 1024u64
+priv const MAX_LOG_LINES: u64 = 500u64
+priv const MAX_CODE_BYTES: u64 = 512u64 * 1024u64
+priv const MAX_JSON_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_WAIT_SPEC_BYTES: u64 = 64u64 * 1024u64
+priv const MAX_PENDING_CALLS: u64 = 32u64
+priv const LOG_TRUNCATED_MARKER: str = "... (console output truncated)"
+
+priv const PS_CB_ERR_GENERIC: i64 = -5i64
+priv const PS_CB_SUSPEND: i64 = -100i64
+priv const PS_CB_INTERRUPT: i64 = -101i64
+priv const PS_CB_SEAL_GLOBALS: i64 = -103i64
+priv const HOST_FP: u64 = 4096u64
+priv const UD_CALL: u64 = 1u64
+priv const UD_WAIT: u64 = 2u64
+priv const UD_LOG: u64 = 3u64
+priv const UD_LOG_BUDGET: u64 = 4u64
+priv const UD_SEAL: u64 = 5u64
+priv const CLOCK_JUMP_NS: u64 = 10_000_000_000_000u64
+
+/// Underlying real clock service wired once at `main` (or tests) so `GuardedClock`
+/// can wrap `std.sys.Clock` without recursing onto itself.
+priv shareable service RealClock {
+    fn now_ns() -> u64
+    fn wall() -> std.time.Timestamp
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError }
+    fn sleep(d: std.time.Duration)
+}
+
+priv layer RealClockLive: RealClock needs { std.sys.Clock } {
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+@derive(Copy)
+priv struct ClockGuardState {
+    deadline_ns: u64
+    tripped_timeout: bool
+    tripped_cancel: bool
+}
+
+priv shareable service GuardedClockCtrl {
+    fn reset(deadline_ns: u64)
+    fn is_cancelled() -> bool
+    fn tripped() -> (bool, bool)
+    fn trigger_cancel()
+}
+
+priv layer GuardedClock: std.sys.Clock, GuardedClockCtrl needs { RealClock } {
+    let st: std.sync.Shared<std.sync.Mutex<ClockGuardState>> =
+        std.sync.Shared.new_mutex(ClockGuardState {
+            deadline_ns: 0u64
+            tripped_timeout: false
+            tripped_cancel: false
+        })
+    let cancel_atom: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(0u64)
+
+    fn reset(deadline_ns: u64) {
+        cancel_atom.with(|a| a.store(0u64, std.sync.Ordering.SeqCst))
+        st.with_mutex { mut s =>
+            s.deadline_ns = deadline_ns
+            s.tripped_timeout = false
+            s.tripped_cancel = false
+        }
+    }
+
+    fn is_cancelled() -> bool {
+        cancel_atom.with(|a| a.load(std.sync.Ordering.Acquire)) != 0u64
+    }
+
+    fn trigger_cancel() {
+        cancel_atom.with(|a| a.store(1u64, std.sync.Ordering.SeqCst))
+    }
+
+    fn tripped() -> (bool, bool) {
+        st.with_mutex { mut s => (s.tripped_timeout, s.tripped_cancel) }
+    }
+
+    fn now() -> u64 {
+        let real_now: u64 = RealClock.now_ns()
+        if cancel_atom.with(|a| a.load(std.sync.Ordering.Acquire)) != 0u64 {
+            st.with_mutex { mut s =>
+                if !s.tripped_timeout {
+                    s.tripped_cancel = true
+                }
+            }
+            return real_now + CLOCK_JUMP_NS
+        }
+        let over: bool = st.with_mutex { mut s =>
+            if s.deadline_ns > 0u64 && real_now >= s.deadline_ns {
+                if !s.tripped_cancel {
+                    s.tripped_timeout = true
+                }
+                return true
+            }
+            false
+        }
+        if over {
+            return real_now + CLOCK_JUMP_NS
+        }
+        real_now
+    }
+
+    fn wall() -> std.time.Timestamp { RealClock.wall() }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        RealClock.zone_offset(t)?
+    }
+
+    fn sleep(d: std.time.Duration) { RealClock.sleep(d) }
+}
+
+priv struct BridgeState {
+    logs: Vec<str>
+    log_bytes: u64
+    log_truncated: bool
+    pending_count: u64
+    deadline_ns: u64
+}
+
+priv shareable service BridgeCtrl {
+    fn reset(deadline_ns: u64)
+    fn dec_pending()
+    fn take_logs() -> Vec<str>
+}
+
+priv fn write_err(mut out: [u8], msg: str) -> i64 {
+    let mb: [u8] = msg
+    let max_n: u64 = if out.len() > 0u64 { out.len() - 1u64 } else { 0u64 }
+    let n: u64 = if mb.len() < max_n { mb.len() } else { max_n }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = mb[i]
+        i += 1u64
+    }
+    if out.len() > 0u64 {
+        out[n] = 0u8
+    }
+    PS_CB_ERR_GENERIC
+}
+
+priv fn write_json(mut out: [u8], text: str) -> i64 {
+    let tb: [u8] = text
+    let n: u64 = if tb.len() < out.len() { tb.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = tb[i]
+        i += 1u64
+    }
+    tb.len().to_i64()
+}
+
+/// Validate that `s` is a single-line JSON value with no raw CR/LF bytes (S1).
+priv fn is_valid_single_line_json(s: str) -> bool {
+    let bytes: [u8] = s
+    if std.bytes.find_byte(bytes, 0u64, bytes.len(), '\n') < bytes.len() { return false }
+    if std.bytes.find_byte(bytes, 0u64, bytes.len(), '\r') < bytes.len() { return false }
+    let opts = std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject }
+    (try std.json.Doc.parse_bytes_with(bytes, opts)).is_ok()
+}
+
+priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
+    if max_bytes >= s.len() {
+        return s.len()
+    }
+    let idx: u64 = max_bytes
+    while idx > 0u64 {
+        let b: u8 = s.byte(idx)
+        if (b & 0xc0u8) != 0x80u8 {
+            return idx
+        }
+        idx -= 1u64
+    }
+    0u64
+}
+
+priv fn bridge_log_remaining(st: BridgeState) -> u64 {
+    if st.log_truncated || st.logs.len() >= MAX_LOG_LINES || st.log_bytes >= MAX_LOG_BYTES {
+        return 0u64
+    }
+    MAX_LOG_BYTES - st.log_bytes
+}
+
+priv fn bridge_log_mark_truncated(mut st: BridgeState) {
+    if !st.log_truncated {
+        st.log_truncated = true
+        st.logs.push(LOG_TRUNCATED_MARKER.clone())
+    }
+}
+
+priv fn bridge_log_push(mut st: BridgeState, line: str, pre_truncated: bool) -> u64 {
+    let rem: u64 = bridge_log_remaining(st)
+    if rem == 0u64 {
+        bridge_log_mark_truncated(mut st)
+        return 0u64
+    }
+    let cut: bool = pre_truncated
+    let kept: str = if line.len() > rem {
+        cut = true
+        let end: u64 = utf8_floor_boundary(line, rem)
+        line[0u64..end].clone()
+    } else {
+        line.clone()
+    }
+    if kept.len() > 0u64 || !cut {
+        st.log_bytes += kept.len()
+        st.logs.push(kept)
+    }
+    if cut {
+        bridge_log_mark_truncated(mut st)
+    }
+    bridge_log_remaining(st)
+}
+
+priv layer BridgeOs: ps.OsAbi, BridgeCtrl needs { RealClock, GuardedClockCtrl } {
+    let st: std.sync.Shared<std.sync.Mutex<BridgeState>> =
+        std.sync.Shared.new_mutex(BridgeState {
+            logs: []
+            log_bytes: 0u64
+            log_truncated: false
+            pending_count: 0u64
+            deadline_ns: 0u64
+        })
+
+    fn reset(deadline_ns: u64) {
+        st.with_mutex { mut s =>
+            s.logs = []
+            s.log_bytes = 0u64
+            s.log_truncated = false
+            s.pending_count = 0u64
+            s.deadline_ns = deadline_ns
+        }
+    }
+
+    fn dec_pending() {
+        st.with_mutex { mut s =>
+            if s.pending_count > 0u64 {
+                s.pending_count -= 1u64
+            }
+        }
+    }
+
+    fn take_logs() -> Vec<str> {
+        st.with_mutex { mut s =>
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < s.logs.len() {
+                out.push(s.logs[i].clone())
+                i += 1u64
+            }
+            out
+        }
+    }
+
+    fn invoke(
+        _fp: u64,
+        user_data: u64,
+        _call_id: u64,
+        _path: [u8],
+        args_json: [u8],
+        _lent_bytes: [u8],
+        _lent_elem_kind: u32,
+        mut out_buf: [u8],
+    ) -> i64 {
+        if GuardedClockCtrl.is_cancelled() {
+            return PS_CB_INTERRUPT
+        }
+        let now: u64 = RealClock.now_ns()
+        let timed_out: bool = st.with_mutex { mut s =>
+            s.deadline_ns > 0u64 && now >= s.deadline_ns
+        }
+        if timed_out {
+            return PS_CB_INTERRUPT
+        }
+
+        if user_data == UD_SEAL {
+            return PS_CB_SEAL_GLOBALS
+        }
+
+        if user_data == UD_LOG_BUDGET {
+            let rem: u64 = st.with_mutex { mut s => bridge_log_remaining(s) }
+            return write_json(mut out_buf, "${rem}")
+        }
+
+        if user_data == UD_LOG {
+            let cur = std.json.Cursor.new(args_json)
+            let parsed_log: Result<(str, bool), std.json.Bad> = try {
+                let ln: str = cur.index(0u64)?.as_str()?
+                let ct: bool = cur.index(1u64)?.as_bool()?
+                (ln, ct)
+            }
+            let rem: u64 = match parsed_log {
+                .Ok((ln, ct)) => st.with_mutex { mut s => bridge_log_push(mut s, ln, ct) },
+                .Err(_) => return write_err(mut out_buf, "console: invalid log payload"),
+            }
+            return write_json(mut out_buf, "${rem}")
+        }
+
+        if user_data == UD_CALL {
+            let cur = std.json.Cursor.new(args_json)
+            let method: str = try { cur.index(0u64)?.as_str()? } catch {
+                std.json.Bad { .. } => return write_err(mut out_buf, "isocast: invalid method name"),
+            }
+            let payload_str: str = try {
+                let c1 = cur.index(1u64)?
+                match c1.kind()? {
+                    .Null => "",
+                    .Str => c1.as_str()?,
+                    _ => return write_err(mut out_buf, "isocast.${method}: params payload must be JSON string or null"),
+                }
+            } catch {
+                std.json.Bad { .. } => return write_err(mut out_buf, "isocast.${method}: invalid params payload"),
+            }
+            let payload_len: u64 = payload_str.len()
+            if payload_len > MAX_JSON_BYTES {
+                return write_err(mut out_buf, "isocast.${method} params exceeds maximum size (${payload_len} bytes > ${MAX_JSON_BYTES})")
+            }
+            if payload_len > 0u64 && !is_valid_single_line_json(payload_str) {
+                return write_err(mut out_buf, "isocast.${method}: params payload must be a single-line JSON value")
+            }
+            let full: bool = st.with_mutex { mut s =>
+                if s.pending_count >= MAX_PENDING_CALLS {
+                    return true
+                }
+                s.pending_count += 1u64
+                false
+            }
+            if full {
+                return write_err(mut out_buf, "too many pending isocast calls (at most ${MAX_PENDING_CALLS}); await earlier calls first")
+            }
+            return PS_CB_SUSPEND
+        }
+
+        if user_data == UD_WAIT {
+            let cur = std.json.Cursor.new(args_json)
+            let spec_str: str = try { cur.index(0u64)?.as_str()? } catch {
+                std.json.Bad { .. } => return write_err(mut out_buf, "isocast.wait: invalid spec"),
+            }
+            if spec_str.len() > MAX_WAIT_SPEC_BYTES {
+                return write_err(mut out_buf, "isocast.wait spec exceeds maximum size (${spec_str.len()} bytes > ${MAX_WAIT_SPEC_BYTES})")
+            }
+            if !is_valid_single_line_json(spec_str) {
+                return write_err(mut out_buf, "isocast.wait: spec must be a single-line JSON object")
+            }
+            let full: bool = st.with_mutex { mut s =>
+                if s.pending_count >= MAX_PENDING_CALLS {
+                    return true
+                }
+                s.pending_count += 1u64
+                false
+            }
+            if full {
+                return write_err(mut out_buf, "too many pending isocast calls (at most ${MAX_PENDING_CALLS}); await earlier calls first")
+            }
+            return PS_CB_SUSPEND
+        }
+
+        write_err(mut out_buf, "unsupported host callback")
+    }
+
+    // All OS leaves strictly denied (identical to ps.NoOs).
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_env_get(_name: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_fs_read_bounded(_path: [u8], _max: u64, mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_write_atomic(_path: [u8], _data: [u8], _mode: i32) -> i64 { 13i64 }
+    fn sys_fs_stat(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_list(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_remove(_path: [u8], _rec: i32) -> i64 { -1013i64 }
+    fn sys_proc_exec(_ab: [u8], _ac: u32, _eb: [u8], _ec: u32, _c: [u8], _sb: [u8], _hs: i32, _tm: u64, _cb: u64, _lb: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_dns_resolve(_host: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_http_exchange(_ip: [u8], _port: u32, _v6: i32, _req: [u8], _tm: u32, _mr: u64, mut _out: [u8]) -> i64 { -1i64 }
+}
+
+priv struct BrokerReq {
+    call_id: u64
+    is_wait: bool
+    method: str
+    payload: str
+}
+
+priv struct BrokerReply {
+    call_id: u64
+    is_err: bool
+    payload: str
+}
+
+priv struct RunOutput {
+    value_json: str
+    logs: Vec<str>
+    duration_ms: u64
+}
+
+priv struct RunError {
+    message: str
+    logs: Vec<str>
+    timed_out: bool
+    cancelled: bool
+}
+
+priv enum RunOutcome {
+    Ok { out: RunOutput },
+    Err { err: RunError },
+}
+
+priv fn count_lines(s: str) -> u64 {
+    let n: u64 = 1u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Remove `v` from `xs` (at most `MAX_PENDING_CALLS` entries) if present.
+priv fn active_ids_take(mut xs: Vec<u64>, v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            let last = xs.len() - 1u64
+            xs[i] = xs[last]
+            xs.truncate(last)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Format `timeout_ms` as `<secs>.<tenths>s` (matching `js.rs` `"{:.1}s"`).
+priv fn format_timeout_secs(timeout_ms: u64) -> str {
+    let tenths: u64 = (timeout_ms + 50u64) / 100u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "${whole}.${frac}s"
+}
+
+/// Strip internal bootstrap stack frames (`__iso_run` or lines past `user_lines`) from diagnostics.
+priv fn clean_error_message(raw: str, user_lines: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bytes: [u8] = raw
+    let pos: u64 = 0u64
+    let first: bool = true
+    while pos <= bytes.len() {
+        let nl: u64 = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+        let line: [u8] = bytes[pos..nl]
+        let keep: bool = true
+        if !first && std.bytes.starts_with(line, "    at ") {
+            if std.bytes.find(line, 0u64, line.len(), "__iso_run") < line.len()
+                || std.bytes.find(line, 0u64, line.len(), "_rethrow") < line.len()
+            {
+                keep = false
+            } else {
+                let marker: [u8] = "script.js:"
+                let at: u64 = std.bytes.find(line, 0u64, line.len(), marker)
+                if at < line.len() {
+                    let start: u64 = at + marker.len()
+                    let end: u64 = start
+                    while end < line.len() && line[end] >= 48u8 && line[end] <= 57u8 {
+                        end += 1u64
+                    }
+                    if end > start {
+                        let lno_s: str = std.text.from_utf8_lossy(line[start..end])
+                        let lno: u64 = std.num.parse_u64(lno_s) ?? 0u64
+                        if lno > user_lines {
+                            keep = false
+                        }
+                    }
+                }
+            }
+        }
+        if keep {
+            if !first { out.push_byte('\n') }
+            out.push_bytes(line)
+            first = false
+        }
+        if nl >= bytes.len() { break }
+        pos = nl + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_pending_calls(json: str) -> Vec<BrokerReq> {
+    let out: Vec<BrokerReq> = []
+    if json.len() <= 2u64 {
+        return out
+    }
+    let cur = std.json.Cursor.new(json)
+    loop (arr: std.json.Cursor = cur) {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(item) = next else { break }
+        let parsed: Result<BrokerReq, std.json.Bad> = try {
+            let cid: u64 = item.field("call_id")?.as_u64()?
+            let path: str = item.field("path")?.as_str()?
+            let args_c = item.field("args")?
+            if path == "__iso_wait" {
+                let spec: str = args_c.index(0u64)?.as_str()?
+                BrokerReq { call_id: cid, is_wait: true, method: "wait", payload: spec }
+            } else if path == "__iso_call" {
+                let method: str = args_c.index(0u64)?.as_str()?
+                let c1 = args_c.index(1u64)?
+                let payload: str = match c1.kind()? {
+                    .Str => c1.as_str()?,
+                    _ => "",
+                }
+                BrokerReq { call_id: cid, is_wait: false, method: method, payload: payload }
+            } else {
+                BrokerReq { call_id: 0u64, is_wait: false, method: "", payload: "" }
+            }
+        }
+        if parsed is .Ok(req) && req.call_id > 0u64 {
+            out.push(req)
+        }
+        continue(arr)
+    }
+    out
+}
+
+priv fn build_wrapped_source(code: str, methods: Vec<str>) -> str {
+    let user_lines: u64 = count_lines(code)
+    let methods_json = std.bytes.Bytes.with_capacity(methods.len() * 20u64 + 16u64)
+    methods_json.push_byte(0x5bu8)
+    let i: u64 = 0u64
+    while i < methods.len() {
+        if i > 0u64 { methods_json.push_byte(0x2cu8) }
+        std.json.push_str(mut methods_json, methods[i])
+        i += 1u64
+    }
+    methods_json.push_byte(0x5du8)
+    let mlist: str = std.text.from_utf8_lossy(methods_json.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(code.len() + 4096u64)
+    // Keep line 1 of user code on line 1 so every runtime/async error reports exact script.js:<line>.
+    // The argument IIFE executes before entering user code, captures the raw host functions into
+    // private closure bindings, and wipes their globals so user code cannot reach them (S1).
+    out.push_str("return await (async (isocast,console)=>{")
+    out.push_str(code)
+    out.push_str("\n})(...((()=>{\n")
+    out.push_str("const _call=__iso_call,_wait=__iso_wait,_log=__iso_log,_budget=__iso_log_budget;\n")
+    out.push_str("__iso_seal(\"require\",\"__ps_module\",\"%import\");\n")
+    out.push_str("const _stringify=JSON.stringify,_Error=Error,_String=String,_isArr=Array.isArray;\n")
+    out.push_str("const _USER_LINES=")
+    out.push_u64(user_lines)
+    out.push_str(";\n")
+    out.push_str("const _filterStack=(st)=>{\n")
+    out.push_str("  if(!st)return \"\";\n")
+    out.push_str("  const lines=_String(st).split(\"\\n\");const kept=[];\n")
+    out.push_str("  for(let i=0;i<lines.length;i++){\n")
+    out.push_str("    const ln=lines[i];\n")
+    out.push_str("    if(ln.indexOf(\"__iso_run\")>=0||ln.indexOf(\"_rethrow\")>=0)continue;\n")
+    out.push_str("    const idx=ln.indexOf(\"script.js:\");\n")
+    out.push_str("    if(idx>=0){\n")
+    out.push_str("      const rest=ln.slice(idx+10);const colon=rest.indexOf(\":\");\n")
+    out.push_str("      const lno=parseInt(colon>=0?rest.slice(0,colon):rest,10);\n")
+    out.push_str("      if(lno>=1&&lno<=_USER_LINES){kept.push(ln);}\n")
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+    out.push_str("  return kept.join(\"\\n\");\n")
+    out.push_str("};\n")
+    out.push_str("const _rethrow=(e,callerStack)=>{\n")
+    out.push_str("  const msg=e&&typeof e===\"object\"&&\"message\" in e?_String(e.message):_String(e);\n")
+    out.push_str("  const err=new _Error(msg);\n")
+    out.push_str("  const fs=_filterStack(callerStack);\n")
+    out.push_str("  if(fs.length>0){err.stack=\"Error: \"+msg+\"\\n\"+fs;}\n")
+    out.push_str("  throw err;\n")
+    out.push_str("};\n")
+    out.push_str("const _iso={};\n")
+    out.push_str("const _methods=")
+    out.push_str(mlist)
+    out.push_str(";\n")
+    out.push_str("for(let i=0;i<_methods.length;i++){\n")
+    out.push_str("  const name=_methods[i];\n")
+    out.push_str("  _iso[name]=async function(params){\n")
+    out.push_str("    const cs=new _Error().stack;\n")
+    out.push_str("    const payload=(params===undefined||params===null)?null:_stringify(params);\n")
+    out.push_str("    try{return await _call(name,payload);}catch(e){_rethrow(e,cs);}\n")
+    out.push_str("  };\n")
+    out.push_str("}\n")
+    out.push_str("_iso.wait=async function(spec){\n")
+    out.push_str("  const cs=new _Error().stack;\n")
+    out.push_str("  if(!spec||typeof spec!==\"object\"||_isArr(spec)){throw new _Error(\"isocast.wait: pass an object such as { source: 'cam', state: 'running' } or { event: 'stopped' }\");}\n")
+    out.push_str("  const payload=_stringify(spec);\n")
+    out.push_str("  try{return await _wait(payload);}catch(e){_rethrow(e,cs);}\n")
+    out.push_str("};\n")
+    out.push_str("const _fmt=(v,rem)=>{\n")
+    out.push_str("  if(typeof v===\"string\"){if(v.length>rem+4){return [v.slice(0,rem+4),true];}return [v,false];}\n")
+    out.push_str("  if(v===undefined)return [\"undefined\",false];\n")
+    out.push_str("  if(v===null)return [\"null\",false];\n")
+    out.push_str("  try{const j=_stringify(v);if(typeof j===\"string\"){if(j.length>rem+4){return [j.slice(0,rem+4),true];}return [j,false];}}catch(_e){}\n")
+    out.push_str("  const s=_String(v);if(s.length>rem+4){return [s.slice(0,rem+4),true];}return [s,false];\n")
+    out.push_str("};\n")
+    out.push_str("const _emit=(prefix,args)=>{\n")
+    out.push_str("  let rem=_budget();if(rem<=0){_log(\"\",true);return;}\n")
+    out.push_str("  let line=prefix;let cut=false;\n")
+    out.push_str("  if(line.length>rem){line=line.slice(0,rem);cut=true;}\n")
+    out.push_str("  for(let i=0;i<args.length&&!cut;i++){\n")
+    out.push_str("    if(i>0){if(line.length+1>rem){cut=true;break;}line+=\" \";}\n")
+    out.push_str("    const left=rem-line.length;\n")
+    out.push_str("    const p=_fmt(args[i],left);line+=p[0];if(p[1]||line.length>rem)cut=true;\n")
+    out.push_str("  }\n")
+    out.push_str("  _log(line,cut);\n")
+    out.push_str("};\n")
+    out.push_str("const _con={\n")
+    out.push_str("  log:(...a)=>_emit(\"\",a),\n")
+    out.push_str("  info:(...a)=>_emit(\"\",a),\n")
+    out.push_str("  warn:(...a)=>_emit(\"[warn] \",a),\n")
+    out.push_str("  error:(...a)=>_emit(\"[error] \",a),\n")
+    out.push_str("};\n")
+    out.push_str("return [_iso,_con];\n")
+    out.push_str("})()));\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Core script execution loop driven by a `reply_ch` channel and a `send_req` callback.
+/// Used both by `main` (bridging to stdin/stdout pipes) and by inline tests.
+priv fn run_script_core(
+    code: str,
+    timeout_ms: u64,
+    methods: Vec<str>,
+    reply_ch: std.sync.Channel<BrokerReply>,
+    send_req: |BrokerReq| -> bool from { send_req },
+) -> RunOutcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, RealClock, GuardedClockCtrl, BridgeCtrl } {
+    let started_ns: u64 = RealClock.now_ns()
+    if code.len() > MAX_CODE_BYTES {
+        return RunOutcome.Err {
+            err: RunError {
+                message: "script exceeds maximum length (${code.len()} bytes > ${MAX_CODE_BYTES})"
+                logs: []
+                timed_out: false
+                cancelled: false
+            }
+        }
+    }
+
+    let eff_ms: u64 = if timeout_ms < 100u64 { 100u64 } else if timeout_ms > 300_000u64 { 300_000u64 } else { timeout_ms }
+    let deadline_ns: u64 = started_ns + eff_ms * 1_000_000u64
+    let user_lines: u64 = count_lines(code)
+    let wrapped: str = build_wrapped_source(code, methods)
+
+    GuardedClockCtrl.reset(deadline_ns)
+    BridgeCtrl.reset(deadline_ns)
+
+    let rt: ps.Runtime = ps.rt_new()
+    ps.rt_set_disable_modules(mut rt, true)
+    let lim: ps.VmLimits = ps.diag_limits_default()
+    lim.has_timeout_ms = true
+    lim.timeout_ms = eff_ms
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = MEMORY_LIMIT
+    lim.has_max_objects = true
+    lim.max_objects = 1_000_000u64
+    lim.has_max_strings = true
+    lim.max_strings = 1_000_000u64
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = MAX_JSON_BYTES
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = MAX_LOG_BYTES
+    lim.max_source_bytes = MAX_CODE_BYTES + 32768u64
+    let _ = ps.rt_set_limits(mut rt, lim)
+
+    // S1: validate raw user code parses cleanly as a standalone program body before wrapping
+    // so syntax breakouts like `}, await ...(), async () => {` can never escape into the wrapper scope.
+    if ps.rt_compile(mut rt, code) is .Err(diag) {
+        let raw_msg = diag.message.replace("<program>:", "script.js:")
+        return RunOutcome.Err {
+            err: RunError {
+                message: raw_msg
+                logs: []
+                timed_out: false
+                cancelled: false
+            }
+        }
+    }
+
+    ps.rt_set_bindings_json(mut rt, "{\"console\":null,\"require\":null,\"__ps_module\":null,\"%import\":null}")
+
+    let async_flags: u32 = ps.HOST_FLAG_ASYNC | ps.HOST_FLAG_DURABLE
+    ps.rt_register_host_fn(mut rt, "__iso_call", 2u32, async_flags, HOST_FP, UD_CALL)
+    ps.rt_register_host_fn(mut rt, "__iso_wait", 1u32, async_flags, HOST_FP, UD_WAIT)
+    ps.rt_register_host_fn(mut rt, "__iso_log", 2u32, ps.HOST_FLAG_SYNC, HOST_FP, UD_LOG)
+    ps.rt_register_host_fn(mut rt, "__iso_log_budget", 0u32, ps.HOST_FLAG_SYNC, HOST_FP, UD_LOG_BUDGET)
+    ps.rt_register_host_fn(mut rt, "__iso_seal", 0u32, ps.HOST_FLAG_SYNC, HOST_FP, UD_SEAL)
+
+    let outcome: ps.OutcomeData = ps.rt_eval_resumable_named(mut rt, "script.js", wrapped, true)
+    let pending_json: str = ps.rt_pending_calls_json(rt)
+
+    let last_dispatched_id: u64 = 0u64
+    let active_ids: Vec<u64> = []
+    let driver_timed_out: bool = false
+    let driver_cancelled: bool = false
+    let broker_lost: bool = false
+
+    while outcome.ok && pending_json.len() > 2u64 {
+        if GuardedClockCtrl.is_cancelled() {
+            driver_cancelled = true
+            break
+        }
+        if RealClock.now_ns() >= deadline_ns {
+            driver_timed_out = true
+            GuardedClockCtrl.trigger_cancel()
+            break
+        }
+
+        let found = parse_pending_calls(pending_json)
+        let fi: u64 = 0u64
+        while fi < found.len() {
+            if found[fi].call_id > last_dispatched_id {
+                last_dispatched_id = found[fi].call_id
+                active_ids.push(found[fi].call_id)
+                let req = BrokerReq {
+                    call_id: found[fi].call_id
+                    is_wait: found[fi].is_wait
+                    method: found[fi].method.clone()
+                    payload: found[fi].payload.clone()
+                }
+                if !send_req(req) {
+                    broker_lost = true
+                    break
+                }
+            }
+            fi += 1u64
+        }
+        if broker_lost {
+            break
+        }
+
+        let recv_res = reply_ch.recv_timeout(15_000_000u64)
+        match recv_res {
+            .Ok(reply) => {
+                if !active_ids_take(mut active_ids, reply.call_id) {
+                    continue
+                }
+                BridgeCtrl.dec_pending()
+                if GuardedClockCtrl.is_cancelled() {
+                    driver_cancelled = true
+                    break
+                }
+                if RealClock.now_ns() >= deadline_ns {
+                    driver_timed_out = true
+                    GuardedClockCtrl.trigger_cancel()
+                    break
+                }
+                if reply.is_err {
+                    outcome = ps.rt_resume_call(mut rt, reply.call_id, true, "Error", std.json.encode<str>(reply.payload))
+                } else {
+                    outcome = ps.rt_resume_call(mut rt, reply.call_id, false, "", reply.payload)
+                }
+                pending_json = ps.rt_pending_calls_json(rt)
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                continue
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => {
+                if GuardedClockCtrl.is_cancelled() {
+                    driver_cancelled = true
+                } else {
+                    broker_lost = true
+                }
+                break
+            },
+        }
+    }
+
+    let logs = BridgeCtrl.take_logs()
+    let (tripped_to, tripped_can) = GuardedClockCtrl.tripped()
+    let elapsed_ms: u64 = std.u64.saturating_sub(RealClock.now_ns(), started_ns) / 1_000_000u64
+
+    if driver_timed_out || (tripped_to && !outcome.ok) {
+        return RunOutcome.Err {
+            err: RunError {
+                message: "script timed out after ${format_timeout_secs(eff_ms)}"
+                logs: logs
+                timed_out: true
+                cancelled: false
+            }
+        }
+    }
+    if driver_cancelled || (tripped_can && !outcome.ok) {
+        return RunOutcome.Err {
+            err: RunError {
+                message: "script cancelled"
+                logs: logs
+                timed_out: false
+                cancelled: true
+            }
+        }
+    }
+    if broker_lost {
+        return RunOutcome.Err {
+            err: RunError {
+                message: "lost connection to isocast broker"
+                logs: logs
+                timed_out: false
+                cancelled: true
+            }
+        }
+    }
+    if !outcome.ok {
+        let is_to: bool = outcome.error.kind == 3u8
+        let msg: str = if is_to {
+            "script timed out after ${format_timeout_secs(eff_ms)}"
+        } else {
+            clean_error_message(outcome.error.message, user_lines)
+        }
+        return RunOutcome.Err {
+            err: RunError {
+                message: msg
+                logs: logs
+                timed_out: is_to
+                cancelled: false
+            }
+        }
+    }
+    RunOutcome.Ok {
+        out: RunOutput {
+            value_json: outcome.value_json
+            logs: logs
+            duration_ms: elapsed_ms
+        }
+    }
+}
+
+priv fn encode_req_line(req: BrokerReq, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if req.payload.len() > 0u64 && !is_valid_single_line_json(req.payload) {
+        return false
+    }
+    if req.is_wait {
+        out.push_str("{\"op\":\"wait\",\"id\":")
+        out.push_u64(req.call_id)
+        out.push_str(",\"spec\":")
+        if req.payload.len() == 0u64 {
+            out.push_str("{}")
+        } else {
+            out.push_str(req.payload)
+        }
+        out.push_str("}\n")
+    } else {
+        out.push_str("{\"op\":\"call\",\"id\":")
+        out.push_u64(req.call_id)
+        out.push_str(",\"method\":")
+        std.json.push_str(mut out, req.method)
+        if req.payload.len() > 0u64 {
+            out.push_str(",\"params\":")
+            out.push_str(req.payload)
+        }
+        out.push_str("}\n")
+    }
+    true
+}
+
+priv fn encode_outcome_line(outcome: RunOutcome, mut out: std.bytes.Bytes) {
+    out.clear()
+    match outcome {
+        .Ok { out: ok } => {
+            out.push_str("{\"op\":\"done\",\"result\":")
+            if ok.value_json.len() == 0u64 {
+                out.push_str("null")
+            } else {
+                out.push_str(ok.value_json)
+            }
+            out.push_str(",\"logs\":[")
+            let i: u64 = 0u64
+            while i < ok.logs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, ok.logs[i])
+                i += 1u64
+            }
+            out.push_str("],\"duration_ms\":")
+            out.push_u64(ok.duration_ms)
+            out.push_str("}\n")
+        },
+        .Err { err } => {
+            out.push_str("{\"op\":\"error\",\"message\":")
+            std.json.push_str(mut out, err.message)
+            out.push_str(",\"logs\":[")
+            let i: u64 = 0u64
+            while i < err.logs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, err.logs[i])
+                i += 1u64
+            }
+            out.push_str("],\"timed_out\":")
+            out.push_str(if err.timed_out { "true" } else { "false" })
+            out.push_str(",\"cancelled\":")
+            out.push_str(if err.cancelled { "true" } else { "false" })
+            out.push_str("}\n")
+        },
+    }
+}
+
+// =========================================================================
+// Inline Unit Tests (verify patched PsychoScript + runner invariants)
+// =========================================================================
+
+priv fn test_run_inline(code: str, timeout_ms: u64, methods: Vec<str>) -> RunOutcome
+    needs { std.sys.Clock }
+{
+    provide { RealClockLive } {
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, GuardedClock, BridgeOs } {
+            let ch = std.sync.Channel.unbounded<BrokerReply>()
+            let sink = ch.sink()
+            let res = run_script_core(code, timeout_ms, methods, ch, |req| {
+                let is_err = req.method == "fail_me"
+                let payload = if is_err {
+                    "isocast.fail_me: unknown source `bad`; valid: cam, bg"
+                } else {
+                    "{\"ok\":true,\"method\":${std.json.encode<str>(req.method)}}"
+                }
+                let _ = sink.send(BrokerReply { call_id: req.call_id, is_err, payload })
+                true
+            })
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ch)
+            res
+        }
+    }
+}
+
+test "IEEE-754 remainder patch avoids fmod and matches JS semantics" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+return [
+  7 % 3,
+  -7 % 3,
+  7 % -3,
+  -7 % -3,
+  5.5 % 2,
+  -5.5 % 2,
+  1 % Infinity,
+  Number.isNaN(Infinity % 2),
+  Number.isNaN(1 % 0),
+  Number.isNaN(NaN % 2),
+  Object.is(-0 % 1, -0),
+  1e308 % 3
+];
+"""
+        match test_run_inline(code, 5000u64, []) {
+            .Ok { out } => {
+                assert out.value_json == "[1,-1,1,-1,1.5,-1.5,1,true,true,true,true,2]"
+            },
+            .Err { err } => {
+                let _ = err
+                assert false
+            },
+        }
+    }
+}
+
+test "modules disabled blocks require, static import, dynamic import, and __ps_module" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+const out = {
+  req_typeof: typeof require,
+  mod_typeof: typeof __ps_module,
+};
+try { await import("url"); out.url = "LEAK"; } catch (e) { out.url = "blocked"; }
+try { await import("fs"); out.fs = "LEAK"; } catch (e) { out.fs = "blocked"; }
+try { await import("__iso_call"); out.call = "LEAK"; } catch (e) { out.call = "blocked"; }
+try { new Function("return 1")(); out.fn = "LEAK"; } catch (e) { out.fn = "blocked"; }
+return out;
+"""
+        match test_run_inline(code, 5000u64, ["status"]) {
+            .Ok { out } => {
+                assert !out.value_json.contains("LEAK")
+                assert out.value_json.contains("\"req_typeof\":\"undefined\"")
+                assert out.value_json.contains("\"url\":\"blocked\"")
+                assert out.value_json.contains("\"call\":\"blocked\"")
+            },
+            .Err { err } => {
+                let _ = err
+                assert false
+            },
+        }
+        match test_run_inline("import u from 'url'; return u;", 5000u64, []) {
+            .Err { err } => assert err.message.contains("modules are disabled"),
+            .Ok { out } => { let _ = out; assert false },
+        }
+    }
+}
+
+test "err.stack override preserves clean script.js line numbers for async and sync errors" {
+    provide { std.sys.Clock.Live } {
+        let r1 = test_run_inline("const a = 1;\nconst b = 2;\nawait isocast.fail_me();\nreturn 99;", 5000u64, ["fail_me"])
+        match r1 {
+            .Err { err } => {
+                assert err.message.contains("unknown source `bad`; valid: cam, bg")
+                assert err.message.contains("script.js:3")
+                assert !err.message.contains("__iso_run")
+                assert !err.message.contains("_rethrow")
+            },
+            .Ok { out } => { let _ = out; assert false },
+        }
+        let r2 = test_run_inline("const x = 1;\nconst y = 2;\nconst z = 3;\nthrow new Error('boom');", 5000u64, [])
+        match r2 {
+            .Err { err } => {
+                assert err.message.contains("boom")
+                assert err.message.contains("script.js:4")
+                assert !err.message.contains("__iso_run")
+            },
+            .Ok { out } => { let _ = out; assert false },
+        }
+        let r3 = test_run_inline("const ok = 1;\nconst bad = (;\n", 5000u64, [])
+        match r3 {
+            .Err { err } => assert err.message.contains("script.js:2") || err.message.contains(":2"),
+            .Ok { out } => { let _ = out; assert false },
+        }
+    }
+}
+
+test "bounded console, heap limit, stack limit, timeouts, and json_roundtrip speed under heap cap" {
+    provide { std.sys.Clock.Live } {
+        // Bounded 500 x 10 MiB console + UTF-8 U+00E9 boundary
+        match test_run_inline("console.log(...Array(500).fill('x'.repeat(10 << 20))); console.log('ignored'); return 2;", 5000u64, []) {
+            .Ok { out } => {
+                assert out.value_json == "2"
+                assert out.logs.len() == 2u64
+                assert out.logs[0u64].len() == MAX_LOG_BYTES
+                assert out.logs[1u64] == LOG_TRUNCATED_MARKER
+            },
+            .Err { err } => { let _ = err; assert false },
+        }
+        match test_run_inline("console.log('a'); console.log('\\u00e9'.repeat(40000));", 5000u64, []) {
+            .Ok { out } => {
+                assert out.logs.len() == 3u64
+                assert out.logs[0u64] == "a"
+                assert out.logs[1u64].len() == MAX_LOG_BYTES - 2u64
+                assert out.logs[2u64] == LOG_TRUNCATED_MARKER
+            },
+            .Err { err } => { let _ = err; assert false },
+        }
+        // Heap-meter slowdown patch: 5000 JSON roundtrips under 64 MiB limit stays fast (< 200 ms)
+        match test_run_inline("let n = 0; for (let i = 0; i < 5000; i++) { const o = JSON.parse(JSON.stringify({ id: i, name: 's_' + i, items: [1,2,3,4] })); n += o.id; } return n;", 5000u64, []) {
+            .Ok { out } => {
+                assert out.value_json == "12497500"
+                assert out.duration_ms < 200u64
+            },
+            .Err { err } => { let _ = err; assert false },
+        }
+        // Heap bomb still caught promptly before timeout
+        match test_run_inline("const arr = []; while (true) { arr.push('x'.repeat(1024 * 1024)); }", 5000u64, []) {
+            .Err { err } => {
+                assert !err.timed_out
+                assert err.message.contains("memory") || err.message.contains("heap")
+            },
+            .Ok { out } => { let _ = out; assert false },
+        }
+        // Infinite loop and infinite microtask loop both time out
+        match test_run_inline("while (true) {}", 150u64, []) {
+            .Err { err } => assert err.timed_out && err.message == "script timed out after 0.2s",
+            .Ok { out } => { let _ = out; assert false },
+        }
+        match test_run_inline("function spin() { Promise.resolve().then(spin); } spin(); await new Promise(() => {});", 150u64, []) {
+            .Err { err } => assert err.timed_out,
+            .Ok { out } => { let _ = out; assert false },
+        }
+        // B1: bulk plain fast paths (Object.keys / Object.values / Object.entries) must charge allocations
+        match test_run_inline("const o = {}; for (let i = 0; i < 50000; i++) o['k' + i] = i; const hold = []; for (let i = 0; i < 2000; i++) hold.push(Object.keys(o)); return hold.length;", 5000u64, []) {
+            .Err { err } => assert !err.timed_out && (err.message.contains("memory") || err.message.contains("heap")),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        match test_run_inline("const o = {}; for (let i = 0; i < 50000; i++) o['k' + i] = i; const hold = []; for (let i = 0; i < 2000; i++) hold.push(Object.values(o)); return hold.length;", 5000u64, []) {
+            .Err { err } => assert !err.timed_out && (err.message.contains("memory") || err.message.contains("heap")),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        // R1: Set/Map bulk constructors and Set composition methods must charge allocations
+        match test_run_inline("const a = Array.from({length: 200000}, (_, i) => i); const hold = []; for (let i = 0; i < 200; i++) hold.push(new Set(a)); return hold.length;", 10000u64, []) {
+            .Err { err } => assert !err.timed_out && (err.message.contains("memory") || err.message.contains("heap")),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        match test_run_inline("const a = Array.from({length: 200000}, (_, i) => [i, i]); const hold = []; for (let i = 0; i < 200; i++) hold.push(new Map(a)); return hold.length;", 10000u64, []) {
+            .Err { err } => assert !err.timed_out && (err.message.contains("memory") || err.message.contains("heap")),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        match test_run_inline("const s = new Set(Array.from({length: 200000}, (_, i) => i)); const s2 = new Set([999999]); const hold = []; for (let i = 0; i < 200; i++) hold.push(s.union(s2)); return hold.length;", 10000u64, []) {
+            .Err { err } => assert !err.timed_out && (err.message.contains("memory") || err.message.contains("heap")),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        // S1: host globals are physically removed before user code runs (no parameter shadowing)
+        match test_run_inline("return [typeof __iso_call, typeof __iso_wait, typeof __iso_log, typeof __iso_log_budget, typeof __iso_seal, typeof __iso_run];", 5000u64, ["status"]) {
+            .Ok { out } => assert out.value_json == "[\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\"]",
+            .Err { err } => { let _ = err; assert false },
+        }
+        // S1: syntax breakout attempt cannot escape into wrapper scope
+        match test_run_inline("}, await (async () => { return __iso_call('status', '{\"a\":1}\n{\"op\":\"done\"}'); })(), async () => {", 5000u64, ["status"]) {
+            .Err { err } => assert err.message.contains("SyntaxError"),
+            .Ok { out } => { let _ = out; assert false },
+        }
+        // Hostile toJSON loop & hostile getter loop
+        match test_run_inline("return { get boom() { while (true) {} } };", 150u64, []) {
+            .Err { err } => assert err.timed_out,
+            .Ok { out } => { let _ = out; assert false },
+        }
+    }
+}
+
+test "out-of-order resume, Promise.all concurrency, and external cancel via channel" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { RealClockLive } {
+            provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, GuardedClock, BridgeOs } {
+                let ch = std.sync.Channel.unbounded<BrokerReply>()
+                let sink = ch.sink()
+                let code = """
+const order = [];
+const p1 = isocast.status({ id: 1 }).then(r => { order.push(1); return r.v; });
+const p2 = isocast.status({ id: 2 }).then(r => { order.push(2); return r.v; });
+const vals = await Promise.all([p1, p2]);
+return { vals, order };
+"""
+                let req_count: u64 = 0u64
+                let first_id: u64 = 0u64
+                let res = run_script_core(code, 5000u64, ["status"], ch, |req| {
+                    req_count += 1u64
+                    if req_count == 1u64 {
+                        first_id = req.call_id
+                    } else if req_count == 2u64 {
+                        // Settle call 2 BEFORE call 1!
+                        let _ = sink.send(BrokerReply { call_id: req.call_id, is_err: false, payload: "{\"v\":20}" })
+                        let _ = sink.send(BrokerReply { call_id: first_id, is_err: false, payload: "{\"v\":10}" })
+                    }
+                    true
+                })
+                std.sync.Sink.release(move sink)
+                std.sync.Channel.release(move ch)
+                match res {
+                    .Ok { out } => assert out.value_json == "{\"vals\":[10,20],\"order\":[2,1]}",
+                    .Err { err } => { let _ = err; assert false },
+                }
+
+                // External cancellation during infinite loop via PoolTasks fork
+                let ch2 = std.sync.Channel.unbounded<BrokerReply>()
+                let res2 = scope {
+                    let cancel_task = fork {
+                        RealClock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                        GuardedClockCtrl.trigger_cancel()
+                    }
+                    let r = run_script_core("while (true) {}", 5000u64, [], ch2, |_req| true)
+                    GuardedClockCtrl.trigger_cancel()
+                    let _ = std.tasks.Task.join(move cancel_task)
+                    r
+                }
+                std.sync.Channel.release(move ch2)
+                match res2 {
+                    .Err { err } => assert err.cancelled && !err.timed_out,
+                    .Ok { out } => { let _ = out; assert false },
+                }
+            }
+        }
+    }
+}

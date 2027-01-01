@@ -1,0 +1,112 @@
+namespace isocast.advisor
+
+pub const UPLOAD_CAP_KBPS: u64 = 50000
+
+@derive(Copy)
+pub struct UploadSample {
+    pub kbps: u64, pub acknowledged: bool, pub capped: bool, pub seconds: f64, pub bytes: u64,
+}
+
+/// The sending interval excludes the handshake, metadata, decoder record and
+/// final ACK drain. The ACK clock, in contrast, runs until the last receipt.
+pub struct UploadMeter {
+    priv first: Option<(u64, u32)> = .None, priv last: Option<(u64, u32)> = .None,
+    priv half: Option<(u64, u64)> = .None,
+}
+
+pub fn UploadMeter.new() -> UploadMeter { UploadMeter {} }
+
+pub fn UploadMeter.ack(mut m: UploadMeter, now_us: u64, count: u32) {
+    if m.first.is_none() { m.first = .Some((now_us, count)) }
+    m.last = .Some((now_us, count))
+}
+
+/// Sample only at a frame boundary. At most one whole frame can lead the
+/// byte budget, even when a blocked connection becomes writable again.
+pub fn UploadMeter.can_send(mut m: UploadMeter, elapsed_us: u64, limit_us: u64, sent: u64) -> bool {
+    if elapsed_us >= limit_us { return false }
+    if m.half.is_none() && elapsed_us >= limit_us/2 { m.half = .Some((elapsed_us, sent)) }
+    sent <= elapsed_us * UPLOAD_CAP_KBPS / 8000
+}
+
+pub fn UploadMeter.finish(m: UploadMeter, elapsed_us: u64, sent: u64) -> Option<UploadSample> {
+    let from_ack = false
+    let kbps = 0u64
+    if m.first is .Some(a) && m.last is .Some(b) && b.0.saturating_sub(a.0) >= 1000000 && b.1 > a.1 {
+        kbps = (b.1-a.1).to_u64()*8000/(b.0-a.0)
+        from_ack = true
+    } else {
+        let half = m.half?
+        kbps = sent.saturating_sub(half.1)*8000/std.num.max(1000u64, elapsed_us.saturating_sub(half.0))
+    }
+    .Some(UploadSample { kbps, acknowledged: from_ack, capped: kbps*100 >= UPLOAD_CAP_KBPS*95,
+        seconds: elapsed_us.to_f64()/1000000.0, bytes: sent })
+}
+
+pub fn stream_bitrate(service: Service, upload: Option<u64>, fps: u32) -> u64 {
+    let max_rate = ceiling(Ingest { service }, Rate { num: fps })
+    let .Some(kbps) = upload else { return std.num.min(6000u64, max_rate) }
+    std.num.clamp(kbps*3/4/500*500, 1000u64, max_rate)
+}
+
+priv fn even_size(n: u32, scale: f64) -> u32 {
+    std.num.max(16u32, (n.to_f64()*scale/2.0).round().to_u32()*2)
+}
+
+/// Match the stream's default fit first, then limit its short edge based on
+/// the bitrate. This also handles portrait, square and ultrawide canvases.
+pub fn stream_size(w: u32, h: u32, kbps: u64, fps: u32) -> Render {
+    let tall = h > w
+    let max_w = if tall { 1080.0 } else { 1920.0 }
+    let max_h = if tall { 1920.0 } else { 1080.0 }
+    let scale = std.num.min(1.0, std.num.min(max_w/std.num.max(1u32, w).to_f64(), max_h/std.num.max(1u32, h).to_f64()))
+    let width = even_size(w, scale)
+    let height = even_size(h, scale)
+    let full = if fps > 30 { 6000u64 } else { 4500u64 }
+    let target = if kbps >= full { 1080u32 } else if kbps >= 2500 { 720u32 } else { 480u32 }
+    let short = std.num.min(width, height)
+    if short <= target { return Render { width, height } }
+    let factor = target.to_f64()/short.to_f64()
+    Render { width: even_size(width, factor), height: even_size(height, factor) }
+}
+
+test "upload rate uses ACK deltas including drain, or the warm half of the socket" {
+    let m = UploadMeter {}
+    assert m.can_send(0, 3000000, 0)
+    assert !m.can_send(1000, 3000000, 32768)
+    assert m.can_send(1500000, 3000000, 5000000)
+    assert !m.can_send(3000000, 3000000, 6000000)
+    m.ack(200000, 100000)
+    m.ack(1199999, 200000)
+    let .Some(sent) = m.finish(3000000, 6125000) else { assert false; return }
+    assert !sent.acknowledged && !sent.capped && sent.kbps == 6000
+    m.ack(4200000, 2350000)
+    let .Some(received) = m.finish(3000000, 6125000) else { assert false; return }
+    assert received.acknowledged && received.kbps == 4500 && received.bytes == 6125000 && received.seconds == 3.0
+    m.ack(4200000, 100000)
+    assert m.finish(3000000, 6125000) is .Some(fallback) && !fallback.acknowledged
+    let cap = UploadMeter {}
+    cap.ack(1, 0)
+    cap.ack(1000001, 5937499)
+    assert cap.finish(3000000, 18000000) is .Some(low) && !low.capped
+    cap.ack(1000001, 5937500)
+    assert cap.finish(3000000, 18000000) is .Some(high) && high.capped
+}
+
+test "stream recommendations reserve headroom, cap each service and preserve aspect" {
+    assert stream_bitrate(.Twitch, .Some(20000), 60) == 6000
+    assert stream_bitrate(.YouTube, .Some(20000), 60) == 12000
+    assert stream_bitrate(.YouTube, .Some(20000), 30) == 9000
+    assert stream_bitrate(.YouTube, .Some(5000), 60) == 3500
+    assert stream_bitrate(.Facebook, .Some(20000), 60) == 9000
+    assert stream_bitrate(.Kick, .Some(20000), 60) == 8000
+    assert stream_bitrate(.Custom, .Some(900), 60) == 1000
+    assert stream_bitrate(.Custom, .Some(0), 60) == 1000
+    assert stream_bitrate(.Twitch, .None, 60) == 6000
+    assert stream_size(1920, 1080, 6000, 60).height == 1080
+    assert stream_size(1920, 1080, 4500, 30).height == 1080
+    assert stream_size(1920, 1080, 3500, 60) == Render { width: 1280, height: 720 }
+    assert stream_size(1920, 1080, 2000, 30) == Render { width: 854, height: 480 }
+    assert stream_size(2160, 3840, 3000, 60) == Render { width: 720, height: 1280 }
+    assert stream_size(640, 360, 6000, 60).width == 640
+}

@@ -161,6 +161,11 @@ static void rate(NV_ENC_RC_PARAMS *r, const Settings *c) {
                          c->mode == CQP ? NV_ENC_PARAMS_RC_CONSTQP : NV_ENC_PARAMS_RC_VBR;
     r->averageBitRate = c->kbps * 1000;
     r->maxBitRate = c->peak * 1000;
+    if (c->mode == CBR || c->mode == VBR) {
+        /* Hold the target over one second without starving periodic IDRs. */
+        r->vbvBufferSize = (c->mode == CBR ? c->kbps : c->peak) * 1000;
+        r->vbvInitialDelay = r->vbvBufferSize;
+    }
     r->constQP = (NV_ENC_QP){ .qpIntra = c->qp_i, .qpInterP = c->qp_p, .qpInterB = c->qp_b };
     r->targetQuality = c->mode >= QVBR ? 1 + (100 - c->quality) * 50 / 100 : 0;
     r->targetQualityLSB = 0;
@@ -170,6 +175,7 @@ static void rate(NV_ENC_RC_PARAMS *r, const Settings *c) {
     r->lookaheadDepth = 0;
     r->enableAQ = !c->constrained && c->mode != CQP && !c->low;
     r->enableTemporalAQ = 0;
+    r->zeroReorderDelay = !c->bframes;
     r->multiPass = c->constrained || c->mode == CQP || c->low ? NV_ENC_MULTI_PASS_DISABLED :
                    NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
 }
@@ -207,6 +213,7 @@ static int configure(Session *s, Driver *d) {
         h->idrPeriod = c->keyint;
         h->chromaFormatIDC = 1;
         h->inputBitDepth = h->outputBitDepth = NV_ENC_BIT_DEPTH_8;
+        h->enableFillerDataInsertion = c->mode == CBR;
         h->h264VUIParameters = vui;
     } else {
         cfg->profileGUID = ten ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
@@ -215,6 +222,7 @@ static int configure(Session *s, Driver *d) {
         h->idrPeriod = c->keyint;
         h->chromaFormatIDC = 1;
         h->inputBitDepth = h->outputBitDepth = ten ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        h->enableFillerDataInsertion = c->mode == CBR;
         h->hevcVUIParameters = vui;
     }
     d->init = (NV_ENC_INITIALIZE_PARAMS){

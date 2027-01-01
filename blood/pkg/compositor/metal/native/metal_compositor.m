@@ -46,8 +46,8 @@ typedef struct {
     LayerEffects fx;
 } ShaderLayerUniforms;
 
-_Static_assert(sizeof(BloodMetalLayer) == 280 && offsetof(BloodMetalLayer, fx) == 104, "layer ABI");
-_Static_assert(sizeof(ShaderLayerUniforms) == 272 && offsetof(ShaderLayerUniforms, dst_px) == 0 &&
+_Static_assert(sizeof(BloodMetalLayer) == 456 && offsetof(BloodMetalLayer, fx) == 104, "layer ABI");
+_Static_assert(sizeof(ShaderLayerUniforms) == 448 && offsetof(ShaderLayerUniforms, dst_px) == 0 &&
                offsetof(ShaderLayerUniforms, src_uv) == 16 && offsetof(ShaderLayerUniforms, solid_rgba) == 32 &&
                offsetof(ShaderLayerUniforms, canvas_px) == 48 && offsetof(ShaderLayerUniforms, corner_radius) == 56 &&
                offsetof(ShaderLayerUniforms, opacity) == 60 && offsetof(ShaderLayerUniforms, rotation_rad) == 64 &&
@@ -56,14 +56,16 @@ _Static_assert(sizeof(ShaderLayerUniforms) == 272 && offsetof(ShaderLayerUniform
                offsetof(ShaderLayerUniforms, frame_hi) == 84 && offsetof(ShaderLayerUniforms, seed) == 88 &&
                offsetof(ShaderLayerUniforms, filter_tag) == 92 && offsetof(ShaderLayerUniforms, fx) == 96,
                "Metal layer uniforms");
-_Static_assert(sizeof(LayerEffects) == 176 && offsetof(LayerEffects, flags) == 0 &&
+_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 116 && offsetof(CanvasPass, op) == 20, "filter ABI");
+_Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0 &&
                offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
                offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
                offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
                offsetof(LayerEffects, correction) == 64 && offsetof(LayerEffects, hue) == 80 &&
                offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
                offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
-               offsetof(LayerEffects, key_adjust) == 160, "layer effects ABI");
+               offsetof(LayerEffects, key_adjust) == 160 && offsetof(LayerEffects, corners) == 176 &&
+               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 288, "layer effects ABI");
 
 typedef struct {
     uint32_t width;
@@ -128,8 +130,8 @@ typedef struct {
     __strong id<MTLCommandQueue> queue;
     __strong id<MTLLibrary> lib;
 
-    /* 2 intermediate formats (0=RGBA16Float, 1=BGRA8Unorm) x 7 blend modes */
-    __strong id<MTLRenderPipelineState> pso_layer[2][7];
+    /* 2 intermediate formats (0=RGBA16Float, 1=BGRA8Unorm) x 7 blend modes x plain/ordered */
+    __strong id<MTLRenderPipelineState> pso_layer[2][7][2];
     /* Path A tile pack YUV PSOs for RGBA16Float and BGRA8Unorm */
     __strong id<MTLRenderPipelineState> pso_tile[2];
     /* Path B-RT scale pyramid PSOs */
@@ -151,6 +153,7 @@ typedef struct {
     uint32_t canvas_mem_h;
     uint32_t canvas_mem_fmt;
 
+    __strong id<MTLTexture> filters[3];
     ScaleScratchEntry scale_scratch[SCALE_CACHE_CAP];
     TexCacheEntry     tex_cache[TEX_CACHE_CAP];
     InflightSlot      inflight[MAX_INFLIGHT];
@@ -265,14 +268,23 @@ static MTLRenderPipelineDescriptor *make_full_desc(id<MTLFunction> vs,
 static bool build_all_psos(MetalEngine *e, id<MTLBinaryArchive> archive, id<MTLBinaryArchive> save_archive) {
     id<MTLFunction> vs_quad = [e->lib newFunctionWithName:@"vs_quad"];
     id<MTLFunction> vs_full = [e->lib newFunctionWithName:@"vs_fullscreen"];
-    id<MTLFunction> fs_layer = [e->lib newFunctionWithName:@"fs_layer"];
+    // Specialize away the filter kernels on ordinary layers. A
+    // uniform branch alone still reserves their per-thread scratch space.
+    id<MTLFunction> fs_layer[2];
+    for (int i = 0; i < 2; ++i) {
+        bool ordered = i != 0;
+        MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+        [values setConstantValue:&ordered type:MTLDataTypeBool atIndex:0];
+        fs_layer[i] = [e->lib newFunctionWithName:@"fs_layer" constantValues:values error:NULL];
+        if (!fs_layer[i]) return false;
+    }
     bool tile = detect_apple_family(e->dev) >= 7u;
     id<MTLFunction> fn_tile = tile ? [e->lib newFunctionWithName:@"tile_pack_yuv"] : nil;
     id<MTLFunction> fs_scale = [e->lib newFunctionWithName:@"fs_scale"];
     id<MTLFunction> fs_y = [e->lib newFunctionWithName:@"fs_pack_y_rt"];
     id<MTLFunction> fs_uv = [e->lib newFunctionWithName:@"fs_pack_uv_rt"];
     id<MTLFunction> fs_rgb = [e->lib newFunctionWithName:@"fs_pack_rgb_key"];
-    if (!vs_quad || !vs_full || !fs_layer || (tile && !fn_tile) || !fs_scale || !fs_y || !fs_uv || !fs_rgb) {
+    if (!vs_quad || !vs_full || (tile && !fn_tile) || !fs_scale || !fs_y || !fs_uv || !fs_rgb) {
         return false;
     }
 
@@ -282,11 +294,13 @@ static bool build_all_psos(MetalEngine *e, id<MTLBinaryArchive> archive, id<MTLB
 
     for (int f = 0; f < 2; f++) {
         for (uint32_t b = 0; b < 7; b++) {
-            MTLRenderPipelineDescriptor *rd = make_layer_desc(vs_quad, fs_layer, inter_fmts[f], b);
-            rd.binaryArchives = archives;
-            e->pso_layer[f][b] = [e->dev newRenderPipelineStateWithDescriptor:rd error:&err];
-            if (!e->pso_layer[f][b]) return false;
-            if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:rd error:&err];
+            for (int i = 0; i < 2; ++i) {
+                MTLRenderPipelineDescriptor *rd = make_layer_desc(vs_quad, fs_layer[i], inter_fmts[f], b);
+                rd.binaryArchives = archives;
+                e->pso_layer[f][b][i] = [e->dev newRenderPipelineStateWithDescriptor:rd error:&err];
+                if (!e->pso_layer[f][b][i]) return false;
+                if (save_archive) [save_archive addRenderPipelineFunctionsWithDescriptor:rd error:&err];
+            }
         }
 
         if (tile) {
@@ -625,12 +639,82 @@ typedef struct {
     __strong id<MTLTexture> tex;
 } FrameScaleMemo;
 
-static void encode_layers(id<MTLRenderCommandEncoder> enc,
+// Tracked textures on a single queue need no host wait for ordinary reuse.
+// Drain old users on resize so growth cannot stack a pool per flight.
+static bool prepare_filters(MetalEngine *e, const CanvasPool *pool) {
+    bool drained = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t w = pool->width[i], h = pool->height[i];
+        if (e->filters[i].width == w && e->filters[i].height == h) continue;
+        if (e->filters[i] && !drained) {
+            for (unsigned j = 0; j < MAX_INFLIGHT; ++j) {
+                InflightSlot *flight = &e->inflight[j];
+                if (flight->cmd && !atomic_load(&flight->done)) [flight->cmd waitUntilCompleted];
+            }
+            drained = true;
+        }
+        e->filters[i] = nil;
+        if (!w || !h) continue;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                     width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        e->filters[i] = [e->dev newTextureWithDescriptor:td];
+        if (!e->filters[i]) return false;
+    }
+    return true;
+}
+
+static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, ShaderLayerUniforms source,
+                                   id<MTLTexture> t0, id<MTLTexture> t1, const CanvasPass *passes, size_t count) {
+    id<MTLTexture> input = nil;
+    for (size_t i = 0; i < count; ++i) {
+        const CanvasPass *p = &passes[i];
+        if (p->target >= 3 || p->base >= 3) return nil;
+        id<MTLTexture> target = e->filters[p->target];
+        if (!target || p->width > target.width || p->height > target.height) return nil;
+        ShaderLayerUniforms u = source;
+        u.dst_px[0] = u.dst_px[1] = 0;
+        u.dst_px[2] = u.canvas_px[0] = p->width;
+        u.dst_px[3] = u.canvas_px[1] = p->height;
+        u.src_uv[0] = u.src_uv[1] = 0;
+        u.src_uv[2] = u.src_uv[3] = u.opacity = 1;
+        u.corner_radius = u.rotation_rad = 0;
+        u.fx.flags = i ? 4096u : source.fx.flags & 64u;
+        if (i) {
+            memcpy(u.fx.stage, p->op, sizeof(p->op));
+            t0 = input;
+            t1 = e->filters[p->base];
+            if (!t1 || t0 == target || t1 == target) return nil;
+        }
+        MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+        r.colorAttachments[0].texture = target;
+        r.colorAttachments[0].loadAction = MTLLoadActionClear;
+        r.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        r.colorAttachments[0].storeAction = MTLStoreActionStore;
+        r.renderTargetWidth = p->width;
+        r.renderTargetHeight = p->height;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:r];
+        if (!enc) return nil;
+        [enc setViewport:(MTLViewport){0, 0, p->width, p->height, 0, 1}];
+        [enc setRenderPipelineState:e->pso_layer[0][0][i != 0]];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        if (t0) [enc setFragmentTexture:t0 atIndex:0];
+        if (t1) [enc setFragmentTexture:t1 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        input = target;
+    }
+    return input;
+}
+
+static id<MTLRenderCommandEncoder> encode_layers(id<MTLCommandBuffer> cmd, MTLRenderPassDescriptor *rpd,
                           MetalEngine *e,
                           int inter_idx,
                           const BloodMetalPlanHeader *hdr,
                           const BloodMetalLayer *layers,
-                          size_t layer_count,
+                          size_t layer_count, const CanvasPass *stages, size_t stage_count,
                           CVPixelBufferRef *retained_pbs,
                           size_t *retained_count,
                           size_t retained_cap) {
@@ -638,8 +722,16 @@ static void encode_layers(id<MTLRenderCommandEncoder> enc,
     float sy = (float)hdr->render_height / (float)(hdr->logical_height ? hdr->logical_height : 1u);
     float sr = (sx < sy) ? sx : sy;
 
+    id<MTLRenderCommandEncoder> enc = nil;
+    size_t next = 0;
     for (size_t i = 0; i < layer_count; i++) {
         const BloodMetalLayer *l = &layers[i];
+        size_t first = next;
+        while (next < stage_count && stages[next].layer == i) ++next;
+        if (((l->fx.flags & 1024u) != 0u) != (first != next)) {
+            [enc endEncoding];
+            return nil;
+        }
         id<MTLTexture> t0 = nil;
         id<MTLTexture> t1 = nil;
 
@@ -704,21 +796,39 @@ static void encode_layers(id<MTLRenderCommandEncoder> enc,
         u.fx.width *= sr;
         u.fx.offset_x *= sx;
         u.fx.offset_y *= sy;
+        if (u.fx.flags & 512u) for (int j = 0; j < 4; ++j) u.fx.corners[j] *= sr;
 
-        [enc setRenderPipelineState:e->pso_layer[inter_idx][l->blend]];
+        if (first != next) {
+            // Finish blending earlier layers before reusing their scratch.
+            // Only a stored canvas can be resumed; tile plans have no filters.
+            if (enc) {
+                [enc endEncoding];
+                enc = nil;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            }
+            t0 = draw_filters(cmd, e, u, t0, t1, stages + first, next - first);
+            if (!t0) return nil;
+            t1 = t0;
+        }
+        if (!enc) enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) return nil;
+        [enc setRenderPipelineState:e->pso_layer[inter_idx][l->blend][(l->fx.flags & 1024u) != 0u]];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         if (t0) [enc setFragmentTexture:t0 atIndex:0];
         if (t1) [enc setFragmentTexture:t1 atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }
+    return enc ? enc : [cmd renderCommandEncoderWithDescriptor:rpd];
 }
 
 int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                                  const BloodMetalPlanHeader *hdr,
                                  const BloodMetalLayer *layers, size_t layer_count,
+                                 const CanvasPool *pool, const CanvasPass *stages, size_t stage_count,
                                  const BloodMetalOutput *outputs, size_t output_count,
                                  uint64_t *out_fence, uint64_t *out_gpu_ns) {
+    if (!pool || (stage_count && (!stages || !hdr || hdr->path != 3u))) return BLOOD_METAL_ERR_INVALID;
     if (!hdr || !out_fence || !out_gpu_ns || (layer_count && !layers)) return BLOOD_METAL_ERR_INVALID;
     for (size_t i = 0; i < layer_count; ++i) {
         if (layers[i].blend >= 7u) return BLOOD_METAL_ERR_INVALID;
@@ -733,6 +843,13 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
     if (!e->live || e->gen != gen) {
         os_unfair_lock_unlock(&e->lock);
         return BLOOD_METAL_ERR_ENGINE;
+    }
+
+    @autoreleasepool {
+        if (!prepare_filters(e, pool)) {
+            os_unfair_lock_unlock(&e->lock);
+            return BLOOD_METAL_ERR_GPU;
+        }
     }
 
     /* Zero-GPU paths (SkipStatic or all-Passthrough): 0 command buffers, no AGX render set! */
@@ -807,8 +924,9 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             rpd.tileHeight = ts;
             /* Leave imageblockSampleLength = 0 for implicit imageblock layout! */
 
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-            encode_layers(enc, e, inter_idx, hdr, layers, layer_count, retained_pbs, &retained_count, 64);
+            id<MTLRenderCommandEncoder> enc = encode_layers(cmd, rpd, e, inter_idx, hdr, layers, layer_count,
+                stages, stage_count, retained_pbs, &retained_count, 64);
+            if (!enc) { rc = BLOOD_METAL_ERR_GPU; goto done_unlock; }
 
             ShaderPackParams pp = {
                 hdr->render_width, hdr->render_height,
@@ -843,8 +961,9 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             rpd.colorAttachments[0].clearColor = MTLClearColorMake(hdr->bg_r, hdr->bg_g, hdr->bg_b, hdr->bg_a);
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-            encode_layers(enc, e, inter_idx, hdr, layers, layer_count, retained_pbs, &retained_count, 64);
+            id<MTLRenderCommandEncoder> enc = encode_layers(cmd, rpd, e, inter_idx, hdr, layers, layer_count,
+                stages, stage_count, retained_pbs, &retained_count, 64);
+            if (!enc) { rc = BLOOD_METAL_ERR_GPU; goto done_unlock; }
             [enc endEncoding];
 
             /* Pyramid scale memo for this command buffer: shared across same-size outputs! */
@@ -1147,10 +1266,13 @@ int32_t blood_metal_comp_close(uint32_t slot, uint32_t gen) {
             e->scale_scratch[i].width = 0;
             e->scale_scratch[i].height = 0;
         }
+        for (int i = 0; i < 3; ++i) e->filters[i] = nil;
         e->canvas_private = nil;
         e->canvas_memoryless = nil;
         for (int f = 0; f < 2; f++) {
-            for (int b = 0; b < 7; b++) e->pso_layer[f][b] = nil;
+            for (int b = 0; b < 7; b++) {
+                for (int i = 0; i < 2; ++i) e->pso_layer[f][b][i] = nil;
+            }
             e->pso_tile[f] = nil;
             e->pso_scale[f] = nil;
             e->pso_pack_y[f] = nil;

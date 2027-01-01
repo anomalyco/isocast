@@ -32,6 +32,13 @@ typedef struct {
     uint32_t pad0;
 } BloodMetalCaps;
 
+/* Blood schedules all dependencies and lifetimes. A pass owns exactly
+ * width x height valid pixels, regardless of the backing slot capacity. */
+typedef struct {
+    uint32_t layer, width, height, target, base;
+    float op[6][4];
+} CanvasPass;
+typedef struct { uint32_t width[3], height[3]; } CanvasPool;
 /* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
 typedef struct {
     uint32_t flags;
@@ -39,6 +46,7 @@ typedef struct {
     float border[4], background[4], picture[4];
     float correction[4], hue[4], multiply[4], add[4];
     float key_color[4], key_range[4], key_adjust[4];
+    float corners[4], stage[6][4], clip[4][4];
 } LayerEffects;
 
 typedef struct {
@@ -124,6 +132,7 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
 int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                                  const BloodMetalPlanHeader *hdr,
                                  const BloodMetalLayer *layers, size_t layer_count,
+                                 const CanvasPool *pool, const CanvasPass *stages, size_t stage_count,
                                  const BloodMetalOutput *outputs, size_t output_count,
                                  uint64_t *out_fence, uint64_t *out_gpu_ns);
 

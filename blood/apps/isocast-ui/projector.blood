@@ -1,0 +1,563 @@
+/// Launches and supervises standalone `isocast-projector` helper processes for
+/// local engine projector entries (opened by the app, CLI or MCP). Only tiny OS
+/// spawn/pipe primitives live in `native/`; discovery, state feeding, backoff,
+/// remote guards and missing-helper messaging are all portable Blood here.
+namespace isocast_ui
+
+pub const PROJECTOR_BACKOFF_MS: u64 = 2000
+
+pub service ProjectorHost {
+    fn is_executable(path: str) -> bool
+    fn spawn(exe: str, args: [str], id: str, socket: str, prefs: str) -> i32
+    fn write_line(handle: i32, line: str) -> bool
+    fn poll_exit(handle: i32) -> i32
+    fn stop(handle: i32)
+    fn stop_all()
+}
+
+pub layer ProjectorHost.Noop: ProjectorHost {
+    fn is_executable(_path: str) -> bool { false }
+    fn spawn(_exe: str, _args: [str], _id: str, _socket: str, _prefs: str) -> i32 { 0 }
+    fn write_line(_handle: i32, _line: str) -> bool { false }
+    fn poll_exit(_handle: i32) -> i32 { -1 }
+    fn stop(_handle: i32) {}
+    fn stop_all() {}
+}
+
+priv fn pack_nul_args(args: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 { out.push(0u8) }
+        for b in std.bytes.of_str(args[i]) { out.push(b) }
+    }
+    out
+}
+
+pub layer ProjectorHost.Native: ProjectorHost needs { MacDesktop } {
+    fn is_executable(path: str) -> bool { MacDesktop.proc_executable(path) != 0u32 }
+    fn spawn(exe: str, args: [str], id: str, socket: str, prefs: str) -> i32 {
+        let packed = pack_nul_args(args)
+        MacDesktop.proc_spawn(exe, packed, id, socket, prefs)
+    }
+    fn write_line(handle: i32, line: str) -> bool { MacDesktop.proc_write(handle, line) != 0u32 }
+    fn poll_exit(handle: i32) -> i32 { MacDesktop.proc_poll_exit(handle) }
+    fn stop(handle: i32) { MacDesktop.proc_stop(handle) }
+    fn stop_all() { MacDesktop.proc_stop_all() }
+}
+
+/// Plain message when no projector helper executable is installed on `os`.
+pub fn missing_projector_message(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "Projector helper (isocast-projector) was not found beside the app"
+        .Linux => "Projector windows are not available on Linux yet (no isocast-projector helper found)"
+        .Windows => "Projector windows are not available on Windows yet (no isocast-projector.exe helper found)"
+        _ => "Projector windows are not available on this platform yet"
+    }
+}
+
+priv fn path_parent_dir(path: str) -> str {
+    let n = path.len()
+    while n > 1 && (path.byte(n - 1) == 47u8 || path.byte(n - 1) == 92u8) { n -= 1 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Locates the `isocast-projector` helper binary: explicit `ISOCAST_PROJECTOR_BIN`
+/// first, then `Contents/Helpers/isocast-projector` (macOS) or beside the app binary
+/// (all platforms, plus `../libexec/isocast/isocast-projector` on Linux).
+pub fn find_projector_helper(os: std.os.Os, override_bin: str, program_dir: str) -> Result<str, str>
+    needs { ProjectorHost } {
+    if !override_bin.is_empty() {
+        if ProjectorHost.is_executable(override_bin) { return .Ok(override_bin.clone()) }
+        return .Err("ISOCAST_PROJECTOR_BIN is not an executable file: $override_bin")
+    }
+    let candidates: Vec<str> = []
+    if !program_dir.is_empty() {
+        match os {
+            .MacOs => {
+                let parent = path_parent_dir(program_dir)
+                if !parent.is_empty() { candidates.push("$parent/Helpers/isocast-projector") }
+                candidates.push("$program_dir/isocast-projector")
+            }
+            .Windows => {
+                candidates.push("$program_dir\\isocast-projector.exe")
+            }
+            _ => {
+                candidates.push("$program_dir/isocast-projector")
+                let parent = path_parent_dir(program_dir)
+                if !parent.is_empty() { candidates.push("$parent/libexec/isocast/isocast-projector") }
+            }
+        }
+    }
+    for cand in candidates {
+        if ProjectorHost.is_executable(cand) { return .Ok(cand.clone()) }
+    }
+    .Err(missing_projector_message(os))
+}
+
+/// Shared-frame target argument passed to `isocast-projector --projector <TARGET>`.
+pub fn projector_target(entry: std.json.Value) -> str {
+    let view = isocast.proto.text(entry, "view", "program")
+    let canvas = isocast.proto.text(entry, "canvas", "main")
+    let prefix = if canvas.is_empty() || canvas == "main" { "" } else { "$canvas-" }
+    match view {
+        "multiview" => {
+            let lay = isocast.proto.text(entry, "layout", "")
+            if lay.is_empty() { "multiview" } else { "multiview:$lay" }
+        }
+        "preview" => "${prefix}preview"
+        "scene" => "${prefix}scene:${isocast.proto.text(entry, "scene", "")}"
+        "source" => "source:${isocast.proto.text(entry, "source", "")}"
+        _ => "${prefix}program"
+    }
+}
+
+/// Human label for an open projector entry (used in Outputs and Command Palette).
+pub fn projector_label(m: Model, entry: std.json.Value) -> str {
+    let view = isocast.proto.text(entry, "view", "program")
+    let canvas = isocast.proto.text(entry, "canvas", "main")
+    let prefix = if canvas.is_empty() || canvas == "main" { "" } else { "${title_case(canvas)} " }
+    match view {
+        "multiview" => {
+            let lay = isocast.proto.text(entry, "layout", "top-8")
+            "Multiview ($lay)"
+        }
+        "preview" => "${prefix}Preview Projector"
+        "scene" => {
+            let sid = isocast.proto.text(entry, "scene", "")
+            "${prefix}Scene Projector - ${if m.find_scene(sid).is_some() { m.scene_name(sid) } else { sid }}"
+        }
+        "source" => {
+            let sid = isocast.proto.text(entry, "source", "")
+            let name = if m.find_source(sid) is .Some(i) { m.sources[i].name.clone() } else { sid }
+            "Source Projector - $name"
+        }
+        _ => "${prefix}Program Projector"
+    }
+}
+
+/// Single JSONL state line fed to a child projector's stdin.
+pub fn projector_state_line(entry: std.json.Value, displays: [std.json.Value]) -> str {
+    let msg = jo([("projectors", ja([entry.clone()])), ("displays", ja([d.clone() for d in displays]))])
+    "${msg.encode()}\n"
+}
+
+pub struct ProjChild {
+    pub id: str,
+    pub handle: i32,
+    pub last_line: str = "",
+    pub exited: bool = false,
+}
+
+pub struct ProjectorSupervisor {
+    pub children: Vec<ProjChild> = [],
+    pub backoff: Vec<(str, u64)> = [],
+    pub warned: bool = false,
+}
+
+priv fn projector_backoff_until(sup: ProjectorSupervisor, id: str) -> u64 {
+    if (sup.backoff.find_index { b => b.0 == id }) is .Some(i) { sup.backoff[i].1 } else { 0u64 }
+}
+
+priv fn set_projector_backoff(mut sup: ProjectorSupervisor, id: str, until: u64) {
+    if (sup.backoff.find_index { b => b.0 == id }) is .Some(i) { sup.backoff[i] = (id.clone(), until) }
+    else { sup.backoff.push((id.clone(), until)) }
+}
+
+/// Closes every supervised projector helper asynchronously (non-blocking on the UI thread).
+pub fn stop_projectors_async(mut sup: ProjectorSupervisor) needs { ProjectorHost } {
+    for child in std.mem.take(mut sup.children) {
+        if child.handle > 0 { ProjectorHost.stop(child.handle) }
+    }
+    sup.backoff.clear()
+}
+
+/// Stops all supervised projector helper processes synchronously (used on app exit).
+pub fn stop_all_projectors(mut sup: ProjectorSupervisor) needs { ProjectorHost } {
+    if !sup.children.is_empty() { ProjectorHost.stop_all() }
+    sup.children.clear()
+    sup.backoff.clear()
+}
+
+/// Reconciles live helper processes against `m.projectors`. Never spawns for
+/// demo mode, offline state, remote engines, or entries owned by a remote peer.
+pub fn sync_projector_windows(mut sup: ProjectorSupervisor, mut m: Model, mut out: Vec<Cmd>, prefs_path: str, force_feed: bool)
+    needs { ProjectorHost, std.sys.Env, UiDesktop } {
+    if !(m.mode is .Live) || !m.connected || m.remote_engine || m.socket.is_empty() {
+        stop_projectors_async(mut sup)
+        return
+    }
+    if m.projector_close_failed {
+        m.projector_close_failed = false
+        let exited_ids: Vec<str> = [c.id.clone() for c in sup.children if c.exited]
+        for eid in exited_ids { projector_close_failed(mut sup, eid, m.now_ms) }
+    }
+    let override_bin = std.sys.Env.var("ISOCAST_PROJECTOR_BIN") ?? ""
+    let helper = find_projector_helper(here(), override_bin, UiDesktop.program_folder())
+    match helper {
+        .Ok(_) => { m.projector_unavailable = ""; sup.warned = false }
+        .Err(why) => { m.projector_unavailable = why.clone() }
+    }
+
+    let local_entries: Vec<std.json.Value> = [
+        row.clone() for row in m.projectors
+        if !isocast.proto.text(row, "id", "").is_empty() && isocast.proto.text(row, "owner", "").is_empty()
+    ]
+
+    // Close helpers whose entry disappeared from the daemon list.
+    let kept: Vec<ProjChild> = []
+    for child in std.mem.take(mut sup.children) {
+        let still = local_entries.any { row => isocast.proto.text(row, "id", "") == child.id }
+        if still {
+            kept.push(child.clone())
+        } else if child.handle > 0 {
+            ProjectorHost.stop(child.handle)
+        }
+    }
+    sup.children = kept
+    sup.backoff = [b.clone() for b in sup.backoff if local_entries.any { row => isocast.proto.text(row, "id", "") == b.0 }]
+
+    if local_entries.is_empty() { return }
+
+    let exe = match helper {
+        .Ok(path) => path.clone()
+        .Err(why) => {
+            if !sup.warned {
+                sup.warned = true
+                m.note = why.clone()
+            }
+            return
+        }
+    }
+
+    for entry in local_entries {
+        let id = isocast.proto.text(entry, "id", "")
+        let line = projector_state_line(entry, m.projector_displays)
+        if (sup.children.find_index { c => c.id == id }) is .Some(i) {
+            if sup.children[i].exited { continue }
+            if force_feed || sup.children[i].last_line != line {
+                let h = sup.children[i].handle
+                if ProjectorHost.write_line(h, line) {
+                    sup.children[i].last_line = line
+                } else {
+                    let code = ProjectorHost.poll_exit(h)
+                    if code >= 0 {
+                        handle_projector_exit(mut sup, mut m, mut out, h, code)
+                    } else {
+                        ProjectorHost.stop(h)
+                        let _ = sup.children.try_remove(i)
+                        set_projector_backoff(mut sup, id, m.now_ms + PROJECTOR_BACKOFF_MS)
+                    }
+                }
+            }
+            continue
+        }
+        let until = projector_backoff_until(sup, id)
+        if until > 0 && m.now_ms < until { continue }
+        let target = projector_target(entry)
+        let args: Vec<str> = ["--engine", "local", "--socket", m.socket.clone(), "--projector", target]
+        let handle = ProjectorHost.spawn(exe, args, id, m.socket, prefs_path)
+        if handle <= 0 {
+            set_projector_backoff(mut sup, id, m.now_ms + PROJECTOR_BACKOFF_MS)
+            m.note = "Couldn't start projector window for $id"
+            continue
+        }
+        let wrote = ProjectorHost.write_line(handle, line)
+        sup.children.push(ProjChild { id, handle, last_line: if wrote { line } else { "" } })
+    }
+}
+
+/// Handles a `"projector-exit <handle> <code>"` desktop notification: releases
+/// the native process slot and closes the corresponding daemon entry.
+pub fn handle_projector_exit(mut sup: ProjectorSupervisor, mut m: Model, mut out: Vec<Cmd>, handle: i32, code: i32)
+    needs { ProjectorHost } {
+    // Always release the native slot even if the child entry was already dropped.
+    let _ = ProjectorHost.poll_exit(handle)
+    let .Some(i) = (sup.children.find_index { c => c.handle == handle && !c.exited }) else { return }
+    let id = sup.children[i].id.clone()
+    sup.children[i].exited = true
+    sup.children[i].handle = 0
+    if code != 0 { m.note = "Projector $id closed (exit $code)" }
+    if m.mode is .Live && m.connected {
+        call(mut m, mut out, "projector_close", jo([("id", js(id))]))
+    }
+}
+
+/// Parses `"projector-exit <handle> <code>"` from the desktop wake stream.
+pub fn parse_projector_exit(line: str) -> Option<(i32, i32)> {
+    let .Ok(rest) = (try std.text.strip_prefix(line, "projector-exit ")) else { return .None }
+    let .Ok(pair) = (try std.text.split_once(rest, " ")) else { return .None }
+    let h: Option<i64> = try std.num.parse_i64(pair.before)
+    let c: Option<i64> = try std.num.parse_i64(pair.after.trim())
+    let .Some(hv) = h else { return .None }
+    let .Some(cv) = c else { return .None }
+    if hv <= 0 { return .None }
+    .Some((hv.to_i32(), cv.to_i32()))
+}
+
+/// Polls any child whose exit notification may not have gone through a desktop pipe.
+pub fn poll_projector_exits(mut sup: ProjectorSupervisor, mut m: Model, mut out: Vec<Cmd>) needs { ProjectorHost } {
+    let ended: Vec<(i32, i32)> = []
+    for c in sup.children {
+        if c.exited || c.handle <= 0 { continue }
+        let code = ProjectorHost.poll_exit(c.handle)
+        if code >= 0 { ended.push((c.handle, code)) }
+    }
+    for (h, code) in ended { handle_projector_exit(mut sup, mut m, mut out, h, code) }
+}
+
+/// Called when a `projector_close` RPC fails after a native window exited.
+pub fn projector_close_failed(mut sup: ProjectorSupervisor, id: str, now_ms: u64) {
+    if (sup.children.find_index { c => c.id == id && c.exited }) is .Some(i) {
+        let _ = sup.children.try_remove(i)
+        set_projector_backoff(mut sup, id, now_ms + PROJECTOR_BACKOFF_MS)
+    }
+}
+
+// --- Inline tests ---
+
+priv struct FakeSpawn {
+    exe: str,
+    args: Vec<str>,
+    id: str,
+    socket: str,
+    prefs: str,
+    handle: i32,
+}
+
+priv struct FakeProjState {
+    executables: Vec<str> = [],
+    next_handle: i32 = 1,
+    spawns: Vec<FakeSpawn> = [],
+    writes: Vec<(i32, str)> = [],
+    stopped: Vec<i32> = [],
+    stopped_all: u64 = 0,
+    exited: Vec<(i32, i32)> = [],
+}
+
+priv layer FakeProjectorHost(st: std.sync.Shared<std.sync.Mutex<FakeProjState>>): ProjectorHost {
+    fn is_executable(path: str) -> bool {
+        st.with_mutex { s => s.executables.contains(path) }
+    }
+    fn spawn(exe: str, args: [str], id: str, socket: str, prefs: str) -> i32 {
+        st.with_mutex { mut s =>
+            let h = s.next_handle
+            s.next_handle += 1
+            s.spawns.push(FakeSpawn { exe: exe.clone(), args: [a.clone() for a in args], id: id.clone(), socket: socket.clone(), prefs: prefs.clone(), handle: h })
+            h
+        }
+    }
+    fn write_line(handle: i32, line: str) -> bool {
+        st.with_mutex { mut s => s.writes.push((handle, line.clone())); true }
+    }
+    fn poll_exit(handle: i32) -> i32 {
+        st.with_mutex { mut s =>
+            if (s.exited.find_index { e => e.0 == handle }) is .Some(i) {
+                let code = s.exited[i].1
+                let _ = s.exited.try_remove(i)
+                return code
+            }
+            -1
+        }
+    }
+    fn stop(handle: i32) { st.with_mutex { mut s => s.stopped.push(handle) } }
+    fn stop_all() { st.with_mutex { mut s => s.stopped_all += 1 } }
+}
+
+test "projector helper discovery checks override, Contents/Helpers, sibling and OS-specific fallbacks" {
+    let st = std.sync.Shared.new_mutex(FakeProjState {
+        executables: [
+            "/app/Isocast.app/Contents/Helpers/isocast-projector",
+            "/bin/isocast-projector",
+            "/opt/isocast/libexec/isocast/isocast-projector",
+            "C:\\Isocast\\isocast-projector.exe",
+            "/custom/my-proj",
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { FakeProjectorHost(st) } {
+        // Explicit override wins; missing override errors plainly.
+        assert find_projector_helper(.MacOs, "/custom/my-proj", "/app/Isocast.app/Contents/MacOS") == .Ok("/custom/my-proj")
+        assert find_projector_helper(.MacOs, "/no/such/bin", "/app/Isocast.app/Contents/MacOS").is_err()
+        // macOS prefers Contents/Helpers, then sibling.
+        assert find_projector_helper(.MacOs, "", "/app/Isocast.app/Contents/MacOS") == .Ok("/app/Isocast.app/Contents/Helpers/isocast-projector")
+        assert find_projector_helper(.MacOs, "", "/bin") == .Ok("/bin/isocast-projector")
+        // Linux checks sibling then ../libexec/isocast.
+        assert find_projector_helper(.Linux, "", "/opt/isocast/bin") == .Ok("/opt/isocast/libexec/isocast/isocast-projector")
+        // Windows checks sibling .exe.
+        assert find_projector_helper(.Windows, "", "C:\\Isocast") == .Ok("C:\\Isocast\\isocast-projector.exe")
+        // Missing helpers return a plain OS-appropriate message.
+        let linux_miss = find_projector_helper(.Linux, "", "/empty/dir")
+        assert linux_miss is .Err(msg) && msg.contains("Linux")
+        let win_miss = find_projector_helper(.Windows, "", "C:\\Empty")
+        assert win_miss is .Err(msg) && msg.contains("Windows")
+    }
+}
+
+test "projector supervisor spawns for CLI/MCP entries, feeds state, closes on exit and skips remote engines" {
+    let st = std.sync.Shared.new_mutex(FakeProjState { executables: ["/stub/isocast-projector"] })
+    defer std.sync.Shared.release_mutex(move st)
+    let env_map = std.sys.EnvMap.from([("ISOCAST_PROJECTOR_BIN", "/stub/isocast-projector")])?
+    provide { FakeProjectorHost(st), std.sys.Env.Fixed(move env_map), UiDesktop.Noop } {
+        let sup = ProjectorSupervisor {}
+        let m = Model { mode: .Live, connected: true, socket: "/tmp/p33-test.sock", projector_api: true, now_ms: 1000 }
+        let entry1 = jo([("id", js("projector-1")), ("view", js("multiview")), ("canvas", js("main")), ("layout", js("2x2")), ("mode", js("live")), ("keep_running_when_hidden", jn(false))])
+        let remote_entry = jo([("id", js("projector-9")), ("view", js("program")), ("canvas", js("main")), ("owner", js("peer-abc"))])
+        let disp = jo([("id", js("1")), ("name", js("Main")), ("main", jn(true)), ("built_in", jn(false)), ("width", jn(1920u32)), ("height", jn(1080u32)), ("refresh_rate", jn(60.0f64))])
+        m.projectors = [entry1.clone(), remote_entry]
+        m.projector_displays = [disp]
+
+        // Only local entry spawns; remote-owned entry is ignored.
+        let out: Vec<Cmd> = []
+        sync_projector_windows(mut sup, mut m, mut out, "/tmp/prefs.json", false)
+        assert sup.children.len() == 1 && sup.children[0].id == "projector-1"
+        st.with_mutex { s =>
+            assert s.spawns.len() == 1 && s.spawns[0].id == "projector-1" && s.spawns[0].socket == "/tmp/p33-test.sock"
+            assert s.spawns[0].args == ["--engine", "local", "--socket", "/tmp/p33-test.sock", "--projector", "multiview:2x2"]
+            assert s.writes.len() == 1 && s.writes[0].1.contains("\"projector-1\"") && s.writes[0].1.contains("\"displays\":[")
+        }
+
+        // Mode change feeds updated JSONL without respawning.
+        m.projectors = [merge(entry1, jo([("mode", js("blackout"))]))]
+        sync_projector_windows(mut sup, mut m, mut out, "/tmp/prefs.json", false)
+        st.with_mutex { s =>
+            assert s.spawns.len() == 1 && s.writes.len() == 2 && s.writes[1].1.contains("\"blackout\"")
+        }
+
+        // Prefs change forces a re-feed even when entry JSON is unchanged.
+        sync_projector_windows(mut sup, mut m, mut out, "/tmp/prefs.json", true)
+        st.with_mutex { s => assert s.writes.len() == 3 }
+
+        // Window closing releases native slot and sends projector_close to the daemon.
+        st.with_mutex { mut s => s.exited.push((1i32, 0i32)) }
+        let parsed = parse_projector_exit("projector-exit 1 0")
+        assert parsed == .Some((1i32, 0i32))
+        handle_projector_exit(mut sup, mut m, mut out, 1i32, 0i32)
+        assert out.len() == 1 && out[0] is .Call { method: "projector_close", .. }
+        // Native exit entry was drained by poll_exit inside handle_projector_exit.
+        st.with_mutex { s => assert s.exited.is_empty() }
+
+        // Daemon removing entry clears child cleanly.
+        m.projectors.clear()
+        sync_projector_windows(mut sup, mut m, mut out, "/tmp/prefs.json", false)
+        assert sup.children.is_empty()
+
+        // Remote engine never spawns a local helper.
+        m.remote_engine = true
+        m.projectors = [entry1]
+        sync_projector_windows(mut sup, mut m, mut out, "/tmp/prefs.json", false)
+        assert sup.children.is_empty()
+        st.with_mutex { s => assert s.spawns.len() == 1 }
+    }
+}
+
+test "projector launcher spawns a real stub helper, feeds state on stdin and stops on close" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, MacDesktop, ProjectorHost.Native, UiDesktop.Noop } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/p33-stub-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let stub = "$dir/stub-projector.sh"
+        let log = "$dir/stub.log"
+        let script = "#!/bin/sh\n{\n  echo \"ARGS:$$*\"\n  echo \"ID:$${ISOCAST_PROJECTOR_ID:-}\"\n  echo \"SOCK:$${ISOCAST_SOCKET:-}\"\n  echo \"ENG:$${ISOCAST_ENGINE:-unset}\"\n  while IFS= read -r line; do\n    echo \"LINE:$$line\"\n  done\n  echo \"EOF\"\n} > \"$log\"\n"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stub), .CreateNew, 0o755u32)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(script).view_of())
+        std.sys.Fs.close(move fd)?
+        assert wrote.is_ok()
+
+        let env_map = std.sys.EnvMap.from([("ISOCAST_PROJECTOR_BIN", stub.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let sup = ProjectorSupervisor {}
+            let m = Model { mode: .Live, connected: true, socket: "/tmp/p33-stub.sock", projector_api: true, now_ms: 1000 }
+            let out: Vec<Cmd> = []
+            let entry = jo([("id", js("projector-7")), ("view", js("program")), ("canvas", js("main")), ("mode", js("live"))])
+            m.projectors = [entry.clone()]
+            sync_projector_windows(mut sup, mut m, mut out, "$dir/prefs.json", false)
+            assert sup.children.len() == 1 && sup.children[0].handle > 0
+            // Feed a second state line (mode -> freeze), then stop all (closes stdin -> EOF).
+            m.projectors = [merge(entry, jo([("mode", js("freeze"))]))]
+            sync_projector_windows(mut sup, mut m, mut out, "$dir/prefs.json", false)
+            stop_all_projectors(mut sup)
+            let recorded = std.sys.Fs.read_text(log)?
+            assert recorded.contains("ARGS:--engine local --socket /tmp/p33-stub.sock --projector program")
+            assert recorded.contains("ID:projector-7")
+            assert recorded.contains("SOCK:/tmp/p33-stub.sock")
+            assert recorded.contains("ENG:unset")
+            assert recorded.contains("\"mode\":\"live\"")
+            assert recorded.contains("\"mode\":\"freeze\"")
+            assert recorded.contains("EOF")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "40 self-closing projector windows via desktop exit events never exhaust the 32-slot table" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, WinPipe, MacDesktop, ProjectorHost.Native, UiDesktop.Noop } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/p33-s3-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let stub = "$dir/self-close.sh"
+        // Reads one state line, then exits cleanly on its own (simulating a user closing the window).
+        let script = "#!/bin/sh\nIFS= read -r _line\nexit 0\n"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stub), .CreateNew, 0o755u32)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(script).view_of())
+        std.sys.Fs.close(move fd)?
+        assert wrote.is_ok()
+
+        let (ours, native) = local_pair()?
+        MacDesktop.open(native.borrow().raw_fd())
+        defer {
+            MacDesktop.close()
+            local_close(move ours) ?? ()
+            local_close(move native) ?? ()
+        }
+
+        let env_map = std.sys.EnvMap.from([("ISOCAST_PROJECTOR_BIN", stub.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let sup = ProjectorSupervisor {}
+            let m = Model { mode: .Live, connected: true, socket: "/tmp/p33-s3.sock", projector_api: true, now_ms: 1000 }
+            let inbox = std.bytes.Bytes.new()
+            for cycle in 1u64..41 {
+                let id = "projector-$cycle"
+                m.projectors = [jo([("id", js(id)), ("view", js("program")), ("canvas", js("main")), ("mode", js("live"))])]
+                let out: Vec<Cmd> = []
+                sync_projector_windows(mut sup, mut m, mut out, "", false)
+                assert sup.children.len() == 1 && sup.children[0].handle > 0
+                let want_h = sup.children[0].handle
+                // Wait for the desktop wake notification `"projector-exit <handle> 0"` and process it
+                // via handle_projector_exit (the exact S3 leak path).
+                let got_exit = false
+                for _attempt in 0u64..400 {
+                    let _ = local_read(mut inbox, ours) ?? 0
+                    for line in move take_lines(mut inbox) {
+                        if parse_projector_exit(line) is .Some((h, code)) {
+                            if h == want_h {
+                                let close_out: Vec<Cmd> = []
+                                handle_projector_exit(mut sup, mut m, mut close_out, h, code)
+                                assert close_out.len() == 1 && close_out[0] is .Call { method: "projector_close", .. }
+                                got_exit = true
+                            }
+                        }
+                    }
+                    if got_exit { break }
+                    let pfd = std.os.poll_batch_fd(ours.borrow(), std.os.POLLIN)
+                    let _: Option<i32> = try std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), 2000i32)
+                }
+                assert got_exit
+                // Simulate daemon acknowledging projector_close.
+                m.projectors.clear()
+                let clear_out: Vec<Cmd> = []
+                sync_projector_windows(mut sup, mut m, mut clear_out, "", false)
+                assert sup.children.is_empty()
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

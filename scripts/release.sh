@@ -77,10 +77,12 @@ capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
 ISOCAST_APP_TARGET=isocast-rune, ISOCAST_ENGINE_TARGET=isocastd and
 ISOCAST_CLI_TARGET=isocast are the macOS 14.0 defaults. Opt in separately to
-isocast-ui-blood, isocastd-blood (includes isocast-browser) or isocast-ctl
-for macOS 14.4+. Keep target selections the same across build and sign.
-ISOCAST_BLOOD_BUNDLE=1 includes the macOS 14.4+ log relay, projector and
-standalone isocast-mcp. Set it for both --build-only and --sign-only.
+isocast-ui-blood, isocastd-blood (includes isocast-browser and isocast-vst3)
+or isocast-ctl for macOS 14.4+. Keep target selections the same across build
+and sign.
+ISOCAST_BLOOD_BUNDLE=1 includes the macOS 14.4+ log relay, projector,
+standalone isocast-mcp and its isocast-run helper. Set it for both
+--build-only and --sign-only.
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -210,7 +212,8 @@ dsym_dir="$output/dSYMs"
 relay="$engine/Contents/MacOS/isocast-log-relay"
 projector="$app/Contents/Helpers/isocast-projector"
 mcp="$app/Contents/MacOS/isocast-mcp"
-companions=("$relay" "$projector" "$mcp")
+run_helper="$app/Contents/MacOS/isocast-run"
+companions=("$relay" "$projector" "$mcp" "$run_helper")
 # web_helper resolves ../Helpers from the nested engine's MacOS directory.
 browser="$engine/Contents/Helpers/isocast-browser"
 
@@ -264,11 +267,13 @@ sys.exit(entitlements != {"com.apple.security.cs.disable-library-validation": Tr
     # Every stripped, signed Rust binary must keep its saved .dSYM's LC_UUID so
     # crash reports remain symbolicatable.
     local dsym bin_uuid dsym_uuid
-    local rust_bins=("$cli" "$vst3")
-    if [ "$cli_target" = isocast-ctl ]; then rust_bins=("$vst3"); fi
+    local rust_bins=()
+    if [ "$cli_target" = isocast ]; then rust_bins+=("$cli"); fi
     if [ "$app_target" = isocast-rune ]; then rust_bins+=("$app/Contents/MacOS/$app_executable"); fi
-    if [ "$engine_target" = isocastd ]; then rust_bins+=("$engine/Contents/MacOS/$engine_executable"); fi
-    for bin in "${rust_bins[@]}"; do
+    if [ "$engine_target" = isocastd ]; then
+        rust_bins+=("$engine/Contents/MacOS/$engine_executable" "$vst3")
+    fi
+    for bin in ${rust_bins[@]+"${rust_bins[@]}"}; do
         dsym="$dsym_dir/$(basename "$bin").dSYM/Contents/Resources/DWARF/$(basename "$bin")"
         bin_uuid="$(xcrun dwarfdump --uuid "$bin" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
         dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
@@ -289,7 +294,10 @@ verify_dmg() {
 if [ "$dry_run" = 0 ]; then
     if [ "$do_build" = 1 ]; then
         [ ! -e "$output" ] || die "output exists: $output; choose a new --output (existing artifacts are never overwritten)"
-        for tool in cargo xcrun ditto dsymutil; do
+        if [ "$app_target" = isocast-rune ] || [ "$engine_target" = isocastd ] || [ "$cli_target" = isocast ]; then
+            command -v cargo >/dev/null || die 'missing tool: cargo'
+        fi
+        for tool in xcrun ditto dsymutil; do
             command -v "$tool" >/dev/null || die "missing tool: $tool"
         done
         xcrun --find actool >/dev/null || die 'Xcode actool is required (no app is launched to render an icon)'
@@ -388,14 +396,12 @@ if [ "$app_target" = isocast-rune ]; then
         nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
         -p "$app_target" --bin "$app_target" --no-default-features
 fi
-dist_bins=(-p isocast-vst3 --bin isocast-vst3)
 if [ "$engine_target" = isocastd ]; then
-    dist_bins=(-p isocast-daemon --bin isocastd "${dist_bins[@]}")
+    run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+        nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
+        -p isocast-daemon --bin isocastd -p isocast-vst3 --bin isocast-vst3
 fi
-run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
-    nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    "${dist_bins[@]}"
 if [ "$cli_target" = isocast ]; then
     run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
         CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
@@ -468,8 +474,12 @@ stage_target() {
         isocast-ui-blood|isocastd-blood|isocast-ctl)
             local tracks=(--only "${name%-blood}")
             if [ "$name" = isocast-ctl ]; then tracks=(--only ctl); fi
-            if [ "$name" = isocastd-blood ]; then tracks+=(--only isocast-browser); fi
-            commit="$(git rev-parse HEAD)"
+            if [ "$name" = isocastd-blood ]; then tracks+=(--only isocast-browser --only isocast-vst3); fi
+            if [ "$dry_run" = 1 ]; then
+                commit=0000000000000000000000000000000000000000
+            else
+                commit="$(git rev-parse HEAD)"
+            fi
             run_clean MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD="$root/scripts/b" PYTHON="$py" \
                 ISOCAST_BUILD_VERSION="$build_version" ISOCAST_BUILD_COMMIT="$commit" ISOCAST_RELEASE_BUILD=1 \
                 "$root/blood/build-all.sh" "${tracks[@]}" --check --out "$output/work/blood"
@@ -479,17 +489,20 @@ stage_target() {
 }
 stage_target "$app_target" "$app/Contents/MacOS/$app_executable"
 stage_target "$cli_target" "$app/Contents/MacOS/isocast"
-stage_binary "$binary_dir/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"
+if [ "$engine_target" = isocastd ]; then
+    stage_binary "$binary_dir/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"
+fi
 stage_target "$engine_target" "$engine/Contents/MacOS/$engine_executable"
 if [ "$engine_target" = isocastd-blood ]; then
     run mkdir -p "$engine/Contents/Helpers"
     run mv "$output/work/blood/isocast-browser" "$browser"
+    run mv "$output/work/blood/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"
 fi
 if [ "$blood_bundle" = 1 ]; then
     # build-all strips and ad-hoc signs its own outputs. Never run a compiler
     # in --sign-only, and never pass these through Cargo's dSYM staging.
     run_clean MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD="$root/scripts/b" PYTHON="$py" \
-        "$root/blood/build-all.sh" --only log-relay --only projector --only mcp \
+        "$root/blood/build-all.sh" --only log-relay --only projector --only mcp --only isocast-run \
         --check --out "$output/work/companions"
     for bin in "${companions[@]}"; do
         run mv "$output/work/companions/${bin##*/}" "$bin"
@@ -634,6 +647,7 @@ regular(Path(browser))
 if daemon=="isocastd-blood":
     check_blood(app/"Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine")
     check_blood(Path(browser))
+    check_blood(app/"Contents/MacOS/isocast-vst3")
 elif Path(browser).exists():
     sys.exit(f"unexpected browser helper: {browser}; check ISOCAST_ENGINE_TARGET")
 if sign_only=="0":

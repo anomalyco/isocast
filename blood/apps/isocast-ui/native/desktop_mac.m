@@ -435,7 +435,10 @@ void ish_desktop_open(int32_t fd) {
     if (!g_engine_q) g_engine_q = dispatch_queue_create("isocast-ui.engine", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
 }
 
+void ish_proc_stop_all(void);
+
 void ish_desktop_close(void) {
+    ish_proc_stop_all();
     os_unfair_lock_lock(&g_out_lock);
     g_out = -1;
     os_unfair_lock_unlock(&g_out_lock);
@@ -513,4 +516,331 @@ void ish_engine_start(const uint8_t *socket, size_t len) {
 // Asks the engine inside this app what build it is; the answer comes as an event.
 void ish_engine_identity(void) {
     if (g_engine_q) dispatch_async(g_engine_q, ^{ @autoreleasepool { engine_identity(); } });
+}
+// --- Projector child process primitives (portable ABI with Linux & Windows). ---
+
+enum { ISH_PROC_MAX = 32 };
+
+typedef struct {
+    int32_t handle;
+    pid_t pid;
+    int stdin_fd;
+    bool active;
+    bool exited;
+    bool stopping;
+    int32_t exit_code;
+} IshProc;
+
+static IshProc g_procs[ISH_PROC_MAX];
+static uint32_t g_proc_gen = 1;
+static os_unfair_lock g_proc_lock = OS_UNFAIR_LOCK_INIT;
+
+static IshProc *proc_find_locked(int32_t handle) {
+    if (handle <= 0) return NULL;
+    uint32_t idx = (uint32_t)((handle - 1) & 63);
+    if (idx >= ISH_PROC_MAX) return NULL;
+    IshProc *p = &g_procs[idx];
+    return (p->active && p->handle == handle) ? p : NULL;
+}
+
+uint32_t ish_proc_executable(const uint8_t *path, size_t len) {
+    @autoreleasepool {
+        if (!path || len == 0 || memchr(path, 0, len)) return 0u;
+        NSString *s = desk_string(path, len);
+        return engine_runs(s) ? 1u : 0u;
+    }
+}
+
+static char **proc_env(NSString *proj_id, NSString *sock, NSString *prefs) {
+    NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionary];
+    [NSProcessInfo.processInfo.environment enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        (void)stop;
+        if ([k isEqualToString:@"ISOCAST_ENGINE"]) return;
+        if (v.length == 0 && [k hasPrefix:@"ISOCAST_"]) return;
+        env[k] = v;
+    }];
+    if (proj_id.length > 0) env[@"ISOCAST_PROJECTOR_ID"] = proj_id;
+    else [env removeObjectForKey:@"ISOCAST_PROJECTOR_ID"];
+    if (sock.length > 0) env[@"ISOCAST_SOCKET"] = sock;
+    if (prefs.length > 0) env[@"ISOCAST_UI_PREFS"] = prefs;
+    NSMutableArray<NSString *> *pairs = [NSMutableArray arrayWithCapacity:env.count];
+    [env enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        (void)stop;
+        [pairs addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+    }];
+    char **vars = calloc(pairs.count + 1, sizeof *vars);
+    if (!vars) return NULL;
+    for (NSUInteger i = 0; i < pairs.count; i++) {
+        vars[i] = strdup(pairs[i].UTF8String ?: "");
+    }
+    return vars;
+}
+
+static void proc_free_vec(char **v) {
+    if (!v) return;
+    for (size_t i = 0; v[i]; i++) free(v[i]);
+    free(v);
+}
+
+int32_t ish_proc_spawn(
+    const uint8_t *exe, size_t exe_len,
+    const uint8_t *args_nul, size_t args_len,
+    const uint8_t *id, size_t id_len,
+    const uint8_t *socket, size_t socket_len,
+    const uint8_t *prefs, size_t prefs_len)
+{
+    @autoreleasepool {
+        if (!exe || exe_len == 0 || memchr(exe, 0, exe_len)) return 0;
+        if ((id_len > 0 && (!id || memchr(id, 0, id_len))) ||
+            (socket_len > 0 && (!socket || memchr(socket, 0, socket_len))) ||
+            (prefs_len > 0 && (!prefs || memchr(prefs, 0, prefs_len)))) return 0;
+
+        char *exe_s = malloc(exe_len + 1u);
+        if (!exe_s) return 0;
+        memcpy(exe_s, exe, exe_len);
+        exe_s[exe_len] = '\0';
+
+        char *argv_buf[20];
+        size_t argc = 0;
+        argv_buf[argc++] = exe_s;
+        if (args_nul && args_len > 0) {
+            size_t pos = 0;
+            while (pos < args_len && argc < 19) {
+                size_t end = pos;
+                while (end < args_len && args_nul[end] != 0) end++;
+                size_t part = end - pos;
+                char *arg = malloc(part + 1u);
+                if (!arg) {
+                    for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+                    return 0;
+                }
+                if (part > 0) memcpy(arg, args_nul + pos, part);
+                arg[part] = '\0';
+                argv_buf[argc++] = arg;
+                pos = (end < args_len) ? (end + 1u) : args_len;
+            }
+        }
+        argv_buf[argc] = NULL;
+
+        char **envp = proc_env(desk_string(id, id_len), desk_string(socket, socket_len), desk_string(prefs, prefs_len));
+        if (!envp) {
+            for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+            return 0;
+        }
+
+        int pfd[2] = { -1, -1 };
+        if (pipe(pfd) != 0) {
+            proc_free_vec(envp);
+            for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+            return 0;
+        }
+        fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETNOSIGPIPE, 1);
+        fcntl(pfd[1], F_SETFL, fcntl(pfd[1], F_GETFL) | O_NONBLOCK);
+
+        posix_spawnattr_t attr;
+        posix_spawn_file_actions_t files;
+        if (posix_spawnattr_init(&attr) != 0) {
+            close(pfd[0]); close(pfd[1]);
+            proc_free_vec(envp);
+            for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+            return 0;
+        }
+        if (posix_spawn_file_actions_init(&files) != 0) {
+            posix_spawnattr_destroy(&attr);
+            close(pfd[0]); close(pfd[1]);
+            proc_free_vec(envp);
+            for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+            return 0;
+        }
+        sigset_t none, all;
+        sigemptyset(&none);
+        sigfillset(&all);
+        posix_spawnattr_setsigmask(&attr, &none);
+        posix_spawnattr_setsigdefault(&attr, &all);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        posix_spawn_file_actions_adddup2(&files, pfd[0], 0);
+        posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addinherit_np(&files, 2);
+
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, exe_s, &files, &attr, argv_buf, envp);
+        posix_spawn_file_actions_destroy(&files);
+        posix_spawnattr_destroy(&attr);
+        close(pfd[0]);
+        proc_free_vec(envp);
+        for (size_t j = 0; j < argc; j++) free(argv_buf[j]);
+        if (rc != 0 || pid <= 0) {
+            close(pfd[1]);
+            return 0;
+        }
+
+        int32_t handle = 0;
+        os_unfair_lock_lock(&g_proc_lock);
+        for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+            if (!g_procs[i].active) {
+                uint32_t gen = g_proc_gen++;
+                if (gen == 0 || gen >= 0x1000000u) { gen = 1; g_proc_gen = 2; }
+                handle = (int32_t)((gen << 6) | i) + 1;
+                g_procs[i] = (IshProc){
+                    .handle = handle,
+                    .pid = pid,
+                    .stdin_fd = pfd[1],
+                    .active = true,
+                    .exited = false,
+                    .stopping = false,
+                    .exit_code = 0,
+                };
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&g_proc_lock);
+        if (handle == 0) {
+            close(pfd[1]);
+            kill(pid, SIGKILL);
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            return 0;
+        }
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            int32_t code = WIFEXITED(st) ? (int32_t)WEXITSTATUS(st)
+                         : (WIFSIGNALED(st) ? (int32_t)(128 + WTERMSIG(st)) : 1);
+            bool notify = false;
+            int fd_to_close = -1;
+            os_unfair_lock_lock(&g_proc_lock);
+            IshProc *p = proc_find_locked(handle);
+            if (p) {
+                fd_to_close = p->stdin_fd;
+                p->stdin_fd = -1;
+                p->exited = true;
+                p->exit_code = code;
+                if (p->stopping) {
+                    p->active = false;
+                } else {
+                    notify = true;
+                }
+            }
+            os_unfair_lock_unlock(&g_proc_lock);
+            if (fd_to_close >= 0) close(fd_to_close);
+            if (notify) {
+                @autoreleasepool {
+                    desk_say([NSString stringWithFormat:@"projector-exit %d %d", handle, code]);
+                }
+            }
+        });
+        return handle;
+    }
+}
+
+uint32_t ish_proc_write(int32_t handle, const uint8_t *data, size_t len) {
+    if (handle <= 0 || (!data && len > 0)) return 0u;
+    if (len == 0) return 1u;
+    os_unfair_lock_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    int fd = (p && !p->exited && !p->stopping) ? p->stdin_fd : -1;
+    size_t at = 0;
+    bool ok = (fd >= 0);
+    while (ok && at < len) {
+        ssize_t n = write(fd, data + at, len - at);
+        if (n > 0) {
+            at += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = false;
+        }
+    }
+    os_unfair_lock_unlock(&g_proc_lock);
+    return ok ? 1u : 0u;
+}
+
+int32_t ish_proc_poll_exit(int32_t handle) {
+    if (handle <= 0) return -1;
+    int32_t result = -1;
+    os_unfair_lock_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p && p->exited) {
+        result = p->exit_code;
+        p->active = false;
+    }
+    os_unfair_lock_unlock(&g_proc_lock);
+    return result;
+}
+
+void ish_proc_stop(int32_t handle) {
+    if (handle <= 0) return;
+    int fd = -1;
+    pid_t pid = 0;
+    bool already_exited = false;
+    os_unfair_lock_lock(&g_proc_lock);
+    IshProc *p = proc_find_locked(handle);
+    if (p) {
+        fd = p->stdin_fd;
+        p->stdin_fd = -1;
+        p->stopping = true;
+        pid = p->pid;
+        already_exited = p->exited;
+        if (already_exited) p->active = false;
+    }
+    os_unfair_lock_unlock(&g_proc_lock);
+    if (fd >= 0) close(fd);
+    if (pid > 0 && !already_exited) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            for (int step = 0; step < 80; step++) {
+                bool gone = false;
+                os_unfair_lock_lock(&g_proc_lock);
+                IshProc *q = proc_find_locked(handle);
+                gone = (!q || q->exited);
+                os_unfair_lock_unlock(&g_proc_lock);
+                if (gone) return;
+                usleep(25000);
+            }
+            bool kill_now = false;
+            os_unfair_lock_lock(&g_proc_lock);
+            IshProc *q = proc_find_locked(handle);
+            kill_now = (q && !q->exited && q->pid == pid);
+            os_unfair_lock_unlock(&g_proc_lock);
+            if (kill_now) kill(pid, SIGKILL);
+        });
+    }
+}
+
+void ish_proc_stop_all(void) {
+    int fds[ISH_PROC_MAX];
+    size_t nfds = 0;
+    os_unfair_lock_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (!g_procs[i].active) continue;
+        g_procs[i].stopping = true;
+        if (g_procs[i].stdin_fd >= 0) {
+            fds[nfds++] = g_procs[i].stdin_fd;
+            g_procs[i].stdin_fd = -1;
+        }
+        if (g_procs[i].exited) g_procs[i].active = false;
+    }
+    os_unfair_lock_unlock(&g_proc_lock);
+    for (size_t i = 0; i < nfds; i++) close(fds[i]);
+
+    for (int step = 0; step < 80; step++) {
+        bool any = false;
+        os_unfair_lock_lock(&g_proc_lock);
+        for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+            if (g_procs[i].active && !g_procs[i].exited) { any = true; break; }
+        }
+        os_unfair_lock_unlock(&g_proc_lock);
+        if (!any) return;
+        usleep(25000);
+    }
+
+    os_unfair_lock_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < ISH_PROC_MAX; i++) {
+        if (g_procs[i].active && !g_procs[i].exited && g_procs[i].pid > 0) {
+            kill(g_procs[i].pid, SIGKILL);
+        }
+    }
+    os_unfair_lock_unlock(&g_proc_lock);
 }

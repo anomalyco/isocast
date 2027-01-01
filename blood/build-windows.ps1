@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $PinnedRev = 'c3b7430d145ebedb7248e0b92a86780d14c8c211' # anomalyco/blood tag v0.0.28
 $BloodDir = $PSScriptRoot
-$DefaultTracks = @('pkg', 'isocastd', 'isocast-ui', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
-$ValidNames = 'pkg, isocastd, isocast-ui, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
+$DefaultTracks = @('pkg', 'isocastd', 'isocast-ui', 'isocast-browser', 'isocast-browser-linux', 'isocast-media', 'isocast-vst2', 'isocast-vst3', 'isocast-run', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'deck', 'gain-wasm', 'projector', 'take-qa', 'verify')
+$ValidNames = 'pkg, isocastd, isocast-ui, isocast-browser, isocast-browser-linux, isocast-media, isocast-vst2, isocast-vst3, isocast-run, sdk, chat-hud, ctl, flac, log-relay, mcp, plugins, deck, gain-wasm, projector, take-qa, verify'
 
 function Invoke-Native {
     param(
@@ -329,7 +329,7 @@ foreach ($raw in $Only) {
         $t = $item.Trim()
         if (-not $t) { continue }
         switch ($t) {
-            { $_ -in @('pkg', 'isocastd', 'isocast-ui', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
+            { $_ -in @('pkg', 'isocastd', 'isocast-ui', 'isocast-browser', 'isocast-browser-linux', 'isocast-media', 'isocast-vst2', 'isocast-vst3', 'isocast-run', 'sdk', 'chat-hud', 'ctl', 'flac', 'log-relay', 'mcp', 'projector', 'take-qa', 'verify') } { Add-Track $t }
             { $_ -in @('deck', 'plugins/deck') } { Add-Track 'deck' }
             { $_ -in @('gain-wasm', 'plugins/gain-wasm') } { Add-Track 'gain-wasm' }
             'plugins' { Add-Track 'deck'; Add-Track 'gain-wasm' }
@@ -435,8 +435,25 @@ try {
         switch ($track) {
             'chat-hud' { Note-Skip 'chat-hud' 'macOS-only'; continue }
             'projector' { Note-Skip 'projector' 'macOS-only'; continue }
+            'isocast-browser' { Note-Skip 'isocast-browser' 'macOS-only (Windows uses crates/isocast-browser)'; continue }
+            'isocast-browser-linux' { Note-Skip 'isocast-browser-linux' 'Linux-only (Windows uses crates/isocast-browser)'; continue }
+            'isocast-media' { Note-Skip 'isocast-media' 'Linux-only'; continue }
+            'isocast-vst2' { Note-Skip 'isocast-vst2' 'Linux-only'; continue }
+            'isocast-vst3' { Note-Skip 'isocast-vst3' 'macOS and Linux only (Windows uses crates/isocast-vst3)'; continue }
             'log-relay' { Note-Skip 'log-relay' 'Unix-only (POSIX signal/fcntl/poll; Rust hook is cfg(unix))'; continue }
             'deck' { Note-Skip 'deck' 'Unix-only (getppid/Unix socket; process plugins unsupported on Windows)'; continue }
+
+            'isocast-run' {
+                Write-Host '==> [isocast-run]'
+                $dir = Join-Path $BloodDir 'apps\isocast-run'
+                $db = Join-Path $dbRoot 'isocast-run'
+                $stage = if ($OutDir) { Join-Path $scratch 'isocast-run' } else { Join-Path $dir 'out' }
+                & (Join-Path $dir 'build.ps1') -Blood $bloodExe -OutDir $stage -BloodSrc $BloodSrc -DbDir $db -Check:$Check -Test:$Test
+                if ($OutDir) {
+                    Install-Artifact -Src (Join-Path $stage 'isocast-run.exe') -DstDir $OutDir
+                }
+                $ran.Add('isocast-run')
+            }
 
             'pkg' {
                 Write-Host '==> [pkg]'

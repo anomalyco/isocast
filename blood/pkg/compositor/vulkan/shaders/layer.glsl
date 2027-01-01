@@ -1,4 +1,7 @@
-// One register for flags and geometry, then ten colour / filter registers.
+struct FilterPass {
+    vec4 head, a, b, c, d, e;
+};
+
 // See compositor.ShaderParams for the shared bit assignments and units.
 struct LayerEffects {
     uint flags;
@@ -15,6 +18,9 @@ struct LayerEffects {
     vec4 key_color;
     vec4 key_range;
     vec4 key_adjust;
+    vec4 corners;
+    FilterPass stage;
+    vec4 clip_x, clip_y, clip_radius, clip_window;
 };
 
 // 124 bytes shared by both stages, below the 128-byte guaranteed minimum.

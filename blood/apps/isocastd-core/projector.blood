@@ -2,7 +2,13 @@ namespace isocastd_core
 
 // Projectors are control state. A local client owns any window and can
 // subscribe to projector:ID for the picture after its presentation policy.
-priv struct Projectors { next: u64 = 1, entries: Vec<std.json.Value> = [] }
+priv struct Projectors {
+    next: u64 = 1,
+    entries: Vec<std.json.Value> = [],
+    placements: Vec<(str, std.json.Value)> = [],
+    displays: Vec<std.json.Value> = [],
+    displays_at: u64 = 0,
+}
 
 priv fn projected_target(p: std.json.Value) -> str {
     let view = isocast.proto.text(p, "view", "program")
@@ -11,6 +17,7 @@ priv fn projected_target(p: std.json.Value) -> str {
     match view {
         "source" => isocast.proto.text(p, "source", ""),
         "scene" => "${prefix}scene:${isocast.proto.text(p, "scene", "")}",
+        "multiview" => "multiview",
         _ => "$prefix$view",
     }
 }
@@ -22,51 +29,259 @@ priv fn projector_mode(mode: str) -> display.Mode fails { isocast.proto.RpcError
     }
 }
 
-priv fn list_projectors(s: Server) -> std.json.Value {
-    isocast.proto.object([("projectors", isocast.proto.array(s.projectors.entries)), ("displays", isocast.proto.array([]))])
+priv fn multiview_code(layout: str) -> u8 {
+    match layout {
+        "top-8" => 1u8,
+        "3x3" => 2u8,
+        "2x2" => 3u8,
+        _ => 0u8,
+    }
+}
+
+priv fn multiview_name(code: u8) -> str {
+    match code {
+        2u8 => "3x3",
+        3u8 => "2x2",
+        _ => "top-8",
+    }
+}
+
+priv fn multiview_max_canvases(code: u8) -> u64 {
+    match code {
+        2u8 => 3u64,
+        3u8 => 1u64,
+        _ => 4u64,
+    }
+}
+
+priv fn multiview_rects(code: u8) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    if code == 3u8 {
+        for r in 0u64..2 {
+            for c in 0u64..2 {
+                out.push((c.to_f64() * 0.5, r.to_f64() * 0.5, 0.5, 0.5))
+            }
+        }
+        return out
+    }
+    if code == 2u8 {
+        let step = 1.0 / 3.0
+        for r in 0u64..3 {
+            for c in 0u64..3 {
+                out.push((c.to_f64() * step, r.to_f64() * step, step, step))
+            }
+        }
+        return out
+    }
+    out.push((0.0, 0.0, 0.5, 0.5))
+    out.push((0.5, 0.0, 0.5, 0.5))
+    for r in 0u64..2 {
+        for c in 0u64..4 {
+            out.push((c.to_f64() * 0.25, 0.5 + r.to_f64() * 0.25, 0.25, 0.25))
+        }
+    }
+    out
+}
+
+priv fn same_display_id(os: str, a: str, b: str) -> bool {
+    a == b || ((os == "macos" || os == "windows") && std.text.eq_ignore_ascii_case(a, b))
+}
+
+priv const DISPLAY_CACHE_MS: u64 = 2000
+
+priv fn display_row(d: std.json.Value, os: str) -> Option<std.json.Value> {
+    let id = isocast.proto.text(d, "id", "")
+    if id.is_empty() { return .None }
+    let width = isocast.proto.dimension(d, "width", 0)
+    let height = isocast.proto.dimension(d, "height", 0)
+    if os == "linux" && width == 0 && height == 0 { return .None }
+    let name = isocast.proto.text(d, "name", id)
+    let main = isocast.proto.flag(d, "main", false)
+    let built_in = isocast.proto.flag(d, "built_in", false)
+    let hz = isocast.proto.get(d, "refresh_rate").as_f64() ?? 0.0
+    .Some(isocast.proto.object([
+        ("id", isocast.proto.string(id)),
+        ("name", isocast.proto.string(name)),
+        ("main", isocast.proto.value(main)),
+        ("built_in", isocast.proto.value(built_in)),
+        ("width", isocast.proto.value(width)),
+        ("height", isocast.proto.value(height)),
+        ("refresh_rate", isocast.proto.value(if hz.is_finite() && hz >= 0.0 { hz } else { 0.0 })),
+    ]))
+}
+
+priv fn projector_displays(mut s: Server, refresh: bool) -> Vec<std.json.Value> needs { Host } {
+    let now = Host.wall()
+    if !refresh && now > 0 && s.projectors.displays_at > 0 &&
+        now.saturating_sub(s.projectors.displays_at) < DISPLAY_CACHE_MS &&
+        !s.projectors.displays.is_empty() {
+        return s.projectors.displays.clone()
+    }
+    let inv = Host.inventory(false, false, true)
+    let raw = if inv.is_object() { isocast.proto.items(isocast.proto.get(inv, "displays")) } else { [] }
+    if raw.is_empty() && s.ctl.snapshot.devices.is_object() {
+        raw = isocast.proto.items(isocast.proto.get(s.ctl.snapshot.devices, "displays"))
+    }
+    let out: Vec<std.json.Value> = []
+    for row in raw {
+        if display_row(row, s.cfg.os) is .Some(clean) { out.push(clean) }
+    }
+    s.projectors.displays = out.clone()
+    s.projectors.displays_at = now
+    out
+}
+
+priv fn resolve_display(displays: [std.json.Value], query: str, os: str) -> str fails { isocast.proto.RpcError } {
+    if displays.is_empty() { return query.clone() }
+    if query == "main" {
+        for d in displays {
+            if isocast.proto.flag(d, "main", false) { return isocast.proto.text(d, "id", "main") }
+        }
+        return isocast.proto.text(displays[0], "id", "main")
+    }
+    for d in displays {
+        let did = isocast.proto.text(d, "id", "")
+        if same_display_id(os, did, query) { return did }
+    }
+    let exact = displays.any { d => isocast.proto.text(d, "name", "") == query }
+    let matched = ""
+    let hits = 0u64
+    for d in displays {
+        let name = isocast.proto.text(d, "name", "")
+        let ok = !query.is_empty() && (if exact { name == query } else { std.text.eq_ignore_ascii_case(name, query) })
+        if ok {
+            matched = isocast.proto.text(d, "id", "")
+            hits += 1
+        }
+    }
+    if hits == 1 { return matched }
+    if hits > 1 {
+        fail isocast.proto.invalid("display: '$query' matches multiple displays; use a display id from projector_list")
+    }
+    let listed: Vec<str> = [isocast.proto.text(d, "id", "") for d in displays]
+    fail isocast.proto.invalid("display: '$query' is not a connected display; valid options: main, ${std.text.join(listed, ", ")}")
+}
+
+priv fn projector_view_key(p: std.json.Value) -> str {
+    let view = isocast.proto.text(p, "view", "program")
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    match view {
+        "scene" => "$canvas/scene:${isocast.proto.text(p, "scene", "")}",
+        "source" => "$canvas/source:${isocast.proto.text(p, "source", "")}",
+        _ => "$canvas/$view",
+    }
+}
+
+priv fn remember_placement(mut s: Server, entry: std.json.Value) {
+    let key = projector_view_key(entry)
+    let pl = isocast.proto.get(entry, "placement")
+    if !pl.is_object() { return }
+    if (s.projectors.placements.find_index { row => row.0 == key }) is .Some(i) {
+        s.projectors.placements[i] = (key, pl)
+    } else {
+        if s.projectors.placements.len() >= 64 { let _ = s.projectors.placements.try_remove(0) }
+        s.projectors.placements.push((key, pl))
+    }
+}
+
+priv fn recalled_placement(s: Server, entry: std.json.Value) -> Option<std.json.Value> {
+    let key = projector_view_key(entry)
+    if (s.projectors.placements.find_index { row => row.0 == key }) is .Some(i) {
+        return .Some(s.projectors.placements[i].1.clone())
+    }
+    .None
+}
+
+priv fn check_frame_rect(frame: std.json.Value, prefix: str) fails { isocast.proto.RpcError } {
+    if !frame.is_object() { fail isocast.proto.invalid("$prefix: expected an object with x, y, width and height") }
+    for field in ["x", "y", "width", "height"] {
+        let n = isocast.proto.get(frame, field).as_f64() ?? fail isocast.proto.invalid("$prefix.$field: expected a number")
+        if !n.is_finite() { fail isocast.proto.invalid("$prefix.$field: expected a finite number") }
+        if (field == "width" || field == "height") && n <= 0.0 {
+            fail isocast.proto.invalid("$prefix.$field: expected more than 0 points")
+        }
+    }
+}
+
+priv fn list_projectors(mut s: Server, refresh: bool) -> std.json.Value needs { Host } {
+    let displays = projector_displays(mut s, refresh)
+    isocast.proto.object([
+        ("projectors", isocast.proto.array(s.projectors.entries)),
+        ("displays", isocast.proto.array(displays)),
+    ])
 }
 
 priv fn retained(s: Server) -> bool {
     s.projectors.entries.any { p => isocast.proto.flag(p, "keep_running_when_hidden", false) }
 }
 
-priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
-    if method == "projector_list" { return list_projectors(s) }
+priv fn fill_multiview_canvases(mut f: Feed, entry: std.json.Value, setup_canvases: [isocast.proto.Canvas]) {
+    f.mv_canvases = [255u8; 4]
+    f.mv_count = 0u8
+    if f.multiview == 0u8 { return }
+    let cap = multiview_max_canvases(f.multiview)
+    let want: Vec<str> = []
+    if isocast.proto.flag(entry, "vertical", false) { want.push("vertical") }
+    for c in isocast.proto.strings(isocast.proto.get(entry, "canvases")) {
+        if !c.is_empty() && c != "main" && !want.contains(c) { want.push(c.clone()) }
+    }
+    for cid in want {
+        if f.mv_count.to_u64() >= cap || f.mv_count >= 4u8 { break }
+        if (setup_canvases.find_index { row => row.id == cid }) is .Some(ix) && ix < 255 {
+            f.mv_canvases[f.mv_count.to_u64()] = ix.to_u8()
+            f.mv_count += 1u8
+        }
+    }
+}
+
+priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host } fails { isocast.proto.RpcError } {
+    if method == "projector_list" { return list_projectors(mut s, true) }
     let id = isocast.proto.text(p, "id", isocast.proto.text(p, "output_id", ""))
     let idx = s.projectors.entries.find_index { v => isocast.proto.text(v, "id", "") == id }
     let all = isocast.proto.flag(p, "all", false)
     let result = std.json.Value.Null
+    let emit_change = true
     if method == "projector_place" {
         portable_params(method, p)?
         let .Some(i) = idx else { fail isocast.proto.invalid("id: expected an open projector") }
         let place = isocast.proto.get(p, "placement")
         if !place.is_object() { fail isocast.proto.invalid("placement: expected an object") }
         let frame = isocast.proto.get(place, "frame")
-        if !frame.is_null() {
-            for field in ["x", "y", "width", "height"] {
-                let n = isocast.proto.get(frame, field).as_f64() ?? fail isocast.proto.invalid("placement.frame.$field: expected a number")
-                if (field == "width" || field == "height") && n <= 0.0 { fail isocast.proto.invalid("placement.frame.$field: expected more than 0 points") }
-            }
-        }
+        if !frame.is_null() { check_frame_rect(frame, "placement.frame")? }
         let prev = isocast.proto.get(s.projectors.entries[i], "placement")
         let pinned = isocast.proto.flag(prev, "fullscreen", false) && isocast.proto.flag(place, "fullscreen", false)
         if pinned && isocast.proto.get(place, "display").is_null() {
             place = isocast.proto.merge_patch(place, isocast.proto.object([("display", isocast.proto.get(prev, "display"))]))
         }
+        let shown = isocast.proto.flag(p, "shown", true)
+        emit_change = prev != place || isocast.proto.flag(s.projectors.entries[i], "shown", false) != shown
         let base = isocast.proto.merge_patch(s.projectors.entries[i], isocast.proto.object([("placement", .Null)]))
-        result = isocast.proto.merge_patch(base, isocast.proto.object([("placement", place), ("shown", isocast.proto.value(isocast.proto.flag(p, "shown", true)))]))
+        result = isocast.proto.merge_patch(base, isocast.proto.object([("placement", place), ("shown", isocast.proto.value(shown))]))
         s.projectors.entries[i] = result.clone()
+        remember_placement(mut s, result)
     } else if method == "projector_close" {
-        if all && id.is_empty() { s.projectors.entries.clear() }
-        else if !all && idx is .Some(i) { let _ = s.projectors.entries.try_remove(i) }
-        else { fail isocast.proto.invalid("id: give an open projector id or all=true") }
-        result = list_projectors(s)
+        if all && id.is_empty() {
+            for entry in s.projectors.entries { remember_placement(mut s, entry) }
+            s.projectors.entries.clear()
+        } else if !all && idx is .Some(i) {
+            remember_placement(mut s, s.projectors.entries[i])
+            let _ = s.projectors.entries.try_remove(i)
+        } else {
+            fail isocast.proto.invalid("id: give an open projector id or all=true")
+        }
+        result = list_projectors(mut s, false)
     } else if method == "projector_open" || method == "projector_set_mode" || method == "projector_set_policy" {
         let previous = std.json.Value.Null
         let view = isocast.proto.text(p, "view", "program")
         let canvas = isocast.proto.text(p, "canvas", "main")
         if method == "projector_open" {
-            if canvas != "main" && !(s.ctl.setup.canvases.any { c => c.id == canvas }) { fail isocast.proto.invalid("canvas: unknown canvas") }
+            if canvas != "main" && !(s.ctl.setup.canvases.any { c => c.id == canvas }) {
+                fail isocast.proto.invalid("canvas: unknown canvas '$canvas'")
+            }
+            if canvas != "main" && (view == "source" || view == "multiview") {
+                fail isocast.proto.invalid("canvas: '$canvas' supports program, preview and scene views")
+            }
             let source = isocast.proto.text(p, "source", "")
             let scene = isocast.proto.text(p, "scene", "")
             match view {
@@ -75,35 +290,146 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
                 "program" | "preview" | "multiview" => {},
                 _ => fail isocast.proto.invalid("view: expected program, preview, scene, source or multiview"),
             }
-            idx = s.projectors.entries.find_index { row => projected_target(row) == projected_target(p) && isocast.proto.text(row, "view", "") == view }
-            if idx.is_none() {
+            let lay_val = isocast.proto.get(p, "layout")
+            let lay_str = if lay_val.is_null() { "" } else { isocast.proto.text(p, "layout", "") }
+            if !lay_str.is_empty() && multiview_code(lay_str) == 0u8 {
+                fail isocast.proto.invalid("layout: expected top-8, 3x3 or 2x2")
+            }
+            let frame_val = isocast.proto.get(p, "frame")
+            if !frame_val.is_null() { check_frame_rect(frame_val, "frame")? }
+            let extra_canvases: Vec<str> = []
+            let has_canvases = !isocast.proto.get(p, "canvases").is_null()
+            if has_canvases {
+                for cid in isocast.proto.strings(isocast.proto.get(p, "canvases")) {
+                    if cid == "main" || !(s.ctl.setup.canvases.any { c => c.id == cid }) {
+                        fail isocast.proto.invalid("canvases: '$cid' is not an extra canvas of the live setup")
+                    }
+                    if !extra_canvases.contains(cid) { extra_canvases.push(cid.clone()) }
+                }
+            }
+            let want_vertical = isocast.proto.get(p, "vertical").as_bool()
+            if want_vertical == .Some(true) && !(s.ctl.setup.canvases.any { c => c.id == "vertical" }) {
+                fail isocast.proto.invalid("vertical: the live setup has no vertical canvas")
+            }
+            let probe = isocast.proto.object([
+                ("view", isocast.proto.string(view)),
+                ("canvas", isocast.proto.string(canvas)),
+                ("scene", isocast.proto.get(p, "scene")),
+                ("source", isocast.proto.get(p, "source")),
+            ])
+            let probe_key = projector_view_key(probe)
+            idx = s.projectors.entries.find_index { row => projector_view_key(row) == probe_key }
+            let existing_pl: Option<std.json.Value> = if idx is .Some(i) {
+                .Some(isocast.proto.get(s.projectors.entries[i], "placement"))
+            } else {
+                recalled_placement(s, probe)
+            }
+            let attached = projector_displays(mut s, false)
+            let disp_in = isocast.proto.get(p, "display")
+            let fs_in = isocast.proto.get(p, "fullscreen").as_bool()
+            let resolved_disp: Option<str> = if disp_in.as_str() is .Some(q) && !q.is_empty() {
+                .Some(resolve_display(attached, q, s.cfg.os)?)
+            } else if fs_in == .Some(true) && !attached.is_empty() {
+                .Some(resolve_display(attached, "main", s.cfg.os)?)
+            } else {
+                .None
+            }
+            let rem_fs = if existing_pl is .Some(ep) { isocast.proto.flag(ep, "fullscreen", false) } else { false }
+            let rem_disp = if existing_pl is .Some(ep) { isocast.proto.get(ep, "display") } else { std.json.Value.Null }
+            let rem_frame = if existing_pl is .Some(ep) { isocast.proto.get(ep, "frame") } else { std.json.Value.Null }
+            let out_fs = match fs_in {
+                .Some(v) => v,
+                .None => if resolved_disp.is_some() { true } else if !frame_val.is_null() { false } else { rem_fs },
+            }
+            let out_disp = if resolved_disp is .Some(did) { isocast.proto.string(did) }
+                else if !out_fs || fs_in.is_none() { rem_disp } else { std.json.Value.Null }
+            let out_frame = if !frame_val.is_null() { frame_val.clone() } else { rem_frame }
+            let placement = isocast.proto.object([
+                ("fullscreen", isocast.proto.value(out_fs)),
+                ("display", out_disp),
+                ("frame", out_frame),
+            ])
+            if idx is .Some(i) {
+                previous = s.projectors.entries[i].clone()
+                let base = isocast.proto.merge_patch(previous, isocast.proto.object([("placement", .Null)]))
+                previous = isocast.proto.merge_patch(base, isocast.proto.object([("placement", placement)]))
+                if view == "multiview" {
+                    let next_lay = if !lay_str.is_empty() { lay_str } else { isocast.proto.text(previous, "layout", "top-8") }
+                    let next_vert = want_vertical ?? isocast.proto.flag(previous, "vertical", false)
+                    let next_canvases = if has_canvases { extra_canvases } else { isocast.proto.strings(isocast.proto.get(previous, "canvases")) }
+                    let total = next_canvases.len() + (if next_vert && !next_canvases.contains("vertical") { 1u64 } else { 0u64 })
+                    let limit = multiview_max_canvases(multiview_code(next_lay))
+                    if total > limit {
+                        fail isocast.proto.invalid("canvases: a $next_lay multiview shows at most $limit canvas tile(s)")
+                    }
+                    previous = isocast.proto.merge_patch(previous, isocast.proto.object([
+                        ("layout", isocast.proto.string(next_lay)),
+                        ("vertical", isocast.proto.value(next_vert)),
+                        ("canvases", isocast.proto.array([isocast.proto.string(c) for c in next_canvases])),
+                    ]))
+                }
+            } else {
                 if s.projectors.entries.len() >= 32 { fail isocast.proto.invalid("projector_open: maximum 32") }
                 id = "projector-${s.projectors.next}"
                 s.projectors.next += 1
-                let placement = isocast.proto.object([("fullscreen", isocast.proto.value(isocast.proto.flag(p, "fullscreen", false))),
-                    ("display", isocast.proto.get(p, "display")), ("frame", isocast.proto.get(p, "frame"))])
-                previous = isocast.proto.merge_patch(.Null, isocast.proto.object([("id", isocast.proto.string(id)), ("view", isocast.proto.string(view)),
-                    ("canvas", isocast.proto.string(canvas)), ("shown", isocast.proto.value(false)), ("placement", placement),
-                    ("scene", isocast.proto.get(p, "scene")), ("source", isocast.proto.get(p, "source")), ("layout", isocast.proto.get(p, "layout"))]))
+                let fields: Vec<(str, std.json.Value)> = [
+                    ("id", isocast.proto.string(id)),
+                    ("view", isocast.proto.string(view)),
+                    ("canvas", isocast.proto.string(canvas)),
+                    ("shown", isocast.proto.value(false)),
+                    ("placement", placement),
+                ]
+                if view == "scene" { fields.push(("scene", isocast.proto.string(scene))) }
+                if view == "source" { fields.push(("source", isocast.proto.string(source))) }
+                if view == "multiview" {
+                    let lay = if lay_str.is_empty() { "top-8" } else { lay_str }
+                    let vert = want_vertical ?? false
+                    let total = extra_canvases.len() + (if vert && !extra_canvases.contains("vertical") { 1u64 } else { 0u64 })
+                    let limit = multiview_max_canvases(multiview_code(lay))
+                    if total > limit {
+                        fail isocast.proto.invalid("canvases: a $lay multiview shows at most $limit canvas tile(s)")
+                    }
+                    fields.push(("layout", isocast.proto.string(lay)))
+                    fields.push(("vertical", isocast.proto.value(vert)))
+                    fields.push(("canvases", isocast.proto.array([isocast.proto.string(c) for c in extra_canvases])))
+                }
+                previous = isocast.proto.object(fields)
             }
+        } else if idx is .Some(i) {
+            previous = s.projectors.entries[i].clone()
         }
-        if idx is .Some(i) { previous = s.projectors.entries[i].clone() }
         if previous.is_null() { fail isocast.proto.invalid("id: expected an open projector") }
         let fallback = if method == "projector_set_mode" { "" } else { isocast.proto.text(previous, "mode", "live") }
         let mode = std.text.ascii_lower_str(isocast.proto.text(p, "mode", fallback))
         let _ = projector_mode(mode)?
         let keep = isocast.proto.flag(p, "keep_running_when_hidden", isocast.proto.flag(previous, "keep_running_when_hidden", false))
-        result = isocast.proto.merge_patch(previous, isocast.proto.object([("mode", isocast.proto.string(mode)), ("keep_running_when_hidden", isocast.proto.value(keep))]))
+        result = isocast.proto.merge_patch(previous, isocast.proto.object([
+            ("mode", isocast.proto.string(mode)),
+            ("keep_running_when_hidden", isocast.proto.value(keep)),
+        ]))
         if idx is .Some(i) { s.projectors.entries[i] = result.clone() } else { s.projectors.entries.push(result.clone()) }
     } else { fail isocast.proto.invalid("projector: unknown method") }
-    let out = isocast.control.Outcome { reply: .Immediate("") }
-    isocast.control.emit(s.ctl, mut out, "projectors", list_projectors(s))
-    for event in out.events { for client in event.clients { queue(mut s, client, event.json) } }
+    if emit_change {
+        // Match Rust's Event::Projectors: emit only projector entries on watch events
+        // so display details go only to local projector_list / projector_close callers.
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, "projectors", isocast.proto.object([
+            ("projectors", isocast.proto.array(s.projectors.entries)),
+        ]))
+        for event in out.events { for client in event.clients { queue(mut s, client, event.json) } }
+    }
     for i in 0..s.shared.len() {
         let .Ok(key) = (try s.shared[i].strip_prefix("projector:")) else { continue }
         let entry = s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == key }
-        if entry is .Some(k) { s.demand.feeds[i].mode = projector_mode(isocast.proto.text(s.projectors.entries[k], "mode", "live"))? }
-        else {
+        if entry is .Some(k) {
+            let row = s.projectors.entries[k]
+            s.demand.feeds[i].mode = projector_mode(isocast.proto.text(row, "mode", "live"))?
+            if isocast.proto.text(row, "view", "") == "multiview" {
+                let code = multiview_code(isocast.proto.text(row, "layout", "top-8"))
+                s.demand.feeds[i].multiview = if code == 0u8 { 1u8 } else { code }
+                fill_multiview_canvases(mut s.demand.feeds[i], row, s.ctl.setup.canvases)
+            }
+        } else {
             let owner = s.demand.feeds[i].owner
             for peer in mut s.clients { if peer.fd == owner { peer.drop = true } }
         }
@@ -116,10 +442,12 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
 }
 
 priv struct Feed {
+    filtered: bool = false,
     owner: u64 = 0, pid: u64 = 0, generation: u64 = 0, ticket: [u8; 16] = [0; 16],
     fps: u32 = 30, slots: u32 = 4, width: u32 = 0, height: u32 = 0, full_w: u32 = 0, full_h: u32 = 0,
     canvas: Option<u64> = .None, preview: bool = false, scene: Option<u64> = .None, source: Option<u64> = .None,
     mode: display.Mode = .Live, releases: [u64; 8] = [0; 8],
+    multiview: u8 = 0, mv_canvases: [u8; 4] = [255; 4], mv_count: u8 = 0,
 }
 
 priv struct Ring {
@@ -146,45 +474,74 @@ priv fn share(mut s: Server, peer: u64, p: std.json.Value) -> std.json.Value
     let index = s.demand.feeds.find_index { f => f.owner == 0 } ?? fail isocast.proto.invalid("shared_frames: four subscribers already active")
     let requested = isocast.proto.text(p, "target", "program")
     let target = requested.clone()
-    let f = Feed { owner: s.clients[peer].fd, pid: s.clients[peer].pid.to_u64(), generation: s.next_ring,
+    let f = Feed { filtered: isocast.proto.flag(p, "filtered", requested.starts_with("projector:")),
+        owner: s.clients[peer].fd, pid: s.clients[peer].pid.to_u64(), generation: s.next_ring,
         slots: isocast.proto.dimension(p, "slots", 4), fps: isocast.proto.dimension(p, "fps", 30) }
     if f.pid == 0 || f.slots < 2 || f.slots > 8 || f.fps < 1 || f.fps > 60 {
         fail isocast.proto.invalid("shared_frames: local process, slots 2..8 and fps 1..60 required")
     }
+    let proj_entry = std.json.Value.Null
     if (try requested.strip_prefix("projector:")) is .Ok(id) {
         let k = s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == id } ?? fail isocast.proto.invalid("target: unknown projector")
-        target = projected_target(s.projectors.entries[k])
-        f.mode = projector_mode(isocast.proto.text(s.projectors.entries[k], "mode", "live"))?
+        proj_entry = s.projectors.entries[k].clone()
+        target = projected_target(proj_entry)
+        f.mode = projector_mode(isocast.proto.text(proj_entry, "mode", "live"))?
     }
     let width = s.ctl.setup.canvas.width
     let height = s.ctl.setup.canvas.height
-    // The documented vertical-program, vertical-preview and projector
-    // spellings select the same layout as {canvas: id, target: view}.
-    let canvas = isocast.proto.text(p, "canvas", "main")
-    if target == "vertical" { target = "vertical-program" }
-    for c in s.ctl.setup.canvases {
-        let name = target.strip_prefix("${c.id}-") ?? continue
-        if name != "program" && name != "preview" && !name.starts_with("scene:") { continue }
-        if canvas != "main" && canvas != c.id { fail isocast.proto.invalid("canvas: conflicting target") }
-        canvas = c.id.clone()
-        target = name.clone()
-        break
-    }
-    if canvas != "main" {
-        let k = s.ctl.setup.canvases.find_index { row => row.id == canvas } ?? fail isocast.proto.invalid("canvas: unknown canvas")
-        width = s.ctl.setup.canvases[k].width
-        height = s.ctl.setup.canvases[k].height
-        f.canvas = .Some(k)
-    }
-    if target == "preview" { f.preview = true }
-    else if (try target.strip_prefix("scene:")) is .Ok(name) {
-        f.scene = s.ctl.setup.scenes.find_index { row => row.id == name }
-        if f.scene.is_none() { fail isocast.proto.invalid("target: unknown scene") }
-    } else if target != "program" {
-        let k = s.ctl.setup.sources.find_index { row => row.id == target } ?? fail isocast.proto.invalid("target: expected program, preview, scene:ID or a source")
-        f.source = .Some(k)
-        width = s.ctl.setup.sources[k].width
-        height = s.ctl.setup.sources[k].height
+    if target == "multiview" || target.starts_with("multiview:") {
+        let lay_str = if !proj_entry.is_null() {
+            isocast.proto.text(proj_entry, "layout", "top-8")
+        } else if (try target.strip_prefix("multiview:")) is .Ok(rest) && !rest.is_empty() {
+            rest
+        } else {
+            isocast.proto.text(p, "layout", "top-8")
+        }
+        let code = multiview_code(lay_str)
+        if code == 0u8 { fail isocast.proto.invalid("target: unknown multiview layout '$lay_str'; valid options: top-8, 3x3, 2x2") }
+        f.multiview = code
+        if !proj_entry.is_null() {
+            fill_multiview_canvases(mut f, proj_entry, s.ctl.setup.canvases)
+        } else if !isocast.proto.get(p, "canvases").is_null() || !isocast.proto.get(p, "vertical").is_null() {
+            fill_multiview_canvases(mut f, p, s.ctl.setup.canvases)
+        } else {
+            let cap = multiview_max_canvases(code)
+            for ix in 0..s.ctl.setup.canvases.len() {
+                if f.mv_count.to_u64() >= cap || f.mv_count >= 4u8 || ix >= 255 { break }
+                f.mv_canvases[f.mv_count.to_u64()] = ix.to_u8()
+                f.mv_count += 1u8
+            }
+        }
+    } else {
+        // The documented vertical-program, vertical-preview and projector
+        // spellings select the same layout as {canvas: id, target: view}.
+        let canvas = isocast.proto.text(p, "canvas", "main")
+        if target == "vertical" { target = "vertical-program" }
+        for c in s.ctl.setup.canvases {
+            let name = target.strip_prefix("${c.id}-") ?? continue
+            if name != "program" && name != "preview" && !name.starts_with("scene:") { continue }
+            if canvas != "main" && canvas != c.id { fail isocast.proto.invalid("canvas: conflicting target") }
+            canvas = c.id.clone()
+            target = name.clone()
+            break
+        }
+        if canvas != "main" {
+            let k = s.ctl.setup.canvases.find_index { row => row.id == canvas } ?? fail isocast.proto.invalid("canvas: unknown canvas")
+            width = s.ctl.setup.canvases[k].width
+            height = s.ctl.setup.canvases[k].height
+            f.canvas = .Some(k)
+        }
+        if target == "preview" { f.preview = true }
+        else if (try target.strip_prefix("scene:")) is .Ok(name) {
+            f.scene = s.ctl.setup.scenes.find_index { row => row.id == name }
+            if f.scene.is_none() { fail isocast.proto.invalid("target: unknown scene") }
+        } else if target != "program" {
+            let sid = target.strip_prefix("source:") ?? target
+            let k = s.ctl.setup.sources.find_index { row => row.id == sid } ?? fail isocast.proto.invalid("target: expected program, preview, scene:ID, multiview or a source")
+            f.source = .Some(k)
+            width = s.ctl.setup.sources[k].width
+            height = s.ctl.setup.sources[k].height
+        }
     }
     f.full_w = width
     f.full_h = height
@@ -199,9 +556,21 @@ priv fn share(mut s: Server, peer: u64, p: std.json.Value) -> std.json.Value
     s.demand.running = true
     if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
     let host = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
-    isocast.proto.object([("target", isocast.proto.string(requested)), ("transport", isocast.proto.string(s.cfg.ring_transport)),
-        ("service", isocast.proto.string(service)), ("format", isocast.proto.string("bgra8unorm")),
-        ("fps", isocast.proto.value(f.fps)), ("slots", isocast.proto.value(f.slots)), ("host_time", isocast.proto.value(host))])
+    let fields: Vec<(str, std.json.Value)> = [
+        ("target", isocast.proto.string(requested)),
+        ("transport", isocast.proto.string(s.cfg.ring_transport)),
+        ("service", isocast.proto.string(service)),
+        ("format", isocast.proto.string("bgra8unorm")),
+        ("fps", isocast.proto.value(f.fps)),
+        ("slots", isocast.proto.value(f.slots)),
+        ("host_time", isocast.proto.value(host)),
+        ("cover_tags", isocast.proto.value(true)),
+    ]
+    if f.multiview != 0u8 {
+        fields.push(("atlas", isocast.proto.value(true)))
+        fields.push(("layout", isocast.proto.string(multiview_name(f.multiview))))
+    }
+    isocast.proto.object(fields)
 }
 
 priv fn ring_control(mut s: Server, id: u64, line: str) -> bool needs { Host } {
@@ -220,6 +589,7 @@ priv fn ring_control(mut s: Server, id: u64, line: str) -> bool needs { Host } {
         if size.is_object() {
             let next = f.clone()
             shared_size(mut next, f.full_w, f.full_h, size) ?? return true
+            if next.width == f.width && next.height == f.height { return true }
             next.generation = s.next_ring
             s.next_ring += 1
             Host.random(mut next.ticket)
@@ -263,8 +633,158 @@ priv fn prepare_ring(mut r: Ring, i: u64, f: Feed, b: Bridge)
     if !send_shared(b, f, 0, 8, isocast.proto.object([("ring", info)]).encode()) { fail fault("shared_frames: ring queue full") }
 }
 
+priv const ATLAS_MAX_LAYERS: u64 = 240
+priv const ATLAS_MAX_SURFACES: u64 = 56
+
+// Vertical counterpart of scene.blood:cut_x: clips dst_rect along Y and
+// recalculates both src_crop and any letterbox picture inset for the clipped box.
+priv fn cut_y(mut layer: compositor.Layer, top: f32, bottom: f32) -> bool {
+    let r = layer.dst_rect
+    let a = std.num.max(r.y, top)
+    let b = std.num.min(r.y + r.height, bottom)
+    if b <= a { return false }
+    if a == r.y && b == r.y + r.height { return true }
+    layer.dst_rect.y = a
+    layer.dst_rect.height = b - a
+    let inset = layer.picture ?? compositor.Rect.unit()
+    let py = r.y + inset.y * r.height
+    let ph = inset.height * r.height
+    let pa = std.num.max(a, py)
+    let pb = std.num.min(b, py + ph)
+    if ph > 0.0f32 && pb > pa {
+        let uv = layer.src_crop
+        let v0 = if pa == py { uv.y } else { std.num.clamp(uv.y + uv.height * ((pa - py) / ph), 0.0, 1.0) }
+        let v1 = if pb == py + ph { uv.y + uv.height } else { std.num.clamp(uv.y + uv.height * ((pb - py) / ph), 0.0, 1.0) }
+        let cut = compositor.Rect.new(uv.x, v0, uv.width, v1 - v0)
+        let y0 = std.num.clamp((pa - a) / (b - a), 0.0, 1.0)
+        let y1 = std.num.clamp((pb - a) / (b - a), 0.0, 1.0)
+        let picture = compositor.Rect.new(inset.x, y0, inset.width, y1 - y0)
+        if cut.is_crop() && picture.is_crop() {
+            layer.src_crop = cut
+            if layer.picture is .Some(_) { layer.picture = .Some(picture) }
+            return true
+        }
+    }
+    if layer.background is .None && layer.border is .None { return false }
+    layer.content = .Solid(compositor.Rgba.transparent())
+    layer.src_crop = compositor.Rect.unit()
+    layer.picture = .None
+    layer.marker = false
+    layer.key = .None
+    layer.correction = .None
+    layer.correction_first = false
+    true
+}
+
+priv fn clip_atlas_layer(mut layer: compositor.Layer, max_w: f32, max_h: f32) -> bool {
+    if layer.rotation_rad != 0.0f32 {
+        // Keep rotation intact; only skip rotated layers whose rotated AABB lies wholly outside the tile.
+        let r = layer.dst_rect
+        let cx = r.x + r.width * 0.5f32
+        let cy = r.y + r.height * 0.5f32
+        let hw = r.width * 0.5f32
+        let hh = r.height * 0.5f32
+        let c = layer.rotation_rad.to_f64().cos().abs().to_f32()
+        let sn = layer.rotation_rad.to_f64().sin().abs().to_f32()
+        let rx = hw * c + hh * sn
+        let ry = hw * sn + hh * c
+        return !(cx + rx <= 0.0f32 || cx - rx >= max_w || cy + ry <= 0.0f32 || cy - ry >= max_h)
+    }
+    cut_x(mut layer, 0.0f32, max_w) && cut_y(mut layer, 0.0f32, max_h)
+}
+
+priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: compositor.Scene, cx: f32, cy: f32, cw: f32, ch: f32) {
+    if cw <= 0.0f32 || ch <= 0.0f32 || atlas.layers.len() >= ATLAS_MAX_LAYERS { return }
+    let bg_id = atlas.layers.len() + 1
+    atlas.layers.push(compositor.Layer.solid(bg_id, pic.background, compositor.Rect.new(cx, cy, cw, ch), bg_id.to_i32()))
+    let sw = if pic.logical_width == 0 { 1.0f32 } else { pic.logical_width.to_f32() }
+    let sh = if pic.logical_height == 0 { 1.0f32 } else { pic.logical_height.to_f32() }
+    let sx = cw / sw
+    let sy = ch / sh
+    let smin = std.num.min(sx, sy)
+    for item in pic.layers {
+        if !item.visible || atlas.layers.len() >= ATLAS_MAX_LAYERS { continue }
+        let is_surf = item.content is .Surface(_)
+        if is_surf && surfaces >= ATLAS_MAX_SURFACES { continue }
+        let layer = item.clone()
+        // Drop drop-shadows so blur halos never spill into adjacent tiles; keep rotation intact.
+        layer.shadow = .None
+        if !clip_atlas_layer(mut layer, sw, sh) { continue }
+        layer.dst_rect = compositor.Rect.new(
+            cx + layer.dst_rect.x * sx,
+            cy + layer.dst_rect.y * sy,
+            layer.dst_rect.width * sx,
+            layer.dst_rect.height * sy,
+        )
+        layer.corner_radius *= smin
+        if layer.border is .Some(b) { layer.border = .Some(compositor.Border { color: b.color, width: b.width * smin }) }
+        let lid = atlas.layers.len() + 1
+        layer.id = lid
+        layer.z = lid.to_i32()
+        atlas.layers.push(layer)
+        if is_surf { surfaces += 1 }
+    }
+}
+
+priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, f: Feed,
+    slot: u64, live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn) -> compositor.Scene {
+    let atlas = compositor.Scene.new(f.width, f.height, d.epoch)
+    let rects = multiview_rects(f.multiview)
+    let extras: Vec<u64> = []
+    for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
+        let ix = f.mv_canvases[k].to_u64()
+        if ix < setup.canvases.len() && !extras.contains(ix) { extras.push(ix) }
+    }
+    let first_extra = if extras.len() <= rects.len() { rects.len() - extras.len() } else { rects.len() }
+    let surfaces = 0u64
+    let aw = f.width.to_f64()
+    let ah = f.height.to_f64()
+    for i in 0..rects.len() {
+        let (rx, ry, rw, rh) = rects[i]
+        let x0 = (rx * aw).round()
+        let y0 = (ry * ah).round()
+        let x1 = ((rx + rw) * aw).round()
+        let y1 = ((ry + rh) * ah).round()
+        let cw = (x1 - x0).to_f32()
+        let ch = (y1 - y0).to_f32()
+        let cx = x0.to_f32()
+        let cy = y0.to_f32()
+        if i == 0 {
+            if d.preview is .Some(sc) {
+                let st = d.clone()
+                st.scene = sc
+                st.vertical = sc
+                let view = View { width: setup.canvas.width, height: setup.canvas.height }
+                let pic = compose(setup, st, slot, view, live, clips)
+                screens(mut screen, mut pic, st, setup, view, false)
+                blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
+            }
+        } else if i == 1 {
+            blit_tile(mut atlas, mut surfaces, program_scene, cx, cy, cw, ch)
+        } else if i >= first_extra {
+            let canvas = setup.canvases[extras[i - first_extra]]
+            let view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone() }
+            let pic = compose(setup, d, slot, view, live, clips)
+            screens(mut screen, mut pic, d, setup, view, false)
+            blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
+        } else {
+            let si = i - 2
+            if si < setup.scenes.len() {
+                let st = d.clone()
+                st.scene = si
+                st.vertical = si
+                let view = View { width: setup.canvas.width, height: setup.canvas.height }
+                let pic = compose(setup, st, slot, view, live, clips)
+                screens(mut screen, mut pic, st, setup, view, false)
+                blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
+            }
+        }
+    }
+    atlas
+}
+
 priv fn publish_shared(mut gpu: compositor.Engine, caps: compositor.BackendCaps, mut r: Ring, i: u64, f: Feed, b: Bridge,
-    scene: compositor.Scene, now: u64, revision: u64, marks: Vec<std.json.Value>)
+    scene: compositor.Scene, now: u64, revision: u64, marks: Vec<std.json.Value>, covered: bool)
     needs { Surfaces, compositor.Compositor, reactor.Reactor } fails { Fault } {
     let k = f.slots.to_u64()
     for j in 0..f.slots.to_u64() {
@@ -286,8 +806,10 @@ priv fn publish_shared(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     // Finish the keyed texture or section before waking the reader.
     Surfaces.deactivate(token) ?? fail fault("shared_frames: publish failed")
     let items = if safe { isocast.proto.array([]) } else { isocast.proto.array(marks) }
+    let mode_s = match f.mode { .Live => "live", .Freeze => "freeze", .Clear => "clear", .Blackout => "blackout" }
     let data = isocast.proto.object([("generation", isocast.proto.value(f.generation)), ("slot", isocast.proto.value(k)),
-        ("time", isocast.proto.value(now)), ("revision", isocast.proto.value(revision)), ("zoomed", items)])
+        ("time", isocast.proto.value(now)), ("revision", isocast.proto.value(revision)), ("covered", isocast.proto.value(covered)),
+        ("mode", isocast.proto.string(mode_s)), ("zoomed", items)])
     if send_shared(b, f, scene.epoch, k, isocast.proto.object([("frame", data)]).encode()) {
         r.used[k] = true
         r.mode = f.mode
@@ -318,8 +840,11 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps, 
         if rings[i].epoch == d.epoch && rings[i].mode == f.mode {
             if f.mode is .Freeze || now.saturating_sub(rings[i].last)+1000 < 1000000000u64/f.fps.to_u64() { continue }
         }
-        if f.canvas.is_none() && f.scene.is_none() && f.source.is_none() && !f.preview {
-            publish_shared(mut gpu, caps, mut rings[i], i, f, b, program_scene, now, d.revision, screen.marks) ?? ()
+        if f.multiview != 0u8 {
+            let atlas = compose_multiview(setup, program_scene, d, f, slot, live, clips, mut screen)
+            publish_shared(mut gpu, caps, mut rings[i], i, f, b, atlas, now, d.revision, [], d.covered) ?? ()
+        } else if f.canvas.is_none() && f.scene.is_none() && f.source.is_none() && !f.preview {
+            publish_shared(mut gpu, caps, mut rings[i], i, f, b, program_scene, now, d.revision, screen.marks, d.covered) ?? ()
         } else {
             let state = d.clone()
             let view = View { width: setup.canvas.width, height: setup.canvas.height }
@@ -331,7 +856,7 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps, 
             if f.source is .Some(source) {
                 if source >= setup.sources.len() { continue }
                 let src = setup.sources[source]
-                view = View { width: src.width, height: src.height, source: src.id.clone() }
+                view = View { width: src.width, height: src.height, source: src.id.clone(), filtered: .Some(f.filtered) }
             }
             if f.scene is .Some(sc) { state.scene = sc; state.vertical = sc }
             if f.preview {
@@ -341,7 +866,148 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps, 
             }
             let pic = compose(setup, state, slot, view, live, clips)
             screens(mut screen, mut pic, state, setup, view, false)
-            publish_shared(mut gpu, caps, mut rings[i], i, f, b, pic, now, d.revision, []) ?? ()
+            publish_shared(mut gpu, caps, mut rings[i], i, f, b, pic, now, d.revision, [], d.covered) ?? ()
         }
     }
+}
+
+priv fn proj_test_server() -> Server fails { isocast.proto.RpcError } {
+    let raw = r##"{"version":1,"name":"test","canvas":{"width":1920,"height":1080,"fps":60},"vertical":{"width":1080,"height":1920,"fps":30},"canvases":[{"id":"wide","width":1280,"height":720,"fps":30}],"sources":[{"id":"red","kind":"color","color":"#ff0000"},{"id":"blue","kind":"color","color":"#0000ff"}],"scenes":[{"id":"s1","items":[{"source":"red"}]},{"id":"s2","items":[{"source":"blue"}]}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let ctl = isocast.control.Controller.new(setup)
+    let cfg = Settings {
+        obs_folder: "", home: "/tmp", os: "macos", ring_transport: "iosurface-mach", ring_service: "dev.isocast.test",
+        service: "dev.isocast.test", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/tmp/s.sock", setup: "/tmp/s.json",
+        cache: "/tmp", meter: "", shader: "", inject: "", hold: "", log: "/tmp", require_hw: false,
+    }
+    let book = Book { dir: "/tmp/proj-test", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+    let s = Server { local: 0, book, cfg, ctl, key: secrets.Secret.new("") }
+    let line = ipc.LineCodec.new(4096) ?? fail isocast.proto.invalid("codec")
+    let out = ipc.Outbox.new(4096) ?? fail isocast.proto.invalid("outbox")
+    s.clients.push(Client { fd: 10, pid: 1234, line, out })
+    s
+}
+
+test "projector_list fills Rust-shaped displays, remembers placement, and supports multiview and modes" {
+    provide { Host.Disabled } {
+        let s = proj_test_server()?
+        s.ctl.snapshot.devices = isocast.proto.parse_json(r#"{"displays":[{"id":"1","name":"Studio Display","main":true,"built_in":false,"width":5120,"height":2880,"refresh_rate":60.0},{"id":"2","name":"Side Panel","main":false,"built_in":true,"width":1920,"height":1080,"refresh_rate":120.0}]}"#)?
+        let listed = projectors(mut s, "projector_list", .Null)?
+        let displays = isocast.proto.items(isocast.proto.get(listed, "displays"))
+        assert displays.len() == 2
+        assert isocast.proto.text(displays[0], "id", "") == "1" && isocast.proto.flag(displays[0], "main", false)
+        assert isocast.proto.dimension(displays[0], "width", 0) == 5120 && !isocast.proto.flag(displays[0], "built_in", true)
+        assert isocast.proto.text(displays[1], "name", "") == "Side Panel" && isocast.proto.flag(displays[1], "built_in", false)
+
+        // Open program projector fullscreen on named display, then move and close.
+        let p1 = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program","display":"Side Panel"}"#)?)?
+        let id1 = isocast.proto.text(p1, "id", "")
+        assert id1 == "projector-1" && isocast.proto.flag(isocast.proto.get(p1, "placement"), "fullscreen", false)
+        assert isocast.proto.text(isocast.proto.get(p1, "placement"), "display", "") == "2"
+
+        let placed = projectors(mut s, "projector_place", isocast.proto.parse_json(r#"{"id":"projector-1","placement":{"fullscreen":false,"display":"1","frame":{"x":40,"y":50,"width":800,"height":450}},"shown":true}"#)?)?
+        assert isocast.proto.flag(placed, "shown", false) && !isocast.proto.flag(isocast.proto.get(placed, "placement"), "fullscreen", true)
+        let closed = projectors(mut s, "projector_close", isocast.proto.parse_json(r#"{"id":"projector-1"}"#)?)?
+        assert isocast.proto.items(isocast.proto.get(closed, "projectors")).is_empty()
+        assert isocast.proto.items(isocast.proto.get(closed, "displays")).len() == 2
+
+        // Reopen remembers the placed frame.
+        let p2 = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(p2, "placement"), "frame").is_object()
+        assert isocast.proto.text(isocast.proto.get(p2, "placement"), "display", "") == "1"
+
+        // Extra canvas and multiview with extra canvases.
+        let pv = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program","canvas":"vertical"}"#)?)?
+        assert isocast.proto.text(pv, "canvas", "") == "vertical"
+        let mv = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"multiview","layout":"2x2","canvases":["vertical"]}"#)?)?
+        assert isocast.proto.text(mv, "layout", "") == "2x2"
+        assert isocast.proto.strings(isocast.proto.get(mv, "canvases")) == ["vertical"]
+        // 2x2 permits at most 1 canvas tile.
+        assert (try projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"multiview","layout":"2x2","canvases":["vertical","wide"]}"#)?)).is_err()
+
+        // Mode and policy update active projector state and engine retention.
+        let mv_id = isocast.proto.text(mv, "id", "")
+        let _ = projectors(mut s, "projector_set_mode", isocast.proto.object([("id", isocast.proto.string(mv_id)), ("mode", isocast.proto.string("blackout"))]))?
+        let _ = projectors(mut s, "projector_set_policy", isocast.proto.object([("id", isocast.proto.string(mv_id)), ("keep_running_when_hidden", isocast.proto.value(true))]))?
+        assert retained(s) && s.demand.running
+    }
+}
+
+test "multiview atlas clips layers to tile bounds and respects Cover" {
+    let s = proj_test_server()?
+    let f = Feed { width: 1280, height: 720, multiview: 3u8, mv_canvases: [0u8, 255u8, 255u8, 255u8], mv_count: 1u8 }
+    let d = Demand { scene: 0, vertical: 1, preview: .Some(1), epoch: 3 }
+    let screen = StandIn {}
+    let prog = compose(s.ctl.setup, d, 0, View { width: 1920, height: 1080 }, [], [])
+    let atlas = compose_multiview(s.ctl.setup, prog, d, f, 0, [], [], mut screen)
+    // 2x2 with preview, program, scene 0, and vertical canvas: each tile stays inside atlas bounds.
+    assert atlas.logical_width == 1280 && atlas.logical_height == 720 && atlas.layers.len() >= 4
+    for layer in atlas.layers {
+        assert layer.dst_rect.x >= 0.0f32 && layer.dst_rect.y >= 0.0f32
+        assert layer.dst_rect.x + layer.dst_rect.width <= 1280.1f32
+        assert layer.dst_rect.y + layer.dst_rect.height <= 720.1f32
+    }
+    // Under Cover (no cover scene), program and all tiles compose to black with zero source layers.
+    let cov = Demand { covered: true, epoch: 4, ..d }
+    let cov_prog = compose(s.ctl.setup, cov, 0, View { width: 1920, height: 1080 }, [], [])
+    let cov_atlas = compose_multiview(s.ctl.setup, cov_prog, cov, f, 0, [], [], mut screen)
+    // Only solid black tile backgrounds (one per populated tile), zero scene source layers.
+    assert cov_atlas.layers.len() == 4
+}
+test "projectors watch event omits display details and Linux skips 0x0 portal nodes" {
+    provide { Host.Disabled } {
+        let s = proj_test_server()?
+        s.ctl.watchers.push(isocast.control.Watcher { client: 10, kinds: ["projectors"], except: [] })
+        s.ctl.snapshot.devices = isocast.proto.parse_json(r#"{"displays":[{"id":"1","name":"Main","main":true,"built_in":false,"width":1920,"height":1080,"refresh_rate":60.0}]}"#)?
+        let _ = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program"}"#)?)?
+        let ev_bytes = s.clients[0].out.peek()
+        let ev_text = std.text.from_utf8_slice(ev_bytes) ?? ""
+        assert ev_text.contains("\"type\":\"projectors\"") && ev_text.contains("\"projector-1\"")
+        assert !ev_text.contains("\"displays\"")
+
+        // Linux display list filters out 0x0 PipeWire placeholder nodes.
+        s.cfg.os = "linux"
+        s.ctl.snapshot.devices = isocast.proto.parse_json(r#"{"displays":[{"id":"pw-1","name":"Node","main":false,"built_in":false,"width":0,"height":0,"refresh_rate":0.0},{"id":"DP-1","name":"Monitor","main":true,"built_in":false,"width":2560,"height":1440,"refresh_rate":60.0}]}"#)?
+        let listed = projectors(mut s, "projector_list", .Null)?
+        let ds = isocast.proto.items(isocast.proto.get(listed, "displays"))
+        assert ds.len() == 1 && isocast.proto.text(ds[0], "id", "") == "DP-1"
+    }
+}
+test "multiview atlas keeps rotation, skips off-tile rotated layers, and recalculates letterbox picture inset" {
+    let atlas = compositor.Scene.new(1280, 720, 1)
+    let surfaces = 0u64
+    let pic = compositor.Scene.new(1280, 720, 1)
+
+    // 1) 90-degree rotated layer inside tile keeps its exact rotation_rad.
+    let rot90 = compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(200.0, 100.0, 400.0, 200.0), 1)
+    rot90.rotation_rad = 1.5707963f32
+    pic.layers.push(rot90)
+
+    // 2) Small-angle rotated layer keeps rotation_rad without unrotated cropping.
+    let rot18 = compositor.Layer.solid(2, compositor.Rgba.new(0.0, 1.0, 0.0, 1.0), compositor.Rect.new(1000.0, 200.0, 300.0, 200.0), 2)
+    rot18.rotation_rad = 0.3141593f32
+    pic.layers.push(rot18)
+
+    // 3) Rotated layer wholly outside the tile is skipped.
+    let rot_out = compositor.Layer.solid(3, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), compositor.Rect.new(2000.0, 100.0, 100.0, 100.0), 3)
+    rot_out.rotation_rad = 0.7853982f32
+    pic.layers.push(rot_out)
+
+    // 4) Unrotated letterboxed item (contain bars 0.25..0.75 in X) hanging off the right edge (x=880, w=800 -> clipped to 880..1280, w=400).
+    // Picture spans [880 + 200, 880 + 600] = [1080, 1480]; clipped to [1080, 1280] -> inset x=[0.5, 1.0], src_crop=[0.0, 0.5].
+    let lbox = compositor.Layer.test_pattern(4, 1, 7, compositor.Rect.new(880.0, 100.0, 800.0, 400.0), 4)
+    lbox.picture = .Some(compositor.Rect.new(0.25, 0.0, 0.5, 1.0))
+    lbox.background = .Some(compositor.Rgba.black())
+    pic.layers.push(lbox)
+
+    blit_tile(mut atlas, mut surfaces, pic, 640.0, 0.0, 640.0, 360.0)
+    // Expect tile bg + rot90 + rot18 + lbox = 4 layers (rot_out skipped).
+    assert atlas.layers.len() == 4
+    assert (atlas.layers[1].rotation_rad - 1.5707963f32).abs() < 0.001f32
+    assert (atlas.layers[2].rotation_rad - 0.3141593f32).abs() < 0.001f32
+    let clipped = atlas.layers[3]
+    assert (clipped.src_crop.x - 0.0f32).abs() < 0.001f32 && (clipped.src_crop.width - 0.5f32).abs() < 0.001f32
+    let .Some(ins) = clipped.picture else { assert false; return }
+    assert (ins.x - 0.5f32).abs() < 0.001f32 && (ins.width - 0.5f32).abs() < 0.001f32
 }

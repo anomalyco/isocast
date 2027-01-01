@@ -21,6 +21,9 @@ pub struct FrameMsg {
     pub time_ns: u64 = 0
     pub has_revision: bool = false
     pub revision: u64 = 0
+    pub has_covered: bool = false
+    pub covered: bool = false
+    pub mode: i32 = -1 // -1=absent, 0=live, 1=freeze, 2=clear, 3=blackout
 }
 
 pub enum SharedEvent {
@@ -37,6 +40,8 @@ pub struct StreamInfo {
     pub fps: u32 = 0
     pub slots: u32 = 0
     pub color_space: i32 = -1
+    pub atlas: bool = false
+    pub cover_tags: bool = false
 }
 
 priv fn hex_nibble(b: u8) -> i32 {
@@ -68,6 +73,14 @@ priv fn parse_cs_raw(raw: [u8]) -> i32 {
     -1
 }
 
+priv fn parse_mode_raw(raw: [u8]) -> i32 {
+    if std.json.key_eq(raw, "live") { return 0 }
+    if std.json.key_eq(raw, "freeze") { return 1 }
+    if std.json.key_eq(raw, "clear") { return 2 }
+    if std.json.key_eq(raw, "blackout") { return 3 }
+    -1
+}
+
 priv fn parse_frame_obj(obj: std.json.Cursor) -> SharedEvent fails { std.json.Bad } {
     let c = obj
     let msg = FrameMsg {}
@@ -88,6 +101,15 @@ priv fn parse_frame_obj(obj: std.json.Cursor) -> SharedEvent fails { std.json.Ba
             if !(f.value.kind()? is .Null) {
                 msg.revision = f.value.as_u64()?
                 msg.has_revision = true
+            }
+        } else if f.key_eq("covered") {
+            if f.value.kind()? is .Bool {
+                msg.covered = f.value.as_bool()?
+                msg.has_covered = true
+            }
+        } else if f.key_eq("mode") {
+            if f.value.kind()? is .Str {
+                msg.mode = parse_mode_raw(f.value.as_str_raw()?)
             }
         }
     }
@@ -170,6 +192,8 @@ pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
             format: res.str_or("format", "")?,
             fps: res.u64_or("fps", 30)?.to_u32(),
             slots: res.u64_or("slots", 4)?.to_u32(),
+            atlas: res.bool_or("atlas", false)?,
+            cover_tags: res.bool_or("cover_tags", false)?,
         }
         if res.opt_str_raw("color_space")? is .Some(cs) {
             info.color_space = parse_cs_raw(cs)
@@ -400,7 +424,9 @@ pub fn apply_status_result(mut s: SessionState, res: std.json.Cursor) -> bool {
                 s.cover_scene = cv.str_or("scene", "")?
             }
         }
+        let saw_canvases = false
         if res.opt_field("canvases")? is .Some(arr) {
+            saw_canvases = true
             let it = arr
             while it.next_elem()? is .Some(cs) {
                 let id = cs.str_or("id", "")?
@@ -409,6 +435,18 @@ pub fn apply_status_result(mut s: SessionState, res: std.json.Cursor) -> bool {
                     let u = ix.to_u64()
                     s.extras[u].scene = cs.str_or("scene", "")?
                     s.extras[u].preview = cs.str_or("preview", "")?
+                }
+            }
+        }
+        if !saw_canvases {
+            let vsc = res.str_or("vertical_scene", "")?
+            let vix = s.find_extra("vertical")
+            if vix >= 0 && !vsc.is_empty() {
+                s.extras[vix.to_u64()].scene = vsc
+            }
+            for i in 0..s.extras.len() {
+                if s.extras[i].scene.is_empty() {
+                    s.extras[i].scene = s.program_scene.clone()
                 }
             }
         }
@@ -448,7 +486,12 @@ pub fn parse_watch_line(line: [u8], mut s: SessionState) -> WatchMsg {
             return .SetupChanged(params.u64_or("revision", 0)?)
         }
         if std.json.key_eq(ty, "scene_changed") {
-            return .SceneChanged(params.str_or("scene", "")?)
+            let sc = params.str_or("scene", "")?
+            let cv = params.str_or("canvas", "")?
+            if !cv.is_empty() && cv != "main" {
+                return .CanvasScene { canvas: cv, scene: sc }
+            }
+            return .SceneChanged(sc)
         }
         if std.json.key_eq(ty, "preview_changed") {
             return .PreviewChanged(params.str_or("scene", "")?)
@@ -516,6 +559,8 @@ pub fn parse_projectors_line(line: [u8], want_id: str) -> Option<ControllerUpdat
             layout,
             vertical: po.bool_or("vertical", false)?,
             shown: po.bool_or("shown", false)?,
+            mode: ProjMode.parse(po.str_or("mode", "live")?),
+            keep_running_when_hidden: po.bool_or("keep_running_when_hidden", false)?,
         }
         if po.opt_field("canvases")? is .Some(ca) {
             let cit = ca
@@ -580,11 +625,29 @@ test "shared_frames frame, ring, and release are zero-alloc" {
     assert (out.to_str() ?? "") == "{\"release\":{\"generation\":3,\"slot\":2}}\n"
 }
 
-test "parse_projectors_line validates id and placement" {
-    let line: str = "{\"projectors\":[{\"id\":\"p-1\",\"view\":\"multiview\",\"canvas\":\"main\",\"layout\":\"2x2\",\"placement\":{\"fullscreen\":false,\"frame\":{\"x\":10,\"y\":20,\"width\":800,\"height\":600}},\"shown\":false}],\"displays\":[{\"id\":\"ABC\"}]}"
+test "parse_projectors_line validates id, placement, mode and hidden policy" {
+    let line: str = "{\"projectors\":[{\"id\":\"p-1\",\"view\":\"multiview\",\"canvas\":\"main\",\"layout\":\"2x2\",\"mode\":\"blackout\",\"keep_running_when_hidden\":true,\"placement\":{\"fullscreen\":false,\"frame\":{\"x\":10,\"y\":20,\"width\":800,\"height\":600}},\"shown\":false}],\"displays\":[{\"id\":\"ABC\"}]}"
     let .Some(u) = parse_projectors_line(line, "p-1") else { assert false; return }
     assert u.spec.view is .Multiview && u.spec.layout is .Grid2
+    assert u.spec.mode is .Blackout && u.spec.keep_running_when_hidden
     assert u.spec.placement.has_frame && u.spec.placement.frame.width == 800.0
     assert u.display_ids.len() == 1 && u.display_ids[0] == "ABC"
     assert parse_projectors_line(line, "p-2").is_none()
+
+    let fl: str = "{\"frame\":{\"generation\":1,\"slot\":0,\"time\":42,\"covered\":true,\"mode\":\"clear\"}}"
+    let .Frame(fm) = parse_shared_event(fl) else { assert false; return }
+    assert fm.has_covered && fm.covered && fm.mode == 2
+
+    let s = SessionState { extras: [CanvasInfo { id: "vertical" }, CanvasInfo { id: "wide" }] }
+    let st: str = "{\"scene\":\"main\",\"vertical_scene\":\"tall\",\"cover\":{\"on\":false,\"revision\":1,\"scene\":\"\"}}"
+    assert apply_status_result(mut s, std.json.Cursor.new(st))
+    assert s.extras[0].scene == "tall" && s.extras[1].scene == "main"
+
+    let ev: str = "{\"params\":{\"type\":\"scene_changed\",\"canvas\":\"vertical\",\"scene\":\"other\"}}"
+    let wm = parse_watch_line(ev, mut s)
+    assert wm is .CanvasScene { canvas: "vertical", scene: "other" }
+
+    let sr: str = "{\"result\":{\"transport\":\"iosurface-mach\",\"service\":\"dev.isocast.test\",\"format\":\"bgra8unorm\",\"fps\":30,\"slots\":4,\"atlas\":true}}"
+    let .Ok(info) = parse_stream_reply(sr) else { assert false; return }
+    assert info.atlas
 }

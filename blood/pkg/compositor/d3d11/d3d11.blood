@@ -108,6 +108,7 @@ pub shareable extern service Sys {
         gen: u32,
         hdr: RawPlanHeader,
         layers: [RawLayer],
+        pool: compositor.CanvasPool, stages: [compositor.CanvasPass],
         outputs: [RawOutput],
         mut out_fence: u64,
         mut out_gpu_ns: u64,
@@ -281,7 +282,8 @@ priv fn do_execute(mut e: compositor.Engine, plan: compositor.FramePlan, issuer:
 
     let fence = 0u64
     let gpu_ns = 0u64
-    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
+    let pool = e.filter_pool(plan)
+    check_rc(Sys.execute(slot, gen, hdr, raw_layers.view_of(), pool, plan.stages.view_of(), raw_outputs.view_of(), mut fence, mut gpu_ns))?
     compositor.FrameResult {
         gpu_ns,
         path_used: plan.path,
@@ -830,6 +832,49 @@ test "limited and full range P010 matrices encode and decode saturated red" {
             compositor.Compositor.wait_fence(mut eng, second.fence)?
             let _ = frame.dxgi.Registry.read_plane(b, 0, mut bytes.view_of_mut())?
             assert bytes[0] <= 1 && bytes[1] <= 1 && bytes[2] >= 254 && bytes[3] == 255
+        }
+    }
+}
+
+test "long chain preserves a blurred mask over an earlier layer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dxgi.Sys, frame.dxgi.Live, Sys, Live } {
+        let cfg = compositor.Config { shader_library_path: shader_dir()?, ..compositor.Config.default() }
+        let eng = compositor.Compositor.open(cfg)?
+        defer compositor.Compositor.close(move eng)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(62, 1, 64, 32, .Bgra8, rgb))?
+        defer { frame.dxgi.Registry.free_bank(62) ?? () }
+        let dst = frame.Token.new(62, 0, 1)
+        frame.dxgi.Registry.activate(dst)?
+        let rect = compositor.Rect.full(64, 32)
+        let scene = compositor.Scene.new(64, 32, 1)
+        scene.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+        let l = compositor.Layer.solid(2, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 1)
+        // Half a white tile repeated four times, averaged to half-alpha.
+        // Cross a descriptor page, then apply two masks sharing a base.
+        l.passes.push(compositor.FilterPass.shape([24, 32], compositor.ShapeMask { x: 0.25, width: 0.5, height: 1.0 }))
+        l.passes.push(compositor.FilterPass.scroll([24, 32], 96, 32, 0.0, 0.0, true))
+        l.passes.push(compositor.FilterPass.scaling([96, 32], 2, 1, .Area, false))
+        for _ in 0..250 { l.passes.push(compositor.FilterPass.correction([2, 1], compositor.ColorCorrection {})) }
+        l.passes.push(compositor.FilterPass.scaling([2, 1], 64, 32, .Bilinear, false))
+        l.passes.push(compositor.FilterPass.scroll([64, 32], 64, 32, 0.0, 0.0, true))
+        l.passes.push(compositor.FilterPass.scaling([64, 32], 32, 16, .Bicubic, false))
+        l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.375, width: 0.25 }))
+        l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.625, width: 0.25, combine: .Add }))
+        scene.layers.push(l)
+        let out = compositor.OutputSpec.new(1, 64, 32, .Bgra8, rgb, dst)
+        let p = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+        assert p.stages.len() == 259
+        let r = compositor.Compositor.execute(mut eng, p)?
+        compositor.Compositor.wait_fence(mut eng, r.fence)?
+        let stride = frame.dxgi.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+        let bytes = Vec.filled<u8>(stride*32, 0u8)
+        let info = frame.dxgi.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+        for x in [0u64, 20u64, 44u64, 63u64] {
+            let off = 16*info.bytes_per_row.to_u64()+4*x
+            let expected = if x == 20 || x == 44 { 128i32 } else { 0i32 }
+            assert (bytes[off].to_i32()-expected).abs() <= 2 && (bytes[off+1].to_i32()-expected).abs() <= 2
+            assert bytes[off+2] == 255 && bytes[off+3] == 255
         }
     }
 }

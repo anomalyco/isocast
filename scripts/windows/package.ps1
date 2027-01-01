@@ -65,7 +65,10 @@ $executables = [ordered]@{
 }
 if ($EngineTarget -eq 'isocastd-blood') { $executables['isocastd.exe'] = "$BloodDir\$EngineTarget.exe" }
 if ($CliTarget -eq 'isocast-ctl') { $executables['isocast.exe'] = "$BloodDir\$CliTarget.exe" }
-if ($BloodBundle -eq '1') { $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe" }
+if ($BloodBundle -eq '1') {
+    $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe"
+    $executables['isocast-run.exe'] = "$BloodDir\isocast-run.exe"
+}
 if ($AppTarget -eq 'isocast-ui-blood') {
     $executables['isocast-ui.exe'] = "$BloodDir\$AppTarget.exe"
     $fontDir = "$BloodDir\fonts"
@@ -75,6 +78,7 @@ if ($AppTarget -eq 'isocast-ui-blood') {
 }
 foreach ($source in $executables.Values) {
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing executable: $source" }
+    if ((Get-Item -LiteralPath $source).Length -le 0) { throw "Empty executable: $source" }
 }
 if (-not (Test-Path "$CrtDir\vcruntime140.dll")) { throw 'CrtDir must be the x64 Microsoft Visual C++ redistributable CRT directory' }
 if (Test-Path $OutputDir) { throw 'OutputDir must not exist; keep each package build separate' }

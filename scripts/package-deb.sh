@@ -36,7 +36,7 @@ mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/isocast" \
 # All helpers must come from the same distribution build as isocastd.
 scripts/package-linux.sh --stage-blood "$work/blood" "$root/usr/share/isocast/fonts"
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
-if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp"; fi
+if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run"; fi
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
@@ -52,6 +52,13 @@ for exe in $exes; do
   fi
   install -m 755 "$src" "$root/usr/bin/$exe"
   strip --strip-unneeded "$root/usr/bin/$exe"
+  if [ "$exe" = isocast-vst2 ]; then
+    mode=$(stat -c '%a' "$root/usr/bin/$exe" 2>/dev/null || stat -f '%Lp' "$root/usr/bin/$exe")
+    if [ -L "$root/usr/bin/$exe" ] || [ ! -f "$root/usr/bin/$exe" ] || [ $(( 0$mode & 06022 )) -ne 0 ]; then
+      echo "package-deb: isocast-vst2 must be a regular file with (mode & 06022) == 0, got 0$mode" >&2
+      exit 1
+    fi
+  fi
   # No OpenH264 in the package (Cisco's licence covers only its own
   # binary, which each user downloads): OpenH264's own log strings are in
   # a binary only if it was compiled in.
@@ -89,6 +96,10 @@ if [ "$distro" = ubuntu24.04 ]; then
   # restricts to programs with a profile allowing them; the profile
   # attaches to /usr/bin/isocast-browser.
   test -f packaging/deb/apparmor/isocast-browser || { echo "package-deb: no packaging/deb/apparmor/isocast-browser" >&2; exit 1; }
+  grep -Eq '^profile[[:space:]]+isocast-browser[[:space:]]+/usr/bin/isocast-browser[[:space:]]' packaging/deb/apparmor/isocast-browser || {
+    echo "package-deb: AppArmor profile must attach to /usr/bin/isocast-browser" >&2
+    exit 1
+  }
   install -D -m 644 packaging/deb/apparmor/isocast-browser "$root/etc/apparmor.d/isocast-browser"
   echo /etc/apparmor.d/isocast-browser >"$root/DEBIAN/conffiles"
   install -m 755 packaging/deb/postinst packaging/deb/postrm "$root/DEBIAN/"
@@ -127,6 +138,10 @@ for exe in isocastd isocast-media; do
     isocast-media:*) echo 'media helper missing GStreamer dependency' >&2; exit 1 ;;
   esac
 done
+case $shlibs in
+*libgstreamer1.0-0*) ;;
+*) echo "package-deb: isocast-media is packaged but Depends lacks libgstreamer1.0-0: $shlibs" >&2; exit 1 ;;
+esac
 runtime="libvulkan1, mesa-vulkan-drivers | vulkan-icd, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, curl, bzip2, ca-certificates"
 # gtk4-broadwayd is a separate executable, invisible to dpkg-shlibdeps.
 runtime="$runtime, libgtk-4-bin"

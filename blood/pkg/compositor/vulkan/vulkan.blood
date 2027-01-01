@@ -47,7 +47,7 @@ pub struct Stats {
 pub shareable extern service Sys {
     priv fn probe(mut limit: u32) -> i32 = "blood_vk_probe"
     priv fn open(depth: u32, shaders: [u8], cache: [u8], mut slot: u32, mut gen: u32) -> i32 = "blood_vk_open"
-    priv fn execute(slot: u32, gen: u32, hdr: Header, layers: [RawLayer], outputs: [RawOutput],
+    priv fn execute(slot: u32, gen: u32, hdr: Header, layers: [RawLayer], pool: compositor.CanvasPool, stages: [compositor.CanvasPass], outputs: [RawOutput],
                     mut fence: u64, mut gpu_ns: u64) -> i32 = "blood_vk_execute"
     priv fn poll_fence(slot: u32, gen: u32, fence: u64, mut done: u32) -> i32 = "blood_vk_poll_fence"
     priv fn wait_fence(slot: u32, gen: u32, fence: u64) -> i32 = "blood_vk_wait_fence"
@@ -201,16 +201,19 @@ priv fn do_execute(mut e: compositor.Engine, plan: compositor.FramePlan, issuer:
     }
     let fence = 0u64
     let gpu_ns = 0u64
-    if !outputs.is_empty() {
-        if !(plan.path is .RenderPyramid) { fail .InvalidOutput }
+    if !outputs.is_empty() || e.has_filter_pool() {
         let layers: Vec<RawLayer> = []
-        for l in plan.layers { layers.push(encode_layer(l)?) }
+        if !outputs.is_empty() {
+            if !(plan.path is .RenderPyramid) { fail .InvalidOutput }
+            for l in plan.layers { layers.push(encode_layer(l)?) }
+        }
         let hdr = Header {
             logical_width: plan.logical_width, logical_height: plan.logical_height,
             render_width: plan.render_width, render_height: plan.render_height,
             bg_r: plan.background.r, bg_g: plan.background.g, bg_b: plan.background.b, bg_a: plan.background.a,
         }
-        check_rc(Sys.execute(slot, gen, hdr, layers, outputs, mut fence, mut gpu_ns))?
+        let pool = e.filter_pool(plan)
+        check_rc(Sys.execute(slot, gen, hdr, layers, pool, plan.stages, outputs, mut fence, mut gpu_ns))?
     }
     compositor.FrameResult {
         gpu_ns, path_used: plan.path, passthrough_count: pass, rendered_count: outputs.len().to_u32(),
@@ -842,6 +845,53 @@ test "external fd survives device close and a separately imported memfd receives
             }
             let counters = stats(consumer, issuer)?
             assert counters.external_surfaces == tokens.len() && counters.staged_surfaces == tokens.len()
+        }
+    }
+}
+
+test "long chain preserves a blurred mask over an earlier layer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.dmabuf.Sys, frame.dmabuf.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: test_shaders()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(7502, 1, 64, 32, .Bgra8, rgb))?
+            defer { frame.dmabuf.Registry.free_bank(7502) ?? () }
+            let dst = frame.Token.new(7502, 0, 1)
+            frame.dmabuf.Registry.activate(dst)?
+            let rect = compositor.Rect.full(64, 32)
+            let scene = compositor.Scene.new(64, 32, 1)
+            scene.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), rect, 0))
+            let l = compositor.Layer.solid(2, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 1)
+            // Half a white tile repeated four times, averaged to half-alpha.
+            // Cross a descriptor page, then apply two masks sharing a base.
+            l.passes.push(compositor.FilterPass.shape([24, 32], compositor.ShapeMask { x: 0.25, width: 0.5, height: 1.0 }))
+            l.passes.push(compositor.FilterPass.scroll([24, 32], 96, 32, 0.0, 0.0, true))
+            l.passes.push(compositor.FilterPass.scaling([96, 32], 2, 1, .Area, false))
+            for _ in 0..250 { l.passes.push(compositor.FilterPass.correction([2, 1], compositor.ColorCorrection {})) }
+            l.passes.push(compositor.FilterPass.scaling([2, 1], 64, 32, .Bilinear, false))
+            l.passes.push(compositor.FilterPass.scroll([64, 32], 64, 32, 0.0, 0.0, true))
+            l.passes.push(compositor.FilterPass.scaling([64, 32], 32, 16, .Bicubic, false))
+            l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.375, width: 0.25 }))
+            l.passes.push(compositor.FilterPass.shape([32, 16], compositor.ShapeMask { x: 0.625, width: 0.25, combine: .Add }))
+            scene.layers.push(l)
+            let out = compositor.OutputSpec.new(1, 64, 32, .Bgra8, rgb, dst)
+            let p = compositor.plan(scene, [out], 1, .None, compositor.Compositor.capabilities()?)?
+            assert p.stages.len() == 259
+            let r = compositor.Compositor.execute(mut eng, p)?
+            compositor.Compositor.wait_fence(mut eng, r.fence)?
+            let stride = frame.dmabuf.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+            let bytes = Vec.filled<u8>(stride*32, 0u8)
+            let info = frame.dmabuf.Registry.read_plane(dst, 0, mut bytes.view_of_mut())?
+            for x in [0u64, 20u64, 44u64, 63u64] {
+                let off = 16*info.bytes_per_row.to_u64()+4*x
+                let expected = if x == 20 || x == 44 { 128i32 } else { 0i32 }
+                assert (bytes[off].to_i32()-expected).abs() <= 2 && (bytes[off+1].to_i32()-expected).abs() <= 2
+                assert bytes[off+2] == 255 && bytes[off+3] == 255
+            }
         }
     }
 }

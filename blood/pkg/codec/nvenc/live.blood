@@ -367,3 +367,99 @@ test "backpressure preserves 64 completions and a delivered lease survives close
         }
     }
 }
+
+test "CBR pads flat pictures to target and tracks live bitrate changes without changing quality mode" {
+    provide { Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
+        let caps = codec.VideoEncoder.capabilities()?
+        if !caps.video.is_empty() && caps.video.contains(.H264) {
+            let rate = mediatime.Rate.new(30, 1)?
+            let c = codec.VideoConfig.h264(320, 240, rate)
+            c.control = .Cbr { kbps: 2000 }
+            c.keyint = 60
+            c.latency = .UltraLow
+            let bank = 4278u16
+            frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 4, c.width, c.height, c.format, c.color))?
+            defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
+            let pool = frame.SlotPool.new(bank, 4)?
+            let s = codec.VideoEncoder.open(c)?
+            defer codec.VideoEncoder.close(move s)
+            let first_bytes = 0u64
+            let second_bytes = 0u64
+            let filler_nals = 0u32
+            let pictures = 0u32
+            for i in 0i64..180 {
+                if i == 90 && caps.dynamic_bitrate { codec.VideoEncoder.set_bitrate(mut s, 1000)? }
+                let token = pool.acquire()?
+                frame.dmabuf.Registry.activate(token)?
+                let surface = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
+                    token, pts: i * 4704000, duration: 4704000, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+                codec.VideoEncoder.submit(mut s, surface, codec.SubmitOptions.default())?
+                while released_surface(s) is .Some(t) { frame.dmabuf.Registry.deactivate(t)?; assert pool.release(t)? }
+                while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                    if p.kind != .Config {
+                        if pictures < 90 { first_bytes += p.len } else if pictures >= 120 { second_bytes += p.len }
+                        let bytes = Vec.filled(p.len, 0u8)
+                        assert read_packet(p.token, mut bytes) == p.len
+                        let it = h264.avcc(bytes, 4)?
+                        while it.next()? is .Some(nal) {
+                            if h264.Header.parse(nal)?.kind == .Filler { filler_nals += 1 }
+                        }
+                        pictures += 1
+                    }
+                    codec.VideoEncoder.release_packet(p.token)
+                }
+            }
+            codec.VideoEncoder.flush(mut s)?
+            while released_surface(s) is .Some(t) { frame.dmabuf.Registry.deactivate(t)?; assert pool.release(t)? }
+            while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                if p.kind != .Config {
+                    if pictures < 90 { first_bytes += p.len } else if pictures >= 120 { second_bytes += p.len }
+                    pictures += 1
+                }
+                codec.VideoEncoder.release_packet(p.token)
+            }
+            assert pictures == 180 && filler_nals > 0 && occupied_slots(s) == 0
+            let first_kbps = first_bytes * 8 / 3000
+            assert first_kbps >= 1700 && first_kbps <= 2300
+            if caps.dynamic_bitrate {
+                let second_kbps = second_bytes * 8 / 2000
+                assert second_kbps >= 850 && second_kbps <= 1150
+            }
+            let q = codec.VideoConfig.h264(320, 240, rate)
+            q.control = .Quality { q: 65 }
+            q.keyint = 60
+            q.latency = .UltraLow
+            let qs = codec.VideoEncoder.open(q)?
+            defer codec.VideoEncoder.close(move qs)
+            let q_bytes = 0u64
+            let q_filler = 0u32
+            for i in 0i64..30 {
+                let token = pool.acquire()?
+                frame.dmabuf.Registry.activate(token)?
+                let surface = frame.SurfaceDesc { width: q.width, height: q.height, format: q.format, color: q.color,
+                    token, pts: i * 4704000, duration: 4704000, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+                codec.VideoEncoder.submit(mut qs, surface, codec.SubmitOptions.default())?
+                while released_surface(qs) is .Some(t) { frame.dmabuf.Registry.deactivate(t)?; assert pool.release(t)? }
+                while codec.VideoEncoder.poll(mut qs)? is .Some(p) {
+                    if p.kind != .Config {
+                        q_bytes += p.len
+                        let bytes = Vec.filled(p.len, 0u8)
+                        assert read_packet(p.token, mut bytes) == p.len
+                        let it = h264.avcc(bytes, 4)?
+                        while it.next()? is .Some(nal) {
+                            if h264.Header.parse(nal)?.kind == .Filler { q_filler += 1 }
+                        }
+                    }
+                    codec.VideoEncoder.release_packet(p.token)
+                }
+            }
+            codec.VideoEncoder.flush(mut qs)?
+            while released_surface(qs) is .Some(t) { frame.dmabuf.Registry.deactivate(t)?; assert pool.release(t)? }
+            pool.check_empty()?
+            while codec.VideoEncoder.poll(mut qs)? is .Some(p) { codec.VideoEncoder.release_packet(p.token) }
+            assert q_filler == 0 && q_bytes * 8 / 1000 < 500 && occupied_slots(qs) == 0
+        }
+    }
+}

@@ -15,6 +15,13 @@ typedef struct {
     uint32_t width, height, fp16, p010;
 } Caps;
 
+/* Blood schedules all dependencies and lifetimes. A pass owns exactly
+ * width x height valid pixels, regardless of the backing slot capacity. */
+typedef struct {
+    uint32_t layer, width, height, target, base;
+    float op[6][4];
+} CanvasPass;
+typedef struct { uint32_t width[3], height[3]; } CanvasPool;
 /* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
 typedef struct {
     uint32_t flags;
@@ -22,6 +29,7 @@ typedef struct {
     float border[4], background[4], picture[4];
     float correction[4], hue[4], multiply[4], add[4];
     float key_color[4], key_range[4], key_adjust[4];
+    float corners[4], stage[6][4], clip[4][4];
 } LayerEffects;
 
 typedef struct {
@@ -54,16 +62,18 @@ typedef struct {
     LayerEffects fx;
 } Constants;
 
-_Static_assert(sizeof(LayerEffects) == 176 && offsetof(LayerEffects, flags) == 0 &&
+_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 116 && offsetof(CanvasPass, op) == 20, "filter ABI");
+_Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0 &&
                offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
                offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
                offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
                offsetof(LayerEffects, correction) == 64 && offsetof(LayerEffects, hue) == 80 &&
                offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
                offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
-               offsetof(LayerEffects, key_adjust) == 160, "layer effects ABI");
+               offsetof(LayerEffects, key_adjust) == 160 && offsetof(LayerEffects, corners) == 176 &&
+               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 288, "layer effects ABI");
 
-_Static_assert(sizeof(Constants) == 304 && sizeof(Constants) % 16 == 0 &&
+_Static_assert(sizeof(Constants) == 480 && sizeof(Constants) % 16 == 0 &&
                offsetof(Constants, dst) == 0 && offsetof(Constants, crop) == 16 &&
                offsetof(Constants, color) == 32 && offsetof(Constants, canvas) == 48 &&
                offsetof(Constants, radius) == 56 && offsetof(Constants, opacity) == 60 &&
@@ -75,7 +85,7 @@ _Static_assert(sizeof(Constants) == 304 && sizeof(Constants) % 16 == 0 &&
                offsetof(Constants, filter) == 104 && offsetof(Constants, transfer) == 108 &&
                offsetof(Constants, src) == 112 && offsetof(Constants, size) == 120 &&
                offsetof(Constants, fx) == 128, "Shader Model 5 constants");
-_Static_assert(sizeof(Layer) == 288 && offsetof(Layer, fx) == 112 && sizeof(Output) == 56 &&
+_Static_assert(sizeof(Layer) == 464 && offsetof(Layer, fx) == 112 && sizeof(Output) == 56 &&
                sizeof(Plan) == 48 && sizeof(Stats) == 48, "D3D11 ABI");
 
 typedef struct {
@@ -101,7 +111,8 @@ typedef struct {
     ID3D11BlendState *blend[7];
     ID3D11SamplerState *sampler;
     ID3D11Buffer *constants;
-    Views canvas, scaled;
+    Views canvas, scaled, filters[3];
+    DXGI_FORMAT filter_format;
     Timing queue[MAX_FRAMES];
     uint64_t completed;
     Stats stats;
@@ -332,6 +343,7 @@ static void destroy(Engine *e) {
     }
     release_views(&e->canvas);
     release_views(&e->scaled);
+    for (unsigned i = 0; i < 3; ++i) release_views(&e->filters[i]);
     if (e->constants) ID3D11Buffer_Release(e->constants);
     if (e->sampler) ID3D11SamplerState_Release(e->sampler);
     for (unsigned i = 0; i < 7; ++i) {
@@ -449,7 +461,27 @@ int32_t blood_d3d11_last_stats(uint32_t slot, uint32_t gen, Stats *out) {
     return e ? 0 : ENGINE;
 }
 
-static int draw(Engine *e, Constants *u, Views *input, Views *target, unsigned ps, unsigned blend) {
+static int prepare_filters(Engine *e, const CanvasPool *pool) {
+    for (unsigned i = 0; i < 3; ++i) {
+        UINT w = pool->width[i], h = pool->height[i];
+        /* A resize retires the previous users. Same-sized frames stay asynchronous. */
+        if (e->filters[i].resource && (w != e->filters[i].width || h != e->filters[i].height)) {
+            int rc = collect(e, e->stats.submissions, TRUE);
+            if (rc) return rc;
+        }
+        if (!w || !h) {
+            if (e->filters[i].resource) release_views(&e->filters[i]);
+            continue;
+        }
+        if (!e->filter_format) e->filter_format = can_render(e->device, DXGI_FORMAT_R16G16B16A16_FLOAT)
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        int rc = scratch(e, &e->filters[i], w, h, e->filter_format);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int draw(Engine *e, Constants *u, Views *input, Views *base, Views *target, unsigned ps, unsigned blend) {
     ID3D11DeviceContext *c = e->context;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ID3D11DeviceContext_Map(c, (ID3D11Resource *)e->constants, 0,
@@ -458,6 +490,7 @@ static int draw(Engine *e, Constants *u, Views *input, Views *target, unsigned p
     ID3D11DeviceContext_Unmap(c, (ID3D11Resource *)e->constants, 0);
     unsigned plane = ps == PS_UV;
     D3D11_VIEWPORT vp = {0, 0, (float)(target->width >> plane), (float)(target->height >> plane), 0, 1};
+    if (ps == PS_LAYER) { vp.Width = u->canvas[0]; vp.Height = u->canvas[1]; }
     ID3D11DeviceContext_RSSetViewports(c, 1, &vp);
     ID3D11DeviceContext_OMSetRenderTargets(c, 1, &target->rtv[plane], NULL);
     ID3D11DeviceContext_OMSetBlendState(c, ps == PS_LAYER ? e->blend[blend] : NULL, NULL, UINT_MAX);
@@ -465,10 +498,11 @@ static int draw(Engine *e, Constants *u, Views *input, Views *target, unsigned p
                                                                 : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(c, ps == PS_LAYER ? e->layer : e->full, NULL, 0);
     ID3D11DeviceContext_PSSetShader(c, e->ps[ps], NULL, 0);
-    ID3D11DeviceContext_PSSetShaderResources(c, 0, 2, input->srv);
+    ID3D11ShaderResourceView *textures[3] = {input->srv[0], input->srv[1], base ? base->srv[0] : NULL};
+    ID3D11DeviceContext_PSSetShaderResources(c, 0, 3, textures);
     ID3D11DeviceContext_Draw(c, ps == PS_LAYER ? 4 : 3, 0);
-    ID3D11ShaderResourceView *empty[2] = {NULL, NULL};
-    ID3D11DeviceContext_PSSetShaderResources(c, 0, 2, empty);
+    ID3D11ShaderResourceView *empty[3] = {0};
+    ID3D11DeviceContext_PSSetShaderResources(c, 0, 3, empty);
     ID3D11DeviceContext_OMSetRenderTargets(c, 0, NULL, NULL);
     ++e->stats.draws;
     ++e->stats.last_draws;
@@ -476,7 +510,8 @@ static int draw(Engine *e, Constants *u, Views *input, Views *target, unsigned p
 }
 
 static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layers, size_t count,
-                     Views *inputs) {
+                     const CanvasPass *stages, size_t stage_count, Views *inputs) {
+    size_t next = 0;
     float sx = (float)p->width / (float)p->logical_width;
     float sy = (float)p->height / (float)p->logical_height;
     ID3D11DeviceContext_ClearRenderTargetView(e->context, canvas->rtv[0], p->background);
@@ -504,7 +539,34 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
         u.fx.width *= sx < sy ? sx : sy;
         u.fx.offset_x *= sx;
         u.fx.offset_y *= sy;
-        int rc = draw(e, &u, &inputs[i], canvas, PS_LAYER, l->blend);
+        if (u.fx.flags & 512u) for (int j = 0; j < 4; ++j) u.fx.corners[j] *= sx < sy ? sx : sy;
+        Views *input = &inputs[i];
+        size_t first = next;
+        while (next < stage_count && stages[next].layer == i) {
+            const CanvasPass *p = &stages[next];
+            if (p->target >= 3 || p->base >= 3) return INVALID;
+            Views *target = &e->filters[p->target];
+            Views *base = next == first ? NULL : &e->filters[p->base];
+            if (input == target || base == target || !target->rtv[0] || (base && !base->srv[0]) ||
+                p->width > target->width || p->height > target->height) return INVALID;
+            Constants op = u;
+            op.dst[0] = op.dst[1] = 0;
+            op.dst[2] = op.canvas[0] = (float)p->width;
+            op.dst[3] = op.canvas[1] = (float)p->height;
+            op.crop[0] = op.crop[1] = 0;
+            op.crop[2] = op.crop[3] = op.opacity = 1;
+            op.radius = op.rotation = 0;
+            op.fx.flags = base ? 4096u : u.fx.flags & 64u;
+            if (base) memcpy(op.fx.stage, p->op, sizeof(p->op));
+            const float clear[4] = {0};
+            ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
+            int rc = draw(e, &op, input, base, target, PS_LAYER, 0);
+            if (rc) return rc;
+            input = target;
+            ++next;
+        }
+        if (((u.fx.flags & 1024u) != 0) != (next != first)) return INVALID;
+        int rc = draw(e, &u, input, NULL, canvas, PS_LAYER, l->blend);
         if (rc) return rc;
     }
     return 0;
@@ -536,24 +598,25 @@ static int outputs(Engine *e, Views *canvas, const Output *specs, size_t count, 
                 scaled->filter != o->filter || scaled->transfer != o->transfer) {
                 rc = scratch(e, image, o->width, o->height, canvas->format);
                 if (rc) return rc;
-                rc = draw(e, &u, canvas, image, PS_SCALE, 0);
+                rc = draw(e, &u, canvas, NULL, image, PS_SCALE, 0);
                 if (rc) return rc;
                 scaled = o;
                 ++e->stats.scale_passes;
             }
         }
         if (planar(o->format)) {
-            rc = draw(e, &u, image, &targets[i], PS_Y, 0);
-            if (!rc) rc = draw(e, &u, image, &targets[i], PS_UV, 0);
+            rc = draw(e, &u, image, NULL, &targets[i], PS_Y, 0);
+            if (!rc) rc = draw(e, &u, image, NULL, &targets[i], PS_UV, 0);
             if (targets[i].split) ++e->stats.split_outputs;
             else ++e->stats.native_planar_outputs;
-        } else rc = draw(e, &u, image, &targets[i], PS_RGB, 0);
+        } else rc = draw(e, &u, image, NULL, &targets[i], PS_RGB, 0);
         if (rc) return rc;
     }
     return 0;
 }
 
-static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl, const Output *specs,
+static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
+                  const CanvasPass *stages, size_t stage_count, const Output *specs,
                   size_t no, Views *inputs, Views *targets) {
     e->stats.last_draws = 0;
     if (p->path == 0) return 0;
@@ -609,7 +672,7 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl, cons
     ID3D11DeviceContext_VSSetConstantBuffers(c, 0, 1, &e->constants);
     ID3D11DeviceContext_PSSetConstantBuffers(c, 0, 1, &e->constants);
     ID3D11DeviceContext_PSSetSamplers(c, 0, 1, &e->sampler);
-    rc = composite(e, p, canvas, layers, nl, inputs);
+    rc = composite(e, p, canvas, layers, nl, stages, stage_count, inputs);
     if (!rc) rc = outputs(e, canvas, specs, no, targets);
     ID3D11DeviceContext_End(c, (ID3D11Asynchronous *)q->end);
     ID3D11DeviceContext_End(c, (ID3D11Asynchronous *)q->disjoint);
@@ -622,8 +685,10 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl, cons
 }
 
 int32_t blood_d3d11_execute(uint32_t slot, uint32_t gen, const Plan *plan,
-                            const Layer *layers, size_t nl, const Output *specs, size_t no,
+                            const Layer *layers, size_t nl, const CanvasPool *pool, const CanvasPass *stages,
+                            size_t stage_count, const Output *specs, size_t no,
                             uint64_t *fence, uint64_t *gpu_ns) {
+    if (!pool || (stage_count && !stages)) return INVALID;
     if (!plan || !fence || !gpu_ns || (nl && !layers) || (no && !specs) ||
         nl > SIZE_MAX / sizeof(Views) || no > SIZE_MAX / sizeof(Views) - nl) return INVALID;
     Views local[32] = {0};
@@ -634,7 +699,8 @@ int32_t blood_d3d11_execute(uint32_t slot, uint32_t gen, const Plan *plan,
     int rc = ENGINE;
     if (e) {
         blood_dxgi_lock_context();
-        rc = submit(e, plan, layers, nl, specs, no, views, views + nl);
+        rc = prepare_filters(e, pool);
+        if (!rc) rc = submit(e, plan, layers, nl, stages, stage_count, specs, no, views, views + nl);
         if (rc == GPU) ++e->stats.gpu_errors;
         *fence = e->stats.submissions;
         *gpu_ns = plan->path == 3 ? e->stats.last_gpu_ns : 0;

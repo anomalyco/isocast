@@ -151,11 +151,17 @@ priv fn recording_control(enc: std.json.Value, width: u32) -> codec.RateControl 
     let target = isocast.proto.number(enc, "bitrate_kbps", isocast.proto.number(enc, "target_kbps", fallback)).to_u32()
     let peak = isocast.proto.number(enc, "max_bitrate_kbps", isocast.proto.number(enc, "max_kbps", target.to_u64())).to_u32()
     match mode {
-        "cbr" => .Cbr { kbps: target },
+        "cbr" => .Vbr { target_kbps: target, max_kbps: target },
         "vbr" => .Vbr { target_kbps: target, max_kbps: peak },
         "qvbr" => .Qvbr { quality: q, max_kbps: peak },
         _ => .Quality { q },
     }
+}
+
+priv fn stream_control(st: isocast.proto.Stream) -> codec.RateControl {
+    let kbps = st.video_bitrate_kbps.to_u32()
+    if st.rate_control == "average" { .Vbr { target_kbps: kbps, max_kbps: kbps } }
+    else { .Cbr { kbps } }
 }
 
 priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.Rate) -> codec.VideoConfig {
@@ -166,7 +172,8 @@ priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.R
         if stream_hevc(setup) { c.codec = .Hevc; c.profile = 0 }
         c.width = st.width
         c.height = st.height
-        c.control = .Cbr { kbps: st.video_bitrate_kbps.to_u32() }
+        c.control = if isocast.proto.get(setup.raw, "stream").is_object() { stream_control(st) }
+            else { .Vbr { target_kbps: st.video_bitrate_kbps.to_u32(), max_kbps: st.video_bitrate_kbps.to_u32() } }
         c.keyint = st.keyint_sec * setup.canvas.fps
         c.latency = .UltraLow
     } else {
@@ -266,4 +273,30 @@ priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoc
     codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations }) ?? fail fault("${Host.label(.Video)} retry")
     e.restarted = code
     e.synthetic = synthetic
+}
+
+test "stream rate_control selects CBR or VBR without padding recordings or streamless replay" {
+    let raw = isocast.proto.parse_json(r##"{"version":1,"name":"Rate","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"c","kind":"color","color":"#204080"}],"scenes":[{"id":"s","items":[{"source":"c"}]}],"stream":{"service":"custom","server":"rtmp://127.0.0.1:1935/live","video_bitrate_kbps":6000,"keyframe_interval_seconds":2}}"##)?
+    let rate = mediatime.Rate.new(30, 1)?
+    let setup = isocast.proto.from_setup(raw)?
+    let rec = video_config(setup, false, rate)
+    let cbr = video_config(setup, true, rate)
+    assert rec.control is .Quality { .. }
+    assert cbr.control == codec.RateControl.Cbr { kbps: 6000 }
+    assert cbr.keyint == 60 && cbr.latency == .UltraLow && rec != cbr
+    let avg_raw = isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":{"rate_control":"average"}}"#)?)
+    let avg_setup = isocast.proto.from_setup(avg_raw)?
+    let vbr = video_config(avg_setup, true, rate)
+    assert vbr.control == codec.RateControl.Vbr { target_kbps: 6000, max_kbps: 6000 }
+    assert different_video(setup.stream, avg_setup.stream)
+    let explicit = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":{"rate_control":"constant"}}"#)?))?
+    assert !different_video(setup.stream, explicit.stream)
+    let disabled = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":{"enabled":false}}"#)?))?
+    assert video_config(disabled, true, rate).control == codec.RateControl.Cbr { kbps: 6000 }
+    let replay_only = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":null,"recording":{"replay":{"seconds":5}}}"#)?))?
+    assert video_config(replay_only, true, rate).control == codec.RateControl.Vbr { target_kbps: 6000, max_kbps: 6000 }
+    let cbr_rec = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"recording":{"program":{"encoder":{"rate_control":"cbr","bitrate_kbps":6000}}}}"#)?))?
+    let cbr_rec_cfg = video_config(cbr_rec, false, rate)
+    assert cbr_rec_cfg.control == codec.RateControl.Vbr { target_kbps: 6000, max_kbps: 6000 }
+    assert cbr_rec_cfg != cbr && cbr_rec_cfg == vbr
 }

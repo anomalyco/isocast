@@ -35,21 +35,223 @@ priv fn animated(setup: isocast.proto.Setup, animations: std.json.Value, key: st
     default_value
 }
 
+// All channels of a shape use the same sampled time. Scenes, previews
+// and filtered source views share the frame index; stills use frame zero.
+@derive(Copy)
+priv struct FilterTime { clock: f64, shown: f64 }
+priv struct FirstDraw { id: str, slot: u64 }
+
+priv fn filter_time(setup: isocast.proto.Setup, id: str, slot: u64, starts: Vec<FirstDraw>) -> FilterTime {
+    let first = 0u64
+    for row in starts { if row.id == id { first = row.slot; break } }
+    let fps = std.num.max(1u32, setup.canvas.fps).to_f64()
+    FilterTime { clock: slot.to_f64()/fps, shown: slot.saturating_sub(first).to_f64()/fps }
+}
+
+priv fn mask_progress(a: std.json.Value, time: FilterTime) -> Option<f32> {
+    let elapsed = if isocast.proto.text(a, "start", "") == "clock" { time.clock } else { time.shown }
+    // Quantize once to the engine's nanosecond clock. A frame exactly on
+    // a loop boundary must not sample the end of the previous iteration.
+    let local = (elapsed*1e9).round() - (isocast.proto.get(a, "delay_ms").as_f64() ?? 0.0)*1e6
+    let duration = isocast.proto.number(a, "duration_ms", 0).to_f64()*1e6
+    let runs = isocast.proto.get(a, "iterations")
+    let infinite = (runs.as_str() ?? "") == "infinite"
+    let count = std.num.max(0.0, runs.as_f64() ?? 1.0)
+    let fill = isocast.proto.text(a, "fill", "both")
+    let cycle: f64 = 0.0
+    let t: f64 = 0.0
+    if local < 0.0 {
+        if fill != "both" && fill != "backwards" { return .None }
+    } else if duration == 0.0 || (!infinite && local >= duration*count) {
+        if fill != "both" && fill != "forwards" { return .None }
+        if infinite { t = 1.0 }
+        else if count > 0.0 {
+            cycle = count.ceil()-1.0
+            t = count-cycle
+        }
+    } else {
+        cycle = (local/duration).floor()
+        t = (local-cycle*duration)/duration
+    }
+    let odd = cycle - 2.0*(cycle*0.5).floor() >= 1.0
+    let reverse = match isocast.proto.text(a, "direction", "") {
+        "reverse" => true, "alternate" => odd, "alternate_reverse" => !odd, _ => false,
+    }
+    .Some((if reverse { 1.0-t } else { t }).to_f32().clamp(0.0, 1.0))
+}
+
+// Scale the unit-time spring by its settling time (1/1000 envelope).
+priv fn mask_spring(spec: std.json.Value, t: f32) -> f32 {
+    if t <= 0.0 || t >= 1.0 { return t }
+    let k = effect_number(spec, "stiffness", 0.000001, 1e12, 170.0).to_f64()
+    let c = effect_number(spec, "damping", 0.000001, 1e12, 26.0).to_f64()
+    let mass = effect_number(spec, "mass", 0.000001, 1e12, 1.0).to_f64()
+    let omega = (k/mass).sqrt()
+    let zeta = c/(2.0*(k*mass).sqrt())
+    let seconds = if zeta < 0.999999 {
+        (1000.0/(1.0-zeta*zeta).sqrt()).ln()/(zeta*omega)
+    } else if zeta <= 1.000001 {
+        9.233413476451586/omega
+    } else {
+        let fast = omega*(zeta + (zeta*zeta-1.0).sqrt())
+        let slow = (k/mass)/fast
+        (1000.0*fast/(fast-slow)).ln()/slow
+    }
+    let s = std.num.clamp(seconds, 0.001, 10.0)
+    layout.Easing.Spring { stiffness: (k*s*s).to_f32(), damping: (c*s).to_f32(), mass: mass.to_f32() }.sample(t)
+}
+
+priv fn mask_ease(spec: std.json.Value, t: f32) -> f32 {
+    if spec.is_object() {
+        let points = isocast.proto.items(isocast.proto.get(spec, "cubic_bezier"))
+        if points.len() == 4 {
+            let v = [0.0f32; 4]
+            for i in 0..4 { v[i] = (points[i].as_f64() ?? 0.0).to_f32() }
+            return layout.Easing.CubicBezier(v[0], v[1], v[2], v[3]).sample(t)
+        }
+        let steps = isocast.proto.number(spec, "steps", 0).to_f32()
+        if steps > 0.0 {
+            let pos = isocast.proto.text(spec, "position", "end")
+            let jump = (t*steps).to_f64().floor().to_f32()
+            if pos == "both" || pos == "start" { jump += 1.0 }
+            let n = match pos { "both" => steps+1.0, "none" => std.num.max(steps-1.0, 1.0f32), _ => steps }
+            return std.num.min(jump/n, 1.0f32)
+        }
+        let spring = isocast.proto.get(spec, "spring")
+        if spring.is_object() { return mask_spring(spring, t) }
+    }
+    let u = 1.0f32-t
+    match spec.as_str() ?? "" {
+        "linear" => t, "ease_in" => t*t*t, "ease_out" => 1.0-u*u*u,
+        _ => if t < 0.5 { 4.0*t*t*t } else { 1.0-4.0*u*u*u },
+    }
+}
+
+priv fn mask_channel(row: std.json.Value, key: str, corner: u64) -> Option<f32> {
+    let value = isocast.proto.get(row, key)
+    if key == "radius" && value.len() == 4 && value.is_array() {
+        value = (value.at_view(corner) ?? return .None).to_owned()
+    }
+    let n = (value.as_f64() ?? return .None).to_f32()
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+// Each property has its own previous and next stop. Missing endpoints
+// inherit the running value from earlier animations, including during fill.
+priv fn mask_number(row: std.json.Value, animations: Vec<std.json.Value>, time: FilterTime, key: str,
+    corner: u64, fallback: f32) -> f32 {
+    let value = mask_channel(row, key, corner) ?? fallback
+    for a in animations {
+        let t = mask_progress(a, time) ?? continue
+        let curve = isocast.proto.get(a, "easing")
+        let from = value
+        let to = value
+        let start = 0.0f32
+        let end = 1.0f32
+        let found = false
+        let frames = isocast.proto.get(a, "frames")
+        if frames is .List { items: rows } {
+            for i in 0..rows.len() {
+                let v = mask_channel(rows.get(i), key, corner) ?? continue
+                let at = effect_number(rows.get(i), "at", 0.0, 1.0, 0.0)
+                found = true
+                if at > t { end = at; to = v; break }
+                start = at
+                from = v
+                curve = rows.get(i).get("easing") ?? isocast.proto.get(a, "easing")
+            }
+        }
+        if !found { continue }
+        if end <= start { value = from; continue }
+        let u = mask_ease(curve, (t-start)/(end-start))
+        value = from+(to-from)*u
+    }
+    value
+}
+
+priv fn shape_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> compositor.FilterPass {
+    let a = isocast.proto.items(isocast.proto.get(f, "animations"))
+    let radii = [0.0f32; 4]
+    for k in 0..4 { radii[k] = mask_number(f, a, time, "radius", k, 0.0) }
+    let shape = match isocast.proto.text(f, "shape", "rectangle") {
+        "circle" => compositor.Shape.Circle, "ellipse" => compositor.Shape.Ellipse,
+        "polygon" => compositor.Shape.Polygon, "star" => compositor.Shape.Star,
+        "heart" => compositor.Shape.Heart, _ => compositor.Shape.Rectangle,
+    }
+    let combine = match isocast.proto.text(f, "combine", "intersect") {
+        "add" => compositor.Combine.Add, "subtract" => compositor.Combine.Subtract, _ => compositor.Combine.Intersect,
+    }
+    compositor.FilterPass.shape(size, compositor.ShapeMask {
+        shape, combine, radius: radii, invert: isocast.proto.flag(f, "invert", false),
+        x: mask_number(f, a, time, "x", 0, 0.5), y: mask_number(f, a, time, "y", 0, 0.5),
+        width: mask_number(f, a, time, "width", 0, 0.8), height: mask_number(f, a, time, "height", 0, 0.8),
+        rotation_rad: item_rotation(mask_number(f, a, time, "rotation", 0, 0.0).to_f64()),
+        feather: mask_number(f, a, time, "feather", 0, 0.0),
+        inner_radius: mask_number(f, a, time, "inner_radius", 0, 0.5),
+        sides: isocast.proto.dimension(f, "sides", 6), points: isocast.proto.dimension(f, "points", 5),
+    })
+}
+
+priv fn crop_edge(f: std.json.Value, name: str) -> i64 {
+    std.num.clamp(isocast.proto.get(f, name).as_i64() ?? 0, -2147483648, 2147483647)
+}
+
+priv fn crop_pass(f: std.json.Value, size: [u32; 2]) -> compositor.FilterPass {
+    let area = isocast.proto.get(f, "area")
+    if area.is_object() {
+        let x = crop_edge(area, "x")
+        let y = crop_edge(area, "y")
+        let w = isocast.proto.dimension(area, "width", 0).to_i64()
+        let h = isocast.proto.dimension(area, "height", 0).to_i64()
+        return compositor.FilterPass.crop_pad(size, x, y, if w == 0 { size[0].to_i64()-x } else { w },
+            if h == 0 { size[1].to_i64()-y } else { h })
+    }
+    let x = crop_edge(f, "left")
+    let y = crop_edge(f, "top")
+    compositor.FilterPass.crop_pad(size, x, y, size[0].to_i64()-x-crop_edge(f, "right"),
+        size[1].to_i64()-y-crop_edge(f, "bottom"))
+}
+
+priv fn scaling_pass(f: std.json.Value, size: [u32; 2]) -> Option<compositor.FilterPass> {
+    let w = isocast.proto.dimension(f, "width", 0)
+    let h = isocast.proto.dimension(f, "height", 0)
+    if w == 0 || h == 0 {
+        let aspect = isocast.proto.text(f, "aspect", "").split_once(":") ?? return .None
+        let x = std.num.parse_f64(aspect.before.trim()) ?? return .None
+        let y = std.num.parse_f64(aspect.after.trim()) ?? return .None
+        if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 { return .None }
+        h = size[1]
+        w = std.num.clamp((h.to_f64()*x/y).round(), 1.0, 8192.0).to_u32()
+    }
+    if w == size[0] && h == size[1] { return .None }
+    let method = match isocast.proto.text(f, "scale_filter", "bicubic") {
+        "point" => compositor.Resample.Point, "bilinear" => compositor.Resample.Bilinear,
+        "lanczos" => compositor.Resample.Lanczos, "area" => compositor.Resample.Area, _ => compositor.Resample.Bicubic,
+    }
+    .Some(compositor.FilterPass.scaling(size, w, h, method, isocast.proto.flag(f, "undistort", false)))
+}
+
 priv fn nested(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: str,
-    box: compositor.Rect, slot: u64, opacity: f32, live: Vec<LivePicture>, clips: Vec<Clip>) {
+    box: compositor.Rect, slot: u64, opacity: f32, live: Vec<LivePicture>, clips: Vec<Clip>, view: View) {
     let at = setup.scenes.find_index { v => v.id == name } ?? return
     let sx = box.width.to_f64()/setup.canvas.width.to_f64()
     let sy = box.height.to_f64()/setup.canvas.height.to_f64()
-    for it in setup.scenes[at].items {
-        if !it.visible { continue }
+    for row in 0..setup.scenes[at].items.len() {
+        let it = setup.scenes[at].items[row]
+        if !it.visible || it.w <= 0.0 || it.h <= 0.0 { continue }
         let x = it.x+animated(setup, it.animations, "x", slot, 0.0)
         let y = it.y+animated(setup, it.animations, "y", slot, 0.0)
-        let rect = compositor.Rect.new(box.x+(x*sx).to_f32(), box.y+(y*sy).to_f32(), (it.w*sx).to_f32(), (it.h*sy).to_f32())
+        let base = compositor.Rect.new(box.x+(x*sx).to_f32(), box.y+(y*sy).to_f32(), (it.w*sx).to_f32(), (it.h*sy).to_f32())
+        let rect = transformed_box(it, base)
+        if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 { continue }
         for src in setup.sources {
             if src.id == it.source {
                 let start = scene.layers.len()
-                raw_layer(mut scene, setup, src, rect, slot, opacity*it.opacity.to_f32(), it.corner_radius.to_f32(), live, clips)
-                place_picture(mut scene, start, it, src, rect, item_transform(it), .Normal)
+                let scale = std.num.min(rect.width.to_f64()/it.w, rect.height.to_f64()/it.h)
+                raw_layer(mut scene, setup, src, rect, slot, opacity*it.opacity.to_f32(), (scale*it.corner_radius).to_f32(), live, clips)
+                let spec = item_placement(setup, at, "", row, setup.scenes[at].items.len(), it)
+                place_picture(mut scene, start, it, src, base, rect, item_transform(it), .Normal, spec,
+                    view_time(setup, src.id, slot, view, live))
             }
         }
     }
@@ -57,18 +259,9 @@ priv fn nested(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: st
 
 priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
     rect: compositor.Rect, index: u64, opacity: f32, radius: f32, live: Vec<LivePicture>, clips: Vec<Clip>) {
-    let area = rect
     for f in isocast.proto.items(src.filters) {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
-        if kind == "shape_mask" && isocast.proto.text(f, "shape", "rectangle") == "rectangle" {
-            let a = isocast.proto.get(f, "animations")
-            let w = animated(setup, a, "width", index, isocast.proto.get(f, "width").as_f64() ?? 1.0)
-            let h = animated(setup, a, "height", index, isocast.proto.get(f, "height").as_f64() ?? 1.0)
-            let width = area.width*std.num.clamp(w, 0.0, 1.0).to_f32()
-            let height = area.height*std.num.clamp(h, 0.0, 1.0).to_f32()
-            if width == 0.0 || height == 0.0 { return }
-            area = compositor.Rect.new(area.x+(area.width-width)*0.5, area.y+(area.height-height)*0.5, width, height)
-        }
         if kind != "source_mask" { continue }
         // A white fill multiplied by a grayscale mask over black is the
         // mask itself. An unavailable mask is transparent, even if inverted.
@@ -77,14 +270,248 @@ priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
         if fill.r != 1.0 || fill.g != 1.0 || fill.b != 1.0 || isocast.proto.flag(f, "invert", false) { return }
         let matte = isocast.proto.text(f, "mask_scene", "")
         if !matte.is_empty() {
-            nested(mut scene, setup, matte, area, index, opacity, live, clips)
+            nested(mut scene, setup, matte, rect, index, opacity, live, clips, View { width: src.width, height: src.height })
         } else {
             let name = isocast.proto.text(f, "mask_source", "")
             for mask in setup.sources {
-                if mask.id == name { raw_layer(mut scene, setup, mask, area, index, opacity, radius, live, clips) }
+                if mask.id == name && filter_problem(mask, live.any { v => v.id == mask.id && too_large([v.surface.width, v.surface.height]) }) == 0 {
+                    raw_layer(mut scene, setup, mask, rect, index, opacity, radius, live, clips)
+                }
             }
         }
         return
     }
-    raw_layer(mut scene, setup, src, area, index, opacity, radius, live, clips)
+    raw_layer(mut scene, setup, src, rect, index, opacity, radius, live, clips)
+}
+
+test "shape channels have independent stops, direction, delay, easing and fill" {
+    let row = isocast.proto.parse_json(r#"{"kind":"shape_mask","shape":"star","points":7,"x":0.1,
+        "radius":[1,2,3,4],"animations":[
+        {"duration_ms":1000,"easing":"linear","start":"clock","iterations":"infinite","direction":"alternate",
+         "frames":[{"at":0,"width":0.25,"rotation":0,"radius":0},{"at":1,"width":0.75,"rotation":180,
+                    "radius":[4,8,12,16],"inner_radius":0.25,"feather":12}]},
+        {"duration_ms":1000,"delay_ms":-250,"easing":"linear","frames":[{"at":0.5,"x":0.7}]},
+        {"duration_ms":1000,"fill":"none","delay_ms":500,"frames":[{"at":0,"y":0.2}]}
+    ]}"#)?
+    let p = shape_pass(row, [200, 100], FilterTime { clock: 1.5, shown: 0.0 })
+    assert (p.a[0]-80.0).abs() < 0.001 && p.a[1] == 50.0 && p.a[2] == 50.0 && p.a[3] == 40.0
+    assert p.b[0].abs() < 0.00001 && p.b[1] == 1.0 && p.b[2] == 4.0
+    assert p.c[0] == 2.0 && p.c[1] == 4.0 && p.c[2] == 6.0 && p.c[3] == 8.0
+    assert p.d[0] == 7.0 && p.d[1] == 0.375 && p.d[2] == 6.0
+    let a = isocast.proto.parse_json(r#"{"duration_ms":1000,"iterations":2.25,"direction":"alternate_reverse"}"#)?
+    assert mask_progress(a, FilterTime { clock: 0.0, shown: 4.0 }) == .Some(0.75)
+    let cycle = isocast.proto.parse_json(r#"{"duration_ms":1005,"iterations":"infinite"}"#)?
+    assert mask_progress(cycle, FilterTime { clock: 0.0, shown: 1.005 }) == .Some(0.0)
+    assert mask_ease(.Null, 0.25) == 0.0625
+    assert mask_ease(isocast.proto.parse_json(r#"{"steps":3,"position":"both"}"#)?, 0.4) == 0.5
+    assert mask_ease(isocast.proto.parse_json(r#"{"cubic_bezier":[0,0,1,1]}"#)?, 0.6) > 0.5999
+    assert mask_ease(isocast.proto.parse_json(r#"{"spring":{}}"#)?, 0.75) > 0.95
+}
+
+test "clock and first-draw masks, crop, aspect, scroll, item crop and filtered ISO use their own spaces" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "recording":{"iso":{"filtered":true}},
+        "sources":[{"id":"a","kind":"color","color":"#fff","width":120,"height":60,"filters":[
+        {"kind":"crop_pad","area":{"x":-10,"y":10,"width":0,"height":0}},
+        {"kind":"scaling","aspect":" 3 : 2 ","undistort":true},
+        {"kind":"scroll","width":60,"horizontal_speed":15,"vertical_speed":-10},
+        {"kind":"shape_mask","shape":"ellipse","animations":[
+            {"duration_ms":2000,"easing":"linear","start":"clock","frames":[{"at":0,"x":0},{"at":1,"x":1}]},
+            {"duration_ms":2000,"easing":"linear","start":"shown","frames":[{"at":0,"y":0},{"at":1,"y":1}]}]}]}],
+        "scenes":[{"id":"main","items":[{"source":"a","crop":{"left":10},"fit":"contain","align":"right"}]}]}"##)?
+    let mix = Dissolve {}
+    let first = program(mut mix, setup, Demand {}, 0, 30, [], [], [])
+    let a = first.layers[0]
+    assert a.passes.len() == 4 && a.passes[0].a[0] == 130.0 && a.passes[0].a[1] == 50.0
+    assert a.passes[1].a[0] == 75.0 && a.passes[1].a[2] < 0.58 && a.passes[1].head[3] == 2.0
+    assert a.passes[2].head[1] == 75.0 && a.passes[2].a[2] == 0.0
+    assert a.passes[3].a[0] == 30.0 && a.passes[3].a[1] == 0.0
+    assert a.dst_rect.x == 100.0 && (a.dst_rect.width-100.0).abs() < 0.001
+    let next = program(mut mix, setup, Demand {}, mediatime.TICKS_PER_SEC.to_i64(), 60, [], [], [])
+    assert next.layers[0].passes[3].a[1] == 25.0 && next.layers[0].passes[3].a[0] == 60.0
+    assert next.layers[0].passes[2].a[2] == 0.8 && next.layers[0].passes[2].a[3] == 0.8
+    let iso = compose(setup, Demand { running: true, record: true }, 30, View { source: "a", width: 120, height: 60 }, [], [])
+    assert iso.layers[0].passes[3].a[0] == 30.0 && iso.layers[0].dst_rect.x == 0.0
+    let covered = program(mut mix, setup, Demand { covered: true, epoch: 2 }, 0, 61, [], [], [])
+    assert covered.layers.is_empty() && mix.starts.len() == 1
+}
+
+test "a late program item starts its own masks unless a filtered ISO is already drawing it" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "recording":{"iso":{"enabled":true,"sources":["a"],"filtered":true}},
+        "sources":[{"id":"a","kind":"color","color":"#fff","width":200,"height":100,"filters":[
+            {"kind":"scroll","horizontal_speed":25}]},
+            {"id":"b","kind":"color","color":"#fff","width":200,"height":100,"filters":[
+            {"kind":"scroll","horizontal_speed":25}]}],
+        "scenes":[{"id":"empty","items":[]},{"id":"s","items":[{"source":"a"},{"source":"b"}]}]}"##)?
+    let mix = Dissolve {}
+    let d = Demand { running: true, record: true }
+    let _ = program(mut mix, setup, d, 0, 0, [], [], [])
+    d.scene = 1
+    let scene = program(mut mix, setup, d, mediatime.TICKS_PER_SEC.to_i64(), 30, [], [], [])
+    let iso = compose(setup, d, 30, View { width: 200, height: 100, source: "a" }, [], [])
+    assert scene.layers[0].passes[0].a[2] == 0.875 && scene.layers[1].passes[0].a[2] == 0.0
+    assert iso.layers[0].passes[0].a[2] == scene.layers[0].passes[0].a[2]
+}
+
+test "a shown mask waits for a current picture and a clock mask keeps its phase" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":100,"height":50,"fps":30},
+        "sources":[{"id":"a","kind":"camera","filters":[{"kind":"shape_mask","animations":[
+        {"start":"shown","duration_ms":2000,"easing":"linear","frames":[{"at":0,"x":0},{"at":1,"x":1}]},
+        {"start":"clock","duration_ms":2000,"easing":"linear","frames":[{"at":0,"y":0},{"at":1,"y":1}]}]}]}],
+        "scenes":[{"id":"s","items":[{"source":"a"}]}]}"#)?
+    let mix = Dissolve {}
+    let d = Demand { epoch: 2 }
+    let frame_a = LivePicture { id: "a", surface: frame.SurfaceDesc {
+        width: 100, height: 50, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(1, 0, 1), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } } }
+    assert program(mut mix, setup, d, 0, 0, [LivePicture { id: "a", surface: frame_a.surface.clone() }], [], []).layers.is_empty()
+    assert mix.starts.is_empty()
+    frame_a.surface.epoch = 2
+    let pic = program(mut mix, setup, d, mediatime.TICKS_PER_SEC.to_i64(), 30, [frame_a], [], [])
+    assert pic.layers[0].passes[0].a[0] == 0.0 && pic.layers[0].passes[0].a[1] == 25.0
+}
+
+test "program, secondary and filtered feed use first draw across recording and Cover" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "vertical":{"width":100,"height":200,"recording":{"enabled":true}},
+        "sources":[{"id":"a","kind":"color","width":200,"height":100,"color":"#fff","filters":[
+            {"kind":"shape_mask","animations":[{"duration_ms":2000,"easing":"linear","start":"shown",
+            "frames":[{"at":0,"x":0},{"at":1,"x":1}]},{"duration_ms":4000,"easing":"linear","start":"clock",
+            "frames":[{"at":0,"y":0},{"at":1,"y":1}]}]}]}],
+        "scenes":[{"id":"main","items":[],"vertical":{"items":[{"source":"a"}]}},{"id":"both","items":[{"source":"a"}]}]}"##)?
+    let mix = Dissolve {}
+    let second = mediatime.TICKS_PER_SEC.to_i64()
+    let d = Demand { running: true, live: true }
+    let _ = program(mut mix, setup, d, second, 0, [], [], [])
+    let extra = View { width: 100, height: 200, canvas: "vertical" }
+    let feed = View { width: 200, height: 100, source: "a", filtered: .Some(true) }
+    let batch: Vec<LivePicture> = []
+    frame_times(mut batch, [FilterTrack { id: "a", source: 0 }])
+    d.record = true
+    let _ = program(mut mix, setup, d, 2*second, 0, batch, [], [])
+    let first = compose(setup, d, 0, extra, batch, [])
+    assert first.layers[0].passes[0].a[0] == 0.0 && first.layers[0].passes[0].a[1] == 25.0
+    d.scene = 1
+    let main = program(mut mix, setup, d, 3*second, 30, batch, [], [])
+    assert main.layers[0].passes[0].a[0] == 100.0
+    assert compose(setup, d, 30, feed, batch, []).layers[0].passes[0].a[0] == 100.0
+    d.covered = true
+    d.epoch = 2
+    assert program(mut mix, setup, d, 3*second+second/2, 45, [], [], []).layers.is_empty()
+    assert compose(setup, d, 45, feed, batch, []).layers.is_empty()
+    d.epoch = 3
+    d.covered = false
+    d.record = false
+    let back = program(mut mix, setup, d, 4*second, 90, batch, [], [])
+    assert back.layers[0].passes[0].a[0] == 200.0 && back.layers[0].passes[0].a[1] == 75.0
+    assert compose(setup, d, 90, extra, batch, []).layers[0].passes[0].a[0] == 200.0
+    d.record = true
+    let cut = program(mut mix, setup, d, 5*second, 0, batch, [], [])
+    assert cut.layers[0].passes[0].a[0] == 200.0 && cut.layers[0].passes[0].a[1] == 100.0
+}
+
+test "enabled skipped filters end mask runs; unavailable masks fail closed with a reason" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":100,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff","filters":[{"kind":"shape_mask"},
+            {"kind":"sharpen"},{"kind":"shape_mask","combine":"add"},{"kind":"sharpen","enabled":false},
+            {"kind":"shape_mask","combine":"add"}]},
+            {"id":"b","kind":"color","color":"#fff","filters":[{"kind":"image_mask"}]},
+            {"id":"c","kind":"color","color":"#fff","filters":[{"kind":"gradient_mask"}]},
+            {"id":"d","kind":"color","color":"#fff","filters":[{"kind":"image_mask","enabled":false}]},
+            {"id":"e","kind":"color","width":9000,"color":"#fff","filters":[{"kind":"shape_mask"}]}],
+        "scenes":[{"id":"s","items":[{"source":"a"},{"source":"b"},{"source":"c"},{"source":"d","opacity":0.5},{"source":"e"}]}]}"##)?
+    let view = View { width: 100, height: 100 }
+    let pic = compose(setup, Demand {}, 0, view, [], [])
+    let out = compositor.OutputSpec.new(1, 100, 100, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let p = compositor.plan(pic, [out], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert p.layers.len() == 2 && p.layers[0].passes.len() == 4
+    assert p.stages[2].op.head[0] == 4.0 && p.stages[3].base == p.stages[2].target && p.stages[4].base == p.stages[3].base
+    let feeds = Vec.new_linear<VideoFeed>()
+    provide { capture.Capture.Disabled } {
+        defer close_feeds(move feeds)
+        filter_inputs(mut feeds, setup)
+        assert feeds[0].filters.pending.changes.get_cloned("b") == .Some(IMAGE_MASK_HIDDEN)
+        assert feeds[0].filters.pending.changes.get_cloned("c") == .Some(GRADIENT_MASK_HIDDEN)
+        assert feeds[0].filters.pending.changes.get_cloned("e") == .Some(FILTER_TOO_LARGE)
+        assert input_problem(IMAGE_MASK_HIDDEN).contains("image_mask")
+        assert input_problem(GRADIENT_MASK_HIDDEN).contains("gradient_mask")
+    }
+}
+
+test "running shared source filters override ISO policy; explicit raw camera stays raw" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":160,"height":90,"fps":30},
+        "sources":[{"id":"a","kind":"color","color":"#fff","width":160,"height":90,"filters":[
+            {"kind":"crop_pad","left":16},{"kind":"shape_mask"},{"kind":"chroma_key"}]}],
+        "scenes":[{"id":"main","items":[{"source":"a"}]}],"recording":{"iso":{"filtered":false}}}"##)?
+    let view = View { source: "a", width: 160, height: 90 }
+    let d = Demand { running: true, record: true }
+    assert compose(setup, d, 1, view, [], []).layers[0].passes.is_empty()
+    view.filtered = .Some(true)
+    let shown = compose(setup, d, 1, view, [], [])
+    assert shown.layers[0].passes.len() == 3 && picture_size(shown.layers[0], setup.sources[0])[0] == 144
+    setup.recording.iso = isocast.proto.parse_json(r#"{"filtered":true}"#)?
+    view.filtered = .Some(false)
+    assert compose(setup, d, 1, view, [], []).layers[0].passes.is_empty()
+    view.filtered = .None
+    assert compose(setup, d, 1, view, [], []).layers[0].passes.len() == 3
+    d.covered = true
+    assert compose(setup, d, 1, view, [], []).layers.is_empty()
+}
+
+test "private filtered ISO keeps advancing when the covered program gets no live pictures" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":160,"height":90,"fps":30},
+        "recording":{"iso":{"enabled":true,"sources":["cam"],"filtered":true}},
+        "sources":[{"id":"cam","kind":"camera","filters":[{"kind":"scroll","horizontal_speed":40}]}],
+        "scenes":[{"id":"s","items":[{"source":"cam"}]}]}"##)?
+    let feeds = Vec.new_linear<VideoFeed>()
+    provide { capture.Capture.Disabled } {
+        defer close_feeds(move feeds)
+        reconcile_video(mut feeds, video_inputs(setup, false))
+        camera_policy(mut feeds, setup)
+        let view = View { source: "cam", width: 160, height: 90 }
+        let mix = Dissolve {}
+        let d = Demand { running: true, live: true }
+        let second = mediatime.TICKS_PER_SEC.to_i64()
+        sample_private(mut feeds, setup, d, second)
+        let _ = program(mut mix, setup, d, second, 0, pictures(feeds, d.epoch), [], [])
+        let pic = frame.SurfaceDesc { width: 160, height: 90, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(1, 0, 1), pts: 0, duration: 1, epoch: 2,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        d.covered = true
+        d.record = true
+        d.epoch = 2
+        feeds[0].last = .Some(pic.clone())
+        for n in 0..2 {
+            let due = second*(2+n.to_i64())
+            sample_private(mut feeds, setup, d, due)
+            let live = pictures(feeds, d.epoch)
+            assert program(mut mix, setup, d, due, n*30, [], [], []).layers.is_empty()
+            assert compose(setup, d, n*30, view, live, []).layers.is_empty()
+            let local = d.clone()
+            local.covered = false
+            let iso = compose(setup, local, n*30, view, live, [])
+            assert iso.layers[0].passes[0].a[2] == (if n == 0 { 0.0 } else { 0.75 })
+        }
+        d.covered = false
+        d.epoch = 3
+        pic.epoch = 3
+        feeds[0].last = .Some(pic.clone())
+        sample_private(mut feeds, setup, d, 4*second)
+        let back = program(mut mix, setup, d, 4*second, 60, pictures(feeds, d.epoch), [], [])
+        assert back.layers[0].passes[0].a[2] == 0.5
+
+        pic.width = 9000
+        feeds[0].last = .Some(pic.clone())
+        refresh_filter_sizes(mut feeds, setup)
+        assert feeds[0].filters.pending.changes.get_cloned("cam") == .Some(FILTER_TOO_LARGE)
+        let hidden = compose(setup, d, 61, view, pictures(feeds, d.epoch), [])
+        assert !hidden.layers[0].visible
+        feeds[0].filters.pending.sent.insert("cam", FILTER_TOO_LARGE)
+        pic.width = 160
+        feeds[0].last = .Some(pic.clone())
+        refresh_filter_sizes(mut feeds, setup)
+        assert feeds[0].filters.pending.changes.get_cloned("cam") == .Some(FILTER_RESTORED)
+    }
 }

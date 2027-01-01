@@ -1,0 +1,2386 @@
+/// Brokered sandboxed JavaScript `run` tool for `isocast-mcp`.
+///
+/// Spawns the disposable `isocast-run` helper with a cleared environment and
+/// zero OS capabilities beyond stdio/clock/scheduler, enforces an independent
+/// resident-memory ceiling on the helper, brokers up to 8 concurrent engine
+/// JSON-RPC calls (including owner-guarded `history_undo`) and `watch`-backed
+/// `isocast.wait(...)` operations on both Unix sockets and Windows named pipes,
+/// and honours MCP `notifications/cancelled` and stdin EOF without losing
+/// pipelined input.
+namespace isocast_mcp
+
+priv const RUN_MAX_CONCURRENT: u64 = 8
+priv const RUN_MAX_PENDING: u64 = 32
+priv const RUN_MAX_JSON_BYTES: u64 = 16 * 1024 * 1024
+priv const RUN_MAX_WAIT_SPEC_BYTES: u64 = 64 * 1024
+priv const RUN_MAX_CHILD_LINE: u64 = RUN_MAX_JSON_BYTES + 131072
+priv const RUN_MAX_CHILD_TX: u64 = 32 * 1024 * 1024
+// Measured 262-265 MiB peak on a legitimate 15.8 MiB call + 15.8 MiB reply +
+// 15.8 MiB return script (R6); 384 MiB preserves ~45% headroom while still
+// stopping runaway helpers hard.
+priv const RUN_MAX_CHILD_RSS_BYTES: u64 = 384 * 1024 * 1024
+priv const RUN_RSS_CHECK_NS: u64 = 25 * NS_PER_MS
+priv const RUN_RSS_ZERO_MAX: u64 = 4
+priv const RUN_MAX_LOG_BYTES: u64 = 64 * 1024
+priv const RUN_MAX_LOG_LINES: u64 = 500
+priv const RUN_GRACE_NS: u64 = 250 * NS_PER_MS
+priv const RUN_HARD_EXTRA_NS: u64 = 5000 * NS_PER_MS
+priv const RUN_POLL_ACTIVE_NS: u64 = 5 * NS_PER_MS
+priv const RUN_POLL_IDLE_NS: u64 = 20 * NS_PER_MS
+priv const RUN_MAX_WAIT_SECS: f64 = 300.0
+priv const RUN_LOG_TRUNCATED: str = "... (console output truncated)"
+
+/// Extract all valid `EventKind` names directly from `gen_index.blood`'s
+/// generated `TYPES_*` table (`type EventKind = "a" | "b" | ...`), eliminating
+/// any hand-copied list drift against `docs/openrpc.json` (S8).
+priv fn collect_openrpc_event_kinds() -> Vec<str> {
+    let out: Vec<str> = []
+    let c: u64 = 0
+    while c < TYPES_CHUNKS {
+        let chunk = types_chunk(c)
+        let bytes: [u8] = chunk
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+            if nl > pos {
+                let line = bytes[pos..nl]
+                if std.bytes.starts_with(line, "EventKind\t") {
+                    let marker: [u8] = "type EventKind = "
+                    let at = std.bytes.find(line, 0, line.len(), marker)
+                    if at < line.len() {
+                        let i = at + marker.len()
+                        while i < line.len() {
+                            let q1 = std.bytes.find_byte(line, i, line.len(), '"')
+                            if q1 >= line.len() { break }
+                            let q2 = std.bytes.find_byte(line, q1 + 1, line.len(), '"')
+                            if q2 >= line.len() { break }
+                            out.push(std.text.from_utf8_lossy(line[q1 + 1..q2]))
+                            i = q2 + 1
+                        }
+                        return out
+                    }
+                }
+            }
+            if nl >= bytes.len() { break }
+            pos = nl + 1
+        }
+        c += 1
+    }
+    out
+}
+
+/// Locate the `isocast-run` helper under `flavor`: optional `$ISOCAST_RUN`,
+/// then sibling `isocast-run` (`isocast-run.exe` on Windows) next to `self_path`.
+/// Never falls back to `$PATH` or the Rust `isocast` CLI.
+priv fn find_isocast_run_for(flavor: std.path.PathFlavor, self_path: Option<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if std.sys.Env.var_non_empty("ISOCAST_RUN") is .Some(p) {
+        return .Some(p.clone())
+    }
+    if self_path is .Some(self_p) {
+        if (try std.path.parent_in(flavor, self_p)) is .Ok(dir) {
+            if !dir.is_empty() {
+                let name = if flavor is .Windows { "isocast-run.exe" } else { "isocast-run" }
+                let sib = std.path.join_in(flavor, dir, name)
+                if std.sys.which_for(flavor, sib, .BinaryOnly) is .Some(found) {
+                    return .Some(found.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_isocast_run() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sp: Option<str> = match try std.sys.Process.self_path() {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
+    }
+    let path = find_isocast_run_for(std.path.host_flavor(), sp)
+    if sp is .Some(own) && path is .Some(candidate) {
+        if own == candidate { return .None }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own))) is .Ok(a)
+            && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))) is .Ok(b)
+            && a.inode != 0 && a.dev == b.dev && a.inode == b.inode
+        {
+            return .None
+        }
+    }
+    path
+}
+
+/// Extract all engine method names from `gen_index.blood`'s packed `METHODS_*` chunks.
+priv fn collect_openrpc_methods() -> Vec<str> {
+    let out: Vec<str> = []
+    let c: u64 = 0
+    while c < METHODS_CHUNKS {
+        let chunk = methods_chunk(c)
+        let bytes: [u8] = chunk
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+            if nl > pos {
+                let tab = std.bytes.find_byte(bytes, pos, nl, '\t')
+                if tab > pos {
+                    out.push(chunk[pos..tab].clone())
+                }
+            }
+            if nl >= bytes.len() { break }
+            pos = nl + 1
+        }
+        c += 1
+    }
+    out
+}
+
+priv fn is_known_openrpc_method(methods: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < methods.len() {
+        if methods[i] == name { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn run_format_timeout(timeout_secs: f64) -> str {
+    let tenths: u64 = (timeout_secs * 10.0 + 0.5).to_u64()
+    let whole: u64 = tenths / 10
+    let frac: u64 = tenths % 10
+    "${whole}.${frac}s"
+}
+
+priv fn build_run_init_line(code: str, timeout_ms: u64, methods: Vec<str>) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.with_capacity(code.len() + methods.len() * 20 + 128)
+    w.push_str("{\"op\":\"run\",\"code\":")
+    std.json.push_str(mut w, code)
+    w.push_str(",\"timeout_ms\":")
+    w.push_u64(timeout_ms)
+    w.push_str(",\"methods\":[")
+    let i: u64 = 0
+    while i < methods.len() {
+        if i > 0 { w.push_byte(',') }
+        std.json.push_str(mut w, methods[i])
+        i += 1
+    }
+    w.push_str("]}\n")
+    w
+}
+
+// =========================================================================
+// Non-Blocking Child Stdin TX Buffer (S6: zero `write_all` calls)
+// =========================================================================
+
+priv struct ChildTx {
+    pub buf: std.bytes.Bytes,
+    pub off: u64,
+    pub sens: bool,
+}
+
+priv fn child_tx_new() -> ChildTx {
+    ChildTx { buf: std.bytes.Bytes.with_capacity(4096), off: 0, sens: false }
+}
+
+priv fn child_tx_pending(tx: ChildTx) -> u64 {
+    if tx.off >= tx.buf.len() { 0 } else { tx.buf.len() - tx.off }
+}
+
+priv fn child_tx_clear(mut tx: ChildTx) {
+    if tx.sens {
+        tx.buf.zeroize()
+        tx.sens = false
+    }
+    tx.buf.clear()
+    tx.off = 0
+    if tx.buf.cap() > SHRINK_THRESHOLD {
+        tx.buf = std.bytes.Bytes.new()
+    }
+}
+
+priv fn child_tx_enqueue(mut tx: ChildTx, data: [u8], sensitive: bool) -> bool {
+    if tx.off > 0 && tx.off >= tx.buf.len() {
+        child_tx_clear(mut tx)
+    } else if tx.off >= SHRINK_THRESHOLD {
+        tx.buf.consume(tx.off)
+        tx.off = 0
+    }
+    if child_tx_pending(tx) + data.len() > RUN_MAX_CHILD_TX {
+        return false
+    }
+    if sensitive { tx.sens = true }
+    tx.buf.push_bytes(data)
+    true
+}
+
+/// Non-blocking flush to child stdin via `write_some`. Never drains stdout.
+/// Returns 0 = pending (WouldBlock), 1 = fully flushed, 2 = broken pipe / error.
+priv fn child_tx_flush(mut child: std.sys.IoChild, mut tx: ChildTx, mut progress: bool) -> u8 {
+    while tx.off < tx.buf.len() {
+        let r = try child.write_some(tx.buf.view_range(tx.off, tx.buf.len()))
+        match r {
+            .Ok(n) => {
+                if n == 0 { return 2 }
+                tx.off += n
+                progress = true
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return 0 }
+                if e.kind.is_interrupted() { continue }
+                return 2
+            },
+        }
+    }
+    child_tx_clear(mut tx)
+    1
+}
+
+priv fn enqueue_child_reply_ok(mut tx: ChildTx, call_id: u64, val_raw: [u8], sensitive: bool) -> bool {
+    let line = std.bytes.Bytes.with_capacity(val_raw.len() + 64)
+    line.push_str("{\"op\":\"reply\",\"id\":")
+    line.push_u64(call_id)
+    line.push_str(",\"ok\":true,\"value\":")
+    if val_raw.len() == 0 {
+        line.push_str("null")
+    } else {
+        line.push_bytes(val_raw)
+    }
+    line.push_str("}\n")
+    let ok = child_tx_enqueue(mut tx, line.view_of(), sensitive)
+    if sensitive { line.zeroize() }
+    ok
+}
+
+priv fn enqueue_child_reply_err(mut tx: ChildTx, scrub: Scrubber, call_id: u64, msg: str) -> bool {
+    let clean = scrubber_text(scrub, msg)
+    let line = std.bytes.Bytes.with_capacity(clean.len() + 64)
+    line.push_str("{\"op\":\"reply\",\"id\":")
+    line.push_u64(call_id)
+    line.push_str(",\"ok\":false,\"error\":")
+    std.json.push_str(mut line, clean)
+    line.push_str("}\n")
+    child_tx_enqueue(mut tx, line.view_of(), false)
+}
+
+// =========================================================================
+// Semantic JSON Equality, Wait Evaluation, and MCP Cancellation Poll (S7)
+// =========================================================================
+
+priv fn json_node_eq(a: std.json.DocNode, b: std.json.DocNode, depth: u64) -> bool {
+    if depth > 32 { return false }
+    if a.is_null() && b.is_null() { return true }
+    if a.as_bool() is .Some(ba) {
+        return b.as_bool() == .Some(ba)
+    }
+    if a.as_str() is .Some(sa) {
+        return b.as_str() == .Some(sa)
+    }
+    if a.as_f64() is .Some(fa) {
+        if b.as_f64() is .Some(fb) {
+            if a.as_i64() is .Some(ia) && b.as_i64() is .Some(ib) {
+                return ia == ib
+            }
+            if a.as_u64() is .Some(ua) && b.as_u64() is .Some(ub) {
+                return ua == ub
+            }
+            return fa == fb
+        }
+        return false
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        let ia = a.elems()
+        let ib = b.elems()
+        loop {
+            let ea = ia.next(a)
+            let eb = ib.next(b)
+            match (ea, eb) {
+                (.Some(va), .Some(vb)) => if !json_node_eq(va, vb, depth + 1) { return false },
+                (.None, .None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() { return false }
+        let it = a.fields()
+        while it.next(a) is .Some(f) {
+            let ks = f.key_str()
+            match b.get(ks) {
+                .Some(bv) => if !json_node_eq(f.value, bv, depth + 1) { return false },
+                .None => return false,
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Check whether `line` is an MCP `notifications/cancelled` targeting `active_id_raw`.
+priv fn is_cancel_notification_for(line: [u8], active_id_raw: [u8]) -> bool {
+    if active_id_raw.len() == 0 { return false }
+    let trimmed = std.bytes.trim_ascii(line)
+    if trimmed.len() == 0 || trimmed[0] != 0x7bu8 { return false }
+    let opts = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(trimmed, opts) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if root.get("id").is_some() { return false }
+    let .Some(mv) = root.get("method") else { return false }
+    if mv.as_str() != .Some("notifications/cancelled") { return false }
+    let .Some(pv) = root.get("params") else { return false }
+    if !pv.is_object() { return false }
+    let .Some(rid) = pv.get("requestId") else { return false }
+    let id_doc = std.json.Doc.parse_bytes_with(active_id_raw, opts) catch {
+        std.json.Bad { .. } => return false,
+    }
+    json_node_eq(rid, id_doc.root(), 0)
+}
+
+@derive(Copy, Eq)
+priv enum StdinCancel {
+    None,
+    Cancelled,
+    BrokenStdout,
+}
+
+/// R4: consume any matching `notifications/cancelled` already sitting in
+/// `mcp_in.queued` behind a previously queued request.
+priv fn mcp_stdin_take_queued_cancel(mut mcp_in: McpStdin, active_id_raw: [u8]) -> bool {
+    if active_id_raw.len() == 0 { return false }
+    let i = mcp_in.queue_head
+    let found = false
+    while i < mcp_in.queued.len() {
+        if !mcp_in.queued_oversized[i] && mcp_in.queued[i].len() > 0 {
+            if is_cancel_notification_for(mcp_in.queued[i].view_of(), active_id_raw) {
+                mcp_in.queued_bytes = std.u64.saturating_sub(mcp_in.queued_bytes, mcp_in.queued[i].len())
+                mcp_in.queued[i].zeroize()
+                mcp_in.queued[i].clear()
+                found = true
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Drain complete `\n`-delimited lines out of `mcp_in.buf` into `mcp_in.queued`
+/// (consuming matching cancels in place). Sets `queue_stalled = true` if a
+/// complete line could not fit in the queue, leaving it untouched in `mcp_in.buf`
+/// and NEVER discarding complete lines under the 4 MiB tail check (R3).
+priv fn drain_mcp_stdin_buf(
+    mut mcp_in: McpStdin,
+    active_id_raw: [u8],
+    mut cancelled: bool,
+    mut queue_stalled: bool,
+) {
+    loop {
+        let v = mcp_in.buf.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl >= v.len() { break }
+        if mcp_in.discarding {
+            if !mcp_stdin_push_oversized(mut mcp_in) {
+                queue_stalled = true
+                break
+            }
+            mcp_in.discarding = false
+            bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+            continue
+        }
+        if nl > MAX_STDIN_LINE {
+            if !mcp_stdin_push_oversized(mut mcp_in) {
+                queue_stalled = true
+                break
+            }
+            bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+            continue
+        }
+        let raw_line = v[0..nl]
+        if is_cancel_notification_for(raw_line, active_id_raw) {
+            cancelled = true
+            bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+            continue
+        }
+        if !mcp_stdin_push_queued(mut mcp_in, raw_line) {
+            queue_stalled = true
+            break
+        }
+        bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+    }
+    // Apply the 4 MiB discard rule ONLY to an unterminated tail (never when a
+    // complete line is waiting for queue space).
+    if !queue_stalled {
+        if mcp_in.discarding {
+            mcp_in.buf.zeroize()
+            mcp_in.buf.clear()
+        } else if mcp_in.buf.len() > MAX_STDIN_LINE {
+            mcp_in.buf.zeroize()
+            mcp_in.buf.clear()
+            mcp_in.discarding = true
+        }
+    }
+}
+
+/// Non-blocking poll of MCP stdin + stdout during `run` (S7, R3, R4).
+/// - Honours pre-queued and newly-arrived `notifications/cancelled` for `active_id_raw`.
+/// - Preserves pipelined requests in FIFO order without dropping or truncating (R3).
+/// - Piped one-shot stdin EOF with stdout still open lets the active `run` finish
+///   and reply (matching Rust `isocast mcp`); a broken client stdout pipe cancels immediately.
+priv fn poll_mcp_stdin_cancel(mut mcp_in: McpStdin, active_id_raw: [u8]) -> StdinCancel
+    needs { McpNative, std.sys.Stdio }
+{
+    if McpNative.stdout_broken() > 0 {
+        return .BrokenStdout
+    }
+    let cancelled = mcp_stdin_take_queued_cancel(mut mcp_in, active_id_raw)
+    let queue_stalled = false
+    // 1. Drain any already-buffered bytes first.
+    drain_mcp_stdin_buf(mut mcp_in, active_id_raw, mut cancelled, mut queue_stalled)
+
+    // 2. Non-blocking read while stdin is readable and no complete line is waiting.
+    let reads: u64 = 0
+    while !mcp_in.eof && !queue_stalled && reads < 16 {
+        let q_len = mcp_in.queued.len() - mcp_in.queue_head
+        if q_len >= MAX_QUEUED_STDIN_LINES || mcp_in.queued_bytes >= MAX_QUEUED_STDIN_BYTES {
+            break
+        }
+        if McpNative.stdin_poll() <= 0 { break }
+        reads += 1
+        let r = try std.sys.Stdio.read_in_max(mut mcp_in.buf, STDIN_READ_STEP)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                mcp_in.eof = true
+                break
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    mcp_in.eof = true
+                    break
+                }
+            },
+        }
+        drain_mcp_stdin_buf(mut mcp_in, active_id_raw, mut cancelled, mut queue_stalled)
+    }
+
+    if cancelled { return .Cancelled }
+    if mcp_in.eof && !queue_stalled {
+        // Check a final unterminated line at EOF for cancellation; otherwise let the
+        // already-received `run` finish and write its reply (matching Rust piped one-shot EOF).
+        if !mcp_in.discarding && mcp_in.buf.len() > 0 && mcp_in.buf.len() <= MAX_STDIN_LINE {
+            if is_cancel_notification_for(mcp_in.buf.view_of(), active_id_raw) {
+                mcp_in.buf.zeroize()
+                mcp_in.buf.clear()
+                return .Cancelled
+            }
+        }
+    }
+    .None
+}
+
+/// Exact match semantics from `js.rs::event_matches`.
+priv fn run_event_matches(event_node: std.json.DocNode, event_kind: str, filter_json: str) -> bool {
+    if !event_node.is_object() { return false }
+    let ev_type = match event_node.get("type") {
+        .Some(tv) => tv.as_str() ?? "",
+        .None => "",
+    }
+    if ev_type != event_kind { return false }
+    if filter_json.is_empty() { return true }
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let fdoc = std.json.Doc.parse_bytes_with(filter_json, opts) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let froot = fdoc.root()
+    if !froot.is_object() { return false }
+    let it = froot.fields()
+    while it.next(froot) is .Some(f) {
+        let k = f.key_str()
+        match event_node.get(k) {
+            .Some(ev_val) => if !json_node_eq(ev_val, f.value, 0) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv struct SourceStateEntry {
+    pub id: str
+    pub json: str
+}
+
+priv fn source_states_upsert(mut states: Vec<SourceStateEntry>, id: str, json: str) {
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].id == id {
+            states[i].json = json.clone()
+            return
+        }
+        i += 1
+    }
+    states.push(SourceStateEntry { id: id.clone(), json: json.clone() })
+}
+
+priv fn source_states_get(states: Vec<SourceStateEntry>, id: str) -> Option<str> {
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].id == id { return .Some(states[i].json.clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn str_vec_has(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn join_str_vec(xs: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(xs[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv enum SourceEval {
+    Pending,
+    Ready { json: str },
+    Failed { msg: str },
+}
+
+/// Exact source-wait state machine from `js.rs::evaluate_source_wait`.
+priv fn evaluate_source_wait(ids: Vec<str>, want_state: str, states: Vec<SourceStateEntry>) -> SourceEval {
+    let all_ready = true
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i]
+        let .Some(st_json) = source_states_get(states, id) else {
+            all_ready = false
+            i += 1
+            continue
+        }
+        let doc = std.json.Doc.parse_bytes_with(st_json, opts) catch {
+            std.json.Bad { .. } => {
+                all_ready = false
+                i += 1
+                continue
+            },
+        }
+        let root = doc.root()
+        let run_state = match root.get("state") {
+            .Some(sv) => sv.as_str() ?? "",
+            .None => "",
+        }
+        if want_state == "running" {
+            if run_state == "running" || run_state == "paused" {
+                // ready
+            } else if run_state == "failed" || run_state == "waiting_for_permission" {
+                let err_txt = match root.get("error") {
+                    .Some(ev) => ev.as_str() ?? "source failed",
+                    .None => "source failed",
+                }
+                return .Failed { msg: "source \"${id}\" failed: ${err_txt}" }
+            } else {
+                all_ready = false
+            }
+        } else if want_state == "failed" {
+            if run_state != "failed" && run_state != "waiting_for_permission" {
+                all_ready = false
+            }
+        } else {
+            // "settled": running, paused, off, failed, or waiting_for_permission
+            if run_state != "running" && run_state != "paused" && run_state != "off"
+                && run_state != "failed" && run_state != "waiting_for_permission"
+            {
+                all_ready = false
+            }
+        }
+        i += 1
+    }
+    if !all_ready {
+        return .Pending
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    let j: u64 = 0
+    while j < states.len() {
+        push_comma(mut out, mut first)
+        std.json.push_str(mut out, states[j].id)
+        out.push_byte(':')
+        out.push_str(states[j].json)
+        j += 1
+    }
+    out.push_byte('}')
+    .Ready { json: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+// =========================================================================
+// Unified Non-Blocking Concurrent Broker (Unix Sockets + Windows Pipes)
+// =========================================================================
+
+@derive(Copy, Eq)
+priv enum SlotKind {
+    Rpc,
+    WaitEvent,
+    WaitSources,
+    UndoGuarded,
+}
+
+priv struct QueuedOp {
+    pub call_id: u64
+    pub kind: SlotKind
+    pub method: str
+    pub params_bytes: std.bytes.Bytes
+    pub sensitive: bool
+    pub compact_status: bool
+    pub is_shutdown_idle: bool
+    pub event_kind: str
+    pub filter_json: str
+    pub source_ids: Vec<str>
+    pub want_state: str
+    pub wait_deadline_ns: u64
+    pub undo_steps: u64
+    pub undo_has_steps: bool
+    pub undo_steps_raw: str
+}
+
+priv fn queued_op_zeroize(mut op: QueuedOp) {
+    if op.sensitive {
+        op.params_bytes.zeroize()
+    }
+    op.params_bytes.clear()
+}
+
+priv struct ActiveSlot {
+    pub call_id: u64
+    pub kind: SlotKind
+    pub method: str
+    pub sensitive: bool
+    pub compact_status: bool
+    pub is_shutdown_idle: bool
+    pub event_kind: str
+    pub filter_json: str
+    pub source_ids: Vec<str>
+    pub want_state: str
+    pub wait_deadline_ns: u64
+    // Primary handle (non-blocking Unix fd >= 0, or Windows pipe slot 1..23; -1 closed)
+    pub fd: i32
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64
+    pub rx: std.bytes.Bytes
+    pub rx_scan: u64
+    pub subscribed: bool
+    // Secondary handle for WaitSources initial `status` query after watch ack
+    pub status_fd: i32
+    pub status_tx: std.bytes.Bytes
+    pub status_tx_off: u64
+    pub status_rx: std.bytes.Bytes
+    pub status_rx_scan: u64
+    pub status_done: bool
+    pub states: Vec<SourceStateEntry>
+    pub buffered_updates: Vec<SourceStateEntry>
+    // UndoGuarded phases: 0 = status (collection), 1 = history_list, 2 = history_undo
+    pub undo_phase: u8
+    pub undo_steps: u64
+    pub undo_has_steps: bool
+    pub undo_steps_raw: str
+}
+
+priv fn slot_close_handle(mut handle: i32) needs { McpPipe, std.sys.Net } {
+    if std.os.target() is .Windows {
+        if handle >= 1 {
+            McpPipe.close_slot(handle)
+            handle = -1
+        }
+        return
+    }
+    if handle >= 0 {
+        let fd = std.os.from_raw(handle)
+        handle = -1
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn active_slot_close(mut s: ActiveSlot) needs { McpPipe, std.sys.Net } {
+    let f1 = s.fd
+    s.fd = -1
+    slot_close_handle(mut f1)
+    let f2 = s.status_fd
+    s.status_fd = -1
+    slot_close_handle(mut f2)
+    if s.sensitive {
+        s.tx.zeroize()
+        s.rx.zeroize()
+    }
+    s.tx.clear()
+    s.rx.clear()
+    s.status_tx.clear()
+    s.status_rx.clear()
+}
+
+/// Connect one non-blocking daemon handle (Unix socket or Windows named-pipe slot).
+/// Returns `.Err((not_running, message))`.
+priv fn slot_connect(socket_path: str) -> Result<i32, (bool, str)>
+    needs { McpPipe, std.sys.Unix, std.sys.Net }
+{
+    if std.os.target() is .Windows {
+        let pipe = match resolve_windows_pipe(socket_path) {
+            .Ok(p) => p,
+            .Err(pair) => return .Err(pair),
+        }
+        let idx = McpPipe.open_slot(pipe)
+        if idx == -1 {
+            return .Err((true, "isocastd is not running: local pipe absent"))
+        }
+        if idx < 1 {
+            return .Err((false, "cannot connect to authenticated local Isocast pipe"))
+        }
+        return .Ok(idx)
+    }
+    let fd = std.sys.Unix.connect(socket_path) catch {
+        e => {
+            let reason = e.kind.message()
+            return .Err((true, "isocastd is not running or unreachable at $socket_path ($reason); start Isocast or run `isocast status`"))
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err((false, "failed to configure socket: ${e.kind.message()}"))
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+/// 0 = still sending, 1 = flushed, 2 = error
+/// R5: on Windows, a timed-out overlapped pipe write (`-2`) is treated as a
+/// lost connection rather than retried from the old offset, preventing partial
+/// duplicate writes on the wire.
+priv fn slot_flush(
+    handle: i32,
+    mut tx: std.bytes.Bytes,
+    mut off: u64,
+    sensitive: bool,
+    mut progress: bool,
+) -> u8 needs { McpPipe, std.sys.Net } {
+    if std.os.target() is .Windows {
+        while off < tx.len() {
+            let end = std.num.min(off + SLOT_READ_CHUNK, tx.len())
+            let n = McpPipe.write_slot(handle, tx.view_range(off, end), 250)
+            if n <= 0 { return 2 }
+            off += n.to_u64()
+            progress = true
+        }
+        if sensitive { tx.zeroize() }
+        tx.clear()
+        off = 0
+        return 1
+    }
+    while off < tx.len() {
+        let fd = std.os.from_raw(handle)
+        let r = try std.sys.Net.send_from(fd, tx, off)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0 { return 2 }
+                off += n
+                progress = true
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() {
+                    return 0
+                }
+                return 2
+            },
+        }
+    }
+    if sensitive { tx.zeroize() }
+    tx.clear()
+    off = 0
+    1
+}
+
+priv const SLOT_READ_CHUNK: u64 = 64 * 1024
+
+/// Non-blocking line read with `scan_from` cursor (O(N), zero partial-line rescan).
+/// 0 = pending, 1 = line copied into `line_out`, 2 = eof/error, 3 = line too long.
+/// Sets `progress = true` whenever at least one byte was read from the daemon.
+priv fn slot_read_line(
+    handle: i32,
+    mut rx: std.bytes.Bytes,
+    mut scan_from: u64,
+    mut line_out: std.bytes.Bytes,
+    mut progress: bool,
+) -> u8 needs { McpPipe, std.sys.Net } {
+    loop {
+        let v = rx.view_of()
+        let start = if scan_from <= v.len() { scan_from } else { 0 }
+        let nl = std.bytes.find_byte(v, start, v.len(), '\n')
+        if nl < v.len() {
+            line_out.clear()
+            line_out.reserve(nl)
+            line_out.push_bytes(v[0..nl])
+            rx.consume(nl + 1)
+            scan_from = 0
+            return 1
+        }
+        scan_from = v.len()
+        if rx.len() >= MAX_DAEMON_LINE {
+            return 3
+        }
+        let want = std.num.min(SLOT_READ_CHUNK, MAX_DAEMON_LINE - rx.len())
+        if std.os.target() is .Windows {
+            let prev = rx.len()
+            let end = prev + want
+            rx.resize(end, 0)
+            let n = McpPipe.read_slot(handle, mut rx.slice_mut(prev, end), 0)
+            if n == -3 {
+                rx.truncate(prev)
+                return 0
+            }
+            if n <= 0 {
+                rx.truncate(prev)
+                return 2
+            }
+            rx.truncate(prev + n.to_u64())
+            progress = true
+            continue
+        }
+        let fd = std.os.from_raw(handle)
+        let r = try std.sys.Net.recv_upto(fd, mut rx, want)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0 { return 2 }
+                progress = true
+                continue
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return 0 }
+                if e.kind.is_interrupted() { continue }
+                return 2
+            },
+        }
+    }
+}
+
+priv fn encode_daemon_rpc(mut tx: std.bytes.Bytes, id: u64, method: str, params_raw: [u8], caller_by: str) {
+    tx.clear()
+    tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    tx.push_u64(id)
+    tx.push_str(",\"method\":")
+    std.json.push_str(mut tx, method)
+    if !caller_by.is_empty() {
+        tx.push_str(",\"by\":")
+        std.json.push_str(mut tx, caller_by)
+    }
+    if params_raw.len() > 0 {
+        tx.push_str(",\"params\":")
+        tx.push_bytes(params_raw)
+    }
+    tx.push_str("}\n")
+}
+
+priv enum SlotStep {
+    Pending,
+    Ok { json: std.bytes.Bytes },
+    Err { msg: str },
+}
+
+priv fn parse_daemon_rpc_reply(line: [u8], expected_id: u64, compact_status: bool) -> SlotStep {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => return .Err { msg: "isocastd sent an unreadable response" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err { msg: "isocastd sent an unreadable response" }
+    }
+    if root.get("id") is .Some(rid) && rid.as_u64() != .Some(expected_id) {
+        return .Err { msg: "isocastd returned a mismatched response id" }
+    }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
+        return .Err { msg }
+    }
+    let out = std.bytes.Bytes.new()
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        if compact_status {
+            compact_status_into(rb, mut out)
+        } else {
+            out.reserve(rb.len())
+            out.push_bytes(rb)
+        }
+    } else {
+        out.push_str("null")
+    }
+    .Ok { json: move out }
+}
+
+priv fn apply_status_snapshot_to_wait(line: [u8], ids: Vec<str>, mut states: Vec<SourceStateEntry>) -> Option<str> {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => return .Some("wait: unreadable status response from isocastd"),
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "status error" } else { "status error" }
+        return .Some(msg)
+    }
+    if root.get("result") is .Some(res) && res.get("engine") is .Some(eng) && eng.get("sources") is .Some(srcs) && srcs.is_array() {
+        let it = srcs.elems()
+        while it.next(srcs) is .Some(s) {
+            if s.get("source") is .Some(sv) && sv.as_str() is .Some(sid) {
+                if str_vec_has(ids, sid) {
+                    source_states_upsert(mut states, sid, std.text.from_utf8_lossy(s.raw_bytes()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Re-open `s.fd` and start sending a fresh daemon RPC (used by `UndoGuarded` phases).
+priv fn slot_start_next_rpc(
+    mut s: ActiveSlot,
+    socket_path: str,
+    caller_by: str,
+    method: str,
+    params_raw: [u8],
+) -> Option<str> needs { McpPipe, std.sys.Unix, std.sys.Net } {
+    let f0 = s.fd
+    s.fd = -1
+    slot_close_handle(mut f0)
+    s.rx.clear()
+    s.rx_scan = 0
+    let fd = match slot_connect(socket_path) {
+        .Ok(f) => f,
+        .Err((_, em)) => return .Some(em),
+    }
+    s.fd = fd
+    encode_daemon_rpc(mut s.tx, 1, method, params_raw, caller_by)
+    s.tx_off = 0
+    let flush_p = false
+    if slot_flush(s.fd, mut s.tx, mut s.tx_off, false, mut flush_p) == 2 {
+        return .Some("lost the connection to isocastd")
+    }
+    .None
+}
+
+priv fn start_active_slot(
+    mut op: QueuedOp,
+    socket_path: str,
+    caller_by: str,
+) -> Result<ActiveSlot, (bool, str)> needs { McpPipe, std.sys.Unix, std.sys.Net } {
+    let fd = match slot_connect(socket_path) {
+        .Ok(f) => f,
+        .Err((not_running, em)) => {
+            queued_op_zeroize(mut op)
+            if op.kind is .Rpc && op.is_shutdown_idle && not_running {
+                // Never launch a stopped daemon for shutdown_if_idle; return null.
+                return .Err((true, "null"))
+            }
+            let prefix = if op.kind is .Rpc || op.kind is .UndoGuarded {
+                "isocast.${op.method}: ${em}"
+            } else {
+                em
+            }
+            return .Err((false, prefix))
+        },
+    }
+    let tx = std.bytes.Bytes.with_capacity(256)
+    match op.kind {
+        .Rpc => {
+            let eff_method = if op.method == "status" { "status" } else { op.method }
+            let eff_params: [u8] = if op.method == "status" { "" } else { op.params_bytes.view_of() }
+            encode_daemon_rpc(mut tx, 1, eff_method, eff_params, caller_by)
+        },
+        .UndoGuarded => {
+            // Phase 0: query active collection via `status` (C02-07).
+            encode_daemon_rpc(mut tx, 1, "status", "", caller_by)
+        },
+        .WaitEvent => {
+            let wp = std.bytes.Bytes.with_capacity(64)
+            wp.push_str("{\"kinds\":[")
+            std.json.push_str(mut wp, op.event_kind)
+            wp.push_str("],\"except\":[]}")
+            encode_daemon_rpc(mut tx, 1, "watch", wp.view_of(), caller_by)
+        },
+        .WaitSources => {
+            encode_daemon_rpc(mut tx, 1, "watch", "{\"kinds\":[\"source_changed\"],\"except\":[]}", caller_by)
+        },
+    }
+    queued_op_zeroize(mut op)
+    let tx_off: u64 = 0
+    let flush_p = false
+    if slot_flush(fd, mut tx, mut tx_off, op.sensitive, mut flush_p) == 2 {
+        let f0 = fd
+        slot_close_handle(mut f0)
+        if op.sensitive { tx.zeroize() }
+        let msg = if op.kind is .Rpc || op.kind is .UndoGuarded {
+            "isocast.${op.method}: lost the connection to isocastd"
+        } else {
+            "wait: failed to send watch request to isocastd"
+        }
+        return .Err((false, msg))
+    }
+    .Ok(ActiveSlot {
+        call_id: op.call_id,
+        kind: op.kind,
+        method: op.method.clone(),
+        sensitive: op.sensitive,
+        compact_status: op.compact_status,
+        is_shutdown_idle: op.is_shutdown_idle,
+        event_kind: op.event_kind.clone(),
+        filter_json: op.filter_json.clone(),
+        source_ids: op.source_ids.clone(),
+        want_state: op.want_state.clone(),
+        wait_deadline_ns: op.wait_deadline_ns,
+        fd,
+        tx,
+        tx_off,
+        rx: std.bytes.Bytes.new(),
+        rx_scan: 0,
+        subscribed: false,
+        status_fd: -1,
+        status_tx: std.bytes.Bytes.new(),
+        status_tx_off: 0,
+        status_rx: std.bytes.Bytes.new(),
+        status_rx_scan: 0,
+        status_done: false,
+        states: [],
+        buffered_updates: [],
+        undo_phase: 0,
+        undo_steps: op.undo_steps,
+        undo_has_steps: op.undo_has_steps,
+        undo_steps_raw: op.undo_steps_raw.clone(),
+    })
+}
+
+priv fn step_active_slot(
+    mut s: ActiveSlot,
+    socket_path: str,
+    caller_by: str,
+    now_ns: u64,
+    mut progress: bool,
+) -> SlotStep needs { McpPipe, std.sys.Unix, std.sys.Net } {
+    if s.tx_off < s.tx.len() {
+        let f_st = slot_flush(s.fd, mut s.tx, mut s.tx_off, s.sensitive, mut progress)
+        if f_st == 2 {
+            let msg = if s.kind is .Rpc || s.kind is .UndoGuarded {
+                "isocast.${s.method}: lost the connection to isocastd"
+            } else {
+                "wait: lost the connection to isocastd"
+            }
+            return .Err { msg }
+        }
+    }
+
+    match s.kind {
+        .Rpc => {
+            let line = std.bytes.Bytes.new()
+            let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+            if r == 0 { return .Pending }
+            if r == 3 { return .Err { msg: "isocast.${s.method}: isocastd response exceeded 32 MiB limit" } }
+            if r == 2 { return .Err { msg: "isocast.${s.method}: isocastd closed the connection" } }
+            match parse_daemon_rpc_reply(line.view_of(), 1, s.compact_status) {
+                .Ok { json } => .Ok { json },
+                .Err { msg } => .Err { msg: "isocast.${s.method}: ${msg}" },
+                .Pending => .Pending,
+            }
+        },
+        .UndoGuarded => {
+            let line = std.bytes.Bytes.new()
+            let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+            if r == 0 { return .Pending }
+            if r == 3 { return .Err { msg: "isocast.history_undo: isocastd response exceeded 32 MiB limit" } }
+            if r == 2 { return .Err { msg: "isocast.history_undo: isocastd closed the connection" } }
+            if s.undo_phase == 0 {
+                if now_ns >= s.wait_deadline_ns {
+                    return .Err { msg: "isocast.history_undo: script timed out" }
+                }
+                // Parse optional active collection from `status` reply; proceed even on error.
+                let collection = ""
+                if parse_daemon_rpc_reply(line.view_of(), 1, false) is .Ok { json } {
+                    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+                    if (try std.json.Doc.parse_bytes_with(json.view_of(), opts)) is .Ok(sd) {
+                        if sd.root().get("collection") is .Some(cv) && cv.as_str() is .Some(cs) {
+                            collection = cs.clone()
+                        }
+                    }
+                }
+                let lim = std.num.clamp(if s.undo_steps > 180 { 200 } else { s.undo_steps + 20 }, 20, 200)
+                let lp = std.bytes.Bytes.with_capacity(96)
+                lp.push_str("{\"limit\":")
+                lp.push_u64(lim)
+                if !collection.is_empty() {
+                    lp.push_str(",\"collection\":")
+                    std.json.push_str(mut lp, collection)
+                }
+                lp.push_byte('}')
+                s.undo_phase = 1
+                if slot_start_next_rpc(mut s, socket_path, caller_by, "history_list", lp.view_of()) is .Some(em) {
+                    return .Err { msg: "isocast.history_undo: ${em}" }
+                }
+                return .Pending
+            }
+            if s.undo_phase == 1 {
+                // Never send the mutating `history_undo` RPC once the script deadline has passed.
+                if now_ns >= s.wait_deadline_ns {
+                    return .Err { msg: "isocast.history_undo: script timed out" }
+                }
+                let list_json = match parse_daemon_rpc_reply(line.view_of(), 1, false) {
+                    .Ok { json } => json,
+                    .Err { msg } => return .Err { msg: "isocast.history_undo: ${msg}" },
+                    .Pending => return .Pending,
+                }
+                let latest = match check_undo_ownership(list_json.view_of(), caller_by, s.undo_steps) {
+                    .Ok(id) => id.clone(),
+                    .Err(em) => return .Err { msg: "isocast.history_undo: ${em}" },
+                }
+                let fp = std.bytes.Bytes.with_capacity(96)
+                fp.push_byte('{')
+                if s.undo_has_steps {
+                    fp.push_str("\"steps\":")
+                    fp.push_str(s.undo_steps_raw)
+                    if !latest.is_empty() { fp.push_byte(',') }
+                }
+                if !latest.is_empty() {
+                    fp.push_str("\"expected\":")
+                    std.json.push_str(mut fp, latest)
+                }
+                fp.push_byte('}')
+                s.undo_phase = 2
+                if slot_start_next_rpc(mut s, socket_path, caller_by, "history_undo", fp.view_of()) is .Some(em) {
+                    return .Err { msg: "isocast.history_undo: ${em}" }
+                }
+                return .Pending
+            }
+            match parse_daemon_rpc_reply(line.view_of(), 1, false) {
+                .Ok { json } => .Ok { json },
+                .Err { msg } => .Err { msg: "isocast.history_undo: ${msg}" },
+                .Pending => .Pending,
+            }
+        },
+        .WaitEvent => {
+            let line = std.bytes.Bytes.new()
+            loop {
+                let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+                if r == 0 { break }
+                if r == 3 { return .Err { msg: "wait: event line exceeded limit" } }
+                if r == 2 { return .Err { msg: "wait: isocastd closed watch connection" } }
+                let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+                let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
+                    std.json.Bad { .. } => return .Err { msg: "wait: unreadable watch frame" },
+                }
+                let root = doc.root()
+                if !s.subscribed {
+                    if root.get("error") is .Some(ev) && !ev.is_null() {
+                        let em = if ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
+                        return .Err { msg: em }
+                    }
+                    if root.get("id") is .Some(rid) && rid.as_u64() == .Some(1) {
+                        s.subscribed = true
+                        continue
+                    }
+                    return .Err { msg: "wait: unexpected initial watch response" }
+                }
+                if root.get("method") is .Some(mv) && mv.as_str() == .Some("event") {
+                    if root.get("params") is .Some(pv) && run_event_matches(pv, s.event_kind, s.filter_json) {
+                        let out = std.bytes.Bytes.new()
+                        let rb = pv.raw_bytes()
+                        out.reserve(rb.len())
+                        out.push_bytes(rb)
+                        return .Ok { json: move out }
+                    }
+                }
+            }
+            if now_ns >= s.wait_deadline_ns {
+                return .Err { msg: "wait: timed out waiting for event \"${s.event_kind}\"" }
+            }
+            .Pending
+        },
+        .WaitSources => {
+            // 1. Drain watch stream (ack first, then source_changed events).
+            let line = std.bytes.Bytes.new()
+            loop {
+                let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+                if r == 0 { break }
+                if r == 3 { return .Err { msg: "wait: watch line exceeded limit" } }
+                if r == 2 { return .Err { msg: "wait: isocastd closed watch connection" } }
+                let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+                let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
+                    std.json.Bad { .. } => return .Err { msg: "wait: unreadable watch frame" },
+                }
+                let root = doc.root()
+                if !s.subscribed {
+                    if root.get("error") is .Some(ev) && !ev.is_null() {
+                        let em = if ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
+                        return .Err { msg: em }
+                    }
+                    if root.get("id") is .Some(rid) && rid.as_u64() == .Some(1) {
+                        s.subscribed = true
+                        // Watch is registered; now query `status` so no transition slips.
+                        match slot_connect(socket_path) {
+                            .Ok(sfd) => {
+                                s.status_fd = sfd
+                                encode_daemon_rpc(mut s.status_tx, 1, "status", "", caller_by)
+                                s.status_tx_off = 0
+                                if slot_flush(s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
+                                    return .Err { msg: "wait: failed to send status query" }
+                                }
+                            },
+                            .Err((_, em)) => return .Err { msg: em },
+                        }
+                        continue
+                    }
+                    return .Err { msg: "wait: unexpected initial watch response" }
+                }
+                if root.get("method") is .Some(mv) && mv.as_str() == .Some("event") {
+                    if root.get("params") is .Some(pv) && pv.get("status") is .Some(st) {
+                        if st.get("source") is .Some(sv) && sv.as_str() is .Some(sid) {
+                            if str_vec_has(s.source_ids, sid) {
+                                let raw_s = std.text.from_utf8_lossy(st.raw_bytes())
+                                if s.status_done {
+                                    source_states_upsert(mut s.states, sid, raw_s)
+                                } else {
+                                    s.buffered_updates.push(SourceStateEntry { id: sid.clone(), json: raw_s })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Drive the one-shot `status` RPC if still in flight.
+            if s.subscribed && !s.status_done && s.status_fd >= 0 {
+                if s.status_tx_off < s.status_tx.len() {
+                    if slot_flush(s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
+                        return .Err { msg: "wait: failed writing status query" }
+                    }
+                }
+                let sline = std.bytes.Bytes.new()
+                let sr = slot_read_line(s.status_fd, mut s.status_rx, mut s.status_rx_scan, mut sline, mut progress)
+                if sr == 3 { return .Err { msg: "wait: status response exceeded limit" } }
+                if sr == 2 { return .Err { msg: "wait: isocastd closed status connection" } }
+                if sr == 1 {
+                    let sfd0 = s.status_fd
+                    s.status_fd = -1
+                    slot_close_handle(mut sfd0)
+                    if apply_status_snapshot_to_wait(sline.view_of(), s.source_ids, mut s.states) is .Some(em) {
+                        return .Err { msg: em }
+                    }
+                    // Overlay any source_changed events that arrived while status was in flight.
+                    let bi: u64 = 0
+                    while bi < s.buffered_updates.len() {
+                        source_states_upsert(mut s.states, s.buffered_updates[bi].id, s.buffered_updates[bi].json)
+                        bi += 1
+                    }
+                    s.buffered_updates.clear()
+                    s.status_done = true
+                }
+            }
+            // 3. Evaluate once initial status has landed.
+            if s.status_done {
+                match evaluate_source_wait(s.source_ids, s.want_state, s.states) {
+                    .Ready { json } => {
+                        let out = std.bytes.Bytes.new()
+                        out.push_str(json)
+                        return .Ok { json: move out }
+                    },
+                    .Failed { msg } => return .Err { msg },
+                    .Pending => {},
+                }
+            }
+            if now_ns >= s.wait_deadline_ns {
+                let joined = join_str_vec(s.source_ids, ", ")
+                return .Err { msg: "wait: timed out waiting for sources [${joined}] to reach \"${s.want_state}\"" }
+            }
+            .Pending
+        },
+    }
+}
+
+/// Validate and queue a child `{"op":"call", ...}` request, enforcing every policy/cap
+/// from `handle_call` and `js.rs` before connecting to `isocastd`.
+priv fn handle_child_call_req(
+    mut srv: Server,
+    mut child_tx: ChildTx,
+    root: std.json.DocNode,
+    methods: Vec<str>,
+    mut last_seen_id: u64,
+    active_count: u64,
+    mut queue: Vec<QueuedOp>,
+    queue_head: u64,
+    script_deadline_ns: u64,
+    mut rx_had_sens: bool,
+) -> Option<str> needs { std.sys.Clock } {
+    let .Some(idv) = root.get("id") else { return .Some("isocast-run sent `call` without id") }
+    let .Some(cid) = idv.as_u64() else { return .Some("isocast-run sent invalid call id") }
+    if cid == 0 || cid <= last_seen_id {
+        return .Some("isocast-run sent duplicate or non-monotonic call id")
+    }
+    last_seen_id = cid
+
+    let .Some(mv) = root.get("method") else { return .Some("isocast-run sent `call` without method") }
+    let .Some(mraw) = mv.as_str() else { return .Some("isocast-run sent non-string method") }
+    let method = mraw.trim()
+    if method.is_empty() {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "method: give an engine method name (use `search` to find one)") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if is_streaming_method(method) {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "isocast.${method}: `${method}` opens a streaming connection and cannot be called directly; use `isocast.wait(...)` for events or `snapshot`/`frame` for pictures",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if !is_known_openrpc_method(methods, method) {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "unknown isocast method: ${method} (use the `search` tool to find valid method names)",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    let queued_count = queue.len() - queue_head
+    if active_count + queued_count >= RUN_MAX_PENDING {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "too many pending isocast calls (at most ${RUN_MAX_PENDING}); await earlier calls first",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if std.sys.Clock.now() >= script_deadline_ns {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.${method}: script timed out") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    let params_opt = root.get("params")
+    let has_params = params_opt is .Some(pv) && !pv.is_null()
+    let eff_params: Option<std.json.DocNode> = if has_params { params_opt } else { Option.None }
+    if eff_params is .Some(pv) {
+        if !pv.is_object() {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.${method}: params must be an object") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        if pv.raw_bytes().len() > RUN_MAX_JSON_BYTES {
+            if !enqueue_child_reply_err(
+                mut child_tx, srv.scrub, cid,
+                "isocast.${method} params exceeds maximum size (${pv.raw_bytes().len()} bytes > ${RUN_MAX_JSON_BYTES})",
+            ) {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+    }
+    let sens = if eff_params is .Some(pv) { scrubber_learn_json(mut srv.scrub, pv, 0) } else { false }
+    if sens { rx_had_sens = true }
+
+    // Enforce agent policy BEFORE connecting to isocastd (same guard as `call`).
+    if check_agent_may_call(method, eff_params) is .Some(denied) {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.${method}: ${denied}") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+
+    let compact_status = false
+    if method == "status" {
+        let detail = false
+        if eff_params is .Some(pv) {
+            if reject_unknown_keys(pv, ["detail"]) is .Some(e) {
+                if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.status: ${e}") {
+                    return .Some("`isocast-run` stdin buffer limit exceeded")
+                }
+                return .None
+            }
+            if pv.get("detail") is .Some(dv) {
+                let .Some(b) = dv.as_bool() else {
+                    if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.status: detail: expected boolean") {
+                        return .Some("`isocast-run` stdin buffer limit exceeded")
+                    }
+                    return .None
+                }
+                detail = b
+            }
+        }
+        compact_status = !detail
+    }
+
+    if method == "shutdown_if_idle" {
+        if eff_params is .Some(pv) {
+            if reject_unknown_keys(pv, []) is .Some(e) {
+                if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.shutdown_if_idle: ${e}") {
+                    return .Some("`isocast-run` stdin buffer limit exceeded")
+                }
+                return .None
+            }
+        }
+    }
+
+    // S3: route `history_undo` through a deadline-bounded concurrency slot.
+    if method == "history_undo" {
+        let has_expected = false
+        let undo_steps: u64 = 1
+        let undo_has_steps = false
+        let undo_steps_raw = ""
+        if eff_params is .Some(pv) {
+            if pv.get("expected") is .Some(ev) && ev.as_str() is .Some(es) && !es.is_empty() {
+                has_expected = true
+            }
+            if pv.get("steps") is .Some(sv) && !sv.is_null() {
+                undo_has_steps = true
+                undo_steps_raw = std.text.from_utf8_lossy(sv.raw_bytes())
+                if sv.as_u64() is .Some(sn) && sn > 0 { undo_steps = sn }
+            }
+        }
+        if !has_expected {
+            queue.push(QueuedOp {
+                call_id: cid,
+                kind: .UndoGuarded,
+                method: "history_undo",
+                params_bytes: std.bytes.Bytes.new(),
+                sensitive: false,
+                compact_status: false,
+                is_shutdown_idle: false,
+                event_kind: "",
+                filter_json: "",
+                source_ids: [],
+                want_state: "",
+                wait_deadline_ns: script_deadline_ns,
+                undo_steps,
+                undo_has_steps,
+                undo_steps_raw,
+            })
+            return .None
+        }
+    }
+
+    // Strip spoofable `params.by` on apply/apply_checked/cue_*.
+    let pbuf = std.bytes.Bytes.new()
+    if eff_params is .Some(pv) {
+        if should_strip_by(method) {
+            write_obj_without(mut pbuf, pv, "by", "")
+        } else {
+            pbuf.push_bytes(pv.raw_bytes())
+        }
+    }
+
+    queue.push(QueuedOp {
+        call_id: cid,
+        kind: .Rpc,
+        method: method.clone(),
+        params_bytes: move pbuf,
+        sensitive: sens,
+        compact_status,
+        is_shutdown_idle: method == "shutdown_if_idle",
+        event_kind: "",
+        filter_json: "",
+        source_ids: [],
+        want_state: "",
+        wait_deadline_ns: script_deadline_ns,
+        undo_steps: 1,
+        undo_has_steps: false,
+        undo_steps_raw: "",
+    })
+    .None
+}
+
+/// Validate and queue a child `{"op":"wait", ...}` request, matching `js.rs::DaemonBridge::wait`.
+priv fn handle_child_wait_req(
+    srv: Server,
+    mut child_tx: ChildTx,
+    root: std.json.DocNode,
+    event_kinds: Vec<str>,
+    event_kinds_csv: str,
+    mut last_seen_id: u64,
+    active_count: u64,
+    mut queue: Vec<QueuedOp>,
+    queue_head: u64,
+    script_deadline_ns: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let .Some(idv) = root.get("id") else { return .Some("isocast-run sent `wait` without id") }
+    let .Some(cid) = idv.as_u64() else { return .Some("isocast-run sent invalid wait id") }
+    if cid == 0 || cid <= last_seen_id {
+        return .Some("isocast-run sent duplicate or non-monotonic wait id")
+    }
+    last_seen_id = cid
+
+    let queued_count = queue.len() - queue_head
+    if active_count + queued_count >= RUN_MAX_PENDING {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "too many pending isocast calls (at most ${RUN_MAX_PENDING}); await earlier calls first",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+
+    let .Some(spec) = root.get("spec") else {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: give `source`, `sources`, or `event` (e.g. { source: \"cam\", state: \"running\" } or { event: \"stopped\" })") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if !spec.is_object() {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.wait: pass an object such as { source: 'cam', state: 'running' } or { event: 'stopped' }") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if spec.raw_bytes().len() > RUN_MAX_WAIT_SPEC_BYTES {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "isocast.wait spec exceeds maximum size (${spec.raw_bytes().len()} bytes > ${RUN_MAX_WAIT_SPEC_BYTES})",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if reject_unknown_keys(spec, ["source", "sources", "state", "event", "match", "timeout_seconds"]) is .Some(e) {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.wait spec: ${e}") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+
+    let wait_secs = 10.0
+    if spec.get("timeout_seconds") is .Some(tv) && !tv.is_null() {
+        let .Some(t) = tv.as_f64() else {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: timeout_seconds must be a number") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        if !(t >= 0.0 && t <= RUN_MAX_WAIT_SECS) {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: timeout_seconds must be between 0 and 300") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        wait_secs = t
+    }
+    let now = std.sys.Clock.now()
+    let wait_ns = (wait_secs * 1_000_000_000.0).to_u64()
+    let raw_end = now + wait_ns
+    let wait_deadline_ns = if raw_end < script_deadline_ns { raw_end } else { script_deadline_ns }
+
+    let has_source = spec.get("source") is .Some(sv) && !sv.is_null()
+    let has_sources = spec.get("sources") is .Some(sv) && !sv.is_null()
+    let has_event = spec.get("event") is .Some(ev) && !ev.is_null()
+
+    if !has_source && !has_sources && !has_event {
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "wait: give `source`, `sources`, or `event` (e.g. { source: \"cam\", state: \"running\" } or { event: \"stopped\" })",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    if has_event && (has_source || has_sources) {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: give either `source`/`sources` or `event`, not both") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+
+    if has_event {
+        let .Some(ev_node) = spec.get("event") else { return .None }
+        let .Some(ev_kind) = ev_node.as_str() else {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: event must be a string") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        if !str_vec_has(event_kinds, ev_kind) {
+            if !enqueue_child_reply_err(
+                mut child_tx, srv.scrub, cid,
+                "wait: unknown event \"${ev_kind}\"; valid: ${event_kinds_csv}",
+            ) {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        let filter_json = ""
+        if spec.get("match") is .Some(mv) && !mv.is_null() {
+            if !mv.is_object() {
+                if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: match must be an object") {
+                    return .Some("`isocast-run` stdin buffer limit exceeded")
+                }
+                return .None
+            }
+            filter_json = std.text.from_utf8_lossy(mv.raw_bytes())
+        }
+        if now >= wait_deadline_ns {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: timed out waiting for event \"${ev_kind}\"") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        queue.push(QueuedOp {
+            call_id: cid,
+            kind: .WaitEvent,
+            method: "wait",
+            params_bytes: std.bytes.Bytes.new(),
+            sensitive: false,
+            compact_status: false,
+            is_shutdown_idle: false,
+            event_kind: ev_kind.clone(),
+            filter_json,
+            source_ids: [],
+            want_state: "",
+            wait_deadline_ns,
+            undo_steps: 1,
+            undo_has_steps: false,
+            undo_steps_raw: "",
+        })
+        return .None
+    }
+
+    // Source(s) wait
+    let ids: Vec<str> = []
+    if has_source && spec.get("source") is .Some(sv) {
+        let .Some(sid) = sv.as_str() else {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: source must be a string") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        ids.push(sid.clone())
+    }
+    if has_sources && spec.get("sources") is .Some(sv) {
+        if !sv.is_array() {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: sources must be an array of strings") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        let it = sv.elems()
+        while it.next(sv) is .Some(el) {
+            let .Some(sid) = el.as_str() else {
+                if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: sources entries must be strings") {
+                    return .Some("`isocast-run` stdin buffer limit exceeded")
+                }
+                return .None
+            }
+            ids.push(sid.clone())
+        }
+    }
+    if ids.len() == 0 {
+        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: give at least one source id") {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    let want_state = "settled"
+    if spec.get("state") is .Some(stv) && !stv.is_null() {
+        let .Some(st_s) = stv.as_str() else {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "wait: state must be a string") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        if st_s != "settled" && st_s != "running" && st_s != "failed" {
+            if !enqueue_child_reply_err(
+                mut child_tx, srv.scrub, cid,
+                "wait: unknown state \"${st_s}\"; valid: settled, running, failed",
+            ) {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
+        }
+        want_state = st_s.clone()
+    }
+    if now >= wait_deadline_ns {
+        let joined = join_str_vec(ids, ", ")
+        if !enqueue_child_reply_err(
+            mut child_tx, srv.scrub, cid,
+            "wait: timed out waiting for sources [${joined}] to reach \"${want_state}\"",
+        ) {
+            return .Some("`isocast-run` stdin buffer limit exceeded")
+        }
+        return .None
+    }
+    queue.push(QueuedOp {
+        call_id: cid,
+        kind: .WaitSources,
+        method: "wait",
+        params_bytes: std.bytes.Bytes.new(),
+        sensitive: false,
+        compact_status: false,
+        is_shutdown_idle: false,
+        event_kind: "",
+        filter_json: "",
+        source_ids: ids,
+        want_state,
+        wait_deadline_ns,
+        undo_steps: 1,
+        undo_has_steps: false,
+        undo_steps_raw: "",
+    })
+    .None
+}
+
+/// Re-bound and scrub untrusted child `logs` array to `<= 500` lines and `<= 64 KiB`.
+priv fn collect_bounded_logs(scrub: Scrubber, root: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(lv) = root.get("logs") else { return out }
+    if !lv.is_array() { return out }
+    let used: u64 = 0
+    let truncated = false
+    let it = lv.elems()
+    while it.next(lv) is .Some(el) {
+        let .Some(raw) = el.as_str() else { continue }
+        let line = scrubber_text(scrub, raw)
+        if line == RUN_LOG_TRUNCATED {
+            if !truncated {
+                truncated = true
+                out.push(RUN_LOG_TRUNCATED.clone())
+            }
+            break
+        }
+        if out.len() >= RUN_MAX_LOG_LINES || used >= RUN_MAX_LOG_BYTES {
+            if !truncated {
+                truncated = true
+                out.push(RUN_LOG_TRUNCATED.clone())
+            }
+            break
+        }
+        let rem = RUN_MAX_LOG_BYTES - used
+        if line.len() > rem {
+            let cut: u64 = rem
+            while cut > 0 && (line.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1 }
+            if cut > 0 {
+                out.push(line[0..cut].clone())
+                used += cut
+            }
+            if !truncated {
+                truncated = true
+                out.push(RUN_LOG_TRUNCATED.clone())
+            }
+            break
+        }
+        used += line.len()
+        out.push(line)
+    }
+    out
+}
+
+priv fn format_run_success_tool(
+    srv: Server,
+    root: std.json.DocNode,
+    elapsed_ms: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<str> {
+    let res_raw: [u8] = match root.get("result") {
+        .Some(rv) => rv.raw_bytes(),
+        .None => "null",
+    }
+    if res_raw.len() > RUN_MAX_JSON_BYTES {
+        return .Some("return value exceeds maximum size (${res_raw.len()} bytes > ${RUN_MAX_JSON_BYTES})")
+    }
+    let logs = collect_bounded_logs(srv.scrub, root)
+    let payload = std.bytes.Bytes.with_capacity(res_raw.len() + 128)
+    payload.push_str("{\"result\":")
+    payload.push_bytes(res_raw)
+    if logs.len() > 0 {
+        payload.push_str(",\"logs\":[")
+        let i: u64 = 0
+        while i < logs.len() {
+            if i > 0 { payload.push_byte(',') }
+            std.json.push_str(mut payload, logs[i])
+            i += 1
+        }
+        payload.push_byte(']')
+    }
+    payload.push_str(",\"duration_ms\":")
+    payload.push_u64(elapsed_ms)
+    payload.push_byte('}')
+    write_tool_value_with_images(mut out, payload.view_of(), false)
+    .None
+}
+
+priv fn format_run_error_tool(
+    srv: Server,
+    root: std.json.DocNode,
+    timed_out_override: str,
+    mut out: std.bytes.Bytes,
+) {
+    let raw_msg = match root.get("message") {
+        .Some(mv) => mv.as_str() ?? "script failed",
+        .None => "script failed",
+    }
+    if !timed_out_override.is_empty() && raw_msg == "script cancelled" {
+        raw_msg = timed_out_override.clone()
+    }
+    let logs = collect_bounded_logs(srv.scrub, root)
+    let full = std.bytes.Bytes.with_capacity(raw_msg.len() + 64)
+    full.push_str(scrubber_text(srv.scrub, raw_msg))
+    if logs.len() > 0 {
+        full.push_str("\n\nconsole output before error:\n")
+        let i: u64 = 0
+        while i < logs.len() {
+            if i > 0 { full.push_byte('\n') }
+            full.push_str(logs[i])
+            i += 1
+        }
+    }
+    write_tool_text(mut out, full.view_of(), true)
+}
+
+/// Run a sandboxed JS script via the `isocast-run` helper, brokering all engine
+/// calls and waits inside `isocast-mcp`. Returns `true` when the request was
+/// cancelled by MCP `notifications/cancelled` or stdin EOF (response suppressed).
+priv fn run_script_broker(
+    mut srv: Server,
+    mut mcp_in: McpStdin,
+    code: str,
+    timeout_secs: f64,
+    active_id_raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // S7 / R4: honour already-pipelined or pre-queued cancellation (or broken stdout)
+    // before spawning the helper.
+    match poll_mcp_stdin_cancel(mut mcp_in, active_id_raw) {
+        .Cancelled | .BrokenStdout => return true,
+        .None => {},
+    }
+
+    let .Some(helper) = find_isocast_run() else {
+        server_err_result(srv, "`run` requires the `isocast-run` helper beside `isocast-mcp` (or set ISOCAST_RUN)", mut out)
+        return false
+    }
+
+    let timeout_ms: u64 = (timeout_secs * 1000.0).to_u64()
+    let timeout_ns: u64 = timeout_ms * NS_PER_MS
+    let hard_budget_ns: u64 = timeout_ns + RUN_HARD_EXTRA_NS
+
+    let cmd = std.sys.command(helper)
+    // Cleared environment: zero inherited secrets, tokens, PATH, HOME, or ISOCAST_*.
+    let empty_env: Vec<str> = []
+    cmd.env = .Some(move empty_env)
+    std.sys.timeout(mut cmd, hard_budget_ns)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => {
+            server_err_result(srv, "failed to start `isocast-run`: ${e.kind.message()}", mut out)
+            return false
+        },
+    }
+    let child_pid = child.pid()
+
+    let methods = collect_openrpc_methods()
+    let event_kinds = collect_openrpc_event_kinds()
+    let event_kinds_csv = join_str_vec(event_kinds, ", ")
+
+    let child_tx = child_tx_new()
+    let init_wire = build_run_init_line(code, timeout_ms, methods)
+    let _ = child_tx_enqueue(mut child_tx, init_wire.view_of(), false)
+
+    let started_ns = std.sys.Clock.now()
+    let script_deadline_ns = started_ns + timeout_ns
+    let kill_deadline_ns = script_deadline_ns + RUN_GRACE_NS
+    let next_rss_check_ns = started_ns + RUN_RSS_CHECK_NS
+    let socket_path = resolve_socket_path()
+
+    let rx_buf = std.bytes.Bytes.with_capacity(4096)
+    let rx_scan: u64 = 0
+    let rx_had_sens = false
+    let last_seen_id: u64 = 0
+    let queue: Vec<QueuedOp> = []
+    let queue_head: u64 = 0
+    let slots: Vec<ActiveSlot> = []
+    let finished = false
+    let failed_msg = ""
+    let cancel_sent = false
+    let suppressed = false
+    let rss_zero_streak: u64 = 0
+
+    while !finished {
+        // 1. S7 / R4: poll MCP stdin for `notifications/cancelled` or closed client stdout.
+        match poll_mcp_stdin_cancel(mut mcp_in, active_id_raw) {
+            .Cancelled | .BrokenStdout => {
+                suppressed = true
+                finished = true
+                break
+            },
+            .None => {},
+        }
+
+        let now = std.sys.Clock.now()
+
+        // 2. B1 / R2: independent OS memory ceiling (resident + swap on Linux), failing closed
+        //    if the memory query returns 0 across consecutive polls while the helper is still alive.
+        if now >= next_rss_check_ns {
+            next_rss_check_ns = now + RUN_RSS_CHECK_NS
+            let rss = McpNative.proc_rss_bytes(child_pid)
+            if rss > RUN_MAX_CHILD_RSS_BYTES {
+                failed_msg = "script exceeded memory limit (${rss / (1024 * 1024)} MiB resident > ${RUN_MAX_CHILD_RSS_BYTES / (1024 * 1024)} MiB limit)"
+                break
+            } else if rss > 0 {
+                rss_zero_streak = 0
+            } else {
+                let alive = match try child.try_wait() {
+                    .Ok(.Some(_)) => false,
+                    _ => true,
+                }
+                if alive {
+                    rss_zero_streak += 1
+                    if rss_zero_streak >= RUN_RSS_ZERO_MAX {
+                        failed_msg = "cannot verify `isocast-run` resident memory (OS memory query failed)"
+                        break
+                    }
+                }
+            }
+        }
+
+        // 3. Hard timeout enforcement: ask child to cancel at deadline so it can flush logs,
+        //    then hard-kill after RUN_GRACE_NS if it has not emitted done/error.
+        if now >= script_deadline_ns && !cancel_sent {
+            cancel_sent = true
+            if !child_tx_enqueue(mut child_tx, "{\"op\":\"cancel\"}\n", false) {
+                failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+                break
+            }
+        }
+        if now >= kill_deadline_ns {
+            failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+            break
+        }
+
+        let io_progress = false
+
+        // 4. S6: non-blocking flush of queued child stdin writes (`init`, replies, cancel).
+        if child_tx_pending(child_tx) > 0 {
+            if child_tx_flush(mut child, mut child_tx, mut io_progress) == 2 {
+                if now >= script_deadline_ns {
+                    failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+                } else {
+                    failed_msg = "lost connection to `isocast-run` while writing stdin"
+                }
+                break
+            }
+        }
+
+        // 5. Dispatch queued calls/waits up to RUN_MAX_CONCURRENT using O(1) `queue_head`.
+        //    Hold an RPC behind any earlier wait whose `watch` ack has not landed yet
+        //    so `const w = isocast.wait(...); await isocast.switch_scene(...);` cannot miss the event.
+        while slots.len() < RUN_MAX_CONCURRENT && queue_head < queue.len() {
+            if std.sys.Clock.now() >= script_deadline_ns { break }
+            let peek_kind = queue[queue_head].kind
+            let peek_id = queue[queue_head].call_id
+            if peek_kind is .Rpc || peek_kind is .UndoGuarded {
+                let wait_unacked = false
+                let si: u64 = 0
+                while si < slots.len() {
+                    if (slots[si].kind is .WaitEvent || slots[si].kind is .WaitSources)
+                        && !slots[si].subscribed
+                        && slots[si].call_id < peek_id
+                    {
+                        wait_unacked = true
+                        break
+                    }
+                    si += 1
+                }
+                if wait_unacked { break }
+            }
+            let op0 = queue[queue_head].clone()
+            queued_op_zeroize(mut queue[queue_head])
+            queue_head += 1
+            if queue_head == queue.len() {
+                queue.clear()
+                queue_head = 0
+            } else if queue_head >= 32 {
+                let rest: Vec<QueuedOp> = []
+                let qi = queue_head
+                while qi < queue.len() {
+                    rest.push(queue[qi].clone())
+                    queued_op_zeroize(mut queue[qi])
+                    qi += 1
+                }
+                queue = rest
+                queue_head = 0
+            }
+
+            match start_active_slot(mut op0, socket_path, srv.caller_by) {
+                .Ok(slot) => slots.push(move slot),
+                .Err((is_ok_val, text)) => {
+                    let ok = if is_ok_val {
+                        enqueue_child_reply_ok(mut child_tx, op0.call_id, text, false)
+                    } else {
+                        enqueue_child_reply_err(mut child_tx, srv.scrub, op0.call_id, text)
+                    }
+                    if !ok {
+                        failed_msg = "`isocast-run` stdin buffer limit exceeded"
+                        finished = true
+                        break
+                    }
+                },
+            }
+        }
+        if finished { break }
+
+        // 6. Step all active non-blocking Unix sockets / Windows pipe slots concurrently.
+        if slots.len() > 0 {
+            let cur_now = std.sys.Clock.now()
+            let keep: Vec<ActiveSlot> = []
+            for s in move slots {
+                match step_active_slot(mut s, socket_path, srv.caller_by, cur_now, mut io_progress) {
+                    .Pending => keep.push(move s),
+                    .Ok { json } => {
+                        let cid = s.call_id
+                        let smethod = s.method.clone()
+                        let ssens = s.sensitive
+                        active_slot_close(mut s)
+                        // S4: oversized daemon reply fails only this call, not the whole script.
+                        let ok = if json.len() > RUN_MAX_JSON_BYTES {
+                            enqueue_child_reply_err(
+                                mut child_tx, srv.scrub, cid,
+                                "isocast.${smethod}: response exceeds maximum size (${json.len()} bytes > ${RUN_MAX_JSON_BYTES})",
+                            )
+                        } else {
+                            enqueue_child_reply_ok(mut child_tx, cid, json.view_of(), ssens)
+                        }
+                        if ssens { json.zeroize() }
+                        if !ok {
+                            failed_msg = "`isocast-run` stdin buffer limit exceeded"
+                            finished = true
+                        }
+                    },
+                    .Err { msg } => {
+                        let cid = s.call_id
+                        active_slot_close(mut s)
+                        if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, msg) {
+                            failed_msg = "`isocast-run` stdin buffer limit exceeded"
+                            finished = true
+                        }
+                    },
+                }
+            }
+            slots = keep
+            if finished { break }
+        }
+
+        // Flush newly enqueued replies immediately before waiting on child stdout.
+        if child_tx_pending(child_tx) > 0 {
+            if child_tx_flush(mut child, mut child_tx, mut io_progress) == 2 {
+                if std.sys.Clock.now() >= script_deadline_ns {
+                    failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+                } else {
+                    failed_msg = "lost connection to `isocast-run` while delivering reply"
+                }
+                break
+            }
+        }
+
+        // 7. Read next chunk from child stdout with bounded slice.
+        let now2 = std.sys.Clock.now()
+        if now2 >= kill_deadline_ns {
+            failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+            break
+        }
+        let rem_ns = kill_deadline_ns - now2
+        let active_work = slots.len() > 0 || queue_head < queue.len() || child_tx_pending(child_tx) > 0
+        let slice_cap = if io_progress { 0 } else if active_work { RUN_POLL_ACTIVE_NS } else { RUN_POLL_IDLE_NS }
+        let wait_ns = if rem_ns < slice_cap { rem_ns } else { slice_cap }
+        let r = try child.read_stdout_within(mut rx_buf, wait_ns)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() || e.kind is .TimedOut {
+                    continue
+                }
+                failed_msg = "lost connection to `isocast-run`: ${e.kind.message()}"
+                break
+            },
+            .Ok(n) => {
+                // S5: consume ALL complete lines first (enforcing per-line cap), then check
+                // ONLY the remaining unterminated tail against RUN_MAX_CHILD_LINE.
+                let parse_opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+                let line_start: u64 = 0
+                let scan_pos = rx_scan
+                loop {
+                    let v = rx_buf.view_of()
+                    let search_from = if scan_pos >= line_start && scan_pos <= v.len() { scan_pos } else { line_start }
+                    let nl = std.bytes.find_byte(v, search_from, v.len(), '\n')
+                    if nl >= v.len() {
+                        rx_scan = v.len() - line_start
+                        break
+                    }
+                    let line_len = nl - line_start
+                    if line_len > RUN_MAX_CHILD_LINE {
+                        failed_msg = "`isocast-run` output exceeded 16 MiB message limit"
+                        finished = true
+                        break
+                    }
+                    let raw_line = std.bytes.trim_ascii(v[line_start..nl])
+                    line_start = nl + 1
+                    scan_pos = line_start
+                    if raw_line.len() == 0 { continue }
+                    let doc = std.json.Doc.parse_bytes_with(raw_line, parse_opts) catch {
+                        std.json.Bad { .. } => {
+                            failed_msg = "`isocast-run` sent unreadable JSON"
+                            finished = true
+                            break
+                        },
+                    }
+                    let root = doc.root()
+                    if !root.is_object() {
+                        failed_msg = "`isocast-run` sent non-object frame"
+                        finished = true
+                        break
+                    }
+                    // Envelope duplicate-key check on every frame (does not reject >4096-key script return values).
+                    if check_no_dup_keys(root, srv.sip, 0, 0) is .Some(dup) {
+                        failed_msg = dup
+                        finished = true
+                        break
+                    }
+                    let op = match root.get("op") {
+                        .Some(ov) => ov.as_str() ?? "",
+                        .None => "",
+                    }
+                    if op == "call" {
+                        if check_no_dup_keys(root, srv.sip, 0, 16) is .Some(dup) {
+                            failed_msg = dup
+                            finished = true
+                            break
+                        }
+                        if handle_child_call_req(
+                            mut srv, mut child_tx, root, methods,
+                            mut last_seen_id, slots.len(), mut queue, queue_head,
+                            script_deadline_ns, mut rx_had_sens,
+                        ) is .Some(pe) {
+                            failed_msg = pe
+                            finished = true
+                            break
+                        }
+                    } else if op == "wait" {
+                        if check_no_dup_keys(root, srv.sip, 0, 16) is .Some(dup) {
+                            failed_msg = dup
+                            finished = true
+                            break
+                        }
+                        if handle_child_wait_req(
+                            srv, mut child_tx, root, event_kinds, event_kinds_csv,
+                            mut last_seen_id, slots.len(), mut queue, queue_head,
+                            script_deadline_ns,
+                        ) is .Some(pe) {
+                            failed_msg = pe
+                            finished = true
+                            break
+                        }
+                    } else if op == "done" {
+                        let elapsed_ms = std.u64.saturating_sub(std.sys.Clock.now(), started_ns) / NS_PER_MS
+                        if format_run_success_tool(srv, root, elapsed_ms, mut out) is .Some(fe) {
+                            failed_msg = fe
+                        }
+                        finished = true
+                        break
+                    } else if op == "error" {
+                        let to_override = if cancel_sent { "script timed out after ${run_format_timeout(timeout_secs)}" } else { "" }
+                        format_run_error_tool(srv, root, to_override, mut out)
+                        finished = true
+                        break
+                    } else {
+                        failed_msg = "`isocast-run` sent unknown op"
+                        finished = true
+                        break
+                    }
+                }
+                if line_start > 0 {
+                    if rx_had_sens {
+                        bytes_consume_zeroed(mut rx_buf, line_start)
+                        if rx_buf.is_empty() { rx_had_sens = false }
+                    } else {
+                        rx_buf.consume(line_start)
+                    }
+                }
+                if finished { break }
+                if rx_buf.len() > RUN_MAX_CHILD_LINE {
+                    failed_msg = "`isocast-run` output exceeded 16 MiB message limit"
+                    break
+                }
+                if n == 0 {
+                    if std.sys.Clock.now() >= script_deadline_ns {
+                        failed_msg = "script timed out after ${run_format_timeout(timeout_secs)}"
+                    } else {
+                        failed_msg = "`isocast-run` exited before completing `run`"
+                    }
+                    break
+                }
+            },
+        }
+    }
+
+    // Close all active daemon/watch sockets and zeroize any remaining sensitive buffers.
+    for s in move slots {
+        active_slot_close(mut s)
+    }
+    let qi = queue_head
+    while qi < queue.len() {
+        queued_op_zeroize(mut queue[qi])
+        qi += 1
+    }
+    if rx_had_sens { rx_buf.zeroize() }
+    child_tx_clear(mut child_tx)
+
+    child.close_stdin()
+    if suppressed {
+        child.abort()
+        out.clear()
+        return true
+    }
+    if !failed_msg.is_empty() {
+        child.abort()
+        server_err_result(srv, failed_msg, mut out)
+        return false
+    }
+    let exited = match try child.wait_within(200 * NS_PER_MS) {
+        .Ok(opt) => opt.is_some(),
+        .Err(_) => false,
+    }
+    if exited {
+        let _ex = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    } else {
+        child.abort()
+    }
+    if out.len() > SHRINK_THRESHOLD {
+        srv.conn.had_large = true
+    }
+    false
+}
+
+test "find_isocast_run_for finds ISOCAST_RUN and sibling only, never PATH or isocast CLI" {
+    let env_win = std.sys.EnvMap.from([("PATH", "C:\\bin"), ("PATHEXT", ".EXE")])?
+    provide { std.sys.Env.Fixed(move env_win), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\app")?
+        std.sys.Fs.make_dir_all("C:\\bin")?
+        std.sys.Fs.write("C:\\bin\\isocast-run.exe", [77u8, 90u8])?
+        std.sys.Fs.write("C:\\app\\isocast.exe", [77u8, 90u8])?
+        // Does NOT fall back to PATH or Rust CLI `isocast.exe`.
+        assert find_isocast_run_for(.Windows, .Some("C:\\app\\isocast-mcp.exe")) is .None
+        // Finds sibling `isocast-run.exe` beside `isocast-mcp.exe`.
+        std.sys.Fs.write("C:\\app\\isocast-run.exe", [77u8, 90u8])?
+        assert find_isocast_run_for(.Windows, .Some("C:\\app\\isocast-mcp.exe")) == .Some("C:\\app\\isocast-run.exe")
+    }
+    let env_ov = std.sys.EnvMap.from([("ISOCAST_RUN", "/opt/isocast-run")])?
+    provide { std.sys.Env.Fixed(move env_ov), std.sys.MemFs } {
+        assert find_isocast_run_for(.Posix, .None) == .Some("/opt/isocast-run")
+    }
+}
+
+test "event_matches and evaluate_source_wait match js.rs semantics" {
+    let hb = std.json.Doc.parse("{\"type\":\"remote_heartbeat\"}")?
+    assert !run_event_matches(hb.root(), "stopped", "")
+    let stopped = std.json.Doc.parse("{\"type\":\"stopped\"}")?
+    assert run_event_matches(stopped.root(), "stopped", "")
+    let scene = std.json.Doc.parse("{\"type\":\"scene_changed\",\"scene\":\"live\"}")?
+    assert run_event_matches(scene.root(), "scene_changed", "{\"scene\":\"live\"}")
+    assert !run_event_matches(scene.root(), "scene_changed", "{\"scene\":\"brb\"}")
+
+    let states: Vec<SourceStateEntry> = []
+    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"opening\"}")
+    assert evaluate_source_wait(["cam"], "settled", states) is .Pending
+    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"running\"}")
+    assert evaluate_source_wait(["cam"], "running", states) is .Ready { .. }
+    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"failed\",\"error\":\"busy\"}")
+    match evaluate_source_wait(["cam"], "running", states) {
+        .Failed { msg } => assert msg == "source \"cam\" failed: busy",
+        _ => assert false,
+    }
+    assert evaluate_source_wait(["cam"], "failed", states) is .Ready { .. }
+    assert evaluate_source_wait(["cam"], "settled", states) is .Ready { .. }
+}
+
+test "collect_openrpc_methods and collect_openrpc_event_kinds stay in lockstep with generated OpenRPC index" {
+    let m = collect_openrpc_methods()
+    assert m.len() == TOTAL_METHODS
+    assert is_known_openrpc_method(m, "status")
+    assert is_known_openrpc_method(m, "apply_checked")
+    assert is_known_openrpc_method(m, "chat_read")
+    assert !is_known_openrpc_method(m, "nonexistent_method")
+
+    let kinds = collect_openrpc_event_kinds()
+    assert kinds.len() == 44
+    assert str_vec_has(kinds, "setup_changed")
+    assert str_vec_has(kinds, "scene_changed")
+    assert str_vec_has(kinds, "source_changed")
+    assert str_vec_has(kinds, "stopped")
+    assert str_vec_has(kinds, "chat_changed")
+    assert !str_vec_has(kinds, "not_an_event")
+}
+
+test "is_cancel_notification_for matches numeric and string requestIds and ignores other frames" {
+    assert is_cancel_notification_for("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}", "42")
+    assert is_cancel_notification_for("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"req-7\",\"reason\":\"stop\"}}", "\"req-7\"")
+    assert !is_cancel_notification_for("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":43}}", "42")
+    assert !is_cancel_notification_for("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}", "42")
+    assert !is_cancel_notification_for("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", "42")
+}
+
+test "native proc_rss_bytes reports non-zero footprint for current process" {
+    provide { McpNative } {
+        let pid = std.os.current_pid()
+        let rss = McpNative.proc_rss_bytes(pid)
+        assert rss > 0
+    }
+}
+
+test "R3/R4: stdin queue stall preserves complete lines and pre-queued cancel is honoured" {
+    let st = mcp_stdin_new()
+    // Fill queue to MAX_QUEUED_STDIN_BYTES - 16 so the next 64-byte line does not fit.
+    let big = std.bytes.Bytes.zeroed(MAX_QUEUED_STDIN_BYTES - 16)
+    assert mcp_stdin_push_queued(mut st, big.view_of())
+    st.buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n")
+    let cancelled = false
+    let stalled = false
+    drain_mcp_stdin_buf(mut st, "1", mut cancelled, mut stalled)
+    assert stalled && !cancelled && !st.discarding
+    // Complete line must remain intact in `st.buf` (never dropped by tail discard).
+    assert st.buf.len() == 42
+
+    // R4: a cancel queued behind a pending run request is found and cleared when its turn comes.
+    let st2 = mcp_stdin_new()
+    assert mcp_stdin_push_queued(mut st2, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}")
+    assert mcp_stdin_push_queued(mut st2, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}")
+    assert mcp_stdin_take_queued_cancel(mut st2, "7")
+    assert !mcp_stdin_take_queued_cancel(mut st2, "7")
+    // First slot was zeroized/cleared; second slot (`ping` id=8) remains intact.
+    match mcp_stdin_pop_queued(mut st2) {
+        .Some((ov, b)) => assert !ov && b.len() == 0,
+        .None => assert false,
+    }
+    match mcp_stdin_pop_queued(mut st2) {
+        .Some((ov, b)) => assert !ov && b.len() > 0,
+        .None => assert false,
+    }
+}

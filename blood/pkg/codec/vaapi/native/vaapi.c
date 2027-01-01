@@ -374,17 +374,20 @@ static VAStatus rate_control(Driver *d, Job *j, const Settings *c) {
     };
     PARAM(VAEncMiscParameterBufferType, fps);
     if (c->mode == CQP) return VA_STATUS_SUCCESS;
+    uint32_t pct = (uint32_t)((uint64_t)c->kbps * 100 / c->peak);
     struct { VAEncMiscParameterType type; VAEncMiscParameterRateControl value; } rate = {
         .type = VAEncMiscParameterTypeRateControl,
         .value = { .bits_per_second = c->peak * 1000, .window_size = 1000, .initial_qp = 26,
-                   .target_percentage = (uint64_t)c->kbps * 100 / c->peak }
+                   .target_percentage = c->mode == CBR ? 100 : (pct ? pct : 1) }
     };
     rate.value.rc_flags.bits.reset = d->retune;
     rate.value.rc_flags.bits.disable_frame_skip = 1;
+    rate.value.rc_flags.bits.disable_bit_stuffing = c->mode != CBR;
     PARAM(VAEncMiscParameterBufferType, rate);
     struct { VAEncMiscParameterType type; VAEncMiscParameterHRD value; } hrd = {
         .type = VAEncMiscParameterTypeHRD,
-        .value = { .initial_buffer_fullness = c->peak * 500, .buffer_size = c->peak * 1000 }
+        .value = { .initial_buffer_fullness = c->mode == CBR ? c->peak * 900 : c->peak * 500,
+                   .buffer_size = c->peak * 1000 }
     };
     PARAM(VAEncMiscParameterBufferType, hrd);
     return VA_STATUS_SUCCESS;
