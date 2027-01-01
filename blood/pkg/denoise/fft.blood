@@ -1,0 +1,310 @@
+// 960-point real FFT / IFFT via packed 480-point Stockham mixed-radix complex FFT (5 x 3 x 4 x 4 x 2).
+// Zero heap allocation: callers supply 480-element ping-pong work buffers.
+namespace denoise
+
+priv const C3_SIN: f32 = 0.8660254037844386
+priv const C5_C1: f32 = 0.30901699437494745
+priv const C5_S1: f32 = 0.9510565162951535
+priv const C5_C2: f32 = -0.8090169943749475
+priv const C5_S2: f32 = 0.5877852522924731
+
+// Stage 0: radix-5, m=1, q=96. Reads a[0..480], writes b[0..480].
+priv fn stage0_r5(
+    a_re: [f32], a_im: [f32], mut b_re: [f32], mut b_im: [f32], sign: f32,
+) {
+    let s1 = sign * C5_S1
+    let s2 = sign * C5_S2
+    for p in 0u64..96 {
+        let r0 = a_re[p]; let i0 = a_im[p]
+        let r1 = a_re[p + 96]; let i1 = a_im[p + 96]
+        let r2 = a_re[p + 192]; let i2 = a_im[p + 192]
+        let r3 = a_re[p + 288]; let i3 = a_im[p + 288]
+        let r4 = a_re[p + 384]; let i4 = a_im[p + 384]
+
+        let t1_re = r1 + r4; let t1_im = i1 + i4
+        let t2_re = r2 + r3; let t2_im = i2 + i3
+        let t3_re = r1 - r4; let t3_im = i1 - i4
+        let t4_re = r2 - r3; let t4_im = i2 - i3
+
+        let m1_re = r0 + C5_C1 * t1_re + C5_C2 * t2_re
+        let m1_im = i0 + C5_C1 * t1_im + C5_C2 * t2_im
+        let m2_re = r0 + C5_C2 * t1_re + C5_C1 * t2_re
+        let m2_im = i0 + C5_C2 * t1_im + C5_C1 * t2_im
+
+        let d1_re = -(s1 * t3_im + s2 * t4_im)
+        let d1_im = s1 * t3_re + s2 * t4_re
+        let d2_re = -(s2 * t3_im - s1 * t4_im)
+        let d2_im = s2 * t3_re - s1 * t4_re
+
+        let dst = p * 5
+        b_re[dst] = r0 + t1_re + t2_re
+        b_im[dst] = i0 + t1_im + t2_im
+        b_re[dst + 1] = m1_re + d1_re
+        b_im[dst + 1] = m1_im + d1_im
+        b_re[dst + 2] = m2_re + d2_re
+        b_im[dst + 2] = m2_im + d2_im
+        b_re[dst + 3] = m2_re - d2_re
+        b_im[dst + 3] = m2_im - d2_im
+        b_re[dst + 4] = m1_re - d1_re
+        b_im[dst + 4] = m1_im - d1_im
+    }
+}
+
+// Stage 1: radix-3, m=5, q=32. Reads a[0..480], writes b[0..480].
+priv fn stage1_r3(
+    a_re: [f32], a_im: [f32], mut b_re: [f32], mut b_im: [f32], sign: f32,
+) {
+    let s3 = sign * C3_SIN
+    for p in 0u64..32 {
+        let s0_base = p * 5
+        let s1_base = (p + 32) * 5
+        let s2_base = (p + 64) * 5
+        let dst_base = p * 15
+        for j in 0u64..5 {
+            let r0 = a_re[s0_base + j]; let i0 = a_im[s0_base + j]
+
+            let x1_re = a_re[s1_base + j]; let x1_im = a_im[s1_base + j]
+            let w1_re = TW_S1_COS[j * 2]; let w1_im = sign * TW_S1_SIN[j * 2]
+            let r1 = x1_re * w1_re - x1_im * w1_im
+            let i1 = x1_re * w1_im + x1_im * w1_re
+
+            let x2_re = a_re[s2_base + j]; let x2_im = a_im[s2_base + j]
+            let w2_re = TW_S1_COS[j * 2 + 1]; let w2_im = sign * TW_S1_SIN[j * 2 + 1]
+            let r2 = x2_re * w2_re - x2_im * w2_im
+            let i2 = x2_re * w2_im + x2_im * w2_re
+
+            let t1_re = r1 + r2; let t1_im = i1 + i2
+            let t2_re = r1 - r2; let t2_im = i1 - i2
+            let m1_re = r0 - 0.5f32 * t1_re; let m1_im = i0 - 0.5f32 * t1_im
+            let m2_re = -s3 * t2_im; let m2_im = s3 * t2_re
+
+            b_re[dst_base + j] = r0 + t1_re
+            b_im[dst_base + j] = i0 + t1_im
+            b_re[dst_base + 5 + j] = m1_re + m2_re
+            b_im[dst_base + 5 + j] = m1_im + m2_im
+            b_re[dst_base + 10 + j] = m1_re - m2_re
+            b_im[dst_base + 10 + j] = m1_im - m2_im
+        }
+    }
+}
+
+// Generic radix-4 Stockham stage (used for m=15,q=8 and m=60,q=2).
+priv fn stage_r4(
+    a_re: [f32], a_im: [f32], mut b_re: [f32], mut b_im: [f32],
+    tw_cos: [f32], tw_sin: [f32], m: u64, q: u64, sign: f32,
+) {
+    let qm = q * m
+    let rm = 4 * m
+    for p in 0u64..q {
+        let s0_base = p * m
+        let s1_base = s0_base + qm
+        let s2_base = s1_base + qm
+        let s3_base = s2_base + qm
+        let dst_base = p * rm
+        for j in 0u64..m {
+            let r0 = a_re[s0_base + j]; let i0 = a_im[s0_base + j]
+
+            let tw_off = j * 3
+            let x1_re = a_re[s1_base + j]; let x1_im = a_im[s1_base + j]
+            let w1_re = tw_cos[tw_off]; let w1_im = sign * tw_sin[tw_off]
+            let r1 = x1_re * w1_re - x1_im * w1_im
+            let i1 = x1_re * w1_im + x1_im * w1_re
+
+            let x2_re = a_re[s2_base + j]; let x2_im = a_im[s2_base + j]
+            let w2_re = tw_cos[tw_off + 1]; let w2_im = sign * tw_sin[tw_off + 1]
+            let r2 = x2_re * w2_re - x2_im * w2_im
+            let i2 = x2_re * w2_im + x2_im * w2_re
+
+            let x3_re = a_re[s3_base + j]; let x3_im = a_im[s3_base + j]
+            let w3_re = tw_cos[tw_off + 2]; let w3_im = sign * tw_sin[tw_off + 2]
+            let r3 = x3_re * w3_re - x3_im * w3_im
+            let i3 = x3_re * w3_im + x3_im * w3_re
+
+            let t0_re = r0 + r2; let t0_im = i0 + i2
+            let t1_re = r0 - r2; let t1_im = i0 - i2
+            let t2_re = r1 + r3; let t2_im = i1 + i3
+            let t3_re = r1 - r3; let t3_im = i1 - i3
+
+            let rot_re = -sign * t3_im
+            let rot_im = sign * t3_re
+
+            b_re[dst_base + j] = t0_re + t2_re
+            b_im[dst_base + j] = t0_im + t2_im
+            b_re[dst_base + m + j] = t1_re + rot_re
+            b_im[dst_base + m + j] = t1_im + rot_im
+            b_re[dst_base + 2 * m + j] = t0_re - t2_re
+            b_im[dst_base + 2 * m + j] = t0_im - t2_im
+            b_re[dst_base + 3 * m + j] = t1_re - rot_re
+            b_im[dst_base + 3 * m + j] = t1_im - rot_im
+        }
+    }
+}
+
+// Stage 4: radix-2, m=240, q=1. Reads a[0..480], writes b[0..480].
+priv fn stage4_r2(
+    a_re: [f32], a_im: [f32], mut b_re: [f32], mut b_im: [f32], sign: f32,
+) {
+    for j in 0u64..240 {
+        let r0 = a_re[j]; let i0 = a_im[j]
+        let x1_re = a_re[240 + j]; let x1_im = a_im[240 + j]
+        let w1_re = TW_S4_COS[j]; let w1_im = sign * TW_S4_SIN[j]
+        let r1 = x1_re * w1_re - x1_im * w1_im
+        let i1 = x1_re * w1_im + x1_im * w1_re
+
+        b_re[j] = r0 + r1
+        b_im[j] = i0 + i1
+        b_re[240 + j] = r0 - r1
+        b_im[240 + j] = i0 - i1
+    }
+}
+
+// 480-point complex FFT. Input in a_re/a_im, output in b_re/b_im (5 stages).
+priv fn cfft_480(
+    mut a_re: [f32], mut a_im: [f32], mut b_re: [f32], mut b_im: [f32], sign: f32,
+) {
+    stage0_r5(a_re, a_im, mut b_re, mut b_im, sign)
+    stage1_r3(b_re, b_im, mut a_re, mut a_im, sign)
+    stage_r4(a_re, a_im, mut b_re, mut b_im, TW_S2_COS, TW_S2_SIN, 15, 8, sign)
+    stage_r4(b_re, b_im, mut a_re, mut a_im, TW_S3_COS, TW_S3_SIN, 60, 2, sign)
+    stage4_r2(a_re, a_im, mut b_re, mut b_im, sign)
+}
+
+// Unnormalized forward 960-point real-to-complex FFT.
+// input: 960 real f32s. out_re/out_im: 481 complex bins.
+// a_re/a_im/b_re/b_im: 480-element scratch buffers.
+priv fn rfft_960(
+    input: [f32],
+    mut out_re: [f32],
+    mut out_im: [f32],
+    mut a_re: [f32],
+    mut a_im: [f32],
+    mut b_re: [f32],
+    mut b_im: [f32],
+) {
+    for n in 0u64..480 {
+        a_re[n] = input[2 * n]
+        a_im[n] = input[2 * n + 1]
+    }
+    cfft_480(mut a_re, mut a_im, mut b_re, mut b_im, -1.0f32)
+
+    out_re[0] = b_re[0] + b_im[0]
+    out_im[0] = 0.0f32
+    out_re[480] = b_re[0] - b_im[0]
+    out_im[480] = 0.0f32
+    out_re[240] = b_re[240]
+    out_im[240] = -b_im[240]
+
+    for k in 1u64..240 {
+        let mk = 480 - k
+        let zk_re = b_re[k]; let zk_im = b_im[k]
+        let zmk_re = b_re[mk]; let zmk_im = b_im[mk]
+
+        // E_k = 0.5 * (Z[k] + conj(Z[480-k]))
+        let e_re = 0.5f32 * (zk_re + zmk_re)
+        let e_im = 0.5f32 * (zk_im - zmk_im)
+        // O_k = -0.5i * (Z[k] - conj(Z[480-k]))
+        let o_re = 0.5f32 * (zk_im + zmk_im)
+        let o_im = -0.5f32 * (zk_re - zmk_re)
+
+        // W_960^k = cos - i*sin
+        let w_re = RFFT_COS[k]
+        let w_im = -RFFT_SIN[k]
+        let wo_re = w_re * o_re - w_im * o_im
+        let wo_im = w_re * o_im + w_im * o_re
+
+        out_re[k] = e_re + wo_re
+        out_im[k] = e_im + wo_im
+        out_re[mk] = e_re - wo_re
+        out_im[mk] = -(e_im - wo_im)
+    }
+}
+
+// Unnormalized inverse 960-point complex-to-real FFT (scales by 960, matching realfft).
+// in_re/in_im: 481 complex bins. output: 960 real f32s.
+// a_re/a_im/b_re/b_im: 480-element scratch buffers.
+priv fn irfft_960(
+    in_re: [f32],
+    in_im: [f32],
+    mut output: [f32],
+    mut a_re: [f32],
+    mut a_im: [f32],
+    mut b_re: [f32],
+    mut b_im: [f32],
+) {
+    // 2*Z[0] = (X[0] + X[480]) + i*(X[0] - X[480])
+    a_re[0] = in_re[0] + in_re[480]
+    a_im[0] = in_re[0] - in_re[480]
+    // 2*Z[240] = 2*conj(X[240])
+    a_re[240] = 2.0f32 * in_re[240]
+    a_im[240] = -2.0f32 * in_im[240]
+
+    for k in 1u64..240 {
+        let mk = 480 - k
+        let xk_re = in_re[k]; let xk_im = in_im[k]
+        let xmk_re = in_re[mk]; let xmk_im = in_im[mk]
+
+        // 2*E_k = X[k] + conj(X[480-k])
+        let e2_re = xk_re + xmk_re
+        let e2_im = xk_im - xmk_im
+        // D_k = X[k] - conj(X[480-k])
+        let d_re = xk_re - xmk_re
+        let d_im = xk_im + xmk_im
+
+        // conj(W_960^k) = cos + i*sin; 2*O_k = conj(W)*D_k
+        let w_re = RFFT_COS[k]
+        let w_im = RFFT_SIN[k]
+        let o2_re = w_re * d_re - w_im * d_im
+        let o2_im = w_re * d_im + w_im * d_re
+
+        // 2*Z[k] = 2*E_k + i*(2*O_k)
+        a_re[k] = e2_re - o2_im
+        a_im[k] = e2_im + o2_re
+        // 2*Z[480-k] = conj(2*E_k - i*(2*O_k))
+        a_re[mk] = e2_re + o2_im
+        a_im[mk] = -(e2_im - o2_re)
+    }
+
+    cfft_480(mut a_re, mut a_im, mut b_re, mut b_im, 1.0f32)
+
+    for n in 0u64..480 {
+        output[2 * n] = b_re[n]
+        output[2 * n + 1] = b_im[n]
+    }
+}
+
+test "rfft_960 and irfft_960 match direct DFT and invert to 960x" {
+    let x = [0.0f32; 960]
+    let state = 123456789u64
+    for i in 0u64..960 {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u = ((state >> 40).to_f64() / 16777216.0) * 2.0 - 1.0
+        x[i] = u.to_f32()
+    }
+    let out_re = [0.0f32; 481]
+    let out_im = [0.0f32; 481]
+    let a_re = [0.0f32; 480]
+    let a_im = [0.0f32; 480]
+    let b_re = [0.0f32; 480]
+    let b_im = [0.0f32; 480]
+    rfft_960(x, mut out_re, mut out_im, mut a_re, mut a_im, mut b_re, mut b_im)
+
+    // Spot-check selected bins against direct f64 DFT.
+    for k in [0u64, 1, 7, 63, 240, 317, 479, 480] {
+        let re = 0.0f64
+        let im = 0.0f64
+        for n in 0u64..960 {
+            let ang = -2.0 * std.f64.PI * (k * n).to_f64() / 960.0
+            let v = x[n].to_f64()
+            re += v * std.f64.cos(ang)
+            im += v * std.f64.sin(ang)
+        }
+        assert (out_re[k].to_f64() - re).abs() < 1e-3
+        assert (out_im[k].to_f64() - im).abs() < 1e-3
+    }
+
+    let y = [0.0f32; 960]
+    irfft_960(out_re, out_im, mut y, mut a_re, mut a_im, mut b_re, mut b_im)
+    for n in 0u64..960 {
+        assert (y[n] / 960.0f32 - x[n]).abs() < 1e-5
+    }
+}

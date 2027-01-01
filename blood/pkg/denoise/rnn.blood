@@ -1,0 +1,232 @@
+// Recurrent neural network inference ported from nnnoiseless-0.5.2/src/{rnn,util}.rs (BSD-3-Clause).
+namespace denoise
+
+priv const MAX_NEURONS: u64 = 128
+priv const WEIGHTS_SCALE: f32 = 1.0f32 / 256.0f32
+priv const ACT_TANH: u8 = 0
+priv const ACT_SIGMOID: u8 = 1
+
+priv const TANSIG_TABLE: [f32; 201] = [
+    0.000000, 0.039979, 0.079830, 0.119427, 0.158649, 0.197375, 0.235496, 0.272905, 0.309507,
+    0.345214, 0.379949, 0.413644, 0.446244, 0.477700, 0.507977, 0.537050, 0.564900, 0.591519,
+    0.616909, 0.641077, 0.664037, 0.685809, 0.706419, 0.725897, 0.744277, 0.761594, 0.777888,
+    0.793199, 0.807569, 0.821040, 0.833655, 0.845456, 0.856485, 0.866784, 0.876393, 0.885352,
+    0.893698, 0.901468, 0.908698, 0.915420, 0.921669, 0.927473, 0.932862, 0.937863, 0.942503,
+    0.946806, 0.950795, 0.954492, 0.957917, 0.961090, 0.964028, 0.966747, 0.969265, 0.971594,
+    0.973749, 0.975743, 0.977587, 0.979293, 0.980869, 0.982327, 0.983675, 0.984921, 0.986072,
+    0.987136, 0.988119, 0.989027, 0.989867, 0.990642, 0.991359, 0.992020, 0.992631, 0.993196,
+    0.993718, 0.994199, 0.994644, 0.995055, 0.995434, 0.995784, 0.996108, 0.996407, 0.996682,
+    0.996937, 0.997172, 0.997389, 0.997590, 0.997775, 0.997946, 0.998104, 0.998249, 0.998384,
+    0.998508, 0.998623, 0.998728, 0.998826, 0.998916, 0.999000, 0.999076, 0.999147, 0.999213,
+    0.999273, 0.999329, 0.999381, 0.999428, 0.999472, 0.999513, 0.999550, 0.999585, 0.999617,
+    0.999646, 0.999673, 0.999699, 0.999722, 0.999743, 0.999763, 0.999781, 0.999798, 0.999813,
+    0.999828, 0.999841, 0.999853, 0.999865, 0.999875, 0.999885, 0.999893, 0.999902, 0.999909,
+    0.999916, 0.999923, 0.999929, 0.999934, 0.999939, 0.999944, 0.999948, 0.999952, 0.999956,
+    0.999959, 0.999962, 0.999965, 0.999968, 0.999970, 0.999973, 0.999975, 0.999977, 0.999978,
+    0.999980, 0.999982, 0.999983, 0.999984, 0.999986, 0.999987, 0.999988, 0.999989, 0.999990,
+    0.999990, 0.999991, 0.999992, 0.999992, 0.999993, 0.999994, 0.999994, 0.999994, 0.999995,
+    0.999995, 0.999996, 0.999996, 0.999996, 0.999997, 0.999997, 0.999997, 0.999997, 0.999997,
+    0.999998, 0.999998, 0.999998, 0.999998, 0.999998, 0.999998, 0.999999, 0.999999, 0.999999,
+    0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999,
+    0.999999, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000,
+    1.000000, 1.000000, 1.000000,
+]
+
+@inline
+priv fn tansig_approx(x_in: f32) -> f32 {
+    if !(x_in < 8.0f32) { return 1.0f32 }
+    if !(x_in > -8.0f32) { return -1.0f32 }
+    let sign = if x_in < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let x = if x_in < 0.0f32 { -x_in } else { x_in }
+    let i_f = std.f32.floor(0.5f32 + 25.0f32 * x)
+    x -= 0.04f32 * i_f
+    let y = TANSIG_TABLE[i_f.to_u64()]
+    let dy = 1.0f32 - y * y
+    let y2 = y + x * dy * (1.0f32 - y * x)
+    sign * y2
+}
+
+@inline
+priv fn sigmoid_approx(x: f32) -> f32 {
+    0.5f32 + 0.5f32 * tansig_approx(0.5f32 * x)
+}
+
+@inline
+priv fn relu(x: f32) -> f32 {
+    std.f32.max(x, 0.0f32)
+}
+
+@inline
+priv fn activate(act: u8, x: f32) -> f32 {
+    if act == ACT_SIGMOID {
+        sigmoid_approx(x)
+    } else if act == ACT_TANH {
+        tansig_approx(x)
+    } else {
+        relu(x)
+    }
+}
+
+priv fn submatrix_mul_add(
+    data: [i8], stride: u64, offset: u64, mut output: [f32], input: [f32], nb_inputs: u64, nb_neurons: u64,
+) {
+    for c in 0u64..nb_inputs {
+        let inp = input[c]
+        let base = c * stride + offset
+        let j = 0u64
+        while j + 4 <= nb_neurons {
+            output[j] += data[base + j].to_f32() * inp
+            output[j + 1] += data[base + j + 1].to_f32() * inp
+            output[j + 2] += data[base + j + 2].to_f32() * inp
+            output[j + 3] += data[base + j + 3].to_f32() * inp
+            j += 4
+        }
+        while j < nb_neurons {
+            output[j] += data[base + j].to_f32() * inp
+            j += 1
+        }
+    }
+}
+
+priv fn dense_compute(
+    weights: [i8], bias: [i8], nb_inputs: u64, nb_neurons: u64, act: u8,
+    mut output: [f32], input: [f32],
+) {
+    for j in 0u64..nb_neurons {
+        output[j] = bias[j].to_f32()
+    }
+    submatrix_mul_add(weights, nb_neurons, 0, mut output, input, nb_inputs, nb_neurons)
+    for j in 0u64..nb_neurons {
+        output[j] = activate(act, output[j] * WEIGHTS_SCALE)
+    }
+}
+
+priv fn gru_compute(
+    iw: [i8], rw: [i8], bias: [i8], nb_inputs: u64, nb_neurons: u64, act: u8,
+    mut state: [f32], input: [f32],
+) {
+    let z = [0.0f32; 128]
+    let r = [0.0f32; 128]
+    let h = [0.0f32; 128]
+    let stride = nb_neurons * 3
+
+    // Initialize all three gates with bias and accumulate input weights in a single pass.
+    for j in 0u64..nb_neurons {
+        z[j] = bias[j].to_f32()
+        r[j] = bias[nb_neurons + j].to_f32()
+        h[j] = bias[2 * nb_neurons + j].to_f32()
+    }
+    for c in 0u64..nb_inputs {
+        let inp = input[c]
+        let base_z = c * stride
+        let base_r = base_z + nb_neurons
+        let base_h = base_r + nb_neurons
+        for j in 0u64..nb_neurons {
+            z[j] += iw[base_z + j].to_f32() * inp
+            r[j] += iw[base_r + j].to_f32() * inp
+            h[j] += iw[base_h + j].to_f32() * inp
+        }
+    }
+
+    // Recurrent contribution to z and r gates in one pass over rw.
+    for c in 0u64..nb_neurons {
+        let sc = state[c]
+        let base_z = c * stride
+        let base_r = base_z + nb_neurons
+        for j in 0u64..nb_neurons {
+            z[j] += rw[base_z + j].to_f32() * sc
+            r[j] += rw[base_r + j].to_f32() * sc
+        }
+    }
+
+    for j in 0u64..nb_neurons {
+        z[j] = sigmoid_approx(WEIGHTS_SCALE * z[j])
+        r[j] = state[j] * sigmoid_approx(WEIGHTS_SCALE * r[j])
+    }
+
+    // Recurrent contribution to h gate using reset state r.
+    submatrix_mul_add(rw, stride, 2 * nb_neurons, mut h, r, nb_neurons, nb_neurons)
+
+    for j in 0u64..nb_neurons {
+        let hj = activate(act, WEIGHTS_SCALE * h[j])
+        state[j] = z[j] * state[j] + (1.0f32 - z[j]) * hj
+    }
+}
+
+priv struct RnnState {
+    vad_gru: [f32; 24],
+    noise_gru: [f32; 48],
+    denoise_gru: [f32; 96],
+}
+
+priv fn rnn_new() -> RnnState {
+    RnnState {
+        vad_gru: [0.0f32; 24],
+        noise_gru: [0.0f32; 48],
+        denoise_gru: [0.0f32; 96],
+    }
+}
+
+priv fn rnn_reset(mut s: RnnState) {
+    s.vad_gru = [0.0f32; 24]
+    s.noise_gru = [0.0f32; 48]
+    s.denoise_gru = [0.0f32; 96]
+}
+
+priv fn rnn_compute(mut s: RnnState, mut gains: [f32], mut vad: [f32], input: [f32]) {
+    let buf = [0.0f32; 384]
+    let denoise_buf = [0.0f32; 384]
+
+    dense_compute(
+        INPUT_DENSE_IW, INPUT_DENSE_BIAS, INPUT_DENSE_IN, INPUT_DENSE_OUT, INPUT_DENSE_ACT,
+        mut buf[0..INPUT_DENSE_OUT], input,
+    )
+    gru_compute(
+        VAD_GRU_IW, VAD_GRU_RW, VAD_GRU_BIAS, VAD_GRU_IN, VAD_GRU_OUT, VAD_GRU_ACT,
+        mut s.vad_gru, buf[0..INPUT_DENSE_OUT],
+    )
+    dense_compute(
+        VAD_OUTPUT_IW, VAD_OUTPUT_BIAS, VAD_OUTPUT_IN, VAD_OUTPUT_OUT, VAD_OUTPUT_ACT,
+        mut vad, s.vad_gru,
+    )
+
+    for j in 0u64..VAD_GRU_OUT {
+        buf[INPUT_DENSE_OUT + j] = s.vad_gru[j]
+    }
+    for j in 0u64..INPUT_DENSE_IN {
+        buf[INPUT_DENSE_OUT + VAD_GRU_OUT + j] = input[j]
+    }
+    gru_compute(
+        NOISE_GRU_IW, NOISE_GRU_RW, NOISE_GRU_BIAS, NOISE_GRU_IN, NOISE_GRU_OUT, NOISE_GRU_ACT,
+        mut s.noise_gru, buf[0..NOISE_GRU_IN],
+    )
+
+    for j in 0u64..VAD_GRU_OUT {
+        denoise_buf[j] = s.vad_gru[j]
+    }
+    for j in 0u64..NOISE_GRU_OUT {
+        denoise_buf[VAD_GRU_OUT + j] = s.noise_gru[j]
+    }
+    for j in 0u64..INPUT_DENSE_IN {
+        denoise_buf[VAD_GRU_OUT + NOISE_GRU_OUT + j] = input[j]
+    }
+    gru_compute(
+        DENOISE_GRU_IW, DENOISE_GRU_RW, DENOISE_GRU_BIAS, DENOISE_GRU_IN, DENOISE_GRU_OUT, DENOISE_GRU_ACT,
+        mut s.denoise_gru, denoise_buf[0..DENOISE_GRU_IN],
+    )
+    dense_compute(
+        DENOISE_OUTPUT_IW, DENOISE_OUTPUT_BIAS, DENOISE_OUTPUT_IN, DENOISE_OUTPUT_OUT, DENOISE_OUTPUT_ACT,
+        mut gains, s.denoise_gru,
+    )
+}
+
+test "activations handle saturation, symmetry and NaN safely" {
+    assert tansig_approx(0.0f32) == 0.0f32
+    assert (tansig_approx(1.0f32) + tansig_approx(-1.0f32)).abs() < 1e-6
+    assert tansig_approx(10.0f32) == 1.0f32
+    assert tansig_approx(-10.0f32) == -1.0f32
+    assert tansig_approx(std.f32.NAN) == 1.0f32
+    assert (sigmoid_approx(0.0f32) - 0.5f32).abs() < 1e-6
+    assert relu(-3.0f32) == 0.0f32 && relu(2.5f32) == 2.5f32
+    assert MAX_NEURONS == 128
+}
