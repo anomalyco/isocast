@@ -22,17 +22,28 @@ priv fn over(mut pixels: [u8], at: u64, color: u32) {
     }
 }
 
-priv fn fill(mut pixels: [u8], stride: u64, r: Rect, color: u32, radius: u32) {
-    if pixels.len() == 0 || color & 255 == 0 { return }
-    let rad = smaller(radius, smaller(r.width / 2, r.height / 2))
-    for y in 0..r.height.to_u64() {
-        let dy = rad.saturating_sub(smaller(y.to_u32(), r.height - 1 - y.to_u32()))
-        let row = (r.y.to_u64() + y) * stride + r.x.to_u64() * 4
-        for x in 0..r.width.to_u64() {
-            let dx = rad.saturating_sub(smaller(x.to_u32(), r.width - 1 - x.to_u32()))
-            if dx * dx + dy * dy <= rad * rad { over(mut pixels, row + 4 * x, color) }
+priv fn fill_clipped(mut pixels: [u8], cw: u32, ch: u32, x0: i32, y0: i32, w0: u32, h0: u32, color: u32, radius: u32) {
+    if pixels.len() == 0 || (color & 255) == 0 || w0 == 0 || h0 == 0 { return }
+    let stride = cw.to_u64() * 4
+    let rad = smaller(radius, smaller(w0 / 2, h0 / 2))
+    let y_start = if y0 < 0 { (-y0).to_u32() } else { 0u32 }
+    let x_start = if x0 < 0 { (-x0).to_u32() } else { 0u32 }
+    for y in y_start..h0 {
+        let py = y0 + y.to_i32()
+        if py < 0 || py >= ch.to_i32() { continue }
+        let dy = rad.saturating_sub(smaller(y, h0 - 1 - y))
+        let row = py.to_u64() * stride
+        for x in x_start..w0 {
+            let px = x0 + x.to_i32()
+            if px < 0 || px >= cw.to_i32() { continue }
+            let dx = rad.saturating_sub(smaller(x, w0 - 1 - x))
+            if dx * dx + dy * dy <= rad * rad { over(mut pixels, row + 4 * px.to_u64(), color) }
         }
     }
+}
+
+priv fn fill(mut pixels: [u8], cw: u32, ch: u32, r: Rect, color: u32, radius: u32) {
+    fill_clipped(mut pixels, cw, ch, r.x.to_i32(), r.y.to_i32(), r.width, r.height, color, radius)
 }
 
 priv fn make_cell(s: Span, code: u32) -> Cell {
@@ -43,18 +54,23 @@ priv fn make_cell(s: Span, code: u32) -> Cell {
     Cell { advance: if advance <= 0 { 1 } else { advance.to_u32() }, height: s.size, color: s.color, code }
 }
 
+priv fn line_step(p: Paragraph, current: u32, cell_h: u32) -> u32 {
+    if p.exact_line_height && p.line_height > 0 { p.line_height } else { larger(current, cell_h) }
+}
+
 priv fn add_cell(mut lines: Vec<Line>, move cell: Cell, width: u32, p: Paragraph) -> bool {
     let last = lines.len() - 1
     let newline = cell.code == 10
-    if newline || (lines[last].width != 0 && lines[last].width + cell.advance > width) {
+    let wraps = !p.no_wrap && lines[last].width != 0 && lines[last].width + cell.advance > width
+    if newline || wraps {
         if p.max_lines != 0 && lines.len() >= p.max_lines.to_u64() { return false }
-        if newline { lines[last].height = larger(lines[last].height, cell.height) }
-        lines.push(Line { height: if newline { larger(p.line_height, cell.height) } else { p.line_height } })
+        if newline { lines[last].height = line_step(p, lines[last].height, cell.height) }
+        lines.push(Line { height: if newline { line_step(p, p.line_height, cell.height) } else { p.line_height } })
         if newline { return true }
     }
-    if cell.advance > width { return false }
+    if !p.no_wrap && cell.advance > width { return false }
     let i = lines.len() - 1
-    lines[i].height = larger(lines[i].height, cell.height)
+    lines[i].height = line_step(p, lines[i].height, cell.height)
     lines[i].width += cell.advance
     lines[i].cells.push(cell)
     true
@@ -72,35 +88,47 @@ priv fn ellipsize(mut line: Line, width: u32) {
     line.width += advance
 }
 
-priv fn draw_cell(mut pixels: [u8], stride: u64, c: Cell, x: u32, y: u32, stroke: Stroke) {
+priv fn draw_cell(mut pixels: [u8], cw: u32, ch: u32, c: Cell, x: i32, y: i32, stroke: Stroke, shadow: Shadow) {
     if pixels.len() == 0 || std.text.is_whitespace(std.text.Char(c.code)) { return }
     let w = larger(c.advance * 4 / 5, 1)
     let h = larger(c.height * 4 / 5, 1)
     if c.code == 0x2026 {
         for i in 0..3 {
-            let dx = i.to_u32() * c.advance / 3
-            fill(mut pixels, stride, Rect { x: x + dx, y: y + h - 1, width: 1, height: 1 }, c.color, 0)
+            let dx = (i.to_u32() * c.advance / 3).to_i32()
+            if (shadow.color & 255) != 0 {
+                fill_clipped(mut pixels, cw, ch, x + dx + shadow.x, y + h.to_i32() - 1 + shadow.y, 1, 1, shadow.color, 0)
+            }
+            fill_clipped(mut pixels, cw, ch, x + dx, y + h.to_i32() - 1, 1, 1, c.color, 0)
         }
         return
     }
-    let s = stroke.width
-    if s != 0 {
-        fill(mut pixels, stride, Rect { x: x - s, y: y - s, width: w + 2 * s, height: h + 2 * s },
-             stroke.color, 0)
+    if (shadow.color & 255) != 0 {
+        fill_clipped(mut pixels, cw, ch, x + shadow.x, y + shadow.y, w, h, shadow.color, 0)
     }
-    fill(mut pixels, stride, Rect { x, y, width: w, height: h }, c.color, 0)
+    let s = stroke.width
+    if s != 0 && (stroke.color & 255) != 0 {
+        fill_clipped(mut pixels, cw, ch, x - s.to_i32(), y - s.to_i32(), w + 2 * s, h + 2 * s, stroke.color, 0)
+    }
+    fill_clipped(mut pixels, cw, ch, x, y, w, h, c.color, 0)
 }
 
 priv fn simulate(d: Document, mut pixels: [u8]) -> Layout fails { Error } {
     let out = Layout {}
-    let stride = d.width.to_u64() * 4
     for p in d.boxes {
         let box = p.bounds(d.width, d.height)?
-        let inset = p.padding + p.stroke.width
-        let inner = box.width - 2 * inset
+        let has_shadow = (p.shadow.color & 255) != 0
+        let sx_neg = if has_shadow && p.shadow.x < 0 { (-p.shadow.x).to_u32() } else { 0u32 }
+        let sx_pos = if has_shadow && p.shadow.x > 0 { p.shadow.x.to_u32() } else { 0u32 }
+        let sy_neg = if has_shadow && p.shadow.y < 0 { (-p.shadow.y).to_u32() } else { 0u32 }
+        let sy_pos = if has_shadow && p.shadow.y > 0 { p.shadow.y.to_u32() } else { 0u32 }
+        let pad_l = p.padding + p.stroke.width + sx_neg
+        let pad_r = p.padding + p.stroke.width + sx_pos
+        let pad_t = p.padding + p.stroke.width + sy_neg
+        let pad_b = p.padding + p.stroke.width + sy_pos
+        let inner = box.width - pad_l - pad_r
         let width = if p.wrap_width == 0 { inner } else { smaller(inner, p.wrap_width) }
-        let height = box.height - 2 * inset
-        fill(mut pixels, stride, box, p.background, p.corner_radius)
+        let height = box.height - pad_t - pad_b
+        fill(mut pixels, d.width, d.height, box, p.background, p.corner_radius)
         let lines: Vec<Line> = [Line { height: p.line_height }]
         let cut = false
         for s in p.spans {
@@ -127,21 +155,24 @@ priv fn simulate(d: Document, mut pixels: [u8]) -> Layout fails { Error } {
             }
         }
         if cut && p.ellipsis && count != 0 { ellipsize(mut lines[count - 1], width) }
-        let dy = match p.vertical { .Top => 0u32, .Middle => (height - used) / 2, .Bottom => height - used }
-        let y = box.y + inset + dy
         let widest = 0u32
+        for line in lines[..count] { widest = larger(widest, line.width) }
+        let align_w = if p.no_wrap && widest > inner { widest } else { inner }
+        let dy = match p.vertical { .Top => 0u32, .Middle => (height - used) / 2, .Bottom => height - used }
+        let y = box.y + pad_t + dy
         for line in lines[..count] {
-            widest = larger(widest, line.width)
-            let free = inner - line.width
+            let free = align_w.saturating_sub(line.width)
             let dx = match p.horizontal { .Left => 0u32, .Center => free / 2, .Right => free }
-            let x = box.x + inset + dx
+            let x = (box.x + pad_l + dx).to_i32()
             for c in line.cells {
-                let top = y + line.height - c.height
+                let top = (y + line.height).to_i32() - c.height.to_i32()
                 if c.slot is .Some(slot) {
-                    let rect = Rect { x, y: top, width: slot.width, height: slot.height }
-                    out.slots.push(Placement { id: slot.id, rect })
-                } else { draw_cell(mut pixels, stride, c, x, top, p.stroke) }
-                x += c.advance
+                    if x >= 0 && top >= 0 {
+                        let rect = Rect { x: x.to_u32(), y: top.to_u32(), width: slot.width, height: slot.height }
+                        out.slots.push(Placement { id: slot.id, rect })
+                    }
+                } else { draw_cell(mut pixels, d.width, d.height, c, x, top, p.stroke, p.shadow) }
+                x += c.advance.to_i32()
             }
             y += line.height
         }
@@ -221,6 +252,25 @@ test "simulation measures, clips and paints deterministic premultiplied boxes" {
         }
         d.boxes[0].x = 96
         assert (try Typeset.measure(d)) is .Err(.InvalidDocument)
+    }
+}
+
+test "simulation supports shadow, no_wrap and exact_line_height" {
+    provide { Typeset.Sim } {
+        let d = Document.single(80, 60, Paragraph {
+            spans: [Span { text: "ABCDEFGHIJKLMNO\nZ", size: 20, color: 0xffffffff }],
+            no_wrap: true, exact_line_height: true, line_height: 14,
+            shadow: Shadow { x: 4, y: 4, color: 0x00ff00ff },
+        })
+        let b = Typeset.rasterize(d)?
+        assert b.layout.boxes[0].lines == 2 && b.layout.boxes[0].height == 28
+        assert b.layout.boxes[0].width > 80 && !b.layout.boxes[0].truncated
+        let green = 0u64
+        for i in 0..(b.pixels.len() / 4) {
+            let k = i * 4
+            if b.pixels[k + 1] > b.pixels[k + 2] && b.pixels[k + 3] > 0 { green += 1 }
+        }
+        assert green > 10
     }
 }
 

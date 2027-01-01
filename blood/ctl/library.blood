@@ -30,17 +30,36 @@ priv fn import_document(mut ctx: Ctx, path: str, mut p: Params)
 /// The file is just the collection/profile. --json on stdout includes
 /// the entry and metadata. Create exclusively so an export never clobbers
 /// an existing file, even if two exports race.
+priv fn valid_profile_field(key: str) -> bool {
+    key is "version" | "name" | "canvas" | "audio" | "recording" | "stream"
+        | "chat" | "vertical" | "canvases" | "hotkeys" | "developer" | "governor"
+}
+
+priv fn validate_export_shape(kind: str, doc: std.json.DocNode) fails { CommandError } {
+    if !doc.is_object() { fail failed("library_get: expected a $kind object") }
+    if kind == "profile" {
+        let it = doc.fields()
+        while it.next(doc) is .Some(f) {
+            if !valid_profile_field(f.key_str()) {
+                fail failed("library_get: unexpected profile field")
+            }
+        }
+    }
+}
+
 priv fn export_document(mut ctx: Ctx, path: str, n: std.json.DocNode, dest: str) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CommandError }
 {
+    if !n.is_object() { fail failed("library_get: expected an object reply") }
     let kind = if path.starts_with("profile ") { "profile" } else { "collection" }
     let .Some(entry) = n.get("entry") else { fail failed("library_get: missing entry") }
+    if !entry.is_object() { fail failed("library_get: expected an entry object") }
     let .Some(doc) = n.get(kind) else { fail failed("library_get: missing $kind") }
-    if !doc.is_object() { fail failed("library_get: expected a $kind object") }
+    validate_export_shape(kind, doc)?
     if dest.is_empty() && ctx.g.json { return emit_json(mut ctx, n.raw_bytes(), false) }
     let bytes = std.bytes.Bytes.new()
     if ends_ci(dest, ".json") {
-        let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
+        let opts = std.json.PrettyOptions { indent: 2, max_output: pretty_json_budget(doc.raw_bytes().len()) }
         std.json.format_pretty_into(doc.raw_bytes(), opts, mut bytes) catch {
             _ => fail failed("cannot format $kind for export"),
         }
@@ -67,27 +86,54 @@ priv fn save_document(dest: str, data: [u8]) needs { std.sys.Fs } fails { Comman
     if closed is .Err(e) { fail failed("closing $dest: ${e.kind.message()}") }
 }
 
-priv fn library_text(path: str, n: std.json.DocNode) -> str {
+priv fn check_opt_str(n: std.json.DocNode, field: str) -> Result<(), str> {
+    if n.get(field) is .Some(v) && !v.is_null() && !v.is_str() {
+        return .Err("library: expected string $field")
+    }
+    .Ok(())
+}
+
+/// Stream library rows directly with bounded column alignment and a hard total
+/// output budget so outlier names never multiply padding or exhaust memory.
+priv fn emit_library_list(mut ctx: Ctx, path: str, n: std.json.DocNode) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    if !n.is_object() { return emit_err(mut ctx, "library: expected an object reply", EXIT_ERR) }
+    if check_opt_str(n, "folder") is .Err(e) { return emit_err(mut ctx, e, EXIT_ERR) }
     let collection = path.starts_with("collection ")
     let kind = if collection { "collection" } else { "profile" }
-    let out = ""
-    if path.ends_with(" list") {
-        let key = if collection { "collections" } else { "profiles" }
-        let title = if collection { "Scene collections" } else { "Profiles" }
-        out.push("$title in ${std.path.join(j_str(n, "folder"), key)}:\n")
-        if row_count(n, key) == 0 {
-            out.push("  none yet (one is made when a setup is first applied, or with `isocast $kind new NAME`)\n")
-            return out
-        }
-        let .Some(rows) = n.get(key) else { return out }
+    let key = if collection { "collections" } else { "profiles" }
+    let title = if collection { "Scene collections" } else { "Profiles" }
+    let st = StreamOut { budget: output_budget(n.raw_bytes().len(), MAX_HUMAN_OUTPUT_BYTES), written: 0 }
+    if n.get(key) is .Some(rows) && !rows.is_null() {
+        if !rows.is_array() { return emit_err(mut ctx, "library: expected $key array", EXIT_ERR) }
         let w: u64 = 0
         let h: u64 = 0
         let widths = rows.elems()
         while widths.next(rows) is .Some(row) {
+            if !row.is_object() { return emit_err(mut ctx, "library: expected row object", EXIT_ERR) }
+            if check_opt_str(row, "id") is .Err(e) { return emit_err(mut ctx, e, EXIT_ERR) }
+            if check_opt_str(row, "name") is .Err(e) { return emit_err(mut ctx, e, EXIT_ERR) }
+            if check_opt_str(row, "summary") is .Err(e) { return emit_err(mut ctx, e, EXIT_ERR) }
+            if check_opt_str(row, "problem") is .Err(e) { return emit_err(mut ctx, e, EXIT_ERR) }
+            if row.get("current") is .Some(cv) && !cv.is_null() && cv.as_bool().is_none() {
+                return emit_err(mut ctx, "library: expected boolean current", EXIT_ERR)
+            }
             let id = j_str(row, "id")
             let name = j_str(row, "name")
-            if w < id.len() { w = id.len() }
-            if h < name.len() { h = name.len() }
+            if id.len() <= MAX_ALIGN_WIDTH && w < id.len() { w = id.len() }
+            if name.len() <= MAX_ALIGN_WIDTH && h < name.len() { h = name.len() }
+        }
+        match stream_line(mut ctx, mut st, "$title in ${std.path.join(j_str(n, "folder"), key)}:") {
+            .Ok(true) => {},
+            .Ok(false) => return EXIT_OK,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        if rows.len() == 0 {
+            match stream_line(mut ctx, mut st, "  none yet (one is made when a setup is first applied, or with `isocast $kind new NAME`)") {
+                .Ok(_) => return EXIT_OK,
+                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+            }
         }
         let active = false
         let it = rows.elems()
@@ -95,11 +141,36 @@ priv fn library_text(path: str, n: std.json.DocNode) -> str {
             let mark = if j_bool(row, "current", false) { active = true; "*" } else { " " }
             let problem = j_str(row, "problem")
             let about = if problem.is_empty() { j_str(row, "summary") } else { "can't be used: $problem" }
-            out.push("$mark ${pad_right(j_str(row, "id"), w)}  ${pad_right(j_str(row, "name"), h)}  $about\n")
+            let line = "$mark ${pad_right(j_str(row, "id"), w)}  ${pad_right(j_str(row, "name"), h)}  $about"
+            match stream_line(mut ctx, mut st, line) {
+                .Ok(true) => {},
+                .Ok(false) => return EXIT_OK,
+                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+            }
         }
-        if active { out.push("(* in use)\n") }
-        return out
+        if active {
+            match stream_line(mut ctx, mut st, "(* in use)") {
+                .Ok(_) => {},
+                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+            }
+        }
+        return EXIT_OK
     }
+    match stream_line(mut ctx, mut st, "$title in ${std.path.join(j_str(n, "folder"), key)}:") {
+        .Ok(true) => {},
+        .Ok(false) => return EXIT_OK,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    match stream_line(mut ctx, mut st, "  none yet (one is made when a setup is first applied, or with `isocast $kind new NAME`)") {
+        .Ok(_) => EXIT_OK,
+        .Err(e) => emit_err(mut ctx, e, EXIT_ERR),
+    }
+}
+
+priv fn library_text(path: str, n: std.json.DocNode) -> str {
+    let collection = path.starts_with("collection ")
+    let kind = if collection { "collection" } else { "profile" }
+    let out = ""
     let verb = match path.split(" ")[1] {
         "rename" => "Renamed",
         "delete" => "Deleted",
@@ -143,19 +214,29 @@ test "library JSON distinguishes both halves and a whole setup" {
 }
 
 priv fn data_text(n: std.json.DocNode) -> str {
+    let limit = output_budget(n.raw_bytes().len(), MAX_HUMAN_OUTPUT_BYTES)
     let out = ""
-    let kept = if n.get("persisted") is .Some(keys) { items(keys.to_value()) } else { [] }
-    if n.get("values") is .Some(values) {
+    let kept: Vec<str> = []
+    if n.get("persisted") is .Some(keys) && keys.is_array() {
+        let ki = keys.elems()
+        while ki.next(keys) is .Some(el) { if el.as_str() is .Some(s) { kept.push(s) } }
+    }
+    if n.get("values") is .Some(values) && values.is_object() {
         let it = values.fields()
         while it.next(values) is .Some(row) {
             let key = row.key_str()
-            let suffix = if kept.contains(js(key)) { "  (kept)" } else { "" }
-            out.push("$key = ${std.json.encode(row.value.to_value())}$suffix\n")
+            let suffix = if kept.contains(key) { "  (kept)" } else { "" }
+            let val = std.bytes.to_str(row.value.raw_bytes()) ?? std.json.encode(row.value.to_value())
+            out.push("$key = $val$suffix\n")
+            if out.len() > limit { return out }
         }
     }
-    if n.get("missing") is .Some(missing) {
+    if n.get("missing") is .Some(missing) && missing.is_array() {
         let it = missing.elems()
-        while it.next(missing) is .Some(key) { out.push("${scalar_text(key)}: not set\n") }
+        while it.next(missing) is .Some(key) {
+            out.push("${scalar_text(key)}: not set\n")
+            if out.len() > limit { return out }
+        }
     }
     if out.is_empty() { "no data keys set (revision ${j_u64(n, "revision", 0)})\n" } else { out }
 }
@@ -174,4 +255,13 @@ priv fn data_change(path: str, n: std.json.DocNode, key: str, keys: std.json.Val
         if !done.contains(item) { out.push("${item.as_str() ?? ""} wasn't set\n") }
     }
     out
+}
+
+test "profile export validates top-level keys and pad_right bounds alignment width" {
+    let ok_doc = std.json.Doc.parse("{\"version\":1,\"name\":\"Default\",\"canvas\":{\"fps\":30}}")?
+    validate_export_shape("profile", ok_doc.root())?
+    let bad_doc = std.json.Doc.parse("{\"unknown_key\":[{}]}")?
+    assert (try validate_export_shape("profile", bad_doc.root())).is_err()
+    assert pad_right("p", 32768).len() == MAX_ALIGN_WIDTH
+    assert pad_right("x".repeat(80), 32768).len() == 80
 }

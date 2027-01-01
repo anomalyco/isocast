@@ -327,7 +327,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                             !((try audiograph.AudioIo.stats(s)) is .Ok(stats) && stats.sample_rate == p.rate)) { detach(mut p) }
                         if p.stream.is_none() {
                             let length = 32768u64
-                            for ctl in d.sounds { if ctl.offset > 0 { length = std.num.max(length, 32768+ctl.offset.to_u64()) } }
+                            for ctl in d.sounds { if ctl.assigned && ctl.offset > 0 { length = std.num.max(length, 32768+ctl.offset.to_u64()) } }
                             if (try connect_audio(mut p, cfg, now, d.epoch, length)) is .Err(e) {
                                 detach(mut p)
                                 p.state = if e is .InvalidConfig { 5 } else if output { 8 } else { 3 }
@@ -440,6 +440,7 @@ test "paired live inputs share devices, fence Cover and resume the same routes a
         covered.floor = 2000
         let d = Demand { covered: true }
         d.sounds[1] = Sound { isolated: true, active: false, mono: true, gain: 0.0 }
+        bind_sound(mut d.sounds[1], "desk", covered.graph_gen)
         source_blocks(mut covered, d, ports, true, true, false)?
         assert !covered.voices[1].audible
         let muted = covered.voices[1].iso_raw.clone()
@@ -514,9 +515,10 @@ test "Cover isolates converter tails, delayed capture, public meters and shifted
             }
             let p = Endpoint { spec: SoundPort { id: "voice", kind: "mic", query: "", isolated: true }, pcm: .Some(pair), state: 1 }
             ports.push_linear(move p)
+            let m = mixer(setup, [], 0)?
             let d = Demand { epoch: 3, edge }
             d.sounds[0] = Sound { active: true, gain: 1.0, isolated: true, monitor: true, key: true, offset }
-            let m = mixer(setup, [], 0)?
+            bind_sound(mut d.sounds[0], "voice", m.graph_gen)
             m.floor = 4096
             m.public_from = 6144
             let energy = 0.0f32
@@ -569,5 +571,43 @@ test "Cover keeps safe media active and generated tones resume at the cut" {
         source_blocks(mut m, d, ports, true, true, false)?
         assert m.voices[0].active && m.voices[1].audible && !m.voices[2].audible
         assert m.voices[1].raw.samples[1] != 0.0
+    }
+}
+
+test "mismatched sound controls cannot authorize live monitoring, capture or meters" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"voice","kind":"mic","audio":{"monitor":"monitor_and_output"}},{"id":"desk","kind":"mic","audio":{"monitor":"monitor_and_output"}}],"recording":{"program":{"audio":["voice","desk"]}}}"#)?
+    provide { Host.Disabled, audiograph.AudioIo.Sim(audiograph.Tone { hz: 1000.0, amplitude: 0.5, beep_frames: 48000, paired: true, disconnect: 0 }), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let wanted = audio_ports(setup, [])
+        let devices = audiograph.AudioIo.list_devices()?
+        reconcile_audio(mut ports, wanted)
+        for i in 0..2 {
+            let cfg = audio_device(wanted[i], "sim", devices)?
+            connect_audio(mut ports[i], cfg, 1, 1, 16384)?
+            read_audio(mut ports[i], 1, 0, 0, false)?
+        }
+        let m = mixer(setup, [], 0)?
+        m.cursor = 1024
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        // Swap slot 0 and slot 1 controls so neither matches the mixer's voice id.
+        let swapped = d.clone()
+        swapped.sounds[0] = d.sounds[1]
+        swapped.sounds[1] = d.sounds[0]
+        source_blocks(mut m, swapped, ports, true, false, true)?
+        assert !m.voices[0].audible && !m.voices[1].audible
+        for j in 0u64..2 {
+            let mon = mix_block(b, mut m, j, swapped, 3)
+            let pub_blk = mix_block(b, mut m, j, swapped, 0)
+            for s in mon.samples { assert s == 0.0f32 }
+            for s in pub_blk.samples { assert s == 0.0f32 }
+        }
     }
 }

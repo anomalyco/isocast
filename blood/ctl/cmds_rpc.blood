@@ -104,7 +104,7 @@ priv fn page_history(mut ctx: Ctx, id: str) -> u8
     }
 }
 
-priv fn write_log(mut ctx: Ctx, row: std.json.DocNode) -> bool
+priv fn write_log(mut ctx: Ctx, mut st: StreamOut, row: std.json.DocNode) -> bool
     needs { std.os.Libc, std.sys.Env, std.sys.Random } fails { CommandError }
 {
     let write = if ctx.g.json {
@@ -112,13 +112,17 @@ priv fn write_log(mut ctx: Ctx, row: std.json.DocNode) -> bool
     } else {
         scrubber_seed_env(mut ctx.scrub)
         let clean = std.bytes.Bytes.new()
-        write_scrubbed_node(ctx.scrub, row, false, mut clean)
+        if !write_scrubbed_node(ctx.scrub, row, false, mut clean) {
+            fail failed("formatted output exceeds limit")
+        }
         let .Ok(decoded) = parse_doc(clean.view_of()) else { fail failed("logs: invalid record") }
         let record = decoded.root()
         let level = pad_right(j_str(record, "level"), 5)
-        let fields = if record.get("fields") is .Some(v) { std.json.encode(v.to_value()) } else { "null" }
+        let fields = if record.get("fields") is .Some(v) {
+            std.bytes.to_str(v.raw_bytes()) ?? std.json.encode(v.to_value())
+        } else { "null" }
         let line = "${j_str(record, "time")} $level ${j_str(record, "process")} [${j_str(record, "component")}] ${j_str(record, "message")} $fields"
-        write_line_checked(mut ctx, line)
+        stream_line(mut ctx, mut st, line)
     }
     match write {
         .Ok(false) => return false,
@@ -136,9 +140,10 @@ priv fn log_records(mut ctx: Ctx, mut p: Params) -> u8
         if !r.ok { return emit_rpc_err(mut ctx, r) }
         let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid logs page") }
         let .Some(records) = doc.root().get("records") else { fail failed("logs: missing records") }
+        let st = StreamOut { budget: output_budget(r.result.len(), MAX_HUMAN_OUTPUT_BYTES), written: 0 }
         let it = records.elems()
         while it.next(records) is .Some(row) {
-            if !write_log(mut ctx, row)? { return EXIT_OK }
+            if !write_log(mut ctx, mut st, row)? { return EXIT_OK }
         }
         if !follow { return EXIT_OK }
         let .Some(cursor) = doc.root().get("cursor") else { fail failed("logs: missing follow cursor") }
@@ -239,13 +244,15 @@ priv fn execute_leaf(mut ctx: Ctx, path: str, spec: str, args: [str]) -> u8
     if path == "history show" { return page_history(mut ctx, arg_strval(p, "id"))? }
     let data_key = if path == "data set" { arg_strval(p, "key") } else { "" }
     translate(mut ctx, path, mut method, mut p)?
+    if ctx.conn.target.is_some() || ctx.conn.tunnel.is_some() {
+        if isocast.remote.remote_method_denied(method) is .Some(reason) {
+            fail failed(reason)
+        }
+    }
     let secret = rpc_secret_field(method)
     if secret == "password" {
         if arg_has(p, secret) { let _ = arg_take(mut p, secret) }
         else { secret = "" }
-    }
-    if path == "report" && arg_has(p, "submit") && ctx.conn.target.is_some() {
-        fail failed("bug_report with submit is local-only; select --engine local")
     }
     if path == "logs" || path == "report" {
         if conn_ensure(mut ctx.conn) is .Err(e) {

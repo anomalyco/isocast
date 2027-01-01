@@ -20,8 +20,8 @@ pub struct GroupInfo {
     pub scene_id: str
     pub path: Vec<u64>
     pub name: str
+    pub name_len: u64
     pub uuid_str: str
-    pub item: std.json.Value
 }
 
 priv fn path_debug(path: [u64]) -> str {
@@ -29,8 +29,26 @@ priv fn path_debug(path: [u64]) -> str {
     "[${std.text.join(parts, ", ")}]"
 }
 
-priv fn walk_groups(scene_id: str, items: Vec<std.json.Value>, mut path: Vec<u64>, mut used: Vec<str>, mut out: Vec<GroupInfo>) {
+priv fn item_at_path(scene: std.json.Value, path: [u64]) -> Option<std.json.Value> {
+    if path.is_empty() { return .None }
+    let list = isocast.proto.items(isocast.proto.get(scene, "items"))
+    let cur = std.json.Value.Null
+    for step in path {
+        if step >= list.len() { return .None }
+        cur = list[step].clone()
+        list = isocast.proto.items(isocast.proto.get(cur, "children"))
+    }
+    .Some(cur)
+}
+
+priv fn walk_groups(
+    scene_id: str, items: Vec<std.json.Value>, mut path: Vec<u64>,
+    mut used: std.BTreeSet<str>, mut next_num: std.BTreeMap<str, u64>,
+    mut out: Vec<GroupInfo>, depth: u64,
+) {
+    if depth >= MAX_GROUP_DEPTH || out.len() >= MAX_GROUPS { return }
     for i in 0..items.len() {
+        if out.len() >= MAX_GROUPS { return }
         let item = items[i]
         let children = isocast.proto.items(isocast.proto.get(item, "children"))
         if children.is_empty() { continue }
@@ -41,21 +59,26 @@ priv fn walk_groups(scene_id: str, items: Vec<std.json.Value>, mut path: Vec<u64
             let base = isocast.proto.get(item, "id").as_str() ?? "group"
             let key = isocast.proto.get(item, "id").as_str() ?? "#${path_debug(path.view_of())}"
             let name = base.clone()
-            let n = 1u64
-            while used.contains(name) {
-                n += 1
+            if used.contains(name) {
+                let n = next_num.get_cloned(base) ?? 2u64
                 name = "$base [$n]"
+                while used.contains(name) {
+                    n += 1
+                    name = "$base [$n]"
+                }
+                next_num.insert(base.clone(), n + 1)
             }
-            used.push(name.clone())
+            let _ = used.insert(name.clone())
+            let name_len = std.json.str_encoded_len(name)
             out.push(GroupInfo {
                 scene_id: scene_id.clone(),
                 path: path.clone(),
                 name,
+                name_len,
                 uuid_str: uuid("item", "$scene_id:$key"),
-                item: item.clone(),
             })
         }
-        walk_groups(scene_id, children, mut path, mut used, mut out)
+        walk_groups(scene_id, children, mut path, mut used, mut next_num, mut out, depth + 1)
         if !path.is_empty() { let _ = path.try_remove(path.len() - 1) }
     }
 }
@@ -70,22 +93,20 @@ pub fn find_groups(w: World) -> Vec<GroupInfo> {
         if any_children { break }
     }
     if !any_children { return [] }
-    let used: Vec<str> = []
+    let used = std.BTreeSet.new<str>()
+    let next_num = std.BTreeMap.new<str, u64>()
     for sc in scenes {
         let id = isocast.proto.text(sc, "id", "")
-        if !used.contains(id) { used.push(id.clone()) }
-        let sn = w.scene_name(id)
-        if !used.contains(sn) { used.push(sn) }
+        let _ = used.insert(id)
     }
-    for src in w.sources() {
-        let nm = w.input_name(isocast.proto.text(src, "id", ""))
-        if !used.contains(nm) { used.push(nm) }
-    }
+    for sn in w.scene_names_all() { let _ = used.insert(sn.clone()) }
+    for nm in w.input_names_all() { let _ = used.insert(nm.clone()) }
     let out: Vec<GroupInfo> = []
     let path: Vec<u64> = []
     for sc in scenes {
+        if out.len() >= MAX_GROUPS { break }
         let sid = isocast.proto.text(sc, "id", "")
-        walk_groups(sid, isocast.proto.items(isocast.proto.get(sc, "items")), mut path, mut used, mut out)
+        walk_groups(sid, isocast.proto.items(isocast.proto.get(sc, "items")), mut path, mut used, mut next_num, mut out, 0)
     }
     out
 }
@@ -94,19 +115,20 @@ priv fn check_scene_name(w: World, name: str) fails { Fail } {
     if name.trim().is_empty() {
         fail Fail { code: CODE_REQUEST_FIELD_EMPTY, comment: "Give a nonblank scene name." }
     }
-    for sc in w.scenes() {
-        if w.scene_name(isocast.proto.text(sc, "id", "")) == name {
-            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+    let shown = cap_text_utf8(name, 128)
+    for sn in w.scene_names_all() {
+        if sn == name {
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$shown` already exists." }
         }
     }
-    for src in w.sources() {
-        if w.input_name(isocast.proto.text(src, "id", "")) == name {
-            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+    for nm in w.input_names_all() {
+        if nm == name {
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$shown` already exists." }
         }
     }
     for g in find_groups(w) {
         if g.name == name {
-            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$shown` already exists." }
         }
     }
 }
@@ -345,21 +367,25 @@ priv fn item_scales(item: std.json.Value) -> (f64, f64) {
     (if fh { -scale } else { scale }, if fv { -scale } else { scale })
 }
 
-priv fn picture_size(w: World, item: std.json.Value, status: Option<std.json.Value>) -> Option<(u32, u32)> {
+priv fn status_sizes(status: Option<std.json.Value>) -> std.BTreeMap<str, (u32, u32)> {
+    let out = std.BTreeMap.new<str, (u32, u32)>()
+    if status is .Some(st) {
+        for row in isocast.proto.items(isocast.proto.get(isocast.proto.get(st, "engine"), "sources")) {
+            let id = isocast.proto.text(row, "source", "")
+            let sw = isocast.proto.dimension(row, "width", 0)
+            let sh = isocast.proto.dimension(row, "height", 0)
+            if sw != 0 && sh != 0 && !out.contains(id) { out.insert(id, (sw, sh)) }
+        }
+    }
+    out
+}
+
+priv fn picture_size(w: World, item: std.json.Value, sizes: std.BTreeMap<str, (u32, u32)>) -> Option<(u32, u32)> {
     if !w.has_setup() { return .None }
     let (cw, ch, _) = setup_canvas_of(w.setup, "main") ?? (1920u32, 1080u32, 60u32)
     if isocast.proto.get(item, "scene").as_str().is_some() { return .Some((cw, ch)) }
     let .Some(sid) = isocast.proto.get(item, "source").as_str() else { return .None }
-    if status is .Some(st) {
-        let srcs = isocast.proto.items(isocast.proto.get(isocast.proto.get(st, "engine"), "sources"))
-        for row in srcs {
-            if isocast.proto.text(row, "source", "") == sid {
-                let sw = isocast.proto.dimension(row, "width", 0)
-                let sh = isocast.proto.dimension(row, "height", 0)
-                if sw != 0 && sh != 0 { return .Some((sw, sh)) }
-            }
-        }
-    }
+    if sizes.get_cloned(sid) is .Some(wh) { return .Some(wh) }
     let .Some(src) = w.source(sid) else { return .None }
     let kind = isocast.proto.text(src, "kind", "")
     match kind {
@@ -380,7 +406,7 @@ priv fn picture_size(w: World, item: std.json.Value, status: Option<std.json.Val
     }
 }
 
-priv fn geometry_new(w: World, item: std.json.Value, resolved_box: Option<std.json.Value>, status: Option<std.json.Value>) -> Geometry {
+priv fn geometry_with_pic(item: std.json.Value, resolved_box: Option<std.json.Value>, pic: Option<(u32, u32)>) -> Geometry {
     let ox = 0.0
     let oy = 0.0
     let sw = 0u32
@@ -398,9 +424,12 @@ priv fn geometry_new(w: World, item: std.json.Value, resolved_box: Option<std.js
         sw = isocast.proto.dimension(r, "width", 0)
         sh = isocast.proto.dimension(r, "height", 0)
     }
-    let pic = picture_size(w, item, status)
     let (has_source, pw, ph) = if pic is .Some((a, b)) { (true, a, b) } else { (false, 0u32, 0u32) }
     Geometry { origin_x: ox, origin_y: oy, size_w: sw, size_h: sh, has_source, source_w: pw, source_h: ph }
+}
+
+priv fn geometry_new(w: World, item: std.json.Value, resolved_box: Option<std.json.Value>, status: Option<std.json.Value>) -> Geometry {
+    geometry_with_pic(item, resolved_box, picture_size(w, item, status_sizes(status)))
 }
 
 priv fn Geometry.position(g: Geometry, item: std.json.Value) -> (f64, f64) {
@@ -632,10 +661,208 @@ priv fn make_apply_scenes(revision: u64, old_setup: std.json.Value, next_setup: 
 }
 
 priv fn find_item_group(groups: Vec<GroupInfo>, parent_id: str, path: Vec<u64>, idx: u64) -> Option<GroupInfo> {
-    let cand_path = path.clone()
-    cand_path.push(idx)
+    let want_len = path.len() + 1
     for g in groups {
-        if g.scene_id == parent_id && g.path == cand_path { return .Some(g.clone()) }
+        if g.path.len() != want_len || g.path[path.len()] != idx || g.scene_id != parent_id { continue }
+        let matched = for k in 0..path.len() {
+            if g.path[k] != path[k] { break false }
+        } else { true }
+        if matched { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn index_local_groups(groups: Vec<GroupInfo>, parent_id: str, path: [u64]) -> std.BTreeMap<u64, u64> {
+    let out = std.BTreeMap.new<u64, u64>()
+    let want_len = path.len() + 1
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        if g.path.len() != want_len || g.scene_id != parent_id { continue }
+        let matched = for k in 0..path.len() {
+            if g.path[k] != path[k] { break false }
+        } else { true }
+        if matched { out.insert(g.path[path.len()], gi) }
+    }
+    out
+}
+
+priv struct ItemSourceRef {
+    name: str
+    uuid_str: str
+    source_type: str
+    input_kind: std.json.Value
+    pic_size: Option<(u32, u32)>
+}
+
+/// Incremental bounded serializer for GetSceneItemList / GetGroupSceneItemList.
+/// Retains only the target scene's items, boxes and deduplicated source refs
+/// (never a copy of the full World/setup) and yields between 64-item chunks.
+pub struct ItemListState {
+    priv parent_id: str
+    priv revision: u64 = 0
+    priv items: Vec<std.json.Value>
+    priv boxes: Vec<std.json.Value>
+    priv refs: Vec<ItemSourceRef>
+    priv item_ref_idx: Vec<u64>
+    priv next_idx: u64 = 0
+    priv budget: u64 = MAX_DATA_RESPONSE_BYTES
+    priv out: str = ""
+}
+
+pub fn ItemListState.revision(st: ItemListState) -> u64 { st.revision }
+
+priv fn resolve_item_list_target(
+    w: World, kind: str, d: std.json.Value, resolved: Option<std.json.Value>,
+) -> (std.json.Value, str, Vec<u64>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<GroupInfo>, bool) fails { Fail } {
+    let name = data_opt_str(d, "sceneName")?
+    let id = data_opt_str(d, "sceneUuid")?
+    if name.is_none() && id.is_none() { fail missing_field("sceneName` or `sceneUuid") }
+    let groups = find_groups(w)
+    let matched_group: Option<GroupInfo> = .None
+    for g in groups {
+        let hit = if id is .Some(u) { g.uuid_str == u } else { name == .Some(g.name.clone()) }
+        if hit { matched_group = .Some(g.clone()); break }
+    }
+    let parent = std.json.Value.Null
+    let items: Vec<std.json.Value> = []
+    let path: Vec<u64> = []
+    let is_group_target = false
+    if matched_group is .Some(g) {
+        if kind == "GetSceneItemList" || kind == "CreateSceneItem" || kind == "RemoveSceneItem" || kind == "DuplicateSceneItem" {
+            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a scene, not a group." }
+        }
+        parent = w.scene(g.scene_id) ?? fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The scene went away." }
+        let grp_item = item_at_path(parent, g.path.view_of()) ?? fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The group went away." }
+        items = isocast.proto.items(isocast.proto.get(grp_item, "children"))
+        path = g.path.clone()
+        is_group_target = true
+    } else {
+        parent = resolve_scene(w, d)?
+        if kind == "GetGroupSceneItemList" {
+            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a group, not a scene." }
+        }
+        items = isocast.proto.items(isocast.proto.get(parent, "items"))
+    }
+    let parent_id = isocast.proto.text(parent, "id", "")
+    let boxes: Vec<std.json.Value> = []
+    if resolved is .Some(res) {
+        for rsc in isocast.proto.items(isocast.proto.get(res, "scenes")) {
+            if isocast.proto.text(rsc, "id", "") == parent_id {
+                boxes = isocast.proto.items(isocast.proto.get(rsc, "items"))
+                break
+            }
+        }
+        for step in path {
+            boxes = if step < boxes.len() { isocast.proto.items(isocast.proto.get(boxes[step], "children")) } else { [] }
+        }
+    }
+    (parent, parent_id, path, items, boxes, groups, is_group_target)
+}
+
+pub fn scenes_start_item_list(
+    w: World, kind: str, d: std.json.Value,
+    resolved: Option<std.json.Value>, status: Option<std.json.Value>, budget: u64,
+) -> ItemListState fails { Fail } {
+    if !w.has_setup() { fail no_setup_fail() }
+    let (_, parent_id, path, items, boxes, groups, _) = resolve_item_list_target(w, kind, d, resolved)?
+    let local_groups = index_local_groups(groups, parent_id, path.view_of())
+    let est = 17u64
+    if est > budget { fail response_too_large() }
+    for i in 0..items.len() {
+        let it = items[i]
+        let (name_len, kind_len) = if local_groups.get_cloned(i) is .Some(gi) {
+            (groups[gi].name_len, 4u64)
+        } else {
+            w.item_source_lens(it)
+        }
+        // Conservative lower bound for one serialized OBS scene item row
+        // (fixed keys, 36-byte UUID, blend mode, and transform object).
+        let row_min = 440u64.saturating_add(name_len).saturating_add(kind_len)
+        est = est.saturating_add(row_min)
+        if est > budget { fail response_too_large() }
+    }
+    // Deduplicate source/scene/group metadata once so paused lists hold no World copy.
+    let sizes = status_sizes(status)
+    let refs: Vec<ItemSourceRef> = []
+    let ref_by_key = std.BTreeMap.new<str, u64>()
+    let item_ref_idx: Vec<u64> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        let cache_key = if local_groups.get_cloned(i) is .Some(gi) {
+            "g:${groups[gi].uuid_str}"
+        } else if isocast.proto.get(it, "source").as_str() is .Some(sid) {
+            "s:$sid"
+        } else if isocast.proto.get(it, "scene").as_str() is .Some(scid) {
+            "c:$scid"
+        } else {
+            ""
+        }
+        if !cache_key.is_empty() && ref_by_key.get_cloned(cache_key) is .Some(idx) {
+            item_ref_idx.push(idx)
+            continue
+        }
+        let (name, u, source_type, input_kind) = w.item_source(it)
+        let final_name = name
+        let final_uuid = u
+        if local_groups.get_cloned(i) is .Some(gi) {
+            final_name = groups[gi].name.clone()
+            final_uuid = groups[gi].uuid_str.clone()
+        }
+        let pic_size = picture_size(w, it, sizes)
+        let idx = refs.len()
+        refs.push(ItemSourceRef {
+            name: final_name,
+            uuid_str: final_uuid,
+            source_type,
+            input_kind,
+            pic_size,
+        })
+        if !cache_key.is_empty() { ref_by_key.insert(cache_key, idx) }
+        item_ref_idx.push(idx)
+    }
+    ItemListState {
+        parent_id, revision: w.revision, items, boxes, refs, item_ref_idx,
+        next_idx: 0, budget, out: "{\"sceneItems\":[",
+    }
+}
+
+pub fn ItemListState.step_chunk(mut st: ItemListState) -> Option<str> fails { Fail } {
+    let done = 0u64
+    while st.next_idx < st.items.len() && done < LIST_CHUNK_ITEMS {
+        let i = st.next_idx
+        let it = st.items[i]
+        let r = st.refs[st.item_ref_idx[i]]
+        let children = isocast.proto.items(isocast.proto.get(it, "children"))
+        let is_group: std.json.Value = if r.source_type == "OBS_SOURCE_TYPE_SCENE" {
+            isocast.proto.value(!children.is_empty())
+        } else { .Null }
+        let b_opt: Option<std.json.Value> = if i < st.boxes.len() { .Some(st.boxes[i].clone()) } else { .None }
+        let geo = geometry_with_pic(it, b_opt, r.pic_size)
+        let entry = isocast.proto.object([
+            ("sceneItemId", isocast.proto.value(item_id(st.parent_id, it, i))),
+            ("sceneItemIndex", isocast.proto.value(i)),
+            ("sceneItemEnabled", isocast.proto.value(isocast.proto.flag(it, "visible", true))),
+            ("sceneItemLocked", isocast.proto.value(isocast.proto.flag(it, "locked", false))),
+            ("sceneItemTransform", geo.describe(it)),
+            ("sceneItemBlendMode", isocast.proto.string(blend_to_obs(isocast.proto.text(it, "blend", "normal")))),
+            ("sourceName", isocast.proto.string(r.name)),
+            ("sourceUuid", isocast.proto.string(r.uuid_str)),
+            ("sourceType", isocast.proto.string(r.source_type)),
+            ("inputKind", r.input_kind.clone()),
+            ("isGroup", is_group),
+        ])
+        let sep = if i > 0 { 1u64 } else { 0u64 }
+        let need_base = st.out.len().saturating_add(sep).saturating_add(2u64)
+        if need_base > st.budget { fail response_too_large() }
+        let row = encode_value_bounded(entry, st.budget - need_base)?
+        if sep > 0 { st.out.push(",") }
+        st.out.push(row)
+        st.next_idx += 1
+        done += 1
+    }
+    if st.next_idx >= st.items.len() {
+        st.out.push("]}")
+        return .Some(std.mem.take(mut st.out))
     }
     .None
 }
@@ -644,15 +871,23 @@ priv fn find_item_group(groups: Vec<GroupInfo>, parent_id: str, path: Vec<u64>, 
 /// Returns (reply_json, optional_apply_params).
 pub fn scenes_plan(
     w: World, kind: str, d: std.json.Value,
-    resolved: Option<std.json.Value>, status: Option<std.json.Value>,
+    resolved: Option<std.json.Value>, status: Option<std.json.Value>, budget: u64,
 ) -> (std.json.Value, Option<std.json.Value>) fails { Fail } {
     if !w.has_setup() { fail no_setup_fail() }
     if kind == "GetGroupList" {
-        let names = [isocast.proto.string(g.name) for g in find_groups(w)]
+        let b = SizeBudget.new(budget)
+        b.charge(16u64)?
+        let names: Vec<std.json.Value> = []
+        for g in find_groups(w) {
+            let sep = if names.is_empty() { 0u64 } else { 1u64 }
+            b.charge(sep + g.name_len)?
+            names.push(isocast.proto.string(g.name))
+        }
         return (isocast.proto.object([("groups", isocast.proto.array(names))]), .None)
     }
     if kind == "CreateScene" {
         let name = data_need_str(d, "sceneName")?
+        check_new_name("sceneName", name)?
         check_scene_name(w, name)?
         let base = "${slug(name, "scene")}-${w.revision}"
         let id = base.clone()
@@ -693,6 +928,7 @@ pub fn scenes_plan(
             },
             "SetSceneName" => {
                 let new_name = data_need_str(d, "newSceneName")?
+                check_new_name("newSceneName", new_name)?
                 if w.scene_name(tid) != new_name {
                     check_scene_name(w, new_name)?
                     let scenes = w.scenes()
@@ -725,66 +961,16 @@ pub fn scenes_plan(
     }
 
     // Scene-item & group-item requests
-    let name = data_opt_str(d, "sceneName")?
-    let id = data_opt_str(d, "sceneUuid")?
-    if name.is_none() && id.is_none() { fail missing_field("sceneName` or `sceneUuid") }
-    let groups = find_groups(w)
-    let matched_group: Option<GroupInfo> = .None
-    for g in groups {
-        let hit = if id is .Some(u) { g.uuid_str == u } else { name == .Some(g.name.clone()) }
-        if hit { matched_group = .Some(g.clone()); break }
-    }
-    let parent = std.json.Value.Null
-    let items: Vec<std.json.Value> = []
-    let path: Vec<u64> = []
-    let is_group_target = false
-    if matched_group is .Some(g) {
-        if kind == "GetSceneItemList" || kind == "CreateSceneItem" || kind == "RemoveSceneItem" || kind == "DuplicateSceneItem" {
-            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a scene, not a group." }
-        }
-        parent = w.scene(g.scene_id) ?? fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The scene went away." }
-        items = isocast.proto.items(isocast.proto.get(g.item, "children"))
-        path = g.path.clone()
-        is_group_target = true
-    } else {
-        parent = resolve_scene(w, d)?
-        if kind == "GetGroupSceneItemList" {
-            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a group, not a scene." }
-        }
-        items = isocast.proto.items(isocast.proto.get(parent, "items"))
-    }
-    let parent_id = isocast.proto.text(parent, "id", "")
-
-    // Resolve optional layout boxes for this parent/path.
-    let boxes: Vec<std.json.Value> = []
-    if resolved is .Some(res) {
-        for rsc in isocast.proto.items(isocast.proto.get(res, "scenes")) {
-            if isocast.proto.text(rsc, "id", "") == parent_id {
-                boxes = isocast.proto.items(isocast.proto.get(rsc, "items"))
-                break
-            }
-        }
-        for step in path {
-            boxes = if step < boxes.len() { isocast.proto.items(isocast.proto.get(boxes[step], "children")) } else { [] }
-        }
-    }
-
     if kind == "GetSceneItemList" || kind == "GetGroupSceneItemList" {
-        let list: Vec<std.json.Value> = []
-        for i in 0..items.len() {
-            let it = items[i]
-            let entry = w.item_entry(parent, i, it)
-            if find_item_group(groups, parent_id, path, i) is .Some(g) {
-                entry = json_set(json_set(entry, "sourceName", isocast.proto.string(g.name)), "sourceUuid", isocast.proto.string(g.uuid_str))
+        let st = scenes_start_item_list(w, kind, d, resolved, status, budget)?
+        loop {
+            if st.step_chunk()? is .Some(raw) {
+                let val = std.json.Value.parse(raw) ?? fail response_too_large()
+                return (val, .None)
             }
-            let b_opt: Option<std.json.Value> = if i < boxes.len() { .Some(boxes[i].clone()) } else { .None }
-            let geo = geometry_new(w, it, b_opt, status)
-            entry = json_set(entry, "sceneItemBlendMode", isocast.proto.string(blend_to_obs(isocast.proto.text(it, "blend", "normal"))))
-            entry = json_set(entry, "sceneItemTransform", geo.describe(it))
-            list.push(entry)
         }
-        return (isocast.proto.object([("sceneItems", isocast.proto.array(list))]), .None)
     }
+    let (parent, parent_id, path, items, boxes, groups, is_group_target) = resolve_item_list_target(w, kind, d, resolved)?
 
     if kind == "GetSceneItemId" {
         let wanted_src = data_need_str(d, "sourceName")?
@@ -838,6 +1024,7 @@ pub fn scenes_plan(
                 let s = w.item_source(item)
                 (s.0, s.1)
             }
+            if 96u64.saturating_add(std.json.str_encoded_len(sname)) > budget { fail response_too_large() }
             return (isocast.proto.object([("sourceName", isocast.proto.string(sname)), ("sourceUuid", isocast.proto.string(suuid))]), .None)
         },
         "GetSceneItemEnabled" => return (isocast.proto.object([("sceneItemEnabled", isocast.proto.value(isocast.proto.flag(item, "visible", true)))]), .None),
