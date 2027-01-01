@@ -20,17 +20,38 @@ if [ "$(uname -m)" = x86_64 ] && [ -z "${BLOOD_CPU+x}" ]; then export BLOOD_CPU=
 
 # Blood builds C with a clean environment. Stage pkg-config's multiarch
 # header flags in a private copy of the manifest, leaving sources untouched.
+# Arch-specific include dirs outside /usr/include (such as Fedora's
+# /usr/lib64/*/include) are copied into the temporary package because Blood's
+# c_flags allowlist rejects -I/usr/lib64/....
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/isocast-webkit.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/native"
+mkdir -p "$tmp/native/pkg-inc"
 cp ./*.blood "$tmp/"
 cp native/*.c "$tmp/native/"
-flags=$(pkg-config --cflags-only-I webkitgtk-6.0 gio-unix-2.0)
-awk -v flags="$flags" '
+inc_flags=""
+for flag in $(pkg-config --cflags-only-I webkitgtk-6.0 gio-unix-2.0); do
+    case "$flag" in
+        -I/usr/include|-I/usr/include/*|-I/usr/local/include|-I/usr/local/include/*)
+            inc_flags="${inc_flags:+$inc_flags }$flag"
+            ;;
+        -I/*)
+            dir="${flag#-I}"
+            if [ -d "$dir" ]; then cp -RL "$dir"/. "$tmp/native/pkg-inc/"; fi
+            ;;
+        *)
+            echo "isocast-browser-linux: unexpected include flag: $flag" >&2
+            exit 1
+            ;;
+    esac
+done
+awk -v flags="$inc_flags" '
+    /include_dirs: \[/ {
+        sub(/\]$/, ", \"native/pkg-inc\"]")
+    }
     /c_flags: \[/ {
         n = split(flags, words, " ")
         for (i = 1; i <= n; ++i) {
-            if (words[i] !~ /^-I[-_+.a-zA-Z0-9/]+$/) exit 1
+            if (words[i] !~ /^-I[-_+.a-zA-Z0-9\/]+$/) exit 1
             sub(/\]$/, ", \"" words[i] "\"]")
         }
     }
