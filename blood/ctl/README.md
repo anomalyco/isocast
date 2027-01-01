@@ -12,9 +12,8 @@ or automatic log files. `cargo build` does not depend on this directory.
 - `main.blood` — fast-path `--version`/`--help` (before reading env, opening
   files, seeding randomness, or touching sockets), dispatch, and inline tests.
 - `args.blood` — global flag parsing (`--json`, `--pretty`, `--socket`, `--by`,
-  `--engine`, `--no-start`, `-h`, `-V`), `CanvasId` / `EventKind` validation, and full-client
-  delegation to sibling `isocast` (`ISOCAST_CLI`, sibling binary, then `PATH`,
-  skipping self by `dev`/`inode`).
+  `--engine`, `--no-start`, `-h`, `-V`), `CanvasId` / `EventKind` validation, and
+  sibling `isocast-mcp` exec.
 - `ipc.blood`, `platform.blood`, `native/` - newline-delimited JSON-RPC 2.0
   on Unix sockets or authenticated Windows named pipes. Replies are bounded
   at 32 MiB. Watch preserves buffered lines and handles closed stdout quietly.
@@ -124,25 +123,23 @@ after eight seconds without an event or heartbeat. Use `watch --kinds
 remote_heartbeat` to see the two-second heartbeat. `--isolated` requires
 a local engine.
 
-The full `isocast` executable is still needed for:
+`isocast-ctl` runs standalone without delegating to the legacy Rust CLI:
 
-- Unknown top-level names and `debug advertise`.
-- Remote MCP sessions delegate to the full CLI. It speaks only `isocast/1`
-  and cannot reach an `isocast/2` engine.
-- `frames --shared` and its GPU checks, `mcp --tools all`, compact `run`,
-  or MCP stdio without the sibling server. The sibling's transport for
-  Windows logical endpoints also needs the full client.
+- Unknown commands and unknown help targets exit `2`.
+- `frames --shared` runs natively on macOS, Linux, and Windows and refuses
+  remote engines (exit `2`).
+- `debug advertise` runs locally via Bonjour on macOS and refuses remote
+  engines (exit `2`); Linux and Windows exit `1`.
+- `mcp --tools all` is retired (exit `2`); remote `mcp` is refused (exit `2`)
+  until native remote MCP lands; missing `isocast-mcp` exits `1`.
 
 `stream key set` and `websocket enable --password` accept bounded input
 on stdin. Terminal prompts disable echo and restore the terminal on exit.
 
 `--socket PATH` selects local IPC and conflicts with `--engine`. On exec it
-sets `ISOCAST_SOCKET`. `--by` sets the local
-request author; after `cue set` it is the cue's own author and goes through
-to the full CLI. `--pretty` adds `--json` only to compatible forms. An
-explicit `--json` stays explicit, even if the full CLI will reject it.
-`--engine local` overrides an inherited remote engine. Empty `ISOCAST_CLI`,
-`ISOCAST_SOCKET` and `ISOCAST_ENGINE` values count as unset.
+sets `ISOCAST_SOCKET`. `--by` sets the local request author; after `cue set`
+it is the cue's own author. `--engine local` overrides an inherited remote
+engine. Empty `ISOCAST_SOCKET` and `ISOCAST_ENGINE` values count as unset.
 
 On a missing or refused local socket, commands such as `hello`, `get` and
 `frames` can launch the engine. Set `--no-start` or `ISOCAST_NO_AUTOSTART=1`
@@ -156,8 +153,7 @@ listener. A sent request is never repeated to start a daemon.
 With no daemon, `status` reports
 idle, `stream status` and `replay status` print JSON `null`, and `engine
 stop` and `engine shutdown` report stopped (all exit 0). Other exits: `1`
-engine/I/O failure, `2` usage, `3` daemon unreachable, `127` full CLI
-missing. Delegated commands inherit the full CLI's behavior and exit code.
+engine/I/O failure, `2` usage, `3` daemon unreachable.
 
 ## Build, lint, and test
 

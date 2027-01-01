@@ -1,10 +1,21 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static volatile sig_atomic_t interrupted;
 
@@ -25,13 +36,6 @@ int32_t ctl_record_signals(void) {
 int32_t ctl_record_interrupted(void) {
     return interrupted != 0;
 }
-
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int copy_path(char *path, const char *src, size_t n) {
     if (!n || n >= PATH_MAX || memchr(src, 0, n)) return -1;
@@ -91,8 +95,13 @@ int32_t ctl_key_create(const char *src, size_t n, const uint8_t *data, size_t le
 #ifdef __APPLE__
 /* Blood 0.0.28's directory iterator imports a private Darwin symbol.
  * Use public libSystem directory APIs on macOS, including tree cleanup. */
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <dns_sd.h>
+#include <mach/mach.h>
 #include <removefile.h>
+#include <servers/bootstrap.h>
 
 int64_t ctl_log_names(const char *src, size_t n, uint8_t *out, size_t cap) {
     char path[PATH_MAX];
@@ -120,5 +129,534 @@ int32_t ctl_remove_workspace(const char *src, size_t n) {
     char path[PATH_MAX];
     if (copy_path(path, src, n)) return -1;
     return removefile(path, NULL, REMOVEFILE_RECURSIVE);
+}
+
+static DNSServiceRef g_mdns_ref;
+
+void ctl_mdns_unregister(void) {
+    if (g_mdns_ref) {
+        DNSServiceRefDeallocate(g_mdns_ref);
+        g_mdns_ref = NULL;
+    }
+}
+
+int32_t ctl_mdns_register(const char *name, size_t name_len, uint16_t port,
+                          const char *id, size_t id_len) {
+    if (!name || !name_len || name_len > 63 || memchr(name, 0, name_len)) return -1;
+    if (!id || id_len > 200 || memchr(id, 0, id_len)) return -1;
+    ctl_mdns_unregister();
+    char cname[64];
+    memcpy(cname, name, name_len);
+    cname[name_len] = '\0';
+    TXTRecordRef txt;
+    TXTRecordCreate(&txt, 0, NULL);
+    DNSServiceErrorType err = TXTRecordSetValue(&txt, "id", (uint8_t)id_len, id);
+    if (err == kDNSServiceErr_NoError) err = TXTRecordSetValue(&txt, "proto", 1, "2");
+    if (err == kDNSServiceErr_NoError) err = TXTRecordSetValue(&txt, "name", (uint8_t)name_len, name);
+    if (err == kDNSServiceErr_NoError) {
+        err = DNSServiceRegister(&g_mdns_ref, 0, 0, cname, "_isocast._tcp", NULL, NULL,
+                                 htons(port), TXTRecordGetLength(&txt), TXTRecordGetBytesPtr(&txt),
+                                 NULL, NULL);
+    }
+    TXTRecordDeallocate(&txt);
+    if (err != kDNSServiceErr_NoError) {
+        ctl_mdns_unregister();
+        return -1;
+    }
+    return 0;
+}
+
+/* Native shared_frames ring reader on macOS. IOSurface is loaded lazily via
+ * dlopen so isocast-ctl keeps its minimal link-time framework set. */
+enum {
+    CTL_RING_SLOTS = 8,
+    CTL_RING_MAX_SIDE = 8192,
+    CTL_MSG_REQUEST = 0x1500ca51,
+    CTL_MSG_REPLY = 0x1500ca52,
+    CTL_MSG_REFUSED = 0x1500ca53,
+    CTL_FMT_RGBA = 0x52474241u,
+    CTL_FMT_BGRA = 0x42475241u,
+    CTL_IOSURF_LOCK_RO = 0x00000001u,
+};
+
+typedef struct {
+    mach_msg_header_t header;
+    uint8_t token[16];
+} CtlRingReq;
+
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t ports[CTL_RING_SLOTS];
+} CtlRingRep;
+
+typedef struct {
+    CtlRingRep reply;
+    mach_msg_trailer_t trailer;
+    uint8_t spare[64];
+} CtlRingRepBuf;
+
+_Static_assert(sizeof(CtlRingReq) == sizeof(mach_msg_header_t) + 16, "CtlRingReq layout");
+_Static_assert(offsetof(CtlRingRep, ports) == sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t), "CtlRingRep layout");
+
+typedef void *(*fn_iosurf_lookup)(mach_port_t);
+typedef size_t (*fn_iosurf_dim)(void *);
+typedef uint32_t (*fn_iosurf_fmt)(void *);
+typedef int32_t (*fn_iosurf_lock)(void *, uint32_t, uint32_t *);
+typedef void *(*fn_iosurf_base)(void *);
+typedef void (*fn_cf_release)(void *);
+
+static struct {
+    bool loaded;
+    fn_iosurf_lookup lookup;
+    fn_iosurf_dim width;
+    fn_iosurf_dim height;
+    fn_iosurf_dim bpr;
+    fn_iosurf_dim planes;
+    fn_iosurf_fmt format;
+    fn_iosurf_lock lock;
+    fn_iosurf_lock unlock;
+    fn_iosurf_base base;
+    fn_cf_release release;
+} g_iosurf;
+
+static void *g_ring_surf[CTL_RING_SLOTS];
+static uint32_t g_ring_count;
+static uint32_t g_ring_w;
+static uint32_t g_ring_h;
+static uint32_t g_ring_bgra;
+
+static bool load_sym(void *lib, const char *name, void *dst) {
+    void *sym = dlsym(lib, name);
+    if (!sym) return false;
+    memcpy(dst, &sym, sizeof sym);
+    return true;
+}
+
+static bool load_iosurf(void) {
+    if (g_iosurf.loaded) return true;
+    void *io = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY | RTLD_LOCAL);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+    if (!io || !cf) return false;
+    bool ok =
+        load_sym(io, "IOSurfaceLookupFromMachPort", &g_iosurf.lookup) &&
+        load_sym(io, "IOSurfaceGetWidth", &g_iosurf.width) &&
+        load_sym(io, "IOSurfaceGetHeight", &g_iosurf.height) &&
+        load_sym(io, "IOSurfaceGetBytesPerRow", &g_iosurf.bpr) &&
+        load_sym(io, "IOSurfaceGetPlaneCount", &g_iosurf.planes) &&
+        load_sym(io, "IOSurfaceGetPixelFormat", &g_iosurf.format) &&
+        load_sym(io, "IOSurfaceLock", &g_iosurf.lock) &&
+        load_sym(io, "IOSurfaceUnlock", &g_iosurf.unlock) &&
+        load_sym(io, "IOSurfaceGetBaseAddress", &g_iosurf.base) &&
+        load_sym(cf, "CFRelease", &g_iosurf.release);
+    g_iosurf.loaded = ok;
+    return ok;
+}
+
+void ctl_shared_close(void) {
+    if (g_iosurf.loaded) {
+        for (uint32_t i = 0; i < g_ring_count && i < CTL_RING_SLOTS; ++i) {
+            if (g_ring_surf[i]) {
+                g_iosurf.release(g_ring_surf[i]);
+                g_ring_surf[i] = NULL;
+            }
+        }
+    }
+    g_ring_count = 0;
+    g_ring_w = 0;
+    g_ring_h = 0;
+    g_ring_bgra = 0;
+}
+
+int32_t ctl_shared_open(const char *service, size_t service_len,
+                        const uint8_t *token, size_t token_len,
+                        uint32_t slots, uint32_t is_bgra,
+                        uint32_t *out_meta, size_t out_meta_len) {
+    (void)is_bgra;
+    if (!service || !service_len || service_len >= 256 || memchr(service, 0, service_len)) return -1;
+    if (!token || token_len != 16 || !slots || slots > CTL_RING_SLOTS) return -1;
+    if (!out_meta || out_meta_len < 3) return -1;
+    if (!load_iosurf()) return -1;
+
+    char svc[256];
+    memcpy(svc, service, service_len);
+    svc[service_len] = '\0';
+
+    mach_port_t server = MACH_PORT_NULL;
+    kern_return_t kr = bootstrap_look_up(bootstrap_port, svc, &server);
+    if (kr != KERN_SUCCESS || !MACH_PORT_VALID(server)) {
+        if (server != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), server);
+        return -1;
+    }
+
+    mach_port_t reply_port = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &reply_port) != KERN_SUCCESS) {
+        mach_port_deallocate(mach_task_self(), server);
+        return -1;
+    }
+
+    int32_t rc = 0;
+    CtlRingReq req;
+    memset(&req, 0, sizeof req);
+    req.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+    req.header.msgh_size = (mach_msg_size_t)sizeof req;
+    req.header.msgh_remote_port = server;
+    req.header.msgh_local_port = reply_port;
+    req.header.msgh_id = CTL_MSG_REQUEST;
+    memcpy(req.token, token, 16);
+
+    mach_msg_return_t mr = mach_msg(&req.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                    (mach_msg_size_t)sizeof req, 0, MACH_PORT_NULL,
+                                    5000, MACH_PORT_NULL);
+    if (mr == MACH_SEND_TIMED_OUT) { rc = -2; goto done; }
+    if (mr != MACH_MSG_SUCCESS) { rc = -1; goto done; }
+
+    CtlRingRepBuf buf;
+    memset(&buf, 0, sizeof buf);
+    mr = mach_msg(&buf.reply.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                  0, (mach_msg_size_t)sizeof buf, reply_port,
+                  5000, MACH_PORT_NULL);
+    if (mr == MACH_RCV_TIMED_OUT) { rc = -2; goto done; }
+    if (mr != MACH_MSG_SUCCESS) { rc = -1; goto done; }
+
+    mach_msg_header_t hdr = buf.reply.header;
+    bool complex = (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
+    if (hdr.msgh_id == CTL_MSG_REFUSED) {
+        if (complex || hdr.msgh_remote_port != MACH_PORT_NULL) mach_msg_destroy(&buf.reply.header);
+        rc = -3;
+        goto done;
+    }
+
+    const size_t min_size = sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t);
+    if (hdr.msgh_id != CTL_MSG_REPLY || !complex || (size_t)hdr.msgh_size < min_size ||
+        buf.reply.body.msgh_descriptor_count != slots) {
+        mach_msg_destroy(&buf.reply.header);
+        rc = -4;
+        goto done;
+    }
+    if ((size_t)hdr.msgh_size != min_size + (size_t)slots * sizeof(mach_msg_port_descriptor_t)) {
+        mach_msg_destroy(&buf.reply.header);
+        rc = -4;
+        goto done;
+    }
+    for (uint32_t i = 0; i < slots; ++i) {
+        mach_msg_port_descriptor_t d = buf.reply.ports[i];
+        if (d.type != MACH_MSG_PORT_DESCRIPTOR ||
+            d.disposition != MACH_MSG_TYPE_PORT_SEND ||
+            !MACH_PORT_VALID(d.name)) {
+            mach_msg_destroy(&buf.reply.header);
+            rc = -4;
+            goto done;
+        }
+    }
+
+    void *refs[CTL_RING_SLOTS] = {NULL};
+    uint32_t w0 = 0, h0 = 0, fmt0 = 0;
+    for (uint32_t i = 0; i < slots; ++i) {
+        void *s = g_iosurf.lookup(buf.reply.ports[i].name);
+        if (!s) { rc = -4; break; }
+        refs[i] = s;
+        size_t w = g_iosurf.width(s);
+        size_t h = g_iosurf.height(s);
+        size_t planes = g_iosurf.planes(s);
+        uint32_t fmt = g_iosurf.format(s);
+        if (!w || !h || w > CTL_RING_MAX_SIDE || h > CTL_RING_MAX_SIDE || planes > 1 ||
+            (fmt != CTL_FMT_BGRA && fmt != CTL_FMT_RGBA)) {
+            rc = -4;
+            break;
+        }
+        if (i == 0) { w0 = (uint32_t)w; h0 = (uint32_t)h; fmt0 = fmt; }
+        else if ((uint32_t)w != w0 || (uint32_t)h != h0 || fmt != fmt0) { rc = -4; break; }
+    }
+    mach_msg_destroy(&buf.reply.header);
+
+    if (rc != 0) {
+        for (uint32_t i = 0; i < slots; ++i) {
+            if (refs[i]) g_iosurf.release(refs[i]);
+        }
+        goto done;
+    }
+
+    ctl_shared_close();
+    for (uint32_t i = 0; i < slots; ++i) g_ring_surf[i] = refs[i];
+    g_ring_count = slots;
+    g_ring_w = w0;
+    g_ring_h = h0;
+    g_ring_bgra = (fmt0 == CTL_FMT_BGRA) ? 1u : 0u;
+    out_meta[0] = w0;
+    out_meta[1] = h0;
+    out_meta[2] = g_ring_bgra;
+
+done:
+    mach_port_mod_refs(mach_task_self(), reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    mach_port_deallocate(mach_task_self(), server);
+    return rc;
+}
+
+int32_t ctl_shared_sample(uint32_t slot, const uint32_t *coords, size_t coords_len,
+                          uint8_t *out_rgba, size_t out_rgba_len) {
+    if (!g_iosurf.loaded || slot >= g_ring_count || !g_ring_surf[slot]) return -1;
+    if ((coords_len & 1u) != 0) return -1;
+    size_t count = coords_len / 2u;
+    if (count == 0) return 0;
+    if (!coords || !out_rgba || out_rgba_len < count * 4u) return -1;
+
+    void *s = g_ring_surf[slot];
+    if (g_iosurf.lock(s, CTL_IOSURF_LOCK_RO, NULL) != 0) return -1;
+    const uint8_t *base = (const uint8_t *)g_iosurf.base(s);
+    size_t bpr = g_iosurf.bpr(s);
+    int32_t rc = 0;
+    if (!base || bpr < (size_t)g_ring_w * 4u) {
+        rc = -1;
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t x = coords[i * 2u];
+            uint32_t y = coords[i * 2u + 1u];
+            if (x >= g_ring_w || y >= g_ring_h) { rc = -1; break; }
+            const uint8_t *p = base + (size_t)y * bpr + (size_t)x * 4u;
+            if (g_ring_bgra) {
+                out_rgba[i * 4u + 0u] = p[2];
+                out_rgba[i * 4u + 1u] = p[1];
+                out_rgba[i * 4u + 2u] = p[0];
+                out_rgba[i * 4u + 3u] = p[3];
+            } else {
+                out_rgba[i * 4u + 0u] = p[0];
+                out_rgba[i * 4u + 1u] = p[1];
+                out_rgba[i * 4u + 2u] = p[2];
+                out_rgba[i * 4u + 3u] = p[3];
+            }
+        }
+    }
+    (void)g_iosurf.unlock(s, CTL_IOSURF_LOCK_RO, NULL);
+    return rc;
+}
+
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+
+enum {
+    CTL_RING_SLOTS = 8,
+    CTL_RING_MAX_SIDE = 8192,
+};
+
+typedef struct {
+    int fd;
+    uint32_t w;
+    uint32_t h;
+    uint8_t *map;
+    size_t len;
+} CtlMemSlot;
+
+static CtlMemSlot g_ring_slots[CTL_RING_SLOTS];
+static uint32_t g_ring_count;
+static uint32_t g_ring_w;
+static uint32_t g_ring_h;
+static uint32_t g_ring_bgra;
+
+static void drop_mem_slots(CtlMemSlot *ring) {
+    for (unsigned i = 0; i < CTL_RING_SLOTS; ++i) {
+        if (ring[i].map) munmap(ring[i].map, ring[i].len);
+        if (ring[i].fd >= 0) close(ring[i].fd);
+        ring[i].fd = -1;
+        ring[i].w = 0;
+        ring[i].h = 0;
+        ring[i].map = NULL;
+        ring[i].len = 0;
+    }
+}
+
+void ctl_shared_close(void) {
+    if (g_ring_count > 0) drop_mem_slots(g_ring_slots);
+    g_ring_count = 0;
+    g_ring_w = 0;
+    g_ring_h = 0;
+    g_ring_bgra = 0;
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int32_t ctl_shared_open(const char *service, size_t service_len,
+                        const uint8_t *token, size_t token_len,
+                        uint32_t slots, uint32_t is_bgra,
+                        uint32_t *out_meta, size_t out_meta_len) {
+    if (!service || service_len < 2 || service[0] != '@' || memchr(service, 0, service_len)) return -1;
+    if (!token || token_len != 16 || !slots || slots > CTL_RING_SLOTS) return -1;
+    if (!out_meta || out_meta_len < 3) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    if (service_len >= sizeof addr.sun_path) return -1;
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, service + 1, service_len - 1);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + service_len);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    struct ucred cred;
+    socklen_t clen = sizeof cred;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0 ||
+        connect(fd, (const struct sockaddr *)&addr, alen) != 0 ||
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+        clen != sizeof cred || cred.uid != geteuid()) {
+        close(fd);
+        return -1;
+    }
+
+    size_t sent = 0;
+    while (sent < 16) {
+        ssize_t w = send(fd, token + sent, 16u - sent, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            int err = (w < 0) ? errno : 0;
+            close(fd);
+            return (err == EAGAIN || err == EWOULDBLOCK) ? -2 : -1;
+        }
+        sent += (size_t)w;
+    }
+
+    uint8_t hdr[4 + CTL_RING_SLOTS * 8];
+    struct iovec iov = { .iov_base = hdr, .iov_len = sizeof hdr };
+    union {
+        struct cmsghdr align;
+        uint8_t buf[CMSG_SPACE(sizeof(int) * CTL_RING_SLOTS)];
+    } ctrl;
+    memset(&ctrl, 0, sizeof ctrl);
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof ctrl.buf;
+
+    ssize_t got;
+    do { got = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC); } while (got < 0 && errno == EINTR);
+    int recv_err = (got < 0) ? errno : 0;
+    close(fd);
+    if (got < 0) return (recv_err == EAGAIN || recv_err == EWOULDBLOCK) ? -2 : -1;
+
+    CtlMemSlot next[CTL_RING_SLOTS];
+    for (unsigned i = 0; i < CTL_RING_SLOTS; ++i) {
+        next[i].fd = -1;
+        next[i].w = 0;
+        next[i].h = 0;
+        next[i].map = NULL;
+        next[i].len = 0;
+    }
+
+    size_t received = 0;
+    bool malformed = false;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+        if (cm->cmsg_len < CMSG_LEN(0)) { malformed = true; continue; }
+        size_t bytes = cm->cmsg_len - CMSG_LEN(0);
+        if (bytes % sizeof(int)) malformed = true;
+        for (size_t i = 0; i < bytes / sizeof(int); ++i) {
+            int right;
+            memcpy(&right, CMSG_DATA(cm) + i * sizeof(int), sizeof right);
+            if (received < CTL_RING_SLOTS) next[received].fd = right;
+            else close(right);
+            ++received;
+        }
+    }
+    if (got == 4 && rd_u32_le(hdr) == 0 && received == 0) {
+        drop_mem_slots(next);
+        return -3;
+    }
+    if (malformed || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
+        received != slots || (size_t)got != 4u + (size_t)slots * 8u || rd_u32_le(hdr) != slots) {
+        drop_mem_slots(next);
+        return -4;
+    }
+
+    uint32_t w0 = 0, h0 = 0;
+    for (uint32_t i = 0; i < slots; ++i) {
+        CtlMemSlot *r = &next[i];
+        r->w = rd_u32_le(hdr + 4u + i * 8u);
+        r->h = rd_u32_le(hdr + 8u + i * 8u);
+        if (!r->w || !r->h || r->w > CTL_RING_MAX_SIDE || r->h > CTL_RING_MAX_SIDE) {
+            drop_mem_slots(next);
+            return -4;
+        }
+        if (i == 0) { w0 = r->w; h0 = r->h; }
+        else if (r->w != w0 || r->h != h0) { drop_mem_slots(next); return -4; }
+        r->len = (size_t)r->w * (size_t)r->h * 4u;
+        int seals = fcntl(r->fd, F_GET_SEALS);
+        struct stat st;
+        if (seals < 0 || !(seals & F_SEAL_SHRINK) || fstat(r->fd, &st) != 0 ||
+            st.st_size < (off_t)r->len) {
+            drop_mem_slots(next);
+            return -4;
+        }
+        void *map = mmap(NULL, r->len, PROT_READ, MAP_SHARED, r->fd, 0);
+        if (map == MAP_FAILED) {
+            drop_mem_slots(next);
+            return -4;
+        }
+        r->map = (uint8_t *)map;
+    }
+
+    ctl_shared_close();
+    memcpy(g_ring_slots, next, sizeof next);
+    g_ring_count = slots;
+    g_ring_w = w0;
+    g_ring_h = h0;
+    g_ring_bgra = is_bgra ? 1u : 0u;
+    out_meta[0] = w0;
+    out_meta[1] = h0;
+    out_meta[2] = g_ring_bgra;
+    return 0;
+}
+
+int32_t ctl_shared_sample(uint32_t slot, const uint32_t *coords, size_t coords_len,
+                          uint8_t *out_rgba, size_t out_rgba_len) {
+    if (slot >= g_ring_count || !g_ring_slots[slot].map) return -1;
+    if ((coords_len & 1u) != 0) return -1;
+    size_t count = coords_len / 2u;
+    if (count == 0) return 0;
+    if (!coords || !out_rgba || out_rgba_len < count * 4u) return -1;
+
+    const uint8_t *base = g_ring_slots[slot].map;
+    size_t stride = (size_t)g_ring_w * 4u;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t x = coords[i * 2u];
+        uint32_t y = coords[i * 2u + 1u];
+        if (x >= g_ring_w || y >= g_ring_h) return -1;
+        const uint8_t *p = base + (size_t)y * stride + (size_t)x * 4u;
+        if (g_ring_bgra) {
+            out_rgba[i * 4u + 0u] = p[2];
+            out_rgba[i * 4u + 1u] = p[1];
+            out_rgba[i * 4u + 2u] = p[0];
+            out_rgba[i * 4u + 3u] = p[3];
+        } else {
+            out_rgba[i * 4u + 0u] = p[0];
+            out_rgba[i * 4u + 1u] = p[1];
+            out_rgba[i * 4u + 2u] = p[2];
+            out_rgba[i * 4u + 3u] = p[3];
+        }
+    }
+    return 0;
+}
+#else
+void ctl_shared_close(void) {}
+int32_t ctl_shared_open(const char *service, size_t service_len,
+                        const uint8_t *token, size_t token_len,
+                        uint32_t slots, uint32_t is_bgra,
+                        uint32_t *out_meta, size_t out_meta_len) {
+    (void)service; (void)service_len; (void)token; (void)token_len;
+    (void)slots; (void)is_bgra; (void)out_meta; (void)out_meta_len;
+    return -1;
+}
+int32_t ctl_shared_sample(uint32_t slot, const uint32_t *coords, size_t coords_len,
+                          uint8_t *out_rgba, size_t out_rgba_len) {
+    (void)slot; (void)coords; (void)coords_len; (void)out_rgba; (void)out_rgba_len;
+    return -1;
 }
 #endif

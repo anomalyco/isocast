@@ -5,7 +5,7 @@
 /// starts a recording/stream unless asked, and never prints stream keys.
 namespace isocast_ctl
 
-priv const HELP_TEXT: str = "Usage: isocast-ctl [OPTIONS] <COMMAND> [ARGS...]\n\nControl local or paired Isocast engines. Use COMMAND --help for arguments.\n\n  Recording    start  stop  pause  resume  split  marker  record  replay\n  Live         scene  preview  take  cue  canvas  projector  screen  refresh\n               zoom  cover  app  source  audio  iso-audio  stream  vcam\n  Setup        get  plan  apply  history  undo  setup  template  collection\n               profile  plugin  vst3  hotkeys  data  chat\n  Monitoring   status  overview  hello  devices  permissions  watch  snapshot\n               frame  frames  show  project  files  roots  call\n  Engine       engine  remote  websocket  machine  doctor  encoders\n               gpu-adapter  tune  capacity  optimize  logs  debug  report\n               report-file  restart  engines  api  mcp\n\nOptions:\n  --json          Compact JSON (one record per line for feeds)\n  --pretty        Indent JSON; request JSON on compatible full CLI commands\n  --socket PATH   Override ISOCAST_SOCKET and the default socket\n  --no-start      Disable automatic engine launch (ISOCAST_NO_AUTOSTART=1)\n  --by LABEL      Request author (default ctl; cue set has its own --by)\n  --engine NAME   Override ISOCAST_ENGINE (default local)\n  -h, --help      Show help\n  -V, --version   Show version\n\nPair with remote pair HOST:PORT --code-stdin. Full-client forms use\nisocast (ISOCAST_CLI, sibling, then PATH). Local commands can start\nthe engine on demand. Exits: 0 success, 1 engine or I/O error, 2 usage, 3 unreachable,\n127 missing full CLI.\n"
+priv const HELP_TEXT: str = "Usage: isocast [OPTIONS] <COMMAND> [ARGS...]\n\nControl local or paired Isocast engines. Use COMMAND --help for arguments.\n\n  Recording    start  stop  pause  resume  split  marker  record  replay\n  Live         scene  preview  take  cue  canvas  projector  screen  refresh\n               zoom  cover  app  source  audio  iso-audio  stream  vcam\n  Setup        get  plan  apply  history  undo  setup  template  collection\n               profile  plugin  vst3  hotkeys  data  chat\n  Monitoring   status  overview  hello  devices  permissions  watch  snapshot\n               frame  frames  show  project  files  roots  call\n  Engine       engine  remote  websocket  machine  doctor  encoders\n               gpu-adapter  tune  capacity  optimize  logs  debug  report\n               report-file  restart  engines  api  mcp\n\nOptions:\n  --json          Compact JSON (one record per line for feeds)\n  --pretty        Indent JSON\n  --socket PATH   Override ISOCAST_SOCKET and the default socket\n  --no-start      Disable automatic engine launch (ISOCAST_NO_AUTOSTART=1)\n  --by LABEL      Request author (default ctl; cue set has its own --by)\n  --engine NAME   Override ISOCAST_ENGINE (default local)\n  -h, --help      Show help\n  -V, --version   Show version\n\nPair with remote pair HOST:PORT --code-stdin. Local commands can start\nthe engine on demand. Exits: 0 success, 1 engine or I/O error, 2 usage,\n3 unreachable.\n"
 
 priv fn is_native_cmd(cmd: str) -> bool {
     if is_record_verb(cmd) || !subcommands(cmd).is_empty() || !command_spec(cmd).is_empty() { return true }
@@ -43,7 +43,7 @@ priv fn dispatch(mut ctx: Ctx, cmd: str, tail: [str]) -> u8
         "chat" => cmd_chat(mut ctx, tail),
         "watch" => cmd_watch(mut ctx, tail),
         "call" => cmd_call(mut ctx, tail),
-        _ => delegate_exec(ctx.g),
+        _ => usage_err("unknown command \"$cmd\" (run `isocast --help`)"),
     }
 }
 
@@ -98,7 +98,10 @@ pub fn main() -> u8
             let usage = sub_help(g.rest[(if alias { 1 } else { 0 })..g.rest.len()])
             if !usage.is_empty() { return stdout_str(usage) }
         }
-        return delegate_exec(g)
+        return usage_err("unknown command \"$cmd\" (run `isocast --help`)")
+    }
+    if !is_native_cmd(cmd) {
+        return usage_err("unknown command \"$cmd\" (run `isocast --help`)")
     }
     if check_rpc_input(g.rest.view_of(), std.sys.Stdio.is_tty(0)) is .Err(msg) { return usage_err(msg) }
     // A saved default applies to calls, never to management of the trust
@@ -124,15 +127,16 @@ pub fn main() -> u8
         return usage_err("--socket selects local IPC; use it without --engine or a remote ISOCAST_ENGINE")
     }
     if eff_engine != "local" && cmd == "restart" { return usage_err("restart is local-only; select --engine local") }
-    if !is_native_cmd(cmd) { return delegate_exec(g) }
+    if eff_engine != "local" && route == "debug advertise" {
+        return usage_err("debug advertise is local-only; select --engine local")
+    }
     let remote = eff_engine != "local" && !local_only
-    if remote && route == "frames" && g.rest.contains("--shared") { return delegate_exec(g) }
-    if remote && cmd == "mcp" { return delegate_exec(g) }
-    if remote && route == "debug advertise" { return delegate_exec(g) }
+    let mcp_stdio = route == "mcp"
+    if mcp_stdio { g.engine = eff_engine.clone() }
     if std.os.target() != .Windows { let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN) }
-    if remote || client_op {
+    if (remote && !mcp_stdio) || client_op {
         return provide { Native, tlsx.awslc.Sys, tlsx.awslc.Live, Credentials } {
-            run_selected(move g, cmd, if remote { eff_engine } else { "" })
+            run_selected(move g, cmd, if remote && !mcp_stdio { eff_engine } else { "" })
         }
     }
     // No TLS issuer, credential lookup or AWS-LC teardown on local IPC.
@@ -171,24 +175,19 @@ priv fn dispatch_selected(mut ctx: Ctx, cmd: str, args: [str], engine: str) -> u
     dispatch(mut ctx, cmd, args)
 }
 
-test "global routing preserves command authors, literal arguments and leaf JSON" {
-    let cases: Vec<(Vec<str>, str)> = [
-        (["--socket", "/tmp/x.sock", "--by=deck", "record", "--isolated", "--seconds", "2", "--pretty", "--json"], "record|--seconds|2|--json"),
-        (["--socket=/tmp/s", "record", "start", "--source", "screen"], "start|--source|screen"),
-        (["--engine", "other", "cue", "set", "--by", "Åsa", "--pretty"], "--engine|other|cue|set|--by|Åsa|--json"),
-        (["--by=deck", "cue", "set", "--by=Sam", "--", "--by"], "cue|set|--by=Sam|--|--by"),
-        (["--pretty", "mcp", "install", "codex"], "mcp|install|codex"),
-        (["--pretty", "setup", "schema"], "setup|schema"),
-        (["--pretty", "remote", "identity"], "remote|identity|--json"),
-        (["--pretty", "api", "spec"], "api|spec|--json"),
-        (["--pretty", "--engine=local", "record", "marker", "--", "--by"], "--engine|local|marker|--json|--|--by"),
-        (["--pretty", "restart"], "restart"),
-        (["--pretty", "unknown"], "unknown"),
-    ]
-    for (raw, expected) in cases {
-        let .Ok(g) = parse_globals(raw) else { assert false; return }
-        assert std.text.join(build_delegate_argv("cli", g), "|") == "cli|$expected"
-    }
+test "global option parsing preserves command authors, literal arguments and canvas validation" {
+    let .Ok(g1) = parse_globals(["--socket", "/tmp/x.sock", "--by=deck", "record", "--isolated", "--seconds", "2", "--pretty", "--json"]) else { assert false; return }
+    assert g1.socket == "/tmp/x.sock" && g1.by == "deck" && g1.pretty && g1.explicit_json
+    assert std.text.join(g1.rest, "|") == "record|--isolated|--seconds|2"
+
+    let .Ok(g2) = parse_globals(["--by=deck", "cue", "set", "--by=Sam", "--", "--by"]) else { assert false; return }
+    assert g2.by == "deck" && std.text.join(g2.rest, "|") == "cue|set|--by=Sam|--|--by"
+
+    let .Ok(g3) = parse_globals(["--engine", "deck", "mcp", "--tools", "compact"]) else { assert false; return }
+    assert g3.engine == "deck" && std.text.join(g3.rest, "|") == "mcp|--tools|compact"
+
+    assert is_native_cmd("debug") && !is_native_cmd("bogus-cmd")
+    assert !sub_help(["debug", "advertise"]).is_empty()
     assert parse_globals(["--engine", "--pretty", "status"]).is_err()
     assert parse_globals(["--engine=", "status"]).is_err()
     assert parse_globals(["--json", "--json", "status"]).is_err()
