@@ -8,7 +8,8 @@ cd "$(dirname "$0")"
 if [ "$(uname -m)" = x86_64 ] && [ -z "${BLOOD_CPU+x}" ]; then export BLOOD_CPU=generic; fi
 tmp=$(mktemp -d "$out/.shaders.XXXXXXXX")
 stamp="$PWD/native/build.inc"
-trap 'rm -rf "$tmp"; rm -f "$stamp"' 0
+packaged="$PWD/native/packaged.inc"
+trap 'rm -rf "$tmp"; rm -f "$stamp" "$packaged"' 0
 ../../pkg/compositor/vulkan/build-shaders.sh "$tmp"
 # Keep the last complete header for subsequent native tests. No xxd dependency.
 for stage in layer.vert layer.frag pack.comp; do
@@ -27,6 +28,12 @@ case "$number" in *[!0-9]*) echo 'invalid ISOCAST_BUILD_VERSION' >&2; exit 1 ;; 
 origin=dev
 if [ -n "${ISOCAST_RELEASE_BUILD:-}" ]; then origin=release; fi
 printf '"%s:%s:%s"\n' "$commit" "$number" "$origin" > native/build.inc
+rm -f "$packaged"
+case "${ISOCAST_PACKAGED_BUILD:-0}" in
+    0) ;;
+    1) printf '#define ISO_PACKAGED_BUILD 1\n' > "$packaged" ;;
+    *) echo 'invalid ISOCAST_PACKAGED_BUILD' >&2; exit 1 ;;
+esac
 bin="$out/isocastd-blood"
 cd ../..
 if [ ! -f package.lock ]; then cp apps/isocastd-linux/package.lock package.lock; fi
