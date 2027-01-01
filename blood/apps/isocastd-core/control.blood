@@ -4,7 +4,7 @@ priv const HEARTBEAT_US: u64 = 2000000
 
 priv struct Client {
     heartbeat_at: u64 = 0,
-    frame_epoch: u64 = 0, frame_started: bool = false,
+    frame_epoch: u64 = 0, frame_started: bool = false, snap_peer: u64 = 0, snap_bytes: u64 = 0,
     remote: bool = false, remote_id: str = "", readable: bool = false, access: Option<isocast.remote.Connection> = .None,
     pid: u32 = 0, scope: u64 = 0, fd: u64, line: ipc.LineCodec, out: ipc.Outbox, deferred: Vec<u8> = [], drop: bool = false, pending: bool = false }
 priv struct Server {
@@ -18,7 +18,7 @@ priv struct Server {
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
     ingress: Inputs = Inputs {},
-    snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0,
+    snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0, snap_next: u64 = 0,
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
     staged: std.json.Value = .Null,
@@ -47,7 +47,7 @@ priv fn queue(mut s: Server, client: u64, text: str) {
         if peer.fd != client { continue }
         if peer.frame_epoch != 0 { peer.frame_started = true }
         if peer.out.is_empty() && text.len() >= 262144 && text.len() <= 2097152 {
-            peer.out = ipc.Outbox.new((text.len()+1).to_u32()) ?? { peer.drop = true; return }
+            peer.out = ipc.Outbox.new((text.len()+1+262144).to_u32()) ?? { peer.drop = true; return }
         }
         if (try peer.out.try_push(text)).is_err() || (try peer.out.try_push("\n")).is_err() { peer.drop = true }
         return
@@ -292,10 +292,12 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
         s.engine_retry_step = 0
         s.engine_warned = ""
     }
+    if (s.demand.watching & SNAP_ONLY) != 0 && full_engine_wanted(s) { s.demand.watching &= 3221225471u32 }
     s.demand.running = s.pinned || (s.idle_until != 0 && !s.ctl.shutdown_requested) || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
     // A stop response may precede the final worker join. Once no output
     // owns the graph the retiring worker cannot put a new scene on air.
     if !s.demand.running && s.ctl.engine_state is .Running { s.ctl.engine_state = .Stopping }
+    else if s.demand.running && s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Running }
 }
 
 priv fn notify(mut s: Server, sig: isocast.control.Signal)
@@ -460,6 +462,16 @@ priv fn message(mut s: Server, msg: Notice)
         .WebLoss { bytes, len, epoch, from, until } => web_loss(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, from, until),
         .Page { bytes, len, epoch, data, size } => page_message(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, data[0..size]),
         .Input { bytes, len, state } => input_state(mut s, std.text.from_utf8_lossy(bytes[0..len]), state),
+        .PictureWarning { bytes, len } => {
+            let text = std.text.from_utf8_lossy(bytes[0..len])
+            if s.demand.record && s.ctl.session.take() is .Some(current) {
+                if !current.manifest.warnings.contains(text) { current.manifest.warnings.push(text.clone()); s.dirty = true }
+                s.ctl.session = .Some(current)
+            }
+            let out = isocast.control.Outcome { reply: .Immediate("") }
+            isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
+            for ev in out.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+        },
         .Unplugged(failed) => s.unplugged = failed,
         .Pointer(take) => {
             if s.ctl.session.take() is .Some(current) {
@@ -642,7 +654,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
         fail fault("${req.method}: recording storage is behind; retry when writes resume")
     }
     if req.method != "start" || s.ctl.session.is_some() { return }
-    if s.demand.running && !isocast.proto.get(req.params, "setup").is_null() { fail fault("stop the engine before replacing its setup") }
+    if engine_owned(s) && !isocast.proto.get(req.params, "setup").is_null() { fail fault("stop the engine before replacing its setup") }
     // A project passed explicitly as folder receives the next free numbered
     // take. Count symlinks and partials as occupied, even if dangling.
     s.ctl.append_project = .None
@@ -1087,7 +1099,7 @@ priv fn dispatch_request(
         (req.method == "apply" || req.method == "shutdown" || req.method == "history_checkpoint" || req.method == "history_restore" ||
          req.method == "history_undo" || req.method == "hotkeys_set" || req.method.starts_with("library_")) { history_timer(mut s, true) }
     let idle_preview = s.demand.running && s.ctl.session.is_none() && !s.demand.broadcast && !s.demand.replaying && !s.demand.portrait
-    let prior = if idle_preview && reopen_method(req.method) {
+    let prior = if idle_preview && (reopen_method(req.method) || (req.method == "start" && supplied_setup)) {
         output_spec(s.ctl.setup)
     } else { std.json.Value.Null }
     if req.method == "devices" || req.method == "init_setup" { refresh_inventory(mut s) }
@@ -1180,6 +1192,8 @@ priv fn dispatch_request(
         let stop_req = req.clone()
         stop_req.notification = true
         out = isocast.control.handle_rpc(mut s.ctl, caller, stop_req, tick, Host.wall())
+    } else if req.method == "snapshot" || req.method == "frame" {
+        out = isocast.control.handle_rpc(mut s.ctl, caller, snapshot_check(req), tick, Host.wall())
     } else { out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall()) }
     if prior_srt is .Some(before) && (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         for entry in imported {

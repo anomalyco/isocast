@@ -718,3 +718,156 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
     }
     return true;
 }
+
+// --- Atomic no-follow picture file handles & immutable D3D11 still textures ---
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+
+static SRWLOCK pic_file_lock = SRWLOCK_INIT;
+static HANDLE pic_handles[PIC_FILE_SLOTS];
+
+int64_t iso_picture_open(const uint8_t *path, size_t n, uint64_t max_bytes, uint64_t *size) {
+    WCHAR wpath[4096];
+    if (!path || n < 4 || n > 16384 || memchr(path, 0, n) || !size) return -1;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)n, wpath, ARRAYSIZE(wpath) - 1);
+    if (len < 4 || wpath[1] != ':' || (wpath[2] != '\\' && wpath[2] != '/')) return -1;
+    wpath[len] = 0;
+    if (wcschr(wpath + 2, ':') || !local_drive(wpath)) return -1;
+    ClipFile *file = open_file(wpath, NULL, NULL);
+    if (!file) return -1;
+    if (file->size < 0 || (uint64_t)file->size > max_bytes) {
+        release_file(file);
+        return -1;
+    }
+    HANDLE h = file->handle;
+    uint64_t fsize = (uint64_t)file->size;
+    free(file);
+    int64_t handle = -1;
+    AcquireSRWLockExclusive(&pic_file_lock);
+    for (unsigned i = 0; i < PIC_FILE_SLOTS; ++i) {
+        if (!pic_handles[i]) {
+            pic_handles[i] = h;
+            handle = (int64_t)(i + 1u);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&pic_file_lock);
+    if (handle < 0) { CloseHandle(h); return -1; }
+    *size = fsize;
+    return handle;
+}
+
+int64_t iso_picture_read(int64_t handle, uint8_t *dst, size_t n) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS || (!dst && n)) return -1;
+    AcquireSRWLockShared(&pic_file_lock);
+    HANDLE h = pic_handles[handle - 1];
+    ReleaseSRWLockShared(&pic_file_lock);
+    if (!h) return -1;
+    if (!n) return 0;
+    DWORD want = n > (1u << 24) ? (1u << 24) : (DWORD)n;
+    DWORD got = 0;
+    if (!ReadFile(h, dst, want, &got, NULL)) return -1;
+    return (int64_t)got;
+}
+
+void iso_picture_close(int64_t handle) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS) return;
+    AcquireSRWLockExclusive(&pic_file_lock);
+    HANDLE h = pic_handles[handle - 1];
+    pic_handles[handle - 1] = NULL;
+    ReleaseSRWLockExclusive(&pic_file_lock);
+    if (h) CloseHandle(h);
+}
+
+typedef struct {
+    uint64_t id;
+    ID3D11Texture2D *tex;
+    uint32_t w, h;
+} StillSlot;
+
+static SRWLOCK still_lock = SRWLOCK_INIT;
+static StillSlot still_pool[STILL_POOL_SLOTS];
+static uint64_t still_seq = 0;
+static _Thread_local uint64_t still_bound[STILL_BIND_SLOTS];
+
+uint64_t iso_still_stage(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool cacheable) {
+    (void)cacheable;
+    if (!pixels || !w || !h || w > 8192 || h > 8192 || (uint64_t)w * h > 67108864 ||
+        count != (size_t)w * h * 4u) return 0;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    if (blood_dxgi_acquire(0, &dev, &ctx)) return 0;
+    D3D11_TEXTURE2D_DESC desc = {w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA data = {pixels, 4u * w, 0};
+    ID3D11Texture2D *tex = NULL;
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, &data, &tex)) && tex;
+    blood_dxgi_release();
+    if (!ok) return 0;
+    uint64_t id = 0;
+    AcquireSRWLockExclusive(&still_lock);
+    for (unsigned i = 0; i < STILL_POOL_SLOTS; ++i) {
+        if (!still_pool[i].id) {
+            still_seq += 1u;
+            id = (still_seq << 8) | (uint64_t)(i + 1u);
+            still_pool[i] = (StillSlot){ id, tex, w, h };
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&still_lock);
+    if (!id) ID3D11Texture2D_Release(tex);
+    return id;
+}
+
+bool iso_still_bind(uint32_t slot, uint64_t still_id, uint64_t token, uint32_t *w, uint32_t *h) {
+    if (slot == UINT32_MAX) {
+        for (unsigned i = 0; i < STILL_BIND_SLOTS; ++i) {
+            if (still_bound[i]) {
+                (void)blood_dxgi_unbind(still_bound[i]);
+                still_bound[i] = 0;
+            }
+        }
+        (void)blood_dxgi_free_bank(19200);
+        return true;
+    }
+    if (slot >= STILL_BIND_SLOTS) return false;
+    if (still_bound[slot]) {
+        (void)blood_dxgi_unbind(still_bound[slot]);
+        still_bound[slot] = 0;
+    }
+    if (!still_id) return true;
+    if (!token || !w || !h) return false;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return false;
+    ID3D11Texture2D *tex = NULL;
+    uint32_t sw = 0, sh = 0;
+    AcquireSRWLockShared(&still_lock);
+    if (still_pool[idx].id == still_id && still_pool[idx].tex) {
+        tex = still_pool[idx].tex;
+        ID3D11Texture2D_AddRef(tex);
+        sw = still_pool[idx].w;
+        sh = still_pool[idx].h;
+    }
+    ReleaseSRWLockShared(&still_lock);
+    if (!tex) return false;
+    int32_t rc = blood_dxgi_bind_external(token, tex);
+    ID3D11Texture2D_Release(tex);
+    if (rc != 0) return false;
+    still_bound[slot] = token;
+    *w = sw;
+    *h = sh;
+    return true;
+}
+
+void iso_still_drop(uint64_t still_id) {
+    if (!still_id) return;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return;
+    ID3D11Texture2D *tex = NULL;
+    AcquireSRWLockExclusive(&still_lock);
+    if (still_pool[idx].id == still_id) {
+        tex = still_pool[idx].tex;
+        still_pool[idx] = (StillSlot){0};
+    }
+    ReleaseSRWLockExclusive(&still_lock);
+    if (tex) ID3D11Texture2D_Release(tex);
+}

@@ -131,16 +131,35 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
         height: std.num.min(doc.height-y, isocast.proto.dimension(rect, "height", 0)), spans: [span] })
 }
 
-priv struct SnapJob {
-    client: u64, req_id_json: str, notification: bool,
-    cover_epoch: u64, covered: bool, epoch: u64, version: u64, wait_until: u64, cover_sig: str = "",
-    scene: str, source: str, ready_browsers: Vec<str>, width: u32, height: u32, vertical: bool, jpeg: bool,
-    cache: str, shader: str, setup_json: str, doc: typeset.Document,
+// One request at a time owns a private output. The waiting queue
+// contains request metadata only, never setups, decoded frames or pixels.
+priv struct SnapRequest {
+    key: u64, epoch: u64, version: u64, covered: bool, cover_sig: str,
+    scene: str, source: str, canvas: str, program: bool, jpeg: bool,
+    width: u32, after: u64, until: u64, settle: u64,
 }
 
-priv struct SnapReply {
-    client: u64, req_id_json: str, notification: bool,
-    cover_epoch: u64, covered: bool, ok: bool, payload: str,
+priv struct SnapJob {
+    client: u64, peer: u64, req_id_json: str, cover_epoch: u64, target: str, request: SnapRequest,
+}
+
+priv struct SnapFrame {
+    key: u64, epoch: u64, scene: str = "", error: str = "", width: u32 = 0, height: u32 = 0,
+    seq: u64 = 0, revision: u64 = 0, token: Option<frame.Token> = .None, fence: u64 = 0,
+    notes: Vec<str> = [],
+}
+
+priv struct SnapWork {
+    job: SnapJob, image: SnapFrame, doc: Option<typeset.Document>, cache: str, shader: str,
+}
+
+priv const SNAP_REPLY_LIMIT: u64 = 33554432
+priv struct SnapReply { key: u64, epoch: u64, output: Option<ipc.Outbox> = .None, error: str = "" }
+
+// The existing bridge carries a request and, after its GPU fence, a
+// single owned output. No alias of an input survives its media lease.
+priv struct CoverFrames {
+    request: Option<SnapRequest> = .None, ready: Option<SnapFrame> = .None, encoding: u64 = 0,
 }
 
 priv struct SnapBus {
@@ -149,17 +168,19 @@ priv struct SnapBus {
     resolved: std.sync.Channel<(u64, bool)> = std.sync.Channel.new<(u64, bool)>(2),
     accounts: AccountBus = account_bus(),
     upload: UploadBus,
-    jobs: std.sync.Channel<SnapJob>,
+    jobs: std.sync.Channel<SnapWork>,
     done: std.sync.Channel<SnapReply>,
 }
 
 priv fn snap_bus(wake: reactor.Waker) -> SnapBus fails { Fault } {
-    SnapBus { upload: upload_bus(wake)?, jobs: std.sync.Channel.new<SnapJob>(8), done: std.sync.Channel.new<SnapReply>(16) }
+    SnapBus { upload: upload_bus(wake)?, jobs: std.sync.Channel.new<SnapWork>(1), done: std.sync.Channel.new<SnapReply>(1) }
 }
 
-priv fn release_snaps(move bus: SnapBus) {
+priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
     let SnapBus { jobs, done, accounts, upload, lookups, resolved, cover_frames } = move bus
     release_uploads(move upload)
+    let left = cover_frames.with_mutex { mut slot => slot.ready.take() }
+    if left is .Some(image) { release_snapshot(image) }
     std.sync.Shared.release_mutex(move cover_frames)
     std.sync.Channel.release(move lookups)
     std.sync.Channel.release(move resolved)
@@ -168,13 +189,19 @@ priv fn release_snaps(move bus: SnapBus) {
     std.sync.Channel.release(move done)
 }
 
-priv fn build_text_doc(s: Server, scene: str) -> typeset.Document {
+priv fn build_text_doc(s: Server, scene: str, canvas: str) -> typeset.Document {
     let setup = s.ctl.setup
     let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
     let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
         if isocast.proto.text(row, "id", "") != scene { continue }
-        for item in isocast.proto.items(isocast.proto.get(row, "items")) {
+        let layout = snapshot_layout(row, canvas)
+        if isocast.proto.get(layout, "items").is_array() {
+            for c in setup.canvases {
+                if c.id == canvas { doc.width = c.width; doc.height = c.height; break }
+            }
+        } else { layout = row.clone() }
+        for item in isocast.proto.items(isocast.proto.get(layout, "items")) {
             if !isocast.proto.flag(item, "visible", true) { continue }
             let id = isocast.proto.text(item, "source", "")
             let content = text_source(sources, item)
@@ -217,11 +244,6 @@ priv fn live_browsers(setup: isocast.proto.Setup, ready: Vec<str>, covered: bool
     out
 }
 
-// The snapshot worker has no decoder of its own. Retain only the current
-// Cover graph's media; compose() still checks every dependency and epoch.
-// Each worker owns a separate bank, so neither holds the lock while drawing.
-priv struct CoverFrames { version: u64 = 0, epoch: u64 = 0, sig: str = "", clips: Vec<Clip> = [] }
-
 priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
     let ids = isocast.proto.cover_media(setup) ?? return ""
     if ids.is_empty() { return "" }
@@ -234,16 +256,6 @@ priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
 
 priv fn cover_frames_match(cur_version: u64, cur_epoch: u64, cur_sig: str, version: u64, epoch: u64, sig: str) -> bool {
     cur_epoch == epoch && (cur_version == version || (!sig.is_empty() && cur_sig == sig))
-}
-
-priv fn snapshot_clips(bus: SnapBus, job: SnapJob) -> Vec<Clip> needs { Surfaces } {
-    if !job.covered || !job.source.is_empty() { return [] }
-    bus.cover_frames.with_mutex { mut current =>
-        let clips: Vec<Clip> = []
-        if cover_frames_match(current.version, current.epoch, current.sig, job.version, job.epoch, job.cover_sig) &&
-            (try freeze(mut clips, current.clips, 19607)).is_err() { thaw(mut clips) }
-        clips
-    }
 }
 
 priv struct SnapTarget { scene: str, source: str, ready_browsers: Vec<str>, clips: Vec<Clip> = [] }
@@ -261,9 +273,15 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" } }
     let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
     let layers = compose(setup, d, 0, view, live, target_view.clips)
+    scene_bitmap(mut layers, doc, cache, shader, source.is_empty() && !vertical, width, height, out_bank, text_bank)?
+}
+
+priv fn scene_bitmap(mut layers: compositor.Scene, doc: typeset.Document, cache: str, shader: str, overlay: bool,
+    width: u32, height: u32, out_bank: u16, text_bank: u16)
+    -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
     let text_token = frame.Token.new(text_bank, 0, 1)
-    let text = source.is_empty() && !doc.boxes.is_empty() && !vertical
+    let text = overlay && !doc.boxes.is_empty()
     if text {
         if doc.width.to_u64()*doc.height.to_u64() > 16777216 { fail fault("snapshot: text canvas too large") }
         Surfaces.alloc_bank(text_bank, 1, doc.width, doc.height, .Bgra8, color) ?? fail fault("snapshot: text surface")
@@ -272,9 +290,12 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     if text {
         let bitmap = typeset.Typeset.rasterize(doc) ?? fail fault("snapshot: invalid text layout")
         Surfaces.activate(text_token) ?? fail fault("snapshot: text target")
-        Surfaces.write_plane(text_token, 0, bitmap.pixels, bitmap.stride) ?? fail fault("snapshot: text upload")
+        Surfaces.write_plane(text_token, 0, bitmap.pixels, bitmap.stride) ?? {
+            Surfaces.deactivate(text_token) ?? ()
+            fail fault("snapshot: text upload")
+        }
         let surface = frame.SurfaceDesc { width: doc.width, height: doc.height, format: .Bgra8, color, token: text_token,
-            pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            pts: 0, duration: 1, epoch: layers.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
         layers.layers.push(compositor.Layer.surface(layers.layers.len()+1, surface, compositor.Rect.full(width, height), 100000))
     }
     defer { if text { Surfaces.deactivate(text_token) ?? () } }
@@ -287,24 +308,30 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     Surfaces.activate(token) ?? fail fault("snapshot: activate")
     defer { Surfaces.deactivate(token) ?? () }
     let output = compositor.OutputSpec.new(1, width, height, .Bgra8, color, token)
-    let plan = compositor.plan(layers, [output], d.epoch, .None, caps) ?? fail fault("snapshot: plan")
+    let plan = compositor.plan(layers, [output], layers.epoch, .None, caps) ?? fail fault("snapshot: plan")
     let result = compositor.Compositor.execute(mut gpu, plan) ?? fail fault("snapshot: execute")
     if result.fence != 0 { compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("snapshot: fence") }
     let target = if plan.outputs[0].route is .Passthrough { source_token } { source_token } else { token }
+    snapshot_pixels(target, width, height)?
+}
+
+priv fn snapshot_pixels(target: frame.Token, width: u32, height: u32)
+    -> Vec<u8> needs { Surfaces } fails { Fault } {
     let stride = Surfaces.stride(target, 0) ?? fail fault("snapshot: plane")
     let row = width.to_u64()*4
     let pitch = stride.to_u64()
+    if pitch < row || pitch*height.to_u64() > 75497472 { fail fault("snapshot: invalid stride") }
     let pixels = Vec.zeroed_u8(pitch*height.to_u64())
     Surfaces.read_plane(target, 0, mut pixels) ?? fail fault("snapshot: read")
     if row == pitch { return pixels }
-    let compact: Vec<u8> = []
-    for y in 0u64..height.to_u64() { for x in 0u64..row { compact.push(pixels[y*pitch+x]) } }
+    let compact = Vec.with_capacity_u8(row*height.to_u64())
+    for y in 0u64..height.to_u64() { compact.push_bytes(pixels[y*pitch..y*pitch+row]) }
     compact
 }
 
 priv fn scene_pixels(s: Server, scene: str, source: str, width: u32, height: u32, vertical: bool)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
-    let doc = build_text_doc(s, scene)
+    let doc = build_text_doc(s, scene, "")
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
     render_scene_pixels(s.ctl.setup, doc, s.cfg.cache, s.cfg.shader, SnapTarget { scene: scene.clone(), source: source.clone(), ready_browsers }, width, height, vertical,
         s.ctl.cover.on, s.demand.epoch, 19600, 19601)?
@@ -312,9 +339,10 @@ priv fn scene_pixels(s: Server, scene: str, source: str, width: u32, height: u32
 
 priv fn encode_picture(pixels: [u8], scene: str, source: str, width: u32, height: u32, jpeg: bool, file: bool)
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
-    // PNG snapshots can exceed the default outbox. Leave room for the
-    // JSON envelope in the same bounded large reply used by queue().
-    let bytes = Vec.zeroed_u8(if file { 33554432u64 } else if jpeg { 245760u64 } else { 2097152u64-16384 })
+    // Allow for incompressible BGRA and base64 expansion. Small images do
+    // not need the full reply budget. Keep space for the JSON envelope.
+    let cap = std.num.min(SNAP_REPLY_LIMIT-16384, 65536u64+6*width.to_u64()*height.to_u64())
+    let bytes = Vec.zeroed_u8(if file { 33554432u64 } else { cap })
     let n = Host.png(pixels, width, height, jpeg, mut bytes)
     if n == 0 { fail isocast.proto.invalid("snapshot: image exceeds reply limit") }
     let image = std.text.from_utf8_slice(bytes[0..n]) ?? fail isocast.proto.invalid("snapshot: invalid image encoding")
@@ -347,113 +375,6 @@ priv fn picture(s: Server, p: std.json.Value, jpeg: bool, file: bool) -> std.jso
     let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
     let pixels = scene_pixels(s, scene, source, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
     encode_picture(pixels, scene, source, width, height.to_u32(), jpeg, file)?
-}
-
-priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request, jpeg: bool) -> std.json.Value
-    needs { Host } fails { isocast.proto.RpcError } {
-    let p = req.params
-    let vertical = isocast.proto.text(p, "canvas", "") == "vertical"
-    let source = isocast.proto.text(p, "source", "")
-    let scene_arg = isocast.proto.text(p, "scene", "")
-    let preview = isocast.proto.flag(p, "preview", false)
-    if !source.is_empty() && !scene_arg.is_empty() { fail isocast.proto.invalid("snapshot: give a source or a scene, not both") }
-    if s.ctl.cover.on && !(caller is .LocalPerson { .. }) && (!source.is_empty() || !scene_arg.is_empty() || preview) {
-        fail isocast.proto.denied("snapshot: refused while covered")
-    }
-    let canvas = if vertical { isocast.proto.get(s.ctl.setup.raw, "vertical") } else { isocast.proto.get(s.ctl.setup.raw, "canvas") }
-    let w = isocast.proto.dimension(canvas, "width", s.ctl.setup.canvas.width)
-    let h = isocast.proto.dimension(canvas, "height", s.ctl.setup.canvas.height)
-    if !source.is_empty() {
-        let .Some(idx) = (s.ctl.setup.sources.find_index { src => src.id == source }) else { fail isocast.proto.invalid("snapshot: unknown source") }
-        let src = s.ctl.setup.sources[idx]
-        if src.width > 0 && src.height > 0 { w = src.width; h = src.height }
-    }
-    let width = isocast.proto.dimension(p, "width", if jpeg { std.num.min(640u32, w) } else { w })
-    if width == 0 || width > 8192 || w == 0 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
-    let height = (width.to_u64()*h.to_u64()+w.to_u64()/2)/w.to_u64()
-    if height == 0 || height > 8192 || height*width.to_u64() > 16777216 { fail isocast.proto.invalid("snapshot: canvas too large") }
-    let selected = if preview && !s.ctl.preview.is_empty() { s.ctl.preview.clone() }
-        else if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
-    let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
-    if source.is_empty() && !s.ctl.cover.on && (s.ctl.setup.scenes.find_index { sc => sc.id == scene }) is .None {
-        fail isocast.proto.invalid("snapshot: unknown scene")
-    }
-    let doc = if source.is_empty() { build_text_doc(s, scene) } else { typeset.Document { width: w, height: h, boxes: [] } }
-    if s.snap_queue.len() + s.snap_inflight >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
-    let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
-    let cover_sig = if s.ctl.cover.on && source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" }
-    let wait_until = if s.ctl.cover.on && s.demand.running && source.is_empty() &&
-        !cover_sig.is_empty() { micros()+750000 } else { 0u64 }
-    let job = SnapJob {
-        client: req.client_id, req_id_json: req.id.encode(), notification: req.notification,
-        cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, epoch: s.demand.epoch, version: s.demand.version,
-        wait_until, cover_sig, scene, source, ready_browsers, width, height: height.to_u32(), vertical, jpeg,
-        cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(),
-        setup_json: s.ctl.setup.raw.encode(), doc,
-    }
-    s.snap_queue.push(job)
-    .Null
-}
-
-// Run GPU snapshot readback and PNG/JPEG encoding off the reactor thread so
-// status and control RPCs stay responsive during capture.
-priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
-    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset, reactor.Reactor } {
-    while (try bus.jobs.recv()) is .Ok(job) {
-        let answer = try {
-            let raw = std.json.Value.parse(job.setup_json) ?? fail isocast.proto.invalid("snapshot: setup decode")
-            let setup = isocast.proto.from_setup(raw)?
-            let clips = snapshot_clips(bus, job)
-            defer thaw(mut clips)
-            let pixels = render_scene_pixels(setup, job.doc, job.cache, job.shader, SnapTarget { scene: job.scene.clone(), source: job.source.clone(), ready_browsers: job.ready_browsers.clone(), clips: clips.clone() },
-                job.width, job.height, job.vertical, job.covered, job.epoch, 19604, 19605) catch { e => fail isocast.proto.invalid(e.message) }
-            encode_picture(pixels, job.scene, job.source, job.width, job.height, job.jpeg, false)?
-        }
-        let reply = match answer {
-            .Ok(v) => SnapReply { client: job.client, req_id_json: job.req_id_json.clone(),
-                notification: job.notification, cover_epoch: job.cover_epoch, covered: job.covered,
-                ok: true, payload: v.encode() },
-            .Err(e) => SnapReply { client: job.client, req_id_json: job.req_id_json.clone(),
-                notification: job.notification, cover_epoch: job.cover_epoch, covered: job.covered,
-                ok: false, payload: e.message.clone() },
-        }
-        let _ = bus.done.send(reply)
-        reactor.Reactor.signal(wake) ?? ()
-    }
-}
-
-priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host } {
-    while !s.snap_queue.is_empty() {
-        let job = s.snap_queue[0].clone()
-        // A pinned engine can answer Start before its first decoded frame.
-        // Leave this request queued without blocking control or the media task.
-        if job.wait_until != 0 && s.demand.running && job.version == s.demand.version &&
-            job.epoch == s.demand.epoch && micros() < job.wait_until {
-            let ready = bus.cover_frames.with_mutex { mut current =>
-                cover_frames_match(current.version, current.epoch, current.sig, job.version, job.epoch, job.cover_sig)
-            }
-            if !ready { break }
-        }
-        if bus.jobs.try_send(job).is_err() { break }
-        let _ = s.snap_queue.try_remove(0)
-        s.snap_inflight += 1
-    }
-    while bus.done.try_recv() is .Ok(reply) {
-        s.snap_inflight = s.snap_inflight.saturating_sub(1)
-        if reply.notification { continue }
-        if !(s.clients.any { c => c.fd == reply.client && !c.drop }) { continue }
-        let id = std.json.Value.parse(reply.req_id_json) ?? .Null
-        if !reply.covered && (s.ctl.cover.on || reply.cover_epoch != s.ctl.cover.epoch) {
-            queue(mut s, reply.client, isocast.proto.failure(id, isocast.proto.invalid("snapshot: cover changed during capture")))
-            continue
-        }
-        if reply.ok {
-            let value = std.json.Value.parse(reply.payload) ?? .Null
-            queue(mut s, reply.client, isocast.proto.success(id, value))
-        } else {
-            queue(mut s, reply.client, isocast.proto.failure(id, isocast.proto.invalid(scrub(s, reply.payload))))
-        }
-    }
 }
 
 test "cover_frames_match preserves identical cover media across collection switches and fails closed on change" {
