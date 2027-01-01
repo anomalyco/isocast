@@ -38,7 +38,7 @@
 
 typedef struct { unsigned major, minor, revision, reserved; } Version;
 typedef struct { int layer, bitrate; } Bitrate;
-enum { OPT_BITRATE = 5, OPT_MAX_BITRATE = 6, OPT_TRACE = 25, BASE_LAYER = 0,
+enum { OPT_BITRATE = 5, OPT_MAX_BITRATE = 6, OPT_TRACE = 25, BASE_LAYER = 0, ALL_LAYERS = 4,
        I420 = 23, BASELINE = 66, IDR = 1, RC_OFF = -1, RC_BITRATE = 1 };
 
 typedef struct {

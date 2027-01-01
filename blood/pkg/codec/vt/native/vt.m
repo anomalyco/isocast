@@ -279,10 +279,16 @@ static OSStatus bitrate(Session *s, uint32_t kbps, uint32_t peak, bool initial) 
     if (s->settings.mode == CBR && (initial || s->constant)) {
         OSStatus rc = set(s, kVTCompressionPropertyKey_ConstantBitRate, rate);
         if (!rc) { s->constant = true; return 0; }
-        if (!initial || (rc != kVTPropertyNotSupportedErr && rc != kVTParameterErr)) return rc;
+        if (!initial || (rc != kVTPropertyNotSupportedErr && rc != kVTParameterErr &&
+                         rc != kVTPropertyReadOnlyErr)) return rc;
+    }
+    NSArray *limits = peak ? @[@((int64_t)peak * 125), @1.0] : nil;
+    if (!initial && limits && kbps > s->settings.kbps) {
+        OSStatus rc = set(s, kVTCompressionPropertyKey_DataRateLimits, limits);
+        return rc ? rc : set(s, kVTCompressionPropertyKey_AverageBitRate, rate);
     }
     OSStatus rc = set(s, kVTCompressionPropertyKey_AverageBitRate, rate);
-    if (!rc && peak) rc = set(s, kVTCompressionPropertyKey_DataRateLimits, @[@((int64_t)peak * 125), @1]);
+    if (!rc && limits) rc = set(s, kVTCompressionPropertyKey_DataRateLimits, limits);
     return rc;
 }
 
@@ -325,7 +331,7 @@ static OSStatus configure(Session *s, const uint8_t *mdcv, size_t mlen, const ui
     }
     REQUIRE(set(s, kVTCompressionPropertyKey_AllowFrameReordering, c.bframes ? @YES : @NO));
     REQUIRE(set(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, @(c.keyint)));
-    REQUIRE(set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, @(c.keyint / fps)));
+    REQUIRE(set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, @((c.keyint + 0.5) / fps)));
     if (c.mode == QUALITY || c.mode == QVBR)
         REQUIRE(set(s, kVTCompressionPropertyKey_Quality, @(c.quality / 100.0)));
     if (c.mode != QUALITY) REQUIRE(bitrate(s, c.kbps, c.peak, true));
@@ -518,10 +524,13 @@ int32_t blood_vt_control(uint64_t id, uint32_t op, uint32_t value) {
         OSStatus rc = 0;
         switch (op) {
             case 0: s->force = true; break;
-            case 1:
+            case 1: {
                 if (!value || prores(s->settings.codec)) { pthread_mutex_unlock(&e->owner); return INVALID; }
-                rc = bitrate(s, value, s->settings.mode == VBR && s->settings.peak > value ? s->settings.peak : value, false);
+                uint32_t peak = s->settings.mode == VBR && s->settings.peak > value ? s->settings.peak : value;
+                rc = bitrate(s, value, peak, false);
+                if (!rc) { s->settings.kbps = value; s->settings.peak = peak; }
                 break;
+            }
             case 2: rc = hint(s, value != 0); break;
             case 3: rc = VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid); break;
             default: pthread_mutex_unlock(&e->owner); return INVALID;

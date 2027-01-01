@@ -118,8 +118,8 @@ priv fn pixel_format(f: frame.PixelFormat) -> u32 fails { codec.Error } {
 }
 
 /// Profiles 0/66 and the generic H.264 default ceiling (100) all produce
-/// Constrained Baseline. CBR and VBR use bitrate control without skipping;
-/// target rates are best effort. Quality 0..100 selects a fixed quantizer.
+/// Constrained Baseline. CBR pads with filler data to hold the target rate;
+/// VBR targets bitrate without padding. Quality 0..100 selects a fixed quantizer.
 pub fn open_with(c: codec.VideoConfig, options: Config) -> codec.VideoSession
     needs { Sys, Scope } fails { codec.Error } {
     c.validate()?
@@ -361,5 +361,74 @@ test "bounded output pressure preserves key requests and old packet leases" {
         let .Some(key) = codec.VideoEncoder.poll(mut s)? else { fail codec.Error.Fault }
         defer release_packet(key.token)
         assert key.kind == .Key && key.pts == f.pts && packet_len(h.token) == h.len
+    }
+}
+
+test "CBR pads flat pictures to target and tracks live bitrate changes without padding VBR or quality" {
+    provide { Sys, Live } {
+        if (try codec.VideoEncoder.capabilities()) is .Err(.Disabled) { return }
+        let rate = mediatime.Rate.new(30, 1)?
+        alloc_bank(4625, 1, 320, 240)?
+        defer { free_bank(4625) ?? () }
+        let token = write_nv12(4625, 0, Vec.filled(320 * 240 * 3 / 2, 128u8))?
+        let c = codec.VideoConfig.h264(320, 240, rate)
+        c.control = .Cbr { kbps: 2000 }
+        c.keyint = 60
+        let s = codec.VideoEncoder.open(c)?
+        defer codec.VideoEncoder.close(move s)
+        let f = frame.SurfaceDesc { width: 320, height: 240, format: .Nv12, color: c.color, token,
+            pts: 0, duration: 4704000, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        let opts = codec.SubmitOptions.default()
+        let first_bytes = 0u64
+        let second_bytes = 0u64
+        let filler_nals = 0u32
+        for i in 0i64..180 {
+            if i == 90 { codec.VideoEncoder.set_bitrate(mut s, 1000)? }
+            f.pts = i * f.duration
+            codec.VideoEncoder.submit(mut s, f, opts)?
+            while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                if p.kind != .Config {
+                    if i >= 30 && i < 90 { first_bytes += p.len }
+                    if i >= 120 { second_bytes += p.len }
+                    let bytes = Vec.filled(p.len, 0u8)
+                    assert read_packet(p.token, mut bytes) == p.len
+                    let it = h264.avcc(bytes, 4)?
+                    while it.next()? is .Some(nal) {
+                        if h264.Header.parse(nal)?.kind == .Filler { filler_nals += 1 }
+                    }
+                }
+                codec.VideoEncoder.release_packet(p.token)
+            }
+        }
+        assert filler_nals > 0
+        let first_kbps = first_bytes * 8 / 2000
+        let second_kbps = second_bytes * 8 / 2000
+        assert first_kbps >= 1600 && first_kbps <= 2400
+        assert second_kbps >= 800 && second_kbps <= 1200
+        for pass in 0u32..2 {
+            let other = codec.VideoConfig.h264(320, 240, rate)
+            other.keyint = 60
+            other.control = if pass == 0 { .Vbr { target_kbps: 2000, max_kbps: 2000 } } else { .Quality { q: 80 } }
+            let os = codec.VideoEncoder.open(other)?
+            defer codec.VideoEncoder.close(move os)
+            let other_filler = 0u32
+            for i in 0i64..30 {
+                f.pts = i * f.duration
+                codec.VideoEncoder.submit(mut os, f, opts)?
+                while codec.VideoEncoder.poll(mut os)? is .Some(p) {
+                    if p.kind != .Config {
+                        let bytes = Vec.filled(p.len, 0u8)
+                        assert read_packet(p.token, mut bytes) == p.len
+                        let it = h264.avcc(bytes, 4)?
+                        while it.next()? is .Some(nal) {
+                            if h264.Header.parse(nal)?.kind == .Filler { other_filler += 1 }
+                        }
+                    }
+                    codec.VideoEncoder.release_packet(p.token)
+                }
+            }
+            assert other_filler == 0
+        }
     }
 }

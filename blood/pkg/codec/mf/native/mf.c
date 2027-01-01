@@ -52,7 +52,7 @@ typedef struct {
     BYTE asc[2];
     int16_t tail[2048];
     Stamp stamps[DEPTH];
-    unsigned sent, received, head, count, tickets;
+    unsigned sent, received, since_key, head, count, tickets;
     Packet *queue[DEPTH];
     Ticket *pending[DEPTH];
 } Session;
@@ -693,7 +693,7 @@ static int ready(Session *s, uint64_t epoch) {
         if (epoch > s->epoch) clear_queue(s);
         s->draining = s->drained = false;
         detach(s);
-        s->sent = s->received = s->credits = s->samples = 0;
+        s->sent = s->received = s->since_key = s->credits = s->samples = 0;
         s->units = 0;
         s->started = s->header = false;
         if (attach(s)) { s->fault = true; return FAULT; }
@@ -879,13 +879,14 @@ static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
         t->done = 1;
     }
     rc = FAULT;
+    bool request = force || s->force || (s->sent && s->since_key >= s->cfg.keyint);
     if (sample) {
-        bool request = force || s->force || (s->sent && s->sent % s->cfg.keyint == 0);
         if (!request || set_value(s, &CODECAPI_AVEncVideoForceKeyFrame, 1, false))
             rc = send_sample(s, sample, m);
         IMFSample_Release(sample);
     }
     if (!rc) {
+        s->since_key = request ? 1 : s->since_key + 1;
         s->pending[s->tickets++] = t;
         s->force = false;
     } else ticket_drop(&t->callback);

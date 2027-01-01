@@ -242,6 +242,7 @@ static int initialize(Session *s, const Settings *c) {
     e->strategy = 0;
     e->complexity = (int)c->preset;
     e->threads = 1;
+    e->padding = c->mode == 0 ? 1 : 0;
     e->entropy = 0;
     e->skip = false;
     e->scene_detect = false;
@@ -507,22 +508,33 @@ void blood_oh264_release(uint64_t token) {
     unlock();
 }
 
+static int set_max_bitrate(Encoder *enc, int bps) {
+    /* OpenH264 updates sSpatialLayers[0].iMaxSpatialBitrate for BASE_LAYER
+     * and iMaxBitrate for ALL_LAYERS. Update both together. */
+    Bitrate layer = {BASE_LAYER, bps};
+    Bitrate total = {ALL_LAYERS, bps};
+    return (*enc)->set(enc, OPT_MAX_BITRATE, &layer) || (*enc)->set(enc, OPT_MAX_BITRATE, &total);
+}
+
 static int tune(Session *s, unsigned kbps) {
     Settings *c = &s->settings;
     if (!kbps || kbps > MAX_KBPS || c->mode == 2 || (c->mode == 1 && kbps > c->peak)) return INVALID;
     Encoder *enc = s->encoder;
-    /* In a single spatial layer, the aggregate maximum alone does not
-     * change layer zero's ceiling. Raise that ceiling before its target. */
-    Bitrate b = {BASE_LAYER, (int)kbps * 1000};
-    Bitrate prior = {BASE_LAYER, (int)c->kbps * 1000};
+    int next = (int)kbps * 1000, prev_peak = (int)c->peak * 1000;
+    Bitrate target = {ALL_LAYERS, next};
+    Bitrate prev = {ALL_LAYERS, (int)c->kbps * 1000};
     bool raise = !c->mode && kbps > c->peak;
-    if (raise && (*enc)->set(enc, OPT_MAX_BITRATE, &b)) return FAULT;
-    if ((*enc)->set(enc, OPT_BITRATE, &b)) {
-        if (raise) (*enc)->set(enc, OPT_MAX_BITRATE, &prior);
+    if (raise && set_max_bitrate(enc, next)) {
+        (void)set_max_bitrate(enc, prev_peak);
         return FAULT;
     }
-    if (!c->mode && kbps < c->peak && (*enc)->set(enc, OPT_MAX_BITRATE, &b)) {
-        (*enc)->set(enc, OPT_BITRATE, &prior);
+    if ((*enc)->set(enc, OPT_BITRATE, &target)) {
+        if (raise) (void)set_max_bitrate(enc, prev_peak);
+        return FAULT;
+    }
+    if (!c->mode && kbps < c->peak && set_max_bitrate(enc, next)) {
+        (void)set_max_bitrate(enc, prev_peak);
+        (void)(*enc)->set(enc, OPT_BITRATE, &prev);
         return FAULT;
     }
     if (!c->mode) c->peak = kbps;
