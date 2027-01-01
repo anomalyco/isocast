@@ -6,6 +6,23 @@ priv const WS_LIMIT: u64 = 32
 priv const WS_UNAUTH: u64 = 8
 priv const WS_SAVED: str = "obs-websocket"
 priv const WS_LOOPBACK: str = "127.0.0.1"
+priv const WS_TURN_BUDGET_US: u64 = 4000
+priv const WS_TURN_REQUESTS: u64 = 16
+priv const WS_PEER_REQUESTS: u64 = 4
+
+@derive(Copy)
+priv struct WsTurnBudget {
+    started_us: u64,
+    requests: u64 = 0,
+}
+
+priv fn WsTurnBudget.new(now_us: u64) -> WsTurnBudget {
+    WsTurnBudget { started_us: now_us }
+}
+
+priv fn ws_turn_open(b: WsTurnBudget, now_us: u64) -> bool {
+    b.requests < WS_TURN_REQUESTS && now_us.saturating_sub(b.started_us) < WS_TURN_BUDGET_US
+}
 
 priv struct WsSettings {
     enabled: bool = false, bind: str = WS_LOOPBACK, port: u16 = 4455, auth: bool = true,
@@ -16,6 +33,7 @@ priv struct WsPeer {
     refusing: bool = false, closing: bool = false, drop: bool = false,
     readable: bool = false, deferred: Vec<u8> = [], write_until: u64 = 0,
     interest: reactor.Interest = .Read, grown_out: bool = false, resume_check: bool = false,
+    pic_epoch: Option<u64> = .None,
 }
 
 @derive(Copy)
@@ -25,7 +43,7 @@ priv struct WsLogins { lan: WsFailures = WsFailures {}, addresses: Vec<(std.sys.
 priv struct WebSocketServer {
     settings: WsSettings = WsSettings {}, error: str = "", listener: u64 = 0, clients: Vec<WsPeer> = [],
     password: secrets.Secret = secrets.Secret.new([]), env: bool = false, logins: WsLogins = WsLogins {},
-    origin_log_at: u64 = 0, origin_log_suppressed: u64 = 0,
+    origin_log_at: u64 = 0, origin_log_suppressed: u64 = 0, cursor: u64 = 0,
 }
 
 // Bind policy uses the literal family. Only peer accounting folds mapped v4.
@@ -371,7 +389,7 @@ priv fn ws_accept(mut s: Server, io: reactor.Loop, fd: u64) -> bool needs { reac
     true
 }
 
-priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8])
+priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8], mut turn: WsTurnBudget)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     if s.ws.clients[i].refusing {
         // Reuse the handshake deadline and nonblocking close-after-flush path.
@@ -383,7 +401,7 @@ priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8])
     }
     let group = s.ws.clients[i].group
     let pos = 0u64
-    let budget = 8u64
+    let peer_reqs = 0u64
     loop {
         let n = 0u64
         let now = micros()/1000
@@ -408,25 +426,26 @@ priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8])
         }
         pos += n
         while action is .Dispatch {
-            // Yield long serial batches to the engine. Keep at most one
-            // read's unused suffix; the session owns the pending command.
-            if budget == 0 {
+            // Yield long serial batches and heavy peers so local privacy control
+            // and media drains run promptly. Keep at most one read's suffix.
+            if peer_reqs >= WS_PEER_REQUESTS || !ws_turn_open(turn, micros()) {
                 s.ws.clients[i].deferred = data[pos..data.len()].to_vec()
                 return
             }
-            budget -= 1
+            peer_reqs += 1
+            turn.requests += 1
             let .Some(reply) = ws_bridge_dispatch(mut s, mut io, i)? else {
                 if pos < data.len() { s.ws.clients[i].deferred = data[pos..data.len()].to_vec() }
                 return
             }
-            action = s.ws.clients[i].session.respond(reply)
+            action = s.ws.clients[i].session.respond_within(reply, ws_peer_reply_room(s.ws, i))
         }
         match action {
             .Write(bytes) | .Close { bytes, .. } => {
                 if action is .Close { code: 403, .. } && !s.ws.settings.auth && s.ws.clients[i].session.has_origin() {
                     ws_log_refused_origin(mut s.ws, s.ws.clients[i].peer, s.ws.clients[i].session.origin_header(), now)
                 }
-                if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true; return }
+                if !ws_deliver_frame(mut s, i, bytes, action is .Write(_)) { s.ws.clients[i].drop = true; return }
                 if action is .Write(_) && now_id { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
                 if action is .Close { .. } { s.ws.clients[i].closing = true; return }
             },
@@ -437,14 +456,14 @@ priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8])
     }
 }
 
-priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64)
+priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64, mut turn: WsTurnBudget)
     needs { srt.Associations, Worker, secrets.Secrets, Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     let now = micros()/1000
     if s.ws.clients[i].write_until != 0 && now >= s.ws.clients[i].write_until { s.ws.clients[i].drop = true }
     if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
     if ws_peer_waiting(s.ws_bridge, s.ws.clients[i].fd) { return }
     if s.ws.clients[i].session.next_deadline_ms() is .Some(at) && now >= at {
-        ws_feed(mut s, mut io, i, [])?
+        ws_feed(mut s, mut io, i, [], mut turn)?
         if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
     }
     if s.ws.clients[i].write_until != 0 { return }
@@ -462,15 +481,15 @@ priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64)
             _ => {},
         }
     }
-    if s.ws.clients[i].session.request().is_some() || !s.ws.clients[i].deferred.is_empty() {
+    if s.ws.clients[i].session.has_pending() || !s.ws.clients[i].deferred.is_empty() {
         let bytes = std.mem.take(mut s.ws.clients[i].deferred)
-        return ws_feed(mut s, mut io, i, bytes)?
+        return ws_feed(mut s, mut io, i, bytes, mut turn)?
     }
     if !s.ws.clients[i].readable { return }
     s.ws.clients[i].readable = false
     let bytes = [0u8; 4096]
     match reactor.Reactor.read(mut io, s.ws.clients[i].fd, mut bytes) ?? reactor.IoStatus.Eof {
-        .Bytes(n) => ws_feed(mut s, mut io, i, bytes[0..n])?,
+        .Bytes(n) => ws_feed(mut s, mut io, i, bytes[0..n], mut turn)?,
         .Eof => s.ws.clients[i].drop = true,
         _ => {},
     }
@@ -479,13 +498,26 @@ priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64)
 priv fn ws_flush(mut s: Server, mut io: reactor.Loop)
     needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, std.sys.Stdio } fails { Fault } {
     if s.ws.listener == 0 { return }
-    ws_bridge_flush(mut s, mut io)?
-    for i in 0..s.ws.clients.len() { ws_read(mut s, mut io, i)? }
-    ws_bridge_flush(mut s, mut io)?
+    let turn = WsTurnBudget.new(micros())
+    ws_bridge_flush(mut s, mut io, mut turn, true)?
+    let count = s.ws.clients.len()
+    if count > 0 {
+        let start = s.ws.cursor % count
+        let visited = 0u64
+        for step in 0..count {
+            if !ws_turn_open(turn, micros()) { break }
+            let idx = (start + step) % count
+            ws_read(mut s, mut io, idx, mut turn)?
+            visited += 1
+        }
+        s.ws.cursor = (start + std.num.max(1u64, visited)) % count
+    }
+    ws_bridge_flush(mut s, mut io, mut turn, false)?
     let i = 0u64
     while i < s.ws.clients.len() {
         let fd = s.ws.clients[i].fd
         let drained = s.ws.clients[i].drop || (flush_queue(mut io, fd, mut s.ws.clients[i].out) ?? { s.ws.clients[i].drop = true; true })
+        if drained { s.ws.clients[i].pic_epoch = .None }
         if (s.ws.clients[i].write_until != 0) == drained {
             s.ws.clients[i].write_until = if drained { 0u64 } else { micros()/1000 + 5000 }
         }

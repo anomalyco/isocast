@@ -37,11 +37,26 @@ priv fn emit_result(mut ctx: Ctx, path: str, n: std.json.DocNode, all: bool) -> 
         }
     } else if ctx.g.json {
         emit_json(mut ctx, n.raw_bytes(), stream)
+    } else if path == "profile list" || path == "collection list" {
+        emit_library_list(mut ctx, path, n)
     } else {
+        let wire_len = n.raw_bytes().len()
+        if path != "data get" {
+            if (try check_human_budget(n, wire_len)) is .Err(e) {
+                return emit_err(mut ctx, e.message, e.code)
+            }
+        }
         scrubber_seed_env(mut ctx.scrub)
         let clean = std.bytes.Bytes.new()
-        write_scrubbed_node(ctx.scrub, n, stream, mut clean)
+        if !write_scrubbed_node(ctx.scrub, n, stream, mut clean) {
+            return emit_err(mut ctx, "formatted output exceeds limit", EXIT_ERR)
+        }
         let .Ok(doc) = parse_doc(clean.view_of()) else { return emit_err(mut ctx, "cannot format result", EXIT_ERR) }
+        if path != "data get" {
+            if (try check_human_budget(doc.root(), wire_len)) is .Err(e) {
+                return emit_err(mut ctx, e.message, e.code)
+            }
+        }
         if path == "zoom" || (path == "show chapters" && !j_str(doc.root(), "text").is_empty()) {
             let key = if path == "zoom" { "warnings" } else { "notes" }
             if doc.root().get(key) is .Some(rows) {
@@ -50,7 +65,11 @@ priv fn emit_result(mut ctx: Ctx, path: str, n: std.json.DocNode, all: bool) -> 
                 while it.next(rows) is .Some(row) { stderr_line("$tag: ${scalar_text(row)}") }
             }
         }
-        stdout_str(sanitize_terminal_text(human_result(path, doc.root(), all), true))
+        let rendered = human_result(path, doc.root(), all)
+        if rendered.len() > output_budget(wire_len, MAX_HUMAN_OUTPUT_BYTES) {
+            return emit_err(mut ctx, "formatted output exceeds limit", EXIT_ERR)
+        }
+        stdout_str(sanitize_terminal_text(rendered, true))
     }
     if rc == EXIT_OK && result_failed(path, n) {
         if path == "report" { let _ = emit_err(mut ctx, "report not sent: ${j_str(n, "submit_error")}", EXIT_ERR) }
@@ -322,7 +341,10 @@ priv fn first_password(mut ctx: Ctx, n: std.json.DocNode) -> u8
 {
     scrubber_seed_env(mut ctx.scrub)
     let bytes = std.bytes.Bytes.new()
-    write_response(ctx.scrub, n, false, true, mut bytes)
+    if !write_response(ctx.scrub, n, false, true, mut bytes) {
+        bytes.zeroize()
+        return emit_err(mut ctx, "formatted output exceeds limit", EXIT_ERR)
+    }
     let rc = if ctx.g.json {
         match write_json_line(bytes.view_of(), ctx.g.pretty) {
             .Ok(_) => EXIT_OK,
@@ -330,8 +352,43 @@ priv fn first_password(mut ctx: Ctx, n: std.json.DocNode) -> u8
         }
     } else {
         let .Ok(d) = parse_doc(bytes.view_of()) else { bytes.zeroize(); return emit_err(mut ctx, "invalid server response", EXIT_ERR) }
+        if (try check_human_budget(d.root(), n.raw_bytes().len())) is .Err(e) {
+            bytes.zeroize()
+            return emit_err(mut ctx, e.message, e.code)
+        }
         stdout_str(sanitize_terminal_text(human_result("websocket enable", d.root(), false), true))
     }
     bytes.zeroize()
     if rc == EXIT_OK && result_failed("websocket enable", n) { EXIT_ERR } else { rc }
+}
+
+test "human output budget rejects boilerplate-amplifying and quadratic replies" {
+    let rows = std.text.with_capacity(4096)
+    rows.push("{}")
+    for _ in 1..4000u64 { rows.push(",{}") }
+    let d_streams = std.json.Doc.parse("{\"streams\":[$rows]}")?
+    assert (try check_human_budget(d_streams.root(), d_streams.root().raw_bytes().len())).is_err()
+    let d_cand = std.json.Doc.parse("{\"candidates\":[$rows]}")?
+    assert (try check_human_budget(d_cand.root(), d_cand.root().raw_bytes().len())).is_err()
+    let quotes = "'".repeat(25000)
+    let d_q = std.json.Doc.parse("{\"change\":{\"s\":\"$quotes\"}}")?
+    assert (try check_human_budget(d_q.root(), d_q.root().raw_bytes().len())).is_err()
+    let d_ok = std.json.Doc.parse("{\"state\":\"idle\",\"streams\":[{\"id\":\"main\",\"service\":\"twitch\"}]}")?
+    check_human_budget(d_ok.root(), d_ok.root().raw_bytes().len())?
+    let d_iso = std.json.Doc.parse("{\"recording\":{\"iso\":{\"audio\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\"]}},\"sources\":[{\"id\":\"s1\",\"kind\":\"color\"},{\"id\":\"s2\",\"kind\":\"color\"},{\"id\":\"s3\",\"kind\":\"color\"},{\"id\":\"s4\",\"kind\":\"color\"}]}")?
+    assert (try iso_rows(d_iso.root(), 128)).is_err()
+    assert (try iso_rows(d_iso.root(), 65536)).is_ok()
+    // Long numeric lists in data get format at their own size without tripping the array estimator.
+    let nums = std.text.with_capacity(8192)
+    nums.push("0")
+    for i in 1..1500u64 { nums.push(",$i") }
+    let d_data = std.json.Doc.parse("{\"revision\":1,\"values\":{\"scores\":[$nums]},\"persisted\":[]}")?
+    let d_out = data_text(d_data.root())
+    assert d_out.starts_with("scores = [0,1,2,") && d_out.len() <= output_budget(d_data.root().raw_bytes().len(), MAX_HUMAN_OUTPUT_BYTES)
+    let miss = std.text.with_capacity(16384)
+    miss.push("0")
+    for _ in 1..8000u64 { miss.push(",0") }
+    let d_miss = std.json.Doc.parse("{\"revision\":1,\"values\":{},\"missing\":[$miss]}")?
+    let m_out = data_text(d_miss.root())
+    assert m_out.len() > output_budget(d_miss.root().raw_bytes().len(), MAX_HUMAN_OUTPUT_BYTES)
 }

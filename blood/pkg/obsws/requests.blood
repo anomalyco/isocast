@@ -2,6 +2,9 @@
 /// the engine works, then resume with Session.respond; no callbacks or waits.
 namespace obsws
 
+pub const MAX_RESPONSE_BYTES: u64 = 16777216
+pub const MAX_EVENT_BYTES: u64 = 2097152
+
 pub struct Request {
     pub command: Command
     pub request_type: str
@@ -15,6 +18,8 @@ pub struct Reply {
     pub status: RequestStatus = .Success
     pub data_json: str = ""
     pub comment: str = ""
+    pub picture: bool = false
+    pub picture_epoch: Option<u64> = .None
 }
 
 pub fn Reply.success(data_json: str) -> Reply { Reply { data_json: data_json.clone() } }
@@ -33,6 +38,25 @@ priv fn valid_object(text: str) -> bool {
     doc.root().is_object()
 }
 
+priv fn reply_base_bytes(req: Request) -> u64 {
+    let id_len = if req.id_json.len != 0 { 13u64 + req.id_json.len } else { 0u64 }
+    64u64 + std.json.str_encoded_len(req.request_type) + id_len
+}
+
+priv fn reply_entry_bytes(req: Request, reply: Reply, comma: bool) -> u64 {
+    let sep = if comma { 1u64 } else { 0u64 }
+    let ok = reply.status is .Success
+    let has_data = reply.data_json.len != 0 && reply.data_json != "null"
+    let extra = if ok && has_data {
+        16u64 + reply.data_json.len
+    } else if !ok && reply.comment.len != 0 {
+        11u64 + std.json.str_encoded_len(reply.comment)
+    } else {
+        0u64
+    }
+    sep + reply_base_bytes(req) + extra
+}
+
 priv fn append_result(mut out: str, req: Request, reply: Reply) -> bool {
     let status = reply.status
     let data = reply.data_json.len != 0 && reply.data_json != "null"
@@ -48,14 +72,22 @@ priv fn append_result(mut out: str, req: Request, reply: Reply) -> bool {
     ok
 }
 
-priv const MAX_BATCH_BYTES: u64 = 16777216
+priv struct BatchEntry {
+    priv request_type: str = ""
+    priv id_json: str = ""
+    priv json: str = ""
+    priv picture_epoch: Option<u64> = .None
+}
 
 priv struct Pending {
     priv queue: Vec<Request> = []
     priv at: u64 = 0
     priv batch: bool = false
     priv halt: bool = false
-    priv out: str = ""
+    priv halted: bool = false
+    priv prefix: str = ""
+    priv results: Vec<BatchEntry> = []
+    priv out_bytes: u64 = 0
 }
 
 priv fn request_id(d: std.json.DocNode, optional: bool) -> str fails { Error } {
@@ -84,7 +116,11 @@ priv fn request(d: std.json.DocNode, batch: bool, execution: Option<u8>, index: 
 }
 
 priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
-    if !batch { return Pending { queue: [request(d, false, .None, 0)?], out: "{\"op\":7,\"d\":" } }
+    if !batch {
+        let prefix = "{\"op\":7,\"d\":"
+        let out_bytes = prefix.len
+        return Pending { queue: [request(d, false, .None, 0)?], prefix, out_bytes }
+    }
     let id = request_id(d, false)?
     let execution = 0u8
     if field(d, "executionType") is .Some(mode) {
@@ -101,8 +137,10 @@ priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
     let .Some(list) = d.get("requests") else { fail Error { code: 4003 } }
     if !list.is_array() { fail Error { code: 4004 } }
     if list.len() > 128 { fail Error { code: 4005 } }
-    let p = Pending { batch, halt, out: "{\"op\":9,\"d\":{\"requestId\":$id,\"results\":[" }
-    if p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
+    let prefix = "{\"op\":9,\"d\":{\"requestId\":$id,\"results\":["
+    let out_bytes = prefix.len
+    if out_bytes > MAX_RESPONSE_BYTES - 3 { fail Error { code: 1009 } }
+    let p = Pending { batch, halt, prefix, out_bytes }
     let cursor = list.elems()
     let idx = 0u64
     while cursor.next(list) is .Some(node) {
@@ -113,22 +151,118 @@ priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
     move p
 }
 
+priv fn pending_response_budget(p: Pending) -> u64 {
+    if p.at >= p.queue.len() { return 0 }
+    let req = p.queue[p.at]
+    let sep = if !p.results.is_empty() { 1u64 } else { 0u64 }
+    let close_len = if p.batch { 3u64 } else { 1u64 }
+    let overhead = sep + reply_base_bytes(req) + 16u64 + close_len
+    if p.out_bytes >= MAX_RESPONSE_BYTES || overhead >= MAX_RESPONSE_BYTES - p.out_bytes { return 0 }
+    MAX_RESPONSE_BYTES - p.out_bytes - overhead
+}
+
+/// Discard completed screenshot payloads retained inside an in-flight batch
+/// whenever the privacy generation advances.
+priv fn fence_pending_pictures(mut p: Pending, epoch: u64) {
+    let changed = false
+    for entry in mut p.results {
+        if entry.picture_epoch is .Some(ep) && ep != epoch {
+            let repl = ""
+            let stub = Request {
+                command: .Unknown(""),
+                request_type: entry.request_type.clone(),
+                data_json: "",
+                id_json: entry.id_json.clone(),
+            }
+            let _ = append_result(mut repl, stub, Reply.failure(.CannotAct, "Cover changed before screenshot delivery; ask again."))
+            std.text.zeroize(mut entry.json)
+            entry.json = move repl
+            entry.picture_epoch = .None
+            changed = true
+            if p.halt { p.halted = true }
+        }
+    }
+    if changed {
+        let total = p.prefix.len
+        for i in 0..p.results.len() {
+            if i > 0 { total += 1 }
+            total += p.results[i].json.len
+        }
+        p.out_bytes = total
+    }
+}
+
+priv fn frame_len_for(payload_len: u64) -> u64 {
+    let hdr = if payload_len < 126 { 2u64 } else if payload_len <= 65535 { 4u64 } else { 10u64 }
+    payload_len.saturating_add(hdr)
+}
+
+/// Replace completed result bodies with a compact 702 error when the assembled
+/// frame cannot fit in the caller's current output room, keeping the peer open.
+priv fn busy_fallback_frame(mut p: Pending) -> Vec<u8> fails { Error } {
+    let busy = Reply.failure(.RequestProcessingFailed, "Server output buffer busy; retry shortly.")
+    let out = p.prefix.clone()
+    for i in 0..p.results.len() {
+        if i > 0 { out.push(",") }
+        let e = p.results[i]
+        if e.picture_epoch.is_none() && e.json.len <= 1024 + e.id_json.len { out.push(e.json); continue }
+        let stub = Request {
+            command: .Unknown(""),
+            request_type: p.results[i].request_type.clone(),
+            data_json: "",
+            id_json: p.results[i].id_json.clone(),
+        }
+        let _ = append_result(mut out, stub, busy)
+    }
+    out.push(if p.batch { "]}}" } else { "}" })
+    if out.len > MAX_RESPONSE_BYTES { fail Error { code: 1009 } }
+    text_frame(out)
+}
+
 /// Advance a single request or batch one item at a time. Every item is
 /// dispatched to the engine so it supplies full validation and comments;
-/// later items never run after a failure in a haltOnFailure batch.
-priv fn advance(mut p: Pending, reply: Option<view Reply>) -> Action fails { Error } {
-    if p.at < p.queue.len() {
+/// later items never run after a failure or privacy halt in a haltOnFailure batch.
+priv fn advance(mut p: Pending, reply: Option<view Reply>, max_frame_bytes: u64, mut write_pic_epoch: Option<u64>) -> Action fails { Error } {
+    write_pic_epoch = .None
+    if p.at < p.queue.len() && !(p.halted && reply.is_none()) {
         let .Some(result) = reply else { return .Dispatch }
         let req = p.queue[p.at]
-        if p.at != 0 { p.out.push(",") }
-        if p.batch && result.status is .Success && result.data_json.len > MAX_BATCH_BYTES { fail Error { code: 1009 } }
-        let ok = append_result(mut p.out, req, result)
-        if p.batch && p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
+        let comma = !p.results.is_empty()
+        let close_len = if p.batch { 3u64 } else { 1u64 }
+        let est = reply_entry_bytes(req, result, comma) + close_len
+        if p.out_bytes > MAX_RESPONSE_BYTES || est > MAX_RESPONSE_BYTES - p.out_bytes { fail Error { code: 1009 } }
+        let entry_json = ""
+        let ok = append_result(mut entry_json, req, result)
+        let sep = if comma { 1u64 } else { 0u64 }
+        let actual = sep + entry_json.len + close_len
+        if p.out_bytes > MAX_RESPONSE_BYTES || actual > MAX_RESPONSE_BYTES - p.out_bytes { fail Error { code: 1009 } }
+        p.out_bytes += sep + entry_json.len
+        let pic_ep: Option<u64> = if ok && result.picture_epoch.is_some() { result.picture_epoch } else { .None }
+        p.results.push(BatchEntry {
+            request_type: req.request_type.clone(),
+            id_json: req.id_json.clone(),
+            json: move entry_json,
+            picture_epoch: pic_ep,
+        })
         p.at += 1
-        if !(!ok && p.halt) && p.at < p.queue.len() { return .Dispatch }
+        if !p.halted && !(!ok && p.halt) && p.at < p.queue.len() { return .Dispatch }
     }
-    p.out.push(if p.batch { "]}}" } else { "}" })
-    let bytes = text_frame(p.out)
+    let close_len = if p.batch { 3u64 } else { 1u64 }
+    if p.out_bytes > MAX_RESPONSE_BYTES - close_len { fail Error { code: 1009 } }
+    let total_payload = p.out_bytes + close_len
+    if max_frame_bytes != 0 && frame_len_for(total_payload) > max_frame_bytes && !p.results.is_empty() {
+        let bytes = busy_fallback_frame(mut p)?
+        p = Pending {}
+        return .Write(move bytes)
+    }
+    let out = p.prefix.clone()
+    for i in 0..p.results.len() {
+        if i > 0 { out.push(",") }
+        if p.results[i].picture_epoch is .Some(ep) { write_pic_epoch = .Some(ep) }
+        out.push(p.results[i].json)
+    }
+    out.push(if p.batch { "]}}" } else { "}" })
+    let bytes = text_frame(out)
     p = Pending {}
     .Write(move bytes)
 }
@@ -193,4 +327,92 @@ test "batch limits and unsupported features are checked before dispatch" {
     assert send(mut t, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":2,\"variables\":{\"a\":1},\"requests\":[]}}")? is .Close { code: 4012, .. }
     let u = ready()?
     assert send(mut u, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":3,\"requests\":[]}}")? is .Close { code: 4005, .. }
+}
+
+test "single and batch responses enforce one size limit and fence buffered pictures" {
+    // Single request response over MAX_RESPONSE_BYTES closes with 1009 before framing.
+    let s = ready()?
+    assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetStats\",\"requestId\":\"big\"}}")? is .Dispatch
+    assert s.response_budget() > 0 && s.response_budget() < MAX_RESPONSE_BYTES
+    let huge = "{\"a\":\"${"x".repeat(MAX_RESPONSE_BYTES)}\"}"
+    assert s.respond(Reply.success(huge)) is .Close { code: 1009, .. }
+
+    // Oversized failure comment also closes with 1009.
+    let s2 = ready()?
+    assert send(mut s2, "{\"op\":6,\"d\":{\"requestType\":\"GetStats\",\"requestId\":\"bigc\"}}")? is .Dispatch
+    let big_comment = "c".repeat(MAX_RESPONSE_BYTES)
+    assert s2.respond(Reply.failure(.RequestProcessingFailed, big_comment)) is .Close { code: 1009, .. }
+
+    // Batch picture buffered across a privacy epoch cut is replaced with 703 before delivery.
+    let b = ready()?
+    let batch = "{\"op\":8,\"d\":{\"requestId\":\"bp\",\"executionType\":0,\"haltOnFailure\":false,\"requests\":[{\"requestType\":\"GetSourceScreenshot\"},{\"requestType\":\"Sleep\",\"requestData\":{\"sleepMillis\":10}}]}}"
+    assert send(mut b, batch)? is .Dispatch
+    let budget0 = b.response_budget()
+    let pic = Reply { status: .Success, data_json: "{\"imageData\":\"data:image/png;base64,QUFB\"}", picture: true, picture_epoch: .Some(5u64) }
+    assert b.respond(pic) is .Dispatch
+    assert b.response_budget() < budget0
+    b.fence_pictures(6u64)
+    let assert .Write(bytes) = b.respond(Reply {})
+    assert b.take_write_pic_epoch().is_none()
+    let wire = wire_text(bytes.view_of())?
+    assert wire.contains("\"code\":703") && !wire.contains("QUFB") && wire.contains("\"code\":100")
+
+    // Unfenced screenshot preserves its picture epoch on write.
+    let c = ready()?
+    assert send(mut c, "{\"op\":6,\"d\":{\"requestType\":\"GetSourceScreenshot\",\"requestId\":\"ok\"}}")? is .Dispatch
+    let pic2 = Reply { status: .Success, data_json: "{\"imageData\":\"data:image/png;base64,QkJC\"}", picture: true, picture_epoch: .Some(9u64) }
+    assert c.respond(pic2) is .Write(_)
+    assert c.take_write_pic_epoch() == .Some(9u64)
+    assert c.take_write_pic_epoch().is_none()
+}
+test "respond_within answers 702 on busy budget and haltOnFailure stops before dispatching the next item" {
+    // Single request over caller's current output room returns 702 on an open session.
+    let s = ready()?
+    assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemList\",\"requestId\":\"r1\"}}")? is .Dispatch
+    let big = "{\"sceneItems\":[\"${"a".repeat(2000)}\"]}"
+    let assert .Write(busy_frame) = s.respond_within(Reply.success(big), 512)
+    let busy_txt = wire_text(busy_frame.view_of())?
+    assert busy_txt.contains("\"requestId\":\"r1\"") && busy_txt.contains("\"code\":702") && busy_txt.contains("busy")
+    assert s.identified()
+
+    // Batch with haltOnFailure fenced right before the next item is dispatched never runs that item.
+    let b = ready()?
+    let batch = "{\"op\":8,\"d\":{\"requestId\":\"bh\",\"executionType\":0,\"haltOnFailure\":true,\"requests\":[{\"requestType\":\"GetSourceScreenshot\"},{\"requestType\":\"StartStream\"}]}}"
+    assert send(mut b, batch)? is .Dispatch
+    let pic = Reply { status: .Success, data_json: "{\"imageData\":\"data:image/png;base64,QUFB\"}", picture: true, picture_epoch: .Some(1u64) }
+    assert b.respond(pic) is .Dispatch
+    // Fence runs before item 1 is dispatched.
+    b.fence_pictures(2u64)
+    assert b.request().is_none() && b.has_pending()
+    let used = 0u64
+    let assert .Write(halted_bytes) = b.read([], 300, mut used)
+    assert !b.has_pending() && b.take_write_pic_epoch().is_none()
+    let halted_txt = wire_text(halted_bytes.view_of())?
+    assert halted_txt.contains("\"code\":703") && !halted_txt.contains("StartStream") && !halted_txt.contains("QUFB")
+}
+
+test "busy batch keeps small completed results and halted batch still records its running item" {
+    // Small action + large read with tight room: returns 100 for the action and 702 for the read.
+    let s = ready()?
+    let b1 = "{\"op\":8,\"d\":{\"requestId\":\"mix\",\"executionType\":0,\"haltOnFailure\":false,\"requests\":[{\"requestType\":\"ToggleRecord\"},{\"requestType\":\"GetSceneItemList\"}]}}"
+    assert send(mut s, b1)? is .Dispatch
+    assert s.respond_within(Reply.success("{\"outputActive\":true}"), 512) is .Dispatch
+    let big = "{\"sceneItems\":[\"${"a".repeat(2000)}\"]}"
+    let assert .Write(mix_bytes) = s.respond_within(Reply.success(big), 512)
+    let mix_txt = wire_text(mix_bytes.view_of())?
+    assert mix_txt.contains("\"requestType\":\"ToggleRecord\",\"requestStatus\":{\"result\":true,\"code\":100}")
+    assert mix_txt.contains("\"requestType\":\"GetSceneItemList\",\"requestStatus\":{\"result\":false,\"code\":702")
+
+    // haltOnFailure batch fenced while item 2 is already running records item 2 and never dispatches item 3.
+    let h = ready()?
+    let b2 = "{\"op\":8,\"d\":{\"requestId\":\"run\",\"executionType\":0,\"haltOnFailure\":true,\"requests\":[{\"requestType\":\"GetSourceScreenshot\"},{\"requestType\":\"StartRecord\"},{\"requestType\":\"StartStream\"}]}}"
+    assert send(mut h, b2)? is .Dispatch
+    let pic = Reply { status: .Success, data_json: "{\"imageData\":\"data:image/png;base64,QUFB\"}", picture: true, picture_epoch: .Some(1u64) }
+    assert h.respond(pic) is .Dispatch
+    // Item 2 (StartRecord) is now running when Cover cuts.
+    h.fence_pictures(2u64)
+    let assert .Write(h_bytes) = h.respond(Reply {})
+    let h_txt = wire_text(h_bytes.view_of())?
+    assert h_txt.contains("\"code\":703") && h_txt.contains("\"requestType\":\"StartRecord\",\"requestStatus\":{\"result\":true,\"code\":100}")
+    assert !h_txt.contains("StartStream") && !h_txt.contains("QUFB")
 }
