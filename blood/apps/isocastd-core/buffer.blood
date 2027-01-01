@@ -6,6 +6,7 @@ priv struct Buffer {
     ring: replay.Ring, payload: Map<u64, Vec<u8>>, serial: u64 = 0,
     max_bytes: u64, memory_limited: bool = false,
     seconds: u64, video_end: i64 = 0, audio_end: i64 = 0, saves: u64 = 0,
+    since_ms: u64 = 0, start_shed: u64 = 0, last_saved: std.json.Value = .Null,
 }
 
 priv fn free_packets(mut buf: Buffer, actions: Vec<replay.Action>) {
@@ -90,9 +91,16 @@ priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isoc
     mediaio.Storage.close(move fd) ?? fail fault("replay: close")
     if !Host.publish("$dir/$temp", path) { fail fault("replay: cannot publish file") }
     let frames = target.mux.frames
-    isocast.proto.object([("path", isocast.proto.string(path)), ("frames", isocast.proto.value(frames)), ("bytes", isocast.proto.value(size)),
-        ("short", isocast.proto.value(frames < buf.seconds*fps.to_u64())), ("dropped_frames", isocast.proto.value(0u64)),
-        ("duration_seconds", isocast.proto.value(frames.to_f64()/fps.to_f64()))])
+    let dur = frames.to_f64()/fps.to_f64()
+    let saved = std.json.object()
+    saved.push("path", isocast.proto.string(path))
+    saved.push("seconds", isocast.proto.value(dur))
+    saved.push("requested_at", isocast.proto.string(iso_timestamp(Host.wall())))
+    saved.push("frames", isocast.proto.value(frames))
+    saved.push("dropped_frames", isocast.proto.value(0u64))
+    saved.push("bytes", isocast.proto.value(size))
+    if frames < buf.seconds*fps.to_u64() { saved.push("short", isocast.proto.value(true)) }
+    saved.finish()
 }
 
 priv fn save_replay(mut buf: Buffer, header: [u8], setup: isocast.proto.Setup) -> std.json.Value
@@ -103,6 +111,7 @@ priv fn save_replay(mut buf: Buffer, header: [u8], setup: isocast.proto.Setup) -
     for token in buf.ring.finish_save(plan.save_id) { let _ = buf.payload.remove(token.bits()) }
     let value = match result { .Ok(v) => v, .Err(e) => fail isocast.proto.invalid(e.message) }
     buf.saves += 1
+    buf.last_saved = value.clone()
     value
 }
 
@@ -127,7 +136,7 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
         let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: span.to_i64()*mediatime.TICKS_PER_SEC.to_i64(),
             max_bytes, max_packets: 131072, max_gops: 1024, spill_threshold_bytes: .None }, 4096, rate)
             ?? fail isocast.proto.invalid("replay: invalid budget")
-        s.buffer = .Some(Buffer { ring, seconds, max_bytes, payload: Map.new<u64, Vec<u8>>() })
+        s.buffer = .Some(Buffer { ring, seconds, max_bytes, payload: Map.new<u64, Vec<u8>>(), since_ms: Host.wall(), start_shed: s.metrics.shed })
         s.demand.replaying = true
         s.engine_retry_at = 0
         s.engine_retry_step = 0
@@ -139,25 +148,18 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
         s.buffer = .Some(buf)
         return result?
     }
-    let bytes = 0u64
-    let saves = 0u64
-    let seconds = 0u64
-    let limit = 0u64
-    let limited = false
-    let buffered = 0.0
-    if s.buffer is .Some(buf) {
-        bytes = buf.ring.bytes_used(); saves = buf.saves; seconds = buf.seconds
-        limit = buf.max_bytes; limited = buf.memory_limited
-        buffered = buf.ring.duration_ticks().to_f64()/mediatime.TICKS_PER_SEC.to_f64()
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    if name == "replay_stop" {
+        let saves = if s.buffer is .Some(buf) { buf.saves } else { 0u64 }
+        let last_saved = if s.buffer is .Some(buf) { buf.last_saved.clone() } else { std.json.Value.Null }
+        s.buffer = .None
+        s.demand.replaying = false
+        let st = build_replay_status(s, canvas)
+        st = put_field(st, "saves", isocast.proto.value(saves))
+        if !last_saved.is_null() { st = put_field(st, "last_saved", last_saved) }
+        return st
     }
-    if name == "replay_stop" { s.buffer = .None; s.demand.replaying = false }
-    let on = s.demand.replaying
-    isocast.proto.object([("state", isocast.proto.string(if on { "running" } else { "off" })), ("seconds", isocast.proto.value(seconds)),
-        ("shared_encoder", isocast.proto.value(on && s.demand.broadcast)), ("saves", isocast.proto.value(saves)),
-        ("buffered_seconds", isocast.proto.value(if on { buffered } else { 0.0 })),
-        ("max_memory_bytes", isocast.proto.value(if on { limit } else { 0u64 })), ("memory_limited", isocast.proto.value(on && limited)),
-        ("memory_bytes", isocast.proto.value(if on { bytes } else { 0u64 })), ("dropped_frames", isocast.proto.value(s.metrics.shed)),
-        ("program_missed_frames", isocast.proto.value(0u64))])
+    build_replay_status(s, canvas)
 }
 
 test "replay budget is binary MB, bounded before multiplication" {

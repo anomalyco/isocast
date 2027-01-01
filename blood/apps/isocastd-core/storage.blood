@@ -132,74 +132,1207 @@ priv fn apply_ops(mut fd: mediaio.File, ops: [mp4.IoOp], payload: Vec<Vec<u8>>)
     }
 }
 
-// RepairReader authenticates the file layout before returning any writes.
-// Never follow a manifest-supplied path or scan through directory symlinks.
-priv fn repair(path: str) -> bool needs { mediaio.Storage } {
-    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadWrite, no_follow: true }) ?? return false
-    defer { mediaio.Storage.close(move fd) ?? () }
-    let n = mediaio.Storage.size(fd) ?? return false
-    let scanner = mp4.RepairReader.new(n) ?? return false
-    while scanner.next_request() is .Some(req) {
-        let bytes = Vec.zeroed_u8(req.len)
-        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return false }
-        scanner.feed(req, bytes) ?? return false
+priv const MAX_MANIFEST_BYTES: u64 = 4_194_304
+priv const MAX_PROJECT_DIRS: u64 = 50
+priv const MAX_ENDED_SESSIONS: u64 = 100
+priv const MAX_INTERRUPTED_LIST: u64 = 20
+priv const MAX_ORPHAN_SCAN: u64 = 256
+priv const MAX_DEEP_SCANS: u64 = 128
+priv const MAX_MANIFEST_FILES: u64 = 1000
+priv const MAX_STATUS_STR: u64 = 1024
+priv const MAX_STATUS_ENTRY_BYTES: u64 = 32_768
+
+@derive(Copy)
+priv struct RecoveryBudget {
+    ended_manifests: u64 = 0
+    orphan_checks: u64 = 0
+    deep_scans: u64 = 0
+}
+
+priv fn is_plain_leaf(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.starts_with(".")
+        && !has_separator(name) && !name.contains("\0")
+}
+
+priv fn fmt_seconds_9(seconds: f64) -> str {
+    let clamped = if !seconds.is_finite() || seconds <= 0.0 { 0.0 }
+        else if seconds > 9_000_000_000.0 { 9_000_000_000.0 } else { seconds }
+    let ns = (clamped * 1_000_000_000.0 + 0.5).to_u64()
+    let whole = ns / 1_000_000_000
+    let frac = ns % 1_000_000_000
+    let digits = ""
+    let div = 100_000_000u64
+    while div > 0 {
+        let d = (frac / div) % 10
+        digits.push("$d")
+        div /= 10
     }
-    let plan = mp4.RepairReader.plan_repair(move scanner) ?? return false
-    if plan.state is .Complete { return true }
-    if plan.ops.is_empty() { return false }
-    apply_ops(mut fd, plan.ops, []) ?? return false
+    "$whole.$digits"
+}
+
+priv fn obj_has(doc: std.json.Value, key: str) -> bool {
+    doc.get_view(key).is_some()
+}
+
+priv fn obj_set(doc: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let replaced = false
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == key {
+                out.push(k, val)
+                replaced = true
+            } else {
+                out.push(k, values.get(i))
+            }
+        }
+    }
+    if !replaced { out.push(key, val) }
+    out.finish()
+}
+
+priv fn obj_remove(doc: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != key { out.push(k, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn push_unique(mut list: Vec<str>, msg: str) -> bool {
+    if list.contains(msg) { return false }
+    list.push(msg.clone())
     true
 }
 
-priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bool)
-    needs { std.sys.Fs, mediaio.Storage, Host } {
+priv fn opt_u64_same(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn opt_f64_same(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn read_bounded_regular(path: str, limit: u64) -> Option<str> needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return .None
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return .None
+    if n == 0 || n > limit { return .None }
+    let buf = Vec.zeroed_u8(n)
+    if (mediaio.Storage.read_at(fd, 0, mut buf) ?? 0) != n { return .None }
+    if (mediaio.Storage.size(fd) ?? return .None) != n { return .None }
+    let text = std.text.from_utf8_slice(buf) ?? return .None
+    .Some(text)
+}
+
+priv fn is_project_folder(dir: str) -> bool needs { mediaio.Storage } {
+    let text = read_bounded_regular("$dir/.isocast-project.json", 65536) ?? return false
+    let doc = std.json.Value.parse(text) ?? return false
+    doc.is_object() && !isocast.proto.text(doc, "id", "").is_empty()
+}
+
+priv fn apply_mkv_ops(mut fd: mediaio.File, ops: [mkv.IoOp]) needs { mediaio.Storage } fails { Fault } {
+    for op in ops {
+        match op {
+            .WriteAt(off, bytes) => mediaio.Storage.write_at(mut fd, off, bytes) ?? fail fault("MKV metadata write"),
+            .WritePayloadRef(_, _, _) => fail fault("MKV unexpected payload reference"),
+            .Barrier => mediaio.Storage.sync(mut fd, .Barrier) ?? fail fault("MKV barrier"),
+            .FullSync => mediaio.Storage.sync(mut fd, .Full) ?? fail fault("MKV full sync"),
+        }
+    }
+}
+
+priv struct MediaReport {
+    kind: str
+    fragments: u64
+    tracks: Vec<mp4.TrackReport>
+    summary: str
+    pictures: Option<u64>
+    longest: Option<f64>
+    shortest: Option<f64>
+    video_seconds: Option<f64>
+    rebuilt: bool
+    changed: bool
+    complete_only: bool
+}
+
+priv enum RepairOutcome {
+    Verified(MediaReport),
+    EmptyReservation(str),
+    Unrecognized(str),
+    Failed(str),
+}
+
+priv fn storage_err_text(e: mediaio.Error) -> str {
+    match e {
+        .NotFound => "file not found",
+        .PermissionDenied => "permission denied",
+        .NotPermitted => "file has hard links or is not permitted for repair",
+        .NoSpace => "no space left on device",
+        .ReadOnly => "read-only filesystem",
+        .IsSymlink => "symbolic links are not repaired",
+        .NotRegularFile => "not a regular file",
+        .Disconnected => "storage disconnected",
+        .FileTooLarge => "file exceeds supported offsets",
+        _ => "storage error (file may be locked or unreadable)",
+    }
+}
+
+priv fn mkv_tracks_to_mp4(tracks: Vec<mkv.TrackReport>) -> Vec<mp4.TrackReport> {
+    let out: Vec<mp4.TrackReport> = []
+    for t in tracks {
+        out.push(mp4.TrackReport { video: t.video, samples: t.samples, timescale: 1000, end_ticks: 0, seconds: t.seconds })
+    }
+    out
+}
+
+priv fn drive_isw2(fd: mediaio.File, n: u64) -> Option<mp4.RepairPlan> needs { mediaio.Storage } {
+    let scanner = mp4.RepairReader.new(n) ?? return .None
+    while scanner.next_request() is .Some(req) {
+        let bytes = Vec.zeroed_u8(req.len)
+        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return .None }
+        scanner.feed(req, bytes) ?? return .None
+    }
+    let plan = mp4.RepairReader.plan_repair(move scanner) ?? return .None
+    .Some(plan)
+}
+
+priv fn drive_isoc(fd: mediaio.File, n: u64) -> Option<mp4.RepairPlan> needs { mediaio.Storage } {
+    let scanner = mp4.IsocRepairReader.new(n) ?? return .None
+    while scanner.next_request() is .Some(req) {
+        let bytes = Vec.zeroed_u8(req.len)
+        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return .None }
+        scanner.feed(req, bytes) ?? return .None
+    }
+    let plan = mp4.IsocRepairReader.plan_repair(move scanner) ?? return .None
+    .Some(plan)
+}
+
+priv fn drive_mkv(fd: mediaio.File, n: u64) -> Option<mkv.RepairPlan> needs { mediaio.Storage } {
+    let scanner = mkv.RepairReader.new(n) ?? return .None
+    while scanner.next_request() is .Some(req) {
+        let bytes = Vec.zeroed_u8(req.len)
+        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return .None }
+        scanner.feed(req, bytes) ?? return .None
+    }
+    let plan = mkv.RepairReader.plan_repair(move scanner) ?? return .None
+    .Some(plan)
+}
+
+// RepairReader authenticates the file layout before returning any writes.
+// Never follow a manifest-supplied path or scan through directory symlinks.
+priv fn repair_media(dir: str, leaf: str) -> RepairOutcome needs { mediaio.Storage } {
+    if !is_plain_leaf(leaf) {
+        return .Failed("invalid file name; recovery only repairs regular files in this folder")
+    }
+    let part = leaf.rsplit_once(".") ?? return .Unrecognized("file has no container extension; media left untouched")
+    let ext = std.text.ascii_lower_str(part.after)
+    if !(ext is "mov" | "mp4" | "mkv") {
+        return .Unrecognized("unsupported container extension; media left untouched")
+    }
+    let path = "$dir/$leaf"
+    let writable = true
+    let opened = try mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadWrite, no_follow: true })
+    let fd = match move opened {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e is .PermissionDenied | .ReadOnly {
+                writable = false
+                mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true })
+                    ?? return .Failed(storage_err_text(e))
+            } else {
+                return .Failed(storage_err_text(e))
+            }
+        },
+    }
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return .Failed("could not read file size")
+    if n == 0 { return .Failed("file is empty; no complete fragment reached the file") }
+    let head_len = std.num.min(n, 64u64)
+    let head = Vec.zeroed_u8(head_len)
+    if (mediaio.Storage.read_at(fd, 0, mut head) ?? 0) != head_len {
+        return .Failed("could not read file header")
+    }
+    if ext is "mov" | "mp4" {
+        let isw2 = mp4.is_isw2_header(head.view_of())
+        let isoc = !isw2 && mp4.is_isoc_header(head.view_of())
+        if !isw2 && !isoc {
+            return .Unrecognized("file is not an Isocast crash-safe recording; media left untouched")
+        }
+        let .Some(plan) = (if isw2 { drive_isw2(fd, n) } else { drive_isoc(fd, n) }) else {
+            return .Failed("media index could not be validated")
+        }
+        let kind = if isw2 { "isw2" } else { "isoc" }
+        match plan.state {
+            .Placeholder => return .EmptyReservation("movie contains only the reservation header; no complete fragment index reached the file"),
+            .Empty => return .Failed("no complete fragment reached the file"),
+            .Complete => {
+                let summary = plan.summary()
+                let pictures = plan.pictures()
+                let longest = plan.longest()
+                let shortest = plan.shortest()
+                let video_seconds = plan.video_seconds()
+                return .Verified(MediaReport {
+                    kind, fragments: plan.stats.fragments.to_u64(), tracks: plan.tracks,
+                    summary, pictures, longest, shortest, video_seconds,
+                    rebuilt: false, changed: false, complete_only: !isw2,
+                })
+            },
+            .PatchHeader | .Rebuild => {
+                if !writable { return .Failed("file is read-only and requires repair") }
+                if (mediaio.Storage.size(fd) ?? 0) < n { return .Failed("media file shrank during recovery") }
+                if (try apply_ops(mut fd, plan.ops, [])).is_err() {
+                    return .Failed("could not write repaired movie index")
+                }
+                mediaio.Storage.sync_dir(dir) ?? ()
+                let summary = plan.summary()
+                let pictures = plan.pictures()
+                let longest = plan.longest()
+                let shortest = plan.shortest()
+                let video_seconds = plan.video_seconds()
+                return .Verified(MediaReport {
+                    kind, fragments: plan.stats.fragments.to_u64(), tracks: plan.tracks,
+                    summary, pictures, longest, shortest, video_seconds,
+                    rebuilt: plan.state is .Rebuild, changed: true,
+                    complete_only: !isw2 && plan.state is .PatchHeader,
+                })
+            },
+        }
+    }
+    if !mkv.is_mkv_header(head.view_of()) {
+        return .Unrecognized("file is not a Matroska recording; media left untouched")
+    }
+    let .Some(plan) = drive_mkv(fd, n) else {
+        return .Unrecognized("file is not an Isocast Matroska recording; media left untouched")
+    }
+    match plan.state {
+        .Empty => .Failed("no complete Matroska block reached the file"),
+        .Complete => {
+            let summary = plan.summary()
+            let pictures = plan.pictures()
+            let longest = plan.longest()
+            let shortest = plan.shortest()
+            let video_seconds = plan.video_seconds()
+            .Verified(MediaReport {
+                kind: "mkv", fragments: plan.stats.clusters, tracks: mkv_tracks_to_mp4(plan.tracks),
+                summary, pictures, longest, shortest, video_seconds,
+                rebuilt: false, changed: false, complete_only: true,
+            })
+        },
+        .Finalize => {
+            if !writable { return .Failed("file is read-only and requires repair") }
+            if (mediaio.Storage.size(fd) ?? 0) < n { return .Failed("media file shrank during recovery") }
+            if (try apply_mkv_ops(mut fd, plan.ops)).is_err() {
+                return .Failed("could not finalize Matroska recording")
+            }
+            mediaio.Storage.sync_dir(dir) ?? ()
+            let summary = plan.summary()
+            let pictures = plan.pictures()
+            let longest = plan.longest()
+            let shortest = plan.shortest()
+            let video_seconds = plan.video_seconds()
+            .Verified(MediaReport {
+                kind: "mkv", fragments: plan.stats.clusters, tracks: mkv_tracks_to_mp4(plan.tracks),
+                summary, pictures, longest, shortest, video_seconds,
+                rebuilt: true, changed: true, complete_only: false,
+            })
+        },
+    }
+}
+
+priv fn sidecar_matches(original: std.json.Value, saved: std.json.Value) -> bool {
+    if !saved.is_object() { return false }
+    if isocast.proto.get(saved, "version").as_u64() != .Some(1) { return false }
+    let status = isocast.proto.text(saved, "status", "")
+    if !(status is "complete" | "failed" | "interrupted") { return false }
+    if isocast.proto.text(saved, "setup", "") != isocast.proto.text(original, "setup", "") { return false }
+    if isocast.proto.text(saved, "started_at", "") != isocast.proto.text(original, "started_at", "") { return false }
+    if isocast.proto.get(saved, "host_time_ns").as_i64() != isocast.proto.get(original, "host_time_ns").as_i64() { return false }
+    let orig_files = isocast.proto.items(isocast.proto.get(original, "files"))
+    for a in isocast.proto.items(isocast.proto.get(saved, "files")) {
+        let ap = isocast.proto.text(a, "path", "")
+        let asrc = isocast.proto.text(a, "source", "")
+        let ok = for b in orig_files {
+            if isocast.proto.text(b, "path", "") == ap && isocast.proto.text(b, "source", "") == asrc { break true }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn match_pending_incident(inc: std.json.Value, file: std.json.Value) -> bool {
+    if isocast.proto.text(inc, "scope", "") != "output" { return false }
+    if isocast.proto.text(inc, "owner_id", "") != isocast.proto.text(file, "source", "") { return false }
+    let fps = isocast.proto.get(inc, "fps").as_u64() ?? 0
+    if fps == 0 || fps > 240 || fps != (isocast.proto.get(file, "fps").as_u64() ?? 0) { return false }
+    let r = isocast.proto.get(inc, "rollover")
+    if !r.is_object() || isocast.proto.text(r, "state", "") != "pending" { return false }
+    if isocast.proto.text(r, "path", "") != isocast.proto.text(file, "path", "") { return false }
+    let rpart = isocast.proto.get(r, "part").as_u64() ?? 0
+    let fpart = isocast.proto.get(isocast.proto.get(file, "part"), "number").as_u64() ?? 0
+    if rpart <= 1 || rpart != fpart { return false }
+    let off = isocast.proto.get(file, "start_offset_seconds").as_f64() ?? return false
+    let ns = isocast.proto.get(r, "take_offset_ns").as_u64() ?? return false
+    (off - ns.to_f64() / 1_000_000_000.0).abs() < 1e-8
+}
+
+priv fn rollover_slot(take_offset_ns: u64, fps: u64) -> u64 {
+    let base = take_offset_ns.saturating_sub(1)
+    let prod = std.u64.mul_wide(base, fps)
+    let (q, rem) = std.u64.div_rem_wide(prod, 1_000_000_000u64) ?? return 0
+    if rem > 0 { q.saturating_add(1) } else { q }
+}
+
+priv fn clamp_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn copy_if_present(mut out: std.json.ObjectBuilder, src: std.json.Value, key: str, max_str: u64) {
+    let .Some(v) = src.get_view(key) else { return }
+    if v.as_str() is .Some(s) {
+        out.push(key, isocast.proto.string(clamp_str(s, max_str)))
+    } else if v.is_null() || v.is_bool() || v.is_number() {
+        out.push(key, v)
+    }
+}
+
+priv fn copy_str_array(src: std.json.Value, max_items: u64, max_str: u64) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for item in isocast.proto.items(src) {
+        if rows.len() >= max_items { break }
+        if item.as_str() is .Some(s) { rows.push(isocast.proto.string(clamp_str(s, max_str))) }
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn project_scene_changes(src: std.json.Value, max_items: u64) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for item in isocast.proto.items(src) {
+        if rows.len() >= max_items { break }
+        if !item.is_object() { continue }
+        let o = std.json.object()
+        copy_if_present(mut o, item, "time_seconds", 64)
+        copy_if_present(mut o, item, "scene", 256)
+        if item.get_view("transition") is .Some(tr) {
+            if tr.is_null() { o.push("transition", .Null) }
+            else if tr.encode().len() <= 512 { o.push("transition", tr) }
+        }
+        rows.push(o.finish())
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn project_file(f: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for k in ["path", "source", "kind", "width", "height", "fps", "codec", "bit_depth",
+              "start_offset_seconds", "duration_seconds", "frames", "frames_captured",
+              "repeated_frames", "dropped_frames", "audio_dropouts"] {
+        copy_if_present(mut o, f, k, 512)
+    }
+    if f.get_view("part") is .Some(part) {
+        if part.is_null() { o.push("part", .Null) }
+        else if part.is_object() {
+            let po = std.json.object()
+            copy_if_present(mut po, part, "finish_error", MAX_STATUS_STR)
+            copy_if_present(mut po, part, "number", 64)
+            copy_if_present(mut po, part, "video_duration_seconds", 64)
+            o.push("part", po.finish())
+        }
+    }
+    if f.get_view("audio") is .Some(aud) {
+        let arows: Vec<std.json.Value> = []
+        for a in isocast.proto.items(aud) {
+            if arows.len() >= 32 || !a.is_object() { break }
+            let ao = std.json.object()
+            copy_if_present(mut ao, a, "source", 256)
+            copy_if_present(mut ao, a, "channels", 64)
+            arows.push(ao.finish())
+        }
+        o.push("audio", isocast.proto.array(arows))
+    }
+    if f.get_view("audio_stops") is .Some(stops) {
+        let srows: Vec<std.json.Value> = []
+        for st in isocast.proto.items(stops) {
+            if srows.len() >= 64 || !st.is_object() { break }
+            let so = std.json.object()
+            for k in ["source", "track", "time_seconds", "resumed_seconds", "reason"] {
+                copy_if_present(mut so, st, k, MAX_STATUS_STR)
+            }
+            srows.push(so.finish())
+        }
+        o.push("audio_stops", isocast.proto.array(srows))
+    }
+    if f.get_view("encoder") is .Some(enc) {
+        if enc.is_null() { o.push("encoder", .Null) }
+        else if enc.is_object() {
+            let eo = std.json.object()
+            for k in ["admission", "source", "calibrated", "key", "planned_preset",
+                      "applied_preset", "backend", "estimated_load", "reason"] {
+                copy_if_present(mut eo, enc, k, 512)
+            }
+            o.push("encoder", eo.finish())
+        }
+    }
+    o.finish()
+}
+
+priv fn project_video_recovery(vr: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    copy_if_present(mut o, vr, "incident_count", 64)
+    copy_if_present(mut o, vr, "history_limited", 64)
+    if vr.get_view("incidents") is .Some(incs) {
+        let rows: Vec<std.json.Value> = []
+        for inc in isocast.proto.items(incs) {
+            if rows.len() >= 64 || !inc.is_object() { break }
+            let io = std.json.object()
+            for k in ["incident_id", "scope", "owner_id", "fault_kind", "state", "reason",
+                      "fps", "first_lost_slot", "end_slot_exclusive", "lost_slots", "attempts_started"] {
+                copy_if_present(mut io, inc, k, MAX_STATUS_STR)
+            }
+            if inc.get_view("rollover") is .Some(r) {
+                if r.is_null() { io.push("rollover", .Null) }
+                else if r.is_object() {
+                    let ro = std.json.object()
+                    for rk in ["reservation_id", "state", "part", "path", "take_offset_ns"] {
+                        copy_if_present(mut ro, r, rk, 512)
+                    }
+                    io.push("rollover", ro.finish())
+                }
+            }
+            rows.push(io.finish())
+        }
+        o.push("incidents", isocast.proto.array(rows))
+    }
+    o.finish()
+}
+
+priv fn project_cameras(cams: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let count = 0u64
+    if cams is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if count >= 32 { break }
+            let v = values.get(i)
+            if !v.is_object() { continue }
+            let co = std.json.object()
+            for k in ["device_id", "device_name", "media_type_interlace_mode", "field_handling",
+                      "delivery", "native_format", "decoded_format", "native_frame_rate", "color_space"] {
+                copy_if_present(mut co, v, k, 256)
+            }
+            for fk in ["sample_interlaced", "sample_bottom_field_first",
+                       "sample_single_field", "sample_repeat_first_field"] {
+                if v.get_view(fk) is .Some(arr) {
+                    let flags: Vec<std.json.Value> = []
+                    for item in isocast.proto.items(arr) {
+                        if flags.len() >= 4 { break }
+                        if item.is_null() || item.is_bool() { flags.push(item.clone()) }
+                    }
+                    co.push(fk, isocast.proto.array(flags))
+                }
+            }
+            o.push(clamp_str(keys.get(i), 128), co.finish())
+            count += 1
+        }
+    }
+    o.finish()
+}
+
+// Expose only known manifest schema fields in status.interrupted, keeping the
+// full document (including unknown extension fields) untouched on disk.
+priv fn status_recording_view(doc: std.json.Value, compact: bool) -> std.json.Value {
+    let str_cap = if compact { 256u64 } else { MAX_STATUS_STR }
+    let msg_cap = if compact { 16u64 } else { 64u64 }
+    let aux_cap = if compact { 16u64 } else { 256u64 }
+    let o = std.json.object()
+    for k in ["version", "session", "folder", "take_index", "setup", "status",
+              "started_at", "stopped_at", "host_time_ns", "duration_seconds", "pointer"] {
+        copy_if_present(mut o, doc, k, str_cap)
+    }
+    if doc.get_view("files") is .Some(flist) {
+        let frows: Vec<std.json.Value> = []
+        for f in isocast.proto.items(flist) {
+            if frows.len() >= 64 || !f.is_object() { break }
+            frows.push(project_file(f))
+        }
+        o.push("files", isocast.proto.array(frows))
+    }
+    if doc.get_view("markers") is .Some(mlist) {
+        let mrows: Vec<std.json.Value> = []
+        for m in isocast.proto.items(mlist) {
+            if mrows.len() >= aux_cap || !m.is_object() { break }
+            let mo = std.json.object()
+            copy_if_present(mut mo, m, "label", str_cap)
+            copy_if_present(mut mo, m, "time_seconds", 64)
+            mrows.push(mo.finish())
+        }
+        o.push("markers", isocast.proto.array(mrows))
+    }
+    if doc.get_view("pauses") is .Some(plist) {
+        let prows: Vec<std.json.Value> = []
+        for p in isocast.proto.items(plist) {
+            if prows.len() >= aux_cap || !p.is_object() { break }
+            let po = std.json.object()
+            for k in ["start_seconds", "end_seconds", "time_seconds", "recoverable_seconds_at_pause"] {
+                copy_if_present(mut po, p, k, 64)
+            }
+            prows.push(po.finish())
+        }
+        o.push("pauses", isocast.proto.array(prows))
+    }
+    if doc.get_view("zooms") is .Some(zlist) {
+        let zrows: Vec<std.json.Value> = []
+        for z in isocast.proto.items(zlist) {
+            if zrows.len() >= aux_cap || !z.is_object() { break }
+            let zo = std.json.object()
+            for k in ["source", "start_seconds", "end_seconds", "amount", "follow"] {
+                copy_if_present(mut zo, z, k, 256)
+            }
+            zrows.push(zo.finish())
+        }
+        o.push("zooms", isocast.proto.array(zrows))
+    }
+    if doc.get_view("covers") is .Some(clist) {
+        let crows: Vec<std.json.Value> = []
+        for c in isocast.proto.items(clist) {
+            if crows.len() >= aux_cap || !c.is_object() { break }
+            let co = std.json.object()
+            for k in ["start_seconds", "end_seconds", "reason"] {
+                copy_if_present(mut co, c, k, str_cap)
+            }
+            crows.push(co.finish())
+        }
+        o.push("covers", isocast.proto.array(crows))
+    }
+    if doc.get_view("vertical_scenes") is .Some(vs) {
+        o.push("vertical_scenes", project_scene_changes(vs, aux_cap))
+    }
+    if doc.get_view("scenes") is .Some(sc) {
+        o.push("scenes", project_scene_changes(sc, aux_cap))
+    }
+    if doc.get_view("canvas_scenes") is .Some(cs) {
+        if cs.is_object() {
+            let cso = std.json.object()
+            let cnt = 0u64
+            if cs is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if cnt >= 16 { break }
+                    cso.push(clamp_str(keys.get(i), 128), project_scene_changes(values.get(i), aux_cap))
+                    cnt += 1
+                }
+            }
+            o.push("canvas_scenes", cso.finish())
+        }
+    }
+    if doc.get_view("errors") is .Some(errs) { o.push("errors", copy_str_array(errs, msg_cap, str_cap)) }
+    if doc.get_view("warnings") is .Some(warns) { o.push("warnings", copy_str_array(warns, msg_cap, str_cap)) }
+    if doc.get_view("video_recovery") is .Some(vr) {
+        if vr.is_null() { o.push("video_recovery", .Null) }
+        else if vr.is_object() { o.push("video_recovery", project_video_recovery(vr)) }
+    }
+    if doc.get_view("cameras") is .Some(cams) {
+        if cams.is_object() && !compact { o.push("cameras", project_cameras(cams)) }
+    }
+    let built = o.finish()
+    if !compact && built.encode().len() > MAX_STATUS_ENTRY_BYTES {
+        return status_recording_view(doc, true)
+    }
+    built
+}
+
+priv fn mp4_has_published_moov(fd: mediaio.File, n: u64, header: [u8]) -> bool needs { mediaio.Storage } {
+    if header.len() < 60 { return false }
+    if !mp4.is_isw2_header(header) && !mp4.is_isoc_header(header) { return false }
+    let p = std.bytes.load_u32_be(header, 0).to_u64()
+    if p != 24 && p != 36 { return false }
+    if std.bytes.load_u32_be(header, p) != 1 || !std.bytes.eq(header[p + 4..p + 8], b"mdat") { return false }
+    let size = std.bytes.load_u64_be(header, p + 8)
+    if n < 60 || size < 16 || size > n - 8 - p { return false }
+    let at = p + size
+    let tail = [0u8; 8]
+    if (mediaio.Storage.read_at(fd, at, mut tail) ?? 0) != 8 { return false }
+    let moov_len = std.bytes.load_u32_be(tail, 0).to_u64()
+    if !std.bytes.eq(tail[4..8], b"moov") || moov_len < 16 || moov_len > n - at { return false }
+    // Verify direct children of the published moov (mvhd + trak, no mvex),
+    // allowing trailing metadata boxes after at + moov_len.
+    let pos = at + 8
+    let end = at + moov_len
+    let count = 0u64
+    let has_mvhd = false; let has_trak = false; let has_mvex = false
+    let ch = [0u8; 16]
+    while pos < end && count < 256 {
+        let want = std.num.min(16u64, end - pos)
+        if want < 8 { return false }
+        if (mediaio.Storage.read_at(fd, pos, mut ch[0..want]) ?? 0) != want { return false }
+        let raw = std.bytes.load_u32_be(ch, 0).to_u64()
+        let hdr = 8u64
+        let csize = raw
+        if raw == 0 { return false }
+        if raw == 1 {
+            if want < 16 { return false }
+            csize = std.bytes.load_u64_be(ch, 8); hdr = 16
+        }
+        if csize < hdr || csize > end - pos { return false }
+        if std.bytes.eq(ch[4..8], b"mvhd") { has_mvhd = true }
+        else if std.bytes.eq(ch[4..8], b"trak") { has_trak = true }
+        else if std.bytes.eq(ch[4..8], b"mvex") { has_mvex = true }
+        pos += csize; count += 1
+    }
+    pos == end && has_mvhd && has_trak && !has_mvex
+}
+
+priv fn fast_is_finalized(dir: str, leaf: str) -> bool needs { mediaio.Storage } {
+    if !is_plain_leaf(leaf) { return false }
+    let part = leaf.rsplit_once(".") ?? return false
+    let ext = std.text.ascii_lower_str(part.after)
+    if !(ext is "mov" | "mp4" | "mkv") { return false }
+    let fd = mediaio.Storage.open("$dir/$leaf", mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return false
+    let header = [0u8; 64]
+    let got = mediaio.Storage.read_at(fd, 0, mut header) ?? 0
+    if ext == "mkv" {
+        return got >= 16 && mkv.is_finished_mkv_prefix(header[0..got], n)
+    }
+    mp4_has_published_moov(fd, n, header[0..got])
+}
+
+priv fn sort_interrupted(mut ctl: isocast.control.Controller) {
+    ctl.interrupted.sort_by { a, b =>
+        let sa = isocast.proto.text(isocast.proto.get(a, "recording"), "started_at", "")
+        let sb = isocast.proto.text(isocast.proto.get(b, "recording"), "started_at", "")
+        let c = sb.cmp(sa)
+        if c != .Equal { c } else { isocast.proto.text(b, "manifest", "").cmp(isocast.proto.text(a, "manifest", "")) }
+    }
+    if ctl.interrupted.len() > MAX_INTERRUPTED_LIST { ctl.interrupted.truncate(MAX_INTERRUPTED_LIST) }
+}
+
+priv fn upsert_interrupted(mut ctl: isocast.control.Controller, path: str, newly_detected: bool, doc: std.json.Value) {
+    let view = status_recording_view(doc, false)
+    let entry = isocast.proto.object([
+        ("manifest", isocast.proto.string(path)),
+        ("newly_detected", isocast.proto.value(newly_detected)),
+        ("recording", move view),
+    ])
+    if (ctl.interrupted.find_index { row => isocast.proto.text(row, "manifest", "") == path }) is .Some(i) {
+        ctl.interrupted[i] = entry
+    } else {
+        ctl.interrupted.push(entry)
+    }
+    sort_interrupted(mut ctl)
+}
+
+priv fn mark_files_seen(doc: std.json.Value, entries: Vec<mediaio.DirEntry>, mut seen: Vec<bool>) {
+    for f in isocast.proto.items(isocast.proto.get(doc, "files")) {
+        let fp = isocast.proto.text(f, "path", "")
+        if !is_plain_leaf(fp) { continue }
+        if (entries.find_index { row => row.name == fp }) is .Some(ei) { seen[ei] = true }
+    }
+}
+
+priv fn recover_manifest_file(
+    mut ctl: isocast.control.Controller, dir: str, entries: Vec<mediaio.DirEntry>,
+    name: str, recording_only: bool, mut seen: Vec<bool>, mut cache: Vec<Option<RepairOutcome>>,
+    mut budget: RecoveryBudget,
+) needs { mediaio.Storage, Host } {
+    let path = "$dir/$name"
+    let text = read_bounded_regular(path, MAX_MANIFEST_BYTES) ?? return
+    let doc = std.json.Value.parse(text) ?? return
+    if !doc.is_object() { return }
+    if isocast.proto.get(doc, "version").as_u64() != .Some(1) { return }
+    let status = isocast.proto.text(doc, "status", "")
+    if !(status is "recording" | "interrupted" | "failed" | "complete") { return }
+    let files_val = isocast.proto.get(doc, "files")
+    if !files_val.is_array() || files_val.len() > MAX_MANIFEST_FILES { return }
+    if status == "complete" {
+        mark_files_seen(doc, entries, mut seen)
+        return
+    }
+    // Adopt Rust 0.0.19 `.session.json.final` sidecar before downgrading a take.
+    if status == "recording" {
+        let sidecar_name = "$name.final"
+        if (entries.any { e => e.kind is .File && e.name == sidecar_name }) {
+            let side_text = read_bounded_regular("$dir/$sidecar_name", MAX_MANIFEST_BYTES) ?? return
+            let saved = std.json.Value.parse(side_text) ?? return
+            if sidecar_matches(doc, saved) {
+                let published = (try atomic(path, side_text)).is_ok()
+                let saved_status = isocast.proto.text(saved, "status", "")
+                if saved_status == "complete" { mark_files_seen(saved, entries, mut seen) }
+                if saved_status == "complete" || recording_only || !published { return }
+                doc = saved
+                status = saved_status
+            }
+        }
+    }
+    if recording_only && status != "recording" { return }
+    let newly_detected = status == "recording"
+    if !newly_detected {
+        if budget.ended_manifests >= MAX_ENDED_SESSIONS { return }
+        budget.ended_manifests += 1
+    }
+    let dirty = false
+    let repaired = false
+    let all_verified = true
+    let errors = isocast.proto.strings(isocast.proto.get(doc, "errors"))
+    let has_warnings_key = obj_has(doc, "warnings")
+    let warnings = isocast.proto.strings(isocast.proto.get(doc, "warnings"))
+    let video_recovery = isocast.proto.get(doc, "video_recovery")
+    let pauses = isocast.proto.items(isocast.proto.get(doc, "pauses"))
+
+    if newly_detected {
+        doc = obj_set(doc, "status", isocast.proto.string("interrupted"))
+        doc = obj_set(doc, "stopped_at", isocast.proto.string(isocast.proto.timestamp(Host.wall())))
+        dirty = true
+        let _ = push_unique(mut errors, "the recording process ended without finishing; only verified packet indexes can establish saved media")
+        if !pauses.is_empty() {
+            let last_pause = pauses[pauses.len() - 1]
+            if isocast.proto.get(last_pause, "end_seconds").is_null() {
+                let at_v = isocast.proto.get(last_pause, "recoverable_seconds_at_pause").as_f64()
+                if at_v is .Some(at) && at.is_finite() && at >= 0.0 {
+                    let _ = push_unique(mut errors, "the take ended while paused; its earlier flushed commitment was ${fmt_seconds_9(at)} s")
+                } else {
+                    let _ = push_unique(mut errors, "the take ended while paused without a verified commitment")
+                }
+            }
+        }
+    }
+
+    let files = isocast.proto.items(isocast.proto.get(doc, "files"))
+    let verified_ends: Vec<Option<f64>> = []
+    let empty_rows: Vec<u64> = []
+
+    for idx in 0..files.len() {
+        let f = files[idx].clone()
+        if !f.is_object() { all_verified = false; verified_ends.push(.None); continue }
+        let fpath = isocast.proto.text(f, "path", "")
+        let had_frames = !isocast.proto.get(f, "frames").is_null()
+        let had_duration = !isocast.proto.get(f, "duration_seconds").is_null()
+        if newly_detected {
+            f = obj_set(f, "frames", .Null)
+            f = obj_remove(f, "frames_captured")
+            f = obj_set(f, "repeated_frames", .Null)
+            f = obj_set(f, "dropped_frames", .Null)
+            f = obj_set(f, "audio_dropouts", .Null)
+            f = obj_set(f, "duration_seconds", .Null)
+            had_frames = false; had_duration = false
+        }
+        let has_pause_promise = pauses.any { p => !isocast.proto.get(p, "recoverable_seconds_at_pause").is_null() }
+        let fast_skip = false
+        let outcome = if !is_plain_leaf(fpath) {
+            RepairOutcome.Failed("invalid file name; recovery only repairs regular files in this folder")
+        } else if (entries.find_index { row => row.name == fpath }) is .Some(ei) {
+            seen[ei] = true
+            if !newly_detected && had_frames && had_duration && !has_pause_promise
+                && entries[ei].kind is .File && cache[ei].is_none() && fast_is_finalized(dir, entries[ei].name) {
+                fast_skip = true
+                RepairOutcome.Failed("")
+            } else if cache[ei] is .Some(cached) {
+                cached.clone()
+            } else if entries[ei].kind is .File && !newly_detected && budget.deep_scans >= MAX_DEEP_SCANS {
+                fast_skip = true
+                all_verified = false
+                RepairOutcome.Failed("")
+            } else {
+                let res = match entries[ei].kind {
+                    .File => {
+                        if !newly_detected { budget.deep_scans += 1 }
+                        repair_media(dir, entries[ei].name)
+                    },
+                    .Symlink => RepairOutcome.Failed("symbolic links are not repaired"),
+                    _ => RepairOutcome.Failed("not a regular file"),
+                }
+                cache[ei] = .Some(res.clone())
+                res
+            }
+        } else {
+            RepairOutcome.Failed("file not found")
+        }
+        if fast_skip {
+            verified_ends.push(.None)
+            files[idx] = f
+            continue
+        }
+
+        let inc_idx: Option<u64> = if video_recovery.is_object() {
+            let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
+            incs.find_index { inc => match_pending_incident(inc, f) }
+        } else { .None }
+
+        match outcome {
+            .Verified(rep) => {
+                if rep.changed { repaired = true; dirty = true }
+                let need_update = newly_detected || rep.changed || !had_frames || !had_duration || !rep.complete_only
+                let audio_len = isocast.proto.items(isocast.proto.get(f, "audio")).len()
+                let vid_cnt = 0u64; let aud_cnt = 0u64; let all_nonempty = !rep.tracks.is_empty()
+                for t in rep.tracks {
+                    if t.video { vid_cnt += 1 } else { aud_cnt += 1 }
+                    if t.samples == 0 { all_nonempty = false }
+                }
+                let shape_matches = vid_cnt == 1 && aud_cnt == audio_len
+                let off_v = isocast.proto.get(f, "start_offset_seconds")
+                let off_opt: Option<f64> = if off_v.is_null() {
+                    .Some(0.0)
+                } else if off_v.as_f64() is .Some(o) && o.is_finite() && o >= 0.0 {
+                    .Some(o)
+                } else { .None }
+                if shape_matches && all_nonempty && rep.shortest is .Some(sh) && off_opt is .Some(off) {
+                    verified_ends.push(.Some(sh + off))
+                } else {
+                    verified_ends.push(.None)
+                }
+                if need_update {
+                    let cur_frames = isocast.proto.get(f, "frames").as_u64()
+                    if !opt_u64_same(cur_frames, rep.pictures) {
+                        let fv: std.json.Value = match rep.pictures { .Some(cnt) => isocast.proto.value(cnt), .None => .Null }
+                        f = obj_set(f, "frames", fv)
+                        dirty = true
+                    }
+                    let cur_dur = isocast.proto.get(f, "duration_seconds").as_f64()
+                    if !opt_f64_same(cur_dur, rep.longest) {
+                        let dv: std.json.Value = match rep.longest { .Some(d) => std.json.Value.from_f64(d), .None => .Null }
+                        f = obj_set(f, "duration_seconds", dv)
+                        dirty = true
+                    }
+                    if rep.changed && rep.rebuilt {
+                        f = obj_remove(f, "frames_captured")
+                        f = obj_set(f, "repeated_frames", .Null)
+                        f = obj_set(f, "dropped_frames", .Null)
+                        f = obj_set(f, "audio_dropouts", .Null)
+                    }
+                    let part = isocast.proto.get(f, "part")
+                    if part.is_object() {
+                        let cur_v = isocast.proto.get(part, "video_duration_seconds").as_f64()
+                        if !opt_f64_same(cur_v, rep.video_seconds) {
+                            let vv: std.json.Value = match rep.video_seconds { .Some(d) => std.json.Value.from_f64(d), .None => .Null }
+                            f = obj_set(f, "part", obj_set(part, "video_duration_seconds", vv))
+                            dirty = true
+                        }
+                        if rep.video_seconds.is_some() && inc_idx is .Some(ii) {
+                            let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
+                            let inc = incs[ii]
+                            if isocast.proto.text(inc, "state", "") == "recovering"
+                                && isocast.proto.text(inc, "fault_kind", "") == "encoder_failed" {
+                                let r = isocast.proto.get(inc, "rollover")
+                                let ns = isocast.proto.get(r, "take_offset_ns").as_u64() ?? 0
+                                let fps = isocast.proto.get(inc, "fps").as_u64() ?? 0
+                                let first_lost = isocast.proto.get(inc, "first_lost_slot").as_u64() ?? 0
+                                let slot = rollover_slot(ns, fps)
+                                if slot >= first_lost {
+                                    let r2 = obj_set(r, "state", isocast.proto.string("committed"))
+                                    let i2 = obj_set(inc, "rollover", r2)
+                                    i2 = obj_set(i2, "state", isocast.proto.string("resumed"))
+                                    i2 = obj_set(i2, "end_slot_exclusive", isocast.proto.value(slot))
+                                    i2 = obj_set(i2, "lost_slots", isocast.proto.value(slot - first_lost))
+                                    incs[ii] = i2
+                                    video_recovery = obj_set(video_recovery, "incidents", isocast.proto.array(incs))
+                                    dirty = true
+                                }
+                            }
+                        }
+                    }
+                    if !shape_matches && !rep.tracks.is_empty() {
+                        if push_unique(mut errors, "$fpath: indexed video/audio track count differs from the manifest; source labels cannot be verified") {
+                            dirty = true
+                        }
+                    }
+                    let note_msg = if rep.kind == "mkv" {
+                        if rep.complete_only && !rep.changed {
+                            "$fpath: indexed media verified at launch: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
+                        } else {
+                            "$fpath: indexed media verified at launch from ${rep.fragments} Matroska clusters that reached the disk: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
+                        }
+                    } else if rep.complete_only {
+                        if rep.changed {
+                            "$fpath: its final header was completed at launch: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
+                        } else {
+                            "$fpath: indexed media verified at launch: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
+                        }
+                    } else {
+                        "$fpath: indexed media verified at launch from ${rep.fragments} crash-safe fragments that reached the disk: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
+                    }
+                    if push_unique(mut errors, note_msg) { dirty = true }
+                }
+            },
+            .EmptyReservation(why) => {
+                if inc_idx is .Some(ii) && !had_frames && !had_duration {
+                    let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
+                    let inc = incs[ii]
+                    let r = obj_set(isocast.proto.get(inc, "rollover"), "state", isocast.proto.string("reserved_no_media"))
+                    let i2 = obj_set(inc, "rollover", r)
+                    if isocast.proto.text(i2, "state", "") == "recovering" {
+                        i2 = obj_set(i2, "state", isocast.proto.string("stopped"))
+                    }
+                    let old_reason = isocast.proto.text(i2, "reason", "")
+                    i2 = obj_set(i2, "reason", isocast.proto.string("$old_reason; rollover reservation contained no media at restart"))
+                    incs[ii] = i2
+                    video_recovery = obj_set(video_recovery, "incidents", isocast.proto.array(incs))
+                    empty_rows.push(idx)
+                    dirty = true
+                    continue
+                }
+                all_verified = false
+                verified_ends.push(.None)
+                if push_unique(mut warnings, "No recoverable commit in $fpath") { dirty = true }
+                if push_unique(mut errors, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
+                    dirty = true
+                }
+            },
+            .Unrecognized(why) | .Failed(why) => {
+                all_verified = false
+                verified_ends.push(.None)
+                if push_unique(mut warnings, "No recoverable commit in $fpath") { dirty = true }
+                if push_unique(mut errors, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
+                    dirty = true
+                }
+            },
+        }
+        files[idx] = f
+    }
+
+    if !empty_rows.is_empty() {
+        let k = empty_rows.len()
+        while k > 0 {
+            k -= 1
+            let rem_idx = empty_rows[k]
+            let removed_src = isocast.proto.text(files[rem_idx], "source", "")
+            let _ = files.remove(rem_idx) ?? .Null
+            let sib_count = 0u64; let sib_idx = 0u64
+            for i in 0..files.len() {
+                if isocast.proto.text(files[i], "source", "") == removed_src { sib_count += 1; sib_idx = i }
+            }
+            if sib_count == 1 && isocast.proto.get(isocast.proto.get(files[sib_idx], "part"), "number").as_u64() == .Some(1) {
+                files[sib_idx] = obj_remove(files[sib_idx], "part")
+            }
+        }
+    }
+
+    if newly_detected || all_verified {
+        let session_dur: Option<f64> = if files.is_empty() || !all_verified {
+            .None
+        } else {
+            let best = 0.0
+            let ok = for f in files {
+                let d_opt = isocast.proto.get(f, "duration_seconds").as_f64()
+                let off_v = isocast.proto.get(f, "start_offset_seconds")
+                let off_opt: Option<f64> = if off_v.is_null() {
+                    .Some(0.0)
+                } else if off_v.as_f64() is .Some(o) && o.is_finite() && o >= 0.0 {
+                    .Some(o)
+                } else { .None }
+                if d_opt is .Some(d) && d.is_finite() && d >= 0.0 && off_opt is .Some(off) {
+                    let end = d + off
+                    if end.is_finite() { best = std.num.max(best, end) } else { break false }
+                } else {
+                    break false
+                }
+            } else { true }
+            if ok { .Some(best) } else { .None }
+        }
+        let cur_session_dur = isocast.proto.get(doc, "duration_seconds").as_f64()
+        if !opt_f64_same(cur_session_dur, session_dur) {
+            let dv: std.json.Value = match session_dur { .Some(d) => std.json.Value.from_f64(d), .None => .Null }
+            doc = obj_set(doc, "duration_seconds", dv)
+            dirty = true
+        }
+    }
+
+    for pause in pauses {
+        if isocast.proto.get(pause, "recoverable_seconds_at_pause").as_f64() is .Some(promised) {
+            let covered = promised.is_finite() && promised >= 0.0 && !verified_ends.is_empty()
+                && (verified_ends.all { e => e is .Some(end) && end + 1e-6 >= promised })
+            if !covered {
+                if push_unique(mut errors, "the earlier pause commitment of ${fmt_seconds_9(promised)} s cannot be verified for every file; no shorter promise was substituted") {
+                    dirty = true
+                }
+            }
+        }
+    }
+
+    let persisted = true
+    if dirty {
+        doc = obj_set(doc, "files", isocast.proto.array(files))
+        doc = obj_set(doc, "errors", isocast.proto.value(errors))
+        if has_warnings_key || !warnings.is_empty() {
+            doc = obj_set(doc, "warnings", isocast.proto.value(warnings))
+        }
+        if video_recovery.is_object() {
+            doc = obj_set(doc, "video_recovery", video_recovery)
+        }
+        let encoded = doc.encode()
+        if encoded.len() > MAX_MANIFEST_BYTES {
+            persisted = false
+            let _ = push_unique(mut errors, "could not persist interrupted marker: recovered manifest exceeds 4 MiB")
+            doc = obj_set(doc, "errors", isocast.proto.value(errors))
+        } else if (try atomic(path, encoded)).is_err() {
+            persisted = false
+            let _ = push_unique(mut errors, "could not persist interrupted marker")
+            doc = obj_set(doc, "errors", isocast.proto.value(errors))
+        }
+    }
+
+    if isocast.proto.text(doc, "status", "") == "interrupted" || repaired {
+        let was_newly = newly_detected || repaired || dirty || !persisted
+        upsert_interrupted(mut ctl, path, was_newly, doc)
+    }
+}
+
+priv fn recover_dir(mut ctl: isocast.control.Controller, dir: str, nested: bool, recording_only: bool, mut budget: RecoveryBudget)
+    needs { mediaio.Storage, Host } {
     let entries = mediaio.Storage.list_dir(dir) ?? return
-    // Share each result across duplicate references and the orphan scan.
-    let repaired: Vec<Option<bool>> = Vec.filled(entries.len(), .None)
+    entries.sort_by { a, b => b.name.cmp(a.name) }
+    let seen: Vec<bool> = Vec.filled(entries.len(), false)
+    let cache: Vec<Option<RepairOutcome>> = Vec.filled(entries.len(), .None)
+    let dirs_checked = 0u64
+    let manifests: Vec<str> = []
     for e in entries {
-        let path = "$dir/${e.name}"
-        if e.kind is .Dir && nested && (e.name.starts_with("session-") || project_info(path).is_object()) {
-            recover_folder(mut ctl, path, false)
+        if e.kind is .Dir && nested && !e.name.starts_with(".") && dirs_checked < MAX_PROJECT_DIRS {
+            let sub = "$dir/${e.name}"
+            if e.name.starts_with("session-") || is_project_folder(sub) {
+                dirs_checked += 1
+                recover_dir(mut ctl, sub, false, recording_only, mut budget)
+            }
         }
-        if !(e.kind is .File) { continue }
-        if !e.name.ends_with(".session.json") { continue }
-        let text = std.sys.Fs.read_text(path) ?? continue
-        let m = std.json.decode<isocast.proto.Manifest>(text) ?? continue
-        if m.status == "interrupted" && !(ctl.interrupted.any { row => isocast.proto.text(row, "manifest", "") == path }) {
-            ctl.interrupted.push(isocast.proto.object([("manifest", isocast.proto.string(path)), ("newly_detected", isocast.proto.value(false)), ("recording", isocast.proto.value(m))]))
-        }
-        if m.status != "recording" { continue }
-        if nested && path != isocast.proto.manifest_path(m) {
-            if m.files.is_empty() || (m.files.any { f => has_separator(f.path) || f.path == ".." || f.path.is_empty() }) { continue }
-            m.folder = dir.clone()
-        } else if m.folder != dir || path != isocast.proto.manifest_path(m) { continue }
-        // A split may publish its manifest before the media exists. Only
-        // open a regular entry from this directory, never a supplied path.
-        for f in m.files {
-            if !(f.kind is "program" | "iso") { continue }
-            let i = (entries.find_index { row => row.kind is .File && row.name == f.path }) ?? continue
-            let leaf = entries[i].name
-            let part = leaf.rsplit_once(".") ?? continue
-            if !(part.after is "mov" | "mp4") || !isocast.control.safe_stem(part.before) { continue }
-            let ok = repaired[i] ?? repair("$dir/$leaf")
-            repaired[i] = .Some(ok)
-            if !ok { m.warnings.push("No recoverable commit in $leaf") }
-        }
-        m.status = "interrupted"
-        m.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
-        atomic(path, isocast.proto.manifest_json(m)) ?? continue
-        let _ = isocast.control.handle_signal(mut ctl, .Interrupted { manifest: path.clone(), recording: m }, ticks(), Host.wall())
+        if !(e.kind is .File) || e.name.starts_with(".") || !e.name.ends_with(".session.json") { continue }
+        manifests.push(e.name.clone())
     }
+    for name in manifests {
+        recover_manifest_file(mut ctl, dir, entries, name, recording_only, mut seen, mut cache, mut budget)
+    }
+    if recording_only { return }
     // A crash or a moved file can leave a movie without its manifest. Only
-    // inspect regular files returned by the directory, never links. A normal
-    // finalized isw2 movie already has a published extended mdat switch.
+    // inspect regular files returned by the directory, never links.
     for i in 0..entries.len() {
-        if repaired[i].is_some() { continue }
+        if seen[i] || budget.orphan_checks >= MAX_ORPHAN_SCAN || budget.deep_scans >= MAX_DEEP_SCANS { continue }
         let e = entries[i]
-        if !(e.kind is .File) || !(e.name.ends_with(".mov") || e.name.ends_with(".mp4")) { continue }
+        if !(e.kind is .File) || !is_plain_leaf(e.name) { continue }
+        let part = e.name.rsplit_once(".") ?? continue
+        let ext = std.text.ascii_lower_str(part.after)
+        if !(ext is "mov" | "mp4" | "mkv") { continue }
+        budget.orphan_checks += 1
         let path = "$dir/${e.name}"
-        if unpublished(path) { let _ = repair(path) }
+        if unpublished_media(path, ext) {
+            budget.deep_scans += 1
+            let _ = repair_media(dir, e.name)
+        }
     }
+}
+
+priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bool)
+    needs { mediaio.Storage, Host } {
+    let budget = RecoveryBudget {}
+    recover_dir(mut ctl, dir, nested, false, mut budget)
+    sort_interrupted(mut ctl)
+}
+
+priv fn recover_startup(mut ctl: isocast.control.Controller, roots: Vec<str>, active: str)
+    needs { mediaio.Storage, Host } {
+    let folders: Vec<str> = []
+    if !active.is_empty() { folders.push(active.clone()) }
+    for r in roots {
+        if !r.is_empty() && !folders.contains(r) { folders.push(r.clone()) }
+    }
+    let budget = RecoveryBudget {}
+    for dir in folders { recover_dir(mut ctl, dir, true, false, mut budget) }
+    sort_interrupted(mut ctl)
+}
+
+priv fn unpublished_media(path: str, ext: str) -> bool needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let header = [0u8; 64]
+    let got = mediaio.Storage.read_at(fd, 0, mut header) ?? 0
+    if ext == "mkv" {
+        return got >= 16 && mkv.is_live_mkv_prefix(header[0..got])
+    }
+    if got < 60 { return false }
+    if !mp4.is_isw2_header(header[0..got]) && !mp4.is_isoc_header(header[0..got]) { return false }
+    let n = mediaio.Storage.size(fd) ?? return false
+    !mp4_has_published_moov(fd, n, header[0..got])
+}
+
+priv fn make_isw2_bytes(container: mp4.Container, frags: u64) -> Vec<u8> fails { mp4.Error } {
+    let ops: Vec<mp4.IoOp> = []
+    let video = mp4.video_entry(.H264, 640, 360, [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67], mp4.Options.default())?
+    let audio = mp4.aac_entry(container, 2)?
+    let tracks: Vec<mp4.Track> = [
+        mp4.Track { video: true, entry: video, timescale: 48000, skip: 0, fragment_shift: 2112 },
+        mp4.Track { video: false, entry: audio, timescale: 48000, skip: 2112, fragment_shift: 0 },
+    ]
+    let movie = mp4.begin(.Isw2, container, 3_800_000_000, move tracks, mut ops)?
+    for f in 0..frags {
+        for j in 0u64..3u64 {
+            let slot = f * 3 + j
+            let _ = movie.push_sample(mp4.SampleMeta { track_id: 1, payload_id: 0, len: 16, dts: slot * 1600, duration: 1600, sync: j == 0, cto: 0, epoch: 0 }, mut ops)?
+        }
+        for a in 0u64..5u64 {
+            let idx = f * 5 + a
+            let _ = movie.push_sample(mp4.SampleMeta { track_id: 2, payload_id: 1, len: 8, dts: idx * 1024, duration: 1024, sync: true, cto: 0, epoch: 0 }, mut ops)?
+        }
+        movie.flush_fragment(mut ops)?
+    }
+    let disk: Vec<u8> = []
+    for op in ops {
+        match op {
+            .WriteAt(at, bytes) => {
+                let end = at + bytes.len()
+                if end > disk.len() { disk.resize_u8(end, 0) }
+                disk.copy_from_slice(at, bytes.view_of(), 0, bytes.len())
+            },
+            .WritePayloadRef(at, _, len) => {
+                let end = at + len.to_u64()
+                if end > disk.len() { disk.resize_u8(end, 0) }
+            },
+            .Barrier | .FullSync => {},
+        }
+    }
+    disk
+}
+
+priv fn make_mkv_bytes(frames: i64) -> Vec<u8> fails { mkv.Error } {
+    let ops: Vec<mkv.IoOp> = []
+    let video = mkv.Track { codec: .H264, codec_private: [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67],
+        width: 640, height: 360, default_duration_ns: 33_333_333 }
+    let audio = mkv.Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2,
+        sample_rate: 48000, codec_delay_ns: 44_000_000 }
+    let w = mkv.begin(mkv.Config { writing_app: "Isocast", max_cluster_ms: 500, barrier_per_cluster: true }, [video, audio], mut ops)?
+    for i in 0i64..frames {
+        let pts = i * 33_333_333
+        w.push_sample(mkv.SampleMeta { track_id: 1, len: 10, payload_id: 0, dts_ns: pts, pts_ns: pts,
+            duration_ns: 33_333_333, sync: i % 3 == 0 }, mut ops)?
+        let apts = i * 21_333_333
+        w.push_sample(mkv.SampleMeta { track_id: 2, len: 8, payload_id: 1, dts_ns: apts, pts_ns: apts,
+            duration_ns: 21_333_333, sync: true }, mut ops)?
+    }
+    let disk: Vec<u8> = []
+    for op in ops {
+        match op {
+            .WriteAt(at, bytes) => {
+                let end = at + bytes.len()
+                if end > disk.len() { disk.resize_u8(end, 0) }
+                disk.copy_from_slice(at, bytes.view_of(), 0, bytes.len())
+            },
+            .WritePayloadRef(at, _, len) => {
+                let end = at + len.to_u64()
+                if end > disk.len() { disk.resize_u8(end, 0) }
+            },
+            .Barrier | .FullSync => {},
+        }
+    }
+    disk
 }
 
 test "interrupted custom movies warn on unrecognized media without modifying it" {
@@ -221,20 +1354,138 @@ test "interrupted custom movies warn on unrecognized media without modifying it"
     }
 }
 
-priv fn unpublished(path: str) -> bool needs { mediaio.Storage } {
-    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly }) ?? return false
-    defer { mediaio.Storage.close(move fd) ?? () }
-    let header = [0u8; 60]
-    if (mediaio.Storage.read_at(fd, 0, mut header) ?? 0) < 60 { return false }
-    let p = std.bytes.load_u32_be(header, 0).to_u64()
-    if (p != 24 && p != 36) || !std.bytes.eq(header[p-4..p], b"isw2") { return false }
-    if std.bytes.load_u32_be(header, p) != 1 || !std.bytes.eq(header[p+4..p+8], b"mdat") { return true }
-    let size = std.bytes.load_u64_be(header, p+8)
-    let n = mediaio.Storage.size(fd) ?? return false
-    if n < 60 || size < 16 || size > n-8-p { return true }
-    let tail = [0u8; 8]
-    if (mediaio.Storage.read_at(fd, p+size, mut tail) ?? 0) != 8 { return true }
-    !std.bytes.eq(tail[4..8], b"moov") || std.bytes.load_u32_be(tail, 0).to_u64() != n-p-size
+test "recovery populates frames, durations, stopped_at, extra canvases, MKV and stays idempotent" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/takes/2026-12-31 Untitled"
+        let mp4_bytes = make_isw2_bytes(.Mov, 3) ?? { assert false; return }
+        let mkv_bytes = make_mkv_bytes(6) ?? { assert false; return }
+        mediaio.Storage.write_atomic("$dir/.isocast-project.json", b"{\"version\":1,\"id\":\"p1\",\"prefix\":\"2026-12-31\"}", 0o600)?
+        mediaio.Storage.write_atomic("$dir/program.mov", mp4_bytes.view_of(), 0o600)?
+        mediaio.Storage.write_atomic("$dir/vertical-program.mkv", mkv_bytes.view_of(), 0o600)?
+        let raw = r#"{"version":1,"session":"p1","folder":"/takes/2026-12-31 Untitled","take_index":1,"setup":"show","status":"recording","started_at":"2026-12-31T12:00:00Z","stopped_at":null,"host_time_ns":100,"duration_seconds":null,"files":[{"path":"program.mov","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":null,"duration_seconds":null,"frames":999,"dropped_frames":7,"audio_dropouts":2},{"path":"vertical-program.mkv","source":"vertical-program","kind":"canvas","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":0.0,"duration_seconds":null,"frames":null,"dropped_frames":null,"audio_dropouts":null}],"pauses":[{"start_seconds":0.1,"end_seconds":null,"time_seconds":0.1,"recoverable_seconds_at_pause":null}],"errors":[],"warnings":[]}"#
+        let path = "$dir/take-1.session.json"
+        atomic(path, raw)?
+        recover_folder(mut ctl, "/takes", true)
+        assert ctl.interrupted.len() == 1
+        assert isocast.proto.get(ctl.interrupted[0], "newly_detected").as_bool() == .Some(true)
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert isocast.proto.text(rec, "status", "") == "interrupted"
+        assert !isocast.proto.get(rec, "stopped_at").is_null()
+        assert isocast.proto.get(rec, "duration_seconds").as_f64() is .Some(sd) && sd > 0.25
+        let files = isocast.proto.items(isocast.proto.get(rec, "files"))
+        assert files.len() == 2
+        assert isocast.proto.get(files[0], "frames").as_u64() == .Some(9)
+        assert isocast.proto.get(files[0], "dropped_frames").is_null()
+        assert isocast.proto.get(files[0], "audio_dropouts").is_null()
+        assert isocast.proto.get(files[1], "frames").as_u64() == .Some(6)
+        assert isocast.proto.get(files[1], "duration_seconds").as_f64() is .Some(md) && (md - 0.200).abs() < 0.005
+        let errs = isocast.proto.strings(isocast.proto.get(rec, "errors"))
+        assert errs.any { e => e.contains("ended while paused") }
+        assert errs.any { e => e.contains("program.mov: indexed media verified") }
+        assert errs.any { e => e.contains("vertical-program.mkv: indexed media verified") }
+        // Second startup changes nothing and flips newly_detected to false.
+        let saved_json = read_bounded_regular(path, MAX_MANIFEST_BYTES) ?? ""
+        let mov_after = mediaio.SimControl.crash_snapshot("$dir/program.mov", [])?
+        let mkv_after = mediaio.SimControl.crash_snapshot("$dir/vertical-program.mkv", [])?
+        let ctl2 = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        recover_folder(mut ctl2, "/takes", true)
+        assert ctl2.interrupted.len() == 1
+        assert isocast.proto.get(ctl2.interrupted[0], "newly_detected").as_bool() == .Some(false)
+        assert (read_bounded_regular(path, MAX_MANIFEST_BYTES) ?? "") == saved_json
+        assert mediaio.SimControl.crash_snapshot("$dir/program.mov", [])? == mov_after
+        assert mediaio.SimControl.crash_snapshot("$dir/vertical-program.mkv", [])? == mkv_after
+    }
+}
+
+test "recovery preserves Rust 0.0.19 manifest fields, adopts .final sidecar, and blocks traversal" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/rust/2026-12-31 12-00-00 Untitled"
+        let mp4_bytes = make_isw2_bytes(.Mp4, 2) ?? { assert false; return }
+        mediaio.Storage.write_atomic("$dir/.isocast-project.json", b"{\"version\":1,\"id\":\"20261231-120000\",\"prefix\":\"2026-12-31 12-00-00\"}", 0o600)?
+        mediaio.Storage.write_atomic("$dir/2026-12-31 12-00-00 bars.mp4", mp4_bytes.view_of(), 0o600)?
+        mediaio.Storage.write_atomic("/rust/victim.mp4", b"untouched", 0o600)?
+        let rust_manifest = r#"{"version":1,"setup":"isolated","status":"recording","started_at":"2026-12-31T12:00:00Z","host_time_ns":42,"duration_seconds":null,"files":[{"path":"2026-12-31 12-00-00 bars.mp4","source":"bars","kind":"test_pattern","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":0.0,"duration_seconds":null,"frames":null,"frames_captured":50,"repeated_frames":0,"dropped_frames":0,"audio_dropouts":0,"encoder":{"admission":"planned","backend":"openh264"}},{"path":"../victim.mp4","source":"bad","kind":"camera","width":640,"height":360,"fps":30,"audio":[]}],"cameras":{"cam":{"device_id":"d1"}},"errors":[]}"#
+        let mpath = "$dir/2026-12-31 12-00-00.session.json"
+        atomic(mpath, rust_manifest)?
+        // Separate take with a valid `.final` complete sidecar must adopt it and NOT become interrupted.
+        let complete_live = r#"{"version":1,"setup":"isolated","status":"recording","started_at":"2026-12-31T12:01:00Z","host_time_ns":99,"duration_seconds":null,"files":[],"errors":[]}"#
+        let complete_final = r#"{"version":1,"setup":"isolated","status":"complete","started_at":"2026-12-31T12:01:00Z","host_time_ns":99,"duration_seconds":2.0,"files":[],"errors":[]}"#
+        let cpath = "$dir/2026-12-31 12-01-00.session.json"
+        atomic(cpath, complete_live)?
+        atomic("$cpath.final", complete_final)?
+        recover_folder(mut ctl, "/rust", true)
+        assert ctl.interrupted.len() == 1
+        assert isocast.proto.text(ctl.interrupted[0], "manifest", "") == mpath
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert !obj_has(rec, "session") && !obj_has(rec, "folder") && !obj_has(rec, "take_index")
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(rec, "cameras"), "cam"), "device_id", "") == "d1"
+        let files = isocast.proto.items(isocast.proto.get(rec, "files"))
+        assert isocast.proto.get(files[0], "frames").as_u64() == .Some(6)
+        assert !obj_has(files[0], "frames_captured")
+        assert isocast.proto.text(isocast.proto.get(files[0], "encoder"), "backend", "") == "openh264"
+        assert isocast.proto.get(files[1], "frames").is_null()
+        assert mediaio.SimControl.crash_snapshot("/rust/victim.mp4", [])? == b"untouched"
+        assert isocast.proto.text(std.json.Value.parse(read_bounded_regular(cpath, MAX_MANIFEST_BYTES) ?? "") ?? .Null, "status", "") == "complete"
+    }
+}
+
+test "status.interrupted strips unknown fields, trims during insert, and skips finalized rescans" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/r2/2026-12-31 Untitled"
+        mediaio.Storage.write_atomic("$dir/.isocast-project.json", b"{\"version\":1,\"id\":\"p2\",\"prefix\":\"2026-12-31\"}", 0o600)?
+        // Plant an already-finalized isw2 movie with a trailing free box and a complete manifest.
+        let mp4_bytes = make_isw2_bytes(.Mov, 2) ?? { assert false; return }
+        let plan = mp4.scan_and_repair(mp4_bytes.view_of()) ?? { assert false; return }
+        for op in plan.ops {
+            if op is .WriteAt(off, bytes) {
+                let end = off + bytes.len()
+                if end > mp4_bytes.len() { mp4_bytes.resize_u8(end, 0) }
+                mp4_bytes.copy_from_slice(off, bytes.view_of(), 0, bytes.len())
+            }
+        }
+        mp4_bytes.push_u32_be(16); mp4_bytes.push_str("free"); mp4_bytes.resize_u8(mp4_bytes.len() + 8, 0)
+        mediaio.Storage.write_atomic("$dir/done.mov", mp4_bytes.view_of(), 0o600)?
+        let complete_m = r#"{"version":1,"session":"p2","folder":"/r2/2026-12-31 Untitled","take_index":1,"setup":"show","status":"complete","started_at":"2026-12-31T10:00:00Z","stopped_at":"2026-12-31T10:01:00Z","host_time_ns":1,"duration_seconds":0.2,"files":[{"path":"done.mov","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"duration_seconds":0.2,"frames":6}],"errors":[],"warnings":[]}"#
+        atomic("$dir/take-1.session.json", complete_m)?
+        // Also plant a trailing-box orphan movie with no manifest.
+        mediaio.Storage.write_atomic("$dir/orphan-trailing.mov", mp4_bytes.view_of(), 0o600)?
+        // Plant a recording manifest with unknown fields on top-level and inside files[].
+        let live_bytes = make_isw2_bytes(.Mp4, 2) ?? { assert false; return }
+        mediaio.Storage.write_atomic("$dir/take-2-program.mp4", live_bytes.view_of(), 0o600)?
+        let with_unknown = r#"{"version":1,"session":"p2","folder":"/r2/2026-12-31 Untitled","take_index":2,"setup":"show","status":"recording","started_at":"2026-12-31T11:00:00Z","stopped_at":null,"host_time_ns":2,"duration_seconds":null,"secret_ext":"keep-on-disk-only","files":[{"path":"take-2-program.mp4","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"private_tag":123}],"errors":[],"warnings":[]}"#
+        atomic("$dir/take-2.session.json", with_unknown)?
+        recover_folder(mut ctl, "/r2", true)
+        assert ctl.interrupted.len() == 1
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        // Unknown fields stripped from status.interrupted...
+        assert !obj_has(rec, "secret_ext")
+        let sfiles = isocast.proto.items(isocast.proto.get(rec, "files"))
+        assert sfiles.len() == 1 && !obj_has(sfiles[0], "private_tag")
+        assert isocast.proto.get(sfiles[0], "frames").as_u64() == .Some(6)
+        // ...but preserved on disk!
+        let disk_doc = std.json.Value.parse(read_bounded_regular("$dir/take-2.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+        assert isocast.proto.text(disk_doc, "secret_ext", "") == "keep-on-disk-only"
+        let dfiles = isocast.proto.items(isocast.proto.get(disk_doc, "files"))
+        assert isocast.proto.get(dfiles[0], "private_tag").as_u64() == .Some(123)
+        // Both complete movie and orphan with trailing box stayed byte-identical.
+        assert mediaio.SimControl.crash_snapshot("$dir/done.mov", [])? == mp4_bytes
+        assert mediaio.SimControl.crash_snapshot("$dir/orphan-trailing.mov", [])? == mp4_bytes
+        // Second launch uses fast_is_finalized (zero deep scans) and stays byte-identical.
+        let ctl2 = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let b2 = RecoveryBudget {}
+        recover_dir(mut ctl2, "/r2", true, false, mut b2)
+        assert b2.deep_scans == 0 && ctl2.interrupted.len() == 1
+        assert isocast.proto.get(ctl2.interrupted[0], "newly_detected").as_bool() == .Some(false)
+        // Trimming during upsert never exceeds MAX_INTERRUPTED_LIST.
+        for i in 0u64..30u64 {
+            let fake = std.json.Value.parse("{\"version\":1,\"status\":\"interrupted\",\"started_at\":\"2026-12-31T12:00:${i}Z\",\"files\":[],\"errors\":[]}") ?? .Null
+            upsert_interrupted(mut ctl2, "/r2/m-$i.session.json", false, fake)
+            assert ctl2.interrupted.len() <= MAX_INTERRUPTED_LIST
+        }
+    }
 }
 
 // Estimate the whole take, including isolated files and secondary canvases.
@@ -296,6 +1547,39 @@ priv fn preflight(mut ctl: isocast.control.Controller, setup: isocast.proto.Setu
     if vol.avail_bytes.to_f64() < reserve + std.num.max(16777216.0, seconds*rate) {
         fail fault("recording.keep_free_gb: insufficient space to finish the requested recording and retain the reserve")
     }
-    recover_folder(mut ctl, dir, true)
+    let budget = RecoveryBudget {}
+    recover_dir(mut ctl, dir, true, true, mut budget)
+    sort_interrupted(mut ctl)
     reserve
+}
+
+test "recovery skips manifests over 1000 file rows and does not starve newly crashed takes" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/r2b"
+        let many: Vec<std.json.Value> = []
+        for i in 0u64..1001u64 {
+            many.push(isocast.proto.object([("path", isocast.proto.string("f-$i.mov")), ("source", isocast.proto.string("s")),
+                ("kind", isocast.proto.string("iso")), ("width", isocast.proto.value(640u64)),
+                ("height", isocast.proto.value(360u64)), ("fps", isocast.proto.value(30u64)), ("audio", isocast.proto.array([]))]))
+        }
+        let big = isocast.proto.object([("version", isocast.proto.value(1u64)), ("setup", isocast.proto.string("show")),
+            ("status", isocast.proto.string("recording")), ("started_at", isocast.proto.string("2026-12-31T10:00:00Z")),
+            ("host_time_ns", isocast.proto.value(1u64)), ("files", isocast.proto.array(many)), ("errors", isocast.proto.array([]))]).encode()
+        atomic("$dir/huge.session.json", big)?
+        let live_bytes = make_isw2_bytes(.Mp4, 2) ?? { assert false; return }
+        mediaio.Storage.write_atomic("$dir/program.mp4", live_bytes.view_of(), 0o600)?
+        let live_m = r#"{"version":1,"setup":"show","status":"recording","started_at":"2026-12-31T11:00:00Z","host_time_ns":2,"files":[{"path":"program.mp4","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}]}],"errors":[],"warnings":[]}"#
+        atomic("$dir/take-1.session.json", live_m)?
+        // Exhaust deep_scans budget before calling recover_dir: newly crashed take must still recover!
+        let b = RecoveryBudget { deep_scans: MAX_DEEP_SCANS }
+        recover_dir(mut ctl, dir, false, false, mut b)
+        assert (read_bounded_regular("$dir/huge.session.json", MAX_MANIFEST_BYTES) ?? "") == big
+        assert ctl.interrupted.len() == 1
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert isocast.proto.text(rec, "status", "") == "interrupted"
+        let files = isocast.proto.items(isocast.proto.get(rec, "files"))
+        assert isocast.proto.get(files[0], "frames").as_u64() == .Some(6)
+        assert isocast.proto.strings(isocast.proto.get(rec, "warnings")).is_empty()
+    }
 }

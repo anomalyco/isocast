@@ -93,17 +93,112 @@ priv fn stream_secret(s: Server, canvas: str, id: str, st: isocast.proto.Stream)
     upgraded(s, account, old)?
 }
 
+priv fn canvas_dest_specs(setup: isocast.proto.Setup, canvas_id: str) -> Vec<(str, isocast.proto.Stream)> {
+    let out: Vec<(str, isocast.proto.Stream)> = []
+    if canvas_id == "main" {
+        let st_raw = isocast.proto.get(setup.raw, "stream")
+        if st_raw.is_object() {
+            out.push(("main", setup.stream.clone()))
+            for extra in isocast.proto.items(isocast.proto.get(st_raw, "destinations")) {
+                let did = isocast.proto.text(extra, "id", "")
+                if did.is_empty() || did == "main" { continue }
+                let row = stream_row(st_raw, extra)
+                out.push((did, isocast.proto.stream(row, setup.canvas)))
+            }
+        }
+        return out
+    }
+    for c in setup.canvases {
+        if c.id != canvas_id { continue }
+        let st_raw = isocast.proto.get(extra_canvas(setup.raw, c.id), "stream")
+        if st_raw.is_object() {
+            out.push(("main", isocast.proto.stream(st_raw, c)))
+            for extra in isocast.proto.items(isocast.proto.get(st_raw, "destinations")) {
+                let did = isocast.proto.text(extra, "id", "")
+                if did.is_empty() || did == "main" { continue }
+                let row = stream_row(st_raw, extra)
+                out.push((did, isocast.proto.stream(row, c)))
+            }
+        }
+        break
+    }
+    out
+}
+
+priv fn stream_keys_sig(s: Server) -> str {
+    let main_raw = isocast.proto.get(s.ctl.setup.raw, "stream")
+    // Include raw stream.service, stream.server and stream.destinations so
+    // any edit that causes install() to clear c.keys invalidates this cache.
+    let parts: Vec<str> = [
+        "main:main:${s.ctl.setup.stream.service}:${s.ctl.setup.stream.server}:${current_account(s)}",
+        "main:dests:${isocast.proto.get(main_raw, "destinations").encode()}",
+    ]
+    if main_raw.is_object() {
+        for (did, spec) in canvas_dest_specs(s.ctl.setup, "main") {
+            if did == "main" { continue }
+            parts.push("main:$did:${isocast.control.key_account(spec.service, spec.server)}")
+        }
+    }
+    for c in s.ctl.setup.canvases {
+        let c_raw = isocast.proto.get(extra_canvas(s.ctl.setup.raw, c.id), "stream")
+        parts.push("${c.id}:raw:${c_raw.encode()}")
+        for (did, spec) in canvas_dest_specs(s.ctl.setup, c.id) {
+            parts.push("${c.id}:$did:${isocast.control.key_account(spec.service, spec.server)}")
+        }
+    }
+    std.text.join(parts, "|")
+}
+
 priv fn sync_key(mut s: Server) needs { std.sys.Fs, secrets.Secrets } {
+    if s.env_key { return }
     let account = current_account(s)
-    if s.env_key || s.account == account { return }
+    let sig = stream_keys_sig(s)
+    if s.account == account && s.keys_sig == sig { return }
     s.key.wipe()
-    s.ctl.keys = [k.clone() for k in s.ctl.keys if k != "main"]
+    s.ctl.keys = []
+    let all_ok = true
     // Never cache a failed read as a miss. A later control request can
     // refresh status after unlock; publishing always reads independently.
-    let saved = stream_secret(s, "main", "main", s.ctl.setup.stream) ?? { s.account = ""; return }
-    s.account = account
-    s.key = saved ?? secrets.Secret.new([])
-    if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
+    match try stream_secret(s, "main", "main", s.ctl.setup.stream) {
+        .Ok(saved) => {
+            s.account = account
+            s.key = saved ?? secrets.Secret.new([])
+            if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
+        },
+        .Err(_) => {
+            s.account = ""
+            all_ok = false
+        },
+    }
+    for (did, spec) in canvas_dest_specs(s.ctl.setup, "main") {
+        if did == "main" { continue }
+        match try stream_secret(s, "main", did, spec) {
+            .Ok(saved) => {
+                if saved is .Some(sec) {
+                    let has = !sec.expose().is_empty()
+                    sec.wipe()
+                    if has && !s.ctl.keys.contains(did) { s.ctl.keys.push(did.clone()) }
+                }
+            },
+            .Err(_) => { all_ok = false },
+        }
+    }
+    for c in s.ctl.setup.canvases {
+        for (did, spec) in canvas_dest_specs(s.ctl.setup, c.id) {
+            match try stream_secret(s, c.id, did, spec) {
+                .Ok(saved) => {
+                    if saved is .Some(sec) {
+                        let has = !sec.expose().is_empty()
+                        sec.wipe()
+                        let tag = "${c.id}:$did"
+                        if has && !s.ctl.keys.contains(tag) { s.ctl.keys.push(tag) }
+                    }
+                },
+                .Err(_) => { all_ok = false },
+            }
+        }
+    }
+    s.keys_sig = if all_ok { sig } else { "" }
 }
 
 // The process override is explicit and applies to every destination, as in
