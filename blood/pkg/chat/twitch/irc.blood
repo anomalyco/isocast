@@ -4,7 +4,7 @@ namespace chat.twitch
 pub enum Error { InvalidLogin, InvalidChannel, InvalidMessage, Backpressure, InvalidFrame, TooLarge }
 
 /// On Gap or Reconnect the host must clear every joined room before resuming.
-pub enum IrcEvent { Event(chat.Event), Reconnect, Notice { auth_failed: bool }, Gap }
+pub enum IrcEvent { Event(chat.Event), Welcome, Joined(str), Suspended(str), Reconnect, Notice { auth_failed: bool }, Gap }
 
 priv const CAP: str = "CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership\r\n"
 priv const MAX_LINE: u64 = 16384
@@ -141,6 +141,7 @@ priv fn receive(mut c: IrcClient, line: str) {
         nick = std.text.next_field(cmd, "!", mut start) ?? ""
         cmd = word(line, mut at)
     }
+    if cmd == "001" { emit(mut c, .Welcome); return }
     if cmd == "RECONNECT" { emit(mut c, .Reconnect); return }
     if cmd == "PING" {
         let arg = if at < line.len() { line[at..line.len()].clone() } else { "" }
@@ -153,6 +154,14 @@ priv fn receive(mut c: IrcClient, line: str) {
     while at < line.len() && line.byte(at) == ' ' { at += 1 }
     if at < line.len() && line.byte(at) == ':' { at += 1 }
     let body = if at < line.len() { line[at..line.len()].clone() } else { "" }
+    if cmd == "ROOMSTATE" || (cmd == "NOTICE" && tag(tags, "msg-id") == "msg_channel_suspended") {
+        let channel = room.strip_prefix("#") ?? return
+        if valid_id(channel) {
+            if cmd == "ROOMSTATE" { emit(mut c, .Joined(channel.ascii_lower_str())) }
+            else { emit(mut c, .Suspended(channel.ascii_lower_str())) }
+        }
+        return
+    }
     if cmd == "NOTICE" {
         let auth_failed = tag(tags, "msg-id") == "login_authentication_failed"
             || body.starts_with("Login authentication failed") || body.starts_with("Improperly formatted auth")
@@ -162,6 +171,7 @@ priv fn receive(mut c: IrcClient, line: str) {
     }
     let channel = room.strip_prefix("#") ?? return
     if !valid_id(channel) { return }
+    channel = channel.ascii_lower_str()
     let ts_ms = std.num.parse_u64(tag(tags, "tmi-sent-ts")) ?? 0
     if cmd == "CLEARMSG" {
         let id = tag(tags, "target-msg-id")
@@ -329,4 +339,15 @@ test "IRC fuzz" (seed: u64, mut t: std.Tape) {
     for _ in 0..t.pick(80) { c.on_recv([t.pick(256).to_u8()]) }
     c.on_recv("\r\nPING :$seed\r\n")
     assert c.take_tx().to_str()?.ends_with("PONG :$seed\r\n")
+}
+
+test "only an IRC command confirms the exact room or reports suspension" {
+    let c = IrcClient.new()
+    c.on_recv(":tmi 001 nick :welcome\r\n")
+    assert c.poll_event() is .Some(.Welcome)
+    c.on_recv(":tmi NOTICE #room :fake ROOMSTATE #room\r\n@room-id=1 :tmi ROOM")
+    assert c.poll_event() is .Some(.Notice { .. }) && c.poll_event().is_none()
+    c.on_recv("STATE #Room1\r\n@msg-id=msg_channel_suspended :tmi NOTICE #Room :unavailable\r\n")
+    assert c.poll_event() is .Some(.Joined(name)) && name == "room1"
+    assert c.poll_event() is .Some(.Suspended(name)) && name == "room"
 }

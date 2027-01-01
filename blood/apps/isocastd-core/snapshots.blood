@@ -1,0 +1,657 @@
+namespace isocastd_core
+
+// The shared controller knows the original width and main/vertical forms.
+// Keep its authorization and validation path; the workspace resolves canvas
+// names and uses the original request, including the Rust frame spellings.
+priv fn snapshot_check(req: isocast.proto.Request) -> isocast.proto.Request {
+    let check = req.clone()
+    if isocast.proto.get(req.params, "canvas").is_str() {
+        check.params = assigned(check.params, "canvas", isocast.proto.string("main"))
+    }
+    if req.method == "frame" && req.params.is_object() {
+        let p = req.params
+        let width = isocast.proto.get(p, "max_width")
+        if isocast.proto.get(p, "width").is_null() {
+            check.params = isocast.proto.merge_patch(check.params, isocast.proto.object([("width", width), ("max_width", .Null)]))
+        }
+        // Rust clients include these hints. Capture at the next media tick;
+        // the platform encoder owns JPEG quality. Leave ill-typed fields in
+        // the request so the protocol validator rejects them.
+        let after = isocast.proto.get(p, "after")
+        let quality = isocast.proto.get(p, "quality")
+        let fps = isocast.proto.get(p, "fps")
+        if (after.is_null() || after.as_u64().is_some()) && (quality.is_null() || quality.as_f64().is_some()) &&
+            (fps.is_null() || (fps.as_u64() is .Some(n) && n <= 4294967295)) {
+            check.params = isocast.proto.merge_patch(check.params, isocast.proto.object([("after", .Null), ("quality", .Null), ("fps", .Null)]))
+        }
+    }
+    check
+}
+
+priv fn snapshot_layout(row: std.json.Value, canvas: str) -> std.json.Value {
+    if canvas.is_empty() { return .Null }
+    if canvas == "vertical" { return isocast.proto.get(row, "vertical") }
+    isocast.proto.get(isocast.proto.get(row, "canvases"), canvas)
+}
+
+priv struct SnapView {
+    canvas: str = "", scene: str = "", source: str = "", preview: bool = false, program: bool = false,
+}
+
+priv fn snapshot_view(setup: isocast.proto.Setup, p: std.json.Value, jpeg: bool)
+    -> SnapView fails { isocast.proto.RpcError } {
+    let v = SnapView { canvas: isocast.proto.text(p, "canvas", "main"),
+        preview: isocast.proto.flag(p, "preview", false), source: isocast.proto.text(p, "source", "") }
+    let name = isocast.proto.text(p, if jpeg { "target" } else { "scene" }, if jpeg { "program" } else { "" })
+    if jpeg && name == "vertical" && !(setup.sources.any { src => src.id == name }) { name = "vertical-program" }
+    for c in setup.canvases {
+        let tail = name.strip_prefix("${c.id}-") ?? continue
+        if !tail.starts_with("scene:") && !(jpeg && (tail == "program" || tail == "preview")) { continue }
+        if v.canvas != "main" && v.canvas != c.id { fail isocast.proto.invalid("canvas: conflicting target") }
+        v.canvas = c.id.clone()
+        name = tail.clone()
+        break
+    }
+    if v.canvas == "main" { v.canvas = "" }
+    else if !(setup.canvases.any { c => c.id == v.canvas }) { fail isocast.proto.invalid("canvas: unknown canvas") }
+    if jpeg || name.starts_with("scene:") {
+        if (try name.strip_prefix("scene:")) is .Ok(id) {
+            if id.is_empty() { fail isocast.proto.invalid("target: expected scene:ID") }
+            v.scene = id.clone()
+        } else if name == "preview" { v.preview = true }
+        else if name != "program" {
+            if name.is_empty() { fail isocast.proto.invalid("target: expected program, preview, scene:ID or a source") }
+            v.source = name
+        }
+    } else { v.scene = name }
+    if !v.source.is_empty() && !v.scene.is_empty() { fail isocast.proto.invalid("snapshot: give a source or a scene, not both") }
+    v.program = v.scene.is_empty() && v.source.is_empty() && !v.preview
+    v
+}
+
+// The media graph's viewer count has at most 512 real viewers. Reserve the
+// top two bits: SNAP_VIEWER keeps the loop ticking while requests wait;
+// SNAP_ONLY marks an engine started solely for PNG snapshots so it opens
+// no audio and restricts capture, browser, picture and ingress inputs to
+// snapshot_refs.
+priv const SNAP_VIEWER: u32 = 2147483648
+priv const SNAP_ONLY: u32 = 1073741824
+priv const REAL_VIEWERS: u32 = 1073741823
+priv const FRAME_IDLE_MS: u64 = 15000
+priv const SNAP_CLIENT_MAX: u64 = 4
+
+// True when a recording, stream, hold, projector, monitor or shared feed
+// owns the engine (not merely snapshots or the idle frame keep-alive).
+priv fn engine_owned(s: Server) -> bool {
+    (s.demand.watching & REAL_VIEWERS) != 0 || s.pinned || s.ctl.session.is_some() ||
+        s.demand.broadcast || s.demand.portrait || s.demand.replaying || retained(s)
+}
+
+// True when the full media graph is needed (anything other than idle PNG
+// snapshots: an owned engine, the post-frame keep-alive or a frame request).
+priv fn full_engine_wanted(s: Server) -> bool {
+    engine_owned(s) || s.idle_until != 0 || (s.snap_queue.any { j => j.request.jpeg })
+}
+
+// True when the engine is already running or starting with its full inputs.
+priv fn engine_full_running(s: Server) -> bool {
+    full_engine_wanted(s) || (s.demand.running && (s.demand.watching & SNAP_ONLY) == 0)
+}
+
+// Only start the media loop in full mode when it is actually wanted to run
+// and not restricted to PNG snapshots (a cancelled idle snapshot must not
+// start full inputs).
+priv fn initial_full_mode(d: Demand) -> bool {
+    d.running && (d.watching & SNAP_ONLY) == 0
+}
+
+priv fn sync_snap_demand(mut s: Server) {
+    let real = s.demand.watching & REAL_VIEWERS
+    let has_snaps = !s.snap_queue.is_empty()
+    let snap_only = has_snaps && !full_engine_wanted(s) &&
+        (!s.demand.running || (s.demand.watching & SNAP_ONLY) != 0)
+    let bits = (if has_snaps { SNAP_VIEWER } else { 0u32 }) | (if snap_only { SNAP_ONLY } else { 0u32 })
+    s.demand.watching = real | bits
+    let want = s.pinned || s.ctl.session.is_some() || s.demand.broadcast ||
+        (!s.ctl.shutdown_requested && (s.idle_until != 0 || retained(s) ||
+            s.demand.watching != 0 || s.demand.portrait || s.demand.replaying))
+    s.demand.running = want
+    if !want && s.ctl.engine_state is .Running { s.ctl.engine_state = .Stopping }
+    else if want && s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Running }
+}
+
+priv fn source_row(setup: isocast.proto.Setup, id: str) -> std.json.Value {
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id { return row.clone() }
+    }
+    .Null
+}
+
+priv fn source_enabled(setup: isocast.proto.Setup, id: str) -> bool {
+    let row = source_row(setup, id)
+    !row.is_null() && isocast.proto.flag(row, "enabled", true)
+}
+
+priv fn source_has_video(src: isocast.proto.Source, row: std.json.Value) -> bool {
+    match src.kind {
+        "camera" | "display" | "window" | "browser" | "srt" | "whip" |
+        "image" | "slideshow" | "chat" | "test_pattern" | "ramp10" | "solid" | "color" | "text" => true,
+        "media" => {
+            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+            !files.is_empty() && !files[0].ascii_lower_str().ends_with(".wav")
+        },
+        _ => false,
+    }
+}
+
+priv fn live_capture_kind(kind: str) -> bool {
+    kind is "camera" | "display" | "window"
+}
+
+// Sources referenced by scenes, canvas layouts, Cover, enabled source masks
+// or enabled ISOs: the set a running engine actually feeds.
+priv fn used_video_sources(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        picture_refs(isocast.proto.get(setup.raw, key), 0, mut ids)
+    }
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) { let _ = ids.insert(id.clone()) }
+    }
+    for src in setup.sources { if src.iso { let _ = ids.insert(src.id.clone()) } }
+    let added = true
+    let round = 0u32
+    while added && round < 8 {
+        added = false
+        round += 1
+        for src in setup.sources {
+            if !ids.contains(src.id) { continue }
+            let before = ids.len()
+            snapshot_mask_refs(setup, src.filters, mut ids)
+            if ids.len() > before { added = true }
+        }
+    }
+    ids
+}
+
+priv fn engine_runs_video(setup: isocast.proto.Setup, src: isocast.proto.Source, row: std.json.Value) -> bool {
+    if !source_has_video(src, row) || !isocast.proto.flag(row, "enabled", true) { return false }
+    if live_capture_kind(src.kind) { return screen_used(setup, src) }
+    used_video_sources(setup).contains(src.id)
+}
+
+// View-only remote peers have `frame` but not `snapshot`. Raw source JPEGs
+// bypass crop and mask filters, so refuse them for view-only remote callers.
+priv fn remote_viewer(s: Server, client_idx: u64) -> bool {
+    if !s.clients[client_idx].remote { return false }
+    let .Some(access) = s.clients[client_idx].access else { return true }
+    !access.may_call(s.remote.db, "snapshot", .MethodOnly)
+}
+
+priv fn snap_needs_srt(s: Server) -> bool {
+    let srt_id = s.ingress.bindings[0].source_id
+    if srt_id.is_empty() || s.ctl.cover.on { return false }
+    for j in s.snap_queue {
+        if snapshot_refs(s.ctl.setup, j.request, s.demand).contains(srt_id) { return true }
+    }
+    false
+}
+
+priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request, jpeg: bool)
+    -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    let p = req.params
+    let v = snapshot_view(s.ctl.setup, p, jpeg)?
+    let target = if jpeg { isocast.proto.text(p, "target", "program") } else { isocast.proto.text(p, "scene", "") }
+    let ambiguous = jpeg && !v.canvas.is_empty() && (s.ctl.setup.sources.any { src => src.id == target })
+    if s.ctl.cover.on && !(caller is .LocalPerson { .. }) && (!v.program || ambiguous) {
+        fail isocast.proto.denied("snapshot: refused while covered")
+    }
+    let is_ws = (req.client_id & WS_RPC_BIT) != 0
+    let k = if is_ws {
+        if !ws_target_alive(s, req.client_id) { fail isocast.proto.invalid("snapshot: disconnected") }
+        0u64
+    } else {
+        s.clients.find_index { c => c.fd == req.client_id && !c.drop } ?? fail isocast.proto.invalid("snapshot: disconnected")
+    }
+    if jpeg && !v.source.is_empty() && !is_ws && remote_viewer(s, k) {
+        fail isocast.proto.denied("frame: view-only callers may not fetch raw source pictures")
+    }
+    if !v.source.is_empty() {
+        let .Some(idx) = (s.ctl.setup.sources.find_index { src => src.id == v.source }) else {
+            fail isocast.proto.invalid(if jpeg { "target: '${v.source}' is not a running video source" } else { "snapshot: unknown source" })
+        }
+        let src = s.ctl.setup.sources[idx]
+        let row = source_row(s.ctl.setup, src.id)
+        if !source_has_video(src, row) {
+            fail isocast.proto.invalid(if jpeg { "target: '${src.id}' is not a running video source (it has no picture)" }
+                else { "snapshot: '${src.id}' is a ${src.kind} source, which has no picture" })
+        }
+        if !isocast.proto.flag(row, "enabled", true) {
+            if jpeg { fail isocast.proto.invalid("target: '${src.id}' is not a running video source (it is turned off)") }
+            fail wrong_state("source '${src.id}' is turned off; set sources[id=${src.id}].enabled = true to take a snapshot of it")
+        }
+        if jpeg {
+            if !engine_runs_video(s.ctl.setup, src, row) {
+                fail isocast.proto.invalid("target: '${src.id}' is not a running video source")
+            }
+            if s.demand.running && (s.inputs.any { r => r.0 == src.id && r.1 == HIDDEN_CAMERA }) {
+                fail isocast.proto.invalid("target: '${src.id}' is not a running video source (off while not shown)")
+            }
+        } else if engine_full_running(s) && live_capture_kind(src.kind) {
+            if !screen_used(s.ctl.setup, src) {
+                let kind_label = if src.kind == "camera" { "cameras" } else { "capture sources" }
+                fail wrong_state("while the live engine runs, $kind_label can only be seen through it, and it doesn't run '${src.id}'")
+            }
+            if src.kind == "camera" && (s.inputs.any { r => r.0 == src.id && r.1 == HIDDEN_CAMERA }) {
+                fail wrong_state("while the live engine runs, cameras can only be seen through it, and '${src.id}' is off while not shown")
+            }
+        }
+    }
+    if s.ctl.cover.on { v.scene = on_air(s.ctl) }
+    else if v.source.is_empty() {
+        if v.scene.is_empty() {
+            v.scene = if v.canvas.is_empty() { s.ctl.scene.clone() } else { canvas_scene(s, v.canvas) }
+            if v.preview {
+                let follows = v.canvas.is_empty() || isocast.proto.flag(extra_canvas(s.ctl.setup.raw, v.canvas), "follow_main", true)
+                let preview = if follows { s.ctl.preview.clone() } else { isocast.proto.text(s.staged, v.canvas, "") }
+                if preview.is_empty() { fail isocast.proto.invalid("snapshot: nothing is staged in preview") }
+                v.scene = preview
+            }
+        }
+        if !(s.ctl.setup.scenes.any { sc => sc.id == v.scene }) { fail isocast.proto.invalid("snapshot: unknown scene") }
+    }
+    let width = isocast.proto.dimension(p, "max_width", isocast.proto.dimension(p, "width", 8192))
+    if width == 0 || width > 8192 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
+    if req.notification { return .Null }
+    if is_ws {
+        let mine = 0u64
+        for j in s.snap_queue { if j.client == req.client_id { mine += 1 } }
+        if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
+    } else {
+        let peer_id = s.clients[k].snap_peer
+        if peer_id != 0 {
+            let mine = 0u64
+            for j in s.snap_queue { if j.client == req.client_id && j.peer == peer_id { mine += 1 } }
+            if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
+        }
+    }
+    if s.snap_queue.len() >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
+    let id = req.id.encode()
+    if id.len() > 4096 || target.len() > 4096 { fail isocast.proto.invalid("snapshot: request id or target too long") }
+    s.snap_next += 1
+    let snap_peer = if is_ws { 0u64 } else {
+        if s.clients[k].snap_peer == 0 { s.clients[k].snap_peer = s.snap_next }
+        s.clients[k].snap_peer
+    }
+    let now = micros()
+    let ms = if jpeg { std.num.min(10000u64, isocast.proto.number(p, "timeout_ms", 1000)) } else { 8000u64 }
+    let settle_ms = if jpeg { std.num.max((ms*4)/5, ms.saturating_sub(200)) } else { ms.saturating_sub(500) }
+    let request = SnapRequest { key: s.snap_next, epoch: s.demand.epoch, covered: s.ctl.cover.on,
+        version: s.demand.version, cover_sig: if s.ctl.cover.on && v.source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" },
+        scene: v.scene.clone(), source: v.source.clone(), canvas: v.canvas.clone(), program: v.program, jpeg,
+        width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000 }
+    if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
+    s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
+        cover_epoch: s.ctl.cover.epoch, target, request })
+    sync_snap_demand(mut s)
+    .Null
+}
+
+priv fn snapshot_valid(s: Server, job: SnapJob) -> bool {
+    job.request.epoch == s.demand.epoch && job.cover_epoch == s.ctl.cover.epoch && job.request.covered == s.ctl.cover.on
+}
+
+priv fn snapshot_version_ok(s: Server, job: SnapJob) -> bool {
+    if s.demand.version == job.request.version { return true }
+    job.request.covered && job.request.source.is_empty() && !job.request.cover_sig.is_empty() &&
+        cover_media_sig(s.ctl.setup) == job.request.cover_sig
+}
+
+priv fn snapshot_client(s: Server, job: SnapJob) -> bool {
+    if (job.client & WS_RPC_BIT) != 0 { return ws_target_alive(s, job.client) }
+    s.clients.any { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop }
+}
+
+priv fn snapshot_error(mut s: Server, job: SnapJob, reason: str) {
+    if snapshot_client(s, job) {
+        queue(mut s, job.client, isocast.proto.failure(std.json.Value.parse(job.req_id_json) ?? .Null, isocast.proto.invalid(reason)))
+    }
+}
+
+priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs { Host } {
+    if (job.client & WS_RPC_BIT) != 0 {
+        if !ws_target_alive(s, job.client) { return }
+        if !snapshot_valid(s, job) || reply.epoch != s.demand.epoch {
+            snapshot_error(mut s, job, "snapshot: cover changed during capture")
+        } else if !snapshot_version_ok(s, job) {
+            snapshot_error(mut s, job, "snapshot: setup changed during capture")
+        } else if micros() >= job.request.until {
+            snapshot_error(mut s, job, "snapshot: timed out waiting for a frame")
+        } else if reply.output.take() is .Some(out) {
+            let bytes = Vec.with_capacity_u8(out.len())
+            while !out.is_empty() {
+                let span = out.peek()
+                let n = span.len()
+                bytes.push_bytes(span)
+                out.consume(n) ?? break
+            }
+            let end = if !bytes.is_empty() && bytes[bytes.len()-1] == 10 { bytes.len()-1 } else { bytes.len() }
+            if (try std.text.from_utf8_slice(bytes[0..end])) is .Ok(text) { queue(mut s, job.client, text) }
+            else { snapshot_error(mut s, job, "snapshot: invalid reply encoding") }
+        } else {
+            snapshot_error(mut s, job, scrub(s, reply.error))
+        }
+        return
+    }
+    let i = s.clients.find_index { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop } ?? return
+    if job.request.jpeg && !s.ctl.shutdown_requested {
+        s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS)
+    }
+    if !snapshot_valid(s, job) || reply.epoch != s.demand.epoch {
+        snapshot_error(mut s, job, "snapshot: cover changed during capture")
+    } else if !snapshot_version_ok(s, job) {
+        snapshot_error(mut s, job, "snapshot: setup changed during capture")
+    } else if micros() >= job.request.until {
+        snapshot_error(mut s, job, "snapshot: timed out waiting for a frame")
+    } else if reply.output.take() is .Some(out) {
+        // Move large, already framed messages directly from the encoder,
+        // keeping 256 KiB of headroom so follow-up replies or events do
+        // not drop the connection while the picture drains.
+        if out.len() >= 262144 {
+            let existing = s.clients[i].out.len()
+            let held = out.len()+existing
+            for c in s.clients { held += c.snap_bytes }
+            if (existing > 0 && (s.clients[i].snap_bytes != 0 || existing > 262144)) || held > 67108864 {
+                snapshot_error(mut s, job, "snapshot: output queue full")
+                return
+            }
+            if existing > 0 {
+                let merged = ipc.Outbox.new((existing+out.len()+262144).to_u32()) ?? {
+                    snapshot_error(mut s, job, "snapshot: output queue full")
+                    return
+                }
+                let old = std.mem.replace(mut s.clients[i].out, move merged)
+                while !old.is_empty() {
+                    let span = old.peek()
+                    let n = span.len()
+                    s.clients[i].out.try_push(span) ?? { s.clients[i].drop = true; return }
+                    old.consume(n) ?? { s.clients[i].drop = true; return }
+                }
+                s.clients[i].out.try_push(out.peek()) ?? { s.clients[i].drop = true; return }
+                s.clients[i].snap_bytes = existing+out.len()
+            } else {
+                s.clients[i].snap_bytes = out.len()
+                s.clients[i].out = move out
+            }
+        } else if (try s.clients[i].out.try_push(out.peek())).is_err() {
+            snapshot_error(mut s, job, "snapshot: output queue full")
+            return
+        }
+        // Fence the entire reply until plaintext, TLS and socket queues
+        // drain. A partial JSON response must retire the connection on cut.
+        s.clients[i].frame_epoch = reply.epoch
+        s.clients[i].frame_started = true
+    } else {
+        snapshot_error(mut s, job, scrub(s, reply.error))
+    }
+}
+
+priv fn snapshot_overlay(s: Server, r: SnapRequest) -> Option<typeset.Document> {
+    if r.covered || (r.program && r.canvas.is_empty()) { return .None }
+    if r.source.is_empty() {
+        let doc = build_text_doc(s, r.scene, r.canvas)
+        if !doc.boxes.is_empty() { return .Some(doc) }
+    } else {
+        for src in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+            if isocast.proto.text(src, "id", "") != r.source || isocast.proto.text(src, "kind", "") != "text" { continue }
+            let w = isocast.proto.dimension(src, "width", s.ctl.setup.canvas.width)
+            let h = isocast.proto.dimension(src, "height", s.ctl.setup.canvas.height)
+            let doc = typeset.Document { width: w, height: h, boxes: [] }
+            let label = isocast.proto.text(src, "text", "")
+            if isocast.proto.get(src, "data").as_str() is .Some(key) {
+                let raw = s.data.get(key) ?? "\"\""
+                label = (std.json.Value.parse(raw) ?? .Null).as_str() ?? raw.clone()
+            }
+            add_text(mut doc, src, isocast.proto.object([("width", isocast.proto.value(w)), ("height", isocast.proto.value(h))]), label)
+            return .Some(doc)
+        }
+    }
+    .None
+}
+
+priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
+    if s.demand.running && s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Running }
+    if s.snap_queue.is_empty() && s.snap_inflight == 0 {
+        if (s.demand.watching & (SNAP_VIEWER | SNAP_ONLY)) != 0 { sync_snap_demand(mut s) }
+        return
+    }
+    if bus.done.try_recv() is .Ok(reply) {
+        s.snap_inflight = 0
+        if !s.snap_queue.is_empty() && s.snap_queue[0].request.key == reply.key {
+            if s.snap_queue.try_remove(0) is .Some(job) { snapshot_reply(mut s, job, move reply) }
+        }
+    }
+    let now = micros()
+    let i = 0u64
+    while i < s.snap_queue.len() {
+        let job = s.snap_queue[i]
+        let reason = if !snapshot_valid(s, job) { "snapshot: cover changed during capture" }
+            else if !snapshot_client(s, job) || s.ctl.shutdown_requested { "snapshot: cancelled" }
+            else if now >= job.request.until { "snapshot: timed out waiting for a frame" }
+            else if !snapshot_version_ok(s, job) { "snapshot: setup changed during capture" }
+            else { "" }
+        if reason.is_empty() { i += 1; continue }
+        if s.snap_queue.try_remove(i) is .Some(old) { snapshot_error(mut s, old, reason) }
+    }
+    sync_snap_demand(mut s)
+    // A long-poll for a future host timestamp has no picture to reserve.
+    // Keep its deadline but let a ready viewer use the next media tick.
+    let now_ns = now*1000
+    if s.snap_inflight == 0 && s.snap_queue.len() > 1 && s.snap_queue[0].request.after >= now_ns {
+        if (s.snap_queue.find_index { j => j.request.after < now_ns }) is .Some(k) {
+            s.snap_queue.swap(0, k)
+        }
+    }
+    let key = if s.snap_queue.is_empty() || s.snap_queue[0].request.after >= now_ns { 0u64 } else { s.snap_queue[0].request.key }
+    // Free any obsolete ready surface BEFORE publishing a replacement
+    // request so bank 19606 is never re-allocated while still live.
+    let stale = bus.cover_frames.with_mutex { mut slot =>
+        if slot.ready is .Some(pic) && (pic.key != key || pic.epoch != s.demand.epoch || s.snap_inflight != 0) {
+            slot.ready.take()
+        } else { Option<SnapFrame>.None }
+    }
+    if stale is .Some(pic) { release_snapshot(pic) }
+    let image = bus.cover_frames.with_mutex { mut slot =>
+        let ready = slot.ready.take()
+        if slot.request is .Some(r) && r.key != key { slot.request = .None }
+        if key != slot.encoding { slot.encoding = 0 }
+        if s.snap_inflight == 0 && key != 0 {
+            if ready is .Some(pic) && pic.key == key && pic.epoch == s.demand.epoch {
+                slot.request = .None
+                slot.encoding = key
+            } else if ready.is_none() && slot.request.is_none() {
+                slot.request = .Some(s.snap_queue[0].request.clone())
+            }
+        }
+        ready
+    }
+    if image is .Some(pic) {
+        if pic.key != key || pic.epoch != s.demand.epoch || s.snap_inflight != 0 { release_snapshot(pic); return }
+        let job = s.snap_queue[0].clone()
+        let doc = snapshot_overlay(s, job.request)
+        let work = SnapWork { job, image: pic.clone(), doc, cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone() }
+        if bus.jobs.try_send(work).is_err() { release_snapshot(pic); return }
+        s.snap_inflight = key
+    }
+}
+
+// GPU output and encoding never run under the mailbox lock. Release the
+// private image as soon as the worker has its own tightly packed pixels.
+priv fn read_snapshot(work: SnapWork) -> Vec<u8> needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } fails { Fault } {
+    let pic = work.image
+    let token = pic.token ?? fail fault(pic.error)
+    if work.doc is .Some(doc) {
+        let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        let layers = compositor.Scene.new(pic.width, pic.height, pic.epoch)
+        let surface = frame.SurfaceDesc { width: pic.width, height: pic.height, format: .Bgra8,
+            color, token, pts: 0, duration: 1, epoch: pic.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        layers.layers.push(compositor.Layer.surface(1, surface, compositor.Rect.full(pic.width, pic.height), 1))
+        return scene_bitmap(mut layers, doc, work.cache, work.shader, true, pic.width, pic.height, 19604, 19605)?
+    }
+    snapshot_pixels(token, pic.width, pic.height)?
+}
+
+priv fn encode_snapshot(bus: SnapBus, work: SnapWork) -> ipc.Outbox
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { isocast.proto.RpcError } {
+    let pic = work.image
+    let pixels = {
+        defer release_snapshot(pic)
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+        read_snapshot(work) catch { e => fail isocast.proto.invalid(e.message) }
+    }
+    if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+    let job = work.job
+    let label = if !job.request.jpeg && !job.request.covered && !job.target.is_empty() { job.target.clone() } else { pic.scene.clone() }
+    let value = encode_picture(pixels, label, job.request.source, pic.width, pic.height, job.request.jpeg, false)?
+    if job.request.jpeg {
+        value = isocast.proto.object([("target", isocast.proto.string(job.target)), ("seq", isocast.proto.value(pic.seq)),
+            ("width", isocast.proto.value(pic.width)), ("height", isocast.proto.value(pic.height)),
+            ("revision", isocast.proto.value(pic.revision)), ("jpeg_base64", isocast.proto.get(value, "jpeg_base64"))])
+    } else if !pic.notes.is_empty() {
+        value = assigned(value, "notes", isocast.proto.value(pic.notes))
+    }
+    let line = isocast.proto.success(std.json.Value.parse(job.req_id_json) ?? .Null, value)
+    if line.len() >= SNAP_REPLY_LIMIT { fail isocast.proto.invalid("snapshot: reply limit") }
+    let extra = if line.len()+1 >= 262144 { 262144u64 } else { 0u64 }
+    let out = ipc.Outbox.new((line.len()+1+extra).to_u32()) ?? fail isocast.proto.invalid("snapshot: outbox")
+    out.try_push(line) ?? fail isocast.proto.invalid("snapshot: outbox")
+    out.try_push("\n") ?? fail isocast.proto.invalid("snapshot: outbox")
+    out
+}
+
+priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(work) {
+        let key = work.image.key
+        let epoch = work.image.epoch
+        let answer = try encode_snapshot(bus, work)
+        let reply = match move answer {
+            .Ok(out) => SnapReply { key, epoch, output: .Some(move out) },
+            .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+        }
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == key }) { reply.output = .None }
+        let _ = bus.done.send(move reply)
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn snap_test_runs(setup: isocast.proto.Setup, id: str) -> bool {
+    let i = setup.sources.find_index { src => src.id == id } ?? return false
+    engine_runs_video(setup, setup.sources[i], source_row(setup, id))
+}
+
+priv fn snap_test_call(mut s: Server, fd: u64, who: isocast.proto.Caller, m: str, raw: str)
+    -> Result<std.json.Value, isocast.proto.RpcError> needs { Host } {
+    let parsed = try isocast.proto.parse_json(raw)
+    let params = match parsed { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    let req = isocast.proto.Request { client_id: fd, id: isocast.proto.value(1u64), method: m.clone(), params }
+    try queue_picture(mut s, who, req, m == "frame")
+}
+
+test "frame refuses unplaced, disabled and audio sources; remote Viewer refuses raw sources" {
+    let setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"cam_on","kind":"camera","device":"front"},
+            {"id":"cam_off_scene","kind":"camera","device":"rear"},
+            {"id":"cam_same","kind":"camera","device":"front"},
+            {"id":"cam_disabled","kind":"camera","enabled":false},
+            {"id":"desk_on","kind":"display"},
+            {"id":"desk_off","kind":"display"},
+            {"id":"still_on","kind":"image","path":"/tmp/a.png"},
+            {"id":"still_off","kind":"image","path":"/tmp/b.png"},
+            {"id":"slide_on","kind":"slideshow","files":["/tmp/a.png"]},
+            {"id":"slide_off","kind":"slideshow","files":["/tmp/b.png"]},
+            {"id":"mic","kind":"microphone"}
+        ],
+        "scenes":[{"id":"main","items":[{"source":"cam_on"},{"source":"desk_on"},{"source":"still_on"},{"source":"slide_on"},{"source":"cam_disabled"}]}]}"#)?
+    assert snap_test_runs(setup, "cam_on") && snap_test_runs(setup, "desk_on") && snap_test_runs(setup, "still_on") && snap_test_runs(setup, "slide_on")
+    assert !snap_test_runs(setup, "cam_off_scene") && !snap_test_runs(setup, "cam_same") && !snap_test_runs(setup, "cam_disabled")
+    assert !snap_test_runs(setup, "desk_off") && !snap_test_runs(setup, "still_off") && !snap_test_runs(setup, "slide_off") && !snap_test_runs(setup, "mic")
+    // Note 1: a cancelled idle snapshot (running=false, watching=0) must not start in full_mode.
+    assert !initial_full_mode(Demand { running: false, watching: 0 })
+    assert !initial_full_mode(Demand { running: true, watching: SNAP_VIEWER | SNAP_ONLY })
+    assert initial_full_mode(Demand { running: true, watching: 0 })
+
+    // Pair one remote peer and check Viewer vs Operator raw-source policy.
+    let db = isocast.remote.TrustStore.new()
+    db.enable("127.0.0.1", false)?
+    let pin = isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(b"viewer-test"))
+    let pairing = isocast.remote.Pairing.new()
+    defer pairing.close()
+    pairing.begin([7u8; 16], pin, "Pad", .Viewer, 1, 120)?
+    db.pair(mut pairing, pin, [7u8; 16], 2)?
+    let hello = isocast.remote.Hello.new(PRODUCT, "dev")?
+    let access = db.accept(pin, hello, isocast.remote.ALPN, hello.to_frame())?
+
+    let ctl = isocast.control.Controller.new(setup)
+    let book = Book { dir: "", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+    let s = Server { local: 0, book, cfg: Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }, ctl, key: secrets.Secret.new("") }
+    defer s.key.wipe()
+    s.remote.db = db
+    let c_local = Client { fd: 1, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+    let c_viewer = Client { fd: 2, remote: true, remote_id: pin.hex(), access: .Some(access),
+        line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+    let c_plugin = Client { fd: 3, scope: 99, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+    s.clients.push(move c_local)
+    s.clients.push(move c_viewer)
+    s.clients.push(move c_plugin)
+
+    provide { Host.Disabled } {
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+        let viewer = isocast.proto.Caller.RemotePeer { id: pin.hex(), name: "Pad", can_apply: false }
+        let plugin = isocast.proto.Caller.Plugin { id: "p", scopes: ["frame"] }
+        // Unplaced capture/picture sources refused for Viewer, frame-only plugin and local.
+        for bad in ["cam_off_scene", "desk_off", "cam_disabled", "still_off", "slide_off", "mic"] {
+            assert snap_test_call(mut s, 2, viewer, "frame", "{\"target\":\"$bad\"}") is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert snap_test_call(mut s, 3, plugin, "frame", "{\"target\":\"$bad\"}").is_err()
+            assert snap_test_call(mut s, 1, local, "frame", "{\"target\":\"$bad\"}").is_err()
+        }
+        // Remote Viewer is also refused on placed raw sources (filters skipped),
+        // while still allowed on composed program/scene targets.
+        assert snap_test_call(mut s, 2, viewer, "frame", r#"{"target":"desk_on"}"#) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert snap_test_call(mut s, 2, viewer, "frame", r#"{"target":"still_on"}"#) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert snap_test_call(mut s, 2, viewer, "frame", r#"{"target":"slide_on"}"#) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert s.snap_queue.is_empty() && !s.demand.running
+        // Disabled source refused immediately for snapshot.
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"cam_disabled"}"#) is .Err(e) && e.message.contains("turned off")
+        assert s.snap_queue.is_empty() && !s.demand.running
+        // Idle PNG snapshot enters SNAP_ONLY mode; engine_owned stays false (start-with-setup allowed).
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"still_on"}"#).is_ok()
+        assert (s.demand.watching & SNAP_ONLY) != 0 && s.demand.running && !engine_owned(s)
+        // Per-client queue cap is 4; a second client can still enqueue up to the shared cap of 8.
+        for _ in 0..3 { assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"still_on"}"#).is_ok() }
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"still_on"}"#) is .Err(e) && e.message.contains("too many")
+        // Engine running in full mode refuses unplaced capture sources (Blocker 3).
+        s.snap_queue.clear()
+        s.pinned = true
+        sync_snap_demand(mut s)
+        assert (s.demand.watching & SNAP_ONLY) == 0 && engine_full_running(s) && engine_owned(s)
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"cam_off_scene"}"#) is .Err(e) && e.code == isocast.proto.WRONG_STATE
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"cam_same"}"#) is .Err(e) && e.code == isocast.proto.WRONG_STATE
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"desk_off"}"#) is .Err(e) && e.code == isocast.proto.WRONG_STATE
+        // Stopping -> Running recovery when a new viewer joins before loop exit.
+        s.pinned = false
+        s.ctl.engine_state = .Stopping
+        s.demand.running = false
+        assert snap_test_call(mut s, 2, viewer, "frame", r#"{"target":"program"}"#).is_ok()
+        assert s.demand.running && s.ctl.engine_state is .Running && s.idle_until > 0 && (s.demand.watching & SNAP_ONLY) == 0
+        // Frame-only plugin allowed on program and placed video sources, still refused on unplaced.
+        assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"still_on"}"#).is_ok()
+        assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"slide_on"}"#).is_ok()
+        assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"cam_off_scene"}"#).is_err()
+    }
+}

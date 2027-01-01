@@ -100,16 +100,25 @@ priv fn check_sources(mut s: Server, caller: isocast.proto.Caller, doc: std.json
             if enabled {
                 let w = isocast.proto.dimension(row, "width", 800)
                 let h = isocast.proto.dimension(row, "height", 600)
-                if w == 0 || h == 0 || w > 8192 || h > 8192 { fail isocast.proto.invalid("browser: invalid dimensions") }
+                let fps = isocast.proto.dimension(row, "fps", 30)
+                if w == 0 || h == 0 || w > 8192 || h > 8192 || fps == 0 || fps > 60 {
+                    fail isocast.proto.invalid("browser: invalid dimensions")
+                }
                 pixels += w.to_u64()*h.to_u64()
             }
             if pages > 32 || pixels > 67108864 { fail isocast.proto.invalid("browser: limit of 32 sources or 64 megapixels") }
-            if pages <= before.len() {
-                // A mixer-only edit cannot change which page a slot loads.
-                let old = before[pages-1]
-                let omit = isocast.proto.object([("audio", .Null), ("id", .Null)])
-                if isocast.proto.get(old, "id") == isocast.proto.get(row, "id") &&
-                    isocast.proto.merge_patch(old, omit) == isocast.proto.merge_patch(row, omit) { continue }
+            if !before.is_empty() {
+                // Match existing browser pages by id so removing or reordering an
+                // earlier page does not force re-checking an unchanged later one.
+                let omit = isocast.proto.object([
+                    ("audio", .Null), ("id", .Null), ("name", .Null),
+                    ("width", .Null), ("height", .Null), ("fps", .Null),
+                    ("filters", .Null), ("audio_filters", .Null),
+                    ("shutdown_when_hidden", .Null), ("refresh_when_shown", .Null),
+                ])
+                let row_id = isocast.proto.get(row, "id")
+                let row_page = isocast.proto.merge_patch(row, omit)
+                if (before.any { old => isocast.proto.get(old, "id") == row_id && isocast.proto.merge_patch(old, omit) == row_page }) { continue }
             }
             if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
                 fail isocast.proto.denied("browser: trusted pages require a local person")
@@ -198,6 +207,7 @@ priv struct Lookup { serial: u64, deadline: u64, hosts: Vec<str> }
 priv struct BrowserCall {
     job: Lookup, sent: bool = false, fd: u64, peer: str, line: str,
     id: std.json.Value, notification: bool, revision: u64, roots_rev: u64,
+    ws_req: Option<isocast.proto.Request> = .None,
 }
 priv struct BrowserDns {
     serial: u64 = 0, wanted: Vec<str> = [], approved: Vec<str> = [], pending: Option<BrowserCall> = .None,
@@ -216,6 +226,16 @@ priv fn browser_worker(bus: SnapBus, wake: reactor.Waker) needs { Host, reactor.
 priv fn defer_browser(mut s: Server, req: isocast.proto.Request, line: str) -> bool needs { Host } {
     if s.dns.wanted.is_empty() { return false }
     let hosts = std.mem.replace(mut s.dns.wanted, [])
+    if (req.client_id & WS_RPC_BIT) != 0 {
+        let ws_fd = req.client_id & (~WS_RPC_BIT)
+        let .Some(i) = (s.ws.clients.find_index { c => c.fd == ws_fd && !c.drop && !c.closing }) else { return false }
+        s.dns.serial += 1
+        let job = Lookup { serial: s.dns.serial, deadline: micros()+750000, hosts }
+        s.dns.pending = .Some(BrowserCall { job, fd: req.client_id, peer: s.ws.clients[i].peer.text(),
+            line: "", id: req.id.clone(), notification: false, revision: s.ctl.revision, roots_rev: s.demand.roots_rev,
+            ws_req: .Some(req.clone()) })
+        return true
+    }
     let .Some(i) = (s.clients.find_index { c => c.fd == req.client_id && c.scope == 0 && !c.drop }) else { return false }
     s.dns.serial += 1
     let job = Lookup { serial: s.dns.serial, deadline: micros()+750000, hosts }
@@ -231,7 +251,10 @@ priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout:
         if result.0 == s.dns.serial { answer = .Some(result.1) }
     }
     let .Some(call) = s.dns.pending.take() else { return timeout }
-    if !(s.clients.any { c => c.fd == call.fd && c.scope == 0 && !c.drop && c.remote_id == call.peer }) { return timeout }
+    if (call.fd & WS_RPC_BIT) != 0 {
+        let ws_fd = call.fd & (~WS_RPC_BIT)
+        if !(s.ws.clients.any { c => c.fd == ws_fd && !c.drop && !c.closing && c.peer.text() == call.peer }) { return timeout }
+    } else if !(s.clients.any { c => c.fd == call.fd && c.scope == 0 && !c.drop && c.remote_id == call.peer }) { return timeout }
     let now = micros()
     let error = isocast.proto.denied("browser: destination denied")
     if call.job.deadline <= now { error = wrong_state("browser: DNS lookup timed out") }
@@ -247,7 +270,16 @@ priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout:
         // rerun all merge, root and revision checks. No cross-request cache.
         s.dns.approved = call.job.hosts.clone()
         defer s.dns.approved.clear()
-        rpc(mut s, mut io, call.fd, call.line)?
+        if call.ws_req is .Some(wreq) {
+            let caller = isocast.proto.Caller.ObsWebsocket { id: call.peer.clone() }
+            if isocast.proto.authorize(caller, wreq.method, wreq.params) is .Err(e) {
+                queue(mut s, call.fd, isocast.proto.failure(call.id, e))
+            } else {
+                let _ = dispatch_request(mut s, mut io, call.fd, 0, 0, caller, wreq, "", false, "")?
+            }
+        } else {
+            rpc(mut s, mut io, call.fd, call.line)?
+        }
         return 0
     }
     if !call.notification { queue(mut s, call.fd, isocast.proto.failure(call.id, error)) }
@@ -617,6 +649,9 @@ test "remote browser admission checks the final rows before scheduling a single 
         let caller = isocast.proto.Caller.RemotePeer { id: "1", name: "paired" }
         let mix = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"a","audio":{"muted":true}}]}"#)?)
         check_sources(mut s, caller, mix, true)?
+        // Removing an earlier browser source must not re-check an unchanged later one by position.
+        let drop_first = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"a","remove":true}]}"#)?)
+        check_sources(mut s, caller, drop_first, true)?
         let local_file = isocast.proto.parse_json(r#"{"id":"a","kind":"browser","url":"file:///media/index.html"}"#)?
         assert (try browser_page(local_file, s.book.roots, s.cfg, true, true)) is .Err(e) && e.message.contains("plugin")
         let trusted = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"a","own":true}]}"#)?)

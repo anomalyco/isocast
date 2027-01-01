@@ -245,6 +245,20 @@ static NSString *engine_start(NSString *socket) {
     }
     NSString *why = nil;
     if (!engine_answers(path)) {
+        // If an engine just accepted idle shutdown, wait briefly for its
+        // instance lock to clear before launching the replacement.
+        NSString *dlock = [stem stringByAppendingString:@".lock"];
+        double lwait = engine_clock() + 10;
+        while (!engine_answers(path) && engine_clock() < lwait) {
+            int lfd = open(dlock.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            if (lfd < 0) break;
+            BOOL held = flock(lfd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+            close(lfd);
+            if (!held) break;
+            usleep(25000);
+        }
+    }
+    if (!engine_answers(path)) {
         BOOL gone = NO;
         why = engine_run(program, app, log, path, &gone);
         // One on its way out can hold its lock a moment longer than its socket.
@@ -254,11 +268,18 @@ static NSString *engine_start(NSString *socket) {
     return why ? [NSString stringWithFormat:@"%@. Its log is %@", why, log.stringByAbbreviatingWithTildeInPath] : nil;
 }
 
-// What the engine inside this app says it is. It's given a socket that can't exist,
-// so one too old to know the question can't start, and five seconds to answer.
+// What the engine installed for this app says it is. Given a socket path inside
+// its own executable file so one too old to know the flag cannot bind a live socket.
 static void engine_identity(void) {
     NSString *app = nil, *program = engine_find(&app);
-    if (!app || !engine_runs(program)) return;
+    if (!engine_runs(program)) {
+        desk_say(@"identity {\"error\":\"missing\"}");
+        return;
+    }
+    NSString *canon = program.stringByResolvingSymlinksInPath ?: program;
+    NSString *bundleBuild = (!desk_env("ISOCAST_DAEMON") && app)
+        ? ([[NSBundle bundleWithPath:app] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"")
+        : @"";
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@"ISOCAST_SOCKET"] = [program stringByAppendingPathComponent:@"none"];
     env[@"ISOCAST_BOOTSTRAP_LOG"] = nil;
@@ -271,11 +292,27 @@ static void engine_identity(void) {
     task.standardOutput = out;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     task.terminationHandler = ^(NSTask *t) { (void)t; dispatch_semaphore_signal(done); };
-    if (![task launchAndReturnError:nil]) return;
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) { kill(task.processIdentifier, SIGKILL); return; }
+    if (![task launchAndReturnError:nil]) {
+        desk_say(@"identity {\"error\":\"failed\"}");
+        return;
+    }
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+        kill(task.processIdentifier, SIGKILL);
+        desk_say(@"identity {\"error\":\"timeout\"}");
+        return;
+    }
+    if (task.terminationStatus != 0) {
+        desk_say(@"identity {\"error\":\"failed\"}");
+        return;
+    }
     NSData *said = [out.fileHandleForReading readDataUpToLength:4096 error:nil];
     id json = said.length > 0 ? [NSJSONSerialization JSONObjectWithData:said options:0 error:nil] : nil;
-    NSData *line = [json isKindOfClass:NSDictionary.class] ? [NSJSONSerialization dataWithJSONObject:json options:0 error:nil] : nil;
+    if (![json isKindOfClass:NSDictionary.class]) {
+        desk_say(@"identity {\"error\":\"invalid\"}");
+        return;
+    }
+    NSDictionary *wrap = @{ @"build": json, @"path": canon, @"bundle_build": bundleBuild };
+    NSData *line = [NSJSONSerialization dataWithJSONObject:wrap options:0 error:nil];
     if (line) desk_say([@"identity " stringByAppendingString:[[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding]]);
 }
 

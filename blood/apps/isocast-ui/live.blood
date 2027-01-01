@@ -261,8 +261,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             cover_unknown(mut m)
             call(mut m, mut out, "status", no_params())
         } else if changes_show(method) { ask(mut m, mut out, "status") }
-        // An engine that won't make way keeps the window; it has a show running.
-        if method == "shutdown_if_idle" { m.replacing = false; m.connected = true; m.engine = .Up; return }
+        // Classify busy vs concurrent shutdown refusal through shared handoff rules.
+        if method == "shutdown_if_idle" { handoff_on_shutdown_error(mut m, isocast.proto.get(err, "code").as_i64() ?? -32000, isocast.proto.text(err, "message", "")); return }
         if method == "start" { m.rec = .Idle; m.rec_ms = 0 }
         if method == "stream_start" { m.stream = .Offline }
         // An account says so on its own row, and a pairing window in its own words.
@@ -313,7 +313,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             m.build = isocast.proto.get(result, "build")
             m.engine_os = isocast.proto.text(result, "os", m.engine_os)
             if isocast.proto.flag(result, "remote", false) { m.remote_engine = true }
-            if !m.compared { m.compared = true; out.push(.Identity) }
+            handoff_on_hello(mut m, mut out)
             if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
             let caps = isocast.proto.items(isocast.proto.get(result, "capabilities"))
             m.caps = isocast.proto.strings(isocast.proto.get(result, "capabilities"))
@@ -324,6 +324,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             m.chat_api = caps.any { c => c == js("chat_read") }
             if m.chat_api { read_chat(mut m, mut out) }
             if (caps.any { c => c == js("replay_status") }) { ask(mut m, mut out, "replay_status") }
+            if (caps.any { c => c == js("virtual_camera_status") }) { ask(mut m, mut out, "virtual_camera_status") }
             if m.sheet is .Settings { let g = m.set.page; page_calls(mut m, mut out, g) }
             if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
         }
@@ -348,6 +349,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 cover_told(mut m, result, false)
             }
             apply_status(mut m, result)
+            m.status_raw = result.clone()
+            handoff_on_status(mut m, mut out)
         }
         "get" => {
             // While edits are on their way this setup is already old; the last one asks again.
@@ -388,7 +391,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             call(mut m, mut out, "status", no_params())
         }
         "remote_pair_cancel" => cancel_done(mut m, id, result)
-        "shutdown_if_idle" => {}
+        "shutdown_if_idle" => handoff_on_shutdown_accepted(mut m)
         "cue_list" | "cue_set" | "cue_hold" | "cue_cancel" => apply_cues(mut m, result)
         "replay_save" => { m.replays += 1; m.note = REPLAY_SAVED }
         "data_set" => {}
@@ -451,6 +454,9 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         m.revision = now
         if ours { m.canvas.late = true; return }
         ask(mut m, mut out, "get")
+    } else if kind == "virtual_camera" {
+        let cam = isocast.proto.get(p, "camera")
+        if cam.is_object() { learn(mut m, "virtual_camera_status", cam) }
     } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
     ask(mut m, mut out, "status")
 }
@@ -597,6 +603,52 @@ priv fn keep_scene(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
     }
 }
 
+/// Every stream destination row in a status reply across the main canvas and
+/// extra canvases, falling back to `stream` / `stream.destinations` for older
+/// daemon replies.
+priv fn all_stream_rows(v: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let main_list = isocast.proto.items(isocast.proto.get(v, "streams"))
+    if !main_list.is_empty() {
+        for d in main_list { rows.push(d.clone()) }
+    } else {
+        let row = isocast.proto.get(v, "stream")
+        if row.is_object() {
+            rows.push(row.clone())
+            for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { rows.push(d.clone()) }
+        }
+    }
+    for c in isocast.proto.items(isocast.proto.get(v, "canvases")) {
+        for d in isocast.proto.items(isocast.proto.get(c, "streams")) { rows.push(d.clone()) }
+    }
+    rows
+}
+
+priv fn combined_stream_state(rows: Vec<std.json.Value>) -> Stream {
+    let best: Stream = .Offline
+    for row in rows {
+        match isocast.proto.text(row, "state", "offline") {
+            "live" => return .Live,
+            "reconnecting" => { best = .Reconnecting },
+            "connecting" => { if !(best is .Reconnecting) { best = .Connecting } },
+            "failed" => { if best is .Offline { best = .Failed } },
+            _ => {},
+        }
+    }
+    best
+}
+
+priv fn live_told_ms(rows: Vec<std.json.Value>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for row in rows {
+        if isocast.proto.text(row, "state", "") != "live" { continue }
+        if told_ms(row) is .Some(ms) {
+            best = match best { .Some(cur) => .Some(std.num.max(cur, ms)), .None => .Some(ms) }
+        }
+    }
+    best
+}
+
 /// A status written before the engine heard our last command would undo it on screen, so
 /// what that command changes waits for its answer, which asks for the status again.
 pub fn apply_status(mut m: Model, v: std.json.Value) {
@@ -610,18 +662,17 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
     }
     if !(asked(m, "stream_key_set") || asked(m, "stream_key_clear")) {
         let row = isocast.proto.get(v, "stream")
-        if row.is_object() { has_key(mut m, "main", isocast.proto.flag(row, "key_set", false)) }
+        if row.is_object() { has_key(mut m, isocast.proto.text(row, "id", "main"), isocast.proto.flag(row, "key_set", false)) }
         for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
+        for d in isocast.proto.items(isocast.proto.get(v, "streams")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
     }
     if !(m.due.contains("stream_start") || asked(m, "stream_start") || asked(m, "stream_stop")) {
         let was = m.stream
-        let row = isocast.proto.get(v, "stream")
-        m.stream = match isocast.proto.text(row, "state", "offline") {
-            "live" => .Live, "connecting" => .Connecting, "reconnecting" => .Reconnecting, "failed" => .Failed, _ => .Offline,
-        }
+        let rows = all_stream_rows(v)
+        m.stream = combined_stream_state(rows)
         if m.stream is .Live {
             let ours = if was is .Live { m.now_ms.saturating_sub(m.live_since_ms) } else { 0 }
-            let told = told_ms(row) ?? ours
+            let told = live_told_ms(rows) ?? ours
             if !(was is .Live) || told > ours + 1000 || ours > told + 1000 { m.live_since_ms = m.now_ms.saturating_sub(told) }
         }
     }
@@ -635,7 +686,7 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
 
 /// Which cameras are off for now. One that's turned off says so in the setup.
 priv fn find_asleep(mut m: Model, engine: std.json.Value) {
-    let now = [isocast.proto.text(x, "source", "") for x in rows_of(engine, "sources") if isocast.proto.text(x, "state", "") == "off" && isocast.proto.text(x, "error", "") != "turned off"]
+    let now = [isocast.proto.text(x, "source", "") for x in rows_of(engine, "sources") if isocast.proto.text(x, "state", "") == "off" && isocast.proto.text(x, "error", "") != "turned off" && isocast.proto.text(x, "detail", "") != "turned off"]
     if now == m.asleep { return }
     m.asleep = now
     if m.raw.is_object() { list_sources(mut m) }
@@ -684,9 +735,8 @@ pub fn Model.cut_off(m: Model) -> str {
 /// reading; what the daemon doesn't say stays empty.
 priv fn read_numbers(mut m: Model, v: std.json.Value) {
     let live = isocast.proto.get(v, "live")
-    let stream = isocast.proto.get(v, "stream")
     let streaming = m.stream is .Live | .Reconnecting
-    let free = isocast.proto.get(v, "disk_free_bytes").as_f64()
+    let free: Option<f64> = if isocast.proto.get(v, "recording_free_bytes").as_f64() is .Some(b) { .Some(b) } else { isocast.proto.get(v, "disk_free_bytes").as_f64() }
     let disk: Option<u32> = if free is .Some(b) { .Some((b / 1000000000.0).to_u32()) } else { .None }
     let load = isocast.proto.get(v, "cpu_percent").as_f64()
     let cpu: Option<f32> = if load is .Some(x) { .Some(x.to_f32()) } else { .None }
@@ -697,12 +747,26 @@ priv fn read_numbers(mut m: Model, v: std.json.Value) {
     }
     m.stats.disk_free_gb = disk
     m.stats.cpu = cpu
-    let writing = isocast.proto.get(v, "recording_kbps").as_f64()
+    let writing: Option<f64> = if isocast.proto.get(isocast.proto.get(live, "disk"), "write_bytes_per_second").as_f64() is .Some(bps) {
+        .Some(bps * 8.0 / 1000.0)
+    } else { isocast.proto.get(v, "recording_kbps").as_f64() }
     m.stats.rec_kbps = if writing is .Some(k) && m.recording() { .Some(k.round().to_u32()) } else { .None }
     let files = isocast.proto.items(isocast.proto.get(live, "files"))
-    let frames = isocast.proto.number(stream, "frames_sent", 0)
-    let clock = isocast.proto.get(stream, "elapsed_seconds").as_f64() ?? 0.0
-    let lost = isocast.proto.number(stream, "dropped_frames", 0)
+    let rows = all_stream_rows(v)
+    let frames = 0u64
+    let clock = 0.0
+    let lost = 0u64
+    let stream_kbps = 0.0
+    for row in rows {
+        let st = isocast.proto.text(row, "state", "offline")
+        if st != "live" && st != "reconnecting" { continue }
+        let rf = isocast.proto.number(row, "frames_sent", 0)
+        if rf > frames { frames = rf }
+        let rc = isocast.proto.get(row, "elapsed_seconds").as_f64() ?? 0.0
+        if rc > clock { clock = rc }
+        lost += isocast.proto.number(row, "dropped_frames", 0)
+        stream_kbps += isocast.proto.get(row, "total_kbps").as_f64() ?? 0.0
+    }
     for f in files { lost += isocast.proto.number(f, "dropped_frames", 0) }
     if !files.is_empty() {
         frames = isocast.proto.number(files[0], "frames", 0)
@@ -715,7 +779,7 @@ priv fn read_numbers(mut m: Model, v: std.json.Value) {
     let was = m.counted[0]
     if clock - was.secs >= 0.5 { m.stats.fps = .Some(((frames - was.frames).to_f64() / (clock - was.secs)).to_f32()) }
     m.stats.dropped = .Some(lost.to_u32())
-    m.stats.kbps = if streaming { .Some((isocast.proto.get(stream, "total_kbps").as_f64() ?? 0.0).round().to_u32()) } else { .None }
+    m.stats.kbps = if streaming { .Some(stream_kbps.round().to_u32()) } else { .None }
     // Drawing on the processor and the GPU, the slowest one in a hundred.
     let made = isocast.proto.get(v, "metrics")
     let (cpu, gpu) = (isocast.proto.get(made, "render_p99_us").as_f64(), isocast.proto.get(made, "gpu_p99_ns").as_f64())
@@ -1235,4 +1299,20 @@ test "an engine that leaves the scene being worked on after an edit is put back 
     let _ = ask(mut m, mut out, "status")
     let after = update(mut m, .Reply(answered(m.pending[0].id, idle)))
     assert !call_of(after, "switch_scene") && m.program == "opening"
+}
+
+test "apply_status stays on air while backup or extra-canvas destination is live" {
+    let m = Model { mode: .Live, connected: true, now_ms: 50000 }
+    let main_failed_backup_live = isocast.proto.parse_json(r#"{"state":"idle","stream":{"id":"main","state":"failed","key_set":true,"elapsed_seconds":0,"frames_sent":0,"dropped_frames":0,"total_kbps":0},"streams":[{"id":"main","state":"failed","key_set":true,"elapsed_seconds":0,"frames_sent":0,"dropped_frames":0,"total_kbps":0},{"id":"backup","state":"live","key_set":true,"elapsed_seconds":12.0,"frames_sent":360,"dropped_frames":2,"total_kbps":4500}]}"#)?
+    apply_status(mut m, main_failed_backup_live)
+    assert m.stream is .Live && m.on_air() && m.busy() && m.live_since_ms == 38000
+    assert m.stats.dropped == .Some(2u32) && m.stats.kbps == .Some(4500u32)
+
+    let vert_live = isocast.proto.parse_json(r#"{"state":"idle","stream":{"id":"main","state":"offline","key_set":false},"streams":[{"id":"main","state":"offline","key_set":false}],"canvases":[{"id":"vertical","streams":[{"id":"main","canvas":"vertical","state":"live","key_set":true,"elapsed_seconds":5.0,"frames_sent":150,"dropped_frames":0,"total_kbps":2500}]}]}"#)?
+    apply_status(mut m, vert_live)
+    assert m.stream is .Live && m.on_air() && m.busy()
+
+    let all_failed = isocast.proto.parse_json(r#"{"state":"idle","streams":[{"id":"main","state":"failed"},{"id":"backup","state":"offline"}]}"#)?
+    apply_status(mut m, all_failed)
+    assert m.stream is .Failed && !m.on_air() && !m.busy()
 }

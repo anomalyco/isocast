@@ -1,0 +1,797 @@
+/// Bridge between obs-websocket v5 sessions and the daemon's central RPC
+/// dispatch and event stream. Every request executes as Caller.ObsWebsocket
+/// through dispatch_request; async engine methods reply on completion without
+/// blocking the reactor loop.
+namespace isocastd_core
+
+priv const WS_RPC_BIT: u64 = 0x8000000000000000
+priv const WS_MAX_OUTBOX: u64 = 16777280
+
+priv struct WsPeerState {
+    fd: u64,
+    incoming: u64 = 0,
+    outgoing: u64 = 1,
+    sleep_budget_ms: u64 = isocast.obsws.MAX_SLEEP_MS,
+    task: Option<isocast.obsws.RequestTask> = .None,
+    waiting_rpc: bool = false,
+    sleep_until_ms: Option<u64> = .None,
+}
+
+priv struct WsBridge {
+    peers: Vec<WsPeerState> = [],
+    completions: Vec<(u64, str)> = [],
+    tracker: isocast.obsws.Tracker = isocast.obsws.Tracker {},
+    last_replay_path: Option<str> = .None,
+    pending_events: Vec<isocast.obsws.ObsEvent> = [],
+    capture_fd: u64 = 0,
+    captured_reply: str = "",
+    last_meters_ms: u64 = 0,
+    seen_version: u64 = 0,
+}
+
+priv fn ws_rpc_id(fd: u64) -> u64 { fd | WS_RPC_BIT }
+
+priv fn ws_peer_state_idx(mut b: WsBridge, fd: u64) -> u64 {
+    if (b.peers.find_index { p => p.fd == fd }) is .Some(idx) { return idx }
+    let idx = b.peers.len()
+    b.peers.push(WsPeerState { fd })
+    idx
+}
+
+priv fn ws_peer_waiting(b: WsBridge, fd: u64) -> bool {
+    if (b.peers.find_index { p => p.fd == fd }) is .Some(idx) {
+        return b.peers[idx].waiting_rpc || b.peers[idx].sleep_until_ms.is_some()
+    }
+    false
+}
+
+priv fn ws_bridge_deadline(b: WsBridge, peer: WsPeer) -> Option<u64> {
+    let waiting = false
+    let sleep_at: Option<u64> = .None
+    if (b.peers.find_index { p => p.fd == peer.fd }) is .Some(idx) {
+        let st = b.peers[idx]
+        waiting = st.waiting_rpc || st.sleep_until_ms.is_some()
+        sleep_at = st.sleep_until_ms
+    }
+    if waiting {
+        // Leave the session's idle deadline out while waiting: ws_read will not
+        // advance the session until the Sleep or pending RPC completes.
+        if peer.write_until != 0 {
+            if sleep_at is .Some(at) { return .Some(std.num.min(peer.write_until, at)) }
+            return .Some(peer.write_until)
+        }
+        return sleep_at
+    }
+    let due = peer.session.next_deadline_ms()
+    if peer.write_until != 0 { return .Some(std.num.min(due ?? peer.write_until, peer.write_until)) }
+    if !peer.closing && (peer.session.request().is_some() || !peer.deferred.is_empty()) { return .Some(0) }
+    due
+}
+
+priv fn ws_bridge_timeout(s: Server, timeout: i32) -> i32 {
+    if s.ws.listener == 0 { return timeout }
+    if !s.ws_bridge.completions.is_empty() || !s.ws_bridge.pending_events.is_empty() { return 0 }
+    timeout
+}
+
+priv fn ws_target_alive(s: Server, id: u64) -> bool {
+    if (id & WS_RPC_BIT) != 0 {
+        let fd = id & (~WS_RPC_BIT)
+        return s.ws.clients.any { c => c.fd == fd && !c.drop }
+    }
+    s.clients.any { c => c.fd == id && !c.drop }
+}
+
+priv fn ws_capture_reply(mut s: Server, client: u64, text: str) -> bool {
+    if (client & WS_RPC_BIT) == 0 { return false }
+    if s.ws_bridge.capture_fd == client {
+        s.ws_bridge.captured_reply = text.clone()
+        return true
+    }
+    let fd = client & (~WS_RPC_BIT)
+    if (s.ws.clients.any { c => c.fd == fd && !c.drop }) {
+        s.ws_bridge.completions.push((fd, text.clone()))
+    }
+    true
+}
+
+priv fn ws_push_out(mut peer: WsPeer, bytes: [u8]) -> bool {
+    if bytes.is_empty() { return true }
+    if (try peer.out.try_push(bytes)).is_ok() { return true }
+    let total = peer.out.len() + bytes.len()
+    if total > WS_MAX_OUTBOX { return false }
+    let existing = peer.out.peek().to_vec()
+    let grown = ipc.Outbox.new((total + 64).to_u32()) ?? return false
+    if !existing.is_empty() && (try grown.try_push(existing)).is_err() { return false }
+    if (try grown.try_push(bytes)).is_err() { return false }
+    peer.out = grown
+    peer.grown_out = true
+    true
+}
+
+priv fn ws_note_frame_in(mut s: Server, fd: u64) {
+    let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+    s.ws_bridge.peers[idx].incoming += 1
+}
+
+priv fn ws_note_frame_out(mut s: Server, fd: u64) {
+    let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+    s.ws_bridge.peers[idx].outgoing += 1
+}
+
+priv fn ws_has_identified(s: Server) -> bool {
+    s.ws.clients.any { c => c.session.identified() && !c.drop && !c.closing }
+}
+
+priv fn ws_bridge_closed(mut s: Server, fd: u64) needs { Host } {
+    let rpc_id = ws_rpc_id(fd)
+    if s.starting is .Some(pending) && pending.0 == rpc_id { s.starting = .None }
+    if s.splitting is .Some(cut) && cut.0 == rpc_id { s.splitting = .None }
+    if s.dns.pending is .Some(call) && call.fd == rpc_id { s.dns.pending = .None }
+    s.showing = [r.clone() for r in s.showing if r.peer != rpc_id]
+    let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(rpc_id), ticks(), Host.wall())
+    if (s.ws_bridge.peers.find_index { p => p.fd == fd }) is .Some(idx) {
+        let _ = s.ws_bridge.peers.try_remove(idx)
+    }
+    s.ws_bridge.completions = [c.clone() for c in s.ws_bridge.completions if c.0 != fd]
+    let any_other = s.ws.clients.any { c => c.fd != fd && c.session.identified() && !c.drop && !c.closing }
+    if !any_other {
+        s.ws_bridge.tracker = isocast.obsws.Tracker {}
+        s.ws_bridge.pending_events.clear()
+        s.ws_bridge.seen_version = 0
+    }
+}
+
+priv fn ws_bridge_reset(mut s: Server) needs { Host } {
+    let fds = [p.fd for p in s.ws_bridge.peers]
+    for fd in fds { ws_bridge_closed(mut s, fd) }
+    s.ws_bridge.peers.clear()
+    s.ws_bridge.completions.clear()
+    s.ws_bridge.pending_events.clear()
+    s.ws_bridge.tracker = isocast.obsws.Tracker {}
+    s.ws_bridge.seen_version = 0
+}
+
+priv fn ws_send_exit_started(mut ws: WebSocketServer, mut io: reactor.Loop) needs { reactor.Reactor } {
+    for c in mut ws.clients {
+        if !c.session.identified() { continue }
+        if (c.session.emit_event(obsws.GENERAL, "ExitStarted", "") ?? .None) is .Some(bytes) {
+            let _ = ws_push_out(mut c, bytes)
+            let _ = flush_queue(mut io, c.fd, mut c.out) ?? true
+        }
+    }
+}
+
+priv fn ws_current_collection_name(s: Server) -> str {
+    for entry in s.book.lib.list(.Collection) {
+        if entry.current { return entry.name.clone() }
+    }
+    ""
+}
+
+priv fn ws_current_profile_name(s: Server) -> str {
+    for entry in s.book.lib.list(.Profile) {
+        if entry.current { return entry.name.clone() }
+    }
+    ""
+}
+
+priv fn ws_vcam_state(s: Server) -> str {
+    if s.demand.camera_out.generation != 0 { "running" } else { "stopped" }
+}
+
+priv fn ws_live_snapshot(s: Server) -> std.json.Value {
+    isocast.proto.live_result(s.ctl.setup, s.ctl.revision)
+}
+
+priv fn ws_status_snapshot(s: Server) -> std.json.Value needs { Host } {
+    let base = isocast.control.status(s.ctl, ticks(), Host.wall())
+    build_status_reply(s, base)
+}
+
+priv fn ws_ensure_tracker(mut s: Server) needs { Host } {
+    if s.ws_bridge.tracker.initialized { return }
+    if !ws_has_identified(s) { return }
+    s.ws_bridge.seen_version = s.demand.version
+    s.ws_bridge.tracker = isocast.obsws.Tracker.init(
+        ws_live_snapshot(s), ws_status_snapshot(s),
+        ws_current_collection_name(s), ws_current_profile_name(s),
+        s.demand.replaying, ws_vcam_state(s),
+    )
+}
+
+priv fn ws_emit_obs_event(mut s: Server, ev: isocast.obsws.ObsEvent) {
+    let payload = if ev.data.is_null() { "" } else { shared_browser_data(ev.data).encode() }
+    for i in 0..s.ws.clients.len() {
+        if !s.ws.clients[i].session.identified() || s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
+        if (s.ws.clients[i].session.emit_event(ev.subscription, ev.kind, payload) ?? .None) is .Some(bytes) {
+            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true }
+            else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
+        }
+    }
+}
+
+priv fn ws_broadcast_custom(mut s: Server, data_json: str) {
+    for i in 0..s.ws.clients.len() {
+        if !s.ws.clients[i].session.identified() || s.ws.clients[i].drop || s.ws.clients[i].closing { continue }
+        if (s.ws.clients[i].session.emit_event(obsws.GENERAL, "CustomEvent", data_json) ?? .None) is .Some(bytes) {
+            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true }
+            else { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
+        }
+    }
+}
+
+priv fn ws_observe_events(mut s: Server, events: Vec<isocast.control.WatchEvent>) needs { Host } {
+    if s.ws.listener == 0 || events.is_empty() || !s.ws_bridge.tracker.initialized || !ws_has_identified(s) { return }
+    let live = if (events.any { e => e.kind == "setup_changed" }) {
+        s.ws_bridge.seen_version = s.demand.version
+        ws_live_snapshot(s)
+    } else { std.json.Value.Null }
+    let status = if (events.any { e => e.kind == "started" }) { ws_status_snapshot(s) } else { std.json.Value.Null }
+    let compared = false
+    for ev in events {
+        if ev.kind == "setup_changed" {
+            if compared { continue }
+            compared = true
+        }
+        let msg = std.json.Value.parse(ev.json) ?? .Null
+        let params = isocast.proto.get(msg, "params")
+        for obs in s.ws_bridge.tracker.translate(ev.kind, params, live, status) {
+            s.ws_bridge.pending_events.push(obs.clone())
+        }
+    }
+}
+
+priv fn ws_observe_replay_saved(mut s: Server, value: std.json.Value) {
+    let path = isocast.proto.text(value, "path", "")
+    if path.is_empty() { return }
+    s.ws_bridge.last_replay_path = .Some(path.clone())
+    if s.ws.listener == 0 || !s.ws_bridge.tracker.initialized { return }
+    s.ws_bridge.pending_events.push(isocast.obsws.ObsEvent {
+        subscription: obsws.OUTPUTS,
+        kind: "ReplayBufferSaved",
+        data: isocast.proto.object([("savedReplayPath", isocast.proto.string(path))]),
+    })
+}
+
+priv fn ws_observe_levels(mut s: Server) needs { Host } {
+    if s.ws.listener == 0 || !s.ws_bridge.tracker.initialized { return }
+    let any_meters = s.ws.clients.any { c =>
+        c.session.identified() && !c.drop && !c.closing && (c.session.subscriptions() & obsws.INPUT_VOLUME_METERS) != 0
+    }
+    if !any_meters { return }
+    let now = micros() / 1000
+    if now.saturating_sub(s.ws_bridge.last_meters_ms) < 50 { return }
+    s.ws_bridge.last_meters_ms = now
+    let rows: Vec<(str, f64, f64)> = []
+    let j = 0u64
+    for src in s.ctl.setup.sources {
+        if !sound_kind(src.kind) || j >= s.levels.len() { continue }
+        let m = s.levels[j]
+        j += 1
+        if m.present { rows.push((src.id.clone(), db(m.rms), db(m.peak))) }
+    }
+    let ev = isocast.obsws.meter_levels_event(s.ws_bridge.tracker.world, rows)
+    ws_emit_obs_event(mut s, ev)
+}
+
+priv fn ws_parse_rpc_reply(text: str) -> Result<std.json.Value, isocast.proto.RpcError> {
+    let msg = std.json.Value.parse(text) ?? return .Err(isocast.proto.RpcError { code: isocast.proto.FAILED, message: "invalid engine reply" })
+    let err = isocast.proto.get(msg, "error")
+    if err.is_object() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? isocast.proto.FAILED
+        let message = isocast.proto.text(err, "message", "request failed")
+        return .Err(isocast.proto.RpcError { code, message })
+    }
+    .Ok(isocast.proto.get(msg, "result"))
+}
+
+priv fn ws_record_bytes(status: std.json.Value) -> u64 needs { std.sys.Fs } {
+    let total = 0u64
+    for path in isocast.proto.strings(isocast.proto.get(status, "files")) {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) { total = total.saturating_add(info.len) }
+    }
+    total
+}
+
+priv fn ws_invoke_engine(mut s: Server, mut io: reactor.Loop, i: u64, method: str, params: std.json.Value)
+    -> Option<Result<std.json.Value, isocast.proto.RpcError>>
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let fd = s.ws.clients[i].fd
+    let rpc_id = ws_rpc_id(fd)
+    let caller = isocast.proto.Caller.ObsWebsocket { id: s.ws.clients[i].peer.text() }
+    if isocast.proto.authorize(caller, method, params) is .Err(e) {
+        return .Some(.Err(e))
+    }
+    let req = isocast.proto.Request {
+        id: isocast.proto.value(1u64),
+        method: method.clone(),
+        params: params.clone(),
+        client_id: rpc_id,
+    }
+    s.ws_bridge.capture_fd = rpc_id
+    s.ws_bridge.captured_reply = ""
+    let _ = dispatch_request(mut s, mut io, rpc_id, 0, 0, caller, req, "", false, "")?
+    s.ws_bridge.capture_fd = 0
+    if s.ws_bridge.captured_reply.is_empty() { return .None }
+    let raw = std.mem.take(mut s.ws_bridge.captured_reply)
+    let parsed = ws_parse_rpc_reply(raw)
+    if method == "replay_save" && parsed is .Ok(v) { ws_observe_replay_saved(mut s, v) }
+    .Some(parsed)
+}
+
+priv fn ws_step_task(mut s: Server, mut io: reactor.Loop, i: u64, move task_in: isocast.obsws.RequestTask, move step_in: isocast.obsws.Step)
+    -> Option<obsws.Reply>
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let task = move task_in
+    let step = move step_in
+    let fd = s.ws.clients[i].fd
+    let guard = 0u64
+    while guard < 16 {
+        guard += 1
+        match step {
+            .Done(reply) => {
+                let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                s.ws_bridge.peers[idx].task = .None
+                s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].sleep_until_ms = .None
+                return .Some(reply.clone())
+            },
+            .BroadcastCustom(payload) => {
+                ws_broadcast_custom(mut s, payload)
+                let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                s.ws_bridge.peers[idx].task = .None
+                s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].sleep_until_ms = .None
+                return .Some(obsws.Reply {})
+            },
+            .SleepMs(ms) => {
+                let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                s.ws_bridge.peers[idx].task = .Some(move task)
+                s.ws_bridge.peers[idx].waiting_rpc = false
+                s.ws_bridge.peers[idx].sleep_until_ms = .Some((micros() / 1000).saturating_add(ms))
+                return .None
+            },
+            .Call { method, params } => {
+                let m = method.clone()
+                let p = params.clone()
+                match ws_invoke_engine(mut s, mut io, i, m, p)? {
+                    .Some(res) => {
+                        let bytes = if m == "status" && res is .Ok(v) { ws_record_bytes(v) } else { 0u64 }
+                        step = task.resume_rpc(res, bytes)
+                    },
+                    .None => {
+                        let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+                        s.ws_bridge.peers[idx].sleep_budget_ms = task.sleep_budget_ms()
+                        s.ws_bridge.peers[idx].task = .Some(move task)
+                        s.ws_bridge.peers[idx].waiting_rpc = true
+                        s.ws_bridge.peers[idx].sleep_until_ms = .None
+                        return .None
+                    },
+                }
+            },
+        }
+    }
+    .Some(obsws.Reply.failure(.RequestProcessingFailed, "request step limit exceeded"))
+}
+
+priv fn ws_bridge_dispatch(mut s: Server, mut io: reactor.Loop, i: u64) -> Option<obsws.Reply>
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let .Some(req) = s.ws.clients[i].session.request() else { return .Some(obsws.Reply.failure(.RequestProcessingFailed, "missing request")) }
+    let req_type = req.request_type.clone()
+    let data_json = req.data_json.clone()
+    let batch_exec = req.batch_execution
+    let batch_idx = req.batch_index
+    let fd = s.ws.clients[i].fd
+    let idx = ws_peer_state_idx(mut s.ws_bridge, fd)
+    if batch_idx == 0 {
+        s.ws_bridge.peers[idx].sleep_budget_ms = isocast.obsws.MAX_SLEEP_MS
+        s.ws_bridge.peers[idx].incoming += 1
+    }
+    let info = isocast.obsws.RequestInfo {
+        platform: s.cfg.os.clone(),
+        isocast_version: PRODUCT.clone(),
+        incoming: s.ws_bridge.peers[idx].incoming,
+        outgoing: s.ws_bridge.peers[idx].outgoing,
+        last_replay_path: s.ws_bridge.last_replay_path.clone(),
+    }
+    let data = if data_json.is_empty() || data_json == "null" {
+        isocast.proto.object([])
+    } else {
+        isocast.proto.parse_json(data_json) catch { e => {
+            return .Some(obsws.Reply.failure(.InvalidRequestField, e.message))
+        } }
+    }
+    let budget = s.ws_bridge.peers[idx].sleep_budget_ms
+    let (task, step) = isocast.obsws.RequestTask.start(req_type, data, batch_exec, budget, info)
+    ws_step_task(mut s, mut io, i, move task, move step)?
+}
+
+priv fn ws_continue_session(mut s: Server, mut io: reactor.Loop, i: u64, reply: obsws.Reply)
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+    let action = s.ws.clients[i].session.respond(reply)
+    if action is .Dispatch {
+        // Yield until the next loop turn with read interest restored so a client
+        // disconnect during Sleep or an async RPC stops the remaining batch.
+        s.ws.clients[i].resume_check = true
+        return
+    }
+    match action {
+        .Write(bytes) | .Close { bytes, .. } => {
+            if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true; return }
+            if action is .Write(_) { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
+            if action is .Close { .. } { s.ws.clients[i].closing = true; return }
+        },
+        .Closed => { s.ws.clients[i].drop = true; return },
+        _ => {},
+    }
+    if !s.ws.clients[i].deferred.is_empty() && !s.ws.clients[i].drop && !s.ws.clients[i].closing {
+        let bytes = std.mem.take(mut s.ws.clients[i].deferred)
+        ws_feed(mut s, mut io, i, bytes)?
+    }
+}
+
+priv fn ws_bridge_flush(mut s: Server, mut io: reactor.Loop)
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+    ws_ensure_tracker(mut s)
+    // 1. Drain completed async engine RPCs.
+    if !s.ws_bridge.completions.is_empty() {
+        let done = std.mem.replace(mut s.ws_bridge.completions, [])
+        for (fd, raw) in done {
+            let .Some(ci) = (s.ws.clients.find_index { c => c.fd == fd && !c.drop && !c.closing }) else { continue }
+            let .Some(pi) = (s.ws_bridge.peers.find_index { p => p.fd == fd }) else { continue }
+            if !s.ws_bridge.peers[pi].waiting_rpc { continue }
+            let .Some(task) = s.ws_bridge.peers[pi].task.take() else { continue }
+            s.ws_bridge.peers[pi].waiting_rpc = false
+            let parsed = ws_parse_rpc_reply(raw)
+            if parsed is .Ok(v) && !isocast.proto.text(v, "path", "").is_empty() && isocast.proto.get(v, "duration_seconds").is_number() {
+                ws_observe_replay_saved(mut s, v)
+            }
+            let bytes = if parsed is .Ok(v) && isocast.proto.get(v, "files").is_array() { ws_record_bytes(v) } else { 0u64 }
+            let step = task.resume_rpc(parsed, bytes)
+            if ws_step_task(mut s, mut io, ci, move task, move step)? is .Some(reply) {
+                ws_continue_session(mut s, mut io, ci, reply)?
+            }
+        }
+    }
+    // 2. Wake completed Sleep timers.
+    let now = micros() / 1000
+    let pi = 0u64
+    while pi < s.ws_bridge.peers.len() {
+        let .Some(due) = s.ws_bridge.peers[pi].sleep_until_ms else { pi += 1; continue }
+        if now < due { pi += 1; continue }
+        let fd = s.ws_bridge.peers[pi].fd
+        s.ws_bridge.peers[pi].sleep_until_ms = .None
+        let .Some(task) = s.ws_bridge.peers[pi].task.take() else { pi += 1; continue }
+        let .Some(ci) = (s.ws.clients.find_index { c => c.fd == fd && !c.drop && !c.closing }) else { pi += 1; continue }
+        let step = task.resume_sleep()
+        if ws_step_task(mut s, mut io, ci, move task, move step)? is .Some(reply) {
+            ws_continue_session(mut s, mut io, ci, reply)?
+        }
+        pi += 1
+    }
+    // 3. Sync state changes (collections/profiles/replay/vcam/setup diffs) and emit pending OBS events.
+    if !ws_has_identified(s) {
+        if s.ws_bridge.tracker.initialized {
+            s.ws_bridge.tracker = isocast.obsws.Tracker {}
+            s.ws_bridge.pending_events.clear()
+            s.ws_bridge.seen_version = 0
+        }
+    } else if s.ws_bridge.tracker.initialized {
+        let col = ws_current_collection_name(s)
+        let prof = ws_current_profile_name(s)
+        let vcam = ws_vcam_state(s)
+        let rep = if s.demand.replaying { "running" } else { "off" }
+        if s.ctl.revision != s.ws_bridge.tracker.world.revision ||
+            s.demand.version != s.ws_bridge.seen_version ||
+            col != s.ws_bridge.tracker.collection ||
+            prof != s.ws_bridge.tracker.profile ||
+            rep != s.ws_bridge.tracker.replay ||
+            vcam != s.ws_bridge.tracker.camera {
+            s.ws_bridge.seen_version = s.demand.version
+            let synced = s.ws_bridge.tracker.sync_state(
+                ws_live_snapshot(s), .Null, col, prof, s.demand.replaying, vcam,
+            )
+            for ev in synced { s.ws_bridge.pending_events.push(ev.clone()) }
+        }
+        if !s.ws_bridge.pending_events.is_empty() {
+            let queued = std.mem.replace(mut s.ws_bridge.pending_events, [])
+            for ev in queued { ws_emit_obs_event(mut s, ev) }
+        }
+    }
+}
+test "ws_bridge enforces ObsWebsocket authority, grows large outbox, and manages Sleep/async deadlines" {
+    let ip = std.sys.IpAddr.parse("127.0.0.1")?
+    let peer_addr = std.sys.SocketAddr.from_ip(ip, 51234)
+    let peer = WsPeer {
+        fd: 42, peer: peer_addr, group: ip,
+        session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT),
+        out: ipc.Outbox.new(128)?,
+    }
+    let big = Vec.filled(300000, 65u8)
+    assert ws_push_out(mut peer, big.view_of())
+    assert peer.out.len() == 300000
+
+    let b = WsBridge {}
+    let idx = ws_peer_state_idx(mut b, 42)
+    // While waiting on Sleep or async RPC, session.next_deadline_ms() (5000ms) must be excluded.
+    b.peers[idx].sleep_until_ms = .Some(12000)
+    assert ws_peer_waiting(b, 42)
+    assert ws_bridge_deadline(b, peer) == .Some(12000)
+    b.peers[idx].sleep_until_ms = .None
+    b.peers[idx].waiting_rpc = true
+    assert ws_peer_waiting(b, 42)
+    assert ws_bridge_deadline(b, peer).is_none()
+    peer.write_until = 9000
+    assert ws_bridge_deadline(b, peer) == .Some(9000)
+    peer.write_until = 0
+    b.peers[idx].waiting_rpc = false
+    assert ws_bridge_deadline(b, peer) == .Some(5000)
+
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "WsTest",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "recording": {"folder": "/book/rec", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+            "sources": [{"id": "bg", "kind": "color", "color": "#112233"}, {"id": "mic", "kind": "tone"}],
+            "scenes": [{"id": "main", "items": [{"id": "bg-1", "source": "bg"}]}]
+        }"##)?
+        s.ws.clients.push(WsPeer {
+            fd: 77, peer: peer_addr, group: ip,
+            session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT),
+            out: ipc.Outbox.new(65536)?,
+        })
+        assert ws_target_alive(s, ws_rpc_id(77)) && !ws_target_alive(s, ws_rpc_id(78))
+        // Restricted methods must stay refused for Caller.ObsWebsocket.
+        let denied_key = ws_invoke_engine(mut s, mut io, 0, "stream_key_set", isocast.proto.object([("key", isocast.proto.string("abc"))]))?
+        assert denied_key is .Some(.Err(e)) && e.code == isocast.proto.NOT_PERMITTED
+        let denied_shut = ws_invoke_engine(mut s, mut io, 0, "shutdown", .Null)?
+        assert denied_shut is .Some(.Err(e)) && e.code == isocast.proto.NOT_PERMITTED
+        let denied_dir = ws_invoke_engine(mut s, mut io, 0, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"recording":{"folder":"/outside"}}}"#)?)?
+        assert denied_dir is .Some(.Err(e)) && e.code == isocast.proto.NOT_PERMITTED
+        // Async completion queuing captures WS_RPC_BIT replies without dropping them.
+        assert ws_capture_reply(mut s, ws_rpc_id(77), "{\"result\":{}}")
+        assert s.ws_bridge.completions.len() == 1 && s.ws_bridge.completions[0].0 == 77
+        ws_bridge_closed(mut s, 77)
+        assert s.ws_bridge.completions.is_empty() && s.ws_bridge.peers.is_empty()
+    }
+}
+priv fn ws_test_frame(payload: str) -> Vec<u8> {
+    let n = payload.len()
+    let mask: [u8; 4] = [0x12, 0x34, 0x56, 0x78]
+    let out: Vec<u8> = [0x81u8]
+    if n < 126 {
+        out.push(0x80u8 | n.to_u8())
+    } else if n < 65536 {
+        out.push(0x80u8 | 126u8)
+        out.push((n >> 8).to_u8())
+        out.push((n & 0xff).to_u8())
+    } else {
+        out.push(0x80u8 | 127u8)
+        for sh in [56u64, 48, 40, 32, 24, 16, 8, 0] {
+            out.push(((n >> sh) & 0xff).to_u8())
+        }
+    }
+    for b in mask { out.push(b) }
+    for i in 0..n { out.push(payload.byte(i) ^ mask[i % 4]) }
+    out
+}
+
+priv fn ws_test_decode_frames(bytes: [u8]) -> str {
+    let out = ""
+    let pos = 0u64
+    while pos + 2 <= bytes.len() {
+        let len_b = (bytes[pos + 1] & 0x7f).to_u64()
+        let hdr = 2u64
+        let plen = len_b
+        if len_b == 126 {
+            if pos + 4 > bytes.len() { break }
+            plen = (bytes[pos + 2].to_u64() << 8) | bytes[pos + 3].to_u64()
+            hdr = 4
+        } else if len_b == 127 {
+            if pos + 10 > bytes.len() { break }
+            plen = 0
+            for k in 0..8u64 { plen = (plen << 8) | bytes[pos + 2 + k].to_u64() }
+            hdr = 10
+        }
+        if pos + hdr + plen > bytes.len() { break }
+        if (bytes[pos] & 0x0f) == 1 {
+            out.push(std.text.from_utf8_slice(bytes[pos + hdr..pos + hdr + plen]) ?? "")
+        }
+        pos += hdr + plen
+    }
+    out
+}
+
+priv fn ws_test_read_text(mut io: reactor.Loop, fd: u64) -> str needs { reactor.Reactor } {
+    let raw: Vec<u8> = []
+    let buf = [0u8; 8192]
+    while (try reactor.Reactor.read(mut io, fd, mut buf)) is .Ok(.Bytes(n)) && n > 0 {
+        for k in 0..n { raw.push(buf[k]) }
+    }
+    ws_test_decode_frames(raw.view_of())
+}
+
+priv fn ws_test_handshake_bytes() -> str {
+    "GET / HTTP/1.1\r\nHost: 127.0.0.1:4455\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+test "ws_bridge refuses duplicate keys, deep nesting, oversized arrays, scrubs event logins, avoids Sleep spin, and handles WS browser DNS" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, Surfaces.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "WsSec",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "recording": {"folder": "/book/rec", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+            "sources": [
+                {"id": "bg", "name": "Backdrop", "kind": "color", "color": "#112233"},
+                {"id": "web", "name": "SecretPage", "kind": "browser", "url": "https://alice:hunter2@example.invalid/hud", "width": 800, "height": 600}
+            ],
+            "scenes": [{"id": "main", "name": "Main", "items": [{"id": "bg-1", "source": "bg"}]}]
+        }"##)?
+        let lfd = reactor.Reactor.listen_tcp(mut io, "127.0.0.1", 4455)?
+        s.ws.listener = lfd
+        s.ws.settings = WsSettings { enabled: true, bind: "127.0.0.1", port: 4455, auth: false }
+        let client_fd = reactor.Reactor.connect_tcp(mut io, "127.0.0.1", 4455, reactor.SocketOptions {})?
+        let evs = [reactor.Event.Timeout; 4]
+        let srv_fd = 0u64
+        for _ in 0..8u64 {
+            let _ = reactor.Reactor.poll(mut io, 0, mut evs)?
+            if evs[0] is .Accepted { conn, .. } { srv_fd = conn; break }
+            if evs[0] is .Timeout { break }
+        }
+        assert srv_fd != 0 && ws_accept(mut s, io, srv_fd)
+        // Handshake + Identify.
+        let _ = reactor.Reactor.write(mut io, client_fd, ws_test_handshake_bytes())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        let drain = [0u8; 4096]
+        let _ = reactor.Reactor.read(mut io, client_fd, mut drain)?
+        let ident = ws_test_frame("{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":4095}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, ident.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        let _ = ws_test_read_text(mut io, client_fd)
+        assert s.ws.clients[0].session.identified() && s.ws_bridge.tracker.initialized
+
+        // Blocker 4: browser-source resize event must scrub logins.
+        let prev_rev = s.ctl.revision
+        let resize_req = isocast.proto.Request {
+            id: isocast.proto.value(1u64),
+            method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"web","width":801}]}}"#)?,
+        }
+        let _ = dispatch_request(mut s, mut io, 999, 0, 0, .LocalPerson { by: "local" }, resize_req, "", false, "")?
+        assert s.ctl.revision == prev_rev + 1
+        ws_flush(mut s, mut io)?
+        let ev_text = ws_test_read_text(mut io, client_fd)
+        assert ev_text.contains("InputSettingsChanged") && ev_text.contains("[private]")
+        assert !ev_text.contains("alice") && !ev_text.contains("hunter2")
+
+        // Blocker 1: duplicate keys, 60-level nesting, and 5000-element arrays are refused before task start.
+        let deep = "{"
+        for _ in 0..60u64 { deep.push("\"a\":{") }
+        deep.push("\"x\":1")
+        for _ in 0..60u64 { deep.push("}") }
+        deep.push("}")
+        let arr = "[0"
+        for _ in 1..5000u64 { arr.push(",0") }
+        arr.push("]")
+        let bad_reqs: Vec<str> = [
+            "{\"op\":6,\"d\":{\"requestType\":\"SetInputSettings\",\"requestId\":\"d1\",\"requestData\":{\"inputName\":\"Backdrop\",\"inputName\":\"Backdrop\",\"inputSettings\":{\"color\":\"#fff\"}}}}",
+            "{\"op\":6,\"d\":{\"requestType\":\"SetInputSettings\",\"requestId\":\"d2\",\"requestData\":{\"inputName\":\"Backdrop\",\"inputSettings\":{\"color\":\"#fff\",\"color\":\"#000\"}}}}",
+            "{\"op\":6,\"d\":{\"requestType\":\"SetSourceFilterSettings\",\"requestId\":\"d3\",\"requestData\":{\"sourceName\":\"Backdrop\",\"filterName\":\"blur\",\"filterSettings\":{\"radius\":1,\"radius\":2}}}}",
+            "{\"op\":6,\"d\":{\"requestType\":\"SetInputSettings\",\"requestId\":\"d4\",\"requestData\":{\"inputName\":\"Backdrop\",\"inputSettings\":$deep}}}",
+            "{\"op\":6,\"d\":{\"requestType\":\"SetInputSettings\",\"requestId\":\"d5\",\"requestData\":{\"inputName\":\"Backdrop\",\"inputSettings\":{\"color\":$arr}}}}",
+        ]
+        for body in bad_reqs {
+            let f = ws_test_frame(body)
+            let _ = reactor.Reactor.write(mut io, client_fd, f.view_of())?
+            // Drain larger frames across multiple 4 KiB reads.
+            for _ in 0..8u64 {
+                s.ws.clients[0].readable = true
+                ws_flush(mut s, mut io)?
+            }
+            let rt = ws_test_read_text(mut io, client_fd)
+            assert rt.contains("\"result\":false") && rt.contains("\"code\":400")
+        }
+
+        // Blocker 3: 10s Sleep batch turns off read interest; pipelined second request does NOT wake poll.
+        let sleep_batch = ws_test_frame("{\"op\":8,\"d\":{\"requestId\":\"slp\",\"executionType\":0,\"requests\":[{\"requestType\":\"Sleep\",\"requestData\":{\"sleepMillis\":10000}}]}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, sleep_batch.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        assert ws_peer_waiting(s.ws_bridge, srv_fd)
+        assert s.ws.clients[0].interest == .None
+        // Send second request immediately while Sleep is active.
+        let next_req = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"after-sleep\"}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, next_req.view_of())?
+        // Poll must NOT deliver .Readable for srv_fd while interest is .None.
+        let idle_evs = [reactor.Event.Timeout; 4]
+        for _ in 0..8u64 {
+            let _ = reactor.Reactor.poll(mut io, 0, mut idle_evs)?
+            assert !(idle_evs[0] is .Readable { conn } && conn == srv_fd)
+            if idle_evs[0] is .Timeout { break }
+        }
+        // Expire the Sleep timer, flush, verify .Read interest returns and second request gets answered.
+        let pi = ws_peer_state_idx(mut s.ws_bridge, srv_fd)
+        s.ws_bridge.peers[pi].sleep_until_ms = .Some(0)
+        ws_flush(mut s, mut io)?
+        assert !ws_peer_waiting(s.ws_bridge, srv_fd) && s.ws.clients[0].interest == .Read
+        let r1t = ws_test_read_text(mut io, client_fd)
+        assert r1t.contains("\"requestId\":\"slp\"")
+        // Next poll now fires .Readable for the queued GetVersion.
+        let wake_evs = [reactor.Event.Timeout; 4]
+        let got_read = false
+        for _ in 0..8u64 {
+            let _ = reactor.Reactor.poll(mut io, 0, mut wake_evs)?
+            if wake_evs[0] is .Readable { conn } && conn == srv_fd { got_read = true; break }
+            if wake_evs[0] is .Timeout { break }
+        }
+        assert got_read
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        let r2t = ws_test_read_text(mut io, client_fd)
+        assert r2t.contains("\"requestId\":\"after-sleep\"")
+
+        // Browser DNS admission over WS: defers cleanly and completes on approval/denial.
+        let bus = snap_bus(io.waker())?
+        defer release_snaps(move bus)
+        let add_web = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"CreateInput\",\"requestId\":\"web-ok\",\"requestData\":{\"sceneName\":\"Main\",\"inputName\":\"Hud\",\"inputKind\":\"browser_source\",\"inputSettings\":{\"url\":\"http://93.184.216.34/hud\"}}}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, add_web.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        assert ws_peer_waiting(s.ws_bridge, srv_fd) && s.dns.pending.is_some()
+        let _ = pump_browser(mut s, mut io, bus, 100)?
+        let .Ok(job) = bus.lookups.try_recv() else { assert false; return }
+        assert job.hosts == ["93.184.216.34"]
+        let _ = bus.resolved.try_send((job.serial, true))
+        let _ = pump_browser(mut s, mut io, bus, 100)?
+        ws_flush(mut s, mut io)?
+        let r3t = ws_test_read_text(mut io, client_fd)
+        assert r3t.contains("\"requestId\":\"web-ok\"") && r3t.contains("\"code\":100")
+
+        // Denied host (e.g. loopback) completes with 703 CannotAct.
+        let bad_web = ws_test_frame("{\"op\":6,\"d\":{\"requestType\":\"CreateInput\",\"requestId\":\"web-no\",\"requestData\":{\"sceneName\":\"Main\",\"inputName\":\"Local\",\"inputKind\":\"browser_source\",\"inputSettings\":{\"url\":\"http://127.0.0.1:8080/\"}}}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, bad_web.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        assert s.dns.pending.is_some()
+        let _ = pump_browser(mut s, mut io, bus, 100)?
+        let .Ok(job2) = bus.lookups.try_recv() else { assert false; return }
+        let _ = bus.resolved.try_send((job2.serial, false))
+        let _ = pump_browser(mut s, mut io, bus, 100)?
+        ws_flush(mut s, mut io)?
+        let r4t = ws_test_read_text(mut io, client_fd)
+        assert r4t.contains("\"requestId\":\"web-no\"") && r4t.contains("\"code\":703")
+
+        // Disconnecting during Sleep must stop the remaining batch items on wake.
+        let batch_disc = ws_test_frame("{\"op\":8,\"d\":{\"requestId\":\"bdisc\",\"executionType\":0,\"requests\":[{\"requestType\":\"Sleep\",\"requestData\":{\"sleepMillis\":500}},{\"requestType\":\"CreateScene\",\"requestData\":{\"sceneName\":\"GhostScene\"}}]}}")
+        let _ = reactor.Reactor.write(mut io, client_fd, batch_disc.view_of())?
+        s.ws.clients[0].readable = true
+        ws_flush(mut s, mut io)?
+        assert ws_peer_waiting(s.ws_bridge, srv_fd) && s.ws.clients[0].interest == .None
+        reactor.Reactor.close_handle(mut io, client_fd)?
+        let pi2 = ws_peer_state_idx(mut s.ws_bridge, srv_fd)
+        s.ws_bridge.peers[pi2].sleep_until_ms = .Some(0)
+        // First flush wakes Sleep, sets resume_check and restores .Read without running CreateScene.
+        ws_flush(mut s, mut io)?
+        assert s.ws.clients.len() == 1 && s.ws.clients[0].resume_check && s.ws.clients[0].interest == .Read
+        assert !(s.ctl.setup.scenes.any { sc => sc.name == "GhostScene" })
+        // Next flush probes the socket, observes EOF, drops the client and never creates GhostScene.
+        ws_flush(mut s, mut io)?
+        assert s.ws.clients.is_empty() && !(s.ctl.setup.scenes.any { sc => sc.name == "GhostScene" })
+
+        // ws_stop always resets bridge state, including tracker and peers.
+        ws_stop(mut s, mut io)
+        assert s.ws_bridge.peers.is_empty() && !s.ws_bridge.tracker.initialized && s.dns.pending.is_none()
+    }
+}

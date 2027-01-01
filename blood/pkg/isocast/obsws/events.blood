@@ -1,0 +1,480 @@
+/// OBS v5 events translated from Isocast events and live setup diffs,
+/// matching crates/isocast-obsws/src/events.rs.
+namespace isocast.obsws
+
+pub struct ObsEvent {
+    pub subscription: u32
+    pub kind: str
+    pub data: std.json.Value
+}
+
+priv fn ev(subscription: u32, kind: str, data: std.json.Value) -> ObsEvent {
+    ObsEvent { subscription, kind: kind.clone(), data: data.clone() }
+}
+
+priv fn record_ev(active: bool, state: str, path: Option<str>) -> ObsEvent {
+    let p: std.json.Value = if path is .Some(s) { isocast.proto.string(s) } else { .Null }
+    ev(obsws.OUTPUTS, "RecordStateChanged", isocast.proto.object([
+        ("outputActive", isocast.proto.value(active)),
+        ("outputState", isocast.proto.string("OBS_WEBSOCKET_OUTPUT_$state")),
+        ("outputPath", p),
+    ]))
+}
+
+priv fn output_ev(kind: str, active: bool, state: str) -> ObsEvent {
+    ev(obsws.OUTPUTS, kind, isocast.proto.object([
+        ("outputActive", isocast.proto.value(active)),
+        ("outputState", isocast.proto.string("OBS_WEBSOCKET_OUTPUT_$state")),
+    ]))
+}
+
+priv fn stream_ev(before: str, after: str) -> Option<ObsEvent> {
+    match after {
+        "connecting" => .Some(output_ev("StreamStateChanged", false, "STARTING")),
+        "live" => {
+            if before == "reconnecting" { .Some(output_ev("StreamStateChanged", true, "RECONNECTED")) }
+            else { .Some(output_ev("StreamStateChanged", true, "STARTED")) }
+        },
+        "reconnecting" => .Some(output_ev("StreamStateChanged", true, "RECONNECTING")),
+        _ => {
+            if before == "offline" || before == "failed" { return .None }
+            .Some(output_ev("StreamStateChanged", false, "STOPPED"))
+        },
+    }
+}
+
+priv fn camera_ev(state: str) -> ObsEvent {
+    match state {
+        "starting" => output_ev("VirtualcamStateChanged", false, "STARTING"),
+        "running" => output_ev("VirtualcamStateChanged", true, "STARTED"),
+        "stopping" => output_ev("VirtualcamStateChanged", true, "STOPPING"),
+        _ => output_ev("VirtualcamStateChanged", false, "STOPPED"),
+    }
+}
+
+priv fn replay_ev(state: str) -> ObsEvent {
+    if state == "running" { output_ev("ReplayBufferStateChanged", true, "STARTED") }
+    else { output_ev("ReplayBufferStateChanged", false, "STOPPED") }
+}
+
+priv fn source_audio_fields(src: std.json.Value) -> (bool, f64, f64, i64, str) {
+    let a = isocast.proto.get(src, "audio")
+    let muted = isocast.proto.flag(a, "muted", isocast.proto.flag(a, "mute", false))
+    let gain = isocast.proto.get(a, "gain_db").as_f64() ?? isocast.proto.get(a, "gain").as_f64() ?? 0.0
+    let balance = isocast.proto.get(a, "balance").as_f64() ?? isocast.proto.get(a, "pan").as_f64() ?? 0.0
+    let offset = isocast.proto.get(a, "offset_ms").as_i64() ?? 0i64
+    let monitor = isocast.proto.text(a, "monitor", "off")
+    (muted, gain, balance, offset, monitor)
+}
+
+/// Diff two Worlds to produce OBS scene, input, scene-item and transition events.
+pub fn diff_worlds(old: World, next: World) -> Vec<ObsEvent> {
+    let out: Vec<ObsEvent> = []
+    let old_scenes = old.scenes()
+    let new_scenes = next.scenes()
+    let old_ids = [isocast.proto.text(s, "id", "") for s in old_scenes]
+    let new_ids = [isocast.proto.text(s, "id", "") for s in new_scenes]
+    let list_changed = false
+    for sc in old_scenes {
+        let sid = isocast.proto.text(sc, "id", "")
+        if !new_ids.contains(sid) {
+            list_changed = true
+            out.push(ev(obsws.SCENES, "SceneRemoved", isocast.proto.object([
+                ("sceneName", isocast.proto.string(old.scene_name(sid))),
+                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                ("isGroup", isocast.proto.value(false)),
+            ])))
+        }
+    }
+    for sc in new_scenes {
+        let sid = isocast.proto.text(sc, "id", "")
+        if !old_ids.contains(sid) {
+            list_changed = true
+            out.push(ev(obsws.SCENES, "SceneCreated", isocast.proto.object([
+                ("sceneName", isocast.proto.string(next.scene_name(sid))),
+                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                ("isGroup", isocast.proto.value(false)),
+            ])))
+        } else if old.scene_name(sid) != next.scene_name(sid) {
+            list_changed = true
+            out.push(ev(obsws.SCENES, "SceneNameChanged", isocast.proto.object([
+                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                ("oldSceneName", isocast.proto.string(old.scene_name(sid))),
+                ("sceneName", isocast.proto.string(next.scene_name(sid))),
+            ])))
+        }
+    }
+    if list_changed || old_ids != new_ids {
+        out.push(ev(obsws.SCENES, "SceneListChanged", isocast.proto.object([
+            ("scenes", isocast.proto.array(next.scene_list())),
+        ])))
+    }
+
+    // Inputs
+    for src in old.sources() {
+        let sid = isocast.proto.text(src, "id", "")
+        if next.source(sid).is_none() {
+            out.push(ev(obsws.INPUTS, "InputRemoved", isocast.proto.object([
+                ("inputName", isocast.proto.string(old.input_name(sid))),
+                ("inputUuid", isocast.proto.string(uuid("input", sid))),
+            ])))
+        }
+    }
+    for src in next.sources() {
+        let sid = isocast.proto.text(src, "id", "")
+        let name = next.input_name(sid)
+        let u = uuid("input", sid)
+        let .Some(before) = old.source(sid) else {
+            let data = next.input_entry(src)
+            data = json_set(data, "inputSettings", settings_of(src))
+            data = json_set(data, "defaultInputSettings", isocast.proto.object([]))
+            out.push(ev(obsws.INPUTS, "InputCreated", data))
+            continue
+        }
+        let old_name = old.input_name(sid)
+        if old_name != name {
+            out.push(ev(obsws.INPUTS, "InputNameChanged", isocast.proto.object([
+                ("inputUuid", isocast.proto.string(u)),
+                ("oldInputName", isocast.proto.string(old_name)),
+                ("inputName", isocast.proto.string(name)),
+            ])))
+        }
+        let (a_muted, a_gain, a_bal, a_off, a_mon) = source_audio_fields(before)
+        let (b_muted, b_gain, b_bal, b_off, b_mon) = source_audio_fields(src)
+        if a_muted != b_muted {
+            out.push(ev(obsws.INPUTS, "InputMuteStateChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("inputMuted", isocast.proto.value(b_muted)),
+            ])))
+        }
+        if a_gain != b_gain {
+            out.push(ev(obsws.INPUTS, "InputVolumeChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("inputVolumeMul", isocast.proto.value(db_to_mul(b_gain))),
+                ("inputVolumeDb", isocast.proto.value(b_gain)),
+            ])))
+        }
+        if a_bal != b_bal {
+            out.push(ev(obsws.INPUTS, "InputAudioBalanceChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("inputAudioBalance", isocast.proto.value((b_bal + 1.0) / 2.0)),
+            ])))
+        }
+        if a_off != b_off {
+            out.push(ev(obsws.INPUTS, "InputAudioSyncOffsetChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("inputAudioSyncOffset", isocast.proto.value(b_off)),
+            ])))
+        }
+        if a_mon != b_mon {
+            out.push(ev(obsws.INPUTS, "InputAudioMonitorTypeChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("monitorType", isocast.proto.string(monitor_type(b_mon))),
+            ])))
+        }
+        let s_new = settings_of(src)
+        if settings_of(before) != s_new {
+            out.push(ev(obsws.INPUTS, "InputSettingsChanged", isocast.proto.object([
+                ("inputName", isocast.proto.string(name)),
+                ("inputUuid", isocast.proto.string(u)),
+                ("inputSettings", s_new),
+            ])))
+        }
+    }
+
+    // Scene items in scenes present in both setups
+    for sc in new_scenes {
+        let sid = isocast.proto.text(sc, "id", "")
+        let .Some(before) = old.scene(sid) else { continue }
+        let sname = next.scene_name(sid)
+        let suuid = uuid("scene", sid)
+        let old_list = isocast.proto.items(isocast.proto.get(before, "items"))
+        let new_list = isocast.proto.items(isocast.proto.get(sc, "items"))
+        let oids = [item_id(sid, old_list[i], i) for i in 0..old_list.len()]
+        let nids = [item_id(sid, new_list[i], i) for i in 0..new_list.len()]
+        for i in 0..old_list.len() {
+            let iid = oids[i]
+            if !nids.contains(iid) {
+                let (src_name, src_uuid, _, _) = old.item_source(old_list[i])
+                out.push(ev(obsws.SCENE_ITEMS, "SceneItemRemoved", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(sname)),
+                    ("sceneUuid", isocast.proto.string(suuid)),
+                    ("sourceName", isocast.proto.string(src_name)),
+                    ("sourceUuid", isocast.proto.string(src_uuid)),
+                    ("sceneItemId", isocast.proto.value(iid)),
+                ])))
+            }
+        }
+        for i in 0..new_list.len() {
+            let iid = nids[i]
+            let was_idx = oids.find_index { x => x == iid }
+            let .Some(oi) = was_idx else {
+                let (src_name, src_uuid, _, _) = next.item_source(new_list[i])
+                out.push(ev(obsws.SCENE_ITEMS, "SceneItemCreated", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(sname)),
+                    ("sceneUuid", isocast.proto.string(suuid)),
+                    ("sourceName", isocast.proto.string(src_name)),
+                    ("sourceUuid", isocast.proto.string(src_uuid)),
+                    ("sceneItemId", isocast.proto.value(iid)),
+                    ("sceneItemIndex", isocast.proto.value(i)),
+                ])))
+                continue
+            }
+            let was = old_list[oi]
+            let cur = new_list[i]
+            let cur_vis = isocast.proto.flag(cur, "visible", true)
+            if isocast.proto.flag(was, "visible", true) != cur_vis {
+                out.push(ev(obsws.SCENE_ITEMS, "SceneItemEnableStateChanged", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(sname)),
+                    ("sceneUuid", isocast.proto.string(suuid)),
+                    ("sceneItemId", isocast.proto.value(iid)),
+                    ("sceneItemEnabled", isocast.proto.value(cur_vis)),
+                ])))
+            }
+            let cur_lock = isocast.proto.flag(cur, "locked", false)
+            if isocast.proto.flag(was, "locked", false) != cur_lock {
+                out.push(ev(obsws.SCENE_ITEMS, "SceneItemLockStateChanged", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(sname)),
+                    ("sceneUuid", isocast.proto.string(suuid)),
+                    ("sceneItemId", isocast.proto.value(iid)),
+                    ("sceneItemLocked", isocast.proto.value(cur_lock)),
+                ])))
+            }
+        }
+        let kept_old = [x for x in oids if nids.contains(x)]
+        let kept_new = [x for x in nids if oids.contains(x)]
+        if kept_old != kept_new {
+            let rows = [isocast.proto.object([("sceneItemId", isocast.proto.value(nids[i])), ("sceneItemIndex", isocast.proto.value(i))]) for i in 0..nids.len()]
+            out.push(ev(obsws.SCENE_ITEMS, "SceneItemListReindexed", isocast.proto.object([
+                ("sceneName", isocast.proto.string(sname)),
+                ("sceneUuid", isocast.proto.string(suuid)),
+                ("sceneItems", isocast.proto.array(rows)),
+            ])))
+        }
+    }
+
+    // Transition
+    if old.has_setup() && next.has_setup() {
+        let ta = isocast.proto.get(old.setup, "transition")
+        let tb = isocast.proto.get(next.setup, "transition")
+        let old_name = preset_name(old.setup, ta)
+        let new_name = preset_name(next.setup, tb)
+        if old_name != new_name {
+            out.push(ev(obsws.TRANSITIONS, "CurrentSceneTransitionChanged", isocast.proto.object([
+                ("transitionName", isocast.proto.string(new_name)),
+                ("transitionUuid", isocast.proto.string(uuid("transition", new_name))),
+            ])))
+        }
+        let da = transition_duration(ta)
+        let db = transition_duration(tb)
+        if da != db {
+            out.push(ev(obsws.TRANSITIONS, "CurrentSceneTransitionDurationChanged", isocast.proto.object([
+                ("transitionDuration", isocast.proto.value(db)),
+            ])))
+        }
+    }
+    out
+}
+
+/// Stateful event translator shared by the obs-websocket server.
+pub struct Tracker {
+    pub initialized: bool = false
+    pub world: World = World {}
+    pub studio: bool = false
+    pub recording: bool = false
+    pub record_path: Option<str> = .None
+    pub streams: Vec<(str, str)> = []
+    pub stream: str = "offline"
+    pub camera: str = "stopped"
+    pub replay: str = "off"
+    pub collection: str = ""
+    pub profile: str = ""
+}
+
+pub fn Tracker.init(live: std.json.Value, status: std.json.Value, collection: str, profile: str, replay_on: bool, vcam_state: str) -> Tracker {
+    let w = World.new(live, .Some(status.clone()))
+    let streams: Vec<(str, str)> = []
+    for s in status_streams(status) {
+        streams.push((isocast.proto.text(s, "id", "main"), isocast.proto.text(s, "state", "offline")))
+    }
+    let agg = stream_state_agg([r.1.clone() for r in streams])
+    let replay_st = if replay_on { "running" } else { isocast.proto.text(isocast.proto.get(status, "replay"), "state", "off") }
+    let cam_st = if !vcam_state.is_empty() { vcam_state.clone() } else { isocast.proto.text(isocast.proto.get(status, "virtual_camera"), "state", "stopped") }
+    Tracker {
+        initialized: true,
+        world: w,
+        studio: w.preview.is_some(),
+        recording: recording_active(status),
+        record_path: program_file(status),
+        streams,
+        stream: agg,
+        camera: cam_st,
+        replay: replay_st,
+        collection: collection.clone(),
+        profile: profile.clone(),
+    }
+}
+
+priv fn Tracker.apply_setup_diff(mut t: Tracker, live: std.json.Value) -> Vec<ObsEvent> {
+    let rev = isocast.proto.number(live, "revision", 0)
+    let setup = isocast.proto.get(live, "setup")
+    if rev == t.world.revision && setup == t.world.setup { return [] }
+    let next = World { revision: rev, setup, program: t.world.program.clone(), preview: t.world.preview.clone() }
+    let old = t.world.clone()
+    t.world = next
+    diff_worlds(old, t.world)
+}
+
+priv fn Tracker.update_stream(mut t: Tracker, st: std.json.Value) -> Vec<ObsEvent> {
+    let canvas = isocast.proto.text(st, "canvas", "main")
+    if canvas != "main" { return [] }
+    let dests = isocast.proto.items(isocast.proto.get(st, "destinations"))
+    let rows: Vec<std.json.Value> = if !dests.is_empty() { dests } else { [st.clone()] }
+    for row in rows {
+        let rc = isocast.proto.text(row, "canvas", "main")
+        if rc != "main" { continue }
+        let id = isocast.proto.text(row, "id", "main")
+        let state = isocast.proto.text(row, "state", "offline")
+        if (t.streams.find_index { p => p.0 == id }) is .Some(i) { t.streams[i].1 = state }
+        else { t.streams.push((id, state)) }
+    }
+    let now = stream_state_agg([r.1.clone() for r in t.streams])
+    let before = t.stream.clone()
+    if before == now { return [] }
+    t.stream = now.clone()
+    if stream_ev(before, now) is .Some(e) { [e] } else { [] }
+}
+
+pub fn Tracker.translate(mut t: Tracker, kind: str, params: std.json.Value, live: std.json.Value, status: std.json.Value) -> Vec<ObsEvent> {
+    match kind {
+        "setup_changed" => t.apply_setup_diff(live),
+        "scene_changed" => {
+            let canvas = isocast.proto.text(params, "canvas", "main")
+            if canvas != "main" { return [] }
+            let sc = isocast.proto.text(params, "scene", "")
+            if sc.is_empty() { return [] }
+            t.world.program = .Some(sc.clone())
+            let (name, u) = t.world.scene_ref(.Some(sc))
+            [ev(obsws.SCENES, "CurrentProgramSceneChanged", isocast.proto.object([("sceneName", name), ("sceneUuid", u)]))]
+        },
+        "preview_changed" => {
+            let sc = isocast.proto.text(params, "scene", "")
+            if sc.is_empty() { return [] }
+            let out: Vec<ObsEvent> = []
+            if !t.studio {
+                t.studio = true
+                out.push(ev(obsws.UI, "StudioModeStateChanged", isocast.proto.object([("studioModeEnabled", isocast.proto.value(true))])))
+            }
+            t.world.preview = .Some(sc.clone())
+            let (name, u) = t.world.scene_ref(.Some(sc))
+            out.push(ev(obsws.SCENES, "CurrentPreviewSceneChanged", isocast.proto.object([("sceneName", name), ("sceneUuid", u)])))
+            out
+        },
+        "preview_cleared" => {
+            t.world.preview = .None
+            if !t.studio { return [] }
+            t.studio = false
+            [ev(obsws.UI, "StudioModeStateChanged", isocast.proto.object([("studioModeEnabled", isocast.proto.value(false))]))]
+        },
+        "started" => {
+            let files = isocast.proto.strings(isocast.proto.get(params, "files"))
+            let path: Option<str> = if program_file(status) is .Some(p) { .Some(p) } else if !files.is_empty() { .Some(files[0].clone()) } else { .None }
+            let cause = isocast.proto.text(params, "cause", "")
+            let split = cause == "split" && t.recording
+            t.record_path = path.clone()
+            if split {
+                let pv: std.json.Value = if path is .Some(s) { isocast.proto.string(s) } else { .Null }
+                return [ev(obsws.OUTPUTS, "RecordFileChanged", isocast.proto.object([("newOutputPath", pv)]))]
+            }
+            t.recording = true
+            [record_ev(false, "STARTING", .None), record_ev(true, "STARTED", path)]
+        },
+        "stopped" => {
+            if !t.recording { return [] }
+            t.recording = false
+            let report = isocast.proto.get(params, "report")
+            let rfiles = isocast.proto.items(isocast.proto.get(report, "files"))
+            let k = rfiles.len()
+            while k > 0 {
+                k -= 1
+                if isocast.proto.text(rfiles[k], "source", "") == "program" {
+                    let p = isocast.proto.text(rfiles[k], "path", "")
+                    if !p.is_empty() { t.record_path = .Some(p); break }
+                }
+            }
+            [record_ev(true, "STOPPING", .None), record_ev(false, "STOPPED", t.record_path)]
+        },
+        "recording_paused" => {
+            let paused = isocast.proto.flag(isocast.proto.get(params, "recording"), "paused", false)
+            [record_ev(true, if paused { "PAUSED" } else { "RESUMED" }, .None)]
+        },
+        "stream" => t.update_stream(isocast.proto.get(params, "stream")),
+        "virtual_camera" => {
+            let st = isocast.proto.text(isocast.proto.get(params, "camera"), "state", "stopped")
+            if st == t.camera { return [] }
+            t.camera = st.clone()
+            [camera_ev(st)]
+        },
+        "replay" => {
+            let rep = isocast.proto.get(params, "replay")
+            if isocast.proto.text(rep, "canvas", "main") != "main" { return [] }
+            let st = isocast.proto.text(rep, "state", "off")
+            if st == t.replay { return [] }
+            t.replay = st.clone()
+            [replay_ev(st)]
+        },
+        "replay_saved" => {
+            let saved = isocast.proto.get(params, "saved")
+            if isocast.proto.text(saved, "canvas", "main") != "main" { return [] }
+            let path = isocast.proto.text(saved, "path", "")
+            [ev(obsws.OUTPUTS, "ReplayBufferSaved", isocast.proto.object([("savedReplayPath", isocast.proto.string(path))]))]
+        },
+        _ => [],
+    }
+}
+
+/// Sync state that may change without a dedicated engine event (library switches,
+/// replay buffer start/stop, virtual camera state, or missed setup edits).
+pub fn Tracker.sync_state(mut t: Tracker, live: std.json.Value, status: std.json.Value, collection: str, profile: str, replay_on: bool, vcam_state: str) -> Vec<ObsEvent> {
+    let out: Vec<ObsEvent> = []
+    if !collection.is_empty() && collection != t.collection {
+        t.collection = collection.clone()
+        out.push(ev(obsws.CONFIG, "CurrentSceneCollectionChanged", isocast.proto.object([("sceneCollectionName", isocast.proto.string(collection))])))
+    }
+    if !profile.is_empty() && profile != t.profile {
+        t.profile = profile.clone()
+        out.push(ev(obsws.CONFIG, "CurrentProfileChanged", isocast.proto.object([("profileName", isocast.proto.string(profile))])))
+    }
+    let next_replay = if replay_on { "running" } else { "off" }
+    if next_replay != t.replay {
+        t.replay = next_replay.clone()
+        out.push(replay_ev(next_replay))
+    }
+    if !vcam_state.is_empty() && vcam_state != t.camera {
+        t.camera = vcam_state.clone()
+        out.push(camera_ev(vcam_state))
+    }
+    for e in t.apply_setup_diff(live) { out.push(e.clone()) }
+    out
+}
+
+pub fn meter_levels_event(w: World, levels: Vec<(str, f64, f64)>) -> ObsEvent {
+    let inputs: Vec<std.json.Value> = []
+    for (src_id, rms_db, peak_db) in levels {
+        if w.source(src_id).is_none() { continue }
+        let mag = db_to_mul(std.f64.max(rms_db, -100.0))
+        let peak = db_to_mul(std.f64.max(peak_db, -100.0))
+        let ch = isocast.proto.array([isocast.proto.value(mag), isocast.proto.value(peak), isocast.proto.value(peak)])
+        inputs.push(isocast.proto.object([
+            ("inputName", isocast.proto.string(w.input_name(src_id))),
+            ("inputUuid", isocast.proto.string(uuid("input", src_id))),
+            ("inputLevelsMul", isocast.proto.array([ch])),
+        ]))
+    }
+    ev(obsws.INPUT_VOLUME_METERS, "InputVolumeMeters", isocast.proto.object([("inputs", isocast.proto.array(inputs))]))
+}

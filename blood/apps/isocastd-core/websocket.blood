@@ -15,6 +15,7 @@ priv struct WsPeer {
     fd: u64, peer: std.sys.SocketAddr, group: std.sys.IpAddr, session: obsws.Session, out: ipc.Outbox,
     refusing: bool = false, closing: bool = false, drop: bool = false,
     readable: bool = false, deferred: Vec<u8> = [], write_until: u64 = 0,
+    interest: reactor.Interest = .Read, grown_out: bool = false, resume_check: bool = false,
 }
 
 @derive(Copy)
@@ -25,7 +26,6 @@ priv struct WebSocketServer {
     settings: WsSettings = WsSettings {}, error: str = "", listener: u64 = 0, clients: Vec<WsPeer> = [],
     password: secrets.Secret = secrets.Secret.new([]), env: bool = false, logins: WsLogins = WsLogins {},
     origin_log_at: u64 = 0, origin_log_suppressed: u64 = 0,
-    scene: str = "", preview: str = "", recording: bool = false, streaming: bool = false,
 }
 
 // Bind policy uses the literal family. Only peer accounting folds mapped v4.
@@ -224,15 +224,17 @@ priv fn ws_saved(s: Server) -> str needs { std.sys.Fs, secrets.Secrets } fails {
     std.text.from_utf8_slice(key.expose()) ?? fail fault("invalid password")
 }
 
-priv fn ws_stop(mut ws: WebSocketServer, mut io: reactor.Loop) needs { reactor.Reactor } {
-    if ws.listener != 0 { reactor.Reactor.close_handle(mut io, ws.listener) ?? () }
-    ws.listener = 0
-    for c in mut ws.clients {
+priv fn ws_stop(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor, Host } {
+    ws_send_exit_started(mut s.ws, mut io)
+    if s.ws.listener != 0 { reactor.Reactor.close_handle(mut io, s.ws.listener) ?? () }
+    s.ws.listener = 0
+    for c in mut s.ws.clients {
         c.session.wipe()
         reactor.Reactor.close_handle(mut io, c.fd) ?? ()
     }
-    ws.clients.clear()
-    if !ws.env { ws.password.wipe() }
+    s.ws.clients.clear()
+    ws_bridge_reset(mut s)
+    if !s.ws.env { s.ws.password.wipe() }
 }
 
 priv fn ws_start(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } {
@@ -251,10 +253,6 @@ priv fn ws_start(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } 
         s.ws.error = "websocket: could not listen on ${ws_url(cfg)}"
         return
     }
-    s.ws.scene = s.ctl.scene.clone()
-    s.ws.preview = s.ctl.preview.clone()
-    s.ws.recording = s.ctl.session.is_some()
-    s.ws.streaming = s.demand.live
 }
 
 priv fn ws_enable_config(mut cfg: WsSettings, p: std.json.Value) fails { isocast.proto.RpcError } {
@@ -308,7 +306,7 @@ priv fn websocket_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.j
                 let key = secrets.Secret.new(password)
                 defer key.wipe()
                 if !persist_secret(s, WS_SAVED, key, clear) {
-                    ws_stop(mut s.ws, mut io)
+                    ws_stop(mut s, mut io)
                     s.ws.error = "websocket: cannot save password; ${store_hint(s)} and retry websocket_enable"
                     fail wrong_state(s.ws.error)
                 }
@@ -325,7 +323,7 @@ priv fn websocket_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.j
             ("authentication", isocast.proto.value(cfg.auth)), ("enabled", isocast.proto.value(cfg.enabled))])
         // A failed save after a credential change must not leave an older
         // password (or an unauthenticated connection) live in memory.
-        ws_stop(mut s.ws, mut io)
+        ws_stop(mut s, mut io)
         atomic("${s.book.dir}/websocket.json", config.encode()) ?? {
             s.ws.error = "websocket: cannot save settings"
             fail wrong_state(s.ws.error)
@@ -334,12 +332,22 @@ priv fn websocket_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.j
         if cfg.enabled && cfg.auth && !s.ws.env { s.ws.password = secrets.Secret.new(password) }
         ws_start(mut s, mut io)
     }
-    isocast.proto.object([("enabled", isocast.proto.value(cfg.enabled)), ("running", isocast.proto.value(s.ws.listener != 0)),
-        ("bind", isocast.proto.string(cfg.bind)), ("port", isocast.proto.value(cfg.port)), ("url", isocast.proto.string(ws_url(cfg))),
-        ("clients", isocast.proto.value(ws_count(s.ws))), ("authentication", isocast.proto.value(cfg.auth)),
-        ("obs_websocket_version", isocast.proto.string(obsws.VERSION)), ("rpc_version", isocast.proto.value(obsws.RPC_VERSION)), ("generated_password", generated),
-        ("last_error", if s.ws.error.is_empty() { .Null } else { isocast.proto.string(s.ws.error) }),
-        ("bind_warning", ws_warning(cfg)), ("warning", warning)])
+    let out = std.json.object()
+    out.push("enabled", isocast.proto.value(cfg.enabled))
+    out.push("running", isocast.proto.value(s.ws.listener != 0))
+    out.push("bind", isocast.proto.string(cfg.bind))
+    out.push("port", isocast.proto.value(cfg.port))
+    out.push("url", isocast.proto.string(ws_url(cfg)))
+    out.push("clients", isocast.proto.value(ws_count(s.ws)))
+    out.push("authentication", isocast.proto.value(cfg.auth))
+    out.push("obs_websocket_version", isocast.proto.string(obsws.VERSION))
+    out.push("rpc_version", isocast.proto.value(obsws.RPC_VERSION))
+    if generated.is_str() { out.push("generated_password", generated) }
+    if !s.ws.error.is_empty() { out.push("last_error", isocast.proto.string(s.ws.error)) }
+    let bw = ws_warning(cfg)
+    if bw.is_str() { out.push("bind_warning", bw) }
+    if warning.is_str() { out.push("warning", warning) }
+    out.finish()
 }
 
 priv fn ws_accept(mut s: Server, io: reactor.Loop, fd: u64) -> bool needs { reactor.Reactor, Host } {
@@ -361,102 +369,8 @@ priv fn ws_accept(mut s: Server, io: reactor.Loop, fd: u64) -> bool needs { reac
     true
 }
 
-// Use the same stable RFC 9562 custom UUIDs and disambiguated display
-// names as the OBS bridge. Internal ids are not a second UUID namespace.
-priv fn ws_uuid(id: str) -> str {
-    let hash = std.crypto.sha256("isocast:scene:$id")
-    hash[6] = (hash[6] & 15) | 128
-    hash[8] = (hash[8] & 63) | 128
-    let h = std.enc.hex_str(hash[0..16])
-    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
-}
-
-priv fn ws_label(sc: isocast.proto.Scene, name: str) -> bool {
-    if sc.name.is_empty() { sc.id == name } else { sc.name == name }
-}
-
-priv fn ws_name(scenes: Vec<isocast.proto.Scene>, i: u64) -> str {
-    let sc = scenes[i]
-    let name = if sc.name.is_empty() { sc.id.clone() } else { sc.name.clone() }
-    for j in 0..i {
-        if ws_label(scenes[j], name) {
-            name.push(" [${sc.id}]")
-            while (scenes.any { other => ws_label(other, name) }) { name.push(" [${sc.id}]") }
-            break
-        }
-    }
-    name
-}
-
-priv fn ws_scene(ctl: isocast.control.Controller, id: str) -> std.json.Value {
-    let .Some(i) = (ctl.setup.scenes.find_index { sc => sc.id == id }) else { return .Null }
-    isocast.proto.object([("sceneName", isocast.proto.string(ws_name(ctl.setup.scenes, i))),
-        ("sceneUuid", isocast.proto.string(ws_uuid(id)))])
-}
-
-priv fn ws_current(ctl: isocast.control.Controller, preview: bool) -> std.json.Value {
-    let scene = ws_scene(ctl, if preview { ctl.preview.clone() } else { ctl.scene.clone() })
-    let prefix = if preview { "currentPreviewScene" } else { "currentProgramScene" }
-    isocast.proto.object([("${prefix}Name", isocast.proto.get(scene, "sceneName")), ("${prefix}Uuid", isocast.proto.get(scene, "sceneUuid"))])
-}
-
-priv fn ws_request(mut s: Server, fd: u64, command: obsws.Command) -> obsws.Reply
-    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
-    if s.ctl.preview.is_empty() && command is .GetCurrentPreviewScene | .SetCurrentPreviewScene(_) {
-        return obsws.Reply.failure(.StudioModeNotActive, "Studio mode is not active")
-    }
-    let data = match command {
-        .GetVersion => return obsws.Reply.version(s.cfg.os, "Isocast", ["GetVersion", "GetSceneList", "GetCurrentProgramScene", "SetCurrentProgramScene",
-            "GetCurrentPreviewScene", "SetCurrentPreviewScene", "GetRecordStatus", "GetStreamStatus", "GetStats"]),
-        .GetSceneList => {
-            let list: Vec<std.json.Value> = []
-            for i in 0..s.ctl.setup.scenes.len() {
-                let scene = ws_scene(s.ctl, s.ctl.setup.scenes[i].id)
-                list.push(assigned(scene, "sceneIndex", isocast.proto.value(i)))
-            }
-            let current = isocast.proto.merge_patch(ws_current(s.ctl, false), ws_current(s.ctl, true))
-            assigned(current, "scenes", isocast.proto.array(list))
-        },
-        .GetCurrentProgramScene => ws_current(s.ctl, false),
-        .GetCurrentPreviewScene => ws_current(s.ctl, true),
-        .SetCurrentProgramScene(target) | .SetCurrentPreviewScene(target) => {
-            let found: Option<u64> = .None
-            for j in 0..s.ctl.setup.scenes.len() {
-                let matches = match target {
-                    .Name(name) => ws_name(s.ctl.setup.scenes, j) == name,
-                    .Uuid(uuid) => ws_uuid(s.ctl.setup.scenes[j].id) == uuid,
-                }
-                if matches { found = .Some(j); break }
-            }
-            let .Some(i) = found else { return obsws.Reply.failure(.ResourceNotFound, "Scene not found") }
-
-            let method = if command is .SetCurrentProgramScene(_) { "switch_scene" } else { "preview" }
-            let req = isocast.proto.Request { method: method.clone(), client_id: fd, params: isocast.proto.object([("scene", isocast.proto.string(s.ctl.setup.scenes[i].id))]) }
-            let tick = command_tick(mut s, method)
-            let outcome = isocast.control.handle_rpc(mut s.ctl, .ObsWebsocket { id: "$fd" }, req, tick, Host.wall())
-            s.scene_tick = 0
-            if outcome.reply is .Immediate(raw) && raw.contains("\"error\"") { return obsws.Reply.failure(.CannotAct, "Scene switch failed") }
-            handle(mut s, fd, outcome)?
-            isocast.proto.object([])
-        },
-        .GetRecordStatus | .GetStreamStatus => {
-            let record = command is .GetRecordStatus
-            let elapsed = if record && s.ctl.session is .Some(rec) { rec.manifest.duration_seconds ?? 0.0 }
-                else if !record { s.ctl.stream_stats.elapsed_seconds } else { 0.0 }
-            let status = isocast.proto.object([("outputActive", isocast.proto.value(if record { s.ctl.session.is_some() } else { s.demand.broadcast })),
-                ("outputDuration", isocast.proto.value((elapsed*1000.0).to_u64())),
-                ("outputBytes", isocast.proto.value(if record { s.committed } else { s.ctl.stream_stats.bytes_sent }))])
-            if record { assigned(status, "outputPaused", isocast.proto.value(s.demand.paused)) } else { status }
-        },
-        .GetStats => isocast.proto.object([("activeFps", isocast.proto.value(if s.demand.running { s.ctl.setup.canvas.fps } else { 0u32 })),
-            ("outputTotalFrames", isocast.proto.value(s.ctl.stream_stats.frames_sent)), ("outputSkippedFrames", isocast.proto.value(s.ctl.stream_stats.dropped_frames))]),
-        .Invalid(status) => return obsws.Reply.failure(status, "Invalid request"),
-        _ => return obsws.Reply.failure(.UnknownRequestType, "See GetVersion for available requests"),
-    }
-    obsws.Reply.success(data.encode())
-}
-
-priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8])
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     if s.ws.clients[i].refusing {
         // Reuse the handshake deadline and nonblocking close-after-flush path.
         if data.is_empty() { s.ws.clients[i].drop = true; return }
@@ -471,6 +385,7 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
     loop {
         let n = 0u64
         let now = micros()/1000
+        let was_id = s.ws.clients[i].session.identified()
         let check = s.ws.clients[i].session.awaiting_password()
         let browser = s.ws.clients[i].session.has_origin()
         let action = if check && !ws_allowed(s.ws.logins, group, browser, now) {
@@ -482,6 +397,13 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
             let good = s.ws.clients[i].session.identified()
             if good || s.ws.clients[i].session.login_failed() { ws_login(mut s.ws.logins, group, browser, now, good) }
         }
+        let now_id = s.ws.clients[i].session.identified()
+        if !was_id && now_id {
+            ws_note_frame_in(mut s, s.ws.clients[i].fd)
+            ws_ensure_tracker(mut s)
+        } else if was_id && action is .Write(_) && n > 0 {
+            ws_note_frame_in(mut s, s.ws.clients[i].fd)
+        }
         pos += n
         while action is .Dispatch {
             // Yield long serial batches to the engine. Keep at most one
@@ -491,10 +413,10 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
                 return
             }
             budget -= 1
-            let .Some(req) = s.ws.clients[i].session.request() else { s.ws.clients[i].drop = true; return }
-            let cmd = req.command.clone()
-            let fd = s.ws.clients[i].fd
-            let reply = ws_request(mut s, fd, cmd)?
+            let .Some(reply) = ws_bridge_dispatch(mut s, mut io, i)? else {
+                if pos < data.len() { s.ws.clients[i].deferred = data[pos..data.len()].to_vec() }
+                return
+            }
             action = s.ws.clients[i].session.respond(reply)
         }
         match action {
@@ -502,7 +424,8 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
                 if action is .Close { code: 403, .. } && !s.ws.settings.auth && s.ws.clients[i].session.has_origin() {
                     ws_log_refused_origin(mut s.ws, s.ws.clients[i].peer, s.ws.clients[i].session.origin_header(), now)
                 }
-                if (try s.ws.clients[i].out.try_push(bytes)).is_err() { s.ws.clients[i].drop = true; return }
+                if !ws_push_out(mut s.ws.clients[i], bytes) { s.ws.clients[i].drop = true; return }
+                if action is .Write(_) && now_id { ws_note_frame_out(mut s, s.ws.clients[i].fd) }
                 if action is .Close { .. } { s.ws.clients[i].closing = true; return }
             },
             .Closed => { s.ws.clients[i].drop = true; return },
@@ -512,81 +435,81 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
     }
 }
 
-priv fn ws_deadline(peer: WsPeer) -> Option<u64> {
-    let due = peer.session.next_deadline_ms()
-    if peer.write_until != 0 { return .Some(std.num.min(due ?? peer.write_until, peer.write_until)) }
-    if !peer.closing && (peer.session.request().is_some() || !peer.deferred.is_empty()) { return .Some(0) }
-    due
-}
-
 priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64)
-    needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+    needs { srt.Associations, Worker, secrets.Secrets, Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     let now = micros()/1000
     if s.ws.clients[i].write_until != 0 && now >= s.ws.clients[i].write_until { s.ws.clients[i].drop = true }
     if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
+    if ws_peer_waiting(s.ws_bridge, s.ws.clients[i].fd) { return }
     if s.ws.clients[i].session.next_deadline_ms() is .Some(at) && now >= at {
-        ws_feed(mut s, i, [])?
+        ws_feed(mut s, mut io, i, [])?
         if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
     }
     if s.ws.clients[i].write_until != 0 { return }
+    if s.ws.clients[i].resume_check {
+        if s.ws.clients[i].interest != .Read { return }
+        s.ws.clients[i].resume_check = false
+        s.ws.clients[i].readable = false
+        let probe = [0u8; 4096]
+        match reactor.Reactor.read(mut io, s.ws.clients[i].fd, mut probe) ?? reactor.IoStatus.Eof {
+            .Bytes(n) => {
+                if s.ws.clients[i].deferred.len() + n > obsws.DEFAULT_LIMIT { s.ws.clients[i].drop = true; return }
+                for k in 0..n { s.ws.clients[i].deferred.push(probe[k]) }
+            },
+            .Eof => { s.ws.clients[i].drop = true; return },
+            _ => {},
+        }
+    }
     if s.ws.clients[i].session.request().is_some() || !s.ws.clients[i].deferred.is_empty() {
         let bytes = std.mem.take(mut s.ws.clients[i].deferred)
-        return ws_feed(mut s, i, bytes)?
+        return ws_feed(mut s, mut io, i, bytes)?
     }
     if !s.ws.clients[i].readable { return }
     s.ws.clients[i].readable = false
     let bytes = [0u8; 4096]
     match reactor.Reactor.read(mut io, s.ws.clients[i].fd, mut bytes) ?? reactor.IoStatus.Eof {
-        .Bytes(n) => ws_feed(mut s, i, bytes[0..n])?,
+        .Bytes(n) => ws_feed(mut s, mut io, i, bytes[0..n])?,
         .Eof => s.ws.clients[i].drop = true,
         _ => {},
     }
 }
 
-priv fn ws_event(mut ws: WebSocketServer, mask: u32, name: str, data: std.json.Value) {
-    let payload = data.encode()
-    for peer in mut ws.clients {
-        if !peer.session.identified() { continue }
-        if (peer.session.emit_event(mask, name, payload) ?? .None) is .Some(bytes) {
-            if (try peer.out.try_push(bytes)).is_err() { peer.drop = true }
-        }
-    }
-}
-
-priv fn ws_flush(mut s: Server, mut io: reactor.Loop) needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, std.sys.Stdio } fails { Fault } {
+priv fn ws_flush(mut s: Server, mut io: reactor.Loop)
+    needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, std.sys.Stdio } fails { Fault } {
     if s.ws.listener == 0 { return }
+    ws_bridge_flush(mut s, mut io)?
     for i in 0..s.ws.clients.len() { ws_read(mut s, mut io, i)? }
-    if s.ws.scene != s.ctl.scene {
-        s.ws.scene = s.ctl.scene.clone()
-        ws_event(mut s.ws, obsws.SCENES, "CurrentProgramSceneChanged", ws_scene(s.ctl, s.ctl.scene))
-    }
-    if s.ws.preview != s.ctl.preview {
-        s.ws.preview = s.ctl.preview.clone()
-        if !s.ws.preview.is_empty() {
-            ws_event(mut s.ws, obsws.SCENES, "CurrentPreviewSceneChanged", ws_scene(s.ctl, s.ctl.preview))
-        }
-    }
-    for record in [true, false] {
-        let on = if record { s.ctl.session.is_some() } else { s.demand.live }
-        if on == (if record { s.ws.recording } else { s.ws.streaming }) { continue }
-        if record { s.ws.recording = on } else { s.ws.streaming = on }
-        let state = if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" }
-        ws_event(mut s.ws, obsws.OUTPUTS, if record { "RecordStateChanged" } else { "StreamStateChanged" },
-            isocast.proto.object([("outputActive", isocast.proto.value(on)), ("outputState", isocast.proto.string(state))]))
-    }
+    ws_bridge_flush(mut s, mut io)?
     let i = 0u64
     while i < s.ws.clients.len() {
         let fd = s.ws.clients[i].fd
         let drained = s.ws.clients[i].drop || (flush_queue(mut io, fd, mut s.ws.clients[i].out) ?? { s.ws.clients[i].drop = true; true })
         if (s.ws.clients[i].write_until != 0) == drained {
-            reactor.Reactor.set_interest(mut io, fd, if drained { .Read } else { .Write }) ?? { s.ws.clients[i].drop = true }
             s.ws.clients[i].write_until = if drained { 0u64 } else { micros()/1000 + 5000 }
         }
+        if drained && s.ws.clients[i].grown_out && !s.ws.clients[i].drop && !s.ws.clients[i].closing {
+            if (try ipc.Outbox.new(262144)) is .Ok(small) {
+                s.ws.clients[i].out = small
+                s.ws.clients[i].grown_out = false
+            }
+        }
         if s.ws.clients[i].drop || (drained && s.ws.clients[i].closing) {
+            ws_bridge_closed(mut s, fd)
             s.ws.clients[i].session.wipe()
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.ws.clients.swap_remove(i) ?? break
-        } else { i += 1 }
+        } else {
+            let waiting = ws_peer_waiting(s.ws_bridge, fd)
+            let want = if !drained { reactor.Interest.Write }
+                else if waiting { reactor.Interest.None }
+                else { reactor.Interest.Read }
+            if s.ws.clients[i].interest != want {
+                if want is .None { s.ws.clients[i].readable = false }
+                reactor.Reactor.set_interest(mut io, fd, want) ?? { s.ws.clients[i].drop = true }
+                s.ws.clients[i].interest = want
+            }
+            i += 1
+        }
     }
 }
 

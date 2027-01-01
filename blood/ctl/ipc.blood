@@ -122,6 +122,11 @@ priv linear struct Conn {
     pub fd: i32,
     pub autostart: bool = false,
     pub explicit_socket: bool = false,
+    pub explicit_engine: bool = false,
+    pub no_start: bool = false,
+    pub reconcile_existing: bool = false,
+    pub handoff_warning: str = "",
+    pub warned: bool = false,
     pub timeout_ms: u64 = 0,
     pub next_id: u64,
     pub path: str,
@@ -204,15 +209,7 @@ priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
     if c.path.is_empty() {
         c.path = resolve_socket("")
     }
-    match conn_connect(mut c) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => {
-            if !e.not_running || !c.autostart { return .Err(e) }
-            let helper = find_helper(true) catch { err => return .Err(start_error(err.message)) }
-            let .Some(exe) = helper else { return .Err(e) }
-            launch(mut c, exe)
-        },
-    }
+    ensure_local_engine(mut c)
 }
 
 priv fn conn_connect(mut c: Conn) -> Result<(), RpcReply> needs { CtlHost, std.os.Libc } {
@@ -330,6 +327,93 @@ test "remote reply budgets include long polls, finalization and picture collecti
     assert remote_read_ms("apply_checked", "{\"wait_seconds\":500}") == 105000
 }
 
+priv fn conn_wait_hangup(c: Conn, timeout_ms: u64) -> bool
+    needs { CtlHost, std.os.Libc, std.sys.Clock }
+{
+    if c.fd < 0 { return true }
+    let until = std.sys.Clock.now() + timeout_ms * 1000000
+    let probe = [0u8; 64]
+    loop {
+        if std.sys.Clock.now() >= until { return false }
+        match try receive(c.fd, mut probe, until) {
+            .Ok(n) => {
+                if n == 0 { return true }
+                if n < 0 { return false }
+            },
+            .Err(_) => return true,
+        }
+    }
+}
+
+priv fn conn_raw_rpc(mut c: Conn, method: str, timeout_ms: u64) -> (isocast.handoff.RpcOutcome, std.bytes.Bytes)
+    needs { CtlHost, std.os.Libc, std.sys.Clock }
+{
+    let empty = std.bytes.Bytes.new()
+    let id = c.next_id
+    c.next_id += 1
+    c.tx.clear()
+    c.tx.reserve(method.len() + 48)
+    c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    c.tx.push_u64(id)
+    c.tx.push_str(",\"method\":")
+    std.json.push_str(mut c.tx, method)
+    c.tx.push_str("}\n")
+    let wr = try conn_write(mut c)
+    c.tx.clear()
+    if wr is .Err(e) {
+        conn_close(mut c)
+        return (isocast.handoff.RpcOutcome { ok: false, peer_hung_up: true, code: -32000, message: e.message }, move empty)
+    }
+    let saved = c.timeout_ms
+    c.timeout_ms = timeout_ms
+    let line = std.bytes.Bytes.new()
+    let em = ""
+    let st = conn_read_line(mut c, mut line, mut em, timeout_ms)
+    c.timeout_ms = saved
+    if st != 0 {
+        conn_close(mut c)
+        let low = std.text.ascii_lower_str(em)
+        let hung = st == 1 || (st == 2 && (low.contains("reset") || low.contains("broken") || low.contains("closed") || low.contains("pipe")))
+        return (isocast.handoff.RpcOutcome {
+            ok: false,
+            peer_hung_up: hung,
+            timed_out: st == 3,
+            code: -32000,
+            message: em,
+        }, move empty)
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
+        std.json.Bad { .. } => {
+            conn_close(mut c)
+            return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent an unreadable JSON response" }, move empty)
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        conn_close(mut c)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent a non-object response" }, move empty)
+    }
+    if root.get("id") is .Some(rid) && !rid.is_null() && rid.as_u64() != .Some(id) {
+        conn_close(mut c)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a mismatched response id" }, move empty)
+    }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
+        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
+        return (isocast.handoff.RpcOutcome { ok: false, is_rpc_error: true, code, message: msg }, move empty)
+    }
+    let out = std.bytes.Bytes.new()
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        out.reserve(rb.len())
+        out.push_bytes(rb)
+    } else {
+        out.push_str("null")
+    }
+    (isocast.handoff.RpcOutcome { ok: true }, move out)
+}
+
 priv fn conn_call(
     mut c: Conn,
     method: str,
@@ -339,6 +423,19 @@ priv fn conn_call(
     invitation_path: str,
 ) -> RpcReply needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if conn_ensure(mut c) is .Err(re) { return re }
+    if (method == "start" || method == "stream_start") && !c.warned && c.handoff_warning.is_empty() && c.target.is_none() {
+        if isocast.handoff.host.bundled_build() is .Some(expected) {
+            let (st_out, st_body) = conn_raw_rpc(mut c, "status", isocast.handoff.BUSY_TIMEOUT_MS)
+            if st_out.ok {
+                if isocast.handoff.older_engine(isocast.handoff.parse_status_daemon(st_body.view_of()), expected) is .Some(stale) {
+                    c.warned = true
+                    stderr_line(isocast.handoff.stale_engine_warning(stale))
+                }
+            } else if c.fd < 0 {
+                return reply_err(-32000, st_out.message, false, false)
+            }
+        }
+    }
     let id = c.next_id
     c.next_id += 1
     c.tx.clear()
@@ -430,6 +527,9 @@ priv fn conn_call(
         out.push_bytes(rb)
     } else {
         out.push_str("null")
+    }
+    if method == "status" && !c.handoff_warning.is_empty() {
+        out = isocast.handoff.inject_status_warning(out.view_of(), c.handoff_warning)
     }
     RpcReply { ok: true, not_running: false, unreachable: false, code: 0, err: "", result: move out }
 }

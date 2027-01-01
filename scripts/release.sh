@@ -501,7 +501,13 @@ fi
 if [ "$blood_bundle" = 1 ]; then
     # build-all strips and ad-hoc signs its own outputs. Never run a compiler
     # in --sign-only, and never pass these through Cargo's dSYM staging.
+    if [ "$dry_run" = 1 ]; then
+        companion_commit=0000000000000000000000000000000000000000
+    else
+        companion_commit="$(git rev-parse HEAD)"
+    fi
     run_clean MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD="$root/scripts/b" PYTHON="$py" \
+        ISOCAST_BUILD_VERSION="$build_version" ISOCAST_BUILD_COMMIT="$companion_commit" ISOCAST_RELEASE_BUILD=1 \
         "$root/blood/build-all.sh" --only log-relay --only projector --only mcp --only isocast-run \
         --check --out "$output/work/companions"
     for bin in "${companions[@]}"; do

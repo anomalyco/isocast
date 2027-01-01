@@ -263,3 +263,5 @@ bool iso_wait(int32_t fd, uint64_t tick) {
     }
     return false;
 }
+
+#include "../../isocastd-core/native/relay_spawn.h"

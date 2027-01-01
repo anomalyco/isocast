@@ -1,0 +1,916 @@
+/// Scene, group and scene-item operations matching crates/isocast-obsws/src/requests/scenes.rs.
+namespace isocast.obsws
+
+priv fn invalid_field(msg: str) -> Fail { Fail { code: CODE_INVALID_REQUEST_FIELD, comment: msg.clone() } }
+priv fn unsupported_field(msg: str) -> Fail { Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: msg.clone() } }
+
+pub fn scenes_canvas(d: std.json.Value) -> str fails { Fail } {
+    let raw = data_opt_str(d, "canvasUuid")? ?? "main"
+    if raw.is_empty() || raw.len() > 64 { fail invalid_field("canvasUuid: invalid canvas id") }
+    let bytes: [u8] = raw
+    for c in bytes {
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-') {
+            fail invalid_field("canvasUuid: invalid canvas id `$raw`")
+        }
+    }
+    raw
+}
+
+pub struct GroupInfo {
+    pub scene_id: str
+    pub path: Vec<u64>
+    pub name: str
+    pub uuid_str: str
+    pub item: std.json.Value
+}
+
+priv fn path_debug(path: [u64]) -> str {
+    let parts = ["$p" for p in path]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn walk_groups(scene_id: str, items: Vec<std.json.Value>, mut path: Vec<u64>, mut used: Vec<str>, mut out: Vec<GroupInfo>) {
+    for i in 0..items.len() {
+        let item = items[i]
+        let children = isocast.proto.items(isocast.proto.get(item, "children"))
+        if children.is_empty() { continue }
+        path.push(i)
+        let has_src = isocast.proto.get(item, "source").as_str().is_some()
+        let has_sc = isocast.proto.get(item, "scene").as_str().is_some()
+        if !has_src && !has_sc {
+            let base = isocast.proto.get(item, "id").as_str() ?? "group"
+            let key = isocast.proto.get(item, "id").as_str() ?? "#${path_debug(path.view_of())}"
+            let name = base.clone()
+            let n = 1u64
+            while used.contains(name) {
+                n += 1
+                name = "$base [$n]"
+            }
+            used.push(name.clone())
+            out.push(GroupInfo {
+                scene_id: scene_id.clone(),
+                path: path.clone(),
+                name,
+                uuid_str: uuid("item", "$scene_id:$key"),
+                item: item.clone(),
+            })
+        }
+        walk_groups(scene_id, children, mut path, mut used, mut out)
+        if !path.is_empty() { let _ = path.try_remove(path.len() - 1) }
+    }
+}
+
+pub fn find_groups(w: World) -> Vec<GroupInfo> {
+    let scenes = w.scenes()
+    let any_children = false
+    for sc in scenes {
+        for it in isocast.proto.items(isocast.proto.get(sc, "items")) {
+            if !isocast.proto.items(isocast.proto.get(it, "children")).is_empty() { any_children = true; break }
+        }
+        if any_children { break }
+    }
+    if !any_children { return [] }
+    let used: Vec<str> = []
+    for sc in scenes {
+        let id = isocast.proto.text(sc, "id", "")
+        if !used.contains(id) { used.push(id.clone()) }
+        let sn = w.scene_name(id)
+        if !used.contains(sn) { used.push(sn) }
+    }
+    for src in w.sources() {
+        let nm = w.input_name(isocast.proto.text(src, "id", ""))
+        if !used.contains(nm) { used.push(nm) }
+    }
+    let out: Vec<GroupInfo> = []
+    let path: Vec<u64> = []
+    for sc in scenes {
+        let sid = isocast.proto.text(sc, "id", "")
+        walk_groups(sid, isocast.proto.items(isocast.proto.get(sc, "items")), mut path, mut used, mut out)
+    }
+    out
+}
+
+priv fn check_scene_name(w: World, name: str) fails { Fail } {
+    if name.trim().is_empty() {
+        fail Fail { code: CODE_REQUEST_FIELD_EMPTY, comment: "Give a nonblank scene name." }
+    }
+    for sc in w.scenes() {
+        if w.scene_name(isocast.proto.text(sc, "id", "")) == name {
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+        }
+    }
+    for src in w.sources() {
+        if w.input_name(isocast.proto.text(src, "id", "")) == name {
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+        }
+    }
+    for g in find_groups(w) {
+        if g.name == name {
+            fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source or scene named `$name` already exists." }
+        }
+    }
+}
+
+priv fn check_shift(items: [std.json.Value]) fails { Fail } {
+    for it in items {
+        if item_key(it).is_none() {
+            fail unsupported_field("Give anonymous items an id before changing their index.")
+        }
+    }
+}
+
+priv fn prune_scene_items(items: Vec<std.json.Value>, scene_id: str) -> Vec<std.json.Value> fails { Fail } {
+    let first_at: Option<u64> = .None
+    for i in 0..items.len() {
+        if isocast.proto.get(items[i], "scene").as_str() == .Some(scene_id.clone()) {
+            first_at = .Some(i)
+            break
+        }
+    }
+    if first_at is .Some(at) && at + 1 < items.len() {
+        check_shift(items.view_of()[at + 1..items.len()])?
+    }
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        if isocast.proto.get(item, "scene").as_str() == .Some(scene_id.clone()) { continue }
+        let next = item.clone()
+        let children = isocast.proto.items(isocast.proto.get(next, "children"))
+        if !children.is_empty() {
+            next = json_set(next, "children", isocast.proto.array(prune_scene_items(children, scene_id)?))
+        }
+        out.push(next)
+    }
+    out
+}
+
+priv fn remove_scene_from_setup(setup: std.json.Value, id: str) -> std.json.Value fails { Fail } {
+    let scenes: Vec<std.json.Value> = []
+    for sc in isocast.proto.items(isocast.proto.get(setup, "scenes")) {
+        if isocast.proto.text(sc, "id", "") == id { continue }
+        let next = json_set(sc, "items", isocast.proto.array(prune_scene_items(isocast.proto.items(isocast.proto.get(sc, "items")), id)?))
+        let vert = isocast.proto.get(next, "vertical")
+        if vert.is_object() {
+            let vi = prune_scene_items(isocast.proto.items(isocast.proto.get(vert, "items")), id)?
+            next = json_set(next, "vertical", json_set(vert, "items", isocast.proto.array(vi)))
+        }
+        let canvases = isocast.proto.get(next, "canvases")
+        if canvases is .Object { keys, values } {
+            let out_c = std.json.object()
+            for i in 0..keys.len() {
+                let lay = values.get(i)
+                if lay.is_object() {
+                    let ci = prune_scene_items(isocast.proto.items(isocast.proto.get(lay, "items")), id)?
+                    out_c.push(keys.get(i), json_set(lay, "items", isocast.proto.array(ci)))
+                } else { out_c.push(keys.get(i), lay) }
+            }
+            next = json_set(next, "canvases", out_c.finish())
+        }
+        scenes.push(next)
+    }
+    json_set(setup, "scenes", isocast.proto.array(scenes))
+}
+
+priv fn scene_transition_edit(old: Option<std.json.Value>, setup: std.json.Value, d: std.json.Value) -> Option<std.json.Value> fails { Fail } {
+    let default_t = isocast.proto.get(setup, "transition")
+    let def_dur = if transition_fixed(default_t) { 300u64 } else { transition_duration(default_t) }
+    let name = data_opt_str(d, "transitionName")?
+    let next: Option<std.json.Value> = if name.is_none() {
+        if json_has_key(d, "transitionName") { .None } else { old.clone() }
+    } else {
+        let wanted = name ?? ""
+        if old is .Some(ot) && preset_name(setup, ot) == wanted {
+            .Some(ot.clone())
+        } else if isocast.proto.get(isocast.proto.get(setup, "transition_presets"), wanted).is_object() {
+            .Some(isocast.proto.get(isocast.proto.get(setup, "transition_presets"), wanted))
+        } else {
+            let ms = if old is .Some(ot) {
+                if transition_fixed(ot) { 300u64 } else { transition_duration(ot) }
+            } else { def_dur }
+            let t_obj = if wanted == "Cut" {
+                isocast.proto.object([("kind", isocast.proto.string("cut"))])
+            } else if wanted == preset_name(setup, default_t) && default_t.is_object() {
+                json_set(default_t, "duration_ms", isocast.proto.value(ms))
+            } else {
+                let kind_label = match wanted {
+                    "Fade" => "fade",
+                    "Swipe" => "swipe",
+                    "Slide" => "slide",
+                    "Fade to Color" => "fade_to_color",
+                    "Luma Wipe" => "luma_wipe",
+                    "Move" => "move",
+                    _ => fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No transition named `$wanted`." },
+                }
+                let base = isocast.proto.object([
+                    ("kind", isocast.proto.string(kind_label)),
+                    ("duration_ms", isocast.proto.value(ms)),
+                ])
+                if kind_label == "swipe" { json_set(base, "swipe_in", isocast.proto.value(true)) } else { base }
+            }
+            .Some(t_obj)
+        }
+    }
+    if data_get(d, "transitionDuration").is_some() {
+        let ms = data_need_int(d, "transitionDuration", 50, MAX_TRANSITION_MS.to_i64())?
+        let .Some(t) = next else {
+            fail unsupported_field("`transitionDuration` needs a scene transition with a configurable duration.")
+        }
+        if transition_fixed(t) {
+            fail unsupported_field("`transitionDuration` needs a scene transition with a configurable duration.")
+        }
+        next = .Some(json_set(t, "duration_ms", isocast.proto.value(ms.to_u64())))
+    } else if json_has_key(d, "transitionDuration") {
+        if next is .Some(t) && !transition_fixed(t) {
+            next = .Some(json_set(t, "duration_ms", isocast.proto.value(def_dur)))
+        }
+    }
+    next
+}
+
+priv fn collect_keys_ids(scene_id: str, items: Vec<std.json.Value>, mut keys: Vec<str>, mut ids: Vec<i64>) {
+    for i in 0..items.len() {
+        let item = items[i]
+        if item_key(item) is .Some(k) && !keys.contains(k) { keys.push(k) }
+        let iid = item_id(scene_id, item, i)
+        if !ids.contains(iid) { ids.push(iid) }
+        let children = isocast.proto.items(isocast.proto.get(item, "children"))
+        if !children.is_empty() { collect_keys_ids(scene_id, children, mut keys, mut ids) }
+    }
+}
+
+priv fn rekey_item(scene_id: str, item: std.json.Value, revision: u64, mut counter: u64, mut keys: Vec<str>, mut ids: Vec<i64>) -> std.json.Value {
+    let next = item.clone()
+    let children = isocast.proto.items(isocast.proto.get(next, "children"))
+    if !children.is_empty() {
+        let updated: Vec<std.json.Value> = []
+        for ch in children { updated.push(rekey_item(scene_id, ch, revision, mut counter, mut keys, mut ids)) }
+        next = json_set(next, "children", isocast.proto.array(updated))
+    }
+    loop {
+        counter += 1
+        let k = "item-$revision-$counter"
+        if !keys.contains(k) {
+            keys.push(k.clone())
+            let cand = json_set(next, "id", isocast.proto.string(k))
+            let iid = item_id(scene_id, cand, 0)
+            if !ids.contains(iid) {
+                ids.push(iid)
+                return cand
+            }
+        }
+    }
+}
+
+priv fn append_item_to_scene(setup: std.json.Value, scene_id: str, item: std.json.Value, revision: u64) -> (std.json.Value, std.json.Value) fails { Fail } {
+    let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
+    let idx = scenes.find_index { s => isocast.proto.text(s, "id", "") == scene_id } ??
+        fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The scene went away." }
+    let existing = isocast.proto.items(isocast.proto.get(scenes[idx], "items"))
+    let keys: Vec<str> = []
+    let ids: Vec<i64> = []
+    collect_keys_ids(scene_id, existing, mut keys, mut ids)
+    let counter = 0u64
+    let rekeyed = rekey_item(scene_id, item, revision, mut counter, mut keys, mut ids)
+    let new_id = item_id(scene_id, rekeyed, existing.len())
+    let nested = isocast.proto.get(rekeyed, "scene").as_str().is_some() || !isocast.proto.items(isocast.proto.get(rekeyed, "children")).is_empty()
+    existing.push(rekeyed)
+    scenes[idx] = json_set(scenes[idx], "items", isocast.proto.array(existing))
+    if nested {
+        if isocast.proto.check_scene_graph(scenes) is .Some((bad, why)) {
+            fail invalid_field("scenes.$bad: $why")
+        }
+    }
+    let next_setup = json_set(setup, "scenes", isocast.proto.array(scenes))
+    (isocast.proto.object([("sceneItemId", isocast.proto.value(new_id))]), next_setup)
+}
+
+priv fn new_scene_item(w: World, d: std.json.Value) -> std.json.Value fails { Fail } {
+    let name = data_opt_str(d, "sourceName")?
+    let id = data_opt_str(d, "sourceUuid")?
+    if name.is_none() && id.is_none() { fail missing_field("sourceName` or `sourceUuid") }
+    let inp = w.find_input(name, id)
+    let sc = w.find_scene(name, id)
+    if inp.is_some() && sc.is_some() { fail invalid_field("Ambiguous `sourceName`; use `sourceUuid`.") }
+    if inp.is_none() && sc.is_none() { fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No such input or nested scene." } }
+    let enabled = data_opt_bool(d, "sceneItemEnabled")? ?? true
+    let (cw, ch, _) = setup_canvas_of(w.setup, "main") ?? (1920u32, 1080u32, 60u32)
+    let item = isocast.proto.object([("visible", isocast.proto.value(enabled))])
+    if inp is .Some(src) {
+        let sid = isocast.proto.text(src, "id", "")
+        item = json_set(item, "source", isocast.proto.string(sid))
+        let audio_only = source_has_audio(src) && !source_has_video(src)
+        if !audio_only {
+            item = json_set(item, "rect", isocast.proto.object([
+                ("x", isocast.proto.value(0i64)), ("y", isocast.proto.value(0i64)),
+                ("width", isocast.proto.value(cw)), ("height", isocast.proto.value(ch)),
+            ]))
+        }
+    } else if sc is .Some(nested) {
+        let sid = isocast.proto.text(nested, "id", "")
+        item = json_set(item, "scene", isocast.proto.string(sid))
+        item = json_set(item, "rect", isocast.proto.object([
+            ("x", isocast.proto.value(0i64)), ("y", isocast.proto.value(0i64)),
+            ("width", isocast.proto.value(cw)), ("height", isocast.proto.value(ch)),
+        ]))
+    }
+    item
+}
+
+// --- Geometry ---
+
+@derive(Copy)
+priv struct Geometry {
+    origin_x: f64
+    origin_y: f64
+    size_w: u32
+    size_h: u32
+    has_source: bool
+    source_w: u32
+    source_h: u32
+}
+
+priv fn item_transform_fields(item: std.json.Value) -> (f64, f64, f64, f64, bool, bool) {
+    let t = isocast.proto.get(isocast.proto.get(item, "style"), "transform")
+    let tr = isocast.proto.items(isocast.proto.get(t, "translate"))
+    let tx = if tr.len() >= 1 { tr[0].as_f64() ?? 0.0 } else { 0.0 }
+    let ty = if tr.len() >= 2 { tr[1].as_f64() ?? 0.0 } else { 0.0 }
+    let rot = isocast.proto.get(t, "rotate").as_f64() ?? 0.0
+    let scale = isocast.proto.get(t, "scale").as_f64() ?? 1.0
+    let fh = isocast.proto.flag(t, "flip_horizontal", false)
+    let fv = isocast.proto.flag(t, "flip_vertical", false)
+    (tx, ty, rot, scale, fh, fv)
+}
+
+priv fn item_scales(item: std.json.Value) -> (f64, f64) {
+    let (_, _, _, scale, fh, fv) = item_transform_fields(item)
+    (if fh { -scale } else { scale }, if fv { -scale } else { scale })
+}
+
+priv fn picture_size(w: World, item: std.json.Value, status: Option<std.json.Value>) -> Option<(u32, u32)> {
+    if !w.has_setup() { return .None }
+    let (cw, ch, _) = setup_canvas_of(w.setup, "main") ?? (1920u32, 1080u32, 60u32)
+    if isocast.proto.get(item, "scene").as_str().is_some() { return .Some((cw, ch)) }
+    let .Some(sid) = isocast.proto.get(item, "source").as_str() else { return .None }
+    if status is .Some(st) {
+        let srcs = isocast.proto.items(isocast.proto.get(isocast.proto.get(st, "engine"), "sources"))
+        for row in srcs {
+            if isocast.proto.text(row, "source", "") == sid {
+                let sw = isocast.proto.dimension(row, "width", 0)
+                let sh = isocast.proto.dimension(row, "height", 0)
+                if sw != 0 && sh != 0 { return .Some((sw, sh)) }
+            }
+        }
+    }
+    let .Some(src) = w.source(sid) else { return .None }
+    let kind = isocast.proto.text(src, "kind", "")
+    match kind {
+        "test_pattern" => .Some((isocast.proto.dimension(src, "width", 1920), isocast.proto.dimension(src, "height", 1080))),
+        "browser" => .Some((isocast.proto.dimension(src, "width", 800), isocast.proto.dimension(src, "height", 600))),
+        "chat" => .Some((isocast.proto.dimension(src, "width", 480), isocast.proto.dimension(src, "height", 720))),
+        "color" | "solid" => {
+            let sw = isocast.proto.dimension(src, "width", 0)
+            let sh = isocast.proto.dimension(src, "height", 0)
+            if sw > 0 && sh > 0 { .Some((sw, sh)) } else { .Some((cw, ch)) }
+        },
+        "camera" | "image" | "slideshow" | "text" => {
+            let sw = isocast.proto.dimension(src, "width", 0)
+            let sh = isocast.proto.dimension(src, "height", 0)
+            if sw > 0 && sh > 0 { .Some((sw, sh)) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn geometry_new(w: World, item: std.json.Value, resolved_box: Option<std.json.Value>, status: Option<std.json.Value>) -> Geometry {
+    let ox = 0.0
+    let oy = 0.0
+    let sw = 0u32
+    let sh = 0u32
+    if resolved_box is .Some(rb) && isocast.proto.get(rb, "rect").is_object() {
+        let r = isocast.proto.get(rb, "rect")
+        ox = isocast.proto.get(r, "x").as_f64() ?? 0.0
+        oy = isocast.proto.get(r, "y").as_f64() ?? 0.0
+        sw = (isocast.proto.get(r, "width").as_f64() ?? 0.0).to_u64().to_u32()
+        sh = (isocast.proto.get(r, "height").as_f64() ?? 0.0).to_u64().to_u32()
+    } else if isocast.proto.get(item, "rect").is_object() {
+        let r = isocast.proto.get(item, "rect")
+        ox = isocast.proto.get(r, "x").as_f64() ?? 0.0
+        oy = isocast.proto.get(r, "y").as_f64() ?? 0.0
+        sw = isocast.proto.dimension(r, "width", 0)
+        sh = isocast.proto.dimension(r, "height", 0)
+    }
+    let pic = picture_size(w, item, status)
+    let (has_source, pw, ph) = if pic is .Some((a, b)) { (true, a, b) } else { (false, 0u32, 0u32) }
+    Geometry { origin_x: ox, origin_y: oy, size_w: sw, size_h: sh, has_source, source_w: pw, source_h: ph }
+}
+
+priv fn Geometry.position(g: Geometry, item: std.json.Value) -> (f64, f64) {
+    let (tx, ty, rot, _, _, _) = item_transform_fields(item)
+    let (sx, sy) = item_scales(item)
+    let rad = rot * std.f64.PI / 180.0
+    let sin_r = std.f64.sin(rad)
+    let cos_r = std.f64.cos(rad)
+    let w = g.size_w.to_f64()
+    let h = g.size_h.to_f64()
+    (
+        g.origin_x + tx + (w - w * sx * cos_r + h * sy * sin_r) / 2.0,
+        g.origin_y + ty + (h - w * sx * sin_r - h * sy * cos_r) / 2.0,
+    )
+}
+
+priv fn Geometry.describe(g: Geometry, item: std.json.Value) -> std.json.Value {
+    let (px, py) = g.position(item)
+    let (_, _, rot, _, _, _) = item_transform_fields(item)
+    let (sx, sy) = item_scales(item)
+    let sw = if g.has_source { g.source_w } else { g.size_w }
+    let sh = if g.has_source { g.source_h } else { g.size_h }
+    let crop = isocast.proto.get(item, "crop")
+    let fit = isocast.proto.text(item, "fit", "stretch")
+    let align = isocast.proto.text(item, "align", "center")
+    isocast.proto.object([
+        ("positionX", isocast.proto.value(px)),
+        ("positionY", isocast.proto.value(py)),
+        ("rotation", isocast.proto.value(rot)),
+        ("scaleX", isocast.proto.value(sx)),
+        ("scaleY", isocast.proto.value(sy)),
+        ("width", isocast.proto.value(g.size_w.to_f64() * sx.abs())),
+        ("height", isocast.proto.value(g.size_h.to_f64() * sy.abs())),
+        ("sourceWidth", isocast.proto.value(sw)),
+        ("sourceHeight", isocast.proto.value(sh)),
+        ("alignment", isocast.proto.value(5i64)),
+        ("boundsType", isocast.proto.string(fit_to_obs(fit))),
+        ("boundsAlignment", isocast.proto.value(align_to_obs(align))),
+        ("boundsWidth", isocast.proto.value(g.size_w)),
+        ("boundsHeight", isocast.proto.value(g.size_h)),
+        ("cropLeft", isocast.proto.value(isocast.proto.number(crop, "left", 0))),
+        ("cropRight", isocast.proto.value(isocast.proto.number(crop, "right", 0))),
+        ("cropTop", isocast.proto.value(isocast.proto.number(crop, "top", 0))),
+        ("cropBottom", isocast.proto.value(isocast.proto.number(crop, "bottom", 0))),
+        ("cropToBounds", isocast.proto.value(fit_clips(fit))),
+    ])
+}
+
+priv fn Geometry.update(mut g: Geometry, item: std.json.Value, d: std.json.Value) -> std.json.Value fails { Fail } {
+    let raw = data_need_object(d, "sceneItemTransform")?
+    let before = g.describe(item)
+    let (pos_x, pos_y) = g.position(item)
+    let (sx, sy) = item_scales(item)
+    let (tx, ty, rot, _, _, _) = item_transform_fields(item)
+    let crop = isocast.proto.get(item, "crop")
+    let c_left = isocast.proto.number(crop, "left", 0)
+    let c_right = isocast.proto.number(crop, "right", 0)
+    let c_top = isocast.proto.number(crop, "top", 0)
+    let c_bottom = isocast.proto.number(crop, "bottom", 0)
+    let old_crop = (c_left, c_right, c_top, c_bottom)
+    let fit = isocast.proto.text(item, "fit", "stretch")
+    let old_fit = fit.clone()
+    let align = isocast.proto.text(item, "align", "center")
+    let resized = false
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let val = values.get(i)
+            if !isocast.proto.get(before, key).is_null() && json_value_eq(isocast.proto.get(before, key), val) {
+                continue
+            }
+            match key {
+                "positionX" => pos_x = data_need_number(raw, key, -2147483648.0, 2147483647.0)?,
+                "positionY" => pos_y = data_need_number(raw, key, -2147483648.0, 2147483647.0)?,
+                "rotation" => rot = data_need_number(raw, key, -2147483648.0, 2147483647.0)?,
+                "scaleX" => sx = data_need_number(raw, key, -2147483648.0, 2147483647.0)?,
+                "scaleY" => sy = data_need_number(raw, key, -2147483648.0, 2147483647.0)?,
+                "cropLeft" => c_left = data_need_int(raw, key, 0, 2147483647)?.to_u64(),
+                "cropRight" => c_right = data_need_int(raw, key, 0, 2147483647)?.to_u64(),
+                "cropTop" => c_top = data_need_int(raw, key, 0, 2147483647)?.to_u64(),
+                "cropBottom" => c_bottom = data_need_int(raw, key, 0, 2147483647)?.to_u64(),
+                "boundsWidth" => { g.size_w = data_need_int(raw, key, 1, 2147483647)?.to_u64().to_u32(); resized = true },
+                "boundsHeight" => { g.size_h = data_need_int(raw, key, 1, 2147483647)?.to_u64().to_u32(); resized = true },
+                "boundsType" => {
+                    let bname = data_need_str(raw, key)?
+                    fit = fit_from_obs(bname) ?? fail invalid_field("Unknown `boundsType` `$bname`.")
+                },
+                "boundsAlignment" => {
+                    let code = data_need_int(raw, key, 0, 10)?
+                    align = align_from_obs(code) ?? fail invalid_field("Invalid `boundsAlignment`.")
+                },
+                "cropToBounds" => {},
+                "alignment" => fail unsupported_field("Only top-left `alignment` (5) is supported."),
+                "sourceWidth" | "sourceHeight" | "width" | "height" => {
+                    fail unsupported_field("`$key` is derived; set the bounds or scale instead.")
+                },
+                _ => fail invalid_field("Unknown `sceneItemTransform.$key`."),
+            }
+        }
+    }
+    let has_pic = isocast.proto.get(item, "source").as_str().is_some() ||
+        isocast.proto.get(item, "scene").as_str().is_some() ||
+        !isocast.proto.get(item, "content").is_null()
+    let has_crop = c_left != 0 || c_right != 0 || c_top != 0 || c_bottom != 0
+    if !has_pic && (has_crop || fit != "stretch" || align != "center") {
+        fail unsupported_field("Only a picture can be cropped, fitted or aligned.")
+    }
+    if json_has_key(raw, "cropToBounds") && data_need_bool(raw, "cropToBounds")? != fit_clips(fit) {
+        fail unsupported_field("`cropToBounds` is fixed by the bounding box type.")
+    }
+    if sx == 0.0 || sy == 0.0 { fail invalid_field("Scale must be nonzero.") }
+    if sx.abs() != sy.abs() { fail unsupported_field("Set equal absolute `scaleX` and `scaleY`, or stretch to bounds.") }
+    let has_rect = isocast.proto.get(item, "rect").is_object()
+    if resized && (!has_rect || fit == "none") {
+        fail unsupported_field("Set bounds on a rect item with a bounding box type other than NONE.")
+    }
+    let crop_changed = old_crop.0 != c_left || old_crop.1 != c_right || old_crop.2 != c_top || old_crop.3 != c_bottom
+    if crop_changed || old_fit != fit {
+        if g.has_source {
+            let horiz = c_left.saturating_add(c_right)
+            let vert = c_top.saturating_add(c_bottom)
+            if horiz >= g.source_w.to_u64() || vert >= g.source_h.to_u64() {
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "Crop would remove the whole picture." }
+            }
+            if fit == "none" && has_rect {
+                g.size_w = (g.source_w.to_u64() - horiz).to_u32()
+                g.size_h = (g.source_h.to_u64() - vert).to_u32()
+                resized = true
+            }
+        }
+    }
+    let next = item.clone()
+    let style = isocast.proto.get(next, "style")
+    if !style.is_object() { style = isocast.proto.object([]) }
+    let trans = isocast.proto.get(style, "transform")
+    if !trans.is_object() { trans = isocast.proto.object([]) }
+    trans = json_set(trans, "rotate", isocast.proto.value(rot))
+    trans = json_set(trans, "scale", isocast.proto.value(sx.abs()))
+    trans = json_set(trans, "flip_horizontal", isocast.proto.value(sx < 0.0))
+    trans = json_set(trans, "flip_vertical", isocast.proto.value(sy < 0.0))
+    style = json_set(style, "transform", trans)
+    next = json_set(next, "style", style)
+    let (after_x, after_y) = g.position(next)
+    let rect = isocast.proto.get(next, "rect")
+    let dx = pos_x - after_x
+    let dy = pos_y - after_y
+    let new_tx = tx
+    let new_ty = ty
+    if dx != 0.0 {
+        let shift = tx + dx
+        if rect.is_object() {
+            let cur_x = isocast.proto.get(rect, "x").as_f64() ?? 0.0
+            let moved = cur_x + dx.round()
+            if moved < -2147483648.0 || moved > 2147483647.0 {
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "Position exceeds the canvas coordinate range." }
+            }
+            rect = json_set(rect, "x", isocast.proto.value(moved.to_i64()))
+            shift -= dx.round()
+        }
+        new_tx = shift
+    }
+    if dy != 0.0 {
+        let shift = ty + dy
+        if rect.is_object() {
+            let cur_y = isocast.proto.get(rect, "y").as_f64() ?? 0.0
+            let moved = cur_y + dy.round()
+            if moved < -2147483648.0 || moved > 2147483647.0 {
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "Position exceeds the canvas coordinate range." }
+            }
+            rect = json_set(rect, "y", isocast.proto.value(moved.to_i64()))
+            shift -= dy.round()
+        }
+        new_ty = shift
+    }
+    if resized && rect.is_object() {
+        rect = json_set(json_set(rect, "width", isocast.proto.value(g.size_w)), "height", isocast.proto.value(g.size_h))
+    }
+    if rect.is_object() { next = json_set(next, "rect", rect) }
+    trans = json_set(trans, "translate", isocast.proto.array([isocast.proto.value(new_tx), isocast.proto.value(new_ty)]))
+    style = json_set(style, "transform", trans)
+    next = json_set(next, "style", style)
+    if has_crop {
+        next = json_set(next, "crop", isocast.proto.object([
+            ("left", isocast.proto.value(c_left)), ("right", isocast.proto.value(c_right)),
+            ("top", isocast.proto.value(c_top)), ("bottom", isocast.proto.value(c_bottom)),
+        ]))
+    } else if crop_changed {
+        next = json_remove(next, "crop")
+    }
+    if fit != old_fit { next = json_set(next, "fit", isocast.proto.string(fit)) }
+    if align != isocast.proto.text(item, "align", "center") { next = json_set(next, "align", isocast.proto.string(align)) }
+    next
+}
+
+// --- Path update helper for nested group children ---
+
+priv fn update_nested_items(items: Vec<std.json.Value>, path: [u64], replacement: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if path.is_empty() { return replacement.clone() }
+    let idx = path[0]
+    let out = items.clone()
+    if idx < out.len() {
+        let ch = isocast.proto.items(isocast.proto.get(out[idx], "children"))
+        let next_ch = update_nested_items(ch, path[1..path.len()], replacement)
+        out[idx] = json_set(out[idx], "children", isocast.proto.array(next_ch))
+    }
+    out
+}
+
+pub fn scenes_replace_array(old_setup: std.json.Value, next_scenes: Vec<std.json.Value>) -> std.json.Value {
+    if next_scenes.is_empty() { return isocast.proto.array([]) }
+    let rows: Vec<std.json.Value> = []
+    for old in isocast.proto.items(isocast.proto.get(old_setup, "scenes")) {
+        let id = isocast.proto.text(old, "id", "")
+        if !id.is_empty() {
+            rows.push(isocast.proto.object([("id", isocast.proto.string(id)), ("remove", isocast.proto.value(true))]))
+        }
+    }
+    for sc in next_scenes { rows.push(sc.clone()) }
+    isocast.proto.array(rows)
+}
+
+priv fn make_apply_scenes(revision: u64, old_setup: std.json.Value, next_setup: std.json.Value) -> std.json.Value {
+    let next_scenes = isocast.proto.items(isocast.proto.get(next_setup, "scenes"))
+    isocast.proto.object([
+        ("revision", isocast.proto.value(revision)),
+        ("patch", isocast.proto.object([("scenes", scenes_replace_array(old_setup, next_scenes))])),
+        ("live", isocast.proto.value(false)),
+    ])
+}
+
+priv fn find_item_group(groups: Vec<GroupInfo>, parent_id: str, path: Vec<u64>, idx: u64) -> Option<GroupInfo> {
+    let cand_path = path.clone()
+    cand_path.push(idx)
+    for g in groups {
+        if g.scene_id == parent_id && g.path == cand_path { return .Some(g.clone()) }
+    }
+    .None
+}
+
+/// Plan one scene or scene-item request against the loaded World.
+/// Returns (reply_json, optional_apply_params).
+pub fn scenes_plan(
+    w: World, kind: str, d: std.json.Value,
+    resolved: Option<std.json.Value>, status: Option<std.json.Value>,
+) -> (std.json.Value, Option<std.json.Value>) fails { Fail } {
+    if !w.has_setup() { fail no_setup_fail() }
+    if kind == "GetGroupList" {
+        let names = [isocast.proto.string(g.name) for g in find_groups(w)]
+        return (isocast.proto.object([("groups", isocast.proto.array(names))]), .None)
+    }
+    if kind == "CreateScene" {
+        let name = data_need_str(d, "sceneName")?
+        check_scene_name(w, name)?
+        let base = "${slug(name, "scene")}-${w.revision}"
+        let id = base.clone()
+        let n = 1u64
+        while w.scene(id).is_some() || w.source(id).is_some() {
+            n += 1
+            id = "$base-$n"
+        }
+        let scenes = w.scenes()
+        scenes.push(isocast.proto.object([
+            ("id", isocast.proto.string(id)),
+            ("name", isocast.proto.string(name)),
+            ("items", isocast.proto.array([])),
+        ]))
+        let next_setup = json_set(w.setup, "scenes", isocast.proto.array(scenes))
+        let reply = isocast.proto.object([("sceneUuid", isocast.proto.string(uuid("scene", id)))])
+        return (reply, .Some(make_apply_scenes(w.revision, w.setup, next_setup)))
+    }
+    if kind == "RemoveScene" || kind == "SetSceneName" ||
+       kind == "GetSceneSceneTransitionOverride" || kind == "SetSceneSceneTransitionOverride" {
+        let target = resolve_scene(w, d)?
+        let tid = isocast.proto.text(target, "id", "")
+        if kind == "GetSceneSceneTransitionOverride" {
+            let t = isocast.proto.get(target, "transition")
+            let t_name: std.json.Value = if t.is_object() { isocast.proto.string(preset_name(w.setup, t)) } else { .Null }
+            let t_dur: std.json.Value = if t.is_object() && !transition_fixed(t) {
+                isocast.proto.value(transition_duration(t))
+            } else { .Null }
+            return (isocast.proto.object([("transitionName", t_name), ("transitionDuration", t_dur)]), .None)
+        }
+        let next_setup = w.setup.clone()
+        match kind {
+            "RemoveScene" => {
+                if w.scenes().len() == 1 && setup_records_a_program(w.setup) {
+                    fail Fail { code: CODE_NOT_ENOUGH_RESOURCES, comment: "The program recording needs at least one scene." }
+                }
+                next_setup = remove_scene_from_setup(next_setup, tid)?
+            },
+            "SetSceneName" => {
+                let new_name = data_need_str(d, "newSceneName")?
+                if w.scene_name(tid) != new_name {
+                    check_scene_name(w, new_name)?
+                    let scenes = w.scenes()
+                    for i in 0..scenes.len() {
+                        if isocast.proto.text(scenes[i], "id", "") == tid {
+                            scenes[i] = json_set(scenes[i], "name", isocast.proto.string(new_name))
+                            break
+                        }
+                    }
+                    next_setup = json_set(next_setup, "scenes", isocast.proto.array(scenes))
+                }
+            },
+            "SetSceneSceneTransitionOverride" => {
+                let old_t = isocast.proto.get(target, "transition")
+                let old_opt: Option<std.json.Value> = if old_t.is_object() { .Some(old_t) } else { .None }
+                let next_t = scene_transition_edit(old_opt, next_setup, d)?
+                let scenes = w.scenes()
+                for i in 0..scenes.len() {
+                    if isocast.proto.text(scenes[i], "id", "") == tid {
+                        scenes[i] = if next_t is .Some(tv) { json_set(scenes[i], "transition", tv) } else { json_remove(scenes[i], "transition") }
+                        break
+                    }
+                }
+                next_setup = json_set(next_setup, "scenes", isocast.proto.array(scenes))
+            },
+            _ => {},
+        }
+        let apply: Option<std.json.Value> = if next_setup != w.setup { .Some(make_apply_scenes(w.revision, w.setup, next_setup)) } else { .None }
+        return (.Null, apply)
+    }
+
+    // Scene-item & group-item requests
+    let name = data_opt_str(d, "sceneName")?
+    let id = data_opt_str(d, "sceneUuid")?
+    if name.is_none() && id.is_none() { fail missing_field("sceneName` or `sceneUuid") }
+    let groups = find_groups(w)
+    let matched_group: Option<GroupInfo> = .None
+    for g in groups {
+        let hit = if id is .Some(u) { g.uuid_str == u } else { name == .Some(g.name.clone()) }
+        if hit { matched_group = .Some(g.clone()); break }
+    }
+    let parent = std.json.Value.Null
+    let items: Vec<std.json.Value> = []
+    let path: Vec<u64> = []
+    let is_group_target = false
+    if matched_group is .Some(g) {
+        if kind == "GetSceneItemList" || kind == "CreateSceneItem" || kind == "RemoveSceneItem" || kind == "DuplicateSceneItem" {
+            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a scene, not a group." }
+        }
+        parent = w.scene(g.scene_id) ?? fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The scene went away." }
+        items = isocast.proto.items(isocast.proto.get(g.item, "children"))
+        path = g.path.clone()
+        is_group_target = true
+    } else {
+        parent = resolve_scene(w, d)?
+        if kind == "GetGroupSceneItemList" {
+            fail Fail { code: CODE_INVALID_RESOURCE_TYPE, comment: "This request needs a group, not a scene." }
+        }
+        items = isocast.proto.items(isocast.proto.get(parent, "items"))
+    }
+    let parent_id = isocast.proto.text(parent, "id", "")
+
+    // Resolve optional layout boxes for this parent/path.
+    let boxes: Vec<std.json.Value> = []
+    if resolved is .Some(res) {
+        for rsc in isocast.proto.items(isocast.proto.get(res, "scenes")) {
+            if isocast.proto.text(rsc, "id", "") == parent_id {
+                boxes = isocast.proto.items(isocast.proto.get(rsc, "items"))
+                break
+            }
+        }
+        for step in path {
+            boxes = if step < boxes.len() { isocast.proto.items(isocast.proto.get(boxes[step], "children")) } else { [] }
+        }
+    }
+
+    if kind == "GetSceneItemList" || kind == "GetGroupSceneItemList" {
+        let list: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let it = items[i]
+            let entry = w.item_entry(parent, i, it)
+            if find_item_group(groups, parent_id, path, i) is .Some(g) {
+                entry = json_set(json_set(entry, "sourceName", isocast.proto.string(g.name)), "sourceUuid", isocast.proto.string(g.uuid_str))
+            }
+            let b_opt: Option<std.json.Value> = if i < boxes.len() { .Some(boxes[i].clone()) } else { .None }
+            let geo = geometry_new(w, it, b_opt, status)
+            entry = json_set(entry, "sceneItemBlendMode", isocast.proto.string(blend_to_obs(isocast.proto.text(it, "blend", "normal"))))
+            entry = json_set(entry, "sceneItemTransform", geo.describe(it))
+            list.push(entry)
+        }
+        return (isocast.proto.object([("sceneItems", isocast.proto.array(list))]), .None)
+    }
+
+    if kind == "GetSceneItemId" {
+        let wanted_src = data_need_str(d, "sourceName")?
+        let offset = if data_get(d, "searchOffset").is_some() { data_need_int(d, "searchOffset", -1, 2147483647)? } else { 0i64 }
+        let matched: Vec<(u64, std.json.Value)> = []
+        for i in 0..items.len() {
+            let it = items[i]
+            let sname = if find_item_group(groups, parent_id, path, i) is .Some(g) { g.name } else { w.item_source(it).0 }
+            let hit = sname == wanted_src ||
+                isocast.proto.get(it, "source").as_str() == .Some(wanted_src.clone()) ||
+                isocast.proto.get(it, "scene").as_str() == .Some(wanted_src.clone()) ||
+                isocast.proto.get(it, "id").as_str() == .Some(wanted_src.clone())
+            if hit { matched.push((i, it.clone())) }
+        }
+        let chosen: Option<(u64, std.json.Value)> = if matched.is_empty() { .None }
+            else if offset < 0 { .Some(matched[matched.len() - 1].clone()) }
+            else if offset.to_u64() < matched.len() { .Some(matched[offset.to_u64()].clone()) }
+            else { .None }
+        let .Some((mi, mitem)) = chosen else {
+            fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No item for `$wanted_src` at searchOffset $offset." }
+        }
+        return (isocast.proto.object([("sceneItemId", isocast.proto.value(item_id(parent_id, mitem, mi)))]), .None)
+    }
+
+    if kind == "CreateSceneItem" {
+        let new_it = new_scene_item(w, d)?
+        let (reply, next_setup) = append_item_to_scene(w.setup, parent_id, new_it, w.revision)?
+        return (reply, .Some(make_apply_scenes(w.revision, w.setup, next_setup)))
+    }
+
+    let wanted_id = data_need_int(d, "sceneItemId", 0, 2147483647)?
+    let found_idx: Option<u64> = .None
+    for i in 0..items.len() {
+        if item_id(parent_id, items[i], i) == wanted_id { found_idx = .Some(i); break }
+    }
+    let .Some(idx) = found_idx else {
+        fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No scene item with id `$wanted_id` in this list." }
+    }
+    for j in (idx + 1)..items.len() {
+        if item_id(parent_id, items[j], j) == wanted_id {
+            fail Fail { code: CODE_INVALID_RESOURCE_STATE, comment: "More than one item has sceneItemId `$wanted_id` in this list." }
+        }
+    }
+    let item = items[idx]
+    let b_opt: Option<std.json.Value> = if idx < boxes.len() { .Some(boxes[idx].clone()) } else { .None }
+    let geo = geometry_new(w, item, b_opt, status)
+
+    match kind {
+        "GetSceneItemSource" => {
+            let (sname, suuid) = if find_item_group(groups, parent_id, path, idx) is .Some(g) { (g.name, g.uuid_str) } else {
+                let s = w.item_source(item)
+                (s.0, s.1)
+            }
+            return (isocast.proto.object([("sourceName", isocast.proto.string(sname)), ("sourceUuid", isocast.proto.string(suuid))]), .None)
+        },
+        "GetSceneItemEnabled" => return (isocast.proto.object([("sceneItemEnabled", isocast.proto.value(isocast.proto.flag(item, "visible", true)))]), .None),
+        "GetSceneItemLocked" => return (isocast.proto.object([("sceneItemLocked", isocast.proto.value(isocast.proto.flag(item, "locked", false)))]), .None),
+        "GetSceneItemIndex" => return (isocast.proto.object([("sceneItemIndex", isocast.proto.value(idx))]), .None),
+        "GetSceneItemBlendMode" => return (isocast.proto.object([("sceneItemBlendMode", isocast.proto.string(blend_to_obs(isocast.proto.text(item, "blend", "normal"))))]), .None),
+        "GetSceneItemBlendMethod" => return (isocast.proto.object([("sceneItemBlendMethod", isocast.proto.string("OBS_BLEND_METHOD_SRGB_OFF"))]), .None),
+        "GetSceneItemTransform" => return (isocast.proto.object([("sceneItemTransform", geo.describe(item))]), .None),
+        "DuplicateSceneItem" => {
+            let dname = data_opt_str(d, "destinationSceneName")?
+            let duuid = data_opt_str(d, "destinationSceneUuid")?
+            let dest_id = if dname.is_none() && duuid.is_none() { parent_id.clone() } else {
+                let dest = w.find_scene(dname, duuid) ?? fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No such destination scene." }
+                isocast.proto.text(dest, "id", "")
+            }
+            let (reply, next_setup) = append_item_to_scene(w.setup, dest_id, item, w.revision)?
+            return (reply, .Some(make_apply_scenes(w.revision, w.setup, next_setup)))
+        },
+        _ => {},
+    }
+
+    // Mutating item requests on parent_id / path
+    let list = items.clone()
+    match kind {
+        "RemoveSceneItem" => {
+            if idx + 1 < list.len() { check_shift(list.view_of()[idx + 1..list.len()])? }
+            let _ = list.try_remove(idx)
+        },
+        "SetSceneItemIndex" => {
+            let max_i = if list.is_empty() { 0i64 } else { (list.len() - 1).to_i64() }
+            let to = data_need_int(d, "sceneItemIndex", 0, max_i)?.to_u64()
+            if idx == to { return (.Null, .None) }
+            let lo = std.num.min(idx, to)
+            let hi = std.num.max(idx, to)
+            check_shift(list.view_of()[lo..hi + 1])?
+            if list.try_remove(idx) is .Some(moved) {
+                let rebuilt: Vec<std.json.Value> = []
+                for i in 0..list.len() {
+                    if i == to { rebuilt.push(moved.clone()) }
+                    rebuilt.push(list[i].clone())
+                }
+                if to >= list.len() { rebuilt.push(moved) }
+                list = rebuilt
+            }
+        },
+        "SetSceneItemEnabled" => {
+            let on = data_need_bool(d, "sceneItemEnabled")?
+            list[idx] = json_set(list[idx], "visible", isocast.proto.value(on))
+        },
+        "SetSceneItemLocked" => {
+            let locked = data_need_bool(d, "sceneItemLocked")?
+            list[idx] = json_set(list[idx], "locked", isocast.proto.value(locked))
+        },
+        "SetSceneItemBlendMode" => {
+            let mode = data_need_str(d, "sceneItemBlendMode")?
+            let blend = blend_from_obs(mode) ?? fail invalid_field("Unknown `sceneItemBlendMode` `$mode`. Valid: ${valid_blend_modes()}.")
+            list[idx] = json_set(list[idx], "blend", isocast.proto.string(blend))
+        },
+        "SetSceneItemTransform" => {
+            list[idx] = geo.update(list[idx], d)?
+        },
+        _ => fail Fail { code: CODE_UNKNOWN_REQUEST_TYPE, comment: kind.clone() },
+    }
+    let scenes = w.scenes()
+    for i in 0..scenes.len() {
+        if isocast.proto.text(scenes[i], "id", "") == parent_id {
+            let top = isocast.proto.items(isocast.proto.get(scenes[i], "items"))
+            let next_top = if is_group_target { update_nested_items(top, path.view_of(), list) } else { list }
+            scenes[i] = json_set(scenes[i], "items", isocast.proto.array(next_top))
+            break
+        }
+    }
+    let next_setup = json_set(w.setup, "scenes", isocast.proto.array(scenes))
+    let apply: Option<std.json.Value> = if next_setup != w.setup { .Some(make_apply_scenes(w.revision, w.setup, next_setup)) } else { .None }
+    (.Null, apply)
+}

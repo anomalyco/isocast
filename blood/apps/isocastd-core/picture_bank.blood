@@ -1,0 +1,1192 @@
+/// Off-RT pure-Blood image and slideshow decoding, immutable native still-surface
+/// staging (CVPixelBuffer / sealed memfd / immutable D3D11 texture), exact-opacity
+/// GPU fades for opaque Normal slideshows + display-capped off-RT single-layer
+/// blends for bordered/styled/transparent/non-Normal/keyed slideshows, O(1)
+/// monotonic token binding on bank 19200, Cover and file-access enforcement,
+/// and bounded Stop.
+namespace isocastd_core
+
+priv const MAX_PICTURE_SLOTS: u64 = 16
+priv const PICTURE_BANK_ID: u16 = 19200
+priv const INITIAL_PICTURE_WAIT_TICKS: u64 = 2 * mediatime.TICKS_PER_SEC
+
+priv enum PictureReq {
+    Image { slot: u64, seq: u64, id: str, path: str, req_w: u32, req_h: u32 },
+    GifFrame { slot: u64, seq: u64, frame_idx: u64 },
+    SlideInit { slot: u64, seq: u64, id: str, first_path: str, req_w: u32, req_h: u32, disp_w: u32, disp_h: u32 },
+    SlideLoad { slot: u64, seq: u64, index: u64, path: str, width: u32, height: u32, disp_w: u32, disp_h: u32 },
+    SlideBlend { slot: u64, seq: u64, cur_idx: u64, next_idx: u64, step: u32, steps: u32, sig: u64 },
+    ClearSlot { slot: u64 },
+}
+
+priv enum PictureReply {
+    ImageOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, delays_ms: Vec<u32>, warning: Option<str> },
+    ImageErr { slot: u64, seq: u64, id: str },
+    GifFrameOk { slot: u64, seq: u64, frame_idx: u64, still_id: u64 },
+    SlideInitOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, opaque: bool, warning: Option<str> },
+    SlideInitErr { slot: u64, seq: u64, id: str },
+    SlideLoaded { slot: u64, seq: u64, index: u64, still_id: u64, opaque: bool, warning: Option<str> },
+    SlideBlended { slot: u64, seq: u64, sig: u64, still_id: u64 },
+}
+
+/// Expand local setup picture paths lexically (absolute, ~/..., or setup-dir relative)
+/// and validate with isocast.library.validate_local_path.
+priv fn picture_path(raw: str, cfg: Settings) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let win = cfg.os == "windows"
+    let path = if trimmed.starts_with("~/") || (win && trimmed.starts_with("~\\")) {
+        "${cfg.home}/${trimmed[2..]}"
+    } else if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
+        trimmed.clone()
+    } else if !cfg.setup_dir.is_empty() {
+        "${cfg.setup_dir}/$trimmed"
+    } else {
+        return ""
+    }
+    let _ = isocast.library.validate_local_path(path, win) ?? return ""
+    path
+}
+
+priv fn drop_reply_still(reply: PictureReply) needs { Host } {
+    match reply {
+        .ImageOk { still_id, .. } | .GifFrameOk { still_id, .. } |
+        .SlideInitOk { still_id, .. } | .SlideLoaded { still_id, .. } |
+        .SlideBlended { still_id, .. } => {
+            if still_id != 0 { Host.still_drop(still_id) }
+        },
+        .ImageErr { .. } | .SlideInitErr { .. } => {},
+    }
+}
+
+/// Release any unread staged stills left in `b.pic_done` after both media and picture_worker join.
+priv fn drain_stopped_pictures(b: Bridge) needs { Host } {
+    while b.pic_done.try_recv() is .Ok(reply) {
+        drop_reply_still(reply)
+    }
+}
+
+priv fn bgra_is_opaque(bgra: [u8]) -> bool {
+    let i: u64 = 3
+    let n = bgra.len()
+    while i < n {
+        if bgra[i] != 255u8 { return false }
+        i += 4
+    }
+    true
+}
+
+/// Aspect-preserving size capped at `(disp_w, disp_h)` without upscaling above `(src_w, src_h)`.
+priv fn blend_target_size(src_w: u32, src_h: u32, disp_w: u32, disp_h: u32) -> (u32, u32) {
+    let cw = std.num.clamp(if disp_w > 0 { disp_w } else { src_w }, 1u32, MAX_PICTURE_DIMENSION)
+    let ch = std.num.clamp(if disp_h > 0 { disp_h } else { src_h }, 1u32, MAX_PICTURE_DIMENSION)
+    if src_w <= cw && src_h <= ch { return (src_w, src_h) }
+    let sw = cw.to_f64() / std.num.max(src_w, 1u32).to_f64()
+    let sh = ch.to_f64() / std.num.max(src_h, 1u32).to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    let bw = std.num.clamp((src_w.to_f64() * scale).round().to_u32(), 1u32, src_w)
+    let bh = std.num.clamp((src_h.to_f64() * scale).round().to_u32(), 1u32, src_h)
+    (bw, bh)
+}
+
+/// Straight-alpha BGRA8 linear blend running exclusively on picture_worker at <= displayed size.
+priv fn blend_bgra_exact(a: [u8], b: [u8], step: u32, steps: u32, mut out: Vec<u8>) {
+    let n = std.num.min(a.len(), b.len())
+    if out.len() != n { out = Vec.zeroed_u8(n) }
+    let t = if steps == 0 { 0.0f32 } else { (step.to_f32() / steps.to_f32()).clamp(0.0f32, 1.0f32) }
+    let w = (t * 256.0f32).round().to_u32()
+    let wt = std.num.min(w, 256u32)
+    let inv = 256u32 - wt
+    let dst = out.view_of_mut()
+    let i: u64 = 0
+    while i + 4 <= n {
+        dst[i] = ((a[i].to_u32() * inv + b[i].to_u32() * wt + 128u32) >> 8).to_u8()
+        dst[i + 1] = ((a[i + 1].to_u32() * inv + b[i + 1].to_u32() * wt + 128u32) >> 8).to_u8()
+        dst[i + 2] = ((a[i + 2].to_u32() * inv + b[i + 2].to_u32() * wt + 128u32) >> 8).to_u8()
+        dst[i + 3] = ((a[i + 3].to_u32() * inv + b[i + 3].to_u32() * wt + 128u32) >> 8).to_u8()
+        i += 4
+    }
+}
+
+priv struct WorkerSlot {
+    seq: u64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    gif_frames: Vec<Vec<u8>> = [],
+    blend_w: u32 = 0,
+    blend_h: u32 = 0,
+    slide_a_idx: Option<u64> = .None,
+    slide_a_bgra: Vec<u8> = [],
+    slide_b_idx: Option<u64> = .None,
+    slide_b_bgra: Vec<u8> = [],
+}
+
+priv fn clear_worker_slot(mut ws: WorkerSlot) {
+    ws.seq = 0
+    ws.width = 0
+    ws.height = 0
+    ws.gif_frames.clear()
+    ws.blend_w = 0
+    ws.blend_h = 0
+    ws.slide_a_idx = .None
+    ws.slide_a_bgra.clear()
+    ws.slide_b_idx = .None
+    ws.slide_b_bgra.clear()
+}
+
+priv fn worker_stopping(b: Bridge) -> bool {
+    b.halt.load(.Acquire) || b.pic_stop.load(.Acquire)
+}
+
+priv fn store_worker_slide(mut ws: WorkerSlot, index: u64, move bgra: Vec<u8>) {
+    if ws.slide_a_idx == .Some(index) {
+        ws.slide_a_bgra = move bgra
+    } else if ws.slide_b_idx == .Some(index) {
+        ws.slide_b_bgra = move bgra
+    } else if ws.slide_b_idx is .Some(bi) {
+        ws.slide_a_idx = .Some(bi)
+        ws.slide_a_bgra = std.mem.replace<Vec<u8>>(mut ws.slide_b_bgra, move bgra)
+        ws.slide_b_idx = .Some(index)
+    } else {
+        ws.slide_b_idx = .Some(index)
+        ws.slide_b_bgra = move bgra
+    }
+}
+
+/// Background worker running completely off the RT media thread.
+/// Opens files via Host's atomic no-follow open, decodes/resizes in pure Blood,
+/// stages immutable native stills, and computes display-capped single-layer blends
+/// for slideshows that need exact single-layer compositing (borders, shadows,
+/// rounded corners, transparency, non-Normal blend modes, keying/filters/masks).
+priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
+    let cache: Vec<WorkerSlot> = []
+    for _ in 0..MAX_PICTURE_SLOTS { cache.push(WorkerSlot {}) }
+    let blend_buf: Vec<u8> = []
+    while !worker_stopping(b) {
+        let .Ok(req) = (try b.pic_reqs.recv()) else { break }
+        if worker_stopping(b) { break }
+        let reply_opt: Option<PictureReply> = match req {
+            .ClearSlot { slot } => {
+                if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
+                .None
+            },
+            .Image { slot, seq, id, path, req_w, req_h } => {
+                if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
+                let sz: Option<(u32, u32)> = if req_w > 0 && req_h > 0 { .Some((req_w, req_h)) } else { .None }
+                match try load_picture_host(path, sz, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(loaded) => {
+                        if worker_stopping(b) { break }
+                        let w = loaded.frames[0].picture.width
+                        let h = loaded.frames[0].picture.height
+                        let animated = loaded.frames.len() > 1
+                        let delays_ms: Vec<u32> = []
+                        let first_bgra = loaded.frames[0].picture.to_bgra()
+                        let still_id = Host.still_stage(first_bgra.view_of(), w, h, !animated)
+                        if still_id == 0 {
+                            .Some(PictureReply.ImageErr { slot, seq, id })
+                        } else {
+                            for fr in loaded.frames { delays_ms.push(fr.delay_ms) }
+                            if animated && slot < cache.len() {
+                                cache[slot].seq = seq
+                                cache[slot].width = w
+                                cache[slot].height = h
+                                cache[slot].gif_frames.push(move first_bgra)
+                                for k in 1..loaded.frames.len() {
+                                    if worker_stopping(b) { break }
+                                    cache[slot].gif_frames.push(loaded.frames[k].picture.to_bgra())
+                                }
+                            }
+                            .Some(PictureReply.ImageOk { slot, seq, width: w, height: h, still_id, delays_ms: move delays_ms, warning: loaded.warning })
+                        }
+                    },
+                    .Err(_) => .Some(PictureReply.ImageErr { slot, seq, id }),
+                }
+            },
+            .GifFrame { slot, seq, frame_idx } => {
+                if slot < cache.len() && cache[slot].seq == seq && frame_idx < cache[slot].gif_frames.len() {
+                    let still_id = Host.still_stage(cache[slot].gif_frames[frame_idx].view_of(), cache[slot].width, cache[slot].height, false)
+                    .Some(PictureReply.GifFrameOk { slot, seq, frame_idx, still_id })
+                } else {
+                    .Some(PictureReply.GifFrameOk { slot, seq, frame_idx, still_id: 0 })
+                }
+            },
+            .SlideInit { slot, seq, id, first_path, req_w, req_h, disp_w, disp_h } => {
+                if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
+                match try load_picture_host(first_path, .None, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(loaded) => {
+                        if worker_stopping(b) { break }
+                        let first_raw = loaded.frames[0].picture.clone()
+                        let target_w = if req_w > 0 && req_h > 0 {
+                            std.num.clamp(req_w, 1u32, MAX_PICTURE_DIMENSION)
+                        } else { first_raw.width }
+                        let target_h = if req_w > 0 && req_h > 0 {
+                            std.num.clamp(req_h, 1u32, MAX_PICTURE_DIMENSION)
+                        } else { first_raw.height }
+                        match try first_raw.fit(target_w, target_h) {
+                            .Ok(fitted) => {
+                                let bgra = fitted.to_bgra()
+                                let opaque = bgra_is_opaque(bgra.view_of())
+                                let still_id = Host.still_stage(bgra.view_of(), target_w, target_h, true)
+                                if still_id == 0 {
+                                    .Some(PictureReply.SlideInitErr { slot, seq, id })
+                                } else {
+                                    if slot < cache.len() {
+                                        let (bw, bh) = blend_target_size(target_w, target_h, disp_w, disp_h)
+                                        let blend_bgra = if bw == target_w && bh == target_h {
+                                            move bgra
+                                        } else {
+                                            match try picture_resize(fitted, bw, bh) {
+                                                .Ok(small) => small.to_bgra(),
+                                                .Err(_) => move bgra,
+                                            }
+                                        }
+                                        cache[slot].seq = seq
+                                        cache[slot].width = target_w
+                                        cache[slot].height = target_h
+                                        cache[slot].blend_w = bw
+                                        cache[slot].blend_h = bh
+                                        cache[slot].slide_a_idx = .Some(0u64)
+                                        cache[slot].slide_a_bgra = move blend_bgra
+                                    }
+                                    .Some(PictureReply.SlideInitOk { slot, seq, width: target_w, height: target_h, still_id, opaque, warning: loaded.warning })
+                                }
+                            },
+                            .Err(_) => .Some(PictureReply.SlideInitErr { slot, seq, id }),
+                        }
+                    },
+                    .Err(_) => .Some(PictureReply.SlideInitErr { slot, seq, id }),
+                }
+            },
+            .SlideLoad { slot, seq, index, path, width, height, disp_w, disp_h } => {
+                // Match Rust slideshow_generator: unreadable later slides show as transparent.
+                let warn: Option<str> = .None
+                let fitted = match try load_picture_host(path, .None, cfg.executable, b.halt, b.pic_stop) {
+                    .Ok(loaded) => {
+                        warn = loaded.warning.clone()
+                        match try loaded.frames[0].picture.fit(width, height) {
+                            .Ok(p) => move p,
+                            .Err(_) => DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) },
+                        }
+                    },
+                    .Err(_) => DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) },
+                }
+                if worker_stopping(b) { break }
+                let bgra = fitted.to_bgra()
+                let opaque = bgra_is_opaque(bgra.view_of())
+                let still_id = Host.still_stage(bgra.view_of(), width, height, true)
+                if slot < cache.len() && cache[slot].seq == seq {
+                    let (bw, bh) = if cache[slot].blend_w > 0 && cache[slot].blend_h > 0 {
+                        (cache[slot].blend_w, cache[slot].blend_h)
+                    } else { blend_target_size(width, height, disp_w, disp_h) }
+                    let blend_bgra = if bw == width && bh == height {
+                        move bgra
+                    } else {
+                        match try picture_resize(fitted, bw, bh) {
+                            .Ok(small) => small.to_bgra(),
+                            .Err(_) => move bgra,
+                        }
+                    }
+                    store_worker_slide(mut cache[slot], index, move blend_bgra)
+                }
+                .Some(PictureReply.SlideLoaded { slot, seq, index, still_id, opaque, warning: warn })
+            },
+            .SlideBlend { slot, seq, cur_idx, next_idx, step, steps, sig } => {
+                let still_id = 0u64
+                if slot < cache.len() && cache[slot].seq == seq && cache[slot].blend_w > 0 && cache[slot].blend_h > 0 {
+                    let cur_is_a = cache[slot].slide_a_idx == .Some(cur_idx)
+                    let cur_is_b = cache[slot].slide_b_idx == .Some(cur_idx)
+                    let nxt_is_a = cache[slot].slide_a_idx == .Some(next_idx)
+                    let nxt_is_b = cache[slot].slide_b_idx == .Some(next_idx)
+                    if cur_is_a && nxt_is_b {
+                        blend_bgra_exact(cache[slot].slide_a_bgra.view_of(), cache[slot].slide_b_bgra.view_of(), step, steps, mut blend_buf)
+                        still_id = Host.still_stage(blend_buf.view_of(), cache[slot].blend_w, cache[slot].blend_h, false)
+                    } else if cur_is_b && nxt_is_a {
+                        blend_bgra_exact(cache[slot].slide_b_bgra.view_of(), cache[slot].slide_a_bgra.view_of(), step, steps, mut blend_buf)
+                        still_id = Host.still_stage(blend_buf.view_of(), cache[slot].blend_w, cache[slot].blend_h, false)
+                    }
+                }
+                .Some(PictureReply.SlideBlended { slot, seq, sig, still_id })
+            },
+        }
+        if reply_opt is .Some(reply) {
+            if worker_stopping(b) {
+                drop_reply_still(reply)
+                break
+            }
+            if b.pic_done.try_send(reply.clone()).is_err() {
+                drop_reply_still(reply)
+            }
+        }
+    }
+}
+
+priv struct PictureSlot {
+    id: str = "",
+    key: str = "",
+    is_slideshow: bool = false,
+    seq: u64 = 0,
+    ready: bool = false,
+    failed: bool = false,
+    in_flight: bool = false,
+    busy: bool = false,
+    needs_send: bool = false,
+    req_path: str = "",
+    req_w: u32 = 0,
+    req_h: u32 = 0,
+    disp_w: u32 = 0,
+    disp_h: u32 = 0,
+    force_single_fade: bool = false,
+    // Primary immutable native still handle currently displayed
+    still_id: u64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    // Animated GIF timing
+    delays_ms: Vec<u32> = [],
+    cycle_ms: u64 = 0,
+    anim_start_ns: Option<u64> = .None,
+    shown_anim_idx: u64 = 0,
+    // Slideshow state: keeps previous slide on screen if next slide is late.
+    deck: SlideshowDeck = SlideshowDeck {},
+    slide_cur_idx: u64 = 0,
+    slide_loaded_idx: u64 = 0,
+    slide_cur_still: u64 = 0,
+    slide_cur_opaque: bool = false,
+    slide_next_idx: Option<u64> = .None,
+    slide_next_still: u64 = 0,
+    slide_next_opaque: bool = false,
+    // Single-layer off-RT blended still (for bordered/styled/transparent/non-Normal/keyed fades)
+    slide_blend_still: u64 = 0,
+    slide_blend_sig: u64 = std.u64.MAX,
+    slide_blend_want_sig: u64 = std.u64.MAX,
+    // Two-layer exact-opacity GPU fade partner (for opaque Normal fades)
+    fade_still_id: u64 = 0,
+    fade_t: f32 = 0.0f32,
+    fade_bound: bool = false,
+}
+
+priv struct PictureBank {
+    slots: Vec<PictureSlot> = [],
+    sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    warnings: Vec<str> = [],
+    sent_warnings: Vec<str> = [],
+    shuffle_seed: u64 = 1,
+}
+
+priv fn drop_slot_stills(mut s: PictureSlot, slot_idx: u64) needs { Host } {
+    let dummy_w = 0u32
+    let dummy_h = 0u32
+    let _ = Host.still_bind(slot_idx.to_u32(), 0u64, 0u64, mut dummy_w, mut dummy_h)
+    if s.fade_bound {
+        let _ = Host.still_bind((slot_idx + MAX_PICTURE_SLOTS).to_u32(), 0u64, 0u64, mut dummy_w, mut dummy_h)
+        s.fade_bound = false
+    }
+    if s.still_id != 0 && s.still_id != s.slide_cur_still && s.still_id != s.slide_blend_still {
+        Host.still_drop(s.still_id)
+    }
+    if s.slide_cur_still != 0 { Host.still_drop(s.slide_cur_still) }
+    if s.slide_next_still != 0 { Host.still_drop(s.slide_next_still) }
+    if s.slide_blend_still != 0 { Host.still_drop(s.slide_blend_still) }
+    s.still_id = 0
+    s.slide_cur_still = 0
+    s.slide_next_still = 0
+    s.slide_blend_still = 0
+    s.slide_blend_sig = std.u64.MAX
+    s.slide_blend_want_sig = std.u64.MAX
+    s.fade_still_id = 0
+    s.fade_t = 0.0f32
+    s.width = 0
+    s.height = 0
+}
+
+priv fn close_pictures(mut bank: PictureBank) needs { Host } {
+    for i in 0..bank.slots.len() {
+        drop_slot_stills(mut bank.slots[i], i)
+        bank.slots[i].delays_ms.clear()
+    }
+    let w = 0u32
+    let h = 0u32
+    let _ = Host.still_bind(0xffff_ffffu32, 0u64, 0u64, mut w, mut h)
+    bank.slots.clear()
+}
+
+priv fn push_picture_warning(mut bank: PictureBank, warn: Option<str>) {
+    if warn is .Some(msg) && !msg.is_empty() && !bank.sent_warnings.contains(msg) && bank.warnings.len() < 32 {
+        bank.warnings.push(msg.clone())
+        bank.sent_warnings.push(msg.clone())
+    }
+}
+
+priv fn queue_picture_state(mut bank: PictureBank, id: str, state: u32) {
+    if state == 0 {
+        if bank.sent.contains(id) { bank.changes.insert(id.clone(), 0u32) }
+        else { let _ = bank.changes.remove(id) }
+    } else if bank.sent.get_cloned(id) != .Some(state) {
+        bank.changes.insert(id.clone(), state)
+    }
+}
+
+/// Inspect scene items (and nested scenes) to determine whether a slideshow needs
+/// single-layer blended fades and its maximum displayed pixel size.
+priv fn scan_slideshow_items(setup: isocast.proto.Setup, v: std.json.Value, id: str, depth: u64,
+    cw: u32, ch: u32, parent_single: bool, mut max_w: u32, mut max_h: u32, mut need_single: bool) {
+    if depth > 16 { return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            scan_slideshow_items(setup, rows.get(i), id, depth + 1, cw, ch, parent_single, mut max_w, mut max_h, mut need_single)
+        }
+    } else if v is .Object { .. } {
+        let blend = isocast.proto.text(v, "blend", "normal")
+        let non_normal = !blend.is_empty() && blend != "normal"
+        let style = isocast.proto.get(v, "style")
+        let has_border = isocast.proto.get(style, "border").is_object()
+        let has_shadow = isocast.proto.get(style, "shadow").is_object()
+        let has_bg = !isocast.proto.text(style, "background", "").is_empty()
+        let rv = isocast.proto.get(style, "radius")
+        let has_radius = if rv.is_array() {
+            isocast.proto.items(rv).any { el =>
+                let c = el.as_f64() ?? 0.0
+                c.is_finite() && c > 0.0
+            }
+        } else {
+            let radius = rv.as_f64()
+                ?? (isocast.proto.get(style, "corner_radius").as_f64()
+                ?? (isocast.proto.get(v, "corner_radius").as_f64() ?? 0.0))
+            radius.is_finite() && radius > 0.0
+        }
+        let tf = isocast.proto.get(style, "transform")
+        let tscale = isocast.proto.get(tf, "scale").as_f64() ?? 1.0
+        let eff_scale = if tscale.is_finite() && tscale > 1.0 { std.num.min(tscale, 16.0) } else { 1.0 }
+        let rect = isocast.proto.get(v, "rect")
+        let rw = (isocast.proto.get(rect, "width").as_f64() ?? (isocast.proto.get(v, "w").as_f64() ?? cw.to_f64())) * eff_scale
+        let rh = (isocast.proto.get(rect, "height").as_f64() ?? (isocast.proto.get(v, "h").as_f64() ?? ch.to_f64())) * eff_scale
+        let iw = if rw.is_finite() && rw > 0.0 { std.num.clamp(rw.ceil().to_u32(), 1u32, MAX_PICTURE_DIMENSION) } else { cw }
+        let ih = if rh.is_finite() && rh > 0.0 { std.num.clamp(rh.ceil().to_u32(), 1u32, MAX_PICTURE_DIMENSION) } else { ch }
+        if isocast.proto.text(v, "source", "") == id {
+            let fit = isocast.proto.text(v, "fit", "stretch")
+            if !isocast.proto.get(v, "crop").is_null() || fit == "none" || fit == "scale_down" {
+                // Pixel crop and native/scale_down sizing read surface dimensions directly.
+                max_w = MAX_PICTURE_DIMENSION
+                max_h = MAX_PICTURE_DIMENSION
+            } else {
+                if iw > max_w { max_w = iw }
+                if ih > max_h { max_h = ih }
+            }
+            if parent_single || non_normal || has_border || has_shadow || has_bg || has_radius {
+                need_single = true
+            }
+        }
+        let nested_scene = isocast.proto.text(v, "scene", "")
+        if !nested_scene.is_empty() {
+            let child_single = parent_single || non_normal || has_radius
+            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+                if isocast.proto.text(sc, "id", "") == nested_scene {
+                    scan_slideshow_items(setup, isocast.proto.get(sc, "items"), id, depth + 1, iw, ih, child_single, mut max_w, mut max_h, mut need_single)
+                    break
+                }
+            }
+        }
+        let children = isocast.proto.get(v, "children")
+        if !children.is_null() {
+            scan_slideshow_items(setup, children, id, depth + 1, cw, ch, parent_single || non_normal, mut max_w, mut max_h, mut need_single)
+        }
+    }
+}
+
+priv fn slideshow_display_policy(setup: isocast.proto.Setup, id: str) -> (u32, u32, bool) {
+    let cw = std.num.max(setup.canvas.width, 1u32)
+    let ch = std.num.max(setup.canvas.height, 1u32)
+    let max_w = 0u32
+    let max_h = 0u32
+    let need_single = false
+    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        scan_slideshow_items(setup, isocast.proto.get(sc, "items"), id, 0, cw, ch, false, mut max_w, mut max_h, mut need_single)
+        let vert = isocast.proto.get(sc, "vertical")
+        if vert.is_object() {
+            let vw = cw
+            let vh = ch
+            for c in setup.canvases {
+                if c.id == "vertical" && c.width > 0 && c.height > 0 { vw = c.width; vh = c.height; break }
+            }
+            scan_slideshow_items(setup, isocast.proto.get(vert, "items"), id, 0, vw, vh, false, mut max_w, mut max_h, mut need_single)
+        }
+        let canvases = isocast.proto.get(sc, "canvases")
+        if canvases is .Object { keys, values } {
+            for i in 0..values.len() {
+                let ecw = cw
+                let ech = ch
+                if i < keys.len() {
+                    let cname = keys[i]
+                    for c in setup.canvases {
+                        if c.id == cname && c.width > 0 && c.height > 0 { ecw = c.width; ech = c.height; break }
+                    }
+                }
+                scan_slideshow_items(setup, isocast.proto.get(values.get(i), "items"), id, 0, ecw, ech, false, mut max_w, mut max_h, mut need_single)
+            }
+        }
+    }
+    let iso_enabled = isocast.proto.flag(setup.recording.iso, "enabled", false) &&
+        isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources")).contains(id)
+    for src in setup.sources {
+        if src.id == id {
+            for f in isocast.proto.items(src.filters) {
+                if !isocast.proto.flag(f, "enabled", true) { continue }
+                need_single = true
+                let fk = isocast.proto.text(f, "kind", "")
+                if fk == "shape_mask" || fk == "crop_pad" || fk == "scroll" || fk == "scaling" {
+                    // Pixel-space filters read surface dimensions directly, so preserve full slide size.
+                    max_w = MAX_PICTURE_DIMENSION
+                    max_h = MAX_PICTURE_DIMENSION
+                }
+            }
+            if src.iso || iso_enabled {
+                if cw > max_w { max_w = cw }
+                if ch > max_h { max_h = ch }
+            }
+        }
+        for f in isocast.proto.items(src.filters) {
+            if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+            if isocast.proto.text(f, "mask_source", "") == id { need_single = true }
+            let ms = isocast.proto.text(f, "mask_scene", "")
+            if !ms.is_empty() {
+                if (setup.scenes.find_index { sc => sc.id == ms }) is .Some(mi) && web_scene(setup, mi, id, 0) {
+                    need_single = true
+                }
+            }
+        }
+    }
+    if max_w == 0 || max_h == 0 {
+        max_w = cw
+        max_h = ch
+    }
+    (std.num.clamp(max_w, 1u32, MAX_PICTURE_DIMENSION), std.num.clamp(max_h, 1u32, MAX_PICTURE_DIMENSION), need_single)
+}
+
+/// Drain completed off-RT decode/blend replies and swap immutable still_id handles in O(1).
+priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
+    while b.pic_done.try_recv() is .Ok(reply) {
+        match move reply {
+            .ImageOk { slot, seq, width, height, still_id, delays_ms, warning } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                bank.slots[slot].in_flight = false
+                bank.slots[slot].busy = false
+                push_picture_warning(mut bank, warning)
+                if still_id == 0 {
+                    bank.slots[slot].failed = true
+                    queue_picture_state(mut bank, bank.slots[slot].id.clone(), IMAGE_UNAVAILABLE)
+                    continue
+                }
+                if bank.slots[slot].still_id != 0 { Host.still_drop(bank.slots[slot].still_id) }
+                bank.slots[slot].still_id = still_id
+                bank.slots[slot].width = width
+                bank.slots[slot].height = height
+                let cycle: u64 = 0
+                for d in delays_ms { cycle += std.num.max(d, 1u32).to_u64() }
+                bank.slots[slot].cycle_ms = cycle
+                bank.slots[slot].delays_ms = move delays_ms
+                bank.slots[slot].anim_start_ns = .None
+                bank.slots[slot].shown_anim_idx = 0
+                bank.slots[slot].ready = true
+                bank.slots[slot].failed = false
+                queue_picture_state(mut bank, bank.slots[slot].id.clone(), 0u32)
+            },
+            .ImageErr { slot, seq, id } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq { continue }
+                bank.slots[slot].in_flight = false
+                bank.slots[slot].busy = false
+                bank.slots[slot].ready = false
+                bank.slots[slot].failed = true
+                drop_slot_stills(mut bank.slots[slot], slot)
+                queue_picture_state(mut bank, id, IMAGE_UNAVAILABLE)
+            },
+            .GifFrameOk { slot, seq, frame_idx, still_id } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                bank.slots[slot].busy = false
+                if still_id != 0 {
+                    if bank.slots[slot].still_id != 0 { Host.still_drop(bank.slots[slot].still_id) }
+                    bank.slots[slot].still_id = still_id
+                    bank.slots[slot].shown_anim_idx = frame_idx
+                }
+            },
+            .SlideInitOk { slot, seq, width, height, still_id, opaque, warning } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                bank.slots[slot].in_flight = false
+                bank.slots[slot].busy = false
+                push_picture_warning(mut bank, warning)
+                if still_id == 0 {
+                    bank.slots[slot].failed = true
+                    queue_picture_state(mut bank, bank.slots[slot].id.clone(), IMAGE_UNAVAILABLE)
+                    continue
+                }
+                drop_slot_stills(mut bank.slots[slot], slot)
+                bank.slots[slot].still_id = still_id
+                bank.slots[slot].slide_cur_still = still_id
+                bank.slots[slot].slide_cur_opaque = opaque
+                bank.slots[slot].width = width
+                bank.slots[slot].height = height
+                bank.slots[slot].deck.width = width
+                bank.slots[slot].deck.height = height
+                bank.slots[slot].deck.anchor_ns = .None
+                bank.slots[slot].slide_cur_idx = 0
+                bank.slots[slot].slide_loaded_idx = 0
+                bank.slots[slot].slide_next_idx = .None
+                bank.slots[slot].ready = true
+                bank.slots[slot].failed = false
+                queue_picture_state(mut bank, bank.slots[slot].id.clone(), 0u32)
+                if bank.slots[slot].deck.files.len() > 1 {
+                    let req = PictureReq.SlideLoad {
+                        slot, seq, index: 1,
+                        path: bank.slots[slot].deck.files[1].clone(), width, height,
+                        disp_w: bank.slots[slot].disp_w, disp_h: bank.slots[slot].disp_h,
+                    }
+                    if b.pic_reqs.try_send(move req).is_ok() { bank.slots[slot].busy = true }
+                }
+            },
+            .SlideInitErr { slot, seq, id } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq { continue }
+                bank.slots[slot].in_flight = false
+                bank.slots[slot].busy = false
+                bank.slots[slot].ready = false
+                bank.slots[slot].failed = true
+                drop_slot_stills(mut bank.slots[slot], slot)
+                queue_picture_state(mut bank, id, IMAGE_UNAVAILABLE)
+            },
+            .SlideLoaded { slot, seq, index, still_id, opaque, warning } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                bank.slots[slot].busy = false
+                push_picture_warning(mut bank, warning)
+                // If this was a late current slide, swap it in cleanly (replacing the held previous slide).
+                if index == bank.slots[slot].slide_cur_idx && bank.slots[slot].slide_loaded_idx != index {
+                    if still_id != 0 {
+                        if bank.slots[slot].slide_cur_still != 0 { Host.still_drop(bank.slots[slot].slide_cur_still) }
+                        if bank.slots[slot].slide_blend_still != 0 {
+                            Host.still_drop(bank.slots[slot].slide_blend_still)
+                            bank.slots[slot].slide_blend_still = 0
+                        }
+                        bank.slots[slot].slide_cur_still = still_id
+                        bank.slots[slot].slide_cur_opaque = opaque
+                        bank.slots[slot].slide_loaded_idx = index
+                        bank.slots[slot].still_id = still_id
+                        bank.slots[slot].slide_blend_sig = index << 16
+                        bank.slots[slot].slide_blend_want_sig = std.u64.MAX
+                    }
+                } else {
+                    if bank.slots[slot].slide_next_still != 0 { Host.still_drop(bank.slots[slot].slide_next_still) }
+                    bank.slots[slot].slide_next_idx = .Some(index)
+                    bank.slots[slot].slide_next_still = still_id
+                    bank.slots[slot].slide_next_opaque = opaque
+                }
+            },
+            .SlideBlended { slot, seq, sig, still_id } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                bank.slots[slot].busy = false
+                // Discard stale blend replies that arrived after the fade ended or slide advanced.
+                if still_id == 0 || bank.slots[slot].slide_blend_want_sig != sig {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                if bank.slots[slot].slide_blend_still != 0 { Host.still_drop(bank.slots[slot].slide_blend_still) }
+                bank.slots[slot].slide_blend_still = still_id
+                bank.slots[slot].still_id = still_id
+                bank.slots[slot].slide_blend_sig = sig
+            },
+        }
+    }
+}
+
+priv struct WantedPicture {
+    id: str,
+    key: str,
+    is_slideshow: bool,
+    path: str,
+    req_w: u32,
+    req_h: u32,
+    disp_w: u32,
+    disp_h: u32,
+    force_single_fade: bool,
+    slide: SlideshowSpec,
+}
+
+priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<WantedPicture> {
+    let used = picture_inputs(setup)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let out: Vec<WantedPicture> = []
+    for row in rows {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind != "image" && kind != "slideshow" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !used.contains(id) { continue }
+        let key = clip_key(row).encode()
+        if kind == "image" {
+            let path = picture_path(isocast.proto.text(row, "path", ""), cfg)
+            let w_val = isocast.proto.get(row, "width").as_u64()
+            let h_val = isocast.proto.get(row, "height").as_u64()
+            let (rw, rh) = if w_val is .Some(w) && h_val is .Some(h) && w > 0 && h > 0 {
+                (w.to_u32(), h.to_u32())
+            } else { (0u32, 0u32) }
+            out.push(WantedPicture {
+                id, key, is_slideshow: false, path, req_w: rw, req_h: rh,
+                disp_w: 0, disp_h: 0, force_single_fade: false,
+                slide: SlideshowSpec { files: [] },
+            })
+        } else {
+            let spec = parse_slideshow_spec(row)
+            let resolved: Vec<str> = []
+            for f in spec.files { resolved.push(picture_path(f, cfg)) }
+            spec.files = move resolved
+            let rw = spec.width ?? 0u32
+            let rh = spec.height ?? 0u32
+            let (disp_w, disp_h, force_single_fade) = slideshow_display_policy(setup, id)
+            out.push(WantedPicture {
+                id, key, is_slideshow: true, path: "", req_w: rw, req_h: rh,
+                disp_w, disp_h, force_single_fade, slide: move spec,
+            })
+        }
+    }
+    out
+}
+
+priv fn try_send_slot_init(mut s: PictureSlot, idx: u64, reqs: std.sync.Channel<PictureReq>) {
+    let req = if !s.is_slideshow {
+        PictureReq.Image { slot: idx, seq: s.seq, id: s.id.clone(), path: s.req_path.clone(), req_w: s.req_w, req_h: s.req_h }
+    } else {
+        PictureReq.SlideInit {
+            slot: idx, seq: s.seq, id: s.id.clone(), first_path: s.req_path.clone(),
+            req_w: s.req_w, req_h: s.req_h, disp_w: s.disp_w, disp_h: s.disp_h,
+        }
+    }
+    if reqs.try_send(move req).is_ok() {
+        s.in_flight = true
+        s.busy = true
+        s.needs_send = false
+    } else {
+        s.needs_send = true
+    }
+}
+
+/// Synchronize active image and slideshow sources against `setup`.
+priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Setup, cfg: Settings, wait_initial: bool)
+    needs { Host, reactor.Reactor } {
+    if bank.slots.is_empty() {
+        for _ in 0..MAX_PICTURE_SLOTS { bank.slots.push(PictureSlot {}) }
+    }
+    let wanted = wanted_pictures(setup, cfg)
+    for i in 0..bank.slots.len() {
+        let sid = bank.slots[i].id.clone()
+        if sid.is_empty() { continue }
+        let keep = wanted.any { w =>
+            w.id == sid && w.key == bank.slots[i].key &&
+            (!w.is_slideshow || (w.disp_w <= bank.slots[i].disp_w && w.disp_h <= bank.slots[i].disp_h))
+        }
+        if !keep {
+            drop_slot_stills(mut bank.slots[i], i)
+            let _ = b.pic_reqs.try_send(.ClearSlot { slot: i })
+            bank.slots[i].seq += 1
+            bank.slots[i].id = ""
+            bank.slots[i].key = ""
+            bank.slots[i].ready = false
+            bank.slots[i].failed = false
+            bank.slots[i].in_flight = false
+            bank.slots[i].busy = false
+            bank.slots[i].needs_send = false
+            bank.slots[i].delays_ms.clear()
+            bank.slots[i].slide_next_idx = .None
+            if !(wanted.any { w => w.id == sid }) {
+                queue_picture_state(mut bank, sid, 0u32)
+            }
+        }
+    }
+    let active_ids: Vec<str> = [w.id.clone() for w in wanted]
+    for (id, _) in bank.sent.entries_cloned() {
+        if !active_ids.contains(id) { bank.changes.insert(id.clone(), 0u32) }
+    }
+    for w in wanted {
+        // Update live single-layer fade policy (e.g. border/blend/filter added) without reloading.
+        if (bank.slots.find_index { s => s.id == w.id && s.key == w.key }) is .Some(existing) {
+            bank.slots[existing].force_single_fade = w.force_single_fade
+            continue
+        }
+        let free = bank.slots.find_index { s => s.id.is_empty() }
+        let .Some(idx) = free else {
+            queue_picture_state(mut bank, w.id.clone(), IMAGE_LIMIT)
+            continue
+        }
+        bank.slots[idx].seq += 1
+        bank.slots[idx].id = w.id.clone()
+        bank.slots[idx].key = w.key.clone()
+        bank.slots[idx].is_slideshow = w.is_slideshow
+        bank.slots[idx].ready = false
+        bank.slots[idx].failed = false
+        bank.slots[idx].in_flight = false
+        bank.slots[idx].busy = false
+        bank.slots[idx].needs_send = false
+        bank.slots[idx].req_w = w.req_w
+        bank.slots[idx].req_h = w.req_h
+        bank.slots[idx].disp_w = w.disp_w
+        bank.slots[idx].disp_h = w.disp_h
+        bank.slots[idx].force_single_fade = w.force_single_fade
+        if !w.is_slideshow {
+            if w.path.is_empty() {
+                bank.slots[idx].failed = true
+                queue_picture_state(mut bank, w.id.clone(), IMAGE_UNAVAILABLE)
+                continue
+            }
+            bank.slots[idx].req_path = w.path.clone()
+            try_send_slot_init(mut bank.slots[idx], idx, b.pic_reqs)
+        } else {
+            if w.slide.files.is_empty() || w.slide.files[0].is_empty() {
+                bank.slots[idx].failed = true
+                queue_picture_state(mut bank, w.id.clone(), IMAGE_UNAVAILABLE)
+                continue
+            }
+            bank.shuffle_seed = bank.shuffle_seed.wrapping_add(Host.now_ticks() | 1u64)
+            let deck = SlideshowDeck.from_spec(w.slide, bank.shuffle_seed)
+            let first_path = deck.files[0].clone()
+            bank.slots[idx].deck = move deck
+            bank.slots[idx].req_path = first_path
+            try_send_slot_init(mut bank.slots[idx], idx, b.pic_reqs)
+        }
+    }
+    if wait_initial {
+        let deadline = Host.now_ticks().saturating_add(INITIAL_PICTURE_WAIT_TICKS)
+        while (bank.slots.any { s => s.in_flight || s.needs_send }) && !b.halt.load(.Acquire) {
+            drain_picture_replies(mut bank, b)
+            report_pictures(b, mut bank)
+            for i in 0..bank.slots.len() {
+                if bank.slots[i].needs_send { try_send_slot_init(mut bank.slots[i], i, b.pic_reqs) }
+            }
+            if !(bank.slots.any { s => s.in_flight || s.needs_send }) { break }
+            let now = Host.now_ticks()
+            if now >= deadline { break }
+            if !Host.sleep_until(now + mediatime.TICKS_PER_SEC / 500) { break }
+        }
+        drain_picture_replies(mut bank, b)
+        for s in bank.slots {
+            if !s.id.is_empty() && (s.in_flight || s.needs_send) {
+                push_picture_warning(mut bank, .Some("${s.id}: still decoding at start; will appear when ready"))
+            }
+        }
+        report_pictures(b, mut bank)
+    }
+}
+
+priv fn gif_frame_index(delays_ms: [u32], cycle_ms: u64, elapsed_ms: u64) -> u64 {
+    if delays_ms.len() <= 1 || cycle_ms == 0 { return 0 }
+    let pos = elapsed_ms % cycle_ms
+    let acc: u64 = 0
+    for i in 0..delays_ms.len() {
+        acc += std.num.max(delays_ms[i], 1u32).to_u64()
+        if pos < acc { return i }
+    }
+    0
+}
+
+priv fn source_directly_shown(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    let iso_on = d.record && (setup.sources.any { src => src.id == id && src.iso } ||
+        (isocast.proto.flag(setup.recording.iso, "enabled", false) &&
+            isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources")).contains(id)))
+    if iso_on { return true }
+    if d.covered {
+        let cover_ids = isocast.proto.cover_media(setup) ?? []
+        return cover_ids.contains(id)
+    }
+    if web_scene(setup, d.scene, id, 0) || (d.preview is .Some(i) && web_scene(setup, i, id, 0)) { return true }
+    if !setup.canvases.is_empty() && (web_scene(setup, d.vertical, id, 0) ||
+        (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))) { return true }
+    for w in d.monitors {
+        if w.viewers > 0 && !w.program && web_scene(setup, w.scene, id, 0) { return true }
+    }
+    for feed in d.feeds {
+        if feed.owner == 0 || !(feed.mode is .Live) { continue }
+        if feed.source is .Some(i) && i < setup.sources.len() && setup.sources[i].id == id { return true }
+        if feed.scene is .Some(i) && web_scene(setup, i, id, 0) { return true }
+        if feed.multiview != 0 {
+            for si in 0..setup.scenes.len() {
+                if web_scene(setup, si, id, 0) { return true }
+            }
+        }
+    }
+    let out = d.camera_out
+    if out.generation != 0 {
+        let name = std.text.from_utf8_slice(out.name[0..out.len]) ?? return false
+        if out.view is .Source && name == id { return true }
+        if out.view is .Scene && (setup.scenes.find_index { sc => sc.id == name }) is .Some(i) {
+            return web_scene(setup, i, id, 0)
+        }
+    }
+    false
+}
+
+/// Whether an animated GIF or slideshow source is currently visible on any live output,
+/// preview, monitor, projector, virtual camera, Cover scene (while covered), active ISO,
+/// or referenced via `mask_source` or `mask_scene` on any shown source.
+priv fn picture_shown(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    if source_directly_shown(setup, d, id) { return true }
+    setup.sources.any { src =>
+        if !source_directly_shown(setup, d, src.id) { return false }
+        isocast.proto.items(src.filters).any { f =>
+            if isocast.proto.text(f, "kind", "") != "source_mask" { return false }
+            if isocast.proto.text(f, "mask_source", "") == id { return true }
+            let ms = isocast.proto.text(f, "mask_scene", "")
+            if !ms.is_empty() {
+                if (setup.scenes.find_index { sc => sc.id == ms }) is .Some(mi) {
+                    return web_scene(setup, mi, id, 0)
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn step_picture_slot(mut s: PictureSlot, slot_idx: u64, now_ns: u64, visible: bool, reqs: std.sync.Channel<PictureReq>) needs { Host } {
+    if s.needs_send { try_send_slot_init(mut s, slot_idx, reqs) }
+    if !s.ready || s.failed || !visible { return }
+    if !s.is_slideshow {
+        if s.delays_ms.len() <= 1 { return }
+        let start = match s.anim_start_ns {
+            .Some(t) => t,
+            .None => { s.anim_start_ns = .Some(now_ns); now_ns },
+        }
+        let elapsed_ms = now_ns.saturating_sub(start) / 1_000_000
+        let frame_idx = gif_frame_index(s.delays_ms.view_of(), s.cycle_ms, elapsed_ms)
+        if frame_idx != s.shown_anim_idx && !s.busy {
+            let req = PictureReq.GifFrame { slot: slot_idx, seq: s.seq, frame_idx }
+            if reqs.try_send(move req).is_ok() { s.busy = true }
+        }
+        return
+    }
+    let step = s.deck.step_at(now_ns)
+    if step.current_idx != s.slide_cur_idx {
+        s.slide_cur_idx = step.current_idx
+        s.slide_blend_want_sig = std.u64.MAX
+        if s.slide_next_idx == .Some(step.current_idx) && s.slide_next_still != 0 {
+            if s.slide_cur_still != 0 { Host.still_drop(s.slide_cur_still) }
+            if s.slide_blend_still != 0 { Host.still_drop(s.slide_blend_still); s.slide_blend_still = 0 }
+            s.slide_cur_still = s.slide_next_still
+            s.slide_cur_opaque = s.slide_next_opaque
+            s.slide_loaded_idx = step.current_idx
+            s.still_id = s.slide_cur_still
+            s.slide_next_still = 0
+            s.slide_next_idx = .None
+            s.slide_blend_sig = step.current_idx << 16
+        } else {
+            // Next slide is late: keep displaying the previous slide instead of flashing blank.
+            if s.slide_blend_still != 0 { Host.still_drop(s.slide_blend_still); s.slide_blend_still = 0 }
+            s.still_id = s.slide_cur_still
+            s.fade_still_id = 0
+            s.fade_t = 0.0f32
+        }
+    }
+    if s.slide_loaded_idx != s.slide_cur_idx {
+        // Still waiting for the current target slide; request it before prefetching next.
+        if !s.busy && s.slide_cur_idx < s.deck.files.len() {
+            let req = PictureReq.SlideLoad {
+                slot: slot_idx, seq: s.seq, index: s.slide_cur_idx,
+                path: s.deck.files[s.slide_cur_idx].clone(), width: s.deck.width, height: s.deck.height,
+                disp_w: s.disp_w, disp_h: s.disp_h,
+            }
+            if reqs.try_send(move req).is_ok() { s.busy = true }
+        }
+        return
+    }
+    if step.next_idx is .Some(ni) && s.slide_next_idx != .Some(ni) && !s.busy && ni < s.deck.files.len() {
+        let req = PictureReq.SlideLoad {
+            slot: slot_idx, seq: s.seq, index: ni,
+            path: s.deck.files[ni].clone(), width: s.deck.width, height: s.deck.height,
+            disp_w: s.disp_w, disp_h: s.disp_h,
+        }
+        if reqs.try_send(move req).is_ok() { s.busy = true }
+    }
+    let want_fade = step.blend_step > 0 && step.blend_steps > 0 && step.next_idx == s.slide_next_idx && s.slide_next_still != 0
+    if !want_fade {
+        s.fade_still_id = 0
+        s.fade_t = 0.0f32
+        s.slide_blend_want_sig = std.u64.MAX
+        if s.slide_blend_still != 0 {
+            Host.still_drop(s.slide_blend_still)
+            s.slide_blend_still = 0
+            s.still_id = s.slide_cur_still
+        }
+        s.slide_blend_sig = step.current_idx << 16
+        return
+    }
+    // Use exact two-layer GPU mix when both slides are opaque and no border/style/blend/filter requires single-layer.
+    let use_two_layer = s.slide_cur_opaque && s.slide_next_opaque && !s.force_single_fade
+    if use_two_layer {
+        s.slide_blend_want_sig = std.u64.MAX
+        if s.slide_blend_still != 0 {
+            Host.still_drop(s.slide_blend_still)
+            s.slide_blend_still = 0
+            s.still_id = s.slide_cur_still
+        }
+        s.fade_still_id = s.slide_next_still
+        s.fade_t = step.blend_step.to_f32() / step.blend_steps.to_f32()
+        return
+    }
+    // Single-layer off-RT blend at <= displayed size: border, shadow, transparency, blend mode & keying apply once.
+    s.fade_still_id = 0
+    s.fade_t = 0.0f32
+    let sig = (step.current_idx << 16) | step.blend_step.to_u64()
+    s.slide_blend_want_sig = sig
+    if sig != s.slide_blend_sig && !s.busy {
+        if step.next_idx is .Some(ni) {
+            let req = PictureReq.SlideBlend {
+                slot: slot_idx, seq: s.seq, cur_idx: step.current_idx, next_idx: ni,
+                step: step.blend_step, steps: step.blend_steps, sig,
+            }
+            if reqs.try_send(move req).is_ok() { s.busy = true }
+        }
+    }
+}
+
+/// Drain off-RT decodes/blends, bind immutable stills with globally monotonic tokens,
+/// and publish into `clips`.
+priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge, setup: isocast.proto.Setup, d: Demand,
+    epoch: u64, pts: i64, duration: i64, due: i64) needs { Host } {
+    drain_picture_replies(mut bank, b)
+    let now_ns = (mediatime.rescale(due, 1_000_000_000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+    for i in 0..bank.slots.len() {
+        let sid = bank.slots[i].id.clone()
+        if sid.is_empty() { continue }
+        let vis = picture_shown(setup, d, sid)
+        step_picture_slot(mut bank.slots[i], i, now_ns, vis, b.pic_reqs)
+    }
+    let kept: Vec<Clip> = []
+    for c in clips {
+        if !c.bank_pic { kept.push(c.clone()) }
+    }
+    for i in 0..bank.slots.len() {
+        let sid = bank.slots[i].id.clone()
+        let still_id = bank.slots[i].still_id
+        let is_ready = bank.slots[i].ready && !bank.slots[i].failed
+        let f_still = bank.slots[i].fade_still_id
+        let f_t = bank.slots[i].fade_t
+        if sid.is_empty() || !is_ready || still_id == 0 { continue }
+        let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+        let token = frame.Token.new(PICTURE_BANK_ID, i.to_u16(), gen)
+        let w = 0u32
+        let h = 0u32
+        if !Host.still_bind(i.to_u32(), still_id, token.bits(), mut w, mut h) { continue }
+        let desc = frame.SurfaceDesc {
+            width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token, pts, duration, epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let fade_frame: Option<frame.SurfaceDesc> = .None
+        let fade_t = 0.0f32
+        let fade_slot = (i + MAX_PICTURE_SLOTS).to_u32()
+        if f_still != 0 && f_t > 0.0f32 {
+            let fgen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+            let ftok = frame.Token.new(PICTURE_BANK_ID, fade_slot.to_u16(), fgen)
+            let fw = 0u32
+            let fh = 0u32
+            if Host.still_bind(fade_slot, f_still, ftok.bits(), mut fw, mut fh) {
+                bank.slots[i].fade_bound = true
+                fade_frame = .Some(frame.SurfaceDesc {
+                    width: fw, height: fh, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                    token: ftok, pts, duration, epoch,
+                    flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+                })
+                fade_t = f_t
+            }
+        } else if bank.slots[i].fade_bound {
+            let dw = 0u32
+            let dh = 0u32
+            let _ = Host.still_bind(fade_slot, 0u64, 0u64, mut dw, mut dh)
+            bank.slots[i].fade_bound = false
+        }
+        kept.push(Clip {
+            image: true, bank_pic: true, id: move sid, restart: false,
+            audio: false, sound_only: false, frame: .Some(desc),
+            fade_frame, fade_t,
+        })
+    }
+    clips = move kept
+}
+
+/// Deliver pending picture error/recovery notices and non-fatal warnings to the reactor.
+priv fn report_pictures(b: Bridge, mut bank: PictureBank) needs { reactor.Reactor } {
+    while !bank.changes.is_empty() && b.notes.len() < 64 {
+        let (id, state) = bank.changes.pop_first() ?? break
+        input_notice(b, id, state)
+        if state == 0 { let _ = bank.sent.remove(id) }
+        else { bank.sent.insert(id, state) }
+    }
+    while !bank.warnings.is_empty() && b.notes.len() < 64 {
+        let .Some(msg) = bank.warnings.try_remove(0) else { break }
+        let bytes = [0u8; 256]
+        let len = std.slice.copy_bytes(mut bytes, msg)
+        notice(b, .PictureWarning { bytes, len })
+    }
+}
+
+test "gif_frame_index, exact blend, display policy, late slide hold, and mask_scene visibility" {
+    assert gif_frame_index([100u32, 200u32, 50u32], 350, 0) == 0
+    assert gif_frame_index([100u32, 200u32, 50u32], 350, 100) == 1
+    assert gif_frame_index([100u32, 200u32, 50u32], 350, 350) == 0
+    assert bgra_is_opaque([0u8, 100u8, 200u8, 255u8, 10u8, 20u8, 30u8, 255u8])
+    assert !bgra_is_opaque([0u8, 100u8, 200u8, 255u8, 10u8, 20u8, 30u8, 128u8])
+    assert blend_target_size(4000, 3000, 1920, 1080) == (1440u32, 1080u32)
+    assert blend_target_size(320, 180, 1920, 1080) == (320u32, 180u32)
+    let out: Vec<u8> = []
+    blend_bgra_exact([0u8, 100u8, 200u8, 255u8], [200u8, 100u8, 0u8, 255u8], 1, 2, mut out)
+    assert out == [100u8, 100u8, 100u8, 255u8]
+
+    // GIF inside a mask_scene is treated as shown whenever the masked source is live.
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"cam","kind":"color","color":"#ff0000","filters":[{"kind":"source_mask","mask_scene":"mscene"}]},
+            {"id":"mgif","kind":"image","path":"/tmp/m.gif"},
+            {"id":"s1","kind":"slideshow","files":["/tmp/a.png","/tmp/b.png"],"width":320,"height":180},
+            {"id":"s2","kind":"slideshow","files":["/tmp/a.png","/tmp/b.png"],"width":320,"height":180}
+        ],
+        "scenes":[
+            {"id":"air","items":[
+                {"source":"cam"},
+                {"source":"s1","style":{"border":{"width":4,"color":"#ffffff"}}},
+                {"source":"s2","opacity":0.5}
+            ]},
+            {"id":"mscene","items":[{"source":"mgif"}]}
+        ]}"##)?
+    let d = Demand { scene: 0 }
+    assert picture_shown(setup, d, "mgif")
+    let (dw1, dh1, single1) = slideshow_display_policy(setup, "s1")
+    assert dw1 == 320 && dh1 == 180 && single1
+    let (dw2, dh2, single2) = slideshow_display_policy(setup, "s2")
+    assert dw2 == 320 && dh2 == 180 && !single2
+
+    // Late next slide keeps displaying the previous slide instead of flashing blank.
+    provide { Host.Disabled } {
+        let reqs = std.sync.Channel.new<PictureReq>(8)
+        let deck = SlideshowDeck.from_spec(SlideshowSpec {
+            files: ["/tmp/a.png", "/tmp/b.png"], slide_ms: 500, fade_ms: 100, repeat: true,
+        }, 1)
+        let slot = PictureSlot {
+            id: "s2", is_slideshow: true, seq: 1, ready: true,
+            still_id: 42, slide_cur_still: 42, slide_cur_opaque: true,
+            slide_cur_idx: 0, slide_loaded_idx: 0, deck: move deck,
+        }
+        // Start at t=0, then jump past slide_ms=500ms while slide 1 is still unloaded.
+        step_picture_slot(mut slot, 0, 0, true, reqs)
+        step_picture_slot(mut slot, 0, 600_000_000, true, reqs)
+        assert slot.slide_cur_idx == 1 && slot.slide_loaded_idx == 0
+        assert slot.still_id == 42 && slot.slide_cur_still == 42
+        assert slot.busy
+        std.sync.Channel.release(move reqs)
+    }
+}
