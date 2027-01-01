@@ -306,6 +306,19 @@ static void engine_start_sync(const char *sock_path, char *err_out, size_t err_c
     }
     const char *why = NULL;
     if (!engine_answers(sock_path)) {
+        char dlock[PATH_MAX + 16];
+        snprintf(dlock, sizeof dlock, "%s.lock", stem);
+        double lwait = desk_clock() + 10.0;
+        while (!engine_answers(sock_path) && desk_clock() < lwait) {
+            int lfd = open(dlock, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            if (lfd < 0) break;
+            bool held = (flock(lfd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK);
+            close(lfd);
+            if (!held) break;
+            usleep(25000);
+        }
+    }
+    if (!engine_answers(sock_path)) {
         bool gone = false;
         why = engine_run_once(program, log_path, sock_path, &gone);
         if (gone && why) {
@@ -333,17 +346,40 @@ static void *engine_start_worker(void *arg) {
     return NULL;
 }
 
+static size_t json_escape_str(const char *src, char *dst, size_t cap) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 2 < cap; ++p) {
+        if (*p == '"' || *p == '\\') {
+            if (w + 3 >= cap) break;
+            dst[w++] = '\\';
+            dst[w++] = (char)*p;
+        } else if (*p >= 0x20 && *p < 0x7f) {
+            dst[w++] = (char)*p;
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
 static void *engine_identity_worker(void *arg) {
     (void)arg;
     char program[PATH_MAX];
-    if (!engine_find(program, sizeof program)) return NULL;
+    if (!engine_find(program, sizeof program)) {
+        desk_say("identity {\"error\":\"missing\"}");
+        return NULL;
+    }
+    char resolved[PATH_MAX];
+    const char *canon = realpath(program, resolved) ? resolved : program;
     int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) return NULL;
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        desk_say("identity {\"error\":\"failed\"}");
+        return NULL;
+    }
     char bad_sock[PATH_MAX + sizeof "ISOCAST_SOCKET=/none"];
     snprintf(bad_sock, sizeof bad_sock, "ISOCAST_SOCKET=%s/none", program);
     char *argv[] = { program, "--build-identity", NULL };
     char **envp = engine_env(bad_sock);
-    if (!envp) { close(pfd[0]); close(pfd[1]); return NULL; }
+    if (!envp) { close(pfd[0]); close(pfd[1]); desk_say("identity {\"error\":\"failed\"}"); return NULL; }
     pid_t pid = fork();
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -360,17 +396,18 @@ static void *engine_identity_worker(void *arg) {
     }
     free(envp);
     close(pfd[1]);
-    if (pid < 0) { close(pfd[0]); return NULL; }
+    if (pid < 0) { close(pfd[0]); desk_say("identity {\"error\":\"failed\"}"); return NULL; }
     char buf[4096];
     size_t used = 0;
+    bool timed_out = false;
     double end = desk_clock() + 5.0;
     while (used + 1 < sizeof buf) {
         double left = end - desk_clock();
-        if (left <= 0.0) { kill(pid, SIGKILL); break; }
+        if (left <= 0.0) { kill(pid, SIGKILL); timed_out = true; break; }
         struct pollfd p = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
         int rc = poll(&p, 1, (int)(left * 1000.0) + 1);
         if (rc < 0 && errno == EINTR) continue;
-        if (rc <= 0) { kill(pid, SIGKILL); break; }
+        if (rc <= 0) { kill(pid, SIGKILL); timed_out = true; break; }
         ssize_t n = read(pfd[0], buf + used, sizeof buf - 1 - used);
         if (n > 0) { used += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
@@ -379,17 +416,28 @@ static void *engine_identity_worker(void *arg) {
     close(pfd[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) {
+        desk_say("identity {\"error\":\"timeout\"}");
+        return NULL;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        desk_say("identity {\"error\":\"failed\"}");
+        return NULL;
+    }
     buf[used] = '\0';
-    // Trim leading whitespace and confirm JSON object
     char *s = buf;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-    if (*s == '{') {
-        size_t slen = strlen(s);
-        while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r' || s[slen - 1] == ' ')) s[--slen] = '\0';
-        char line[4128];
-        snprintf(line, sizeof line, "identity %s", s);
-        desk_say(line);
+    size_t slen = strlen(s);
+    while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r' || s[slen - 1] == ' ')) s[--slen] = '\0';
+    if (*s != '{' || slen < 2 || s[slen - 1] != '}' || strchr(s, '\n') || strchr(s, '\r')) {
+        desk_say("identity {\"error\":\"invalid\"}");
+        return NULL;
     }
+    char esc_path[PATH_MAX * 2];
+    json_escape_str(canon, esc_path, sizeof esc_path);
+    char line[PATH_MAX * 2 + 4200];
+    snprintf(line, sizeof line, "identity {\"build\":%s,\"path\":\"%s\",\"bundle_build\":\"\"}", s, esc_path);
+    desk_say(line);
     return NULL;
 }
 

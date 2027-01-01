@@ -1,0 +1,314 @@
+namespace isocastd_core
+
+@derive(std.Eq, Copy)
+priv struct ChatStyle {
+    width: u32 = 480, height: u32 = 720, size: u32 = 28, limit: u64 = 50,
+    colors: bool = true, hide_commands: bool = true, align: typeset.Horizontal = .Left,
+}
+
+priv fn chat_style(row: std.json.Value) -> ChatStyle {
+    let align = match isocast.proto.text(row, "align", "") {
+        "right" => typeset.Horizontal.Right, "center" => typeset.Horizontal.Center, _ => typeset.Horizontal.Left,
+    }
+    ChatStyle { align, width: isocast.proto.dimension(row, "width", 480), height: isocast.proto.dimension(row, "height", 720),
+        size: std.num.clamp(isocast.proto.dimension(row, "text_size", 28), 8u32, 400u32),
+        limit: std.num.clamp(isocast.proto.number(row, "max_messages", 50), 1u64, 200u64),
+        colors: isocast.proto.flag(row, "name_colors", true), hide_commands: isocast.proto.flag(row, "hide_commands", true) }
+}
+
+// The same sRGB luminance floor and eight-colour fallback as the chat page.
+priv fn chat_linear(v: f64) -> f64 {
+    if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).pow(2.4) }
+}
+
+priv fn chat_color(author: chat.Author) -> u32 {
+    let rgb = author.color_rgb ?? {
+        let palette = [0xff7f7fu32, 0xffb86b, 0xf2d55c, 0x8fdc7a, 0x5fd6c4, 0x7cb8ff, 0xb9a3ff, 0xff94cf]
+        let hash = 0u64
+        for b in std.bytes.of_str(author.login.ascii_lower_str()) { hash = (hash*31+b.to_u64())%8 }
+        palette[hash]
+    }
+    let r = ((rgb >> 16)&255).to_f64()/255.0
+    let g = ((rgb >> 8)&255).to_f64()/255.0
+    let b = (rgb&255).to_f64()/255.0
+    while 0.2126*chat_linear(r)+0.7152*chat_linear(g)+0.0722*chat_linear(b) < 0.26 {
+        r += (1.0-r)*0.08
+        g += (1.0-g)*0.08
+        b += (1.0-b)*0.08
+    }
+    ((r*255.0+0.5).to_u32()<<24) | ((g*255.0+0.5).to_u32()<<16) | ((b*255.0+0.5).to_u32()<<8) | 255
+}
+
+priv fn chat_lines(mut doc: typeset.Document, room: Room, x: u32, y: u32) {
+    if x >= doc.width || y >= doc.height { return }
+    let style = room.style
+    let height = std.num.min(style.height, doc.height-y)
+    let width = std.num.min(style.width, doc.width-x)
+    // Match the page's 1.32 line height. Fixed extra pixels lose the
+    // entire line when a larger face needs more ascent and descent.
+    let line = (style.size*132+99)/100
+    let count = std.num.min(style.limit, (height/line).to_u64())
+    if count == 0 || width == 0 { return }
+    let page = room.screen.newest(chat.Query { limit: count, include_events: false })
+    for i in 0..page.entries.len() {
+        let .Chat(m) = page.entries[i] else { continue }
+        let color = if style.colors { chat_color(m.author) } else { 0xffffffffu32 }
+        let name = if m.author.display_name.is_empty() { m.author.login.clone() } else { chat.sanitize(m.author.display_name, 40) }
+        doc.boxes.push(typeset.Paragraph { x, y, width, height, line_height: line, horizontal: style.align,
+            spans: [typeset.Span { text: "$name: ", color, weight: 700, size: style.size }, typeset.Span { text: m.text.clone(), size: style.size }] })
+    }
+}
+
+// Chat paragraphs initially share the available rectangle and set a
+// minimum line height. Scene labels keep their own boxes (line_height 0).
+// Use the backend's actual wrapped heights, on the painter or snapshot
+// worker. Fit newest first, retaining a clipped newest message if necessary.
+priv fn fit_chat(mut doc: typeset.Document, metrics: typeset.Layout) {
+    let end = doc.boxes.len()
+    while end > 0 {
+        let row = doc.boxes[end-1]
+        if row.line_height == 0 { end -= 1; continue }
+        let start = end-1
+        while start > 0 {
+            let prev = doc.boxes[start-1]
+            if prev.line_height == 0 || prev.x != row.x || prev.y != row.y || prev.width != row.width || prev.height != row.height { break }
+            start -= 1
+        }
+        let top = row.y
+        let remaining = row.height
+        let visible = end
+        while visible > start {
+            let m = metrics.boxes[visible-1]
+            if m.height == 0 || m.height > remaining || (m.truncated && visible < end) { break }
+            remaining -= m.height
+            visible -= 1
+            doc.boxes[visible].height = m.height
+            doc.boxes[visible].y = top+remaining
+        }
+        while visible > start {
+            visible -= 1
+            let _ = doc.boxes.try_remove(visible)
+        }
+        end = start
+    }
+}
+
+priv fn rasterize_chat(doc: typeset.Document) -> typeset.Bitmap needs { typeset.Typeset } fails { typeset.Error } {
+    if !(doc.boxes.any { row => row.line_height != 0 }) { return typeset.Typeset.rasterize(doc)? }
+    let layout = typeset.Typeset.measure(doc)?
+    if layout.boxes.len() != doc.boxes.len() { fail .Backend }
+    let fitted = doc.clone()
+    fit_chat(mut fitted, layout)
+    typeset.Typeset.rasterize(fitted)?
+}
+
+test "private channels do not paint; the moderated source bottom-aligns large names" {
+    let room = Room { source: "s", style: ChatStyle { width: 400, height: 240, size: 36 } }
+    let link = ChatLink { channel: "one" }
+    let event = chat.Event.Chat(chat.Message { site: .Twitch, channel: "one", id: "1", text: "hello",
+        author: chat.Author { id: "p", display_name: "name", color_rgb: .Some(0xff6060) } })
+    insert_chat(mut room, link, event, 5, false)
+    let doc = typeset.Document { width: 400, height: 240, boxes: [] }
+    chat_lines(mut doc, room, 0, 0)
+    assert doc.boxes.is_empty() && room.paint == 0 && room.log.next == 5000
+    link.overlay = true
+    insert_chat(mut room, link, event, 6, false)
+    chat_lines(mut doc, room, 0, 0)
+    assert doc.boxes.len() == 1 && doc.boxes[0].line_height == 48
+    assert doc.boxes[0].spans[0].color.to_u64() == 0xff6060ffu64
+    let row = doc.boxes[0].clone()
+    doc.boxes.push(row.clone())
+    doc.boxes.push(row)
+    let pair = typeset.Metrics { width: 300, height: 96, lines: 2, truncated: false }
+    let triple = typeset.Metrics { width: 300, height: 144, lines: 3, truncated: false }
+    fit_chat(mut doc, typeset.Layout { boxes: [pair, pair, triple] })
+    assert doc.boxes.len() == 2 && doc.boxes[0].y == 0 && doc.boxes[1].y == 96
+    chat_gap(mut room, mut link, 7)
+    doc.boxes.clear()
+    chat_lines(mut doc, room, 0, 0)
+    assert doc.boxes.is_empty() && room.log.next == 5000
+}
+
+// A single outstanding layout and a single finished bitmap. The control
+// task samples the moderated hub, the painter owns text shaping, and only
+// the media task ever leases or writes a surface.
+priv struct ChatDraw { version: u64, source: str, doc: typeset.Document }
+priv struct ChatPicture { version: u64, source: str, image: Option<typeset.Bitmap> }
+priv struct ChatPaint {
+    jobs: std.sync.Channel<ChatDraw> = std.sync.Channel.new<ChatDraw>(1),
+    images: std.sync.Channel<ChatPicture> = std.sync.Channel.new<ChatPicture>(1),
+    wanted: Atomic<u64> = Atomic.new(0u64),
+    floor: Atomic<u64> = Atomic.new(0u64),
+}
+priv struct ChatSurface {
+    source: str = "", frame: Option<frame.SurfaceDesc> = .None, generation: u32 = 0,
+    slot: u16 = 0, version: u64 = 0, stale_ticks: i64 = 0,
+}
+
+priv fn free_paint(move paint: ChatPaint) {
+    let ChatPaint { jobs, images, .. } = move paint
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move images)
+}
+
+priv fn paint_chat(bus: ChatPaint) needs { typeset.Typeset } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        if job.version < bus.floor.load(.Acquire) { continue }
+        let image: Option<typeset.Bitmap> = .None
+        if !job.doc.boxes.is_empty() && (try rasterize_chat(job.doc)) is .Ok(bitmap) {
+            image = .Some(bitmap)
+        }
+        if job.version < bus.floor.load(.Acquire) { continue }
+        if bus.images.send(ChatPicture { version: job.version, source: job.source, image }).is_err() { break }
+    }
+}
+
+@derive(Copy) priv struct ChatOffer { sent: u64 = 0, due: u64 = 0 }
+
+priv fn offer_chat(room: Room, bus: ChatPaint, mut last: ChatOffer) needs { Host } {
+    // Publish moderation/removal floor immediately so an in-flight pre-deletion
+    // paint can never land on screen after a message was removed or cleared.
+    bus.floor.store(room.paint_floor, .Release)
+    if last.sent == room.paint || (last.sent == 0 && room.source.is_empty()) { return }
+    let now = micros()
+    let urgent = room.paint_floor > last.sent
+    if !urgent && now < last.due { return }
+    let doc = typeset.Document { width: room.style.width, height: room.style.height, boxes: [] }
+    if !room.source.is_empty() && doc.width.to_u64()*doc.height.to_u64() <= 4194304 {
+        chat_lines(mut doc, room, 0, 0)
+    }
+    let job = ChatDraw { version: room.paint, source: room.source.clone(), doc }
+    bus.wanted.store(room.paint, .Release)
+    if bus.jobs.try_send(job).is_ok() {
+        last.sent = room.paint
+        last.due = now+100000
+    } else if !urgent {
+        last.due = now+10000
+    }
+}
+
+priv fn free_chat(mut cache: ChatSurface) needs { Surfaces } {
+    if cache.frame.take() is .Some(surface) {
+        Surfaces.deactivate(surface.token) ?? ()
+        Surfaces.free_bank(surface.token.bank()) ?? ()
+    }
+}
+
+priv fn upload_chat(mut cache: ChatSurface, picture: ChatPicture, pinned: bool) needs { Surfaces } {
+    let .Some(image) = picture.image else { free_chat(mut cache); return }
+    // A transition alias may retain the old backing store on macOS/Windows.
+    // Reallocate while pinned or on size change; otherwise double-buffer across
+    // two slots so CPU upload never races an in-flight GPU read.
+    if cache.frame is .Some(old) && (pinned || image.width != old.width || image.height != old.height) {
+        free_chat(mut cache)
+    }
+    let bank = 19608u16
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    if cache.frame is .Some(old) {
+        let next_slot = if cache.slot == 0 { 1u16 } else { 0u16 }
+        cache.generation = if cache.generation >= 4294967294 { 1 } else { cache.generation+1 }
+        let token = frame.Token.new(bank, next_slot, cache.generation)
+        Surfaces.activate(token) ?? { free_chat(mut cache); return }
+        Surfaces.write_plane(token, 0, image.pixels, image.stride) ?? {
+            Surfaces.deactivate(token) ?? ()
+            free_chat(mut cache)
+            return
+        }
+        Surfaces.deactivate(old.token) ?? ()
+        cache.slot = next_slot
+        cache.frame = .Some(frame.SurfaceDesc { token, ..old })
+        cache.source = picture.source.clone()
+        return
+    }
+    cache.generation = if cache.generation >= 4294967294 { 1 } else { cache.generation+1 }
+    cache.slot = 0
+    let token = frame.Token.new(bank, 0, cache.generation)
+    Surfaces.alloc_bank(bank, 2, image.width, image.height, .Bgra8, color) ?? return
+    Surfaces.activate(token) ?? { Surfaces.free_bank(bank) ?? (); return }
+    Surfaces.write_plane(token, 0, image.pixels, image.stride) ?? {
+        Surfaces.deactivate(token) ?? ()
+        Surfaces.free_bank(bank) ?? ()
+        return
+    }
+    cache.frame = .Some(frame.SurfaceDesc { token, width: image.width, height: image.height, format: .Bgra8, color,
+        pts: 0, duration: 0, epoch: 0, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+    cache.source = picture.source.clone()
+}
+
+priv fn accept_picture(version: u64, current: u64, floor: u64) -> bool {
+    version > current && version >= floor
+}
+
+priv fn apply_chat(mut cache: ChatSurface, bus: ChatPaint, mut clips: Vec<Clip>, pinned: bool,
+    epoch: u64, pts: i64, duration: i64) needs { Surfaces } {
+    let floor = bus.floor.load(.Acquire)
+    let latest: Option<ChatPicture> = .None
+    while bus.images.try_recv() is .Ok(picture) {
+        if accept_picture(picture.version, cache.version, floor) {
+            if latest is .Some(prev) && picture.version <= prev.version { continue }
+            latest = .Some(picture)
+        }
+    }
+    if latest is .Some(picture) {
+        let ver = picture.version
+        upload_chat(mut cache, picture, pinned)
+        cache.version = ver
+        cache.stale_ticks = 0
+    } else if cache.frame.is_some() && cache.version < floor {
+        // Sustained bursts of bans/deletions can keep superseding in-flight
+        // paints; hide the stale picture after ~250 ms rather than leaving
+        // moderated text on screen.
+        cache.stale_ticks += std.num.max(0i64, duration)
+        if cache.stale_ticks >= (mediatime.TICKS_PER_SEC / 4).to_i64() {
+            free_chat(mut cache)
+            cache.stale_ticks = 0
+        }
+    } else {
+        cache.stale_ticks = 0
+    }
+    for clip in mut clips {
+        if !clip.chat { continue }
+        clip.frame = .None
+        if clip.id == cache.source && cache.frame is .Some(current) {
+            let surface = current
+            surface.pts = pts
+            surface.duration = duration
+            surface.epoch = epoch
+            clip.frame = .Some(surface)
+        }
+    }
+}
+
+priv fn sync_chat_clip(mut clips: Vec<Clip>, setup: isocast.proto.Setup) {
+    let source = ""
+    for src in setup.sources { if src.kind == "chat" { source = src.id.clone(); break } }
+    for clip in mut clips {
+        if clip.chat { clip.id = source; clip.frame = .None; return }
+    }
+    if !source.is_empty() { clips.push(Clip { chat: true, id: source, audio: false, sound_only: false, restart: false }) }
+}
+
+test "busy chat accepts newer paints while a deletion floor rejects stale ones and hides after 250 ms" {
+    assert accept_picture(2, 1, 0)
+    assert accept_picture(3, 2, 2)
+    assert !accept_picture(2, 2, 0)
+    assert !accept_picture(4, 1, 5)
+    assert accept_picture(5, 1, 5)
+    let paint = ChatPaint {}
+    defer free_paint(move paint)
+    paint.floor.store(3, .Release)
+    let surface = frame.SurfaceDesc { token: frame.Token.new(19608, 0, 1), width: 320, height: 180,
+        format: .Bgra8, color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let cache = ChatSurface { source: "chat", frame: .Some(surface), version: 2 }
+    let clips: Vec<Clip> = [Clip { chat: true, id: "chat", audio: false, sound_only: false, restart: false }]
+    let step = (mediatime.TICKS_PER_SEC / 10).to_i64()
+    provide { Surfaces.Disabled } {
+        apply_chat(mut cache, paint, mut clips, false, 1, step, step)
+        assert cache.frame.is_some() && clips[0].frame.is_some()
+        apply_chat(mut cache, paint, mut clips, false, 1, step*2, step)
+        assert cache.frame.is_some()
+        apply_chat(mut cache, paint, mut clips, false, 1, step*3, step)
+        assert cache.frame.is_none() && clips[0].frame.is_none()
+    }
+}

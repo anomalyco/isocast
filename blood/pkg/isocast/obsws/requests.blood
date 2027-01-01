@@ -1,0 +1,1793 @@
+/// Sans-I/O request state machine for all 116 obs-websocket v5 requests + Sleep.
+/// Every engine interaction is emitted as Step.Call and runs through the daemon's
+/// central dispatch as Caller.ObsWebsocket.
+namespace isocast.obsws
+
+pub struct RequestInfo {
+    pub platform: str = "macos"
+    pub isocast_version: str = "0.0.19"
+    pub incoming: u64 = 0
+    pub outgoing: u64 = 0
+    pub last_replay_path: Option<str> = .None
+}
+
+pub enum Step {
+    Call { method: str, params: std.json.Value },
+    SleepMs(u64),
+    BroadcastCustom(str),
+    Done(obsws.Reply),
+}
+
+priv enum Phase {
+    Idle,
+    // Simple single-RPC replies
+    Stats,
+    Hotkeys,
+    CollectionList,
+    ProfileList,
+    SwitchLibrary { is_profile: bool, name: str },
+    CreateLibRead { is_profile: bool, name: str },
+    CreateLibStatus { is_profile: bool, name: str },
+    CreateLibReplay { is_profile: bool, name: str, status: std.json.Value },
+    CreateLibVcam { is_profile: bool, name: str, status: std.json.Value, replay_state: str },
+    RemoveProfileRead { name: str },
+    RemoveProfileStatus { target_id: str, switch_to: str },
+    RemoveProfileReplay { target_id: str, switch_to: str, status: std.json.Value },
+    RemoveProfileVcam { target_id: str, switch_to: str, status: std.json.Value, replay_state: str },
+    RemoveProfileSwitch { target_id: str },
+    VideoGet,
+    VideoSetStatus,
+    VideoSetReplay { status: std.json.Value },
+    VideoSetVcam { status: std.json.Value, replay_state: str },
+    RecordDirGet,
+    RecordDirStatus { folder: str },
+    CanvasList,
+    VendorGet { vendor: str, req: str, vdata: std.json.Value },
+    VendorStatus { vendor: str, req: str, vdata: std.json.Value, world: World, canvas_id: str },
+    VendorSwitchLoop { vendor: str, req: str, scene_id: str, canvases: Vec<str>, at: u64 },
+    VendorAct { vendor: str, req: str },
+    // Scenes & Studio
+    SceneListGet { canvas_id: str },
+    SceneListStatus { canvas_id: str, live: std.json.Value },
+    ProgramSceneGet,
+    ProgramSceneStatus { live: std.json.Value },
+    SetProgramSceneGet,
+    PreviewSceneGet,
+    PreviewSceneStatus { live: std.json.Value },
+    SetPreviewSceneGet,
+    SetPreviewSceneStatus { live: std.json.Value },
+    StudioGet,
+    StudioSetStatus { enable: bool },
+    StudioSetPickScene,
+    ScenesGet { canvas_id: str, detailed: bool },
+    ScenesStatus { canvas_id: str, live: std.json.Value },
+    // Inputs & Audio
+    InputListGet { kind: Option<str> },
+    SpecialInputsGet,
+    InputCreateGet,
+    InputRemoveGet,
+    InputNameGet { new_name: str },
+    InputSettingsGet,
+    InputMuteGet,
+    InputMuteResolve { given: Option<bool> },
+    InputMuteReadBack { source_id: str },
+    InputVolumeGet,
+    InputVolumeResolve { db: f64 },
+    InputBalanceGet,
+    InputBalanceResolve { balance: f64 },
+    InputSyncGet,
+    InputSyncResolve { offset: i64 },
+    InputMonitorGet,
+    InputMonitorResolve { monitor: str },
+    InputPropsGet { property: str },
+    InputPropsDevices { source: std.json.Value, property: str },
+    InputPressGet { property: str },
+    // Transitions
+    TransitionListGet,
+    TransitionCurrentGet,
+    TransitionSetGet { wanted: str },
+    TriggerStudioStatus,
+    // Sources & Filters
+    SourceActiveGet,
+    SourceActiveStatus { live: std.json.Value },
+    ScreenshotGet { width: Option<u32> },
+    ScreenshotCoverBefore { source: Option<str>, scene: Option<str>, width: Option<u32> },
+    ScreenshotSnap { cover_rev: u64 },
+    ScreenshotCoverAfter { cover_rev: u64, png_base64: str },
+    FilterListGet,
+    FilterGet { name: str },
+    FilterEditGet,
+    // Outputs
+    VcamStatusGet,
+    VcamActStatus,
+    ReplayStatusGet,
+    ReplayActStatus,
+    ReplaySaveStatus,
+    ReplayLastStatus,
+    StreamStatusGet,
+    StreamActStatus,
+    RecordStatusGet,
+    RecordActStatus,
+    RecordPauseStatus,
+    RecordSplitStatus,
+    RecordChapterStatus { label: str },
+    // UI Projectors
+    MonitorListGet,
+    ProjectorSourceGet { monitor: i64 },
+    ProjectorResolveMonitor { monitor: i64, view: str, source: Option<str>, scene: Option<str> },
+    // Sleep (SerialFrame)
+    SleepFrameGet { frames: f64 },
+    Sleeping,
+    // Shared apply / patch / act completions
+    PatchGet { kind: PatchKind, attempt: u64, live: bool, after_toggle: Option<str> },
+    PatchApply { kind: PatchKind, attempt: u64, live: bool, after_toggle: Option<str> },
+    FinishReply { reply: std.json.Value },
+}
+
+priv enum PatchKind {
+    Static(std.json.Value),
+    VideoSettings,
+    InputSettings { overlay: bool },
+    ToggleMute { source_id: str },
+    TransitionDuration { ms: u64 },
+    TransitionSettings { overlay: bool },
+}
+
+pub struct RequestTask {
+    priv req_type: str = ""
+    priv data: std.json.Value = .Null
+    priv info: RequestInfo = RequestInfo {}
+    priv budget_ms: u64 = MAX_SLEEP_MS
+    priv phase: Phase = .Idle
+}
+
+pub fn RequestTask.sleep_budget_ms(task: RequestTask) -> u64 { task.budget_ms }
+
+priv fn done_ok(val: std.json.Value) -> Step {
+    if val.is_null() { Step.Done(obsws.Reply {}) }
+    else { Step.Done(obsws.Reply.success(val.encode())) }
+}
+
+priv fn done_fail(f: Fail) -> Step { Step.Done(f.to_reply()) }
+
+priv fn call_step(method: str, params: std.json.Value) -> Step {
+    Step.Call { method: method.clone(), params: params.clone() }
+}
+
+priv fn is_conflict(err: isocast.proto.RpcError) -> bool {
+    err.message.contains("plan the change again")
+}
+
+pub fn RequestTask.start(
+    req_type: str, data: std.json.Value, batch_execution: Option<u8>,
+    sleep_budget_ms: u64, info: RequestInfo,
+) -> (RequestTask, Step) {
+    let d = if data.is_object() { data } else { isocast.proto.object([]) }
+    let task = RequestTask { req_type: req_type.clone(), data: d, info: info.clone(), budget_ms: sleep_budget_ms, phase: .Idle }
+    let step = task.begin(batch_execution) catch { f => done_fail(f) }
+    (move task, move step)
+}
+
+priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fails { Fail } {
+    let d = t.data
+    match t.req_type {
+        // --- General ---
+        "GetVersion" => {
+            let reply = isocast.proto.object([
+                ("obsVersion", isocast.proto.string(OBS_VERSION)),
+                ("obsWebSocketVersion", isocast.proto.string(obsws.VERSION)),
+                ("rpcVersion", isocast.proto.value(obsws.RPC_VERSION)),
+                ("availableRequests", isocast.proto.value(supported_requests())),
+                ("supportedImageFormats", isocast.proto.array([isocast.proto.string("png")])),
+                ("platform", isocast.proto.string(t.info.platform)),
+                ("platformDescription", isocast.proto.string("Isocast ${t.info.isocast_version} (obs-websocket compatibility)")),
+            ])
+            done_ok(reply)
+        },
+        "GetStats" => { t.phase = .Stats; call_step("status", .Null) },
+        "BroadcastCustomEvent" => {
+            let event = data_need_object(d, "eventData")?
+            Step.BroadcastCustom(event.encode())
+        },
+        "GetHotkeyList" => { t.phase = .Hotkeys; call_step("hotkeys_get", .Null) },
+        "Sleep" => {
+            match batch_exec {
+                .Some(0u8) => {
+                    let ms_f = data_need_number(d, "sleepMillis", 0.0, MAX_SLEEP_MS.to_f64())?
+                    let ms = ms_f.round().to_u64()
+                    if ms > t.budget_ms {
+                        fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "Total Sleep time in one request batch cannot exceed 10 s." }
+                    }
+                    t.budget_ms -= ms
+                    if ms == 0 { return done_ok(.Null) }
+                    t.phase = .Sleeping
+                    Step.SleepMs(ms)
+                },
+                .Some(1u8) => {
+                    let frames = data_need_number(d, "sleepFrames", 0.0, 10000.0)?
+                    t.phase = .SleepFrameGet { frames }
+                    call_step("get", .Null)
+                },
+                _ => fail Fail { code: CODE_UNSUPPORTED_BATCH_EXEC, comment: "Sleep only works in a serial request batch." },
+            }
+        },
+
+        // --- Config ---
+        "GetSceneCollectionList" => { t.phase = .CollectionList; call_step("library", .Null) },
+        "SetCurrentSceneCollection" => {
+            let name = data_need_str(d, "sceneCollectionName")?
+            t.phase = .SwitchLibrary { is_profile: false, name }
+            call_step("library", .Null)
+        },
+        "CreateSceneCollection" => {
+            let name = data_need_str(d, "sceneCollectionName")?
+            t.phase = .CreateLibRead { is_profile: false, name }
+            call_step("library", .Null)
+        },
+        "GetProfileList" => { t.phase = .ProfileList; call_step("library", .Null) },
+        "SetCurrentProfile" => {
+            let name = data_need_str(d, "profileName")?
+            t.phase = .SwitchLibrary { is_profile: true, name }
+            call_step("library", .Null)
+        },
+        "CreateProfile" => {
+            let name = data_need_str(d, "profileName")?
+            t.phase = .CreateLibRead { is_profile: true, name }
+            call_step("library", .Null)
+        },
+        "RemoveProfile" => {
+            let name = data_need_str(d, "profileName")?
+            t.phase = .RemoveProfileRead { name }
+            call_step("library", .Null)
+        },
+        "GetVideoSettings" => { t.phase = .VideoGet; call_step("get", .Null) },
+        "SetVideoSettings" => { t.phase = .VideoSetStatus; call_step("status", .Null) },
+        "GetRecordDirectory" => { t.phase = .RecordDirGet; call_step("get", .Null) },
+        "SetRecordDirectory" => {
+            let folder = data_need_str(d, "recordDirectory")?
+            t.phase = .RecordDirStatus { folder }
+            call_step("status", .Null)
+        },
+
+        // --- Canvases & Vendor ---
+        "GetCanvasList" => { t.phase = .CanvasList; call_step("get", .Null) },
+        "CallVendorRequest" => {
+            let vendor = data_need_str(d, "vendorName")?
+            let req = data_need_str(d, "requestType")?
+            if vendor != "aitum-vertical-canvas" {
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No vendor was found by the name `$vendor`; Isocast answers aitum-vertical-canvas." }
+            }
+            let vdata = isocast.proto.get(d, "requestData")
+            if req == "version" {
+                return done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                    ("version", isocast.proto.string(t.info.isocast_version)),
+                    ("success", isocast.proto.value(true)),
+                ])))
+            }
+            t.phase = .VendorGet { vendor, req, vdata }
+            call_step("get", .Null)
+        },
+
+        // --- Scenes ---
+        "GetSceneList" => {
+            let canvas_id = scenes_canvas(d)?
+            t.phase = .SceneListGet { canvas_id }
+            call_step("get", .Null)
+        },
+        "GetCurrentProgramScene" => { t.phase = .ProgramSceneGet; call_step("get", .Null) },
+        "SetCurrentProgramScene" => { t.phase = .SetProgramSceneGet; call_step("get", .Null) },
+        "GetCurrentPreviewScene" => { t.phase = .PreviewSceneGet; call_step("get", .Null) },
+        "SetCurrentPreviewScene" => { t.phase = .SetPreviewSceneGet; call_step("get", .Null) },
+        "GetGroupList" | "CreateScene" | "RemoveScene" | "SetSceneName" |
+        "GetSceneSceneTransitionOverride" | "SetSceneSceneTransitionOverride" |
+        "GetSceneItemList" | "GetGroupSceneItemList" | "GetSceneItemId" | "GetSceneItemSource" |
+        "CreateSceneItem" | "RemoveSceneItem" | "DuplicateSceneItem" |
+        "GetSceneItemTransform" | "SetSceneItemTransform" | "GetSceneItemEnabled" |
+        "SetSceneItemEnabled" | "GetSceneItemLocked" | "SetSceneItemLocked" |
+        "GetSceneItemIndex" | "SetSceneItemIndex" | "GetSceneItemBlendMode" |
+        "SetSceneItemBlendMode" | "GetSceneItemBlendMethod" => {
+            let canvas_id = scenes_canvas(d)?
+            let detailed = t.req_type == "GetSceneItemList" || t.req_type == "GetGroupSceneItemList" ||
+                t.req_type == "GetSceneItemTransform" || t.req_type == "SetSceneItemTransform"
+            let params: std.json.Value = if detailed {
+                isocast.proto.object([("resolved", isocast.proto.value(true)), ("canvas", isocast.proto.string(canvas_id))])
+            } else { .Null }
+            t.phase = .ScenesGet { canvas_id, detailed }
+            call_step("get", params)
+        },
+
+        // --- Inputs ---
+        "GetInputList" => {
+            let kind = data_opt_str(d, "inputKind")?
+            t.phase = .InputListGet { kind }
+            call_step("get", .Null)
+        },
+        "GetInputKindList" => {
+            let unv = data_opt_bool(d, "unversioned")? ?? false
+            let kinds: Vec<str> = []
+            for k in input_kinds() {
+                if source_kind_from_obs(k).is_some() {
+                    kinds.push(if unv { unversioned(k) } else { k.clone() })
+                }
+            }
+            done_ok(isocast.proto.object([("inputKinds", isocast.proto.value(kinds))]))
+        },
+        "GetSpecialInputs" => { t.phase = .SpecialInputsGet; call_step("get", .Null) },
+        "CreateInput" => { t.phase = .InputCreateGet; call_step("get", .Null) },
+        "RemoveInput" => { t.phase = .InputRemoveGet; call_step("get", .Null) },
+        "SetInputName" => {
+            let new_name = data_need_str(d, "newInputName")?
+            t.phase = .InputNameGet { new_name }
+            call_step("get", .Null)
+        },
+        "GetInputDefaultSettings" => {
+            let kind = data_need_str(d, "inputKind")?
+            let defaults = inputs_defaults(kind)?
+            done_ok(isocast.proto.object([("defaultInputSettings", defaults)]))
+        },
+        "GetInputSettings" => { t.phase = .InputSettingsGet; call_step("get", .Null) },
+        "SetInputSettings" => {
+            let _ = data_need_object(d, "inputSettings")?
+            let overlay = data_opt_bool(d, "overlay")? ?? true
+            t.start_patch(.InputSettings { overlay }, false, .None)
+        },
+        "GetInputMute" => { t.phase = .InputMuteGet; call_step("get", .Null) },
+        "SetInputMute" => {
+            let muted = data_need_bool(d, "inputMuted")?
+            t.phase = .InputMuteResolve { given: .Some(muted) }
+            call_step("get", .Null)
+        },
+        "ToggleInputMute" => {
+            t.phase = .InputMuteResolve { given: .None }
+            call_step("get", .Null)
+        },
+        "GetInputVolume" => { t.phase = .InputVolumeGet; call_step("get", .Null) },
+        "SetInputVolume" => {
+            let mul = data_opt_number(d, "inputVolumeMul", 0.0, 20.0)?
+            let db_in = data_opt_number(d, "inputVolumeDb", -100.0, 26.0)?
+            if mul.is_some() && db_in.is_some() {
+                fail Fail { code: CODE_TOO_MANY_REQUEST_FIELDS, comment: "You may only specify one volume field (`inputVolumeMul` or `inputVolumeDb`)." }
+            }
+            let raw_db = if mul is .Some(m) { mul_to_db(m) }
+                else if db_in is .Some(v) { v }
+                else { fail missing_field("inputVolumeMul` or `inputVolumeDb") }
+            let db = std.f64.clamp(raw_db, -60.0, 24.0)
+            t.phase = .InputVolumeResolve { db }
+            call_step("get", .Null)
+        },
+        "GetInputAudioBalance" => { t.phase = .InputBalanceGet; call_step("get", .Null) },
+        "SetInputAudioBalance" => {
+            let bal = data_need_number(d, "inputAudioBalance", 0.0, 1.0)?
+            t.phase = .InputBalanceResolve { balance: bal * 2.0 - 1.0 }
+            call_step("get", .Null)
+        },
+        "GetInputAudioSyncOffset" => { t.phase = .InputSyncGet; call_step("get", .Null) },
+        "SetInputAudioSyncOffset" => {
+            let offset = data_need_number(d, "inputAudioSyncOffset", -2000.0, 2000.0)?
+            t.phase = .InputSyncResolve { offset: offset.round().to_i64() }
+            call_step("get", .Null)
+        },
+        "GetInputAudioMonitorType" => { t.phase = .InputMonitorGet; call_step("get", .Null) },
+        "SetInputAudioMonitorType" => {
+            let raw = data_need_str(d, "monitorType")?
+            let mon = match raw {
+                "OBS_MONITORING_TYPE_NONE" => "off",
+                "OBS_MONITORING_TYPE_MONITOR_ONLY" => "monitor_only",
+                "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT" => "monitor_and_output",
+                _ => fail Fail { code: CODE_INVALID_REQUEST_FIELD, comment: "monitorType: `$raw` is not one of OBS_MONITORING_TYPE_NONE, OBS_MONITORING_TYPE_MONITOR_ONLY, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT" },
+            }
+            t.phase = .InputMonitorResolve { monitor: mon }
+            call_step("get", .Null)
+        },
+        "GetInputPropertiesListPropertyItems" => {
+            let property = data_need_str(d, "propertyName")?
+            t.phase = .InputPropsGet { property }
+            call_step("get", .Null)
+        },
+        "PressInputPropertiesButton" => {
+            let property = data_need_str(d, "propertyName")?
+            t.phase = .InputPressGet { property }
+            call_step("get", .Null)
+        },
+
+        // --- Transitions ---
+        "GetTransitionKindList" => {
+            let kinds = [spec.kind.clone() for spec in transition_specs()]
+            done_ok(isocast.proto.object([("transitionKinds", isocast.proto.value(kinds))]))
+        },
+        "GetSceneTransitionList" => { t.phase = .TransitionListGet; call_step("get", .Null) },
+        "GetCurrentSceneTransition" => { t.phase = .TransitionCurrentGet; call_step("get", .Null) },
+        "SetCurrentSceneTransition" => {
+            let wanted = data_need_str(d, "transitionName")?
+            t.phase = .TransitionSetGet { wanted }
+            call_step("get", .Null)
+        },
+        "SetCurrentSceneTransitionDuration" => {
+            let ms = data_need_number(d, "transitionDuration", 50.0, MAX_TRANSITION_MS.to_f64())?
+            t.start_patch(.TransitionDuration { ms: ms.round().to_u64() }, false, .None)
+        },
+        "SetCurrentSceneTransitionSettings" => {
+            let _ = data_need_object(d, "transitionSettings")?
+            let overlay = data_opt_bool(d, "overlay")? ?? true
+            t.start_patch(.TransitionSettings { overlay }, false, .None)
+        },
+        "TriggerStudioModeTransition" => { t.phase = .TriggerStudioStatus; call_step("status", .Null) },
+
+        // --- Sources & Filters ---
+        "GetSourceActive" => { t.phase = .SourceActiveGet; call_step("get", .Null) },
+        "GetSourceScreenshot" => {
+            let fmt = data_need_str(d, "imageFormat")?
+            if !std.text.eq_ignore_ascii_case(fmt, "png") {
+                fail Fail { code: CODE_INVALID_REQUEST_FIELD, comment: "imageFormat: Isocast makes `png` screenshots, not `$fmt`." }
+            }
+            let width: Option<u32> = if data_opt_number(d, "imageWidth", 8.0, 4096.0)? is .Some(w) { .Some(w.to_u64().to_u32()) } else { .None }
+            t.phase = .ScreenshotGet { width }
+            call_step("get", .Null)
+        },
+        "GetSourceFilterKindList" => done_ok(isocast.proto.object([("sourceFilterKinds", isocast.proto.value(filter_kinds()))])),
+        "GetSourceFilterList" => { t.phase = .FilterListGet; call_step("get", .Null) },
+        "GetSourceFilterDefaultSettings" => {
+            let kind = data_need_str(d, "filterKind")?
+            let defaults = filter_defaults(kind)?
+            done_ok(isocast.proto.object([("defaultFilterSettings", defaults)]))
+        },
+        "GetSourceFilter" => {
+            let name = data_need_str(d, "filterName")?
+            t.phase = .FilterGet { name }
+            call_step("get", .Null)
+        },
+        "CreateSourceFilter" | "RemoveSourceFilter" | "SetSourceFilterName" |
+        "SetSourceFilterIndex" | "SetSourceFilterSettings" | "SetSourceFilterEnabled" => {
+            t.phase = .FilterEditGet
+            call_step("get", .Null)
+        },
+
+        // --- Outputs: Virtual Camera & Replay Buffer ---
+        "GetVirtualCamStatus" => { t.phase = .VcamStatusGet; call_step("virtual_camera_status", .Null) },
+        "StartVirtualCam" | "StopVirtualCam" | "ToggleVirtualCam" => { t.phase = .VcamActStatus; call_step("virtual_camera_status", .Null) },
+        "GetReplayBufferStatus" => { t.phase = .ReplayStatusGet; call_step("replay_status", .Null) },
+        "StartReplayBuffer" | "StopReplayBuffer" | "ToggleReplayBuffer" => { t.phase = .ReplayActStatus; call_step("replay_status", .Null) },
+        "SaveReplayBuffer" => { t.phase = .ReplaySaveStatus; call_step("replay_status", .Null) },
+        "GetLastReplayBufferReplay" => { t.phase = .ReplayLastStatus; call_step("status", .Null) },
+
+        // --- Stream ---
+        "GetStreamStatus" => { t.phase = .StreamStatusGet; call_step("status", .Null) },
+        "StartStream" | "StopStream" | "ToggleStream" => { t.phase = .StreamActStatus; call_step("status", .Null) },
+
+        // --- Record ---
+        "GetRecordStatus" => { t.phase = .RecordStatusGet; call_step("status", .Null) },
+        "StartRecord" | "StopRecord" | "ToggleRecord" => { t.phase = .RecordActStatus; call_step("status", .Null) },
+        "PauseRecord" | "ResumeRecord" | "ToggleRecordPause" => { t.phase = .RecordPauseStatus; call_step("status", .Null) },
+        "SplitRecordFile" => { t.phase = .RecordSplitStatus; call_step("status", .Null) },
+        "CreateRecordChapter" => {
+            let label = data_opt_str(d, "chapterName")? ?? "Chapter"
+            t.phase = .RecordChapterStatus { label }
+            call_step("status", .Null)
+        },
+
+        // --- UI ---
+        "GetStudioModeEnabled" => { t.phase = .StudioGet; call_step("status", .Null) },
+        "SetStudioModeEnabled" => {
+            let enable = data_need_bool(d, "studioModeEnabled")?
+            t.phase = .StudioSetStatus { enable }
+            call_step("status", .Null)
+        },
+        "GetMonitorList" => { t.phase = .MonitorListGet; call_step("projector_list", .Null) },
+        "OpenVideoMixProjector" => {
+            let mix = data_need_str(d, "videoMixType")?
+            let view = match mix {
+                "OBS_WEBSOCKET_VIDEO_MIX_TYPE_PREVIEW" => "preview",
+                "OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM" => "program",
+                "OBS_WEBSOCKET_VIDEO_MIX_TYPE_MULTIVIEW" => "multiview",
+                _ => fail Fail { code: CODE_INVALID_REQUEST_FIELD, comment: "videoMixType: `$mix` isn't a video mix type; give OBS_WEBSOCKET_VIDEO_MIX_TYPE_PREVIEW, OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM or OBS_WEBSOCKET_VIDEO_MIX_TYPE_MULTIVIEW." },
+            }
+            let monitor = (data_opt_number(d, "monitorIndex", -1.0, 1000.0)? ?? -1.0).to_i64()
+            let _ = data_opt_str(d, "projectorGeometry")?
+            t.open_projector_step(monitor, view, .None, .None)
+        },
+        "OpenSourceProjector" => {
+            let monitor = (data_opt_number(d, "monitorIndex", -1.0, 1000.0)? ?? -1.0).to_i64()
+            let _ = data_opt_str(d, "projectorGeometry")?
+            t.phase = .ProjectorSourceGet { monitor }
+            call_step("get", .Null)
+        },
+
+        // --- Missing / Unknown ---
+        "" => fail Fail { code: CODE_MISSING_REQUEST_TYPE, comment: "Your request is missing a `requestType`." },
+        other => {
+            let comment = if is_known_unsupported(other) {
+                "Isocast does not support `$other` (obs-websocket compatibility)."
+            } else {
+                "Your request type `$other` is not valid."
+            }
+            fail Fail { code: CODE_UNKNOWN_REQUEST_TYPE, comment }
+        },
+    }
+}
+
+priv fn RequestTask.start_patch(mut t: RequestTask, kind: PatchKind, live: bool, after_toggle: Option<str>) -> Step {
+    t.phase = .PatchGet { kind: kind.clone(), attempt: 0, live, after_toggle: after_toggle.clone() }
+    call_step("get", .Null)
+}
+
+priv fn RequestTask.open_projector_step(mut t: RequestTask, monitor: i64, view: str, source: Option<str>, scene: Option<str>) -> Step {
+    if monitor >= 0 {
+        t.phase = .ProjectorResolveMonitor { monitor, view: view.clone(), source: source.clone(), scene: scene.clone() }
+        return call_step("projector_list", .Null)
+    }
+    let p = isocast.proto.object([("view", isocast.proto.string(view)), ("fullscreen", isocast.proto.value(false))])
+    if source is .Some(s) { p = json_set(p, "source", isocast.proto.string(s)) }
+    if scene is .Some(s) { p = json_set(p, "scene", isocast.proto.string(s)) }
+    t.phase = .FinishReply { reply: .Null }
+    call_step("projector_open", p)
+}
+
+priv fn vendor_wrap(vendor: str, req: str, data: std.json.Value) -> std.json.Value {
+    isocast.proto.object([
+        ("vendorName", isocast.proto.string(vendor)),
+        ("requestType", isocast.proto.string(req)),
+        ("responseData", data.clone()),
+    ])
+}
+
+priv fn opt_str_at(xs: Vec<str>, i: u64) -> std.json.Value {
+    if i < xs.len() { isocast.proto.string(xs[i]) } else { .Null }
+}
+
+priv fn vendor_refuse(vendor: str, req: str, msg: str) -> std.json.Value {
+    vendor_wrap(vendor, req, isocast.proto.object([
+        ("success", isocast.proto.value(false)),
+        ("error", isocast.proto.string(msg)),
+    ]))
+}
+
+pub fn RequestTask.resume_sleep(mut t: RequestTask) -> Step {
+    t.phase = .Idle
+    done_ok(.Null)
+}
+
+pub fn RequestTask.resume_rpc(mut t: RequestTask, res: Result<std.json.Value, isocast.proto.RpcError>, record_bytes: u64) -> Step {
+    t.step_rpc(res, record_bytes) catch { f => { t.phase = .Idle; done_fail(f) } }
+}
+
+priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, isocast.proto.RpcError>, record_bytes: u64) -> Step fails { Fail } {
+    let phase = std.mem.replace(mut t.phase, .Idle)
+    // Special error handling for patch retries, VendorAct, and optional status probes
+    if phase is .PatchApply { kind, attempt, live, after_toggle } {
+        match res {
+            .Ok(_) => {
+                if after_toggle is .Some(sid) {
+                    t.phase = .InputMuteReadBack { source_id: sid.clone() }
+                    return call_step("get", .Null)
+                }
+                return done_ok(.Null)
+            },
+            .Err(err) => {
+                if is_conflict(err) && attempt + 1 < 3 {
+                    t.phase = .PatchGet { kind: kind.clone(), attempt: attempt + 1, live, after_toggle: after_toggle.clone() }
+                    return call_step("get", .Null)
+                }
+                fail rpc_fail(err)
+            },
+        }
+    }
+    if phase is .VendorAct { vendor, req } {
+        return match res {
+            .Ok(_) => done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(true))]))),
+            .Err(err) => {
+                let f = rpc_fail(err)
+                done_ok(vendor_refuse(vendor, req, f.comment))
+            },
+        }
+    }
+    // Optional probes (replay_status / virtual_camera_status may be unavailable on some backends during idle check)
+    if phase is .CreateLibReplay { is_profile, name, status } {
+        let rep = match res { .Ok(v) => isocast.proto.text(v, "state", "off"), .Err(_) => "off" }
+        t.phase = .CreateLibVcam { is_profile, name: name.clone(), status: status.clone(), replay_state: rep }
+        return call_step("virtual_camera_status", .Null)
+    }
+    if phase is .CreateLibVcam { is_profile, name, status, replay_state } {
+        let vcam = match res { .Ok(v) => isocast.proto.text(v, "state", "stopped"), .Err(_) => "stopped" }
+        require_idle_outputs(status, replay_state, vcam)?
+        t.phase = .FinishReply { reply: .Null }
+        return call_step("library_create", isocast.proto.object([
+            ("kind", isocast.proto.string(if is_profile { "profile" } else { "collection" })),
+            ("name", isocast.proto.string(name)),
+            ("switch", isocast.proto.value(true)),
+        ]))
+    }
+    if phase is .RemoveProfileReplay { target_id, switch_to, status } {
+        let rep = match res { .Ok(v) => isocast.proto.text(v, "state", "off"), .Err(_) => "off" }
+        t.phase = .RemoveProfileVcam { target_id: target_id.clone(), switch_to: switch_to.clone(), status: status.clone(), replay_state: rep }
+        return call_step("virtual_camera_status", .Null)
+    }
+    if phase is .RemoveProfileVcam { target_id, switch_to, status, replay_state } {
+        let vcam = match res { .Ok(v) => isocast.proto.text(v, "state", "stopped"), .Err(_) => "stopped" }
+        require_idle_outputs(status, replay_state, vcam)?
+        t.phase = .RemoveProfileSwitch { target_id: target_id.clone() }
+        return call_step("library_switch", isocast.proto.object([("profile", isocast.proto.string(switch_to))]))
+    }
+    if phase is .VideoSetReplay { status } {
+        let rep = match res { .Ok(v) => isocast.proto.text(v, "state", "off"), .Err(_) => "off" }
+        t.phase = .VideoSetVcam { status: status.clone(), replay_state: rep }
+        return call_step("virtual_camera_status", .Null)
+    }
+    if phase is .VideoSetVcam { status, replay_state } {
+        let vcam = match res { .Ok(v) => isocast.proto.text(v, "state", "stopped"), .Err(_) => "stopped" }
+        require_idle_outputs(status, replay_state, vcam)?
+        return t.start_patch(.VideoSettings, false, .None)
+    }
+
+    let val = match res {
+        .Ok(v) => v.clone(),
+        .Err(err) => fail rpc_fail(err),
+    }
+
+    match phase {
+        .FinishReply { reply } => done_ok(reply),
+
+        .Stats => {
+            let eng = isocast.proto.get(val, "engine")
+            let files = isocast.proto.items(isocast.proto.get(isocast.proto.get(val, "live"), "files"))
+            let skipped = 0u64
+            let total = 0u64
+            for f in files {
+                skipped += isocast.proto.number(f, "dropped_frames", 0)
+                total += isocast.proto.number(f, "frames", 0)
+            }
+            let free_mb = if isocast.proto.get(val, "recording_free_bytes").as_u64() is .Some(b) {
+                b.to_f64() / 1048576.0
+            } else { 0.0 }
+            let fps = if eng.is_object() { isocast.proto.get(eng, "fps").as_f64() ?? 0.0 } else { 0.0 }
+            let r_skip = if eng.is_object() { isocast.proto.number(eng, "missed_frames", 0) } else { 0u64 }
+            let r_tot = if eng.is_object() { isocast.proto.number(eng, "program_frames", 0) } else { 0u64 }
+            let cpu = isocast.proto.get(val, "cpu_percent").as_f64() ?? 0.0
+            done_ok(isocast.proto.object([
+                ("cpuUsage", isocast.proto.value(cpu)),
+                ("memoryUsage", isocast.proto.value(0.0f64)),
+                ("availableDiskSpace", isocast.proto.value(free_mb)),
+                ("activeFps", isocast.proto.value(fps)),
+                ("averageFrameRenderTime", isocast.proto.value(0.0f64)),
+                ("renderSkippedFrames", isocast.proto.value(r_skip)),
+                ("renderTotalFrames", isocast.proto.value(r_tot)),
+                ("outputSkippedFrames", isocast.proto.value(skipped)),
+                ("outputTotalFrames", isocast.proto.value(total)),
+                ("webSocketSessionIncomingMessages", isocast.proto.value(t.info.incoming)),
+                ("webSocketSessionOutgoingMessages", isocast.proto.value(t.info.outgoing)),
+            ]))
+        },
+
+        .Hotkeys => {
+            let names: Vec<str> = []
+            let bindings = isocast.proto.get(val, "bindings")
+            if bindings is .Object { keys, .. } {
+                for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            }
+            done_ok(isocast.proto.object([("hotkeys", isocast.proto.value(names))]))
+        },
+
+        .SleepFrameGet { frames } => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let (_, _, raw_fps) = setup_canvas_of(w.setup, "main") ?? (1920u32, 1080u32, 60u32)
+            let fps = if raw_fps > 0 { raw_fps } else { 1u32 }
+            let secs = frames / fps.to_f64()
+            if secs > 10.0 {
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "sleepFrames exceeds the 10 s Sleep limit at $fps fps." }
+            }
+            let ms = (secs * 1000.0).round().to_u64()
+            if ms > t.budget_ms {
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "Total Sleep time in one request batch cannot exceed 10 s." }
+            }
+            t.budget_ms -= ms
+            if ms == 0 { return done_ok(.Null) }
+            t.phase = .Sleeping
+            Step.SleepMs(ms)
+        },
+
+        .CollectionList => {
+            let cols = isocast.proto.items(isocast.proto.get(val, "collections"))
+            let cur: std.json.Value = .Null
+            let list: Vec<str> = []
+            for c in cols {
+                let nm = isocast.proto.text(c, "name", "")
+                list.push(nm.clone())
+                if isocast.proto.flag(c, "current", false) { cur = isocast.proto.string(nm) }
+            }
+            done_ok(isocast.proto.object([
+                ("currentSceneCollectionName", cur),
+                ("sceneCollections", isocast.proto.value(list)),
+            ]))
+        },
+
+        .ProfileList => {
+            let profs = isocast.proto.items(isocast.proto.get(val, "profiles"))
+            let cur: std.json.Value = .Null
+            let list: Vec<str> = []
+            for p in profs {
+                let nm = isocast.proto.text(p, "name", "")
+                list.push(nm.clone())
+                if isocast.proto.flag(p, "current", false) { cur = isocast.proto.string(nm) }
+            }
+            done_ok(isocast.proto.object([
+                ("currentProfileName", cur),
+                ("profiles", isocast.proto.value(list)),
+            ]))
+        },
+
+        .SwitchLibrary { is_profile, name } => {
+            let key = if is_profile { "profiles" } else { "collections" }
+            let entries = isocast.proto.items(isocast.proto.get(val, key))
+            let found_id: Option<str> = .None
+            for e in entries {
+                if isocast.proto.text(e, "name", "") == name { found_id = .Some(isocast.proto.text(e, "id", "")); break }
+            }
+            if found_id.is_none() {
+                for e in entries {
+                    if isocast.proto.text(e, "id", "") == name { found_id = .Some(isocast.proto.text(e, "id", "")); break }
+                }
+            }
+            let .Some(eid) = found_id else {
+                let all = [isocast.proto.text(e, "name", "") for e in entries]
+                if is_profile {
+                    fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No profile was found by the name `$name`. Profiles: ${names_list(all)}." }
+                }
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No scene collection was found by the name `$name`. Collections: ${names_list(all)}." }
+            }
+            let pkey = if is_profile { "profile" } else { "collection" }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("library_switch", isocast.proto.object([(pkey, isocast.proto.string(eid))]))
+        },
+
+        .CreateLibRead { is_profile, name } => {
+            let trimmed = name.trim()
+            let key = if is_profile { "profiles" } else { "collections" }
+            let entries = isocast.proto.items(isocast.proto.get(val, key))
+            for e in entries {
+                if std.text.eq_ignore_ascii_case(isocast.proto.text(e, "name", ""), trimmed) {
+                    let kind_label = if is_profile { "profile" } else { "collection" }
+                    fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A $kind_label named `$trimmed` already exists." }
+                }
+            }
+            if isocast.proto.text(val, "collection", "").is_empty() || isocast.proto.text(val, "profile", "").is_empty() {
+                fail no_setup_fail()
+            }
+            t.phase = .CreateLibStatus { is_profile, name: trimmed }
+            call_step("status", .Null)
+        },
+
+        .CreateLibStatus { is_profile, name } => {
+            t.phase = .CreateLibReplay { is_profile, name, status: val }
+            call_step("replay_status", .Null)
+        },
+
+        .RemoveProfileRead { name } => {
+            let profs = isocast.proto.items(isocast.proto.get(val, "profiles"))
+            let matches = [p.clone() for p in profs if isocast.proto.text(p, "name", "") == name]
+            if matches.is_empty() {
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No profile was found by the name `$name`." }
+            }
+            if matches.len() > 1 {
+                fail Fail { code: CODE_INVALID_RESOURCE_STATE, comment: "More than one profile is named `$name`." }
+            }
+            let target = matches[0]
+            let tid = isocast.proto.text(target, "id", "")
+            if isocast.proto.flag(target, "current", false) {
+                let other_id: Option<str> = .None
+                for p in profs {
+                    if !isocast.proto.flag(p, "current", false) && isocast.proto.get(p, "problem").is_null() {
+                        other_id = .Some(isocast.proto.text(p, "id", ""))
+                        break
+                    }
+                }
+                let .Some(oid) = other_id else {
+                    fail Fail { code: CODE_NOT_ENOUGH_RESOURCES, comment: "There is no other usable profile to switch to." }
+                }
+                t.phase = .RemoveProfileStatus { target_id: tid, switch_to: oid }
+                return call_step("status", .Null)
+            }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("library_delete", isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(tid))]))
+        },
+
+        .RemoveProfileStatus { target_id, switch_to } => {
+            t.phase = .RemoveProfileReplay { target_id, switch_to, status: val }
+            call_step("replay_status", .Null)
+        },
+
+        .RemoveProfileSwitch { target_id } => {
+            t.phase = .FinishReply { reply: .Null }
+            call_step("library_delete", isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(target_id))]))
+        },
+
+        .VideoGet => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let (cw, ch, fps) = setup_canvas_of(w.setup, "main") ?? (1920u32, 1080u32, 60u32)
+            let (ow, oh) = setup_program_size(w.setup)
+            done_ok(video_settings(cw, ch, fps, ow, oh))
+        },
+
+        .VideoSetStatus => {
+            t.phase = .VideoSetReplay { status: val }
+            call_step("replay_status", .Null)
+        },
+
+        .RecordDirGet => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let folder = isocast.proto.text(isocast.proto.get(w.setup, "recording"), "folder", "")
+            done_ok(isocast.proto.object([("recordDirectory", isocast.proto.string(folder))]))
+        },
+
+        .RecordDirStatus { folder } => {
+            if recording_active(val) { fail output_state_fail(true) }
+            t.start_patch(.Static(isocast.proto.object([("recording", isocast.proto.object([("folder", isocast.proto.string(folder))]))])), false, .None)
+        },
+
+        .CanvasList => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let out: Vec<std.json.Value> = []
+            for cid in setup_canvas_ids(w.setup) {
+                let .Some((cw, ch, fps)) = setup_canvas_of(w.setup, cid) else { continue }
+                let main = cid == "main"
+                let extra = setup_extra_canvas(w.setup, cid)
+                let cname = if extra is .Some(e) {
+                    isocast.proto.text(e, "name", if cid == "vertical" { "Vertical" } else { cid.clone() })
+                } else { "Main" }
+                let (ow, oh) = if extra is .Some(e) {
+                    let r = isocast.proto.get(e, "recording")
+                    let rw = isocast.proto.dimension(r, "width", 0)
+                    let rh = isocast.proto.dimension(r, "height", 0)
+                    if rw > 0 && rh > 0 { (rw, rh) } else { (cw, ch) }
+                } else { setup_program_size(w.setup) }
+                out.push(isocast.proto.object([
+                    ("canvasName", isocast.proto.string(cname)),
+                    ("canvasUuid", isocast.proto.string(cid)),
+                    ("canvasFlags", isocast.proto.object([
+                        ("MAIN", isocast.proto.value(main)),
+                        ("ACTIVATE", isocast.proto.value(true)),
+                        ("MIX_AUDIO", isocast.proto.value(main)),
+                        ("SCENE_REF", isocast.proto.value(!main)),
+                        ("EPHEMERAL", isocast.proto.value(false)),
+                    ])),
+                    ("canvasVideoSettings", video_settings(cw, ch, fps, ow, oh)),
+                ]))
+            }
+            done_ok(isocast.proto.object([("canvases", isocast.proto.array(out))]))
+        },
+
+        .VendorGet { vendor, req, vdata } => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { return done_ok(vendor_refuse(vendor, req, "no setup")) }
+            let want_w = isocast.proto.number(vdata, "width", 0)
+            let want_h = isocast.proto.number(vdata, "height", 0)
+            let matching: Vec<str> = []
+            for cid in setup_extra_canvas_ids(w.setup) {
+                if setup_canvas_of(w.setup, cid) is .Some((cw, ch, _)) {
+                    if (want_w == 0 || cw.to_u64() == want_w) && (want_h == 0 || ch.to_u64() == want_h) {
+                        matching.push(cid.clone())
+                    }
+                }
+            }
+            if req == "switch_scene" {
+                let sname = isocast.proto.text(vdata, "scene", "")
+                if sname.is_empty() { return done_ok(vendor_refuse(vendor, req, "'scene' not set")) }
+                let .Some(sc) = w.find_scene(.Some(sname), .None) else {
+                    return done_ok(vendor_refuse(vendor, req, "scene not found"))
+                }
+                let sid = isocast.proto.text(sc, "id", "")
+                let targets: Vec<str> = []
+                for cid in setup_extra_canvas_ids(w.setup) {
+                    if setup_extra_canvas(w.setup, cid) is .Some(extra) && !isocast.proto.flag(extra, "follow_main", true) {
+                        targets.push(cid.clone())
+                    }
+                }
+                if targets.is_empty() {
+                    return done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(true))])))
+                }
+                let first = targets[0].clone()
+                t.phase = .VendorSwitchLoop { vendor, req, scene_id: sid.clone(), canvases: targets, at: 1 }
+                return call_step("switch_scene", isocast.proto.object([("scene", isocast.proto.string(sid)), ("canvas", isocast.proto.string(first))]))
+            }
+            if req == "get_scenes" {
+                let scenes: Vec<std.json.Value> = if matching.is_empty() { [] } else {
+                    [isocast.proto.object([("name", isocast.proto.string(w.scene_name(isocast.proto.text(s, "id", ""))))]) for s in w.scenes()]
+                }
+                return done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                    ("scenes", isocast.proto.array(scenes)),
+                    ("success", isocast.proto.value(true)),
+                ])))
+            }
+            if matching.is_empty() {
+                return done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(false))])))
+            }
+            t.phase = .VendorStatus { vendor, req, vdata, world: w, canvas_id: matching[0].clone() }
+            call_step("status", .Null)
+        },
+
+        .VendorSwitchLoop { vendor, req, scene_id, canvases, at } => {
+            if at < canvases.len() {
+                let cid = canvases[at].clone()
+                t.phase = .VendorSwitchLoop { vendor, req, scene_id: scene_id.clone(), canvases, at: at + 1 }
+                return call_step("switch_scene", isocast.proto.object([("scene", isocast.proto.string(scene_id)), ("canvas", isocast.proto.string(cid))]))
+            }
+            done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(true))])))
+        },
+
+        .VendorStatus { vendor, req, vdata, world, canvas_id } => {
+            let extra_st: Option<std.json.Value> = .None
+            for c in isocast.proto.items(isocast.proto.get(val, "canvases")) {
+                if isocast.proto.text(c, "id", "") == canvas_id { extra_st = .Some(c.clone()); break }
+            }
+            let streaming = if extra_st is .Some(c) {
+                isocast.proto.items(isocast.proto.get(c, "streams")).any { s => stream_is_active(isocast.proto.text(s, "state", "offline")) }
+            } else { false }
+            let idx = isocast.proto.number(vdata, "index", 0)
+            let dest_ids: Vec<str> = []
+            if setup_extra_canvas(world.setup, canvas_id) is .Some(ec) {
+                let st = isocast.proto.get(ec, "stream")
+                if st.is_object() {
+                    dest_ids.push("main")
+                    for drow in isocast.proto.items(isocast.proto.get(st, "destinations")) {
+                        let did = isocast.proto.text(drow, "id", "")
+                        if !did.is_empty() { dest_ids.push(did) }
+                    }
+                }
+            }
+            let canvas_param = isocast.proto.object([("canvas", isocast.proto.string(canvas_id))])
+            match req {
+                "current_scene" => {
+                    let sc: Option<str> = if extra_st is .Some(c) {
+                        let s = isocast.proto.text(c, "scene", "")
+                        if s.is_empty() { .None } else { .Some(s) }
+                    } else if canvas_id == "vertical" {
+                        let s = isocast.proto.text(val, "vertical_scene", "")
+                        if s.is_empty() { .None } else { .Some(s) }
+                    } else { .None }
+                    let (nm, _) = world.scene_ref(sc)
+                    done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                        ("scene", isocast.proto.string(nm.as_str() ?? "")),
+                        ("success", isocast.proto.value(true)),
+                    ])))
+                },
+                "status" => {
+                    let rec = if extra_st is .Some(c) {
+                        isocast.proto.flag(c, "recorded", false) && isocast.proto.text(val, "state", "idle") == "recording"
+                    } else { false }
+                    let bt = if extra_st is .Some(c) {
+                        replay_is_active(isocast.proto.text(isocast.proto.get(c, "replay"), "state", "off"))
+                    } else { false }
+                    done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                        ("streaming", isocast.proto.value(streaming)),
+                        ("recording", isocast.proto.value(rec)),
+                        ("backtrack", isocast.proto.value(bt)),
+                        ("virtual_camera", isocast.proto.value(false)),
+                        ("success", isocast.proto.value(true)),
+                    ])))
+                },
+                "start_streaming" => { t.phase = .VendorAct { vendor, req }; call_step("stream_start", canvas_param) },
+                "stop_streaming" => { t.phase = .VendorAct { vendor, req }; call_step("stream_stop", canvas_param) },
+                "toggle_streaming" => {
+                    t.phase = .VendorAct { vendor, req }
+                    call_step(if streaming { "stream_stop" } else { "stream_start" }, canvas_param)
+                },
+                "start_backtrack" => { t.phase = .VendorAct { vendor, req }; call_step("replay_start", canvas_param) },
+                "stop_backtrack" => { t.phase = .VendorAct { vendor, req }; call_step("replay_stop", canvas_param) },
+                "save_backtrack" => { t.phase = .VendorAct { vendor, req }; call_step("replay_save", canvas_param) },
+                "update_stream_key" => {
+                    let key = isocast.proto.text(vdata, "stream_key", "")
+                    if key.is_empty() { return done_ok(vendor_refuse(vendor, req, "'stream_key' not set")) }
+                    if idx >= dest_ids.len() { return done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(false))]))) }
+                    t.phase = .VendorAct { vendor, req }
+                    call_step("stream_key_set", isocast.proto.object([
+                        ("key", isocast.proto.string(key)),
+                        ("destination", isocast.proto.string(dest_ids[idx])),
+                        ("canvas", isocast.proto.string(canvas_id)),
+                    ]))
+                },
+                "update_stream_server" => {
+                    let server = isocast.proto.text(vdata, "stream_server", "")
+                    if server.is_empty() { return done_ok(vendor_refuse(vendor, req, "'stream_server' not set")) }
+                    if idx >= dest_ids.len() { return done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(false))]))) }
+                    t.phase = .VendorAct { vendor, req }
+                    call_step("stream_destination_set", isocast.proto.object([
+                        ("id", isocast.proto.string(dest_ids[idx])),
+                        ("server", isocast.proto.string(server)),
+                        ("canvas", isocast.proto.string(canvas_id)),
+                    ]))
+                },
+                "start_recording" | "stop_recording" | "toggle_recording" | "pause_recording" | "unpause_recording" | "add_chapter" => {
+                    done_ok(vendor_refuse(vendor, req, "Isocast records every recorded canvas with the main recording: use StartRecord/StopRecord/PauseRecord (and CreateRecordChapter)"))
+                },
+                "start_virtual_camera" | "stop_virtual_camera" => {
+                    done_ok(vendor_refuse(vendor, req, "Isocast's virtual camera shows one output; set its target to this canvas"))
+                },
+                other => fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "aitum-vertical-canvas has no request \"$other\"." },
+            }
+        },
+
+        // --- Scenes ---
+        .SceneListGet { canvas_id } => {
+            t.phase = .SceneListStatus { canvas_id, live: val }
+            call_step("status", .Null)
+        },
+        .SceneListStatus { canvas_id, live } => {
+            let w = World.new(live, .Some(val))
+            let main = canvas_id == "main"
+            if !main && (!w.has_setup() || !setup_has_canvas(w.setup, canvas_id)) {
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No canvas `$canvas_id`." }
+            }
+            let (pn, pu) = w.scene_ref(if main { w.program } else { .None })
+            let (vn, vu) = w.scene_ref(if main { w.preview } else { .None })
+            done_ok(isocast.proto.object([
+                ("currentProgramSceneName", pn), ("currentProgramSceneUuid", pu),
+                ("currentPreviewSceneName", vn), ("currentPreviewSceneUuid", vu),
+                ("scenes", isocast.proto.array(w.scene_list())),
+            ]))
+        },
+        .ProgramSceneGet => { t.phase = .ProgramSceneStatus { live: val }; call_step("status", .Null) },
+        .ProgramSceneStatus { live } => {
+            let w = World.new(live, .Some(val))
+            let .Some(prog) = w.program else { fail Fail { code: CODE_INVALID_RESOURCE_STATE, comment: "There is no program scene yet." } }
+            let (nm, u) = w.scene_ref(.Some(prog.clone()))
+            done_ok(isocast.proto.object([
+                ("sceneName", nm.clone()), ("sceneUuid", u.clone()),
+                ("currentProgramSceneName", nm), ("currentProgramSceneUuid", u),
+            ]))
+        },
+        .SetProgramSceneGet => {
+            let w = World.new(val, .None)
+            let sc = resolve_scene(w, t.data)?
+            t.phase = .FinishReply { reply: .Null }
+            call_step("switch_scene", isocast.proto.object([
+                ("scene", isocast.proto.string(isocast.proto.text(sc, "id", ""))),
+                ("canvas", isocast.proto.string("main")),
+            ]))
+        },
+        .PreviewSceneGet => { t.phase = .PreviewSceneStatus { live: val }; call_step("status", .Null) },
+        .PreviewSceneStatus { live } => {
+            let w = World.new(live, .Some(val))
+            let .Some(prev) = w.preview else { fail Fail { code: CODE_STUDIO_MODE_NOT_ACTIVE, comment: "Studio mode is not enabled." } }
+            let (nm, u) = w.scene_ref(.Some(prev.clone()))
+            done_ok(isocast.proto.object([
+                ("sceneName", nm.clone()), ("sceneUuid", u.clone()),
+                ("currentPreviewSceneName", nm), ("currentPreviewSceneUuid", u),
+            ]))
+        },
+        .SetPreviewSceneGet => { t.phase = .SetPreviewSceneStatus { live: val }; call_step("status", .Null) },
+        .SetPreviewSceneStatus { live } => {
+            let w = World.new(live, .Some(val))
+            if w.preview.is_none() { fail Fail { code: CODE_STUDIO_MODE_NOT_ACTIVE, comment: "Studio mode is not enabled." } }
+            let sc = resolve_scene(w, t.data)?
+            t.phase = .FinishReply { reply: .Null }
+            call_step("preview", isocast.proto.object([
+                ("scene", isocast.proto.string(isocast.proto.text(sc, "id", ""))),
+                ("canvas", isocast.proto.string("main")),
+            ]))
+        },
+        .StudioGet => {
+            let on = !isocast.proto.text(val, "preview", "").is_empty()
+            done_ok(isocast.proto.object([("studioModeEnabled", isocast.proto.value(on))]))
+        },
+        .StudioSetStatus { enable } => {
+            let on = !isocast.proto.text(val, "preview", "").is_empty()
+            if enable && !on {
+                let prog = isocast.proto.text(val, "scene", "")
+                if !prog.is_empty() {
+                    t.phase = .FinishReply { reply: .Null }
+                    return call_step("preview", isocast.proto.object([("scene", isocast.proto.string(prog)), ("canvas", isocast.proto.string("main"))]))
+                }
+                t.phase = .StudioSetPickScene
+                return call_step("get", .Null)
+            }
+            if !enable && on {
+                t.phase = .FinishReply { reply: .Null }
+                return call_step("clear_preview", .Null)
+            }
+            done_ok(.Null)
+        },
+        .StudioSetPickScene => {
+            let w = World.new(val, .None)
+            let scenes = w.scenes()
+            if scenes.is_empty() { fail Fail { code: CODE_INVALID_RESOURCE_STATE, comment: "There are no scenes yet." } }
+            let sid = isocast.proto.text(scenes[0], "id", "")
+            t.phase = .FinishReply { reply: .Null }
+            call_step("preview", isocast.proto.object([("scene", isocast.proto.string(sid)), ("canvas", isocast.proto.string("main"))]))
+        },
+        .ScenesGet { canvas_id, detailed } => {
+            if detailed {
+                t.phase = .ScenesStatus { canvas_id, live: val }
+                return call_step("status", .Null)
+            }
+            t.finish_scenes(canvas_id, val, .None)?
+        },
+        .ScenesStatus { canvas_id, live } => t.finish_scenes(canvas_id, live, .Some(val))?,
+
+        // --- Inputs ---
+        .InputListGet { kind } => {
+            let w = World.new(val, .None)
+            let list: Vec<std.json.Value> = []
+            for src in w.sources() {
+                if kind is .Some(k) && input_kind(src) != k { continue }
+                list.push(w.input_entry(src))
+            }
+            done_ok(isocast.proto.object([("inputs", isocast.proto.array(list))]))
+        },
+        .SpecialInputsGet => {
+            let w = World.new(val, .None)
+            let desk: Vec<str> = []
+            let mics: Vec<str> = []
+            for src in w.sources() {
+                let k = isocast.proto.text(src, "kind", "")
+                let id = isocast.proto.text(src, "id", "")
+                if k == "system_audio" { desk.push(w.input_name(id)) }
+                else if k == "microphone" || k == "mic" { mics.push(w.input_name(id)) }
+            }
+            done_ok(isocast.proto.object([
+                ("desktop1", opt_str_at(desk, 0)), ("desktop2", opt_str_at(desk, 1)),
+                ("mic1", opt_str_at(mics, 0)), ("mic2", opt_str_at(mics, 1)),
+                ("mic3", opt_str_at(mics, 2)), ("mic4", opt_str_at(mics, 3)),
+            ]))
+        },
+        .InputCreateGet => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let (reply, patch) = inputs_create(mut w, t.data)?
+            t.phase = .FinishReply { reply }
+            call_step("apply", isocast.proto.object([
+                ("revision", isocast.proto.value(w.revision)),
+                ("patch", patch),
+                ("live", isocast.proto.value(false)),
+            ]))
+        },
+        .InputRemoveGet => {
+            let w = World.new(val, .None)
+            let patch = inputs_remove(w, t.data)?
+            t.phase = .FinishReply { reply: .Null }
+            call_step("apply", isocast.proto.object([
+                ("revision", isocast.proto.value(w.revision)),
+                ("patch", patch),
+                ("live", isocast.proto.value(false)),
+            ]))
+        },
+        .InputNameGet { new_name } => {
+            let w = World.new(val, .None)
+            let target = resolve_input(w, t.data)?
+            let tid = isocast.proto.text(target, "id", "")
+            for s in w.sources() {
+                let sid = isocast.proto.text(s, "id", "")
+                if sid != tid && w.input_name(sid) == new_name {
+                    fail Fail { code: CODE_RESOURCE_ALREADY_EXISTS, comment: "A source already exists by the name `$new_name`." }
+                }
+            }
+            let patch = isocast.proto.object([("sources", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string(tid)), ("name", isocast.proto.string(new_name))]),
+            ]))])
+            t.start_patch(.Static(patch), false, .None)
+        },
+        .InputSettingsGet => {
+            let w = World.new(val, .None)
+            let src = resolve_input(w, t.data)?
+            let kind = input_kind(src)
+            let defaults = inputs_defaults(kind)?
+            let raw = settings_of(src)
+            let out = std.json.object()
+            if raw is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    let v = values.get(i)
+                    let dv = isocast.proto.get(defaults, k)
+                    if !dv.is_null() && json_value_eq(dv, v) { continue }
+                    out.push(k, v)
+                }
+            }
+            done_ok(isocast.proto.object([
+                ("inputSettings", out.finish()),
+                ("inputKind", isocast.proto.string(kind)),
+            ]))
+        },
+        .InputMuteGet => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let a = isocast.proto.get(src, "audio")
+            let muted = isocast.proto.flag(a, "muted", isocast.proto.flag(a, "mute", false))
+            done_ok(isocast.proto.object([("inputMuted", isocast.proto.value(muted))]))
+        },
+        .InputMuteResolve { given } => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let sid = isocast.proto.text(src, "id", "")
+            if given is .Some(m) {
+                t.start_patch(.Static(audio_patch(sid, "muted", isocast.proto.value(m))), false, .None)
+            } else {
+                t.start_patch(.ToggleMute { source_id: sid.clone() }, false, .Some(sid))
+            }
+        },
+        .InputMuteReadBack { source_id } => {
+            let w = World.new(val, .None)
+            let muted = if w.source(source_id) is .Some(src) {
+                let a = isocast.proto.get(src, "audio")
+                isocast.proto.flag(a, "muted", isocast.proto.flag(a, "mute", false))
+            } else { false }
+            done_ok(isocast.proto.object([("inputMuted", isocast.proto.value(muted))]))
+        },
+        .InputVolumeGet => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let a = isocast.proto.get(src, "audio")
+            let db = isocast.proto.get(a, "gain_db").as_f64() ?? isocast.proto.get(a, "gain").as_f64() ?? 0.0
+            done_ok(isocast.proto.object([
+                ("inputVolumeMul", isocast.proto.value(db_to_mul(db))),
+                ("inputVolumeDb", isocast.proto.value(db)),
+            ]))
+        },
+        .InputVolumeResolve { db } => {
+            let w = World.new(val, .None)
+            let sid = isocast.proto.text(resolve_audio_input(w, t.data)?, "id", "")
+            t.start_patch(.Static(audio_patch(sid, "gain_db", isocast.proto.value(db))), true, .None)
+        },
+        .InputBalanceGet => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let a = isocast.proto.get(src, "audio")
+            let bal = isocast.proto.get(a, "balance").as_f64() ?? isocast.proto.get(a, "pan").as_f64() ?? 0.0
+            done_ok(isocast.proto.object([("inputAudioBalance", isocast.proto.value((bal + 1.0) / 2.0))]))
+        },
+        .InputBalanceResolve { balance } => {
+            let w = World.new(val, .None)
+            let sid = isocast.proto.text(resolve_audio_input(w, t.data)?, "id", "")
+            t.start_patch(.Static(audio_patch(sid, "balance", isocast.proto.value(balance))), true, .None)
+        },
+        .InputSyncGet => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let off = isocast.proto.get(isocast.proto.get(src, "audio"), "offset_ms").as_i64() ?? 0i64
+            done_ok(isocast.proto.object([("inputAudioSyncOffset", isocast.proto.value(off))]))
+        },
+        .InputSyncResolve { offset } => {
+            let w = World.new(val, .None)
+            let sid = isocast.proto.text(resolve_audio_input(w, t.data)?, "id", "")
+            t.start_patch(.Static(audio_patch(sid, "offset_ms", isocast.proto.value(offset))), false, .None)
+        },
+        .InputMonitorGet => {
+            let w = World.new(val, .None)
+            let src = resolve_audio_input(w, t.data)?
+            let mon = isocast.proto.text(isocast.proto.get(src, "audio"), "monitor", "off")
+            done_ok(isocast.proto.object([("monitorType", isocast.proto.string(monitor_type(mon)))]))
+        },
+        .InputMonitorResolve { monitor } => {
+            let w = World.new(val, .None)
+            let sid = isocast.proto.text(resolve_audio_input(w, t.data)?, "id", "")
+            t.start_patch(.Static(audio_patch(sid, "monitor", isocast.proto.string(monitor))), false, .None)
+        },
+        .InputPropsGet { property } => {
+            let w = World.new(val, .None)
+            let src = resolve_input(w, t.data)?
+            let kind = isocast.proto.text(src, "kind", "")
+            let needs_devices = ((kind == "display" || kind == "application") && property == "display") ||
+                (kind == "camera" && property == "device") ||
+                ((kind == "microphone" || kind == "mic") && property == "device") ||
+                (kind == "application_audio" && property == "app") ||
+                ((kind == "window" || kind == "application") && property == "app")
+            if !needs_devices {
+                fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "propertyName: `$property` isn't a list property of a $kind input in Isocast." }
+            }
+            t.phase = .InputPropsDevices { source: src, property }
+            call_step("devices", .Null)
+        },
+        .InputPropsDevices { source, property } => done_ok(inputs_properties_reply(source, property, val)?),
+        .InputPressGet { property } => {
+            let w = World.new(val, .None)
+            let src = resolve_input(w, t.data)?
+            if isocast.proto.text(src, "kind", "") != "browser" || property != "refreshnocache" {
+                fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "propertyName: only browser inputs have a `refreshnocache` button in Isocast." }
+            }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("refresh_browser", isocast.proto.object([("source", isocast.proto.string(isocast.proto.text(src, "id", "")))]))
+        },
+
+        // --- Transitions ---
+        .TransitionListGet => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let tr = isocast.proto.get(w.setup, "transition")
+            let cur = current_transition(tr)
+            let name = preset_name(w.setup, tr)
+            let presets = isocast.proto.get(w.setup, "transition_presets")
+            let list: Vec<std.json.Value> = []
+            for spec in transition_specs() {
+                if !(spec.bare || spec.name == name) { continue }
+                if json_has_key(presets, spec.name) { continue }
+                list.push(spec.entry(spec.name))
+            }
+            if presets is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let pname = keys.get(i)
+                    let pval = values.get(i)
+                    list.push(current_transition(pval).entry(pname))
+                }
+            }
+            done_ok(isocast.proto.object([
+                ("currentSceneTransitionName", isocast.proto.string(name)),
+                ("currentSceneTransitionUuid", isocast.proto.string(uuid("transition", name))),
+                ("currentSceneTransitionKind", isocast.proto.string(cur.kind)),
+                ("transitions", isocast.proto.array(list)),
+            ]))
+        },
+        .TransitionCurrentGet => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let tr = isocast.proto.get(w.setup, "transition")
+            let spec = current_transition(tr)
+            let entry = spec.entry(preset_name(w.setup, tr))
+            let dur: std.json.Value = if spec.fixed() { .Null } else { isocast.proto.value(transition_duration(tr)) }
+            entry = json_set(entry, "transitionDuration", dur)
+            entry = json_set(entry, "transitionSettings", transition_settings(tr))
+            done_ok(entry)
+        },
+        .TransitionSetGet { wanted } => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let cur = isocast.proto.get(w.setup, "transition")
+            if preset_name(w.setup, cur) == wanted { return done_ok(.Null) }
+            let presets = isocast.proto.get(w.setup, "transition_presets")
+            let next_t = if isocast.proto.get(presets, wanted).is_object() {
+                isocast.proto.get(presets, wanted)
+            } else {
+                let found: Option<TransitionSpec> = .None
+                for spec in transition_specs() {
+                    if spec.name == wanted && spec.bare { found = .Some(spec.clone()); break }
+                }
+                let .Some(spec) = found else {
+                    fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No transition was found by the name `$wanted`; see GetSceneTransitionList." }
+                }
+                let ms = if transition_fixed(cur) { 300u64 } else { transition_duration(cur) }
+                let obj = isocast.proto.object([
+                    ("kind", isocast.proto.string(spec.label)),
+                    ("duration_ms", isocast.proto.value(ms)),
+                ])
+                if spec.label == "swipe" { json_set(obj, "swipe_in", isocast.proto.value(true)) } else { obj }
+            }
+            let t_patch = std.json.object()
+            if cur is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    if !json_has_key(next_t, k) { t_patch.push(k, .Null) }
+                }
+            }
+            if next_t is .Object { keys, values } {
+                for i in 0..keys.len() { t_patch.push(keys.get(i), values.get(i)) }
+            }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("apply", isocast.proto.object([
+                ("revision", isocast.proto.value(w.revision)),
+                ("patch", isocast.proto.object([("transition", t_patch.finish())])),
+                ("live", isocast.proto.value(false)),
+            ]))
+        },
+        .TriggerStudioStatus => {
+            if isocast.proto.text(val, "preview", "").is_empty() {
+                fail Fail { code: CODE_STUDIO_MODE_NOT_ACTIVE, comment: "Studio mode is not enabled." }
+            }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("take", isocast.proto.object([("canvas", isocast.proto.string("main"))]))
+        },
+
+        // --- Sources & Filters ---
+        .SourceActiveGet => { t.phase = .SourceActiveStatus { live: val }; call_step("status", .Null) },
+        .SourceActiveStatus { live } => {
+            let w = World.new(live, .Some(val))
+            let name = data_opt_str(t.data, "sourceName")?
+            let id = data_opt_str(t.data, "sourceUuid")?
+            if name.is_none() && id.is_none() { fail missing_field("sourceName` or `sourceUuid") }
+            if w.find_input(name, id) is .Some(src) {
+                let (active, showing) = w.source_active(isocast.proto.text(src, "id", ""))
+                return done_ok(isocast.proto.object([
+                    ("videoActive", isocast.proto.value(active)),
+                    ("videoShowing", isocast.proto.value(showing)),
+                ]))
+            }
+            if w.find_scene(name, id) is .Some(sc) {
+                let sid = isocast.proto.text(sc, "id", "")
+                let active = w.program == .Some(sid.clone())
+                let showing = active || w.preview == .Some(sid)
+                return done_ok(isocast.proto.object([
+                    ("videoActive", isocast.proto.value(active)),
+                    ("videoShowing", isocast.proto.value(showing)),
+                ]))
+            }
+            let given = id ?? name ?? ""
+            fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No source was found by the name of `$given`." }
+        },
+
+        .ScreenshotGet { width } => {
+            let w = World.new(val, .None)
+            let name = data_opt_str(t.data, "sourceName")?
+            let id = data_opt_str(t.data, "sourceUuid")?
+            if name.is_none() && id.is_none() { fail missing_field("sourceName` or `sourceUuid") }
+            let (source, scene): (Option<str>, Option<str>) = if w.find_input(name, id) is .Some(src) {
+                (.Some(isocast.proto.text(src, "id", "")), .None)
+            } else if w.find_scene(name, id) is .Some(sc) {
+                (.None, .Some(isocast.proto.text(sc, "id", "")))
+            } else {
+                let given = id ?? name ?? ""
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No source was found by the name of `$given`." }
+            }
+            t.phase = .ScreenshotCoverBefore { source, scene, width }
+            call_step("status", .Null)
+        },
+        .ScreenshotCoverBefore { source, scene, width } => {
+            let cov = isocast.proto.get(val, "cover")
+            if isocast.proto.flag(cov, "on", false) {
+                fail Fail { code: CODE_CANNOT_ACT, comment: "Cover is on; screenshots are unavailable over obs-websocket while covered." }
+            }
+            let rev = isocast.proto.number(cov, "revision", 0)
+            let p = isocast.proto.object([("preview", isocast.proto.value(false))])
+            if source is .Some(s) { p = json_set(p, "source", isocast.proto.string(s)) }
+            if scene is .Some(s) { p = json_set(p, "scene", isocast.proto.string(s)) }
+            if width is .Some(w) { p = json_set(p, "width", isocast.proto.value(w)) }
+            t.phase = .ScreenshotSnap { cover_rev: rev }
+            call_step("snapshot", p)
+        },
+        .ScreenshotSnap { cover_rev } => {
+            let png = isocast.proto.text(val, "png_base64", "")
+            t.phase = .ScreenshotCoverAfter { cover_rev, png_base64: png }
+            call_step("status", .Null)
+        },
+        .ScreenshotCoverAfter { cover_rev, png_base64 } => {
+            let cov = isocast.proto.get(val, "cover")
+            if isocast.proto.flag(cov, "on", false) || isocast.proto.number(cov, "revision", 0) != cover_rev {
+                fail Fail { code: CODE_CANNOT_ACT, comment: "Cover changed during capture; ask again." }
+            }
+            done_ok(isocast.proto.object([("imageData", isocast.proto.string("data:image/png;base64,$png_base64"))]))
+        },
+
+        .FilterListGet => {
+            let w = World.new(val, .None)
+            let src = resolve_filter_source(w, t.data)?
+            let filters = isocast.proto.items(isocast.proto.get(src, "filters"))
+            let list: Vec<std.json.Value> = []
+            for i in 0..filters.len() {
+                let entry = filter_entry(filters[i], i)
+                list.push(json_set(entry, "filterName", isocast.proto.string(filter_key(filters[i]))))
+            }
+            done_ok(isocast.proto.object([("filters", isocast.proto.array(list))]))
+        },
+        .FilterGet { name } => {
+            let w = World.new(val, .None)
+            let src = resolve_filter_source(w, t.data)?
+            let (idx, flt) = find_filter(src, name)?
+            done_ok(filter_entry(flt, idx))
+        },
+        .FilterEditGet => {
+            let w = World.new(val, .None)
+            let patch = inputs_edit_filter(w, t.data, t.req_type)?
+            t.phase = .FinishReply { reply: .Null }
+            call_step("apply", isocast.proto.object([
+                ("revision", isocast.proto.value(w.revision)),
+                ("patch", patch),
+                ("live", isocast.proto.value(false)),
+            ]))
+        },
+
+        // --- Outputs ---
+        .VcamStatusGet => {
+            let active = vcam_is_active(isocast.proto.text(val, "state", "stopped"))
+            done_ok(isocast.proto.object([("outputActive", isocast.proto.value(active))]))
+        },
+        .VcamActStatus => {
+            let active = vcam_is_active(isocast.proto.text(val, "state", "stopped"))
+            let start = if t.req_type == "StartVirtualCam" { true } else if t.req_type == "StopVirtualCam" { false } else { !active }
+            if start == active && t.req_type != "ToggleVirtualCam" { fail output_state_fail(active) }
+            let reply: std.json.Value = if t.req_type == "ToggleVirtualCam" {
+                isocast.proto.object([("outputActive", isocast.proto.value(start))])
+            } else { .Null }
+            t.phase = .FinishReply { reply }
+            call_step(if start { "virtual_camera_start" } else { "virtual_camera_stop" }, .Null)
+        },
+        .ReplayStatusGet => {
+            let active = replay_is_active(isocast.proto.text(val, "state", "off"))
+            done_ok(isocast.proto.object([("outputActive", isocast.proto.value(active))]))
+        },
+        .ReplayActStatus => {
+            let active = replay_is_active(isocast.proto.text(val, "state", "off"))
+            let start = if t.req_type == "StartReplayBuffer" { true } else if t.req_type == "StopReplayBuffer" { false } else { !active }
+            if start == active && t.req_type != "ToggleReplayBuffer" { fail output_state_fail(active) }
+            let reply: std.json.Value = if t.req_type == "ToggleReplayBuffer" {
+                isocast.proto.object([("outputActive", isocast.proto.value(start))])
+            } else { .Null }
+            t.phase = .FinishReply { reply }
+            call_step(if start { "replay_start" } else { "replay_stop" }, .Null)
+        },
+        .ReplaySaveStatus => {
+            if !replay_is_active(isocast.proto.text(val, "state", "off")) { fail output_state_fail(false) }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("replay_save", .Null)
+        },
+        .ReplayLastStatus => {
+            let path = isocast.proto.text(isocast.proto.get(isocast.proto.get(val, "replay"), "last_saved"), "path", "")
+            let chosen: Option<str> = if !path.is_empty() { .Some(path) } else { t.info.last_replay_path.clone() }
+            let .Some(saved) = chosen else {
+                fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The replay buffer hasn't saved a replay yet." }
+            }
+            done_ok(isocast.proto.object([("savedReplayPath", isocast.proto.string(saved))]))
+        },
+        .StreamStatusGet => {
+            let rows = status_streams(val)
+            let state = stream_state_agg([isocast.proto.text(s, "state", "offline") for s in rows])
+            let active = stream_is_active(state)
+            let counted = if active { [s.clone() for s in rows if stream_is_active(isocast.proto.text(s, "state", "offline"))] } else { rows }
+            let seconds = 0.0
+            let congestion = 0.0
+            let bytes = 0u64
+            let skipped = 0u64
+            let total = 0u64
+            for s in counted {
+                let el = isocast.proto.get(s, "elapsed_seconds").as_f64() ?? 0.0
+                if el > seconds { seconds = el }
+                let cong = isocast.proto.get(s, "congestion").as_f64() ?? 0.0
+                if cong > congestion { congestion = cong }
+                let sent_bytes = isocast.proto.number(s, "bytes_sent", 0)
+                if sent_bytes > 0 { bytes += sent_bytes }
+                else {
+                    let kbps = isocast.proto.get(s, "total_kbps").as_f64() ?? 0.0
+                    let est = kbps * 1000.0 / 8.0 * el
+                    if est > 0.0 { bytes += est.to_u64() }
+                }
+                let drop = isocast.proto.number(s, "dropped_frames", 0)
+                let sent = isocast.proto.number(s, "frames_sent", 0)
+                skipped += drop
+                total += sent + drop
+            }
+            done_ok(isocast.proto.object([
+                ("outputActive", isocast.proto.value(active)),
+                ("outputReconnecting", isocast.proto.value(state == "reconnecting")),
+                ("outputTimecode", isocast.proto.string(timecode(seconds))),
+                ("outputDuration", isocast.proto.value(millis(seconds))),
+                ("outputCongestion", isocast.proto.value(congestion)),
+                ("outputBytes", isocast.proto.value(bytes)),
+                ("outputSkippedFrames", isocast.proto.value(skipped)),
+                ("outputTotalFrames", isocast.proto.value(total)),
+            ]))
+        },
+        .StreamActStatus => {
+            let active = status_streams(val).any { s => stream_is_active(isocast.proto.text(s, "state", "offline")) }
+            let start = if t.req_type == "StartStream" { true } else if t.req_type == "StopStream" { false } else { !active }
+            if start == active && t.req_type != "ToggleStream" { fail output_state_fail(active) }
+            let reply: std.json.Value = if t.req_type == "ToggleStream" {
+                isocast.proto.object([("outputActive", isocast.proto.value(start))])
+            } else { .Null }
+            t.phase = .FinishReply { reply }
+            call_step(if start { "stream_start" } else { "stream_stop" }, .Null)
+        },
+        .RecordStatusGet => {
+            let live = isocast.proto.get(val, "live")
+            let seconds = if live.is_object() { isocast.proto.get(live, "elapsed_seconds").as_f64() ?? 0.0 } else { 0.0 }
+            let paused = live.is_object() && isocast.proto.flag(live, "paused", false)
+            done_ok(isocast.proto.object([
+                ("outputActive", isocast.proto.value(recording_active(val))),
+                ("outputPaused", isocast.proto.value(paused)),
+                ("outputTimecode", isocast.proto.string(timecode(seconds))),
+                ("outputDuration", isocast.proto.value(millis(seconds))),
+                ("outputBytes", isocast.proto.value(record_bytes)),
+            ]))
+        },
+        .RecordActStatus => {
+            let active = recording_active(val)
+            let start = if t.req_type == "StartRecord" { true } else if t.req_type == "StopRecord" { false } else { !active }
+            if start == active && t.req_type != "ToggleRecord" { fail output_state_fail(active) }
+            let reply: std.json.Value = match t.req_type {
+                "ToggleRecord" => isocast.proto.object([("outputActive", isocast.proto.value(start))]),
+                "StopRecord" => isocast.proto.object([("outputPath", isocast.proto.string(program_file(val) ?? ""))]),
+                _ => .Null,
+            }
+            t.phase = .FinishReply { reply }
+            call_step(if start { "start" } else { "stop" }, .Null)
+        },
+        .RecordPauseStatus => {
+            if !recording_active(val) { fail output_state_fail(false) }
+            let paused = isocast.proto.flag(isocast.proto.get(val, "live"), "paused", false)
+            let pause = if t.req_type == "PauseRecord" { true } else if t.req_type == "ResumeRecord" { false } else { !paused }
+            if pause && paused && t.req_type == "PauseRecord" {
+                fail Fail { code: CODE_OUTPUT_PAUSED, comment: "The output is paused." }
+            }
+            if !pause && !paused && t.req_type == "ResumeRecord" {
+                fail Fail { code: CODE_OUTPUT_NOT_PAUSED, comment: "The output is not paused." }
+            }
+            let reply: std.json.Value = if t.req_type == "ToggleRecordPause" {
+                isocast.proto.object([("outputPaused", isocast.proto.value(pause))])
+            } else { .Null }
+            t.phase = .FinishReply { reply }
+            call_step(if pause { "pause" } else { "resume" }, .Null)
+        },
+        .RecordSplitStatus => {
+            if !recording_active(val) { fail output_state_fail(false) }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("split", .Null)
+        },
+        .RecordChapterStatus { label } => {
+            if !recording_active(val) { fail output_state_fail(false) }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("marker", isocast.proto.object([("label", isocast.proto.string(label))]))
+        },
+
+        // --- UI Projectors ---
+        .MonitorListGet => {
+            let displays = isocast.proto.items(isocast.proto.get(val, "displays"))
+            done_ok(isocast.proto.object([("monitors", isocast.proto.array(monitor_list(displays)))]))
+        },
+        .ProjectorSourceGet { monitor } => {
+            let w = World.new(val, .None)
+            let name = data_opt_str(t.data, "sourceName")?
+            let id = data_opt_str(t.data, "sourceUuid")?
+            if name.is_none() && id.is_none() { fail missing_field("sourceName` or `sourceUuid") }
+            if w.find_input(name, id) is .Some(src) {
+                return t.open_projector_step(monitor, "source", .Some(isocast.proto.text(src, "id", "")), .None)
+            }
+            if w.find_scene(name, id) is .Some(sc) {
+                return t.open_projector_step(monitor, "scene", .None, .Some(isocast.proto.text(sc, "id", "")))
+            }
+            let given = id ?? name ?? ""
+            fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No source was found by the name of `$given`." }
+        },
+        .ProjectorResolveMonitor { monitor, view, source, scene } => {
+            let displays = isocast.proto.items(isocast.proto.get(val, "displays"))
+            let idx = monitor.to_u64()
+            if idx >= displays.len() {
+                let avail = if displays.is_empty() { "none" } else { "0 to ${displays.len() - 1}" }
+                fail Fail { code: CODE_REQUEST_FIELD_OUT_OF_RANGE, comment: "monitorIndex: there is no monitor $monitor; monitors (GetMonitorList): $avail" }
+            }
+            let disp_id = isocast.proto.text(displays[idx], "id", "")
+            let p = isocast.proto.object([
+                ("view", isocast.proto.string(view)),
+                ("fullscreen", isocast.proto.value(true)),
+                ("display", isocast.proto.string(disp_id)),
+            ])
+            if source is .Some(s) { p = json_set(p, "source", isocast.proto.string(s)) }
+            if scene is .Some(s) { p = json_set(p, "scene", isocast.proto.string(s)) }
+            t.phase = .FinishReply { reply: .Null }
+            call_step("projector_open", p)
+        },
+
+        // --- Patch retry loop ---
+        .PatchGet { kind, attempt, live, after_toggle } => {
+            let w = World.new(val, .None)
+            if !w.has_setup() { fail no_setup_fail() }
+            let patch = match kind {
+                .Static(p) => p.clone(),
+                .VideoSettings => video_patch(w.setup, t.data)?,
+                .InputSettings { overlay } => {
+                    let src = resolve_input(w, t.data)?
+                    let settings = data_need_object(t.data, "inputSettings")?
+                    input_settings_patch(src, settings, overlay)?
+                },
+                .ToggleMute { source_id } => {
+                    let cur = if w.source(source_id) is .Some(src) {
+                        let a = isocast.proto.get(src, "audio")
+                        isocast.proto.flag(a, "muted", isocast.proto.flag(a, "mute", false))
+                    } else { false }
+                    audio_patch(source_id, "muted", isocast.proto.value(!cur))
+                },
+                .TransitionDuration { ms } => {
+                    let tr = isocast.proto.get(w.setup, "transition")
+                    let spec = current_transition(tr)
+                    if spec.fixed() {
+                        fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "${spec.name} has a fixed duration." }
+                    }
+                    isocast.proto.object([("transition", isocast.proto.object([("duration_ms", isocast.proto.value(ms))]))])
+                },
+                .TransitionSettings { overlay } => {
+                    let tr = isocast.proto.get(w.setup, "transition")
+                    let settings = data_need_object(t.data, "transitionSettings")?
+                    transition_settings_patch(tr, settings, overlay)?
+                },
+            }
+            t.phase = .PatchApply { kind, attempt, live, after_toggle }
+            call_step("apply", isocast.proto.object([
+                ("revision", isocast.proto.value(w.revision)),
+                ("patch", patch),
+                ("live", isocast.proto.value(live)),
+            ]))
+        },
+
+        _ => done_ok(.Null),
+    }
+}
+
+priv fn RequestTask.finish_scenes(mut t: RequestTask, canvas_id: str, live: std.json.Value, status: Option<std.json.Value>) -> Step fails { Fail } {
+    let raw_resolved = isocast.proto.get(live, "resolved")
+    let live_rev = isocast.proto.number(live, "revision", 0)
+    let resolved: Option<std.json.Value> = if raw_resolved.is_object() && isocast.proto.number(raw_resolved, "revision", 0) == live_rev {
+        .Some(raw_resolved)
+    } else { .None }
+    let w = World.new(live, .None)
+    if canvas_id != "main" {
+        if !w.has_setup() || !setup_has_canvas(w.setup, canvas_id) {
+            fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No canvas `$canvas_id`." }
+        }
+        if !t.req_type.starts_with("Get") {
+            fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "Scene edits require the main canvas." }
+        }
+        w.setup = setup_for_canvas(w.setup, canvas_id) ?? .Null
+    }
+    let (reply, apply) = scenes_plan(w, t.req_type, t.data, resolved, status)?
+    if apply is .Some(params) {
+        t.phase = .FinishReply { reply }
+        return call_step("apply", params)
+    }
+    done_ok(reply)
+}
+
+// --- Inline unit tests for request state machine, events, transforms & error codes ---
+
+priv fn mock_setup() -> std.json.Value {
+    std.json.Value.parse(r##"{
+        "version": 1, "name": "Demo",
+        "canvas": {"width": 1920, "height": 1080, "fps": 60},
+        "recording": {"folder": "/tmp/rec", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+        "sources": [
+            {"id": "bg", "name": "Background", "kind": "color", "color": "#112233"},
+            {"id": "mic", "name": "Mic", "kind": "microphone", "device": "default", "audio": {"muted": false, "gain_db": 0.0, "balance": 0.0, "offset_ms": 0, "monitor": "off"}}
+        ],
+        "scenes": [
+            {"id": "s1", "name": "Main", "items": [{"id": "bg-1", "source": "bg", "visible": true, "rect": {"x": 10, "y": 20, "width": 640, "height": 360}}]},
+            {"id": "s2", "name": "Ending", "items": []}
+        ],
+        "transition": {"kind": "fade", "duration_ms": 300}
+    }"##) ?? .Null
+}
+
+test "GetVersion, Sleep, unknown/known unsupported and output guards match Rust codes" {
+    let info = RequestInfo { platform: "macos", isocast_version: "0.0.19" }
+    let (_, step) = RequestTask.start("GetVersion", .Null, .None, MAX_SLEEP_MS, info)
+    let assert .Done(ver) = step
+    assert ver.status is .Success && ver.data_json.contains("\"obsVersion\":\"30.2.0\"") && ver.data_json.contains("\"CreateRecordChapter\"")
+    let (_, unk) = RequestTask.start("TriggerHotkeyByName", .Null, .None, MAX_SLEEP_MS, info)
+    let assert .Done(u) = unk
+    assert u.status.code() == 204 && u.comment.contains("Isocast does not support")
+    let (_, bad) = RequestTask.start("NotARealRequest", .Null, .None, MAX_SLEEP_MS, info)
+    let assert .Done(b) = bad
+    assert b.status.code() == 204 && b.comment.contains("is not valid")
+    let (_, miss) = RequestTask.start("", .Null, .None, MAX_SLEEP_MS, info)
+    let assert .Done(m) = miss
+    assert m.status.code() == 203
+    let (_, sl_no_batch) = RequestTask.start("Sleep", std.json.Value.parse("{\"sleepMillis\":10}")?, .None, MAX_SLEEP_MS, info)
+    let assert .Done(snb) = sl_no_batch
+    assert snb.status.code() == 206
+    let (sl_task, sl_step) = RequestTask.start("Sleep", std.json.Value.parse("{\"sleepMillis\":25}")?, .Some(0u8), MAX_SLEEP_MS, info)
+    assert sl_step is .SleepMs(25) && sl_task.sleep_budget_ms() == 9975
+    let assert .Done(sl_done) = sl_task.resume_sleep()
+    assert sl_done.status is .Success
+}
+
+test "scenes, items, transform, filters and world diff produce expected RPCs and OBS events" {
+    let live = isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", mock_setup())])
+    let status = isocast.proto.object([("state", isocast.proto.string("idle")), ("scene", isocast.proto.string("s1")), ("preview", isocast.proto.string(""))])
+    let (task, step) = RequestTask.start("GetCurrentPreviewScene", .Null, .None, MAX_SLEEP_MS, RequestInfo {})
+    assert step is .Call { method: "get", .. }
+    let step2 = task.resume_rpc(.Ok(live.clone()), 0)
+    assert step2 is .Call { method: "status", .. }
+    let assert .Done(prev_err) = task.resume_rpc(.Ok(status.clone()), 0)
+    assert prev_err.status.code() == 506
+
+    // ToggleInputMute patches muted and reads back
+    let (mtask, mstep) = RequestTask.start("ToggleInputMute", std.json.Value.parse("{\"inputName\":\"Mic\"}")?, .None, MAX_SLEEP_MS, RequestInfo {})
+    assert mstep is .Call { method: "get", .. }
+    let mstep2 = mtask.resume_rpc(.Ok(live.clone()), 0)
+    assert mstep2 is .Call { method: "get", .. }
+    let mstep3 = mtask.resume_rpc(.Ok(live.clone()), 0)
+    let assert .Call { method: "apply", params } = mstep3
+    assert params.encode().contains("\"muted\":true")
+    let updated_setup = isocast.proto.setup_patch(mock_setup(), isocast.proto.get(params, "patch"))
+    let live2 = isocast.proto.object([("revision", isocast.proto.value(2u64)), ("setup", updated_setup)])
+    let mstep4 = mtask.resume_rpc(.Ok(isocast.proto.object([])), 0)
+    assert mstep4 is .Call { method: "get", .. }
+    let assert .Done(mres) = mtask.resume_rpc(.Ok(live2.clone()), 0)
+    assert mres.status is .Success && mres.data_json.contains("\"inputMuted\":true")
+
+    // Diff detects mute state change
+    let events = diff_worlds(World.new(live, .None), World.new(live2, .None))
+    assert events.len() == 1 && events[0].kind == "InputMuteStateChanged" && events[0].subscription == obsws.INPUTS
+}

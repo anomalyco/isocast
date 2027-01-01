@@ -19,6 +19,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1082,4 +1085,283 @@ void iso_still_drop(uint64_t still_id) {
     }
     pthread_mutex_unlock(&still_lock);
     if (fd >= 0) close(fd);
+}
+
+// --- Out-of-process `--svg-render` child runner (Linux) ---
+// RLIMIT_AS (1536 MiB), PR_SET_PDEATHSIG(SIGKILL), RLIMIT_NOFILE(16), /proc RSS cap (768 MiB),
+// 5 s wall-clock timeout, instant SIGKILL on Stop.
+
+enum {
+    SVG_PROC_SLOTS = 8,
+    SVG_MAX_INPUT = 16u * 1024u * 1024u,
+    SVG_WALL_MS = 5000ULL,
+    SVG_MAX_RSS = 768ULL * 1024ULL * 1024ULL,
+    SVG_MAX_AS = 1536ULL * 1024ULL * 1024ULL,
+};
+
+typedef struct {
+    bool in_use;
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    uint8_t *in_buf;
+    size_t in_len;
+    size_t in_off;
+    uint64_t deadline_ns;
+} SvgProcSlot;
+
+static pthread_mutex_t svg_proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static SvgProcSlot svg_procs[SVG_PROC_SLOTS];
+
+static uint64_t svg_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t svg_proc_rss_bytes(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p >= '0' && *p <= '9') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t rss_pg = 0;
+    while (*p >= '0' && *p <= '9') { rss_pg = rss_pg * 10u + (uint64_t)(*p - '0'); p++; }
+    long ps = sysconf(_SC_PAGESIZE);
+    return (uint64_t)rss_pg * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+static void svg_slot_kill_reap(SvgProcSlot *s) {
+    if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+    if (s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
+    if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; }
+    s->in_len = 0;
+    s->in_off = 0;
+    if (s->pid > 0) {
+        (void)kill(s->pid, SIGKILL);
+        int st = 0;
+        while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+        s->pid = 0;
+    }
+}
+
+int64_t iso_svg_spawn(const uint8_t *exe, size_t exe_len, uint32_t req_w, uint32_t req_h,
+                      const uint8_t *data, size_t data_len) {
+    if (!exe || exe_len == 0 || exe_len >= PATH_MAX || !data || data_len == 0 || data_len > SVG_MAX_INPUT) {
+        return -1;
+    }
+    char exe_c[PATH_MAX];
+    memcpy(exe_c, exe, exe_len);
+    exe_c[exe_len] = '\0';
+    if (memchr(exe_c, '\0', exe_len) != NULL) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc(16 + data_len);
+    if (!buf) return -1;
+    buf[0] = 'I'; buf[1] = 'S'; buf[2] = 'V'; buf[3] = 'G';
+    buf[4] = (uint8_t)(req_w & 0xffu);
+    buf[5] = (uint8_t)((req_w >> 8) & 0xffu);
+    buf[6] = (uint8_t)((req_w >> 16) & 0xffu);
+    buf[7] = (uint8_t)((req_w >> 24) & 0xffu);
+    buf[8] = (uint8_t)(req_h & 0xffu);
+    buf[9] = (uint8_t)((req_h >> 8) & 0xffu);
+    buf[10] = (uint8_t)((req_h >> 16) & 0xffu);
+    buf[11] = (uint8_t)((req_h >> 24) & 0xffu);
+    uint32_t dlen = (uint32_t)data_len;
+    buf[12] = (uint8_t)(dlen & 0xffu);
+    buf[13] = (uint8_t)((dlen >> 8) & 0xffu);
+    buf[14] = (uint8_t)((dlen >> 16) & 0xffu);
+    buf[15] = (uint8_t)((dlen >> 24) & 0xffu);
+    memcpy(buf + 16, data, data_len);
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0) {
+        free(buf);
+        if (in_p[0] >= 0) close(in_p[0]);
+        if (in_p[1] >= 0) close(in_p[1]);
+        if (out_p[0] >= 0) close(out_p[0]);
+        if (out_p[1] >= 0) close(out_p[1]);
+        return -1;
+    }
+
+    // Preserve only LD_LIBRARY_PATH if set; leak no daemon secrets to the child.
+    char ld_env[4096];
+    char *envp[2] = { NULL, NULL };
+    const char *ld = getenv("LD_LIBRARY_PATH");
+    if (ld && ld[0] != '\0' && strlen(ld) + 18 < sizeof ld_env) {
+        snprintf(ld_env, sizeof ld_env, "LD_LIBRARY_PATH=%s", ld);
+        envp[0] = ld_env;
+    }
+
+    long open_max = sysconf(_SC_OPEN_MAX);
+    int max_fd = (open_max > 3 && open_max <= 4096) ? (int)open_max : 4096;
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(buf);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (dup2(in_p[0], STDIN_FILENO) < 0 || dup2(out_p[1], STDOUT_FILENO) < 0) _exit(127);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDERR_FILENO);
+        }
+#ifdef __NR_close_range
+        if (syscall(__NR_close_range, 3u, ~0u, 0u) != 0)
+#endif
+        {
+            for (int fd = 3; fd < max_fd; ++fd) close(fd);
+        }
+        struct rlimit as_lim = { (rlim_t)SVG_MAX_AS, (rlim_t)SVG_MAX_AS };
+        (void)setrlimit(RLIMIT_AS, &as_lim);
+        struct rlimit nf_lim = { 16, 16 };
+        (void)setrlimit(RLIMIT_NOFILE, &nf_lim);
+        char *argv[] = { exe_c, (char *)"--svg-render", NULL };
+        execve(exe_c, argv, envp);
+        _exit(127);
+    }
+
+    close(in_p[0]);
+    close(out_p[1]);
+    (void)fcntl(in_p[1], F_SETFL, O_NONBLOCK);
+    (void)fcntl(out_p[0], F_SETFL, O_NONBLOCK);
+
+    int64_t slot_id = -1;
+    pthread_mutex_lock(&svg_proc_lock);
+    for (int i = 0; i < SVG_PROC_SLOTS; ++i) {
+        if (!svg_procs[i].in_use) {
+            svg_procs[i].in_use = true;
+            svg_procs[i].pid = pid;
+            svg_procs[i].in_fd = in_p[1];
+            svg_procs[i].out_fd = out_p[0];
+            svg_procs[i].in_buf = buf;
+            svg_procs[i].in_len = 16 + data_len;
+            svg_procs[i].in_off = 0;
+            svg_procs[i].deadline_ns = svg_mono_ns() + SVG_WALL_MS * 1000000ULL;
+            slot_id = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&svg_proc_lock);
+    if (slot_id < 0) {
+        free(buf);
+        close(in_p[1]);
+        close(out_p[0]);
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    return slot_id;
+}
+
+int64_t iso_svg_poll(int64_t handle, uint8_t *dst, size_t cap) {
+    if (handle < 0 || handle >= SVG_PROC_SLOTS || !dst || cap == 0) return -2;
+    SvgProcSlot *s = &svg_procs[handle];
+    if (!s->in_use || s->pid <= 0) return -2;
+
+    if (svg_mono_ns() >= s->deadline_ns) {
+        svg_slot_kill_reap(s);
+        return -2;
+    }
+    if (svg_proc_rss_bytes(s->pid) > SVG_MAX_RSS) {
+        svg_slot_kill_reap(s);
+        return -3;
+    }
+
+    struct pollfd fds[2];
+    nfds_t nfds = 0;
+    int out_idx = -1, in_idx = -1;
+    if (s->out_fd >= 0) {
+        out_idx = (int)nfds;
+        fds[nfds].fd = s->out_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+    if (s->in_fd >= 0 && s->in_off < s->in_len) {
+        in_idx = (int)nfds;
+        fds[nfds].fd = s->in_fd;
+        fds[nfds].events = POLLOUT;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+    if (nfds == 0) return -2;
+
+    int prc = poll(fds, nfds, 10);
+    if (prc < 0) {
+        if (errno == EINTR) return 0;
+        svg_slot_kill_reap(s);
+        return -2;
+    }
+    if (in_idx >= 0 && (fds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
+        if (fds[in_idx].revents & (POLLERR | POLLHUP)) {
+            close(s->in_fd); s->in_fd = -1;
+            free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+        } else {
+            size_t rem = s->in_len - s->in_off;
+            size_t want = rem > 65536u ? 65536u : rem;
+            ssize_t nw = write(s->in_fd, s->in_buf + s->in_off, want);
+            if (nw > 0) {
+                s->in_off += (size_t)nw;
+                if (s->in_off >= s->in_len) {
+                    close(s->in_fd); s->in_fd = -1;
+                    free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+                }
+            } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                close(s->in_fd); s->in_fd = -1;
+                free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+            }
+        }
+    }
+    if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+        ssize_t nr = read(s->out_fd, dst, cap);
+        if (nr > 0) return (int64_t)nr;
+        if (nr == 0) {
+            if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+            if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0; }
+            close(s->out_fd); s->out_fd = -1;
+            int st = 0;
+            pid_t w = 0;
+            for (int tries = 0; tries < 50; ++tries) {
+                w = waitpid(s->pid, &st, WNOHANG);
+                if (w != 0) break;
+                struct timespec ts = { 0, 1000000 };
+                nanosleep(&ts, NULL);
+            }
+            if (w <= 0) {
+                (void)kill(s->pid, SIGKILL);
+                while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+                s->pid = 0;
+                return -2;
+            }
+            s->pid = 0;
+            return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? -1 : -2;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            svg_slot_kill_reap(s);
+            return -2;
+        }
+    }
+    return 0;
+}
+
+void iso_svg_close(int64_t handle) {
+    if (handle < 0 || handle >= SVG_PROC_SLOTS) return;
+    pthread_mutex_lock(&svg_proc_lock);
+    if (svg_procs[handle].in_use) {
+        svg_slot_kill_reap(&svg_procs[handle]);
+        svg_procs[handle].in_use = false;
+    }
+    pthread_mutex_unlock(&svg_proc_lock);
 }

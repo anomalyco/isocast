@@ -298,6 +298,73 @@ pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false) }
 
 // Ignore an unchanged legacy template before it consumes a problem slot.
 // Recording starts still use full validation.
+
+pub const MAX_SCENE_NESTING: u32 = 8
+
+priv fn collect_scene_targets(items_val: std.json.Value, ids: Vec<str>, mut out: Vec<u64>) {
+    let stack = items(items_val)
+    while (try stack.pop()) is .Ok(it) {
+        if get(it, "scene").as_str() is .Some(target) {
+            if (ids.find_index { id => id == target }) is .Some(idx) {
+                if !out.contains(idx) { out.push(idx) }
+            }
+        }
+        for ch in items(get(it, "children")) { stack.push(ch.clone()) }
+    }
+}
+
+/// Check every scene for cycles and nesting deeper than MAX_SCENE_NESTING (8)
+/// in O(V + E) time using deduplicated adjacency lists and memoized DFS.
+pub fn check_scene_graph(scenes: Vec<std.json.Value>) -> Option<(str, str)> {
+    let n = scenes.len()
+    if n == 0 { return .None }
+    let ids: Vec<str> = [text(sc, "id", "") for sc in scenes]
+    let edges: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let out: Vec<u64> = []
+        collect_scene_targets(get(scenes[i], "items"), ids, mut out)
+        edges.push(out)
+    }
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let depth: Vec<u32> = Vec.filled(n, 0u32)
+    let call: Vec<(u64, u64)> = []
+    for root in 0..n {
+        if state[root] != 0 { continue }
+        state[root] = 1
+        call.push((root, 0))
+        while !call.is_empty() {
+            let top = call.len() - 1
+            let frame = call[top]
+            let v = frame.0
+            let ei = frame.1
+            if ei < edges[v].len() {
+                call[top] = (v, ei + 1)
+                let w = edges[v][ei]
+                if state[w] == 1 {
+                    return .Some((ids[v].clone(), "nested scene cycle"))
+                } else if state[w] == 0 {
+                    state[w] = 1
+                    call.push((w, 0))
+                } else {
+                    let cand = depth[w].saturating_add(1)
+                    if cand > depth[v] { depth[v] = cand }
+                }
+            } else {
+                if (try call.pop()).is_err() { break }
+                state[v] = 2
+                if depth[v] > MAX_SCENE_NESTING {
+                    return .Some((ids[v].clone(), "scenes nest more than $MAX_SCENE_NESTING deep"))
+                }
+                if !call.is_empty() {
+                    let p = call[call.len() - 1].0
+                    let cand = depth[v].saturating_add(1)
+                    if cand > depth[p] { depth[p] = cand }
+                }
+            }
+        }
+    }
+    .None
+}
 pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true) }
 
 priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
@@ -428,6 +495,9 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool) -> Vec<Problem> {
             if it.w <= 0.0 || it.h <= 0.0 { issue(mut out, "$path.rect", "expected positive width and height") }
             if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
         }
+    }
+    if check_scene_graph(items(get(s.raw, "scenes"))) is .Some((bad, why)) {
+        issue(mut out, "scenes.$bad", why)
     }
     if (try cover_media(s)) is .Err(e) { issue(mut out, "cover.scene", e.message) }
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
@@ -689,4 +759,38 @@ test "audio defaults and endpoints are valid; pan law must be a known string" {
         let problems = validate(parse_setup(raw.replace("LAW", law))?)
         assert problems.len() == 1 && problems[0].path == "audio.pan_law" && problems[0].message.contains("sine, square or linear")
     }
+}
+
+test "check_scene_graph detects cycles and caps nesting at 8 in linear time" {
+    let scs: Vec<std.json.Value> = []
+    scs.push(object([("id", string("s0")), ("items", array([]))]))
+    // 8-level chain with 20 duplicate copies of each child: allowed.
+    for lv in 1..9u64 {
+        let prev = "s${lv - 1}"
+        let dup_items: Vec<std.json.Value> = []
+        for _ in 0..20u64 { dup_items.push(object([("scene", string(prev))])) }
+        scs.push(object([("id", string("s$lv")), ("items", array(dup_items))]))
+    }
+    assert check_scene_graph(scs).is_none()
+    // Level 9 must be refused.
+    scs.push(object([("id", string("s9")), ("items", array([object([("scene", string("s8"))])]))]))
+    assert check_scene_graph(scs) is .Some((_, msg)) && msg.contains("more than 8 deep")
+
+    // 40-level doubled chain must return quickly and refuse depth > 8.
+    let chain: Vec<std.json.Value> = [object([("id", string("c0")), ("items", array([]))])]
+    for lv in 1..41u64 {
+        let prev = "c${lv - 1}"
+        chain.push(object([("id", string("c$lv")), ("items", array([
+            object([("scene", string(prev))]),
+            object([("scene", string(prev))]),
+        ]))]))
+    }
+    assert check_scene_graph(chain) is .Some((_, msg2)) && msg2.contains("more than 8 deep")
+
+    // Direct and indirect cycles are refused.
+    let cyc: Vec<std.json.Value> = [
+        object([("id", string("a")), ("items", array([object([("scene", string("b"))])]))]),
+        object([("id", string("b")), ("items", array([object([("scene", string("a"))])]))]),
+    ]
+    assert check_scene_graph(cyc) is .Some((_, msg3)) && msg3.contains("cycle")
 }

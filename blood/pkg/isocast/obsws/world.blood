@@ -1,0 +1,566 @@
+/// The live setup as OBS sees it: scenes, inputs (sources) and scene items with
+/// deterministic OBS names, v8 UUIDs and 31-bit sceneItemIds identical to Rust.
+namespace isocast.obsws
+
+/// A version-8 UUID derived deterministically from SHA-256("isocast:<kind>:<id>").
+pub fn uuid(kind: str, id: str) -> str {
+    let digest = std.crypto.sha256("isocast:$kind:$id")
+    let b = [0u8; 16]
+    for i in 0..16 { b[i] = digest[i] }
+    b[6] = (b[6] & 0x0f) | 0x80
+    b[8] = (b[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(b)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+pub fn item_key(item: std.json.Value) -> Option<str> {
+    if isocast.proto.get(item, "id").as_str() is .Some(s) { return .Some(s) }
+    if isocast.proto.get(item, "source").as_str() is .Some(s) { return .Some(s) }
+    if isocast.proto.get(item, "scene").as_str() is .Some(s) { return .Some(s) }
+    .None
+}
+
+/// Positive 31-bit sceneItemId derived from SHA-256("isocast:item:<scene>:<key>").
+pub fn item_id(scene_id: str, item: std.json.Value, index: u64) -> i64 {
+    let key = item_key(item) ?? "#$index"
+    let digest = std.crypto.sha256("isocast:item:$scene_id:$key")
+    let n = std.bytes.load_u32_be(digest, 0) & 0x7fffffff
+    if n == 0 { 1i64 } else { n.to_i64() }
+}
+
+priv fn entry_label(id: str, name: Option<str>) -> str {
+    if name is .Some(s) { s.clone() } else { id.clone() }
+}
+
+pub fn unique_name(all: [(str, Option<str>)], id: str) -> str {
+    let mine_found = false
+    let base = id.clone()
+    for pair in all {
+        if pair.0 == id {
+            base = entry_label(pair.0, pair.1)
+            mine_found = true
+            break
+        }
+    }
+    if !mine_found { return id.clone() }
+    let first_id = ""
+    for pair in all {
+        if entry_label(pair.0, pair.1) == base {
+            first_id = pair.0.clone()
+            break
+        }
+    }
+    if first_id == id { return base }
+    let name = "$base [$id]"
+    loop {
+        let collision = for pair in all {
+            if entry_label(pair.0, pair.1) == name { break true }
+        } else { false }
+        if !collision { break }
+        name = "$name [$id]"
+    }
+    name
+}
+
+pub struct World {
+    pub revision: u64 = 0
+    pub setup: std.json.Value = .Null
+    pub program: Option<str> = .None
+    pub preview: Option<str> = .None
+}
+
+priv fn opt_nonempty(v: std.json.Value, key: str) -> Option<str> {
+    let s = isocast.proto.get(v, key).as_str() ?? return .None
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+pub fn World.new(live: std.json.Value, status: Option<std.json.Value>) -> World {
+    let rev = isocast.proto.number(live, "revision", 0)
+    let setup = isocast.proto.get(live, "setup")
+    let program: Option<str> = if status is .Some(st) { opt_nonempty(st, "scene") } else { .None }
+    let preview: Option<str> = if status is .Some(st) { opt_nonempty(st, "preview") } else { .None }
+    World { revision: rev, setup, program, preview }
+}
+
+pub fn World.has_setup(w: World) -> bool { w.setup.is_object() }
+
+pub fn World.scenes(w: World) -> Vec<std.json.Value> {
+    if !w.setup.is_object() { return [] }
+    isocast.proto.items(isocast.proto.get(w.setup, "scenes"))
+}
+
+pub fn World.sources(w: World) -> Vec<std.json.Value> {
+    if !w.setup.is_object() { return [] }
+    isocast.proto.items(isocast.proto.get(w.setup, "sources"))
+}
+
+pub fn World.scene(w: World, id: str) -> Option<std.json.Value> {
+    for sc in w.scenes() { if isocast.proto.text(sc, "id", "") == id { return .Some(sc.clone()) } }
+    .None
+}
+
+pub fn World.source(w: World, id: str) -> Option<std.json.Value> {
+    for src in w.sources() { if isocast.proto.text(src, "id", "") == id { return .Some(src.clone()) } }
+    .None
+}
+
+priv fn pairs_of(rows: Vec<std.json.Value>) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for r in rows {
+        let id = isocast.proto.text(r, "id", "")
+        let name = isocast.proto.get(r, "name").as_str()
+        out.push((id, name))
+    }
+    out
+}
+
+pub fn World.scene_name(w: World, id: str) -> str {
+    let pairs = pairs_of(w.scenes())
+    unique_name(pairs.view_of(), id)
+}
+
+pub fn World.input_name(w: World, id: str) -> str {
+    let pairs = pairs_of(w.sources())
+    unique_name(pairs.view_of(), id)
+}
+
+pub fn World.scene_ref(w: World, id: Option<str>) -> (std.json.Value, std.json.Value) {
+    let .Some(sid) = id else { return (.Null, .Null) }
+    (isocast.proto.string(w.scene_name(sid)), isocast.proto.string(uuid("scene", sid)))
+}
+
+pub fn World.find_scene(w: World, name: Option<str>, wanted_uuid: Option<str>) -> Option<std.json.Value> {
+    let scenes = w.scenes()
+    if wanted_uuid is .Some(u) {
+        for sc in scenes { if uuid("scene", isocast.proto.text(sc, "id", "")) == u { return .Some(sc.clone()) } }
+        return .None
+    }
+    let .Some(wanted) = name else { return .None }
+    for sc in scenes { if w.scene_name(isocast.proto.text(sc, "id", "")) == wanted { return .Some(sc.clone()) } }
+    for sc in scenes { if isocast.proto.text(sc, "id", "") == wanted { return .Some(sc.clone()) } }
+    for sc in scenes { if isocast.proto.get(sc, "name").as_str() == .Some(wanted.clone()) { return .Some(sc.clone()) } }
+    .None
+}
+
+pub fn World.find_input(w: World, name: Option<str>, wanted_uuid: Option<str>) -> Option<std.json.Value> {
+    let sources = w.sources()
+    if wanted_uuid is .Some(u) {
+        for src in sources { if uuid("input", isocast.proto.text(src, "id", "")) == u { return .Some(src.clone()) } }
+        return .None
+    }
+    let .Some(wanted) = name else { return .None }
+    for src in sources { if w.input_name(isocast.proto.text(src, "id", "")) == wanted { return .Some(src.clone()) } }
+    for src in sources { if isocast.proto.text(src, "id", "") == wanted { return .Some(src.clone()) } }
+    for src in sources { if isocast.proto.get(src, "name").as_str() == .Some(wanted.clone()) { return .Some(src.clone()) } }
+    .None
+}
+
+pub fn input_kind(source: std.json.Value) -> str {
+    kind_for(isocast.proto.text(source, "kind", ""))
+}
+
+pub fn input_caps(source: std.json.Value) -> u64 {
+    let v = if source_has_video(source) { 1u64 } else { 0u64 }
+    let a = if source_has_audio(source) { 2u64 } else { 0u64 }
+    v | a
+}
+
+pub fn World.input_entry(w: World, source: std.json.Value) -> std.json.Value {
+    let id = isocast.proto.text(source, "id", "")
+    let kind = input_kind(source)
+    isocast.proto.object([
+        ("inputName", isocast.proto.string(w.input_name(id))),
+        ("inputUuid", isocast.proto.string(uuid("input", id))),
+        ("inputKind", isocast.proto.string(kind)),
+        ("unversionedInputKind", isocast.proto.string(unversioned(kind))),
+        ("inputKindCaps", isocast.proto.value(input_caps(source))),
+    ])
+}
+
+/// Bottom-up scene list: sceneIndex 0 is the last scene in setup.scenes.
+pub fn World.scene_list(w: World) -> Vec<std.json.Value> {
+    let scenes = w.scenes()
+    let count = scenes.len()
+    let out: Vec<std.json.Value> = []
+    let k = count
+    while k > 0 {
+        k -= 1
+        let sc = scenes[k]
+        let id = isocast.proto.text(sc, "id", "")
+        out.push(isocast.proto.object([
+            ("sceneIndex", isocast.proto.value(count - 1 - k)),
+            ("sceneName", isocast.proto.string(w.scene_name(id))),
+            ("sceneUuid", isocast.proto.string(uuid("scene", id))),
+        ]))
+    }
+    out
+}
+
+pub fn World.item_source(w: World, item: std.json.Value) -> (str, str, str, std.json.Value) {
+    if isocast.proto.get(item, "source").as_str() is .Some(src_id) {
+        let kind: std.json.Value = if w.source(src_id) is .Some(s) { isocast.proto.string(input_kind(s)) } else { .Null }
+        return (w.input_name(src_id), uuid("input", src_id), "OBS_SOURCE_TYPE_INPUT", kind)
+    }
+    if isocast.proto.get(item, "scene").as_str() is .Some(sc_id) {
+        return (w.scene_name(sc_id), uuid("scene", sc_id), "OBS_SOURCE_TYPE_SCENE", .Null)
+    }
+    let children = isocast.proto.items(isocast.proto.get(item, "children"))
+    let name = isocast.proto.get(item, "id").as_str() ?? (if children.is_empty() { "content" } else { "group" })
+    let u = uuid("item", name)
+    if children.is_empty() {
+        (name, u, "OBS_SOURCE_TYPE_INPUT", isocast.proto.string("isocast_content"))
+    } else {
+        (name, u, "OBS_SOURCE_TYPE_SCENE", .Null)
+    }
+}
+
+pub fn transform_simple(item: std.json.Value) -> std.json.Value {
+    let r = isocast.proto.get(item, "rect")
+    let x = if r.is_object() { isocast.proto.get(r, "x").as_f64() ?? 0.0 } else { 0.0 }
+    let y = if r.is_object() { isocast.proto.get(r, "y").as_f64() ?? 0.0 } else { 0.0 }
+    let w = if r.is_object() { isocast.proto.get(r, "width").as_f64() ?? 0.0 } else { 0.0 }
+    let h = if r.is_object() { isocast.proto.get(r, "height").as_f64() ?? 0.0 } else { 0.0 }
+    isocast.proto.object([
+        ("positionX", isocast.proto.value(x)), ("positionY", isocast.proto.value(y)),
+        ("rotation", isocast.proto.value(0.0f64)), ("scaleX", isocast.proto.value(1.0f64)),
+        ("scaleY", isocast.proto.value(1.0f64)), ("width", isocast.proto.value(w)),
+        ("height", isocast.proto.value(h)), ("sourceWidth", isocast.proto.value(w)),
+        ("sourceHeight", isocast.proto.value(h)), ("alignment", isocast.proto.value(5i64)),
+        ("boundsType", isocast.proto.string("OBS_BOUNDS_STRETCH")),
+        ("boundsAlignment", isocast.proto.value(0i64)),
+        ("boundsWidth", isocast.proto.value(w)), ("boundsHeight", isocast.proto.value(h)),
+        ("cropLeft", isocast.proto.value(0u64)), ("cropRight", isocast.proto.value(0u64)),
+        ("cropTop", isocast.proto.value(0u64)), ("cropBottom", isocast.proto.value(0u64)),
+        ("cropToBounds", isocast.proto.value(false)),
+    ])
+}
+
+pub fn World.item_entry(w: World, scene: std.json.Value, index: u64, item: std.json.Value) -> std.json.Value {
+    let scene_id = isocast.proto.text(scene, "id", "")
+    let (name, u, source_type, kind) = w.item_source(item)
+    let children = isocast.proto.items(isocast.proto.get(item, "children"))
+    let is_group: std.json.Value = if source_type == "OBS_SOURCE_TYPE_SCENE" {
+        isocast.proto.value(!children.is_empty())
+    } else { .Null }
+    isocast.proto.object([
+        ("sceneItemId", isocast.proto.value(item_id(scene_id, item, index))),
+        ("sceneItemIndex", isocast.proto.value(index)),
+        ("sceneItemEnabled", isocast.proto.value(isocast.proto.flag(item, "visible", true))),
+        ("sceneItemLocked", isocast.proto.value(isocast.proto.flag(item, "locked", false))),
+        ("sceneItemTransform", transform_simple(item)),
+        ("sceneItemBlendMode", isocast.proto.string("OBS_BLEND_NORMAL")),
+        ("sourceName", isocast.proto.string(name)),
+        ("sourceUuid", isocast.proto.string(u)),
+        ("sourceType", isocast.proto.string(source_type)),
+        ("inputKind", kind),
+        ("isGroup", is_group),
+    ])
+}
+
+pub fn World.item_list(w: World, scene: std.json.Value) -> Vec<std.json.Value> {
+    let items = isocast.proto.items(isocast.proto.get(scene, "items"))
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(w.item_entry(scene, i, items[i])) }
+    out
+}
+
+pub fn World.find_item(w: World, scene: std.json.Value, wanted_id: i64) -> Option<(u64, std.json.Value)> {
+    let scene_id = isocast.proto.text(scene, "id", "")
+    let items = isocast.proto.items(isocast.proto.get(scene, "items"))
+    for i in 0..items.len() {
+        if item_id(scene_id, items[i], i) == wanted_id { return .Some((i, items[i].clone())) }
+    }
+    .None
+}
+
+priv fn collect_visible_video_sources(w: World, items: Vec<std.json.Value>, mut visited_scenes: Vec<str>, mut out: Vec<str>, depth: u64) {
+    if depth > 32 { return }
+    for item in items {
+        if !isocast.proto.flag(item, "visible", true) { continue }
+        if isocast.proto.get(item, "source").as_str() is .Some(src_id) {
+            if w.source(src_id) is .Some(src) && source_has_video(src) && !out.contains(src_id) {
+                out.push(src_id.clone())
+            }
+        }
+        if isocast.proto.get(item, "scene").as_str() is .Some(nested_id) && !visited_scenes.contains(nested_id) {
+            visited_scenes.push(nested_id.clone())
+            if w.scene(nested_id) is .Some(nested) {
+                collect_visible_video_sources(w, isocast.proto.items(isocast.proto.get(nested, "items")), mut visited_scenes, mut out, depth + 1)
+            }
+        }
+        let children = isocast.proto.items(isocast.proto.get(item, "children"))
+        if !children.is_empty() {
+            collect_visible_video_sources(w, children, mut visited_scenes, mut out, depth + 1)
+        }
+    }
+}
+
+priv fn scene_shows_video(w: World, scene_id: Option<str>, source_id: str) -> bool {
+    let .Some(sid) = scene_id else { return false }
+    let .Some(sc) = w.scene(sid) else { return false }
+    let visited: Vec<str> = [sid.clone()]
+    let found: Vec<str> = []
+    collect_visible_video_sources(w, isocast.proto.items(isocast.proto.get(sc, "items")), mut visited, mut found, 0)
+    found.contains(source_id)
+}
+
+pub fn World.source_active(w: World, source_id: str) -> (bool, bool) {
+    let active = scene_shows_video(w, w.program, source_id)
+    (active, active || scene_shows_video(w, w.preview, source_id))
+}
+
+// --- Canvas & Setup helpers ---
+
+pub fn setup_extra_canvas_ids(setup: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if isocast.proto.get(setup, "vertical").is_object() { out.push("vertical") }
+    for row in isocast.proto.items(isocast.proto.get(setup, "canvases")) {
+        let id = isocast.proto.text(row, "id", "")
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+pub fn setup_canvas_ids(setup: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = ["main"]
+    for id in setup_extra_canvas_ids(setup) { out.push(id.clone()) }
+    out
+}
+
+pub fn setup_extra_canvas(setup: std.json.Value, id: str) -> Option<std.json.Value> {
+    if id == "main" { return .None }
+    if id == "vertical" && isocast.proto.get(setup, "vertical").is_object() {
+        return .Some(isocast.proto.get(setup, "vertical"))
+    }
+    for row in isocast.proto.items(isocast.proto.get(setup, "canvases")) {
+        if isocast.proto.text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+pub fn setup_has_canvas(setup: std.json.Value, id: str) -> bool {
+    id == "main" || setup_extra_canvas(setup, id).is_some()
+}
+
+pub fn setup_canvas_of(setup: std.json.Value, id: str) -> Option<(u32, u32, u32)> {
+    let main_c = isocast.proto.get(setup, "canvas")
+    let mw = isocast.proto.dimension(main_c, "width", 1920)
+    let mh = isocast.proto.dimension(main_c, "height", 1080)
+    let mfps = isocast.proto.dimension(main_c, "fps", 60)
+    if id == "main" { return .Some((mw, mh, mfps)) }
+    let .Some(extra) = setup_extra_canvas(setup, id) else { return .None }
+    let w = isocast.proto.dimension(extra, "width", mw)
+    let h = isocast.proto.dimension(extra, "height", mh)
+    let fps = isocast.proto.dimension(extra, "fps", mfps)
+    .Some((w, h, fps))
+}
+
+pub fn setup_program_size(setup: std.json.Value) -> (u32, u32) {
+    let c = isocast.proto.get(setup, "canvas")
+    let cw = isocast.proto.dimension(c, "width", 1920)
+    let ch = isocast.proto.dimension(c, "height", 1080)
+    let prog = isocast.proto.get(isocast.proto.get(setup, "recording"), "program")
+    let pw = isocast.proto.dimension(prog, "width", cw)
+    let ph = isocast.proto.dimension(prog, "height", ch)
+    (if pw > 0 { pw } else { cw }, if ph > 0 { ph } else { ch })
+}
+
+pub fn setup_records_a_program(setup: std.json.Value) -> bool {
+    let prog = isocast.proto.get(isocast.proto.get(setup, "recording"), "program")
+    if isocast.proto.flag(prog, "enabled", true) { return true }
+    for id in setup_extra_canvas_ids(setup) {
+        if setup_extra_canvas(setup, id) is .Some(extra) {
+            let rec = isocast.proto.get(extra, "recording")
+            if rec.is_object() && isocast.proto.flag(rec, "enabled", true) { return true }
+        }
+    }
+    false
+}
+
+pub fn scene_arrangement(scene: std.json.Value, canvas_id: str) -> Option<std.json.Value> {
+    if canvas_id == "main" { return .None }
+    if canvas_id == "vertical" {
+        let v = isocast.proto.get(scene, "vertical")
+        if v.is_object() { return .Some(v) }
+    }
+    let canvases = isocast.proto.get(scene, "canvases")
+    if canvases.is_object() {
+        let entry = isocast.proto.get(canvases, canvas_id)
+        if entry.is_object() { return .Some(entry) }
+    }
+    .None
+}
+
+pub fn scene_set_arrangement(scene: std.json.Value, canvas_id: str, layout: std.json.Value) -> std.json.Value {
+    if canvas_id == "vertical" && isocast.proto.get(isocast.proto.get(scene, "canvases"), "vertical").is_null() {
+        return json_set(scene, "vertical", layout)
+    }
+    let canvases = isocast.proto.get(scene, "canvases")
+    let obj = if canvases.is_object() { canvases } else { isocast.proto.object([]) }
+    json_set(scene, "canvases", json_set(obj, canvas_id, layout))
+}
+
+priv fn fit_item_list(items: Vec<std.json.Value>, factor: f64, ox: f64, oy: f64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        let next = item.clone()
+        let rect = isocast.proto.get(next, "rect")
+        if rect.is_object() {
+            let x = (isocast.proto.get(rect, "x").as_f64() ?? 0.0) * factor + ox
+            let y = (isocast.proto.get(rect, "y").as_f64() ?? 0.0) * factor + oy
+            let w = std.f64.max(1.0, (isocast.proto.get(rect, "width").as_f64() ?? 0.0) * factor)
+            let h = std.f64.max(1.0, (isocast.proto.get(rect, "height").as_f64() ?? 0.0) * factor)
+            next = json_set(next, "rect", isocast.proto.object([
+                ("x", isocast.proto.value(x.round().to_i64())),
+                ("y", isocast.proto.value(y.round().to_i64())),
+                ("width", isocast.proto.value(w.round().to_u64())),
+                ("height", isocast.proto.value(h.round().to_u64())),
+            ]))
+        }
+        let children = isocast.proto.items(isocast.proto.get(next, "children"))
+        if !children.is_empty() {
+            next = json_set(next, "children", isocast.proto.array(fit_item_list(children, factor, 0.0, 0.0)))
+        }
+        out.push(next)
+    }
+    out
+}
+
+pub fn fit_items(items: Vec<std.json.Value>, from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> Vec<std.json.Value> {
+    if (from_w == to_w && from_h == to_h) || from_w == 0 || from_h == 0 { return items.clone() }
+    let fw = from_w.to_f64()
+    let fh = from_h.to_f64()
+    let tw = to_w.to_f64()
+    let th = to_h.to_f64()
+    let factor = std.f64.min(tw / fw, th / fh)
+    let ox = (tw - fw * factor) / 2.0
+    let oy = (th - fh * factor) / 2.0
+    fit_item_list(items, factor, ox, oy)
+}
+
+pub fn setup_for_canvas(setup: std.json.Value, canvas_id: str) -> Option<std.json.Value> {
+    if canvas_id == "main" { return .Some(setup.clone()) }
+    let .Some((tw, th, tfps)) = setup_canvas_of(setup, canvas_id) else { return .None }
+    let (fw, fh, _) = setup_canvas_of(setup, "main") ?? (1920u32, 1080u32, 60u32)
+    let scenes: Vec<std.json.Value> = []
+    for sc in isocast.proto.items(isocast.proto.get(setup, "scenes")) {
+        let next = sc.clone()
+        if scene_arrangement(sc, canvas_id) is .Some(arr) {
+            next = json_set(next, "items", isocast.proto.get(arr, "items"))
+        } else {
+            let fitted = fit_items(isocast.proto.items(isocast.proto.get(sc, "items")), fw, fh, tw, th)
+            next = json_set(next, "items", isocast.proto.array(fitted))
+        }
+        scenes.push(next)
+    }
+    let next_canvas = isocast.proto.object([
+        ("width", isocast.proto.value(tw)), ("height", isocast.proto.value(th)),
+        ("fps", isocast.proto.value(tfps)),
+    ])
+    .Some(json_set(json_set(setup, "canvas", next_canvas), "scenes", isocast.proto.array(scenes)))
+}
+
+// --- Status helpers ---
+
+pub fn recording_active(status: std.json.Value) -> bool {
+    let st = isocast.proto.text(status, "state", "idle")
+    st != "idle"
+}
+
+pub fn program_file(status: std.json.Value) -> Option<str> {
+    let files = isocast.proto.strings(isocast.proto.get(status, "files"))
+    let live = isocast.proto.get(status, "live")
+    let live_files = isocast.proto.items(isocast.proto.get(live, "files"))
+    let vertical = !isocast.proto.get(isocast.proto.get(status, "engine"), "vertical").is_null() ||
+        (live_files.any { f => isocast.proto.text(f, "source", "") == "vertical-program" })
+    if live_files.len() == files.len() {
+        for i in 0..live_files.len() {
+            if isocast.proto.text(live_files[i], "source", "") == "program" {
+                return .Some(files[i].clone())
+            }
+        }
+    }
+    if !vertical && !files.is_empty() { return .Some(files[files.len() - 1].clone()) }
+    .None
+}
+
+pub fn status_streams(status: std.json.Value) -> Vec<std.json.Value> {
+    let multi = isocast.proto.items(isocast.proto.get(status, "streams"))
+    if !multi.is_empty() { return multi }
+    let single = isocast.proto.get(status, "stream")
+    if !single.is_object() { return [] }
+    let dests = isocast.proto.items(isocast.proto.get(single, "destinations"))
+    if !dests.is_empty() { return dests }
+    [single]
+}
+
+pub fn stream_state_rank(state: str) -> u64 {
+    match state {
+        "live" => 4, "reconnecting" => 3, "connecting" => 2, "failed" => 1, _ => 0,
+    }
+}
+
+pub fn stream_state_agg(states: Vec<str>) -> str {
+    let best = "offline"
+    let best_rank = 0u64
+    for st in states {
+        let r = stream_state_rank(st)
+        if r > best_rank { best_rank = r; best = st.clone() }
+    }
+    best
+}
+
+pub fn stream_is_active(state: str) -> bool {
+    state == "connecting" || state == "live" || state == "reconnecting"
+}
+
+pub fn vcam_is_active(state: str) -> bool {
+    state == "starting" || state == "running"
+}
+
+pub fn vcam_is_busy(state: str) -> bool {
+    state == "starting" || state == "running" || state == "stopping"
+}
+
+pub fn replay_is_active(state: str) -> bool {
+    state == "running"
+}
+
+pub fn require_idle_outputs(status: std.json.Value, replay_state: str, vcam_state: str) fails { Fail } {
+    let stream_active = status_streams(status).any { s => stream_is_active(isocast.proto.text(s, "state", "offline")) }
+    let extra_active = isocast.proto.items(isocast.proto.get(status, "canvases")).any { c =>
+        let cs = isocast.proto.items(isocast.proto.get(c, "streams")).any { s => stream_is_active(isocast.proto.text(s, "state", "offline")) }
+        let cr = replay_is_active(isocast.proto.text(isocast.proto.get(c, "replay"), "state", "off"))
+        cs || cr
+    }
+    let st_vcam = isocast.proto.text(isocast.proto.get(status, "virtual_camera"), "state", vcam_state)
+    let st_replay = isocast.proto.text(isocast.proto.get(status, "replay"), "state", replay_state)
+    if recording_active(status) || vcam_is_busy(st_vcam) || replay_is_active(st_replay) || stream_active || extra_active {
+        fail Fail { code: CODE_OUTPUT_RUNNING, comment: "Stop recording, streaming, replay buffers and the virtual camera first." }
+    }
+}
+
+test "names stay unique, uuids are RFC 9562 v8 and scene lists are bottom-up" {
+    let all: Vec<(str, Option<str>)> = [("a", .Some("Cam")), ("b", .Some("Cam")), ("c", .None)]
+    assert unique_name(all.view_of(), "a") == "Cam"
+    assert unique_name(all.view_of(), "b") == "Cam [b]"
+    assert unique_name(all.view_of(), "c") == "c"
+    let collide: Vec<(str, Option<str>)> = [("a", .Some("Cam")), ("b", .Some("Cam")), ("c", .Some("Cam [b]"))]
+    let na = unique_name(collide.view_of(), "a")
+    let nb = unique_name(collide.view_of(), "b")
+    let nc = unique_name(collide.view_of(), "c")
+    assert na != nb && nb != nc && na != nc
+    let u = uuid("scene", "intro")
+    assert u == uuid("scene", "intro") && u != uuid("input", "intro")
+    assert u.len() == 36 && u[14..15] == "8"
+    assert unversioned("color_source_v3") == "color_source"
+    assert unversioned("image_source") == "image_source"
+    assert supported_requests().len() == 116
+    assert timecode(3661.25) == "01:01:01.250"
+    let live = std.json.Value.parse(r#"{"revision":1,"setup":{"scenes":[{"id":"first","name":"First","items":[]},{"id":"second","name":"Second","items":[]}],"sources":[]}}"#)?
+    let w = World.new(live, .None)
+    let list = w.scene_list()
+    assert list.len() == 2
+    assert isocast.proto.text(list[0], "sceneName", "") == "Second" && isocast.proto.number(list[0], "sceneIndex", 9) == 0
+    assert isocast.proto.text(list[1], "sceneName", "") == "First" && isocast.proto.number(list[1], "sceneIndex", 9) == 1
+}

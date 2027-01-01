@@ -44,8 +44,10 @@ priv extern service McpPipe {
     @target(os: "windows") fn fields(path: [u8], mut sid: [u8], mut folded: [u8]) -> u64 = "mcp_pipe_fields"
     @target(os: "windows") fn connect(path: [u8]) -> i32 = "mcp_pipe_open"
     @target(os: "windows") fn read(mut data: [u8]) -> i64 = "mcp_pipe_read"
+    @target(os: "windows") fn read_ms(mut data: [u8], ms: u32) -> i64 = "mcp_pipe_read_ms"
     @target(os: "windows") fn write(data: [u8]) -> i64 = "mcp_pipe_write"
     @target(os: "windows") fn close() = "mcp_pipe_close"
+    @target(os: "windows") fn spawn_daemon(exe: [u8], socket: [u8], explicit_socket: i32) -> i32 = "mcp_spawn_daemon"
     @target(os: "windows") fn open_slot(path: [u8]) -> i32 = "mcp_pipe_open_slot"
     @target(os: "windows") fn read_slot(idx: i32, mut data: [u8], timeout_ms: u32) -> i64 = "mcp_pipe_read_slot"
     @target(os: "windows") fn write_slot(idx: i32, data: [u8], timeout_ms: u32) -> i64 = "mcp_pipe_write_slot"
@@ -124,25 +126,39 @@ priv fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
 /// Closed explicitly via `daemon_disconnect` on error, restart, and exit.
 priv struct DaemonConn {
     pub raw_fd: i32,
+    pub pipe_open: bool,
     pub next_id: u64,
     pub socket_path: str,
     pub tx: std.bytes.Bytes,
     pub rx: std.bytes.Bytes,
     pub had_large: bool,
+    pub handoff_warning: str,
+    pub handoff_busy: bool,
+    pub warned_msg: str,
+    pub probe_cache: isocast.handoff.host.ProbeCache,
 }
 
 priv fn daemon_new() -> DaemonConn {
     DaemonConn {
         raw_fd: -1,
+        pipe_open: false,
         next_id: 1,
         socket_path: "",
         tx: std.bytes.Bytes.new(),
         rx: std.bytes.Bytes.new(),
         had_large: false,
+        handoff_warning: "",
+        handoff_busy: false,
+        warned_msg: "",
+        probe_cache: isocast.handoff.host.ProbeCache.new(),
     }
 }
 
-priv fn daemon_disconnect(mut c: DaemonConn) needs { std.sys.Net } {
+priv fn daemon_disconnect(mut c: DaemonConn) needs { McpPipe, std.sys.Net } {
+    if std.os.target() is .Windows && c.pipe_open {
+        McpPipe.close()
+        c.pipe_open = false
+    }
     if c.raw_fd >= 0 {
         let fd = std.os.from_raw(c.raw_fd)
         c.raw_fd = -1
@@ -183,28 +199,6 @@ priv fn daemon_socket_alive(raw: i32) -> bool needs { std.sys.Net } {
     alive
 }
 
-priv fn daemon_ensure_connected(mut c: DaemonConn) -> Result<bool, str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
-{
-    if c.raw_fd >= 0 {
-        if c.rx.is_empty() && daemon_socket_alive(c.raw_fd) {
-            return .Ok(true)
-        }
-        daemon_disconnect(mut c)
-    }
-    if c.socket_path.is_empty() {
-        c.socket_path = resolve_socket_path()
-    }
-    let path = c.socket_path.clone()
-    let fd = std.sys.Unix.connect(path) catch {
-        e => {
-            let reason = e.kind.message()
-            return .Err("isocastd is not running or unreachable at $path ($reason); start Isocast or run `isocast status`")
-        },
-    }
-    c.raw_fd = std.os.into_raw(move fd)
-    .Ok(false)
-}
 
 priv fn is_safe_retry_method(method: str) -> bool {
     match method {
@@ -271,51 +265,6 @@ priv fn daemon_exchange_once(mut c: DaemonConn, mut nl_out: u64, mut err_out: st
     status
 }
 
-/// One authenticated duplex connection per RPC. Never replay a partial
-/// write. Only an absent directory or pipe counts as a stopped daemon.
-priv fn pipe_exchange(mut c: DaemonConn, mut nl: u64, mut message: str) -> u8
-    needs { McpPipe }
-{
-    if std.os.target() is .Windows {
-        let name = c.socket_path.clone()
-        if !direct_pipe(name) {
-            let sid = [0u8; 80]
-            let folded = [0u8; 32768]
-            let sizes = McpPipe.fields(name, mut sid, mut folded)
-            if sizes == std.u64.MAX { message = "isocastd is not running: missing Isocast socket directory"; return 1 }
-            if sizes == 0 { message = "cannot resolve local Windows socket or user SID"; return 2 }
-            name = pipe_name(sid[0..sizes >> 32], folded[0..sizes & 4294967295])
-        }
-        let rc = McpPipe.connect(name)
-        if rc == -1 { message = "isocastd is not running: local pipe absent"; return 1 }
-        if rc < 0 { message = "cannot connect to authenticated local Isocast pipe"; return 2 }
-        defer McpPipe.close()
-        let offset = 0u64
-        while offset < c.tx.len() {
-            let n = McpPipe.write(c.tx.view_range(offset, c.tx.len()))
-            if n <= 0 { message = "writing Isocast pipe failed"; return 2 }
-            offset += n.to_u64()
-        }
-        c.rx.clear()
-        while c.rx.len() < MAX_DAEMON_LINE {
-            let prev = c.rx.len()
-            let end = std.num.min(prev + READ_CHUNK, MAX_DAEMON_LINE)
-            c.rx.resize(end, 0)
-            let n = McpPipe.read(mut c.rx.slice_mut(prev, end))
-            if n <= 0 {
-                c.rx.clear()
-                message = if n == 0 { "isocastd closed the pipe" } else { "reading Isocast pipe failed" }
-                return 2
-            }
-            c.rx.truncate(prev + n.to_u64())
-            nl = std.bytes.find_byte(c.rx.view_of(), prev, c.rx.len(), '\n')
-            if nl < c.rx.len() { return 0 }
-        }
-        message = "isocastd response exceeded 32 MiB"
-    }
-    2
-}
-
 /// Call one engine JSON-RPC 2.0 method. `params_raw` is empty for omitted
 /// `params`, otherwise a single valid JSON value (already policy-checked).
 priv fn daemon_call(
@@ -324,52 +273,49 @@ priv fn daemon_call(
     params_raw: [u8],
     caller_by: str,
     sensitive: bool,
-) -> RpcReply needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
-    let id = c.next_id
-    c.next_id += 1
-    c.tx.clear()
-    c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    c.tx.push_u64(id)
-    c.tx.push_str(",\"method\":")
-    std.json.push_str(mut c.tx, method)
-    if !caller_by.is_empty() {
-        c.tx.push_str(",\"by\":")
-        std.json.push_str(mut c.tx, caller_by)
-    }
-    if params_raw.len() > 0 {
-        c.tx.push_str(",\"params\":")
-        c.tx.push_bytes(params_raw)
-    }
-    c.tx.push_str("}\n")
-
+) -> RpcReply needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let attempt: u64 = 0
     let nl: u64 = 0
     let err_msg = ""
     let ok_line = false
     let not_running = false
-    if std.os.target() is .Windows {
-        if c.socket_path.is_empty() { c.socket_path = resolve_socket_path() }
-        let status = pipe_exchange(mut c, mut nl, mut err_msg)
-        ok_line = status == 0
-        not_running = status == 1
-        attempt = 2
-    }
+    let id = 0u64
     while attempt < 2 {
-        let conn_res = daemon_ensure_connected(mut c)
-        let reused = match conn_res {
+        let reused = match mcp_ensure_engine(mut c, method) {
             .Ok(r) => r,
-            .Err(em) => {
-                err_msg = em.clone()
-                not_running = true
+            .Err(re) => {
+                err_msg = re.error_msg.clone()
+                not_running = re.not_running
                 break
             },
         }
-        let st = daemon_exchange_once(mut c, mut nl, mut err_msg)
+        id = c.next_id
+        c.next_id += 1
+        c.tx.clear()
+        c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        c.tx.push_u64(id)
+        c.tx.push_str(",\"method\":")
+        std.json.push_str(mut c.tx, method)
+        if !caller_by.is_empty() {
+            c.tx.push_str(",\"by\":")
+            std.json.push_str(mut c.tx, caller_by)
+        }
+        if params_raw.len() > 0 {
+            c.tx.push_str(",\"params\":")
+            c.tx.push_bytes(params_raw)
+        }
+        c.tx.push_str("}\n")
+        let st = if std.os.target() is .Windows {
+            let ms = if method == "shutdown_if_idle" { isocast.handoff.SHUTDOWN_TIMEOUT_MS } else { 0u64 }
+            mcp_pipe_exchange_open(mut c, ms, mut nl, mut err_msg)
+        } else {
+            daemon_exchange_once(mut c, mut nl, mut err_msg)
+        }
         if st == 0 {
             ok_line = true
             break
         }
-        daemon_disconnect(mut c)
+        mcp_close_conn(mut c)
         let can_retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
         if !can_retry { break }
         attempt += 1

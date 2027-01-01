@@ -207,8 +207,14 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     if s.ctl.cover.on && !(caller is .LocalPerson { .. }) && (!v.program || ambiguous) {
         fail isocast.proto.denied("snapshot: refused while covered")
     }
-    let k = s.clients.find_index { c => c.fd == req.client_id && !c.drop } ?? fail isocast.proto.invalid("snapshot: disconnected")
-    if jpeg && !v.source.is_empty() && remote_viewer(s, k) {
+    let is_ws = (req.client_id & WS_RPC_BIT) != 0
+    let k = if is_ws {
+        if !ws_target_alive(s, req.client_id) { fail isocast.proto.invalid("snapshot: disconnected") }
+        0u64
+    } else {
+        s.clients.find_index { c => c.fd == req.client_id && !c.drop } ?? fail isocast.proto.invalid("snapshot: disconnected")
+    }
+    if jpeg && !v.source.is_empty() && !is_ws && remote_viewer(s, k) {
         fail isocast.proto.denied("frame: view-only callers may not fetch raw source pictures")
     }
     if !v.source.is_empty() {
@@ -258,17 +264,26 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let width = isocast.proto.dimension(p, "max_width", isocast.proto.dimension(p, "width", 8192))
     if width == 0 || width > 8192 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
     if req.notification { return .Null }
-    let peer_id = s.clients[k].snap_peer
-    if peer_id != 0 {
+    if is_ws {
         let mine = 0u64
-        for j in s.snap_queue { if j.client == req.client_id && j.peer == peer_id { mine += 1 } }
+        for j in s.snap_queue { if j.client == req.client_id { mine += 1 } }
         if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
+    } else {
+        let peer_id = s.clients[k].snap_peer
+        if peer_id != 0 {
+            let mine = 0u64
+            for j in s.snap_queue { if j.client == req.client_id && j.peer == peer_id { mine += 1 } }
+            if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
+        }
     }
     if s.snap_queue.len() >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
     let id = req.id.encode()
     if id.len() > 4096 || target.len() > 4096 { fail isocast.proto.invalid("snapshot: request id or target too long") }
     s.snap_next += 1
-    if s.clients[k].snap_peer == 0 { s.clients[k].snap_peer = s.snap_next }
+    let snap_peer = if is_ws { 0u64 } else {
+        if s.clients[k].snap_peer == 0 { s.clients[k].snap_peer = s.snap_next }
+        s.clients[k].snap_peer
+    }
     let now = micros()
     let ms = if jpeg { std.num.min(10000u64, isocast.proto.number(p, "timeout_ms", 1000)) } else { 8000u64 }
     let settle_ms = if jpeg { std.num.max((ms*4)/5, ms.saturating_sub(200)) } else { ms.saturating_sub(500) }
@@ -277,7 +292,7 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
         scene: v.scene.clone(), source: v.source.clone(), canvas: v.canvas.clone(), program: v.program, jpeg,
         width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000 }
     if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
-    s.snap_queue.push(SnapJob { client: req.client_id, peer: s.clients[k].snap_peer, req_id_json: id,
+    s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
         cover_epoch: s.ctl.cover.epoch, target, request })
     sync_snap_demand(mut s)
     .Null
@@ -294,6 +309,7 @@ priv fn snapshot_version_ok(s: Server, job: SnapJob) -> bool {
 }
 
 priv fn snapshot_client(s: Server, job: SnapJob) -> bool {
+    if (job.client & WS_RPC_BIT) != 0 { return ws_target_alive(s, job.client) }
     s.clients.any { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop }
 }
 
@@ -304,6 +320,30 @@ priv fn snapshot_error(mut s: Server, job: SnapJob, reason: str) {
 }
 
 priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs { Host } {
+    if (job.client & WS_RPC_BIT) != 0 {
+        if !ws_target_alive(s, job.client) { return }
+        if !snapshot_valid(s, job) || reply.epoch != s.demand.epoch {
+            snapshot_error(mut s, job, "snapshot: cover changed during capture")
+        } else if !snapshot_version_ok(s, job) {
+            snapshot_error(mut s, job, "snapshot: setup changed during capture")
+        } else if micros() >= job.request.until {
+            snapshot_error(mut s, job, "snapshot: timed out waiting for a frame")
+        } else if reply.output.take() is .Some(out) {
+            let bytes = Vec.with_capacity_u8(out.len())
+            while !out.is_empty() {
+                let span = out.peek()
+                let n = span.len()
+                bytes.push_bytes(span)
+                out.consume(n) ?? break
+            }
+            let end = if !bytes.is_empty() && bytes[bytes.len()-1] == 10 { bytes.len()-1 } else { bytes.len() }
+            if (try std.text.from_utf8_slice(bytes[0..end])) is .Ok(text) { queue(mut s, job.client, text) }
+            else { snapshot_error(mut s, job, "snapshot: invalid reply encoding") }
+        } else {
+            snapshot_error(mut s, job, scrub(s, reply.error))
+        }
+        return
+    }
     let i = s.clients.find_index { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop } ?? return
     if job.request.jpeg && !s.ctl.shutdown_requested {
         s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS)

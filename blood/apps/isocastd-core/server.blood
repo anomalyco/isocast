@@ -74,6 +74,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
                 if !live_output(s) && !s.pinned && !retained(s) { s.demand.running = false }
             }
             if s.dns.pending is .Some(call) && call.fd == fd { s.dns.pending = .None }
+            if fd == s.submission.client { s.submission.client = 0 }
             if fd == s.accounts.client { account_cancel(mut s.accounts, mut io) }
             if s.pick is .Some(req) && req.client_id == fd { cancel_pick(mut s) }
             if fd == s.frames_peer {
@@ -127,7 +128,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         let left = std.num.min(2147483647u64, due.saturating_sub(micros()/1000)).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
     }
-    if !s.room.channel.is_empty() && (timeout < 0 || timeout > 10) { timeout = 10 }
+    timeout = chat_timeout(s.room, timeout, Host.wall())
     for reader in s.room.waiters {
         let left = std.num.min(30000u64, reader.until.saturating_sub(Host.wall())).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
@@ -149,11 +150,12 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     timeout = remote_timeout(mut s.remote, links, remote, timeout)
     if s.remote.until != 0 && (timeout < 0 || timeout > 1000) { timeout = 1000 }
     for client in s.ws.clients {
-        if ws_deadline(client) is .Some(deadline) {
+        if ws_bridge_deadline(s.ws_bridge, client) is .Some(deadline) {
             let ms = std.num.min(10000u64, deadline.saturating_sub(micros()/1000)).to_i32()
             if timeout < 0 || ms < timeout { timeout = ms }
         }
     }
+    timeout = ws_bridge_timeout(s, timeout)
     if s.calibration.start != 0 && (timeout < 0 || timeout > 250) { timeout = 250 }
     if s.idle_until != 0 && (timeout < 0 || timeout > 100) { timeout = 100 }
     if s.demand.running && s.engine_retry_at > 0 && !optimize_holding_media(s) && !snaps.upload.encoding.load(.SeqCst) {
@@ -201,7 +203,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
             continue
         }
         if fd != 0 && fd == s.ws.listener && event is .Closed { .. } {
-            ws_stop(mut s.ws, mut io)
+            ws_stop(mut s, mut io)
             s.ws.error = "websocket: listener stopped"
             continue
         }
@@ -277,7 +279,8 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         queue(mut s, fd, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"remote_heartbeat\"}}")
     }
     pump_remote(mut s, mut io, mut remote)
-    pump_chat(mut s)
+    pump_chat(mut s, snaps.outbound)
+    pump_report(mut s, snaps.outbound)
     show_pump(mut s, mut io)
     fire_cues(mut s)?
     process_shots(mut s)?
@@ -419,9 +422,12 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         let pending = std.mem.replace(mut s.replay_saves, [])
         for req in pending {
             let id = req.client_id
-            if !(s.clients.any { c => c.fd == id && !c.drop }) { continue }
+            if !ws_target_alive(s, id) { continue }
             match try replay_rpc(mut s, req.method, req.params) {
-                .Ok(v) => { if !req.notification { queue(mut s, id, isocast.proto.success(req.id, v)) } },
+                .Ok(v) => {
+                    if req.method == "replay_save" { ws_observe_replay_saved(mut s, v) }
+                    if !req.notification { queue(mut s, id, isocast.proto.success(req.id, v)) }
+                },
                 .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) } },
             }
         }
@@ -489,6 +495,9 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     b.desired.with { mut v => v = s.demand.clone() }
     let error: Option<Fault> = .None
     scope {
+        let next_paint = ChatOffer {}
+        let painter = fork { paint_chat(b.paint) }
+        defer { b.paint.jobs.close(); b.paint.images.close(); painter.join_ok() }
         let disk = fork { writer(b, video, cfg) }
         let clock = fork { pace(b) }
         let pics = fork { picture_worker(b, cfg) }
@@ -496,6 +505,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         while !b.done.load(.Acquire) {
             let result = try {
                 poll(mut s, mut io, mut remote, links, snaps)?
+                offer_chat(s.room, b.paint, mut next_paint)
                 viewers(mut s, mut io, mut slots, routes)
                 inbox(mut s, mut io, mut slots, b)?
                 check_camera_draw(mut s)
@@ -616,7 +626,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         let _ = Host.os_rpc("relay_start", isocast.proto.object([("folder", isocast.proto.string(cfg.log)), ("exe", isocast.proto.string(cfg.executable))]).encode())
     }
     restore_websocket(mut s, mut io, platform.paths.source)
-    defer { ws_stop(mut s.ws, mut io); s.ws.password.wipe() }
+    defer { ws_stop(mut s, mut io); s.ws.password.wipe() }
     let text = std.sys.Fs.read_text("${s.book.dir}/calibration.json") ?? ""
     if !text.is_empty() {
         let saved = std.json.Value.parse(text) ?? .Null
@@ -638,8 +648,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         s.demand.epoch = 2
     }
     fence_inputs(mut s)
+    snaps.outbound.loopback_ca = std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER") ?? ""
+    let install = report_id_path(platform.paths, cfg.os)
     room_config(mut s)
-    defer Host.chat_stop()
     recover_cues(mut s)
     sync_key(mut s)
     if env_key { s.ctl.keys.push("main") }
@@ -660,6 +671,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         defer { routes.jobs.close(); lookup.join_ok() }
         let dns = fork { browser_worker(snaps, snap_wake) }
         defer { snaps.lookups.close(); dns.join_ok() }
+        let chat = fork { feed_worker(snaps.outbound, snap_wake, 0) }
+        let reports = fork { report_worker(snaps.outbound, snap_wake, install) }
+        defer { stop_outbound(snaps.outbound); chat.join_ok(); reports.join_ok() }
         let auth = fork { account_worker(snaps.accounts, snap_wake) }
         defer { snaps.accounts.jobs.close(); auth.join_ok() }
         let anchor = std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER")

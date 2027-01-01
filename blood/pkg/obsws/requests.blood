@@ -7,6 +7,8 @@ pub struct Request {
     pub request_type: str
     pub data_json: str
     pub id_json: str
+    pub batch_execution: Option<u8> = .None
+    pub batch_index: u64 = 0
 }
 
 pub struct Reply {
@@ -65,29 +67,32 @@ priv fn request_id(d: std.json.DocNode, optional: bool) -> str fails { Error } {
     ""
 }
 
-priv fn request(d: std.json.DocNode, batch: bool) -> Request fails { Error } {
-    let id_json = request_id(d, batch)?
+priv fn request(d: std.json.DocNode, batch: bool, execution: Option<u8>, index: u64) -> Request fails { Error } {
+    let id_json = if d.is_object() { request_id(d, batch)? } else if !batch { fail Error { code: 4004 } } else { "" }
     let kind = ""
-    if d.get("requestType") is .Some(name_node) {
-        if !batch && !name_node.is_str() { fail Error { code: 4004 } }
-        kind = name_node.as_str() ?? ""
-    } else if !batch { fail Error { code: 4003 } }
+    if d.is_object() {
+        if d.get("requestType") is .Some(name_node) {
+            if !batch && !name_node.is_str() { fail Error { code: 4004 } }
+            kind = name_node.as_str() ?? ""
+        } else if !batch { fail Error { code: 4003 } }
+    }
     let empty = std.json.Doc.new()
-    let data = field(d, "requestData") ?? empty.root()
+    let data = if d.is_object() { field(d, "requestData") ?? empty.root() } else { empty.root() }
     let command = parse_command(kind, data)
     let data_json = if data.is_object() { raw_json(data) } else { "{}" }
-    Request { command, request_type: move kind, data_json, id_json }
+    Request { command, request_type: move kind, data_json, id_json, batch_execution: execution, batch_index: index }
 }
 
 priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
-    if !batch { return Pending { queue: [request(d, false)?], out: "{\"op\":7,\"d\":" } }
+    if !batch { return Pending { queue: [request(d, false, .None, 0)?], out: "{\"op\":7,\"d\":" } }
     let id = request_id(d, false)?
+    let execution = 0u8
     if field(d, "executionType") is .Some(mode) {
         let .Some(n) = mode.as_i64() else { fail Error { code: 4004 } }
         if n < 0 || n > 2 { fail Error { code: 4005 } }
-        if n != 0 { fail Error { code: 4012 } }
+        execution = n.to_u8()
     }
-    if field(d, "variables").is_some() { fail Error { code: 4012 } }
+    if execution == 2 && field(d, "variables").is_some() { fail Error { code: 4012 } }
     let halt = false
     if field(d, "haltOnFailure") is .Some(h) {
         let .Some(b) = h.as_bool() else { fail Error { code: 4004 } }
@@ -99,41 +104,28 @@ priv fn pending(d: std.json.DocNode, batch: bool) -> Pending fails { Error } {
     let p = Pending { batch, halt, out: "{\"op\":9,\"d\":{\"requestId\":$id,\"results\":[" }
     if p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
     let cursor = list.elems()
-    let budget = 10000.0f64
+    let idx = 0u64
     while cursor.next(list) is .Some(node) {
-        let req = request(node, true)?
-        if req.command is .Sleep(ms) {
-            if ms > budget { req.command = .Invalid(.RequestFieldOutOfRange) }
-            else { budget -= ms }
-        }
+        let req = request(node, true, .Some(execution), idx)?
         p.queue.push(move req)
+        idx += 1
     }
     move p
 }
 
-/// Resolve protocol errors in sequence. Later commands never reach the engine
-/// after a failed result in a haltOnFailure batch.
+/// Advance a single request or batch one item at a time. Every item is
+/// dispatched to the engine so it supplies full validation and comments;
+/// later items never run after a failure in a haltOnFailure batch.
 priv fn advance(mut p: Pending, reply: Option<view Reply>) -> Action fails { Error } {
-    let answered = false
-    while p.at < p.queue.len() {
+    if p.at < p.queue.len() {
+        let .Some(result) = reply else { return .Dispatch }
         let req = p.queue[p.at]
-        let status: RequestStatus = match req.command {
-            .Unknown(_) => .UnknownRequestType
-            .Invalid(reason) => reason
-            .Sleep(_) if !p.batch => .UnsupportedRequestBatchExecutionType
-            _ => .Success
-        }
-        if status is .Success && (answered || reply.is_none()) { return .Dispatch }
         if p.at != 0 { p.out.push(",") }
-        let ok = if status is .Success {
-            let .Some(result) = reply else { fail Error { code: 4000 } }
-            if p.batch && result.status is .Success && result.data_json.len > MAX_BATCH_BYTES { fail Error { code: 1009 } }
-            answered = true
-            append_result(mut p.out, req, result)
-        } else { append_result(mut p.out, req, Reply { status }) }
+        if p.batch && result.status is .Success && result.data_json.len > MAX_BATCH_BYTES { fail Error { code: 1009 } }
+        let ok = append_result(mut p.out, req, result)
         if p.batch && p.out.len > MAX_BATCH_BYTES - 3 { fail Error { code: 1009 } }
         p.at += 1
-        if !ok && p.halt { break }
+        if !(!ok && p.halt) && p.at < p.queue.len() { return .Dispatch }
     }
     p.out.push(if p.batch { "]}}" } else { "}" })
     let bytes = text_frame(p.out)
@@ -141,11 +133,11 @@ priv fn advance(mut p: Pending, reply: Option<view Reply>) -> Action fails { Err
     .Write(move bytes)
 }
 
-test "RequestResponse preserves escaped ids, validates data and rejects unknown names" {
+test "RequestResponse preserves escaped ids, dispatches unknown names and rejects invalid data" {
     let s = ready()?
     assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"a\\\"b\"}}")? is .Dispatch
     let assert .Some(req) = s.request()
-    assert req.command is .GetVersion
+    assert req.command is .GetVersion && req.batch_execution.is_none()
     let assert .Write(bytes) = s.respond(Reply.version("linux", "example", ["GetVersion"]))
     let text = wire_text(bytes.view_of())?
     let doc = std.json.Doc.parse(text)?
@@ -153,44 +145,52 @@ test "RequestResponse preserves escaped ids, validates data and rejects unknown 
     assert op.as_u64() == .Some(7)
     assert text.contains("\"requestId\":\"a\\\"b\"") && text.contains("\"result\":true,\"code\":100")
     assert text.contains("\"availableRequests\":[\"GetVersion\"]")
-    let assert .Write(unknown) = send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"Missing\",\"requestId\":\"n\"}}")?
-    assert wire_text(unknown.view_of())?.contains("\"result\":false,\"code\":204")
+    assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"Missing\",\"requestId\":\"n\"}}")? is .Dispatch
+    let assert .Write(unknown) = s.respond(Reply.failure(.UnknownRequestType, "Unknown"))
+    assert wire_text(unknown.view_of())?.contains("\"result\":false,\"code\":204,\"comment\":\"Unknown\"")
     assert send(mut s, "{\"op\":6,\"d\":{\"requestType\":\"GetStats\",\"requestId\":\"s\"}}")? is .Dispatch
     let assert .Write(bad) = s.respond(Reply.success("{}},\"op\":5"))
     assert wire_text(bad.view_of())?.contains("\"result\":false,\"code\":702")
 }
 
-test "SerialRealtime halts at engine or protocol errors and retains item ids" {
+test "SerialRealtime, SerialFrame and Parallel batches respect haltOnFailure and item ids" {
     let s = ready()?
     let header = "{\"op\":8,\"d\":{\"requestId\":\"batch\",\"executionType\":0,\"haltOnFailure\":true,\"requests\":["
     let body = "{\"requestType\":\"StartRecord\",\"requestId\":\"item\"},{\"requestType\":\"StopRecord\"},{\"requestType\":\"StartStream\"}]}}"
     assert send(mut s, "$header$body")? is .Dispatch
     let assert .Some(first) = s.request()
-    assert first.command is .StartRecord
+    assert first.command is .StartRecord && first.batch_execution == .Some(0u8) && first.batch_index == 0
     assert s.respond(Reply {}) is .Dispatch
     let assert .Some(second) = s.request()
-    assert second.command is .StopRecord
+    assert second.command is .StopRecord && second.batch_index == 1
     let assert .Write(bytes) = s.respond(Reply.failure(.OutputNotRunning, "no \"output\""))
     let text = wire_text(bytes.view_of())?
     assert text.starts_with("{\"op\":9,\"d\":{\"requestId\":\"batch\",\"results\":[")
     assert text.contains("\"requestId\":\"item\"") && text.contains("\"code\":501") && !text.contains("StartStream")
     let _ = std.json.Doc.parse(text)?
-    let assert .Write(missing) = send(mut s, "$header{},$body")?
-    assert wire_text(missing.view_of())?.contains("\"code\":203")
-    assert s.request().is_none()
-    let no_halt = "{\"op\":8,\"d\":{\"requestId\":\"id\",\"requests\":[{\"requestType\":\"Missing\"},{\"requestType\":\"GetVersion\"}]}}"
+    let no_halt = "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":1,\"requests\":[{\"requestType\":\"Missing\"},{\"requestType\":\"GetVersion\"}]}}"
     assert send(mut s, no_halt)? is .Dispatch
+    let assert .Some(m) = s.request()
+    assert m.batch_execution == .Some(1u8) && m.batch_index == 0
+    assert s.respond(Reply.failure(.UnknownRequestType, "missing")) is .Dispatch
     let assert .Write(both) = s.respond(Reply {})
     let results = wire_text(both.view_of())?
     assert results.contains("\"code\":204") && results.contains("\"code\":100")
+    let parallel = "{\"op\":8,\"d\":{\"requestId\":\"p\",\"executionType\":2,\"requests\":[{\"requestType\":\"GetStats\"}]}}"
+    assert send(mut s, parallel)? is .Dispatch
+    let assert .Some(p_req) = s.request()
+    assert p_req.batch_execution == .Some(2u8)
+    assert s.respond(Reply {}) is .Write(_)
 }
 
-test "batch limits are checked before dispatch" {
+test "batch limits and unsupported features are checked before dispatch" {
     let s = ready()?
     let text = "{\"op\":8,\"d\":{\"requestId\":\"id\",\"requests\":[{}"
     for _ in 0..128u64 { text.push(",{}") }
     text.push("]}}")
     assert send(mut s, text)? is .Close { code: 4005, .. }
     let t = ready()?
-    assert send(mut t, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":1,\"requests\":[]}}")? is .Close { code: 4012, .. }
+    assert send(mut t, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":2,\"variables\":{\"a\":1},\"requests\":[]}}")? is .Close { code: 4012, .. }
+    let u = ready()?
+    assert send(mut u, "{\"op\":8,\"d\":{\"requestId\":\"id\",\"executionType\":3,\"requests\":[]}}")? is .Close { code: 4005, .. }
 }

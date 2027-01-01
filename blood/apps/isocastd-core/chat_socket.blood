@@ -1,0 +1,249 @@
+namespace isocastd_core
+
+priv struct FeedJob {
+    serial: u64 = 0, slot: u64 = 0, endpoint: str = "", site: str = "", channel: str = "",
+    eventsub: bool = false, cursor: Option<str> = .None,
+}
+
+priv enum FeedItem {
+    Joined, Row(chat.Event), Lost, Unconfirmed, Denied(str),
+    Page { cursor: Option<str>, interval: u64 },
+}
+
+priv struct FeedUpdate { serial: u64, item: FeedItem }
+
+priv struct FeedSession {
+    job: FeedJob, tx: ipc.Outbox, accept: str = "",
+    decoder: obsws.Framer = obsws.Framer.new(.Client, 65536),
+    irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
+    joined: bool = false, welcome: bool = false, asked: bool = false, heard: u64 = 0,
+    join_by: u64 = 0, closing: u64 = 0, end: FeedItem = .Lost,
+}
+
+priv fn feed_session(job: FeedJob) -> FeedSession fails { Fault } {
+    FeedSession { job: job.clone(), tx: ipc.Outbox.new(8192) ?? fail fault("chat send queue") }
+}
+
+// Losing even one moderation event invalidates a feed. On saturation
+// disconnect and resynchronize; never silently drop individual messages.
+priv fn feed_emit(bus: Outbound, wake: reactor.Waker, serial: u64, move item: FeedItem)
+    needs { reactor.Reactor } fails { Fault } {
+    if bus.events.try_send(FeedUpdate { serial, item }).is_err() { fail fault("chat receive queue full") }
+    reactor.Reactor.signal(wake) ?? ()
+}
+
+priv fn feed_mask() -> [u8; 4] needs { Host } {
+    let bytes = [0u8; 4]
+    Host.random(mut bytes)
+    bytes
+}
+
+priv fn feed_send(mut feed: FeedSession, opcode: u8, data: [u8]) needs { Host } fails { Fault } {
+    let frame = obsws.frame(true, opcode, data, .Some(feed_mask())) ?? fail fault("invalid chat frame")
+    feed.tx.try_push(frame) ?? fail fault("chat send queue full")
+}
+
+priv fn feed_close(mut feed: FeedSession, code: u16, reason: str) needs { Host } fails { Fault } {
+    let frame = obsws.close_frame(code, reason, .Some(feed_mask())) ?? fail fault("invalid close")
+    feed.tx.try_push(frame) ?? fail fault("chat send queue full")
+    feed.closing = micros()+250000
+}
+
+priv fn feed_open(mut feed: FeedSession) needs { Host } fails { Fault } {
+    feed.heard = micros()
+    feed.join_by = feed.heard+5000000
+    if feed.job.site == "twitch" && !feed.job.eventsub {
+        // Use the IRC client's channel validation, but send each command as
+        // a separate message, just as the anonymous web client does.
+        feed.irc.join(feed.job.channel) ?? fail fault("invalid Twitch channel")
+        let join = feed.irc.take_tx()
+        let guest = 10000u64+std.bytes.load_u32_le(feed_mask(), 0).to_u64()%90000
+        feed_send(mut feed, 1, "CAP REQ :twitch.tv/tags twitch.tv/commands")?
+        feed_send(mut feed, 1, "NICK justinfan$guest")?
+        feed_send(mut feed, 1, join[0..join.len()-2])?
+    } else if feed.job.site == "kick" {
+        let room = std.num.parse_u64(feed.job.channel) ?? 0
+        feed_send(mut feed, 1, chat.kick.build_subscribe(room))?
+    }
+}
+
+priv fn feed_tick(mut feed: FeedSession, now: u64) needs { Host } fails { Fault } {
+    if feed.closing != 0 {
+        if now >= feed.closing { fail fault("chat close timeout") }
+        return
+    }
+    if !feed.joined && now >= feed.join_by {
+        if feed.welcome { feed.end = .Unconfirmed }
+        feed_close(mut feed, 1000, "")?
+        return
+    }
+    let silence = now.saturating_sub(feed.heard)
+    if silence >= 75000000 { fail fault("chat timed out") }
+    if !feed.asked && silence >= 60000000 {
+        if feed.job.site == "twitch" && !feed.job.eventsub { feed_send(mut feed, 1, "PING :isocast")? }
+        else { feed_send(mut feed, 9, [])? }
+        feed.asked = true
+    }
+}
+
+priv fn feed_join(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker) needs { reactor.Reactor } fails { Fault } {
+    if !feed.joined {
+        feed_emit(bus, wake, feed.job.serial, .Joined)?
+        feed.joined = true
+    }
+}
+
+priv fn feed_irc(mut feed: FeedSession, text: str, bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    for line in text.split_views("\r\n") {
+        if line.len == 0 || line.len > 16384 { continue }
+        feed.irc.on_recv(line)
+        feed.irc.on_recv("\r\n")
+        while feed.irc.poll_event() is .Some(entry) {
+            match entry {
+                .Welcome => { feed.welcome = true },
+                .Joined(name) => { if name == feed.job.channel { feed_join(mut feed, bus, wake)? } },
+                .Suspended(name) => {
+                    if name == feed.job.channel {
+                        feed.end = .Denied("Twitch suspended the channel")
+                        feed_close(mut feed, 1000, "")?
+                        return
+                    }
+                },
+                .Event(event) => {
+                    if feed.joined && event.header().channel.to_owned().ascii_lower_str() == feed.job.channel {
+                        feed_emit(bus, wake, feed.job.serial, .Row(event))?
+                    }
+                },
+                .Gap | .Reconnect => { feed_close(mut feed, 1000, "")?; return },
+                _ => {},
+            }
+        }
+        let pong = feed.irc.take_tx()
+        if !pong.is_empty() { feed_send(mut feed, 1, pong[0..pong.len()-2])? }
+    }
+}
+
+priv fn feed_page(mut feed: FeedSession, data: [u8], bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let page = chat.youtube.parse_live_chat_response(data, feed.job.channel, Host.wall()) ?? fail fault("invalid live chat response")
+    feed_join(mut feed, bus, wake)?
+    for row in page.events { feed_emit(bus, wake, feed.job.serial, .Row(row.clone()))? }
+    if feed.accept.is_empty() { feed.end = .Page { cursor: page.next_page_token.clone(), interval: page.poll_interval_ms } }
+}
+
+priv fn feed_text(mut feed: FeedSession, text: str, bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    if feed.job.site == "youtube" { feed_page(mut feed, text, bus, wake)?; return }
+    if feed.job.site == "kick" {
+        match chat.kick.parse_frame(text, feed.job.channel, Host.wall()) {
+            .Ping => feed_send(mut feed, 1, chat.kick.build_pong())?,
+            .Subscribed => feed_join(mut feed, bus, wake)?,
+            .Event(event) => {
+                feed_join(mut feed, bus, wake)?
+                feed_emit(bus, wake, feed.job.serial, .Row(event))?
+            },
+            _ => {},
+        }
+        return
+    }
+    if !feed.job.eventsub { feed_irc(mut feed, text, bus, wake)?; return }
+    let frame = chat.twitch.parse_eventsub(text, Host.wall()) ?? return
+    match frame {
+        .Notification(event) => {
+            if event.header().channel.to_owned().ascii_lower_str() != feed.job.channel { return }
+            feed_join(mut feed, bus, wake)?
+            feed_emit(bus, wake, feed.job.serial, .Row(event))?
+        },
+        .Welcome { .. } => {},
+        .Revocation { .. } => { feed.end = .Denied("Renew Twitch chat access"); feed_close(mut feed, 1000, "")? },
+        .Reconnect { .. } => feed_close(mut feed, 1000, "")?,
+        _ => {},
+    }
+}
+
+priv fn feed_frames(mut feed: FeedSession, bytes: [u8], bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let at = 0u64
+    while at < bytes.len && feed.closing == 0 {
+        let n = 0u64
+        let msg = feed.decoder.read(bytes[at..], mut n) catch { e => { feed_close(mut feed, e.code, "")?; return } }
+        at += n
+        let .Some(frame) = msg else { continue }
+        feed.heard = micros()
+        feed.asked = false
+        match frame {
+            .Ping(data) => feed_send(mut feed, 10, data)?,
+            .Close { code, reason } => feed_close(mut feed, code, reason)?,
+            .Text(text) => feed_text(mut feed, text, bus, wake)?,
+            .Pong(_) | .Binary(_) => {},
+        }
+    }
+}
+
+priv fn feed_request(mut feed: FeedSession, target: WebTarget) -> str needs { Host } fails { Fault } {
+    let path = target.path.clone()
+    let headers = "Connection: close\r\n"
+    if target.websocket {
+        let nonce = [0u8; 16]
+        Host.random(mut nonce)
+        let key = std.enc.base64_str(nonce, .Standard)
+        feed.accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+        headers = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n"
+    } else {
+        if feed.job.site != "youtube" { fail fault("expected a WebSocket endpoint") }
+        let query = chat.youtube.build_list_query(feed.job.channel, feed.job.cursor, 200) ?? fail fault("invalid live chat ID")
+        path.push(if path.contains("?") { "&" } else { "?" })
+        path.push(query)
+    }
+    "GET $path HTTP/1.1\r\nHost: ${target.authority}\r\n${headers}\r\n"
+}
+
+priv fn feed_read(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    let target = web_target(feed.job.endpoint)?
+    let request = feed_request(mut feed, target)?
+    let r = web_exchange(bus, wake, target, request, mut feed)?
+    if !target.websocket && r.status == 200 { feed_page(mut feed, r.body, bus, wake)? }
+}
+
+priv fn read_one_feed(bus: Outbound, wake: reactor.Waker, job: FeedJob)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    if web_cancelled(bus, job) { return }
+    let end = FeedItem.Lost
+    if (try feed_session(job)) is .Ok(feed) {
+        if (try feed_read(mut feed, bus, wake)).is_err() && feed.closing == 0 { feed.end = .Lost }
+        end = feed.end.clone()
+    }
+    // Only a worker may wait for space. Closing the channel interrupts it.
+    if !web_cancelled(bus, job) {
+        let _ = bus.events.send(FeedUpdate { serial: job.serial, item: end })
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+// Slots are assigned from the bottom up. Start the next receiver only after
+// this one has its first job. An idle profile has just one parked receiver.
+priv fn feed_worker(bus: Outbound, wake: reactor.Waker, slot: u64)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    let first = pipes[slot].jobs.recv() ?? return
+    scope {
+        let next = fork { if slot+1 < bus.feeds.len() { feed_worker(bus, wake, slot+1) } }
+        read_one_feed(bus, wake, first)
+        while (try pipes[slot].jobs.recv()) is .Ok(job) { read_one_feed(bus, wake, job) }
+        next.join_ok()
+    }
+}
+
+test "upgrade requires a matching accept, Upgrade and Connection, no extensions" {
+    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: abc\r\n"
+    let r = WebResponse { limit: 0 }
+    let used = web_head(mut r, "${head}\r\n\x01\x02", "abc")?
+    assert used == head.len()+2 && r.status == 101
+    for h in [head.replace("abc", "bad"), head.replace("101", "302"), head.replace("UpGrade", "other"),
+        head.replace("WebSocket", "http"), "${head}Sec-WebSocket-Accept: abc\r\n", "${head}Sec-WebSocket-Extensions: deflate\r\n"] {
+        let reply = WebResponse { limit: 0 }
+        assert (try web_head(mut reply, "${h}\r\n", "abc")).is_err()
+    }
+}

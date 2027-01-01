@@ -444,6 +444,13 @@ run_track() {
       rm -f "$dir/pkg/workspace.blood"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/apps/isocast-ui" "$dir/apps/isocast-ui"
+      commit=${ISOCAST_BUILD_COMMIT:-unknown}
+      case "$commit" in *[!A-Za-z0-9._+-]*) die "invalid ISOCAST_BUILD_COMMIT" ;; esac
+      [ "${#commit}" -le 64 ] || die "build commit too long for Hello"
+      if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
+        die "release requires ISOCAST_BUILD_COMMIT"
+      fi
+      printf 'namespace isocast_ui\npub const BUILD_COMMIT: str = "%s"\n' "$commit" > "$dir/apps/isocast-ui/build.blood"
       printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"
       if [ -f "$BLOOD_DIR/apps/isocast-ui/package.lock" ]; then
         cp "$BLOOD_DIR/apps/isocast-ui/package.lock" "$dir/package.lock"
@@ -672,7 +679,7 @@ run_track() {
       dir="$SCRATCH/ctl-ws"
       mkdir -p "$dir/pkg/isocast" "$dir/ctl"
       cp -R "$BLOOD_DIR/pkg/tlsx" "$BLOOD_DIR/pkg/secrets" "$dir/pkg/"
-      cp -R "$BLOOD_DIR/pkg/isocast/remote" "$dir/pkg/isocast/"
+      cp -R "$BLOOD_DIR/pkg/isocast/remote" "$BLOOD_DIR/pkg/isocast/handoff" "$dir/pkg/isocast/"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/ctl/native" "$BLOOD_DIR/ctl/"*.blood "$dir/ctl/"
       cp "$BLOOD_DIR/ctl/package.lock" "$dir/package.lock"
@@ -773,7 +780,36 @@ run_track() {
         fi
         "$py" "$BLOOD_DIR/mcp/gen_openrpc.py" --check
       fi
-      run_simple_bin mcp "$BLOOD_DIR/mcp" isocast_mcp.main "isocast-mcp$EXE" z libsystem
+      echo "==> [mcp]"
+      dir="$SCRATCH/mcp-ws"
+      rm -rf "$dir"
+      mkdir -p "$dir/pkg/isocast" "$dir/mcp"
+      cp -R "$BLOOD_DIR/pkg/isocast/handoff" "$dir/pkg/isocast/"
+      cp -R "$BLOOD_DIR/mcp/native" "$BLOOD_DIR/mcp/"*.blood "$dir/mcp/"
+      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "mcp"] }\n' > "$dir/workspace.blood"
+      (
+        cd "$dir"
+        commit=${ISOCAST_BUILD_COMMIT:-unknown}
+        case "$commit" in *[!A-Za-z0-9._+-]*) die "invalid ISOCAST_BUILD_COMMIT" ;; esac
+        [ "${#commit}" -le 64 ] || die "build commit too long for Hello"
+        if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
+          die "release requires ISOCAST_BUILD_COMMIT"
+        fi
+        printf 'namespace isocast_mcp\npriv const BUILD_COMMIT: str = "%s"\n' "$commit" > mcp/build.blood
+        "$BLOOD" --all-errors load .
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" --all-errors check isocast_mcp
+          "$BLOOD" lint --dead --entry isocast_mcp.main
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast_mcp
+        fi
+        "$BLOOD" build --release --opt "${BLOOD_OPT:-z}" --lto "${BLOOD_LTO:-full}" isocast_mcp.main -o "$dir/isocast-mcp$EXE"
+      )
+      finalize_bin "$dir/isocast-mcp$EXE" libsystem
+      install_file "$dir/isocast-mcp$EXE" 0755 "${OUT_DIR:-$BLOOD_DIR/mcp/out}"
+      echo "  built ${OUT_DIR:-$BLOOD_DIR/mcp/out}/isocast-mcp$EXE ($(wc -c < "${OUT_DIR:-$BLOOD_DIR/mcp/out}/isocast-mcp$EXE" | tr -d ' ') bytes)"
+      note_ran mcp
       ;;
     deck)
       if [ "$IS_WIN" -eq 1 ]; then

@@ -659,6 +659,7 @@ try {
                 New-Item -ItemType Directory -Force -Path $app, "$ws\pkg\isocast", "$ws\pkg\secrets" | Out-Null
                 Copy-Item -LiteralPath "$BloodDir\pkg\tlsx" -Destination "$ws\pkg\tlsx" -Recurse
                 Copy-Item -LiteralPath "$BloodDir\pkg\isocast\remote" -Destination "$ws\pkg\isocast\remote" -Recurse
+                Copy-Item -LiteralPath "$BloodDir\pkg\isocast\handoff" -Destination "$ws\pkg\isocast\handoff" -Recurse
                 Copy-Item -Path "$BloodDir\pkg\secrets\*.blood" -Destination "$ws\pkg\secrets"
                 Copy-Item -LiteralPath "$BloodDir\pkg\secrets\wincred" -Destination "$ws\pkg\secrets\wincred" -Recurse
                 Copy-Item -Path "$dir\*.blood" -Destination $app
@@ -719,15 +720,29 @@ try {
                 $dst = if ($OutDir) { $OutDir } else { Join-Path $dir 'out' }
                 $built = Join-Path (Join-Path $scratch 'mcp') 'isocast-mcp.exe'
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $built) | Out-Null
-                Push-Location -LiteralPath $dir
+                $ws = Join-Path $scratch 'mcp-ws'
+                $app = Join-Path $ws 'mcp'
+                New-Item -ItemType Directory -Force -Path $app, "$ws\pkg\isocast" | Out-Null
+                Copy-Item -LiteralPath "$BloodDir\pkg\isocast\handoff" -Destination "$ws\pkg\isocast\handoff" -Recurse
+                Copy-Item -Path "$dir\*.blood" -Destination $app
+                Copy-Item -LiteralPath "$dir\native" -Destination "$app\native" -Recurse
+                [IO.File]::WriteAllText("$ws\workspace.blood", 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "mcp"] }' + "`n")
+                $commit = if ($env:ISOCAST_BUILD_COMMIT) { $env:ISOCAST_BUILD_COMMIT } else { 'unknown' }
+                if ($commit -cnotmatch '\A[A-Za-z0-9._+-]{1,64}\z' -or
+                    ($commit -eq 'unknown' -and ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION))) {
+                    throw 'Invalid or missing ISOCAST_BUILD_COMMIT for Hello'
+                }
+                $stamp = "namespace isocast_mcp`npriv const BUILD_COMMIT: str = `"$commit`"`n"
+                [IO.File]::WriteAllText("$app\build.blood", $stamp, [Text.Encoding]::ASCII)
+                Push-Location -LiteralPath $ws
                 try {
                     Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'load', '.') -Label 'mcp load'
                     if ($Check) {
-                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', '.') -Label 'mcp check'
+                        Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, '--all-errors', 'check', 'isocast_mcp') -Label 'mcp check'
                         Invoke-Native -Exe $bloodExe -Arguments @('--db', $db, 'lint', '--dead', '--entry', 'isocast_mcp.main') -Label 'mcp lint'
                     }
                     if ($Test) {
-                        Invoke-BloodTest -Db $db -ExtraArgs @('.') -Label 'mcp test'
+                        Invoke-BloodTest -Db $db -ExtraArgs @('isocast_mcp') -Label 'mcp test'
                     }
                     Invoke-Native -Exe $bloodExe -Arguments @(
                         '--db', $db, 'build', '--release', '--opt', $opt, '--lto', $lto,

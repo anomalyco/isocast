@@ -73,6 +73,13 @@ priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup)
         if allowed != setup.raw && (c.session.is_some() || is_streaming(c)) { fail wrong("stop outputs before changing setup") }
     }
     if c.revision == std.u64.MAX { fail wrong("revision: exhausted") }
+    // Verify the serialized setup can be read back with the strict parser
+    // (size <= 4 MiB, no duplicate keys, depth/container limits) before any
+    // state change so neither the media worker nor a restart can fail on it.
+    let json = isocast.proto.setup_json(setup)
+    if json.len() > 4194304 { fail isocast.proto.invalid("setup: maximum size 4 MiB") }
+    let parsed = isocast.proto.parse_setup(json)?
+    isocast.proto.check_setup_numbers(parsed.raw)?
     if c.setup.stream.server != setup.stream.server || c.setup.stream.service != setup.stream.service ||
         c.setup.stream.destinations != setup.stream.destinations { c.keys = [] }
     c.revision += 1
@@ -89,7 +96,7 @@ priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup)
     if is_streaming(c) && !c.vod && c.setup.stream.service == "twitch" && (c.setup.sources.any { src => !src.vod }) {
         emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("Excluded audio IS going into the VOD until the next stream start"))]))
     }
-    out.effects.push(.SaveSetupAtomic { revision: c.revision, json: isocast.proto.setup_json(setup) })
+    out.effects.push(.SaveSetupAtomic { revision: c.revision, json })
     out.effects.push(.ReconfigureEngine(setup.clone()))
     emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
 }
@@ -109,6 +116,20 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     let next = isocast.proto.from_setup(doc)?
     let problems = isocast.proto.validate_edit(if saved { next } else { c.setup }, next)
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
+    if !apply {
+        let json = isocast.proto.setup_json(next)
+        if json.len() > 4194304 {
+            problems.push(isocast.proto.Problem { path: "setup", severity: "error", message: "setup: maximum size 4 MiB", fix: "reduce setup size below 4 MiB" })
+        } else {
+            let round = try {
+                let parsed = isocast.proto.parse_setup(json)?
+                isocast.proto.check_setup_numbers(parsed.raw)?
+            }
+            if round is .Err(e) {
+                problems.push(isocast.proto.Problem { path: "setup", severity: "error", message: e.message.clone(), fix: e.message })
+            }
+        }
+    }
     let changes = isocast.proto.diff(c.setup, next)
     if !apply { return isocast.proto.plan_result(next, c.revision, changes, problems) }
     isocast.proto.authorize_change(caller, c.setup, next)?
@@ -315,4 +336,47 @@ test "live keyed media edits preserve the open input regardless of id order" {
     let files = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","files":["b.mov"]}]}"#)?
     let swapped = isocast.proto.setup_patch(c.setup.raw, files)
     assert (try apply_document(mut c, mut out, local, swapped, false)).is_err()
+}
+
+test "install refuses setups that fail strict read-back or exceed 4 MiB" {
+    let c = example()?
+    let out = outcome()
+    let local = isocast.proto.Caller.LocalPerson { by: "local" }
+    // Duplicate key injected into a raw DOM must not install or emit SaveSetupAtomic.
+    let dup = std.json.Value.parse(r##"{"version":1,"name":"a","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#fff","color":"#000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    assert (try apply_document(mut c, mut out, local, dup, false)).is_err()
+    assert c.revision == 0 && out.effects.is_empty()
+    assert (try apply_saved(mut c, mut out, local, dup, false)).is_err()
+    assert c.revision == 0 && out.effects.is_empty()
+    // Setup exceeding 4 MiB must be refused before changing controller state.
+    let big = "a".repeat(900000)
+    let sources = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
+    for k in 0..5u64 {
+        sources.push(isocast.proto.object([
+            ("id", isocast.proto.string("t$k")),
+            ("kind", isocast.proto.string("text")),
+            ("text", isocast.proto.string(big)),
+        ]))
+    }
+    let huge = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("sources", isocast.proto.array(sources))]))
+    assert (try apply_document(mut c, mut out, local, huge, false)) is .Err(e) && e.message.contains("4 MiB")
+    assert c.revision == 0 && out.effects.is_empty()
+    // Inline setup on start passes through install too.
+    let start_out = call(mut c, "start", isocast.proto.object([("setup", huge)]), 0)
+    assert start_out.reply is .Immediate(msg) && msg.contains("4 MiB")
+    assert c.revision == 0 && c.session.is_none()
+    // Integers outside TOML's signed 64-bit range must be refused; i64::MAX must pass.
+    for bad_int in ["9223372036854775808", "-9223372036854775809", "18446744073709551615"] {
+        let tone_bad = isocast.proto.parse_json("{\"sources\":[{\"id\":\"t-bad\",\"kind\":\"tone\",\"frequency\":$bad_int}]}")?
+        let doc_t = isocast.proto.setup_patch(c.setup.raw, tone_bad)
+        assert (try apply_document(mut c, mut out, local, doc_t, false)) is .Err(e) && e.message.contains("signed 64-bit")
+        assert c.revision == 0 && out.effects.is_empty()
+        let text_bad = isocast.proto.parse_json("{\"sources\":[{\"id\":\"x-bad\",\"kind\":\"text\",\"data\":{\"n\":$bad_int}}]}")?
+        let doc_x = isocast.proto.setup_patch(c.setup.raw, text_bad)
+        assert (try apply_document(mut c, mut out, local, doc_x, false)) is .Err(e2) && e2.message.contains("signed 64-bit")
+        assert c.revision == 0 && out.effects.is_empty()
+    }
+    let ok_max = isocast.proto.parse_json("{\"sources\":[{\"id\":\"x-ok\",\"kind\":\"text\",\"data\":{\"n\":9223372036854775807}}]}")?
+    let _ = apply_document(mut c, mut out, local, isocast.proto.setup_patch(c.setup.raw, ok_max), false)?
+    assert c.revision == 1
 }

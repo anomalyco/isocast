@@ -135,16 +135,272 @@ priv fn engine_event(mut m: Model, mut out: Vec<Cmd>, what: str) {
     else if (try std.text.strip_prefix(what, "down ")) is .Ok(why) { m.engine = .Down; m.engine_why = why; m.replacing = false }
 }
 
-/// An engine left running by another version makes way for the one in this app, once,
-/// and only when nothing is recording or live.
+priv fn running_build(m: Model) -> Option<isocast.handoff.BuildIdentity> {
+    if !m.build.is_object() { return .None }
+    let version = isocast.proto.text(m.build, "version", "")
+    let commit = isocast.proto.text(m.build, "commit", "")
+    if version.is_empty() && commit.is_empty() { return .None }
+    .Some(isocast.handoff.BuildIdentity {
+        version,
+        commit,
+        provenance: isocast.proto.text(m.build, "provenance", ""),
+    })
+}
+
+priv fn developer_enabled(m: Model) -> bool {
+    isocast.proto.flag(isocast.proto.get(m.raw, "developer"), "enabled", false)
+}
+
+priv fn set_handoff_notice(mut m: Model, pending: Option<isocast.handoff.PendingUpdate>, warning: str) {
+    m.handoff_warning = warning.clone()
+    if isocast.handoff.format_app_notice(pending, warning, developer_enabled(m)) is .Some(n) {
+        m.handoff_notice = n.message
+    }
+}
+
+/// Normalize macOS `/private/tmp` and `/private/var` symlink prefixes so a
+/// pure reducer can compare canonical helper and daemon paths without Fs I/O.
+priv fn normalize_exec_path(path: str) -> str {
+    if path.starts_with("/private/tmp/") { return path[8..path.len()].clone() }
+    if path.starts_with("/private/var/") { return path[8..path.len()].clone() }
+    path.clone()
+}
+
+/// Minimum pause after a busy `shutdown_if_idle` refusal before retrying
+/// automatic handoff, matching Rust's 15 s cadence for invisible work (`tune`).
+priv const HANDOFF_RETRY_MS: u64 = 15000
+
+priv fn vcam_state_active(v: std.json.Value) -> bool {
+    let st = isocast.proto.text(v, "state", "")
+    st == "starting" || st == "running" || st == "stopping"
+}
+
+priv fn stream_state_active(v: std.json.Value) -> bool {
+    let st = isocast.proto.text(v, "state", "")
+    st == "live" || st == "connecting" || st == "reconnecting" || st == "ending"
+}
+
+priv fn handoff_virtual_camera_active(m: Model) -> bool {
+    let in_status = isocast.proto.get(m.status_raw, "virtual_camera")
+    if in_status.is_object() { return vcam_state_active(in_status) }
+    vcam_state_active(m.told("virtual_camera_status"))
+}
+
+priv fn handoff_ui_busy(m: Model) -> bool {
+    if m.busy() || m.rec is .Stopping || m.replay_running || !m.cues.is_empty() || saving(m) {
+        return true
+    }
+    if handoff_virtual_camera_active(m) { return true }
+    if m.status_raw.is_object() {
+        let st = isocast.proto.text(m.status_raw, "state", "")
+        if !st.is_empty() && st != "idle" { return true }
+        if stream_state_active(isocast.proto.get(m.status_raw, "stream")) { return true }
+        if isocast.proto.text(isocast.proto.get(m.status_raw, "replay"), "state", "") == "running" { return true }
+        for c in isocast.proto.items(isocast.proto.get(m.status_raw, "canvases")) {
+            if stream_state_active(isocast.proto.get(c, "stream")) { return true }
+            if isocast.proto.text(isocast.proto.get(c, "replay"), "state", "") == "running" { return true }
+        }
+    }
+    false
+}
+
+priv fn handoff_try_retry(mut m: Model, mut out: Vec<Cmd>) {
+    // Re-check the bundled engine identity on retry after the 15 s cooldown so
+    // an app moved or removed while busy never stops an engine it cannot restart.
+    if m.handoff_retry_idle && !m.replacing && !m.handoff_pending && m.connected &&
+        m.now_ms >= m.handoff_retry_after_ms && !handoff_ui_busy(m) {
+        m.handoff_retry_idle = false
+        m.handoff_retry_after_ms = 0
+        m.handoff_pending = true
+        m.installed_ready = false
+        m.installed_line = ""
+        out.push(.Identity)
+    }
+}
+
+pub fn handoff_on_clock(mut m: Model, mut out: Vec<Cmd>) {
+    handoff_try_retry(mut m, mut out)
+}
+
+pub fn handoff_on_hello(mut m: Model, mut out: Vec<Cmd>) {
+    if m.compared { return }
+    let scope = isocast.handoff.Scope { is_remote: m.remote_engine, explicit_socket: m.explicit_endpoint }
+    if !isocast.handoff.should_reconcile(scope) {
+        m.compared = true
+        return
+    }
+    let .Some(running) = running_build(m) else {
+        m.compared = true
+        return
+    }
+    if isocast.handoff.same_local_build(VERSION, BUILD_COMMIT, running) {
+        m.compared = true
+        m.handoff_pending = false
+        m.handoff_retry_idle = false
+        m.handoff_retry_after_ms = 0
+        m.replaced_once = false
+        m.handoff_warning = ""
+        m.handoff_notice = ""
+        return
+    }
+    m.compared = true
+    if m.replaced_once {
+        m.handoff_pending = false
+        match isocast.handoff.check_replacement_build(VERSION, BUILD_COMMIT, running) {
+            .Match => {},
+            .KeepWarn(w) => set_handoff_notice(mut m, .None, w),
+            .Fail(msg) => m.problem = msg,
+        }
+        return
+    }
+    m.handoff_pending = true
+    out.push(.Identity)
+}
+
+pub fn handoff_on_status(mut m: Model, mut out: Vec<Cmd>) {
+    if m.handoff_pending && m.installed_ready {
+        try_finish_handoff(mut m, mut out)
+        return
+    }
+    handoff_try_retry(mut m, mut out)
+}
+
+priv fn parse_installed_probe(line: str) -> (Result<str, str>, Option<str>) {
+    let .Ok(obj) = (try isocast.proto.parse_json(line)) else {
+        return (.Err("installed engine did not report a valid build"), .None)
+    }
+    if !obj.is_object() {
+        return (.Err("installed engine did not report a valid build"), .None)
+    }
+    let err = isocast.proto.text(obj, "error", "")
+    if !err.is_empty() {
+        let reason = match err {
+            "missing" => isocast.handoff.MISSING_BINARY_REASON,
+            "timeout" => "installed engine did not report its build",
+            "failed" => "installed engine does not report its build",
+            _ => "installed engine did not report a valid build",
+        }
+        return (.Err(reason), .None)
+    }
+    let build_v = isocast.proto.get(obj, "build")
+    let src = if build_v.is_object() { build_v } else { obj }
+    let ver = isocast.proto.text(src, "version", "")
+    let com = isocast.proto.text(src, "commit", "")
+    if ver.is_empty() || com.is_empty() {
+        return (.Err("installed engine did not report a valid build"), .None)
+    }
+    let probed = isocast.handoff.BuildIdentity {
+        version: ver,
+        commit: com,
+        provenance: isocast.proto.text(src, "provenance", ""),
+    }
+    if isocast.handoff.check_installed_identity(VERSION, BUILD_COMMIT, probed) is .Err(msg) {
+        return (.Err(msg), .None)
+    }
+    let path = normalize_exec_path(isocast.proto.text(obj, "path", ""))
+    let bb = isocast.proto.text(obj, "bundle_build", "")
+    let bundled: Option<str> = if bb.is_empty() { .None } else { .Some(bb) }
+    (.Ok(path), bundled)
+}
+
+priv fn try_finish_handoff(mut m: Model, mut out: Vec<Cmd>) {
+    if !m.handoff_pending || !m.installed_ready || m.replacing || m.status_raw.is_null() { return }
+    let .Some(running) = running_build(m) else {
+        m.handoff_pending = false
+        return
+    }
+    let (installed_canon, bundled_build) = parse_installed_probe(m.installed_line)
+    let daemon = isocast.proto.get(m.status_raw, "daemon")
+    let daemon_build = isocast.proto.text(daemon, "build", "")
+    let daemon_exec = normalize_exec_path(isocast.proto.text(daemon, "executable", ""))
+    let daemon_exec_opt: Option<str> = if daemon_exec.is_empty() { .None } else { .Some(daemon_exec) }
+    match isocast.handoff.evaluate_mismatch(
+        VERSION,
+        BUILD_COMMIT,
+        running,
+        installed_canon,
+        daemon_build,
+        daemon_exec_opt,
+        bundled_build,
+    ) {
+        .Keep => m.handoff_pending = false,
+        .KeepWarn(w) => {
+            m.handoff_pending = false
+            set_handoff_notice(mut m, .None, w)
+        },
+        .TryStop { automatic_in_app } => {
+            // Keep connected/engine untouched until the engine accepts shutdown;
+            // a busy refusal must not interrupt projectors, monitors or hotkeys.
+            m.handoff_auto = automatic_in_app
+            m.handoff_pending = false
+            m.replacing = true
+            call(mut m, mut out, "shutdown_if_idle", no_params())
+        },
+    }
+}
+
+/// An engine left running by another version makes way for the one in this app,
+/// verified against our own build identity and only when idle.
 priv fn compare_builds(mut m: Model, mut out: Vec<Cmd>, line: str) {
-    let mine = isocast.proto.parse_json(line) ?? return
-    if !m.connected || m.replacing || m.busy() || saving(m) { return }
-    if (["version", "commit", "provenance"].all { k => isocast.proto.text(mine, k, "") == isocast.proto.text(m.build, k, "") }) { return }
-    call(mut m, mut out, "shutdown_if_idle", no_params())
-    m.replacing = true
+    if !m.handoff_pending || m.replacing { return }
+    m.installed_line = line.clone()
+    m.installed_ready = true
+    try_finish_handoff(mut m, mut out)
+}
+
+pub fn handoff_on_shutdown_accepted(mut m: Model) {
+    if !m.replacing { return }
+    m.handoff_pending = false
+    m.handoff_retry_idle = false
+    m.handoff_retry_after_ms = 0
+    m.replaced_once = true
     m.connected = false
     m.engine = .Starting
+}
+
+pub fn handoff_on_shutdown_error(mut m: Model, code: i64, msg: str) {
+    let .Some(running) = running_build(m) else {
+        m.replacing = false
+        m.handoff_pending = false
+        return
+    }
+    let outcome = isocast.handoff.RpcOutcome { ok: false, is_rpc_error: true, code, message: msg.clone() }
+    match isocast.handoff.classify_shutdown_reply(VERSION, BUILD_COMMIT, running, outcome) {
+        .Replace { .. } => {
+            // Another client won the shutdown race; mark stopping and wait for EOF.
+            m.handoff_pending = false
+            m.handoff_retry_idle = false
+            m.handoff_retry_after_ms = 0
+            m.replaced_once = true
+            m.connected = false
+            m.engine = .Starting
+        },
+        .Busy(activity) => {
+            m.replacing = false
+            m.handoff_pending = false
+            m.replaced_once = false
+            // Retry after 15 s once idle only when automatic_in_app promised it.
+            m.handoff_retry_idle = m.handoff_auto
+            m.handoff_retry_after_ms = if m.handoff_auto { m.now_ms.saturating_add(HANDOFF_RETRY_MS) } else { 0 }
+            let (pending, warning) = isocast.handoff.build_pending_update(
+                VERSION,
+                BUILD_COMMIT,
+                running,
+                activity,
+                m.handoff_auto,
+            )
+            set_handoff_notice(mut m, .Some(pending), warning)
+        },
+        .Keep => {
+            m.replacing = false
+            m.handoff_pending = false
+        },
+        .Fail(why) => {
+            m.replacing = false
+            m.handoff_pending = false
+            m.note = "shutdown_if_idle: $why"
+        },
+    }
 }
 
 /// How soon after it last came up an engine that goes away counts as one that keeps falling over.
@@ -155,8 +411,10 @@ pub const STEADY_MS: u64 = 20000
 pub fn lose_engine(mut m: Model) -> bool {
     let running = m.recording() || m.rec is .Starting | .Stopping
     let live = m.on_air()
-    let again = m.replacing || m.up_ms == 0 || m.now_ms.saturating_sub(m.up_ms) >= STEADY_MS
-    if !m.replacing && (running || live) { m.problem = "The engine stopped ${if running { "during a recording" } else { "while live" }}" }
+    let handoff = m.replacing || m.handoff_pending
+    if m.replacing { m.replaced_once = true }
+    let again = handoff || m.up_ms == 0 || m.now_ms.saturating_sub(m.up_ms) >= STEADY_MS
+    if !handoff && (running || live) { m.problem = "The engine stopped ${if running { "during a recording" } else { "while live" }}" }
     if m.leaving_app is .Stopping | .Asking { m.leaving_app = .None }
     m.pending.clear()
     m.edits.clear()
@@ -165,6 +423,16 @@ pub fn lose_engine(mut m: Model) -> bool {
     if m.wiz.starting { m.wiz.starting = false; m.wiz.failed = "The engine stopped. Start again" }
     learn(mut m, "hotkeys_get", .Null)
     m.replacing = false
+    m.handoff_pending = false
+    m.handoff_retry_idle = false
+    m.handoff_retry_after_ms = 0
+    m.compared = false
+    m.installed_ready = false
+    m.installed_line = ""
+    m.status_raw = .Null
+    m.handoff_warning = ""
+    m.handoff_notice = ""
+    if !handoff { m.replaced_once = false }
     m.connected = false
     m.engine = if again { .Starting } else { .Down }
     m.engine_why = if again { "" } else { "It stopped soon after it started" }
@@ -288,24 +556,96 @@ test "an engine that goes away is started again, unless it only just came up" {
     assert !lose_engine(mut m) && m.engine is .Down && !m.engine_why.is_empty()
 }
 
-test "an idle engine from another version makes way once, and one with a show running stays" {
-    let mine = "identity {\"version\":\"2\",\"commit\":\"b\",\"provenance\":\"r\"}"
+test "an idle engine makes way once, busy warns and auto-retries when promised, concurrent shutdown waits, and explicit/remote stay put" {
+    let mine = "identity {\"build\":{\"version\":\"$VERSION\",\"commit\":\"$BUILD_COMMIT\",\"provenance\":\"dev\"},\"path\":\"/bin/isocastd\"}"
+    let bundle_mine = "identity {\"build\":{\"version\":\"$VERSION\",\"commit\":\"$BUILD_COMMIT\",\"provenance\":\"release\"},\"path\":\"/Applications/Isocast.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine\",\"bundle_build\":\"200\"}"
+    let old_hello = "{\"version\":\"$VERSION\",\"commit\":\"1111111111111111111111111111111111111111\",\"provenance\":\"dev\"}"
+    let idle_status = isocast.proto.parse_json("{\"state\":\"idle\",\"daemon\":{\"version\":\"$VERSION\",\"build\":\"unknown\",\"commit\":\"1111111111111111111111111111111111111111\",\"executable\":\"/bin/isocastd\",\"pid\":10}}")?
+    let bundle_busy = isocast.proto.parse_json("{\"state\":\"recording\",\"session\":\"s1\",\"daemon\":{\"version\":\"$VERSION\",\"build\":\"100\",\"commit\":\"1111111111111111111111111111111111111111\",\"executable\":\"/Applications/Isocast.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine\",\"pid\":10}}")?
+
+    // 1. Outdated macOS bundle engine refuses while recording without disconnecting,
+    // waits 15 s and respects virtual camera busy state, re-checks identity, and only
+    // marks disconnected once shutdown_if_idle is accepted.
     let m = live_model()
-    m.build = isocast.proto.parse_json("{\"version\":\"1\",\"commit\":\"a\",\"provenance\":\"r\"}")?
     m.rec = .Recording
-    assert update(mut m, .Desktop(mine.clone())).is_empty() && m.connected
-    m.rec = .Idle
-    let asked = update(mut m, .Desktop(mine.clone()))
-    assert call_of(asked, "shutdown_if_idle") && !m.connected && m.engine is .Starting
+    m.build = isocast.proto.parse_json(old_hello)?
+    let out1: Vec<Cmd> = []
+    handoff_on_hello(mut m, mut out1)
+    assert out1.len() == 1 && out1[0] is .Identity && m.handoff_pending
+    m.status_raw = bundle_busy
+    let asked = update(mut m, .Desktop(bundle_mine.clone()))
+    assert call_of(asked, "shutdown_if_idle") && m.replacing && m.connected && m.engine is .Up
     let id = m.pending[0].id
-    let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"shutdown_if_idle: output active; stopped: false\"}}"))
-    assert m.connected && m.engine is .Up && m.note.is_empty() && m.problem.is_empty()
-    let _ = update(mut m, .Desktop(mine.clone()))
-    m.up_ms = m.now_ms
-    assert lose_engine(mut m) && m.problem.is_empty()
+    let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32001,\"message\":\"isocastd keeps running while recording; stop it first\"}}"))
+    assert !m.replacing && m.connected && m.engine is .Up && m.handoff_warning.contains("still recording") && m.handoff_notice.contains("Isocast updates it") && m.handoff_retry_idle
+    assert m.handoff_retry_after_ms == m.now_ms + HANDOFF_RETRY_MS
+    // Clear recording, cues, and status_raw to idle, but before 15 s elapse nothing retries.
+    m.rec = .Idle
+    m.cues.clear()
+    m.status_raw = isocast.proto.parse_json("{\"state\":\"idle\",\"daemon\":{\"version\":\"$VERSION\",\"build\":\"100\",\"commit\":\"1111111111111111111111111111111111111111\",\"executable\":\"/Applications/Isocast.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine\",\"pid\":10}}")?
+    let out_early: Vec<Cmd> = []
+    handoff_on_status(mut m, mut out_early)
+    assert out_early.is_empty() && m.handoff_retry_idle
+    // After 15 s, active virtual camera still blocks retry.
+    m.now_ms += HANDOFF_RETRY_MS
+    learn(mut m, "virtual_camera_status", isocast.proto.parse_json("{\"state\":\"running\"}")?)
+    let out_vcam = update(mut m, .Clock)
+    assert out_vcam.is_empty() && m.handoff_retry_idle && m.connected && m.engine is .Up
+    // Stopping virtual camera allows retry via fresh .Identity check; still stays connected until accepted.
+    learn(mut m, "virtual_camera_status", isocast.proto.parse_json("{\"state\":\"ready\"}")?)
+    let out_retry = update(mut m, .Clock)
+    assert out_retry.len() == 1 && out_retry[0] is .Identity && m.handoff_pending && !m.handoff_retry_idle && m.connected
+    let asked2 = update(mut m, .Desktop(bundle_mine))
+    assert call_of(asked2, "shutdown_if_idle") && m.replacing && m.connected && m.engine is .Up
+    let id2 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id2,\"result\":{}}"))
+    assert m.replacing && !m.connected && m.engine is .Starting && m.replaced_once
+
+    // 2. Concurrent shutdown refusal transitions to replacing + disconnected waiting for EOF.
+    let c = live_model()
+    c.build = isocast.proto.parse_json(old_hello)?
+    c.status_raw = idle_status.clone()
+    let outc: Vec<Cmd> = []
+    handoff_on_hello(mut c, mut outc)
+    let _ = update(mut c, .Desktop(mine.clone()))
+    assert c.replacing && c.connected && c.engine is .Up
+    let cid = c.pending[0].id
+    let _ = update(mut c, .Reply("{\"id\":$cid,\"error\":{\"code\":-32001,\"message\":\"the daemon is already shutting down\"}}"))
+    assert c.replacing && !c.connected && c.engine is .Starting && c.replaced_once
+    c.up_ms = c.now_ms
+    assert lose_engine(mut c) && c.problem.is_empty() && c.replaced_once
+
+    // 3. Explicit socket and remote engine skip handoff completely.
+    let ex = live_model()
+    ex.explicit_endpoint = true
+    ex.build = isocast.proto.parse_json(old_hello)?
+    let oute: Vec<Cmd> = []
+    handoff_on_hello(mut ex, mut oute)
+    assert oute.is_empty() && !ex.handoff_pending
+
+    let rem = live_model()
+    rem.remote_engine = true
+    rem.build = isocast.proto.parse_json(old_hello)?
+    let outrem: Vec<Cmd> = []
+    handoff_on_hello(mut rem, mut outrem)
+    assert outrem.is_empty() && !rem.handoff_pending
+
+    // 4. Reverse handoff (installed engine newer than app) warns without calling shutdown_if_idle.
+    let rev = live_model()
+    rev.build = isocast.proto.parse_json(old_hello)?
+    rev.status_raw = idle_status
+    let outr: Vec<Cmd> = []
+    handoff_on_hello(mut rev, mut outr)
+    let newer_probe = "identity {\"build\":{\"version\":\"$VERSION\",\"commit\":\"2222222222222222222222222222222222222222\",\"provenance\":\"dev\"},\"path\":\"/bin/isocastd\"}"
+    let rev_cmds = update(mut rev, .Desktop(newer_probe))
+    assert rev_cmds.is_empty() && rev.connected && rev.handoff_warning.contains("out of date")
+
+    // 5. Same build does not probe or stop.
     let same = live_model()
-    same.build = isocast.proto.parse_json("{\"provenance\":\"r\",\"version\":\"2\",\"commit\":\"b\"}")?
-    assert update(mut same, .Desktop(mine.clone())).is_empty()
+    same.build = isocast.proto.parse_json("{\"version\":\"$VERSION\",\"commit\":\"$BUILD_COMMIT\",\"provenance\":\"dev\"}")?
+    let outs: Vec<Cmd> = []
+    handoff_on_hello(mut same, mut outs)
+    assert outs.is_empty() && !same.handoff_pending
 }
 
 test "quitting with a show running asks; stopping first waits until the engine says the files are done" {

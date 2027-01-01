@@ -1,0 +1,446 @@
+/// Shared portable host operations for local engine discovery, `--build-identity`
+/// verification (with stat-keyed probe caching), launch locking, and spawning
+/// across CLI and MCP clients.
+namespace isocast.handoff.host
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+pub struct ProbeInfo {
+    pub installed_canon: Result<str, str>,
+    pub bundled_build: Option<str>,
+}
+
+/// File-identity cache for `--build-identity` probes, matching Rust's
+/// `PROBE_CACHE`: avoids spawning a probe child repeatedly in long-lived
+/// clients while immediately re-probing if the binary on disk changes.
+pub struct ProbeCache {
+    pub path: str = "",
+    pub len: u64 = 0,
+    pub dev: u64 = 0,
+    pub inode: u64 = 0,
+    pub inode_hi: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    pub build: Option<isocast.handoff.BuildIdentity> = .None,
+}
+
+pub fn ProbeCache.new() -> ProbeCache {
+    ProbeCache {}
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+pub fn is_exec_not_self(path: str, has_self: bool, sdev: u64, sino: u64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind is .Dir { return false }
+    if !std.os.windows() && (st.mode & 73) == 0 { return false }
+    if has_self && sino != 0 && st.dev == sdev && st.inode == sino { return false }
+    true
+}
+
+pub fn resolve_existing_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    match try std.sys.Fs.resolve(path) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+priv fn self_resolved() -> Option<(str, bool, u64, u64)> needs { std.sys.Process, std.sys.Fs } {
+    let raw = std.sys.Process.self_path() ?? return .None
+    let resolved = resolve_existing_path(raw) ?? raw.clone()
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved)) {
+        .Ok(st) => .Some((resolved, true, st.dev, st.inode)),
+        .Err(_) => .Some((resolved, false, 0, 0)),
+    }
+}
+
+/// Locate the installed daemon executable matching this binary.
+/// Resolves CLI symlinks first so a symlink on PATH finds its own bundle/sibling.
+pub fn find_daemon_path() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (own, has_self, sdev, sino) = self_resolved() ?? ("", false, 0u64, 0u64)
+    let paths: Vec<str> = []
+    if std.sys.Env.var_non_empty("ISOCAST_DAEMON") is .Some(p) {
+        if !std.path.OsPath.from_str(p).is_absolute() {
+            return .Err("ISOCAST_DAEMON must be an absolute path")
+        }
+        paths.push(p.clone())
+    } else if !own.is_empty() {
+        for cand in isocast.handoff.bundled_helper_candidates(own, std.os.target()) {
+            paths.push(cand.clone())
+        }
+        if (try std.path.parent_in(std.path.host_flavor(), own)) is .Ok(dir) && !dir.is_empty() {
+            let flavor = std.path.host_flavor()
+            paths.push(std.path.join_in(flavor, dir, if std.os.windows() { "isocastd-blood.exe" } else { "isocastd-blood" }))
+            paths.push(std.path.join_in(flavor, dir, if std.os.windows() { "isocastd.exe" } else { "isocastd" }))
+        }
+    }
+    for p in paths {
+        if is_exec_not_self(p, has_self, sdev, sino) { return .Ok(p.clone()) }
+    }
+    .Err(isocast.handoff.MISSING_BINARY_REASON)
+}
+
+/// The CFBundleVersion of the macOS engine bundled with this distribution;
+/// `.None` for development binaries, non-macOS, or `$ISOCAST_DAEMON`.
+pub fn bundled_build() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some() { return .None }
+    let (own, has_self, sdev, sino) = self_resolved() ?? return .None
+    for cand in isocast.handoff.bundled_helper_candidates(own, std.os.target()) {
+        if !is_exec_not_self(cand, has_self, sdev, sino) { continue }
+        let plist_path = isocast.handoff.bundled_plist_path(cand) ?? return .None
+        let plist = std.sys.Fs.read_text(plist_path) catch {
+            std.sys.IoError { .. } => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        return isocast.handoff.plist_string(plist, "CFBundleVersion")
+    }
+    .None
+}
+
+priv fn stat_matches_cache(cache: ProbeCache, path: str, st: std.sys.Stat) -> bool {
+    cache.build.is_some()
+        && cache.path == path
+        && cache.len == st.len
+        && cache.dev == st.dev
+        && cache.inode == st.inode
+        && cache.inode_hi == st.inode_hi
+        && cache.mtime_ns == st.modified.ns
+}
+
+priv fn same_stat_key(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.len == b.len && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && a.modified.ns == b.modified.ns
+}
+
+priv fn run_identity_probe(path: str) -> Result<isocast.handoff.BuildIdentity, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (_, seed) = std.sys.Fs.temp_seed("iso-probe")
+    let flavor = std.path.host_flavor()
+    let sentinel = std.path.join_in(flavor, std.sys.temp_dir(), "iso-probe-${std.text.fmt_hex_u64(seed, 16)}")
+    let sentinel_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(sentinel), .CreateNew, 384) catch {
+        std.sys.IoError { .. } => return .Err("could not prepare engine probe"),
+    }
+    std.sys.Fs.close_quiet(move sentinel_fd)
+    defer {
+        match try std.sys.Fs.remove(sentinel) {
+            .Ok => {},
+            .Err(_) => {},
+        }
+    }
+
+    let bad_sock = std.path.join_in(flavor, sentinel, "probe.sock")
+    let vars: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if eq_ci(k, "ISOCAST_SOCKET") || eq_ci(k, "ISOCAST_BOOTSTRAP_LOG") { continue }
+        vars.push("$k=$v")
+    }
+    vars.push("ISOCAST_SOCKET=$bad_sock")
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--build-identity")
+    cmd.env = .Some(move vars)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err("could not identify $path: ${e.kind.message()}"),
+    }
+    let deadline = std.sys.Clock.now() + isocast.handoff.PROBE_TIMEOUT_MS * NS_PER_MS
+    let out = std.bytes.Bytes.with_capacity(256)
+    let timed_out = false
+    loop {
+        if out.len() >= 4096 { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { timed_out = true; break }
+        let left = deadline - now
+        match try child.read_stdout_within(mut out, left) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .TimedOut { timed_out = true }
+                break
+            },
+        }
+    }
+    if timed_out {
+        child.abort()
+        return .Err("installed engine did not report its build")
+    }
+    let now = std.sys.Clock.now()
+    let left = if now < deadline { deadline - now } else { 10 * NS_PER_MS }
+    let exited = match try child.wait_within(left) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    if !exited {
+        child.abort()
+        return .Err("installed engine did not report its build")
+    }
+    let status = child.close_exit() catch {
+        std.sys.IoError { .. } => return .Err("installed engine does not report its build"),
+    }
+    if !(status is .Code { code: 0 }) {
+        return .Err("installed engine does not report its build")
+    }
+    let slice = if out.len() > 4096 { out.view_range(0, 4096) } else { out.view_of() }
+    let .Some(build) = isocast.handoff.parse_build_identity(slice) else {
+        return .Err("installed engine did not report a valid build")
+    }
+    .Ok(build)
+}
+
+/// Probe `daemon --build-identity` with an impossible socket path inside a
+/// private regular file, reusing `cache` when the file identity is unchanged.
+pub fn verify_installed_engine_cached(own_version: str, own_commit: str, mut cache: ProbeCache) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let path = match find_daemon_path() {
+        .Ok(p) => p,
+        .Err(_) => return .Err(isocast.handoff.MISSING_BINARY_REASON),
+    }
+    let before: Option<std.sys.Stat> = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+    let build = if before is .Some(st) && stat_matches_cache(cache, path, st) && cache.build is .Some(cached) {
+        cached.clone()
+    } else {
+        let probed = match run_identity_probe(path) {
+            .Ok(b) => b,
+            .Err(msg) => return .Err(msg),
+        }
+        if before is .Some(st0) {
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st1) && same_stat_key(st0, st1) {
+                cache.path = path.clone()
+                cache.len = st0.len
+                cache.dev = st0.dev
+                cache.inode = st0.inode
+                cache.inode_hi = st0.inode_hi
+                cache.mtime_ns = st0.modified.ns
+                cache.build = .Some(probed.clone())
+            }
+        }
+        probed
+    }
+    if isocast.handoff.check_installed_identity(own_version, own_commit, build) is .Err(msg) {
+        return .Err(msg)
+    }
+    .Ok(resolve_existing_path(path) ?? path)
+}
+
+pub fn probe_installed_cached(own_version: str, own_commit: str, mut cache: ProbeCache) -> ProbeInfo
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    ProbeInfo {
+        installed_canon: verify_installed_engine_cached(own_version, own_commit, mut cache),
+        bundled_build: bundled_build(),
+    }
+}
+
+
+/// Check whether an engine holds the instance lock (`.lock`) for `disk_endpoint`.
+/// Returns `.Some(pid)` (pid may be empty if not written yet) when busy, `.None` when free.
+pub fn running_daemon_lock(disk_endpoint: str) -> Option<str> needs { std.sys.Fs } {
+    let lock_path = isocast.handoff.sibling_lock_path(disk_endpoint, "lock")
+    let fd = std.sys.Fs.open(lock_path, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            return .Some("")
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .SharedNonBlocking) {
+        .Ok => .None,
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                let buf = std.bytes.Bytes.new()
+                let pid = match try std.sys.Fs.read_at(fd, 0, 64, mut buf) {
+                    .Ok(_) => (buf.to_str() ?? "").trim().clone(),
+                    .Err(_) => "",
+                }
+                return .Some(pid)
+            }
+            .None
+        },
+    }
+}
+
+/// Persistent exclusive launch lock (`.launch.lock`), never unlinked so
+/// concurrent launchers always serialize on the same inode.
+pub fn acquire_launch_lock(disk_endpoint: str, timeout_ms: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let path = isocast.handoff.sibling_lock_path(disk_endpoint, "launch.lock")
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => return .Err("could not prepare launch lock dir $dir: ${e.kind.message()}"),
+        }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) catch {
+        e => return .Err("could not open isocastd launch lock $path: ${e.kind.message()}"),
+    }
+    let until = std.sys.Clock.now() + timeout_ms * NS_PER_MS
+    loop {
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok => return .Ok(move fd),
+            .Err(e) => {
+                let retry = e.kind is .WouldBlock || e.kind.is_interrupted()
+                if !retry || std.sys.Clock.now() >= until {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err("could not acquire isocastd launch lock $path: ${e.kind.message()}")
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+pub fn busy_timeout_error(socket: str, pid: str) -> str {
+    let pid_part = if pid.is_empty() { "" } else { " (pid $pid)" }
+    let next = if std.os.windows() {
+        "Try again. For an unresponsive isocastd.exe$pid_part, Task Manager is a last resort: forced termination can interrupt work and leave files unfinished."
+    } else if pid.is_empty() {
+        "Try again."
+    } else {
+        "Try again, or end it with `kill $pid` (it finishes its files first)"
+    }
+    "isocastd$pid_part is running but has not accepted a connection on $socket for 25 s; it may be stopped or overloaded. $next"
+}
+
+/// Build the launch command for `exe`. A default socket stays implicit so the
+/// daemon uses its default setup and plugins directory. macOS `.app` launches
+/// always pass `-n` (matching `createsNewApplicationInstance = YES`) so an
+/// upgrade right after the old engine exits starts the replacement bundle.
+pub fn launch_command(exe: str, socket: str, explicit_socket: bool) -> std.sys.Command needs { std.sys.Env } {
+    let suffix = "/Contents/MacOS/Isocast Engine"
+    let app = std.os.macos() && exe.starts_with("/") && exe.ends_with(".app$suffix")
+    let paths: Vec<str> = []
+    if explicit_socket {
+        paths.push("ISOCAST_SOCKET=$socket")
+        if !socket.starts_with("/") { app = false }
+    }
+    if app {
+        for key in ["ISOCAST_SETUP", "ISOCAST_LOG_DIR", "ISOCAST_PLUGINS", "ISOCAST_MACHINE_PROFILE",
+            "ISOCAST_STREAM_CA_FILE", "ISOCAST_OBS_FOLDER", "ISOCAST_REMOTE_CLIENT"] {
+            if std.sys.Env.var_non_empty(key) is .Some(value) {
+                if !value.starts_with("/") { app = false; break }
+                paths.push("$key=$value")
+            }
+        }
+    }
+    let cmd = std.sys.command(if app { "/usr/bin/open" } else { exe.clone() })
+    if app {
+        std.sys.arg(mut cmd, "-g")
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "-a")
+        std.sys.arg(mut cmd, exe[0..(exe.len() - suffix.len())].clone())
+        for pair in paths {
+            std.sys.arg(mut cmd, "--env")
+            std.sys.arg(mut cmd, pair)
+        }
+    } else if explicit_socket && std.sys.Env.var_non_empty("ISOCAST_SOCKET") != .Some(socket.clone()) {
+        let vars: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if !eq_ci(key, "ISOCAST_SOCKET") && !eq_ci(key, "ISOCAST_BOOTSTRAP_LOG") {
+                vars.push("$key=$value")
+            }
+        }
+        vars.push("ISOCAST_SOCKET=$socket")
+        cmd.env = .Some(move vars)
+    } else if std.sys.Env.var_non_empty("ISOCAST_BOOTSTRAP_LOG").is_some() {
+        let vars: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if !eq_ci(key, "ISOCAST_BOOTSTRAP_LOG") { vars.push("$key=$value") }
+        }
+        cmd.env = .Some(move vars)
+    }
+    cmd
+}
+
+pub fn spawn_daemon(exe: str, socket: str, explicit_socket: bool) -> Result<(), str>
+    needs { std.sys.Env, std.sys.Process }
+{
+    let cmd = launch_command(exe, socket, explicit_socket)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: false, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err("could not launch $exe: ${e.kind.message()}"),
+    }
+    match child.detach() {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: pending, error } = move e
+            pending.abort()
+            .Err("could not detach $exe: ${error.kind.message()}")
+        },
+    }
+}
+
+test "launch_command keeps default socket implicit and passes -n for macOS app bundles" {
+    let env = std.sys.EnvMap.from([("ISOCAST_SETUP", "/scratch/setup.toml")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let path = "/scratch/a test.sock"
+        assert launch_command("/bin/isocastd", path, false).env.is_none()
+        let .Some(vars) = launch_command("/bin/isocastd", path, true).env else { assert false; return }
+        assert vars.contains("ISOCAST_SOCKET=$path") && vars.contains("ISOCAST_SETUP=/scratch/setup.toml")
+        if std.os.macos() {
+            let exe = "/scratch/Isocast Engine.app/Contents/MacOS/Isocast Engine"
+            let app_def = launch_command(exe, path, false)
+            assert app_def.program == "/usr/bin/open" && app_def.args.contains("-g") && app_def.args.contains("-n")
+            let app = launch_command(exe, path, true)
+            assert app.program == "/usr/bin/open" && app.args.contains("ISOCAST_SOCKET=$path")
+            assert app.args.contains("/scratch/Isocast Engine.app") && app.args.contains("-g") && app.args.contains("-n")
+            assert launch_command(exe, "relative.sock", true).program == exe
+        }
+    }
+}
+
+test "running_daemon_lock, acquire_launch_lock and ProbeCache stat keying" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let (_, seed) = std.sys.Fs.temp_seed("handoff-lock")
+        let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "iso-hlock-${std.text.fmt_hex_u64(seed, 16)}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer {
+            match try std.sys.Fs.remove_tree(dir) {
+                .Ok => {},
+                .Err(_) => {},
+            }
+        }
+        let sock = std.path.join_in(std.path.host_flavor(), dir, "isocastd.sock")
+        assert running_daemon_lock(sock).is_none()
+        let .Ok(guard) = acquire_launch_lock(sock, 2000) else { assert false; return }
+        std.sys.Fs.close_quiet(move guard)
+        let lock_file = isocast.handoff.sibling_lock_path(sock, "lock")
+        {
+            let dlock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_file), .ReadWriteCreateNoFollow, 384)?
+            defer std.sys.Fs.close_quiet(move dlock)
+            std.sys.Fs.write_all(dlock, "12345")?
+            std.sys.Fs.lock(dlock, .ExclusiveNonBlocking)?
+        }
+        assert running_daemon_lock(sock).is_none()
+        assert busy_timeout_error(sock, "12345").contains("pid 12345")
+
+        // ProbeCache matches identical stat and invalidates on file change.
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(lock_file))?
+        let cache = ProbeCache {
+            path: lock_file.clone(),
+            len: st.len,
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            mtime_ns: st.modified.ns,
+            build: .Some(isocast.handoff.BuildIdentity { version: "0.0.19", commit: "abc" }),
+        }
+        assert stat_matches_cache(cache, lock_file, st)
+        let changed = std.sys.Stat { len: st.len + 1, ..st }
+        assert !stat_matches_cache(cache, lock_file, changed)
+    }
+}

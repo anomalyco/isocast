@@ -1,0 +1,524 @@
+/// Local engine launch and version handoff for the standalone MCP server,
+/// sharing all decision logic with CLI and desktop app via `isocast.handoff`.
+namespace isocast_mcp
+
+priv const HANDOFF_NS_PER_MS: u64 = 1_000_000
+
+priv fn mcp_disk_endpoint(path: str) -> str needs { std.sys.Env } {
+    if !std.os.windows() || !direct_pipe(path) { return path.clone() }
+    let home = std.sys.home_dir_for(.Windows) ?? ""
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? std.path.join_in(.Windows, home, "AppData\\Local")
+    let hash = std.enc.hex_32(std.crypto.sha256(std.text.ascii_lower_str(path)))
+    std.path.join_in(.Windows, std.path.join_in(.Windows, local, "Isocast"), "pipe-$hash.sock")
+}
+
+priv fn mcp_close_conn(mut c: DaemonConn) needs { McpPipe, std.sys.Net } {
+    if std.os.target() is .Windows {
+        if c.pipe_open {
+            McpPipe.close()
+            c.pipe_open = false
+        }
+        c.rx.clear()
+        c.handoff_warning = ""
+        c.handoff_busy = false
+        return
+    }
+    daemon_disconnect(mut c)
+    c.handoff_warning = ""
+    c.handoff_busy = false
+}
+
+priv fn mcp_try_connect(mut c: DaemonConn) -> Result<bool, str>
+    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix }
+{
+    if c.socket_path.is_empty() {
+        c.socket_path = resolve_socket_path()
+    }
+    let path = c.socket_path.clone()
+    if std.os.target() is .Windows {
+        let name = path.clone()
+        if !direct_pipe(name) {
+            let sid = [0u8; 80]
+            let folded = [0u8; 32768]
+            let sizes = McpPipe.fields(name, mut sid, mut folded)
+            if sizes == std.u64.MAX { return .Ok(false) }
+            if sizes == 0 { return .Err("cannot resolve local Windows socket or user SID") }
+            name = pipe_name(sid[0..sizes >> 32], folded[0..sizes & 4294967295])
+        }
+        let rc = McpPipe.connect(name)
+        if rc == -1 { return .Ok(false) }
+        if rc < 0 { return .Err("cannot connect to authenticated local Isocast pipe") }
+        c.pipe_open = true
+        return .Ok(true)
+    }
+    let fd = std.sys.Unix.connect(path) catch {
+        e => {
+            if e.kind is .NotFound { return .Ok(false) }
+            if e.kind is .Denied || e.kind is .NotPermitted {
+                return .Err("cannot connect to $path: ${e.kind.message()}")
+            }
+            return .Ok(false)
+        },
+    }
+    c.raw_fd = std.os.into_raw(move fd)
+    .Ok(true)
+}
+
+priv fn mcp_connect_waiting(mut c: DaemonConn) -> Result<bool, str>
+    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Clock }
+{
+    if c.socket_path.is_empty() {
+        c.socket_path = resolve_socket_path()
+    }
+    let disk = mcp_disk_endpoint(c.socket_path)
+    let until = std.sys.Clock.now() + isocast.handoff.BUSY_TIMEOUT_MS * HANDOFF_NS_PER_MS
+    loop {
+        match mcp_try_connect(mut c) {
+            .Ok(true) => return .Ok(true),
+            .Err(e) => return .Err(e.clone()),
+            .Ok(false) => {
+                let .Some(pid) = isocast.handoff.host.running_daemon_lock(disk) else {
+                    return .Ok(false)
+                }
+                if std.sys.Clock.now() >= until {
+                    return .Err(isocast.handoff.host.busy_timeout_error(c.socket_path, pid))
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn mcp_spawn(exe: str, socket: str, explicit_socket: bool) -> Result<(), str>
+    needs { McpPipe, std.sys.Env, std.sys.Process }
+{
+    if std.os.target() is .Windows {
+        let rc = McpPipe.spawn_daemon(exe, socket, if explicit_socket { 1i32 } else { 0i32 })
+        if rc != 0 {
+            if rc > 0 {
+                return .Err("could not launch $exe with job breakaway (Windows error $rc); open Isocast directly to start the local engine")
+            }
+            return .Err("could not launch $exe with job breakaway; open Isocast directly to start the local engine")
+        }
+        return .Ok(())
+    }
+    isocast.handoff.host.spawn_daemon(exe, socket, explicit_socket)
+}
+
+priv fn mcp_launch_local(mut c: DaemonConn, explicit_socket: bool) -> Result<bool, str>
+    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock }
+{
+    let disk = mcp_disk_endpoint(c.socket_path)
+    let guard = match isocast.handoff.host.acquire_launch_lock(disk, isocast.handoff.LAUNCH_LOCK_TIMEOUT_MS) {
+        .Ok(fd) => move fd,
+        .Err(msg) => return .Err(msg),
+    }
+    defer std.sys.Fs.close_quiet(move guard)
+    match mcp_connect_waiting(mut c) {
+        .Ok(true) => return .Ok(false),
+        .Ok(false) => {},
+        .Err(e) => return .Err(e.clone()),
+    }
+    let exe = match isocast.handoff.host.find_daemon_path() {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    if mcp_spawn(exe, c.socket_path, explicit_socket) is .Err(msg) {
+        return .Err(msg)
+    }
+    let until = std.sys.Clock.now() + isocast.handoff.SPAWN_TIMEOUT_MS * HANDOFF_NS_PER_MS
+    loop {
+        match mcp_try_connect(mut c) {
+            .Ok(true) => return .Ok(true),
+            .Err(e) => return .Err(e.clone()),
+            .Ok(false) => {},
+        }
+        if std.sys.Clock.now() >= until {
+            return .Err("isocastd did not start listening at ${c.socket_path} within 5 seconds")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn mcp_pipe_exchange_open(mut c: DaemonConn, timeout_ms: u64, mut nl: u64, mut message: str) -> u8
+    needs { McpPipe, std.sys.Clock }
+{
+    if std.os.target() is .Windows {
+        if !c.pipe_open { message = "isocastd pipe is not connected"; return 2 }
+        let offset = 0u64
+        while offset < c.tx.len() {
+            let n = McpPipe.write(c.tx.view_range(offset, c.tx.len()))
+            if n <= 0 { message = "lost the connection to isocastd"; return 1 }
+            offset += n.to_u64()
+        }
+        c.rx.clear()
+        let until = if timeout_ms == 0 { 0u64 } else { std.sys.Clock.now() + timeout_ms * HANDOFF_NS_PER_MS }
+        while c.rx.len() < MAX_DAEMON_LINE {
+            let ms = 0u32
+            if until != 0 {
+                let now = std.sys.Clock.now()
+                if now >= until { message = "timed out waiting for isocastd"; return 4 }
+                ms = std.num.min((until - now + 999999) / 1000000, 2147483647).to_u32()
+            }
+            let prev = c.rx.len()
+            let end = std.num.min(prev + READ_CHUNK, MAX_DAEMON_LINE)
+            c.rx.resize(end, 0)
+            let n = if timeout_ms == 0 {
+                McpPipe.read(mut c.rx.slice_mut(prev, end))
+            } else {
+                McpPipe.read_ms(mut c.rx.slice_mut(prev, end), ms)
+            }
+            if n == -2 {
+                c.rx.truncate(prev)
+                message = "timed out waiting for isocastd"
+                return 4
+            }
+            if n <= 0 {
+                c.rx.clear()
+                message = if n == 0 { "isocastd closed the pipe" } else { "reading Isocast pipe failed" }
+                return if n == 0 { 2 } else { 3 }
+            }
+            c.rx.truncate(prev + n.to_u64())
+            nl = std.bytes.find_byte(c.rx.view_of(), prev, c.rx.len(), '\n')
+            if nl < c.rx.len() { return 0 }
+        }
+        message = "isocastd response exceeded 32 MiB"
+    }
+    3
+}
+
+/// 0 = ok (line in c.rx[0..nl]), 1 = send_failed, 2 = eof, 3 = io_error, 4 = timed_out
+priv fn mcp_exchange_timed(mut c: DaemonConn, timeout_ms: u64, mut nl_out: u64, mut err_out: str) -> u8
+    needs { McpPipe, std.sys.Net, std.sys.Clock }
+{
+    if std.os.target() is .Windows {
+        return mcp_pipe_exchange_open(mut c, timeout_ms, mut nl_out, mut err_out)
+    }
+    let fd = std.os.from_raw(c.raw_fd)
+    let send_res = try std.sys.Net.send(fd, c.tx.view_of())
+    if send_res is .Err(se) {
+        let _ = std.os.into_raw(move fd)
+        err_out = "lost the connection to isocastd: ${se.kind.message()}"
+        return 1
+    }
+    c.rx.clear()
+    let until = std.sys.Clock.now() + timeout_ms * HANDOFF_NS_PER_MS
+    let nb_ok = match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok => true,
+        .Err(_) => false,
+    }
+    let status: u8 = 0
+    loop {
+        let prev = c.rx.len()
+        if prev >= MAX_DAEMON_LINE {
+            err_out = "isocastd response exceeded 32 MiB limit"
+            status = 3
+            break
+        }
+        let want = std.num.min(READ_CHUNK, MAX_DAEMON_LINE - prev)
+        match try std.sys.Net.recv_upto(fd, mut c.rx, want) {
+            .Err(re) => {
+                if re.kind.is_interrupted() { continue }
+                if re.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= until {
+                        err_out = "timed out waiting for isocastd"
+                        status = 4
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                }
+                err_out = "lost the connection to isocastd: ${re.kind.message()}"
+                status = if prev == 0 { 2 } else { 3 }
+                break
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    err_out = "isocastd closed the connection"
+                    status = if prev == 0 { 2 } else { 3 }
+                    break
+                }
+                let view = c.rx.view_of()
+                let pos = std.bytes.find_byte(view, prev, view.len(), '\n')
+                if pos < view.len() {
+                    nl_out = pos
+                    status = 0
+                    break
+                }
+            },
+        }
+    }
+    if nb_ok {
+        match try std.sys.Net.set_nonblocking(fd, false) {
+            .Ok => {},
+            .Err(_) => {},
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    status
+}
+
+priv fn mcp_wait_hangup(c: DaemonConn, timeout_ms: u64) -> bool
+    needs { McpPipe, std.sys.Net, std.sys.Clock }
+{
+    let until = std.sys.Clock.now() + timeout_ms * HANDOFF_NS_PER_MS
+    if std.os.target() is .Windows {
+        if !c.pipe_open { return true }
+        let buf = [0u8; 64]
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { return false }
+            let ms = std.num.min((until - now + 999999) / 1000000, 2147483647).to_u32()
+            let n = McpPipe.read_ms(mut buf, ms)
+            if n == 0 || n == -1 { return true }
+            if n == -2 { return false }
+        }
+    }
+    if c.raw_fd < 0 { return true }
+    let fd = std.os.from_raw(c.raw_fd)
+    let nb_ok = match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok => true,
+        .Err(_) => false,
+    }
+    let probe = std.bytes.Bytes.new()
+    let hung = loop {
+        probe.clear()
+        match try std.sys.Net.recv_upto(fd, mut probe, 64) {
+            .Ok(0) => break true,
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= until { break false }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    continue
+                }
+                break true
+            },
+        }
+    }
+    if nb_ok {
+        match try std.sys.Net.set_nonblocking(fd, false) {
+            .Ok => {},
+            .Err(_) => {},
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    hung
+}
+
+priv fn mcp_raw_rpc(mut c: DaemonConn, method: str, timeout_ms: u64) -> (isocast.handoff.RpcOutcome, std.bytes.Bytes)
+    needs { McpPipe, std.sys.Net, std.sys.Clock }
+{
+    let empty = std.bytes.Bytes.new()
+    let id = c.next_id
+    c.next_id += 1
+    c.tx.clear()
+    c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    c.tx.push_u64(id)
+    c.tx.push_str(",\"method\":")
+    std.json.push_str(mut c.tx, method)
+    c.tx.push_str("}\n")
+    let nl = 0u64
+    let em = ""
+    let st = mcp_exchange_timed(mut c, timeout_ms, mut nl, mut em)
+    c.tx.clear()
+    if st != 0 {
+        mcp_close_conn(mut c)
+        let low = std.text.ascii_lower_str(em)
+        let hung = st == 1 || st == 2 || (st == 3 && (low.contains("reset") || low.contains("broken") || low.contains("closed") || low.contains("pipe")))
+        return (isocast.handoff.RpcOutcome {
+            ok: false,
+            peer_hung_up: hung,
+            timed_out: st == 4,
+            code: -32000,
+            message: em,
+        }, move empty)
+    }
+    let line = c.rx.view_range(0, nl)
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => {
+            mcp_close_conn(mut c)
+            return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent an unreadable response" }, move empty)
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        mcp_close_conn(mut c)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent an unreadable response" }, move empty)
+    }
+    if root.get("id") is .Some(rid) && !rid.is_null() && rid.as_u64() != .Some(id) {
+        mcp_close_conn(mut c)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a mismatched response id" }, move empty)
+    }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
+        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
+        c.rx.clear()
+        return (isocast.handoff.RpcOutcome { ok: false, is_rpc_error: true, code, message: msg }, move empty)
+    }
+    let out = std.bytes.Bytes.new()
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        out.reserve(rb.len())
+        out.push_bytes(rb)
+    } else {
+        out.push_str("null")
+    }
+    c.rx.clear()
+    (isocast.handoff.RpcOutcome { ok: true }, move out)
+}
+
+priv fn mcp_reconcile(mut c: DaemonConn, allow_launch: bool) -> Result<(), str>
+    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let scope = isocast.handoff.Scope {
+        is_remote: false,
+        explicit_socket: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some(),
+        explicit_daemon: std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(),
+        explicit_engine: false,
+        no_start: std.sys.Env.var_non_empty("ISOCAST_NO_AUTOSTART") == .Some("1"),
+    }
+    if !isocast.handoff.should_reconcile(scope) { return .Ok(()) }
+
+    let rec = isocast.handoff.Reconciler.new(SERVER_VERSION, BUILD_COMMIT, allow_launch)
+    let action = rec.start()
+    loop {
+        match action {
+            .Call { method, timeout_ms } => {
+                let (outcome, body) = mcp_raw_rpc(mut c, method, timeout_ms)
+                action = match rec.phase {
+                    .WaitHello => rec.on_hello(outcome, body.view_of()),
+                    .WaitStatus => {
+                        let exec_canon: Option<str> = if outcome.ok && isocast.handoff.parse_status_daemon(body.view_of()) is .Some(d) {
+                            isocast.handoff.host.resolve_existing_path(d.executable)
+                        } else {
+                            .None
+                        }
+                        rec.on_status(outcome, body.view_of(), exec_canon)
+                    },
+                    .WaitShutdown => rec.on_shutdown(outcome),
+                    .WaitReplacementHello => rec.on_replacement_hello(outcome, body.view_of()),
+                    _ => isocast.handoff.Action.Failed { message: "unexpected handoff state" },
+                }
+            },
+            .ProbeInstalled => {
+                let probe = isocast.handoff.host.probe_installed_cached(SERVER_VERSION, BUILD_COMMIT, mut c.probe_cache)
+                action = rec.on_probe(probe.installed_canon, probe.bundled_build)
+            },
+            .WaitHangup { timeout_ms } => {
+                let hung = mcp_wait_hangup(c, timeout_ms)
+                mcp_close_conn(mut c)
+                action = rec.on_hangup(hung)
+            },
+            .ConnectReplacement { allow_launch: can_launch } => {
+                mcp_close_conn(mut c)
+                match mcp_connect_waiting(mut c) {
+                    .Ok(true) => action = rec.on_replacement_connected(true, ""),
+                    .Ok(false) => {
+                        if can_launch {
+                            match mcp_launch_local(mut c, false) {
+                                .Ok(_) => action = rec.on_replacement_connected(true, ""),
+                                .Err(e) => action = rec.on_replacement_connected(false, e),
+                            }
+                        } else {
+                            action = rec.on_replacement_connected(false, "")
+                        }
+                    },
+                    .Err(e) => action = rec.on_replacement_connected(false, e),
+                }
+            },
+            .Done { warning, pending, .. } => {
+                c.handoff_warning = warning.clone()
+                c.handoff_busy = pending.is_some()
+                if !warning.is_empty() && c.warned_msg != warning {
+                    c.warned_msg = warning.clone()
+                    std.sys.Stdio.eprintln(warning)
+                }
+                return .Ok(())
+            },
+            .Failed { message } => {
+                mcp_close_conn(mut c)
+                return .Err(message)
+            },
+        }
+    }
+}
+
+/// Ensure a live local engine connection for `method`. `shutdown_if_idle` is
+/// connect-only (never launches or replaces); other methods launch if absent
+/// and reconcile an outdated local engine. Only transient busy refusals
+/// re-check on later calls; permanent warnings keep the connection and reuse
+/// the cached probe.
+priv fn mcp_ensure_engine(mut c: DaemonConn, method: str) -> Result<bool, RpcReply>
+    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let is_shutdown = method == "shutdown_if_idle"
+    let no_start = std.sys.Env.var_non_empty("ISOCAST_NO_AUTOSTART") == .Some("1")
+    let allow_launch = !is_shutdown && !no_start
+    if c.socket_path.is_empty() {
+        c.socket_path = resolve_socket_path()
+    }
+    let connected = if std.os.target() is .Windows { c.pipe_open } else { c.raw_fd >= 0 }
+    if connected {
+        let alive = if std.os.target() is .Windows { true } else { c.rx.is_empty() && daemon_socket_alive(c.raw_fd) }
+        if alive && (is_shutdown || !c.handoff_busy) {
+            return .Ok(true)
+        }
+        mcp_close_conn(mut c)
+    }
+    match mcp_connect_waiting(mut c) {
+        .Ok(true) => {
+            if !is_shutdown {
+                if mcp_reconcile(mut c, allow_launch) is .Err(msg) {
+                    return .Err(rpc_err(-32000, msg, false))
+                }
+            }
+            .Ok(false)
+        },
+        .Ok(false) => {
+            if !allow_launch {
+                let p = c.socket_path.clone()
+                return .Err(rpc_err(-32000, "isocastd is not running or unreachable at $p; start Isocast or run `isocast status`", true))
+            }
+            let explicit_sock = std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()
+            let spawned = match mcp_launch_local(mut c, explicit_sock) {
+                .Ok(s) => s,
+                .Err(msg) => return .Err(rpc_err(-32000, msg, true)),
+            }
+            if !spawned {
+                if mcp_reconcile(mut c, true) is .Err(msg) {
+                    return .Err(rpc_err(-32000, msg, false))
+                }
+            }
+            .Ok(false)
+        },
+        .Err(msg) => .Err(rpc_err(-32000, msg, false)),
+    }
+}
+
+priv fn mcp_write_status_result(raw: [u8], detail: bool, warning: str, mut out: std.bytes.Bytes) {
+    if detail {
+        let body = isocast.handoff.inject_status_warning(raw, warning)
+        write_tool_text(mut out, body.view_of(), false)
+    } else {
+        let compact = std.bytes.Bytes.with_capacity(1024)
+        compact_status_into(raw, mut compact)
+        let body = isocast.handoff.inject_compact_warning(compact.view_of(), warning)
+        write_tool_text(mut out, body.view_of(), false)
+    }
+}
+
+test "mcp_write_status_result carries handoff_warning in detail and compact status" {
+    let raw = "{\"state\":\"recording\",\"diagnostics\":{\"previous_abnormal\":[]}}"
+    let warn = "Engine 0.0.19 (old) is still recording."
+    let detail_out = std.bytes.Bytes.new()
+    mcp_write_status_result(raw, true, warn, mut detail_out)
+    let ds = detail_out.to_str()?
+    assert ds.contains("handoff_warning") && ds.contains("diagnostics") && ds.contains("previous_abnormal")
+    let compact_out = std.bytes.Bytes.new()
+    mcp_write_status_result(raw, false, warn, mut compact_out)
+    let cs = compact_out.to_str()?
+    assert cs.contains("handoff_warning") && cs.contains("still recording")
+}

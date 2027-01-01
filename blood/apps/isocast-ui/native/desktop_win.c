@@ -375,13 +375,80 @@ static bool engine(WCHAR path[4096]) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+static void json_escape_utf8(const char *src, char *dst, size_t cap) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 2 < cap; ++p) {
+        if (*p == '"' || *p == '\\') {
+            if (w + 3 >= cap) break;
+            dst[w++] = '\\';
+            dst[w++] = (char)*p;
+        } else if (*p >= 0x20) {
+            dst[w++] = (char)*p;
+        }
+    }
+    dst[w] = '\0';
+}
+
+/* Build a UTF-16LE environment block without ISOCAST_BOOTSTRAP_LOG and, when
+ * override_sock is non-NULL, replacing ISOCAST_SOCKET with override_sock. */
+static WCHAR *desk_build_env_w(const WCHAR *override_sock) {
+    LPWCH raw = GetEnvironmentStringsW();
+    if (!raw) return NULL;
+    size_t extra = override_sock ? (15u + wcslen(override_sock) + 1u) : 0u;
+    size_t total = 1u + extra;
+    for (const WCHAR *p = raw; *p; p += wcslen(p) + 1u) {
+        if (_wcsnicmp(p, L"ISOCAST_BOOTSTRAP_LOG=", 22) == 0) continue;
+        if (override_sock && _wcsnicmp(p, L"ISOCAST_SOCKET=", 15) == 0) continue;
+        total += wcslen(p) + 1u;
+    }
+    WCHAR *block = (WCHAR *)malloc(total * sizeof(WCHAR));
+    if (!block) { FreeEnvironmentStringsW(raw); return NULL; }
+    WCHAR *dst = block;
+    for (const WCHAR *p = raw; *p; p += wcslen(p) + 1u) {
+        size_t len = wcslen(p) + 1u;
+        if (_wcsnicmp(p, L"ISOCAST_BOOTSTRAP_LOG=", 22) == 0) continue;
+        if (override_sock && _wcsnicmp(p, L"ISOCAST_SOCKET=", 15) == 0) continue;
+        memcpy(dst, p, len * sizeof(WCHAR));
+        dst += len;
+    }
+    FreeEnvironmentStringsW(raw);
+    if (override_sock) {
+        memcpy(dst, L"ISOCAST_SOCKET=", 15u * sizeof(WCHAR));
+        dst += 15u;
+        size_t slen = wcslen(override_sock) + 1u;
+        memcpy(dst, override_sock, slen * sizeof(WCHAR));
+        dst += slen;
+    }
+    *dst = 0;
+    return block;
+}
+
 static void ask_identity(void) {
-    WCHAR path[4096], args[4200];
-    if (!engine(path)) return;
+    WCHAR path[4096], args[4200], bad_sock[4200];
+    if (!engine(path)) { say("identity {\"error\":\"missing\"}\n"); return; }
+    WCHAR resolved[4096];
+    const WCHAR *canon_w = path;
+    HANDLE fh = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    if (fh != INVALID_HANDLE_VALUE) {
+        DWORD rlen = GetFinalPathNameByHandleW(fh, resolved, ARRAYSIZE(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(fh);
+        if (rlen > 0 && rlen < ARRAYSIZE(resolved)) canon_w = resolved;
+    }
+    char canon_utf8[4096] = {0}, esc_path[8192] = {0};
+    int ulen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, canon_w, -1, canon_utf8, (int)sizeof canon_utf8, NULL, NULL);
+    if (ulen > 0) json_escape_utf8(canon_utf8, esc_path, sizeof esc_path);
+
+    /* Impossible socket path inside the regular executable file so a legacy
+     * engine ignoring --build-identity cannot bind a live endpoint. */
+    swprintf(bad_sock, ARRAYSIZE(bad_sock), L"%ls\\probe.sock", path);
+    WCHAR *env = desk_build_env_w(bad_sock);
+    if (!env) { say("identity {\"error\":\"failed\"}\n"); return; }
+
     swprintf(args, ARRAYSIZE(args), L"\"%ls\" --build-identity", path);
     SECURITY_ATTRIBUTES sa = {sizeof sa,NULL,TRUE};
     HANDLE rx, tx;
-    if (!CreatePipe(&rx,&tx,&sa,4096)) return;
+    if (!CreatePipe(&rx,&tx,&sa,4096)) { free(env); say("identity {\"error\":\"failed\"}\n"); return; }
     STARTUPINFOEXW si = {0};
     si.StartupInfo.cb = sizeof si;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -392,25 +459,45 @@ static void ask_identity(void) {
     si.lpAttributeList = malloc(size);
     bool init = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size);
     if (init && UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,&tx,sizeof tx,NULL,NULL))
-        CreateProcessW(path,args,NULL,NULL,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi);
+        CreateProcessW(path,args,NULL,NULL,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env,NULL,&si.StartupInfo,&pi);
     if (init) DeleteProcThreadAttributeList(si.lpAttributeList);
     free(si.lpAttributeList);
+    free(env);
     CloseHandle(tx);
     if (pi.hProcess) {
         HANDLE wait[] = {quit, pi.hProcess};
         DWORD code, n = 0;
-        if (WaitForMultipleObjects(2,wait,FALSE,4000) != WAIT_OBJECT_0+1) TerminateProcess(pi.hProcess,1);
-        else if (GetExitCodeProcess(pi.hProcess,&code) && !code && PeekNamedPipe(rx,NULL,0,NULL,&n,NULL) && n && n < 2000) {
-            char line[2048] = "identity ";
-            if (ReadFile(rx,line+9,n,&n,NULL)) {
-                line[9+n] = 0;
-                size_t end = strcspn(line,"\r\n");
-                line[end] = '\n'; line[end+1] = 0;
-                say(line);
+        if (WaitForMultipleObjects(2,wait,FALSE,5000) != WAIT_OBJECT_0+1) {
+            TerminateProcess(pi.hProcess,1);
+            say("identity {\"error\":\"timeout\"}\n");
+        } else if (!GetExitCodeProcess(pi.hProcess,&code) || code != 0) {
+            say("identity {\"error\":\"failed\"}\n");
+        } else if (PeekNamedPipe(rx,NULL,0,NULL,&n,NULL) && n && n < 2000) {
+            char raw[2048] = {0};
+            if (ReadFile(rx,raw,n,&n,NULL)) {
+                raw[n] = 0;
+                char *s = raw;
+                while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+                size_t slen = strcspn(s, "\r\n");
+                while (slen > 0 && s[slen - 1] == ' ') --slen;
+                s[slen] = 0;
+                if (*s == '{' && slen >= 2 && s[slen - 1] == '}') {
+                    char line[10500];
+                    snprintf(line, sizeof line, "identity {\"build\":%s,\"path\":\"%s\",\"bundle_build\":\"\"}\n", s, esc_path);
+                    say(line);
+                } else {
+                    say("identity {\"error\":\"invalid\"}\n");
+                }
+            } else {
+                say("identity {\"error\":\"invalid\"}\n");
             }
+        } else {
+            say("identity {\"error\":\"invalid\"}\n");
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+    } else {
+        say("identity {\"error\":\"failed\"}\n");
     }
     CloseHandle(rx);
 }
@@ -509,14 +596,61 @@ HANDLE ish_stop_for_update(const char *socket) {
 
 void ish_update_quit(void) { say("update-quit\n"); }
 
+static bool spawn_daemon_breakaway(const WCHAR *path, PROCESS_INFORMATION *pi, DWORD *err_out) {
+    if (err_out) *err_out = 0;
+    WCHAR args[4104];
+    swprintf(args, ARRAYSIZE(args), L"\"%ls\"", path);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (nul == INVALID_HANDLE_VALUE) { if (err_out) *err_out = GetLastError(); return false; }
+    HANDLE nul_inh = NULL;
+    BOOL dup_ok = DuplicateHandle(GetCurrentProcess(), nul, GetCurrentProcess(),
+                                  &nul_inh, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    DWORD dup_err = dup_ok ? 0 : GetLastError();
+    CloseHandle(nul);
+    if (!dup_ok || !nul_inh) { if (err_out) *err_out = dup_err; return false; }
+
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size) : NULL;
+    bool attr_ok = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &size) &&
+                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                             &nul_inh, sizeof nul_inh, NULL, NULL);
+    DWORD err = attr_ok ? 0 : GetLastError();
+    WCHAR *env = attr_ok ? desk_build_env_w(NULL) : NULL;
+    if (attr_ok && !env) err = GetLastError();
+    bool ok = false;
+    if (attr_ok && env) {
+        STARTUPINFOEXW si = {0};
+        si.StartupInfo.cb = sizeof si;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = nul_inh;
+        si.StartupInfo.hStdOutput = nul_inh;
+        si.StartupInfo.hStdError = nul_inh;
+        si.lpAttributeList = attrs;
+        ok = CreateProcessW(path, args, NULL, NULL, TRUE,
+                            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB |
+                                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                            env, NULL, &si.StartupInfo, pi) != 0;
+        if (!ok) err = GetLastError();
+    }
+    if (env) free(env);
+    if (attrs) {
+        if (attr_ok) DeleteProcThreadAttributeList(attrs);
+        free(attrs);
+    }
+    CloseHandle(nul_inh);
+    if (!ok && err_out) *err_out = err;
+    return ok;
+}
+
 static void launch(const char *socket) {
     say("engine starting\n");
     HANDLE file = engine_lock(socket, L".launch.lock");
     if (!file) return; // A concurrent launcher holds the lock; relink will retry.
-    WCHAR path[4096], args[4100];
-    STARTUPINFOW si = {0};
+    WCHAR path[4096];
     PROCESS_INFORMATION pi = {0};
-    si.cb = sizeof si;
+    char err_msg[160];
     const char *outcome = "engine down The local engine did not answer\n";
     for (unsigned attempt=0;attempt<400 && WaitForSingleObject(quit,0)==WAIT_TIMEOUT;attempt++) {
         DWORD pid;
@@ -529,9 +663,18 @@ static void launch(const char *socket) {
                     : "engine down Cannot find the engine beside Isocast\n";
                 break;
             }
-            swprintf(args,ARRAYSIZE(args),L"\"%ls\"",path);
-            if (!CreateProcessW(path,args,NULL,NULL,FALSE,DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP,
-                                NULL,NULL,&si,&pi)) { outcome="engine down Cannot start the local engine\n"; break; }
+            DWORD spawn_err = 0;
+            if (!spawn_daemon_breakaway(path, &pi, &spawn_err)) {
+                if (spawn_err) {
+                    snprintf(err_msg, sizeof err_msg,
+                             "engine down Cannot start the local engine (Windows error %lu); open Isocast directly\n",
+                             (unsigned long)spawn_err);
+                    outcome = err_msg;
+                } else {
+                    outcome = "engine down Cannot start the local engine; open Isocast directly\n";
+                }
+                break;
+            }
             CloseHandle(pi.hThread);
         }
         if (WaitForSingleObject(pi.hProcess,50) != WAIT_TIMEOUT) break;
