@@ -200,6 +200,7 @@ priv fn snap_needs_srt(s: Server) -> bool {
 
 priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request, jpeg: bool)
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    if req.notification { return .Null }
     let p = req.params
     let v = snapshot_view(s.ctl.setup, p, jpeg)?
     let target = if jpeg { isocast.proto.text(p, "target", "program") } else { isocast.proto.text(p, "scene", "") }
@@ -263,12 +264,26 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     }
     let width = isocast.proto.dimension(p, "max_width", isocast.proto.dimension(p, "width", 8192))
     if width == 0 || width > 8192 { fail isocast.proto.invalid("snapshot: width must be 1..8192") }
-    if req.notification { return .Null }
-    if is_ws {
-        let mine = 0u64
-        for j in s.snap_queue { if j.client == req.client_id { mine += 1 } }
-        if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
-    } else {
+    let is_remote = !(caller is .LocalPerson { .. } | .LocalMcp { .. })
+    let peer_key = match caller {
+        .RemotePeer { id, .. } => "remote:$id",
+        .Plugin { id, .. } => "plugin:$id",
+        .ObsWebsocket { id, .. } => "ws:$id",
+        _ => "",
+    }
+    if s.snap_queue.len() >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
+    if is_remote {
+        let remote_pending = 0u64
+        let peer_pending = 0u64
+        for j in s.snap_queue {
+            if j.remote {
+                remote_pending += 1
+                if j.peer_key == peer_key { peer_pending += 1 }
+            }
+        }
+        if peer_pending >= 1 { fail isocast.proto.invalid("snapshot: request already pending for this peer") }
+        if remote_pending >= 2 { fail isocast.proto.invalid("snapshot: too many pending remote requests") }
+    } else if !is_ws {
         let peer_id = s.clients[k].snap_peer
         if peer_id != 0 {
             let mine = 0u64
@@ -276,7 +291,6 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
             if mine >= SNAP_CLIENT_MAX { fail isocast.proto.invalid("snapshot: too many pending requests for this client") }
         }
     }
-    if s.snap_queue.len() >= 8 { fail isocast.proto.invalid("snapshot: too many pending requests") }
     let id = req.id.encode()
     if id.len() > 4096 || target.len() > 4096 { fail isocast.proto.invalid("snapshot: request id or target too long") }
     s.snap_next += 1
@@ -293,7 +307,7 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
         width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000 }
     if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
     s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
-        cover_epoch: s.ctl.cover.epoch, target, request })
+        remote: is_remote, peer_key, cover_epoch: s.ctl.cover.epoch, target, request })
     sync_snap_demand(mut s)
     .Null
 }
@@ -651,6 +665,7 @@ test "frame refuses unplaced, disabled and audio sources; remote Viewer refuses 
         assert s.demand.running && s.ctl.engine_state is .Running && s.idle_until > 0 && (s.demand.watching & SNAP_ONLY) == 0
         // Frame-only plugin allowed on program and placed video sources, still refused on unplaced.
         assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"still_on"}"#).is_ok()
+        s.snap_queue.clear()
         assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"slide_on"}"#).is_ok()
         assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"cam_off_scene"}"#).is_err()
     }

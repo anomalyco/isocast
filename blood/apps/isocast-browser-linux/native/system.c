@@ -141,14 +141,23 @@ int32_t br_realpath(const uint8_t *path, size_t n, uint8_t *dst, size_t cap) {
     return copy_out(resolved, dst, cap);
 }
 
-int32_t br_open(int32_t dir, const uint8_t *path, size_t n, bool directory) {
+// mode 0: regular file, mode 1: readable directory, mode 2: search-only ancestor (O_PATH).
+int32_t br_open(int32_t dir, const uint8_t *path, size_t n, uint32_t mode) {
     char name[PATH_MAX];
     if (!path_copy(name, path, n)) return -EINVAL;
-    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
-    if (directory) flags |= O_DIRECTORY;
+    int flags = O_NOFOLLOW | O_CLOEXEC;
+    if (mode == 2u) {
+        flags |= O_PATH | O_DIRECTORY;
+    } else if (mode == 1u) {
+        flags |= O_RDONLY | O_DIRECTORY | O_NONBLOCK;
+    } else if (mode == 0u) {
+        flags |= O_RDONLY | O_NONBLOCK;
+    } else {
+        return -EINVAL;
+    }
     int fd = openat(dir < 0 ? AT_FDCWD : dir, name, flags);
     if (fd < 0) return -errno;
-    if (!directory) {
+    if (mode == 0u) {
         // Opening a FIFO must never block the GTK thread.
         struct stat st;
         int err = fstat(fd, &st) ? errno : !S_ISREG(st.st_mode) ? EISDIR : 0;

@@ -84,6 +84,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
             }
             s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
             s.showing = [r.clone() for r in s.showing if r.peer != fd]
+            s.inv.waiters = [w.clone() for w in s.inv.waiters if w.client != fd]
             if s.starting is .Some(reply) && reply.0 == fd { s.starting = .None }
             if s.splitting is .Some(cut) && cut.0 == fd { s.splitting = .None }
             reactor.Reactor.close_handle(mut io, fd) ?? ()
@@ -118,7 +119,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         let left = std.num.min(2147483647u64, s.ctl.debug.until_ms.saturating_sub(Host.wall())).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
     }
-    for due in [s.book.settle, s.book.retry, s.setup_retry] {
+    for due in [s.book.settle, s.book.retry, s.setup_retry, s.pending_manifests.retry_at] {
         if due > 0 {
             let left = std.num.min(2147483647u64, due.saturating_sub(Host.wall())).to_i32()
             if timeout < 0 || left < timeout { timeout = left }
@@ -147,6 +148,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
             if timeout < 0 || left < timeout { timeout = left }
         }
     }
+    if remote_pending_work(s.clients, remote) { timeout = 0 }
     timeout = remote_timeout(mut s.remote, links, remote, timeout)
     if s.remote.until != 0 && (timeout < 0 || timeout > 1000) { timeout = 1000 }
     for client in s.ws.clients {
@@ -167,6 +169,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     for fd in resume { receive(mut s, mut io, fd)? }
     if !resume.is_empty() { timeout = 0 }
     pump_snapshots(mut s, snaps)
+    pump_inventory(mut s, snaps.inventory)
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
     timeout = protocol_timeout(s, timeout)
     timeout = pump_browser(mut s, mut io, snaps, timeout)?
@@ -183,6 +186,9 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     if s.setup_retry > 0 && Host.wall() >= s.setup_retry {
         let json = isocast.proto.setup_json(s.ctl.setup)
         persist_setup(mut s, json)
+    }
+    if s.pending_manifests.retry_at > 0 && Host.wall() >= s.pending_manifests.retry_at {
+        retry_one_final_manifest(mut s)
     }
     if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Host.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
@@ -269,6 +275,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         }
     }
     pump_snapshots(mut s, snaps)
+    pump_inventory(mut s, snaps.inventory)
     // Heartbeats are transport liveness, independent of watch event filters.
     let now = micros()
     for i in 0..s.clients.len() {
@@ -417,7 +424,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
             }
         }
     }
-    while b.notes.try_recv() is .Ok(msg) { message(mut s, msg)? }
+    drain_notices(mut s, b)?
     if !s.replay_saves.is_empty() {
         let pending = std.mem.replace(mut s.replay_saves, [])
         for req in pending {
@@ -599,7 +606,8 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     s.demand.data_version = Host.wall()*1000
     defer Host.ring_close()
     defer { let _ = Host.os_rpc("os_close", "{}") }
-    defer { s.key.wipe() }
+    if env_key { pin_credential(mut s.pins, "env:stream_key", s.key.expose()) }
+    defer { s.key.wipe(); wipe_pins(mut s.pins) }
     defer { close_srt(mut io, mut s.net); clear_network(mut s.net) }
     let imported: Vec<SrtSecret> = []
     defer wipe_srt(mut imported)
@@ -612,6 +620,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     load_browser_files(mut s)?
     for entry in imported {
         if !persist_secret(s, entry.account, entry.key, false) { fail fault("srt: cannot save passphrase") }
+        pin_credential(mut s.pins, entry.account, entry.key.expose())
     }
     if !imported.is_empty() {
         wipe_srt(mut imported)
@@ -674,6 +683,10 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         let chat = fork { feed_worker(snaps.outbound, snap_wake, 0) }
         let reports = fork { report_worker(snaps.outbound, snap_wake, install) }
         defer { stop_outbound(snaps.outbound); chat.join_ok(); reports.join_ok() }
+        let inv_worker = fork { inventory_worker(snaps.inventory, snap_wake) }
+        defer { snaps.inventory.jobs.close(); inv_worker.join_ok() }
+        s.inv.worker_active = true
+        s.inv.want_refresh = true
         let auth = fork { account_worker(snaps.accounts, snap_wake) }
         defer { snaps.accounts.jobs.close(); auth.join_ok() }
         let anchor = std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER")
@@ -704,6 +717,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         snaps.jobs.close()
         snap.join_ok()
     }
+    retry_final_manifests(mut s)
     std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()
     if loop_err is .Some(e) { fail e }
     std.sys.Fs.remove(s.run_path) ?? ()

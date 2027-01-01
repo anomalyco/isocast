@@ -27,6 +27,13 @@ pub shareable extern service Sys {
     priv fn atomic_new(path: [u8], data: [u8], perm: u32) -> i32 = "blood_mediaio_atomic_new"
     priv fn next(key: u64, mut dst: [u8], mut n: u64, mut kind: i32) -> i32 = "blood_mediaio_next"
     priv fn probe(path: [u8], mut volume: Volume) -> i32 = "blood_mediaio_probe"
+    priv fn open_dir(owner: u64, path: [u8], nofollow: i32, mut key: u64) -> i32 = "blood_mediaio_open_dir"
+    priv fn open_sub_dir(owner: u64, dir_key: u64, name: [u8], mut key: u64) -> i32 = "blood_mediaio_open_sub_dir"
+    priv fn list_open(owner: u64, dir_key: u64, mut key: u64) -> i32 = "blood_mediaio_list_open"
+    priv fn open_at(owner: u64, dir_key: u64, name: [u8], mode: i32, nofollow: i32, direct: i32, perm: u32,
+        reserve: u64, mut key: u64) -> i32 = "blood_mediaio_open_at"
+    priv fn atomic_at(dir_key: u64, name: [u8], data: [u8], perm: u32) -> i32 = "blood_mediaio_atomic_at"
+    priv fn sync_dir_fd(dir_key: u64) -> i32 = "blood_mediaio_sync_dir_fd"
 }
 
 priv fn check(code: i32) fails { mediaio.Error } {
@@ -145,6 +152,48 @@ pub layer Live: mediaio.Storage needs { Sys } {
         out
     }
     fn sync_dir(path: str) fails { mediaio.Error } { check(Sys.sync_dir(path))? }
+    fn open_dir(path: str, no_follow: bool) -> mediaio.Dir fails { mediaio.Error } {
+        let raw = 0u64
+        check(Sys.open_dir(issuer.id(), path, flag(no_follow), mut raw))?
+        mediaio.Dir.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+    }
+    fn open_sub_dir(dir: mediaio.Dir, name: str) -> mediaio.Dir fails { mediaio.Error } {
+        let raw = 0u64
+        check(Sys.open_sub_dir(issuer.id(), key(dir.parts(issuer)?), name, mut raw))?
+        mediaio.Dir.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+    }
+    fn list_dir_at(dir: mediaio.Dir) -> Vec<mediaio.DirEntry> fails { mediaio.Error } {
+        let raw = 0u64
+        check(Sys.list_open(issuer.id(), key(dir.parts(issuer)?), mut raw))?
+        defer check(Sys.close(raw))?
+        let out: Vec<mediaio.DirEntry> = []
+        let name = [0u8; 1024]
+        loop {
+            let n = 0u64
+            let tag = 0i32
+            check(Sys.next(raw, mut name, mut n, mut tag))?
+            if n == 0 { break }
+            let kind: mediaio.DirEntry.Kind = match tag { 1 => .File, 2 => .Dir, 3 => .Symlink, _ => .Other }
+            out.push(mediaio.DirEntry { name: decode(name, n)?, kind })
+        }
+        out
+    }
+    fn open_at(dir: mediaio.Dir, name: str, options: mediaio.OpenOptions) -> mediaio.File fails { mediaio.Error } {
+        let mode: i32 = match options.mode { .CreateNew => 0, .CreateTruncate => 1, .ReadWrite => 2, .ReadOnly => 3 }
+        let raw = 0u64
+        check(Sys.open_at(issuer.id(), key(dir.parts(issuer)?), name, mode, flag(options.no_follow),
+            flag(options.cache_hint == .DirectNoCache), options.file_mode, options.preallocate_bytes, mut raw))?
+        mediaio.File.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+    }
+    fn write_atomic_at(dir: mediaio.Dir, name: str, data: [u8], file_mode: u32) fails { mediaio.Error } {
+        check(Sys.atomic_at(key(dir.parts(issuer)?), name, data, file_mode))?
+    }
+    fn sync_dir_handle(dir: mediaio.Dir) fails { mediaio.Error } {
+        check(Sys.sync_dir_fd(key(dir.parts(issuer)?)))?
+    }
+    fn close_dir(move dir: mediaio.Dir) fails { mediaio.Error } {
+        check(Sys.close(key(dir.into_parts(issuer)?)))?
+    }
 }
 
 priv fn open_close(path: str, mode: mediaio.OpenMode) needs { mediaio.Storage } fails { mediaio.Error } {
@@ -281,5 +330,45 @@ test "ReadWrite refuses hardlinks, leaf symlinks and locked writers, while allow
         assert (try open_close(std.path.join(linked, "symlink.mov"), .ReadWrite)) is .Err(.IsSymlink)
         open_close(via_linked, .ReadWrite)?
         open_close(path, .ReadWrite)?
+    }
+}
+
+test "pinned directory handle stays bound to its original inode after parent rename and symlink swap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys, Live } {
+        let dir = std.r#test.TempDir.with_prefix("mediaio-pin")?
+        defer dir.close()?
+        let root = dir.path()
+        let proj = std.path.join(root, "proj")
+        let moved = std.path.join(root, "moved")
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.create_dir_mode(proj, 0o700)?
+        std.sys.Fs.create_dir_mode(outside, 0o700)?
+        mediaio.Storage.write_atomic(std.path.join(proj, "m.json"), b"orig", 0o600)?
+        mediaio.Storage.write_atomic(std.path.join(proj, "a.bin"), b"1234", 0o600)?
+        mediaio.Storage.write_atomic(std.path.join(outside, "m.json"), b"keep", 0o600)?
+        mediaio.Storage.write_atomic(std.path.join(outside, "a.bin"), b"keep", 0o600)?
+        let rdir = mediaio.Storage.open_dir(root, false)?
+        defer mediaio.Storage.close_dir(move rdir)?
+        let pdir = mediaio.Storage.open_sub_dir(rdir, "proj")?
+        defer mediaio.Storage.close_dir(move pdir)?
+        // Swap the directory path with a symlink to outside after opening pdir.
+        std.sys.Fs.rename(proj, moved)?
+        std.sys.Fs.symlink(outside, proj)?
+        // Handle-relative operations must still target moved, leaving outside untouched.
+        let items = mediaio.Storage.list_dir_at(pdir)?
+        assert items.len() == 2
+        {
+            let f = mediaio.Storage.open_at(pdir, "a.bin", .{ mode: .ReadWrite, no_follow: true })?
+            defer mediaio.Storage.close(move f)?
+            mediaio.Storage.write_at(mut f, 0, b"5678")?
+        }
+        mediaio.Storage.write_atomic_at(pdir, "m.json", b"updated", 0o600)?
+        mediaio.Storage.sync_dir_handle(pdir)?
+        assert std.sys.Fs.read_text(std.path.join(moved, "m.json"))? == "updated"
+        assert std.sys.Fs.read_text(std.path.join(moved, "a.bin"))? == "5678"
+        assert std.sys.Fs.read_text(std.path.join(outside, "m.json"))? == "keep"
+        assert std.sys.Fs.read_text(std.path.join(outside, "a.bin"))? == "keep"
+        // Symlinked subdirectory must be refused by open_sub_dir.
+        match try mediaio.Storage.open_sub_dir(rdir, "proj") { .Ok(d) => { mediaio.Storage.close_dir(move d)?; assert false }, .Err(e) => assert e is .IsSymlink }
     }
 }

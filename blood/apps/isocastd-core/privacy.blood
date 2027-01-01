@@ -88,8 +88,9 @@ priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Op
     if target == path { return .Some(target) }
     if leaves_root(path, target, roots) { return .None }
     // An alias before a shared folder can hide its lexical prefix. Check
-    // the parents too, so another link inside cannot lead an image out.
-    if image && !roots.is_empty() {
+    // the parents too, so another link inside cannot lead a file out.
+    let _ = image
+    if !roots.is_empty() {
         let dir = path.clone()
         while dir != "/" {
             let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? return .None
@@ -103,7 +104,7 @@ priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Op
 }
 
 priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str]) -> std.json.Value needs { std.sys.Fs } {
-    selected_clips(before, doc, cfg, roots, cfg.os == "macos")
+    selected_clips(before, doc, cfg, roots, cfg.os == "macos" || cfg.os == "linux")
 }
 
 priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
@@ -173,7 +174,7 @@ priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
 priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
     let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
     if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES") { return (doc.clone(), false) }
-    let media = s.cfg.os == "macos" && !text.starts_with(RESOLVED_CLIPS)
+    let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && !text.starts_with(RESOLVED_CLIPS)
     (selected_clips(.Null, doc, s.cfg, s.book.roots.get(), media), true)
 }
 
@@ -186,11 +187,12 @@ priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> st
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" }
-    if s.cfg.os == "windows" || (!images && !(s.cfg.os == "macos" && (s.ctl.setup.sources.any { row => row.kind == "media" }))) { return }
+    let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && (s.ctl.setup.sources.any { row => row.kind == "media" })
+    if s.cfg.os == "windows" || (!images && !media) { return }
     let (doc, upgrade) = if saved { stored_clips(s, s.ctl.setup.raw, path)? }
         else { (local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get()), false) }
     s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
-    if images && upgrade { atomic(path, collection_text(doc)) ?? () }
+    if (images || media) && upgrade { atomic(path, collection_text(doc)) ?? () }
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
@@ -489,4 +491,35 @@ test "camera-only privacy draws need a new frame after the cut, on the same feed
     assert camera_progress(draw, 13, .Some(9), 55) == .Some(false)
     assert camera_progress(draw, 12, .Some(8), 100) == .Some(false)
     assert camera_progress(draw, 12, .None, 99) == .Some(false)
+}
+
+@target(os: "linux")
+test "local media selection resolves symlinks once without leaving approved roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("isocast-priv")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let shared = "$base/shared"
+        let outside = "$base/outside"
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/clip.mkv", "x")?
+        std.sys.write_text("$shared/in.mkv", "y")?
+        std.sys.Fs.symlink("$outside/clip.mkv", "$base/local-link.mkv")?
+        std.sys.Fs.symlink("$shared/in.mkv", "$shared/in-link.mkv")?
+        std.sys.Fs.symlink("$outside/clip.mkv", "$shared/escape-link.mkv")?
+        let cfg = Settings { os: "linux", home: base.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let roots: Vec<str> = [shared.clone()]
+        let doc = isocast.proto.parse_json(
+            "{\"sources\":[{\"id\":\"a\",\"kind\":\"media\",\"files\":[\"$base/local-link.mkv\"]},{\"id\":\"b\",\"kind\":\"media\",\"files\":[\"$shared/in-link.mkv\"]},{\"id\":\"c\",\"kind\":\"media\",\"files\":[\"$shared/escape-link.mkv\"]}]}"
+        )?
+        let out = local_clips(.Null, doc, cfg, roots.view_of())
+        let rows = isocast.proto.items(isocast.proto.get(out, "sources"))
+        assert isocast.proto.strings(isocast.proto.get(rows[0], "files")) == ["$outside/clip.mkv"]
+        assert isocast.proto.strings(isocast.proto.get(rows[1], "files")) == ["$shared/in.mkv"]
+        assert isocast.proto.strings(isocast.proto.get(rows[2], "files")) == ["$shared/escape-link.mkv"]
+    }
 }

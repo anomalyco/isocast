@@ -376,9 +376,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let step = mediatime.rescale(1, mediatime.TICKS_PER_SEC, fps.to_u64(), .HalfUp, 0) ?? fail fault("warmup rate")
     let targets: Vec<compositor.OutputSpec> = []
     for enc in mut encs { targets.push(target(mut enc)?) }
+    let warnings = RenderWarnings {}
     let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
     blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
-    render(mut gpu, caps, blank, targets, mut encs, step, true, 0)?
+    render(b, mut warnings, mut gpu, caps, blank, targets, mut encs, step, true, 0)?
     drain_video(b, mut route, mut encs, true)?
     returns(b, mut route)
     Host.span(3, warm)
@@ -926,6 +927,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             sample_screen(mut screen, b, d, take, (slot.to_f64()+0.5)/fps.to_f64(), (frame_no.to_f64()+0.5)/fps.to_f64(), route.disk)
         }
         scene_motion(mut motion, mut setup, d, due)
+        sync_motion_warning(b, mut warnings, motion.last_warning)
+        warnings.tick_warned = false
         if !d.covered && d.freeze_before && d.epoch == previous.epoch && due < d.changed+d.duration_ticks {
             if d.changed != previous.changed {
                 pinned_live = freeze(mut pinned, clips, 19100)
@@ -937,8 +940,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             thaw(mut pinned)
             pinned_live.clear()
         }
-        let scene = if d.covered { program(mut blend, setup, d, due, index, [], clips, []) }
-            else { program(mut blend, setup, d, due, index, live, clips, outgoing_clips(pinned, clips, pinned_live, d.epoch)) }
+        let max_layers = caps.max_layers.to_u64()
+        let scene = if d.covered { program_bounded(mut blend, setup, d, due, index, [], clips, [], max_layers) }
+            else { program_bounded(mut blend, setup, d, due, index, live, clips, outgoing_clips(pinned, clips, pinned_live, d.epoch), max_layers) }
         if !d.covered && motion.text is .Some(surface) {
             let id = scene.layers.len()+1
             let rect = compositor.Rect.new(0.0, 0.0, surface.width.to_f32(), surface.height.to_f32())
@@ -952,7 +956,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             for feed in mut d.feeds { feed.fps = std.num.min(feed.fps, preview_fps) }
             share_picture(mut gpu, caps, mut rings, b, setup, scene, d, index, due, live, clips, mut screen)
         }
-        render(mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
+        render(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
         for i in 0..extra.len() {
             let view = views[view_ids[i]]
             let state = d.clone()
@@ -962,12 +966,13 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             // private recording path bypasses the viewer's cover scene.
             if !view.source.is_empty() && !view.stream && !view.monitor { state.covered = false }
             if view.monitor && !watch.program { state.scene = watch.scene }
-            let isolated = if state.covered { compose(setup, state, index, view, [], clips) }
-                else { compose(setup, state, index, view, live, clips) }
+            let isolated = if state.covered { compose_bounded(setup, state, index, view, [], clips, max_layers) }
+                else { compose_bounded(setup, state, index, view, live, clips, max_layers) }
             screens(mut screen, mut isolated, state, setup, view, false)
             let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() } else { duration }
-            render(mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
+            render(b, mut warnings, mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
         }
+        if !warnings.tick_warned { warnings.render = "" }
         // Submit only after the recording and live outputs. Let them catch
         // up before spending another GPU pass on a waiting viewer.
         if snapshot is .Some(r) && (!(route.disk || route.live) || (depth == 0 && elapsed_us(ticks(), due) < budget)) {

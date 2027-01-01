@@ -107,6 +107,66 @@ priv fn discover_obs(s: Server, p: std.json.Value) -> std.json.Value needs { std
     isocast.proto.object([("folder", isocast.proto.string(folder)), ("found", isocast.proto.value(found)), ("collections", isocast.proto.array(cols)), ("profiles", isocast.proto.array(profiles)), ("errors", isocast.proto.array(errors))])
 }
 
+priv fn scene_references_any(rows: [std.json.Value], targets: [str], depth: u64) -> bool {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return false }
+    for row in rows {
+        let sc = isocast.proto.text(row, "scene", "")
+        if !sc.is_empty() && (targets.any { t => t == sc }) { return true }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() && scene_references_any(isocast.proto.items(ch), targets, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn skip_overlimit_obs_scenes(collection: std.json.Value, mut notes: Vec<str>, mut skipped: Vec<std.json.Value>) -> std.json.Value {
+    let parsed = isocast.proto.from_setup(collection) ?? return collection.clone()
+    let raw_scenes = isocast.proto.items(isocast.proto.get(collection, "scenes"))
+    if raw_scenes.len() > isocast.proto.MAX_SCENES_CHECKED { return collection.clone() }
+    let bad = isocast.proto.overlimit_scenes(parsed, isocast.proto.MAX_SCENE_LAYERS)
+    if bad.is_empty() { return collection.clone() }
+    let dropped_map = std.BTreeMap.new<str, str>()
+    for pair in bad { let _ = dropped_map.insert(pair.0.clone(), pair.1.clone()) }
+    let kept: Vec<std.json.Value> = []
+    let dropped_ids: Vec<str> = []
+    let dropped_reasons: Vec<str> = []
+    for row in raw_scenes {
+        let sid = isocast.proto.text(row, "id", "")
+        match dropped_map.get_cloned(sid) {
+            .Some(why) => {
+                dropped_ids.push(sid)
+                dropped_reasons.push(why)
+            },
+            .None => kept.push(row.clone()),
+        }
+    }
+    if dropped_ids.is_empty() || kept.is_empty() { return collection.clone() }
+    for row in kept {
+        if scene_references_any(isocast.proto.items(isocast.proto.get(row, "items")), dropped_ids, 0) {
+            return collection.clone()
+        }
+    }
+    for i in 0..dropped_ids.len() {
+        let sid = dropped_ids[i]
+        let why = dropped_reasons[i]
+        notes.push("Scene \"$sid\" skipped: $why")
+        skipped.push(isocast.proto.object([
+            ("kind", isocast.proto.string("scene")),
+            ("obs", isocast.proto.string(sid)),
+            ("reason", isocast.proto.string(why)),
+        ]))
+    }
+    let out = assigned(collection, "scenes", isocast.proto.array(kept.clone()))
+    let active = isocast.proto.text(out, "active_scene", "")
+    if dropped_ids.contains(active) {
+        out = assigned(out, "active_scene", isocast.proto.string(isocast.proto.text(kept[0], "id", "")))
+    }
+    let preview = isocast.proto.text(out, "preview_scene", "")
+    if dropped_ids.contains(preview) {
+        out = assigned(out, "preview_scene", .Null)
+    }
+    out
+}
+
 priv fn library_part(doc: std.json.Value, profile: bool) -> std.json.Value {
     let part = std.json.object()
     let fps = isocast.proto.get(isocast.proto.get(doc, "canvas"), "fps")
@@ -172,6 +232,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
             collection = library_part(doc, false)
             let size = edit_fields(isocast.proto.get(collection, "canvas"), p, ["width", "height"], [])?
             collection = assigned(collection, "canvas", size)
+            collection = skip_overlimit_obs_scenes(collection, mut notes, mut skipped)
         }
         if !prof.is_empty() {
             let recording = isocast.proto.get(doc, "recording")
@@ -257,7 +318,9 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let secret = secrets.Secret.new(key)
         defer secret.wipe()
         let account = isocast.control.key_account(next.stream.service, next.stream.server)
+        if saved_secret(s, account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, account, prev.expose()) }
         if !persist_secret(s, account, secret, false) { fail wrong_state("profile: secret store unavailable") }
+        pin_credential(mut s.pins, account, secret.expose())
         s.account = ""
         s.keys_sig = ""
     }
