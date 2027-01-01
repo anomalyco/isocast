@@ -1,14 +1,79 @@
 namespace isocast.library
 
-pub const ACTIONS: str = "recording.start, recording.stop, recording.toggle, recording.pause, recording.resume, recording.pause_toggle, recording.split, recording.marker, stream.start, stream.stop, stream.toggle, replay.start, replay.stop, replay.save, scene.switch:<id>, scene.take, cover.on, cover.off, cover.toggle, audio.mute:<id>, audio.unmute:<id>, audio.toggle:<id>, audio.ptt:<id>, display.blackout:<id>, display.clear:<id>, display.live:<id>, vcam.toggle, zoom.toggle:<id>"
+pub const ACTIONS: str = "recording.start, recording.stop, recording.toggle, streaming.start, streaming.stop, streaming.toggle, replay.start, replay.stop, replay.toggle, replay.save, recording.pause, recording.resume, recording.pause_toggle, recording.split, recording.marker, studio.toggle, transition.take, scene.switch, scene.preview, scene.switch_index, scene.preview_index, transition.set, transition.take_with, program.screenshot, profile.switch, collection.switch, item.show, item.hide, item.toggle, source.zoom_to_mouse, cover.on, cover.off, cover.toggle, audio.mute, audio.unmute, audio.toggle, audio.push_to_talk, audio.push_to_mute"
 
-pub struct Binding { pub id: str, pub keys: str, pub action: str }
+pub const MAX_MARKER_LABEL_BYTES: u64 = 4096
+pub const MAX_SCREENSHOT_PATH_BYTES: u64 = 4096
+pub const MAX_TRANSITION_MS: u64 = 10000
+pub const MAX_STAGGER_MS: u64 = 2000
+
+pub struct Binding {
+    pub id: str,
+    pub keys: str,
+    pub action: str,
+    pub args: std.json.Value = .Null,
+}
+
 pub struct Hotkeys { priv bindings: Vec<Binding> = [], priv revision: u64 = 0 }
+
+pub struct ParsedHotkeys {
+    pub bindings: std.json.Value,
+    pub warnings: Vec<str>,
+}
+
+pub struct HotkeysPatchResult {
+    pub configured: std.json.Value,
+    pub bindings: std.json.Value,
+    pub warnings: Vec<str>,
+    pub dropped_retired: Vec<str>,
+}
 
 pub fn Hotkeys.new() -> Hotkeys { Hotkeys {} }
 pub fn Hotkeys.actions() -> Vec<str> { ACTIONS.split(", ") }
 pub fn Hotkeys.revision(h: Hotkeys) -> u64 { h.revision }
 pub fn Hotkeys.list(h: Hotkeys) -> [Binding] { h.bindings.view_of() }
+
+pub fn is_hold_action(action: str) -> bool {
+    action == "audio.push_to_talk" || action == "audio.push_to_mute"
+}
+
+/// Map legacy Blood action names and empty marker args to canonical Rust forms.
+pub fn canonicalize_action_and_args(action: str, args: std.json.Value) -> (str, std.json.Value) {
+    let mapped = match action {
+        "stream.start" => "streaming.start",
+        "stream.stop" => "streaming.stop",
+        "stream.toggle" => "streaming.toggle",
+        "scene.take" => "transition.take",
+        "audio.ptt" => "audio.push_to_talk",
+        "zoom.toggle" => "source.zoom_to_mouse",
+        _ => action.clone(),
+    }
+    if mapped == "recording.marker" && args.is_object() && args.len() == 0 {
+        let filled = std.json.object()
+        filled.push("label", .Str { value: "Marker" })
+        return (mapped, filled.finish())
+    }
+    (mapped, args.clone())
+}
+
+pub fn key_names() -> Vec<str> {
+    let keys: Vec<str> = []
+    for b in 97u8..123u8 { let s = ""; s.push_byte(b); keys.push(s) }
+    for b in 48u8..58u8 { let s = ""; s.push_byte(b); keys.push(s) }
+    for n in 1u64..21u64 { keys.push("f$n") }
+    for n in 0u64..10u64 { keys.push("numpad_$n") }
+    for name in [
+        "space", "return", "tab", "escape", "backspace", "delete",
+        "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
+        "minus", "equal", "left_bracket", "right_bracket", "backslash",
+        "semicolon", "quote", "comma", "period", "slash", "grave",
+        "numpad_decimal", "numpad_multiply", "numpad_plus", "numpad_clear",
+        "numpad_divide", "numpad_enter", "numpad_minus", "numpad_equal",
+        "media_play_pause", "media_next", "media_previous",
+        "media_volume_up", "media_volume_down", "media_mute",
+    ] { keys.push(name.clone()) }
+    keys
+}
 
 priv fn valid_key(key: str) -> bool {
     if key.len() == 1 { return std.text.is_ascii_alnum(key.byte(0)) }
@@ -29,37 +94,772 @@ priv fn valid_key(key: str) -> bool {
     }
 }
 
-/// Cmd and Super name the same modifier, so they also conflict with each other.
-pub fn normalize_chord(keys: str) -> str fails { Error } {
-    if keys.len() > 128 || has_control(keys) { fail .Invalid("keys: expected a chord such as ctrl+alt+p") }
-    let parts = std.text.ascii_lower_str(keys).split("+")
-    let key = (parts.pop() ?? fail .Invalid("keys")).trim()
-    if !valid_key(key) {
-        fail .Invalid("keys: valid keys include a–z, 0–9, f1–f20, space, return, escape, arrows, numpad and media keys")
+priv fn is_bare_allowed(key: str) -> bool {
+    if key.starts_with("numpad_") || key.starts_with("media_") { return true }
+    if key.starts_with("f") {
+        let n = std.num.parse_u64(key.strip_prefix("f") ?? return false) ?? return false
+        return n >= 13 && n <= 20 && key == "f$n"
     }
-    let mods: Vec<str> = []
+    false
+}
+
+priv fn is_navigation_key(key: str) -> bool {
+    match key {
+        "space" | "tab" | "return" | "backspace" | "delete" | "left" | "right" |
+        "up" | "down" | "home" | "end" | "pageup" | "pagedown" => true,
+        _ => false,
+    }
+}
+
+priv fn is_reserved_chord(mods: u32, key: str) -> bool {
+    let letter = key.len() == 1 && std.text.is_ascii_alpha(key.byte(0))
+    let digit = key.len() == 1 && std.text.is_ascii_digit(key.byte(0))
+    let nav = is_navigation_key(key)
+    let cmd_punct = match key {
+        "comma" | "grave" | "period" | "minus" | "equal" | "left_bracket" |
+        "right_bracket" | "semicolon" | "slash" | "backslash" => true,
+        _ => false,
+    }
+    let command_shortcut = (mods == 8u32 || mods == 12u32) && (letter || digit || nav || cmd_punct)
+    let control_shortcut = (mods == 1u32 || mods == 5u32) && (letter || nav)
+    let ctrl_cmd_sys = (mods == 9u32 || mods == 13u32) && (key == "f" || key == "q" || key == "space")
+    let screenshot_sys = mods == 13u32 && (key == "3" || key == "4" || key == "5")
+    let alt_cmd_sys = (mods == 10u32 || mods == 14u32) && match key {
+        "escape" | "q" | "h" | "m" | "w" | "d" | "space" | "c" | "v" | "f" |
+        "r" | "t" | "i" | "j" | "l" | "n" | "p" | "s" | "u" => true,
+        _ => false,
+    }
+    command_shortcut || control_shortcut || ctrl_cmd_sys || screenshot_sys || alt_cmd_sys
+}
+
+/// Normalize a hotkey chord into canonical ctrl+alt+shift+cmd+<key> form.
+/// Accepts "super" as an alias for "cmd" for compatibility with existing clients.
+pub fn normalize_chord(keys: str) -> str fails { Error } {
+    if keys.len() > 128 || has_control(keys) {
+        fail .Invalid("keys: chord must be at most 128 bytes; use modifiers plus one named key")
+    }
+    let parts = std.text.ascii_lower_str(keys).split("+")
+    let key = parts.pop() ?? fail .Invalid("keys: expected a chord such as ctrl+alt+p")
+    if !valid_key(key) {
+        fail .Invalid("keys: unknown key '$key'; valid keys include a-z, 0-9, f1-f20, space, return, escape, arrows, numpad and media keys")
+    }
+    let mods = 0u32
     for part in parts {
-        let name = part.trim()
-        let m = if name == "cmd" { "super" } else { name.clone() }
-        if m != "ctrl" && m != "alt" && m != "shift" && m != "super" {
-            fail .Invalid("keys: valid modifiers are ctrl, alt, shift, super (cmd)")
+        let bit = match part {
+            "ctrl" => 1u32,
+            "alt" => 2u32,
+            "shift" => 4u32,
+            "cmd" | "super" => 8u32,
+            _ => fail .Invalid("keys: unknown modifier '$part'; valid modifiers: ctrl, alt, shift, cmd"),
         }
-        if mods.contains(m) { fail .Duplicate("keys: duplicate modifier $m") }
-        mods.push(m)
+        if (mods & bit) != 0u32 {
+            fail .Duplicate("keys: duplicate modifier '$part'; use each of ctrl, alt, shift, cmd once")
+        }
+        mods = mods | bit
+    }
+    if (mods & (1u32 | 8u32)) == 0u32 && !is_bare_allowed(key) {
+        fail .Invalid("keys: this key needs ctrl or cmd; shift/alt alone or together are reserved for typing and navigation. Bare f13-f20, numpad and media keys are allowed")
+    }
+    if is_reserved_chord(mods, key) {
+        fail .Invalid("keys: reserved system/app shortcut; choose an unused ctrl+alt or ctrl+cmd chord, or f13-f20/a keypad/media key")
     }
     let result = ""
-    for m in ["ctrl", "alt", "shift", "super"] { if mods.contains(m) { result.push("$m+") } }
+    if (mods & 1u32) != 0u32 { result.push("ctrl+") }
+    if (mods & 2u32) != 0u32 { result.push("alt+") }
+    if (mods & 4u32) != 0u32 { result.push("shift+") }
+    if (mods & 8u32) != 0u32 { result.push("cmd+") }
     result.push(key)
     result
 }
 
 pub fn validate_action(action: str) fails { Error } {
-    if action.len() > 96 { fail .Invalid("action") }
-    let query = if (try action.split_once(":")) is .Ok(pair) {
-        if !valid_id(pair.after, 64) { fail .Invalid("action: expected a target id") }
-        "${pair.before}:<id>"
-    } else { action.clone() }
-    if !Hotkeys.actions().contains(query) { fail .Invalid("action: valid actions are $ACTIONS") }
+    if action.len() > 96 || !Hotkeys.actions().contains(action) {
+        fail .Invalid("action: unknown '$action'; valid actions: $ACTIONS")
+    }
+}
+
+priv fn check_object_keys(v: std.json.Value, allowed: [str], path: str) fails { Error } {
+    let .Object { keys, .. } = v else { fail .Invalid("$path: must be an object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for a in allowed { if a == k { break true } } else { false }
+        if !ok { fail .Invalid("$path.$k: unknown field") }
+    }
+}
+
+priv fn check_canvas_opt(v: std.json.Value, path: str) fails { Error } {
+    if v.get_view("canvas") is .Some(c) {
+        let name = c.as_str() ?? fail .Invalid("$path.canvas: expected a canvas id")
+        if !valid_id(name, 32) {
+            fail .Invalid("$path.canvas: use 1-32 lowercase letters, digits and dashes")
+        }
+    }
+}
+
+priv fn check_req_str(v: std.json.Value, field: str, path: str) -> str fails { Error } {
+    let f = v.get(field) ?? fail .Invalid("$path.$field: missing required string")
+    f.as_str() ?? fail .Invalid("$path.$field: expected a string")
+}
+
+priv fn check_u32(v: std.json.Value, path: str) -> u64 fails { Error } {
+    let n = v.as_u64() ?? fail .Invalid("$path: expected a non-negative integer")
+    if n > 4294967295u64 { fail .Invalid("$path: out of range for u32") }
+    n
+}
+
+priv fn is_hex_color(s: str) -> bool {
+    if !s.starts_with("#") { return false }
+    let n = s.len() - 1
+    if n != 3 && n != 6 && n != 8 { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn validate_easing(v: std.json.Value, path: str) fails { Error } {
+    if v.as_str() is .Some(name) {
+        match name {
+            "linear" | "ease_in" | "ease_out" | "ease_in_out" => return,
+            _ => fail .Invalid("$path: expected linear, ease_in, ease_out or ease_in_out"),
+        }
+    }
+    let .Object { keys, .. } = v else { fail .Invalid("$path: invalid easing") }
+    if v.get_view("cubic_bezier").is_some() {
+        check_object_keys(v, ["cubic_bezier"], path)?
+        let pts = v.get("cubic_bezier") ?? fail .Invalid("$path.cubic_bezier: expected 4 numbers")
+        let .List { items } = pts else { fail .Invalid("$path.cubic_bezier: expected 4 numbers") }
+        if items.len() != 4 { fail .Invalid("$path.cubic_bezier: expected 4 numbers") }
+        for i in 0..4u64 {
+            let x = items.get(i).as_f64() ?? fail .Invalid("$path.cubic_bezier: expected finite numbers")
+            if x.is_nan() || x.is_infinite() { fail .Invalid("$path.cubic_bezier: expected finite numbers") }
+            if (i == 0 || i == 2) && (x < 0.0 || x > 1.0) {
+                fail .Invalid("$path.cubic_bezier: x1 and x2 must be between 0 and 1")
+            }
+        }
+        return
+    }
+    if v.get_view("steps").is_some() {
+        check_object_keys(v, ["steps", "position"], path)?
+        let steps = check_u32(v.get("steps") ?? .Null, "$path.steps")?
+        let pos = "end"
+        if v.get_view("position") is .Some(p) {
+            pos = p.as_str() ?? fail .Invalid("$path.position: expected start, end, both or none")
+            match pos {
+                "start" | "end" | "both" | "none" => {},
+                _ => fail .Invalid("$path.position: expected start, end, both or none"),
+            }
+        }
+        if steps == 0 || (pos == "none" && steps < 2) {
+            fail .Invalid("$path.steps: expected at least 1 step (2 for position none)")
+        }
+        return
+    }
+    if v.get_view("spring").is_some() {
+        check_object_keys(v, ["spring"], path)?
+        let sp = v.get("spring") ?? .Null
+        check_object_keys(sp, ["stiffness", "damping", "mass"], "$path.spring")?
+        for field in ["stiffness", "damping", "mass"] {
+            if sp.get_view(field) is .Some(val) {
+                let x = val.as_f64() ?? fail .Invalid("$path.spring.$field: expected a positive number")
+                if x.is_nan() || x.is_infinite() || x <= 0.0 {
+                    fail .Invalid("$path.spring.$field: expected a positive finite number")
+                }
+            }
+        }
+        return
+    }
+    if keys.len() == 0 { fail .Invalid("$path: invalid easing") }
+    fail .Invalid("$path: invalid easing")
+}
+
+priv fn validate_direction(v: std.json.Value, path: str) fails { Error } {
+    let d = v.as_str() ?? fail .Invalid("$path: expected left, right, up or down")
+    match d {
+        "left" | "right" | "up" | "down" => {},
+        _ => fail .Invalid("$path: expected left, right, up or down"),
+    }
+}
+
+priv fn validate_luma_pattern(v: std.json.Value, path: str) fails { Error } {
+    let p = v.as_str() ?? fail .Invalid("$path: expected a luma pattern name")
+    match p {
+        "horizontal" | "vertical" | "diagonal" | "barn_door_horizontal" | "barn_door_vertical" |
+        "box" | "circle" | "diamond" | "clock" | "blinds_horizontal" | "blinds_vertical" |
+        "checkerboard" => {},
+        _ => fail .Invalid("$path: unknown luma pattern '$p'"),
+    }
+}
+
+priv fn validate_transition(v: std.json.Value, path: str) fails { Error } {
+    if !v.is_object() { fail .Invalid("$path: must be an object") }
+    let kind = if v.get_view("kind") is .Some(k) {
+        k.as_str() ?? fail .Invalid("$path.kind: expected a transition kind")
+    } else { fail .Invalid("$path.kind: missing required transition kind") }
+    let allowed: Vec<str> = match kind {
+        "cut" | "fade" => ["kind", "duration_ms", "freeze_before"],
+        "swipe" => ["kind", "duration_ms", "freeze_before", "direction", "swipe_in", "easing"],
+        "slide" => ["kind", "duration_ms", "freeze_before", "direction", "easing"],
+        "fade_to_color" => ["kind", "duration_ms", "freeze_before", "color", "switch_point"],
+        "luma_wipe" => ["kind", "duration_ms", "freeze_before", "pattern", "image", "softness", "invert"],
+        "stinger" => ["kind", "duration_ms", "freeze_before", "file", "cut_point_ms", "matte"],
+        "move" => ["kind", "duration_ms", "freeze_before", "easing", "stagger_ms"],
+        "keyframes" => ["kind", "duration_ms", "freeze_before", "easing", "exit", "enter"],
+        "shader" => ["kind", "duration_ms", "freeze_before", "file", "easing", "feedback", "params"],
+        _ => fail .Invalid("$path.kind: unknown transition kind '$kind'"),
+    }
+    check_object_keys(v, allowed.view_of(), path)?
+    if v.get_view("duration_ms") is .Some(d) {
+        let ms = check_u32(d, "$path.duration_ms")?
+        if kind != "stinger" && ms > MAX_TRANSITION_MS {
+            fail .Invalid("$path.duration_ms: $ms ms is longer than 10 s")
+        }
+    }
+    if v.get_view("freeze_before") is .Some(fb) && !fb.is_bool() {
+        fail .Invalid("$path.freeze_before: expected true or false")
+    }
+    match kind {
+        "cut" | "fade" => {},
+        "swipe" => {
+            if v.get_view("direction") is .Some(d) { validate_direction(d, "$path.direction")? }
+            if v.get_view("swipe_in") is .Some(si) && !si.is_bool() { fail .Invalid("$path.swipe_in: expected true or false") }
+            if v.get_view("easing") is .Some(e) { validate_easing(e, "$path.easing")? }
+        },
+        "slide" => {
+            if v.get_view("direction") is .Some(d) { validate_direction(d, "$path.direction")? }
+            if v.get_view("easing") is .Some(e) { validate_easing(e, "$path.easing")? }
+        },
+        "fade_to_color" => {
+            if v.get_view("color") is .Some(c) {
+                let s = c.as_str() ?? fail .Invalid("$path.color: expected #rgb, #rrggbb or #rrggbbaa")
+                if !is_hex_color(s) { fail .Invalid("$path.color: '$s' is not a colour; use #rgb, #rrggbb or #rrggbbaa") }
+            }
+            if v.get_view("switch_point") is .Some(sp) {
+                let x = sp.as_f64() ?? fail .Invalid("$path.switch_point: expected 0 to 100")
+                if x.is_nan() || x.is_infinite() || x < 0.0 || x > 100.0 {
+                    fail .Invalid("$path.switch_point: out of range; use 0 to 100 (%)")
+                }
+            }
+        },
+        "luma_wipe" => {
+            if v.get_view("pattern") is .Some(p) { validate_luma_pattern(p, "$path.pattern")? }
+            if v.get_view("invert") is .Some(inv) && !inv.is_bool() { fail .Invalid("$path.invert: expected true or false") }
+            if v.get_view("softness") is .Some(s) {
+                let x = s.as_f64() ?? fail .Invalid("$path.softness: expected 0 to 1")
+                if x.is_nan() || x.is_infinite() || x < 0.0 || x > 1.0 {
+                    fail .Invalid("$path.softness: out of range; use 0 to 1")
+                }
+            }
+            if v.get_view("image") is .Some(img) && !img.is_null() {
+                let s = img.as_str() ?? fail .Invalid("$path.image: expected a picture file path")
+                if s.is_empty() { fail .Invalid("$path.image: give a picture file, or leave image out to use the pattern") }
+            }
+        },
+        "stinger" => {
+            let f = check_req_str(v, "file", path)?
+            if f.is_empty() { fail .Invalid("$path.file: give the stinger's video file") }
+            let has_cut = false
+            if v.get_view("cut_point_ms") is .Some(cp) && !cp.is_null() {
+                let _ = check_u32(cp, "$path.cut_point_ms")?
+                has_cut = true
+            }
+            let has_matte = false
+            if v.get_view("matte") is .Some(m) && !m.is_null() {
+                check_object_keys(m, ["layout", "invert"], "$path.matte")?
+                if m.get_view("invert") is .Some(inv) && !inv.is_bool() { fail .Invalid("$path.matte.invert: expected true or false") }
+                if m.get_view("layout") is .Some(l) {
+                    let ls = l.as_str() ?? fail .Invalid("$path.matte.layout: expected side_by_side or stacked")
+                    if ls != "side_by_side" && ls != "stacked" {
+                        fail .Invalid("$path.matte.layout: expected side_by_side or stacked")
+                    }
+                }
+                has_matte = true
+            }
+            if has_matte && has_cut {
+                fail .Invalid("$path.cut_point_ms: with a matte the matte switches the scenes, so there is no cut point; remove one of them")
+            }
+        },
+        "move" => {
+            if v.get_view("easing") is .Some(e) { validate_easing(e, "$path.easing")? }
+            if v.get_view("stagger_ms") is .Some(st) {
+                let ms = check_u32(st, "$path.stagger_ms")?
+                if ms > MAX_STAGGER_MS { fail .Invalid("$path.stagger_ms: $ms ms is longer than 2000 ms") }
+            }
+        },
+        "keyframes" => {
+            if v.get_view("easing") is .Some(e) { validate_easing(e, "$path.easing")? }
+            for field in ["exit", "enter"] {
+                if v.get_view(field) is .Some(fv) && !fv.is_null() {
+                    let s = fv.as_str() ?? fail .Invalid("$path.$field: expected a keyframe set id")
+                    if s.is_empty() { fail .Invalid("$path.$field: give a keyframe set id, or leave it out") }
+                }
+            }
+        },
+        "shader" => {
+            let f = check_req_str(v, "file", path)?
+            if f.is_empty() || has_control(f) { fail .Invalid("$path.file: give a .wgsl shader file path") }
+            if v.get_view("easing") is .Some(e) { validate_easing(e, "$path.easing")? }
+            if v.get_view("feedback") is .Some(fb) && !fb.is_bool() { fail .Invalid("$path.feedback: expected true or false") }
+            if v.get_view("params") is .Some(pr) && !pr.is_object() { fail .Invalid("$path.params: expected an object") }
+        },
+        _ => {},
+    }
+}
+
+/// Strict validation of a hotkey action and its args object, matching Rust's Binding::arguments().
+pub fn validate_binding_args(action: str, args: std.json.Value) fails { Error } {
+    validate_action(action)?
+    if !args.is_object() { fail .Invalid("args: must be an object") }
+    match action {
+        "recording.start" | "recording.stop" | "recording.toggle" |
+        "recording.pause" | "recording.resume" | "recording.pause_toggle" |
+        "recording.split" | "studio.toggle" | "cover.on" | "cover.off" | "cover.toggle" => {
+            check_object_keys(args, [], "args")?
+        },
+        "streaming.start" | "streaming.stop" | "streaming.toggle" |
+        "replay.start" | "replay.stop" | "replay.toggle" | "replay.save" |
+        "transition.take" => {
+            check_object_keys(args, ["canvas"], "args")?
+            check_canvas_opt(args, "args")?
+        },
+        "recording.marker" => {
+            check_object_keys(args, ["label", "back_seconds"], "args")?
+            let label = check_req_str(args, "label", "args")?
+            if label.len() > MAX_MARKER_LABEL_BYTES {
+                fail .Invalid("args.label: at most $MAX_MARKER_LABEL_BYTES bytes")
+            }
+            if args.get_view("back_seconds") is .Some(bs) && !bs.is_null() {
+                let x = bs.as_f64() ?? fail .Invalid("args.back_seconds: must be a non-negative finite number of seconds")
+                if x.is_nan() || x.is_infinite() || x < 0.0 {
+                    fail .Invalid("args.back_seconds: must be a non-negative finite number of seconds")
+                }
+            }
+        },
+        "scene.switch" | "scene.preview" => {
+            check_object_keys(args, ["scene", "canvas"], "args")?
+            let _ = check_req_str(args, "scene", "args")?
+            check_canvas_opt(args, "args")?
+        },
+        "scene.switch_index" | "scene.preview_index" => {
+            check_object_keys(args, ["index"], "args")?
+            let idx_val = args.get("index") ?? fail .Invalid("args.index: missing required index")
+            let idx = check_u32(idx_val, "args.index")?
+            if idx == 0 { fail .Invalid("args.index: use a one-based scene index (1 or greater)") }
+        },
+        "item.show" | "item.hide" | "item.toggle" => {
+            check_object_keys(args, ["scene", "item"], "args")?
+            let _ = check_req_str(args, "scene", "args")?
+            let _ = check_req_str(args, "item", "args")?
+        },
+        "audio.mute" | "audio.unmute" | "audio.toggle" |
+        "audio.push_to_talk" | "audio.push_to_mute" | "source.zoom_to_mouse" => {
+            check_object_keys(args, ["source"], "args")?
+            let _ = check_req_str(args, "source", "args")?
+        },
+        "transition.set" => {
+            check_object_keys(args, ["transition"], "args")?
+            let t = args.get("transition") ?? fail .Invalid("args.transition: missing required transition")
+            validate_transition(t, "args.transition")?
+        },
+        "transition.take_with" => {
+            check_object_keys(args, ["transition", "canvas"], "args")?
+            let t = args.get("transition") ?? fail .Invalid("args.transition: missing required transition")
+            validate_transition(t, "args.transition")?
+            check_canvas_opt(args, "args")?
+        },
+        "program.screenshot" => {
+            check_object_keys(args, ["path"], "args")?
+            let p = check_req_str(args, "path", "args")?
+            if p.len() > MAX_SCREENSHOT_PATH_BYTES {
+                fail .Invalid("args.path: at most $MAX_SCREENSHOT_PATH_BYTES bytes")
+            }
+            if has_control(p) || !(p.starts_with("/") || is_drive_qualified(p)) {
+                fail .Invalid("args.path: give an absolute PNG file path")
+            }
+        },
+        "profile.switch" | "collection.switch" => {
+            check_object_keys(args, ["id"], "args")?
+            let _ = check_req_str(args, "id", "args")?
+        },
+        _ => fail .Invalid("action: unknown '$action'; valid actions: $ACTIONS"),
+    }
+}
+
+priv fn j_parse(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+
+priv fn j_str_array(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for s in items { out.push(.Str { value: s.clone() }) }
+    .List { items: out }
+}
+
+priv fn schema_empty() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"Empty","type":"object","additionalProperties":false}"#)
+}
+
+priv fn schema_canvas(title: str) -> std.json.Value {
+    let s = r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":""#
+    s.push(title)
+    s.push(r#"","type":"object","properties":{"canvas":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"}},"additionalProperties":false}"#)
+    j_parse(s)
+}
+
+priv fn schema_marker() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"MarkerArgs","type":"object","required":["label"],"properties":{"back_seconds":{"type":["number","null"],"format":"double"},"label":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_scene() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"SceneArgs","type":"object","required":["scene"],"properties":{"canvas":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"},"scene":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_index() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"IndexArgs","type":"object","required":["index"],"properties":{"index":{"type":"integer","format":"uint32","minimum":0}},"additionalProperties":false}"#)
+}
+
+priv fn schema_item() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"ItemArgs","type":"object","required":["item","scene"],"properties":{"item":{"type":"string"},"scene":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_source() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"SourceArgs","type":"object","required":["source"],"properties":{"source":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_id() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"IdArgs","type":"object","required":["id"],"properties":{"id":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_screenshot() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"ScreenshotArgs","type":"object","required":["path"],"properties":{"path":{"type":"string"}},"additionalProperties":false}"#)
+}
+
+priv fn schema_transition() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"TransitionArgs","type":"object","required":["transition"],"properties":{"transition":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["cut","fade","swipe","slide","fade_to_color","luma_wipe","stinger","move","keyframes","shader"]},"duration_ms":{"type":"integer","format":"uint32","minimum":0,"default":300},"freeze_before":{"type":"boolean"}}}},"additionalProperties":false}"#)
+}
+
+priv fn schema_take_with() -> std.json.Value {
+    j_parse(r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"TakeWithArgs","type":"object","required":["transition"],"properties":{"canvas":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"},"transition":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["cut","fade","swipe","slide","fade_to_color","luma_wipe","stinger","move","keyframes","shader"]},"duration_ms":{"type":"integer","format":"uint32","minimum":0,"default":300},"freeze_before":{"type":"boolean"}}}},"additionalProperties":false}"#)
+}
+
+priv fn catalogue_action(id: str, label: str, group: str, arguments: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("id", .Str { value: id.clone() })
+    row.push("label", .Str { value: label.clone() })
+    row.push("group", .Str { value: group.clone() })
+    row.push("arguments", arguments)
+    row.push("hold", .Bool { value: is_hold_action(id) })
+    row.finish()
+}
+
+priv fn default_binding(keys: str, action: str, args: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("keys", .Str { value: keys.clone() })
+    row.push("action", .Str { value: action.clone() })
+    row.push("args", args)
+    row.finish()
+}
+
+/// Full action catalogue, suggested defaults, key names and modifiers matching Rust's Catalogue.
+pub fn hotkey_catalogue() -> std.json.Value {
+    let actions = std.buf.new<std.json.Value>()
+    let empty = schema_empty()
+    let stream_s = schema_canvas("StreamArgs")
+    let replay_s = schema_canvas("ReplayParams")
+    let take_s = schema_canvas("TakeArgs")
+    let scene_s = schema_scene()
+    let index_s = schema_index()
+    let item_s = schema_item()
+    let source_s = schema_source()
+    let id_s = schema_id()
+
+    actions.push(catalogue_action("recording.start", "Start recording", "Recording", empty))
+    actions.push(catalogue_action("recording.stop", "Stop recording", "Recording", empty))
+    actions.push(catalogue_action("recording.toggle", "Toggle recording", "Recording", empty))
+    actions.push(catalogue_action("streaming.start", "Start streaming", "Streaming", stream_s))
+    actions.push(catalogue_action("streaming.stop", "Stop streaming", "Streaming", stream_s))
+    actions.push(catalogue_action("streaming.toggle", "Toggle streaming", "Streaming", stream_s))
+    actions.push(catalogue_action("replay.start", "Start replay buffer", "Replay Buffer", replay_s))
+    actions.push(catalogue_action("replay.stop", "Stop replay buffer", "Replay Buffer", replay_s))
+    actions.push(catalogue_action("replay.toggle", "Toggle replay buffer", "Replay Buffer", replay_s))
+    actions.push(catalogue_action("replay.save", "Save replay", "Replay Buffer", replay_s))
+    actions.push(catalogue_action("recording.pause", "Pause recording", "Recording", empty))
+    actions.push(catalogue_action("recording.resume", "Resume recording", "Recording", empty))
+    actions.push(catalogue_action("recording.pause_toggle", "Toggle pause", "Recording", empty))
+    actions.push(catalogue_action("recording.split", "Split take", "Recording", empty))
+    actions.push(catalogue_action("recording.marker", "Add marker", "Recording", schema_marker()))
+    actions.push(catalogue_action("studio.toggle", "Toggle Studio Mode", "Scenes", empty))
+    actions.push(catalogue_action("transition.take", "Take preview to program", "Transitions", take_s))
+    actions.push(catalogue_action("scene.switch", "Select scene (preview in Studio Mode)", "Scenes", scene_s))
+    actions.push(catalogue_action("scene.preview", "Stage scene in preview", "Scenes", scene_s))
+    actions.push(catalogue_action("scene.switch_index", "Select scene by position", "Scenes", index_s))
+    actions.push(catalogue_action("scene.preview_index", "Preview scene by position", "Scenes", index_s))
+    actions.push(catalogue_action("transition.set", "Set default transition", "Transitions", schema_transition()))
+    actions.push(catalogue_action("transition.take_with", "Take with transition", "Transitions", schema_take_with()))
+    actions.push(catalogue_action("program.screenshot", "Save program screenshot", "Program", schema_screenshot()))
+    actions.push(catalogue_action("profile.switch", "Switch profile", "Library", id_s))
+    actions.push(catalogue_action("collection.switch", "Switch scene collection", "Library", id_s))
+    actions.push(catalogue_action("item.show", "Show item", "Sources", item_s))
+    actions.push(catalogue_action("item.hide", "Hide item", "Sources", item_s))
+    actions.push(catalogue_action("item.toggle", "Toggle item visibility", "Sources", item_s))
+    actions.push(catalogue_action("source.zoom_to_mouse", "Zoom to mouse", "Sources", source_s))
+    actions.push(catalogue_action("cover.on", "Cover: hide everything and mute mics", "Cover", empty))
+    actions.push(catalogue_action("cover.off", "Uncover: put everything back", "Cover", empty))
+    actions.push(catalogue_action("cover.toggle", "Toggle cover", "Cover", empty))
+    actions.push(catalogue_action("audio.mute", "Mute source", "Audio", source_s))
+    actions.push(catalogue_action("audio.unmute", "Unmute source", "Audio", source_s))
+    actions.push(catalogue_action("audio.toggle", "Toggle mute", "Audio", source_s))
+    actions.push(catalogue_action("audio.push_to_talk", "Push to talk", "Audio", source_s))
+    actions.push(catalogue_action("audio.push_to_mute", "Push to mute", "Audio", source_s))
+
+    let empty_obj = std.json.object().finish()
+    let marker_args = std.json.object()
+    marker_args.push("label", .Str { value: "Marker" })
+    let defaults = std.json.object()
+    defaults.push("marker", default_binding("ctrl+alt+cmd+m", "recording.marker", marker_args.finish()))
+    defaults.push("record", default_binding("ctrl+alt+cmd+r", "recording.toggle", empty_obj))
+    defaults.push("replay", default_binding("ctrl+alt+cmd+y", "replay.save", empty_obj))
+    defaults.push("split", default_binding("ctrl+alt+cmd+s", "recording.split", empty_obj))
+    defaults.push("studio", default_binding("ctrl+alt+cmd+d", "studio.toggle", empty_obj))
+    defaults.push("take", default_binding("ctrl+alt+cmd+return", "transition.take", empty_obj))
+
+    let out = std.json.object()
+    out.push("actions", .List { items: actions })
+    out.push("defaults", defaults.finish())
+    out.push("keys", j_str_array(key_names().view_of()))
+    out.push("modifiers", j_str_array(["ctrl", "alt", "shift", "cmd"]))
+    out.finish()
+}
+
+priv fn validate_binding_row(id: str, row: std.json.Value) -> Binding fails { Error } {
+    if !valid_id(id, 64) {
+        fail .Invalid("hotkeys.$id: binding id: use lowercase letters, digits and dashes, at most 64")
+    }
+    if !row.is_object() { fail .Invalid("hotkeys.$id: expected a binding object") }
+    check_object_keys(row, ["keys", "action", "args"], "hotkeys.$id")?
+    let raw_keys = (row.get("keys") ?? fail .Invalid("hotkeys.$id.keys: missing required keys")).as_str()
+        ?? fail .Invalid("hotkeys.$id.keys: expected a string")
+    let raw_action = (row.get("action") ?? fail .Invalid("hotkeys.$id.action: missing required action")).as_str()
+        ?? fail .Invalid("hotkeys.$id.action: expected a string")
+    let raw_args = if row.get_view("args").is_some() { row.get("args") ?? .Null } else { std.json.object().finish() }
+    let chord = normalize_chord(raw_keys) catch { err => match err {
+        .Duplicate(m) => fail .Duplicate("hotkeys.$id.$m"),
+        .Invalid(m) => fail .Invalid("hotkeys.$id.$m"),
+        _ => fail err,
+    } }
+    let (action, args) = canonicalize_action_and_args(raw_action, raw_args)
+    validate_binding_args(action, args) catch { err => match err {
+        .Invalid(m) => fail .Invalid("hotkeys.$id.$m"),
+        _ => fail err,
+    } }
+    Binding { id: id.clone(), keys: chord, action, args }
+}
+
+priv fn binding_to_value(b: Binding) -> std.json.Value {
+    let body = std.json.object()
+    body.push("keys", .Str { value: b.keys.clone() })
+    body.push("action", .Str { value: b.action.clone() })
+    body.push("args", b.args)
+    body.finish()
+}
+
+priv fn is_retired_binding(row: std.json.Value) -> bool {
+    if row.get_view("action") is .Some(v) && v.as_str() is .Some(a) {
+        return a.starts_with("timeline.")
+    }
+    false
+}
+
+/// Losslessly parse a stored hotkeys JSON value into usable active bindings and warnings.
+/// Invalid/unknown bindings and every member of a chord conflict are excluded from `bindings`.
+pub fn parse_configured_hotkeys(raw: std.json.Value) -> ParsedHotkeys {
+    let empty = std.json.object().finish()
+    if raw.is_null() { return ParsedHotkeys { bindings: empty, warnings: [] } }
+    let .Object { keys, values } = raw else {
+        return ParsedHotkeys {
+            bindings: empty,
+            warnings: ["hotkeys: expected an object keyed by binding id; ignored"],
+        }
+    }
+    if keys.len() > 256 {
+        return ParsedHotkeys {
+            bindings: empty,
+            warnings: ["hotkeys: at most 256 bindings per profile; no bindings were accepted"],
+        }
+    }
+    let valid: Vec<Binding> = []
+    let warnings: Vec<str> = []
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        let row = values.get(i)
+        match try validate_binding_row(id, row) {
+            .Ok(b) => valid.push(b),
+            .Err(err) => warnings.push(error_text(err)),
+        }
+    }
+    let out = std.json.object()
+    let warned_chords: Vec<str> = []
+    for i in 0..valid.len() {
+        let b = valid[i]
+        let count = 0u64
+        let ids: Vec<str> = []
+        for j in 0..valid.len() {
+            if valid[j].keys == b.keys {
+                count += 1
+                ids.push(valid[j].id.clone())
+            }
+        }
+        if count > 1 {
+            if !warned_chords.contains(b.keys) {
+                warned_chords.push(b.keys.clone())
+                warnings.push("hotkeys.${ids[0]}.keys: ${b.keys}: conflicts among $count bindings: ${std.text.join(ids, ", ")}")
+            }
+            continue
+        }
+        out.push(b.id, binding_to_value(b))
+    }
+    ParsedHotkeys { bindings: out.finish(), warnings }
+}
+
+priv fn error_text(err: Error) -> str {
+    match err {
+        .Invalid(m) | .Duplicate(m) | .Missing(m) | .Full(m) | .Conflict(m) => m.clone(),
+        .Locked => "locked",
+        .LastEntry => "last entry",
+    }
+}
+
+/// Apply a `hotkeys_set` edit (`bindings` full replacement or `patch` partial update).
+/// Drops retired `timeline.*` bindings on edit, preserves any other uninterpretable
+/// untouched bindings verbatim on `patch`, and strictly validates every new or edited binding.
+pub fn apply_hotkeys_edit(
+    configured: std.json.Value,
+    bindings_param: std.json.Value,
+    patch_param: std.json.Value,
+) -> HotkeysPatchResult fails { Error } {
+    let has_full = !bindings_param.is_null()
+    let has_patch = !patch_param.is_null()
+    if has_full == has_patch {
+        fail .Invalid("bindings, patch: give exactly one (a whole bindings map, or a patch with null to unset)")
+    }
+    let dropped_retired: Vec<str> = []
+    if configured is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if is_retired_binding(values.get(i)) { dropped_retired.push(keys.get(i).clone()) }
+        }
+    }
+
+    if has_full {
+        let .Object { keys, values } = bindings_param else {
+            fail .Invalid("bindings: expected an object")
+        }
+        if keys.len() > 256 {
+            fail .Full("hotkeys: at most 256 bindings per profile")
+        }
+        let parsed: Vec<Binding> = []
+        let seen_ids: Vec<str> = []
+        let out_cfg = std.json.object()
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            if seen_ids.contains(id) { fail .Duplicate("hotkeys.$id: duplicate binding id") }
+            seen_ids.push(id.clone())
+            let b = validate_binding_row(id, values.get(i))?
+            for prev in parsed {
+                if prev.keys == b.keys {
+                    fail .Conflict("hotkeys.${b.id}.keys: ${b.keys} conflicts with ${prev.id}")
+                }
+            }
+            parsed.push(b.clone())
+            out_cfg.push(b.id, binding_to_value(b))
+        }
+        let next_cfg = out_cfg.finish()
+        let active = parse_configured_hotkeys(next_cfg)
+        return HotkeysPatchResult {
+            configured: next_cfg,
+            bindings: active.bindings,
+            warnings: active.warnings,
+            dropped_retired,
+        }
+    }
+
+    // Patch mode.
+    let .Object { keys: patch_keys, values: patch_values } = patch_param else {
+        fail .Invalid("patch: expected an object")
+    }
+    if !configured.is_null() && !configured.is_object() {
+        fail .Invalid("hotkeys: stored configuration is not an object; replace it with bindings")
+    }
+
+    // Collect surviving existing entries (excluding retired timeline.* entries).
+    let existing_ids: Vec<str> = []
+    let existing_vals: Vec<std.json.Value> = []
+    if configured is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            if dropped_retired.contains(id) { continue }
+            existing_ids.push(id.clone())
+            existing_vals.push(values.get(i).clone())
+        }
+    }
+
+    // Validate patch entries: deduplicate, check removals exist, strictly validate non-null entries.
+    let seen_patch: Vec<str> = []
+    let patched_bindings: Vec<Binding> = []
+    let removed_ids: Vec<str> = []
+    for i in 0..patch_keys.len() {
+        let id = patch_keys.get(i)
+        if seen_patch.contains(id) { fail .Duplicate("patch.$id: duplicate binding id") }
+        seen_patch.push(id.clone())
+        let v = patch_values.get(i)
+        if v.is_null() {
+            if !existing_ids.contains(id) && !dropped_retired.contains(id) {
+                let valid_ids = std.text.join(existing_ids, ", ")
+                fail .Invalid("patch.$id: no such binding; valid ids: $valid_ids")
+            }
+            removed_ids.push(id.clone())
+            continue
+        }
+        let b = validate_binding_row(id, v)?
+        for prev in patched_bindings {
+            if prev.keys == b.keys {
+                fail .Conflict("hotkeys.${b.id}.keys: ${b.keys} conflicts with ${prev.id}")
+            }
+        }
+        patched_bindings.push(b)
+    }
+
+    // Check chord conflicts between patched entries and surviving untouched valid entries,
+    // while keeping untouched uninterpretable entries verbatim.
+    let out_cfg = std.json.object()
+    let total = 0u64
+    for i in 0..existing_ids.len() {
+        let id = existing_ids[i]
+        if removed_ids.contains(id) || seen_patch.contains(id) { continue }
+        let raw_row = existing_vals[i]
+        if (try validate_binding_row(id, raw_row)) is .Ok(untouched_valid) {
+            for pb in patched_bindings {
+                if pb.keys == untouched_valid.keys {
+                    fail .Conflict("hotkeys.${pb.id}.keys: ${pb.keys} conflicts with $id")
+                }
+            }
+        }
+        out_cfg.push(id, raw_row)
+        total += 1
+    }
+    for pb in patched_bindings {
+        out_cfg.push(pb.id, binding_to_value(pb))
+        total += 1
+    }
+    if total > 256 { fail .Full("hotkeys: at most 256 bindings per profile") }
+
+    let next_cfg = out_cfg.finish()
+    let active = parse_configured_hotkeys(next_cfg)
+    HotkeysPatchResult {
+        configured: next_cfg,
+        bindings: active.bindings,
+        warnings: active.warnings,
+        dropped_retired,
+    }
 }
 
 pub fn Hotkeys.get(h: Hotkeys, id: str) -> Option<Binding> {
@@ -67,61 +867,28 @@ pub fn Hotkeys.get(h: Hotkeys, id: str) -> Option<Binding> {
     .None
 }
 
-pub fn Hotkeys.set(mut h: Hotkeys, id: str, keys: str, action: str) fails { Error } {
-    if !valid_id(id, 64) { fail .Invalid("bindings.id") }
-    let chord = normalize_chord(keys)?
-    validate_action(action)?
+pub fn Hotkeys.set(mut h: Hotkeys, id: str, keys: str, action: str, args: std.json.Value) fails { Error } {
+    let row = std.json.object()
+    row.push("keys", .Str { value: keys.clone() })
+    row.push("action", .Str { value: action.clone() })
+    row.push("args", args)
+    let b = validate_binding_row(id, row.finish())?
     let revision = h.revision.checked_add(1) ?? fail .Full("revision")
     let at = h.bindings.len()
     for i in 0..h.bindings.len() {
         let other = h.bindings[i]
         if other.id == id { at = i }
-        else if other.keys == chord { fail .Conflict("keys: $chord is bound to ${other.id}") }
+        else if other.keys == b.keys { fail .Conflict("keys: ${b.keys} is bound to ${other.id}") }
     }
-    let b = Binding { id: id.clone(), keys: chord, action: action.clone() }
     if at < h.bindings.len() { h.bindings[at] = b }
     else if at < 256 { h.bindings.push(b) }
     else { fail .Full("bindings") }
     h.revision = revision
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields: true)
-priv struct WireBinding { keys: str, action: str, args: Option<std.json.Value> }
-
-priv fn target_field(action: str) -> str {
-    if action == "scene.switch" { "scene" }
-    else if action.starts_with("display.") { "output" }
-    else { "source" }
-}
-
-priv fn read_action(b: WireBinding) -> str fails { Error } {
-    if b.args is .Some(args) {
-        if !args.is_object() || args.len() > 1 { fail .Invalid("bindings.args") }
-        if args.len() == 1 {
-            let field = target_field(b.action)
-            let v = args.get(field) ?? fail .Invalid("bindings.args.$field")
-            let target = v.as_str() ?? fail .Invalid("bindings.args.$field")
-            return "${b.action}:$target"
-        }
-    }
-    b.action.clone()
-}
-
-/// A setup stores an id-keyed object. Keep the RPC action and its argument separate on the wire.
 pub fn Hotkeys.to_json(h: Hotkeys) -> str {
     let out = std.json.object()
-    for b in h.bindings {
-        let body = std.json.object()
-        body.push("keys", .Str { value: b.keys.clone() })
-        if (try b.action.split_once(":")) is .Ok(pair) {
-            let args = std.json.object()
-            args.push(target_field(pair.before), .Str { value: pair.after.clone() })
-            body.push("action", .Str { value: pair.before })
-            body.push("args", args.finish())
-        } else { body.push("action", .Str { value: b.action.clone() }) }
-        out.push(b.id, body.finish())
-    }
+    for b in h.bindings { out.push(b.id, binding_to_value(b)) }
     out.finish().encode()
 }
 
@@ -131,108 +898,268 @@ priv struct SetParams {
     bindings: Option<std.json.Value>, patch: Option<std.json.Value>, revision: Option<u64>,
 }
 
-// Construct the complete next state first so a patch can swap two chords atomically.
-priv fn replace(mut h: Hotkeys, object: std.json.Value, patch: bool) fails { Error } {
-    let .Object { keys, values } = object else { fail .Invalid("bindings: expected an object") }
-    if keys.len() > 256 { fail .Full("bindings") }
+pub fn Hotkeys.set_json(mut h: Hotkeys, params: str) fails { Error } {
+    if params.len() > 262144 { fail .Full("bindings") }
+    let p = std.json.decode<SetParams>(params) ?? fail .Invalid("hotkeys_set")
+    if p.revision is .Some(r) && r != h.revision { fail .Conflict("revision") }
+    let current = std.json.decode_value_bytes(h.to_json(), 16) ?? std.json.object().finish()
+    let full = p.bindings ?? .Null
+    let patch = p.patch ?? .Null
+    let edited = apply_hotkeys_edit(current, full, patch)?
     let next = Hotkeys.new()
-    let seen: Vec<str> = []
-    for i in 0..keys.len() {
-        let id = keys.get(i)
-        if !valid_id(id, 64) { fail .Invalid("bindings.id") }
-        if seen.contains(id) { fail .Duplicate("bindings.$id") }
-        seen.push(id.clone())
-        if patch && values.get(i).is_null() { continue }
-        let b = std.json.decode<WireBinding>(values.get(i).encode()) ?? fail .Invalid("bindings.$id")
-        next.set(id, b.keys, read_action(b)?)?
-    }
-    if patch {
-        for b in h.bindings {
-            if !seen.contains(b.id) { next.set(b.id, b.keys, b.action)? }
+    if edited.bindings is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let b = validate_binding_row(keys.get(i), values.get(i))?
+            next.bindings.push(b)
         }
     }
     next.revision = h.revision.checked_add(1) ?? fail .Full("revision")
     h = next
 }
 
-pub fn Hotkeys.set_json(mut h: Hotkeys, params: str) fails { Error } {
-    if params.len() > 262144 { fail .Full("bindings") }
-    let p = std.json.decode<SetParams>(params) ?? fail .Invalid("hotkeys_set")
-    if p.revision is .Some(r) && r != h.revision { fail .Conflict("revision") }
-    match (p.bindings, p.patch) {
-        (.Some(b), .None) => replace(mut h, b, false)?,
-        (.None, .Some(b)) => replace(mut h, b, true)?,
-        _ => fail .Invalid("hotkeys_set: expected exactly one of bindings or patch"),
-    }
-}
-
 pub fn Hotkeys.from_json(text: str) -> Hotkeys fails { Error } {
     if text.len() > 262144 { fail .Full("bindings") }
+    let object = std.json.decode_value_bytes(text, 16) ?? fail .Invalid("bindings")
+    let edited = apply_hotkeys_edit(.Null, object, .Null)?
     let h = Hotkeys.new()
-    let object = std.json.decode_value_bytes(text, 8) ?? fail .Invalid("bindings")
-    replace(mut h, object, false)?
+    if edited.bindings is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let b = validate_binding_row(keys.get(i), values.get(i))?
+            h.bindings.push(b)
+        }
+    }
     h
 }
 
-test "hotkeys normalize aliases, reject bad keys and explain valid options" {
+test "hotkeys normalize chords, enforce reserved policy and explain valid options" {
     assert normalize_chord("ctrl+alt+p")? == "ctrl+alt+p"
-    assert normalize_chord(" CMD + Shift + F1 ")? == "shift+super+f1"
-    assert normalize_chord("super+1")? == "super+1"
-    assert normalize_chord("shift+super+ALT+Ctrl+P")? == "ctrl+alt+shift+super+p"
-    for bad in ["", " ", "ctrl", "ctrl+alt", "+a", "x+p", "alt+", "f0", "f21", "ctrl++p", "cmd+super+s", "alt+Alt+k"] {
+    assert normalize_chord("CMD+Shift+F1")? == "shift+cmd+f1"
+    assert normalize_chord("super+f10")? == "cmd+f10"
+    assert normalize_chord("shift+super+ALT+Ctrl+P")? == "ctrl+alt+shift+cmd+p"
+    assert normalize_chord("f17")? == "f17"
+    assert normalize_chord("numpad_0")? == "numpad_0"
+    assert normalize_chord("media_play_pause")? == "media_play_pause"
+    for bad in [
+        "", " ", "ctrl", "ctrl+alt", "+a", "x+p", "alt+", "f0", "f21", "ctrl++p",
+        "cmd+super+s", "alt+Alt+k", "cmd + r", "a", "shift+a", "alt+f1",
+        "cmd+q", "cmd+shift+r", "ctrl+c", "ctrl+cmd+q", "alt+cmd+escape",
+    ] {
         assert (try normalize_chord(bad)) is .Err(_)
     }
-    assert (try normalize_chord("ctrl+oops")) is .Err(.Invalid(message)) && message.contains("valid keys")
-    for a in Hotkeys.actions() { validate_action(a.replace("<id>", "main"))? }
-    for bad in ["scene.switch", "scene.switch:", "audio.mute:../a", "recording.start:main", "stream.spam", "scene.take:x"] {
-        assert (try validate_action(bad)) is .Err(_)
+    assert (try normalize_chord("ctrl+alt+oops")) is .Err(.Invalid(message)) && message.contains("valid keys")
+}
+
+test "hotkey catalogue matches Rust actions, defaults, keys and modifiers" {
+    let cat = hotkey_catalogue()
+    let actions = cat.get("actions")?
+    assert actions.len() == 38
+    assert Hotkeys.actions().len() == 38
+    let ids: Vec<str> = []
+    if actions is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let id = row.get("id")?.as_str() ?? ""
+            let label = row.get("label")?.as_str() ?? ""
+            let group = row.get("group")?.as_str() ?? ""
+            let args = row.get("arguments")?
+            let hold = row.get("hold")?.as_bool() ?? false
+            assert !id.is_empty() && !label.is_empty() && !group.is_empty() && args.is_object()
+            assert hold == (id == "audio.push_to_talk" || id == "audio.push_to_mute")
+            ids.push(id.clone())
+        }
+    }
+    for required in [
+        "recording.start", "recording.toggle", "streaming.start", "streaming.toggle",
+        "replay.toggle", "replay.save", "studio.toggle", "transition.take",
+        "transition.set", "transition.take_with", "scene.switch", "scene.preview",
+        "scene.switch_index", "scene.preview_index", "program.screenshot",
+        "profile.switch", "collection.switch", "item.show", "item.hide", "item.toggle",
+        "source.zoom_to_mouse", "cover.toggle", "audio.mute", "audio.push_to_talk", "audio.push_to_mute",
+    ] {
+        assert ids.contains(required)
+    }
+    let defaults = cat.get("defaults")?
+    assert defaults.len() == 6
+    let validated = apply_hotkeys_edit(.Null, defaults, .Null)?
+    assert validated.bindings.len() == 6 && validated.warnings.is_empty()
+    assert cat.get("keys")?.len() == 105
+    let mods = cat.get("modifiers")?
+    assert mods.encode() == r#"["ctrl","alt","shift","cmd"]"#
+}
+
+test "strict argument validation covers all 38 Rust actions" {
+    let empty = std.json.object().finish()
+    for a in [
+        "recording.start", "recording.stop", "recording.toggle",
+        "recording.pause", "recording.resume", "recording.pause_toggle",
+        "recording.split", "studio.toggle", "cover.on", "cover.off", "cover.toggle",
+    ] {
+        validate_binding_args(a, empty)?
+        assert (try validate_binding_args(a, j_parse(r#"{"extra":1}"#))).is_err()
+    }
+    for a in [
+        "streaming.start", "streaming.stop", "streaming.toggle",
+        "replay.start", "replay.stop", "replay.toggle", "replay.save", "transition.take",
+    ] {
+        validate_binding_args(a, empty)?
+        validate_binding_args(a, j_parse(r#"{"canvas":"vertical"}"#))?
+        assert (try validate_binding_args(a, j_parse(r#"{"canvas":"Bad!"}"#))).is_err()
+    }
+    validate_binding_args("recording.marker", j_parse(r#"{"label":"Highlight"}"#))?
+    validate_binding_args("recording.marker", j_parse(r#"{"label":"Back","back_seconds":5.5}"#))?
+    assert (try validate_binding_args("recording.marker", empty)).is_err()
+    assert (try validate_binding_args("recording.marker", j_parse(r#"{"label":"x","back_seconds":-1}"#))).is_err()
+
+    validate_binding_args("scene.switch", j_parse(r#"{"scene":"main"}"#))?
+    validate_binding_args("scene.preview", j_parse(r#"{"scene":"main","canvas":"vertical"}"#))?
+    assert (try validate_binding_args("scene.switch", empty)).is_err()
+
+    validate_binding_args("scene.switch_index", j_parse(r#"{"index":1}"#))?
+    validate_binding_args("scene.preview_index", j_parse(r#"{"index":3}"#))?
+    assert (try validate_binding_args("scene.switch_index", j_parse(r#"{"index":0}"#))).is_err()
+
+    for a in ["item.show", "item.hide", "item.toggle"] {
+        validate_binding_args(a, j_parse(r#"{"scene":"main","item":"cam"}"#))?
+        assert (try validate_binding_args(a, j_parse(r#"{"scene":"main"}"#))).is_err()
+    }
+    for a in ["audio.mute", "audio.unmute", "audio.toggle", "audio.push_to_talk", "audio.push_to_mute", "source.zoom_to_mouse"] {
+        validate_binding_args(a, j_parse(r#"{"source":"mic"}"#))?
+        assert (try validate_binding_args(a, empty)).is_err()
+    }
+    validate_binding_args("transition.set", j_parse(r#"{"transition":{"kind":"fade","duration_ms":400}}"#))?
+    validate_binding_args("transition.take_with", j_parse(r#"{"transition":{"kind":"cut"},"canvas":"main"}"#))?
+    assert (try validate_binding_args("transition.set", j_parse(r#"{"transition":{"kind":"fade","duration_ms":20000}}"#))).is_err()
+    assert (try validate_binding_args("transition.set", j_parse(r#"{"transition":{"kind":"bogus"}}"#))).is_err()
+
+    validate_binding_args("program.screenshot", j_parse(r#"{"path":"/tmp/shot.png"}"#))?
+    assert (try validate_binding_args("program.screenshot", j_parse(r#"{"path":"relative.png"}"#))).is_err()
+
+    for a in ["profile.switch", "collection.switch"] {
+        validate_binding_args(a, j_parse(r#"{"id":"default"}"#))?
+        assert (try validate_binding_args(a, empty)).is_err()
     }
 }
 
-test "hotkeys_set accepts setup bindings, persists scene args and rejects conflicting edits atomically" {
+test "legacy Blood action names and empty marker args map cleanly on load and save" {
+    let legacy = j_parse(r#"{
+        "take": {"keys": "f13", "action": "scene.take"},
+        "live": {"keys": "f14", "action": "stream.toggle"},
+        "sstart": {"keys": "f15", "action": "stream.start"},
+        "sstop": {"keys": "f16", "action": "stream.stop"},
+        "mark": {"keys": "f17", "action": "recording.marker"},
+        "ptt": {"keys": "f18", "action": "audio.ptt", "args": {"source": "mic"}},
+        "zoom": {"keys": "f19", "action": "zoom.toggle", "args": {"source": "disp"}}
+    }"#)
+    let loaded = parse_configured_hotkeys(legacy)
+    assert loaded.warnings.is_empty() && loaded.bindings.len() == 7
+    assert loaded.bindings.get("take")?.get("action")?.as_str() == .Some("transition.take")
+    assert loaded.bindings.get("live")?.get("action")?.as_str() == .Some("streaming.toggle")
+    assert loaded.bindings.get("sstart")?.get("action")?.as_str() == .Some("streaming.start")
+    assert loaded.bindings.get("sstop")?.get("action")?.as_str() == .Some("streaming.stop")
+    assert loaded.bindings.get("mark")?.get("args")?.get("label")?.as_str() == .Some("Marker")
+    assert loaded.bindings.get("ptt")?.get("action")?.as_str() == .Some("audio.push_to_talk")
+    assert loaded.bindings.get("zoom")?.get("action")?.as_str() == .Some("source.zoom_to_mouse")
+
+    let saved = apply_hotkeys_edit(.Null, legacy, .Null)?
+    assert saved.warnings.is_empty() && saved.bindings.len() == 7
+    assert saved.configured.get("take")?.get("action")?.as_str() == .Some("transition.take")
+    assert saved.configured.get("live")?.get("action")?.as_str() == .Some("streaming.toggle")
+    assert saved.configured.get("mark")?.get("args")?.get("label")?.as_str() == .Some("Marker")
+    // Genuinely invalid marker args are still rejected.
+    assert (try apply_hotkeys_edit(.Null, j_parse(r#"{"bad":{"keys":"f20","action":"recording.marker","args":{"label":123}}}"#), .Null)).is_err()
+    assert (try apply_hotkeys_edit(.Null, j_parse(r#"{"bad":{"keys":"f20","action":"recording.marker","args":{"extra":1}}}"#), .Null)).is_err()
+}
+
+test "patch preserves uninterpretable bindings verbatim, drops retired timeline bindings and refuses new bad edits" {
+    let existing = j_parse(r#"{
+        "keep-valid": {"keys": "f17", "action": "recording.toggle", "args": {}},
+        "keep-future": {"keys": "ctrl+alt+z", "action": "future.action", "args": {"custom": 42}},
+        "keep-legacy-chord": {"keys": "ctrl+p", "action": "audio.ptt", "args": {"source": "mic"}},
+        "old-retake": {"keys": "ctrl+alt+r", "action": "timeline.retake", "args": {}}
+    }"#)
+    let loaded = parse_configured_hotkeys(existing)
+    assert loaded.bindings.len() == 1 && loaded.bindings.get_view("keep-valid").is_some()
+    assert loaded.warnings.len() == 3
+
+    // Patching an unrelated binding drops timeline.* and keeps unknown/legacy bindings verbatim.
+    let edited = apply_hotkeys_edit(existing, .Null, j_parse(r#"{
+        "added": {"keys": "ctrl+alt+f11", "action": "recording.split"}
+    }"#))?
+    assert edited.dropped_retired == ["old-retake"]
+    assert edited.configured.get_view("old-retake").is_none()
+    assert edited.configured.get("keep-future")? == existing.get("keep-future")?
+    assert edited.configured.get("keep-legacy-chord")? == existing.get("keep-legacy-chord")?
+    assert edited.bindings.len() == 2
+    assert edited.bindings.get_view("keep-valid").is_some() && edited.bindings.get_view("added").is_some()
+
+    // New invalid binding is refused.
+    assert (try apply_hotkeys_edit(edited.configured, .Null, j_parse(r#"{
+        "bad": {"keys": "ctrl+alt+f12", "action": "future.action"}
+    }"#))) is .Err(.Invalid(_))
+
+    // Editing an existing unknown binding to an invalid value is refused.
+    assert (try apply_hotkeys_edit(edited.configured, .Null, j_parse(r#"{
+        "keep-future": {"keys": "ctrl+alt+z", "action": "still.unknown"}
+    }"#))) is .Err(.Invalid(_))
+
+    // Conflicting with an untouched valid binding is refused.
+    assert (try apply_hotkeys_edit(edited.configured, .Null, j_parse(r#"{
+        "dup": {"keys": "F17", "action": "cover.toggle"}
+    }"#))) is .Err(.Conflict(_))
+
+    // Explicitly removing an unknown binding with null succeeds.
+    let removed = apply_hotkeys_edit(edited.configured, .Null, j_parse(r#"{"keep-future": null}"#))?
+    assert removed.configured.get_view("keep-future").is_none()
+    assert removed.configured.get("keep-legacy-chord")? == existing.get("keep-legacy-chord")?
+
+    // Removing a missing binding id is refused.
+    assert (try apply_hotkeys_edit(removed.configured, .Null, j_parse(r#"{"missing": null}"#))) is .Err(.Invalid(_))
+}
+
+test "hotkeys_set persists args, rejects conflicts and allows atomic chord swaps" {
     let h = Hotkeys.new()
     let bindings = r#"{"go":{"keys":"f17","action":"scene.switch","args":{"scene":"main"}}}"#
     h.set_json("{\"bindings\":$bindings}")?
-    assert h.get("go") is .Some(b) && b.action == "scene.switch:main"
+    assert h.get("go") is .Some(b) && b.action == "scene.switch" && b.args.get("scene")?.as_str() == .Some("main")
     assert h.to_json() == bindings
-    h.set("record", "cmd+shift+r", "recording.toggle")?
-    assert (try h.set("clip", "Shift+SUPER+r", "replay.save")) is .Err(.Conflict(_))
+    h.set("record", "ctrl+alt+cmd+r", "recording.toggle", std.json.object().finish())?
+    assert (try h.set("clip", "ALT+CTRL+SUPER+r", "replay.save", std.json.object().finish())) is .Err(.Conflict(_))
     let saved = h.to_json()
     assert Hotkeys.from_json(saved)?.to_json() == saved
-    assert (try h.set_json(r#"{"patch":{"next":{"keys":"f17","action":"scene.take"}}}"#)) is .Err(.Conflict(_))
+    assert (try h.set_json(r#"{"patch":{"next":{"keys":"f17","action":"transition.take"}}}"#)) is .Err(.Conflict(_))
     assert (try h.set_json(r#"{"patch":{"go":null},"revision":1}"#)) is .Err(.Conflict(_))
     assert h.to_json() == saved && h.revision() == 2
     h.set_json(r#"{"patch":{"go":null},"revision":2}"#)?
     assert h.get("go") is .None && h.list().len() == 1
     h.set_json(r#"{"bindings":{}}"#)?
     assert h.list().is_empty()
-}
 
-test "hotkeys reject duplicate decoded ids and allow atomic chord swaps" {
-    let h = Hotkeys.new()
-    h.set("a", "ctrl+p", "audio.ptt:mic")?
-    h.set("b", "alt+f17", "display.live:one")?
+    h.set("a", "ctrl+alt+p", "audio.push_to_talk", j_parse(r#"{"source":"mic"}"#))?
+    h.set("b", "alt+f17", "cover.on", std.json.object().finish())?
     assert Hotkeys.from_json(h.to_json())?.to_json() == h.to_json()
-    h.set_json(r#"{"patch":{"a":{"keys":"alt+f17","action":"cover.on"},"b":{"keys":"ctrl+p","action":"cover.off"}}}"#)?
-    assert h.get("b") is .Some(b) && b.keys == "ctrl+p"
-    for bad in [r#"{"bindings":{},"patch":{}}"#, r#"{"patch":{"a":null,"\u0061":null}}"#,
-                r#"{"bindings":{"a":{"keys":"f17","action":"scene.switch","args":{"source":"main"}}}}"#,
-                r#"{"bindings":{"a":{"keys":"f17","action":"scene.take"},"b":{"keys":"F17","action":"cover.off"}}}"#] {
+    h.set_json(r#"{"patch":{"a":{"keys":"alt+f17","action":"cover.on"},"b":{"keys":"ctrl+alt+p","action":"cover.off"}}}"#)?
+    assert h.get("b") is .Some(b2) && b2.keys == "ctrl+alt+p"
+    for bad in [
+        r#"{"bindings":{},"patch":{}}"#,
+        r#"{"patch":{"a":null,"\u0061":null}}"#,
+        r#"{"bindings":{"a":{"keys":"f17","action":"scene.switch","args":{"source":"main"}}}}"#,
+        r#"{"bindings":{"a":{"keys":"f17","action":"transition.take"},"b":{"keys":"F17","action":"cover.off"}}}"#,
+    ] {
         assert (try h.set_json(bad)) is .Err(_)
     }
-    assert h.list().len() == 2 && h.revision() == 3
+    assert h.list().len() == 2 && h.revision() == 7
 }
 
 test "fuzz hotkeys parse and canonicalize" (seed: u64, mut t: std.Tape) {
-    let parts = ["ctrl", "cmd", "alt", "shift", "super", "no", "", "R", "é", "f1", "\x00"]
+    let parts = ["ctrl", "cmd", "alt", "shift", "super", "no", "", "R", "f17", "f1", "\x00"]
     let s = ""
     for _ in 0..t.pick(6) { s.push(parts[t.pick(parts.len())]); s.push("+") }
     s.push(if seed % 2 == 0 { "f17" } else { parts[t.pick(parts.len())].clone() })
     if (try normalize_chord(s)) is .Ok(key) {
         assert normalize_chord(key)? == key
         let h = Hotkeys.new()
-        h.set("a", s, "scene.switch:main")?
-        assert (try h.set("b", key, "cover.toggle")) is .Err(.Conflict(_))
+        h.set("a", s, "scene.switch", j_parse(r#"{"scene":"main"}"#))?
+        assert (try h.set("b", key, "cover.toggle", std.json.object().finish())) is .Err(.Conflict(_))
     }
     assert (try Hotkeys.from_json(s)) is .Err(_)
 }
