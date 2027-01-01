@@ -16,8 +16,59 @@ priv fn writer(v: std.json.Value, iso: bool) -> std.json.Value {
     merge_patch(base, object([("encoder", settings)]))
 }
 
+priv fn public_reconnect(v: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !is_stream_credential_field(k) { out.push(k, values.get(i).clone()) }
+    }
+    out.finish()
+}
+
+priv fn public_stream(v: std.json.Value, destination: bool, keep_srt_import: bool) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let srt_server = keep_srt_import && text(v, "server", "").starts_with("srt://")
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if is_stream_credential_field(k) {
+            if !(srt_server && k == "passphrase") { continue }
+            out.push(k, val)
+            continue
+        }
+        if !destination && k == "reconnect" && val.is_object() {
+            out.push(k, public_reconnect(val))
+        } else if !destination && k == "destinations" && val.is_array() {
+            out.push(k, array([public_stream(d, true, keep_srt_import) for d in items(val)]))
+        } else {
+            out.push(k, val)
+        }
+    }
+    out.finish()
+}
+
+priv fn replace_field(v: std.json.Value, target: str, replacement: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out = std.json.object()
+    let seen = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == target { out.push(k, replacement); seen = true }
+        else { out.push(k, values.get(i)) }
+    }
+    if !seen { out.push(target, replacement) }
+    out.finish()
+}
+
+priv fn public_canvas(v: std.json.Value, keep_srt_import: bool) -> std.json.Value {
+    if !v.is_object() || !get(v, "stream").is_object() { return v.clone() }
+    replace_field(v, "stream", public_stream(get(v, "stream"), false, keep_srt_import))
+}
+
 priv fn stream_result(v: std.json.Value) -> std.json.Value {
-    fill(v, "{\"video_bitrate_kbps\":6000,\"audio_bitrate_kbps\":160,\"keyframe_interval_seconds\":2}")
+    fill(public_stream(v, false, false), "{\"video_bitrate_kbps\":6000,\"audio_bitrate_kbps\":160,\"keyframe_interval_seconds\":2}")
 }
 
 priv fn extra_result(v: std.json.Value) -> std.json.Value {
@@ -25,7 +76,7 @@ priv fn extra_result(v: std.json.Value) -> std.json.Value {
     if get(v, "recording").is_object() {
         out = merge_patch(out, object([("recording", writer(get(v, "recording"), false))]))
     }
-    if get(v, "stream").is_object() { out = merge_patch(out, object([("stream", stream_result(get(v, "stream")))])) }
+    if get(v, "stream").is_object() { out = replace_field(out, "stream", stream_result(get(v, "stream"))) }
     out
 }
 
@@ -52,10 +103,29 @@ priv fn public_source(row: std.json.Value) -> std.json.Value {
 }
 
 pub fn saved_setup(doc: std.json.Value) -> std.json.Value {
-    let sources = get(doc, "sources")
-    if !sources.is_array() { return doc.clone() }
-    let rows = [public_source(row) for row in items(sources)]
-    merge_patch(doc, object([("sources", array(rows))]))
+    if !doc.is_object() { return doc.clone() }
+    let out = std.json.object()
+    let changed = false
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let clean = if k == "sources" && v.is_array() {
+                array([public_source(row) for row in items(v)])
+            } else if k == "stream" && v.is_object() {
+                public_stream(v, false, true)
+            } else if k == "vertical" && v.is_object() {
+                public_canvas(v, true)
+            } else if k == "canvases" && v.is_array() {
+                array([public_canvas(c, true) for c in items(v)])
+            } else {
+                v.clone()
+            }
+            if clean != v { changed = true }
+            out.push(k, clean)
+        }
+    }
+    if changed { out.finish() } else { doc.clone() }
 }
 
 pub fn setup_result(s: Setup) -> std.json.Value {
@@ -91,13 +161,14 @@ pub fn setup_result(s: Setup) -> std.json.Value {
     patch.push("sources", array(sources))
     patch.push("scenes", array(scenes))
     patch.push("recording", merge_patch(rec, if r.is_object() { r.clone() } else { object([]) }))
-    if get(s.raw, "vertical").is_object() { patch.push("vertical", extra_result(get(s.raw, "vertical"))) }
     if get(s.raw, "canvases").is_array() {
         let extras = [extra_result(v) for v in items(get(s.raw, "canvases"))]
         patch.push("canvases", array(extras))
     }
-    if get(s.raw, "stream").is_object() { patch.push("stream", stream_result(get(s.raw, "stream"))) }
-    merge_patch(s.raw, patch.finish())
+    let out = merge_patch(s.raw, patch.finish())
+    if get(s.raw, "vertical").is_object() { out = replace_field(out, "vertical", extra_result(get(s.raw, "vertical"))) }
+    if get(s.raw, "stream").is_object() { out = replace_field(out, "stream", stream_result(get(s.raw, "stream"))) }
+    out
 }
 
 pub fn value_canvas(c: Canvas) -> std.json.Value {
@@ -136,4 +207,28 @@ test "SRT input credentials never enter a shared setup, even when disabled" {
     }
     let ok = parse_json(r#"{"sources":[{"id":"cam","kind":"srt","url":"srt://127.0.0.1:9000?mode=listener"}]}"#)?
     assert saved_setup(ok) == ok && (try from_setup(ok)).is_ok()
+}
+
+test "credential-named stream fields are rejected on input, filtered from saved setups, and template fields stay accepted" {
+    for field in ["password", "token", "secret", "auth", "access_token", "clientSecret", "api_key"] {
+        let doc = parse_json("{\"stream\":{\"service\":\"custom\",\"server\":\"rtmp://127.0.0.1:1935/live\",\"$field\":\"canary99\"}}")?
+        assert (try from_setup(doc)).is_err()
+        let cleaned = saved_setup(doc)
+        let setup = from_setup(cleaned)?
+        assert !setup_result(setup).encode().contains("canary99") && !setup_result(setup).encode().contains(field)
+        let dest = parse_json("{\"stream\":{\"service\":\"twitch\",\"destinations\":[{\"id\":\"alt\",\"service\":\"youtube\",\"$field\":\"canary99\"}]}}")?
+        assert (try from_setup(dest)).is_err()
+        let clean_dest = from_setup(saved_setup(dest))?
+        assert !setup_result(clean_dest).encode().contains("canary99")
+        let vert = parse_json("{\"vertical\":{\"width\":360,\"height\":640,\"stream\":{\"service\":\"twitch\",\"$field\":\"canary99\"}}}")?
+        assert (try from_setup(vert)).is_err()
+        let clean_vert = from_setup(saved_setup(vert))?
+        assert !setup_result(clean_vert).encode().contains("canary99")
+    }
+    let rec = parse_json(r#"{"stream":{"service":"twitch","reconnect":{"enabled":true,"token":"canary99"}}}"#)?
+    assert (try from_setup(rec)).is_err()
+    assert !setup_result(from_setup(saved_setup(rec))?).encode().contains("canary99")
+    let tpl = parse_json(r#"{"canvas":{"width":1920,"height":1080,"fps":60},"stream":{"service":"twitch","fps":60,"bit_depth":8,"hardware":true,"b_frames":2,"bus":"program","split_vod":false,"gpu_load_hint":"normal","lookahead":true,"aq":true,"passthrough":false}}"#)?
+    let parsed_tpl = from_setup(tpl)?
+    assert validate(parsed_tpl).all { p => !p.path.starts_with("stream.") }
 }

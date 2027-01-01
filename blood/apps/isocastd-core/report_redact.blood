@@ -1,0 +1,247 @@
+namespace isocastd_core
+
+// Bounded in-memory credential pins for redaction. Each account keeps its
+// current value and up to two recently replaced values in wiped buffers.
+// Replaced values are never written to disk and expire when the daemon exits.
+priv struct PinnedAccount {
+    account: str,
+    values: Vec<secrets.Secret> = [],
+}
+
+priv struct CredentialPins {
+    accounts: Vec<PinnedAccount> = [],
+}
+
+priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
+    if account.is_empty() || value.len() < 4 || value.len() > 4096 || std.bytes.eq(value, "[redacted]") { return }
+    for entry in mut pins.accounts {
+        if entry.account != account { continue }
+        for i in 0..entry.values.len() {
+            if std.bytes.eq(entry.values[i].expose(), value) {
+                let kept = entry.values.try_remove(i) ?? return
+                entry.values.push(kept)
+                return
+            }
+        }
+        entry.values.push(secrets.Secret.new(value))
+        while entry.values.len() > 3 {
+            if entry.values.try_remove(0) is .Some(old) { old.wipe() }
+        }
+        return
+    }
+    if pins.accounts.len() >= 64 { return }
+    pins.accounts.push(PinnedAccount { account: account.clone(), values: [secrets.Secret.new(value)] })
+}
+
+priv fn wipe_pins(mut pins: CredentialPins) {
+    for entry in mut pins.accounts {
+        for v in mut entry.values { v.wipe() }
+        entry.values.clear()
+    }
+    pins.accounts.clear()
+}
+
+priv fn wipe_secrets(mut items: Vec<secrets.Secret>) {
+    for v in mut items { v.wipe() }
+    items.clear()
+}
+
+priv fn push_seed(mut seeds: Vec<secrets.Secret>, value: [u8]) {
+    if value.is_empty() || value.len() > 4096 || std.bytes.eq(value, "[redacted]") { return }
+    for existing in seeds {
+        if std.bytes.eq(existing.expose(), value) { return }
+    }
+    seeds.push(secrets.Secret.new(value))
+}
+
+priv fn collect_stream_accounts(doc: std.json.Value, mut accounts: Vec<(str, str)>) {
+    for t in isocast.control.stream_targets(doc) {
+        let current = isocast.control.destination_account(t)
+        let legacy_base = previous_stream(t.service, t.server)
+        let legacy = if legacy_base.is_empty() { "" } else { isocast.control.canvas_account(t.canvas, t.id, legacy_base) }
+        if !current.is_empty() && !(accounts.any { row => row.0 == current && row.1 == legacy }) {
+            accounts.push((current, legacy))
+        }
+    }
+}
+
+// Read both the current and prior 0.0.19 stores without migrating or writing.
+priv fn collect_account_secrets(s: Server, account: str, old: str, mut seeds: Vec<secrets.Secret>)
+    needs { std.sys.Fs, secrets.Secrets } {
+    if saved_secret(s, account) is .Some(found) {
+        defer found.wipe()
+        push_seed(mut seeds, found.expose())
+    }
+    if !old.is_empty() && old != account {
+        if saved_secret(s, old) is .Some(found) {
+            defer found.wipe()
+            push_seed(mut seeds, found.expose())
+        }
+    }
+    if old.is_empty() { return }
+    let .Ok(app) = (try s.cfg.service.strip_suffix(".stream")) else { return }
+    let password = account == WS_SAVED
+    let service = if password { "$app.websocket" } else { s.cfg.service.clone() }
+    if (previous_secret(s.cfg.os, s.cfg.file_keys, service, old) ?? .None) is .Some(prev) {
+        defer prev.wipe()
+        push_seed(mut seeds, prev.expose())
+    }
+    if !password && !s.cfg.file_keys && s.cfg.os != "linux" && service != "dev.isocast.stream" {
+        if (previous_secret(s.cfg.os, false, "dev.isocast.stream", old) ?? .None) is .Some(shared) {
+            defer shared.wipe()
+            push_seed(mut seeds, shared.expose())
+        }
+    }
+}
+
+// Seed bug-report redaction read-only from every configured credential store,
+// saved profile, canvas, destination, server/listener secret and recent rotation.
+priv fn collect_report_secrets(s: Server) -> Vec<secrets.Secret> needs { std.sys.Fs, secrets.Secrets } {
+    let seeds: Vec<secrets.Secret> = []
+    for entry in s.pins.accounts {
+        for v in entry.values { push_seed(mut seeds, v.expose()) }
+    }
+    push_seed(mut seeds, s.key.expose())
+    push_seed(mut seeds, s.ws.password.expose())
+    if s.net.listener is .Some(r) { push_seed(mut seeds, r.pipe.url.passphrase()) }
+    for cfg in s.accounts.providers { push_seed(mut seeds, cfg.secret.expose()) }
+
+    let accounts: Vec<(str, str)> = []
+    collect_stream_accounts(s.ctl.setup.raw, mut accounts)
+    for entry in s.book.lib.list(.Profile) {
+        let text = std.sys.Fs.read_text("${s.book.dir}/profiles/${entry.id}.json") ?? ""
+        if !text.is_empty() {
+            if (try std.json.Value.parse(text)) is .Ok(doc) { collect_stream_accounts(doc, mut accounts) }
+        }
+    }
+    for pair in accounts { collect_account_secrets(s, pair.0, pair.1, mut seeds) }
+
+    let ws_cfg = "${s.book.dir}/websocket.json"
+    let ws_legacy = sibling(s.cfg.setup, "websocket.json") ?? ""
+    if s.ws.settings.enabled || (exists(ws_cfg) ?? false) || (!ws_legacy.is_empty() && (exists(ws_legacy) ?? false)) {
+        collect_account_secrets(s, WS_SAVED, WS_SAVED, mut seeds)
+    }
+
+    let remote_cfg = "${s.book.dir}/remote.json"
+    if !s.remote.identity.is_null() || (exists(remote_cfg) ?? false) {
+        if saved_secret(s, "isocast-remote-ed25519") is .Some(raw) {
+            defer raw.wipe()
+            push_seed(mut seeds, raw.expose())
+            if raw.expose().len() == 32 {
+                let hex = std.enc.hex_str(raw.expose())
+                defer std.text.zeroize(mut hex)
+                push_seed(mut seeds, hex)
+            }
+        }
+    }
+
+    for cfg in s.accounts.providers {
+        if cfg.client.is_empty() { continue }
+        if (read_grant(s, cfg) ?? .None) is .Some(tokens) {
+            defer tokens.wipe()
+            push_seed(mut seeds, tokens.access_token.expose())
+            if tokens.refresh_token is .Some(refresh) { push_seed(mut seeds, refresh.expose()) }
+        }
+    }
+    seeds
+}
+
+priv fn scrub_chunk(seeds: [secrets.Secret], text: str) -> str {
+    let out = text.clone()
+    let at = 0u64
+    loop {
+        let r = redact.Redactor.new()
+        let added = 0u64
+        while at < seeds.len() && added < 256 {
+            let value = std.text.from_utf8_slice(seeds[at].expose()) ?? ""
+            if r.register(value) { added += 1 }
+            std.text.zeroize(mut value)
+            at += 1
+        }
+        out = r.scrub(out)
+        r.clear()
+        if at >= seeds.len() { break }
+    }
+    out
+}
+
+// Keep existing [redacted] masks intact even when a configured secret is a
+// substring of "[redacted]" (such as "redacted").
+priv fn scrub_with_secrets(seeds: [secrets.Secret], text: str) -> str {
+    for seed in seeds {
+        if !seed.expose().is_empty() && std.bytes.eq(text, seed.expose()) { return "[redacted]" }
+    }
+    if !text.contains("[redacted]") { return scrub_chunk(seeds, text) }
+    let parts = text.split("[redacted]")
+    let out = std.text.with_capacity(text.len())
+    for i in 0..parts.len() {
+        if i > 0 { out.push("[redacted]") }
+        out.push(scrub_chunk(seeds, parts[i]))
+    }
+    out
+}
+
+priv fn scrub_server(s: Server, text: str) -> str {
+    let seeds: Vec<secrets.Secret> = []
+    defer wipe_secrets(mut seeds)
+    for entry in s.pins.accounts {
+        for v in entry.values { push_seed(mut seeds, v.expose()) }
+    }
+    push_seed(mut seeds, s.key.expose())
+    push_seed(mut seeds, s.ws.password.expose())
+    if s.net.listener is .Some(r) { push_seed(mut seeds, r.pipe.url.passphrase()) }
+    scrub_with_secrets(seeds, text)
+}
+
+priv fn contains_any_secret(seeds: [secrets.Secret], text: str) -> bool {
+    let parts = text.split("[redacted]")
+    for seed in seeds {
+        let raw = seed.expose()
+        if raw.len() < 4 { continue }
+        let value = std.text.from_utf8_slice(raw) ?? ""
+        let matched = value.len() >= 4 && (parts.any { seg => seg.contains(value) })
+        std.text.zeroize(mut value)
+        if matched { return true }
+    }
+    false
+}
+
+test "credential pins, destination account derivation and mask-safe scrubbing cover every configured secret" {
+    let pins = CredentialPins {}
+    defer wipe_pins(mut pins)
+    pin_credential(mut pins, "main", "first-secret-1111")
+    pin_credential(mut pins, "main", "second-secret-2222")
+    pin_credential(mut pins, "main", "third-secret-3333")
+    pin_credential(mut pins, "main", "fourth-secret-4444")
+    pin_credential(mut pins, "backup", "backup-secret-5555")
+    assert pins.accounts.len() == 2 && pins.accounts[0].values.len() == 3
+    let sample = "first-secret-1111 second-secret-2222 third-secret-3333 fourth-secret-4444 backup-secret-5555"
+    let seeds: Vec<secrets.Secret> = []
+    defer wipe_secrets(mut seeds)
+    for entry in pins.accounts { for v in entry.values { push_seed(mut seeds, v.expose()) } }
+    let scrubbed = scrub_with_secrets(seeds, sample)
+    assert scrubbed.contains("first-secret-1111")
+    assert !scrubbed.contains("second-secret-2222") && !scrubbed.contains("third-secret-3333")
+    assert !scrubbed.contains("fourth-secret-4444") && !scrubbed.contains("backup-secret-5555")
+    assert !contains_any_secret(seeds, scrubbed) && contains_any_secret(seeds, "echo backup-secret-5555")
+
+    // A secret contained in "[redacted]" masks real occurrences without mangling masks or failing checks.
+    let mask_seeds: Vec<secrets.Secret> = [secrets.Secret.new("redacted")]
+    defer wipe_secrets(mut mask_seeds)
+    let masked = scrub_with_secrets(mask_seeds, "already [redacted] and raw redacted here")
+    assert masked == "already [redacted] and raw [redacted] here"
+    assert !contains_any_secret(mask_seeds, masked)
+    assert contains_any_secret(mask_seeds, "raw redacted here")
+
+    // Secondary destinations without a server keep an empty server (matching stream_key), never inheriting main's server.
+    let doc = isocast.proto.parse_json(r#"{"stream":{"service":"custom","server":"rtmps://x.example.invalid/app","destinations":[{"id":"twitch","service":"twitch"},{"id":"youtube","service":"youtube"},{"id":"backup","service":"custom","server":"rtmp://127.0.0.1:18442/live"}]},"vertical":{"stream":{"service":"twitch"}},"canvases":[{"id":"square","stream":{"service":"custom","server":"rtmps://y.example.invalid/app","destinations":[{"id":"yt","service":"youtube"}]}}]}"#)?
+    let accounts: Vec<(str, str)> = []
+    collect_stream_accounts(doc, mut accounts)
+    assert accounts.any { p => p.0 == "rtmps://x.example.invalid/app" }
+    assert accounts.any { p => p.0 == "twitch [twitch]" }
+    assert accounts.any { p => p.0 == "youtube [youtube]" }
+    assert accounts.any { p => p.0 == "rtmp://127.0.0.1:18442/live [backup]" }
+    assert accounts.any { p => p.0 == "canvas:vertical:main:twitch" }
+    assert accounts.any { p => p.0 == "canvas:square:yt:youtube" }
+    assert !(accounts.any { p => p.0.contains("twitch:rtmps://x.example.invalid") })
+}

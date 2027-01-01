@@ -1,0 +1,411 @@
+/// What can have a hotkey: the everyday ones, and everything else in the engine's catalogue
+/// for the scenes, sources and profiles there are.
+namespace isocast_ui
+
+/// One thing keys can do: its name here, the engine's action and what it acts on, where it's
+/// listed, and what the window does when it hears the keys itself. `id` is the binding it came from.
+pub struct Action { pub label: str, pub action: str, pub args: std.json.Value = std.json.Value.Null, pub group: str = "", pub everyday: bool = false, pub id: str = "", pub msg: Msg }
+
+/// The list the page opens on.
+pub const EVERYDAY: str = "Everyday"
+/// The most scenes that can be picked by where they are in the list.
+priv const PLACES: u64 = 9
+
+/// A binding as the setup has it, by the names the engine uses now.
+priv struct Bound { id: str, action: str, args: std.json.Value }
+
+priv fn bound_keys(m: Model) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    let h = m.raw.get_view("hotkeys") ?? return out
+    if h is .Object { keys, values } { for i in 0..keys.len() { let b = values.get(i); out.push(Bound { id: keys.get(i).clone(), action: now_called(isocast.proto.text(b, "action", "")), args: args_now(b) }) } }
+    out
+}
+
+priv fn now_called(action: str) -> str {
+    match action {
+        "stream.toggle" => "streaming.toggle", "stream.start" => "streaming.start", "stream.stop" => "streaming.stop", "scene.take" => "transition.take"
+        "audio.ptt" => "audio.push_to_talk", "zoom.toggle" => "source.zoom_to_mouse", _ => action.clone()
+    }
+}
+
+/// Whether a binding is for `action`, by its name now or an older one.
+priv fn does(b: std.json.Value, action: str) -> bool {
+    let x = b.get_view("action") ?? return false
+    x == js(action) || (x.as_str() ?? "") != action && now_called(x.as_str() ?? "") == action
+}
+
+/// What a binding tells its action. A marker that wasn't given a name has one.
+priv fn args_now(b: std.json.Value) -> std.json.Value {
+    let args = isocast.proto.get(b, "args")
+    if args.is_object() && args.len() > 0 { return args }
+    if isocast.proto.text(b, "action", "") == "recording.marker" { jo([("label", js("Marker"))]) } else { jo([]) }
+}
+
+/// Whether two sets of arguments say the same, in whatever order.
+priv fn same_args(a: std.json.Value, b: std.json.Value) -> bool {
+    let .Object { keys, values } = a else { return b.is_null() || b.is_object() && b.len() == 0 }
+    if keys.len() != (if b.is_object() { b.len() } else { 0 }) { return false }
+    for i in 0..keys.len() { if isocast.proto.get(b, keys.get(i)) != values.get(i) { return false } }
+    true
+}
+
+priv fn hotkey_row(m: Model, id: str) -> std.json.Value {
+    let h = m.raw.get_view("hotkeys") ?? return .Null
+    isocast.proto.get(h, id)
+}
+
+/// The id and keys an action is bound to; an id to bind it under when it isn't.
+/// Every frame asks this about every action, so the table is read where it is.
+pub fn binding_of(m: Model, a: Action) -> (str, str) {
+    if !a.id.is_empty() { let row = hotkey_row(m, a.id); if !row.is_null() { return (a.id.clone(), isocast.proto.text(row, "keys", "")) } }
+    if m.raw.get_view("hotkeys") is .Some(h) && h is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let b = values.get(i)
+            if does(b, a.action) && same_args(a.args, args_now(b)) { return (keys.get(i).clone(), isocast.proto.text(b, "keys", "")) }
+        }
+    }
+    (free_binding(m, a), "")
+}
+
+/// An id no other binding has: the action and what it acts on, in the letters an id can have.
+priv fn free_binding(m: Model, a: Action) -> str {
+    let name = a.action.clone()
+    let many = false
+    if a.args is .Object { values, .. } && a.action != "recording.marker" { for i in 0..values.len() { name.push("-"); name.push(plain(values.get(i))) }; many = values.len() > 1 }
+    let id = ""
+    for b in std.bytes.of_str(std.text.ascii_lower_str(name)) { if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { id.push_byte(b) } else if !id.ends_with("-") { id.push("-") } }
+    id = clip_dashes(id)
+    // Two names cut off or joined alike would be one binding.
+    if many || id.len() > 60 { id = "${clip_dashes(if id.len() > 48 { id[0..48].clone() } else { id.clone() })}-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name)))[0..8]}" }
+    let base = id.clone()
+    let n = 2u64
+    while !hotkey_row(m, id).is_null() { id = "$base-$n"; n += 1 }
+    id
+}
+
+/// What's in the catalogue, when the engine has one.
+priv fn catalogue(m: Model) -> Vec<std.json.Value> { rows_of(m.told("hotkeys_actions"), "actions") }
+
+priv fn group_of_action(all: Vec<std.json.Value>, action: str) -> str {
+    if (all.find { x => isocast.proto.text(x, "id", "") == action }) is .Some(x) { return isocast.proto.text(x, "group", "Other") }
+    "Other"
+}
+
+/// Keys that do something for as long as they're held.
+priv fn holds(action: str) -> bool { action is "audio.push_to_talk" | "audio.push_to_mute" }
+
+priv fn everyday(m: Model) -> Vec<Action> {
+    let out: Vec<Action> = [
+        Action { label: "Start or stop recording", action: "recording.toggle", msg: if m.rec is .Idle { .Record } else { .StopRecord } },
+        Action { label: "Pause or resume recording", action: "recording.pause_toggle", msg: .Pause },
+        Action { label: "Split the file", action: "recording.split", msg: .Split },
+        Action { label: "Add a marker", action: "recording.marker", args: jo([("label", js("Marker"))]), msg: .Marker },
+        Action { label: "Go live or end the stream", action: "streaming.toggle", msg: if m.on_air() { .EndStream } else { .GoLive } },
+        Action { label: "Save a replay", action: "replay.save", msg: .Replay },
+        Action { label: "Cover or uncover", action: "cover.toggle", msg: .Cover },
+        Action { label: "Take the preview", action: "transition.take", msg: .Take },
+    ]
+    for s in m.scenes { out.push(Action { label: "Switch to ${s.name}", action: "scene.switch", args: jo([("scene", js(s.id))]), msg: .Select(s.id.clone()) }) }
+    for c in m.channels { if c.id != "program" { out.push(Action { label: "Mute or unmute ${c.name}", action: "audio.toggle", args: jo([("source", js(c.id))]), msg: .Mute(c.id.clone()) }) } }
+    for i in 0..out.len() { out[i].everyday = true }
+    out
+}
+
+/// The everyday ones, and whatever else has keys. Every frame asks for these, so the rest go without
+/// their names: `page_actions` is what's read.
+pub fn hotkey_actions(m: Model) -> Vec<Action> {
+    let out = everyday(m)
+    let rest: Vec<Bound> = []
+    for b in bound_keys(m) { if (out.find_index { a => a.id.is_empty() && a.action == b.action && same_args(a.args, b.args) }) is .Some(i) { out[i].id = b.id.clone() } else { rest.push(b.clone()) } }
+    // The engine does these, because it's the one that knows how.
+    for b in rest { out.push(Action { label: "", action: b.action.clone(), args: b.args.clone(), id: b.id.clone(), msg: if holds(b.action) { .Nop } else { .Set(.Fire(b.id.clone())) } }) }
+    out
+}
+
+/// What the page's names come from, read once for all of them: a big show has thousands.
+priv struct Names { all: Vec<std.json.Value>, sources: Vec<(str, str)>, library: std.json.Value }
+
+priv fn names_of(m: Model) -> Names {
+    Names { all: catalogue(m), sources: [(isocast.proto.text(s, "id", ""), isocast.proto.text(s, "name", title_case(isocast.proto.text(s, "id", "")))) for s in rows_of(m.raw, "sources")], library: m.told("library") }
+}
+
+priv fn source_name(names: Names, id: str) -> str {
+    for (x, name) in names.sources { if x == id { return name.clone() } }
+    title_case(id)
+}
+
+priv fn library_name(names: Names, list: str, id: str) -> str {
+    if (rows_of(names.library, list).find { x => isocast.proto.text(x, "id", "") == id }) is .Some(x) { isocast.proto.text(x, "name", id) } else { id.clone() }
+}
+
+priv fn change_words(m: Model, t: std.json.Value) -> str {
+    if look_up(m.raw, "transition_presets") is .Object { keys, values } { for i in 0..keys.len() { if same_args(values.get(i), t) { return keys.get(i).clone() } } }
+    let ms = isocast.proto.number(t, "duration_ms", 300)
+    let kind = isocast.proto.text(t, "kind", "cut")
+    if ms == 300 || kind == "cut" || kind == "stinger" { change_name(kind) } else { "${change_name(kind)}, $ms ms" }
+}
+
+/// What an action is called here, with what it acts on.
+priv fn action_label(m: Model, names: Names, action: str, args: std.json.Value) -> str {
+    let scene = isocast.proto.text(args, "scene", "")
+    let scene_name = if m.find_scene(scene).is_some() { m.scene_name(scene) } else { scene.clone() }
+    let source = source_name(names, isocast.proto.text(args, "source", ""))
+    let item = source_name(names, isocast.proto.text(args, "item", ""))
+    let n = isocast.proto.number(args, "index", 0)
+    let words = match action {
+        "scene.switch" => "Switch to $scene_name", "scene.preview" => "Preview $scene_name", "scene.switch_index" => "Switch to scene $n", "scene.preview_index" => "Preview scene $n"
+        "audio.mute" => "Mute $source", "audio.unmute" => "Unmute $source", "audio.toggle" => "Mute or unmute $source", "audio.push_to_talk" => "Push to talk: $source", "audio.push_to_mute" => "Push to mute: $source"
+        "source.zoom_to_mouse" => "Zoom to the mouse in $source"
+        "item.show" => "Show $item in $scene_name", "item.hide" => "Hide $item in $scene_name", "item.toggle" => "Show or hide $item in $scene_name"
+        "transition.set" => "Change scenes by: ${change_words(m, isocast.proto.get(args, "transition"))}", "transition.take_with" => "Take with: ${change_words(m, isocast.proto.get(args, "transition"))}"
+        "profile.switch" => "Use the profile ${library_name(names, "profiles", isocast.proto.text(args, "id", ""))}", "collection.switch" => "Use the scenes of ${library_name(names, "collections", isocast.proto.text(args, "id", ""))}"
+        "program.screenshot" => "Save a picture as ${file_name(isocast.proto.text(args, "path", ""))}"
+        "recording.marker" => "Add a marker: ${isocast.proto.text(args, "label", "")}"
+        _ => if (names.all.find { x => isocast.proto.text(x, "id", "") == action }) is .Some(x) { isocast.proto.text(x, "label", action) } else { action.clone() }
+    }
+    let canvas = isocast.proto.text(args, "canvas", "")
+    if canvas.is_empty() { words } else { "$words, ${title_case(canvas)}" }
+}
+
+/// What the items of each scene are called by: one scene's at a time, unless something's being looked for.
+priv fn items_listed(m: Model) -> Vec<(str, Vec<str>)> {
+    let one = m.keys_scene()
+    [(isocast.proto.text(s, "id", ""), item_ids(rows_of(s, "items"))) for s in rows_of(m.raw, "scenes") if m.set.finding() || isocast.proto.text(s, "id", "") == one]
+}
+
+/// What there is for an action to act on: one set of arguments for each thing.
+priv fn targets(m: Model, x: std.json.Value, items: Vec<(str, Vec<str>)>) -> Vec<std.json.Value> {
+    let action = isocast.proto.text(x, "id", "")
+    match action {
+        "scene.switch" | "scene.preview" => [jo([("scene", js(s.id))]) for s in m.scenes]
+        "scene.switch_index" | "scene.preview_index" => [jo([("index", jn(i + 1))]) for i in 0..std.num.min(m.scenes.len(), PLACES)]
+        "audio.mute" | "audio.unmute" | "audio.toggle" | "audio.push_to_talk" | "audio.push_to_mute" => [jo([("source", js(c.id))]) for c in m.channels if c.id != "program"]
+        // Only a Mac's engine can, and only on a whole screen.
+        "source.zoom_to_mouse" => if !(if m.engine_os.is_empty() { here() is .MacOs } else { m.engine_os == "macos" }) { [] } else { [jo([("source", isocast.proto.get(s, "id"))]) for s in rows_of(m.raw, "sources") if isocast.proto.text(s, "kind", "") == "display"] }
+        "item.show" | "item.hide" | "item.toggle" => {
+            let out: Vec<std.json.Value> = []
+            for (scene, ids) in items { for id in ids { out.push(jo([("scene", js(scene)), ("item", js(id))])) } }
+            out
+        }
+        "profile.switch" => [jo([("id", isocast.proto.get(p, "id"))]) for p in rows_of(m.told("library"), "profiles")]
+        "collection.switch" => [jo([("id", isocast.proto.get(c, "id"))]) for c in rows_of(m.told("library"), "collections")]
+        "transition.set" | "transition.take_with" => {
+            let out: Vec<std.json.Value> = []
+            for (_, _, kind) in CHANGES { if kind != "stinger" { out.push(jo([("transition", if kind == "cut" { jo([("kind", js(kind))]) } else { jo([("kind", js(kind)), ("duration_ms", jn(300u64))]) })])) } }
+            // A stinger has to say which video, so only those the show already has.
+            if look_up(m.raw, "transition_presets") is .Object { values, .. } { for i in 0..values.len() { out.push(jo([("transition", values.get(i).clone())])) } }
+            let now = m.change_now()
+            if isocast.proto.text(now, "kind", "") == "stinger" { out.push(jo([("transition", now)])) }
+            out
+        }
+        "recording.marker" => [jo([("label", js("Marker"))])]
+        // Anything else that has to be told something is listed once it has been.
+        _ => if rows_of(isocast.proto.get(x, "arguments"), "required").is_empty() { [jo([])] } else { [] }
+    }
+}
+
+/// What the items of a scene are called by, those inside a group too.
+priv fn item_ids(items: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items {
+        let id = isocast.proto.text(it, "id", isocast.proto.text(it, "source", ""))
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+        for x in item_ids(rows_of(it, "children")) { if !out.contains(x) { out.push(x.clone()) } }
+    }
+    out
+}
+
+/// The scene whose sources the page lists.
+pub fn Model.keys_scene(m: Model) -> str { if m.find_scene(m.set.keys_scene).is_some() { m.set.keys_scene.clone() } else { m.edited() } }
+
+/// Everything the page can show, the everyday ones and those with keys first.
+pub fn page_actions(m: Model) -> Vec<Action> {
+    let out = hotkey_actions(m)
+    let names = names_of(m)
+    let items = items_listed(m)
+    for i in 0..out.len() {
+        out[i].group = if names.all.is_empty() { EVERYDAY } else { group_of_action(names.all, out[i].action) }
+        if out[i].label.is_empty() { out[i].label = action_label(m, names, out[i].action, out[i].args) }
+    }
+    let known = out.len()
+    for x in names.all {
+        let action = isocast.proto.text(x, "id", "")
+        let group = isocast.proto.text(x, "group", "Other")
+        let here: Vec<std.json.Value> = [out[i].args.clone() for i in 0..known if out[i].action == action]
+        for args in targets(m, x, items) {
+            if (here.any { had => same_args(had, args) }) { continue }
+            out.push(Action { label: action_label(m, names, action, args), action: action.clone(), args: args.clone(), group: group.clone(), msg: .Nop })
+        }
+    }
+    out
+}
+
+/// The lists the page has, in the engine's order.
+pub fn action_groups(m: Model, all: Vec<Action>) -> Vec<str> {
+    let out: Vec<str> = [EVERYDAY]
+    for x in catalogue(m) { let g = isocast.proto.text(x, "group", ""); if !out.contains(g) && (all.any { a => a.group == g }) { out.push(g) } }
+    if (all.any { a => a.group == "Other" }) && !out.contains("Other") { out.push("Other") }
+    out
+}
+
+/// Presses a binding's keys at the engine and lets go of them.
+pub fn fire_binding(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    let keys = plain_chord(isocast.proto.text(hotkey_row(m, id), "keys", ""))
+    if keys.is_empty() { return }
+    if m.mode is .Demo { m.note = "The sample show has no engine to do that"; return }
+    for phase in ["press", "release"] { call(mut m, mut out, "hotkeys_input", jo([("keys", js(keys)), ("phase", js(phase))])) }
+}
+
+/// A chord the one way the engine writes it, so two ways to write the same keys compare alike.
+pub fn plain_chord(keys: str) -> str {
+    if keys.is_empty() { return "" }
+    let parts = std.text.ascii_lower_str(keys).split("+")
+    let key = parts[parts.len() - 1].clone()
+    "${if parts.contains("ctrl") { "ctrl+" } else { "" }}${if parts.contains("alt") { "alt+" } else { "" }}${if parts.contains("shift") { "shift+" } else { "" }}${if parts.contains("cmd") || parts.contains("super") { "cmd+" } else { "" }}$key"
+}
+
+/// What the engine said about the keys of one binding: why they can't be had everywhere, or that they only work here.
+pub fn keys_note(told: std.json.Value, a: Action, id: str, keys: str) -> str {
+    let .Some(r) = rows_of(told, "registrations").find { r => isocast.proto.text(r, "binding", "") == id } else { return "" }
+    let why = isocast.proto.text(r, "warning", "")
+    if !why.is_empty() { return why }
+    if isocast.proto.flag(r, "global", false) || isocast.proto.flag(told, "pending", false) { return "" }
+    if holds(a.action) { return "Only works once the engine has these keys to itself" }
+    let (mods, key) = split_chord(keys)
+    // This window asks the system for the ones it can, when the engine hasn't.
+    if (mods.cmd || mods.ctrl || mods.opt || key.starts_with("f") && key.len() > 1) && key_code(key).is_some() { "" } else { "Works while Isocast is in front" }
+}
+
+/// What the engine says about the hotkeys as a whole, without what's already on a row.
+pub fn keys_warnings(told: std.json.Value) -> Vec<str> {
+    let rows = rows_of(told, "registrations")
+    [w.clone() for w in isocast.proto.strings(isocast.proto.get(told, "warnings")) if !(rows.any { r => w == "hotkeys.${isocast.proto.text(r, "binding", "")}.keys: ${isocast.proto.text(r, "warning", "")}" })]
+}
+
+/// Whether every binding in `p` has what its action needs and nothing it doesn't, as both engines check it.
+priv fn well_formed(action: str, args: std.json.Value) -> bool {
+    let names: Vec<str> = if action.starts_with("item.") { ["scene", "item"] } else if action is "scene.switch" | "scene.preview" { ["scene"] } else if action.ends_with("_index") { ["index"] }
+        else if action.starts_with("audio.") || action == "source.zoom_to_mouse" { ["source"] } else if action is "transition.set" | "transition.take_with" { ["transition"] } else if action is "profile.switch" | "collection.switch" { ["id"] } else if action == "recording.marker" { ["label"] } else { [] }
+    (if args.is_object() { args.len() } else { 0 }) == names.len() && names.all { n => !isocast.proto.get(args, n).is_null() }
+}
+
+test "the page has everything in the catalogue that there's something to do it to, each once and under its own id" {
+    let m = live_model()
+    m.engine_os = "macos"
+    let all = page_actions(m)
+    let ids: Vec<str> = []
+    for a in all {
+        assert well_formed(a.action, a.args) && !a.label.is_empty() && a.group != "Other"
+        let (id, _) = binding_of(m, a)
+        assert !ids.contains(id) && id.len() <= 64 && (std.bytes.of_str(id).all { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 45u8 })
+        ids.push(id)
+    }
+    // A picture goes to one file, which has to be new, so there's nothing to offer until somebody's named it.
+    for x in catalogue(m) { let id = isocast.proto.text(x, "id", ""); assert (all.any { a => a.action == id }) == (id != "program.screenshot") }
+    assert action_groups(m, all) == [EVERYDAY, "Recording", "Streaming", "Replay Buffer", "Scenes", "Transitions", "Library", "Sources", "Cover", "Audio"]
+    // The everyday ones are the same as they are without a catalogue, and come first.
+    learn(mut m, "hotkeys_actions", .Null)
+    let few = page_actions(m)
+    assert [a.label.clone() for a in few] == [all[i].label.clone() for i in 0..few.len()] && action_groups(m, few) == [EVERYDAY]
+    m.engine_os = "linux"
+    assert !(page_actions(m).any { a => a.action == "source.zoom_to_mouse" })
+}
+
+priv fn made_from(all: Vec<Action>, id: str) -> Action { (all.find { a => a.id == id }) ?? Action { label: "", action: "", msg: .Nop } }
+
+test "what somebody else bound keeps what it was told, can be given other keys, and is the engine's to do" {
+    let m = live_model()
+    let fade = jo([("transition", jo([("kind", js("fade")), ("duration_ms", jn(450u64))]))])
+    m.raw = merge(m.raw, jo([("hotkeys", jo([
+        ("tall", jo([("keys", js("f14")), ("action", js("scene.switch")), ("args", jo([("canvas", js("vertical")), ("scene", js("live"))]))])),
+        ("intro", jo([("keys", js("shift+super+ctrl+f15")), ("action", js("recording.marker")), ("args", jo([("label", js("Intro"))]))])),
+        ("slow", jo([("keys", js("f16")), ("action", js("transition.set")), ("args", fade)])),
+        ("shot", jo([("keys", js("f17")), ("action", js("program.screenshot")), ("args", jo([("path", js("/tmp/one.png"))]))])),
+        ("odd", jo([("keys", js("f18")), ("action", js("someday.maybe"))])),
+        ("talk", jo([("keys", js("f19")), ("action", js("audio.push_to_talk")), ("args", jo([("source", js("mic"))]))])),
+    ]))]))
+    let all = page_actions(m)
+    assert made_from(all, "tall").label == "Switch to Live, Vertical" && made_from(all, "intro").label == "Add a marker: Intro" && made_from(all, "slow").label == "Change scenes by: Fade, 450 ms"
+    assert made_from(all, "shot").label == "Save a picture as one.png" && made_from(all, "shot").group == "Program" && made_from(all, "odd").label == "someday.maybe" && made_from(all, "odd").group == "Other" && action_groups(m, all).contains("Other")
+    // A scene on another canvas isn't the one on this one.
+    assert binding_of(m, all[8]).1.is_empty() && all[8].label == "Switch to Starting soon"
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Record("slow")))
+    let sent = params_of(update(mut m, .Set(.Chord { key: .F { n: 20u8 }, mods: ui.Mods {} })), "hotkeys_set")
+    assert sent.encode() == "{\"patch\":{\"slow\":{\"keys\":\"f20\",\"action\":\"transition.set\",\"args\":{\"transition\":{\"kind\":\"fade\",\"duration_ms\":450}}}}}"
+    // The same keys written another way are still the same keys.
+    let _ = update(mut m, .Set(.Record("odd")))
+    let mods = read_mods(here(), ["ctrl", "shift", "cmd"])
+    assert update(mut m, .Set(.Chord { key: .F { n: 15u8 }, mods })).is_empty() && m.set.failed.contains("Intro")
+    // Heard by this window, it's pressed and let go of at the engine.
+    let _ = update(mut m, .Set(.Cancel))
+    let pressed = update(mut m, .Set(.Fire("intro")))
+    assert pressed.len() == 2 && pressed[0] is .Call { params, .. } && params.encode() == "{\"keys\":\"ctrl+shift+cmd+f15\",\"phase\":\"press\"}"
+    assert pressed[1] is .Call { method, params, .. } && method == "hotkeys_input" && isocast.proto.text(params, "phase", "") == "release"
+    assert made_from(all, "talk").msg is .Nop && made_from(all, "intro").msg is .Set(.Fire(_))
+}
+
+test "the page says what the engine couldn't do about a hotkey, once and beside it" {
+    let m = live_model()
+    m.caps = ["hotkeys_actions", "hotkeys_get"]
+    let _ = update(mut m, .Settings)
+    m.pending.clear()
+    let asks = update(mut m, .Set(.Page(.Hotkeys)))
+    assert call_of(asks, "hotkeys_actions") && call_of(asks, "hotkeys_get")
+    m.pending.clear()
+    let why = "another app has these keys"
+    learn(mut m, "hotkeys_get", jo([("pending", jn(true)), ("warnings", ja([js("hotkeys.cover.keys: $why"), js("hotkeys.old: action: unknown 'timeline.new'")])),
+        ("registrations", ja([jo([("binding", js("cover")), ("global", jn(false)), ("warning", js(why))]), jo([("binding", js("record")), ("global", jn(true)), ("warning", .Null)])]))]))
+    assert keys_warnings(m.told("hotkeys_get")) == ["hotkeys.old: action: unknown 'timeline.new'"]
+    // Until the system has answered, the page asks again with every look at the engine.
+    assert call_of(update(mut m, .Poll), "hotkeys_get")
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let page = settings_body(.Hotkeys)
+        assert w.rect_of(page.child("warn").index(0)).is_some() && w.rect_of(page.child("warn").index(1)).is_none() && w.rect_of(page.child("pending")).is_some()
+        assert w.rect_of(page.child("note").index(6)).is_some() && w.rect_of(page.child("note").index(0)).is_none() && findings(w) == 0
+        // Every list fits, and the one of sources goes by scene.
+        let all = page_actions(m)
+        for g in action_groups(m, all) {
+            let _ = update(mut m, .Set(.Keys(g.clone())))
+            redraw(mut w, m, mut sh)
+            let .Some(i) = all.find_index { a => a.group == g || g == EVERYDAY } else { assert false; return }
+            assert w.rect_of(page.child("key").index(i)).is_some() && findings(w) == 0 && w.rect_of(page.child("keys-in")).is_some() == (g == "Sources")
+        }
+        let _ = update(mut m, .Set(.Keys("Sources")))
+        let _ = update(mut m, .Form(.Put { to: "keys-in:", value: js("brb") }))
+        assert m.keys_scene() == "brb" && (page_actions(m).any { a => a.label == "Show or hide Music bed in Be right back" }) && !(page_actions(m).any { a => a.label == "Hide Logo in Live" })
+        // Looking for one finds it in any scene.
+        let _ = update(mut m, .Form(.Typed { to: "find:", text: "hide logo" }))
+        redraw(mut w, m, mut sh)
+        assert m.set.hit_pages[Page.Hotkeys.ix()] && (page_actions(m).any { a => a.label == "Hide Logo in Live" }) && findings(w) == 0
+    }
+    let talk = Action { label: "", action: "audio.push_to_talk", msg: .Nop }
+    let told = jo([("registrations", ja([jo([("binding", js("x")), ("global", jn(false))])]))])
+    assert !keys_note(told, talk, "x", "f13").is_empty() && keys_note(told, Action { action: "cover.on", ..talk.clone() }, "x", "f13").is_empty() && keys_note(told, Action { action: "cover.on", ..talk }, "x", "m").contains("in front")
+}
+
+test "a search in a big show lists what fits and says how much more there is" {
+    let m = live_model()
+    let sources: Vec<std.json.Value> = [jo([("id", js("src-$i")), ("kind", js("image")), ("name", js("Picture $i"))]) for i in 0u64..12]
+    let scenes: Vec<std.json.Value> = [jo([("id", js("s$i")), ("name", js("Scene $i")), ("items", ja([jo([("source", js("src-$k"))]) for k in 0u64..12]))]) for i in 0u64..20]
+    apply_show(mut m, merge(m.raw, jo([("sources", ja(sources)), ("scenes", ja(scenes))])))
+    m.program = "s0"
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Form(.Typed { to: "find:", text: "hide picture" }))
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let page = settings_body(.Hotkeys)
+        let all = page_actions(m)
+        let hits = [i for i in 0..all.len() if fits("hide picture", action_words(all[i]))]
+        // Hidden, and shown or hidden, in each of twenty scenes.
+        assert hits.len() == 480 && w.rect_of(page.child("key").index(hits[KEYS_FOUND - 1])).is_some() && w.rect_of(page.child("key").index(hits[KEYS_FOUND])).is_none() && w.rect_of(page.child("more")).is_some() && findings(w) == 0
+        let _ = update(mut m, .Form(.Typed { to: "find:", text: "hide picture 11 scene 19" }))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(page.child("more")).is_none() && findings(w) == 0
+    }
+}

@@ -451,6 +451,32 @@ static void resume_accepts(Loop *q, int64_t now) {
     }
 }
 
+static uint32_t live_slots(const Loop *q) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < q->cap; ++i) {
+        if (q->slots[i].id) ++n;
+    }
+    return n;
+}
+
+/* Leave descriptor headroom on both local and TCP accepts so network handshakes
+ * cannot consume the reserve needed for media files, device imports and atomic
+ * manifest writes. Also check free slots when near a low soft limit so a
+ * recently closed low-numbered descriptor cannot bypass the reserve. */
+static int low_headroom(const Loop *q, int accepted_fd, rlim_t reserve) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return 0;
+    if (limit.rlim_cur <= reserve || (rlim_t)accepted_fd >= limit.rlim_cur - reserve) return 1;
+    if (limit.rlim_cur > 4096 || (rlim_t)live_slots(q) + reserve + 64 < limit.rlim_cur) return 0;
+    rlim_t free_fds = 0;
+    for (rlim_t i = 0; i < limit.rlim_cur; ++i) {
+        if (fcntl((int)i, F_GETFD) < 0 && errno == EBADF) {
+            if (++free_fds >= reserve) return 0;
+        }
+    }
+    return 1;
+}
+
 /* At most one event per kernel record, including on Linux when both directions
  * are ready. Alternate level-triggered directions so a one-entry batch is fair. */
 static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) {
@@ -478,11 +504,8 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
                 defer_accept(q, s);
             return BLOCK;
         }
-        /* accept returns the lowest free descriptor. Leave headroom for
-         * file opens, device imports and atomic file replacement. */
-        struct rlimit limit;
-        if (s->local && !getrlimit(RLIMIT_NOFILE, &limit) &&
-            limit.rlim_cur != RLIM_INFINITY && (rlim_t)fd + 8 >= limit.rlim_cur) {
+        rlim_t headroom = s->local ? 8 : 24;
+        if (low_headroom(q, fd, headroom)) {
             close(fd);
             defer_accept(q, s);
             return BLOCK;

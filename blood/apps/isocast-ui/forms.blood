@@ -21,7 +21,10 @@ pub enum FormMsg {
 }
 
 /// Whether typing for `to` rests before it goes out, because it changes the show and not a draft.
-priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" | "trim" | "vfx" }
+priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" | "trim" | "vfx" | "change" || stays_put(to) }
+
+/// Whether what's typed for `to` stays in its field until Return or its button sends it.
+priv fn stays_put(to: str) -> bool { split_to(to).0 is "bind" | "want" || to.starts_with("slides:") && to.ends_with("/add") }
 
 /// How long typing rests before a change to the show goes out.
 pub const TYPING_MS: u64 = 600
@@ -161,14 +164,14 @@ priv fn send_typing(mut m: Model, mut out: Vec<Cmd>, stays: bool) {
     let all = std.mem.take(mut m.typing)
     for t in all {
         if half_color(t) { if stays { m.typing.push(t.clone()) }; continue }
-        if t.to.starts_with("set:") { m.typing.push(t.clone()); continue }
+        if t.to.starts_with("set:") || stays_put(t.to) { m.typing.push(t.clone()); continue }
         let value = if t.number { read_number(t.text) ?? continue } else { js(t.text) }
         give(mut m, mut out, t.to, value)
     }
 }
 
 /// Whether something typed is waiting to go out.
-pub fn Model.typing_soon(m: Model) -> bool { m.typing.any { t => !t.to.starts_with("set:") && !half_color(t) } }
+pub fn Model.typing_soon(m: Model) -> bool { m.typing.any { t => !t.to.starts_with("set:") && !stays_put(t.to) && !half_color(t) } }
 
 pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
     match move msg {
@@ -222,7 +225,7 @@ pub fn give(mut m: Model, mut out: Vec<Cmd>, to: str, value: std.json.Value) {
             if !m.connected { m.note = "The engine is offline"; return }
             settings_call(mut m, mut out, rest, value)
         }
-        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "secret" | "pins" => settings_put(mut m, mut out, kind, rest, value)
+        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "secret" | "pins" | "bind" | "keys-in" => settings_put(mut m, mut out, kind, rest, value)
         "prefs" => prefs_put(mut m, mut out, rest, plain(value))
         "find" => settings_update(mut m, mut out, .Find(plain(value)))
         "account" => account_put(mut m, rest, value)
@@ -237,7 +240,7 @@ pub fn choices(m: Model, to: str) -> Vec<Choice> {
         "set" => value_choices(m, rest, look_up(m.set.draft, rest))
         "edit" => value_choices(m, rest, look_up(m.raw, rest))
         "wiz" => wizard_choices(m, rest)
-        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "pins" => settings_choices(m, kind, rest)
+        "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "pins" | "keys-in" => settings_choices(m, kind, rest)
         _ => editor_choices(m, kind, rest)
     }
 }
@@ -332,7 +335,7 @@ priv fn entry(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, hint: str, value:
     let st = field_style(mut v, p, shown.is_empty())
     let goes = to.clone()
     v.field(key, hint, shown, ui.FieldSpec { w, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Typed { to: goes.clone(), text: s }) }
-    if waits(to) { v.on_key(.Enter, ui.Mods {}, .Form(.Commit)) }
+    if waits(to) { v.on_key(.Enter, ui.Mods {}, if stays_put(to) || !file_ends(to).is_empty() { put_msg(to, js(shown)) } else { .Form(.Commit) }) }
     keeps_arrows(m, mut v)
 }
 
@@ -351,7 +354,7 @@ priv fn number_or(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, none: str, va
     let st = field_style(mut v, p, shown.is_empty())
     let goes = to.clone()
     v.field(key, none, shown, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.Form(.Number { to: goes.clone(), text: s }) }
-    v.on_key(.Enter, ui.Mods {}, .Form(.Commit))
+    v.on_key(.Enter, ui.Mods {}, if one_of_two(to) && shown.trim().is_empty() { put_msg(to, .Null) } else { .Form(.Commit) })
     keeps_arrows(m, mut v)
     if !unit.is_empty() { say(mut v, "$key-unit", unit, body(), p.dim) }
 }
@@ -380,9 +383,9 @@ priv fn color_digits(text: str) -> Option<str> {
     if (std.bytes.of_str(digits).all { b => std.text.is_ascii_digit(b) || b >= 97u8 && b <= 102u8 }) { .Some(digits.clone()) } else { .None }
 }
 
-/// Whether a color is still being typed: what's there can be the start of one and isn't one yet.
+/// Whether a color, a size, a shape or a file's name is still being typed: what's there can be the start of one and isn't one yet.
 priv fn half_color(t: Typed) -> bool {
-    !t.number && (split_to(t.to).0 is "trim" | "vfx") && read_color(t.text).is_none() && !t.text.trim().is_empty() && color_digits(t.text) is .Some(d) && d.len() < 8
+    half_filter(t) || !t.number && (split_to(t.to).0 is "trim" | "vfx" | "change") && read_color(t.text).is_none() && !t.text.trim().is_empty() && color_digits(t.text) is .Some(d) && d.len() < 8
 }
 
 /// A few choices side by side.
@@ -431,7 +434,7 @@ priv fn form_row(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, tall
 }
 
 priv const PICK_ROW: f32 = 28.0
-priv const PICK_MOST: u64 = 12
+priv const PICK_MOST: u64 = 14
 
 /// The open list, over everything, where its control is.
 priv fn pick_list(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {

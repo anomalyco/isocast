@@ -63,7 +63,11 @@ bool blood_pw_wait(uint64_t deadline) {
 bool blood_pw_realtime(uint32_t period, uint32_t computation, uint32_t constraint) {
     if (!computation || computation > constraint || constraint > period) return false;
     struct sched_param p = { .sched_priority = sched_get_priority_min(SCHED_FIFO) };
-    return p.sched_priority >= 0 && !pthread_setschedparam(pthread_self(), SCHED_FIFO, &p);
+    int policy = SCHED_FIFO;
+#ifdef SCHED_RESET_ON_FORK
+    policy |= SCHED_RESET_ON_FORK;
+#endif
+    return p.sched_priority >= 0 && !pthread_setschedparam(pthread_self(), policy, &p);
 }
 
 typedef struct { int64_t pts; float pcm[2*Q]; } Block;

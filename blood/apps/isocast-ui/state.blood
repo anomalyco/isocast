@@ -73,6 +73,8 @@ pub struct Model {
     /// Whether scenes fade into each other, and for how long.
     pub fades: bool = true
     pub fade_len: u64 = 300
+    /// The last way scenes changed that wasn't a cut, to go back to.
+    pub change: std.json.Value = std.json.Value.Null
     /// Whether the program is covered, as the engine last confirmed it; the monitors go by this.
     pub covered: bool = false
     /// What the buttons say about Cover, what was last asked for, and when.
@@ -432,21 +434,22 @@ pub fn Model.fade_t(m: Model) -> f32 {
     std.num.min(m.now_ms.saturating_sub(m.fade_ms).to_f32() / std.num.max(m.fade_len, 1).to_f32(), 1.0)
 }
 
-priv fn transition(m: Model, fade: bool) -> std.json.Value { jo([("kind", js(if fade { "fade" } else { "cut" })), ("duration_ms", jn(if fade { m.fade_len } else { 0 }))]) }
-
-/// Whether the setup says how to get to this scene, so the daemon should decide.
-priv fn has_change(m: Model, id: str) -> bool {
+/// Whether the setup says how to get from one scene to another, so the engine should decide: it goes by
+/// what the scene says about the one before it, then by what it says about itself, then by the show.
+priv fn has_change(m: Model, from: str, to: str) -> bool {
     if isocast.proto.get(m.raw, "transition").is_object() { return true }
-    isocast.proto.items(isocast.proto.get(m.raw, "scenes")).any { s => isocast.proto.text(s, "id", "") == id && (!isocast.proto.get(s, "transition").is_null() || !isocast.proto.get(s, "transition_from").is_null()) }
+    isocast.proto.items(isocast.proto.get(m.raw, "scenes")).any { s => isocast.proto.text(s, "id", "") == to && (!isocast.proto.get(s, "transition").is_null() || !isocast.proto.get(isocast.proto.get(s, "transition_from"), from).is_null()) }
 }
 
-priv fn take(mut m: Model, mut out: Vec<Cmd>, fade: bool) {
+/// Puts the preview on program: by a cut when that's what was pressed, otherwise the way the show says.
+priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) {
     if m.preview.is_empty() || m.preview == m.program { return }
     let old = m.program.clone()
+    let to = if !cut && has_change(m, old, m.preview) { jo([]) } else { jo([("transition", transition(m, !cut && m.fades))]) }
     m.program = m.preview.clone()
-    if fade { leave(mut m, old) }
+    if !cut { leave(mut m, old) }
     m.preview = old
-    call(mut m, mut out, "take", jo([("transition", transition(m, fade))]))
+    call(mut m, mut out, "take", to)
 }
 
 /// Saves the show for Undo, keeping the last twenty edits.
@@ -507,6 +510,9 @@ priv fn put_back(mut m: Model, b: Backup) {
     m.setup = b.setup.clone()
     m.screens = b.screens.clone()
     m.raw = b.raw.clone()
+    m.change = .Null
+    m.fades = true
+    know_change(mut m, b.raw)
     m.ed.scene = m.edited()
     m.canvas.nudged = ""
     measure(mut m, look_up(m.raw, "scenes@${m.ed.scene}"))
@@ -517,7 +523,7 @@ priv fn put_back(mut m: Model, b: Backup) {
 /// Picks a source, or none. An open inspector goes along to it.
 pub fn pick_source(mut m: Model, id: str) {
     m.source_sel = id.clone()
-    if !m.ed.open.is_empty() && !id.is_empty() && m.ed.open != id { m.ed.open = id.clone(); m.ed.plugin = "" }
+    if !m.ed.open.is_empty() && !id.is_empty() && m.ed.open != id { m.ed.open = id.clone(); m.ed.plugin = ""; m.ed.want = "" }
 }
 
 /// Asks in the row before the picked source goes.
@@ -617,15 +623,17 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
                 leave(mut m, old)
                 m.program = id.clone()
                 let to = jo([("scene", js(id))])
-                if !has_change(m, id) { to = merge(to, jo([("transition", transition(m, m.fades))])) }
+                if !has_change(m, old, id) { to = merge(to, jo([("transition", transition(m, m.fades))])) }
                 call(mut m, mut out, "switch_scene", to)
             }
         }
-        .Take => { let fade = m.fades; take(mut m, mut out, fade) }
-        .Cut => take(mut m, mut out, false)
+        .Take => take(mut m, mut out, false)
+        .Cut => take(mut m, mut out, true)
         .Fades(on) => {
             m.fades = on
-            patch(mut m, mut out, jo([("transition", transition(m, on))]), if on { "Fade between scenes" } else { "Cut between scenes" })
+            let to = transition(m, on)
+            m.ed.want = ""
+            patch(mut m, mut out, change_patch(m, to), "${change_name(isocast.proto.text(to, "kind", "cut"))} between scenes")
         }
         .AddScene => editor_update(mut m, mut out, .NewScene)
         .Visible(id) => {
@@ -750,7 +758,11 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             }
         }
         .ChatRefresh => { m.chat_late = false; read_chat(mut m, mut out) }
-        .Poll => ask(mut m, mut out, "status")
+        .Poll => {
+            ask(mut m, mut out, "status")
+            // The system can take a while to say whether the engine gets its keys.
+            if m.sheet is .Settings && m.set.page is .Hotkeys && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) { wonder(mut m, mut out, "hotkeys_get", no_params()) }
+        }
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
         .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
         .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
@@ -899,6 +911,7 @@ priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templa
     m.program = if m.scenes.len() > 0 { m.scenes[0].id.clone() } else { "" }
     m.preview = next_preview(m)
     let setup = isocast.proto.parse_json(built.setup_json) ?? std.json.Value.Null
+    m.change = .Null
     apply_show(mut m, setup)
     m.collection = built.name.clone()
     m.screens = screens_from(setup)
@@ -930,7 +943,10 @@ pub fn title_case(id: str) -> str {
 
 /// Everything the window draws from a setup: its name, scenes, sources, mixer and folder.
 pub fn apply_show(mut m: Model, setup: std.json.Value) {
-    m.collection = isocast.proto.text(setup, "name", m.collection)
+    let name = isocast.proto.text(setup, "name", m.collection)
+    // How another show changed scenes isn't this one's to go back to.
+    if name != m.collection { m.change = .Null }
+    m.collection = name
     let scenes = isocast.proto.items(isocast.proto.get(setup, "scenes"))
     if !scenes.is_empty() {
         m.scenes = [Scene { id: isocast.proto.text(s, "id", ""), name: isocast.proto.text(s, "name", isocast.proto.text(s, "id", "")) } for s in scenes]
@@ -968,7 +984,8 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     let last = if (had.find_index { c => c.id == "program" }) is .Some(i) { had[i].clone() } else { Channel { id: "program", name: "Program" } }
     m.channels.push(Channel { meter_row: std.num.max(1u32, row_index), ..last })
     list_sources(mut m)
-    if !m.ed.open.is_empty() && look_up(setup, "sources@${m.ed.open}").is_null() { m.ed.open = "" }
+    if !m.ed.open.is_empty() && m.ed.open != CHANGE && look_up(setup, "sources@${m.ed.open}").is_null() { m.ed.open = "" }
+    know_change(mut m, setup)
     let r = isocast.proto.get(setup, "recording")
     let iso = isocast.proto.get(r, "iso")
     let picked = if isocast.proto.flag(iso, "enabled", false) { isocast.proto.strings(isocast.proto.get(iso, "sources")) } else { [] }

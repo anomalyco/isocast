@@ -426,142 +426,6 @@ priv fn queue_picture_state(mut bank: PictureBank, id: str, state: u32) {
     }
 }
 
-/// Inspect scene items (and nested scenes) to determine whether a slideshow needs
-/// single-layer blended fades and its maximum displayed pixel size.
-priv fn scan_slideshow_items(setup: isocast.proto.Setup, v: std.json.Value, id: str, depth: u64,
-    cw: u32, ch: u32, parent_single: bool, mut max_w: u32, mut max_h: u32, mut need_single: bool) {
-    if depth > 16 { return }
-    if v is .List { items: rows } {
-        for i in 0..rows.len() {
-            scan_slideshow_items(setup, rows.get(i), id, depth + 1, cw, ch, parent_single, mut max_w, mut max_h, mut need_single)
-        }
-    } else if v is .Object { .. } {
-        let blend = isocast.proto.text(v, "blend", "normal")
-        let non_normal = !blend.is_empty() && blend != "normal"
-        let style = isocast.proto.get(v, "style")
-        let has_border = isocast.proto.get(style, "border").is_object()
-        let has_shadow = isocast.proto.get(style, "shadow").is_object()
-        let has_bg = !isocast.proto.text(style, "background", "").is_empty()
-        let rv = isocast.proto.get(style, "radius")
-        let has_radius = if rv.is_array() {
-            isocast.proto.items(rv).any { el =>
-                let c = el.as_f64() ?? 0.0
-                c.is_finite() && c > 0.0
-            }
-        } else {
-            let radius = rv.as_f64()
-                ?? (isocast.proto.get(style, "corner_radius").as_f64()
-                ?? (isocast.proto.get(v, "corner_radius").as_f64() ?? 0.0))
-            radius.is_finite() && radius > 0.0
-        }
-        let tf = isocast.proto.get(style, "transform")
-        let tscale = isocast.proto.get(tf, "scale").as_f64() ?? 1.0
-        let eff_scale = if tscale.is_finite() && tscale > 1.0 { std.num.min(tscale, 16.0) } else { 1.0 }
-        let rect = isocast.proto.get(v, "rect")
-        let rw = (isocast.proto.get(rect, "width").as_f64() ?? (isocast.proto.get(v, "w").as_f64() ?? cw.to_f64())) * eff_scale
-        let rh = (isocast.proto.get(rect, "height").as_f64() ?? (isocast.proto.get(v, "h").as_f64() ?? ch.to_f64())) * eff_scale
-        let iw = if rw.is_finite() && rw > 0.0 { std.num.clamp(rw.ceil().to_u32(), 1u32, MAX_PICTURE_DIMENSION) } else { cw }
-        let ih = if rh.is_finite() && rh > 0.0 { std.num.clamp(rh.ceil().to_u32(), 1u32, MAX_PICTURE_DIMENSION) } else { ch }
-        if isocast.proto.text(v, "source", "") == id {
-            let fit = isocast.proto.text(v, "fit", "stretch")
-            if !isocast.proto.get(v, "crop").is_null() || fit == "none" || fit == "scale_down" {
-                // Pixel crop and native/scale_down sizing read surface dimensions directly.
-                max_w = MAX_PICTURE_DIMENSION
-                max_h = MAX_PICTURE_DIMENSION
-            } else {
-                if iw > max_w { max_w = iw }
-                if ih > max_h { max_h = ih }
-            }
-            if parent_single || non_normal || has_border || has_shadow || has_bg || has_radius {
-                need_single = true
-            }
-        }
-        let nested_scene = isocast.proto.text(v, "scene", "")
-        if !nested_scene.is_empty() {
-            let child_single = parent_single || non_normal || has_radius
-            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-                if isocast.proto.text(sc, "id", "") == nested_scene {
-                    scan_slideshow_items(setup, isocast.proto.get(sc, "items"), id, depth + 1, iw, ih, child_single, mut max_w, mut max_h, mut need_single)
-                    break
-                }
-            }
-        }
-        let children = isocast.proto.get(v, "children")
-        if !children.is_null() {
-            scan_slideshow_items(setup, children, id, depth + 1, cw, ch, parent_single || non_normal, mut max_w, mut max_h, mut need_single)
-        }
-    }
-}
-
-priv fn slideshow_display_policy(setup: isocast.proto.Setup, id: str) -> (u32, u32, bool) {
-    let cw = std.num.max(setup.canvas.width, 1u32)
-    let ch = std.num.max(setup.canvas.height, 1u32)
-    let max_w = 0u32
-    let max_h = 0u32
-    let need_single = false
-    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-        scan_slideshow_items(setup, isocast.proto.get(sc, "items"), id, 0, cw, ch, false, mut max_w, mut max_h, mut need_single)
-        let vert = isocast.proto.get(sc, "vertical")
-        if vert.is_object() {
-            let vw = cw
-            let vh = ch
-            for c in setup.canvases {
-                if c.id == "vertical" && c.width > 0 && c.height > 0 { vw = c.width; vh = c.height; break }
-            }
-            scan_slideshow_items(setup, isocast.proto.get(vert, "items"), id, 0, vw, vh, false, mut max_w, mut max_h, mut need_single)
-        }
-        let canvases = isocast.proto.get(sc, "canvases")
-        if canvases is .Object { keys, values } {
-            for i in 0..values.len() {
-                let ecw = cw
-                let ech = ch
-                if i < keys.len() {
-                    let cname = keys[i]
-                    for c in setup.canvases {
-                        if c.id == cname && c.width > 0 && c.height > 0 { ecw = c.width; ech = c.height; break }
-                    }
-                }
-                scan_slideshow_items(setup, isocast.proto.get(values.get(i), "items"), id, 0, ecw, ech, false, mut max_w, mut max_h, mut need_single)
-            }
-        }
-    }
-    let iso_enabled = isocast.proto.flag(setup.recording.iso, "enabled", false) &&
-        isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources")).contains(id)
-    for src in setup.sources {
-        if src.id == id {
-            for f in isocast.proto.items(src.filters) {
-                if !isocast.proto.flag(f, "enabled", true) { continue }
-                need_single = true
-                let fk = isocast.proto.text(f, "kind", "")
-                if fk == "shape_mask" || fk == "crop_pad" || fk == "scroll" || fk == "scaling" {
-                    // Pixel-space filters read surface dimensions directly, so preserve full slide size.
-                    max_w = MAX_PICTURE_DIMENSION
-                    max_h = MAX_PICTURE_DIMENSION
-                }
-            }
-            if src.iso || iso_enabled {
-                if cw > max_w { max_w = cw }
-                if ch > max_h { max_h = ch }
-            }
-        }
-        for f in isocast.proto.items(src.filters) {
-            if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
-            if isocast.proto.text(f, "mask_source", "") == id { need_single = true }
-            let ms = isocast.proto.text(f, "mask_scene", "")
-            if !ms.is_empty() {
-                if (setup.scenes.find_index { sc => sc.id == ms }) is .Some(mi) && web_scene(setup, mi, id, 0) {
-                    need_single = true
-                }
-            }
-        }
-    }
-    if max_w == 0 || max_h == 0 {
-        max_w = cw
-        max_h = ch
-    }
-    (std.num.clamp(max_w, 1u32, MAX_PICTURE_DIMENSION), std.num.clamp(max_h, 1u32, MAX_PICTURE_DIMENSION), need_single)
-}
-
 /// Drain completed off-RT decode/blend replies and swap immutable still_id handles in O(1).
 priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
     while b.pic_done.try_recv() is .Ok(reply) {
@@ -751,7 +615,7 @@ priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<Wanted
             spec.files = move resolved
             let rw = spec.width ?? 0u32
             let rh = spec.height ?? 0u32
-            let (disp_w, disp_h, force_single_fade) = slideshow_display_policy(setup, id)
+            let (disp_w, disp_h, force_single_fade) = isocast.proto.slideshow_display_policy(setup, id)
             out.push(WantedPicture {
                 id, key, is_slideshow: true, path: "", req_w: rw, req_h: rh,
                 disp_w, disp_h, force_single_fade, slide: move spec,
@@ -1165,9 +1029,9 @@ test "gif_frame_index, exact blend, display policy, late slide hold, and mask_sc
         ]}"##)?
     let d = Demand { scene: 0 }
     assert picture_shown(setup, d, "mgif")
-    let (dw1, dh1, single1) = slideshow_display_policy(setup, "s1")
+    let (dw1, dh1, single1) = isocast.proto.slideshow_display_policy(setup, "s1")
     assert dw1 == 320 && dh1 == 180 && single1
-    let (dw2, dh2, single2) = slideshow_display_policy(setup, "s2")
+    let (dw2, dh2, single2) = isocast.proto.slideshow_display_policy(setup, "s2")
     assert dw2 == 320 && dh2 == 180 && !single2
 
     // Late next slide keeps displaying the previous slide instead of flashing blank.

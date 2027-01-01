@@ -3,6 +3,7 @@ namespace isocastd_core
 // All inter-thread messages are plain values. The worker owns native leases;
 // each reader returns a token after copying into its own allocation domain.
 priv struct Demand {
+    wasm: u64 = 0,
     roots_rev: u64 = 0,
     receive: [u64; 4] = [1; 4],
     reload: [u64; 32] = [0; 32],
@@ -29,6 +30,7 @@ priv enum Write {
 
 @derive(std.Json)
 priv struct Metrics {
+    wasm_deadline_misses: u64 = 0,
     media_start_p50_us: u64 = 0, media_start_p99_us: u64 = 0, media_start_max_us: u64 = 0, media_start_max_slot: u64 = 0,
     fence_p99_us: u64 = 0, fence_max_us: u64 = 0, fence_max_slot: u64 = 0,
     vt_wait_count: u64 = 0, vt_wait_max_us: u64 = 0, vt_flush_count: u64 = 0,
@@ -49,6 +51,7 @@ priv struct Metrics {
 priv enum Notice {
     VstBypass,
     Warn { bytes: [u8; 256], len: u64 },
+    Warning { bytes: [u8; 256], len: u64 },
     Input { bytes: [u8; 256], len: u64, state: u32 },
     PictureWarning { bytes: [u8; 256], len: u64 },
     DiskLow, DiskLimit { take: u64, space: bool }, ManifestFailed(u64),
@@ -71,11 +74,27 @@ priv struct Deadline {
 
 priv struct ManifestUpdate { path: str, json: str }
 
+priv struct Telemetry {
+    audible: Option<bool> = .None,
+    unplugged: Option<bool> = .None,
+    levels: Option<Notice> = .None,
+    progress: Option<Notice> = .None,
+    stats: Option<Metrics> = .None,
+    pressure: Option<(u32, u32)> = .None,
+    committed: Option<Notice> = .None,
+}
+
+priv const OVERFLOW_REPLACEABLE_LIMIT: u64 = 256
+
 pub struct Bridge {
+    wasm: WasmBus,
     paint: ChatPaint = ChatPaint {},
     cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>>,
     encoder_log: std.sync.Mutex<str>,
     queued: Atomic<u64>, manifest: std.sync.Mutex<Option<ManifestUpdate>>,
+    telemetry: std.sync.Mutex<Telemetry>,
+    overflow: std.sync.Mutex<Vec<Notice>>,
+    overflow_count: Atomic<u64>,
     probe: std.sync.Channel<Probe>,
     frames: std.sync.Channel<SharedLine>, voices: std.sync.Channel<VoicePacket>, slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
     desired: std.sync.Mutex<Demand>, setup: std.sync.Mutex<Publication>,
@@ -88,7 +107,8 @@ pub struct Bridge {
 priv fn bridge(wake: reactor.Waker, cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>>) -> Bridge fails { Fault } {
     let written = frame.TokenRing.new(512) ?? fail fault("writer ring")
     let sent = frame.TokenRing.new(512) ?? fail fault("network ring")
-    Bridge { encoder_log: std.sync.Mutex.new(""), cover_frames: cover_frames.share(), queued: Atomic.new(0u64), manifest: std.sync.Mutex.new<Option<ManifestUpdate>>(.None),
+    Bridge { wasm: wasm_bus(), encoder_log: std.sync.Mutex.new(""), cover_frames: cover_frames.share(), queued: Atomic.new(0u64), manifest: std.sync.Mutex.new<Option<ManifestUpdate>>(.None),
+        telemetry: std.sync.Mutex.new(Telemetry {}), overflow: std.sync.Mutex.new<Vec<Notice>>([]), overflow_count: Atomic.new(0u64),
         probe: std.sync.Channel.new<Probe>(1), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16),
         slots: std.sync.Channel.new<Deadline>(64), ready: std.sync.Channel.new<u32>(1),
         desired: std.sync.Mutex.new(Demand {}), setup: std.sync.Mutex.new(Publication {}), disk: std.sync.Channel.new<Write>(512),
@@ -98,11 +118,14 @@ priv fn bridge(wake: reactor.Waker, cover_frames: std.sync.Shared<std.sync.Mutex
 }
 
 priv fn release_bridge(move b: Bridge) {
-    let Bridge { encoder_log, manifest, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, slots, ready, probe, cover_frames, paint, .. } = move b
+    let Bridge { wasm, encoder_log, manifest, telemetry, overflow, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, slots, ready, probe, cover_frames, paint, .. } = move b
+    free_wasm(move wasm)
     free_paint(move paint)
     std.sync.Shared.release_mutex(move cover_frames)
     let _ = std.sync.Mutex.into_inner(move encoder_log)
     let _ = std.sync.Mutex.into_inner(move manifest)
+    let _ = std.sync.Mutex.into_inner(move telemetry)
+    let _ = std.sync.Mutex.into_inner(move overflow)
     std.sync.Channel.release(move probe)
     std.sync.Channel.release(move frames)
     std.sync.Channel.release(move voices)
@@ -146,9 +169,136 @@ priv fn failure(message: str, disk: bool) -> Notice {
     .Failed { bytes, len, disk }
 }
 
-priv fn notice(b: Bridge, message: Notice) needs { reactor.Reactor } {
-    if b.notes.try_send(message.clone()) is .Err(_) { b.halt.store(true, .Release) }
+// Coalesce latest-value media telemetry separately from the bounded notice
+// queue so control-loop pressure cannot fill the queue or halt a recording.
+priv fn store_telemetry(b: Bridge, msg: Notice) -> bool {
+    match msg {
+        .Audible(sound) => {
+            b.telemetry.with { mut t => t.audible = .Some((t.audible ?? false) || sound) }
+            true
+        },
+        .Unplugged(failed) => {
+            b.telemetry.with { mut t => t.unplugged = .Some(failed) }
+            true
+        },
+        .Levels { .. } => {
+            b.telemetry.with { mut t => t.levels = .Some(msg.clone()) }
+            true
+        },
+        .Progress { .. } => {
+            b.telemetry.with { mut t => t.progress = .Some(msg.clone()) }
+            true
+        },
+        .Stats(metrics) => {
+            b.telemetry.with { mut t => t.stats = .Some(metrics.clone()) }
+            true
+        },
+        .Pressure { vertical, iso } => {
+            b.telemetry.with { mut t => t.pressure = .Some((vertical, iso)) }
+            true
+        },
+        .Committed { .. } => {
+            b.telemetry.with { mut t => t.committed = .Some(msg.clone()) }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn is_filter_input_state(state: u32) -> bool {
+    state >= IMAGE_MASK_HIDDEN && state <= FILTER_RESTORED
+}
+
+priv fn same_overflow_key(a: Notice, b: Notice) -> bool {
+    match a {
+        .Input { bytes: ab, len: al, state: as_ } => {
+            b is .Input { bytes: bb, len: bl, state: bs } &&
+                al == bl && ab[0..al] == bb[0..bl] &&
+                is_filter_input_state(as_) == is_filter_input_state(bs)
+        },
+        .Page { bytes: ab, len: al, .. } => {
+            b is .Page { bytes: bb, len: bl, .. } && al == bl && ab[0..al] == bb[0..bl]
+        },
+        _ => false,
+    }
+}
+
+priv fn is_evictable_overflow(msg: Notice) -> bool {
+    msg is .WebLoss { .. } | .Page { .. }
+}
+
+priv fn utf8_prefix_len(bytes: [u8; 256], len: u64, full_len: u64) -> u64 {
+    if full_len <= len || len == 0 { return len }
+    let n = len
+    while n > 0 && (bytes[n - 1] & 0xc0u8) == 0x80u8 { n -= 1 }
+    if n == 0 { return 0 }
+    let lead = bytes[n - 1]
+    let need = if lead < 0x80u8 { 1u64 }
+        else if (lead & 0xe0u8) == 0xc0u8 { 2u64 }
+        else if (lead & 0xf0u8) == 0xe0u8 { 3u64 }
+        else if (lead & 0xf8u8) == 0xf0u8 { 4u64 }
+        else { 0u64 }
+    if need == 0 || (len - (n - 1)) < need { n - 1 } else { len }
+}
+
+priv fn warning_notice(b: Bridge, message: str) needs { reactor.Reactor } {
+    if message.is_empty() { return }
+    let bytes = [0u8; 256]
+    let copied = std.slice.copy_bytes(mut bytes, message)
+    let len = utf8_prefix_len(bytes, copied, message.len())
+    if len == 0 { return }
+    // Advisory warnings never halt an active take if the notice ring is momentarily full.
+    let _ = b.notes.try_send(.Warning { bytes, len })
     reactor.Reactor.signal(b.wake) ?? ()
+}
+
+priv fn notice(b: Bridge, message: Notice) needs { reactor.Reactor } {
+    if store_telemetry(b, message) {
+        reactor.Reactor.signal(b.wake) ?? ()
+        return
+    }
+    if b.overflow_count.load(.Acquire) == 0 && b.notes.try_send(message.clone()).is_ok() {
+        reactor.Reactor.signal(b.wake) ?? ()
+        return
+    }
+    // Preserve lifecycle, finalization and the latest per-source Input/Page
+    // state without halting media; bound excess WebLoss/Page traffic by
+    // replacing matching source entries or evicting the oldest replaceable one.
+    b.overflow.with { mut list =>
+        if (message is .Input { .. } | .Page { .. }) &&
+            (list.find_index { old => same_overflow_key(old, message) }) is .Some(idx) {
+            let _ = list.try_remove(idx)
+            list.push(message.clone())
+        } else if is_evictable_overflow(message) && list.len() >= OVERFLOW_REPLACEABLE_LIMIT {
+            if (list.find_index { old => is_evictable_overflow(old) }) is .Some(idx) {
+                let _ = list.try_remove(idx)
+                list.push(message.clone())
+            }
+        } else {
+            list.push(message.clone())
+        }
+        b.overflow_count.store(list.len(), .Release)
+    }
+    reactor.Reactor.signal(b.wake) ?? ()
+}
+
+priv fn drain_notices(mut s: Server, b: Bridge) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    while b.notes.try_recv() is .Ok(msg) { message(mut s, msg)? }
+    if b.overflow_count.load(.Acquire) > 0 {
+        let extra = b.overflow.with { mut list =>
+            b.overflow_count.store(0, .Release)
+            std.mem.replace(mut list, [])
+        }
+        for msg in extra { message(mut s, msg)? }
+    }
+    let snap = b.telemetry.with { mut t => std.mem.replace(mut t, Telemetry {}) }
+    if snap.unplugged is .Some(failed) { message(mut s, .Unplugged(failed))? }
+    if snap.pressure is .Some((vertical, iso)) { message(mut s, .Pressure { vertical, iso })? }
+    if snap.stats is .Some(metrics) { message(mut s, .Stats(metrics))? }
+    if snap.committed is .Some(msg) { message(mut s, msg)? }
+    if snap.progress is .Some(msg) { message(mut s, msg)? }
+    if snap.audible is .Some(sound) { message(mut s, .Audible(sound))? }
+    if snap.levels is .Some(msg) { message(mut s, msg)? }
 }
 
 priv fn copy_packet(p: Sample) -> Vec<u8> needs { Host } {
@@ -157,4 +307,57 @@ priv fn copy_packet(p: Sample) -> Vec<u8> needs { Host } {
             else { Host.read_video_packet(p.token, mut data) }
     if n != p.len { return [] }
     data
+}
+
+test "replaceable telemetry coalesces without filling critical notices or halting media" {
+    provide { reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        for i in 0u64..500 {
+            notice(b, .Audible(i == 10))
+            notice(b, .Levels { rows: [Level {}; 32], version: i, epoch: 1 })
+            notice(b, .Progress { take: 1, frames: i, rows: [Counts {}; 18] })
+            notice(b, .Stats(Metrics { frames: i }))
+            notice(b, .Pressure { vertical: i.to_u32(), iso: 0 })
+            notice(b, .Committed { take: 1, samples: i * 100, index_bytes: 0, bytes: i, available: .None })
+        }
+        assert !b.halt.load(.Acquire)
+        assert b.notes.try_recv().is_err()
+        let snap = b.telemetry.with { mut t => std.mem.replace(mut t, Telemetry {}) }
+        assert snap.audible == .Some(true)
+        assert snap.stats is .Some(m) && m.frames == 499
+        assert snap.progress is .Some(.Progress { frames: 499, .. })
+        assert snap.committed is .Some(.Committed { samples: 49900, .. })
+        // Unplugged coalesces in telemetry and keeps the latest value.
+        notice(b, .Unplugged(true))
+        notice(b, .Unplugged(false))
+        assert b.telemetry.with { mut t => t.unplugged.take() } == .Some(false)
+        // Fill the critical channel past capacity with WebLoss, then verify
+        // per-source final Input states (capture + filter) and Finished survive.
+        let cam = [0u8; 256]
+        let cam_len = std.slice.copy_bytes(mut cam, "cam")
+        for n in 0u64..400 {
+            notice(b, .WebLoss { bytes: cam, len: cam_len, epoch: n, from: 0, until: 1 })
+        }
+        notice(b, .Input { bytes: cam, len: cam_len, state: 3 })
+        notice(b, .Input { bytes: cam, len: cam_len, state: IMAGE_MASK_HIDDEN })
+        notice(b, .Input { bytes: cam, len: cam_len, state: 1 })
+        notice(b, .Finished { split: false, frames: 77, iso: 0, rows: [Counts {}; 18] })
+        assert !b.halt.load(.Acquire)
+        let queued = 0u64
+        while b.notes.try_recv().is_ok() { queued += 1 }
+        assert queued == 128
+        let extra = b.overflow.with { mut list =>
+            b.overflow_count.store(0, .Release)
+            std.mem.replace(mut list, [])
+        }
+        assert extra.any { m => m is .Input { state: 1, .. } }
+        assert !(extra.any { m => m is .Input { state: 3, .. } })
+        assert extra.any { m => m is .Input { state: IMAGE_MASK_HIDDEN, .. } }
+        assert extra[extra.len() - 1] is .Finished { frames: 77, .. }
+    }
 }

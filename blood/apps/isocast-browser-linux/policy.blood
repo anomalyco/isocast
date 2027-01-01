@@ -194,10 +194,36 @@ priv fn regular_at(dir: i32, rel: [u8]) -> i32 needs { Host } {
         let end = rel.find_byte(start, rel.len(), '/')
         let part = rel[start..end]
         let more = end < rel.len()
-        let next = if part.is_empty() || part == b"." || part == b".." { -13 } else { Host.open(parent, part, more) }
+        let next = if part.is_empty() || part == b"." || part == b".." { -13 } else { Host.open(parent, part, if more { 2u32 } else { 0u32 }) }
         if parent != dir { Host.close(parent) }
         if next < 0 || !more { return next }
         parent = next
+        start = end + 1
+    }
+}
+
+priv fn open_dir_nofollow(root: [u8]) -> i32 needs { Host } {
+    // Walk ancestors with O_PATH | O_DIRECTORY | O_NOFOLLOW so search-only
+    // parents work and swapped links cannot redirect the root. Open only the
+    // final page folder for reading.
+    if root.is_empty() || root[0] != '/' { return -22 }
+    if root.len() == 1 { return Host.open(-1, "/", 1u32) }
+    let dir = Host.open(-1, "/", 2u32)
+    if dir < 0 { return dir }
+    let start = 1u64
+    loop {
+        let end = root.find_byte(start, root.len(), '/')
+        let part = root[start..end]
+        let last = end == root.len()
+        let next = if part.is_empty() || part == b"." || part == b".." {
+            -22
+        } else {
+            Host.open(dir, part, if last { 1u32 } else { 2u32 })
+        }
+        Host.close(dir)
+        if next < 0 { return next }
+        dir = next
+        if last { return dir }
         start = end + 1
     }
 }
@@ -212,15 +238,18 @@ priv fn resolve(p: Page, own: bool) -> Target needs { Host, std.sys.Stdio } fail
         file_url(url)?
     }
     let name = std.text.from_utf8_lossy(path)
-    let resolved = canonical(path) catch { e => fail invalid("browser source file $name: ${e.message}") }
-    if resolved.len() <= 1 { fail invalid("browser source file $name has no parent folder") }
-    let cut = last_slash(resolved)
-    let root = resolved.slice(0, if cut == 0 { 1 } else { cut })
-    let entry = resolved.slice(cut+1, resolved.len())
-    if !own && check_folder(root, std.text.from_utf8_lossy(resolved), user_home()?)? is .Some(folder) {
+    // Open the supplied canonical parent and entry without resolving links again.
+    if path.len() <= 1 || path[0] != '/' { fail invalid("browser source file $name: expected an absolute path") }
+    let cut = last_slash(path)
+    let root = path.slice(0, if cut == 0 { 1 } else { cut })
+    let entry = path.slice(cut+1, path.len())
+    if entry.is_empty() || entry.view_of() == b"." || entry.view_of() == b".." {
+        fail invalid("browser source file $name has no valid file name")
+    }
+    if !own && check_folder(root, name, user_home()?)? is .Some(folder) {
         std.sys.Stdio.eprintln("warning: browser source loads from ~/$folder; the page can read sibling files there (move the overlay into its own subfolder to isolate it)")
     }
-    let dir = Host.open(-1, root, true)
+    let dir = open_dir_nofollow(root)
     if dir < 0 { fail invalid("browser source folder ${std.text.from_utf8_lossy(root)}: ${io_error(dir)}") }
     let fd = regular_at(dir, entry)
     if fd < 0 {
@@ -401,5 +430,34 @@ test "canonical scope pins its root, follows only in-folder aliases and refuses 
         std.sys.Fs.create_dir(root)?
         std.sys.write_text("$root/replacement", "not visible")?
         assert open_resource(t, "${LOCAL}replacement", "get").fd < 0
+        // Opening a symlinked entry or parent directory must fail instead of adopting another root.
+        let other = "$home/other"
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text("$other/secret.html", "secret")?
+        std.sys.Fs.symlink("$other/secret.html", "$root/swapped.html")?
+        std.sys.Fs.symlink(other, "$home/link-parent")?
+        assert (try resolve(Page { file: true, location: std.bytes.of_str("$root/swapped.html"), css: "" }, false)).is_err()
+        assert (try resolve(Page { file: true, location: std.bytes.of_str("$home/link-parent/secret.html"), css: "" }, false)).is_err()
+        assert (try resolve(Page { file: true, location: std.bytes.of_str("$root/../other/secret.html"), css: "" }, false)).is_err()
+        // Pages under a search-only (0111, execute-only even for owner) ancestor must still open.
+        let guarded = "$home/guarded"
+        let leaf_dir = "$guarded/page"
+        std.sys.Fs.make_dir_all(leaf_dir)?
+        std.sys.write_text("$leaf_dir/index.html", "ok")?
+        let lock = std.sys.command("chmod")
+        std.sys.arg(mut lock, "0111")
+        std.sys.arg(mut lock, guarded)
+        let _ = std.sys.Process.run(lock)?
+        defer {
+            let unlock = std.sys.command("chmod")
+            std.sys.arg(mut unlock, "0700")
+            std.sys.arg(mut unlock, guarded)
+            let _: Option<std.sys.Output> = try std.sys.Process.run(unlock)
+        }
+        let g = resolve(Page { file: true, location: std.bytes.of_str("$leaf_dir/index.html"), css: "" }, false)?
+        defer Host.close(g.dir)
+        let gf = open_resource(g, g.uri, "get")
+        assert gf.fd >= 0
+        Host.close(gf.fd)
     }
 }

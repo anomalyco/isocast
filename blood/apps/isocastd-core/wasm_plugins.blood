@@ -1,0 +1,268 @@
+namespace isocastd_core
+
+priv const WASM_FILE_LIMIT: u64 = 16 * 1024 * 1024
+priv const WASM_INSTANCES: u64 = 16
+priv const WASM_MAX_SPECS: u64 = 64
+
+// Installed code is always private. Read a bounded regular file through the
+// descriptor we checked; a replaced leaf must not redirect or block the reader.
+priv fn wasm_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail fault("invalid plugin file or size")
+    if bytes.len() == 0 { fail fault("empty plugin file") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn wasm_leaf(name: str) -> bool {
+    name.ends_with(".wasm") && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains("\0")
+}
+
+priv fn wasm_dir(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
+}
+
+// The Linux and Windows hosts have no process plugin copier. Only install the
+// manifest and its named Wasm files there. Never fall back after a sandbox or
+// native copy failure and never copy a process command this way.
+priv fn install_code(path: str, code: str, asked: Extension) -> bool
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if std.os.target() is .MacOs { return Host.plugin_copy(path, code) }
+    if asked.manifest.process.is_some() || asked.filters.is_empty() || !wasm_dir(path) { return false }
+    let manifest = wasm_file("$path/isocast-plugin.toml", 65536) ?? return false
+    std.sys.Fs.create_dir_mode(code, 0o700) ?? return false
+    let target = std.sys.Fs.resolve(code) ?? return false
+    mediaio.Storage.write_atomic_new("$target/isocast-plugin.toml", manifest, 0o600) ?? return false
+    if !asked.vst2_sha256.is_empty() {
+        if !(std.os.target() is .Linux) { return false }
+        let data = wasm_file("$path/effect.so", 33554432) ?? return false
+        mediaio.Storage.write_atomic_new("$target/effect.so", data, 0o600) ?? return false
+        let checked = manifest_at(code) ?? return false
+        return checked.manifest.process.is_none() && checked.filters == asked.filters &&
+            checked.vst2_sha256 == asked.vst2_sha256
+    }
+    let copied: Vec<str> = []
+    let total = 0u64
+    for f in asked.filters {
+        let name = isocast.proto.text(f, "component", "")
+        if !wasm_leaf(name) { return false }
+        if copied.contains(name) { continue }
+        let data = wasm_file("$path/$name", WASM_FILE_LIMIT) ?? return false
+        total += data.len()
+        if total > 64 * 1024 * 1024 { return false }
+        mediaio.Storage.write_atomic_new("$target/$name", data, 0o600) ?? return false
+        copied.push(name)
+    }
+    let checked = manifest_at(code) ?? return false
+    checked.manifest.process.is_none() && checked.filters == asked.filters
+}
+
+priv fn erase_code(base: str, id: str) needs { Host, std.sys.Fs } {
+    if (try isocast.library.validate_plugin_id(id)).is_err() || !std.path.is_abs_in(std.path.host_flavor(), base) { return }
+    if std.os.target() is .MacOs { Host.plugin_erase("$base/$id") }
+    else { std.sys.Fs.remove_tree("$base/$id") ?? () }
+}
+
+// Only the controller can grant a binding. A setup supplies values and a
+// source id, never a file name, permission set or sidechain capability.
+@derive(std.Eq)
+priv struct WasmSpec {
+    source: str, source_sig: str, path: str, kind: str, id: str, order: u64, key: str = "",
+    owner: str, generation: u64, grant: std.json.Value, definition: std.json.Value,
+    given: std.json.Value, iso: bool, conflict: str = "",
+}
+
+priv fn source_reaches_vst(start: str, vst_sources: Vec<str>, edges: Vec<(str, str)>) -> bool {
+    if vst_sources.is_empty() { return false }
+    if vst_sources.contains(start) { return true }
+    let visited: Vec<str> = [start.clone()]
+    let frontier: Vec<str> = [start.clone()]
+    for _ in 0u64..32 {
+        if frontier.is_empty() { break }
+        let next: Vec<str> = []
+        for cur in frontier {
+            for edge in edges {
+                if edge.0 != cur { continue }
+                if vst_sources.contains(edge.1) { return true }
+                if !visited.contains(edge.1) {
+                    visited.push(edge.1.clone())
+                    next.push(edge.1.clone())
+                }
+            }
+        }
+        frontier = move next
+    }
+    false
+}
+
+priv fn wasm_specs(setup: isocast.proto.Setup, extensions: Vec<Extension>) -> Vec<WasmSpec> {
+    let out: Vec<WasmSpec> = []
+    let iso = isocast.control.iso_inputs(setup)
+    let filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let vst_sources: Vec<str> = []
+    let vst2_sources: Vec<str> = []
+    let key_edges: Vec<(str, str)> = []
+    for row in rows {
+        if !sound_kind(isocast.proto.text(row, "kind", "")) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let sid = isocast.proto.text(row, "id", "")
+        for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let fk = isocast.proto.text(f, "kind", "")
+            if vst_filter(f) && !vst_sources.contains(sid) { vst_sources.push(sid.clone()) }
+            let is_vst2 = false
+            if (try fk.split_once("/")) is .Ok(pair) {
+                if (extensions.find_index { e => e.enabled && e.manifest.id == pair.before && !e.vst2_sha256.is_empty() }) is .Some(ei) {
+                    if (extensions[ei].filters.find_index { fd => isocast.proto.text(fd, "id", "") == pair.after }).is_some() {
+                        is_vst2 = true
+                    }
+                }
+            }
+            if is_vst2 && !vst2_sources.contains(sid) { vst2_sources.push(sid.clone()) }
+            let ksrc = isocast.proto.text(f, "sidechain_source", "")
+            if ksrc.is_empty() || ksrc == sid { continue }
+            let takes_key = fk == "compressor" || vst_filter(f)
+            if !takes_key && !is_vst2 {
+                if (try fk.split_once("/")) is .Ok(pair) {
+                    if (extensions.find_index { e => e.enabled && e.manifest.id == pair.before && e.vst2_sha256.is_empty() }) is .Some(ei) {
+                        if (extensions[ei].filters.find_index { fd => isocast.proto.text(fd, "id", "") == pair.after }) is .Some(fi) {
+                            takes_key = isocast.proto.flag(extensions[ei].filters[fi], "sidechain", false)
+                        }
+                    }
+                }
+            }
+            if takes_key { key_edges.push((sid.clone(), ksrc)) }
+        }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let skind = isocast.proto.text(row, "kind", "")
+        if !sound_kind(skind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let source = isocast.proto.text(row, "id", "")
+        let filters = isocast.proto.items(isocast.proto.get(row, "audio_filters"))
+        let index = 0u64
+        for j in 0..filters.len() {
+            let given = filters[j]
+            let kind = isocast.proto.text(given, "kind", "")
+            if !isocast.proto.flag(given, "enabled", true) { continue }
+            let pair = kind.split_once("/") ?? continue
+            let .Some(k) = (extensions.find_index { e => e.enabled && e.manifest.id == pair.before }) else {
+                index += 1
+                continue
+            }
+            let ext = extensions[k]
+            let matched = ext.filters.find_index { f => isocast.proto.text(f, "id", "") == pair.after }
+            if !ext.vst2_sha256.is_empty() && matched.is_some() { continue }
+            let order = index
+            index += 1
+            if !ext.vst2_sha256.is_empty() { continue }
+            let .Some(n) = matched else { continue }
+            let def = ext.filters[n]
+            let key = if isocast.proto.flag(def, "sidechain", false) { isocast.proto.text(given, "sidechain_source", "") } else { "" }
+            let sig = isocast.proto.array([isocast.proto.string(skind), isocast.proto.get(row, "device"),
+                isocast.proto.get(row, "files"), isocast.proto.get(row, "speed"), isocast.proto.get(row, "loop")]).encode()
+            let conflict = if source_reaches_vst(source, vst_sources, key_edges) {
+                "cannot combine Wasm audio filter with VST3 on the same source or sidechain key"
+            } else if source_reaches_vst(source, vst2_sources, key_edges) {
+                "cannot combine Wasm audio filter with VST2 on the same source or sidechain key"
+            } else { "" }
+            out.push(WasmSpec { source: source.clone(), source_sig: sig, path: "sources[$i].audio_filters[$j]",
+                kind: kind.clone(), id: isocast.proto.text(given, "id", "$order"), order, key: if key == source { "" } else { key.clone() },
+                owner: ext.manifest.id.clone(), generation: ext.grant_gen, grant: grant_for(ext),
+                definition: def.clone(), given: given.clone(), iso: filtered && iso.contains(source), conflict })
+            if out.len() >= WASM_MAX_SPECS { return out }
+        }
+    }
+    out
+}
+
+priv fn wasm_keys(specs: Vec<WasmSpec>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for spec in specs {
+        if !spec.conflict.is_empty() { continue }
+        if !spec.key.is_empty() && !keys.contains(spec.key) { keys.push(spec.key.clone()) }
+    }
+    keys
+}
+
+priv fn wasm_code(base: str, spec: WasmSpec) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let dir = "$base/${spec.owner}"
+    let code = "$dir/code"
+    if !wasm_dir(dir) || !wasm_dir(code) { fail fault("missing installed plugin") }
+    let ext = manifest_at(code) ?? fail fault("invalid installed manifest")
+    if ext.manifest.id != spec.owner || !ext.filters.contains(spec.definition) ||
+        (try check_grant(ext, spec.grant)).is_err() { fail fault("installed manifest or permissions changed") }
+    let name = isocast.proto.text(spec.definition, "component", "")
+    if !wasm_leaf(name) { fail fault("expected a local Wasm file") }
+    wasm_file("$code/$name", WASM_FILE_LIMIT)?
+}
+
+priv fn wit_value(kind: str, value: std.json.Value) -> Option<isocast.wasmfilter.Value> {
+    match kind {
+        "f32" => .Some(.Number(value.as_f64() ?? return .None)),
+        "i32" => .Some(.Integer(value.as_i64() ?? return .None)),
+        "bool" => .Some(.Flag(value.as_bool() ?? return .None)),
+        "string" | "enum" | "file" => .Some(.Text(value.as_str() ?? return .None)),
+        "color" => {
+            let text = value.as_str() ?? return .None
+            let hex = text.strip_prefix("#") ?? return .None
+            if hex.len() != 6 && hex.len() != 8 { return .None }
+            let rgba = [255u8; 4]
+            let _ = std.enc.hex_decode(hex, mut rgba) ?? return .None
+            .Some(.Color([rgba[0].to_f32()/255.0, rgba[1].to_f32()/255.0, rgba[2].to_f32()/255.0, rgba[3].to_f32()/255.0]))
+        },
+        _ => .None,
+    }
+}
+
+// Match the ordered manifest map: a missing field gets its default, a value
+// of the wrong type is omitted, and undeclared setup fields never cross WIT.
+priv fn wit_params(schema: std.json.Value, given: std.json.Value) -> Vec<isocast.wasmfilter.Param> {
+    let out: Vec<isocast.wasmfilter.Param> = []
+    let .Object { keys, .. } = schema else { return out }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    names.sort()
+    for name in names {
+        let field = isocast.proto.get(schema, name)
+        let raw = given.get(name) ?? isocast.proto.get(field, "default")
+        let value = wit_value(isocast.proto.text(field, "type", ""), raw) ?? continue
+        out.push(isocast.wasmfilter.Param { name: name.clone(), value })
+    }
+    out
+}
+
+test "Wasm settings use sorted WIT types, defaults and straight RGBA" {
+    let schema = std.json.Value.parse(r#"{"z":{"type":"file","default":"abc"},"p":{"type":"color"},"x":{"type":"bool","default":true},"i":{"type":"i32"},"gain":{"type":"f32"},"bad":{"type":"i32","default":7}}"#)?
+    let input = std.json.Value.parse(r##"{"p":"#ff800040","gain":-6,"i":-3,"bad":"x","other":2}"##)?
+    let params = wit_params(schema, input)
+    assert params.len() == 5
+    let .Number(value) = params[0].value else { assert false; return }
+    assert params[0].name == "gain" && value == -6.0
+    assert params[1].value is .Integer(-3)
+    let .Color(c) = params[2].value else { assert false; return }
+    assert c[0] == 1.0 && c[1] == 128.0f32/255.0 && c[2] == 0.0 && c[3] == 64.0f32/255.0
+    assert params[3].value is .Flag(true) && params[4].value is .Text("abc")
+    assert wit_value("color", isocast.proto.string("#fff")).is_none()
+}
+test "wasm_specs refuses Wasm combined with VST2 on the same source or sidechain key" {
+    let wasm_ext = Extension {
+        manifest: isocast.library.PluginManifest.parse("id=\"gain\"\nname=\"Gain\"\nversion=\"0.1.0\"\napi=1\n")?,
+        recordings: "",
+        filters: [
+            std.json.Value.parse("{\"id\":\"gain\",\"component\":\"gain.wasm\"}")?,
+            std.json.Value.parse("{\"id\":\"ducker\",\"component\":\"ducker.wasm\",\"sidechain\":true}")?,
+        ],
+    }
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let vst2_ext = Extension {
+        manifest: isocast.library.PluginManifest.parse("id=\"v2\"\nname=\"V2\"\nversion=\"0.1.0\"\napi=1\n")?,
+        recordings: "",
+        filters: [std.json.Value.parse("{\"id\":\"fx\",\"component\":\"effect.so\"}")?],
+        vst2_sha256: digest,
+    }
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"a","kind":"tone","audio_filters":[{"kind":"v2/fx"},{"kind":"gain/gain"}]},{"id":"b","kind":"tone","audio_filters":[{"kind":"gain/ducker","sidechain_source":"a"}]},{"id":"c","kind":"tone","audio_filters":[{"kind":"gain/gain"}]}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"enabled":true,"encoder":{"codec":"h264"},"audio":["a","b","c"]}}}"#)?
+    let specs = wasm_specs(setup, [wasm_ext, vst2_ext])
+    assert specs.len() == 3
+    assert specs[0].source == "a" && specs[0].order == 0 && specs[0].conflict.contains("VST2")
+    assert specs[1].source == "b" && specs[1].conflict.contains("VST2")
+    assert specs[2].source == "c" && specs[2].conflict.is_empty()
+}

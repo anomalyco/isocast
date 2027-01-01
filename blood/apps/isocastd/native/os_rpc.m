@@ -184,23 +184,28 @@ static NSString *const cameraID = @"dev.isocast.isocastd.camera";
 // Only the release engine, inside the installed app, may manage the
 // extension. In particular, ad hoc signing a loose command is insufficient.
 static NSString *embeddedCameraVersion(void) {
-    NSBundle *engine = NSBundle.mainBundle;
-    NSString *path = engine.bundlePath.stringByResolvingSymlinksInPath;
-    if (![path hasPrefix:@"/Applications/"] || ![path.pathExtension isEqual:@"app"] ||
-        ![path.pathComponents[2].pathExtension isEqual:@"app"] ||
-        ![engine.bundleIdentifier isEqual:@"dev.isocast.isocastd"]) return nil;
-    NSURL *url = [engine.bundleURL URLByAppendingPathComponent:
-        @"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension"];
-    NSBundle *extension = [NSBundle bundleWithURL:url];
-    if (![extension.bundleIdentifier isEqual:cameraID]) return nil;
-    SecCodeRef code = NULL;
-    SecRequirementRef rule = NULL;
-    OSStatus err = SecCodeCopySelf(kSecCSDefaultFlags, &code);
-    if (!err) err = SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.isocast.isocastd\" and certificate leaf[subject.OU] = \"9G68SMNHEU\""), kSecCSDefaultFlags, &rule);
-    if (!err) err = SecCodeCheckValidity(code, kSecCSDefaultFlags, rule);
-    if (rule) CFRelease(rule);
-    if (code) CFRelease(code);
-    return err ? nil : [extension objectForInfoDictionaryKey:@"CFBundleVersion"];
+    static dispatch_once_t once;
+    static NSString *cached;
+    dispatch_once(&once, ^{
+        NSBundle *engine = NSBundle.mainBundle;
+        NSString *path = engine.bundlePath.stringByResolvingSymlinksInPath;
+        if (![path hasPrefix:@"/Applications/"] || ![path.pathExtension isEqual:@"app"] ||
+            ![path.pathComponents[2].pathExtension isEqual:@"app"] ||
+            ![engine.bundleIdentifier isEqual:@"dev.isocast.isocastd"]) return;
+        NSURL *url = [engine.bundleURL URLByAppendingPathComponent:
+            @"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension"];
+        NSBundle *extension = [NSBundle bundleWithURL:url];
+        if (![extension.bundleIdentifier isEqual:cameraID]) return;
+        SecCodeRef code = NULL;
+        SecRequirementRef rule = NULL;
+        OSStatus err = SecCodeCopySelf(kSecCSDefaultFlags, &code);
+        if (!err) err = SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.isocast.isocastd\" and certificate leaf[subject.OU] = \"9G68SMNHEU\""), kSecCSDefaultFlags, &rule);
+        if (!err) err = SecCodeCheckValidity(code, kSecCSDefaultFlags, rule);
+        if (rule) CFRelease(rule);
+        if (code) CFRelease(code);
+        cached = err ? nil : [extension objectForInfoDictionaryKey:@"CFBundleVersion"];
+    });
+    return cached;
 }
 
 @interface IsoCameraRequest : NSObject <OSSystemExtensionRequestDelegate>
@@ -1379,6 +1384,48 @@ invalid:
     return failure(-32000, @"isocast-vst3: unexpected, malformed or timed-out control reply");
 }
 
+static NSDictionary *appInfoAt(NSString *path) {
+    NSBundle *bundle = [NSBundle bundleWithPath:path];
+    if (!bundle) return nil;
+    NSString *bid = bundle.bundleIdentifier;
+    if (![bid isKindOfClass:NSString.class] || !bid.length || bid.length > 255) return nil;
+    NSString *name = text([bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"]);
+    if (!name.length) name = text([bundle objectForInfoDictionaryKey:@"CFBundleName"]);
+    if (!name.length) name = path.lastPathComponent.stringByDeletingPathExtension;
+    return @{@"id": bid, @"name": name ?: @""};
+}
+
+static NSDictionary *findAppCall(NSDictionary *args) {
+    NSString *query = [text(args[@"query"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!query.length || query.length > 255 || [query containsString:@"/"] ||
+        [query containsString:@"\\"] || [query hasPrefix:@"~"] || [query containsString:@"\0"])
+        return @{};
+    NSString *home = NSHomeDirectory();
+    NSMutableArray<NSString *> *folders = [NSMutableArray arrayWithObjects:
+        @"/Applications", @"/Applications/Utilities",
+        @"/System/Applications", @"/System/Applications/Utilities",
+        @"/System/Library/CoreServices", nil];
+    if (home.length) [folders addObject:[home stringByAppendingPathComponent:@"Applications"]];
+    NSString *appFile = [query.lowercaseString hasSuffix:@".app"] ? query : [query stringByAppendingString:@".app"];
+    for (NSString *dir in folders) {
+        NSDictionary *hit = appInfoAt([dir stringByAppendingPathComponent:appFile]);
+        if (hit) return hit;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *dir in folders) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *entry in entries) {
+            if (![entry.pathExtension.lowercaseString isEqual:@"app"]) continue;
+            NSDictionary *info = appInfoAt([dir stringByAppendingPathComponent:entry]);
+            if (!info) continue;
+            if ([info[@"id"] caseInsensitiveCompare:query] == NSOrderedSame ||
+                [info[@"name"] caseInsensitiveCompare:query] == NSOrderedSame)
+                return info;
+        }
+    }
+    return @{};
+}
+
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
@@ -1481,6 +1528,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             }
             result = usage;
         }
+        else if ([method isEqual:@"find_app"]) result = findAppCall(args);
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);
         else result = permissionCall(method, args);

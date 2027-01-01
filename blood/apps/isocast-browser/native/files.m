@@ -44,14 +44,28 @@ static BOOL sameDirectory(int fd, const char *path) {
 - (instancetype)initWithPath:(NSString *)path suffix:(NSURLComponents *)url own:(BOOL)own {
     if (!(self = [super init])) return nil;
     _root = -1;
-    if (!path.length || [path containsString:@"\0"]) return nil;
-    const char *name = path.fileSystemRepresentation;
-    char resolved[PATH_MAX];
-    if (!name || !realpath(name, resolved)) return nil;
-    NSString *full = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
-    NSString *dir = full.stringByDeletingLastPathComponent;
-    NSString *base = full.lastPathComponent;
-    _root = open(dir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+    if (!path.length || !path.isAbsolutePath || [path containsString:@"\0"]) return nil;
+    const char *raw = path.fileSystemRepresentation;
+    if (!raw || raw[0] != '/') return nil;
+    size_t rawLen = strlen(raw);
+    if (rawLen <= 1 || rawLen >= PATH_MAX || raw[rawLen - 1] == '/') return nil;
+    // Open the supplied canonical directory and entry without following symlinks.
+    const char *cursor = raw + 1;
+    while (*cursor) {
+        const char *slash = strchr(cursor, '/');
+        size_t seg = slash ? (size_t)(slash - cursor) : strlen(cursor);
+        if (seg == 0 || (seg == 1 && cursor[0] == '.') || (seg == 2 && cursor[0] == '.' && cursor[1] == '.')) return nil;
+        if (!slash) break;
+        cursor = slash + 1;
+    }
+    const char *last = strrchr(raw, '/');
+    size_t dirLen = (last == raw) ? 1 : (size_t)(last - raw);
+    char dirPath[PATH_MAX];
+    memcpy(dirPath, raw, dirLen);
+    dirPath[dirLen] = '\0';
+    NSString *base = [NSFileManager.defaultManager stringWithFileSystemRepresentation:last + 1 length:strlen(last + 1)];
+    if (!base.length) return nil;
+    _root = open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
     if (_root < 0) return nil;
     if (own) {
         _only = base;

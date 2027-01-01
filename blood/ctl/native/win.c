@@ -3,6 +3,10 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <d3d11_1.h>
@@ -18,6 +22,8 @@
 #ifdef _MSC_VER
 /* The standalone IR bootstrap does not carry package-specific libraries. */
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
 #endif
 
 static volatile LONG interrupted;
@@ -341,6 +347,210 @@ int32_t ctl_key_create(const char *src, size_t n, const uint8_t *data, size_t le
     DWORD written = 0;
     bool ok = WriteFile(fd, data, (DWORD)len, &written, NULL) && written == len && FlushFileBuffers(fd);
     return CloseHandle(fd) && ok ? 0 : -1;
+}
+
+static bool write_handle_bytes(HANDLE h, const uint8_t *data, size_t len) {
+    while (len) {
+        DWORD chunk = len > 0x40000000u ? 0x40000000u : (DWORD)len;
+        DWORD written = 0;
+        if (!WriteFile(h, data, chunk, &written, NULL) || written == 0) return false;
+        data += written;
+        len -= written;
+    }
+    return true;
+}
+
+static bool is_name_surrogate_handle(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO tag_info;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag_info, (DWORD)sizeof(tag_info))) {
+        return true;
+    }
+    return (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+           IsReparseTagNameSurrogate(tag_info.ReparseTag);
+}
+
+static int check_existing_win_target(const WCHAR *path) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    int rc = 0;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(h))) {
+        rc = -3;
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+int32_t ctl_file_write(const char *src, size_t n, const uint8_t *data, size_t len, int32_t create_new) {
+    WCHAR path[4096];
+    if (!wide(src, n, path, _countof(path))) return -1;
+    if (create_new) {
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) return -2;
+            return -1;
+        }
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(h))) {
+            CloseHandle(h);
+            DeleteFileW(path);
+            return -3;
+        }
+        bool ok = write_handle_bytes(h, data, len);
+        if (!CloseHandle(h)) ok = false;
+        if (!ok) { DeleteFileW(path); return -1; }
+        return 0;
+    }
+    int target_ok = check_existing_win_target(path);
+    if (target_ok != 0) return target_ok;
+    size_t plen = wcslen(path);
+    size_t dir_len = 0;
+    for (size_t i = plen; i > 0; --i) {
+        if (path[i - 1] == L'\\' || path[i - 1] == L'/') { dir_len = i; break; }
+    }
+    static LONG seq = 0;
+    WCHAR tmp[4096];
+    HANDLE h = INVALID_HANDLE_VALUE;
+    static const WCHAR whex[] = L"0123456789abcdef";
+    for (uint64_t attempt = 0; attempt < 32 && dir_len + 36u < _countof(tmp); ++attempt) {
+        uint64_t tag = ((uint64_t)GetCurrentProcessId() << 32) ^
+                       (uint64_t)(ULONG)InterlockedIncrement(&seq) ^ (attempt << 16);
+        memcpy(tmp, path, dir_len * sizeof(WCHAR));
+        tmp[dir_len + 0] = L'.'; tmp[dir_len + 1] = L'i'; tmp[dir_len + 2] = L's';
+        tmp[dir_len + 3] = L'o'; tmp[dir_len + 4] = L'-';
+        for (int i = 15; i >= 0; --i) { tmp[dir_len + 5 + i] = whex[tag & 15u]; tag >>= 4; }
+        tmp[dir_len + 21] = L'.'; tmp[dir_len + 22] = L't'; tmp[dir_len + 23] = L'm';
+        tmp[dir_len + 24] = L'p'; tmp[dir_len + 25] = 0;
+        h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) break;
+    }
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    bool ok = write_handle_bytes(h, data, len);
+    if (!CloseHandle(h)) ok = false;
+    if (!ok) { DeleteFileW(tmp); return -1; }
+    target_ok = check_existing_win_target(path);
+    if (target_ok != 0) { DeleteFileW(tmp); return target_ok; }
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t ctl_local_v4_nets(uint8_t *out, size_t cap) {
+    if (!out || cap < 5u) return 0;
+    ULONG size = 15000;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    HANDLE heap = GetProcessHeap();
+    for (int attempt = 0; attempt < 3 && size && size <= 1024u * 1024u; ++attempt) {
+        IP_ADAPTER_ADDRESSES *head = (IP_ADAPTER_ADDRESSES *)HeapAlloc(heap, 0, size);
+        if (!head) return 0;
+        ULONG rc = GetAdaptersAddresses(AF_INET, flags, NULL, head, &size);
+        if (rc == ERROR_BUFFER_OVERFLOW) { HeapFree(heap, 0, head); continue; }
+        if (rc != NO_ERROR) { HeapFree(heap, 0, head); return 0; }
+        size_t max_rows = cap / 5u;
+        size_t count = 0;
+        for (const IP_ADAPTER_ADDRESSES *p = head; p && count < max_rows; p = p->Next) {
+            if (p->OperStatus != IfOperStatusUp) continue;
+            for (const IP_ADAPTER_UNICAST_ADDRESS *a = p->FirstUnicastAddress; a && count < max_rows; a = a->Next) {
+                const SOCKADDR *addr = a->Address.lpSockaddr;
+                int alen = a->Address.iSockaddrLength;
+                if (!addr || alen < (int)sizeof(SOCKADDR_IN) || addr->sa_family != AF_INET) continue;
+                if (!a->OnLinkPrefixLength || a->OnLinkPrefixLength > 32) continue;
+                memcpy(out + count * 5u, &((const SOCKADDR_IN *)addr)->sin_addr, 4u);
+                out[count * 5u + 4u] = a->OnLinkPrefixLength;
+                ++count;
+            }
+        }
+        HeapFree(heap, 0, head);
+        return (int32_t)count;
+    }
+    return 0;
+}
+
+int32_t ctl_mdns_enable_ttl(int32_t fd) {
+    DWORD one = 1;
+    SOCKET sock = (SOCKET)(uintptr_t)(uint32_t)fd;
+    return setsockopt(sock, IPPROTO_IP, IP_RECVTTL, (const char *)&one, (int)sizeof(one)) == 0 ? 0 : -1;
+}
+
+int64_t ctl_mdns_recv(int32_t fd, uint8_t *buf, size_t cap, uint8_t *meta, size_t meta_cap) {
+    if (!buf || !cap || !meta || meta_cap < 8u) return -2;
+    SOCKET sock = (SOCKET)(uintptr_t)(uint32_t)fd;
+    memset(meta, 0, 8u);
+    LPFN_WSARECVMSG fn = NULL;
+    GUID guid = WSAID_WSARECVMSG;
+    DWORD bytes = 0;
+    if (WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, (DWORD)sizeof(guid),
+                 &fn, (DWORD)sizeof(fn), &bytes, NULL, NULL) == 0 && fn != NULL) {
+        struct sockaddr_in src;
+        memset(&src, 0, sizeof(src));
+        WSABUF iov;
+        iov.buf = (CHAR *)buf;
+        iov.len = cap > 0x7fffffffu ? 0x7fffffffu : (ULONG)cap;
+        char ctrl[128];
+        memset(ctrl, 0, sizeof(ctrl));
+        WSAMSG msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.name = (LPSOCKADDR)&src;
+        msg.namelen = (INT)sizeof(src);
+        msg.lpBuffers = &iov;
+        msg.dwBufferCount = 1;
+        msg.Control.buf = ctrl;
+        msg.Control.len = (ULONG)sizeof(ctrl);
+        DWORD got = 0;
+        if (fn(sock, &msg, &got, NULL, NULL) != 0) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEMSGSIZE || err == WSAECONNRESET) return -1;
+            return -2;
+        }
+        if ((size_t)msg.namelen >= sizeof(struct sockaddr_in) && src.sin_family == AF_INET) {
+            memcpy(meta, &src.sin_addr, 4u);
+            uint16_t port = ntohs(src.sin_port);
+            meta[4] = (uint8_t)(port >> 8);
+            meta[5] = (uint8_t)(port & 0xffu);
+        }
+        for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&msg); c != NULL; c = WSA_CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL &&
+                (size_t)c->cmsg_len >= (size_t)WSA_CMSG_LEN(sizeof(INT))) {
+                INT v = 0;
+                memcpy(&v, WSA_CMSG_DATA(c), sizeof(v));
+                if (v >= 0 && v <= 255) { meta[6] = 1; meta[7] = (uint8_t)v; }
+            }
+        }
+        return (int64_t)got;
+    }
+    struct sockaddr_in src;
+    int srclen = (int)sizeof(src);
+    memset(&src, 0, sizeof(src));
+    int got = recvfrom(sock, (char *)buf, cap > 0x7fffffffu ? 0x7fffffff : (int)cap, 0,
+                       (struct sockaddr *)&src, &srclen);
+    if (got < 0) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEMSGSIZE || err == WSAECONNRESET) return -1;
+        return -2;
+    }
+    if ((size_t)srclen >= sizeof(struct sockaddr_in) && src.sin_family == AF_INET) {
+        memcpy(meta, &src.sin_addr, 4u);
+        uint16_t port = ntohs(src.sin_port);
+        meta[4] = (uint8_t)(port >> 8);
+        meta[5] = (uint8_t)(port & 0xffu);
+    }
+    return (int64_t)got;
 }
 
 /* Pre-check an invitation export destination before opening a pairing window.

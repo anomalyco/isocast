@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
@@ -32,10 +33,18 @@ enum {
     MEDIA_MAX_SIDE = 8192,
     MEDIA_MAX_TEXT = 65536,
     MEDIA_MAX_AUDIO = 16 * 1024 * 1024,
-    MEDIA_CACHE_SAMPLES = 16384,
+    MEDIA_CACHE_SAMPLES = 65536,
     MEDIA_INIT_MS = 60000,
     MEDIA_OPEN_MS = 7500,
     MEDIA_SAMPLE_MS = 10000,
+    MEDIA_VIDEO_MIN_STEP = 200,
+    MEDIA_VIDEO_EXCESS_STEPS = 16,
+    MEDIA_VIDEO_EXCESS_BYTES = 32 * 1024 * 1024,
+    MEDIA_VIDEO_EXCESS_US = 8000,
+    MEDIA_AUDIO_WIN_US = 30000,
+    MEDIA_AUDIO_WIN_MAX_US = 12000,
+    MEDIA_AUDIO_WIN_MAX_STEPS = 64,
+    MEDIA_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
 };
 
 typedef struct {
@@ -57,6 +66,7 @@ typedef struct {
     bool still;
     bool has_video;
     bool has_audio;
+    int clip_fd;
     int64_t length_samples; // at 48000 Hz
     Helper video;
     Helper audio;
@@ -86,23 +96,33 @@ typedef struct {
     uint8_t *map;
     size_t map_size;
     uint64_t bound_token;
-    // Audio lookahead + mono 48 kHz cache window
-    float cache[MEDIA_CACHE_SAMPLES];
+    // Audio lookahead + mono 48 kHz unwrapped ring buffer
+    float *cache;
     int64_t cache_from;
     int64_t cache_end;
+    int64_t audio_epoch;
+    int64_t audio_max;
     float *anext_buf;
     size_t anext_len; // mono samples
     size_t anext_cap;
     int64_t anext_from;
     bool has_anext;
+    uint64_t audio_win_start;
+    uint64_t audio_win_us;
+    unsigned audio_win_steps;
+    size_t audio_win_bytes;
 } Clip;
 
 static _Thread_local Clip clips[MEDIA_MAX_CLIPS];
 
-static uint64_t now_ms(void) {
+static uint64_t now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint64_t now_ms(void) {
+    return now_us() / 1000u;
 }
 
 static uint32_t get_u32_le(const uint8_t *p) {
@@ -193,6 +213,87 @@ static bool send_record(Helper *h, const char tag[4], const uint8_t *body, size_
     return true;
 }
 
+static bool send_record_with_fd(Helper *h, const char tag[4], const uint8_t *body, size_t len,
+                                int send_fd, uint64_t deadline) {
+    if (h->poisoned || h->fd < 0 || send_fd < 0 || len > UINT32_MAX) return false;
+    uint8_t hdr[8];
+    memcpy(hdr, tag, 4);
+    put_u32_le(hdr + 4, (uint32_t)len);
+    size_t sent = 0;
+    while (sent == 0) {
+        uint64_t now = now_ms();
+        if (now >= deadline) { h->timed_out = true; h->poisoned = true; return false; }
+        int wait_ms = (int)(deadline - now > 500u ? 500u : deadline - now);
+        struct pollfd p = { .fd = h->fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&p, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            h->poisoned = true;
+            return false;
+        }
+        if (pr == 0) continue;
+        struct iovec iov = { .iov_base = hdr, .iov_len = sizeof hdr };
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } ctrl;
+        memset(&ctrl, 0, sizeof ctrl);
+        struct msghdr msg;
+        memset(&msg, 0, sizeof msg);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof ctrl.buf;
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &send_fd, sizeof(int));
+        ssize_t n = sendmsg(h->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) { sent = (size_t)n; break; }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        h->poisoned = true;
+        return false;
+    }
+    if (sent < sizeof hdr && !io_all(h, true, hdr + sent, sizeof hdr - sent, deadline)) return false;
+    if (len > 0 && !io_all(h, true, (uint8_t *)body, len, deadline)) return false;
+    return true;
+}
+
+// Walk every component from root without following symlinks and verify a regular file.
+static int open_regular_nofollow(const char *path, size_t len) {
+    if (!path || len <= 1 || len >= PATH_MAX || path[0] != '/' || path[len - 1] == '/') return -1;
+    if (memchr(path, 0, len) != NULL) return -1;
+    int dir = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    const char *p = path + 1;
+    const char *end = path + len;
+    while (p < end) {
+        const char *slash = memchr(p, '/', (size_t)(end - p));
+        size_t seg = slash ? (size_t)(slash - p) : (size_t)(end - p);
+        if (seg == 0 || seg > NAME_MAX) { close(dir); return -1; }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, seg);
+        comp[seg] = '\0';
+        if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) { close(dir); return -1; }
+        bool more = (slash != NULL);
+        int flags = (more ? (O_PATH | O_DIRECTORY) : (O_RDONLY | O_NONBLOCK)) | O_NOFOLLOW | O_CLOEXEC;
+        int next = openat(dir, comp, flags);
+        close(dir);
+        if (next < 0) return -1;
+        dir = next;
+        p = more ? (slash + 1) : end;
+    }
+    struct stat st;
+    if (fstat(dir, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(dir);
+        return -1;
+    }
+    int fl = fcntl(dir, F_GETFL);
+    if (fl >= 0) (void)fcntl(dir, F_SETFL, fl & ~O_NONBLOCK);
+    return dir;
+}
+
 static bool skip_bytes(Helper *h, size_t len, uint64_t deadline) {
     uint8_t tmp[1024];
     while (len > 0) {
@@ -216,10 +317,10 @@ static bool read_tag_len(Helper *h, char tag[4], uint32_t *len, uint64_t deadlin
     return true;
 }
 
-static bool helper_start(Helper *h, const char *op, const char *path, size_t path_len) {
+static bool helper_start(Helper *h, const char *op, const char *path, size_t path_len, int clip_fd) {
     helper_stop(h);
     char exe[PATH_MAX];
-    if (!find_helper_exe(exe, sizeof exe) || path_len == 0 || path_len > 4096) return false;
+    if (!find_helper_exe(exe, sizeof exe) || path_len == 0 || path_len > 4096 || clip_fd < 0) return false;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
     char pid_str[32];
@@ -254,7 +355,7 @@ static bool helper_start(Helper *h, const char *op, const char *path, size_t pat
         return false;
     }
     uint64_t open_deadline = now_ms() + MEDIA_OPEN_MS;
-    if (!send_record(h, "PATH", (const uint8_t *)path, path_len, open_deadline)) {
+    if (!send_record_with_fd(h, "PATH", (const uint8_t *)path, path_len, clip_fd, open_deadline)) {
         helper_stop(h);
         return false;
     }
@@ -316,9 +417,9 @@ static bool parse_info_json(const char *s, bool *has_video, bool *has_audio, uin
     return true;
 }
 
-static bool video_step(Clip *c) {
+static bool video_step(Clip *c, uint64_t deadline, size_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
     if (c->video.ended) { c->has_vnext = false; return true; }
-    uint64_t deadline = now_ms() + MEDIA_SAMPLE_MS;
     if (!send_record(&c->video, "NEXT", NULL, 0, deadline)) return false;
     char tag[4];
     uint32_t len = 0;
@@ -354,6 +455,7 @@ static bool video_step(Clip *c) {
     c->vnext_w = w;
     c->vnext_h = h;
     c->has_vnext = true;
+    if (bytes_out) *bytes_out = payload;
     return true;
 }
 
@@ -375,7 +477,8 @@ static bool video_request_next(Clip *c) {
 // (SIGSTOP) media helper never blocks the compositor clock. Returns 1 when
 // complete (has_vnext or video.ended updated), 0 when still waiting within
 // timeout, or -1 on EOF/protocol error/timeout.
-static int video_poll(Clip *c, int wait_ms) {
+static int video_poll(Clip *c, int wait_ms, size_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
     uint64_t budget_end = now_ms() + 14u;
     int idle_wait = wait_ms;
     while (c->vread_stage != 0) {
@@ -442,6 +545,7 @@ static int video_poll(Clip *c, int wait_ms) {
                 c->vnext_w = c->vread_w;
                 c->vnext_h = c->vread_h;
                 c->has_vnext = true;
+                if (bytes_out) *bytes_out = c->vread_need;
                 c->vread_stage = 0;
                 return 1;
             }
@@ -474,22 +578,23 @@ static int video_poll(Clip *c, int wait_ms) {
 
 static bool video_restart(Clip *c) {
     c->vread_stage = 0;
-    if (!helper_start(&c->video, "video", c->path, c->path_len)) return false;
+    if (!helper_start(&c->video, "video", c->path, c->path_len, c->clip_fd)) return false;
     char tag[4];
     uint32_t len = 0;
-    if (!read_tag_len(&c->video, tag, &len, now_ms() + MEDIA_OPEN_MS) ||
+    uint64_t deadline = now_ms() + MEDIA_OPEN_MS;
+    if (!read_tag_len(&c->video, tag, &len, deadline) ||
         memcmp(tag, "REDY", 4) != 0 || len != 0) {
         helper_stop(&c->video);
         return false;
     }
     c->has_vnext = false;
     c->video.last = -1;
-    return video_step(c);
+    return video_step(c, now_ms() + MEDIA_SAMPLE_MS, NULL);
 }
 
-static bool audio_step(Clip *c) {
+static bool audio_step(Clip *c, uint64_t deadline, size_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
     if (c->audio.ended) { c->has_anext = false; return true; }
-    uint64_t deadline = now_ms() + MEDIA_SAMPLE_MS;
     if (!send_record(&c->audio, "NEXT", NULL, 0, deadline)) return false;
     char tag[4];
     uint32_t len = 0;
@@ -530,23 +635,27 @@ static bool audio_step(Clip *c) {
     c->anext_from = (int64_t)(((__uint128_t)ns * 48000u + 500000000u) / 1000000000u);
     c->anext_len = frames;
     c->has_anext = true;
+    if (bytes_out) *bytes_out = payload;
     return true;
 }
 
-static bool audio_restart(Clip *c) {
-    if (!helper_start(&c->audio, "audio", c->path, c->path_len)) return false;
+static bool audio_restart(Clip *c, bool keep_cache) {
+    if (!helper_start(&c->audio, "audio", c->path, c->path_len, c->clip_fd)) return false;
     char tag[4];
     uint32_t len = 0;
-    if (!read_tag_len(&c->audio, tag, &len, now_ms() + MEDIA_OPEN_MS) ||
+    uint64_t deadline = now_ms() + MEDIA_OPEN_MS;
+    if (!read_tag_len(&c->audio, tag, &len, deadline) ||
         memcmp(tag, "REDY", 4) != 0 || len != 0) {
         helper_stop(&c->audio);
         return false;
     }
     c->has_anext = false;
-    c->cache_from = 0;
-    c->cache_end = 0;
+    if (!keep_cache) {
+        c->cache_from = 0;
+        c->cache_end = 0;
+    }
     c->audio.last = -1;
-    return audio_step(c);
+    return audio_step(c, now_ms() + MEDIA_SAMPLE_MS, NULL);
 }
 
 static void drop_memfd(Clip *c) {
@@ -594,19 +703,23 @@ static void clip_clear(Clip *c) {
         helper_stop(&c->video);
         helper_stop(&c->audio);
         drop_memfd(c);
+        if (c->clip_fd >= 0) close(c->clip_fd);
         free(c->vnext_buf);
         free(c->anext_buf);
+        free(c->cache);
     }
     memset(c, 0, sizeof *c);
+    c->clip_fd = -1;
     c->video.fd = -1;
     c->audio.fd = -1;
     c->memfd = -1;
+    c->audio_max = -1;
     c->inited = true;
 }
 
 void iso_clips_close(void) {
     for (unsigned i = 0; i < MEDIA_MAX_CLIPS; ++i) {
-        if (clips[i].inited && (clips[i].open || clips[i].video.pid > 0 || clips[i].audio.pid > 0 || clips[i].memfd >= 0)) {
+        if (clips[i].inited && (clips[i].open || clips[i].clip_fd >= 0 || clips[i].video.pid > 0 || clips[i].audio.pid > 0 || clips[i].memfd >= 0)) {
             clip_clear(&clips[i]);
         }
     }
@@ -767,31 +880,42 @@ bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool
         return false;
     }
 
+    // Pin one regular descriptor without following symlinks and share it with each helper.
+    c->clip_fd = open_regular_nofollow(c->path, c->path_len);
+    if (c->clip_fd < 0) {
+        clip_clear(c);
+        return false;
+    }
+
     // Query info via short-lived helper.
     Helper info = { .pid = 0, .fd = -1, .last = -1 };
-    if (!helper_start(&info, "info", c->path, c->path_len)) return false;
+    if (!helper_start(&info, "info", c->path, c->path_len, c->clip_fd)) {
+        clip_clear(c);
+        return false;
+    }
     char tag[4];
     uint32_t len = 0;
     uint64_t deadline = now_ms() + MEDIA_OPEN_MS;
     if (!read_tag_len(&info, tag, &len, deadline) || memcmp(tag, "INFO", 4) != 0 ||
         len == 0 || len > MEDIA_MAX_TEXT) {
         helper_stop(&info);
+        clip_clear(c);
         return false;
     }
     char *json = malloc((size_t)len + 1u);
-    if (!json) { helper_stop(&info); return false; }
+    if (!json) { helper_stop(&info); clip_clear(c); return false; }
     bool got = io_all(&info, false, (uint8_t *)json, len, deadline);
     helper_stop(&info);
-    if (!got) { free(json); return false; }
+    if (!got) { free(json); clip_clear(c); return false; }
     json[len] = '\0';
     bool has_v = false, has_a = false;
     uint64_t dur_ns = 0;
     bool parsed = parse_info_json(json, &has_v, &has_a, &dur_ns);
     free(json);
-    if (!parsed) return false;
+    if (!parsed) { clip_clear(c); return false; }
 
     c->length_samples = (int64_t)(((__uint128_t)dur_ns * 48000u + 500000000u) / 1000000000u);
-    if (c->length_samples <= 0) return false;
+    if (c->length_samples <= 0) { clip_clear(c); return false; }
     c->has_video = has_v;
     c->has_audio = audio;
 
@@ -802,7 +926,8 @@ bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool
         return false;
     }
     if (audio) {
-        if (!has_a || !audio_restart(c)) { clip_clear(c); return false; }
+        c->cache = calloc(MEDIA_CACHE_SAMPLES, sizeof(float));
+        if (!c->cache || !has_a || !audio_restart(c, false)) { clip_clear(c); return false; }
     }
     c->open = true;
     return true;
@@ -844,28 +969,55 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
     c->video.last = due;
 
     if (c->vread_stage != 0) {
-        int pr = video_poll(c, 3);
+        int pr = video_poll(c, 3, NULL);
         if (pr < 0) {
             *w = c->video.timed_out ? 1u : 2u;
             return false;
         }
     }
+    // Let ordinary advancing catch-up run via the non-blocking reader; cap only
+    // non-advancing or overly dense pictures and hold the current picture when hit.
+    unsigned excess_steps = 0;
+    size_t excess_bytes = 0;
+    uint64_t excess_us = 0;
+    bool has_max_pts = false;
+    int64_t max_pts = 0;
+
     while (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
+        bool advancing = !has_max_pts || c->vnext_pos >= max_pts + MEDIA_VIDEO_MIN_STEP;
+        if (!advancing && c->has_vcur &&
+            (excess_steps >= MEDIA_VIDEO_EXCESS_STEPS ||
+             excess_bytes >= MEDIA_VIDEO_EXCESS_BYTES ||
+             excess_us >= MEDIA_VIDEO_EXCESS_US)) {
+            break;
+        }
         if (!ensure_memfd(c, c->vnext_w, c->vnext_h)) { *w = 2u; return false; }
         memcpy(c->map, c->vnext_buf, (size_t)c->vnext_w * (size_t)c->vnext_h * 4u);
         c->vcur_w = c->vnext_w;
         c->vcur_h = c->vnext_h;
         c->has_vcur = true;
+        int64_t accepted_pts = c->vnext_pos;
         c->has_vnext = false;
         if (!c->video.ended) {
+            uint64_t t0 = now_us();
             if (!video_request_next(c)) {
                 *w = c->video.timed_out ? 1u : 2u;
                 return false;
             }
-            int pr = video_poll(c, 2);
+            size_t step_bytes = 0;
+            int pr = video_poll(c, 2, &step_bytes);
             if (pr < 0) {
                 *w = c->video.timed_out ? 1u : 2u;
                 return false;
+            }
+            uint64_t t1 = now_us();
+            if (advancing) {
+                max_pts = accepted_pts;
+                has_max_pts = true;
+            } else {
+                excess_steps++;
+                excess_bytes += step_bytes;
+                if (t1 > t0) excess_us += t1 - t0;
             }
             if (pr == 0) break;
         }
@@ -874,34 +1026,185 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
     return true;
 }
 
+static void cache_zero_range(Clip *c, int64_t from, int64_t to) {
+    if (!c->cache || to <= from) return;
+    int64_t start = from;
+    if (to - start > MEDIA_CACHE_SAMPLES) start = to - MEDIA_CACHE_SAMPLES;
+    for (int64_t p = start; p < to; ++p) {
+        c->cache[(uint64_t)p % MEDIA_CACHE_SAMPLES] = 0.0f;
+    }
+    if (c->cache_end <= c->cache_from || start > c->cache_end) {
+        c->cache_from = start;
+        c->cache_end = to;
+    } else {
+        if (to > c->cache_end) c->cache_end = to;
+        if (c->cache_end - c->cache_from > MEDIA_CACHE_SAMPLES) {
+            c->cache_from = c->cache_end - MEDIA_CACHE_SAMPLES;
+        }
+    }
+}
+
+static void cache_append_pcm(Clip *c, int64_t u_base, const float *src, int64_t count) {
+    if (!c->cache || !src || count <= 0) return;
+    int64_t u_end = u_base + count;
+    if (c->cache_end > c->cache_from && u_base > c->cache_end) {
+        if (u_base - c->cache_end <= MEDIA_CACHE_SAMPLES / 2) {
+            cache_zero_range(c, c->cache_end, u_base);
+        } else {
+            c->cache_from = u_base;
+            c->cache_end = u_base;
+        }
+    }
+    int64_t start = u_base;
+    if (u_end - start > MEDIA_CACHE_SAMPLES) start = u_end - MEDIA_CACHE_SAMPLES;
+    for (int64_t p = start; p < u_end; ++p) {
+        c->cache[(uint64_t)p % MEDIA_CACHE_SAMPLES] = src[p - u_base];
+    }
+    if (c->cache_end <= c->cache_from) {
+        c->cache_from = start;
+        c->cache_end = u_end;
+    } else {
+        if (start < c->cache_from) c->cache_from = start;
+        if (u_end > c->cache_end) c->cache_end = u_end;
+        if (c->cache_end - c->cache_from > MEDIA_CACHE_SAMPLES) {
+            c->cache_from = c->cache_end - MEDIA_CACHE_SAMPLES;
+        }
+    }
+}
+
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
-    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_audio || !dst) return false;
+    if (i >= MEDIA_MAX_CLIPS || !clips[i].open || !clips[i].has_audio || !clips[i].cache || !dst) return false;
     Clip *c = &clips[i];
+    // Charge the discard budget only for packets wholly before the requested sample.
+    uint64_t call_start_us = now_us();
+    if (c->audio_win_start == 0 || call_start_us < c->audio_win_start ||
+        call_start_us - c->audio_win_start >= MEDIA_AUDIO_WIN_US) {
+        c->audio_win_start = call_start_us;
+        c->audio_win_us = 0;
+        c->audio_win_steps = 0;
+        c->audio_win_bytes = 0;
+    }
+    uint64_t hard_deadline = (call_start_us / 1000u) + MEDIA_SAMPLE_MS;
+    bool discard_exhausted = (c->audio_win_steps >= MEDIA_AUDIO_WIN_MAX_STEPS ||
+                              c->audio_win_bytes >= MEDIA_AUDIO_WIN_MAX_BYTES ||
+                              c->audio_win_us >= MEDIA_AUDIO_WIN_MAX_US);
     for (size_t j = 0; j < n; ++j) {
-        int64_t pos = (int64_t)(((double)(start + j)) * c->speed);
-        if (c->loop) pos %= c->length_samples;
-        if (pos < c->cache_from || pos >= c->cache_end) {
-            if (pos < c->audio.last && !audio_restart(c)) return false;
-            c->audio.last = pos;
-            while (c->has_anext) {
-                int64_t base = c->anext_from;
-                int64_t end = base + (int64_t)c->anext_len;
-                if (pos >= end) {
-                    if (!audio_step(c)) return false;
-                    continue;
+        int64_t raw_pos = (int64_t)(((double)(start + j)) * c->speed);
+        if (!c->loop && raw_pos >= c->length_samples) {
+            dst[j] = 0.0f;
+            continue;
+        }
+        if (raw_pos >= c->cache_from && raw_pos < c->cache_end) {
+            dst[j] = c->cache[(uint64_t)raw_pos % MEDIA_CACHE_SAMPLES];
+            continue;
+        }
+        // Keep trailing outputs (stream, archive, monitor, Cover) from restarting the decoder.
+        if (c->audio_max >= 0 && raw_pos < c->audio_max) {
+            if (c->audio_max - raw_pos <= MEDIA_CACHE_SAMPLES) {
+                dst[j] = 0.0f;
+                continue;
+            }
+            // Genuine backward reset (such as restart_on_activate).
+            int64_t target_epoch = c->loop ? (raw_pos / c->length_samples) : 0;
+            c->cache_from = raw_pos;
+            c->cache_end = raw_pos;
+            c->audio_epoch = target_epoch;
+            c->audio_max = raw_pos;
+            if (!audio_restart(c, false)) return false;
+        }
+        if (raw_pos > c->audio_max) c->audio_max = raw_pos;
+
+        int64_t target_epoch = c->loop ? (raw_pos / c->length_samples) : 0;
+
+        if (target_epoch > c->audio_epoch) {
+            if (c->cache_end > c->cache_from && target_epoch == c->audio_epoch + 1) {
+                int64_t boundary = target_epoch * c->length_samples;
+                if (boundary > c->cache_end && boundary - c->cache_end <= MEDIA_CACHE_SAMPLES / 2) {
+                    cache_zero_range(c, c->cache_end, boundary);
                 }
-                if (pos < base) break;
-                int64_t from = pos - 2048 > base ? pos - 2048 : base;
-                int64_t count = end - from;
-                if (count > MEDIA_CACHE_SAMPLES) count = MEDIA_CACHE_SAMPLES;
-                memcpy(c->cache, c->anext_buf + (size_t)(from - base), (size_t)count * sizeof(float));
-                c->cache_from = from;
-                c->cache_end = from + count;
+            }
+            c->audio_epoch = target_epoch;
+            if (!audio_restart(c, true)) return false;
+        }
+
+        while (c->has_anext) {
+            int64_t u_base = c->audio_epoch * c->length_samples + c->anext_from;
+            int64_t u_end = u_base + (int64_t)c->anext_len;
+            if (c->loop) {
+                int64_t epoch_end = (c->audio_epoch + 1) * c->length_samples;
+                if (u_base >= epoch_end) {
+                    c->has_anext = false;
+                    break;
+                }
+                if (u_end > epoch_end) u_end = epoch_end;
+            }
+            if (raw_pos >= u_end) {
+                if (u_end > c->cache_end && raw_pos - u_end < MEDIA_CACHE_SAMPLES) {
+                    int64_t slice_from = (c->cache_end > u_base && c->cache_end < u_end) ? c->cache_end : u_base;
+                    if (u_end - slice_from > MEDIA_CACHE_SAMPLES / 2) slice_from = u_end - MEDIA_CACHE_SAMPLES / 2;
+                    cache_append_pcm(c, slice_from, c->anext_buf + (size_t)(slice_from - u_base), u_end - slice_from);
+                }
+                if (discard_exhausted ||
+                    c->audio_win_steps >= MEDIA_AUDIO_WIN_MAX_STEPS ||
+                    c->audio_win_bytes >= MEDIA_AUDIO_WIN_MAX_BYTES ||
+                    c->audio_win_us >= MEDIA_AUDIO_WIN_MAX_US) {
+                    discard_exhausted = true;
+                    break;
+                }
+                uint64_t t0 = now_us();
+                size_t step_bytes = 0;
+                if (!audio_step(c, hard_deadline, &step_bytes)) return false;
+                uint64_t t1 = now_us();
+                // Charge only if the newly decoded packet is still wholly before raw_pos.
+                int64_t new_end = c->has_anext
+                    ? (c->audio_epoch * c->length_samples + c->anext_from + (int64_t)c->anext_len)
+                    : (raw_pos + 1);
+                if (c->loop && new_end > (c->audio_epoch + 1) * c->length_samples) {
+                    new_end = (c->audio_epoch + 1) * c->length_samples;
+                }
+                if (raw_pos >= new_end) {
+                    if (t1 > t0) c->audio_win_us += t1 - t0;
+                    c->audio_win_steps++;
+                    c->audio_win_bytes += step_bytes;
+                }
+                continue;
+            }
+            if (raw_pos < u_base) {
+                if (u_base - raw_pos <= MEDIA_CACHE_SAMPLES / 2) {
+                    int64_t fill_to = raw_pos + (int64_t)(n - j);
+                    if (fill_to > u_base) fill_to = u_base;
+                    int64_t fill_from = (c->cache_end > c->cache_from && c->cache_end <= raw_pos) ? c->cache_end : raw_pos;
+                    cache_zero_range(c, fill_from, fill_to);
+                }
                 break;
             }
-            if (c->audio.poisoned) return false;
+            int64_t fill_from = (c->cache_end > c->cache_from && c->cache_end > u_base && c->cache_end <= raw_pos)
+                ? c->cache_end : u_base;
+            int64_t fill_to = u_end;
+            if (fill_to - fill_from > MEDIA_CACHE_SAMPLES / 2) {
+                fill_to = raw_pos + 16384;
+                if (fill_to > u_end) fill_to = u_end;
+                if (fill_to - fill_from > MEDIA_CACHE_SAMPLES / 2) fill_from = fill_to - MEDIA_CACHE_SAMPLES / 2;
+            }
+            cache_append_pcm(c, fill_from, c->anext_buf + (size_t)(fill_from - u_base), fill_to - fill_from);
+            break;
         }
-        dst[j] = (pos >= c->cache_from && pos < c->cache_end) ? c->cache[pos - c->cache_from] : 0.0f;
+        if (c->audio.poisoned) return false;
+        if (!c->has_anext && raw_pos >= c->cache_end) {
+            int64_t fill_to = raw_pos + (int64_t)(n - j);
+            if (c->loop) {
+                int64_t epoch_end = (c->audio_epoch + 1) * c->length_samples;
+                if (fill_to > epoch_end) fill_to = epoch_end;
+            } else if (fill_to > c->length_samples) {
+                fill_to = c->length_samples;
+            }
+            if (fill_to > raw_pos) {
+                int64_t fill_from = (c->cache_end > c->cache_from && c->cache_end <= raw_pos) ? c->cache_end : raw_pos;
+                cache_zero_range(c, fill_from, fill_to);
+            }
+        }
+        dst[j] = (raw_pos >= c->cache_from && raw_pos < c->cache_end)
+            ? c->cache[(uint64_t)raw_pos % MEDIA_CACHE_SAMPLES] : 0.0f;
     }
     return true;
 }

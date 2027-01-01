@@ -34,8 +34,8 @@ using ClosedEvent = ABI::Windows::Foundation::ITypedEventHandler<GraphicsCapture
 enum { INVALID = -1, CONFIG = -2, FULL = -3, DISABLED = -4, TICKS = 141120000, DEPTH = 4 };
 
 typedef struct {
-    uint32_t width, height, num, den, flags, id_len, name_len;
-    uint8_t uid[32], name[512];
+    uint32_t width, height, num, den, flags, pid, id_len, name_len, bundle_len, app_len;
+    uint8_t uid[32], name[512], bundle[512], app[256];
 } Device;
 
 typedef struct {
@@ -208,16 +208,119 @@ static bool capturable(HWND window, RECT *rect) {
     return rect->right > rect->left && rect->bottom > rect->top;
 }
 
+static unsigned char ascii_lower_byte(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool ascii_ieq(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        if (ascii_lower_byte((unsigned char)a[i]) != ascii_lower_byte((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+static bool path_ieq(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        unsigned char ca = ascii_lower_byte((unsigned char)a[i]);
+        unsigned char cb = ascii_lower_byte((unsigned char)b[i]);
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool bundle_belongs_bytes(const char *hidden, size_t hlen, const char *cand, size_t clen) {
+    if (!hlen || clen < hlen) return false;
+    for (size_t i = 0; i < hlen; ++i) {
+        if (ascii_lower_byte((unsigned char)cand[i]) != ascii_lower_byte((unsigned char)hidden[i])) return false;
+    }
+    return clen == hlen || cand[hlen] == '.';
+}
+
+static void path_file_name(const char *path, size_t len, const char **out, size_t *out_len) {
+    size_t start = 0;
+    for (size_t i = len; i > 0; --i) {
+        if (path[i - 1] == '\\' || path[i - 1] == '/') { start = i; break; }
+    }
+    *out = path + start;
+    *out_len = len - start;
+}
+
+static void file_name_stem(const char *name, size_t len, const char **out, size_t *out_len) {
+    *out = name;
+    if (len > 4 && ascii_ieq(name + len - 4, 4, ".exe", 4)) *out_len = len - 4;
+    else *out_len = len;
+}
+
+static bool query_process_path(DWORD pid, char *out, size_t cap, size_t *out_len) {
+    if (!pid || !out || !cap) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    WCHAR wbuf[1024];
+    DWORD wlen = ARRAYSIZE(wbuf);
+    BOOL ok = QueryFullProcessImageNameW(proc, 0, wbuf, &wlen);
+    CloseHandle(proc);
+    if (!ok || !wlen) return false;
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wlen, out, (int)cap, nullptr, nullptr);
+    if (bytes <= 0 || (size_t)bytes > cap) return false;
+    *out_len = (size_t)bytes;
+    return true;
+}
+
+static bool owner_matches_entry(const char *path, size_t path_len, const char *entry, size_t entry_len) {
+    while (entry_len && (entry[0] == ' ' || entry[0] == '\t' || entry[0] == '\r')) { ++entry; --entry_len; }
+    while (entry_len && (entry[entry_len - 1] == ' ' || entry[entry_len - 1] == '\t' || entry[entry_len - 1] == '\r')) { --entry_len; }
+    if (!entry_len) return false;
+    const char *fname = nullptr, *stem = nullptr;
+    size_t flen = 0, slen = 0;
+    path_file_name(path, path_len, &fname, &flen);
+    file_name_stem(fname, flen, &stem, &slen);
+    return path_ieq(path, path_len, entry, entry_len) ||
+           ascii_ieq(fname, flen, entry, entry_len) ||
+           ascii_ieq(stem, slen, entry, entry_len) ||
+           bundle_belongs_bytes(entry, entry_len, path, path_len) ||
+           bundle_belongs_bytes(entry, entry_len, stem, slen);
+}
+
+static bool owner_matches_excluded(const char *path, size_t path_len, const BYTE *excluded, size_t excluded_len) {
+    size_t pos = 0;
+    while (pos < excluded_len) {
+        size_t end = pos;
+        while (end < excluded_len && excluded[end] != '\n') ++end;
+        if (end > pos && owner_matches_entry(path, path_len, (const char *)(excluded + pos), end - pos))
+            return true;
+        pos = end + 1;
+    }
+    return false;
+}
+
 static BOOL CALLBACK window_info(HWND window, LPARAM arg) {
     RECT rect;
     if (!capturable(window, &rect)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid) return TRUE;
+    Device d = {};
+    size_t blen = 0;
+    if (!query_process_path(pid, (char *)d.bundle, sizeof(d.bundle), &blen)) return TRUE;
+    const char *fname = nullptr, *stem = nullptr;
+    size_t flen = 0, slen = 0;
+    path_file_name((const char *)d.bundle, blen, &fname, &flen);
+    file_name_stem(fname, flen, &stem, &slen);
+    if (slen > sizeof(d.app)) slen = sizeof(d.app);
+    if (slen) memcpy(d.app, stem, slen);
     WCHAR title[256] = {};
     GetWindowTextW(window, title, ARRAYSIZE(title));
-    Device d = {};
     d.width = rect.right - rect.left;
     d.height = rect.bottom - rect.top;
     d.num = 60;
     d.flags = 2;
+    d.pid = (uint32_t)pid;
+    d.bundle_len = (uint32_t)blen;
+    d.app_len = (uint32_t)slen;
     identity(d, (uintptr_t)window, true, title);
     return reinterpret_cast<Enumeration *>(arg)->append(d);
 }
@@ -628,16 +731,32 @@ static void dispose(Source *s) {
 
 extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UINT num, UINT den,
                                    UINT format, uint16_t capacity, uint64_t epoch, UINT window,
-                                   UINT cursor, uint64_t *key) {
+                                   UINT cursor, const BYTE *excluded, size_t excluded_len,
+                                   const BYTE *expected_owner, size_t expected_owner_len,
+                                   UINT expected_pid, uint64_t *key) {
     if (!key || !w || !h || w > 16384 || h > 16384 || !num || !den || (uint64_t)den * TICKS < num ||
         !capacity || capacity > DEPTH || window > 1 || cursor > 1 ||
+        (!window && excluded_len) || (excluded_len && !excluded) || (expected_owner_len && !expected_owner) ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT)) return CONFIG;
     uintptr_t target = parse_id(id, len, window != 0);
     if (!target) return CONFIG;
     Apartment apartment;
     if (!apartment.valid() || !supported() || !interactive()) return DISABLED;
     RECT rect;
-    if (window && !capturable((HWND)target, &rect)) return DISABLED;
+    DWORD pid = 0;
+    char owner_path[512] = {};
+    size_t owner_len = 0;
+    if (window) {
+        if (!capturable((HWND)target, &rect)) return DISABLED;
+        GetWindowThreadProcessId((HWND)target, &pid);
+        if (!pid) return INVALID;
+        if (expected_pid && pid != expected_pid) return INVALID;
+        if (!query_process_path(pid, owner_path, sizeof(owner_path), &owner_len)) return INVALID;
+        if (expected_owner_len && !path_ieq(owner_path, owner_len, (const char *)expected_owner, expected_owner_len))
+            return INVALID;
+        if (excluded_len && owner_matches_excluded(owner_path, owner_len, excluded, excluded_len))
+            return INVALID;
+    }
     void *memory = malloc(sizeof(Source));
     if (!memory) return FULL;
     Source *s = new (BloodWgcPlace{}, memory) Source{};
@@ -645,7 +764,20 @@ extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UI
     s->capacity = capacity;
     s->epoch = epoch;
     s->duration = (int64_t)den * TICKS / num;
-    int rc = SUCCEEDED(start(s, target, window != 0, cursor != 0)) ? publish(s, key) : DISABLED;
+    int rc = DISABLED;
+    if (SUCCEEDED(start(s, target, window != 0, cursor != 0))) {
+        bool bound_ok = true;
+        if (window) {
+            DWORD pid_after = 0;
+            char after_path[512] = {};
+            size_t after_len = 0;
+            GetWindowThreadProcessId((HWND)target, &pid_after);
+            bound_ok = IsWindow((HWND)target) && pid_after == pid &&
+                       query_process_path(pid_after, after_path, sizeof(after_path), &after_len) &&
+                       path_ieq(owner_path, owner_len, after_path, after_len);
+        }
+        rc = bound_ok ? publish(s, key) : INVALID;
+    }
     if (rc) dispose(s);
     return rc;
 }
