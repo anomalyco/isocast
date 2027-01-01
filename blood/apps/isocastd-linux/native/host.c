@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
+#include "../../isocastd-core/native/relay_spawn.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -348,4 +350,104 @@ uint32_t iso_os_probe(uint32_t action) {
     if (named) { total = named; usable = named_usable; }
     if (total > 1) return 3;
     return !total ? 0 : usable ? 1 : 2;
+}
+
+uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
+    if (!name || !n || !dst || !cap) return 0;
+    if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
+        return (uint64_t)iso_relay_health_json((char *)dst, cap);
+    }
+    if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
+        struct timespec cpu;
+        if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) != 0) return 0;
+        uint64_t cpu_us = (uint64_t)cpu.tv_sec * 1000000ULL + (uint64_t)cpu.tv_nsec / 1000ULL;
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cores < 1) cores = 1;
+        uint64_t rss_bytes = 0;
+        bool has_rss = false;
+        FILE *f = fopen("/proc/self/statm", "r");
+        if (f) {
+            unsigned long long res_p = 0;
+            char statm[128];
+            const char *q = fgets(statm, sizeof statm, f) ? strchr(statm, ' ') : NULL;
+            if (q && q[1] >= '0' && q[1] <= '9') {
+                for (++q; *q >= '0' && *q <= '9'; ++q) res_p = res_p * 10 + (unsigned)(*q - '0');
+                long ps = sysconf(_SC_PAGESIZE);
+                if (ps > 0) { rss_bytes = (uint64_t)res_p * (uint64_t)ps; has_rss = true; }
+            }
+            fclose(f);
+        }
+        int wrote = has_rss
+            ? snprintf((char *)dst, cap, "{\"cpu_us\":%llu,\"cores\":%ld,\"memory_bytes\":%llu}",
+                       (unsigned long long)cpu_us, cores, (unsigned long long)rss_bytes)
+            : snprintf((char *)dst, cap, "{\"cpu_us\":%llu,\"cores\":%ld}",
+                       (unsigned long long)cpu_us, cores);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 12 && memcmp(name, "machine_info", 12) == 0) {
+        char chip[128] = "unknown";
+        FILE *cpu = fopen("/proc/cpuinfo", "r");
+        if (cpu) {
+            char line[256];
+            while (fgets(line, sizeof line, cpu)) {
+                if (strncmp(line, "model name", 10) == 0 || strncmp(line, "Model", 5) == 0) {
+                    char *colon = strchr(line, ':');
+                    if (colon) {
+                        char *s = colon + 1;
+                        while (*s == ' ' || *s == '\t') ++s;
+                        s[strcspn(s, "\r\n")] = '\0';
+                        if (*s) { snprintf(chip, sizeof chip, "%s", s); break; }
+                    }
+                }
+            }
+            fclose(cpu);
+        }
+        struct utsname un;
+        if (strcmp(chip, "unknown") == 0 && uname(&un) == 0 && un.machine[0]) {
+            snprintf(chip, sizeof chip, "%s", un.machine);
+        }
+        double mem_gb = 0.0;
+        FILE *mem = fopen("/proc/meminfo", "r");
+        if (mem) {
+            char line[256];
+            while (fgets(line, sizeof line, mem)) {
+                unsigned long long kb = 0;
+                if (strncmp(line, "MemTotal:", 9) == 0) {
+                    const char *q = line + 9;
+                    while (*q == ' ' || *q == '\t') ++q;
+                    for (; *q >= '0' && *q <= '9'; ++q) kb = kb * 10 + (unsigned)(*q - '0');
+                    mem_gb = (double)kb / 1048576.0;
+                    break;
+                }
+            }
+            fclose(mem);
+        }
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cores < 1) cores = 1;
+        char os_str[128] = "Linux";
+        FILE *osr = fopen("/etc/os-release", "r");
+        if (osr) {
+            char line[256];
+            while (fgets(line, sizeof line, osr)) {
+                if (strncmp(line, "PRETTY_NAME=", 12) == 0) {
+                    char *s = line + 12;
+                    s[strcspn(s, "\r\n")] = '\0';
+                    if (*s == '"') ++s;
+                    size_t sl = strlen(s);
+                    if (sl > 0 && s[sl - 1] == '"') s[sl - 1] = '\0';
+                    if (*s) { snprintf(os_str, sizeof os_str, "%s", s); break; }
+                }
+            }
+            fclose(osr);
+        }
+        char chip_esc[256] = {0}, os_esc[256] = {0};
+        size_t cp = 0, op = 0;
+        if (!iso_json_esc(chip_esc, sizeof chip_esc, &cp, chip, strlen(chip))) return 0;
+        if (!iso_json_esc(os_esc, sizeof os_esc, &op, os_str, strlen(os_str))) return 0;
+        int wrote = snprintf((char *)dst, cap,
+            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%ld,\"os\":\"%s\",\"hardware_encoders\":[]}",
+            chip_esc, mem_gb, cores, os_esc);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    return 0;
 }

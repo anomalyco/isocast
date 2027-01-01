@@ -1,46 +1,122 @@
 namespace isocastd_core
 
-priv struct Reader { client: u64, id: std.json.Value, query: chat.Query, until: u64 }
+priv struct Reader {
+    client: u64, id: std.json.Value, query: chat.Query, until: u64, latest: bool, remote: bool, owner: str,
+}
+
+priv struct ChatLink {
+    site: str = "twitch", channel: str = "", overlay: bool = false, eventsub: bool = false,
+    rest: bool = false, cursor: Option<str> = .None, next_poll: u64 = 0,
+    gap_by: u64 = 0, backoff: u64 = 1000, retry: u64 = 0, active: u64 = 0,
+    state: str = "idle", joined: bool = false, changed: bool = false, notice: str = "",
+    messages: u64 = 0, second: u64 = 0, rate: u64 = 0,
+}
 
 priv struct Room {
-    eventsub: bool = false, rest: bool = false, cursor: Option<str> = .None, next_poll: u64 = 0,
-    gaps: Vec<u64> = [], hub: chat.Hub = chat.Hub.new(10000), irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
-    site: str = "twitch", channel: str = "", source: str = "", width: u32 = 0, height: u32 = 0, size: u32 = 22,
-    state: str = "idle", retry: u64 = 0, started: u64 = 0, activity: u64 = 0,
-    joined: bool = false, changed: bool = false, last_emit: u64 = 0, shown: u64 = 0,
-    waiters: Vec<Reader> = [], next: u64 = 0, notice: str = "",
+    // The overlay never reads the private feed, even for the same login.
+    links: Vec<ChatLink> = [], serial: u64 = 0, activity: u64 = 0, more: bool = false,
+    log: ChatLog = ChatLog {}, waiters: Vec<Reader> = [], last_emit: u64 = 0, shown: u64 = 0,
+    source: str = "", channel: str = "", style: ChatStyle = ChatStyle {},
+    screen: chat.Hub = chat.Hub.new(200), paint: u64 = 0, paint_floor: u64 = 0,
+}
+
+priv fn twitch_login(raw: str) -> str {
+    let name = raw.trim().ascii_lower_str()
+    for prefix in ["https://", "http://", "www.", "m.", "twitch.tv/"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    let start = 0u64
+    let end = name.len()
+    while start < end && (name.byte(start) is '@' | '#') { start += 1 }
+    while end > start && name.byte(end-1) == '/' { end -= 1 }
+    if end-start > 25 { return "" }
+    for i in start..end {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return "" }
+    }
+    name[start..end].clone()
+}
+
+priv fn link_config(value: std.json.Value, overlay: bool) -> ChatLink {
+    let site = isocast.proto.text(value, "site", "twitch")
+    let name = isocast.proto.text(value, "channel", "")
+    let channel = if site == "twitch" { twitch_login(name) } else { name.trim() }
+    let eventsub = site == "twitch" && isocast.proto.text(value, "transport", "") == "eventsub"
+    if channel.is_empty() || channel.len() > 800 || !(site is "twitch" | "kick" | "youtube") {
+        return ChatLink { site: "unknown", overlay, state: "failed", changed: true, notice: "Invalid chat channel" }
+    }
+    ChatLink { site, channel, overlay, eventsub, changed: true }
+}
+
+priv fn same_link(a: ChatLink, b: ChatLink) -> bool {
+    a.site == b.site && a.channel == b.channel && a.eventsub == b.eventsub && a.overlay == b.overlay
 }
 
 priv fn room_config(mut s: Server) needs { Host } {
-    let channels = isocast.proto.items(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "chat"), "channels"))
-    let value = if channels.is_empty() { std.json.Value.Null } else { channels[0].clone() }
-    let source = ""
-    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
-        if isocast.proto.text(row, "kind", "") == "chat" {
-            value = row.clone()
+    let now = Host.wall()
+    if s.room.log.next == 0 {
+        s.room.log.next = now*1000
+        s.room.log.dropped = s.room.log.next
+        s.room.shown = s.room.log.next
+    }
+    let old = std.mem.take(mut s.room.links)
+    // Source edits are pinned through a take. Private feed edits apply now.
+    if !s.room.source.is_empty() && s.ctl.session.is_some() {
+        s.room.links.push(old.try_remove(0) ?? return)
+    } else {
+        let source = ""
+        for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+            if isocast.proto.text(row, "kind", "") != "chat" { continue }
             source = isocast.proto.text(row, "id", "")
+            let link = link_config(row, true)
+            let style = chat_style(row)
+            if !old.is_empty() && same_link(link, old[0]) && s.room.source == source {
+                link = old.try_remove(0) ?? return
+                if s.room.style != style { s.room.paint += 1; s.room.paint_floor = s.room.paint }
+            } else {
+                s.room.screen = chat.Hub.new(200)
+                s.room.paint += 1
+                s.room.paint_floor = s.room.paint
+            }
+            s.room.style = style
+            s.room.channel = link.channel.clone()
+            s.room.links.push(link)
             break
         }
+        if source.is_empty() && !s.room.source.is_empty() {
+            s.room.screen = chat.Hub.new(200)
+            s.room.paint += 1
+            s.room.paint_floor = s.room.paint
+            s.room.channel = ""
+        }
+        s.room.source = source
     }
-    let site = isocast.proto.text(value, "site", "twitch")
-    let channel = isocast.proto.text(value, "channel", "")
-    let eventsub = site == "twitch" && isocast.proto.text(value, "transport", "") == "eventsub"
-    if site == "twitch" { channel = channel.ascii_lower_str() }
-    if s.room.eventsub == eventsub && s.room.channel == channel && s.room.site == site && s.room.source == source { return }
-    if !s.room.source.is_empty() && s.ctl.session.is_some() { return }
-    Host.chat_stop()
-    Host.chat_paint([], 0, 0)
-    if !s.room.channel.is_empty() { chat_gap(mut s.room, Host.wall()) }
-    let old = s.room.clone()
-    s.room = Room { site, channel, source, eventsub, hub: old.hub, gaps: old.gaps, next: old.next, shown: old.shown,
-        waiters: old.waiters, activity: old.activity, width: isocast.proto.dimension(value, "width", 400),
-        height: isocast.proto.dimension(value, "height", 400), size: isocast.proto.dimension(value, "text_size", 22), changed: true }
+    let channels = isocast.proto.items(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "chat"), "channels"))
+    let count = 0u64
+    for row in channels {
+        if count == 8 { break }
+        let link = link_config(row, false)
+        if s.room.links.any({ other => same_link(link, other) }) { continue }
+        if (old.find_index { other => same_link(link, other) && other.state != "failed" }) is .Some(i) {
+            link = old.try_remove(i) ?? return
+        }
+        s.room.links.push(link)
+        count += 1
+    }
+    for link in mut old {
+        if !link.overlay && (link.state == "reading" || link.gap_by != 0) { chat_gap(mut s.room, mut link, now) }
+    }
 }
 
 priv fn sites(room: Room) -> std.json.Value {
-    if room.channel.is_empty() { return isocast.proto.array([]) }
-    isocast.proto.array([isocast.proto.object([("site", isocast.proto.string(room.site)), ("channel", isocast.proto.string(room.channel)),
-        ("messages_per_second", isocast.proto.value(0u64)), ("state", isocast.proto.string(room.state))])])
+    let rows: Vec<std.json.Value> = []
+    for link in room.links {
+        if link.overlay { continue }
+        let state = if link.state == "failed" { "retrying" } else { link.state.clone() }
+        let error = if link.notice.is_empty() { std.json.Value.Null } else { isocast.proto.string(link.notice) }
+        rows.push(isocast.proto.object([("site", isocast.proto.string(link.site)), ("channel", isocast.proto.string(link.channel)),
+            ("messages_per_second", isocast.proto.value(link.rate)), ("state", isocast.proto.string(state)), ("last_error", error)]))
+    }
+    isocast.proto.array(rows)
 }
 
 priv fn site_label(site: str) -> str {
@@ -51,20 +127,30 @@ test "site_label preserves display casing for chat provider messages" {
     assert site_label("twitch") == "Twitch" && site_label("youtube") == "YouTube" && site_label("kick") == "Kick"
 }
 
+test "Twitch login accepts profile URLs but never arbitrary IRC arguments" {
+    assert twitch_login(" https://www.Twitch.tv/@Name/ ") == "name"
+    assert twitch_login("#Some_1") == "some_1"
+    assert twitch_login("a,b").is_empty() && twitch_login("a\r\nJOIN #b").is_empty()
+}
+
 priv fn source_state(room: Room) -> std.json.Value {
-    let state = if room.state == "failed" { "failed" } else if room.joined { "running" } else { "opening" }
+    let link = room.links[0]
+    let state = if link.state == "failed" { "failed" } else if link.joined { "running" } else { "opening" }
     isocast.proto.object([("source", isocast.proto.string(room.source)), ("state", isocast.proto.string(state)),
-        ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(room.notice)),
-        ("detail", isocast.proto.string(if state == "opening" { "Waiting for ${site_label(room.site)} to confirm the channel" } else { "" })),
+        ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(link.notice)),
+        ("detail", isocast.proto.string(if state == "opening" { "Waiting for ${site_label(link.site)} to confirm the channel" } else { "" })),
         ("error", isocast.proto.string(if state == "failed" { "Channel ${room.channel} did not join" } else { "" }))])
 }
 
 priv fn room_status(s: Server, value: std.json.Value) -> std.json.Value {
-    if s.room.channel.is_empty() { return value.clone() }
-    let (entries, bytes) = s.room.hub.usage()
-    let status = isocast.proto.object([("sites", sites(s.room)), ("entries", isocast.proto.value(entries)),
-        ("bytes", isocast.proto.value(bytes)), ("waiting", isocast.proto.value(s.room.waiters.len()))])
-    let patch = isocast.proto.object([("chat", status)])
+    if s.room.links.is_empty() { return value.clone() }
+    let patch = isocast.proto.object([])
+    if s.room.links.any({ link => !link.overlay }) {
+        let (entries, bytes) = s.room.log.hub.usage()
+        let status = isocast.proto.object([("sites", sites(s.room)), ("entries", isocast.proto.value(entries)),
+            ("bytes", isocast.proto.value(bytes)), ("waiting", isocast.proto.value(s.room.waiters.len()))])
+        patch = isocast.proto.object([("chat", status)])
+    }
     if !s.room.source.is_empty() {
         let engine = isocast.proto.object([("sources", isocast.proto.array([source_state(s.room)]))])
         patch = isocast.proto.merge_patch(patch, isocast.proto.object([("engine", engine)]))
@@ -72,43 +158,75 @@ priv fn room_status(s: Server, value: std.json.Value) -> std.json.Value {
     isocast.proto.merge_patch(value, patch)
 }
 
-priv fn page_json(room: Room, query: chat.Query) -> std.json.Value {
-    let page = room.hub.read(query)
+priv fn page_json(room: Room, query: chat.Query, latest: bool) -> std.json.Value {
+    let after = chat_position(room.log, query.after)
+    let page = if latest { room.log.hub.newest(query) } else {
+        room.log.hub.read(chat.Query { after, ..query.clone() })
+    }
+    let missed = !latest && (query.after < room.log.dropped || query.after > room.log.next)
+    let next = cursor(room.log, page.last_seq)
     let rows: Vec<std.json.Value> = []
-    for e in page.entries {
+    let bytes = 0u64
+    for i in 0..page.entries.len() {
+        let e = page.entries[if latest { page.entries.len()-1-i } else { i }]
+        let mark = room.log.marks[(e.header().seq-1)%10000]
         let row = std.json.Value.parse(chat.to_json(e)) ?? .Null
         if e is .Chat(m) {
             let roles: Vec<str> = []
+            if m.author.is_broadcaster { roles.push("owner") }
             if m.author.is_mod { roles.push("moderator") }
-            if m.author.is_sub { roles.push("subscriber") }
             if m.author.is_vip { roles.push("vip") }
-            if m.author.is_broadcaster { roles.push("broadcaster") }
-            let badges = [b.id.clone() for b in m.author.badges]
+            if m.author.is_sub { roles.push("member") }
+            if m.author.badges.any({ b => b.id == "partner" }) { roles.push("verified") }
+            let badges: Vec<str> = []
+            for b in m.author.badges {
+                badges.push(if b.version.is_empty() { b.id.clone() } else { "${b.id}/${b.version}" })
+            }
             let name = isocast.proto.object([("name", isocast.proto.string(m.author.display_name)),
                 ("roles", isocast.proto.value(roles)), ("badges", isocast.proto.value(badges))])
+            if m.author.color_rgb is .Some(rgb) {
+                let hex = std.enc.hex_str([(rgb >> 16).to_u8(), ((rgb >> 8)&255).to_u8(), (rgb&255).to_u8()])
+                name = isocast.proto.merge_patch(name, isocast.proto.object([("color", isocast.proto.string("#$hex"))]))
+            }
+            if m.reply is .Some(reply) {
+                let parent = isocast.proto.object([("id", isocast.proto.string(reply.parent_id)), ("name", isocast.proto.string(reply.parent_author))])
+                row = isocast.proto.merge_patch(row, isocast.proto.object([("reply_to", parent)]))
+            }
+            let at = if m.ts_ms == 0 || m.ts_ms > 253402300799999 { mark.cursor/1000 } else { m.ts_ms }
             row = isocast.proto.merge_patch(row, isocast.proto.object([("author", name), ("type", isocast.proto.string("message")),
-                ("at", isocast.proto.string(isocast.proto.timestamp(m.ts_ms)))]))
+                ("at", isocast.proto.string(isocast.proto.timestamp(at)))]))
         } else if e is .Delete { message_id, .. } {
             row = isocast.proto.merge_patch(row, isocast.proto.object([("type", isocast.proto.string("removed")),
                 ("why", isocast.proto.string("deleted")), ("ids", isocast.proto.array([isocast.proto.string(message_id)]))]))
-        } else if e is .Clear { seq, user_id, .. } {
-            let why = if user_id.is_some() { "user" } else if room.gaps.contains(seq) { "gap" } else { "cleared" }
+        } else if e is .Clear { user_id, .. } {
+            let why = if user_id.is_some() { "user" } else if mark.gap { "gap" } else { "cleared" }
             row = isocast.proto.merge_patch(row, isocast.proto.object([("type", isocast.proto.string("removed")),
                 ("why", isocast.proto.string(why)), ("author", isocast.proto.value(user_id)), ("all", isocast.proto.value(user_id.is_none()))]))
         } else { continue }
+        row = isocast.proto.merge_patch(row, isocast.proto.object([("seq", isocast.proto.value(mark.cursor))]))
+        // The RPC representation adds names, roles and timestamps. Reserve
+        // room for the envelope and bounded site list in the 1 MiB budget.
+        bytes += row.encode().len()+1
+        if bytes > 1048576-16384 {
+            page.has_more = true
+            if !latest { next = cursor(room.log, e.header().seq-1) }
+            break
+        }
         rows.push(row)
     }
+    if latest { rows.reverse() }
     isocast.proto.object([("entries", isocast.proto.array(rows)), ("note", isocast.proto.string(page.note)),
-        ("next", isocast.proto.value(page.last_seq)), ("missed", isocast.proto.value(page.missed != 0)),
+        ("next", isocast.proto.value(next)), ("missed", isocast.proto.value(missed)),
         ("sites", sites(room)), ("more", isocast.proto.value(page.has_more)), ("has_more", isocast.proto.value(page.has_more))])
 }
 
-priv fn read_chat(mut room: Room, req: isocast.proto.Request) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+priv fn read_chat(mut room: Room, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     let p = req.params
     let wait = isocast.proto.get(p, "wait_seconds").as_f64() ?? 0.0
     if wait < 0.0 || wait > 30.0 { fail isocast.proto.invalid("wait_seconds: expected 0..30") }
     let query = chat.Query { include_events: isocast.proto.flag(p, "include_events", true),
-        include_parts: isocast.proto.flag(p, "include_parts", isocast.proto.flag(p, "parts", false)), after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
+        include_parts: isocast.proto.flag(p, "include_parts", isocast.proto.flag(p, "parts", false)),
+        after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
     if query.limit == 0 || query.limit > 1000 { fail isocast.proto.invalid("limit: expected 1..1000") }
     for site in isocast.proto.strings(isocast.proto.get(p, "sites")) {
         query.sites.push(match site {
@@ -117,103 +235,58 @@ priv fn read_chat(mut room: Room, req: isocast.proto.Request) -> std.json.Value 
         })
     }
     room.activity = Host.wall()
-    if query.after == room.next && wait > 0.0 && !req.notification {
+    let latest = isocast.proto.get(p, "after").is_null()
+    let empty = if latest { room.log.last == 0 } else { query.after == room.log.next }
+    if empty && wait > 0.0 && !req.notification {
         if room.waiters.len() >= 32 { fail isocast.proto.invalid("chat_read: 32 readers already waiting") }
-        room.waiters.push(Reader { client: req.client_id, id: req.id.clone(), query, until: room.activity+(wait*1000.0).to_u64() })
+        let remote = caller is .RemotePeer { .. } | .ObsWebsocket { .. }
+        let owner = match caller {
+            .RemotePeer { id, .. } => "remote:$id",
+            .ObsWebsocket { id, .. } => "obsws:$id",
+            .Plugin { id, .. } => "plugin:$id",
+            _ => "",
+        }
+        let others = 0u64
+        let same = 0u64
+        for w in room.waiters {
+            if w.remote { others += 1 }
+            if !owner.is_empty() && owner == w.owner { same += 1 }
+        }
+        if remote && others >= 8 { fail isocast.proto.invalid("chat_read: 8 remote readers already waiting") }
+        if same >= 4 { fail isocast.proto.invalid("chat_read: 4 readers already waiting for this client") }
+        room.waiters.push(Reader { client: req.client_id, id: req.id.clone(), query, owner, remote, latest,
+            until: room.activity+(wait*1000.0).to_u64() })
         return .Null
     }
-    page_json(room, query)
+    page_json(room, query, latest)
 }
 
-priv fn chat_lines(mut doc: typeset.Document, room: Room, x: u32, y: u32) {
-    if x >= doc.width || y >= doc.height { return }
-    let height = std.num.min(room.height, doc.height-y)
-    let width = std.num.min(room.width, doc.width-x)
-    let size = std.num.clamp(room.size, 8u32, 128u32)
-    let line = size+6
-    let page = room.hub.read(chat.Query { after: room.next.saturating_sub(100), include_events: false })
-    let start = page.entries.len().saturating_sub((height/line).to_u64())
-    for i in start..page.entries.len() {
-        let .Chat(m) = page.entries[i] else { continue }
-        let color = ((m.author.color_rgb ?? 0xffffff) << 8) | 255
-        let name = if m.author.display_name.is_empty() { m.author.login.clone() } else { m.author.display_name.clone() }
-        doc.boxes.push(typeset.Paragraph { x, y: y+(i-start).to_u32()*line, width, height: line, max_lines: 1,
-            spans: [typeset.Span { text: "$name: ", color, weight: 700, size }, typeset.Span { text: m.text.clone(), size }] })
+priv fn insert_chat(mut room: Room, link: ChatLink, event: chat.Event, now: u64, gap: bool) {
+    if !link.overlay { record_chat(mut room.log, event, now, gap); return }
+    if event is .Chat(m) {
+        if m.text.trim().is_empty() { return }
+        if room.style.hide_commands && m.text.len() > 1 && m.text.byte(0) == '!' &&
+            std.text.is_alphanumeric(std.text.decode_char(m.text, 1).c) { return }
+    } else if !(event is .Delete { .. } | .Clear { .. }) { return }
+    let removed = event is .Delete { .. } | .Clear { .. }
+    if room.screen.push(event).is_some() {
+        room.paint += 1
+        if removed { room.paint_floor = room.paint }
     }
 }
 
-priv fn paint_chat(room: Room) needs { Host, typeset.Typeset } {
-    if room.width.to_u64()*room.height.to_u64() > 4194304 { return }
-    let doc = typeset.Document { width: room.width, height: room.height, boxes: [] }
-    chat_lines(mut doc, room, 0, 0)
-    if doc.boxes.is_empty() { Host.chat_paint([], 0, 0); return }
-    let image = typeset.Typeset.rasterize(doc) ?? return
-    Host.chat_paint(image.pixels, image.width, image.height)
+priv fn chat_gap(mut room: Room, mut link: ChatLink, now: u64) {
+    let site = match link.site { "kick" => chat.Site.Kick, "youtube" => chat.Site.YouTube, _ => chat.Site.Twitch }
+    let clear = chat.Event.Clear { seq: 0, site, channel: link.channel.clone(), user_id: .None, ts_ms: now }
+    insert_chat(mut room, link, clear, now, true)
+    link.gap_by = 0
 }
 
-priv fn insert_chat(mut room: Room, event: chat.Event) {
-    if room.hub.push(event) is .Some(seq) { room.next = seq }
-}
-
-priv fn chat_gap(mut room: Room, now: u64) {
-    let site = match room.site { "kick" => chat.Site.Kick, "youtube" => chat.Site.YouTube, _ => chat.Site.Twitch }
-    insert_chat(mut room, .Clear { seq: 0, site, channel: room.channel.clone(), user_id: .None, ts_ms: now })
-    room.gaps = [n for n in room.gaps if n+10000 >= room.next]
-    room.gaps.push(room.next)
-}
-
-priv fn chat_message(mut room: Room, data: [u8], now: u64) needs { Host } {
-    if room.site == "youtube" {
-        let page = chat.youtube.parse_live_chat_response(data, room.channel, now) ?? return
-        room.cursor = page.next_page_token.clone()
-        if room.rest { room.next_poll = now+page.poll_interval_ms }
-        for event in page.events { insert_chat(mut room, event) }
-    } else if room.site == "kick" {
-        match chat.kick.parse_frame(data, room.channel, now) {
-            .Event(event) => insert_chat(mut room, event),
-            .Ping => { Host.chat_send(chat.kick.build_pong()); return },
-            .Subscribed => {},
-            _ => return,
-        }
-    } else if room.eventsub {
-        let frame = chat.twitch.parse_eventsub(data, now) ?? return
-        match frame {
-            .Notification(event) => insert_chat(mut room, event),
-            .Welcome { .. } => { room.notice = "EventSub requires an authorized subscription"; room.changed = true; return },
-            .Reconnect { .. } => { Host.chat_stop(); return },
-            .Revocation { .. } => { room.notice = "Renew Twitch chat access"; room.state = "failed"; room.changed = true; Host.chat_stop(); return },
-            _ => return,
-        }
-    } else {
-        room.irc.on_recv(data)
-        let text = std.text.from_utf8_slice(data) ?? ""
-        if text.contains(" ROOMSTATE #${room.channel}") && !text.contains(" PRIVMSG ") {
-            if room.joined { chat_gap(mut room, now) }
-        } else {
-            while room.irc.poll_event() is .Some(entry) {
-                match entry {
-                    .Event(event) => insert_chat(mut room, event),
-                    .Reconnect => { Host.chat_stop() },
-                    _ => {},
-                }
-            }
-            let send = room.irc.take_tx()
-            if !send.is_empty() { Host.chat_send(send) }
-            return
-        }
-    }
-    room.state = "reading"
-    room.notice = ""
-    room.joined = true
-    room.changed = true
-}
-
-priv fn chat_endpoint(room: Room, cfg: Settings) -> str {
+priv fn chat_endpoint(room: ChatLink, cfg: Settings) -> str {
     let override = match room.site { "youtube" => cfg.youtube.clone(), "kick" => cfg.kick.clone(), _ => cfg.twitch.clone() }
     if !override.is_empty() {
-        if override.starts_with("ws://127.0.0.1:") || (room.site == "youtube" && override.starts_with("http://127.0.0.1:")) {
-            return override
-        }
+        let target = web_target(override) ?? return ""
+        if target.local && target.port != 0 && (target.websocket || room.site == "youtube") { return override }
         return ""
     }
     match room.site {
@@ -224,95 +297,178 @@ priv fn chat_endpoint(room: Room, cfg: Settings) -> str {
     }
 }
 
-priv fn poll_youtube(mut room: Room, endpoint: str) -> bool needs { Host } {
-    let query = chat.youtube.build_list_query(room.channel, room.cursor, 200) ?? return false
-    Host.chat_begin("$endpoint?$query")
+priv fn room_lost(mut link: ChatLink, now: u64, jitter: u64) {
+    if link.state == "reading" && link.gap_by == 0 { link.gap_by = now+30000 }
+    link.state = "retrying"
+    link.notice = if link.rest { "Check YouTube Live Chat access and the live chat ID" }
+        else { "${site_label(link.site)} connection interrupted" }
+    link.changed = true
+    let base = if link.rest { 30000u64 } else { link.backoff }
+    let spread = base/4
+    let extra = if spread > 0 { jitter%(spread+1) } else { 0 }
+    link.retry = now+std.num.min(30000u64, base+extra)
+    link.backoff = std.num.min(link.backoff*2, 30000u64)
+    link.active = 0
 }
 
-priv fn room_step(mut room: Room, cfg: Settings, now: u64) needs { Host } {
-    if room.channel.is_empty() || room.state == "failed" { return }
-    if room.source.is_empty() && (room.activity == 0 || now.saturating_sub(room.activity) >= 60000) {
-        if room.state != "idle" { Host.chat_stop(); room.state = "idle" }
+priv fn room_update(mut room: Room, mut link: ChatLink, item: FeedItem, now: u64, jitter: u64) {
+    match item {
+        .Joined => {
+            if link.gap_by != 0 { chat_gap(mut room, mut link, now) }
+            link.joined = true
+            link.state = "reading"
+            link.notice = ""
+            link.backoff = 1000
+            link.changed = true
+        },
+        .Row(row) => {
+            if row is .Chat(_) { link.messages += 1 }
+            insert_chat(mut room, link, row, now, false)
+        },
+        .Page { cursor, interval } => {
+            link.cursor = cursor.clone()
+            link.next_poll = now+interval
+            link.active = 0
+        },
+        .Lost => room_lost(mut link, now, jitter),
+        .Unconfirmed => {
+            if !link.joined && link.overlay {
+                link.state = "failed"
+                link.notice = "${site_label(link.site)} chat did not confirm the channel"
+                link.changed = true
+                link.active = 0
+            } else { room_lost(mut link, now, jitter) }
+        },
+        .Denied(reason) => {
+            if link.joined { chat_gap(mut room, mut link, now) }
+            link.state = "failed"
+            link.notice = reason.clone()
+            link.changed = true
+            link.active = 0
+        },
+    }
+}
+
+priv fn dial_chat(mut link: ChatLink, cfg: Settings, bus: Outbound, mut serial: u64, now: u64) {
+    if link.state == "failed" || link.active != 0 || now < link.retry || now < link.next_poll { return }
+    let endpoint = chat_endpoint(link, cfg)
+    if link.site == "kick" && cfg.kick.is_empty() && (std.num.parse_u64(link.channel) ?? 0) == 0 {
+        link.state = "failed"
+        link.notice = "Enter the numeric Kick chatroom ID"
+        link.changed = true
         return
     }
-    if room.state == "idle" || room.state == "retrying" {
-        if now < room.retry { return }
-        let endpoint = chat_endpoint(room, cfg)
-        room.rest = endpoint.starts_with("https://") || endpoint.starts_with("http://")
-        if room.site == "kick" && cfg.kick.is_empty() && (std.num.parse_u64(room.channel) ?? 0) == 0 {
-            room.state = "failed"
-            room.notice = "Enter the numeric Kick chatroom ID"
-            room.changed = true
+    if endpoint.is_empty() {
+        link.state = "failed"
+        link.notice = "Invalid ${site_label(link.site)} chat endpoint"
+        link.changed = true
+        return
+    }
+    link.rest = endpoint.starts_with("https://") || endpoint.starts_with("http://")
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    for i in 0..pipes.len {
+        if pipes[i].live.load(.Acquire) != 0 { continue }
+        serial += 1
+        let job = FeedJob { serial, slot: i, endpoint, site: link.site.clone(), channel: link.channel.clone(),
+            eventsub: link.eventsub, cursor: link.cursor.clone() }
+        pipes[i].live.store(serial, .Release)
+        if pipes[i].jobs.try_send(job).is_err() {
+            pipes[i].live.store(0, .Release)
             return
         }
-        if endpoint.is_empty() || !(if room.rest { poll_youtube(mut room, endpoint) } else { Host.chat_begin(endpoint) }) {
-            room.state = "failed"
-            room.notice = "Chat transport unavailable for ${room.site} on this platform"
-            room.changed = true
-            return
-        }
-        room.started = now
-        room.state = "connecting"
-        room.next_poll = 0
-        if room.site == "twitch" && !room.eventsub {
-            room.irc.reset()
-            room.irc.login_anon(Host.pid()) ?? return
-            room.irc.join(room.channel) ?? return
-            Host.chat_send(room.irc.take_tx())
-        } else if room.site == "kick" { Host.chat_send(chat.kick.build_subscribe(std.num.parse_u64(room.channel) ?? 0)) }
-    }
-    if room.rest && room.next_poll != 0 {
-        if now < room.next_poll { return }
-        room.next_poll = 0
-        room.started = now
-        if !poll_youtube(mut room, chat_endpoint(room, cfg)) { room.state = "failed"; room.notice = "YouTube chat transport unavailable"; room.changed = true; return }
-    }
-    let bytes = Vec.zeroed_u8(if room.rest { 1048576u64 } else { 65536u64 })
-    for _ in 0..128 {
-        let count = Host.chat_read(mut bytes)
-        if count < 0 {
-            room.state = "retrying"
-            room.notice = if room.rest { "Check YouTube Live Chat access and the live chat ID" } else if room.site == "twitch" { "Twitch connection interrupted" } else { "Chat connection interrupted" }
-            room.changed = true
-            room.retry = now+(if room.rest { 30000u64 } else { 400u64 })
-            break
-        }
-        if count == 0 { break }
-        chat_message(mut room, bytes[0..count.to_u64()], now)
-        if room.state == "failed" { break }
-        if room.rest { if room.next_poll == 0 { room.state = "retrying"; room.retry = now+30000 }; break }
-    }
-    if room.state == "connecting" && now.saturating_sub(room.started) >= 6000 {
-        room.state = "failed"
-        room.changed = true
-        if room.notice.is_empty() { room.notice = "${site_label(room.site)} chat did not confirm the channel" }
-        Host.chat_stop()
+        link.active = serial
+        if link.state != "reading" { link.state = "connecting" }
+        link.next_poll = 0
+        return
     }
 }
 
-priv fn pump_chat(mut s: Server) needs { Host, typeset.Typeset } {
-    if s.room.channel.is_empty() && s.room.waiters.is_empty() && s.room.shown == s.room.next { return }
-    let now = Host.wall()
-    let prev = s.room.next
-    room_step(mut s.room, s.cfg, now)
-    let out = isocast.control.Outcome { reply: .Immediate("") }
-    if prev != s.room.next && !s.room.source.is_empty() { paint_chat(s.room) }
-    if s.room.changed && !s.room.source.is_empty() {
-        isocast.control.emit(s.ctl, mut out, "source_changed", isocast.proto.object([("status", source_state(s.room))]))
-        s.room.changed = false
+priv fn chat_timeout(room: Room, timeout: i32, now: u64) -> i32 {
+    if room.more { return 0 }
+    let wait = if !room.source.is_empty() { 10i32 } else if room.shown < room.log.next { 100i32 }
+        else if room.activity != 0 && now.saturating_sub(room.activity) < 60000 ||
+            (room.links.any { link => link.state != "idle" && link.state != "failed" }) { 250i32 }
+        else { return timeout }
+    if timeout < 0 { wait } else { std.num.min(wait, timeout) }
+}
+
+priv fn room_step(mut room: Room, cfg: Settings, bus: Outbound, streaming: bool, now: u64) needs { Host } {
+    let reading = streaming || (room.activity != 0 && now.saturating_sub(room.activity) < 60000)
+    room.more = true
+    for _ in 0..64 {
+        let .Ok(update) = bus.events.try_recv() else { room.more = false; break }
+        let i = room.links.find_index { link => link.active == update.serial } ?? continue
+        let link = std.mem.replace(mut room.links[i], ChatLink {})
+        let seed = [0u8; 4]
+        Host.random(mut seed)
+        room_update(mut room, mut link, update.item, now, std.bytes.load_u32_le(seed, 0).to_u64())
+        room.links[i] = link
     }
-    if s.room.shown < s.room.next && now.saturating_sub(s.room.last_emit) >= 101 {
+    for i in 0..room.links.len() {
+        let link = std.mem.replace(mut room.links[i], ChatLink {})
+        if link.gap_by != 0 && now >= link.gap_by { chat_gap(mut room, mut link, now) }
+        if !link.overlay && !reading && link.state != "idle" && !link.channel.is_empty() {
+            if link.state == "reading" || link.gap_by != 0 { chat_gap(mut room, mut link, now) }
+            link = ChatLink { site: link.site.clone(), channel: link.channel.clone(), eventsub: link.eventsub }
+        }
+        if now.saturating_sub(link.second) >= 1000 {
+            let elapsed = now-link.second
+            link.rate = (link.messages*1000+elapsed/2)/elapsed
+            link.second = now
+            link.messages = 0
+        }
+        room.links[i] = link
+    }
+    // Cancel removed, idle and completed jobs before reusing their slots.
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    for i in 0..pipes.len {
+        let live = pipes[i].live.load(.Acquire)
+        if live != 0 && !(room.links.any { link => link.active == live }) { pipes[i].live.store(0, .Release) }
+    }
+    for link in mut room.links {
+        if link.overlay || reading { dial_chat(mut link, cfg, bus, mut room.serial, now) }
+    }
+}
+
+test "one gap per outage, on rejoin or after thirty seconds, with bounded jittered backoff" {
+    let room = Room {}
+    let link = ChatLink { channel: "room" }
+    room_update(mut room, mut link, .Joined, 10, 0)
+    room_update(mut room, mut link, .Lost, 20, 123)
+    assert link.joined && link.state == "retrying" && link.gap_by == 30020 && link.retry == 1143
+    for i in 1..10 { room_update(mut room, mut link, .Lost, 20+i, 99999) }
+    assert link.gap_by == 30020 && link.backoff == 30000 && link.retry <= 30029 && room.log.last == 0
+    room_update(mut room, mut link, .Joined, 1000, 0)
+    assert room.log.last == 1 && link.gap_by == 0 && link.backoff == 1000
+    room_update(mut room, mut link, .Joined, 1001, 0)
+    assert room.log.last == 1
+    room_update(mut room, mut link, .Lost, 2000, 0)
+    chat_gap(mut room, mut link, 32000)
+    room_update(mut room, mut link, .Joined, 33000, 0)
+    assert room.log.last == 2 && room.log.marks[1].gap
+}
+
+priv fn pump_chat(mut s: Server, bus: Outbound) needs { Host } {
+    let now = Host.wall()
+    room_step(mut s.room, s.cfg, bus, s.demand.broadcast || s.demand.portrait_live, now)
+    if s.room.links.is_empty() && s.room.waiters.is_empty() && s.room.shown == s.room.log.next { return }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    if !s.room.source.is_empty() && s.room.links[0].changed {
+        isocast.control.emit(s.ctl, mut out, "source_changed", isocast.proto.object([("status", source_state(s.room))]))
+        s.room.links[0].changed = false
+    }
+    if s.room.shown < s.room.log.next && now.saturating_sub(s.room.last_emit) >= 101 {
         s.room.last_emit = now
-        s.room.shown = s.room.next
-        isocast.control.emit(s.ctl, mut out, "chat_changed", isocast.proto.object([("next", isocast.proto.value(s.room.next))]))
+        s.room.shown = s.room.log.next
+        isocast.control.emit(s.ctl, mut out, "chat_changed", isocast.proto.object([("next", isocast.proto.value(s.room.log.next))]))
     }
     for ev in out.events { for client in ev.clients { queue(mut s, client, ev.json) } }
     let i = 0u64
     while i < s.room.waiters.len() {
         let w = s.room.waiters[i]
-        if w.until > now && s.room.next == w.query.after { i += 1; continue }
+        if w.until > now && (if w.latest { s.room.log.last == 0 } else { s.room.log.next == w.query.after }) { i += 1; continue }
         let row = s.room.waiters.try_remove(i) ?? break
-        let reply = isocast.proto.success(row.id, page_json(s.room, row.query))
+        let reply = isocast.proto.success(row.id, page_json(s.room, row.query, row.latest))
         queue(mut s, row.client, reply)
     }
 }

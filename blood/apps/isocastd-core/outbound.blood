@@ -1,0 +1,475 @@
+namespace isocastd_core
+
+// One replaceable job per socket. Only the control task mutates the room;
+// the serial on a job and every update fences off a previous connection.
+priv struct FeedPipe {
+    live: Atomic<u64>, jobs: std.sync.Channel<FeedJob>,
+}
+
+priv struct Outbound {
+    feeds: Vec<FeedPipe>, events: std.sync.Channel<FeedUpdate>,
+    uploads: std.sync.Channel<ReportUpload>, replies: std.sync.Channel<ReportReply>,
+    loopback_ca: str = "",
+}
+
+priv fn outbound() -> Outbound {
+    let feeds = Vec.new_linear<FeedPipe>()
+    for _ in 0..9 {
+        feeds.push_linear(FeedPipe { live: Atomic.new(0u64), jobs: std.sync.Channel.new<FeedJob>(1) })
+    }
+    Outbound { feeds, events: std.sync.Channel.new<FeedUpdate>(256),
+        uploads: std.sync.Channel.new<ReportUpload>(1), replies: std.sync.Channel.new<ReportReply>(1) }
+}
+
+priv fn stop_outbound(bus: Outbound) {
+    bus.uploads.close()
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    for i in 0..pipes.len {
+        pipes[i].live.store(0, .Release)
+        pipes[i].jobs.close()
+    }
+    bus.events.close()
+}
+
+priv fn free_outbound(move bus: Outbound) {
+    let Outbound { feeds, events, uploads, replies, .. } = move bus
+    Vec.drain_with(move feeds) { move f =>
+        let FeedPipe { jobs, .. } = move f
+        std.sync.Channel.release(move jobs)
+    }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move uploads)
+    std.sync.Channel.release(move replies)
+}
+
+priv struct WebTarget {
+    host: str, authority: str, port: u16, path: str, secure: bool, local: bool, websocket: bool,
+}
+
+priv fn web_target(text: str) -> WebTarget fails { Fault } {
+    let bad = fault("invalid web endpoint")
+    if text.len() > 16384 { fail bad }
+    let url = std.url.parse_view(text) ?? fail bad
+    let scheme = url.scheme.to_owned().ascii_lower_str()
+    let secure = scheme == "https" || scheme == "wss"
+    if !secure && scheme != "http" && scheme != "ws" { fail bad }
+    if url.userinfo.len != 0 || url.host.len == 0 || url.fragment.is_some() { fail bad }
+    let name = url.host.to_owned().ascii_lower_str()
+    let host = name.clone()
+    if name.starts_with("[") && name.ends_with("]") {
+        host = name[1..name.len()-1].clone()
+        let _ = std.sys.SocketAddr.parse_ip(host, 443) ?? fail bad
+    } else {
+        if name.len() > 253 { fail bad }
+        for label in name.split_views(".") {
+            if label.len == 0 || label.len > 63 || label.starts_with("-") || label.ends_with("-") { fail bad }
+            for b in std.bytes.of_str(label) { if !std.text.is_ascii_alnum(b) && b != '-' { fail bad } }
+        }
+    }
+    let local = host == "localhost" || host == "127.0.0.1" || host == "::1"
+    if !secure && !local { fail bad }
+    let port = url.port ?? if secure { 443u16 } else { 80u16 }
+    if port == 0 { fail bad }
+    let authority = if url.port.is_some() { "$name:$port" } else { name.clone() }
+    let path = url.path.to_owned()
+    if !path.starts_with("/") { fail bad }
+    if url.query is .Some(q) { path.push("?"); path.push(q) }
+    WebTarget { host, authority, port, path, secure, local, websocket: scheme == "ws" || scheme == "wss" }
+}
+
+// Headers are consumed once. The same decoder handles split upgrades, fixed
+// length and close-delimited responses and incremental HTTP/1.1 chunks.
+priv struct WebResponse {
+    limit: u64, status: u64 = 0, head: Vec<u8> = [], body: Vec<u8> = [],
+    length: Option<u64> = .None, chunked: bool = false, left: u64 = 0,
+    delimiter: u64 = 0, overhead: u64 = 0, trailers: bool = false, done: bool = false,
+}
+
+priv fn header_token(value: str, want: str) -> bool {
+    for v in value.split_views(",") { if v.trim().ascii_lower_str() == want { return true } }
+    false
+}
+
+priv fn web_headers(mut r: WebResponse, expected: str) fails { Fault } {
+    let bad = fault("invalid HTTP response")
+    let text = std.text.from_utf8_slice(r.head) ?? fail bad
+    let lines = text.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 || parts[1].len() != 3 || !(parts[0] == "HTTP/1.1" || parts[0] == "HTTP/1.0") { fail bad }
+    r.status = std.num.parse_u64(parts[1]) ?? fail bad
+    let upgrade = false
+    let connection = false
+    let accepted = false
+    for i in 1..lines.len()-2 {
+        let pair = lines[i].split_once(":") ?? fail bad
+        let key = pair.before.ascii_lower_str()
+        if key.is_empty() { fail bad }
+        for b in std.bytes.of_str(key) {
+            if !std.text.is_ascii_alnum(b) && !(b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { fail bad }
+        }
+        let value = pair.after.trim()
+        match key {
+            "content-length" => {
+                if r.length.is_some() || r.chunked || value.is_empty() { fail bad }
+                for b in std.bytes.of_str(value) { if b < '0' || b > '9' { fail bad } }
+                r.length = .Some(std.num.parse_u64(value) ?? fail bad)
+            },
+            "transfer-encoding" => {
+                if r.length.is_some() || r.chunked || value.ascii_lower_str() != "chunked" { fail bad }
+                r.chunked = true
+            },
+            "connection" => { connection = connection || header_token(value, "upgrade") },
+            "upgrade" => {
+                if upgrade || value.ascii_lower_str() != "websocket" { fail bad }
+                upgrade = true
+            },
+            "sec-websocket-accept" => {
+                if accepted || expected.is_empty() || expected != value { fail bad }
+                accepted = true
+            },
+            "sec-websocket-extensions" | "sec-websocket-protocol" => fail bad,
+            _ => {},
+        }
+    }
+    if !expected.is_empty() {
+        if r.status != 101 || parts[0] != "HTTP/1.1" || !accepted || !upgrade || !connection ||
+            r.chunked || r.length.is_some() { fail bad }
+    } else {
+        if r.status < 200 || r.status > 599 { fail bad }
+        if r.status >= 300 && r.status < 400 { r.done = true; return }
+        if (r.length ?? 0) > r.limit {
+            if r.status >= 400 { r.done = true; return }
+            fail fault("response too large")
+        }
+        r.done = r.length == .Some(0) || r.status == 204
+    }
+}
+
+// Return the first byte after the header, preserving any frame coalesced
+// with the 101. A slow peer cannot turn rescanning into quadratic work.
+priv fn web_head(mut r: WebResponse, data: [u8], expected: str) -> u64 fails { Fault } {
+    if r.status != 0 { return 0 }
+    for i in 0..data.len {
+        let b = data[i]
+        if r.head.len() >= 16384 || (b < 32 && b != '\t' && b != '\r' && b != '\n') || b == 127 {
+            fail fault("invalid HTTP header")
+        }
+        let n = r.head.len()
+        if (b == '\n') != (n > 0 && r.head[n-1] == '\r') { fail fault("invalid HTTP line") }
+        r.head.push(b)
+        if b == '\n' && n >= 3 && r.head[n-2] == '\n' {
+            web_headers(mut r, expected)?
+            r.head.clear()
+            return i+1
+        }
+    }
+    data.len
+}
+
+priv fn web_body(mut r: WebResponse, data: [u8]) fails { Fault } {
+    let bad = fault("invalid HTTP body")
+    if r.status >= 300 && r.status < 400 { return }
+    if !r.chunked {
+        if r.body.len()+data.len > (r.length ?? r.limit) {
+            if r.status >= 400 && r.length.is_none() { r.body.clear(); r.done = true; return }
+            fail bad
+        }
+        r.body.push_bytes(data)
+        if r.length == .Some(r.body.len()) { r.done = true }
+        return
+    }
+    let at = 0u64
+    while at < data.len {
+        if r.done { fail bad }
+        if r.left > 0 {
+            let n = std.num.min(r.left, data.len-at)
+            r.body.push_bytes(data[at..at+n])
+            at += n
+            r.left -= n
+            if r.left == 0 { r.delimiter = 2 }
+            continue
+        }
+        let b = data[at]
+        at += 1
+        r.overhead += 1
+        if r.overhead > 65536 || r.head.len() >= 4096 { fail bad }
+        if r.delimiter != 0 {
+            if b != (if r.delimiter == 2 { '\r' } else { '\n' }) { fail bad }
+            r.delimiter -= 1
+            continue
+        }
+        if b != '\n' { r.head.push(b); continue }
+        if (r.head.pop() ?? fail bad) != '\r' { fail bad }
+        let line = std.text.from_utf8_slice(r.head) ?? fail bad
+        r.head.clear()
+        if r.trailers {
+            if line.is_empty() { r.done = true }
+            else if !line.contains(":") { fail bad }
+            continue
+        }
+        let digits = line.split(";")[0]
+        if digits.is_empty() || digits.len() > 16 { fail bad }
+        for b in std.bytes.of_str(digits) { if !std.text.is_ascii_hexdigit(b) { fail bad } }
+        r.left = std.num.parse_u64_radix(digits, 16) ?? fail bad
+        if r.left > r.limit-r.body.len() {
+            if r.status >= 400 { r.body.clear(); r.done = true; return }
+            fail bad
+        }
+        r.trailers = r.left == 0
+    }
+}
+
+test "only complete loopback cleartext targets and credential-free HTTPS endpoints" {
+    assert (try web_target("ws://127.0.0.1.evil:90/")).is_err()
+    assert (try web_target("http://localhost@elsewhere.example/")).is_err()
+    assert (try web_target("https://user:pass@example.com/")).is_err()
+    assert (try web_target("wss://a.example/ \r\n")).is_err()
+    assert web_target("http://[::1]:1234/a?b=1")?.path == "/a?b=1"
+    assert web_target("wss://localhost:9021")?.authority == "localhost:9021"
+    assert web_target("https://example.com/reports")?.port == 443
+}
+
+test "HTTP replies are incremental, bounded in aggregate and unambiguous" {
+    let r = WebResponse { limit: 5 }
+    let head = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n"
+    for b in std.bytes.of_str(head) { let _ = web_head(mut r, [b], "")? }
+    for b in std.bytes.of_str("2\r\nok\r\n3;x=y\r\n123\r\n0\r\n\r\n") { web_body(mut r, [b])? }
+    assert r.status == 201 && r.done && std.bytes.eq(r.body, b"ok123")
+    let small = WebResponse { limit: 3 }
+    let _ = web_head(mut small, head, "")?
+    assert (try web_body(mut small, "2\r\nok\r\n2\r\n")).is_err()
+    for bad in ["Content-Length: 4", "Content-Length: 2\r\nContent-Length: 2",
+        "Content-Length: 1\r\nTransfer-Encoding: chunked", "Transfer-Encoding: gzip"] {
+        let response = WebResponse { limit: 3 }
+        assert (try web_head(mut response, "HTTP/1.1 201 Created\r\n$bad\r\n\r\n", "")).is_err()
+    }
+}
+
+priv fn web_tls(target: WebTarget, loopback_ca: str) -> tlsx.Conn
+    needs { tlsx.Tls, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    let bad = fault("cannot establish trusted TLS connection")
+    let config = tlsx.ClientConfig { verify_host: .Some(target.host.clone()), min_version: .Tls12, max_version: .Tls13 }
+    defer tlsx.ClientConfig.wipe(move config)
+    if (try std.sys.SocketAddr.parse_ip(target.host, target.port)).is_err() { config.server_name = .Some(target.host.clone()) }
+    // Like the RTMPS fixture, but a test root can never authorize a public target.
+    if target.local && !loopback_ca.is_empty() {
+        let info = std.sys.Fs.lstat(loopback_ca) ?? fail bad
+        if !(info.kind is .File) || info.len > 65536 { fail bad }
+        config.anchors_der.push(std.sys.Fs.read(loopback_ca) ?? fail bad)
+    } else {
+        let src = std.sys.TlsRoots.system_roots() ?? fail bad
+        if src is .Der { denied, .. } {
+            for der in denied { config.denied_sha256.push(std.crypto.sha256(der.view_of())) }
+        }
+        let roots = tls.TrustStore.from_source(src) ?? fail bad
+        for ca in roots.anchors() { config.anchors_der.push(ca.der.clone()) }
+    }
+    if config.anchors_der.is_empty() { fail bad }
+    tlsx.Tls.open_client(config) ?? fail bad
+}
+
+priv fn web_cancelled(bus: Outbound, job: FeedJob) -> bool {
+    if job.serial == 0 { return bus.uploads.is_closed() }
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    pipes[job.slot].live.load(.Acquire) != job.serial
+}
+
+// Interleave address families (preserving the resolver's first family) and cap
+// the list so a broken IPv6 path cannot starve IPv4 out of the connect budget.
+priv fn order_addresses(raw: [str]) -> Vec<str> {
+    let v4: Vec<str> = []
+    let v6: Vec<str> = []
+    let first_v6 = !raw.is_empty() && raw[0].contains(":")
+    for ip in raw {
+        if ip.is_empty() { continue }
+        if ip.contains(":") {
+            if !v6.contains(ip) && v6.len() < 8 { v6.push(ip.clone()) }
+        } else if !v4.contains(ip) && v4.len() < 8 { v4.push(ip.clone()) }
+    }
+    let out: Vec<str> = []
+    let a = 0u64
+    let b = 0u64
+    let want_v6 = first_v6
+    while out.len() < 8 && (a < v4.len() || b < v6.len()) {
+        if want_v6 {
+            if b < v6.len() { out.push(v6[b].clone()); b += 1 }
+            else if a < v4.len() { out.push(v4[a].clone()); a += 1 }
+        } else {
+            if a < v4.len() { out.push(v4[a].clone()); a += 1 }
+            else if b < v6.len() { out.push(v6[b].clone()); b += 1 }
+        }
+        want_v6 = !want_v6
+    }
+    out
+}
+
+priv fn connect_slice(now: u64, due: u64, remaining_addrs: u64) -> u64 {
+    if now >= due { return now }
+    let left = due-now
+    if remaining_addrs <= 1 { return due }
+    let share = std.num.max(left/remaining_addrs, std.num.min(left, 250000u64))
+    now+std.num.min(left, share)
+}
+
+priv fn web_connect(mut io: reactor.Loop, target: WebTarget, bus: Outbound, job: FeedJob, due: u64)
+    -> u64 needs { Host, std.sys.Dns, reactor.Reactor } fails { Fault } {
+    let bad = fault("connection failed")
+    // Pin localhost rather than relying on DNS for the plaintext exception.
+    let resolved: Vec<str> = if target.host == "localhost" { ["127.0.0.1", "::1"] }
+        else if (try std.sys.SocketAddr.parse_ip(target.host, target.port)).is_ok() { [target.host.clone()] }
+        else { std.sys.Dns.resolve(target.host) ?? fail bad }
+    let addresses = order_addresses(resolved)
+    let events = [reactor.Event.Timeout; 8]
+    for i in 0..addresses.len() {
+        let now = micros()
+        if web_cancelled(bus, job) || now >= due { fail bad }
+        let attempt_due = connect_slice(now, due, addresses.len()-i)
+        let fd = reactor.Reactor.connect_tcp(mut io, addresses[i], target.port, .{}) ?? continue
+        let closed = false
+        while !closed && micros() < attempt_due && !web_cancelled(bus, job) {
+            let n = reactor.Reactor.poll(mut io, 50, mut events) ?? fail bad
+            for event in events[0..n] {
+                if event is .Connected { conn } && conn == fd { return fd }
+                if event is .Closed { conn, .. } && conn == fd { closed = true }
+            }
+        }
+        reactor.Reactor.close_handle(mut io, fd) ?? ()
+    }
+    fail bad
+}
+
+test "connect interleaves IP families, splits deadlines and reads bounded error bodies" {
+    let ordered = order_addresses(["2001:db8::1", "2001:db8::2", "198.51.100.1", "198.51.100.2", "2001:db8::1"])
+    assert ordered == ["2001:db8::1", "198.51.100.1", "2001:db8::2", "198.51.100.2"]
+    assert connect_slice(0, 5000000, 2) == 2500000
+    assert connect_slice(2500000, 5000000, 1) == 5000000
+    assert connect_slice(0, 15000000, 1) == 15000000
+    let err_r = WebResponse { limit: 64 }
+    let err_head = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 22\r\n\r\n"
+    let used = web_head(mut err_r, err_head, "")?
+    assert used == err_head.len() && err_r.status == 429 && !err_r.done
+    web_body(mut err_r, "{\"error\":\"rate limit\"}")?
+    assert err_r.done && std.text.from_utf8_slice(err_r.body)? == "{\"error\":\"rate limit\"}"
+    let big_err = WebResponse { limit: 8 }
+    let _ = web_head(mut big_err, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n", "")?
+    assert big_err.status == 502 && big_err.done && big_err.body.is_empty()
+}
+
+priv fn web_receive(mut r: WebResponse, mut feed: FeedSession, data: [u8], bus: Outbound, wake: reactor.Waker)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let at = web_head(mut r, data, feed.accept)?
+    if r.status == 0 { return }
+    if feed.accept.is_empty() { web_body(mut r, data[at..])?; return }
+    if at != 0 { feed_open(mut feed)? }
+    feed_frames(mut feed, data[at..], bus, wake)?
+}
+
+// All transport resources, including the resolver and trust store, live
+// on the worker. A POST is never retried, even after a partial write.
+priv fn web_exchange(bus: Outbound, wake: reactor.Waker, target: WebTarget, request: [u8], mut feed: FeedSession)
+    -> WebResponse needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    let bad = fault("web transport unavailable")
+    let serial = feed.job.serial
+    let start = micros()
+    let deadline = start+(if serial == 0 { 300000000u64 } else { 10000000u64 })
+    let due = start+(if serial == 0 { 15000000u64 } else { 5000000u64 })
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 4 }) ?? fail bad
+    defer reactor.Reactor.close(move io)
+    let connections = Vec.new_linear<tlsx.Conn>()
+    defer { Vec.drain_with(move connections) { move c => tlsx.Tls.close(move c) } }
+    if target.secure {
+        let conn = web_tls(target, bus.loopback_ca)?
+        connections.push_linear(move conn)
+    }
+    let fd = web_connect(mut io, target, bus, feed.job, due)?
+    defer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let r = WebResponse { limit: if serial == 0 { 65536 } else { 1048576 } }
+    let ready = !target.secure
+    let wire = ipc.Outbox.new(32768) ?? fail bad
+    let buf = Vec.zeroed_u8(16384)
+    defer buf.zeroize()
+    let at = 0u64
+    let events = [reactor.Event.Timeout; 8]
+    let timeout = 0i32
+    while !web_cancelled(bus, feed.job) {
+        let now = micros()
+        if !ready && now >= due { fail bad }
+        if target.websocket {
+            if r.status == 0 && now >= due { fail bad }
+            if r.status != 0 { feed_tick(mut feed, now)? }
+        } else if now >= deadline { fail bad }
+
+        let eof = false
+        let count = reactor.Reactor.poll(mut io, timeout, mut events) ?? fail bad
+        for event in events[0..count] {
+            if event is .Closed { conn, .. } && conn == fd { eof = true }
+        }
+        timeout = 50
+        // Limit work between cancellation and deadline checks. Drain TLS
+        // plaintext after each read so the input BIO cannot grow unbounded.
+        for i in 0..8 {
+            let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
+            if status is .Eof { eof = true }
+            if status is .Bytes(n) {
+                if target.secure { tlsx.Tls.feed_rx(mut connections[0], buf[0..n]) ?? fail bad }
+                else { web_receive(mut r, mut feed, buf[0..n], bus, wake)? }
+            }
+            if !ready {
+                let step = tlsx.Tls.step(mut connections[0]) ?? fail bad
+                if step is .Closed { fail bad }
+                ready = step is .Ready
+            }
+            if target.secure && ready {
+                loop {
+                    let n = tlsx.Tls.read(mut connections[0], mut buf) catch { e => {
+                        if e is .Closed { eof = true; break }
+                        fail bad
+                    } }
+                    if n == 0 { break }
+                    web_receive(mut r, mut feed, buf[0..n], bus, wake)?
+                    if r.done || feed.closing != 0 { break }
+                }
+            }
+            if r.done { return r }
+            if feed.closing != 0 || !(status is .Bytes(_)) { break }
+            if i == 7 { timeout = 0 }
+        }
+        if eof && timeout != 0 && feed.closing == 0 {
+            if !target.websocket && r.status != 0 && !r.chunked && r.length.is_none() { return r }
+            fail bad
+        }
+        // Write complete headers and body before application frames. Retain
+        // unsent ciphertext over would-block; never retransmit plaintext.
+        let pending = true
+        for _ in 0..32 {
+            if !flush_queue(mut io, fd, mut wire)? { break }
+            if target.secure {
+                let n = tlsx.Tls.take_tx(mut connections[0], mut buf) ?? fail bad
+                if n > 0 { wire.try_push(buf[0..n]) ?? fail bad; continue }
+            }
+            if !ready || (at == request.len && feed.tx.is_empty()) { pending = false; break }
+            let data = if at < request.len { request[at..std.num.min(at+16384, request.len)] } else { feed.tx.peek() }
+            let n = data.len
+            if target.secure {
+                n = tlsx.Tls.write(mut connections[0], data) ?? fail bad
+                if n == 0 { pending = false; break }
+            } else { wire.try_push(data) ?? fail bad }
+            if at < request.len { at += n } else { feed.tx.consume(n) ?? fail bad }
+        }
+        if feed.closing != 0 && !pending {
+            // IOCP accepts the final bytes into its own buffer. Wait for
+            // completion before dropping the handle, bounded by feed_tick.
+            reactor.Reactor.set_interest(mut io, fd, .Write) ?? fail bad
+            while micros() < feed.closing && !web_cancelled(bus, feed.job) {
+                let n = reactor.Reactor.poll(mut io, 25, mut events) ?? fail bad
+                for ev in events[0..n] {
+                    if ev is .Writable { conn } && conn == fd { return r }
+                    if ev is .Closed { conn, .. } && conn == fd { return r }
+                }
+            }
+            return r
+        }
+        reactor.Reactor.set_interest(mut io, fd, if pending { .ReadWrite } else { .Read }) ?? fail bad
+    }
+    fail bad
+}

@@ -482,3 +482,62 @@ uint32_t iso_os_probe(uint32_t action) {
     info.nShow = SW_SHOWNORMAL;
     return ShellExecuteExW(&info) ? 1 : 0;
 }
+
+static bool win_json_esc(char *dst, size_t cap, size_t *pos, const char *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        const char *rep = NULL;
+        char esc[8];
+        if (c == '"') rep = "\\\"";
+        else if (c == '\\') rep = "\\\\";
+        else if (c < 0x20) { snprintf(esc, sizeof esc, "\\u%04x", (unsigned)c); rep = esc; }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (*pos + rlen >= cap) return false;
+            memcpy(dst + *pos, rep, rlen);
+            *pos += rlen;
+        } else {
+            if (*pos + 1 >= cap) return false;
+            dst[(*pos)++] = (char)c;
+        }
+    }
+    dst[*pos] = '\0';
+    return true;
+}
+
+uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
+    if (!name || !n || !dst || !cap) return 0;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint32_t cores = si.dwNumberOfProcessors ? (uint32_t)si.dwNumberOfProcessors : 1u;
+    if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
+        FILETIME cr, ex, kt, ut;
+        if (!GetProcessTimes(GetCurrentProcess(), &cr, &ex, &kt, &ut)) return 0;
+        uint64_t k = ((uint64_t)kt.dwHighDateTime << 32) | (uint64_t)kt.dwLowDateTime;
+        uint64_t u = ((uint64_t)ut.dwHighDateTime << 32) | (uint64_t)ut.dwLowDateTime;
+        uint64_t cpu_us = (k + u) / 10ULL;
+        int wrote = snprintf((char *)dst, cap, "{\"cpu_us\":%llu,\"cores\":%u}",
+                             (unsigned long long)cpu_us, (unsigned)cores);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 12 && memcmp(name, "machine_info", 12) == 0) {
+        char chip[128] = "unknown";
+        DWORD bytes = (DWORD)sizeof(chip) - 1;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE,
+                         "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                         "ProcessorNameString", RRF_RT_REG_SZ, NULL, chip, &bytes) != ERROR_SUCCESS || !chip[0]) {
+            snprintf(chip, sizeof chip, "unknown");
+        }
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof ms;
+        double mem_gb = GlobalMemoryStatusEx(&ms) ? (double)ms.ullTotalPhys / 1073741824.0 : 0.0;
+        char chip_esc[256] = {0};
+        size_t cp = 0;
+        if (!win_json_esc(chip_esc, sizeof chip_esc, &cp, chip, strlen(chip))) return 0;
+        int wrote = snprintf((char *)dst, cap,
+            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%u,\"os\":\"Windows\",\"hardware_encoders\":[]}",
+            chip_esc, mem_gb, (unsigned)cores);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    return 0;
+}

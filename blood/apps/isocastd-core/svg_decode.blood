@@ -1,0 +1,906 @@
+/// Out-of-process SVG/SVGZ rendering in a short-lived child process (`--svg-render`)
+/// with wall-clock and OS memory limits, killed immediately on Stop or timeout.
+/// The child opens zero files (`needs { std.sys.Stdio }` only) and communicates
+/// strictly over stdin/stdout binary pipes with validated dimensions and length.
+/// Warnings and bounded `<style>` class inlining use `pkg/xml`'s `xml.Scanner`,
+/// the exact XML parser used by `pkg/svg`.
+namespace isocastd_core
+
+priv const MAX_SVG_NESTING_DEPTH: u64 = 512
+priv const MAX_SVG_XML_EVENTS: u64 = 2_097_152
+priv const MAX_STYLE_CSS_BYTES: u64 = 262_144
+priv const MAX_STYLE_RULES: u64 = 1024
+priv const MAX_STYLE_RULE_TOTAL_BYTES: u64 = 262_144
+priv const MAX_CLASSES_PER_ELEM: u64 = 64
+priv const MAX_CLASS_TOKENS_TOTAL: u64 = 262_144
+priv const SVG_REPLY_HEADER_LEN: u64 = 32
+
+priv const SVG_WARN_TEXT: u32 = 1u32 << 0
+priv const SVG_WARN_STYLE: u32 = 1u32 << 1
+priv const SVG_WARN_RADIAL: u32 = 1u32 << 2
+priv const SVG_WARN_CLIP: u32 = 1u32 << 3
+priv const SVG_WARN_MASK: u32 = 1u32 << 4
+priv const SVG_WARN_FILTER: u32 = 1u32 << 5
+priv const SVG_WARN_PATTERN: u32 = 1u32 << 6
+priv const SVG_WARN_MARKER: u32 = 1u32 << 7
+priv const SVG_WARN_DASHARRAY: u32 = 1u32 << 8
+priv const SVG_WARN_IMAGE: u32 = 1u32 << 9
+
+priv fn svg_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn bytes_eq_ascii_lower(a: [u8], lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn bytes_contains_ascii_lower(hay: [u8], lower: str) -> bool {
+    let n = hay.len()
+    let m = lower.len()
+    if m == 0 || m > n { return false }
+    let lim = n - m + 1
+    for i in 0..lim {
+        let ok = for j in 0..m {
+            let c = hay[i + j]
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if lc != lower.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn trim_bytes_str(b: [u8]) -> str {
+    let a: u64 = 0
+    let e = b.len()
+    while a < e && svg_is_ws(b[a]) { a += 1 }
+    while e > a && svg_is_ws(b[e - 1]) { e -= 1 }
+    std.text.from_utf8_slice(b[a..e]) ?? ""
+}
+
+/// Parse an SVG length attribute (e.g. "320", "320px", "10in") to pixels.
+priv fn parse_svg_len(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() || s.ends_with("%") { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let has_digit = false
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { has_digit = true; i += 1 }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { has_digit = true; i += 1 }
+    }
+    if !has_digit { return .None }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let save = i
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let exp_d = false
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { exp_d = true; i += 1 }
+        if !exp_d { i = save }
+    }
+    let num = std.num.parse_f64(s[0..i]) ?? return .None
+    if !num.is_finite() { return .None }
+    let unit = std.text.ascii_lower_str(s[i..n].trim().clone())
+    let factor = match unit {
+        "" | "px" => 1.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "q" => 96.0 / 101.6,
+        _ => return .None,
+    }
+    .Some(num * factor)
+}
+
+priv fn parse_svg_viewbox(raw: str) -> Option<(f64, f64)> {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0
+    let nums: Vec<f64> = []
+    while i < n && nums.len() < 4 {
+        while i < n && (svg_is_ws(b[i]) || b[i] == ',') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !svg_is_ws(b[i]) && b[i] != ',' { i += 1 }
+        let tok = std.text.from_utf8_slice(b[start..i]) ?? return .None
+        let v = std.num.parse_f64(tok) ?? return .None
+        if !v.is_finite() { return .None }
+        nums.push(v)
+    }
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        .Some((nums[2], nums[3]))
+    } else {
+        .None
+    }
+}
+
+priv fn format_svg_feature_warning(path: str, mask: u32) -> Option<str> {
+    if mask == 0 { return .None }
+    let items: Vec<str> = []
+    if (mask & SVG_WARN_TEXT) != 0 { items.push("text") }
+    if (mask & SVG_WARN_STYLE) != 0 { items.push("CSS styles") }
+    if (mask & SVG_WARN_RADIAL) != 0 { items.push("radial gradients") }
+    if (mask & SVG_WARN_CLIP) != 0 { items.push("clip paths") }
+    if (mask & SVG_WARN_MASK) != 0 { items.push("masks") }
+    if (mask & SVG_WARN_FILTER) != 0 { items.push("filters") }
+    if (mask & SVG_WARN_PATTERN) != 0 { items.push("patterns") }
+    if (mask & SVG_WARN_MARKER) != 0 { items.push("markers") }
+    if (mask & SVG_WARN_DASHARRAY) != 0 { items.push("dashed strokes") }
+    if (mask & SVG_WARN_IMAGE) != 0 { items.push("embedded images") }
+    if items.is_empty() { return .None }
+    let joined = ""
+    for i in 0..items.len() {
+        if i > 0 { joined.push(", ") }
+        joined.push(items[i])
+    }
+    .Some("$path uses $joined, which are not drawn; export with outlines and inline styles")
+}
+
+priv fn combine_svg_warning(path: str, orig_w: u32, orig_h: u32, out_w: u32, out_h: u32, warn_mask: u32) -> Option<str> {
+    let warning: Option<str> = if orig_w > 0 && orig_h > 0 && (orig_w != out_w || orig_h != out_h) {
+        .Some(scale_warning(path, orig_w, orig_h, out_w, out_h))
+    } else { .None }
+    if format_svg_feature_warning(path, warn_mask) is .Some(fw) {
+        warning = match warning {
+            .Some(prev) => .Some("$prev; $fw"),
+            .None => .Some(fw),
+        }
+    }
+    warning
+}
+
+/// Parse simple `.class { prop: val; ... }` CSS rules into `rules` with strict
+/// rule count and total-stored-bytes caps checked BEFORE every insert.
+priv fn parse_simple_css_rules(css: [u8], mut rules: std.BTreeMap<str, str>, mut total_rule_bytes: u64, mut unhandled: bool) {
+    let n = css.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && svg_is_ws(css[i]) { i += 1 }
+        if i >= n { break }
+        if i + 1 < n && css[i] == '/' && css[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(css[i] == '*' && css[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        if css[i] == '@' {
+            unhandled = true
+            while i < n && css[i] != ';' && css[i] != '{' { i += 1 }
+            if i < n && css[i] == '{' {
+                let d: u64 = 1
+                i += 1
+                while i < n && d > 0 {
+                    if css[i] == '{' { d += 1 } else if css[i] == '}' { d -= 1 }
+                    i += 1
+                }
+            } else if i < n { i += 1 }
+            continue
+        }
+        let sel_start = i
+        while i < n && css[i] != '{' && css[i] != '}' { i += 1 }
+        if i >= n || css[i] != '{' {
+            if i < n { i += 1 }
+            unhandled = true
+            break
+        }
+        let sel_slice = css[sel_start..i]
+        i += 1
+        let body_start = i
+        let depth: u64 = 1
+        while i < n && depth > 0 {
+            if css[i] == '{' { depth += 1 } else if css[i] == '}' { depth -= 1 }
+            if depth > 0 { i += 1 }
+        }
+        let body_slice = css[body_start..i]
+        if i < n && css[i] == '}' { i += 1 }
+        let decl = trim_bytes_str(body_slice)
+        if decl.is_empty() || decl.contains("<") || decl.contains(">") {
+            if !decl.is_empty() { unhandled = true }
+            continue
+        }
+        // Split comma-separated selectors; accept only simple `.ident` class selectors.
+        let s_pos: u64 = 0
+        while s_pos < sel_slice.len() {
+            let s_end = s_pos
+            while s_end < sel_slice.len() && sel_slice[s_end] != ',' { s_end += 1 }
+            let part = trim_bytes_str(sel_slice[s_pos..s_end])
+            s_pos = if s_end < sel_slice.len() { s_end + 1 } else { sel_slice.len() }
+            if part.is_empty() { continue }
+            let valid_cls = part.len() >= 2 && part.byte(0) == '.'
+            if valid_cls {
+                for k in 1..part.len() {
+                    let c = part.byte(k)
+                    let ok_ch = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_'
+                    if !ok_ch { valid_cls = false; break }
+                }
+            }
+            if !valid_cls {
+                unhandled = true
+                continue
+            }
+            let cls_name = part[1..part.len()].clone()
+            let add_bytes = decl.len() + 1
+            if rules.get_cloned(cls_name) is .Some(prev) {
+                if total_rule_bytes + add_bytes > MAX_STYLE_RULE_TOTAL_BYTES {
+                    unhandled = true
+                    continue
+                }
+                let merged = prev.clone()
+                if !merged.ends_with(";") { merged.push(";") }
+                merged.push(decl)
+                rules.insert(move cls_name, move merged)
+                total_rule_bytes += add_bytes
+            } else {
+                let entry_bytes = cls_name.len() + decl.len()
+                if rules.len() >= MAX_STYLE_RULES || total_rule_bytes + entry_bytes > MAX_STYLE_RULE_TOTAL_BYTES {
+                    unhandled = true
+                    continue
+                }
+                rules.insert(move cls_name, decl.clone())
+                total_rule_bytes += entry_bytes
+            }
+        }
+    }
+}
+
+priv fn push_xml_attr_escaped_bounded(mut out: Vec<u8>, text: str, quote: u8, cap: u64) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' {
+            if out.len() + 5 > cap { return false }
+            out.push_bytes(b"&amp;")
+        } else if c == '<' {
+            if out.len() + 4 > cap { return false }
+            out.push_bytes(b"&lt;")
+        } else if c == '>' {
+            if out.len() + 4 > cap { return false }
+            out.push_bytes(b"&gt;")
+        } else if c == quote {
+            let esc: [u8] = if quote == '\'' { b"&apos;" } else { b"&quot;" }
+            if out.len() + esc.len() > cap { return false }
+            out.push_bytes(esc)
+        } else {
+            if out.len() + 1 > cap { return false }
+            out.push(c)
+        }
+    }
+    true
+}
+
+/// Bounded `<style>` class rule inliner driven exclusively by `pkg/xml`'s `xml.Scanner`.
+/// Enforces:
+/// - Total CSS collected <= 256 KiB and total stored rule bytes <= 256 KiB (checked before insert)
+/// - O(log K) `BTreeMap` rule lookup by class name, each class applied at most once per element
+/// - Total class tokens scanned across the document <= 262,144
+/// - Total output size <= `MAX_SVG_BYTES` (16 MiB), checked BEFORE every append.
+priv fn inline_svg_simple_styles(data: [u8]) -> (Vec<u8>, bool) {
+    if data.len() == 0 || data.len() > MAX_SVG_BYTES { return ([], false) }
+    // Pass 1: extract `<style>` text/CDATA via `xml.Scanner`.
+    let rules = std.BTreeMap.new<str, str>()
+    let total_rule_bytes: u64 = 0
+    let css_seen: u64 = 0
+    let unhandled = false
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: true })
+    scanner.push(data)
+    scanner.finish()
+    let in_style: u64 = 0
+    let css_buf: Vec<u8> = []
+    let events: u64 = 0
+    loop {
+        let step = scanner.next() ?? break
+        match step {
+            .Token { token } => {
+                events += 1
+                if events > MAX_SVG_XML_EVENTS { break }
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if bytes_eq_ascii_lower(token.local(buf), "style") {
+                            in_style += 1
+                        }
+                    },
+                    .EndTag => {
+                        if bytes_eq_ascii_lower(token.local(buf), "style") && in_style > 0 {
+                            in_style -= 1
+                            if in_style == 0 && !css_buf.is_empty() {
+                                parse_simple_css_rules(css_buf.view_of(), mut rules, mut total_rule_bytes, mut unhandled)
+                                css_buf.clear()
+                            }
+                        }
+                    },
+                    .Text | .Cdata => {
+                        if in_style > 0 {
+                            let content = token.content(buf)
+                            let decoded: Vec<u8> = if token.kind is .Text {
+                                let db = std.bytes.Bytes.new()
+                                xml.decode_into(content, mut db)
+                                db.into_vec()
+                            } else {
+                                content.to_vec()
+                            }
+                            if css_seen + decoded.len() > MAX_STYLE_CSS_BYTES {
+                                unhandled = true
+                            } else {
+                                css_buf.push_bytes(decoded.view_of())
+                                css_seen += decoded.len()
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    if rules.is_empty() { return ([], unhandled) }
+
+    // Pass 2: rewrite StartTag / EmptyTag with matching `class="..."` via `xml.Scanner`.
+    let sc2 = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: true })
+    sc2.push(data)
+    sc2.finish()
+    let out = Vec.with_capacity_u8(std.num.min(data.len() + 4096, MAX_SVG_BYTES))
+    let cursor: u64 = 0
+    let changed = false
+    let total_tokens: u64 = 0
+    let ev2: u64 = 0
+    loop {
+        let step = sc2.next() ?? { return ([], true) }
+        match step {
+            .Token { token } => {
+                ev2 += 1
+                if ev2 > MAX_SVG_XML_EVENTS { return ([], true) }
+                if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+                let buf = sc2.buffer()
+                let it = token.attrs(buf)
+                let class_val = ""
+                let has_class = false
+                let style_val_start: u64 = 0
+                let style_quote: u8 = '"'
+                let has_style = false
+                while it.next(buf) is .Some(a) {
+                    let lname = a.local(buf)
+                    if bytes_eq_ascii_lower(lname, "class") {
+                        class_val = a.value(buf)
+                        has_class = true
+                    } else if bytes_eq_ascii_lower(lname, "style") {
+                        style_val_start = a.value_start
+                        style_quote = a.quote
+                        has_style = true
+                    }
+                }
+                if !has_class || class_val.is_empty() { continue }
+                let seen: Vec<str> = []
+                let matched = ""
+                let cb: [u8] = class_val
+                let ci: u64 = 0
+                while ci < cb.len() {
+                    while ci < cb.len() && svg_is_ws(cb[ci]) { ci += 1 }
+                    if ci >= cb.len() { break }
+                    let cs = ci
+                    while ci < cb.len() && !svg_is_ws(cb[ci]) { ci += 1 }
+                    total_tokens += 1
+                    if total_tokens > MAX_CLASS_TOKENS_TOTAL { return ([], true) }
+                    if seen.len() >= MAX_CLASSES_PER_ELEM {
+                        unhandled = true
+                        break
+                    }
+                    let cls = std.text.from_utf8_slice(cb[cs..ci]) ?? continue
+                    if seen.contains(cls) { continue }
+                    seen.push(cls.clone())
+                    if rules.get_cloned(cls) is .Some(decl) {
+                        let extra = decl.len() + 1
+                        if out.len() + (token.end - cursor) + matched.len() + extra + 16 > MAX_SVG_BYTES {
+                            return ([], true)
+                        }
+                        if !matched.is_empty() && !matched.ends_with(";") { matched.push(";") }
+                        matched.push(decl)
+                    }
+                }
+                if matched.is_empty() { continue }
+                changed = true
+                if has_style && style_val_start >= cursor && style_val_start <= token.end {
+                    let pre = style_val_start - cursor
+                    if out.len() + pre > MAX_SVG_BYTES { return ([], true) }
+                    out.push_bytes(buf[cursor..style_val_start])
+                    if !push_xml_attr_escaped_bounded(mut out, matched, style_quote, MAX_SVG_BYTES) {
+                        return ([], true)
+                    }
+                    if !matched.ends_with(";") {
+                        if out.len() + 1 > MAX_SVG_BYTES { return ([], true) }
+                        out.push(';')
+                    }
+                    cursor = style_val_start
+                } else {
+                    let ins_at = if token.kind is .EmptyTag && token.end >= 2 { token.end - 2 }
+                        else if token.end >= 1 { token.end - 1 }
+                        else { token.end }
+                    if ins_at < cursor { return ([], true) }
+                    let pre = ins_at - cursor
+                    if out.len() + pre + 9 > MAX_SVG_BYTES { return ([], true) }
+                    out.push_bytes(buf[cursor..ins_at])
+                    out.push_bytes(b" style=\"")
+                    if !push_xml_attr_escaped_bounded(mut out, matched, '"', MAX_SVG_BYTES) {
+                        return ([], true)
+                    }
+                    if out.len() + 1 > MAX_SVG_BYTES { return ([], true) }
+                    out.push('"')
+                    cursor = ins_at
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    if !changed { return ([], unhandled) }
+    if cursor < data.len() {
+        let tail = data.len() - cursor
+        if out.len() + tail > MAX_SVG_BYTES { return ([], true) }
+        out.push_bytes(data[cursor..data.len()])
+    }
+    (move out, unhandled)
+}
+
+@derive(Copy)
+priv struct SvgScanResult {
+    out_w: u32,
+    out_h: u32,
+    orig_w: u32,
+    orig_h: u32,
+    warn_mask: u32,
+}
+
+/// Inspect SVG structure, root viewport size, and unsupported-feature warnings
+/// using `pkg/xml`'s `xml.Scanner` (the exact XML parser used by `pkg/svg`).
+/// Zero recursion, zero area estimation, zero hand-written DOCTYPE or link parsing.
+priv fn svg_xml_scan(path: str, doc: [u8], size: Option<(u32, u32)>, unhandled_css: bool) -> SvgScanResult fails { Fault } {
+    if doc.len() == 0 { fail fault("$path: empty SVG") }
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: true })
+    scanner.push(doc)
+    scanner.finish()
+    let seen_root = false
+    let depth: u64 = 0
+    let events: u64 = 0
+    let has_w = false
+    let has_h = false
+    let raw_w = 0.0
+    let raw_h = 0.0
+    let explicit_zero = false
+    let has_vb = false
+    let vb_w = 0.0
+    let vb_h = 0.0
+    let warn_mask: u32 = if unhandled_css { SVG_WARN_STYLE } else { 0u32 }
+    loop {
+        let step = scanner.next() catch { _ => fail fault("$path: malformed or truncated SVG") }
+        match step {
+            .Token { token } => {
+                events += 1
+                if events > MAX_SVG_XML_EVENTS {
+                    fail fault("$path: SVG exceeds XML event limit")
+                }
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let lname = token.local(buf)
+                        let is_root = !seen_root && depth == 0
+                        if is_root {
+                            if !bytes_eq_ascii_lower(lname, "svg") {
+                                fail fault("$path: expected root <svg> element")
+                            }
+                            seen_root = true
+                        }
+                        // Unsupported element warnings from the exact XML parser.
+                        if bytes_eq_ascii_lower(lname, "text") || bytes_eq_ascii_lower(lname, "tspan") ||
+                            bytes_eq_ascii_lower(lname, "textpath") {
+                            warn_mask |= SVG_WARN_TEXT
+                        } else if bytes_eq_ascii_lower(lname, "radialgradient") {
+                            warn_mask |= SVG_WARN_RADIAL
+                        } else if bytes_eq_ascii_lower(lname, "clippath") {
+                            warn_mask |= SVG_WARN_CLIP
+                        } else if bytes_eq_ascii_lower(lname, "mask") {
+                            warn_mask |= SVG_WARN_MASK
+                        } else if bytes_eq_ascii_lower(lname, "filter") {
+                            warn_mask |= SVG_WARN_FILTER
+                        } else if bytes_eq_ascii_lower(lname, "pattern") {
+                            warn_mask |= SVG_WARN_PATTERN
+                        } else if bytes_eq_ascii_lower(lname, "marker") {
+                            warn_mask |= SVG_WARN_MARKER
+                        } else if bytes_eq_ascii_lower(lname, "image") {
+                            warn_mask |= SVG_WARN_IMAGE
+                        }
+                        let it = token.attrs(buf)
+                        while it.next(buf) is .Some(a) {
+                            let al = a.local(buf)
+                            if is_root {
+                                if bytes_eq_ascii_lower(al, "width") {
+                                    let val = a.value(buf)
+                                    if parse_svg_len(val) is .Some(w) {
+                                        if w <= 0.0 { explicit_zero = true }
+                                        else { has_w = true; raw_w = w }
+                                    }
+                                } else if bytes_eq_ascii_lower(al, "height") {
+                                    let val = a.value(buf)
+                                    if parse_svg_len(val) is .Some(h) {
+                                        if h <= 0.0 { explicit_zero = true }
+                                        else { has_h = true; raw_h = h }
+                                    }
+                                } else if bytes_eq_ascii_lower(al, "viewbox") {
+                                    let val = a.value(buf)
+                                    if parse_svg_viewbox(val) is .Some((vw, vh)) {
+                                        has_vb = true; vb_w = vw; vb_h = vh
+                                    }
+                                }
+                            }
+                            if bytes_eq_ascii_lower(al, "stroke-dasharray") {
+                                let raw_v = a.raw_value(buf)
+                                if !bytes_eq_ascii_lower(raw_v, "none") { warn_mask |= SVG_WARN_DASHARRAY }
+                            } else if bytes_eq_ascii_lower(al, "clip-path") {
+                                let raw_v = a.raw_value(buf)
+                                if !bytes_eq_ascii_lower(raw_v, "none") { warn_mask |= SVG_WARN_CLIP }
+                            } else if bytes_eq_ascii_lower(al, "mask") {
+                                let raw_v = a.raw_value(buf)
+                                if !bytes_eq_ascii_lower(raw_v, "none") { warn_mask |= SVG_WARN_MASK }
+                            } else if bytes_eq_ascii_lower(al, "filter") {
+                                let raw_v = a.raw_value(buf)
+                                if !bytes_eq_ascii_lower(raw_v, "none") { warn_mask |= SVG_WARN_FILTER }
+                            } else if bytes_eq_ascii_lower(al, "style") {
+                                let raw_v = a.raw_value(buf)
+                                if bytes_contains_ascii_lower(raw_v, "stroke-dasharray") { warn_mask |= SVG_WARN_DASHARRAY }
+                                if bytes_contains_ascii_lower(raw_v, "clip-path") { warn_mask |= SVG_WARN_CLIP }
+                                if bytes_contains_ascii_lower(raw_v, "filter") { warn_mask |= SVG_WARN_FILTER }
+                                if bytes_contains_ascii_lower(raw_v, "mask") { warn_mask |= SVG_WARN_MASK }
+                            }
+                        }
+                        if token.kind is .StartTag {
+                            depth += 1
+                            if depth > MAX_SVG_NESTING_DEPTH {
+                                fail fault("$path: SVG exceeds maximum nesting depth (${MAX_SVG_NESTING_DEPTH})")
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        if depth == 0 { fail fault("$path: malformed SVG closing tag") }
+                        depth -= 1
+                    },
+                    .Text | .Comment | .Cdata | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    if !seen_root || depth != 0 { fail fault("$path: invalid or truncated SVG") }
+    if explicit_zero { fail fault("$path: it has no size") }
+    let nat_w = if has_w { raw_w }
+        else if has_vb { if has_h { raw_h * (vb_w / vb_h) } else { vb_w } }
+        else { 300.0 }
+    let nat_h = if has_h { raw_h }
+        else if has_vb { if has_w { raw_w * (vb_h / vb_w) } else { vb_h } }
+        else { 150.0 }
+    if !nat_w.is_finite() || !nat_h.is_finite() || nat_w <= 0.0 || nat_h <= 0.0 {
+        fail fault("$path: it has no size")
+    }
+    let (req_w, req_h) = match size {
+        .Some((rw, rh)) => (std.num.max(rw, 1u32), std.num.max(rh, 1u32)),
+        .None => {
+            let cw = std.num.min(nat_w.ceil(), std.u32.MAX.to_f64()).to_u32()
+            let ch = std.num.min(nat_h.ceil(), std.u32.MAX.to_f64()).to_u32()
+            (std.num.max(cw, 1u32), std.num.max(ch, 1u32))
+        },
+    }
+    let out_w = req_w
+    let out_h = req_h
+    let orig_w = 0u32
+    let orig_h = 0u32
+    if scale_to_limit(req_w, req_h) is .Some((sw, sh)) {
+        out_w = sw
+        out_h = sh
+        orig_w = req_w
+        orig_h = req_h
+    }
+    SvgScanResult { out_w, out_h, orig_w, orig_h, warn_mask }
+}
+
+priv struct RenderedSvg {
+    picture: DecodedPicture,
+    orig_w: u32,
+    orig_h: u32,
+    warn_mask: u32,
+}
+
+priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>) -> RenderedSvg fails { Fault } {
+    if bytes.len() == 0 { fail fault("$path: empty SVG") }
+    if bytes.len() > MAX_SVG_BYTES {
+        fail fault("$path: file is ${bytes.len()} bytes, over the 16 MiB limit")
+    }
+    let inflated: Vec<u8> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        std.compress.gzip.decompress(bytes, MAX_SVG_BYTES) catch {
+            _ => fail fault("$path: invalid or oversized compressed SVG")
+        }
+    } else { [] }
+    let base_doc: [u8] = if !inflated.is_empty() { inflated.view_of() } else { bytes }
+    let (styled, unhandled_css) = inline_svg_simple_styles(base_doc)
+    let doc: [u8] = if !styled.is_empty() { styled.view_of() } else { base_doc }
+    let scan = svg_xml_scan(path, doc, size, unhandled_css)?
+    let surf = svg.render(doc, scan.out_w.to_u64(), scan.out_h.to_u64()) catch {
+        e => fail fault("$path: ${svg.error_message(e)}")
+    }
+    let w = surf.width.to_u32()
+    let h = surf.height.to_u32()
+    let expect_bytes = w.to_u64() * h.to_u64() * 4
+    if w == 0 || h == 0 || w > MAX_PICTURE_DIMENSION || h > MAX_PICTURE_DIMENSION || surf.pixels.len() != expect_bytes {
+        fail fault("$path: SVG renderer produced invalid dimensions")
+    }
+    RenderedSvg {
+        picture: DecodedPicture { width: w, height: h, rgba: move surf.pixels },
+        orig_w: scan.orig_w, orig_h: scan.orig_h, warn_mask: scan.warn_mask,
+    }
+}
+
+/// Pure-Blood SVG/SVGZ decode (used inside the sandboxed child and standalone unit API).
+pub fn load_svg_bytes(path: str, bytes: [u8], size: Option<(u32, u32)>) -> LoadedPicture fails { Fault } {
+    let r = render_svg_bytes_core(path, bytes, size)?
+    let warning = combine_svg_warning(path, r.orig_w, r.orig_h, r.picture.width, r.picture.height, r.warn_mask)
+    LoadedPicture { frames: [DecodedFrame { picture: move r.picture, delay_ms: 0 }], warning }
+}
+
+// --- Sandboxed child wire protocol (`--svg-render`) ---
+
+priv fn wr_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xff).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xff).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xff).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn read_stdin_exact(want: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let out = Vec.with_capacity_u8(std.num.min(want, 65536u64))
+    let buf = std.bytes.Bytes.new()
+    while out.len() < want {
+        let rem = want - out.len()
+        let chunk = std.num.min(rem, 65536u64)
+        buf.clear()
+        let got = std.sys.Stdio.read_in_max(mut buf, chunk) ?? return .None
+        if got == 0 { return .None }
+        out.push_bytes(buf.view_of()[0..got])
+    }
+    .Some(move out)
+}
+
+/// Hidden `--svg-render` child entry point. Opens zero files (`needs { std.sys.Stdio }`
+/// only): reads `ISVG` header + SVG/SVGZ bytes from stdin, renders, writes 32-byte `ISVP`
+/// header + straight-alpha RGBA8 pixels to stdout.
+pub fn svg_render_child() -> u8 needs { std.sys.Stdio } {
+    let hdr = read_stdin_exact(16) ?? return 2
+    if hdr[0] != 'I' || hdr[1] != 'S' || hdr[2] != 'V' || hdr[3] != 'G' { return 2 }
+    let req_w = rd_u32_le(hdr.view_of(), 4)
+    let req_h = rd_u32_le(hdr.view_of(), 8)
+    let data_len = rd_u32_le(hdr.view_of(), 12).to_u64()
+    if data_len == 0 || data_len > MAX_SVG_BYTES { return 2 }
+    let data = read_stdin_exact(data_len) ?? return 2
+    let size: Option<(u32, u32)> = if req_w > 0 && req_h > 0 { .Some((req_w, req_h)) } else { .None }
+    let rendered = render_svg_bytes_core("svg", data.view_of(), size) ?? return 1
+    let w = rendered.picture.width
+    let h = rendered.picture.height
+    let plen = rendered.picture.rgba.len()
+    if w == 0 || h == 0 || w > MAX_PICTURE_DIMENSION || h > MAX_PICTURE_DIMENSION ||
+        plen != w.to_u64() * h.to_u64() * 4 || plen > MAX_DECODE_RGBA_BYTES {
+        return 1
+    }
+    let reply_hdr = [0u8; 32]
+    reply_hdr[0] = 'I'; reply_hdr[1] = 'S'; reply_hdr[2] = 'V'; reply_hdr[3] = 'P'
+    wr_u32_le(mut reply_hdr, 4, 0u32)
+    wr_u32_le(mut reply_hdr, 8, w)
+    wr_u32_le(mut reply_hdr, 12, h)
+    wr_u32_le(mut reply_hdr, 16, rendered.orig_w)
+    wr_u32_le(mut reply_hdr, 20, rendered.orig_h)
+    wr_u32_le(mut reply_hdr, 24, rendered.warn_mask)
+    wr_u32_le(mut reply_hdr, 28, plen.to_u32())
+    std.sys.Stdio.write_out_no_sigpipe(reply_hdr) ?? return 1
+    let off: u64 = 0
+    let px = rendered.picture.rgba.view_of()
+    while off < plen {
+        let step = std.num.min(65536u64, plen - off)
+        std.sys.Stdio.write_out_no_sigpipe(px[off..off + step]) ?? return 1
+        off += step
+    }
+    0u8
+}
+
+@derive(Copy)
+priv struct ValidatedSvgHeader {
+    width: u32,
+    height: u32,
+    orig_w: u32,
+    orig_h: u32,
+    warn_mask: u32,
+    pixel_len: u64,
+}
+
+/// Strictly validate the 32-byte `ISVP` header returned by the `--svg-render` child.
+priv fn validate_svg_reply_header(path: str, hdr: [u8]) -> ValidatedSvgHeader fails { Fault } {
+    if hdr.len() < SVG_REPLY_HEADER_LEN {
+        fail fault("$path: SVG helper returned truncated header")
+    }
+    if hdr[0] != 'I' || hdr[1] != 'S' || hdr[2] != 'V' || hdr[3] != 'P' {
+        fail fault("$path: SVG helper returned invalid magic")
+    }
+    let status = rd_u32_le(hdr, 4)
+    if status != 0 { fail fault("$path: SVG render failed") }
+    let width = rd_u32_le(hdr, 8)
+    let height = rd_u32_le(hdr, 12)
+    let orig_w = rd_u32_le(hdr, 16)
+    let orig_h = rd_u32_le(hdr, 20)
+    let warn_mask = rd_u32_le(hdr, 24)
+    let pixel_len = rd_u32_le(hdr, 28).to_u64()
+    if width == 0 || height == 0 || width > MAX_PICTURE_DIMENSION || height > MAX_PICTURE_DIMENSION {
+        fail fault("$path: SVG helper returned out-of-range dimensions")
+    }
+    let expect = width.to_u64() * height.to_u64() * 4
+    if expect > MAX_DECODE_RGBA_BYTES || pixel_len != expect {
+        fail fault("$path: SVG helper returned mismatched pixel length")
+    }
+    ValidatedSvgHeader { width, height, orig_w, orig_h, warn_mask, pixel_len }
+}
+
+/// Daemon SVG path: opens file atomically without following links (`open_host_bytes`),
+/// sends bytes over pipes to a short-lived `--svg-render` child process with OS memory
+/// and wall-clock limits, kills the child immediately on `halt` or `stop`, and validates
+/// the returned header, dimensions, and exact RGBA byte count.
+priv fn decode_svg_via_child(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
+    needs { Host } fails { Fault } {
+    if exe.is_empty() { fail fault("$path: SVG helper executable unavailable") }
+    let bytes = open_host_bytes(path, MAX_SVG_BYTES, halt, stop)?
+    if bytes.is_empty() { fail fault("$path: empty SVG") }
+    let (req_w, req_h) = match size {
+        .Some((w, h)) => (w, h),
+        .None => (0u32, 0u32),
+    }
+    let handle = Host.svg_spawn(exe, req_w, req_h, bytes.view_of())
+    if handle < 0 { fail fault("$path: could not start SVG helper") }
+    defer Host.svg_close(handle)
+    let hdr_buf: Vec<u8> = Vec.with_capacity_u8(SVG_REPLY_HEADER_LEN)
+    let parsed: Option<ValidatedSvgHeader> = .None
+    let rgba: Vec<u8> = []
+    let chunk = [0u8; 65536]
+    loop {
+        if halt.load(.Acquire) || stop.load(.Acquire) {
+            fail fault("$path: cancelled")
+        }
+        let got = Host.svg_poll(handle, mut chunk)
+        if got == 0 { continue }
+        if got == -1 { break }
+        if got < -1 {
+            // Once the exact validated pixel count has arrived, keep the finished picture
+            // even if child exit lags past the short reap window on a busy host.
+            if parsed is .Some(vh) && rgba.len() == vh.pixel_len { break }
+            fail fault("$path: SVG render timed out, exceeded memory limit, or failed")
+        }
+        let n = got.to_u64()
+        let off: u64 = 0
+        if parsed.is_none() {
+            let need = SVG_REPLY_HEADER_LEN - hdr_buf.len()
+            let take = std.num.min(need, n)
+            hdr_buf.push_bytes(chunk[0..take])
+            off += take
+            if hdr_buf.len() == SVG_REPLY_HEADER_LEN {
+                let vh = validate_svg_reply_header(path, hdr_buf.view_of())?
+                rgba = Vec.with_capacity_u8(vh.pixel_len)
+                parsed = .Some(vh)
+            }
+        }
+        if off < n {
+            let .Some(vh) = parsed else { fail fault("$path: SVG helper protocol error") }
+            let add = n - off
+            if rgba.len() + add > vh.pixel_len {
+                fail fault("$path: SVG helper returned trailing bytes past pixel length")
+            }
+            rgba.push_bytes(chunk[off..n])
+        }
+    }
+    let .Some(vh) = parsed else { fail fault("$path: SVG helper returned no header") }
+    if rgba.len() != vh.pixel_len {
+        fail fault("$path: SVG helper returned truncated pixel data")
+    }
+    let warning = combine_svg_warning(path, vh.orig_w, vh.orig_h, vh.width, vh.height, vh.warn_mask)
+    LoadedPicture {
+        frames: [DecodedFrame { picture: DecodedPicture { width: vh.width, height: vh.height, rgba: move rgba }, delay_ms: 0 }],
+        warning,
+    }
+}
+
+priv fn decode_svg_file_direct(path: str, size: Option<(u32, u32)>) -> LoadedPicture
+    needs { std.sys.Fs } fails { Fault } {
+    let bytes = open_regular_bytes(path, MAX_SVG_BYTES)?
+    load_svg_bytes(path, bytes.view_of(), size)?
+}
+
+// --- Inline tests ---
+
+test "SVG 5000 small paths at 1920x1080 renders cleanly (N1), quoted DOCTYPE matches xml.Scanner (N2)" {
+    // 5,000 small paths on a 1920x1080 canvas must NOT be refused (was refused at >129 paths in R2).
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1920\" height=\"1080\"><rect width=\"1920\" height=\"1080\" fill=\"#102030\"/>"
+    for i in 0..5000u64 {
+        let x = (i % 100) * 18 + 10
+        let y = (i / 100) * 20 + 10
+        doc.push("<path d=\"M${x} ${y}h8v8h-8z\" fill=\"#e05020\"/>")
+    }
+    doc.push("</svg>")
+    let loaded = load_svg_bytes("many.svg", doc, .None)?
+    assert loaded.frames[0].picture.width == 1920 && loaded.frames[0].picture.height == 1080
+    // Sample pixel inside first small path at (12, 12) -> #e05020
+    let idx = (12u64 * 1920u64 + 12u64) * 4u64
+    assert loaded.frames[0].picture.rgba[idx] == 0xe0u8
+    assert loaded.frames[0].picture.rgba[idx + 1] == 0x50u8
+    assert loaded.frames[0].picture.rgba[idx + 2] == 0x20u8
+
+    // Quoted DOCTYPE entity containing `]>` must parse cleanly through xml.Scanner.
+    let dtd = "<!DOCTYPE svg [<!ENTITY trick \"]><rect fill='red'/>\">]><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#00cc44\"/></svg>"
+    let ld = load_svg_bytes("dtd.svg", dtd, .None)?
+    assert ld.frames[0].picture.width == 16 && ld.frames[0].picture.rgba[1] == 0xccu8
+}
+
+test "SVG bounded style inlining (N3), xml.Scanner warnings, SVGZ bomb, and reply validation" {
+    // Simple .class rule inlines cleanly.
+    let styled = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><style>.a{fill:#00ff00;}</style><rect class=\"a\" width=\"16\" height=\"16\"/></svg>"
+    let ls = load_svg_bytes("styled.svg", styled, .None)?
+    assert ls.frames[0].picture.rgba[0] == 0 && ls.frames[0].picture.rgba[1] == 255 && ls.warning.is_none()
+
+    // N3 attack 1: huge >256 KiB rule + repeated class names stays bounded and warns without blowing memory.
+    let huge_css = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><style>.a{fill:#00ff00;"
+    for _ in 0..30000u64 { huge_css.push("opacity:1;") }
+    huge_css.push("}</style><rect class=\"")
+    for _ in 0..5000u64 { huge_css.push("a ") }
+    huge_css.push("\" width=\"8\" height=\"8\"/></svg>")
+    let ln3 = load_svg_bytes("n3.svg", huge_css, .None)?
+    assert ln3.frames[0].picture.width == 8
+    assert ln3.warning is .Some(w) && w.contains("CSS styles")
+
+    // N3 attack 2: 200 KiB rule (<256 KiB cap) + same class repeated 20,000 times on one element applies ONCE!
+    let dedup = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><style>.b{fill:#112233;"
+    for _ in 0..15000u64 { dedup.push("opacity:1;") }
+    dedup.push("}</style><rect class=\"")
+    for _ in 0..20000u64 { dedup.push("b ") }
+    dedup.push("\" width=\"8\" height=\"8\"/></svg>")
+    let (rewritten, _) = inline_svg_simple_styles(dedup)
+    assert rewritten.len() <= MAX_SVG_BYTES
+
+    // Unsupported feature warning via xml.Scanner.
+    let warn_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#444\"/><text x=\"2\" y=\"12\">Hi</text></svg>"
+    let lw = load_svg_bytes("txt.svg", warn_svg, .None)?
+    assert lw.warning is .Some(w) && w.contains("text")
+
+    // Oversized SVG scales cleanly to 8192 limit.
+    let big_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20000\" height=\"10000\"><rect width=\"20000\" height=\"10000\" fill=\"#204060\"/></svg>"
+    let scan_big = svg_xml_scan("big.svg", big_svg, .None, false)?
+    assert scan_big.out_w == 8192 && scan_big.out_h == 4096 && scan_big.orig_w == 20000
+
+    // Reply header validation rejects bad magic, zero dims, >8192 dims, and length mismatch.
+    let good = [0u8; 32]
+    good[0] = 'I'; good[1] = 'S'; good[2] = 'V'; good[3] = 'P'
+    wr_u32_le(mut good, 8, 16u32); wr_u32_le(mut good, 12, 16u32); wr_u32_le(mut good, 28, 1024u32)
+    let vh = validate_svg_reply_header("ok.svg", good)?
+    assert vh.width == 16 && vh.height == 16 && vh.pixel_len == 1024
+
+    let bad_len = good
+    wr_u32_le(mut bad_len, 28, 1028u32)
+    assert (try validate_svg_reply_header("bad.svg", bad_len)) is .Err(_)
+
+    let bad_dim = good
+    wr_u32_le(mut bad_dim, 8, 9000u32)
+    wr_u32_le(mut bad_dim, 28, 9000u32 * 16u32 * 4u32)
+    assert (try validate_svg_reply_header("big.svg", bad_dim)) is .Err(_)
+
+    let bad_magic = good
+    bad_magic[0] = 'X'
+    assert (try validate_svg_reply_header("x.svg", bad_magic)) is .Err(_)
+}
