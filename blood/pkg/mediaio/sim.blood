@@ -31,6 +31,7 @@ priv struct Access { priv node: u64, priv writable: bool }
 priv struct Disk {
     priv issuer: File.Issuer
     priv handles: std.SlotMap<Access>
+    priv dirs: std.SlotMap<str>
     priv files: Vec<Inode> = []
     priv faults: Faults = Faults {}
 }
@@ -59,6 +60,23 @@ priv fn access(mut disk: Disk, f: File) -> Access fails { Error } {
     let result = Access { node: a.node, writable: a.writable }
     tick(mut disk)?
     result
+}
+
+priv fn dir_key(parts: (u32, u32)) -> std.SlotMap.Key<str> fails { Error } {
+    let (slot, gen) = parts
+    let raw = (gen.to_u64() << 32) | slot.to_u64()
+    let .Some(k) = std.SlotMap.Key.from_raw<str>(raw) else { fail .InvalidHandle }
+    k
+}
+
+priv fn valid_leaf(name: str) fails { Error } {
+    if name.is_empty() || name == "." || name == ".."
+        || std.text.find_byte_in(name, 0, name.len(), 0) < name.len()
+        || std.text.find_byte_in(name, 0, name.len(), 47) < name.len() { fail .InvalidArg }
+}
+
+priv fn join_sim(dir: str, name: str) -> str {
+    if dir == "." { name.clone() } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
 }
 
 priv fn valid_path(path: str) fails { Error } {
@@ -151,7 +169,7 @@ priv fn entries(disk: Disk, path: str) -> Vec<DirEntry> fails { Error } {
 }
 
 priv fn new_store(issuer: File.Issuer) -> std.sync.Shared<std.sync.Mutex<Disk>> {
-    std.sync.Shared.new_mutex(Disk { issuer, handles: std.SlotMap.new<Access>() })
+    std.sync.Shared.new_mutex(Disk { issuer, handles: std.SlotMap.new<Access>(), dirs: std.SlotMap.new<str>() })
 }
 
 pub layer Sim: Storage, SimControl {
@@ -275,6 +293,78 @@ pub layer Sim: Storage, SimControl {
     }
     fn sync_dir(path: str) fails { Error } {
         store.with_mutex { mut s => tick(mut s)?; let _ = entries(s, path)? }
+    }
+    fn open_dir(path: str, _no_follow: bool) -> Dir fails { Error } {
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let _ = entries(s, path)?
+            let raw = s.dirs.insert(path.clone()).raw()
+            Dir.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn open_sub_dir(dir: Dir, name: str) -> Dir fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let .Some(base) = s.dirs.get_view(k) else { fail Error.InvalidHandle }
+            let child = join_sim(base, name)
+            let _ = entries(s, child)?
+            let raw = s.dirs.insert(child).raw()
+            Dir.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn list_dir_at(dir: Dir) -> Vec<DirEntry> fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let .Some(base) = s.dirs.get_view(k) else { fail Error.InvalidHandle }
+            entries(s, base)?
+        }
+    }
+    fn open_at(dir: Dir, name: str, options: OpenOptions) -> File fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            let .Some(base) = s.dirs.get_view(k) else { fail Error.InvalidHandle }
+            let target = join_sim(base, name)
+            sim_open(mut s, target, options)?
+        }
+    }
+    fn write_atomic_at(dir: Dir, name: str, data: [u8], file_mode: u32) fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            if file_mode > 0o777 { fail Error.InvalidArg }
+            let .Some(base) = s.dirs.get_view(k) else { fail Error.InvalidHandle }
+            let path = join_sim(base, name)
+            let node = Inode { path: path.clone() }
+            let _ = append_chunks(mut node, mut s.faults, 0, data)?
+            commit(mut node)
+            if lookup(s, path) is .Some(i) {
+                if !std.slice.any(s.handles.values_view(), |h| h.node == i) {
+                    s.files[i] = move node
+                    return
+                }
+                s.files[i].path = ""
+            }
+            s.files.push(move node)
+        }
+    }
+    fn sync_dir_handle(dir: Dir) fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            if s.dirs.get_view(k).is_none() { fail Error.InvalidHandle }
+        }
+    }
+    fn close_dir(move dir: Dir) fails { Error } {
+        let k = dir_key(dir.into_parts(issuer)?)?
+        store.with_mutex { mut s =>
+            if s.dirs.remove(k).is_none() { fail Error.InvalidHandle }
+            tick(mut s)?
+        }
     }
 }
 

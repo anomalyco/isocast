@@ -79,14 +79,120 @@ priv fn discover(os: str, cameras: bool, sound: bool, screens: bool) -> std.json
     result
 }
 
-priv fn refresh_inventory(mut s: Server) needs { Host, std.sys.Fs } {
-    let devices = discover(s.cfg.os, true, true, true)
-    let report = permission_report(s.cfg.os, "permissions", .Null) ?? .Null
+priv const INVENTORY_TTL_MS: u64 = 2000
+priv const INVENTORY_MAX_WAITERS: u64 = 16
+
+priv struct InventoryBus {
+    jobs: std.sync.Channel<str> = std.sync.Channel.new<str>(1),
+    done: std.sync.Channel<str> = std.sync.Channel.new<str>(1),
+}
+
+priv fn release_inventory(move bus: InventoryBus) {
+    let InventoryBus { jobs, done } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv struct InventoryWaiter { client: u64, req_id_json: str }
+priv struct InventoryCache {
+    updated_ms: u64 = 0,
+    inflight: bool = false,
+    want_refresh: bool = false,
+    worker_active: bool = false,
+    waiters: Vec<InventoryWaiter> = [],
+}
+
+priv fn inventory_snapshot(os: str) -> std.json.Value needs { Host, std.sys.Fs } {
+    let devices = discover(os, true, true, true)
+    let report = permission_report(os, "permissions", .Null) ?? .Null
     let fields: Vec<(str, std.json.Value)> = []
     for key in ["camera", "microphone", "screen_recording", "system_audio"] {
         fields.push((key.clone(), isocast.proto.string(isocast.proto.text(report, key, "unknown"))))
     }
-    s.ctl.snapshot.devices = assigned(devices, "permissions", isocast.proto.object(fields))
+    assigned(devices, "permissions", isocast.proto.object(fields))
+}
+
+priv fn apply_inventory(mut s: Server, next: std.json.Value, now_ms: u64) {
+    if next.is_object() {
+        let adapter = isocast.proto.get(s.ctl.snapshot.devices, "gpu_adapter")
+        let merged = if !adapter.is_null() && isocast.proto.get(next, "gpu_adapter").is_null() {
+            assigned(next, "gpu_adapter", adapter)
+        } else { next.clone() }
+        s.ctl.snapshot.devices = merged
+    }
+    s.inv.updated_ms = std.num.max(1u64, now_ms)
+}
+
+priv fn cached_devices_value(s: Server) -> std.json.Value {
+    if s.ctl.snapshot.devices.is_object() { return s.ctl.snapshot.devices.clone() }
+    std.json.Value.parse("{\"audio_apps\":[],\"audio_outputs\":[],\"cameras\":[],\"displays\":[],\"microphones\":[],\"windows\":[],\"notes\":[],\"permissions\":{\"camera\":\"unknown\",\"microphone\":\"unknown\",\"screen_recording\":\"unknown\",\"system_audio\":\"unknown\"}}") ?? .Null
+}
+
+priv fn inventory_worker(bus: InventoryBus, wake: reactor.Waker) needs { Host, std.sys.Fs, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(os) {
+        let value = inventory_snapshot(os)
+        let _ = bus.done.try_send(value.encode())
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn pump_inventory(mut s: Server, bus: InventoryBus) needs { Host } {
+    while bus.done.try_recv() is .Ok(encoded) {
+        let parsed = std.json.Value.parse(encoded) ?? .Null
+        apply_inventory(mut s, parsed, micros()/1000)
+        s.inv.inflight = false
+        let waiting = std.mem.replace(mut s.inv.waiters, [])
+        let value = cached_devices_value(s)
+        for w in waiting {
+            if !(s.clients.any { c => c.fd == w.client && !c.drop }) { continue }
+            let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+            queue(mut s, w.client, isocast.proto.success(req_id, value))
+        }
+    }
+    if s.inv.want_refresh && !s.inv.inflight {
+        if bus.jobs.try_send(s.cfg.os.clone()).is_ok() {
+            s.inv.inflight = true
+            s.inv.want_refresh = false
+        }
+    }
+}
+
+priv fn refresh_inventory(mut s: Server) needs { Host, std.sys.Fs } {
+    apply_inventory(mut s, inventory_snapshot(s.cfg.os), micros()/1000)
+}
+
+priv fn refresh_inventory_if_stale(mut s: Server) needs { Host, std.sys.Fs } {
+    let now = std.num.max(1u64, micros()/1000)
+    if s.inv.updated_ms != 0 && now.saturating_sub(s.inv.updated_ms) < INVENTORY_TTL_MS { return }
+    refresh_inventory(mut s)
+}
+
+// Coalesce concurrent device discovery requests onto the background worker.
+// Pure read notifications skip discovery; remote peers read the cached
+// snapshot immediately while a single off-reactor refresh runs when stale.
+priv fn dispatch_devices(mut s: Server, id: u64, req: isocast.proto.Request, remote: bool) -> bool
+    needs { Host, std.sys.Fs } {
+    if s.ctl.shutdown_requested || (try isocast.proto.check_params(.Devices, req.params)).is_err() {
+        return false
+    }
+    if req.notification { return true }
+    let now = std.num.max(1u64, micros()/1000)
+    if s.inv.updated_ms != 0 && now.saturating_sub(s.inv.updated_ms) < INVENTORY_TTL_MS {
+        return false
+    }
+    if !s.inv.worker_active {
+        refresh_inventory(mut s)
+        return false
+    }
+    s.inv.want_refresh = true
+    if remote && s.inv.updated_ms != 0 { return false }
+    if s.inv.waiters.len() < INVENTORY_MAX_WAITERS {
+        s.inv.waiters.push(InventoryWaiter { client: id, req_id_json: req.id.encode() })
+        return true
+    }
+    if s.inv.updated_ms != 0 { return false }
+    queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("devices: discovery busy; retry shortly")))
+    true
 }
 
 priv fn device_checks(s: Server, params: std.json.Value, result: std.json.Value) -> std.json.Value
@@ -112,4 +218,32 @@ priv fn device_checks(s: Server, params: std.json.Value, result: std.json.Value)
         }
     }
     assigned(result, "checks", isocast.proto.array(checks))
+}
+
+test "inventory cache skips notifications, serves cached remote reads and coalesces background refreshes" {
+    provide { Host.Disabled, std.sys.MemFs } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Inv","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        s.inv.worker_active = true
+        let bus = InventoryBus {}
+        defer release_inventory(move bus)
+        // Notification does not request a refresh or enqueue a waiter.
+        let note = isocast.proto.Request { method: "devices", params: .Null, notification: true, client_id: 10 }
+        assert dispatch_devices(mut s, 10, note, true)
+        assert !s.inv.want_refresh && s.inv.waiters.is_empty()
+        // Cold request defers and coalesces into a single worker job.
+        let req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "devices", params: .Null, client_id: 10 }
+        assert dispatch_devices(mut s, 10, req, false)
+        assert dispatch_devices(mut s, 10, req, true)
+        assert s.inv.want_refresh && s.inv.waiters.len() == 2
+        pump_inventory(mut s, bus)
+        assert s.inv.inflight && !s.inv.want_refresh
+        assert bus.jobs.try_recv() is .Ok("macos")
+        assert bus.done.try_send(r#"{"displays":[],"windows":[],"cameras":[],"microphones":[],"audio_outputs":[],"audio_apps":[],"notes":[],"permissions":{"camera":"unknown","microphone":"unknown","screen_recording":"unknown","system_audio":"unknown"}}"#).is_ok()
+        pump_inventory(mut s, bus)
+        assert !s.inv.inflight && s.inv.waiters.is_empty() && s.inv.updated_ms > 0
+        assert s.clients[0].out.len() > 0
+        // Warm cache serves immediately without queuing another worker refresh.
+        assert !dispatch_devices(mut s, 10, req, true)
+        assert !s.inv.want_refresh
+    }
 }

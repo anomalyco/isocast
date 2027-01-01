@@ -12,7 +12,8 @@ pub fn may_call(role: Role, method: str) -> bool {
         "machine_cancel" | "folder_roots_set" | "shared_frames" | "virtual_camera_install" |
         "virtual_camera_remove" | "request_permissions" | "open_permission_settings" |
         "screen_pick" | "remote_enable" | "remote_disable" | "remote_pair" |
-        "remote_pair_begin" | "remote_pair_finish" | "remote_revoke" => false,
+        "remote_pair_begin" | "remote_pair_finish" | "remote_pair_cancel" |
+        "remote_revoke" | "remote_set_role" => false,
 
         "vst3_list" | "bug_report" | "take_export_nle" => false,
 
@@ -65,6 +66,156 @@ pub fn Policy.may_call(policy: Policy, role: Role, method: str) -> bool {
     }
 }
 
+priv fn flag_enabled_in_object(node: std.json.DocNode, name: str) -> bool {
+    if node.is_null() { return false }
+    if !node.is_object() { return true }
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if f.key_str() == name && !f.value.is_null() && f.value.as_bool() != .Some(false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn doc_has_server(node: std.json.DocNode, depth: u64) -> bool {
+    if depth > 128 { return true }
+    if node.is_object() {
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if (f.key_str() == "server" && !f.value.is_null()) || doc_has_server(f.value, depth + 1) {
+                return true
+            }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if doc_has_server(el, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn rtmp_query_unsafe(lower: str) -> bool {
+    let .Ok(parts) = try std.text.split_once(lower, "?") else { return false }
+    let query = match try std.text.split_once(parts.after, "#") {
+        .Ok(q) => q.before,
+        .Err(_) => parts.after.clone(),
+    }
+    if query.is_empty() { return true }
+    for item in query.split("&") {
+        let .Ok(pair) = try std.text.split_once(item, "=") else { return true }
+        let k = pair.before
+        if k != "app" && k != "backup" && k != "region" && k != "tag" && k != "vhost" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn url_has_userinfo(lower: str) -> bool {
+    let .Ok(parts) = try std.text.split_once(lower, "://") else { return false }
+    let rest = parts.after
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    rest[0..end].contains("@")
+}
+
+priv fn has_setup_credentials(node: std.json.DocNode, in_stream: bool, depth: u64) -> bool {
+    if depth > 128 { return true }
+    if node.is_object() {
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let k = std.text.ascii_lower_str(f.key_str())
+            if !f.value.is_null() && (k == "passphrase" || k == "pbkeylen" ||
+                k == "stream_key" || k == "streamkey" || k == "stream-key" ||
+                (in_stream && k == "key")) {
+                return true
+            }
+            let child_stream = in_stream || k == "stream" || k == "destinations"
+            if has_setup_credentials(f.value, child_stream, depth + 1) { return true }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if has_setup_credentials(el, in_stream, depth + 1) { return true }
+        }
+    } else if node.as_str() is .Some(s) {
+        let lower = std.text.ascii_lower_str(s)
+        if lower.starts_with("srt://") &&
+            (lower.contains("passphrase=") || url_has_userinfo(lower)) {
+            return true
+        }
+        if (lower.starts_with("rtmp://") || lower.starts_with("rtmps://")) &&
+            (url_has_userinfo(lower) || rtmp_query_unsafe(lower)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn carries_setup_credentials(method: str) -> bool {
+    match method {
+        "plan" | "apply" | "apply_checked" | "start" | "doctor" | "tune" |
+        "estimate_capacity" | "library_import" | "template_apply" | "cue_set" => true,
+        _ => false,
+    }
+}
+
+/// Client-side preflight for a remote method before prompting for secrets or
+/// reading stdin. Fails closed for any method not permitted to a remote peer.
+pub fn remote_method_denied(method: str) -> Option<str> {
+    if may_call(.Admin, method) || method == "vst3_list" ||
+        method == "bug_report" || method == "take_export_nle" {
+        return .None
+    }
+    .Some("$method is local-only; select --engine local")
+}
+
+/// Client-side enforcement of the shared remote policy before serialization or
+/// transport send, including conditional flags, server overrides and setup
+/// credentials. Reused by CLI and MCP clients.
+pub fn remote_call_denied(method: str, params_raw: [u8]) -> Option<str> {
+    if remote_method_denied(method) is .Some(reason) { return .Some(reason) }
+    if params_raw.len() == 0 { return .None }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(params_raw, opts) catch {
+        std.json.Bad { .. } => return .Some("$method: invalid JSON parameters"),
+    }
+    let root = doc.root()
+    if method == "vst3_list" {
+        let rescan = flag_enabled_in_object(root, "rescan")
+        if !Policy.Vst3List(rescan).may_call(.Admin, method) {
+            return .Some("vst3_list with rescan is local-only; select --engine local")
+        }
+    } else if method == "bug_report" {
+        let submit = flag_enabled_in_object(root, "submit")
+        if !Policy.BugReport(submit).may_call(.Admin, method) {
+            return .Some("bug_report with submit is local-only; select --engine local")
+        }
+    } else if method == "take_export_nle" {
+        let replace = flag_enabled_in_object(root, "replace")
+        if !Policy.TakeExportNle(replace).may_call(.Admin, method) {
+            return .Some("take_export_nle with replace is local-only; select --engine local")
+        }
+    } else if method == "library_import_obs" && flag_enabled_in_object(root, "stream_key") {
+        return .Some("library_import_obs with stream_key is local-only; select --engine local")
+    } else if method == "speed_test" && flag_enabled_in_object(root, "allow_live") {
+        return .Some("speed_test with allow_live is local-only; select --engine local")
+    }
+    if (method == "speed_test" || method == "optimize" || method == "tune" ||
+        method.starts_with("stream_destination_")) && doc_has_server(root, 0) {
+        return .Some("$method with server is local-only; select --engine local")
+    }
+    if carries_setup_credentials(method) && has_setup_credentials(root, false, 0) {
+        return .Some("$method with stream or SRT credentials is local-only; select --engine local")
+    }
+    .None
+}
+
 test "machine and trust operations never cross the remote boundary" {
     for method in ["shutdown", "shutdown_if_idle", "websocket_enable", "websocket_disable",
                    "stream_key_set", "stream_key_clear",
@@ -73,7 +224,8 @@ test "machine and trust operations never cross the remote boundary" {
                    "machine_cancel", "folder_roots_set", "shared_frames", "virtual_camera_install",
                    "virtual_camera_remove", "request_permissions", "open_permission_settings",
                    "screen_pick", "remote_enable", "remote_disable", "remote_pair",
-                   "remote_pair_begin", "remote_pair_finish", "remote_revoke", "future_method",
+                   "remote_pair_begin", "remote_pair_finish", "remote_pair_cancel",
+                   "remote_revoke", "remote_set_role", "future_method",
                    "", "Status", "status\x00", "vst3_list", "bug_report", "take_export_nle"] {
         for role in [Role.Viewer, Role.Operator, Role.Admin] { assert !may_call(role, method) }
     }
@@ -93,4 +245,47 @@ test "conditional local operations require the actual method and safe parameters
     assert !Policy.TakeExportNle(true).may_call(.Admin, "take_export_nle")
     assert !Policy.TakeExportNle(false).may_call(.Viewer, "take_export_nle")
     assert !Policy.Vst3List(false).may_call(.Admin, "shutdown")
+}
+
+test "client remote policy denies local-only methods, flags and setup credentials" {
+    for method in ["stream_key_set", "stream_key_clear", "websocket_enable", "websocket_disable",
+                   "remote_enable", "remote_disable", "remote_pair_begin", "remote_pair_finish",
+                   "remote_pair_cancel", "remote_revoke", "remote_set_role", "shutdown",
+                   "shutdown_if_idle", "folder_roots_set", "shared_frames", "set_stream_key"] {
+        assert remote_method_denied(method).is_some()
+        assert remote_call_denied(method, []).is_some()
+    }
+    for method in ["status", "remote_status", "start", "stop", "marker", "files_list",
+                   "vst3_list", "bug_report", "take_export_nle", "plan", "apply", "apply_checked"] {
+        assert remote_method_denied(method).is_none()
+        assert remote_call_denied(method, []).is_none()
+    }
+    assert remote_call_denied("vst3_list", "{\"rescan\":false}").is_none()
+    assert remote_call_denied("vst3_list", "{\"rescan\":true}").is_some()
+    assert remote_call_denied("vst3_list", "{\"rescan\":false,\"rescan\":true}").is_some()
+    assert remote_call_denied("bug_report", "{\"submit\":false}").is_none()
+    assert remote_call_denied("bug_report", "{\"submit\":true}").is_some()
+    assert remote_call_denied("take_export_nle", "{\"replace\":false}").is_none()
+    assert remote_call_denied("take_export_nle", "{\"replace\":true}").is_some()
+    assert remote_call_denied("library_import_obs", "{\"stream_key\":false}").is_none()
+    assert remote_call_denied("library_import_obs", "{\"stream_key\":true}").is_some()
+    assert remote_call_denied("speed_test", "{\"allow_live\":true}").is_some()
+    assert remote_call_denied("speed_test", "{\"server\":\"rtmps://example.invalid/live\"}").is_some()
+    assert remote_call_denied("stream_destination_add", "{\"service\":\"twitch\"}").is_none()
+    assert remote_call_denied("stream_destination_add", "{\"service\":\"twitch\",\"server\":\"rtmps://example.invalid/live\"}").is_some()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"video_bitrate_kbps\":4500}}}").is_none()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?mode=caller\"}}}").is_none()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75&pbkeylen=16\"}}}").is_none()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://a.rtmp.youtube.com/live2?backup=1\"}}}").is_none()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?region=us&tag=main\"}}}").is_none()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?token=example\"}}}").is_some()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app?auth=example\"}}}").is_some()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?mode=caller&passphrase=example\"}}}").is_some()
+    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"SRT://127.0.0.1:15555?PassPhrase=example\"}}}").is_some()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"passphrase\":\"example\"}}}").is_some()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"pbkeylen\":16}}}").is_some()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"key\":\"example\"}}}").is_some()
+    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://user:pass@example.invalid/app\"}}}").is_some()
+    assert remote_call_denied("apply", "{\"patch\":{\"sources\":[{\"kind\":\"hotkey\",\"key\":\"cmd+k\"}]}}").is_none()
+    assert remote_call_denied("status", "{").is_some()
 }

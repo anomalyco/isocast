@@ -141,12 +141,14 @@ priv const MAX_DEEP_SCANS: u64 = 128
 priv const MAX_MANIFEST_FILES: u64 = 1000
 priv const MAX_STATUS_STR: u64 = 1024
 priv const MAX_STATUS_ENTRY_BYTES: u64 = 32_768
+priv const MAX_TOTAL_METADATA_BYTES: u64 = 33_554_432
 
 @derive(Copy)
 priv struct RecoveryBudget {
     ended_manifests: u64 = 0
     orphan_checks: u64 = 0
     deep_scans: u64 = 0
+    meta_bytes: u64 = 0
 }
 
 priv fn is_plain_leaf(name: str) -> bool {
@@ -225,6 +227,31 @@ priv fn opt_f64_same(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
+priv fn atomic_at(dir: mediaio.Dir, leaf: str, text: str) needs { mediaio.Storage } fails { Fault } {
+    mediaio.Storage.write_atomic_at(dir, leaf, text, 0o600) ?? fail fault("atomic write: $leaf")
+}
+
+priv fn read_bounded_at_cap(dir: mediaio.Dir, leaf: str, limit: u64, cap: u64, mut used: u64, mut hit_cap: bool) -> Option<str> needs { mediaio.Storage } {
+    if leaf.is_empty() || leaf == "." || leaf == ".." || has_separator(leaf) || leaf.contains("\0") { return .None }
+    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return .None
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return .None
+    if n == 0 || n > limit { return .None }
+    if cap > 0 && (used > cap || n > cap - used) { hit_cap = true; return .None }
+    let buf = Vec.zeroed_u8(n)
+    if (mediaio.Storage.read_at(fd, 0, mut buf) ?? 0) != n { return .None }
+    let probe = [0u8; 1]
+    if (mediaio.Storage.read_at(fd, n, mut probe) ?? 1) != 0 { return .None }
+    if cap > 0 { used += n }
+    let text = std.text.from_utf8_slice(buf) ?? return .None
+    .Some(text)
+}
+
+priv fn read_bounded_at(dir: mediaio.Dir, leaf: str, limit: u64, mut used: u64) -> Option<str> needs { mediaio.Storage } {
+    let hit = false
+    read_bounded_at_cap(dir, leaf, limit, MAX_TOTAL_METADATA_BYTES, mut used, mut hit)
+}
+
 priv fn read_bounded_regular(path: str, limit: u64) -> Option<str> needs { mediaio.Storage } {
     let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return .None
     defer { mediaio.Storage.close(move fd) ?? () }
@@ -232,13 +259,16 @@ priv fn read_bounded_regular(path: str, limit: u64) -> Option<str> needs { media
     if n == 0 || n > limit { return .None }
     let buf = Vec.zeroed_u8(n)
     if (mediaio.Storage.read_at(fd, 0, mut buf) ?? 0) != n { return .None }
-    if (mediaio.Storage.size(fd) ?? return .None) != n { return .None }
+    let probe = [0u8; 1]
+    if (mediaio.Storage.read_at(fd, n, mut probe) ?? 1) != 0 { return .None }
     let text = std.text.from_utf8_slice(buf) ?? return .None
     .Some(text)
 }
 
-priv fn is_project_folder(dir: str) -> bool needs { mediaio.Storage } {
-    let text = read_bounded_regular("$dir/.isocast-project.json", 65536) ?? return false
+priv fn is_project_folder_at(dir: mediaio.Dir) -> bool needs { mediaio.Storage } {
+    let unused = 0u64
+    let hit = false
+    let text = read_bounded_at_cap(dir, ".isocast-project.json", 65536, 0, mut unused, mut hit) ?? return false
     let doc = std.json.Value.parse(text) ?? return false
     doc.is_object() && !isocast.proto.text(doc, "id", "").is_empty()
 }
@@ -333,7 +363,7 @@ priv fn drive_mkv(fd: mediaio.File, n: u64) -> Option<mkv.RepairPlan> needs { me
 
 // RepairReader authenticates the file layout before returning any writes.
 // Never follow a manifest-supplied path or scan through directory symlinks.
-priv fn repair_media(dir: str, leaf: str) -> RepairOutcome needs { mediaio.Storage } {
+priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { mediaio.Storage } {
     if !is_plain_leaf(leaf) {
         return .Failed("invalid file name; recovery only repairs regular files in this folder")
     }
@@ -342,15 +372,14 @@ priv fn repair_media(dir: str, leaf: str) -> RepairOutcome needs { mediaio.Stora
     if !(ext is "mov" | "mp4" | "mkv") {
         return .Unrecognized("unsupported container extension; media left untouched")
     }
-    let path = "$dir/$leaf"
     let writable = true
-    let opened = try mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadWrite, no_follow: true })
+    let opened = try mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadWrite, no_follow: true })
     let fd = match move opened {
         .Ok(f) => move f,
         .Err(e) => {
             if e is .PermissionDenied | .ReadOnly {
                 writable = false
-                mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true })
+                mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true })
                     ?? return .Failed(storage_err_text(e))
             } else {
                 return .Failed(storage_err_text(e))
@@ -396,7 +425,7 @@ priv fn repair_media(dir: str, leaf: str) -> RepairOutcome needs { mediaio.Stora
                 if (try apply_ops(mut fd, plan.ops, [])).is_err() {
                     return .Failed("could not write repaired movie index")
                 }
-                mediaio.Storage.sync_dir(dir) ?? ()
+                mediaio.Storage.sync_dir_handle(dir) ?? ()
                 let summary = plan.summary()
                 let pictures = plan.pictures()
                 let longest = plan.longest()
@@ -437,7 +466,7 @@ priv fn repair_media(dir: str, leaf: str) -> RepairOutcome needs { mediaio.Stora
             if (try apply_mkv_ops(mut fd, plan.ops)).is_err() {
                 return .Failed("could not finalize Matroska recording")
             }
-            mediaio.Storage.sync_dir(dir) ?? ()
+            mediaio.Storage.sync_dir_handle(dir) ?? ()
             let summary = plan.summary()
             let pictures = plan.pictures()
             let longest = plan.longest()
@@ -795,12 +824,12 @@ priv fn mp4_has_published_moov(fd: mediaio.File, n: u64, header: [u8]) -> bool n
     pos == end && has_mvhd && has_trak && !has_mvex
 }
 
-priv fn fast_is_finalized(dir: str, leaf: str) -> bool needs { mediaio.Storage } {
+priv fn fast_is_finalized_at(dir: mediaio.Dir, leaf: str) -> bool needs { mediaio.Storage } {
     if !is_plain_leaf(leaf) { return false }
     let part = leaf.rsplit_once(".") ?? return false
     let ext = std.text.ascii_lower_str(part.after)
     if !(ext is "mov" | "mp4" | "mkv") { return false }
-    let fd = mediaio.Storage.open("$dir/$leaf", mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
+    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
     defer { mediaio.Storage.close(move fd) ?? () }
     let n = mediaio.Storage.size(fd) ?? return false
     let header = [0u8; 64]
@@ -845,12 +874,16 @@ priv fn mark_files_seen(doc: std.json.Value, entries: Vec<mediaio.DirEntry>, mut
 }
 
 priv fn recover_manifest_file(
-    mut ctl: isocast.control.Controller, dir: str, entries: Vec<mediaio.DirEntry>,
+    mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str, entries: Vec<mediaio.DirEntry>,
     name: str, recording_only: bool, mut seen: Vec<bool>, mut cache: Vec<Option<RepairOutcome>>,
     mut budget: RecoveryBudget,
 ) needs { mediaio.Storage, Host } {
-    let path = "$dir/$name"
-    let text = read_bounded_regular(path, MAX_MANIFEST_BYTES) ?? return
+    let path = "$label_dir/$name"
+    // Bound every manifest read to 4 MiB on the open descriptor; never let
+    // earlier historical manifests starve a newly crashed "recording" take.
+    let raw_bytes = 0u64
+    let hit = false
+    let text = read_bounded_at_cap(dir, name, MAX_MANIFEST_BYTES, 0, mut raw_bytes, mut hit) ?? return
     let doc = std.json.Value.parse(text) ?? return
     if !doc.is_object() { return }
     if isocast.proto.get(doc, "version").as_u64() != .Some(1) { return }
@@ -866,10 +899,12 @@ priv fn recover_manifest_file(
     if status == "recording" {
         let sidecar_name = "$name.final"
         if (entries.any { e => e.kind is .File && e.name == sidecar_name }) {
-            let side_text = read_bounded_regular("$dir/$sidecar_name", MAX_MANIFEST_BYTES) ?? return
+            let side_unused = 0u64
+            let side_hit = false
+            let side_text = read_bounded_at_cap(dir, sidecar_name, MAX_MANIFEST_BYTES, 0, mut side_unused, mut side_hit) ?? return
             let saved = std.json.Value.parse(side_text) ?? return
             if sidecar_matches(doc, saved) {
-                let published = (try atomic(path, side_text)).is_ok()
+                let published = (try atomic_at(dir, name, side_text)).is_ok()
                 let saved_status = isocast.proto.text(saved, "status", "")
                 if saved_status == "complete" { mark_files_seen(saved, entries, mut seen) }
                 if saved_status == "complete" || recording_only || !published { return }
@@ -881,8 +916,9 @@ priv fn recover_manifest_file(
     if recording_only && status != "recording" { return }
     let newly_detected = status == "recording"
     if !newly_detected {
-        if budget.ended_manifests >= MAX_ENDED_SESSIONS { return }
+        if budget.ended_manifests >= MAX_ENDED_SESSIONS || budget.meta_bytes >= MAX_TOTAL_METADATA_BYTES { return }
         budget.ended_manifests += 1
+        budget.meta_bytes = budget.meta_bytes.saturating_add(text.len())
     }
     let dirty = false
     let repaired = false
@@ -937,7 +973,7 @@ priv fn recover_manifest_file(
         } else if (entries.find_index { row => row.name == fpath }) is .Some(ei) {
             seen[ei] = true
             if !newly_detected && had_frames && had_duration && !has_pause_promise
-                && entries[ei].kind is .File && cache[ei].is_none() && fast_is_finalized(dir, entries[ei].name) {
+                && entries[ei].kind is .File && cache[ei].is_none() && fast_is_finalized_at(dir, entries[ei].name) {
                 fast_skip = true
                 RepairOutcome.Failed("")
             } else if cache[ei] is .Some(cached) {
@@ -950,7 +986,7 @@ priv fn recover_manifest_file(
                 let res = match entries[ei].kind {
                     .File => {
                         if !newly_detected { budget.deep_scans += 1 }
-                        repair_media(dir, entries[ei].name)
+                        repair_media_at(dir, entries[ei].name)
                     },
                     .Symlink => RepairOutcome.Failed("symbolic links are not repaired"),
                     _ => RepairOutcome.Failed("not a regular file"),
@@ -1177,7 +1213,7 @@ priv fn recover_manifest_file(
             persisted = false
             let _ = push_unique(mut errors, "could not persist interrupted marker: recovered manifest exceeds 4 MiB")
             doc = obj_set(doc, "errors", isocast.proto.value(errors))
-        } else if (try atomic(path, encoded)).is_err() {
+        } else if (try atomic_at(dir, name, encoded)).is_err() {
             persisted = false
             let _ = push_unique(mut errors, "could not persist interrupted marker")
             doc = obj_set(doc, "errors", isocast.proto.value(errors))
@@ -1190,9 +1226,11 @@ priv fn recover_manifest_file(
     }
 }
 
-priv fn recover_dir(mut ctl: isocast.control.Controller, dir: str, nested: bool, recording_only: bool, mut budget: RecoveryBudget)
-    needs { mediaio.Storage, Host } {
-    let entries = mediaio.Storage.list_dir(dir) ?? return
+priv fn recover_dir_at(
+    mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str,
+    nested: bool, recording_only: bool, mut budget: RecoveryBudget,
+) needs { mediaio.Storage, Host } {
+    let entries = mediaio.Storage.list_dir_at(dir) ?? return
     entries.sort_by { a, b => b.name.cmp(a.name) }
     let seen: Vec<bool> = Vec.filled(entries.len(), false)
     let cache: Vec<Option<RepairOutcome>> = Vec.filled(entries.len(), .None)
@@ -1200,17 +1238,19 @@ priv fn recover_dir(mut ctl: isocast.control.Controller, dir: str, nested: bool,
     let manifests: Vec<str> = []
     for e in entries {
         if e.kind is .Dir && nested && !e.name.starts_with(".") && dirs_checked < MAX_PROJECT_DIRS {
-            let sub = "$dir/${e.name}"
-            if e.name.starts_with("session-") || is_project_folder(sub) {
-                dirs_checked += 1
-                recover_dir(mut ctl, sub, false, recording_only, mut budget)
+            if (try mediaio.Storage.open_sub_dir(dir, e.name)) is .Ok(sub_dir) {
+                defer { mediaio.Storage.close_dir(move sub_dir) ?? () }
+                if e.name.starts_with("session-") || is_project_folder_at(sub_dir) {
+                    dirs_checked += 1
+                    recover_dir_at(mut ctl, sub_dir, "$label_dir/${e.name}", false, recording_only, mut budget)
+                }
             }
         }
         if !(e.kind is .File) || e.name.starts_with(".") || !e.name.ends_with(".session.json") { continue }
         manifests.push(e.name.clone())
     }
     for name in manifests {
-        recover_manifest_file(mut ctl, dir, entries, name, recording_only, mut seen, mut cache, mut budget)
+        recover_manifest_file(mut ctl, dir, label_dir, entries, name, recording_only, mut seen, mut cache, mut budget)
     }
     if recording_only { return }
     // A crash or a moved file can leave a movie without its manifest. Only
@@ -1223,12 +1263,18 @@ priv fn recover_dir(mut ctl: isocast.control.Controller, dir: str, nested: bool,
         let ext = std.text.ascii_lower_str(part.after)
         if !(ext is "mov" | "mp4" | "mkv") { continue }
         budget.orphan_checks += 1
-        let path = "$dir/${e.name}"
-        if unpublished_media(path, ext) {
+        if unpublished_media_at(dir, e.name, ext) {
             budget.deep_scans += 1
-            let _ = repair_media(dir, e.name)
+            let _ = repair_media_at(dir, e.name)
         }
     }
+}
+
+priv fn recover_dir(mut ctl: isocast.control.Controller, dir: str, nested: bool, recording_only: bool, mut budget: RecoveryBudget)
+    needs { mediaio.Storage, Host } {
+    let handle = mediaio.Storage.open_dir(dir, false) ?? return
+    defer { mediaio.Storage.close_dir(move handle) ?? () }
+    recover_dir_at(mut ctl, handle, dir, nested, recording_only, mut budget)
 }
 
 priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bool)
@@ -1250,8 +1296,8 @@ priv fn recover_startup(mut ctl: isocast.control.Controller, roots: Vec<str>, ac
     sort_interrupted(mut ctl)
 }
 
-priv fn unpublished_media(path: str, ext: str) -> bool needs { mediaio.Storage } {
-    let fd = mediaio.Storage.open(path, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
+priv fn unpublished_media_at(dir: mediaio.Dir, leaf: str, ext: str) -> bool needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
     defer { mediaio.Storage.close(move fd) ?? () }
     let header = [0u8; 64]
     let got = mediaio.Storage.read_at(fd, 0, mut header) ?? 0
@@ -1581,5 +1627,271 @@ test "recovery skips manifests over 1000 file rows and does not starve newly cra
         let files = isocast.proto.items(isocast.proto.get(rec, "files"))
         assert isocast.proto.get(files[0], "frames").as_u64() == .Some(6)
         assert isocast.proto.strings(isocast.proto.get(rec, "warnings")).is_empty()
+    }
+}
+
+priv const FINAL_MANIFEST_RETRY_MS: u64 = 250
+priv const FINAL_MANIFEST_MAX_BACKOFF_MS: u64 = 30000
+priv const FINAL_MANIFEST_LIMIT: u64 = 64
+
+priv struct PendingManifest {
+    path: str,
+    json: str,
+    session: str,
+    take: u64,
+    abandoned: bool = false,
+}
+
+priv struct PendingManifests {
+    items: Vec<PendingManifest> = [],
+    retry_at: u64 = 0,
+    backoff_ms: u64 = FINAL_MANIFEST_RETRY_MS,
+    cursor: u64 = 0,
+}
+
+priv fn parent_folder_exists(path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? return false
+    if parent.is_empty() { return true }
+    if (try std.sys.Fs.stat(parent)) is .Ok(info) { return info.kind is .Dir }
+    false
+}
+
+priv fn manifest_error_prefix(take: u64) -> str {
+    "Failed to save the final recording manifest for take $take;"
+}
+
+priv fn manifest_error_text(item: PendingManifest) -> str {
+    if item.abandoned {
+        "${manifest_error_prefix(item.take)} recording folder is unavailable"
+    } else {
+        "${manifest_error_prefix(item.take)} retrying (check free space and folder permissions)"
+    }
+}
+
+priv fn clear_resolved_manifest_error(mut s: Server, take: u64) {
+    if !s.ctl.last.is_object() { return }
+    let existing = isocast.proto.items(isocast.proto.get(s.ctl.last, "errors"))
+    if existing.is_empty() { return }
+    let prefix = manifest_error_prefix(take)
+    let kept: Vec<std.json.Value> = []
+    let removed = false
+    for row in existing {
+        if row.as_str() is .Some(text) && text.starts_with(prefix) { removed = true; continue }
+        kept.push(row.clone())
+    }
+    if removed {
+        s.ctl.last = isocast.proto.merge_patch(s.ctl.last, isocast.proto.object([("errors", isocast.proto.array(kept))]))
+    }
+}
+
+priv fn schedule_manifest_retry(mut pending: PendingManifests, now_ms: u64) {
+    if (pending.items.any { row => !row.abandoned }) {
+        let step = std.num.max(FINAL_MANIFEST_RETRY_MS, pending.backoff_ms)
+        pending.retry_at = now_ms.saturating_add(step)
+    } else {
+        pending.retry_at = 0
+        pending.backoff_ms = FINAL_MANIFEST_RETRY_MS
+        pending.cursor = 0
+    }
+}
+
+priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: str, session: str, take: u64, now_ms: u64, abandoned: bool) {
+    let entry = PendingManifest { path: path.clone(), json: json.clone(), session: session.clone(), take, abandoned }
+    if (pending.items.find_index { row => row.path == path }) is .Some(i) {
+        pending.items[i] = entry
+    } else {
+        if pending.items.len() >= FINAL_MANIFEST_LIMIT { let _ = pending.items.try_remove(0) }
+        pending.items.push(entry)
+    }
+    if !abandoned { pending.backoff_ms = FINAL_MANIFEST_RETRY_MS }
+    schedule_manifest_retry(mut pending, now_ms)
+}
+
+priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
+    let path = isocast.proto.manifest_path(m)
+    let json = isocast.proto.manifest_json(m)
+    if !parent_folder_exists(path) {
+        remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), true)
+        return false
+    }
+    if (try atomic(path, json)).is_ok() {
+        s.pending_manifests.items.retain { row => row.path != path }
+        clear_resolved_manifest_error(mut s, m.take_index)
+        schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+        return true
+    }
+    remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), false)
+    false
+}
+
+// Timer-driven retries process at most one pending manifest per tick with
+// exponential backoff per pass, and stop retrying if the parent folder is gone.
+priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let n = s.pending_manifests.items.len()
+    if n == 0 {
+        s.pending_manifests.retry_at = 0
+        s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
+        s.pending_manifests.cursor = 0
+        return
+    }
+    let start = s.pending_manifests.cursor % n
+    let chosen = n
+    let wrapped = false
+    for step in 0..n {
+        let idx = (start + step) % n
+        if s.pending_manifests.items[idx].abandoned { continue }
+        if start + step >= n { wrapped = true }
+        chosen = idx
+        break
+    }
+    if chosen == n {
+        schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+        return
+    }
+    let item = s.pending_manifests.items[chosen].clone()
+    if !parent_folder_exists(item.path) {
+        s.pending_manifests.items[chosen].abandoned = true
+    } else if (try atomic(item.path, item.json)).is_ok() {
+        let _ = s.pending_manifests.items.try_remove(chosen)
+        clear_resolved_manifest_error(mut s, item.take)
+        s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
+        if s.pending_manifests.items.is_empty() { s.pending_manifests.cursor = 0 }
+        else { s.pending_manifests.cursor = chosen % s.pending_manifests.items.len() }
+    } else {
+        let next = chosen + 1
+        let pass_done = wrapped || next >= n || !(s.pending_manifests.items[next..n].any { row => !row.abandoned })
+        s.pending_manifests.cursor = if next >= n { 0u64 } else { next }
+        if pass_done {
+            s.pending_manifests.backoff_ms = std.num.min(FINAL_MANIFEST_MAX_BACKOFF_MS,
+                std.num.max(FINAL_MANIFEST_RETRY_MS, s.pending_manifests.backoff_ms).saturating_mul(2))
+        }
+    }
+    schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+}
+
+// Explicit full-pass retry on split, stop and orderly daemon shutdown.
+priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.pending_manifests.items.is_empty() {
+        s.pending_manifests.retry_at = 0
+        s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
+        s.pending_manifests.cursor = 0
+        return
+    }
+    let kept: Vec<PendingManifest> = []
+    let saved_any = false
+    for item in s.pending_manifests.items {
+        if !parent_folder_exists(item.path) {
+            let dead = item.clone()
+            dead.abandoned = true
+            kept.push(dead)
+            continue
+        }
+        if (try atomic(item.path, item.json)).is_ok() {
+            clear_resolved_manifest_error(mut s, item.take)
+            saved_any = true
+        } else {
+            let retry = item.clone()
+            retry.abandoned = false
+            kept.push(retry)
+        }
+    }
+    s.pending_manifests.items = kept
+    if saved_any { s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS }
+    schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+}
+
+priv fn unresolved_manifest_errors(pending: PendingManifests, session: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in pending.items {
+        if !session.is_empty() && item.session != session { continue }
+        out.push(manifest_error_text(item))
+    }
+    out
+}
+
+priv fn merge_manifest_errors(last: std.json.Value, errors: Vec<str>) -> std.json.Value {
+    if errors.is_empty() { return last.clone() }
+    let existing = isocast.proto.items(isocast.proto.get(last, "errors"))
+    let seen = isocast.proto.strings(isocast.proto.get(last, "errors"))
+    for msg in errors {
+        if !seen.contains(msg) {
+            existing.push(isocast.proto.string(msg))
+            seen.push(msg.clone())
+        }
+    }
+    isocast.proto.merge_patch(last, isocast.proto.object([("errors", isocast.proto.array(existing))]))
+}
+
+priv fn annotate_split_reply(reply_json: str, errors: Vec<str>) -> str {
+    if reply_json.is_empty() || errors.is_empty() { return reply_json.clone() }
+    let obj = isocast.proto.parse_json(reply_json) ?? return reply_json.clone()
+    let result = isocast.proto.get(obj, "result")
+    if !result.is_object() { return reply_json.clone() }
+    let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
+    let errs = isocast.proto.items(isocast.proto.get(result, "errors"))
+    for msg in errors {
+        notes.push(isocast.proto.string(msg))
+        errs.push(isocast.proto.string(msg))
+    }
+    let merged = isocast.proto.merge_patch(result, isocast.proto.object([
+        ("notes", isocast.proto.array(notes)),
+        ("errors", isocast.proto.array(errs)),
+    ]))
+    isocast.proto.success(isocast.proto.get(obj, "id"), merged)
+}
+
+test "failed final manifests back off per pass, stop when folder vanishes, and clear last errors on recovery" {
+    provide { Host.Disabled, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/takes/run")?
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Final","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let m = isocast.proto.Manifest {
+            version: 1, session: "sess-1", take_index: 2, folder: "/takes/run",
+            setup: "Final", started_at: "2026-01-01T00:00:00.000Z", host_time_ns: 0, status: "complete",
+        }
+        // When storage rejects the write, the final manifest is retained with 250 ms initial backoff.
+        provide { mediaio.Disabled } {
+            assert !save_final_manifest(mut s, m)
+            assert s.pending_manifests.items.len() == 1 && s.pending_manifests.backoff_ms == FINAL_MANIFEST_RETRY_MS
+            assert s.pending_manifests.retry_at == FINAL_MANIFEST_RETRY_MS
+            // A failed timer pass doubles backoff and caps at FINAL_MANIFEST_MAX_BACKOFF_MS.
+            retry_one_final_manifest(mut s)
+            assert s.pending_manifests.backoff_ms == 500
+            retry_one_final_manifest(mut s)
+            assert s.pending_manifests.backoff_ms == 1000
+        }
+        let errs = unresolved_manifest_errors(s.pending_manifests, "sess-1")
+        assert errs.len() == 1 && errs[0].contains("take 2")
+        s.ctl.last = merge_manifest_errors(isocast.proto.object([("errors", isocast.proto.array([]))]), errs)
+        assert isocast.proto.items(isocast.proto.get(s.ctl.last, "errors")).len() == 1
+        let base_reply = isocast.proto.success(isocast.proto.value(9u64),
+            isocast.proto.object([("session", isocast.proto.string("sess-1")), ("notes", isocast.proto.array([]))]))
+        let annotated = annotate_split_reply(base_reply, errs)
+        let parsed = isocast.proto.get(isocast.proto.parse_json(annotated) ?? .Null, "result")
+        assert isocast.proto.items(isocast.proto.get(parsed, "errors")).len() == 1
+        // Once storage succeeds again, retry writes the complete manifest and clears s.ctl.last error.
+        provide { mediaio.Sim } {
+            retry_one_final_manifest(mut s)
+            assert s.pending_manifests.items.is_empty() && s.pending_manifests.retry_at == 0
+            assert isocast.proto.items(isocast.proto.get(s.ctl.last, "errors")).is_empty()
+            let fd = mediaio.Storage.open("/takes/run/take-2.session.json", .{ mode: .ReadOnly })?
+            defer { mediaio.Storage.close(move fd) ?? () }
+            let sz = mediaio.Storage.size(fd)?
+            let buf = Vec.zeroed_u8(sz)
+            assert mediaio.Storage.read_at(fd, 0, mut buf)? == sz
+            let saved = std.text.from_utf8_slice(buf) ?? ""
+            assert saved.contains("\"status\":\"complete\"")
+        }
+        // When the parent folder is absent, retrying stops immediately while the error stays visible.
+        let gone = isocast.proto.Manifest {
+            version: 1, session: "sess-2", take_index: 3, folder: "/removed/run",
+            setup: "Final", started_at: "2026-01-01T00:00:00.000Z", host_time_ns: 0, status: "complete",
+        }
+        provide { mediaio.Sim } {
+            assert !save_final_manifest(mut s, gone)
+        }
+        assert s.pending_manifests.items.len() == 1 && s.pending_manifests.items[0].abandoned
+        assert s.pending_manifests.retry_at == 0
+        let gone_errs = unresolved_manifest_errors(s.pending_manifests, "sess-2")
+        assert gone_errs.len() == 1 && gone_errs[0].contains("unavailable")
     }
 }

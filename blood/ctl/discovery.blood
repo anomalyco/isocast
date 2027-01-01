@@ -22,10 +22,11 @@ priv struct Answer {
 /// Reject invalid UTF-8, terminal escapes, embedded dots in labels and
 /// pointer loops. A compressed suffix consumes just its two-byte pointer.
 priv fn dns_text(bytes: [u8]) -> Option<str> {
-    for i in 0..bytes.len() {
-        if bytes[i] < 32 || bytes[i] == 127 { return .None }
+    let text = std.bytes.to_str(bytes) ?? return .None
+    for ch in text.chars() {
+        if is_terminal_control(ch) { return .None }
     }
-    .Some(std.bytes.to_str(bytes) ?? return .None)
+    .Some(move text)
 }
 
 priv fn dns_name(pkt: [u8], mut at: u64) -> Option<str> {
@@ -178,13 +179,45 @@ priv fn announce(mut ctx: Ctx, peer: Advert, event: str) -> bool
         scrubber_seed_env(mut ctx.scrub)
         let line = if event == "lost" { "lost   ${peer.name}\n" }
             else { "found  ${peer.name}  ${peer.host}:${peer.port}  ${std.text.join(peer.addrs, ", ")}\n" }
-        stdout_bytes(std.bytes.of_str(scrub_text(ctx.scrub, line)).view_of())
+        stdout_bytes(std.bytes.of_str(sanitize_terminal_text(scrub_text(ctx.scrub, line), true)).view_of())
     }
     match written { .Ok(open) => open, .Err(e) => fail failed(e) }
 }
 
+priv fn v4_prefix_match(a: [u8], b: [u8], bits: u8) -> bool {
+    if bits == 0 || bits > 32 || a.len() < 4 || b.len() < 4 { return false }
+    let left = bits
+    for i in 0..4 {
+        if left == 0 { return true }
+        if left < 8 { return (a[i] >> (8 - left)) == (b[i] >> (8 - left)) }
+        if a[i] != b[i] { return false }
+        left -= 8
+    }
+    true
+}
+
+priv fn v4_on_link(src: [u8], nets: [u8], net_count: u64) -> bool {
+    if src.len() < 4 || (src[0] == 0 && src[1] == 0 && src[2] == 0 && src[3] == 0) { return false }
+    if src[0] == 169 && src[1] == 254 { return true }
+    for i in 0..net_count {
+        let off = i * 5
+        if off + 5 > nets.len() { break }
+        if v4_prefix_match(src, nets[off..(off + 4)], nets[off + 4]) { return true }
+    }
+    false
+}
+
+priv fn mdns_packet_allowed(meta: [u8], nets: [u8], net_count: u64, require_ttl: bool) -> bool {
+    if meta.len() < 8 { return false }
+    let port = (meta[4].to_u16() << 8) | meta[5].to_u16()
+    if port != 5353 { return false }
+    if require_ttl && (meta[6] == 0 || meta[7] != 255) { return false }
+    if meta[6] != 0 && meta[7] != 255 { return false }
+    v4_on_link(meta[0..4], nets, net_count)
+}
+
 priv fn browse(mut ctx: Ctx, timeout: f64, watch: bool) -> Vec<Advert>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random } fails { CommandError }
+    needs { Native, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random } fails { CommandError }
 {
     let fd = std.sys.Net.socket(.V4, .Datagram) catch { e => fail failed("mDNS: ${e.kind.message()}") }
     defer std.sys.Net.close_quiet(move fd)
@@ -196,13 +229,19 @@ priv fn browse(mut ctx: Ctx, timeout: f64, watch: bool) -> Vec<Advert>
     }
     std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(5353)) catch { e => fail failed("mDNS bind: ${e.kind.message()}") }
     std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED) catch { e => fail failed("mDNS join: ${e.kind.message()}") }
+    let raw_fd = fd.borrow().raw_fd()
+    let require_ttl = Native.mdns_enable_ttl(raw_fd) == 0
+    let nets_buf = [0u8; 320]
+    let net_count_i = Native.local_v4_nets(mut nets_buf)
+    let net_count = if net_count_i > 0 { net_count_i.to_u64() } else { 0u64 }
     // PTR _isocast._tcp.local, IN. Refresh while watching; TTL 0 removes
     // the affected records immediately. No incoming packet can cause a dial.
     let query = std.bytes.Bytes.new()
     query.push_bytes([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
     query.push_str("\x08_isocast\x04_tcp\x05local")
     query.push_bytes([0, 0, 12, 0, 1])
-    let packet = std.bytes.Bytes.new()
+    let rx_buf = Vec.filled(9000, 0u8)
+    let meta = [0u8; 8]
     let cache: Vec<Answer> = []
     let previous: Vec<Advert> = []
     let until = if watch { std.u64.MAX } else { std.sys.Clock.now() + (timeout * 1000000000.0).to_u64() }
@@ -224,20 +263,20 @@ priv fn browse(mut ctx: Ctx, timeout: f64, watch: bool) -> Vec<Advert>
             previous = move current
         }
         if now >= send {
+            let refreshed = Native.local_v4_nets(mut nets_buf)
+            net_count = if refreshed > 0 { refreshed.to_u64() } else { 0u64 }
             let _ = std.sys.Net.send_to(fd, addr, query.view_of()) catch { e => fail failed("mDNS query: ${e.kind.message()}") }
             send = now + interval
             interval = std.num.min(10000000000, interval * 2)
         }
         let wake = std.num.min(until, std.num.min(send, now + 1000000000))
-        if !readable(fd.borrow().raw_fd(), wake)? { continue }
-        packet.clear()
-        let info = std.sys.Net.recv_from(fd, mut packet, 9000) catch {
-            e => {
-                if e.kind.is_interrupted() || e.kind is .WouldBlock { continue }
-                fail failed("mDNS receive: ${e.kind.message()}")
-            },
+        if !readable(raw_fd, wake)? { continue }
+        let got = Native.mdns_recv(raw_fd, mut rx_buf.view_of_mut(), mut meta)
+        if got == -1 { continue }
+        if got < 0 { fail failed("mDNS receive failed") }
+        if mdns_packet_allowed(meta, nets_buf, net_count, require_ttl) {
+            update_cache(mut cache, rx_buf[0..got.to_u64()], now)
         }
-        if info.addr.port() == 5353 { update_cache(mut cache, packet.view_of(), now) }
     }
 }
 
@@ -330,4 +369,22 @@ test "debug advertise bounds --seconds against nanosecond overflow" {
     assert advertise_deadline(100, .None)? == std.u64.MAX
     assert advertise_deadline(100, .Some(5))? == 5000000100
     assert (try advertise_deadline(100, .Some(2592001))).is_err()
+}
+
+test "discovery rejects C1 and bidi controls and requires on-link source and mDNS TTL" {
+    assert dns_text("Caf\u{00e9} \u{6771}\u{4eac}").is_some()
+    assert dns_text("bad\x1b[0m").is_none()
+    assert dns_text("bad\u{009d}2;x\u{009c}").is_none()
+    assert dns_text("bad\u{202e}rtl\u{202c}").is_none()
+    assert dns_text("bad\u{2066}iso").is_none()
+    assert dns_text("bad\u{2028}line").is_none()
+
+    let nets: [u8; 10] = [192, 168, 77, 1, 24, 127, 0, 0, 1, 8]
+    assert mdns_packet_allowed([192, 168, 77, 2, 20, 233, 1, 255], nets, 2, true)
+    assert mdns_packet_allowed([169, 254, 1, 2, 20, 233, 1, 255], nets, 2, true)
+    assert !mdns_packet_allowed([192, 0, 2, 35, 20, 233, 1, 255], nets, 2, true)
+    assert !mdns_packet_allowed([192, 168, 77, 2, 20, 233, 1, 64], nets, 2, true)
+    assert !mdns_packet_allowed([192, 168, 77, 2, 20, 233, 0, 0], nets, 2, true)
+    assert !mdns_packet_allowed([192, 168, 77, 2, 20, 234, 1, 255], nets, 2, true)
+    assert !mdns_packet_allowed([0, 0, 0, 0, 20, 233, 1, 255], nets, 2, true)
 }

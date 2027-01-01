@@ -2,9 +2,28 @@ namespace isocastd_core
 
 // A single peer (or one registered group) per socket. Delivery is delayed
 // by Session's negotiated TSBPD window, never by sleeping the reactor.
+priv const SRT_COOKIE_BUCKET_US: u64 = 2500000
+priv const SRT_FAILED_CAP: u64 = 1024
+priv const SRT_WAIT_CAP: u64 = 32
+priv const SRT_KDF_PER_SEC: u64 = 120
+priv const SRT_KDF_INTERVAL_US: u64 = 1000000 / SRT_KDF_PER_SEC
+priv const SRT_KDF_BURST: u64 = 4
+priv const SRT_LISTEN_DRAIN: u64 = 256
+
+priv const SRT_PEER_FAIL_CAP: u64 = 512
+priv struct SrtFailed { peer: reactor.Addr, caller: u32, cookie: u32, expires_bucket: u64 }
+priv struct SrtPeerFail { peer: reactor.Addr, strikes: u8, expires_bucket: u64 }
+priv struct SrtWaiting { peer: reactor.Addr, caller: u32, cookie: u32, expires_bucket: u64, raw: Vec<u8> }
+priv struct SrtListener {
+    cookie_key: Vec<u8>, socket: u32, initial: u32, started_us: u64,
+    failed: Vec<Option<SrtFailed>>, failed_peers: Vec<Option<SrtPeerFail>>,
+    waiting: Vec<SrtWaiting> = [], overflow: Option<SrtWaiting> = .None,
+    kdf_tokens: u64 = SRT_KDF_BURST, kdf_refill_us: u64 = 0, wait_seen: u64 = 0, rng: u64 = 0,
+}
 priv struct SrtPath { peer: reactor.Addr, last: u64, acks: srt.LinkAcks = srt.LinkAcks.new() }
 priv struct SrtPipe {
     cipher: Option<u64> = .None, fd: u64, url: srt.Url, session: srt.Session, peer: Option<reactor.Addr> = .None,
+    listen: Option<SrtListener> = .None,
     group: Option<srt.LinkGroup> = .None, paths: Vec<SrtPath> = [], bonded: bool = false,
     start: u64 = 0, bytes: u64 = 0, rejected: u64 = 0, last: u64 = 0,
 }
@@ -109,13 +128,167 @@ priv fn validated_srt(raw: str) -> srt.Url fails { isocast.proto.RpcError } {
     u
 }
 
+priv fn srt_config(url: srt.Url, socket: u32, cookie: u32, initial: u32) -> srt.Config {
+    srt.Config { mode: url.mode, socket, cookie, initial,
+        stream_id: url.stream_id.clone(), latency_ms: url.latency,
+        max_bytes_sec: if url.maxbw > 0 { url.maxbw.to_u64() } else { 2000000000u64 } }
+}
+
+priv fn srt_listener() -> SrtListener needs { Host } {
+    let key = Vec.filled(32, 0u8)
+    Host.random(mut key.view_of_mut())
+    let ids = [0u8; 16]
+    Host.random(mut ids)
+    let seed = std.bytes.load_u64_be(ids, 8)
+    SrtListener {
+        cookie_key: key,
+        socket: std.bytes.load_u32_be(ids, 0) | 1,
+        initial: std.bytes.load_u32_be(ids, 4) & srt.SEQ_MASK,
+        started_us: micros(),
+        failed: Vec.filled(SRT_FAILED_CAP, Option.None),
+        failed_peers: Vec.filled(SRT_PEER_FAIL_CAP, Option.None),
+        rng: if seed == 0 { 0x9e3779b97f4a7c15u64 } else { seed },
+    }
+}
+
+priv fn srt_next_rand(mut l: SrtListener) -> u64 {
+    let x = if l.rng == 0 { 0x9e3779b97f4a7c15u64 } else { l.rng }
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    l.rng = x
+    x.wrapping_mul(0x2545f4914f6cdd1du64)
+}
+
+priv fn srt_failed_slot(caller: u32, cookie: u32) -> u64 {
+    let h = caller.to_u64().wrapping_mul(0x9e3779b185ebca87u64) ^ cookie.to_u64().wrapping_mul(0xc2b2ae3d27d4eb4fu64)
+    ((h >> 32) ^ h) % SRT_FAILED_CAP
+}
+
+priv fn srt_peer_slot(peer: reactor.Addr) -> u64 {
+    let port = peer.port() ?? 0u16
+    (port.to_u64().wrapping_mul(0x9e3779b185ebca87u64) >> 32) % SRT_PEER_FAIL_CAP
+}
+
+priv fn srt_is_failed(l: SrtListener, peer: reactor.Addr, caller: u32, cookie: u32, bucket: u64) -> bool {
+    let base = srt_failed_slot(caller, cookie)
+    for step in 0u64..4 {
+        let idx = (base + step) % SRT_FAILED_CAP
+        if l.failed[idx] is .Some(e) && e.expires_bucket > bucket && e.caller == caller && e.cookie == cookie && e.peer == peer {
+            return true
+        }
+    }
+    let pbase = srt_peer_slot(peer)
+    for step in 0u64..4 {
+        let idx = (pbase + step) % SRT_PEER_FAIL_CAP
+        if l.failed_peers[idx] is .Some(e) && e.expires_bucket > bucket && e.strikes >= 2 && e.peer == peer {
+            return true
+        }
+    }
+    false
+}
+
+priv fn srt_record_failed_tuple(mut l: SrtListener, peer: reactor.Addr, caller: u32, cookie: u32, expires_bucket: u64, bucket: u64) {
+    let base = srt_failed_slot(caller, cookie)
+    let free_idx = SRT_FAILED_CAP
+    for step in 0u64..4 {
+        let idx = (base + step) % SRT_FAILED_CAP
+        if l.failed[idx] is .Some(e) {
+            if e.expires_bucket <= bucket {
+                if free_idx == SRT_FAILED_CAP { free_idx = idx }
+            } else if e.caller == caller && e.cookie == cookie && e.peer == peer {
+                l.failed[idx] = .Some(SrtFailed { peer: peer.clone(), caller, cookie, expires_bucket })
+                return
+            }
+        } else if free_idx == SRT_FAILED_CAP {
+            free_idx = idx
+        }
+    }
+    let target = if free_idx < SRT_FAILED_CAP { free_idx } else { (base + (srt_next_rand(mut l) % 4)) % SRT_FAILED_CAP }
+    l.failed[target] = .Some(SrtFailed { peer: peer.clone(), caller, cookie, expires_bucket })
+}
+
+priv fn srt_record_failed(mut l: SrtListener, peer: reactor.Addr, caller: u32, cookie: u32, expires_bucket: u64, bucket: u64) {
+    srt_record_failed_tuple(mut l, peer, caller, cookie, expires_bucket, bucket)
+    let pbase = srt_peer_slot(peer)
+    let pfree = SRT_PEER_FAIL_CAP
+    for step in 0u64..4 {
+        let idx = (pbase + step) % SRT_PEER_FAIL_CAP
+        if l.failed_peers[idx] is .Some(e) {
+            if e.expires_bucket <= bucket {
+                if pfree == SRT_PEER_FAIL_CAP { pfree = idx }
+            } else if e.peer == peer {
+                let strikes = if e.strikes < 255 { e.strikes + 1 } else { 255u8 }
+                let exp = std.num.max(e.expires_bucket, expires_bucket)
+                l.failed_peers[idx] = .Some(SrtPeerFail { peer: peer.clone(), strikes, expires_bucket: exp })
+                return
+            }
+        } else if pfree == SRT_PEER_FAIL_CAP {
+            pfree = idx
+        }
+    }
+    let ptarget = if pfree < SRT_PEER_FAIL_CAP { pfree } else { (pbase + (srt_next_rand(mut l) % 4)) % SRT_PEER_FAIL_CAP }
+    l.failed_peers[ptarget] = .Some(SrtPeerFail { peer: peer.clone(), strikes: 1, expires_bucket })
+}
+
+priv fn srt_refill_kdf(mut l: SrtListener, now_us: u64) {
+    if l.kdf_refill_us == 0 {
+        l.kdf_refill_us = now_us
+        return
+    }
+    if now_us <= l.kdf_refill_us { return }
+    let elapsed = now_us - l.kdf_refill_us
+    let add = elapsed / SRT_KDF_INTERVAL_US
+    if add > 0 {
+        l.kdf_tokens = std.num.min(SRT_KDF_BURST, l.kdf_tokens.saturating_add(add))
+        l.kdf_refill_us += add * SRT_KDF_INTERVAL_US
+        if l.kdf_tokens == SRT_KDF_BURST { l.kdf_refill_us = now_us }
+    }
+}
+
+priv fn srt_enqueue_waiting(mut l: SrtListener, peer: reactor.Addr, caller: u32, cookie: u32, expires_bucket: u64, raw: [u8], bucket: u64) {
+    l.waiting.retain { w => w.expires_bucket > bucket }
+    for i in 0..l.waiting.len() {
+        if l.waiting[i].peer == peer {
+            l.waiting[i] = SrtWaiting { peer: peer.clone(), caller, cookie, expires_bucket, raw: raw.to_vec() }
+            return
+        }
+    }
+    let item = SrtWaiting { peer: peer.clone(), caller, cookie, expires_bucket, raw: raw.to_vec() }
+    if l.waiting.len() < SRT_WAIT_CAP {
+        l.waiting.push(move item)
+        return
+    }
+    if l.overflow is .Some(existing) && existing.expires_bucket > bucket && existing.peer == peer {
+        l.overflow = .Some(move item)
+        return
+    }
+    l.wait_seen += 1
+    if srt_next_rand(mut l) % l.wait_seen == 0 {
+        l.overflow = .Some(move item)
+    }
+}
+
+priv fn srt_cookie(key: [u8], bonded: bool, peer: reactor.Addr, caller: u32, bucket: u64) -> u32 {
+    let msg = Vec.new<u8>()
+    msg.push_bytes("srt-syn-cookie-v1")
+    msg.push(if bonded { 1u8 } else { 0u8 })
+    if !bonded {
+        let label = match peer { .Ip(ip) => ip.text(), .Unix(path) => path.clone() }
+        msg.push_u32_be(label.len().to_u32())
+        msg.push_bytes(label)
+    }
+    msg.push_u32_be(caller)
+    msg.push_u64_be(bucket)
+    let tag = std.crypto.hmac_sha256(key, msg.view_of())
+    std.bytes.load_u32_be(tag, 0) | 1u32
+}
+
 priv fn srt_session(url: srt.Url) -> srt.Session needs { Host } fails { srt.Error } {
     let random = [0u8; 12]
     Host.random(mut random)
-    let config = srt.Config { mode: url.mode, socket: std.bytes.load_u32_be(random, 0) | 1,
-        cookie: std.bytes.load_u32_be(random, 4) | 1, initial: std.bytes.load_u32_be(random, 8) & srt.SEQ_MASK,
-        stream_id: url.stream_id.clone(), latency_ms: url.latency,
-        max_bytes_sec: if url.maxbw > 0 { url.maxbw.to_u64() } else { 2000000000u64 } }
+    let config = srt_config(url, std.bytes.load_u32_be(random, 0) | 1,
+        std.bytes.load_u32_be(random, 4) | 1, std.bytes.load_u32_be(random, 8) & srt.SEQ_MASK)
     srt.Session.new(config, micros())?
 }
 
@@ -139,7 +312,8 @@ priv fn srt_open(mut io: reactor.Loop, move url: srt.Url, bonded: bool, sending:
     let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", if url.mode == .Listener { url.port } else { 0u16 }) ?? fail wrong_state("srt: loopback UDP port unavailable")
     errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
     let cipher = association(url) ?? fail wrong_state("srt: encryption unavailable")
-    SrtPipe { fd, url, session, peer, cipher, bonded, last: Host.wall() }
+    let listen: Option<SrtListener> = if url.mode == .Listener && !sending { .Some(srt_listener()) } else { .None }
+    SrtPipe { fd, url, session, peer, listen, cipher, bonded, last: Host.wall() }
 }
 
 priv fn srt_flush(mut io: reactor.Loop, mut p: SrtPipe) needs { reactor.Reactor } {
@@ -157,6 +331,7 @@ priv fn srt_close(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations
 
 // A retired session must never flush pending datagrams or retransmissions.
 priv fn dispose_srt(mut io: reactor.Loop, mut p: SrtPipe) needs { srt.Associations, reactor.Reactor } {
+    if p.listen.take() is .Some(l) { l.cookie_key.zeroize() }
     if p.group.take() is .Some(g) { g.wipe() }
     if p.cipher.take() is .Some(id) { srt.Associations.close(id) }
     p.url.wipe()
@@ -208,16 +383,149 @@ priv fn link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr, raw:
     true
 }
 
+priv fn srt_try_conclusion(mut io: reactor.Loop, mut p: SrtPipe, socket: u32, initial: u32,
+    peer: reactor.Addr, caller: u32, offered: u32, raw: [u8], now: u64, now_us: u64) -> bool
+    needs { srt.Associations, reactor.Reactor } {
+    let cfg = srt_config(p.url, socket, offered, initial)
+    let candidate = srt.Session.accepting(cfg, caller, now_us) ?? { p.rejected += 1; return false }
+    let result = if p.cipher is .Some(id) { try srt.Associations.input(id, mut candidate, now_us, raw) }
+        else { provide { srt.Crypto.Plaintext } { try candidate.input(now_us, raw) } }
+    if result.is_err() || candidate.state() != .Connected { p.rejected += 1; return false }
+    if !p.url.stream_id.is_empty() && p.url.stream_id != candidate.stream_id() { p.rejected += 1; return false }
+    p.session = move candidate
+    p.peer = .Some(peer.clone())
+    p.last = now
+    if p.start == 0 { p.start = now }
+    srt_flush(mut io, mut p)
+    true
+}
+
+// Answer ingest listener inductions statelessly with a time-bounded cookie, drop
+// repeated failed conclusions until cookie expiry, and queue encrypted conclusions
+// for rate-capped, fair admission so the exclusive slot binds only after auth.
+priv fn srt_listen_datagram(mut io: reactor.Loop, mut p: SrtPipe, peer: reactor.Addr, raw: [u8], now: u64, now_us: u64) -> bool
+    needs { srt.Associations, reactor.Reactor } {
+    let .Some(l) = p.listen.take() else { return false }
+    let bucket = now_us / SRT_COOKIE_BUCKET_US
+    if (try srt.induction_caller(raw, srt.LIVE_PAYLOAD)) is .Ok(caller) {
+        let cookie = srt_cookie(l.cookie_key.view_of(), p.bonded, peer, caller, bucket)
+        let cfg = srt_config(p.url, l.socket, cookie, l.initial)
+        let cipher = p.url.pbkeylen.to_u16() / 8
+        let ts = now_us.saturating_sub(l.started_us).to_u32()
+        let reply = srt.induction_reply(cfg, caller, cipher, ts) ?? { p.rejected += 1; p.listen = .Some(l); return false }
+        if !((reactor.Reactor.send_to(mut io, p.fd, peer, reply) ?? reactor.IoStatus.WouldBlock) is .Bytes(_)) { p.rejected += 1 }
+        p.listen = .Some(l)
+        return false
+    }
+    let .Ok((caller, offered)) = try srt.conclusion_caller(raw, l.socket, srt.LIVE_PAYLOAD, p.url.stream_id, p.url.pbkeylen) else {
+        p.rejected += 1
+        p.listen = .Some(l)
+        return false
+    }
+    let matched_bucket: Option<u64> = if offered == srt_cookie(l.cookie_key.view_of(), p.bonded, peer, caller, bucket) {
+        .Some(bucket)
+    } else if bucket > 0 && offered == srt_cookie(l.cookie_key.view_of(), p.bonded, peer, caller, bucket - 1) {
+        .Some(bucket - 1)
+    } else {
+        .None
+    }
+    let .Some(origin_bucket) = matched_bucket else {
+        p.rejected += 1
+        p.listen = .Some(l)
+        return false
+    }
+    if p.cipher.is_none() {
+        let sock = l.socket
+        let init = l.initial
+        p.listen = .Some(l)
+        return srt_try_conclusion(mut io, mut p, sock, init, peer, caller, offered, raw, now, now_us)
+    }
+    if srt_is_failed(l, peer, caller, offered, bucket) {
+        p.rejected += 1
+        p.listen = .Some(l)
+        return false
+    }
+    srt_enqueue_waiting(mut l, peer, caller, offered, origin_bucket + 2, raw, bucket)
+    p.listen = .Some(l)
+    false
+}
+
+priv fn srt_promote_overflow(mut l: SrtListener, bucket: u64) {
+    l.wait_seen = 0
+    let .Some(extra) = l.overflow.take() else { return }
+    if extra.expires_bucket <= bucket || l.waiting.len() >= SRT_WAIT_CAP { return }
+    if srt_is_failed(l, extra.peer, extra.caller, extra.cookie, bucket) { return }
+    for i in 0..l.waiting.len() {
+        if l.waiting[i].peer == extra.peer { return }
+    }
+    l.waiting.push(move extra)
+}
+
+priv fn srt_drain_waiting(mut io: reactor.Loop, mut p: SrtPipe, now: u64, now_us: u64) -> bool
+    needs { srt.Associations, reactor.Reactor } {
+    if p.peer.is_some() { return false }
+    let .Some(l) = p.listen.take() else { return false }
+    let bucket = now_us / SRT_COOKIE_BUCKET_US
+    l.waiting.retain { w => w.expires_bucket > bucket }
+    if l.waiting.len() < SRT_WAIT_CAP { srt_promote_overflow(mut l, bucket) }
+    if l.waiting.is_empty() {
+        l.wait_seen = 0
+        p.listen = .Some(l)
+        return false
+    }
+    srt_refill_kdf(mut l, now_us)
+    if l.kdf_tokens == 0 {
+        p.listen = .Some(l)
+        return false
+    }
+    let sock = l.socket
+    let init = l.initial
+    while !l.waiting.is_empty() {
+        let item = l.waiting[0].clone()
+        let rest: Vec<SrtWaiting> = []
+        for i in 1..l.waiting.len() { rest.push(l.waiting[i].clone()) }
+        l.waiting = move rest
+        srt_promote_overflow(mut l, bucket)
+        if item.expires_bucket <= bucket || srt_is_failed(l, item.peer, item.caller, item.cookie, bucket) {
+            p.rejected += 1
+            continue
+        }
+        l.kdf_tokens -= 1
+        p.listen = .Some(l)
+        if srt_try_conclusion(mut io, mut p, sock, init, item.peer, item.caller, item.cookie, item.raw.view_of(), now, now_us) {
+            if p.listen.take() is .Some(done_l) {
+                done_l.waiting.clear()
+                done_l.overflow = .None
+                done_l.wait_seen = 0
+                p.listen = .Some(done_l)
+            }
+            return true
+        }
+        if p.listen.take() is .Some(fail_l) {
+            srt_record_failed(mut fail_l, item.peer, item.caller, item.cookie, item.expires_bucket, bucket)
+            p.listen = .Some(fail_l)
+        }
+        return false
+    }
+    p.listen = .Some(l)
+    false
+}
+
 priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs { srt.Associations, Host, reactor.Reactor } {
     let buf = [0u8; 2048]
     if p.bonded { p.paths.retain { path => now.saturating_sub(path.last) < 5000 } }
-    for _ in 0..96 {
+    let limit = if p.peer.is_none() && p.listen.is_some() { SRT_LISTEN_DRAIN } else { 96u64 }
+    for _ in 0..limit {
         let (status, source) = reactor.Reactor.recv_from(mut io, p.fd, mut buf) ?? break
         let .Bytes(n) = status else { break }
         let .Some(peer) = source else { continue }
         if p.bonded {
             if !link_data(mut io, mut p, peer, buf[0..n], now) { continue }
         } else if p.peer is .Some(addr) && addr != peer { continue }
+        if p.peer.is_none() && p.listen.is_some() {
+            let _ = srt_listen_datagram(mut io, mut p, peer, buf[0..n], now, micros())
+            continue
+        }
         let result = if p.cipher is .Some(id) { try srt.Associations.input(id, mut p.session, micros(), buf[0..n]) }
             else { provide { srt.Crypto.Plaintext } { try p.session.input(micros(), buf[0..n]) } }
         if result.is_err() { p.rejected += 1; continue }
@@ -228,6 +536,9 @@ priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs {
             if p.start == 0 { p.start = now }
         }
         srt_flush(mut io, mut p)
+    }
+    if p.peer.is_none() && p.listen.is_some() {
+        let _ = srt_drain_waiting(mut io, mut p, now, micros())
     }
     if p.peer.is_none() { return !p.bonded || p.group.is_none() || now.saturating_sub(p.last) < 5000 }
     if p.session.state() == .Closed || (try p.session.tick(micros())).is_err() { return false }
@@ -296,9 +607,11 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding,
         if r.pipe.group.take() is .Some(g) { g.wipe() }
         let session = srt_session(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
         let peer: Option<reactor.Addr> = if r.pipe.url.mode == .Caller { r.pipe.peer.clone() } else { .None }
+        if r.pipe.listen.take() is .Some(l) { l.cookie_key.zeroize() }
         if r.pipe.cipher.take() is .Some(id) { srt.Associations.close(id) }
         let cipher = association(r.pipe.url) ?? { srt_close(mut io, mut r.pipe); return }
-        let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, cipher, bonded: r.pipe.bonded, last: now, rejected: r.pipe.rejected }
+        let listen: Option<SrtListener> = if r.pipe.url.mode == .Listener { .Some(srt_listener()) } else { .None }
+        let pipe = SrtPipe { fd: r.pipe.fd, url: r.pipe.url.clone(), session, peer, listen, cipher, bonded: r.pipe.bonded, last: now, rejected: r.pipe.rejected }
         r.pipe.url.wipe()
         net.listener = .Some(SrtInput { pipe, binding: r.binding.clone(), reconnects: r.reconnects + (if r.pipe.start != 0 { 1u64 } else { 0u64 }) })
         return
@@ -429,4 +742,140 @@ test "SRT imports keep only public options and separate each destination credent
     assert (try srt_params(.Null, mut missing, false)).is_err()
     let wrong = isocast.proto.parse_json(r#"{"pbkeylen":7,"passphrase":"abcdefghij"}"#)?
     assert (try srt_params(wrong, mut missing, false)).is_err()
+}
+
+priv layer MockTokenCrypto(token: [u8]): srt.Crypto {
+    fn exchange(stage: srt.Exchange, cipher: u16, peer: [u8]) -> srt.Keys fails { srt.Error } {
+        match stage {
+            .Advertise => srt.Keys { cipher: 2 },
+            .Request => srt.Keys { cipher: 2, material: token.to_vec() },
+            .Respond => {
+                if cipher != 2 || !std.bytes.eq(peer, token) { fail .EncryptionUnsupported }
+                srt.Keys { cipher: 2, material: token.to_vec() }
+            },
+            .Confirm => {
+                if cipher != 2 || !std.bytes.eq(peer, token) { fail .EncryptionUnsupported }
+                srt.Keys {}
+            },
+        }
+    }
+    fn seal(_seq: u32, mut _payload: Vec<u8>) -> u8 { 1 }
+    fn open(_seq: u32, key: u8, mut _payload: Vec<u8>) fails { srt.Error } {
+        if key != 1 { fail .EncryptionUnsupported }
+    }
+}
+
+priv layer MockSrtAssociations(calls: std.sync.Shared<std.sync.Mutex<u64>>): srt.Associations {
+    fn create(_caller: bool, size: u8, _pass: [u8], _seed: [u8]) -> u64 fails { srt.Error } {
+        if size != 16 { fail .EncryptionUnsupported }
+        1u64
+    }
+    fn close(_slot: u64) { () }
+    fn input(_slot: u64, mut s: srt.Session, now: u64, bytes: [u8]) fails { srt.Error } {
+        calls.with { m => m.with { mut n => n += 1 } }
+        let good = Vec.filled(40, 0x67u8)
+        provide { MockTokenCrypto(good.view_of()) } { s.input(now, bytes)? }
+    }
+    fn send(_slot: u64, mut s: srt.Session, now: u64, bytes: [u8]) fails { srt.Error } {
+        let good = Vec.filled(40, 0x67u8)
+        provide { MockTokenCrypto(good.view_of()) } { s.send(now, bytes)? }
+    }
+}
+
+test "ingest listener caches failed conclusions, caps derivations, and binds only after auth" {
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let good_km = Vec.filled(40, 0x67u8)
+    let bad_km = Vec.filled(40, 0x62u8)
+    provide { Host.Disabled, reactor.Reactor.Sim(reactor.Faults {}), MockSrtAssociations(calls) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt("srt://127.0.0.1:9410?mode=listener&passphrase=abcdefghij&pbkeylen=16")?
+        let pipe = srt_open(mut io, url, false, false)?
+        defer dispose_srt(mut io, mut pipe)
+        assert pipe.listen.is_some() && pipe.peer.is_none()
+
+        // Unauthenticated inductions from multiple sources never bind the slot or invoke crypto.
+        let unauth1 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9411)?
+        let unauth2 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9412)?
+        let bad_fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9413)?
+        let good_fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9414)?
+        let target = reactor.Addr.ip("127.0.0.1", 9410)?
+        let c_unauth1 = srt.Session.new(srt.Config { mode: .Caller, socket: 101, initial: 1 }, 0)?
+        let c_unauth2 = srt.Session.new(srt.Config { mode: .Caller, socket: 102, initial: 2 }, 0)?
+        let _ = reactor.Reactor.send_to(mut io, unauth1, target, c_unauth1.next_datagram() ?? fail srt.Error.State)?
+        let _ = reactor.Reactor.send_to(mut io, unauth2, target, c_unauth2.next_datagram() ?? fail srt.Error.State)?
+        assert srt_pump(mut io, mut pipe, 0) && pipe.peer.is_none() && pipe.session.state() == .Induction
+        assert calls.with { m => m.with { n => n } } == 0
+
+        // Replayed invalid conclusions with a valid cookie invoke crypto once and are then cached.
+        let c_bad = srt.Session.new(srt.Config { mode: .Caller, socket: 103, initial: 3 }, 0)?
+        let _ = reactor.Reactor.send_to(mut io, bad_fd, target, c_bad.next_datagram() ?? fail srt.Error.State)?
+        assert srt_pump(mut io, mut pipe, 0) && pipe.peer.is_none()
+        let buf = [0u8; 2048]
+        let (.Bytes(n_bad), _) = reactor.Reactor.recv_from(mut io, bad_fd, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(bad_km.view_of()) } { c_bad.input(100, buf[0..n_bad])? }
+        let bad_concl = c_bad.next_datagram() ?? fail srt.Error.State
+        for _ in 0..20 {
+            let _ = reactor.Reactor.send_to(mut io, bad_fd, target, bad_concl)?
+            assert srt_pump(mut io, mut pipe, 0) && pipe.peer.is_none()
+        }
+        assert calls.with { m => m.with { n => n } } == 1
+
+        // Derivation burst cap stops unbounded crypto work while still answering inductions.
+        let before_cap = calls.with { m => m.with { n => n } }
+        for i in 0u16..8 {
+            let port = 9430u16 + i
+            let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", port)?
+            let peer = reactor.Addr.ip("127.0.0.1", port)?
+            let c_cap = srt.Session.new(srt.Config { mode: .Caller, socket: 200u32 + i.to_u32(), initial: 10 }, 0)?
+            assert !srt_listen_datagram(mut io, mut pipe, peer, c_cap.next_datagram() ?? fail srt.Error.State, 0, 1000)
+            let (.Bytes(nr), _) = reactor.Reactor.recv_from(mut io, fd, mut buf)? else { assert false; return }
+            provide { MockTokenCrypto(bad_km.view_of()) } { c_cap.input(100, buf[0..nr])? }
+            let concl = c_cap.next_datagram() ?? fail srt.Error.State
+            assert !srt_listen_datagram(mut io, mut pipe, peer, concl, 0, 1000)
+        }
+        for _ in 0..8 { let _ = srt_drain_waiting(mut io, mut pipe, 0, 1000) }
+        assert calls.with { m => m.with { n => n } } == before_cap + (SRT_KDF_BURST - 1)
+        // Inductions remain answered even while over the derivation cap.
+        let ind_fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9440)?
+        let ind_peer = reactor.Addr.ip("127.0.0.1", 9440)?
+        let c_ind = srt.Session.new(srt.Config { mode: .Caller, socket: 300, initial: 11 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, ind_peer, c_ind.next_datagram() ?? fail srt.Error.State, 0, 1000)
+        let (.Bytes(n_ind), _) = reactor.Reactor.recv_from(mut io, ind_fd, mut buf)? else { assert false; return }
+        assert n_ind == 64
+
+        // An expired cookie is rejected before crypto even with valid credentials.
+        let c_stale = srt.Session.new(srt.Config { mode: .Caller, socket: 104, initial: 4 }, 0)?
+        let stale_peer = reactor.Addr.ip("127.0.0.1", 9415)?
+        let stale_fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9415)?
+        assert !srt_listen_datagram(mut io, mut pipe, stale_peer, c_stale.next_datagram() ?? fail srt.Error.State, 0, 0)
+        let (.Bytes(n_stale), _) = reactor.Reactor.recv_from(mut io, stale_fd, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c_stale.input(100, buf[0..n_stale])? }
+        let stale_concl = c_stale.next_datagram() ?? fail srt.Error.State
+        let before_stale = calls.with { m => m.with { n => n } }
+        assert !srt_listen_datagram(mut io, mut pipe, stale_peer, stale_concl, 5000, SRT_COOKIE_BUCKET_US * 2)
+        assert !srt_drain_waiting(mut io, mut pipe, 5000, SRT_COOKIE_BUCKET_US * 2)
+        assert pipe.peer.is_none() && calls.with { m => m.with { n => n } } == before_stale
+
+        // After tokens refill, an authenticated caller binds the slot immediately.
+        let c_good = srt.Session.new(srt.Config { mode: .Caller, socket: 105, initial: 5 }, 0)?
+        let good_peer = reactor.Addr.ip("127.0.0.1", 9414)?
+        let t_ok = SRT_COOKIE_BUCKET_US * 2 + SRT_KDF_INTERVAL_US * 2
+        assert !srt_listen_datagram(mut io, mut pipe, good_peer, c_good.next_datagram() ?? fail srt.Error.State, 5040, t_ok)
+        let (.Bytes(n_good), _) = reactor.Reactor.recv_from(mut io, good_fd, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c_good.input(100, buf[0..n_good])? }
+        assert !srt_listen_datagram(mut io, mut pipe, good_peer, c_good.next_datagram() ?? fail srt.Error.State, 5040, t_ok)
+        assert srt_drain_waiting(mut io, mut pipe, 5040, t_ok)
+        assert pipe.peer == .Some(good_peer) && pipe.session.state() == .Connected
+        let (.Bytes(n_rsp), _) = reactor.Reactor.recv_from(mut io, good_fd, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c_good.input(200, buf[0..n_rsp])? }
+        assert c_good.state() == .Connected
+
+        // Publishing sockets do not install the ingest stateless listener.
+        let pub_url = validated_srt("srt://127.0.0.1:9420?mode=listener")?
+        let pub_pipe = srt_open(mut io, pub_url, false, true)?
+        defer dispose_srt(mut io, mut pub_pipe)
+        assert pub_pipe.listen.is_none()
+    }
 }

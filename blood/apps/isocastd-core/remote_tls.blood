@@ -71,17 +71,66 @@ priv fn accept_ticket(mut s: Server, i: u64, anchor: Vec<u8>, line: str)
     s.remote.certs = certs
 }
 
-priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i: u64, data: [u8])
+// Bound remote request and notification dispatch per connection, per peer
+// identity and per reactor turn so local control and media drains run promptly.
+priv const REMOTE_SLOT_REQUESTS: u64 = 4
+priv const REMOTE_PEER_REQUESTS: u64 = 8
+priv const REMOTE_TURN_REQUESTS: u64 = 16
+priv const REMOTE_PEER_BUDGET_US: u64 = 2000
+priv const REMOTE_TURN_BUDGET_US: u64 = 4000
+
+priv struct PeerBudget { id: str, requests: u64 = 0, elapsed_us: u64 = 0 }
+priv struct RemoteBudget {
+    started_us: u64,
+    turn_requests: u64 = 0,
+    turn_elapsed_us: u64 = 0,
+    peers: Vec<PeerBudget> = [],
+}
+
+priv fn RemoteBudget.new(now_us: u64) -> RemoteBudget {
+    RemoteBudget { started_us: now_us }
+}
+
+priv fn RemoteBudget.turn_open(b: RemoteBudget, now_us: u64) -> bool {
+    b.turn_requests < REMOTE_TURN_REQUESTS &&
+        b.turn_elapsed_us < REMOTE_TURN_BUDGET_US &&
+        now_us.saturating_sub(b.started_us) < REMOTE_TURN_BUDGET_US
+}
+
+priv fn RemoteBudget.can_run(b: RemoteBudget, peer: str, slot_requests: u64, now_us: u64) -> bool {
+    if !b.turn_open(now_us) || slot_requests >= REMOTE_SLOT_REQUESTS { return false }
+    if (b.peers.find_index { row => row.id == peer }) is .Some(i) {
+        if b.peers[i].requests >= REMOTE_PEER_REQUESTS || b.peers[i].elapsed_us >= REMOTE_PEER_BUDGET_US {
+            return false
+        }
+    }
+    true
+}
+
+priv fn RemoteBudget.record(mut b: RemoteBudget, peer: str, elapsed_us: u64) {
+    b.turn_requests += 1
+    b.turn_elapsed_us = b.turn_elapsed_us.saturating_add(elapsed_us)
+    if (b.peers.find_index { row => row.id == peer }) is .Some(i) {
+        b.peers[i].requests += 1
+        b.peers[i].elapsed_us = b.peers[i].elapsed_us.saturating_add(elapsed_us)
+    } else {
+        b.peers.push(PeerBudget { id: peer.clone(), requests: 1, elapsed_us })
+    }
+}
+
+priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i: u64, data: [u8],
+    mut budget: RemoteBudget, peer_key: str, mut slot_done: u64)
     needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { Fault } {
     if viewer_input(mut s, i, data) { return }
     for j in 0..data.len() {
         let byte = data[j]
         let complete = s.clients[i].line.feed(byte) ?? fail fault("remote frame too long")
         if !complete { continue }
+        let started = micros()
         let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? fail fault("remote frame: invalid UTF-8")
         if s.clients[i].access.is_none() {
             // TLS processing shares the deadline with the wire reads.
-            remote_input(mut s.remote, mut slot, [], micros()/1000)?
+            remote_input(mut s.remote, mut slot, [], started/1000)?
             let hello = remote_hello(s.cfg.stamp)?
             if !slot.anchor.is_empty() && !slot.paired {
                 accept_ticket(mut s, i, slot.anchor, line)?
@@ -89,6 +138,8 @@ priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
                 // Only a verified, persisted ticket earns a fresh Hello deadline.
                 slot.start = micros()/1000
                 s.clients[i].out.try_push(hello.to_frame()) ?? fail fault("hello")
+                slot_done += 1
+                budget.record(peer_key, micros().saturating_sub(started))
                 continue
             }
             let pin = isocast.remote.Fingerprint.parse(s.clients[i].remote_id) ?? fail fault("peer")
@@ -96,19 +147,31 @@ priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
             s.clients[i].access = .Some(access)
             slot.source = .None
             s.clients[i].line = ipc.LineCodec.new(1048576) ?? fail fault("remote line")
-            let seen = assigned(isocast.proto.get(s.remote.certs, pin.hex()), "seen", isocast.proto.value(Host.wall()/1000))
-            s.remote.certs = assigned(s.remote.certs, pin.hex(), seen)
-            persist_trust(s, s.remote.db, s.remote.certs, s.remote.port, s.remote.identity) ?? ()
+            let now_s = Host.wall()/1000
+            let prev_seen = isocast.proto.number(isocast.proto.get(s.remote.certs, pin.hex()), "seen", 0)
+            if prev_seen == 0 || now_s.saturating_sub(prev_seen) >= 60 {
+                let seen = assigned(isocast.proto.get(s.remote.certs, pin.hex()), "seen", isocast.proto.value(now_s))
+                s.remote.certs = assigned(s.remote.certs, pin.hex(), seen)
+                persist_trust(s, s.remote.db, s.remote.certs, s.remote.port, s.remote.identity) ?? ()
+            }
         } else {
             let fd = slot.fd
             rpc(mut s, mut io, fd, line)?
-            if j+1 < data.len() && viewer_input(mut s, i, data[j+1..data.len()]) { return }
-            if s.clients[i].drop { return }
+        }
+        let now_us = micros()
+        slot_done += 1
+        budget.record(peer_key, now_us.saturating_sub(started))
+        if s.clients[i].drop { return }
+        if s.clients[i].access.is_some() && j+1 < data.len() && viewer_input(mut s, i, data[j+1..data.len()]) { return }
+        if j+1 < data.len() && (!budget.can_run(peer_key, slot_done, now_us) || s.clients[i].out.len() >= 65536) {
+            s.clients[i].deferred = data[j+1..data.len()].to_vec()
+            return
         }
     }
 }
 
-priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i: u64, read: bool)
+priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i: u64, read: bool,
+    mut budget: RemoteBudget, peer_key: str)
     needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage,
         reactor.Reactor, tlsx.Tls } fails { Fault } {
     let fd = slot.fd
@@ -142,8 +205,12 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
     }
     let .Some(c) = slot.tls.take() else { fail fault("missing TLS handle") }
     errdefer tlsx.Tls.close(move c)
-    if pos < n { tlsx.Tls.feed_rx(mut c, buf[pos..n]) ?? fail fault("TLS input") }
+    if pos < n {
+        tlsx.Tls.feed_rx(mut c, buf[pos..n]) ?? fail fault("TLS input")
+        if slot.ready { slot.more_rx = true }
+    }
     let .Some(encrypted) = slot.encrypted.take() else { fail fault("missing TLS queue") }
+    let slot_done = 0u64
     for _ in 0..128 {
         if s.clients[i].drop { fail fault("remote: stream retired") }
         if !flush_queue(mut io, fd, mut encrypted)? { break }
@@ -170,6 +237,7 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
                 s.clients[i].out.try_push(hello.to_frame()) ?? fail fault("Hello")
             }
             slot.ready = true
+            slot.more_rx = true
             continue
         }
         if !s.clients[i].out.is_empty() {
@@ -182,13 +250,24 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
         // Plaintext, TLS output and the socket outbox have all drained.
         s.clients[i].frame_epoch = 0
         s.clients[i].frame_started = false
+        if !budget.can_run(peer_key, slot_done, micros()) { break }
+        if !s.clients[i].deferred.is_empty() {
+            let pending = std.mem.take(mut s.clients[i].deferred)
+            remote_data(mut s, mut io, mut slot, i, pending, mut budget, peer_key, mut slot_done)?
+            continue
+        }
         let got = tlsx.Tls.read(mut c, mut buf) ?? fail fault("remote read")
-        if got == 0 { break }
-        remote_data(mut s, mut io, mut slot, i, buf[0..got])?
+        if got == 0 {
+            slot.more_rx = false
+            break
+        }
+        slot.more_rx = true
+        remote_data(mut s, mut io, mut slot, i, buf[0..got], mut budget, peer_key, mut slot_done)?
     }
     let pending = !encrypted.is_empty() || !s.clients[i].out.is_empty() || s.clients[i].frame_epoch != 0
+    if pending { s.clients[i].readable = false }
     if pending != s.clients[i].pending {
-        reactor.Reactor.set_interest(mut io, fd, if pending { .ReadWrite } else { .Read }) ?? fail fault("remote readiness")
+        reactor.Reactor.set_interest(mut io, fd, if pending { .Write } else { .Read }) ?? fail fault("remote readiness")
         s.clients[i].pending = pending
     }
     slot.encrypted = .Some(encrypted)
@@ -206,8 +285,23 @@ priv fn remote_accept(mut s: Server, io: reactor.Loop, mut slots: Vec<RemoteSlot
         slot.start = micros()/1000
         slot.source = .Some(source)
         slot.window = if s.remote.until != 0 { s.remote.expires_at } else { 0u64 }
+        slot.more_rx = false
         s.clients.push(Client { fd, line, out, remote: true })
         return true
+    }
+    false
+}
+
+priv fn remote_pending_work(clients: [Client], slots: Vec<RemoteSlot>) -> bool {
+    for slot in slots {
+        if slot.fd == 0 { continue }
+        let .Some(i) = (clients.find_index { peer => peer.remote && peer.fd == slot.fd }) else { continue }
+        let c = clients[i]
+        if c.drop { return true }
+        if !c.pending && c.out.len() < 65536 &&
+            (c.readable || (slot.ready && (!c.deferred.is_empty() || slot.more_rx))) {
+            return true
+        }
     }
     false
 }
@@ -215,14 +309,77 @@ priv fn remote_accept(mut s: Server, io: reactor.Loop, mut slots: Vec<RemoteSlot
 priv fn pump_remote(mut s: Server, mut io: reactor.Loop, mut slots: Vec<RemoteSlot>)
     needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, tlsx.Tls } {
     if s.remote.until != 0 && micros()/1000000 >= s.remote.until { cancel_window(mut s.remote) }
-    for slot in mut slots {
-        if slot.fd == 0 { continue }
-        let .Some(i) = (s.clients.find_index { peer => peer.remote && peer.fd == slot.fd }) else { close_slot(mut slot); continue }
-        let read = s.clients[i].readable
-        s.clients[i].readable = false
-        if s.clients[i].drop || (try remote_step(mut s, mut io, mut slot, i, read)).is_err() {
+    let total = slots.len()
+    if total == 0 { return }
+    let budget = RemoteBudget.new(micros())
+    let start = s.remote.cursor % total
+    let next_cursor = start
+    for step in 0..total {
+        let k = (start + step) % total
+        if slots[k].fd == 0 { continue }
+        let .Some(i) = (s.clients.find_index { peer => peer.remote && peer.fd == slots[k].fd }) else { close_slot(mut slots[k]); continue }
+        let peer_key = if s.clients[i].remote_id.is_empty() { "slot:${slots[k].fd}" } else { s.clients[i].remote_id.clone() }
+        let before = budget.turn_requests
+        let want_read = s.clients[i].readable
+        let can_dispatch = budget.can_run(peer_key, 0, micros())
+        let allow_read = want_read && !s.clients[i].pending && (!slots[k].ready || s.clients[i].access.is_none() ||
+            (s.clients[i].deferred.is_empty() && !slots[k].more_rx && s.clients[i].out.len() < 65536 && can_dispatch))
+        if allow_read { s.clients[i].readable = false }
+        let need_step = s.clients[i].drop || allow_read || slots[k].source.is_some() || !s.clients[i].out.is_empty() ||
+            s.clients[i].pending || (slots[k].ready && (!s.clients[i].deferred.is_empty() || slots[k].more_rx) && can_dispatch)
+        if !need_step { continue }
+        if s.clients[i].drop || (try remote_step(mut s, mut io, mut slots[k], i, allow_read, mut budget, peer_key)).is_err() {
             s.clients[i].drop = true
-            close_slot(mut slot)
+            close_slot(mut slots[k])
         }
+        if budget.turn_requests > before { next_cursor = (k + 1) % total }
+    }
+    s.remote.cursor = next_cursor
+}
+
+test "remote work budget caps per-slot, per-peer and per-turn requests and elapsed time" {
+    let b = RemoteBudget.new(1000)
+    // One connection stops at REMOTE_SLOT_REQUESTS; a second connection of the
+    // same peer identity finishes the per-peer share without exhausting the turn.
+    for n in 0u64..REMOTE_SLOT_REQUESTS {
+        assert b.can_run("peer-a", n, 1100)
+        b.record("peer-a", 100)
+    }
+    assert !b.can_run("peer-a", REMOTE_SLOT_REQUESTS, 1100)
+    for n in 0u64..(REMOTE_PEER_REQUESTS - REMOTE_SLOT_REQUESTS) {
+        assert b.can_run("peer-a", n, 1200)
+        b.record("peer-a", 100)
+    }
+    assert !b.can_run("peer-a", 0, 1200)
+    // A second peer identity still has budget in the same turn.
+    assert b.can_run("peer-b", 0, 1200)
+    b.record("peer-b", REMOTE_PEER_BUDGET_US)
+    assert !b.can_run("peer-b", 1, 1200)
+    // Elapsed turn budget closes the turn for all peers.
+    let timed = RemoteBudget.new(5000)
+    assert timed.can_run("peer-c", 0, 5000 + REMOTE_TURN_BUDGET_US - 1)
+    assert !timed.can_run("peer-c", 0, 5000 + REMOTE_TURN_BUDGET_US)
+}
+
+test "incomplete handshake and write-blocked remote slots do not force zero-timeout polling" {
+    provide { tlsx.Disabled } {
+        let client = Client {
+            fd: 7, line: ipc.LineCodec.new(1023)?, out: ipc.Outbox.new(1024)?,
+            remote: true, readable: false, pending: false,
+        }
+        let slots = Vec.new_linear<RemoteSlot>()
+        slots.push_linear(RemoteSlot { fd: 7, ready: false, more_rx: true })
+        defer { Vec.drain_with(move slots) { move slot => dispose_slot(move slot) } }
+        // A partial ClientHello or silent pre-Hello slot must not spin poll(0),
+        // while keeping slot.source set so the handshake deadline still runs.
+        slots[0].source = .Some(std.sys.IpAddr.parse("127.0.0.1")?)
+        assert slots[0].source.is_some()
+        assert !remote_pending_work([client.clone()], slots)
+        // Once TLS is ready and unread decrypted/deferred work exists, poll(0) resumes it.
+        slots[0].ready = true
+        assert remote_pending_work([client.clone()], slots)
+        // When socket writes are pending, poll waits for writability instead of spinning.
+        client.pending = true
+        assert !remote_pending_work([client.clone()], slots)
     }
 }

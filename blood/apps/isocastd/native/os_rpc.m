@@ -184,23 +184,28 @@ static NSString *const cameraID = @"dev.isocast.isocastd.camera";
 // Only the release engine, inside the installed app, may manage the
 // extension. In particular, ad hoc signing a loose command is insufficient.
 static NSString *embeddedCameraVersion(void) {
-    NSBundle *engine = NSBundle.mainBundle;
-    NSString *path = engine.bundlePath.stringByResolvingSymlinksInPath;
-    if (![path hasPrefix:@"/Applications/"] || ![path.pathExtension isEqual:@"app"] ||
-        ![path.pathComponents[2].pathExtension isEqual:@"app"] ||
-        ![engine.bundleIdentifier isEqual:@"dev.isocast.isocastd"]) return nil;
-    NSURL *url = [engine.bundleURL URLByAppendingPathComponent:
-        @"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension"];
-    NSBundle *extension = [NSBundle bundleWithURL:url];
-    if (![extension.bundleIdentifier isEqual:cameraID]) return nil;
-    SecCodeRef code = NULL;
-    SecRequirementRef rule = NULL;
-    OSStatus err = SecCodeCopySelf(kSecCSDefaultFlags, &code);
-    if (!err) err = SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.isocast.isocastd\" and certificate leaf[subject.OU] = \"9G68SMNHEU\""), kSecCSDefaultFlags, &rule);
-    if (!err) err = SecCodeCheckValidity(code, kSecCSDefaultFlags, rule);
-    if (rule) CFRelease(rule);
-    if (code) CFRelease(code);
-    return err ? nil : [extension objectForInfoDictionaryKey:@"CFBundleVersion"];
+    static dispatch_once_t once;
+    static NSString *cached;
+    dispatch_once(&once, ^{
+        NSBundle *engine = NSBundle.mainBundle;
+        NSString *path = engine.bundlePath.stringByResolvingSymlinksInPath;
+        if (![path hasPrefix:@"/Applications/"] || ![path.pathExtension isEqual:@"app"] ||
+            ![path.pathComponents[2].pathExtension isEqual:@"app"] ||
+            ![engine.bundleIdentifier isEqual:@"dev.isocast.isocastd"]) return;
+        NSURL *url = [engine.bundleURL URLByAppendingPathComponent:
+            @"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension"];
+        NSBundle *extension = [NSBundle bundleWithURL:url];
+        if (![extension.bundleIdentifier isEqual:cameraID]) return;
+        SecCodeRef code = NULL;
+        SecRequirementRef rule = NULL;
+        OSStatus err = SecCodeCopySelf(kSecCSDefaultFlags, &code);
+        if (!err) err = SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.isocast.isocastd\" and certificate leaf[subject.OU] = \"9G68SMNHEU\""), kSecCSDefaultFlags, &rule);
+        if (!err) err = SecCodeCheckValidity(code, kSecCSDefaultFlags, rule);
+        if (rule) CFRelease(rule);
+        if (code) CFRelease(code);
+        cached = err ? nil : [extension objectForInfoDictionaryKey:@"CFBundleVersion"];
+    });
+    return cached;
 }
 
 @interface IsoCameraRequest : NSObject <OSSystemExtensionRequestDelegate>

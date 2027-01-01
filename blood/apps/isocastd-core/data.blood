@@ -142,7 +142,8 @@ priv struct SnapRequest {
 }
 
 priv struct SnapJob {
-    client: u64, peer: u64, req_id_json: str, cover_epoch: u64, target: str, request: SnapRequest,
+    client: u64, peer: u64, req_id_json: str, remote: bool = false, peer_key: str = "",
+    cover_epoch: u64, target: str, request: SnapRequest,
 }
 
 priv struct SnapFrame {
@@ -168,6 +169,7 @@ priv struct SnapBus {
     cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>> = std.sync.Shared.new_mutex(CoverFrames {}),
     lookups: std.sync.Channel<Lookup> = std.sync.Channel.new<Lookup>(1),
     resolved: std.sync.Channel<(u64, bool)> = std.sync.Channel.new<(u64, bool)>(2),
+    inventory: InventoryBus = InventoryBus {},
     accounts: AccountBus = account_bus(), outbound: Outbound = outbound(),
     upload: UploadBus,
     jobs: std.sync.Channel<SnapWork>,
@@ -179,9 +181,10 @@ priv fn snap_bus(wake: reactor.Waker) -> SnapBus fails { Fault } {
 }
 
 priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
-    let SnapBus { jobs, done, accounts, outbound, upload, lookups, resolved, cover_frames } = move bus
+    let SnapBus { jobs, done, accounts, outbound, upload, inventory, lookups, resolved, cover_frames } = move bus
     free_outbound(move outbound)
     release_uploads(move upload)
+    release_inventory(move inventory)
     let left = cover_frames.with_mutex { mut slot => slot.ready.take() }
     if left is .Some(image) { release_snapshot(image) }
     std.sync.Shared.release_mutex(move cover_frames)
@@ -396,4 +399,39 @@ test "cover_frames_match preserves identical cover media across collection switc
     assert !cover_frames_match(2, 5, sig_base, 3, 6, sig_renamed)
     assert !cover_frames_match(2, 5, sig_base, 3, 5, sig_changed)
     assert !cover_frames_match(2, 5, sig_base, 3, 5, "")
+}
+
+test "frame notifications skip snapshot work and remote callers cannot fill the full snapshot queue" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Snap","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        for fd in [10u64, 11u64, 12u64, 13u64, 14u64] {
+            let c = Client { fd, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+            s.clients.push(move c)
+        }
+        let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "viewer" }
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+        let note = isocast.proto.Request { method: "frame", params: .Null, notification: true, client_id: 10 }
+        assert queue_picture(mut s, remote, note, true)?.is_null()
+        assert s.snap_queue.is_empty()
+        let remote2 = isocast.proto.Caller.RemotePeer { id: "peer2", name: "viewer2" }
+        let remote3 = isocast.proto.Caller.RemotePeer { id: "peer3", name: "viewer3" }
+        let req1 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 10 }
+        let req2 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 11 }
+        let req3 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 12 }
+        let req_mcp = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 13 }
+        let req_loc = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 14 }
+        assert queue_picture(mut s, remote, req1, true)?.is_null()
+        // Same remote peer is capped at 1 pending job so another remote peer keeps the second slot.
+        assert (try queue_picture(mut s, remote, req1, true)).is_err()
+        assert queue_picture(mut s, remote2, req2, true)?.is_null()
+        assert s.snap_queue.len() == 2
+        // Total remote pending jobs cap at 2; local callers and local MCP agents queue together.
+        assert (try queue_picture(mut s, remote3, req3, true)).is_err()
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, local, req_loc, true)?.is_null()
+        assert s.snap_queue.len() == 6
+    }
 }
