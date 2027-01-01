@@ -1,0 +1,366 @@
+namespace isocastd_core
+
+// Paths are resolved under the instance lock. An override, even one that
+// happens to spell the default path, must never grant migration access.
+pub fn credential_service(service: str) -> str needs { std.sys.Env } {
+    let socket = std.sys.Env.var_non_empty("ISOCAST_SOCKET") ?? ""
+    let setup = std.sys.Env.var_non_empty("ISOCAST_SETUP") ?? ""
+    if service.is_empty() || (socket.is_empty() && setup.is_empty()) { return service.clone() }
+    "$service.isolated.${credential_name(socket, setup)}"
+}
+
+// Store effects supply the Blood account alone. Recover its 0.0.19
+// spelling for the receipt as well, so a different spelling of the same
+// IPv6 address or official ingest cannot revive a retired item.
+priv fn migration_account(account: str) -> str {
+    if account == "obs-websocket" { return account.clone() }
+    let canvas = "main"
+    let id = "main"
+    let base = account.clone()
+    if (try account.strip_prefix("canvas:")) is .Ok(rest) {
+        let view = rest.split_once(":") ?? return ""
+        let row = view.after.split_once(":") ?? return ""
+        canvas = view.before
+        id = row.before
+        base = row.after
+    } else if (try account.split_once(" [")) is .Ok(row) {
+        base = row.before
+        id = row.after.strip_suffix("]") ?? return ""
+    }
+    if base is "twitch" | "youtube" | "facebook" | "kick" { return account.clone() }
+    let pair = base.split_once(":") ?? return ""
+    let custom = pair.before is "rtmp" | "rtmps"
+    if !custom && (!(pair.before is "twitch" | "youtube" | "facebook" | "kick") || pair.after.starts_with("srt://")) { return "" }
+    let old = if custom { previous_stream("custom", base) } else { previous_stream(pair.before, pair.after) }
+    if old.is_empty() { return account.clone() }
+    isocast.control.canvas_account(canvas, id, old)
+}
+
+// 0.0.19 canonicalized IPv6 and ports, and ignored one trailing DNS
+// dot for official ingests only. Never fall back from a scoped URL to a
+// bare service just because the scoped item was not found.
+priv fn previous_stream(site: str, raw: str) -> str {
+    if !(site is "custom" | "twitch" | "youtube" | "facebook" | "kick") { return "" }
+    let server = raw.trim()
+    if server.is_empty() { return if site == "custom" { "" } else { site.clone() } }
+    if server.starts_with("srt://") { return "" }
+    let url = if site == "kick" && !(server.split_once("://") ?? return "").after.trim_matches("/").contains("/") {
+        "${server.trim_matches("/")}/app"
+    } else { server.clone() }
+    let endpoint = rtmp.parse_url(url) ?? return ""
+    let scheme = if endpoint.secure { "rtmps" } else { "rtmp" }
+    let port = if endpoint.port == (if endpoint.secure { 443 } else { 1935 }) { "" } else { ":${endpoint.port}" }
+    let host = endpoint.host.ascii_lower_str()
+    if host.contains(":") {
+        let ip = std.sys.Ipv6Addr.parse(host) ?? return ""
+        host = "[$ip]"
+    }
+    // Rust trims slashes from the whole path including the query.
+    // In particular, live2/?backup=1 is distinct from live2?backup=1.
+    let parts = (url.split_once("://") ?? return "").after.split_once("/") ?? return ""
+    let app = parts.after.trim_matches("/")
+    if app.contains("[") || app.contains("]") { return "" }
+    let canonical = "$scheme://$host$port/$app"
+    if site == "custom" { return canonical }
+    let dns = host.strip_suffix(".") ?? host.clone()
+    if isocast.control.key_account(site, "$scheme://$dns$port/$app") == site {
+        for part in dns.split(".") {
+            if part.is_empty() || part.starts_with("-") || part.ends_with("-") { return "" }
+            let bytes: [u8] = part
+            for ch in bytes {
+                if !std.text.is_ascii_alpha(ch) && !(ch >= '0' && ch <= '9') && ch != '-' { return "" }
+            }
+        }
+        return site.clone()
+    }
+    "$site:$canonical"
+}
+
+priv fn previous_secret(os: str, files: bool, service: str, account: str) -> Option<secrets.Secret>
+    needs { secrets.Secrets } fails { secrets.Error } {
+    if service.is_empty() || account.is_empty() || service.contains("\0") || account.contains("\0") { fail .InvalidKey }
+    if os == "linux" {
+        // The file wins in the old store. A zero-byte file is a deletion
+        // made offline and must suppress an older keyring value.
+        let file = secrets.Secrets.lookup(.ConfigFile { application: "isocast", name: credential_name(service, account) })?
+        if file.is_some() || files { return file }
+        return secrets.Secrets.lookup(.Attributes { application: "isocast", service: service.clone(), account: account.clone() })?
+    }
+    if files { return .None }
+    if os == "windows" {
+        let name = "Isocast/v1/${std.enc.hex_str(service)}/${std.enc.hex_str(account)}"
+        return secrets.Secrets.lookup(.Target(name))?
+    }
+    if os == "macos" { return secrets.Secrets.lookup(.Password { service: service.clone(), account: account.clone() })? }
+    .None
+}
+
+// All aliases share a receipt. Only the store and exact Blood account
+// most recently written by the user may supply a value. A miss is final.
+priv fn store_marker(s: Server, account: str) -> Vec<u8> {
+    let bytes: Vec<u8> = if s.cfg.file_keys { b"file" } else { b"host" }
+    bytes.push_bytes(credential_name(s.cfg.service, account))
+    bytes
+}
+
+priv fn record_store(s: Server, account: str, old: str) -> bool needs { std.sys.Fs } {
+    if !private_dir(s.book, "${s.book.dir}/keys") { return false }
+    (try std.sys.Fs.write("${file_for(s, old)}.store", store_marker(s, account))).is_ok()
+}
+
+priv fn upgraded(s: Server, account: str, old: str) -> Option<secrets.Secret>
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    let app = s.cfg.service.strip_suffix(".stream") ?? return stored(s, account)?
+    if old.is_empty() { return stored(s, account)? }
+    let path = "${file_for(s, old)}.store"
+    if exists(path)? {
+        let receipt = std.sys.Fs.read_regular_bounded_nofollow(path, 68) ?? fail fault("cannot check credential store")
+        if !std.bytes.eq(receipt, store_marker(s, account)) { return .None }
+        return stored(s, account)?
+    }
+    let current = stored(s, account)?
+    if current.is_some() { return current }
+    let password = account == "obs-websocket"
+    let service = if password { "$app.websocket" } else { s.cfg.service.clone() }
+    let value = previous_secret(s.cfg.os, s.cfg.file_keys, service, old) ?? fail fault("cannot read previous credentials")
+    // Rust also read its original, shared stream service on a clean miss.
+    if value.is_none() && !password && !s.cfg.file_keys && s.cfg.os != "linux" && service != "dev.isocast.stream" {
+        value = previous_secret(s.cfg.os, false, "dev.isocast.stream", old) ?? fail fault("cannot read previous credentials")
+    }
+    let .Some(key) = value else { return .None }
+    if key.expose().is_empty() { key.wipe(); return .None }
+    if !std.bytes.is_valid_utf8(key.expose()) || (!password && !isocast.control.valid_key(key.expose())) {
+        key.wipe()
+        fail fault("invalid previous credential")
+    }
+    if !write_secret(s, account, key, false) {
+        key.wipe()
+        fail fault("cannot copy previous credential")
+    }
+    .Some(key)
+}
+
+// Only definite absence permits automatic files. A failed probe keeps
+// the keyring selected; a later credential operation can retry it.
+pub fn linux_file_store(preference: str, present: Result<bool, secrets.Error>) -> bool fails { Fault } {
+    if preference == "file" { return true }
+    if preference.is_empty() { return present is .Ok(false) }
+    if present is .Ok(true) { return false }
+    fail fault("Secret Service unavailable")
+}
+
+test "credential upgrade: only an absent keyring permits automatic fallback" {
+    assert linux_file_store("", .Ok(false))?
+    assert !linux_file_store("", .Ok(true))?
+    assert !linux_file_store("secretservice", .Ok(true))?
+    assert (try linux_file_store("secretservice", .Ok(false))).is_err()
+    for e in [secrets.Error.Unavailable, secrets.Error.Full, secrets.Error.Disabled] {
+        assert !linux_file_store("", .Err(e))?
+        assert (try linux_file_store("secretservice", .Err(e))).is_err()
+        assert linux_file_store("file", .Err(e))?
+    }
+}
+
+test "credential upgrade: RTMP account vectors include every canvas and destination form" {
+    let custom = previous_stream("custom", "rtmp://HoSt:1935/live/x/")
+    assert custom == "rtmp://host/live/x"
+    assert previous_stream("custom", "rtmp://[0:0:0:0:0:0:0:1]:1935/app") == "rtmp://[::1]/app"
+    assert previous_stream("youtube", "rtmps://b.rtmps.youtube.com:443/live2?backup=1") == "youtube"
+    assert previous_stream("twitch", "rtmps://live.Twitch.tv./app") == "twitch"
+    assert previous_stream("twitch", "rtmp://live.twitch.tv/app") == "twitch:rtmp://live.twitch.tv/app"
+    assert previous_stream("facebook", "rtmps://edge.fbcdn.net:8443/rtmp") == "facebook:rtmps://edge.fbcdn.net:8443/rtmp"
+    assert previous_stream("kick", "rtmps://a.global-contribute.live-video.net") == "kick"
+    assert previous_stream("kick", "rtmps://other.example") == "kick:rtmps://other.example/app"
+    assert previous_stream("twitch", "rtmps://bad-.twitch.tv/app").is_empty()
+    assert previous_stream("custom", "").is_empty() && previous_stream("custom", "srt://127.0.0.1:1234").is_empty()
+    assert previous_stream("youtube", "rtmps://a.rtmps.youtube.com/live2/?backup=1") == "youtube:rtmps://a.rtmps.youtube.com/live2/?backup=1"
+    assert migration_account("canvas:vertical:aux:twitch:rtmps://live.twitch.tv./app") == "canvas:vertical:aux:twitch"
+    assert migration_account("rtmp://[0:0:0:0:0:0:0:1]/app [aux]") == "rtmp://[::1]/app [aux]"
+    assert migration_account("canvas:vertical:aux:custom:srt://127.0.0.1:1234").is_empty()
+    assert migration_account("isocast-remote-ed25519").is_empty()
+    assert previous_stream("twitch", "") == "twitch"
+    assert isocast.control.canvas_account("main", "main", custom) == custom
+    assert isocast.control.canvas_account("main", "extra", custom) == "$custom [extra]"
+    assert isocast.control.canvas_account("vertical", "main", custom) == "canvas:vertical:main:$custom"
+    assert isocast.control.canvas_account("stage", "extra", custom) == "canvas:stage:extra:$custom"
+    assert credential_name("dev.isocast.unbundled.stream", "twitch") == "5dfcee695d5a827db5616bd99b715fe9871c09e76efaea0939e3cd72f44ab8c6"
+}
+
+// Keep simulated native names outside the ordinary in-memory namespace.
+priv layer PreviousStore: secrets.Secrets needs { secrets.Secrets } {
+    fn lookup(source: secrets.Legacy) -> Option<secrets.Secret> fails { secrets.Error } {
+        let key = match source {
+            .Password { service, account } => secrets.Key.new(service, account)?,
+            .Target(name) => secrets.Key.new("win", name)?,
+            .ConfigFile { application, name } => secrets.Key.new("file.$application", name)?,
+            .Attributes { application, service, account } => secrets.Key.new("$application.$service", account)?,
+        }
+        secrets.Secrets.get(key)?
+    }
+    ..
+}
+
+test "credential upgrade: copy once, isolate overrides and keep deletions across restarts and stores" {
+    provide { std.sys.Env.Test, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        provide { PreviousStore } {
+            let service = "dev.isocast.unbundled.stream"
+            let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+                service: credential_service(service), plugins: "", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/book", private_dirs: ["/book/keys"], log: isocast.history.Journal.new(),
+                lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            std.sys.Fs.make_dir_all("/book/keys")?
+            let setup = isocast.proto.parse_setup(r#"{"stream":{"service":"twitch"}}"#)?
+            let s = Server { local: 1, book, cfg, key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            let before = secrets.Secret.new("first")
+            let after = secrets.Secret.new("second")
+            defer before.wipe()
+            defer after.wipe()
+            // The 0.0.19 account store was a proposal. An unscoped item is
+            // not evidence that its grant belongs to this client or origin.
+            let providers = account_settings()
+            let provider = providers[0]
+            secrets.Secrets.set(secrets.Key.new("dev.isocast.unbundled.account", provider.site)?, before)?
+            assert read_grant(s, provider)?.is_none()
+            let grant = secrets.Secret.new([0u8,0,0,0,0,0,0,42, 0,0,0,1, 65,66])
+            defer grant.wipe()
+            assert persist_secret(s, provider.key, grant, false)
+            let .Some(token) = read_grant(s, provider)? else { assert false; return }
+            defer token.wipe()
+            assert token.expires_at_sec == .Some(42) && std.bytes.eq(token.access_token.expose(), b"A")
+            std.sys.Env.Test.set("ISOCAST_TEST_OAUTH", "http://127.0.0.1:9000")
+            let mocks = account_settings()
+            assert read_grant(s, mocks[0])?.is_none()
+            let original = secrets.Key.new(service, "twitch")?
+            secrets.Secrets.set(original, before)?
+            for flag in ["ISOCAST_SOCKET", "ISOCAST_SETUP"] {
+                std.sys.Env.Test.set(flag, "/other")
+                s.cfg.service = credential_service(service)
+                assert stream_secret(s, "main", "main", s.ctl.setup.stream)?.is_none()
+                std.sys.Env.Test.unset(flag)
+            }
+            s.cfg.service = credential_service(service)
+            s.cfg.file_keys = true
+            assert stream_secret(s, "main", "main", s.ctl.setup.stream)?.is_none()
+            s.cfg.file_keys = false
+            sync_key(mut s)
+            defer s.key.wipe()
+            assert std.bytes.eq(s.key.expose(), b"first")
+            let copy = store_key(s, "twitch")?
+            let .Some(copied) = secrets.Secrets.get(copy)? else { assert false; return }
+            defer copied.wipe()
+            assert copy != original && std.bytes.eq(copied.expose(), b"first")
+            assert persist_secret(s, "twitch", after, false)
+            let live = publishing_key(s, "main", "main", s.ctl.setup.stream)?
+            defer live.wipe()
+            assert std.bytes.eq(live.expose(), b"second")
+            assert persist_secret(s, "twitch", after, true)
+            let restarted = Server { local: 2, book: s.book.clone(), cfg: s.cfg.clone(),
+                key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(s.ctl.setup.clone()) }
+            sync_key(mut restarted)
+            assert restarted.key.expose().is_empty()
+            let .Some(untouched) = secrets.Secrets.get(original)? else { assert false; return }
+            defer untouched.wipe()
+            assert std.bytes.eq(untouched.expose(), b"first")
+            let variant = s.ctl.setup.stream.clone()
+            variant.server = "rtmps://live.twitch.tv./app"
+            assert stream_secret(restarted, "main", "main", variant)?.is_none()
+            let shared = secrets.Key.new("dev.isocast.stream", "twitch [alias]")?
+            secrets.Secrets.set(shared, before)?
+            let alias = publishing_key(s, "main", "alias", variant)?
+            defer alias.wipe()
+            assert std.bytes.eq(alias.expose(), b"first")
+            assert persist_secret(s, "twitch:rtmps://live.twitch.tv./app [alias]", after, true)
+            assert stream_secret(restarted, "main", "alias", restarted.ctl.setup.stream)?.is_none()
+            assert stream_secret(restarted, "main", "alias", variant)?.is_none()
+            let untouched_account = "twitch [never-read]"
+            secrets.Secrets.set(secrets.Key.new(service, untouched_account)?, before)?
+            assert persist_secret(s, untouched_account, after, true)
+            assert stream_secret(restarted, "main", "never-read", restarted.ctl.setup.stream)?.is_none()
+            s.cfg.os = "windows"
+            assert (try previous_secret("windows", false, service, "bad\0name")) is .Err(.InvalidKey)
+            let target = "Isocast/v1/6465762e69736f636173742e756e62756e646c65642e73747265616d/63616e7661733a766572746963616c3a6261636b75703a72746d703a2f2f72656c61792fe99baa"
+            secrets.Secrets.set(secrets.Key.new("win", target)?, before)?
+            let route = s.ctl.setup.stream.clone()
+            route.service = "custom"
+            route.server = "rtmp://relay/\u{96ea}"
+            let unicode = publishing_key(s, "vertical", "backup", route)?
+            defer unicode.wipe()
+            assert std.bytes.eq(unicode.expose(), b"first")
+            let win = secrets.Key.new("win", "Isocast/v1/6465762e69736f636173742e756e62756e646c65642e776562736f636b6574/6f62732d776562736f636b6574")?
+            secrets.Secrets.set(win, before)?
+            let ws = "obs-websocket"
+            s.cfg.file_keys = true
+            assert upgraded(s, ws, ws)?.is_none()
+            s.cfg.file_keys = false
+            let .Some(password) = upgraded(s, ws, ws)? else { assert false; return }
+            defer password.wipe()
+            assert std.bytes.eq(password.expose(), b"first")
+            secrets.Secrets.set(win, after)?
+            let .Some(again) = upgraded(s, ws, ws)? else { assert false; return }
+            defer again.wipe()
+            assert std.bytes.eq(again.expose(), b"first")
+            assert persist_secret(s, ws, after, true) && upgraded(s, ws, ws)?.is_none()
+            s.cfg.os = "linux"
+            let st = s.ctl.setup.stream.clone()
+            let dest = "canvas:vertical:backup:twitch"
+            let ring = secrets.Key.new("isocast.$service", dest)?
+            let file = secrets.Key.new("file.isocast", credential_name(service, dest))?
+            secrets.Secrets.set(ring, before)?
+            s.cfg.file_keys = true
+            assert stream_secret(s, "vertical", "backup", st)?.is_none()
+            secrets.Secrets.set(file, secrets.Secret.new([]))?
+            s.cfg.file_keys = false
+            assert stream_secret(s, "vertical", "backup", st)?.is_none()
+            let broken = secrets.Secret.new([0xffu8])
+            defer broken.wipe()
+            secrets.Secrets.set(file, broken)?
+            assert (try stream_secret(s, "vertical", "backup", st)).is_err()
+            assert secrets.Secrets.get(store_key(s, dest)?)?.is_none()
+            secrets.Secrets.set(file, after)?
+            let loaded = publishing_key(s, "vertical", "backup", st)?
+            defer loaded.wipe()
+            assert std.bytes.eq(loaded.expose(), b"second")
+            s.cfg.file_keys = true
+            let saved = publishing_key(s, "vertical", "backup", st)?
+            defer saved.wipe()
+            assert std.bytes.eq(saved.expose(), b"second") && std.sys.Fs.exists(file_for(s, dest))?
+            assert persist_secret(s, dest, before, true)
+            assert stream_secret(s, "vertical", "backup", st)?.is_none()
+            s.cfg.file_keys = false
+            assert stream_secret(s, "vertical", "backup", st)?.is_none()
+            secrets.Secrets.set(secrets.Key.new("isocast.$service", "twitch [aux]")?, before)?
+            let aux = publishing_key(s, "main", "aux", st)?
+            defer aux.wipe()
+            assert std.bytes.eq(aux.expose(), b"first")
+            assert persist_secret(s, "twitch [aux]", after, false)
+            assert secrets.Secrets.delete(store_key(s, "twitch [aux]")?)?
+            assert stream_secret(s, "main", "aux", st)?.is_none()
+
+            // An inaccessible collection is an error, including on clear.
+            // The same server must discover the old item after unlock.
+            s.ctl.setup.stream.service = "youtube"
+            let old = secrets.Key.new("isocast.$service", "youtube")?
+            secrets.Secrets.set(old, before)?
+            let path = file_for(s, "youtube")
+            provide { secrets.Secrets.Disabled } {
+                sync_key(mut s)
+                assert s.key.expose().is_empty() && !s.ctl.keys.contains("main")
+                assert (try publishing_key(s, "main", "main", s.ctl.setup.stream)).is_err()
+                assert !persist_secret(s, "youtube", after, false)
+                assert !persist_secret(s, "youtube", after, true)
+                assert (try upgraded(s, ws, ws)).is_err()
+            }
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.store")?
+            sync_key(mut s)
+            assert std.bytes.eq(s.key.expose(), b"first") && s.ctl.keys.contains("main")
+            assert !std.sys.Fs.exists("$path.store")?
+            assert persist_secret(s, "youtube", after, true)
+            assert std.sys.Fs.exists("$path.store")? && stream_secret(s, "main", "main", s.ctl.setup.stream)?.is_none()
+            let .Some(kept) = secrets.Secrets.get(old)? else { assert false; return }
+            defer kept.wipe()
+            assert std.bytes.eq(kept.expose(), b"first")
+        }
+    }
+}

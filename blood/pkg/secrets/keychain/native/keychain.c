@@ -61,7 +61,8 @@ static int32_t result(OSStatus status) {
 }
 
 static bool field(CFMutableDictionaryRef q, CFStringRef key, const uint8_t *p, size_t n) {
-    if (!p || !n || n > KEY_BYTES || memchr(p, 0, n)) return false;
+    /* Validated current keys are <= KEY_BYTES; old URL accounts may be longer. */
+    if (!p || !n || n > MAX_BYTES || memchr(p, 0, n)) return false;
     CFStringRef text = CFStringCreateWithBytes(NULL, p, (CFIndex)n, kCFStringEncodingUTF8, false);
     if (!text) return false;
     CFDictionarySetValue(q, key, text);

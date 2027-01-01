@@ -5,7 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { INVALID = -1, FULL = -2, UNAVAILABLE = -3, KEY_BYTES = 256 };
+/* Modern Credential Manager and the 0.0.19 writer allow 5 * 512 bytes.
+ * Some MinGW headers still publish the pre-Windows 7 limit of 512. */
+enum { INVALID = -1, FULL = -2, UNAVAILABLE = -3, KEY_BYTES = 256, MAX_BLOB = 5 * 512 };
 static const WCHAR prefix[] = L"blood.v1.";
 static const WCHAR digits[] = L"0123456789ABCDEF";
 enum { TARGET = ARRAYSIZE(prefix) + 4 * KEY_BYTES + 1 };
@@ -40,24 +42,49 @@ static void wipe(PCREDENTIALW c) {
     if (c->CredentialBlob) SecureZeroMemory(c->CredentialBlob, c->CredentialBlobSize);
 }
 
+static int32_t read_name(const WCHAR *name, uint8_t *out, size_t cap) {
+    PCREDENTIALW c = NULL;
+    if (!CredReadW(name, CRED_TYPE_GENERIC, 0, &c)) return failure(GetLastError());
+    if (!c) return UNAVAILABLE;
+    DWORD size = c->CredentialBlobSize;
+    int32_t result = UNAVAILABLE;
+    if (c->Type == CRED_TYPE_GENERIC && (!size || c->CredentialBlob)) {
+        if (size > MAX_BLOB || size > cap) result = FULL;
+        else {
+            if (size) memcpy(out, c->CredentialBlob, size);
+            result = (int32_t)size + 1;
+        }
+    }
+    if (size <= MAX_BLOB) wipe(c);
+    CredFree(c);
+    return result;
+}
+
+/* Read one generic blob. The old writer did not split large values. */
+int32_t blood_wincred_lookup(const uint8_t *target_name, size_t n, uint8_t *out, size_t cap) {
+    WCHAR name[CRED_MAX_GENERIC_TARGET_NAME_LENGTH + 1];
+    if (!n || n > CRED_MAX_GENERIC_TARGET_NAME_LENGTH || memchr(target_name, 0, n)) return INVALID;
+    /* The hex-encoded target is ASCII: one UTF-16 unit per byte. */
+    for (size_t i = 0; i < n; ++i) {
+        if (target_name[i] > 127) return INVALID;
+        name[i] = target_name[i];
+    }
+    name[n] = 0;
+    return read_name(name, out, cap);
+}
+
 int32_t blood_wincred_read(const uint8_t *s, size_t n, const uint8_t *a, size_t m,
                            uint8_t *out, size_t cap) {
     WCHAR name[TARGET];
     if (!target(name, s, n, a, m)) return INVALID;
-    PCREDENTIALW c;
-    if (!CredReadW(name, CRED_TYPE_GENERIC, 0, &c)) return failure(GetLastError());
-    DWORD size = c->CredentialBlobSize;
-    if (size && size <= cap) memcpy(out, c->CredentialBlob, size);
-    wipe(c);
-    CredFree(c);
-    return size <= cap ? (int32_t)size + 1 : FULL;
+    return read_name(name, out, cap);
 }
 
 int32_t blood_wincred_write(const uint8_t *s, size_t n, const uint8_t *a, size_t m,
                             const uint8_t *data, size_t size) {
     WCHAR name[TARGET];
     if (!target(name, s, n, a, m)) return INVALID;
-    if (size > CRED_MAX_CREDENTIAL_BLOB_SIZE) return FULL;
+    if (size > MAX_BLOB) return FULL;
     CREDENTIALW c = {0};
     c.Type = CRED_TYPE_GENERIC;
     c.Persist = CRED_PERSIST_LOCAL_MACHINE;

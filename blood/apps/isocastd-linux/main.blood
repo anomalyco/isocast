@@ -14,6 +14,17 @@ priv fn platform() -> isocastd_core.Platform needs { Native, std.sys.Env } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots } {
+    // The probe can set the session address. Do that on the entry thread,
+    // before GIO, the task pool or any other provider can start workers.
+    let serving = std.sys.Env.arg(0).is_none()
+    let preference = std.sys.Env.var_non_empty("ISOCAST_SECRET_STORE") ?? ""
+    if serving && preference != "" && preference != "file" && preference != "secretservice" {
+        std.sys.Stdio.eprintln("isocastd: ISOCAST_SECRET_STORE must be secretservice or file")
+        return 1
+    }
+    let present: Result<bool, secrets.Error> = if !serving || preference == "file" { .Ok(false) }
+        else { provide { secrets.secretservice.Sys, secrets.secretservice.Live } { try secrets.Secrets.present() } }
+
     let issuer = compositor.Engine.Issuer.next()
     let encoder = std.sys.Env.var("ISOCAST_VIDEO_ENCODER") ?? ""
     provide { Native, Live, Devices(encoder), std.tasks.PoolTasks,
@@ -26,16 +37,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns,
         let buf = [0u8; 192]
         let count = Native.stamp(mut buf)
         p.stamp = std.text.from_utf8_slice(buf[0..count]) ?? return 1
-        if std.sys.Env.arg(0).is_none() {
+        if serving {
             let paths = isocastd_core.paths(p.os, "", "") ?? { std.sys.Stdio.eprintln("isocastd: invalid socket or setup path"); return 1 }
             let lock = Native.lock(paths.lock)
             if !isocastd_core.locked(lock, mut paths, Native.wall()) { return 1 }
-            let store = std.sys.Env.var_non_empty("ISOCAST_SECRET_STORE") ?? "secretservice"
-            if store != "file" && store != "secretservice" {
-                std.sys.Stdio.eprintln("isocastd: ISOCAST_SECRET_STORE must be secretservice or file")
+            let use_files = isocastd_core.linux_file_store(preference, present) ?? {
+                std.sys.Stdio.eprintln("isocastd: cannot reach the session bus or Secret Service; check the session or explicitly set ISOCAST_SECRET_STORE=file")
                 return 1
             }
-            if store == "secretservice" && (try secrets.Secrets.list_accounts(p.service)).is_err() {
+            p.service = isocastd_core.credential_service(p.service)
+            if preference == "secretservice" && (try secrets.Secrets.list_accounts(p.service)).is_err() {
                 std.sys.Stdio.eprintln("isocastd: Secret Service unavailable or locked; unlock the default keyring or explicitly set ISOCAST_SECRET_STORE=file")
                 return 1
             }
@@ -43,6 +54,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns,
             p.executable = provide { std.os.Libc } { std.os.self_path() ?? "" }
             p.state_dir = paths.state.clone()
             p.paths = paths
+            if use_files {
+                std.sys.Stdio.eprintln("isocastd: using owner-only credential files")
+                let patch = std.sys.EnvPatch.new().set("ISOCAST_SECRET_STORE", "file") ?? return 1
+                return provide { std.sys.Env.Overlay(move patch) } { isocastd_core.run(p) }
+            }
+            std.sys.Stdio.eprintln("isocastd: using Secret Service")
         }
         isocastd_core.run(p)
     }
