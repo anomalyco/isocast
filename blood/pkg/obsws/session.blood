@@ -30,16 +30,22 @@ pub enum Action { More, Write(Vec<u8>), Dispatch, Close { code: u16, bytes: Vec<
 @derive(Copy, Eq)
 priv enum State { Http, Identify, Ready, Closed }
 
+priv const IDLE_PING_MS: u64 = 300000
+priv const PONG_GRACE_MS: u64 = 30000
+
 pub struct Session {
     priv state: State = .Http
     priv http: Upgrade
     priv frames: Framer
     priv handshake_ms: u64
     priv identify_ms: u64
+    priv idle_ms: u64 = 0
+    priv ping_sent: bool = false
     priv limit: u64
     priv expected: str = ""
     priv offer: str = ""
     priv mask: u32 = 0
+    priv failed_password: bool = false
     priv pending: Pending = Pending {}
 }
 
@@ -58,18 +64,21 @@ pub fn Session.no_password(now_ms: u64, limit: u64) -> Session {
 
 /// Supply a random salt and a fresh unpredictable challenge for every connection.
 /// Only the expected response is retained, and only until identification.
+/// Password-protected sessions allow browser Origins; passwordless sessions refuse them.
 pub fn Session.new(password: str, salt: str, challenge: str, now_ms: u64, limit: u64) -> Session fails { Error } {
     if password.len == 0 || salt.len == 0 || challenge.len == 0 { fail Error { code: 4009 } }
     let s = Session.no_password(now_ms, limit)
+    s.http.any_origin = true
     s.expected = authentication(password, salt, challenge)
     s.offer = ",\"authentication\":{\"salt\":${std.json.encode(salt)},\"challenge\":${std.json.encode(challenge)}}"
     move s
 }
 
-/// Browsers are denied by default. Only password-protected sessions can opt
-/// into a single exact, trusted Origin before the first HTTP byte.
+/// Restrict a password-protected session to one exact, trusted Origin before
+/// the first HTTP byte. Passwordless sessions always refuse browsers with 403.
 pub fn Session.allow_origin(mut s: Session, origin: str) fails { Error } {
     if s.state != .Http || s.http.bytes.len() != 0 || s.expected.len == 0 || origin.len == 0 || origin == "null" { fail Error { code: 403 } }
+    s.http.any_origin = false
     s.http.origin = origin.clone()
 }
 
@@ -77,10 +86,17 @@ pub fn Session.next_deadline_ms(s: Session) -> Option<u64> {
     match s.state {
         .Http => .Some(s.handshake_ms)
         .Identify => .Some(s.identify_ms)
-        .Ready | .Closed => .None
+        .Ready => .Some(s.idle_ms)
+        .Closed => .None
     }
 }
 
+pub fn Session.has_origin(s: Session) -> bool { s.http.seen_origin }
+pub fn Session.origin_header(s: Session) -> str { s.http.last_origin.clone() }
+pub fn Session.awaiting_password(s: Session) -> bool { s.state == .Identify && !s.expected.is_empty() }
+pub fn Session.login_failed(s: Session) -> bool { s.failed_password }
+pub fn Session.throttle(mut s: Session) -> Action { s.end(4009, "Too many failed authentication attempts; try again later") }
+pub fn Session.wipe(mut s: Session) { std.text.zeroize(mut s.expected) }
 pub fn Session.identified(s: Session) -> bool { s.state == .Ready }
 pub fn Session.subscriptions(s: Session) -> u32 { s.mask }
 pub fn Session.request(s: Session) -> Option<view Request> { s.pending.queue.get_view(s.pending.at) }
@@ -88,7 +104,7 @@ pub fn Session.request(s: Session) -> Option<view Request> { s.pending.queue.get
 priv fn Session.end(mut s: Session, code: u16, reason: str) -> Action {
     s.state = .Closed
     s.mask = 0
-    s.expected = ""
+    s.wipe()
     s.pending = Pending {}
     let bytes: Vec<u8> = []
     if code < 1000 {
@@ -108,9 +124,11 @@ priv fn Session.identify(mut s: Session, d: std.json.DocNode) -> Action fails { 
     if !s.identified() {
         if integer(d, "rpcVersion")? != RPC_VERSION { fail Error { code: 4010 } }
         if s.expected.len != 0 {
+            s.failed_password = true
             let .Some(auth) = d.get("authentication") else { fail Error { code: 4009 } }
             let .Some(given) = auth.as_str_bytes() else { fail Error { code: 4009 } }
             if !std.crypto.ct_eq(s.expected, given) { fail Error { code: 4009 } }
+            s.failed_password = false
         }
         s.mask = ALL
     }
@@ -119,7 +137,7 @@ priv fn Session.identify(mut s: Session, d: std.json.DocNode) -> Action fails { 
         if n > 4294967295 { fail Error { code: 4005 } }
         s.mask = n.to_u32()
     }
-    s.expected = ""
+    s.wipe()
     s.state = .Ready
     s.frames.limit = s.limit
     .Write(text_frame("{\"op\":2,\"d\":{\"negotiatedRpcVersion\":$RPC_VERSION}}"))
@@ -146,7 +164,7 @@ priv fn Session.message(mut s: Session, text: str) -> Action fails { Error } {
     }
 }
 
-priv fn Session.input(mut s: Session, bytes: [u8], mut used: u64) -> Action fails { Error } {
+priv fn Session.input(mut s: Session, bytes: [u8], now_ms: u64, mut used: u64) -> Action fails { Error } {
     if s.state == .Http {
         for byte in bytes {
             used += 1
@@ -156,6 +174,7 @@ priv fn Session.input(mut s: Session, bytes: [u8], mut used: u64) -> Action fail
                 out.push_str(response)
                 out.append_copy(text_frame(hello))
                 s.offer = ""
+                s.identify_ms = now_ms.saturating_add(10000)
                 s.state = .Identify
                 return .Write(move out)
             }
@@ -164,8 +183,20 @@ priv fn Session.input(mut s: Session, bytes: [u8], mut used: u64) -> Action fail
     }
     if s.request().is_some() { return .Dispatch }
     let .Some(msg) = s.frames.read(bytes, mut used)? else { return .More }
+    if s.state == .Ready {
+        s.ping_sent = false
+        s.idle_ms = now_ms.saturating_add(IDLE_PING_MS)
+    }
     match msg {
-        .Text(text) => s.message(text)?
+        .Text(text) => {
+            let was_ready = s.identified()
+            let action = s.message(text)?
+            if !was_ready && s.identified() {
+                s.ping_sent = false
+                s.idle_ms = now_ms.saturating_add(IDLE_PING_MS)
+            }
+            action
+        }
         .Binary(_) => fail Error { code: 4002 }
         .Ping(data) => .Write(encode(138, data.view_of(), .None))
         .Pong(_) => .More
@@ -178,10 +209,15 @@ priv fn Session.input(mut s: Session, bytes: [u8], mut used: u64) -> Action fail
 pub fn Session.read(mut s: Session, bytes: [u8], now_ms: u64, mut consumed: u64) -> Action {
     consumed = 0
     if s.state == .Closed { return .Closed }
-    if s.next_deadline_ms() is .Some(deadline) {
-        if now_ms >= deadline { return s.end(if s.state == .Http { 408 } else { 4007 }, "") }
+    if s.next_deadline_ms() is .Some(deadline) && now_ms >= deadline {
+        if s.state == .Http { return s.end(408, "") }
+        if s.state == .Identify { return s.end(4007, "") }
+        if s.ping_sent { return s.end(1001, "") }
+        s.ping_sent = true
+        s.idle_ms = now_ms.saturating_add(PONG_GRACE_MS)
+        return .Write(encode(137, [], .None))
     }
-    s.input(bytes, mut consumed) catch { Error { code } => s.end(code, "") }
+    s.input(bytes, now_ms, mut consumed) catch { Error { code } => s.end(code, "") }
 }
 
 pub fn Session.respond(mut s: Session, reply: Reply) -> Action {
@@ -246,10 +282,10 @@ test "challenge vector, exact browser origin and Hello followed by Identified" {
     let response = handshake("$HTTP\r\n")?
     let hello = wire_text(bytes.view_of()[response.len..bytes.len()])?
     assert hello == "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.5.0\",\"rpcVersion\":1,\"authentication\":{\"salt\":\"salty\",\"challenge\":\"nonce\"}}}"
-    assert s.next_deadline_ms() == .Some(10042)
+    assert s.next_deadline_ms() == .Some(10100) && s.has_origin() && s.origin_header() == "https://example.org"
     let assert .Write(reply) = send(mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"$token\"}}")?
     assert wire_text(reply.view_of())? == "{\"op\":2,\"d\":{\"negotiatedRpcVersion\":1}}"
-    assert s.identified() && s.next_deadline_ms().is_none()
+    assert s.identified() && s.next_deadline_ms() == .Some(300250)
     assert send(mut s, IDENTIFY)? is .Close { code: 4008, .. }
 }
 
@@ -260,6 +296,7 @@ test "authentication failure returns only code 4009; timeouts are absolute" {
         assert s.read("$HTTP\r\n", 50, mut used) is .Write(_)
         let assert .Close { code, bytes } = send(mut s, message)?
         assert code == 4009 && bytes.len() == 4 && std.bytes.load_u16_be(bytes.view_of(), 2) == 4009
+        assert s.login_failed()
         assert s.read([], 100, mut used) is .Closed
     }
     let s = Session.no_password(5, DEFAULT_LIMIT)
@@ -267,7 +304,50 @@ test "authentication failure returns only code 4009; timeouts are absolute" {
     assert s.read("G", 5004, mut used) is .More
     assert s.read([], 5005, mut used) is .Close { code: 408, .. }
     let t = connect()?
-    assert t.read([], 10000, mut used) is .Close { code: 4007, .. }
+    assert t.read([], 10001, mut used) is .Close { code: 4007, .. }
+}
+
+test "browser Origin is allowed with a password, refused without one, and rejects duplicates" {
+    let used = 0u64
+    let authed = Session.new("secret", "salt", "challenge", 0, DEFAULT_LIMIT)?
+    assert authed.read("${HTTP}Origin: https://any.example\r\n\r\n", 10, mut used) is .Write(_)
+    assert authed.has_origin() && authed.origin_header() == "https://any.example" && authed.awaiting_password()
+    let dup = Session.new("secret", "salt", "challenge", 0, DEFAULT_LIMIT)?
+    assert dup.read("${HTTP}Origin: https://a.example\r\nOrigin: https://b.example\r\n\r\n", 10, mut used) is .Close { code: 403, .. }
+    let pinned = Session.new("secret", "salt", "challenge", 0, DEFAULT_LIMIT)?
+    pinned.allow_origin("https://only.example")?
+    assert pinned.read("${HTTP}Origin: https://other.example\r\n\r\n", 10, mut used) is .Close { code: 403, .. }
+    let open = Session.no_password(0, DEFAULT_LIMIT)
+    assert open.read("${HTTP}Origin: https://evil.example\r\n\r\n", 10, mut used) is .Close { code: 403, .. }
+    assert open.has_origin() && open.origin_header() == "https://evil.example"
+    let native = Session.new("secret", "salt", "challenge", 0, DEFAULT_LIMIT)?
+    assert native.read("$HTTP\r\n", 10, mut used) is .Write(_)
+    assert !native.has_origin() && native.origin_header().is_empty()
+}
+
+test "quiet clients stay alive by answering Pings; silent peers close after grace" {
+    let used = 0u64
+    let alive = ready()?
+    assert alive.next_deadline_ms() == .Some(300250)
+    assert alive.read([], 300249, mut used) is .More
+    let assert .Write(ping) = alive.read([], 300250, mut used)
+    assert ping.len() == 2 && ping[0] == 137 && ping[1] == 0
+    assert alive.identified() && alive.next_deadline_ms() == .Some(330250)
+    assert alive.emit_event(SCENES, "CurrentProgramSceneChanged", "{}")?.is_some()
+    let pong = masked(true, 10, [])?
+    assert alive.read(pong.view_of(), 310000, mut used) is .More
+    assert alive.identified() && alive.next_deadline_ms() == .Some(610000)
+    assert alive.emit_event(SCENES, "CurrentProgramSceneChanged", "{}")?.is_some()
+    let assert .Write(second) = alive.read([], 610000, mut used)
+    assert second.len() == 2 && second[0] == 137 && second[1] == 0
+    assert alive.read(pong.view_of(), 620000, mut used) is .More
+    assert alive.identified()
+
+    let dead = ready()?
+    assert dead.read([], 300250, mut used) is .Write(_)
+    assert dead.read([], 330249, mut used) is .More
+    let assert .Close { code, .. } = dead.read([], 330250, mut used)
+    assert code == 1001
 }
 
 test "protocol close codes and Identify size limit" {

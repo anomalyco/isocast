@@ -1,16 +1,107 @@
 namespace isocastd_core
 
-// Each session owns its upgrade parser, challenge, frame limits and event mask.
-// Keep these sockets separate from local IPC even before authentication.
+// Authenticated loopback clients can still fill the server (e.g. local
+// controllers). Leave room for other addresses when listening on the LAN.
 priv const WS_LIMIT: u64 = 32
-priv struct WsPeer {
-    refusing: bool = false,
-    fd: u64, session: obsws.Session, out: ipc.Outbox, pending: bool = false, closing: bool = false, drop: bool = false,
+priv const WS_UNAUTH: u64 = 8
+priv const WS_SAVED: str = "obs-websocket"
+priv const WS_LOOPBACK: str = "127.0.0.1"
+
+priv struct WsSettings {
+    enabled: bool = false, bind: str = WS_LOOPBACK, port: u16 = 4455, auth: bool = true,
 }
 
+priv struct WsPeer {
+    fd: u64, peer: std.sys.SocketAddr, group: std.sys.IpAddr, session: obsws.Session, out: ipc.Outbox,
+    refusing: bool = false, closing: bool = false, drop: bool = false,
+    readable: bool = false, deferred: Vec<u8> = [], write_until: u64 = 0,
+}
+
+@derive(Copy)
+priv struct WsFailures { count: u64 = 0, last: u64 = 0, until: u64 = 0 }
+priv struct WsLogins { lan: WsFailures = WsFailures {}, addresses: Vec<(std.sys.IpAddr, bool, WsFailures)> = [] }
+
 priv struct WebSocketServer {
-    enabled: bool = false, error: str = "", listener: u64 = 0, port: u16 = 4455, auth: bool = true, clients: Vec<WsPeer> = [],
+    settings: WsSettings = WsSettings {}, error: str = "", listener: u64 = 0, clients: Vec<WsPeer> = [],
+    password: secrets.Secret = secrets.Secret.new([]), env: bool = false, logins: WsLogins = WsLogins {},
+    origin_log_at: u64 = 0, origin_log_suppressed: u64 = 0,
     scene: str = "", preview: str = "", recording: bool = false, streaming: bool = false,
+}
+
+// Bind policy uses the literal family. Only peer accounting folds mapped v4.
+priv fn loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(v) => v.bits() >> 24 == 127, .V6(v) => v == std.sys.Ipv6Addr.LOCALHOST }
+}
+
+priv fn peer_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(v) {
+        let bytes = v.octets()
+        if std.bytes.load_u64_be(bytes, 0) == 0 && std.bytes.load_u32_be(bytes, 8) == 65535 {
+            return .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, 12)))
+        }
+    }
+    ip
+}
+
+priv fn address_group(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let addr = peer_ip(ip)
+    if loopback_ip(addr) { return .V4(std.sys.Ipv4Addr.LOCALHOST) }
+    if addr is .V6(v) {
+        let bytes = v.octets()
+        for i in 8..16 { bytes[i] = 0 }
+        return .V6(std.sys.Ipv6Addr.from_octets(bytes))
+    }
+    addr
+}
+
+priv fn ws_failure(mut f: WsFailures, free: u64, now: u64) {
+    if now.saturating_sub(f.last) > 900000 { f = WsFailures {} }
+    f.count = f.count.saturating_add(1)
+    f.last = now
+    if f.count > free {
+        let delay = 1000u64 << std.num.min(9u64, f.count - free - 1)
+        f.until = now.saturating_add(std.num.min(300000u64, delay))
+    }
+}
+
+// The engine checks the gate and processes one Identify without yielding.
+// Parallel HTTP handshakes cannot reserve extra tries. Browser (Origin)
+// logins stay in their own per-address bucket so a web page cannot lock
+// out native OBS tools on the same host.
+priv fn ws_allowed(limits: WsLogins, group: std.sys.IpAddr, browser: bool, now: u64) -> bool {
+    if !loopback_ip(group) && now < limits.lan.until { return false }
+    for row in limits.addresses { if row.0 == group && row.1 == browser { return now >= row.2.until } }
+    true
+}
+
+priv fn ws_login(mut limits: WsLogins, group: std.sys.IpAddr, browser: bool, now: u64, good: bool) {
+    if !good && !loopback_ip(group) { ws_failure(mut limits.lan, 30, now) }
+    let oldest = 0u64
+    for i in 0..limits.addresses.len() {
+        if limits.addresses[i].0 == group && limits.addresses[i].1 == browser {
+            if good { let _ = limits.addresses.swap_remove(i) ?? return }
+            else { ws_failure(mut limits.addresses[i].2, 5, now) }
+            return
+        }
+        if limits.addresses[i].2.last < limits.addresses[oldest].2.last { oldest = i }
+    }
+    if good { return }
+    if limits.addresses.len() >= 4096 { let _ = limits.addresses.swap_remove(oldest) ?? return }
+    limits.addresses.push((group, browser, WsFailures { count: 1, last: now }))
+}
+
+priv fn ws_log_refused_origin(mut ws: WebSocketServer, peer: std.sys.SocketAddr, origin: str, now: u64)
+    needs { std.sys.Stdio } {
+    if ws.origin_log_at != 0 && now.saturating_sub(ws.origin_log_at) < 10000 {
+        ws.origin_log_suppressed += 1
+        return
+    }
+    let others = ws.origin_log_suppressed
+    ws.origin_log_suppressed = 0
+    ws.origin_log_at = if now == 0 { 1 } else { now }
+    let shown = std.json.encode(origin)
+    let extra = if others > 0 { " ($others more refused since the last line)" } else { "" }
+    std.sys.Stdio.eprintln("isocastd: obs-websocket refused a web page's connection from ${peer.text()} (Origin $shown): it has no password, so browsers may not connect$extra")
 }
 
 priv fn ws_count(ws: WebSocketServer) -> u64 {
@@ -19,14 +110,31 @@ priv fn ws_count(ws: WebSocketServer) -> u64 {
     n
 }
 
-priv fn ws_refuse(mut s: Server, fd: u64) -> bool needs { Host } {
-    // Reserve one bounded HTTP reply slot. Closing on accept races the GET
-    // and gives callers EOF or a reset instead of the overload status.
-    if s.ws.clients.len() > WS_LIMIT { return false }
-    let session = obsws.Session.no_password(micros()/1000, obsws.DEFAULT_LIMIT)
-    let out = ipc.Outbox.new(262144) ?? return false
-    s.ws.clients.push(WsPeer { fd, session, out, refusing: true })
-    true
+priv fn ws_full(ws: WebSocketServer, group: std.sys.IpAddr) -> bool {
+    let all = 0u64
+    let pending = 0u64
+    let lan_all = 0u64
+    let lan_pending = 0u64
+    let same = 0u64
+    let waiting = 0u64
+    for c in ws.clients {
+        if c.refusing { continue }
+        all += 1
+        let unauth = !c.session.identified()
+        if unauth { pending += 1 }
+        if !loopback_ip(c.group) {
+            lan_all += 1
+            if unauth { lan_pending += 1 }
+        }
+        if c.group == group {
+            same += 1
+            if unauth { waiting += 1 }
+        }
+    }
+    // Keep two pending and two total slots for loopback so LAN addresses
+    // cannot starve local controllers.
+    all >= WS_LIMIT || pending >= WS_UNAUTH ||
+        (!loopback_ip(group) && (lan_all >= WS_LIMIT - 2 || lan_pending >= WS_UNAUTH - 2 || same >= 8 || waiting >= 4))
 }
 
 priv fn loopback_port(p: std.json.Value, fallback: u16) -> u16 fails { isocast.proto.RpcError } {
@@ -48,85 +156,242 @@ priv fn random_text() -> str needs { Host } {
     std.enc.hex_str(nonce)
 }
 
+// Same printable alphabet as the Rust server. Rejection sampling avoids
+// modulo bias. Fail closed if entropy or the bounded sample is exhausted.
+priv fn ws_generate() -> str needs { Host } {
+    let alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let random = [0u8; 64]
+    defer std.mem.volatile_zero(mut random)
+    Host.random(mut random)
+    if random == [0u8; 64] { return "" }
+    let out = [0u8; 16]
+    defer std.mem.volatile_zero(mut out)
+    let used = 0u64
+    for b in random {
+        let n = b.to_u64()
+        if n >= 256 - 256 % alphabet.len() { continue }
+        out[used] = alphabet.byte(n % alphabet.len())
+        used += 1
+        if used == out.len() { return std.text.from_utf8_slice(out) ?? "" }
+    }
+    ""
+}
+
+priv fn ws_problem(cfg: WsSettings) -> str {
+    if cfg.port == 0 { return "port: expected 1..65535" }
+    let ip = std.sys.IpAddr.parse(cfg.bind) ?? return "bind: expected a bare IPv4 or IPv6 address"
+    if !cfg.auth && !loopback_ip(ip) {
+        return "bind: ${cfg.bind} reaches other computers; give a password or use bind 127.0.0.1 for no_password"
+    }
+    ""
+}
+
+priv fn ws_url(cfg: WsSettings) -> str {
+    if (try std.sys.IpAddr.parse(cfg.bind)) is .Ok(.V6(ip)) { return "ws://[${ip.text()}]:${cfg.port}" }
+    "ws://${cfg.bind}:${cfg.port}"
+}
+
+priv fn ws_warning(cfg: WsSettings) -> std.json.Value {
+    let ip = std.sys.IpAddr.parse(cfg.bind) ?? return .Null
+    if loopback_ip(ip) { return .Null }
+    isocast.proto.string("obs-websocket is set to listen on ${cfg.bind}, which reaches other computers: anyone on the network can try its password, and its clients control recording and streaming. Give bind 127.0.0.1 to keep it on this machine (`isocast websocket enable --bind 127.0.0.1`)")
+}
+
+priv fn ws_read_settings(config: std.json.Value) -> WsSettings fails { Fault } {
+    let .Object { keys, values } = config else { fail fault("websocket: invalid settings") }
+    let cfg = WsSettings {}
+    for i in 0..keys.len() {
+        let v = values.get(i)
+        match keys.get(i) {
+            "enabled" => cfg.enabled = v.as_bool() ?? fail fault("websocket: invalid enabled"),
+            "authentication" => cfg.auth = v.as_bool() ?? fail fault("websocket: invalid authentication"),
+            "port" => {
+                let n = v.as_u64() ?? fail fault("websocket: invalid port")
+                if n > 65535 { fail fault("websocket: invalid port") }
+                cfg.port = n.to_u16()
+            },
+            "bind" => cfg.bind = v.as_str() ?? fail fault("websocket: invalid bind"),
+            _ => fail fault("websocket: unknown setting"),
+        }
+    }
+    cfg
+}
+
+priv fn ws_saved(s: Server) -> str needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    let .Some(key) = upgraded(s, WS_SAVED, WS_SAVED)? else { return "" }
+    defer key.wipe()
+    if key.expose().is_empty() || key.expose().len() > 65536 { fail fault("invalid password") }
+    std.text.from_utf8_slice(key.expose()) ?? fail fault("invalid password")
+}
+
+priv fn ws_stop(mut ws: WebSocketServer, mut io: reactor.Loop) needs { reactor.Reactor } {
+    if ws.listener != 0 { reactor.Reactor.close_handle(mut io, ws.listener) ?? () }
+    ws.listener = 0
+    for c in mut ws.clients {
+        c.session.wipe()
+        reactor.Reactor.close_handle(mut io, c.fd) ?? ()
+    }
+    ws.clients.clear()
+    if !ws.env { ws.password.wipe() }
+}
+
+priv fn ws_start(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } {
+    s.ws.error = ""
+    let cfg = s.ws.settings
+    if !cfg.enabled { return }
+    s.ws.error = ws_problem(cfg)
+    if !s.ws.error.is_empty() { return }
+    if cfg.auth && s.ws.password.expose().is_empty() {
+        s.ws.error = websocket_hint(s)
+        return
+    }
+    // Drop the old listener before binding: a specific address and the
+    // wildcard at the same port cannot in general be held concurrently.
+    s.ws.listener = reactor.Reactor.listen_tcp(mut io, cfg.bind, cfg.port) ?? {
+        s.ws.error = "websocket: could not listen on ${ws_url(cfg)}"
+        return
+    }
+    s.ws.scene = s.ctl.scene.clone()
+    s.ws.preview = s.ctl.preview.clone()
+    s.ws.recording = s.ctl.session.is_some()
+    s.ws.streaming = s.demand.live
+}
+
+priv fn ws_enable_config(mut cfg: WsSettings, p: std.json.Value) fails { isocast.proto.RpcError } {
+    if p is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            match keys.get(i) {
+                "bind" if !v.is_null() => cfg.bind = v.as_str() ?? fail isocast.proto.invalid("bind: expected a bare IPv4 or IPv6 address"),
+                "port" if !v.is_null() => {
+                    let n = v.as_u64() ?? 0
+                    if n == 0 || n > 65535 { fail isocast.proto.invalid("port: expected 1..65535") }
+                    cfg.port = n.to_u16()
+                },
+                "no_password" => { if v.as_bool().is_none() { fail isocast.proto.invalid("no_password: expected boolean") } },
+                "bind" | "port" | "password" => {},
+                _ => fail isocast.proto.invalid("websocket_enable: expected bind, port, password or no_password"),
+            }
+        }
+    }
+    cfg.auth = !isocast.proto.flag(p, "no_password", false) && (!isocast.proto.get(p, "password").is_null() || cfg.auth)
+    let problem = ws_problem(cfg)
+    if !problem.is_empty() { fail isocast.proto.invalid(problem) }
+}
+
 priv fn websocket_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json.Value)
     -> std.json.Value needs { Host, secrets.Secrets, reactor.Reactor, mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
     let generated = std.json.Value.Null
+    let warning = std.json.Value.Null
+    let cfg = s.ws.settings.clone()
     if method != "websocket_status" {
-        let enable = method == "websocket_enable"
-        let port = loopback_port(p, s.ws.port)?
-        let clear = isocast.proto.flag(p, "no_password", false)
-        let given = !isocast.proto.get(p, "password").is_null()
+        cfg.enabled = method == "websocket_enable"
         let password = isocast.proto.text(p, "password", "")
         defer std.text.zeroize(mut password)
-        if given && (clear || password.is_empty() || password.len() > 1024) { fail isocast.proto.invalid("password: give a non-empty password or no_password, never both") }
-        let auth = if clear { false } else { given || s.ws.auth }
-        let replace = enable && (s.ws.listener == 0 || port != s.ws.port)
-        let listener = if replace { listen_local(mut io, port)? } else if enable { s.ws.listener } else { 0u64 }
-        errdefer { if replace { reactor.Reactor.close_handle(mut io, listener) ?? () } }
-        if enable && auth && !given {
-            let saved = upgraded(s, "obs-websocket", "obs-websocket") ?? fail wrong_state(websocket_hint(s))
-            if saved is .Some(key) { key.wipe() }
-            else {
-                password = random_text()
-                if password.is_empty() { fail wrong_state("websocket: no secure random source") }
-                generated = isocast.proto.string(password)
+        if cfg.enabled {
+            ws_enable_config(mut cfg, p)?
+            let clear = isocast.proto.flag(p, "no_password", false)
+            let given = !isocast.proto.get(p, "password").is_null()
+            if given && (clear || password.is_empty() || password.len() > 65536) {
+                fail isocast.proto.invalid("password: give 1..65536 bytes or no_password, never both")
+            }
+            if cfg.auth && !given && !s.ws.env {
+                // A failed migration or locked store is not a clean miss.
+                password = ws_saved(s) ?? fail wrong_state(websocket_hint(s))
+                if password.is_empty() {
+                    password = ws_generate()
+                    if password.is_empty() { fail wrong_state("websocket: no secure random source") }
+                    generated = isocast.proto.string(password)
+                }
+            }
+            if clear || given || !generated.is_null() {
+                let key = secrets.Secret.new(password)
+                defer key.wipe()
+                if !persist_secret(s, WS_SAVED, key, clear) {
+                    ws_stop(mut s.ws, mut io)
+                    s.ws.error = "websocket: cannot save password; ${store_hint(s)} and retry websocket_enable"
+                    fail wrong_state(s.ws.error)
+                }
+            }
+            if s.ws.env {
+                warning = isocast.proto.string(if cfg.auth {
+                    "ISOCAST_WEBSOCKET_PASSWORD is set in isocastd's environment and overrides any stored password: clients must give ISOCAST_WEBSOCKET_PASSWORD's value until it is unset and isocastd restarted"
+                } else {
+                    "ISOCAST_WEBSOCKET_PASSWORD is set in isocastd's environment but the server goes without a password (no_password), so it is ignored: clients connect without one"
+                })
             }
         }
-        if enable && (clear || !password.is_empty()) {
-            let key = secrets.Secret.new(password)
-            defer key.wipe()
-            if !persist_secret(s, "obs-websocket", key, clear) {
-                fail wrong_state("websocket: cannot save password; ${store_hint(s)} and retry websocket_enable")
-            }
+        let config = isocast.proto.object([("bind", isocast.proto.string(cfg.bind)), ("port", isocast.proto.value(cfg.port)),
+            ("authentication", isocast.proto.value(cfg.auth)), ("enabled", isocast.proto.value(cfg.enabled))])
+        // A failed save after a credential change must not leave an older
+        // password (or an unauthenticated connection) live in memory.
+        ws_stop(mut s.ws, mut io)
+        atomic("${s.book.dir}/websocket.json", config.encode()) ?? {
+            s.ws.error = "websocket: cannot save settings"
+            fail wrong_state(s.ws.error)
         }
-        let config = isocast.proto.object([("port", isocast.proto.value(port)), ("authentication", isocast.proto.value(auth)), ("enabled", isocast.proto.value(enable))])
-        atomic("${s.book.dir}/websocket.json", config.encode()) ?? fail wrong_state("websocket: cannot save settings")
-        s.ws.enabled = enable
-        s.ws.error = ""
-        if listener != s.ws.listener && s.ws.listener != 0 { reactor.Reactor.close_handle(mut io, s.ws.listener) ?? () }
-        if !enable || replace || given || clear {
-            for peer in s.ws.clients { reactor.Reactor.close_handle(mut io, peer.fd) ?? () }
-            s.ws.clients.clear()
-        }
-        s.ws.listener = listener
-        s.ws.port = port
-        s.ws.auth = auth
-        s.ws.scene = s.ctl.scene.clone()
-        s.ws.preview = s.ctl.preview.clone()
-        s.ws.recording = s.ctl.session.is_some()
-        s.ws.streaming = s.demand.live
+        s.ws.settings = cfg.clone()
+        if cfg.enabled && cfg.auth && !s.ws.env { s.ws.password = secrets.Secret.new(password) }
+        ws_start(mut s, mut io)
     }
-    let on = s.ws.listener != 0
-    isocast.proto.object([("enabled", isocast.proto.value(s.ws.enabled)), ("running", isocast.proto.value(on)), ("bind", isocast.proto.string("127.0.0.1")), ("port", isocast.proto.value(s.ws.port)),
-        ("url", isocast.proto.string("ws://127.0.0.1:${s.ws.port}")), ("clients", isocast.proto.value(ws_count(s.ws))), ("authentication", isocast.proto.value(s.ws.auth)),
+    isocast.proto.object([("enabled", isocast.proto.value(cfg.enabled)), ("running", isocast.proto.value(s.ws.listener != 0)),
+        ("bind", isocast.proto.string(cfg.bind)), ("port", isocast.proto.value(cfg.port)), ("url", isocast.proto.string(ws_url(cfg))),
+        ("clients", isocast.proto.value(ws_count(s.ws))), ("authentication", isocast.proto.value(cfg.auth)),
         ("obs_websocket_version", isocast.proto.string(obsws.VERSION)), ("rpc_version", isocast.proto.value(obsws.RPC_VERSION)), ("generated_password", generated),
-        ("last_error", if s.ws.error.is_empty() { .Null } else { isocast.proto.string(s.ws.error) }), ("bind_warning", .Null), ("warning", if s.ws.auth { .Null } else { isocast.proto.string("Local programs can connect without a password") })])
+        ("last_error", if s.ws.error.is_empty() { .Null } else { isocast.proto.string(s.ws.error) }),
+        ("bind_warning", ws_warning(cfg)), ("warning", warning)])
 }
 
-priv fn ws_accept(mut s: Server, fd: u64) -> bool needs { secrets.Secrets, Host, std.sys.Fs } {
-    if ws_count(s.ws) >= WS_LIMIT { return ws_refuse(mut s, fd) }
+priv fn ws_accept(mut s: Server, io: reactor.Loop, fd: u64) -> bool needs { reactor.Reactor, Host } {
+    let .Ip(addr) = (reactor.Reactor.peer_addr(io, fd) ?? return false) else { return false }
+    let group = address_group(addr.ip())
+    if !s.ws.settings.auth && !loopback_ip(group) { return false }
+    let refusing = ws_full(s.ws, group)
+    // One bounded HTTP 503 slot, with the same header and write deadlines.
+    if refusing && (s.ws.clients.any { c => c.refusing }) { return false }
     let now = micros()/1000
     let session = obsws.Session.no_password(now, obsws.DEFAULT_LIMIT)
-    if s.ws.auth {
-        let .Ok(.Some(key)) = (try upgraded(s, "obs-websocket", "obs-websocket")) else { s.ws.error = websocket_hint(s); return false }
-        defer key.wipe()
-        let password = std.text.from_utf8_slice(key.expose()) ?? return false
+    if !refusing && s.ws.settings.auth {
+        let password = std.text.from_utf8_slice(s.ws.password.expose()) ?? return false
         defer std.text.zeroize(mut password)
         session = obsws.Session.new(password, random_text(), random_text(), now, obsws.DEFAULT_LIMIT) ?? return false
     }
     let out = ipc.Outbox.new(262144) ?? return false
-    s.ws.clients.push(WsPeer { fd, session, out })
+    s.ws.clients.push(WsPeer { fd, peer: addr, group, session, out, refusing })
     true
 }
 
-priv fn ws_scene(ctl: isocast.control.Controller, id: str) -> std.json.Value {
-    for i in 0..ctl.setup.scenes.len() {
-        let sc = ctl.setup.scenes[i]
-        if sc.id != id { continue }
-        let name = if sc.name.is_empty() { sc.id.clone() } else { sc.name.clone() }
-        return isocast.proto.object([("sceneName", isocast.proto.string(name)), ("sceneUuid", isocast.proto.string(id)), ("sceneIndex", isocast.proto.value(i))])
+// Use the same stable RFC 9562 custom UUIDs and disambiguated display
+// names as the OBS bridge. Internal ids are not a second UUID namespace.
+priv fn ws_uuid(id: str) -> str {
+    let hash = std.crypto.sha256("isocast:scene:$id")
+    hash[6] = (hash[6] & 15) | 128
+    hash[8] = (hash[8] & 63) | 128
+    let h = std.enc.hex_str(hash[0..16])
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn ws_label(sc: isocast.proto.Scene, name: str) -> bool {
+    if sc.name.is_empty() { sc.id == name } else { sc.name == name }
+}
+
+priv fn ws_name(scenes: Vec<isocast.proto.Scene>, i: u64) -> str {
+    let sc = scenes[i]
+    let name = if sc.name.is_empty() { sc.id.clone() } else { sc.name.clone() }
+    for j in 0..i {
+        if ws_label(scenes[j], name) {
+            name.push(" [${sc.id}]")
+            while (scenes.any { other => ws_label(other, name) }) { name.push(" [${sc.id}]") }
+            break
+        }
     }
-    .Null
+    name
+}
+
+priv fn ws_scene(ctl: isocast.control.Controller, id: str) -> std.json.Value {
+    let .Some(i) = (ctl.setup.scenes.find_index { sc => sc.id == id }) else { return .Null }
+    isocast.proto.object([("sceneName", isocast.proto.string(ws_name(ctl.setup.scenes, i))),
+        ("sceneUuid", isocast.proto.string(ws_uuid(id)))])
 }
 
 priv fn ws_current(ctl: isocast.control.Controller, preview: bool) -> std.json.Value {
@@ -137,20 +402,34 @@ priv fn ws_current(ctl: isocast.control.Controller, preview: bool) -> std.json.V
 
 priv fn ws_request(mut s: Server, fd: u64, command: obsws.Command) -> obsws.Reply
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.ctl.preview.is_empty() && command is .GetCurrentPreviewScene | .SetCurrentPreviewScene(_) {
+        return obsws.Reply.failure(.StudioModeNotActive, "Studio mode is not active")
+    }
     let data = match command {
         .GetVersion => return obsws.Reply.version(s.cfg.os, "Isocast", ["GetVersion", "GetSceneList", "GetCurrentProgramScene", "SetCurrentProgramScene",
             "GetCurrentPreviewScene", "SetCurrentPreviewScene", "GetRecordStatus", "GetStreamStatus", "GetStats"]),
         .GetSceneList => {
-            let list = [ws_scene(s.ctl, row.id) for row in s.ctl.setup.scenes]
+            let list: Vec<std.json.Value> = []
+            for i in 0..s.ctl.setup.scenes.len() {
+                let scene = ws_scene(s.ctl, s.ctl.setup.scenes[i].id)
+                list.push(assigned(scene, "sceneIndex", isocast.proto.value(i)))
+            }
             let current = isocast.proto.merge_patch(ws_current(s.ctl, false), ws_current(s.ctl, true))
             assigned(current, "scenes", isocast.proto.array(list))
         },
         .GetCurrentProgramScene => ws_current(s.ctl, false),
         .GetCurrentPreviewScene => ws_current(s.ctl, true),
         .SetCurrentProgramScene(target) | .SetCurrentPreviewScene(target) => {
-            let .Some(i) = (s.ctl.setup.scenes.find_index { sc => match target {
-                .Name(name) => sc.name == name || (sc.name.is_empty() && sc.id == name), .Uuid(uuid) => sc.id == uuid,
-            } }) else { return obsws.Reply.failure(.ResourceNotFound, "Scene not found") }
+            let found: Option<u64> = .None
+            for j in 0..s.ctl.setup.scenes.len() {
+                let matches = match target {
+                    .Name(name) => ws_name(s.ctl.setup.scenes, j) == name,
+                    .Uuid(uuid) => ws_uuid(s.ctl.setup.scenes[j].id) == uuid,
+                }
+                if matches { found = .Some(j); break }
+            }
+            let .Some(i) = found else { return obsws.Reply.failure(.ResourceNotFound, "Scene not found") }
+
             let method = if command is .SetCurrentProgramScene(_) { "switch_scene" } else { "preview" }
             let req = isocast.proto.Request { method: method.clone(), client_id: fd, params: isocast.proto.object([("scene", isocast.proto.string(s.ctl.setup.scenes[i].id))]) }
             let tick = command_tick(mut s, method)
@@ -164,9 +443,10 @@ priv fn ws_request(mut s: Server, fd: u64, command: obsws.Command) -> obsws.Repl
             let record = command is .GetRecordStatus
             let elapsed = if record && s.ctl.session is .Some(rec) { rec.manifest.duration_seconds ?? 0.0 }
                 else if !record { s.ctl.stream_stats.elapsed_seconds } else { 0.0 }
-            isocast.proto.object([("outputActive", isocast.proto.value(if record { s.ctl.session.is_some() } else { s.demand.broadcast })),
-                ("outputPaused", isocast.proto.value(record && s.demand.paused)), ("outputDuration", isocast.proto.value((elapsed*1000.0).to_u64())),
+            let status = isocast.proto.object([("outputActive", isocast.proto.value(if record { s.ctl.session.is_some() } else { s.demand.broadcast })),
+                ("outputDuration", isocast.proto.value((elapsed*1000.0).to_u64())),
                 ("outputBytes", isocast.proto.value(if record { s.committed } else { s.ctl.stream_stats.bytes_sent }))])
+            if record { assigned(status, "outputPaused", isocast.proto.value(s.demand.paused)) } else { status }
         },
         .GetStats => isocast.proto.object([("activeFps", isocast.proto.value(if s.demand.running { s.ctl.setup.canvas.fps } else { 0u32 })),
             ("outputTotalFrames", isocast.proto.value(s.ctl.stream_stats.frames_sent)), ("outputSkippedFrames", isocast.proto.value(s.ctl.stream_stats.dropped_frames))]),
@@ -176,7 +456,7 @@ priv fn ws_request(mut s: Server, fd: u64, command: obsws.Command) -> obsws.Repl
     obsws.Reply.success(data.encode())
 }
 
-priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     if s.ws.clients[i].refusing {
         // Reuse the handshake deadline and nonblocking close-after-flush path.
         if data.is_empty() { s.ws.clients[i].drop = true; return }
@@ -185,12 +465,32 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
         s.ws.clients[i].closing = true
         return
     }
+    let group = s.ws.clients[i].group
     let pos = 0u64
+    let budget = 8u64
     loop {
         let n = 0u64
-        let action = s.ws.clients[i].session.read(data[pos..data.len()], micros()/1000, mut n)
+        let now = micros()/1000
+        let check = s.ws.clients[i].session.awaiting_password()
+        let browser = s.ws.clients[i].session.has_origin()
+        let action = if check && !ws_allowed(s.ws.logins, group, browser, now) {
+            s.ws.clients[i].session.throttle()
+        } else {
+            s.ws.clients[i].session.read(data[pos..data.len()], now, mut n)
+        }
+        if check {
+            let good = s.ws.clients[i].session.identified()
+            if good || s.ws.clients[i].session.login_failed() { ws_login(mut s.ws.logins, group, browser, now, good) }
+        }
         pos += n
         while action is .Dispatch {
+            // Yield long serial batches to the engine. Keep at most one
+            // read's unused suffix; the session owns the pending command.
+            if budget == 0 {
+                s.ws.clients[i].deferred = data[pos..data.len()].to_vec()
+                return
+            }
+            budget -= 1
             let .Some(req) = s.ws.clients[i].session.request() else { s.ws.clients[i].drop = true; return }
             let cmd = req.command.clone()
             let fd = s.ws.clients[i].fd
@@ -199,13 +499,47 @@ priv fn ws_feed(mut s: Server, i: u64, data: [u8]) needs { Host, std.sys.Fs, med
         }
         match action {
             .Write(bytes) | .Close { bytes, .. } => {
+                if action is .Close { code: 403, .. } && !s.ws.settings.auth && s.ws.clients[i].session.has_origin() {
+                    ws_log_refused_origin(mut s.ws, s.ws.clients[i].peer, s.ws.clients[i].session.origin_header(), now)
+                }
                 if (try s.ws.clients[i].out.try_push(bytes)).is_err() { s.ws.clients[i].drop = true; return }
                 if action is .Close { .. } { s.ws.clients[i].closing = true; return }
             },
             .Closed => { s.ws.clients[i].drop = true; return },
             _ => {},
         }
-        if n == 0 || pos == data.len() { return }
+        if pos == data.len() { return }
+    }
+}
+
+priv fn ws_deadline(peer: WsPeer) -> Option<u64> {
+    let due = peer.session.next_deadline_ms()
+    if peer.write_until != 0 { return .Some(std.num.min(due ?? peer.write_until, peer.write_until)) }
+    if !peer.closing && (peer.session.request().is_some() || !peer.deferred.is_empty()) { return .Some(0) }
+    due
+}
+
+priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64)
+    needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
+    let now = micros()/1000
+    if s.ws.clients[i].write_until != 0 && now >= s.ws.clients[i].write_until { s.ws.clients[i].drop = true }
+    if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
+    if s.ws.clients[i].session.next_deadline_ms() is .Some(at) && now >= at {
+        ws_feed(mut s, i, [])?
+        if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
+    }
+    if s.ws.clients[i].write_until != 0 { return }
+    if s.ws.clients[i].session.request().is_some() || !s.ws.clients[i].deferred.is_empty() {
+        let bytes = std.mem.take(mut s.ws.clients[i].deferred)
+        return ws_feed(mut s, i, bytes)?
+    }
+    if !s.ws.clients[i].readable { return }
+    s.ws.clients[i].readable = false
+    let bytes = [0u8; 4096]
+    match reactor.Reactor.read(mut io, s.ws.clients[i].fd, mut bytes) ?? reactor.IoStatus.Eof {
+        .Bytes(n) => ws_feed(mut s, i, bytes[0..n])?,
+        .Eof => s.ws.clients[i].drop = true,
+        _ => {},
     }
 }
 
@@ -219,15 +553,18 @@ priv fn ws_event(mut ws: WebSocketServer, mask: u32, name: str, data: std.json.V
     }
 }
 
-priv fn ws_flush(mut s: Server, mut io: reactor.Loop) needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { Fault } {
+priv fn ws_flush(mut s: Server, mut io: reactor.Loop) needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, std.sys.Stdio } fails { Fault } {
     if s.ws.listener == 0 { return }
+    for i in 0..s.ws.clients.len() { ws_read(mut s, mut io, i)? }
     if s.ws.scene != s.ctl.scene {
         s.ws.scene = s.ctl.scene.clone()
         ws_event(mut s.ws, obsws.SCENES, "CurrentProgramSceneChanged", ws_scene(s.ctl, s.ctl.scene))
     }
     if s.ws.preview != s.ctl.preview {
         s.ws.preview = s.ctl.preview.clone()
-        ws_event(mut s.ws, obsws.SCENES, "CurrentPreviewSceneChanged", ws_scene(s.ctl, s.ctl.preview))
+        if !s.ws.preview.is_empty() {
+            ws_event(mut s.ws, obsws.SCENES, "CurrentPreviewSceneChanged", ws_scene(s.ctl, s.ctl.preview))
+        }
     }
     for record in [true, false] {
         let on = if record { s.ctl.session.is_some() } else { s.demand.live }
@@ -239,35 +576,129 @@ priv fn ws_flush(mut s: Server, mut io: reactor.Loop) needs { Host, std.sys.Fs, 
     }
     let i = 0u64
     while i < s.ws.clients.len() {
-        if s.ws.clients[i].session.next_deadline_ms() is .Some(at) && micros()/1000 >= at { ws_feed(mut s, i, [])? }
         let fd = s.ws.clients[i].fd
-        let drained = flush_queue(mut io, fd, mut s.ws.clients[i].out) ?? { s.ws.clients[i].drop = true; true }
-        if s.ws.clients[i].pending == drained {
-            reactor.Reactor.set_interest(mut io, fd, if drained { .Read } else { .ReadWrite }) ?? { s.ws.clients[i].drop = true }
-            s.ws.clients[i].pending = !drained
+        let drained = s.ws.clients[i].drop || (flush_queue(mut io, fd, mut s.ws.clients[i].out) ?? { s.ws.clients[i].drop = true; true })
+        if (s.ws.clients[i].write_until != 0) == drained {
+            reactor.Reactor.set_interest(mut io, fd, if drained { .Read } else { .Write }) ?? { s.ws.clients[i].drop = true }
+            s.ws.clients[i].write_until = if drained { 0u64 } else { micros()/1000 + 5000 }
         }
         if s.ws.clients[i].drop || (drained && s.ws.clients[i].closing) {
+            s.ws.clients[i].session.wipe()
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.ws.clients.swap_remove(i) ?? break
         } else { i += 1 }
     }
 }
 
-priv fn restore_websocket(mut s: Server, mut io: reactor.Loop)
-    needs { reactor.Reactor, std.sys.Fs, secrets.Secrets } {
-    let path = "${s.book.dir}/websocket.json"
-    if !(std.sys.Fs.exists(path) ?? false) { return }
-    let config = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
-    if !config.is_object() { s.ws.error = "websocket: invalid settings"; return }
-    s.ws.port = loopback_port(config, 4455) ?? { s.ws.error = "websocket: invalid port"; return }
-    s.ws.auth = isocast.proto.flag(config, "authentication", true)
-    s.ws.enabled = isocast.proto.flag(config, "enabled", false)
-    if !s.ws.enabled { return }
-    if s.ws.auth {
-        let .Ok(.Some(key)) = (try upgraded(s, "obs-websocket", "obs-websocket")) else { s.ws.error = websocket_hint(s); return }
-        key.wipe()
+priv fn restore_websocket(mut s: Server, mut io: reactor.Loop, source: str)
+    needs { reactor.Reactor, std.sys.Env, std.sys.Fs, secrets.Secrets } {
+    if std.sys.Env.var_non_empty("ISOCAST_WEBSOCKET_PASSWORD") is .Some(value) {
+        s.ws.env = true
+        s.ws.password = secrets.Secret.new(value)
+        std.text.zeroize(mut value)
     }
-    s.ws.listener = listen_local(mut io, s.ws.port) ?? { s.ws.error = "websocket: port unavailable"; return }
-    s.ws.scene = s.ctl.scene.clone()
-    s.ws.preview = s.ctl.preview.clone()
+    // A 0.0.19 setup has a sibling settings file. The first Blood write
+    // (including disable) supersedes it; never edit the downgrade copy or
+    // fall back past an unreadable or malformed Blood setting.
+    let path = "${s.book.dir}/websocket.json"
+    s.ws.error = "websocket: invalid settings"
+    if !(exists(path) ?? return) {
+        path = sibling(source, "websocket.json") ?? return
+        if !(exists(path) ?? return) { s.ws.error = ""; return }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? return
+    let config = std.json.Value.parse(bytes.into_str() ?? "") ?? return
+    s.ws.settings = ws_read_settings(config) catch { e => { s.ws.error = e.message.clone(); return } }
+    if s.ws.settings.enabled && s.ws.settings.auth && !s.ws.env && ws_problem(s.ws.settings).is_empty() {
+        let password = ws_saved(s) ?? { s.ws.error = websocket_hint(s); return }
+        defer std.text.zeroize(mut password)
+        s.ws.password = secrets.Secret.new(password)
+    }
+    ws_start(mut s, mut io)
+}
+
+test "WebSocket settings keep bind literal but use canonical IPv6 URLs; only loopback can drop auth" {
+    let cfg = ws_read_settings(std.json.Value.parse("{}")?)?
+    assert ws_url(cfg) == "ws://127.0.0.1:4455" && cfg.auth && !cfg.enabled
+    cfg.auth = false
+    for bind in ["127.53.4.9", "0:0:0:0:0:0:0:1", "::1"] {
+        cfg.bind = bind.clone()
+        assert ws_problem(cfg).is_empty() && ws_warning(cfg).is_null()
+    }
+    assert ws_url(cfg) == "ws://[::1]:4455"
+    for bind in ["::", "::ffff:127.0.0.1", "0.0.0.0", "192.168.1.10", "fd00::1"] {
+        cfg.bind = bind.clone()
+        cfg.auth = false
+        assert !ws_problem(cfg).is_empty() && !ws_warning(cfg).is_null()
+        cfg.auth = true
+        assert ws_problem(cfg).is_empty()
+    }
+    for bind in ["localhost", "[::1]", "::1%3", "127.0.0.1:80", "127.0.0.01", " 127.0.0.1", ""] {
+        cfg.bind = bind.clone()
+        assert !ws_problem(cfg).is_empty()
+    }
+    for bad in ["{\"bind\":7}", "{\"port\":-1}", "{\"no_password\":0}", "{\"bind_address\":\"127.0.0.1\"}"] {
+        let current = WsSettings {}
+        assert (try ws_enable_config(mut current, std.json.Value.parse(bad)?)).is_err()
+    }
+    let saved = ws_read_settings(std.json.Value.parse("{\"enabled\":true,\"bind\":\"0.0.0.0\",\"authentication\":false}")?)?
+    assert !ws_problem(saved).is_empty()
+    assert (try ws_read_settings(std.json.Value.parse("{\"bind\":null}")?)).is_err()
+}
+
+test "login budgets isolate browsers, cover mapped IPv4, IPv6 prefixes, expiry and LAN pressure" {
+    let limits = WsLogins {}
+    let local = address_group(std.sys.IpAddr.parse("::1")?)
+    assert address_group(std.sys.IpAddr.parse("::ffff:127.9.2.1")?) == local
+    let ip = address_group(std.sys.IpAddr.parse("10.0.0.9")?)
+    assert address_group(std.sys.IpAddr.parse("::ffff:10.0.0.9")?) == ip
+    assert address_group(std.sys.IpAddr.parse("fd12::abc")?) == address_group(std.sys.IpAddr.parse("fd12::def")?)
+    // Browser failures on loopback lock out loopback browsers, not native loopback tools.
+    for _ in 0..6 {
+        assert ws_allowed(limits, local, true, 0)
+        ws_login(mut limits, local, true, 0, false)
+    }
+    assert !ws_allowed(limits, local, true, 999) && ws_allowed(limits, local, false, 999) && limits.lan.count == 0
+    for _ in 0..6 {
+        assert ws_allowed(limits, ip, false, 0)
+        ws_login(mut limits, ip, false, 0, false)
+    }
+    for _ in 0..10000 { assert !ws_allowed(limits, ip, false, 999) }
+    assert ws_allowed(limits, ip, true, 999)
+    assert ws_allowed(limits, ip, false, 1000)
+    ws_login(mut limits, ip, false, 1000, false)
+    assert !ws_allowed(limits, ip, false, 2999)
+    ws_login(mut limits, ip, false, 3000, true)
+    assert ws_allowed(limits, ip, false, 3000)
+    for _ in 0..24 { ws_login(mut limits, ip, true, 4000, false) }
+    assert !ws_allowed(limits, address_group(std.sys.IpAddr.parse("10.0.0.10")?), false, 4000)
+    assert ws_allowed(limits, local, false, 4000)
+    ws_login(mut limits, ip, false, 904001, false)
+    assert ws_allowed(limits, ip, false, 904001) && limits.lan.count == 1
+}
+
+test "WebSocket admission reserves loopback pending and total headroom" {
+    let ws = WebSocketServer {}
+    let local = address_group(std.sys.IpAddr.parse("127.0.0.1")?)
+    let a = address_group(std.sys.IpAddr.parse("10.0.0.2")?)
+    let b = address_group(std.sys.IpAddr.parse("10.0.0.3")?)
+    let sock_a = std.sys.SocketAddr.from_ip(a, 50000)
+    let sock_b = std.sys.SocketAddr.from_ip(b, 50001)
+    let sock_l = std.sys.SocketAddr.from_ip(local, 50002)
+    for i in 0..4 {
+        assert !ws_full(ws, a)
+        ws.clients.push(WsPeer { fd: i+1, peer: sock_a, group: a, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)? })
+    }
+    assert ws_full(ws, a)
+    for i in 0..2 {
+        assert !ws_full(ws, b)
+        ws.clients.push(WsPeer { fd: i+10, peer: sock_b, group: b, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)? })
+    }
+    // Six LAN pending sockets hit the LAN pending cap; loopback still has two reserved slots.
+    assert ws_full(ws, b) && !ws_full(ws, local)
+    for i in 0..2 {
+        assert !ws_full(ws, local)
+        ws.clients.push(WsPeer { fd: i+20, peer: sock_l, group: local, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)? })
+    }
+    assert ws_full(ws, local)
 }

@@ -29,12 +29,14 @@ priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64)
         n = std.slice.copy_bytes(mut buf, s.clients[i].deferred)
         s.clients[i].deferred.clear()
     }
+    if viewer_input(mut s, i, buf[0..n]) { return }
     for j in 0..n {
         let end = s.clients[i].line.feed(buf[j]) ?? { s.clients[i].drop = true; return }
         if !end { continue }
         let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? ""
         rpc(mut s, mut io, fd, line)?
         if s.clients[i].drop { return }
+        if j+1 < n && viewer_input(mut s, i, buf[j+1..n]) { return }
         // Yield a pipeline to the writer before it fills the bounded outbox.
         // At most one read's suffix is retained per peer.
         if s.clients[i].out.len() >= 65536 {
@@ -88,7 +90,7 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
 
 priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, links: RemoteNetworks, snaps: SnapBus)
     needs { srt.Associations, Worker, tlsx.Tls, secrets.Secrets, typeset.Typeset, compositor.Compositor, Surfaces, Host, reactor.Reactor, std.sys.Fs,
-        mediaio.Storage } fails { Fault } {
+        mediaio.Storage, std.sys.Stdio } fails { Fault } {
     supervise(mut s, mut io)
     let timeout = -1i32
     if s.link is .Some(u) {
@@ -104,7 +106,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         Host.ring_receive()
         if s.demand.watching != 0 && (timeout < 0 || timeout > 8) { timeout = 8 }
     }
-    if s.demand.remote > 0 && (timeout < 0 || timeout > 10) { timeout = 10 }
+    if !s.net.viewers.is_empty() && (timeout < 0 || timeout > 10) { timeout = 10 }
     if s.portrait.is_some() && (timeout < 0 || timeout > 10) { timeout = 10 }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 {
         let left = std.num.min(2147483647u64, s.ctl.debug.until_ms.saturating_sub(Host.wall())).to_i32()
@@ -142,7 +144,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     timeout = remote_timeout(mut s.remote, links, remote, timeout)
     if s.remote.until != 0 && (timeout < 0 || timeout > 1000) { timeout = 1000 }
     for client in s.ws.clients {
-        if client.session.next_deadline_ms() is .Some(deadline) {
+        if ws_deadline(client) is .Some(deadline) {
             let ms = std.num.min(10000u64, deadline.saturating_sub(micros()/1000)).to_i32()
             if timeout < 0 || ms < timeout { timeout = ms }
         }
@@ -192,6 +194,11 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
             s.remote.error = "remote: listener stopped"
             continue
         }
+        if fd != 0 && fd == s.ws.listener && event is .Closed { .. } {
+            ws_stop(mut s.ws, mut io)
+            s.ws.error = "websocket: listener stopped"
+            continue
+        }
         if account_event(mut s.accounts, mut io, event, fd) { continue }
         if route_event(mut s, mut io, event, fd) { continue }
         if fd != 0 && s.portrait is .Some(link) && link.fd == fd {
@@ -214,14 +221,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         }
         if fd != 0 && (s.ws.clients.find_index { c => c.fd == fd }) is .Some(j) {
             if event is .Closed { .. } { s.ws.clients[j].drop = true }
-            if event is .Readable { .. } && !s.ws.clients[j].closing {
-                let bytes = [0u8; 16384]
-                match reactor.Reactor.read(mut io, fd, mut bytes) ?? reactor.IoStatus.Eof {
-                    .Bytes(n) => ws_feed(mut s, j, bytes[0..n])?,
-                    .Eof => s.ws.clients[j].drop = true,
-                    _ => {},
-                }
-            }
+            if event is .Readable { .. } { s.ws.clients[j].readable = true }
             continue
         }
         match event {
@@ -231,7 +231,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
                     continue
                 }
                 if listener == s.ws.listener {
-                    if !ws_accept(mut s, conn) { reactor.Reactor.close_handle(mut io, conn) ?? () }
+                    if !ws_accept(mut s, io, conn) { reactor.Reactor.close_handle(mut io, conn) ?? () }
                     continue
                 }
                 let scope = if listener == s.local { 0u64 } else { listener }
@@ -441,7 +441,7 @@ priv fn queue_manifest(mut s: Server, b: Bridge) {
     }
 }
 
-priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, links: RemoteNetworks, snaps: SnapBus, b: Bridge)
+priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, links: RemoteNetworks, snaps: SnapBus, routes: RouteBus, b: Bridge)
     needs { srt.Associations, Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
@@ -484,7 +484,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         while !b.done.load(.Acquire) {
             let result = try {
                 poll(mut s, mut io, mut remote, links, snaps)?
-                viewers(mut s, mut io, mut slots)
+                viewers(mut s, mut io, mut slots, routes)
                 inbox(mut s, mut io, mut slots, b)?
                 check_camera_draw(mut s)
                 refresh_plugins(mut s, mut io)
@@ -588,7 +588,8 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer { Vec.drain_with(move remote) { move slot => dispose_slot(move slot) } }
     defer { cancel_window(mut s.remote); s.remote.key.wipe() }
     restore_remote(mut s, mut io)?
-    restore_websocket(mut s, mut io)
+    restore_websocket(mut s, mut io, platform.paths.source)
+    defer { ws_stop(mut s.ws, mut io); s.ws.password.wipe() }
     let text = std.sys.Fs.read_text("${s.book.dir}/calibration.json") ?? ""
     if !text.is_empty() {
         let saved = std.json.Value.parse(text) ?? .Null
@@ -622,10 +623,14 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let snap_wake = io.waker()
     let links = RemoteNetworks {}
     defer release_networks(move links)
+    let routes = RouteBus {}
+    defer free_routes(move routes)
     let loop_err: Option<Fault> = .None
     scope {
         let link_worker = fork { remote_network_worker(links, snap_wake) }
         defer { links.jobs.close(); link_worker.join_ok() }
+        let lookup = fork { route_worker(routes, snap_wake) }
+        defer { routes.jobs.close(); lookup.join_ok() }
         let dns = fork { browser_worker(snaps, snap_wake) }
         defer { snaps.lookups.close(); dns.join_ok() }
         let auth = fork { account_worker(snaps.accounts, snap_wake) }
@@ -638,11 +643,11 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
                     s.engine_retry_at = 0
                     let b = bridge(io.waker(), snaps.cover_frames)?
                     defer release_bridge(move b)
-                    active(mut s, mut io, mut tls, mut slots, mut remote, links, snaps, b)?
+                    active(mut s, mut io, mut tls, mut slots, mut remote, links, snaps, routes, b)?
                 } else {
                     poll(mut s, mut io, mut remote, links, snaps)?
                     refresh_plugins(mut s, mut io)
-                    viewers(mut s, mut io, mut slots)
+                    viewers(mut s, mut io, mut slots, routes)
                     network(mut s, mut io, mut tls)?
                     flush_clients(mut s, mut io)
                 }

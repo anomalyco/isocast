@@ -630,6 +630,19 @@ int blood_iocp_peer(uint64_t key, uint64_t id, Address *a) {
     return 0;
 }
 
+int blood_iocp_route(const Address *peer, Address *src) {
+    Name dest, local;
+    int len = encode(peer, &dest), size = sizeof(local);
+    if (!len) return BAD;
+    SOCKET fd = new_socket(dest.sa.sa_family, TRUE);
+    if (fd == INVALID_SOCKET) return socket_error();
+    int rc = 0;
+    if (connect(fd, &dest.sa, len) || getsockname(fd, &local.sa, &size)) rc = socket_error();
+    closesocket(fd);
+    if (!rc) decode(&local, src);
+    return rc;
+}
+
 int blood_iocp_info(uint64_t key, uint64_t id, Address *a, Options *o, char *path, size_t cap) {
     Slot *s = lookup_slot(lookup(key), id);
     if (!s) return STALE;
