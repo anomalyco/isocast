@@ -1,0 +1,271 @@
+namespace wasm
+
+// v128 is one untyped set of bits. The low word holds byte lanes 0..7;
+// conversion to a lane shape is chosen exclusively by the instruction.
+@derive(Copy) priv struct Vector { lo: u64 = 0, hi: u64 = 0 }
+
+priv fn vector_at(slots: [u64], at: u64) -> Vector {
+    Vector { lo: slots[at], hi: slots[at + 1] }
+}
+
+priv fn put_vector(mut slots: Vec<u64>, at: u64, x: Vector) {
+    slots[at] = x.lo
+    slots[at + 1] = x.hi
+}
+
+// Resolve relaxed operations to permitted, platform-independent choices:
+// strict swizzle, saturating conversion, bitselect, IEEE min/max, and
+// saturating Q15. Multiply-add and signed dot products have their own arms.
+priv fn vector_code(k: u64) -> u64 fails { Error } {
+    if k > 0x113 { fail .Unsupported(SIMD + k) }
+    match k {
+        0x9a | 0xa2 | 0xa5 | 0xa6 | 0xaf | 0xb0 | 0xb2 | 0xb3 | 0xb4 | 0xbb |
+        0xc2 | 0xc5 | 0xc6 | 0xcf | 0xd0 | 0xd2 | 0xd3 | 0xd4 | 0xe2 | 0xee => fail .Unsupported(SIMD + k),
+        0x100 => 0x0e,
+        0x101 => 0xf8, 0x102 => 0xf9, 0x103 => 0xfc, 0x104 => 0xfd,
+        0x109 | 0x10a | 0x10b | 0x10c => 0x52,
+        0x10d => 0xe8, 0x10e => 0xe9, 0x10f => 0xf4, 0x110 => 0xf5,
+        0x111 => 0x82,
+        _ => k,
+    }
+}
+
+// Alignment is the log2 of the number of bytes touched, not the vector
+// register size. The same calculation guards the actual load or store.
+priv fn vector_alignment(k: u64) -> u64 {
+    match k {
+        0 | 11 => 4,
+        7 | 0x54 | 0x58 => 0,
+        8 | 0x55 | 0x59 => 1,
+        9 | 0x56 | 0x5a | 0x5c => 2,
+        _ => 3,
+    }
+}
+
+priv fn lane_index(mut r: std.bytes.Reader, bits: u64) -> u64 fails { Error } {
+    let i = byte(mut r)?.to_u64()
+    if i >= 128 / bits { fail .BadIndex }
+    i
+}
+
+priv fn scalar_lane(k: u64) -> (u8, u64) {
+    match k {
+        0x0f | 0x15 | 0x16 | 0x17 => (I32, 8),
+        0x10 | 0x18 | 0x19 | 0x1a => (I32, 16),
+        0x11 | 0x1b | 0x1c => (I32, 32),
+        0x12 | 0x1d | 0x1e => (I64, 64),
+        0x13 | 0x1f | 0x20 => (F32, 32),
+        _ => (F64, 64),
+    }
+}
+
+priv fn is_replace(k: u64) -> bool {
+    match k { 0x17 | 0x1a | 0x1c | 0x1e | 0x20 | 0x22 => true, _ => false }
+}
+
+priv fn is_store(k: u64) -> bool { k == 11 || (k >= 0x58 && k <= 0x5b) }
+
+priv fn validate_simd(mut c: Check, v: Instance, mut r: std.bytes.Reader, mut op: Op) fails { Error } {
+    let k = vector_code(u32_leb(mut r)?)?
+    op.code = SIMD + k
+    if k <= 11 || (k >= 0x54 && k <= 0x5d) {
+        if !v.has_mem { fail .BadIndex }
+        let align = vector_alignment(k)
+        op.arg = memory_offset(mut r, align)?
+        if k >= 0x54 && k <= 0x5b { op.extra = lane_index(mut r, 8u64 << align)? }
+        if k == 11 || (k >= 0x54 && k <= 0x5b) { need(mut c, V128)? }
+        need(mut c, I32)?
+        if !is_store(k) { push_type(mut c, V128) }
+        return
+    }
+    if k == 12 || k == 13 {
+        let bytes = r.take(16) ?? fail .Truncated
+        if k == 13 {
+            for i in bytes { if i >= 32 { fail .BadIndex } }
+            need(mut c, V128)?; need(mut c, V128)?
+        }
+        op.arg = std.bytes.load_u64_le(bytes, 0)
+        op.extra = std.bytes.load_u64_le(bytes, 8)
+    } else if k >= 0x0f && k <= 0x22 {
+        let (t, bits) = scalar_lane(k)
+        op.extra = bits
+        if k < 0x15 { need(mut c, t)? }
+        else {
+            op.arg = lane_index(mut r, bits)?
+            if is_replace(k) { need(mut c, t)?; need(mut c, V128)? }
+            else { need(mut c, V128)?; c.stack.push(t); return }
+        }
+    } else {
+        // Store the operand span in words. The only scalar operands here
+        // are shift counts. All reductions leave exactly one i32.
+        match k {
+            0x53 | 0x63 | 0x64 | 0x83 | 0x84 | 0xa3 | 0xa4 | 0xc3 | 0xc4 => {
+                need(mut c, V128)?
+                c.stack.push(I32)
+                return
+            },
+            0x6b | 0x6c | 0x6d | 0x8b | 0x8c | 0x8d | 0xab | 0xac | 0xad |
+            0xcb | 0xcc | 0xcd => { need(mut c, I32)?; op.extra = 3 },
+            0x4d | 0x5e | 0x5f | 0x60 | 0x61 | 0x62 | 0x67 | 0x68 | 0x69 | 0x6a |
+            0x74 | 0x75 | 0x7a | 0x7c | 0x7d | 0x7e | 0x7f | 0x80 | 0x81 |
+            0x87 | 0x88 | 0x89 | 0x8a | 0x94 | 0xa0 | 0xa1 | 0xa7 | 0xa8 |
+            0xa9 | 0xaa | 0xc0 | 0xc1 | 0xc7 | 0xc8 | 0xc9 | 0xca |
+            0xe0 | 0xe1 | 0xe3 | 0xec | 0xed | 0xef | 0xf8 | 0xf9 | 0xfa |
+            0xfb | 0xfc | 0xfd | 0xfe | 0xff => { op.extra = 2 },
+            0x52 | 0x105 | 0x106 | 0x107 | 0x108 | 0x113 => {
+                need(mut c, V128)?; need(mut c, V128)?
+                op.extra = 6
+            },
+            _ => { need(mut c, V128)?; op.extra = 4 },
+        }
+        need(mut c, V128)?
+    }
+    push_type(mut c, V128)
+}
+
+priv fn vector_memory(mut v: Instance, k: u64, op: Op, top: u64) fails { Error } {
+    let single = k >= 0x54 && k <= 0x5b
+    let dst = if single || k == 11 { top - 3 } else { top - 1 }
+    let at = v.slots[dst] + op.arg
+    let n = 1u64 << vector_alignment(k)
+    // The address and offset are both zero-extended wasm32 values.
+    // Check the whole access before writing even the first byte.
+    if at + n > v.mem.len() { fail .MemoryBounds }
+    if is_store(k) {
+        let x = vector_at(v.slots, dst + 1)
+        let word = if single { lane(x, 8 * n, op.extra) } else { x.lo }
+        match n {
+            1 => { v.mem[at] = word.to_u8() },
+            2 => v.mem.put_u16_le(at, word.to_u16()),
+            4 => v.mem.put_u32_le(at, word.to_u32()),
+            8 => v.mem.put_u64_le(at, word),
+            _ => { v.mem.put_u64_le(at, word); v.mem.put_u64_le(at + 8, x.hi) },
+        }
+        return
+    }
+    let lo = match n {
+        1 => v.mem[at].to_u64(),
+        2 => std.bytes.load_u16_le(v.mem, at).to_u64(),
+        4 => std.bytes.load_u32_le(v.mem, at).to_u64(),
+        _ => std.bytes.load_u64_le(v.mem, at),
+    }
+    let x = Vector { lo }
+    if k == 0 { x.hi = std.bytes.load_u64_le(v.mem, at + 8) }
+    else if k <= 6 { x = widen(x, Vector {}, 8u64 << ((k - 1) / 2), false, k & 1 != 0, false) }
+    else if k <= 10 { x = broadcast(lo, 8 * n) }
+    else if single {
+        x = vector_at(v.slots, dst + 1)
+        set_lane(mut x, 8 * n, op.extra, lo)
+    }
+    // load32_zero and load64_zero already have the desired bit pattern.
+    put_vector(mut v.slots, dst, x)
+}
+
+@inline(never)
+priv fn execute_simd(mut v: Instance, op: Op, top: u64) fails { Error } {
+    let k = op.code - SIMD
+    if k <= 11 || (k >= 0x54 && k <= 0x5d) { vector_memory(mut v, k, op, top)?; return }
+    if k == 12 {
+        v.slots[top] = op.arg
+        v.slots[top + 1] = op.extra
+        return
+    }
+    if k == 13 {
+        let a = vector_at(v.slots, top - 4)
+        let b = vector_at(v.slots, top - 2)
+        let mask = Vector { lo: op.arg, hi: op.extra }
+        put_vector(mut v.slots, top - 4, shuffle(a, b, mask))
+        return
+    }
+    if k >= 0x0f && k <= 0x22 {
+        if k < 0x15 {
+            let x = broadcast(v.slots[top - 1], op.extra)
+            put_vector(mut v.slots, top - 1, x)
+        } else if is_replace(k) {
+            let x = vector_at(v.slots, top - 3)
+            set_lane(mut x, op.extra, op.arg, v.slots[top - 1])
+            put_vector(mut v.slots, top - 3, x)
+        } else {
+            let word = lane(vector_at(v.slots, top - 2), op.extra, op.arg)
+            v.slots[top - 2] = if k == 0x15 || k == 0x18 {
+                signed_bits(word, op.extra).to_u32().to_u64()
+            } else { word }
+        }
+        return
+    }
+    if op.extra == 0 {
+        let x = vector_at(v.slots, top - 2)
+        v.slots[top - 2] = reduction(k, x)
+        return
+    }
+    let dst = top - op.extra
+    let a = vector_at(v.slots, dst)
+    let b = if op.extra >= 4 { vector_at(v.slots, dst + 2) } else { Vector {} }
+    let x = if op.extra == 3 { shift_lanes(k, a, v.slots[top - 1]) }
+    else if op.extra == 6 { ternary(k, a, b, vector_at(v.slots, top - 2)) }
+    else { vector_math(k, a, b) }
+    put_vector(mut v.slots, dst, x)
+}
+
+@derive(Copy) priv struct EchoHost {}
+impl Host for EchoHost {
+    fn bind(_h: Self, module_name: str, name: str, sig: Signature) -> Option<u64> {
+        if module_name == "h" && name == "echo" && sig.matches([V128], [V128]) { .Some(0) }
+        else { .None }
+    }
+    fn invoke(mut _h: Self, _id: u64, mut _mem: [u8], mut slots: [u64], mut _fuel: u64) fails { Error } {
+        slots[0] ^= 0x0101010101010101
+        slots[1] ^= 0x0202020202020202
+    }
+}
+
+test "SIMD saturation, swizzle, shuffle, pmin, trunc_sat and relaxed ops handle edge values" {
+    let host = Closed {}
+    let raw = std.enc.hex_decode_vec("0061736d0100000001130360027b7b017b60037b7b7b017b60017b017b0309080000000001010200072908026630000002663100010266320002026633000302663400040266350005026636000602663700070a6008080020002001fd6f0b090020002001fd82010b080020002001fd0e0b090020002001fdea010b0b00200020012002fd85020b0b00200020012002fd93020b07002000fdf9010b180020002001fd0d00100f1f0111021203130414051506160b")?
+    let v = instantiate(raw, mut host)?
+    let fuel = 1000u64
+    // i8x16.add_sat_s: 127+1 -> 127, -128-1 -> -128.
+    call(mut v, mut host, v.function("f0", [V128, V128], [V128])?, [0x807f, 0, 0xff01, 0], mut fuel)?
+    assert v.result(0)? == 0x807f && v.result(1)? == 0
+    // i16x8.q15mulr_sat_s: (-32768)*(-32768) saturates to 32767.
+    call(mut v, mut host, v.function("f1", [V128, V128], [V128])?, [0x8000, 0, 0x8000, 0], mut fuel)?
+    assert v.result(0)? == 0x7fff
+    // i8x16.swizzle: indices >= 16 zero the lane.
+    call(mut v, mut host, v.function("f2", [V128, V128], [V128])?, [0x0807060504030201, 0x100f0e0d0c0b0a09, 0x80100f00, 0], mut fuel)?
+    assert v.result(0)? == 0x0101010100001001
+    // f32x4.pmin: ties (-0/+0) and NaNs keep the first operand's exact bits.
+    call(mut v, mut host, v.function("f3", [V128, V128], [V128])?, [0x8000000000000000, 0x3f8000007fc01234, 0x0000000080000000, 0x7fc056783f800000], mut fuel)?
+    assert v.result(0)? == 0x8000000000000000 && v.result(1)? == 0x3f8000007fc01234
+    // f32x4.relaxed_madd: fused (1+2^-12)*(1-2^-13)-1 = 2^-13 - 2^-25 (0x38fff000, vs 0x39000000 unfused).
+    call(mut v, mut host, v.function("f4", [V128, V128, V128], [V128])?, [0x3f800800, 0, 0x3f7ff800, 0, 0xbf800000, 0], mut fuel)?
+    assert v.result(0)? == 0x38fff000
+    // i32x4.relaxed_dot_i8x16_i7x16_add_s: [-128,-128,1,0] . [-128,-128,-128,0] + 0 = +32640.
+    call(mut v, mut host, v.function("f5", [V128, V128, V128], [V128])?, [0x00018080, 0, 0x00808080, 0, 0, 0], mut fuel)?
+    assert v.result(0)? == 32640
+    // i32x4.trunc_sat_f32x4_u: NaN -> 0, -1 -> 0, 2^32 -> u32::MAX, +inf -> u32::MAX.
+    call(mut v, mut host, v.function("f6", [V128], [V128])?, [0xbf8000007fc00000, 0x7f8000004f800000], mut fuel)?
+    assert v.result(0)? == 0 && v.result(1)? == 0xffffffffffffffff
+    // i8x16.shuffle selects across both vectors.
+    call(mut v, mut host, v.function("f7", [V128, V128], [V128])?, [0x0706050403020100, 0x0f0e0d0c0b0a0908, 0x1716151413121110, 0x1f1e1d1c1b1a1918], mut fuel)?
+    assert (v.result(0)? & 0xffffffff) == 0x1f0f1000
+}
+
+test "SIMD memory, v128 host ABI, locals/globals/select and validation rejections" {
+    let host = EchoHost {}
+    let raw = std.enc.hex_decode_vec("0061736d01000000010c0260017b017b60027f7b017b020a010168046563686f0000030201010504010101010616017b01fd0c0102030405060708090a0b0c0d0e0f100b0707010372756e00010a2c012a01017b200110002202240020002300fd5800000020002300200120001b200241011c017bfd5400000f0b")?
+    let v = instantiate(raw, mut host)?
+    let run = v.function("run", [I32, V128], [V128])?
+    let fuel = 1000u64
+    call(mut v, mut host, run, [10, 0x0000000000000040, 0], mut fuel)?
+    assert v.memory()[10] == 0x41
+    assert v.result(0)? == 0x0101010101010141 && v.result(1)? == 0x4102020202020202
+    assert (try call(mut v, mut host, run, [65536, 0, 0], mut fuel)) is .Err(.MemoryBounds)
+    // Invalid SIMD subopcodes, lane indices, shuffle lanes and alignment are rejected.
+    for body in [
+        "00fd0c00000000000000000000000000000000fd9a011a41000b",
+        "00fd0c00000000000000000000000000000000fd94021a41000b",
+        "00fd0c00000000000000000000000000000000fd15100b",
+        "00fd0c00000000000000000000000000000000fd0c00000000000000000000000000000000fd0d000000000000000000000000000000201a41000b",
+        "004100fd0005001a41000b",
+    ] { assert (try sample(body)).is_err() }
+}

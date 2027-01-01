@@ -1,0 +1,414 @@
+namespace wasm
+
+priv fn canonical(bits: u64, kind: u8) -> u64 {
+    if kind == I32 || kind == F32 { bits & 0xffffffff } else { bits }
+}
+
+/// Copying into the public word ABI never widens scalar arguments. A
+/// vector consumes two consecutive words without truncation.
+priv fn canonicalize(mut slots: [u64], types: Types) {
+    let at = 0u64
+    for i in 0..types.n.to_u64() {
+        let t = kind_at(types, i)
+        slots[at] = canonical(slots[at], t)
+        at += if t == V128 { 2u64 } else { 1u64 }
+    }
+}
+
+@cold
+priv fn host_call<H: Host>(mut v: Instance, mut host: H, f: Function, base: u64, mut fuel: u64) fails { Error } {
+    let mem = v.mem.slice_mut(0, v.mem.len())
+    let slots = v.slots.slice_mut(base, base + f.extent)
+    for i in word_count(f.sig.args)..f.extent { slots[i] = 0 }
+    Host.invoke(mut host, f.entry, mut mem, mut slots, mut fuel)?
+    canonicalize(mut slots, f.sig.results)
+}
+
+priv fn jump(mut v: Instance, op: Op, base: u64, top: u64) -> u64 {
+    let end = top
+    if op.code != 0x0c { end -= 1 }
+    let ix = op.arg
+    if op.code == 0x0e { ix = v.arms[op.arg + std.num.min(v.slots[end], op.extra)] }
+    let label = v.labels[ix]
+    if label.count != 0 { v.slots.copy_within(base + label.dest, end - label.count, label.count) }
+    label.pc
+}
+
+/// These instructions share the existing raw word representation. Only
+/// validated v128 access/select opcodes reach the two-word copies here.
+@cold
+@overflow(wrap)
+priv fn extended(mut v: Instance, op: Op, base: u64, top: u64) fails { Error } {
+    let k = op.code
+    match k {
+        0x110 => { v.slots[top] = v.table.len() },
+        0x113 | 0x114 => {
+            let a = v.slots[top - 4]
+            let b = v.slots[top - 2]
+            let x = v.slots[top - 3]
+            let y = v.slots[top - 1]
+            if k == 0x113 {
+                let (lo, carry) = a.add_carry(b, 0)
+                v.slots[top - 4] = lo
+                v.slots[top - 3] = x + y + carry
+            } else {
+                let (lo, borrow) = a.sub_borrow(b, 0)
+                v.slots[top - 4] = lo
+                v.slots[top - 3] = x - y - borrow
+            }
+        },
+        0x115 | 0x116 => {
+            let a = v.slots[top - 2]
+            let b = v.slots[top - 1]
+            let hi = a.mul_hi(b)
+            if k == 0x115 {
+                if a.to_i64() < 0 { hi -= b }
+                if b.to_i64() < 0 { hi -= a }
+            }
+            v.slots[top - 2] = a * b
+            v.slots[top - 1] = hi
+        },
+        0x11b => {
+            if v.slots[top - 1] == 0 {
+                v.slots[top - 5] = v.slots[top - 3]
+                v.slots[top - 4] = v.slots[top - 2]
+            }
+        },
+        0x120 => {
+            v.slots[top] = v.slots[base + op.arg]
+            v.slots[top + 1] = v.slots[base + op.arg + 1]
+        },
+        0x121 | 0x122 => {
+            v.slots[base + op.arg] = v.slots[top - 2]
+            v.slots[base + op.arg + 1] = v.slots[top - 1]
+        },
+        0x123 => {
+            v.slots[top] = v.globals[op.arg].bits
+            v.slots[top + 1] = v.globals[op.arg].hi
+        },
+        0x124 => {
+            v.globals[op.arg].bits = v.slots[top - 2]
+            v.globals[op.arg].hi = v.slots[top - 1]
+        },
+        _ => fail .Unsupported(k),
+    }
+}
+
+/// Invoke a resolved export. Inputs and results are raw words (each v128
+/// uses two, low half first). Signatures still describe logical values;
+/// results are read with `result` before the next call. Reuse the same fuel
+/// variable for a whole transaction, including lowering and post-return.
+pub fn call<H: Host>(mut v: Instance, mut host: H, id: u64, args: [u64], mut fuel: u64) fails { Error } {
+    if v.start != NONE { fail .BadControl }
+    v.returned = 0
+    if id >= v.funcs.len() { fail .BadIndex }
+    let sig = v.funcs[id].sig
+    if args.len() != word_count(sig.args) { fail .TypeMismatch }
+    for i in 0..args.len() { v.slots[i] = args[i] }
+    let input = v.slots.slice_mut(0, args.len())
+    canonicalize(mut input, sig.args)
+    fuel = std.num.min(fuel, CALL_FUEL)
+    let deadline = v.deadline_ns
+    // Absolute fuel thresholds also catch jumps over a checkpoint (bulk
+    // operations, host calls and long local initializations). A disabled
+    // deadline makes the comparison always false, with no clock reads.
+    let checkpoint = if deadline == 0 { 0u64 } else { fuel + 1 }
+    let base = 0u64
+    let depth = 0u64
+    let pc = 0u64
+    let enter = id
+    while true {
+        if fuel < checkpoint {
+            check_time(deadline)?
+            checkpoint = fuel.saturating_sub(1023)
+        }
+        if enter != NONE {
+            let f = v.funcs[enter]
+            if base + f.extent > SLOTS { fail .StackLimit }
+            charge(mut fuel, 1)?
+            if enter < v.imports {
+                host_call(mut v, mut host, f, base, mut fuel)?
+                if depth == 0 { break }
+                depth -= 1
+                base = v.frames[depth].base
+                pc = v.frames[depth].pc
+            } else {
+                // A function entry covers a small fixed amount of zeroing.
+                // Meter excess locals so large frames cannot amplify a loop.
+                let args_words = word_count(f.sig.args)
+                let count = f.locals - args_words
+                if count > 32 { charge(mut fuel, count - 32)? }
+                for i in args_words..f.locals { v.slots[base + i] = 0 }
+                pc = f.entry
+            }
+            enter = NONE
+        }
+        let op = v.code[pc]
+        pc += 1
+        let top = base + op.top
+        let k = op.code
+        // Wasmtime's free return, unreachable and else (a forward jump).
+        // Every loop back-edge, conditional and call still consumes fuel.
+        if k != 0x0f && k != 0 && k != 5 { charge(mut fuel, 1)? }
+        if k >= 0x45 {
+            if k < 0x108 {
+                let at = top - 1 - op.extra
+                let a = v.slots[at]
+                let b = v.slots[top - 1]
+                v.slots[at] = calculate(k, a, b)?
+            } else if k >= SIMD { execute_simd(mut v, op, top)? }
+            else if k >= 0x110 { extended(mut v, op, base, top)? }
+            else { transfer(mut v, op, top, mut fuel)? }
+        } else if k >= 0x41 { v.slots[top] = op.arg }
+        else if k >= 0x28 && k < 0x36 {
+            let addr = v.slots[top - 1]
+            v.slots[top - 1] = load(v.mem, op, addr)?
+        } else if k >= 0x36 && k < 0x3f {
+            let addr = v.slots[top - 2]
+            let bits = v.slots[top - 1]
+            store(mut v.mem, op, addr, bits)?
+        } else {
+            match k {
+                0 => fail .Unreachable,
+                4 => { if v.slots[top - 1] == 0 { pc = op.arg } },
+                5 => { pc = op.arg },
+                0x0c | 0x0d | 0x0e => {
+                    if k != 0x0d || v.slots[top - 1] != 0 { pc = jump(mut v, op, base, top) }
+                },
+                0x0f => {
+                    if op.arg != 0 { v.slots.copy_within(base, top - op.arg, op.arg) }
+                    if depth == 0 { break }
+                    depth -= 1
+                    pc = v.frames[depth].pc
+                    base = v.frames[depth].base
+                },
+                0x10 | 0x11 | 0x12 | 0x13 => {
+                    let end = top
+                    enter = op.arg
+                    if k == 0x11 || k == 0x13 {
+                        end -= 1
+                        let idx = v.slots[end]
+                        if idx >= v.table.len() { fail .TableBounds }
+                        enter = v.table[idx]
+                        if enter == NONE || v.funcs[enter].sig != v.types[op.arg] { fail .IndirectCall }
+                    }
+                    let words = word_count(v.funcs[enter].sig.args)
+                    if k >= 0x12 {
+                        // Tail calls keep the caller's continuation. Move
+                        // arguments before initializing the new locals.
+                        if words != 0 { v.slots.copy_within(base, end - words, words) }
+                    } else {
+                        if depth == FRAMES { fail .StackLimit }
+                        v.frames[depth] = Frame { pc, base }
+                        depth += 1
+                        base = end - words
+                    }
+                },
+                0x1b | 0x1c => {
+                    if v.slots[top - 1] == 0 { v.slots[top - 3] = v.slots[top - 2] }
+                },
+                0x20 => { v.slots[top] = v.slots[base + op.arg] },
+                0x21 | 0x22 => { v.slots[base + op.arg] = v.slots[top - 1] },
+                0x23 => { v.slots[top] = v.globals[op.arg].bits },
+                0x24 => { v.globals[op.arg].bits = v.slots[top - 1] },
+                0x3f => { v.slots[top] = v.mem.len() / PAGE },
+                0x40 => {
+                    let pages = v.mem.len() / PAGE
+                    let delta = v.slots[top - 1]
+                    if pages + delta > v.pages { fail .MemoryLimit }
+                    charge(mut fuel, delta)?
+                    let size = (pages + delta) * PAGE
+                    if deadline == 0 { v.mem.resize_u8(size, 0) }
+                    else {
+                        // A growth can dirty up to 64 MiB for 1024 fuel.
+                        for i in pages..(pages + delta) {
+                            check_time(deadline)?
+                            v.mem.resize_u8((i + 1) * PAGE, 0)
+                        }
+                    }
+                    v.slots[top - 1] = pages
+                },
+                _ => fail .Unsupported(k),
+            }
+        }
+    }
+    check_time(deadline)?
+    v.returned = word_count(sig.results)
+}
+
+/// Small, complete one-function modules in text; the body includes local
+/// declarations and the terminating end. All wrapper lengths fit one byte.
+priv fn sample(body: str) -> Instance fails { Error } {
+    let bytes = std.enc.hex_decode_vec("0061736d010000000105016000017f0302010005040101010207050101660000") ?? fail .BadHeader
+    let code = std.enc.hex_decode_vec(body) ?? fail .BadHeader
+    bytes.push(10); bytes.push((code.len() + 2).to_u8()); bytes.push(1); bytes.push(code.len().to_u8())
+    bytes.push_bytes(code)
+    let host = Closed {}
+    instantiate(bytes, mut host)?
+}
+
+priv fn evaluate(body: str, budget: u64) -> u64 fails { Error } {
+    let v = sample(body)?
+    let host = Closed {}
+    let f = v.function("f", [], [I32])?
+    let fuel = budget
+    call(mut v, mut host, f, [], mut fuel)?
+    v.result(0)?
+}
+
+test "validate full bodies, including dead code, block signatures and immediates" {
+    for body in [
+        "000b", "0042000b", "006a0b", "0000410042006a0b", "000c010b",
+        "004100047f41010b0b", "0041010b00", "00024041010b41020b",
+        "0041002803000b", "0041003f010b", "004180808080080b",
+        "004180808080780b41000b", "0010010b", "0020000b", "0000fd000b",
+        "004101fc0800000b", "00001100000b", "0041000e00010b",
+    ] { assert (try sample(body)).is_err() }
+    assert evaluate("01017b41000b", 10)? == 0
+    assert (try sample("01017a41000b")) is .Err(.BadType)
+    assert (try sample("018180037f41000b")) is .Err(.StackLimit)
+    assert (try sample("0041002803000b")) is .Err(.BadAlignment)
+    assert (try sample("0000fd000b")) is .Err(.BadAlignment)
+}
+
+test "reject bad framing, UTF-8, counts, imports, memory and table limits" {
+    let host = Closed {}
+    for suffix in [
+        "010100010100", "01020000", "03020100", "0a0101", "0c0101",
+        "000201ff", "00ffffffff10", "0d0100", "01040160000003020100",
+        "0503020000", "0503010201", "050401008108", "050401010201",
+        "0406027000007000", "04050170008120", "04050170010100",
+        "070702016100000161", "0606017f0241000b", "080100",
+    ] {
+        let raw = std.enc.hex_decode_vec("0061736d01000000$suffix")?
+        assert (try instantiate(raw, mut host)).is_err()
+    }
+    let denied = std.enc.hex_decode_vec("0061736d01000000010401600000020a01047761736901780000")?
+    assert (try instantiate(denied, mut host)) is .Err(.ImportDenied)
+}
+
+test "catch traps, recursive calls, fuel exhaustion and growth before touching the host" {
+    assert (try evaluate("00000b", 20)) is .Err(.Unreachable)
+    assert (try evaluate("00410141006e0b", 20)) is .Err(.DivideByZero)
+    assert (try evaluate("00418080808078417f6d0b", 20)) is .Err(.IntegerOverflow)
+    assert (try evaluate("00430000c07fa80b", 20)) is .Err(.InvalidConversion)
+    assert (try evaluate("00417f2802010b", 20)) is .Err(.MemoryBounds)
+    assert (try evaluate("00410240000b", 200)) is .Err(.MemoryLimit)
+    assert (try evaluate("0010000b", CALL_FUEL)) is .Err(.StackLimit)
+    assert (try evaluate("0003400c000b41000b", 100)) is .Err(.OutOfFuel)
+    assert (try evaluate("0041004101417ffc0b0041000b", 100)) is .Err(.OutOfFuel)
+    assert evaluate("00410140001a3f000b", 100)? == 2
+}
+
+test "multi-value branches relocate the complete tuple; bulk copies may overlap" {
+    let raw = std.enc.hex_decode_vec("0061736d010000000106016000027f7e030201000a0e010c000200410742090c00000b0b")?
+    let host = Closed {}
+    let v = instantiate(raw, mut host)?
+    let fuel = 100u64
+    call(mut v, mut host, 0, [], mut fuel)?
+    assert v.result(0)? == 7 && v.result(1)? == 9
+    assert evaluate("00410041114104fc0b00410141004104fc0a000041012802000b", 100)? == 0x11111111
+    assert evaluate("0041ff01c00b", 20)? == 0xffffffff
+    assert evaluate("00430000807ffc000b", 20)? == 0x7fffffff
+    assert evaluate("00417f41016a0b", 20)? == 0
+    assert evaluate("004100047f41020541030b0b", 20)? == 3
+}
+
+test "32 mixed parameters and results survive a typed block and a branch" {
+    // f(f64,f32,i64,i32, ... x8) -> the same tuple, via block type 0.
+    let kinds = std.enc.hex_decode_vec("7c7d7e7f7c7d7e7f7c7d7e7f7c7d7e7f7c7d7e7f7c7d7e7f7c7d7e7f7c7d7e7f")?
+    let raw = std.enc.hex_decode_vec("0061736d010000000144016020")?
+    raw.push_bytes(kinds); raw.push(32); raw.push_bytes(kinds)
+    raw.push_bytes(std.enc.hex_decode_vec("03020100070501016600000a49014700")?)
+    for i in 0u8..32 { raw.push(0x20); raw.push(i) }
+    raw.push_bytes(std.enc.hex_decode_vec("02000c000b0b")?)
+    let host = Closed {}
+    let v = instantiate(raw, mut host)?
+    let f = v.function("f", kinds, kinds)?
+    let args = [0x1234567800000000u64 + i for i in 0u64..32]
+    let fuel = 34u64
+    call(mut v, mut host, f, args, mut fuel)?
+    for i in 0u64..32 {
+        let expected = if kinds[i] == F32 || kinds[i] == I32 { i } else { args[i] }
+        assert v.result(i)? == expected
+    }
+    let wide = std.enc.hex_decode_vec("0061736d010000000125016021")?
+    wide.push_bytes(kinds); wide.push(I32); wide.push(0)
+    assert (try instantiate(wide, mut host)) is .Err(.Limit)
+}
+
+test "wasm32 maximum is a declaration; growth stops at 64 MiB" {
+    // (memory 1 65536) (func (param i32) (result i32) local.get 0 memory.grow)
+    let raw = std.enc.hex_decode_vec("0061736d0100000001060160017f017f0302010005060101018080040a08010600200040000b")?
+    let host = Closed {}
+    let v = instantiate(raw, mut host)?
+    let fuel = 1026u64
+    let before = std.perf.heap_allocs()
+    call(mut v, mut host, 0, [1023], mut fuel)?
+    assert std.perf.heap_allocs() == before
+    assert fuel == 0 && v.result(0)? == 1 && v.memory().len() == MAX_BYTES
+    fuel = 100
+    assert (try call(mut v, mut host, 0, [1], mut fuel)) is .Err(.MemoryLimit)
+    assert v.memory().len() == MAX_BYTES
+    for limits in ["050701018108808004", "0506010100818004", "050401010403"] {
+        let invalid = std.enc.hex_decode_vec("0061736d01000000$limits")?
+        assert (try instantiate(invalid, mut host)) is .Err(.MemoryLimit)
+    }
+}
+
+test "structural operators are free; every branch back to a loop consumes fuel" {
+    // Entry, a discarded constant, a condition, if, and the selected arm.
+    let body = "0002400340010b0b41071a4101047f410b05410c0b0b"
+    assert evaluate(body, 5)? == 11
+    assert (try evaluate(body, 4)) is .Err(.OutOfFuel)
+    assert evaluate("004100047f410b05410c0b0b", 4)? == 12
+    assert evaluate("0041070f0b", 2)? == 7
+    assert (try evaluate("01217f20000b", 2)) is .Err(.OutOfFuel)
+    for loop_body in [
+        "000340010c000b41000b",
+        "0003400141010d000b41000b",
+        "00034041000e00000b41000b",
+    ] { assert (try evaluate(loop_body, 50)) is .Err(.OutOfFuel) }
+    // Dropped instructions still count against the module's decode limit.
+    let raw = std.enc.hex_decode_vec("0061736d01000000010401600000030201000a8680200182802000")?
+    raw.resize_u8(raw.len() + MAX_CODE, 1)
+    raw.push(0x0b)
+    let host = Closed {}
+    assert (try instantiate(raw, mut host)) is .Err(.Limit)
+}
+
+test "wide arithmetic, tail calls, extended const, table.size and explicit memory zero" {
+    let host = Closed {}
+    let raw = std.enc.hex_decode_vec("0061736d01000000010b026000017e60027f7e017e0303020001040501700103030504010101010622027f00410a41146a41036c41056b0b7e00428094ebdc034280a8d6b9077e42077c0b0707010372756e00000907010041000b01010a5b023e01017e427f420142014202fc1342014201fc147c427e427dfc157c7c427f4202fc167c7c23017c41d8002d400000ad7cfc1000ad7c21004104200012010b1a00200045044020010f0b200041016b2001420a7c41001301000b0b0a0100230041036a0b012a")?
+    let v = instantiate(raw, mut host)?
+    let fuel = 1000u64
+    call(mut v, mut host, v.function("run", [], [I64])?, [], mut fuel)?
+    assert v.result(0)? == 2_000_000_000_000_000_098
+    assert (try sample("004100284201000b")) is .Err(.BadIndex)
+}
+
+test "monotonic deadline stops slow loops and memory growth without changing fuel" {
+    let host = Closed {}
+    let raw = std.enc.hex_decode_vec("0061736d01000000010d0360000060017b0060017f017f030302000205050101018008070f02047370696e00000467726f7700010a42023900fd0c808080808080808080808080808080800301fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd60fd600c000b0b0600200040000b")?
+    let v = instantiate(raw, mut host)?
+    let spin = v.function("spin", [], [])?
+    let grow = v.function("grow", [I32], [I32])?
+    let fuel = CALL_FUEL
+    v.set_deadline_ns(std.perf.now_ns() + 1_000_000)
+    assert (try call(mut v, mut host, spin, [], mut fuel)) is .Err(.Deadline)
+    assert fuel > 0
+    // Expired deadline stops memory.grow before allocating pages.
+    let v2 = instantiate(raw, mut host)?
+    v2.set_deadline_ns(1)
+    let fuel2 = CALL_FUEL
+    assert (try call(mut v2, mut host, grow, [64], mut fuel2)) is .Err(.Deadline)
+    assert v2.memory().len() == PAGE
+    // Generous deadline leaves fuel usage identical to fuel-only execution.
+    let a = CALL_FUEL
+    let b = CALL_FUEL
+    v2.set_deadline_ns(0)
+    call(mut v2, mut host, grow, [1], mut a)?
+    v2.set_deadline_ns(std.perf.now_ns() + 1_000_000_000)
+    call(mut v2, mut host, grow, [1], mut b)?
+    assert a == b
+}

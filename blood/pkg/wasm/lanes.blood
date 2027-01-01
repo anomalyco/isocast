@@ -1,0 +1,349 @@
+namespace wasm
+
+// Lane widths are always 8, 16, 32 or 64. Neither masking nor extension
+// shifts by 64, including for the two i64 lanes.
+priv fn low_mask(bits: u64) -> u64 { std.u64.MAX >> (64 - bits) }
+
+@inline(always)
+priv fn lane(x: Vector, bits: u64, i: u64) -> u64 {
+    let pos = bits * i
+    let word = if pos < 64 { x.lo } else { x.hi }
+    (word >> (pos & 63)) & low_mask(bits)
+}
+
+@inline(always)
+priv fn set_lane(mut x: Vector, bits: u64, i: u64, value: u64) {
+    let pos = bits * i
+    let mask = low_mask(bits) << (pos & 63)
+    let part = (value << (pos & 63)) & mask
+    if pos < 64 { x.lo = (x.lo & ~mask) | part }
+    else { x.hi = (x.hi & ~mask) | part }
+}
+
+priv fn signed_bits(x: u64, bits: u64) -> i64 {
+    let shift = 64 - bits
+    (x << shift).to_i64() >> shift.to_i64()
+}
+
+priv fn broadcast(value: u64, bits: u64) -> Vector {
+    let unit = match bits {
+        8 => 0x0101010101010101u64, 16 => 0x0001000100010001u64,
+        32 => 0x0000000100000001u64, _ => 1u64,
+    }
+    let word = (value & low_mask(bits)) * unit
+    Vector { lo: word, hi: word }
+}
+
+// Bitcasts through local fixed-size arrays use the portable SIMD library.
+// The two swizzles zero indices outside 0..15, including wrapped indices.
+priv fn bytes16(x: Vector) -> simd<u8, 16> {
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.u64x2.store(std.simd.u64x2.from_array([x.lo, x.hi]), mut bytes, 0)
+    std.simd.u8x16.load(bytes, 0)
+}
+
+priv fn from_bytes16(x: simd<u8, 16>) -> Vector {
+    let bytes = std.simd.u8x16.to_array(x)
+    let words = std.simd.u64x2.to_array(std.simd.u64x2.load(bytes, 0))
+    Vector { lo: words[0], hi: words[1] }
+}
+
+@overflow(wrap)
+priv fn shuffle(a: Vector, b: Vector, mask: Vector) -> Vector {
+    let idx = bytes16(mask)
+    let lo = std.simd.u8x16.swizzle(bytes16(a), idx)
+    let hi = std.simd.u8x16.swizzle(bytes16(b), idx - std.simd.u8x16.splat(16))
+    from_bytes16(lo | hi)
+}
+
+// The four integer groups at 60/80/a0/c0 use the same low five bits
+// for shifts, reductions, and most arithmetic.
+priv fn int_width(k: u64) -> u64 { 8u64 << ((k - 0x60) >> 5) }
+
+priv fn reduction(k: u64, a: Vector) -> u64 {
+    if k == 0x53 { return bit((a.lo | a.hi) != 0) }
+    let bits = int_width(k)
+    let mask = 0u64
+    for i in 0u64..(128 / bits) {
+        let x = lane(a, bits, i)
+        if k & 31 == 3 {
+            if x == 0 { return 0 }
+        } else { mask |= (x >> (bits - 1)) << i }
+    }
+    if k & 31 == 3 { 1 } else { mask }
+}
+
+priv fn shift_lanes(k: u64, a: Vector, count: u64) -> Vector {
+    let bits = int_width(k)
+    let n = count & (bits - 1)
+    let out = Vector {}
+    for i in 0u64..(128 / bits) {
+        let x = lane(a, bits, i)
+        let value = match k & 31 {
+            11 => x << n,
+            12 => (signed_bits(x, bits) >> n.to_i64()).to_u64(),
+            _ => x >> n,
+        }
+        set_lane(mut out, bits, i, value)
+    }
+    out
+}
+
+priv fn comparisons(k: u64, a: Vector, b: Vector) -> Vector {
+    // Map to the scalar comparison opcodes. Sign extension is monotone
+    // in unsigned order too, so both kinds can use the same operands.
+    let bits = 0u64
+    let form = 0u64
+    if k < 0x41 {
+        bits = 8u64 << ((k - 0x23) / 10)
+        form = 0x51 + (k - 0x23) % 10
+    } else if k < 0x4d {
+        bits = if k < 0x47 { 32u64 } else { 64u64 }
+        form = 0x5b + k - 0x41
+    } else {
+        bits = 64
+        form = match k {
+            0xd6 => 0x51u64, 0xd7 => 0x52, 0xd8 => 0x53,
+            0xd9 => 0x55, 0xda => 0x57, _ => 0x59,
+        }
+    }
+    let out = Vector {}
+    for i in 0u64..(128 / bits) {
+        let x = signed_bits(lane(a, bits, i), bits).to_u64()
+        let y = signed_bits(lane(b, bits, i), bits).to_u64()
+        if compare(form, x, y) { set_lane(mut out, bits, i, std.u64.MAX) }
+    }
+    out
+}
+
+// Saturation is only needed for results up to 16 bits wide. In
+// particular, BOTH narrow forms read a signed source, even narrow_u.
+priv fn sat(value: i64, bits: u64, signed_out: bool) -> u64 {
+    if !signed_out { return std.num.clamp(value, 0, low_mask(bits).to_i64()).to_u64() }
+    let half = 1i64 << (bits - 1).to_i64()
+    std.num.clamp(value, -half, half - 1).to_u64()
+}
+
+priv fn narrow(a: Vector, b: Vector, bits: u64, signed_out: bool) -> Vector {
+    let out = Vector {}
+    let n = 64 / bits
+    for i in 0..n {
+        let x = signed_bits(lane(a, 2 * bits, i), 2 * bits)
+        let y = signed_bits(lane(b, 2 * bits, i), 2 * bits)
+        set_lane(mut out, bits, i, sat(x, bits, signed_out))
+        set_lane(mut out, bits, i + n, sat(y, bits, signed_out))
+    }
+    out
+}
+
+priv fn extended_lane(x: Vector, bits: u64, i: u64, signed_in: bool) -> u64 {
+    let word = lane(x, bits, i)
+    if signed_in { signed_bits(word, bits).to_u64() } else { word }
+}
+
+// loadNxM, extend and extmul all widen the same half-vector.
+@overflow(wrap)
+priv fn widen(a: Vector, b: Vector, bits: u64, high: bool, signed_in: bool, multiply: bool) -> Vector {
+    let out = Vector {}
+    let n = 64 / bits
+    let start = if high { n } else { 0u64 }
+    for i in 0..n {
+        let x = extended_lane(a, bits, start + i, signed_in)
+        if multiply { x *= extended_lane(b, bits, start + i, signed_in) }
+        set_lane(mut out, 2 * bits, i, x)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn pairwise(k: u64, a: Vector, b: Vector) -> Vector {
+    let dot = k == 0xba || k == 0x112
+    let bits = if k == 0x7c || k == 0x7d || k == 0x112 { 8u64 } else { 16u64 }
+    let signed_in = dot || k & 1 == 0
+    let out = Vector {}
+    for i in 0u64..(64 / bits) {
+        let x = extended_lane(a, bits, i * 2, signed_in)
+        let y = extended_lane(a, bits, i * 2 + 1, signed_in)
+        if dot {
+            x *= extended_lane(b, bits, i * 2, true)
+            y *= extended_lane(b, bits, i * 2 + 1, true)
+        }
+        set_lane(mut out, 2 * bits, i, x + y)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn int_lanes(k: u64, a: Vector, b: Vector) -> Vector {
+    let bits = int_width(k)
+    let form = k & 31
+    if form >= 7 && form <= 10 {
+        return widen(a, b, bits / 2, form & 1 == 0, form < 9, false)
+    }
+    if form >= 28 { return widen(a, b, bits / 2, form & 1 != 0, form < 30, true) }
+    let out = Vector {}
+    for i in 0u64..(128 / bits) {
+        let x = lane(a, bits, i)
+        let y = lane(b, bits, i)
+        let sx = signed_bits(x, bits)
+        let sy = signed_bits(y, bits)
+        let value = match form {
+            0 => if sx < 0 { 0u64 - x } else { x },
+            1 => 0u64 - x,
+            2 => sat((sx * sy + 0x4000) >> 15, 16, true),
+            14 => x + y,
+            15 => sat(sx + sy, bits, true),
+            16 => sat(x.to_i64() + y.to_i64(), bits, false),
+            17 => x - y,
+            18 => sat(sx - sy, bits, true),
+            19 => sat(x.to_i64() - y.to_i64(), bits, false),
+            21 => x * y,
+            22 => if sx < sy { x } else { y },
+            23 => std.num.min(x, y),
+            24 => if sx > sy { x } else { y },
+            25 => std.num.max(x, y),
+            _ => (x + y + 1) >> 1, // avgr_u
+        }
+        set_lane(mut out, bits, i, value)
+    }
+    out
+}
+
+// The common sample math stays in native vectors. Relaxed madd/nmadd use
+// fused multiply-add, matching Wasmtime's deterministic lowering.
+priv fn floats32(x: Vector) -> simd<f32, 4> {
+    let raw = std.simd.u8x16.to_array(bytes16(x))
+    std.simd.f32x4.load(raw, 0)
+}
+
+priv fn packed32(x: simd<f32, 4>) -> Vector {
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.f32x4.store(x, mut bytes, 0)
+    from_bytes16(std.simd.u8x16.load(bytes, 0))
+}
+
+priv fn floats64(x: Vector) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([std.f64.from_bits(x.lo), std.f64.from_bits(x.hi)])
+}
+
+priv fn packed64(x: simd<f64, 2>) -> Vector {
+    let pair = std.simd.f64x2.to_array(x)
+    Vector { lo: pair[0].to_bits(), hi: pair[1].to_bits() }
+}
+
+priv fn fp32_lanes(k: u64, a: Vector, b: Vector) -> Vector {
+    let x = floats32(a)
+    let y = floats32(b)
+    match k {
+        0xe4 => return packed32(x + y), 0xe5 => return packed32(x - y),
+        0xe6 => return packed32(x * y), 0xe7 => return packed32(x / y),
+        // Pseudo-min/max preserve the first operand on ties or unordered.
+        0xea => return packed32(std.simd.f32x4.select(y < x, y, x)),
+        0xeb => return packed32(std.simd.f32x4.select(y > x, y, x)),
+        _ => {},
+    }
+    let form = match k {
+        0x67 => 0x8du64, 0x68 => 0x8e, 0x69 => 0x8f, 0x6a => 0x90,
+        0xe3 => 0x91, 0xe8 => 0x96, _ => 0x97,
+    }
+    let out = Vector {}
+    for i in 0u64..4 {
+        let r = float32(form, std.simd.f32x4.lane(x, i), std.simd.f32x4.lane(y, i))
+        set_lane(mut out, 32, i, r.to_bits().to_u64())
+    }
+    out
+}
+
+priv fn fp64_lanes(k: u64, a: Vector, b: Vector) -> Vector {
+    let x = floats64(a)
+    let y = floats64(b)
+    match k {
+        0xf0 => return packed64(x + y), 0xf1 => return packed64(x - y),
+        0xf2 => return packed64(x * y), 0xf3 => return packed64(x / y),
+        0xf6 => return packed64(std.simd.f64x2.select(y < x, y, x)),
+        0xf7 => return packed64(std.simd.f64x2.select(y > x, y, x)),
+        _ => {},
+    }
+    let form = match k {
+        0x74 => 0x9bu64, 0x75 => 0x9c, 0x7a => 0x9d, 0x94 => 0x9e,
+        0xef => 0x9f, 0xf4 => 0xa4, _ => 0xa5,
+    }
+    let lo = float64(form, std.f64.from_bits(a.lo), std.f64.from_bits(b.lo))
+    let hi = float64(form, std.f64.from_bits(a.hi), std.f64.from_bits(b.hi))
+    Vector { lo: lo.to_bits(), hi: hi.to_bits() }
+}
+
+// Float-to-int casts in Blood saturate and map NaN to zero. The two-lane
+// forms leave the upper word zero or read only the low two i32/f32 lanes.
+priv fn convert_lanes(k: u64, a: Vector) -> Vector {
+    let src = if k == 0x5e || k == 0xfc || k == 0xfd { 64u64 } else { 32u64 }
+    let dst = if k == 0x5f || k >= 0xfe { 64u64 } else { 32u64 }
+    let out = Vector {}
+    for i in 0u64..(128 / std.num.max(src, dst)) {
+        let x = lane(a, src, i)
+        let r = match k {
+            0x5e => std.f64.from_bits(x).to_f32().to_bits().to_u64(),
+            0x5f => std.f32.from_bits(x.to_u32()).to_f64().to_bits(),
+            0xf8 => std.f32.from_bits(x.to_u32()).to_i32().to_u32().to_u64(),
+            0xf9 => std.f32.from_bits(x.to_u32()).to_u32().to_u64(),
+            0xfa => x.to_i32().to_f32().to_bits().to_u64(),
+            0xfb => x.to_u32().to_f32().to_bits().to_u64(),
+            0xfc => std.f64.from_bits(x).to_i32().to_u32().to_u64(),
+            0xfd => std.f64.from_bits(x).to_u32().to_u64(),
+            0xfe => x.to_i32().to_f64().to_bits(),
+            _ => x.to_u32().to_f64().to_bits(),
+        }
+        set_lane(mut out, dst, i, r)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ternary(k: u64, a: Vector, b: Vector, c: Vector) -> Vector {
+    match k {
+        0x52 => Vector { lo: (a.lo & c.lo) | (b.lo & ~c.lo), hi: (a.hi & c.hi) | (b.hi & ~c.hi) },
+        0x105 => packed32(std.simd.f32x4.fma(floats32(a), floats32(b), floats32(c))),
+        0x106 => packed32(std.simd.f32x4.fma(-floats32(a), floats32(b), floats32(c))),
+        0x107 => packed64(std.simd.f64x2.fma(floats64(a), floats64(b), floats64(c))),
+        0x108 => packed64(std.simd.f64x2.fma(-floats64(a), floats64(b), floats64(c))),
+        _ => {
+            // Exact sum of four signed i8 * i8 products per i32 lane, plus c.
+            let out = Vector {}
+            for i in 0u64..4 {
+                let sum = lane(c, 32, i)
+                for j in 0u64..4 {
+                    let idx = i * 4 + j
+                    sum += extended_lane(a, 8, idx, true) * extended_lane(b, 8, idx, true)
+                }
+                set_lane(mut out, 32, i, sum)
+            }
+            out
+        },
+    }
+}
+
+priv fn vector_math(k: u64, a: Vector, b: Vector) -> Vector {
+    if (k >= 0x23 && k <= 0x4c) || (k >= 0xd6 && k <= 0xdb) { return comparisons(k, a, b) }
+    match k {
+        0x0e => from_bytes16(std.simd.u8x16.swizzle(bytes16(a), bytes16(b))),
+        0x4d => Vector { lo: ~a.lo, hi: ~a.hi },
+        0x4e => Vector { lo: a.lo & b.lo, hi: a.hi & b.hi },
+        0x4f => Vector { lo: a.lo & ~b.lo, hi: a.hi & ~b.hi },
+        0x50 => Vector { lo: a.lo | b.lo, hi: a.hi | b.hi },
+        0x51 => Vector { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi },
+        0x62 => from_bytes16(std.simd.u8x16.popcount(bytes16(a))),
+        0x65 | 0x66 => narrow(a, b, 8, k == 0x65),
+        0x85 | 0x86 => narrow(a, b, 16, k == 0x85),
+        0x7c | 0x7d | 0x7e | 0x7f | 0xba | 0x112 => pairwise(k, a, b),
+        0x5e | 0x5f | 0xf8 | 0xf9 | 0xfa | 0xfb | 0xfc | 0xfd | 0xfe | 0xff => convert_lanes(k, a),
+        0xe0 => Vector { lo: a.lo & 0x7fffffff7fffffff, hi: a.hi & 0x7fffffff7fffffff },
+        0xe1 => Vector { lo: a.lo ^ 0x8000000080000000, hi: a.hi ^ 0x8000000080000000 },
+        0xec => Vector { lo: a.lo & 0x7fffffffffffffff, hi: a.hi & 0x7fffffffffffffff },
+        0xed => Vector { lo: a.lo ^ 0x8000000000000000, hi: a.hi ^ 0x8000000000000000 },
+        0x67 | 0x68 | 0x69 | 0x6a | 0xe3 | 0xe4 | 0xe5 | 0xe6 |
+        0xe7 | 0xe8 | 0xe9 | 0xea | 0xeb => fp32_lanes(k, a, b),
+        0x74 | 0x75 | 0x7a | 0x94 | 0xef | 0xf0 | 0xf1 | 0xf2 |
+        0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xf7 => fp64_lanes(k, a, b),
+        _ => int_lanes(k, a, b),
+    }
+}

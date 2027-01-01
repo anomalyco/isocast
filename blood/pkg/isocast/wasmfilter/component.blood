@@ -1,0 +1,410 @@
+namespace isocast.wasmfilter
+
+priv const HOST: str = "isocast:plugin/host@1.0.0"
+priv const TYPES: str = "isocast:plugin/types@1.0.0"
+
+pub enum Error {
+    BadComponent, UnsupportedProfile, ForbiddenImport, BadAbi, BadChannels, BadParams, BadBlock,
+    NonFinite, Refused(str), NotConfigured,
+}
+
+@derive(Copy) priv struct Envelope { start: u64, end: u64, allowed: u8, initialize: bool = false }
+@derive(Copy) priv struct Part { id: u8, start: u64, end: u64 }
+priv struct Parts { items: Vec<Part> = [], pos: u64 = 0 }
+
+priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = wasm.u32_leb(mut r) ?? fail .BadComponent
+    if n > 512 { fail .BadComponent }
+    let s = r.take(n) ?? fail .BadComponent
+    std.bytes.to_str(s) ?? fail .BadComponent
+}
+
+priv fn expect_name(mut r: std.bytes.Reader, name: str) fails { Error } {
+    if read_name(mut r)? != name { fail .UnsupportedProfile }
+}
+
+priv fn expect(mut r: std.bytes.Reader, pattern: [u8]) fails { Error } {
+    let raw = r.take(pattern.len()) ?? fail .BadComponent
+    if !std.bytes.eq(raw, pattern) { fail .UnsupportedProfile }
+}
+
+priv fn finish(r: std.bytes.Reader) fails { Error } {
+    if !r.is_empty() { fail .BadComponent }
+}
+
+// Index the *whole* wrapper including sections after the main module.
+// Only named custom sections can be ignored. Cap their number as well.
+priv fn split(bytes: [u8], version: u64) -> Parts fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    if (r.u64_le() ?? fail .BadComponent) != version { fail .BadComponent }
+    let parts = Parts {}
+    let count = 0u64
+    while !r.is_empty() {
+        count += 1
+        if count > 512 { fail .BadComponent }
+        let id = r.u8() ?? fail .BadComponent
+        let size = wasm.u32_leb(mut r) ?? fail .BadComponent
+        let start = r.pos()
+        let raw = r.take(size) ?? fail .BadComponent
+        if id == 0 {
+            let custom = std.bytes.Reader.new(raw)
+            let _ = read_name(mut custom)?
+        } else { parts.items.push(Part { id, start, end: start + size }) }
+    }
+    move parts
+}
+
+priv fn next_part(mut parts: Parts, id: u8) -> Part fails { Error } {
+    if parts.pos >= parts.items.len() { fail .BadComponent }
+    let p = parts.items[parts.pos]
+    if p.id != id { fail .UnsupportedProfile }
+    parts.pos += 1
+    p
+}
+
+priv fn section(bytes: [u8], mut parts: Parts, id: u8) -> std.bytes.Reader from { bytes } fails { Error } {
+    let p = next_part(mut parts, id)?
+    std.bytes.Reader.new(bytes[p.start..p.end])
+}
+
+priv fn fixed(bytes: [u8], mut parts: Parts, id: u8, expected: [u8]) fails { Error } {
+    let r = section(bytes, mut parts, id)?
+    expect(mut r, expected)?
+    finish(r)?
+}
+
+priv fn imported(bytes: [u8], mut parts: Parts, name: str, kind: [u8]) fails { Error } {
+    let r = section(bytes, mut parts, 10)?
+    expect(mut r, [1, 0])?
+    if read_name(mut r)? != name { fail .ForbiddenImport }
+    expect(mut r, kind)?
+    finish(r)?
+}
+
+/// The supported component profile is the synchronous UTF-8 canonical
+/// lowering of plugin.wit. Check the type graph, instance wiring, adapters
+/// and lifts explicitly. No component code is evaluated by this layer.
+priv fn param_types(mut r: std.bytes.Reader) fails { Error } {
+    // Tuple of four floats, variant cases, exported value, record and param.
+    expect(mut r, [1, 0x42, 5, 1, 0x6f, 4, 0x76, 0x76, 0x76, 0x76, 1, 0x71, 5])?
+    expect_name(mut r, "number")?; expect(mut r, [1, 0x75, 0])?
+    expect_name(mut r, "integer")?; expect(mut r, [1, 0x78, 0])?
+    expect_name(mut r, "flag")?; expect(mut r, [1, 0x7f, 0])?
+    expect_name(mut r, "text")?; expect(mut r, [1, 0x73, 0])?
+    expect_name(mut r, "color")?; expect(mut r, [1, 0, 0])?
+    expect(mut r, [4, 0])?; expect_name(mut r, "value")?
+    expect(mut r, [3, 0, 1, 1, 0x72, 2])?; expect_name(mut r, "name")?
+    expect(mut r, [0x73])?; expect_name(mut r, "value")?
+    expect(mut r, [2, 4, 0])?; expect_name(mut r, "param")?
+    expect(mut r, [3, 0, 3])?
+    finish(r)?
+}
+
+priv fn host_types(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    expect(mut r, [1, 0x42])?
+    let declarations = r.u8() ?? fail .BadComponent
+    let mask = 0u8
+    if declarations == 2 || declarations == 5 {
+        expect(mut r, [1, 0x40, 2])?; expect_name(mut r, "level")?
+        expect(mut r, [0x7d])?; expect_name(mut r, "message")?
+        expect(mut r, [0x73, 1, 0, 4, 0])?; expect_name(mut r, "log")?
+        expect(mut r, [1, 0])?
+        mask = 1
+    }
+    if declarations == 3 || declarations == 5 {
+        // option<string>, then (key: string) -> option<string>.
+        expect(mut r, [1, 0x6b, 0x73, 1, 0x40, 1])?; expect_name(mut r, "key")?
+        expect(mut r, [0x73, 0, mask, 4, 0])?; expect_name(mut r, "data-get")?
+        expect(mut r, [1, mask + 1])?
+        mask |= 2
+    }
+    if mask == 0 { fail .ForbiddenImport }
+    finish(r)?
+    mask
+}
+
+priv fn next_is(parts: Parts, id: u8) -> bool {
+    parts.pos < parts.items.len() && parts.items[parts.pos].id == id
+}
+
+@derive(Copy, Eq) priv enum Adapter { Trampoline, Fixups, Initialize }
+
+/// Check the entire generated module before replacing its table dispatch
+/// with direct host bindings. Older encoders repeat the same core signature
+/// per import. Newer ones share it and start main._initialize after fixups.
+priv fn adapter(bytes: [u8], n: u8, kind: Adapter) fails { Error } {
+    let parts = split(bytes, 0x000000016d736100)?
+    let starts = kind == .Initialize
+    let types = section(bytes, mut parts, 1)?
+    let shared = starts || (types.peek_u8() ?? fail .BadComponent) == 1
+    let signatures = if shared && n != 0 { 1u8 } else { n }
+    let extra = if starts { 1u8 } else { 0u8 }
+    expect(mut types, [signatures + extra])?
+    for _ in 0u8..signatures { expect(mut types, [0x60, 3, 0x7f, 0x7f, 0x7f, 0])? }
+    if starts { expect(mut types, [0x60, 0, 0])? }
+    finish(types)?
+    if kind == .Trampoline {
+        let funcs = section(bytes, mut parts, 3)?
+        expect(mut funcs, [n])?
+        for i in 0u8..n { expect(mut funcs, [if shared { 0u8 } else { i }])? }
+        finish(funcs)?
+        fixed(bytes, mut parts, 4, [1, 0x70, 1, n, n])?
+        let exp = section(bytes, mut parts, 7)?
+        expect(mut exp, [n + 1])?
+        for i in 0u8..n { expect(mut exp, [1, 48 + i, 0, i])? }
+        expect_name(mut exp, "$$imports")?; expect(mut exp, [1, 0])?
+        finish(exp)?
+        let code = section(bytes, mut parts, 10)?
+        expect(mut code, [n])?
+        for i in 0u8..n {
+            let ty = if shared { 0u8 } else { i }
+            expect(mut code, [13, 0, 0x20, 0, 0x20, 1, 0x20, 2, 0x41, i, 0x11, ty, 0, 0x0b])?
+        }
+        finish(code)?
+    } else {
+        let imp = section(bytes, mut parts, 2)?
+        let table = if n == 0 { 0u8 } else { 1u8 }
+        expect(mut imp, [n + table + extra])?
+        for i in 0u8..n {
+            expect_name(mut imp, if starts { "actual" } else { "" })?
+            let ty = if shared { 0u8 } else { i }
+            expect(mut imp, [1, 48 + i, 0, ty])?
+        }
+        if starts {
+            expect_name(mut imp, "main")?; expect_name(mut imp, "_initialize")?
+            expect(mut imp, [0, signatures])?
+        }
+        if n != 0 {
+            expect_name(mut imp, if starts { "shim" } else { "" })?
+            expect_name(mut imp, "$$imports")?
+            expect(mut imp, [1, 0x70, 1, n, n])?
+        }
+        finish(imp)?
+        if starts { fixed(bytes, mut parts, 8, [n])? }
+        if n != 0 {
+            let elem = section(bytes, mut parts, 9)?
+            expect(mut elem, [1, 0, 0x41, 0, 0x0b, n])?
+            for i in 0u8..n { expect(mut elem, [i])? }
+            finish(elem)?
+        }
+    }
+    if parts.pos != parts.items.len() { fail .BadComponent }
+}
+
+priv fn alias_core(mut r: std.bytes.Reader, kind: u8, instance: u8, name: str) fails { Error } {
+    expect(mut r, [0, kind, 1, instance])?
+    expect_name(mut r, name)?
+}
+
+/// Check the host instance exports in the core module's import order.
+priv fn host_order(bytes: [u8], mut parts: Parts, mask: u8, n: u8) -> [u8; 2] fails { Error } {
+    let instances = section(bytes, mut parts, 2)?
+    expect(mut instances, [2, 1, n])?
+    let order: [u8; 2] = [0, 0]
+    let remaining = mask
+    for i in 0u8..n {
+        let name = read_name(mut instances)?
+        let bit = if name == "log" { 1u8 } else if name == "data-get" { 2u8 } else { fail .ForbiddenImport }
+        if remaining & bit == 0 { fail .ForbiddenImport }
+        remaining ^= bit
+        order[i] = bit
+        expect(mut instances, [0, i])?
+    }
+    expect(mut instances, [0, 0, 1])?; expect_name(mut instances, HOST)?
+    expect(mut instances, [0x12, 1])?; finish(instances)?
+    order
+}
+
+@derive(Copy) priv struct Wiring {
+    initialize: bool = false,
+    // Core function index, if already aliased while lowering an import.
+    realloc: Option<u8> = .None,
+}
+
+priv fn memory_alias(bytes: [u8], mut parts: Parts, instance: u8) fails { Error } {
+    let r = section(bytes, mut parts, 6)?
+    expect(mut r, [1])?; alias_core(mut r, 2, instance, "memory")?
+    finish(r)?
+}
+
+priv fn wiring(bytes: [u8], mut parts: Parts, mask: u8, n: u8) -> Wiring fails { Error } {
+    if n == 0 {
+        fixed(bytes, mut parts, 2, [1, 0, 0, 0])?
+        memory_alias(bytes, mut parts, 0)?
+        if !next_is(parts, 1) { return Wiring {} }
+        let p = next_part(mut parts, 1)?
+        adapter(bytes[p.start..p.end], 0, .Initialize)?
+        let init = section(bytes, mut parts, 2)?
+        expect(mut init, [1, 0, 1, 1])?; expect_name(mut init, "main")?
+        expect(mut init, [0x12, 0])?; finish(init)?
+        return Wiring { initialize: true }
+    }
+
+    let p = next_part(mut parts, 1)?
+    adapter(bytes[p.start..p.end], n, .Trampoline)?
+    // In 0.254 the table initializer precedes the instances. In 0.257
+    // it comes after the memory alias and also calls _initialize.
+    let starts = !next_is(parts, 1)
+    if !starts {
+        let fix = next_part(mut parts, 1)?
+        adapter(bytes[fix.start..fix.end], n, .Fixups)?
+    }
+    fixed(bytes, mut parts, 2, [1, 0, 1, 0])?
+    let tramp = section(bytes, mut parts, 6)?
+    expect(mut tramp, [n])?
+    for i in 0u8..n { expect(mut tramp, [0, 0, 1, 0, 1, 48 + i])? }
+    finish(tramp)?
+    let order = host_order(bytes, mut parts, mask, n)?
+    if starts {
+        memory_alias(bytes, mut parts, 2)?
+        let fix = next_part(mut parts, 1)?
+        adapter(bytes[fix.start..fix.end], n, .Initialize)?
+    }
+
+    // wit-component alternates alias and canon lower, one function at a
+    // time. Realloc is aliased once, either up front or at its first use.
+    let layout = Wiring { initialize: starts }
+    let functions = n
+    let lowered: [u8; 2] = [0, 0]
+    for i in 0u8..n {
+        let get = order[i] == 2
+        let alloc = layout.realloc is .None && (!starts || get)
+        let aliases = section(bytes, mut parts, 6)?
+        if !starts && i == 0 {
+            expect(mut aliases, [4])?
+            alias_core(mut aliases, 2, 2, "memory")?
+            alias_core(mut aliases, 1, 0, "$$imports")?
+        } else { expect(mut aliases, [if alloc { 2u8 } else { 1u8 }])? }
+        expect(mut aliases, [1, 0, 0])?
+        expect_name(mut aliases, if get { "data-get" } else { "log" })?
+        if alloc {
+            alias_core(mut aliases, 0, 2, "cabi_realloc")?
+            layout.realloc = .Some(functions)
+            functions += 1
+        }
+        finish(aliases)?
+        if get {
+            let index = layout.realloc ?? fail .BadComponent
+            fixed(bytes, mut parts, 8, [1, 1, 0, i, 3, 3, 0, 4, index, 0])?
+        } else { fixed(bytes, mut parts, 8, [1, 1, 0, i, 2, 3, 0, 0])? }
+        lowered[i] = functions
+        functions += 1
+    }
+    let init = section(bytes, mut parts, 2)?
+    if starts { expect(mut init, [2, 1, n])? }
+    else {
+        expect(mut init, [2, 1, n + 1])?; expect_name(mut init, "$$imports")?
+        expect(mut init, [1, 0])?
+    }
+    for i in 0u8..n { expect(mut init, [1, 48 + i, 0, lowered[i]])? }
+    if starts {
+        expect(mut init, [0, 2, 3])?; expect_name(mut init, "actual")?
+        expect(mut init, [0x12, 3])?; expect_name(mut init, "main")?
+        expect(mut init, [0x12, 2])?; expect_name(mut init, "shim")?
+        expect(mut init, [0x12, 0])?
+    } else { expect(mut init, [0, 2, 1, 0, 0x12, 3])? }
+    finish(init)?
+    layout
+}
+
+priv fn lifted(bytes: [u8], mut parts: Parts, name: str, index: u8) fails { Error } {
+    let r = section(bytes, mut parts, 11)?
+    expect(mut r, [1, 0])?; expect_name(mut r, name)?
+    expect(mut r, [1, index, 0])?; finish(r)?
+}
+
+priv fn exports(bytes: [u8], mut parts: Parts, n: u8, h: u8, layout: Wiring) fails { Error } {
+    let instance = 2 * h
+    let alloc = layout.realloc ?? (2 * n + 1)
+    let config_index = if layout.realloc is .None { 2 * n } else { 2 * n + 1 }
+    // list<param>, result<_,string>, configure; UTF-8 with post-return.
+    let shape = section(bytes, mut parts, 7)?
+    expect(mut shape, [3, 0x70, 2 + h, 0x6a, 0, 1, 0x73, 0x40, 3])?
+    expect_name(mut shape, "sample-rate")?; expect(mut shape, [0x79])?
+    expect_name(mut shape, "channels")?; expect(mut shape, [0x79])?
+    expect_name(mut shape, "params")?; expect(mut shape, [3 + h, 0, 4 + h])?; finish(shape)?
+    let config = section(bytes, mut parts, 6)?
+    expect(mut config, [if layout.realloc is .None { 3u8 } else { 2u8 }])?
+    alias_core(mut config, 0, instance, "configure")?
+    if layout.realloc is .None { alias_core(mut config, 0, instance, "cabi_realloc")? }
+    alias_core(mut config, 0, instance, "cabi_post_configure")?; finish(config)?
+    fixed(bytes, mut parts, 8, [1, 0, 0, config_index, 4, 3, 0, 4, alloc, 0, 5, 2 * n + 2, 5 + h])?
+    lifted(bytes, mut parts, "configure", n)?
+    fixed(bytes, mut parts, 7, [1, 0x40, 0, 0, 0x79])?
+    let latency = section(bytes, mut parts, 6)?
+    expect(mut latency, [1])?; alias_core(mut latency, 0, instance, "latency")?; finish(latency)?
+    fixed(bytes, mut parts, 8, [1, 0, 0, 2 * n + 3, 0, 6 + h])?
+    lifted(bytes, mut parts, "latency", n + 2)?
+    // list<f32>, option<list<f32>>, process.
+    let audio = section(bytes, mut parts, 7)?
+    expect(mut audio, [3, 0x70, 0x76, 0x6b, 7 + h, 0x40, 2])?
+    expect_name(mut audio, "samples")?; expect(mut audio, [7 + h])?
+    expect_name(mut audio, "sidechain")?; expect(mut audio, [8 + h, 0, 7 + h])?; finish(audio)?
+    let process = section(bytes, mut parts, 6)?
+    expect(mut process, [2])?; alias_core(mut process, 0, instance, "process")?
+    alias_core(mut process, 0, instance, "cabi_post_process")?; finish(process)?
+    fixed(bytes, mut parts, 8, [1, 0, 0, 2 * n + 4, 3, 3, 0, 4, alloc, 5, 2 * n + 5, 9 + h])?
+    lifted(bytes, mut parts, "process", n + 4)?
+    fixed(bytes, mut parts, 7, [1, 0x40, 0, 1, 0])?
+    let reset = section(bytes, mut parts, 6)?
+    expect(mut reset, [1])?; alias_core(mut reset, 0, instance, "reset")?; finish(reset)?
+    fixed(bytes, mut parts, 8, [1, 0, 0, 2 * n + 6, 0, 10 + h])?
+    lifted(bytes, mut parts, "reset", n + 6)?
+}
+
+priv fn unwrap_component(bytes: [u8]) -> Envelope fails { Error } {
+    if bytes.len() > wasm.MAX_BYTES || bytes.len() < 8 { fail .BadComponent }
+    if std.bytes.load_u64_le(bytes, 0) == 0x000000016d736100 {
+        return Envelope { start: 0, end: bytes.len(), allowed: 3 }
+    }
+    let parts = split(bytes, 0x0001000d6d736100)?
+    let allowed = 0u8
+    let first = section(bytes, mut parts, 7)?
+    let prefix = first.view_of()
+    if prefix.len() < 4 { fail .BadComponent }
+    // The host interface is optional. The types interface and the
+    // equality-constrained `param` type import carry no host capabilities.
+    let h = if prefix[2] == 5 && prefix.len() > 4 && prefix[4] == 0x6f { 0u8 } else { 1u8 }
+    if h == 1 {
+        allowed = host_types(mut first)?
+        imported(bytes, mut parts, HOST, [5, 0])?
+        let types = section(bytes, mut parts, 7)?
+        param_types(mut types)?
+    } else { param_types(mut first)? }
+    imported(bytes, mut parts, TYPES, [5, h])?
+    let alias = section(bytes, mut parts, 6)?
+    expect(mut alias, [1, 3, 0, h])?; expect_name(mut alias, "param")?; finish(alias)?
+    imported(bytes, mut parts, "param", [3, 0, h + 1])?
+    let p = next_part(mut parts, 1)?
+    let n = allowed.popcount()
+    let layout = wiring(bytes, mut parts, allowed, n)?
+    exports(bytes, mut parts, n, h, layout)?
+    if parts.pos != parts.items.len() { fail .BadComponent }
+    Envelope { start: p.start, end: p.end, allowed, initialize: layout.initialize }
+}
+
+test "wit-component 0.254 wires both imports with alternating aliases and lowerings" {
+    // The sections between the main module and the lifts from a Rust gain
+    // build calling log then data-get. Only custom name sections removed.
+    let raw = std.enc.hex_decode_vec("0061736d0d000100")?
+    for part in [
+        "01580061736d01000000010d0260037f7f7f0060037f7f7f00030302000104050170010202",
+        "07140301300000013100010824696d706f72747301000a1d020d0020002001200241001100000b0d0020002001200241011101000b",
+        "013d0061736d01000000010d0260037f7f7f0060037f7f7f00021a0300013000000001310001000824696d706f7274730170010202",
+        "0908010041000b020001020401000100060d02000001000130000001000131",
+        "0233020102036c6f67000008646174612d67657400010000011969736f636173743a706c7567696e2f686f737440312e302e301201",
+        "06310400020102066d656d6f7279000101000824696d706f727473010000036c6f67000001020c636162695f7265616c6c6f63",
+        "08080101000002030000",
+        "060d0101000008646174612d676574",
+        "080a01010001030300040200",
+        "021c0201030824696d706f72747301000130000301310004000201001203",
+    ] { raw.push_bytes(std.enc.hex_decode_vec(part)?) }
+    let parts = split(raw, 0x0001000d6d736100)?
+    let _ = wiring(raw, mut parts, 3, 2)?
+    assert parts.pos == parts.items.len()
+    // Lowering data-get must refer to realloc, never either trampoline.
+    let at = parts.items[parts.items.len() - 2].end - 2
+    raw[at] = 1
+    let invalid = split(raw, 0x0001000d6d736100)?
+    assert (try wiring(raw, mut invalid, 3, 2)).is_err()
+}
