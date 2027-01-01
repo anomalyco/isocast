@@ -154,10 +154,53 @@ print("""WebAssembly plugins run in Wasmtime (https://wasmtime.dev) from the
 Bytecode Alliance, licensed under Apache-2.0 WITH LLVM-exception. Its crates
 (wasmtime, cranelift-*, wasmparser, wit-*, ...) are listed below.""")
 
+embedded_blood_licenses = set()
+
+def notice_text(relpath):
+    if relpath.startswith("blood/"):
+        embedded_blood_licenses.add(relpath)
+    text = (root / relpath).read_text()
+    return "\n".join(line.rstrip() for line in text.splitlines()).strip()
+
 section("VST 3")
-print("""The isocast-vst3 helper uses pre-generated Rust bindings to the VST 3 API
-from the vst3 crate and support code from com-scrape-types (both MIT OR
-Apache-2.0). VST is a trademark of Steinberg Media Technologies GmbH.""")
+print("""The isocast-vst3 helper uses VST 3 API bindings derived from Micah Johnston's
+vst3 crate (https://github.com/coupler-rs/vst3-rs, MIT OR Apache-2.0, including
+com-scrape-types for the Rust build; blood/apps/isocast-vst3 derives its C ABI
+interface identifiers and layouts from vst3 0.3.0 under the MIT licence below).
+VST is a trademark of Steinberg Media Technologies GmbH.
+""")
+print(notice_text("blood/apps/isocast-vst3/LICENSE-vst3"))
+
+section("CSS layout (Taffy)")
+print("""CSS Block, Flexbox and Grid layout in blood/pkg/layout ports algorithms from
+Taffy 0.10.1 (https://github.com/DioxusLabs/taffy) under the MIT licence below
+(blood/pkg/layout/LICENSE-taffy).
+""")
+print(notice_text("blood/pkg/layout/LICENSE-taffy"))
+
+section("Noise suppression (nnnoiseless / RNNoise)")
+print("""Audio noise suppression in blood/pkg/denoise ports RNNoise inference and
+weights from nnnoiseless 0.5.2 (https://github.com/jneem/nnnoiseless, derived
+from Xiph.Org's RNNoise) under the BSD 3-clause licence below
+(blood/pkg/denoise/LICENSE-nnnoiseless).
+""")
+print(notice_text("blood/pkg/denoise/LICENSE-nnnoiseless"))
+
+section("PsychoScript")
+print("""The sandboxed MCP script runner (isocast-run) embeds PsychoScript
+(https://github.com/anomalyco/psychoscript, pinned at commit
+aebf7d674d4c1467d543d125d1b00e3827797ac8) under the MIT licence below
+(blood/apps/isocast-run/LICENSE-psychoscript).
+""")
+print(notice_text("blood/apps/isocast-run/LICENSE-psychoscript"))
+
+section("Blood packages")
+print("""Blood helper and companion binaries include official Blood v0.0.28 packages
+(https://github.com/anomalyco/blood, pinned at commit
+c3b7430d145ebedb7248e0b92a86780d14c8c211, including pkg/regex, pkg/flac and
+pkg/audio) under the MIT licence below (blood/apps/isocast-run/LICENSE-blood).
+""")
+print(notice_text("blood/apps/isocast-run/LICENSE-blood"))
 
 section("Self-update")
 print("""Released copies of the app update themselves with Sparkle 2.10.0
@@ -290,6 +333,17 @@ for name, version, licence, url in rows:
     print(f"{name} {version}")
     print(f"  {licence}")
     print(f"  {url}")
+
+blood_licenses = {
+    p.relative_to(root).as_posix()
+    for p in (root / "blood").rglob("LICENSE-*")
+    if p.is_file() and not any(
+        part in ("out", ".blood") or part.startswith(".pkg-stage")
+        for part in p.relative_to(root).parts
+    )
+}
+missing_blood = sorted(blood_licenses - embedded_blood_licenses)
+assert not missing_blood, f"blood LICENSE-* files missing from THIRD_PARTY_NOTICES: {missing_blood}"
 
 for path in [root / "LICENSE-MIT", root / "LICENSE-APACHE"]:
     assert path.exists(), path

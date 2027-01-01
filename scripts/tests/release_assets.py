@@ -201,3 +201,53 @@ except ValueError as error:
 else:
     raise AssertionError("draft_release --verify-tag accepted a mismatched tag commit")
 print("A held draft is marked ready only complete and for the tag's own commit")
+# macOS release.sh dry-run checks: default Rust, default + Blood bundle (with
+# isocast-run), Blood engine (Blood isocast-vst3 + isocast-browser, no Cargo
+# isocast-vst3 / dSYM), and all-Blood (zero Cargo builds).
+import platform, subprocess, sys
+if sys.platform == "darwin" and platform.machine() == "arm64":
+    repo_root = Path(__file__).resolve().parents[2]
+    release_sh = repo_root / "scripts/release.sh"
+    base_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("ISOCAST_")
+    }
+    base_env["PATH"] = f"{Path(sys.executable).parent}:{base_env.get('PATH', '')}"
+
+    def dry_run_release(**overrides):
+        env = {**base_env, **overrides}
+        proc = subprocess.run(
+            ["bash", str(release_sh), "--dry-run", "--ad-hoc", "--output", "/tmp/isocast-dry-run-unused"],
+            cwd=repo_root, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, (overrides, proc.stdout, proc.stderr)
+        return proc.stdout
+
+    out_default = dry_run_release()
+    assert "-p isocast-daemon --bin isocastd -p isocast-vst3 --bin isocast-vst3" in out_default
+    assert "blood/build-all.sh" not in out_default
+    assert "--only isocast-run" not in out_default
+    assert "/work/companions/isocast-run" not in out_default
+
+    out_bundle = dry_run_release(ISOCAST_BLOOD_BUNDLE="1")
+    assert "--only log-relay --only projector --only mcp --only isocast-run" in out_bundle
+    assert "/Contents/MacOS/isocast-run" in out_bundle
+    assert "-p isocast-vst3 --bin isocast-vst3" in out_bundle
+
+    out_blood_eng = dry_run_release(ISOCAST_ENGINE_TARGET="isocastd-blood")
+    assert "--only isocastd --only isocast-browser --only isocast-vst3" in out_blood_eng
+    assert "-p isocast-vst3" not in out_blood_eng
+    assert "-p isocast-daemon" not in out_blood_eng
+    assert "/work/blood/isocast-vst3" in out_blood_eng
+    assert "release-vst3-entitlements.plist" in out_blood_eng
+
+    out_all_blood = dry_run_release(
+        ISOCAST_APP_TARGET="isocast-ui-blood",
+        ISOCAST_ENGINE_TARGET="isocastd-blood",
+        ISOCAST_CLI_TARGET="isocast-ctl",
+        ISOCAST_BLOOD_BUNDLE="1",
+    )
+    assert "cargo build" not in out_all_blood
+    assert "--only isocast-vst3" in out_all_blood
+    assert "--only isocast-run" in out_all_blood
+    print("macOS release.sh dry-run selector checks passed")

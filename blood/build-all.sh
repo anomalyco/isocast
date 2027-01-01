@@ -19,8 +19,8 @@ case "$OS" in
   *) BLOOD="${BLOOD:-$BLOOD_DIR/../scripts/b}" ;;
 esac
 
-VALID_NAMES="pkg isocastd isocast-ui isocast-browser vaapi-smoke sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
-DEFAULT_TRACKS="pkg isocastd isocast-ui isocast-browser vaapi-smoke sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
+VALID_NAMES="pkg isocastd isocast-ui isocast-browser isocast-browser-linux isocast-media isocast-vst2 isocast-vst3 isocast-run vaapi-smoke sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
+DEFAULT_TRACKS="pkg isocastd isocast-ui isocast-browser isocast-browser-linux isocast-media isocast-vst2 isocast-vst3 isocast-run vaapi-smoke sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
 
 usage() {
   cat <<'EOF'
@@ -31,19 +31,22 @@ Without --out, each track writes into its own gitignored out/ directory.
 
 Options:
   --out DIR        Install stripped (and on macOS, ad-hoc-signed) artifacts
-                   (11 artifacts plus isoflac.h) into DIR.
+                   into DIR.
   --test           Run native unit/model tests for each selected track.
   --check          Run lint/dead-code checks, mcp/gen_openrpc.py --check, and
                    SHA-256 checks on already-staged upstream pkg/ directories.
   --only NAME      Run one track (repeatable). Valid names:
-                   pkg, isocastd, isocast-ui, vaapi-smoke, sdk, chat-hud, ctl,
+                   pkg, isocastd, isocast-ui, isocast-browser,
+                   isocast-browser-linux, isocast-media, isocast-vst2,
+                   isocast-vst3, isocast-run, vaapi-smoke, sdk, chat-hud, ctl,
                    flac, log-relay, mcp, plugins,
                    deck (plugins/deck), gain-wasm (plugins/gain-wasm),
                    projector, take-qa, verify.
   --with-verify    Fetch blood/verify/pkg/verify if not already staged.
                    Otherwise verify is skipped unless pkg/verify exists.
   --blood-src DIR  Local anomalyco/blood v0.0.28 checkout for offline staging
-                   of flac/pkg and verify/pkg/verify (or set BLOOD_SRC).
+                   of flac/pkg, isocast-run/pkg/regex and verify/pkg/verify
+                   (or set BLOOD_SRC; set PS_SRC for offline PsychoScript).
   -h, --help       Show this help and exit.
 
 Environment:
@@ -71,7 +74,7 @@ add_track() {
 
 select_track() {
   case "$1" in
-    pkg|isocastd|isocast-ui|isocast-browser|vaapi-smoke|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
+    pkg|isocastd|isocast-ui|isocast-browser|isocast-browser-linux|isocast-media|isocast-vst2|isocast-vst3|isocast-run|vaapi-smoke|sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
     deck|plugins/deck) add_track deck ;;
     gain-wasm|plugins/gain-wasm) add_track gain-wasm ;;
     plugins) add_track deck; add_track gain-wasm ;;
@@ -114,6 +117,7 @@ esac
 if [ -n "$BLOOD_SRC" ]; then
   [ -d "$BLOOD_SRC" ] || die "BLOOD_SRC is not a directory: $BLOOD_SRC"
   BLOOD_SRC="$(cd "$BLOOD_SRC" && pwd)"
+  export BLOOD_SRC
 fi
 
 if [ "$OS" = Darwin ]; then
@@ -304,6 +308,14 @@ run_mode_script() {
   fi
 }
 
+run_helper_script() {
+  local script="$1" stage="$2"
+  set --
+  if [ "$DO_CHECK" -eq 1 ]; then set -- "$@" --check; fi
+  if [ "$DO_TEST" -eq 1 ]; then set -- "$@" --test; fi
+  BLOOD="$BLOOD" OUT_DIR="$stage" "$script" "$@"
+}
+
 run_simple_bin() {
   local name="$1" dir="$2" entry="$3" bin_name="$4" def_opt="$5" kind="$6"
   local opt="${BLOOD_OPT:-$def_opt}" lto="${BLOOD_LTO:-full}" dst built
@@ -329,7 +341,7 @@ run_simple_bin() {
 }
 
 run_track() {
-  local track="$1" dir stage py
+  local track="$1" dir stage py ent_xml
   case "$track" in
     pkg)
       echo "==> [pkg]"
@@ -478,7 +490,7 @@ run_track() {
       ;;
     isocast-browser)
       if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
-        note_skip isocast-browser "macOS arm64 only (Linux/Windows use crates/isocast-browser)"
+        note_skip isocast-browser "macOS arm64 only (Linux uses isocast-browser-linux; Windows uses crates/isocast-browser)"
         return 0
       fi
       echo "==> [isocast-browser]"
@@ -501,6 +513,103 @@ run_track() {
       verify_darwin_bin "$stage/isocast-browser" gui
       if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-browser" 0755 "$OUT_DIR"; fi
       note_ran isocast-browser
+      ;;
+    isocast-browser-linux)
+      if [ "$OS" != "Linux" ]; then
+        note_skip isocast-browser-linux "Linux-only (macOS uses isocast-browser; Windows uses crates/isocast-browser)"
+        return 0
+      fi
+      if ! command -v pkg-config >/dev/null 2>&1 ||
+         ! pkg-config --exists webkitgtk-6.0 gtk4 gio-unix-2.0; then
+        if [ -n "$ONLY_TRACKS" ]; then
+          die "isocast-browser-linux requires GTK 4 and WebKitGTK 6 dev packages (webkitgtk-6.0, gtk4, gio-unix-2.0)"
+        fi
+        note_skip isocast-browser-linux "Linux requires GTK 4 and WebKitGTK 6 dev packages (webkitgtk-6.0, gtk4, gio-unix-2.0)"
+        return 0
+      fi
+      echo "==> [isocast-browser-linux]"
+      stage="$(stage_dir isocast-browser-linux "$BLOOD_DIR/apps/isocast-browser-linux/out")"
+      run_helper_script "$BLOOD_DIR/apps/isocast-browser-linux/build.sh" "$stage"
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-browser" 0755 "$OUT_DIR"; fi
+      note_ran isocast-browser-linux
+      ;;
+    isocast-media)
+      if [ "$OS" != "Linux" ]; then
+        note_skip isocast-media "Linux-only"
+        return 0
+      fi
+      if ! command -v pkg-config >/dev/null 2>&1 ||
+         ! pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0; then
+        if [ -n "$ONLY_TRACKS" ]; then
+          die "isocast-media requires GStreamer 1.0 dev packages (gstreamer-1.0, gstreamer-app-1.0, gstreamer-video-1.0, gstreamer-pbutils-1.0)"
+        fi
+        note_skip isocast-media "Linux requires GStreamer 1.0 dev packages (gstreamer-1.0, gstreamer-app-1.0, gstreamer-video-1.0, gstreamer-pbutils-1.0)"
+        return 0
+      fi
+      echo "==> [isocast-media]"
+      dir="$SCRATCH/isocast-media-ws"
+      rm -rf "$dir"
+      cp -R "$BLOOD_DIR/apps/isocast-media" "$dir"
+      stage="$(stage_dir isocast-media "$BLOOD_DIR/apps/isocast-media/out")"
+      run_helper_script "$dir/build.sh" "$stage"
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-media" 0755 "$OUT_DIR"; fi
+      note_ran isocast-media
+      ;;
+    isocast-vst2)
+      if [ "$OS" != "Linux" ] || { [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "aarch64" ]; }; then
+        note_skip isocast-vst2 "Linux x86_64/aarch64 only"
+        return 0
+      fi
+      echo "==> [isocast-vst2]"
+      dir="$SCRATCH/isocast-vst2-ws"
+      rm -rf "$dir"
+      cp -R "$BLOOD_DIR/apps/isocast-vst2" "$dir"
+      stage="$(stage_dir isocast-vst2 "$BLOOD_DIR/apps/isocast-vst2/out")"
+      run_helper_script "$dir/build.sh" "$stage"
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-vst2" 0755 "$OUT_DIR"; fi
+      note_ran isocast-vst2
+      ;;
+    isocast-vst3)
+      if [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
+        :
+      elif [ "$OS" = "Linux" ]; then
+        if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists xcb; then
+          if [ -n "$ONLY_TRACKS" ]; then
+            die "isocast-vst3 requires XCB dev headers (xcb)"
+          fi
+          note_skip isocast-vst3 "Linux requires XCB dev headers (xcb)"
+          return 0
+        fi
+      else
+        note_skip isocast-vst3 "macOS arm64 and Linux only (Windows uses crates/isocast-vst3)"
+        return 0
+      fi
+      echo "==> [isocast-vst3]"
+      dir="$SCRATCH/isocast-vst3-ws"
+      rm -rf "$dir"
+      cp -R "$BLOOD_DIR/apps/isocast-vst3" "$dir"
+      stage="$(stage_dir isocast-vst3 "$BLOOD_DIR/apps/isocast-vst3/out")"
+      ISOCAST_VST3_ENTITLEMENTS="$BLOOD_DIR/../scripts/release-vst3-entitlements.plist"         run_helper_script "$dir/build.sh" "$stage"
+      if [ "$OS" = "Darwin" ]; then
+        verify_darwin_bin "$stage/isocast-vst3" gui
+        ent_xml="$(codesign -d --entitlements - --xml "$stage/isocast-vst3" 2>/dev/null)" ||
+          die "isocast-vst3: failed to inspect entitlements"
+        case "$ent_xml" in
+          *'<key>com.apple.security.cs.disable-library-validation</key>'*) ;;
+          *) die "isocast-vst3: missing disable-library-validation entitlement" ;;
+        esac
+      fi
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-vst3" 0755 "$OUT_DIR"; fi
+      note_ran isocast-vst3
+      ;;
+    isocast-run)
+      echo "==> [isocast-run]"
+      dir="$BLOOD_DIR/apps/isocast-run"
+      stage="$(stage_dir isocast-run "$dir/out")"
+      run_mode_script "$dir/build.sh" "$stage"
+      verify_darwin_bin "$stage/isocast-run" libsystem
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-run$EXE" 0755 "$OUT_DIR"; fi
+      note_ran isocast-run
       ;;
     vaapi-smoke)
       if [ "$OS" != "Linux" ]; then

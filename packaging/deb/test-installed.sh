@@ -33,6 +33,14 @@ dpkg -L isocast | grep -E '^/usr/(bin|share/(applications|icons|doc))/' | grep -
 for exe in isocast-media isocast-vst2 isocast-vst3 isocast isocastd isocast-ui isocast-openh264-install; do
   command -v "$exe" >/dev/null || { echo "missing $exe on PATH" >&2; exit 1; }
 done
+vst2_mode=$(stat -c '%a' /usr/bin/isocast-vst2)
+if [ -L /usr/bin/isocast-vst2 ] || [ $(( 0$vst2_mode & 06022 )) -ne 0 ]; then
+  echo "untrusted /usr/bin/isocast-vst2 mode 0$vst2_mode" >&2
+  exit 1
+fi
+if [ -e /usr/bin/isocast-mcp ]; then
+  test -x /usr/bin/isocast-run || { echo "isocast-mcp installed without executable isocast-run" >&2; exit 1; }
+fi
 # Only the per-user command's name may mention it (Cisco's licence is
 # CISCO_H264_LICENSE.txt).
 if dpkg -L isocast | grep -i openh264 | grep -v -x /usr/bin/isocast-openh264-install; then
@@ -152,6 +160,8 @@ test -d "${XDG_DATA_HOME:-$HOME/.local/share}/isocast" || { echo "purge removed 
 ls "$HOME"/.local/lib/isocast/libopenh264-*.so >/dev/null || { echo "purge removed the user's OpenH264" >&2; exit 1; }
 test ! -e /usr/bin/isocast-browser || { echo "purge left isocast-browser" >&2; exit 1; }
 test ! -e /usr/bin/isocast-vst3 || { echo "purge left isocast-vst3" >&2; exit 1; }
+test ! -e /usr/bin/isocast-mcp || { echo "purge left isocast-mcp" >&2; exit 1; }
+test ! -e /usr/bin/isocast-run || { echo "purge left isocast-run" >&2; exit 1; }
 if [ -n "$profile" ]; then
   test ! -e /etc/apparmor.d/isocast-browser || { echo "purge left /etc/apparmor.d/isocast-browser" >&2; exit 1; }
   if apparmor && loaded; then

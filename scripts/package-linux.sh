@@ -27,7 +27,13 @@ stage_exe() {
   install -m 755 "$src" "$2/$3"
 }
 stage_blood() {
-  if [ "$engine" = isocastd-blood ]; then stage_exe "$engine" "$1" isocastd; fi
+  if [ "$engine" = isocastd-blood ]; then
+    stage_exe "$engine" "$1" isocastd
+    stage_exe isocast-media "$1" isocast-media
+    stage_exe isocast-browser "$1" isocast-browser
+    stage_exe isocast-vst2 "$1" isocast-vst2
+    stage_exe isocast-vst3 "$1" isocast-vst3
+  fi
   if [ "$cli" = isocast-ctl ]; then stage_exe "$cli" "$1" isocast; fi
   if [ "$ui" = isocast-ui-blood ]; then
     stage_exe "$ui" "$1" isocast-ui
@@ -42,6 +48,7 @@ stage_blood() {
   if [ "$bundle" = 1 ]; then
     stage_exe isocast-log-relay "$1" isocast-log-relay
     stage_exe isocast-mcp "$1" isocast-mcp
+    stage_exe isocast-run "$1" isocast-run
   fi
 }
 if [ "${1:-}" = --stage-blood ]; then
@@ -59,7 +66,7 @@ rm -rf "$out" "dist/$name.tar.gz"
 mkdir -p "$out"
 stage_blood "$out" "$out/fonts"
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
-if [ "$bundle" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp"; fi
+if [ "$bundle" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run"; fi
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
@@ -84,6 +91,14 @@ for exe in $exes; do
   # Symbols off the copies: about half the size (crash logs keep their
   # addresses; the build keeps its own symbols).
   strip "$out/$exe"
+  if [ "$exe" = isocast-vst2 ]; then
+    # The daemon refuses symlinks or group/world-writable or suid/sgid helpers ((mode & 06022) != 0).
+    chmod go-w,a-s "$out/$exe"
+    mode=$(stat -c '%a' "$out/$exe" 2>/dev/null || stat -f '%Lp' "$out/$exe")
+    if [ -L "$out/$exe" ] || [ ! -f "$out/$exe" ] || [ $(( 0$mode & 06022 )) -ne 0 ]; then
+      die "isocast-vst2 must be a regular file with (mode & 06022) == 0, got 0$mode"
+    fi
+  fi
   # OpenH264's own log strings, there only if it was compiled in (the
   # loader names the entry points it looks up, so those prove nothing).
   text=$(strings "$out/$exe")
@@ -100,7 +115,7 @@ cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES "$out/"
 # shipped with this payload, including the engine-only helper set.
 if [ "$bundle" = 1 ] || [ -d "$out/fonts" ]; then
   extra=
-  if [ "$bundle" = 1 ]; then extra="isocast-log-relay isocast-mcp "; fi
+  if [ "$bundle" = 1 ]; then extra="isocast-log-relay isocast-mcp isocast-run "; fi
   sed -e "s/^exes='/exes='$extra/" -e '/^  for name in \$exes install.sh; do/i\
   if [ "$engine_only" = 0 ] && [ -d "$here/fonts" ]; then\
     mkdir -p "$lib/fonts"\

@@ -132,7 +132,9 @@ begin
   for Attempt := 0 to 20 do begin
     if Attempt > 0 then Sleep(100);
     Result := not FileInUse(ExpandConstant('{app}\isocast-ui.exe')) and
-              not FileInUse(ExpandConstant('{app}\isocast.exe'));
+              not FileInUse(ExpandConstant('{app}\isocast.exe')) and
+              not FileInUse(ExpandConstant('{app}\isocast-mcp.exe')) and
+              not FileInUse(ExpandConstant('{app}\isocast-run.exe'));
     if Result then Exit;
   end;
 end;

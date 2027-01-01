@@ -1,0 +1,248 @@
+/// Entry point and stdio JSONL wire protocol for `isocast-run`.
+///
+/// Protocol:
+/// - Broker -> Child line 1: `{"op":"run","code":"...","timeout_ms":60000,"methods":[...]}`
+/// - Child -> Broker: `{"op":"call","id":N,"method":"...","params":...}`
+///                  | `{"op":"wait","id":N,"spec":{...}}`
+///                  | `{"op":"done","result":...,"logs":[...],"duration_ms":N}`
+///                  | `{"op":"error","message":"...","logs":[...],"timed_out":bool,"cancelled":bool}`
+/// - Broker -> Child (subsequent lines):
+///                    `{"op":"reply","id":N,"ok":true,"value":...}`
+///                  | `{"op":"reply","id":N,"ok":false,"error":"..."}`
+///                  | `{"op":"cancel"}`
+///
+/// A dedicated stdin-reader task watches for replies, `cancel`, and stdin EOF
+/// (parent exit / SIGKILL), immediately tripping `GuardedClockCtrl.trigger_cancel()`
+/// so even a tight `while (true) {}` exits promptly with zero orphan processes.
+namespace isocast_run
+
+priv const MAX_INIT_LINE: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_REPLY_LINE: u64 = 17u64 * 1024u64 * 1024u64
+priv const STDIN_CHUNK: u64 = 16u64 * 1024u64
+
+priv struct InitMsg {
+    code: str
+    timeout_ms: u64
+    methods: Vec<str>
+}
+
+priv fn write_stdout_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    if bytes.len() == 0u64 { return true }
+    std.sys.Stdio.write_out_or_broken_pipe(bytes) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn parse_init_line(line: [u8]) -> Result<InitMsg, str> {
+    let opts = std.json.ParseOptions { max_depth: 32u64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => return .Err("invalid startup JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() { return .Err("startup message must be an object") }
+    let op = match root.get("op") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if op != "run" { return .Err("expected op=run") }
+    let code = match root.get("code") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("code must be a string"),
+        },
+        .None => return .Err("missing code"),
+    }
+    let timeout_ms: u64 = match root.get("timeout_ms") {
+        .Some(v) => v.as_u64() ?? 60_000u64,
+        .None => 60_000u64,
+    }
+    let methods: Vec<str> = []
+    if root.get("methods") is .Some(mv) && mv.is_array() {
+        let it = mv.elems()
+        while it.next(mv) is .Some(el) {
+            if el.as_str() is .Some(name) {
+                methods.push(name)
+            }
+        }
+    }
+    .Ok(InitMsg { code, timeout_ms, methods })
+}
+
+/// Returns: 0 = reply forwarded, 1 = cancel/stop, 2 = ignore empty line.
+priv fn handle_broker_line(line: [u8], sink: std.sync.Sink<BrokerReply>) -> u8 {
+    let trimmed = std.bytes.trim_ascii(line)
+    if trimmed.len() == 0u64 { return 2u8 }
+    let opts = std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(trimmed, opts) catch {
+        std.json.Bad { .. } => return 1u8,
+    }
+    let root = doc.root()
+    if !root.is_object() { return 1u8 }
+    let op = match root.get("op") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if op == "cancel" {
+        return 1u8
+    }
+    if op != "reply" {
+        return 1u8
+    }
+    let cid: u64 = match root.get("id") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    if cid == 0u64 { return 1u8 }
+    let ok: bool = match root.get("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if ok {
+        let raw_val: str = match root.get("value") {
+            .Some(vv) => std.text.from_utf8_lossy(vv.raw_bytes()),
+            .None => "null",
+        }
+        let _ = sink.send(BrokerReply { call_id: cid, is_err: false, payload: raw_val })
+    } else {
+        let err_msg: str = match root.get("error") {
+            .Some(ev) => ev.as_str() ?? "engine error",
+            .None => "engine error",
+        }
+        let _ = sink.send(BrokerReply { call_id: cid, is_err: true, payload: err_msg })
+    }
+    0u8
+}
+
+priv fn stdin_reader_loop(
+    mut buf: std.bytes.Bytes,
+    move sink: std.sync.Sink<BrokerReply>,
+) needs { std.sys.Stdio, GuardedClockCtrl } {
+    let running: bool = true
+    while running {
+        let consumed: u64 = 0u64
+        loop {
+            let v = buf.view_of()
+            let nl = std.bytes.find_byte(v, consumed, v.len(), '\n')
+            if nl >= v.len() { break }
+            if nl - consumed > MAX_REPLY_LINE {
+                running = false
+                break
+            }
+            let st = handle_broker_line(v[consumed..nl], sink)
+            consumed = nl + 1u64
+            if st == 1u8 {
+                running = false
+                break
+            }
+        }
+        if consumed > 0u64 {
+            buf.consume(consumed)
+        }
+        if !running { break }
+        if buf.len() > MAX_REPLY_LINE {
+            break
+        }
+        let r = try std.sys.Stdio.read_in_max(mut buf, STDIN_CHUNK)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                break
+            },
+            .Ok(n) => {
+                if n == 0u64 {
+                    // Parent closed stdin or died (including SIGKILL): cancel any running JS immediately.
+                    break
+                }
+            },
+        }
+    }
+    GuardedClockCtrl.trigger_cancel()
+    sink.close()
+    std.sync.Sink.release(move sink)
+}
+
+priv fn read_init_message(mut buf: std.bytes.Bytes) -> Result<InitMsg, str> needs { std.sys.Stdio } {
+    loop {
+        let v = buf.view_of()
+        let nl = std.bytes.find_byte(v, 0u64, v.len(), '\n')
+        if nl < v.len() {
+            let parsed = parse_init_line(std.bytes.trim_ascii(v[0u64..nl]))
+            buf.consume(nl + 1u64)
+            return parsed
+        }
+        if buf.len() > MAX_INIT_LINE {
+            return .Err("startup message exceeded 2 MiB limit")
+        }
+        let r = try std.sys.Stdio.read_in_max(mut buf, STDIN_CHUNK)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                return .Err("failed reading startup message")
+            },
+            .Ok(n) => {
+                if n == 0u64 {
+                    let tail = std.bytes.trim_ascii(buf.view_of())
+                    if tail.len() == 0u64 {
+                        return .Err("stdin closed before startup message")
+                    }
+                    let parsed = parse_init_line(tail)
+                    buf.clear()
+                    return parsed
+                }
+            },
+        }
+    }
+}
+
+priv fn run_wire() -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+{
+    let in_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let init = match read_init_message(mut in_buf) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            encode_outcome_line(RunOutcome.Err {
+                err: RunError { message: msg, logs: [], timed_out: false, cancelled: false }
+            }, mut out_buf)
+            let _ = write_stdout_all(out_buf.view_of())
+            return 1u8
+        },
+    }
+
+    provide { RealClockLive } {
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, GuardedClock, BridgeOs } {
+            let ch = std.sync.Channel.unbounded<BrokerReply>()
+            let leftover: [u8] = in_buf.view_of()
+            let outcome = scope {
+                let reader = fork {
+                    let reader_sink = ch.sink()
+                    let rbuf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)
+                    rbuf.push_bytes(leftover)
+                    stdin_reader_loop(mut rbuf, move reader_sink)
+                }
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let res = run_script_core(init.code, init.timeout_ms, init.methods, ch, |req| {
+                    if !encode_req_line(req, mut req_buf) { return false }
+                    write_stdout_all(req_buf.view_of())
+                })
+                encode_outcome_line(res, mut out_buf)
+                let _ = write_stdout_all(out_buf.view_of())
+                // Broker closes our stdin right after receiving done/error, waking `reader`.
+                let _ = std.tasks.Task.join(move reader)
+                res
+            }
+            std.sync.Channel.release(move ch)
+            match outcome {
+                .Ok { .. } => 0u8,
+                .Err { .. } => 0u8,
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_wire()
+    }
+}

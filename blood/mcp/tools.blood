@@ -541,50 +541,43 @@ priv fn handle_call(mut srv: Server, args: std.json.DocNode, sens: bool, mut out
     write_tool_value_with_images(mut out, rep.result_json.view_of(), is_apply)
 }
 
-priv fn handle_run(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
-{
+priv fn handle_run(
+    mut srv: Server,
+    mut mcp_in: McpStdin,
+    args: std.json.DocNode,
+    active_id_raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if reject_unknown_keys(args, ["code", "timeout_seconds"]) is .Some(e) {
         server_err_result(srv, e, mut out)
-        return
+        return false
     }
     let .Some(cv) = args.get("code") else {
         write_tool_text_str(mut out, "code: required string", true)
-        return
+        return false
     }
     let .Some(code) = cv.as_str() else {
         write_tool_text_str(mut out, "code: expected string", true)
-        return
+        return false
     }
     if code.len() > 512 * 1024 {
-        write_tool_text_str(mut out, "code: maximum 512 KiB", true); return
+        write_tool_text_str(mut out, "code: maximum 512 KiB", true)
+        return false
     }
     let timeout_secs = 60.0
-    let timeout_raw = std.bytes.Bytes.new()
     if args.get("timeout_seconds") is .Some(tv) && !tv.is_null() {
         let .Some(t) = tv.as_f64() else {
             write_tool_text_str(mut out, "timeout_seconds: expected number", true)
-            return
+            return false
         }
         // C02-23: strictly enforce [0.1, 300.0] (also rejects NaN/Inf).
         if !(t >= 0.1 && t <= 300.0) {
             write_tool_text_str(mut out, "timeout_seconds: must be between 0.1 and 300", true)
-            return
+            return false
         }
         timeout_secs = t
-        timeout_raw.push_bytes(tv.raw_bytes())
     }
-    if delegated() {
-        server_err_result(srv, "`run` cannot delegate again; $FULL_CLI_HINT", mut out)
-        return
-    }
-    let res = std.bytes.Bytes.new()
-    if run_js_subprocess(srv.client_name, code, timeout_secs, timeout_raw.view_of(), mut res) is .Some(e) {
-        server_err_result(srv, e, mut out)
-        return
-    }
-    if res.len() > SHRINK_THRESHOLD { srv.conn.had_large = true }
-    out.push_bytes(res.view_of())
+    run_script_broker(mut srv, mut mcp_in, code, timeout_secs, active_id_raw, mut out)
 }
 
 priv fn handle_read_chat(mut srv: Server, engine_method: str, args: std.json.DocNode, mut out: std.bytes.Bytes)
@@ -636,11 +629,14 @@ priv fn handle_read_chat(mut srv: Server, engine_method: str, args: std.json.Doc
 /// tool names (JSON-RPC `-32602`); tool execution errors set `isError: true`.
 priv fn dispatch_tool(
     mut srv: Server,
+    mut mcp_in: McpStdin,
     name: str,
     args: std.json.DocNode,
     sens: bool,
+    active_id_raw: [u8],
     mut out: std.bytes.Bytes,
-) -> Option<str> needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    mut suppressed: bool,
+) -> Option<str> needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if srv.mode is .Chat {
         if chat_only_engine_method(name) is .Some(eng) {
             handle_read_chat(mut srv, eng, args, mut out)
@@ -655,7 +651,11 @@ priv fn dispatch_tool(
         "history" => handle_history(mut srv, args, mut out),
         "search" => handle_search(srv, args, mut out),
         "call" => handle_call(mut srv, args, sens, mut out),
-        "run" => handle_run(mut srv, args, mut out),
+        "run" => {
+            if handle_run(mut srv, mut mcp_in, args, active_id_raw, mut out) {
+                suppressed = true
+            }
+        },
         _ => return .Some("unknown tool `$name`; available tools: overview, apply, snapshot, history, search, call, run"),
     }
     .None

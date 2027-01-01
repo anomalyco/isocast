@@ -11,6 +11,121 @@ priv const MAX_REQ_DEPTH: u64 = 64
 priv const OUT_SHRINK_CAP: u64 = 65536
 priv const MCP_LATEST: str = "2025-11-25"
 
+priv const MAX_QUEUED_STDIN_LINES: u64 = 256
+priv const MAX_QUEUED_STDIN_BYTES: u64 = 8 * 1024 * 1024
+
+/// Buffered stdio input state shared between `serve_stdio` and `run_script_broker`
+/// so `notifications/cancelled` and stdin EOF are observed during `run` without
+/// losing any other pipelined messages.
+/// Consume `n` leading bytes from `buf` and overwrite every vacated byte with
+/// zero so no sensitive request bytes linger in spare capacity.
+priv fn bytes_consume_zeroed(mut buf: std.bytes.Bytes, n: u64) {
+    let old_len = buf.len()
+    if n == 0 || old_len == 0 { return }
+    if n >= old_len {
+        buf.zeroize()
+        buf.clear()
+        return
+    }
+    let rem = old_len - n
+    buf.consume(n)
+    buf.resize(old_len, 0)
+    buf.truncate(rem)
+}
+
+priv struct McpStdin {
+    pub buf: std.bytes.Bytes,
+    pub discarding: bool,
+    pub eof: bool,
+    pub queued: Vec<std.bytes.Bytes>,
+    pub queued_oversized: Vec<bool>,
+    pub queue_head: u64,
+    pub queued_bytes: u64,
+}
+
+priv fn mcp_stdin_new() -> McpStdin {
+    McpStdin {
+        buf: std.bytes.Bytes.new(),
+        discarding: false,
+        eof: false,
+        queued: [],
+        queued_oversized: [],
+        queue_head: 0,
+        queued_bytes: 0,
+    }
+}
+
+priv fn mcp_stdin_pop_queued(mut st: McpStdin) -> Option<(bool, std.bytes.Bytes)> {
+    if st.queue_head >= st.queued.len() {
+        return .None
+    }
+    let over = st.queued_oversized[st.queue_head]
+    let line = st.queued[st.queue_head].clone()
+    st.queued_bytes = std.u64.saturating_sub(st.queued_bytes, line.len())
+    st.queued[st.queue_head].zeroize()
+    st.queued[st.queue_head].clear()
+    st.queue_head += 1
+    if st.queue_head == st.queued.len() {
+        st.queued.clear()
+        st.queued_oversized.clear()
+        st.queue_head = 0
+        st.queued_bytes = 0
+    } else if st.queue_head >= 32 {
+        let rest: Vec<std.bytes.Bytes> = []
+        let rest_ov: Vec<bool> = []
+        let i = st.queue_head
+        while i < st.queued.len() {
+            rest.push(st.queued[i].clone())
+            rest_ov.push(st.queued_oversized[i])
+            st.queued[i].zeroize()
+            st.queued[i].clear()
+            i += 1
+        }
+        st.queued = rest
+        st.queued_oversized = rest_ov
+        st.queue_head = 0
+    }
+    .Some((over, move line))
+}
+
+priv fn mcp_stdin_push_queued(mut st: McpStdin, raw: [u8]) -> bool {
+    let cur_len = st.queued.len() - st.queue_head
+    if cur_len >= MAX_QUEUED_STDIN_LINES || st.queued_bytes + raw.len() > MAX_QUEUED_STDIN_BYTES {
+        return false
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    st.queued_bytes += raw.len()
+    st.queued.push(move b)
+    st.queued_oversized.push(false)
+    true
+}
+
+priv fn mcp_stdin_push_oversized(mut st: McpStdin) -> bool {
+    let cur_len = st.queued.len() - st.queue_head
+    if cur_len >= MAX_QUEUED_STDIN_LINES {
+        return false
+    }
+    st.queued.push(std.bytes.Bytes.new())
+    st.queued_oversized.push(true)
+    true
+}
+
+priv fn mcp_stdin_zeroize_all(mut st: McpStdin) {
+    st.buf.zeroize()
+    st.buf.clear()
+    let i = st.queue_head
+    while i < st.queued.len() {
+        st.queued[i].zeroize()
+        st.queued[i].clear()
+        i += 1
+    }
+    st.queued.clear()
+    st.queued_oversized.clear()
+    st.queue_head = 0
+    st.queued_bytes = 0
+}
+
 priv fn negotiate_protocol(requested: str) -> str {
     match requested {
         "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested.clone(),
@@ -110,14 +225,15 @@ priv fn write_resource_read(srv: Server, params: Option<std.json.DocNode>, id_ra
     out.push_str("}]}}\n")
 }
 
-/// Process one trimmed stdin line into `out` (empty `out` means notification /
-/// no response). Returns true if the request contained sensitive fields.
+/// Process one trimmed stdin line into `out` (empty `out` means notification or
+/// cancelled request / no response). Returns true if the request contained sensitive fields.
 priv fn handle_line(
     mut srv: Server,
+    mut mcp_in: McpStdin,
     line: [u8],
     empty_obj: std.json.DocNode,
     mut out: std.bytes.Bytes,
-) -> bool needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     out.clear()
     let utf8_ok = try std.bytes.validate_utf8(line)
     if utf8_ok is .Err(_) {
@@ -213,7 +329,7 @@ priv fn handle_line(
             write_resource_read(srv, eff_params, id_raw, mut out)
             false
         },
-        "tools/call" => handle_tools_call(mut srv, eff_params, empty_obj, id_raw, mut out),
+        "tools/call" => handle_tools_call(mut srv, mut mcp_in, eff_params, empty_obj, id_raw, mut out),
         _ => {
             write_rpc_error(mut out, id_raw, RPC_METHOD_NOT_FOUND, scrubber_text(srv.scrub, method))
             false
@@ -223,11 +339,12 @@ priv fn handle_line(
 
 priv fn handle_tools_call(
     mut srv: Server,
+    mut mcp_in: McpStdin,
     params: Option<std.json.DocNode>,
     empty_obj: std.json.DocNode,
     id_raw: [u8],
     mut out: std.bytes.Bytes,
-) -> bool needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let .Some(p) = params else {
         write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "tools/call requires params object")
         return false
@@ -250,8 +367,13 @@ priv fn handle_tools_call(
     }
     let sens = scrubber_learn_json(mut srv.scrub, args, 0)
     let body = std.bytes.Bytes.new()
-    if dispatch_tool(mut srv, name, args, sens, mut body) is .Some(rpc_err_msg) {
+    let suppressed = false
+    if dispatch_tool(mut srv, mut mcp_in, name, args, sens, id_raw, mut body, mut suppressed) is .Some(rpc_err_msg) {
         write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, scrubber_text(srv.scrub, rpc_err_msg))
+        return sens
+    }
+    if suppressed {
+        out.clear()
         return sens
     }
     out.clear()
@@ -271,8 +393,36 @@ priv fn flush_out(out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
     }
 }
 
+priv fn serve_one_line(
+    mut srv: Server,
+    mut mcp_in: McpStdin,
+    mut req_buf: std.bytes.Bytes,
+    empty_obj: std.json.DocNode,
+    mut out_buf: std.bytes.Bytes,
+) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let trimmed = std.bytes.trim_ascii(req_buf.view_of())
+    if trimmed.len() == 0 {
+        return true
+    }
+    let sens = handle_line(mut srv, mut mcp_in, trimmed, empty_obj, mut out_buf)
+    if sens {
+        req_buf.zeroize()
+    }
+    let ok = flush_out(out_buf)
+    let big_out = out_buf.cap() > OUT_SHRINK_CAP
+    if big_out {
+        out_buf = std.bytes.Bytes.new()
+    } else {
+        out_buf.clear()
+    }
+    if daemon_shrink(mut srv.conn) || big_out {
+        let _ = std.mem.trim_heap()
+    }
+    ok
+}
+
 priv fn serve_stdio(mode: ToolMode) -> u8
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     std.sys.Process.ignore_sigpipe()
     let sip = std.crypto.SipKey.random() catch {
@@ -288,78 +438,103 @@ priv fn serve_stdio(mode: ToolMode) -> u8
     let srv = server_new(mode, sip)
     scrubber_seed_env(mut srv.scrub)
 
-    let in_buf = std.bytes.Bytes.new()
+    let mcp_in = mcp_stdin_new()
+    let req_buf = std.bytes.Bytes.new()
     let out_buf = std.bytes.Bytes.new()
-    let discarding = false
     let exit_code: u8 = 0
     let running = true
 
     while running {
-        // Drain any complete lines already buffered before blocking on stdin.
-        let consumed: u64 = 0
-        let had_sens = false
-        loop {
-            let v = in_buf.view_of()
-            let nl = std.bytes.find_byte(v, consumed, v.len(), '\n')
-            if nl >= v.len() { break }
-            if discarding {
-                discarding = false
-                consumed = nl + 1
-                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
-                if !flush_out(out_buf) { running = false; break }
-                out_buf.clear()
-                continue
-            }
-            if nl - consumed > MAX_STDIN_LINE {
-                consumed = nl + 1
-                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
-                if !flush_out(out_buf) { running = false; break }
-                out_buf.clear()
-                continue
-            }
-            let line = std.bytes.trim_ascii(v[consumed..nl])
-            consumed = nl + 1
-            if line.len() == 0 { continue }
-            if handle_line(mut srv, line, empty_obj, mut out_buf) {
-                had_sens = true
-            }
-            if !flush_out(out_buf) {
-                running = false
-                break
-            }
-            let big_out = out_buf.cap() > OUT_SHRINK_CAP
-            if big_out {
-                out_buf = std.bytes.Bytes.new()
-            } else {
-                out_buf.clear()
-            }
-            if daemon_shrink(mut srv.conn) || big_out {
-                let _ = std.mem.trim_heap()
-            }
-        }
-        if consumed > 0 {
-            if had_sens && consumed == in_buf.len() {
-                in_buf.zeroize()
-                in_buf.clear()
-            } else {
-                in_buf.consume(consumed)
-            }
-            if in_buf.is_empty() && in_buf.cap() > OUT_SHRINK_CAP {
-                in_buf = std.bytes.Bytes.new()
-                let _ = std.mem.trim_heap()
+        // 1. Drain any lines buffered while a previous `run` was checking for cancellation.
+        while running {
+            match mcp_stdin_pop_queued(mut mcp_in) {
+                .Some((is_over, qline)) => {
+                    if is_over || qline.len() > MAX_STDIN_LINE {
+                        qline.zeroize()
+                        write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                        if !flush_out(out_buf) { running = false }
+                        out_buf.clear()
+                    } else if !serve_one_line(mut srv, mut mcp_in, mut qline, empty_obj, mut out_buf) {
+                        running = false
+                    }
+                },
+                .None => break,
             }
         }
         if !running { break }
 
-        if discarding {
-            in_buf.clear()
-        } else if in_buf.len() > MAX_STDIN_LINE {
-            in_buf.clear()
-            discarding = true
+        // 2. Drain any complete lines in `mcp_in.buf`, consuming and zeroing each line BEFORE
+        //    handling it so `run_script_broker` sees any pipelined notifications/requests that follow.
+        loop {
+            let v = mcp_in.buf.view_of()
+            let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+            if nl >= v.len() { break }
+            if mcp_in.discarding {
+                mcp_in.discarding = false
+                bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                if !flush_out(out_buf) { running = false; break }
+                out_buf.clear()
+                continue
+            }
+            if nl > MAX_STDIN_LINE {
+                bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                if !flush_out(out_buf) { running = false; break }
+                out_buf.clear()
+                continue
+            }
+            req_buf.clear()
+            req_buf.reserve(nl)
+            req_buf.push_bytes(v[0..nl])
+            bytes_consume_zeroed(mut mcp_in.buf, nl + 1)
+            if mcp_in.buf.is_empty() && mcp_in.buf.cap() > OUT_SHRINK_CAP {
+                mcp_in.buf = std.bytes.Bytes.new()
+                let _ = std.mem.trim_heap()
+            }
+            if !serve_one_line(mut srv, mut mcp_in, mut req_buf, empty_obj, mut out_buf) {
+                running = false
+                break
+            }
+            if req_buf.cap() > OUT_SHRINK_CAP {
+                req_buf = std.bytes.Bytes.new()
+            }
+            // If `run` buffered extra lines during execution, handle them in FIFO order before reading further.
+            if mcp_in.queue_head < mcp_in.queued.len() {
+                break
+            }
+        }
+        if !running { break }
+        if mcp_in.queue_head < mcp_in.queued.len() {
+            continue
+        }
+
+        if mcp_in.discarding {
+            mcp_in.buf.zeroize()
+            mcp_in.buf.clear()
+        } else if mcp_in.buf.len() > MAX_STDIN_LINE {
+            mcp_in.buf.zeroize()
+            mcp_in.buf.clear()
+            mcp_in.discarding = true
+        }
+
+        if mcp_in.eof {
+            // Handle a final unterminated line at EOF if non-empty.
+            if mcp_in.discarding {
+                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                let _ = flush_out(out_buf)
+            } else if mcp_in.buf.len() > 0 {
+                req_buf.clear()
+                req_buf.push_bytes(mcp_in.buf.view_of())
+                mcp_in.buf.zeroize()
+                mcp_in.buf.clear()
+                let _ = serve_one_line(mut srv, mut mcp_in, mut req_buf, empty_obj, mut out_buf)
+            }
+            break
         }
 
         // Single blocking read(2) on fd 0: zero polling, 0 wakeups/s when idle.
-        let r = try std.sys.Stdio.read_in_max(mut in_buf, STDIN_READ_STEP)
+        let r = try std.sys.Stdio.read_in_max(mut mcp_in.buf, STDIN_READ_STEP)
         match r {
             .Err(e) => {
                 if e.kind.is_interrupted() { continue }
@@ -368,24 +543,14 @@ priv fn serve_stdio(mode: ToolMode) -> u8
             },
             .Ok(n) => {
                 if n == 0 {
-                    // Handle a final unterminated line at EOF if non-empty.
-                    if discarding {
-                        write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
-                        let _ = flush_out(out_buf)
-                    } else {
-                        let tail = std.bytes.trim_ascii(in_buf.view_of())
-                        if tail.len() > 0 {
-                            let s = handle_line(mut srv, tail, empty_obj, mut out_buf)
-                            let _ = flush_out(out_buf)
-                            if s { in_buf.zeroize() }
-                        }
-                    }
-                    break
+                    mcp_in.eof = true
                 }
             },
         }
     }
 
+    mcp_stdin_zeroize_all(mut mcp_in)
+    req_buf.zeroize()
     daemon_disconnect(mut srv.conn)
     scrubber_clear(mut srv.scrub)
     exit_code
@@ -498,5 +663,5 @@ pub fn main() -> u8
     if delegate {
         return exec_delegate(engine, mcp_args)
     }
-    provide { McpPipe } { serve_stdio(mode) }
+    provide { McpPipe, McpNative } { serve_stdio(mode) }
 }

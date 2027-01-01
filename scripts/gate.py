@@ -85,6 +85,7 @@ DEFINITION = (
 BLOOD_INPUTS = (
     "docs/openrpc.json", "docs/scene-design.md", "Cargo.toml",
     "crates/isocast-cli/src/mcp.rs", "crates/isocast-cli/src/mcp/compact.rs",
+    "scripts/release-vst3-entitlements.plist",
 )
 BLOOD_GATE = """set -euo pipefail
 mkdir "$OUT/blood-src"

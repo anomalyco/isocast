@@ -1,9 +1,10 @@
 # `blood/mcp` — Standalone `isocast-mcp` (Blood v0.0.28)
 
 An optional, standalone sync-stdio MCP server for Isocast written in Blood
-`v0.0.28`. macOS and Linux use only Blood `std` (only `libSystem.B.dylib`
-on macOS). Windows uses a native pipe client. `cargo build` does not depend
-on Blood or anything in this directory.
+`v0.0.28`. macOS links only `libSystem.B.dylib` (via `native/posix.c`).
+Windows uses `native/win.c` for authenticated multi-handle named pipes, stdin
+poll, and child memory queries. `cargo build` does not depend on Blood or
+anything in this directory.
 
 ## Layout
 
@@ -24,8 +25,12 @@ on Blood or anything in this directory.
   Unix socket (`ISOCAST_SOCKET` or `isocast_protocol::api::socket_path()`
   default), 32 MiB response cap, stale-socket probe before sending, and buffer
   shrinking after large replies.
+- `native/posix.c` -- macOS/Linux `poll(2)` stdin readiness check and child
+  resident-memory queries (`proc_pid_rusage` via `libSystem.B.dylib` on macOS,
+  `/proc/<pid>/status` on Linux).
 - `native/win.c` — Windows-only path normalization, SID lookup, peer
-  authentication and named pipe I/O for `ipc.blood`.
+  authentication, multi-handle overlapped named pipes, stdin readiness check,
+  and child memory queries (`K32GetProcessMemoryInfo`).
 - `tools.blood` — the 7 compact tools (`overview`, `apply`, `snapshot`,
   `history`, `search`, `call`, `run`) and `--tools chat` (`read_chat`).
 - `history.blood` — `history` action routing and `history_undo` ownership guard
@@ -41,10 +46,17 @@ on Blood or anything in this directory.
   `ISOCAST_STREAM_KEY` / `ISOCAST_WEBSOCKET_PASSWORD`, zeroized on exit) and
   URL/assignment/`live_` error scrubbing. Nothing is logged to disk or stderr
   during normal operation.
+- `run.blood` -- brokered sandboxed JS `run` tool: spawns the disposable
+  `isocast-run` helper (`ISOCAST_RUN` or sibling binary, never `PATH` or
+  `isocast`) with a cleared environment, enforces an independent child RSS
+  ceiling, brokers up to 8 concurrent engine RPCs and `watch`-backed
+  `isocast.wait(...)` streams on both Unix sockets and Windows named pipes,
+  enforces the same policy/`by`/duplicate-key/scrubbing/ownership rules as
+  `call`, and honours MCP `notifications/cancelled` and client stdout disconnect
+  during a run (piped one-shot stdin EOF lets an already-received `run` finish
+  and reply, matching `isocast`).
 - `delegate.blood` — resolves `isocast` (`ISOCAST_CLI`, sibling binary, then
-  `PATH`); delegates `run` to a short-lived `isocast mcp` child with a hard
-  timeout and 16 MiB stdout cap (keeping QuickJS-NG out of idle memory), and
-  delegates `--tools all`, non-local `--engine` / `ISOCAST_ENGINE`, and
+  `PATH`) for `--tools all`, non-local `--engine` / `ISOCAST_ENGINE`, and
   `install`/`uninstall` via `std.sys.run_raw_inherit`.
 
 ## Regenerate the index
@@ -77,12 +89,13 @@ isocast-mcp [--tools compact|chat|all] [--engine NAME]
 - Connects to `isocastd` only when a daemon-backed tool is called. Policy
   checks run before connecting. If `isocastd` is stopped, returns a clean error
   without launching it (`shutdown_if_idle` returns `{"stopped":true}`).
-- `run` delegates to `isocast --engine local mcp`, so QuickJS scripts enforce the
-  host `isocast` binary's `call_engine_for_mcp` policy. The explicit engine
-  prevents an inherited remote selection from changing the script target.
-  Daemon-side enforcement
-  remains required for `snapshot` `hidden_apps`/cover, `apply`
-  `recording.folder` and `stream.server`, `history_restore`, and
+- `run` spawns the pure-Blood `isocast-run` helper (PsychoScript engine, zero
+  OS capabilities beyond stdio/clock/scheduler, cleared environment) and brokers
+  every `isocast.*` call and `isocast.wait(...)` inside `isocast-mcp` with the
+  same policy, `by` stamping, duplicate-key rejection, `history_undo` ownership
+  guard, secret scrubbing, and an independent resident-memory kill ceiling.
+  Daemon-side enforcement remains required for `snapshot` `hidden_apps`/cover,
+  `apply` `recording.folder` and `stream.server`, `history_restore`, and
   `hotkeys_input`.
 - Windows: an empty `ISOCAST_SOCKET` is unset. The default logical path is
   `%LOCALAPPDATA%\Isocast\isocastd.sock`, falling back to the user profile's

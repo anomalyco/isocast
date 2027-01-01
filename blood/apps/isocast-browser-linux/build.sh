@@ -1,10 +1,21 @@
 #!/bin/sh
 set -eu
+do_check=0
+do_test=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) do_check=1; shift ;;
+        --test) do_test=1; shift ;;
+        *) echo "usage: $0 [--check] [--test]" >&2; exit 2 ;;
+    esac
+done
 out=${OUT_DIR:-"$(dirname "$0")/out"}
 mkdir -p "$out"
 bin="$(cd "$out" && pwd)/isocast-browser"
 cd "$(dirname "$0")"
 : "${BLOOD:=blood}"
+opt="${BLOOD_OPT:-z}"
+lto="${BLOOD_LTO:-off}"
 if [ "$(uname -m)" = x86_64 ] && [ -z "${BLOOD_CPU+x}" ]; then export BLOOD_CPU=generic; fi
 
 # Blood builds C with a clean environment. Stage pkg-config's multiarch
@@ -28,12 +39,14 @@ awk -v flags="$flags" '
 test -s native/audio.js
 od -An -v -t u1 native/audio.js | awk '{$1=$1; gsub(/ /,","); print $0 ","}' > "$tmp/native/audio.inc"
 cd "$tmp"
-"$BLOOD" load .
-if [ "${1:-}" = --check ]; then
-    "$BLOOD" check isocast-browser-linux
+"$BLOOD" --all-errors load .
+if [ "$do_check" -eq 1 ]; then
+    "$BLOOD" --all-errors check isocast-browser-linux
     "$BLOOD" lint isocast-browser-linux
-    "$BLOOD" test --engine native isocast-browser-linux
 fi
-"$BLOOD" build --release --opt z --lto off isocast_browser_linux.main -o "$bin"
-strip "$bin"
+if [ "$do_test" -eq 1 ]; then
+    BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast-browser-linux
+fi
+"$BLOOD" build --release --opt "$opt" --lto "$lto" isocast_browser_linux.main -o "$bin"
+strip --strip-unneeded "$bin" || strip "$bin"
 echo "isocast-browser: $(wc -c < "$bin" | tr -d ' ') bytes"
