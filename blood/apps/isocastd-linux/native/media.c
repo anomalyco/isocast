@@ -1210,7 +1210,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 }
 
 // --- Atomic no-follow picture file handles & immutable sealed memfd stills ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 128, STILL_BIND_SLOTS = 64 };
 
 static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pic_fds[PIC_FILE_SLOTS];

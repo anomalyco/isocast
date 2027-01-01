@@ -892,7 +892,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
 }
 
 // --- Atomic no-follow picture file handles & immutable D3D11 still textures ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 128, STILL_BIND_SLOTS = 64 };
 
 static SRWLOCK pic_file_lock = SRWLOCK_INIT;
 static HANDLE pic_handles[PIC_FILE_SLOTS];

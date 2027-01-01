@@ -664,7 +664,7 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
 }
 
 // --- Atomic no-follow picture file handles & immutable still surfaces ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 128, STILL_BIND_SLOTS = 64 };
 
 static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pic_fds[PIC_FILE_SLOTS];

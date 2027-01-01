@@ -19,10 +19,58 @@ pub struct ShapeMask {
 }
 
 @derive(Copy)
+pub enum GradientShape { Linear, Radial }
+
+@derive(Copy)
+pub struct GradientStop { pub at: f32 = 0.0, pub opacity: f32 = 1.0 }
+
+pub struct GradientMask {
+    pub shape: GradientShape = .Linear, pub x: f32 = 0.5, pub y: f32 = 0.5,
+    pub angle_rad: f32 = 0.0, pub length: f32 = 1.0,
+    pub stops: Vec<GradientStop> = [], pub feather: f32 = 0.0,
+    pub invert: bool = false, pub combine: Combine = .Intersect,
+}
+
+@derive(Copy)
+pub enum ImageMaskMode { AlphaMaskColor, AlphaMaskAlpha, BlendMultiply, BlendAdd, BlendSubtract }
+
+@derive(Copy)
+pub struct ImageMask {
+    pub mode: ImageMaskMode = .AlphaMaskColor,
+    pub color: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+    pub opacity: f32 = 1.0,
+    pub stretch: bool = false,
+    pub mask_width: u32 = 1,
+    pub mask_height: u32 = 1,
+}
+
+@derive(Copy)
+pub struct LutParams {
+    pub amount: f32 = 1.0,
+    pub size: u32 = 2,
+    pub cols: u32 = 1,
+    pub tex_width: u32 = 2,
+    pub tex_height: u32 = 2,
+    pub domain_min: [f32; 3] = [0.0; 3],
+    pub domain_max: [f32; 3] = [1.0; 3],
+}
+
+@derive(Copy, std.Eq)
+pub struct PassBinding {
+    pub pass_index: u32 = 0,
+    pub aux_token: u64 = 0,
+    pub aux_width: u32 = 0,
+    pub aux_height: u32 = 0,
+    pub delay_id: u64 = 0,
+    pub delay_ms: u32 = 0,
+}
+
+@derive(Copy)
 pub enum Resample { Point, Bilinear, Bicubic, Lanczos, Area }
 
 // head: opcode, input width and height in pixels, sampler mode.
-// 1..3 key, 4 correction, 5 shape, 6 crop/pad, 7 scale, 8 scroll.
+// 1..3 key, 4 correction, 5 shape, 6 crop/pad, 7 scale, 8 scroll,
+// 9 sharpen, 10 gradient mask, 11 image mask, 12 lut, 13 render delay.
 // Geometry writes its output dimensions in a.xy; the following filter
 // and item crop/fit then operate in that space, including transparent pad.
 @repr(C)
@@ -30,7 +78,7 @@ pub struct FilterPass {
     pub head: [f32; 4] = [0.0; 4],
     pub a: [f32; 4] = [0.0; 4], pub b: [f32; 4] = [0.0; 4],
     pub c: [f32; 4] = [0.0; 4], pub d: [f32; 4] = [0.0; 4],
-    pub e: [f32; 4] = [0.0; 4],
+    pub e: [f32; 4] = [0.0; 4], pub f: [f32; 4] = [0.0; 4],
 }
 
 pub fn FilterPass.size(p: FilterPass) -> [u32; 2] {
@@ -78,6 +126,128 @@ pub fn FilterPass.key(size: [u32; 2], key: VideoKey) -> FilterPass {
     let p = ShaderParams {}
     pack_key(mut p, key)
     FilterPass { head: pass_head(p.flags.to_f32(), size, 0.0), a: p.key_color, b: p.key_range, c: p.key_adjust }
+}
+
+pub fn FilterPass.sharpen(size: [u32; 2], sharpness: f32) -> FilterPass {
+    let s = bounded(sharpness, 0.0, 1.0, 0.08)
+    FilterPass { head: pass_head(9.0, size, 0.0), a: [s * 2.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn FilterPass.gradient(size: [u32; 2], mask: GradientMask) -> FilterPass {
+    let w = size[0].to_f32()
+    let h = size[1].to_f32()
+    let x = mask.x * w
+    let y = mask.y * h
+    let (sn, cs) = mask.angle_rad.to_f64().sin_cos()
+    let c = cs.to_f32()
+    let s = sn.to_f32()
+    let factor = std.num.max(0.0001f32, if mask.length.is_finite() { mask.length } else { 1.0 })
+    let (shape, raw_len) = match mask.shape {
+        .Linear => (0.0f32, factor * (w * c.abs() + h * s.abs())),
+        .Radial => (1.0f32, factor * (w * w + h * h).to_f64().sqrt().to_f32() * 0.5),
+    }
+    let length = std.num.max(0.0001f32, raw_len)
+    let feather = std.num.max(0.0f32, if mask.feather.is_finite() { mask.feather } else { 0.0 })
+    let combine = match mask.combine { .Intersect => 0.0f32, .Add => 1.0, .Subtract => 2.0 }
+    let shape_inv = shape + (if mask.invert { 2.0f32 } else { 0.0f32 })
+    let stops: Vec<GradientStop> = [GradientStop { at: 0.0, opacity: 1.0 }, GradientStop { at: 1.0, opacity: 0.0 }]
+    if mask.stops.len() >= 2 { stops = mask.stops.clone() }
+    let count = std.num.min(stops.len(), 8u64)
+    let rows = [[0.0f32; 4]; 4]
+    for k in 0..count {
+        let slot = k / 2
+        let base = (k % 2) * 2
+        rows[slot][base] = unit(stops[k].at, 0.0)
+        rows[slot][base + 1] = unit(stops[k].opacity, 0.0)
+    }
+    FilterPass {
+        head: pass_head(10.0, size, combine),
+        a: [x, y, c, s],
+        b: [length, feather, shape_inv, count.to_f32()],
+        c: rows[0], d: rows[1], e: rows[2], f: rows[3],
+    }
+}
+
+pub fn FilterPass.image_mask(size: [u32; 2], mask: ImageMask) -> FilterPass {
+    let mode = match mask.mode {
+        .AlphaMaskColor => 0.0f32, .AlphaMaskAlpha => 1.0,
+        .BlendMultiply => 2.0, .BlendAdd => 3.0, .BlendSubtract => 4.0,
+    }
+    let mw = std.num.clamp(mask.mask_width, 1, MAX_FILTER_SIDE)
+    let mh = std.num.clamp(mask.mask_height, 1, MAX_FILTER_SIDE)
+    let sx = 1.0f32
+    let sy = 1.0f32
+    if !mask.stretch && size[1] > 0 {
+        let pic = size[0].to_f32() / size[1].to_f32()
+        let shp = mw.to_f32() / mh.to_f32()
+        if shp > pic { sx = pic / shp } else { sy = shp / pic }
+    }
+    let col = rgba(mask.color, Rgba.new(1.0, 1.0, 1.0, 1.0))
+    FilterPass {
+        head: pass_head(11.0, size, mode),
+        a: [unit(mask.opacity, 1.0), sx, sy, 0.0],
+        b: col,
+        c: [mw.to_f32(), mh.to_f32(), 0.0, 0.0],
+    }
+}
+
+pub fn FilterPass.lut(size: [u32; 2], lut: LutParams) -> FilterPass {
+    let n = std.num.clamp(lut.size, 2, 256)
+    let cols = std.num.max(1u32, lut.cols)
+    let tw = std.num.clamp(lut.tex_width, 1, MAX_FILTER_SIDE)
+    let th = std.num.clamp(lut.tex_height, 1, MAX_FILTER_SIDE)
+    FilterPass {
+        head: pass_head(12.0, size, 0.0),
+        a: [unit(lut.amount, 1.0), n.to_f32(), cols.to_f32(), 0.0],
+        b: [lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], 0.0],
+        c: [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0],
+        d: [tw.to_f32(), th.to_f32(), 0.0, 0.0],
+    }
+}
+
+pub fn FilterPass.render_delay(size: [u32; 2], delay_ms: u32) -> FilterPass {
+    let ms = std.num.clamp(delay_ms, 1, 500)
+    FilterPass { head: pass_head(13.0, size, 0.0), a: [ms.to_f32(), 0.0, 0.0, 0.0] }
+}
+
+pub fn Layer.add_image_mask(mut l: Layer, size: [u32; 2], mask: ImageMask, token: frame.Token) {
+    let idx = l.passes.len().to_u32()
+    l.passes.push(FilterPass.image_mask(size, mask))
+    l.pass_bindings.push(PassBinding {
+        pass_index: idx, aux_token: token.bits(),
+        aux_width: std.num.clamp(mask.mask_width, 1, MAX_FILTER_SIDE),
+        aux_height: std.num.clamp(mask.mask_height, 1, MAX_FILTER_SIDE),
+    })
+}
+
+pub fn Layer.add_lut(mut l: Layer, size: [u32; 2], lut: LutParams, token: frame.Token) {
+    let idx = l.passes.len().to_u32()
+    l.passes.push(FilterPass.lut(size, lut))
+    l.pass_bindings.push(PassBinding {
+        pass_index: idx, aux_token: token.bits(),
+        aux_width: std.num.clamp(lut.tex_width, 1, MAX_FILTER_SIDE),
+        aux_height: std.num.clamp(lut.tex_height, 1, MAX_FILTER_SIDE),
+    })
+}
+
+pub fn Layer.add_render_delay(mut l: Layer, size: [u32; 2], delay_ms: u32, delay_id: u64) {
+    let idx = l.passes.len().to_u32()
+    let ms = std.num.clamp(delay_ms, 1, 500)
+    l.passes.push(FilterPass.render_delay(size, ms))
+    l.pass_bindings.push(PassBinding { pass_index: idx, delay_id, delay_ms: ms })
+}
+
+/// Extract a single matte channel (0 luminance, 1 alpha, 2 red, 3 green, 4 blue),
+/// apply threshold, softness and invert, and tint with the subject's solid color
+/// without exposing the matte's RGB.
+pub fn FilterPass.source_matte(size: [u32; 2], channel: u32, threshold: f32, softness: f32,
+    invert: bool, color: Rgba) -> FilterPass {
+    let ch = std.num.min(channel, 4u32).to_f32()
+    FilterPass {
+        head: pass_head(14.0, size, 0.0),
+        a: [ch, threshold.clamp(0.0, 1.0), softness.clamp(0.0, 1.0), if invert { 1.0 } else { 0.0 }],
+        b: [color.r.clamp(0.0, 1.0), color.g.clamp(0.0, 1.0), color.b.clamp(0.0, 1.0), color.a.clamp(0.0, 1.0)],
+    }
 }
 
 // Fit the actual vertices, including a star's notches. For odd point
@@ -128,12 +298,19 @@ pub fn FilterPass.shape(size: [u32; 2], mask: ShapeMask) -> FilterPass {
         e: [dx, dy, 0.0, 0.0] }
 }
 
+priv fn find_binding(bindings: Vec<PassBinding>, pass_index: u32) -> Option<PassBinding> {
+    for b in bindings {
+        if b.pass_index == pass_index { return .Some(b) }
+    }
+    .None
+}
+
 priv fn valid_pass(p: FilterPass) -> bool {
-    for row in [p.head, p.a, p.b, p.c, p.d, p.e] {
+    for row in [p.head, p.a, p.b, p.c, p.d, p.e, p.f] {
         for v in row { if !v.is_finite() { return false } }
     }
     let op = p.head[0]
-    if op < 1.0 || op > 8.0 || op != op.floor() { return false }
+    if op < 1.0 || op > 14.0 || op != op.floor() { return false }
     for n in [p.head[1], p.head[2]] {
         if n < 1.0 || n > MAX_FILTER_SIDE.to_f32() || n != n.floor() { return false }
     }
@@ -145,14 +322,58 @@ priv fn valid_pass(p: FilterPass) -> bool {
     }
     if op == 7.0 && mode > 4.0 { return false }
     if op == 8.0 && mode > 1.0 { return false }
-    op < 6.0 || (p.a[0] >= 1.0 && p.a[1] >= 1.0 && p.a[0] <= MAX_FILTER_SIDE.to_f32() && p.a[1] <= MAX_FILTER_SIDE.to_f32() &&
-        p.a[0] == p.a[0].floor() && p.a[1] == p.a[1].floor())
+    if op >= 6.0 && op <= 8.0 {
+        return p.a[0] >= 1.0 && p.a[1] >= 1.0 && p.a[0] <= MAX_FILTER_SIDE.to_f32() &&
+            p.a[1] <= MAX_FILTER_SIDE.to_f32() && p.a[0] == p.a[0].floor() && p.a[1] == p.a[1].floor()
+    }
+    if op == 9.0 { return mode == 0.0 && p.a[0] >= 0.0 && p.a[0] <= 2.0 }
+    if op == 10.0 {
+        return mode <= 2.0 && p.b[0] > 0.0 && p.b[1] >= 0.0 &&
+            p.b[2] >= 0.0 && p.b[2] <= 3.0 && p.b[2] == p.b[2].floor() &&
+            p.b[3] >= 2.0 && p.b[3] <= 8.0 && p.b[3] == p.b[3].floor()
+    }
+    if op == 11.0 {
+        return mode <= 4.0 && p.a[0] >= 0.0 && p.a[0] <= 1.0 && p.a[1] > 0.0 && p.a[2] > 0.0 &&
+            p.c[0] >= 1.0 && p.c[1] >= 1.0 && p.c[0] <= MAX_FILTER_SIDE.to_f32() && p.c[1] <= MAX_FILTER_SIDE.to_f32() &&
+            p.c[0] == p.c[0].floor() && p.c[1] == p.c[1].floor()
+    }
+    if op == 12.0 {
+        if mode != 0.0 || p.a[0] < 0.0 || p.a[0] > 1.0 { return false }
+        let n = p.a[1]
+        let cols = p.a[2]
+        if n < 2.0 || n > 256.0 || n != n.floor() || cols < 1.0 || cols != cols.floor() { return false }
+        if p.d[0] < n * cols || p.d[1] < n || p.d[0] > MAX_FILTER_SIDE.to_f32() || p.d[1] > MAX_FILTER_SIDE.to_f32() { return false }
+        if p.d[0] != p.d[0].floor() || p.d[1] != p.d[1].floor() { return false }
+        let rows = (p.d[1] / n).floor()
+        if cols * rows < n { return false }
+        return p.b[0] < p.c[0] && p.b[1] < p.c[1] && p.b[2] < p.c[2]
+    }
+    if op == 13.0 {
+        return mode == 0.0 && p.a[0] >= 1.0 && p.a[0] <= 500.0 && p.a[0] == p.a[0].floor()
+    }
+    if op == 14.0 {
+        return mode == 0.0 && p.a[0] >= 0.0 && p.a[0] <= 4.0 && p.a[0] == p.a[0].floor() &&
+            p.a[1] >= 0.0 && p.a[1] <= 1.0 && p.a[2] >= 0.0 && p.a[2] <= 1.0 &&
+            (p.a[3] == 0.0 || p.a[3] == 1.0)
+    }
+    true
 }
 
-priv fn valid_chain(passes: Vec<FilterPass>) -> bool {
+priv fn valid_chain(passes: Vec<FilterPass>, bindings: Vec<PassBinding>) -> bool {
     for i in 0..passes.len() {
         let pass = passes[i]
         if !valid_pass(pass) { return false }
+        let op = pass.head[0]
+        if op == 11.0 {
+            let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
+            if b.aux_token == 0 || b.aux_width.to_f32() != pass.c[0] || b.aux_height.to_f32() != pass.c[1] { return false }
+        } else if op == 12.0 {
+            let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
+            if b.aux_token == 0 || b.aux_width.to_f32() != pass.d[0] || b.aux_height.to_f32() != pass.d[1] { return false }
+        } else if op == 13.0 {
+            let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
+            if b.delay_id == 0 || b.delay_ms == 0 || b.delay_ms > 500 { return false }
+        }
         if i > 0 {
             let size = passes[i-1].size()
             if size[0].to_f32() != pass.head[1] || size[1].to_f32() != pass.head[2] { return false }
@@ -168,16 +389,23 @@ priv fn valid_chain(passes: Vec<FilterPass>) -> bool {
 @repr(C)
 pub struct CanvasPass {
     pub layer: u32, pub width: u32, pub height: u32,
-    pub target: u32, pub base: u32, pub op: FilterPass,
+    pub target: u32, pub base: u32,
+    pub aux_width: u32 = 0, pub aux_height: u32 = 0,
+    pub delay_write: u32 = 0, pub delay_read: u32 = 0,
+    pub pad0: u32 = 0,
+    pub aux_token: u64 = 0,
+    pub op: FilterPass,
 }
 
 // Keep a source, the start of a mask run, and a destination alive at most.
 // Composite the last result before the next layer reuses any of the slots.
-priv fn schedule_filters(layers: Vec<PlannedLayer>) -> Vec<CanvasPass> {
+priv fn schedule_filters(layers: Vec<PlannedLayer>) -> (Vec<CanvasPass>, Vec<DelayPassMeta>) {
     let stages: Vec<CanvasPass> = []
+    let delays: Vec<DelayPassMeta> = []
     for i in 0..layers.len() {
         let ops = layers[i].passes
         if ops.is_empty() { continue }
+        let bindings = layers[i].pass_bindings
         let layer = i.to_u32()
         let first = ops[0].head
         stages.push(CanvasPass { layer, width: first[1].to_u32(), height: first[2].to_u32(),
@@ -185,18 +413,43 @@ priv fn schedule_filters(layers: Vec<PlannedLayer>) -> Vec<CanvasPass> {
         let previous = 0u32
         let base = 0u32
         let in_run = false
-        for op in ops {
-            let mask = op.head[0] == 5.0
+        for pi in 0..ops.len() {
+            let op = ops[pi]
+            // shape_mask (5) and gradient_mask (10) share a mask run; image_mask (11) ends it.
+            let mask = op.head[0] == 5.0 || op.head[0] == 10.0
             if !mask || !in_run { base = previous }
             in_run = mask
             let target = if previous != 0 && base != 0 { 0u32 }
                 else if previous != 1 && base != 1 { 1u32 } else { 2u32 }
             let size = op.size()
-            stages.push(CanvasPass { layer, width: size[0], height: size[1], target, base, op: op.clone() })
+            let aux_token = 0u64
+            let aux_width = 0u32
+            let aux_height = 0u32
+            if op.head[0] == 11.0 || op.head[0] == 12.0 {
+                if find_binding(bindings, pi.to_u32()) is .Some(b) {
+                    aux_token = b.aux_token
+                    aux_width = b.aux_width
+                    aux_height = b.aux_height
+                }
+            } else if op.head[0] == 13.0 {
+                if find_binding(bindings, pi.to_u32()) is .Some(b) {
+                    delays.push(DelayPassMeta {
+                        stage_index: stages.len().to_u32(),
+                        delay_id: b.delay_id,
+                        delay_ms: b.delay_ms,
+                        width: size[0],
+                        height: size[1],
+                    })
+                }
+            }
+            stages.push(CanvasPass {
+                layer, width: size[0], height: size[1], target, base,
+                aux_width, aux_height, aux_token, op: op.clone(),
+            })
             previous = target
         }
     }
-    stages
+    (stages, delays)
 }
 
 // Pool allocations across sources, views and in-flight frames on one
@@ -263,4 +516,28 @@ test "filter cache reuses sizes across views, retires idle slots and cuts its hi
     let _ = e.filter_pool(used)
     let cover = plan(Scene.new(128, 96, 2), [out], 2, .None, caps)?
     assert e.filter_pool(cover).height[2] == 0 && !e.has_filter_pool()
+}
+
+test "gradient shares mask runs with shape while image_mask, sharpen, lut and delay end them" {
+    let scene = Scene.new(128, 96, 1)
+    let l = Layer.solid(1, Rgba.black(), Rect.full(128, 96), 0)
+    l.passes.push(FilterPass.shape([128, 96], ShapeMask {}))
+    l.passes.push(FilterPass.gradient([128, 96], GradientMask { combine: .Add }))
+    l.add_image_mask([128, 96], ImageMask { mask_width: 16, mask_height: 16 }, frame.Token.new(21000, 0, 1))
+    l.passes.push(FilterPass.gradient([128, 96], GradientMask { combine: .Subtract }))
+    l.passes.push(FilterPass.sharpen([128, 96], 0.5))
+    l.add_lut([128, 96], LutParams { size: 4, cols: 2, tex_width: 8, tex_height: 8 }, frame.Token.new(21001, 0, 1))
+    l.add_render_delay([128, 96], 200, 77)
+    scene.layers.push(l)
+    let out = OutputSpec.new(1, 128, 96, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let p = plan(scene, [out], 1, .None, BackendCaps.apple_metal())?
+    // 1 decode + 7 filter passes = 8 stages.
+    assert p.stages.len() == 8 && p.stage_delays.len() == 1
+    // shape (stage 1) and gradient (stage 2) share base == stage 0 target.
+    assert p.stages[1].base == p.stages[0].target && p.stages[2].base == p.stages[1].base
+    // image_mask (stage 3) breaks the run (freeing slot 0) so gradient (stage 4) starts a fresh base at stage 3's target.
+    assert p.stages[3].aux_token == frame.Token.new(21000, 0, 1).bits()
+    assert p.stages[3].base == p.stages[2].target && p.stages[4].base == p.stages[3].target
+    assert p.stages[6].aux_token == frame.Token.new(21001, 0, 1).bits()
+    assert p.stage_delays[0].stage_index == 7 && p.stage_delays[0].delay_id == 77
 }
