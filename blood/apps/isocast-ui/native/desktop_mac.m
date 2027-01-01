@@ -8,6 +8,7 @@
 //   engine up                        it answers
 //   engine down WHY                  it doesn't, and why
 //   identity JSON                    the build of the engine inside this app
+//   key NAME MODS                    a number pad or media key, while they're listened for
 #import <AppKit/AppKit.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +21,8 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#import <IOKit/hidsystem/ev_keymap.h>
+#import <objc/runtime.h>
 
 enum { LOOK_EDIT = 1, LOOK_LOCKED = 2, LOOK_BUSY = 4 };
 
@@ -522,6 +525,108 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
 void ish_desktop_look(uint32_t flags, uint32_t layout) {
     g_look = flags;
     g_layout = layout;
+}
+
+// --- The pointer over a corner. ---
+
+// The slanted resize pointer: 1 from the top left down, 2 from the bottom left up. macOS 15 has
+// its own. Before that it's the sideways one, turned.
+static NSCursor *slanted(uint32_t way) {
+    if (@available(macOS 15.0, *))
+        return [NSCursor frameResizeCursorFromPosition:way == 1 ? NSCursorFrameResizePositionTopLeft : NSCursorFrameResizePositionTopRight inDirections:NSCursorFrameResizeDirectionsAll];
+    static NSCursor *made[2];
+    NSUInteger i = way == 1 ? 0 : 1;
+    if (!made[i]) {
+        NSImage *flat = NSCursor.resizeLeftRightCursor.image;
+        CGFloat side = ceil(hypot(flat.size.width, flat.size.height));
+        NSImage *image = [NSImage imageWithSize:NSMakeSize(side, side) flipped:NO drawingHandler:^BOOL(NSRect box) {
+            NSAffineTransform *turn = [NSAffineTransform transform];
+            [turn translateXBy:NSMidX(box) yBy:NSMidY(box)];
+            [turn rotateByDegrees:way == 1 ? -45 : 45];
+            [turn concat];
+            [flat drawInRect:NSMakeRect(-flat.size.width / 2, -flat.size.height / 2, flat.size.width, flat.size.height)];
+            return YES;
+        }];
+        made[i] = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(side / 2, side / 2)];
+    }
+    return made[i];
+}
+
+// The window puts its own pointer back whenever it likes, so while this one is out the window's
+// pointer areas are off.
+void ish_desktop_slant(uint32_t way) {
+    static uint32_t now;
+    static __weak NSWindow *on;
+    if (way == now) return;
+    @autoreleasepool {
+        if (way == 0) {
+            [on enableCursorRects];
+            [on resetCursorRects];
+            [NSCursor.arrowCursor set];
+            on = nil;
+        } else {
+            NSWindow *window = NSApp.keyWindow;
+            if (!window) return;
+            if (now == 0) { [window disableCursorRects]; on = window; }
+            [slanted(way) set];
+        }
+    }
+    now = way;
+}
+
+// --- Keys without a name in the window. ---
+
+static NSString *pad_key(unsigned short code) {
+    static NSString *const digits[] = {@"0", @"1", @"2", @"3", @"4", @"5", @"6", @"7", nil, @"8", @"9"};
+    if (code >= 82 && code <= 92 && digits[code - 82]) return [@"numpad_" stringByAppendingString:digits[code - 82]];
+    switch (code) {
+        case 65: return @"numpad_decimal";
+        case 67: return @"numpad_multiply";
+        case 69: return @"numpad_plus";
+        case 71: return @"numpad_clear";
+        case 75: return @"numpad_divide";
+        case 76: return @"numpad_enter";
+        case 78: return @"numpad_minus";
+        case 81: return @"numpad_equal";
+        default: return nil;
+    }
+}
+
+static NSString *media_key(NSEvent *e) {
+    // Media keys come as a system event: the key, then whether it went down.
+    if (e.subtype != 8 || ((e.data1 & 0xff00) >> 8) != NX_KEYDOWN) return nil;
+    switch ((e.data1 & 0xffff0000) >> 16) {
+        case NX_KEYTYPE_PLAY: return @"media_play_pause";
+        case NX_KEYTYPE_NEXT: case NX_KEYTYPE_FAST: return @"media_next";
+        case NX_KEYTYPE_PREVIOUS: case NX_KEYTYPE_REWIND: return @"media_previous";
+        case NX_KEYTYPE_SOUND_UP: return @"media_volume_up";
+        case NX_KEYTYPE_SOUND_DOWN: return @"media_volume_down";
+        case NX_KEYTYPE_MUTE: return @"media_mute";
+        default: return nil;
+    }
+}
+
+static BOOL g_ear;
+static NSEvent *(*g_next)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+
+// The window takes its key presses straight from here, so this is the only place to hear one before it does.
+static NSEvent *next_heard(id app, SEL what, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL take) {
+    NSEvent *e = g_next(app, what, mask, until, mode, take);
+    if (!g_ear || !take || !e) return e;
+    NSString *name = e.type == NSEventTypeKeyDown ? pad_key(e.keyCode) : e.type == NSEventTypeSystemDefined ? media_key(e) : nil;
+    if (!name) return e;
+    NSEventModifierFlags held = e.modifierFlags;
+    int mods = (held & NSEventModifierFlagControl ? 1 : 0) | (held & NSEventModifierFlagOption ? 2 : 0) | (held & NSEventModifierFlagShift ? 4 : 0) | (held & NSEventModifierFlagCommand ? 8 : 0);
+    desk_say([NSString stringWithFormat:@"key %@ %d", name, mods]);
+    return nil;
+}
+
+// Says those keys as they're pressed, and keeps them from the window, until it's turned off.
+void ish_desktop_listen(uint32_t on) {
+    g_ear = on != 0;
+    if (!g_ear || g_next) return;
+    Method next = class_getInstanceMethod(NSApplication.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    g_next = (NSEvent *(*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))method_setImplementation(next, (IMP)next_heard);
 }
 
 // `ask`: 1 looks for a newer app now, 2 has it look by itself every day, 3 doesn't.

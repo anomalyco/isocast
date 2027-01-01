@@ -185,7 +185,7 @@ static IsoClipFile *openClipFile(NSString *name) {
 }
 @end
 
-enum { MAX_CLIPS = 8 };
+enum { MAX_CLIPS = 16 };
 static _Thread_local void *clips[MAX_CLIPS];
 static IsoClip *clip(uint32_t i) {
     return i < MAX_CLIPS ? (__bridge IsoClip *)clips[i] : nil;
@@ -267,7 +267,12 @@ static bool bindImage(IsoClip *c, uint64_t token, uint32_t *w, uint32_t *h) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool loop, bool audio) {
-    if (i >= MAX_CLIPS || !path || !n || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
+    if (i >= MAX_CLIPS) return false;
+    if (n == 0) {
+        @autoreleasepool { if (clips[i]) { (void)CFBridgingRelease(clips[i]); clips[i] = NULL; } }
+        return false;
+    }
+    if (!path || memchr(path, 0, n) || !(speed > 0 && speed <= 8)) return false;
     @autoreleasepool {
         if (clips[i]) { (void)CFBridgingRelease(clips[i]); clips[i] = NULL; }
         NSString *name = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
@@ -664,7 +669,7 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
 }
 
 // --- Atomic no-follow picture file handles & immutable still surfaces ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 136, STILL_BIND_SLOTS = 72 };
 
 static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pic_fds[PIC_FILE_SLOTS];
