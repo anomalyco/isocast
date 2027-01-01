@@ -4,7 +4,7 @@
 # CI: sh scripts/release-payload.sh >> "$GITHUB_ENV"
 # Local: sh scripts/release-payload.sh command [args ...]
 set -eu
-payload=rust
+payload=blood
 case "$payload" in
   rust) ;;
   blood)
