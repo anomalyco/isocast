@@ -194,10 +194,13 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
     pic_setup.recording.iso = isocast.proto.object([("enabled", isocast.proto.value(false))])
     for i in 0..pic_setup.sources.len() {
         let src = pic_setup.sources[i]
-        let keep = (src.kind == "image" || src.kind == "slideshow") &&
-            keep_ids.contains(src.id) && source_enabled(setup, src.id)
-        pic_setup.sources[i].iso = keep
-        if !keep { pic_setup.sources[i].filters = .Null }
+        let in_keep = keep_ids.contains(src.id) && source_enabled(setup, src.id)
+        let has_pic = src.kind == "image" || src.kind == "slideshow"
+        let has_fasset = in_keep && isocast.proto.items(src.filters).any { f =>
+            isocast.proto.flag(f, "enabled", true) && (isocast.proto.text(f, "kind", "") is "image_mask" | "lut")
+        }
+        pic_setup.sources[i].iso = in_keep && (has_pic || has_fasset)
+        if !in_keep { pic_setup.sources[i].filters = .Null }
     }
     pic_setup.raw = assigned(pic_setup.raw, "scenes", isocast.proto.array([]))
     pic_setup.raw = assigned(pic_setup.raw, "vertical", .Null)
@@ -236,11 +239,11 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             if had_images { sync_pictures(mut pic_bank, b, setup, cfg, false) }
             return
         }
-        let cover_ids = std.BTreeSet.new<str>()
+        let cover_ids = cover_source_ids(setup)
         for id in isocast.proto.cover_media(setup) ?? [] { let _ = cover_ids.insert(id.clone()) }
-        let has_cover_pic = setup.sources.any { src =>
+        let has_cover_pic = (setup.sources.any { src =>
             (src.kind == "image" || src.kind == "slideshow") && cover_ids.contains(src.id) && source_enabled(setup, src.id)
-        }
+        }) || sources_have_filter_assets(setup, cover_ids)
         if has_cover_pic || had_images {
             sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids), cfg, false)
             tap.images = has_cover_pic
@@ -256,8 +259,13 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
         if !r.jpeg && !r.source.is_empty() {
             for i in 0..setup.sources.len() {
                 let src = setup.sources[i]
-                if (src.kind == "image" || src.kind == "slideshow") && src.id == r.source && source_enabled(setup, src.id) &&
-                    !(pic_bank.slots.any { s => s.id == src.id }) {
+                if src.id != r.source || !source_enabled(setup, src.id) { continue }
+                let need_pic = (src.kind == "image" || src.kind == "slideshow") && !(pic_bank.slots.any { s => s.id == src.id })
+                let one_id = std.BTreeSet.new<str>()
+                let _ = one_id.insert(src.id.clone())
+                let need_fa = sources_have_filter_assets(setup, one_id) &&
+                    !(pic_bank.filter_watch.any { w => w.source_id == src.id })
+                if need_pic || need_fa {
                     let img_setup = setup.clone()
                     img_setup.sources[i].iso = true
                     sync_pictures(mut pic_bank, b, img_setup, cfg, false)
@@ -277,8 +285,14 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
         if !refs.contains(src.id) || !source_enabled(setup, src.id) { continue }
-        if src.kind == "image" || src.kind == "slideshow" {
+        let has_fa = isocast.proto.items(src.filters).any { f =>
+            isocast.proto.flag(f, "enabled", true) && (isocast.proto.text(f, "kind", "") is "image_mask" | "lut")
+        }
+        if src.kind == "image" || src.kind == "slideshow" || has_fa {
             let _ = pic_refs.insert(src.id.clone())
+        }
+        if src.kind == "image" || src.kind == "slideshow" {
+            continue
         } else if src.kind == "display" && !cfg.screen_script.is_empty() {
             need_scripted = true
         } else if live_capture_kind(src.kind) {
@@ -352,7 +366,7 @@ priv fn snapshot_scene(r: SnapRequest, full_mode: bool, setup: isocast.proto.Set
     let state = d.clone()
     let view = View { slot: if full_mode { .None } else { .Some(0u64) }, filtered: .Some(!r.jpeg),
         width: setup.canvas.width, height: setup.canvas.height,
-        canvas: r.canvas.clone(), source: r.source.clone(), monitor: true }
+        canvas: r.canvas.clone(), source: r.source.clone(), monitor: true, still: true }
     if !r.canvas.is_empty() {
         let i = setup.canvases.find_index { c => c.id == r.canvas } ?? fail fault("snapshot: unknown canvas")
         view.width = setup.canvases[i].width
@@ -454,12 +468,13 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
     if seq <= r.after || now >= r.until { return }
     let notes: Vec<str> = []
     if d.covered {
-        // Wait for asynchronously decoded Cover images/slideshows before drawing.
+        // Wait for asynchronously decoded Cover images/slideshows and Cover filter assets before drawing.
         for id in isocast.proto.cover_media(setup) ?? [] {
             if !(setup.sources.any { src => src.id == id && (src.kind == "image" || src.kind == "slideshow") }) { continue }
             if (clips.any { c => c.id == id && !c.offline && c.frame.is_some() }) { continue }
             if picture_reason(pic_bank, id).is_empty() && now < r.settle { return }
         }
+        if filter_assets_pending(pic_bank, cover_source_ids(setup)) && now < r.settle { return }
     } else {
         let refs = snapshot_refs(setup, r, d)
         let waiting = false
@@ -527,6 +542,7 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                 }
             }
         }
+        if filter_assets_pending(pic_bank, refs) && now < r.settle { waiting = true }
         if waiting { return }
         if !standalone_err.is_empty() {
             tap.pending = .Some(SnapFrame { key: r.key, epoch: r.epoch, error: standalone_err })

@@ -38,7 +38,7 @@ if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then export ISOCAST_BLOOD_DIR="${
 scripts/package-linux.sh --stage-blood "$work/blood" "$root/usr/share/isocast/fonts" deb
 if [ -f "$work/blood/isocastd-blood" ]; then install -m 755 "$work/blood/isocastd-blood" "$root/usr/bin/"; fi
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
-if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run"; fi
+if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run isocast-projector"; fi
 for exe in $exes; do
   src=$bin/$exe
   if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi

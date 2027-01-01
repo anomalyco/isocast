@@ -502,6 +502,10 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
 // No updater is loaded on this host.
 uint32_t ish_desktop_updates(uint32_t now) { (void)now; return 0; }
 
+// Only the window's own connection can change its pointer or tell one key from another that types the same.
+void ish_desktop_slant(uint32_t way) { (void)way; }
+void ish_desktop_listen(uint32_t on) { (void)on; }
+
 void ish_desktop_look(uint32_t flags, uint32_t layout) {
     atomic_store(&g_look, flags);
     atomic_store(&g_layout, layout);

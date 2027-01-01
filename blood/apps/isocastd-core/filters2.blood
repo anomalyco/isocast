@@ -1,0 +1,670 @@
+/// New video filter builders (`sharpen`, `gradient_mask`, `image_mask`, `lut`,
+/// `render_delay`, `source_matte`), mask-source filter application, Cover
+/// source reachability, local-person symlink resolution for filter files, and
+/// cue-screenshot single-scene filter loading.
+namespace isocastd_core
+
+priv fn sharpen_pass(f: std.json.Value, size: [u32; 2]) -> compositor.FilterPass {
+    compositor.FilterPass.sharpen(size, effect_number(f, "sharpness", 0.0, 1.0, 0.08))
+}
+
+priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> compositor.FilterPass {
+    let a = isocast.proto.items(isocast.proto.get(f, "animations"))
+    let shape = match isocast.proto.text(f, "gradient", "linear") {
+        "radial" => compositor.GradientShape.Radial, _ => compositor.GradientShape.Linear,
+    }
+    let combine = match isocast.proto.text(f, "combine", "intersect") {
+        "add" => compositor.Combine.Add, "subtract" => compositor.Combine.Subtract, _ => compositor.Combine.Intersect,
+    }
+    let stops: Vec<compositor.GradientStop> = []
+    let raw_stops = isocast.proto.items(isocast.proto.get(f, "stops"))
+    for s in raw_stops {
+        if stops.len() >= 8 { break }
+        let at = effect_number(s, "at", 0.0, 1.0, 0.0)
+        let op = effect_number(s, "opacity", 0.0, 1.0, 1.0)
+        stops.push(compositor.GradientStop { at, opacity: op })
+    }
+    if stops.len() < 2 {
+        stops = [
+            compositor.GradientStop { at: 0.0, opacity: 1.0 },
+            compositor.GradientStop { at: 1.0, opacity: 0.0 },
+        ]
+    }
+    compositor.FilterPass.gradient(size, compositor.GradientMask {
+        shape, combine, stops,
+        x: mask_number(f, a, time, "x", 0, 0.5),
+        y: mask_number(f, a, time, "y", 0, 0.5),
+        angle_rad: item_rotation(mask_number(f, a, time, "angle", 0, 0.0).to_f64()),
+        length: mask_number(f, a, time, "length", 0, 1.0),
+        feather: mask_number(f, a, time, "feather", 0, 0.0),
+        invert: isocast.proto.flag(f, "invert", false),
+    })
+}
+
+priv fn find_filter_asset_in_clips(clips: [Clip], lut: bool, raw: str) -> Option<FilterAssetRef> {
+    let key = raw.trim()
+    if key.is_empty() { return .None }
+    for c in clips {
+        if c.filter_asset is .Some(a) && a.lut == lut && a.token.bits() != 0 &&
+            (a.path == key || a.raw_paths.contains(key)) {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+priv fn image_mask_pass(f: std.json.Value, size: [u32; 2], clips: [Clip])
+    -> Option<(compositor.FilterPass, compositor.PassBinding)> {
+    let asset = find_filter_asset_in_clips(clips, false, isocast.proto.text(f, "path", "")) ?? return .None
+    let mode = match isocast.proto.text(f, "mode", "alpha_mask_color") {
+        "alpha_mask_alpha" => compositor.ImageMaskMode.AlphaMaskAlpha,
+        "blend_multiply" => compositor.ImageMaskMode.BlendMultiply,
+        "blend_add" => compositor.ImageMaskMode.BlendAdd,
+        "blend_subtract" => compositor.ImageMaskMode.BlendSubtract,
+        _ => compositor.ImageMaskMode.AlphaMaskColor,
+    }
+    let color = item_color(isocast.proto.text(f, "color", "#ffffff")) ?? compositor.Rgba.new(1.0, 1.0, 1.0, 1.0)
+    let opacity = effect_number(f, "opacity", 0.0, 1.0, 1.0)
+    let stretch = isocast.proto.flag(f, "stretch", false)
+    let pass = compositor.FilterPass.image_mask(size, compositor.ImageMask {
+        mode, color, opacity, stretch, mask_width: asset.width, mask_height: asset.height,
+    })
+    let binding = compositor.PassBinding {
+        aux_token: asset.token.bits(), aux_width: asset.width, aux_height: asset.height,
+    }
+    .Some((pass, binding))
+}
+
+priv fn lut_pass(f: std.json.Value, size: [u32; 2], clips: [Clip])
+    -> Option<(compositor.FilterPass, compositor.PassBinding)> {
+    let asset = find_filter_asset_in_clips(clips, true, isocast.proto.text(f, "path", "")) ?? return .None
+    let amount = effect_number(f, "amount", 0.0, 1.0, 1.0)
+    let pass = compositor.FilterPass.lut(size, compositor.LutParams {
+        amount, size: asset.lut_size, cols: asset.lut_cols,
+        tex_width: asset.width, tex_height: asset.height,
+        domain_min: asset.domain_min, domain_max: asset.domain_max,
+    })
+    let binding = compositor.PassBinding {
+        aux_token: asset.token.bits(), aux_width: asset.width, aux_height: asset.height,
+    }
+    .Some((pass, binding))
+}
+
+/// FNV-1a delay queue key for `(src_id, fkey, sub_layer)`.
+/// Distinct `sub_layer` values separate multi-layer sources (e.g. multi-item
+/// mask scenes or two-layer slideshows) so sibling layers never alias one slot.
+priv fn delay_key_hash(src_id: str, fkey: str, sub_layer: u64) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let sb: [u8] = src_id
+    for b in sb { h = (h ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64) }
+    h = (h ^ 0xffu64).wrapping_mul(0x0000_0100_0000_01b3u64)
+    let fb: [u8] = fkey
+    for b in fb { h = (h ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64) }
+    if sub_layer > 0 {
+        h = (h ^ 0xfeu64).wrapping_mul(0x0000_0100_0000_01b3u64)
+        let s = sub_layer
+        for _ in 0..8 {
+            h = (h ^ (s & 0xffu64)).wrapping_mul(0x0000_0100_0000_01b3u64)
+            s >>= 8
+        }
+    }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn unique_delay_key(f: std.json.Value, raw_idx: u64, mut seen: Vec<str>) -> str {
+    let base = isocast.proto.text(f, "id", "")
+    if base.is_empty() { base = isocast.proto.text(f, "kind", "render_delay") }
+    let key = if seen.contains(base) { "$base#$raw_idx" } else { base }
+    seen.push(key.clone())
+    key
+}
+
+priv fn render_delay_pass(f: std.json.Value, size: [u32; 2], src_id: str, raw_idx: u64,
+    sub_layer: u64, mut seen: Vec<str>, still: bool) -> Option<(compositor.FilterPass, compositor.PassBinding)> {
+    if still { return .None }
+    let ms = isocast.proto.dimension(f, "delay_ms", 0)
+    if ms == 0 { return .None }
+    let clamped = std.num.clamp(ms, 1u32, 500u32)
+    let fkey = unique_delay_key(f, raw_idx, mut seen)
+    let delay_id = delay_key_hash(src_id, fkey, sub_layer)
+    let pass = compositor.FilterPass.render_delay(size, clamped)
+    let binding = compositor.PassBinding { delay_id, delay_ms: clamped }
+    .Some((pass, binding))
+}
+
+priv fn active_delay_ids(setup: isocast.proto.Setup, scene: compositor.Scene) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for src in setup.sources {
+        let rows = isocast.proto.items(src.filters)
+        let seen: Vec<str> = []
+        for raw_idx in 0..rows.len() {
+            let f = rows[raw_idx]
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            if isocast.proto.text(f, "kind", "") != "render_delay" { continue }
+            if isocast.proto.dimension(f, "delay_ms", 0) == 0 { continue }
+            let fkey = unique_delay_key(f, raw_idx, mut seen)
+            let id = delay_key_hash(src.id, fkey, 0)
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    for layer in scene.layers {
+        for b in layer.pass_bindings {
+            if b.delay_id != 0 && !ids.contains(b.delay_id) { ids.push(b.delay_id) }
+        }
+    }
+    ids
+}
+
+priv fn due_to_ns(due: i64) -> i64 {
+    mediatime.rescale(due, 1_000_000_000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+}
+
+priv fn source_matte_channel(f: std.json.Value) -> u32 {
+    match isocast.proto.text(f, "channel", "luminance") {
+        "alpha" => 1u32, "red" => 2u32, "green" => 3u32, "blue" => 4u32, _ => 0u32,
+    }
+}
+
+/// Convert existing fast-path correction/key into ordered passes before appending more filters.
+priv fn materialize_fast_filters(mut layer: compositor.Layer, size: [u32; 2]) {
+    if layer.correction is .None && layer.key is .None { return }
+    if layer.correction_first {
+        if layer.correction is .Some(c) { layer.passes.push(compositor.FilterPass.correction(size, c)) }
+        if layer.key is .Some(k) { layer.passes.push(compositor.FilterPass.key(size, k)) }
+    } else {
+        if layer.key is .Some(k) { layer.passes.push(compositor.FilterPass.key(size, k)) }
+        if layer.correction is .Some(c) { layer.passes.push(compositor.FilterPass.correction(size, c)) }
+    }
+    layer.correction = .None
+    layer.key = .None
+    layer.correction_first = false
+}
+
+/// Append a `source_matte` channel-extraction pass onto each layer in `start..len`
+/// so only the requested matte channel modulates the subject's solid color and
+/// the matte's RGB is never exposed.
+priv fn apply_source_matte_layers(mut scene: compositor.Scene, start: u64, fallback_size: [u32; 2],
+    channel: u32, threshold: f32, softness: f32, invert: bool, fill: compositor.Rgba) {
+    for i in start..scene.layers.len() {
+        if !scene.layers[i].visible { continue }
+        let cur = if !scene.layers[i].passes.is_empty() {
+            scene.layers[i].passes[scene.layers[i].passes.len() - 1].size()
+        } else {
+            match scene.layers[i].content {
+                .Surface(s) => [std.num.max(1u32, s.width), std.num.max(1u32, s.height)],
+                _ => [std.num.max(1u32, fallback_size[0]), std.num.max(1u32, fallback_size[1])],
+            }
+        }
+        if too_large(cur) { scene.layers[i].visible = false; continue }
+        materialize_fast_filters(mut scene.layers[i], cur)
+        scene.layers[i].passes.push(compositor.FilterPass.source_matte(cur, channel, threshold, softness, invert, fill))
+    }
+}
+
+/// Apply a mask source's own filters when `add_layer_depth` substitutes the mask source.
+/// If the source_mask uses stretch fit (default) and the mask's filtered output
+/// differs from the masked source's dimensions, resample into the masked source's space.
+priv fn apply_mask_source_filters(mut scene: compositor.Scene, start: u64, src: isocast.proto.Source,
+    mask: isocast.proto.Source, mask_fit: str, mask_time: FilterTime, view: View, clips: Vec<Clip>) {
+    if scene.layers.len() == start { return }
+    let target_w = src.width
+    let target_h = src.height
+    for i in start..scene.layers.len() {
+        if mask.filters.is_array() {
+            source_filters_ctx(mut scene.layers[i], mask, mask_time, view, clips.view_of(), i - start)
+        }
+        if !scene.layers[i].visible { continue }
+        if mask_fit == "stretch" && target_w > 0 && target_h > 0 &&
+            target_w <= compositor.MAX_FILTER_SIDE && target_h <= compositor.MAX_FILTER_SIDE {
+            let cur_size = picture_size(scene.layers[i], mask)
+            if cur_size[0] != target_w || cur_size[1] != target_h {
+                materialize_fast_filters(mut scene.layers[i], cur_size)
+                scene.layers[i].passes.push(compositor.FilterPass.scaling(cur_size, target_w, target_h, .Bilinear, false))
+            }
+        }
+    }
+}
+
+/// Collect every source ID reachable from `cover.scene` (items, children, nested
+/// scenes, extra canvas layouts, and enabled `source_mask` refs) without loops.
+priv fn cover_source_ids(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    let safe = isocast.proto.text(setup.cover, "scene", "")
+    if safe.is_empty() { return ids }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let seen_scenes = std.BTreeSet.new<str>()
+    let visits = 0u64
+    collect_cover_scene_ids(setup, raw_scenes.view_of(), safe, mut ids, mut seen_scenes, mut visits)
+    let added = true
+    let round = 0u32
+    while added && round < 16 {
+        added = false
+        round += 1
+        for src in setup.sources {
+            if !ids.contains(src.id) { continue }
+            for f in isocast.proto.items(src.filters) {
+                if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                let ms = isocast.proto.text(f, "mask_source", "")
+                if !ms.is_empty() && ids.insert(ms) { added = true }
+                let msc = isocast.proto.text(f, "mask_scene", "")
+                if !msc.is_empty() && !seen_scenes.contains(msc) {
+                    let before = ids.len()
+                    collect_cover_scene_ids(setup, raw_scenes.view_of(), msc, mut ids, mut seen_scenes, mut visits)
+                    if ids.len() > before { added = true }
+                }
+            }
+        }
+    }
+    ids
+}
+
+priv fn collect_cover_scene_ids(setup: isocast.proto.Setup, raw_scenes: [std.json.Value], scene_id: str,
+    mut ids: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>, mut visits: u64) {
+    if !seen_scenes.insert(scene_id.clone()) || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+    let idx = setup.scenes.find_index { sc => sc.id == scene_id } ?? return
+    if idx >= raw_scenes.len() { return }
+    let row = raw_scenes[idx]
+    collect_cover_items_ids(setup, raw_scenes, isocast.proto.get(row, "items"), 0, mut ids, mut seen_scenes, mut visits)
+    for layouts in [row.clone(), isocast.proto.get(row, "canvases")] {
+        if layouts is .Object { values, .. } {
+            for j in 0..values.len() {
+                let layout = values.get(j)
+                if !isocast.proto.get(layout, "items").is_null() {
+                    collect_cover_items_ids(setup, raw_scenes, isocast.proto.get(layout, "items"), 0, mut ids, mut seen_scenes, mut visits)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_cover_items_ids(setup: isocast.proto.Setup, raw_scenes: [std.json.Value], rows: std.json.Value, depth: u32,
+    mut ids: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>, mut visits: u64) {
+    if depth >= 32 || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+    for row in isocast.proto.items(rows) {
+        if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+        visits += 1
+        let src = isocast.proto.text(row, "source", "")
+        if !src.is_empty() { let _ = ids.insert(src) }
+        let nested = isocast.proto.text(row, "scene", "")
+        if !nested.is_empty() {
+            collect_cover_scene_ids(setup, raw_scenes, nested, mut ids, mut seen_scenes, mut visits)
+        }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() {
+            collect_cover_items_ids(setup, raw_scenes, kids, depth + 1, mut ids, mut seen_scenes, mut visits)
+        }
+    }
+}
+
+/// Whether a staged filter asset is referenced by an enabled filter on a source
+/// reachable from `cover.scene`.
+priv fn cover_filter_allowed(setup: isocast.proto.Setup, cov: std.BTreeSet<str>, a: FilterAssetRef) -> bool {
+    if a.path.is_empty() { return false }
+    let want_kind = if a.lut { "lut" } else { "image_mask" }
+    for src in setup.sources {
+        if !cov.contains(src.id) { continue }
+        for f in isocast.proto.items(src.filters) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            if isocast.proto.text(f, "kind", "") != want_kind { continue }
+            let raw = isocast.proto.text(f, "path", "").trim()
+            if !raw.is_empty() && (raw == a.path || a.raw_paths.contains(raw)) { return true }
+        }
+    }
+    false
+}
+
+/// Resolve symlinks on newly selected local-person `image_mask` and `lut` paths
+/// using the exact same `selected_file` + `leaves_root` policy as image sources.
+priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, cfg: Settings, roots: [str])
+    -> (std.json.Value, bool) needs { std.sys.Fs } {
+    let raw_filters = isocast.proto.get(row, "filters")
+    if !raw_filters.is_array() { return (row.clone(), false) }
+    let known: Vec<str> = []
+    for f in isocast.proto.items(isocast.proto.get(before_row, "filters")) {
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "image_mask" || kind == "lut" {
+            let p = isocast.proto.text(f, "path", "")
+            if !p.is_empty() { known.push(p) }
+        }
+    }
+    let filters = isocast.proto.items(raw_filters)
+    let changed = false
+    for f in mut filters {
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind != "image_mask" && kind != "lut" { continue }
+        let raw = isocast.proto.text(f, "path", "")
+        if raw.is_empty() || known.contains(raw) { continue }
+        let lut = kind == "lut"
+        let expanded = filter_asset_path(raw, cfg, lut)
+        if expanded.is_empty() { continue }
+        let target = selected_file(expanded, cfg, roots, true) ?? continue
+        if target == raw || filter_asset_path(target, cfg, lut).is_empty() ||
+            !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+        f = assigned(f, "path", isocast.proto.string(target))
+        changed = true
+    }
+    if changed { (assigned(row, "filters", isocast.proto.array(filters)), true) }
+    else { (row.clone(), false) }
+}
+
+priv fn has_filter_files(setup: isocast.proto.Setup) -> bool {
+    for src in setup.sources {
+        for f in isocast.proto.items(src.filters) {
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "image_mask" || kind == "lut" { return true }
+        }
+    }
+    false
+}
+
+/// Collect source IDs referenced by any scene, layout, Cover, mask or ISO.
+priv fn referenced_source_ids(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        picture_refs(isocast.proto.get(setup.raw, key), 0, mut ids)
+    }
+    for src in setup.sources {
+        picture_refs(src.filters, 0, mut ids)
+        if src.iso { let _ = ids.insert(src.id.clone()) }
+    }
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) { let _ = ids.insert(id.clone()) }
+    }
+    ids
+}
+
+/// Load ONLY the filter assets referenced by one cue screenshot target into temporary
+/// surface banks (`21200..21215`) so cue screenshots never decode unrelated scenes.
+priv fn load_cue_filter_assets(setup: isocast.proto.Setup, target: SnapTarget, vertical: bool, covered: bool,
+    cfg: Settings, mut out_clips: Vec<Clip>, mut allocated_banks: Vec<u16>)
+    needs { Host, Surfaces } {
+    if !has_filter_files(setup) { return }
+    let refs = if covered {
+        cover_source_ids(setup)
+    } else if !target.source.is_empty() {
+        let one = std.BTreeSet.new<str>()
+        let _ = one.insert(target.source.clone())
+        one
+    } else {
+        let r = SnapRequest { key: 0, epoch: 0, version: 0, covered: false, cover_sig: "",
+            scene: target.scene.clone(), source: "", canvas: if vertical { "vertical" } else { "" },
+            program: false, jpeg: false, width: 320, after: 0, until: 0, settle: 0 }
+        snapshot_refs(setup, r, Demand {})
+    }
+    let seen: Vec<(bool, str)> = []
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    let halt = Atomic.new(false)
+    let stop = Atomic.new(false)
+    for src in setup.sources {
+        if !refs.contains(src.id) { continue }
+        for f in isocast.proto.items(src.filters) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind != "image_mask" && kind != "lut" { continue }
+            let lut = kind == "lut"
+            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let path = filter_asset_path(raw_p, cfg, lut)
+            if path.is_empty() || seen.contains((lut, path.clone())) { continue }
+            seen.push((lut, path.clone()))
+            if allocated_banks.len() >= 16 { break }
+            let .Ok(dec) = (try decode_filter_asset_host(path, lut, cfg.executable, halt, stop)) else { continue }
+            let bank = (21200u32 + allocated_banks.len().to_u32()).to_u16()
+            if (try Surfaces.alloc_bank(bank, 1, dec.width, dec.height, .Bgra8, color)).is_err() { continue }
+            let token = frame.Token.new(bank, 0, 1)
+            if (try Surfaces.activate(token)).is_err() {
+                Surfaces.free_bank(bank) ?? ()
+                continue
+            }
+            let stride = (dec.width.to_u64() * 4).to_u32()
+            if (try Surfaces.write_plane(token, 0, dec.bgra.view_of(), stride)).is_err() {
+                Surfaces.deactivate(token) ?? ()
+                Surfaces.free_bank(bank) ?? ()
+                continue
+            }
+            allocated_banks.push(bank)
+            out_clips.push(Clip {
+                image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false,
+                filter_asset: .Some(FilterAssetRef {
+                    lut, path, raw_paths: [raw_p], token, width: dec.width, height: dec.height,
+                    lut_size: dec.lut_size, lut_cols: dec.lut_cols,
+                    domain_min: dec.domain_min, domain_max: dec.domain_max,
+                }),
+            })
+        }
+    }
+}
+
+priv fn free_cue_filter_banks(banks: [u16]) needs { Surfaces } {
+    for bank in banks {
+        Surfaces.deactivate(frame.Token.new(bank, 0, 1)) ?? ()
+        Surfaces.free_bank(bank) ?? ()
+    }
+}
+
+test "gradient_mask, sharpen, image_mask fail-closed, render_delay, nested source_mask and matte channel rules" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "sources":[
+            {"id":"m","kind":"color","color":"#d82032","width":200,"height":100,"filters":[
+                {"kind":"crop_pad","left":40,"right":40},
+                {"kind":"gradient_mask","gradient":"radial","length":0.8,"feather":4,"invert":true,
+                 "stops":[{"at":0,"opacity":1},{"at":0.5,"opacity":0.5},{"at":1,"opacity":0}]},
+                {"kind":"sharpen","sharpness":0.4}
+            ]},
+            {"id":"fill","kind":"color","color":"#ffffff","width":200,"height":100,"filters":[
+                {"kind":"source_mask","channel":"alpha","mask_source":"m"},
+                {"kind":"render_delay","id":"d1","delay_ms":150},
+                {"kind":"render_delay","id":"d1","delay_ms":200}
+            ]},
+            {"id":"missing_mask","kind":"color","color":"#ff0000","width":200,"height":100,"filters":[
+                {"kind":"image_mask","path":"/no/such/mask.png"}
+            ]},
+            {"id":"protected","kind":"image","path":"/tmp/p.png","width":200,"height":100,"filters":[
+                {"kind":"source_mask","channel":"luminance","mask_source":"black"}
+            ]},
+            {"id":"black","kind":"color","color":"#000000","width":200,"height":100}
+        ],
+        "scenes":[
+            {"id":"main","items":[{"source":"fill"}]},
+            {"id":"missing","items":[{"source":"missing_mask"}]},
+            {"id":"child","items":[{"source":"protected"}]},
+            {"id":"parent","items":[{"scene":"child"}]}
+        ]}"##)?
+    let d = Demand { running: true }
+    let view = View { width: 200, height: 100, time_ns: 100_000_000 }
+    let live_scene = compose(setup, d, 0, view, [], [])
+    assert live_scene.layers.len() == 1
+    // mask has crop_pad (120x100), gradient_mask, sharpen, stretch-scale to 200x100,
+    // source_matte (opcode 14 extracting alpha onto white), plus fill's two render_delays.
+    let l = live_scene.layers[0]
+    assert l.passes.len() == 7
+    assert l.passes[0].head[0] == 6.0 && l.passes[1].head[0] == 10.0 && l.passes[2].head[0] == 9.0
+    assert l.passes[3].head[0] == 7.0 && l.passes[3].size()[0] == 200 && l.passes[3].size()[1] == 100
+    assert l.passes[4].head[0] == 14.0 && l.passes[4].a[0] == 1.0
+    assert l.passes[5].head[0] == 13.0 && l.passes[6].head[0] == 13.0
+    assert l.pass_bindings.len() == 2 && l.pass_bindings[0].delay_id != l.pass_bindings[1].delay_id
+
+    // Snapshot (still=true) skips render_delay passes while keeping mask-source + source_matte passes.
+    let still_view = View { width: 200, height: 100, still: true }
+    let snap_scene = compose(setup, Demand {}, 0, still_view, [], [])
+    assert snap_scene.layers.len() == 1 && snap_scene.layers[0].passes.len() == 5
+
+    // Unloaded image_mask fails closed (hides the source).
+    let miss_scene = compose(setup, Demand { scene: 1 }, 0, View { width: 200, height: 100 }, [], [])
+    assert miss_scene.layers.is_empty() || !miss_scene.layers[0].visible
+
+    // Nested scene must apply source_mask identically to top-level scene (never strip it).
+    let surf = frame.SurfaceDesc { width: 200, height: 100, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(19200, 0, 1), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+    let img_clip = Clip { image: true, bank_pic: true, id: "protected", restart: false, audio: false, sound_only: false, frame: .Some(surf) }
+    let direct = compose(setup, Demand { scene: 2, epoch: 1 }, 0, View { width: 200, height: 100 }, [], [img_clip.clone()])
+    let nested_s = compose(setup, Demand { scene: 3, epoch: 1 }, 0, View { width: 200, height: 100 }, [], [img_clip])
+    assert direct.layers.is_empty() && nested_s.layers.is_empty()
+}
+
+test "cyclic mask_scene terminates safely and two-item mask_scene gives distinct delay keys" {
+    // Self-referencing mask_scene must terminate immediately instead of recursing forever.
+    let cyc = isocast.proto.parse_setup(r##"{"canvas":{"width":200,"height":100,"fps":30},
+        "sources":[{"id":"fill","kind":"color","color":"#ffffff","width":200,"height":100,
+            "filters":[{"kind":"source_mask","mask_scene":"s"}]}],
+        "scenes":[{"id":"s","items":[{"source":"fill"},{"source":"fill"},{"source":"fill"},{"source":"fill"}]}]}"##)?
+    let out = compose(cyc, Demand {}, 0, View { width: 200, height: 100 }, [], [])
+    assert out.layers.is_empty()
+    assert filter_visible(cyc, cyc.scenes[0].items, "fill")
+    assert !filter_visible(cyc, cyc.scenes[0].items, "missing")
+
+    // Two-item mask_scene with different item sizes carrying render_delay gets distinct delay keys.
+    let multi = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"a","kind":"color","color":"#ffffff","width":320,"height":180},
+            {"id":"b","kind":"color","color":"#ffffff","width":160,"height":90},
+            {"id":"fill","kind":"color","color":"#ffffff","width":320,"height":180,"filters":[
+                {"kind":"source_mask","mask_scene":"ms"},
+                {"kind":"render_delay","id":"d","delay_ms":200}
+            ]}
+        ],
+        "scenes":[
+            {"id":"ms","items":[{"source":"a"},{"source":"b"}]},
+            {"id":"main","items":[{"source":"fill"}]}
+        ]}"##)?
+    let sc = compose(multi, Demand { scene: 1, running: true }, 0, View { width: 320, height: 180, time_ns: 50_000_000 }, [], [])
+    assert sc.layers.len() == 2
+    assert sc.layers[0].pass_bindings.len() == 1 && sc.layers[1].pass_bindings.len() == 1
+    assert sc.layers[0].pass_bindings[0].delay_id != sc.layers[1].pass_bindings[0].delay_id
+    assert sc.active_delays is .Some(active) &&
+        active.contains(sc.layers[0].pass_bindings[0].delay_id) &&
+        active.contains(sc.layers[1].pass_bindings[0].delay_id)
+}
+
+test "Cover composition preserves Cover image_mask assets on main and vertical outputs" {
+    let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30},
+        "sources":[
+            {"id":"bg","kind":"color","color":"#2040a0","width":320,"height":180,
+             "filters":[{"kind":"image_mask","path":"/approved/cov.png"}]},
+            {"id":"live","kind":"color","color":"#ff0000","width":320,"height":180,
+             "filters":[{"kind":"image_mask","path":"/approved/priv.png"}]}
+        ],
+        "scenes":[
+            {"id":"air","items":[{"source":"live"}]},
+            {"id":"safe","items":[{"source":"bg"}],"vertical":{"items":[{"source":"bg"}]}}
+        ],
+        "cover":{"scene":"safe"}}"##)?
+    let cov_clip = Clip { image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false,
+        filter_asset: .Some(FilterAssetRef { lut: false, path: "/approved/cov.png", token: frame.Token.new(19200, 32, 1), width: 64, height: 64 }) }
+    let priv_clip = Clip { image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false,
+        filter_asset: .Some(FilterAssetRef { lut: false, path: "/approved/priv.png", token: frame.Token.new(19200, 33, 1), width: 64, height: 64 }) }
+    let d = Demand { covered: true, epoch: 2 }
+    let main_cov = compose(setup, d, 0, View { width: 320, height: 180 }, [], [cov_clip.clone(), priv_clip.clone()])
+    let vert_cov = compose(setup, d, 0, View { width: 180, height: 320, canvas: "vertical" }, [], [cov_clip, priv_clip])
+    assert main_cov.layers.len() == 1 && main_cov.layers[0].visible && main_cov.layers[0].passes.len() == 1
+    assert vert_cov.layers.len() == 1 && vert_cov.layers[0].visible && vert_cov.layers[0].passes.len() == 1
+}
+
+test "image_mask and lut files obey the same root, symlink and traversal checks as images" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("p49-roots")?
+        defer dir.close()?
+        let base = std.sys.Fs.resolve(dir.path())?
+        let approved = std.path.join(base, "approved")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(approved)?
+        std.sys.Fs.make_dir_all(outside)?
+        let mask_p = std.path.join(approved, "mask.png")
+        let grade_p = std.path.join(approved, "grade.cube")
+        let secret_p = std.path.join(outside, "secret.cube")
+        std.sys.write_text(mask_p, "png")?
+        std.sys.write_text(grade_p, "cube")?
+        std.sys.write_text(secret_p, "secret")?
+        let win = !base.starts_with("/")
+        let host_os = if win { "windows" } else { "macos" }
+        let cfg = Settings { os: host_os, home: base.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "test", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "", cache: "",
+            meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let approved_res = std.sys.Fs.resolve(approved) ?? approved.clone()
+        let roots: Vec<str> = [approved_res.clone()]
+
+        let mask_p = std.sys.Fs.resolve(mask_p) ?? mask_p
+        let grade_p = std.sys.Fs.resolve(grade_p) ?? grade_p
+        let secret_p = std.sys.Fs.resolve(secret_p) ?? secret_p
+        let link_in = std.path.join(approved_res, "link_in.png")
+        let link_esc = std.path.join(approved, "escape.cube")
+        let has_links = !win && (try std.sys.Fs.symlink(mask_p, link_in)).is_ok() &&
+            (try std.sys.Fs.symlink(secret_p, link_esc)).is_ok()
+
+        let doc_p0 = if has_links { link_in.clone() } else { mask_p.clone() }
+        let doc_p1 = if has_links { link_esc.clone() } else { grade_p.clone() }
+        let doc = isocast.proto.object([
+            ("sources", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("a")),
+                ("kind", isocast.proto.string("color")),
+                ("filters", isocast.proto.array([
+                    isocast.proto.object([("kind", isocast.proto.string("image_mask")), ("path", isocast.proto.string(doc_p0))]),
+                    isocast.proto.object([("kind", isocast.proto.string("lut")), ("path", isocast.proto.string(doc_p1))]),
+                ])),
+            ])])),
+        ])
+        if has_links {
+            let resolved = local_clips(.Null, doc, cfg, roots.view_of())
+            let filters = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(resolved, "sources"))[0], "filters"))
+            assert isocast.proto.text(filters[0], "path", "") == mask_p
+            assert isocast.proto.text(filters[1], "path", "") == link_esc
+        }
+
+        let added = isocast.proto.added_media(.Null, doc)?
+        assert added.len() == 2
+        assert added.any { pair => pair.1 == doc_p0 }
+        assert added.any { pair => pair.1 == doc_p1 }
+
+        let book = Book { dir: base.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        book.roots.set([approved_res.clone()])?
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[]}"#)?
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "c" }
+        assert allowed_media(s, mcp, mask_p)
+        assert allowed_media(s, mcp, grade_p)
+        assert !allowed_media(s, mcp, secret_p)
+        if has_links {
+            assert !allowed_media(s, mcp, link_in)
+            assert !allowed_media(s, mcp, link_esc)
+        }
+
+        assert filter_asset_path("$approved/../outside/secret.cube", cfg, true).is_empty()
+        assert filter_asset_path(std.path.join(approved, "mask.txt"), cfg, false).is_empty()
+        assert filter_asset_path(std.path.join(approved, "grade.jpg"), cfg, true).is_empty()
+        assert filter_asset_path(grade_p, cfg, true) == grade_p
+        assert filter_asset_path(mask_p, cfg, false) == mask_p
+        assert filter_asset_path(std.path.join(approved, "mask.webp"), cfg, false) == std.path.join(approved, "mask.webp")
+        assert filter_asset_path(std.path.join(approved, "mask.svg"), cfg, false) == std.path.join(approved, "mask.svg")
+    }
+}
+
+test "third-level nested scenes are skipped and mask-scene fan-out caps visits at MAX_LAYOUT_NODES" {
+    // 1. Third-level nested scene inside a nested scene produces zero layers (matches single-level base).
+    let deep = isocast.proto.parse_setup(r##"{"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"red","kind":"color","color":"#ff0000","width":320,"height":180}],
+        "scenes":[
+            {"id":"lvl2","items":[{"source":"red"}]},
+            {"id":"lvl1","items":[{"scene":"lvl2"}]},
+            {"id":"lvl0","items":[{"scene":"lvl1"}]}
+        ]}"##)?
+    let sc_deep = compose(deep, Demand { scene: 2 }, 0, View { width: 320, height: 180 }, [], [])
+    assert sc_deep.layers.is_empty()
+
+    // 2. 9-level 4-way empty-leaf mask_scene fan-out stops at MAX_LAYOUT_NODES visits and truncates cleanly.
+    let src_json = "["
+    let sc_json = "["
+    for lvl in 0u32..9u32 {
+        if lvl > 0 { src_json.push(","); sc_json.push(",") }
+        let next_sc = "ms${lvl + 1}"
+        src_json.push("{\"id\":\"f$lvl\",\"kind\":\"color\",\"color\":\"#ffffff\",\"width\":64,\"height\":64,\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"$next_sc\"}]}")
+        sc_json.push("{\"id\":\"ms$lvl\",\"items\":[{\"source\":\"f$lvl\"},{\"source\":\"f$lvl\"},{\"source\":\"f$lvl\"},{\"source\":\"f$lvl\"}]}")
+    }
+    src_json.push("]")
+    sc_json.push(",{\"id\":\"ms9\",\"items\":[]}]")
+    let fan = isocast.proto.parse_setup("{\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":$src_json,\"scenes\":$sc_json}")?
+    let out = compose(fan, Demand { scene: 0 }, 0, View { width: 64, height: 64 }, [], [])
+    assert out.layers.is_empty() && out.truncated_layers > 0 && out.visits == isocast.proto.MAX_LAYOUT_NODES
+}
