@@ -5,6 +5,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #include "../../isocastd-core/native/still.h"
+#include <pthread.h>
 #include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@
 
 extern int32_t blood_iosurf_bind_external(uint64_t, CVPixelBufferRef);
 extern int32_t blood_iosurf_unbind(uint64_t);
+extern int32_t blood_iosurf_free_bank(uint16_t);
 
 @interface IsoTrack : NSObject {
 @public
@@ -429,4 +431,169 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
         memcpy(output, encoded.bytes, encoded.length);
         return encoded.length;
     }
+}
+
+// --- Atomic no-follow picture file handles & immutable still surfaces ---
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+
+static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
+static int pic_fds[PIC_FILE_SLOTS];
+static bool pic_fds_ready = false;
+
+int64_t iso_picture_open(const uint8_t *path, size_t n, uint64_t max_bytes, uint64_t *size) {
+    if (!path || !n || n >= PATH_MAX || memchr(path, 0, n) || path[0] != '/' || !size) return -1;
+    char cpath[PATH_MAX];
+    memcpy(cpath, path, n);
+    cpath[n] = '\0';
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY);
+    if (fd < 0) return -1;
+    struct stat st;
+    char actual[MAXPATHLEN], canonical[PATH_MAX];
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes ||
+        fcntl(fd, F_GETPATH, actual) || !realpath(cpath, canonical) || strcmp(canonical, actual)) {
+        close(fd);
+        return -1;
+    }
+    pthread_mutex_lock(&pic_file_lock);
+    if (!pic_fds_ready) {
+        for (unsigned i = 0; i < PIC_FILE_SLOTS; ++i) pic_fds[i] = -1;
+        pic_fds_ready = true;
+    }
+    int64_t handle = -1;
+    for (unsigned i = 0; i < PIC_FILE_SLOTS; ++i) {
+        if (pic_fds[i] < 0) {
+            pic_fds[i] = fd;
+            handle = (int64_t)(i + 1u);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pic_file_lock);
+    if (handle < 0) { close(fd); return -1; }
+    *size = (uint64_t)st.st_size;
+    return handle;
+}
+
+int64_t iso_picture_read(int64_t handle, uint8_t *dst, size_t n) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS || (!dst && n)) return -1;
+    pthread_mutex_lock(&pic_file_lock);
+    int fd = pic_fds_ready ? pic_fds[handle - 1] : -1;
+    pthread_mutex_unlock(&pic_file_lock);
+    if (fd < 0) return -1;
+    if (!n) return 0;
+    ssize_t got;
+    do { got = read(fd, dst, n); } while (got < 0 && errno == EINTR);
+    return got < 0 ? -1 : (int64_t)got;
+}
+
+void iso_picture_close(int64_t handle) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS) return;
+    pthread_mutex_lock(&pic_file_lock);
+    int fd = -1;
+    if (pic_fds_ready) {
+        fd = pic_fds[handle - 1];
+        pic_fds[handle - 1] = -1;
+    }
+    pthread_mutex_unlock(&pic_file_lock);
+    if (fd >= 0) close(fd);
+}
+
+typedef struct {
+    uint64_t id;
+    CVPixelBufferRef pb;
+    uint32_t w, h;
+} StillSlot;
+
+static pthread_mutex_t still_lock = PTHREAD_MUTEX_INITIALIZER;
+static StillSlot still_pool[STILL_POOL_SLOTS];
+static uint64_t still_seq = 0;
+static _Thread_local uint64_t still_bound[STILL_BIND_SLOTS];
+
+uint64_t iso_still_stage(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool cacheable) {
+    (void)cacheable;
+    if (!pixels || !w || !h || w > 8192 || h > 8192 || (uint64_t)w * h > 67108864 ||
+        count != (size_t)w * h * 4u) return 0;
+    @autoreleasepool {
+        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                                (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+        CVPixelBufferRef pb = NULL;
+        if (CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)attrs, &pb) || !pb) return 0;
+        if (CVPixelBufferLockBaseAddress(pb, 0)) { CVPixelBufferRelease(pb); return 0; }
+        uint8_t *base = CVPixelBufferGetBaseAddress(pb);
+        size_t stride = CVPixelBufferGetBytesPerRow(pb);
+        size_t row = (size_t)w * 4u;
+        bool ok = base && stride >= row;
+        if (ok) {
+            for (uint32_t y = 0; y < h; ++y) {
+                memcpy(base + (size_t)y * stride, pixels + (size_t)y * row, row);
+            }
+        }
+        if (CVPixelBufferUnlockBaseAddress(pb, 0) || !ok) { CVPixelBufferRelease(pb); return 0; }
+        uint64_t id = 0;
+        pthread_mutex_lock(&still_lock);
+        for (unsigned i = 0; i < STILL_POOL_SLOTS; ++i) {
+            if (!still_pool[i].id) {
+                still_seq += 1u;
+                id = (still_seq << 8) | (uint64_t)(i + 1u);
+                still_pool[i] = (StillSlot){ id, pb, w, h };
+                break;
+            }
+        }
+        pthread_mutex_unlock(&still_lock);
+        if (!id) CVPixelBufferRelease(pb);
+        return id;
+    }
+}
+
+bool iso_still_bind(uint32_t slot, uint64_t still_id, uint64_t token, uint32_t *w, uint32_t *h) {
+    if (slot == UINT32_MAX) {
+        for (unsigned i = 0; i < STILL_BIND_SLOTS; ++i) {
+            if (still_bound[i]) {
+                (void)blood_iosurf_unbind(still_bound[i]);
+                still_bound[i] = 0;
+            }
+        }
+        (void)blood_iosurf_free_bank(19200);
+        return true;
+    }
+    if (slot >= STILL_BIND_SLOTS) return false;
+    if (still_bound[slot]) {
+        (void)blood_iosurf_unbind(still_bound[slot]);
+        still_bound[slot] = 0;
+    }
+    if (!still_id) return true;
+    if (!token || !w || !h) return false;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return false;
+    CVPixelBufferRef pb = NULL;
+    uint32_t sw = 0, sh = 0;
+    pthread_mutex_lock(&still_lock);
+    if (still_pool[idx].id == still_id && still_pool[idx].pb) {
+        pb = CVPixelBufferRetain(still_pool[idx].pb);
+        sw = still_pool[idx].w;
+        sh = still_pool[idx].h;
+    }
+    pthread_mutex_unlock(&still_lock);
+    if (!pb) return false;
+    int32_t rc = blood_iosurf_bind_external(token, pb);
+    CVPixelBufferRelease(pb);
+    if (rc != 0) return false;
+    still_bound[slot] = token;
+    *w = sw;
+    *h = sh;
+    return true;
+}
+
+void iso_still_drop(uint64_t still_id) {
+    if (!still_id) return;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return;
+    CVPixelBufferRef pb = NULL;
+    pthread_mutex_lock(&still_lock);
+    if (still_pool[idx].id == still_id) {
+        pb = still_pool[idx].pb;
+        still_pool[idx] = (StillSlot){0};
+    }
+    pthread_mutex_unlock(&still_lock);
+    if (pb) CVPixelBufferRelease(pb);
 }

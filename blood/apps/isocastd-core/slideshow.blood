@@ -1,0 +1,254 @@
+/// Pure-Blood image slideshow scheduler matching crates/isocast-engine/src/source.rs
+/// and crates/isocast-protocol/src/source.rs (SlideshowSource): file selection,
+/// deterministic or xorshift64-shuffled ordering, slide_ms timing, cut/fade
+/// transitions at FADE_FPS = 30, loop/hold-last, and playback controls.
+namespace isocastd_core
+
+pub const SLIDESHOW_FADE_FPS: u32 = 30
+pub const SLIDESHOW_DEFAULT_MS: u32 = 8000
+pub const SLIDESHOW_DEFAULT_FADE_MS: u32 = 700
+pub const SLIDESHOW_MIN_MS: u32 = 100
+pub const SLIDESHOW_MAX_TRANSITION_MS: u32 = 10_000
+
+/// Parsed slideshow configuration from a setup JSON source object.
+pub struct SlideshowSpec {
+    pub files: Vec<str>,
+    pub slide_ms: u32 = SLIDESHOW_DEFAULT_MS,
+    pub fade_ms: u32 = SLIDESHOW_DEFAULT_FADE_MS,
+    pub repeat: bool = true,
+    pub shuffle: bool = false,
+    pub width: Option<u32> = .None,
+    pub height: Option<u32> = .None,
+}
+
+/// Instantaneous slideshow frame selection at an elapsed timestamp.
+@derive(Copy, Eq)
+pub struct SlideshowStep {
+    pub current_idx: u64,
+    pub next_idx: Option<u64>,
+    pub blend_step: u32,
+    pub blend_steps: u32,
+}
+
+/// Parse a `kind: "slideshow"` source object using Rust SlideshowSource defaults.
+pub fn parse_slideshow_spec(row: std.json.Value) -> SlideshowSpec {
+    let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+    let raw_slide = isocast.proto.get(row, "slide_ms").as_u64() ?? SLIDESHOW_DEFAULT_MS.to_u64()
+    let slide_ms = std.num.clamp(raw_slide, SLIDESHOW_MIN_MS.to_u64(), 3_600_000u64).to_u32()
+    let tr = isocast.proto.get(row, "transition")
+    let fade_ms = if tr.is_null() {
+        if SLIDESHOW_DEFAULT_FADE_MS < slide_ms { SLIDESHOW_DEFAULT_FADE_MS } else { 0u32 }
+    } else {
+        let kind = isocast.proto.text(tr, "kind", "fade")
+        if kind == "cut" {
+            0u32
+        } else {
+            let d = isocast.proto.get(tr, "duration_ms").as_u64() ?? SLIDESHOW_DEFAULT_FADE_MS.to_u64()
+            let capped = std.num.min(d, (slide_ms - 1).to_u64())
+            std.num.min(capped, SLIDESHOW_MAX_TRANSITION_MS.to_u64()).to_u32()
+        }
+    }
+    let repeat = isocast.proto.flag(row, "loop", true)
+    let shuffle = isocast.proto.flag(row, "shuffle", false)
+    let w_val = isocast.proto.get(row, "width").as_u64()
+    let h_val = isocast.proto.get(row, "height").as_u64()
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    if w_val is .Some(w) && h_val is .Some(h) && w > 0 && h > 0 {
+        width = .Some(std.num.clamp(w, 1u64, MAX_PICTURE_DIMENSION.to_u64()).to_u32())
+        height = .Some(std.num.clamp(h, 1u64, MAX_PICTURE_DIMENSION.to_u64()).to_u32())
+    }
+    SlideshowSpec { files, slide_ms, fade_ms, repeat, shuffle, width, height }
+}
+
+/// Order files either as given or Fisher-Yates shuffled with Rust's xorshift64.
+pub fn slideshow_order(files: [str], shuffle: bool, seed: u64) -> Vec<str> {
+    let order: Vec<str> = [f.clone() for f in files]
+    if shuffle && order.len() > 1 {
+        let state = seed | 1u64
+        let i = order.len() - 1
+        while i >= 1 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            let j = state % (i + 1)
+            let tmp = order[i].clone()
+            order[i] = order[j].clone()
+            order[j] = move tmp
+            i -= 1
+        }
+    }
+    order
+}
+
+/// Pure slideshow timeline evaluation matching Rust `slideshow_generator`
+/// (FADE_FPS = 30, hold last frame when !repeat, catch-up jump on skips).
+pub fn slideshow_sample(elapsed_ns: u64, count: u64, slide_ms: u32, fade_ms: u32, repeat: bool) -> SlideshowStep {
+    if count == 0 {
+        return SlideshowStep { current_idx: 0, next_idx: .None, blend_step: 0, blend_steps: 0 }
+    }
+    if count == 1 {
+        return SlideshowStep { current_idx: 0, next_idx: .None, blend_step: 0, blend_steps: 0 }
+    }
+    let eff_slide = std.num.max(slide_ms, 1u32).to_u64()
+    let slide_ns = eff_slide * 1_000_000
+    let raw_index = elapsed_ns / slide_ns
+    if !repeat && raw_index >= count - 1 {
+        return SlideshowStep { current_idx: count - 1, next_idx: .None, blend_step: 0, blend_steps: 0 }
+    }
+    let cur_idx = raw_index % count
+    let at_end = !repeat && raw_index + 1 >= count
+    let next_idx: Option<u64> = if at_end { .None } else { .Some((raw_index + 1) % count) }
+    let eff_fade = if fade_ms >= slide_ms || at_end { 0u32 } else { fade_ms }
+    if eff_fade == 0 {
+        return SlideshowStep { current_idx: cur_idx, next_idx, blend_step: 0, blend_steps: 0 }
+    }
+    let fade_ns = eff_fade.to_u64() * 1_000_000
+    let within_ns = elapsed_ns - raw_index * slide_ns
+    let fade_start_ns = slide_ns - fade_ns
+    let steps = ((eff_fade.to_f64() / 1000.0) * SLIDESHOW_FADE_FPS.to_f64()).round().to_u32()
+    if within_ns < fade_start_ns || steps <= 1 {
+        return SlideshowStep { current_idx: cur_idx, next_idx, blend_step: 0, blend_steps: steps }
+    }
+    let fade_elapsed = within_ns - fade_start_ns
+    let step = ((fade_elapsed * steps.to_u64()) / fade_ns).to_u32()
+    if step == 0 {
+        return SlideshowStep { current_idx: cur_idx, next_idx, blend_step: 0, blend_steps: steps }
+    }
+    let clamped = std.num.min(step, steps - 1)
+    SlideshowStep { current_idx: cur_idx, next_idx, blend_step: clamped, blend_steps: steps }
+}
+
+/// Stateful slideshow playback controller (timeline + pause/resume/restart/next/prev/seek).
+pub struct SlideshowDeck {
+    pub files: Vec<str> = [],
+    pub slide_ms: u32 = SLIDESHOW_DEFAULT_MS,
+    pub fade_ms: u32 = SLIDESHOW_DEFAULT_FADE_MS,
+    pub repeat: bool = true,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub paused: bool = false,
+    pub offset_ns: u64 = 0,
+    pub anchor_ns: Option<u64> = .None,
+}
+
+pub fn SlideshowDeck.from_spec(spec: SlideshowSpec, seed: u64) -> SlideshowDeck {
+    let ordered = slideshow_order(spec.files.view_of(), spec.shuffle, seed)
+    SlideshowDeck {
+        files: move ordered,
+        slide_ms: spec.slide_ms,
+        fade_ms: spec.fade_ms,
+        repeat: spec.repeat,
+        width: spec.width ?? 0u32,
+        height: spec.height ?? 0u32,
+    }
+}
+
+pub fn SlideshowDeck.elapsed_ns(mut d: SlideshowDeck, now_ns: u64) -> u64 {
+    if d.paused { return d.offset_ns }
+    let anchor = match d.anchor_ns {
+        .Some(a) => a,
+        .None => {
+            d.anchor_ns = .Some(now_ns)
+            now_ns
+        },
+    }
+    d.offset_ns + now_ns.saturating_sub(anchor)
+}
+
+pub fn SlideshowDeck.step_at(mut d: SlideshowDeck, now_ns: u64) -> SlideshowStep {
+    let elapsed = d.elapsed_ns(now_ns)
+    slideshow_sample(elapsed, d.files.len(), d.slide_ms, d.fade_ms, d.repeat)
+}
+
+pub fn SlideshowDeck.pause(mut d: SlideshowDeck, now_ns: u64) {
+    if d.paused { return }
+    d.offset_ns = d.elapsed_ns(now_ns)
+    d.paused = true
+}
+
+pub fn SlideshowDeck.resume(mut d: SlideshowDeck, now_ns: u64) {
+    if !d.paused { return }
+    d.paused = false
+    d.anchor_ns = .Some(now_ns)
+}
+
+pub fn SlideshowDeck.restart(mut d: SlideshowDeck, now_ns: u64) {
+    d.offset_ns = 0
+    d.anchor_ns = .Some(now_ns)
+}
+
+pub fn SlideshowDeck.seek_slide(mut d: SlideshowDeck, index: u64, now_ns: u64) {
+    if d.files.is_empty() { return }
+    let target = if d.repeat { index % d.files.len() } else { std.num.min(index, d.files.len() - 1) }
+    d.offset_ns = target * std.num.max(d.slide_ms, 1u32).to_u64() * 1_000_000
+    d.anchor_ns = .Some(now_ns)
+}
+
+pub fn SlideshowDeck.next_slide(mut d: SlideshowDeck, now_ns: u64) {
+    if d.files.is_empty() { return }
+    let cur = d.step_at(now_ns).current_idx
+    let next = if cur + 1 < d.files.len() { cur + 1 } else if d.repeat { 0 } else { cur }
+    d.seek_slide(next, now_ns)
+}
+
+pub fn SlideshowDeck.prev_slide(mut d: SlideshowDeck, now_ns: u64) {
+    if d.files.is_empty() { return }
+    let cur = d.step_at(now_ns).current_idx
+    let prev = if cur > 0 { cur - 1 } else if d.repeat { d.files.len() - 1 } else { 0 }
+    d.seek_slide(prev, now_ns)
+}
+
+test "slideshow ordering, xorshift64 shuffle, timing, fade steps and loop hold" {
+    let files: Vec<str> = ["a.png", "b.png", "c.png"]
+    assert slideshow_order(files.view_of(), false, 123) == files
+    let shuf = slideshow_order(files.view_of(), true, 42)
+    assert shuf.len() == 3 && shuf.contains("a.png") && shuf.contains("b.png") && shuf.contains("c.png")
+    assert shuf == slideshow_order(files.view_of(), true, 42)
+
+    // 1000 ms slide, 300 ms fade -> 9 fade steps (30 fps * 0.3s = 9).
+    let s0 = slideshow_sample(0, 3, 1000, 300, true)
+    assert s0.current_idx == 0 && s0.next_idx == .Some(1) && s0.blend_step == 0
+    // At 699 ms: still before fade_start (700 ms).
+    let pre = slideshow_sample(699_000_000, 3, 1000, 300, true)
+    assert pre.current_idx == 0 && pre.blend_step == 0
+    // At 850 ms (halfway through 300 ms fade): step = floor(150*9/300) = 4 of 9.
+    let mid = slideshow_sample(850_000_000, 3, 1000, 300, true)
+    assert mid.current_idx == 0 && mid.next_idx == .Some(1) && mid.blend_step == 4 && mid.blend_steps == 9
+    // At 1000 ms: slide 1.
+    let s1 = slideshow_sample(1_000_000_000, 3, 1000, 300, true)
+    assert s1.current_idx == 1 && s1.next_idx == .Some(2) && s1.blend_step == 0
+    // Loop wraps at 3000 ms back to slide 0.
+    let wrap = slideshow_sample(3_000_000_000, 3, 1000, 300, true)
+    assert wrap.current_idx == 0 && wrap.blend_step == 0
+
+    // loop=false holds last slide (index 2) without fading past the end.
+    let last = slideshow_sample(2_900_000_000, 3, 1000, 300, false)
+    assert last.current_idx == 2 && last.next_idx.is_none() && last.blend_step == 0
+    let past = slideshow_sample(9_900_000_000, 3, 1000, 300, false)
+    assert past.current_idx == 2 && past.next_idx.is_none() && past.blend_step == 0
+
+    // Cut transition (fade_ms = 0) never blends.
+    let cut = slideshow_sample(950_000_000, 3, 1000, 0, true)
+    assert cut.current_idx == 0 && cut.blend_step == 0 && cut.blend_steps == 0
+}
+
+test "slideshow playback controls support pause, resume, next, prev, seek and restart" {
+    let raw = isocast.proto.parse_json(r#"{"id":"s","kind":"slideshow","files":["a.png","b.png","c.png"],"slide_ms":1000,"transition":{"kind":"cut"},"loop":true}"#)?
+    let spec = parse_slideshow_spec(raw)
+    assert spec.slide_ms == 1000 && spec.fade_ms == 0 && spec.repeat && !spec.shuffle
+    let deck = SlideshowDeck.from_spec(spec, 1)
+    assert deck.step_at(100_000_000).current_idx == 0
+    assert deck.step_at(1_200_000_000).current_idx == 1
+    deck.pause(1_200_000_000)
+    assert deck.step_at(5_000_000_000).current_idx == 1
+    deck.resume(5_000_000_000)
+    assert deck.step_at(5_500_000_000).current_idx == 1
+    assert deck.step_at(6_000_000_000).current_idx == 2
+    deck.next_slide(6_000_000_000)
+    assert deck.step_at(6_000_000_000).current_idx == 0
+    deck.prev_slide(6_000_000_000)
+    assert deck.step_at(6_000_000_000).current_idx == 2
+    deck.restart(6_000_000_000)
+    assert deck.step_at(6_000_000_000).current_idx == 0
+}
