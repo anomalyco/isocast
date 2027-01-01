@@ -37,8 +37,8 @@ pub enum EdMsg {
     NewScene, Rename(str), Named, Unname, Duplicate(str), DropScene(str), Ask(str),
     Page(Page), Kind(str), Add { label: str, fields: std.json.Value }, Typed, Browse,
     Open(str), Shut, Raise, Lower, DropSource(str), Snap(str), ScreenPick(str),
-    Versions, Takes, Restore(str), Reveal(str), Plugin(str), Turn { id: u64, value: f32, commit: bool },
-    Slide { to: str, at: f32, commit: bool },
+    Versions, Takes, Reveal(str), Plugin(str), Turn { id: u64, value: f32, commit: bool },
+    Slide { to: str, at: f32, commit: bool }, Pan { id: str, at: f32, commit: bool },
 }
 
 /// The scene the Sources pane and the inspector change: the preview in Studio Mode, else the program.
@@ -262,8 +262,8 @@ priv fn first_place(m: Model, kind: str, id: str) -> std.json.Value {
     let (w, h) = canvas_size(m)
     let base = jo([("source", js(id)), ("visible", jn(true))])
     if kind == "text" { return merge(base, jo([("rect", rect_of(w * 0.06, h * 0.8, w * 0.88, h * 0.12))])) }
-    // The old engine has no place for an item without a box.
-    if kind == "slideshow" { return merge(base, jo([("rect", rect_of(0.0, 0.0, w, h))])) }
+    // The old engine has no place for an item without a box, and makes the box the picture's own size unless it's told how to fit.
+    base = merge(base, jo([("rect", rect_of(0.0, 0.0, w, h)), ("fit", js("contain"))]))
     if kind == "camera" && !m.sources.is_empty() { return merge(base, jo([("rect", corner(w, h, w * 0.25, w * 0.25 * 9.0 / 16.0, "br"))])) }
     base
 }
@@ -594,6 +594,9 @@ pub fn editor_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value: 
             add_effect(mut m, mut out, rest, new)
         }
         "want" => take_wanted(mut m, mut out, rest, value)
+        "zoom" => zoom_put(mut m, mut out, rest, value)
+        "sound" => sound_put(mut m, mut out, rest, value)
+        "beam" => beam_put(mut m, rest, value)
         "change" => change_put(mut m, mut out, rest, value)
         "slides" => slides_put(mut m, mut out, rest, value)
         "vfx" => {
@@ -716,10 +719,13 @@ pub fn editor_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
             let rows = effects_of(m, parts[0])
             let i = if parts.len() < 3 { rows.len() } else { std.num.parse_u64(parts[1]) ?? rows.len() }
             if i >= rows.len() { return out }
+            if parts[2] == "mask" { return mattes(m, parts[0], matte_of(rows[i])) }
             let (list, first) = filter_words(parts[2])
             for (label, id) in list { out.push(Choice { label: label.clone(), value: js(id), on: id == isocast.proto.text(rows[i], parts[2], first) }) }
         }
         "change" => return change_choices(m, rest)
+        "zoom" => return zoom_choices(m, rest)
+        "beam" => return beam_choices(m, rest)
         "slides" => {
             let now = slide_change(look_up(m.raw, "sources@${rest.split("/")[0]}"))
             for (label, id) in [("Cut", "cut"), ("Fade", "fade")] { out.push(Choice { label: label.clone(), value: js(id), on: id == isocast.proto.text(now, "kind", "fade") }) }
@@ -808,9 +814,8 @@ pub fn editor_update(mut m: Model, mut out: Vec<Cmd>, move msg: EdMsg) {
         .DropSource(id) => drop_source(mut m, mut out, id)
         .Snap(to) => { commit_typing(mut m, mut out); snap(mut m, mut out, to) }
         .ScreenPick(id) => request_screen_pick(mut m, mut out, id)
-        .Versions => { m.sheet = .History; m.ed.failed = ""; versions(mut m, mut out) }
+        .Versions => open_history(mut m, mut out)
         .Takes => { m.sheet = .Takes; m.ed.failed = ""; cut_seen(mut m); wonder(mut m, mut out, "list_projects", jo([("limit", jn(50u64))])) }
-        .Restore(id) => { if m.mode is .Demo { m.note = "The sample show has no engine to do that" } else if !editing(m) { m.redo_ids.clear(); m.undid = false; call(mut m, mut out, "history_restore", jo([("version", js(id))])) } }
         .Reveal(path) => out.push(.Reveal(path))
         .Plugin(at) => {
             m.ed.plugin = if m.ed.plugin == at { "" } else { at }
@@ -828,6 +833,7 @@ pub fn editor_update(mut m: Model, mut out: Vec<Cmd>, move msg: EdMsg) {
             learn(mut m, "vst3_params", merge(now, jo([("params", ja(rows))])))
             ask_plugin(mut m, mut out, "vst3_set_param", jo([("param_id", jn(id)), ("value", jn(value.to_f64()))]))
         }
+        .Pan { id, at, commit } => slide_balance(mut m, mut out, id, at, commit)
         .Slide { to, at, commit } => {
             if !m.typing.is_empty() { commit_typing(mut m, mut out) }
             let held = m.ed.slide == to
@@ -855,8 +861,6 @@ priv fn ask_plugin(mut m: Model, mut out: Vec<Cmd>, method: str, more: std.json.
     let i = std.num.parse_u64(parts[1]) ?? return
     if i < rows.len() && isocast.proto.text(rows[i], "kind", "") == "vst3" { call(mut m, mut out, method, merge(jo([("source", js(parts[0])), ("filter", js(filter_key(rows[i])))]), more)) }
 }
-
-pub fn versions(mut m: Model, mut out: Vec<Cmd>) { wonder(mut m, mut out, "history_list", jo([("limit", jn(if m.sheet is .History { 50u64 } else { 2u64 }))])) }
 
 // The Add sheet.
 
@@ -1135,6 +1139,7 @@ priv fn source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.jso
         "tone" => side_row(mut v, p, "tone", "Frequency") { mut v => number(m, mut v, p, "n", isocast.proto.get(row, "frequency"), 60.0, "Hz", "edit:$at/frequency") }
         _ => {}
     }
+    zoom_rows(m, mut v, p, id)
 }
 
 priv const SNAPS: [(str, Icon, str); 6] = [("fill", Icon.Expand, "Fill the canvas"), ("tl", Icon.NorthWest, "Top left"), ("tr", Icon.NorthEast, "Top right"),
@@ -1163,9 +1168,10 @@ priv fn place_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
     }
     side_row(mut v, p, "snap", "Move to") { mut v => for (to, sign, label) in SNAPS { symbol(mut v, p, to, sign, p.dim, .Ed(.Snap(to.clone()))); v.describe_label(label) } }
     side_row(mut v, p, "fit", "Fit") { mut v => let now = isocast.proto.text(it, "fit", "stretch"); pop(mut v, p, "pick", name_in(FITS, now, now), SIDE_PICK, "edit:$item/fit") }
+    let cut = crop_of(m, id).json()
     for (key, label, one, two) in [("crop", "Crop", "left", "right"), ("crop-more", "", "top", "bottom")] {
         side_row(mut v, p, key, label) { mut v =>
-            for side in [one.clone(), two.clone()] { pair(m, mut v, p, side, whole(isocast.proto.get(isocast.proto.get(it, "crop"), side).as_f64() ?? 0.0), side, "crop:$id/$side") }
+            for side in [one.clone(), two.clone()] { pair(m, mut v, p, side, isocast.proto.get(cut, side), side, "crop:$id/$side") }
         }
     }
     let turn = look_up(it, "style/transform")
@@ -1239,6 +1245,7 @@ priv fn sound_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json
         for (name, way) in MONITORS { if way == now { label = name.clone() } }
         pop(mut v, p, "pick", label, 140.0, "edit:$at/monitor")
     }
+    timing_rows(m, mut v, p, id)
     side_name(mut v, p, "fx", "Audio filters")
     let rows = filters_of(m, id)
     for i in 0..rows.len() {
@@ -1315,41 +1322,12 @@ pub fn ago(then_ms: u64, now_ms: u64) -> str {
 }
 
 priv fn when(v: std.json.Value, now_ms: u64) -> str {
-    let at = isocast.proto.text(v, "at", isocast.proto.text(v, "timestamp", ""))
+    let at = isocast.proto.text(v, "at", isocast.proto.text(v, "timestamp", isocast.proto.text(v, "started_at", "")))
     if (try std.time.parse_rfc3339(at)) is .Ok(t) { ago((std.num.max(t.ns, 0) / 1000000).to_u64(), now_ms) } else { "" }
 }
 
 priv const LIST_W: f32 = 640.0
 priv const LIST_H: f32 = 480.0
-
-priv fn history_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    tray(mut v, p, LIST_W, .Fixed { pt: LIST_H }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v =>
-            fill_text(mut v, "t", "History", heading(), p.ink)
-            button(mut v, p, "undo", "Undo", .Plain, .Hug, 24.0, can_undo(m), .Undo)
-            button(mut v, p, "redo", "Redo", .Plain, .Hug, 24.0, can_redo(m), .Redo)
-            symbol(mut v, p, "close", .Close, p.dim, .Close)
-            v.describe_label("Close")
-        }
-        hairline(mut v, "line", p.line)
-        let all = rows_of(m.told("history_list"), "versions")
-        v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-            if all.is_empty() { v.row("none", ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => fill_text(mut v, "t", if asked(m, "history_list") { "Looking…" } else { "No changes yet" }, body(), p.dim) } }
-            for i in 0..all.len() {
-                let x = all[i]
-                let st = row_fill(mut v, p, v.scope_id().index(i), "hot$i", false)
-                v.row_ix(i, ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, gap: GAP, pad: ui.Insets { left: 16.0, right: PAD }, style: st }) { mut v =>
-                    let name = isocast.proto.text(x, "name", "")
-                    one_line(mut v, "what", if name.is_empty() { isocast.proto.text(x, "message", "Change") } else { name }, 380.0, body(), p.ink)
-                    aside(mut v, "when", when(x, m.now_ms), 110.0, body(), p.dim)
-                    v.row("do", ui.Box { w: .Fixed { pt: 74.0 }, justify: .End }) { mut v =>
-                        if i == 0 { say(mut v, "now", "Current", body(), p.dim) } else { button(mut v, p, "back", "Restore", .Quiet, .Hug, 24.0, m.ready() && !editing(m), .Ed(.Restore(isocast.proto.text(x, "id", "")))) }
-                    }
-                }
-            }
-        }
-    }
-}
 
 priv fn takes_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
     tray(mut v, p, LIST_W, .Fixed { pt: LIST_H }) { mut v =>
@@ -1415,6 +1393,8 @@ test "every kind of source adds to the scene with a patch the engine takes" {
         if !text.is_empty() { let _ = update(mut m, .Form(.Typed { to: "add:text", text: text.clone() })) }
         let _ = update(mut m, .Ed(.Typed))
         assert m.sheet is .None && m.ed.failed.is_empty() && sound_show(m, was) && rows_of(m.raw, "sources").len() == rows_of(was, "sources").len() + 1
+        // One engine has no place for an item without a box.
+        assert sound_only(kind) || look_up(m.raw, "scenes@${m.edited()}/items@${m.source_sel}/rect").is_object()
     }
 }
 

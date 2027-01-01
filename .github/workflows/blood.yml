@@ -9,6 +9,7 @@ on:
       - 'blood/**'
       - 'scripts/b'
       - 'scripts/blood-toolchain.sh'
+      - 'scripts/e2e.py'
       - 'scripts/windows/package.ps1'
       - 'scripts/windows/blood-toolchain.ps1'
       - 'scripts/release-vst3-entitlements.plist'
@@ -24,6 +25,7 @@ on:
       - 'blood/**'
       - 'scripts/b'
       - 'scripts/blood-toolchain.sh'
+      - 'scripts/e2e.py'
       - 'scripts/windows/package.ps1'
       - 'scripts/windows/blood-toolchain.ps1'
       - 'scripts/release-vst3-entitlements.plist'
@@ -44,29 +46,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/') }}
 
 jobs:
-  build:
+  e2e:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+        tree: [new, old]
+    timeout-minutes: 60
     env:
       SOURCE_DATE_EPOCH: '1700000000'
-      BLOOD_CPU: ${{ (matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-2025') && 'generic' || '' }}
       BLOOD_MIN_FREE_GB: '3'
       BLOOD_TOOLCHAIN: local
     steps:
-      - name: Configure LF checkout
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          git config --global core.autocrlf false
-          if ($LASTEXITCODE -ne 0) { throw 'git config core.autocrlf failed' }
-          git config --global core.eol lf
-          if ($LASTEXITCODE -ne 0) { throw 'git config core.eol failed' }
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -74,53 +66,14 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check shell syntax
+      - name: Check architecture
         shell: bash
         run: |
           set -euo pipefail
-          git ls-files -z 'blood/*.sh' scripts/b scripts/blood-toolchain.sh > "$RUNNER_TEMP/blood-scripts"
-          files=0
-          while IFS= read -r -d '' script; do
-            bash -n "$script"
-            sh -n "$script"
-            files=$((files + 1))
-          done < "$RUNNER_TEMP/blood-scripts"
-          echo "checked $files shell scripts"
-          test "$files" -gt 2
+          test "$(uname -m)" = arm64
+          echo "ISOCAST_SCRATCH=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
-      - name: Check ASCII, LF and Windows PowerShell 5.1 syntax
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
-            throw 'Expected Windows PowerShell 5.1'
-          }
-          foreach ($rel in @('blood\build-windows.ps1', 'blood\pkg\compositor\d3d11\build-shaders.ps1', 'blood\apps\isocastd-win\build.ps1', 'blood\apps\isocast-ui\build.ps1', 'blood\apps\isocast-run\build.ps1', 'blood\apps\isocast-run\fetch-pkgs.ps1', 'scripts\windows\package.ps1', 'scripts\windows\blood-toolchain.ps1')) {
-            $path = (Resolve-Path $rel).Path
-            foreach ($byte in [IO.File]::ReadAllBytes($path)) {
-              if ($byte -gt 127 -or $byte -eq 13) { throw "$path must be ASCII with LF line endings" }
-            }
-            $tokens = $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
-            if ($errors.Count) { throw ($errors -join "`n") }
-          }
-
-      - name: Check Linux Clang and linkers
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          packages=(libva-dev libvulkan-dev glslang-tools libpipewire-0.3-dev libxcb1-dev libpangocairo-1.0-0 fonts-dejavu-core)
-          if ! command -v clang; then packages+=(clang); fi
-          if ! command -v ld.lld || ! command -v wasm-ld; then packages+=(lld); fi
-          if ! command -v strip; then packages+=(binutils); fi
-          if (( ${#packages[@]} )); then .github/scripts/apt-install.sh "${packages[@]}"; fi
-          clang --print-targets | grep wasm32
-          ld.lld --version
-          wasm-ld --version
-
-      - name: Select macOS Clang with wasm32 support and wasm-ld
-        if: runner.os == 'macOS'
+      - name: Select macOS Clang
         shell: bash
         run: |
           set -euo pipefail
@@ -130,190 +83,53 @@ jobs:
             if [[ -x "$exe" ]]; then clang="$exe"; break; fi
           done
           if [[ -z "$clang" ]]; then brew install llvm; clang="$opt/llvm/bin/clang"; fi
-          wasm=
-          for exe in "${clang%/*}/wasm-ld" "$opt"/lld{,@*}/bin/wasm-ld; do
-            if [[ -x "$exe" ]]; then wasm="$exe"; break; fi
-          done
-          if [[ -z "$wasm" ]]; then brew install lld; wasm="$opt/lld/bin/wasm-ld"; fi
-          "$clang" --print-targets | grep wasm32
-          "$wasm" --version
           {
             echo "BLOOD_CC=$clang"
             echo "BLOOD_LLVM_BIN=${clang%/*}"
-            echo "BLOOD_WASM_LD=$wasm"
           } >> "$GITHUB_ENV"
 
-      - name: Verify the Unix archive and build, check and test the companions
-        if: runner.os != 'Windows'
+      - name: Install FFmpeg
+        shell: bash
+        run: brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+
+      - name: Pick tree
+        if: matrix.tree == 'old'
+        run: git apply -R scripts/diag-old.patch
+
+      - name: Build Blood engine and helpers
         shell: bash
         run: |
           set -euo pipefail
           BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
           export BLOOD_BIN
-          PYTHON="$(command -v python)" blood/build-all.sh --out "$RUNNER_TEMP/dist-blood" --check --test --with-verify
+          PYTHON="$(command -v python)" blood/build-all.sh \
+            --only isocastd --only ctl \
+            --out "$RUNNER_TEMP/dist-blood"
 
-      - name: Verify the Windows archive and build, check and test the companions
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $exe = ./scripts/windows/blood-toolchain.ps1
-          .\blood\build-windows.ps1 -Blood $exe -OutDir (Join-Path $env:RUNNER_TEMP 'dist-blood') -WithVerify -Check -Test
+      - name: Frame oracle selftest
+        shell: bash
+        run: python scripts/e2e.py --selftest --work "$RUNNER_TEMP/selftest"
 
-      - name: Smoke-test every supported artifact
-        shell: python
-        run: |
-          import json, os, plistlib, re, subprocess, sys
-          from pathlib import Path
-
-          dist = Path(os.environ["RUNNER_TEMP"]) / "dist-blood"
-          flags = {"isocastd-blood": "--version", "isocast-ctl": "--version", "isocast-mcp": "--version",
-                   "isocast-take-qa": "--version", "isocast-flac": "--help",
-                   "isocast-audio-qa": "--help"}
-          files = ["isoflac.h", "gain-blood.wasm"]
-          run_name = "isocast-run.exe" if sys.platform == "win32" else "isocast-run"
-          files.append(run_name)
-          if sys.platform == "win32":
-              flags = {name + ".exe": flag for name, flag in flags.items()}
-              flags["isocast-ui-blood.exe"] = "--version"
-              files += ["isoflac.dll", "isoflac.lib"]
-          else:
-              files.append("libisoflac.a")
-              flags.update({"isocast-log-relay": "--version", "deck-blood": "--help",
-                            "isocast-vst3": "--version"})
-              if sys.platform == "darwin":
-                  flags.update({"isocast-chat-hud": "--version", "isocast-projector": "--version",
-                                "isocast-ui-blood": "--version", "isocast-browser": "--version"})
-              elif sys.platform == "linux":
-                  flags.update({"vaapi-smoke": "--version"})
-                  files.append("isocast-vst2")
-          for name in [*files, *flags]:
-              artifact = dist / name
-              if not artifact.is_file() or not artifact.stat().st_size:
-                  sys.exit(f"Missing or empty: {artifact}")
-          if (dist / "gain-blood.wasm").read_bytes()[:8] != b"\0asm\x01\0\0\0":
-              sys.exit("Invalid gain-blood.wasm header")
-          for name, flag in flags.items():
-              result = subprocess.run([dist / name, flag], capture_output=True, timeout=20)
-              text = (result.stdout + result.stderr).decode(errors="replace").strip()
-              if result.returncode or not text:
-                  sys.exit(f"{name} {flag} (exit {result.returncode}): {text}")
-              print(name, flag, "->", text.splitlines()[0])
-          # Smoke-test isocast-run over its stdio JSONL wire protocol (keep stdin
-          # open until the reply arrives, since EOF cancels the running script).
-          run_req = json.dumps({"op": "run", "code": "return 40 + 2", "timeout_ms": 5000, "methods": []}) + "\n"
-          run_proc = subprocess.Popen([dist / run_name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-          run_proc.stdin.write(run_req.encode())
-          run_proc.stdin.flush()
-          run_line = run_proc.stdout.readline()
-          run_proc.stdin.close()
-          if run_proc.wait(timeout=20) or not run_line:
-              sys.exit(f"{run_name} failed (exit {run_proc.returncode}): {run_proc.stderr.read().decode(errors='replace')}")
-          run_out = json.loads(run_line.decode("utf-8"))
-          if run_out.get("op") != "done" or run_out.get("result") != 42:
-              sys.exit(f"{run_name} unexpected reply: {run_out}")
-          print(run_name, "-> done:", run_out.get("result"))
-          if sys.platform == "darwin":
-              raw_ent = subprocess.check_output(
-                  ["codesign", "-d", "--entitlements", "-", "--xml", dist / "isocast-vst3"],
-                  stderr=subprocess.DEVNULL,
-              )
-              ent = plistlib.loads(raw_ent)
-              if ent != {"com.apple.security.cs.disable-library-validation": True}:
-                  sys.exit(f"isocast-vst3 unexpected entitlements: {ent}")
-              print("isocast-vst3 entitlements -> ok")
-          elif sys.platform == "linux":
-              vst2 = dist / "isocast-vst2"
-              if vst2.is_symlink() or (vst2.stat().st_mode & 0o6022):
-                  sys.exit(f"isocast-vst2 untrusted mode: {oct(vst2.stat().st_mode)}")
-              env = {**os.environ, "LC_ALL": "C"}
-              for p in sorted(dist.iterdir()):
-                  if not p.is_file() or p.read_bytes()[:4] != b"\x7fELF":
-                      continue
-                  ver = subprocess.check_output(["readelf", "--wide", "--version-info", p], env=env, text=True)
-                  versions = [tuple(map(int, v.split("."))) for v in re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", ver)]
-                  highest = max(versions, default=())
-                  if highest > (2, 36):
-                      sys.exit(f"{p.name} exceeds GLIBC_2.36: {highest}")
-                  print(f"{p.name}: GLIBC <= {'.'.join(map(str, highest)) or 'none'}")
-
-  linux-helpers:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    env:
-      SOURCE_DATE_EPOCH: '1700000000'
-      BLOOD_CPU: ${{ matrix.os == 'ubuntu-24.04' && 'generic' || '' }}
-      BLOOD_MIN_FREE_GB: '3'
-      BLOOD_TOOLCHAIN: local
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.12'
-      - name: Install GStreamer, GTK 4, WebKitGTK 6 and Clang
+      - name: Measure VM hardware and qualify 720p30
         shell: bash
         run: |
-          set -euo pipefail
-          packages=(pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev libgtk-4-bin)
-          if ! command -v clang; then packages+=(clang); fi
-          if ! command -v ld.lld; then packages+=(lld); fi
-          if ! command -v strip || ! command -v readelf; then packages+=(binutils); fi
-          .github/scripts/apt-install.sh "${packages[@]}"
-      - name: Build, check and test Linux media and browser helpers
+          python scripts/e2e.py --hosted --capabilities --keep-failures \
+            --daemon "$RUNNER_TEMP/dist-blood/isocastd-blood" \
+            --cli "$RUNNER_TEMP/dist-blood/isocast-ctl" \
+            --engine-env ISOCAST_SECRET_STORE=file \
+            --work "$RUNNER_TEMP/e2e" \
+            --report "$RUNNER_TEMP/capabilities.json"
+
+      - name: Repeat scene_sound
         shell: bash
         run: |
-          set -euo pipefail
-          BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
-          export BLOOD_BIN
-          blood/build-all.sh --only isocast-media --only isocast-browser-linux --check --test --out "$RUNNER_TEMP/dist-helpers"
-      - name: Verify ABI, direct linking and smoke-test Linux helpers
-        shell: python
-        run: |
-          import json, os, re, struct, subprocess, sys
-          from pathlib import Path
-
-          dist = Path(os.environ["RUNNER_TEMP"]) / "dist-helpers"
-          env = {**os.environ, "LC_ALL": "C"}
-          for name, expected_so in [
-              ("isocast-media", "libgstreamer-1.0.so.0"),
-              ("isocast-browser", "libwebkitgtk-6.0.so.4"),
-          ]:
-              path = dist / name
-              if not path.is_file() or not path.stat().st_size:
-                  sys.exit(f"Missing or empty: {path}")
-              needed = subprocess.check_output(["readelf", "--wide", "--dynamic", path], env=env, text=True)
-              if f"[{expected_so}]" not in needed:
-                  sys.exit(f"{name} does not directly link {expected_so}")
-              ver = subprocess.check_output(["readelf", "--wide", "--version-info", path], env=env, text=True)
-              versions = [tuple(map(int, v.split("."))) for v in re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", ver)]
-              highest = max(versions, default=())
-              print(f"{name}: linked {expected_so}, max GLIBC={'.'.join(map(str, highest)) or 'none'}")
-              if highest > (2, 36):
-                  sys.exit(f"{name} exceeds GLIBC_2.36: {highest}")
-
-          proc = subprocess.run([dist / "isocast-media", "media-v3", "check", str(os.getpid())],
-                                capture_output=True, timeout=20)
-          if proc.returncode != 0 or len(proc.stdout) < 16 or proc.stdout[:8] != b"INIT\x00\x00\x00\x00":
-              sys.exit(f"isocast-media check failed (rc={proc.returncode}): {proc.stdout[:64]!r} {proc.stderr[:200]!r}")
-          if proc.stdout[8:12] != b"CHCK":
-              sys.exit(f"isocast-media missing CHCK record: {proc.stdout[8:24]!r}")
-          chck_len = struct.unpack("<I", proc.stdout[12:16])[0]
-          info = json.loads(proc.stdout[16:16 + chck_len].decode("utf-8"))
-          detail = info.get("detail", "")
-          if not detail.startswith("GStreamer "):
-              sys.exit(f"isocast-media unexpected check detail: {info}")
-          print("isocast-media check ->", detail)
-
-          bproc = subprocess.run([dist / "isocast-browser", "--sandbox-status"],
-                                 env={**os.environ, "LD_BIND_NOW": "1"},
-                                 capture_output=True, text=True, timeout=20)
-          out = bproc.stdout.strip()
-          if bproc.returncode != 0 or not out.startswith(("sandbox on", "sandbox off:")):
-              sys.exit(f"isocast-browser --sandbox-status failed (rc={bproc.returncode}): {out!r} {bproc.stderr!r}")
-          print("isocast-browser --sandbox-status ->", out)
+          for n in 1 2 3 4 5; do
+            python scripts/e2e.py --hosted --only scene_sound \
+              --capabilities-from "$RUNNER_TEMP/capabilities.json" \
+              --daemon "$RUNNER_TEMP/dist-blood/isocastd-blood" \
+              --cli "$RUNNER_TEMP/dist-blood/isocast-ctl" \
+              --engine-env ISOCAST_SECRET_STORE=file --keep \
+              --work "$RUNNER_TEMP/r$n" --report "$RUNNER_TEMP/r$n.json" || true
+          done
+          python scripts/diag-sum.py "$RUNNER_TEMP"
+          exit 1

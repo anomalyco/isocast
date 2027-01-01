@@ -21,67 +21,63 @@ pub enum IoStep {
     Failed
 }
 
-pub fn fd_connect_unix(path: str) -> i32 needs { std.os.Libc } {
-    try {
-        let fd = std.os.unix_connect_nonblocking(path)?
-        std.os.into_raw(move fd)
-    } catch {
-        std.os.Errno { .. } => -1
-    }
+/// Connects to the local isocastd IPC endpoint (Unix socket on POSIX, named pipe on Windows).
+pub fn fd_connect_unix(path: str) -> i32 needs { ProjHost } {
+    ProjHost.ipc_connect(path)
 }
 
-pub fn fd_close(raw: i32) needs { std.os.Libc } {
+pub fn fd_close(raw: i32) needs { ProjHost } {
     if raw >= 0 {
-        std.os.close_quiet(std.os.from_raw(raw))
+        ProjHost.ipc_close(raw)
     }
 }
 
 /// Reads up to `max_bytes` into `into` without exceeding `into`'s spare space
-/// when the caller passes `cap - len`.
-pub fn fd_read_some(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.os.Libc } {
+/// when the caller passes `cap - len`. Stack-staged for zero heap allocations.
+pub fn fd_read_some(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { ProjHost } {
     if max_bytes == 0 { return .Blocked }
-    let f = std.os.from_raw(raw)
-    let res: IoStep = loop (tries: u64 = 0) {
-        let step: Option<IoStep> = try {
-            let n = into.read_from_fd_upto(f, max_bytes)?
-            .Some(if n == 0 { .Eof } else { .Moved(n) })
-        } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EAGAIN { .Some(.Blocked) }
-                else if code == std.os.EINTR && tries < 4 { .None }
-                else { .Some(.Failed) }
-            }
-        }
-        if step is .Some(s) { break s }
-        continue(tries + 1)
+    let tmp = [0u8; 4096]
+    let want = if max_bytes < 4096 { max_bytes } else { 4096 }
+    let r = ProjHost.ipc_read(raw, mut tmp[0..want])
+    if r > 0 {
+        let n = r.to_u64()
+        into.push_bytes(tmp[0..n])
+        return .Moved(n)
     }
-    let _ = std.os.into_raw(move f)
-    res
+    if r == 0 { return .Eof }
+    if r == -1 { return .Blocked }
+    .Failed
 }
 
-/// Writes `outbox` to `raw` until empty or `EAGAIN`, consuming written bytes.
-/// Updates `kqueue` write interest only when `watching_write` transitions.
-pub fn fd_flush(tag: u32, raw: i32, mut outbox: std.bytes.Bytes, mut watching_write: bool) -> bool needs { std.os.Libc, MacHost } {
+/// Reads up to `max_bytes` from controller `stdin` into `into`.
+pub fn stdin_read_some(mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { ProjHost } {
+    if max_bytes == 0 { return .Blocked }
+    let tmp = [0u8; 4096]
+    let want = if max_bytes < 4096 { max_bytes } else { 4096 }
+    let r = ProjHost.stdin_read(mut tmp[0..want])
+    if r > 0 {
+        let n = r.to_u64()
+        into.push_bytes(tmp[0..n])
+        return .Moved(n)
+    }
+    if r == 0 { return .Eof }
+    if r == -1 { return .Blocked }
+    .Failed
+}
+
+/// Writes `outbox` to `raw` until empty or would-block, consuming written bytes.
+/// Updates write interest only when `watching_write` transitions.
+pub fn fd_flush(tag: u32, raw: i32, mut outbox: std.bytes.Bytes, mut watching_write: bool) -> bool needs { ProjHost } {
     if raw < 0 { return false }
     let total = outbox.len()
     let at: u64 = 0
     let ok = true
     while at < total {
         let slice = outbox.view_range(at, total)
-        let r: i64 = try {
-            std.os.Libc.write(raw, slice)?
-        } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EAGAIN { -2 }
-                else if code == std.os.EINTR { -3 }
-                else { -1 }
-            }
-        }
+        let r = ProjHost.ipc_write(raw, slice)
         if r > 0 {
             at += r.to_u64()
-        } else if r == -3 {
-            continue
-        } else if r == -2 {
+        } else if r == -1 {
             break
         } else {
             ok = false
@@ -93,7 +89,7 @@ pub fn fd_flush(tag: u32, raw: i32, mut outbox: std.bytes.Bytes, mut watching_wr
     let need_w = !outbox.is_empty()
     if need_w != watching_write {
         watching_write = need_w
-        let _ = MacHost.watch_fd(tag, raw, 1, if need_w { 1 } else { 0 })
+        let _ = ProjHost.watch_fd(tag, raw, 1, if need_w { 1 } else { 0 })
     }
     true
 }
@@ -151,6 +147,7 @@ pub struct Feed {
     pub fallback_target: str = ""
     pub is_program: bool = false
     pub is_atlas: bool = false
+    pub is_rgba: bool = false
     pub has_cover_tags: bool = false
     pub atlas_refused: bool = false
     pub want_w: u32 = 960
@@ -222,27 +219,27 @@ priv fn Feed.ensure_buffers(mut f: Feed) {
     }
 }
 
-priv fn Feed.release_all_handles(mut f: Feed) needs { MacHost } {
+priv fn Feed.release_all_handles(mut f: Feed) needs { ProjHost } {
     if f.has_staged && f.staged.owns_handle {
-        MacHost.surface_release(f.staged.handle)
+        ProjHost.surface_release(f.staged.handle)
     }
     f.has_staged = false
     f.staged = HeldSlot {}
     f.staged_time_ns = 0
     if f.has_showing && f.showing.owns_handle {
-        MacHost.surface_release(f.showing.handle)
+        ProjHost.surface_release(f.showing.handle)
     }
     f.has_showing = false
     f.showing = HeldSlot {}
     for i in 0..f.retired.len() {
         if f.retired[i].owns_handle {
-            MacHost.surface_release(f.retired[i].handle)
+            ProjHost.surface_release(f.retired[i].handle)
         }
     }
     f.retired.clear()
     for i in 0..f.ring_slots.to_u64() {
         if f.ring_handles[i] != 0 {
-            MacHost.surface_release(f.ring_handles[i])
+            ProjHost.surface_release(f.ring_handles[i])
             f.ring_handles[i] = 0
         }
     }
@@ -252,9 +249,9 @@ priv fn Feed.release_all_handles(mut f: Feed) needs { MacHost } {
     f.withdrawn_at_ns = 0
 }
 
-pub fn Feed.close(mut f: Feed, clear_layer: bool) needs { std.os.Libc, MacHost } {
+pub fn Feed.close(mut f: Feed, clear_layer: bool) needs { ProjHost } {
     if f.fd >= 0 {
-        MacHost.unwatch_fd(f.tile_idx)
+        ProjHost.unwatch_fd(f.tile_idx)
         fd_close(f.fd)
         f.fd = -1
     }
@@ -262,7 +259,7 @@ pub fn Feed.close(mut f: Feed, clear_layer: bool) needs { std.os.Libc, MacHost }
     f.inbox.clear()
     f.outbox.clear()
     if clear_layer {
-        MacHost.tile_set_surface(f.tile_idx, 0)
+        ProjHost.tile_set_surface(f.tile_idx, 0)
     }
     f.release_all_handles()
     f.phase = .Idle
@@ -272,19 +269,19 @@ pub fn Feed.close(mut f: Feed, clear_layer: bool) needs { std.os.Libc, MacHost }
     f.reap_delay_ms = 25
 }
 
-pub fn Feed.set_message(mut f: Feed, msg: str) needs { MacHost } {
+pub fn Feed.set_message(mut f: Feed, msg: str) needs { ProjHost } {
     if msg.is_empty() {
         if f.has_message {
-            MacHost.tile_set_message(f.tile_idx, "")
+            ProjHost.tile_set_message(f.tile_idx, "")
             f.has_message = false
         }
         return
     }
-    MacHost.tile_set_message(f.tile_idx, msg)
+    ProjHost.tile_set_message(f.tile_idx, msg)
     f.has_message = true
 }
 
-pub fn Feed.fail_backoff(mut f: Feed, reason: str, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.fail_backoff(mut f: Feed, reason: str, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     let was_conn = f.ever_connected
     f.close(true)
     if was_conn { stats.reconnects += 1 }
@@ -295,7 +292,7 @@ pub fn Feed.fail_backoff(mut f: Feed, reason: str, now_ns: u64, mut stats: Stats
     f.set_message(reason)
 }
 
-pub fn Feed.connect(mut f: Feed, socket: str, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.connect(mut f: Feed, socket: str, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if f.target.is_empty() { return }
     f.ensure_buffers()
     let raw = fd_connect_unix(socket)
@@ -306,8 +303,9 @@ pub fn Feed.connect(mut f: Feed, socket: str, now_ns: u64, mut stats: Stats) nee
     f.fd = raw
     f.watching_write = false
     f.inbox.clear()
+    f.is_rgba = false
     f.outbox.clear()
-    if MacHost.watch_fd(f.tile_idx, raw, 1, 0) == 0 {
+    if ProjHost.watch_fd(f.tile_idx, raw, 1, 0) == 0 {
         f.fail_backoff("Could not watch socket", now_ns, mut stats)
         return
     }
@@ -324,7 +322,7 @@ pub fn Feed.connect(mut f: Feed, socket: str, now_ns: u64, mut stats: Stats) nee
     }
 }
 
-pub fn Feed.send_want_updates(mut f: Feed, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.send_want_updates(mut f: Feed, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if !(f.phase is .Streaming) || f.fd < 0 { return }
     let w = if f.want_w < 16 { 16 } else { f.want_w }
     let h = if f.want_h < 16 { 16 } else { f.want_h }
@@ -346,9 +344,13 @@ pub fn Feed.send_want_updates(mut f: Feed, now_ns: u64, mut stats: Stats) needs 
     }
 }
 
-priv fn Feed.install_ring(mut f: Feed, rm: RingMsg, update_aspect: bool, now_ns: u64, mut stats: Stats) -> bool needs { std.os.Libc, MacHost } {
+priv fn Feed.install_ring(mut f: Feed, rm: RingMsg, update_aspect: bool, now_ns: u64, mut stats: Stats) -> bool needs { ProjHost } {
     let cs: u32 = if rm.color_space >= 0 { rm.color_space.to_u32() } else { f.stream_cs }
-    let rc = MacHost.surface_fetch_ring(
+    f.fetch_meta[0] = rm.width
+    f.fetch_meta[1] = rm.height
+    f.fetch_meta[2] = if f.is_rgba { FMT_RGBA } else { FMT_BGRA }
+    f.fetch_meta[3] = if f.fd >= 0 { f.fd.to_u32() } else { 0u32 }
+    let rc = ProjHost.surface_fetch_ring(
         f.service,
         rm.token,
         rm.slots,
@@ -393,7 +395,7 @@ priv fn Feed.install_ring(mut f: Feed, rm: RingMsg, update_aspect: bool, now_ns:
                 }
             }
         }
-        if !kept { MacHost.surface_release(h) }
+        if !kept { ProjHost.surface_release(h) }
     }
     for k in 0..rm.slots.to_u64() {
         f.ring_handles[k] = f.fetch_handles[k]
@@ -412,17 +414,17 @@ priv fn Feed.install_ring(mut f: Feed, rm: RingMsg, update_aspect: bool, now_ns:
     stats.last_ring_fmt = f.ring_fmt
     stats.ring_event_pending = true
     if update_aspect && f.ring_w > 0 && f.ring_h > 0 {
-        MacHost.tile_set_aspect(f.tile_idx, f.ring_w.to_f64() / f.ring_h.to_f64())
+        ProjHost.tile_set_aspect(f.tile_idx, f.ring_w.to_f64() / f.ring_h.to_f64())
     }
     true
 }
 
 /// Drops any staged frame that was never committed, releasing its slot immediately.
-pub fn Feed.discard_staged(mut f: Feed, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.discard_staged(mut f: Feed, mut stats: Stats) needs { ProjHost } {
     if !f.has_staged { return }
     encode_release(mut f.outbox, f.staged.generation, f.staged.slot)
     stats.frames_released += 1
-    if f.staged.owns_handle { MacHost.surface_release(f.staged.handle) }
+    if f.staged.owns_handle { ProjHost.surface_release(f.staged.handle) }
     f.has_staged = false
     f.staged = HeldSlot {}
     f.staged_time_ns = 0
@@ -434,7 +436,7 @@ pub fn Feed.discard_staged(mut f: Feed, mut stats: Stats) needs { std.os.Libc, M
 /// Stages the newest frame without touching CALayer yet, so multiview can
 /// commit several tiles in one CATransaction. Any superseded staged slot was
 /// never assigned to a CALayer and is released immediately.
-priv fn Feed.stage_frame(mut f: Feed, fm: FrameMsg, cover_on: bool, proj_mode: ProjMode, mut stats: Stats) needs { MacHost } {
+priv fn Feed.stage_frame(mut f: Feed, fm: FrameMsg, cover_on: bool, proj_mode: ProjMode, mut stats: Stats) needs { ProjHost } {
     if fm.generation != f.ring_gen || fm.slot >= f.ring_slots {
         encode_release(mut f.outbox, fm.generation, fm.slot)
         stats.frames_released += 1
@@ -466,7 +468,7 @@ priv fn Feed.stage_frame(mut f: Feed, fm: FrameMsg, cover_on: bool, proj_mode: P
         encode_release(mut f.outbox, f.staged.generation, f.staged.slot)
         stats.frames_released += 1
         stats.frames_skipped += 1
-        if f.staged.owns_handle { MacHost.surface_release(f.staged.handle) }
+        if f.staged.owns_handle { ProjHost.surface_release(f.staged.handle) }
     }
     f.staged = HeldSlot {
         generation: fm.generation,
@@ -482,7 +484,7 @@ priv fn Feed.stage_frame(mut f: Feed, fm: FrameMsg, cover_on: bool, proj_mode: P
 
 /// Assigns the staged frame to `f`'s CALayer, retiring the prior displayed
 /// slot with `PENDING_SEQ` (caller must commit and call `stamp_commit`).
-pub fn Feed.flush_staged(mut f: Feed, now_ns: u64, mut stats: Stats) -> bool needs { std.os.Libc, MacHost } {
+pub fn Feed.flush_staged(mut f: Feed, now_ns: u64, mut stats: Stats) -> bool needs { ProjHost } {
     if !f.has_staged || f.fd < 0 { return false }
     let next = f.staged
     let time_ns = f.staged_time_ns
@@ -491,7 +493,7 @@ pub fn Feed.flush_staged(mut f: Feed, now_ns: u64, mut stats: Stats) -> bool nee
     f.staged_time_ns = 0
     if f.has_showing {
         if f.retired.len() >= MAX_RETIRED {
-            if next.owns_handle { MacHost.surface_release(next.handle) }
+            if next.owns_handle { ProjHost.surface_release(next.handle) }
             // Never release a possibly-in-use slot early; reset stream cleanly.
             f.fail_backoff("Surface retirement queue full", now_ns, mut stats)
             return false
@@ -501,7 +503,7 @@ pub fn Feed.flush_staged(mut f: Feed, now_ns: u64, mut stats: Stats) -> bool nee
         prev.retired_at_ns = now_ns
         f.retired.push(prev)
     }
-    MacHost.tile_set_surface(f.tile_idx, next.handle)
+    ProjHost.tile_set_surface(f.tile_idx, next.handle)
     f.showing = next
     f.has_showing = true
     f.reap_delay_ms = f.base_reap_ms()
@@ -542,7 +544,7 @@ pub fn atlas_contents_rect(r: NormRect, ring_w: u32, ring_h: u32) -> NormRect {
 
 /// Presents a single-ring multiview atlas surface across every populated tile
 /// using exact pixel-aligned `contentsRect` slices.
-pub fn Feed.flush_staged_atlas(mut f: Feed, plans: [TilePlan], now_ns: u64, mut stats: Stats) -> bool needs { std.os.Libc, MacHost } {
+pub fn Feed.flush_staged_atlas(mut f: Feed, plans: [TilePlan], now_ns: u64, mut stats: Stats) -> bool needs { ProjHost } {
     if !f.has_staged || f.fd < 0 { return false }
     let next = f.staged
     let time_ns = f.staged_time_ns
@@ -551,7 +553,7 @@ pub fn Feed.flush_staged_atlas(mut f: Feed, plans: [TilePlan], now_ns: u64, mut 
     f.staged_time_ns = 0
     if f.has_showing {
         if f.retired.len() >= MAX_RETIRED {
-            if next.owns_handle { MacHost.surface_release(next.handle) }
+            if next.owns_handle { ProjHost.surface_release(next.handle) }
             f.fail_backoff("Surface retirement queue full", now_ns, mut stats)
             return false
         }
@@ -563,10 +565,10 @@ pub fn Feed.flush_staged_atlas(mut f: Feed, plans: [TilePlan], now_ns: u64, mut 
     for i in 0..plans.len() {
         let p = plans[i]
         if (p.role is .Empty) || p.target.is_empty() {
-            MacHost.tile_set_surface(i.to_u32(), 0)
+            ProjHost.tile_set_surface(i.to_u32(), 0)
         } else {
             let uv = atlas_contents_rect(p.rect, f.ring_w, f.ring_h)
-            MacHost.tile_set_surface_rect(i.to_u32(), next.handle, uv.x, uv.y, uv.w, uv.h)
+            ProjHost.tile_set_surface_rect(i.to_u32(), next.handle, uv.x, uv.y, uv.w, uv.h)
         }
     }
     f.showing = next
@@ -600,7 +602,7 @@ pub struct FeedReadOpts {
     pub mode: ProjMode = .Live
 }
 
-pub fn Feed.on_readable(mut f: Feed, opts: FeedReadOpts, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.on_readable(mut f: Feed, opts: FeedReadOpts, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if f.fd < 0 { return }
     let reads: u64 = 0
     while reads < 16 && f.fd >= 0 {
@@ -632,6 +634,7 @@ pub fn Feed.on_readable(mut f: Feed, opts: FeedReadOpts, now_ns: u64, mut stats:
                     .Ok(info) => {
                         f.service = info.service
                         f.stream_cs = if info.color_space >= 0 { info.color_space.to_u32() } else { f.default_cs }
+                        f.is_rgba = info.is_rgba
                         f.is_atlas = info.atlas
                         f.has_cover_tags = info.cover_tags || info.atlas
                         f.atlas_refused = false
@@ -710,7 +713,7 @@ pub fn Feed.on_readable(mut f: Feed, opts: FeedReadOpts, now_ns: u64, mut stats:
     }
 }
 
-pub fn Feed.on_writable(mut f: Feed, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.on_writable(mut f: Feed, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if f.fd < 0 { return }
     if !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
         f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
@@ -728,7 +731,7 @@ pub fn Feed.stamp_commit(mut f: Feed, seq: u64) {
 /// Releases retired slots only after their replacement transaction has been
 /// committed AND flushed by Core Animation AND WindowServer no longer holds
 /// the IOSurface (`IOSurfaceIsInUse == 0`).
-pub fn Feed.reap_retired(mut f: Feed, committed_seq: u64, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.reap_retired(mut f: Feed, committed_seq: u64, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if f.retired.is_empty() || f.fd < 0 { return }
     let i: u64 = 0
     let freed_any = false
@@ -736,10 +739,10 @@ pub fn Feed.reap_retired(mut f: Feed, committed_seq: u64, now_ns: u64, mut stats
     while i < f.retired.len() {
         let e = f.retired[i]
         if e.replace_seq != PENDING_SEQ && committed_seq >= e.replace_seq {
-            if MacHost.surface_in_use(e.handle) == 0 {
+            if ProjHost.surface_in_use(e.handle) == 0 {
                 encode_release(mut f.outbox, e.generation, e.slot)
                 stats.frames_released += 1
-                if e.owns_handle { MacHost.surface_release(e.handle) }
+                if e.owns_handle { ProjHost.surface_release(e.handle) }
                 let last = f.retired.len() - 1
                 if i < last { f.retired[i] = f.retired[last] }
                 let _ = f.retired.pop() ?? HeldSlot {}
@@ -774,11 +777,11 @@ priv fn Feed.base_reap_ms(f: Feed) -> u64 {
 /// True when WindowServer still holds an already-replaced, already-committed
 /// IOSurface past `min_age_ns` (macOS 27 WindowServer caches one prior
 /// CALayer IOSurface for ~1 s after window open or idle-to-active transitions).
-pub fn Feed.has_pinned_retired(f: Feed, committed_seq: u64, now_ns: u64, min_age_ns: u64) -> bool needs { MacHost } {
+pub fn Feed.has_pinned_retired(f: Feed, committed_seq: u64, now_ns: u64, min_age_ns: u64) -> bool needs { ProjHost } {
     for i in 0..f.retired.len() {
         let e = f.retired[i]
         if e.replace_seq != PENDING_SEQ && committed_seq >= e.replace_seq && now_ns >= e.retired_at_ns + min_age_ns {
-            if MacHost.surface_in_use(e.handle) != 0 { return true }
+            if ProjHost.surface_in_use(e.handle) != 0 { return true }
         }
     }
     false
@@ -811,7 +814,7 @@ pub fn Feed.reap_wait_ms(f: Feed, cover_urgent: bool) -> i32 {
     f.reap_delay_ms.to_i32()
 }
 
-pub fn Feed.tick(mut f: Feed, socket: str, paused: bool, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+pub fn Feed.tick(mut f: Feed, socket: str, paused: bool, now_ns: u64, mut stats: Stats) needs { ProjHost } {
     if paused || f.target.is_empty() { return }
     if f.phase is .Idle {
         f.connect(socket, now_ns, mut stats)
@@ -827,7 +830,7 @@ pub fn Feed.tick(mut f: Feed, socket: str, paused: bool, now_ns: u64, mut stats:
 }
 
 test "stage_frame rejects pre-cover frames under Cover and stale live frames under Blackout/Clear" {
-    provide { MacHost } {
+    provide { ProjHost } {
         let f = Feed.new(0, 4, CS_SRGB)
         f.ensure_buffers()
         f.ring_gen = 7

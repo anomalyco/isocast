@@ -43,6 +43,7 @@ priv struct Server {
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
+    stinger_probed: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(), stinger_rev: u64 = 0,
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
     link: Option<Uplink> = .None, key: secrets.Secret, pins: CredentialPins = CredentialPins {}, incident: Option<isocast.proto.Incident> = .None,
@@ -258,21 +259,13 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
             .StopStream => { s.demand.broadcast = false; s.demand.live = false },
             .SwitchScene { preview, transition, .. } => {
                 if !preview {
-                    let kind = isocast.proto.text(transition, "kind", "cut")
-                    let ms = if kind == "fade" || kind == "slide" || kind == "move" || kind == "luma_wipe" || kind == "keyframes" { std.num.min(60000u64, isocast.proto.number(transition, "duration_ms", 300)) } else { 0u64 }
-                    s.demand.changed = if s.scene_tick > 0 { s.scene_tick } else { ticks() }
-                    s.demand.duration_ticks = (mediatime.TICKS_PER_SEC/1000).to_i64()*ms.to_i64()
-                    s.demand.steps = std.num.min(1000u64, isocast.proto.number(isocast.proto.get(transition, "easing"), "steps", 0))
-                    s.demand.slide = kind == "slide" || (kind == "keyframes" && isocast.proto.text(transition, "enter", "") == "slide-in-right")
-                    s.demand.moving = kind == "move"
-                    s.demand.ease = easing(isocast.proto.get(transition, "easing"))
-                    s.demand.stagger = (std.num.min(60000u64, isocast.proto.number(transition, "stagger_ms", 0))*141120).to_i64()
-                    s.demand.wipe = kind == "luma_wipe"
-                    s.demand.freeze_before = isocast.proto.flag(transition, "freeze_before", false)
+                    apply_transition_demand(mut s.demand, transition, s.ctl.setup, s.cfg, s.scene_tick, s.stinger_probed)
                 }
             },
             .SetCover(c) => {
                 s.demand.covered = c.on
+                s.demand.tr = TransitionSpec {}
+                s.demand.duration_ticks = 0
                 s.demand.cover_time = 0.0
                 privacy_cut(mut s)
                 if s.ctl.session is .Some(take) && !take.manifest.covers.is_empty() {
@@ -1198,6 +1191,13 @@ priv fn dispatch_request(
     let before_bindings_raw = s.ctl.setup.raw.clone()
     let before_bindings_col = s.book.collection.clone()
     let before_grants = s.binding_grants.clone()
+    if req.method == "switch_scene" || req.method == "take" {
+        if (try prepare_switch_transition(s, caller, mut req)) is .Err(e) {
+            if hotkey { return .Failed(e) }
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+            return .Handled { replied: true }
+        }
+    }
     let out = isocast.control.Outcome { reply: .Immediate("") }
     let canvas = isocast.proto.text(req.params, "canvas", "main")
     if req.method == "take" && canvas == "vertical" {

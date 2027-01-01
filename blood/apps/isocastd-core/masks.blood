@@ -233,12 +233,26 @@ priv fn scaling_pass(f: std.json.Value, size: [u32; 2]) -> Option<compositor.Fil
 
 priv fn nested(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: str,
     box: compositor.Rect, slot: u64, opacity: f32, live: Vec<LivePicture>, clips: Vec<Clip>, view: View, limit: u64) {
+    nested_depth(mut scene, setup, name, box, slot, opacity, live, clips, view, limit, [], [], 0)
+}
+
+priv fn nested_depth(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: str,
+    box: compositor.Rect, slot: u64, opacity: f32, live: Vec<LivePicture>, clips: Vec<Clip>, view: View, limit: u64,
+    visited_sources: [str], visited_scenes: [str], depth: u32) {
+    if depth >= isocast.proto.MAX_MASK_DEPTH || (visited_scenes.any { s => s == name }) { return }
     let at = setup.scenes.find_index { v => v.id == name } ?? return
+    let next_scenes: Vec<str> = [s.clone() for s in visited_scenes]
+    next_scenes.push(name.clone())
     let sx = box.width.to_f64()/setup.canvas.width.to_f64()
     let sy = box.height.to_f64()/setup.canvas.height.to_f64()
     for row in 0..setup.scenes[at].items.len() {
         let it = setup.scenes[at].items[row]
         if !it.visible || it.w <= 0.0 || it.h <= 0.0 { continue }
+        if scene.visits >= isocast.proto.MAX_LAYOUT_NODES {
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            return
+        }
+        scene.visits += 1
         if scene.layers.len() >= limit {
             scene.truncated_layers = scene.truncated_layers.saturating_add(1)
             break
@@ -248,14 +262,19 @@ priv fn nested(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: st
         let base = compositor.Rect.new(box.x+(x*sx).to_f32(), box.y+(y*sy).to_f32(), (it.w*sx).to_f32(), (it.h*sy).to_f32())
         let rect = transformed_box(it, base)
         if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 { continue }
+        if !it.scene.is_empty() { continue }
         for src in setup.sources {
             if src.id == it.source {
                 let start = scene.layers.len()
                 let scale = std.num.min(rect.width.to_f64()/it.w, rect.height.to_f64()/it.h)
-                raw_layer(mut scene, setup, src, rect, slot, opacity*it.opacity.to_f32(), (scale*it.corner_radius).to_f32(), live, clips)
-                let spec = item_placement(setup, at, "", row, setup.scenes[at].items.len(), it)
-                place_picture(mut scene, start, it, src, base, rect, item_transform(it), .Normal, spec,
-                    view_time(setup, src.id, slot, view, live))
+                add_layer_depth(mut scene, setup, src, rect, slot, opacity*it.opacity.to_f32(),
+                    (scale*it.corner_radius).to_f32(), live, clips, view, limit,
+                    visited_sources, next_scenes.view_of(), depth + 1)
+                if scene.layers.len() > start {
+                    let spec = item_placement(setup, at, "", row, setup.scenes[at].items.len(), it)
+                    place_picture_ctx(mut scene, start, it, src, base, rect, item_transform(it), .Normal, spec,
+                        view_time(setup, src.id, slot, view, live), view, clips)
+                }
             }
         }
     }
@@ -263,31 +282,66 @@ priv fn nested(mut scene: compositor.Scene, setup: isocast.proto.Setup, name: st
 
 priv fn add_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
     rect: compositor.Rect, index: u64, opacity: f32, radius: f32, live: Vec<LivePicture>, clips: Vec<Clip>, limit: u64) {
+    add_layer_depth(mut scene, setup, src, rect, index, opacity, radius, live, clips,
+        View { width: src.width, height: src.height }, limit, [], [], 0)
+}
+
+priv fn add_layer_depth(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
+    rect: compositor.Rect, index: u64, opacity: f32, radius: f32, live: Vec<LivePicture>, clips: Vec<Clip>,
+    view: View, limit: u64, visited_sources: [str], visited_scenes: [str], depth: u32) {
     if scene.layers.len() >= limit {
         scene.truncated_layers = scene.truncated_layers.saturating_add(1)
         return
     }
+    if depth >= isocast.proto.MAX_MASK_DEPTH || (visited_sources.any { s => s == src.id }) { return }
+    let sm_count = 0u32
+    let sm_row = std.json.Value.Null
     for f in isocast.proto.items(src.filters) {
         if !isocast.proto.flag(f, "enabled", true) { continue }
-        let kind = isocast.proto.text(f, "kind", "")
-        if kind != "source_mask" { continue }
-        // A white fill multiplied by a grayscale mask over black is the
-        // mask itself. An unavailable mask is transparent, even if inverted.
+        if isocast.proto.text(f, "kind", "") == "source_mask" {
+            sm_count += 1
+            sm_row = f.clone()
+        }
+    }
+    if sm_count > 1 { return }
+    if sm_count == 1 {
+        // Only solid-color subjects can evaluate source_mask directly via the matte
+        // channel pass; other subjects fail closed (hidden) in both top-level and
+        // nested scenes. Always sample only the requested channel and keep the
+        // subject's RGB so the matte's colors never show through.
         if src.kind != "color" && src.kind != "solid" { return }
         let fill = solid(setup, src.id)
-        if fill.r != 1.0 || fill.g != 1.0 || fill.b != 1.0 || isocast.proto.flag(f, "invert", false) { return }
-        let matte = isocast.proto.text(f, "mask_scene", "")
+        let channel = source_matte_channel(sm_row)
+        let threshold = effect_number(sm_row, "threshold", 0.0, 1.0, 0.5)
+        let softness = effect_number(sm_row, "softness", 0.0, 1.0, 1.0)
+        let invert = isocast.proto.flag(sm_row, "invert", false)
+        let mask_fit = isocast.proto.text(sm_row, "fit", "stretch")
+        let next_sources: Vec<str> = [s.clone() for s in visited_sources]
+        next_sources.push(src.id.clone())
+        let matte = isocast.proto.text(sm_row, "mask_scene", "")
         if !matte.is_empty() {
-            nested(mut scene, setup, matte, rect, index, opacity, live, clips, View { width: src.width, height: src.height }, limit)
+            if invert || threshold - softness * 0.5 < 0.0 { return }
+            let mstart = scene.layers.len()
+            let mview = View {
+                width: src.width, height: src.height,
+                slot: view.slot, starts: view.starts.clone(),
+                time_ns: view.time_ns, still: view.still,
+            }
+            nested_depth(mut scene, setup, matte, rect, index, opacity, live, clips, mview, limit,
+                next_sources.view_of(), visited_scenes, depth + 1)
+            apply_source_matte_layers(mut scene, mstart, [src.width, src.height],
+                channel, threshold, softness, false, fill)
         } else {
-            let name = isocast.proto.text(f, "mask_source", "")
+            let name = isocast.proto.text(sm_row, "mask_source", "")
             for mask in setup.sources {
                 if mask.id == name && filter_problem(mask, live.any { v => v.id == mask.id && too_large([v.surface.width, v.surface.height]) }) == 0 {
-                    if scene.layers.len() >= limit {
-                        scene.truncated_layers = scene.truncated_layers.saturating_add(1)
-                        return
-                    }
-                    raw_layer(mut scene, setup, mask, rect, index, opacity, radius, live, clips)
+                    let mstart = scene.layers.len()
+                    add_layer_depth(mut scene, setup, mask, rect, index, opacity, radius, live, clips, view, limit,
+                        next_sources.view_of(), visited_scenes, depth + 1)
+                    apply_mask_source_filters(mut scene, mstart, src, mask, mask_fit,
+                        view_time(setup, mask.id, index, view, live), view, clips)
+                    apply_source_matte_layers(mut scene, mstart, [src.width, src.height],
+                        channel, threshold, softness, invert, fill)
                 }
             }
         }
@@ -427,7 +481,7 @@ test "program, secondary and filtered feed use first draw across recording and C
 test "enabled skipped filters end mask runs; unavailable masks fail closed with a reason" {
     let setup = isocast.proto.parse_setup(r##"{"canvas":{"width":100,"height":100,"fps":30},
         "sources":[{"id":"a","kind":"color","color":"#fff","filters":[{"kind":"shape_mask"},
-            {"kind":"sharpen"},{"kind":"shape_mask","combine":"add"},{"kind":"sharpen","enabled":false},
+            {"kind":"shader"},{"kind":"shape_mask","combine":"add"},{"kind":"shader","enabled":false},
             {"kind":"shape_mask","combine":"add"}]},
             {"id":"b","kind":"color","color":"#fff","filters":[{"kind":"image_mask"}]},
             {"id":"c","kind":"color","color":"#fff","filters":[{"kind":"gradient_mask"}]},
@@ -438,14 +492,14 @@ test "enabled skipped filters end mask runs; unavailable masks fail closed with 
     let pic = compose(setup, Demand {}, 0, view, [], [])
     let out = compositor.OutputSpec.new(1, 100, 100, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
     let p = compositor.plan(pic, [out], 1, .None, compositor.BackendCaps.apple_metal())?
-    assert p.layers.len() == 2 && p.layers[0].passes.len() == 4
+    assert p.layers.len() == 3 && p.layers[0].passes.len() == 4
     assert p.stages[2].op.head[0] == 4.0 && p.stages[3].base == p.stages[2].target && p.stages[4].base == p.stages[3].base
     let feeds = Vec.new_linear<VideoFeed>()
     provide { capture.Capture.Disabled } {
         defer close_feeds(move feeds)
         filter_inputs(mut feeds, setup)
         assert feeds[0].filters.pending.changes.get_cloned("b") == .Some(IMAGE_MASK_HIDDEN)
-        assert feeds[0].filters.pending.changes.get_cloned("c") == .Some(GRADIENT_MASK_HIDDEN)
+        assert feeds[0].filters.pending.changes.get_cloned("c").is_none()
         assert feeds[0].filters.pending.changes.get_cloned("e") == .Some(FILTER_TOO_LARGE)
         assert input_problem(IMAGE_MASK_HIDDEN).contains("image_mask")
         assert input_problem(GRADIENT_MASK_HIDDEN).contains("gradient_mask")

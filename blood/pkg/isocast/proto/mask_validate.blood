@@ -1,0 +1,184 @@
+namespace isocast.proto
+
+pub const MAX_MASK_DEPTH: u32 = 16
+
+priv fn is_video_source_kind(kind: str) -> bool {
+    !(kind is "microphone" | "system_audio" | "application_audio" | "tone")
+}
+
+priv fn collect_scene_sources(s: Setup, raw_scenes: [std.json.Value], scene_id: str,
+    mut seen_scenes: std.BTreeSet<str>, mut out: Vec<str>) {
+    if !seen_scenes.insert(scene_id.clone()) { return }
+    let idx = s.scenes.find_index { row => row.id == scene_id } ?? return
+    if idx >= raw_scenes.len() { return }
+    let row = raw_scenes[idx]
+    collect_item_sources(s, raw_scenes, get(row, "items"), 0, mut seen_scenes, mut out)
+}
+
+priv fn collect_item_sources(s: Setup, raw_scenes: [std.json.Value], rows: std.json.Value, depth: u32,
+    mut seen_scenes: std.BTreeSet<str>, mut out: Vec<str>) {
+    if depth >= 64 { return }
+    for row in items(rows) {
+        if !flag(row, "visible", true) { continue }
+        let src_id = text(row, "source", "")
+        if !src_id.is_empty() && !out.contains(src_id) { out.push(src_id) }
+        let nested = text(row, "scene", "")
+        if !nested.is_empty() {
+            collect_scene_sources(s, raw_scenes, nested, mut seen_scenes, mut out)
+        }
+        let kids = get(row, "children")
+        if kids.is_array() {
+            collect_item_sources(s, raw_scenes, kids, depth + 1, mut seen_scenes, mut out)
+        }
+    }
+}
+
+priv fn source_mask_deps(s: Setup, raw_scenes: [std.json.Value], id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx = s.sources.find_index { row => row.id == id } ?? return out
+    for f in items(s.sources[idx].filters) {
+        if !flag(f, "enabled", true) || text(f, "kind", "") != "source_mask" { continue }
+        let ms = text(f, "mask_source", "")
+        let msc = text(f, "mask_scene", "")
+        if !ms.is_empty() && msc.is_empty() {
+            if (s.sources.any { row => row.id == ms }) && !out.contains(ms) { out.push(ms) }
+        } else if !msc.is_empty() && ms.is_empty() {
+            let seen = std.BTreeSet.new<str>()
+            collect_scene_sources(s, raw_scenes, msc, mut seen, mut out)
+        }
+    }
+    out
+}
+
+/// How many masks deep `id` reaches, or None if the starting source needs itself.
+priv fn mask_chain_depth(s: Setup, raw_scenes: [std.json.Value], id: str,
+    mut path: Vec<str>, mut known: std.BTreeMap<str, u32>) -> Option<u32> {
+    if !path.is_empty() && path[0] == id { return .None }
+    if path.len() > MAX_MASK_DEPTH.to_u64() || path.contains(id) { return .Some(0u32) }
+    if known.get_cloned(id) is .Some(d) { return .Some(d) }
+    path.push(id.clone())
+    let deepest = 0u32
+    for next in source_mask_deps(s, raw_scenes, id) {
+        let sub = mask_chain_depth(s, raw_scenes, next, mut path, mut known) ?? {
+            path.truncate(path.len().saturating_sub(1))
+            return .None
+        }
+        if sub + 1 > deepest { deepest = sub + 1 }
+    }
+    path.truncate(path.len().saturating_sub(1))
+    known.insert(id.clone(), deepest)
+    .Some(deepest)
+}
+
+/// Check that source_mask references name valid video sources or scenes and
+/// contain no mask cycles or chains deeper than MAX_MASK_DEPTH (16).
+priv fn validate_mask_refs(mut out: Vec<Problem>, s: Setup) {
+    let raw_scenes = items(get(s.raw, "scenes"))
+    let video_ids = std.BTreeSet.new<str>()
+    for src in s.sources {
+        if is_video_source_kind(src.kind) { let _ = video_ids.insert(src.id.clone()) }
+    }
+    let scene_ids = std.BTreeSet.new<str>()
+    for sc in s.scenes { let _ = scene_ids.insert(sc.id.clone()) }
+    for src in s.sources {
+        let filters = items(src.filters)
+        let chain_checked = false
+        let chain_depth: Option<u32> = .Some(0u32)
+        for j in 0..filters.len() {
+            let f = filters[j]
+            if text(f, "kind", "") != "source_mask" { continue }
+            let path = "sources.${src.id}.filters[$j]"
+            let ms = text(f, "mask_source", "")
+            let msc = text(f, "mask_scene", "")
+            if !ms.is_empty() && !msc.is_empty() {
+                issue(mut out, path, "give mask_source or mask_scene, not both")
+                continue
+            }
+            if !ms.is_empty() {
+                if ms == src.id {
+                    issue(mut out, "$path.mask_source", "a source can't mask itself; name another source")
+                    continue
+                }
+                if !video_ids.contains(ms) {
+                    issue(mut out, "$path.mask_source", "$ms is not a video source")
+                    continue
+                }
+            } else if !msc.is_empty() {
+                if !scene_ids.contains(msc) {
+                    issue(mut out, "$path.mask_scene", "$msc is not a scene")
+                    continue
+                }
+            } else {
+                continue
+            }
+            if !flag(f, "enabled", true) { continue }
+            if !chain_checked {
+                let stack: Vec<str> = []
+                let known = std.BTreeMap.new<str, u32>()
+                chain_depth = mask_chain_depth(s, raw_scenes, src.id, mut stack, mut known)
+                chain_checked = true
+            }
+            let field = if !ms.is_empty() { "mask_source" } else { "mask_scene" }
+            match chain_depth {
+                .Some(n) => {
+                    if n > MAX_MASK_DEPTH {
+                        issue(mut out, "$path.$field",
+                            "masks reach more than ${MAX_MASK_DEPTH} deep from ${src.id}; mask with fewer steps")
+                    }
+                },
+                .None => {
+                    issue(mut out, "$path.$field",
+                        "the mask shows ${src.id} itself (through its own picture or another mask); mask with something that doesn't show it")
+                },
+            }
+        }
+    }
+}
+
+test "validate rejects self-masks, mask_scene self-cycles, mutual cycles and chains over 16 deep" {
+    let base_hdr = r#"{"version":1,"name":"m","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"#
+    // 1. White fill in scene s with mask_scene: s (direct scene cycle).
+    let sc_cyc = parse_setup(
+        "$base_hdr\"sources\":[{\"id\":\"fill\",\"kind\":\"color\",\"color\":\"#fff\",\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"s\"}]}],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"fill\"}]}]}"
+    )?
+    let p_sc = validate(sc_cyc)
+    assert p_sc.any { p => p.path == "sources.fill.filters[0].mask_scene" && p.message.contains("itself") }
+
+    // 2. Self-mask and mutual 2-source cycle.
+    let self_m = parse_setup(
+        "$base_hdr\"sources\":[{\"id\":\"a\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"a\"}]}],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"a\"}]}]}"
+    )?
+    assert validate(self_m).any { p => p.path == "sources.a.filters[0].mask_source" && p.message.contains("itself") }
+
+    let mut_m = parse_setup(
+        "$base_hdr\"sources\":[{\"id\":\"a\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"b\"}]},{\"id\":\"b\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"a\"}]}],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"a\"}]}]}"
+    )?
+    let p_mut = validate(mut_m)
+    assert p_mut.any { p => p.path == "sources.a.filters[0].mask_source" }
+    assert p_mut.any { p => p.path == "sources.b.filters[0].mask_source" }
+
+    // 3. Chain of 16 passes; chain of 17 fails.
+    let src16 = "[{\"id\":\"m0\",\"kind\":\"color\"}"
+    for i in 1u32..17u32 {
+        src16.push(",{\"id\":\"m$i\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"m${i - 1}\"}]}")
+    }
+    let ok16 = parse_setup("$base_hdr\"sources\":$src16],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"m16\"}]}]}")?
+    assert validate(ok16).is_empty()
+
+    let src17 = "$src16,{\"id\":\"m17\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"m16\"}]}]"
+    let bad17 = parse_setup("$base_hdr\"sources\":$src17,\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"m17\"}]}]}")?
+    assert validate(bad17).any { p => p.path == "sources.m17.filters[0].mask_source" && p.message.contains("16") }
+
+    // 4. Hidden items and extra-canvas-only cycles match Rust (accepted); application is video, application_audio is not.
+    let hidden_ok = parse_setup(
+        "$base_hdr\"sources\":[{\"id\":\"fill\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"s\"}]}],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"fill\",\"visible\":false}]}]}"
+    )?
+    assert validate(hidden_ok).is_empty()
+
+    let vert_ok = parse_setup(
+        "$base_hdr\"vertical\":{\"width\":180,\"height\":320,\"fps\":30},\"sources\":[{\"id\":\"fill\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"s\"}]},{\"id\":\"bg\",\"kind\":\"color\"}],\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"bg\"}],\"vertical\":{\"items\":[{\"source\":\"fill\"}]}}]}"
+    )?
+    assert validate(vert_ok).is_empty()
+
+    assert is_video_source_kind("application") && !is_video_source_kind("application_audio")
+}

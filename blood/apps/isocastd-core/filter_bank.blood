@@ -1,0 +1,498 @@
+/// Background filter asset bank (`image_mask` + `.cube`/`.png` LUTs) running on
+/// `picture_worker` and staged via `Host.still_stage` / `Host.still_bind`
+/// (native bind slots 32..63 on bank 19200) for zero per-frame GPU re-upload.
+namespace isocastd_core
+
+priv const MAX_FILTER_ASSET_SLOTS: u64 = 32
+priv const FILTER_BIND_BASE: u64 = 32
+
+priv struct FilterAssetSlot {
+    lut: bool = false,
+    path: str = "",
+    raw_paths: Vec<str> = [],
+    seq: u64 = 0,
+    ready: bool = false,
+    failed: bool = false,
+    in_flight: bool = false,
+    needs_send: bool = false,
+    fail_reason: str = "",
+    still_id: u64 = 0,
+    bound_still_id: u64 = 0,
+    bound_token: frame.Token = frame.Token.new(0, 0, 0),
+    width: u32 = 0,
+    height: u32 = 0,
+    lut_size: u32 = 0,
+    lut_cols: u32 = 0,
+    domain_min: [f32; 3] = [0.0; 3],
+    domain_max: [f32; 3] = [1.0; 3],
+    // Previous asset kept drawing while a replacement path for the same filter decodes off-RT.
+    fallback_still_id: u64 = 0,
+    fallback_width: u32 = 0,
+    fallback_height: u32 = 0,
+    fallback_lut_size: u32 = 0,
+    fallback_lut_cols: u32 = 0,
+    fallback_domain_min: [f32; 3] = [0.0; 3],
+    fallback_domain_max: [f32; 3] = [1.0; 3],
+}
+
+priv struct FilterSourceWatch {
+    source_id: str,
+    lut: bool,
+    resolved_path: str,
+    over_limit: bool = false,
+}
+
+priv struct FilterOwnerPath {
+    source_id: str,
+    filter_idx: u64,
+    lut: bool,
+    path: str,
+}
+
+priv fn drop_filter_fallback(mut s: FilterAssetSlot) needs { Host } {
+    if s.fallback_still_id != 0 {
+        Host.still_drop(s.fallback_still_id)
+        s.fallback_still_id = 0
+    }
+    s.fallback_width = 0
+    s.fallback_height = 0
+    s.fallback_lut_size = 0
+    s.fallback_lut_cols = 0
+    s.fallback_domain_min = [0.0; 3]
+    s.fallback_domain_max = [1.0; 3]
+}
+
+priv fn drop_filter_slot(mut s: FilterAssetSlot, slot_idx: u64) needs { Host } {
+    let dummy_w = 0u32
+    let dummy_h = 0u32
+    if s.bound_still_id != 0 {
+        let _ = Host.still_bind((FILTER_BIND_BASE + slot_idx).to_u32(), 0u64, 0u64, mut dummy_w, mut dummy_h)
+        s.bound_still_id = 0
+        s.bound_token = frame.Token.new(0, 0, 0)
+    }
+    if s.still_id != 0 {
+        Host.still_drop(s.still_id)
+        s.still_id = 0
+    }
+    drop_filter_fallback(mut s)
+    s.lut = false
+    s.path = ""
+    s.raw_paths.clear()
+    s.ready = false
+    s.failed = false
+    s.in_flight = false
+    s.needs_send = false
+    s.fail_reason = ""
+    s.width = 0
+    s.height = 0
+    s.lut_size = 0
+    s.lut_cols = 0
+    s.domain_min = [0.0; 3]
+    s.domain_max = [1.0; 3]
+}
+
+priv fn close_filter_assets(mut bank: PictureBank) needs { Host } {
+    for i in 0..bank.filter_slots.len() {
+        drop_filter_slot(mut bank.filter_slots[i], i)
+    }
+    bank.filter_slots.clear()
+    bank.filter_watch.clear()
+    bank.filter_owners.clear()
+}
+
+priv fn try_send_filter_slot(mut s: FilterAssetSlot, idx: u64, reqs: std.sync.Channel<PictureReq>) {
+    let req = PictureReq.FilterAsset { slot: idx, seq: s.seq, lut: s.lut, path: s.path.clone() }
+    if reqs.try_send(move req).is_ok() {
+        s.in_flight = true
+        s.needs_send = false
+    } else {
+        s.needs_send = true
+    }
+}
+
+priv fn queue_filter_mask_state(mut bank: PictureBank, id: str, state: u32) {
+    if state == FILTER_RESTORED {
+        if bank.filter_mask_sent.contains(id) { bank.filter_mask_changes.insert(id.clone(), FILTER_RESTORED) }
+        else { let _ = bank.filter_mask_changes.remove(id) }
+    } else if bank.filter_mask_sent.get_cloned(id) != .Some(state) {
+        bank.filter_mask_changes.insert(id.clone(), state)
+    }
+}
+
+/// Reconcile `image_mask` hidden/restored notices and deduplicated `lut` warnings.
+priv fn reconcile_filter_notices(mut bank: PictureBank) {
+    let mask_sources: Vec<str> = []
+    for w in bank.filter_watch {
+        if !w.lut && !mask_sources.contains(w.source_id) { mask_sources.push(w.source_id.clone()) }
+    }
+    for sid in mask_sources {
+        let broken = false
+        let waiting = false
+        for w in bank.filter_watch {
+            if w.lut || w.source_id != sid { continue }
+            if w.resolved_path.is_empty() || w.over_limit {
+                broken = true
+                break
+            }
+            if (bank.filter_slots.find_index { s => !s.path.is_empty() && !s.lut && s.path == w.resolved_path }) is .Some(si) {
+                if bank.filter_slots[si].failed { broken = true; break }
+                if bank.filter_slots[si].in_flight || bank.filter_slots[si].needs_send || !bank.filter_slots[si].ready {
+                    waiting = true
+                }
+            } else {
+                broken = true
+                break
+            }
+        }
+        if broken {
+            queue_filter_mask_state(mut bank, sid, IMAGE_MASK_HIDDEN)
+        } else if !waiting {
+            queue_filter_mask_state(mut bank, sid, FILTER_RESTORED)
+        }
+    }
+    for (id, _) in bank.filter_mask_sent.entries_cloned() {
+        if !mask_sources.contains(id) {
+            queue_filter_mask_state(mut bank, id, FILTER_RESTORED)
+        }
+    }
+    for w in bank.filter_watch {
+        if !w.lut { continue }
+        if w.resolved_path.is_empty() {
+            push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped (invalid or unsupported LUT path)"))
+        } else if w.over_limit {
+            push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped (all 32 filter asset slots are in use)"))
+        } else if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut && s.path == w.resolved_path }) is .Some(si) {
+            if bank.filter_slots[si].failed {
+                let why = if bank.filter_slots[si].fail_reason.is_empty() { "could not open or decode LUT" } else { bank.filter_slots[si].fail_reason.clone() }
+                push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped ($why)"))
+            }
+        }
+    }
+}
+
+/// Synchronize active `image_mask` and `lut` assets against `setup`.
+/// Runs on startup, setup edits and snapshot input switches; never performs disk I/O or decoding.
+priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Setup, cfg: Settings)
+    needs { Host } {
+    if bank.filter_slots.is_empty() {
+        for _ in 0..MAX_FILTER_ASSET_SLOTS { bank.filter_slots.push(FilterAssetSlot {}) }
+    }
+    let used = referenced_source_ids(setup)
+    let wanted_unique: Vec<(bool, str)> = []
+    let wanted_raws: Vec<Vec<str>> = []
+    let watch: Vec<FilterSourceWatch> = []
+    let new_owners: Vec<FilterOwnerPath> = []
+    for src in setup.sources {
+        if !used.contains(src.id) { continue }
+        let filters = isocast.proto.items(src.filters)
+        for fi in 0..filters.len() {
+            let f = filters[fi]
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind != "image_mask" && kind != "lut" { continue }
+            let lut = kind == "lut"
+            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let resolved = filter_asset_path(raw_p, cfg, lut)
+            watch.push(FilterSourceWatch { source_id: src.id.clone(), lut, resolved_path: resolved.clone() })
+            if !resolved.is_empty() {
+                new_owners.push(FilterOwnerPath { source_id: src.id.clone(), filter_idx: fi, lut, path: resolved.clone() })
+                if (wanted_unique.find_index { u => u.0 == lut && u.1 == resolved }) is .Some(ui) {
+                    if !raw_p.is_empty() && !wanted_raws[ui].contains(raw_p) { wanted_raws[ui].push(raw_p) }
+                } else {
+                    wanted_unique.push((lut, resolved))
+                    let rlist: Vec<str> = []
+                    if !raw_p.is_empty() { rlist.push(raw_p) }
+                    wanted_raws.push(move rlist)
+                }
+            }
+        }
+    }
+
+    // Identify LUT replacements where an existing LUT changed path from old_path -> new_path
+    // and old_path is about to retire. Only LUTs keep a previous fallback while decoding;
+    // replacement image_mask paths fail closed until the new image is ready.
+    let replace_from: Vec<(bool, str, str)> = []
+    for no in new_owners {
+        for prev in bank.filter_owners {
+            if no.lut && prev.source_id == no.source_id && prev.filter_idx == no.filter_idx &&
+                prev.lut == no.lut && prev.path != no.path &&
+                !wanted_unique.contains((prev.lut, prev.path.clone())) {
+                replace_from.push((no.lut, no.path.clone(), prev.path.clone()))
+                break
+            }
+        }
+    }
+    bank.filter_owners = move new_owners
+
+    // Collect transferable retired stills before dropping retired slots.
+    let stolen: Vec<(bool, str, u64, u32, u32, u32, u32, [f32; 3], [f32; 3])> = []
+    for i in 0..bank.filter_slots.len() {
+        let sp = bank.filter_slots[i].path.clone()
+        let sl = bank.filter_slots[i].lut
+        if sp.is_empty() { continue }
+        if wanted_unique.contains((sl, sp.clone())) { continue }
+        if bank.filter_slots[i].ready && bank.filter_slots[i].still_id != 0 {
+            for r in replace_from {
+                if r.0 == sl && r.2 == sp && !(stolen.any { st => st.0 == r.0 && st.1 == r.1 }) {
+                    stolen.push((r.0, r.1.clone(), bank.filter_slots[i].still_id,
+                        bank.filter_slots[i].width, bank.filter_slots[i].height,
+                        bank.filter_slots[i].lut_size, bank.filter_slots[i].lut_cols,
+                        bank.filter_slots[i].domain_min, bank.filter_slots[i].domain_max))
+                    bank.filter_slots[i].still_id = 0
+                    break
+                }
+            }
+        }
+        bank.filter_slots[i].seq += 1
+        drop_filter_slot(mut bank.filter_slots[i], i)
+    }
+
+    for wi in 0..wanted_unique.len() {
+        let (lut, path) = wanted_unique[wi]
+        let raws = wanted_raws[wi].clone()
+        if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut == lut && s.path == path }) is .Some(ex) {
+            bank.filter_slots[ex].raw_paths = move raws
+            continue
+        }
+        let free = bank.filter_slots.find_index { s => s.path.is_empty() }
+        let .Some(idx) = free else {
+            for w in mut watch {
+                if w.lut == lut && w.resolved_path == path { w.over_limit = true }
+            }
+            continue
+        }
+        bank.filter_slots[idx].seq += 1
+        bank.filter_slots[idx].lut = lut
+        bank.filter_slots[idx].path = path.clone()
+        bank.filter_slots[idx].raw_paths = move raws
+        bank.filter_slots[idx].ready = false
+        bank.filter_slots[idx].failed = false
+        bank.filter_slots[idx].in_flight = false
+        bank.filter_slots[idx].needs_send = false
+        bank.filter_slots[idx].fail_reason = ""
+        for k in 0..stolen.len() {
+            if stolen[k].0 == lut && stolen[k].1 == path && stolen[k].2 != 0 {
+                bank.filter_slots[idx].fallback_still_id = stolen[k].2
+                bank.filter_slots[idx].fallback_width = stolen[k].3
+                bank.filter_slots[idx].fallback_height = stolen[k].4
+                bank.filter_slots[idx].fallback_lut_size = stolen[k].5
+                bank.filter_slots[idx].fallback_lut_cols = stolen[k].6
+                bank.filter_slots[idx].fallback_domain_min = stolen[k].7
+                bank.filter_slots[idx].fallback_domain_max = stolen[k].8
+                stolen[k].2 = 0
+                break
+            }
+        }
+        try_send_filter_slot(mut bank.filter_slots[idx], idx, b.pic_reqs)
+    }
+    // Drop any unclaimed stolen stills (e.g. if all 32 slots were full).
+    for st in stolen {
+        if st.2 != 0 { Host.still_drop(st.2) }
+    }
+    bank.filter_watch = move watch
+    reconcile_filter_notices(mut bank)
+}
+
+priv fn handle_filter_ok(mut bank: PictureBank, slot: u64, seq: u64, width: u32, height: u32, still_id: u64,
+    lut_size: u32, lut_cols: u32, domain_min: [f32; 3], domain_max: [f32; 3], warning: Option<str>) needs { Host } {
+    if slot >= bank.filter_slots.len() || bank.filter_slots[slot].seq != seq {
+        if still_id != 0 { Host.still_drop(still_id) }
+        return
+    }
+    bank.filter_slots[slot].in_flight = false
+    bank.filter_slots[slot].needs_send = false
+    push_picture_warning(mut bank, warning)
+    drop_filter_fallback(mut bank.filter_slots[slot])
+    if still_id == 0 {
+        bank.filter_slots[slot].ready = false
+        bank.filter_slots[slot].failed = true
+        bank.filter_slots[slot].fail_reason = "could not stage filter texture"
+        reconcile_filter_notices(mut bank)
+        return
+    }
+    if bank.filter_slots[slot].still_id != 0 { Host.still_drop(bank.filter_slots[slot].still_id) }
+    bank.filter_slots[slot].still_id = still_id
+    bank.filter_slots[slot].width = width
+    bank.filter_slots[slot].height = height
+    bank.filter_slots[slot].lut_size = lut_size
+    bank.filter_slots[slot].lut_cols = lut_cols
+    bank.filter_slots[slot].domain_min = domain_min
+    bank.filter_slots[slot].domain_max = domain_max
+    bank.filter_slots[slot].ready = true
+    bank.filter_slots[slot].failed = false
+    bank.filter_slots[slot].fail_reason = ""
+    reconcile_filter_notices(mut bank)
+}
+
+priv fn handle_filter_err(mut bank: PictureBank, slot: u64, seq: u64, reason: str) needs { Host } {
+    if slot >= bank.filter_slots.len() || bank.filter_slots[slot].seq != seq { return }
+    bank.filter_slots[slot].in_flight = false
+    bank.filter_slots[slot].needs_send = false
+    bank.filter_slots[slot].ready = false
+    bank.filter_slots[slot].failed = true
+    bank.filter_slots[slot].fail_reason = reason.clone()
+    drop_filter_fallback(mut bank.filter_slots[slot])
+    if bank.filter_slots[slot].bound_still_id != 0 {
+        let dw = 0u32
+        let dh = 0u32
+        let _ = Host.still_bind((FILTER_BIND_BASE + slot).to_u32(), 0u64, 0u64, mut dw, mut dh)
+        bank.filter_slots[slot].bound_still_id = 0
+        bank.filter_slots[slot].bound_token = frame.Token.new(0, 0, 0)
+    }
+    if bank.filter_slots[slot].still_id != 0 {
+        Host.still_drop(bank.filter_slots[slot].still_id)
+        bank.filter_slots[slot].still_id = 0
+    }
+    reconcile_filter_notices(mut bank)
+}
+
+/// Bind ready filter assets once per still_id (zero per-frame re-upload) and append
+/// them into `clips`. Also retries any `needs_send` filter requests.
+priv fn advance_filter_assets(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge) needs { Host } {
+    for i in 0..bank.filter_slots.len() {
+        if bank.filter_slots[i].path.is_empty() { continue }
+        if bank.filter_slots[i].needs_send {
+            try_send_filter_slot(mut bank.filter_slots[i], i, b.pic_reqs)
+        }
+        let use_fallback = !bank.filter_slots[i].ready && !bank.filter_slots[i].failed &&
+            bank.filter_slots[i].fallback_still_id != 0
+        let active_still = if bank.filter_slots[i].ready && !bank.filter_slots[i].failed {
+            bank.filter_slots[i].still_id
+        } else if use_fallback {
+            bank.filter_slots[i].fallback_still_id
+        } else {
+            0u64
+        }
+        if active_still == 0 { continue }
+        if bank.filter_slots[i].bound_still_id != active_still {
+            let bind_slot = (FILTER_BIND_BASE + i).to_u32()
+            let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+            let token = frame.Token.new(PICTURE_BANK_ID, bind_slot.to_u16(), gen)
+            let w = 0u32
+            let h = 0u32
+            if !Host.still_bind(bind_slot, active_still, token.bits(), mut w, mut h) { continue }
+            bank.filter_slots[i].bound_still_id = active_still
+            bank.filter_slots[i].bound_token = token
+        }
+        let asset = if use_fallback {
+            FilterAssetRef {
+                lut: bank.filter_slots[i].lut,
+                path: bank.filter_slots[i].path.clone(),
+                raw_paths: bank.filter_slots[i].raw_paths.clone(),
+                token: bank.filter_slots[i].bound_token,
+                width: bank.filter_slots[i].fallback_width,
+                height: bank.filter_slots[i].fallback_height,
+                lut_size: bank.filter_slots[i].fallback_lut_size,
+                lut_cols: bank.filter_slots[i].fallback_lut_cols,
+                domain_min: bank.filter_slots[i].fallback_domain_min,
+                domain_max: bank.filter_slots[i].fallback_domain_max,
+            }
+        } else {
+            FilterAssetRef {
+                lut: bank.filter_slots[i].lut,
+                path: bank.filter_slots[i].path.clone(),
+                raw_paths: bank.filter_slots[i].raw_paths.clone(),
+                token: bank.filter_slots[i].bound_token,
+                width: bank.filter_slots[i].width,
+                height: bank.filter_slots[i].height,
+                lut_size: bank.filter_slots[i].lut_size,
+                lut_cols: bank.filter_slots[i].lut_cols,
+                domain_min: bank.filter_slots[i].domain_min,
+                domain_max: bank.filter_slots[i].domain_max,
+            }
+        }
+        clips.push(Clip {
+            image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false,
+            filter_asset: .Some(asset),
+        })
+    }
+}
+
+priv fn report_filter_masks(b: Bridge, mut bank: PictureBank) needs { reactor.Reactor } {
+    while !bank.filter_mask_changes.is_empty() && b.notes.len() < 64 {
+        let (id, state) = bank.filter_mask_changes.pop_first() ?? break
+        input_notice(b, id, state)
+        if state == FILTER_RESTORED || state == 0 { let _ = bank.filter_mask_sent.remove(id) }
+        else { bank.filter_mask_sent.insert(id, state) }
+    }
+}
+
+/// True if any enabled `image_mask` or `lut` filter on a source in `ids` is still
+/// decoding on `picture_worker` (so snapshots wait up to `r.settle`).
+priv fn filter_assets_pending(bank: PictureBank, ids: std.BTreeSet<str>) -> bool {
+    for w in bank.filter_watch {
+        if !ids.contains(w.source_id) || w.resolved_path.is_empty() || w.over_limit { continue }
+        if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut == w.lut && s.path == w.resolved_path }) is .Some(si) {
+            if bank.filter_slots[si].in_flight || bank.filter_slots[si].needs_send { return true }
+        }
+    }
+    false
+}
+
+/// True if any source in `ids` has an enabled `image_mask` or `lut` filter.
+priv fn sources_have_filter_assets(setup: isocast.proto.Setup, ids: std.BTreeSet<str>) -> bool {
+    for src in setup.sources {
+        if !ids.contains(src.id) || !source_enabled(setup, src.id) { continue }
+        for f in isocast.proto.items(src.filters) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "image_mask" || kind == "lut" { return true }
+        }
+    }
+    false
+}
+
+test "filter_bank keeps fallback during replacement, fails closed on error, and notifies missing masks and LUTs" {
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let bank = PictureBank {}
+        defer close_pictures(mut bank)
+
+        let cfg = Settings { os: "macos", home: "/tmp", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let s1 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"a","kind":"color","filters":[{"kind":"image_mask","path":"/tmp/m1.png"}]},
+                {"id":"b","kind":"color","filters":[{"kind":"lut","path":"/tmp/bad.txt"}]},
+                {"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/l1.cube"}]}
+            ],
+            "scenes":[{"id":"main","items":[{"source":"a"},{"source":"b"},{"source":"c"}]}]}"#)?
+        sync_filter_assets(mut bank, b, s1, cfg)
+        // LUT with bad extension warns immediately.
+        assert bank.warnings.any { msg => msg.contains("b: LUT skipped") }
+        let mi = bank.filter_slots.find_index { s => !s.lut && s.path == "/tmp/m1.png" } ?? fail fault("missing m1")
+        let li = bank.filter_slots.find_index { s => s.lut && s.path == "/tmp/l1.cube" } ?? fail fault("missing l1")
+        assert bank.filter_slots[mi].in_flight && bank.filter_slots[li].in_flight
+        handle_filter_ok(mut bank, mi, bank.filter_slots[mi].seq, 64, 64, 77, 0, 0, [0.0; 3], [1.0; 3], .None)
+        handle_filter_ok(mut bank, li, bank.filter_slots[li].seq, 4, 2, 88, 2, 2, [0.0; 3], [1.0; 3], .None)
+        assert bank.filter_slots[mi].ready && bank.filter_slots[li].ready
+
+        // Replacing image_mask /tmp/m1.png -> /tmp/m2.png MUST NOT keep old mask as fallback;
+        // replacing LUT /tmp/l1.cube -> /tmp/l2.cube keeps old still_id=88 until l2 finishes.
+        let s2 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"a","kind":"color","filters":[{"kind":"image_mask","path":"/tmp/m2.png"}]},
+                {"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/l2.cube"}]}
+            ],
+            "scenes":[{"id":"main","items":[{"source":"a"},{"source":"c"}]}]}"#)?
+        sync_filter_assets(mut bank, b, s2, cfg)
+        let idx2 = bank.filter_slots.find_index { s => !s.lut && s.path == "/tmp/m2.png" } ?? fail fault("missing m2 slot")
+        let lidx2 = bank.filter_slots.find_index { s => s.lut && s.path == "/tmp/l2.cube" } ?? fail fault("missing l2 slot")
+        assert bank.filter_slots[idx2].in_flight && bank.filter_slots[idx2].fallback_still_id == 0
+        assert bank.filter_slots[lidx2].in_flight && bank.filter_slots[lidx2].fallback_still_id == 88
+
+        // When m2 fails, IMAGE_MASK_HIDDEN is queued; when l2 fails, LUT fallback drops.
+        handle_filter_err(mut bank, idx2, bank.filter_slots[idx2].seq, "could not open")
+        handle_filter_err(mut bank, lidx2, bank.filter_slots[lidx2].seq, "could not open")
+        assert bank.filter_slots[idx2].failed && bank.filter_slots[idx2].fallback_still_id == 0
+        assert bank.filter_slots[lidx2].failed && bank.filter_slots[lidx2].fallback_still_id == 0
+        assert bank.filter_mask_changes.get_cloned("a") == .Some(IMAGE_MASK_HIDDEN)
+    }
+}
