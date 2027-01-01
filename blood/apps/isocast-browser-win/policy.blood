@@ -1,0 +1,674 @@
+namespace isocast_browser_win
+
+// Virtual host mapped to a local browser source's parent folder (or, for
+// `--own`, a private folder holding only the single entry file). Using
+// `.localhost` avoids a network DNS lookup (RFC 6761) while keeping an HTTPS
+// secure context and blocking all `file://` access.
+priv const LOCAL_HOST: str = "isocast-file.localhost"
+priv const UNSUPPORTED: str = "unsupported page URL scheme (expected http, https, or file)"
+
+priv const NAV_REMOTE: u32 = 0
+priv const NAV_LOCAL_FOLDER: u32 = 1
+priv const NAV_OWN_FILE: u32 = 2
+
+priv struct Target {
+    url: str
+    has_file: bool = false
+    entry: str = ""
+    folder: str = ""
+    entry_name: str = ""
+    single_file: bool = false
+    nav_kind: u32 = NAV_REMOTE
+    warning: str = ""
+}
+
+priv fn prefix_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    a.len() == b.len() && prefix_ci(a, b)
+}
+
+priv fn suffix_at(s: str) -> u64 {
+    let q = std.bytes.find_byte(s, 0, s.len(), '?')
+    std.bytes.find_byte(s, 0, q, '#')
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let folded = std.text.ascii_lower(c)
+    if folded >= 'a' && folded <= 'f' { return .Some(folded - 'a' + 10) }
+    .None
+}
+
+priv fn percent_decode(raw: [u8]) -> Option<Vec<u8>> {
+    let bytes = Vec.with_capacity<u8>(raw.len())
+    let at = 0u64
+    while at < raw.len() {
+        let c = raw[at]
+        at += 1
+        if c == '%' {
+            if raw.len() - at < 2 { return .None }
+            c = digit(raw[at])? * 16 + digit(raw[at+1])?
+            at += 2
+        }
+        bytes.push(c)
+    }
+    .Some(bytes)
+}
+
+priv fn encode_path_segment(name: [u8]) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in name {
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '-' | '_' | '.' | '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn virtual_host_url(entry_name: str, suffix: str) -> str {
+    "https://$LOCAL_HOST/${encode_path_segment(entry_name)}$suffix"
+}
+
+priv fn is_http_url(uri: str) -> bool {
+    let pair = uri.split_once(":") ?? return false
+    eq_ci(pair.before, "http") || eq_ci(pair.before, "https")
+}
+
+priv fn is_local_host_url(uri: str) -> bool {
+    let base = uri[..suffix_at(uri)].clone()
+    let pair = base.split_once("://") ?? return false
+    let rest = pair.after
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let bslash = std.bytes.find_byte(rest, 0, slash, '\\')
+    let authority = rest[..bslash].clone()
+    let at = authority.len()
+    let found_at = false
+    while at > 0 {
+        at -= 1
+        if authority.byte(at) == '@' { found_at = true; break }
+    }
+    let host_port = if found_at { authority[at+1..].clone() } else { authority }
+    let colon = std.bytes.find_byte(host_port, 0, host_port.len(), ':')
+    let host_end = colon
+    while host_end > 0 && host_port.byte(host_end - 1) == '.' { host_end -= 1 }
+    eq_ci(host_port[..host_end].clone(), LOCAL_HOST)
+}
+
+priv fn parse_local_entry_segment(uri: str) -> Option<str> {
+    let base = uri[..suffix_at(uri)].clone()
+    let pair = base.split_once("://") ?? return .None
+    if !eq_ci(pair.before, "https") { return .None }
+    let parts = pair.after.split_once("/") ?? return .None
+    if !eq_ci(parts.before, LOCAL_HOST) || parts.after.is_empty() || parts.after.contains("/") {
+        return .None
+    }
+    let bytes = percent_decode(parts.after)?
+    for c in bytes.view_of() {
+        if c == 0 || c == '/' || c == '\\' { return .None }
+    }
+    let name = std.bytes.to_str(bytes.view_of()) ?? return .None
+    if name == "." || name == ".." { return .None }
+    .Some(name)
+}
+
+// Navigation schemes allowed for top-level and subframe loads (`about:blank`
+// is used by `unload`; `file:` is never allowed because local pages are
+// served through `https://isocast-file.localhost`).
+priv fn allows(kind: u32, entry_name: str, uri: str) -> bool {
+    if eq_ci(uri, "about:blank") { return true }
+    match kind {
+        NAV_OWN_FILE => {
+            let .Some(seg) = parse_local_entry_segment(uri) else { return false }
+            eq_ci(seg, entry_name)
+        }
+        NAV_REMOTE => eq_ci(uri, "about:srcdoc") || (is_http_url(uri) && !is_local_host_url(uri))
+        NAV_LOCAL_FOLDER => eq_ci(uri, "about:srcdoc") || is_http_url(uri)
+        _ => false
+    }
+}
+
+// Called synchronously on the STA thread by WebView2's NavigationStarting and
+// FrameNavigationStarting handlers. Fails closed on invalid UTF-8.
+@export("br_nav_allows")
+pub fn nav_allows(kind: u32, entry: [u8], uri: [u8]) -> bool {
+    let e = std.bytes.to_str(entry) ?? return false
+    let u = std.bytes.to_str(uri) ?? return false
+    allows(kind, e, u)
+}
+
+priv fn replace_slashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for c in bytes { out.push_byte(if c == '/' { '\\' } else { c }) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn strip_verbatim_prefix(path: str) -> str {
+    let rest = path.strip_prefix("\\\\?\\") ?? return path.clone()
+    if rest.len() >= 4 && prefix_ci(rest, "UNC\\") {
+        return "\\\\${rest[4..]}"
+    }
+    rest
+}
+
+priv fn normalize_windows_key(path: str) -> str {
+    let clean = replace_slashes(strip_verbatim_prefix(path))
+    let end = clean.len()
+    while end > 3 && clean.byte(end - 1) == '\\' { end -= 1 }
+    std.text.ascii_lower_str(clean[..end].clone())
+}
+
+priv fn same_windows_path(a: str, b: str) -> bool {
+    normalize_windows_key(a) == normalize_windows_key(b)
+}
+
+// Split Windows prefix/root from normal path segments. Returns `(prefix, tail)`
+// where `prefix` preserves `X:\`, `X:`, `\\server\share\`, or `\`.
+priv fn split_win_prefix(path: str) -> (str, str) {
+    let s = replace_slashes(strip_verbatim_prefix(path))
+    if s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' {
+        if s.len() >= 3 && s.byte(2) == '\\' {
+            return (s[..3].clone(), s[3..].clone())
+        }
+        return (s[..2].clone(), s[2..].clone())
+    }
+    if s.starts_with("\\\\") {
+        let i = 2u64
+        while i < s.len() && s.byte(i) == '\\' { i += 1 }
+        let s_end = std.bytes.find_byte(s, i, s.len(), '\\')
+        if s_end == s.len() { return (s, "") }
+        let j = s_end + 1
+        while j < s.len() && s.byte(j) == '\\' { j += 1 }
+        let sh_end = std.bytes.find_byte(s, j, s.len(), '\\')
+        if sh_end == s.len() {
+            return ("${s[..sh_end]}\\", "")
+        }
+        return ("${s[..sh_end]}\\", s[sh_end+1..].clone())
+    }
+    if s.starts_with("\\") {
+        return ("\\", s[1..].clone())
+    }
+    ("", s)
+}
+
+priv fn is_root_folder(folder: str) -> bool {
+    let (_, tail) = split_win_prefix(folder)
+    let start = 0u64
+    while start < tail.len() {
+        let end = std.bytes.find_byte(tail, start, tail.len(), '\\')
+        if end > start { return false }
+        start = end + 1
+    }
+    true
+}
+
+priv fn normalize_lexical(path: str) -> str {
+    let (prefix, tail) = split_win_prefix(path)
+    let parts: Vec<str> = []
+    let start = 0u64
+    while start < tail.len() {
+        let end = std.bytes.find_byte(tail, start, tail.len(), '\\')
+        let seg = tail[start..end].clone()
+        if seg == ".." {
+            if !parts.is_empty() {
+                let _ = parts.pop() ?? ""
+            }
+        } else if !seg.is_empty() && seg != "." {
+            parts.push(seg)
+        }
+        start = end + 1
+    }
+    let out = prefix.clone()
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\\") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn parent_and_name(path: str) -> Option<(str, str)> {
+    let (prefix, tail) = split_win_prefix(path)
+    let parts: Vec<str> = []
+    let start = 0u64
+    while start < tail.len() {
+        let end = std.bytes.find_byte(tail, start, tail.len(), '\\')
+        if end > start { parts.push(tail[start..end].clone()) }
+        start = end + 1
+    }
+    if parts.is_empty() { return .None }
+    let name = parts[parts.len() - 1].clone()
+    let parent = prefix.clone()
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if i > 0 { parent.push("\\") }
+            parent.push(parts[i])
+        }
+    }
+    if parent.is_empty() { return .None }
+    .Some((parent, name))
+}
+
+priv fn win_join(dir: str, child: str) -> str {
+    if dir.ends_with("\\") || dir.ends_with("/") { return "$dir$child" }
+    "$dir\\$child"
+}
+
+priv fn parse_file_url(url: str) -> (str, str) fails { Problem } {
+    let cut = suffix_at(url)
+    let base = url[..cut].clone()
+    let suffix = url[cut..].clone()
+    let pair = base.split_once("://") ?? fail invalid("browser source file URL must start with file://")
+    if !eq_ci(pair.before, "file") {
+        fail invalid("browser source file URL must start with file://")
+    }
+    let rest = pair.after
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    if slash == rest.len() { fail invalid("browser source file URL has no path") }
+    let authority = rest[..slash].clone()
+    let bytes = percent_decode(rest[slash..]) ?? fail invalid("browser source file URL has invalid percent-encoding")
+    if bytes.contains(0) { fail invalid("browser source file URL contains a NUL byte") }
+    let decoded = std.bytes.to_str(bytes.view_of()) ?? fail invalid("browser source file URL path isn't UTF-8")
+    if authority.is_empty() || eq_ci(authority, "localhost") {
+        let body = decoded.strip_prefix("/") ?? decoded
+        let has_drive = body.len() >= 3
+            && std.text.is_ascii_alpha(body.byte(0))
+            && body.byte(1) == ':'
+            && (body.byte(2) == '/' || body.byte(2) == '\\')
+        if !has_drive { fail invalid("browser source file URL must include a drive letter") }
+        return (replace_slashes(body), suffix)
+    }
+    let valid_host = authority != "." && authority != ".."
+    if valid_host {
+        let ab: [u8] = authority
+        for c in ab {
+            if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '-' | '.' | '_') {
+                valid_host = false
+                break
+            }
+        }
+    }
+    if !valid_host {
+        fail invalid("browser source file URL host \"$authority\" is not supported")
+    }
+    ("\\\\$authority${replace_slashes(decoded)}", suffix)
+}
+
+priv fn io_error(code: i32) -> str needs { Host } {
+    let msg = [0u8; 512]
+    let n = Host.win_error(code, mut msg)
+    if n <= 0 { return "os error ${-code}" }
+    "${std.text.from_utf8_lossy(msg[..n.to_u64()])} (os error ${-code})"
+}
+
+priv fn canonical_path(path: str) -> (str, bool) needs { Host } fails { Problem } {
+    let buf = [0u8; 8192]
+    let is_reg = false
+    let n = Host.canonical(path, mut buf, mut is_reg)
+    if n < 0 { fail Problem { code: 2, message: io_error(n), os_error: n } }
+    let s = std.bytes.to_str(buf[..n.to_u64()]) ?? fail invalid("path is not UTF-8")
+    (s, is_reg)
+}
+
+priv fn absolute_path(path: str) -> str needs { Host } {
+    let buf = [0u8; 8192]
+    let n = Host.full_path(path, mut buf)
+    if n <= 0 { return path.clone() }
+    std.bytes.to_str(buf[..n.to_u64()]) ?? path.clone()
+}
+
+priv fn env_var(key: str) -> Option<str> needs { Host } {
+    let buf = [0u8; 4096]
+    let n = Host.get_env(key, mut buf)
+    if n <= 0 { return .None }
+    .Some(std.bytes.to_str(buf[..n.to_u64()]) ?? return .None)
+}
+
+priv fn user_home() -> Option<str> needs { Host } {
+    if env_var("USERPROFILE") is .Some(profile) { return .Some(profile) }
+    let drive = env_var("HOMEDRIVE")?
+    let path = env_var("HOMEPATH")?
+    .Some("$drive$path")
+}
+
+// Pure check on an already-resolved parent folder (no filesystem or SMB I/O).
+priv fn check_resolved_folder(
+    folder: str,
+    display_path: str,
+    home: Option<str>,
+    sensitive_dirs: [(str, str)]
+) -> Option<str> fails { Problem } {
+    let clean = strip_verbatim_prefix(folder)
+    if is_root_folder(clean) {
+        fail invalid("browser source cannot load $display_path directly from a drive or share root; put the page in its own folder so sibling files stay unreadable")
+    }
+    if home is .Some(h) && same_windows_path(clean, h) {
+        fail invalid("browser source cannot load $display_path directly from your home folder; put the page in its own folder so sibling files stay unreadable")
+    }
+    for pair in sensitive_dirs {
+        if same_windows_path(clean, pair.1) { return .Some(pair.0.clone()) }
+    }
+    .None
+}
+
+// Refuse mapping a drive/share root or %USERPROFILE%, and flag broad user
+// folders (Downloads, Desktop, Documents) for a warning without breaking
+// sibling-asset overlays stored there.
+priv fn check_file_folder(path: str, home: Option<str>) -> Option<str> needs { Host } fails { Problem } {
+    let abs = absolute_path(path)
+    let resolved = match try canonical_path(abs) {
+        .Ok(pair) => strip_verbatim_prefix(pair.0)
+        .Err(_) => normalize_lexical(strip_verbatim_prefix(abs))
+    }
+    let .Some((parent, _)) = parent_and_name(resolved) else {
+        fail invalid("browser source file $path has no parent folder")
+    }
+    let folder = match try canonical_path(parent) {
+        .Ok(pair) => strip_verbatim_prefix(pair.0)
+        .Err(_) => parent
+    }
+    let resolved_home: Option<str> = match home {
+        .Some(h) => match try canonical_path(h) {
+            .Ok(pair) => .Some(strip_verbatim_prefix(pair.0))
+            .Err(_) => .Some(normalize_lexical(strip_verbatim_prefix(absolute_path(h))))
+        }
+        .None => .None
+    }
+    let sensitive: Vec<(str, str)> = []
+    if resolved_home is .Some(rh) {
+        for name in ["Downloads", "Desktop", "Documents"] {
+            let dir = win_join(rh, name)
+            let resolved_dir = match try canonical_path(dir) {
+                .Ok(pair) => strip_verbatim_prefix(pair.0)
+                .Err(_) => dir
+            }
+            sensitive.push((name.clone(), resolved_dir))
+        }
+    }
+    check_resolved_folder(folder, path, resolved_home, sensitive.view_of())?
+}
+
+priv fn resolve_file_scope(path: str, own: bool, home: Option<str>) -> Target needs { Host } fails { Problem } {
+    let (resolved, is_reg) = canonical_path(path) catch { e =>
+        fail invalid("browser source file $path: ${e.message}")
+    }
+    if !is_reg { fail invalid("browser source file $path is not a regular file") }
+    let warning = if own { "" } else { check_file_folder(resolved, home)? ?? "" }
+    let clean = strip_verbatim_prefix(resolved)
+    let .Some((parent, entry_name)) = parent_and_name(clean) else {
+        fail invalid("browser source file $path has no parent folder")
+    }
+    if entry_name.contains(":") {
+        fail invalid("browser source file $path is not a regular file")
+    }
+    Target {
+        url: "",
+        has_file: true,
+        entry: resolved,
+        folder: parent,
+        entry_name,
+        single_file: own,
+        nav_kind: if own { NAV_OWN_FILE } else { NAV_LOCAL_FOLDER },
+        warning,
+    }
+}
+
+priv fn resolve_target(p: Page, own: bool, home: Option<str>) -> Target needs { Host } fails { Problem } {
+    let (path, suffix) = if p.file {
+        let text = std.bytes.to_str(p.location.view_of()) ?? fail invalid("the page's path isn't UTF-8")
+        (text, "")
+    } else {
+        let url = std.bytes.to_str(p.location.view_of()) ?? fail invalid(UNSUPPORTED)
+        let pair = url.split_once(":") ?? fail invalid(UNSUPPORTED)
+        if eq_ci(pair.before, "file") {
+            parse_file_url(url)?
+        } else if eq_ci(pair.before, "http") || eq_ci(pair.before, "https") {
+            if is_local_host_url(url) {
+                fail invalid("browser source URL may not use reserved host $LOCAL_HOST")
+            }
+            return Target { url, nav_kind: NAV_REMOTE }
+        } else {
+            fail invalid(UNSUPPORTED)
+        }
+    }
+    let t = resolve_file_scope(path, own, home)?
+    t.url = virtual_host_url(t.entry_name, suffix)
+    t
+}
+
+// Copy only the canonical `--own` entry file into an isolated folder inside
+// this helper's unique profile directory so SetVirtualHostNameToFolderMapping
+// never exposes sibling files from the entry's original folder.
+priv fn stage_own_page(entry: str, stage_dir: str, file_name: str) needs { Host } fails { Problem } {
+    let (canonical, is_reg) = canonical_path(entry) catch { e =>
+        fail startup("browser source file $entry: ${e.message}")
+    }
+    if !same_windows_path(canonical, entry) {
+        fail startup("browser source file $entry changed target and was refused")
+    }
+    if !is_reg {
+        fail startup("browser source file $entry is not a regular file")
+    }
+    let mk = Host.mkdir(stage_dir)
+    if mk < 0 {
+        fail startup("creating isolated page folder $stage_dir: ${io_error(mk)}")
+    }
+    let dest = win_join(stage_dir, file_name)
+    let rc = Host.copy_regular(canonical, dest)
+    if rc == 1 {
+        fail startup("browser source file $entry is not a regular file")
+    }
+    if rc < 0 {
+        fail startup("staging browser source file $dest: ${io_error(rc)}")
+    }
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    out.push_str("\\u")
+    out.push_byte(hex.byte(((v >> 12) & 15).to_u64()))
+    out.push_byte(hex.byte(((v >> 8) & 15).to_u64()))
+    out.push_byte(hex.byte(((v >> 4) & 15).to_u64()))
+    out.push_byte(hex.byte((v & 15).to_u64()))
+}
+
+// A JavaScript string literal of `text`, escaping `<`, controls, and U+2028/U+2029.
+priv fn js_string(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_byte('"')
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if c == '\\' {
+            out.push_str("\\\\")
+            i += 1
+        } else if c == '\n' {
+            out.push_str("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push_str("\\r")
+            i += 1
+        } else if c == '<' {
+            out.push_str("\\u003c")
+            i += 1
+        } else if c < 32 {
+            push_hex4(mut out, c.to_u32())
+            i += 1
+        } else if c == 0xe2 && i + 2 < b.len() && b[i+1] == 0x80 && (b[i+2] == 0xa8 || b[i+2] == 0xa9) {
+            out.push_str(if b[i+2] == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// A script that adds `css` as the page's last style sheet.
+priv fn css_script(css: str) -> str {
+    "(() => { const add = () => { const s = document.createElement('style'); s.textContent = ${js_string(css)}; (document.head || document.documentElement).appendChild(s); }; if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', add); else add(); })();"
+}
+
+// Parse `<pid>` (legacy) or `<pid>-<hex>` profile directory names.
+priv fn parse_profile_pid(name: str) -> Option<u32> {
+    let pid_part = match try name.split_once("-") {
+        .Ok(pair) => {
+            if pair.after.is_empty() { return .None }
+            let hb: [u8] = pair.after
+            for c in hb {
+                if digit(c).is_none() { return .None }
+            }
+            pair.before
+        }
+        .Err(_) => name.clone()
+    }
+    if !decimal(pid_part) { return .None }
+    number(pid_part)
+}
+
+test "local file paths and URLs map to virtual host" {
+    assert strip_verbatim_prefix("\\\\?\\C:\\a b\\page.html") == "C:\\a b\\page.html"
+    assert strip_verbatim_prefix("\\\\?\\UNC\\server\\share\\a.html") == "\\\\server\\share\\a.html"
+    assert strip_verbatim_prefix("\\\\?\\unc\\server\\share\\a.html") == "\\\\server\\share\\a.html"
+    assert strip_verbatim_prefix("C:\\ov\\a.html") == "C:\\ov\\a.html"
+    assert virtual_host_url("page #1?.html", "?k=1#top") == "https://isocast-file.localhost/page%20%231%3F.html?k=1#top"
+    let (p1, s1) = parse_file_url("file:///C:/Users/Alex%20Smith/ov/page%20%231.html?a=1#b")?
+    assert p1 == "C:\\Users\\Alex Smith\\ov\\page #1.html" && s1 == "?a=1#b"
+    let (p2, s2) = parse_file_url("file://localhost/C:/ov/a.html")?
+    assert p2 == "C:\\ov\\a.html" && s2 == ""
+    let (p3, s3) = parse_file_url("file://server/share/ov/a.html")?
+    assert p3 == "\\\\server\\share\\ov\\a.html" && s3 == ""
+    for bad in [
+        "file:/C:/ov/a.html",
+        "file://",
+        "file://C:/ov/a.html",
+        "file:///no-drive/a.html",
+        "file://./pipe/foo",
+        "file://?/C:/a.html",
+        "file://%3F/C:/a.html",
+        "file:///C:/ov/a%00.html",
+        "file:///C:/ov/a%2",
+    ] {
+        assert (try parse_file_url(bad)).is_err()
+    }
+    assert normalize_lexical("C:\\sub\\..\\isocast-missing.html") == "C:\\isocast-missing.html"
+    assert normalize_lexical("C:\\Users\\Alex\\sub\\..\\missing.html") == "C:\\Users\\Alex\\missing.html"
+}
+
+test "navigation policy, folder checks, profile names and CSS escaping" {
+    assert allows(NAV_REMOTE, "", "https://example.test/")
+    assert allows(NAV_REMOTE, "", "HTTP://example.test/")
+    assert allows(NAV_REMOTE, "", "about:blank")
+    assert allows(NAV_REMOTE, "", "about:srcdoc")
+    assert !allows(NAV_REMOTE, "", "file:///C:/a.html")
+    assert !allows(NAV_REMOTE, "", "https://isocast-file.localhost/a.html")
+    assert !allows(NAV_REMOTE, "", "https://user@isocast-file.localhost/a.html")
+    assert !allows(NAV_REMOTE, "", "https://isocast-file.localhost./a.html")
+
+    assert allows(NAV_LOCAL_FOLDER, "", "https://isocast-file.localhost/a.html")
+    assert allows(NAV_LOCAL_FOLDER, "", "https://example.test/")
+    assert !allows(NAV_LOCAL_FOLDER, "", "file:///C:/a.html")
+    assert !allows(NAV_LOCAL_FOLDER, "", "ms-settings:display")
+    assert !allows(NAV_LOCAL_FOLDER, "", "javascript:alert(1)")
+
+    assert allows(NAV_OWN_FILE, "chat #1.html", "https://isocast-file.localhost/chat%20%231.html")
+    assert allows(NAV_OWN_FILE, "chat #1.html", "HTTPS://ISOCAST-FILE.LOCALHOST/CHAT%20%231.html?v=1#top")
+    assert allows(NAV_OWN_FILE, "chat #1.html", "about:blank")
+    assert !allows(NAV_OWN_FILE, "chat #1.html", "http://isocast-file.localhost/chat%20%231.html")
+    assert !allows(NAV_OWN_FILE, "chat #1.html", "https://isocast-file.localhost/sibling.html")
+    assert !allows(NAV_OWN_FILE, "chat #1.html", "https://isocast-file.localhost/sub/chat%20%231.html")
+    assert !allows(NAV_OWN_FILE, "chat #1.html", "https://example.test/")
+    assert !allows(NAV_OWN_FILE, "chat #1.html", "file:///C:/chat.html")
+    assert !nav_allows(NAV_OWN_FILE, "chat.html", b"\xff\xfe")
+
+    let home = "C:\\Users\\Alex"
+    let sensitive: Vec<(str, str)> = [
+        ("Downloads", "C:\\Users\\Alex\\Downloads"),
+        ("Desktop", "C:\\Users\\Alex\\Desktop"),
+        ("Documents", "C:\\Users\\Alex\\Documents"),
+    ]
+    for root in ["C:\\", "D:\\", "\\\\?\\C:\\", "\\", "\\\\server\\share\\"] {
+        assert (try check_resolved_folder(root, "a.html", .Some(home.clone()), sensitive.view_of())).is_err()
+    }
+    assert (try check_resolved_folder("c:\\users\\ALEX\\", "a.html", .Some(home.clone()), sensitive.view_of())).is_err()
+    for name in ["Downloads", "Desktop", "Documents"] {
+        let lower = "C:\\Users\\Alex\\${std.text.ascii_lower_str(name)}"
+        assert check_resolved_folder(lower, "a.html", .Some(home.clone()), sensitive.view_of())? == .Some(name.clone())
+    }
+    assert check_resolved_folder("\\\\server\\share\\ov", "a.html", .Some(home.clone()), sensitive.view_of())?.is_none()
+
+    assert parse_profile_pid("1234") == .Some(1234)
+    assert parse_profile_pid("1234-00ffAB12") == .Some(1234)
+    assert parse_profile_pid("1234-").is_none()
+    assert parse_profile_pid("1234-xyz").is_none()
+    assert parse_profile_pid("+1234").is_none()
+    assert parse_profile_pid("other").is_none()
+
+    let script = css_script("body { content: \"</style>\\\n\" }")
+    assert script.contains("\"body { content: \\\"\\u003c/style>\\\\\\n\\\" }\"")
+}
+
+@target(os: "windows")
+test "file scope refuses roots and home and stages own page alone" {
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = "C:\\Users\\Alex"
+        assert (try check_file_folder("C:\\isocast-missing-root.html", .Some(home.clone()))).is_err()
+        assert (try check_file_folder("\\\\?\\C:\\sub\\..\\isocast-missing.html", .Some(home.clone()))).is_err()
+        assert (try check_file_folder("C:\\Users\\Alex\\sub\\..\\missing.html", .Some(home.clone()))).is_err()
+        assert check_file_folder("C:\\Users\\Alex\\Downloads\\ov\\a.html", .Some(home.clone()))?.is_none()
+
+        let d = std.r#test.TempDir.with_prefix("isocast-win-scope")?
+        defer d.close()?
+        let base = d.path()
+        let fake_home = "$base\\home"
+        let downloads = "$fake_home\\Downloads"
+        let overlay = "$base\\overlay"
+        let stage = "$base\\stage"
+        std.sys.Fs.make_dir_all(downloads)?
+        std.sys.Fs.make_dir_all(overlay)?
+        std.sys.write_text("$fake_home\\root.html", "home")?
+        std.sys.write_text("$downloads\\dl.html", "dl")?
+        let entry = "$overlay\\chat #1.html"
+        std.sys.write_text(entry, "<p>v1</p>")?
+        std.sys.write_text("$overlay\\sibling.txt", "secret")?
+
+        assert (try resolve_file_scope("$fake_home\\root.html", false, .Some(fake_home.clone()))).is_err()
+        assert (try resolve_file_scope(overlay, false, .Some(fake_home.clone()))).is_err()
+        let dl_target = resolve_file_scope("$downloads\\dl.html", false, .Some(fake_home.clone()))?
+        assert dl_target.warning == "Downloads"
+
+        let target = resolve_target(Page { file: true, location: std.bytes.of_str(entry), css: "" }, false, .Some(fake_home.clone()))?
+        assert target.url == "https://isocast-file.localhost/chat%20%231.html"
+        assert target.nav_kind == NAV_LOCAL_FOLDER
+        assert !target.folder.starts_with("\\\\?\\")
+
+        assert (try resolve_target(Page { file: false, location: std.bytes.of_str("https://isocast-file.localhost/a.html"), css: "" }, false, .None)).is_err()
+        assert (try resolve_target(Page { file: false, location: std.bytes.of_str("javascript:alert(1)"), css: "" }, false, .None)).is_err()
+
+        let own = resolve_file_scope(entry, true, .Some(fake_home.clone()))?
+        assert own.warning.is_empty() && own.nav_kind == NAV_OWN_FILE
+        stage_own_page(own.entry, stage, own.entry_name)?
+        assert std.sys.Fs.read_text("$stage\\chat #1.html")? == "<p>v1</p>"
+        assert !(std.sys.Fs.exists("$stage\\sibling.txt")?)
+        std.sys.write_text(entry, "<p>v2</p>")?
+        stage_own_page(own.entry, stage, own.entry_name)?
+        assert std.sys.Fs.read_text("$stage\\chat #1.html")? == "<p>v2</p>"
+    }
+}

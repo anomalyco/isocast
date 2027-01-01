@@ -7,7 +7,7 @@
 #include <string.h>
 
 enum { INVALID = -1, DISABLED = -2, LIBRARY = -3, ENGINE = -4, GPU = -5, FORMAT = -6 };
-enum { MAX_ENGINES = 16, MAX_FRAMES = 16, MAX_LAYERS = 2048, MAX_OUTPUTS = 32 };
+enum { MAX_ENGINES = 16, MAX_FRAMES = 16, MAX_LAYERS = 2048, MAX_OUTPUTS = 32, MAX_DELAY_SLOTS = 512 };
 enum { PS_LAYER, PS_SCALE, PS_Y, PS_UV, PS_RGB, PS_COUNT };
 
 /* Borrowed Blood slices and repr(C) records. */
@@ -19,8 +19,11 @@ typedef struct {
  * width x height valid pixels, regardless of the backing slot capacity. */
 typedef struct {
     uint32_t layer, width, height, target, base;
-    float op[6][4];
+    uint32_t aux_width, aux_height, delay_write, delay_read, pad0;
+    uint64_t aux_token;
+    float op[7][4];
 } CanvasPass;
+typedef struct { uint32_t slot, width, height, pad0; } DelaySpec;
 typedef struct { uint32_t width[3], height[3]; } CanvasPool;
 /* Matches compositor.ShaderParams. Width is blur on a shadow draw. */
 typedef struct {
@@ -29,7 +32,7 @@ typedef struct {
     float border[4], background[4], picture[4];
     float correction[4], hue[4], multiply[4], add[4];
     float key_color[4], key_range[4], key_adjust[4];
-    float corners[4], stage[6][4], clip[4][4];
+    float corners[4], stage[7][4], clip[4][4];
 } LayerEffects;
 
 typedef struct {
@@ -38,6 +41,9 @@ typedef struct {
     float dst[4], crop[4], color[4], radius, opacity, rotation;
     uint32_t width, height, padding;
     LayerEffects fx;
+    uint64_t mask_token;
+    uint32_t mask_kind, mask_matrix, mask_range, mask_format, mask_width, mask_height;
+    float mask_crop[4];
 } Layer;
 
 typedef struct {
@@ -62,8 +68,9 @@ typedef struct {
     LayerEffects fx;
 } Constants;
 
-_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 116 && offsetof(CanvasPass, op) == 20, "filter ABI");
-_Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0 &&
+_Static_assert(sizeof(CanvasPool) == 24 && sizeof(CanvasPass) == 160 && offsetof(CanvasPass, aux_token) == 40 &&
+               offsetof(CanvasPass, op) == 48 && sizeof(DelaySpec) == 16, "filter ABI");
+_Static_assert(sizeof(LayerEffects) == 368 && offsetof(LayerEffects, flags) == 0 &&
                offsetof(LayerEffects, width) == 4 && offsetof(LayerEffects, offset_x) == 8 &&
                offsetof(LayerEffects, offset_y) == 12 && offsetof(LayerEffects, border) == 16 &&
                offsetof(LayerEffects, background) == 32 && offsetof(LayerEffects, picture) == 48 &&
@@ -71,9 +78,9 @@ _Static_assert(sizeof(LayerEffects) == 352 && offsetof(LayerEffects, flags) == 0
                offsetof(LayerEffects, multiply) == 96 && offsetof(LayerEffects, add) == 112 &&
                offsetof(LayerEffects, key_color) == 128 && offsetof(LayerEffects, key_range) == 144 &&
                offsetof(LayerEffects, key_adjust) == 160 && offsetof(LayerEffects, corners) == 176 &&
-               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 288, "layer effects ABI");
+               offsetof(LayerEffects, stage) == 192 && offsetof(LayerEffects, clip) == 304, "layer effects ABI");
 
-_Static_assert(sizeof(Constants) == 480 && sizeof(Constants) % 16 == 0 &&
+_Static_assert(sizeof(Constants) == 496 && sizeof(Constants) % 16 == 0 &&
                offsetof(Constants, dst) == 0 && offsetof(Constants, crop) == 16 &&
                offsetof(Constants, color) == 32 && offsetof(Constants, canvas) == 48 &&
                offsetof(Constants, radius) == 56 && offsetof(Constants, opacity) == 60 &&
@@ -85,7 +92,7 @@ _Static_assert(sizeof(Constants) == 480 && sizeof(Constants) % 16 == 0 &&
                offsetof(Constants, filter) == 104 && offsetof(Constants, transfer) == 108 &&
                offsetof(Constants, src) == 112 && offsetof(Constants, size) == 120 &&
                offsetof(Constants, fx) == 128, "Shader Model 5 constants");
-_Static_assert(sizeof(Layer) == 464 && offsetof(Layer, fx) == 112 && sizeof(Output) == 56 &&
+_Static_assert(sizeof(Layer) == 528 && offsetof(Layer, fx) == 112 && offsetof(Layer, mask_token) == 480 && sizeof(Output) == 56 &&
                sizeof(Plan) == 48 && sizeof(Stats) == 48, "D3D11 ABI");
 
 typedef struct {
@@ -111,7 +118,7 @@ typedef struct {
     ID3D11BlendState *blend[7];
     ID3D11SamplerState *sampler;
     ID3D11Buffer *constants;
-    Views canvas, scaled, filters[3];
+    Views canvas, scaled, filters[3], delays[MAX_DELAY_SLOTS];
     DXGI_FORMAT filter_format;
     Timing queue[MAX_FRAMES];
     uint64_t completed;
@@ -344,6 +351,7 @@ static void destroy(Engine *e) {
     release_views(&e->canvas);
     release_views(&e->scaled);
     for (unsigned i = 0; i < 3; ++i) release_views(&e->filters[i]);
+    for (unsigned i = 0; i < MAX_DELAY_SLOTS; ++i) release_views(&e->delays[i]);
     if (e->constants) ID3D11Buffer_Release(e->constants);
     if (e->sampler) ID3D11SamplerState_Release(e->sampler);
     for (unsigned i = 0; i < 7; ++i) {
@@ -461,6 +469,30 @@ int32_t blood_d3d11_last_stats(uint32_t slot, uint32_t gen, Stats *out) {
     return e ? 0 : ENGINE;
 }
 
+static int prepare_delays(Engine *e, const DelaySpec *delays, size_t delay_count) {
+    BOOL drained = FALSE;
+    for (size_t i = 0; i < delay_count; ++i) {
+        uint32_t s = delays[i].slot;
+        if (s == 0 || s > MAX_DELAY_SLOTS) return INVALID;
+        Views *v = &e->delays[s - 1];
+        UINT w = delays[i].width, h = delays[i].height;
+        if (v->resource && w == v->width && h == v->height) continue;
+        if (!v->resource && (!w || !h)) continue;
+        if (v->resource && !drained) {
+            int rc = collect(e, e->stats.submissions, TRUE);
+            if (rc) return rc;
+            drained = TRUE;
+        }
+        if (!w || !h) {
+            if (v->resource) release_views(v);
+            continue;
+        }
+        int rc = scratch(e, v, w, h, DXGI_FORMAT_B8G8R8A8_UNORM);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
 static int prepare_filters(Engine *e, const CanvasPool *pool) {
     for (unsigned i = 0; i < 3; ++i) {
         UINT w = pool->width[i], h = pool->height[i];
@@ -510,7 +542,7 @@ static int draw(Engine *e, Constants *u, Views *input, Views *base, Views *targe
 }
 
 static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layers, size_t count,
-                     const CanvasPass *stages, size_t stage_count, Views *inputs) {
+                     const CanvasPass *stages, size_t stage_count, Views *inputs, Views *masks, Views *aux_views, const size_t *aux_map) {
     size_t next = 0;
     float sx = (float)p->width / (float)p->logical_width;
     float sy = (float)p->height / (float)p->logical_height;
@@ -543,12 +575,31 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
         Views *input = &inputs[i];
         size_t first = next;
         while (next < stage_count && stages[next].layer == i) {
+            size_t stage_idx = next;
             const CanvasPass *p = &stages[next];
             if (p->target >= 3 || p->base >= 3) return INVALID;
             Views *target = &e->filters[p->target];
-            Views *base = next == first ? NULL : &e->filters[p->base];
-            if (input == target || base == target || !target->rtv[0] || (base && !base->srv[0]) ||
-                p->width > target->width || p->height > target->height) return INVALID;
+            if (!target->rtv[0] || p->width > target->width || p->height > target->height) return INVALID;
+            if (next > first && p->op[0][0] == 21.0f) {
+                if (l->mask_kind < 1 || l->mask_kind > 3 || !masks[i].srv[0] || input == target) return INVALID;
+                Constants op = {0};
+                op.dst[2] = op.canvas[0] = (float)p->width;
+                op.dst[3] = op.canvas[1] = (float)p->height;
+                memcpy(op.crop, l->mask_crop, sizeof(op.crop));
+                op.opacity = 1.0f;
+                op.kind = l->mask_kind;
+                op.matrix = l->mask_matrix;
+                op.range = l->mask_range;
+                const float clear[4] = {0};
+                ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
+                int rc = draw(e, &op, &masks[i], NULL, target, PS_LAYER, 0);
+                if (rc) return rc;
+                ++next;
+                continue;
+            }
+            BOOL decode = next == first;
+            Views *base = decode ? NULL : &e->filters[p->base];
+            if (input == target || base == target || (base && !base->srv[0])) return INVALID;
             Constants op = u;
             op.dst[0] = op.dst[1] = 0;
             op.dst[2] = op.canvas[0] = (float)p->width;
@@ -556,9 +607,36 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
             op.crop[0] = op.crop[1] = 0;
             op.crop[2] = op.crop[3] = op.opacity = 1;
             op.radius = op.rotation = 0;
-            op.fx.flags = base ? 4096u : u.fx.flags & 64u;
-            if (base) memcpy(op.fx.stage, p->op, sizeof(p->op));
+            op.fx.flags = decode ? (u.fx.flags & 64u) : 4096u;
+            if (!decode) memcpy(op.fx.stage, p->op, sizeof(p->op));
             const float clear[4] = {0};
+            if (!decode && p->op[0][0] == 13.0f) {
+                if (p->delay_write > 0u) {
+                    if (p->delay_write > MAX_DELAY_SLOTS) return INVALID;
+                    Views *wtex = &e->delays[p->delay_write - 1];
+                    if (!wtex->rtv[0] || p->width > wtex->width || p->height > wtex->height) return INVALID;
+                    ID3D11DeviceContext_ClearRenderTargetView(e->context, wtex->rtv[0], clear);
+                    int rc = draw(e, &op, input, NULL, wtex, PS_LAYER, 0);
+                    if (rc) return rc;
+                }
+                Views *rtex = input;
+                if (p->delay_read > 0u) {
+                    if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
+                    rtex = &e->delays[p->delay_read - 1];
+                    if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                }
+                ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
+                int rc = draw(e, &op, rtex, NULL, target, PS_LAYER, 0);
+                if (rc) return rc;
+                input = target;
+                ++next;
+                continue;
+            }
+            if (!decode && p->aux_token != 0ull) {
+                if (!aux_views || !aux_map || aux_map[stage_idx] == SIZE_MAX) return INVALID;
+                base = &aux_views[aux_map[stage_idx]];
+                if (!base->srv[0]) return INVALID;
+            }
             ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
             int rc = draw(e, &op, input, base, target, PS_LAYER, 0);
             if (rc) return rc;
@@ -617,7 +695,8 @@ static int outputs(Engine *e, Views *canvas, const Output *specs, size_t count, 
 
 static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
                   const CanvasPass *stages, size_t stage_count, const Output *specs,
-                  size_t no, Views *inputs, Views *targets) {
+                  size_t no, Views *inputs, Views *masks, Views *targets, Views *aux_views, const size_t *aux_map,
+                  const CanvasPass *aux_specs, size_t aux_count) {
     e->stats.last_draws = 0;
     if (p->path == 0) return 0;
     if (p->path != 1 && p->path != 3) return FORMAT;
@@ -650,12 +729,23 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
         return INVALID;
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
-        if (l->blend >= 7 || l->kind > 5) return INVALID;
+        if (l->blend >= 7 || l->kind > 5 || l->mask_kind > 3) return INVALID;
         if (l->kind >= 1 && l->kind <= 3) {
             int rc = token_views(e, &inputs[i], l->token, l->width, l->height, l->format, TRUE, FALSE);
             if (rc) return rc;
             if (canvas != &e->canvas && inputs[i].resource == canvas->resource) return INVALID;
         }
+        if (l->mask_kind >= 1 && l->mask_kind <= 3) {
+            int rc = token_views(e, &masks[i], l->mask_token, l->mask_width, l->mask_height, l->mask_format, TRUE, FALSE);
+            if (rc) return rc;
+            if (canvas != &e->canvas && masks[i].resource == canvas->resource) return INVALID;
+        }
+    }
+    for (size_t i = 0; i < aux_count; ++i) {
+        int rc = token_views(e, &aux_views[i], aux_specs[i].aux_token, aux_specs[i].aux_width,
+                             aux_specs[i].aux_height, DXGI_FORMAT_B8G8R8A8_UNORM, TRUE, FALSE);
+        if (rc) return rc;
+        if (canvas != &e->canvas && aux_views[i].resource == canvas->resource) return INVALID;
     }
     if (canvas == &e->canvas) {
         int rc = scratch(e, canvas, p->width, p->height, p->format);
@@ -672,7 +762,7 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
     ID3D11DeviceContext_VSSetConstantBuffers(c, 0, 1, &e->constants);
     ID3D11DeviceContext_PSSetConstantBuffers(c, 0, 1, &e->constants);
     ID3D11DeviceContext_PSSetSamplers(c, 0, 1, &e->sampler);
-    rc = composite(e, p, canvas, layers, nl, stages, stage_count, inputs);
+    rc = composite(e, p, canvas, layers, nl, stages, stage_count, inputs, masks, aux_views, aux_map);
     if (!rc) rc = outputs(e, canvas, specs, no, targets);
     ID3D11DeviceContext_End(c, (ID3D11Asynchronous *)q->end);
     ID3D11DeviceContext_End(c, (ID3D11Asynchronous *)q->disjoint);
@@ -686,29 +776,76 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
 
 int32_t blood_d3d11_execute(uint32_t slot, uint32_t gen, const Plan *plan,
                             const Layer *layers, size_t nl, const CanvasPool *pool, const CanvasPass *stages,
-                            size_t stage_count, const Output *specs, size_t no,
-                            uint64_t *fence, uint64_t *gpu_ns) {
-    if (!pool || (stage_count && !stages)) return INVALID;
+                            size_t stage_count, const DelaySpec *delays, size_t delay_count,
+                            const Output *specs, size_t no, uint64_t *fence, uint64_t *gpu_ns) {
+    if (!pool || (stage_count && !stages) || (delay_count && !delays)) return INVALID;
     if (!plan || !fence || !gpu_ns || (nl && !layers) || (no && !specs) ||
         nl > MAX_LAYERS || no > MAX_OUTPUTS ||
-        nl > SIZE_MAX / sizeof(Views) || no > SIZE_MAX / sizeof(Views) - nl) return INVALID;
-    Views local[32] = {0};
-    Views *views = nl + no <= ARRAYSIZE(local) ? local : calloc(nl + no, sizeof(Views));
-    if (!views) return GPU;
+        nl > SIZE_MAX / (2 * sizeof(Views)) || no > SIZE_MAX / sizeof(Views) - 2 * nl) return INVALID;
+    size_t aux_map_local[64];
+    size_t *aux_map = stage_count <= ARRAYSIZE(aux_map_local) ? aux_map_local : malloc(stage_count * sizeof(size_t));
+    CanvasPass aux_specs_local[16];
+    CanvasPass *aux_specs = aux_specs_local;
+    size_t aux_count = 0, aux_cap = ARRAYSIZE(aux_specs_local);
+    if (stage_count > ARRAYSIZE(aux_map_local) && !aux_map) return GPU;
+    for (size_t i = 0; i < stage_count; ++i) {
+        aux_map[i] = SIZE_MAX;
+        if (stages[i].aux_token == 0ull) continue;
+        size_t found = SIZE_MAX;
+        for (size_t j = 0; j < aux_count; ++j) {
+            if (aux_specs[j].aux_token == stages[i].aux_token && aux_specs[j].aux_width == stages[i].aux_width &&
+                aux_specs[j].aux_height == stages[i].aux_height) { found = j; break; }
+        }
+        if (found == SIZE_MAX) {
+            if (aux_count == aux_cap) {
+                size_t next_cap = aux_cap * 2;
+                CanvasPass *next = malloc(next_cap * sizeof(CanvasPass));
+                if (!next) {
+                    if (aux_specs != aux_specs_local) free(aux_specs);
+                    if (aux_map != aux_map_local) free(aux_map);
+                    return GPU;
+                }
+                memcpy(next, aux_specs, aux_count * sizeof(CanvasPass));
+                if (aux_specs != aux_specs_local) free(aux_specs);
+                aux_specs = next;
+                aux_cap = next_cap;
+            }
+            found = aux_count;
+            aux_specs[aux_count++] = stages[i];
+        }
+        aux_map[i] = found;
+    }
+    if (aux_count > SIZE_MAX / sizeof(Views) - (2 * nl + no)) {
+        if (aux_specs != aux_specs_local) free(aux_specs);
+        if (aux_map != aux_map_local) free(aux_map);
+        return INVALID;
+    }
+    size_t total_views = 2 * nl + no + aux_count;
+    Views local[48] = {0};
+    Views *views = total_views <= ARRAYSIZE(local) ? local : calloc(total_views, sizeof(Views));
+    if (!views) {
+        if (aux_specs != aux_specs_local) free(aux_specs);
+        if (aux_map != aux_map_local) free(aux_map);
+        return GPU;
+    }
     AcquireSRWLockExclusive(&engines_lock);
     Engine *e = find_engine(slot, gen);
     int rc = ENGINE;
     if (e) {
         blood_dxgi_lock_context();
         rc = prepare_filters(e, pool);
-        if (!rc) rc = submit(e, plan, layers, nl, stages, stage_count, specs, no, views, views + nl);
+        if (!rc) rc = prepare_delays(e, delays, delay_count);
+        if (!rc) rc = submit(e, plan, layers, nl, stages, stage_count, specs, no, views, views + nl, views + 2 * nl,
+                             views + 2 * nl + no, aux_map, aux_specs, aux_count);
         if (rc == GPU) ++e->stats.gpu_errors;
         *fence = e->stats.submissions;
         *gpu_ns = plan->path == 3 ? e->stats.last_gpu_ns : 0;
         blood_dxgi_unlock_context();
     }
     ReleaseSRWLockExclusive(&engines_lock);
-    for (size_t i = 0; i < nl + no; ++i) release_views(&views[i]);
+    for (size_t i = 0; i < total_views; ++i) release_views(&views[i]);
     if (views != local) free(views);
+    if (aux_specs != aux_specs_local) free(aux_specs);
+    if (aux_map != aux_map_local) free(aux_map);
     return rc;
 }

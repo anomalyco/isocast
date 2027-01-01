@@ -40,6 +40,7 @@ if [ -L /usr/bin/isocast-vst2 ] || [ $(( 0$vst2_mode & 06022 )) -ne 0 ]; then
 fi
 if [ -e /usr/bin/isocast-mcp ]; then
   test -x /usr/bin/isocast-run || { echo "isocast-mcp installed without executable isocast-run" >&2; exit 1; }
+  test -x /usr/bin/isocast-projector || { echo "isocast-mcp installed without executable isocast-projector" >&2; exit 1; }
 fi
 # Only the per-user command's name may mention it (Cisco's licence is
 # CISCO_H264_LICENSE.txt).
@@ -195,6 +196,7 @@ test ! -e /usr/bin/isocast-vst3 || { echo "purge left isocast-vst3" >&2; exit 1;
 test ! -e /usr/bin/isocastd-blood || { echo "purge left the Blood launcher" >&2; exit 1; }
 test ! -e /usr/bin/isocast-mcp || { echo "purge left isocast-mcp" >&2; exit 1; }
 test ! -e /usr/bin/isocast-run || { echo "purge left isocast-run" >&2; exit 1; }
+test ! -e /usr/bin/isocast-projector || { echo "purge left isocast-projector" >&2; exit 1; }
 if [ -n "$profile" ]; then
   test ! -e /etc/apparmor.d/isocast-browser || { echo "purge left /etc/apparmor.d/isocast-browser" >&2; exit 1; }
   if apparmor && loaded; then

@@ -29,7 +29,7 @@
 // Local file clip decoder via sibling isocast-media helper speaking media-v3.
 // Media thread owns every clip; no plugin code runs in the daemon process.
 enum {
-    MEDIA_MAX_CLIPS = 8,
+    MEDIA_MAX_CLIPS = 16,
     MEDIA_MAX_SIDE = 8192,
     MEDIA_MAX_TEXT = 65536,
     MEDIA_MAX_AUDIO = 16 * 1024 * 1024,
@@ -860,7 +860,9 @@ static bool open_still(Clip *c, bool png) {
 }
 
 bool iso_clip_open(uint32_t i, const uint8_t *path, size_t n, double speed, bool loop, bool audio) {
-    if (i >= MEDIA_MAX_CLIPS || !path || !n || n >= PATH_MAX ||
+    if (i >= MEDIA_MAX_CLIPS) return false;
+    if (n == 0) { clip_clear(&clips[i]); return false; }
+    if (!path || n >= PATH_MAX ||
         memchr(path, 0, n) || path[0] != '/' || !(speed > 0.0 && speed <= 8.0)) {
         return false;
     }
@@ -1210,7 +1212,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 }
 
 // --- Atomic no-follow picture file handles & immutable sealed memfd stills ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 136, STILL_BIND_SLOTS = 72 };
 
 static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pic_fds[PIC_FILE_SLOTS];

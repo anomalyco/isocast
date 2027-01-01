@@ -547,7 +547,7 @@ run_track() {
       ;;
     isocast-browser)
       if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
-        note_skip isocast-browser "macOS arm64 only (Linux uses isocast-browser-linux; Windows uses crates/isocast-browser)"
+        note_skip isocast-browser "macOS arm64 only (Linux uses isocast-browser-linux; Windows uses build-windows.ps1)"
         return 0
       fi
       echo "==> [isocast-browser]"
@@ -573,7 +573,7 @@ run_track() {
       ;;
     isocast-browser-linux)
       if [ "$OS" != "Linux" ]; then
-        note_skip isocast-browser-linux "Linux-only (macOS uses isocast-browser; Windows uses crates/isocast-browser)"
+        note_skip isocast-browser-linux "Linux-only (macOS uses isocast-browser; Windows uses build-windows.ps1)"
         return 0
       fi
       if ! command -v pkg-config >/dev/null 2>&1 ||
@@ -638,7 +638,7 @@ run_track() {
           return 0
         fi
       else
-        note_skip isocast-vst3 "macOS arm64 and Linux only (Windows uses crates/isocast-vst3)"
+        note_skip isocast-vst3 "macOS arm64 and Linux only (Windows uses build-windows.ps1)"
         return 0
       fi
       echo "==> [isocast-vst3]"
@@ -893,7 +893,7 @@ run_track() {
       note_ran gain-wasm
       ;;
     projector)
-      if [ "$OS" != "Darwin" ]; then note_skip projector "macOS-only"; return 0; fi
+      if [ "$OS" != "Darwin" ] && [ "$OS" != "Linux" ]; then note_skip projector "macOS and Linux only (Windows uses build-windows.ps1)"; return 0; fi
       run_simple_bin projector "$BLOOD_DIR/projector" projector.main isocast-projector 3 nometal
       ;;
     take-qa)
