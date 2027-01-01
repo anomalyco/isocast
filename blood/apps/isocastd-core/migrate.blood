@@ -28,7 +28,7 @@ priv fn snapshot_file(src: str, dest: str) needs { std.sys.Fs, mediaio.Storage }
     if !std.bytes.eq(bytes, saved) { fail fault("upgrade: incomplete backup of $src") }
 }
 
-priv fn snapshot_library(paths: Paths) -> str needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+priv fn snapshot_library(paths: Paths) -> str needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
     let root = paths.root
     let backup = paths.backup
     directory(root, true)?
@@ -37,7 +37,7 @@ priv fn snapshot_library(paths: Paths) -> str needs { std.sys.Fs, mediaio.Storag
         std.sys.Fs.create_dir_mode(backup, 0o700) ?? fail fault("upgrade: cannot reserve $backup")
     }
     directory(backup, false)?
-    let name = std.path.file_name_in(std.path.host_flavor(), paths.source) ?? fail fault("ISOCAST_SETUP: expected a file")
+    let name = std.path.file_name_in(path_flavor(paths.os), paths.source) ?? fail fault("ISOCAST_SETUP: expected a file")
     let seed = if name == "current.toml" { "$backup/legacy.toml" } else { "$backup/$name" }
     if exists(paths.source)? { snapshot_file(paths.source, seed)? }
     if exists("$root/current.toml")? { snapshot_file("$root/current.toml", "$backup/current.toml")? }
@@ -51,9 +51,21 @@ priv fn snapshot_library(paths: Paths) -> str needs { std.sys.Fs, mediaio.Storag
             let keep = match sub {
                 "history" => file.name == "versions.jsonl",
                 "history/objects" => file.name.len() == 64,
-                _ => file.name.ends_with(".toml") || file.name.ends_with(".view.json"),
+                "profiles" => file.name.ends_with(".toml") || file.name.ends_with(".hotkeys.json"),
+                _ => file.name.ends_with(".toml") || file.name.ends_with(".view.json") || file.name.ends_with(".data.json"),
             }
-            if keep { snapshot_file("$from/${file.name}", "$backup/$sub/${file.name}")? }
+            if keep {
+                let opt = file.name.ends_with(".hotkeys.json") || file.name.ends_with(".data.json")
+                if opt {
+                    if (std.sys.Fs.lstat("$from/${file.name}") ?? continue).kind is .File {
+                        snapshot_file("$from/${file.name}", "$backup/$sub/${file.name}") catch {
+                            Fault { message } => std.sys.Stdio.eprintln("warning: ${redact.scrub(message)}; skipped optional file")
+                        }
+                    }
+                } else {
+                    snapshot_file("$from/${file.name}", "$backup/$sub/${file.name}")?
+                }
+            }
         }
     }
     seed
@@ -148,9 +160,106 @@ priv fn recording_folder(doc: std.json.Value, cfg: Settings) -> std.json.Value {
     isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("folder", isocast.proto.string(folder))]))]))
 }
 
-priv fn read_entries(backup: str, seed: str, cfg: Settings) -> Vec<isocast.library.LibraryEntry>
+priv fn strip_json_nulls(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let item = values.get(i)
+            if item.is_null() { continue }
+            out.push(keys.get(i), strip_json_nulls(item))
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            if !item.is_null() { rows.push(strip_json_nulls(item)) }
+        }
+        return isocast.proto.array(rows)
+    }
+    v.clone()
+}
+
+priv fn read_regular_json(path: str, limit: u64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return .None
+    if !(info.kind is .File) || info.len == 0 || info.len > limit { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    if (try std.json.Value.parse(text)) is .Ok(v) { .Some(v) } else { .None }
+}
+
+priv fn apply_view_selection(doc: std.json.Value, view: std.json.Value) -> std.json.Value {
+    let next = doc.clone()
+    let scenes = isocast.proto.items(isocast.proto.get(doc, "scenes"))
+    for (field, target) in [("scene", "active_scene"), ("preview", "preview_scene")] {
+        let selected = isocast.proto.text(view, field, "")
+        if !selected.is_empty() && (scenes.any { scene => isocast.proto.text(scene, "id", "") == selected }) {
+            next = assigned(next, target, isocast.proto.string(selected))
+        }
+    }
+    next
+}
+
+priv fn parse_setup_toml(text: str) -> isocast.proto.Setup fails { Fault } {
+    let parsed = toml.parse(text) ?? fail fault("invalid TOML")
+    let doc = isocast.proto.parse_json(toml.encode_json(parsed, false)) ?? fail fault("invalid setup")
+    isocast.proto.from_setup(isocast.proto.saved_setup(doc)) ?? fail fault("invalid setup")
+}
+
+// Validate each imported hotkey binding independently against both setup
+// decoding (e.g. reserved field names like "key") and TOML round-tripping
+// (e.g. non-canonical number spellings), skipping only incompatible bindings.
+priv fn import_profile_hotkeys(profile_id: str, raw_hk: std.json.Value, mut warnings: Vec<str>) -> Option<std.json.Value> {
+    let .Object { keys, values } = raw_hk else {
+        warnings.push("upgrade: profile '$profile_id': skipped invalid hotkeys file (expected JSON object)")
+        return .None
+    }
+    let kept = std.json.object()
+    let count = 0u64
+    for i in 0..keys.len() {
+        let bid = keys.get(i)
+        let row = values.get(i)
+        if row.is_null() { continue }
+        let clean_row = strip_json_nulls(row)
+        let single = std.json.object()
+        single.push(bid, clean_row)
+        let probe_doc = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("name", isocast.proto.string("HotkeysCheck")),
+            ("canvas", isocast.proto.object([
+                ("width", isocast.proto.value(320u64)),
+                ("height", isocast.proto.value(180u64)),
+                ("fps", isocast.proto.value(30u64)),
+            ])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([])),
+            ("hotkeys", single.finish()),
+        ])
+        let .Ok(before) = try isocast.proto.from_setup(isocast.proto.saved_setup(probe_doc)) else {
+            warnings.push("upgrade: profile '$profile_id': skipped incompatible hotkey binding '$bid'")
+            continue
+        }
+        let .Ok(after) = try parse_setup_toml(collection_text(probe_doc)) else {
+            warnings.push("upgrade: profile '$profile_id': skipped hotkey binding '$bid' (TOML encode failed)")
+            continue
+        }
+        if !isocast.proto.diff(after, before).is_empty() {
+            warnings.push("upgrade: profile '$profile_id': skipped hotkey binding '$bid' (cannot round-trip through TOML)")
+            continue
+        }
+        kept.push(bid, clean_row)
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(kept.finish()) }
+}
+
+priv fn read_entries_with_on_air(backup: str, seed: str, cfg: Settings, on_air: std.json.Value, mut warnings: Vec<str>) -> Vec<isocast.library.LibraryEntry>
     needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let entries: Vec<isocast.library.LibraryEntry> = []
+    let on_air_col = if on_air.is_object() && !isocast.proto.flag(on_air, "unsettled", false) {
+        isocast.proto.text(on_air, "collection", "")
+    } else { "" }
+    let on_air_main: std.json.Value = if !on_air_col.is_empty() { isocast.proto.get(on_air, "main") } else { .Null }
     if !exists("$backup/current.toml")? {
         let doc = recording_folder(isocast.proto.saved_setup(document_v1(seed)?), cfg)
         let name = isocast.proto.text(doc, "name", "Default")
@@ -169,15 +278,26 @@ priv fn read_entries(backup: str, seed: str, cfg: Settings) -> Vec<isocast.libra
             let _ = isocast.library.safe_filename(id) ?? fail fault("upgrade: invalid $key id $id")
             let doc = isocast.proto.saved_setup(document_v1("$dir/${file.name}")?)
             let name = isocast.proto.text(doc, "name", "")
-            if kind == .Profile { doc = recording_folder(doc, cfg) }
-            else if exists("$dir/$id.view.json")? {
-                let text = std.sys.Fs.read_text("$dir/$id.view.json") ?? fail fault("upgrade: unreadable view for $id")
-                let view = std.json.Value.parse(text) ?? fail fault("upgrade: invalid view for $id")
-                for (field, target) in [("scene", "active_scene"), ("preview", "preview_scene")] {
-                    let selected = isocast.proto.text(view, field, "")
-                    if !selected.is_empty() && (isocast.proto.items(isocast.proto.get(doc, "scenes")).any { scene => isocast.proto.text(scene, "id", "") == selected }) {
-                        doc = assigned(doc, target, isocast.proto.string(selected))
+            if kind == .Profile {
+                doc = recording_folder(doc, cfg)
+                let hk_path = "$dir/$id.hotkeys.json"
+                if isocast.proto.get(doc, "hotkeys").is_null() && (std.sys.Fs.exists(hk_path) ?? false) {
+                    if read_regular_json(hk_path, 262144) is .Some(raw_hk) {
+                        if import_profile_hotkeys(id, raw_hk, mut warnings) is .Some(valid_hk) {
+                            doc = assigned(doc, "hotkeys", valid_hk)
+                        }
+                    } else {
+                        warnings.push("upgrade: profile '$id': skipped unreadable or invalid $id.hotkeys.json")
                     }
+                }
+            } else {
+                if exists("$dir/$id.view.json")? {
+                    let text = std.sys.Fs.read_text("$dir/$id.view.json") ?? fail fault("upgrade: unreadable view for $id")
+                    let view = std.json.Value.parse(text) ?? fail fault("upgrade: invalid view for $id")
+                    doc = apply_view_selection(doc, view)
+                }
+                if !on_air_col.is_empty() && on_air_col == id && on_air_main.is_object() {
+                    doc = apply_view_selection(doc, on_air_main)
                 }
             }
             entries.push(isocast.library.LibraryEntry { kind, id: id.clone(), name, current: id == wanted, document: doc })
@@ -185,6 +305,12 @@ priv fn read_entries(backup: str, seed: str, cfg: Settings) -> Vec<isocast.libra
         if !(entries.any { e => e.kind == kind && e.current }) { fail fault("upgrade: missing current $key '$wanted'") }
     }
     entries
+}
+
+priv fn read_entries(backup: str, seed: str, cfg: Settings) -> Vec<isocast.library.LibraryEntry>
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let warnings: Vec<str> = []
+    read_entries_with_on_air(backup, seed, cfg, .Null, mut warnings)?
 }
 
 // Convert complete journal rows only. Preserve public version IDs, attribution,
@@ -263,13 +389,138 @@ priv fn read_rust_recording_folders(path: str) -> Option<Vec<str>> needs { std.s
     .Some(rows)
 }
 
-priv fn migrate_recording_roots(root_prefix: str, saved_roots: std.json.Value, cfg: Settings) -> Vec<str> needs { std.sys.Fs } {
+priv fn strip_win_verbatim(os: str, path: str) -> str {
+    if os == "windows" {
+        if (try path.strip_prefix("\\\\?\\")) is .Ok(rest) &&
+            rest.len() >= 3 && std.text.is_ascii_alpha(rest.byte(0)) && rest.byte(1) == ':' &&
+            (rest.byte(2) == '\\' || rest.byte(2) == '/') {
+            return rest.clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn canonical_root_for(os: str, raw: str) -> str needs { std.sys.Fs } {
+    if raw.is_empty() { return "" }
+    if (try std.sys.Fs.resolve(raw)) is .Ok(resolved) { return strip_win_verbatim(os, resolved) }
+    let flavor = path_flavor(os)
+    let probe = raw.clone()
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { break }
+        if parent == probe || parent.is_empty() { break }
+        probe = parent
+        if (try std.sys.Fs.resolve(probe)) is .Ok(raw_res) {
+            let resolved = strip_win_verbatim(os, raw_res)
+            let tail = raw[probe.len()..raw.len()].clone()
+            let sep = resolved.ends_with("/") || resolved.ends_with("\\")
+            if sep && (tail.starts_with("/") || tail.starts_with("\\")) {
+                return "$resolved${tail[1..tail.len()]}"
+            }
+            if !sep && !tail.is_empty() && !tail.starts_with("/") && !tail.starts_with("\\") {
+                return "$resolved/$tail"
+            }
+            return "$resolved$tail"
+        }
+    }
+    raw.clone()
+}
+
+priv fn push_shared_root(mut out: Vec<str>, cfg: Settings, raw: str) needs { std.sys.Fs } {
+    if raw.is_empty() || out.len() >= 256 { return }
+    let win = cfg.os == "windows"
+    let expanded = if raw.starts_with("~/") || (win && raw.starts_with("~\\")) {
+        if cfg.home.is_empty() { return }
+        if win { "${cfg.home}\\${raw[2..raw.len()]}" } else { "${cfg.home}/${raw[2..raw.len()]}" }
+    } else if raw == "~" {
+        if cfg.home.is_empty() { return }
+        cfg.home.clone()
+    } else {
+        raw.clone()
+    }
+    let .Ok(norm_in) = try isocast.library.validate_local_path(expanded, win) else { return }
+    let canon = canonical_root_for(cfg.os, norm_in)
+    let .Ok(norm) = try isocast.library.validate_local_path(canon, win) else { return }
+    if !out.contains(norm) { out.push(norm) }
+}
+
+priv fn rust_default_folders(os: str) -> Vec<str> {
+    let movies = if os == "macos" { "~/Movies" } else { "~/Videos" }
+    [movies, "~/Pictures", "~/Music", "~/Desktop", "~/Downloads"]
+}
+
+priv struct MigratedRoots {
+    folders: Vec<str> = [],
+    custom: bool = false,
+    corrupt: bool = false,
+    saved: std.json.Value = .Null,
+}
+
+// Carry over shared folder restrictions from <source>.roots.json, matching
+// Rust's strict Saved schema (deny_unknown_fields; folders optional array of
+// strings; recording_folders optional array of strings, never null).
+// Missing file or absent/null folders selects Rust's default shared folders;
+// an explicit list (including empty) is kept verbatim; unreadable or invalid
+// state fails closed to empty and suppresses browser-file local promotion.
+priv fn migrate_shared_roots(roots_path: str, cfg: Settings) -> MigratedRoots needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if roots_path.is_empty() {
+        for folder in rust_default_folders(cfg.os) { push_shared_root(mut out, cfg, folder) }
+        return MigratedRoots { folders: out }
+    }
+    match try std.sys.Fs.lstat(roots_path) {
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len == 0 || info.len > 65536 {
+                return MigratedRoots { corrupt: true }
+            }
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                for folder in rust_default_folders(cfg.os) { push_shared_root(mut out, cfg, folder) }
+                return MigratedRoots { folders: out }
+            }
+            return MigratedRoots { corrupt: true }
+        },
+    }
+    let .Some(doc) = read_regular_json(roots_path, 65536) else { return MigratedRoots { corrupt: true } }
+    let .Object { keys, values } = doc else { return MigratedRoots { corrupt: true } }
+    let has_folders = false
+    let folders_val: std.json.Value = .Null
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "folders" {
+            if !v.is_null() {
+                if !v.is_array() || isocast.proto.strings(v).len() != v.len() {
+                    return MigratedRoots { corrupt: true }
+                }
+                has_folders = true
+                folders_val = v.clone()
+            }
+        } else if k == "recording_folders" {
+            if !v.is_array() || isocast.proto.strings(v).len() != v.len() {
+                return MigratedRoots { corrupt: true }
+            }
+        } else {
+            return MigratedRoots { corrupt: true }
+        }
+    }
+    if !has_folders {
+        for folder in rust_default_folders(cfg.os) { push_shared_root(mut out, cfg, folder) }
+        return MigratedRoots { folders: out, custom: false, corrupt: false, saved: doc }
+    }
+    for folder in isocast.proto.strings(folders_val) { push_shared_root(mut out, cfg, folder) }
+    MigratedRoots { folders: out, custom: true, corrupt: false, saved: doc }
+}
+
+priv fn migrate_recording_roots_at(rec_path: str, rec_bak: str, saved_roots: std.json.Value, cfg: Settings) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for r in isocast.proto.strings(isocast.proto.get(saved_roots, "recording_folders")) {
         push_unique_root(mut out, cfg.home, cfg.os, r)
     }
-    let remembered = read_rust_recording_folders("$root_prefix.recording-folders.json") ??
-        read_rust_recording_folders("$root_prefix.recording-folders.json.bak") ?? []
+    let remembered = read_rust_recording_folders(rec_path) ??
+        read_rust_recording_folders(rec_bak) ?? []
     for r in remembered {
         push_unique_root(mut out, cfg.home, cfg.os, r)
     }
@@ -277,9 +528,41 @@ priv fn migrate_recording_roots(root_prefix: str, saved_roots: std.json.Value, c
     out
 }
 
-priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+priv fn migrate_recording_roots(root_prefix: str, saved_roots: std.json.Value, cfg: Settings) -> Vec<str> needs { std.sys.Fs } {
+    migrate_recording_roots_at("$root_prefix.recording-folders.json", "$root_prefix.recording-folders.json.bak", saved_roots, cfg)
+}
+
+priv fn migrate_cues(source_cues: str, dir: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if source_cues.is_empty() { return }
+    let .Some(parsed) = read_regular_json(source_cues, 262144) else { return }
+    if !parsed.is_array() { return }
+    let out: Vec<std.json.Value> = []
+    for row in isocast.proto.items(parsed) {
+        if out.len() >= 64 || !row.is_object() { continue }
+        let id = clean_cover_text(isocast.proto.text(row, "id", ""))
+        if id.is_empty() { continue }
+        let item = std.json.object()
+        item.push("id", isocast.proto.string(id))
+        let by = clean_cover_text(isocast.proto.text(row, "by", ""))
+        item.push("by", isocast.proto.string(by))
+        let label = clean_cover_text(isocast.proto.text(row, "label", ""))
+        if !label.is_empty() { item.push("label", isocast.proto.string(label)) }
+        let words = clean_cover_text(isocast.proto.text(row, "words", ""))
+        if !words.is_empty() { item.push("words", isocast.proto.string(words)) }
+        out.push(item.finish())
+    }
+    if !out.is_empty() {
+        atomic("$dir/cues.json", isocast.proto.array(out).encode())?
+    }
+}
+
+priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
     let seed = snapshot_library(paths)?
-    let entries = read_entries(paths.backup, seed, cfg)?
+    let on_air_path = sidecar_for(cfg.os, paths.source, "on-air.json") ?? ""
+    let on_air: std.json.Value = if !on_air_path.is_empty() { read_regular_json(on_air_path, 65536) ?? .Null } else { .Null }
+    let warnings: Vec<str> = []
+    let entries = read_entries_with_on_air(paths.backup, seed, cfg, on_air, mut warnings)?
+    for w in warnings { std.sys.Stdio.eprintln("warning: ${redact.scrub(w)}") }
     let encoded = isocast.proto.object([("entries", isocast.proto.value(entries))]).encode()
     let lib = isocast.library.Library.from_json(encoded) catch { err => fail fault("upgrade: invalid library: $err") }
     let profile = lib.get(.Profile, current(lib, .Profile)) ?? fail fault("upgrade: missing active profile")
@@ -289,9 +572,14 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
         let info = std.sys.Fs.lstat(path) ?? fail fault("upgrade: cannot inspect $path")
         if !(std.path.host_flavor() is .Windows) && (info.mode & 0o077) != 0 { fail fault("upgrade: expected a private directory: $path") }
     }
-    let saved: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("${paths.root}.roots.json") ?? "{}") ?? .Null
-    let roots = if cfg.os == "macos" || cfg.os == "linux" { isocast.proto.strings(isocast.proto.get(saved, "folders")) } else { [] }
-    let migrated_rec = migrate_recording_roots(paths.root, saved, cfg)
+    let roots_path = sidecar_for(cfg.os, paths.source, "roots.json") ?? ""
+    let mr = migrate_shared_roots(roots_path, cfg)
+    let rec_path = sidecar_for(cfg.os, paths.source, "recording-folders.json") ?? ""
+    let rec_bak = sidecar_for(cfg.os, paths.source, "recording-folders.json.bak") ?? ""
+    let migrated_rec = migrate_recording_roots_at(rec_path, rec_bak, mr.saved, cfg)
+    // Pass only explicitly chosen shared folders to local_clips so links out of
+    // default folders (e.g. ~/Movies/Show -> external drive) still resolve.
+    let clip_roots: Vec<str> = if mr.custom && (cfg.os == "macos" || cfg.os == "linux") { mr.folders.clone() } else { [] }
     for entry in entries {
         if entry.kind == .Profile {
             let _ = isocast.proto.from_setup(isocast.proto.saved_setup(entry.document)) ?? fail fault("upgrade: invalid profile ${entry.id}")
@@ -299,8 +587,8 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
             continue
         }
         let doc = join_parts(entry.document, profile.document)
-        if cfg.os == "linux" { doc = local_clips(.Null, doc, cfg, roots.view_of()) }
-        if cfg.os == "macos" { doc = local_clips(.Null, doc, cfg, roots.view_of()) }
+        if cfg.os == "linux" { doc = local_clips(.Null, doc, cfg, clip_roots.view_of()) }
+        if cfg.os == "macos" { doc = local_clips(.Null, doc, cfg, clip_roots.view_of()) }
         let setup = saved_collection(doc, "upgrade: ${entry.id}")?
         let path = "$dir/collections/${entry.id}.toml"
         atomic(path, collection_text(doc))?
@@ -309,14 +597,26 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
         if entry.current { atomic(paths.setup, doc.encode())? }
     }
     convert_history(paths)?
+    atomic("$dir/roots.json", std.json.encode(mr.folders))?
+    if mr.corrupt {
+        atomic("$dir/browser-files.json", "[]")?
+    }
     if !migrated_rec.is_empty() {
         atomic("$dir/recording_roots.json", std.json.encode(migrated_rec))?
     }
+    let cues_path = sidecar_for(cfg.os, paths.source, "cues.json") ?? ""
+    migrate_cues(cues_path, dir)?
+    migrate_cover(paths, cfg)
     atomic("$dir/library.json", lib.to_json())?
 }
 
-priv fn start_setup(paths: Paths, cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
-    let parent = std.path.parent_in(std.path.host_flavor(), paths.source) ?? "."
+priv fn migrate_cover(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage } {
+    let cover_target = if !paths.cover.is_empty() { paths.cover.clone() } else { cover_path_for(cfg.os, paths.source) ?? "" }
+    let _ = reconcile_cover_paths(cover_target, legacy_cover_path(cfg.os, paths.dir, cover_target), 0)
+}
+
+priv fn start_setup(paths: Paths, cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
+    let parent = std.path.parent_in(path_flavor(cfg.os), paths.source) ?? "."
     if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail fault("ISOCAST_SETUP: cannot create $parent") }
     if !paths.backup.is_empty() { migrate(paths, cfg)? }
     let seed = initial(if exists(paths.setup)? { paths.setup.clone() } else { paths.source.clone() })?
@@ -389,5 +689,145 @@ test "upgrade merges previous recording_folders and recording-folders registry w
         assert primary.contains("/takes-a")
         assert primary.contains("/takes-b")
         assert !primary.contains("/takes-c")
+    }
+}
+
+test "upgrade keeps canonical cover state intact and promotes any partial or legacy cover record" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        std.sys.Fs.make_dir_all("/state/setup/blood")?
+        std.sys.write_text("/state/setup.cover.json", r#"{"since":"2027-01-01T08:13:41.320+00:00","mute":false,"reason":"keep"}"#)?
+        std.sys.write_text("/state/setup.cover.json.partial", r#"{"since":"2027-01-01T08:13:41.320+00:00","mute":true,"reason":"keep"}"#)?
+        let p = Paths {
+            os: "linux",
+            source: "/state/setup.toml",
+            root: "/state/setup",
+            dir: "/state/setup/blood",
+            setup: "/state/setup/blood/live.json",
+            cover: "/state/setup.cover.json",
+            backup: "/state/setup/backups/pre-blood-1",
+        }
+        migrate_cover(p, cfg)
+        assert !(std.sys.Fs.exists("/state/setup.cover.json.partial") ?? true)
+        let saved = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/state/setup.cover.json", [])?.view_of())?)?
+        assert isocast.proto.get(saved, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(saved, "reason").as_str() == .Some("keep")
+
+        // Legacy cover state on an extensionless setup promotes to <source>.cover.json (not .d.cover.json).
+        std.sys.Fs.make_dir_all("/work/custom.d/blood")?
+        std.sys.write_text("/work/custom.d/blood.cover.json", r#"{"since":1798791228388,"revision":2,"reason":"extless"}"#)?
+        let p_ext = Paths {
+            os: "linux",
+            source: "/work/custom",
+            root: "/work/custom.d",
+            dir: "/work/custom.d/blood",
+            setup: "/work/custom.d/blood/live.json",
+        }
+        migrate_cover(p_ext, cfg)
+        assert !(std.sys.Fs.exists("/work/custom.d/blood.cover.json") ?? true)
+        let ext_saved = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/work/custom.cover.json", [])?.view_of())?)?
+        assert isocast.proto.get(ext_saved, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(ext_saved, "reason").as_str() == .Some("extless")
+
+        // An unreadable non-regular cover path never blocks upgrade; startup still fails closed on it.
+        std.sys.Fs.remove("/state/setup.cover.json")?
+        std.sys.Fs.make_dir_all("/state/setup.cover.json")?
+        migrate_cover(p, cfg)
+        assert (std.sys.Fs.lstat("/state/setup.cover.json")?.kind) is .Dir
+    }
+}
+
+test "upgrade carries over shared folder restrictions, defaults, hotkeys, cues and settled on-air state safely" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        std.sys.Fs.make_dir_all("/home/u/Videos")?
+        std.sys.Fs.make_dir_all("/home/u/Downloads")?
+        std.sys.Fs.make_dir_all("/shared")?
+
+        // 1. Missing roots.json uses Rust's default shared folders with custom=false; custom list sets custom=true.
+        let defs = migrate_shared_roots("/state/missing.roots.json", cfg)
+        assert !defs.corrupt && !defs.custom && defs.folders.contains("/home/u/Videos") && defs.folders.contains("/home/u/Downloads")
+
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/custom.roots.json", r#"{"folders":["/shared","~/Downloads"],"recording_folders":["/takes"]}"#)?
+        let custom = migrate_shared_roots("/state/custom.roots.json", cfg)
+        assert !custom.corrupt && custom.custom && custom.folders.len() == 2 && custom.folders.contains("/shared") && custom.folders.contains("/home/u/Downloads")
+        assert !custom.folders.contains("/takes")
+        assert isocast.proto.strings(isocast.proto.get(custom.saved, "recording_folders")) == ["/takes"]
+
+        std.sys.write_text("/state/empty.roots.json", r#"{"folders":[]}"#)?
+        let empty_r = migrate_shared_roots("/state/empty.roots.json", cfg)
+        assert !empty_r.corrupt && empty_r.custom && empty_r.folders.is_empty()
+
+        // Unknown fields, non-array or null recording_folders, and corrupt/non-regular roots.json fail closed.
+        for (name, body) in [
+            ("typo.roots.json", r#"{"folder":["/shared"]}"#),
+            ("extra.roots.json", r#"{"folders":["/shared"],"extra":true}"#),
+            ("badrec.roots.json", r#"{"recording_folders":"/takes"}"#),
+            ("nullrec.roots.json", r#"{"recording_folders":null}"#),
+            ("numrec.roots.json", r#"{"recording_folders":[1]}"#),
+            ("bad.roots.json", "{corrupt"),
+        ] {
+            std.sys.write_text("/state/$name", body)?
+            let bad = migrate_shared_roots("/state/$name", cfg)
+            assert bad.corrupt && !bad.custom && bad.folders.is_empty() && bad.saved.is_null()
+        }
+
+        std.sys.Fs.make_dir_all("/state/dir.roots.json")?
+        let dir_r = migrate_shared_roots("/state/dir.roots.json", cfg)
+        assert dir_r.corrupt && dir_r.folders.is_empty()
+
+        // 2. Profile hotkeys skip incompatible bindings ("key", non-round-tripping "0.50") with warnings
+        // while preserving valid bindings and round-tripping cleanly through collection TOML.
+        std.sys.Fs.make_dir_all("/bak/collections")?
+        std.sys.Fs.make_dir_all("/bak/profiles")?
+        let cur = r#"{"version":1,"collection":"active","profile":"p"}"#
+        let col = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"color","id":"red","color":"#ee2020"},{"kind":"color","id":"blue","color":"#2030ee"}],"scenes":[{"id":"a","items":[{"source":"red"}]},{"id":"b","items":[{"source":"blue"}]}]}"##
+        let prof = r#"{"version":1,"name":"Profile","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#
+        for (path, body) in [
+            ("/bak/current.toml", cur),
+            ("/bak/collections/active.toml", col),
+            ("/bak/profiles/p.toml", prof),
+        ] {
+            std.sys.write_text(path, body)?
+            atomic(path, body)?
+        }
+        std.sys.write_text("/bak/collections/active.view.json", r#"{"scene":"a","preview":null}"#)?
+        std.sys.write_text("/bak/profiles/p.hotkeys.json", r#"{"my-cut":{"keys":"f13","action":"cover.on","args":{},"extra":null},"key":{"keys":"f14","action":"recording.toggle"},"frac":{"keys":"f15","action":"custom","args":{"n":0.50}}}"#)?
+        let settled = isocast.proto.parse_json(r#"{"collection":"active","main":{"scene":"b","preview":"a"},"unsettled":false}"#)?
+        let warnings: Vec<str> = []
+        let entries = read_entries_with_on_air("/bak", "", cfg, settled, mut warnings)?
+        let col_entry = entries[0].clone()
+        let prof_entry = entries[1].clone()
+        assert isocast.proto.text(col_entry.document, "active_scene", "") == "b"
+        assert isocast.proto.text(col_entry.document, "preview_scene", "") == "a"
+        let hk_obj = isocast.proto.get(prof_entry.document, "hotkeys")
+        assert isocast.proto.text(isocast.proto.get(hk_obj, "my-cut"), "action", "") == "cover.on"
+        assert isocast.proto.get(hk_obj, "key").is_null()
+        assert isocast.proto.get(hk_obj, "frac").is_null()
+        assert warnings.any { w => w.contains("'key'") } && warnings.any { w => w.contains("'frac'") }
+        let joined = join_parts(col_entry.document, prof_entry.document)
+        let setup = saved_collection(joined, "upgrade")?
+        std.sys.write_text("/hk.toml", collection_text(joined))?
+        let copy = initial("/hk.toml")?
+        assert isocast.proto.diff(copy, setup).is_empty()
+
+        // Unsettled on-air.json is ignored in favor of view.json.
+        let unsettled = isocast.proto.parse_json(r#"{"collection":"active","main":{"scene":"b","preview":"a"},"unsettled":true}"#)?
+        let w2: Vec<str> = []
+        let entries2 = read_entries_with_on_air("/bak", "", cfg, unsettled, mut w2)?
+        assert isocast.proto.text(entries2[0].document, "active_scene", "") == "a"
+
+        // 3. Waiting cues.json copies into the migrated book directory.
+        std.sys.write_text("/state/custom.cues.json", r#"[{"id":"c1","label":null,"words":"cover the program","by":null}]"#)?
+        migrate_cues("/state/custom.cues.json", "/dest")?
+        let cues_out = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/dest/cues.json", [])?.view_of())?)?
+        assert cues_out.len() == 1 && isocast.proto.text(isocast.proto.items(cues_out)[0], "id", "") == "c1"
     }
 }

@@ -18,7 +18,7 @@
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
 enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 512, CACHE_LIMIT = 64 << 20 };
-enum { STILLS = 48, STILL_LIMIT = 512 << 20 };
+enum { STILLS = 128, STILL_LIMIT = 512 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
  * width x height valid pixels, regardless of the backing slot capacity. */
