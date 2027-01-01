@@ -1,0 +1,461 @@
+/// Past shows: every stream and recording the engine has kept, with its chapters ready to
+/// paste, how long each scene was up, its markers, and what went wrong.
+namespace isocast_ui
+
+/// As many as the engine lists at once.
+priv const SHOWS_LISTED: u64 = 200
+/// How often one that's still going is looked at again.
+priv const SHOW_AGAIN_MS: u64 = 5000
+/// An outage shorter than this is over before a service ends the video, and can shift what comes after.
+priv const OUTAGE_KEPT: f64 = 90.0
+
+/// What a show turned out to be once its outputs were read: what it's called, and how long it was.
+pub struct Seen { pub id: str, pub what: str, pub long: f64 }
+
+/// Whether the engine leaves something out of what it says about its shows. The sample's are complete.
+priv fn untold(m: Model, what: str) -> bool { m.mode is .Live && m.lacks(what) }
+
+priv fn open_shows(mut m: Model, mut out: Vec<Cmd>) {
+    m.sheet = .Shows
+    m.ed.failed = ""
+    m.past.show = ""
+    m.past.clock = ""
+    m.past.trouble = ""
+    m.past.seen = []
+    if m.mode is .Live { for x in ["show_list", "show_get", "show_chapters"] { learn(mut m, x, .Null) } }
+    ask_shows(mut m, mut out)
+    first_show(mut m, mut out)
+}
+
+priv fn ask_shows(mut m: Model, mut out: Vec<Cmd>) { call(mut m, mut out, "show_list", jo([("limit", jn(SHOWS_LISTED))])) }
+
+priv fn first_show(mut m: Model, mut out: Vec<Cmd>) {
+    let all = rows_of(m.told("show_list"), "shows")
+    if m.past.show.is_empty() && !all.is_empty() { pick_show(mut m, mut out, isocast.proto.text(all[0], "id", "")) }
+}
+
+priv fn pick_show(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.past.show == id { return }
+    m.past.show = id.clone()
+    m.past.clock = ""
+    m.past.trouble = ""
+    learn(mut m, "show_get", .Null)
+    learn(mut m, "show_chapters", .Null)
+    ask_show(mut m, mut out)
+}
+
+priv fn ask_show(mut m: Model, mut out: Vec<Cmd>) {
+    m.past.show_ms = m.now_ms
+    if m.mode is .Demo {
+        let known = isocast.proto.get(m.told("show_sample"), m.past.show)
+        let none = std.json.Value.Null
+        show_reply(mut m, mut out, "show_get", isocast.proto.get(known, "show"), if known == none { "The sample doesn't have this one" } else { "" })
+        return
+    }
+    call(mut m, mut out, "show_get", jo([("show", js(m.past.show))]))
+}
+
+priv fn ask_chapters(mut m: Model, mut out: Vec<Cmd>) {
+    learn(mut m, "show_chapters", .Null)
+    if m.past.clock.is_empty() { return }
+    if m.mode is .Demo { let known = look_up(m.told("show_sample"), "${m.past.show}/chapters/${m.past.clock}"); learn(mut m, "show_chapters", known); return }
+    call(mut m, mut out, "show_chapters", jo([("show", js(m.past.show)), ("clock", js(m.past.clock))]))
+}
+
+/// Looks again at a show that's still going.
+pub fn watch_show(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.sheet is .Shows) || asked(m, "show_get") || m.now_ms < m.past.show_ms + SHOW_AGAIN_MS { return }
+    // Once more after it stops, too: that's when it's said to have ended.
+    if unended(m, m.told("show_get")) { ask_show(mut m, mut out) }
+}
+
+priv fn show_reply(mut m: Model, mut out: Vec<Cmd>, method: str, result: std.json.Value, why: str) {
+    if !(m.sheet is .Shows) { return }
+    if !why.is_empty() { m.past.trouble = why.clone(); return }
+    match method {
+        "show_list" => { learn(mut m, "show_list", result); first_show(mut m, mut out) }
+        "show_get" => {
+            // One that was asked for before another was picked is no longer wanted.
+            if isocast.proto.text(result, "id", "") != m.past.show { return }
+            learn(mut m, "show_get", result)
+            see_show(mut m, result)
+            let clocks = chapter_clocks(m, result)
+            if !(clocks.any { c => isocast.proto.text(c, "id", "") == m.past.clock }) {
+                // A stream first, because that's where chapters are pasted.
+                let first = (clocks.find { c => isocast.proto.text(c, "kind", "") == "stream" }) ?? (if clocks.is_empty() { std.json.Value.Null } else { clocks[0].clone() })
+                m.past.clock = isocast.proto.text(first, "id", "")
+            }
+            let had = m.told("show_chapters")
+            ask_chapters(mut m, mut out)
+            // What's there stays until the answer, so a show that's still going doesn't blink.
+            if isocast.proto.text(had, "clock", "") == m.past.clock && m.mode is .Live { learn(mut m, "show_chapters", had) }
+        }
+        _ => if isocast.proto.text(result, "clock", "") == m.past.clock { learn(mut m, "show_chapters", result) }
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// `0:56`, `1:02:10`.
+pub fn span_text(seconds: f64) -> str {
+    let s = std.num.max(seconds, 0.0).to_u64()
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+priv fn how_many(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+priv fn seconds_of(v: std.json.Value, field: str) -> f64 { isocast.proto.get(v, field).as_f64() ?? 0.0 }
+
+priv fn outputs_name(sent: bool, kept: bool) -> str { if sent && kept { "Stream and recording" } else if sent { "Stream" } else { "Recording" } }
+
+/// Keeps what a show's own outputs say about it, for its row.
+priv fn see_show(mut m: Model, show: std.json.Value) {
+    let clocks = rows_of(show, "clocks")
+    let (sent, kept) = (clocks.any { c => isocast.proto.text(c, "kind", "") == "stream" }, clocks.any { c => isocast.proto.text(c, "kind", "") == "take" })
+    if !sent && !kept { return }
+    let id = isocast.proto.text(show, "id", "")
+    let now = Seen { id: id.clone(), what: outputs_name(sent, kept), long: show_length(show) }
+    if (m.past.seen.find_index { s => s.id == id }) is .Some(i) { m.past.seen[i] = now } else { m.past.seen.push(now) }
+}
+priv fn seen_show(m: Model, x: std.json.Value) -> Option<Seen> { let id = isocast.proto.text(x, "id", ""); m.past.seen.find { s => s.id == id } }
+
+/// Whether a show was streamed, recorded or both: by its outputs once they're known, and by the list until then.
+/// An engine whose list leaves that out gets a name that claims neither.
+priv fn show_kind(m: Model, x: std.json.Value) -> str {
+    if seen_show(m, x) is .Some(s) { return s.what.clone() }
+    let sent = !isocast.proto.items(isocast.proto.get(x, "destinations")).is_empty()
+    if !sent && untold(m, "show_outputs") { return "Show" }
+    outputs_name(sent, !isocast.proto.items(isocast.proto.get(x, "takes")).is_empty())
+}
+
+/// Whether a show hasn't ended yet, as far as the engine says. Only the newest can be that: when another starts,
+/// one engine lets go of the one before without ending it.
+priv fn unended(m: Model, x: std.json.Value) -> bool {
+    let all = rows_of(m.told("show_list"), "shows")
+    isocast.proto.text(x, "status", "") == "live" && !all.is_empty() && isocast.proto.text(all[0], "id", "") == isocast.proto.text(x, "id", "")
+}
+/// Whether a show is still going: with nothing being recorded or streamed, one that was never ended isn't.
+priv fn going(m: Model, x: std.json.Value) -> bool { unended(m, x) && (!(m.rec is .Idle) || m.on_air()) }
+
+/// How long a show was. An engine that adds up only its recordings leaves out the rest of a stream, so it's at least
+/// as long as its longest output. Where an output began isn't counted in: that can be when it last reconnected.
+priv fn show_length(show: std.json.Value) -> f64 {
+    let most = seconds_of(show, "duration_seconds")
+    for c in rows_of(show, "clocks") { most = std.num.max(most, seconds_of(c, "duration_seconds")) }
+    most
+}
+
+/// The canvas an output shows.
+priv fn canvas_of(c: std.json.Value) -> str {
+    let id = isocast.proto.text(c, "id", "")
+    isocast.proto.text(c, "canvas", if (try std.text.split_once(id, ":")) is .Ok(p) { p.before.clone() } else { "main" })
+}
+
+/// The streams and takes the engine makes chapters for, each once.
+priv fn chapter_clocks(m: Model, show: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for c in rows_of(show, "clocks") {
+        let id = isocast.proto.text(c, "id", "")
+        if canvas_of(c) != "main" && untold(m, "canvas_chapters") || (out.any { x => isocast.proto.text(x, "id", "") == id }) { continue }
+        out.push(c.clone())
+    }
+    out
+}
+
+/// What a stream or a take is called, told apart only when there are several alike.
+priv fn clock_name(show: std.json.Value, id: str) -> str {
+    let all = rows_of(show, "clocks")
+    let c = (all.find { x => isocast.proto.text(x, "id", "") == id }) ?? return id.clone()
+    let (kind, service, canvas) = (isocast.proto.text(c, "kind", ""), isocast.proto.text(c, "service", ""), canvas_of(c))
+    let alike = (all.find { x => isocast.proto.text(x, "id", "") != id && isocast.proto.text(x, "kind", "") == kind && (kind == "take" || isocast.proto.text(x, "service", "") == service && canvas_of(x) == canvas) }).is_some()
+    if kind == "take" { return if alike { isocast.proto.text(c, "label", title_case(id)) } else { "Recording" } }
+    let name = if service.is_empty() { "Stream" } else { name_in(SERVICES, service, title_case(service)) }
+    if canvas != "main" { name = "$name, ${title_case(canvas)}" }
+    if alike { "$name $id" } else { name }
+}
+
+/// How long each scene was up, longest first, and how often. One engine adds that up; the other says when each came on.
+pub fn scene_times(show: std.json.Value) -> Vec<(str, f64, u64)> {
+    let out: Vec<(str, f64, u64)> = []
+    let rows = rows_of(show, "scenes")
+    let end = show_length(show)
+    for i in 0..rows.len() {
+        let x = rows[i]
+        let summed = !isocast.proto.get(x, "seconds").is_null()
+        let name = isocast.proto.text(x, "name", isocast.proto.text(x, "label", isocast.proto.text(x, "scene", "")))
+        let to = if i + 1 < rows.len() { seconds_of(rows[i + 1], "time_seconds") } else { end }
+        let (long, times) = if summed { (seconds_of(x, "seconds"), isocast.proto.number(x, "switches", 1)) } else { (std.num.max(to - seconds_of(x, "time_seconds"), 0.0), 1u64) }
+        if (out.find_index { y => y.0 == name }) is .Some(k) { out[k] = (name, out[k].1 + long, out[k].2 + times) } else { out.push((name, long, times)) }
+    }
+    out.sort_by { a, b => b.1.cmp(a.1) }
+    out
+}
+
+/// When a marker is on a stream or a take, if it's in it.
+priv fn marker_at(x: std.json.Value, clock: str) -> Option<f64> {
+    // With no output to go by, it's the show's own time.
+    if clock.is_empty() { return isocast.proto.get(x, "time_seconds").as_f64() }
+    let at = isocast.proto.get(isocast.proto.get(x, "clocks"), clock).as_f64()
+    if at.is_some() || clock != "main" { return at }
+    isocast.proto.get(x, "main").as_f64()
+}
+
+/// When something happened on the stream that's picked. A take leaves out its pauses, which only the engine knows.
+priv fn on_clock(show: std.json.Value, clock: str, at: f64) -> str {
+    let c = (rows_of(show, "clocks").find { x => isocast.proto.text(x, "id", "") == clock }) ?? std.json.Value.Null
+    span_text(if isocast.proto.text(c, "kind", "") == "stream" { at - seconds_of(c, "start_offset_seconds") } else { at })
+}
+
+/// What the engine doesn't count, so that nobody takes its silence for none.
+priv fn uncounted(m: Model, show: std.json.Value) -> Vec<str> {
+    if !untold(m, "show_outages") { return [] }
+    let out: Vec<str> = []
+    let all = rows_of(show, "clocks")
+    for i in 0..all.len() {
+        let name = clock_name(show, isocast.proto.text(all[i], "id", ""))
+        // A take that's being recorded comes last, and has its count when it's done.
+        let open = i + 1 == all.len() && isocast.proto.text(all[i], "kind", "") == "take" && going(m, show)
+        if isocast.proto.get(all[i], "dropped_frames").is_null() { out.push("$name: not counted") } else if open { out.push("$name: counted when it ends") }
+    }
+    out
+}
+
+/// Frames that went missing and outages, as when and what.
+pub fn show_losses(show: std.json.Value, clock: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for c in rows_of(show, "clocks") {
+        let lost: Vec<str> = []
+        let (frames, sound) = (isocast.proto.number(c, "dropped_frames", 0), isocast.proto.number(c, "audio_dropouts", 0))
+        if frames > 0 { lost.push("${how_many(frames, "frame")} dropped") }
+        if sound > 0 { lost.push("${how_many(sound, "gap")} in the sound") }
+        let why = isocast.proto.text(c, "ended_reason", "")
+        if !why.is_empty() { lost.push(why) }
+        if !lost.is_empty() { out.push(("", "${clock_name(show, isocast.proto.text(c, "id", ""))}: ${std.text.join(lost, ", ")}")) }
+    }
+    for x in rows_of(show, "outages") {
+        let name = clock_name(show, isocast.proto.text(x, "destination", ""))
+        let why = isocast.proto.text(x, "reason", "")
+        let what = if isocast.proto.flag(x, "recovered", false) { "$name was off for ${seconds_of(x, "duration_seconds").round().to_u64()} s" } else { "$name went off and didn't come back" }
+        out.push((on_clock(show, clock, seconds_of(x, "started_at_seconds")), if why.is_empty() { what } else { "$what. ${first_up(why.replace("_", " "))}" }))
+    }
+    out
+}
+
+// The sheet.
+
+priv fn shows_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    tray(mut v, p, PAST_W, .Fixed { pt: PAST_H }) { mut v =>
+        sheet_head(mut v, p, "Past shows")
+        hairline(mut v, "line", p.line)
+        let all = rows_of(m.told("show_list"), "shows")
+        if all.is_empty() {
+            let waits = asked(m, "show_list")
+            v.row("none", ui.Box { h: .Fixed { pt: PAST_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                fill_text(mut v, "t", if !m.past.trouble.is_empty() { m.past.trouble } else if waits { "Looking\u{2026}" } else { "Nothing yet. Each stream and recording is kept here" }, body(), if m.past.trouble.is_empty() { p.dim } else { p.red_ink })
+                if !m.past.trouble.is_empty() { button(mut v, p, "again", "Try again", .Plain, .Hug, 24.0, m.ready(), .Past(.Again)) }
+            }
+            return
+        }
+        past_frame(mut v, p, { mut v => show_rows(m, mut v, p, all) }, { mut v => show_about(m, mut v, p) }, { mut v =>
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, p, "copy", "Copy chapters", .Solid, .Hug, 26.0, !isocast.proto.text(m.told("show_chapters"), "text", "").is_empty(), .Past(.CopyChapters))
+        })
+    }
+    if !(m.leaving_app is .None) { return }
+    for (key, by) in [(ui.KeyIn.Up, -1i64), (ui.KeyIn.Down, 1i64)] { v.key(key, ui.Mods {}, .Past(.ShowStep(by))) }
+}
+
+priv fn show_rows(m: Model, mut v: ui.View<Msg>, p: Pal, all: [std.json.Value]) {
+    for i in 0..all.len {
+        let x = all[i]
+        let id = isocast.proto.text(x, "id", "")
+        let more: Vec<str> = []
+        let long = if seen_show(m, x) is .Some(s) { s.long } else { seconds_of(x, "duration_seconds") }
+        // None at all is one the engine hasn't measured.
+        if long > 0.0 { more.push(span_text(long)) }
+        for (field, one) in [("marker_count", "marker"), ("outage_count", "outage")] { let n = isocast.proto.number(x, field, 0); if n > 0 { more.push(how_many(n, one)) } }
+        let (state, ink) = match isocast.proto.text(x, "status", "") { "live" => (if going(m, x) { "Now" } else { "" }, p.green_ink), "interrupted" => ("Cut off", p.amber_ink), _ => ("", p.dim) }
+        past_row(mut v, p, i, id == m.past.show, PastRow { what: show_kind(m, x), who: std.text.join(more, ", "), when: when(x, m.now_ms), state, ink }, .Past(.Show(id.clone())))
+    }
+}
+
+/// A time, what it was, and a word about it at the end.
+priv fn show_line(mut v: ui.View<Msg>, p: Pal, i: u64, at: str, text: str, end: str) {
+    v.row_ix(i, ui.Box { gap: GAP, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+        if !at.is_empty() { v.row("at", ui.Box { w: .Fixed { pt: 58.0 } }) { mut v => fill_text(mut v, "t", at, body(), p.dim) } }
+        v.row("what", ui.Box {}) { mut v => fill_text(mut v, "t", text, body(), p.ink) }
+        if !end.is_empty() { say(mut v, "end", end, body(), p.dim) }
+    }
+}
+
+priv fn show_about(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.past.trouble.is_empty() {
+        v.row("trouble", ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 4.0) }) { mut v => fill_text(mut v, "t", m.past.trouble, body(), p.red_ink); button(mut v, p, "again", "Try again", .Plain, .Hug, 24.0, m.ready(), .Past(.Again)) }
+    }
+    let show = m.told("show_get")
+    if show.is_null() { return }
+    let row = (rows_of(m.told("show_list"), "shows").find { x => isocast.proto.text(x, "id", "") == m.past.show }) ?? std.json.Value.Null
+    fill_text(mut v, "title", show_kind(m, row), heading(), p.ink)
+    let long = show_length(show)
+    past_note(mut v, "facts", std.text.join([x.clone() for x in [when(show, m.now_ms), if long > 0.0 { span_text(long) } else { "" }, isocast.proto.text(show, "setup", "")] if !x.is_empty()], ", "), p.dim)
+    match isocast.proto.text(show, "status", "") { "live" => if going(m, show) { past_note(mut v, "state", "Still going", p.green_ink) }, "interrupted" => past_note(mut v, "state", "The engine stopped before it ended", p.amber_ink), _ => {} }
+    if !rows_of(show, "clocks").is_empty() { chapter_group(m, mut v, p, show, chapter_clocks(m, show)) }
+    let scenes = scene_times(show)
+    if !scenes.is_empty() { past_group(mut v, p, "scenes", "Time in each scene", { mut _v => () }, { mut v => for i in 0..scenes.len() { show_line(mut v, p, i, span_text(scenes[i].1), scenes[i].0, if scenes[i].2 > 1 { "${scenes[i].2} times" } else { "" }) } }) }
+    let marks = rows_of(show, "markers")
+    if !marks.is_empty() {
+        past_group(mut v, p, "marks", "Markers", { mut _v => () }, { mut v => for i in 0..marks.len() {
+            let at = marker_at(marks[i], m.past.clock)
+            show_line(mut v, p, i, if at is .Some(t) { span_text(t) } else { "\u{2013}" }, isocast.proto.text(marks[i], "label", ""), if at.is_some() { "" } else { "Not in this one" })
+        } })
+    }
+    let lost = show_losses(show, m.past.clock)
+    for what in uncounted(m, show) { lost.push(("", what.clone())) }
+    // Outages are only spoken of by an engine that keeps them, or that had one to tell.
+    let kept = !untold(m, "show_outages") || !rows_of(show, "outages").is_empty()
+    if kept || !rows_of(show, "clocks").is_empty() {
+        past_group(mut v, p, "lost", if kept { "Dropped frames and outages" } else { "Dropped frames" }, { mut _v => () }, { mut v => if lost.is_empty() { show_line(mut v, p, 0, "", "None", "") }; for i in 0..lost.len() { show_line(mut v, p, i, lost[i].0, lost[i].1, "") } })
+    }
+    let warnings = rows_of(show, "warnings")
+    if !warnings.is_empty() { past_group(mut v, p, "warnings", "Warnings", { mut _v => () }, { mut v => for i in 0..warnings.len() { show_line(mut v, p, i, if isocast.proto.get(warnings[i], "time_seconds").is_null() { "" } else { on_clock(show, m.past.clock, seconds_of(warnings[i], "time_seconds")) }, first_up(isocast.proto.text(warnings[i], "message", "")), "") } }) }
+}
+
+/// The chapters, and which stream or take their times are on.
+priv fn chapter_group(m: Model, mut v: ui.View<Msg>, p: Pal, show: std.json.Value, clocks: [std.json.Value]) {
+    let told = m.told("show_chapters")
+    let rows = rows_of(told, "chapters")
+    let parts = rows.any { x => !isocast.proto.get(x, "section").is_null() }
+    past_group(mut v, p, "chapters", "Chapters", { mut v =>
+        if clocks.len < 2 { return }
+        for i in 0..clocks.len {
+            let id = isocast.proto.text(clocks[i], "id", "")
+            chip(mut v, p, "clock$i", clock_name(show, id), id == m.past.clock, .Past(.Clock(id.clone())))
+        }
+    }, { mut v =>
+        if clocks.is_empty() { past_note(mut v, "none", "This engine has no chapters for a stream of another canvas yet", p.dim); return }
+        if told.is_null() { return }
+        if isocast.proto.text(told, "text", "").is_empty() { past_note(mut v, "few", "YouTube needs at least 3 chapters of 10 seconds or more, and this has ${rows.len()}. Scene changes and markers make them", p.dim) }
+        for i in 0..rows.len() { show_line(mut v, p, i, span_text(seconds_of(rows[i], "time_seconds")), isocast.proto.text(rows[i], "label", ""), if parts && !isocast.proto.get(rows[i], "section").is_null() { "Part ${isocast.proto.number(rows[i], "section", 1)}" } else { "" }) }
+        if parts { past_note(mut v, "parts", "Each part is a video of its own, after an outage of more than 90 seconds", p.dim) }
+        let gap = 0.0f64
+        for x in rows_of(show, "outages") { let t = seconds_of(x, "duration_seconds"); if isocast.proto.flag(x, "recovered", false) && isocast.proto.text(x, "destination", "") == m.past.clock && t <= OUTAGE_KEPT { gap += t } }
+        if gap >= 1.0 { past_note(mut v, "late", "Times after the outage may be about ${gap.round().to_u64()} s late if the service cut it out", p.dim) }
+    })
+}
+
+priv fn with_shows() -> Model {
+    let m = live_model()
+    m.caps = ["show_list", "show_get", "show_chapters"]
+    let _ = update(mut m, .Past(.Shows))
+    let _ = answer(mut m, "show_list", "{\"shows\":[{\"id\":\"n\",\"status\":\"live\",\"destinations\":[\"main\"],\"takes\":[\"t\"]},{\"id\":\"o\",\"status\":\"finished\",\"takes\":[\"t\"]}]}")
+    m
+}
+
+test "a show opens on its stream, takes its chapters from whichever output is picked, and is looked at again while it's going" {
+    let m = with_shows()
+    assert m.sheet is .Shows && m.past.show == "n"
+    let asks = answer(mut m, "show_get", "{\"id\":\"n\",\"status\":\"live\",\"clocks\":[{\"id\":\"take-1\",\"kind\":\"take\"},{\"id\":\"main\",\"kind\":\"stream\"}]}")
+    assert params_of(asks, "show_chapters").encode() == "{\"show\":\"n\",\"clock\":\"main\"}"
+    assert update(mut m, .Past(.CopyChapters)).is_empty()
+    let _ = answer(mut m, "show_chapters", "{\"clock\":\"main\",\"text\":\"00:00 Live\",\"chapters\":[{\"label\":\"Live\",\"time_seconds\":0}]}")
+    let copy = update(mut m, .Past(.CopyChapters))
+    assert copy.len() == 1 && copy[0] is .Copy(text) && text == "00:00 Live"
+    let other = update(mut m, .Past(.Clock("take-1")))
+    assert params_of(other, "show_chapters").encode() == "{\"show\":\"n\",\"clock\":\"take-1\"}" && m.told("show_chapters").is_null()
+    // An answer for the output that was on before isn't this one's.
+    let _ = answer(mut m, "show_chapters", "{\"clock\":\"main\",\"text\":\"00:00 Live\"}")
+    assert m.told("show_chapters").is_null()
+    let again: Vec<Cmd> = []
+    watch_show(mut m, mut again)
+    assert again.is_empty()
+    m.now_ms += SHOW_AGAIN_MS
+    watch_show(mut m, mut again)
+    assert call_of(again, "show_get")
+    // One that was picked before isn't shown over the one picked since.
+    let _ = update(mut m, .Past(.ShowStep(1)))
+    let _ = answer(mut m, "show_get", "{\"id\":\"n\",\"status\":\"live\"}")
+    assert m.past.show == "o" && m.told("show_get").is_null()
+    let i = (m.pending.find_index { p => p.method == "show_get" }) ?? 0
+    m.note = ""
+    let _ = update(mut m, .Reply("{\"id\":${m.pending[i].id},\"error\":{\"code\":-32601,\"message\":\"no\"}}"))
+    assert m.past.trouble == "This engine can't do that yet" && m.note.is_empty() && call_of(update(mut m, .Past(.Again)), "show_get")
+}
+
+/// What the other engine says of its shows: no outputs in the list, no outages, and another canvas's stream by its id alone.
+priv const PLAIN_SHOWS: str = "{\"shows\":[{\"id\":\"c\",\"status\":\"live\",\"destinations\":[],\"takes\":[],\"duration_seconds\":0,\"outage_count\":0},{\"id\":\"b\",\"status\":\"finished\",\"destinations\":[],\"takes\":[\"/r/take.json\"],\"duration_seconds\":100},{\"id\":\"a\",\"status\":\"live\",\"destinations\":[],\"takes\":[],\"duration_seconds\":0}]}"
+
+priv fn plain_shows() -> Model {
+    let m = live_model()
+    m.caps = ["show_list", "show_get", "show_chapters", "remote_pair_cancel"]
+    let _ = update(mut m, .Past(.Shows))
+    let _ = answer(mut m, "show_list", PLAIN_SHOWS)
+    m
+}
+priv fn names_listed(m: Model) -> Vec<str> { [show_kind(m, x) for x in rows_of(m.told("show_list"), "shows")] }
+
+test "a list that leaves out where a show went claims nothing, and a show that's been read says what it was" {
+    let m = plain_shows()
+    m.stream = .Live
+    assert names_listed(m) == ["Show", "Show", "Show"] && m.past.show == "c"
+    // A stream by itself, still going: as long as it's been sending, and its frames are counted as they go.
+    let asks = answer(mut m, "show_get", "{\"id\":\"c\",\"status\":\"live\",\"duration_seconds\":0,\"scenes\":[{\"scene\":\"a\",\"label\":\"A\",\"time_seconds\":0}],\"outages\":[],\"clocks\":[{\"id\":\"main\",\"kind\":\"stream\",\"start_offset_seconds\":0,\"duration_seconds\":75,\"dropped_frames\":0}]}")
+    assert names_listed(m) == ["Stream", "Show", "Show"] && isocast.proto.text(params_of(asks, "show_chapters"), "clock", "") == "main"
+    let show = m.told("show_get")
+    assert show_length(show) == 75.0 && scene_times(show)[0].1 == 75.0 && uncounted(m, show).is_empty() && show_losses(show, "main").is_empty() && going(m, show)
+    // A recording with the main stream and another canvas's: no chapters are asked for what the engine refuses.
+    let _ = update(mut m, .Past(.Show("b")))
+    let asks = answer(mut m, "show_get", "{\"id\":\"b\",\"status\":\"finished\",\"duration_seconds\":100,\"clocks\":[{\"id\":\"vertical:main\",\"kind\":\"stream\",\"start_offset_seconds\":0,\"frames_sent\":9},{\"id\":\"take-1\",\"kind\":\"take\",\"duration_seconds\":100,\"dropped_frames\":0},{\"id\":\"main\",\"kind\":\"stream\",\"start_offset_seconds\":10,\"duration_seconds\":120,\"dropped_frames\":2},{\"id\":\"main\",\"kind\":\"stream\",\"start_offset_seconds\":20,\"duration_seconds\":30,\"dropped_frames\":0}]}")
+    assert isocast.proto.text(params_of(asks, "show_chapters"), "clock", "") == "main" && names_listed(m) == ["Stream", "Stream and recording", "Show"]
+    let show = m.told("show_get")
+    assert [isocast.proto.text(c, "id", "") for c in chapter_clocks(m, show)] == ["take-1", "main"] && show_length(show) == 120.0
+    assert show_losses(show, "main") == [("", "Stream: 2 frames dropped")] && uncounted(m, show) == ["Stream, Vertical: not counted"]
+    // The other canvas's alone is a stream with no chapters to pick, and nothing is asked.
+    m.past.show = "v"
+    call(mut m, mut [], "show_get", no_params())
+    let asks = answer(mut m, "show_get", "{\"id\":\"v\",\"status\":\"finished\",\"clocks\":[{\"id\":\"vertical:main\",\"kind\":\"stream\",\"frames_sent\":9}]}")
+    assert !call_of(asks, "show_chapters") && m.past.clock.is_empty() && m.told("show_chapters").is_null() && marker_at(jo([("time_seconds", jn(4u64))]), m.past.clock) == .Some(4.0)
+    // One the engine let go of without ending isn't going, and isn't watched.
+    let _ = update(mut m, .Past(.Show("a")))
+    let _ = answer(mut m, "show_get", "{\"id\":\"a\",\"status\":\"live\",\"clocks\":[]}")
+    let again: Vec<Cmd> = []
+    m.now_ms += 2 * SHOW_AGAIN_MS
+    watch_show(mut m, mut again)
+    assert !going(m, m.told("show_get")) && again.is_empty() && names_listed(m)[2] == "Show"
+    // A take that's being recorded isn't called clean before it's counted.
+    let _ = update(mut m, .Past(.Show("c")))
+    let _ = answer(mut m, "show_get", "{\"id\":\"c\",\"status\":\"live\",\"clocks\":[{\"id\":\"take-1\",\"kind\":\"take\",\"dropped_frames\":0}]}")
+    assert uncounted(m, m.told("show_get")) == ["Recording: counted when it ends"]
+    // With nothing running it's over, whatever the engine still calls it, and it's looked at until it says so.
+    m.stream = .Offline
+    m.now_ms += 2 * SHOW_AGAIN_MS
+    watch_show(mut m, mut again)
+    assert !going(m, m.told("show_get")) && uncounted(m, m.told("show_get")).is_empty() && call_of(again, "show_get")
+    // The engine that does say all of it is taken at its word.
+    let n = with_shows()
+    assert names_listed(n) == ["Stream and recording", "Recording"] && uncounted(n, show).is_empty() && chapter_clocks(n, show).len() == 3
+}
+
+test "what the other engine leaves out of a show lays out at both sizes, with nothing in red" {
+    provide { std.sys.Host } {
+        for (w0, h0) in sizes() {
+            for (name, m) in move plain_screens() {
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                let about = at(["app", "layer", "scrim", "center", "sheet", "body", "what", "about"])
+                assert findings(w) == 0 && w.rect_of(about.child("trouble")).is_none() && w.rect_of(about.child("lost")).is_some()
+                assert w.rect_of(about.child("chapters").child("none")).is_some() == (name == "past-shows-other-canvas")
+            }
+        }
+    }
+}
+
+test "scenes, markers and losses read the same from either engine" {
+    let summed = isocast.proto.parse_json("{\"duration_seconds\":100,\"scenes\":[{\"scene\":\"b\",\"name\":\"B\",\"seconds\":30,\"switches\":1},{\"scene\":\"a\",\"name\":\"A\",\"seconds\":70,\"switches\":2}]}")?
+    let timed = isocast.proto.parse_json("{\"duration_seconds\":100,\"scenes\":[{\"scene\":\"a\",\"label\":\"A\",\"time_seconds\":0},{\"scene\":\"b\",\"label\":\"B\",\"time_seconds\":40},{\"scene\":\"a\",\"label\":\"A\",\"time_seconds\":70}]}")?
+    for show in [summed, timed] { let all = scene_times(show); assert all.len() == 2 && all[0].0 == "A" && all[0].1 == 70.0 && all[0].2 == 2 && all[1].0 == "B" && all[1].1 == 30.0 && all[1].2 == 1 }
+    assert span_text(56.9) == "0:56" && span_text(3730.0) == "1:02:10" && span_text(-4.0) == "0:00"
+    let mark = isocast.proto.parse_json("{\"label\":\"x\",\"clocks\":{\"take-1\":9},\"main\":4}")?
+    assert marker_at(mark, "take-1") == .Some(9.0) && marker_at(mark, "main") == .Some(4.0) && marker_at(mark, "youtube").is_none()
+    let show = isocast.proto.parse_json("{\"clocks\":[{\"id\":\"main\",\"kind\":\"stream\",\"service\":\"twitch\",\"start_offset_seconds\":10,\"dropped_frames\":1,\"audio_dropouts\":2},{\"id\":\"b\",\"kind\":\"stream\",\"service\":\"custom\"},{\"id\":\"c\",\"kind\":\"stream\",\"service\":\"custom\"},{\"id\":\"take-1\",\"kind\":\"take\",\"label\":\"Take 1\"}],\"outages\":[{\"destination\":\"main\",\"started_at_seconds\":70,\"duration_seconds\":12.4,\"recovered\":true,\"reason\":\"connection_lost\"},{\"destination\":\"b\",\"started_at_seconds\":80,\"recovered\":false}]}")?
+    assert show_losses(show, "main") == [("", "Twitch: 1 frame dropped, 2 gaps in the sound"), ("1:00", "Twitch was off for 12 s. Connection lost"), ("1:10", "Custom b went off and didn't come back")]
+    assert clock_name(show, "take-1") == "Recording"
+}
